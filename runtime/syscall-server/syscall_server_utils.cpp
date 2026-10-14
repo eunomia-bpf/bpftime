@@ -52,7 +52,6 @@ struct syscall_server_startup_state {
 	std::exception_ptr exception;
 	std::string shm_name;
 	pid_t owner_pid = -1;
-	bool owns_shm = false;
 };
 
 static syscall_server_startup_state &startup_state()
@@ -423,20 +422,12 @@ static void remove_syscall_server_global_shm() noexcept
 		return;
 	}
 	// Static teardown (__destruct_shm) may already have unmapped the segment
-	// before this atexit handler runs; touching the in-segment pid-set mutex
-	// would then fault. The liveness flag lives in ordinary .bss and stays
-	// readable, so once cleared only a name-based unlink is safe.
-	if (!bpftime_global_shm_is_initialized()) {
-		if (startup_state().owns_shm &&
-		    getpid() == startup_state().owner_pid) {
-			try {
-				boost::interprocess::shared_memory_object::remove(
-					startup_state().shm_name.c_str());
-			} catch (...) {
-			}
-		}
+	// before this atexit handler runs; touching it would then fault. The
+	// participant tables are no longer readable, so whether agents still use
+	// the segment is unknown: preserve it. The next server start reclaims it
+	// through try_remove_unused_shm() once no participant is alive.
+	if (!bpftime_global_shm_is_initialized())
 		return;
-	}
 	if (getpid() != startup_state().owner_pid) {
 		try {
 			shm_holder.global_shared_memory
@@ -446,51 +437,16 @@ static void remove_syscall_server_global_shm() noexcept
 		}
 		return;
 	}
-	if (!startup_state().owns_shm) {
-		try {
-			shm_holder.global_shared_memory
-				.remove_pid_from_alive_syscall_server_set(
-					getpid());
-		} catch (...) {
-		}
-		return;
-	}
-	shm_lifecycle_lock lifecycle_lock(startup_state().shm_name.c_str());
-	try {
-		shm_holder.global_shared_memory
-			.remove_pid_from_alive_syscall_server_set(getpid());
-
-		if (has_other_alive_syscall_server(-1)) {
-			return;
-		}
-
-		bool has_alive_agent = false;
-		bool agent_snapshot_ok =
-			shm_holder.global_shared_memory
-				.iterate_all_pids_in_alive_agent_set([&](int pid) {
-					if (has_alive_agent) {
-						return;
-					}
-					if (pid_is_alive(pid)) {
-						has_alive_agent = true;
-					}
-				});
-		if (!agent_snapshot_ok) {
-			return;
-		}
-		if (has_alive_agent) {
-			return;
-		}
-		boost::interprocess::shared_memory_object::remove(
-			startup_state().shm_name.c_str());
-	} catch (...) {
-	}
+	shm_holder.global_shared_memory.leave_and_try_cleanup(true);
 }
 
-static bool initialize_global_shm_with_ownership()
+// Returns true when this process created the segment (fresh or after
+// reclaiming an unused one), false when it opened a live one.
+static bool initialize_server_global_shm()
 {
 	try {
 		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+		shm_holder.global_shared_memory.enable_automatic_cleanup();
 		return true;
 	} catch (const boost::interprocess::interprocess_exception &error) {
 		if (error.get_error_code() !=
@@ -504,6 +460,18 @@ static bool initialize_global_shm_with_ownership()
 			startup_state().shm_name.c_str());
 		throw;
 	}
+	bool reclaimed;
+	{
+		bpftime_shm existing(startup_state().shm_name.c_str(),
+				     shm_open_type::SHM_OPEN_ONLY, false);
+		reclaimed = existing.try_remove_unused_shm();
+	}
+	if (reclaimed) {
+		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+		shm_holder.global_shared_memory.enable_automatic_cleanup();
+		return true;
+	}
+	// Preserve externally created segments and their existing object setup.
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
 	return false;
 }
@@ -520,23 +488,26 @@ void start_up(syscall_context &ctx)
 			startup_state().owner_pid = getpid();
 			shm_lifecycle_lock lifecycle_lock(
 				startup_state().shm_name.c_str());
-			const bool created_shm =
-				initialize_global_shm_with_ownership();
+			if (!lifecycle_lock.owns_lock())
+				throw std::runtime_error(
+					"Unable to lock shared memory lifecycle");
+			const bool created_shm = initialize_server_global_shm();
 			// Only the segment creator — or a loader reclaiming a
 			// stale segment left by a crashed/SIGKILL'd server with
 			// no other live syscall-server PID — may reset handlers.
-			// Removing the segment at exit stays with its creator.
+			// Removing the segment at exit stays with its creator,
+			// the only process that enables automatic cleanup.
 			const bool owns_session =
 				created_shm ||
 				!has_other_alive_syscall_server(getpid());
-			startup_state().owns_shm = created_shm;
 			std::atexit(remove_syscall_server_global_shm);
 			if (!shm_holder.global_shared_memory
 				     .add_pid_into_alive_syscall_server_set(
 					     getpid())) {
 				SPDLOG_WARN(
 					"Unable to record alive syscall-server pid; disabling automatic shm removal");
-				startup_state().owns_shm = false;
+				shm_holder.global_shared_memory
+					.disable_automatic_cleanup();
 			}
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 			ctx.initialize_cuda();

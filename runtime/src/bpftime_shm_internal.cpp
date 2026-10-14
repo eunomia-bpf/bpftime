@@ -45,6 +45,7 @@ void stop_cuda_watcher_before_shm_unmap();
 #include <unistd.h>
 #include <variant>
 #include <sys/mman.h>
+#include <signal.h>
 
 static bool global_shm_initialized = false;
 static std::optional<bpftime::runtime_config> uninitialized_shm_config;
@@ -136,11 +137,10 @@ static __attribute__((destructor(101))) void __destruct_shm()
 		const int saved_errno = errno;
 		bpftime::attach::process_attach_callbacks_suppressed.store(
 			true, std::memory_order_seq_cst);
-		// Try our best to remove the current pid from alive agent's set
-		int self_pid = getpid();
-		// It doesn't matter if the current pid is not in the set
+		// Leave the alive agent set and reclaim the segment when this
+		// was its last participant.
 		bpftime::shm_holder.global_shared_memory
-			.remove_pid_from_alive_agent_set(self_pid);
+			.leave_and_try_cleanup(false);
 		errno = saved_errno;
 		return;
 	}
@@ -206,6 +206,7 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				lock_fd = -1;
 				return;
 			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 	} catch (...) {
 		if (lock_fd >= 0) {
@@ -1054,8 +1055,9 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 	return flags;
 }
 
-bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
-	: open_type(type)
+bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type,
+		       [[maybe_unused]] bool initialize_cuda)
+	: open_type(type), segment_name(shm_name)
 {
 	// Warm the possible-CPU cache once outside BPF hot paths.
 	(void)bpftime_possible_cpus();
@@ -1196,12 +1198,18 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		return;
 	}
 	bpftime_set_probe_read_window_config(get_runtime_config());
+	cleanup_state = segment.get_segment_manager()
+				->find_no_lock<shm_cleanup_state>(
+					"bpftime_shm_cleanup_state_v1")
+				.first;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
+	if (initialize_cuda && open_type == shm_open_type::SHM_OPEN_ONLY) {
 		// Register the whole shm segment for device mapping: map values
 		// returned by host-side lookups live in this segment and need a
 		// device-visible alias. The helper mailbox is per-process pinned
-		// memory owned by CUDAContext, not part of the segment.
+		// memory owned by CUDAContext, not part of the segment. Lifecycle
+		// inspection (initialize_cuda == false) must not initialize GPU
+		// resources.
 		register_cuda_host_memory();
 	}
 #endif
@@ -1635,13 +1643,85 @@ bpftime::bpftime_shm::~bpftime_shm()
 #endif
 }
 
+void bpftime_shm::enable_automatic_cleanup()
+{
+	cleanup_state = segment.construct<shm_cleanup_state>(
+		"bpftime_shm_cleanup_state_v1")(shm_cleanup_state{
+		static_cast<std::uint64_t>(
+			std::chrono::steady_clock::now().time_since_epoch().count()) ^
+		static_cast<std::uint64_t>(getpid())});
+}
+
+void bpftime_shm::disable_automatic_cleanup() noexcept
+{
+	if (cleanup_state)
+		__atomic_store_n(&cleanup_state->disabled, 1, __ATOMIC_RELEASE);
+}
+
+bool bpftime_shm::try_remove_unused_shm() noexcept
+{
+	try {
+		if (!cleanup_state ||
+		    __atomic_load_n(&cleanup_state->disabled, __ATOMIC_ACQUIRE) ||
+		    !injected_pids || !alive_syscall_server_pids)
+			return false;
+		// The PID tables are lock-free; the lifecycle lock held by every
+		// caller keeps participants from registering during the check.
+		bool any_alive = false;
+		auto check_alive = [&](int pid) {
+			if (kill(pid, 0) == 0 || errno != ESRCH)
+				any_alive = true;
+		};
+		injected_pids->iterate(check_alive);
+		alive_syscall_server_pids->iterate(check_alive);
+		if (any_alive)
+			return false;
+		// An explicit unlink/recreate may have replaced the name meanwhile.
+		boost::interprocess::managed_shared_memory named_segment(
+			boost::interprocess::open_only, segment_name.c_str());
+		auto *named_state =
+			named_segment.get_segment_manager()
+				->find_no_lock<shm_cleanup_state>(
+					"bpftime_shm_cleanup_state_v1")
+				.first;
+		if (!named_state || named_state->generation != cleanup_state->generation ||
+		    __atomic_load_n(&cleanup_state->disabled, __ATOMIC_ACQUIRE))
+			return false;
+		return boost::interprocess::shared_memory_object::remove(
+			segment_name.c_str());
+	} catch (...) {
+		return false;
+	}
+}
+
+void bpftime_shm::leave_and_try_cleanup(bool server) noexcept
+{
+	shm_lifecycle_lock lock(segment_name.c_str());
+	if (!lock.owns_lock()) {
+		disable_automatic_cleanup();
+		return;
+	}
+	try {
+		bool removed = server ? remove_pid_from_alive_syscall_server_set(getpid())
+			: remove_pid_from_alive_agent_set(getpid());
+		if (removed)
+			try_remove_unused_shm();
+	} catch (...) {
+		disable_automatic_cleanup();
+	}
+}
+
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 {
 	shm_write_window_guard shm_window(*this);
 	if (injected_pids == nullptr) {
 		return true;
 	}
-	return injected_pids->insert(pid);
+	if (!injected_pids->insert(pid)) {
+		disable_automatic_cleanup();
+		return false;
+	}
+	return true;
 }
 bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 {
@@ -1668,7 +1748,11 @@ bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
-	return alive_syscall_server_pids->insert(pid);
+	if (!alive_syscall_server_pids->insert(pid)) {
+		disable_automatic_cleanup();
+		return false;
+	}
+	return true;
 }
 
 bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)

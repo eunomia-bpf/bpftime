@@ -54,6 +54,13 @@ struct bpftime_global_epoch_state {
 
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
+// Marks a segment the syscall server created for automatic cleanup. The
+// generation tells a mapping of an unlinked segment from its replacement.
+struct shm_cleanup_state {
+	std::uint64_t generation;
+	std::uint32_t disabled = 0;
+};
+
 struct bpftime_vcpu_locks {
 	// One slot per possible CPU.
 	uint32_t ncpu = bpftime_possible_cpus();
@@ -384,6 +391,8 @@ class bpftime_shm {
 
 	// Record which pids are injected by agent
 	alive_agent_pids *injected_pids = nullptr;
+	std::string segment_name;
+	shm_cleanup_state *cleanup_state = nullptr;
 
 	// Record which pids own or use the syscall-server side of this shm.
 	alive_syscall_server_pid_set *alive_syscall_server_pids = nullptr;
@@ -400,7 +409,6 @@ class bpftime_shm {
 	std::optional<uintptr_t> cuda_segment_device_base;
 #endif
 
-
 #if BPFTIME_ENABLE_MPK
 	// mpk key for protect shm
 	bool is_mpk_init = false;
@@ -408,6 +416,13 @@ class bpftime_shm {
 #endif
 
     public:
+	// Call with the lifecycle lock held, only for server-created segments.
+	void enable_automatic_cleanup();
+	void disable_automatic_cleanup() noexcept;
+	// Call with the lifecycle lock held. Unknown state always preserves
+	// shm.
+	bool try_remove_unused_shm() noexcept;
+	void leave_and_try_cleanup(bool server) noexcept;
 	std::pair<void *, size_t> mapped_region() const
 	{
 		return { segment.get_address(), segment.get_size() };
@@ -455,34 +470,34 @@ class bpftime_shm {
 	// Set the configuration object
 	void set_runtime_config(struct runtime_config &&config);
 
-		// Add a pid into alive agent set
-		bool add_pid_into_alive_agent_set(int pid);
-		// Remove a pid from alive agent set
-		bool remove_pid_from_alive_agent_set(int pid);
-		// Iterate over all pids from the alive agent set. Returns false when
-		// the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_agent_set(
-			std::function<void(int)> &&cb);
-		// Add a pid into alive syscall-server set
-		bool add_pid_into_alive_syscall_server_set(int pid);
-		// Remove a pid from alive syscall-server set
-		bool remove_pid_from_alive_syscall_server_set(int pid);
-		// Iterate over all pids from the alive syscall-server set. Returns
-		// false when the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_syscall_server_set(
-			std::function<void(int)> &&cb);
+	// Add a pid into alive agent set
+	bool add_pid_into_alive_agent_set(int pid);
+	// Remove a pid from alive agent set
+	bool remove_pid_from_alive_agent_set(int pid);
+	// Iterate over all pids from the alive agent set. Returns false when
+	// the snapshot could not be read safely.
+	bool iterate_all_pids_in_alive_agent_set(std::function<void(int)> &&cb);
+	// Add a pid into alive syscall-server set
+	bool add_pid_into_alive_syscall_server_set(int pid);
+	// Remove a pid from alive syscall-server set
+	bool remove_pid_from_alive_syscall_server_set(int pid);
+	// Iterate over all pids from the alive syscall-server set. Returns
+	// false when the snapshot could not be read safely.
+	bool iterate_all_pids_in_alive_syscall_server_set(
+		std::function<void(int)> &&cb);
 
-	// Server-side: clear all existing handlers (maps/progs/links/events) and
-	// reset per-session bookkeeping stored in shm. This is used to allow
-	// repeated "bpftime trace" sessions without recreating the shm object, so
-	// already-injected agents keep the same mapping.
+	// Server-side: clear all existing handlers (maps/progs/links/events)
+	// and reset per-session bookkeeping stored in shm. This is used to
+	// allow repeated "bpftime trace" sessions without recreating the shm
+	// object, so already-injected agents keep the same mapping.
 	void reset_server_state();
-	// Server-side: start a new session (epoch++) and clear handlers. Returns
-	// the new stable epoch_seq (even).
+	// Server-side: start a new session (epoch++) and clear handlers.
+	// Returns the new stable epoch_seq (even).
 	std::uint64_t begin_new_session();
 	// Agent/observer: best-effort read a stable epoch_seq (even).
 	// Returns 0 if the epoch object isn't available.
-	// Returns UINT64_MAX if the epoch couldn't be stabilized within max_tries.
+	// Returns UINT64_MAX if the epoch couldn't be stabilized within
+	// max_tries.
 	std::uint64_t read_stable_epoch_seq(int max_tries = 200) const;
 	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
 	int vcpu_slot_count() const noexcept
@@ -683,7 +698,8 @@ public:
 	// initialize the shared memory globally
 	bpftime_shm(bpftime::shm_open_type type);
 	// initialize the shared memory with a given name
-	bpftime_shm(const char *shm_name, shm_open_type type);
+	bpftime_shm(const char *shm_name, shm_open_type type,
+		    bool initialize_cuda = true);
 
 	const handler_manager *get_manager() const;
 
@@ -734,3 +750,4 @@ extern bpftime_shm_holder shm_holder;
 } // namespace bpftime
 
 #endif
+
