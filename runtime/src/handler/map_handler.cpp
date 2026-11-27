@@ -644,16 +644,17 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
 		return make_impl.template operator()<array_map_kernel_user_impl>(
-			memory, attr.kernel_bpf_map_id, value_size, max_entries);
+			shm_init_ctx(memory), attr.kernel_bpf_map_id, value_size,
+			max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
 		return make_impl.template operator()<hash_map_kernel_user_impl>(
-			memory, attr.kernel_bpf_map_id);
+			shm_init_ctx(memory), attr.kernel_bpf_map_id);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
 		return make_impl.template operator()<percpu_array_map_kernel_user_impl>(
-			memory, attr.kernel_bpf_map_id);
+			shm_init_ctx(memory), attr.kernel_bpf_map_id);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
 		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
-			memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
+			shm_init_ctx(memory), 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
 			attr.kernel_bpf_map_id);
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		if (key_size != 4 || value_size != 4)
