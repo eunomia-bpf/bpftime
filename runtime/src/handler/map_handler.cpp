@@ -74,7 +74,7 @@ static inline bool syscall_denied_by_flags(const uint64_t &map_flags,
 }
 
 // Stable per-thread slot for the syscall map-in-map inner fd. The 4-byte value
-// is copied here while map_lock is held, so the caller's subsequent memcpy
+// is copied here while the shared map lock is held, so the caller's subsequent memcpy
 // cannot read a hash node freed by a concurrent delete.
 thread_local int tl_map_in_map_fd_snapshot;
 
@@ -249,7 +249,7 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 			}
 			if constexpr (is_percpu_map_v<impl_t>) {
 				return with_robust_shm_lock(
-					impl->should_lock, from_syscall, map_lock,
+					impl->should_lock, from_syscall, get_map_lock(),
 					[&]() -> const void * {
 						if (from_syscall)
 							return impl->elem_lookup_userspace(
@@ -259,7 +259,7 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 			} else if constexpr (is_map_in_map_v<impl_t>) {
 				if (!from_syscall)
 					return with_robust_shm_lock(
-						impl->should_lock, from_syscall, map_lock,
+						impl->should_lock, from_syscall, get_map_lock(),
 						[&]() -> const void * {
 							return impl->elem_lookup(
 								key);
@@ -278,7 +278,7 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 				return &tl_map_in_map_fd_snapshot;
 			}
 			return with_robust_shm_lock(
-				impl->should_lock, from_syscall, map_lock,
+				impl->should_lock, from_syscall, get_map_lock(),
 				[&]() -> const void * {
 					return impl->elem_lookup(key);
 				});
@@ -314,7 +314,7 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 					return -EINVAL;
 			}
 			return with_robust_shm_lock(
-				impl->should_lock, from_syscall, map_lock,
+				impl->should_lock, from_syscall, get_map_lock(),
 				[&]() -> long {
 					// Fixed-slot hashes (HASH, LRU_HASH)
 					// and LPM_TRIE lock internally:
@@ -387,7 +387,7 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 					return errno = EPERM, -1;
 			}
 			return with_robust_shm_lock(
-				impl->should_lock, from_syscall, map_lock,
+				impl->should_lock, from_syscall, get_map_lock(),
 				[&]() -> int {
 					return impl->map_get_next_key(
 						key, next_key);
@@ -427,7 +427,7 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 					return -EINVAL;
 			}
 			return with_robust_shm_lock(
-				impl->should_lock, from_syscall, map_lock,
+				impl->should_lock, from_syscall, get_map_lock(),
 				[&]() -> long {
 					// Fixed-slot hashes (HASH, LRU_HASH)
 					// and LPM_TRIE lock internally:
@@ -478,14 +478,31 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return 0;
 	}
 
-	const auto init_refcnt = [&]() {
-		if (map_refcnt_ptr.get() == nullptr) {
-			map_refcnt_ptr = shm_construct<map_refcount_t>(
-				memory, boost::interprocess::anonymous_instance,
-				1);
-		} else {
-			map_refcnt_ptr->store(1, std::memory_order_relaxed);
+	const auto init_refcnt = [&]() -> int {
+		try {
+			if (map_refcnt_ptr.get() == nullptr) {
+				map_refcnt_ptr = shm_construct<map_refcount_t>(
+					memory,
+					boost::interprocess::anonymous_instance,
+					1);
+			} else {
+				map_refcnt_ptr->store(
+					1, std::memory_order_relaxed);
+			}
+			if (map_lock_ptr.get() == nullptr) {
+				map_lock_ptr = shm_construct<robust_shm_mutex>(
+					memory,
+					boost::interprocess::anonymous_instance);
+			}
+		} catch (...) {
+			map_free(memory);
+			return -ENOMEM;
 		}
+		if (map_lock_ptr.get() == nullptr) {
+			map_free(memory);
+			return -ENOMEM;
+		}
+		return 0;
 	};
 
 	switch (type) {
@@ -493,15 +510,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			max_entries, key_size, value_size);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
 		map_impl_ptr = shm_construct<array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
 		auto max_ent = max_entries;
@@ -519,29 +534,25 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<ringbuf_map_impl>(
 			memory, boost::interprocess::anonymous_instance,
 			max_entries, memory);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
 		map_impl_ptr = shm_construct<perf_event_array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
 		map_impl_ptr = shm_construct<per_cpu_array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
 		map_impl_ptr = shm_construct<per_cpu_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
 		const uint64_t allowed = BPF_F_NO_PREALLOC | BPF_F_NO_COMMON_LRU |
@@ -583,15 +594,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<queue_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
 		map_impl_ptr = shm_construct<stack_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
 		// For bloom filters, key_size must be 0
@@ -615,8 +624,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<bloom_filter_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries, nr_hashes, hash_algo);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
@@ -624,22 +632,19 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<array_map_kernel_user_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			attr.kernel_bpf_map_id, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
 		map_impl_ptr = shm_construct<hash_map_kernel_user_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
 		map_impl_ptr = shm_construct<percpu_array_map_kernel_user_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
 		map_impl_ptr =
@@ -647,22 +652,19 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 				memory, boost::interprocess::anonymous_instance,
 				memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
 				attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
 		map_impl_ptr = shm_construct<prog_array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
 		map_impl_ptr = shm_construct<stack_trace_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 #endif
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
@@ -673,8 +675,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<array_map_of_maps_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS: {
 		if (value_size != sizeof(uint32_t))
@@ -682,15 +683,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<hash_map_of_maps_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, max_entries, static_cast<uint32_t>(flags));
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
 		map_impl_ptr = shm_construct<lru_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			max_entries, key_size, value_size);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 
 	// TODO: Move these CUDA sentences to a more appropriate position
@@ -716,9 +715,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<nv_gpu_shared_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			max_entries, key_size, value_size);
-		init_refcnt();
+		const int ret = init_refcnt();
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return ret;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
 		shm_holder.global_shared_memory.set_enable_mock(false);
@@ -743,9 +742,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<nv_gpu_per_thread_array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries, thread_count);
-		init_refcnt();
+		const int ret = init_refcnt();
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return ret;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
 		shm_holder.global_shared_memory.set_enable_mock(false);
@@ -766,9 +765,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<nv_gpu_shared_array_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
+		const int ret = init_refcnt();
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return ret;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
 		shm_holder.global_shared_memory.set_enable_mock(false);
@@ -788,9 +787,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<array_map_kernel_gpu_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			attr.kernel_bpf_map_id, value_size, max_entries);
-		init_refcnt();
+		const int ret = init_refcnt();
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return ret;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
 		shm_holder.global_shared_memory.set_enable_mock(false);
@@ -837,9 +836,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 				"Clamped GPU ringbuf thread count from {} to {} due to shared memory pressure; override via BPFTIME_MAP_GPU_THREAD_COUNT",
 				requested_thread_count, thread_count);
 		}
-		init_refcnt();
+		const int ret = init_refcnt();
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return ret;
 	}
 	// HOST versions: use boost::interprocess + cudaHostRegister (for Tegra)
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
@@ -849,8 +848,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<nv_gpu_array_host_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries, attr.gpu_thread_count);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
 		SPDLOG_INFO(
@@ -859,8 +857,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<nv_gpu_shared_array_host_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 #endif
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
@@ -868,8 +865,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, boost::interprocess::anonymous_instance,
 			shm_init_ctx(memory), key_size, value_size,
 			max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	default:
 		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
@@ -939,10 +935,15 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 		if (prev > 1) {
 			map_impl_ptr = nullptr;
 			map_refcnt_ptr = nullptr;
+			map_lock_ptr = nullptr;
 			return;
 		}
 		memory.destroy_ptr(map_refcnt_ptr.get());
 		map_refcnt_ptr = nullptr;
+		if (map_lock_ptr.get() != nullptr) {
+			memory.destroy_ptr(map_lock_ptr.get());
+			map_lock_ptr = nullptr;
+		}
 	}
 
 	auto run_default_free = [&]() {
@@ -961,6 +962,7 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 		run_default_free();
 		map_impl_ptr = nullptr;
 		map_refcnt_ptr = nullptr;
+		map_lock_ptr = nullptr;
 		return;
 	}
 #endif
@@ -970,6 +972,7 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 		run_default_free);
 	map_impl_ptr = nullptr;
 	map_refcnt_ptr = nullptr;
+	map_lock_ptr = nullptr;
 }
 std::optional<stack_trace_map_impl *>
 bpf_map_handler::try_get_stack_trace_map_impl() const
@@ -1097,21 +1100,21 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 		auto impl =
 			static_cast<queue_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_push_elem(value, flags); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
 		auto impl =
 			static_cast<stack_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_push_elem(value, flags); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
 		auto impl = static_cast<bloom_filter_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_push_elem(value, flags); });
 	}
 	default:
@@ -1132,14 +1135,14 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 		auto impl =
 			static_cast<queue_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_pop_elem(value); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
 		auto impl =
 			static_cast<stack_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_pop_elem(value); });
 	}
 	default:
@@ -1165,7 +1168,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		auto impl =
 			static_cast<hash_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock, [&] {
+			impl->should_lock, from_syscall, get_map_lock(), [&] {
 				return impl->lookup_and_delete(
 					key, value, from_syscall);
 			});
@@ -1174,7 +1177,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		auto impl = static_cast<per_cpu_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock, [&] {
+			impl->should_lock, from_syscall, get_map_lock(), [&] {
 				return impl->lookup_and_delete_userspace(
 					key, value, from_syscall);
 			});
@@ -1194,7 +1197,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		auto impl = static_cast<lru_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock, [&] {
+			impl->should_lock, from_syscall, get_map_lock(), [&] {
 				return impl->lookup_and_delete(
 					key, value, from_syscall);
 			});
@@ -1203,7 +1206,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		auto impl = static_cast<stack_trace_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock, [&] {
+			impl->should_lock, from_syscall, get_map_lock(), [&] {
 				return impl->lookup_and_delete(
 					key, value, from_syscall);
 			});
@@ -1214,14 +1217,14 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		// Queue and stack take the keyless pop, and both declare
 		// should_lock = true: the handler owns their lock.
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_pop_elem(value); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
 		auto impl =
 			static_cast<stack_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_pop_elem(value); });
 	}
 	default:
@@ -1242,21 +1245,21 @@ long bpf_map_handler::map_peek_elem(void *value, bool from_syscall) const
 		auto impl =
 			static_cast<queue_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_peek_elem(value); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
 		auto impl =
 			static_cast<stack_map_impl *>(map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_peek_elem(value); });
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
 		auto impl = static_cast<bloom_filter_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock,
+			impl->should_lock, from_syscall, get_map_lock(),
 			[&] { return impl->map_peek_elem(value); });
 	}
 	default:
