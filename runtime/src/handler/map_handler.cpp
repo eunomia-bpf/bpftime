@@ -704,13 +704,14 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			"Map {} (nv_gpu_shared_array_map_impl) shared array",
 			name.c_str());
 		return make_gpu_impl.template operator()<nv_gpu_shared_array_map_impl>(
-			memory, value_size, max_entries);
+			shm_init_ctx(memory), value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
 		ensure_cuda_ctx();
 		SPDLOG_INFO("Map {} (array_map_kernel_gpu_impl) shared array",
 			    name.c_str());
 		return make_gpu_impl.template operator()<array_map_kernel_gpu_impl>(
-			memory, attr.kernel_bpf_map_id, value_size, max_entries);
+			shm_init_ctx(memory), attr.kernel_bpf_map_id, value_size,
+			max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
 		ensure_cuda_ctx();
 		auto thread_count = get_thread_count(attr);

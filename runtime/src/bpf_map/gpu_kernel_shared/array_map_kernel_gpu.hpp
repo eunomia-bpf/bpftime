@@ -5,32 +5,26 @@
  */
 #ifndef _BPFTIME_KERNEL_GPU_MAP_HPP
 #define _BPFTIME_KERNEL_GPU_MAP_HPP
-#include <bpf_map/map_common_def.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
+#include "bpftime_shm_safe.hpp"
 #include "cuda.h"
+#include <bpf_map/map_common_def.hpp>
 
 namespace bpftime
 {
 
-// implementation of array map
+// implementation of kernel-GPU shared array map
 class array_map_kernel_gpu_impl {
 	bytes_vec value_data;
 	uint32_t _value_size;
 	uint32_t _max_entries;
-	int map_fd = -1;
 	int kernel_map_id = -1;
 	bool has_kernel_map = false;
-	uint64_t cache_token = local_gpu_devptr_cache::next_token();
-
-	void *mmap_ptr;
-
-	bool init_map_fd();
+	shm_local_key local_key_{};
 
     public:
 	const static bool should_lock = false;
-	array_map_kernel_gpu_impl(
-		boost::interprocess::managed_shared_memory &memory, int km_id,
-		uint32_t value_size, uint32_t max_entries);
+	array_map_kernel_gpu_impl(const shm_init_ctx &ctx, int km_id,
+				  uint32_t value_size, uint32_t max_entries);
 	~array_map_kernel_gpu_impl();
 
 	void *elem_lookup(const void *key);
@@ -48,4 +42,4 @@ class array_map_kernel_gpu_impl {
 
 } // namespace bpftime
 
-#endif // _BPFTIME_ARRAY_MAP_HPP
+#endif // _BPFTIME_KERNEL_GPU_MAP_HPP
