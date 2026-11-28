@@ -224,14 +224,9 @@ indefinite_waiter(void *arg)
 {
 	(void)arg;
 	struct epoll_event ev[2];
-	while (!indefinite_wait_stop) {
-		long rc = raw_syscall(__NR_epoll_pwait, indefinite_wait_epfd,
-				      (long)ev, 2, -1, 0, 0);
-		/* A yielded worker reports EINTR while another notification
-		 * is being served; retry the wait. */
-		if (rc == -1 && errno == EINTR)
-			continue;
-	}
+	while (!indefinite_wait_stop)
+		raw_syscall(__NR_epoll_pwait, indefinite_wait_epfd,
+			    (long)ev, 2, -1, 0, 0);
 	return NULL;
 }
 

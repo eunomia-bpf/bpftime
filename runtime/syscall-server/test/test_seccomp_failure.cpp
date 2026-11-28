@@ -33,7 +33,6 @@ std::atomic<bool> allow_install{ false };
 // Armed on the worker thread inside its RECV wrapper.
 thread_local bool fail_worker_next_alloc = false;
 std::atomic<int> worker_allocations_before_failure{ -1 };
-std::atomic<int> seam_tgkill_rc{ 0 };
 std::atomic<bool> seam_reject_continue{ false };
 std::atomic<bool> seam_close_request{ false };
 int emulated_count = 0;
@@ -60,7 +59,7 @@ int64_t
 raw_syscall(int64_t nr, int64_t, int64_t, int64_t, int64_t, int64_t,
 	    int64_t)
 {
-	return nr == SYS_tgkill ? seam_tgkill_rc.load() : -ENOSYS;
+	return nr == SYS_tgkill ? 0 : -ENOSYS;
 }
 } // namespace seccomp
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
