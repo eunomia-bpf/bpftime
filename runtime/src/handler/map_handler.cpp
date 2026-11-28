@@ -242,7 +242,6 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
 		return nullptr;
 	shm_write_window_guard shm_window;
-	struct E { int s; bool r; ~E() { if (r) errno = s; } } e{ errno, !from_syscall };
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> const void * {
