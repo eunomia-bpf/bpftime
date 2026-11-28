@@ -10,7 +10,6 @@
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "linux/bpf.h"
-#include "platform_utils.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -69,7 +68,8 @@ thread_local int tl_map_in_map_fd_snapshot;
 template <typename T>
 constexpr bool is_percpu_map_v =
 	std::is_same_v<T, per_cpu_array_map_impl> ||
-	std::is_same_v<T, per_cpu_hash_map_impl>;
+	std::is_same_v<T, per_cpu_hash_map_impl> ||
+	std::is_same_v<T, lru_per_cpu_hash_map_impl>;
 
 template <typename T>
 constexpr bool is_lru_hash_v =
@@ -102,8 +102,9 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
 		return fn(static_cast<per_cpu_array_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
 		return fn(static_cast<per_cpu_hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return fn(static_cast<lru_per_cpu_hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
 		return fn(static_cast<stack_trace_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
@@ -175,10 +176,13 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 		result = ((value_size + 7U) & ~7U) *
 			 static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
 				 ->getncpu();
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH ||
-	    type == bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH)
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)
 		result = ((value_size + 7U) & ~7U) *
 			 static_cast<per_cpu_hash_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
+	if (type == bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<lru_per_cpu_hash_map_impl *>(map_impl_ptr.get())
 				 ->getncpu();
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
@@ -513,18 +517,23 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		init_refcnt();
 		return 0;
 	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
-		const bool lru = type == bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH;
-		if (lru && (key_size == 0 || value_size == 0 || max_entries == 0 ||
-			    (flags & BPF_F_NO_PREALLOC)))
-			return -EINVAL;
-		// Per-CPU eviction lists have a separate kernel contract.
-		if (lru && (flags & BPF_F_NO_COMMON_LRU))
-			return -ENOTSUP;
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
 		map_impl_ptr = shm_construct<per_cpu_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
-			key_size, value_size, max_entries, bpftime_possible_cpus(), lru);
+			key_size, value_size, max_entries);
+		init_refcnt();
+		return 0;
+	}
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+		if (key_size == 0 || value_size == 0 || max_entries == 0 ||
+		    (flags & BPF_F_NO_PREALLOC))
+			return -EINVAL;
+		// Per-CPU eviction lists have a separate kernel contract.
+		if (flags & BPF_F_NO_COMMON_LRU)
+			return -ENOTSUP;
+		map_impl_ptr = shm_construct<lru_per_cpu_hash_map_impl>(
+			memory, boost::interprocess::anonymous_instance, memory,
+			key_size, value_size, max_entries);
 		init_refcnt();
 		return 0;
 	}
@@ -1076,9 +1085,16 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 					key, value, from_syscall);
 			});
 	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
 		auto impl = static_cast<per_cpu_hash_map_impl *>(
+			map_impl_ptr.get());
+		return with_robust_shm_lock(
+			impl->should_lock, from_syscall, map_lock, [&] {
+				return impl->lookup_and_delete_userspace(
+					key, value, from_syscall);
+			});
+	}	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+		auto impl = static_cast<lru_per_cpu_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
 			impl->should_lock, from_syscall, map_lock, [&] {
