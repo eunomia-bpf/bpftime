@@ -50,7 +50,7 @@ class bpftime_hasher {
 // Preallocated index-chained hash map shared by HASH and PERCPU_HASH (modeled
 // on kernel/bpf/hashtab.c): O(1) slot free-list reuse with zero tombstones,
 // lock-free lookup/iteration, and 64-way striped robust_shm_mutex writes.
-class bpftime_hash_map {
+template <bool Lru> class basic_bpftime_hash_map {
     public:
 	static constexpr size_t NUM_LOCK_STRIPES = 64;
 
@@ -71,14 +71,18 @@ class bpftime_hash_map {
 	// One-store publish/unlink: a dead writer leaves chains intact, so recover.
 	mutable robust_shm_recovering_mutex _stripes[NUM_LOCK_STRIPES];
 	bytes_vec data_buffer;
-	uint64_vec lru_ages;
-	mutable std::atomic<uint64_t> lru_clock{0};
 
+	// Optional sequence counter and per-slot ages follow the fixed slot pool.
+	uint64_t *lru_data() const noexcept
+	{
+		return reinterpret_cast<uint64_t *>(raw(
+			_slots_offset + _max_element_count * _elem_stride));
+	}
 	void touch(size_t idx) const noexcept
 	{
-		if (!lru_ages.empty())
-			__atomic_store_n(const_cast<uint64_t *>(&lru_ages[idx]),
-				lru_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+		if constexpr (Lru)
+			__atomic_store_n(lru_data() + 1 + idx,
+				__atomic_add_fetch(lru_data(), 1, __ATOMIC_RELAXED),
 				__ATOMIC_RELAXED);
 	}
 
@@ -232,7 +236,7 @@ class bpftime_hash_map {
 			uint32_t state = load_state(i);
 			if ((state & 3U) != SLOT_FILLED)
 				continue;
-			uint64_t age = __atomic_load_n(&lru_ages[i], __ATOMIC_RELAXED);
+			uint64_t age = __atomic_load_n(lru_data() + 1 + i, __ATOMIC_RELAXED);
 			if (age < oldest) {
 				oldest = age;
 				victim = i;
@@ -314,8 +318,8 @@ class bpftime_hash_map {
 	}
 
     public:
-	bpftime_hash_map(managed_shared_memory &memory, size_t num_buckets,
-			 size_t key_size, size_t value_size, bool lru = false)
+	basic_bpftime_hash_map(managed_shared_memory &memory, size_t num_buckets,
+			 size_t key_size, size_t value_size)
 		: _key_size(key_size), _value_size(value_size),
 		  _slots_offset(bpftime_hasher::next_prime(num_buckets) *
 				sizeof(bucket_hdr)),
@@ -323,15 +327,13 @@ class bpftime_hash_map {
 		  _elem_stride(_val_offset + align8(value_size)),
 		  _num_buckets(bpftime_hasher::next_prime(num_buckets)),
 		  _max_element_count(num_buckets), _count(0), _alloc_cursor(0),
-		  _free_head(END_IDX), data_buffer(memory.get_segment_manager()),
-		  lru_ages(memory.get_segment_manager())
+		  _free_head(END_IDX), data_buffer(memory.get_segment_manager())
 	{
 		data_buffer.resize(
-			_slots_offset + _max_element_count * _elem_stride, 0);
+			_slots_offset + _max_element_count * _elem_stride +
+			(Lru ? (num_buckets + 1) * sizeof(uint64_t) : 0), 0);
 		for (size_t b = 0; b < _num_buckets; ++b)
 			bucket(b)->head_idx = END_IDX;
-		if (lru)
-			lru_ages.resize(num_buckets, 0);
 	}
 
 	void *get_key(size_t i) const noexcept { return slot(i) + 1; }
@@ -386,7 +388,8 @@ class bpftime_hash_map {
 							get_value(idx)) +
 							slice_offset,
 						value, slice_size);
-					touch(idx);
+					if constexpr (Lru)
+						touch(idx);
 					return 0L;
 				}
 				if (flags == FLAG_EXIST) {
@@ -425,7 +428,8 @@ class bpftime_hash_map {
 						   slice_size);
 				__atomic_store_n(&slot(claim)->next_idx, head,
 						 __ATOMIC_RELAXED);
-				touch(claim);
+				if constexpr (Lru)
+					touch(claim);
 				store_state(claim,
 					    ((gen + 1U) << 2) | SLOT_FILLED);
 				__atomic_store_n(&bh->head_idx, claim,
@@ -439,19 +443,20 @@ class bpftime_hash_map {
 	long upsert(const void *key, const void *value, uint64_t flags,
 		    bool blocking, size_t slice_offset, size_t slice_size)
 	{
+		if constexpr (!Lru)
+			return upsert_once(key, value, flags, blocking,
+						  slice_offset, slice_size);
 		// Release the inserter stripe before acquiring an eviction stripe.
-		for (int attempt = 0; attempt < 4; ++attempt) {
+		for (unsigned attempt = 0;; ++attempt) {
 			long result = upsert_once(key, value, flags, blocking,
 					  slice_offset, slice_size);
-			if (result == 0 || errno != E2BIG || lru_ages.empty())
+			if (result == 0 || errno != E2BIG)
 				return result;
-			if (attempt == 3)
+			if (!blocking && attempt == 3)
 				return errno = ENOMEM, -1;
 			if (evict_oldest(blocking) < 0 && errno != EAGAIN)
 				return -1;
 		}
-		return errno = ENOMEM, -1;
-
 	}
 
 	long erase(const void *key, void *value_out, bool blocking)
@@ -523,6 +528,9 @@ class bpftime_hash_map {
 		return _count.load(std::memory_order_acquire);
 	}
 };
+
+using bpftime_hash_map = basic_bpftime_hash_map<false>;
+using bpftime_lru_hash_map = basic_bpftime_hash_map<true>;
 
 } // namespace bpftime
 
