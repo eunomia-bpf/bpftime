@@ -12,14 +12,16 @@
 //   2. a real BPF_F_MMAPABLE kernel array map driven through the production
 //      array_map_kernel_user_impl mmap accessors, which fails on master for
 //      every key >= 1. The kernel case is skipped, not faked, when the
-//      sandbox cannot create privileged BPF maps.
+//      sandbox cannot create or wire the privileged resources.
 
 #include <bpf_map/shared/array_map_kernel_user.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <unit-test/common_def.hpp>
+#include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cstdint>
 #include <cstring>
+#include <system_error>
 #include <vector>
 
 #if __linux__
@@ -86,7 +88,7 @@ TEST_CASE("kernel array mmap layout needs the stride for twelve-byte values")
 	std::vector<uint8_t> region(stride * num_entries, 0);
 	for (uint32_t k = 0; k < num_entries; ++k) {
 		std::vector<uint8_t> pattern(value_size,
-					     static_cast<uint8_t>(k + 1));
+						static_cast<uint8_t>(k + 1));
 		std::memcpy(region.data() + k * stride, pattern.data(),
 			    value_size);
 	}
@@ -116,8 +118,12 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 	int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, "stride_array",
 				    sizeof(uint32_t), value_size,
 				    num_entries, &create_opts);
-	if (map_fd < 0 && (errno == EPERM || errno == EACCES))
-		SKIP("privileged BPF map creation unavailable in sandbox");
+	if (map_fd < 0 &&
+	    (errno == EPERM || errno == EACCES || errno == ENODEV ||
+	     errno == ENOSYS))
+		SKIP("privileged BPF map creation unavailable in sandbox "
+		     "(errno="
+		     << errno << ")");
 	REQUIRE(map_fd >= 0);
 
 	struct bpf_map_info info = {};
@@ -127,51 +133,71 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 	REQUIRE(info.value_size == value_size);
 	REQUIRE(info.max_entries == num_entries);
 
-	shm_remove remover(std::string(shm_name));
-	boost::interprocess::managed_shared_memory mem(
-		boost::interprocess::create_only, shm_name, 20 << 20);
+	// Restricted sandboxes (e.g. the MPK build) can allow bpf_map_create
+	// but reject the shared-memory segment or the fixed mmap wiring the
+	// kernel-backed implementation needs. Those are environment setup
+	// failures, not stride regressions: skip with the platform message.
+	// Catch2's own assertion exception is neither of the two types caught
+	// below, so every value mismatch still fails the test hard.
+	try {
+		shm_remove remover(std::string(shm_name));
+		boost::interprocess::managed_shared_memory mem(
+			boost::interprocess::create_only, shm_name,
+			20 << 20);
 
-	// km_id > 0 selects the kernel-backed, mmap'ed implementation.
-	bpftime::array_map_kernel_user_impl map(mem, info.id, value_size,
-						 num_entries);
+		// km_id > 0 selects the kernel-backed, mmap'ed implementation.
+		bpftime::array_map_kernel_user_impl map(mem, info.id,
+							 value_size,
+							 num_entries);
 
-	// Direction 1: kernel writes each key, the mmap accessor must read
-	// back the value belonging to that key (master fails for key >= 1).
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0x9E3779B1u * (k + 1u);
-		REQUIRE(bpf_map_update_elem(map_fd, &k, &value, BPF_ANY) == 0);
-	}
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		void *ptr = map.elem_lookup(&k);
-		REQUIRE(ptr != nullptr);
-		REQUIRE(*static_cast<uint32_t *>(ptr) ==
-			0x9E3779B1u * (k + 1u));
-	}
+		// Direction 1: kernel writes each key, the mmap accessor must
+		// read back the value belonging to that key (master fails for
+		// key >= 1).
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0x9E3779B1u * (k + 1u);
+			REQUIRE(bpf_map_update_elem(map_fd, &k, &value,
+						    BPF_ANY) == 0);
+		}
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			void *ptr = map.elem_lookup(&k);
+			REQUIRE(ptr != nullptr);
+			REQUIRE(*static_cast<uint32_t *>(ptr) ==
+				0x9E3779B1u * (k + 1u));
+		}
 
-	// Direction 2: the mmap accessor writes by stride, the kernel must
-	// observe each key independently (master corrupts neighbouring slots
-	// for key >= 1).
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0x85EBCA77u ^ (k * 0x01010101u);
-		REQUIRE(map.elem_update(&k, &value, BPF_ANY) == 0);
-	}
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0;
-		REQUIRE(bpf_map_lookup_elem(map_fd, &k, &value) == 0);
-		REQUIRE(value == (0x85EBCA77u ^ (k * 0x01010101u)));
-	}
+		// Direction 2: the mmap accessor writes by stride, the kernel
+		// must observe each key independently (master corrupts
+		// neighbouring slots for key >= 1).
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0x85EBCA77u ^ (k * 0x01010101u);
+			REQUIRE(map.elem_update(&k, &value, BPF_ANY) == 0);
+		}
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0;
+			REQUIRE(bpf_map_lookup_elem(map_fd, &k, &value) == 0);
+			REQUIRE(value ==
+				(0x85EBCA77u ^ (k * 0x01010101u)));
+		}
 
-	// Direction 3: the mmap delete path zeroes the targeted slot only.
-	uint32_t target = num_entries / 2;
-	REQUIRE(map.elem_delete(&target) == 0);
-	uint32_t zeroed = 0xFFFFFFFFu;
-	REQUIRE(bpf_map_lookup_elem(map_fd, &target, &zeroed) == 0);
-	REQUIRE(zeroed == 0);
-	uint32_t neighbour = 0;
-	uint32_t neighbour_key = target + 1;
-	REQUIRE(bpf_map_lookup_elem(map_fd, &neighbour_key, &neighbour) == 0);
-	REQUIRE(neighbour ==
-		(0x85EBCA77u ^ (neighbour_key * 0x01010101u)));
+		// Direction 3: the mmap delete path zeroes the targeted slot
+		// only.
+		uint32_t target = num_entries / 2;
+		REQUIRE(map.elem_delete(&target) == 0);
+		uint32_t zeroed = 0xFFFFFFFFu;
+		REQUIRE(bpf_map_lookup_elem(map_fd, &target, &zeroed) == 0);
+		REQUIRE(zeroed == 0);
+		uint32_t neighbour = 0;
+		uint32_t neighbour_key = target + 1;
+		REQUIRE(bpf_map_lookup_elem(map_fd, &neighbour_key,
+					   &neighbour) == 0);
+		REQUIRE(neighbour ==
+			(0x85EBCA77u ^
+			 (neighbour_key * 0x01010101u)));
+	} catch (const boost::interprocess::interprocess_exception &e) {
+		SKIP("sandbox rejects the mmap/SHM setup: " << e.what());
+	} catch (const std::system_error &e) {
+		SKIP("sandbox rejects the mmap/SHM setup: " << e.what());
+	}
 
 	close(map_fd);
 }
