@@ -39,6 +39,7 @@ set(TEST_SOURCES
     maps/test_bpftime_hash_map_concurrent.cpp
     maps/test_map_in_map_bounds.cpp
     maps/kernel_unit_tests.cpp
+    maps/test_kernel_array_map_stride.cpp
     maps/test_stack_trace_map.cpp
     maps/test_queue_map.cpp
     maps/test_stack_map.cpp

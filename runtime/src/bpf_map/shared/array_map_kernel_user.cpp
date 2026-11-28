@@ -24,6 +24,11 @@
 namespace bpftime
 {
 
+size_t kernel_array_map_elem_stride(uint32_t value_size)
+{
+	return roundup(value_size, 8);
+}
+
 static size_t bpf_map_mmap_sz(unsigned int value_sz, unsigned int max_entries)
 {
 	const long page_sz = sysconf(_SC_PAGE_SIZE);
@@ -139,7 +144,8 @@ void *array_map_kernel_user_impl::elem_lookup(const void *key)
 			SPDLOG_DEBUG("Returned ENOENT");
 			return nullptr;
 		}
-		auto result = &((uint8_t *)mmap_ptr)[key_val * _value_size];
+		auto result = &((uint8_t *)mmap_ptr)
+			[key_val * kernel_array_map_elem_stride(_value_size)];
 		SPDLOG_DEBUG("Returned value addr: {:x}", (uintptr_t)result);
 		return result;
 	}
@@ -173,7 +179,9 @@ long array_map_kernel_user_impl::elem_update(const void *key, const void *value,
 			return -1;
 		}
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
-			  &((uint8_t *)mmap_ptr)[key_val * _value_size]);
+			  &((uint8_t *)mmap_ptr)
+				  [key_val *
+				   kernel_array_map_elem_stride(_value_size)]);
 		return 0;
 	}
 	// fallback to read kernel maps
@@ -199,8 +207,10 @@ long array_map_kernel_user_impl::elem_delete(const void *key)
 			errno = ENOENT;
 			return -1;
 		}
-		memset(&((uint8_t *)mmap_ptr)[key_val * _value_size], 0,
-		       _value_size);
+		memset(&((uint8_t *)mmap_ptr)
+			       [key_val *
+				kernel_array_map_elem_stride(_value_size)],
+		       0, _value_size);
 		return 0;
 	}
 	// fallback to read kernel maps

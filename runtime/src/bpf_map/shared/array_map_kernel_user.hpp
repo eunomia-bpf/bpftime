@@ -9,6 +9,12 @@
 namespace bpftime
 {
 
+// Stride between consecutive elements in a kernel BPF_F_MMAPABLE array
+// map. The kernel lays elements out as round_up(value_size, 8) bytes
+// (kernel/bpf/arraymap.c), so every userspace access into the mmap'ed
+// region must index by this stride instead of the bare value size.
+size_t kernel_array_map_elem_stride(uint32_t value_size);
+
 // implementation of array map
 class array_map_kernel_user_impl {
 	bytes_vec value_data;
