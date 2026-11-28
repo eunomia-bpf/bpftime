@@ -170,11 +170,8 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 		status->f_type = 0x74726163;
 		return 0;
 	}
-	// Unprivileged RLIMIT_MEMLOCK raises are rejected with EPERM by the
-	// kernel. Rootless Go workloads treat this raise as advisory: report
-	// success while preserving a native read of the effective old limit,
-	// and rewrite no other prlimit64 operation. The behaviour is recorded
-	// in DECISIONS.md (rootless seccomp pass-through, PR #1015).
+	// Treat self RLIMIT_MEMLOCK raises rejected with EPERM as advisory,
+	// preserving the native old limit. See DECISIONS.md (PR #1015).
 	if (args[0] == __NR_prlimit64) {
 		int64_t rc = seccomp::raw_syscall(args[0], args[1], args[2],
 						  args[3], args[4], args[5],
@@ -198,11 +195,8 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 	// no attach/ component are involved.
 	errno = 0;
 	int64_t result;
-	// Indefinite waits are sliced so a dead seccomp notification does not
-	// block process teardown. Between slices, an indefinite wait peeks the
-	// listener and yields the worker with -EINTR once another notification
-	// is queued, keeping the fixed worker pool serviceable. See the yield
-	// below and DECISIONS.md.
+	// Slice waits to detect dead notifications and SHM teardown; indefinite
+	// waits also yield to queued notifications so the worker pool stays usable.
 #ifdef __NR_epoll_wait
 	if (args[0] == __NR_epoll_wait || args[0] == __NR_epoll_pwait) {
 #else
@@ -228,16 +222,8 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 					     .count() >= timeout))
 				break;
 			if (timeout < 0) {
-				// A no-timeout wait would otherwise hold one of
-				// the fixed workers until an event arrives. A
-				// zero-timeout poll is a non-blocking peek: it
-				// runs natively (poll is not in the notify
-				// filter) and reports a queued notification
-				// that no worker has consumed yet. Hand the
-				// worker back with -EINTR; epoll callers
-				// already handle EINTR because waits are never
-				// restarted after a signal, and the retried wait
-				// simply re-enters the filter.
+				// poll runs outside the notify filter. Return EINTR
+				// for callers to retry, freeing a worker for queued work.
 				struct pollfd pending = {listener, POLLIN, 0};
 				if (poll(&pending, 1, 0) > 0 &&
 				    (pending.revents & POLLIN))
@@ -291,13 +277,9 @@ static bool try_send_continue(int listener, uint64_t id)
 	return true;
 }
 
-// Best-effort classification, not a security boundary. The verdict reads the
-// target's argument memory (e.g. path pointers) here, then the kernel
-// re-executes the syscall under SECCOMP_USER_NOTIF_FLAG_CONTINUE with the
-// target's memory as it is at that later point. Another thread of the same
-// target can rewrite the buffer in between, so a syscall classified as
-// emulated may still run natively. seccomp_unotify(2) documents this TOCTOU
-// window; every caller shares the target process and its address space.
+// Best-effort classification, not a security boundary: another thread in the
+// same process can rewrite argument memory before FLAG_CONTINUE re-executes
+// the syscall in the kernel (the seccomp_unotify(2) TOCTOU window).
 static bool seccomp_syscall_runs_native(const int64_t *a)
 {
 	switch ((int)a[0]) {
@@ -385,9 +367,6 @@ static void start_go_seccomp_workers()
 						}
 						continue;
 					}
-					// Classification above is best-effort for the
-					// FLAG_CONTINUE TOCTOU window; see the note on
-					// seccomp_syscall_runs_native().
 					if (flag_continue_supported.load(std::memory_order_relaxed)) {
 						bool native = !bpftime_global_shm_is_initialized();
 						if (!native) {
