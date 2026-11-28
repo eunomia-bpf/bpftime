@@ -225,6 +225,10 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> const void * {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (std::is_same_v<impl_t, lru_per_cpu_hash_map_impl>) {
+				if (from_syscall && (this->flags & BPF_F_WRONLY))
+					return errno = EPERM, nullptr;
+			}
 			if constexpr (is_lru_hash_v<impl_t>) {
 				// LRU enforces BPF_F_RDONLY/WRONLY only on
 				// syscall access; helpers pass false.
@@ -289,6 +293,10 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (std::is_same_v<impl_t, lru_per_cpu_hash_map_impl>) {
+				if (from_syscall && (this->flags & BPF_F_RDONLY))
+					return errno = EPERM, -1L;
+			}
 			if constexpr (is_map_in_map_v<impl_t>) {
 				// Map in maps only support update from syscall
 				if (!from_syscall)
@@ -365,6 +373,10 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> int {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (std::is_same_v<impl_t, lru_per_cpu_hash_map_impl>) {
+				if (from_syscall && (this->flags & BPF_F_WRONLY))
+					return errno = EPERM, -1;
+			}
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> int {
@@ -399,6 +411,10 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (std::is_same_v<impl_t, lru_per_cpu_hash_map_impl>) {
+				if (from_syscall && (this->flags & BPF_F_RDONLY))
+					return errno = EPERM, -1L;
+			}
 			if constexpr (is_map_in_map_v<impl_t>) {
 				// Map in maps only support mutation from
 				// syscall
@@ -525,12 +541,33 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return 0;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
-		if (key_size == 0 || value_size == 0 || max_entries == 0 ||
-		    (flags & BPF_F_NO_PREALLOC))
+		const uint64_t allowed = BPF_F_NO_PREALLOC | BPF_F_NO_COMMON_LRU |
+			BPF_F_NUMA_NODE | BPF_F_ZERO_SEED | BPF_F_RDONLY | BPF_F_WRONLY |
+			BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG;
+		if ((flags & ~allowed) ||
+		    (flags & (BPF_F_RDONLY | BPF_F_WRONLY)) ==
+			(BPF_F_RDONLY | BPF_F_WRONLY))
 			return -EINVAL;
-		// Per-CPU eviction lists have a separate kernel contract.
+		// hashtab.c returns the kernel-internal ENOTSUPP value (524).
+		if (flags & BPF_F_NO_PREALLOC)
+			return -524;
 		if (flags & BPF_F_NO_COMMON_LRU)
 			return -ENOTSUP;
+		if (key_size == 0 || value_size == 0 || max_entries == 0 ||
+		    (flags & BPF_F_NUMA_NODE))
+			return -EINVAL;
+		const uint64_t stride = (uint64_t(value_size) + 7) & ~7ULL;
+		const uint64_t page = getpagesize();
+		const uint64_t percpu_limit = ((32768 + page - 1) / page) * page;
+		const uint64_t all_cpus = stride * std::max(1, bpftime_possible_cpus());
+		if (stride > percpu_limit || all_cpus > UINT32_MAX ||
+		    max_entries > (1ULL << 31))
+			return -E2BIG;
+		const uint64_t entry = 8 + ((uint64_t(key_size) + 7) & ~7ULL) + all_cpus;
+		const uint64_t overhead = bpftime_hasher::next_prime(max_entries) * 8ULL +
+			(uint64_t(max_entries) + 1) * 8;
+		if (overhead > SIZE_MAX || entry > (SIZE_MAX - overhead) / max_entries)
+			return -E2BIG;
 		map_impl_ptr = shm_construct<lru_per_cpu_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
@@ -1093,7 +1130,10 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 				return impl->lookup_and_delete_userspace(
 					key, value, from_syscall);
 			});
-	}	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+	}
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+		if (from_syscall && (flags & (BPF_F_RDONLY | BPF_F_WRONLY)))
+			return errno = EPERM, -1;
 		auto impl = static_cast<lru_per_cpu_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(

@@ -13,6 +13,7 @@
 #include "catch2/internal/catch_run_context.hpp"
 #include <algorithm>
 #include <random>
+#include <tuple>
 #include <handler/map_handler.hpp>
 #include "linux/bpf.h"
 
@@ -173,7 +174,9 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 		REQUIRE(map.map_update_elem(&hot, replacement, BPF_EXIST) == 0);
 		// Syscall reads preserve the helper-side recency order.
 		REQUIRE(map.map_lookup_elem(&cold, true) != nullptr);
+		errno = EDOM;
 		REQUIRE(map.map_update_elem(&fresh, replacement, BPF_NOEXIST) == 0);
+		REQUIRE(errno == EDOM);
 		REQUIRE(map.map_lookup_elem(&cold, true) == nullptr);
 		REQUIRE(errno == ENOENT);
 		auto *slots = static_cast<const uint8_t *>(map.map_lookup_elem(&fresh, true));
@@ -196,4 +199,44 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == -1);
 	REQUIRE(errno == ENOENT);
 	map.map_free(mem);
+}
+
+TEST_CASE("LRU per-CPU syscall modes and creation bounds", "[maps][lru_percpu]")
+{
+	shm_remove remover("BPFTIME_LRU_PERCPU_MODES");
+	managed_shared_memory mem(create_only, "BPFTIME_LRU_PERCPU_MODES", 2 << 20);
+	uint32_t key = 1, next;
+	uint64_t value = 42;
+	for (uint64_t mode : {BPF_F_RDONLY, BPF_F_WRONLY}) {
+		bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, 8, 2, mode,
+				    "mode", mem);
+		REQUIRE(map.map_init(mem) == 0);
+		std::vector<uint64_t> values(map.get_userspace_value_size() / 8, value);
+		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY) == 0);
+		REQUIRE(map.map_lookup_elem(&key) != nullptr);
+		bool readonly = mode == BPF_F_RDONLY;
+		REQUIRE((map.map_lookup_elem(&key, true) != nullptr) == readonly);
+		if (!readonly) REQUIRE(errno == EPERM);
+		REQUIRE(map.bpf_map_get_next_key(nullptr, &next, true) == (readonly ? 0 : -1));
+		if (!readonly) REQUIRE(errno == EPERM);
+		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY, true) == (readonly ? -1 : 0));
+		if (readonly) REQUIRE(errno == EPERM);
+		REQUIRE(map.map_lookup_and_delete_elem(&key, values.data(), true) == -1);
+		REQUIRE(errno == EPERM);
+		REQUIRE(map.map_delete_elem(&key, true) == (readonly ? -1 : 0));
+		if (readonly) REQUIRE(errno == EPERM);
+		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY) == 0);
+		REQUIRE(map.map_delete_elem(&key) == 0);
+		map.map_free(mem);
+	}
+	for (auto [size, flags, expected] : {
+		std::tuple<uint32_t, uint64_t, int>{UINT32_MAX, 0, -E2BIG},
+		{uint32_t(getpagesize() > 32768 ? getpagesize() : 32768) + 1, 0, -E2BIG},
+		{8, BPF_F_NO_PREALLOC, -524},
+		{8, BPF_F_NO_COMMON_LRU, -ENOTSUP},
+		{8, BPF_F_RDONLY | BPF_F_WRONLY, -EINVAL}}) {
+		bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, size, 2,
+				    flags, "invalid", mem);
+		REQUIRE(map.map_init(mem) == expected);
+	}
 }
