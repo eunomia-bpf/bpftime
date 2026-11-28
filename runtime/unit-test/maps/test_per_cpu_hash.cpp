@@ -13,6 +13,7 @@
 #include "catch2/internal/catch_run_context.hpp"
 #include <algorithm>
 #include <random>
+#include <handler/map_handler.hpp>
 
 using namespace boost::interprocess;
 using namespace bpftime;
@@ -143,4 +144,55 @@ TEST_CASE("Per-CPU hash helper flags preserve conditional update semantics",
 	REQUIRE(map.elem_delete(&key) == -1);
 	REQUIRE(errno == ENOENT);
 	REQUIRE(map.elem_update(&missing, &replacement, 1) == 0);
+}
+
+TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
+	  "[maps][lru_percpu]")
+{
+	shm_remove remover("BPFTIME_LRU_PERCPU_TEST");
+	managed_shared_memory mem(create_only, "BPFTIME_LRU_PERCPU_TEST", 2 << 20);
+	bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, 3, 2, 0,
+			    "sched_times", mem);
+	REQUIRE(map.map_init(mem) == 0);
+	const size_t ncpu = map.get_userspace_value_size() / 8;
+	REQUIRE(ncpu > 0);
+	std::vector<uint64_t> values(ncpu, 0x010203), out(ncpu);
+	uint32_t hot = 1, cold = 2, fresh = 3;
+	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) == 0);
+	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) == -1);
+	REQUIRE(errno == EEXIST);
+	REQUIRE(map.map_update_elem(&fresh, values.data(), BPF_EXIST, true) == -1);
+	REQUIRE(errno == ENOENT);
+	REQUIRE(map.map_update_elem(&cold, values.data(), BPF_ANY, true) == 0);
+	const uint8_t replacement[3] = {4, 5, 6};
+	ensure_on_certain_cpu<void>(sched_getcpu(), [&] {
+		int cpu = my_sched_getcpu();
+		REQUIRE(cpu >= 0);
+		REQUIRE(size_t(cpu) < ncpu);
+		REQUIRE(map.map_update_elem(&hot, replacement, BPF_EXIST) == 0);
+		// Syscall reads preserve the helper-side recency order.
+		REQUIRE(map.map_lookup_elem(&cold, true) != nullptr);
+		REQUIRE(map.map_update_elem(&fresh, replacement, BPF_NOEXIST) == 0);
+		REQUIRE(map.map_lookup_elem(&cold, true) == nullptr);
+		REQUIRE(errno == ENOENT);
+		auto *slots = static_cast<const uint8_t *>(map.map_lookup_elem(&fresh, true));
+		REQUIRE(slots != nullptr);
+		for (size_t i = 0; i < ncpu; ++i)
+			REQUIRE(std::memcmp(slots + i * 8,
+				i == size_t(cpu) ? replacement : "\0\0\0", 3) == 0);
+	});
+	REQUIRE(map.map_lookup_and_delete_elem(&hot, out.data(), true) == 0);
+	REQUIRE(map.map_lookup_elem(&hot, true) == nullptr);
+	REQUIRE(map.map_delete_elem(&hot, true) == -1);
+	REQUIRE(errno == ENOENT);
+	size_t free_memory = mem.get_free_memory();
+	for (uint32_t key = 4; key < 2000; ++key)
+		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY, true) == 0);
+	REQUIRE(mem.get_free_memory() == free_memory);
+	uint32_t key;
+	REQUIRE(map.bpf_map_get_next_key(nullptr, &key, true) == 0);
+	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == 0);
+	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == -1);
+	REQUIRE(errno == ENOENT);
+	map.map_free(mem);
 }

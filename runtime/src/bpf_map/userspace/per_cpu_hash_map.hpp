@@ -28,7 +28,7 @@ class per_cpu_hash_map_impl {
 			      uint32_t max_entries);
 	per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
-			      uint32_t max_entries, int ncpu);
+			      uint32_t max_entries, int ncpu, bool lru = false);
 	void *elem_lookup(const void *key);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);

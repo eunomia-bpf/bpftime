@@ -71,6 +71,17 @@ class bpftime_hash_map {
 	// One-store publish/unlink: a dead writer leaves chains intact, so recover.
 	mutable robust_shm_recovering_mutex _stripes[NUM_LOCK_STRIPES];
 	bytes_vec data_buffer;
+	boost::interprocess::vector<uint64_t, boost::interprocess::allocator<
+		uint64_t, managed_shared_memory::segment_manager>> lru_ages;
+	mutable std::atomic<uint64_t> lru_clock{0};
+
+	void touch(size_t idx) const noexcept
+	{
+		if (!lru_ages.empty())
+			__atomic_store_n(const_cast<uint64_t *>(&lru_ages[idx]),
+				lru_clock.fetch_add(1, std::memory_order_relaxed) + 1,
+				__ATOMIC_RELAXED);
+	}
 
 	uint8_t *raw(size_t off) const noexcept
 	{
@@ -195,6 +206,64 @@ class bpftime_hash_map {
 		}
 	}
 
+	// Called while the existing bucket stripe is held.
+	long unlink_slot(size_t b, uint32_t prev, uint32_t idx, void *value_out)
+	{
+		auto *bh = bucket(b);
+		const uint32_t next = __atomic_load_n(&slot(idx)->next_idx,
+						    __ATOMIC_RELAXED);
+		if (value_out)
+			bytes_read_atomic(value_out, get_value(idx), _value_size);
+		__atomic_store_n(prev == END_IDX ? &bh->head_idx :
+				 &slot(prev)->next_idx, next, __ATOMIC_RELEASE);
+		__atomic_store_n(&bh->del_gen,
+			__atomic_load_n(&bh->del_gen, __ATOMIC_RELAXED) + 1U,
+			__ATOMIC_RELEASE);
+		store_state(idx, (((load_state(idx) >> 2) + 1U) << 2) | SLOT_FREE);
+		free_slot(idx);
+		_count.fetch_sub(1, std::memory_order_acq_rel);
+		return 0L;
+	}
+
+	long evict_oldest(bool blocking)
+	{
+		uint32_t victim = END_IDX, generation = 0;
+		uint64_t oldest = UINT64_MAX;
+		for (size_t i = 0; i < _max_element_count; ++i) {
+			uint32_t state = load_state(i);
+			if ((state & 3U) != SLOT_FILLED)
+				continue;
+			uint64_t age = __atomic_load_n(&lru_ages[i], __ATOMIC_RELAXED);
+			if (age < oldest) {
+				oldest = age;
+				victim = i;
+				generation = state;
+			}
+		}
+		if (victim == END_IDX)
+			return errno = ENOMEM, -1;
+		// Keys may be concurrently reused; atomic reads plus the generation
+		// check under the victim stripe keep unlinking on the right bucket.
+		size_t hash = 0;
+		auto *key = static_cast<const uint8_t *>(get_key(victim));
+		for (size_t i = 0; i < _key_size; ++i)
+			hash = hash * 31 + __atomic_load_n(&key[i], __ATOMIC_RELAXED);
+		const size_t b = hash % _num_buckets;
+		return with_robust_shm_lock(true, blocking,
+			_stripes[b % NUM_LOCK_STRIPES], [&]() -> long {
+				if (load_state(victim) != generation)
+					return errno = EAGAIN, -1;
+				uint32_t prev = END_IDX;
+				for (uint32_t i = __atomic_load_n(&bucket(b)->head_idx,
+					__ATOMIC_RELAXED); i != END_IDX;
+					prev = i, i = slot(i)->next_idx) {
+					if (i == victim)
+						return unlink_slot(b, prev, i, nullptr);
+				}
+				return errno = EAGAIN, -1;
+			}, "bpftime_hash_map_lru");
+	}
+
 	// value_out, when set, receives the value read before the slot state is
 	// rechecked, so a concurrent delete and slot reuse restarts the walk.
 	size_t find_slot(const void *key,
@@ -247,7 +316,7 @@ class bpftime_hash_map {
 
     public:
 	bpftime_hash_map(managed_shared_memory &memory, size_t num_buckets,
-			 size_t key_size, size_t value_size)
+			 size_t key_size, size_t value_size, bool lru = false)
 		: _key_size(key_size), _value_size(value_size),
 		  _slots_offset(bpftime_hasher::next_prime(num_buckets) *
 				sizeof(bucket_hdr)),
@@ -255,12 +324,15 @@ class bpftime_hash_map {
 		  _elem_stride(_val_offset + align8(value_size)),
 		  _num_buckets(bpftime_hasher::next_prime(num_buckets)),
 		  _max_element_count(num_buckets), _count(0), _alloc_cursor(0),
-		  _free_head(END_IDX), data_buffer(memory.get_segment_manager())
+		  _free_head(END_IDX), data_buffer(memory.get_segment_manager()),
+		  lru_ages(memory.get_segment_manager())
 	{
 		data_buffer.resize(
 			_slots_offset + _max_element_count * _elem_stride, 0);
 		for (size_t b = 0; b < _num_buckets; ++b)
 			bucket(b)->head_idx = END_IDX;
+		if (lru)
+			lru_ages.resize(num_buckets, 0);
 	}
 
 	void *get_key(size_t i) const noexcept { return slot(i) + 1; }
@@ -268,11 +340,13 @@ class bpftime_hash_map {
 	{
 		return raw(_slots_offset + i * _elem_stride + _val_offset);
 	}
-	void *elem_lookup(const void *key) const noexcept
+	void *elem_lookup(const void *key, bool mark_used = false) const noexcept
 	{
 		if (key == nullptr)
 			return nullptr;
 		const size_t idx = find_slot(key);
+		if (idx < _max_element_count && mark_used)
+			touch(idx);
 		return idx < _max_element_count ? get_value(idx) : nullptr;
 	}
 	bool elem_lookup_copy(const void *key, void *value_out) const noexcept
@@ -281,7 +355,8 @@ class bpftime_hash_map {
 		       find_slot(key, value_out) < _max_element_count;
 	}
 
-	long upsert(const void *key, const void *value, uint64_t flags,
+    private:
+	long upsert_once(const void *key, const void *value, uint64_t flags,
 		    bool blocking, size_t slice_offset, size_t slice_size)
 	{
 		if (key == nullptr || value == nullptr) {
@@ -312,6 +387,7 @@ class bpftime_hash_map {
 							get_value(idx)) +
 							slice_offset,
 						value, slice_size);
+					touch(idx);
 					return 0L;
 				}
 				if (flags == FLAG_EXIST) {
@@ -350,6 +426,7 @@ class bpftime_hash_map {
 						   slice_size);
 				__atomic_store_n(&slot(claim)->next_idx, head,
 						 __ATOMIC_RELAXED);
+				touch(claim);
 				store_state(claim,
 					    ((gen + 1U) << 2) | SLOT_FILLED);
 				__atomic_store_n(&bh->head_idx, claim,
@@ -357,6 +434,23 @@ class bpftime_hash_map {
 				return 0L;
 			},
 			"bpftime_hash_map");
+	}
+
+    public:
+	long upsert(const void *key, const void *value, uint64_t flags,
+		    bool blocking, size_t slice_offset, size_t slice_size)
+	{
+		// Release the inserter stripe before acquiring an eviction stripe.
+		for (int attempt = 0; attempt < 4; ++attempt) {
+			long result = upsert_once(key, value, flags, blocking,
+					  slice_offset, slice_size);
+			if (result == 0 || errno != E2BIG || lru_ages.empty())
+				return result;
+			if (evict_oldest(blocking) < 0 && errno != EAGAIN)
+				return -1;
+		}
+		return errno = ENOMEM, -1;
+
 	}
 
 	long erase(const void *key, void *value_out, bool blocking)
@@ -382,34 +476,7 @@ class bpftime_hash_map {
 					if (!bytes_equal_atomic(get_key(idx),
 								key, _key_size))
 						continue;
-					const uint32_t nxt = __atomic_load_n(
-						&slot(idx)->next_idx,
-						__ATOMIC_RELAXED);
-					if (value_out != nullptr)
-						bytes_read_atomic(
-							value_out,
-							get_value(idx),
-							_value_size);
-					__atomic_store_n(
-						prev == END_IDX ?
-							&bh->head_idx :
-							&slot(prev)->next_idx,
-						nxt, __ATOMIC_RELEASE);
-					__atomic_store_n(
-						&bh->del_gen,
-						__atomic_load_n(
-							&bh->del_gen,
-							__ATOMIC_RELAXED) +
-							1U,
-						__ATOMIC_RELEASE);
-					store_state(
-						idx,
-						(((load_state(idx) >> 2) + 1U)
-						 << 2) | SLOT_FREE);
-					free_slot(idx);
-					_count.fetch_sub(
-						1, std::memory_order_acq_rel);
-					return 0L;
+					return unlink_slot(b, prev, idx, value_out);
 				}
 				errno = ENOENT;
 				return -1L;
