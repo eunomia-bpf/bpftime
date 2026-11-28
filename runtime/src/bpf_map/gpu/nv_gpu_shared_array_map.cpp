@@ -63,11 +63,6 @@ resolve_gpu_shared_array_agent_local(shm_local_key key,
 	return g_gpu_shared_array_local_table.get_or_init(
 		key,
 		[&](gpu_shared_array_local_entry &out) -> bool {
-			out.is_owner = false;
-			out.cuda_ctx = nullptr;
-			out.agent_stream = nullptr;
-			out.mapped_ptr = 0;
-
 			if (auto err = cuInit(0); err != CUDA_SUCCESS) {
 				SPDLOG_ERROR("cuInit failed: {}", (int)err);
 				errno = EINVAL;
@@ -241,7 +236,6 @@ nv_gpu_shared_array_map_impl::nv_gpu_shared_array_map_impl(
 				local_key_,
 				[&](gpu_shared_array_local_entry &out) -> bool {
 					out.cuda_ctx = owner_ctx;
-					out.agent_stream = nullptr;
 					out.mapped_ptr = server_gpu_shared_mem;
 					out.is_owner = true;
 					return true;

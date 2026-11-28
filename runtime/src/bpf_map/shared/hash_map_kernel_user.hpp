@@ -12,9 +12,7 @@ namespace bpftime
 {
 
 class hash_map_kernel_user_impl {
-	uint32_t _key_size = 0;
 	uint32_t _value_size = 0;
-	bytes_vec key_vec;
 	bytes_vec value_vec;
 	int kernel_map_id = -1;
 	shm_local_key local_key_{};

@@ -58,8 +58,7 @@ int resolve_kernel_hash_fd(shm_local_key key, int kernel_map_id)
 
 hash_map_kernel_user_impl::hash_map_kernel_user_impl(const shm_init_ctx &ctx,
 						     int km_id)
-	: key_vec(1, ctx.segment_manager()),
-	  value_vec(1, ctx.segment_manager()), kernel_map_id(km_id)
+	: value_vec(1, ctx.segment_manager()), kernel_map_id(km_id)
 {
 	if (kernel_map_id > 0) {
 		int fd = bpf_map_get_fd_by_id(kernel_map_id);
@@ -70,10 +69,7 @@ hash_map_kernel_user_impl::hash_map_kernel_user_impl(const shm_init_ctx &ctx,
 				bpf_obj_get_info_by_fd(fd, &info, &info_len);
 			close(fd);
 			if (rc == 0) {
-				_key_size = info.key_size;
 				_value_size = info.value_size;
-				if (_key_size > 0)
-					key_vec.resize(_key_size);
 				if (_value_size > 0)
 					value_vec.resize(_value_size);
 			}
@@ -120,7 +116,7 @@ int hash_map_kernel_user_impl::map_get_next_key(const void *key, void *next_key)
 hash_map_kernel_user_impl::~hash_map_kernel_user_impl()
 {
 	g_kernel_hash_local_table.evict(local_key_, cleanup_kernel_hash_local);
-	release_local_key(key_vec.get_allocator().get_segment_manager(),
+	release_local_key(value_vec.get_allocator().get_segment_manager(),
 			  local_key_);
 }
 
