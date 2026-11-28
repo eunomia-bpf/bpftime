@@ -29,6 +29,7 @@ set(TEST_SOURCES
     maps/test_lpm_trie_map.cpp
     maps/test_ringbuf_map.cpp
     maps/test_ringbuf_reserve.cpp
+    maps/test_ringbuf_protocol_conformance.cpp
     maps/test_lpm_trie_inline_value.cpp
     maps/test_lpm_trie_lockfree.cpp
     maps/test_map_lock_dead_owner.cpp
