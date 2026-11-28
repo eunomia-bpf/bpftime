@@ -397,15 +397,13 @@ may cross the syscall-server / attach boundary.
 - Do not over-test. Add concise, high-signal regression tests that exercise the
   real failure mode; avoid large mock or scaffolding setups, and do not re-test
   wiring, incidental defaults, or behavior that already has coverage.
-- **New mechanisms need a maintainer's agreement first.** Before writing a
-  new lock or other synchronization primitive, a new shared-memory layout or
-  attach path, a new thread, constructor, environment variable or protocol, or
-  a change of more than about 100 production lines, describe the problem and
-  the approach and get a maintainer's agreement. Submit changes directly as
-  pull requests; an issue is not a prerequisite. Describe the design and any
-  open questions in the pull request, and link or record the agreement there.
-  A maintainer's pull-request comment is sufficient; approvals already
-  recorded in an issue or pull-request comment remain valid.
+- **New mechanisms go straight to a pull request.** A new lock or other
+  synchronization primitive, a new shared-memory layout or attach path, a new
+  thread, constructor, environment variable or protocol, or a change of more
+  than about 100 production lines is opened directly as a pull request. Its
+  description states the problem, the approach and the question for the
+  maintainer, and a maintainer agrees or chooses on that pull request. An issue
+  first is optional (`DECISIONS.md`, 2026-11-28).
 - **Alternative designs in reviews are options.** A review that suggests a
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
@@ -420,5 +418,5 @@ Before opening or updating a pull request, self-review against this checklist:
 3. Is there any over-testing (boilerplate, mocks, or duplicated coverage)?
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
-6. Does it reverse an entry in `DECISIONS.md`, or add a new
-   mechanism without recorded maintainer agreement?
+6. Does it reverse an entry in `DECISIONS.md`? For a new mechanism, does the
+   description state the design and the question for the maintainer?

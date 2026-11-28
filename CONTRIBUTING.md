@@ -53,8 +53,9 @@ guidelines:
 ### DOs
 
 * **DO** keep each pull request focused on one root cause or cohesive capability
-(splitting broad changes into separate atomic pull requests when needed). Use the
-Pull Request Template; link a related issue or discussion if one exists.
+(splitting broad Issues into separate atomic pull requests when needed). A pull
+request can be opened directly; when it addresses an existing issue, link it. You can
+follow the Pull Request Template for this.
 
 * **DO** follow our [Coding and Style](#style-guidelines) guidelines, and keep code
 changes as small as possible.
@@ -73,6 +74,8 @@ a section for it.
 * **DO** check for additional occurrences of the same problem in other parts of the
 codebase before submitting your PR.
 
+* **DO** link the issue you are addressing, when there is one.
+
 * **DO** write a good description for your pull request. More detail is better.
 Describe *why* the change is being made and *why* you have chosen a particular solution.
 Describe any manual testing you performed to validate your change.
@@ -81,8 +84,8 @@ Describe any manual testing you performed to validate your change.
 
 * **DO NOT** bundle orthogonal changes into one PR (**one PR, one thing**). Keep a change together with its own tests and documentation, and never combine unrelated changes with `and` (such as distinct bug fixes, refactors, dependency updates, or unrelated CI changes); split independent work into separate atomic PRs against `master`.
 
-> Submitting a pull request is not a guarantee it will be approved.
-> The change must meet our high bar for code quality, architecture and performance.
+> A pull request, opened with or without an issue, is merged once it meets our high bar
+> for code quality, architecture and performance.
 
 ## Making changes to the code
 
