@@ -1,6 +1,9 @@
 #ifndef _COMMON_DEF_HPP
 #define _COMMON_DEF_HPP
-#include "bpftime_config.hpp"
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #if defined(__linux__)
@@ -10,34 +13,77 @@
 #include <boost/interprocess/shared_memory_object.hpp>
 
 #if defined(__linux__)
+// Number of online processors, with an explicit failure instead of a silent
+// -1 that would otherwise wrap into a huge uint32_t at the call sites.
+static inline uint32_t online_cpu_count()
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (n < 0)
+		throw std::runtime_error(
+			std::string("sysconf(_SC_NPROCESSORS_ONLN) failed: ") +
+			std::strerror(errno));
+	return static_cast<uint32_t>(n);
+}
+
 // CPUs this process is actually allowed to run on. Per-cpu map tests pin
 // themselves to specific CPUs, but a container/cgroup cpuset may expose a
 // host with sparse or reduced affinity while sysconf(_SC_NPROCESSORS_ONLN)
 // still reports the host count. Iterating only this list keeps
 // sched_setaffinity targets valid; on an unrestricted system it is 0..ncpu-1.
+//
+// The mask is allocated dynamically from _SC_NPROCESSORS_CONF instead of a
+// fixed-size cpu_set_t: a kernel affinity mask wider than CPU_SETSIZE makes
+// the fixed syscall fail with EINVAL, and silently falling back to the
+// sysconf list would recreate the original restricted-affinity test failure.
+// Any setup error is reported with a diagnostic rather than guessed at.
 static inline std::vector<int> allowed_test_cpus()
 {
-	std::vector<int> cpus;
-	cpu_set_t set;
-	if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-		for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-			if (CPU_ISSET(cpu, &set))
-				cpus.push_back(cpu);
+	long conf = sysconf(_SC_NPROCESSORS_CONF);
+	if (conf < 0)
+		throw std::runtime_error(
+			std::string("sysconf(_SC_NPROCESSORS_CONF) failed: ") +
+			std::strerror(errno));
+	const int max_cpus = static_cast<int>(conf);
+	const size_t set_size = CPU_ALLOC_SIZE(max_cpus);
+	cpu_set_t *set = CPU_ALLOC(max_cpus);
+	if (set == nullptr)
+		throw std::runtime_error(
+			"CPU_ALLOC failed: cannot allocate affinity mask");
+	if (sched_getaffinity(0, set_size, set) != 0) {
+		int err = errno;
+		CPU_FREE(set);
+		throw std::runtime_error(
+			std::string("sched_getaffinity failed: ") +
+			std::strerror(err));
 	}
-	if (cpus.empty()) {
-		int n = sysconf(_SC_NPROCESSORS_ONLN);
-		for (int cpu = 0; cpu < n; ++cpu)
+	std::vector<int> cpus;
+	for (int cpu = 0; cpu < max_cpus; ++cpu) {
+		if (CPU_ISSET_S(cpu, set_size, set))
 			cpus.push_back(cpu);
 	}
+	CPU_FREE(set);
+	if (cpus.empty())
+		throw std::runtime_error(
+			"sched_getaffinity returned an empty CPU set");
 	return cpus;
 }
 #else
+static inline uint32_t online_cpu_count()
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (n < 0)
+		throw std::runtime_error(
+			std::string("sysconf(_SC_NPROCESSORS_ONLN) failed: ") +
+			std::strerror(errno));
+	return static_cast<uint32_t>(n);
+}
+
 static inline std::vector<int> allowed_test_cpus()
 {
 	std::vector<int> cpus;
-	int n = sysconf(_SC_NPROCESSORS_ONLN);
-	for (int cpu = 0; cpu < n; ++cpu)
-		cpus.push_back(cpu);
+	uint32_t n = online_cpu_count();
+	for (uint32_t cpu = 0; cpu < n; ++cpu)
+		cpus.push_back(static_cast<int>(cpu));
 	return cpus;
 }
 #endif

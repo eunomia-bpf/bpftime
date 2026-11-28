@@ -23,7 +23,7 @@ TEST_CASE("Test basic operations of array map")
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
 	const auto cpus = allowed_test_cpus();
 	REQUIRE_FALSE(cpus.empty());
-	uint32_t ncpu = std::max<uint32_t>(sysconf(_SC_NPROCESSORS_ONLN), static_cast<uint32_t>(cpus.back() + 1));
+	uint32_t ncpu = std::max<uint32_t>(online_cpu_count(), static_cast<uint32_t>(cpus.back() + 1));
 
 	SECTION("Test writing from helpers, and read from userspace")
 	{
@@ -42,8 +42,17 @@ TEST_CASE("Test basic operations of array map")
 		}
 		for (uint32_t i = 0; i < 10; i++) {
 			uint64_t *p = (uint64_t *)map.elem_lookup_userspace(&i);
-			for (uint32_t j : cpus) {
-				REQUIRE(p[j] == ((((uint64_t)i) << 32) | j));
+			// Verify every value column independently of which CPUs
+			// this container lets us pin to: pinnable CPUs hold the
+			// helper-written value, every other column stays zero.
+			for (uint32_t j = 0; j < ncpu; ++j) {
+				uint64_t expected =
+					(std::find(cpus.begin(), cpus.end(),
+						   static_cast<int>(j)) !=
+					 cpus.end())
+					? ((((uint64_t)i) << 32) | j)
+					: 0;
+				REQUIRE(p[j] == expected);
 			}
 		}
 	}
