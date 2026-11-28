@@ -7,7 +7,7 @@
 #if __linux__
 #include "synthetic_kallsyms.hpp"
 #include <string>
-#include <vector>
+#include <set>
 
 TEST_CASE("synthetic /proc/kallsyms table is parseable", "[syscall][kallsyms]")
 {
@@ -98,25 +98,22 @@ TEST_CASE("rewritten addresses are distinct", "[syscall][kallsyms]")
 {
 	// Aliasing two symbols onto one address makes an address-to-symbol
 	// lookup return an unrelated name.
-	const std::string hidden =
-		"0000000000000000 T alpha\n"
-		"0000000000000000 T beta\n"
-		"0000000000000000 T gamma\n";
+	std::string hidden = "0000000000000000 T x86_fsbase_write_task\n"
+			     "0000000000000000 T tls_set\n";
+	// Reach and cross both adjacent reserved slots in the ordinary sequence.
+	for (size_t i = 0; i < 8000; ++i)
+		hidden += "0000000000000000 T symbol_" + std::to_string(i) + "\n";
 	const std::string rewritten =
 		bpftime::synthetic_kallsyms_from_real(hidden);
-	std::vector<std::string> addresses;
+	std::set<std::string> addresses;
 	size_t pos = 0;
 	while (pos < rewritten.size()) {
 		size_t end = rewritten.find('\n', pos);
-		if (end == std::string::npos)
-			end = rewritten.size();
-		addresses.push_back(rewritten.substr(pos, 16));
+		REQUIRE(end != std::string::npos);
+		REQUIRE(addresses.insert(rewritten.substr(pos, 16)).second);
 		pos = end + 1;
 	}
-	REQUIRE(addresses.size() == 3);
-	REQUIRE(addresses[0] != addresses[1]);
-	REQUIRE(addresses[1] != addresses[2]);
-	REQUIRE(addresses[0] != addresses[2]);
+	REQUIRE(addresses.size() == 8002);
 }
 
 TEST_CASE("only /proc/kallsyms routes to the synthetic table",

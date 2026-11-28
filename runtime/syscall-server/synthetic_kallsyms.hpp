@@ -95,7 +95,7 @@ inline std::string synthetic_kallsyms_from_real(std::string_view real)
 			address = next;
 			next += 0x100;
 			// Skip the two fixed slots so no other symbol aliases them.
-			if (next == SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR ||
+			while (next == SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR ||
 			    next == SYNTHETIC_ARM64_TLS_SET_ADDR)
 				next += 0x100;
 		}
