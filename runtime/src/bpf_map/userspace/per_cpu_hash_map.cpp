@@ -24,9 +24,9 @@ per_cpu_hash_map_impl::per_cpu_hash_map_impl(
 
 per_cpu_hash_map_impl::per_cpu_hash_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
-	uint32_t value_size, uint32_t max_entries, int ncpu)
+	uint32_t value_size, uint32_t max_entries, int ncpu, bool lru)
 	: impl(memory, max_entries, key_size,
-	       size_t((value_size + 7U) & ~7U) * std::max(1, ncpu)),
+	       size_t((value_size + 7U) & ~7U) * std::max(1, ncpu), lru),
 	  value_size(value_size), ncpu(std::max(1, ncpu))
 {
 	SPDLOG_DEBUG(
@@ -45,7 +45,7 @@ void *per_cpu_hash_map_impl::elem_lookup(const void *key)
 		errno = EINVAL;
 		return nullptr;
 	}
-	void *base = impl.elem_lookup(key);
+	void *base = impl.elem_lookup(key, true);
 	if (base == nullptr) {
 		errno = ENOENT;
 		return nullptr;
