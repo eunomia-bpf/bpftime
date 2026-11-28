@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -211,6 +212,25 @@ passthrough_worker(void *arg)
 		    raw_syscall(__NR_unlinkat, AT_FDCWD, (long)path, 0, 0, 0, 0) != 0 ||
 		    raw_syscall(__NR_epoll_pwait, worker_epfd, (long)ev, 2, 1, 0, 0) != 0)
 			return (void *)1;
+	}
+	return NULL;
+}
+
+static int indefinite_wait_epfd;
+static volatile int indefinite_wait_stop;
+
+static void *
+indefinite_waiter(void *arg)
+{
+	(void)arg;
+	struct epoll_event ev[2];
+	while (!indefinite_wait_stop) {
+		long rc = raw_syscall(__NR_epoll_pwait, indefinite_wait_epfd,
+				      (long)ev, 2, -1, 0, 0);
+		/* A yielded worker reports EINTR while another notification
+		 * is being served; retry the wait. */
+		if (rc == -1 && errno == EINTR)
+			continue;
 	}
 	return NULL;
 }
@@ -532,6 +552,71 @@ main(int argc, char **argv)
 				      (long)&lim, (long)&old, 0, 0);
 		report("prlimit_memlock",
 		       rc == 0 && old.rlim_cur != 0xdeadbeefUL, errno);
+	}
+	/* Pool starvation guard: eight indefinite epoll waits pin every
+	 * seccomp notification worker. A ninth notification (the bpf()
+	 * below) must still be served. Each sliced wait peeks the listener
+	 * between 1 ms slices and yields with EINTR when work is queued, so
+	 * one waiter frees a worker; without the yield this bpf() would hang
+	 * until an event arrived. */
+	{
+		enum { WAITER_COUNT = 8 };
+		indefinite_wait_epfd =
+			(int)raw_syscall(__NR_epoll_create1, 0, 0, 0, 0, 0, 0);
+		int wakefd = eventfd(0, EFD_CLOEXEC);
+		int yield_ok = indefinite_wait_epfd >= 0 && wakefd >= 0;
+		pthread_t waiters[WAITER_COUNT];
+		struct epoll_event registered = {
+			.events = EPOLLIN,
+			.data.fd = wakefd,
+		};
+		if (yield_ok &&
+		    epoll_ctl(indefinite_wait_epfd, EPOLL_CTL_ADD, wakefd,
+			      &registered) != 0)
+			yield_ok = 0;
+		int started = 0;
+		for (int t = 0; yield_ok && t < WAITER_COUNT; t++) {
+			if (pthread_create(&waiters[t], NULL,
+					   indefinite_waiter, NULL) == 0)
+				started++;
+			else
+				yield_ok = 0;
+		}
+		if (yield_ok) {
+			/* Let every waiter enter and pin a worker. */
+			usleep(300 * 1000);
+			struct timespec deadline;
+			clock_gettime(CLOCK_MONOTONIC, &deadline);
+			deadline.tv_sec += 10;
+			int ninth_fd = bpf_map_create(BPF_MAP_TYPE_HASH,
+						     sizeof(uint32_t),
+						     sizeof(uint64_t), 4);
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			int in_time = now.tv_sec < deadline.tv_sec ||
+					  (now.tv_sec == deadline.tv_sec &&
+					   now.tv_nsec <= deadline.tv_nsec);
+			yield_ok = ninth_fd >= 0 && in_time;
+			if (ninth_fd >= 0)
+				close(ninth_fd);
+		}
+		indefinite_wait_stop = 1;
+		if (wakefd >= 0) {
+			uint64_t one = 1;
+			ssize_t wr = write(wakefd, &one, sizeof(one));
+			(void)wr;
+		}
+		for (int t = 0; t < started; t++) {
+			void *rv = (void *)1;
+			if (pthread_join(waiters[t], &rv) != 0 || rv != NULL)
+				yield_ok = 0;
+		}
+		if (wakefd >= 0)
+			close(wakefd);
+		if (indefinite_wait_epfd >= 0)
+			raw_syscall(__NR_close, indefinite_wait_epfd, 0, 0, 0, 0,
+				    0);
+		report("epoll_waiter_yield", yield_ok, errno);
 	}
 	{
 		worker_epfd = (int)raw_syscall(__NR_epoll_create1, 0, 0, 0, 0, 0, 0);
