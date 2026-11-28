@@ -235,6 +235,7 @@ TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 	CHECK(outcome.checks.at("mmap_ringbuf_map") == 0);
 	CHECK(outcome.checks.at("ioctl_perf_event_enable") == 0);
 	CHECK(outcome.checks.at("prlimit_memlock") == 0);
+	CHECK(outcome.checks.at("epoll_waiter_yield") == 0);
 	CHECK(outcome.checks.at("native_passthrough_workers") == 0);
 }
 
