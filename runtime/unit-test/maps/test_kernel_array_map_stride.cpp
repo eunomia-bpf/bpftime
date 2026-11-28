@@ -22,6 +22,7 @@
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #if __linux__
@@ -82,12 +83,16 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 	// Only the segment creation is allowed to skip, and only for real
 	// resource errors. Everything below is production behavior and must
 	// fail the test rather than be hidden by a skip.
-	boost::interprocess::managed_shared_memory *mem_ptr = nullptr;
+	std::unique_ptr<boost::interprocess::managed_shared_memory> mem_holder;
 	try {
-		shm_remove remover(std::string(shm_name));
-		mem_ptr = new boost::interprocess::managed_shared_memory(
-			boost::interprocess::create_only, shm_name.c_str(),
-			20 << 20);
+		// Brace initialization is required: parentheses here parse as
+		// a function declaration (most vexing parse), which would
+		// create no remover and leak the 20 MiB segment every run.
+		shm_remove remover{ std::string(shm_name) };
+		mem_holder =
+			std::make_unique<boost::interprocess::managed_shared_memory>(
+				boost::interprocess::create_only,
+				shm_name.c_str(), 20 << 20);
 	} catch (const boost::interprocess::interprocess_exception &e) {
 		const int ec = e.get_native_error();
 		if (ec == EACCES || ec == ENOSPC)
@@ -95,7 +100,7 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 			     << e.what());
 		throw; // any other error (e.g. EEXIST bug) must fail
 	}
-	auto &mem = *mem_ptr;
+	auto &mem = *mem_holder;
 
 	// km_id > 0 selects the kernel-backed, mmap'ed implementation.
 	// Scope the map inside its own block so its destructor (and any
@@ -151,7 +156,8 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 			 (neighbour_key * 0x01010101u)));
 	} // map destructor runs here, before the segment is deleted.
 
-	delete mem_ptr;
+	// mem_holder destructor runs here, after the map's inner block;
+	// the remover's destructor then unlinks the segment name.
 	close(map_fd);
 }
 #endif
