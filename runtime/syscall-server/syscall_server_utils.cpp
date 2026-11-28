@@ -102,28 +102,12 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	return true;
 }
 
-// The full real /proc/kallsyms body with every address replaced by a nonzero
-// synthetic one.
-//
-// The names matter as much as the addresses: a tracer resolves a kernel
-// symbol by name before it falls back to scanning tracefs. ebpfmanager looks
-// up "__sys_connect" in the symbol table and, when that lookup fails, opens
-// /sys/kernel/tracing/available_filter_functions, which an unprivileged
-// container without a mounted tracefs does not have. Serving only the curated
-// table therefore fails every real symbol lookup.
-//
-// Built only while the real file hides its addresses: a privileged kernel's
-// file is served unchanged, because fabricated addresses would make every
-// address-to-symbol lookup in the traced process wrong.
-//
-// The read happens with RTLD_NEXT symbols for the same reason as
-// read_real_tracepoint_id above, and it must not be the first use of this
-// table: it issues openat/read/close, which on the rootless path are
-// themselves trapped by the seccomp filter. A call from inside a seccomp
-// notification would raise a nested notification and deadlock, so
-// build_synthetic_kallsyms_table() runs during prewarm, before the filter
-// exists, and get_synthetic_file_content() only reads the result.
-std::string g_rewritten_real_kallsyms;
+// Read and rewrite the real symbol names on the first kallsyms request.
+// Rootless seccomp dispatch uses notification workers created before the
+// filter; RTLD_NEXT reads on those workers reach the real file directly.
+// Notification workers can still read this during process exit.
+// Keep the immutable table alive until the OS reclaims the process.
+std::string *g_rewritten_real_kallsyms = nullptr;
 std::once_flag g_rewritten_real_kallsyms_built;
 
 std::string read_and_rewrite_real_kallsyms()
@@ -142,43 +126,47 @@ std::string read_and_rewrite_real_kallsyms()
 		return {};
 	std::string body;
 	char buffer[65536];
-	for (;;) {
-		ssize_t n = next_read(fd, buffer, sizeof(buffer));
-		if (n > 0) {
-			body.append(buffer, static_cast<size_t>(n));
-			continue;
+	bool read_failed = false;
+	try {
+		for (;;) {
+			ssize_t n = next_read(fd, buffer, sizeof(buffer));
+			if (n > 0) {
+				body.append(buffer, static_cast<size_t>(n));
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			read_failed = n < 0;
+			break;
 		}
-		if (n < 0 && errno == EINTR)
-			continue;
-		break;
+	} catch (...) {
+		next_close(fd);
+		throw;
 	}
 	next_close(fd);
+	if (read_failed)
+		return {};
 	if (body.empty() || !bpftime::kallsyms_addresses_hidden(body))
 		return {};
 	return bpftime::synthetic_kallsyms_from_real(body);
 }
 
-} // namespace
-
-void build_synthetic_kallsyms_table() noexcept
+const std::string *rewritten_real_kallsyms() noexcept
 {
-	std::call_once(g_rewritten_real_kallsyms_built, [] {
-		try {
-			g_rewritten_real_kallsyms =
-				read_and_rewrite_real_kallsyms();
-		} catch (...) {
-			g_rewritten_real_kallsyms.clear();
-		}
-	});
-}
-
-namespace {
-
-const std::string &rewritten_real_kallsyms()
-{
-	// Prewarm normally built it. Building here is still correct for a
-	// process that never prewarmed (no BPFTIME_GO_SECCOMP, so no filter).
-	build_synthetic_kallsyms_table();
+	try {
+		std::call_once(g_rewritten_real_kallsyms_built, [] {
+			try {
+				auto rewritten = read_and_rewrite_real_kallsyms();
+				if (!rewritten.empty())
+					g_rewritten_real_kallsyms =
+						new std::string(std::move(rewritten));
+			} catch (...) {
+				// Keep the curated fallback after a failed first read.
+			}
+		});
+	} catch (...) {
+		// Preserve the real-file fallback if cache initialization fails.
+	}
 	return g_rewritten_real_kallsyms;
 }
 
@@ -754,17 +742,10 @@ get_synthetic_file_content(const std::filesystem::path &path)
 	// while the real file hides them. An explicit BPFTIME_KALLSYMS_PATH
 	// redirect takes precedence in resolve_redirected_path() and never
 	// reaches here.
-	if (is_synthetic_kallsyms_path(path_text)) {
-		const std::string &rewritten = rewritten_real_kallsyms();
-		if (!rewritten.empty()) {
-			SPDLOG_DEBUG(
-				"serving rewritten /proc/kallsyms with synthetic addresses");
-			return rewritten;
-		}
-		if (real_kallsyms_hides_addresses()) {
-			SPDLOG_DEBUG("serving built-in synthetic /proc/kallsyms");
-			return synthetic_kallsyms_content();
-		}
+	if (is_synthetic_kallsyms_path(path_text) &&
+	    real_kallsyms_hides_addresses()) {
+		const auto *rewritten = rewritten_real_kallsyms();
+		return rewritten ? *rewritten : synthetic_kallsyms_content();
 	}
 	if (is_tracepoint_id) {
 		// When tracefs is accessible, the real id file carries a valid

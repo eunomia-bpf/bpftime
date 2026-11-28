@@ -23,7 +23,6 @@
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include "seccomp_tracer.hpp"
 #include "syscall_server_internal_dispatch.hpp"
-#include "syscall_server_utils.hpp"
 #include "bpftime_config.hpp"
 #include <atomic>
 #include <dlfcn.h>
@@ -68,12 +67,6 @@ void rootless_arm_seccomp()
 				"rootless: syscall server prewarm failed; skipping seccomp");
 			return;
 		}
-
-		// Same reason: the synthetic /proc/kallsyms table is built by
-		// reading the real file with openat/read/close, which the
-		// filter below traps. Building it here, before the filter
-		// exists, keeps those syscalls off the notification path.
-		bpftime::build_synthetic_kallsyms_table();
 
 		// Install the seccomp USER_NOTIF filter with workers started
 		// first.
