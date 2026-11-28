@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <random>
 #include <handler/map_handler.hpp>
+#include "linux/bpf.h"
 
 using namespace boost::interprocess;
 using namespace bpftime;
@@ -164,7 +165,7 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	REQUIRE(map.map_update_elem(&fresh, values.data(), BPF_EXIST, true) == -1);
 	REQUIRE(errno == ENOENT);
 	REQUIRE(map.map_update_elem(&cold, values.data(), BPF_ANY, true) == 0);
-	const uint8_t replacement[3] = {4, 5, 6};
+	const uint8_t replacement[3] = {4, 5, 6}, zero[3] = {};
 	ensure_on_certain_cpu<void>(sched_getcpu(), [&] {
 		int cpu = my_sched_getcpu();
 		REQUIRE(cpu >= 0);
@@ -179,7 +180,7 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 		REQUIRE(slots != nullptr);
 		for (size_t i = 0; i < ncpu; ++i)
 			REQUIRE(std::memcmp(slots + i * 8,
-				i == size_t(cpu) ? replacement : "\0\0\0", 3) == 0);
+				i == size_t(cpu) ? replacement : zero, 3) == 0);
 	});
 	REQUIRE(map.map_lookup_and_delete_elem(&hot, out.data(), true) == 0);
 	REQUIRE(map.map_lookup_elem(&hot, true) == nullptr);
