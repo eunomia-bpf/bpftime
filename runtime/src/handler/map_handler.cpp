@@ -546,7 +546,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG;
 		if ((flags & ~allowed) ||
 		    (flags & (BPF_F_RDONLY | BPF_F_WRONLY)) ==
-			(BPF_F_RDONLY | BPF_F_WRONLY))
+			(BPF_F_RDONLY | BPF_F_WRONLY) ||
+		    (flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) ==
+			(BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG))
 			return -EINVAL;
 		// hashtab.c returns the kernel-internal ENOTSUPP value (524).
 		if (flags & BPF_F_NO_PREALLOC)
