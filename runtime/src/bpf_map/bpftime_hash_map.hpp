@@ -71,8 +71,7 @@ class bpftime_hash_map {
 	// One-store publish/unlink: a dead writer leaves chains intact, so recover.
 	mutable robust_shm_recovering_mutex _stripes[NUM_LOCK_STRIPES];
 	bytes_vec data_buffer;
-	boost::interprocess::vector<uint64_t, boost::interprocess::allocator<
-		uint64_t, managed_shared_memory::segment_manager>> lru_ages;
+	uint64_vec lru_ages;
 	mutable std::atomic<uint64_t> lru_clock{0};
 
 	void touch(size_t idx) const noexcept
@@ -446,6 +445,8 @@ class bpftime_hash_map {
 					  slice_offset, slice_size);
 			if (result == 0 || errno != E2BIG || lru_ages.empty())
 				return result;
+			if (attempt == 3)
+				return errno = ENOMEM, -1;
 			if (evict_oldest(blocking) < 0 && errno != EAGAIN)
 				return -1;
 		}

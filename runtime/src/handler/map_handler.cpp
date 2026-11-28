@@ -9,6 +9,8 @@
 #include "bpf_map/userspace/per_cpu_hash_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "linux/bpf.h"
+#include "platform_utils.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <string>
