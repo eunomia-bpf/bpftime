@@ -9,7 +9,6 @@
 #include <optional>
 #include "attach_private_data.hpp"
 #include <stdexcept>
-#include <type_traits>
 namespace bpftime
 {
 // Compile-time noexcept gate for BPF helpers invoked across uBPF/LLVM JIT
@@ -25,15 +24,6 @@ class bpftime_helper_fn {
 	template <typename R, typename... Args>
 	constexpr bpftime_helper_fn(R (*f)(Args..., ...) noexcept) noexcept
 		: raw(reinterpret_cast<void *>(f)) {}
-	template <typename R, typename... Args>
-	bpftime_helper_fn(R (*)(Args...)) = delete;
-	template <typename R, typename... Args>
-	bpftime_helper_fn(R (*)(Args..., ...)) = delete;
-	template <typename T>
-		requires std::is_pointer_v<std::remove_cvref_t<T>> &&
-			 (!std::is_function_v<
-				 std::remove_pointer_t<std::remove_cvref_t<T>>>)
-	bpftime_helper_fn(T) = delete;
 	constexpr operator void *() const noexcept { return raw; }
 	constexpr bool
 	operator==(const bpftime_helper_fn &) const noexcept = default;
