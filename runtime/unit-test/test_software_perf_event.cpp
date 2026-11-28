@@ -357,3 +357,38 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == nullptr);
 	REQUIRE(errno == ENOMEM);
 }
+
+#if defined(__linux__)
+TEST_CASE("Software perf buffers support native shared-memory mmap",
+			"[perf_event][mmap]")
+{
+	using namespace boost::interprocess;
+	const std::string name = "PerfNativeMapping-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	managed_shared_memory memory(create_only, name.c_str(), 256 * 1024);
+	const size_t page = getpagesize();
+	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
+	REQUIRE(buffer.mmap_size() == 0);
+	auto *data = static_cast<uint8_t *>(buffer.ensure_mmap_buffer(3 * page));
+	REQUIRE(data != nullptr);
+	REQUIRE(reinterpret_cast<uintptr_t>(data) % page == 0);
+	const auto offset = data - static_cast<uint8_t *>(memory.get_address());
+	shared_memory_object object(open_only, name.c_str(), read_write);
+	mapped_region alias(object, read_write, offset, 3 * page);
+	auto &header = *static_cast<perf_event_mmap_page *>(alias.get_address());
+	buffer.get_header_ref().data_head = 99;
+	REQUIRE(header.data_head == 99);
+	header.data_tail = 77;
+	REQUIRE(buffer.get_header_ref().data_tail == 77);
+	data[page] = 0x35;
+	auto *grown = static_cast<uint8_t *>(buffer.ensure_mmap_buffer(5 * page));
+	REQUIRE(grown != nullptr);
+	REQUIRE(reinterpret_cast<uintptr_t>(grown) % page == 0);
+	REQUIRE(buffer.mmap_size() == 4 * page);
+	REQUIRE(buffer.get_header_ref().data_head == 99);
+	REQUIRE(buffer.get_header_ref().data_tail == 77);
+	REQUIRE(grown[page] == 0x35);
+	REQUIRE(grown[5 * page - 1] == 0);
+}
+
+#endif

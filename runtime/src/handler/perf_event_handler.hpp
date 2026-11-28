@@ -68,6 +68,27 @@ at the head, if the remaining buffer space at the tail is not enough
 - Add data_head with the corresponding size. modular with buf_len
 */
 
+// Vector growth must use allocate_aligned, not allocator v2's unaligned
+// allocation_command. Retain the existing segment-manager offset pointer.
+template <class T>
+struct perf_page_allocator : boost::interprocess::allocator<
+	T, boost::interprocess::managed_shared_memory::segment_manager> {
+	using base = boost::interprocess::allocator<
+		T, boost::interprocess::managed_shared_memory::segment_manager>;
+	using base::base;
+	using version = boost::interprocess::version_type<perf_page_allocator, 1>;
+	template <class U> struct rebind { using other = perf_page_allocator<U>; };
+	typename base::pointer allocate(typename base::size_type count)
+	{
+		if (count > this->max_size())
+			throw boost::interprocess::bad_alloc();
+		return typename base::pointer(static_cast<T *>(
+			this->get_segment_manager()->allocate_aligned(
+				count * sizeof(T),
+				boost::interprocess::mapped_region::get_page_size())));
+	}
+};
+
 struct software_perf_event_buffer {
 	using segment_manager =
 		boost::interprocess::managed_shared_memory::segment_manager;
@@ -77,7 +98,11 @@ struct software_perf_event_buffer {
 	using bytes_vec =
 		boost::interprocess::vector<uint8_t, bytes_vec_allocator>;
 	int pagesize;
-	bytes_vec mmap_buffer;
+	using mapped_bytes_vec = boost::interprocess::vector<
+		uint8_t, perf_page_allocator<uint8_t>>;
+	static_assert(sizeof(mapped_bytes_vec) == sizeof(bytes_vec));
+	static_assert(alignof(mapped_bytes_vec) == alignof(bytes_vec));
+	mapped_bytes_vec mmap_buffer;
 	bytes_vec copy_buffer;
 
 	software_perf_event_buffer(int pagesize, segment_manager *manager);
