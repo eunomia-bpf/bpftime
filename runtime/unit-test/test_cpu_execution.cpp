@@ -424,6 +424,9 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	int status = 0;
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(WIFSIGNALED(status));
+	// The holder must die from the intended SIGKILL; a SIGSEGV from an MPK
+	// fault on the lease would satisfy WIFSIGNALED as well.
+	REQUIRE(WTERMSIG(status) == SIGKILL);
 
 	const int slots = bpftime_possible_cpus();
 	// CPU 0's slot recovers from the dead holder; while it is held, CPU 0
