@@ -102,7 +102,7 @@ TEST_CASE("ringbuf skips discarded records and keeps consuming",
 }
 
 TEST_CASE("ringbuf blocks consumption on a BUSY record and resumes after submit",
-	  "[ringbuf_map][conformance]")
+  "[ringbuf_map][conformance]")
 {
 	const std::string name =
 		"RingbufConformanceBusy-" + std::to_string(getpid());
@@ -112,25 +112,48 @@ TEST_CASE("ringbuf blocks consumption on a BUSY record and resumes after submit"
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto rb = map.create_impl_shared_ptr();
 
+	// Reservation order: A (committed), B (left BUSY), C (committed
+	// behind B). A consumer that incorrectly skips BUSY records would
+	// surface C early; a conforming consumer must stop at B and keep C
+	// invisible until B is committed.
 	void *first = rb->reserve(16, MAP_FD);
 	REQUIRE(first != nullptr);
 	std::memset(first, 0x11, 16);
 	rb->submit(first, false);
 
-	// Reserved but not submitted: consumer must stop at the BUSY header.
 	void *pending = rb->reserve(16, MAP_FD);
 	REQUIRE(pending != nullptr);
-	REQUIRE(rb->has_data()); // the committed first record is visible
+
+	void *behind = rb->reserve(12, MAP_FD);
+	REQUIRE(behind != nullptr);
+	std::memset(behind, 0x33, 12);
+	rb->submit(behind, false);
+
+	// Only the committed A is visible while B stays BUSY; C must remain
+	// invisible behind it even though it has already been submitted.
+	REQUIRE(rb->has_data());
 	std::vector<collected> got;
 	REQUIRE(rb->fetch_data(collect_cb, &got) == 1);
 	REQUIRE(got.size() == 1);
+	REQUIRE(got[0].len == 16);
+	REQUIRE(got[0].payload == std::vector<uint8_t>(16, 0x11));
 
-	// Committing the pending record unblocks delivery.
+	// A second fetch still cannot cross the BUSY header to reach C.
+	std::vector<collected> blocked;
+	REQUIRE(rb->fetch_data(collect_cb, &blocked) == 0);
+	REQUIRE(blocked.empty());
+
+	// Committing B unblocks delivery; B and then C are consumed in
+	// reservation order.
 	std::memset(pending, 0x22, 16);
 	rb->submit(pending, false);
-	REQUIRE(rb->fetch_data(collect_cb, &got) == 1);
-	REQUIRE(got.size() == 2);
+	REQUIRE(rb->fetch_data(collect_cb, &got) == 2);
+	REQUIRE(got.size() == 3);
+	REQUIRE(got[1].len == 16);
 	REQUIRE(got[1].payload == std::vector<uint8_t>(16, 0x22));
+	REQUIRE(got[2].len == 12);
+	REQUIRE(got[2].payload == std::vector<uint8_t>(12, 0x33));
+	REQUIRE_FALSE(rb->has_data());
 }
 
 TEST_CASE("ringbuf returns ENOSPC when full and recovers after draining",
