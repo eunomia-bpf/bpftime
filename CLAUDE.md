@@ -394,9 +394,15 @@ may cross the syscall-server / attach boundary.
   - **No parallel rewrites of already-idempotent paths** (check whether the
     existing initializer/lookup already skips instantiated entries before
     writing a new `reconcile_*` or `refresh_*` state machine).
-- Do not over-test. Add concise, high-signal regression tests that exercise the
-  real failure mode; avoid large mock or scaffolding setups, and do not re-test
-  wiring, incidental defaults, or behavior that already has coverage.
+- Do not over-test, and **forbid unnecessary mock tests**. Add concise,
+  high-signal regression tests that exercise the real `bpftime` binaries,
+  shared-memory maps/handlers, attach paths, and target programs directly. Never
+  write fake CLI/script stubs, slice production scripts with `sed`/`awk`, assert
+  on source text via regexes in place of execution, or build mock harnesses
+  where the real component can run; reserve fault injection strictly for crash
+  or kernel conditions (such as `fork` + `SIGKILL`/`SIGSEGV` mid-lock) that
+  cannot be reproduced deterministically otherwise. Do not re-test wiring,
+  incidental defaults, or behavior that already has coverage.
 - **New mechanisms need a maintainer's agreement first.** Before writing a
   new lock or other synchronization primitive, a new shared-memory layout or
   attach path, a new thread, constructor, environment variable or protocol, or
@@ -417,7 +423,7 @@ Before opening or updating a pull request, self-review against this checklist:
    `and` across unrelated files or subsystems)?
 2. Is there any over-engineering (speculative abstractions, unused config knobs,
    unrelated refactors)?
-3. Is there any over-testing (boilerplate, mocks, or duplicated coverage)?
+3. Is there any over-testing or any unnecessary mock test (fake stubs, script slicing, source-regex checks, or mock scaffolding in place of real execution)?
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
 6. Does it reverse an entry in `DECISIONS.md`, or add a new
