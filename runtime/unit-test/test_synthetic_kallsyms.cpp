@@ -105,6 +105,8 @@ TEST_CASE("rewritten addresses are distinct", "[syscall][kallsyms]")
 		hidden += "0000000000000000 T symbol_" + std::to_string(i) + "\n";
 	const std::string rewritten =
 		bpftime::synthetic_kallsyms_from_real(hidden);
+	REQUIRE(rewritten.find("ffffffff81200800 T tls_set") !=
+		std::string::npos);
 	std::set<std::string> addresses;
 	size_t pos = 0;
 	while (pos < rewritten.size()) {

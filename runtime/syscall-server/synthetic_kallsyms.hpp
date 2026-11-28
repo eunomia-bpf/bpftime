@@ -42,14 +42,6 @@ constexpr uint64_t SYNTHETIC_ARM64_TLS_SET_ADDR = 0xffffffff81200800ULL;
 // unrelated memory. The two fixed slots above sit inside the same range.
 constexpr uint64_t SYNTHETIC_KALLSYMS_FIRST_ADDR = 0xffffffff81010000ULL;
 
-// Returns the synthetic /proc/kallsyms body. Entries follow the kernel
-// format: "<hex address> <type> <name>\n". All addresses are nonzero text
-// symbols so parsers that require at least one real address accept it.
-//
-// The set covers the symbols a generic eBPF tracer looks up during
-// initialization (module boundaries and a handful of well-known functions).
-// Unknown additional symbols simply fail lookup and are handled by callers.
-
 // Rewrite the address column of a real /proc/kallsyms body. Names and types
 // are preserved verbatim, so a tracer that resolves a kernel symbol by name
 // (e.g. ebpfmanager looking up "__sys_connect" before falling back to a
@@ -111,6 +103,14 @@ inline std::string synthetic_kallsyms_from_real(std::string_view real)
 	}
 	return out;
 }
+
+// Returns the synthetic /proc/kallsyms body. Entries follow the kernel
+// format: "<hex address> <type> <name>\n". All addresses are nonzero text
+// symbols so parsers that require at least one real address accept it.
+//
+// The set covers the symbols a generic eBPF tracer looks up during
+// initialization (module boundaries and a handful of well-known functions).
+// Unknown additional symbols simply fail lookup and are handled by callers.
 
 // Curated fallback used when the real /proc/kallsyms cannot be read at all.
 // Addresses live in the same high range as the rewritten table.
