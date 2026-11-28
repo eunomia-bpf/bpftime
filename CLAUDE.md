@@ -42,9 +42,6 @@ make unit-test-runtime
 # Run daemon tests only
 make unit-test-daemon
 
-# Build eBPF test programs (from runtime/test/bpf)
-make -C runtime/test/bpf
-
 # Run specific test binary
 ./build/runtime/unit-test/bpftime_runtime_tests
 ./build/daemon/test/bpftime_daemon_tests
