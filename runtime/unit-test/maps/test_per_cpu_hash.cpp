@@ -234,7 +234,8 @@ TEST_CASE("LRU per-CPU syscall modes and creation bounds", "[maps][lru_percpu]")
 		{uint32_t(getpagesize() > 32768 ? getpagesize() : 32768) + 1, 0, -E2BIG},
 		{8, BPF_F_NO_PREALLOC, -524},
 		{8, BPF_F_NO_COMMON_LRU, -ENOTSUP},
-		{8, BPF_F_RDONLY | BPF_F_WRONLY, -EINVAL}}) {
+		{8, BPF_F_RDONLY | BPF_F_WRONLY, -EINVAL},
+		{8, BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG, -EINVAL}}) {
 		bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, size, 2,
 				    flags, "invalid", mem);
 		REQUIRE(map.map_init(mem) == expected);
