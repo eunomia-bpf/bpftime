@@ -24,6 +24,11 @@ void start_up(syscall_context &ctx);
 // Returns nullopt when the virtual path must be served by the real file.
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path);
+// Build the synthetic /proc/kallsyms table (real symbol names, synthetic
+// addresses) before the seccomp filter is installed. The build issues its own
+// openat/read/close, which the rootless filter traps; doing it from inside a
+// seccomp notification would raise a nested notification and deadlock.
+void build_synthetic_kallsyms_table() noexcept;
 // Resolve a virtual synthetic path to a real host file path the caller can
 // open/stat directly. Explicit BPFTIME_KALLSYMS_PATH/BPFTIME_BTF_PATH
 // overrides are returned as-is; generated files are materialized once into a
