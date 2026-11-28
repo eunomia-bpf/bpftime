@@ -408,6 +408,10 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	} cleanup{ shm_name };
 
 	auto &shm = shm_holder.global_shared_memory;
+	// The test leases slots itself, outside bpftime_prog_exec, so it opens
+	// the MPK write window that bpftime_prog_exec holds around a real lease.
+	// The forked holder inherits it.
+	shm_write_window_guard write_window(shm);
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {
