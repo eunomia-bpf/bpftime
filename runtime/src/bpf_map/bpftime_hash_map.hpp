@@ -47,7 +47,7 @@ class bpftime_hasher {
 	}
 };
 
-// Preallocated index-chained hash map shared by HASH and PERCPU_HASH (modeled
+// Preallocated hash policies for HASH, PERCPU_HASH and common LRU (modeled
 // on kernel/bpf/hashtab.c): O(1) slot free-list reuse with zero tombstones,
 // lock-free lookup/iteration, and 64-way striped robust_shm_mutex writes.
 template <bool Lru> class basic_bpftime_hash_map {
@@ -446,11 +446,16 @@ template <bool Lru> class basic_bpftime_hash_map {
 		if constexpr (!Lru)
 			return upsert_once(key, value, flags, blocking,
 						  slice_offset, slice_size);
+		const int saved_errno = errno;
 		// Release the inserter stripe before acquiring an eviction stripe.
 		for (unsigned attempt = 0;; ++attempt) {
 			long result = upsert_once(key, value, flags, blocking,
 					  slice_offset, slice_size);
-			if (result == 0 || errno != E2BIG)
+			if (result == 0) {
+				errno = saved_errno;
+				return 0;
+			}
+			if (errno != E2BIG)
 				return result;
 			if (!blocking && attempt == 3)
 				return errno = ENOMEM, -1;
@@ -530,7 +535,6 @@ template <bool Lru> class basic_bpftime_hash_map {
 };
 
 using bpftime_hash_map = basic_bpftime_hash_map<false>;
-using bpftime_lru_hash_map = basic_bpftime_hash_map<true>;
 
 } // namespace bpftime
 
