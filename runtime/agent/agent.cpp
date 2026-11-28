@@ -256,10 +256,16 @@ static void start_agent_ipc_server_once()
 #ifdef __linux__
 	// Linux keeps the runtime opt-in (BPFTIME_ENABLE_AGENT_IPC) for the bare
 	// LD_PRELOAD path; a Frida-injected session always starts the server.
-	// Darwin has no Frida-injected control path, so its preload constructor
-	// calls this directly once SHM-backed initialization succeeds.
 	if (!injected_with_frida &&
 	    !get_agent_bootstrap_config().enable_agent_ipc)
+		return;
+#else
+	// Darwin has no Frida-injected control path, so its DYLD_INSERT_LIBRARIES
+	// preload constructor must opt in explicitly through the same
+	// BPFTIME_ENABLE_AGENT_IPC runtime flag; the compile-time
+	// BPFTIME_ENABLE_AGENT_IPC_SERVER switch alone no longer starts a
+	// listener.
+	if (!get_agent_bootstrap_config().enable_agent_ipc)
 		return;
 #endif
 	std::call_once(agent_ipc_once, []() {
@@ -1111,7 +1117,6 @@ static void bpftime_darwin_agent_entry()
 		if (!agent_darwin::global_shm_ready_once())
 			return;
 		agent_darwin::write_process_maps_file();
-		agent_darwin::register_image_add_callback();
 
 		int stay_resident = 0;
 		injected_with_frida = false;
