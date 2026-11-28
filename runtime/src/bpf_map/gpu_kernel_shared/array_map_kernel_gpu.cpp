@@ -98,13 +98,8 @@ kernel_gpu_array_local_entry *resolve_kernel_gpu_local(shm_local_key key,
 				return false;
 			}
 			out.map_fd = fd;
-			out.mmap_ptr = nullptr;
-			out.mmap_sz = 0;
 			out.value_size = fallback_vs;
 			out.max_entries = fallback_me;
-			out.dev_ptr = 0;
-			out.dev_ptr_ready = false;
-			out.host_registered = false;
 
 			bpf_map_info info = {};
 			unsigned int info_len = sizeof(info);
@@ -327,11 +322,8 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 			local_key_,
 			[&](kernel_gpu_array_local_entry &out) -> bool {
 				out.map_fd = -1;
-				out.mmap_ptr = nullptr;
-				out.mmap_sz = 0;
 				out.value_size = _value_size;
 				out.max_entries = _max_entries;
-				out.host_registered = false;
 				const auto comm_host_base = reinterpret_cast<
 					uintptr_t>(
 					shm_holder.global_shared_memory

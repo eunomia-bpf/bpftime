@@ -124,7 +124,6 @@ percpu_array_map_kernel_user_impl::percpu_array_map_kernel_user_impl(
 			close(fd);
 			if (rc == 0) {
 				_value_size = map_info.value_size;
-				_max_entries = map_info.max_entries;
 				if (_value_size > 0 && ncpu > 0) {
 					value_data.resize(
 						percpu_elem_stride(_value_size) *
