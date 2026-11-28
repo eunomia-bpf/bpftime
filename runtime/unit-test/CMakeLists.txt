@@ -178,7 +178,8 @@ if(UNIX AND NOT APPLE)
     # rootless seccomp USER_NOTIF entry itself is x86_64-only.
     set(_agent_transformer_expr "")
     set(_transformer_pthread_helper_expr "")
-    if(TARGET bpftime_text_segment_transformer)
+    if(TARGET bpftime_text_segment_transformer AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         add_executable(bpftime-transformer-pthread-key-helper
             assets/transformer_pthread_key_helper.c)
         target_link_libraries(bpftime-transformer-pthread-key-helper PRIVATE pthread)

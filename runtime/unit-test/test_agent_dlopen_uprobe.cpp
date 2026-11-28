@@ -160,6 +160,8 @@ std::string read_line(int fd)
 
 } // namespace
 
+#if defined(__x86_64__)
+// The text-segment transformer trampoline is only implemented on x86-64.
 TEST_CASE("Preloaded transformer preserves host pthread keys",
 	  "[agent][transformer][tls]")
 {
@@ -182,6 +184,8 @@ TEST_CASE("Preloaded transformer preserves host pthread keys",
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
+
+#endif
 
 TEST_CASE(
 	"Preloaded agent skips unmapped DSOs at startup and attaches them on dlopen without resetting active links",
