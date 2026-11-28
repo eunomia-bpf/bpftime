@@ -81,8 +81,6 @@ const kernel_array_local_entry *resolve_kernel_array_local(shm_local_key key,
 				return false;
 			}
 			out.map_fd = fd;
-			out.mmap_ptr = nullptr;
-			out.mmap_sz = 0;
 			out.value_size = fallback_vs;
 			out.max_entries = fallback_me;
 

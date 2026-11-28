@@ -14,7 +14,6 @@ namespace bpftime
 
 class percpu_array_map_kernel_user_impl {
 	uint32_t _value_size = 0;
-	uint32_t _max_entries = 0;
 	int kernel_map_id = -1;
 	int ncpu = 1;
 	shm_local_key local_key_{};
