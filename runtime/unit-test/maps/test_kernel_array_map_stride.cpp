@@ -98,48 +98,58 @@ TEST_CASE("kernel mmapable array map round-trips four-byte values by stride")
 	auto &mem = *mem_ptr;
 
 	// km_id > 0 selects the kernel-backed, mmap'ed implementation.
-	bpftime::array_map_kernel_user_impl map(mem, info.id, value_size,
-						 num_entries);
+	// Scope the map inside its own block so its destructor (and any
+	// segment-manager-backed members it owns) runs to completion before
+	// the shared-memory segment below is deleted. Destroying the segment
+	// first would let a later destructor touch unmapped memory.
+	{
+		bpftime::array_map_kernel_user_impl map(
+			mem, info.id, value_size, num_entries);
 
-	// Direction 1: kernel writes each key, the mmap accessor must read
-	// back the value belonging to that key (master fails for key >= 1).
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0x9E3779B1u * (k + 1u);
-		REQUIRE(bpf_map_update_elem(map_fd, &k, &value, BPF_ANY) == 0);
-	}
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		void *ptr = map.elem_lookup(&k);
-		REQUIRE(ptr != nullptr);
-		REQUIRE(*static_cast<uint32_t *>(ptr) ==
-			0x9E3779B1u * (k + 1u));
-	}
+		// Direction 1: kernel writes each key, the mmap accessor must
+		// read back the value belonging to that key (master fails for
+		// key >= 1).
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0x9E3779B1u * (k + 1u);
+			REQUIRE(bpf_map_update_elem(map_fd, &k, &value,
+						    BPF_ANY) == 0);
+		}
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			void *ptr = map.elem_lookup(&k);
+			REQUIRE(ptr != nullptr);
+			REQUIRE(*static_cast<uint32_t *>(ptr) ==
+				0x9E3779B1u * (k + 1u));
+		}
 
-	// Direction 2: the mmap accessor writes by stride, the kernel must
-	// observe each key independently (master corrupts neighbouring slots
-	// for key >= 1).
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0x85EBCA77u ^ (k * 0x01010101u);
-		REQUIRE(map.elem_update(&k, &value, BPF_ANY) == 0);
-	}
-	for (uint32_t k = 0; k < num_entries; ++k) {
-		uint32_t value = 0;
-		REQUIRE(bpf_map_lookup_elem(map_fd, &k, &value) == 0);
-		REQUIRE(value ==
-			(0x85EBCA77u ^ (k * 0x01010101u)));
-	}
+		// Direction 2: the mmap accessor writes by stride, the kernel
+		// must observe each key independently (master corrupts
+		// neighbouring slots for key >= 1).
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0x85EBCA77u ^ (k * 0x01010101u);
+			REQUIRE(map.elem_update(&k, &value, BPF_ANY) == 0);
+		}
+		for (uint32_t k = 0; k < num_entries; ++k) {
+			uint32_t value = 0;
+			REQUIRE(bpf_map_lookup_elem(map_fd, &k, &value) == 0);
+			REQUIRE(value ==
+				(0x85EBCA77u ^ (k * 0x01010101u)));
+		}
 
-	// Direction 3: the mmap delete path zeroes the targeted slot only.
-	uint32_t target = num_entries / 2;
-	REQUIRE(map.elem_delete(&target) == 0);
-	uint32_t zeroed = 0xFFFFFFFFu;
-	REQUIRE(bpf_map_lookup_elem(map_fd, &target, &zeroed) == 0);
-	REQUIRE(zeroed == 0);
-	uint32_t neighbour = 0;
-	uint32_t neighbour_key = target + 1;
-	REQUIRE(bpf_map_lookup_elem(map_fd, &neighbour_key,
-				   &neighbour) == 0);
-	REQUIRE(neighbour ==
-		(0x85EBCA77u ^ (neighbour_key * 0x01010101u)));
+		// Direction 3: the mmap delete path zeroes the targeted slot
+		// only.
+		uint32_t target = num_entries / 2;
+		REQUIRE(map.elem_delete(&target) == 0);
+		uint32_t zeroed = 0xFFFFFFFFu;
+		REQUIRE(bpf_map_lookup_elem(map_fd, &target, &zeroed) == 0);
+		REQUIRE(zeroed == 0);
+		uint32_t neighbour = 0;
+		uint32_t neighbour_key = target + 1;
+		REQUIRE(bpf_map_lookup_elem(map_fd, &neighbour_key,
+					   &neighbour) == 0);
+		REQUIRE(neighbour ==
+			(0x85EBCA77u ^
+			 (neighbour_key * 0x01010101u)));
+	} // map destructor runs here, before the segment is deleted.
 
 	delete mem_ptr;
 	close(map_fd);
