@@ -115,16 +115,6 @@ void append_image_lines(const mach_header *mh, intptr_t slide,
 	}
 }
 
-void image_added_cb(const mach_header *mh, intptr_t slide)
-{
-	(void)mh;
-	(void)slide;
-	try {
-		write_process_maps_file();
-	} catch (...) {
-		// Never let dyld callback failures take down the host process.
-	}
-}
 } // namespace
 
 std::string maps_file_path(int pid)
@@ -195,11 +185,6 @@ void write_process_maps_file()
 			     strerror(errno));
 		unlink(tmp_path.c_str());
 	}
-}
-
-void register_image_add_callback()
-{
-	_dyld_register_func_for_add_image(image_added_cb);
 }
 
 bool global_shm_ready_once()
