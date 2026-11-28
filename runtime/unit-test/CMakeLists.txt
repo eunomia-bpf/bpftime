@@ -176,6 +176,17 @@ if(UNIX AND NOT APPLE)
     # __libc_start_main (custom _start, raw syscalls only) and an ordinary
     # glibc process built from the same helper source. x86_64-only: the
     # rootless seccomp USER_NOTIF entry itself is x86_64-only.
+    set(_agent_transformer_expr "")
+    set(_transformer_pthread_helper_expr "")
+    if(TARGET bpftime_text_segment_transformer)
+        add_executable(bpftime-transformer-pthread-key-helper
+            assets/transformer_pthread_key_helper.c)
+        target_link_libraries(bpftime-transformer-pthread-key-helper PRIVATE pthread)
+        add_dependencies(bpftime_runtime_tests bpftime_text_segment_transformer
+            bpftime-transformer-pthread-key-helper)
+        set(_agent_transformer_expr "$<TARGET_FILE:bpftime_text_segment_transformer>")
+        set(_transformer_pthread_helper_expr "$<TARGET_FILE:bpftime-transformer-pthread-key-helper>")
+    endif()
     set(_rootless_custom_helper_expr "")
     set(_rootless_normal_helper_expr "")
     set(_seccomp_fastpath_helper_expr "")
@@ -217,7 +228,7 @@ if(UNIX AND NOT APPLE)
         bpftime-agent-dlopen-target)
     file(GENERATE
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shm_allocation_test_paths.hpp"
-        CONTENT "#define BPFTIME_SHM_ALLOCATION_TEST_HELPER \"$<TARGET_FILE:bpftime-shm-allocation-test-helper>\"\n#define BPFTIME_MAP_SYSCALL_TEST_HELPER \"$<TARGET_FILE:bpftime-map-syscall-test-helper>\"\n#define BPFTIME_SYSCALL_SERVER_LIBRARY \"$<TARGET_FILE:bpftime-syscall-server>\"\n#define BPFTIME_AGENT_LIBRARY \"$<TARGET_FILE:bpftime-agent>\"\n#define BPFTIME_ROOTLESS_CUSTOM_START_HELPER \"${_rootless_custom_helper_expr}\"\n#define BPFTIME_ROOTLESS_NORMAL_START_HELPER \"${_rootless_normal_helper_expr}\"\n#define BPFTIME_SECCOMP_FASTPATH_TEST_HELPER \"${_seccomp_fastpath_helper_expr}\"\n#define BPFTIME_AGENT_DLOPEN_HELPER \"$<TARGET_FILE:bpftime-agent-dlopen-helper>\"\n#define BPFTIME_AGENT_DLOPEN_TARGET_LIB \"$<TARGET_FILE:bpftime-agent-dlopen-target>\"\n")
+        CONTENT "#define BPFTIME_AGENT_TRANSFORMER_LIBRARY \"${_agent_transformer_expr}\"\n#define BPFTIME_TRANSFORMER_PTHREAD_HELPER \"${_transformer_pthread_helper_expr}\"\n#define BPFTIME_SHM_ALLOCATION_TEST_HELPER \"$<TARGET_FILE:bpftime-shm-allocation-test-helper>\"\n#define BPFTIME_MAP_SYSCALL_TEST_HELPER \"$<TARGET_FILE:bpftime-map-syscall-test-helper>\"\n#define BPFTIME_SYSCALL_SERVER_LIBRARY \"$<TARGET_FILE:bpftime-syscall-server>\"\n#define BPFTIME_AGENT_LIBRARY \"$<TARGET_FILE:bpftime-agent>\"\n#define BPFTIME_ROOTLESS_CUSTOM_START_HELPER \"${_rootless_custom_helper_expr}\"\n#define BPFTIME_ROOTLESS_NORMAL_START_HELPER \"${_rootless_normal_helper_expr}\"\n#define BPFTIME_SECCOMP_FASTPATH_TEST_HELPER \"${_seccomp_fastpath_helper_expr}\"\n#define BPFTIME_AGENT_DLOPEN_HELPER \"$<TARGET_FILE:bpftime-agent-dlopen-helper>\"\n#define BPFTIME_AGENT_DLOPEN_TARGET_LIB \"$<TARGET_FILE:bpftime-agent-dlopen-target>\"\n")
     target_include_directories(bpftime_runtime_tests PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
