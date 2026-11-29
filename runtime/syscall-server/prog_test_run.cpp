@@ -106,6 +106,13 @@ long syscall_context::handle_prog_test_run(union bpf_attr *attr,
 			return -1;
 		}
 		attr = &request;
+		if ((attr->test.ctx_size_in && !attr->test.ctx_in) ||
+		    (!attr->test.ctx_size_in && attr->test.ctx_in) ||
+		    (attr->test.ctx_size_out && !attr->test.ctx_out) ||
+		    (!attr->test.ctx_size_out && attr->test.ctx_out)) {
+			errno = EINVAL;
+			return -1;
+		}
 		// Reuse the existing control mutex to keep the program and its
 		// directly referenced maps live through execution while close
 		// uses the same scope.
@@ -126,7 +133,8 @@ long syscall_context::handle_prog_test_run(union bpf_attr *attr,
 		}
 		if (program->type !=
 		    bpftime::bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER) {
-			errno = EOPNOTSUPP;
+			errno = 524; // Kernel ENOTSUPP for an absent test_run
+				     // callback.
 			return -1;
 		}
 		if ((attr->test.flags & ~(1U << 2)) || attr->test.cpu ||
@@ -141,7 +149,7 @@ long syscall_context::handle_prog_test_run(union bpf_attr *attr,
 			return -1;
 		}
 		uint32_t size = attr->test.data_size_in;
-		if (size < 14 || size > static_cast<uint32_t>(page)) {
+		if (size < 14) {
 			errno = EINVAL;
 			return -1;
 		}

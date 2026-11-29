@@ -120,8 +120,12 @@ TEST_CASE("Socket test run returns values and kernel packet copy counts",
 	a.test.cpu = 0;
 	a.test.ctx_size_in = 4;
 	REQUIRE(f.run(a) == -1);
+	REQUIRE(errno == EINVAL);
+	a.test.ctx_in = (uintptr_t)input.data();
+	REQUIRE(f.run(a) == -1);
 	REQUIRE(errno == EOPNOTSUPP);
 	a.test.ctx_size_in = 0;
+	a.test.ctx_in = 0;
 	a.test.prog_fd = UINT32_MAX;
 	REQUIRE(f.run(a) == -1);
 	REQUIRE(errno == EBADF);
@@ -157,7 +161,7 @@ TEST_CASE("Socket test run rejects programs requiring packet context",
 	a.test.prog_fd = f.load({ { 0xb7, 0, 0, 0, 42 }, { 0x95, 0, 0, 0, 0 } },
 				BPF_PROG_TYPE_KPROBE);
 	REQUIRE(f.run(a) == -1);
-	REQUIRE(errno == EOPNOTSUPP);
+	REQUIRE(errno == 524);
 }
 TEST_CASE("Socket test run executes ring buffer flush programs",
 	  "[prog-test-run]")

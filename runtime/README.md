@@ -429,12 +429,13 @@ only MEMLOCK resource requests for this compatibility path.
 The syscall server executes `BPF_PROG_TEST_RUN` for socket-filter programs whose
 straight entry prefix discards the incoming context before reading, escaping or
 branching on it. Constant-return programs also qualify. Legacy packet-load
-instructions and programs requiring SKB context return `EOPNOTSUPP`. Input
+instructions and programs requiring SKB context return `EOPNOTSUPP`. Program
+types lacking this callback return kernel `ENOTSUPP` (524). Input
 packets from 14 bytes through half a host page are admitted with flags, CPU,
 batch and context fields set to zero. Larger packets and checksum/context
 options require the full SKB adapter.
 
-Execution uses the configured VM, JIT and helper groups. Each request constructs
+Execution uses the configured VM, JIT, kernel helpers and shared-map helpers. Each request constructs
 its VM on the collector control path, applies `repeat` (zero means one), and
 returns the final 32-bit value plus average execution duration. Ethernet header
 bytes in returned data are zeroed as in the kernel socket-filter test path.
