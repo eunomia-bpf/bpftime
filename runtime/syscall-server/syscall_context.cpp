@@ -588,7 +588,8 @@ int syscall_context::handle_close(int fd)
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 #if defined(__linux__)
 	std::unique_lock storage_lock(socket_storage_mutex, std::defer_lock);
-	if (closing_prog || is_socket_storage_fd(fd)) storage_lock.lock();
+	if (closing_prog || is_socket_storage_fd(fd))
+		storage_lock.lock();
 #endif
 	release_map_in_map_refs(fd);
 	bpftime_close(fd);
@@ -596,7 +597,8 @@ int syscall_context::handle_close(int fd)
 	if (closing_prog)
 		release_unreferenced_deferred_maps();
 #if defined(__linux__)
-	if (storage_lock.owns_lock()) release_socket_storage_watches();
+	if (storage_lock.owns_lock())
+		release_socket_storage_watches();
 #endif
 	return result;
 }
@@ -905,7 +907,8 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 #if defined(__linux__)
 		if (attr->map_type == BPF_MAP_TYPE_SK_STORAGE &&
-		    !validate_socket_storage(attr)) return -1;
+		    !validate_socket_storage(attr))
+			return -1;
 #endif
 		if (attr->map_type == BPF_MAP_TYPE_UNSPEC) {
 			errno = EINVAL;

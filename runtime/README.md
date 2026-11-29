@@ -47,6 +47,29 @@ including the remaining extent of an interior alias. Targets share that memory,
 so their context writes reach the caller. Short contexts retain the 64-byte
 zero-padded copy; program-built replacement contexts retain their 64-byte copy.
 
+### Socket-local storage FD operations
+
+On Linux, socket-local storage uses the existing fixed-slot hash implementation
+with a preallocated budget of 1,024 live values per map. The public key is a
+socket FD and `max_entries` is zero. The syscall server resolves `SO_COOKIE`,
+so duplicated and inherited FDs name the same value while FD reuse names a new
+socket. Pool exhaustion reports `ENOMEM`.
+
+Native epoll weak references track file lifetime. Collector FD operations read
+the existing `/proc/self/fdinfo` view and reclaim values whose last file reference
+has closed. The syscall server owns the native watch descriptors in its
+process-local resource state; shared memory contains cookie keys and values.
+Map descriptor aliases share the same pool and watch set. Closing the final map
+alias releases its watch descriptor. A process-local mutex serializes this cold
+control state; writes use the hash map's existing robust stripes.
+
+The current FD subset accepts `BPF_F_NO_PREALLOC` and plain values up to 32 KiB.
+`BPF_F_CLONE`, larger supported-size values, and socket helper/producer contexts
+remain separate capabilities with explicit admission failures. Key iteration
+and lookup-and-delete return Linux's `ENOTSUPP` (524). Creation through `bpf()`
+requires retained BTF metadata, as supplied by the BTF object support; the
+existing low-level runtime map API exercises the storage core directly.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:

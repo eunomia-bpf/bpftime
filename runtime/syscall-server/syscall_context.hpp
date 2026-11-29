@@ -71,7 +71,8 @@ class syscall_context {
 		std::unordered_set<uint64_t> cookies;
 	};
 	std::mutex socket_storage_mutex;
-	std::unordered_map<const void *, socket_storage_watch> socket_storage_watches;
+	std::unordered_map<const void *, socket_storage_watch>
+		socket_storage_watches;
 	bool is_socket_storage_fd(int fd) const;
 	bool validate_socket_storage(const union bpf_attr *attr);
 	long socket_storage_operation(int command, const union bpf_attr *attr);

@@ -213,7 +213,8 @@ bpf_map_handler::try_get_nv_gpu_ringbuf_map_impl() const
 fix_size_hash_map_impl *bpf_map_handler::socket_storage_impl() const
 {
 	return type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE ?
-		static_cast<hash_map_impl *>(map_impl_ptr.get()) : nullptr;
+		       static_cast<hash_map_impl *>(map_impl_ptr.get()) :
+		       nullptr;
 }
 
 const void *bpf_map_handler::map_lookup_elem(const void *key,
@@ -349,7 +350,8 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 					  bool from_syscall) const
 {
-	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) return -524; // Linux ENOTSUPP
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE)
+		return -524; // Linux ENOTSUPP
 
 	shm_write_window_guard shm_window;
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
@@ -405,7 +407,8 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 
 long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 {
-	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) return -EINVAL;
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE)
+		return -EINVAL;
 
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
@@ -484,8 +487,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_SK_STORAGE: {
-		// Socket storage has a zero public max_entries; this fixed pool is
-		// the resource budget, with ENOMEM on exhaustion.
+		if (key_size != 4 || !value_size || max_entries ||
+		    (flags & ~513ULL) || !(flags & 1))
+			return -EINVAL;
+		if ((flags & 512) || value_size > 32768)
+			return -EOPNOTSUPP;
+		// Socket storage has a zero public max_entries; this fixed pool
+		// is the resource budget, with ENOMEM on exhaustion.
 		map_impl_ptr = shm_construct<hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			1024, sizeof(uint64_t), value_size);
