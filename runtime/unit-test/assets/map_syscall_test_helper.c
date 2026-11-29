@@ -11,6 +11,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/bpf.h>
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -288,10 +290,42 @@ static int check_batch(void)
 	return 0;
 }
 
+static int check_perf_set_bpf(void)
+{
+	struct bpf_insn insns[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	union bpf_attr program = {0};
+	program.prog_type = BPF_PROG_TYPE_PERF_EVENT;
+	program.insns = (unsigned long long)(unsigned long)insns;
+	program.insn_cnt = 2;
+	program.license = (unsigned long long)(unsigned long)"GPL";
+	int prog = bpf_call(BPF_PROG_LOAD, &program);
+	if (prog < 0)
+		return 2;
+	struct perf_event_attr clock = {0};
+	clock.size = sizeof(clock);
+	clock.type = PERF_TYPE_SOFTWARE;
+	clock.config = PERF_COUNT_SW_CPU_CLOCK;
+	clock.sample_period = 10000000;
+	clock.disabled = 1;
+	int event = syscall(__NR_perf_event_open, &clock, -1, 0, -1, 0);
+	if (event < 0)
+		return 3;
+	printf("set_bpf_ret=%d\n", ioctl(event, PERF_EVENT_IOC_SET_BPF, prog));
+	close(event);
+	close(prog);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
 		return 64;
+	}
+	if (strcmp(argv[1], "perf-set-bpf") == 0) {
+		return check_perf_set_bpf();
 	}
 	if (strcmp(argv[1], "null-attr") == 0) {
 		return check_null_attr();

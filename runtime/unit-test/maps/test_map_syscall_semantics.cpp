@@ -128,6 +128,17 @@ unsigned long long ufield(const std::map<std::string, std::string> &fields,
 
 } // namespace
 
+TEST_CASE("intercepted PERF_EVENT_IOC_SET_BPF returns zero on success",
+	  "[map_syscall]")
+{
+	const std::string shm_name = shm_name_for("perf-set-bpf");
+	auto result = run_map_helper("perf-set-bpf", shm_name.c_str());
+	remove(("/dev/shm/" + shm_name).c_str());
+
+	REQUIRE(result.status == 0);
+	REQUIRE(field(result.fields, "set_bpf_ret") == 0);
+}
+
 TEST_CASE("Rootless file logger closes after shared memory teardown",
 	  "[map_syscall][logging]")
 {
