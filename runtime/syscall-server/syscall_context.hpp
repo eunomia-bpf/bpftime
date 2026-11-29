@@ -166,6 +166,11 @@ class syscall_context {
 	// directly, when pre-warming before installing the seccomp filter.
 	void try_startup();
 
+#if __linux__
+	long handle_prlimit64(pid_t pid, unsigned int resource,
+			      const void *new_limit, void *old_limit) noexcept;
+#endif
+
 	// handle syscall
 	int handle_close(int);
 	long handle_sysbpf(int cmd, union bpf_attr *attr, size_t size);

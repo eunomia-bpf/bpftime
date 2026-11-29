@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -199,6 +200,45 @@ main(void)
 	install_crash_handler();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	report_seccomp_mode();
+
+	/* The same raw prlimit64 used by Go's MEMLOCK setup must succeed
+	 * without granting the process additional real locked memory. */
+	{
+		struct rlimit bound = { 65536, 65536 }, old = { 0, 0 };
+		struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
+		struct rlimit invalid = { 2, 1 };
+		long r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				     (long)&bound, 0, 0, 0);
+		report("memlock_bound", r == 0, errno);
+		errno = E2BIG;
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&unlimited, (long)&old, 0, 0);
+		report("memlock_raise", r == 0 && errno == E2BIG &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
+		r = raw_syscall(__NR_prlimit64, getpid(), RLIMIT_MEMLOCK,
+				(long)&unlimited, 0, 0, 0);
+		report("memlock_self_pid", r == 0, errno);
+		r = raw_syscall(__NR_setrlimit, RLIMIT_MEMLOCK,
+				(long)&unlimited, 0, 0, 0, 0);
+		report("memlock_setrlimit", r == 0, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				0, (long)&old, 0, 0);
+		report("memlock_physical_limit", r == 0 &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&invalid, 0, 0, 0);
+		report("memlock_invalid_range", r == -1 && errno == EINVAL, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK, 1, 0, 0, 0);
+		report("memlock_bad_new", r == -1 && errno == EFAULT, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&unlimited, 1, 0, 0);
+		report("memlock_bad_old", r == -1 && errno == EFAULT, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_NOFILE,
+				(long)&unlimited, 0, 0, 0);
+		report("nofile_raise_denied", r == -1 && errno == EPERM, errno);
+	}
 
 	/* Anonymous mmap/munmap: allowed directly in-kernel. */
 	{
