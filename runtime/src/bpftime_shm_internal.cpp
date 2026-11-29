@@ -1332,6 +1332,12 @@ bool bpftime_shm::register_cuda_host_memory()
 #endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
+	// Late host closes (including logger files) use native syscalls after
+	// the fake kernel's shared memory is released.
+	try {
+		set_enable_mock(false);
+	} catch (...) {
+	}
 	// The segment goes away with this object; leases must not touch it.
 	vcpu_locks = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
