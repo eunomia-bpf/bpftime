@@ -165,9 +165,6 @@ long syscall_context::handle_prog_test_run(union bpf_attr *attr,
 		    (config.enable_shm_maps_helper_group &&
 		     bpftime_helper_group::get_shm_maps_helper_group()
 				     .add_helper_group_to_prog(&vm) < 0) ||
-		    (config.enable_ufunc_helper_group &&
-		     bpftime_helper_group::get_ufunc_helper_group()
-				     .add_helper_group_to_prog(&vm) < 0) ||
 		    vm.bpftime_prog_load(config.jit_enabled) < 0) {
 			errno = EOPNOTSUPP;
 			return -1;
@@ -184,6 +181,7 @@ long syscall_context::handle_prog_test_run(union bpf_attr *attr,
 			std::chrono::duration_cast<std::chrono::nanoseconds>(
 				std::chrono::steady_clock::now() - start)
 				.count();
+		ownership.unlock();
 		uint32_t duration = static_cast<uint64_t>(elapsed) / repeat,
 			 result = retval;
 		// Socket-filter test_run removes Ethernet, then restores a
