@@ -819,6 +819,9 @@ static void signal_handler(int sig)
 {
 	if (subprocess_pid) {
 		kill(subprocess_pid, sig);
+	} else if (sig == SIGTERM) {
+		signal(SIGTERM, SIG_DFL);
+		raise(SIGTERM);
 	}
 }
 
