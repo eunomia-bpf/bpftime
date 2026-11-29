@@ -273,7 +273,8 @@ static uint64_t sample_namespace(uint64_t dev, uint64_t inode, uint64_t out,
 				 uint64_t size, uint64_t)
 {
 	memset((void *)out, 0, size);
-	if (size != 8)
+	if (size != 8 || !active_sample->namespace_pid ||
+	    !active_sample->namespace_tid)
 		return uint64_t(-EINVAL);
 	if (dev != (uint64_t)active_sample->pid_namespace.st_dev ||
 	    inode != active_sample->pid_namespace.st_ino)
@@ -307,7 +308,9 @@ static uint64_t sample_read(uint64_t destination, uint64_t size,
 	iovec local{ size <= s.read_ahead.size() ? s.read_ahead.data() :
 						   (void *)destination,
 		     remote.iov_len };
+	int saved_errno = errno;
 	ssize_t n = process_vm_readv(s.pid, &local, 1, &remote, 1, 0);
+	errno = saved_errno;
 	if (n >= 0 && (uint64_t)n >= size) {
 		if (size <= s.read_ahead.size()) {
 			s.read_base = source;
@@ -713,8 +716,8 @@ dispatch(record &item,
 	if (stat(("/proc/" + std::to_string(pid) + "/ns/pid").c_str(),
 		 &sample.pid_namespace))
 		return;
-	sample.namespace_pid = pid;
-	sample.namespace_tid = tid;
+	sample.namespace_pid = 0;
+	sample.namespace_tid = 0;
 	std::ifstream status_file("/proc/" + std::to_string(pid) + "/task/" +
 				  std::to_string(tid) + "/status");
 	std::string status_line;

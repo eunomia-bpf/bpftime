@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -63,23 +64,25 @@ static int loader(const char *dir, int frequency)
 		perror("map create");
 		return 2;
 	}
+	struct stat pid_namespace;
+	if (stat("/proc/self/ns/pid", &pid_namespace))
+		return 2;
 	struct bpf_insn code[] = {
-		I(0xbf, 7, 1, 0, 0),
-		I(0x18, 1, BPF_PSEUDO_MAP_FD, 0, map),
-		I(0, 0, 0, 0, 0),
-		I(0x62, 10, 0, -4, 0),
-		I(0xbf, 2, 10, 0, 0),
-		I(0x07, 2, 0, 0, -4),
-		I(0x85, 0, 0, 0, 1),
-		I(0x15, 0, 0, 0, 0),
-		I(0xbf, 6, 0, 0, 0),
-		I(0x79, 0, 6, 0, 0),
-		I(0x07, 0, 0, 0, 1),
-		I(0x7b, 6, 0, 0, 0),
-		I(0x85, 0, 0, 0, 14),
-		I(0x7b, 6, 0, 8, 0),
-		I(0x85, 0, 0, 0, 5),
-		I(0x7b, 6, 0, 16, 0),
+		I(0xbf, 7, 1, 0, 0), I(0x18, 1, BPF_PSEUDO_MAP_FD, 0, map),
+		I(0, 0, 0, 0, 0), I(0x62, 10, 0, -4, 0), I(0xbf, 2, 10, 0, 0),
+		I(0x07, 2, 0, 0, -4), I(0x85, 0, 0, 0, 1), I(0x15, 0, 0, 0, 0),
+		I(0xbf, 6, 0, 0, 0), I(0x79, 0, 6, 0, 0), I(0x07, 0, 0, 0, 1),
+		I(0x7b, 6, 0, 0, 0), I(0x85, 0, 0, 0, 14), I(0x7b, 6, 0, 8, 0),
+		I(0x18, 1, 0, 0, (uint32_t)pid_namespace.st_dev),
+		I(0, 0, 0, 0, (uint64_t)pid_namespace.st_dev >> 32),
+		I(0x18, 2, 0, 0, (uint32_t)pid_namespace.st_ino),
+		I(0, 0, 0, 0, (uint64_t)pid_namespace.st_ino >> 32),
+		I(0xbf, 3, 10, 0, 0), I(0x07, 3, 0, 0, -16),
+		I(0xb7, 4, 0, 0, 8), I(0x85, 0, 0, 0, 120),
+		I(0x61, 0, 10, -12, 0), I(0x67, 0, 0, 0, 32),
+		I(0x61, 1, 10, -16, 0), I(0x4f, 0, 1, 0, 0),
+		I(0x79, 2, 6, 8, 0), I(0x1d, 0, 2, 1, 0), I(0xb7, 0, 0, 0, 0),
+		I(0x7b, 6, 0, 8, 0), I(0x85, 0, 0, 0, 5), I(0x7b, 6, 0, 16, 0),
 		I(0x79, 0, 7, offsetof(struct bpf_perf_event_data, regs.rip),
 		  0),
 		I(0x7b, 6, 0, 24, 0),
@@ -88,35 +91,18 @@ static int loader(const char *dir, int frequency)
 		I(0x7b, 6, 3, 32, 0),
 		I(0x79, 0, 7,
 		  offsetof(struct bpf_perf_event_data, sample_period), 0),
-		I(0x7b, 6, 0, 40, 0),
-		I(0xbf, 1, 6, 0, 0),
-		I(0x07, 1, 0, 0, 64),
-		I(0xb7, 2, 0, 0, 8),
-		I(0x85, 0, 0, 0, 112),
+		I(0x7b, 6, 0, 40, 0), I(0xbf, 1, 6, 0, 0), I(0x07, 1, 0, 0, 64),
+		I(0xb7, 2, 0, 0, 8), I(0x85, 0, 0, 0, 112),
 		I(0x7b, 6, 0, 48, 0),
 		// A zero-sized read succeeds for every source address.
-		I(0xbf, 1, 6, 0, 0),
-		I(0x07, 1, 0, 0, 64),
-		I(0xb7, 2, 0, 0, 0),
-		I(0xb7, 3, 0, 0, 1),
-		I(0x85, 0, 0, 0, 112),
-		I(0x15, 0, 0, 1, 0),
-		I(0x7b, 6, 0, 48, 0),
-		I(0xbf, 1, 7, 0, 0),
-		I(0xbf, 2, 6, 0, 0),
-		I(0x07, 2, 0, 0, 72),
-		I(0xb7, 3, 0, 0, 32),
-		I(0xb7, 4, 0, 0, BPF_F_USER_STACK),
-		I(0x85, 0, 0, 0, 67),
-		I(0x7b, 6, 0, 56, 0),
-		I(0x85, 0, 0, 0, 8),
-		I(0xb7, 1, 0, 0, 1),
-		I(0x6f, 1, 0, 0, 0),
-		I(0x79, 0, 6, 104, 0),
-		I(0x4f, 0, 1, 0, 0),
-		I(0x7b, 6, 0, 104, 0),
-		I(0xb7, 0, 0, 0, 0),
-		I(0x95, 0, 0, 0, 0)
+		I(0xbf, 1, 6, 0, 0), I(0x07, 1, 0, 0, 64), I(0xb7, 2, 0, 0, 0),
+		I(0xb7, 3, 0, 0, 1), I(0x85, 0, 0, 0, 112), I(0x15, 0, 0, 1, 0),
+		I(0x7b, 6, 0, 48, 0), I(0xbf, 1, 7, 0, 0), I(0xbf, 2, 6, 0, 0),
+		I(0x07, 2, 0, 0, 72), I(0xb7, 3, 0, 0, 32),
+		I(0xb7, 4, 0, 0, BPF_F_USER_STACK), I(0x85, 0, 0, 0, 67),
+		I(0x7b, 6, 0, 56, 0), I(0x85, 0, 0, 0, 8), I(0xb7, 1, 0, 0, 1),
+		I(0x6f, 1, 0, 0, 0), I(0x79, 0, 6, 104, 0), I(0x4f, 0, 1, 0, 0),
+		I(0x7b, 6, 0, 104, 0), I(0xb7, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0)
 	};
 	code[7].off = (sizeof(code) / sizeof(code[0])) - 2 - 8;
 	memset(&attr, 0, sizeof(attr));
