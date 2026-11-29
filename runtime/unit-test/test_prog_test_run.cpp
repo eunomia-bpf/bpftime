@@ -3,6 +3,8 @@
 #include "bpftime_shm.hpp"
 #include "syscall_context.hpp"
 #include <linux/bpf.h>
+#include <ebpf-vm.h>
+#include <cstring>
 #include <array>
 #include <thread>
 #include <vector>
@@ -23,7 +25,7 @@ struct run_fixture {
  }
  ~run_fixture() {for(auto it=fds.rbegin();it!=fds.rend();++it)server.handle_close(*it);bpftime_destroy_global_shm();bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);shm_unlink(name.c_str());}
  int load(const std::vector<ebpf_inst>&code,int type=BPF_PROG_TYPE_SOCKET_FILTER) {
-  union bpf_attr a{};a.prog_type=type;a.insns=(uintptr_t)code.data();a.insn_cnt=code.size();a.license=(uintptr_t)"GPL";
+  union bpf_attr a{};a.prog_type=type;a.insns=(uintptr_t)code.data();a.insn_cnt=static_cast<uint32_t>(code.size());a.license=(uintptr_t)"GPL";
   int fd=server.handle_sysbpf(BPF_PROG_LOAD,&a,sizeof(a));REQUIRE(fd>=0);fds.push_back(fd);return fd;
  }
  long run(union bpf_attr &a){return server.handle_sysbpf(BPF_PROG_TEST_RUN,&a,sizeof(a));}
