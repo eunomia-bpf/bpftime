@@ -22,7 +22,7 @@
 
 struct sample {
 	uint64_t count, id, time, ip, sp, period, read_error, stack_bytes, word,
-		pcs[4], cpus, mappings, mapping_pid;
+		pcs[4], cpus, mappings, mapping_pid, local_call;
 };
 static int bpf(int command, union bpf_attr *attr)
 {
@@ -116,9 +116,14 @@ static int loader(const char *dir, int frequency)
 		I(0xb7, 4, 0, 0, BPF_F_USER_STACK), I(0x85, 0, 0, 0, 67),
 		I(0x7b, 6, 0, 56, 0), I(0x85, 0, 0, 0, 8), I(0xb7, 1, 0, 0, 1),
 		I(0x6f, 1, 0, 0, 0), I(0x79, 0, 6, 104, 0), I(0x4f, 0, 1, 0, 0),
-		I(0x7b, 6, 0, 104, 0), I(0xb7, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0)
+		I(0x7b, 6, 0, 104, 0),
+		// Relative offset 3 also names a registered helper ID.
+		I(0x85, 0, BPF_PSEUDO_CALL, 0, 3),
+		I(0x7b, 6, 0, offsetof(struct sample, local_call), 0),
+		I(0xb7, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0),
+		I(0xb7, 0, 0, 0, 0x5a5a), I(0x95, 0, 0, 0, 0)
 	};
-	code[7].off = (sizeof(code) / sizeof(code[0])) - 2 - 8;
+	code[7].off = (sizeof(code) / sizeof(code[0])) - 4 - 8;
 	memset(&attr, 0, sizeof(attr));
 	char license[] = "GPL";
 	char log[4096] = { 0 };

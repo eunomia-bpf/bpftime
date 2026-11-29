@@ -29,14 +29,14 @@ def wait_for(test, message):
 def read_sample(path):
     try:
         data = path.read_bytes()
-        if len(data) == 128:
-            value = struct.unpack("16Q", data)
+        if len(data) == 136:
+            value = struct.unpack("17Q", data)
             with (path.parent / "observations.jsonl").open("a") as out:
                 out.write(json.dumps({"time_ns": time.monotonic_ns(), "sample": value}) + "\n")
             return value
     except FileNotFoundError:
         pass
-    return (0,) * 16
+    return (0,) * 17
 
 for frequency in (1, 0, 2):
     mapping_only = frequency == 2
@@ -82,12 +82,13 @@ for frequency in (1, 0, 2):
         identities = [tuple(map(int, line.replace("pid=", "").replace("tid=", "").split())) for line in (run / "workload.log").read_text().splitlines() if line.startswith("pid=")]
         assert value[14] >= 1 and value[15] in {pid for pid, tid in identities}, "target executable MMAP2 record"
         if not mapping_only:
+            assert value[16] == 0x5a5a, "BPF local-call result"
             assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
             assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
             assert value[6] == 0 and value[7] >= 8 and any(0 < pc < (1 << 63) for pc in value[9:13]), "captured stack read/callchain"
             if not frequency:
                 assert value[5] == 10000000, "requested period"
-        (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[13], "stack_bytes": value[7], "mappings": value[14], "mapping_pid": value[15]}, indent=2))
+        (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[13], "stack_bytes": value[7], "mappings": value[14], "mapping_pid": value[15], "local_call": value[16]}, indent=2))
         print(run, "PASS", flush=True)
     finally:
         (run / "done").touch()

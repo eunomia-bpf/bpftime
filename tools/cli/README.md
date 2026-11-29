@@ -50,11 +50,17 @@ capabilities. The agent's existing event sources continue to own uprobes.
 The controller performs its waiting and native resource operations in the CLI.
 The sampled application uses its existing agent entrypoints. The integration
 test loads actual BPF instructions through the syscall-server preload and
-checks frequency/period, a new thread's CPU migration, captured reads,
+checks BPF-to-BPF local calls, frequency/period, a new thread's CPU migration, captured reads,
 disable/resume, event closure and the application's exit status:
 
 ```sh
 cmake --build build --target bpftime-cli-cpp bpftime-software-perf-test-helper \
   bpftime-syscall-server bpftime-agent
-ctest --test-dir build -R '^software_perf_sampler$' --output-on-failure
+ctest --test-dir build -R '^software_perf_sampler(_llvm)?$' --output-on-failure
 ```
+
+The uBPF path requires the local-call relocation correction in #1039 for
+programs using BPF-to-BPF calls. The regression's relative call offset also
+matches a helper ID, exercising that distinction. Builds enabling both VM
+backends run this fixture with each backend explicitly selected. The LLVM
+CLI factory retention correction in #1075 enables that configuration.
