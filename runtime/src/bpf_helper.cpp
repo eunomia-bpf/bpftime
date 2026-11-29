@@ -1202,10 +1202,22 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 
 		char context[64];
-		bpftime_prepare_tail_call_context(context, ctx);
+		void *next_context = context;
+		size_t next_size = sizeof(context);
+		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
+			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
+			if (ctx >= begin && ctx - begin < entry->size) {
+				const size_t remaining = entry->size - (ctx - begin);
+				if (remaining > sizeof(context)) {
+					next_context = reinterpret_cast<void *>(ctx);
+					next_size = remaining;
+				}
+			}
+		}
+		if (next_context == context)
+			bpftime_prepare_tail_call_context(context, ctx);
 		uint64_t retval = 0;
-		int err = prog->bpftime_prog_exec(context, sizeof(context),
-						  &retval);
+		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {
 			SPDLOG_ERROR(
 				"Failed to execute userspace tail call target fd {}",
