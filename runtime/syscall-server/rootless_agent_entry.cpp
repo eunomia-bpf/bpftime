@@ -91,8 +91,8 @@ __attribute__((constructor)) static void rootless_seccomp_constructor()
 extern "C" __attribute__((visibility("default"))) void
 bpftime_syscall_server_main(const char *, int *stay_resident)
 {
-        if (stay_resident)
-                *stay_resident = 1;
+	if (stay_resident)
+		*stay_resident = 1;
 }
 
 extern "C" int __libc_start_main(bpftime_main_func_t main, int argc,
