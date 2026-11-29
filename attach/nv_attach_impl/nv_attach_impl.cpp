@@ -1669,9 +1669,13 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 		return s;
 	};
 
+	// dladdr() only sees dynamic symbols and returns the nearest preceding
+	// one, including zero-sized symbols such as `_fini`. Kernel host stubs
+	// and CUDA globals are usually not exported, so accept dladdr only on
+	// an exact start match and otherwise consult the full symbol tables.
 	Dl_info info{};
-	if (dladdr(addr, &info) != 0 && info.dli_sname != nullptr &&
-	    info.dli_sname[0] != '\0') {
+	if (dladdr(addr, &info) != 0 && info.dli_saddr == addr &&
+	    info.dli_sname != nullptr && info.dli_sname[0] != '\0') {
 		return normalize_cuda_stub(std::string(info.dli_sname));
 	}
 
@@ -1684,14 +1688,18 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 	auto it = std::upper_bound(
 		host_symbol_ranges.begin(), host_symbol_ranges.end(), needle,
 		[](std::uintptr_t v, const auto &p) { return v < p.start; });
-	if (it == host_symbol_ranges.begin())
-		return std::nullopt;
-	--it;
-	if (it->end > it->start) {
-		if (needle >= it->end)
-			return std::nullopt;
+	// Walk back over every symbol starting at or before the address: an
+	// exact start match wins, otherwise only a sized symbol that contains
+	// the address is accepted. A zero-sized symbol is never a range.
+	while (it != host_symbol_ranges.begin()) {
+		--it;
+		if (it->start == needle || it->end > needle)
+			return normalize_cuda_stub(it->name);
+		if (it->end <= it->start)
+			continue;
+		break;
 	}
-	return normalize_cuda_stub(it->name);
+	return std::nullopt;
 }
 
 void nv_attach_impl::prefill_patched_kernel_functions_from_loaded_fatbins()

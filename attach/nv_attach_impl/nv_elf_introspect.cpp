@@ -158,7 +158,10 @@ read_function_symbols_impl(std::ifstream &ifs, std::uintptr_t base)
 			const char *name = "";
 			if (sym.st_name < strtab.size())
 				name = strtab.data() + sym.st_name;
-			if (name[0] == '\0')
+			// Skip ARM/AArch64 mapping symbols ($x, $d, ...): they
+			// share addresses with real functions and would shadow
+			// the kernel host stub name.
+			if (name[0] == '\0' || name[0] == '$')
 				continue;
 			std::uintptr_t start = base + (std::uintptr_t)sym.st_value;
 			std::uintptr_t end = start;
