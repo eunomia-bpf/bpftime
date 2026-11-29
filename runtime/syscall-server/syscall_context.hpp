@@ -70,6 +70,7 @@ class syscall_context {
 		int epoll_fd;
 		std::unordered_set<uint64_t> cookies;
 	};
+	pid_t socket_storage_owner_pid = 0;
 	std::mutex socket_storage_mutex;
 	std::unordered_map<const void *, socket_storage_watch>
 		socket_storage_watches;

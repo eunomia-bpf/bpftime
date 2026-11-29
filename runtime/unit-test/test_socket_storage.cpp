@@ -6,6 +6,8 @@
 #include <linux/bpf.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <array>
@@ -146,5 +148,37 @@ TEST_CASE("Socket storage reclaims closed owners before pool exhaustion",
 			break;
 	}
 	REQUIRE(completed == 1030);
+}
+TEST_CASE("Socket storage keeps inherited control state inert until exec",
+	  "[syscall-server][sk-storage]")
+{
+	storage_fixture f;
+	int pair[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+	f.descriptors.insert(f.descriptors.end(), { pair[0], pair[1] });
+	std::array<uint64_t, 3> value{ 4, 5, 6 }, output{};
+	REQUIRE(f.operation(BPF_MAP_UPDATE_ELEM, pair[0], value.data()) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (!child) {
+		union bpf_attr a{};
+		a.map_fd = f.map;
+		a.key = reinterpret_cast<uint64_t>(&pair[0]);
+		a.value = reinterpret_cast<uint64_t>(output.data());
+		long native =
+			syscall(SYS_bpf, BPF_MAP_LOOKUP_ELEM, &a, sizeof(a));
+		int native_error = errno;
+		long actual = f.server.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &a,
+						     sizeof(a));
+		bool same = actual == native && errno == native_error;
+		int closed = f.server.handle_close(f.map);
+		_exit(same && closed == 0 ? 0 : 1);
+	}
+	int status;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(f.operation(BPF_MAP_LOOKUP_ELEM, pair[0], output.data()) == 0);
+	REQUIRE(output == value);
 }
 #endif

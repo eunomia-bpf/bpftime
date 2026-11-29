@@ -219,6 +219,8 @@ bool syscall_context::validate_socket_storage(const union bpf_attr *a)
 long syscall_context::socket_storage_operation(int command,
 					       const union bpf_attr *attr)
 {
+	if (getpid() != socket_storage_owner_pid)
+		return orig_syscall_fn(SYS_bpf, command, attr, sizeof(*attr));
 	if ((command == BPF_MAP_LOOKUP_ELEM && attr->flags) ||
 	    (command == BPF_MAP_UPDATE_ELEM && (attr->flags & BPF_F_LOCK)) ||
 	    (command == BPF_MAP_LOOKUP_AND_DELETE_ELEM && attr->flags) ||

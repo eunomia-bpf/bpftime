@@ -59,7 +59,9 @@ Native epoll weak references track file lifetime. Collector FD operations read
 the existing `/proc/self/fdinfo` view and reclaim values whose last file reference
 has closed. The syscall server owns the native watch descriptors in its
 process-local resource state; shared memory contains cookie keys and values.
-Map descriptor aliases share the same pool and watch set. Closing the final map
+Forked children use native socket-storage calls until exec and preserve the
+parent's control objects. Map descriptor aliases share the same pool and watch
+set. Closing the final map
 alias releases its watch descriptor. A process-local mutex serializes this cold
 control state; writes use the hash map's existing robust stripes.
 

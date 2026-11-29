@@ -404,6 +404,9 @@ bool syscall_context::mock_active_for_current_thread() const noexcept
 syscall_context::syscall_context()
 {
 	init_original_functions();
+#if defined(__linux__)
+	socket_storage_owner_pid = orig_syscall_fn(SYS_getpid);
+#endif
 	enable_mock.store(false, std::memory_order_relaxed);
 	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
 	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
@@ -570,6 +573,10 @@ int syscall_context::handle_close(int fd)
 {
 	if (!mock_active_for_current_thread())
 		return orig_close_fn(fd);
+#if defined(__linux__)
+	if (is_socket_storage_fd(fd) && getpid() != socket_storage_owner_pid)
+		return orig_close_fn(fd);
+#endif
 	SPDLOG_DEBUG("Calling mocked close");
 	try_startup();
 	{
@@ -588,7 +595,8 @@ int syscall_context::handle_close(int fd)
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 #if defined(__linux__)
 	std::unique_lock storage_lock(socket_storage_mutex, std::defer_lock);
-	if (closing_prog || is_socket_storage_fd(fd))
+	if ((closing_prog || is_socket_storage_fd(fd)) &&
+	    getpid() == socket_storage_owner_pid)
 		storage_lock.lock();
 #endif
 	release_map_in_map_refs(fd);
