@@ -470,6 +470,8 @@ struct clock_event {
 			if (uint32_t(source->sample_type) & ~ids)
 				throw std::runtime_error(
 					"mapping event uses unsupported sample-id fields");
+			attr.watermark = 1;
+			attr.wakeup_watermark = 1;
 			attr.freq = 0;
 			attr.sample_period = 0;
 			attr.task = attr.comm = attr.comm_exec = 0;
