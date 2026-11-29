@@ -1,6 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
 #include <linux/bpf.h>
 #include <ebpf-vm.h>
@@ -203,7 +204,10 @@ TEST_CASE("Socket test run executes ring buffer flush programs",
 			memcpy(ctx, data, 8);
 		return 0;
 	};
-	REQUIRE(bpftime_poll_from_ringbuf(ring, &observed, read) == 1);
+	{
+		bpftime::shm_write_window_guard shm_window;
+		REQUIRE(bpftime_poll_from_ringbuf(ring, &observed, read) == 1);
+	}
 	REQUIRE(observed == 4);
 	std::array<std::thread, 4> workers;
 	std::array<int, 4> results{};
@@ -223,7 +227,10 @@ TEST_CASE("Socket test run executes ring buffer flush programs",
 		++*static_cast<int *>(ctx);
 		return 0;
 	};
-	REQUIRE(bpftime_poll_from_ringbuf(ring, &count, count_event) == 28);
+	{
+		bpftime::shm_write_window_guard shm_window;
+		REQUIRE(bpftime_poll_from_ringbuf(ring, &count, count_event) == 28);
+	}
 	REQUIRE(count == 28);
 }
 #endif
