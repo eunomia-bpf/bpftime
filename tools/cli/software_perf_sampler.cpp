@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <array>
+#include <boost/scope_exit.hpp>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -727,12 +728,21 @@ dispatch(record &item,
 			while (fields >> id)
 				sample.namespace_tid = id;
 	}
+	attach::attach_callback_scope event_scope;
+	if (!event_scope.entered())
+		return;
+	auto previous_sample = active_sample;
+	auto previous_cookie = current_thread_bpf_cookie;
 	active_sample = &sample;
 	current_thread_bpf_cookie = item.clock->cookie;
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		active_sample = previous_sample;
+		current_thread_bpf_cookie = previous_cookie;
+	};
 	uint64_t result;
 	int error = item.clock->program->bpftime_prog_exec(
 		&context, sizeof(context), &result);
-	active_sample = nullptr;
 	if (error)
 		throw std::runtime_error("software-clock BPF execution failed");
 }
