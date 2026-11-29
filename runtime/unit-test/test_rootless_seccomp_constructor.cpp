@@ -63,7 +63,8 @@ parse_seccomp_mode(const std::string &output)
 }
 
 helper_run
-run_start_helper(const char *helper_path, bool preload, bool enable_go_seccomp)
+run_start_helper(const char *helper_path, bool preload, bool enable_go_seccomp,
+		 bool inject = false)
 {
 	const std::string shm_name = "bpftime-rootless-constructor-test-" +
 				     std::to_string(getpid());
@@ -96,6 +97,9 @@ run_start_helper(const char *helper_path, bool preload, bool enable_go_seccomp)
 			_exit(126);
 		if (!enable_go_seccomp)
 			unsetenv("BPFTIME_GO_SECCOMP");
+		if (inject)
+			execl(helper_path, helper_path, "inject",
+			      BPFTIME_SYSCALL_SERVER_LIBRARY, nullptr);
 		execl(helper_path, helper_path, nullptr);
 		_exit(127);
 	}
@@ -193,5 +197,17 @@ TEST_CASE("Constructor and __libc_start_main arm the filter exactly once",
 	REQUIRE(parse_seccomp_mode(armed.output) == 2);
 	REQUIRE(count_occurrences(armed.output,
 				  "Using rootless seccomp notification") == 1);
+}
+TEST_CASE("Injector entry keeps the syscall server resident",
+          "[rootless][seccomp][constructor]")
+{
+        auto result = run_start_helper(BPFTIME_ROOTLESS_NORMAL_START_HELPER,
+                                       false, true, true);
+        INFO(result.output);
+        REQUIRE(WIFEXITED(result.status));
+        REQUIRE(WEXITSTATUS(result.status) == 0);
+        REQUIRE(parse_seccomp_mode(result.output) == 2);
+        REQUIRE(count_occurrences(result.output,
+                                  "Using rootless seccomp notification") == 1);
 }
 #endif
