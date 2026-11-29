@@ -462,3 +462,13 @@ executable resolves again. Concurrent cold lookups may race, with the first publ
 winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
 unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
 Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+
+### Current-task identity fields
+
+On Linux x86_64/AArch64, the existing task view used by
+`bpf_get_current_task`/`bpf_get_current_task_btf` fills BTF-resolved 32-bit
+`task_struct.pid` and `tgid` from the same host identity cache as
+`bpf_get_current_pid_tgid`. The fields refresh after fork and match each thread;
+the thread-pointer slot keeps its existing configuration and fallback behavior.
+Identity offsets require host BTF. This view supplies identity and TLS metadata;
+full task counters and socket/file producer contexts remain separate capabilities.
