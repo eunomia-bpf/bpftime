@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -20,7 +22,7 @@
 
 struct sample {
 	uint64_t count, id, time, ip, sp, period, read_error, stack_bytes, word,
-		pcs[4], cpus;
+		pcs[4], cpus, mappings, mapping_pid;
 };
 static int bpf(int command, union bpf_attr *attr)
 {
@@ -52,8 +54,20 @@ static int exists(const char *dir, const char *file)
 }
 #define I(c, d, s, o, i)                                                       \
 	{ .code = (c), .dst_reg = (d), .src_reg = (s), .off = (o), .imm = (i) }
+static void ring_read(const struct perf_event_mmap_page *page,
+		      uint64_t position, void *out, size_t bytes)
+{
+	const char *data = (const char *)page + page->data_offset;
+	size_t offset = position % page->data_size;
+	size_t first = bytes < page->data_size - offset ?
+			       bytes :
+			       page->data_size - offset;
+	memcpy(out, data + offset, first);
+	memcpy((char *)out + first, data, bytes - first);
+}
 static int loader(const char *dir, int frequency)
 {
+	const int mapping_only = frequency == 2;
 	union bpf_attr attr = { 0 };
 	attr.map_type = BPF_MAP_TYPE_ARRAY;
 	attr.key_size = 4;
@@ -115,8 +129,8 @@ static int loader(const char *dir, int frequency)
 	attr.log_buf = (uintptr_t)log;
 	attr.log_size = sizeof(log);
 	attr.log_level = 1;
-	int prog = bpf(BPF_PROG_LOAD, &attr);
-	if (prog < 0) {
+	int prog = mapping_only ? -1 : bpf(BPF_PROG_LOAD, &attr);
+	if (!mapping_only && prog < 0) {
 		perror("program load");
 		fputs(log, stderr);
 		return 3;
@@ -130,25 +144,65 @@ static int loader(const char *dir, int frequency)
 	pe.exclude_hv = 1;
 	pe.freq = frequency;
 	pe.sample_period = frequency ? 99 : 10000000;
-	int events[CPU_SETSIZE], event_count = 0;
+	int events[2 * CPU_SETSIZE], event_count = 0;
+	struct perf_event_mmap_page *rings[CPU_SETSIZE];
+	int ring_count = 0, epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	const size_t ring_bytes = (size_t)getpagesize() * 9;
+	uint64_t mappings = 0, mapping_pid = 0;
+	if (epoll_fd < 0)
+		return 12;
 	cpu_set_t allowed;
 	sched_getaffinity(0, sizeof(allowed), &allowed);
 	for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
 		if (CPU_ISSET(cpu, &allowed)) {
-			int event = syscall(SYS_perf_event_open, &pe, -1, cpu,
-					    -1, PERF_FLAG_FD_CLOEXEC);
-			int linked =
-				event < 0 ? -1 :
-					    ioctl(event, PERF_EVENT_IOC_SET_BPF,
-						  prog);
-			printf("clock_cpu=%d set_bpf_return=%d\n", cpu, linked);
-			fflush(stdout);
-			if (event < 0 || linked < 0 ||
-			    ioctl(event, PERF_EVENT_IOC_ENABLE, 0)) {
-				perror("clock link");
-				return 4;
+			if (!mapping_only) {
+				int event =
+					syscall(SYS_perf_event_open, &pe, -1,
+						cpu, -1, PERF_FLAG_FD_CLOEXEC);
+				int linked =
+					event < 0 ?
+						-1 :
+						ioctl(event,
+						      PERF_EVENT_IOC_SET_BPF,
+						      prog);
+				printf("clock_cpu=%d set_bpf_return=%d\n", cpu,
+				       linked);
+				fflush(stdout);
+				if (event < 0 || linked < 0 ||
+				    ioctl(event, PERF_EVENT_IOC_ENABLE, 0)) {
+					perror("clock link");
+					return 4;
+				}
+				events[event_count++] = event;
 			}
-			events[event_count++] = event;
+			struct perf_event_attr mapping = { 0 };
+			mapping.size = sizeof(mapping);
+			mapping.type = PERF_TYPE_SOFTWARE;
+			mapping.config = PERF_COUNT_SW_DUMMY;
+			mapping.disabled = mapping.mmap = mapping.mmap2 =
+				mapping.watermark = 1;
+			mapping.wakeup_watermark = 1;
+			mapping.sample_id_all = frequency == 0;
+			mapping.sample_type = frequency == 0 ?
+						      PERF_SAMPLE_TID |
+							      PERF_SAMPLE_TIME |
+							      PERF_SAMPLE_CPU :
+						      0;
+			int fd = syscall(SYS_perf_event_open, &mapping, -1, cpu,
+					 -1, PERF_FLAG_FD_CLOEXEC);
+			if (fd < 0)
+				return 12;
+			rings[ring_count] =
+				mmap(0, ring_bytes, PROT_READ | PROT_WRITE,
+				     MAP_SHARED, fd, 0);
+			struct epoll_event ready = { .events = EPOLLIN,
+						     .data.u32 = ring_count };
+			if (rings[ring_count] == MAP_FAILED ||
+			    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ready) ||
+			    ioctl(fd, PERF_EVENT_IOC_ENABLE, 0))
+				return 12;
+			++ring_count;
+			events[event_count++] = fd;
 		}
 	touch(dir, "ready");
 	uint64_t end = now() + 15000000000ULL;
@@ -169,10 +223,74 @@ static int loader(const char *dir, int frequency)
 			touch(dir, "enabled");
 		}
 		if (!closed && exists(dir, "close")) {
+			for (int i = 0; i < ring_count; ++i)
+				munmap(rings[i], ring_bytes);
+			ring_count = 0;
 			for (int i = 0; i < event_count; i++)
 				close(events[i]);
 			closed = 1;
 			touch(dir, "closed");
+		}
+		struct epoll_event ready[CPU_SETSIZE];
+		int count = epoll_wait(epoll_fd, ready, CPU_SETSIZE, 0);
+		if (count < 0)
+			return 12;
+		for (int i = 0; i < count; ++i) {
+			if (ready[i].data.u32 >= (unsigned)ring_count)
+				continue;
+			struct perf_event_mmap_page *page =
+				rings[ready[i].data.u32];
+			uint64_t head = __atomic_load_n(&page->data_head,
+							__ATOMIC_ACQUIRE);
+			uint64_t tail = page->data_tail;
+			while (tail < head) {
+				struct perf_event_header header;
+				ring_read(page, tail, &header, sizeof(header));
+				if (header.size < sizeof(header) ||
+				    header.size > head - tail)
+					return 12;
+				if (header.type == PERF_RECORD_MMAP2) {
+					char name[256] = { 0 };
+					if (header.size < 80)
+						return 12;
+					size_t length = header.size - 72;
+					ring_read(page, tail + 72, name,
+						  length < sizeof(name) ?
+							  length :
+							  sizeof(name) - 1);
+					if (strstr(name,
+						   "bpftime-software-perf-test-helper")) {
+						uint32_t ids[2];
+						ring_read(page, tail + 8, ids,
+							  sizeof(ids));
+						if (frequency == 0) {
+							uint64_t trailer[3];
+							ring_read(
+								page,
+								tail + header.size -
+									sizeof(trailer),
+								trailer,
+								sizeof(trailer));
+							if (trailer[0] !=
+								    ((uint64_t)ids[1]
+									     << 32 |
+								     ids[0]) ||
+							    !trailer[1])
+								return 12;
+						} else if (header.size !=
+							   ((72 + strlen(name) +
+							     1 + 7) &
+							    ~7)) {
+							return 12;
+						}
+						++mappings;
+						mapping_pid = ids[0];
+					}
+				}
+				tail += header.size;
+			}
+			__atomic_store_n(&page->data_tail, tail,
+					 __ATOMIC_RELEASE);
 		}
 		struct sample value;
 		uint32_t key = 0;
@@ -182,6 +300,8 @@ static int loader(const char *dir, int frequency)
 		attr.value = (uintptr_t)&value;
 		if (bpf(BPF_MAP_LOOKUP_ELEM, &attr))
 			return 7;
+		value.mappings = mappings;
+		value.mapping_pid = mapping_pid;
 		char name[512], pending[512];
 		path(name, dir, "sample");
 		path(pending, dir, "sample.next");

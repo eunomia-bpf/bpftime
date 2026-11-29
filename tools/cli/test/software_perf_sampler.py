@@ -29,17 +29,18 @@ def wait_for(test, message):
 def read_sample(path):
     try:
         data = path.read_bytes()
-        if len(data) == 112:
-            value = struct.unpack("14Q", data)
+        if len(data) == 128:
+            value = struct.unpack("16Q", data)
             with (path.parent / "observations.jsonl").open("a") as out:
                 out.write(json.dumps({"time_ns": time.monotonic_ns(), "sample": value}) + "\n")
             return value
     except FileNotFoundError:
         pass
-    return (0,) * 14
+    return (0,) * 16
 
-for frequency in (1, 0):
-    run = root / ("frequency" if frequency else "period")
+for frequency in (1, 0, 2):
+    mapping_only = frequency == 2
+    run = root / ({1: "frequency", 0: "period", 2: "mapping-only"}[frequency])
     run.mkdir()
     env = dict(base, BPFTIME_GLOBAL_SHM_NAME="sampler_test_" + uuid.uuid4().hex)
     loader = workload = None
@@ -51,7 +52,10 @@ for frequency in (1, 0):
         assert loader.poll() is None, "loader failed"
         log = open(run / "workload.log", "w"); streams.append(log)
         workload = subprocess.Popen([cli, "start", "--sample", helper, "workload"], env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
-        wait_for(lambda: read_sample(run / "sample")[0] >= 3, "native BPF samples")
+        if mapping_only:
+            wait_for(lambda: read_sample(run / "sample")[14] >= 1, "native mapping events")
+        else:
+            wait_for(lambda: read_sample(run / "sample")[0] >= 3, "native BPF samples")
         (run / "disable").touch()
         wait_for(lambda: (run / "disabled").exists(), "disable acknowledgement")
         time.sleep(.08)
@@ -62,10 +66,11 @@ for frequency in (1, 0):
         (run / "disable").unlink()
         (run / "enable").touch()
         wait_for(lambda: (run / "enabled").exists(), "enable acknowledgement")
-        wait_for(lambda: read_sample(run / "sample")[0] > frozen + 2, "resumed clock")
-        if len(cpus) == 2 and max(cpus) < 64:
+        if not mapping_only:
+            wait_for(lambda: read_sample(run / "sample")[0] > frozen + 2, "resumed clock")
+        if not mapping_only and len(cpus) == 2 and max(cpus) < 64:
             mask = sum(1 << c for c in cpus)
-            wait_for(lambda: read_sample(run / "sample")[-1] & mask == mask, "thread CPU migration")
+            wait_for(lambda: read_sample(run / "sample")[13] & mask == mask, "thread CPU migration")
         (run / "close").touch()
         wait_for(lambda: (run / "closed").exists(), "event close")
         time.sleep(.08)
@@ -75,12 +80,14 @@ for frequency in (1, 0):
         assert workload.wait(timeout=5) == 7, "target exit status propagation"
         value = read_sample(run / "sample")
         identities = [tuple(map(int, line.replace("pid=", "").replace("tid=", "").split())) for line in (run / "workload.log").read_text().splitlines() if line.startswith("pid=")]
-        assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
-        assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
-        assert value[6] == 0 and value[7] >= 8 and any(0 < pc < (1 << 63) for pc in value[9:13]), "captured stack read/callchain"
-        if not frequency:
-            assert value[5] == 10000000, "requested period"
-        (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[-1], "stack_bytes": value[7]}, indent=2))
+        assert value[14] >= 1 and value[15] in {pid for pid, tid in identities}, "target executable MMAP2 record"
+        if not mapping_only:
+            assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
+            assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
+            assert value[6] == 0 and value[7] >= 8 and any(0 < pc < (1 << 63) for pc in value[9:13]), "captured stack read/callchain"
+            if not frequency:
+                assert value[5] == 10000000, "requested period"
+        (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[13], "stack_bytes": value[7], "mappings": value[14], "mapping_pid": value[15]}, indent=2))
         print(run, "PASS", flush=True)
     finally:
         (run / "done").touch()
