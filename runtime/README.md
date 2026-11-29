@@ -365,6 +365,16 @@ The full rule, the two mutually-exclusive interception paths, and the
 boundary gates are recorded in the rootless dependency boundary sections of
 this file and `attach/README.md`.
 
+### Shared-library injection entry
+
+`libbpftime-syscall-server.so` exports
+`bpftime_syscall_server_main(const char *, int *)` for library injectors.
+Its constructor performs the existing environment-gated startup; the entry
+selects resident policy `1` so notification workers retain their executable code.
+Static process launch additionally requires bootstrap TLS/environment setup and
+filter coverage of the loader's own threads. Workload callback TLS remains a
+separate host-process contract.
+
 ## Platform compatibility notes
 
 This section collects the non-obvious constraints that keep the runtime

@@ -100,11 +100,28 @@ _start(void)
 #else
 
 #include <stdio.h>
+#include <dlfcn.h>
 #include <string.h>
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "inject") == 0) {
+		void *server = dlopen(argv[2], RTLD_NOW | RTLD_NODELETE);
+		if (!server)
+			_exit(6);
+		void (*entry)(const char *, int *) =
+			(void (*)(const char *, int *))dlsym(
+				server, "bpftime_syscall_server_main");
+		if (!entry)
+			_exit(7);
+		int resident = 0;
+		entry("", &resident);
+		if (resident != 1)
+			_exit(8);
+		dlclose(server);
+	}
+
 	FILE *status = fopen("/proc/self/status", "r");
 	if (status == NULL)
 		_exit(3);

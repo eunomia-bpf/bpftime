@@ -86,6 +86,15 @@ __attribute__((constructor)) static void rootless_seccomp_constructor()
 	rootless_arm_seccomp();
 }
 
+// The constructor has already initialized the server. Keep its notification
+// workers' code mapped after the injector entry returns (resident policy = 1).
+extern "C" __attribute__((visibility("default"))) void
+bpftime_syscall_server_main(const char *, int *stay_resident)
+{
+        if (stay_resident)
+                *stay_resident = 1;
+}
+
 extern "C" int __libc_start_main(bpftime_main_func_t main, int argc,
 				 char **argv, int (*init)(int, char **, char **),
 				 void (*fini)(void), void (*rtld_fini)(void),
