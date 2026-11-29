@@ -1634,10 +1634,7 @@ void nv_attach_impl::build_host_symbol_cache_once()
 			for (auto &sym : syms) {
 				if (sym.name.empty() || sym.start == 0)
 					continue;
-				host_symbol_ranges.push_back(host_symbol_range{
-					.start = sym.start,
-					.end = sym.end,
-					.name = std::move(sym.name) });
+				host_symbol_ranges.push_back(std::move(sym));
 			}
 		}
 		std::sort(host_symbol_ranges.begin(), host_symbol_ranges.end(),
@@ -1684,21 +1681,9 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 	if (host_symbol_ranges.empty())
 		return std::nullopt;
 
-	const std::uintptr_t needle = (std::uintptr_t)addr;
-	auto it = std::upper_bound(
-		host_symbol_ranges.begin(), host_symbol_ranges.end(), needle,
-		[](std::uintptr_t v, const auto &p) { return v < p.start; });
-	// Walk back over every symbol starting at or before the address: an
-	// exact start match wins, otherwise only a sized symbol that contains
-	// the address is accepted. A zero-sized symbol is never a range.
-	while (it != host_symbol_ranges.begin()) {
-		--it;
-		if (it->start == needle || it->end > needle)
-			return normalize_cuda_stub(it->name);
-		if (it->end <= it->start)
-			continue;
-		break;
-	}
+	if (const auto *sym = elf_introspect::find_symbol(
+		    host_symbol_ranges, (std::uintptr_t)addr))
+		return normalize_cuda_stub(sym->name);
 	return std::nullopt;
 }
 

@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include "nv_attach_fatbin_record.hpp"
+#include "nv_elf_introspect.hpp"
 #include <tuple>
 #include <variant>
 #include <vector>
@@ -251,12 +252,7 @@ class nv_attach_impl final : public base_attach_impl {
 			mutable std::mutex host_symbol_cache_mutex;
 	// Absolute address sorted list of host function symbols across loaded
 	// modules (best-effort).
-	struct host_symbol_range {
-		std::uintptr_t start = 0;
-		std::uintptr_t end = 0;
-		std::string name;
-	};
-	std::vector<host_symbol_range> host_symbol_ranges;
+	std::vector<elf_introspect::symbol_range> host_symbol_ranges;
 
 		mutable std::mutex patched_global_cache_mutex;
 		std::unordered_map<std::string, std::pair<CUdeviceptr, size_t>>
