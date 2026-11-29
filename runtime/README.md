@@ -231,9 +231,11 @@ fork handler fails, each call resolves the identity directly instead.
 ## NUMA node helper
 
 On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) reads the running CPU's
-NUMA node through `__vdso_getcpu`. Helper-group setup resolves the vDSO symbol
-and registers the helper when available. Each call runs entirely in userspace
-and preserves `errno`; the value follows CPU migration and kernel topology.
+NUMA node through `__vdso_getcpu`. Helper-group setup walks the dynamic symbol
+table of the vDSO image named by `AT_SYSINFO_EHDR` (no `dlopen()`, no added
+library), and registers the helper when the symbol is present. Each call runs
+entirely in userspace and preserves `errno`; the value follows CPU migration
+and kernel topology.
 
 ## Synthetic task helpers
 

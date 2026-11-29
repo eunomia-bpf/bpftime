@@ -20,8 +20,9 @@
 #include <pthread.h>
 #elif __linux__
 #include <pthread.h>
-#include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
@@ -1281,13 +1282,54 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 
 #if defined(__linux__) && defined(__x86_64__)
 using numa_getcpu_fn = long (*)(unsigned *, unsigned *, void *);
+
+// Walk the dynamic symbol table of the vDSO image the auxiliary vector
+// names. No ELF parsing library, no dlopen(): AT_SYSINFO_EHDR is already
+// mapped into the process, and the walk reads only that mapping.
+static void *find_vdso_symbol(unsigned long image, const char *wanted)
+{
+	const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(image);
+	if (ehdr == nullptr || ehdr->e_ident[EI_MAG0] != ELFMAG0 ||
+	    ehdr->e_ident[EI_MAG1] != ELFMAG1 ||
+	    ehdr->e_ident[EI_MAG2] != ELFMAG2 ||
+	    ehdr->e_ident[EI_MAG3] != ELFMAG3 ||
+	    ehdr->e_shentsize != sizeof(Elf64_Shdr))
+		return nullptr;
+	for (int i = 0; i < ehdr->e_shnum; ++i) {
+		const auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
+			image + ehdr->e_shoff + i * sizeof(Elf64_Shdr));
+		if (shdr->sh_type != SHT_DYNSYM || shdr->sh_link >= ehdr->e_shnum)
+			continue;
+		const auto *strtab = reinterpret_cast<const char *>(
+			image + reinterpret_cast<const Elf64_Shdr *>(
+					image + ehdr->e_shoff +
+					shdr->sh_link * sizeof(Elf64_Shdr))
+					->sh_offset);
+		const auto *sym = reinterpret_cast<const Elf64_Sym *>(image +
+								      shdr->sh_offset);
+		const size_t count = shdr->sh_size / sizeof(Elf64_Sym);
+		for (size_t s = 0; s < count; ++s) {
+			if (sym[s].st_name == 0 || sym[s].st_shndx == SHN_UNDEF)
+				continue;
+			if (strcmp(strtab + sym[s].st_name, wanted) != 0)
+				continue;
+			return reinterpret_cast<void *>(image + sym[s].st_value);
+		}
+	}
+	return nullptr;
+}
+
+// The vDSO entry point, read from the auxiliary vector at helper-group
+// setup. Calling it takes no syscall and no libc call, so the helper keeps
+// the host errno; the mapping lives as long as the process.
 static numa_getcpu_fn numa_getcpu;
 
 static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
 				       uint64_t, uint64_t)
 {
 	unsigned node = 0;
-	numa_getcpu(nullptr, &node, nullptr);
+	if (numa_getcpu)
+		numa_getcpu(nullptr, &node, nullptr);
 	return node;
 }
 #endif
@@ -2001,17 +2043,17 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 	};
 
 #if defined(__linux__) && defined(__x86_64__)
-	// Resolve at program setup; the helper calls only the kernel's vDSO.
-	// Its mapping lives for the process, including after dlclose().
+	// Resolve at program setup from the auxiliary vector, without a
+	// dlopen()/dlclose() pair on the host: AT_SYSINFO_EHDR is the vDSO
+	// image already mapped into the process, so a walk of its dynamic
+	// symbol table is enough. One ELF lookup runs here, never per call.
 	const int saved_errno = errno;
-	if (void *vdso = dlopen("linux-vdso.so.1", RTLD_LAZY | RTLD_NOLOAD)) {
-		numa_getcpu = reinterpret_cast<numa_getcpu_fn>(
-			dlsym(vdso, "__vdso_getcpu"));
-		dlclose(vdso);
-		if (numa_getcpu)
-			group.register_helper({BPF_FUNC_get_numa_node_id,
-				"bpf_get_numa_node_id", (void *)bpftime_get_numa_node_id});
-	}
+	numa_getcpu = reinterpret_cast<numa_getcpu_fn>(
+		find_vdso_symbol(getauxval(AT_SYSINFO_EHDR), "__vdso_getcpu"));
+	if (numa_getcpu)
+		group.register_helper({ BPF_FUNC_get_numa_node_id,
+					"bpf_get_numa_node_id",
+					(void *)bpftime_get_numa_node_id });
 	errno = saved_errno;
 #endif
 	return group;
