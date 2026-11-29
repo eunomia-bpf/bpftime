@@ -1461,6 +1461,9 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			event->sample_interval = attr->sample_period;
 			event->frequency = attr->freq;
 			event->inherit = attr->inherit;
+			event->mmap = attr->mmap;
+			event->mmap2 = attr->mmap2;
+			event->sample_id_all = attr->sample_id_all;
 			event->enabled.store(!attr->disabled, std::memory_order_release);
 		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);

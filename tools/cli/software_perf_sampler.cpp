@@ -463,6 +463,21 @@ struct clock_event {
 		attr.sample_stack_user = 16384;
 		attr.sample_max_stack = 127;
 		attr.exclude_callchain_kernel = 1;
+		if (!program) {
+			constexpr uint64_t ids = PERF_SAMPLE_TID |
+						 PERF_SAMPLE_TIME |
+						 PERF_SAMPLE_CPU;
+			if (uint32_t(source->sample_type) & ~ids)
+				throw std::runtime_error(
+					"mapping event uses unsupported sample-id fields");
+			attr.freq = 0;
+			attr.sample_period = 0;
+			attr.task = attr.comm = attr.comm_exec = 0;
+			attr.sample_type = ids;
+			attr.sample_regs_user = attr.sample_stack_user = 0;
+			attr.mmap = source->mmap;
+			attr.mmap2 = source->mmap2;
+		}
 		fd.value = syscall(SYS_perf_event_open, &attr, child, cpu, -1,
 				   PERF_FLAG_FD_CLOEXEC);
 		if (fd.value < 0)
@@ -588,6 +603,34 @@ dispatch(record &item,
 	auto *header = (perf_event_header *)item.bytes.data();
 	const char *raw = item.bytes.data();
 	size_t size = item.bytes.size();
+	if (!item.clock->program) {
+		auto source = item.clock->event.lock();
+		if (!source ||
+		    !source->enabled.load(std::memory_order_acquire) ||
+		    item.time < source->enabled_since.load(
+					std::memory_order_relaxed))
+			return;
+		// Native sideband records include TID/TIME/CPU for ordering.
+		// Keep exactly the fields requested by the loader in the
+		// forwarded ABI.
+		if (size < sizeof(perf_event_header) + 24)
+			throw std::runtime_error("short mapping event trailer");
+		size_t cursor = size - 24, end = cursor;
+		for (uint64_t bit :
+		     { uint64_t(PERF_SAMPLE_TID), uint64_t(PERF_SAMPLE_TIME),
+		       uint64_t(PERF_SAMPLE_CPU) }) {
+			if (source->sample_id_all &&
+			    (source->sample_type & bit)) {
+				memmove(item.bytes.data() + end, raw + cursor,
+					8);
+				end += 8;
+			}
+			cursor += 8;
+		}
+		header->size = end;
+		source->output_record(item.bytes.data(), end);
+		return;
+	}
 	if (header->type == PERF_RECORD_LOST) {
 		fprintf(stderr, "bpftime sample: native perf records lost\n");
 		return;
@@ -795,9 +838,46 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 			    program && prepare_program(*program))
 				admitted.insert(i);
 		std::vector<std::unique_ptr<clock_event>> clocks;
+		auto add_clock = [&](const software_perf_event_shared_ptr
+					     &source,
+				     bpftime_prog *program,
+				     std::optional<uint64_t> cookie) {
+			if (source->pid != -1 && source->pid != child)
+				return;
+			if (source->cpu >= 0) {
+				if (affinity_saved &&
+				    source->cpu < CPU_SETSIZE &&
+				    CPU_ISSET(source->cpu, &original))
+					clocks.emplace_back(
+						std::make_unique<clock_event>(
+							child, source->cpu,
+							program, source,
+							cookie));
+			} else if (affinity_saved) {
+				for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+					if (CPU_ISSET(cpu, &original))
+						clocks.emplace_back(
+							std::make_unique<
+								clock_event>(
+								child, cpu,
+								program, source,
+								cookie));
+			}
+		};
 		for (size_t i = 0; i < manager->size(); ++i) {
+			const auto &handler = manager->get_handler(i);
+			if (auto *perf = std::get_if<bpf_perf_event_handler>(
+				    &handler)) {
+				if (auto *source = std::get_if<
+					    software_perf_event_shared_ptr>(
+					    &perf->data);
+				    source &&
+				    (*source)->config == PERF_COUNT_SW_DUMMY &&
+				    (*source)->mmap)
+					add_clock(*source, nullptr, {});
+			}
 			auto *link = std::get_if<bpftime::bpf_link_handler>(
-				&manager->get_handler(i));
+				&handler);
 			if (!link ||
 			    !manager->is_allocated(link->attach_target_id))
 				continue;
@@ -817,35 +897,16 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 			auto source = *pointer;
 			if (!source->sample_interval)
 				continue;
-			if (source->pid != -1 && source->pid != child)
-				continue;
 			auto *program =
 				context.find_instantiated_prog(link->prog_id);
 			if (!program || !admitted.contains(link->prog_id))
 				throw std::runtime_error(
 					"software-clock program uses an unsupported helper");
-			if (source->cpu >= 0) {
-				if (affinity_saved &&
-				    source->cpu < CPU_SETSIZE &&
-				    CPU_ISSET(source->cpu, &original))
-					clocks.emplace_back(
-						std::make_unique<clock_event>(
-							child, source->cpu,
-							program, source,
-							link->attach_cookie));
-			} else if (affinity_saved) {
-				for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-					if (CPU_ISSET(cpu, &original))
-						clocks.emplace_back(std::make_unique<
-								    clock_event>(
-							child, cpu, program,
-							source,
-							link->attach_cookie));
-			}
+			add_clock(source, program, link->attach_cookie);
 		}
 		if (clocks.empty())
 			throw std::runtime_error(
-				"load software-clock BPF links before starting the sampled workload");
+				"load software-clock links or mapping events before starting the sampled workload");
 		for (auto &clock : clocks)
 			clock->update();
 		close(admission_fd);

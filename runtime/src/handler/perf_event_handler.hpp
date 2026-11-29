@@ -91,9 +91,9 @@ struct software_perf_event_buffer {
 	size_t mmap_size() const;
 	bool has_data() const;
 	bool copy_next_record_to(software_perf_event_buffer &dst);
+	bool append_record(const void *record, size_t record_size);
 
     private:
-	bool append_record(const void *record, size_t record_size);
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
@@ -131,6 +131,9 @@ struct software_perf_event_data {
 	std::atomic<bool> enabled{ false };
 	std::atomic<uint64_t> enabled_since{ 0 };
 	int cpu;
+	bool mmap = false;
+	bool mmap2 = false;
+	bool sample_id_all = false;
 	// Field `config` of perf_event_attr
 	int64_t config;
 	// Field `sample_type` of perf_event_attr
@@ -153,6 +156,8 @@ struct software_perf_event_data {
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data();
+	// Collector-side native records retain their perf header and trailer.
+	int output_record(const void *record, size_t size);
 
     private:
 	software_perf_event_shard *get_current_thread_shard();

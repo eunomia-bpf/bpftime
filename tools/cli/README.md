@@ -17,7 +17,13 @@ systems allowing per-task software perf, this works for an unprivileged parent
 and its descendants. The collector, CLI and agent use matching runtime builds
 and a fresh shared-memory session.
 
-The CLI snapshots initial `CPU_CLOCK` / `TASK_CLOCK` links. Each CPU-wide event
+The CLI snapshots initial `CPU_CLOCK` / `TASK_CLOCK` links and program-free
+`DUMMY` mapping readers. Mapping readers retain `mmap` / `mmap2` options and
+receive complete native `MMAP` / `MMAP2` records through their existing shared
+perf rings, including their requested TID/time/CPU trailer fields. This feeds
+the collector's mapping-discovery path; agent-side late uprobe activation
+remains a separate capability. Clock sampling and mapping events share the
+same workload-parent scope and enable/close lifetime handling. Each CPU-wide event
 is scoped to the launched workload and inherited by its future threads and
 children. Its requested CPU and frequency/period configure the native event.
 The shared event's enable state gates BPF dispatch; an enable timestamp filters

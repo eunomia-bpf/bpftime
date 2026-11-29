@@ -707,6 +707,20 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	return shard->buffer.output_data(buf, size);
 }
 
+int software_perf_event_data::output_record(const void *record, size_t size)
+{
+	software_perf_event_shard *shard = get_current_thread_shard();
+	if (shard == nullptr) {
+		errno = EBUSY;
+		return -1;
+	}
+	if (!shard->buffer.append_record(record, size)) {
+		errno = ENOSPC;
+		return -1;
+	}
+	return 0;
+}
+
 perf_event_mmap_page &software_perf_event_data::get_header_ref()
 {
 	return consumer_buffer.get_header_ref();
