@@ -15,6 +15,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
   add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  target_sources(bpftime-cli-cpp PRIVATE static_loader.cpp)
+  target_link_libraries(bpftime-cli-cpp PRIVATE elf)
+  target_link_options(bpftime-cli-cpp PRIVATE "-Wl,--wrap=ptrace")
+endif()
 
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
 target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a argparse spdlog::spdlog bpftime_vm_compat runtime)
