@@ -648,12 +648,18 @@ static long btf_member_offset(const struct btf *btf, int type_id,
 #endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+struct task_struct_layout {
+	size_t size = 64 * 1024;
+	long tpbase = -1;
+	long pid = -1;
+	long tgid = -1;
+};
 // Kernel BTF may hold several task_struct structs (empty forwards on 5.4
 // kernels), so scan every non-empty candidate instead of a name lookup.
-static const std::pair<size_t, long> &resolve_task_layout()
+static const task_struct_layout &resolve_task_layout()
 {
-	static const std::pair<size_t, long> layout = []() {
-		std::pair<size_t, long> result{ 64 * 1024, -1 };
+	static const task_struct_layout layout = []() {
+		task_struct_layout result;
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 		struct btf *btf = btf__parse_raw("/sys/kernel/btf/vmlinux");
 		if (btf != nullptr && libbpf_get_error(btf) == 0) {
@@ -677,7 +683,25 @@ static const std::pair<size_t, long> &resolve_task_layout()
 					continue;
 				int64_t size = btf__resolve_size(btf, (int)id);
 				if (size >= (int64_t)sizeof(void *))
-					result.first = (size_t)size;
+					result.size = (size_t)size;
+				result.pid = result.tgid = -1;
+				for (auto field :
+				     { std::pair{ "pid", &result.pid },
+				       std::pair{ "tgid", &result.tgid } }) {
+					int member_type = 0;
+					long offset =
+						btf_member_offset(btf, id,
+								  field.first,
+								  &member_type);
+					if (offset >= 0 &&
+					    size_t(offset) <=
+						    result.size -
+							    sizeof(uint32_t) &&
+					    btf__resolve_size(btf,
+							      member_type) ==
+						    sizeof(uint32_t))
+						*field.second = offset;
+				}
 				long offset = 0;
 				int type_id = (int)id;
 				for (const char *member : path) {
@@ -690,7 +714,7 @@ static const std::pair<size_t, long> &resolve_task_layout()
 					}
 					offset += m;
 				}
-				result.second = offset;
+				result.tpbase = offset;
 				if (offset >= 0)
 					break;
 			}
@@ -704,7 +728,7 @@ static const std::pair<size_t, long> &resolve_task_layout()
 
 long bpftime_get_current_task_tpbase_offset() noexcept
 {
-	long offset = resolve_task_layout().second;
+	long offset = resolve_task_layout().tpbase;
 	if (offset >= 0)
 		return offset;
 #if defined(__x86_64__)
@@ -728,7 +752,7 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	// BTF when available so programs that read the TLS base through
 	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
 	static const auto &task_layout = resolve_task_layout();
-	static const size_t task_storage_size = task_layout.first;
+	static const size_t task_storage_size = task_layout.size;
 	static pthread_key_t task_key;
 	static const int task_key_status = pthread_key_create(&task_key, free);
 	if (task_key_status != 0)
@@ -757,6 +781,19 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			       (size_t)resolved :
 			       SIZE_MAX;
 	}();
+	// Kernel task fields and helper 14 describe the same cached host
+	// identity. Refresh copied fields after fork as well as on ordinary
+	// helper calls.
+	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
+		int saved_errno = errno;
+		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+		errno = saved_errno;
+		uint32_t pid = identity, tgid = identity >> 32;
+		if (task_layout.pid >= 0)
+			memcpy(task + task_layout.pid, &pid, sizeof(pid));
+		if (task_layout.tgid >= 0)
+			memcpy(task + task_layout.tgid, &tgid, sizeof(tgid));
+	}
 	if (tpbase_offset != SIZE_MAX) {
 		void *thread_pointer = __builtin_thread_pointer();
 		memcpy(task + tpbase_offset, &thread_pointer,
