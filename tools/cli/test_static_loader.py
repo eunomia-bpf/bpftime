@@ -16,6 +16,9 @@ def main():
     malformed = logs / "malformed"
     malformed.mkdir()
     (malformed / "libbpftime-syscall-server.so").write_bytes(b"invalid ELF\n")
+    special = logs / "special"
+    special.mkdir()
+    os.mkfifo(special / "libbpftime-syscall-server.so", 0o644)
     # Exercise installed-library selection without copying the CLI build. Its
     # normal build-tree discovery takes precedence over -i near the build root.
     installed = logs.joinpath(*(["installed"] * 7))
@@ -30,6 +33,9 @@ def main():
          "static loader entry did not return normally"),
         ("malformed-library", malformed, [str(client), "plain"], 37, "STATIC_CLIENT_PASS",
          "using ordinary startup"),
+        ("special-library", special, [str(client), "plain"], 37, "STATIC_CLIENT_PASS",
+         "using ordinary startup"),
+        ("default-silence", server.parent, [str(client), "plain"], 37, "STATIC_CLIENT_PASS", None),
         ("target-signal", server.parent, [str(client), "term"], 143, "STATIC_CLIENT_PASS", None),
         ("forward-interrupt", server.parent, [str(client), "wait"], 130, "STATIC_CLIENT_PASS", None),
         ("dynamic", server.parent, ["/bin/sh", "-c", "printf DYNAMIC_CLIENT_PASS; exit 37"],
@@ -42,6 +48,8 @@ def main():
                    BPFTIME_SHM_MEMORY_MB="8", BPFTIME_LOG_OUTPUT="console")
         env.pop("LD_PRELOAD", None)
         env.pop("BPFTIME_GO_SECCOMP", None)
+        if name == "default-silence":
+            env.pop("BPFTIME_LOG_OUTPUT", None)
         args = prefix + [str(launcher), "-i", str(install), "load"] + command
         result = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
@@ -68,6 +76,8 @@ def main():
             (logs / f"{name}.log").write_text(output + f"\nEXIT={result.returncode}\n")
             ok = result.returncode == expected and marker in output
             ok &= diagnostic is None or diagnostic in output
+            if name == "default-silence":
+                ok &= output == marker + "\n"
             if not ok:
                 failures += 1
                 print(f"FAIL {name}: expected {expected}, got {result.returncode}\n{output}")

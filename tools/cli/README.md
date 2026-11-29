@@ -19,6 +19,7 @@ The server removes preload requests during initialization; compacting the
 original environment table before a static libc reads the following auxiliary
 vector would corrupt its startup. The launcher prepares this environment
 before `execve`.
+The injected server uses a silent sink unless a log destination was selected.
 
 ## Host process contract
 

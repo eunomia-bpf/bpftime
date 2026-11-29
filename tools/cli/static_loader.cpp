@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -24,6 +25,23 @@ extern "C" long __real_ptrace(enum __ptrace_request, ...) noexcept;
 
 namespace
 {
+FILE *open_regular(const std::string &path)
+{
+	int fd = open(path.c_str(),
+		      O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+	if (fd < 0)
+		return nullptr;
+	struct stat info {};
+	if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+		close(fd);
+		return nullptr;
+	}
+	FILE *file = fdopen(fd, "r");
+	if (!file)
+		close(fd);
+	return file;
+}
+
 void require(bool condition, const char *message)
 {
 	if (!condition)
@@ -40,7 +58,7 @@ struct elf_image {
 	std::vector<GElf_Phdr> loads;
 
 	explicit elf_image(const std::string &path)
-		: file(fopen(path.c_str(), "re"), fclose),
+		: file(open_regular(path), fclose),
 		  elf(file ? elf_begin(fileno(file.get()), ELF_C_READ,
 				       nullptr) :
 			     nullptr,
@@ -592,6 +610,8 @@ run_static_loader(const std::string &path,
 	// its unsetenv would compact the initial envp table before libc reads
 	// auxv.
 	set("BPFTIME_GO_SECCOMP=1");
+	if (!getenv("BPFTIME_LOG_OUTPUT"))
+		set("BPFTIME_LOG_OUTPUT=");
 	for (const auto &value : environment)
 		set(value);
 	std::vector<std::string> args{ path };
