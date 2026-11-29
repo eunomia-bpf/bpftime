@@ -129,6 +129,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../syscall-server/syscall_server_utils.cpp
         ../syscall-server/syscall_context.cpp
+        ../syscall-server/prog_test_run.cpp
         ../syscall-server/rootless_map_files.cpp
         ../syscall-server/seccomp_raw_syscall.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../syscall-server)

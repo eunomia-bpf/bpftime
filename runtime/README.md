@@ -423,3 +423,28 @@ not increase actual `mlock` privileges. Requests the kernel accepts still take
 effect normally. Other resources, foreign PIDs, disabled emulation and
 `BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
 only MEMLOCK resource requests for this compatibility path.
+
+### Collector socket-filter test execution
+
+The syscall server executes `BPF_PROG_TEST_RUN` for socket-filter programs whose
+straight entry prefix discards the incoming context before reading, escaping or
+branching on it. Constant-return programs also qualify. Legacy packet-load
+instructions and programs requiring SKB context return `EOPNOTSUPP`. Input
+packets from 14 bytes through half a host page are admitted with flags, CPU,
+batch and context fields set to zero. Larger packets and checksum/context
+options require the full SKB adapter.
+
+Execution uses the configured VM, JIT and helper groups. Each request constructs
+its VM on the collector control path, applies `repeat` (zero means one), and
+returns the final 32-bit value plus average execution duration. Ethernet header
+bytes in returned data are zeroed as in the kernel socket-filter test path.
+Output size is the full packet size; a positive short capacity copies a prefix
+and returns `ENOSPC`, while zero capacity retains the kernel's full-copy rule.
+Attribute and payload copies use fault-checked process memory operations.
+
+The existing process-local deferred-map-close mutex holds the program and its
+direct map references through execution. Program close keeps that same mutex
+through shared-handler removal and releases it before native close, including
+seccomp notification. Native FD operations stay outside this ownership scope.
+This cold execution/ownership path serializes collector test requests; injected
+BPF callback and map-helper paths keep their existing mechanisms.

@@ -74,6 +74,9 @@ class syscall_context {
 	// program is closed, matching the kernel's program-held map reference.
 	std::mutex deferred_map_close_mutex;
 	std::set<int> deferred_map_closes;
+#if defined(__linux__)
+	long handle_prog_test_run(union bpf_attr *attr, size_t size);
+#endif
 	void init_original_functions()
 	{
 		auto require_symbol = [](const char *name) {

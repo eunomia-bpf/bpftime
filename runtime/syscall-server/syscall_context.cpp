@@ -569,22 +569,24 @@ int syscall_context::handle_close(int fd)
 		return orig_close_fn(fd);
 	SPDLOG_DEBUG("Calling mocked close");
 	try_startup();
-	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		if (deferred_map_closes.count(fd)) {
-			errno = EBADF;
-			return -1;
-		}
-		if (bpftime_is_map_referenced_by_prog(fd)) {
-			SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
-				     fd);
-			deferred_map_closes.insert(fd);
-			return 0;
-		}
+	std::unique_lock ownership(deferred_map_close_mutex);
+	if (deferred_map_closes.count(fd)) {
+		errno = EBADF;
+		return -1;
+	}
+	if (bpftime_is_map_referenced_by_prog(fd)) {
+		SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
+			     fd);
+		deferred_map_closes.insert(fd);
+		return 0;
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+	if (!closing_prog)
+		ownership.unlock();
 	release_map_in_map_refs(fd);
 	bpftime_close(fd);
+	if (ownership.owns_lock())
+		ownership.unlock();
 	int result = orig_close_fn(fd);
 	if (closing_prog)
 		release_unreferenced_deferred_maps();
@@ -1192,6 +1194,12 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				orig_close_fn(reserved_fd);
 			return id;
 		}
+#if defined(__linux__)
+	case BPF_PROG_TEST_RUN:
+		if (run_with_kernel)
+			return orig_syscall_fn(__NR_bpf, cmd, attr, size);
+		return handle_prog_test_run(attr, size);
+#endif
 	case BPF_LINK_CREATE: {
 		auto prog_fd = attr->link_create.prog_fd;
 		auto target_fd = attr->link_create.target_fd;
