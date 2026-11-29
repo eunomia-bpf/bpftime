@@ -408,6 +408,15 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	} cleanup{ shm_name };
 
 	auto &shm = shm_holder.global_shared_memory;
+	// The MPK build write-protects the segment outside a write window (a
+	// write there faults). The window also keeps the holder's PKRU
+	// write-enabled at death, which is what makes the kernel mark the slot
+	// FUTEX_OWNER_DIED: a holder killed while the segment is write-disabled
+	// leaves the mutex owned forever, and the next locker gets EBUSY instead
+	// of EOWNERDEAD. Production leases slots inside the write window that
+	// bpftime_prog_exec holds for the whole exec; this case leases them
+	// directly, so it opens the window for itself.
+	shm_write_window_guard shm_window(shm);
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {
