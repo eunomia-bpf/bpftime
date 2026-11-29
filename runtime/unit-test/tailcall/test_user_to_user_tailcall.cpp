@@ -241,11 +241,14 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 		BPF_ST_MEM(BPF_W, 1, 0, 0x1357),
 		BPF_EXIT_INSN(),
 	};
-	REQUIRE(bpftime_progs_create(1007, (const ebpf_inst *)large_target, 3,
-				     "tail_call_large_context",
-				     (int)bpftime::bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >= 0);
+	REQUIRE(bpftime_progs_create(
+			1007, (const ebpf_inst *)large_target, 3,
+			"tail_call_large_context",
+			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
+		0);
 	value = 1007;
-	REQUIRE(bpftime_map_update_elem(PROG_ARRAY_MAP_FD, &key, &value, 0) >= 0);
+	REQUIRE(bpftime_map_update_elem(PROG_ARRAY_MAP_FD, &key, &value, 0) >=
+		0);
 	for (bool jit : { false, true }) {
 		auto config = bpftime_get_runtime_config();
 		config.jit_enabled = jit;
@@ -254,7 +257,8 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 		REQUIRE(prog.bpftime_prog_load(jit) == 0);
 		std::array<uint64_t, 32> large{};
 		large.back() = 0x12345678;
-		REQUIRE(prog.bpftime_prog_exec(large.data(), sizeof(large), &ret) == 0);
+		REQUIRE(prog.bpftime_prog_exec(large.data(), sizeof(large),
+					       &ret) == 0);
 		REQUIRE(ret == large.back());
 		REQUIRE(large.front() == 0x1357);
 	}

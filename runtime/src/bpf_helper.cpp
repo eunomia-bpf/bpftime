@@ -1204,6 +1204,9 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		char context[64];
 		void *next_context = context;
 		size_t next_size = sizeof(context);
+		// Preserve complete register contexts and their writes across
+		// userspace tail calls. The exec metadata bounds interior aliases;
+		// short and program-built contexts keep the existing padded copy.
 		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
 			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
 			if (ctx >= begin && ctx - begin < entry->size) {
