@@ -14,6 +14,10 @@ cmake --build build --target bpftime-static-tls-dynamic bpftime-static-tls-stati
 Create a fresh private directory for each run. Hard-link the payload there as
 `libbpftime-syscall-server.so`, change into that directory, and run the CLI's
 `-i <directory> load <absolute-workload-path>` with either workload executable.
+Invoke an installed hard link to the CLI in that private directory: build-tree
+discovery takes precedence over `-i` when invoking the CLI under `build/`.
+Remove the temporary CLI and library links after exit so future builds replace
+the sole binary outputs. Keep the diagnostic data listed below.
 Use an unprivileged user and externally bound the process group with memory,
 CPU and wall-time limits. Keep the output, exit status and `static-tls-report`.
 
