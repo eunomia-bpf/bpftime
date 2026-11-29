@@ -16,6 +16,8 @@ Create a fresh private directory for each run. Hard-link the payload there as
 `-i <directory> load <absolute-workload-path>` with either workload executable.
 Invoke an installed hard link to the CLI in that private directory: build-tree
 discovery takes precedence over `-i` when invoking the CLI under `build/`.
+Its ancestors must be searchable by the test user. If using `build/`, place the
+installed link seven directories below it to avoid the six-ancestor build scan.
 Remove the temporary CLI and library links after exit so future builds replace
 the sole binary outputs. Keep the diagnostic data listed below.
 Use an unprivileged user and externally bound the process group with memory,
