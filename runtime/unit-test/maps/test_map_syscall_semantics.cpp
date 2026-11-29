@@ -48,7 +48,8 @@ std::map<std::string, std::string> parse_fields(const std::string &output)
 	return fields;
 }
 
-child_result run_map_helper(const char *mode, const char *shm_name)
+child_result run_map_helper(const char *mode, const char *shm_name,
+			    const char *log_output = "/dev/null")
 {
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
@@ -62,7 +63,7 @@ child_result run_map_helper(const char *mode, const char *shm_name)
 		close(output_pipe[1]);
 		if (setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name, 1) != 0 ||
 		    setenv("BPFTIME_SHM_MEMORY_MB", "16", 1) != 0 ||
-		    setenv("BPFTIME_LOG_OUTPUT", "/dev/null", 1) != 0 ||
+		    setenv("BPFTIME_LOG_OUTPUT", log_output, 1) != 0 ||
 		    unsetenv("SPDLOG_LEVEL") != 0 ||
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
@@ -145,15 +146,14 @@ TEST_CASE("intercepted bpf() with a NULL attr fails like the kernel",
 {
 	const std::string shm_name = shm_name_for("null-attr");
 	remove(("/dev/shm/" + shm_name).c_str());
-	auto result = run_map_helper("null-attr", shm_name.c_str());
+	auto result = run_map_helper("null-attr", shm_name.c_str(), "console");
 	remove(("/dev/shm/" + shm_name).c_str());
 
 	// The caller survives both calls.
 	REQUIRE(result.status == 0);
 	// size 0 is the all-zero request: an unspecified map type is rejected.
 	REQUIRE(field(result.fields, "zero_size_ret") == -1);
-	REQUIRE(field(result.fields, "zero_size_errno") != 0);
-	REQUIRE(field(result.fields, "zero_size_errno") != ENOSYS);
+	REQUIRE(field(result.fields, "zero_size_errno") == EINVAL);
 	// A non-zero size reads through the NULL pointer: EFAULT.
 	REQUIRE(field(result.fields, "sized_ret") == -1);
 	REQUIRE(field(result.fields, "sized_errno") == EFAULT);
