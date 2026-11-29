@@ -32,6 +32,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <vector>
 extern "C" {
 #include <thread_db.h>
@@ -371,6 +372,7 @@ static bool supported_helper(int helper)
 	case 133:
 	case 134:
 	case 158:
+	case 174:
 		return true;
 	default:
 		return false;
@@ -761,7 +763,9 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 		attach_context = &context;
 		auto config = bpftime::bpftime_get_runtime_config();
 		config.jit_enabled = false;
-		context.init_attach_ctx_from_handlers(config);
+		if (context.init_attach_ctx_from_handlers(config) < 0)
+			throw std::runtime_error(
+				"software-clock shared-memory session changed");
 		auto *manager =
 			bpftime::shm_holder.global_shared_memory.get_manager();
 		if (!manager)
@@ -858,8 +862,7 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 			poll(fds.data(), fds.size(), 20);
 		}
 	} catch (const std::exception &error) {
-		fprintf(stderr, "bpftime sample: %s (%s)\n", error.what(),
-			strerror(errno));
+		fprintf(stderr, "bpftime sample: %s\n", error.what());
 	} catch (...) {
 		fprintf(stderr, "bpftime sample: sampler unavailable\n");
 	}

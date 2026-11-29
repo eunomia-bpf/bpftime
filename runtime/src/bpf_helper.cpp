@@ -715,7 +715,8 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 }
 #endif
 
-uint64_t bpftime_get_current_task_with_tpbase(uint64_t thread_pointer_value)
+uint64_t bpftime_get_current_task_with_tpbase(
+	[[maybe_unused]] uint64_t thread_pointer_value)
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	// Keep the per-thread task storage on the heap through a pthread key
