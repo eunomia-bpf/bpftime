@@ -151,8 +151,8 @@ TEST_CASE("Per-CPU hash helper flags preserve conditional update semantics",
 TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	  "[maps][lru_percpu]")
 {
-	shm_remove remover("BPFTIME_LRU_PERCPU_TEST");
-	managed_shared_memory mem(create_only, "BPFTIME_LRU_PERCPU_TEST", 2 << 20);
+	shm_remove remover("BPFTIME_LRU_PERCPU_TEST_" + std::to_string(getpid()));
+	managed_shared_memory mem(create_only, remover.filename.c_str(), 2 << 20);
 	bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, 3, 2, 0,
 			    "sched_times", mem);
 	REQUIRE(map.map_init(mem) == 0);
@@ -203,8 +203,8 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 
 TEST_CASE("LRU per-CPU syscall modes and creation bounds", "[maps][lru_percpu]")
 {
-	shm_remove remover("BPFTIME_LRU_PERCPU_MODES");
-	managed_shared_memory mem(create_only, "BPFTIME_LRU_PERCPU_MODES", 2 << 20);
+	shm_remove remover("BPFTIME_LRU_PERCPU_MODES_" + std::to_string(getpid()));
+	managed_shared_memory mem(create_only, remover.filename.c_str(), 2 << 20);
 	uint32_t key = 1, next;
 	uint64_t value = 42;
 	for (uint64_t mode : {BPF_F_RDONLY, BPF_F_WRONLY}) {
