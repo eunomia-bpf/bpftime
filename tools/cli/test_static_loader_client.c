@@ -1,4 +1,5 @@
 #include <linux/bpf.h>
+#include <elf.h>
 #include <stdint.h>
 #include <sys/syscall.h>
 
@@ -18,6 +19,16 @@ __attribute__((noreturn)) void run(uintptr_t *stack)
 	__asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
 	if (mxcsr != 0x1f80)
 		call(SYS_exit_group, 2, 0, 0);
+	uintptr_t *environment = stack + stack[0] + 2;
+	while (*environment)
+		++environment;
+	Elf64_auxv_t *aux = (Elf64_auxv_t *)(environment + 1);
+	int random = 0;
+	for (unsigned i = 0; i < 64 && aux[i].a_type != AT_NULL; ++i)
+		if (aux[i].a_type == AT_RANDOM)
+			random = aux[i].a_un.a_val != 0;
+	if (!random)
+		call(SYS_exit_group, 3, 0, 0);
 	const char *mode = stack[0] > 1 ? (const char *)stack[2] : "map";
 	if (*mode == 'm') {
 		union bpf_attr attr;

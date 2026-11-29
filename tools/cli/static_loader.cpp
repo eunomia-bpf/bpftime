@@ -229,6 +229,7 @@ struct launch {
 	std::vector<char *> argv, envp;
 	std::atomic<int> &child_slot;
 	GMainLoop *loop;
+	FridaInjector *injector = nullptr;
 	pid_t pid = -1;
 	int result = 1, pending_signal = 0;
 	bool saved = false, original_valid = false, stopped = false,
@@ -378,12 +379,7 @@ void launch::inject()
 	code_word = peek(pid, code_address);
 	stack_word = peek(pid, stack_address);
 
-	FridaInjector *injector = frida_injector_new_inprocess();
-	std::unique_ptr<FridaInjector, void (*)(FridaInjector *)> owner(
-		injector, [](FridaInjector *p) {
-			frida_injector_close_sync(p, nullptr, nullptr);
-			frida_unref(p);
-		});
+	injector = frida_injector_new_inprocess();
 	g_signal_connect(injector, "uninjected",
 			 G_CALLBACK(+[](FridaInjector *, guint, gpointer data) {
 				 static_cast<launch *>(data)->finished = true;
@@ -470,6 +466,10 @@ gboolean launch_on_context(gpointer data) noexcept
 		job.restore();
 	}
 	active_launch.store(nullptr, std::memory_order_release);
+	if (job.injector) {
+		frida_injector_close_sync(job.injector, nullptr, nullptr);
+		frida_unref(job.injector);
+	}
 	g_main_loop_quit(job.loop);
 	return G_SOURCE_REMOVE;
 }
@@ -575,7 +575,8 @@ run_static_loader(const std::string &path,
 
 	std::vector<std::string> env;
 	for (char **p = environ; *p; ++p)
-		env.emplace_back(*p);
+		if (strncmp(*p, "LD_PRELOAD=", 11) != 0)
+			env.emplace_back(*p);
 	auto set = [&](const std::string &value) {
 		auto prefix = value.substr(0, value.find('=') + 1);
 		auto it = std::find_if(env.begin(), env.end(),
@@ -587,7 +588,9 @@ run_static_loader(const std::string &path,
 		else
 			*it = value;
 	};
-	set("LD_PRELOAD=" + server_path);
+	// The server removes LD_PRELOAD during setup. On a static executable
+	// its unsetenv would compact the initial envp table before libc reads
+	// auxv.
 	set("BPFTIME_GO_SECCOMP=1");
 	for (const auto &value : environment)
 		set(value);

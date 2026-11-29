@@ -14,6 +14,12 @@ the main thread's filter. Later application threads inherit the filter. Ptrace
 detaches before the original executable entry; syscall handling stays inside
 the injected server.
 
+The static child receives `BPFTIME_GO_SECCOMP=1` and no `LD_PRELOAD` request.
+The server removes preload requests during initialization; compacting the
+original environment table before a static libc reads the following auxiliary
+vector would corrupt its startup. The launcher prepares this environment
+before `execve`.
+
 ## Host process contract
 
 - Injection is limited to the child created by this launch operation. It does
