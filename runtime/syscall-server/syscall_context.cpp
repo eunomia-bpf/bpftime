@@ -865,6 +865,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			}
 			return create_kernel_bpf_map(fd, bpftime_map_type);
 		}
+		if (attr->map_type == BPF_MAP_TYPE_UNSPEC) {
+			errno = EINVAL;
+			return -1;
+		}
 		SPDLOG_DEBUG(
 			"Creating map type={}, name={}, key_size={}, value_size={}",
 			attr->map_type, attr->map_name, attr->key_size,
