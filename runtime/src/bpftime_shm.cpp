@@ -559,12 +559,10 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		if (next_id > 0 || timeout == 0) {
 			break;
 		} else {
-			// Nothing has been received, so allow the interruption
-			// of epoll_wait
-			// First, unblock the signals
-			sigprocmask(SIG_UNBLOCK, &to_block, nullptr);
+			// Keep these signals blocked so sigtimedwait consumes them.
+			// Unblocking lets the host handler run while its EINTR result
+			// is lost, leaving callers waiting after shutdown was requested.
 			siginfo_t sig_info;
-			// Second, wait for interruptable signals
 			if (int sig = sigtimedwait(&to_block, &sig_info, &ts);
 			    sig > 0) {
 				SPDLOG_DEBUG(
@@ -583,8 +581,6 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 				failed_with_intr = true;
 				break;
 			}
-			// If not catched, just block them again
-			sigprocmask(SIG_BLOCK, &to_block, nullptr);
 		}
 	}
 	// Restore the original sigmask

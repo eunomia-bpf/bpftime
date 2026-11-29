@@ -16,6 +16,8 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 TEST_CASE("Epoll returns each ready registration once and restores signals",
 	  "[epoll]")
@@ -167,9 +169,13 @@ static void epoll_signal_test_handler(int)
 	epoll_signal_test_seen = 1;
 }
 
-TEST_CASE("Epoll honors a blocked pending signal while a source stays ready",
+TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	  "[epoll]")
 {
+	const int schedule = GENERATE(0, 1, 2, 3);
+	const bool delayed = schedule != 0;
+	std::thread sender;
+	int send_result = 0;
 	sigset_t original;
 	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
 	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
@@ -181,6 +187,8 @@ TEST_CASE("Epoll honors a blocked pending signal while a source stays ready",
 	bool initialized = false;
 	BOOST_SCOPE_EXIT_ALL(&)
 	{
+		if (sender.joinable())
+			sender.join();
 		// Drain while the signal is still blocked so a leftover pending
 		// SIGINT (e.g. from the pre-fix implementation) cannot fire and
 		// terminate the test process on the next unblock.
@@ -224,9 +232,8 @@ TEST_CASE("Epoll honors a blocked pending signal while a source stays ready",
 	fds.push_back(epoll_fd);
 	REQUIRE(epoll_fd >= 0);
 
-	// A software perf event that always has data forces the ready
-	// (next_id > 0) path on every iteration, mirroring the high-frequency
-	// tracepoint that previously starved signal delivery.
+	// Exercise both a ready source with a pending signal and an empty
+	// source interrupted after the wait has started.
 	const int evt_fd = bpftime_add_software_perf_event(0, 0, 0);
 	fds.push_back(evt_fd);
 	REQUIRE(evt_fd >= 0);
@@ -236,34 +243,46 @@ TEST_CASE("Epoll honors a blocked pending signal while a source stays ready",
 	REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt_fd, epoll_fd,
 							    data) == 0);
 	const uint64_t payload = 42;
-	REQUIRE(bpftime_perf_event_output(evt_fd, &payload,
-					  sizeof(payload)) == 0);
+	if (!delayed)
+		REQUIRE(bpftime_perf_event_output(evt_fd, &payload,
+						  sizeof(payload)) == 0);
 
-	// Block SIGINT, install an observable handler, then make SIGINT
-	// pending so it stays queued instead of being delivered immediately.
+	// Pending signals cover the ready path; delayed signals cover the
+	// sleeping path without generating any BPF traffic.
 	sigset_t block;
 	sigemptyset(&block);
 	sigaddset(&block, SIGINT);
-	REQUIRE(pthread_sigmask(SIG_BLOCK, &block, nullptr) == 0);
+	REQUIRE(pthread_sigmask(delayed ? SIG_UNBLOCK : SIG_BLOCK, &block, nullptr) == 0);
 	struct sigaction sa;
 	std::memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = epoll_signal_test_handler;
 	REQUIRE(sigaction(SIGINT, &sa, nullptr) == 0);
 	epoll_signal_test_seen = 0;
-	REQUIRE(raise(SIGINT) == 0);
-	sigset_t pending;
-	REQUIRE(sigpending(&pending) == 0);
-	REQUIRE(sigismember(&pending, SIGINT) == 1);
+	if (delayed) {
+		const auto waiter = pthread_self();
+		sender = std::thread([&send_result, waiter] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			send_result = pthread_kill(waiter, SIGINT);
+		});
+	} else {
+		REQUIRE(raise(SIGINT) == 0);
+		sigset_t pending;
+		REQUIRE(sigpending(&pending) == 0);
+		REQUIRE(sigismember(&pending, SIGINT) == 1);
+	}
 
-	// The wait must be interrupted by the pending signal even though a
-	// source is ready: return EINTR, run the handler, and consume the
-	// signal rather than silently handing back events.
+	// Both paths must return EINTR and run the handler exactly as the
+	// existing pending-signal path does, rather than losing interruption.
 	errno = 0;
 	std::array<epoll_event, 4> events;
 	const int count = bpftime_epoll_wait(epoll_fd, events.data(),
 					     events.size(), 1000);
+	const int wait_errno = errno;
+	if (sender.joinable())
+		sender.join();
+	CHECK(send_result == 0);
 	CHECK(count == -1);
-	CHECK(errno == EINTR);
+	CHECK(wait_errno == EINTR);
 	CHECK(epoll_signal_test_seen == 1);
 	sigset_t after;
 	REQUIRE(sigpending(&after) == 0);
