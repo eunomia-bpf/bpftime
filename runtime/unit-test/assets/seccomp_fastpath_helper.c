@@ -219,9 +219,6 @@ main(void)
 		r = raw_syscall(__NR_prlimit64, getpid(), RLIMIT_MEMLOCK,
 				(long)&unlimited, 0, 0, 0);
 		report("memlock_self_pid", r == 0, errno);
-		r = raw_syscall(__NR_prlimit64, getppid(), RLIMIT_MEMLOCK,
-				(long)&unlimited, 0, 0, 0);
-		report("memlock_foreign_pid", r == -1 && errno == EPERM, errno);
 		old = unlimited;
 		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
 				(long)&old, (long)&old, 0, 0);
@@ -376,9 +373,17 @@ main(void)
 		 * the child must run in-kernel for the child only and must NOT
 		 * destroy the parent's emulated map_fd. */
 		{
+			int gate[2];
+			if (pipe(gate) != 0)
+				_exit(3);
 			pid_t child = fork();
 			int fork_ok = 0;
 			if (child == 0) {
+				char byte;
+				raw_syscall(__NR_close, gate[1], 0, 0, 0, 0, 0);
+				if (raw_syscall(__NR_read, gate[0], (long)&byte,
+						1, 0, 0, 0) != 1)
+					_exit(4);
 				long rc = raw_syscall(__NR_close, map_fd, 0, 0,
 						      0, 0, 0);
 				if (rc == 0) {
@@ -396,6 +401,11 @@ main(void)
 				_exit(rc == -1 && errno == ENOSYS ? 0 : 1);
 			}
 			if (child > 0) {
+				struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
+				long r = raw_syscall(__NR_prlimit64, child, RLIMIT_MEMLOCK,
+						     (long)&unlimited, 0, 0, 0);
+				report("memlock_foreign_pid", r == -1 && errno == EPERM, errno);
+				raw_syscall(__NR_write, gate[1], (long)"x", 1, 0, 0, 0);
 				int wstatus = 0;
 				while (waitpid(child, &wstatus, 0) < 0 &&
 				       errno == EINTR) {
@@ -407,6 +417,8 @@ main(void)
 							 &after_fork) == 0 &&
 					  after_fork == value;
 			}
+			raw_syscall(__NR_close, gate[0], 0, 0, 0, 0, 0);
+			raw_syscall(__NR_close, gate[1], 0, 0, 0, 0, 0);
 			report("fork_child_close_passthrough", fork_ok, errno);
 		}
 
