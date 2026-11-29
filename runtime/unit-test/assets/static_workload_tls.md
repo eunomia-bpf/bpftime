@@ -32,7 +32,9 @@ are diagnostic output; distinct libc errno addresses alone do not fail the test.
 
 Exit 0 means both callbacks observed the constructor's TLS value and preserved
 the workload state. Exit 1 records a TLS/state mismatch; exit 3 means setup was
-incomplete. A signal is a real fixture failure. A successful dynamic control
+incomplete. Failures of `pthread_create` or `pthread_join` also return 3; that
+status alone cannot identify injected TLS as their cause.
+A signal is a real fixture failure. A successful dynamic control
 does not establish static workload compatibility. This is a minimal module ABI
 reproducer, not full agent, BPF-helper, signal, reentrancy or GC coverage.
 
