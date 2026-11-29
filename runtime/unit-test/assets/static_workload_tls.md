@@ -36,6 +36,10 @@ incomplete. A signal is a real fixture failure. A successful dynamic control
 does not establish static workload compatibility. This is a minimal module ABI
 reproducer, not full agent, BPF-helper, signal, reentrancy or GC coverage.
 
+Observed with CLI `5e05643f`: the dynamic workload exits 0; the static workload
+exits 1. Its constructor reads `0x12345678`, while main-thread and pthread
+callbacks both read 0. The workload's own marker and errno remain intact.
+
 The targets are excluded from the default build because the static glibc
 libraries are optional development dependencies. This diagnostic deliberately
 keeps an unsupported callback result visible; it is not a runtime fix.
