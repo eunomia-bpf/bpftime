@@ -35,7 +35,6 @@ class bpf_prog_handler {
 	 * analyzed, and not /a/ specific kernel /and/ all future ones.
 	 */
 	bpf_prog_type type;
-	btf_shared_ptr btf;
 
 	bpf_prog_handler(managed_shared_memory &mem,
 			 const struct ebpf_inst *insn, size_t insn_cnt,
@@ -63,6 +62,7 @@ class bpf_prog_handler {
 	aot_inst_vector aot_insns;
 
 	boost_shm_string name;
+	btf_shared_ptr btf;
 };
 
 } // namespace bpftime

@@ -139,6 +139,12 @@ TEST_CASE("BTF identity follows aliases and typed map program references",
 	REQUIRE(alias >= 0);
 	fixture.descriptors.push_back(alias);
 	REQUIRE(fixture.info(alias).id == id);
+	int target = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	REQUIRE(target >= 0);
+	fixture.descriptors.push_back(target);
+	REQUIRE(fixture.server.handle_dup3(fd, target, O_CLOEXEC) == target);
+	REQUIRE(fixture.info(target).id == id);
+	REQUIRE(fixture.server.handle_close(target) == 0);
 	union bpf_attr attr{};
 	attr.map_type = BPF_MAP_TYPE_ARRAY;
 	attr.key_size = 4;

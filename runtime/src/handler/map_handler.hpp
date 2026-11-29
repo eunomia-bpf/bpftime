@@ -39,7 +39,6 @@ using boost_shm_string =
 class bpf_map_handler {
     public:
 	bpf_map_attr attr;
-	btf_shared_ptr btf;
 	using general_map_impl_ptr = boost::interprocess::offset_ptr<void>;
 	using map_refcount_t = std::atomic_uint32_t;
 	using map_refcount_ptr = boost::interprocess::offset_ptr<map_refcount_t>;
@@ -70,12 +69,13 @@ class bpf_map_handler {
 	}
 	bpf_map_handler(const bpf_map_handler &) = delete;
 	bpf_map_handler(bpf_map_handler &&other) noexcept
-		: attr(other.attr), btf(std::move(other.btf)), type(other.type),
+		: attr(other.attr), type(other.type),
 		  name(std::move(other.name)), id(other.id),
 		  map_impl_ptr(other.map_impl_ptr),
 		  map_refcnt_ptr(other.map_refcnt_ptr),
 		  max_entries(other.max_entries), flags(other.flags),
-		  key_size(other.key_size), value_size(other.value_size)
+		  key_size(other.key_size), value_size(other.value_size),
+		  btf(std::move(other.btf))
 	{
 		other.map_impl_ptr = nullptr;
 		other.map_refcnt_ptr = nullptr;
@@ -273,6 +273,7 @@ class bpf_map_handler {
 
 	void *get_gpu_map_extra_buffer() const;
 	uint64_t get_gpu_map_max_thread_count() const;
+	btf_shared_ptr btf;
 };
 
 } // namespace bpftime
