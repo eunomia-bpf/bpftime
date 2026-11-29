@@ -83,6 +83,7 @@ set(TEST_SOURCES
     test_mocked_file_fd.cpp
     test_system_analysis_ptregs.cpp
     test_handle_fd_reservation.cpp
+    test_btf_metadata.cpp
     test_attach_failures.cpp
     test_memfd_create.cpp
     test_robust_shm_mutex.cpp
@@ -128,6 +129,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../syscall-server/syscall_server_utils.cpp
         ../syscall-server/syscall_context.cpp
+        ../syscall-server/btf_syscalls.cpp
         ../syscall-server/rootless_map_files.cpp
         ../syscall-server/seccomp_raw_syscall.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../syscall-server)

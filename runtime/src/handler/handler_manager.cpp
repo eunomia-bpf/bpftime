@@ -177,3 +177,24 @@ void handler_manager::clear_all(managed_shared_memory &memory)
 }
 
 } // namespace bpftime
+
+uint32_t bpftime::handler_manager::allocate_btf_id() const
+{
+	auto id = next_btf_id.load(std::memory_order_relaxed);
+	while (id < INT32_MAX) {
+		if (next_btf_id.compare_exchange_weak(
+			    id, id + 1, std::memory_order_relaxed))
+			return id;
+	}
+	errno = ENOSPC;
+	return 0;
+}
+
+void bpftime::handler_manager::reserve_btf_id(uint32_t id) const
+{
+	auto next = next_btf_id.load(std::memory_order_relaxed);
+	while (next <= id && id < INT32_MAX &&
+	       !next_btf_id.compare_exchange_weak(next, id + 1,
+						  std::memory_order_relaxed)) {
+	}
+}

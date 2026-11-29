@@ -19,6 +19,7 @@
 #include <ebpf-vm.h>
 #include "syscall_context.hpp"
 #include "handler/map_handler.hpp"
+#include "bpftime_shm_internal.hpp"
 #include <cstring>
 #include <fcntl.h>
 #if __linux__
@@ -852,11 +853,18 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		SPDLOG_DEBUG("Rejecting unsupported BPF_TOKEN_CREATE");
 		errno = EINVAL;
 		return -1;
-	case BPF_BTF_LOAD: {
-		int fd = reserve_handle_fd(true);
-		SPDLOG_DEBUG("Created BTF handle {}", fd);
-		return fd;
-	}
+	case BPF_BTF_LOAD:
+		if (run_with_kernel)
+			return orig_syscall_fn(__NR_bpf, cmd, attr, size);
+		return handle_btf_load(attr);
+	case BPF_BTF_GET_FD_BY_ID:
+		if (run_with_kernel)
+			return orig_syscall_fn(__NR_bpf, cmd, attr, size);
+		if (attr->next_id || attr->open_flags) {
+			errno = EINVAL;
+			return -1;
+		}
+		return create_btf_alias(attr->btf_id);
 	case BPF_MAP_CREATE: {
 		if (run_with_kernel) {
 			uint32_t translated_map_type =
@@ -901,6 +909,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			"Creating map type={}, name={}, key_size={}, value_size={}",
 			attr->map_type, attr->map_name, attr->key_size,
 			attr->value_size);
+		uint32_t btf_id = 0;
+		if (attr->btf_fd || attr->btf_key_type_id ||
+		    attr->btf_value_type_id) {
+			int id = btf_id_from_fd(attr->btf_fd);
+			if (id < 0)
+				return -1;
+			btf_id = id;
+		}
 		std::vector<int> occupied_fds;
 		auto close_occupied_fds = [&]() {
 			for (int fd : occupied_fds)
@@ -924,7 +940,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					attr->map_flags,
 					attr->map_ifindex,
 					attr->btf_vmlinux_value_type_id,
-					attr->btf_id,
+					btf_id,
 					attr->btf_key_type_id,
 					attr->btf_value_type_id,
 					attr->map_extra,
@@ -1122,6 +1138,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				return create_kernel_bpf_prog_in_userspace(
 					cmd, attr, size);
 			}
+			uint32_t btf_id = 0;
+			if (attr->prog_btf_fd || attr->func_info_cnt ||
+			    attr->line_info_cnt) {
+				int id = btf_id_from_fd(attr->prog_btf_fd);
+				if (id < 0)
+					return -1;
+				btf_id = id;
+			}
 			if (reject_unsupported_program_helpers(attr))
 				return -1;
 			// tracepoint -> BPF_PROG_TYPE_TRACEPOINT
@@ -1181,11 +1205,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			int reserved_fd = reserve_handle_fd(true);
 			if (reserved_fd < 0)
 				return -1;
-			int id = bpftime_progs_create(
+			int id = shm_holder.global_shared_memory.add_bpf_prog(
 				reserved_fd,
 				(ebpf_inst *)(uintptr_t)attr->insns,
 				(size_t)attr->insn_cnt, attr->prog_name,
-				attr->prog_type);
+				attr->prog_type, btf_id);
 			SPDLOG_DEBUG("Loaded program `{}` id={}",
 				     attr->prog_name, id);
 			if (id < 0)
@@ -1275,6 +1299,9 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
+		if (shm_holder.global_shared_memory.is_btf_fd(
+			    attr->info.bpf_fd))
+			return handle_btf_info(attr);
 		SPDLOG_DEBUG("Getting info by fd");
 		if (bpftime_is_map_fd(attr->info.bpf_fd)) {
 			bpftime::bpf_map_attr map_attr;
@@ -1308,8 +1335,26 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			auto ptr =
 				(bpf_prog_info *)((uintptr_t)attr->info.info);
 			ptr->id = attr->info.bpf_fd;
+			const auto &prog = std::get<bpf_prog_handler>(
+				shm_holder.global_shared_memory.get_handler(
+					attr->info.bpf_fd));
+			uint32_t btf_id = prog.btf ? prog.btf->id : 0;
+			constexpr size_t offset =
+				offsetof(bpf_prog_info, btf_id);
+			if (attr->info.info_len > offset &&
+			    !copy_btf_memory(
+				    &btf_id, attr->info.info + offset,
+				    std::min<size_t>(sizeof(btf_id),
+						     attr->info.info_len -
+							     offset),
+				    true))
+				return -1;
 			// TODO: handle the rest info
 			return 0;
+		} else if (orig_syscall_fn(__NR_fcntl, attr->info.bpf_fd,
+					   F_GETFD) < 0) {
+			errno = EBADF;
+			return -1;
 		}
 		return 0;
 	}
@@ -1765,6 +1810,15 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 		return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				       (long)flags);
 	try_startup();
+	if (shm_holder.global_shared_memory.is_btf_fd(oldfd)) {
+		shm_write_window_guard window(shm_holder.global_shared_memory);
+		auto data = shm_holder.global_shared_memory.get_btf(oldfd);
+		int result = orig_syscall_fn(__NR_dup3, oldfd, newfd, flags);
+		if (result < 0)
+			return result;
+		bpftime_close(newfd);
+		return create_btf_alias(data->id, newfd);
+	}
 	if (bpftime_is_map_fd(oldfd)) {
 		return bpftime_maps_dup(oldfd, newfd);
 	}
@@ -1778,7 +1832,8 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed) ||
 	    (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC) ||
-	    !bpftime_is_map_fd(fd)) {
+	    (!bpftime_is_map_fd(fd) &&
+	     !shm_holder.global_shared_memory.is_btf_fd(fd))) {
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 	}
 	try_startup();
@@ -1786,7 +1841,9 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 		int newfd = (int)orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 		if (newfd < 0)
 			return newfd;
-		if (bpftime_maps_dup(fd, newfd) >= 0)
+		if ((shm_holder.global_shared_memory.is_btf_fd(fd) ?
+			     create_btf_alias(btf_id_from_fd(fd), newfd) :
+			     bpftime_maps_dup(fd, newfd)) >= 0)
 			return newfd;
 		int saved_errno = errno;
 		orig_close_fn(newfd);

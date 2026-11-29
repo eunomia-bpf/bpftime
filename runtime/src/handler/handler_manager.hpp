@@ -9,6 +9,7 @@
 #include "bpftime_shm_safe.hpp"
 #include "handler/epoll_handler.hpp"
 #include "handler/memfd_handler.hpp"
+#include "handler/btf_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
@@ -43,7 +44,7 @@ using boost::interprocess::allocator;
 using boost::interprocess::vector;
 
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
-constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
+constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler_btf_v1";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
 // The "_v2" suffix marks the lock-free atomic slot layout. A segment left
 // behind by the previous boost::interprocess::set build stores different
@@ -79,7 +80,7 @@ struct shm_remove {
 using handler_variant =
 	std::variant<unused_handler, bpf_map_handler, bpf_link_handler,
 		     bpf_prog_handler, bpf_perf_event_handler, epoll_handler,
-		     memfd_handler>;
+		     memfd_handler, bpf_btf_handler>;
 static_assert(shm_safe_type<handler_variant>);
 
 using handler_variant_allocator =
@@ -108,6 +109,8 @@ class handler_manager {
 			managed_shared_memory &memory);
 
 	bool is_allocated(int fd) const;
+	uint32_t allocate_btf_id() const;
+	void reserve_btf_id(uint32_t id) const;
 
 	int find_minimal_unused_idx() const;
 
@@ -122,6 +125,7 @@ class handler_manager {
 
     private:
 	handler_variant_vector handlers;
+	mutable std::atomic<uint32_t> next_btf_id{ 1 };
 };
 static_assert(shm_safe_type<handler_manager>);
 

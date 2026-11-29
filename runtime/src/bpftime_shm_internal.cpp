@@ -649,6 +649,79 @@ bpftime_shm::try_get_array_map_impl(int fd) const
 	auto &map_handler = std::get<bpf_map_handler>(manager->get_handler(fd));
 	return map_handler.try_get_array_map_impl();
 }
+bool bpftime_shm::is_btf_fd(int fd) const
+{
+	return manager && std::holds_alternative<bpf_btf_handler>(
+				  manager->get_handler(fd));
+}
+
+btf_shared_ptr bpftime_shm::get_btf(int fd) const
+{
+	if (manager) {
+		if (auto *handle = std::get_if<bpf_btf_handler>(
+			    &manager->get_handler(fd)))
+			return handle->data;
+	}
+	return {};
+}
+
+btf_shared_ptr bpftime_shm::find_btf(uint32_t id) const
+{
+	if (manager && id) {
+		for (size_t i = 0; i < manager->size(); ++i) {
+			const auto &handler = manager->get_handler(i);
+			btf_shared_ptr data;
+			if (auto *btf = std::get_if<bpf_btf_handler>(&handler))
+				data = btf->data;
+			else if (auto *map =
+					 std::get_if<bpf_map_handler>(&handler))
+				data = map->btf;
+			else if (auto *prog = std::get_if<bpf_prog_handler>(
+					 &handler))
+				data = prog->btf;
+			if (data && data->id == id)
+				return data;
+		}
+	}
+	return {};
+}
+
+btf_shared_ptr bpftime_shm::make_btf_data(const void *bytes, size_t size,
+					  uint32_t id)
+{
+	shm_write_window_guard window(*this);
+	auto data = find_btf(id);
+	if (!data) {
+		if (!id)
+			id = manager->allocate_btf_id();
+		else
+			manager->reserve_btf_id(id);
+		if (!id)
+			return {};
+		data = boost::interprocess::make_managed_shared_ptr(
+			shm_construct<bpf_btf_data>(
+				segment,
+				boost::interprocess::anonymous_instance,
+				shm_init_ctx(segment), id, bytes, size),
+			segment);
+	}
+	return data;
+}
+
+int bpftime_shm::add_btf(int fd, const void *bytes, size_t size, uint32_t id)
+{
+	shm_write_window_guard window(*this);
+	auto data = make_btf_data(bytes, size, id);
+	return data ? add_btf_alias(fd, std::move(data)) : -ENOSPC;
+}
+
+int bpftime_shm::add_btf_alias(int fd, btf_shared_ptr data)
+{
+	shm_write_window_guard window(*this);
+	return manager->set_handler(fd, bpf_btf_handler{ std::move(data) },
+				    segment);
+}
+
 bool bpftime_shm::is_prog_fd(int fd) const
 {
 	if (manager == nullptr || fd < 0 ||
@@ -754,7 +827,8 @@ int bpftime_shm::open_fake_fd()
 
 // handle bpf commands to load a bpf program
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
-			      const char *prog_name, int prog_type)
+			      const char *prog_name, int prog_type,
+			      uint32_t btf_id, btf_shared_ptr btf)
 {
 	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
@@ -766,8 +840,9 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 		fd, prog_name, prog_type, insn_cnt);
 	return manager->set_handler(
 		fd,
-		bpftime::bpf_prog_handler(segment, insn, insn_cnt, prog_name,
-					  prog_type),
+		bpftime::bpf_prog_handler(
+			segment, insn, insn_cnt, prog_name, prog_type,
+			btf ? std::move(btf) : find_btf(btf_id)),
 		segment);
 }
 
@@ -1096,7 +1171,7 @@ int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
 	}
 }
 int bpftime_shm::add_bpf_map(int fd, const char *name,
-			     bpftime::bpf_map_attr attr)
+			     bpftime::bpf_map_attr attr, btf_shared_ptr btf)
 {
 	shm_write_window_guard shm_window(*this);
 	bool fd_self_allocated = false;
@@ -1127,8 +1202,9 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 			"Creating map handler at {}, which must destroy the existing handler");
 		manager->clear_id_at(fd, segment);
 	}
-	int rc = manager->set_handler(
-		fd, bpftime::bpf_map_handler(fd, name, segment, attr), segment);
+	bpf_map_handler map(fd, name, segment, attr);
+	map.btf = btf ? std::move(btf) : find_btf(attr.btf_id);
+	int rc = manager->set_handler(fd, std::move(map), segment);
 	if (rc < 0 && fd_self_allocated) {
 		// set_handler already rolled back the handler slot; close the OS
 		// fd allocated in this call so failed creates do not leak fds.
@@ -1171,19 +1247,18 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	if (handler.can_share_map_impl()) {
 		bpftime::bpf_map_handler dup_handler(newfd, shared_name.c_str(),
 						     segment, handler.attr);
+		dup_handler.btf = handler.btf;
 		dup_handler.share_map_impl_from(handler);
 		handler.inc_map_refcount();
 		return manager->set_handler(newfd, std::move(dup_handler),
 					    segment);
 	}
 
-	// Fallback: create an independent map if the source map doesn't support
-	// sharing (e.g. legacy shm objects).
-	return manager->set_handler(
-		newfd,
-		bpftime::bpf_map_handler(newfd, fallback_name.c_str(), segment,
-					 handler.attr),
-		segment);
+	// Legacy map implementations still retain their type metadata.
+	bpf_map_handler duplicate(newfd, fallback_name.c_str(), segment,
+				  handler.attr);
+	duplicate.btf = handler.btf;
+	return manager->set_handler(newfd, std::move(duplicate), segment);
 }
 
 const handler_manager *bpftime_shm::get_manager() const

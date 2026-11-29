@@ -324,6 +324,14 @@ public:
 
 	std::optional<array_map_impl *> try_get_array_map_impl(int fd) const;
 	bool is_prog_fd(int fd) const;
+	bool is_btf_fd(int fd) const;
+	// Hold a write window across shared-owner copies and their destruction.
+	btf_shared_ptr get_btf(int fd) const;
+	btf_shared_ptr find_btf(uint32_t id) const;
+	int add_btf(int fd, const void *bytes, size_t size, uint32_t id = 0);
+	btf_shared_ptr make_btf_data(const void *bytes, size_t size,
+				     uint32_t id = 0);
+	int add_btf_alias(int fd, btf_shared_ptr data);
 	// Whether a loaded program references map `fd` through an LDDW map
 	// pseudo instruction (BPF_PSEUDO_MAP_FD or BPF_PSEUDO_MAP_VALUE).
 	bool is_map_referenced_by_prog(int fd) const;
@@ -335,13 +343,15 @@ public:
 
 	// handle bpf commands to load a bpf program
 	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
+			 const char *prog_name, int prog_type,
+			 uint32_t btf_id = 0, btf_shared_ptr btf = {});
 
 	// add a bpf link fd
 	int add_bpf_link(int fd, struct bpf_link_create_args *args);
 
 	// create a bpf map fd
-	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
+	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr,
+			btf_shared_ptr btf = {});
 	int dup_bpf_map(int oldfd, int newfd);
 	uint32_t bpf_map_value_size(int fd) const;
 

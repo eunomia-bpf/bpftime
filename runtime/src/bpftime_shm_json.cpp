@@ -105,9 +105,26 @@ extern "C" int bpftime_import_global_shm_from_json(const char *filename)
 
 static int import_shm_handler_from_json(bpftime_shm &shm, json value, int fd)
 {
+	btf_shared_ptr metadata;
+	if (value.contains("btf")) {
+		std::string hex = value["btf"]["bytes"];
+		std::vector<uint8_t> bytes(hex.size() / 2);
+		if (hex_string_to_buffer(hex, bytes.data(), bytes.size()) < 0)
+			return -1;
+		metadata = shm.make_btf_data(bytes.data(), bytes.size(),
+					     value["btf"]["id"]);
+		if (!metadata)
+			return -1;
+	}
 	std::string handler_type = value["type"];
 	SPDLOG_INFO("import handler type {} fd {}", handler_type, fd);
-	if (handler_type == "bpf_prog_handler") {
+	if (handler_type == "bpf_btf_handler") {
+		std::string hex = value["bytes"];
+		std::vector<uint8_t> bytes(hex.size() / 2);
+		if (hex_string_to_buffer(hex, bytes.data(), bytes.size()) < 0)
+			return -1;
+		return shm.add_btf(fd, bytes.data(), bytes.size(), value["id"]);
+	} else if (handler_type == "bpf_prog_handler") {
 		std::string insns_str = value["attr"]["insns"];
 		std::string name = value["name"];
 		int type = value["attr"]["type"];
@@ -122,8 +139,9 @@ static int import_shm_handler_from_json(bpftime_shm &shm, json value, int fd)
 			SPDLOG_ERROR("Failed to parse insns in json");
 			return -1;
 		}
-		if (shm.add_bpf_prog(fd, insns.data(), cnt, name.c_str(),
-				     type) < 0) {
+		if (shm.add_bpf_prog(fd, insns.data(), cnt, name.c_str(), type,
+				     value["attr"].value("btf_id", 0),
+				     metadata) < 0) {
 			SPDLOG_ERROR("Failed to add bpf program at fd {}", fd);
 			return -1;
 		}
@@ -139,7 +157,7 @@ static int import_shm_handler_from_json(bpftime_shm &shm, json value, int fd)
 	} else if (handler_type == "bpf_map_handler") {
 		std::string name = value["name"];
 		bpf_map_attr attr = json_to_bpf_map_attr(value["attr"]);
-		if (shm.add_bpf_map(fd, name.c_str(), attr) < 0) {
+		if (shm.add_bpf_map(fd, name.c_str(), attr, metadata) < 0) {
 			SPDLOG_ERROR("Failed to add bpf map at fd {}", fd);
 			return -1;
 		}
@@ -254,10 +272,18 @@ int bpftime::bpftime_import_shm_from_json(bpftime_shm &shm,
 	auto is_link = [](const json &value) {
 		return value.value("type", "") == "bpf_link_handler";
 	};
-	std::stable_sort(handlers.begin(), handlers.end(),
-			 [&](const auto &a, const auto &b) {
-				 return !is_link(a.second) && is_link(b.second);
-			 });
+	std::stable_sort(
+		handlers.begin(), handlers.end(),
+		[&](const auto &a, const auto &b) {
+			auto rank = [&](const json &value) {
+				return value.value("type", "") ==
+						       "bpf_btf_handler" ?
+					       0 :
+				       is_link(value) ? 2 :
+							1;
+			};
+			return rank(a.second) < rank(b.second);
+		});
 	for (auto &[fd, value] : handlers) {
 		SPDLOG_INFO("import handler fd {} {}", fd, value.dump());
 		int res = import_shm_handler_from_json(shm, value, fd);
@@ -278,6 +304,7 @@ extern "C" int bpftime_export_global_shm_to_json(const char *filename)
 int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 					const char *filename)
 {
+	shm_write_window_guard window(shm);
 	std::ofstream file(filename);
 	json j;
 
@@ -301,12 +328,15 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			const char *name = prog_handler.name.c_str();
 			// record the prog into json, key is the index of the
 			// prog
-			json attr = { { "type", prog_handler.type },
-				      { "insns",
-					buffer_to_hex_string(
-						(const unsigned char *)insns,
-						sizeof(ebpf_inst) * cnt) },
-				      { "cnt", cnt } };
+			json attr = {
+				{ "type", prog_handler.type },
+				{ "btf_id",
+				  prog_handler.btf ? prog_handler.btf->id : 0 },
+				{ "insns", buffer_to_hex_string(
+						   (const unsigned char *)insns,
+						   sizeof(ebpf_inst) * cnt) },
+				{ "cnt", cnt }
+			};
 			j[std::to_string(i)] =
 				json{ { "type", "bpf_prog_handler" },
 				      { "attr", attr },
@@ -350,6 +380,14 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			SPDLOG_INFO(
 				"bpf_link_handler found at {}，link {} -> {}",
 				i, h.args.prog_fd, h.args.target_fd);
+		} else if (auto *btf = std::get_if<bpf_btf_handler>(&handler)) {
+			j[std::to_string(i)] = {
+				{ "type", "bpf_btf_handler" },
+				{ "id", btf->data->id },
+				{ "bytes", buffer_to_hex_string(
+						   btf->data->bytes.data(),
+						   btf->data->bytes.size()) }
+			};
 		} else if (std::holds_alternative<memfd_handler>(handler)) {
 			auto &h = std::get<memfd_handler>(handler);
 			j[std::to_string(i)] = { { "type", "memfd_handler" },
@@ -361,6 +399,19 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			SPDLOG_ERROR("Unsupported handler type {}",
 				     handler.index());
 			return -1;
+		}
+		btf_shared_ptr metadata;
+		if (auto *map = std::get_if<bpf_map_handler>(&handler))
+			metadata = map->btf;
+		if (auto *prog = std::get_if<bpf_prog_handler>(&handler))
+			metadata = prog->btf;
+		if (metadata) {
+			j[std::to_string(i)]["btf"] = {
+				{ "id", metadata->id },
+				{ "bytes",
+				  buffer_to_hex_string(metadata->bytes.data(),
+						       metadata->bytes.size()) }
+			};
 		}
 	}
 	// write the json to file

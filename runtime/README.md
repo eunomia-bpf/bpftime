@@ -47,6 +47,29 @@ including the remaining extent of an interior alias. Targets share that memory,
 so their context writes reach the caller. Short contexts retain the 64-byte
 zero-padded copy; program-built replacement contexts retain their 64-byte copy.
 
+### BTF object metadata
+
+The syscall server retains native-endian `BPF_BTF_LOAD` bytes in an immutable
+shared-memory object. `BPF_OBJ_GET_INFO_BY_FD` returns its actual size, canonical
+ID and a bounded copy of its bytes. `BPF_BTF_GET_FD_BY_ID`, `fcntl` duplication
+and `dup3` aliases share that ID. Typed maps and programs retain an owner
+reference, so closing the original descriptor preserves their metadata.
+Descriptors stay process-local; the shared object contains the bytes and ID.
+JSON snapshots carry metadata retained through maps and programs as well as
+live BTF descriptors.
+
+Loading checks the 16 MiB size limit and the native header/section envelope;
+full semantic type-graph verification remains a separate capability. Queries
+use fault-checked process-memory copies, following Linux's partial-buffer,
+actual-size, `EFAULT` and empty user-BTF name contracts. Metadata allocation,
+ID allocation and reference counting occur on collector control paths.
+Map lookup and BPF execution keep their existing code paths.
+
+This layout uses the `bpftime_handler_btf_v1` registry key. Start a fresh
+shared-memory session with matching loader and workload builds when upgrading.
+The ID allocator advances independently of descriptor reuse. Shared owners use
+the existing Boost interprocess shared-pointer primitive and MPK write windows.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:

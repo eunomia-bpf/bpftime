@@ -123,6 +123,12 @@ class syscall_context {
 	// create_unlinked_mock_fd(), whose guarantees match the previous
 	// behavior.
 	int reserve_handle_fd(bool close_on_exec);
+	int btf_id_from_fd(int fd);
+	long handle_btf_load(const union bpf_attr *attr);
+	long handle_btf_info(const union bpf_attr *attr);
+	int create_btf_alias(uint32_t id, int fd = -1);
+	bool copy_btf_memory(void *local, uint64_t remote, size_t size,
+			     bool output);
 	// try loading the bpf syscall helpers.
 	// if the syscall original function is not prepared, it will cause a
 	// segfault.

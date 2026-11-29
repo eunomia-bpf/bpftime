@@ -10,6 +10,7 @@ project(
 # for the #815 tracefs id synthesis path, not for seccomp capture.
 add_library(bpftime-syscall-server SHARED
     syscall_context.cpp
+    btf_syscalls.cpp
     syscall_server_main.cpp
     syscall_server_utils.cpp
     seccomp_notifier.cpp

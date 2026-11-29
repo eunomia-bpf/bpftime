@@ -10,6 +10,7 @@
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
+#include "btf_handler.hpp"
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
@@ -38,6 +39,7 @@ using boost_shm_string =
 class bpf_map_handler {
     public:
 	bpf_map_attr attr;
+	btf_shared_ptr btf;
 	using general_map_impl_ptr = boost::interprocess::offset_ptr<void>;
 	using map_refcount_t = std::atomic_uint32_t;
 	using map_refcount_ptr = boost::interprocess::offset_ptr<map_refcount_t>;
@@ -68,7 +70,7 @@ class bpf_map_handler {
 	}
 	bpf_map_handler(const bpf_map_handler &) = delete;
 	bpf_map_handler(bpf_map_handler &&other) noexcept
-		: attr(other.attr), type(other.type),
+		: attr(other.attr), btf(std::move(other.btf)), type(other.type),
 		  name(std::move(other.name)), id(other.id),
 		  map_impl_ptr(other.map_impl_ptr),
 		  map_refcnt_ptr(other.map_refcnt_ptr),
@@ -84,6 +86,7 @@ class bpf_map_handler {
 		if (this == &other)
 			return *this;
 		attr = other.attr;
+		btf = std::move(other.btf);
 		type = other.type;
 		name = std::move(other.name);
 		id = other.id;

@@ -16,6 +16,7 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
+#include "assets/btf_test_data.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -131,7 +132,10 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 
 	SECTION("BPF_BTF_LOAD")
 	{
+		int_btf_test_data btf;
 		union bpf_attr attr {};
+		attr.btf = reinterpret_cast<uint64_t>(&btf);
+		attr.btf_size = int_btf_test_size;
 		int fd = (int)ctx.handle_sysbpf(BPF_BTF_LOAD, &attr,
 						 sizeof(attr));
 		require_reserved_handle(fd);
@@ -245,7 +249,10 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 			close(STDIN_FILENO);
 			syscall_context ctx;
 
+			int_btf_test_data btf;
 			union bpf_attr attr {};
+			attr.btf = reinterpret_cast<uint64_t>(&btf);
+			attr.btf_size = int_btf_test_size;
 			int btf_fd = (int)ctx.handle_sysbpf(
 				BPF_BTF_LOAD, &attr, sizeof(attr));
 			bool btf_ok = btf_fd >= 3 && fd_is_cloexec(btf_fd) &&

@@ -5,6 +5,7 @@
 #include <boost/interprocess/containers/string.hpp>
 #include <ebpf-vm.h>
 #include "bpftime_shm.hpp"
+#include "btf_handler.hpp"
 #include <utility>
 #include <optional>
 
@@ -34,10 +35,12 @@ class bpf_prog_handler {
 	 * analyzed, and not /a/ specific kernel /and/ all future ones.
 	 */
 	bpf_prog_type type;
+	btf_shared_ptr btf;
 
 	bpf_prog_handler(managed_shared_memory &mem,
 			 const struct ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
+			 const char *prog_name, int prog_type,
+			 btf_shared_ptr btf = {});
 	bpf_prog_handler(const bpf_prog_handler &) = delete;
 	bpf_prog_handler(bpf_prog_handler &&) noexcept = default;
 	bpf_prog_handler &operator=(const bpf_prog_handler &) = delete;
