@@ -384,7 +384,9 @@ static bool supported_helper(int helper)
 		return false;
 	}
 }
-static bool prepare_program(bpftime_prog &prog)
+static bool
+prepare_program(bpftime_prog &prog,
+		const std::array<bpftime_helper_info, 10> &sample_helpers)
 {
 	prog.bpftime_prog_unload();
 	std::set<int> used_helpers;
@@ -402,21 +404,17 @@ static bool prepare_program(bpftime_prog &prog)
 			used_helpers.insert(insns[i].imm);
 		}
 	}
-	for (auto info : std::initializer_list<bpftime_helper_info>{
-		     { 5, "sample_time", (void *)sample_time },
-		     { 14, "sample_pid", (void *)sample_pid },
-		     { 16, "sample_comm", (void *)sample_comm },
-		     { 35, "sample_task", (void *)sample_task },
-		     { 42, "sample_node", (void *)sample_node },
-		     { 67, "sample_stack", (void *)sample_stack },
-		     { 112, "sample_read", (void *)sample_read },
-		     { 120, "sample_namespace", (void *)sample_namespace },
-		     { 125, "sample_boot", (void *)sample_boot },
-		     { 158, "sample_task_btf", (void *)sample_task } })
-		if (used_helpers.contains(info.index) &&
-		    prog.bpftime_prog_register_raw_helper(info))
+	for (const auto &info : sample_helpers) {
+		if (!used_helpers.contains(info.index))
+			continue;
+		int error = prog.bpftime_prog_register_raw_helper(info);
+		// LLVM keeps the contextual binding installed before initial
+		// load; uBPF lets us restore it after the default helper groups
+		// are added.
+		if (error && error != -EEXIST)
 			throw std::runtime_error(
 				"software-clock helper registration failed");
+	}
 	if (prog.bpftime_prog_load(true))
 		throw std::runtime_error(
 			"software-clock BPF program admission failed");
@@ -824,6 +822,20 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 		td_init();
 		bpftime::bpf_attach_ctx context;
 		attach_context = &context;
+		const std::array<bpftime_helper_info, 10> sample_helpers = { {
+			{ 5, "sample_time", (void *)sample_time },
+			{ 14, "sample_pid", (void *)sample_pid },
+			{ 16, "sample_comm", (void *)sample_comm },
+			{ 35, "sample_task", (void *)sample_task },
+			{ 42, "sample_node", (void *)sample_node },
+			{ 67, "sample_stack", (void *)sample_stack },
+			{ 112, "sample_read", (void *)sample_read },
+			{ 120, "sample_namespace", (void *)sample_namespace },
+			{ 125, "sample_boot", (void *)sample_boot },
+			{ 158, "sample_task_btf", (void *)sample_task },
+		} };
+		for (const auto &helper : sample_helpers)
+			context.register_helper(helper);
 		auto config = bpftime::bpftime_get_runtime_config();
 		config.jit_enabled = false;
 		if (context.init_attach_ctx_from_handlers(config) < 0)
@@ -837,7 +849,8 @@ int wait_with_software_perf_sampling(pid_t child, int admission_fd)
 		std::set<int> admitted;
 		for (size_t i = 0; i < manager->size(); ++i)
 			if (auto *program = context.find_instantiated_prog(i);
-			    program && prepare_program(*program))
+			    program &&
+			    prepare_program(*program, sample_helpers))
 				admitted.insert(i);
 		std::vector<std::unique_ptr<clock_event>> clocks;
 		auto add_clock = [&](const software_perf_event_shared_ptr

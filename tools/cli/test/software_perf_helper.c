@@ -69,9 +69,11 @@ static void ring_read(const struct perf_event_mmap_page *page,
 static int raw_epoll_create(void)
 {
 	long result;
-	__asm__ volatile("syscall" : "=a"(result) :
-			 "0"((long)SYS_epoll_create1), "D"((long)EPOLL_CLOEXEC) :
-			 "rcx", "r11", "memory");
+	__asm__ volatile("syscall"
+			 : "=a"(result)
+			 : "0"((long)SYS_epoll_create1),
+			   "D"((long)EPOLL_CLOEXEC)
+			 : "rcx", "r11", "memory");
 	if (result < 0) {
 		errno = (int)-result;
 		return -1;
