@@ -101,3 +101,47 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 	}
 #endif
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <cerrno>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+TEST_CASE("NUMA helper loads and follows the running CPU", "[helper][numa]")
+{
+	cpu_set_t allowed;
+	REQUIRE(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+	struct restore_affinity {
+		cpu_set_t mask;
+		~restore_affinity() { sched_setaffinity(0, sizeof(mask), &mask); }
+	} restore{allowed};
+
+	const ebpf_inst insns[] = {
+		{ EBPF_OP_CALL, 0, 0, 0, 42 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	for (bool jit : {false, true}) {
+		runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime_prog prog(insns, 2, "numa_node", std::move(config));
+		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
+				.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(jit) == 0);
+		for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+			if (!CPU_ISSET(cpu, &allowed)) continue;
+			cpu_set_t pinned;
+			CPU_ZERO(&pinned);
+			CPU_SET(cpu, &pinned);
+			REQUIRE(sched_setaffinity(0, sizeof(pinned), &pinned) == 0);
+			unsigned expected = 0;
+			REQUIRE(syscall(SYS_getcpu, nullptr, &expected, nullptr) == 0);
+			uint64_t result = UINT64_MAX;
+			errno = EDOM;
+			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &result) == 0);
+			REQUIRE(errno == EDOM);
+			REQUIRE(result == expected);
+		}
+	}
+}
+#endif
