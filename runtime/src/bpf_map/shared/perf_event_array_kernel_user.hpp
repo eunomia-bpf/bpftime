@@ -9,11 +9,43 @@
 #if __linux__
 #include <linux/perf_event.h>
 #endif
+#include <map>
+#include <memory>
+#include <mutex>
 #include <pthread.h>
+#include <shared_mutex>
+#include <type_traits>
 #include <vector>
 
 namespace bpftime
 {
+
+// Thread-safe process-local find-or-create registry for per-map user ring
+// buffer handles. Read hits take a shared lock; misses serialize creation
+// under an exclusive lock and always return the map-owned instance so a
+// losing concurrent caller never receives a destroyed local pointer.
+template <typename Wrapper> class perf_user_ringbuf_registry {
+	std::shared_mutex mutex_;
+	std::map<int, std::unique_ptr<Wrapper> > map_;
+
+    public:
+	template <typename Factory>
+	Wrapper *get_or_create(int key, Factory &&factory)
+	{
+		{
+			std::shared_lock<std::shared_mutex> read_lock(mutex_);
+			if (auto itr = map_.find(key); itr != map_.end())
+				return itr->second.get();
+		}
+		std::unique_lock<std::shared_mutex> write_lock(mutex_);
+		if (auto itr = map_.find(key); itr != map_.end())
+			return itr->second.get();
+		auto created = factory();
+		Wrapper *owned = created.get();
+		map_.emplace(key, std::move(created));
+		return owned;
+	}
+};
 
 // Here is an implementation of a perf event array that can output data from
 // both userspace and kernel space It's corresponded with a normal perf event
