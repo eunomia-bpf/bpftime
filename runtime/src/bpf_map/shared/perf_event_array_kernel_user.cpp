@@ -35,15 +35,10 @@ static int create_transporter_prog(int user_ringbuf_fd, int kernel_perf_fd);
 #define BPF_MAP_TYPE_USER_RINGBUF 31
 #endif
 
-// kernel perf event array map id -> user_ring_buffer* for the current process
-using user_ringbuf_map =
-	std::map<int, std::unique_ptr<bpftime::user_ringbuffer_wrapper> >;
-user_ringbuf_map *user_rb_map = nullptr;
-static inline void ensure_user_rb_map_initialized()
-{
-	if (!user_rb_map)
-		user_rb_map = new user_ringbuf_map;
-}
+// Process-lifetime heap allocation via a trivially destructible pointer:
+// avoids registering a __cxa_atexit destructor that would race background
+// uprobe threads during process exit, while function-local static init makes
+// first construction thread-safe.
 namespace bpftime
 {
 struct user_ringbuffer_wrapper {
@@ -55,6 +50,17 @@ struct user_ringbuffer_wrapper {
 	void *reserve(uint32_t size);
 	void submit(void *mem);
 };
+
+namespace
+{
+perf_user_ringbuf_registry<user_ringbuffer_wrapper> &global_user_rb_registry()
+{
+	static auto *const registry =
+		new perf_user_ringbuf_registry<user_ringbuffer_wrapper>();
+	static_assert(std::is_trivially_destructible_v<decltype(registry)>);
+	return *registry;
+}
+} // namespace
 
 int perf_event_array_kernel_user_impl::get_user_ringbuf_fd()
 {
@@ -226,19 +232,9 @@ int perf_event_array_kernel_user_impl::map_get_next_key(const void *key,
 user_ringbuffer_wrapper *
 perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf()
 {
-	ensure_user_rb_map_initialized();
-	user_ringbuffer_wrapper *result;
-	if (auto itr = user_rb_map->find(kernel_perf_id);
-	    itr != user_rb_map->end()) {
-		result = itr->second.get();
-	} else {
-		auto ptr =
-			std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
-		auto raw_ptr = ptr.get();
-		user_rb_map->emplace(kernel_perf_id, std::move(ptr));
-		result = raw_ptr;
-	}
-	return result;
+	return global_user_rb_registry().get_or_create(kernel_perf_id, [&] {
+		return std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
+	});
 }
 user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 	: user_rb_id(user_rb_id)
@@ -257,6 +253,10 @@ user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 
 	rb = user_ring_buffer__new(user_rb_fd, &opts);
 	if (!rb) {
+		int saved_errno = errno;
+		close(user_rb_fd);
+		user_rb_fd = -1;
+		errno = saved_errno;
 		throw std::runtime_error(
 			"Failed to initialize user ringbuffer! This SHOULD NOT Happen.");
 	}
@@ -267,6 +267,8 @@ user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 user_ringbuffer_wrapper::~user_ringbuffer_wrapper()
 {
 	user_ring_buffer__free(rb);
+	if (user_rb_fd >= 0)
+		close(user_rb_fd);
 }
 void *user_ringbuffer_wrapper::reserve(uint32_t size)
 {
