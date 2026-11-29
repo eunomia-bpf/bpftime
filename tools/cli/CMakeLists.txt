@@ -36,3 +36,10 @@ target_compile_definitions(bpftime-cli-cpp PRIVATE _GNU_SOURCE)
 add_dependencies(bpftime-cli-cpp spdlog::spdlog FridaCore argparse spdlog runtime bpftime_vm bpftime_vm_compat)
 
 install(TARGETS bpftime-cli-cpp CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND TARGET bpftime-syscall-server)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME cli-library-discovery COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_library_discovery.py
+    $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>)
+endif()
