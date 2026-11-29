@@ -1,6 +1,7 @@
 add_executable(
     bpftime-cli-cpp
     main.cpp
+    software_perf_sampler.cpp
 )
 
 set_target_properties(bpftime-cli-cpp PROPERTIES OUTPUT_NAME "bpftime")
@@ -36,3 +37,19 @@ target_compile_definitions(bpftime-cli-cpp PRIVATE _GNU_SOURCE)
 add_dependencies(bpftime-cli-cpp spdlog::spdlog FridaCore argparse spdlog runtime bpftime_vm bpftime_vm_compat)
 
 install(TARGETS bpftime-cli-cpp CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  target_link_libraries(bpftime-cli-cpp PRIVATE thread_db)
+endif()
+
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_executable(bpftime-software-perf-test-helper test/software_perf_helper.c)
+  target_link_libraries(bpftime-software-perf-test-helper PRIVATE pthread)
+  target_compile_options(bpftime-software-perf-test-helper PRIVATE -fno-omit-frame-pointer)
+  add_test(NAME software_perf_sampler
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/software_perf_sampler.py
+      $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>
+      $<TARGET_FILE:bpftime-software-perf-test-helper>)
+  set_tests_properties(software_perf_sampler PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
+endif()

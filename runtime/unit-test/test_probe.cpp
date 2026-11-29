@@ -325,6 +325,12 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 			_exit(3);
 		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
 			_exit(4);
+		const uintptr_t sampled_tp = (uintptr_t)__builtin_thread_pointer() + 64;
+		if (bpftime_get_current_task_with_tpbase(sampled_tp) != (uintptr_t)task)
+			_exit(6);
+		memcpy(&observed, task + offset, sizeof(observed));
+		if ((uintptr_t)observed != sampled_tp)
+			_exit(7);
 		bool separate = false;
 		std::thread worker([&] {
 			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));

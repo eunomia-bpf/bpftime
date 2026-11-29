@@ -1,0 +1,90 @@
+"""Real syscall-loader -> CLI sampler -> new target thread, with clock controls."""
+import ctypes, errno, json, os, pathlib, struct, subprocess, sys, tempfile, time, uuid
+cli, server, helper = map(pathlib.Path, sys.argv[1:4])
+# A valid native per-task clock establishes whether this host admits perf.
+a = bytearray(128)
+struct.pack_into("IIQQQQQ", a, 0, 1, 128, 0, 0, 0, 0, (1 << 5) | (1 << 6))
+libc = ctypes.CDLL(None, use_errno=True)
+buf = (ctypes.c_char * len(a)).from_buffer(a)
+fd = libc.syscall(298, ctypes.byref(buf), 0, -1, -1, 8)
+if fd < 0:
+    if ctypes.get_errno() in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+        print("native software perf unavailable")
+        sys.exit(77)
+    raise OSError(ctypes.get_errno(), "native perf preflight")
+os.close(fd)
+root = pathlib.Path(tempfile.mkdtemp(prefix="software-perf-", dir=os.getcwd()))
+base = dict(os.environ)
+base.pop("LD_PRELOAD", None)
+base["BPFTIME_SHM_MEMORY_MB"] = "16"
+cpus = sorted(os.sched_getaffinity(0))[:2]
+
+def wait_for(test, message):
+    deadline = time.monotonic() + 6
+    while not test():
+        if time.monotonic() > deadline:
+            raise AssertionError(message)
+        time.sleep(.01)
+
+def read_sample(path):
+    try:
+        data = path.read_bytes()
+        if len(data) == 112:
+            return struct.unpack("14Q", data)
+    except FileNotFoundError:
+        pass
+    return (0,) * 14
+
+for frequency in (1, 0):
+    run = root / ("frequency" if frequency else "period")
+    run.mkdir()
+    env = dict(base, BPFTIME_GLOBAL_SHM_NAME="sampler_test_" + uuid.uuid4().hex)
+    loader = workload = None
+    streams = []
+    try:
+        log = open(run / "loader.log", "w"); streams.append(log)
+        loader = subprocess.Popen([helper, "loader", run, str(frequency)], env=dict(env, LD_PRELOAD=str(server), BPFTIME_GO_SECCOMP="1"), stdout=log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+        wait_for(lambda: (run / "ready").exists() or loader.poll() is not None, "loader readiness")
+        assert loader.poll() is None, "loader failed"
+        log = open(run / "workload.log", "w"); streams.append(log)
+        workload = subprocess.Popen([cli, "start", "--sample", helper, "workload"], env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+        wait_for(lambda: read_sample(run / "sample")[0] >= 3, "native BPF samples")
+        (run / "disable").touch()
+        wait_for(lambda: (run / "disabled").exists(), "disable acknowledgement")
+        time.sleep(.08)
+        frozen = read_sample(run / "sample")[0]
+        time.sleep(.12)
+        assert read_sample(run / "sample")[0] == frozen, "disabled clock emitted samples"
+        (run / "disable").unlink()
+        (run / "enable").touch()
+        wait_for(lambda: (run / "enabled").exists(), "enable acknowledgement")
+        wait_for(lambda: read_sample(run / "sample")[0] > frozen + 2, "resumed clock")
+        if len(cpus) == 2 and max(cpus) < 64:
+            mask = sum(1 << c for c in cpus)
+            wait_for(lambda: read_sample(run / "sample")[-1] & mask == mask, "thread CPU migration")
+        (run / "close").touch()
+        wait_for(lambda: (run / "closed").exists(), "event close")
+        time.sleep(.08)
+        closed = read_sample(run / "sample")[0]
+        time.sleep(.12)
+        assert read_sample(run / "sample")[0] == closed, "closed event emitted samples"
+        assert workload.wait(timeout=5) == 7, "target exit status propagation"
+        value = read_sample(run / "sample")
+        identities = [tuple(map(int, line.replace("pid=", "").replace("tid=", "").split())) for line in (run / "workload.log").read_text().splitlines() if line.startswith("pid=")]
+        assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
+        assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
+        assert value[6] == 0 and value[7] >= 8 and value[9], "captured stack read/callchain"
+        if not frequency:
+            assert value[5] == 10000000, "requested period"
+        (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[-1], "stack_bytes": value[7]}, indent=2))
+        print(run, "PASS", flush=True)
+    finally:
+        (run / "done").touch()
+        for process in (workload, loader):
+            if process is not None:
+                try: process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait()
+        for stream in streams: stream.close()
+        segment = pathlib.Path("/dev/shm") / env["BPFTIME_GLOBAL_SHM_NAME"]
+        if segment.exists(): segment.unlink()

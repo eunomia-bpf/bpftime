@@ -5,6 +5,9 @@
  */
 #ifndef _PERF_EVENT_HANDLER
 #define _PERF_EVENT_HANDLER
+#include <atomic>
+#include <time.h>
+#include <cerrno>
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/list.hpp>
@@ -120,6 +123,13 @@ using software_perf_event_shard_list =
 				  software_perf_event_shard_allocator>;
 
 struct software_perf_event_data {
+	// Clock configuration is published before the loader links its program.
+	int pid = -1;
+	uint64_t sample_interval = 0;
+	bool frequency = false;
+	bool inherit = false;
+	std::atomic<bool> enabled{ false };
+	std::atomic<uint64_t> enabled_since{ 0 };
 	int cpu;
 	// Field `config` of perf_event_attr
 	int64_t config;
@@ -193,17 +203,34 @@ struct bpf_perf_event_handler {
 	mutable bool enabled = false;
 	int enable() const
 	{
-		enabled = true;
-		// TODO: implement enable logic.
-		// If This is a server, should inject the agent into the target
-		// process.
+		if (auto *sw = std::get_if<software_perf_event_shared_ptr>(&data)) {
+			if (!(*sw)->enabled.load(std::memory_order_acquire)) {
+				int saved_errno = errno;
+				timespec now{};
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				(*sw)->enabled_since.store(uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec,
+							  std::memory_order_relaxed);
+				(*sw)->enabled.store(true, std::memory_order_release);
+				errno = saved_errno;
+			}
+		} else
+			enabled = true;
 
 		return 0;
 	}
 	int disable() const
 	{
-		enabled = false;
+		if (auto *sw = std::get_if<software_perf_event_shared_ptr>(&data))
+			(*sw)->enabled.store(false, std::memory_order_release);
+		else
+			enabled = false;
 		return 0;
+	}
+	bool is_enabled() const
+	{
+		if (auto *sw = std::get_if<software_perf_event_shared_ptr>(&data))
+			return (*sw)->enabled.load(std::memory_order_acquire);
+		return enabled;
 	}
 
 	perf_event_data_variant data;
