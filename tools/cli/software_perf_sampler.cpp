@@ -728,6 +728,9 @@ dispatch(record &item,
 			while (fields >> id)
 				sample.namespace_tid = id;
 	}
+	if (!event->enabled.load(std::memory_order_acquire) ||
+	    item.time < event->enabled_since.load(std::memory_order_relaxed))
+		return;
 	attach::attach_callback_scope event_scope;
 	if (!event_scope.entered())
 		return;

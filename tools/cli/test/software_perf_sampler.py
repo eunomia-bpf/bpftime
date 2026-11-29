@@ -30,7 +30,10 @@ def read_sample(path):
     try:
         data = path.read_bytes()
         if len(data) == 112:
-            return struct.unpack("14Q", data)
+            value = struct.unpack("14Q", data)
+            with (path.parent / "observations.jsonl").open("a") as out:
+                out.write(json.dumps({"time_ns": time.monotonic_ns(), "sample": value}) + "\n")
+            return value
     except FileNotFoundError:
         pass
     return (0,) * 14
@@ -54,7 +57,8 @@ for frequency in (1, 0):
         time.sleep(.08)
         frozen = read_sample(run / "sample")[0]
         time.sleep(.12)
-        assert read_sample(run / "sample")[0] == frozen, "disabled clock emitted samples"
+        observed = read_sample(run / "sample")[0]
+        assert observed == frozen, f"disabled clock count changed: {frozen} -> {observed}"
         (run / "disable").unlink()
         (run / "enable").touch()
         wait_for(lambda: (run / "enabled").exists(), "enable acknowledgement")

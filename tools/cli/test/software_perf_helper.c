@@ -188,13 +188,16 @@ static int loader(const char *dir, int frequency)
 		attr.value = (uintptr_t)&value;
 		if (bpf(BPF_MAP_LOOKUP_ELEM, &attr))
 			return 7;
-		char name[512];
+		char name[512], pending[512];
 		path(name, dir, "sample");
-		FILE *out = fopen(name, "wb");
+		path(pending, dir, "sample.next");
+		FILE *out = fopen(pending, "wb");
 		if (!out)
 			return 8;
 		fwrite(&value, sizeof(value), 1, out);
 		fclose(out);
+		if (rename(pending, name))
+			return 8;
 		usleep(10000);
 	}
 	if (now() >= end)
