@@ -2,6 +2,9 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-11-28: submit changes directly as pull requests; an issue is optional.** This supersedes the issue-first channel in the 2026-11-26 agreement entry below. Describe the problem, design, validation and any open design questions in the pull request. Existing prior-agreement requirements for new mechanisms and locks remain in force; record or link that agreement in the pull request. Approvals already recorded in an issue or pull-request comment remain valid.
+  > 1 小时上限截断? 以后不需要开 issue, 记住, bpftime 里面误导的规则要改改. 直接开 PR 就好,
+
 - **2026-11-27: one shared-memory slot per CPU, leased lazily across the outermost `bpftime_prog_exec`, borrowing the next free slot when a preempted holder has it** (#1028; supersedes the 2026-11-27 `#1001` lock-free `PERCPU_ARRAY` entry below and registers `bpftime_vcpu_locks` in L1 of `robust_shm_mutex.hpp`).
   - **Problem.** Userspace cannot disable kernel preemption like `preempt_disable()`. An unguarded per-CPU slot lets a timer-preempted thread and the incoming thread on the same core clobber multi-tail-call `PERCPU_ARRAY` scratch state, such as 16 KB stack-unwinder records.
   - **Slots.** Instead of unconditional entry locks (`#730`/`#937`) or a global lock, `bpftime_shm` holds one `robust_shm_recovering_mutex` slot per possible CPU (`bpftime_vcpu_locks`).

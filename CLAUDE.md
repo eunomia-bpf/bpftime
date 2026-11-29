@@ -401,9 +401,11 @@ may cross the syscall-server / attach boundary.
   new lock or other synchronization primitive, a new shared-memory layout or
   attach path, a new thread, constructor, environment variable or protocol, or
   a change of more than about 100 production lines, describe the problem and
-  the approach and get a maintainer's agreement: in an issue, or in a
-  maintainer's comment on the pull request. The pull request links that issue
-  or comment.
+  the approach and get a maintainer's agreement. Submit changes directly as
+  pull requests; an issue is not a prerequisite. Describe the design and any
+  open questions in the pull request, and link or record the agreement there.
+  A maintainer's pull-request comment is sufficient; approvals already
+  recorded in an issue or pull-request comment remain valid.
 - **Alternative designs in reviews are options.** A review that suggests a
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
@@ -419,4 +421,4 @@ Before opening or updating a pull request, self-review against this checklist:
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
 6. Does it reverse an entry in `DECISIONS.md`, or add a new
-   mechanism without a linked issue or comment where a maintainer agreed?
+   mechanism without recorded maintainer agreement?
