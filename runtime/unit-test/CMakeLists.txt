@@ -201,7 +201,7 @@ if(UNIX AND NOT APPLE)
             PRIVATE -nostartfiles)
         add_executable(bpftime-rootless-normal-start-helper
             assets/rootless_start_helper.c)
-        target_link_libraries(bpftime-rootless-normal-start-helper PRIVATE ${CMAKE_DL_LIBS})
+        target_link_libraries(bpftime-rootless-normal-start-helper PRIVATE ${CMAKE_DL_LIBS} pthread)
         set_property(TARGET bpftime-rootless-custom-start-helper
                                   bpftime-rootless-normal-start-helper
                      PROPERTY C_STANDARD 99)
