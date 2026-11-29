@@ -420,6 +420,9 @@ syscall_context::syscall_context()
 
 syscall_context::~syscall_context()
 {
+#if defined(__linux__)
+	release_socket_storage_watches(true);
+#endif
 	std::vector<int> outer_fds;
 	{
 		std::lock_guard lock(map_in_map_refs_mutex);
@@ -583,11 +586,18 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+#if defined(__linux__)
+	std::unique_lock storage_lock(socket_storage_mutex, std::defer_lock);
+	if (closing_prog || is_socket_storage_fd(fd)) storage_lock.lock();
+#endif
 	release_map_in_map_refs(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
 	if (closing_prog)
 		release_unreferenced_deferred_maps();
+#if defined(__linux__)
+	if (storage_lock.owns_lock()) release_socket_storage_watches();
+#endif
 	return result;
 }
 
@@ -893,6 +903,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			}
 			return create_kernel_bpf_map(fd, bpftime_map_type);
 		}
+#if defined(__linux__)
+		if (attr->map_type == BPF_MAP_TYPE_SK_STORAGE &&
+		    !validate_socket_storage(attr)) return -1;
+#endif
 		if (attr->map_type == BPF_MAP_TYPE_UNSPEC) {
 			errno = EINVAL;
 			return -1;
@@ -956,6 +970,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 	}
 	case BPF_MAP_LOOKUP_ELEM: {
+#if defined(__linux__)
+		if (!run_with_kernel && is_socket_storage_fd(attr->map_fd))
+			return socket_storage_operation(cmd, attr);
+#endif
 		SPDLOG_DEBUG("Looking up map {}, key={:x}", attr->map_fd,
 			     (uintptr_t)attr->key);
 		if (run_with_kernel) {
@@ -989,6 +1007,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return 0;
 	}
 	case BPF_MAP_UPDATE_ELEM: {
+#if defined(__linux__)
+		if (!run_with_kernel && is_socket_storage_fd(attr->map_fd))
+			return socket_storage_operation(cmd, attr);
+#endif
 		SPDLOG_DEBUG("Updating map {}, key={:x}, value={:x}, flags={}",
 			     attr->map_fd, (uintptr_t)attr->key,
 			     (uintptr_t)attr->value, attr->flags);
@@ -1003,6 +1025,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					 (uint64_t)attr->flags);
 	}
 	case BPF_MAP_DELETE_ELEM: {
+#if defined(__linux__)
+		if (!run_with_kernel && is_socket_storage_fd(attr->map_fd))
+			return socket_storage_operation(cmd, attr);
+#endif
 		SPDLOG_DEBUG("Deleting map {}, key={:x}", attr->map_fd,
 			     (uintptr_t)attr->key);
 		if (run_with_kernel) {
@@ -1014,6 +1040,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
 	}
 	case BPF_MAP_LOOKUP_AND_DELETE_ELEM: {
+#if defined(__linux__)
+		if (!run_with_kernel && is_socket_storage_fd(attr->map_fd))
+			return socket_storage_operation(cmd, attr);
+#endif
 		SPDLOG_DEBUG("Lookup and delete map {}, key={:x}, value={:x}",
 			     attr->map_fd, (uintptr_t)attr->key,
 			     (uintptr_t)attr->value);
@@ -1098,6 +1128,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return 0;
 	}
 	case BPF_MAP_GET_NEXT_KEY: {
+#if defined(__linux__)
+		if (!run_with_kernel && is_socket_storage_fd(attr->map_fd))
+			return socket_storage_operation(cmd, attr);
+#endif
 		SPDLOG_DEBUG("Getting next key for map {}, key={:x}",
 			     attr->map_fd, (uintptr_t)attr->key);
 		if (run_with_kernel) {

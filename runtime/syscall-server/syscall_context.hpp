@@ -65,6 +65,18 @@ class syscall_context {
 	mmap_fn orig_mmap_fn = nullptr;
 	fopen_fn orig_fopen_fn = nullptr;
 
+#if defined(__linux__)
+	struct socket_storage_watch {
+		int epoll_fd;
+		std::unordered_set<uint64_t> cookies;
+	};
+	std::mutex socket_storage_mutex;
+	std::unordered_map<const void *, socket_storage_watch> socket_storage_watches;
+	bool is_socket_storage_fd(int fd) const;
+	bool validate_socket_storage(const union bpf_attr *attr);
+	long socket_storage_operation(int command, const union bpf_attr *attr);
+	void release_socket_storage_watches(bool all = false);
+#endif
 	std::unordered_set<uintptr_t> mocked_mmap_values;
 	std::mutex map_in_map_refs_mutex;
 	std::unordered_map<int, std::unordered_map<std::string, int>>

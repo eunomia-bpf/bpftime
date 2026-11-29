@@ -35,6 +35,8 @@ using boost_shm_string =
 // bpf map handler
 // all map data will be put on shared memory, so it can be accessed by
 // different processes
+class fix_size_hash_map_impl;
+
 class bpf_map_handler {
     public:
 	bpf_map_attr attr;
@@ -198,6 +200,7 @@ class bpf_map_handler {
 	uint32_t get_userspace_value_size() const;
 	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
+	fix_size_hash_map_impl *socket_storage_impl() const;
 	std::optional<perf_event_array_kernel_user_impl *>
 	try_get_shared_perf_event_array_map_impl() const;
 

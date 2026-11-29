@@ -89,6 +89,7 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	       Fallback &&on_default)
 {
 	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_SK_STORAGE:
 	case bpf_map_type::BPF_MAP_TYPE_HASH:
 		return fn(static_cast<hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY: [[likely]]
@@ -209,9 +210,20 @@ bpf_map_handler::try_get_nv_gpu_ringbuf_map_impl() const
 	return static_cast<nv_gpu_ringbuf_map_impl *>(map_impl_ptr.get());
 }
 #endif
+fix_size_hash_map_impl *bpf_map_handler::socket_storage_impl() const
+{
+	return type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE ?
+		static_cast<hash_map_impl *>(map_impl_ptr.get()) : nullptr;
+}
+
 const void *bpf_map_handler::map_lookup_elem(const void *key,
 					     bool from_syscall) const
 {
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) {
+		errno = EINVAL;
+		return nullptr;
+	}
+
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -276,6 +288,11 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 long bpf_map_handler::map_update_elem(const void *key, const void *value,
 				      uint64_t flags, bool from_syscall) const
 {
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) {
+		errno = EINVAL;
+		return -EINVAL;
+	}
+
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -332,6 +349,8 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 					  bool from_syscall) const
 {
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) return -524; // Linux ENOTSUPP
+
 	shm_write_window_guard shm_window;
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
 	// This operation historically guarded the kernel-user and prog-array
@@ -386,6 +405,8 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 
 long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 {
+	if (type == bpf_map_type::BPF_MAP_TYPE_SK_STORAGE) return -EINVAL;
+
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -462,6 +483,15 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	};
 
 	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_SK_STORAGE: {
+		// Socket storage has a zero public max_entries; this fixed pool is
+		// the resource budget, with ENOMEM on exhaustion.
+		map_impl_ptr = shm_construct<hash_map_impl>(
+			memory, boost::interprocess::anonymous_instance, memory,
+			1024, sizeof(uint64_t), value_size);
+		init_refcnt();
+		return 0;
+	}
 	case bpf_map_type::BPF_MAP_TYPE_HASH: {
 		map_impl_ptr = shm_construct<hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
