@@ -20,6 +20,7 @@
 #include <pthread.h>
 #elif __linux__
 #include <pthread.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -1263,6 +1264,19 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+using numa_getcpu_fn = long (*)(unsigned *, unsigned *, void *);
+static numa_getcpu_fn numa_getcpu;
+
+static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
+				       uint64_t, uint64_t)
+{
+	unsigned node = 0;
+	numa_getcpu(nullptr, &node, nullptr);
+	return node;
+}
+#endif
+
 uint64_t bpftime_get_smp_processor_id()
 {
 	int cpu = my_sched_getcpu();
@@ -1776,7 +1790,8 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
-	static const bpftime_helper_group kernel_helper_group = {
+	static const bpftime_helper_group kernel_helper_group = [] {
+	bpftime_helper_group group = {
 		{ { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read,
@@ -1968,6 +1983,23 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 					 .fn = (void *)bpftime_get_func_ip } } }
 
 	};
+
+#if defined(__linux__) && defined(__x86_64__)
+	// Resolve at program setup; the helper calls only the kernel's vDSO.
+	// Its mapping lives for the process, including after dlclose().
+	const int saved_errno = errno;
+	if (void *vdso = dlopen("linux-vdso.so.1", RTLD_LAZY | RTLD_NOLOAD)) {
+		numa_getcpu = reinterpret_cast<numa_getcpu_fn>(
+			dlsym(vdso, "__vdso_getcpu"));
+		dlclose(vdso);
+		if (numa_getcpu)
+			group.register_helper({BPF_FUNC_get_numa_node_id,
+				"bpf_get_numa_node_id", (void *)bpftime_get_numa_node_id});
+	}
+	errno = saved_errno;
+#endif
+	return group;
+	}();
 
 	return kernel_helper_group;
 }
