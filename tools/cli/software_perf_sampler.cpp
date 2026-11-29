@@ -286,6 +286,8 @@ static uint64_t sample_namespace(uint64_t dev, uint64_t inode, uint64_t out,
 static uint64_t sample_read(uint64_t destination, uint64_t size,
 			    uint64_t source, uint64_t, uint64_t)
 {
+	if (size == 0)
+		return 0;
 	auto &s = *active_sample;
 	if (source >= s.stack_base && source - s.stack_base <= s.stack_size &&
 	    size <= s.stack_size - (source - s.stack_base)) {
