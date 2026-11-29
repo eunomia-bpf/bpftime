@@ -9,6 +9,7 @@
 #include <linux/bpf.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <array>
 #include <cstring>
 #include <string>
@@ -19,10 +20,9 @@ namespace
 struct btf_fixture {
 	syscall_context server;
 	std::vector<int> descriptors;
+	std::string name = "bpftime-btf-test-" + std::to_string(getpid());
 	btf_fixture()
 	{
-		std::string name =
-			"bpftime-btf-test-" + std::to_string(getpid());
 		setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1);
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
@@ -35,6 +35,7 @@ struct btf_fixture {
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_NO_CREATE);
+		shm_unlink(name.c_str());
 	}
 	int load(const void *data, size_t size)
 	{
