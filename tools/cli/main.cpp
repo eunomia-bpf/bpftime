@@ -833,6 +833,7 @@ int main(int argc, const char **argv)
 					    logger_target);
 	spdlog::cfg::load_env_levels();
 	signal(SIGINT, signal_handler);
+	signal(SIGTERM, signal_handler);
 	signal(SIGTSTP, signal_handler);
 	argparse::ArgumentParser program(argv[0]);
 
