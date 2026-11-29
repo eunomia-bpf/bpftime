@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <sched.h>
 #include <unistd.h>
+#include <algorithm>
 #include <vector>
 #include <bpf_map/map_common_def.hpp>
 #include "../common_def.hpp"
@@ -20,13 +21,15 @@ TEST_CASE("Test basic operations of array map")
 {
 	shm_remove remover(SHM_NAME);
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
-	uint32_t ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	const auto cpus = allowed_test_cpus();
+	REQUIRE_FALSE(cpus.empty());
+	uint32_t ncpu = std::max<uint32_t>(online_cpu_count(), static_cast<uint32_t>(cpus.back() + 1));
 
 	SECTION("Test writing from helpers, and read from userspace")
 	{
 		per_cpu_array_map_impl map(mem, 8, 10, ncpu);
-		for (uint32_t j = 0; j < ncpu; j++) {
-			ensure_on_certain_cpu<void>(j, [&]() {
+		for (uint32_t j : cpus) {
+			ensure_on_certain_cpu<void>((int)j, [&]() {
 				for (uint32_t i = 0; i < 10; i++) {
 					uint64_t val =
 						(((uint64_t)i) << 32) | j;
@@ -39,8 +42,17 @@ TEST_CASE("Test basic operations of array map")
 		}
 		for (uint32_t i = 0; i < 10; i++) {
 			uint64_t *p = (uint64_t *)map.elem_lookup_userspace(&i);
-			for (uint32_t j = 0; j < ncpu; j++) {
-				REQUIRE(p[j] == ((((uint64_t)i) << 32) | j));
+			// Verify every value column independently of which CPUs
+			// this container lets us pin to: pinnable CPUs hold the
+			// helper-written value, every other column stays zero.
+			for (uint32_t j = 0; j < ncpu; ++j) {
+				uint64_t expected =
+					(std::find(cpus.begin(), cpus.end(),
+						   static_cast<int>(j)) !=
+					 cpus.end())
+					? ((((uint64_t)i) << 32) | j)
+					: 0;
+				REQUIRE(p[j] == expected);
 			}
 		}
 	}
@@ -49,14 +61,14 @@ TEST_CASE("Test basic operations of array map")
 	{
 		per_cpu_array_map_impl map(mem, 8, 1, ncpu);
 		std::vector<uint64_t> buf(ncpu);
-		for (uint32_t j = 0; j < ncpu; j++) {
+		for (uint32_t j : cpus) {
 			buf[j] = j;
 		}
 		uint32_t zero = 0;
 		REQUIRE(map.elem_update_userspace(&zero, buf.data(), 0) == 0);
 		// Update from helpers
-		for (uint32_t i = 0; i < ncpu; i++) {
-			ensure_on_certain_cpu<void>(i, [&]() {
+		for (uint32_t i : cpus) {
+			ensure_on_certain_cpu<void>((int)i, [&]() {
 				auto valuep =
 					(uint64_t *)map.elem_lookup(&zero);
 				REQUIRE(valuep != nullptr);
@@ -65,9 +77,10 @@ TEST_CASE("Test basic operations of array map")
 				REQUIRE(map.elem_update(&zero, &value, 0) == 0);
 			});
 		}
-		// Read from helpers
-		for (uint32_t i = ncpu - 1; ~i; i--) {
-			ensure_on_certain_cpu<void>(i, [&]() {
+		// Read from helpers, in reverse affinity order.
+		for (auto it = cpus.rbegin(); it != cpus.rend(); ++it) {
+			uint32_t i = (uint32_t)*it;
+			ensure_on_certain_cpu<void>((int)i, [&]() {
 				auto valuep =
 					(uint64_t *)map.elem_lookup(&zero);
 				REQUIRE(valuep != nullptr);
