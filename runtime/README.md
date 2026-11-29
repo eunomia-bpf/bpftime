@@ -65,7 +65,10 @@ set. Closing the final map
 alias releases its watch descriptor. A process-local mutex serializes this cold
 control state; writes use the hash map's existing robust stripes.
 
-The current FD subset accepts `BPF_F_NO_PREALLOC` and plain values up to 32 KiB.
+The current FD subset accepts `BPF_F_NO_PREALLOC` and flat numeric values up to 32 KiB.
+Scalar/array values and structs/unions of numeric fields have byte-copy
+semantics. Nested records, pointers and type tags receive explicit unsupported
+admission, keeping kernel-special lock/timer/kptr fields outside this subset.
 `BPF_F_CLONE`, larger supported-size values, and socket helper/producer contexts
 remain separate capabilities with explicit admission failures. Key iteration
 and lookup-and-delete return Linux's `ENOTSUPP` (524). Creation through `bpf()`

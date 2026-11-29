@@ -125,6 +125,53 @@ uint64_t type_size(const std::vector<const btf_type *> &types, uint32_t id,
 		return 0;
 	}
 }
+bool numeric_value(const std::vector<const btf_type *> &types, uint32_t id,
+		   unsigned depth = 0)
+{
+	if (!id || id >= types.size() || depth > 32)
+		return false;
+	auto *type = types[id];
+	switch (BTF_INFO_KIND(type->info)) {
+	case BTF_KIND_INT:
+	case BTF_KIND_FLOAT:
+	case BTF_KIND_ENUM:
+	case BTF_KIND_ENUM64:
+		return true;
+	case BTF_KIND_TYPEDEF:
+	case BTF_KIND_CONST:
+	case BTF_KIND_VOLATILE:
+	case BTF_KIND_RESTRICT:
+		return numeric_value(types, type->type, depth + 1);
+	case BTF_KIND_ARRAY:
+		return numeric_value(
+			types,
+			reinterpret_cast<const btf_array *>(type + 1)->type,
+			depth + 1);
+	default:
+		return false;
+	}
+}
+bool flat_numeric_value(const std::vector<const btf_type *> &types, uint32_t id)
+{
+	for (unsigned depth = 0; id && id < types.size() && depth < 32;
+	     ++depth) {
+		auto *type = types[id];
+		auto kind = BTF_INFO_KIND(type->info);
+		if (kind == BTF_KIND_TYPEDEF || kind == BTF_KIND_CONST ||
+		    kind == BTF_KIND_VOLATILE || kind == BTF_KIND_RESTRICT) {
+			id = type->type;
+			continue;
+		}
+		if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION)
+			return numeric_value(types, id);
+		auto *members = reinterpret_cast<const btf_member *>(type + 1);
+		for (uint32_t i = 0; i < BTF_INFO_VLEN(type->info); ++i)
+			if (!numeric_value(types, members[i].type))
+				return false;
+		return true;
+	}
+	return false;
+}
 } // namespace
 
 bool syscall_context::is_socket_storage_fd(int fd) const
@@ -207,6 +254,10 @@ bool syscall_context::validate_socket_storage(const union bpf_attr *a)
 	    type_size(types, key) != 4 ||
 	    type_size(types, a->btf_value_type_id) != a->value_size) {
 		errno = EINVAL;
+		return false;
+	}
+	if (!flat_numeric_value(types, a->btf_value_type_id)) {
+		errno = EOPNOTSUPP;
 		return false;
 	}
 	uint32_t encoding;
