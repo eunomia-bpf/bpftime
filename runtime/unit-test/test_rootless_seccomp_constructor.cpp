@@ -198,16 +198,17 @@ TEST_CASE("Constructor and __libc_start_main arm the filter exactly once",
 	REQUIRE(count_occurrences(armed.output,
 				  "Using rootless seccomp notification") == 1);
 }
+
 TEST_CASE("Injector entry keeps the syscall server resident",
-          "[rootless][seccomp][constructor]")
+	  "[rootless][seccomp][constructor]")
 {
-        auto result = run_start_helper(BPFTIME_ROOTLESS_NORMAL_START_HELPER,
-                                       false, true, true);
-        INFO(result.output);
-        REQUIRE(WIFEXITED(result.status));
-        REQUIRE(WEXITSTATUS(result.status) == 0);
-        REQUIRE(parse_seccomp_mode(result.output) == 2);
-        REQUIRE(count_occurrences(result.output,
-                                  "Using rootless seccomp notification") == 1);
+	auto result = run_start_helper(BPFTIME_ROOTLESS_NORMAL_START_HELPER,
+				       false, true, true);
+	INFO(result.output);
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 0);
+	REQUIRE(parse_seccomp_mode(result.output) == 2);
+	REQUIRE(count_occurrences(result.output,
+				  "Using rootless seccomp notification") == 1);
 }
 #endif
