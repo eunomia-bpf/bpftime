@@ -77,7 +77,7 @@ for frequency in (1, 0):
         identities = [tuple(map(int, line.replace("pid=", "").replace("tid=", "").split())) for line in (run / "workload.log").read_text().splitlines() if line.startswith("pid=")]
         assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
         assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
-        assert value[6] == 0 and value[7] >= 8 and value[9], "captured stack read/callchain"
+        assert value[6] == 0 and value[7] >= 8 and any(0 < pc < (1 << 63) for pc in value[9:13]), "captured stack read/callchain"
         if not frequency:
             assert value[5] == 10000000, "requested period"
         (run / "decoded.json").write_text(json.dumps({"samples": value[0], "pid": value[1] >> 32, "tid": value[1] & 0xffffffff, "period": value[5], "cpu_mask": value[-1], "stack_bytes": value[7]}, indent=2))

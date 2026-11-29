@@ -715,7 +715,7 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 }
 #endif
 
-uint64_t bpftime_get_current_task_with_tpbase(
+static inline __attribute__((always_inline)) uint64_t current_task_with_tpbase(
 	[[maybe_unused]] uint64_t thread_pointer_value)
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -768,10 +768,15 @@ uint64_t bpftime_get_current_task_with_tpbase(
 #endif
 }
 
+uint64_t bpftime_get_current_task_with_tpbase(uint64_t thread_pointer_value)
+{
+	return current_task_with_tpbase(thread_pointer_value);
+}
+
 uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	return bpftime_get_current_task_with_tpbase((uintptr_t)__builtin_thread_pointer());
+	return current_task_with_tpbase((uintptr_t)__builtin_thread_pointer());
 #else
 	return 0;
 #endif
