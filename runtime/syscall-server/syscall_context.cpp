@@ -19,6 +19,8 @@
 #include <ebpf-vm.h>
 #include "syscall_context.hpp"
 #include "handler/map_handler.hpp"
+#include "bpftime_shm_internal.hpp"
+#include <sys/uio.h>
 #include <cstring>
 #include <fcntl.h>
 #if __linux__
@@ -84,6 +86,33 @@ namespace fmt_lib = spdlog::fmt_lib;
 
 namespace {
 thread_local unsigned int mock_disable_depth = 0;
+
+int raw_tracepoint_target(int fd)
+{
+	auto *manager = shm_holder.global_shared_memory.get_manager();
+	if (manager && manager->is_allocated(fd)) {
+		if (auto *link = std::get_if<bpf_link_handler>(
+			    &manager->get_handler(fd));
+		    link && link->args.attach_type == BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+			return link->attach_target_id;
+	}
+	return -1;
+}
+
+bool raw_tracepoint_references_prog(int fd)
+{
+	auto *manager = shm_holder.global_shared_memory.get_manager();
+	if (manager && bpftime_is_prog_fd(fd)) {
+		for (size_t i = 0; i < manager->size(); ++i) {
+			if (auto *link = std::get_if<bpf_link_handler>(
+				    &manager->get_handler(i));
+			    link && link->prog_id == fd &&
+			    link->args.attach_type == BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+				return true;
+		}
+	}
+	return false;
+}
 
 std::string resolve_uprobe_map_file(const char *name)
 {
@@ -581,46 +610,55 @@ int syscall_context::handle_close(int fd)
 	SPDLOG_DEBUG("Calling mocked close");
 	try_startup();
 	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		if (deferred_map_closes.count(fd)) {
+		std::lock_guard lock(deferred_object_close_mutex);
+		if (deferred_object_closes.count(fd)) {
 			errno = EBADF;
 			return -1;
 		}
-		if (bpftime_is_map_referenced_by_prog(fd)) {
-			SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
+		if (bpftime_is_map_referenced_by_prog(fd) ||
+		    raw_tracepoint_references_prog(fd)) {
+			SPDLOG_DEBUG("Deferring close of object fd {} with live references",
 				     fd);
-			deferred_map_closes.insert(fd);
+			deferred_object_closes.insert(fd);
 			return 0;
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+	const int raw_target = raw_tracepoint_target(fd);
 	release_map_in_map_refs(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
-	if (closing_prog)
-		release_unreferenced_deferred_maps();
+	if (raw_target >= 0)
+		orig_close_fn(raw_target);
+	if (closing_prog || raw_target >= 0)
+		release_unreferenced_deferred_objects();
 	return result;
 }
 
-void syscall_context::release_unreferenced_deferred_maps()
+void syscall_context::release_unreferenced_deferred_objects()
 {
 	std::vector<int> released;
 	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		for (auto it = deferred_map_closes.begin();
-		     it != deferred_map_closes.end();) {
-			if (bpftime_is_map_referenced_by_prog(*it)) {
+		std::lock_guard lock(deferred_object_close_mutex);
+		for (auto it = deferred_object_closes.begin();
+		     it != deferred_object_closes.end();) {
+			if (bpftime_is_map_referenced_by_prog(*it) ||
+			    raw_tracepoint_references_prog(*it)) {
 				++it;
 				continue;
 			}
 			released.push_back(*it);
-			it = deferred_map_closes.erase(it);
+			it = deferred_object_closes.erase(it);
 		}
 	}
+	bool released_prog = false;
 	for (int fd : released) {
+		released_prog |= bpftime_is_prog_fd(fd);
 		release_map_in_map_refs(fd);
 		release_owned_map_fd(fd);
 	}
+	if (released_prog)
+		release_unreferenced_deferred_objects();
 }
 
 int syscall_context::openat_with_map_files_fallback(
@@ -1254,21 +1292,76 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
-		const char *name = reinterpret_cast<const char *>(
-			(uintptr_t)attr->raw_tracepoint.name);
-		if (name == nullptr || strcmp(name, "sys_enter") != 0)
+		const int prog_fd = attr->raw_tracepoint.prog_fd;
+		{
+			std::lock_guard lock(deferred_object_close_mutex);
+			if (deferred_object_closes.count(prog_fd)) {
+				errno = EBADF;
+				return -1;
+			}
+		}
+		if (!bpftime_is_prog_fd(prog_fd)) {
+			errno = orig_syscall_fn(__NR_fcntl, prog_fd, F_GETFD) >= 0 ?
+				EINVAL : EBADF;
+			return -1;
+		}
+		const auto &prog = std::get<bpf_prog_handler>(
+			shm_holder.global_shared_memory.get_handler(prog_fd));
+		if (prog.type != bpftime::bpf_prog_type::BPF_PROG_TYPE_RAW_TRACEPOINT) {
+			errno = EINVAL;
+			return -1;
+		}
+		char name[128] {};
+		iovec local{ name, sizeof(name) - 1 };
+		iovec remote{ reinterpret_cast<void *>(attr->raw_tracepoint.name),
+			      sizeof(name) - 1 };
+		long copied = orig_syscall_fn(__NR_process_vm_readv, getpid(),
+			(long)&local, 1, (long)&remote, 1, 0);
+		if (copied <= 0 ||
+		    (copied < 127 && !memchr(name, 0, copied))) {
+			errno = EFAULT;
+			return -1;
+		}
+		if (strcmp(name, "sys_enter") && strcmp(name, "sys_exit"))
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
-					       (long)(uintptr_t)attr,
-					       (long)size);
-		// Keep a regular-file backing: fstat() on the emulated handle
-		// must report S_ISREG so callers can tell it apart from a
-		// kernel anonymous-inode bpf fd (see
-		// test_system_analysis_ptregs.cpp).
+				(long)(uintptr_t)attr, (long)size);
+#if !defined(__x86_64__) && !defined(__aarch64__)
+		errno = EOPNOTSUPP;
+		return -1;
+#else
 		int fd = create_unlinked_mock_fd(true);
-		SPDLOG_DEBUG(
-			"Created system-analysis raw tracepoint handle {} with pt_regs offset {}",
-			fd, ptregs_offset);
-		return fd;
+		if (fd >= 0 && fd <= 2) {
+			int moved = orig_syscall_fn(__NR_fcntl, fd, F_DUPFD_CLOEXEC, 3);
+			int saved_errno = errno;
+			orig_close_fn(fd);
+			fd = moved;
+			errno = saved_errno;
+		}
+		if (fd < 0)
+			return -1;
+		int target = bpftime_add_custom_perf_event(
+			(int)bpf_event_type::BPF_TYPE_RAW_TRACEPOINT, name);
+		if (target < 0) {
+			int saved_errno = errno;
+			orig_close_fn(fd);
+			errno = saved_errno;
+			return -1;
+		}
+		bpf_link_create_args args {};
+		args.prog_fd = prog_fd;
+		args.target_fd = target;
+		args.attach_type = BPF_TRACE_RAW_TP;
+		args.tracing.cookie = attr->raw_tracepoint.cookie;
+		int result = bpftime_link_create(fd, &args);
+		if (result < 0) {
+			int saved_errno = errno;
+			bpftime_close(target);
+			orig_close_fn(target);
+			orig_close_fn(fd);
+			errno = saved_errno;
+		}
+		return result;
+#endif
 	}
 	case BPF_MAP_FREEZE: {
 		if (run_with_kernel) {

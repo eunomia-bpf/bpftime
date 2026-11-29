@@ -59,6 +59,7 @@ enum class bpf_event_type {
 	BPF_TYPE_URETPROBE = 7,
 	BPF_TYPE_KPROBE = 8,
 	BPF_TYPE_KRETPROBE = 9,
+	BPF_TYPE_RAW_TRACEPOINT = 10,
 
 	BPF_TYPE_UPROBE_OVERRIDE = 1008,
 	BPF_TYPE_UREPLACE = 1009,
@@ -255,6 +256,7 @@ int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 // source usable from the cross-platform shm/handler code, which also builds on
 // non-Linux targets.
 constexpr __u32 BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
+constexpr __u32 BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE = 23;
 
 /* struct used by BPF_LINK_CREATE command */
 struct bpf_link_create_args {

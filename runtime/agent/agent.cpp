@@ -792,7 +792,8 @@ static void bpftime_agent_main_impl(const gchar *data,
 			auto *syscall_trace_impl_ptr = syscall_trace_impl.get();
 			ctx_holder.ctx.register_attach_impl(
 				{ ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
-				  ATTACH_SYSCALL_KRETPROBE },
+				  ATTACH_SYSCALL_KRETPROBE,
+				  ATTACH_SYSCALL_RAW_TRACEPOINT },
 				std::move(syscall_trace_impl),
 				[](const std::string_view &sv, int &err) {
 					std::unique_ptr<attach_private_data>
