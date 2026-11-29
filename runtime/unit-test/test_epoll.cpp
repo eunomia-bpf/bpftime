@@ -163,6 +163,20 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 	}
 }
 
+// Queue a real signal in the narrow gap after the pending-signal snapshot.
+// Only the unit-test executable wraps sigpending; production has no test hook.
+static thread_local bool epoll_signal_after_probe;
+extern "C" int __real_sigpending(sigset_t *);
+extern "C" int __wrap_sigpending(sigset_t *set)
+{
+	const int result = __real_sigpending(set);
+	if (result == 0 && epoll_signal_after_probe) {
+		epoll_signal_after_probe = false;
+		raise(SIGINT);
+	}
+	return result;
+}
+
 static volatile std::sig_atomic_t epoll_signal_test_seen = 0;
 static void epoll_signal_test_handler(int)
 {
@@ -172,8 +186,10 @@ static void epoll_signal_test_handler(int)
 TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	  "[epoll]")
 {
-	const int schedule = GENERATE(0, 1, 2, 3);
-	const bool delayed = schedule != 0;
+	const int schedule = GENERATE(0, 1, 2);
+	CAPTURE(schedule);
+	const bool delayed = schedule == 1;
+	const bool boundary = schedule == 2;
 	std::thread sender;
 	int send_result = 0;
 	sigset_t original;
@@ -187,6 +203,7 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	bool initialized = false;
 	BOOST_SCOPE_EXIT_ALL(&)
 	{
+		epoll_signal_after_probe = false;
 		if (sender.joinable())
 			sender.join();
 		// Drain while the signal is still blocked so a leftover pending
@@ -243,7 +260,7 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt_fd, epoll_fd,
 							    data) == 0);
 	const uint64_t payload = 42;
-	if (!delayed)
+	if (schedule == 0)
 		REQUIRE(bpftime_perf_event_output(evt_fd, &payload,
 						  sizeof(payload)) == 0);
 
@@ -252,13 +269,16 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	sigset_t block;
 	sigemptyset(&block);
 	sigaddset(&block, SIGINT);
-	REQUIRE(pthread_sigmask(delayed ? SIG_UNBLOCK : SIG_BLOCK, &block, nullptr) == 0);
+	REQUIRE(pthread_sigmask(schedule ? SIG_UNBLOCK : SIG_BLOCK,
+			       &block, nullptr) == 0);
 	struct sigaction sa;
 	std::memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = epoll_signal_test_handler;
 	REQUIRE(sigaction(SIGINT, &sa, nullptr) == 0);
 	epoll_signal_test_seen = 0;
-	if (delayed) {
+	if (boundary) {
+		epoll_signal_after_probe = true;
+	} else if (delayed) {
 		const auto waiter = pthread_self();
 		sender = std::thread([&send_result, waiter] {
 			std::this_thread::sleep_for(std::chrono::milliseconds(30));
