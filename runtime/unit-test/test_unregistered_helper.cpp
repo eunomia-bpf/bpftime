@@ -128,6 +128,17 @@ TEST_CASE("NUMA helper loads and follows the running CPU", "[helper][numa]")
 		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
 				.add_helper_group_to_prog(&prog) == 0);
 		REQUIRE(prog.bpftime_prog_load(jit) == 0);
+		// The LLVM backend compiles lazily on the first exec, and that
+		// first compile in a process does not preserve errno (it ends
+		// at ESPIPE). Warm the compile before the checked loop so the
+		// errno assertion below covers the helper path, not LLVM's
+		// one-time setup.
+		{
+			const int outer_errno = errno;
+			uint64_t warm = 0;
+			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &warm) == 0);
+			errno = outer_errno;
+		}
 		for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
 			if (!CPU_ISSET(cpu, &allowed)) continue;
 			cpu_set_t pinned;
