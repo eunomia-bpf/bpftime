@@ -181,4 +181,13 @@ TEST_CASE("Socket storage keeps inherited control state inert until exec",
 	REQUIRE(f.operation(BPF_MAP_LOOKUP_ELEM, pair[0], output.data()) == 0);
 	REQUIRE(output == value);
 }
+TEST_CASE("Socket storage preserves native closes after shared state teardown",
+	  "[syscall-server][sk-storage]")
+{
+	storage_fixture f;
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);
+	REQUIRE(f.server.handle_close(-1) == -1);
+	REQUIRE(errno == EBADF);
+}
 #endif

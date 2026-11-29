@@ -129,8 +129,10 @@ uint64_t type_size(const std::vector<const btf_type *> &types, uint32_t id,
 
 bool syscall_context::is_socket_storage_fd(int fd) const
 {
-	auto *map = std::get_if<bpf_map_handler>(
-		&shm_holder.global_shared_memory.get_handler(fd));
+	auto *manager = shm_holder.global_shared_memory.get_manager();
+	auto *map = manager ? std::get_if<bpf_map_handler>(
+				      &manager->get_handler(fd)) :
+			      nullptr;
 	return map &&
 	       map->type == bpftime::bpf_map_type::BPF_MAP_TYPE_SK_STORAGE;
 }
