@@ -65,6 +65,19 @@ static void ring_read(const struct perf_event_mmap_page *page,
 	memcpy(out, data + offset, first);
 	memcpy((char *)out + first, data, bytes - first);
 }
+// Go collectors enter the kernel directly, through the seccomp layer.
+static int raw_epoll_create(void)
+{
+	long result;
+	__asm__ volatile("syscall" : "=a"(result) :
+			 "0"((long)SYS_epoll_create1), "D"((long)EPOLL_CLOEXEC) :
+			 "rcx", "r11", "memory");
+	if (result < 0) {
+		errno = (int)-result;
+		return -1;
+	}
+	return (int)result;
+}
 static int loader(const char *dir, int frequency)
 {
 	const int mapping_only = frequency == 2;
@@ -151,7 +164,7 @@ static int loader(const char *dir, int frequency)
 	pe.sample_period = frequency ? 99 : 10000000;
 	int events[2 * CPU_SETSIZE], event_count = 0;
 	struct perf_event_mmap_page *rings[CPU_SETSIZE];
-	int ring_count = 0, epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	int ring_count = 0, epoll_fd = raw_epoll_create();
 	const size_t ring_bytes = (size_t)getpagesize() * 9;
 	uint64_t mappings = 0, mapping_pid = 0;
 	if (epoll_fd < 0)
