@@ -1,0 +1,35 @@
+# Static workload TLS diagnostic
+
+These manual fixtures isolate initial-exec TLS access on a workload's own
+threads after loading another libc. They require Linux x86-64, glibc's static
+development libraries, and the static-loader CLI from PR #1067. No BPF program
+or production callback implementation is loaded.
+
+Build in the existing build directory:
+
+```sh
+cmake --build build --target bpftime-static-tls-dynamic bpftime-static-tls-static bpftime-static-tls-payload
+```
+
+Create a fresh private directory for each run. Hard-link the payload there as
+`libbpftime-syscall-server.so`, change into that directory, and run the CLI's
+`-i <directory> load <absolute-workload-path>` with either workload executable.
+Use an unprivileged user and externally bound the process group with memory,
+CPU and wall-time limits. Keep the output, exit status and `static-tls-report`.
+
+The diagnostic library writes its callback address, constructor TLS value and
+errno address into that report. Its existing server-entry-shaped function only
+sets resident policy; it starts no server, worker or seccomp filter. The workload
+calls the diagnostic callback on its main thread and one new pthread. It checks
+the library's TLS value and preserves its own marker and errno. The addresses
+are diagnostic output; distinct libc errno addresses alone do not fail the test.
+
+Exit 0 means both callbacks observed the constructor's TLS value and preserved
+the workload state. Exit 1 records a TLS/state mismatch; exit 3 means setup was
+incomplete. A signal is a real fixture failure. A successful dynamic control
+does not establish static workload compatibility. This is a minimal module ABI
+reproducer, not full agent, BPF-helper, signal, reentrancy or GC coverage.
+
+The targets are excluded from the default build because the static glibc
+libraries are optional development dependencies. This diagnostic deliberately
+keeps an unsupported callback result visible; it is not a runtime fix.

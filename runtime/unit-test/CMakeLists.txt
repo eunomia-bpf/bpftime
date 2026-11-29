@@ -13,6 +13,22 @@ endif()
 
 find_package(Boost REQUIRED)
 
+# Manual diagnostic: keep optional static-glibc dependencies out of normal CI.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_FRIDA
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_executable(bpftime-static-tls-dynamic EXCLUDE_FROM_ALL
+        assets/static_workload_tls.c)
+    add_executable(bpftime-static-tls-static EXCLUDE_FROM_ALL
+        assets/static_workload_tls.c)
+    add_library(bpftime-static-tls-payload SHARED EXCLUDE_FROM_ALL
+        assets/static_workload_tls_payload.c)
+    set_property(TARGET bpftime-static-tls-dynamic bpftime-static-tls-static
+        bpftime-static-tls-payload PROPERTY C_STANDARD 11)
+    target_link_libraries(bpftime-static-tls-dynamic PRIVATE pthread)
+    target_link_libraries(bpftime-static-tls-static PRIVATE pthread)
+    target_link_options(bpftime-static-tls-static PRIVATE -static)
+endif()
+
 set(TEST_SOURCES
     maps/test_per_cpu_array.cpp
     maps/test_per_cpu_hash.cpp
