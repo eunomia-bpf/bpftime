@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import signal
+import selectors
 import sys
 import time
 
@@ -30,6 +31,7 @@ def main():
         ("malformed-library", malformed, [str(client), "plain"], 37, "STATIC_CLIENT_PASS",
          "using ordinary startup"),
         ("target-signal", server.parent, [str(client), "term"], 143, "STATIC_CLIENT_PASS", None),
+        ("forward-interrupt", server.parent, [str(client), "wait"], 130, "STATIC_CLIENT_PASS", None),
         ("dynamic", server.parent, ["/bin/sh", "-c", "printf DYNAMIC_CLIENT_PASS; exit 37"],
          37, "DYNAMIC_CLIENT_PASS", None),
     ]
@@ -44,11 +46,25 @@ def main():
         result = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
+            initial = b""
+            if name == "forward-interrupt":
+                with selectors.DefaultSelector() as ready:
+                    ready.register(result.stdout, selectors.EVENT_READ)
+                    deadline = time.monotonic() + 10
+                    while marker.encode() not in initial and time.monotonic() < deadline:
+                        if ready.select(max(0, deadline - time.monotonic())):
+                            chunk = os.read(result.stdout.fileno(), 65536)
+                            if not chunk:
+                                break
+                            initial += chunk
+                if marker.encode() in initial:
+                    os.kill(result.pid, signal.SIGINT)
             try:
                 output, _ = result.communicate(timeout=30)
             except subprocess.TimeoutExpired:
                 os.killpg(result.pid, signal.SIGKILL)
                 output, _ = result.communicate()
+            output = initial.decode(errors="replace") + output
             (logs / f"{name}.log").write_text(output + f"\nEXIT={result.returncode}\n")
             ok = result.returncode == expected and marker in output
             ok &= diagnostic is None or diagnostic in output
