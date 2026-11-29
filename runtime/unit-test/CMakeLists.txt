@@ -82,6 +82,7 @@ set(TEST_SOURCES
     test_synthetic_kallsyms.cpp
     test_mocked_file_fd.cpp
     test_system_analysis_ptregs.cpp
+    test_prog_test_run.cpp
     test_handle_fd_reservation.cpp
     test_attach_failures.cpp
     test_memfd_create.cpp
