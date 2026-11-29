@@ -69,7 +69,8 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
 			_exit(126);
-		if (seccomp && setenv("BPFTIME_GO_SECCOMP", "1", 1) != 0)
+		if ((seccomp ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
+			       unsetenv("BPFTIME_GO_SECCOMP")) != 0)
 			_exit(126);
 		execl(BPFTIME_MAP_SYSCALL_TEST_HELPER,
 		      BPFTIME_MAP_SYSCALL_TEST_HELPER, mode, nullptr);
@@ -131,12 +132,15 @@ TEST_CASE("Rootless file logger closes after shared memory teardown",
 	  "[map_syscall][logging]")
 {
 	const std::string shm_name = shm_name_for("logger-teardown");
-	auto result = run_map_helper("null-attr", shm_name.c_str(), "/dev/null", true);
-	remove(("/dev/shm/" + shm_name).c_str());
+	for (bool seccomp : { false, true }) {
+		auto result = run_map_helper("null-attr", shm_name.c_str(),
+					     "/dev/null", seccomp);
+		remove(("/dev/shm/" + shm_name).c_str());
 
-	REQUIRE(result.status == 0);
-	REQUIRE(field(result.fields, "sized_ret") == -1);
-	REQUIRE(field(result.fields, "sized_errno") == EFAULT);
+		REQUIRE(result.status == 0);
+		REQUIRE(field(result.fields, "sized_ret") == -1);
+		REQUIRE(field(result.fields, "sized_errno") == EFAULT);
+	}
 }
 
 TEST_CASE("intercepted lookup preserves the backend errno", "[map_syscall]")
