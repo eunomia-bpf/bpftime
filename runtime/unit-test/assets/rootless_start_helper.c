@@ -109,14 +109,14 @@ _start(void)
 
 static void *create_map(void *unused)
 {
-        union bpf_attr attr = { .map_type = BPF_MAP_TYPE_ARRAY,
-                               .key_size = 4, .value_size = 8,
-                               .max_entries = 1 };
-        int fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
-        if (fd < 0)
-                return (void *)(intptr_t)1;
-        close(fd);
-        return NULL;
+	union bpf_attr attr = { .map_type = BPF_MAP_TYPE_ARRAY,
+			       .key_size = 4, .value_size = 8,
+			       .max_entries = 1 };
+	int fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+	if (fd < 0)
+		return (void *)(intptr_t)1;
+	close(fd);
+	return NULL;
 }
 
 int
@@ -140,14 +140,14 @@ main(int argc, char **argv)
 		if (resident != 1)
 			_exit(8);
 		if (enable) {
-                        if (create_map(NULL))
-                                _exit(9);
-                        pthread_t thread;
-                        void *result = NULL;
-                        if (pthread_create(&thread, NULL, create_map, NULL) ||
-                            pthread_join(thread, &result) || result)
-                                _exit(10);
-                }
+			if (create_map(NULL))
+				_exit(9);
+			pthread_t thread;
+			void *result = NULL;
+			if (pthread_create(&thread, NULL, create_map, NULL) ||
+			    pthread_join(thread, &result) || result)
+				_exit(10);
+		}
 		dlclose(server);
 	}
 
