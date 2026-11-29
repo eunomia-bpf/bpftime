@@ -35,15 +35,23 @@ namespace {
 // constructor and the glibc entry interposer cannot install two listeners.
 std::atomic<bool> g_rootless_seccomp_armed{false};
 
-void rootless_arm_seccomp()
+void rootless_arm_seccomp(bool refresh_config = false)
 {
 	// Keep the env gate ahead of every side effect: a preload without
 	// BPFTIME_GO_SECCOMP must behave exactly as if this library were absent.
-	if (!bpftime::get_agent_bootstrap_config().go_seccomp)
+	if (!refresh_config &&
+	    !bpftime::get_agent_bootstrap_config().go_seccomp)
 		return;
 	bool expected = false;
 	if (!g_rootless_seccomp_armed.compare_exchange_strong(expected, true))
 		return;
+	if (refresh_config) {
+		bpftime::reload_agent_bootstrap_config_from_env();
+		if (!bpftime::get_agent_bootstrap_config().go_seccomp) {
+			g_rootless_seccomp_armed.store(false);
+			return;
+		}
+	}
 
 	// This runs across an exported boundary (loader constructor and the
 	// __libc_start_main interposer), so no exception may escape: fail open
@@ -86,13 +94,14 @@ __attribute__((constructor)) static void rootless_seccomp_constructor()
 	rootless_arm_seccomp();
 }
 
-// The constructor has already initialized the server. Keep its notification
-// workers' code mapped after the injector entry returns (resident policy = 1).
+// Refresh configuration before deferred startup; the caller selects the
+// startup thread. Resident policy 1 keeps notification workers mapped.
 extern "C" __attribute__((visibility("default"))) void
 bpftime_syscall_server_main(const char *, int *stay_resident)
 {
 	if (stay_resident)
 		*stay_resident = 1;
+	rootless_arm_seccomp(true);
 }
 
 extern "C" int __libc_start_main(bpftime_main_func_t main, int argc,

@@ -101,12 +101,30 @@ _start(void)
 
 #include <stdio.h>
 #include <dlfcn.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <pthread.h>
+#include <linux/bpf.h>
 #include <string.h>
+
+static void *create_map(void *unused)
+{
+        union bpf_attr attr = { .map_type = BPF_MAP_TYPE_ARRAY,
+                               .key_size = 4, .value_size = 8,
+                               .max_entries = 1 };
+        int fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+        if (fd < 0)
+                return (void *)(intptr_t)1;
+        close(fd);
+        return NULL;
+}
 
 int
 main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "inject") == 0) {
+		int enable = getenv("BPFTIME_GO_SECCOMP") != NULL;
+		unsetenv("BPFTIME_GO_SECCOMP");
 		void *server = dlopen(argv[2], RTLD_NOW | RTLD_NODELETE);
 		if (!server)
 			_exit(6);
@@ -115,10 +133,21 @@ main(int argc, char **argv)
 				server, "bpftime_syscall_server_main");
 		if (!entry)
 			_exit(7);
+		if (enable)
+			setenv("BPFTIME_GO_SECCOMP", "1", 1);
 		int resident = 0;
 		entry("", &resident);
 		if (resident != 1)
 			_exit(8);
+		if (enable) {
+                        if (create_map(NULL))
+                                _exit(9);
+                        pthread_t thread;
+                        void *result = NULL;
+                        if (pthread_create(&thread, NULL, create_map, NULL) ||
+                            pthread_join(thread, &result) || result)
+                                _exit(10);
+                }
 		dlclose(server);
 	}
 

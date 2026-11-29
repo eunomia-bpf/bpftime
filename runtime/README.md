@@ -384,10 +384,15 @@ this file and `attach/README.md`.
 
 `libbpftime-syscall-server.so` exports
 `bpftime_syscall_server_main(const char *, int *)` for library injectors.
-Its constructor performs the existing environment-gated startup; the entry
-selects resident policy `1` so notification workers retain their executable code.
-Static process launch additionally requires bootstrap TLS/environment setup and
-filter coverage of the loader's own threads. Workload callback TLS remains a
+The entry selects resident policy `1` so notification workers retain their code.
+It also refreshes configuration before the first explicit startup and runs the
+existing environment-gated initializer on its caller thread. A launcher can load
+with BPFTIME_GO_SECCOMP absent from the injected libc environment, restore its
+real environment, then invoke the entry on the original startup thread before
+application code runs. Workers are created before that thread's filter; later
+application threads inherit it. An already-started runtime skips reinitialization.
+The existing preload constructor keeps its startup behavior. Static launch still
+requires bootstrap TLS/environment setup; static workload callback TLS remains a
 separate host-process contract.
 
 ## Platform compatibility notes
