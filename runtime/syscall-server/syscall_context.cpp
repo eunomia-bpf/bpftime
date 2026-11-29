@@ -1611,7 +1611,7 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0)
-			return res;
+			return 0;
 		SPDLOG_WARN(
 			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
 			res);
