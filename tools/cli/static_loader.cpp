@@ -38,6 +38,7 @@ struct elf_image {
 	GElf_Ehdr header {};
 	uint64_t first_page = 0;
 	bool interpreter = false;
+	std::vector<GElf_Phdr> loads;
 
 	explicit elf_image(const std::string &path)
 		: file(fopen(path.c_str(), "re"), fclose),
@@ -62,6 +63,11 @@ struct elf_image {
 				ph.p_filesz <= uint64_t(identity.st_size) - ph.p_offset,
 				"invalid ELF segment extent");
 			interpreter |= ph.p_type == PT_INTERP;
+			if (ph.p_type == PT_LOAD) {
+				require(ph.p_memsz >= ph.p_filesz && ph.p_memsz <= UINT64_MAX - ph.p_vaddr,
+					"invalid ELF memory extent");
+				loads.push_back(ph);
+			}
 			if (ph.p_type == PT_LOAD && ph.p_offset == 0) {
 				first_page = ph.p_vaddr & ~(uint64_t(getpagesize()) - 1);
 				load = true;
@@ -144,10 +150,26 @@ uint64_t resolve(const std::vector<region> &maps, const elf_image &image,
 		uint64_t bias = base.start - image.first_page;
 		require(value <= UINT64_MAX - bias, "ELF address overflow");
 		uint64_t address = bias + value;
-		for (const auto &r : maps)
-			if (r.belongs_to(image) && r.contains(address, size) &&
-			    r.permissions[permission] != '-')
-				return address;
+		for (const auto &ph : image.loads) {
+			if (value < ph.p_vaddr || value - ph.p_vaddr >= ph.p_memsz ||
+			    size > ph.p_memsz - (value - ph.p_vaddr))
+				continue;
+			for (const auto &r : maps) {
+				if (!r.contains(address, size) || r.permissions[permission] == '-')
+					continue;
+				if (r.belongs_to(image))
+					return address;
+				// The loader maps full BSS pages anonymously. They must be
+				// inside this PT_LOAD and follow its file-backed extent.
+				if (!r.inode && value >= ph.p_vaddr + ph.p_filesz) {
+					uint64_t file_end = bias + ph.p_vaddr + ph.p_filesz;
+					uint64_t page = getpagesize();
+					if (file_end <= UINT64_MAX - page + 1 &&
+					    r.start >= (file_end + page - 1) / page * page)
+						return address;
+				}
+			}
+		}
 		throw std::runtime_error("injection address is outside its mapped extent");
 	}
 	return 0; // The bootstrap has not mapped this module yet.
@@ -292,7 +314,10 @@ void launch::inject()
 	stack_word = peek(pid, stack_address);
 
 	FridaInjector *injector = frida_injector_new_inprocess();
-	std::unique_ptr<FridaInjector, decltype(&frida_unref)> owner(injector, frida_unref);
+	std::unique_ptr<FridaInjector, void (*)(FridaInjector *)> owner(injector, [](FridaInjector *p) {
+		frida_injector_close_sync(p, nullptr, nullptr);
+		frida_unref(p);
+	});
 	g_signal_connect(injector, "uninjected", G_CALLBACK(+[](FridaInjector *, guint, gpointer data) {
 		static_cast<launch *>(data)->finished = true;
 	}), this);
@@ -349,7 +374,6 @@ void launch::inject()
 	require(waited == pid && WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP &&
 		__real_ptrace(PTRACE_GETREGS, pid, nullptr, &call) == 0 && call.rip == original.rip + 1 &&
 		!pending_signal, "static loader entry did not return normally");
-	frida_injector_close_sync(injector, nullptr, nullptr);
 }
 
 gboolean launch_on_context(gpointer data) noexcept
@@ -378,12 +402,18 @@ extern "C" long __wrap_ptrace(enum __ptrace_request request, ...) noexcept
 	launch *job = active_launch.load(std::memory_order_acquire);
 	if (job && pid == job->pid && (request == PTRACE_SETREGS ||
 		(request == PTRACE_SETREGSET && (uintptr_t)address == NT_PRSTATUS))) {
+		if (!data || (request == PTRACE_SETREGSET &&
+			static_cast<iovec *>(data)->iov_len < sizeof(user_regs_struct)))
+			return __real_ptrace(request, pid, address, data);
 		auto *state = request == PTRACE_SETREGS ? static_cast<user_regs_struct *>(data) :
 			static_cast<user_regs_struct *>(static_cast<iovec *>(data)->iov_base);
 		user_regs_struct current {};
 		if (state && !state->fs_base && __real_ptrace(PTRACE_GETREGS, pid, nullptr, &current) == 0 && current.fs_base) {
 			try { job->repair_environment(0); }
-			catch (...) { job->bootstrap_error = true; errno = EIO; return -1; }
+			catch (const std::exception &error) {
+				fprintf(stderr, "bpftime: bootstrap: %s\n", error.what());
+				job->bootstrap_error = true; errno = EIO; return -1;
+			} catch (...) { job->bootstrap_error = true; errno = EIO; return -1; }
 			state->fs_base = current.fs_base;
 		}
 	}
@@ -396,11 +426,23 @@ std::optional<int> run_static_loader(
 	std::atomic<int> &child_pid)
 {
 	// Dynamic commands, scripts and errors retain execvpe's existing behavior.
-	gchar *found = g_find_program_in_path(path.c_str());
-	if (!found)
-		return std::nullopt;
-	std::string executable(found);
-	g_free(found);
+	std::string executable = path;
+	if (path.find('/') == std::string::npos) {
+		const char *search = getenv("PATH");
+		std::string paths = search ? search : "/bin:/usr/bin";
+		size_t start = 0;
+		for (;;) {
+			size_t end = paths.find(':', start);
+			executable = paths.substr(start, end - start) + "/" + path;
+			if (end == start || start == paths.size())
+				executable = "./" + path;
+			if (access(executable.c_str(), X_OK) == 0)
+				break;
+			if (end == std::string::npos)
+				return std::nullopt;
+			start = end + 1;
+		}
+	}
 	std::unique_ptr<elf_image> program, server, libc;
 	uint64_t entry, environ_symbol;
 	bool selected = false;
@@ -436,6 +478,7 @@ std::optional<int> run_static_loader(
 		set(value);
 	std::vector<std::string> args { path };
 	args.insert(args.end(), arguments.begin(), arguments.end());
+	frida_init();
 	GMainLoop *loop = g_main_loop_new(nullptr, FALSE);
 	launch job { *program, *server, *libc, entry, environ_symbol, executable, server_path,
 		{}, {}, child_pid, loop };
@@ -443,14 +486,13 @@ std::optional<int> run_static_loader(
 	for (auto &value : env) job.envp.push_back(value.data());
 	job.argv.push_back(nullptr);
 	job.envp.push_back(nullptr);
-	frida_init();
 	// Queue from the caller's running loop so completion cannot precede run().
 	g_idle_add(+[](gpointer data) -> gboolean {
 		g_main_context_invoke(frida_get_main_context(), launch_on_context, data);
 		return G_SOURCE_REMOVE;
 	}, &job);
 	g_main_loop_run(loop);
-	frida_deinit();
 	g_main_loop_unref(loop);
+	frida_deinit();
 	return job.result;
 }

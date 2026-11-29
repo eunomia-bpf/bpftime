@@ -85,6 +85,7 @@ constexpr const char *AGENT_TRANSFORMER_LIBRARY =
 #endif
 
 static std::atomic<int> subprocess_pid { 0 };
+static_assert(std::atomic<int>::is_always_lock_free);
 
 static std::atomic<bool> g_trace_interrupted{ false };
 static std::atomic<pid_t> g_trace_target_pid{ -1 };
