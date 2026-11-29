@@ -211,6 +211,7 @@ TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 
 	for (const auto *name : { "memlock_bound", "memlock_raise",
 				 "memlock_self_pid", "memlock_setrlimit",
+				 "memlock_foreign_pid", "memlock_alias",
 				 "memlock_physical_limit", "memlock_invalid_range",
 				 "memlock_bad_new", "memlock_bad_old",
 				 "nofile_raise_denied" }) {

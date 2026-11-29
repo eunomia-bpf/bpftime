@@ -219,6 +219,15 @@ main(void)
 		r = raw_syscall(__NR_prlimit64, getpid(), RLIMIT_MEMLOCK,
 				(long)&unlimited, 0, 0, 0);
 		report("memlock_self_pid", r == 0, errno);
+		r = raw_syscall(__NR_prlimit64, getppid(), RLIMIT_MEMLOCK,
+				(long)&unlimited, 0, 0, 0);
+		report("memlock_foreign_pid", r == -1 && errno == EPERM, errno);
+		old = unlimited;
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&old, (long)&old, 0, 0);
+		report("memlock_alias", r == 0 &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
 		r = raw_syscall(__NR_setrlimit, RLIMIT_MEMLOCK,
 				(long)&unlimited, 0, 0, 0, 0);
 		report("memlock_setrlimit", r == 0, errno);
