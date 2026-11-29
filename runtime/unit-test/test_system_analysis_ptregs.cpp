@@ -20,6 +20,7 @@
 #include "bpftime_pt_regs.hpp"
 #include <sys/syscall.h>
 #include <fcntl.h>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -295,7 +296,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 2, .src_reg = 10 },
 			{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = 2, .imm = -4 },
 			{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_map_lookup_elem },
-			{ .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = 0, .off = 20, .imm = 0 },
+			{ .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = 0, .off = 19, .imm = 0 },
 			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 1, .src_reg = 6, .off = 8 },
 			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 0, .src_reg = 1 },
 			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 3, .src_reg = 6 },
@@ -308,9 +309,8 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 1, .src_reg = 10, .off = -16 },
 			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 0, .src_reg = 7 },
 			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 0, .src_reg = 1, .off = 8 },
-			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 1, .src_reg = 0, .off = 16 },
-			{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = 1, .imm = 1 },
-			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 0, .src_reg = 1, .off = 16 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = 1, .imm = 1 },
+			{ .code = BPF_STX | BPF_DW | BPF_ATOMIC, .dst_reg = 0, .src_reg = 1, .off = 16, .imm = BPF_ADD },
 			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 7, .src_reg = 0 },
 			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 1, .src_reg = 6 },
 			{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_get_attach_cookie },
@@ -374,6 +374,17 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 	config.jit_enabled = true;
 	REQUIRE(context.init_attach_ctx_from_handlers(config) == 0);
 	REQUIRE(dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) == -EBADF);
+	std::atomic<bool> valid{true};
+	std::vector<std::thread> workers;
+	for (int n = 0; n < 4; ++n)
+		workers.emplace_back([&] {
+			for (int n = 0; n < 100; ++n)
+				if (dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) != -EBADF)
+					valid.store(false);
+		});
+	for (auto &worker : workers)
+		worker.join();
+	REQUIRE(valid.load());
 	uint32_t key = 0;
 	for (int i = 0; i < 2; ++i) {
 		uint64_t observed[4] {};
@@ -382,7 +393,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 		memcpy(observed, value, sizeof(observed));
 		REQUIRE(observed[0] == (i ? uint64_t(-EBADF) : uint64_t(SYS_write)));
 		REQUIRE(observed[1] == (i ? uint64_t(-EBADF) : 999999));
-		REQUIRE(observed[2] == 1);
+		REQUIRE(observed[2] == 401);
 		REQUIRE(observed[3] == uint64_t{0x1234} + i);
 		REQUIRE(server.handle_close(links[i]) == 0);
 	}
@@ -395,7 +406,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 		const void *value = bpftime_map_lookup_elem(maps[i], &key);
 		REQUIRE(value != nullptr);
 		memcpy(observed, value, sizeof(observed));
-		REQUIRE(observed[2] == 1);
+		REQUIRE(observed[2] == 401);
 		bpftime_close(maps[i]);
 		close(maps[i]);
 	}
