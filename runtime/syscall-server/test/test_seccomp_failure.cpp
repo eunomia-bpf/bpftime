@@ -60,7 +60,8 @@ raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
 }
 } // namespace seccomp
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
-// in this harness, and the failure paths under test never take a redirect.
+// in this harness. Failure paths do not redirect; the dedicated tracefs
+// path below exercises write-intent forwarding through the seam.
 std::optional<std::string>
 resolve_redirected_path(const std::filesystem::path &path, bool writable)
 {
