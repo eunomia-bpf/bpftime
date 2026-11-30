@@ -264,7 +264,7 @@ TEST_CASE("rejected outer-map updates release temporary descriptors under seccom
 {
 	const std::string name = shm_name_for("rejected-outer-update");
 	auto result = run_map_helper("rejected-outer-update", name.c_str(),
-				     "/dev/null", true);
+				     "console", true);
 	remove(("/dev/shm/" + name).c_str());
 	REQUIRE(result.status == 0);
 	REQUIRE(field(result.fields, "first_ret") == 0);
