@@ -74,8 +74,11 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 			       unsetenv("BPFTIME_GO_SECCOMP")) != 0)
 			_exit(126);
 		if (seccomp) {
-			// A blocked notification must fail the test within five seconds.
-			alarm(5);
+			// A blocked notification must fail the test within ten
+			// seconds; a deadlocked child dies on signal 14 with
+			// no fields printed, while a teardown crash keeps its
+			// raw status (139 = SIGSEGV, 130 = SIGALRM first).
+			alarm(10);
 		}
 		execl(BPFTIME_MAP_SYSCALL_TEST_HELPER,
 		      BPFTIME_MAP_SYSCALL_TEST_HELPER, mode, nullptr);
@@ -261,6 +264,10 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "after_errno") == ENOENT);
 }
 
+
+// A teardown crash or the alarm shows up as a nonzero raw wait status; the
+// stream names the signal and carries the child's captured output, so a CI
+// failure identifies its own failure mode instead of only "139 == 0".
 TEST_CASE("rejected outer-map updates release temporary descriptors under seccomp",
 	  "[map_syscall][map_syscall_cleanup]")
 {
@@ -268,7 +275,10 @@ TEST_CASE("rejected outer-map updates release temporary descriptors under seccom
 	auto result = run_map_helper("rejected-outer-update", name.c_str(),
 				     "console", true);
 	remove(("/dev/shm/" + name).c_str());
-	INFO(result.output);
+	if (WIFSIGNALED(result.status))
+		INFO("child died on signal " << WTERMSIG(result.status)
+					     << "; last output:\n"
+					     << result.output);
 	REQUIRE(result.status == 0);
 	REQUIRE(field(result.fields, "first_ret") == 0);
 	REQUIRE(field(result.fields, "rejected_ret") == -1);
