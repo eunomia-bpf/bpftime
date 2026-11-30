@@ -62,7 +62,7 @@ raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
 // in this harness, and the failure paths under test never take a redirect.
 std::optional<std::string>
-resolve_redirected_path(const std::filesystem::path &)
+resolve_redirected_path(const std::filesystem::path &, bool writable)
 {
 	return std::nullopt;
 }
