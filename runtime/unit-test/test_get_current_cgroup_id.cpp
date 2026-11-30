@@ -38,7 +38,6 @@ TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]
 	const bool worker = GENERATE(false, true);
 	ebpf_inst insns[] = { { .code = 0x85, .imm = 80 }, { .code = 0x95 } };
 	bpftime::runtime_config config;
-	config.set_vm_name("ubpf");
 	bpftime::bpftime_prog prog(insns, 2, "current_cgroup", config);
 	REQUIRE(bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
 		.add_helper_group_to_prog(&prog) == 0);
