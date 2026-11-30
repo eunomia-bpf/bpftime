@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/stat.h>
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
@@ -457,6 +458,7 @@ static thread_local uint64_t bpftime_cached_host_identity = 0;
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
+static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
 #elif __APPLE__
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -468,6 +470,7 @@ static void bpftime_refresh_cached_identity_in_child()
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
 	bpftime_cached_tid = -1;
+	bpftime_cached_cgroup_id.store(0, std::memory_order_relaxed);
 #elif __APPLE__
 	bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -475,6 +478,69 @@ static void bpftime_refresh_cached_identity_in_child()
 
 static const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, bpftime_refresh_cached_identity_in_child);
+
+#if __linux__
+static uint64_t read_current_cgroup_id()
+{
+	char groups[PATH_MAX + 4];
+	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	size_t used = 0;
+	while (used < sizeof(groups) - 1) {
+		ssize_t count = read(fd, groups + used, sizeof(groups) - 1 - used);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0) {
+			if (count < 0)
+				used = 0;
+			break;
+		}
+		used += count;
+	}
+	close(fd);
+	if (used == 0 || used == sizeof(groups) - 1)
+		return 0;
+	groups[used] = '\0';
+	for (char *line = groups, *next; line && *line; line = next) {
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		if (strncmp(line, "0::/", 4) != 0)
+			continue;
+		char path[PATH_MAX];
+		int length = snprintf(path, sizeof(path), "/sys/fs/cgroup%s", line + 3);
+		struct stat st {};
+		if (length > 0 && (size_t)length < sizeof(path) &&
+		    stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+			return st.st_ino;
+		break;
+	}
+	return 0;
+}
+
+static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
+					    uint64_t, uint64_t)
+{
+	if (bpftime_identity_atfork_status != 0)
+		return 0;
+	auto id = bpftime_cached_cgroup_id.load(std::memory_order_acquire);
+	if (id == 0) {
+		const int saved_errno = errno;
+		id = read_current_cgroup_id();
+		if (id == 0)
+			id = UINT64_MAX;
+		uint64_t empty = 0;
+		// First publication wins if cold calls race; never replace a
+		// published snapshot after a cgroup migration.
+		if (!bpftime_cached_cgroup_id.compare_exchange_strong(
+			    empty, id, std::memory_order_acq_rel))
+			id = empty;
+		errno = saved_errno;
+	}
+	return id == UINT64_MAX ? 0 : id;
+}
+#endif
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t)
@@ -1871,6 +1937,13 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_get_current_pid_tgid",
 			    .fn = (void *)bpftime_get_current_pid_tgid,
 		    } },
+#if __linux__
+		  { BPF_FUNC_get_current_cgroup_id,
+		    bpftime_helper_info{
+			    .index = BPF_FUNC_get_current_cgroup_id,
+			    .name = "bpf_get_current_cgroup_id",
+			    .fn = (void *)bpftime_get_current_cgroup_id } },
+#endif
 		  { BPF_FUNC_get_current_uid_gid,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_current_uid_gid,
