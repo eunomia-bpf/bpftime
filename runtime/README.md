@@ -57,7 +57,8 @@ Pure userspace implementations optimized for performance:
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
-- **Map-in-maps**: array of maps
+- **Map-in-maps**: array of maps. Array-of-maps updates accept `BPF_ANY`;
+  nonzero update flags return `EINVAL` before changing the stored inner map.
 
 Key features:
 - Zero-copy operations via shared memory
