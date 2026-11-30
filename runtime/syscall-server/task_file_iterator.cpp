@@ -139,6 +139,7 @@ struct task_file_program {
     std::string name;
     uint32_t target;
     std::unique_ptr<bpftime_prog> vm;
+    std::once_flag preparation;
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
     std::unique_ptr<kernel_views> views;
 #endif
@@ -147,18 +148,21 @@ struct task_file_program {
           name(handler.name.c_str()), target(target_id) {}
     int prepare() {
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
-        if (vm) return 0;
+        std::call_once(preparation, [&] {
         views = std::make_unique<kernel_views>(target);
         auto program = std::make_unique<bpftime_prog>(instructions.data(), instructions.size(), name.c_str());
-        const auto &config = get_runtime_config();
+        const auto &config = bpftime_get_runtime_config();
         if (config.enable_kernel_helper_group)
             bpftime_helper_group::get_kernel_utils_helper_group().add_helper_group_to_prog(program.get());
         if (config.enable_shm_maps_helper_group)
             bpftime_helper_group::get_shm_maps_helper_group().add_helper_group_to_prog(program.get());
         if (config.enable_ufunc_helper_group)
             bpftime_helper_group::get_ufunc_helper_group().add_helper_group_to_prog(program.get());
-        if (program->bpftime_prog_load(config.jit_enabled) < 0) { errno = EINVAL; return -1; }
-        vm = std::move(program); return 0;
+        if (program->bpftime_prog_load(config.jit_enabled) < 0)
+            throw std::system_error(EINVAL, std::generic_category());
+        vm = std::move(program);
+        });
+        return 0;
 #else
         errno = EOPNOTSUPP; return -1;
 #endif
