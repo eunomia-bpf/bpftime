@@ -14,6 +14,7 @@
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -178,15 +179,22 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 			  .imm = 0 },
 		};
 		char license[] = "MIT";
-		union bpf_attr attr {};
-		attr.prog_type = BPF_PROG_TYPE_KPROBE;
-		attr.insn_cnt = 2;
-		attr.insns = (uint64_t)(uintptr_t)insns;
-		attr.license = (uint64_t)(uintptr_t)license;
-		int prog_fd = (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &attr,
-						      sizeof(attr));
-		require_reserved_handle(prog_fd);
-		REQUIRE(ctx.handle_close(prog_fd) == 0);
+		for (auto kind : { BPF_PROG_TYPE_KPROBE,
+				   BPF_PROG_TYPE_PERF_EVENT,
+				   BPF_PROG_TYPE_TRACEPOINT }) {
+			union bpf_attr attr {};
+			attr.prog_type = kind;
+			attr.insn_cnt = 2;
+			attr.insns = (uint64_t)(uintptr_t)insns;
+			attr.license = (uint64_t)(uintptr_t)license;
+			int prog_fd = (int)ctx.handle_sysbpf(
+				BPF_PROG_LOAD, &attr, sizeof(attr));
+			require_reserved_handle(prog_fd);
+			const auto &program = std::get<bpftime::bpf_prog_handler>(
+				bpftime::shm_holder.global_shared_memory.get_handler(prog_fd));
+			REQUIRE(static_cast<uint32_t>(program.type) == attr.prog_type);
+			REQUIRE(ctx.handle_close(prog_fd) == 0);
+		}
 	}
 
 	SECTION("BPF_LINK_CREATE reservation happens before validation")
