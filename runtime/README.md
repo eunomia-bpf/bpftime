@@ -445,3 +445,9 @@ executable resolves again. Concurrent cold lookups may race, with the first publ
 winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
 unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
 Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+
+### Rejected map-in-map updates
+
+The syscall server releases its process-local reference mutex before cleaning up
+a rejected update's temporary inner descriptor. Native close can then pass through
+the seccomp notification worker, while the caller receives the update's saved errno.
