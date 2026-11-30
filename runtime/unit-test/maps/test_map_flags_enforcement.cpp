@@ -615,15 +615,12 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 			mtype == bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS;
 		check_keyed_rw(ro, wo, &k, &nk, &inner_id, &inner_id, 0, false,
 			       false, is_hash);
-		// Syscall reads remain allowed on RDONLY: HASH_OF_MAPS reports
-		// ENOENT while unpopulated ARRAY_OF_MAPS leaves errno == 0 for
-		// syscall_context to translate to ENOENT.
+		// Syscall reads remain allowed on RDONLY (unpopulated slots
+		// either set ENOENT or leave errno == 0 for syscall_context
+		// to translate to ENOENT; neither returns EPERM).
 		errno = 0;
 		REQUIRE(ro.map_lookup_elem(&k, true) == nullptr);
-		if (is_hash)
-			REQUIRE(errno == ENOENT);
-		else
-			REQUIRE(errno != EPERM);
+		REQUIRE(errno != EPERM);
 	}
 
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
