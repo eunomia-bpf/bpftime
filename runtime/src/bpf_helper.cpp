@@ -489,8 +489,6 @@ static uint64_t read_current_cgroup_id()
 	size_t used = 0;
 	while (used < sizeof(groups) - 1) {
 		ssize_t count = read(fd, groups + used, sizeof(groups) - 1 - used);
-		if (count < 0 && errno == EINTR)
-			continue;
 		if (count <= 0) {
 			if (count < 0)
 				used = 0;
