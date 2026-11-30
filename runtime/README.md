@@ -404,3 +404,17 @@ operands are related but distinct integer types (e.g. `uint64_t` =
 `unsigned long long` vs `size_t` = `unsigned long`), while libstdc++ accepts
 them. Cast both operands to the same type explicitly at the call site instead
 of relying on implicit conversion.
+
+### MEMLOCK setup for userspace BPF loaders
+
+In pure userspace mode, the syscall server acknowledges a valid current-process
+`prlimit64` / native `setrlimit(RLIMIT_MEMLOCK)` request when the kernel denies it
+with `EPERM`. bpftime maps use shared memory rather than kernel locked memory.
+This lets unchanged loaders such as eCapture v2.12.0 continue past their infinite
+MEMLOCK setup request. The server first invokes the kernel to validate the
+request; malformed inputs retain their errors. It obtains any old-limit output
+through a native query. Queries report the real limit, and a denied raise does
+not increase actual `mlock` privileges. Requests the kernel accepts still take
+effect normally. Other resources, foreign PIDs, disabled emulation and
+`BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
+only MEMLOCK resource requests for this compatibility path.
