@@ -72,6 +72,10 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 		if ((seccomp ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
 			       unsetenv("BPFTIME_GO_SECCOMP")) != 0)
 			_exit(126);
+		if (seccomp) {
+			// A blocked notification must fail the test within five seconds.
+			alarm(5);
+		}
 		execl(BPFTIME_MAP_SYSCALL_TEST_HELPER,
 		      BPFTIME_MAP_SYSCALL_TEST_HELPER, mode, nullptr);
 		_exit(127);
@@ -301,5 +305,19 @@ TEST_CASE("intercepted bpf() enforces BPF_F_RDONLY/WRONLY across map types",
 
 	REQUIRE(field(result.fields, "mim_ro_update_ret") == -1);
 	REQUIRE(field(result.fields, "mim_ro_update_errno") == EPERM);
+}
+
+TEST_CASE("rejected outer-map updates release temporary descriptors under seccomp",
+	  "[map_syscall][map_syscall_cleanup]")
+{
+	const std::string name = shm_name_for("rejected-outer-update");
+	auto result = run_map_helper("rejected-outer-update", name.c_str(),
+				     "/dev/null", true);
+	remove(("/dev/shm/" + name).c_str());
+	REQUIRE(result.status == 0);
+	REQUIRE(field(result.fields, "first_ret") == 0);
+	REQUIRE(field(result.fields, "rejected_ret") == -1);
+	REQUIRE(field(result.fields, "rejected_errno") == EEXIST);
+	REQUIRE(field(result.fields, "lookup_ret") == 0);
 }
 #endif
