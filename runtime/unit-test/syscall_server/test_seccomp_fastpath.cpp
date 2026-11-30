@@ -59,7 +59,8 @@ run_helper(const char *mode = nullptr)
 		    dup2(output_pipe[1], STDERR_FILENO) == -1)
 			_exit(125);
 		close(output_pipe[1]);
-		if (setenv("BPFTIME_GO_SECCOMP", mode == nullptr ? "1" : "0", 1) != 0 ||
+		if ((mode == nullptr ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
+		     unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
 			    0 ||
 		    setenv("BPFTIME_SHM_MEMORY_MB", "2", 1) != 0 ||
