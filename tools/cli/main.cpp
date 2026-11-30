@@ -819,6 +819,9 @@ static void signal_handler(int sig)
 {
 	if (subprocess_pid) {
 		kill(subprocess_pid, sig);
+	} else if (sig == SIGTERM) {
+		signal(SIGTERM, SIG_DFL);
+		raise(SIGTERM);
 	}
 }
 
@@ -833,6 +836,7 @@ int main(int argc, const char **argv)
 					    logger_target);
 	spdlog::cfg::load_env_levels();
 	signal(SIGINT, signal_handler);
+	signal(SIGTERM, signal_handler);
 	signal(SIGTSTP, signal_handler);
 	argparse::ArgumentParser program(argv[0]);
 
