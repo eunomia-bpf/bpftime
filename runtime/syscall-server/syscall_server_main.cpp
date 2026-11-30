@@ -472,7 +472,9 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		const auto *file = reinterpret_cast<const char *>(arg2);
 		if (file != nullptr) {
 			if (auto real_path = bpftime::resolve_redirected_path(
-				    std::filesystem::path(file));
+				    std::filesystem::path(file),
+				    sysno == __NR_openat &&
+				    (arg3 & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 			    real_path) {
 				return fallback_syscall(sysno, AT_FDCWD,
 							(long)real_path->c_str(),
