@@ -57,16 +57,27 @@ TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]
 	CHECK(id == st.st_ino);
 	CHECK(id != 0);
 	CHECK(errno == E2BIG);
+	// Warm call: the README promises errno survives a cached hit too.
+	errno = ENOTEMPTY;
+	uint64_t warm = 0;
+	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &warm) == 0);
+	CHECK(warm == id);
+	CHECK(errno == ENOTEMPTY);
 
 	if (worker) {
+		// The cache was published by the main thread's cold call above,
+		// so this thread's denied openat/read/stat proves the warm path
+		// never touches the filesystem.
 		bool ok = false;
 		std::thread thread([&] {
 			ok = deny_cgroup_lookup();
+			errno = ENOTEMPTY;
 			for (int i = 0; ok && i < 100; ++i) {
 				uint64_t value = 0;
 				ok = prog.bpftime_prog_exec(nullptr, 0, &value) == 0 &&
 				     value == id;
 			}
+			ok = ok && errno == ENOTEMPTY;
 		});
 		thread.join();
 		CHECK(ok); // Another thread must use the process-wide cache.

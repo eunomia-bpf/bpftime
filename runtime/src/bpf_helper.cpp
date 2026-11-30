@@ -458,7 +458,11 @@ static thread_local uint64_t bpftime_cached_host_identity = 0;
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
+// Process-wide cgroup id snapshot: `resolved` distinguishes "not yet read"
+// from "read and the answer is 0", so 0 is never overloaded and UINT64_MAX
+// (a legal st_ino) stays a real id rather than a failure marker.
 static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
+static std::atomic<bool> bpftime_cached_cgroup_id_resolved{ false };
 #elif __APPLE__
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -470,7 +474,10 @@ static void bpftime_refresh_cached_identity_in_child()
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
 	bpftime_cached_tid = -1;
-	bpftime_cached_cgroup_id.store(0, std::memory_order_relaxed);
+	// A cgroup migration across fork must be observed, so the child
+	// re-reads instead of inheriting the parent's snapshot.
+	bpftime_cached_cgroup_id_resolved.store(false,
+					       std::memory_order_relaxed);
 #elif __APPLE__
 	bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -480,6 +487,10 @@ static const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, bpftime_refresh_cached_identity_in_child);
 
 #if __linux__
+// cgroup v2 only: reads the unified-hierarchy `0::` line of
+// /proc/self/cgroup. A host whose first matching line is not `0::` (mixed
+// v1, or a container runtime remapping) has no v2 id to report and fails
+// open with 0.
 static uint64_t read_current_cgroup_id()
 {
 	char groups[PATH_MAX + 4];
@@ -487,17 +498,22 @@ static uint64_t read_current_cgroup_id()
 	if (fd < 0)
 		return 0;
 	size_t used = 0;
-	while (used < sizeof(groups) - 1) {
-		ssize_t count = read(fd, groups + used, sizeof(groups) - 1 - used);
-		if (count <= 0) {
-			if (count < 0)
-				used = 0;
+	while (used < sizeof(groups)) {
+		ssize_t count = read(fd, groups + used, sizeof(groups) - used);
+		if (count < 0) {
+			if (errno == EINTR)
+				continue; // keep what was already read
 			break;
 		}
+		if (count == 0)
+			break; // EOF: `used` bytes are the whole file
 		used += count;
 	}
 	close(fd);
-	if (used == 0 || used == sizeof(groups) - 1)
+	// A fill of exactly sizeof(groups) is a legal (if unlikely) whole
+	// file; anything that hit the cap without EOF is truncated and
+	// unusable, so fail open only then.
+	if (used == 0 || used > sizeof(groups))
 		return 0;
 	groups[used] = '\0';
 	for (char *line = groups, *next; line && *line; line = next) {
@@ -525,21 +541,26 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 {
 	if (bpftime_identity_atfork_status != 0)
 		return 0;
-	auto id = bpftime_cached_cgroup_id.load(std::memory_order_acquire);
-	if (id == 0) {
+	if (!bpftime_cached_cgroup_id_resolved.load(
+		    std::memory_order_acquire)) {
 		const int saved_errno = errno;
-		id = read_current_cgroup_id();
-		if (id == 0)
-			id = UINT64_MAX;
-		uint64_t empty = 0;
+		uint64_t id = read_current_cgroup_id();
+		bool expected = false;
 		// First publication wins if cold calls race; never replace a
 		// published snapshot after a cgroup migration.
-		if (!bpftime_cached_cgroup_id.compare_exchange_strong(
-			    empty, id, std::memory_order_acq_rel))
-			id = empty;
+		if (bpftime_cached_cgroup_id_resolved.compare_exchange_strong(
+			    expected, true, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			bpftime_cached_cgroup_id.store(id,
+						       std::memory_order_release);
+		} else {
+			id = bpftime_cached_cgroup_id.load(
+				std::memory_order_acquire);
+		}
 		errno = saved_errno;
+		return id;
 	}
-	return id == UINT64_MAX ? 0 : id;
+	return bpftime_cached_cgroup_id.load(std::memory_order_acquire);
 }
 #endif
 
