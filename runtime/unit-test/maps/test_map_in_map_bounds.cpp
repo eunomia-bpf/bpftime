@@ -122,14 +122,24 @@ TEST_CASE("Hash-of-maps syscall lookup rejects zero inner fd",
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);
 
 	uint32_t key = 7;
-	// Missing key: underlying lookup returns nullptr.
+	// Missing key: underlying lookup returns nullptr and reports ENOENT, so
+	// the syscall layer does not have to guess.
+	errno = 0;
 	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
 
 	// Explicitly stored zero must also be rejected (exercises the *stored==0
-	// branch, distinct from the nullptr branch above).
+	// branch, distinct from the nullptr branch above), with the same errno.
 	int zero_fd = 0;
 	REQUIRE(map.elem_update(&key, &zero_fd, 0) == 0);
+	errno = 0;
 	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
+
+	uint32_t missing_key = 9;
+	errno = 0;
+	REQUIRE(map.elem_lookup_userspace(&missing_key) == nullptr);
+	REQUIRE(errno == ENOENT);
 
 	int inner_fd = 17;
 	REQUIRE(map.elem_update(&key, &inner_fd, 0) == 0);
