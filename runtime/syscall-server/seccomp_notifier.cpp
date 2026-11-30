@@ -128,8 +128,10 @@ dispatch_redirected_path_syscall(const int64_t *args)
 	auto *pathname = reinterpret_cast<const char *>(args[2]);
 	if (pathname == nullptr)
 		return {};
-	auto real_path =
-		resolve_redirected_path(std::filesystem::path(pathname));
+	const bool writable = args[0] == __NR_openat &&
+		(args[3] & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0;
+	auto real_path = resolve_redirected_path(
+		std::filesystem::path(pathname), writable);
 	if (!real_path)
 		return {};
 	int64_t redirected[7];

@@ -655,7 +655,8 @@ int syscall_context::handle_openat(int fd, const char *file, int oflag,
 	// Synthetic files are cached real files on disk: open the materialized
 	// host path directly, so every later read/pread/mmap/stat uses the
 	// ordinary kernel file path with no per-open temp fd allocation.
-	if (auto real_path = resolve_redirected_path(*path); real_path) {
+	if (auto real_path = resolve_redirected_path(
+		    *path, (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0); real_path) {
 		SPDLOG_DEBUG("Redirecting openat {} -> {}", file,
 			     *real_path);
 		return orig_openat_fn(AT_FDCWD, real_path->c_str(), oflag,
@@ -671,7 +672,9 @@ int syscall_context::handle_open(const char *file, int oflag,
 		return open_with_map_files_fallback(file, oflag, mode);
 	SPDLOG_DEBUG("Calling mocked open");
 	try_startup();
-	if (auto real_path = resolve_redirected_path(std::filesystem::path(file));
+	if (auto real_path = resolve_redirected_path(
+		    std::filesystem::path(file),
+		    (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting open {} -> {}", file, *real_path);
 		return orig_open_fn(real_path->c_str(), oflag, mode);
@@ -1646,7 +1649,9 @@ FILE *syscall_context::handle_fopen(const char *pathname, const char *flags)
 	SPDLOG_DEBUG("Calling mocked fopen");
 	try_startup();
 	if (auto real_path =
-		    resolve_redirected_path(std::filesystem::path(pathname));
+		    resolve_redirected_path(
+		    std::filesystem::path(pathname),
+		    flags != nullptr && strpbrk(flags, "wa+") != nullptr);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting fopen {} -> {}", pathname,
 			     *real_path);

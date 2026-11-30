@@ -191,13 +191,40 @@ report_seccomp_mode(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	/* Output goes into a pipe, which makes stdout fully buffered; a
 	 * death by signal would lose every printed check. Line-buffering
 	 * keeps each check visible up to the point of death. */
 	install_crash_handler();
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc == 2 && strcmp(argv[1], "--tracefs-write") == 0) {
+		const char *paths[] = { "/sys/kernel/tracing/kprobe_events",
+			"/sys/kernel/tracing/uprobe_events" };
+		const int flags[] = { O_WRONLY | O_CLOEXEC, O_RDWR | O_CLOEXEC };
+		int ok = 1;
+		for (unsigned i = 0; i < 2; ++i) {
+			int read_fd = (int)syscall(__NR_openat, (long)AT_FDCWD,
+				(long)paths[i], (long)(O_RDONLY | O_CLOEXEC), 0L);
+			if (read_fd < 0) { ok = 0; continue; }
+			close(read_fd);
+			for (unsigned j = 0; j < 2; ++j) {
+				int native = (int)raw_syscall(__NR_openat,
+					AT_FDCWD, (long)paths[i], flags[j], 0, 0, 0);
+				int native_error = errno;
+				int redirected = (int)syscall(__NR_openat,
+					(long)AT_FDCWD, (long)paths[i], (long)flags[j], 0L);
+				int redirected_error = errno;
+				ok &= (native >= 0) == (redirected >= 0);
+				if (native < 0) ok &= native_error == redirected_error;
+				else raw_syscall(__NR_close, native, 0, 0, 0, 0, 0);
+				if (redirected >= 0) close(redirected);
+			}
+		}
+		report("tracefs_syscall_native_write", ok, errno);
+		printf("SUMMARY failures=%d\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
 	report_seccomp_mode();
 
 	/* Anonymous mmap/munmap: allowed directly in-kernel. */

@@ -28,9 +28,10 @@ get_synthetic_file_content(const std::filesystem::path &path);
 // open/stat directly. Explicit BPFTIME_KALLSYMS_PATH/BPFTIME_BTF_PATH
 // overrides are returned as-is; generated files are materialized once into a
 // private per-process temporary directory and cached. Nullopt means the
-// path needs no redirect.
+// path needs no redirect. Writable tracefs event lists always stay native.
 std::optional<std::string>
-resolve_redirected_path(const std::filesystem::path &full_path);
+resolve_redirected_path(const std::filesystem::path &full_path,
+			bool writable = false);
 std::optional<std::filesystem::path>
 resolve_filename_and_fd_to_full_path(int fd, const char *file);
 constexpr uint64_t PERF_UPROBE_REF_CTR_OFFSET_SHIFT = 32;
