@@ -8,6 +8,7 @@
 #include "syscall_server_utils.hpp"
 #include "seccomp_raw_syscall.hpp"
 #include <algorithm>
+#include <climits>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -149,9 +150,14 @@ struct task_file_program {
         if (vm) return 0;
         views = std::make_unique<kernel_views>(target);
         auto program = std::make_unique<bpftime_prog>(instructions.data(), instructions.size(), name.c_str());
-        bpftime_helper_group::get_kernel_utils_helper_group().add_helper_group_to_prog(program.get());
-        bpftime_helper_group::get_shm_maps_helper_group().add_helper_group_to_prog(program.get());
-        if (program->bpftime_prog_load(get_runtime_config().jit_enabled) < 0) { errno = EINVAL; return -1; }
+        const auto &config = get_runtime_config();
+        if (config.enable_kernel_helper_group)
+            bpftime_helper_group::get_kernel_utils_helper_group().add_helper_group_to_prog(program.get());
+        if (config.enable_shm_maps_helper_group)
+            bpftime_helper_group::get_shm_maps_helper_group().add_helper_group_to_prog(program.get());
+        if (config.enable_ufunc_helper_group)
+            bpftime_helper_group::get_ufunc_helper_group().add_helper_group_to_prog(program.get());
+        if (program->bpftime_prog_load(config.jit_enabled) < 0) { errno = EINVAL; return -1; }
         vm = std::move(program); return 0;
 #else
         errno = EOPNOTSUPP; return -1;
@@ -259,7 +265,8 @@ long syscall_context::create_task_file_link(const union bpf_attr *attr)
     }
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
     // Resolve admission before publishing a link; this is a cold collector operation.
-    kernel_views validated(program->target);
+    try { kernel_views validated(program->target); }
+    catch (const std::system_error &error) { errno = error.code().value(); return -1; }
 #else
     errno = EOPNOTSUPP; return -1;
 #endif
@@ -269,9 +276,13 @@ long syscall_context::create_task_file_link(const union bpf_attr *attr)
         auto handle = std::make_shared<task_file_handle>(); handle->program = program; handle->filter = filter;
         bpf_link_create_args args{}; memcpy(&args, &attr->link_create, sizeof(args));
         args.iter_info = 0; args.iter_info_len = 0; // Native user pointers stay process-local.
-        std::lock_guard lock(deferred_map_close_mutex);
-        if (bpftime_link_create(fd, &args) < 0) { int saved = errno; orig_close_fn(fd); errno = saved; return -1; }
-        iterator_handles.emplace(fd, std::move(handle));
+        int result;
+        {
+            std::lock_guard lock(deferred_map_close_mutex);
+            result = bpftime_link_create(fd, &args);
+            if (result >= 0) iterator_handles.emplace(fd, std::move(handle));
+        }
+        if (result < 0) { int saved = errno; orig_close_fn(fd); errno = saved; return -1; }
     } catch (...) { bpftime_close(fd); orig_close_fn(fd); throw; }
     return fd;
 }

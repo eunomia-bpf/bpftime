@@ -1789,10 +1789,8 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 }
 
 #if defined(__linux__)
-namespace bpftime {
 thread_local socket_file_view current_socket_file_view
     __attribute__((tls_model("initial-exec"))) = {};
-}
 static uint64_t bpftime_sock_from_file(uint64_t file, uint64_t, uint64_t,
                                       uint64_t, uint64_t) noexcept
 {

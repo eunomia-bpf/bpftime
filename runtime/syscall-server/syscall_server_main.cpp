@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <system_error>
 #include <fcntl.h>
 #include <atomic>
 #include <spdlog/spdlog.h>

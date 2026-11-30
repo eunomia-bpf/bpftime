@@ -618,7 +618,10 @@ std::optional<long> syscall_context::handle_iterator_read(int fd, void *buffer, 
         return {};
     ++mock_disable_depth;
     struct guard { ~guard() { --mock_disable_depth; } } guard;
-    return read_task_file_handle_locked(it->second, buffer, size);
+    int saved = errno;
+    long result = read_task_file_handle_locked(it->second, buffer, size);
+    if (result >= 0) errno = saved;
+    return result;
 }
 #endif
 
