@@ -1333,16 +1333,16 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			ptr->map_flags = map_attr.flags;
 			strncpy(ptr->name, map_name, sizeof(ptr->name) - 1);
 		} else if (bpftime_is_prog_fd(attr->info.bpf_fd)) {
-			auto ptr =
-				(bpf_prog_info *)((uintptr_t)attr->info.info);
-			ptr->id = attr->info.bpf_fd;
+
 			const auto &prog = std::get<bpf_prog_handler>(
 				shm_holder.global_shared_memory.get_handler(
 					attr->info.bpf_fd));
 			uint32_t btf_id = prog.btf ? prog.btf->id : 0;
 			for (auto [offset, value] : {
 				     std::pair<size_t, uint32_t>{
-					     offsetof(bpf_prog_info, btf_id), btf_id },
+					     offsetof(bpf_prog_info, id),
+					     attr->info.bpf_fd },
+				     { offsetof(bpf_prog_info, btf_id), btf_id },
 				     { offsetof(bpf_prog_info, attach_btf_id),
 				       prog.attach_btf_id } }) {
 				if (attr->info.info_len > offset &&

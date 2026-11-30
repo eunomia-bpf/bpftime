@@ -14,7 +14,7 @@
 #include <cstring>
 #include <string>
 #include <fstream>
-#include <nlohmann/json.hpp>
+#include <json.hpp>
 #include <vector>
 
 namespace
@@ -276,6 +276,14 @@ TEST_CASE("Program BTF target binding survives queries and snapshots",
 					     sizeof(attr)) == 0);
 	REQUIRE(memcmp(partial.data() + offset, &target, 2) == 0);
 	REQUIRE(partial[offset + 2] == 0xa5);
+	attr.info.info = 1;
+	attr.info.info_len = 0;
+	REQUIRE(fixture.server.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &attr,
+					     sizeof(attr)) == 0);
+	attr.info.info_len = sizeof(info);
+	REQUIRE(fixture.server.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &attr,
+					     sizeof(attr)) == -1);
+	REQUIRE(errno == EFAULT);
 }
 
 #endif
