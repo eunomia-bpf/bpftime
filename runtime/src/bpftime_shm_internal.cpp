@@ -828,7 +828,8 @@ int bpftime_shm::open_fake_fd()
 // handle bpf commands to load a bpf program
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type,
-			      uint32_t btf_id, btf_shared_ptr btf)
+			      uint32_t btf_id, btf_shared_ptr btf,
+			      uint32_t expected_attach_type, uint32_t attach_btf_id)
 {
 	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
@@ -838,12 +839,11 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 	SPDLOG_DEBUG(
 		"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
 		fd, prog_name, prog_type, insn_cnt);
-	return manager->set_handler(
-		fd,
-		bpftime::bpf_prog_handler(
-			segment, insn, insn_cnt, prog_name, prog_type,
-			btf ? std::move(btf) : find_btf(btf_id)),
-		segment);
+	bpf_prog_handler program(segment, insn, insn_cnt, prog_name, prog_type,
+				 btf ? std::move(btf) : find_btf(btf_id));
+	program.expected_attach_type = expected_attach_type;
+	program.attach_btf_id = attach_btf_id;
+	return manager->set_handler(fd, std::move(program), segment);
 }
 
 // add a bpf link fd

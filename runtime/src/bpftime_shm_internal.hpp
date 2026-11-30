@@ -344,7 +344,9 @@ public:
 	// handle bpf commands to load a bpf program
 	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			 const char *prog_name, int prog_type,
-			 uint32_t btf_id = 0, btf_shared_ptr btf = {});
+			 uint32_t btf_id = 0, btf_shared_ptr btf = {},
+			 uint32_t expected_attach_type = 0,
+			 uint32_t attach_btf_id = 0);
 
 	// add a bpf link fd
 	int add_bpf_link(int fd, struct bpf_link_create_args *args);

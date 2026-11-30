@@ -141,7 +141,9 @@ static int import_shm_handler_from_json(bpftime_shm &shm, json value, int fd)
 		}
 		if (shm.add_bpf_prog(fd, insns.data(), cnt, name.c_str(), type,
 				     value["attr"].value("btf_id", 0),
-				     metadata) < 0) {
+				     metadata,
+				     value["attr"].value("expected_attach_type", 0),
+				     value["attr"].value("attach_btf_id", 0)) < 0) {
 			SPDLOG_ERROR("Failed to add bpf program at fd {}", fd);
 			return -1;
 		}
@@ -332,6 +334,9 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 				{ "type", prog_handler.type },
 				{ "btf_id",
 				  prog_handler.btf ? prog_handler.btf->id : 0 },
+				{ "expected_attach_type",
+				  prog_handler.expected_attach_type },
+				{ "attach_btf_id", prog_handler.attach_btf_id },
 				{ "insns", buffer_to_hex_string(
 						   (const unsigned char *)insns,
 						   sizeof(ebpf_inst) * cnt) },

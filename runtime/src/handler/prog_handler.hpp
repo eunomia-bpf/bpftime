@@ -63,6 +63,8 @@ class bpf_prog_handler {
 
 	boost_shm_string name;
 	btf_shared_ptr btf;
+	uint32_t expected_attach_type = 0;
+	uint32_t attach_btf_id = 0;
 };
 
 } // namespace bpftime

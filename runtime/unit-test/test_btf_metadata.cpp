@@ -13,6 +13,8 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <vector>
 
 namespace
@@ -219,4 +221,61 @@ TEST_CASE("BTF identity follows aliases and typed map program references",
 	REQUIRE(fixture.by_id(id) == -1);
 	REQUIRE(errno == ENOENT);
 }
+TEST_CASE("Program BTF target binding survives queries and snapshots",
+	  "[syscall-server][btf][btf_target]")
+{
+	btf *native = btf__load_vmlinux_btf();
+	if (!native || libbpf_get_error(native))
+		SKIP("Host BTF is unavailable");
+	int target = btf__find_by_name_kind(
+		native, "bpf_iter_task_file", BTF_KIND_FUNC);
+	btf__free(native);
+	if (target < 0)
+		SKIP("Host BTF has no task-file iterator target");
+	btf_fixture fixture;
+	bpf_insn code[] = { { .code = BPF_ALU64 | BPF_MOV | BPF_K },
+			    { .code = BPF_JMP | BPF_EXIT } };
+	union bpf_attr attr{};
+	attr.prog_type = BPF_PROG_TYPE_TRACING;
+	attr.expected_attach_type = BPF_TRACE_ITER;
+	attr.attach_btf_id = target;
+	attr.insns = reinterpret_cast<uint64_t>(code);
+	attr.insn_cnt = 2;
+	attr.license = reinterpret_cast<uint64_t>("GPL");
+	int fd = fixture.server.handle_sysbpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+	REQUIRE(fd >= 0);
+	fixture.descriptors.push_back(fd);
+	bpf_prog_info info{};
+	attr = {};
+	attr.info.bpf_fd = fd;
+	attr.info.info = reinterpret_cast<uint64_t>(&info);
+	attr.info.info_len = sizeof(info);
+	REQUIRE(fixture.server.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &attr,
+					     sizeof(attr)) == 0);
+	REQUIRE(info.attach_btf_id == static_cast<uint32_t>(target));
+	std::string snapshot = "/tmp/bpftime-btf-target-" +
+			       std::to_string(getpid()) + ".json";
+	REQUIRE(bpftime_export_global_shm_to_json(snapshot.c_str()) == 0);
+	std::ifstream input(snapshot);
+	auto saved = nlohmann::json::parse(input);
+	REQUIRE(saved[std::to_string(fd)]["attr"]["expected_attach_type"] ==
+		BPF_TRACE_ITER);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	REQUIRE(bpftime_import_global_shm_from_json(snapshot.c_str()) == 0);
+	info = {};
+	REQUIRE(fixture.server.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &attr,
+					     sizeof(attr)) == 0);
+	REQUIRE(info.attach_btf_id == static_cast<uint32_t>(target));
+	std::array<uint8_t, sizeof(info)> partial;
+	partial.fill(0xa5);
+	constexpr size_t offset = offsetof(bpf_prog_info, attach_btf_id);
+	attr.info.info = reinterpret_cast<uint64_t>(partial.data());
+	attr.info.info_len = offset + 2;
+	REQUIRE(fixture.server.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &attr,
+					     sizeof(attr)) == 0);
+	REQUIRE(memcmp(partial.data() + offset, &target, 2) == 0);
+	REQUIRE(partial[offset + 2] == 0xa5);
+}
+
 #endif

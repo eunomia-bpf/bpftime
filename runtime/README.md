@@ -65,10 +65,15 @@ actual-size, `EFAULT` and empty user-BTF name contracts. Metadata allocation,
 ID allocation and reference counting occur on collector control paths.
 Map lookup and BPF execution keep their existing code paths.
 
-This layout uses the `bpftime_handler_btf_v1` registry key. Start a fresh
+This layout uses the `bpftime_handler_btf_v2` registry key. Start a fresh
 shared-memory session with matching loader and workload builds when upgrading.
 The ID allocator advances independently of descriptor reuse. Shared owners use
 the existing Boost interprocess shared-pointer primitive and MPK write windows.
+
+Program metadata also retains `expected_attach_type` and `attach_btf_id`.
+JSON snapshots preserve both selectors, and program info queries expose the
+saved target BTF ID through the caller-sized output buffer. Target execution
+and semantic BTF attach validation retain their separate capability scope.
 
 ### BPF Maps Implementation (`src/bpf_map/`)
 

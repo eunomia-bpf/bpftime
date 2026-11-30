@@ -1209,7 +1209,8 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				reserved_fd,
 				(ebpf_inst *)(uintptr_t)attr->insns,
 				(size_t)attr->insn_cnt, attr->prog_name,
-				attr->prog_type, btf_id);
+				attr->prog_type, btf_id, {},
+				attr->expected_attach_type, attr->attach_btf_id);
 			SPDLOG_DEBUG("Loaded program `{}` id={}",
 				     attr->prog_name, id);
 			if (id < 0)
@@ -1339,16 +1340,19 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				shm_holder.global_shared_memory.get_handler(
 					attr->info.bpf_fd));
 			uint32_t btf_id = prog.btf ? prog.btf->id : 0;
-			constexpr size_t offset =
-				offsetof(bpf_prog_info, btf_id);
-			if (attr->info.info_len > offset &&
-			    !copy_btf_memory(
-				    &btf_id, attr->info.info + offset,
-				    std::min<size_t>(sizeof(btf_id),
-						     attr->info.info_len -
-							     offset),
-				    true))
-				return -1;
+			for (auto [offset, value] : {
+				     std::pair<size_t, uint32_t>{
+					     offsetof(bpf_prog_info, btf_id), btf_id },
+				     { offsetof(bpf_prog_info, attach_btf_id),
+				       prog.attach_btf_id } }) {
+				if (attr->info.info_len > offset &&
+				    !copy_btf_memory(
+					    &value, attr->info.info + offset,
+					    std::min<size_t>(sizeof(value),
+							     attr->info.info_len - offset),
+					    true))
+					return -1;
+			}
 			// TODO: handle the rest info
 			return 0;
 		} else if (orig_syscall_fn(__NR_fcntl, attr->info.bpf_fd,
