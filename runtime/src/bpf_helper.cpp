@@ -508,11 +508,14 @@ static uint64_t read_current_cgroup_id()
 			*next++ = '\0';
 		if (strncmp(line, "0::/", 4) != 0)
 			continue;
-		char path[PATH_MAX];
-		int length = snprintf(path, sizeof(path), "/sys/fs/cgroup%s", line + 3);
+		constexpr char root[] = "/sys/fs/cgroup";
+		const size_t length = strlen(line + 3);
+		if (sizeof(root) + length > sizeof(groups))
+			return 0;
+		memmove(groups + sizeof(root) - 1, line + 3, length + 1);
+		memcpy(groups, root, sizeof(root) - 1);
 		struct stat st {};
-		if (length > 0 && (size_t)length < sizeof(path) &&
-		    stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+		if (stat(groups, &st) == 0 && S_ISDIR(st.st_mode))
 			return st.st_ino;
 		break;
 	}
