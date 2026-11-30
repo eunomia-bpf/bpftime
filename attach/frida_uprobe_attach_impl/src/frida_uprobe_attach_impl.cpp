@@ -18,6 +18,7 @@
 #endif
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <typeinfo>
 #include <utility>
 #include <unistd.h>
@@ -294,6 +295,9 @@ int frida_attach_impl::create_attach_with_ebpf_callback(
 		SPDLOG_ERROR(
 			"Frida attach manager expected a private data of type frida_attach_private_data: {}",
 			ex.what());
+		return -EINVAL;
+	} catch (const std::runtime_error &ex) {
+		SPDLOG_ERROR("Frida runtime attach failed: {}", ex.what());
 		return -EINVAL;
 	}
 }

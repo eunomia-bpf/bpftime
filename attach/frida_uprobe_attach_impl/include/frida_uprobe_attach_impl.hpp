@@ -78,7 +78,9 @@ class frida_attach_impl final : public base_attach_impl {
 
 	// Virtual functions
 	int detach_by_id(int id) override;
-	// Create an attach entry with ebpf callback
+	// Create an attach entry with ebpf callback. Frida runtime attach
+	// failures return a negative errno so other runtime links stay active.
+	// Direct native-callback creation APIs retain their exception contract.
 	int create_attach_with_ebpf_callback(
 		ebpf_run_callback &&cb, const attach_private_data &private_data,
 		int attach_type) override;
