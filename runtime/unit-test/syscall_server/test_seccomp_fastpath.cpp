@@ -27,6 +27,7 @@
 #include <map>
 #include <string>
 #include <sys/wait.h>
+#include <grp.h>
 #include <unistd.h>
 
 namespace
@@ -67,6 +68,12 @@ run_helper(const char *mode = nullptr)
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
 			_exit(126);
+		// Drop before exec so the seccomp workers also lack CAP_SYS_RESOURCE.
+		if (geteuid() == 0 &&
+		    (setgroups(0, nullptr) != 0 || setgid(1001) != 0 ||
+		     setuid(1001) != 0))
+			_exit(124);
+		unsetenv("BPFTIME_RUN_WITH_KERNEL");
 		execl(BPFTIME_SECCOMP_FASTPATH_TEST_HELPER,
 		      BPFTIME_SECCOMP_FASTPATH_TEST_HELPER, mode, nullptr);
 		_exit(127);
@@ -202,6 +209,16 @@ TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 	// The filter must actually be installed (SECCOMP_MODE_FILTER == 2).
 	REQUIRE(outcome.checks.count("seccomp_mode") == 1);
 	CHECK(outcome.checks.at("seccomp_mode") == 0);
+
+	for (const auto *name : { "memlock_bound", "memlock_raise",
+				 "memlock_self_pid", "memlock_setrlimit",
+				 "memlock_foreign_pid", "memlock_alias",
+				 "memlock_physical_limit", "memlock_invalid_range",
+				 "memlock_bad_new", "memlock_bad_old",
+				 "nofile_raise_denied" }) {
+		INFO(name);
+		CHECK(outcome.checks.at(name) == 0);
+	}
 
 	// Fast-path: handled by the kernel without a user notification.
 	CHECK(outcome.checks.at("anon_mmap_munmap") == 0);

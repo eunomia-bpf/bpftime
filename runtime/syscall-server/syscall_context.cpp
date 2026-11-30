@@ -27,6 +27,7 @@
 #include <asm/unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
 #endif
@@ -799,6 +800,30 @@ int syscall_context::create_kernel_bpf_prog_in_userspace(int cmd,
 	SPDLOG_DEBUG("Loaded program `{}` id={}", attr->prog_name, id);
 	return id;
 }
+
+#if __linux__
+long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
+				     const void *new_limit,
+				     void *old_limit) noexcept
+{
+	const int saved_errno = errno;
+	long result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				     (long)new_limit, (long)old_limit, 0L, 0L);
+	if (result != -1 || errno != EPERM || resource != RLIMIT_MEMLOCK ||
+	    new_limit == nullptr || !mock_active_for_current_thread() ||
+	    run_with_kernel || (pid != 0 && pid != getpid()))
+		return result;
+
+	// Userspace BPF maps consume SHM, not kernel locked memory. A denied
+	// setup raise can succeed logically without changing the host limit.
+	// Let the kernel validate/copy old_limit, including EFAULT and aliasing.
+	result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				0L, (long)old_limit, 0L, 0L);
+	if (result == 0)
+		errno = saved_errno;
+	return result;
+}
+#endif
 
 long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 {
