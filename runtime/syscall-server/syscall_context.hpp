@@ -91,6 +91,7 @@ class syscall_context {
     long create_task_file_reader(const union bpf_attr *);
     long read_task_file_handle_locked(const std::shared_ptr<task_file_handle> &, void *, size_t);
     std::optional<int> close_task_file_handle_locked(int, std::vector<int> &);
+    void collect_iterator_programs_locked(std::vector<int> &);
     std::optional<long> duplicate_task_file_handle(int, int, int, unsigned long);
 #endif
 	void init_original_functions()

@@ -612,15 +612,30 @@ std::optional<long> syscall_context::handle_iterator_read(int fd, void *buffer, 
 {
     if (!mock_active_for_current_thread() || run_with_kernel)
         return {};
-    std::lock_guard lock(deferred_map_close_mutex);
-    auto it = iterator_handles.find(fd);
-    if (it == iterator_handles.end())
-        return {};
+    std::shared_ptr<task_file_handle> handle;
+    {
+        std::lock_guard lock(deferred_map_close_mutex);
+        auto it = iterator_handles.find(fd);
+        if (it == iterator_handles.end()) return {};
+        handle = it->second;
+    }
+    int saved = errno;
     ++mock_disable_depth;
     struct guard { ~guard() { --mock_disable_depth; } } guard;
-    int saved = errno;
-    long result = read_task_file_handle_locked(it->second, buffer, size);
-    if (result >= 0) errno = saved;
+    long result;
+    try { result = read_task_file_handle_locked(handle, buffer, size); }
+    catch (const std::system_error &error) { errno = error.code().value(); result = -1; }
+    catch (...) { errno = EIO; result = -1; }
+    int error = errno;
+    handle.reset(); // Release a reader retained across a concurrent close.
+    std::vector<int> released;
+    {
+        std::lock_guard lock(deferred_map_close_mutex);
+        collect_iterator_programs_locked(released);
+    }
+    for (int descriptor : released) orig_close_fn(descriptor);
+    if (!released.empty()) release_unreferenced_deferred_maps();
+    errno = result >= 0 ? saved : error;
     return result;
 }
 #endif

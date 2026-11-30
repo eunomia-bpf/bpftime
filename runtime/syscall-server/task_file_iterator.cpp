@@ -165,6 +165,7 @@ struct task_file_program {
     }
 };
 struct task_file_cursor {
+    std::mutex read_mutex; // Collector-only serialization shared by descriptor aliases.
     std::vector<int> tids, descriptors;
     size_t task_index = 0, fd_index = 0;
     int current_tid = 0, current_tgid = 0;
@@ -309,6 +310,7 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
 {
     if (!handle->cursor) { errno = EINVAL; return -1; }
     auto &cursor = *handle->cursor;
+    std::lock_guard read_lock(cursor.read_mutex);
     if (!size || cursor.finished) return 0;
     auto &program = *handle->program;
     if (program.prepare() < 0) return -1;
@@ -355,6 +357,15 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
     errno = EOPNOTSUPP; return -1;
 #endif
 }
+void syscall_context::collect_iterator_programs_locked(std::vector<int> &released)
+{
+    for (auto it = deferred_iterator_programs.begin(); it != deferred_iterator_programs.end();) {
+        if (iterator_programs[*it].expired()) {
+            bpftime_close(*it); released.push_back(*it); iterator_programs.erase(*it);
+            it = deferred_iterator_programs.erase(it);
+        } else ++it;
+    }
+}
 std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::vector<int> &released)
 {
     if (deferred_iterator_programs.count(fd)) { errno = EBADF; return -1; }
@@ -365,10 +376,7 @@ std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::v
         auto *link = manager && manager->is_allocated(fd) ? std::get_if<bpf_link_handler>(&manager->get_handler(fd)) : nullptr;
         if (link && link->args.attach_type == BPF_TRACE_ITER) bpftime_close(fd);
         released.push_back(fd);
-        for (auto deferred = deferred_iterator_programs.begin(); deferred != deferred_iterator_programs.end();) {
-            if (iterator_programs[*deferred].expired()) { bpftime_close(*deferred); released.push_back(*deferred); iterator_programs.erase(*deferred); deferred = deferred_iterator_programs.erase(deferred); }
-            else ++deferred;
-        }
+        collect_iterator_programs_locked(released);
         return 0;
     }
     auto program = iterator_programs.find(fd);
