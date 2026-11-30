@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "catch2/catch_test_macros.hpp"
+#include <catch2/generators/catch_generators.hpp>
 
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
@@ -410,5 +411,47 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
 	REQUIRE(std::string(resolved, total) == tmp_path);
+}
+
+TEST_CASE("unavailable tracefs probe event lists are readable empty snapshots",
+	  "[syscall-server][tracefs-event-lists]")
+{
+	const char *path = GENERATE(
+		"/sys/kernel/tracing/kprobe_events",
+		"/sys/kernel/tracing/uprobe_events",
+		"/sys/kernel/debug/tracing/kprobe_events",
+		"/sys/kernel/debug/tracing/uprobe_events");
+	shm_fixture fixture;
+	syscall_context ctx;
+	int native = open(path, O_RDONLY | O_CLOEXEC);
+	if (native >= 0) {
+		REQUIRE(close(native) == 0);
+		CHECK_FALSE(bpftime::get_synthetic_file_content(path).has_value());
+		return;
+	}
+	int fd = ctx.handle_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+	REQUIRE(fd >= 0);
+	char byte = 0;
+	CHECK(read(fd, &byte, 1) == 0);
+	CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+	REQUIRE(close(fd) == 0);
+	FILE *stream = ctx.handle_fopen(path, "re");
+	REQUIRE(stream != nullptr);
+	CHECK(fgetc(stream) == EOF);
+	REQUIRE(fclose(stream) == 0);
+
+	// Opening for writing must keep the native result, not expose a
+	// writable cached snapshot. No command is written to a real tracefs.
+	native = open(path, O_WRONLY | O_CLOEXEC);
+	const int native_error = errno;
+	fd = ctx.handle_open(path, O_WRONLY | O_CLOEXEC, 0);
+	const int mock_error = errno;
+	CHECK((fd >= 0) == (native >= 0));
+	if (native < 0)
+		CHECK(mock_error == native_error);
+	else
+		CHECK(close(native) == 0);
+	if (fd >= 0)
+		CHECK(close(fd) == 0);
 }
 #endif
