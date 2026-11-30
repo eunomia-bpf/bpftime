@@ -264,7 +264,6 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "after_errno") == ENOENT);
 }
 
-
 // A teardown crash or the alarm shows up as a nonzero raw wait status; the
 // stream names the signal and carries the child's captured output, so a CI
 // failure identifies its own failure mode instead of only "139 == 0".
@@ -275,10 +274,16 @@ TEST_CASE("rejected outer-map updates release temporary descriptors under seccom
 	auto result = run_map_helper("rejected-outer-update", name.c_str(),
 				     "console", true);
 	remove(("/dev/shm/" + name).c_str());
-	if (WIFSIGNALED(result.status))
-		INFO("child died on signal " << WTERMSIG(result.status)
-					     << "; last output:\n"
-					     << result.output);
+	// Catch2 scopes INFO to its enclosing block, so this must stay at
+	// case scope to reach the REQUIREs below; it names the failure mode
+	// (139 = SIGSEGV teardown crash, signal 14 = the alarm) and carries
+	// the child's captured output.
+	INFO("child wait status " << result.status << " (signal "
+				  << (WIFSIGNALED(result.status) ?
+					      WTERMSIG(result.status) :
+					      0)
+				  << ")\nlast output:\n"
+				  << result.output);
 	REQUIRE(result.status == 0);
 	REQUIRE(field(result.fields, "first_ret") == 0);
 	REQUIRE(field(result.fields, "rejected_ret") == -1);
