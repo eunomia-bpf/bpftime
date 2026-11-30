@@ -62,8 +62,10 @@ raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
 // in this harness, and the failure paths under test never take a redirect.
 std::optional<std::string>
-resolve_redirected_path(const std::filesystem::path &)
+resolve_redirected_path(const std::filesystem::path &path, bool writable)
 {
+	if (path == "/sys/kernel/tracing/kprobe_events" && !writable)
+		return std::string("/dev/null");
 	return std::nullopt;
 }
 } // namespace bpftime
@@ -279,4 +281,21 @@ TEST_CASE("Foreign-ABI syscalls fail open instead of killing the process")
 	// No installed rule may kill the process.
 	for (const struct sock_filter &insn : captured_filter)
 		REQUIRE(insn.k != SECCOMP_RET_KILL_PROCESS);
+}
+
+TEST_CASE("Raw openat redirection preserves tracefs write intent",
+	  "[tracefs-write-intent]")
+{
+	const char *path = "/sys/kernel/tracing/kprobe_events";
+	int64_t args[7] = { __NR_openat, AT_FDCWD,
+			    reinterpret_cast<int64_t>(path), O_RDONLY };
+	auto read = bpftime::seccomp::dispatch_redirected_path_syscall(args);
+	REQUIRE(read.has_value());
+	CHECK(*read == -ENOSYS); // The harness raw-syscall seam ran.
+	for (int flags : { O_WRONLY, O_RDWR, O_RDONLY | O_TRUNC,
+			   O_RDONLY | O_CREAT }) {
+		args[3] = flags;
+		CHECK_FALSE(bpftime::seccomp::dispatch_redirected_path_syscall(args)
+			    .has_value());
+	}
 }
