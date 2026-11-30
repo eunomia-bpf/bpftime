@@ -501,3 +501,9 @@ On Linux x86_64/AArch64, the existing task view used by
 the thread-pointer slot keeps its existing configuration and fallback behavior.
 Identity offsets require host BTF. This view supplies identity and TLS metadata;
 full task counters and socket/file producer contexts remain separate capabilities.
+
+### Rejected map-in-map updates
+
+The syscall server releases its process-local reference mutex before cleaning up
+a rejected update's temporary inner descriptor. Native close can then pass through
+the seccomp notification worker, while the caller receives the update's saved errno.
