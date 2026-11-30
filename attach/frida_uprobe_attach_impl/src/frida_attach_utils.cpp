@@ -287,16 +287,19 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 #else
 	const std::string name(module_name);
 #endif
-	gum_module_enumerate_ranges(name.c_str(), GUM_PAGE_READ,
-				    find_mapped_address, &lookup);
-	if (lookup.found)
-		return true;
-
-	const auto slash = name.find_last_of('/');
-	if (slash == std::string::npos || slash + 1 >= name.size())
+	GumModule *module = gum_process_find_module_by_name(name.c_str());
+	if (!module) {
+		const auto slash = name.find_last_of('/');
+		if (slash != std::string::npos && slash + 1 < name.size()) {
+			module = gum_process_find_module_by_name(name.c_str() + slash + 1);
+		}
+	}
+	if (!module)
 		return false;
-	gum_module_enumerate_ranges(name.c_str() + slash + 1, GUM_PAGE_READ,
+
+	gum_module_enumerate_ranges(module, GUM_PAGE_READ,
 				    find_mapped_address, &lookup);
+	g_object_unref(module);
 	return lookup.found;
 }
 
@@ -311,9 +314,20 @@ uintptr_t module_mapped_extent(const std::string_view &module_name)
 #else
 	const std::string name(module_name);
 #endif
+	GumModule *module = gum_process_find_module_by_name(name.c_str());
+	if (!module) {
+		const auto slash = name.find_last_of('/');
+		if (slash != std::string::npos && slash + 1 < name.size()) {
+			module = gum_process_find_module_by_name(name.c_str() + slash + 1);
+		}
+	}
+	if (!module)
+		return 0;
+
 	ExtentAccumulator acc;
-	gum_module_enumerate_ranges(name.c_str(), GUM_PAGE_READ,
+	gum_module_enumerate_ranges(module, GUM_PAGE_READ,
 				    accumulate_range, &acc);
+	g_object_unref(module);
 	if (acc.end <= acc.begin)
 		return 0;
 	return acc.end - acc.begin;

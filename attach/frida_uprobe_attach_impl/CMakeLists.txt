@@ -22,7 +22,8 @@ if(APPLE)
   target_link_libraries(bpftime_frida_uprobe_attach_impl PUBLIC
     "-framework Foundation" "-framework CoreFoundation" bsm resolv)
 else()
-  target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE atomic)
+  target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE
+    "-Wl,--push-state,--as-needed" atomic "-Wl,--pop-state")
 endif()
 
 set(TEST_SOURCES
