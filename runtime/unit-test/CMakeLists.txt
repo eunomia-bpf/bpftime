@@ -128,6 +128,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../syscall-server/syscall_server_utils.cpp
         ../syscall-server/syscall_context.cpp
+        ../syscall-server/task_file_iterator.cpp
         ../syscall-server/rootless_map_files.cpp
         ../syscall-server/seccomp_raw_syscall.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../syscall-server)
@@ -280,3 +281,7 @@ foreach(current ${used_ebpf_programs})
     string(TOUPPER ${current} current_name_upper)
     target_compile_definitions(bpftime_runtime_tests PRIVATE EBPF_PROGRAM_PATH_${current_name_upper}=${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
 endforeach()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(bpftime-task-file-iterator-test-helper ../syscall-server/test/task_file_iterator.c)
+endif()

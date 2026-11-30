@@ -568,21 +568,37 @@ int syscall_context::handle_close(int fd)
 	if (!mock_active_for_current_thread())
 		return orig_close_fn(fd);
 	SPDLOG_DEBUG("Calling mocked close");
-	try_startup();
-	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		if (deferred_map_closes.count(fd)) {
+    try_startup();
+    std::optional<int> iterator_result;
+    std::vector<int> iterator_releases;
+    {
+        std::lock_guard lock(deferred_map_close_mutex);
+#if defined(__linux__)
+        iterator_result = close_task_file_handle_locked(fd, iterator_releases);
+#endif
+        if (!iterator_result && deferred_map_closes.count(fd)) {
 			errno = EBADF;
 			return -1;
 		}
-		if (bpftime_is_map_referenced_by_prog(fd)) {
+        if (!iterator_result && bpftime_is_map_referenced_by_prog(fd)) {
 			SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
 				     fd);
 			deferred_map_closes.insert(fd);
 			return 0;
 		}
 	}
-	const bool closing_prog = bpftime_is_prog_fd(fd);
+    if (iterator_result) {
+        int saved = errno;
+        for (int released : iterator_releases)
+            if (orig_close_fn(released) < 0 && released == fd) {
+                *iterator_result = -1;
+                saved = errno;
+            }
+        release_unreferenced_deferred_maps();
+        errno = saved;
+        return *iterator_result;
+    }
+    const bool closing_prog = bpftime_is_prog_fd(fd);
 	release_map_in_map_refs(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
@@ -590,6 +606,21 @@ int syscall_context::handle_close(int fd)
 		release_unreferenced_deferred_maps();
 	return result;
 }
+
+#if defined(__linux__)
+std::optional<long> syscall_context::handle_iterator_read(int fd, void *buffer, size_t size)
+{
+    if (!mock_active_for_current_thread() || run_with_kernel)
+        return {};
+    std::lock_guard lock(deferred_map_close_mutex);
+    auto it = iterator_handles.find(fd);
+    if (it == iterator_handles.end())
+        return {};
+    ++mock_disable_depth;
+    struct guard { ~guard() { --mock_disable_depth; } } guard;
+    return read_task_file_handle_locked(it->second, buffer, size);
+}
+#endif
 
 void syscall_context::release_unreferenced_deferred_maps()
 {
@@ -1192,8 +1223,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				orig_close_fn(reserved_fd);
 			return id;
 		}
-	case BPF_LINK_CREATE: {
-		auto prog_fd = attr->link_create.prog_fd;
+    case BPF_ITER_CREATE:
+        if (!run_with_kernel)
+            return create_task_file_reader(attr);
+        return orig_syscall_fn(__NR_bpf, (long)cmd, (long)attr, (long)size);
+    case BPF_LINK_CREATE: {
+        if (!run_with_kernel && attr->link_create.attach_type == BPF_TRACE_ITER)
+            return create_task_file_link(attr);
+        auto prog_fd = attr->link_create.prog_fd;
 		auto target_fd = attr->link_create.target_fd;
 		auto attach_type = attr->link_create.attach_type;
 		int target_fd_for_log = target_fd == static_cast<uint32_t>(-1) ?
@@ -1765,8 +1802,12 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 		return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				       (long)flags);
 	try_startup();
-	if (bpftime_is_map_fd(oldfd)) {
-		return bpftime_maps_dup(oldfd, newfd);
+#if defined(__linux__)
+    if (auto result = duplicate_task_file_handle(oldfd, newfd, -1, flags))
+        return static_cast<int>(*result);
+#endif
+    if (bpftime_is_map_fd(oldfd)) {
+        return bpftime_maps_dup(oldfd, newfd);
 	}
 	return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 			       (long)flags);
@@ -1774,6 +1815,12 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 
 long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 {
+#if defined(__linux__)
+    if (mock_active_for_current_thread() && !run_with_kernel &&
+        (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC))
+        if (auto result = duplicate_task_file_handle(fd, -1, cmd, arg))
+            return *result;
+#endif
 	if (!mock_enabled_for_current_thread() ||
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed) ||

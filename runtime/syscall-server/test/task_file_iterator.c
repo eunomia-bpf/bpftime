@@ -1,0 +1,44 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int bpf(int cmd, union bpf_attr *a){return syscall(SYS_bpf,cmd,a,sizeof(*a));}
+#define I(c,d,s,o,n) ((struct bpf_insn){.code=(c),.dst_reg=(d),.src_reg=(s),.off=(o),.imm=(n)})
+int main(int argc,char **argv){
+ if(argc!=2)return 2;int target=atoi(argv[1]);union bpf_attr a={0};a.map_type=BPF_MAP_TYPE_ARRAY;a.key_size=4;a.value_size=16;a.max_entries=1;
+ int map=bpf(BPF_MAP_CREATE,&a);if(map<0){perror("map");return 2;}
+ struct bpf_insn p[]={
+  I(BPF_ALU64|BPF_MOV|BPF_X,6,1,0,0),
+  I(BPF_ST|BPF_W|BPF_MEM,10,0,-4,0),
+  I(BPF_ALU64|BPF_MOV|BPF_X,2,10,0,0),
+  I(BPF_ALU64|BPF_ADD|BPF_K,2,0,0,-4),
+  I(BPF_LD|BPF_DW|BPF_IMM,1,BPF_PSEUDO_MAP_FD,0,map),I(0,0,0,0,0),
+  I(BPF_JMP|BPF_CALL,0,0,0,BPF_FUNC_map_lookup_elem),
+  I(BPF_JMP|BPF_JEQ|BPF_K,0,0,6,0),
+  I(BPF_LDX|BPF_DW|BPF_MEM,1,6,24,0),
+  I(BPF_JMP|BPF_JNE|BPF_K,1,0,1,0),
+  I(BPF_ALU64|BPF_ADD|BPF_K,0,0,0,8),
+  I(BPF_ALU64|BPF_MOV|BPF_K,1,0,0,1),
+  I(BPF_STX|BPF_DW|BPF_ATOMIC,0,1,0,BPF_ADD),
+  I(BPF_ALU64|BPF_MOV|BPF_K,0,0,0,0),
+  I(BPF_JMP|BPF_EXIT,0,0,0,0)
+ };
+ a=(union bpf_attr){0};a.prog_type=BPF_PROG_TYPE_TRACING;a.expected_attach_type=BPF_TRACE_ITER;a.attach_btf_id=target;a.insns=(uintptr_t)p;a.insn_cnt=sizeof(p)/sizeof(*p);a.license=(uintptr_t)"GPL";
+ int prog=bpf(BPF_PROG_LOAD,&a);if(prog<0){perror("program");close(map);return 2;}
+ struct bpf_prog_info info={0};a=(union bpf_attr){0};a.info.bpf_fd=prog;a.info.info=(uintptr_t)&info;a.info.info_len=sizeof(info);int query=bpf(BPF_OBJ_GET_INFO_BY_FD,&a);
+ union bpf_iter_link_info filter={0};filter.task.tid=syscall(SYS_gettid);
+ a=(union bpf_attr){0};a.link_create.prog_fd=prog;a.link_create.attach_type=BPF_TRACE_ITER;a.link_create.iter_info=(uintptr_t)&filter;a.link_create.iter_info_len=sizeof(filter);
+ int link=bpf(BPF_LINK_CREATE,&a);if(link<0){perror("link");close(prog);close(map);return 2;}
+ uint32_t key=0;uint64_t value[2]={0};a=(union bpf_attr){0};a.map_fd=map;a.key=(uintptr_t)&key;a.value=(uintptr_t)value;int lookup=bpf(BPF_MAP_LOOKUP_ELEM,&a);
+ printf("{\"phase\":\"linked\",\"uid\":%u,\"pid\":%d,\"map\":%d,\"program\":%d,\"link\":%d,\"query_rc\":%d,\"stored_target\":%u,\"requested_target\":%d,\"lookup_rc\":%d,\"callbacks\":%lu,\"final_callbacks\":%lu}\n",getuid(),getpid(),map,prog,link,query,info.attach_btf_id,target,lookup,value[0],value[1]);fflush(stdout);
+ a=(union bpf_attr){0};a.iter_create.link_fd=link;errno=0;int iter=bpf(BPF_ITER_CREATE,&a);int saved=errno;
+ printf("{\"phase\":\"create\",\"fd\":%d,\"errno\":%d}\n",iter,saved);fflush(stdout);
+ int result=77;
+ if(iter>=0){char output[4096];ssize_t n=read(iter,output,sizeof(output));int e=errno;a=(union bpf_attr){0};a.map_fd=map;a.key=(uintptr_t)&key;a.value=(uintptr_t)value;lookup=bpf(BPF_MAP_LOOKUP_ELEM,&a);printf("{\"phase\":\"read\",\"returned\":%ld,\"errno\":%d,\"lookup_rc\":%d,\"callbacks\":%lu,\"final_callbacks\":%lu}\n",n,e,lookup,value[0],value[1]);fflush(stdout);result=n==0&&lookup==0&&value[0]>0&&value[1]==1?0:3;close(iter);}
+ close(link);close(prog);close(map);return result;
+}

@@ -456,6 +456,14 @@ extern "C" FILE *_IO_new_fopen(const char *pathname, const char *flags)
 		call_original, safe_ptr_str(pathname), safe_ptr_str(flags));
 }
 #if __linux__
+std::optional<long> bpftime_syscall_server_read_iterator(int fd, void *buffer, size_t size) noexcept
+{
+    if (__atomic_load_n(&ctx_initialized, __ATOMIC_ACQUIRE) != 2)
+        return {};
+    try { return context->handle_iterator_read(fd, buffer, size); }
+    catch (const std::system_error &error) { errno = error.code().value(); return -1; }
+    catch (...) { errno = EIO; return -1; }
+}
 long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		      long arg4, long arg5, long arg6) noexcept
 {
@@ -489,7 +497,15 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		return context->orig_syscall_fn(sysno, arg1, arg2, arg3, arg4,
 						arg5, arg6);
 	};
-	if (sysno == __NR_bpf) {
+    if (sysno == __NR_read) {
+        // Under Go capture the native read reaches the notification worker;
+        // the worker calls the local iterator consumer directly.
+        if (getenv("BPFTIME_GO_SECCOMP") == nullptr)
+            if (auto result = bpftime_syscall_server_read_iterator(static_cast<int>(arg1), reinterpret_cast<void *>(arg2), static_cast<size_t>(arg3)))
+                return *result;
+        return call_original();
+    }
+    if (sysno == __NR_bpf) {
 		safe_spdlog_debug("SYS_BPF {} {} {} {} {} {}", arg1, arg2, arg3,
 				  arg4, arg5, arg6);
 		int cmd = (int)arg1;
@@ -685,5 +701,12 @@ extern "C" int bpftime_syscall_server__poll_gpu_ringbuf_map(
 			errno = EIO;
 			return -1;
 		});
+}
+#endif
+
+#if defined(__linux__)
+extern "C" ssize_t read(int fd, void *buffer, size_t size)
+{
+    return static_cast<ssize_t>(dispatch_syscall(__NR_read, fd, reinterpret_cast<long>(buffer), size, 0, 0, 0));
 }
 #endif

@@ -6,6 +6,13 @@
 #ifndef _SYSCALL_CONTEXT_HPP
 #define _SYSCALL_CONTEXT_HPP
 #include <set>
+#include <memory>
+#include <optional>
+#include <vector>
+#if defined(__linux__)
+struct task_file_program;
+struct task_file_handle;
+#endif
 #include <unordered_map>
 #if defined(__linux__)
 #include "linux/perf_event.h"
@@ -73,7 +80,19 @@ class syscall_context {
 	// them. Their slot and fd number stay reserved until the last such
 	// program is closed, matching the kernel's program-held map reference.
 	std::mutex deferred_map_close_mutex;
-	std::set<int> deferred_map_closes;
+    std::set<int> deferred_map_closes;
+#if defined(__linux__)
+    // All iterator descriptors and native lifetime state stay in this ledger.
+    std::unordered_map<int, std::shared_ptr<task_file_handle>> iterator_handles;
+    std::unordered_map<int, std::weak_ptr<task_file_program>> iterator_programs;
+    std::set<int> deferred_iterator_programs;
+    uint32_t iterator_session = 0;
+    long create_task_file_link(const union bpf_attr *);
+    long create_task_file_reader(const union bpf_attr *);
+    long read_task_file_handle_locked(const std::shared_ptr<task_file_handle> &, void *, size_t);
+    std::optional<int> close_task_file_handle_locked(int, std::vector<int> &);
+    std::optional<long> duplicate_task_file_handle(int, int, int, unsigned long);
+#endif
 	void init_original_functions()
 	{
 		auto require_symbol = [](const char *name) {
@@ -172,7 +191,10 @@ class syscall_context {
 #endif
 
 	// handle syscall
-	int handle_close(int);
+    int handle_close(int);
+#if defined(__linux__)
+    std::optional<long> handle_iterator_read(int, void *, size_t);
+#endif
 	long handle_sysbpf(int cmd, union bpf_attr *attr, size_t size);
 	int handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			     int group_fd, unsigned long flags);

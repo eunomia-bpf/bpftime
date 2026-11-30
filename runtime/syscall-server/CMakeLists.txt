@@ -18,6 +18,10 @@ add_library(bpftime-syscall-server SHARED
     rootless_agent_entry.cpp
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(bpftime-syscall-server PRIVATE task_file_iterator.cpp)
+endif()
+
 # Force link VM compat libraries so constructor-based factory registration is retained
 # Ensure VM compat libraries are linked (once) via the runtime library instead of duplicating at server
 if(${BPFTIME_UBPF_JIT})

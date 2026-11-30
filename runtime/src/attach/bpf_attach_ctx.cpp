@@ -340,8 +340,12 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 			return err;
 		}
 	} else if (std::holds_alternative<bpf_link_handler>(handler)) {
-		auto &link_handler = std::get<bpf_link_handler>(handler);
-		if (int err = instantiate_handler_at(
+        auto &link_handler = std::get<bpf_link_handler>(handler);
+        if (link_handler.args.attach_type == BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE) {
+            stk.erase(id);
+            return 0; // Iterator reads execute in the collector control plane.
+        }
+        if (int err = instantiate_handler_at(
 			    manager, link_handler.prog_id, stk, config,
 			    handle_nv_attach_impl);
 		    err < 0) {

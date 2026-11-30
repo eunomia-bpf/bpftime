@@ -255,6 +255,7 @@ int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 // source usable from the cross-platform shm/handler code, which also builds on
 // non-Linux targets.
 constexpr __u32 BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
+constexpr __u32 BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE = 28;
 
 /* struct used by BPF_LINK_CREATE command */
 struct bpf_link_create_args {

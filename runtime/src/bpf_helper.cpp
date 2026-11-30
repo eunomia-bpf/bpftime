@@ -39,6 +39,7 @@
 #endif
 
 #include "platform_utils.hpp"
+#include "bpftime_file_view.hpp"
 #include "spdlog/spdlog.h"
 #include <map>
 #include <stdio.h>
@@ -517,8 +518,7 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
-	defined(BPFTIME_BUILD_WITH_LIBBPF)
+#if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
 // Byte offset of member `name` in struct/union `type_id`, looking through
 // anonymous members. On success *member_type is the member's resolved type.
 // Read the BTF UAPI fields directly instead of libbpf's static inline
@@ -526,7 +526,7 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 // build-tree header (build/libbpf/bpf/btf.h) in this TU's gcno, while the
 // integrated-test jobs only receive the gcno/gcda artifacts; lcov 2.x then
 // aborts coverage capture because the header is absent there.
-static long btf_member_offset(const struct btf *btf, int type_id,
+long bpftime_btf_member_offset(const struct btf *btf, int type_id,
 			      const char *name, int *member_type)
 {
 	const struct btf_type *type = btf__type_by_id(btf, type_id);
@@ -553,7 +553,7 @@ static long btf_member_offset(const struct btf *btf, int type_id,
 			return offset;
 		}
 		const long inner =
-			btf_member_offset(btf, resolved, name, member_type);
+			bpftime_btf_member_offset(btf, resolved, name, member_type);
 		if (inner >= 0)
 			return offset + inner;
 	}
@@ -595,7 +595,7 @@ static const std::pair<size_t, long> &resolve_task_layout()
 				long offset = 0;
 				int type_id = (int)id;
 				for (const char *member : path) {
-					long m = btf_member_offset(
+					long m = bpftime_btf_member_offset(
 						btf, type_id, member,
 						&type_id);
 					if (m < 0) {
@@ -1788,12 +1788,33 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 	return get_extension_helper_group();
 }
 
+#if defined(__linux__)
+namespace bpftime {
+thread_local socket_file_view current_socket_file_view
+    __attribute__((tls_model("initial-exec"))) = {};
+}
+static uint64_t bpftime_sock_from_file(uint64_t file, uint64_t, uint64_t,
+                                      uint64_t, uint64_t) noexcept
+{
+    const auto &view = bpftime::current_socket_file_view;
+    return file && file == reinterpret_cast<uintptr_t>(view.file) ?
+        reinterpret_cast<uintptr_t>(view.socket) : 0;
+}
+#endif
+
 // Utility function to get the kernel utilities helper group
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
 	static const bpftime_helper_group kernel_helper_group = {
-		{ { BPF_FUNC_probe_read,
+        {
+#if defined(__linux__)
+          { BPF_FUNC_sock_from_file,
+            bpftime_helper_info{ .index = BPF_FUNC_sock_from_file,
+                                 .name = "bpf_sock_from_file",
+                                 .fn = (void *)bpftime_sock_from_file } },
+#endif
+          { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read,
 			    .name = "bpf_probe_read",

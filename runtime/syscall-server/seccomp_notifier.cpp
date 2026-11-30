@@ -145,9 +145,15 @@ dispatch_redirected_path_syscall(const int64_t *args)
 				    redirected[6]);
 }
 
-static int64_t dispatch_seccomp_syscall(const int64_t *args)
+static std::optional<int64_t> dispatch_seccomp_syscall(const int64_t *args)
 {
-	// BPF_TOKEN_CREATE is newer than bpftime's bundled UAPI. Reject it before
+    if (args[0] == __NR_read) {
+        errno = 0;
+        auto result = bpftime_syscall_server_read_iterator(static_cast<int>(args[1]), reinterpret_cast<void *>(args[2]), args[3]);
+        if (!result) return {};
+        return *result == -1 && errno ? -errno : *result;
+    }
+    // BPF_TOKEN_CREATE is newer than bpftime's bundled UAPI. Reject it before
 	// syscall-server startup so userspace loaders fall back to ordinary FDs.
 	if (args[0] == __NR_bpf && args[1] == 36)
 		return -EINVAL;
@@ -268,15 +274,13 @@ static void start_go_seccomp_workers()
 							(int64_t)request.data
 								.args[5],
 						};
-						int64_t result =
-							dispatch_seccomp_syscall(
-								args);
-						if (result < 0 &&
-						    result >= -4095)
-							response.error =
-								(int32_t)result;
-						else
-							response.val = result;
+                        auto result = dispatch_seccomp_syscall(args);
+                        if (!result)
+                            response.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                        else if (*result < 0 && *result >= -4095)
+                            response.error = static_cast<int32_t>(*result);
+                        else
+                            response.val = *result;
 					}
 					send_seccomp_response(listener,
 							      response);
@@ -326,7 +330,8 @@ static bool setup_go_seccomp_tracer()
 #define BPFTIME_NOTIFY_SYSCALL(nr)                                            \
 	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1),                     \
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)
-		BPFTIME_NOTIFY_SYSCALL(__NR_bpf),
+        BPFTIME_NOTIFY_SYSCALL(__NR_read),
+        BPFTIME_NOTIFY_SYSCALL(__NR_bpf),
 		BPFTIME_NOTIFY_SYSCALL(__NR_perf_event_open),
 		BPFTIME_NOTIFY_SYSCALL(__NR_openat),
 		BPFTIME_NOTIFY_SYSCALL(__NR_statfs),

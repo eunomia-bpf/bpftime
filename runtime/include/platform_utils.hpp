@@ -4,6 +4,10 @@
 #include <cstdlib>
 #include <functional>
 #include <string_view>
+#if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
+struct btf;
+long bpftime_btf_member_offset(const struct btf *, int, const char *, int *);
+#endif
 
 #if __linux__
 #include <sched.h>

@@ -16,6 +16,11 @@
 #define BPFTIME_SYSCALL_SERVER_INTERNAL_DISPATCH_HPP
 
 #include <cstdint>
+#include <cstddef>
+#include <optional>
+#if defined(__linux__)
+std::optional<long> bpftime_syscall_server_read_iterator(int, void *, size_t) noexcept;
+#endif
 
 // Emulate one syscall inside the fake kernel. Returns the libc-style result
 // (-1 with errno set on failure); callers that answer seccomp notifications

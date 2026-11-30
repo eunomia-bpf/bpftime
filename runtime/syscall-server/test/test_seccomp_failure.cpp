@@ -44,6 +44,11 @@ std::vector<sock_filter> captured_filter;
 bool filter_captured = false;
 } // namespace
 
+std::optional<long> bpftime_syscall_server_read_iterator(int, void *, size_t) noexcept
+{
+    return {};
+}
+
 long
 dispatch_syscall(long, long, long, long, long, long, long) noexcept
 {
