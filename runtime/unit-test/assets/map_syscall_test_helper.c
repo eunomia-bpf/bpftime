@@ -290,6 +290,7 @@ static int check_batch(void)
 
 static int check_rejected_outer_update(void)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);
 	int inner = map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0);
 	if (inner < 0)
 		return 1;
@@ -312,8 +313,8 @@ static int check_rejected_outer_update(void)
 	int retained = -1;
 	int lookup = map_lookup(outer, &key, &retained);
 	printf("lookup_ret=%d\n", lookup);
-	close(outer);
-	close(inner);
+	printf("close_outer_ret=%d\n", close(outer));
+	printf("close_inner_ret=%d\n", close(inner));
 	return first == 0 && ret == -1 && update_errno == EEXIST && lookup == 0 ? 0 : 3;
 }
 
