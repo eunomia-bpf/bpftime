@@ -26,6 +26,7 @@ namespace
 {
 struct child_result {
 	int status = -1;
+	std::string output;
 	std::map<std::string, std::string> fields;
 };
 
@@ -102,6 +103,7 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 	child_result result;
 	result.status = status;
 	result.fields = parse_fields(output);
+	result.output = output;
 	return result;
 }
 
@@ -314,6 +316,7 @@ TEST_CASE("rejected outer-map updates release temporary descriptors under seccom
 	auto result = run_map_helper("rejected-outer-update", name.c_str(),
 				     "console", true);
 	remove(("/dev/shm/" + name).c_str());
+	INFO(result.output);
 	REQUIRE(result.status == 0);
 	REQUIRE(field(result.fields, "first_ret") == 0);
 	REQUIRE(field(result.fields, "rejected_ret") == -1);
