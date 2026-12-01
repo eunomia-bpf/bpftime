@@ -924,7 +924,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					attr->map_flags,
 					attr->map_ifindex,
 					attr->btf_vmlinux_value_type_id,
-					attr->btf_id,
+					attr->btf_fd,
 					attr->btf_key_type_id,
 					attr->btf_value_type_id,
 					attr->map_extra,
