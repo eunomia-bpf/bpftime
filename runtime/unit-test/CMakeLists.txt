@@ -282,7 +282,7 @@ foreach(current ${used_ebpf_programs})
     target_compile_definitions(bpftime_runtime_tests PRIVATE EBPF_PROGRAM_PATH_${current_name_upper}=${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
 endforeach()
 
-if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_BUILD_WITH_LIBBPF)
   add_executable(bpftime-task-file-storage-test-helper ../syscall-server/test/task_file_storage.c)
   set_target_properties(bpftime-task-file-storage-test-helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" OUTPUT_NAME storage-helper-consumer)
   add_dependencies(bpftime-task-file-storage-test-helper libbpf_with_headers)

@@ -423,3 +423,20 @@ not increase actual `mlock` privileges. Requests the kernel accepts still take
 effect normally. Other resources, foreign PIDs, disabled emulation and
 `BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
 only MEMLOCK resource requests for this compatibility path.
+
+### Prepared socket-local storage helpers
+
+`bpf_sk_storage_get` consumes a collector-prepared `sock` identity and socket
+cookie. The task-file iterator holds the native socket FD through execution,
+registers its weak ownership in the syscall server, and supplies initializer
+scratch space sized to its referenced storage maps. The scoped view lives in
+64 bytes of initial-exec TLS; descriptors and scratch owners stay process-local.
+
+Lookup returns the existing value. Creation uses the existing preallocated hash
+pool and its nonblocking write stripes; a NULL initializer uses immutable zero
+bytes, while supplied bytes pass through the configured fault-safe probe reader.
+The helper preserves errno and returns NULL for unsupported flags, an unavailable
+prepared identity, or allocation/copy failure. Generic map helpers retain their
+separate key-based ABI. Typed metadata, socket-storage FD ownership and the
+native task-file producer are the matching-build prerequisites. Clone delivery
+retains its explicit map-creation admission boundary.
