@@ -2,6 +2,7 @@
 #include "software_perf_sampler.hpp"
 #include <cerrno>
 #include <cstdio>
+#include <spdlog/spdlog.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -702,6 +703,9 @@ dispatch(record &item,
 		throw std::runtime_error("short perf sample");
 	memcpy(&pid, raw + 16, 4);
 	memcpy(&tid, raw + 20, 4);
+	SPDLOG_TRACE("software sample pid={} tid={} monotonic_ns={} native_cpu={}",
+		     pid, tid, item.time, item.clock->cpu);
+
 	auto &target = processes[pid];
 	if (!target)
 		target = std::make_unique<process_memory>(pid);

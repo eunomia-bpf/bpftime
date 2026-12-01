@@ -70,3 +70,10 @@ programs using BPF-to-BPF calls. The regression's relative call offset also
 matches a helper ID, exercising that distinction. Builds enabling both VM
 backends run this fixture with each backend explicitly selected. The LLVM
 CLI factory retention correction in #1075 enables that configuration.
+
+`SPDLOG_LEVEL=trace` also reports each decoded native sample's PID, TID,
+`CLOCK_MONOTONIC` timestamp and native CPU in the external parent. The timestamp
+is the value passed to `bpf_ktime_get_ns`; diagnostics precede BPF dispatch and
+include records subsequently skipped by admission checks. Existing logging
+configuration selects the sink. This provides native identity/time evidence
+for discovery diagnostics while the application retains its existing logging.

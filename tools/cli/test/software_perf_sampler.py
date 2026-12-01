@@ -1,5 +1,5 @@
 """Real syscall-loader -> CLI sampler -> new target thread, with clock controls."""
-import ctypes, errno, json, os, pathlib, struct, subprocess, sys, tempfile, time, uuid
+import ctypes, errno, json, os, pathlib, re, struct, subprocess, sys, tempfile, time, uuid
 cli, server, helper = map(pathlib.Path, sys.argv[1:4])
 # A valid native per-task clock establishes whether this host admits perf.
 a = bytearray(128)
@@ -51,7 +51,7 @@ for frequency in (1, 0, 2):
         wait_for(lambda: (run / "ready").exists() or loader.poll() is not None, "loader readiness")
         assert loader.poll() is None, "loader failed"
         log = open(run / "workload.log", "w"); streams.append(log)
-        workload = subprocess.Popen([cli, "start", "--sample", helper, "workload"], env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+        workload = subprocess.Popen([cli, "start", "--sample", helper, "workload"], env=dict(env, SPDLOG_LEVEL="trace"), stdout=log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
         if mapping_only:
             wait_for(lambda: read_sample(run / "sample")[14] >= 1, "native mapping events")
         else:
@@ -82,6 +82,11 @@ for frequency in (1, 0, 2):
         identities = [tuple(map(int, line.replace("pid=", "").replace("tid=", "").split())) for line in (run / "workload.log").read_text().splitlines() if line.startswith("pid=")]
         assert value[14] >= 1 and value[15] in {pid for pid, tid in identities}, "target executable MMAP2 record"
         if not mapping_only:
+            diagnostics = [tuple(map(int, row)) for row in re.findall(
+                r"software sample pid=(\d+) tid=(\d+) monotonic_ns=(\d+) native_cpu=(\d+)",
+                (run / "workload.log").read_text())]
+            assert (value[1] >> 32, value[1] & 0xffffffff, value[2]) in [
+                row[:3] for row in diagnostics], "native diagnostic matches BPF identity/time"
             assert value[16] == 0x5a5a, "BPF local-call result"
             assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
             assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
