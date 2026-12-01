@@ -125,10 +125,11 @@ int create_array_map(int fd, const char *name)
 				       .max_ents = 1 });
 }
 
-void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset)
+void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset,
+			int pid = -1)
 {
 	int perf_fd =
-		bpftime_uprobe_create(-1, -1, lib_path, offset, false, 0);
+		bpftime_uprobe_create(-1, pid, lib_path, offset, false, 0);
 	REQUIRE(perf_fd >= 0);
 	bpf_link_create_args args{};
 	args.prog_fd = prog_fd;
@@ -339,5 +340,140 @@ TEST_CASE(
 	cleanup.pid = -1;
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+TEST_CASE(
+	"Explicit activation attaches a late PID-restricted link in a mapped library",
+	"[agent][dlopen]")
+{
+	shm_fixture shm;
+	const auto initial_sym = dso_symbol_offset("libc.so.6", "getpgid");
+	const auto late_sym = dso_symbol_offset(
+		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
+	REQUIRE(create_array_map(MAP_A_FD, "dlopen_post_map_a") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_post_prog_a") >= 0);
+	create_uprobe_link(PROG_A_FD, initial_sym.path.c_str(),
+			   initial_sym.offset);
+
+	int ctrl_pipe[2];
+	int out_pipe[2];
+	REQUIRE(pipe(ctrl_pipe) == 0);
+	REQUIRE(pipe(out_pipe) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ctrl_pipe[1]);
+		close(out_pipe[0]);
+		dup2(out_pipe[1], STDOUT_FILENO);
+		close(out_pipe[1]);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+		unsetenv("BPFTIME_ENABLE_AGENT_IPC");
+		unsetenv("BPFTIME_AGENT_DENY_PROCESS");
+		unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
+		std::string fd_arg = std::to_string(ctrl_pipe[0]);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER,
+		      "bpftime-agent-dlopen-helper", late_sym.path.c_str(),
+		      fd_arg.c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl_pipe[0]);
+	close(out_pipe[1]);
+	struct child_cleanup {
+		pid_t pid;
+		int input, output;
+		~child_cleanup()
+		{
+			if (pid > 0) {
+				kill(pid, SIGKILL);
+				waitpid(pid, nullptr, 0);
+			}
+			close(input);
+			close(output);
+		}
+	} cleanup{ child, ctrl_pipe[1], out_pipe[0] };
+
+	REQUIRE(read_line(out_pipe[0]) == "ready");
+	REQUIRE(read_map_value(MAP_A_FD) == 1);
+
+	char cmd = 'l';
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	REQUIRE(read_line(out_pipe[0]) == "done");
+	REQUIRE(read_map_value(MAP_A_FD) == 2);
+
+	// Register the second uprobe link AFTER the child has already finished
+	// startup with zero startup -ENOENT uprobes.
+	REQUIRE(create_array_map(MAP_B_FD, "dlopen_post_map_b") >= 0);
+	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_post_prog_b") >= 0);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset, child);
+
+	cmd = 'r';
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	REQUIRE(read_line(out_pipe[0]) == "done");
+	REQUIRE(read_map_value(MAP_A_FD) == 3);
+	REQUIRE(read_map_value(MAP_B_FD) == 1);
+	// Repeated activation preserves both existing links and their counters.
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	REQUIRE(read_line(out_pipe[0]) == "done");
+	REQUIRE(read_map_value(MAP_A_FD) == 4);
+	REQUIRE(read_map_value(MAP_B_FD) == 2);
+
+	cmd = 'q';
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	cleanup.pid = -1;
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Preloaded agent dlopen finds a bare name through the caller's RUNPATH",
+	  "[agent][dlopen]")
+{
+	shm_fixture shm;
+	const auto late_sym = dso_symbol_offset(
+		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
+	REQUIRE(create_array_map(MAP_B_FD, "dlopen_map_b") >= 0);
+	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_prog_b") >= 0);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+
+	int ctrl_pipe[2];
+	int out_pipe[2];
+	REQUIRE(pipe(ctrl_pipe) == 0);
+	REQUIRE(pipe(out_pipe) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ctrl_pipe[1]);
+		close(out_pipe[0]);
+		dup2(out_pipe[1], STDOUT_FILENO);
+		close(out_pipe[1]);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+		unsetenv("LD_LIBRARY_PATH");
+		unsetenv("BPFTIME_ENABLE_AGENT_IPC");
+		unsetenv("BPFTIME_AGENT_DENY_PROCESS");
+		unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
+		std::string fd_arg = std::to_string(ctrl_pipe[0]);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER,
+		      "bpftime-agent-dlopen-helper", late_sym.path.c_str(),
+		      fd_arg.c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl_pipe[0]);
+	close(out_pipe[1]);
+	REQUIRE(read_line(out_pipe[0]) == "ready");
+	// The helper loads the library by name; only its RUNPATH ($ORIGIN)
+	// finds it, errno stays as it was, and the uprobe in it attaches on
+	// that dlopen.
+	REQUIRE(write(ctrl_pipe[1], "n", 1) == 1);
+	const std::string reply = read_line(out_pipe[0]);
+	if (reply == "done")
+		REQUIRE(write(ctrl_pipe[1], "q", 1) == 1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	close(ctrl_pipe[1]);
+	close(out_pipe[0]);
+	CHECK(reply == "done");
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
+	CHECK(read_map_value(MAP_B_FD) == 1);
 }
 #endif

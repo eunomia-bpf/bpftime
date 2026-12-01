@@ -894,6 +894,9 @@ int main(int argc, const char **argv)
 	attach_command.add_argument("-s", "--enable-syscall-trace")
 		.help("Whether to enable syscall trace")
 		.flag();
+	attach_command.add_argument("--pending")
+		.help("Activate pending links in an existing agent session")
+		.flag();
 	attach_command.add_argument("PID").scan<'i', int>();
 
 	argparse::ArgumentParser detach_command("detach");
@@ -975,6 +978,13 @@ int main(int argc, const char **argv)
 				AGENT_LIBRARY,
 			"agent");
 		auto pid = attach_command.get<int>("PID");
+		if (attach_command.get<bool>("pending")) {
+			if (attach_command.get<bool>("enable-syscall-trace")) {
+				spdlog::error("attach: select --pending independently of syscall tracing");
+				return 1;
+			}
+			return inject_by_frida(pid, agent_path.c_str(), "attach_pending");
+		}
 		if (attach_command.get<bool>("enable-syscall-trace")) {
 			auto transformer_path = resolve_library_path_or_exit(
 				install_path, AGENT_TRANSFORMER_LIBRARY,

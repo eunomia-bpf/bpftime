@@ -62,6 +62,17 @@ int main(int argc, char **argv)
 			    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 				return 72;
 		}
+		if (step == 'r') {
+			void (*entry)(const char *, int *) = dlsym(RTLD_DEFAULT,
+							 "bpftime_agent_main");
+			if (!entry)
+				return 74;
+			int resident = 0;
+			errno = ENOTTY;
+			entry("attach_pending", &resident);
+			if (errno != ENOTTY)
+				return 75;
+		}
 		if (!fn || fn(10) != 11 || getpgid(0) < 0)
 			return 73;
 		puts("done");
