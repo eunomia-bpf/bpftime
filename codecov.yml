@@ -1,6 +1,16 @@
 ignore:
   - "third_party"
 
+# Each workflow uploads its own flag, so one push only uploads the parts of
+# the tree whose jobs finished; a push that cancelled the rest used to report
+# the project at the coverage of those few files. Carryforward keeps each
+# flag's last known coverage, so a partial push no longer moves the project
+# number and its base stays comparable.
+# Incident data: https://github.com/eunomia-bpf/bpftime/pull/1098
+flag_management:
+  default_rules:
+    carryforward: true
+
 coverage:
   status:
     project:
