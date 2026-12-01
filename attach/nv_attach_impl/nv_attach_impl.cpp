@@ -326,9 +326,11 @@ nv_attach_impl::nv_attach_impl()
 		ctx->impl = this;
 		auto ctx_ptr = ctx.get();
 		this->hooker_contexts.push_back(std::move(ctx));
+		GumAttachOptions options = {};
+		options.listener_function_data = ctx_ptr;
 		if (auto result = gum_interceptor_attach(
 			    interceptor, (gpointer)addr,
-			    (GumInvocationListener *)listener, ctx_ptr);
+			    (GumInvocationListener *)listener, &options);
 		    result != GUM_ATTACH_OK) {
 			SPDLOG_ERROR(
 				"Unable to attach to CUDA functions: func={}, err={}",
@@ -341,7 +343,7 @@ nv_attach_impl::nv_attach_impl()
 				     gpointer replacement,
 				     std::atomic<void *> &original_slot) {
 		void *addr = GSIZE_TO_POINTER(
-			gum_module_find_export_by_name(nullptr, symbol_name));
+			gum_module_find_global_export_by_name(symbol_name));
 		if (addr == nullptr) {
 			SPDLOG_DEBUG(
 				"Skipping replace hook for {} - symbol not found",
@@ -373,38 +375,38 @@ nv_attach_impl::nv_attach_impl()
 			      register_fatbin_addr);
 	}
 	{
-		void *register_function_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterFunction"));
+		void *register_function_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterFunction"));
 		register_hook(AttachedToFunction::RegisterFunction,
 			      register_function_addr);
 	}
 	{
-		void *register_variable_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterVar"));
+		void *register_variable_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterVar"));
 		register_hook(AttachedToFunction::RegisterVariable,
 			      register_variable_addr);
 	}
 	{
-		void *register_fatbin_end_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterFatBinaryEnd"));
+		void *register_fatbin_end_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterFatBinaryEnd"));
 		register_hook(AttachedToFunction::RegisterFatbinEnd,
 			      register_fatbin_end_addr);
 	}
 
 	{
-		void *cuda_memcpy_to_symbol_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "cudaMemcpyToSymbol"));
+		void *cuda_memcpy_to_symbol_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"cudaMemcpyToSymbol"));
 		register_hook(AttachedToFunction::CudaMemcpyToSymbol,
 			      cuda_memcpy_to_symbol_addr);
 	}
 	{
-		void *cuda_memcpy_to_symbol_async_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "cudaMemcpyToSymbolAsync"));
+		void *cuda_memcpy_to_symbol_async_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"cudaMemcpyToSymbolAsync"));
 		register_hook(AttachedToFunction::CudaMemcpyToSymbolAsync,
 			      cuda_memcpy_to_symbol_async_addr);
 	}
