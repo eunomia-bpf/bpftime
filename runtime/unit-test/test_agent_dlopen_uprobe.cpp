@@ -44,8 +44,7 @@ struct shm_fixture {
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		bpftime::runtime_config config;
-		config.set_vm_name(DEFAULT_VM_NAME);
+		auto config = bpftime::construct_runtime_config_from_env();
 		bpftime::shm_holder.global_shared_memory.set_runtime_config(
 			std::move(config));
 	}
