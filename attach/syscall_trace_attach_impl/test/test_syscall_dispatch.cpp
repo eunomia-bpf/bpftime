@@ -1,4 +1,5 @@
 #include "syscall_table.hpp"
+#include "bpftime_pt_regs.hpp"
 #include "syscall_trace_attach_private_data.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
@@ -64,6 +65,40 @@ TEST_CASE("do_mmap kprobe receives kernel function arguments")
 	REQUIRE(observed.ip == 0xabc);
 	REQUIRE(observed.sp == 0xdef);
 	REQUIRE(observed.bp == 0x123);
+}
+#endif
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("__sys_connect probes receive direct function arguments")
+{
+	using bpftime::pt_regs;
+	auto &syscalls = std::get<0>(get_global_syscall_id_table());
+	syscall_trace_attach_private_data data;
+	REQUIRE(data.initialize_from_string("__sys_connect") == 0);
+	REQUIRE(data.sys_nr == syscalls.at("connect"));
+	syscall_trace_attach_impl attacher;
+	attacher.set_original_syscall_function(_bpftime_counting_syscall);
+	syscall_call_count = 0;
+	pt_regs entry = {}, returned = {};
+	int invoked = 0;
+	for (auto type : { ATTACH_SYSCALL_KPROBE, ATTACH_SYSCALL_KRETPROBE }) {
+		REQUIRE(attacher.create_attach_with_ebpf_callback(
+				[&, type](const void *p, size_t size, uint64_t *) -> int {
+					if (size == sizeof(pt_regs)) {
+						(type == ATTACH_SYSCALL_KPROBE ? entry : returned) =
+							*static_cast<const pt_regs *>(p);
+						++invoked;
+					}
+					return 0;
+				}, data, type) >= 0);
+	}
+	REQUIRE(attacher.dispatch_syscall(syscalls.at("connect"), 7,
+					  0x2000, 16, 0, 0, 0) == 1);
+	REQUIRE(invoked == 2);
+	REQUIRE(PT_REGS_PARM1(&entry) == 7);
+	REQUIRE(PT_REGS_PARM2(&entry) == 0x2000);
+	REQUIRE(PT_REGS_PARM3(&entry) == 16);
+	REQUIRE(PT_REGS_RC(&returned) == 1);
 }
 #endif
 
