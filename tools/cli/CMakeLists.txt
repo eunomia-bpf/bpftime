@@ -7,7 +7,8 @@ set_target_properties(bpftime-cli-cpp PROPERTIES OUTPUT_NAME "bpftime")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
    TARGET bpftime-syscall-server)
-  add_executable(bpftime_cli_tool_tests test_cli.cpp)
+  add_executable(bpftime_cli_tool_tests test_forward_sigterm.cpp
+    test_library_discovery.cpp)
   target_link_libraries(bpftime_cli_tool_tests PRIVATE Catch2::Catch2WithMain)
   target_compile_definitions(bpftime_cli_tool_tests PRIVATE
     BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
