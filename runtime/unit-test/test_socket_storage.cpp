@@ -60,11 +60,29 @@ struct storage_fixture {
 		return server.handle_sysbpf(command, &a, sizeof(a));
 	}
 };
+void require_native_socket_cookie()
+{
+	int pair[2];
+	REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+	uint64_t cookie = 0;
+	socklen_t length = sizeof(cookie);
+	long result = syscall(SYS_getsockopt, pair[0], SOL_SOCKET, SO_COOKIE,
+			      &cookie, &length);
+	const int error = errno;
+	close(pair[0]);
+	close(pair[1]);
+	if (result < 0 && error == ENOPROTOOPT)
+		SKIP("Native socket backend reports ENOPROTOOPT for SO_COOKIE");
+	REQUIRE(result == 0);
+	REQUIRE(length == sizeof(cookie));
+	REQUIRE(cookie != 0);
+}
 } // namespace
 
 TEST_CASE("Socket storage FD operations follow socket identity",
 	  "[syscall-server][sk-storage]")
 {
+	require_native_socket_cookie();
 	storage_fixture f;
 	int pair[2];
 	REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
@@ -133,6 +151,7 @@ TEST_CASE("Socket storage FD operations follow socket identity",
 TEST_CASE("Socket storage reclaims closed owners before pool exhaustion",
 	  "[syscall-server][sk-storage]")
 {
+	require_native_socket_cookie();
 	storage_fixture f;
 	std::array<uint64_t, 3> value{ 1, 2, 3 };
 	int completed = 0;
@@ -152,6 +171,7 @@ TEST_CASE("Socket storage reclaims closed owners before pool exhaustion",
 TEST_CASE("Socket storage keeps inherited control state inert until exec",
 	  "[syscall-server][sk-storage]")
 {
+	require_native_socket_cookie();
 	storage_fixture f;
 	int pair[2];
 	REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
