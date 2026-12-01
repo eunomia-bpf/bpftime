@@ -480,9 +480,16 @@ struct clock_event {
 		}
 		fd.value = syscall(SYS_perf_event_open, &attr, child, cpu, -1,
 				   PERF_FLAG_FD_CLOEXEC);
-		if (fd.value < 0)
-			throw std::runtime_error(
-				"native software-clock open failed");
+		if (fd.value < 0) {
+			const int error = errno;
+			throw std::system_error(
+				error, std::generic_category(),
+				error == EPERM || error == EACCES ?
+					"perf_event_open denied; per-task sampling "
+					"requires native perf permission; Docker's default "
+					"seccomp profile blocks this syscall" :
+					"native perf_event_open failed");
+		}
 		mapping_size = size_t(getpagesize()) * 17;
 		mapping = mmap(nullptr, mapping_size, PROT_READ | PROT_WRITE,
 			       MAP_SHARED, fd.value, 0);

@@ -47,6 +47,11 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_
   add_executable(bpftime-software-perf-test-helper test/software_perf_helper.c)
   target_link_libraries(bpftime-software-perf-test-helper PRIVATE pthread)
   target_compile_options(bpftime-software-perf-test-helper PRIVATE -fno-omit-frame-pointer)
+  add_test(NAME software_perf_denied
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/software_perf_denied.py
+      $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>
+      $<TARGET_FILE:bpftime-software-perf-test-helper>)
+  set_tests_properties(software_perf_denied PROPERTIES TIMEOUT 30)
   add_test(NAME software_perf_sampler
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/software_perf_sampler.py
       $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>

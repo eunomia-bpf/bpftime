@@ -17,6 +17,12 @@ systems allowing per-task software perf, this works for an unprivileged parent
 and its descendants. The collector, CLI and agent use matching runtime builds
 and a fresh shared-memory session.
 
+Per-task sampling requires native `perf_event_open` permission, including the
+container's seccomp policy and the host's perf access controls. [Docker's default
+seccomp profile](https://docs.docker.com/engine/security/seccomp/) blocks this
+syscall. A permission failure reports the native error and this requirement;
+the CLI releases the workload and preserves its exit status.
+
 The CLI snapshots initial `CPU_CLOCK` / `TASK_CLOCK` links and program-free
 `DUMMY` mapping readers. Mapping readers retain `mmap` / `mmap2` options and
 receive complete native `MMAP` / `MMAP2` records through their existing shared
