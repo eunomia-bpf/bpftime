@@ -4,7 +4,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <bpftime_pt_regs.hpp>
 #include <stdexcept>
 #include <syscall_trace_attach_impl.hpp>
 
