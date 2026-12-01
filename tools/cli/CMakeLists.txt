@@ -55,7 +55,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_
   add_test(NAME software_perf_sampler
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/software_perf_sampler.py
       $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>
-      $<TARGET_FILE:bpftime-software-perf-test-helper>)
+      $<TARGET_FILE:bpftime-software-perf-test-helper> ${SPDLOG_ACTIVE_LEVEL})
   set_tests_properties(software_perf_sampler PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
   if(BPFTIME_UBPF_JIT)
     set_tests_properties(software_perf_sampler PROPERTIES ENVIRONMENT "BPFTIME_VM_NAME=ubpf")
@@ -64,7 +64,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_
     add_test(NAME software_perf_sampler_llvm
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/software_perf_sampler.py
         $<TARGET_FILE:bpftime-cli-cpp> $<TARGET_FILE:bpftime-syscall-server>
-        $<TARGET_FILE:bpftime-software-perf-test-helper>)
+        $<TARGET_FILE:bpftime-software-perf-test-helper> ${SPDLOG_ACTIVE_LEVEL})
     set_tests_properties(software_perf_sampler_llvm PROPERTIES
       SKIP_RETURN_CODE 77 TIMEOUT 40 ENVIRONMENT "BPFTIME_VM_NAME=llvm")
   endif()
