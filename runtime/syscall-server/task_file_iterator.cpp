@@ -374,7 +374,7 @@ void syscall_context::collect_iterator_programs_locked(std::vector<int> &release
         } else ++it;
     }
 }
-std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::vector<int> &released)
+std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::vector<int> &released, bool release_descriptor)
 {
     if (deferred_iterator_programs.count(fd)) { errno = EBADF; return -1; }
     auto it = iterator_handles.find(fd);
@@ -383,7 +383,7 @@ std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::v
         auto *manager = shm_holder.global_shared_memory.get_manager();
         auto *link = manager && manager->is_allocated(fd) ? std::get_if<bpf_link_handler>(&manager->get_handler(fd)) : nullptr;
         if (link && link->args.attach_type == BPF_TRACE_ITER) bpftime_close(fd);
-        released.push_back(fd);
+        if (release_descriptor) released.push_back(fd);
         collect_iterator_programs_locked(released);
         return 0;
     }
@@ -409,12 +409,11 @@ std::optional<long> syscall_context::duplicate_task_file_handle(int oldfd, int n
     {
         std::lock_guard lock(deferred_map_close_mutex);
         if (command < 0 && iterator_handles.count(newfd))
-            close_task_file_handle_locked(newfd, released);
+            close_task_file_handle_locked(newfd, released, false);
         if (source) iterator_handles[static_cast<int>(result)] = std::move(source);
     }
     // dup3 already installed the replacement; retire only its old ledger entry.
-    for (int fd : released)
-        if (fd != result) orig_close_fn(fd);
+    for (int fd : released) orig_close_fn(fd);
     if (!released.empty()) release_unreferenced_deferred_maps();
     errno = saved;
     return result;
