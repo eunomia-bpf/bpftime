@@ -234,15 +234,13 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 				outer.pc = user_ip;
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
-				// __sys_connect takes fd, sockaddr*, addrlen directly.
-				if (prog->kprobe_abi == syscall_kprobe_abi::sys_connect) {
+				if (prog->kprobe_abi == syscall_kprobe_abi::sys_connect ||
+				    prog->kprobe_abi == syscall_kprobe_abi::sys_accept4) {
 					PT_REGS_PARM1(&outer) = arg1;
 					PT_REGS_PARM2(&outer) = arg2;
 					PT_REGS_PARM3(&outer) = arg3;
-				} else if (prog->kprobe_abi == syscall_kprobe_abi::sys_accept4) {
-					PT_REGS_PARM1(&outer) = arg1;
-					PT_REGS_PARM2(&outer) = arg2;
-					PT_REGS_PARM3(&outer) = arg3;
+				}
+				if (prog->kprobe_abi == syscall_kprobe_abi::sys_accept4) {
 					PT_REGS_PARM4(&outer) = arg4;
 #ifdef __NR_accept
 					// accept() calls __sys_accept4 with flags = 0.
