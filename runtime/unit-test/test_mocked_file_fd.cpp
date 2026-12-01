@@ -320,6 +320,37 @@ TEST_CASE("synthetic fs private directory is removed at normal exit",
 		std::filesystem::exists(std::filesystem::path(buffer), ec));
 }
 
+TEST_CASE("uprobe proc fd paths retain their backing file after close",
+          "[syscall-server][uprobe][proc-fd]")
+{
+	shm_fixture fixture;
+	syscall_context ctx;
+	int source_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+	REQUIRE(source_fd >= 0);
+	BOOST_SCOPE_EXIT_ALL(&) { if (source_fd >= 0) close(source_fd); };
+	const std::string proc_path =
+		"/proc/self/fd/" + std::to_string(source_fd);
+	const std::string backing = std::filesystem::read_symlink(proc_path);
+	const bool use_proc_fd = GENERATE(false, true);
+	const std::string path = use_proc_fd ? proc_path : backing;
+	perf_event_attr attr = {};
+	attr.type = (uint32_t)bpftime::determine_uprobe_perf_type();
+	attr.config1 = (uint64_t)(uintptr_t)path.c_str();
+	attr.config2 = 0x10;
+	const int id = ctx.handle_perfevent(&attr, getpid(), -1, -1, 0);
+	REQUIRE(id >= 0);
+	REQUIRE(close(source_fd) == 0);
+	source_fd = -1;
+	const auto *manager = bpftime::shm_holder.global_shared_memory.get_manager();
+	REQUIRE(manager != nullptr);
+	const auto &perf = std::get<bpftime::bpf_perf_event_handler>(
+		manager->get_handler(id));
+	const auto &uprobe = std::get<bpftime::uprobe_perf_event_data>(perf.data);
+	REQUIRE(std::string(uprobe._module_name.c_str()) == backing);
+	REQUIRE(uprobe.pid == getpid());
+	REQUIRE(uprobe.offset == attr.config2);
+}
+
 TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	  "[rootless][map_files][uprobe]")
 {

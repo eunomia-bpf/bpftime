@@ -89,7 +89,9 @@ std::string resolve_uprobe_map_file(const char *name)
 {
 	pid_t pid = 0;
 	unsigned long long start = 0, end = 0;
-	if (!rootless::parse_map_files_path(name, pid, start, end))
+	const bool map_file =
+		rootless::parse_map_files_path(name, pid, start, end);
+	if (!map_file && strncmp(name, "/proc/self/fd/", 14) != 0)
 		return std::string(name);
 #if defined(__linux__)
 	// Raw readlinkat bypasses the interposed syscall/open symbols and keeps
@@ -102,7 +104,7 @@ std::string resolve_uprobe_map_file(const char *name)
 		buffer[rc] = '\0';
 		if (buffer[0] == '/')
 			return std::string(buffer, (size_t)rc);
-	} else if (rc == -EPERM || rc == -EACCES) {
+	} else if (map_file && (rc == -EPERM || rc == -EACCES)) {
 		if (auto resolution = rootless::resolve_map_files_path(name))
 			return resolution->logical_path;
 	}
