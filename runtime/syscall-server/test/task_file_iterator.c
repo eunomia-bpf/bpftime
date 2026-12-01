@@ -22,13 +22,13 @@ static int aliases(int iter,int link,int prog,int map){
  CHECK(map_alias>=0);
  errno=0;CHECK(syscall(SYS_dup3,-1,plain,O_CLOEXEC)==-1&&errno==EBADF);
  errno=0;CHECK(syscall(SYS_dup3,plain,plain,O_CLOEXEC)==-1&&errno==EINVAL);
+ CHECK(close(iter)==0&&close(link)==0&&close(prog)==0&&close(map)==0);
  char output[8];
  CHECK(read(plain,output,sizeof(output))==0);
  CHECK(read(cloexec,output,sizeof(output))==0);
  uint32_t key=0;uint64_t value[2]={0};union bpf_attr a={0};
  a.map_fd=map_alias;a.key=(uintptr_t)&key;a.value=(uintptr_t)value;
  CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0&&value[0]>0&&value[1]==1);
- CHECK(close(iter)==0&&close(link)==0&&close(prog)==0&&close(map)==0);
  CHECK(read(cloexec,output,sizeof(output))==0);
  int native=open("/dev/zero",O_RDONLY|O_CLOEXEC);CHECK(native>=0);
  CHECK(syscall(SYS_dup3,native,plain,O_CLOEXEC)==plain);
