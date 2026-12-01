@@ -73,6 +73,10 @@ is ON the agent uses the trap backend; otherwise it falls back to frida.
 
 ## Limitations
 
+- The current RISC-V backend cannot provide fallback coverage for x86-64
+  `RET` sites rejected by Frida. An x86-64 instruction path would also need
+  per-site backend selection; programs using helpers outside the existing
+  signal-safe set would still fail admission.
 - Two signal deliveries per hit. Measured on a 32-core riscv64 host
   (Release build): ~5.7 µs per uprobe hit and ~8.7 µs per
   uprobe+uretprobe pair on one thread; with 8 threads hitting the same
