@@ -175,14 +175,21 @@ jobs:
               -F body=@"$body"
           fi
 
+      # Only the deploy job publishes the Pages site, and it runs on master
+      # alone; building the artifact on a pull request spends a Pages API
+      # call per run (which can fail on its installation rate limit) for
+      # output nothing consumes.
       - name: Setup Pages
+        if: github.ref == 'refs/heads/master'
         uses: actions/configure-pages@v5
       - name: Build with Jekyll
+        if: github.ref == 'refs/heads/master'
         uses: actions/jekyll-build-pages@v1
         with:
           source: ./
           destination: ./_site
       - name: Upload artifact
+        if: github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@v3
 
   # Deployment job
