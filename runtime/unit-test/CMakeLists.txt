@@ -284,6 +284,7 @@ endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(bpftime-task-file-iterator-test-helper ../syscall-server/test/task_file_iterator.c)
+  target_link_libraries(bpftime-task-file-iterator-test-helper PRIVATE pthread)
   set_target_properties(bpftime-task-file-iterator-test-helper PROPERTIES
       OUTPUT_NAME iterator-execution-fixture RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
