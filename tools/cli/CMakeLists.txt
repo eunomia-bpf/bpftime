@@ -7,7 +7,7 @@ set_target_properties(bpftime-cli-cpp PROPERTIES OUTPUT_NAME "bpftime")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
    TARGET bpftime-syscall-server)
-  add_executable(bpftime_cli_tool_tests test_forward_sigterm.cpp)
+  add_executable(bpftime_cli_tool_tests test_cli.cpp)
   target_link_libraries(bpftime_cli_tool_tests PRIVATE Catch2::Catch2WithMain)
   target_compile_definitions(bpftime_cli_tool_tests PRIVATE
     BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
@@ -36,14 +36,3 @@ target_compile_definitions(bpftime-cli-cpp PRIVATE _GNU_SOURCE)
 add_dependencies(bpftime-cli-cpp spdlog::spdlog FridaCore argparse spdlog runtime bpftime_vm bpftime_vm_compat)
 
 install(TARGETS bpftime-cli-cpp CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
-   TARGET bpftime-syscall-server)
-  add_executable(bpftime_cli_tool_tests test_library_discovery.cpp)
-  target_link_libraries(bpftime_cli_tool_tests PRIVATE Catch2::Catch2WithMain)
-  target_compile_definitions(bpftime_cli_tool_tests PRIVATE
-    BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
-    BPFTIME_SYSCALL_SERVER_LIBRARY="$<TARGET_FILE:bpftime-syscall-server>")
-  add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
-  add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
-endif()
