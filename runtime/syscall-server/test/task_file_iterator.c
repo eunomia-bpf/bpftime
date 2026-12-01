@@ -9,8 +9,44 @@
 #include <unistd.h>
 static int bpf(int cmd, union bpf_attr *a){return syscall(SYS_bpf,cmd,a,sizeof(*a));}
 #define I(c,d,s,o,n) ((struct bpf_insn){.code=(c),.dst_reg=(d),.src_reg=(s),.off=(o),.imm=(n)})
+#define CHECK(condition) do { if (!(condition)) { \
+ fprintf(stderr,"alias check failed at line %d: %s (errno=%d)\n",__LINE__,#condition,errno); return 3; \
+} } while (0)
+static int aliases(int iter,int link,int prog,int map){
+ int plain=fcntl(iter,F_DUPFD,3),cloexec=fcntl(iter,F_DUPFD_CLOEXEC,3);
+ CHECK(plain>=0&&cloexec>=0);
+ CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==0);
+ CHECK((fcntl(cloexec,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ CHECK((fcntl(iter,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ int map_alias=fcntl(map,F_DUPFD_CLOEXEC,3);
+ CHECK(map_alias>=0);
+ errno=0;CHECK(syscall(SYS_dup3,-1,plain,O_CLOEXEC)==-1&&errno==EBADF);
+ errno=0;CHECK(syscall(SYS_dup3,plain,plain,O_CLOEXEC)==-1&&errno==EINVAL);
+ char output[8];
+ CHECK(read(plain,output,sizeof(output))==0);
+ CHECK(read(cloexec,output,sizeof(output))==0);
+ uint32_t key=0;uint64_t value[2]={0};union bpf_attr a={0};
+ a.map_fd=map_alias;a.key=(uintptr_t)&key;a.value=(uintptr_t)value;
+ CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0&&value[0]>0&&value[1]==1);
+ CHECK(close(iter)==0&&close(link)==0&&close(prog)==0&&close(map)==0);
+ CHECK(read(cloexec,output,sizeof(output))==0);
+ int native=open("/dev/zero",O_RDONLY|O_CLOEXEC);CHECK(native>=0);
+ CHECK(syscall(SYS_dup3,native,plain,O_CLOEXEC)==plain);
+ CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ CHECK(read(plain,output,sizeof(output))==sizeof(output));
+ CHECK(output[0]==0&&output[7]==0);
+ CHECK(syscall(SYS_dup3,cloexec,plain,0)==plain);
+ CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==0);
+ CHECK(read(plain,output,sizeof(output))==0);
+ CHECK(close(cloexec)==0&&read(plain,output,sizeof(output))==0);
+ CHECK(close(plain)==0&&close(native)==0);
+ CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0&&value[1]==1);
+ CHECK(close(map_alias)==0);
+ puts("{\"phase\":\"aliases\",\"status\":\"passed\"}");
+ return 0;
+}
 int main(int argc,char **argv){
- if(argc!=2)return 2;int target=atoi(argv[1]);union bpf_attr a={0};a.map_type=BPF_MAP_TYPE_ARRAY;a.key_size=4;a.value_size=16;a.max_entries=1;
+ if(argc!=2&&argc!=3)return 2;int target=atoi(argv[1]);union bpf_attr a={0};a.map_type=BPF_MAP_TYPE_ARRAY;a.key_size=4;a.value_size=16;a.max_entries=1;
  int map=bpf(BPF_MAP_CREATE,&a);if(map<0){perror("map");return 2;}
  struct bpf_insn p[]={
   I(BPF_ALU64|BPF_MOV|BPF_X,6,1,0,0),
@@ -38,6 +74,7 @@ int main(int argc,char **argv){
  printf("{\"phase\":\"linked\",\"uid\":%u,\"pid\":%d,\"map\":%d,\"program\":%d,\"link\":%d,\"query_rc\":%d,\"stored_target\":%u,\"requested_target\":%d,\"lookup_rc\":%d,\"callbacks\":%lu,\"final_callbacks\":%lu}\n",getuid(),getpid(),map,prog,link,query,info.attach_btf_id,target,lookup,value[0],value[1]);fflush(stdout);
  a=(union bpf_attr){0};a.iter_create.link_fd=link;errno=0;int iter=bpf(BPF_ITER_CREATE,&a);int saved=errno;
  printf("{\"phase\":\"create\",\"fd\":%d,\"errno\":%d}\n",iter,saved);fflush(stdout);
+ if(argc==3&&iter>=0)return aliases(iter,link,prog,map);
  int result=77;
  if(iter>=0){char output[4096];ssize_t n=read(iter,output,sizeof(output));int e=errno;a=(union bpf_attr){0};a.map_fd=map;a.key=(uintptr_t)&key;a.value=(uintptr_t)value;lookup=bpf(BPF_MAP_LOOKUP_ELEM,&a);printf("{\"phase\":\"read\",\"returned\":%ld,\"errno\":%d,\"lookup_rc\":%d,\"callbacks\":%lu,\"final_callbacks\":%lu}\n",n,e,lookup,value[0],value[1]);fflush(stdout);result=n==0&&lookup==0&&value[0]>0&&value[1]==1?0:3;close(iter);}
  close(link);close(prog);close(map);return result;
