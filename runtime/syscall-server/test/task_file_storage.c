@@ -3,6 +3,8 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <dirent.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/btf.h>
@@ -29,8 +31,22 @@ static int member(const struct btf *btf,int id,const char *name,int depth){
  }
  return -1;
 }
+static int native_watch_count(void){
+ DIR *directory=opendir("/proc/self/fd");if(!directory)return -1;
+ int total=0;struct dirent *entry;
+ while((entry=readdir(directory))){
+  char *end;long number=strtol(entry->d_name,&end,10);
+  if(!*entry->d_name||*end||number<0)continue;
+  char path[80],target[128];snprintf(path,sizeof(path),"/proc/self/fd/%ld",number);
+  ssize_t bytes=readlink(path,target,sizeof(target)-1);
+  if(bytes>=0){target[bytes]=0;if(strcmp(target,"anon_inode:[eventpoll]")==0)++total;}
+ }
+ closedir(directory);return total;
+}
+
 int main(int argc,char **argv){
  const char *mode=argc>1?argv[1]:"socket";
+ int watches_before=native_watch_count();CHECK(watches_before>=0);
  int use_helper=strcmp(mode,"socket")!=0;
  int absent=strcmp(mode,"create-zero")==0||strcmp(mode,"create-init")==0||strcmp(mode,"absent")==0||strcmp(mode,"fault")==0||strcmp(mode,"invalid-absent")==0;
  int initialize=strcmp(mode,"create-init")==0||strcmp(mode,"existing-init")==0;
@@ -107,7 +123,19 @@ int main(int argc,char **argv){
  a=(union bpf_attr){0};a.map_fd=storage;a.key=(uintptr_t)&alias;a.value=(uintptr_t)&output;
  int lookup=bpf(BPF_MAP_LOOKUP_ELEM,&a);
  CHECK(query_absent?(lookup==-1&&errno==ENOENT):(lookup==0&&output==expected));
+ if(strcmp(mode,"lifetime")==0){
+  int active=native_watch_count();CHECK(active==watches_before+1);
+  CHECK(close(storage)==0&&close(status_map)==0&&close(prog)==0);
+  CHECK(close(link)==0&&close(iter)==0);
+  int remaining=native_watch_count();
+  printf("{\"phase\":\"deferred-watch-close\",\"before\":%d,\"active\":%d,\"remaining\":%d}\n",watches_before,active,remaining);fflush(stdout);
+  CHECK(remaining==watches_before);
+  CHECK(close(btf_fd)==0&&close(alias)==0&&close(socket_fd)==0);
+ }else{
  CHECK(close(iter)==0&&close(link)==0&&close(prog)==0&&close(storage)==0&&close(status_map)==0&&close(btf_fd)==0&&close(alias)==0&&close(socket_fd)==0);
+  CHECK(native_watch_count()==watches_before);
+ }
+
  printf("{\"phase\":\"completed\",\"mode\":\"%s\",\"status\":%u,\"present\":%s,\"value\":%llu}\n",mode,status,query_absent?"false":"true",(unsigned long long)output);
  return 0;
 }
