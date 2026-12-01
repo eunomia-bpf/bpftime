@@ -47,6 +47,7 @@ struct shm_test_fixture {
 
 	shm_test_fixture()
 	{
+		WARN("Raw tracepoint fixture entry");
 		shm_name = "bpftime-ptregs-test-" + std::to_string(getpid());
 		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
 				1) == 0);
@@ -271,6 +272,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 	shm_test_fixture fixture;
 	clear_analysis_env();
 	syscall_context server;
+	WARN("Raw tracepoint phase: startup");
 	prime_syscall_startup(server);
 	bpf_map_attr map_attr {};
 	map_attr.type = BPF_MAP_TYPE_ARRAY;
@@ -355,6 +357,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 		REQUIRE(server.handle_close(prog) == -1);
 		REQUIRE(errno == EBADF);
 	}
+	WARN("Raw tracepoint phase: links created");
 	bpf_attach_ctx context;
 	auto impl = std::make_unique<syscall_trace_attach_impl>();
 	auto *dispatcher = impl.get();
@@ -372,8 +375,11 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 		});
 	runtime_config config;
 	config.jit_enabled = true;
+	WARN("Raw tracepoint phase: initialize attach context");
 	REQUIRE(context.init_attach_ctx_from_handlers(config) == 0);
+	WARN("Raw tracepoint phase: first dispatch");
 	REQUIRE(dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) == -EBADF);
+	WARN("Raw tracepoint phase: concurrent dispatch");
 	std::atomic<bool> valid{true};
 	std::vector<std::thread> workers;
 	for (int n = 0; n < 4; ++n)
@@ -385,6 +391,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 	for (auto &worker : workers)
 		worker.join();
 	REQUIRE(valid.load());
+	WARN("Raw tracepoint phase: validate and close links");
 	uint32_t key = 0;
 	for (int i = 0; i < 2; ++i) {
 		uint64_t observed[4] {};
@@ -397,6 +404,7 @@ TEST_CASE("raw syscall links execute BPF with register contexts and retain progr
 		REQUIRE(observed[3] == uint64_t{0x1234} + i);
 		REQUIRE(server.handle_close(links[i]) == 0);
 	}
+	WARN("Raw tracepoint phase: descriptor reuse");
 	int reused = open_raw_tracepoint(server, "sys_enter");
 	REQUIRE(reused == links[0]);
 	REQUIRE(dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) == -EBADF);
