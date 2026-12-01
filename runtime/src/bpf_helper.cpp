@@ -9,6 +9,10 @@
 #include "trap_uprobe_attach_impl.hpp"
 #endif
 #include "handler/map_handler.hpp"
+#if defined(__linux__)
+#include "bpftime_file_view.hpp"
+#include "bpf_map/userspace/fix_hash_map.hpp"
+#endif
 #include "linux/bpf.h"
 #include <algorithm>
 #include <stdexcept>
@@ -1788,12 +1792,75 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 	return get_extension_helper_group();
 }
 
+#if defined(__linux__)
+thread_local socket_file_view current_socket_file_view
+    __attribute__((tls_model("initial-exec"))) = {};
+
+// The storage backend comes from the socket-storage FD capability.
+template<class Map>
+static uint64_t socket_storage_value(Map &map, uint64_t value, uint64_t flags)
+{
+    if constexpr (requires { map.socket_storage_impl(); }) {
+        const auto &view = current_socket_file_view;
+        auto *storage = map.socket_storage_impl();
+        if (!storage) return 0;
+        if (auto *existing = storage->elem_lookup(&view.cookie))
+            return reinterpret_cast<uintptr_t>(existing);
+        if (!flags) return 0;
+        static constexpr unsigned char zero[32768]{};
+        const size_t size = map.attr.value_size;
+        if (size > sizeof(zero)) return 0;
+        const void *initial = zero;
+        if (value) {
+            if (!view.scratch || size > view.scratch_size ||
+                bpftime_probe_read(reinterpret_cast<uintptr_t>(view.scratch),
+                                   size, value, 0, 0) < 0) return 0;
+            initial = view.scratch;
+        }
+        shm_write_window_guard window(shm_holder.global_shared_memory);
+        if (storage->elem_update(&view.cookie, initial, BPF_NOEXIST, false) < 0)
+            return 0;
+        return reinterpret_cast<uintptr_t>(storage->elem_lookup(&view.cookie));
+    }
+    return 0;
+}
+static uint64_t bpftime_sk_storage_get(uint64_t map, uint64_t sock,
+                                      uint64_t value, uint64_t flags,
+                                      uint64_t) noexcept
+{
+    const int saved = errno;
+    uint64_t result = 0;
+    try {
+        const auto &view = current_socket_file_view;
+        if (sock && sock == reinterpret_cast<uintptr_t>(view.sock) &&
+            view.cookie && flags <= 1 && view.maps &&
+            std::find(view.maps, view.maps + view.map_count, static_cast<int>(map)) !=
+                view.maps + view.map_count) {
+            auto &shm = shm_holder.global_shared_memory;
+            if (shm.is_map_fd(static_cast<int>(map)))
+                if (auto *handler = std::get_if<bpf_map_handler>(
+                        &shm.get_handler(static_cast<int>(map))))
+                    result = socket_storage_value(*handler, value, flags);
+        }
+    } catch (...) {}
+    errno = saved;
+    return result;
+}
+#endif
+
 // Utility function to get the kernel utilities helper group
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
 	static const bpftime_helper_group kernel_helper_group = {
-		{ { BPF_FUNC_probe_read,
+        {
+#if defined(__linux__)
+          { BPF_FUNC_sk_storage_get,
+            bpftime_helper_info{ .index = BPF_FUNC_sk_storage_get,
+                                 .name = "bpf_sk_storage_get",
+                                 .fn = (void *)bpftime_sk_storage_get } },
+#endif
+          { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read,
 			    .name = "bpf_probe_read",
