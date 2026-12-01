@@ -66,6 +66,7 @@ set(TEST_SOURCES
     test_agent_dlopen_uprobe.cpp
     test_cpu_execution.cpp
     test_get_current_pid_tgid.cpp
+    test_get_current_cgroup_id.cpp
     test_prandom_u32.cpp
     test_get_stack.cpp
     test_tracepoint_id.cpp
