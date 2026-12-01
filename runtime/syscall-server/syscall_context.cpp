@@ -439,8 +439,17 @@ syscall_context::~syscall_context()
 
 void syscall_context::release_owned_map_fd(int fd)
 {
+#if defined(__linux__)
+	std::unique_lock storage_lock(socket_storage_mutex, std::defer_lock);
+	if (is_socket_storage_fd(fd) && getpid() == socket_storage_owner_pid)
+		storage_lock.lock();
+#endif
 	bpftime_close(fd);
 	(void)orig_close_fn(fd);
+#if defined(__linux__)
+	if (storage_lock.owns_lock())
+		release_socket_storage_watches();
+#endif
 }
 
 void syscall_context::release_map_in_map_refs(int outer_fd)
@@ -595,7 +604,7 @@ int syscall_context::handle_close(int fd)
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 #if defined(__linux__)
 	std::unique_lock storage_lock(socket_storage_mutex, std::defer_lock);
-	if ((closing_prog || is_socket_storage_fd(fd)) &&
+	if (is_socket_storage_fd(fd) &&
 	    getpid() == socket_storage_owner_pid)
 		storage_lock.lock();
 #endif
