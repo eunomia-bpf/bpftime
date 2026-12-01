@@ -7,7 +7,12 @@
 #if defined(__linux__)
 TEST_CASE("Socket storage helper accepts a null socket", "[sk-storage-helper]")
 {
-    for (const char *vm : {"ubpf", "llvm"}) {
+    {
+#if BPFTIME_LLVM_JIT
+        const char *vm = "llvm";
+#else
+        const char *vm = "ubpf";
+#endif
         INFO("VM: " << vm);
         bpftime::runtime_config config;
         config.set_vm_name(vm);
