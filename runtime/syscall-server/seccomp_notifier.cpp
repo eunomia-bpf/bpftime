@@ -176,8 +176,11 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 		int64_t rc = seccomp::raw_syscall(args[0], args[1], args[2],
 						  args[3], args[4], args[5],
 						  args[6]);
-		if (rc == -EPERM && args[1] == 0 &&
-		    (int)args[2] == RLIMIT_MEMLOCK && args[3] != 0)
+		// pid 0 means the caller; the loader may also pass its own
+		// pid explicitly, which the kernel treats identically.
+		const bool self = args[1] == 0 || args[1] == getpid();
+		if (rc == -EPERM && self && (int)args[2] == RLIMIT_MEMLOCK &&
+		    args[3] != 0)
 			return args[4] != 0 ?
 				       seccomp::raw_syscall(__NR_prlimit64, 0,
 							    RLIMIT_MEMLOCK, 0,
