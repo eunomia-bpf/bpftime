@@ -137,6 +137,8 @@ struct kernel_views {
 struct task_file_program {
     int fd;
     std::vector<ebpf_inst> instructions;
+    std::vector<int> maps;
+    bool uses_socket_storage = false;
     std::string name;
     uint32_t target;
     std::unique_ptr<bpftime_prog> vm;
@@ -146,7 +148,23 @@ struct task_file_program {
 #endif
     task_file_program(int descriptor, const bpf_prog_handler &handler, uint32_t target_id)
         : fd(descriptor), instructions(handler.insns.begin(), handler.insns.end()),
-          name(handler.name.c_str()), target(target_id) {}
+          name(handler.name.c_str()), target(target_id) {
+        for (size_t i = 0; i < instructions.size(); ++i) {
+            const auto &insn = instructions[i];
+            if (insn.code == 0x18) { ++i; continue; }
+            uses_socket_storage |= insn.code == 0x85 && insn.src_reg == 0 && insn.imm == 107;
+        }
+        if (uses_socket_storage) {
+            for (size_t i = 0; i < instructions.size(); ++i) {
+                const auto &insn = instructions[i];
+                if (insn.code != 0x18) continue;
+                if (insn.src_reg == 1 || insn.src_reg == 2) maps.push_back(insn.imm);
+                ++i;
+            }
+            std::sort(maps.begin(), maps.end());
+            maps.erase(std::unique(maps.begin(), maps.end()), maps.end());
+        }
+    }
     int prepare() {
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
         std::call_once(preparation, [&] {
@@ -177,9 +195,11 @@ struct task_file_cursor {
     uint64_t session, sequence = 0;
     bool started = false, finished = false;
     std::vector<uint64_t> arena;
+    std::vector<unsigned char> storage_scratch;
     explicit task_file_cursor(uint64_t id) : session(id) {}
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
-    int run(task_file_program &program, int tid, int tgid, int fd, int native) {
+    template<class Server>
+    int run(Server &server, task_file_program &program, int tid, int tgid, int fd, int native) {
         auto &view = *program.views;
         arena.assign((view.total + 7) / 8, 0);
         auto address = [&](kernel_views::object object) { return reinterpret_cast<uintptr_t>(view.address(arena, object)); };
@@ -221,7 +241,26 @@ struct task_file_cursor {
                 }
             }
         }
-        socket_file_scope scope(native >= 0 ? view.address(arena, kernel_views::file) : nullptr, socket);
+        socket_file_view prepared{.file = native >= 0 ? view.address(arena, kernel_views::file) : nullptr,
+                                  .socket = socket};
+        if (program.uses_socket_storage && socket) {
+            socklen_t length = sizeof(prepared.cookie);
+            if (getsockopt(native, SOL_SOCKET, SO_COOKIE, &prepared.cookie, &length) < 0)
+                return -1;
+            size_t capacity = 0;
+            if constexpr (requires { server.prepare_socket_storage_owner(0, 0, uint64_t(0)); }) {
+                for (int map : program.maps) {
+                    long bytes = server.prepare_socket_storage_owner(map, native, prepared.cookie);
+                    if (bytes < 0) return -1;
+                    capacity = std::max(capacity, static_cast<size_t>(bytes));
+                }
+            } else { errno = EOPNOTSUPP; return -1; }
+            storage_scratch.resize(capacity);
+            prepared.sock = view.address(arena, kernel_views::sock);
+            prepared.maps = program.maps.data(); prepared.map_count = program.maps.size();
+            prepared.scratch = storage_scratch.data(); prepared.scratch_size = storage_scratch.size();
+        }
+        socket_file_scope scope(prepared);
         uint64_t result = 0;
         if (program.vm->bpftime_prog_exec(arena.data(), arena.size() * sizeof(uint64_t), &result) < 0) { errno = EIO; return -1; }
         if (result) { errno = EAGAIN; return -1; }
@@ -350,7 +389,7 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
                 if (pidfd.value >= 0) owner.value = orig_syscall_fn(SYS_pidfd_getfd, pidfd.value, descriptor, 0UL);
             }
             if (owner.value >= 0) {
-                if (cursor.run(program, cursor.current_tid, cursor.current_tgid, descriptor, owner.value) < 0) return -1;
+                if (cursor.run(*this, program, cursor.current_tid, cursor.current_tgid, descriptor, owner.value) < 0) return -1;
                 ++cursor.sequence;
             }
             ++cursor.fd_index;
@@ -358,7 +397,7 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
         }
         cursor.descriptors.clear(); ++cursor.task_index;
     }
-    if (cursor.run(program, 0, 0, 0, -1) < 0) return -1;
+    if (cursor.run(*this, program, 0, 0, 0, -1) < 0) return -1;
     cursor.finished = true;
     return 0;
 #else
