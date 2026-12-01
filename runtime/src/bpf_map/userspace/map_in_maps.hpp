@@ -23,6 +23,13 @@ class array_map_of_maps_impl : public array_map_impl {
 		: array_map_impl(memory, sizeof(int), max_entries)
 	{
 	}
+	long elem_update(const void *key, const void *value, uint64_t flags)
+	{
+		// Kernel bpf_fd_array_map_update_elem accepts BPF_ANY only.
+		if (flags != 0)
+			return errno = EINVAL, -1;
+		return array_map_impl::elem_update(key, value, flags);
+	}
 	void *elem_lookup(const void *key)
 	{
 		auto key_val = array_map_impl::elem_lookup(key);

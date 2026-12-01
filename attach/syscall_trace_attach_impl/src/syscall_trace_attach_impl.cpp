@@ -171,8 +171,8 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 				ctx.args[4] = arg5;
 				ctx.args[5] = arg6;
 				run_callback(prog, ctx);
-			} else if (prog->kprobe_abi !=
-				   syscall_kprobe_abi::syscall_wrapper) {
+			} else if (prog->kprobe_abi == syscall_kprobe_abi::do_mmap ||
+				   prog->kprobe_abi == syscall_kprobe_abi::do_munmap) {
 #if defined(__x86_64__)
 				pt_regs ctx = {};
 				ctx.si = arg1;
@@ -234,6 +234,12 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 				outer.pc = user_ip;
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
+				// __sys_connect takes fd, sockaddr*, addrlen directly.
+				if (prog->kprobe_abi == syscall_kprobe_abi::sys_connect) {
+					PT_REGS_PARM1(&outer) = arg1;
+					PT_REGS_PARM2(&outer) = arg2;
+					PT_REGS_PARM3(&outer) = arg3;
+				}
 				run_callback(prog, outer);
 #else
 				continue;
