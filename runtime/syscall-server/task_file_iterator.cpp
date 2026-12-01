@@ -16,6 +16,7 @@
 #include <sstream>
 #include <system_error>
 #include <linux/bpf.h>
+#include <linux/kcmp.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/syscall.h>
@@ -91,7 +92,7 @@ struct kernel_views {
     explicit kernel_views(uint32_t target) {
         auto path = resolve_redirected_path(std::filesystem::path("/sys/kernel/btf/vmlinux"));
         auto *raw = btf__parse_raw(path ? path->c_str() : "/sys/kernel/btf/vmlinux");
-        if (libbpf_get_error(raw)) throw std::system_error(EOPNOTSUPP, std::generic_category());
+        if (!raw || libbpf_get_error(raw)) throw std::system_error(EOPNOTSUPP, std::generic_category());
         types.reset(raw);
         const auto *type = btf__type_by_id(raw, target);
         const char *name = type ? btf__name_by_offset(raw, type->name_off) : nullptr;
@@ -325,7 +326,7 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
             auto leaders = handle->filter.task.pid ? std::vector<int>{static_cast<int>(handle->filter.task.pid)} : numeric_entries("/proc");
             for (int leader : leaders)
                 for (int tid : numeric_entries("/proc/" + std::to_string(leader) + "/task")) {
-                    long same = tid == leader ? 1 : orig_syscall_fn(SYS_kcmp, leader, tid, 2, 0UL, 0UL);
+                    long same = tid == leader ? 1 : orig_syscall_fn(SYS_kcmp, leader, tid, KCMP_FILES, 0UL, 0UL);
                     if (same > 0) cursor.tids.push_back(tid);
                 }
         }
@@ -339,9 +340,12 @@ long syscall_context::read_task_file_handle_locked(const std::shared_ptr<task_fi
         }
         while (cursor.fd_index < cursor.descriptors.size()) {
             int descriptor = cursor.descriptors[cursor.fd_index];
-            native_fd owner(cursor.current_tgid == getpid() && orig_syscall_fn(SYS_kcmp, syscall(SYS_gettid), cursor.current_tid, 2, 0UL, 0UL) == 0 ?
-                orig_syscall_fn(SYS_fcntl, descriptor, F_DUPFD_CLOEXEC, 3) : -1);
-            if (owner.value < 0) {
+            bool local_files = cursor.current_tgid == getpid() &&
+                orig_syscall_fn(SYS_kcmp, syscall(SYS_gettid), cursor.current_tid, KCMP_FILES, 0UL, 0UL) == 0;
+            native_fd owner(local_files ? orig_syscall_fn(SYS_fcntl, descriptor, F_DUPFD_CLOEXEC, 3) : -1);
+            // A failed local duplication means that entry has closed. Opening
+            // a pidfd here could itself reuse the just-observed descriptor.
+            if (owner.value < 0 && !local_files) {
                 native_fd pidfd(orig_syscall_fn(SYS_pidfd_open, cursor.current_tid, cursor.current_tid == cursor.current_tgid ? 0 : O_EXCL));
                 if (pidfd.value >= 0) owner.value = orig_syscall_fn(SYS_pidfd_getfd, pidfd.value, descriptor, 0UL);
             }
