@@ -497,23 +497,23 @@ static uint64_t read_current_cgroup_id()
 	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0;
+	// Leave one byte for the terminator. A file that fills the rest is
+	// treated as truncated and fails open with 0.
 	size_t used = 0;
-	while (used < sizeof(groups)) {
-		ssize_t count = read(fd, groups + used, sizeof(groups) - used);
+	while (used < sizeof(groups) - 1) {
+		ssize_t count =
+			read(fd, groups + used, sizeof(groups) - 1 - used);
 		if (count < 0) {
 			if (errno == EINTR)
-				continue; // keep what was already read
+				continue;
 			break;
 		}
 		if (count == 0)
-			break; // EOF: `used` bytes are the whole file
+			break;
 		used += count;
 	}
 	close(fd);
-	// A fill of exactly sizeof(groups) is a legal (if unlikely) whole
-	// file; anything that hit the cap without EOF is truncated and
-	// unusable, so fail open only then.
-	if (used == 0 || used > sizeof(groups))
+	if (used == 0 || used == sizeof(groups) - 1)
 		return 0;
 	groups[used] = '\0';
 	for (char *line = groups, *next; line && *line; line = next) {
@@ -545,22 +545,15 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 		    std::memory_order_acquire)) {
 		const int saved_errno = errno;
 		uint64_t id = read_current_cgroup_id();
-		bool expected = false;
-		// First publication wins if cold calls race; never replace a
-		// published snapshot after a cgroup migration.
-		if (bpftime_cached_cgroup_id_resolved.compare_exchange_strong(
-			    expected, true, std::memory_order_acq_rel,
-			    std::memory_order_acquire)) {
-			bpftime_cached_cgroup_id.store(id,
+		// Store the id before publishing it; racing first callers store
+		// the same value.
+		bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
+		bpftime_cached_cgroup_id_resolved.store(true,
 						       std::memory_order_release);
-		} else {
-			id = bpftime_cached_cgroup_id.load(
-				std::memory_order_acquire);
-		}
 		errno = saved_errno;
 		return id;
 	}
-	return bpftime_cached_cgroup_id.load(std::memory_order_acquire);
+	return bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
 }
 #endif
 
