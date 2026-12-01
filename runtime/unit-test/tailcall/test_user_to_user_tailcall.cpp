@@ -3,6 +3,7 @@
 #include "bpftime_shm.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linux/filter.h>
+#include <array>
 #include <unit-test/common_def.hpp>
 
 using namespace bpftime;
@@ -234,6 +235,33 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 					      &ret) >= 0);
 	REQUIRE(ret == 0);
 	delete[] entry8;
+	// Register contexts extend past the historical 64-byte scratch copy.
+	struct bpf_insn large_target[] = {
+		BPF_LDX_MEM(BPF_DW, 0, 1, 248),
+		BPF_ST_MEM(BPF_W, 1, 0, 0x1357),
+		BPF_EXIT_INSN(),
+	};
+	REQUIRE(bpftime_progs_create(
+			1007, (const ebpf_inst *)large_target, 3,
+			"tail_call_large_context",
+			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
+		0);
+	value = 1007;
+	REQUIRE(bpftime_map_update_elem(PROG_ARRAY_MAP_FD, &key, &value, 0) >=
+		0);
+	for (bool jit : { false, true }) {
+		auto config = bpftime_get_runtime_config();
+		config.jit_enabled = jit;
+		bpftime_set_runtime_config(std::move(config));
+		REQUIRE(prog.bpftime_prog_unload() == 0);
+		REQUIRE(prog.bpftime_prog_load(jit) == 0);
+		std::array<uint64_t, 32> large{};
+		large.back() = 0x12345678;
+		REQUIRE(prog.bpftime_prog_exec(large.data(), sizeof(large),
+					       &ret) == 0);
+		REQUIRE(ret == large.back());
+		REQUIRE(large.front() == 0x1357);
+	}
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);
 }

@@ -42,6 +42,11 @@ The main runtime API provides C interfaces for:
 - Event attachment: `bpftime_uprobe_create()`, `bpftime_link_create()`
 - Shared memory: `bpftime_initialize_global_shm()`, JSON import/export
 
+Userspace tail calls retain a caller-supplied context larger than 64 bytes,
+including the remaining extent of an interior alias. Targets share that memory,
+so their context writes reach the caller. Short contexts retain the 64-byte
+zero-padded copy; program-built replacement contexts retain their 64-byte copy.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:
