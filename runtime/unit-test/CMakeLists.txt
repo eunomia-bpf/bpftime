@@ -287,3 +287,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_target_properties(bpftime-task-file-iterator-test-helper PROPERTIES
       OUTPUT_NAME iterator-execution-fixture RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_BUILD_WITH_LIBBPF)
+  add_executable(bpftime-task-file-socket-test-helper ../syscall-server/test/task_file_socket.c)
+  set_target_properties(bpftime-task-file-socket-test-helper PROPERTIES
+      OUTPUT_NAME iterator-socket-fixture RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_dependencies(bpftime-task-file-socket-test-helper libbpf_with_headers)
+  target_include_directories(bpftime-task-file-socket-test-helper PRIVATE ${LIBBPF_INCLUDE_DIRS})
+  target_link_libraries(bpftime-task-file-socket-test-helper PRIVATE ${LIBBPF_LIBRARIES} elf z)
+endif()
