@@ -703,8 +703,8 @@ dispatch(record &item,
 		throw std::runtime_error("short perf sample");
 	memcpy(&pid, raw + 16, 4);
 	memcpy(&tid, raw + 20, 4);
-	SPDLOG_TRACE("software sample pid={} tid={} monotonic_ns={} native_cpu={}",
-		     pid, tid, item.time, item.clock->cpu);
+	SPDLOG_TRACE("software sample pid={} tid={} monotonic_ns={} native_cpu={} ip={}",
+		     pid, tid, item.time, item.clock->cpu, u64(raw + 8));
 
 	auto &target = processes[pid];
 	if (!target)

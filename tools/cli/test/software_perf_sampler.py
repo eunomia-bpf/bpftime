@@ -83,10 +83,10 @@ for frequency in (1, 0, 2):
         assert value[14] >= 1 and value[15] in {pid for pid, tid in identities}, "target executable MMAP2 record"
         if not mapping_only:
             diagnostics = [tuple(map(int, row)) for row in re.findall(
-                r"software sample pid=(\d+) tid=(\d+) monotonic_ns=(\d+) native_cpu=(\d+)",
+                r"software sample pid=(\d+) tid=(\d+) monotonic_ns=(\d+) native_cpu=(\d+) ip=(\d+)",
                 (run / "workload.log").read_text())]
-            assert (value[1] >> 32, value[1] & 0xffffffff, value[2]) in [
-                row[:3] for row in diagnostics], "native diagnostic matches BPF identity/time"
+            assert (value[1] >> 32, value[1] & 0xffffffff, value[2], value[3]) in [
+                (row[0], row[1], row[2], row[4]) for row in diagnostics], "native diagnostic matches BPF identity/time/IP"
             assert value[16] == 0x5a5a, "BPF local-call result"
             assert (value[1] >> 32, value[1] & 0xffffffff) in identities, "sample target identity"
             assert value[2] and value[3] and value[4] and value[5], "sample registers/time/period"
