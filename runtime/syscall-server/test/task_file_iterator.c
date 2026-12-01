@@ -13,12 +13,12 @@ static int bpf(int cmd, union bpf_attr *a){return syscall(SYS_bpf,cmd,a,sizeof(*
  fprintf(stderr,"alias check failed at line %d: %s (errno=%d)\n",__LINE__,#condition,errno); return 3; \
 } } while (0)
 static int aliases(int iter,int link,int prog,int map){
- int plain=fcntl(iter,F_DUPFD,3),cloexec=fcntl(iter,F_DUPFD_CLOEXEC,3);
+ int plain=syscall(SYS_fcntl,iter,F_DUPFD,3),cloexec=syscall(SYS_fcntl,iter,F_DUPFD_CLOEXEC,3);
  CHECK(plain>=0&&cloexec>=0);
- CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==0);
- CHECK((fcntl(cloexec,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
- CHECK((fcntl(iter,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
- int map_alias=fcntl(map,F_DUPFD_CLOEXEC,3);
+ CHECK((syscall(SYS_fcntl,plain,F_GETFD)&FD_CLOEXEC)==0);
+ CHECK((syscall(SYS_fcntl,cloexec,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ CHECK((syscall(SYS_fcntl,iter,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ int map_alias=syscall(SYS_fcntl,map,F_DUPFD_CLOEXEC,3);
  CHECK(map_alias>=0);
  errno=0;CHECK(syscall(SYS_dup3,-1,plain,O_CLOEXEC)==-1&&errno==EBADF);
  errno=0;CHECK(syscall(SYS_dup3,plain,plain,O_CLOEXEC)==-1&&errno==EINVAL);
@@ -32,11 +32,11 @@ static int aliases(int iter,int link,int prog,int map){
  CHECK(read(cloexec,output,sizeof(output))==0);
  int native=open("/dev/zero",O_RDONLY|O_CLOEXEC);CHECK(native>=0);
  CHECK(syscall(SYS_dup3,native,plain,O_CLOEXEC)==plain);
- CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
+ CHECK((syscall(SYS_fcntl,plain,F_GETFD)&FD_CLOEXEC)==FD_CLOEXEC);
  CHECK(read(plain,output,sizeof(output))==sizeof(output));
  CHECK(output[0]==0&&output[7]==0);
  CHECK(syscall(SYS_dup3,cloexec,plain,0)==plain);
- CHECK((fcntl(plain,F_GETFD)&FD_CLOEXEC)==0);
+ CHECK((syscall(SYS_fcntl,plain,F_GETFD)&FD_CLOEXEC)==0);
  CHECK(read(plain,output,sizeof(output))==0);
  CHECK(close(cloexec)==0&&read(plain,output,sizeof(output))==0);
  CHECK(close(plain)==0&&close(native)==0);
