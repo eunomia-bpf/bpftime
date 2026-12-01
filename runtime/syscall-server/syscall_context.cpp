@@ -462,6 +462,11 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
 		return bpftime_map_update_elem(fd, key, value, flags);
 	}
+	// The kernel checks fd-array flags before resolving the inner map fd.
+	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS && flags) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	const int inner_fd = *static_cast<const int *>(value);
 	if (!bpftime_is_map_fd(inner_fd)) {

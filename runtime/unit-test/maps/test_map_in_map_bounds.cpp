@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <thread>
 
 using namespace boost::interprocess;
@@ -84,6 +86,31 @@ TEST_CASE("Array-of-maps syscall lookup returns null for empty slot",
 		static_cast<int *>(map.elem_lookup_userspace(&key));
 	REQUIRE(stored != nullptr);
 	REQUIRE(*stored == 17);
+}
+
+TEST_CASE("Array-of-maps updates accept only BPF_ANY",
+	  "[maps][map_in_map][map_in_map_flags]")
+{
+	const char *run_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	std::string name = std::string(run_name ? run_name : "bpftime") +
+			   "_array_of_maps_flags";
+	shm_cleanup cleanup(name.c_str());
+	managed_shared_memory segment(create_only, name.c_str(), 65536);
+	array_map_of_maps_impl map(segment, 2);
+	uint32_t key = 0;
+	int first = 17, replacement = 23;
+	REQUIRE(map.elem_update(&key, &first, 0) == 0);
+	REQUIRE(map.elem_update(&key, &replacement, 0) == 0);
+	REQUIRE(map.elem_lookup(&key) == reinterpret_cast<void *>(23));
+	const uint64_t invalid_flags[] = { 1, 2, 4, 1ULL << 32 };
+	for (uint64_t flags : invalid_flags) {
+		INFO("update flags=" << flags);
+		REQUIRE(map.elem_update(&key, &replacement, 0) == 0);
+		errno = 0;
+		CHECK(map.elem_update(&key, &first, flags) == -1);
+		CHECK(errno == EINVAL);
+		CHECK(map.elem_lookup(&key) == reinterpret_cast<void *>(23));
+	}
 }
 
 TEST_CASE("Hash-of-maps syscall lookup rejects zero inner fd",

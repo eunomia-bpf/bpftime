@@ -315,4 +315,33 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}
 }
+TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
+	  "[syscall-server][map_in_map_flags]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	union bpf_attr a{};
+	a.map_type = BPF_MAP_TYPE_ARRAY;
+	a.key_size = a.value_size = sizeof(uint32_t);
+	a.max_entries = 1;
+	int inner = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(inner >= 0);
+	a.map_type = BPF_MAP_TYPE_ARRAY_OF_MAPS;
+	a.inner_map_fd = inner;
+	int outer = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(outer >= 0);
+	uint32_t key = 0;
+	int invalid_inner = -1;
+	a = {};
+	a.map_fd = outer;
+	a.key = reinterpret_cast<uintptr_t>(&key);
+	a.value = reinterpret_cast<uintptr_t>(&invalid_inner);
+	for (uint64_t flags : { 1ULL, 2ULL, 4ULL, 1ULL << 32 }) {
+		a.flags = flags;
+		CHECK(ctx.handle_sysbpf(BPF_MAP_UPDATE_ELEM, &a, sizeof(a)) == -1);
+		CHECK(errno == EINVAL);
+	}
+	ctx.handle_close(outer);
+	ctx.handle_close(inner);
+}
 #endif
