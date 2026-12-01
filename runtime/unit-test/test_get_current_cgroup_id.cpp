@@ -52,7 +52,9 @@ TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]
 	// No cgroup-v2 unified line (a v1 or hybrid host, as the arm64 runner
 	// is) has no v2 id to report: the helper fails open with a cached 0,
 	// so the test asserts that contract instead of comparing inodes.
-	const bool v2 = !path.empty() && stat(path.c_str(), &st) == 0;
+	const bool v2 = !path.empty();
+	if (v2)
+		REQUIRE(stat(path.c_str(), &st) == 0);
 	INFO("cgroup v2: " << (v2 ? path : std::string("unavailable")));
 	uint64_t id = 0;
 	errno = E2BIG;
@@ -70,6 +72,9 @@ TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &warm) == 0);
 	CHECK(warm == id);
 	CHECK(errno == ENOTEMPTY);
+	if (!v2) {
+		SKIP("Zero/errno fallback checked; positive cgroup-v2 cache/fork proof is unavailable on this host");
+	}
 
 	if (worker) {
 		// The cache was published by the main thread's cold call above,
