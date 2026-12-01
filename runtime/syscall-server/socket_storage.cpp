@@ -269,6 +269,119 @@ bool syscall_context::validate_socket_storage(const union bpf_attr *a)
 	return true;
 }
 
+// Shared collector preparation for FD calls and native socket producers.
+syscall_context::socket_storage_watch *
+syscall_context::refresh_socket_storage_owners(void *opaque)
+{
+	auto *storage = static_cast<fix_size_hash_map_impl *>(opaque);
+	auto it = socket_storage_watches.find(storage);
+	if (it == socket_storage_watches.end()) {
+		int ep = orig_epoll_create1_fn(EPOLL_CLOEXEC);
+		if (ep < 0)
+			return nullptr;
+		try {
+			it = socket_storage_watches
+				     .emplace(storage,
+					      socket_storage_watch{ ep, {} })
+				     .first;
+		} catch (...) {
+			orig_close_fn(ep);
+			throw;
+		}
+	}
+	auto &watch = it->second;
+	// fdinfo snapshots the native weak watches. A watch survives aliases
+	// and inherited references, then disappears after the last open file
+	// closes.
+	char path[80];
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", watch.epoll_fd);
+	int snapshot = orig_open_fn(path, O_RDONLY | O_CLOEXEC);
+	if (snapshot < 0)
+		return nullptr;
+	std::string text;
+	char buffer[4096];
+	long count;
+	while ((count = orig_syscall_fn(SYS_read, snapshot, buffer,
+					sizeof(buffer))) > 0) {
+		try {
+			text.append(buffer, count);
+		} catch (...) {
+			orig_close_fn(snapshot);
+			throw;
+		}
+	}
+	int saved = errno;
+	orig_close_fn(snapshot);
+	if (count < 0) {
+		errno = saved;
+		return nullptr;
+	}
+	std::unordered_set<uint64_t> alive;
+	for (size_t pos = 0;
+	     (pos = text.find("tfd:", pos)) != std::string::npos; ++pos) {
+		auto data = text.find("data:", pos);
+		if (data == std::string::npos) {
+			errno = EIO;
+			return nullptr;
+		}
+		unsigned long long value;
+		if (sscanf(text.c_str() + data, "data: %llx", &value) != 1) {
+			errno = EIO;
+			return nullptr;
+		}
+		alive.insert(value);
+	}
+	for (auto owner = watch.cookies.begin();
+	     owner != watch.cookies.end();) {
+		if (alive.count(*owner)) {
+			++owner;
+			continue;
+		}
+		storage->elem_delete(&*owner, true);
+		owner = watch.cookies.erase(owner);
+	}
+	return &watch;
+}
+
+int syscall_context::ensure_socket_storage_watch(socket_storage_watch &watch,
+					       int socket_fd, uint64_t cookie)
+{
+	if (!watch.cookies.count(cookie)) {
+		epoll_event event{};
+		event.data.u64 = cookie;
+		if (orig_epoll_ctl_fn(watch.epoll_fd, EPOLL_CTL_ADD, socket_fd,
+				      &event) < 0)
+			return -1;
+		try {
+			watch.cookies.insert(cookie);
+			return 1;
+		} catch (...) {
+			orig_epoll_ctl_fn(watch.epoll_fd, EPOLL_CTL_DEL,
+					  socket_fd, nullptr);
+			throw;
+		}
+	}
+	return 0;
+}
+
+long syscall_context::prepare_socket_storage_owner(int map_fd, int socket_fd,
+						 uint64_t cookie)
+{
+	if (getpid() != socket_storage_owner_pid) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	std::lock_guard lock(socket_storage_mutex);
+	shm_write_window_guard window(shm_holder.global_shared_memory);
+	auto *map = std::get_if<bpf_map_handler>(
+		&shm_holder.global_shared_memory.get_handler(map_fd));
+	if (!map || !map->socket_storage_impl()) return 0;
+	auto *watch = refresh_socket_storage_owners(map->socket_storage_impl());
+	if (!watch || ensure_socket_storage_watch(*watch, socket_fd, cookie) < 0)
+		return -1;
+	return map->attr.value_size;
+}
+
 long syscall_context::socket_storage_operation(int command,
 					       const union bpf_attr *attr)
 {
@@ -338,71 +451,10 @@ long syscall_context::socket_storage_operation(int command,
 		errno = ENOENT;
 		return -1;
 	}
-	if (it == socket_storage_watches.end()) {
-		int ep = orig_epoll_create1_fn(EPOLL_CLOEXEC);
-		if (ep < 0)
-			return -1;
-		try {
-			it = socket_storage_watches
-				     .emplace(storage,
-					      socket_storage_watch{ ep, {} })
-				     .first;
-		} catch (...) {
-			orig_close_fn(ep);
-			throw;
-		}
-	}
-	auto &watch = it->second;
-	// fdinfo snapshots the native weak watches. A watch survives aliases
-	// and inherited references, then disappears after the last open file
-	// closes.
-	char path[80];
-	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", watch.epoll_fd);
-	int snapshot = orig_open_fn(path, O_RDONLY | O_CLOEXEC);
-	if (snapshot < 0)
-		return -1;
-	std::string text;
-	char buffer[4096];
-	long count;
-	while ((count = orig_syscall_fn(SYS_read, snapshot, buffer,
-					sizeof(buffer))) > 0) {
-		try {
-			text.append(buffer, count);
-		} catch (...) {
-			orig_close_fn(snapshot);
-			throw;
-		}
-	}
-	int saved = errno;
-	orig_close_fn(snapshot);
-	if (count < 0) {
-		errno = saved;
-		return -1;
-	}
-	std::unordered_set<uint64_t> alive;
-	for (size_t pos = 0;
-	     (pos = text.find("tfd:", pos)) != std::string::npos; ++pos) {
-		auto data = text.find("data:", pos);
-		if (data == std::string::npos) {
-			errno = EIO;
-			return -1;
-		}
-		unsigned long long value;
-		if (sscanf(text.c_str() + data, "data: %llx", &value) != 1) {
-			errno = EIO;
-			return -1;
-		}
-		alive.insert(value);
-	}
-	for (auto owner = watch.cookies.begin();
-	     owner != watch.cookies.end();) {
-		if (alive.count(*owner)) {
-			++owner;
-			continue;
-		}
-		storage->elem_delete(&*owner, true);
-		owner = watch.cookies.erase(owner);
-	}
+	auto *owners = refresh_socket_storage_owners(storage);
+	if (!owners) return -1;
+	auto &watch = *owners;
+	int saved;
 	if (command == BPF_MAP_LOOKUP_ELEM) {
 		auto *value = storage->elem_lookup(&cookie);
 		if (!value) {
@@ -416,22 +468,9 @@ long syscall_context::socket_storage_operation(int command,
 	}
 	if (command == BPF_MAP_DELETE_ELEM)
 		return storage->elem_delete(&cookie, true);
-	bool added = false;
-	if (!watch.cookies.count(cookie)) {
-		epoll_event event{};
-		event.data.u64 = cookie;
-		if (orig_epoll_ctl_fn(watch.epoll_fd, EPOLL_CTL_ADD, socket_fd,
-				      &event) < 0)
-			return -1;
-		try {
-			watch.cookies.insert(cookie);
-			added = true;
-		} catch (...) {
-			orig_epoll_ctl_fn(watch.epoll_fd, EPOLL_CTL_DEL,
-					  socket_fd, nullptr);
-			throw;
-		}
-	}
+	int registration = ensure_socket_storage_watch(watch, socket_fd, cookie);
+	if (registration < 0) return -1;
+	bool added = registration > 0;
 	long result =
 		storage->elem_update(&cookie, input.data(), attr->flags, true);
 	if (result < 0) {

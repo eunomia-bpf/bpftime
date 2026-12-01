@@ -78,6 +78,9 @@ class syscall_context {
 	bool validate_socket_storage(const union bpf_attr *attr);
 	long socket_storage_operation(int command, const union bpf_attr *attr);
 	void release_socket_storage_watches(bool all = false);
+	socket_storage_watch *refresh_socket_storage_owners(void *storage);
+	int ensure_socket_storage_watch(socket_storage_watch &watch, int fd,
+					uint64_t cookie);
 #endif
 	std::unordered_set<uintptr_t> mocked_mmap_values;
 	std::mutex map_in_map_refs_mutex;
@@ -179,6 +182,10 @@ class syscall_context {
 	// deadlock on the same std::call_once). Use this, never start_up()
 	// directly, when pre-warming before installing the seccomp filter.
 	void try_startup();
+#if defined(__linux__)
+	// Cold native producers retain their FD while preparing weak ownership.
+	long prepare_socket_storage_owner(int map_fd, int socket_fd, uint64_t cookie);
+#endif
 
 #if __linux__
 	long handle_prlimit64(pid_t pid, unsigned int resource,
