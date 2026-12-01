@@ -394,11 +394,28 @@ std::optional<int> syscall_context::close_task_file_handle_locked(int fd, std::v
 std::optional<long> syscall_context::duplicate_task_file_handle(int oldfd, int newfd, int command, unsigned long argument)
 {
     std::shared_ptr<task_file_handle> source;
-    { std::lock_guard lock(deferred_map_close_mutex); auto it = iterator_handles.find(oldfd); if (it != iterator_handles.end()) source = it->second; }
-    if (!source) return {};
+    bool replacing_iterator;
+    {
+        std::lock_guard lock(deferred_map_close_mutex);
+        auto it = iterator_handles.find(oldfd);
+        if (it != iterator_handles.end()) source = it->second;
+        replacing_iterator = command < 0 && iterator_handles.count(newfd);
+    }
+    if (!source && (!replacing_iterator || bpftime_is_map_fd(oldfd))) return {};
     long result = command < 0 ? orig_syscall_fn(SYS_dup3, oldfd, newfd, argument) : orig_syscall_fn(SYS_fcntl, oldfd, command, argument);
     if (result < 0) return result;
-    std::lock_guard lock(deferred_map_close_mutex);
-    iterator_handles[static_cast<int>(result)] = source;
+    int saved = errno;
+    std::vector<int> released;
+    {
+        std::lock_guard lock(deferred_map_close_mutex);
+        if (command < 0 && iterator_handles.count(newfd))
+            close_task_file_handle_locked(newfd, released);
+        if (source) iterator_handles[static_cast<int>(result)] = std::move(source);
+    }
+    // dup3 already installed the replacement; retire only its old ledger entry.
+    for (int fd : released)
+        if (fd != result) orig_close_fn(fd);
+    if (!released.empty()) release_unreferenced_deferred_maps();
+    errno = saved;
     return result;
 }
