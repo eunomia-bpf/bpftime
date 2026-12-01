@@ -408,7 +408,8 @@ std::optional<long> syscall_context::duplicate_task_file_handle(int oldfd, int n
     std::vector<int> released;
     {
         std::lock_guard lock(deferred_map_close_mutex);
-        if (command < 0 && iterator_handles.count(newfd))
+        auto destination = iterator_handles.find(newfd);
+        if (command < 0 && destination != iterator_handles.end() && destination->second != source)
             close_task_file_handle_locked(newfd, released, false);
         if (source) iterator_handles[static_cast<int>(result)] = std::move(source);
     }
