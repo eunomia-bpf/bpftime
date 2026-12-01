@@ -1805,14 +1805,19 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
-	static const bpftime_helper_group kernel_helper_group = [] {
-	bpftime_helper_group group = {
+	static const bpftime_helper_group kernel_helper_group = {
 		{ { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read,
 			    .name = "bpf_probe_read",
 			    .fn = (void *)bpftime_probe_read,
 		    } },
+#if defined(__linux__) && defined(__x86_64__)
+		  { BPF_FUNC_get_numa_node_id,
+		    bpftime_helper_info{ BPF_FUNC_get_numa_node_id,
+				       "bpf_get_numa_node_id",
+				       (void *)bpftime_get_numa_node_id } },
+#endif
 		  { BPF_FUNC_get_smp_processor_id,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_smp_processor_id,
@@ -1998,14 +2003,6 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 					 .fn = (void *)bpftime_get_func_ip } } }
 
 	};
-
-#if defined(__linux__) && defined(__x86_64__)
-	group.register_helper({ BPF_FUNC_get_numa_node_id,
-				"bpf_get_numa_node_id",
-				(void *)bpftime_get_numa_node_id });
-#endif
-	return group;
-	}();
 
 	return kernel_helper_group;
 }
