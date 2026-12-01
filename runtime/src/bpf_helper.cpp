@@ -458,11 +458,10 @@ static thread_local uint64_t bpftime_cached_host_identity = 0;
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
-// Process-wide cgroup id snapshot: `resolved` distinguishes "not yet read"
-// from "read and the answer is 0", so 0 is never overloaded and UINT64_MAX
-// (a legal st_ino) stays a real id rather than a failure marker.
+// State 0 = unresolved, 1 = publishing, 2 = ready. Keep state separate
+// so every uint64_t id, including a failed lookup's zero, can be cached.
 static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
-static std::atomic<bool> bpftime_cached_cgroup_id_resolved{ false };
+static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
 #elif __APPLE__
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -476,8 +475,7 @@ static void bpftime_refresh_cached_identity_in_child()
 	bpftime_cached_tid = -1;
 	// A cgroup migration across fork must be observed, so the child
 	// re-reads instead of inheriting the parent's snapshot.
-	bpftime_cached_cgroup_id_resolved.store(false,
-					       std::memory_order_relaxed);
+	bpftime_cgroup_cache_state.store(0, std::memory_order_relaxed);
 #elif __APPLE__
 	bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -541,15 +539,20 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 {
 	if (bpftime_identity_atfork_status != 0)
 		return 0;
-	if (!bpftime_cached_cgroup_id_resolved.load(
-		    std::memory_order_acquire)) {
+	if (bpftime_cgroup_cache_state.load(std::memory_order_acquire) != 2) {
 		const int saved_errno = errno;
 		uint64_t id = read_current_cgroup_id();
-		// Store the id before publishing it; racing first callers store
-		// the same value.
-		bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
-		bpftime_cached_cgroup_id_resolved.store(true,
-						       std::memory_order_release);
+		uint8_t expected = 0;
+		if (bpftime_cgroup_cache_state.compare_exchange_strong(
+			    expected, 1, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
+			bpftime_cgroup_cache_state.store(2, std::memory_order_release);
+		} else if (expected == 2) {
+			id = bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+		}
+		// If another caller is still publishing, use our own cold lookup
+		// rather than wait or read an ID that has not been published yet.
 		errno = saved_errno;
 		return id;
 	}

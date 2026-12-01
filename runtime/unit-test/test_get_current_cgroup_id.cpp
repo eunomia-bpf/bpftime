@@ -4,6 +4,8 @@
 #include "seccomp_bpf_compat.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <array>
+#include <barrier>
 #include <cerrno>
 #include <cstddef>
 #include <fstream>
@@ -31,6 +33,43 @@ static bool deny_cgroup_lookup()
 	sock_fprog program{ static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter };
 	return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
 	       prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+}
+
+// Run [cgroup-cold] alone in a fresh process to exercise first publication.
+TEST_CASE("Concurrent cold cgroup lookups publish the native ID", "[cgroup][cgroup-cold]")
+{
+	std::ifstream cgroups("/proc/self/cgroup");
+	std::string line, path;
+	while (std::getline(cgroups, line))
+		if (line.starts_with("0::/"))
+			path = "/sys/fs/cgroup" + line.substr(3);
+	if (path.empty())
+		SKIP("Concurrent positive-ID proof requires cgroup v2");
+	struct stat st {};
+	REQUIRE(stat(path.c_str(), &st) == 0);
+	REQUIRE(st.st_ino != 0);
+	ebpf_inst insns[] = { { .code = 0x85, .imm = 80 }, { .code = 0x95 } };
+	bpftime::runtime_config config;
+	bpftime::bpftime_prog prog(insns, 2, "cold_cgroup", config);
+	REQUIRE(bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
+		.add_helper_group_to_prog(&prog) == 0);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
+	std::array<std::thread, 16> threads;
+	std::array<bool, 16> results {};
+	std::barrier start(static_cast<ptrdiff_t>(threads.size()));
+	for (size_t i = 0; i < threads.size(); ++i) {
+		threads[i] = std::thread([&, i] {
+			start.arrive_and_wait();
+			errno = E2BIG;
+			uint64_t id = 0;
+			results[i] = prog.bpftime_prog_exec(nullptr, 0, &id) == 0 &&
+				     id == st.st_ino && errno == E2BIG;
+		});
+	}
+	for (auto &thread : threads)
+		thread.join();
+	for (bool ok : results)
+		CHECK(ok);
 }
 
 TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]")
