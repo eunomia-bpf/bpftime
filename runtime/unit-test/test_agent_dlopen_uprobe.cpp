@@ -160,6 +160,33 @@ std::string read_line(int fd)
 
 } // namespace
 
+#if defined(__x86_64__)
+// The text-segment transformer trampoline is only implemented on x86-64.
+TEST_CASE("Preloaded transformer preserves host pthread keys",
+	  "[agent][transformer][tls]")
+{
+	shm_fixture shm;
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		setenv("LD_PRELOAD", BPFTIME_AGENT_TRANSFORMER_LIBRARY, 1);
+		setenv("AGENT_SO", BPFTIME_AGENT_LIBRARY, 1);
+		unsetenv("BPFTIME_AGENT_USE_DLOPEN");
+		// Isolate library loading from unrelated executable rewriting.
+		setenv("BPFTIME_SKIP_TEXT_SEGMENT_TRACER", "1", 1);
+		execl(BPFTIME_TRANSFORMER_PTHREAD_HELPER,
+		      "transformer-pthread-key-helper", nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	while (waitpid(child, &status, 0) < 0)
+		REQUIRE(errno == EINTR);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+#endif
+
 TEST_CASE(
 	"Preloaded agent skips unmapped DSOs at startup and attaches them on dlopen without resetting active links",
 	"[agent][dlopen]")

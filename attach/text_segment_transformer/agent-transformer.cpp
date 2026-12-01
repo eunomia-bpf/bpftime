@@ -85,7 +85,9 @@ extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 	SPDLOG_DEBUG("Using agent {}", agent_so);
 	cs_arch_register_x86();
 	SPDLOG_DEBUG("Loading dynamic library..");
-	const bool use_same_namespace =
+	// A second libc has an independent pthread-key allocator but shares
+	// the host thread's key slots. Preload must preserve those host slots.
+	const bool use_same_namespace = !injected_with_frida ||
 		getenv("BPFTIME_AGENT_USE_DLOPEN") != nullptr;
 	auto next_handle = use_same_namespace ?
 				   dlopen(agent_so, RTLD_NOW | RTLD_LOCAL) :
