@@ -91,7 +91,11 @@ std::string resolve_uprobe_map_file(const char *name)
 	unsigned long long start = 0, end = 0;
 	const bool map_file =
 		rootless::parse_map_files_path(name, pid, start, end);
-	if (!map_file && strncmp(name, "/proc/self/fd/", 14) != 0)
+	if (!map_file
+#if defined(__x86_64__) || defined(__aarch64__)
+	    && strncmp(name, "/proc/self/fd/", 14) != 0
+#endif
+	)
 		return std::string(name);
 #if defined(__linux__)
 	// Raw readlinkat bypasses the interposed syscall/open symbols and keeps

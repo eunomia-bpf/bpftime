@@ -320,6 +320,7 @@ TEST_CASE("synthetic fs private directory is removed at normal exit",
 		std::filesystem::exists(std::filesystem::path(buffer), ec));
 }
 
+#if defined(__x86_64__) || defined(__aarch64__)
 TEST_CASE("uprobe proc fd paths retain their backing file after close",
           "[syscall-server][uprobe][proc-fd]")
 {
@@ -350,6 +351,7 @@ TEST_CASE("uprobe proc fd paths retain their backing file after close",
 	REQUIRE(uprobe.pid == getpid());
 	REQUIRE(uprobe.offset == attr.config2);
 }
+#endif
 
 TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	  "[rootless][map_files][uprobe]")
