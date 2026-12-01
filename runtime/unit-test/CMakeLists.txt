@@ -287,5 +287,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIM
   set_target_properties(bpftime-task-file-storage-test-helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" OUTPUT_NAME storage-helper-consumer)
   add_dependencies(bpftime-task-file-storage-test-helper libbpf_with_headers)
   target_include_directories(bpftime-task-file-storage-test-helper PRIVATE ${LIBBPF_INCLUDE_DIRS})
-  target_link_libraries(bpftime-task-file-storage-test-helper PRIVATE ${LIBBPF_LIBRARIES} elf z)
+  set_property(TARGET bpftime-task-file-storage-test-helper PROPERTY C_STANDARD 11)
+  target_link_libraries(bpftime-task-file-storage-test-helper PRIVATE ${LIBBPF_LIBRARIES} elf z pthread)
 endif()

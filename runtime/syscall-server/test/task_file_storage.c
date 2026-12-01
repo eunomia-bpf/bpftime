@@ -14,6 +14,9 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"storage check failed line %d: %s (errno=%d)\n",__LINE__,#c,errno); return 3; } } while (0)
 #define I(c,d,s,o,n) ((struct bpf_insn){.code=(c),.dst_reg=(d),.src_reg=(s),.off=(o),.imm=(n)})
 static int bpf(int command,union bpf_attr *a){return syscall(SYS_bpf,command,a,sizeof(*a));}
@@ -44,8 +47,53 @@ static int native_watch_count(void){
  closedir(directory);return total;
 }
 
+struct active_state { uint32_t phase, release; uint64_t value; };
+static atomic_int active_done;
+static ssize_t active_result;
+static int active_error;
+static void *active_read(void *argument){
+ char bytes[8];errno=0;
+ active_result=read((int)(intptr_t)argument,bytes,sizeof(bytes));active_error=errno;
+ atomic_store(&active_done,1);return NULL;
+}
+static uint64_t monotonic_ns(void){
+ struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
+ return (uint64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+static int active_close(int iter,int link,int prog,int storage,int status_map,
+                        int btf_fd,int socket_fd,int alias,int watches_before){
+ int observer=syscall(SYS_fcntl,status_map,F_DUPFD_CLOEXEC,3);CHECK(observer>=0);
+ pthread_t thread;atomic_store(&active_done,0);
+ CHECK(pthread_create(&thread,NULL,active_read,(void *)(intptr_t)iter)==0);
+ uint32_t key=0;struct active_state state={0};union bpf_attr a={0};
+ a.map_fd=observer;a.key=(uintptr_t)&key;a.value=(uintptr_t)&state;
+ uint64_t deadline=monotonic_ns()+5000000000ULL;
+ do{
+  CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0);
+  if(state.phase==1)break;
+  CHECK(!atomic_load(&active_done)&&monotonic_ns()<deadline);
+  struct timespec pause={.tv_nsec=1000000};nanosleep(&pause,NULL);
+ }while(1);
+ CHECK(!atomic_load(&active_done));
+ CHECK(close(storage)==0&&close(status_map)==0&&close(prog)==0);
+ CHECK(close(link)==0&&close(iter)==0&&close(socket_fd)==0&&close(alias)==0);
+ CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0&&state.phase==1);
+ int active=native_watch_count();CHECK(active==watches_before+1);
+ CHECK(!atomic_load(&active_done));
+ printf("{\"phase\":\"active-close-retained\",\"watch_count\":%d,\"reader_active\":true,\"user_handles_closed\":true}\n",active);fflush(stdout);
+ state.release=1;CHECK(bpf(BPF_MAP_UPDATE_ELEM,&a)==0);
+ CHECK(pthread_join(thread,NULL)==0&&active_result==0);
+ CHECK(bpf(BPF_MAP_LOOKUP_ELEM,&a)==0&&state.phase==3&&state.value==42);
+ int remaining=native_watch_count();
+ printf("{\"phase\":\"active-close-complete\",\"marker\":%u,\"value\":%llu,\"before\":%d,\"remaining\":%d,\"read_errno\":%d}\n",state.phase,(unsigned long long)state.value,watches_before,remaining,active_error);fflush(stdout);
+ CHECK(remaining==watches_before);
+ CHECK(close(observer)==0&&close(btf_fd)==0);
+ return 0;
+}
+
 int main(int argc,char **argv){
  const char *mode=argc>1?argv[1]:"socket";
+ int active=strcmp(mode,"active-close")==0;
  int watches_before=native_watch_count();CHECK(watches_before>=0);
  int use_helper=strcmp(mode,"socket")!=0;
  int absent=strcmp(mode,"create-zero")==0||strcmp(mode,"create-init")==0||strcmp(mode,"absent")==0||strcmp(mode,"fault")==0||strcmp(mode,"invalid-absent")==0;
@@ -82,7 +130,7 @@ int main(int argc,char **argv){
  a.flags=0;a.key=(uintptr_t)&alias;a.value=(uintptr_t)&output;
  int before=bpf(BPF_MAP_LOOKUP_ELEM,&a);
  CHECK(absent?(before==-1&&errno==ENOENT):(before==0&&output==41));
- a=(union bpf_attr){0};a.map_type=BPF_MAP_TYPE_ARRAY;a.key_size=4;a.value_size=4;a.max_entries=1;
+ a=(union bpf_attr){0};a.map_type=BPF_MAP_TYPE_ARRAY;a.key_size=4;a.value_size=active?sizeof(struct active_state):4;a.max_entries=1;
  int status_map=bpf(BPF_MAP_CREATE,&a);CHECK(status_map>=0);
  printf("{\"phase\":\"storage-ready\",\"uid\":%u,\"socket\":%d,\"alias\":%d,\"value\":%llu,\"helper\":%s}\n",getuid(),socket_fd,alias,(unsigned long long)output,use_helper?"true":"false");fflush(stdout);
  struct bpf_insn program[96];unsigned n=0,exits[8],exit_count=0;
@@ -98,6 +146,18 @@ int main(int argc,char **argv){
  ADD(BPF_ALU64|BPF_MOV|BPF_X,2,10,0,0);ADD(BPF_ALU64|BPF_ADD|BPF_K,2,0,0,-4);
  ADD(BPF_JMP|BPF_CALL,0,0,0,BPF_FUNC_map_lookup_elem);EXIT_IF(BPF_JEQ,0,0);
  ADD(BPF_ST|BPF_W|BPF_MEM,0,0,0,1);
+ if(active){
+  ADD(BPF_ALU64|BPF_MOV|BPF_K,7,0,0,10000000);
+  unsigned again=n;
+  MAP(1,status_map);ADD(BPF_ALU64|BPF_MOV|BPF_X,2,10,0,0);ADD(BPF_ALU64|BPF_ADD|BPF_K,2,0,0,-4);
+  ADD(BPF_JMP|BPF_CALL,0,0,0,BPF_FUNC_map_lookup_elem);EXIT_IF(BPF_JEQ,0,0);
+  ADD(BPF_ALU64|BPF_MOV|BPF_X,8,0,0,0);ADD(BPF_LDX|BPF_W|BPF_MEM,1,8,4,0);
+  unsigned released=n;ADD(BPF_JMP|BPF_JNE|BPF_K,1,0,0,0);
+  ADD(BPF_ALU64|BPF_SUB|BPF_K,7,0,0,1);
+  int back=(int)again-(int)n-1;ADD(BPF_JMP|BPF_JNE|BPF_K,7,0,back,0);
+  ADD(BPF_ST|BPF_W|BPF_MEM,8,0,0,4);EXIT_IF(BPF_JA,0,0);
+  program[released].off=n-released-1;
+ }
  if(use_helper){
   MAP(1,storage);ADD(BPF_ALU64|BPF_MOV|BPF_X,2,9,0,0);
   if(initialize){
@@ -107,6 +167,7 @@ int main(int argc,char **argv){
   ADD(BPF_ALU64|BPF_MOV|BPF_K,4,0,0,flags);
   ADD(BPF_JMP|BPF_CALL,0,0,0,BPF_FUNC_sk_storage_get);EXIT_IF(BPF_JEQ,0,0);
   ADD(BPF_LDX|BPF_DW|BPF_MEM,1,0,0,0);ADD(BPF_ALU64|BPF_ADD|BPF_K,1,0,0,1);ADD(BPF_STX|BPF_DW|BPF_MEM,0,1,0,0);
+  if(active){ADD(BPF_STX|BPF_DW|BPF_MEM,8,1,8,0);ADD(BPF_ST|BPF_W|BPF_MEM,8,0,0,3);}
  }
  for(unsigned i=0;i<exit_count;++i)program[exits[i]].off=n-exits[i]-1;
  ADD(BPF_ALU64|BPF_MOV|BPF_K,0,0,0,0);ADD(BPF_JMP|BPF_EXIT,0,0,0,0);
@@ -116,6 +177,7 @@ int main(int argc,char **argv){
  a=(union bpf_attr){0};a.link_create.prog_fd=prog;a.link_create.attach_type=BPF_TRACE_ITER;a.link_create.iter_info=(uintptr_t)&filter;a.link_create.iter_info_len=sizeof(filter);
  int link=bpf(BPF_LINK_CREATE,&a);CHECK(link>=0);
  a=(union bpf_attr){0};a.iter_create.link_fd=link;int iter=bpf(BPF_ITER_CREATE,&a);CHECK(iter>=0);
+ if(active)return active_close(iter,link,prog,storage,status_map,btf_fd,socket_fd,alias,watches_before);
  char buffer[8];errno=0;int read_result=read(iter,buffer,sizeof(buffer)),read_error=errno;
  printf("{\"phase\":\"iterator-read\",\"result\":%d,\"errno\":%d,\"helper\":%s}\n",read_result,read_error,use_helper?"true":"false");fflush(stdout);
  CHECK(read_result==0);
