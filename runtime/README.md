@@ -423,3 +423,15 @@ not increase actual `mlock` privileges. Requests the kernel accepts still take
 effect normally. Other resources, foreign PIDs, disabled emulation and
 `BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
 only MEMLOCK resource requests for this compatibility path.
+
+### Current cgroup identity
+
+On Linux, `bpf_get_current_cgroup_id` resolves the cgroup-v2 path from
+`/proc/self/cgroup` and the directory inode under `/sys/fs/cgroup` on its first
+lookup. Its process-wide atomic snapshot is shared by threads and cleared in
+the fork child. Unlike the kernel's per-call task lookup, moving the process or
+one of its threads to another cgroup after publication leaves the parent using its old ID; a fork child or a new
+executable resolves again. Concurrent cold lookups may race, with the first publication
+winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
+unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
+Warm calls preserve errno and perform no filesystem lookup, allocation or lock.

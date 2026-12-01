@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/stat.h>
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
@@ -457,6 +458,10 @@ static thread_local uint64_t bpftime_cached_host_identity = 0;
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
+// State 0 = unresolved, 1 = publishing, 2 = ready. Keep state separate
+// so every uint64_t id, including a failed lookup's zero, can be cached.
+static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
+static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
 #elif __APPLE__
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -468,6 +473,9 @@ static void bpftime_refresh_cached_identity_in_child()
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
 	bpftime_cached_tid = -1;
+	// A cgroup migration across fork must be observed, so the child
+	// re-reads instead of inheriting the parent's snapshot.
+	bpftime_cgroup_cache_state.store(0, std::memory_order_relaxed);
 #elif __APPLE__
 	bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -475,6 +483,82 @@ static void bpftime_refresh_cached_identity_in_child()
 
 static const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, bpftime_refresh_cached_identity_in_child);
+
+#if __linux__
+// cgroup v2 only: reads the unified-hierarchy `0::` line of
+// /proc/self/cgroup. A host whose first matching line is not `0::` (mixed
+// v1, or a container runtime remapping) has no v2 id to report and fails
+// open with 0.
+static uint64_t read_current_cgroup_id()
+{
+	char groups[PATH_MAX + 4];
+	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	// Leave one byte for the terminator. A file that fills the rest is
+	// treated as truncated and fails open with 0.
+	size_t used = 0;
+	while (used < sizeof(groups) - 1) {
+		ssize_t count =
+			read(fd, groups + used, sizeof(groups) - 1 - used);
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (count == 0)
+			break;
+		used += count;
+	}
+	close(fd);
+	if (used == 0 || used == sizeof(groups) - 1)
+		return 0;
+	groups[used] = '\0';
+	for (char *line = groups, *next; line && *line; line = next) {
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		if (strncmp(line, "0::/", 4) != 0)
+			continue;
+		constexpr char root[] = "/sys/fs/cgroup";
+		const size_t length = strlen(line + 3);
+		if (sizeof(root) + length > sizeof(groups))
+			return 0;
+		memmove(groups + sizeof(root) - 1, line + 3, length + 1);
+		memcpy(groups, root, sizeof(root) - 1);
+		struct stat st {};
+		if (stat(groups, &st) == 0 && S_ISDIR(st.st_mode))
+			return st.st_ino;
+		break;
+	}
+	return 0;
+}
+
+static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
+					    uint64_t, uint64_t)
+{
+	if (bpftime_identity_atfork_status != 0)
+		return 0;
+	if (bpftime_cgroup_cache_state.load(std::memory_order_acquire) != 2) {
+		const int saved_errno = errno;
+		uint64_t id = read_current_cgroup_id();
+		uint8_t expected = 0;
+		if (bpftime_cgroup_cache_state.compare_exchange_strong(
+			    expected, 1, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
+			bpftime_cgroup_cache_state.store(2, std::memory_order_release);
+		} else if (expected == 2) {
+			id = bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+		}
+		// If another caller is still publishing, use our own cold lookup
+		// rather than wait or read an ID that has not been published yet.
+		errno = saved_errno;
+		return id;
+	}
+	return bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+}
+#endif
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t)
@@ -1871,6 +1955,13 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_get_current_pid_tgid",
 			    .fn = (void *)bpftime_get_current_pid_tgid,
 		    } },
+#if __linux__
+		  { BPF_FUNC_get_current_cgroup_id,
+		    bpftime_helper_info{
+			    .index = BPF_FUNC_get_current_cgroup_id,
+			    .name = "bpf_get_current_cgroup_id",
+			    .fn = (void *)bpftime_get_current_cgroup_id } },
+#endif
 		  { BPF_FUNC_get_current_uid_gid,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_current_uid_gid,
