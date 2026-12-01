@@ -87,8 +87,9 @@ int bpftime_ubpf_vm::load_code(const void *code, size_t code_len)
 				     (ebpf_inst *)code + insn_count);
 	for (size_t i = 0; i < insn_count; i++) {
 		auto &curr_insn = insns[i];
-		// Patch helper call
-		if (curr_insn.code == EBPF_OP_CALL) {
+		// Only static helper calls carry IDs. Local calls carry relative
+		// offsets; leave those and unsupported call kinds to uBPF.
+		if (curr_insn.code == EBPF_OP_CALL && curr_insn.src_reg == 0) {
 			if (auto itr = helper_id_map.find(curr_insn.imm);
 			    itr != helper_id_map.end()) {
 				curr_insn.imm = itr->second;
