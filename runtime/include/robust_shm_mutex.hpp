@@ -220,11 +220,11 @@ with_robust_shm_lock(bool should_lock, bool blocking, robust_shm_mutex &lock,
 {
 	using Ret = std::invoke_result_t<Fn>;
 	auto invoke_guarded = [&]() noexcept -> Ret {
-		const int saved_errno = errno;
 		try {
 			return fn();
 		} catch (...) {
-			errno = blocking ? ENOMEM : saved_errno;
+			if (blocking)
+				errno = ENOMEM;
 			if constexpr (std::is_pointer_v<Ret>)
 				return Ret(nullptr);
 			else

@@ -1975,7 +1975,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  { BPF_FUNC_get_numa_node_id,
 		    bpftime_helper_info{ BPF_FUNC_get_numa_node_id,
 				       "bpf_get_numa_node_id",
-				       (void *)bpftime_get_numa_node_id } },
+				       bpftime_get_numa_node_id } },
 #endif
 		  { BPF_FUNC_get_smp_processor_id,
 		    bpftime_helper_info{
