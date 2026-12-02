@@ -94,6 +94,9 @@ TEST_CASE("bpf_get_current_pid_tgid reports the calling process after fork")
 #include <linux/bpf_common.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <ucontext.h>
 
 TEST_CASE("PID namespace identity translates on cache fill and refreshes on fork")
 {
@@ -189,5 +192,51 @@ TEST_CASE("PID namespace identity hot path makes no system calls")
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+#endif
+
+#if __linux__
+static uint64_t pid_small_stack_expected;
+static int pid_small_stack_result;
+static void call_pid_on_small_stack()
+{
+	pid_small_stack_result = call_helper() != pid_small_stack_expected ||
+				 call_helper() != pid_small_stack_expected;
+}
+
+TEST_CASE("PID cold and cached default calls fit a guarded small stack",
+	  "[helpers][pid-small-stack]")
+{
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		rlimit cores{0, 0};
+		setrlimit(RLIMIT_CORE, &cores);
+		unsetenv("BPFTIME_HOST_PROCFS");
+		bpftime::reload_agent_bootstrap_config_from_env();
+		pid_small_stack_expected = (uint64_t(getpid()) << 32) | current_tid();
+		const size_t page = sysconf(_SC_PAGESIZE);
+		void *area = mmap(nullptr, 3 * page, PROT_NONE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (area == MAP_FAILED ||
+		    mprotect((char *)area + page, page, PROT_READ | PROT_WRITE))
+			_exit(77);
+		ucontext_t caller{}, small{};
+		if (getcontext(&small))
+			_exit(77);
+		small.uc_stack.ss_sp = (char *)area + page;
+		small.uc_stack.ss_size = page;
+		small.uc_link = &caller;
+		makecontext(&small, call_pid_on_small_stack, 0);
+		if (swapcontext(&caller, &small))
+			_exit(77);
+		_exit(pid_small_stack_result);
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+		SKIP("guarded ucontext stack unavailable");
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
 }
 #endif
