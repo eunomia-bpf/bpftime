@@ -20,6 +20,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <ucontext.h>
+#endif
 
 extern "C" uint64_t bpftime_get_current_comm(uint64_t buf,
 					     uint64_t size, uint64_t,
@@ -358,5 +363,50 @@ TEST_CASE("bpf_get_current_comm survives fork and refreshes after execve",
 	// 5 = execve failed; 6 = fork inheritance broke; anything else non-zero
 	// comes from the reentry self-check in the execve'd image.
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+#endif
+
+#if defined(__linux__)
+static int comm_small_stack_result;
+static void call_comm_on_small_stack()
+{
+    char comm[16];
+    comm_small_stack_result =
+        bpftime_get_current_comm((uintptr_t)comm, sizeof(comm), 0, 0, 0) ||
+        bpftime_get_current_comm((uintptr_t)comm, sizeof(comm), 0, 0, 0);
+}
+
+TEST_CASE("comm cold and cached calls fit a guarded small stack",
+          "[helpers][comm][comm-small-stack]")
+{
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        rlimit cores{0, 0};
+        setrlimit(RLIMIT_CORE, &cores);
+        const size_t page = sysconf(_SC_PAGESIZE);
+        void *area = mmap(nullptr, 3 * page, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (area == MAP_FAILED ||
+            mprotect((char *)area + page, page, PROT_READ | PROT_WRITE))
+            _exit(77);
+        ucontext_t caller{}, small{};
+        if (getcontext(&small))
+            _exit(77);
+        small.uc_stack.ss_sp = (char *)area + page;
+        // Keep the stack budget fixed on hosts with larger pages, too.
+		small.uc_stack.ss_size = 4096;
+        small.uc_link = &caller;
+        makecontext(&small, call_comm_on_small_stack, 0);
+        if (swapcontext(&caller, &small))
+            _exit(77);
+        _exit(comm_small_stack_result);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77)
+        SKIP("guarded ucontext stack unavailable");
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
 #endif
