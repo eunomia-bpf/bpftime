@@ -525,9 +525,6 @@ void start_up(syscall_context &ctx)
 				[&](bool flg) {
 					ctx.enable_mock_after_initialized.store(
 						flg, std::memory_order_relaxed);
-					SPDLOG_INFO(
-						"syscall server: Set enable_mock_after_initialized to {}",
-						flg);
 				});
 #ifdef ENABLE_BPFTIME_VERIFIER
 			std::vector<int32_t> helper_ids;
