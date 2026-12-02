@@ -148,6 +148,15 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		int map_fd = (int)ctx.handle_sysbpf(BPF_MAP_CREATE, &attr,
 						     sizeof(attr));
 		require_reserved_handle(map_fd);
+		struct bpf_map_info info {};
+		union bpf_attr query {};
+		query.info.bpf_fd = map_fd;
+		query.info.info = (uintptr_t)&info;
+		query.info.info_len = sizeof(info);
+		REQUIRE(ctx.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &query,
+					 sizeof(query)) == 0);
+		REQUIRE(info.btf_id == 0);
+
 		REQUIRE(ctx.handle_close(map_fd) == 0);
 
 		// bpftime_maps_create with fd == -1 allocates through
