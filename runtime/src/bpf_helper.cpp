@@ -20,6 +20,7 @@
 #include <pthread.h>
 #elif __linux__
 #include <pthread.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -1362,6 +1363,18 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
+				       uint64_t, uint64_t)
+{
+	unsigned node = 0;
+	const int saved_errno = errno;
+	getcpu(nullptr, &node);
+	errno = saved_errno;
+	return node;
+}
+#endif
+
 uint64_t bpftime_get_smp_processor_id()
 {
 	int cpu = my_sched_getcpu();
@@ -1883,6 +1896,12 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_probe_read",
 			    .fn = (void *)bpftime_probe_read,
 		    } },
+#if defined(__linux__) && defined(__x86_64__)
+		  { BPF_FUNC_get_numa_node_id,
+		    bpftime_helper_info{ BPF_FUNC_get_numa_node_id,
+				       "bpf_get_numa_node_id",
+				       (void *)bpftime_get_numa_node_id } },
+#endif
 		  { BPF_FUNC_get_smp_processor_id,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_smp_processor_id,
