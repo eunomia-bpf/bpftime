@@ -229,6 +229,13 @@ fork handler fails, each call resolves the identity directly instead.
    - Monitor syscall interception
    - Profile map operations
 
+## NUMA node helper
+
+On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) queries the running CPU's
+physical NUMA node with glibc `getcpu()`. The libc wrapper selects the native
+vDSO on supported hosts. The helper preserves `errno` and returns zero when
+the query fails. The `getcpu()` libc interface is available from glibc 2.29.
+
 ## Synthetic task helpers
 
 `bpf_get_current_task` and `bpf_get_current_task_btf` return a zero-filled,
