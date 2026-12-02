@@ -54,7 +54,7 @@
 
 ## Checklist
 
-- [ ] My code follows the style guidelines and `AGENTS.md` / `CLAUDE.md` of this project
+- [ ] My code follows the style guidelines and `AGENTS.md` of this project
 - [ ] Single responsibility (one PR, one thing): addresses one independent root cause or cohesive capability without bundling orthogonal changes ("A and B")
 - [ ] Necessity proven: explicitly stated the reproduced problem, why existing OS/library/runtime primitives cannot solve it directly, and exact `prod / test / doc` line deltas with zero extra baggage
 - [ ] I have performed a self-review of my own code and my changes generate no new warnings
