@@ -225,7 +225,8 @@ TEST_CASE("PID cold and cached default calls fit a guarded small stack",
 		if (getcontext(&small))
 			_exit(77);
 		small.uc_stack.ss_sp = (char *)area + page;
-		small.uc_stack.ss_size = page;
+		// Keep the stack budget fixed on hosts with larger pages, too.
+		small.uc_stack.ss_size = 4096;
 		small.uc_link = &caller;
 		makecontext(&small, call_pid_on_small_stack, 0);
 		if (swapcontext(&caller, &small))
