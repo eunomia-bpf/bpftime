@@ -19,6 +19,7 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #elif __linux__
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #include <fcntl.h>
@@ -1364,12 +1365,36 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+using vdso_getcpu_fn = int (*)(unsigned *, unsigned *, void *);
+static std::atomic<vdso_getcpu_fn> bpftime_vdso_getcpu{ nullptr };
+
+static void bpftime_init_vdso_getcpu()
+{
+	// Resolve Linux x86-64 __vdso_getcpu once at helper registration time so
+	// the runtime uses the kernel vDSO without binding to getcpu@GLIBC_2.29.
+	if (void *vdso = dlopen("linux-vdso.so.1",
+				RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
+		void *sym = dlsym(vdso, "__vdso_getcpu");
+		bpftime_vdso_getcpu.store(
+			reinterpret_cast<vdso_getcpu_fn>(sym),
+			std::memory_order_release);
+		dlclose(vdso);
+	}
+}
+
 static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
-				       uint64_t, uint64_t)
+					 uint64_t, uint64_t)
 {
 	unsigned node = 0;
 	const int saved_errno = errno;
-	getcpu(nullptr, &node);
+	int rc = -1;
+	if (auto fn = bpftime_vdso_getcpu.load(std::memory_order_acquire)) {
+		rc = fn(nullptr, &node, nullptr);
+	} else {
+		rc = static_cast<int>(syscall(SYS_getcpu, nullptr, &node, nullptr));
+	}
+	if (rc != 0)
+		node = 0;
 	errno = saved_errno;
 	return node;
 }
@@ -1889,6 +1914,13 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
+#if defined(__linux__) && defined(__x86_64__)
+	static const bool vdso_getcpu_ready = [] {
+		bpftime_init_vdso_getcpu();
+		return true;
+	}();
+	(void)vdso_getcpu_ready;
+#endif
 	static const bpftime_helper_group kernel_helper_group = {
 		{ { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
