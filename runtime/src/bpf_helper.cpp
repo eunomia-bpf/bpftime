@@ -839,8 +839,9 @@ current_comm_cache &get_current_comm_cache()
 void initialize_current_comm_cache()
 {
 	auto &cache = get_current_comm_cache();
-	char path[PATH_MAX];
-	auto len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+	// pthread_once owns this storage until the name is published.
+	char *path = cache.basename;
+	auto len = readlink("/proc/self/exe", path, sizeof(cache.basename) - 1);
 	if (len == -1)
 		return;
 	path[len] = '\0';
@@ -849,8 +850,7 @@ void initialize_current_comm_cache()
 		if (path[index] == '/')
 			filename = path + index + 1;
 	}
-	strncpy(cache.basename, filename, sizeof(cache.basename) - 1);
-	cache.basename[sizeof(cache.basename) - 1] = '\0';
+	memmove(cache.basename, filename, len - (filename - path) + 1);
 	cache.valid = true;
 }
 
@@ -867,6 +867,28 @@ const int current_comm_atfork_status =
 	pthread_atfork(nullptr, nullptr, reset_current_comm_cache_in_child);
 } // namespace
 #endif
+
+static __attribute__((noinline)) uint64_t
+read_current_comm_fallback(uint64_t buf, uint64_t size)
+{
+	// This helper can run from an allocation callback (for example an
+	// uprobe on malloc/mmap) while libc already holds an allocator lock.
+	// A lazily initialized std::string takes the heap on its first long
+	// value, which re-enters the allocator and can self-deadlock. The
+	// fallback path resolves the name into a stack buffer without heap.
+	char strbuf[PATH_MAX];
+	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
+	if (len == -1)
+		return 1;
+	strbuf[len] = 0;
+	const char *filename = strbuf;
+	for (decltype(len) index = 0; index < len; ++index) {
+		if (strbuf[index] == '/')
+			filename = strbuf + index + 1;
+	}
+	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
+	return 0;
+}
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t)
@@ -888,23 +910,7 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 	// handler registration failed: keep the historical per-call retry and
 	// its return code.
 #endif
-	// This helper can run from an allocation callback (for example an
-	// uprobe on malloc/mmap) while libc already holds an allocator lock.
-	// A lazily initialized std::string takes the heap on its first long
-	// value, which re-enters the allocator and can self-deadlock. The
-	// fallback path resolves the name into a stack buffer without heap.
-	char strbuf[PATH_MAX];
-	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
-	if (len == -1)
-		return 1;
-	strbuf[len] = 0;
-	const char *filename = strbuf;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (strbuf[index] == '/')
-			filename = strbuf + index + 1;
-	}
-	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
-	return 0;
+	return read_current_comm_fallback(buf, size);
 }
 // Userspace map backends report failure the libc way: -1 with the host errno
 // set. The kernel's bpf_map_*_elem helpers report a negative errno in the
