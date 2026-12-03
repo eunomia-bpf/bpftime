@@ -232,9 +232,11 @@ fork handler fails, each call resolves the identity directly instead.
 ## NUMA node helper
 
 On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) queries the running CPU's
-physical NUMA node with glibc `getcpu()`. The libc wrapper selects the native
-vDSO on supported hosts. The helper preserves `errno` and returns zero when
-the query fails. The `getcpu()` libc interface is available from glibc 2.29.
+physical NUMA node by resolving `__vdso_getcpu` from `linux-vdso.so.1` once
+during helper group registration (falling back to `syscall(SYS_getcpu, ...)` if
+the vDSO symbol is unavailable). This uses the native vDSO without binding the
+shared libraries to `getcpu@GLIBC_2.29`, preserves `errno`, and returns zero on
+failure.
 
 ## Synthetic task helpers
 
