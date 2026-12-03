@@ -253,6 +253,13 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "pairs_ok") == 1);
 	REQUIRE(field(result.fields, "after_ret") == -1);
 	REQUIRE(field(result.fields, "after_errno") == ENOENT);
+	// Null buffers with a non-zero count fail with EFAULT.
+	REQUIRE(field(result.fields, "null_ret") == -1);
+	REQUIRE(field(result.fields, "null_errno") == EFAULT);
+	// A map type that cannot drain reports its error, with count 0.
+	REQUIRE(field(result.fields, "array_ret") == -1);
+	REQUIRE(field(result.fields, "array_errno") == ENOTSUP);
+	REQUIRE(field(result.fields, "array_count") == 0);
 }
 
 TEST_CASE("intercepted bpf() enforces BPF_F_RDONLY/WRONLY across map types",
