@@ -491,7 +491,7 @@ static const int bpftime_identity_atfork_status = pthread_atfork(
 // /proc/self/cgroup. A host whose first matching line is not `0::` (mixed
 // v1, or a container runtime remapping) has no v2 id to report and fails
 // open with 0.
-static uint64_t read_current_cgroup_id()
+static __attribute__((noinline)) uint64_t read_current_cgroup_id()
 {
 	char groups[PATH_MAX + 4];
 	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
