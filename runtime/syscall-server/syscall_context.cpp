@@ -1063,6 +1063,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		auto *keys = (char *)(uintptr_t)batch.keys;
 		auto *values = (char *)(uintptr_t)batch.values;
 		const uint32_t want = batch.count;
+		if (want > 0 && (!keys || !values)) {
+			errno = EFAULT;
+			return -1;
+		}
 		uint32_t done = 0;
 		if (cmd == BPF_MAP_UPDATE_BATCH) {
 			for (; done < want; done++) {
@@ -1093,10 +1097,21 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		for (uint32_t i = 0; i < walked; i++) {
 			char *key = keys + i * key_size;
+			errno = 0;
 			if (bpftime_map_lookup_and_delete_elem(
 				    batch.map_fd, key,
-				    values + done * value_size) != 0)
+				    values + done * value_size) != 0) {
+				// The kernel's syscall drain stops at the
+				// first element the map cannot serve (for
+				// example ENOTSUP on ARRAY) and reports it;
+				// only ENOENT, an element removed in between,
+				// is skipped.
+				if (errno != ENOENT) {
+					batch.count = 0;
+					return -1;
+				}
 				continue;
+			}
 			if (i != done)
 				memcpy(keys + done * key_size, key, key_size);
 			done++;

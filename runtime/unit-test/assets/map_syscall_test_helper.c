@@ -285,6 +285,31 @@ static int check_batch(void)
 	ret = map_lookup(fd, &keys[0], &left);
 	printf("after_ret=%d\n", ret);
 	printf("after_errno=%d\n", errno);
+
+	/* Null buffers with a non-zero count fail with EFAULT, not a crash. */
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = fd;
+	attr.batch.count = 1;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+	printf("null_ret=%d\n", ret);
+	printf("null_errno=%d\n", ret == 0 ? 0 : errno);
+
+	/* A map type that cannot drain reports its error instead of success. */
+	int array_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
+				  sizeof(unsigned long long), 2, 0);
+	unsigned int a_key = 0;
+	unsigned long long a_value = 0;
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = array_fd;
+	attr.batch.keys = (unsigned long long)(unsigned long)&a_key;
+	attr.batch.values = (unsigned long long)(unsigned long)&a_value;
+	attr.batch.count = 1;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+	printf("array_ret=%d\n", ret);
+	printf("array_errno=%d\n", ret == 0 ? 0 : errno);
+	printf("array_count=%u\n", attr.batch.count);
 	return 0;
 }
 
