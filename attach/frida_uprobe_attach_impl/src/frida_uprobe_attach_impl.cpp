@@ -36,7 +36,7 @@ frida_attach_impl::~frida_attach_impl()
 {
 	if (backtracer != nullptr)
 		g_object_unref(backtracer);
-	gum_object_unref((GumInterceptor *)interceptor);
+	g_object_unref((GumInterceptor *)interceptor);
 }
 
 frida_attach_impl::frida_attach_impl(bool use_fuzzy_backtracer)
