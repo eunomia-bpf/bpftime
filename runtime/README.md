@@ -93,9 +93,12 @@ branch faults on an 8 KiB guarded stack during Boost list insertion. The same co
 is below the writable stack's lower bound. Compiler and build options affect
 these native frame sizes.
 
-A separate Release build of test integration `653ac10b`, using eCapture
-commit `9d0ea420`, completes one owned GoTLS TLS 1.2 keylog request: client
-and collector exit 0, and the captured record matches the server reference.
+A separate [recorded Release check](https://github.com/eunomia-bpf/bpftime/issues/1083#issuecomment-7357173293)
+uses test integration `653ac10b`, published on the
+[`test/gotls-llvm-stack-fix` fork branch](https://github.com/yunwei37/bpftime/tree/test/gotls-llvm-stack-fix),
+with eCapture commit `9d0ea420`. It completes one owned GoTLS TLS 1.2 keylog
+request: client and collector exit 0, and the captured record matches the
+server reference.
 This result applies to that integration and build profile; it does not set a
 safe stack budget for arbitrary callbacks.
 
