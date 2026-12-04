@@ -3,3 +3,4 @@ micro-bench
 benchmark-output.json
 syscount/read-sendmsg
 matplotlib
+seccomp/epoll_indefinite_wait_bench
