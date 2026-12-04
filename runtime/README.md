@@ -84,15 +84,16 @@ and create producer shards on demand. The first output for a thread/event pair
 enters Boost list insertion and allocates that shard's ring in shared memory.
 These operations run on the application's callback stack.
 
-Cold output therefore needs separate stack validation from a cache hit. In a
-GCC 14.2 Debug build, a real event using the cache-frame fix in
-[#1111](https://github.com/eunomia-bpf/bpftime/pull/1111) faults on an 8 KiB
-guarded stack during Boost list insertion. The same cold output succeeds on
+Cold output therefore needs separate stack validation from a cache hit. The
+recorded GCC 14.2 Debug measurement uses `74a7c5c7`, tested separately from
+master with the cache-frame change proposed in
+[#1111](https://github.com/eunomia-bpf/bpftime/pull/1111). Cold output in that
+branch faults on an 8 KiB guarded stack during Boost list insertion. The same cold output succeeds on
 64 KiB, and warmed output succeeds on 8 KiB. The faulting native stack pointer
 is below the writable stack's lower bound. Compiler and build options affect
 these native frame sizes.
 
-The cache-frame fix leaves first-producer creation unchanged. A callback that
+The measured cache-frame change leaves first-producer creation unchanged. A callback that
 reaches the helper, or delivers a record before its application fails, does
 not establish host survival. Validate the target's real exit status and
 completed application operation as well as captured records; see
