@@ -77,7 +77,7 @@ child_result run_map_helper(const char *mode, const char *shm_name,
 			// A blocked notification must fail the test within ten
 			// seconds; a deadlocked child dies on signal 14 with
 			// no fields printed, while a teardown crash keeps its
-			// raw status (139 = SIGSEGV, 130 = SIGALRM first).
+			// raw status (139 = SIGSEGV with a core dump).
 			alarm(10);
 		}
 		execl(BPFTIME_MAP_SYSCALL_TEST_HELPER,
