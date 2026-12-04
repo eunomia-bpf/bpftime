@@ -18,7 +18,7 @@ Newest first. Read before starting a change. A pull request that reverses an ent
 - **2026-11-28: rootless seccomp USER_NOTIF native pass-through semantics for ordinary syscalls** (syscall-server scope, `BPFTIME_GO_SECCOMP=1`, PR #1015). The `LD_PRELOAD` hot-path "Four Zeros" rules do not apply: the 2026-11-26 entry below states the syscall server is out of their scope. Recorded behaviour:
   1. ordinary syscalls answer `SECCOMP_USER_NOTIF_FLAG_CONTINUE` and run in the kernel; only fake-fd, map-files, tracefs and synthetic-FS syscalls stay emulated;
   2. the native/emulated classification reads the target's argument memory once and is best-effort across the seccomp_unotify(2) TOCTOU window — same process, not a security boundary;
-  3. an unprivileged `prlimit64(..., RLIMIT_MEMLOCK, ...)` raise that the kernel rejects with `EPERM` is reported as success while `old_limit` is filled by a native read; no other `prlimit64` operation is rewritten;
+  3. `RLIMIT_MEMLOCK` setup is not handled here: the filter diverts only MEMLOCK `prlimit64`/`setrlimit` requests and `syscall_context::handle_prlimit64` answers them, as the 2026-11-29 MEMLOCK entry (#1074) records;
   4. indefinite `epoll_wait`/`epoll_pwait` is emulated in 1 ms slices; when another notification is queued, the slice loop peeks the listener with a zero-timeout `poll()` and returns `-EINTR`, so the fixed eight-worker pool cannot be exhausted by waiters (epoll callers already handle `EINTR`; the retried wait re-enters the filter).
   Mechanism discussion and the review findings this entry closes live in the #1015 review thread. Maintainer agreement under the #950 new-mechanism rule is still due on this entry; the AI patrol review is recorded evidence, not that agreement.
 
