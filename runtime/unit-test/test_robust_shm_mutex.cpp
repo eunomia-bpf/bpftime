@@ -10,6 +10,7 @@
 #include <atomic>
 #include <new>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,6 +62,14 @@ pid_t fork_killed_holder(bpftime::robust_shm_mutex *m, bool reap_immediately)
 		REQUIRE(waitpid(pid, &status, 0) == pid);
 		REQUIRE(WIFSIGNALED(status));
 		REQUIRE(WTERMSIG(status) == SIGKILL);
+	} else {
+		// Lock only after the holder has died, but leave it unreaped.
+		// Blocking on the mutex first relies on the kernel waking a
+		// waiter when the owner dies, which gVisor does not do; the
+		// arm64 sandbox runner then hangs until the job times out.
+		siginfo_t info{};
+		REQUIRE(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0);
+		REQUIRE(info.si_code == CLD_KILLED);
 	}
 	return pid;
 }
