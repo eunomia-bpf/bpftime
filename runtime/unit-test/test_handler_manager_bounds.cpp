@@ -92,11 +92,20 @@ TEST_CASE("open_fake_fd refuses and closes fds beyond the handler table")
 {
 	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
 	env_var_guard max_fd_guard("BPFTIME_MAX_FD_COUNT");
-	shm_name_guard.set("bpftime_open_fake_fd_bounds_test_shm");
+	const char *seg_name = "bpftime_open_fake_fd_bounds_test_shm";
+	shm_name_guard.set(seg_name);
 	max_fd_guard.set(std::to_string(TEST_FD_COUNT));
 
-	bpftime_shm shm("bpftime_open_fake_fd_bounds_test_shm",
-			shm_open_type::SHM_REMOVE_AND_CREATE);
+	// Declared before shm so it removes the segment after shm is gone,
+	// also when a REQUIRE below fails.
+	struct shm_remove_guard {
+		const char *name;
+		~shm_remove_guard()
+		{
+			shared_memory_object::remove(name);
+		}
+	} remove_guard{ seg_name };
+	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	// Push the process fd number space past the handler pool so the next
 	// open() returns a value larger than manager->size()
