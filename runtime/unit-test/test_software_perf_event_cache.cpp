@@ -16,6 +16,9 @@
 #include <vector>
 #if __linux__
 #include <sys/syscall.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <ucontext.h>
 #include <sys/wait.h>
 #endif
 
@@ -66,6 +69,18 @@ struct cache_fixture {
 		return event->output_data(&payload, sizeof(payload));
 	}
 };
+struct small_stack_output {
+	bpftime::software_perf_event_data *event;
+	int result = -1;
+};
+small_stack_output *active_small_stack_output;
+
+void output_on_small_stack()
+{
+	cache_payload payload{ 0, 1 };
+	active_small_stack_output->result = active_small_stack_output->event
+		->output_data(&payload, sizeof(payload));
+}
 } // namespace
 
 TEST_CASE("Software perf shard cache evicts and rebuilds beyond its capacity",
@@ -200,6 +215,51 @@ TEST_CASE("Software perf shard resolves the child's tid after fork",
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(WIFEXITED(status));
 	// 3 = output failed in the child; 4 = the child kept the parent's tid.
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+
+TEST_CASE("Cached software perf output fits a four KiB stack",
+	  "[perf_event][perf-cache-small-stack]")
+{
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		rlimit no_core{ 0, 0 };
+		setrlimit(RLIMIT_CORE, &no_core);
+		cache_fixture fixture;
+		auto *event = fixture.events[0];
+		if (fixture.output(event, 0, 0) != 0 || !event->has_data())
+			_exit(3);
+		const auto before = event->get_header_ref().data_head;
+		const size_t page = getpagesize();
+		void *mapping = mmap(nullptr, 3 * page, PROT_NONE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mapping == MAP_FAILED || page < 4096 ||
+		    mprotect(static_cast<char *>(mapping) + page, page,
+			     PROT_READ | PROT_WRITE) != 0)
+			_exit(3);
+		ucontext_t caller{}, small{};
+		if (getcontext(&small) != 0)
+			_exit(3);
+		small.uc_stack.ss_sp = static_cast<char *>(mapping) + page;
+		small.uc_stack.ss_size = 4096;
+		small.uc_link = &caller;
+		small_stack_output state{ event };
+		active_small_stack_output = &state;
+		makecontext(&small, output_on_small_stack, 0);
+		if (swapcontext(&caller, &small) != 0)
+			_exit(3);
+		const bool ok = state.result == 0 && event->has_data() &&
+			event->get_header_ref().data_head > before;
+		munmap(mapping, 3 * page);
+		_exit(ok ? 0 : 1);
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	boost::interprocess::shared_memory_object::remove(
+		("SoftwarePerfCacheTestShm-" + std::to_string(child)).c_str());
+	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
