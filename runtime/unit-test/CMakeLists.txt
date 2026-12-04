@@ -137,7 +137,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE
             test_rootless_seccomp_constructor.cpp
-            syscall_server/test_seccomp_fastpath.cpp)
+            syscall_server/test_seccomp_fastpath.cpp
+            syscall_server/test_dup3_equal_fd.cpp)
     endif()
     target_sources(bpftime_runtime_tests PRIVATE
         test_get_current_uid_gid.cpp
