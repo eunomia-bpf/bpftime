@@ -503,6 +503,13 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		}
 #endif
 		auto cookie = handler.attach_cookie;
+		const uint64_t *raw_generation = nullptr;
+		uint64_t generation = 0;
+		if (attach_type == (int)bpf_event_type::BPF_TYPE_RAW_TRACEPOINT) {
+			raw_generation = shm_holder.global_shared_memory.get_manager()
+				->raw_link_generation_slot(id);
+			generation = __atomic_load_n(raw_generation, __ATOMIC_ACQUIRE);
+		}
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 		if (dynamic_cast<attach::trap::trap_attach_impl *>(attach_impl)) {
 			if (int err = prog->prepare_for_signal_execution(); err < 0)
@@ -511,6 +518,9 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 #endif
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
+				if (raw_generation &&
+				    __atomic_load_n(raw_generation, __ATOMIC_ACQUIRE) != generation)
+					return 0;
 				if (auto *ctx = attach::current_signal_callback)
 					ctx->cookie = cookie;
 				else

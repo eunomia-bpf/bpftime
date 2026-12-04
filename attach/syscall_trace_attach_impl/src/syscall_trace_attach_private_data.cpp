@@ -35,6 +35,10 @@ int syscall_trace_attach_private_data::initialize_from_string(
 	is_enter = true;
 	event = syscall_trace_event::syscall;
 	kprobe_abi = syscall_kprobe_abi::syscall_wrapper;
+	if (sv == "sys_enter" || sv == "sys_exit") {
+		is_enter = sv == "sys_enter";
+		return 0;
+	}
 	constexpr std::string_view x86_syscall_prefix = "__x64_sys_";
 	constexpr std::string_view arm64_syscall_prefix = "__arm64_sys_";
 	constexpr std::string_view kernel_do_prefix = "do_";

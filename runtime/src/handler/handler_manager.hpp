@@ -43,7 +43,7 @@ using boost::interprocess::allocator;
 using boost::interprocess::vector;
 
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
-constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
+constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler_v2";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
 // The "_v2" suffix marks the lock-free atomic slot layout. A segment left
 // behind by the previous boost::interprocess::set build stores different
@@ -108,6 +108,8 @@ class handler_manager {
 			managed_shared_memory &memory);
 
 	bool is_allocated(int fd) const;
+	// Stable storage for callbacks retained after a raw link closes.
+	const uint64_t *raw_link_generation_slot(int fd) const noexcept;
 
 	int find_minimal_unused_idx() const;
 
@@ -122,6 +124,8 @@ class handler_manager {
 
     private:
 	handler_variant_vector handlers;
+	vector<uint64_t, allocator<uint64_t, managed_shared_memory::segment_manager>>
+		raw_link_generations;
 };
 static_assert(shm_safe_type<handler_manager>);
 

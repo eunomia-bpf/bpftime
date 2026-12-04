@@ -5,7 +5,7 @@
  *  - in userspace mode BPF_RAW_TRACEPOINT_OPEN("sys_enter") is emulated by
  *    default, without requiring BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET;
  *  - an explicit positive offset overrides the default;
- *  - an explicit "0" and any non-sys_enter name keep passing the syscall
+ *  - an explicit "0" and unhandled names keep passing the syscall
  *    through to the kernel instead of returning the emulated file fd;
  *  - a system_analysis BPF_MAP_LOOKUP_ELEM is completed with the effective
  *    pt_regs offset, including the built-in default when no env is set.
@@ -15,6 +15,12 @@
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
 #include "syscall_context.hpp"
+#include "bpf_attach_ctx.hpp"
+#include "syscall_trace_attach_impl.hpp"
+#include "bpftime_pt_regs.hpp"
+#include <sys/syscall.h>
+#include <fcntl.h>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -73,9 +79,26 @@ clear_analysis_env()
 int
 open_raw_tracepoint(syscall_context &ctx, const char *name)
 {
+	bpf_insn code[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .imm = 0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
 	union bpf_attr attr {};
+	attr.license = reinterpret_cast<uint64_t>("GPL");
+	attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
+	attr.insns = reinterpret_cast<uint64_t>(code);
+	attr.insn_cnt = 2;
+	int prog = ctx.handle_sysbpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+	REQUIRE(prog >= 0);
+	REQUIRE(bpftime_is_prog_fd(prog));
+	attr = {};
 	attr.raw_tracepoint.name = reinterpret_cast<uint64_t>(name);
-	return ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
+	attr.raw_tracepoint.prog_fd = prog;
+	int fd = ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
+	int saved_errno = errno;
+	ctx.handle_close(prog);
+	errno = saved_errno;
+	return fd;
 }
 
 // The first userspace syscall triggers syscall-server startup, whose
@@ -88,7 +111,7 @@ prime_syscall_startup(syscall_context &ctx)
 {
 	int fd = open_raw_tracepoint(ctx, "sys_enter");
 	REQUIRE(fd >= 0);
-	close(fd);
+	ctx.handle_close(fd);
 }
 
 // The emulated handle backs an unlinked regular file, while a kernel
@@ -149,7 +172,7 @@ TEST_CASE("sys_enter raw tracepoint is emulated by default in userspace mode",
 	struct stat st {};
 	REQUIRE(fstat(fd, &st) == 0);
 	REQUIRE(S_ISREG(st.st_mode));
-	close(fd);
+	ctx.handle_close(fd);
 }
 
 TEST_CASE("explicit positive pt_regs offset stays honored",
@@ -166,7 +189,7 @@ TEST_CASE("explicit positive pt_regs offset stays honored",
 	struct stat st {};
 	REQUIRE(fstat(fd, &st) == 0);
 	REQUIRE(S_ISREG(st.st_mode));
-	close(fd);
+	ctx.handle_close(fd);
 }
 
 TEST_CASE("pt_regs offset zero disables the raw tracepoint emulation",
@@ -181,7 +204,7 @@ TEST_CASE("pt_regs offset zero disables the raw tracepoint emulation",
 	require_passthrough_not_emulated(open_raw_tracepoint(ctx, "sys_enter"));
 }
 
-TEST_CASE("non-sys_enter raw tracepoints always pass through",
+TEST_CASE("unhandled raw tracepoints pass through",
 	  "[syscall-server][system-analysis]")
 {
 	shm_test_fixture fixture;
@@ -189,7 +212,7 @@ TEST_CASE("non-sys_enter raw tracepoints always pass through",
 	syscall_context ctx;
 
 	errno = 0;
-	require_passthrough_not_emulated(open_raw_tracepoint(ctx, "sys_exit"));
+	require_passthrough_not_emulated(open_raw_tracepoint(ctx, "bpftime_unknown_event"));
 }
 
 TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
@@ -238,4 +261,155 @@ TEST_CASE("system_analysis lookup honors an explicit pt_regs offset",
 	REQUIRE(result.error == 0);
 	REQUIRE(result.address == STACK_BASE + 8192);
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("raw syscall links execute BPF with register contexts and retain programs",
+	  "[syscall-server][raw-tracepoint]")
+{
+	using namespace bpftime;
+	using namespace bpftime::attach;
+	shm_test_fixture fixture;
+	clear_analysis_env();
+	syscall_context server;
+	prime_syscall_startup(server);
+	bpf_map_attr map_attr {};
+	map_attr.type = BPF_MAP_TYPE_ARRAY;
+	map_attr.key_size = 4;
+	map_attr.value_size = 32;
+	map_attr.max_ents = 1;
+	int maps[2], links[2];
+	for (int i = 0; i < 2; ++i) {
+		maps[i] = bpftime_maps_create(-1, "raw_observed", map_attr);
+		REQUIRE(maps[i] >= 0);
+#if defined(__x86_64__)
+		const int arg_offset = i ? offsetof(bpftime::pt_regs, ax) :
+					   offsetof(bpftime::pt_regs, di);
+#else
+		constexpr int arg_offset = offsetof(bpftime::pt_regs, regs);
+#endif
+		// Save raw args[1], entry argument / exit register, count and cookie.
+		bpf_insn code[] = {
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 6, .src_reg = 1 },
+			{ .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = 1, .src_reg = BPF_PSEUDO_MAP_FD, .imm = maps[i] },
+			{},
+			{ .code = BPF_ST | BPF_W | BPF_MEM, .dst_reg = 10, .off = -4, .imm = 0 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 2, .src_reg = 10 },
+			{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = 2, .imm = -4 },
+			{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_map_lookup_elem },
+			{ .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = 0, .off = 19, .imm = 0 },
+			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 1, .src_reg = 6, .off = 8 },
+			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 0, .src_reg = 1 },
+			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 3, .src_reg = 6 },
+			{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = 3, .imm = arg_offset },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 1, .src_reg = 10 },
+			{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = 1, .imm = -16 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = 2, .imm = 8 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 7, .src_reg = 0 },
+			{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_probe_read_kernel },
+			{ .code = BPF_LDX | BPF_DW | BPF_MEM, .dst_reg = 1, .src_reg = 10, .off = -16 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 0, .src_reg = 7 },
+			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 0, .src_reg = 1, .off = 8 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = 1, .imm = 1 },
+			{ .code = BPF_STX | BPF_DW | BPF_ATOMIC, .dst_reg = 0, .src_reg = 1, .off = 16, .imm = BPF_ADD },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 7, .src_reg = 0 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = 1, .src_reg = 6 },
+			{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_get_attach_cookie },
+			{ .code = BPF_STX | BPF_DW | BPF_MEM, .dst_reg = 7, .src_reg = 0, .off = 24 },
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .imm = 0 },
+			{ .code = BPF_JMP | BPF_EXIT },
+		};
+		union bpf_attr attr {};
+		attr.prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT;
+		attr.license = reinterpret_cast<uint64_t>("GPL");
+		attr.insns = reinterpret_cast<uint64_t>(code);
+		attr.insn_cnt = std::size(code);
+		int prog = server.handle_sysbpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+		REQUIRE(prog >= 0);
+		attr = {};
+		attr.raw_tracepoint.name = reinterpret_cast<uint64_t>(i ? "sys_exit" : "sys_enter");
+		attr.raw_tracepoint.prog_fd = prog;
+		attr.raw_tracepoint.cookie = 0x1234 + i;
+		if (i == 0) {
+			attr.raw_tracepoint.prog_fd = UINT32_MAX;
+			int invalid = server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
+			int error = errno;
+			if (invalid >= 0)
+				server.handle_close(invalid);
+			REQUIRE(invalid == -1);
+			REQUIRE(error == EBADF);
+			attr.raw_tracepoint.prog_fd = maps[i];
+			REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr)) == -1);
+			REQUIRE(errno == EINVAL);
+			attr.raw_tracepoint.prog_fd = prog;
+			attr.raw_tracepoint.name = 1;
+			REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr)) == -1);
+			REQUIRE(errno == EFAULT);
+			attr.raw_tracepoint.name = reinterpret_cast<uint64_t>("sys_enter");
+		}
+		links[i] = server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
+		REQUIRE(links[i] >= 0);
+		REQUIRE((fcntl(links[i], F_GETFD) & FD_CLOEXEC) != 0);
+		REQUIRE(server.handle_close(prog) == 0);
+		REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr)) == -1);
+		REQUIRE(errno == EBADF);
+		REQUIRE(server.handle_close(prog) == -1);
+		REQUIRE(errno == EBADF);
+	}
+	bpf_attach_ctx context;
+	auto impl = std::make_unique<syscall_trace_attach_impl>();
+	auto *dispatcher = impl.get();
+	dispatcher->set_original_syscall_function(
+		+[](int64_t nr, int64_t a, int64_t b, int64_t c, int64_t d,
+		    int64_t e, int64_t f, int64_t, int64_t, int64_t) -> int64_t {
+			long ret = ::syscall(nr, a, b, c, d, e, f);
+			return ret == -1 ? -errno : ret;
+		});
+	context.register_attach_impl({10}, std::move(impl),
+		[](const std::string_view &sv, int &err) -> std::unique_ptr<attach_private_data> {
+			auto data = std::make_unique<syscall_trace_attach_private_data>();
+			err = data->initialize_from_string(sv);
+			return data;
+		});
+	runtime_config config;
+	config.jit_enabled = true;
+	REQUIRE(context.init_attach_ctx_from_handlers(config) == 0);
+	REQUIRE(dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) == -EBADF);
+	std::atomic<bool> valid{true};
+	std::vector<std::thread> workers;
+	for (int n = 0; n < 4; ++n)
+		workers.emplace_back([&] {
+			for (int n = 0; n < 100; ++n)
+				if (dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) != -EBADF)
+					valid.store(false);
+		});
+	for (auto &worker : workers)
+		worker.join();
+	REQUIRE(valid.load());
+	uint32_t key = 0;
+	for (int i = 0; i < 2; ++i) {
+		uint64_t observed[4] {};
+		const void *value = bpftime_map_lookup_elem(maps[i], &key);
+		REQUIRE(value != nullptr);
+		memcpy(observed, value, sizeof(observed));
+		REQUIRE(observed[0] == (i ? uint64_t(-EBADF) : uint64_t(SYS_write)));
+		REQUIRE(observed[1] == (i ? uint64_t(-EBADF) : 999999));
+		REQUIRE(observed[2] == 401);
+		REQUIRE(observed[3] == uint64_t{0x1234} + i);
+		REQUIRE(server.handle_close(links[i]) == 0);
+	}
+	int reused = open_raw_tracepoint(server, "sys_enter");
+	REQUIRE(reused == links[0]);
+	REQUIRE(dispatcher->dispatch_syscall(SYS_write, 999999, 0, 0, 0, 0, 0) == -EBADF);
+	REQUIRE(server.handle_close(reused) == 0);
+	for (int i = 0; i < 2; ++i) {
+		uint64_t observed[4] {};
+		const void *value = bpftime_map_lookup_elem(maps[i], &key);
+		REQUIRE(value != nullptr);
+		memcpy(observed, value, sizeof(observed));
+		REQUIRE(observed[2] == 401);
+		bpftime_close(maps[i]);
+		close(maps[i]);
+	}
+}
+#endif
 #endif
