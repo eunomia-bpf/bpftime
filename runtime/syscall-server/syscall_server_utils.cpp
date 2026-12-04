@@ -125,7 +125,8 @@ std::string read_and_rewrite_real_kallsyms()
 	if (fd < 0)
 		return {};
 	std::string body;
-	char buffer[65536];
+	// Cold path; keep the frame small for host threads with small stacks.
+	char buffer[8192];
 	bool read_failed = false;
 	try {
 		for (;;) {
