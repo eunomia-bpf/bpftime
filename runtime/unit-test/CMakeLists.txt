@@ -61,6 +61,7 @@ set(TEST_SOURCES
     ../fuzz/map_ops_fuzzer.cpp
 
     test_bpftime_shm_json.cpp
+    test_handler_manager_bounds.cpp
     test_probe.cpp
     test_process_filter.cpp
     test_agent_dlopen_uprobe.cpp
