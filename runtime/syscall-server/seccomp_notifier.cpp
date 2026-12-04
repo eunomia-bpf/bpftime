@@ -170,24 +170,6 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 		status->f_type = 0x74726163;
 		return 0;
 	}
-	// Treat self RLIMIT_MEMLOCK raises rejected with EPERM as advisory,
-	// preserving the native old limit. See DECISIONS.md (PR #1015).
-	if (args[0] == __NR_prlimit64) {
-		int64_t rc = seccomp::raw_syscall(args[0], args[1], args[2],
-						  args[3], args[4], args[5],
-						  args[6]);
-		// pid 0 means the caller; the loader may also pass its own
-		// pid explicitly, which the kernel treats identically.
-		const bool self = args[1] == 0 || args[1] == getpid();
-		if (rc == -EPERM && self && (int)args[2] == RLIMIT_MEMLOCK &&
-		    args[3] != 0)
-			return args[4] != 0 ?
-				       seccomp::raw_syscall(__NR_prlimit64, 0,
-							    RLIMIT_MEMLOCK, 0,
-							    args[4], 0, 0) :
-				       0;
-		return rc;
-	}
 	if (auto redirected = dispatch_redirected_path_syscall(args);
 	    redirected)
 		return *redirected;
@@ -496,7 +478,6 @@ static bool setup_go_seccomp_tracer()
 		BPFTIME_NOTIFY_SYSCALL(__NR_epoll_wait),
 #endif
 		BPFTIME_NOTIFY_SYSCALL(__NR_epoll_pwait),
-		BPFTIME_NOTIFY_SYSCALL(__NR_prlimit64),
 #undef BPFTIME_NOTIFY_SYSCALL
 		// Only MEMLOCK setup needs compatibility; other resources stay native.
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prlimit64, 0, 4),
