@@ -5,6 +5,7 @@
  */
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include <algorithm>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -1451,6 +1452,20 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			reserved_fd, cpu, attr->sample_type, attr->config);
 		if (fd < 0)
 			orig_close_fn(reserved_fd);
+		else {
+			shm_write_window_guard window(shm_holder.global_shared_memory);
+			const auto &handler = std::get<bpf_perf_event_handler>(
+				shm_holder.global_shared_memory.get_handler(fd));
+			auto event = std::get<software_perf_event_shared_ptr>(handler.data);
+			event->pid = pid;
+			event->sample_interval = attr->sample_period;
+			event->frequency = attr->freq;
+			event->inherit = attr->inherit;
+			event->mmap = attr->mmap;
+			event->mmap2 = attr->mmap2;
+			event->sample_id_all = attr->sample_id_all;
+			event->enabled.store(!attr->disabled, std::memory_order_release);
+		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {

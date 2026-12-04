@@ -92,6 +92,13 @@ bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
 		j["cpu"] = data->cpu;
 		j["config"] = data->config;
 		j["sample_type"] = data->sample_type;
+		j["pid"] = data->pid;
+		j["sample_interval"] = data->sample_interval;
+		j["frequency"] = data->frequency;
+		j["inherit"] = data->inherit;
+		j["mmap"] = data->mmap;
+		j["mmap2"] = data->mmap2;
+		j["sample_id_all"] = data->sample_id_all;
 	}
 
 	return j;
@@ -187,6 +194,25 @@ static int import_shm_handler_from_json(bpftime_shm &shm, json value, int fd)
 			int64_t config = value["attr"]["config"];
 			add_res = shm.add_software_perf_event(
 				fd, cpu, sample_type, config);
+			if (add_res >= 0) {
+				const auto &handler =
+					std::get<bpf_perf_event_handler>(
+						shm.get_handler(add_res));
+				auto event =
+					std::get<software_perf_event_shared_ptr>(
+						handler.data);
+				const auto &attr = value["attr"];
+				event->pid = attr.value("pid", -1);
+				event->sample_interval = attr.value(
+					"sample_interval", uint64_t(0));
+				event->frequency =
+					attr.value("frequency", false);
+				event->inherit = attr.value("inherit", false);
+				event->mmap = attr.value("mmap", false);
+				event->mmap2 = attr.value("mmap2", false);
+				event->sample_id_all =
+					attr.value("sample_id_all", false);
+			}
 			break;
 		}
 		default:
@@ -332,7 +358,7 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 				{ "type", "bpf_perf_event_handler" },
 				{ "attr", bpf_perf_event_handler_attr_to_json(
 						  perf_handler) },
-				{ "enabled", perf_handler.enabled }
+				{ "enabled", perf_handler.is_enabled() }
 			};
 			SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
 		} else if (std::holds_alternative<epoll_handler>(handler)) {

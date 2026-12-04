@@ -10,6 +10,9 @@
 #include <bpftime-verifier.hpp>
 #endif
 
+// Uses the same bounded, configured synthetic task layout as helper 35.
+extern "C" uint64_t bpftime_get_current_task_with_tpbase(uint64_t thread_pointer);
+
 namespace bpftime
 {
 struct bpftime_helper_info {

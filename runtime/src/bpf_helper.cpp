@@ -715,8 +715,8 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 }
 #endif
 
-uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
-				  uint64_t)
+static inline __attribute__((always_inline)) uint64_t current_task_with_tpbase(
+	[[maybe_unused]] uint64_t thread_pointer_value)
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	// Keep the per-thread task storage on the heap through a pthread key
@@ -758,11 +758,25 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			       SIZE_MAX;
 	}();
 	if (tpbase_offset != SIZE_MAX) {
-		void *thread_pointer = __builtin_thread_pointer();
+		void *thread_pointer = (void *)(uintptr_t)thread_pointer_value;
 		memcpy(task + tpbase_offset, &thread_pointer,
 		       sizeof(thread_pointer));
 	}
 	return (uint64_t)(uintptr_t)task;
+#else
+	return 0;
+#endif
+}
+
+uint64_t bpftime_get_current_task_with_tpbase(uint64_t thread_pointer_value)
+{
+	return current_task_with_tpbase(thread_pointer_value);
+}
+
+uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	return current_task_with_tpbase((uintptr_t)__builtin_thread_pointer());
 #else
 	return 0;
 #endif

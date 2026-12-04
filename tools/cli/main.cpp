@@ -1,4 +1,5 @@
 #include "bpftime_shm.hpp"
+#include "software_perf_sampler.hpp"
 #include "bpftime_agent_ipc.hpp"
 #include <bpftime_logger.hpp>
 #include <bpftime_shm_internal.hpp>
@@ -29,6 +30,7 @@
 #include <boost/interprocess/shared_memory_object.hpp>
 #if __linux__
 #include <grp.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #endif
@@ -104,14 +106,32 @@ static bool str_starts_with(const char *main, const char *pat)
 static int run_command(const char *path, const std::vector<std::string> &argv,
 		       const char *ld_preload, const char *agent_so,
 		       const std::vector<std::string> &env_args,
-		       bool enable_agent_ipc = false)
+		       bool enable_agent_ipc = false, bool sample = false)
 {
+	int gate[2] = { -1, -1 };
+#if __linux__
+	if (sample && pipe2(gate, O_CLOEXEC) < 0)
+		sample = false;
+#else
+	sample = false;
+#endif
 	int pid = fork();
 	if (pid < 0) {
 		spdlog::error("fork failed: {}", strerror(errno));
+		if (sample) {
+			close(gate[0]);
+			close(gate[1]);
+		}
 		return 1;
 	}
 	if (pid == 0) {
+		if (sample) {
+			close(gate[1]);
+			char ready;
+			while (read(gate[0], &ready, 1) < 0 && errno == EINTR)
+				;
+			close(gate[0]);
+		}
 #ifdef __linux__
 		if (enable_agent_ipc && setenv("BPFTIME_ENABLE_AGENT_IPC", "1", 0) != 0)
 			_exit(1);
@@ -176,7 +196,15 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 	} else {
 		subprocess_pid = pid;
 		int status;
-		if (int cid = waitpid(pid, &status, 0); cid > 0) {
+		pid_t cid;
+		if (sample) {
+			close(gate[0]);
+			status = wait_with_software_perf_sampling(pid, gate[1]);
+			cid = status >= 0 ? pid : -1;
+		} else {
+			do { cid = waitpid(pid, &status, 0); } while (cid < 0 && errno == EINTR);
+		}
+		if (cid > 0) {
 			if (WIFEXITED(status)) {
 				int exit_code = WEXITSTATUS(status);
 				if (exit_code != 0) {
@@ -881,6 +909,11 @@ int main(int argc, const char **argv)
 	start_command.add_argument("-s", "--enable-syscall-trace")
 		.help("Whether to enable syscall trace")
 		.flag();
+#if defined(__linux__) && defined(__x86_64__)
+	start_command.add_argument("--sample")
+		.help("Drive software-clock BPF events from this workload parent")
+		.flag();
+#endif
 	start_command.add_argument("COMMAND")
 		.nargs(argparse::nargs_pattern::at_least_one)
 		.remaining()
@@ -951,6 +984,10 @@ int main(int argc, const char **argv)
 			"agent");
 		auto [executable_path, extra_args, env_args] =
 			extract_path_and_args(start_command, false, false);
+		bool sample = false;
+#if defined(__linux__) && defined(__x86_64__)
+		sample = start_command.get<bool>("sample");
+#endif
 		if (start_command.get<bool>("enable-syscall-trace")) {
 			auto transformer_path = resolve_library_path_or_exit(
 				install_path, AGENT_TRANSFORMER_LIBRARY,
@@ -961,12 +998,12 @@ int main(int argc, const char **argv)
 			// transformer_path += ":/usr/lib/libclient.so";
 			return run_command(executable_path.c_str(), extra_args,
 					   transformer_path.c_str(),
-					   agent_path.c_str(), env_args, true);
+					   agent_path.c_str(), env_args, !sample, sample);
 		} else {
 			// agent_path += ":/usr/lib/libclient.so";
 			return run_command(executable_path.c_str(), extra_args,
 					   agent_path.c_str(), nullptr,
-					   env_args, true);
+					   env_args, !sample, sample);
 		}
 	} else if (program.is_subcommand_used("attach")) {
 		auto agent_path = resolve_library_path_or_exit(

@@ -210,6 +210,11 @@ public:
 		}
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
+	// Register contextual helpers before initializing program handlers.
+	void register_helper(const bpftime_helper_info &helper)
+	{
+		helpers[helper.index] = helper;
+	}
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	std::optional<attach::nv_attach_impl *> find_nv_attach_impl() const;
