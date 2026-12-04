@@ -93,6 +93,12 @@ branch faults on an 8 KiB guarded stack during Boost list insertion. The same co
 is below the writable stack's lower bound. Compiler and build options affect
 these native frame sizes.
 
+A separate Release build of test integration `653ac10b`, using eCapture
+commit `9d0ea420`, completes one owned GoTLS TLS 1.2 keylog request: client
+and collector exit 0, and the captured record matches the server reference.
+This result applies to that integration and build profile; it does not set a
+safe stack budget for arbitrary callbacks.
+
 The measured cache-frame change leaves first-producer creation unchanged. A callback that
 reaches the helper, or delivers a record before its application fails, does
 not establish host survival. Validate the target's real exit status and
