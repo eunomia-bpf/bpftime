@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
 	BPFTIME_HAVE_FRIDA_ATTACH
@@ -43,8 +44,7 @@ struct shm_fixture {
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		bpftime::runtime_config config;
-		config.set_vm_name(DEFAULT_VM_NAME);
+		auto config = bpftime::construct_runtime_config_from_env();
 		bpftime::shm_holder.global_shared_memory.set_runtime_config(
 			std::move(config));
 	}
@@ -125,10 +125,11 @@ int create_array_map(int fd, const char *name)
 				       .max_ents = 1 });
 }
 
-void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset)
+void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset,
+			int pid = -1)
 {
 	int perf_fd =
-		bpftime_uprobe_create(-1, -1, lib_path, offset, false, 0);
+		bpftime_uprobe_create(-1, pid, lib_path, offset, false, 0);
 	REQUIRE(perf_fd >= 0);
 	bpf_link_create_args args{};
 	args.prog_fd = prog_fd;
@@ -268,9 +269,10 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"Preloaded agent attaches uprobe links registered in SHM after startup on subsequent dlopen",
+	"Preloaded agent activates links registered after startup",
 	"[agent][dlopen]")
 {
+	const bool explicit_activation = GENERATE(false, true);
 	shm_fixture shm;
 	const auto initial_sym = dso_symbol_offset("libc.so.6", "getpgid");
 	const auto late_sym = dso_symbol_offset(
@@ -320,17 +322,33 @@ TEST_CASE(
 	REQUIRE(read_line(out_pipe[0]) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 
+	if (explicit_activation) {
+		// Map the DSO before publishing the PID-restricted link.
+		char cmd = 'l';
+		REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+		REQUIRE(read_line(out_pipe[0]) == "done");
+		REQUIRE(read_map_value(MAP_A_FD) == 2);
+	}
+
 	// Register the second uprobe link AFTER the child has already finished
 	// startup with zero startup -ENOENT uprobes.
 	REQUIRE(create_array_map(MAP_B_FD, "dlopen_post_map_b") >= 0);
 	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_post_prog_b") >= 0);
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset,
+			   explicit_activation ? child : -1);
 
-	char cmd = 'l';
+	char cmd = explicit_activation ? 'r' : 'l';
 	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
 	REQUIRE(read_line(out_pipe[0]) == "done");
-	REQUIRE(read_map_value(MAP_A_FD) == 2);
+	REQUIRE(read_map_value(MAP_A_FD) == (explicit_activation ? 3 : 2));
 	REQUIRE(read_map_value(MAP_B_FD) == 1);
+	if (explicit_activation) {
+		// Repeating the scan preserves both active links.
+		REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+		REQUIRE(read_line(out_pipe[0]) == "done");
+		REQUIRE(read_map_value(MAP_A_FD) == 4);
+		REQUIRE(read_map_value(MAP_B_FD) == 2);
+	}
 
 	cmd = 'q';
 	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);

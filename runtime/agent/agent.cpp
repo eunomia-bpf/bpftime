@@ -156,9 +156,35 @@ static void reset_syscall_trace_global() noexcept
 #endif
 }
 
+// An explicit cold control request shares the loader's incremental attach path.
+// Preserve preload admission and leave existing links instantiated.
+static void attach_pending_links() noexcept
+{
+	const int saved_errno = errno;
+	try {
+		if (agent_init_pid.load(std::memory_order_acquire) == getpid() &&
+		    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
+		    global_ctx_constructed.load(std::memory_order_acquire)) {
+			agent_loader_scope loader_scope;
+			std::unique_lock<std::mutex> lock(detach_mutex, std::try_to_lock);
+			if (lock.owns_lock() && agent_session_attached) {
+				attach_callback_suppression_scope suppress;
+				(void)ctx_holder.ctx.attach_uninstantiated_handlers(
+					bpftime_get_runtime_config());
+			}
+		}
+	} catch (...) {
+	}
+	errno = saved_errno;
+}
+
 extern "C" __attribute__((visibility("default"))) void
 bpftime_agent_control(const gchar *data)
 {
+	if (data && strcmp(data, "attach_pending") == 0) {
+		attach_pending_links();
+		return;
+	}
 	injected_with_frida = true;
 	// External control entrypoint used to avoid loading multiple agent copies
 	// into the same target process (Frida typically loads via /proc/self/fd/*).
@@ -951,6 +977,21 @@ static void bpftime_agent_main_impl(const gchar *data,
 
 extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 {
+	if (data && strcmp(data, "attach_pending") == 0) {
+		const int saved_errno = errno;
+		try {
+			agent_loader_scope loader_scope;
+			if (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY) {
+				attach_pending_links();
+			} else if (auto existing = find_other_loaded_agent_control()) {
+				existing(data);
+			}
+		} catch (...) {
+		}
+		*stay_resident = FALSE;
+		errno = saved_errno;
+		return;
+	}
 	injected_with_frida = true;
 	bpftime_agent_main_impl(data, stay_resident);
 }

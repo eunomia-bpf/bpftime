@@ -3,12 +3,14 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int (*target_fn_t)(int);
@@ -62,10 +64,30 @@ int main(int argc, char **argv)
 			    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 				return 72;
 		}
+		int activation_errno = ENOTTY;
+		if (step == 'r') {
+			void (*entry)(const char *, int *) = dlsym(RTLD_DEFAULT,
+							 "bpftime_agent_main");
+			if (!entry)
+				return 74;
+			int resident = 0;
+			struct timespec before, after;
+			clock_gettime(CLOCK_MONOTONIC, &before);
+			errno = ENOTTY;
+			entry("attach_pending", &resident);
+			activation_errno = errno;
+			clock_gettime(CLOCK_MONOTONIC, &after);
+			long long elapsed = (after.tv_sec - before.tv_sec) * 1000000000LL +
+				(after.tv_nsec - before.tv_nsec);
+			fprintf(stderr, "pending_activation_ns=%lld errno=%d\n",
+				elapsed, activation_errno);
+		}
 		if (!fn || fn(10) != 11 || getpgid(0) < 0)
 			return 73;
 		puts("done");
 		fflush(stdout);
+		if (activation_errno != ENOTTY)
+			return 75;
 	}
 	return 0;
 }
