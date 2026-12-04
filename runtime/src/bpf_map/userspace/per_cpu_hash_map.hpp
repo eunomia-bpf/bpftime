@@ -13,8 +13,8 @@
 namespace bpftime
 {
 
-class per_cpu_hash_map_impl {
-	bpftime_hash_map impl;
+template <bool Lru> class basic_per_cpu_hash_map_impl {
+	basic_bpftime_hash_map<Lru> impl;
 	uint32_t value_size;
 	int ncpu;
 	// Per-CPU values are 8-byte aligned, the layout the bpf syscall uses.
@@ -23,10 +23,10 @@ class per_cpu_hash_map_impl {
     public:
 	const static bool should_lock = false;
 
-	per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
+	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
 			      uint32_t max_entries);
-	per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
+	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
 			      uint32_t max_entries, int ncpu);
 	void *elem_lookup(const void *key);
@@ -54,6 +54,9 @@ class per_cpu_hash_map_impl {
 		return ncpu;
 	}
 };
+using per_cpu_hash_map_impl = basic_per_cpu_hash_map_impl<false>;
+using lru_per_cpu_hash_map_impl = basic_per_cpu_hash_map_impl<true>;
+
 } // namespace bpftime
 
 #endif
