@@ -268,6 +268,8 @@ TEST_CASE("Test default SIGSEGV handler is preserved")
 extern "C" uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t,
 	uint64_t, uint64_t);
 extern "C" long bpftime_get_current_task_tpbase_offset() noexcept;
+extern "C" uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t,
+	uint64_t, uint64_t);
 extern "C" uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t);
 
 TEST_CASE("Task and seq_write helpers are registered")
@@ -319,9 +321,9 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		memcpy(&observed, task + offset, sizeof(observed));
 		if (observed != __builtin_thread_pointer())
 			_exit(2);
-		// Check late fields before the thread-pointer slot without reading
-		// beyond the allocation, including with the old 4 KiB buffer.
-		if (!std::all_of(task, task + offset, [](uint8_t b) { return b == 0; }))
+		// Check a late byte before the thread-pointer slot, beyond the old
+		// 4 KiB buffer, while earlier identity fields carry live values.
+		if (task[offset - 1] != 0)
 			_exit(3);
 		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
 			_exit(4);
@@ -377,6 +379,72 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 		      ? 0
 		      : 2);
 	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Task identity fields match the cached helper across threads and fork", "[task-identity]")
+{
+	struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
+	if (!btf || libbpf_get_error(btf))
+		SKIP("Host BTF is required for task field offsets");
+	long offsets[2] = { -1, -1 };
+	const char *names[] = { "pid", "tgid" };
+	for (uint32_t id = 1; id < btf__type_cnt(btf); ++id) {
+		const auto *type = btf__type_by_id(btf, id);
+		if (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
+		    strcmp(btf__name_by_offset(btf, type->name_off),
+			   "task_struct"))
+			continue;
+		const auto *members =
+			reinterpret_cast<const btf_member *>(type + 1);
+		for (uint32_t i = 0; i < BTF_INFO_VLEN(type->info); ++i)
+			for (int n = 0; n < 2; ++n)
+				if (!strcmp(btf__name_by_offset(
+						    btf, members[i].name_off),
+					    names[n]) &&
+				    btf__resolve_size(btf, members[i].type) ==
+					    4)
+					offsets[n] = members[i].offset / 8;
+		if (offsets[0] >= 0 && offsets[1] >= 0)
+			break;
+	}
+	btf__free(btf);
+	REQUIRE(offsets[0] >= 0);
+	REQUIRE(offsets[1] >= 0);
+	auto identity = [] {
+		return bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	};
+	auto from_task = [&] {
+		auto *task = reinterpret_cast<const uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		uint32_t tid = 0, tgid = 0;
+		if (task) {
+			memcpy(&tid, task + offsets[0], sizeof(tid));
+			memcpy(&tgid, task + offsets[1], sizeof(tgid));
+		}
+		return (uint64_t(tgid) << 32) | tid;
+	};
+	const uint64_t parent = identity();
+	REQUIRE(from_task() == parent);
+	uint64_t worker_task = 0, worker_identity = 0;
+	std::thread worker([&] {
+		worker_task = from_task();
+		worker_identity = identity();
+	});
+	worker.join();
+	REQUIRE(worker_task == worker_identity);
+	REQUIRE(uint32_t(worker_task) != uint32_t(parent));
+	REQUIRE((worker_task >> 32) == (parent >> 32));
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (!child)
+		_exit(from_task() == identity() &&
+				      (from_task() >> 32) != (parent >> 32) ?
+			      0 :
+			      1);
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
