@@ -43,7 +43,10 @@ int syscall_trace_attach_private_data::initialize_from_string(
 		syscall_name = sv.substr(x86_syscall_prefix.size());
 	else if (sv.starts_with(arm64_syscall_prefix))
 		syscall_name = sv.substr(arm64_syscall_prefix.size());
-	else if (sv.starts_with(kernel_do_prefix)) {
+	else if (sv == "__sys_connect") {
+		syscall_name = "connect";
+		kprobe_abi = syscall_kprobe_abi::sys_connect;
+	} else if (sv.starts_with(kernel_do_prefix)) {
 		syscall_name = sv.substr(kernel_do_prefix.size());
 		if (syscall_name == "mmap")
 			kprobe_abi = syscall_kprobe_abi::do_mmap;

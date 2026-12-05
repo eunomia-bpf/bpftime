@@ -167,10 +167,15 @@ uint32_t bpf_map_handler::get_value_size() const
 uint32_t bpf_map_handler::get_userspace_value_size() const
 {
 	auto result = value_size;
-	if ((type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY) ||
-	    (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)) {
-		result *= sysconf(_SC_NPROCESSORS_ONLN);
-	}
+	// The bpf syscall layout: each CPU's value rounded up to 8 bytes.
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<per_cpu_hash_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
 		result *= this->attr.gpu_thread_count;
@@ -238,20 +243,17 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 							return impl->elem_lookup(
 								key);
 						});
-				// Syscall path locks unconditionally (ignoring
-				// should_lock) and copies the 4-byte inner fd
-				// to thread-local storage while map_lock is
-				// held, so the caller's memcpy cannot touch a
-				// concurrently freed hash node.
-				robust_shm_lock_guard guard(map_lock,
-							    name.c_str());
-				if (!guard.owns_lock())
-					return nullptr;
+				// Syscall path copies the 4-byte inner fd to
+				// thread-local storage without map_lock: array
+				// slots are never freed, and the hash variant
+				// returns an id copied under its slot
+				// generation check.
 				const int *stored = static_cast<const int *>(
 					impl->elem_lookup_userspace(key));
 				if (stored == nullptr)
 					return nullptr;
-				tl_map_in_map_fd_snapshot = *stored;
+				tl_map_in_map_fd_snapshot =
+					__atomic_load_n(stored, __ATOMIC_RELAXED);
 				return &tl_map_in_map_fd_snapshot;
 			}
 			return with_robust_shm_lock(
@@ -289,10 +291,15 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 				[&]() -> long {
 					// LRU enforces BPF_F_RDONLY only on
 					// syscall access; helpers pass false.
+					// HASH and LPM_TRIE lock internally:
+					// try_lock on helper paths.
 					if constexpr (is_lru_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
-							      hash_map_impl>)
+							      hash_map_impl> ||
+						      std::is_same_v<
+							      impl_t,
+							      lpm_trie_map_impl>)
 						return impl->elem_update(
 							key, value, flags,
 							from_syscall);
@@ -398,7 +405,10 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 					if constexpr (is_lru_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
-							      hash_map_impl>) {
+							      hash_map_impl> ||
+						      std::is_same_v<
+							      impl_t,
+							      lpm_trie_map_impl>) {
 						return impl->elem_delete(
 							key, from_syscall);
 					} else if constexpr (

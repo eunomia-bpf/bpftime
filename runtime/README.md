@@ -42,6 +42,11 @@ The main runtime API provides C interfaces for:
 - Event attachment: `bpftime_uprobe_create()`, `bpftime_link_create()`
 - Shared memory: `bpftime_initialize_global_shm()`, JSON import/export
 
+Userspace tail calls retain a caller-supplied context larger than 64 bytes,
+including the remaining extent of an interior alias. Targets share that memory,
+so their context writes reach the caller. Short contexts retain the 64-byte
+zero-padded copy; program-built replacement contexts retain their 64-byte copy.
+
 ### BPF Maps Implementation (`src/bpf_map/`)
 
 The runtime provides a comprehensive set of BPF map types organized into three categories:
@@ -52,7 +57,8 @@ Pure userspace implementations optimized for performance:
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
-- **Map-in-maps**: array of maps
+- **Map-in-maps**: array of maps. Array-of-maps updates accept `BPF_ANY`;
+  nonzero update flags return `EINVAL` before changing the stored inner map.
 
 Key features:
 - Zero-copy operations via shared memory
@@ -223,6 +229,15 @@ fork handler fails, each call resolves the identity directly instead.
    - Monitor syscall interception
    - Profile map operations
 
+## NUMA node helper
+
+On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) queries the running CPU's
+physical NUMA node by resolving `__vdso_getcpu` from `linux-vdso.so.1` once
+during helper group registration (falling back to `syscall(SYS_getcpu, ...)` if
+the vDSO symbol is unavailable). This uses the native vDSO without binding the
+shared libraries to `getcpu@GLIBC_2.29`, preserves `errno`, and returns zero on
+failure.
+
 ## Synthetic task helpers
 
 `bpf_get_current_task` and `bpf_get_current_task_btf` return a zero-filled,
@@ -299,7 +314,12 @@ window by `memcpy`. It is active only while an attach callback is running
 (`current_thread_attach_callback_depth > 0`) and is bound to an event
 generation, so it can never satisfy a read from a previous event. It installs
 no signal handler, no BPF instruction, and no caller-facing API, and the
-out-of-event exact-read path is byte-for-byte unchanged.
+out-of-event exact-read path keeps one syscall and preserves host `errno`.
+
+`BPFTIME_PROBE_READ_WINDOW_BYTES` sets 0–512 bytes (default 512; 0 disables caching).
+The window lives in static TLS, so 512 bytes is also its upper bound.
+`BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` sets lookbehind (default 64, capped at window size;
+0 selects forward reads). Descending reads automatically bias the window backward.
 
 Two deliberate, documented contracts apply while the window is active:
 
@@ -399,3 +419,29 @@ operands are related but distinct integer types (e.g. `uint64_t` =
 `unsigned long long` vs `size_t` = `unsigned long`), while libstdc++ accepts
 them. Cast both operands to the same type explicitly at the call site instead
 of relying on implicit conversion.
+
+### MEMLOCK setup for userspace BPF loaders
+
+In pure userspace mode, the syscall server acknowledges a valid current-process
+`prlimit64` / native `setrlimit(RLIMIT_MEMLOCK)` request when the kernel denies it
+with `EPERM`. bpftime maps use shared memory rather than kernel locked memory.
+This lets unchanged loaders such as eCapture v2.12.0 continue past their infinite
+MEMLOCK setup request. The server first invokes the kernel to validate the
+request; malformed inputs retain their errors. It obtains any old-limit output
+through a native query. Queries report the real limit, and a denied raise does
+not increase actual `mlock` privileges. Requests the kernel accepts still take
+effect normally. Other resources, foreign PIDs, disabled emulation and
+`BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
+only MEMLOCK resource requests for this compatibility path.
+
+### Current cgroup identity
+
+On Linux, `bpf_get_current_cgroup_id` resolves the cgroup-v2 path from
+`/proc/self/cgroup` and the directory inode under `/sys/fs/cgroup` on its first
+lookup. Its process-wide atomic snapshot is shared by threads and cleared in
+the fork child. Unlike the kernel's per-call task lookup, moving the process or
+one of its threads to another cgroup after publication leaves the parent using its old ID; a fork child or a new
+executable resolves again. Concurrent cold lookups may race, with the first publication
+winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
+unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
+Warm calls preserve errno and perform no filesystem lookup, allocation or lock.

@@ -14,6 +14,7 @@
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -147,6 +148,15 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		int map_fd = (int)ctx.handle_sysbpf(BPF_MAP_CREATE, &attr,
 						     sizeof(attr));
 		require_reserved_handle(map_fd);
+		struct bpf_map_info info {};
+		union bpf_attr query {};
+		query.info.bpf_fd = map_fd;
+		query.info.info = (uintptr_t)&info;
+		query.info.info_len = sizeof(info);
+		REQUIRE(ctx.handle_sysbpf(BPF_OBJ_GET_INFO_BY_FD, &query,
+					 sizeof(query)) == 0);
+		REQUIRE(info.btf_id == 0);
+
 		REQUIRE(ctx.handle_close(map_fd) == 0);
 
 		// bpftime_maps_create with fd == -1 allocates through
@@ -178,15 +188,22 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 			  .imm = 0 },
 		};
 		char license[] = "MIT";
-		union bpf_attr attr {};
-		attr.prog_type = BPF_PROG_TYPE_KPROBE;
-		attr.insn_cnt = 2;
-		attr.insns = (uint64_t)(uintptr_t)insns;
-		attr.license = (uint64_t)(uintptr_t)license;
-		int prog_fd = (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &attr,
-						      sizeof(attr));
-		require_reserved_handle(prog_fd);
-		REQUIRE(ctx.handle_close(prog_fd) == 0);
+		for (auto kind : { BPF_PROG_TYPE_KPROBE,
+				   BPF_PROG_TYPE_PERF_EVENT,
+				   BPF_PROG_TYPE_TRACEPOINT }) {
+			union bpf_attr attr {};
+			attr.prog_type = kind;
+			attr.insn_cnt = 2;
+			attr.insns = (uint64_t)(uintptr_t)insns;
+			attr.license = (uint64_t)(uintptr_t)license;
+			int prog_fd = (int)ctx.handle_sysbpf(
+				BPF_PROG_LOAD, &attr, sizeof(attr));
+			require_reserved_handle(prog_fd);
+			const auto &program = std::get<bpftime::bpf_prog_handler>(
+				bpftime::shm_holder.global_shared_memory.get_handler(prog_fd));
+			REQUIRE(static_cast<uint32_t>(program.type) == attr.prog_type);
+			REQUIRE(ctx.handle_close(prog_fd) == 0);
+		}
 	}
 
 	SECTION("BPF_LINK_CREATE reservation happens before validation")
@@ -306,5 +323,34 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}
+}
+TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
+	  "[syscall-server][map_in_map_flags]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	union bpf_attr a{};
+	a.map_type = BPF_MAP_TYPE_ARRAY;
+	a.key_size = a.value_size = sizeof(uint32_t);
+	a.max_entries = 1;
+	int inner = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(inner >= 0);
+	a.map_type = BPF_MAP_TYPE_ARRAY_OF_MAPS;
+	a.inner_map_fd = inner;
+	int outer = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(outer >= 0);
+	uint32_t key = 0;
+	int invalid_inner = -1;
+	a = {};
+	a.map_fd = outer;
+	a.key = reinterpret_cast<uintptr_t>(&key);
+	a.value = reinterpret_cast<uintptr_t>(&invalid_inner);
+	for (uint64_t flags : { 1ULL, 2ULL, 4ULL, 1ULL << 32 }) {
+		a.flags = flags;
+		CHECK(ctx.handle_sysbpf(BPF_MAP_UPDATE_ELEM, &a, sizeof(a)) == -1);
+		CHECK(errno == EINVAL);
+	}
+	ctx.handle_close(outer);
+	ctx.handle_close(inner);
 }
 #endif

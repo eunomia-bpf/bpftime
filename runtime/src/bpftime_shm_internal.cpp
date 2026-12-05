@@ -889,6 +889,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	// Seed the process-local fallback so get_runtime_config() never
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
+	bpftime_set_probe_read_window_config(config);
 	if (type == shm_open_type::SHM_OPEN_ONLY) {
 		SPDLOG_DEBUG("start: bpftime_shm for client setup");
 		// open the shm
@@ -925,9 +926,15 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		epoch_state = seg_mgr->find_no_lock<bpftime_global_epoch_state>(
 					     "bpftime_global_epoch_state")
 				      .first;
-		cpu_exec_locks = seg_mgr->find_no_lock<bpftime_cpu_exec_locks>(
-					 "bpftime_cpu_exec_locks")
-				  .first;
+		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
+					    "bpftime_vcpu_locks")
+				     .first;
+		if (vcpu_locks == nullptr) {
+			SPDLOG_WARN(
+				"vCPU slots missing from shared memory; the segment "
+				"likely uses an older layout, so BPF programs see "
+				"the real CPU");
+		}
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
 		   type == shm_open_type::SHM_CREATE_ONLY) {
@@ -961,9 +968,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		epoch_state =
 			shm_find_or_construct<bpftime_global_epoch_state>(
 				segment, "bpftime_global_epoch_state");
-		cpu_exec_locks =
-			shm_find_or_construct<bpftime_cpu_exec_locks>(
-				segment, "bpftime_cpu_exec_locks");
+		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
+			segment, "bpftime_vcpu_locks");
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -997,8 +1003,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
 		epoch_state = shm_construct<bpftime_global_epoch_state>(
 			segment, "bpftime_global_epoch_state");
-		cpu_exec_locks = shm_construct<bpftime_cpu_exec_locks>(
-			segment, "bpftime_cpu_exec_locks");
+		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
+			segment, "bpftime_vcpu_locks");
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm
@@ -1006,6 +1012,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			"NOT creating global shm. This is only for testing purpose.");
 		return;
 	}
+	bpftime_set_probe_read_window_config(get_runtime_config());
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	// Move CommSharedMem from the agent’s local memory to shared memory to
 	// improve performance.
@@ -1055,43 +1062,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_ERROR("pkey_mprotect failed");
 		return;
 	}
-	if (cpu_exec_locks != nullptr) {
-		const auto page_sz =
-			static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-		const auto start = reinterpret_cast<std::uintptr_t>(
-					   cpu_exec_locks->locks) &
-				   ~(page_sz - 1);
-		const auto end =
-			(reinterpret_cast<std::uintptr_t>(
-				 cpu_exec_locks->locks + BPFTIME_MAX_CPU_COUNT) +
-			 page_sz - 1) &
-			~(page_sz - 1);
-		if (pkey_mprotect(reinterpret_cast<void *>(start), end - start,
-				  PROT_READ | PROT_WRITE, 0) == -1) {
-			SPDLOG_ERROR(
-				"pkey_mprotect reset for cpu_exec_locks failed");
-			return;
-		}
-	}
 	is_mpk_init = true;
 #endif
-}
-
-void bpftime_shm::unlock_bpf_cpu(int cpu)
-{
-	shm_write_window_guard shm_window(*this);
-	if (cpu_exec_locks != nullptr && cpu >= 0 &&
-	    cpu < BPFTIME_MAX_CPU_COUNT)
-		cpu_exec_locks->locks[cpu].unlock();
-}
-
-bool bpftime_shm::acquire_bpf_cpu(int cpu)
-{
-	shm_write_window_guard shm_window(*this);
-	if (cpu_exec_locks == nullptr || cpu < 0 ||
-	    cpu >= BPFTIME_MAX_CPU_COUNT)
-		return false;
-	return cpu_exec_locks->locks[cpu].lock_and_recover();
 }
 
 std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
@@ -1265,6 +1237,7 @@ bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 
 void bpftime_shm::set_runtime_config(struct runtime_config &&config)
 {
+	bpftime_set_probe_read_window_config(config);
 	shm_write_window_guard shm_window(*this);
 	if (runtime_config == nullptr) {
 		SPDLOG_INFO(
@@ -1383,6 +1356,14 @@ bool bpftime_shm::register_cuda_host_memory()
 #endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
+	// Late host closes (including logger files) use native syscalls after
+	// the fake kernel's shared memory is released.
+	try {
+		set_enable_mock(false);
+	} catch (...) {
+	}
+	// The segment goes away with this object; leases must not touch it.
+	vcpu_locks = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}

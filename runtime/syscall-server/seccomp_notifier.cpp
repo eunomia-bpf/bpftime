@@ -34,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -128,8 +129,10 @@ dispatch_redirected_path_syscall(const int64_t *args)
 	auto *pathname = reinterpret_cast<const char *>(args[2]);
 	if (pathname == nullptr)
 		return {};
-	auto real_path =
-		resolve_redirected_path(std::filesystem::path(pathname));
+	const bool writable = args[0] == __NR_openat &&
+		(args[3] & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0;
+	auto real_path = resolve_redirected_path(
+		std::filesystem::path(pathname), writable);
 	if (!real_path)
 		return {};
 	int64_t redirected[7];
@@ -392,6 +395,21 @@ static bool setup_go_seccomp_tracer()
 #endif
 		BPFTIME_NOTIFY_SYSCALL(__NR_epoll_pwait),
 #undef BPFTIME_NOTIFY_SYSCALL
+		// Only MEMLOCK setup needs compatibility; other resources stay native.
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prlimit64, 0, 4),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			 offsetof(struct seccomp_data, args[1])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, RLIMIT_MEMLOCK, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+#ifdef __NR_setrlimit
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_setrlimit, 0, 4),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			 offsetof(struct seccomp_data, args[0])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, RLIMIT_MEMLOCK, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+#endif
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 	};
 	struct sock_fprog program = {

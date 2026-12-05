@@ -1,21 +1,26 @@
+#include "bpf_map/userspace/per_cpu_array_map.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "platform_utils.hpp"
+#include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <ebpf_inst.h>
 #include <iterator>
-#include <linux/filter.h>
 #include <sched.h>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace bpftime;
 
@@ -32,114 +37,17 @@ uint64_t overlap_helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 	       !maximum_active_helpers.compare_exchange_weak(
 		       maximum, active, std::memory_order_relaxed)) {
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	active_helpers.fetch_sub(1, std::memory_order_release);
 	return 0;
 }
 } // namespace
 
-TEST_CASE("BPF executions on one CPU are serialized", "[percpu][execution]")
+TEST_CASE("BPF executions on one CPU do not block or serialize each other",
+	  "[percpu][execution]")
 {
-	const std::string shm_name = "bpftime_cpu_exec_test_" +
-				     std::to_string(getpid());
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	struct cleanup {
-		const std::string &name;
-		~cleanup()
-		{
-			bpftime_destroy_global_shm();
-			boost::interprocess::shared_memory_object::remove(name.c_str());
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ shm_name };
-
-	struct bpf_insn insns[] = {
-		BPF_EMIT_CALL(500),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog prog(reinterpret_cast<const ebpf_inst *>(insns),
-			  std::size(insns), "per_cpu_serialization");
-	bpftime_helper_info helper{ 500, "overlap_helper",
-				    reinterpret_cast<void *>(overlap_helper) };
-	REQUIRE(prog.bpftime_prog_register_raw_helper(std::move(helper)) == 0);
-	REQUIRE(prog.bpftime_prog_load(true) == 0);
-
-	cpu_set_t allowed;
-	CPU_ZERO(&allowed);
-	REQUIRE(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
-	int cpu = 0;
-	while (cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &allowed))
-		++cpu;
-	REQUIRE(cpu < CPU_SETSIZE);
-
-	active_helpers = 0;
-	maximum_active_helpers = 0;
-	std::atomic<int> failures = 0;
-	std::barrier start(3);
-	auto run = [&] {
-		cpu_set_t affinity;
-		CPU_ZERO(&affinity);
-		CPU_SET(cpu, &affinity);
-		if (sched_setaffinity(0, sizeof(affinity), &affinity) != 0)
-			failures.fetch_add(1, std::memory_order_relaxed);
-		start.arrive_and_wait();
-		for (int i = 0; i < 16; ++i) {
-			uint64_t result = 0;
-			uint64_t context = 0;
-			if (prog.bpftime_prog_exec(&context, sizeof(context), &result) !=
-			    0)
-				failures.fetch_add(1, std::memory_order_relaxed);
-		}
-	};
-	std::thread first(run);
-	std::thread second(run);
-	start.arrive_and_wait();
-	first.join();
-	second.join();
-
-	REQUIRE(failures == 0);
-	REQUIRE(maximum_active_helpers == 1);
-
-	// A contender must wait while this CPU slot is owned, then execute
-	// normally after release rather than running outside the lock.
-	maximum_active_helpers = 0;
-	auto &shm = bpftime::shm_holder.global_shared_memory;
-	REQUIRE(shm.acquire_bpf_cpu(cpu));
-	int blocked_result = 0;
-	std::atomic<bool> contender_ready{ false }, contender_done{ false };
-	std::thread blocked([&] {
-		cpu_set_t affinity;
-		CPU_ZERO(&affinity);
-		CPU_SET(cpu, &affinity);
-		if (sched_setaffinity(0, sizeof(affinity), &affinity) != 0) {
-			blocked_result = -errno;
-			contender_ready = true;
-			contender_done = true;
-			return;
-		}
-		uint64_t result = 0, context = 0;
-		contender_ready = true;
-		blocked_result = prog.bpftime_prog_exec(&context, sizeof(context), &result);
-		contender_done = true;
-	});
-	while (!contender_ready.load())
-		std::this_thread::yield();
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
-	const bool waited = !contender_done.load() && maximum_active_helpers == 0;
-	shm.unlock_bpf_cpu(cpu);
-	blocked.join();
-	REQUIRE(waited);
-	REQUIRE(blocked_result == 0);
-	REQUIRE(maximum_active_helpers == 1);
-}
-
-TEST_CASE("Per-CPU lock blocks through contention and releases cleanly",
-	  "[percpu][locking]")
-{
-	const std::string shm_name = "bpftime_cpu_lock_test_" +
-				     std::to_string(getpid());
+	const std::string shm_name =
+		"bpftime_cpu_exec_test_" + std::to_string(getpid());
 	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
@@ -154,106 +62,409 @@ TEST_CASE("Per-CPU lock blocks through contention and releases cleanly",
 		}
 	} cleanup{ shm_name };
 
-	auto &shm = bpftime::shm_holder.global_shared_memory;
-	constexpr int cpu = 0;
-
-	// Uncontended acquisition succeeds and releases cleanly.
-	REQUIRE(shm.acquire_bpf_cpu(cpu));
-	shm.unlock_bpf_cpu(cpu);
-
-	// Under contention the lock must preserve per-CPU serialization: the
-	// contender blocks until the holder releases, then acquires it instead
-	// of spuriously skipping BPF execution on normal contention.
-	REQUIRE(shm.acquire_bpf_cpu(cpu));
-	std::atomic<bool> contender_started{ false };
-	std::atomic<bool> contender_holds_lock{ false };
-	std::thread contender([&] {
-		contender_started.store(true);
-		bool got = shm.acquire_bpf_cpu(cpu);
-		if (got) {
-			contender_holds_lock.store(true);
-			shm.unlock_bpf_cpu(cpu);
-		}
-	});
-	while (!contender_started.load())
-		std::this_thread::yield();
-	// Give the contender time to block on the held lock.
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
-	REQUIRE_FALSE(contender_holds_lock.load());
-	shm.unlock_bpf_cpu(cpu);
-	contender.join();
-	REQUIRE(contender_holds_lock.load());
-
-	// After handoff the slot is obtainable again.
-	REQUIRE(shm.acquire_bpf_cpu(cpu));
-	shm.unlock_bpf_cpu(cpu);
+	const ebpf_inst insns[] = {
+		{ EBPF_OP_CALL, 0, 0, 0, 500 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	bpftime_prog prog(insns, std::size(insns), "non_blocking_cpu_exec");
+	bpftime_helper_info helper{ 500, "overlap_helper",
+				    reinterpret_cast<void *>(overlap_helper) };
+	REQUIRE(prog.bpftime_prog_register_raw_helper(std::move(helper)) == 0);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
 
 #ifdef __linux__
-	// A holder killed by SIGKILL while holding cpu recovers via
-	// EOWNERDEAD + pthread_mutex_consistent() so subsequent acquisitions
-	// and BPF program runs on that CPU continue normally.
-	cpu_set_t allowed, orig_affinity;
+	cpu_set_t allowed;
 	CPU_ZERO(&allowed);
-	CPU_ZERO(&orig_affinity);
 	REQUIRE(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
-	orig_affinity = allowed;
-	int run_cpu = 0;
-	while (run_cpu < CPU_SETSIZE && !CPU_ISSET(run_cpu, &allowed))
-		++run_cpu;
-	REQUIRE(run_cpu < CPU_SETSIZE);
-	cpu_set_t single;
-	CPU_ZERO(&single);
-	CPU_SET(run_cpu, &single);
-	REQUIRE(sched_setaffinity(0, sizeof(single), &single) == 0);
-
-	int pipefd[2]{ -1, -1 };
-	REQUIRE(pipe(pipefd) == 0);
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		close(pipefd[0]);
-		bool ok = shm.acquire_bpf_cpu(run_cpu);
-		char b = ok ? '1' : '0';
-		(void)write(pipefd[1], &b, 1);
-		for (;;)
-			pause();
-	}
-	close(pipefd[1]);
-	char ack = 0;
-	REQUIRE(read(pipefd[0], &ack, 1) == 1);
-	close(pipefd[0]);
-	REQUIRE(ack == '1');
-	REQUIRE(kill(child, SIGKILL) == 0);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(shm.acquire_bpf_cpu(run_cpu));
-	shm.unlock_bpf_cpu(run_cpu);
-
-	struct bpf_insn insns[] = { BPF_MOV64_IMM(BPF_REG_0, 7),
-				    BPF_EXIT_INSN() };
-	bpftime_prog prog(reinterpret_cast<const ebpf_inst *>(insns),
-			  std::size(insns), "after_dead_holder");
-	REQUIRE(prog.bpftime_prog_load(true) == 0);
-	uint64_t ret = 0;
-	uint64_t ctx = 0;
-	REQUIRE(prog.bpftime_prog_exec(&ctx, sizeof(ctx), &ret) == 0);
-	REQUIRE(ret == 7);
-	(void)sched_setaffinity(0, sizeof(orig_affinity), &orig_affinity);
+	int cpu = 0;
+	while (cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &allowed))
+		++cpu;
+	REQUIRE(cpu < CPU_SETSIZE);
 #endif
+
+	active_helpers = 0;
+	maximum_active_helpers = 0;
+	std::atomic<int> failures = 0;
+	std::barrier start(3);
+	auto run = [&] {
+#ifdef __linux__
+		cpu_set_t affinity;
+		CPU_ZERO(&affinity);
+		CPU_SET(cpu, &affinity);
+		if (sched_setaffinity(0, sizeof(affinity), &affinity) != 0)
+			failures.fetch_add(1, std::memory_order_relaxed);
+#endif
+		start.arrive_and_wait();
+		for (int i = 0; i < 4; ++i) {
+			uint64_t result = 0;
+			uint64_t context = 0;
+			if (prog.bpftime_prog_exec(&context, sizeof(context),
+						   &result) != 0)
+				failures.fetch_add(1,
+						   std::memory_order_relaxed);
+		}
+	};
+	std::thread first(run);
+	std::thread second(run);
+	start.arrive_and_wait();
+	first.join();
+	second.join();
+
+	REQUIRE(failures == 0);
+	REQUIRE(maximum_active_helpers >= 2);
 }
 
-TEST_CASE("Map-free local programs do not need shared-memory CPU locks",
+#ifdef __linux__
+namespace
+{
+int migrate_target_cpu = -1;
+
+uint64_t cpu_pin_probe_helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+	int first = my_sched_getcpu();
+	if (migrate_target_cpu >= 0) {
+		cpu_set_t target;
+		CPU_ZERO(&target);
+		CPU_SET(migrate_target_cpu, &target);
+		(void)sched_setaffinity(0, sizeof(target), &target);
+	}
+	int second = my_sched_getcpu();
+	return (static_cast<uint64_t>(static_cast<uint32_t>(first)) << 32) |
+	       static_cast<uint32_t>(second);
+}
+} // namespace
+
+TEST_CASE("Lazy CPU ID stays pinned within one BPF call and refreshes on next",
+	  "[percpu][execution]")
+{
+	cpu_set_t allowed;
+	CPU_ZERO(&allowed);
+	REQUIRE(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+	int cpu_a = -1, cpu_b = -1;
+	for (int c = 0; c < CPU_SETSIZE; ++c) {
+		if (!CPU_ISSET(c, &allowed))
+			continue;
+		if (cpu_a < 0)
+			cpu_a = c;
+		else {
+			cpu_b = c;
+			break;
+		}
+	}
+	if (cpu_b < 0)
+		return; // Single-CPU environment cannot test migration.
+
+	struct restore_affinity {
+		cpu_set_t orig;
+		~restore_affinity()
+		{
+			(void)sched_setaffinity(0, sizeof(orig), &orig);
+		}
+	} restore{ allowed };
+
+	cpu_set_t start_set;
+	CPU_ZERO(&start_set);
+	CPU_SET(cpu_a, &start_set);
+	REQUIRE(sched_setaffinity(0, sizeof(start_set), &start_set) == 0);
+
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(shm_open_type::SHM_NO_CREATE);
+	const ebpf_inst insns[] = {
+		{ EBPF_OP_CALL, 0, 0, 0, 501 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	bpftime_prog prog(insns, std::size(insns), "lazy_cpu_pin",
+			  std::move(config));
+	bpftime_helper_info helper{
+		501, "cpu_pin_probe_helper",
+		reinterpret_cast<void *>(cpu_pin_probe_helper)
+	};
+	REQUIRE(prog.bpftime_prog_register_raw_helper(std::move(helper)) == 0);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
+
+	migrate_target_cpu = cpu_b;
+	uint64_t ret = 0, ctx = 0;
+	REQUIRE(prog.bpftime_prog_exec(&ctx, sizeof(ctx), &ret) == 0);
+	REQUIRE(static_cast<int>(ret >> 32) == cpu_a);
+	REQUIRE(static_cast<int>(ret & 0xffffffffU) == cpu_a);
+
+	// Next invocation starts on cpu_b and must observe cpu_b.
+	migrate_target_cpu = -1;
+	REQUIRE(prog.bpftime_prog_exec(&ctx, sizeof(ctx), &ret) == 0);
+	REQUIRE(static_cast<int>(ret >> 32) == cpu_b);
+	REQUIRE(static_cast<int>(ret & 0xffffffffU) == cpu_b);
+}
+#endif
+
+TEST_CASE("Map-free local programs run without shared memory",
 	  "[percpu][execution]")
 {
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_NO_CREATE);
-	struct bpf_insn insns[] = { BPF_MOV64_IMM(BPF_REG_0, 42), BPF_EXIT_INSN() };
+	const ebpf_inst insns[] = {
+		{ EBPF_OP_MOV64_IMM, 0, 0, 0, 42 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime_prog prog(reinterpret_cast<const ebpf_inst *>(insns),
-			  std::size(insns), "map_free_local", std::move(config));
+	bpftime_prog prog(insns, std::size(insns), "map_free_local",
+			  std::move(config));
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
 	uint64_t result = 0;
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &result) == 0);
 	REQUIRE(result == 42);
 }
+
+TEST_CASE("Without vCPU slots BPF programs see the real CPU",
+	  "[percpu][execution]")
+{
+	// A destroyed segment leaves no slots behind, like a process that never
+	// created one or a segment from an older version.
+	const std::string shm_name =
+		"bpftime_no_vcpu_test_" + std::to_string(getpid());
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	REQUIRE(shm_holder.global_shared_memory.has_vcpu_locks());
+	bpftime_destroy_global_shm();
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	REQUIRE_FALSE(shm_holder.global_shared_memory.has_vcpu_locks());
+	REQUIRE(bpftime_enter_bpf_exec());
+	const int cpu = my_sched_getcpu();
+	const int real = bpftime_get_current_cpu();
+	const int perf = bpftime_get_perf_output_cpu();
+	bpftime_leave_bpf_exec();
+	CHECK(cpu >= 0);
+	CHECK(cpu == real);
+	CHECK(perf == cpu);
+}
+
+TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
+	  "[percpu][execution]")
+{
+	const std::string shm_name =
+		"bpftime_percpu_bounds_" + std::to_string(getpid());
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	struct cleanup_shm {
+		const std::string &name;
+		~cleanup_shm()
+		{
+			boost::interprocess::shared_memory_object::remove(
+				name.c_str());
+		}
+	} cleanup_shm{ shm_name };
+	boost::interprocess::managed_shared_memory mem(
+		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	per_cpu_array_map_impl map(mem, sizeof(uint64_t), 4, 0);
+	uint32_t key = 0;
+	uint64_t val = 99;
+	errno = 0;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+	REQUIRE(errno == EINVAL);
+	errno = 0;
+	REQUIRE(map.elem_update(&key, &val, 0) == -1);
+	REQUIRE(errno == EINVAL);
+}
+
+namespace
+{
+per_cpu_array_map_impl *g_scratch_map = nullptr;
+std::atomic<uint64_t> g_scratch_corruptions{ 0 };
+std::atomic<uint64_t> g_scratch_completed{ 0 };
+
+uint64_t percpu_scratch_helper(uint64_t token, uint64_t, uint64_t, uint64_t,
+			       uint64_t)
+{
+	uint32_t key = 0;
+	auto *words =
+		static_cast<uint64_t *>(g_scratch_map->elem_lookup(&key));
+	if (!words)
+		return 0;
+	for (int w = 0; w < 64; ++w)
+		words[w] = token ^ static_cast<uint64_t>(w);
+	std::this_thread::sleep_for(std::chrono::microseconds(200));
+	for (int w = 0; w < 64; ++w) {
+		if (words[w] != (token ^ static_cast<uint64_t>(w))) {
+			g_scratch_corruptions.fetch_add(
+				1, std::memory_order_relaxed);
+			break;
+		}
+	}
+	g_scratch_completed.fetch_add(1, std::memory_order_relaxed);
+	return 0;
+}
+} // namespace
+
+TEST_CASE("Preempted threads on one physical CPU get distinct slots without scratch corruption",
+	  "[percpu][execution]")
+{
+	const int ncpu = std::max<int>(1, sysconf(_SC_NPROCESSORS_ONLN));
+	const int workers = std::min<int>(4, ncpu);
+	const std::string shm_name =
+		"bpftime_vcpu_scratch_" + std::to_string(getpid());
+	const std::string map_shm_name = shm_name + "_map";
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	// All workers share one CPU, so all but one borrow other CPUs' slots.
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	boost::interprocess::shared_memory_object::remove(map_shm_name.c_str());
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	struct cleanup {
+		const std::string &name;
+		const std::string &map_name;
+		~cleanup()
+		{
+			g_scratch_map = nullptr;
+			bpftime_destroy_global_shm();
+			boost::interprocess::shared_memory_object::remove(
+				map_name.c_str());
+			boost::interprocess::shared_memory_object::remove(
+				name.c_str());
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} cleanup{ shm_name, map_shm_name };
+
+	boost::interprocess::managed_shared_memory map_mem(
+		boost::interprocess::create_only, map_shm_name.c_str(),
+		2 << 20);
+	per_cpu_array_map_impl map(map_mem, 64 * sizeof(uint64_t), 1,
+				   bpftime_possible_cpus());
+	g_scratch_map = &map;
+	g_scratch_corruptions = 0;
+	g_scratch_completed = 0;
+
+	const ebpf_inst insns[] = {
+		{ EBPF_OP_LDXW, 1, 1, 0, 0 },
+		{ EBPF_OP_CALL, 0, 0, 0, 502 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	bpftime_prog prog(insns, std::size(insns), "vcpu_scratch_isolation");
+	bpftime_helper_info helper{
+		502, "percpu_scratch_helper",
+		reinterpret_cast<void *>(percpu_scratch_helper)
+	};
+	REQUIRE(prog.bpftime_prog_register_raw_helper(std::move(helper)) == 0);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
+
+#ifdef __linux__
+	cpu_set_t allowed;
+	CPU_ZERO(&allowed);
+	REQUIRE(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+	int pinned_cpu = 0;
+	while (pinned_cpu < CPU_SETSIZE && !CPU_ISSET(pinned_cpu, &allowed))
+		++pinned_cpu;
+	REQUIRE(pinned_cpu < CPU_SETSIZE);
+#endif
+
+	std::barrier start(workers + 1);
+	std::vector<std::thread> threads;
+	for (int t = 0; t < workers; ++t) {
+		threads.emplace_back([&, t] {
+#ifdef __linux__
+			cpu_set_t affinity;
+			CPU_ZERO(&affinity);
+			CPU_SET(pinned_cpu, &affinity);
+			(void)sched_setaffinity(0, sizeof(affinity), &affinity);
+#endif
+			start.arrive_and_wait();
+			for (int iter = 0; iter < 16; ++iter) {
+				uint32_t ctx = static_cast<uint32_t>(
+					0x10000U + t * 256 + iter);
+				uint64_t ret = 0;
+				REQUIRE(prog.bpftime_prog_exec(
+						&ctx, sizeof(ctx), &ret) == 0);
+			}
+		});
+	}
+	start.arrive_and_wait();
+	for (auto &th : threads)
+		th.join();
+
+	REQUIRE(g_scratch_corruptions.load() == 0);
+	REQUIRE(g_scratch_completed.load() ==
+		static_cast<uint64_t>(workers * 16));
+}
+
+#ifdef __linux__
+TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
+	  "[percpu][execution]")
+{
+	const std::string shm_name =
+		"bpftime_vcpu_dead_owner_" + std::to_string(getpid());
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	struct cleanup {
+		const std::string &name;
+		~cleanup()
+		{
+			bpftime_destroy_global_shm();
+			boost::interprocess::shared_memory_object::remove(
+				name.c_str());
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} cleanup{ shm_name };
+
+	auto &shm = shm_holder.global_shared_memory;
+	// The test leases slots itself, outside bpftime_prog_exec, so it opens
+	// the MPK write window that bpftime_prog_exec holds around a real lease.
+	// The forked holder inherits it.
+	shm_write_window_guard write_window(shm);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		// Die while holding CPU 0's slot.
+		if (shm.try_lease_vcpu(0) != 0)
+			_exit(2);
+		raise(SIGKILL);
+		_exit(0);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFSIGNALED(status));
+	// The holder must die from the intended SIGKILL; a SIGSEGV from an MPK
+	// fault on the lease would satisfy WIFSIGNALED as well.
+	REQUIRE(WTERMSIG(status) == SIGKILL);
+
+	const int slots = bpftime_possible_cpus();
+	// CPU 0's slot recovers from the dead holder; while it is held, CPU 0
+	// borrows the next slots in order, and with every slot held gets none.
+	std::vector<int> leased{ shm.try_lease_vcpu(0) };
+	REQUIRE(leased[0] == 0);
+	for (int i = 1; i < slots; ++i) {
+		leased.push_back(shm.try_lease_vcpu(0));
+		REQUIRE(leased.back() == i);
+	}
+	uint64_t skips_before = get_shm_trylock_skip_count();
+	REQUIRE(shm.try_lease_vcpu(0) == -1);
+	REQUIRE(get_shm_trylock_skip_count() == skips_before + 1);
+	for (int s : leased)
+		shm.release_vcpu(s);
+
+	cpu_set_t saved, one;
+	REQUIRE(sched_getaffinity(0, sizeof(saved), &saved) == 0);
+	const int cpu = sched_getcpu();
+	CPU_ZERO(&one);
+	CPU_SET(cpu, &one);
+	REQUIRE(sched_setaffinity(0, sizeof(one), &one) == 0);
+	// On its own slot, the CPU id a program sees is its real CPU, for perf
+	// output as well, even before anything leases a slot.
+	REQUIRE(bpftime_enter_bpf_exec());
+	REQUIRE(bpftime_get_perf_output_cpu() == cpu);
+	REQUIRE(my_sched_getcpu() == cpu);
+	bpftime_leave_bpf_exec();
+	// With its own slot taken it borrows the next one, and every CPU id it
+	// sees (per-CPU maps, bpf_get_smp_processor_id, perf output) is that slot.
+	REQUIRE(shm.try_lease_vcpu(cpu) == cpu);
+	REQUIRE(bpftime_enter_bpf_exec());
+	const int vcpu = my_sched_getcpu();
+	REQUIRE(vcpu == (slots > 1 ? (cpu + 1) % slots : -1));
+	REQUIRE(bpftime_get_perf_output_cpu() == (vcpu >= 0 ? vcpu : cpu));
+	REQUIRE(bpftime_get_current_cpu() == cpu);
+	bpftime_leave_bpf_exec();
+	shm.release_vcpu(cpu);
+	REQUIRE(sched_setaffinity(0, sizeof(saved), &saved) == 0);
+}
+#endif

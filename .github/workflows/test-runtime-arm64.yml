@@ -87,7 +87,7 @@ jobs:
         # sandbox and pass on the same aarch64 host outside it, and the
         # user-to-kernel tail call, which needs the kernel's BPF.
         run: |
-          ./build/runtime/unit-test/bpftime_runtime_tests -# \
+          ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes \
             "~[#test_attach_filter_with_ebpf]" \
             "~[#test_attach_replace]" \
             "~[#test_attach_uprobe_with_ebpf]" \

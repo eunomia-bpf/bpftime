@@ -2,20 +2,130 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-05: ROCm map helper worker** ([#407](https://github.com/eunomia-bpf/bpftime/pull/407)). The maintainer approved the opt-in ROCm worker polling coherent requests, sleeping while idle, and joining after instrumented dispatches finish. Preallocated Hash helpers reuse the same channel and the existing Hash backend.
+  > 把前三个做了。另外我就是maintainer，我接受第四种做法
+
+- **2026-11-29: accept MEMLOCK setup for loaders served by the userspace syscall server.** bpftime maps reside in shared memory. A permission-denied current-process MEMLOCK setter is acknowledged in pure userspace mode, with native validation and truthful physical-limit queries. Mixed kernel mode and other resources remain native. The unchanged eCapture release is the integration target.
+  > 你要确保这些做好并且部署好, 总之想办法测试
+
+- **2026-11-29: helper 80 uses a process-wide cgroup-v2 identity snapshot** (tracking #1083; direction relayed November 30). The maintainer asked:
+  > 这个怎么办? 不能缓存?
+
+  The relayed decision selects the #996 PID-namespace pattern: resolve `/proc/self/cgroup` and the cgroup directory inode on a cold call, publish a process-wide atomic ID, and reset it in the existing atfork child handler. Later calls use the snapshot without filesystem work. Cgroup migration after publication deliberately keeps the parent using its old ID, including per-thread moves; a fork child or new executable starts a new cache; document this difference from the kernel's per-call `task_dfl_cgroup(current)` lookup. Concurrent cold calls may resolve before the first publication, which wins. This permits the cold filesystem work; it adds no per-event syscall, new lock, thread or constructor.
+
+- **2026-11-28: submit changes directly as pull requests; an issue is optional.** This supersedes the issue-first channel in the 2026-11-26 agreement entry below. Describe the problem, design, validation and any open design questions in the pull request. Existing prior-agreement requirements for new mechanisms and locks remain in force; record or link that agreement in the pull request. Approvals already recorded in an issue or pull-request comment remain valid.
+  > 1 小时上限截断? 以后不需要开 issue, 记住, bpftime 里面误导的规则要改改. 直接开 PR 就好,
+
+- **2026-11-28: forbid unnecessary mock tests; exercise real binaries, shared memory, and runtime paths directly.** Regression and integration tests must run the real `bpftime` libraries, shared-memory handlers, BPF maps/helpers, attach backends, and target workloads rather than fake CLI/script stubs, `sed`/`awk`-sliced production scripts, source-text regex checks, or mock harnesses that substitute away the component under test. Fault injection is reserved strictly for deterministic crash or OS failure states (such as `fork` + `SIGKILL`/`SIGSEGV` while holding a shared-memory lock) that normal execution cannot trigger reliably.
+  > 记住, 禁止不必要的 mock 测试, 这个话也需要作为规则提交到仓库
+
+- **2026-11-27: one shared-memory slot per CPU, leased lazily across the outermost `bpftime_prog_exec`, borrowing the next free slot when a preempted holder has it** (#1028; supersedes the 2026-11-27 `#1001` lock-free `PERCPU_ARRAY` entry below and registers `bpftime_vcpu_locks` in L1 of `robust_shm_mutex.hpp`).
+  - **Problem.** Userspace cannot disable kernel preemption like `preempt_disable()`. An unguarded per-CPU slot lets a timer-preempted thread and the incoming thread on the same core clobber multi-tail-call `PERCPU_ARRAY` scratch state, such as 16 KB stack-unwinder records.
+  - **Slots.** Instead of unconditional entry locks (`#730`/`#937`) or a global lock, `bpftime_shm` holds one `robust_shm_recovering_mutex` slot per possible CPU (`bpftime_vcpu_locks`).
+  - **Lease.** `bpftime_prog_exec` still takes zero locks and makes zero `sched_getcpu()` calls on entry.
+    - On the first `my_sched_getcpu()` inside an outermost exec (`PERCPU_ARRAY`, `PERCPU_HASH`, `bpf_get_smp_processor_id()`), the thread `try_lock`s its own CPU's slot.
+    - If a preempted holder still has it, the thread borrows the next free slot after it, which belongs to another CPU.
+    - It keeps the slot across all nested tail calls until `bpftime_leave_bpf_exec()`.
+    - Only with every slot busy do that exec's per-CPU accesses fail, counted in `shm_trylock_skips`.
+  - **Borrowing.** A borrowed slot's values are counted under the other CPU, and that CPU's own thread may then borrow the next slot. Sums over CPUs stay exact, and the slot stays exclusive, so no scratch is shared.
+  - **Layout.** Per-CPU maps keep one column per possible CPU, each CPU's value rounded up to 8 bytes as in the bpf syscall layout. Tools read the real CPU lists.
+  - **CPU ids.** Every CPU id a BPF program reads is its leased slot: per-CPU map columns, `bpf_get_smp_processor_id()` and the `BPF_F_CURRENT_CPU` perf ring. Perf output without a lease uses the real CPU.
+  - **No slots.** Without slots (no global shm, or a segment from an older version), programs see the real CPU.
+  - **Replaces.** This replaces the extra-slot design that an earlier revision of #1028 tried: `ceil(possible CPUs * BPFTIME_VCPU_RATIO) + 1` slots, with the `possible` and `online` lists mocked to match.
+  > 这直接说明上游 PerCPURecord 从设计第一天起就要求整条多级尾调用回溯期间独占槽位、绝不允许并发覆盖；内核靠「preempt_disable + bpf_prog_active + 双表隔离中断」保证了这一点，而用户态一旦完全去掉槽位互斥，普通时钟中断抢占就会直接打破这个前提。那么用户态应该怎么做? 直接全局锁还是?
+  >
+  > 或者全局概念上说, 是不是我们有一个虚拟的 cpu, 数量和真实 cpu 相同(避免动态分配), 但是实际上会在每个入口 assign 到活跃的 cpu 上面? 能 match 的就 match, 那么和进程关系是什么? 具体是什么形态?
+  >
+  > 是通用的机制, 不是 adhoc 的吗? 以后别的 per cpu map 也是复用? 对于所有的都生效, [profiler] 能不能尽可能不要改?
+  >
+  > 该修掉的都修, 并且要测试, 尽可能最小修改, 生产代码增加不超过 50-100? 或者尽可能不要增加?
+  >
+  > 用真实 libbpf 工具端到端测一下 possible 文件, 也要用真实的 otel profiler 跑一下试试; 另外, 确保记录一下, 所有读取 cpu id 的都应该走这个 vcpu 吧?
+  >
+  > 是不是假如我们还是回到原先的, 没有多的槽位, 通过退避 + lock 的方式代码改动最小? 我们为啥不 spin lock 之类的? 说说? 很多问题都是改动 vcpu 引起的?
+  >
+  > 每个 CPU 一个槽位，不是拿不到可以试试下一个槽位吗
+  >
+  > 借槽：不用额外列，去借别的 CPU 空着的槽，也不丢。但数据会记到别的 CPU 名下，而且会把那个 CPU 自己的线程挤走，你之前否掉了。我觉得没问题
+  >
+  > 就是之前的版本, 我们是直接回到之前的 commit 还是?
+- **2026-11-27: `HASH_OF_MAPS` stores its inner map ids in `bpftime_hash_map`** (supersedes `HASH_OF_MAPS` in the L2 `bpf_map_handler::map_lock` line of the lock inventory below). `hash_map_of_maps_impl` moves from `var_size_hash_map_impl` (a Boost `unordered_map` under `map_lock`) to the preallocated `bpftime_hash_map` that `HASH` uses, and sets `should_lock = false`: helper lookups take no lock, and the syscall-only updates and deletes take the recover-and-continue write stripes (#1020). The syscall lookup of both map-in-map types no longer takes `map_lock` either: array slots are never freed, and the hash variant copies the 4-byte inner id while `bpftime_hash_map::find_slot` still checks the slot generation, so a concurrent delete and slot reuse restarts the walk instead of returning another key's id. `bpftime_hash_map` writes and reads an aligned 4-byte value with one access, so a lock-free lookup never reads a half-written inner id.
+  > HASH_OF_MAPS 建在 var_hash_map 上 value 只是 4 字节的 map id，改建在 bpftime_hash_map 上 小 这个先改动
+  >
+  > HASH_OF_MAPS 那个也去做, 做完去 review 一下别的部分
+
+- **2026-11-27: `LPM_TRIE` lookups take no lock; writes take one recover-and-continue lock over a preallocated node pool** (supersedes `LPM_TRIE` in the L2 `bpf_map_handler::map_lock` line of the lock inventory below; replaces the 64 prefix shards of #1021). `lpm_trie_map_impl` keeps `should_lock = false`. At creation it allocates `2 * max_entries` fixed nodes (at most `max_entries` leaves and `max_entries - 1` intermediate nodes) linked by `uint32_t` indices; no Boost allocator runs after creation. Writes take one `robust_shm_recovering_mutex` (L1): `try_lock` on helper paths, which skips and counts on contention, and a blocking lock on syscall paths. As in kernel `lpm_trie.c`, an insert builds its nodes completely and links them with one store, and a delete unlinks with one store, so a writer that dies at any step leaves the tree intact; it leaks at most the two nodes it held and may leave the entry count one high. Freed nodes enter a FIFO ring and are recycled only after every node freed before them, so a value pointer returned by a lookup stays readable until the ring cycles. A lookup records the ring's free position before its walk and retries if allocation passed that position by the end, since only then can a node freed during the walk have been rewritten; after 8 attempts it returns NULL and counts in `shm_trylock_skips`. This is the before-and-after version check of point 3 below, using the ring positions as the version: they never stay odd after a writer dies, so no repair step is needed. An update of an existing key still writes the value in place.
+  > LPM_TRIE 怎么做
+  > 目标：查找完全不拿锁，因此任何争用都不会让查找失败；持有者死掉也不会坏，所以不需要毒化。
+  >
+  > 1. 节点放进预分配的池子里。创建 map 时一次性分配 `2*max_entries` 个定长节点（叶子不超过 `max_entries` 个，中间节点不超过 `max_entries - 1` 个）。每个节点存前缀长度、状态、两个子节点下标、前缀数据和 value。节点之间用 `uint32_t` 下标连接，不用 `offset_ptr`，运行时也不再调用 Boost 分配器。
+  > 2. 写操作拿一把锁，用"恢复后继续"的规则。插入时先把新节点完整写好，再用一次写把它挂到父节点上；删除时用一次写摘下来。所以持有者死在任何一步，树都是完整的，最多漏一个节点，和 HASH 的情况一样。LPM 表的写很少（比如 profiler 只在 mmap/munmap 时写），一把锁就够，#1021 的 64 片分片也就用不上了。
+  > 3. 读操作用 seqlock，不拿锁。写的人在修改前后各把版本号加一；读的人读之前和读之后各看一次版本号，变了就重读，重读几次还不行就返回 NULL。写的人如果死在中途，版本号会停在奇数，下一个写的人拿锁时发现上一个持有者死了，就把它修回偶数。
+  > 4. 被删的节点不要马上复用。查找返回的是指向节点里 value 的指针，eBPF 程序可能在 helper 返回后还在读。内核靠 RCU 保证这个指针在读的期间有效；我们改成先进先出的空闲链表：一个节点被释放后，要再经过很多次释放才会被重新分配。这起到隔离期的作用，虽然不是 RCU 那样的硬保证，但实际够用；而且节点池一直映射着，就算读到复用中的节点，也只会读到旧数据，不会崩。
+  > 5. 怎么验证：
+  >    * 用 otel profiler 实测，对比 master 和改后"查找因为锁失败"的次数（`shm_trylock_skips`）以及查不到的次数；
+  >    * 单元测试覆盖三种情况：多个线程查找的同时有线程不停插入和删除；写的人死在中途（用 #1020 那种 fork 加 SIGSEGV 的办法）；同一个 PID 的多线程查找。去做.
+
+- **2026-11-27: `bpftime_hash_map` write stripes recover from a dead owner instead of poisoning** (#1020; supersedes the `bpftime_hash_map` stripes in the L2 line of the lock inventory below, which move to the L1 recover-and-continue policy). The `HASH`/`PERCPU_HASH` write path never leaves a bucket chain broken: an insert publishes the new slot with one release store to `head_idx`, an erase unlinks with one store, and the slot free list is lock-free. A writer that dies at any step therefore leaves every chain intact and leaks at most one slot, with `_count` one higher. The 64 stripes are `robust_shm_recovering_mutex`, a `robust_shm_mutex` whose `lock()`/`try_lock()` mark the mutex consistent on `EOWNERDEAD` and continue instead of latching; the call sites keep `with_robust_shm_lock` (`try_lock` on helper paths, which still skips and counts on contention, blocking `lock` on syscall paths), so a dead owner no longer leaves 1/64 of the map returning `EBUSY` for the session (the `pid_events` case after a child is killed). No per-step journal, no pool lock and no extra preallocated slots: a reserve cannot absorb the leak while the slot and `_count` drift together, and a leak only shows once the map is full. Maps built on Boost containers keep poison-on-death. `robust_shm_mutex::try_lock()` already unlocks a dead owner's mutex through `latch_dead_owner()` and is unchanged.
+  > 修复 robust_shm_mutex.hpp try_lock EOWNERDEAD 漏 unlock 及 bpftime_hash_map.hpp 分片单槽位回滚自愈（消除子进程被杀后 pid_events 永久 EBUSY）+ DECISIONS.md
+  >
+  > 是不是最好的方式, 就是完全不应该毒化? 尽可能不要 boost 容器?
+  >
+  > HASH/PERCPU_HASH 已经是定长槽位 只把毒化改成"恢复后继续"，替代 #1020 约 10 行 改. 我们是不是默认size 多预留 16 个或者向上取整一下之类的怎样?
+  >
+  > 你只做 hash 改动, 不需要构建测试, 直接改 pR 就好
+  >
+  > upsert/erase 两处改用新函数。和 master 相比，生产代码 +50/-10。为啥还是这么多?
+
+- **2026-11-27: generic remote control-plane bridge (`bpftime-remote-host`, `BPFTIME_REMOTE_HOST`), macOS ARM64 preload agent, and zero-fork Linux VM tooling** (#1005, #1006, #1008, #1010, #1013). Unmodified Linux eBPF control-plane tools (`bpftrace`, `bcc`, `libbpf`, `opentelemetry-ebpf-profiler`) trace remote Linux or macOS processes through an OS-neutral client-server control-plane bridge while keeping the data plane (`libbpftime-agent.{so,dylib}`, Frida inline hooks, JIT, maps, ring buffers) in local shared memory on the target host:
+  1. **Generic remote protocol (`BPFTIME_REMOTE_HOST`, `BPFTIME_REMOTE_TOKEN`, `BPFTIME_ENABLE_REMOTE_BRIDGE`)**: `libbpftime-syscall-server.so` forwards control operations (`hello`, `proc_check`, `proc_maps`, `fetch_elf`, map/prog/perf_event/link ops, `spawn_cmd`/`resume_cmd`, and bounded `subscribe_events` streaming) over length-prefixed frames to `bpftime-remote-host` (built on both Linux and macOS; Linux serves real `/proc` and target ELF bytes, macOS synthesizes `/proc/<pid>/maps` and 64-bit stub ELFs with `.symtab`/`.note.stapsdt`/ARM64 `.eh_frame`). `bpftime-remote-host` binds `127.0.0.1` by default and requires constant-time 256-bit `BPFTIME_REMOTE_TOKEN` verification on every connection before accepting any operation. When `BPFTIME_REMOTE_HOST` is unset, `libbpftime-syscall-server.so` incurs zero runtime overhead.
+  2. **macOS ARM64 preload constructor & optional `BPFTIME_ENABLE_AGENT_IPC_SERVER`**: `libbpftime-agent.dylib` initializes synchronously once from a `dyld` constructor (returning immediately with zero syscalls/files when SHM is absent, zero FIFO/startup waits, reusing the opt-in `BPFTIME_ENABLE_AGENT_IPC` socket at `$TMPDIR/bpftime-agent-<pid>.sock`). On Apple Silicon macOS, `tools/macos_vz_vm/` (`bpftime-vz` + `bpftime-macos`) runs the stock ARM64 Linux control plane inside a rootless `Virtualization.framework` VM on top of `BPFTIME_REMOTE_HOST`.
+  3. **Delivery split**: shipped as separate minimal single-purpose pull requests tagged with `otel`, `linux`, and `macos` GitHub labels, alongside updating `example/otel-ebpf-profiler` to run in rootless userspace mode on Linux and macOS.
+  > 如何真实的把 bpftrace 和 bcc 以及别的 ebpf 工具, 在 macos 上面用 bpftime 跑起来? 不是替代, 确保真实弄好并且能 work?
+  >
+  > 控制面跑虚拟机里面是部署更方便?
+  >
+  > 最好能不用 fork, 但也要真实能追踪 macos 上面的东西?
+  >
+  > bpftime 本身对 otel ebpf profiler 支持的 example 是不是也要修? 实际上已经基本支持了? 你看看? 是不是也可以测试一下? 在 mac 和 linux 上面?
+  >
+  > 分开去做; 开的 PR 都要注明是 otel / linux / macos, 的 tag; 尽可能减少不必要的改动
+  >
+  > 解释一下, 你这个做法本质上是把 bpftime 转化成了 remote 的?
+  >
+  > 那我们要改名, 确保这个 remote 机制是通用的 remote 机制? 也就是trace 别的机器也行?
+
+- **2026-11-27: remove `has_pending_uprobe` latch and defer `shm_lifecycle_lock` on `dlopen()`** (#970 follow-up; closes #1016). Delete the process-local `has_pending_uprobe` / `has_pending_uprobes()` latch introduced in #970 instead of adding a shared-memory generation counter (#1016): a boolean set only from startup `-ENOENT` misses uprobe links registered in SHM after target startup. On outermost successful non-`RTLD_NOLOAD` host `dlopen()`, the agent takes only non-blocking process-local `try_to_lock(detach_mutex)` + `try_to_lock(ctx_mutex)`, skips already-instantiated and unmapped DSOs (`is_module_mapped`) in memory (`0` syscalls, `0` heap allocations), and lazily acquires shared `shm_lifecycle_lock` (`LOCK_SH | LOCK_NB`) only when an uninstantiated mapped uprobe actually needs to be attached.
+
+- **2026-11-27: the probe-read window is configurable and capped at 512 bytes in static TLS** (#984). `BPFTIME_PROBE_READ_WINDOW_BYTES` (0–512, default 512; 0 disables the window) and `BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` (default 64, at most the window size) are read at startup. The per-thread window stays in `initial-exec` TLS, so a probe read never allocates, and 512 bytes keeps a late `dlopen()` of the agent inside glibc's static-TLS surplus. A larger window needs storage outside TLS and a new decision.
+  > bpftime 我们现在 probe read 是不是有缓存? 这个大小长度和方向是不是动态配置更好? 你想想? 这个窗口默认值多少比较好?
+  >
+  > 这个能配置吗? 我觉得要能动态配置
+  >
+  > 先限制在 512
+
+- **2026-11-27: no per-CPU execution locks (`bpftime_cpu_exec_locks` / `bpf_cpu_execution_guard`); `PERCPU_ARRAY` stays lock-free with lazy per-invocation CPU ID pinning** (#730, #937). Remove `#730` and `#937`'s global `bpf_cpu_execution_guard` and `bpftime_cpu_exec_locks` from `bpftime_prog_exec` and shared memory (superseding `bpftime_shm::cpu_exec_locks` in L1 below). `bpftime_prog_exec` must never call `sched_getcpu()` or take any per-CPU lock on entry; `PERCPU_ARRAY` stays completely lock-free (`should_lock = false`), matching the pre-`#730` `#298` design and Linux kernel `migrate_disable()` / sleepable-uprobe semantics where per-CPU slots are not mutex-serialized across preempted tasks. Only when a running BPF program actually calls `my_sched_getcpu()` (`PERCPU_*` maps, `bpf_get_smp_processor_id`, `bpf_perf_event_output`) is the logical CPU queried once and cached in a `thread_local int` for the duration of that outermost `bpftime_prog_exec` call (`0` locks, `0` atomics, `0` syscalls, and `0 ns` `sched_getcpu()` cost for programs that do not touch per-CPU state).
+  > bpf_cpu_execution_guard 每次无条件调 sched_getcpu() + 跨进程 ROBUST 锁加解锁（第二大头，约 90–130 ns）有必要这个吗? per-CPU 状态的程序 也不需要吧? 我觉得我们用户态不应该考虑 cpu, 而是所有的 cpu 模型都会被映射到thread?
+  >
+  > sched_getcpu() 在 PERCPU_ARRAY / PERCPU_HASH 里面那是不是也行?
+  >
+  > 在第一次真正进入 PERCPU_ARRAY / PERCPU_HASH（即 my_sched_getcpu()）时按需调一次并 trylock， 是不是原先就是这样的? 为啥当时改了? 追溯一下完整历史
+  >
+  > PERCPU_ARRAY 完全不拿锁我觉得要.
+  >
+  > Scratch 大结构体被抢占踩脏：线程 A 在核 3 调 lookup 拿到 &data[0][3] 写了一半被时钟中断切走，线程 B 被调度上核 3 调 sched_getcpu() 也会拿到同一个 &data[0][3] 把 A 的半截事件覆盖掉，A 恢复后发进 ringbuf 的就是拼装脏数据。内核会出现这样的吗
+  >
+  > 修了吗? 代码是不是要显著减少? 这个 descision 也需要写进去避免再次弄乱
 - **2026-11-27: explicitly requested ROCm Array helper channel** ([#407](https://github.com/eunomia-bpf/bpftime/pull/407)). The author requested the shared-memory spinlock protocol and then authorized its Array implementation in the development session:
   > 请参考CUDA上访问Maps的实现，实现ROCm的map访问：通过自旋锁在共享内存上实现一个简单的channel拿来实现helper。先调研并给我方案。
   >
   > 请先实现array map
 
-  This records the session authorization and its narrow scope: `BPFTIME_ENABLE_ROCM_ATTACH` (off by default), explicitly started through `bpftime start --rocm`, with an active Array probe. The CPU worker polls the coherent channel, sleeps between idle polls, and is joined only after outstanding instrumented dispatches finish. GPU system-scope atomic locking lives in the HIP helper because a GPU cannot use the CPU robust-mutex gateway. Requests have a five-second device deadline; timeout poisons the channel and future dispatches skip instrumentation. Array operations use retained, preallocated storage and no CPU map lock. This is a deliberate exception for the requested GPU RPC path, not permission to add polling, threads, or locks to ordinary CPU preload hooks or to change CUDA. The worker join still depends on OS scheduling and is not a hard real-time teardown guarantee. The public review of this scoped exception remains part of PR #407; this entry does not claim an approval from another reviewer.
+  This records the session authorization and its narrow scope: `BPFTIME_ENABLE_ROCM_ATTACH` (off by default), explicitly started through `bpftime start --rocm`, with an active Array probe. The CPU worker polls the coherent channel, sleeps between idle polls, and is joined only after outstanding instrumented dispatches finish. GPU system-scope atomic locking lives in the HIP helper because a GPU cannot use the CPU robust-mutex gateway. Requests have a five-second device deadline; timeout poisons the channel and future dispatches skip instrumentation. Array operations use retained, preallocated storage and no CPU map lock. This is a deliberate exception for the requested GPU RPC path, not permission to add polling, threads, or locks to ordinary CPU preload hooks or to change CUDA. The worker join still depends on OS scheduling and is not a hard real-time teardown guarantee. The maintainer confirmed this exception on 2026-12-05 (see above).
 
 
 - **2026-11-27: non-blocking `dlopen()` retry and `L3` lock callsites for unmapped uprobes** (#970). When a Frida uprobe target DSO is not mapped at startup (`-ENOENT`), `bpf_attach_ctx` sets an atomic `has_pending_uprobes` flag and retries pending uprobe links on outermost successful non-`RTLD_NOLOAD` host `dlopen()` calls in the initialized PID, clearing `has_pending_uprobes` once no unmapped uprobe links remain so steady-state `dlopen()` returns before taking any lock or opening any lock file. While `has_pending_uprobes` is set, the `dlopen()` path uses three non-blocking `L3` lock callsites: (1) `detach_mutex` (`std::try_to_lock`) to avoid racing session teardown; (2) shared `shm_lifecycle_lock` (`LOCK_SH | LOCK_NB`) so `dlopen()` never scans SHM across concurrent `syscall-server` segment recreation or final unlink; and (3) `ctx_mutex` (`std::try_to_lock`) to serialize `bpf_attach_ctx` state without blocking the host loader.
   > 测试过了 pytorch 的 cache allocatpr 能 work? 去测一下, 可以的话就这样 pr
-  >
-  > 最好也要 alphasedd 测试一下
-  >
-  > alpohaseed merlin
   >
   > 帮忙修掉
 

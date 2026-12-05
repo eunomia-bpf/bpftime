@@ -19,10 +19,13 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #elif __linux__
+#include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/stat.h>
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
@@ -108,16 +111,28 @@ __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
 // (bpf_probe_read is also not in the async-signal-safe helper set).
 namespace
 {
-constexpr size_t PROBE_READ_AHEAD_CAP = 128;
+constexpr size_t PROBE_READ_AHEAD_CAP = 512;
 
 struct probe_read_ahead_window {
 	const char *base = nullptr;
 	size_t len = 0;
 	unsigned long long generation = 0;
+	uintptr_t prev_addr = 0;
 	char storage[PROBE_READ_AHEAD_CAP];
 };
 
+// The window lives in static TLS (this runtime is built with
+// -ftls-model=initial-exec), so a probe read never allocates: a heap buffer
+// would be allocated inside a helper that can run while the host holds its
+// malloc lock. A late dlopen() of the agent must fit its TLS into glibc's
+// small static-TLS surplus, which is why the window is capped at 512 bytes
+// (maintainer decision, DECISIONS.md 2026-11-27).
 thread_local probe_read_ahead_window tls_probe_read_ahead;
+
+static inline probe_read_ahead_window *get_probe_read_ahead_window() noexcept
+{
+	return &tls_probe_read_ahead;
+}
 
 inline bool probe_read_ahead_active()
 {
@@ -126,9 +141,11 @@ inline bool probe_read_ahead_active()
 
 inline void probe_read_ahead_invalidate()
 {
-	tls_probe_read_ahead.base = nullptr;
-	tls_probe_read_ahead.len = 0;
-	tls_probe_read_ahead.generation = 0;
+	if (auto *window = get_probe_read_ahead_window()) {
+		window->base = nullptr;
+		window->len = 0;
+		window->generation = 0;
+	}
 }
 } // namespace
 #endif
@@ -176,6 +193,10 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
 static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
+	struct errno_guard {
+		int saved = errno;
+		~errno_guard() { errno = saved; }
+	} preserve_errno;
 	if (size == 0)
 		return true;
 #if __APPLE__
@@ -188,50 +209,54 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 #elif __linux__
 	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
 							  getpid();
-	if (probe_read_ahead_active()) {
-		auto &window = tls_probe_read_ahead;
+	const auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot)
+				    .load(std::memory_order_relaxed);
+	const size_t bytes = std::min<size_t>(
+		config ? (config & 8191u) - 1 : 512, PROBE_READ_AHEAD_CAP);
+	const size_t pre = config ? config >> 13 : 64;
+	if (auto *window = get_probe_read_ahead_window();
+	    probe_read_ahead_active() && bytes > 0 && window != nullptr) {
 		uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-		uintptr_t base = reinterpret_cast<uintptr_t>(window.base);
-		if (window.base != nullptr &&
-		    window.generation ==
-			    bpftime::attach::
-				    current_thread_attach_event_generation &&
-		    addr >= base && addr - base <= window.len &&
-		    size <= window.len - (addr - base)) {
-			// Full overlap with the bytes fetched by the previous
-			// syscall: no new syscall is needed.
-			memcpy(dst, window.storage + (addr - base), size);
+		uintptr_t base = reinterpret_cast<uintptr_t>(window->base);
+		const auto generation = bpftime::attach::current_thread_attach_event_generation;
+		const bool backward = pre && window->generation == generation &&
+				      addr < window->prev_addr;
+		if (window->generation != generation)
+			window->base = nullptr;
+		window->prev_addr = addr;
+		window->generation = generation;
+		if (window->base != nullptr &&
+		    addr >= base && addr - base <= window->len &&
+		    size <= window->len - (addr - base)) {
+			memcpy(dst, window->storage + (addr - base), size);
 			return true;
 		}
-		// Miss. Widen the fetch inside the source page so following
-		// adjacent reads hit the window. Requests larger than the
-		// window or crossing a page boundary use the exact read below.
-		size_t room = probe_page_remaining(src);
-		if (size <= PROBE_READ_AHEAD_CAP && size <= room) {
-			size_t fetch = std::min(room, PROBE_READ_AHEAD_CAP);
-			struct iovec wide_local = { window.storage, fetch };
-			struct iovec wide_remote = { const_cast<void *>(src),
+		// Only reads no larger than the configured window (capped at
+		// PROBE_READ_AHEAD_CAP = 512 bytes) are widened, and the widened
+		// fetch is clamped to the current 4 KiB page; larger reads take the
+		// exact path below.
+		const size_t offset = addr & 4095u;
+		if (size <= bytes && size <= 4096 - offset) {
+			const size_t behind = std::min({ backward ? bytes - pre : pre,
+						       offset, bytes - size });
+			const uintptr_t start = addr - behind;
+			const size_t fetch = std::min(bytes, 4096 - (offset - behind));
+			struct iovec wide_local = { window->storage, fetch };
+			struct iovec wide_remote = { reinterpret_cast<void *>(start),
 						    fetch };
 			ssize_t got = syscall(SYS_process_vm_readv, pid,
 					      &wide_local, 1, &wide_remote, 1,
 					      0);
-			if (got >= (ssize_t)size) {
-				// The requested prefix is intact even if an
-				// inaccessible neighbour truncated the tail.
-				window.base = static_cast<const char *>(src);
-				window.len = (size_t)got;
-				window.generation =
-					bpftime::attach::
-						current_thread_attach_event_generation;
-				memcpy(dst, window.storage, size);
+			if (got >= (ssize_t)(behind + size)) {
+				window->base = reinterpret_cast<const char *>(start);
+				window->len = (size_t)got;
+				memcpy(dst, window->storage + behind, size);
 				return true;
 			}
-			// The request itself cannot be fully read. Drop the
-			// partial window and let the exact call produce the
-			// canonical failure for the caller's destination.
-			probe_read_ahead_invalidate();
+			window->base = nullptr;
+			return false;
 		} else {
-			probe_read_ahead_invalidate();
+			window->base = nullptr;
 		}
 	}
 	struct iovec local = { dst, size };
@@ -435,6 +460,10 @@ static thread_local uint64_t bpftime_cached_host_identity = 0;
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
+// State 0 = unresolved, 1 = publishing, 2 = ready. Keep state separate
+// so every uint64_t id, including a failed lookup's zero, can be cached.
+static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
+static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
 #elif __APPLE__
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -446,6 +475,9 @@ static void bpftime_refresh_cached_identity_in_child()
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
 	bpftime_cached_tid = -1;
+	// A cgroup migration across fork must be observed, so the child
+	// re-reads instead of inheriting the parent's snapshot.
+	bpftime_cgroup_cache_state.store(0, std::memory_order_relaxed);
 #elif __APPLE__
 	bpftime_cached_tid = UINT64_MAX;
 #endif
@@ -453,6 +485,82 @@ static void bpftime_refresh_cached_identity_in_child()
 
 static const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, bpftime_refresh_cached_identity_in_child);
+
+#if __linux__
+// cgroup v2 only: reads the unified-hierarchy `0::` line of
+// /proc/self/cgroup. A host whose first matching line is not `0::` (mixed
+// v1, or a container runtime remapping) has no v2 id to report and fails
+// open with 0.
+static uint64_t read_current_cgroup_id()
+{
+	char groups[PATH_MAX + 4];
+	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	// Leave one byte for the terminator. A file that fills the rest is
+	// treated as truncated and fails open with 0.
+	size_t used = 0;
+	while (used < sizeof(groups) - 1) {
+		ssize_t count =
+			read(fd, groups + used, sizeof(groups) - 1 - used);
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (count == 0)
+			break;
+		used += count;
+	}
+	close(fd);
+	if (used == 0 || used == sizeof(groups) - 1)
+		return 0;
+	groups[used] = '\0';
+	for (char *line = groups, *next; line && *line; line = next) {
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = '\0';
+		if (strncmp(line, "0::/", 4) != 0)
+			continue;
+		constexpr char root[] = "/sys/fs/cgroup";
+		const size_t length = strlen(line + 3);
+		if (sizeof(root) + length > sizeof(groups))
+			return 0;
+		memmove(groups + sizeof(root) - 1, line + 3, length + 1);
+		memcpy(groups, root, sizeof(root) - 1);
+		struct stat st {};
+		if (stat(groups, &st) == 0 && S_ISDIR(st.st_mode))
+			return st.st_ino;
+		break;
+	}
+	return 0;
+}
+
+static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
+					    uint64_t, uint64_t)
+{
+	if (bpftime_identity_atfork_status != 0)
+		return 0;
+	if (bpftime_cgroup_cache_state.load(std::memory_order_acquire) != 2) {
+		const int saved_errno = errno;
+		uint64_t id = read_current_cgroup_id();
+		uint8_t expected = 0;
+		if (bpftime_cgroup_cache_state.compare_exchange_strong(
+			    expected, 1, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
+			bpftime_cgroup_cache_state.store(2, std::memory_order_release);
+		} else if (expected == 2) {
+			id = bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+		}
+		// If another caller is still publishing, use our own cold lookup
+		// rather than wait or read an ID that has not been published yet.
+		errno = saved_errno;
+		return id;
+	}
+	return bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+}
+#endif
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t)
@@ -732,8 +840,9 @@ current_comm_cache &get_current_comm_cache()
 void initialize_current_comm_cache()
 {
 	auto &cache = get_current_comm_cache();
-	char path[PATH_MAX];
-	auto len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+	// pthread_once owns this storage until the name is published.
+	char *path = cache.basename;
+	auto len = readlink("/proc/self/exe", path, sizeof(cache.basename) - 1);
 	if (len == -1)
 		return;
 	path[len] = '\0';
@@ -742,8 +851,7 @@ void initialize_current_comm_cache()
 		if (path[index] == '/')
 			filename = path + index + 1;
 	}
-	strncpy(cache.basename, filename, sizeof(cache.basename) - 1);
-	cache.basename[sizeof(cache.basename) - 1] = '\0';
+	memmove(cache.basename, filename, len - (filename - path) + 1);
 	cache.valid = true;
 }
 
@@ -760,6 +868,28 @@ const int current_comm_atfork_status =
 	pthread_atfork(nullptr, nullptr, reset_current_comm_cache_in_child);
 } // namespace
 #endif
+
+static __attribute__((noinline)) uint64_t
+read_current_comm_fallback(uint64_t buf, uint64_t size)
+{
+	// This helper can run from an allocation callback (for example an
+	// uprobe on malloc/mmap) while libc already holds an allocator lock.
+	// A lazily initialized std::string takes the heap on its first long
+	// value, which re-enters the allocator and can self-deadlock. The
+	// fallback path resolves the name into a stack buffer without heap.
+	char strbuf[PATH_MAX];
+	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
+	if (len == -1)
+		return 1;
+	strbuf[len] = 0;
+	const char *filename = strbuf;
+	for (decltype(len) index = 0; index < len; ++index) {
+		if (strbuf[index] == '/')
+			filename = strbuf + index + 1;
+	}
+	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
+	return 0;
+}
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t)
@@ -781,23 +911,7 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 	// handler registration failed: keep the historical per-call retry and
 	// its return code.
 #endif
-	// This helper can run from an allocation callback (for example an
-	// uprobe on malloc/mmap) while libc already holds an allocator lock.
-	// A lazily initialized std::string takes the heap on its first long
-	// value, which re-enters the allocator and can self-deadlock. The
-	// fallback path resolves the name into a stack buffer without heap.
-	char strbuf[PATH_MAX];
-	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
-	if (len == -1)
-		return 1;
-	strbuf[len] = 0;
-	const char *filename = strbuf;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (strbuf[index] == '/')
-			filename = strbuf + index + 1;
-	}
-	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
-	return 0;
+	return read_current_comm_fallback(buf, size);
 }
 // Userspace map backends report failure the libc way: -1 with the host errno
 // set. The kernel's bpf_map_*_elem helpers report a negative errno in the
@@ -1010,9 +1124,9 @@ uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			       uint64_t data, uint64_t size)
 {
-	int32_t current_cpu = my_sched_getcpu();
+	int32_t current_cpu = bpftime_get_perf_output_cpu();
 	if (unlikely(current_cpu == -1)) {
-		SPDLOG_ERROR(
+		SPDLOG_DEBUG(
 			"Unable to get current cpu when running perf event output");
 		return (uint64_t)-1;
 	}
@@ -1180,10 +1294,25 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 
 		char context[64];
-		bpftime_prepare_tail_call_context(context, ctx);
+		void *next_context = context;
+		size_t next_size = sizeof(context);
+		// Preserve complete register contexts and their writes across
+		// userspace tail calls. The exec metadata bounds interior aliases;
+		// short and program-built contexts keep the existing padded copy.
+		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
+			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
+			if (ctx >= begin && ctx - begin < entry->size) {
+				const size_t remaining = entry->size - (ctx - begin);
+				if (remaining > sizeof(context)) {
+					next_context = reinterpret_cast<void *>(ctx);
+					next_size = remaining;
+				}
+			}
+		}
+		if (next_context == context)
+			bpftime_prepare_tail_call_context(context, ctx);
 		uint64_t retval = 0;
-		int err = prog->bpftime_prog_exec(context, sizeof(context),
-						  &retval);
+		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {
 			SPDLOG_ERROR(
 				"Failed to execute userspace tail call target fd {}",
@@ -1241,11 +1370,47 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+using vdso_getcpu_fn = int (*)(unsigned *, unsigned *, void *);
+static std::atomic<vdso_getcpu_fn> bpftime_vdso_getcpu{ nullptr };
+
+static void bpftime_init_vdso_getcpu()
+{
+	// Resolve Linux x86-64 __vdso_getcpu once at helper registration time so
+	// the runtime uses the kernel vDSO without binding to getcpu@GLIBC_2.29.
+	if (void *vdso = dlopen("linux-vdso.so.1",
+				RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
+		void *sym = dlsym(vdso, "__vdso_getcpu");
+		bpftime_vdso_getcpu.store(
+			reinterpret_cast<vdso_getcpu_fn>(sym),
+			std::memory_order_release);
+		dlclose(vdso);
+	}
+}
+
+static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
+					 uint64_t, uint64_t)
+{
+	unsigned node = 0;
+	const int saved_errno = errno;
+	int rc = -1;
+	if (auto fn = bpftime_vdso_getcpu.load(std::memory_order_acquire)) {
+		rc = fn(nullptr, &node, nullptr);
+	} else {
+		rc = static_cast<int>(syscall(SYS_getcpu, nullptr, &node, nullptr));
+	}
+	if (rc != 0)
+		node = 0;
+	errno = saved_errno;
+	return node;
+}
+#endif
+
 uint64_t bpftime_get_smp_processor_id()
 {
 	int cpu = my_sched_getcpu();
 	if (cpu == -1) {
-		SPDLOG_ERROR("sched_getcpu error");
+		SPDLOG_DEBUG("sched_getcpu error");
 		return 0; // unlikely
 	}
 	return (uint64_t)cpu;
@@ -1356,29 +1521,27 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
 		return -ENOTSUP;
 	}
-	auto raw_ptr = (*attach_impl)
-			       ->call_attach_specific_function("generate_stack",
-							       nullptr);
+	attach::stack_walk_data walk;
+	(void)(*attach_impl)
+		->call_attach_specific_function("generate_stack", &walk);
 	// No frames is normal when the probe has no unwinding context, such as a
 	// syscall-trace or tracepoint program whose pt_regs was synthesized:
-	// treat it as an empty stack rather than an error.
-	std::unique_ptr<std::vector<uint64_t>> result(
-		raw_ptr != nullptr ? (std::vector<uint64_t> *)raw_ptr :
-				     new std::vector<uint64_t>());
+	// treat it as an empty stack without allocating on the host heap (which
+	// can deadlock if the syscall fired while libc malloc held its arena lock).
+	const uint64_t *frames = walk.frames;
+	size_t frame_count = walk.count;
 
-	auto frames_to_skip = flags & BPF_F_SKIP_FIELD_MASK;
+	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
 	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip >= result->size()) {
-		result->resize(0);
+	if (frames_to_skip >= frame_count) {
+		frame_count = 0;
 	} else {
-		std::vector<uint64_t> new_data;
-		new_data.resize(result->size() - frames_to_skip);
-		std::copy(result->begin() + frames_to_skip, result->end(),
-			  new_data.begin());
-		*result = new_data;
+		frames += frames_to_skip;
+		frame_count -= frames_to_skip;
 	}
-	SPDLOG_DEBUG("After skipping, collected {} frames", result->size());
+	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
 	int real_map_fd = (int)map_raw;
+	shm_write_window_guard shm_window;
 	auto &map_handler = std::get<bpf_map_handler>(
 		shm_holder.global_shared_memory.get_handler(real_map_fd));
 
@@ -1387,7 +1550,8 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 		return -EBUSY;
 	auto impl = *shm_holder.global_shared_memory.try_get_stack_trace_impl(
 		real_map_fd);
-	int ret = impl->fill_stack_trace(*result, flags & BPF_F_REUSE_STACKID,
+	int ret = impl->fill_stack_trace(frames, frame_count,
+					 flags & BPF_F_REUSE_STACKID,
 					 flags & BPF_F_FAST_STACK_CMP);
 
 	SPDLOG_DEBUG("Got stackid {}", ret);
@@ -1427,10 +1591,11 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
 		return -ENOTSUP;
 	}
+	attach::stack_walk_data walk;
 	auto raw_ptr = (*attach_impl)
 			       ->call_attach_specific_function("generate_stack",
-							       nullptr);
-	if (raw_ptr == nullptr) {
+							       &walk);
+	if (raw_ptr == nullptr || walk.count == 0) {
 		// No frames: the probe ran where no userspace stack can be
 		// unwound, such as a syscall-trace or tracepoint program
 		// whose pt_regs was synthesized. The kernel reports that as
@@ -1441,12 +1606,12 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 			memset(buffer, 0, size);
 		return 0;
 	}
-	std::unique_ptr<std::vector<uint64_t>> result(
-		(std::vector<uint64_t> *)raw_ptr);
+	const uint64_t *frames = walk.frames;
+	size_t frame_count = walk.count;
 
-	auto frames_to_skip = flags & BPF_F_SKIP_FIELD_MASK;
+	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
 	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip > result->size()) {
+	if (frames_to_skip > frame_count) {
 		if (size > 0)
 			memset(buffer, 0, size);
 		return -EFAULT;
@@ -1455,12 +1620,12 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 	// Both operands must be the same type: on arm64 Darwin uint64_t is
 	// unsigned long long while size_t is unsigned long, which libc++ rejects.
 	auto frames_to_copy =
-		std::min(static_cast<size_t>(result->size() - frames_to_skip),
+		std::min(static_cast<size_t>(frame_count - frames_to_skip),
 			 static_cast<size_t>(size / sizeof(uint64_t)));
 	auto size_to_copy = frames_to_copy * sizeof(uint64_t);
 	SPDLOG_DEBUG("Copied {} bytes of stack", size_to_copy);
 	if (size_to_copy > 0)
-		memcpy(buffer, result->data() + frames_to_skip, size_to_copy);
+		memcpy(buffer, frames + frames_to_skip, size_to_copy);
 	if (size > size_to_copy)
 		memset(static_cast<char *>(buffer) + size_to_copy, 0,
 		       size - size_to_copy);
@@ -1755,6 +1920,13 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
+#if defined(__linux__) && defined(__x86_64__)
+	static const bool vdso_getcpu_ready = [] {
+		bpftime_init_vdso_getcpu();
+		return true;
+	}();
+	(void)vdso_getcpu_ready;
+#endif
 	static const bpftime_helper_group kernel_helper_group = {
 		{ { BPF_FUNC_probe_read,
 		    bpftime_helper_info{
@@ -1762,6 +1934,12 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_probe_read",
 			    .fn = (void *)bpftime_probe_read,
 		    } },
+#if defined(__linux__) && defined(__x86_64__)
+		  { BPF_FUNC_get_numa_node_id,
+		    bpftime_helper_info{ BPF_FUNC_get_numa_node_id,
+				       "bpf_get_numa_node_id",
+				       (void *)bpftime_get_numa_node_id } },
+#endif
 		  { BPF_FUNC_get_smp_processor_id,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_smp_processor_id,
@@ -1834,6 +2012,13 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 			    .name = "bpf_get_current_pid_tgid",
 			    .fn = (void *)bpftime_get_current_pid_tgid,
 		    } },
+#if __linux__
+		  { BPF_FUNC_get_current_cgroup_id,
+		    bpftime_helper_info{
+			    .index = BPF_FUNC_get_current_cgroup_id,
+			    .name = "bpf_get_current_cgroup_id",
+			    .fn = (void *)bpftime_get_current_cgroup_id } },
+#endif
 		  { BPF_FUNC_get_current_uid_gid,
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_current_uid_gid,

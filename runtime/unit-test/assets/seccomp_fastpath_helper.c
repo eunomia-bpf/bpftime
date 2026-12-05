@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -191,14 +192,86 @@ report_seccomp_mode(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	/* Output goes into a pipe, which makes stdout fully buffered; a
 	 * death by signal would lose every printed check. Line-buffering
 	 * keeps each check visible up to the point of death. */
 	install_crash_handler();
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc == 2 && strcmp(argv[1], "--tracefs-write") == 0) {
+		const char *paths[] = { "/sys/kernel/tracing/kprobe_events",
+			"/sys/kernel/tracing/uprobe_events" };
+		const int flags[] = { O_WRONLY | O_CLOEXEC, O_RDWR | O_CLOEXEC };
+		int ok = 1;
+		for (unsigned i = 0; i < 2; ++i) {
+			int read_fd = (int)syscall(__NR_openat, (long)AT_FDCWD,
+				(long)paths[i], (long)(O_RDONLY | O_CLOEXEC), 0L);
+			if (read_fd < 0) { ok = 0; continue; }
+			close(read_fd);
+			for (unsigned j = 0; j < 2; ++j) {
+				int native = (int)raw_syscall(__NR_openat,
+					AT_FDCWD, (long)paths[i], flags[j], 0, 0, 0);
+				int native_error = errno;
+				int redirected = (int)syscall(__NR_openat,
+					(long)AT_FDCWD, (long)paths[i], (long)flags[j], 0L);
+				int redirected_error = errno;
+				ok &= (native >= 0) == (redirected >= 0);
+				if (native < 0) ok &= native_error == redirected_error;
+				else raw_syscall(__NR_close, native, 0, 0, 0, 0, 0);
+				if (redirected >= 0) close(redirected);
+			}
+		}
+		report("tracefs_syscall_native_write", ok, errno);
+		printf("SUMMARY failures=%d\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
 	report_seccomp_mode();
+
+	/* The same raw prlimit64 used by Go's MEMLOCK setup must succeed
+	 * without granting the process additional real locked memory. */
+	{
+		struct rlimit bound = { 65536, 65536 }, old = { 0, 0 };
+		struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
+		struct rlimit invalid = { 2, 1 };
+		long r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				     (long)&bound, 0, 0, 0);
+		report("memlock_bound", r == 0, errno);
+		errno = E2BIG;
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&unlimited, (long)&old, 0, 0);
+		report("memlock_raise", r == 0 && errno == E2BIG &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
+		r = raw_syscall(__NR_prlimit64, getpid(), RLIMIT_MEMLOCK,
+				(long)&unlimited, 0, 0, 0);
+		report("memlock_self_pid", r == 0, errno);
+		old = unlimited;
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&old, (long)&old, 0, 0);
+		report("memlock_alias", r == 0 &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
+		r = raw_syscall(__NR_setrlimit, RLIMIT_MEMLOCK,
+				(long)&unlimited, 0, 0, 0, 0);
+		report("memlock_setrlimit", r == 0, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				0, (long)&old, 0, 0);
+		report("memlock_physical_limit", r == 0 &&
+		       old.rlim_cur == bound.rlim_cur &&
+		       old.rlim_max == bound.rlim_max, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&invalid, 0, 0, 0);
+		report("memlock_invalid_range", r == -1 && errno == EINVAL, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK, 1, 0, 0, 0);
+		report("memlock_bad_new", r == -1 && errno == EFAULT, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				(long)&unlimited, 1, 0, 0);
+		report("memlock_bad_old", r == -1 && errno == EFAULT, errno);
+		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_NOFILE,
+				(long)&unlimited, 0, 0, 0);
+		report("nofile_raise_denied", r == -1 && errno == EPERM, errno);
+	}
 
 	/* Anonymous mmap/munmap: allowed directly in-kernel. */
 	{
@@ -327,9 +400,17 @@ main(void)
 		 * the child must run in-kernel for the child only and must NOT
 		 * destroy the parent's emulated map_fd. */
 		{
+			int gate[2];
+			if (pipe(gate) != 0)
+				_exit(3);
 			pid_t child = fork();
 			int fork_ok = 0;
 			if (child == 0) {
+				char byte;
+				raw_syscall(__NR_close, gate[1], 0, 0, 0, 0, 0);
+				if (raw_syscall(__NR_read, gate[0], (long)&byte,
+						1, 0, 0, 0) != 1)
+					_exit(4);
 				long rc = raw_syscall(__NR_close, map_fd, 0, 0,
 						      0, 0, 0);
 				if (rc == 0) {
@@ -347,6 +428,11 @@ main(void)
 				_exit(rc == -1 && errno == ENOSYS ? 0 : 1);
 			}
 			if (child > 0) {
+				struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
+				long r = raw_syscall(__NR_prlimit64, child, RLIMIT_MEMLOCK,
+						     (long)&unlimited, 0, 0, 0);
+				report("memlock_foreign_pid", r == -1 && errno == EPERM, errno);
+				raw_syscall(__NR_write, gate[1], (long)"x", 1, 0, 0, 0);
 				int wstatus = 0;
 				while (waitpid(child, &wstatus, 0) < 0 &&
 				       errno == EINTR) {
@@ -358,6 +444,8 @@ main(void)
 							 &after_fork) == 0 &&
 					  after_fork == value;
 			}
+			raw_syscall(__NR_close, gate[0], 0, 0, 0, 0, 0);
+			raw_syscall(__NR_close, gate[1], 0, 0, 0, 0, 0);
 			report("fork_child_close_passthrough", fork_ok, errno);
 		}
 

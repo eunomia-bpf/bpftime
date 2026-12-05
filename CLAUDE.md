@@ -42,9 +42,6 @@ make unit-test-runtime
 # Run daemon tests only
 make unit-test-daemon
 
-# Build eBPF test programs (from runtime/test/bpf)
-make -C runtime/test/bpf
-
 # Run specific test binary
 ./build/runtime/unit-test/bpftime_runtime_tests
 ./build/daemon/test/bpftime_daemon_tests
@@ -397,16 +394,24 @@ may cross the syscall-server / attach boundary.
   - **No parallel rewrites of already-idempotent paths** (check whether the
     existing initializer/lookup already skips instantiated entries before
     writing a new `reconcile_*` or `refresh_*` state machine).
-- Do not over-test. Add concise, high-signal regression tests that exercise the
-  real failure mode; avoid large mock or scaffolding setups, and do not re-test
-  wiring, incidental defaults, or behavior that already has coverage.
+- Do not over-test, and **forbid unnecessary mock tests**. Add concise,
+  high-signal regression tests that exercise the real `bpftime` binaries,
+  shared-memory maps/handlers, attach paths, and target programs directly. Never
+  write fake CLI/script stubs, slice production scripts with `sed`/`awk`, assert
+  on source text via regexes in place of execution, or build mock harnesses
+  where the real component can run; reserve fault injection strictly for crash
+  or kernel conditions (such as `fork` + `SIGKILL`/`SIGSEGV` mid-lock) that
+  cannot be reproduced deterministically otherwise. Do not re-test wiring,
+  incidental defaults, or behavior that already has coverage.
 - **New mechanisms need a maintainer's agreement first.** Before writing a
   new lock or other synchronization primitive, a new shared-memory layout or
   attach path, a new thread, constructor, environment variable or protocol, or
   a change of more than about 100 production lines, describe the problem and
-  the approach and get a maintainer's agreement: in an issue, or in a
-  maintainer's comment on the pull request. The pull request links that issue
-  or comment.
+  the approach and get a maintainer's agreement. Submit changes directly as
+  pull requests; an issue is not a prerequisite. Describe the design and any
+  open questions in the pull request, and link or record the agreement there.
+  A maintainer's pull-request comment is sufficient; approvals already
+  recorded in an issue or pull-request comment remain valid.
 - **Alternative designs in reviews are options.** A review that suggests a
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
@@ -418,8 +423,8 @@ Before opening or updating a pull request, self-review against this checklist:
    `and` across unrelated files or subsystems)?
 2. Is there any over-engineering (speculative abstractions, unused config knobs,
    unrelated refactors)?
-3. Is there any over-testing (boilerplate, mocks, or duplicated coverage)?
+3. Is there any over-testing or any unnecessary mock test (fake stubs, script slicing, source-regex checks, or mock scaffolding in place of real execution)?
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
 6. Does it reverse an entry in `DECISIONS.md`, or add a new
-   mechanism without a linked issue or comment where a maintainer agreed?
+   mechanism without recorded maintainer agreement?

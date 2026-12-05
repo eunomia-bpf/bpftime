@@ -27,6 +27,7 @@
 #include <map>
 #include <string>
 #include <sys/wait.h>
+#include <grp.h>
 #include <unistd.h>
 
 namespace
@@ -43,7 +44,7 @@ struct helper_outcome {
 };
 
 helper_outcome
-run_helper()
+run_helper(const char *mode = nullptr)
 {
 	const std::string shm_name =
 		"SeccompFastpathTestShm-" + std::to_string(getpid());
@@ -59,15 +60,22 @@ run_helper()
 		    dup2(output_pipe[1], STDERR_FILENO) == -1)
 			_exit(125);
 		close(output_pipe[1]);
-		if (setenv("BPFTIME_GO_SECCOMP", "1", 1) != 0 ||
+		if ((mode == nullptr ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
+		     unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
 			    0 ||
 		    setenv("BPFTIME_SHM_MEMORY_MB", "2", 1) != 0 ||
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
 			_exit(126);
+		// Drop before exec so the seccomp workers also lack CAP_SYS_RESOURCE.
+		if (geteuid() == 0 &&
+		    (setgroups(0, nullptr) != 0 || setgid(1001) != 0 ||
+		     setuid(1001) != 0))
+			_exit(124);
+		unsetenv("BPFTIME_RUN_WITH_KERNEL");
 		execl(BPFTIME_SECCOMP_FASTPATH_TEST_HELPER,
-		      BPFTIME_SECCOMP_FASTPATH_TEST_HELPER, nullptr);
+		      BPFTIME_SECCOMP_FASTPATH_TEST_HELPER, mode, nullptr);
 		_exit(127);
 	}
 
@@ -202,6 +210,16 @@ TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 	REQUIRE(outcome.checks.count("seccomp_mode") == 1);
 	CHECK(outcome.checks.at("seccomp_mode") == 0);
 
+	for (const auto *name : { "memlock_bound", "memlock_raise",
+				 "memlock_self_pid", "memlock_setrlimit",
+				 "memlock_foreign_pid", "memlock_alias",
+				 "memlock_physical_limit", "memlock_invalid_range",
+				 "memlock_bad_new", "memlock_bad_old",
+				 "nofile_raise_denied" }) {
+		INFO(name);
+		CHECK(outcome.checks.at(name) == 0);
+	}
+
 	// Fast-path: handled by the kernel without a user notification.
 	CHECK(outcome.checks.at("anon_mmap_munmap") == 0);
 	CHECK(outcome.checks.at("mremap") == 0);
@@ -216,5 +234,15 @@ TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 	CHECK(outcome.checks.at("fork_child_close_passthrough") == 0);
 	CHECK(outcome.checks.at("mmap_ringbuf_map") == 0);
 	CHECK(outcome.checks.at("ioctl_perf_event_enable") == 0);
+}
+
+TEST_CASE("Tracefs syscall write opens preserve native errors",
+	  "[tracefs-write-syscall]")
+{
+	const auto outcome = run_helper("--tracefs-write");
+	INFO(outcome.raw_output_tail);
+	REQUIRE(outcome.exit_status == 0);
+	CHECK(outcome.summary_failures == 0);
+	CHECK(outcome.checks.at("tracefs_syscall_native_write") == 0);
 }
 #endif

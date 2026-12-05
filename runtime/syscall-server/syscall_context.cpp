@@ -27,6 +27,7 @@
 #include <asm/unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
 #endif
@@ -88,7 +89,13 @@ std::string resolve_uprobe_map_file(const char *name)
 {
 	pid_t pid = 0;
 	unsigned long long start = 0, end = 0;
-	if (!rootless::parse_map_files_path(name, pid, start, end))
+	const bool map_file =
+		rootless::parse_map_files_path(name, pid, start, end);
+	if (!map_file
+#if defined(__x86_64__) || defined(__aarch64__)
+	    && strncmp(name, "/proc/self/fd/", 14) != 0
+#endif
+	)
 		return std::string(name);
 #if defined(__linux__)
 	// Raw readlinkat bypasses the interposed syscall/open symbols and keeps
@@ -101,9 +108,9 @@ std::string resolve_uprobe_map_file(const char *name)
 		buffer[rc] = '\0';
 		if (buffer[0] == '/')
 			return std::string(buffer, (size_t)rc);
-	} else if (rc == -EPERM || rc == -EACCES) {
+	} else if (map_file && (rc == -EPERM || rc == -EACCES)) {
 		if (auto resolution = rootless::resolve_map_files_path(name))
-			return resolution->accessible_path;
+			return resolution->logical_path;
 	}
 	SPDLOG_WARN("Unable to resolve uprobe map file {}", name);
 	return std::string(name);
@@ -461,6 +468,11 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
 		return bpftime_map_update_elem(fd, key, value, flags);
 	}
+	// The kernel checks fd-array flags before resolving the inner map fd.
+	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS && flags) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	const int inner_fd = *static_cast<const int *>(value);
 	if (!bpftime_is_map_fd(inner_fd)) {
@@ -655,7 +667,8 @@ int syscall_context::handle_openat(int fd, const char *file, int oflag,
 	// Synthetic files are cached real files on disk: open the materialized
 	// host path directly, so every later read/pread/mmap/stat uses the
 	// ordinary kernel file path with no per-open temp fd allocation.
-	if (auto real_path = resolve_redirected_path(*path); real_path) {
+	if (auto real_path = resolve_redirected_path(
+		    *path, (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0); real_path) {
 		SPDLOG_DEBUG("Redirecting openat {} -> {}", file,
 			     *real_path);
 		return orig_openat_fn(AT_FDCWD, real_path->c_str(), oflag,
@@ -671,7 +684,9 @@ int syscall_context::handle_open(const char *file, int oflag,
 		return open_with_map_files_fallback(file, oflag, mode);
 	SPDLOG_DEBUG("Calling mocked open");
 	try_startup();
-	if (auto real_path = resolve_redirected_path(std::filesystem::path(file));
+	if (auto real_path = resolve_redirected_path(
+		    std::filesystem::path(file),
+		    (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting open {} -> {}", file, *real_path);
 		return orig_open_fn(real_path->c_str(), oflag, mode);
@@ -797,6 +812,30 @@ int syscall_context::create_kernel_bpf_prog_in_userspace(int cmd,
 	return id;
 }
 
+#if __linux__
+long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
+				     const void *new_limit,
+				     void *old_limit) noexcept
+{
+	const int saved_errno = errno;
+	long result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				     (long)new_limit, (long)old_limit, 0L, 0L);
+	if (result != -1 || errno != EPERM || resource != RLIMIT_MEMLOCK ||
+	    new_limit == nullptr || !mock_active_for_current_thread() ||
+	    run_with_kernel || (pid != 0 && pid != getpid()))
+		return result;
+
+	// Userspace BPF maps consume SHM, not kernel locked memory. A denied
+	// setup raise can succeed logically without changing the host limit.
+	// Let the kernel validate/copy old_limit, including EFAULT and aliasing.
+	result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				0L, (long)old_limit, 0L, 0L);
+	if (result == 0)
+		errno = saved_errno;
+	return result;
+}
+#endif
+
 long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 {
 	if (!mock_active_for_current_thread()) {
@@ -865,6 +904,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			}
 			return create_kernel_bpf_map(fd, bpftime_map_type);
 		}
+		if (attr->map_type == BPF_MAP_TYPE_UNSPEC) {
+			errno = EINVAL;
+			return -1;
+		}
 		SPDLOG_DEBUG(
 			"Creating map type={}, name={}, key_size={}, value_size={}",
 			attr->map_type, attr->map_name, attr->key_size,
@@ -892,7 +935,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					attr->map_flags,
 					attr->map_ifindex,
 					attr->btf_vmlinux_value_type_id,
-					attr->btf_id,
+					attr->btf_fd,
 					attr->btf_key_type_id,
 					attr->btf_value_type_id,
 					attr->map_extra,
@@ -995,6 +1038,75 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value);
+	}
+	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
+		if (run_with_kernel) {
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr,
+					       (long)size);
+		}
+		// The kernel's contract: batch.count reports how many elements
+		// were processed, an update batch stops at the first failing
+		// element, and a drain that runs out of elements before count
+		// fails with ENOENT. A drain starts from the first key still
+		// present, since every key it took is deleted: the position
+		// lives in the map itself and in_batch/out_batch stay unused.
+		auto &batch = attr->batch;
+		bpftime::bpf_map_attr map_attr{};
+		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
+					 nullptr) < 0)
+			return -1;
+		const size_t key_size = map_attr.key_size;
+		const size_t value_size =
+			bpftime_map_value_size_from_syscall(batch.map_fd);
+		auto *keys = (char *)(uintptr_t)batch.keys;
+		auto *values = (char *)(uintptr_t)batch.values;
+		const uint32_t want = batch.count;
+		uint32_t done = 0;
+		if (cmd == BPF_MAP_UPDATE_BATCH) {
+			for (; done < want; done++) {
+				if (handle_map_update(batch.map_fd,
+						      keys + done * key_size,
+						      values + done * value_size,
+						      batch.elem_flags) < 0)
+					break;
+			}
+			batch.count = done;
+			return done == want ? 0 : -1;
+		}
+		// The kernel's hash drain rejects batch.flags; its generic
+		// update batch above leaves it unchecked.
+		if (batch.flags != 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		// Walk up to count keys into the caller's buffer, then take
+		// each value out; a key removed in between is skipped.
+		uint32_t walked = 0;
+		const char *prev = nullptr;
+		for (; walked < want; walked++) {
+			char *key = keys + walked * key_size;
+			if (bpftime_map_get_next_key(batch.map_fd, prev, key) != 0)
+				break;
+			prev = key;
+		}
+		for (uint32_t i = 0; i < walked; i++) {
+			char *key = keys + i * key_size;
+			if (bpftime_map_lookup_and_delete_elem(
+				    batch.map_fd, key,
+				    values + done * value_size) != 0)
+				continue;
+			if (i != done)
+				memcpy(keys + done * key_size, key, key_size);
+			done++;
+		}
+		batch.count = done;
+		if (walked < want) {
+			errno = ENOENT;
+			return -1;
+		}
+		return 0;
 	}
 	case BPF_MAP_GET_NEXT_KEY: {
 		SPDLOG_DEBUG("Getting next key for map {}, key={:x}",
@@ -1649,7 +1761,9 @@ FILE *syscall_context::handle_fopen(const char *pathname, const char *flags)
 	SPDLOG_DEBUG("Calling mocked fopen");
 	try_startup();
 	if (auto real_path =
-		    resolve_redirected_path(std::filesystem::path(pathname));
+		    resolve_redirected_path(
+		    std::filesystem::path(pathname),
+		    flags != nullptr && strpbrk(flags, "wa+") != nullptr);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting fopen {} -> {}", pathname,
 			     *real_path);

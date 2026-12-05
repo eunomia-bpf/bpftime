@@ -5,6 +5,17 @@ add_executable(
 
 set_target_properties(bpftime-cli-cpp PROPERTIES OUTPUT_NAME "bpftime")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
+   TARGET bpftime-syscall-server)
+  add_executable(bpftime_cli_tool_tests test_forward_sigterm.cpp)
+  target_link_libraries(bpftime_cli_tool_tests PRIVATE Catch2::Catch2WithMain)
+  target_compile_definitions(bpftime_cli_tool_tests PRIVATE
+    BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
+    BPFTIME_SYSCALL_SERVER_LIBRARY="$<TARGET_FILE:bpftime-syscall-server>")
+  add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
+  add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
+endif()
+
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
 target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a argparse spdlog::spdlog bpftime_vm_compat runtime)
 # Link the VM compat static libs exactly once via runtime to avoid duplicate symbols
@@ -15,7 +26,7 @@ if(${BPFTIME_UBPF_JIT})
 endif()
 if(${BPFTIME_LLVM_JIT})
   add_dependencies(bpftime-cli-cpp bpftime_llvm_vm llvmbpf_vm)
-  target_link_options(bpftime-cli-cpp PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_llvm_vm>" "-Wl,--no-whole-archive")
+  target_sources(bpftime-cli-cpp PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
   target_link_libraries(bpftime-cli-cpp PUBLIC bpftime_llvm_vm)
 endif()
 set_property(TARGET bpftime-cli-cpp PROPERTY CXX_STANDARD 20)

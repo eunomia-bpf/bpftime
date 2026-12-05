@@ -239,6 +239,14 @@ struct real_libc_fs {
 	}
 };
 
+bool is_tracefs_probe_event_list(std::string_view path)
+{
+	return path == "/sys/kernel/tracing/kprobe_events" ||
+	       path == "/sys/kernel/tracing/uprobe_events" ||
+	       path == "/sys/kernel/debug/tracing/kprobe_events" ||
+	       path == "/sys/kernel/debug/tracing/uprobe_events";
+}
+
 // Per-process private directory backing the cached synthetic files. The
 // owner pid makes fork handling explicit: a child process gets its own
 // directory on first use and only the owner removes its directory at exit,
@@ -528,9 +536,6 @@ void start_up(syscall_context &ctx)
 				[&](bool flg) {
 					ctx.enable_mock_after_initialized.store(
 						flg, std::memory_order_relaxed);
-					SPDLOG_INFO(
-						"syscall server: Set enable_mock_after_initialized to {}",
-						flg);
 				});
 #ifdef ENABLE_BPFTIME_VERIFIER
 			std::vector<int32_t> helper_ids;
@@ -658,6 +663,19 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		"/sys/kernel/debug/tracing/events/";
 	constexpr std::string_view tracepoint_root =
 		"/sys/kernel/tracing/events/";
+	if (is_tracefs_probe_event_list(path_text)) {
+		const auto &fs = real_libc_fs::instance();
+		if (fs.openat == nullptr || fs.close == nullptr)
+			return {};
+		int fd = fs.openat(AT_FDCWD, path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			fs.close(fd);
+			return {}; // Preserve a readable native event list.
+		}
+		if (errno == ENOENT || errno == EACCES || errno == EPERM)
+			return std::string{}; // No tracefs events in userspace PMUs.
+		return {};
+	}
 	const bool is_tracepoint_id =
 		(path_text.starts_with(debug_tracepoint_root) ||
 		 path_text.starts_with(tracepoint_root)) &&
@@ -722,9 +740,11 @@ get_synthetic_file_content(const std::filesystem::path &path)
 }
 
 std::optional<std::string>
-resolve_redirected_path(const std::filesystem::path &full_path)
+resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 {
 	const std::string virtual_path = full_path.string();
+	if (writable && is_tracefs_probe_event_list(virtual_path))
+		return {}; // Tracefs registration writes must remain native.
 	// Explicit user-supplied overrides redirect straight to the given real
 	// file: no generated content, no temp copy, and empty values are treated
 	// as unset.

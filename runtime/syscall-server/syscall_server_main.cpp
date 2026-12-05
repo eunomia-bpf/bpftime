@@ -485,7 +485,9 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		const auto *file = reinterpret_cast<const char *>(arg2);
 		if (file != nullptr) {
 			if (auto real_path = bpftime::resolve_redirected_path(
-				    std::filesystem::path(file));
+				    std::filesystem::path(file),
+				    sysno == __NR_openat &&
+				    (arg3 & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 			    real_path) {
 				return fallback_syscall(sysno, AT_FDCWD,
 							(long)real_path->c_str(),
@@ -511,6 +513,14 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 				return context->handle_sysbpf(cmd, attr, size);
 			},
 			call_original);
+	} else if (sysno == __NR_prlimit64) {
+		return context->handle_prlimit64((pid_t)arg1, (unsigned int)arg2,
+					       (const void *)arg3, (void *)arg4);
+#ifdef __NR_setrlimit
+	} else if (sysno == __NR_setrlimit) {
+		return context->handle_prlimit64(0, (unsigned int)arg1,
+					       (const void *)arg2, nullptr);
+#endif
 	} else if (sysno == __NR_perf_event_open) {
 		safe_spdlog_debug("SYS_PERF_EVENT_OPEN {} {} {} {} {} {}", arg1,
 				  arg2, arg3, arg4, arg5, arg6);
