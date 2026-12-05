@@ -211,12 +211,19 @@ cmake --build build --target bpftime_rocm_channel_tests
 ./build/attach/rocm_attach_impl/test/rocm_channel_tests
 ```
 
-Recoverable compilation/attachment errors preserve the original dispatch.
-Upstream LLVM/Luthier still contain fatal compiler paths, so these checks do
-not establish support for arbitrary kernels or untrusted BPF programs.
-In the tested gfx1201 Debug build, a separate entry payload containing only
-an Array lookup followed by an atomic increment triggers a Luthier machine
-verifier error (`V_WRITELANE_B32` uses an undefined physical register) and
-aborts the victim. The supplied example and roundtrip payloads pass, but
-their success does not establish fail-open behavior for other payload shapes.
+To exercise Hash deletion, load `hash-delete 20` and run `victim 1 20 1 100`.
+Each GPU entry probe inserts or updates a key, deletes it, checks that a
+second delete returns `-ENOENT` and lookup returns null, then reinserts with
+`BPF_NOEXIST` and publishes the reply with `BPF_EXIST`. Use one wave per
+launch in this mode so competing waves cannot delete each other's replies.
 
+For the gfx1201 register-liveness regression, load `atomic` and run
+`victim 1 5 1` via `bpftime start --rocm`. Expect `Array: entry=5` in the
+loader and `VICTIM OK waves=5` with exit status zero in the victim. The
+entry probe only looks up an Array value and increments it atomically.
+
+The runtime pipeline verifies payload machine code before patching the target.
+A verification failure returns a compilation error, caches the failed dispatch
+binding, and preserves the original kernel. This covers the previously fatal
+undefined-register diagnostic. Other internal LLVM/Luthier fatal paths are
+outside this recovery mechanism.
