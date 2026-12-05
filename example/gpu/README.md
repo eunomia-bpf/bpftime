@@ -6,6 +6,41 @@ bpftime provides GPU support through its CUDA/ROCm attachment implementation, en
 
 > **Note:** GPU support is still experimental. For questions or suggestions, [open an issue](https://github.com/eunomia-bpf/bpftime/issues) or [contact us](mailto:team@eunomia.dev).
 
+## ROCm attach examples
+
+Build the ROCm agent first using the [ROCm build instructions](../rocm-ebpf/README.md),
+then build the standalone Makefile examples.
+
+```sh
+make -C example/gpu rocm CLANG=clang-20 ROCM_PATH=/opt/rocm/core-10.1 GPU_ARCH=gfx1201
+```
+
+| CUDA example / capability | ROCm example | Current behavior |
+| --- | --- | --- |
+| `cuda-counter`, kernel entry/return | [rocm-counter](rocm-counter) | Device printf and entry/return counters |
+| `kernelretsnoop`, return tracing | [rocm-kernelretsnoop](rocm-kernelretsnoop) | Return counter and printf before S_ENDPGM |
+| `host_map_test`, CPU/GPU communication | [rocm-host-map](rocm-host-map) | Array mailbox with CPU requests and GPU replies |
+| Shared map lookup/update | [rocm-hash-map](rocm-hash-map) | Hash mailbox, insertion, deletion and reinsertion |
+| Shared value atomic updates | [rocm-atomic](rocm-atomic) | Atomic increments through a mapped lookup pointer |
+
+Each directory builds `rocm_ebpf` (CPU loader), a BPF object and `victim`
+(HIP kernel). The directories share the maintained source in
+`example/rocm-ebpf` and select their own default probe. Their READMEs give
+two-terminal commands and expected results. Use `bpftime start --rocm` to
+launch the victim.
+
+ROCm probes currently execute in one active lane per wave. GPU thread/block
+coordinates, GPU timestamps, memory-access events, CUDA graph interception
+and GPU-native map types are outside this example suite's supported scope.
+The ROCm return example reports waves reaching kernel termination.
+
+Local validation on 2026-12-05 used an RX 9070 XT (`gfx1201`), package ROCm
+10.1 and LLVM 24. All eleven runs passed: default and four-stream runs for
+each of the five examples, plus twenty serial Hash delete/reinsert rounds.
+The three counter examples each reported exact counts for 640 concurrent
+waves. Array and Hash mailboxes each completed twenty concurrent rounds.
+Every victim exited with status zero and verified its numerical output.
+
 ## The Problem: GPU Observability Challenges
 
 GPUs have become the dominant accelerators for machine learning, scientific computing, and high-performance computing workloads, but their SIMT (Single Instruction, Multiple Thread) execution model introduces significant observability and extensibility challenges. Modern GPUs organize thousands of threads into warps (typically 32 threads) that execute in lockstep on streaming multiprocessors (SMs), with kernels launched asynchronously from the host. These threads navigate complex multi-level memory hierarchies ranging from fast but limited per-thread registers, to shared memory/LDS within thread blocks, through L1/L2 caches, to slower but abundant device memory, while contending with limited preemption capabilities that make kernel execution difficult to interrupt, inspect, or extend. This architectural complexity creates rich performance characteristics including warp divergence, memory coalescing patterns, bank conflicts, and occupancy variations that directly impact throughput, yet these behaviors remain largely opaque to traditional observability tools. Understanding and optimizing issues like kernel stalls, memory bottlenecks, inefficient synchronization, or suboptimal SM utilization requires fine-grained visibility into the execution flow, memory access patterns, and inter-warp coordination happening deep inside the GPU, along with the ability to dynamically inject custom logic. These capabilities are what existing tooling struggles to provide in a flexible, programmable manner.

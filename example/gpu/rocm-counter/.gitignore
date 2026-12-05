@@ -1,8 +1,3 @@
-/cuda_probe
-/.output
-/victim*
-/vec_add.cpp
-/vec_add
-/vec_add-new.cpp
-/a.out
-/rocm_probe
+/rocm_ebpf
+/victim
+/.output/
