@@ -78,7 +78,6 @@ struct parent_shm_guard {
 			pid_added = false;
 		}
 		bpftime_destroy_global_shm();
-		bpftime_remove_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_NO_CREATE);
 		initialized = false;
@@ -86,7 +85,10 @@ struct parent_shm_guard {
 
 	~parent_shm_guard()
 	{
-		cleanup();
+		if (initialized) {
+			cleanup();
+			bpftime_remove_global_shm();
+		}
 	}
 };
 
