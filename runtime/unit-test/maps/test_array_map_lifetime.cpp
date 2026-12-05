@@ -7,7 +7,7 @@ using namespace bpftime;
 
 TEST_CASE("Array backing survives fd close and reuse", "[array_lifetime]")
 {
-	::shm_remove remover("_ARRAY_LIFETIME_SHM");
+	::shm_remove remover{ std::string(get_global_shm_name()) };
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 	constexpr int fd = 1201;
 	const bpf_map_attr attr{ .type = int(bpf_map_type::BPF_MAP_TYPE_ARRAY),
