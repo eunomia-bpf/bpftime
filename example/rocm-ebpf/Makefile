@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 OUTPUT := $(abspath .output)
-BPFTIME_ROOT := $(abspath ../..)
+BPFTIME_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
 CLANG ?= clang
 CXXFLAGS ?= -O2 -g -Wall -Wextra
 ROCM_PATH ?= $(shell hipconfig --rocmpath)

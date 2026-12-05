@@ -7,6 +7,13 @@
 #include <chrono>
 #include <thread>
 
+#ifndef BPFTIME_EXAMPLE_REPEATS
+#define BPFTIME_EXAMPLE_REPEATS 2
+#endif
+#ifndef BPFTIME_EXAMPLE_INTERVAL_MS
+#define BPFTIME_EXAMPLE_INTERVAL_MS 0
+#endif
+
 static void check(hipError_t error)
 {
 	if (error != hipSuccess)
@@ -23,9 +30,11 @@ int main(int argc, char **argv)
 {
 	try {
 		unsigned blocks = argc > 1 ? std::stoul(argv[1]) : 1;
-		unsigned repeats = argc > 2 ? std::stoul(argv[2]) : 2;
+		unsigned repeats = argc > 2 ? std::stoul(argv[2]) :
+					     BPFTIME_EXAMPLE_REPEATS;
 		unsigned streams = argc > 3 ? std::stoul(argv[3]) : 1;
-		unsigned interval_ms = argc > 4 ? std::stoul(argv[4]) : 0;
+		unsigned interval_ms = argc > 4 ? std::stoul(argv[4]) :
+						 BPFTIME_EXAMPLE_INTERVAL_MS;
 		if (argc > 5 || !blocks || blocks > 64 || !repeats ||
 		    repeats > 20 || !streams || streams > 4 || interval_ms > 1000) {
 			std::fprintf(

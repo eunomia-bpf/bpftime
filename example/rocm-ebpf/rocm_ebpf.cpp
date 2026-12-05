@@ -10,6 +10,10 @@
 #include <vector>
 #include <unistd.h>
 
+#ifndef BPFTIME_EXAMPLE_DEFAULT_MODE
+#define BPFTIME_EXAMPLE_DEFAULT_MODE "both"
+#endif
+
 static volatile sig_atomic_t stop;
 static void on_signal(int)
 {
@@ -79,7 +83,7 @@ static int roundtrip(bpf_object *object, unsigned rounds, bool hash)
 
 int main(int argc, char **argv)
 {
-	const std::string mode = argc > 1 ? argv[1] : "both";
+	const std::string mode = argc > 1 ? argv[1] : BPFTIME_EXAMPLE_DEFAULT_MODE;
 	const bool hash = mode == "hash-roundtrip" || mode == "hash-delete";
 	const bool mailbox_mode = mode == "roundtrip" || hash;
 	unsigned rounds = 3;
