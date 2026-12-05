@@ -471,3 +471,58 @@ TEST_CASE("compile_ebpf_to_ptx_from_words handles exit instruction",
 	}
 	REQUIRE(target_count <= 1);
 }
+
+// The fixture the removed test_register_guard.cpp only printed: SP/SPL and
+// vector register declarations, one body.
+static const char *REGISTER_GUARD_FIXTURE = R"(
+.func __memcapture__15
+{
+	.local .align 8 .b8 	__local_depot0[16464];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .b16 	%rs<3>;
+	.reg .b64 	%rd<4>;
+	mov.u64 	%SPL, __local_depot0;
+	cvta.local.u64 	%SP, %SPL;
+	ret;
+})";
+
+TEST_CASE("register guard saves and restores every declared register",
+	  "[ptxpass_core][register_guard]")
+{
+	auto out = bpftime::attach::add_register_guard_for_ebpf_ptx_func(
+		REGISTER_GUARD_FIXTURE);
+	// %rs<3> gets three 8-byte slots, %rd<4> four: 7 * 8 = 56.
+	REQUIRE(out.find("__ptx_register_save_area[56]") != std::string::npos);
+	for (const char *reg : { "%rs0", "%rs1", "%rs2", "%rd0", "%rd1",
+				 "%rd2", "%rd3" }) {
+		REQUIRE(out.find(std::string("], ") + reg + ";") !=
+			std::string::npos);
+	}
+	// %SP and %SPL address the current frame; restoring them inside the
+	// callee would hand the caller a stale local depot.
+	REQUIRE(out.find("], %SP;") == std::string::npos);
+	REQUIRE(out.find("], %SPL;") == std::string::npos);
+}
+
+TEST_CASE("register guard instruments a function whose signature has parameters",
+	  "[ptxpass_core][register_guard]")
+{
+	static const char *with_params = R"(
+.visible .func guarded(
+	.param .b64 guarded_param_0,
+	.param .b64 guarded_param_1
+)
+{
+	.reg .b64 	%rd<2>;
+	mov.u64 	%rd1, 7;
+	ret;
+})";
+	auto out = bpftime::attach::add_register_guard_for_ebpf_ptx_func(
+		with_params);
+	REQUIRE(out.find("__ptx_register_save_area[16]") != std::string::npos);
+	REQUIRE(out.find("st.local.u64 [%rd_ptx_instr_addr], %rd0;") !=
+		std::string::npos);
+	REQUIRE(out.find("ld.local.u64 %rd1, [%rd_ptx_instr_addr];") !=
+		std::string::npos);
+}
