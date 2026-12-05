@@ -119,7 +119,12 @@ int main()
 	CHECK(!llvm::verifyModule(**bound));
 	CHECK(!(*bound)->getNamedGlobal("__llvmbpf_pseudo_map_fd_0000002a"));
 	CHECK(!(*bound)->getFunction("_bpf_helper_ext_0001")->isDeclaration());
-	data.maps[0].info.map_type = 1; // Hash is deliberately not admitted.
+	data.maps[0].info.map_type = 1;
+	const int hash_probe = attach.create_attach_with_ebpf_callback(
+		{}, data, ATTACH_ROCM_PROBE_AND_RETPROBE);
+	CHECK(hash_probe > 0);
+	CHECK(attach.detach_by_id(hash_probe) == 0);
+	data.maps[0].info.map_type = 9; // LRU Hash is unsupported.
 	CHECK(attach.create_attach_with_ebpf_callback(
 		      {}, data, ATTACH_ROCM_PROBE_AND_RETPROBE) == -EINVAL);
 	data.maps[0].info.map_type = 2;

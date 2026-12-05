@@ -43,7 +43,8 @@ std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
 								    i.imm;
 						     });
 				if (map == maps.end() || !map->invoke ||
-				    map->info.map_type != 2 ||
+				    (map->info.map_type != 1 &&
+				     map->info.map_type != 2) ||
 				    !map->info.enabled ||
 				    map->info.key_size != 4 ||
 				    map->info.max_entries <= 0 ||
@@ -52,7 +53,7 @@ std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
 					    int(rocm_max_value_size) ||
 				    instructions[pc + 1].imm != 0)
 					throw std::runtime_error(
-						"ROCm requires a retained Array map with value size <= 4096");
+						"ROCm requires a retained Hash or Array map with value size <= 4096");
 			} else if (i.src != 0)
 				throw std::runtime_error(
 					"ROCm global-data relocations are not supported yet");

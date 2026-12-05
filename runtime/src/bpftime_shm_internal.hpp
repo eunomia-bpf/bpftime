@@ -226,6 +226,11 @@ class bpftime_shm {
 		auto *map = try_get_map_handler(fd);
 		return map ? map->retain_array_map(segment) : nullptr;
 	}
+	std::shared_ptr<fix_size_hash_map_impl> retain_hash_map(int fd)
+	{
+		auto *map = try_get_map_handler(fd);
+		return map ? map->retain_hash_map(segment) : nullptr;
+	}
 	// True when the fully-contained [addr, addr+size) range lies inside the
 	// mapped SHM segment. Backends with runtime memory safety checks
 	// (uBPF) use this to admit BPF map/context accesses that the kernel

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -15,9 +16,17 @@ static void on_signal(int)
 	stop = 1;
 }
 
-static int roundtrip(bpf_object *object, unsigned rounds)
+static int roundtrip(bpf_object *object, unsigned rounds, bool hash)
 {
 	const int fd = bpf_object__find_map_fd_by_name(object, "mailbox");
+	if (hash) {
+		const unsigned long long zero = 0;
+		// The return probe updates through a lookup pointer, so its key
+		// must exist. The entry probe inserts its own reply key.
+		const unsigned key = 2;
+		if (bpf_map_update_elem(fd, &key, &zero, BPF_NOEXIST))
+			return 1;
+	}
 	for (unsigned round = 1; round <= rounds && !stop; ++round) {
 		// Exercise bits above 32 as well as changing the input each
 		// round.
@@ -34,7 +43,8 @@ static int roundtrip(bpf_object *object, unsigned rounds)
 		unsigned long long entry = 0, exit = 0;
 		for (;;) {
 			key = 1;
-			if (bpf_map_lookup_elem(fd, &key, &entry)) {
+			if (bpf_map_lookup_elem(fd, &key, &entry) &&
+			    !(hash && errno == ENOENT)) {
 				std::perror("read entry response");
 				return 1;
 			}
@@ -70,26 +80,35 @@ static int roundtrip(bpf_object *object, unsigned rounds)
 int main(int argc, char **argv)
 {
 	const std::string mode = argc > 1 ? argv[1] : "both";
+	const bool hash = mode == "hash-roundtrip" || mode == "hash-delete";
+	const bool mailbox_mode = mode == "roundtrip" || hash;
 	unsigned rounds = 3;
-	if (mode == "roundtrip" && argc == 3) {
+	if (mailbox_mode && argc == 3) {
 		char *end;
 		const auto value = std::strtoul(argv[2], &end, 10);
 		if (!argv[2][0] || *end || value < 1 || value > 1000)
 			return 2;
 		rounds = value;
 	}
-	if (argc > (mode == "roundtrip" ? 3 : 2) ||
-	    (mode != "entry" && mode != "exit" && mode != "both" &&
-	     mode != "roundtrip")) {
+	if (argc > (mailbox_mode ? 3 : 2) ||
+	    (mode != "entry" && mode != "exit" && mode != "both" && mode != "atomic" &&
+	     !mailbox_mode)) {
 		std::fprintf(
 			stderr,
-			"Usage: %s [entry|exit|both|roundtrip [rounds:1-1000]]\n",
+			"Usage: %s [entry|exit|both|atomic|roundtrip|hash-roundtrip|hash-delete [rounds:1-1000]]\n",
 			argv[0]);
 		return 2;
 	}
 	auto *object = bpf_object__open_file(BPFTIME_EXAMPLE_BPF, nullptr);
 	if (!object || libbpf_get_error(object))
 		return 1;
+	if (hash) {
+		auto *map = bpf_object__find_map_by_name(object, "mailbox");
+		if (!map || bpf_map__set_type(map, BPF_MAP_TYPE_HASH)) {
+			bpf_object__close(object);
+			return 1;
+		}
+	}
 	bpf_program *program;
 	bpf_object__for_each_program(program, object)
 	{
@@ -98,8 +117,8 @@ int main(int argc, char **argv)
 			name == mode + "__rocm" ||
 			(mode == "both" &&
 			 (name == "entry__rocm" || name == "exit__rocm")) ||
-			(mode == "roundtrip" &&
-			 (name == "rt_entry__rocm" || name == "rt_exit__rocm"));
+			(mailbox_mode &&
+			 (name == (mode == "hash-delete" ? "hash_del__rocm" : "rt_entry__rocm") || name == "rt_exit__rocm"));
 		bpf_program__set_autoload(program, selected);
 	}
 	if (bpf_object__load(object)) {
@@ -124,8 +143,8 @@ int main(int argc, char **argv)
 	std::signal(SIGINT, on_signal);
 	std::printf("Loaded %s probes; Ctrl-C to detach.\n", mode.c_str());
 	std::fflush(stdout);
-	if (mode == "roundtrip") {
-		const int result = roundtrip(object, rounds);
+	if (mailbox_mode) {
+		const int result = roundtrip(object, rounds, hash);
 		for (auto *link : links)
 			bpf_link__destroy(link);
 		bpf_object__close(object);

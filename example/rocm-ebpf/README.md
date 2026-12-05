@@ -146,6 +146,7 @@ The loader exits with status 0 only after every round passes. A map syscall
 failure, interruption or missing/mismatched reply for 30 seconds returns status
 1. `roundtrip` defaults to three rounds; start the victim within the first
 30 seconds. For concurrent waves/streams, use `victim 4 20 4 50` instead.
+Select `hash-roundtrip 20` instead of `roundtrip 20` to run the same protocol with a preallocated Hash. The GPU inserts the entry reply and updates the return reply through a lookup pointer.
 Normal `entry`, `exit` and `both` modes retain their original probes.
 
 ## Probe contract
@@ -173,22 +174,27 @@ kernel descriptor and probe generation. Completion callbacks retain extended
 kernel arguments until GPU completion; detach affects subsequent dispatches.
 
 This subset passes `nullptr` as BPF context. It supports stack-local data,
-helper 506, and helpers 1/2/3 on ordinary `BPF_MAP_TYPE_ARRAY` maps. Map fds are
+helper 506, and helpers 1/2/3 on ordinary `BPF_MAP_TYPE_ARRAY` and preallocated `BPF_MAP_TYPE_HASH` maps. Map fds are
 resolved to channel handles during IR linking. A GPU system-scope spinlock
 protects each complete request; the agent's CPU worker executes the existing
-Array implementation and returns the result. Lookup returns the actual map
+map implementation and returns the result. Lookup returns the actual map
 value through a fine-grained HSA mapping, so device stores and atomics update
-the map visible to the loader. The channel lock does not make ordinary value
+the map visible to the loader. Hash deletion unlinks the key immediately and its preallocated slot can be reused. A pointer obtained before a concurrent delete can therefore refer to a different key later. Coordinate deletion with device users when key identity matters.
+Existing keys are updated in place by the bpftime Hash implementation. A
+concurrent reader can observe a partial multi-byte update. GPU update/delete
+helpers can return `-EBUSY` on CPU writer contention. Hash bindings require
+preallocation (no `BPF_F_NO_PREALLOC`).
+The channel lock does not make ordinary value
 loads/stores atomic.
 
-The agent retains Array backing storage independently of fd lifetime, so
+The agent retains map backing storage independently of fd lifetime, so
 closing/reusing an fd does not retarget an in-flight probe. The channel and
 mapping stay alive until the instrumented dispatches have completed. No HIP
 initialization is needed in the loader or agent constructor.
 
 Current limits are one GPU per agent, 64 retained map bindings per channel,
 4-byte keys and values up to 4096 bytes. CPU/GPU coherent memory and 32/64-bit
-system atomics are required. Hash/per-CPU/GPU-native maps, program-side
+system atomics are required. LRU Hash, per-CPU and GPU-native maps, program-side
 read/write-restricted maps, global-data relocations and BPF-to-BPF calls are
 rejected. Helpers are inlined, and their target architecture must match
 `BPFTIME_LUTHIER_ARCH`. A helper waits at most five seconds for the lock and

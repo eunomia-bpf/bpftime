@@ -822,11 +822,26 @@ std::shared_ptr<array_map_impl>
 bpf_map_handler::retain_array_map(managed_shared_memory &memory) const
 {
 	auto array = try_get_array_map_impl();
-	if (!array || !map_refcnt_ptr)
+	return retain_impl(memory, array.value_or(nullptr));
+}
+
+std::shared_ptr<fix_size_hash_map_impl>
+bpf_map_handler::retain_hash_map(managed_shared_memory &memory) const
+{
+	if (type != bpf_map_type::BPF_MAP_TYPE_HASH)
+		return {};
+	return retain_impl(memory, static_cast<hash_map_impl *>(map_impl_ptr.get()));
+}
+
+template <typename T>
+std::shared_ptr<T> bpf_map_handler::retain_impl(managed_shared_memory &memory,
+						T *ptr) const
+{
+	if (!ptr || !map_refcnt_ptr)
 		return {};
 	auto *refs = map_refcnt_ptr.get();
 	refs->fetch_add(1, std::memory_order_relaxed);
-	return { *array, [refs, &memory](array_map_impl *ptr) {
+	return { ptr, [refs, &memory](T *ptr) {
 			// Teardown may already have unmapped the process's SHM
 			// view.
 			if (!bpftime_global_shm_is_initialized())

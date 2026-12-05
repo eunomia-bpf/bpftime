@@ -38,6 +38,28 @@ int rt_entry__rocm(void *ctx)
 	return 0;
 }
 
+SEC("kprobe/rocm__bpftime_example_kernel")
+int hash_del__rocm(void *ctx)
+{
+	__u32 key = 0;
+	__u64 *request = bpf_map_lookup_elem(&mailbox, &key);
+	if (!request)
+		return 0;
+	__u64 input = *request;
+	if (!input)
+		return 0;
+	__u64 reply = input * 3 + 1;
+	key = 1;
+	if (bpf_map_update_elem(&mailbox, &key, &input, BPF_ANY) ||
+	    bpf_map_delete_elem(&mailbox, &key) ||
+	    bpf_map_delete_elem(&mailbox, &key) != -2 ||
+	    bpf_map_lookup_elem(&mailbox, &key) ||
+	    bpf_map_update_elem(&mailbox, &key, &input, BPF_NOEXIST))
+		return 0;
+	bpf_map_update_elem(&mailbox, &key, &reply, BPF_EXIST);
+	return 0;
+}
+
 SEC("kretprobe/rocm__bpftime_example_kernel")
 int rt_exit__rocm(void *ctx)
 {
@@ -54,6 +76,16 @@ int rt_exit__rocm(void *ctx)
 		// Multiple waves may respond concurrently. This writes the real
 		// mapped value on the GPU, without an update helper round trip.
 		__sync_lock_test_and_set(reply, input * 7 + 2);
+	return 0;
+}
+
+SEC("kprobe/rocm__bpftime_example_kernel")
+int atomic__rocm(void *ctx)
+{
+	__u32 key = 0;
+	__u64 *count = bpf_map_lookup_elem(&results, &key);
+	if (count)
+		__sync_fetch_and_add(count, 1);
 	return 0;
 }
 

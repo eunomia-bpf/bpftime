@@ -15,7 +15,7 @@ struct rocm_map_binding {
 	MapBasicInfo info{};
 	void *segment_base;
 	size_t segment_size;
-	// Captures a retained Array implementation, not a reusable fd. Lookup
+	// Captures a retained map implementation, not a reusable fd. Lookup
 	// returns its host address; the channel translates it for the GPU.
 	std::function<uint64_t(unsigned, uint32_t, const void *, uint64_t)>
 		invoke;
