@@ -17,6 +17,11 @@
 #endif
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 #include <variant>
@@ -275,17 +280,39 @@ extern "C" int bpftime_export_global_shm_to_json(const char *filename)
 					  filename);
 }
 
+// Write every byte of payload, retrying on EINTR and short writes.
+static int write_all(int fd, const std::string &payload)
+{
+	for (std::size_t off = 0; off < payload.size();) {
+		ssize_t n = ::write(fd, payload.data() + off,
+				    payload.size() - off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (n == 0)
+				errno = EIO;
+			return -1;
+		}
+		off += static_cast<std::size_t>(n);
+	}
+	return 0;
+}
+
 int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 					const char *filename)
 {
-	std::ofstream file(filename);
-	json j;
-
+	// Validate before touching the filesystem: a failed export must leave
+	// an existing target byte-for-byte and mode-for-mode intact.
+	if (filename == nullptr || filename[0] == '\0') {
+		SPDLOG_ERROR("Invalid JSON export filename");
+		return -1;
+	}
 	const handler_manager *manager = shm.get_manager();
 	if (!manager) {
 		SPDLOG_ERROR("No manager found in the shared memory");
 		return -1;
 	}
+	json j;
 	for (std::size_t i = 0; i < manager->size(); i++) {
 		// skip uninitialized handlers
 		if (!manager->is_allocated(i)) {
@@ -363,8 +390,71 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			return -1;
 		}
 	}
-	// write the json to file
-	file << j.dump(4);
-	file.close();
-	return 0;
+	// Serialize in memory so a failure never truncates the target.
+	const std::string payload = j.dump(4);
+
+	struct stat st {};
+	const bool target_exists = ::stat(filename, &st) == 0;
+	if (target_exists && S_ISDIR(st.st_mode)) {
+		SPDLOG_ERROR("Refusing to export JSON over directory {}",
+			     filename);
+		return -1;
+	}
+	if (target_exists && !S_ISREG(st.st_mode)) {
+		// FIFOs and devices cannot be renamed: write in place.
+		int fd = ::open(filename, O_WRONLY | O_CLOEXEC);
+		if (fd < 0) {
+			SPDLOG_ERROR("Failed to open {}: {}", filename,
+				     strerror(errno));
+			return -1;
+		}
+		int saved_errno = write_all(fd, payload) == 0 ? 0 : errno;
+		if (::close(fd) != 0 && saved_errno == 0)
+			saved_errno = errno;
+		if (saved_errno != 0) {
+			SPDLOG_ERROR("Failed to write JSON to {}: {}", filename,
+				     strerror(saved_errno));
+			return -1;
+		}
+		return 0;
+	}
+
+	// Write a sibling temporary, then rename it over the target so readers
+	// see either the old or the new complete file. Directory fsync for
+	// crash durability is a separate contract and is not done here.
+	std::string tmp_path(filename);
+	const auto slash = tmp_path.find_last_of('/');
+	tmp_path.resize(slash == std::string::npos ? 0 : slash + 1);
+	tmp_path += ".bpftime-export-XXXXXX";
+	int fd = ::mkstemp(tmp_path.data());
+	if (fd < 0) {
+		SPDLOG_ERROR("mkstemp({}): {}", filename, strerror(errno));
+		return -1;
+	}
+	// Keep the target's mode bits, never setuid/setgid/sticky.
+	mode_t mode = static_cast<mode_t>(0644);
+	if (target_exists)
+		mode = static_cast<mode_t>(st.st_mode & 0777);
+	int saved_errno = 0;
+	if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+		saved_errno = errno;
+	} else if (::fchmod(fd, mode) != 0) {
+		saved_errno = errno;
+	} else if (write_all(fd, payload) != 0) {
+		saved_errno = errno;
+	} else if (::close(fd) != 0) {
+		saved_errno = errno;
+		fd = -1;
+	} else {
+		fd = -1;
+		if (::rename(tmp_path.c_str(), filename) == 0)
+			return 0;
+		saved_errno = errno;
+	}
+	if (fd >= 0)
+		::close(fd);
+	::unlink(tmp_path.c_str());
+	SPDLOG_ERROR("Export to {} failed: {}", filename,
+		     strerror(saved_errno));
+	return -1;
 }
