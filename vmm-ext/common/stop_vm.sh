@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 關掉 run_vm.sh 開的 VM：先請 guest 正常關機，30 秒內沒關就強制結束。
 set -euo pipefail
-VM_DIR="${VM_DIR:-$HOME/vmm-images}"
+USER_HOME="$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)"
+VM_DIR="${VM_DIR:-$USER_HOME/vmm-images}"
 PIDFILE="$VM_DIR/qemu.pid"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 

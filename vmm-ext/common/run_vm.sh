@@ -9,8 +9,9 @@
 # 關機用 stop_vm.sh。每次開機都是乾淨狀態（snapshot=on）。
 set -euo pipefail
 
-QEMU="${QEMU:-$HOME/src/qemu/build/qemu-system-x86_64}"
-VM_DIR="${VM_DIR:-$HOME/vmm-images}"
+USER_HOME="$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)"
+QEMU="${QEMU:-$USER_HOME/src/qemu/build/qemu-system-x86_64}"
+VM_DIR="${VM_DIR:-$USER_HOME/vmm-images}"
 LAT_NS="${LAT_NS:-0}"
 SMP="${SMP:-2}"
 MEM="${MEM:-2G}"
@@ -23,7 +24,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   echo "已經有一台 VM 在跑（pid $(cat "$PIDFILE")），請先執行 stop_vm.sh" >&2; exit 1
 fi
-rm -f "$PIDFILE"
+rm -f "$PIDFILE" "$VM_DIR/qemu.log" "$VM_DIR/serial.log"
 
 # 系統碟掛 AHCI、網卡用 e1000：整台 VM 只有 null-co 這一個 virtio 裝置
 # request-merging=off：每個 request 各自呼叫一次 blk_aio_preadv，才能用 req 指標串起來
