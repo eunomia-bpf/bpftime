@@ -1,0 +1,14 @@
+; 4K 隨機讀，打 null-co 磁碟（guest 裡的 /dev/vda）
+; RUNTIME、IODEPTH 由 run_fio.sh 用環境變數帶入
+[global]
+filename=/dev/vda
+rw=randread
+bs=4k
+direct=1
+ioengine=libaio
+iodepth=${IODEPTH}
+time_based=1
+runtime=${RUNTIME}
+group_reporting=1
+
+[randread]
