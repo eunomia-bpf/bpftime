@@ -1,0 +1,5 @@
+host_kernel=6.6.87.2-microsoft-standard-WSL2
+bpftrace=bpftrace v0.20.2
+feature:  uprobe refcount (depends on Build:bcc bpf_attach_uprobe refcount): yes
+feature:  uprobe_multi: yes
+rounds=5 win=5s cpu_a=2 cpu_b=3

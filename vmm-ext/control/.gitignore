@@ -1,0 +1,11 @@
+# 編譯產物（b1/build.sh、t6/run_t6.sh 的輸出）
+.build/
+__pycache__/
+*.o
+*.skel.h
+# 實驗原始資料寫在 ~/results，不放進 repo；只 commit 整理過的 summary 與圖
+results/raw/
+*.qcow2
+*.img
+*.raw
+*.iso

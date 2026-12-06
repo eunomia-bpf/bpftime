@@ -1,0 +1,3 @@
+N0: A target:  674.80 ±16.46 M calls/s ( 100.0% of N0) | B neighbour:  676.82 ±16.28 M calls/s ( 100.0% of N0)
+N1: A target:    0.33 ± 0.01 M calls/s (   0.0% of N0) | B neighbour:    0.34 ± 0.01 M calls/s (   0.0% of N0)
+N2: A target:    0.34 ± 0.01 M calls/s (   0.1% of N0) | B neighbour:  689.78 ±10.11 M calls/s ( 101.9% of N0)
