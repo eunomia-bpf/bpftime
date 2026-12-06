@@ -294,6 +294,13 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 			SPDLOG_DEBUG("Using override return value: {}", value);
 			return (void *)value;
 		}
+#if defined(__x86_64__)
+		// [course project] Let the eBPF program rewrite the arguments
+		// (ctx->di/si/dx/cx/r8) before the original function runs.
+		// `regs` is the same object the eBPF program received as ctx.
+		return func((void *)regs.di, (void *)regs.si, (void *)regs.dx,
+			    (void *)regs.cx, (void *)regs.r8);
+#endif
 	} catch (const std::exception &e) {
 		if (!process_attach_callbacks_suppressed.load(
 			    std::memory_order_acquire))
