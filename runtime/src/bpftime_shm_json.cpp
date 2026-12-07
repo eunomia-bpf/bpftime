@@ -17,8 +17,10 @@
 #endif
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
@@ -298,6 +300,106 @@ static int write_all(int fd, const std::string &payload)
 	return 0;
 }
 
+// stat() follows symlinks, so renaming over the link path would replace the
+// link itself. Resolve it first and export through to the real target.
+static int resolve_export_target(const char *filename, std::string &resolved)
+{
+	struct stat lst {};
+	if (::lstat(filename, &lst) != 0 || !S_ISLNK(lst.st_mode)) {
+		resolved = filename;
+		return 0;
+	}
+	if (char *rp = ::realpath(filename, nullptr)) {
+		resolved = rp;
+		::free(rp);
+		return 0;
+	}
+	if (errno != ENOENT) {
+		SPDLOG_ERROR("Failed to resolve {}: {}", filename,
+			     strerror(errno));
+		return -1;
+	}
+	// A dangling link has no canonical path, so walk its chain by hand.
+	resolved = filename;
+	for (int hops = 0; hops < 40; hops++) {
+		char buf[4096];
+		ssize_t n = ::readlink(resolved.c_str(), buf, sizeof(buf));
+		if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
+			if (n == 0)
+				errno = EINVAL;
+			SPDLOG_ERROR("readlink({}): {}", resolved,
+				     strerror(errno));
+			return -1;
+		}
+		std::string next(buf, static_cast<std::size_t>(n));
+		if (next[0] != '/') {
+			const auto slash = resolved.find_last_of('/');
+			next.insert(0, resolved.substr(
+					      0, slash == std::string::npos ?
+							 0 :
+							 slash + 1));
+		}
+		struct stat nst {};
+		if (::lstat(next.c_str(), &nst) == 0 && S_ISLNK(nst.st_mode)) {
+			resolved = next;
+			continue;
+		}
+		// The target exists or is missing: canonicalize its parent so
+		// the temporary and the rename land in the real directory.
+		const auto slash = next.find_last_of('/');
+		const std::string parent = slash == std::string::npos ?
+						   std::string(".") :
+						   next.substr(0, slash);
+		const std::string leaf = slash == std::string::npos ?
+						 next :
+						 next.substr(slash + 1);
+		char *rp = ::realpath(parent.c_str(), nullptr);
+		if (!rp) {
+			if (errno != ENOENT) {
+				SPDLOG_ERROR("realpath({}): {}", parent,
+					     strerror(errno));
+				return -1;
+			}
+			resolved = next;
+			return 0;
+		}
+		resolved = std::string(rp) + "/" + leaf;
+		::free(rp);
+		return 0;
+	}
+	errno = ELOOP;
+	SPDLOG_ERROR("Too many symlinks resolving {}", filename);
+	return -1;
+}
+
+// Create the sibling temporary used for the final rename. open() sets
+// O_CLOEXEC atomically and the caller's umask filters create_mode.
+static int open_sibling_temp(const std::string &target_path,
+			     mode_t create_mode, std::string &tmp_path)
+{
+	static std::atomic<unsigned long> seq{ 0 };
+	const auto slash = target_path.find_last_of('/');
+	const std::string dir = slash == std::string::npos ?
+					std::string() :
+					target_path.substr(0, slash + 1);
+	for (int attempt = 0; attempt < 64; attempt++) {
+		tmp_path = dir + ".bpftime-export-" +
+			   std::to_string(::getpid()) + "-" +
+			   std::to_string(seq.fetch_add(
+				   1, std::memory_order_relaxed));
+		int fd = ::open(tmp_path.c_str(),
+				O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+				create_mode);
+		if (fd >= 0)
+			return fd;
+		if (errno != EEXIST)
+			break;
+	}
+	SPDLOG_ERROR("Failed to create a temporary next to {}: {}",
+		     target_path, strerror(errno));
+	return -1;
+}
+
 int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 					const char *filename)
 {
@@ -393,18 +495,21 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 	// Serialize in memory so a failure never truncates the target.
 	const std::string payload = j.dump(4);
 
+	std::string resolved;
+	if (resolve_export_target(filename, resolved) != 0)
+		return -1;
 	struct stat st {};
-	const bool target_exists = ::stat(filename, &st) == 0;
+	const bool target_exists = ::stat(resolved.c_str(), &st) == 0;
 	if (target_exists && S_ISDIR(st.st_mode)) {
 		SPDLOG_ERROR("Refusing to export JSON over directory {}",
-			     filename);
+			     resolved);
 		return -1;
 	}
 	if (target_exists && !S_ISREG(st.st_mode)) {
 		// FIFOs and devices cannot be renamed: write in place.
-		int fd = ::open(filename, O_WRONLY | O_CLOEXEC);
+		int fd = ::open(resolved.c_str(), O_WRONLY | O_CLOEXEC);
 		if (fd < 0) {
-			SPDLOG_ERROR("Failed to open {}: {}", filename,
+			SPDLOG_ERROR("Failed to open {}: {}", resolved,
 				     strerror(errno));
 			return -1;
 		}
@@ -412,33 +517,29 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 		if (::close(fd) != 0 && saved_errno == 0)
 			saved_errno = errno;
 		if (saved_errno != 0) {
-			SPDLOG_ERROR("Failed to write JSON to {}: {}", filename,
-				     strerror(saved_errno));
+			SPDLOG_ERROR("Failed to write JSON to {}: {}",
+				     resolved, strerror(saved_errno));
 			return -1;
 		}
 		return 0;
 	}
 
 	// Write a sibling temporary, then rename it over the target so readers
-	// see either the old or the new complete file. Directory fsync for
-	// crash durability is a separate contract and is not done here.
-	std::string tmp_path(filename);
-	const auto slash = tmp_path.find_last_of('/');
-	tmp_path.resize(slash == std::string::npos ? 0 : slash + 1);
-	tmp_path += ".bpftime-export-XXXXXX";
-	int fd = ::mkstemp(tmp_path.data());
-	if (fd < 0) {
-		SPDLOG_ERROR("mkstemp({}): {}", filename, strerror(errno));
+	// see either the old or the new complete file. A new target is created
+	// as 0666 so the caller's umask picks its mode; an existing regular
+	// file starts private at 0600 and gets its own mode before the rename.
+	// Directory fsync for crash durability is a separate contract.
+	std::string tmp_path;
+	int fd = open_sibling_temp(
+		resolved,
+		target_exists ? static_cast<mode_t>(0600) :
+				static_cast<mode_t>(0666),
+		tmp_path);
+	if (fd < 0)
 		return -1;
-	}
-	// Keep the target's mode bits, never setuid/setgid/sticky.
-	mode_t mode = static_cast<mode_t>(0644);
-	if (target_exists)
-		mode = static_cast<mode_t>(st.st_mode & 0777);
 	int saved_errno = 0;
-	if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
-		saved_errno = errno;
-	} else if (::fchmod(fd, mode) != 0) {
+	if (target_exists &&
+	    ::fchmod(fd, static_cast<mode_t>(st.st_mode & 0777)) != 0) {
 		saved_errno = errno;
 	} else if (write_all(fd, payload) != 0) {
 		saved_errno = errno;
@@ -447,14 +548,14 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 		fd = -1;
 	} else {
 		fd = -1;
-		if (::rename(tmp_path.c_str(), filename) == 0)
+		if (::rename(tmp_path.c_str(), resolved.c_str()) == 0)
 			return 0;
 		saved_errno = errno;
 	}
 	if (fd >= 0)
 		::close(fd);
 	::unlink(tmp_path.c_str());
-	SPDLOG_ERROR("Export to {} failed: {}", filename,
+	SPDLOG_ERROR("Export to {} failed: {}", resolved,
 		     strerror(saved_errno));
 	return -1;
 }

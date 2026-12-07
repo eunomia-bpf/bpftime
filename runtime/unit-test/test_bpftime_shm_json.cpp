@@ -174,6 +174,15 @@ static ::mode_t mode_of(const std::string &path)
 	return st.st_mode & 0777;
 }
 
+struct umask_guard {
+	::mode_t previous;
+	explicit umask_guard(::mode_t mask) : previous(::umask(mask)) {}
+	~umask_guard()
+	{
+		::umask(previous);
+	}
+};
+
 static int count_export_temps(const std::string &dir)
 {
 	int count = 0;
@@ -223,33 +232,127 @@ TEST_CASE("Atomic JSON export creates and replaces regular files")
 	REQUIRE(count_export_temps(dir) == 0);
 }
 
-TEST_CASE("Atomic JSON export preserves an existing mode and uses 0644")
+TEST_CASE("Atomic JSON export respects the caller's umask")
 {
 	const auto dir = make_temp_dir();
 	temp_dir_cleanup dir_cleanup{ dir };
-	const auto shm_name = unique_shm_name("modes");
+	const auto shm_name = unique_shm_name("umask");
 	shm_segment_cleanup shm_cleanup{ shm_name };
 	bpftime_shm shm(shm_name.c_str(),
 			shm_open_type::SHM_REMOVE_AND_CREATE);
 	shm_write_window_guard shm_window(shm);
-	REQUIRE(shm.add_bpf_map(8, "mode_map",
+	REQUIRE(shm.add_bpf_map(8, "umask_map",
 				bpf_map_attr{ .type = BPF_MAP_TYPE_ARRAY,
 					      .key_size = 4,
 					      .value_size = 4,
 					      .max_ents = 10 }) >= 0);
 
+	const auto private_path = dir + "/private.json";
+	{
+		umask_guard guard(077);
+		REQUIRE(bpftime_export_shm_to_json(shm,
+						   private_path.c_str()) == 0);
+	}
+	REQUIRE(mode_of(private_path) == 0600);
+	REQUIRE(json::parse(read_text_file(private_path))["8"]["type"] ==
+		"bpf_map_handler");
+
+	const auto public_path = dir + "/public.json";
+	{
+		umask_guard guard(022);
+		REQUIRE(bpftime_export_shm_to_json(shm,
+						   public_path.c_str()) == 0);
+	}
+	REQUIRE(mode_of(public_path) == 0644);
+
 	const auto existing = dir + "/existing.json";
 	write_text_file(existing, "old", 0640);
-	REQUIRE(mode_of(existing) == 0640);
-	REQUIRE(bpftime_export_shm_to_json(shm, existing.c_str()) == 0);
+	{
+		umask_guard guard(077);
+		REQUIRE(bpftime_export_shm_to_json(shm, existing.c_str()) == 0);
+	}
 	REQUIRE(mode_of(existing) == 0640);
 	REQUIRE(json::parse(read_text_file(existing))["8"]["type"] ==
 		"bpf_map_handler");
-
-	const auto fresh = dir + "/fresh.json";
-	REQUIRE(bpftime_export_shm_to_json(shm, fresh.c_str()) == 0);
-	REQUIRE(mode_of(fresh) == 0644);
 	REQUIRE(count_export_temps(dir) == 0);
+}
+
+TEST_CASE("Atomic JSON export writes through symlinked targets")
+{
+	const auto dir = make_temp_dir();
+	temp_dir_cleanup dir_cleanup{ dir };
+	const auto dir_a = dir + "/dir_a";
+	const auto dir_b = dir + "/dir_b";
+	REQUIRE(::mkdir(dir_a.c_str(), 0755) == 0);
+	REQUIRE(::mkdir(dir_b.c_str(), 0755) == 0);
+	const auto shm_name = unique_shm_name("symlink");
+	shm_segment_cleanup shm_cleanup{ shm_name };
+	bpftime_shm shm(shm_name.c_str(),
+			shm_open_type::SHM_REMOVE_AND_CREATE);
+	shm_write_window_guard shm_window(shm);
+	REQUIRE(shm.add_bpf_map(8, "symlink_map",
+				bpf_map_attr{ .type = BPF_MAP_TYPE_ARRAY,
+					      .key_size = 4,
+					      .value_size = 4,
+					      .max_ents = 10 }) >= 0);
+
+	const auto real_path = dir_b + "/real.json";
+	write_text_file(real_path, "old", 0640);
+	struct stat real_before {};
+	REQUIRE(::stat(real_path.c_str(), &real_before) == 0);
+	const auto link_path = dir_a + "/link.json";
+	REQUIRE(::symlink("../dir_b/real.json", link_path.c_str()) == 0);
+	REQUIRE(bpftime_export_shm_to_json(shm, link_path.c_str()) == 0);
+	struct stat link_st {};
+	REQUIRE(::lstat(link_path.c_str(), &link_st) == 0);
+	REQUIRE(S_ISLNK(link_st.st_mode));
+	const std::string expected_link = "../dir_b/real.json";
+	char link_target[256];
+	ssize_t link_len =
+		::readlink(link_path.c_str(), link_target, sizeof(link_target));
+	REQUIRE(link_len == static_cast<ssize_t>(expected_link.size()));
+	REQUIRE(std::string(link_target, expected_link.size()) ==
+		expected_link);
+	struct stat real_after {};
+	REQUIRE(::stat(real_path.c_str(), &real_after) == 0);
+	REQUIRE(real_after.st_ino != real_before.st_ino);
+	REQUIRE((real_after.st_mode & 0777) == 0640);
+	REQUIRE(json::parse(read_text_file(real_path))["8"]["type"] ==
+		"bpf_map_handler");
+	REQUIRE(count_export_temps(dir_a) == 0);
+	REQUIRE(count_export_temps(dir_b) == 0);
+
+	const auto dangling_path = dir_a + "/dangling.json";
+	REQUIRE(::symlink("../dir_b/created.json", dangling_path.c_str()) == 0);
+	{
+		umask_guard guard(077);
+		REQUIRE(bpftime_export_shm_to_json(shm,
+						   dangling_path.c_str()) == 0);
+	}
+	struct stat dangling_st {};
+	REQUIRE(::lstat(dangling_path.c_str(), &dangling_st) == 0);
+	REQUIRE(S_ISLNK(dangling_st.st_mode));
+	const auto created_path = dir_b + "/created.json";
+	REQUIRE(mode_of(created_path) == 0600);
+	REQUIRE(json::parse(read_text_file(created_path))["8"]["type"] ==
+		"bpf_map_handler");
+	REQUIRE(count_export_temps(dir_a) == 0);
+	REQUIRE(count_export_temps(dir_b) == 0);
+
+	const auto dir_link = dir_a + "/dirlink.json";
+	REQUIRE(::symlink("../dir_b", dir_link.c_str()) == 0);
+	struct stat dir_b_before {};
+	REQUIRE(::stat(dir_b.c_str(), &dir_b_before) == 0);
+	REQUIRE(bpftime_export_shm_to_json(shm, dir_link.c_str()) == -1);
+	struct stat dir_link_st {};
+	REQUIRE(::lstat(dir_link.c_str(), &dir_link_st) == 0);
+	REQUIRE(S_ISLNK(dir_link_st.st_mode));
+	struct stat dir_b_after {};
+	REQUIRE(::stat(dir_b.c_str(), &dir_b_after) == 0);
+	REQUIRE(dir_b_after.st_ino == dir_b_before.st_ino);
+	REQUIRE(dir_b_after.st_mode == dir_b_before.st_mode);
+	REQUIRE(count_export_temps(dir_a) == 0);
+	REQUIRE(count_export_temps(dir_b) == 0);
 }
 
 TEST_CASE("Atomic JSON export writes to a character device")
