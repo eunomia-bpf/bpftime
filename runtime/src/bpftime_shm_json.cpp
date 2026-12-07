@@ -17,7 +17,6 @@
 #endif
 #include <unistd.h>
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
@@ -300,111 +299,10 @@ static int write_all(int fd, const std::string &payload)
 	return 0;
 }
 
-// stat() follows symlinks, so renaming over the link path would replace the
-// link itself. Resolve it first and export through to the real target.
-static int resolve_export_target(const char *filename, std::string &resolved)
-{
-	struct stat lst {};
-	if (::lstat(filename, &lst) != 0 || !S_ISLNK(lst.st_mode)) {
-		resolved = filename;
-		return 0;
-	}
-	if (char *rp = ::realpath(filename, nullptr)) {
-		resolved = rp;
-		::free(rp);
-		return 0;
-	}
-	if (errno != ENOENT) {
-		SPDLOG_ERROR("Failed to resolve {}: {}", filename,
-			     strerror(errno));
-		return -1;
-	}
-	// A dangling link has no canonical path, so walk its chain by hand.
-	resolved = filename;
-	for (int hops = 0; hops < 40; hops++) {
-		char buf[4096];
-		ssize_t n = ::readlink(resolved.c_str(), buf, sizeof(buf));
-		if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf)) {
-			if (n == 0)
-				errno = EINVAL;
-			SPDLOG_ERROR("readlink({}): {}", resolved,
-				     strerror(errno));
-			return -1;
-		}
-		std::string next(buf, static_cast<std::size_t>(n));
-		if (next[0] != '/') {
-			const auto slash = resolved.find_last_of('/');
-			next.insert(0, resolved.substr(
-					      0, slash == std::string::npos ?
-							 0 :
-							 slash + 1));
-		}
-		struct stat nst {};
-		if (::lstat(next.c_str(), &nst) == 0 && S_ISLNK(nst.st_mode)) {
-			resolved = next;
-			continue;
-		}
-		// The target exists or is missing: canonicalize its parent so
-		// the temporary and the rename land in the real directory.
-		const auto slash = next.find_last_of('/');
-		const std::string parent = slash == std::string::npos ?
-						   std::string(".") :
-						   next.substr(0, slash);
-		const std::string leaf = slash == std::string::npos ?
-						 next :
-						 next.substr(slash + 1);
-		char *rp = ::realpath(parent.c_str(), nullptr);
-		if (!rp) {
-			if (errno != ENOENT) {
-				SPDLOG_ERROR("realpath({}): {}", parent,
-					     strerror(errno));
-				return -1;
-			}
-			resolved = next;
-			return 0;
-		}
-		resolved = std::string(rp) + "/" + leaf;
-		::free(rp);
-		return 0;
-	}
-	errno = ELOOP;
-	SPDLOG_ERROR("Too many symlinks resolving {}", filename);
-	return -1;
-}
-
-// Create the sibling temporary used for the final rename. open() sets
-// O_CLOEXEC atomically and the caller's umask filters create_mode.
-static int open_sibling_temp(const std::string &target_path,
-			     mode_t create_mode, std::string &tmp_path)
-{
-	static std::atomic<unsigned long> seq{ 0 };
-	const auto slash = target_path.find_last_of('/');
-	const std::string dir = slash == std::string::npos ?
-					std::string() :
-					target_path.substr(0, slash + 1);
-	for (int attempt = 0; attempt < 64; attempt++) {
-		tmp_path = dir + ".bpftime-export-" +
-			   std::to_string(::getpid()) + "-" +
-			   std::to_string(seq.fetch_add(
-				   1, std::memory_order_relaxed));
-		int fd = ::open(tmp_path.c_str(),
-				O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-				create_mode);
-		if (fd >= 0)
-			return fd;
-		if (errno != EEXIST)
-			break;
-	}
-	SPDLOG_ERROR("Failed to create a temporary next to {}: {}",
-		     target_path, strerror(errno));
-	return -1;
-}
-
 int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 					const char *filename)
 {
-	// Validate before touching the filesystem: a failed export must leave
-	// an existing target byte-for-byte and mode-for-mode intact.
+	json j;
 	if (filename == nullptr || filename[0] == '\0') {
 		SPDLOG_ERROR("Invalid JSON export filename");
 		return -1;
@@ -414,7 +312,6 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 		SPDLOG_ERROR("No manager found in the shared memory");
 		return -1;
 	}
-	json j;
 	for (std::size_t i = 0; i < manager->size(); i++) {
 		// skip uninitialized handlers
 		if (!manager->is_allocated(i)) {
@@ -494,68 +391,73 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 	}
 	// Serialize in memory so a failure never truncates the target.
 	const std::string payload = j.dump(4);
-
-	std::string resolved;
-	if (resolve_export_target(filename, resolved) != 0)
-		return -1;
+	// Export through a symlink's target; the link itself must survive.
+	std::string target = filename;
+	bool dangling_link = false;
 	struct stat st {};
-	const bool target_exists = ::stat(resolved.c_str(), &st) == 0;
-	if (target_exists && S_ISDIR(st.st_mode)) {
-		SPDLOG_ERROR("Refusing to export JSON over directory {}",
-			     resolved);
-		return -1;
-	}
-	if (target_exists && !S_ISREG(st.st_mode)) {
-		// FIFOs and devices cannot be renamed: write in place.
-		int fd = ::open(resolved.c_str(), O_WRONLY | O_CLOEXEC);
-		if (fd < 0) {
-			SPDLOG_ERROR("Failed to open {}: {}", resolved,
+	if (::lstat(filename, &st) == 0 && S_ISLNK(st.st_mode)) {
+		char *rp = ::realpath(filename, nullptr);
+		if (rp)
+			target = rp;
+		else if (errno == ENOENT)
+			dangling_link = true;
+		else {
+			SPDLOG_ERROR("Failed to resolve {}: {}", filename,
 				     strerror(errno));
 			return -1;
 		}
-		int saved_errno = write_all(fd, payload) == 0 ? 0 : errno;
-		if (::close(fd) != 0 && saved_errno == 0)
-			saved_errno = errno;
-		if (saved_errno != 0) {
-			SPDLOG_ERROR("Failed to write JSON to {}: {}",
-				     resolved, strerror(saved_errno));
+		::free(rp);
+	}
+	const bool exists = ::stat(filename, &st) == 0;
+	if (exists && S_ISDIR(st.st_mode)) {
+		SPDLOG_ERROR("Refusing to export JSON over directory {}", target);
+		return -1;
+	}
+	// A FIFO or device cannot be renamed; a dangling link has no snapshot.
+	if (dangling_link || (exists && !S_ISREG(st.st_mode))) {
+		int fd = ::open(target.c_str(),
+				O_WRONLY | O_CLOEXEC |
+					(dangling_link ? O_CREAT : 0),
+				static_cast<mode_t>(0666));
+		if (fd < 0) {
+			SPDLOG_ERROR("open({}): {}", target, strerror(errno));
 			return -1;
 		}
-		return 0;
+		int err = write_all(fd, payload) == 0 ? 0 : errno;
+		if (::close(fd) != 0 && err == 0)
+			err = errno;
+		if (err != 0)
+			SPDLOG_ERROR("write({}): {}", target, strerror(err));
+		return err == 0 ? 0 : -1;
 	}
-
-	// Write a sibling temporary, then rename it over the target so readers
-	// see either the old or the new complete file. A new target is created
-	// as 0666 so the caller's umask picks its mode; an existing regular
-	// file starts private at 0600 and gets its own mode before the rename.
-	// Directory fsync for crash durability is a separate contract.
+	// Rename a sibling temporary so readers never see a partial file.
+	const std::string dir = target.substr(0, target.find_last_of('/') + 1);
 	std::string tmp_path;
-	int fd = open_sibling_temp(
-		resolved,
-		target_exists ? static_cast<mode_t>(0600) :
-				static_cast<mode_t>(0666),
-		tmp_path);
-	if (fd < 0)
-		return -1;
-	int saved_errno = 0;
-	if (target_exists &&
-	    ::fchmod(fd, static_cast<mode_t>(st.st_mode & 0777)) != 0) {
-		saved_errno = errno;
-	} else if (write_all(fd, payload) != 0) {
-		saved_errno = errno;
-	} else if (::close(fd) != 0) {
-		saved_errno = errno;
-		fd = -1;
-	} else {
-		fd = -1;
-		if (::rename(tmp_path.c_str(), resolved.c_str()) == 0)
-			return 0;
-		saved_errno = errno;
+	int fd = -1;
+	for (int attempt = 0; attempt < 64 && fd < 0; attempt++) {
+		tmp_path = dir + ".bpftime-export-" +
+			   std::to_string(::getpid()) + "-" +
+			   std::to_string(attempt);
+		fd = ::open(tmp_path.c_str(),
+			    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+			    static_cast<mode_t>(exists ? 0600 : 0666));
+		if (fd < 0 && errno != EEXIST)
+			break;
 	}
-	if (fd >= 0)
-		::close(fd);
+	if (fd < 0) {
+		SPDLOG_ERROR("open({}): {}", tmp_path, strerror(errno));
+		return -1;
+	}
+	int err = (exists && ::fchmod(fd, st.st_mode & 0777) != 0) ? errno : 0;
+	if (err == 0 && write_all(fd, payload) != 0)
+		err = errno;
+	if (::close(fd) != 0 && err == 0)
+		err = errno;
+	if (err == 0 && ::rename(tmp_path.c_str(), target.c_str()) == 0)
+		return 0;
+	if (err == 0)
+		err = errno;
 	::unlink(tmp_path.c_str());
-	SPDLOG_ERROR("Export to {} failed: {}", resolved,
-		     strerror(saved_errno));
+	SPDLOG_ERROR("Export to {} failed: {}", target, strerror(err));
 	return -1;
 }
