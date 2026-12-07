@@ -286,6 +286,16 @@ else
         FOUND=0
       fi
       ;;
+    cudagraph-streams)
+      # 4 streams x 50 launches (#1120): the largest count printed must be
+      # exactly 200. Larger means another request's value (a timestamp)
+      # reached call_count; smaller means lost updates.
+      MAX_CALLS="$(grep -oE 'calls: [0-9]+' server.log | awk '{print $2}' | sort -n | tail -n 1)"
+      echo "largest call_count printed: ${MAX_CALLS:-none}"
+      if [ "${MAX_CALLS:-}" = "200" ]; then
+        FOUND=0
+      fi
+      ;;
     mem_trace)
       if grep -Fq "counter[0]=" server.log || grep -Fq "mem_traces:" server.log; then
         FOUND=0
