@@ -18,7 +18,10 @@
 /* clang++-17 -S ./default_trampoline.cu -Wall --cuda-gpu-arch=sm_60 -O2
  * -L/usr/local/cuda/lib64/ -lcudart*/
 // The old 1<<30 value makes the shared segment too large for Boost IPC.
-static constexpr int GPU_HELPER_MAX_BUF = 1 << 24;
+// Layout-affecting: must equal BPFTIME_GPU_HELPER_MAX_BUF in
+// runtime/include/bpf_attach_ctx.hpp, which the host side of CommSharedMem
+// uses. Regenerate ../trampoline_ptx.h after changing it.
+static constexpr int GPU_HELPER_MAX_BUF = 1 << 20;
 
 enum class HelperOperation {
 	MAP_LOOKUP = 1,
@@ -128,8 +131,13 @@ extern "C" __device__ void spin_unlock(int *lock)
 	// printf("lock released by %d\n", threadIdx.x + blockIdx.x *
 	// blockDim.x);
 }
-extern "C" __device__ HelperCallResponse make_helper_call(long map_id,
-							  int req_id)
+// All threads share the single request buffer in CommSharedMem, so the caller's
+// payload is written by fill_request inside the critical section that hands it
+// to the host; writing it before taking the lock lets a concurrent caller
+// overwrite it.
+template <typename FillRequest>
+__device__ HelperCallResponse make_helper_call(long map_id, int req_id,
+					       FillRequest fill_request)
 {
 	CommSharedMem *g_data = (CommSharedMem *)constData;
 	int lane_id = threadIdx.x & 31;
@@ -141,6 +149,7 @@ extern "C" __device__ HelperCallResponse make_helper_call(long map_id,
 
 		if (lane_is_active && lane_id == active_lane) {
 			spin_lock(&__bpftime_comm_lock);
+			fill_request(g_data->req);
 
 			int val = 42;
 			g_data->request_id = req_id;
@@ -201,9 +210,6 @@ __device__ void *array_map_offset(uint64_t idx, const MapBasicInfo &info,
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
-	CommSharedMem *global_data = (CommSharedMem *)constData;
-	auto &req = global_data->req;
-	// CallRequest req;
 	const auto &map_info = ::map_info[map];
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
@@ -238,11 +244,13 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	}
 	// printf("helper1 map %ld keysize=%d valuesize=%d\n", map,
 	//        map_info.key_size, map_info.value_size);
-	simple_memcpy(&req.map_lookup.key, (void *)(uintptr_t)key,
-		      map_info.key_size);
-
-	HelperCallResponse resp =
-		make_helper_call((long)map, (int)HelperOperation::MAP_LOOKUP);
+	HelperCallResponse resp = make_helper_call(
+		(long)map, (int)HelperOperation::MAP_LOOKUP,
+		[&](HelperCallRequest &req) {
+			simple_memcpy(&req.map_lookup.key,
+				      (void *)(uintptr_t)key,
+				      map_info.key_size);
+		});
 
 	return (uintptr_t)resp.map_lookup.value;
 }
@@ -250,8 +258,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 	uint64_t map, uint64_t key, uint64_t value, uint64_t flags, uint64_t a)
 {
-	CommSharedMem *global_data = (CommSharedMem *)constData;
-	auto &req = global_data->req;
 	const auto &map_info = ::map_info[map];
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
@@ -295,29 +301,33 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 	}
 	// printf("helper2 map %ld keysize=%d
 	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
-	simple_memcpy(&req.map_update.key, (void *)(uintptr_t)key,
-		      map_info.key_size);
-	simple_memcpy(&req.map_update.value, (void *)(uintptr_t)value,
-		      map_info.value_size);
-	req.map_update.flags = (uintptr_t)flags;
-
-	HelperCallResponse resp =
-		make_helper_call((long)map, (int)HelperOperation::MAP_UPDATE);
+	HelperCallResponse resp = make_helper_call(
+		(long)map, (int)HelperOperation::MAP_UPDATE,
+		[&](HelperCallRequest &req) {
+			simple_memcpy(&req.map_update.key,
+				      (void *)(uintptr_t)key,
+				      map_info.key_size);
+			simple_memcpy(&req.map_update.value,
+				      (void *)(uintptr_t)value,
+				      map_info.value_size);
+			req.map_update.flags = (uintptr_t)flags;
+		});
 	return resp.map_update.result;
 }
 
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0003(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
-	CommSharedMem *global_data = (CommSharedMem *)constData;
-	auto &req = global_data->req;
 	const auto &map_info = ::map_info[map];
 	// printf("helper3 map %ld keysize=%d
 	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
-	simple_memcpy(&req.map_delete.key, (void *)(uintptr_t)key,
-		      map_info.key_size);
-	HelperCallResponse resp =
-		make_helper_call((long)map, (int)HelperOperation::MAP_DELETE);
+	HelperCallResponse resp = make_helper_call(
+		(long)map, (int)HelperOperation::MAP_DELETE,
+		[&](HelperCallRequest &req) {
+			simple_memcpy(&req.map_delete.key,
+				      (void *)(uintptr_t)key,
+				      map_info.key_size);
+		});
 	return resp.map_delete.result;
 }
 
@@ -326,19 +336,19 @@ _bpf_helper_ext_0006(uint64_t fmt, uint64_t fmt_size, uint64_t arg1,
 		     uint64_t arg2, uint64_t arg3)
 {
 	// printf("Calling 0006 fmt %s\n",(char*)fmt);
-	CommSharedMem *global_data = (CommSharedMem *)constData;
-	auto &req = global_data->req;
-	char *out = (char *)req.trace_printk.fmt;
-	char *in = (char *)(uintptr_t)fmt;
-	for (auto i = 0; i < fmt_size; i++) {
-		out[i] = in[i];
-	}
-	req.trace_printk.fmt_size = fmt_size;
-	req.trace_printk.arg1 = arg1;
-	req.trace_printk.arg2 = arg2;
-	req.trace_printk.arg3 = arg3;
-	HelperCallResponse resp =
-		make_helper_call(0, (int)HelperOperation::TRACE_PRINTK);
+	HelperCallResponse resp = make_helper_call(
+		0, (int)HelperOperation::TRACE_PRINTK,
+		[&](HelperCallRequest &req) {
+			char *out = (char *)req.trace_printk.fmt;
+			char *in = (char *)(uintptr_t)fmt;
+			for (auto i = 0; i < fmt_size; i++) {
+				out[i] = in[i];
+			}
+			req.trace_printk.fmt_size = fmt_size;
+			req.trace_printk.arg1 = arg1;
+			req.trace_printk.arg2 = arg2;
+			req.trace_printk.arg3 = arg3;
+		});
 	return resp.trace_printk.result;
 }
 
@@ -346,7 +356,8 @@ extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0014(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
 	HelperCallResponse resp =
-		make_helper_call(0, (int)HelperOperation::GET_CURRENT_PID_TGID);
+		make_helper_call(0, (int)HelperOperation::GET_CURRENT_PID_TGID,
+				 [](HelperCallRequest &) {});
 	return resp.get_tid_pgid.result;
 }
 struct ringbuf_header {
@@ -413,18 +424,16 @@ _bpf_helper_ext_0025(uint64_t ctx, uint64_t map, uint64_t flags, uint64_t data,
 extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0501(uint64_t data, uint64_t, uint64_t, uint64_t, uint64_t)
 {
-	CommSharedMem *global_data = (CommSharedMem *)constData;
-	auto &req = global_data->req.puts;
-
-	const char *input = (const char *)data;
-	int idx = 0;
-	while (input[idx]) {
-		req.data[idx] = input[idx];
-		idx++;
-	}
-	req.data[idx] = 0;
-	HelperCallResponse resp =
-		make_helper_call(0, (int)HelperOperation::PUTS);
+	HelperCallResponse resp = make_helper_call(
+		0, (int)HelperOperation::PUTS, [&](HelperCallRequest &req) {
+			const char *input = (const char *)data;
+			int idx = 0;
+			while (input[idx]) {
+				req.puts.data[idx] = input[idx];
+				idx++;
+			}
+			req.puts.data[idx] = 0;
+		});
 	return resp.puts.result;
 }
 
