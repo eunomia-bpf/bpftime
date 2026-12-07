@@ -2,6 +2,7 @@
 // the probe's helper calls from concurrent launches overlap (#1120).
 // Usage: vec_add_streams [streams] [launches_per_stream]
 #include <cuda_runtime.h>
+#include <time.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
@@ -38,14 +39,19 @@ int main(int argc, char **argv)
 	cudaStream_t streams[64];
 	for (int i = 0; i < nstreams; i++)
 		CUDA_CHECK(cudaStreamCreate(&streams[i]));
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int j = 0; j < per_stream; j++)
 		for (int i = 0; i < nstreams; i++)
 			vectorAdd<<<1, n, 0, streams[i]>>>(d_A, d_B, d_C);
 	CUDA_CHECK(cudaGetLastError());
 	for (int i = 0; i < nstreams; i++)
 		CUDA_CHECK(cudaStreamSynchronize(streams[i]));
-	printf("streams=%d per_stream=%d total_launched=%d\n", nstreams,
-	       per_stream, nstreams * per_stream);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	printf("streams=%d per_stream=%d total_launched=%d elapsed_us=%ld\n",
+	       nstreams, per_stream, nstreams * per_stream,
+	       (t1.tv_sec - t0.tv_sec) * 1000000L +
+		       (t1.tv_nsec - t0.tv_nsec) / 1000);
 	fflush(stdout);
 	// Stay alive long enough for cuda_probe's once-a-second print to
 	// show the final count.
