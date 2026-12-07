@@ -214,9 +214,11 @@ jobs:
             -G Ninja
           cmake --build build --config Debug --target bpftime-agent bpftime-syscall-server bpftime-cli-cpp bpftimetool bpftime_text_segment_transformer nv_attach_impl_ptx_compiler ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture -j"$(nproc)"
 
-      - name: Run the GPU examples
+      - name: Time vec_add_streams under the PR and master trampolines
         shell: bash
-        run: python3 .github/script/run_gpu_examples.py
+        run: |
+          git fetch --no-tags origin master
+          bash .github/script/bench_gpu_helper_lock.sh
 
       - name: Upload logs
         if: always()
