@@ -10,6 +10,7 @@
 #include "handler/prog_handler.hpp"
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -107,12 +108,21 @@ struct CUDAContext {
 	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
 		std::make_shared<std::atomic<bool>>(false);
 
-	// Shared memory region for CUDA
+	// Per-process mailbox in pinned host memory. Every agent owns its own
+	// copy, so concurrent agents cannot steal or overwrite each other's
+	// helper requests.
 	cuda::CommSharedMem *cuda_shared_mem;
-	// Mapped device pointer
+	// Device-visible pointer of the private mailbox
 	uintptr_t cuda_shared_mem_device_pointer;
+	// Base address and size of the shm segment in this process. Values
+	// returned by host-side map lookups live inside this segment, so device
+	// pointers must be derived from the segment base.
+	uintptr_t shm_host_base;
+	std::size_t shm_size;
+	// Device-visible base address of the registered shm segment
+	uintptr_t shm_device_base;
 
-	CUDAContext(cuda::CommSharedMem *mem);
+	CUDAContext();
 
 	CUDAContext(CUDAContext &&) = default;
 	CUDAContext &operator=(CUDAContext &&) = default;
@@ -213,6 +223,11 @@ public:
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	std::optional<attach::nv_attach_impl *> find_nv_attach_impl() const;
+	// The per-process CUDA mailbox owned by this context (used by tests)
+	cuda::CommSharedMem *get_cuda_comm_shared_mem_ptr() const
+	{
+		return cuda_ctx ? cuda_ctx->cuda_shared_mem : nullptr;
+	}
 #endif
 
 private:

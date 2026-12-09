@@ -164,24 +164,43 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 							// GPU maps can return a CUDA device pointer directly.
 							resp.value = host_ptr;
 						} else {
-							const auto comm_host_base =
-								reinterpret_cast<
-									uintptr_t>(
-									ctx->cuda_shared_mem);
-							const auto comm_device_base =
-								ctx->cuda_shared_mem_device_pointer;
-							const auto offset =
-								static_cast<
-									intptr_t>(
-									host_ptr) -
-								static_cast<
-									intptr_t>(
-									comm_host_base);
-							resp.value =
-								static_cast<uintptr_t>(
-									static_cast<intptr_t>(
-										comm_device_base) +
-									offset);
+							// Host-side lookups return pointers into the
+							// shared-memory segment. Translate them with this
+							// process's segment base so the resulting device
+							// pointer is valid in this process only.
+							const auto seg_host_base =
+								ctx->shm_host_base;
+							const auto seg_device_base =
+								ctx->shm_device_base;
+							const bool in_segment =
+								seg_device_base != 0 &&
+								host_ptr >= seg_host_base &&
+								host_ptr <
+									seg_host_base +
+										ctx->shm_size;
+							if (in_segment) {
+								const auto offset =
+									static_cast<
+										intptr_t>(
+										host_ptr) -
+									static_cast<
+										intptr_t>(
+										seg_host_base);
+								resp.value =
+									static_cast<uintptr_t>(
+										static_cast<intptr_t>(
+											seg_device_base) +
+										offset);
+							} else {
+								// A host pointer outside the registered
+								// segment cannot be dereferenced by the
+								// device; fail explicitly instead of handing
+								// a bogus address to the kernel.
+								SPDLOG_WARN(
+									"CUDA: map lookup returned pointer {:x} outside the shm segment",
+									host_ptr);
+								resp.value = 0;
+							}
 						}
 					}
 					SPDLOG_DEBUG(
@@ -384,18 +403,12 @@ void cuda_module_destroyer(CUmodule ptr)
 
 std::optional<std::unique_ptr<cuda::CUDAContext>> create_cuda_context()
 {
-	SPDLOG_INFO("Initializing CUDA shared memory");
-	auto *cuda_shared_mem =
-		shm_holder.global_shared_memory.get_cuda_comm_shared_mem();
-	if (!cuda_shared_mem) {
-		SPDLOG_ERROR(
-			"CUDA shared communication memory not initialized in shared segment");
+	SPDLOG_INFO("Initializing per-process CUDA communication memory");
+	auto cuda_ctx = std::make_optional(
+		std::make_unique<cuda::CUDAContext>());
+	if ((*cuda_ctx)->cuda_shared_mem == nullptr) {
 		return std::nullopt;
 	}
-	memset(cuda_shared_mem, 0, sizeof(*cuda_shared_mem));
-
-	auto cuda_ctx = std::make_optional(
-		std::make_unique<cuda::CUDAContext>(cuda_shared_mem));
 
 	SPDLOG_INFO("CUDA context created");
 	return cuda_ctx;
@@ -403,28 +416,58 @@ std::optional<std::unique_ptr<cuda::CUDAContext>> create_cuda_context()
 CUDAContext::~CUDAContext()
 {
 	SPDLOG_INFO("Destructing CUDAContext");
+	if (cuda_shared_mem != nullptr) {
+		cudaFreeHost(cuda_shared_mem);
+		cuda_shared_mem = nullptr;
+	}
 }
-CUDAContext::CUDAContext(cuda::CommSharedMem *mem)
-	: cuda_shared_mem(mem), cuda_shared_mem_device_pointer(0)
-
+CUDAContext::CUDAContext()
+	: cuda_shared_mem(nullptr), cuda_shared_mem_device_pointer(0),
+	  shm_host_base(0), shm_size(0), shm_device_base(0)
 {
-	// Move CommSharedMem from the agent’s local memory to shared memory to
-	// improve performance.
+	// Allocate a mailbox that belongs to this process only. Unlike the
+	// previous design, it must not live in the shared shm segment: two agent
+	// processes would otherwise poll and answer the same requests, and the
+	// response pointers (which are per-process virtual addresses) would be
+	// handed to the wrong CUDA context.
+	void *host_ptr = nullptr;
+	cudaError_t err = cudaHostAlloc(&host_ptr, sizeof(cuda::CommSharedMem),
+					cudaHostAllocMapped);
+	if (err != cudaSuccess || host_ptr == nullptr) {
+		SPDLOG_ERROR("cudaHostAlloc for CommSharedMem failed: {}",
+			     cudaGetErrorString(err));
+		return;
+	}
+	cuda_shared_mem = static_cast<cuda::CommSharedMem *>(host_ptr);
+	memset(cuda_shared_mem, 0, sizeof(*cuda_shared_mem));
+
 	void *device_ptr = nullptr;
-	auto err = cudaHostGetDevicePointer(&device_ptr,
-					    (void *)cuda_shared_mem, 0);
+	err = cudaHostGetDevicePointer(&device_ptr, host_ptr, 0);
 	if (err != cudaSuccess) {
 		SPDLOG_ERROR(
 			"cudaHostGetDevicePointer failed for CommSharedMem: {}",
 			cudaGetErrorString(err));
-		throw std::runtime_error(
-			"Unable to get device pointer for CommSharedMem");
+		cudaFreeHost(host_ptr);
+		cuda_shared_mem = nullptr;
+		return;
 	}
 	cuda_shared_mem_device_pointer =
 		reinterpret_cast<uintptr_t>(device_ptr);
 	set_cuda_shared_mem_device_pointer(cuda_shared_mem_device_pointer);
+
+	// Record this process's view of the shm segment. Host pointers returned
+	// by map lookups live inside it and must be rebased on shm_device_base.
+	auto &shm = shm_holder.global_shared_memory;
+	shm_host_base = shm.get_segment_base();
+	shm_size = shm.get_segment_size();
+	shm_device_base = shm.get_cuda_segment_device_base();
+	if (shm_device_base == 0) {
+		SPDLOG_WARN(
+			"shm segment is not registered for the device; GPU map lookups may fail");
+	}
+
 	SPDLOG_INFO("CommSharedMem host {:p} mapped to device {:p}",
-		    (void *)cuda_shared_mem, device_ptr);
+		    host_ptr, device_ptr);
 }
 
 } // namespace cuda
