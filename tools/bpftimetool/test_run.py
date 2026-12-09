@@ -26,6 +26,13 @@ PROGRAM = {
         "type": 1, "cnt": 4, "insns": INSNS.hex(), "attach_fds": [],
     },
 }
+INVALID_PROGRAM = {
+    "type": "bpf_prog_handler",
+    "name": "run_test_invalid_opcode",
+    "attr": {
+        "type": 1, "cnt": 1, "insns": "ff00000000000000", "attach_fds": [],
+    },
+}
 
 
 def check_json_round_trip(cli, env, data, shm_path):
@@ -153,11 +160,28 @@ def main():
                     assert f"Return value: {count}\n" in result.stdout, result.stdout
                 result = run(cli, env, "run", "7", "--repeat=3", name, cwd=directory)
                 assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
+            # A directory opens successfully with ifstream on Linux but
+            # tellg() returns -1; reject it instead of crashing on resize.
+            result = run(cli, env, "run", "7", directory)
+            assert result.returncode == 1, (result.returncode, result.stdout)
+            assert "is a directory" in result.stdout, result.stdout
+            assert "Time taken:" not in result.stdout, result.stdout
             result = run(cli, env, "run", "7", str(data), "repeat", "3", "type", "INTERPRET")
             assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
             result = run(cli, env, "run", "7", str(data), "type", "AOT")
             assert result.returncode == 1 and "AOT instructions not found" in result.stdout, result.stdout
             check_json_round_trip(cli, env, data, shm_path)
+
+            # An invalid opcode must fail load/exec instead of exiting 0
+            # with a bogus "Return value:".
+            result = run(cli, env, "load", "10", json.dumps(INVALID_PROGRAM))
+            assert result.returncode == 0, result.stdout
+            for run_type in ("INTERPRET", "JIT"):
+                result = run(cli, env, "run", "10", str(data), "type", run_type)
+                assert result.returncode == 1, (run_type, result.returncode, result.stdout)
+                assert "Return value:" not in result.stdout, result.stdout
+                assert "Time taken:" not in result.stdout, result.stdout
+
         finally:
             result = run(cli, env, "remove")
             assert result.returncode == 0, result.stdout
