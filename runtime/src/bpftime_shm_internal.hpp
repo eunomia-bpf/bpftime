@@ -317,7 +317,7 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 	}
 };
 
-using shm_thread_tls_table = atomic_thread_tls_table<65536>;
+using shm_thread_tls_table = atomic_thread_tls_table<8192>;
 
 // global bpftime share memory
 class bpftime_shm {
