@@ -16,6 +16,7 @@
 #include "bpftime_shm.hpp"
 #include <cerrno>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 extern "C" {
@@ -66,6 +67,10 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 				.max_ents = 2,
 				.flags = 0 }) >= 0);
 
+	// The helpers run inside bpftime_prog_exec, which holds the MPK write
+	// window; calling them directly, the test opens that window itself.
+	std::optional<shm_write_window_guard> shm_window(std::in_place);
+
 	uint32_t key = 7;
 	uint64_t value = 0x1122334455667788ULL;
 	const uint64_t key_arg = (uint64_t)(uintptr_t)&key;
@@ -96,6 +101,7 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 	REQUIRE(bpftime_map_delete_elem_helper(lru_hash_fd, key_arg, 0, 0, 0) ==
 		0);
 
+	shm_window.reset();
 	bpftime_destroy_global_shm();
 }
 
@@ -152,6 +158,9 @@ TEST_CASE("map helpers leave the host errno untouched", "[map_helpers]")
 				.max_ents = 4,
 				.flags = 0 }) >= 0);
 
+	// Same MPK write window bpftime_prog_exec holds around helpers.
+	std::optional<shm_write_window_guard> shm_window(std::in_place);
+
 	uint32_t absent_key = 3;
 	uint64_t value = 0;
 	const uint64_t key_arg = (uint64_t)(uintptr_t)&absent_key;
@@ -196,6 +205,7 @@ TEST_CASE("map helpers leave the host errno untouched", "[map_helpers]")
 						     true) == nullptr);
 	REQUIRE(errno == ENOENT);
 
+	shm_window.reset();
 	bpftime_destroy_global_shm();
 }
 TEST_CASE("map helpers reject a map argument above INT_MAX",
