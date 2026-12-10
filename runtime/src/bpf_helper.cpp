@@ -67,6 +67,10 @@
 #define PATH_MAX 4096
 
 using namespace std;
+namespace bpftime
+{
+thread_local const perf_sample_override *current_perf_sample_override = nullptr;
+} // namespace bpftime
 bpftime::bpf_attach_ctx &get_global_attach_ctx();
 __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
 {
@@ -207,6 +211,21 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 				      &copied) == KERN_SUCCESS &&
 	       copied == size;
 #elif __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+		if (ov->stack_data != nullptr && ov->stack_len > 0 &&
+		    addr >= ov->stack_rsp && size <= ov->stack_len &&
+		    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
+			memcpy(dst, ov->stack_data + (addr - ov->stack_rsp),
+			       size);
+			return true;
+		}
+		struct iovec local = { dst, size };
+		struct iovec remote = { const_cast<void *>(src), size };
+		return syscall(SYS_process_vm_readv, ov->pid, &local, 1,
+			       &remote, 1, 0) == (ssize_t)size;
+	}
 	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
 							  getpid();
 	const auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot)
@@ -281,9 +300,39 @@ int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 		       0 :
 		       -EFAULT;
 #else
+#if __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		const uintptr_t addr = static_cast<uintptr_t>(ptr);
+		const size_t sz = static_cast<size_t>(size);
+		if (ov->stack_data != nullptr && ov->stack_len > 0 &&
+		    addr >= ov->stack_rsp && sz <= ov->stack_len &&
+		    (addr - ov->stack_rsp) <= (ov->stack_len - sz)) {
+			memcpy((void *)dst,
+			       ov->stack_data + (addr - ov->stack_rsp), sz);
+			return 0;
+		}
+		struct iovec local = { (void *)dst, sz };
+		struct iovec remote = { (void *)ptr, sz };
+		return syscall(SYS_process_vm_readv, ov->pid, &local, 1,
+			       &remote, 1, 0) == (ssize_t)sz ?
+			       0 :
+			       -EFAULT;
+	}
+#endif
 	memcpy((void *)dst, (void *)ptr, (size_t)size);
 	return 0;
 #endif
+}
+
+int64_t bpftime_probe_read_kernel(uint64_t dst, int64_t size, uint64_t ptr,
+				  uint64_t a4, uint64_t a5)
+{
+	const auto *saved = bpftime::current_perf_sample_override;
+	bpftime::current_perf_sample_override = nullptr;
+	int64_t res = bpftime_probe_read(dst, size, ptr, a4, a5);
+	bpftime::current_perf_sample_override = saved;
+	return res;
 }
 
 #if defined(ENABLE_PROBE_WRITE_CHECK) || defined(ENABLE_PROBE_READ_CHECK)
@@ -565,6 +614,12 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		return (static_cast<uint64_t>(static_cast<uint32_t>(ov->pid))
+			<< 32) |
+		       static_cast<uint32_t>(ov->tid);
+	}
 	// If registering the fork handler failed, the cache is still the
 	// parent's after a fork, so read the identity directly. The probe
 	// access cache above falls back the same way. This exceptional path
@@ -759,6 +814,12 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	}();
 	if (tpbase_offset != SIZE_MAX) {
 		void *thread_pointer = __builtin_thread_pointer();
+		if (const auto *ov = bpftime::current_perf_sample_override;
+		    ov != nullptr) {
+			thread_pointer =
+				reinterpret_cast<void *>(static_cast<uintptr_t>(
+					ov->fsbase));
+		}
 		memcpy(task + tpbase_offset, &thread_pointer,
 		       sizeof(thread_pointer));
 	}
@@ -894,6 +955,12 @@ read_current_comm_fallback(uint64_t buf, uint64_t size)
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->comm != nullptr) {
+		bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size,
+				  ov->comm);
+		return 0;
+	}
 #if __linux__
 	// If the fork handler could not be registered, a forked child might keep
 	// an in-progress once word, so bypass the cache and resolve every call
@@ -1968,7 +2035,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read_kernel,
 			    .name = "bpf_probe_read_kernel",
-			    .fn = (void *)bpftime_probe_read,
+			    .fn = (void *)bpftime_probe_read_kernel,
 		    } },
 		  { BPF_FUNC_probe_read_user,
 		    bpftime_helper_info{

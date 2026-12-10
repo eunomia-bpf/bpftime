@@ -172,6 +172,125 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
+// Fixed-capacity, lock-free (pid, tid) -> TLS base (fsbase/tpidr_el0) table in
+// shared memory so an out-of-process perf_event sampler can resolve target
+// thread TLS without signals, locks, or extra threads in the target process.
+template <std::size_t Capacity> struct atomic_thread_tls_table {
+	static_assert((Capacity & (Capacity - 1)) == 0,
+		      "Capacity must be a power of two");
+	static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+		      "TLS slots need lock-free 64-bit atomics in SHM");
+	static constexpr std::uint64_t BUSY_KEY = std::uint64_t(1) << 63;
+	static constexpr std::size_t PROBE_LIMIT = 16;
+
+	struct slot_t {
+		std::atomic<std::uint64_t> pid_tid{ 0 };
+		std::atomic<std::uint64_t> fsbase{ 0 };
+	};
+	slot_t slots[Capacity]{};
+
+	static std::uint64_t make_key(int pid, int tid) noexcept
+	{
+		return (static_cast<std::uint64_t>(
+				static_cast<std::uint32_t>(pid))
+			<< 32) |
+		       static_cast<std::uint32_t>(tid);
+	}
+	static std::size_t hash_tid(int tid) noexcept
+	{
+		return (static_cast<std::uint32_t>(tid) * 2654435761u) &
+		       (Capacity - 1);
+	}
+
+	bool upsert(int pid, int tid, std::uint64_t fsbase) noexcept
+	{
+		if (pid <= 0 || tid <= 0 || fsbase == 0)
+			return false;
+		const std::uint64_t key = make_key(pid, tid);
+		const std::size_t base = hash_tid(tid);
+		for (int pass = 0; pass < 2; ++pass) {
+			for (std::size_t i = 0; i < PROBE_LIMIT; ++i) {
+				auto &s = slots[(base + i) & (Capacity - 1)];
+				std::uint64_t cur = s.pid_tid.load(
+					std::memory_order_acquire);
+				if (cur == key)
+					return true;
+				if (cur == 0) {
+					if (s.pid_tid.compare_exchange_strong(
+						    cur, BUSY_KEY,
+						    std::memory_order_acq_rel,
+						    std::memory_order_acquire)) {
+						s.fsbase.store(
+							fsbase,
+							std::memory_order_relaxed);
+						s.pid_tid.store(
+							key,
+							std::memory_order_release);
+						return true;
+					}
+					if (cur == key)
+						return true;
+				}
+			}
+			// Reclaim stale slots from exited processes in this probe window.
+			for (std::size_t i = 0; i < PROBE_LIMIT; ++i) {
+				auto &s = slots[(base + i) & (Capacity - 1)];
+				std::uint64_t cur = s.pid_tid.load(
+					std::memory_order_acquire);
+				if (cur == 0 || cur == BUSY_KEY)
+					continue;
+				int slot_pid = static_cast<int>(cur >> 32);
+#if defined(__unix__) || defined(__APPLE__)
+				if (::kill(slot_pid, 0) != 0 && errno == ESRCH) {
+					s.pid_tid.compare_exchange_strong(
+						cur, 0,
+						std::memory_order_acq_rel,
+						std::memory_order_acquire);
+				}
+#endif
+			}
+		}
+		return false;
+	}
+
+	void remove(int pid, int tid) noexcept
+	{
+		if (pid <= 0 || tid <= 0)
+			return;
+		const std::uint64_t key = make_key(pid, tid);
+		const std::size_t base = hash_tid(tid);
+		for (std::size_t i = 0; i < PROBE_LIMIT; ++i) {
+			auto &s = slots[(base + i) & (Capacity - 1)];
+			std::uint64_t cur =
+				s.pid_tid.load(std::memory_order_acquire);
+			if (cur == key) {
+				s.pid_tid.compare_exchange_strong(
+					cur, 0, std::memory_order_acq_rel,
+					std::memory_order_acquire);
+				return;
+			}
+		}
+	}
+
+	std::uint64_t lookup(int pid, int tid) const noexcept
+	{
+		if (pid <= 0 || tid <= 0)
+			return 0;
+		const std::uint64_t key = make_key(pid, tid);
+		const std::size_t base = hash_tid(tid);
+		for (std::size_t i = 0; i < PROBE_LIMIT; ++i) {
+			const auto &s = slots[(base + i) & (Capacity - 1)];
+			std::uint64_t cur =
+				s.pid_tid.load(std::memory_order_acquire);
+			if (cur == key)
+				return s.fsbase.load(std::memory_order_relaxed);
+		}
+		return 0;
+	}
+};
+
+using shm_thread_tls_table = atomic_thread_tls_table<8192>;
+
 // global bpftime share memory
 class bpftime_shm {
 	std::optional<std::function<void(bool)>> mock_setter;
@@ -194,6 +313,7 @@ class bpftime_shm {
 
 	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
+	shm_thread_tls_table *thread_tls_table = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
@@ -381,6 +501,13 @@ public:
 	// Create a software perf event instance, with the specified fd
 	int add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    int64_t config);
+	int configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled);
+	void register_thread_tls(int pid, int tid, uint64_t fsbase);
+	void unregister_thread_tls(int pid, int tid);
+	uint64_t lookup_thread_tls(int pid, int tid) const;
 
 	// add replace function fd
 	int add_uprobe_override(int fd, int pid, const char *name,

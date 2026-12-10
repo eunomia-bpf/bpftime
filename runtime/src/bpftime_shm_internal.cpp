@@ -394,6 +394,48 @@ int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    segment);
 }
 
+int bpftime_shm::configure_software_perf_event(int fd,
+					       uint64_t sample_period_or_freq,
+					       bool is_freq, int target_pid,
+					       bool initially_enabled)
+{
+	shm_write_window_guard shm_window(*this);
+	if (!manager || !is_software_perf_event_handler_fd(fd))
+		return -EINVAL;
+	auto &handler =
+		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
+	auto &sw = std::get<software_perf_event_shared_ptr>(handler.data);
+	if (!sw)
+		return -EINVAL;
+	sw->sample_period_or_freq = sample_period_or_freq;
+	sw->is_freq = is_freq;
+	sw->target_pid = target_pid;
+	if (initially_enabled)
+		handler.enable();
+	else
+		handler.disable();
+	return 0;
+}
+
+void bpftime_shm::register_thread_tls(int pid, int tid, uint64_t fsbase)
+{
+	shm_write_window_guard shm_window(*this);
+	if (thread_tls_table)
+		thread_tls_table->upsert(pid, tid, fsbase);
+}
+
+void bpftime_shm::unregister_thread_tls(int pid, int tid)
+{
+	shm_write_window_guard shm_window(*this);
+	if (thread_tls_table)
+		thread_tls_table->remove(pid, tid);
+}
+
+uint64_t bpftime_shm::lookup_thread_tls(int pid, int tid) const
+{
+	return thread_tls_table ? thread_tls_table->lookup(pid, tid) : 0;
+}
+
 int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
@@ -905,6 +947,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
 					    "bpftime_vcpu_locks")
 				     .first;
+		thread_tls_table = seg_mgr->find_no_lock<shm_thread_tls_table>(
+						  "bpftime_thread_tls_table")
+					   .first;
 		if (vcpu_locks == nullptr) {
 			SPDLOG_WARN(
 				"vCPU slots missing from shared memory; the segment "
@@ -946,6 +991,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		thread_tls_table =
+			shm_find_or_construct<shm_thread_tls_table>(
+				segment, "bpftime_thread_tls_table");
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -981,6 +1029,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		thread_tls_table = shm_construct<shm_thread_tls_table>(
+			segment, "bpftime_thread_tls_table");
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm

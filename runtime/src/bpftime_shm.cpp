@@ -610,6 +610,31 @@ int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
 	return shm.add_software_perf_event(fd, cpu, sample_type, config);
 }
 
+int bpftime_configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled)
+{
+	return shm_holder.global_shared_memory.configure_software_perf_event(
+		fd, sample_period_or_freq, is_freq, target_pid,
+		initially_enabled);
+}
+
+void bpftime_register_thread_tls(int pid, int tid, uint64_t fsbase)
+{
+	shm_holder.global_shared_memory.register_thread_tls(pid, tid, fsbase);
+}
+
+void bpftime_unregister_thread_tls(int pid, int tid)
+{
+	shm_holder.global_shared_memory.unregister_thread_tls(pid, tid);
+}
+
+uint64_t bpftime_lookup_thread_tls(int pid, int tid)
+{
+	return shm_holder.global_shared_memory.lookup_thread_tls(pid, tid);
+}
+
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {

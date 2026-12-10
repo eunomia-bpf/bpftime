@@ -150,6 +150,18 @@ class base_attach_manager;
 class handler_manager;
 class bpftime_prog;
 
+struct perf_sample_override {
+	int pid = 0;
+	int tid = 0;
+	uint64_t fsbase = 0;
+	uint64_t stack_rsp = 0;
+	const uint8_t *stack_data = nullptr;
+	size_t stack_len = 0;
+	const char *comm = nullptr;
+};
+
+extern thread_local const perf_sample_override *current_perf_sample_override;
+
 using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg2, int64_t arg3,
 					  int64_t arg4, int64_t arg5,
@@ -182,6 +194,10 @@ public:
 	// Attach link handlers that are not yet instantiated without resetting
 	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
 	int attach_uninstantiated_handlers(const runtime_config &config);
+	// Instantiate only bpf_prog_handler entries from global SHM without
+	// attaching any uprobes or tracepoints (used by out-of-process perf
+	// event sampling in the collector).
+	int instantiate_progs_from_handlers(const runtime_config &config);
 	// Register an attach implementation. Attach manager will take its
 	// ownership. The third argument is a function that initializes a
 	// corresponding attach private data with the given string.

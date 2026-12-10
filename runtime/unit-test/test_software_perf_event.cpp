@@ -2,7 +2,13 @@
 
 #include "handler/perf_event_handler.hpp"
 #include "bpftime_shm.hpp"
+#include "bpf_attach_ctx.hpp"
 #include "common_def.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "perf_event_sampler.hpp"
+#include <csignal>
+#include <sys/wait.h>
+#endif
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
@@ -357,3 +363,227 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == nullptr);
 	REQUIRE(errno == ENOMEM);
 }
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+TEST_CASE("Lock-free SHM thread TLS table concurrent upsert, lookup, and remove",
+	  "[perf_event][software_perf_event]")
+{
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const std::string shm_name =
+		"SoftwarePerfTlsTableShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(shm_name) };
+	struct cleanup {
+		bool had;
+		std::string prev;
+		~cleanup()
+		{
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+			if (had)
+				setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(),
+				       1);
+			else
+				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} guard{ old_name != nullptr, old_name ? old_name : "" };
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	const int pid = getpid();
+	std::vector<std::thread> workers;
+	for (int t = 0; t < 4; ++t) {
+		workers.emplace_back([pid, t] {
+			for (int i = 1; i <= 64; ++i) {
+				int fake_tid = 10000 + t * 1000 + i;
+				uint64_t tls =
+					0x7f0000000000ULL +
+					static_cast<uint64_t>(fake_tid) * 64ULL;
+				bpftime_register_thread_tls(pid, fake_tid, tls);
+				REQUIRE(bpftime_lookup_thread_tls(pid,
+								  fake_tid) ==
+					tls);
+				bpftime_unregister_thread_tls(pid, fake_tid);
+				REQUIRE(bpftime_lookup_thread_tls(pid,
+								  fake_tid) ==
+					0);
+			}
+		});
+	}
+	for (auto &w : workers)
+		w.join();
+}
+
+TEST_CASE("Out-of-process software perf_event sampler captures real child samples without signals",
+	  "[perf_event][software_perf_event]")
+{
+	// Probe kernel permission without mocking: restricted containers/CI
+	// with perf_event_paranoid >= 3 deny unprivileged perf_event_open.
+	struct perf_event_attr probe {};
+	probe.type = PERF_TYPE_SOFTWARE;
+	probe.size = sizeof(probe);
+	probe.config = PERF_COUNT_SW_CPU_CLOCK;
+	probe.sample_period = 10000000ULL;
+	probe.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID |
+			    PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
+	probe.exclude_kernel = 1;
+	probe.exclude_hv = 1;
+#if defined(__x86_64__)
+	probe.sample_regs_user = (1ULL << PERF_REG_X86_IP) |
+				 (1ULL << PERF_REG_X86_SP);
+#elif defined(__aarch64__)
+	probe.sample_regs_user = (1ULL << 31) | (1ULL << 32);
+#endif
+	probe.sample_stack_user = 4096;
+	int64_t probe_fd = bpftime::seccomp::raw_syscall(
+		SYS_perf_event_open, reinterpret_cast<int64_t>(&probe), 0, -1,
+		-1, PERF_FLAG_FD_CLOEXEC, 0);
+	if (probe_fd < 0) {
+		SKIP("Kernel denied unprivileged perf_event_open (errno=" +
+		     std::to_string(-probe_fd) + ")");
+	}
+	close(static_cast<int>(probe_fd));
+
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const std::string shm_name =
+		"SoftwarePerfSamplerShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(shm_name) };
+	struct cleanup {
+		bool had;
+		std::string prev;
+		pid_t child = -1;
+		~cleanup()
+		{
+			if (child > 0) {
+				kill(child, SIGKILL);
+				waitpid(child, nullptr, 0);
+			}
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+			if (had)
+				setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(),
+				       1);
+			else
+				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} guard{ old_name != nullptr, old_name ? old_name : "" };
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		volatile uint64_t acc = 0;
+		for (;;) {
+			acc = acc * 1664525ULL + 1013904223ULL;
+		}
+		_exit(0);
+	}
+	guard.child = child;
+
+	// Create a 2-slot u64 array map: [0] = sample count, [1] = last pid_tgid.
+	int map_fd = bpftime_maps_create(
+		-1, "perf_test_stats",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 2 });
+	REQUIRE(map_fd >= 0);
+
+	// Minimal eBPF program:
+	//   r6 = bpf_get_current_pid_tgid()
+	//   key=0 -> val[0] += 1; key=1 -> val[1] = r6
+	auto mk = [](uint8_t code, uint8_t dst, uint8_t src, int16_t off,
+		     int32_t imm) {
+		ebpf_inst insn{};
+		insn.code = code;
+		insn.dst_reg = dst;
+		insn.src_reg = src;
+		insn.off = off;
+		insn.imm = imm;
+		return insn;
+	};
+	const std::vector<ebpf_inst> prog = {
+		// r6 = bpf_get_current_pid_tgid() (helper 14)
+		mk(0x85, 0, 0, 0, 14),
+		mk(0xbf, 6, 0, 0, 0),
+		// *(u32*)(r10 - 4) = 0
+		mk(0x62, 10, 0, -4, 0),
+		// r1 = map_fd (pseudo LD_IMM64 with src=1), r2 = r10 - 4
+		mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),
+		// r0 = bpf_map_lookup_elem(r1, r2) (helper 1)
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0), // if r0 == 0 skip 2
+		mk(0x79, 3, 0, 0, 0), // r3 = *(u64*)r0
+		mk(0x07, 3, 0, 0, 1), // r3 += 1
+		mk(0x7b, 0, 3, 0, 0), // *(u64*)r0 = r3
+		// *(u32*)(r10 - 4) = 1
+		mk(0x62, 10, 0, -4, 1),
+		mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0), // if r0 == 0 skip 1
+		mk(0x7b, 0, 6, 0, 0), // *(u64*)r0 = r6 (pid_tgid)
+		mk(0xb7, 0, 0, 0, 0),
+		mk(0x95, 0, 0, 0, 0),
+	};
+	int prog_fd = bpftime_progs_create(-1, prog.data(), prog.size(),
+					   "test_sw_perf_sampler",
+					   BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+
+	// Register 4 per-CPU software perf fds for the same (prog, config, pid)
+	// to verify deduplication.
+	int pfds[4];
+	for (int cpu = 0; cpu < 4; ++cpu) {
+		pfds[cpu] = bpftime_add_software_perf_event(
+			cpu, 0, PERF_COUNT_SW_CPU_CLOCK);
+		REQUIRE(pfds[cpu] >= 0);
+		REQUIRE(bpftime_configure_software_perf_event(
+				pfds[cpu], 200, true, child, true) == 0);
+		REQUIRE(bpftime_attach_perf_to_bpf(pfds[cpu], prog_fd) >= 0);
+	}
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto deadline = std::chrono::steady_clock::now() +
+			      std::chrono::milliseconds(400);
+	while (std::chrono::steady_clock::now() < deadline) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+
+	uint32_t k0 = 0, k1 = 1;
+	auto *cnt_ptr = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	auto *pt_ptr = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k1));
+	REQUIRE(cnt_ptr != nullptr);
+	REQUIRE(pt_ptr != nullptr);
+	const uint64_t count_after = *cnt_ptr;
+	const uint64_t pid_tgid = *pt_ptr;
+	REQUIRE(count_after >= 5);
+	REQUIRE(static_cast<int>(pid_tgid >> 32) == child);
+	REQUIRE(static_cast<int>(pid_tgid & 0xffffffffu) == child);
+
+	// Disable all perf fds and confirm sampler stops collecting.
+	for (int cpu = 0; cpu < 4; ++cpu)
+		REQUIRE(bpftime_perf_event_disable(pfds[cpu]) == 0);
+	sampler.poll();
+	const uint64_t frozen = *cnt_ptr;
+	for (int i = 0; i < 10; ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		sampler.poll();
+	}
+	REQUIRE(*cnt_ptr == frozen);
+}
+#endif

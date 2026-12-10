@@ -693,4 +693,24 @@ void bpf_attach_ctx::reset_instantiated_state_unlocked()
 	instantiated_handlers.clear();
 }
 
+int bpf_attach_ctx::instantiate_progs_from_handlers(
+	const runtime_config &config)
+{
+	const handler_manager *manager =
+		shm_holder.global_shared_memory.get_manager();
+	if (!manager)
+		return -1;
+	for (int i = 0; i < (int)manager->size(); i++) {
+		if (!manager->is_allocated(i) ||
+		    instantiated_handlers.contains(i) ||
+		    !std::holds_alternative<bpf_prog_handler>(
+			    manager->get_handler(i)))
+			continue;
+		(void)instantiate_prog_handler_at(
+			i, std::get<bpf_prog_handler>(manager->get_handler(i)),
+			config);
+	}
+	return 0;
+}
+
 } // namespace bpftime

@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <random>
 #include <string_view>
 #include <thread>
@@ -913,6 +914,13 @@ static void bpftime_agent_main_impl(const gchar *data,
 				init_fail();
 				return;
 			}
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+			bpftime_register_thread_tls(
+				getpid(),
+				static_cast<int>(syscall(SYS_gettid)),
+				static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+					__builtin_thread_pointer())));
+#endif
 			recorded_alive_pid = true;
 			shm_lock.reset();
 			start_agent_ipc_server_once();
@@ -996,6 +1004,81 @@ dlopen(const char *filename, int flags)
 	errno = saved_errno;
 	return handle;
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+namespace
+{
+struct bpftime_tls_reg_arg {
+	void *(*start_routine)(void *);
+	void *arg;
+};
+
+static pthread_key_t bpftime_tls_cleanup_key;
+static pthread_once_t bpftime_tls_cleanup_once = PTHREAD_ONCE_INIT;
+
+static void bpftime_tls_cleanup_dtor(void *val)
+{
+	const int tid = static_cast<int>(reinterpret_cast<intptr_t>(val));
+	if (tid > 0 && getpid() == agent_init_pid.load(std::memory_order_acquire) &&
+	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY) {
+		bpftime_unregister_thread_tls(getpid(), tid);
+	}
+}
+
+static void bpftime_tls_cleanup_init()
+{
+	(void)pthread_key_create(&bpftime_tls_cleanup_key,
+				 bpftime_tls_cleanup_dtor);
+}
+
+static void *bpftime_pthread_tls_trampoline(void *raw)
+{
+	auto *ctx = static_cast<bpftime_tls_reg_arg *>(raw);
+	auto fn = ctx->start_routine;
+	void *arg = ctx->arg;
+	delete ctx;
+	if (getpid() == agent_init_pid.load(std::memory_order_acquire) &&
+	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY) {
+		const int pid = getpid();
+		const int tid = static_cast<int>(syscall(SYS_gettid));
+		bpftime_register_thread_tls(
+			pid, tid,
+			static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+				__builtin_thread_pointer())));
+		pthread_once(&bpftime_tls_cleanup_once,
+			     bpftime_tls_cleanup_init);
+		(void)pthread_setspecific(
+			bpftime_tls_cleanup_key,
+			reinterpret_cast<void *>(static_cast<intptr_t>(tid)));
+	}
+	return fn(arg);
+}
+} // namespace
+
+extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+			      void *(*start_routine)(void *), void *arg)
+{
+	using pthread_create_fn_t = int (*)(pthread_t *, const pthread_attr_t *,
+					    void *(*)(void *), void *);
+	static auto real_pthread_create = reinterpret_cast<pthread_create_fn_t>(
+		dlsym(RTLD_NEXT, "pthread_create"));
+	if (!real_pthread_create)
+		return EAGAIN;
+	if (getpid() != agent_init_pid.load(std::memory_order_acquire) ||
+	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != AGENT_READY) {
+		return real_pthread_create(thread, attr, start_routine, arg);
+	}
+	auto *wrap = new (std::nothrow) bpftime_tls_reg_arg{ start_routine,
+							     arg };
+	if (!wrap)
+		return real_pthread_create(thread, attr, start_routine, arg);
+	int rc = real_pthread_create(thread, attr,
+				     bpftime_pthread_tls_trampoline, wrap);
+	if (rc != 0)
+		delete wrap;
+	return rc;
+}
+#endif
 #endif
 
 // using definition for libbpf for syscall issues
