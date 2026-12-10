@@ -317,6 +317,7 @@ class software_perf_event_sampler {
 		entries_.clear();
 		prev_cpu_ticks_.clear();
 		idle_scans_.clear();
+		missing_tls_logged_pids_.clear();
 	}
 
 	template <typename SpecVec> void reconcile_threads(const SpecVec &specs)
@@ -620,6 +621,11 @@ class software_perf_event_sampler {
 		const int tid = sample_tid ? static_cast<int>(sample_tid) :
 					     e.tid;
 		const uint64_t fsbase = bpftime_lookup_thread_tls(pid, tid);
+		if (fsbase == 0 && missing_tls_logged_pids_.insert(pid).second) {
+			SPDLOG_WARN(
+				"software_perf_event_sampler: missing thread TLS fsbase for pid={} tid={}",
+				pid, tid);
+		}
 
 		perf_sample_override ov;
 		ov.pid = pid;
@@ -690,6 +696,7 @@ class software_perf_event_sampler {
 	std::unordered_map<tid_key, perf_tid_entry, tid_key_hash> entries_;
 	std::unordered_map<int, uint64_t> prev_cpu_ticks_;
 	std::unordered_map<int, uint32_t> idle_scans_;
+	std::unordered_set<int> missing_tls_logged_pids_;
 	bool has_polled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{};
 	std::chrono::steady_clock::time_point last_reconcile_{};

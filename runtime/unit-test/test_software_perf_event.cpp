@@ -586,4 +586,30 @@ TEST_CASE("Out-of-process software perf_event sampler captures real child sample
 	}
 	REQUIRE(*cnt_ptr == frozen);
 }
+
+TEST_CASE("atomic_thread_tls_table reclaims exited threads of live process",
+	  "[perf_event]")
+{
+	bpftime::atomic_thread_tls_table<64> tbl;
+	const int self_pid = getpid();
+	std::vector<int> dead_tids;
+	dead_tids.reserve(64);
+	for (int i = 0; i < 64; ++i) {
+		int tid = 0;
+		std::thread t([&] {
+			tid = static_cast<int>(syscall(SYS_gettid));
+		});
+		t.join();
+		REQUIRE(tid > 0);
+		dead_tids.push_back(tid);
+		REQUIRE(tbl.upsert(self_pid, tid,
+				   0x7f0000000000ULL +
+					   static_cast<uint64_t>(i)));
+	}
+	// All 64 slots are occupied by exited threads belonging to our live PID.
+	// Inserting our live thread must reclaim dead thread slots via tgkill.
+	const int live_tid = static_cast<int>(syscall(SYS_gettid));
+	REQUIRE(tbl.upsert(self_pid, live_tid, 0x7fdeadbeef00ULL));
+	REQUIRE(tbl.lookup(self_pid, live_tid) == 0x7fdeadbeef00ULL);
+}
 #endif
