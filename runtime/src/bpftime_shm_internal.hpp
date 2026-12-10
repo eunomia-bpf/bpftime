@@ -17,6 +17,10 @@
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
+#include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/syscall.h>
 #endif
 #include "bpftime_shm.hpp"
 #include <handler/handler_manager.hpp>
@@ -181,7 +185,7 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 	static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
 		      "TLS slots need lock-free 64-bit atomics in SHM");
 	static constexpr std::uint64_t BUSY_KEY = std::uint64_t(1) << 63;
-	static constexpr std::size_t PROBE_LIMIT = 16;
+	static constexpr std::size_t PROBE_LIMIT = 64;
 
 	struct slot_t {
 		std::atomic<std::uint64_t> pid_tid{ 0 };
@@ -213,8 +217,12 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 				auto &s = slots[(base + i) & (Capacity - 1)];
 				std::uint64_t cur = s.pid_tid.load(
 					std::memory_order_acquire);
-				if (cur == key)
+				if (cur == key) {
+					s.fsbase.store(
+						fsbase,
+						std::memory_order_relaxed);
 					return true;
+				}
 				if (cur == 0) {
 					if (s.pid_tid.compare_exchange_strong(
 						    cur, BUSY_KEY,
@@ -228,11 +236,18 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 							std::memory_order_release);
 						return true;
 					}
-					if (cur == key)
+					if (cur == key) {
+						s.fsbase.store(
+							fsbase,
+							std::memory_order_relaxed);
 						return true;
+					}
 				}
 			}
-			// Reclaim stale slots from exited processes in this probe window.
+			// Reclaim stale slots from exited threads/processes in
+			// this probe window (checks exact (pid, tid) on Linux
+			// so exited worker threads of long-lived processes are
+			// reclaimed without blocking).
 			for (std::size_t i = 0; i < PROBE_LIMIT; ++i) {
 				auto &s = slots[(base + i) & (Capacity - 1)];
 				std::uint64_t cur = s.pid_tid.load(
@@ -240,14 +255,27 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 				if (cur == 0 || cur == BUSY_KEY)
 					continue;
 				int slot_pid = static_cast<int>(cur >> 32);
-#if defined(__unix__) || defined(__APPLE__)
-				if (::kill(slot_pid, 0) != 0 && errno == ESRCH) {
+				int slot_tid = static_cast<int>(
+					static_cast<std::uint32_t>(cur));
+				bool dead = false;
+#if defined(__linux__) && defined(SYS_tgkill)
+				dead = (::syscall(SYS_tgkill, slot_pid,
+						  slot_tid, 0) != 0 &&
+					errno == ESRCH);
+#elif defined(__unix__) || defined(__APPLE__)
+				(void)slot_tid;
+				dead = (::kill(slot_pid, 0) != 0 &&
+					errno == ESRCH);
+#else
+				(void)slot_pid;
+				(void)slot_tid;
+#endif
+				if (dead) {
 					s.pid_tid.compare_exchange_strong(
 						cur, 0,
 						std::memory_order_acq_rel,
 						std::memory_order_acquire);
 				}
-#endif
 			}
 		}
 		return false;
@@ -289,7 +317,7 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 	}
 };
 
-using shm_thread_tls_table = atomic_thread_tls_table<8192>;
+using shm_thread_tls_table = atomic_thread_tls_table<65536>;
 
 // global bpftime share memory
 class bpftime_shm {

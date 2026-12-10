@@ -419,16 +419,18 @@ int bpftime_shm::configure_software_perf_event(int fd,
 
 void bpftime_shm::register_thread_tls(int pid, int tid, uint64_t fsbase)
 {
+	if (!thread_tls_table)
+		return;
 	shm_write_window_guard shm_window(*this);
-	if (thread_tls_table)
-		thread_tls_table->upsert(pid, tid, fsbase);
+	thread_tls_table->upsert(pid, tid, fsbase);
 }
 
 void bpftime_shm::unregister_thread_tls(int pid, int tid)
 {
+	if (!thread_tls_table)
+		return;
 	shm_write_window_guard shm_window(*this);
-	if (thread_tls_table)
-		thread_tls_table->remove(pid, tid);
+	thread_tls_table->remove(pid, tid);
 }
 
 uint64_t bpftime_shm::lookup_thread_tls(int pid, int tid) const

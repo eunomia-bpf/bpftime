@@ -799,6 +799,12 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			free(task);
 			return 0;
 		}
+		if (bpftime::current_perf_sample_override == nullptr) {
+			bpftime_register_thread_tls(
+				getpid(), static_cast<int>(syscall(SYS_gettid)),
+				static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+					__builtin_thread_pointer())));
+		}
 	}
 	static const size_t tpbase_offset = [] {
 		const auto &config = bpftime::get_agent_bootstrap_config();

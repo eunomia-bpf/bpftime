@@ -594,6 +594,12 @@ static int refresh_attach_session(const gchar *data)
 		ctx_holder.ctx.reset_instantiated_state();
 		return -EAGAIN;
 	}
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	bpftime_register_thread_tls(
+		getpid(), static_cast<int>(syscall(SYS_gettid)),
+		static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+			__builtin_thread_pointer())));
+#endif
 
 	agent_session_attached = true;
 	agent_init_pid.store(getpid(), std::memory_order_release);
