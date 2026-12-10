@@ -144,7 +144,7 @@ class software_perf_event_sampler {
 		}
 
 		if (entries_.empty() ||
-		    now - last_reconcile_ >= std::chrono::milliseconds(200)) {
+		    now - last_reconcile_ >= std::chrono::milliseconds(500)) {
 			last_reconcile_ = now;
 			(void)ctx_.instantiate_progs_from_handlers(
 				bpftime_get_runtime_config());
@@ -235,6 +235,49 @@ class software_perf_event_sampler {
 		std::fclose(f);
 	}
 
+	static bool read_tid_cpu_ticks(int pid, int tid,
+				       uint64_t &ticks_out) noexcept
+	{
+		char path[64];
+		std::snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid,
+			      tid);
+		FILE *f = std::fopen(path, "r");
+		if (!f)
+			return false;
+		char buf[512];
+		const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+		std::fclose(f);
+		if (n == 0)
+			return false;
+		buf[n] = '\0';
+		// Fields after the closing ')' of comm:
+		// 3:state 4:ppid ... 14:utime 15:stime
+		const char *rp = std::strrchr(buf, ')');
+		if (!rp)
+			return false;
+		const char *p = rp + 1;
+		int field = 3;
+		uint64_t utime = 0;
+		uint64_t stime = 0;
+		while (*p && field <= 15) {
+			while (*p == ' ')
+				++p;
+			if (!*p)
+				break;
+			if (field == 14) {
+				utime = std::strtoull(p, nullptr, 10);
+			} else if (field == 15) {
+				stime = std::strtoull(p, nullptr, 10);
+				ticks_out = utime + stime;
+				return true;
+			}
+			while (*p && *p != ' ')
+				++p;
+			++field;
+		}
+		return false;
+	}
+
 	static void collect_proc_tids(int pid,
 				      std::vector<std::pair<int, int>> &out)
 	{
@@ -272,6 +315,8 @@ class software_perf_event_sampler {
 		for (auto &[_, e] : entries_)
 			close_entry(e);
 		entries_.clear();
+		prev_cpu_ticks_.clear();
+		idle_scans_.clear();
 	}
 
 	template <typename SpecVec> void reconcile_threads(const SpecVec &specs)
@@ -281,10 +326,20 @@ class software_perf_event_sampler {
 			static_cast<size_t>(sysconf(_SC_PAGESIZE));
 		const size_t max_fds = compute_max_fds();
 
-		std::unordered_set<tid_key, tid_key_hash> desired;
+		struct candidate {
+			size_t spec_idx;
+			int pid;
+			int tid;
+			uint64_t delta_ticks;
+		};
+
+		std::unordered_set<tid_key, tid_key_hash> live_keys;
+		std::unordered_set<int> live_tids;
+		std::vector<candidate> candidates;
 		std::vector<std::pair<int, int>> pid_tids;
 
-		for (const auto &spec : specs) {
+		for (size_t si = 0; si < specs.size(); ++si) {
+			const auto &spec = specs[si];
 			pid_tids.clear();
 			if (spec.target_pid > 0) {
 				collect_proc_tids(spec.target_pid, pid_tids);
@@ -302,75 +357,137 @@ class software_perf_event_sampler {
 			}
 			for (const auto &[pid, tid] : pid_tids) {
 				tid_key key{ spec.prog_id, spec.config, tid };
-				desired.insert(key);
-				if (entries_.find(key) != entries_.end())
-					continue;
-				if (entries_.size() >= max_fds)
-					continue;
-
-				struct perf_event_attr pe {};
-				pe.type = PERF_TYPE_SOFTWARE;
-				pe.size = sizeof(pe);
-				pe.config = static_cast<uint64_t>(spec.config);
-				pe.freq = spec.is_freq ? 1 : 0;
-				pe.sample_period =
-					spec.sample_period_or_freq > 0 ?
-						spec.sample_period_or_freq :
-						(spec.is_freq ? 20ULL :
-								50000000ULL);
-				pe.sample_type = PERF_SAMPLE_IP |
-						 PERF_SAMPLE_TID |
-						 PERF_SAMPLE_TIME |
-						 PERF_SAMPLE_REGS_USER |
-						 PERF_SAMPLE_STACK_USER;
-				pe.exclude_kernel = 1;
-				pe.exclude_hv = 1;
-				pe.sample_regs_user = arch_user_regs_mask();
-				pe.sample_stack_user = STACK_SAMPLE_BYTES;
-
-				int64_t fd = seccomp::raw_syscall(
-					SYS_perf_event_open,
-					reinterpret_cast<int64_t>(&pe), tid, -1,
-					-1, PERF_FLAG_FD_CLOEXEC, 0);
-				if (fd < 0)
-					continue;
-
-				const size_t data_size = DATA_PAGES * page_size;
-				const size_t mmap_len = page_size + data_size;
-				int64_t map_ret = seccomp::raw_syscall(
-					SYS_mmap, 0,
-					static_cast<int64_t>(mmap_len),
-					PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-					0);
-				if (map_ret < 0 && map_ret > -4096) {
-					(void)seccomp::raw_syscall(
-						SYS_close, fd, 0, 0, 0, 0, 0);
-					continue;
-				}
-				perf_tid_entry e;
-				e.fd = static_cast<int>(fd);
-				e.pid = pid;
-				e.tid = tid;
-				e.prog_id = spec.prog_id;
-				e.sample_period = spec.is_freq ?
-							  0 :
-							  pe.sample_period;
-				e.mmap_base =
-					reinterpret_cast<void *>(map_ret);
-				e.mmap_len = mmap_len;
-				e.data_size = data_size;
-				read_comm(pid, tid, e.comm);
-				entries_.emplace(key, e);
+				live_keys.insert(key);
+				live_tids.insert(tid);
+				candidates.push_back(
+					candidate{ si, pid, tid, 0 });
 			}
 		}
 
+		// Update per-TID CPU tick deltas so multi-process jobs with
+		// thousands of sleeping threads only spend perf FDs and kernel
+		// mlock budget on CPU-active threads.
+		const bool filter_idle = candidates.size() > 64;
+		std::unordered_map<int, uint64_t> tid_delta;
+		tid_delta.reserve(live_tids.size());
+		for (const auto &c : candidates) {
+			if (tid_delta.find(c.tid) != tid_delta.end())
+				continue;
+			uint64_t ticks = 0;
+			uint64_t delta = 0;
+			if (read_tid_cpu_ticks(c.pid, c.tid, ticks)) {
+				auto it = prev_cpu_ticks_.find(c.tid);
+				if (it != prev_cpu_ticks_.end()) {
+					delta = ticks >= it->second ?
+							(ticks - it->second) :
+							0;
+					it->second = ticks;
+				} else {
+					prev_cpu_ticks_.emplace(c.tid, ticks);
+					// Newly discovered thread with nonzero
+					// CPU already accumulated is eligible.
+					delta = ticks > 0 ? 1 : 0;
+				}
+			}
+			tid_delta.emplace(c.tid, delta);
+			if (delta > 0) {
+				idle_scans_[c.tid] = 0;
+			} else {
+				idle_scans_[c.tid] += 1;
+			}
+		}
+
+		// Prune exited TIDs from tracking maps.
+		for (auto it = prev_cpu_ticks_.begin();
+		     it != prev_cpu_ticks_.end();) {
+			if (live_tids.find(it->first) == live_tids.end()) {
+				idle_scans_.erase(it->first);
+				it = prev_cpu_ticks_.erase(it);
+			} else {
+				++it;
+			}
+		}
+
+		// First reclaim exited and long-idle (3s+ zero CPU ticks) FDs
+		// before opening new ones so hot threads never starve.
 		for (auto it = entries_.begin(); it != entries_.end();) {
-			if (desired.find(it->first) == desired.end()) {
+			const bool gone =
+				live_keys.find(it->first) == live_keys.end();
+			const bool idle_evict =
+				filter_idle &&
+				idle_scans_[it->first.tid] >= 6;
+			if (gone || idle_evict) {
 				close_entry(it->second);
 				it = entries_.erase(it);
 			} else {
 				++it;
 			}
+		}
+
+		// Attach hottest active threads first.
+		for (auto &c : candidates)
+			c.delta_ticks = tid_delta[c.tid];
+		std::sort(candidates.begin(), candidates.end(),
+			  [](const candidate &a, const candidate &b) {
+				  return a.delta_ticks > b.delta_ticks;
+			  });
+
+		for (const auto &c : candidates) {
+			if (filter_idle && c.delta_ticks == 0)
+				break;
+			const auto &spec = specs[c.spec_idx];
+			tid_key key{ spec.prog_id, spec.config, c.tid };
+			if (entries_.find(key) != entries_.end())
+				continue;
+			if (entries_.size() >= max_fds)
+				break;
+
+			struct perf_event_attr pe {};
+			pe.type = PERF_TYPE_SOFTWARE;
+			pe.size = sizeof(pe);
+			pe.config = static_cast<uint64_t>(spec.config);
+			pe.freq = spec.is_freq ? 1 : 0;
+			pe.sample_period =
+				spec.sample_period_or_freq > 0 ?
+					spec.sample_period_or_freq :
+					(spec.is_freq ? 20ULL : 50000000ULL);
+			pe.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID |
+					 PERF_SAMPLE_TIME |
+					 PERF_SAMPLE_REGS_USER |
+					 PERF_SAMPLE_STACK_USER;
+			pe.exclude_kernel = 1;
+			pe.exclude_hv = 1;
+			pe.sample_regs_user = arch_user_regs_mask();
+			pe.sample_stack_user = STACK_SAMPLE_BYTES;
+
+			int64_t fd = seccomp::raw_syscall(
+				SYS_perf_event_open,
+				reinterpret_cast<int64_t>(&pe), c.tid, -1, -1,
+				PERF_FLAG_FD_CLOEXEC, 0);
+			if (fd < 0)
+				continue;
+
+			const size_t data_size = DATA_PAGES * page_size;
+			const size_t mmap_len = page_size + data_size;
+			int64_t map_ret = seccomp::raw_syscall(
+				SYS_mmap, 0, static_cast<int64_t>(mmap_len),
+				PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			if (map_ret < 0 && map_ret > -4096) {
+				(void)seccomp::raw_syscall(SYS_close, fd, 0, 0,
+							   0, 0, 0);
+				break; // mlock/memory limit hit; retry next pass
+			}
+			perf_tid_entry e;
+			e.fd = static_cast<int>(fd);
+			e.pid = c.pid;
+			e.tid = c.tid;
+			e.prog_id = spec.prog_id;
+			e.sample_period = spec.is_freq ? 0 : pe.sample_period;
+			e.mmap_base = reinterpret_cast<void *>(map_ret);
+			e.mmap_len = mmap_len;
+			e.data_size = data_size;
+			read_comm(c.pid, c.tid, e.comm);
+			entries_.emplace(key, e);
 		}
 	}
 
@@ -571,6 +688,8 @@ class software_perf_event_sampler {
 	std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
 	bpf_attach_ctx ctx_;
 	std::unordered_map<tid_key, perf_tid_entry, tid_key_hash> entries_;
+	std::unordered_map<int, uint64_t> prev_cpu_ticks_;
+	std::unordered_map<int, uint32_t> idle_scans_;
 	bool has_polled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{};
 	std::chrono::steady_clock::time_point last_reconcile_{};
