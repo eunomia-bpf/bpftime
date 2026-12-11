@@ -18,8 +18,7 @@ target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTA
 
 if(APPLE)
   # Frida's documented Darwin link set for the static gum library:
-  # Foundation/CoreFoundation frameworks plus libbsm and libresolv. The
-  # 16.1.2 devkit only hard-requires libresolv, but propagate the full set
+  # Foundation/CoreFoundation frameworks plus libbsm and libresolv; propagate
   # publicly so every consumer links standalone across gum versions.
   target_link_libraries(bpftime_frida_uprobe_attach_impl PUBLIC
     "-framework Foundation" "-framework CoreFoundation" bsm resolv)
