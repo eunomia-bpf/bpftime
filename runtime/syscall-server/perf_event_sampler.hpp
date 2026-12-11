@@ -338,7 +338,14 @@ class software_perf_event_sampler {
 	{
 		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
 		return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' ||
-			     v[0] == 't' || v[0] == 'T');
+			     v[0] == 't' || v[0] == 'T' || v[0] == 'a' ||
+			     v[0] == 'A');
+	}
+
+	static bool wall_clock_all_workers() noexcept
+	{
+		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
+		return v && (v[0] == 'a' || v[0] == 'A');
 	}
 
 	static bool raw_vm_read(int pid, uintptr_t remote_addr, void *dst,
@@ -1190,12 +1197,17 @@ class software_perf_event_sampler {
 
 		// Sample all process main threads first so coordinator/driver
 		// processes are never starved by thousands of sleeping worker
-		// threads, then round-robin across secondary worker threads.
+		// threads. For secondary worker threads, default mode (=1)
+		// samples only recently-active threads (idle_scans < 6) so
+		// thousands of idle runtime/RPC pool threads do not flood the
+		// event ring buffer; set BPFTIME_PERF_WALL_CLOCK=all to include
+		// permanently idle worker threads as well.
 		for (const auto &wt : wall_main_targets_) {
 			if (emitted >= MAX_SAMPLES_PER_POLL)
 				break;
 			sample_one(wt);
 		}
+		const bool include_idle_workers = wall_clock_all_workers();
 		if (!wall_worker_targets_.empty() &&
 		    emitted < MAX_SAMPLES_PER_POLL) {
 			const size_t n = wall_worker_targets_.size();
@@ -1203,11 +1215,18 @@ class software_perf_event_sampler {
 				wall_worker_cursor_ = 0;
 			size_t checked = 0;
 			while (checked < n && emitted < MAX_SAMPLES_PER_POLL) {
-				sample_one(wall_worker_targets_
-						   [wall_worker_cursor_]);
+				const auto &wt = wall_worker_targets_
+					[wall_worker_cursor_];
 				wall_worker_cursor_ =
 					(wall_worker_cursor_ + 1) % n;
 				++checked;
+				if (!include_idle_workers) {
+					auto it = idle_scans_.find(wt.tid);
+					if (it == idle_scans_.end() ||
+					    it->second >= 6)
+						continue;
+				}
+				sample_one(wt);
 			}
 		}
 		oncpu_seen_tids_.clear();
