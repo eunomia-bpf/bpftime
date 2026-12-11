@@ -397,6 +397,21 @@ The full rule, the two mutually-exclusive interception paths, and the
 boundary gates are recorded in the rootless dependency boundary sections of
 this file and `attach/README.md`.
 
+### Shared-library injection entry
+
+`libbpftime-syscall-server.so` exports
+`bpftime_syscall_server_main(const char *, int *)` for library injectors.
+The entry selects resident policy `1` so notification workers retain their code.
+It also refreshes configuration before the first explicit startup and runs the
+existing environment-gated initializer on its caller thread. A launcher can load
+with BPFTIME_GO_SECCOMP absent from the injected libc environment, restore its
+real environment, then invoke the entry on the original startup thread before
+application code runs. Workers are created before that thread's filter; later
+application threads inherit it. An already-started runtime skips reinitialization.
+The existing preload constructor keeps its startup behavior. Static launch still
+requires bootstrap TLS/environment setup; static workload callback TLS remains a
+separate host-process contract.
+
 ## Platform compatibility notes
 
 This section collects the non-obvious constraints that keep the runtime
