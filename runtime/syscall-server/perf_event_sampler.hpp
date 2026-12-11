@@ -424,6 +424,17 @@ class software_perf_event_sampler {
 		const int tid_off = discover_self_tid_offset();
 		if (tid_off < 0 || pid <= 0)
 			return 0;
+		// Collect live TIDs of pid so cross-glibc layout mismatches
+		// cannot misattribute arbitrary integers as valid TIDs.
+		std::vector<std::pair<int, int>> proc_tids;
+		collect_proc_tids(pid, proc_tids);
+		if (proc_tids.empty())
+			return 0;
+		std::unordered_set<int> valid_tids;
+		valid_tids.reserve(proc_tids.size());
+		for (const auto &[_, tid] : proc_tids)
+			valid_tids.insert(tid);
+
 		char path[64];
 		std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
 		FILE *f = std::fopen(path, "r");
@@ -482,7 +493,7 @@ class software_perf_event_sampler {
 				int tid = 0;
 				std::memcpy(&tid, buf.data() + off + tid_off,
 					    4);
-				if (tid > 0 && tid < 4194304) {
+				if (valid_tids.find(tid) != valid_tids.end()) {
 					tls_cache_[make_tls_key(pid, tid)] =
 						cand;
 					discovered.push_back(cand);
@@ -529,7 +540,8 @@ class software_perf_event_sampler {
 					if (raw_vm_read(pid,
 							next_tcb + tid_off,
 							&tid, sizeof(tid)) &&
-					    tid > 0 && tid < 4194304) {
+					    valid_tids.find(tid) !=
+						    valid_tids.end()) {
 						tls_cache_[make_tls_key(pid,
 									tid)] =
 							next_tcb;
