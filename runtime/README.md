@@ -94,6 +94,37 @@ CUDA-accelerated maps for GPU workloads:
 - Cross-process GPU memory sharing via `CUipcMemHandle`
 - Per-thread GPU buffer support
 
+### Software perf output on small application stacks
+
+Software perf events keep a consumer ring allocated by `ensure_mmap_buffer()`
+and create producer shards on demand. The first output for a thread/event pair
+enters Boost list insertion and allocates that shard's ring in shared memory.
+These operations run on the application's callback stack.
+
+Cold output therefore needs separate stack validation from a cache hit. The
+recorded GCC 14.2 Debug measurement uses `74a7c5c7`, tested separately from
+master with the cache-frame change proposed in
+[#1111](https://github.com/eunomia-bpf/bpftime/pull/1111). Cold output in that
+branch faults on an 8 KiB guarded stack during Boost list insertion. The same cold output succeeds on
+64 KiB, and warmed output succeeds on 8 KiB. The faulting native stack pointer
+is below the writable stack's lower bound. Compiler and build options affect
+these native frame sizes.
+
+A separate [recorded Release check](https://github.com/eunomia-bpf/bpftime/issues/1083#issuecomment-7357173293)
+uses test integration `653ac10b`, published on the
+[`test/gotls-llvm-stack-fix` fork branch](https://github.com/yunwei37/bpftime/tree/test/gotls-llvm-stack-fix),
+with eCapture commit `9d0ea420`. It completes one owned GoTLS TLS 1.2 keylog
+request: client and collector exit 0, and the captured record matches the
+server reference.
+This result applies to that integration and build profile; it does not set a
+safe stack budget for arbitrary callbacks.
+
+The measured cache-frame change leaves first-producer creation unchanged. A callback that
+reaches the helper, or delivers a record before its application fails, does
+not establish host survival. Validate the target's real exit status and
+completed application operation as well as captured records; see
+[#1083](https://github.com/eunomia-bpf/bpftime/issues/1083#issuecomment-7357173293).
+
 ### Handler Implementation Pattern
 
 All handlers follow a consistent pattern:
