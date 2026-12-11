@@ -52,10 +52,18 @@ int cuda__probe()
 	// Store entry timestamp, keyed by pid (one record per process)
 	bpf_map_update_elem(&start_ts, &pid, &ts, BPF_ANY);
 
-	// Increment call count
+	// Increment call count. Launches from several streams run this
+	// concurrently, so add atomically; when two first calls race to
+	// insert, the loser adds to the winner's entry.
+	u64 one = 1;
 	u64 *cnt = bpf_map_lookup_elem(&call_count, &pid);
-	u64 new_cnt = cnt ? (*cnt + 1) : 1;
-	bpf_map_update_elem(&call_count, &pid, &new_cnt, BPF_ANY);
+	if (!cnt) {
+		if (bpf_map_update_elem(&call_count, &pid, &one, BPF_NOEXIST) == 0)
+			return 0;
+		cnt = bpf_map_lookup_elem(&call_count, &pid);
+	}
+	if (cnt)
+		__atomic_add_fetch(cnt, 1, __ATOMIC_SEQ_CST);
 
 	return 0;
 }
