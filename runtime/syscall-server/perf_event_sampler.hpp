@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -123,6 +124,23 @@ class software_perf_event_sampler {
 	size_t attached_count() const noexcept { return entries_.size(); }
 	size_t idle_scans_size() const noexcept { return tid_activity_.size(); }
 	uint64_t lookup_cached_or_scan_tls(int pid, int tid) { return resolve_thread_tls(pid, tid); }
+
+	enum class wall_clock_mode { off, active_workers, all_workers };
+
+	// BPFTIME_PERF_WALL_CLOCK: 1/true/yes samples sleeping main threads and
+	// recently active workers; all also samples idle workers; anything else
+	// (including unset) leaves Off-CPU sampling off. Read once per sampler.
+	static wall_clock_mode parse_wall_clock_mode(const char *v) noexcept
+	{
+		if (v == nullptr)
+			return wall_clock_mode::off;
+		if (strcasecmp(v, "all") == 0)
+			return wall_clock_mode::all_workers;
+		if (std::strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
+		    strcasecmp(v, "yes") == 0)
+			return wall_clock_mode::active_workers;
+		return wall_clock_mode::off;
+	}
 
 	static bool parse_proc_syscall_sp_pc(const char *buf, uint64_t &sp_out,
 					     uint64_t &pc_out) noexcept
@@ -257,17 +275,14 @@ class software_perf_event_sampler {
 			       std::min<size_t>(2048, rl.rlim_cur / 2) : 256;
 	}
 
-	static bool wall_clock_enabled() noexcept
+	bool wall_clock_enabled() const noexcept
 	{
-		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
-		return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' ||
-			     v[0] == 't' || v[0] == 'T' || v[0] == 'a' || v[0] == 'A');
+		return wall_mode_ != wall_clock_mode::off;
 	}
 
-	static bool wall_clock_all_workers() noexcept
+	bool wall_clock_all_workers() const noexcept
 	{
-		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
-		return v && (v[0] == 'a' || v[0] == 'A');
+		return wall_mode_ == wall_clock_mode::all_workers;
 	}
 
 	static size_t read_proc_file(const char *path, char *buf, size_t cap) noexcept
@@ -862,6 +877,8 @@ class software_perf_event_sampler {
 	};
 
 	std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
+	const wall_clock_mode wall_mode_ =
+		parse_wall_clock_mode(std::getenv("BPFTIME_PERF_WALL_CLOCK"));
 	bpf_attach_ctx ctx_;
 	std::unordered_map<tid_key, perf_tid_entry, tid_key_hash> entries_;
 	std::unordered_map<int, tid_activity> tid_activity_;
