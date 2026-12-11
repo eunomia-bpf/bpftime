@@ -1140,6 +1140,15 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
 	shm_write_window_guard shm_window(*this);
+	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)). Without this
+	// guard the source slot would be treated as the slot to replace,
+	// freeing the live map through map_free() and then rebuilding a
+	// handler from the just-cleared state. Negative newfd means "allocate
+	// a fresh slot" and never collides.
+	if (newfd >= 0 && oldfd == newfd) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (!is_map_fd(oldfd)) {
 		SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
 		errno = EBADF;
