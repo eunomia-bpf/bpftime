@@ -620,21 +620,6 @@ int bpftime_configure_software_perf_event(int fd,
 		initially_enabled);
 }
 
-void bpftime_register_thread_tls(int pid, int tid, uint64_t fsbase)
-{
-	shm_holder.global_shared_memory.register_thread_tls(pid, tid, fsbase);
-}
-
-void bpftime_unregister_thread_tls(int pid, int tid)
-{
-	shm_holder.global_shared_memory.unregister_thread_tls(pid, tid);
-}
-
-uint64_t bpftime_lookup_thread_tls(int pid, int tid)
-{
-	return shm_holder.global_shared_memory.lookup_thread_tls(pid, tid);
-}
-
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {

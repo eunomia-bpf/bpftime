@@ -417,27 +417,6 @@ int bpftime_shm::configure_software_perf_event(int fd,
 	return 0;
 }
 
-void bpftime_shm::register_thread_tls(int pid, int tid, uint64_t fsbase)
-{
-	if (!thread_tls_table)
-		return;
-	shm_write_window_guard shm_window(*this);
-	thread_tls_table->upsert(pid, tid, fsbase);
-}
-
-void bpftime_shm::unregister_thread_tls(int pid, int tid)
-{
-	if (!thread_tls_table)
-		return;
-	shm_write_window_guard shm_window(*this);
-	thread_tls_table->remove(pid, tid);
-}
-
-uint64_t bpftime_shm::lookup_thread_tls(int pid, int tid) const
-{
-	return thread_tls_table ? thread_tls_table->lookup(pid, tid) : 0;
-}
-
 int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
@@ -949,9 +928,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
 					    "bpftime_vcpu_locks")
 				     .first;
-		thread_tls_table = seg_mgr->find_no_lock<shm_thread_tls_table>(
-						  "bpftime_thread_tls_table")
-					   .first;
 		if (vcpu_locks == nullptr) {
 			SPDLOG_WARN(
 				"vCPU slots missing from shared memory; the segment "
@@ -993,9 +969,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
-		thread_tls_table =
-			shm_find_or_construct<shm_thread_tls_table>(
-				segment, "bpftime_thread_tls_table");
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -1031,8 +1004,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
-		thread_tls_table = shm_construct<shm_thread_tls_table>(
-			segment, "bpftime_thread_tls_table");
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm

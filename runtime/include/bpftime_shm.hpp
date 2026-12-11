@@ -443,9 +443,6 @@ int bpftime_configure_software_perf_event(int fd,
 					  uint64_t sample_period_or_freq,
 					  bool is_freq, int target_pid,
 					  bool initially_enabled);
-void bpftime_register_thread_tls(int pid, int tid, uint64_t fsbase);
-void bpftime_unregister_thread_tls(int pid, int tid);
-uint64_t bpftime_lookup_thread_tls(int pid, int tid);
 int bpftime_is_software_perf_event(int fd);
 void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
