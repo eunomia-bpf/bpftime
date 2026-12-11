@@ -489,12 +489,14 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	std::string owned_key(static_cast<const char *>(key), attr.key_size);
 	int replaced_fd = -1;
 	{
-		std::lock_guard lock(map_in_map_refs_mutex);
+		std::unique_lock lock(map_in_map_refs_mutex);
 		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 		if (result < 0) {
-			int saved_errno = errno;
+			const int update_errno = errno;
+			// Native close can re-enter through the seccomp worker.
+			lock.unlock();
 			release_owned_map_fd(owned_fd);
-			errno = saved_errno;
+			errno = update_errno;
 			return result;
 		}
 		auto &refs = map_in_map_refs[fd];

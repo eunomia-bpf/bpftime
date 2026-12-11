@@ -411,11 +411,43 @@ static int check_map_flags_all(void)
 	return 0;
 }
 
+static int check_rejected_outer_update(void)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	int inner = map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0);
+	if (inner < 0)
+		return 1;
+	union bpf_attr attr = { 0 };
+	attr.map_type = BPF_MAP_TYPE_HASH_OF_MAPS;
+	attr.key_size = attr.value_size = 4;
+	attr.max_entries = 1;
+	attr.inner_map_fd = inner;
+	int outer = bpf_call(BPF_MAP_CREATE, &attr);
+	if (outer < 0)
+		return 2;
+	unsigned int key = 7;
+	int first = map_update(outer, &key, &inner, BPF_NOEXIST);
+	printf("first_ret=%d\n", first);
+	fflush(stdout);
+	errno = 0;
+	int ret = map_update(outer, &key, &inner, BPF_NOEXIST);
+	int update_errno = errno;
+	printf("rejected_ret=%d\nrejected_errno=%d\n", ret, update_errno);
+	int retained = -1;
+	int lookup = map_lookup(outer, &key, &retained);
+	printf("lookup_ret=%d\n", lookup);
+	printf("close_outer_ret=%d\n", close(outer));
+	printf("close_inner_ret=%d\n", close(inner));
+	return first == 0 && ret == -1 && update_errno == EEXIST && lookup == 0 ? 0 : 3;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
 		return 64;
 	}
+	if (strcmp(argv[1], "rejected-outer-update") == 0)
+		return check_rejected_outer_update();
 	if (strcmp(argv[1], "null-attr") == 0) {
 		return check_null_attr();
 	}
