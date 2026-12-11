@@ -597,6 +597,13 @@ software_perf_event_shard *software_perf_event_data::get_current_thread_shard()
 		break;
 	}
 
+	return get_uncached_thread_shard(pid, tid);
+}
+
+// Keep Boost allocation and reclamation frames off the cached producer path.
+[[gnu::noinline]] software_perf_event_shard *
+software_perf_event_data::get_uncached_thread_shard(int pid, int64_t tid)
+{
 	// Taint, never recover: emplace_back may reallocate the SHM vector and
 	// reclaim erases shift elements, so a dead holder can leave producer_shards
 	// half-mutated. A failed lock fails open: this thread simply drops the
@@ -605,7 +612,8 @@ software_perf_event_shard *software_perf_event_data::get_current_thread_shard()
 		shard_lock, "perf-event producer shards");
 	if (!guard.owns_lock())
 		return nullptr;
-	current_buffer_generation = READ_ONCE_U64(producer_buffer_generation);
+	const uint64_t current_buffer_generation =
+		READ_ONCE_U64(producer_buffer_generation);
 	if (producer_shards.size() >=
 	    software_perf_event_reclaim_shard_threshold) {
 		reclaim_inactive_producer_shards_locked();

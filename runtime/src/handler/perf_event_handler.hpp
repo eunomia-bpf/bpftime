@@ -146,6 +146,7 @@ struct software_perf_event_data {
 
     private:
 	software_perf_event_shard *get_current_thread_shard();
+	software_perf_event_shard *get_uncached_thread_shard(int pid, int64_t tid);
 	bool drain_producer_shards();
 	void maybe_reclaim_inactive_producer_shards_locked();
 	void reclaim_inactive_producer_shards_locked();
