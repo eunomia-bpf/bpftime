@@ -611,8 +611,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		map_impl_ptr = shm_construct<lru_per_cpu_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
 			key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+		return init_refcnt();
 	}
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
 		map_impl_ptr = shm_construct<queue_map_impl>(
@@ -1177,7 +1176,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		auto impl = static_cast<lru_per_cpu_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
-			impl->should_lock, from_syscall, map_lock, [&] {
+			impl->should_lock, from_syscall, get_map_lock(), [&] {
 				return impl->lookup_and_delete_userspace(
 					key, value, from_syscall);
 			});
