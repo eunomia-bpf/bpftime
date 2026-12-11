@@ -210,6 +210,11 @@ template <std::size_t Capacity> struct atomic_thread_tls_table {
 	{
 		if (pid <= 0 || tid <= 0 || fsbase == 0)
 			return false;
+		const int saved_errno = errno;
+		struct errno_restorer {
+			int val;
+			~errno_restorer() noexcept { errno = val; }
+		} restore_errno{ saved_errno };
 		const std::uint64_t key = make_key(pid, tid);
 		const std::size_t base = hash_tid(tid);
 		for (int pass = 0; pass < 2; ++pass) {
