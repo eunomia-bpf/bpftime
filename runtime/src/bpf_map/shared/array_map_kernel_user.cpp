@@ -144,11 +144,16 @@ void *array_map_kernel_user_impl::elem_lookup(const void *key)
 		return result;
 	}
 	// fallback to read kernel maps
-	int res = bpf_map_lookup_elem(map_fd, key, value_data.data());
+	if (_value_size == 0)
+		return nullptr;
+	void *dst = kernel_array_lookup_slots::acquire(_value_size);
+	if (dst == nullptr)
+		dst = value_data.data();
+	int res = bpf_map_lookup_elem(map_fd, key, dst);
 	if (res < 0) {
 		return nullptr;
 	}
-	return (void *)value_data.data();
+	return dst;
 }
 
 long array_map_kernel_user_impl::elem_update(const void *key, const void *value,
