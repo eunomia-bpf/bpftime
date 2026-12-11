@@ -246,7 +246,7 @@ same pull request.
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per
-   miss of the 128-byte per-event read-ahead window and once per read outside
+   miss of the configured per-event read-ahead window and once per read outside
    an event; `process_vm_writev` once per `bpf_probe_write_user`
    (`ENABLE_PROBE_WRITE_CHECK`); one-time
    cold TLS/`.bss` identity initialization, and userspace vDSO
