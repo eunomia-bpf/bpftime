@@ -13,6 +13,7 @@
 #include <exception>
 #include <optional>
 #include <signal.h>
+#include <sys/select.h>
 #include <cerrno>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
@@ -559,32 +560,14 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		if (next_id > 0 || timeout == 0) {
 			break;
 		} else {
-			// Nothing has been received, so allow the interruption
-			// of epoll_wait
-			// First, unblock the signals
-			sigprocmask(SIG_UNBLOCK, &to_block, nullptr);
-			siginfo_t sig_info;
-			// Second, wait for interruptable signals
-			if (int sig = sigtimedwait(&to_block, &sig_info, &ts);
-			    sig > 0) {
-				SPDLOG_DEBUG(
-					"epoll_wait interrupted by signal {}",
-					sig);
-				// Invoke the original signal handler
-				struct sigaction act;
-				sigaction(sig, nullptr, &act);
-				if ((act.sa_flags & SA_SIGINFO) &&
-				    act.sa_sigaction) {
-					act.sa_sigaction(sig, &sig_info,
-							 nullptr);
-				} else if (auto f = act.sa_handler) {
-					f(sig);
-				}
+			// Atomically restore the host mask while waiting. A separate
+			// unblock can deliver a signal before the wait starts, losing
+			// EINTR even though the host handler has already run.
+			if (pselect(0, nullptr, nullptr, nullptr, &ts,
+				    &orig_sigset) == -1 && errno == EINTR) {
 				failed_with_intr = true;
 				break;
 			}
-			// If not catched, just block them again
-			sigprocmask(SIG_BLOCK, &to_block, nullptr);
 		}
 	}
 	// Restore the original sigmask
