@@ -365,55 +365,81 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-TEST_CASE("Lock-free SHM thread TLS table concurrent upsert, lookup, and remove",
+TEST_CASE("Collector resolves target thread TLS fsbase without LD_PRELOAD via tcbhead_t scan",
 	  "[perf_event][software_perf_event]")
 {
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const std::string shm_name =
-		"SoftwarePerfTlsTableShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(shm_name) };
-	struct cleanup {
-		bool had;
-		std::string prev;
-		~cleanup()
-		{
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-			if (had)
-				setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(),
-				       1);
-			else
-				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+#if !defined(__x86_64__)
+	SKIP("tcbhead_t dual self-pointer scan is x86_64 glibc specific");
+#else
+	auto read_fsbase = []() -> uint64_t {
+		uint64_t v = 0;
+		__asm__ volatile("mov %%fs:0, %0" : "=r"(v));
+		return v;
+	};
+	struct entry_t {
+		int tid;
+		uint64_t fsbase;
+	};
+	constexpr int kWorkers = 16;
+	int pipefd[2];
+	REQUIRE(pipe(pipefd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pipefd[0]);
+		entry_t entries[kWorkers + 1]{};
+		entries[0] = { static_cast<int>(syscall(SYS_gettid)),
+			       read_fsbase() };
+		std::atomic<int> ready{ 0 };
+		std::vector<std::thread> ths;
+		ths.reserve(kWorkers);
+		for (int i = 0; i < kWorkers; ++i) {
+			ths.emplace_back([&, i] {
+				entries[i + 1] = {
+					static_cast<int>(syscall(SYS_gettid)),
+					read_fsbase()
+				};
+				ready.fetch_add(1, std::memory_order_release);
+				for (;;)
+					pause();
+			});
 		}
-	} guard{ old_name != nullptr, old_name ? old_name : "" };
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-
-	const int pid = getpid();
-	std::vector<std::thread> workers;
-	for (int t = 0; t < 4; ++t) {
-		workers.emplace_back([pid, t] {
-			for (int i = 1; i <= 64; ++i) {
-				int fake_tid = 10000 + t * 1000 + i;
-				uint64_t tls =
-					0x7f0000000000ULL +
-					static_cast<uint64_t>(fake_tid) * 64ULL;
-				bpftime_register_thread_tls(pid, fake_tid, tls);
-				REQUIRE(bpftime_lookup_thread_tls(pid,
-								  fake_tid) ==
-					tls);
-				bpftime_unregister_thread_tls(pid, fake_tid);
-				REQUIRE(bpftime_lookup_thread_tls(pid,
-								  fake_tid) ==
-					0);
-			}
-		});
+		while (ready.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		(void)write(pipefd[1], entries, sizeof(entries));
+		close(pipefd[1]);
+		for (;;)
+			pause();
+		_exit(0);
 	}
-	for (auto &w : workers)
-		w.join();
+	close(pipefd[1]);
+	struct child_guard {
+		pid_t pid;
+		~child_guard()
+		{
+			if (pid > 0) {
+				kill(pid, SIGKILL);
+				waitpid(pid, nullptr, 0);
+			}
+		}
+	} cg{ child };
+
+	entry_t gt[kWorkers + 1]{};
+	size_t got = 0;
+	while (got < sizeof(gt)) {
+		ssize_t r = read(pipefd[0], reinterpret_cast<char *>(gt) + got,
+				 sizeof(gt) - got);
+		REQUIRE(r > 0);
+		got += static_cast<size_t>(r);
+	}
+	close(pipefd[0]);
+
+	bpftime::software_perf_event_sampler sampler;
+	for (int i = 0; i <= kWorkers; ++i) {
+		REQUIRE(sampler.lookup_cached_or_scan_tls(child, gt[i].tid) ==
+			gt[i].fsbase);
+	}
+#endif
 }
 
 TEST_CASE("Out-of-process software perf_event sampler captures real child samples without signals",
@@ -587,33 +613,138 @@ TEST_CASE("Out-of-process software perf_event sampler captures real child sample
 	REQUIRE(*cnt_ptr == frozen);
 }
 
-TEST_CASE("atomic_thread_tls_table reclaims exited threads of live process",
-	  "[perf_event]")
+TEST_CASE("parse_proc_syscall_sp_pc and Off-CPU wall-clock sampling capture sleeping child without LD_PRELOAD",
+	  "[perf_event][software_perf_event]")
 {
-	bpftime::atomic_thread_tls_table<64> tbl;
-	const int self_pid = getpid();
-	std::vector<int> dead_tids;
-	dead_tids.reserve(64);
-	for (int i = 0; i < 64; ++i) {
-		int tid = 0;
-		std::thread t([&] {
-			tid = static_cast<int>(syscall(SYS_gettid));
-		});
-		t.join();
-		REQUIRE(tid > 0);
-		dead_tids.push_back(tid);
-		REQUIRE(tbl.upsert(self_pid, tid,
-				   0x7f0000000000ULL +
-					   static_cast<uint64_t>(i)));
+	uint64_t sp = 0, pc = 0;
+	REQUIRE(bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+		"230 0x1 0x1 0x7fff4a649250 0x0 0x0 0x7fff4a649240 0x7fff4a649210 0x7fc9ed6440bc\n",
+		sp, pc));
+	REQUIRE(sp == 0x7fff4a649210ULL);
+	REQUIRE(pc == 0x7fc9ed6440bcULL);
+	REQUIRE_FALSE(
+		bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+			"running\n", sp, pc));
+
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const char *old_wall = getenv("BPFTIME_PERF_WALL_CLOCK");
+	const std::string shm_name =
+		"SoftwarePerfOffCpuShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(shm_name) };
+	struct cleanup {
+		bool had_name;
+		std::string prev_name;
+		bool had_wall;
+		std::string prev_wall;
+		pid_t child = -1;
+		~cleanup()
+		{
+			if (child > 0) {
+				kill(child, SIGKILL);
+				waitpid(child, nullptr, 0);
+			}
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+			if (had_name)
+				setenv("BPFTIME_GLOBAL_SHM_NAME",
+				       prev_name.c_str(), 1);
+			else
+				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+			if (had_wall)
+				setenv("BPFTIME_PERF_WALL_CLOCK",
+				       prev_wall.c_str(), 1);
+			else
+				unsetenv("BPFTIME_PERF_WALL_CLOCK");
+		}
+	} guard{ old_name != nullptr, old_name ? old_name : "",
+		 old_wall != nullptr, old_wall ? old_wall : "" };
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	REQUIRE(setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	// Fork a sleeping child (0% CPU, no LD_PRELOAD).
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
 	}
-	// All 64 slots are occupied by exited threads belonging to our live PID.
-	// Inserting our live thread must reclaim dead thread slots via tgkill
-	// without clobbering host errno.
-	const int live_tid = static_cast<int>(syscall(SYS_gettid));
-	errno = EAGAIN;
-	REQUIRE(tbl.upsert(self_pid, live_tid, 0x7fdeadbeef00ULL));
-	REQUIRE(errno == EAGAIN);
-	REQUIRE(tbl.lookup(self_pid, live_tid) == 0x7fdeadbeef00ULL);
+	guard.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	int map_fd = bpftime_maps_create(
+		-1, "perf_offcpu_stats",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 2 });
+	REQUIRE(map_fd >= 0);
+	auto mk = [](uint8_t code, uint8_t dst, uint8_t src, int16_t off,
+		     int32_t imm) {
+		ebpf_inst insn{};
+		insn.code = code;
+		insn.dst_reg = dst;
+		insn.src_reg = src;
+		insn.off = off;
+		insn.imm = imm;
+		return insn;
+	};
+	const std::vector<ebpf_inst> prog = {
+		mk(0x85, 0, 0, 0, 14), // r0 = bpf_get_current_pid_tgid()
+		mk(0xbf, 6, 0, 0, 0),
+		mk(0x62, 10, 0, -4, 0),
+		mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),
+		mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),
+		mk(0x7b, 0, 3, 0, 0),
+		mk(0x62, 10, 0, -4, 1),
+		mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),
+		mk(0x7b, 0, 6, 0, 0),
+		mk(0xb7, 0, 0, 0, 0),
+		mk(0x95, 0, 0, 0, 0),
+	};
+	int prog_fd = bpftime_progs_create(-1, prog.data(), prog.size(),
+					   "test_sw_perf_offcpu",
+					   BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 20, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto deadline = std::chrono::steady_clock::now() +
+			      std::chrono::milliseconds(350);
+	while (std::chrono::steady_clock::now() < deadline) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+	}
+	uint32_t k0 = 0, k1 = 1;
+	auto *cnt_ptr = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	auto *pt_ptr = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k1));
+	REQUIRE(cnt_ptr != nullptr);
+	REQUIRE(pt_ptr != nullptr);
+	REQUIRE(*cnt_ptr >= 3);
+	REQUIRE(static_cast<int>(*pt_ptr >> 32) == child);
+	REQUIRE(static_cast<int>(*pt_ptr & 0xffffffffu) == child);
 }
 
 TEST_CASE("parse_proc_stat_cpu_ticks handles comm containing ')' and spaces",
