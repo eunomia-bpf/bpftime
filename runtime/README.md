@@ -60,6 +60,16 @@ Pure userspace implementations optimized for performance:
 - **Map-in-maps**: array of maps. Array-of-maps updates accept `BPF_ANY`;
   nonzero update flags return `EINVAL` before changing the stored inner map.
 
+`LRU_PERCPU_HASH` uses a shared key set with per-CPU values, each rounded to
+8 bytes for every possible CPU. Helpers access the current CPU; syscalls
+transfer the complete value vector. Lookup remains lock-free, and insertion
+into a full map scans preallocated recency metadata and evicts a cold key
+under an existing write stripe. Storage is allocated at map creation. The
+common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
+and `BPF_F_NO_PREALLOC` returns the kernel `ENOTSUPP` value (524).
+Syscall read/write restrictions are enforced while helpers retain program
+access. Creation validates padded value and storage dimensions.
+
 Key features:
 - Zero-copy operations via shared memory
 - Custom optimizations (fixed-size hash tables, per-CPU structures)
