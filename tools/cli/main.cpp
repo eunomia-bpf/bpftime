@@ -469,8 +469,9 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 		auto agent = candidate / "runtime" / "agent" / AGENT_LIBRARY;
 		auto server = candidate / "runtime" / "syscall-server" /
 			      SYSCALL_SERVER_LIBRARY;
-		if (std::filesystem::exists(agent) &&
-		    std::filesystem::exists(server)) {
+		std::error_code ec;
+		if (std::filesystem::exists(agent, ec) &&
+		    std::filesystem::exists(server, ec)) {
 			return candidate;
 		}
 	}
@@ -707,16 +708,17 @@ static std::filesystem::path resolve_library_path_or_exit(
 	const std::filesystem::path &install_relative,
 	const std::filesystem::path &build_relative, const char *what)
 {
+	std::error_code ec;
 	if (auto build_root = find_build_root_from_exe(); build_root) {
 		auto b = *build_root / build_relative;
-		if (std::filesystem::exists(b)) {
+		if (std::filesystem::exists(b, ec)) {
 			spdlog::info("Using {} from build tree: {}", what,
 				     b.c_str());
 			return b;
 		}
 	}
 	auto p = install_path / install_relative;
-	if (std::filesystem::exists(p))
+	if (std::filesystem::exists(p, ec))
 		return p;
 	spdlog::error("Library not found for {}: {}", what, p.c_str());
 	std::exit(1);
