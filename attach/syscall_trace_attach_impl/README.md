@@ -56,4 +56,35 @@ attacher.detach_by_id(attach_id);
 
 This implementation is designed to work with the Text Segment Transformer, which modifies the executable code of a process to intercept syscalls at runtime.
 
-The syscall tracing implementation receives syscall events from the transformer and dispatches them to the registered eBPF programs. 
+The syscall tracing implementation receives syscall events from the transformer and dispatches them to the registered eBPF programs.
+
+## Raw syscall tracepoints
+
+In userspace mode, `BPF_RAW_TRACEPOINT_OPEN` attaches a
+`BPF_PROG_TYPE_RAW_TRACEPOINT` program to `sys_enter` or `sys_exit` on
+x86-64 and AArch64. The injected workload uses the existing syscall
+interception dispatcher (`bpftime start -s <workload>`). Programs receive the raw tracepoint ABI:
+`args[0]` points to syscall `pt_regs`; `args[1]` holds the syscall number
+at entry or the signed kernel return value at exit. Tracefs perf-event
+tracepoints retain their record-shaped context.
+
+The existing custom-event and link metadata describe the attachment.
+The registry preallocates one 64-bit generation per handler slot. Creating
+or closing a raw link advances its slot's generation. The callback checks its
+captured generation with one atomic load, so closing a link stops subsequent
+callbacks and descriptor reuse keeps older callbacks inactive. Token storage
+lasts for the shared session; dispatch and detach use its fixed storage.
+The handler registry uses the versioned `bpftime_handler_v2` name;
+collector and workload use matching builds and a fresh shared-memory session.
+Closing the program descriptor retains a live raw link; closing the link
+releases its internal event descriptor and stops subsequent callbacks.
+The syscall server keeps referenced objects in its existing deferred-close
+ledger. Other raw event names continue through the native BPF syscall.
+`BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET=0` selects native handling as before.
+
+### Host process contract
+
+Raw callbacks reuse the dispatcher's static TLS recursion guard and exception
+boundary. Contexts and registers live on the calling stack. Callback dispatch
+adds stack writes and one acquire-load of its generation, with setup allocation confined to
+attachment creation. The host syscall continues through its original entry.

@@ -113,6 +113,11 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
 endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
+foreach(vm_object bpftime_ubpf_vm_obj bpftime_llvm_vm_obj)
+    if(TARGET ${vm_object})
+        target_sources(bpftime_runtime_tests PRIVATE $<TARGET_OBJECTS:${vm_object}>)
+    endif()
+endforeach()
 
 # Compile the header fallback without CMake's DEFAULT_VM_NAME override.
 # Keep this object unlinked so its runtime_config definition cannot violate ODR.

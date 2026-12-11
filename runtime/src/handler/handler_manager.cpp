@@ -16,7 +16,9 @@ namespace bpftime
 handler_manager::handler_manager(managed_shared_memory &mem,
 				 size_t max_fd_count)
 	: handlers(max_fd_count,
-		   handler_variant_allocator(mem.get_segment_manager()))
+		   handler_variant_allocator(mem.get_segment_manager())),
+	  raw_link_generations(max_fd_count, uint64_t{0},
+		allocator<uint64_t, managed_shared_memory::segment_manager>(mem.get_segment_manager()))
 {
 }
 
@@ -75,6 +77,9 @@ int handler_manager::set_handler(int fd, handler_variant &&handler,
 		return -ENOTSUP;
 	}
 	SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
+	if (auto *link = std::get_if<bpf_link_handler>(&handler);
+	    link && link->args.attach_type == BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+		__atomic_fetch_add(&raw_link_generations[fd], 1, __ATOMIC_RELEASE);
 	handlers[fd] = std::move(handler);
 	if (std::holds_alternative<bpf_map_handler>(handlers[fd])) {
 		auto &map_handler = std::get<bpf_map_handler>(handlers[fd]);
@@ -146,8 +151,10 @@ void handler_manager::clear_id_at(int fd, managed_shared_memory &memory)
 			}
 		}
 	} else if (std::holds_alternative<bpf_link_handler>(handlers[fd])) {
-		auto target_fd =
-			std::get<bpf_link_handler>(handlers[fd]).attach_target_id;
+		auto &link = std::get<bpf_link_handler>(handlers[fd]);
+		auto target_fd = link.attach_target_id;
+		if (link.args.attach_type == BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+			__atomic_fetch_add(&raw_link_generations[fd], 1, __ATOMIC_RELEASE);
 		handlers[fd] = unused_handler();
 		SPDLOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target_fd);
 		clear_id_at(target_fd, memory);
@@ -177,3 +184,9 @@ void handler_manager::clear_all(managed_shared_memory &memory)
 }
 
 } // namespace bpftime
+
+const uint64_t *bpftime::handler_manager::raw_link_generation_slot(int fd) const noexcept
+{
+	return fd >= 0 && (size_t)fd < raw_link_generations.size() ?
+		&raw_link_generations[fd] : nullptr;
+}
