@@ -195,6 +195,25 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
 
 #ifdef ENABLE_PROBE_READ_CHECK
 static size_t probe_page_remaining(const void *address);
+#if __linux__
+static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
+				     void *dst, const void *src,
+				     size_t size) noexcept
+{
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+	if (ov->stack_data != nullptr && ov->stack_len > 0 &&
+	    addr >= ov->stack_rsp && size <= ov->stack_len &&
+	    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
+		memcpy(dst, ov->stack_data + (addr - ov->stack_rsp), size);
+		return true;
+	}
+	struct iovec local = { dst, size };
+	struct iovec remote = { const_cast<void *>(src), size };
+	return syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote, 1,
+		       0) == static_cast<ssize_t>(size);
+}
+#endif
+
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
 	struct errno_guard {
@@ -213,18 +232,7 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 #elif __linux__
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov != nullptr && ov->pid > 0) {
-		const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-		if (ov->stack_data != nullptr && ov->stack_len > 0 &&
-		    addr >= ov->stack_rsp && size <= ov->stack_len &&
-		    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
-			memcpy(dst, ov->stack_data + (addr - ov->stack_rsp),
-			       size);
-			return true;
-		}
-		struct iovec local = { dst, size };
-		struct iovec remote = { const_cast<void *>(src), size };
-		return syscall(SYS_process_vm_readv, ov->pid, &local, 1,
-			       &remote, 1, 0) == (ssize_t)size;
+		return probe_read_perf_override(ov, dst, src, size);
 	}
 	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
 							  getpid();
@@ -328,19 +336,9 @@ int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 #if __linux__
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov != nullptr && ov->pid > 0) {
-		const uintptr_t addr = static_cast<uintptr_t>(ptr);
-		const size_t sz = static_cast<size_t>(size);
-		if (ov->stack_data != nullptr && ov->stack_len > 0 &&
-		    addr >= ov->stack_rsp && sz <= ov->stack_len &&
-		    (addr - ov->stack_rsp) <= (ov->stack_len - sz)) {
-			memcpy((void *)dst,
-			       ov->stack_data + (addr - ov->stack_rsp), sz);
-			return 0;
-		}
-		struct iovec local = { (void *)dst, sz };
-		struct iovec remote = { (void *)ptr, sz };
-		return syscall(SYS_process_vm_readv, ov->pid, &local, 1,
-			       &remote, 1, 0) == (ssize_t)sz ?
+		return probe_read_perf_override(ov, (void *)dst,
+						(const void *)(uintptr_t)ptr,
+						static_cast<size_t>(size)) ?
 			       0 :
 			       -EFAULT;
 	}
