@@ -1001,11 +1001,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		if (pair.first == nullptr)
 			SPDLOG_ERROR(
 				"CommSharedMem not found in shared memory; did syscall-server initialize CUDA support?");
-		// Register the shared communication memory for CUDA device
-		// mapping. This must happen after we have located the
-		// CommSharedMem in the shared segment.
-		if (cuda_comm_shared_mem != nullptr)
-			register_cuda_host_memory();
+		// Register the whole shm segment for device mapping. This is
+		// independent of CommSharedMem: map values returned by host-side
+		// lookups also live in this segment and need a device-visible alias.
+		register_cuda_host_memory();
 	} else {
 		auto pair = segment.find<cuda::CommSharedMem>(
 			"cuda_comm_shared_mem");
@@ -1328,6 +1327,29 @@ bool bpftime_shm::register_cuda_host_memory()
 		    base_addr, seg_size);
 	cuda_host_memory_registered = true;
 	return true;
+}
+
+uintptr_t bpftime_shm::get_cuda_segment_device_base()
+{
+	if (cuda_segment_device_base.has_value())
+		return *cuda_segment_device_base;
+
+	uintptr_t result = 0;
+	if (cuda_host_memory_registered && segment.get_address() != nullptr) {
+		void *device_ptr = nullptr;
+		cudaError_t err = cudaHostGetDevicePointer(
+			&device_ptr, segment.get_address(), 0);
+		if (err == cudaSuccess) {
+			result = reinterpret_cast<uintptr_t>(device_ptr);
+		} else {
+			cudaGetLastError();
+			SPDLOG_WARN(
+				"cudaHostGetDevicePointer() for shm segment failed: {}",
+				cudaGetErrorString(err));
+		}
+	}
+	cuda_segment_device_base = result;
+	return result;
 }
 #endif
 bpftime::bpftime_shm::~bpftime_shm()
