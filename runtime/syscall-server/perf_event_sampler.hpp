@@ -342,7 +342,9 @@ class software_perf_event_sampler {
 			char perms[8] = {};
 			if (std::sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3 ||
 			    perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p' ||
-			    end <= start || std::strchr(line, '/') || std::strstr(line, "["))
+			    end <= start || std::strchr(line, '/') ||
+			    std::strstr(line, "[heap]") || std::strstr(line, "[stack]") ||
+			    std::strstr(line, "[vvar]") || std::strstr(line, "[vdso]"))
 				continue;
 			const size_t sz = end - start;
 			if (sz < 4096)

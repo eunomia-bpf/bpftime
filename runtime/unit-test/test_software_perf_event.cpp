@@ -23,6 +23,7 @@
 #if __linux__
 #include <linux/bpf.h>
 #include <sched.h>
+#include <sys/prctl.h>
 
 extern "C" uint64_t bpf_perf_event_output(uint64_t, uint64_t, uint64_t,
 					  uint64_t, uint64_t);
@@ -531,6 +532,101 @@ TEST_CASE("Collector resolves target thread TLS fsbase without LD_PRELOAD via tc
 
 	bpftime::software_perf_event_sampler sampler;
 	for (int i = 0; i <= kWorkers; ++i)
+		REQUIRE(sampler.lookup_cached_or_scan_tls(child, gt[i].tid) ==
+			gt[i].fsbase);
+#endif
+}
+
+TEST_CASE("Collector resolves TLS fsbase when thread TCB mappings carry an anonymous name",
+	  "[perf_event][software_perf_event]")
+{
+#if !defined(__x86_64__)
+	SKIP("tcbhead_t dual self-pointer scan is x86_64 glibc specific");
+#else
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+	// glibc.mem.decorate_maps and PR_SET_VMA_ANON_NAME users show thread
+	// stacks as "[anon:...]" in /proc/<pid>/maps; the scan must still read
+	// them.
+	struct entry_t {
+		int tid;
+		uint64_t fsbase;
+		int named;
+	};
+	constexpr int kWorkers = 4;
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pfd[0]);
+		auto describe_self = []() -> entry_t {
+			uint64_t fs = 0;
+			__asm__ volatile("mov %%fs:0, %0" : "=r"(fs));
+			entry_t e{ static_cast<int>(syscall(SYS_gettid)), fs, 0 };
+			FILE *f = fopen("/proc/self/maps", "r");
+			if (f == nullptr)
+				return e;
+			char line[512];
+			while (fgets(line, sizeof(line), f)) {
+				unsigned long start = 0, end = 0;
+				if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
+				    start <= fs && fs < end) {
+					e.named = prctl(PR_SET_VMA,
+							PR_SET_VMA_ANON_NAME,
+							start, end - start,
+							"tls test") == 0;
+					break;
+				}
+			}
+			fclose(f);
+			return e;
+		};
+		entry_t entries[kWorkers + 1]{};
+		entries[0] = describe_self();
+		std::atomic<int> ready{ 0 };
+		std::vector<std::thread> ths;
+		for (int i = 0; i < kWorkers; ++i) {
+			ths.emplace_back([&, i] {
+				entries[i + 1] = describe_self();
+				ready.fetch_add(1, std::memory_order_release);
+				for (;;)
+					pause();
+			});
+		}
+		while (ready.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		(void)write(pfd[1], entries, sizeof(entries));
+		close(pfd[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	close(pfd[1]);
+	struct child_guard {
+		pid_t pid;
+		~child_guard() { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); }
+	} cg{ child };
+
+	entry_t gt[kWorkers + 1]{};
+	for (size_t got = 0; got < sizeof(gt);) {
+		ssize_t r = read(pfd[0], reinterpret_cast<char *>(gt) + got,
+				 sizeof(gt) - got);
+		REQUIRE(r > 0);
+		got += static_cast<size_t>(r);
+	}
+	close(pfd[0]);
+	for (int i = 1; i <= kWorkers; ++i) {
+		if (!gt[i].named)
+			SKIP("kernel does not support PR_SET_VMA_ANON_NAME");
+	}
+
+	bpftime::software_perf_event_sampler sampler;
+	for (int i = 1; i <= kWorkers; ++i)
 		REQUIRE(sampler.lookup_cached_or_scan_tls(child, gt[i].tid) ==
 			gt[i].fsbase);
 #endif
