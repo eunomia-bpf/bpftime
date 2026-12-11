@@ -1458,6 +1458,11 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			(void)bpftime_configure_software_perf_event(
 				fd, rate, attr->freq != 0, pid,
 				attr->disabled == 0);
+			if (attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+			    attr->config == PERF_COUNT_SW_TASK_CLOCK) {
+				has_software_perf_clock_events_.store(
+					true, std::memory_order_release);
+			}
 		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
@@ -1619,7 +1624,7 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0)
-			return 0;
+			return bpftime_is_software_perf_event(fd) ? 0 : res;
 		SPDLOG_WARN(
 			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
 			res);
@@ -1697,7 +1702,10 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 		using namespace std::chrono;
 		auto start = steady_clock::now();
 		for (;;) {
-			bpftime::get_software_perf_sampler().poll();
+			if (has_software_perf_clock_events_.load(
+				    std::memory_order_acquire)) {
+				bpftime::get_software_perf_sampler().poll();
+			}
 			int kernel_result =
 				orig_epoll_wait_fn(epfd, evt, maxevents, 0);
 			if (kernel_result != 0)

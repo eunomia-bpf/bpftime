@@ -1043,20 +1043,28 @@ static void *bpftime_pthread_tls_trampoline(void *raw)
 	auto fn = ctx->start_routine;
 	void *arg = ctx->arg;
 	delete ctx;
-	if (getpid() == agent_init_pid.load(std::memory_order_acquire) &&
-	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY) {
-		const int pid = getpid();
-		const int tid = static_cast<int>(syscall(SYS_gettid));
-		bpftime_register_thread_tls(
-			pid, tid,
-			static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-				__builtin_thread_pointer())));
-		pthread_once(&bpftime_tls_cleanup_once,
-			     bpftime_tls_cleanup_init);
-		(void)pthread_setspecific(
-			bpftime_tls_cleanup_key,
-			reinterpret_cast<void *>(static_cast<intptr_t>(tid)));
+	const int saved_errno = errno;
+	try {
+		if (getpid() == agent_init_pid.load(std::memory_order_acquire) &&
+		    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) ==
+			    AGENT_READY) {
+			const int pid = getpid();
+			const int tid = static_cast<int>(syscall(SYS_gettid));
+			bpftime_register_thread_tls(
+				pid, tid,
+				static_cast<uint64_t>(
+					reinterpret_cast<uintptr_t>(
+						__builtin_thread_pointer())));
+			pthread_once(&bpftime_tls_cleanup_once,
+				     bpftime_tls_cleanup_init);
+			(void)pthread_setspecific(
+				bpftime_tls_cleanup_key,
+				reinterpret_cast<void *>(
+					static_cast<intptr_t>(tid)));
+		}
+	} catch (...) {
 	}
+	errno = saved_errno;
 	return fn(arg);
 }
 } // namespace
@@ -1070,12 +1078,17 @@ extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 		dlsym(RTLD_NEXT, "pthread_create"));
 	if (!real_pthread_create)
 		return EAGAIN;
-	if (getpid() != agent_init_pid.load(std::memory_order_acquire) ||
-	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != AGENT_READY) {
-		return real_pthread_create(thread, attr, start_routine, arg);
+	bpftime_tls_reg_arg *wrap = nullptr;
+	try {
+		if (getpid() == agent_init_pid.load(std::memory_order_acquire) &&
+		    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) ==
+			    AGENT_READY) {
+			wrap = new (std::nothrow)
+				bpftime_tls_reg_arg{ start_routine, arg };
+		}
+	} catch (...) {
+		wrap = nullptr;
 	}
-	auto *wrap = new (std::nothrow) bpftime_tls_reg_arg{ start_routine,
-							     arg };
 	if (!wrap)
 		return real_pthread_create(thread, attr, start_routine, arg);
 	int rc = real_pthread_create(thread, attr,

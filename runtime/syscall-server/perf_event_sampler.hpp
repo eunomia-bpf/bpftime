@@ -154,8 +154,51 @@ class software_perf_event_sampler {
 		drain_samples();
 	}
 
+	size_t attached_count() const noexcept
+	{
+		return entries_.size();
+	}
+
+	size_t idle_scans_size() const noexcept
+	{
+		return idle_scans_.size();
+	}
+
+	static bool parse_proc_stat_cpu_ticks(const char *buf,
+					      uint64_t &ticks_out) noexcept
+	{
+		if (!buf)
+			return false;
+		// Fields after the closing ')' of comm:
+		// 3:state 4:ppid ... 14:utime 15:stime
+		const char *rp = std::strrchr(buf, ')');
+		if (!rp)
+			return false;
+		const char *p = rp + 1;
+		int field = 3;
+		uint64_t utime = 0;
+		uint64_t stime = 0;
+		while (*p && field <= 15) {
+			while (*p == ' ')
+				++p;
+			if (!*p)
+				break;
+			if (field == 14) {
+				utime = std::strtoull(p, nullptr, 10);
+			} else if (field == 15) {
+				stime = std::strtoull(p, nullptr, 10);
+				ticks_out = utime + stime;
+				return true;
+			}
+			while (*p && *p != ' ')
+				++p;
+			++field;
+		}
+		return false;
+	}
+
     private:
-	static constexpr size_t DATA_PAGES = 4; // 16 KiB SPSC ringbuf per tid
+	static constexpr size_t DATA_PAGES = 16; // 64 KiB SPSC ringbuf per tid (~7x 8 KiB stack samples)
 	static constexpr uint32_t STACK_SAMPLE_BYTES = 8192;
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
 
@@ -250,32 +293,7 @@ class software_perf_event_sampler {
 		if (n == 0)
 			return false;
 		buf[n] = '\0';
-		// Fields after the closing ')' of comm:
-		// 3:state 4:ppid ... 14:utime 15:stime
-		const char *rp = std::strrchr(buf, ')');
-		if (!rp)
-			return false;
-		const char *p = rp + 1;
-		int field = 3;
-		uint64_t utime = 0;
-		uint64_t stime = 0;
-		while (*p && field <= 15) {
-			while (*p == ' ')
-				++p;
-			if (!*p)
-				break;
-			if (field == 14) {
-				utime = std::strtoull(p, nullptr, 10);
-			} else if (field == 15) {
-				stime = std::strtoull(p, nullptr, 10);
-				ticks_out = utime + stime;
-				return true;
-			}
-			while (*p && *p != ' ')
-				++p;
-			++field;
-		}
-		return false;
+		return parse_proc_stat_cpu_ticks(buf, ticks_out);
 	}
 
 	static void collect_proc_tids(int pid,
@@ -398,12 +416,18 @@ class software_perf_event_sampler {
 			}
 		}
 
-		// Prune exited TIDs from tracking maps.
+		// Prune exited TIDs from both tracking maps independently.
 		for (auto it = prev_cpu_ticks_.begin();
 		     it != prev_cpu_ticks_.end();) {
 			if (live_tids.find(it->first) == live_tids.end()) {
-				idle_scans_.erase(it->first);
 				it = prev_cpu_ticks_.erase(it);
+			} else {
+				++it;
+			}
+		}
+		for (auto it = idle_scans_.begin(); it != idle_scans_.end();) {
+			if (live_tids.find(it->first) == live_tids.end()) {
+				it = idle_scans_.erase(it);
 			} else {
 				++it;
 			}
@@ -414,9 +438,12 @@ class software_perf_event_sampler {
 		for (auto it = entries_.begin(); it != entries_.end();) {
 			const bool gone =
 				live_keys.find(it->first) == live_keys.end();
-			const bool idle_evict =
-				filter_idle &&
-				idle_scans_[it->first.tid] >= 6;
+			bool idle_evict = false;
+			if (!gone && filter_idle) {
+				auto is_it = idle_scans_.find(it->first.tid);
+				idle_evict = is_it != idle_scans_.end() &&
+					     is_it->second >= 6;
+			}
 			if (gone || idle_evict) {
 				close_entry(it->second);
 				it = entries_.erase(it);
