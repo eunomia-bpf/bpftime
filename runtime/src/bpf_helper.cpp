@@ -193,8 +193,6 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
 	return strncmp(s1, s2, s1_sz);
 }
 
-#ifdef ENABLE_PROBE_READ_CHECK
-static size_t probe_page_remaining(const void *address);
 #if __linux__
 static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 				     void *dst, const void *src,
@@ -214,6 +212,8 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 }
 #endif
 
+#ifdef ENABLE_PROBE_READ_CHECK
+static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
 	struct errno_guard {
