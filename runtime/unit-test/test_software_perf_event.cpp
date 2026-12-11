@@ -905,4 +905,63 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 	REQUIRE(val(1) == -EFAULT);
 	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
 }
+
+TEST_CASE("parse_proc_syscall_sp_pc and Off-CPU wall-clock capture sleeping child without LD_PRELOAD",
+	  "[perf_event][software_perf_event]")
+{
+	uint64_t sp = 0, pc = 0;
+	REQUIRE(bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+		"230 0x1 0x1 0x7fff10 0x0 0x0 0x0 0x7fff4a649210 0x7fc9ed6440bc\n",
+		sp, pc));
+	REQUIRE(sp == 0x7fff4a649210ULL);
+	REQUIRE(pc == 0x7fc9ed6440bcULL);
+	REQUIRE_FALSE(bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+		"running\n", sp, pc));
+
+	const char *old_wc = getenv("BPFTIME_PERF_WALL_CLOCK");
+	struct wc_guard {
+		bool had;
+		std::string prev;
+		~wc_guard()
+		{
+			if (had)
+				setenv("BPFTIME_PERF_WALL_CLOCK", prev.c_str(), 1);
+			else
+				unsetenv("BPFTIME_PERF_WALL_CLOCK");
+		}
+	} wcg{ old_wc != nullptr, old_wc ? old_wc : "" };
+	REQUIRE(setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1) == 0);
+
+	scoped_perf_shm env("SoftwarePerfOffCpuShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_offcpu");
+	int pfd = bpftime_add_software_perf_event(0, 0, PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 20, true, child, true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+	}
+	uint32_t k0 = 0, k1 = 1;
+	auto *cnt = static_cast<const uint64_t *>(bpftime_map_lookup_elem(map_fd, &k0));
+	auto *pt = static_cast<const uint64_t *>(bpftime_map_lookup_elem(map_fd, &k1));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(pt != nullptr);
+	REQUIRE(*cnt >= 3);
+	REQUIRE(static_cast<int>(*pt >> 32) == child);
+	REQUIRE(static_cast<int>(*pt & 0xffffffffu) == child);
+}
 #endif

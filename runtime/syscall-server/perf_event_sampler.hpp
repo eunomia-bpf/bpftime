@@ -116,27 +116,64 @@ class software_perf_event_sampler {
 			reconcile_threads(specs);
 		}
 		drain_samples();
+		if (wall_clock_enabled())
+			poll_offcpu_wall_clock(specs, now);
 	}
 
 	size_t attached_count() const noexcept { return entries_.size(); }
 	size_t idle_scans_size() const noexcept { return tid_activity_.size(); }
 	uint64_t lookup_cached_or_scan_tls(int pid, int tid) { return resolve_thread_tls(pid, tid); }
 
-	static bool parse_proc_stat_cpu_ticks(const char *buf, uint64_t &ticks_out) noexcept
+	static bool parse_proc_syscall_sp_pc(const char *buf, uint64_t &sp_out,
+					     uint64_t &pc_out) noexcept
+	{
+		if (!buf || std::strncmp(buf, "running", 7) == 0)
+			return false;
+		const char *p = buf;
+		uint64_t sp = 0, pc = 0;
+		int field = 0;
+		for (; *p && field < 9; ++field) {
+			while (*p == ' ' || *p == '\t')
+				++p;
+			if (!*p || *p == '\n')
+				break;
+			char *end = nullptr;
+			const uint64_t val = std::strtoull(p, &end, 0);
+			if (end == p)
+				return false;
+			if (field == 7)
+				sp = val;
+			else if (field == 8)
+				pc = val;
+			p = end;
+		}
+		if (field < 9 || !sp || !pc)
+			return false;
+		sp_out = sp;
+		pc_out = pc;
+		return true;
+	}
+
+	static bool parse_proc_stat_state_and_ticks(const char *buf, char &state_out,
+						    uint64_t &ticks_out) noexcept
 	{
 		const char *p = buf ? std::strrchr(buf, ')') : nullptr;
 		if (!p)
 			return false;
 		++p;
+		char st = '?';
 		uint64_t utime = 0;
 		for (int field = 3; *p && field <= 15; ++field) {
 			while (*p == ' ')
 				++p;
 			if (!*p)
 				break;
-			if (field == 14) {
+			if (field == 3) {
+				st = *p;
+			} else if (field == 14) {
 				utime = std::strtoull(p, nullptr, 10);
 			} else if (field == 15) {
+				state_out = st;
 				ticks_out = utime + std::strtoull(p, nullptr, 10);
 				return true;
 			}
@@ -144,6 +181,12 @@ class software_perf_event_sampler {
 				++p;
 		}
 		return false;
+	}
+
+	static bool parse_proc_stat_cpu_ticks(const char *buf, uint64_t &ticks_out) noexcept
+	{
+		char st = '?';
+		return parse_proc_stat_state_and_ticks(buf, st, ticks_out);
 	}
 
     private:
@@ -212,6 +255,19 @@ class software_perf_event_sampler {
 		struct rlimit rl {};
 		return (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 256) ?
 			       std::min<size_t>(2048, rl.rlim_cur / 2) : 256;
+	}
+
+	static bool wall_clock_enabled() noexcept
+	{
+		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
+		return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' ||
+			     v[0] == 't' || v[0] == 'T' || v[0] == 'a' || v[0] == 'A');
+	}
+
+	static bool wall_clock_all_workers() noexcept
+	{
+		const char *v = std::getenv("BPFTIME_PERF_WALL_CLOCK");
+		return v && (v[0] == 'a' || v[0] == 'A');
 	}
 
 	static size_t read_proc_file(const char *path, char *buf, size_t cap) noexcept
@@ -430,6 +486,10 @@ class software_perf_event_sampler {
 		tls_cache_.clear();
 		next_tls_scan_.clear();
 		drain_cursor_ = 0;
+		wall_main_targets_.clear();
+		wall_worker_targets_.clear();
+		wall_worker_cursor_ = 0;
+		oncpu_seen_tids_.clear();
 		has_reconciled_ = false;
 	}
 
@@ -448,6 +508,8 @@ class software_perf_event_sampler {
 		std::unordered_set<int> live_tids, live_pids;
 		std::vector<candidate> candidates;
 		std::vector<std::pair<int, int>> pid_tids;
+		wall_main_targets_.clear();
+		wall_worker_targets_.clear();
 
 		for (size_t si = 0; si < specs.size(); ++si) {
 			const auto &spec = specs[si];
@@ -469,6 +531,8 @@ class software_perf_event_sampler {
 				live_keys.insert({ spec.prog_id, spec.config, tid });
 				live_tids.insert(tid);
 				candidates.push_back({ si, pid, tid, 0 });
+				wall_target wt{ spec.prog_id, pid, tid, spec.is_freq ? 0 : spec.rate };
+				(tid == pid ? wall_main_targets_ : wall_worker_targets_).push_back(wt);
 			}
 		}
 
@@ -575,6 +639,30 @@ class software_perf_event_sampler {
 			std::memcpy(dst + first, ring, len - first);
 	}
 
+	void dispatch_sample(int prog_id, int pid, int tid, uint64_t user_sp,
+			     const uint8_t *stack_ptr, size_t stack_len, const char *comm,
+			     struct bpf_perf_event_data &ctx)
+	{
+		bpftime_prog *prog = ctx_.find_instantiated_prog(prog_id);
+		if (!prog) {
+			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+			if (!(prog = ctx_.find_instantiated_prog(prog_id)))
+				return;
+		}
+		const uint64_t fsbase = resolve_thread_tls(pid, tid);
+		if (!fsbase && missing_tls_logged_pids_.insert(pid).second) {
+			SPDLOG_WARN("software_perf_event_sampler: missing thread TLS fsbase for pid={} tid={}",
+				    pid, tid);
+		}
+		perf_sample_override ov{ pid, tid, fsbase, user_sp, stack_ptr, stack_len,
+					 (comm && comm[0]) ? comm : nullptr };
+		const auto *prev_ov = current_perf_sample_override;
+		current_perf_sample_override = &ov;
+		uint64_t ret = 0;
+		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
+		current_perf_sample_override = prev_ov;
+	}
+
 	void handle_sample(const perf_tid_entry &e, const uint8_t *rec, size_t len)
 	{
 		size_t off = sizeof(struct perf_event_header);
@@ -635,27 +723,11 @@ class software_perf_event_sampler {
 			}
 		}
 
-		bpftime_prog *prog = ctx_.find_instantiated_prog(e.prog_id);
-		if (!prog) {
-			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
-			if (!(prog = ctx_.find_instantiated_prog(e.prog_id)))
-				return;
-		}
-
 		const int pid = sample_pid ? static_cast<int>(sample_pid) : e.pid;
 		const int tid = sample_tid ? static_cast<int>(sample_tid) : e.tid;
-		const uint64_t fsbase = resolve_thread_tls(pid, tid);
-		if (!fsbase && missing_tls_logged_pids_.insert(pid).second) {
-			SPDLOG_WARN("software_perf_event_sampler: missing thread TLS fsbase for pid={} tid={}",
-				    pid, tid);
-		}
-		perf_sample_override ov{ pid, tid, fsbase, user_sp, stack_ptr, dyn_size,
-					 e.comm[0] ? e.comm : nullptr };
-		const auto *prev_ov = current_perf_sample_override;
-		current_perf_sample_override = &ov;
-		uint64_t ret = 0;
-		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
-		current_perf_sample_override = prev_ov;
+		if (wall_clock_enabled())
+			oncpu_seen_tids_.insert(tid);
+		dispatch_sample(e.prog_id, pid, tid, user_sp, stack_ptr, dyn_size, e.comm, ctx);
 	}
 
 	void drain_samples()
@@ -706,6 +778,89 @@ class software_perf_event_sampler {
 		}
 	}
 
+	template <typename SpecVec>
+	void poll_offcpu_wall_clock(const SpecVec &specs,
+				    std::chrono::steady_clock::time_point now)
+	{
+		if (specs.empty() || (wall_main_targets_.empty() && wall_worker_targets_.empty()))
+			return;
+		uint64_t hz = (specs[0].is_freq && specs[0].rate > 0) ?
+				      std::clamp<uint64_t>(specs[0].rate, 1, 20) : 10;
+		if (has_wall_polled_ && now - last_wall_poll_ < std::chrono::milliseconds(1000 / hz))
+			return;
+		has_wall_polled_ = true;
+		last_wall_poll_ = now;
+
+		uint8_t stack_buf[STACK_SAMPLE_BYTES];
+		size_t emitted = 0;
+		auto sample_one = [&](const wall_target &wt) {
+			if (oncpu_seen_tids_.count(wt.tid))
+				return;
+			char path[64], buf[512], state = '?';
+			uint64_t ticks = 0, sp = 0, pc = 0;
+			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", wt.pid, wt.tid);
+			if (!read_proc_file(path, buf, sizeof(buf)) ||
+			    !parse_proc_stat_state_and_ticks(buf, state, ticks) ||
+			    (state != 'S' && state != 'D'))
+				return;
+			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/syscall", wt.pid, wt.tid);
+			if (!read_proc_file(path, buf, sizeof(buf)) ||
+			    !parse_proc_syscall_sp_pc(buf, sp, pc))
+				return;
+
+			size_t stack_len = 0;
+			while (stack_len < STACK_SAMPLE_BYTES) {
+				const uintptr_t addr = static_cast<uintptr_t>(sp) + stack_len;
+				const size_t chunk = std::min<size_t>(4096 - (addr & 4095u),
+								      STACK_SAMPLE_BYTES - stack_len);
+				if (!raw_vm_read(wt.pid, addr, stack_buf + stack_len, chunk))
+					break;
+				stack_len += chunk;
+			}
+			struct bpf_perf_event_data ctx {};
+			ctx.sample_period = wt.sample_period;
+#if defined(__x86_64__)
+			ctx.regs.rip = pc; ctx.regs.rsp = sp; ctx.regs.cs = 0x33; ctx.regs.ss = 0x2b;
+#elif defined(__aarch64__)
+			ctx.regs.pc = pc; ctx.regs.sp = sp;
+#endif
+			char comm[16] = {};
+			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", wt.pid, wt.tid);
+			if (size_t n = read_proc_file(path, comm, sizeof(comm)); n > 0 && comm[n - 1] == '\n')
+				comm[n - 1] = '\0';
+			dispatch_sample(wt.prog_id, wt.pid, wt.tid, sp,
+					stack_len ? stack_buf : nullptr, stack_len, comm, ctx);
+			++emitted;
+		};
+
+		for (const auto &wt : wall_main_targets_) {
+			if (emitted >= MAX_SAMPLES_PER_POLL)
+				break;
+			sample_one(wt);
+		}
+		const bool include_idle = wall_clock_all_workers();
+		if (!wall_worker_targets_.empty() && emitted < MAX_SAMPLES_PER_POLL) {
+			const size_t n = wall_worker_targets_.size();
+			wall_worker_cursor_ %= n;
+			for (size_t checked = 0; checked < n && emitted < MAX_SAMPLES_PER_POLL; ++checked) {
+				const auto &wt = wall_worker_targets_[wall_worker_cursor_];
+				wall_worker_cursor_ = (wall_worker_cursor_ + 1) % n;
+				if (!include_idle) {
+					auto it = tid_activity_.find(wt.tid);
+					if (it == tid_activity_.end() || it->second.idle >= 6)
+						continue;
+				}
+				sample_one(wt);
+			}
+		}
+		oncpu_seen_tids_.clear();
+	}
+
+	struct wall_target {
+		int prog_id, pid, tid;
+		uint64_t sample_period;
+	};
+
 	std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
 	bpf_attach_ctx ctx_;
 	std::unordered_map<tid_key, perf_tid_entry, tid_key_hash> entries_;
@@ -714,8 +869,11 @@ class software_perf_event_sampler {
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
-	bool has_polled_ = false, has_reconciled_ = false;
-	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
+	std::vector<wall_target> wall_main_targets_, wall_worker_targets_;
+	size_t wall_worker_cursor_ = 0;
+	std::unordered_set<int> oncpu_seen_tids_;
+	bool has_polled_ = false, has_reconciled_ = false, has_wall_polled_ = false;
+	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{}, last_wall_poll_{};
 #else
 	void poll() {}
 
