@@ -34,6 +34,61 @@ void store(uint32_t *p, uint32_t v) noexcept
 {
 	__atomic_store_n(p, v, __ATOMIC_RELEASE);
 }
+
+static_assert(sizeof(unsigned int) == sizeof(uint32_t));
+
+inline uint64_t to_be64(uint64_t v) noexcept
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	return __builtin_bswap64(v);
+#else
+	return v;
+#endif
+}
+inline uint32_t to_be32(uint32_t v) noexcept
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	return __builtin_bswap32(v);
+#else
+	return v;
+#endif
+}
+
+// Use matching 64/32/8-bit relaxed atomic strides across writers and readers so
+// lock-free lookups never mix access widths with concurrent node recycling.
+void copy_to_node_atomic(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
+{
+	uint32_t off = 0;
+	for (; off + 8 <= n; off += 8) {
+		uint64_t w;
+		std::memcpy(&w, src + off, sizeof(w));
+		__atomic_store_n(reinterpret_cast<uint64_t *>(dst + off), w, __ATOMIC_RELAXED);
+	}
+	if (off + 4 <= n) {
+		uint32_t w;
+		std::memcpy(&w, src + off, sizeof(w));
+		__atomic_store_n(reinterpret_cast<uint32_t *>(dst + off), w, __ATOMIC_RELAXED);
+		off += 4;
+	}
+	for (; off < n; ++off)
+		__atomic_store_n(&dst[off], src[off], __ATOMIC_RELAXED);
+}
+
+void copy_from_node_atomic(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
+{
+	uint32_t off = 0;
+	for (; off + 8 <= n; off += 8) {
+		uint64_t w = __atomic_load_n(reinterpret_cast<const uint64_t *>(src + off), __ATOMIC_RELAXED);
+		std::memcpy(dst + off, &w, sizeof(w));
+	}
+	if (off + 4 <= n) {
+		uint32_t w = __atomic_load_n(reinterpret_cast<const uint32_t *>(src + off), __ATOMIC_RELAXED);
+		std::memcpy(dst + off, &w, sizeof(w));
+		off += 4;
+	}
+	for (; off < n; ++off)
+		dst[off] = __atomic_load_n(&src[off], __ATOMIC_RELAXED);
+}
 } // namespace
 
 lpm_trie_map_impl::lpm_trie_map_impl(const shm_init_ctx &ctx,
@@ -88,15 +143,39 @@ int lpm_trie_map_impl::extract_bit(const uint8_t *data, size_t index) const
 size_t lpm_trie_map_impl::longest_prefix_match(uint32_t idx, uint32_t prefixlen,
 					       const bpf_lpm_trie_key *key) const
 {
-	const uint32_t limit = std::min(prefixlen, key->prefixlen);
+	static_assert(sizeof(node_hdr) % 8 == 0);
+	const uint32_t limit = std::min({ prefixlen, key->prefixlen, _max_prefixlen });
+	if (limit == 0)
+		return 0;
 	const uint8_t *node_bits = node_data(idx);
+	uint32_t off = 0;
 	size_t matched = 0;
-	for (; matched < limit; ++matched) {
-		if (extract_bit(node_bits, matched) !=
-		    extract_bit(key->data, matched))
-			break;
+	for (; matched < limit && off + 8 <= _data_size; off += 8, matched += 64) {
+		const uint64_t a = __atomic_load_n(
+			reinterpret_cast<const uint64_t *>(node_bits + off), __ATOMIC_RELAXED);
+		uint64_t b;
+		std::memcpy(&b, key->data + off, sizeof(b));
+		if (const uint64_t diff = to_be64(a ^ b); diff != 0)
+			return std::min<size_t>(limit, matched + static_cast<size_t>(__builtin_clzll(diff)));
 	}
-	return matched;
+	if (matched < limit && off + 4 <= _data_size) {
+		const uint32_t a = __atomic_load_n(
+			reinterpret_cast<const uint32_t *>(node_bits + off), __ATOMIC_RELAXED);
+		uint32_t b;
+		std::memcpy(&b, key->data + off, sizeof(b));
+		if (const uint32_t diff = to_be32(a ^ b); diff != 0)
+			return std::min<size_t>(limit, matched + static_cast<size_t>(__builtin_clz(diff)));
+		off += 4;
+		matched += 32;
+	}
+	for (; matched < limit && off < _data_size; ++off, matched += 8) {
+		const uint8_t a = __atomic_load_n(&node_bits[off], __ATOMIC_RELAXED);
+		if (const uint8_t diff = a ^ key->data[off]; diff != 0) {
+			const size_t lz = static_cast<size_t>(__builtin_clz(static_cast<unsigned int>(diff))) - 24;
+			return std::min<size_t>(limit, matched + lz);
+		}
+	}
+	return limit;
 }
 
 const bpf_lpm_trie_key *lpm_trie_map_impl::checked_key(const void *key,
@@ -156,9 +235,7 @@ uint32_t lpm_trie_map_impl::new_node(const bpf_lpm_trie_key *key,
 	__atomic_store_n(&n->child[1], NIL, __ATOMIC_RELAXED);
 	__atomic_store_n(&n->prefixlen, prefixlen, __ATOMIC_RELAXED);
 	__atomic_store_n(&n->flags, value ? 0 : FLAG_IM, __ATOMIC_RELAXED);
-	uint8_t *dst_data = node_data(idx);
-	for (uint32_t i = 0; i < _data_size; ++i)
-		__atomic_store_n(&dst_data[i], key->data[i], __ATOMIC_RELAXED);
+	copy_to_node_atomic(node_data(idx), key->data, _data_size);
 	if (value)
 		std::memcpy(node_value(idx), value, _value_size);
 	return idx;
@@ -398,9 +475,7 @@ int lpm_trie_map_impl::map_get_next_key(const void *key, void *next_key)
 		}
 		if (found != NIL) {
 			next_lpm_key->prefixlen = load(&node(found)->prefixlen);
-			for (uint32_t i = 0; i < _data_size; ++i)
-				next_lpm_key->data[i] = __atomic_load_n(
-					&node_data(found)[i], __ATOMIC_RELAXED);
+			copy_from_node_atomic(next_lpm_key->data, node_data(found), _data_size);
 		}
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (_ring_head.load(std::memory_order_relaxed) > tail)
