@@ -910,6 +910,22 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	auto config = construct_runtime_config_from_env();
 	size_t memory_size = config.shm_memory_size;
 	size_t max_fd_count = config.max_fd_count;
+	const char *oop_env = std::getenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+	const bool oop_enabled =
+		type != shm_open_type::SHM_OPEN_ONLY &&
+		type != shm_open_type::SHM_NO_CREATE &&
+		oop_env != nullptr && std::strcmp(oop_env, "1") == 0;
+	const std::size_t oop_cap =
+		oop_enabled ? uprobe_oop_ring::configured_capacity() : 0;
+	const std::size_t oop_stack =
+		oop_enabled ? uprobe_oop_ring::configured_stack_bytes() : 0;
+	if (oop_enabled) {
+		const std::size_t ring_mb =
+			(uprobe_oop_ring::required_bytes(oop_cap, oop_stack) +
+			 (2ULL << 20) - 1) >>
+			20;
+		memory_size = std::min<size_t>(memory_size + ring_mb, 10240);
+	}
 	// Seed the process-local fallback so get_runtime_config() never
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
@@ -1038,15 +1054,23 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	}
 	bpftime_set_probe_read_window_config(get_runtime_config());
 	// The collector owns the out-of-process uprobe ring; agents find it.
-	if (open_type == shm_open_type::SHM_OPEN_ONLY)
+	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
 		uprobe_oop = segment.get_segment_manager()
 				     ->find_no_lock<uprobe_oop_ring>(
 					     "bpftime_uprobe_oop_ring")
 				     .first;
-	else if (const char *v = std::getenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
-		 v && std::strcmp(v, "1") == 0)
-		uprobe_oop = shm_find_or_construct<uprobe_oop_ring>(
-			segment, "bpftime_uprobe_oop_ring");
+	} else if (oop_enabled) {
+		try {
+			uprobe_oop = shm_find_or_construct<uprobe_oop_ring>(
+				segment, "bpftime_uprobe_oop_ring",
+				shm_init_ctx(segment), oop_cap, oop_stack);
+		} catch (const boost::interprocess::bad_alloc &e) {
+			SPDLOG_WARN(
+				"Failed to allocate uprobe_oop_ring (capacity={}, stack_bytes={}): {}; falling back to in-process uprobes",
+				oop_cap, oop_stack, e.what());
+			uprobe_oop = nullptr;
+		}
+	}
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	// Move CommSharedMem from the agent’s local memory to shared memory to
 	// improve performance.

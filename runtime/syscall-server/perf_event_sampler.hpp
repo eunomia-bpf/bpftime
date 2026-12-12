@@ -722,8 +722,12 @@ class software_perf_event_sampler {
 	void drain_uprobe_oop_ring()
 	{
 		auto *ring = shm_holder.global_shared_memory.get_uprobe_oop_ring();
+		if (!ring)
+			return;
+		const size_t cap = ring->capacity();
+		const size_t max_stack = ring->max_stack_bytes();
 		uint64_t pos = 0;
-		for (size_t n = 0; ring && n < uprobe_oop_ring::CAPACITY; ++n) {
+		for (size_t n = 0; n < cap; ++n) {
 			auto *s = ring->peek_ready(pos);
 			if (!s)
 				break;
@@ -733,14 +737,14 @@ class software_perf_event_sampler {
 			if (prog) {
 				const int pid = s->pid.load(std::memory_order_relaxed);
 				if (oop_handled_ == 0) {
-					SPDLOG_INFO("Out-of-process uprobe ring active (first prog_id={}, pid={})",
-						    s->prog_id, pid);
+					SPDLOG_INFO("Out-of-process uprobe ring active (first prog_id={}, pid={}, capacity={}, stack_bytes={})",
+						    s->prog_id, pid, cap, max_stack);
 				}
 				++oop_handled_;
 				const size_t regs_len = std::min<size_t>(
 					s->regs_len, uprobe_oop_ring::MAX_REGS_BYTES);
 				const size_t stack_len = std::min<size_t>(
-					s->stack_len, uprobe_oop_ring::MAX_STACK_BYTES);
+					s->stack_len, max_stack);
 				auto [cit, inserted] = oop_comm_progs_.emplace(s->prog_id, false);
 				if (inserted) {
 					for (const auto &in : prog->get_insns())
@@ -759,7 +763,7 @@ class software_perf_event_sampler {
 						comm[cn - 1] = '\0';
 				}
 				perf_sample_override ov{ pid, s->tid, s->fsbase, s->user_sp,
-							 stack_len ? s->stack : nullptr,
+							 stack_len ? ring->slot_stack(pos) : nullptr,
 							 stack_len, comm[0] ? comm : nullptr };
 				const auto *prev_ov = current_perf_sample_override;
 				const auto prev_cookie = current_thread_bpf_cookie;

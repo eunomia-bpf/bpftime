@@ -9,12 +9,14 @@
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
+#include <boost/interprocess/offset_ptr.hpp>
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
@@ -176,11 +178,17 @@ using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
 // Lock-free bounded MPSC ring for out-of-process uprobes, allocated only
 // when the collector sets BPFTIME_UPROBE_OUT_OF_PROCESS=1. Producers never
-// wait: a full ring drops the hit and bumps dropped_.
+// wait: a full ring drops the hit and bumps dropped_. Capacity and per-slot
+// stack snapshot size are configured by the collector via
+// BPFTIME_UPROBE_OOP_RING_CAPACITY and BPFTIME_UPROBE_OOP_STACK_BYTES.
 struct uprobe_oop_ring {
-	static constexpr std::size_t CAPACITY = 1024;
+	static constexpr std::size_t DEFAULT_CAPACITY = 1024;
+	static constexpr std::size_t MIN_CAPACITY = 16;
+	static constexpr std::size_t MAX_CAPACITY = 16384;
 	static constexpr std::size_t MAX_REGS_BYTES = 288;
-	static constexpr std::size_t MAX_STACK_BYTES = 8192;
+	static constexpr std::size_t DEFAULT_STACK_BYTES = 8192;
+	static constexpr std::size_t MIN_STACK_BYTES = 1024;
+	static constexpr std::size_t MAX_STACK_BYTES = 65536;
 
 	struct slot {
 		std::atomic<std::uint64_t> seq{ 0 };
@@ -189,18 +197,120 @@ struct uprobe_oop_ring {
 		std::uint32_t regs_len = 0, stack_len = 0;
 		std::uint64_t cookie = 0, fsbase = 0, user_sp = 0;
 		std::uint8_t regs[MAX_REGS_BYTES]{};
-		std::uint8_t stack[MAX_STACK_BYTES]{};
 	};
 
-	alignas(64) std::atomic<std::uint64_t> head_{ 0 };
-	alignas(64) std::atomic<std::uint64_t> tail_{ 0 };
-	alignas(64) std::atomic<std::uint64_t> dropped_{ 0 };
-	slot slots_[CAPACITY];
+	// Explicit 64-byte spacing without over-alignment (Boost.Interprocess
+	// named allocations are only 8-byte aligned, so alignas(64) risks movaps
+	// faults under optimizing compilers).
+	std::atomic<std::uint64_t> head_{ 0 };
+	std::uint8_t pad_head_[56]{};
+	std::atomic<std::uint64_t> tail_{ 0 };
+	std::uint8_t pad_tail_[56]{};
+	std::atomic<std::uint64_t> dropped_{ 0 };
+	std::uint8_t pad_dropped_[56]{};
+	std::uint32_t capacity_ = 0;
+	std::uint32_t stack_bytes_ = 0;
+	boost::interprocess::offset_ptr<slot> slots_{ nullptr };
+	boost::interprocess::offset_ptr<std::uint8_t> stacks_{ nullptr };
 
-	uprobe_oop_ring() noexcept
+	static bool parse_env_u64(const char *name, std::uint64_t &out) noexcept
 	{
-		for (std::size_t i = 0; i < CAPACITY; ++i)
-			slots_[i].seq.store(i, std::memory_order_relaxed);
+		const char *raw = std::getenv(name);
+		if (!raw || raw[0] < '0' || raw[0] > '9')
+			return false;
+		char *end = nullptr;
+		errno = 0;
+		unsigned long long val = std::strtoull(raw, &end, 10);
+		if (errno != 0 || end == raw || *end != '\0')
+			return false;
+		out = static_cast<std::uint64_t>(val);
+		return true;
+	}
+
+	static std::size_t normalize_capacity(std::size_t v) noexcept
+	{
+		const std::size_t clamped =
+			std::clamp(v, MIN_CAPACITY, MAX_CAPACITY);
+		std::size_t pow2 = MIN_CAPACITY;
+		while (pow2 < clamped && pow2 < MAX_CAPACITY)
+			pow2 <<= 1;
+		return std::min(pow2, MAX_CAPACITY);
+	}
+
+	static std::size_t normalize_stack_bytes(std::size_t v) noexcept
+	{
+		const std::size_t clamped =
+			std::clamp(v, MIN_STACK_BYTES, MAX_STACK_BYTES);
+		return clamped & ~std::size_t{ 7 };
+	}
+
+	static std::size_t configured_capacity() noexcept
+	{
+		std::uint64_t v = 0;
+		if (!parse_env_u64("BPFTIME_UPROBE_OOP_RING_CAPACITY", v) ||
+		    v == 0)
+			return DEFAULT_CAPACITY;
+		return normalize_capacity(
+			static_cast<std::size_t>(std::min<std::uint64_t>(v, MAX_CAPACITY)));
+	}
+
+	static std::size_t configured_stack_bytes() noexcept
+	{
+		std::uint64_t v = 0;
+		if (!parse_env_u64("BPFTIME_UPROBE_OOP_STACK_BYTES", v) ||
+		    v == 0)
+			return DEFAULT_STACK_BYTES;
+		return normalize_stack_bytes(static_cast<std::size_t>(
+			std::min<std::uint64_t>(v, MAX_STACK_BYTES)));
+	}
+
+	static std::size_t required_bytes(std::size_t cap,
+					  std::size_t stack_bytes) noexcept
+	{
+		return sizeof(uprobe_oop_ring) +
+		       cap * (sizeof(slot) + stack_bytes);
+	}
+
+	uprobe_oop_ring(const shm_init_ctx &ctx,
+			std::size_t cap = DEFAULT_CAPACITY,
+			std::size_t stack_bytes = DEFAULT_STACK_BYTES)
+	{
+		cap = normalize_capacity(cap);
+		stack_bytes = normalize_stack_bytes(stack_bytes);
+		auto slot_alloc = ctx.allocator<slot>();
+		auto byte_alloc = ctx.allocator<std::uint8_t>();
+		auto raw_slots = slot_alloc.allocate(cap);
+		for (std::size_t i = 0; i < cap; ++i)
+			new (raw_slots.get() + i) slot();
+		try {
+			auto raw_stacks = byte_alloc.allocate(cap * stack_bytes);
+			std::memset(raw_stacks.get(), 0, cap * stack_bytes);
+			slots_ = raw_slots;
+			stacks_ = raw_stacks;
+		} catch (...) {
+			slot_alloc.deallocate(raw_slots, cap);
+			throw;
+		}
+		capacity_ = static_cast<std::uint32_t>(cap);
+		stack_bytes_ = static_cast<std::uint32_t>(stack_bytes);
+		for (std::size_t i = 0; i < cap; ++i)
+			raw_slots[i].seq.store(i, std::memory_order_relaxed);
+	}
+
+	std::size_t capacity() const noexcept { return capacity_; }
+	std::size_t max_stack_bytes() const noexcept { return stack_bytes_; }
+
+	slot &slot_at(std::uint64_t pos) noexcept
+	{
+		return slots_.get()[pos & (static_cast<std::size_t>(capacity_) - 1)];
+	}
+
+	std::uint8_t *slot_stack(std::uint64_t pos) noexcept
+	{
+		const std::size_t idx =
+			static_cast<std::size_t>(pos) &
+			(static_cast<std::size_t>(capacity_) - 1);
+		return stacks_.get() + idx * static_cast<std::size_t>(stack_bytes_);
 	}
 
 	bool try_push(int32_t prog_id, int32_t pid, int32_t tid,
@@ -208,9 +318,13 @@ struct uprobe_oop_ring {
 		      const void *regs, std::size_t regs_len,
 		      const void *stack, std::size_t stack_len) noexcept
 	{
+		if (!slots_ || !stacks_ || capacity_ == 0 || stack_bytes_ == 0)
+			return false;
+		const std::size_t mask = static_cast<std::size_t>(capacity_) - 1;
 		uint64_t pos = head_.load(std::memory_order_relaxed);
 		for (;;) {
-			const auto diff = (int64_t)(slots_[pos % CAPACITY].seq.load(
+			const auto diff =
+				(int64_t)(slots_[pos & mask].seq.load(
 						  std::memory_order_acquire) -
 					  pos);
 			if (diff < 0) {
@@ -224,16 +338,16 @@ struct uprobe_oop_ring {
 			if (diff > 0)
 				pos = head_.load(std::memory_order_relaxed);
 		}
-		auto &s = slots_[pos % CAPACITY];
+		auto &s = slots_[pos & mask];
 		s.pid.store(pid, std::memory_order_release);
 		s.prog_id = prog_id, s.tid = tid;
 		s.regs_len = std::min(regs_len, MAX_REGS_BYTES);
-		s.stack_len = std::min(stack_len, MAX_STACK_BYTES);
+		s.stack_len = std::min<std::size_t>(stack_len, stack_bytes_);
 		s.cookie = cookie, s.fsbase = fsbase, s.user_sp = user_sp;
 		if (regs && s.regs_len)
 			std::memcpy(s.regs, regs, s.regs_len);
 		if (stack && s.stack_len)
-			std::memcpy(s.stack, stack, s.stack_len);
+			std::memcpy(slot_stack(pos), stack, s.stack_len);
 		s.seq.store(pos + 1, std::memory_order_release);
 		return true;
 	}
@@ -242,8 +356,10 @@ struct uprobe_oop_ring {
 	// SIGKILLed between claiming and publishing it.
 	slot *peek_ready(uint64_t &pos) noexcept
 	{
+		if (!slots_ || !stacks_ || capacity_ == 0)
+			return nullptr;
 		pos = tail_.load(std::memory_order_relaxed);
-		auto &s = slots_[pos % CAPACITY];
+		auto &s = slot_at(pos);
 		const uint64_t seq = s.seq.load(std::memory_order_acquire);
 		if (seq == pos + 1)
 			return &s;
@@ -262,11 +378,11 @@ struct uprobe_oop_ring {
 
 	void finish_pop(uint64_t pos) noexcept
 	{
-		auto &s = slots_[pos % CAPACITY];
+		auto &s = slot_at(pos);
 		// Clear pid before releasing seq so a reused slot never sees a
 		// stale dead pid from a prior wrap before the new writer runs.
 		s.pid.store(0, std::memory_order_relaxed);
-		s.seq.store(pos + CAPACITY, std::memory_order_release);
+		s.seq.store(pos + capacity_, std::memory_order_release);
 		tail_.store(pos + 1, std::memory_order_relaxed);
 	}
 

@@ -969,7 +969,7 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 		_exit(0);
 	REQUIRE(waitpid(dead, &status, 0) == dead);
 	uint8_t dummy_regs[168]{};
-	for (size_t i = 0; i < bpftime::uprobe_oop_ring::CAPACITY; ++i) {
+	for (size_t i = 0; i < ring->capacity(); ++i) {
 		REQUIRE(ring->try_push(prog_fd, dead, dead, 0, 0, 0, dummy_regs,
 				       sizeof(dummy_regs), nullptr, 0));
 		uint64_t pos = 0;
@@ -980,7 +980,7 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	// Slot 0 wrapped to pos == CAPACITY+1; finish_pop must have cleared pid,
 	// so an in-flight writer before pid publish cannot be prematurely reclaimed.
 	const uint64_t stuck_pos = ring->head_.fetch_add(1);
-	auto &slot0 = ring->slots_[stuck_pos % bpftime::uprobe_oop_ring::CAPACITY];
+	auto &slot0 = ring->slot_at(stuck_pos);
 	REQUIRE(slot0.pid.load() == 0);
 	uint64_t out_pos = 0;
 	REQUIRE(ring->peek_ready(out_pos) == nullptr);
@@ -993,7 +993,7 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	// Corrupt oversized lengths in SHM must be clamped safely on drain.
 	REQUIRE(ring->try_push(prog_fd, dead, dead, 0, 0, 0, dummy_regs,
 			       sizeof(dummy_regs), nullptr, 0));
-	auto &slot1 = ring->slots_[(stuck_pos + 1) % bpftime::uprobe_oop_ring::CAPACITY];
+	auto &slot1 = ring->slot_at(stuck_pos + 1);
 	slot1.regs_len = 0x100000;
 	slot1.stack_len = 0x100000;
 	sampler.poll();
@@ -1142,5 +1142,79 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 	REQUIRE(cnt != nullptr);
 	REQUIRE(*cnt >= 5);
 	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
+}
+
+TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack bytes",
+	  "[perf_event][software_perf_event]")
+{
+	struct env_guard {
+		~env_guard()
+		{
+			unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+			unsetenv("BPFTIME_UPROBE_OOP_RING_CAPACITY");
+			unsetenv("BPFTIME_UPROBE_OOP_STACK_BYTES");
+		}
+	} eg;
+	using R = bpftime::uprobe_oop_ring;
+
+	unsetenv("BPFTIME_UPROBE_OOP_RING_CAPACITY");
+	unsetenv("BPFTIME_UPROBE_OOP_STACK_BYTES");
+	REQUIRE(R::configured_capacity() == 1024);
+	REQUIRE(R::configured_stack_bytes() == 8192);
+
+	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "50", 1);
+	REQUIRE(R::configured_capacity() == 64);
+	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "4", 1);
+	REQUIRE(R::configured_capacity() == 16);
+	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "999999", 1);
+	REQUIRE(R::configured_capacity() == 16384);
+	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "bad", 1);
+	REQUIRE(R::configured_capacity() == 1024);
+
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "24581", 1);
+	REQUIRE(R::configured_stack_bytes() == 24576);
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "100", 1);
+	REQUIRE(R::configured_stack_bytes() == 1024);
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "999999", 1);
+	REQUIRE(R::configured_stack_bytes() == 65536);
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "-4096", 1);
+	REQUIRE(R::configured_stack_bytes() == 8192);
+
+	setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "64", 1);
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "24576", 1);
+	scoped_perf_shm env("UprobeOopConfigShm");
+	auto *ring = bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring();
+	REQUIRE(ring != nullptr);
+	REQUIRE(ring->capacity() == 64);
+	REQUIRE(ring->max_stack_bytes() == 24576);
+
+	std::vector<uint8_t> deep_stack(24576, 0xA5);
+	const uint64_t deep_sentinel = 0xDEADBEEFCAFE1234ULL;
+	std::memcpy(deep_stack.data() + 20000, &deep_sentinel, sizeof(deep_sentinel));
+	uint8_t dummy_regs[bpftime::uprobe_oop_ring::MAX_REGS_BYTES]{};
+	REQUIRE(ring->try_push(7, getpid(), 1, 0, 0, 0x7fff00000000ULL,
+			       dummy_regs, sizeof(dummy_regs),
+			       deep_stack.data(), deep_stack.size()));
+	uint64_t pos = 0;
+	auto *s = ring->peek_ready(pos);
+	REQUIRE(s != nullptr);
+	REQUIRE(s->stack_len == 24576);
+	uint64_t got = 0;
+	std::memcpy(&got, ring->slot_stack(pos) + 20000, sizeof(got));
+	REQUIRE(got == deep_sentinel);
+	ring->finish_pop(pos);
+
+	for (size_t i = 0; i < 64; ++i) {
+		REQUIRE(ring->try_push(7, getpid(), 1, 0, 0, 0, dummy_regs, 8,
+				       nullptr, 0));
+	}
+	REQUIRE_FALSE(ring->try_push(7, getpid(), 1, 0, 0, 0, dummy_regs, 8,
+				     nullptr, 0));
+	REQUIRE(ring->dropped() == 1);
+	for (size_t i = 0; i < 64; ++i) {
+		REQUIRE(ring->peek_ready(pos) != nullptr);
+		ring->finish_pop(pos);
+	}
 }
 #endif
