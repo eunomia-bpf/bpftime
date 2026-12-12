@@ -83,8 +83,12 @@ class hash_map_of_maps_impl {
 	void *elem_lookup_userspace(const void *key)
 	{
 		static thread_local int snapshot;
+		// A missing key and a stored 0 both mean "no inner map", and the
+		// syscall path reports ENOENT for both, as the kernel does for
+		// BPF_MAP_LOOKUP_ELEM on HASH_OF_MAPS. The helper path above
+		// sets it for the same reason.
 		if (!map_impl.elem_lookup_copy(key, &snapshot) || snapshot == 0)
-			return nullptr;
+			return errno = ENOENT, nullptr;
 		return &snapshot;
 	}
 	// Only the syscall path writes: the handler rejects helper updates and
