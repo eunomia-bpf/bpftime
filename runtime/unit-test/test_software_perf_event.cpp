@@ -6,6 +6,8 @@
 #include "common_def.hpp"
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include "perf_event_sampler.hpp"
+#include "shm_allocation_test_paths.hpp"
+#include <dlfcn.h>
 #include <csignal>
 #include <sys/wait.h>
 #endif
@@ -904,5 +906,153 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 	REQUIRE(val(0) == -EPERM);
 	REQUIRE(val(1) == -EFAULT);
 	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
+}
+
+TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs it",
+	  "[perf_event][software_perf_event]")
+{
+	// Only the collector opts in; the agent finds the ring by name.
+	REQUIRE(setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1) == 0);
+	scoped_perf_shm env("UprobeOopShm");
+	unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+	auto *ring = bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring();
+	REQUIRE(ring != nullptr);
+	bpftime::runtime_config cfg;
+	cfg.set_vm_name(DEFAULT_VM_NAME);
+	bpftime::shm_holder.global_shared_memory.set_runtime_config(std::move(cfg));
+	auto [map_fd, prog_fd] = create_counting_perf_prog("oop_uprobe");
+	Dl_info libc{};
+	REQUIRE(dladdr(reinterpret_cast<void *>(&getpgid), &libc) != 0);
+	bpf_link_create_args args{};
+	args.prog_fd = prog_fd;
+	args.target_fd = bpftime_uprobe_create(-1, -1, libc.dli_fname,
+					       (uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase,
+					       false, 0);
+	args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	REQUIRE(bpftime_link_create(-1, &args) >= 0);
+
+	// The helper calls getpgid(0) once, then exits on EOF of its pipe.
+	int ctrl[2];
+	REQUIRE(pipe(ctrl) == 0);
+	const pid_t child = env.child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ctrl[1]);
+		freopen("/dev/null", "w", stdout);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
+		      std::to_string(ctrl[0]).c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl[0]);
+	close(ctrl[1]);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	env.child = -1;
+	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+
+	auto value = [&](uint32_t k) {
+		return *static_cast<const uint64_t *>(bpftime_map_lookup_elem(map_fd, &k));
+	};
+	REQUIRE(value(0) == 0); // the target ran no BPF
+	bpftime::software_perf_event_sampler sampler;
+	sampler.poll();
+	REQUIRE(value(0) == 1);
+	REQUIRE((value(1) >> 32) == static_cast<uint64_t>(child));
+	REQUIRE(ring->dropped() == 0);
+
+	// 1) Wrap-around stale dead-PID safety, SIGKILL mid-write reclaim, and
+	//    completed-event preservation on dead PID.
+	pid_t dead = fork();
+	REQUIRE(dead >= 0);
+	if (dead == 0)
+		_exit(0);
+	REQUIRE(waitpid(dead, &status, 0) == dead);
+	uint8_t dummy_regs[168]{};
+	for (size_t i = 0; i < bpftime::uprobe_oop_ring::CAPACITY; ++i) {
+		REQUIRE(ring->try_push(prog_fd, dead, dead, 0, 0, 0, dummy_regs,
+				       sizeof(dummy_regs), nullptr, 0));
+		uint64_t pos = 0;
+		auto *s = ring->peek_ready(pos);
+		REQUIRE(s != nullptr);
+		ring->finish_pop(pos);
+	}
+	// Slot 0 wrapped to pos == CAPACITY+1; finish_pop must have cleared pid,
+	// so an in-flight writer before pid publish cannot be prematurely reclaimed.
+	const uint64_t stuck_pos = ring->head_.fetch_add(1);
+	auto &slot0 = ring->slots_[stuck_pos % bpftime::uprobe_oop_ring::CAPACITY];
+	REQUIRE(slot0.pid.load() == 0);
+	uint64_t out_pos = 0;
+	REQUIRE(ring->peek_ready(out_pos) == nullptr);
+	REQUIRE(ring->tail_.load() == stuck_pos);
+	// Now simulate SIGKILL after writer published dead pid (seq still stuck_pos).
+	slot0.pid.store(dead, std::memory_order_release);
+	REQUIRE(ring->peek_ready(out_pos) == nullptr);
+	REQUIRE(ring->tail_.load() == stuck_pos + 1);
+	REQUIRE(slot0.pid.load() == 0);
+	// Corrupt oversized lengths in SHM must be clamped safely on drain.
+	REQUIRE(ring->try_push(prog_fd, dead, dead, 0, 0, 0, dummy_regs,
+			       sizeof(dummy_regs), nullptr, 0));
+	auto &slot1 = ring->slots_[(stuck_pos + 1) % bpftime::uprobe_oop_ring::CAPACITY];
+	slot1.regs_len = 0x100000;
+	slot1.stack_len = 0x100000;
+	sampler.poll();
+	REQUIRE(value(0) == 2);
+
+	// 2) Programs using in-process-only helpers (e.g. bpf_get_func_ip=173)
+	//    must automatically fall back to in-process execution.
+	int fb_map = bpftime_maps_create(
+		-1, "oop_fb_map",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 1 });
+	REQUIRE(fb_map >= 0);
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	const std::vector<ebpf_inst> fb_prog = {
+		mk(0x85, 0, 0, 0, 173), // bpf_get_func_ip -> forces in-process
+		mk(0x62, 10, 0, -4, 0),
+		mk(0x18, 1, 1, 0, fb_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),
+		mk(0x79, 3, 0, 0, 0), mk(0x07, 3, 0, 0, 1), mk(0x7b, 0, 3, 0, 0),
+		mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+	};
+	int fb_prog_fd = bpftime_progs_create(-1, fb_prog.data(), fb_prog.size(),
+					      "oop_fallback_prog",
+					      BPF_PROG_TYPE_KPROBE);
+	REQUIRE(fb_prog_fd >= 0);
+	bpf_link_create_args fb_args{};
+	fb_args.prog_fd = fb_prog_fd;
+	fb_args.target_fd = bpftime_uprobe_create(
+		-1, -1, libc.dli_fname,
+		(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false, 0);
+	fb_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	REQUIRE(bpftime_link_create(-1, &fb_args) >= 0);
+	REQUIRE(pipe(ctrl) == 0);
+	const pid_t child2 = env.child = fork();
+	REQUIRE(child2 >= 0);
+	if (child2 == 0) {
+		close(ctrl[1]);
+		freopen("/dev/null", "w", stdout);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
+		      std::to_string(ctrl[0]).c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl[0]);
+	close(ctrl[1]);
+	REQUIRE(waitpid(child2, &status, 0) == child2);
+	env.child = -1;
+	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+	uint32_t k0 = 0;
+	auto *fb_val = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(fb_map, &k0));
+	REQUIRE(fb_val != nullptr);
+	// Must already be 1 BEFORE sampler.poll() (ran in-process).
+	REQUIRE(*fb_val == 1);
 }
 #endif

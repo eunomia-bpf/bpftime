@@ -1703,7 +1703,9 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 		auto start = steady_clock::now();
 		for (;;) {
 			if (has_software_perf_clock_events_.load(
-				    std::memory_order_acquire)) {
+				    std::memory_order_acquire) ||
+			    shm_holder.global_shared_memory
+					    .get_uprobe_oop_ring() != nullptr) {
 				bpftime::get_software_perf_sampler().poll();
 			}
 			int kernel_result =
