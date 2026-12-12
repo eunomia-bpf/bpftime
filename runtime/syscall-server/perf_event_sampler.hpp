@@ -146,9 +146,57 @@ class software_perf_event_sampler {
 		return false;
 	}
 
+	static constexpr size_t DEFAULT_DATA_PAGES = 16; // 64 KiB SPSC ring per tid
+	static constexpr size_t MIN_DATA_PAGES = 4;
+	static constexpr size_t MAX_DATA_PAGES = 1024;
+	static constexpr uint32_t DEFAULT_STACK_SAMPLE_BYTES = 8192;
+	static constexpr uint32_t MIN_STACK_SAMPLE_BYTES = 1024;
+	static constexpr uint32_t MAX_STACK_SAMPLE_BYTES = 65528; // perf_event limit
+
+	static bool parse_env_u64(const char *name, uint64_t &out) noexcept
+	{
+		const char *raw = std::getenv(name);
+		if (!raw || raw[0] < '0' || raw[0] > '9')
+			return false;
+		char *end = nullptr;
+		errno = 0;
+		unsigned long long val = std::strtoull(raw, &end, 10);
+		if (errno != 0 || end == raw || *end != '\0')
+			return false;
+		out = static_cast<uint64_t>(val);
+		return true;
+	}
+
+	static uint32_t configured_stack_sample_bytes() noexcept
+	{
+		uint64_t v = 0;
+		if (!parse_env_u64("BPFTIME_PERF_STACK_BYTES", v) || v == 0)
+			return DEFAULT_STACK_SAMPLE_BYTES;
+		const uint64_t clamped = std::clamp<uint64_t>(
+			v, MIN_STACK_SAMPLE_BYTES, MAX_STACK_SAMPLE_BYTES);
+		return static_cast<uint32_t>(clamped & ~uint64_t{ 7 });
+	}
+
+	static size_t configured_ring_data_pages(uint32_t stack_bytes,
+						 size_t page_size) noexcept
+	{
+		uint64_t v = DEFAULT_DATA_PAGES;
+		uint64_t parsed = 0;
+		if (parse_env_u64("BPFTIME_PERF_RING_PAGES", parsed) && parsed > 0)
+			v = parsed;
+		const size_t ps = page_size ? page_size : 4096;
+		// Leave room for at least two full-size samples (header + regs + stack).
+		const size_t min_for_stack =
+			((static_cast<size_t>(stack_bytes) + 4096 + ps - 1) / ps) * 2;
+		size_t want = static_cast<size_t>(std::min<uint64_t>(v, MAX_DATA_PAGES));
+		want = std::max(want, std::max(MIN_DATA_PAGES, min_for_stack));
+		size_t pow2 = MIN_DATA_PAGES;
+		while (pow2 < want && pow2 < MAX_DATA_PAGES)
+			pow2 <<= 1;
+		return std::min(pow2, MAX_DATA_PAGES);
+	}
+
     private:
-	static constexpr size_t DATA_PAGES = 16; // 64 KiB SPSC ring per tid
-	static constexpr uint32_t STACK_SAMPLE_BYTES = 8192;
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
 
 	struct tid_key {
@@ -521,6 +569,8 @@ class software_perf_event_sampler {
 		std::sort(candidates.begin(), candidates.end(),
 			  [](const candidate &a, const candidate &b) { return a.delta_ticks > b.delta_ticks; });
 
+		const uint32_t stack_sample_bytes = configured_stack_sample_bytes();
+		const size_t data_pages = configured_ring_data_pages(stack_sample_bytes, page_size);
 		for (const auto &c : candidates) {
 			if ((filter_idle && c.delta_ticks == 0) || entries_.size() >= max_fds)
 				break;
@@ -540,13 +590,13 @@ class software_perf_event_sampler {
 			pe.exclude_kernel = 1;
 			pe.exclude_hv = 1;
 			pe.sample_regs_user = arch_user_regs_mask();
-			pe.sample_stack_user = STACK_SAMPLE_BYTES;
+			pe.sample_stack_user = stack_sample_bytes;
 
 			int64_t fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
 			if (fd < 0)
 				continue;
-			const size_t data_size = DATA_PAGES * page_size;
+			const size_t data_size = data_pages * page_size;
 			const size_t mmap_len = page_size + data_size;
 			int64_t map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
 						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

@@ -905,4 +905,85 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 	REQUIRE(val(1) == -EFAULT);
 	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
 }
+
+TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes",
+	  "[perf_event][software_perf_event]")
+{
+	struct env_guard {
+		~env_guard()
+		{
+			unsetenv("BPFTIME_PERF_STACK_BYTES");
+			unsetenv("BPFTIME_PERF_RING_PAGES");
+		}
+	} eg;
+	using S = bpftime::software_perf_event_sampler;
+
+	unsetenv("BPFTIME_PERF_STACK_BYTES");
+	unsetenv("BPFTIME_PERF_RING_PAGES");
+	REQUIRE(S::configured_stack_sample_bytes() == 8192);
+	REQUIRE(S::configured_ring_data_pages(8192, 4096) == 16);
+
+	// Validation, 8-byte alignment, clamping, power-of-two & auto-sizing.
+	setenv("BPFTIME_PERF_STACK_BYTES", "24581", 1);
+	REQUIRE(S::configured_stack_sample_bytes() == 24576);
+	setenv("BPFTIME_PERF_STACK_BYTES", "128", 1);
+	REQUIRE(S::configured_stack_sample_bytes() == 1024);
+	setenv("BPFTIME_PERF_STACK_BYTES", "999999", 1);
+	REQUIRE(S::configured_stack_sample_bytes() == 65528);
+	setenv("BPFTIME_PERF_STACK_BYTES", "invalid", 1);
+	REQUIRE(S::configured_stack_sample_bytes() == 8192);
+	setenv("BPFTIME_PERF_STACK_BYTES", " -1", 1);
+	REQUIRE(S::configured_stack_sample_bytes() == 8192);
+
+	// Large stack must automatically raise ring pages above default 16.
+	REQUIRE(S::configured_ring_data_pages(32768, 4096) == 32);
+	REQUIRE(S::configured_ring_data_pages(65528, 4096) == 64);
+	setenv("BPFTIME_PERF_RING_PAGES", "20", 1);
+	REQUIRE(S::configured_ring_data_pages(8192, 4096) == 32);
+	setenv("BPFTIME_PERF_RING_PAGES", "999999", 1);
+	REQUIRE(S::configured_ring_data_pages(8192, 4096) == 1024);
+	setenv("BPFTIME_PERF_RING_PAGES", "bogus", 1);
+	REQUIRE(S::configured_ring_data_pages(8192, 4096) == 16);
+
+	if (int64_t r = probe_unprivileged_perf_open(); r < 0)
+		SKIP("Kernel denied unprivileged perf_event_open (errno=" +
+		     std::to_string(-r) + ")");
+
+	setenv("BPFTIME_PERF_STACK_BYTES", "32768", 1);
+	setenv("BPFTIME_PERF_RING_PAGES", "64", 1);
+	scoped_perf_shm env("SoftwarePerfConfigShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		volatile uint64_t pad[2048]{};
+		volatile uint64_t acc = 0;
+		for (size_t i = 0; i < 2048; ++i)
+			pad[i] = i;
+		for (;;)
+			acc = acc * 1664525ULL + pad[acc & 2047] + 1013904223ULL;
+		_exit(0);
+	}
+	env.child = child;
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_perf_cfg");
+	int pfd = bpftime_add_software_perf_event(0, 0, PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 200, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto end = std::chrono::steady_clock::now() +
+			 std::chrono::milliseconds(400);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	uint32_t k0 = 0;
+	auto *cnt = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(*cnt >= 5);
+	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
+}
 #endif
