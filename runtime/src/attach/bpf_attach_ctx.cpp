@@ -148,10 +148,10 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 	in_push = false;
 }
 
-// Classify a uprobe program once at attach time: programs that require
+// Classify a uprobe program once at attach time: programs that write target
+// memory (bpf_probe_write_user returns -EPERM on the collector) or require
 // in-process Frida/return-override helpers stay in-process. Kernel-only
-// bpf_get_stack(..., flags=0) already returns -ENOTSUP in userspace, and
-// bpf_probe_write_user is guarded with -EPERM under perf_sample_override.
+// bpf_get_stack(..., flags=0) already returns -ENOTSUP in userspace.
 struct oop_prog_info {
 	bool supported = true;
 	bool need_stack = false;
@@ -175,9 +175,9 @@ static oop_prog_info classify_oop_prog(const bpftime_prog *prog)
 				return { false, false };
 			continue;
 		}
-		if (in.imm == 27 || in.imm == 58 || in.imm == 173 ||
-		    in.imm == 183 || in.imm == 184 || in.imm == 186 ||
-		    in.imm == 187)
+		if (in.imm == 27 || in.imm == 36 || in.imm == 58 ||
+		    in.imm == 173 || in.imm == 183 || in.imm == 184 ||
+		    in.imm == 186 || in.imm == 187)
 			return { false, false };
 		if (in.imm == 4 || in.imm == 12 || in.imm == 45 ||
 		    (in.imm >= 112 && in.imm <= 115))

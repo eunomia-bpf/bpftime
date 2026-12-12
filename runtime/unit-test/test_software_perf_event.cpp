@@ -999,60 +999,67 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	sampler.poll();
 	REQUIRE(value(0) == 2);
 
-	// 2) Programs using in-process-only helpers (e.g. bpf_get_func_ip=173)
-	//    must automatically fall back to in-process execution.
-	int fb_map = bpftime_maps_create(
-		-1, "oop_fb_map",
-		{ .type = BPF_MAP_TYPE_ARRAY,
-		  .key_size = 4,
-		  .value_size = 8,
-		  .max_ents = 1 });
-	REQUIRE(fb_map >= 0);
+	// 2) Programs using in-process-only helpers must automatically fall back
+	//    to in-process execution: bpf_get_func_ip (173) needs the Frida
+	//    context, and bpf_probe_write_user (36) returns -EPERM on the
+	//    collector. r3 = 0 keeps the in-process probe_write_user a no-op.
 	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
 		return ebpf_inst{ c, d, s, o, i };
 	};
-	const std::vector<ebpf_inst> fb_prog = {
-		mk(0x85, 0, 0, 0, 173), // bpf_get_func_ip -> forces in-process
-		mk(0x62, 10, 0, -4, 0),
-		mk(0x18, 1, 1, 0, fb_map), mk(0x00, 0, 0, 0, 0),
-		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
-		mk(0x85, 0, 0, 0, 1),
-		mk(0x15, 0, 0, 3, 0),
-		mk(0x79, 3, 0, 0, 0), mk(0x07, 3, 0, 0, 1), mk(0x7b, 0, 3, 0, 0),
-		mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
-	};
-	int fb_prog_fd = bpftime_progs_create(-1, fb_prog.data(), fb_prog.size(),
-					      "oop_fallback_prog",
-					      BPF_PROG_TYPE_KPROBE);
-	REQUIRE(fb_prog_fd >= 0);
-	bpf_link_create_args fb_args{};
-	fb_args.prog_fd = fb_prog_fd;
-	fb_args.target_fd = bpftime_uprobe_create(
-		-1, -1, libc.dli_fname,
-		(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false, 0);
-	fb_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-	REQUIRE(bpftime_link_create(-1, &fb_args) >= 0);
-	REQUIRE(pipe(ctrl) == 0);
-	const pid_t child2 = env.child = fork();
-	REQUIRE(child2 >= 0);
-	if (child2 == 0) {
+	for (const int32_t helper : { 173, 36 }) {
+		INFO("in-process-only helper " << helper);
+		int fb_map = bpftime_maps_create(
+			-1, "oop_fb_map",
+			{ .type = BPF_MAP_TYPE_ARRAY,
+			  .key_size = 4,
+			  .value_size = 8,
+			  .max_ents = 1 });
+		REQUIRE(fb_map >= 0);
+		const std::vector<ebpf_inst> fb_prog = {
+			mk(0xb7, 3, 0, 0, 0),
+			mk(0x85, 0, 0, 0, helper), // forces in-process
+			mk(0x62, 10, 0, -4, 0),
+			mk(0x18, 1, 1, 0, fb_map), mk(0x00, 0, 0, 0, 0),
+			mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+			mk(0x85, 0, 0, 0, 1),
+			mk(0x15, 0, 0, 3, 0),
+			mk(0x79, 3, 0, 0, 0), mk(0x07, 3, 0, 0, 1),
+			mk(0x7b, 0, 3, 0, 0),
+			mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+		};
+		int fb_prog_fd = bpftime_progs_create(
+			-1, fb_prog.data(), fb_prog.size(), "oop_fallback_prog",
+			BPF_PROG_TYPE_KPROBE);
+		REQUIRE(fb_prog_fd >= 0);
+		bpf_link_create_args fb_args{};
+		fb_args.prog_fd = fb_prog_fd;
+		fb_args.target_fd = bpftime_uprobe_create(
+			-1, -1, libc.dli_fname,
+			(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false, 0);
+		fb_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+		REQUIRE(bpftime_link_create(-1, &fb_args) >= 0);
+		REQUIRE(pipe(ctrl) == 0);
+		const pid_t child2 = env.child = fork();
+		REQUIRE(child2 >= 0);
+		if (child2 == 0) {
+			close(ctrl[1]);
+			freopen("/dev/null", "w", stdout);
+			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+			execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
+			      std::to_string(ctrl[0]).c_str(), nullptr);
+			_exit(127);
+		}
+		close(ctrl[0]);
 		close(ctrl[1]);
-		freopen("/dev/null", "w", stdout);
-		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
-		execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
-		      std::to_string(ctrl[0]).c_str(), nullptr);
-		_exit(127);
+		REQUIRE(waitpid(child2, &status, 0) == child2);
+		env.child = -1;
+		REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+		uint32_t k0 = 0;
+		auto *fb_val = static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(fb_map, &k0));
+		REQUIRE(fb_val != nullptr);
+		// Must already be 1 BEFORE sampler.poll() (ran in-process).
+		REQUIRE(*fb_val == 1);
 	}
-	close(ctrl[0]);
-	close(ctrl[1]);
-	REQUIRE(waitpid(child2, &status, 0) == child2);
-	env.child = -1;
-	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
-	uint32_t k0 = 0;
-	auto *fb_val = static_cast<const uint64_t *>(
-		bpftime_map_lookup_elem(fb_map, &k0));
-	REQUIRE(fb_val != nullptr);
-	// Must already be 1 BEFORE sampler.poll() (ran in-process).
-	REQUIRE(*fb_val == 1);
 }
 #endif
