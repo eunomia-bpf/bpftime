@@ -207,7 +207,8 @@ void *find_function_addr_by_name(const char *name)
 {
 	if (auto ptr = gum_find_function(name); ptr)
 		return ptr;
-	if (auto ptr = (void *)gum_module_find_export_by_name(nullptr, name);
+	if (auto ptr = (void *)(uintptr_t)gum_module_find_global_export_by_name(
+		    name);
 	    ptr)
 		return ptr;
 	return nullptr;
@@ -215,19 +216,30 @@ void *find_function_addr_by_name(const char *name)
 
 void *get_module_base_addr(const char *module_name)
 {
-#if __APPLE__
-	// dyld/gum-darwin identifies the main executable by its full path;
-	// the Linux empty-string alias is unknown, so resolve it explicitly.
+	// Frida 17's gum_process_find_module_by_name() has no empty-string
+	// alias for the main program on either Linux or Darwin, so resolve it
+	// explicitly.
 	std::string exec_storage;
 	if (!module_name || module_name[0] == '\0') {
 		exec_storage = get_executable_path();
 		module_name = exec_storage.c_str();
 	}
-	gum_module_load(module_name, nullptr);
+#if __APPLE__
+	GumModule *module = gum_module_load(module_name, nullptr);
+	if (!module) {
+		module = gum_process_find_module_by_name(module_name);
+	}
 #else
 	// On Linux gum_module_load() calls dlopen(); only inspect mapped DSOs.
+	GumModule *module = gum_process_find_module_by_name(module_name);
 #endif
-	return (void *)gum_module_find_base_address(module_name);
+	if (!module) {
+		return nullptr;
+	}
+	const auto *range = gum_module_get_range(module);
+	void *base = range ? (void *)(uintptr_t)range->base_address : nullptr;
+	g_object_unref(module);
+	return base;
 }
 
 namespace {
@@ -271,26 +283,36 @@ gboolean find_mapped_address(const GumRangeDetails *details, gpointer user_data)
 // enumeration, only the executable name (the basename) is matched; a full path
 // yields zero ranges. Try the given name and then the basename so a path from
 // an attach spec still resolves.
-bool module_contains_address(std::string_view module_name, uintptr_t address)
+static GumModule *
+find_module_for_range_enumeration(std::string_view module_name)
 {
-	AddressLookup lookup{address};
-#if __APPLE__
+	// Frida 17's gum_process_find_module_by_name() has no empty-string
+	// alias for the main program on either Linux or Darwin, so resolve it
+	// explicitly.
 	const std::string name = module_name.empty()
 					 ? get_executable_path()
 					 : std::string(module_name);
-#else
-	const std::string name(module_name);
-#endif
-	gum_module_enumerate_ranges(name.c_str(), GUM_PAGE_READ,
-				    find_mapped_address, &lookup);
-	if (lookup.found)
-		return true;
+	GumModule *module = gum_process_find_module_by_name(name.c_str());
+	if (!module) {
+		const auto slash = name.find_last_of('/');
+		if (slash != std::string::npos && slash + 1 < name.size()) {
+			module = gum_process_find_module_by_name(
+				name.c_str() + slash + 1);
+		}
+	}
+	return module;
+}
 
-	const auto slash = name.find_last_of('/');
-	if (slash == std::string::npos || slash + 1 >= name.size())
+bool module_contains_address(std::string_view module_name, uintptr_t address)
+{
+	AddressLookup lookup{address};
+	GumModule *module = find_module_for_range_enumeration(module_name);
+	if (!module)
 		return false;
-	gum_module_enumerate_ranges(name.c_str() + slash + 1, GUM_PAGE_READ,
+
+	gum_module_enumerate_ranges(module, GUM_PAGE_READ,
 				    find_mapped_address, &lookup);
+	g_object_unref(module);
 	return lookup.found;
 }
 
@@ -298,16 +320,14 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 // or 0 when the ranges cannot be determined.
 uintptr_t module_mapped_extent(const std::string_view &module_name)
 {
-#if __APPLE__
-	const std::string name = module_name.empty()
-					 ? get_executable_path()
-					 : std::string(module_name);
-#else
-	const std::string name(module_name);
-#endif
+	GumModule *module = find_module_for_range_enumeration(module_name);
+	if (!module)
+		return 0;
+
 	ExtentAccumulator acc;
-	gum_module_enumerate_ranges(name.c_str(), GUM_PAGE_READ,
+	gum_module_enumerate_ranges(module, GUM_PAGE_READ,
 				    accumulate_range, &acc);
+	g_object_unref(module);
 	if (acc.end <= acc.begin)
 		return 0;
 	return acc.end - acc.begin;
