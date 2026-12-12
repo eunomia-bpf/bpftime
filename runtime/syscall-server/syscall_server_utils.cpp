@@ -102,10 +102,77 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	return true;
 }
 
-// Whether the real /proc/kallsyms hides its addresses, read through
-// RTLD_NEXT for the same reason as read_real_tracepoint_id above. Only a
-// small sample is needed: one nonzero address means kptr_restrict does not
-// apply here, and the real file must then be served unchanged.
+// Read and rewrite the real symbol names on the first kallsyms request.
+// Rootless seccomp dispatch uses notification workers created before the
+// filter; RTLD_NEXT reads on those workers reach the real file directly.
+// Notification workers can still read this during process exit.
+// Keep the immutable table alive until the OS reclaims the process.
+std::string *g_rewritten_real_kallsyms = nullptr;
+std::once_flag g_rewritten_real_kallsyms_built;
+
+std::string read_and_rewrite_real_kallsyms()
+{
+	using openat_fn = int (*)(int, const char *, int, ...);
+	using read_fn = ssize_t (*)(int, void *, size_t);
+	using close_fn = int (*)(int);
+	static openat_fn next_openat = (openat_fn)dlsym(RTLD_NEXT, "openat");
+	static read_fn next_read = (read_fn)dlsym(RTLD_NEXT, "read");
+	static close_fn next_close = (close_fn)dlsym(RTLD_NEXT, "close");
+	if (next_openat == nullptr || next_read == nullptr ||
+	    next_close == nullptr)
+		return {};
+	int fd = next_openat(AT_FDCWD, "/proc/kallsyms", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return {};
+	std::string body;
+	// Cold path; keep the frame small for host threads with small stacks.
+	char buffer[8192];
+	bool read_failed = false;
+	try {
+		for (;;) {
+			ssize_t n = next_read(fd, buffer, sizeof(buffer));
+			if (n > 0) {
+				body.append(buffer, static_cast<size_t>(n));
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			read_failed = n < 0;
+			break;
+		}
+	} catch (...) {
+		next_close(fd);
+		throw;
+	}
+	next_close(fd);
+	if (read_failed)
+		return {};
+	if (body.empty() || !bpftime::kallsyms_addresses_hidden(body))
+		return {};
+	return bpftime::synthetic_kallsyms_from_real(body);
+}
+
+const std::string *rewritten_real_kallsyms() noexcept
+{
+	try {
+		std::call_once(g_rewritten_real_kallsyms_built, [] {
+			try {
+				auto rewritten = read_and_rewrite_real_kallsyms();
+				if (!rewritten.empty())
+					g_rewritten_real_kallsyms =
+						new std::string(std::move(rewritten));
+			} catch (...) {
+				// Keep the curated fallback after a failed first read.
+			}
+		});
+	} catch (...) {
+		// Preserve the real-file fallback if cache initialization fails.
+	}
+	return g_rewritten_real_kallsyms;
+}
+
+// Whether the real /proc/kallsyms hides its addresses. Only a small sample
+// is needed: one nonzero address means kptr_restrict does not apply here.
 bool real_kallsyms_hides_addresses()
 {
 	using openat_fn = int (*)(int, const char *, int, ...);
@@ -669,16 +736,17 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		(path_text.starts_with(debug_tracepoint_root) ||
 		 path_text.starts_with(tracepoint_root)) &&
 		path_text.ends_with("/id");
-	// Rootless containers expose an all-zero /proc/kallsyms. Serve a
-	// built-in synthetic table so an unmodified profiler can initialize
-	// without an external System.map, but only while the real file hides
-	// its addresses: a privileged kernel reports real ones, and its
-	// addresses must survive. An explicit BPFTIME_KALLSYMS_PATH redirect
-	// takes precedence in resolve_redirected_path() and never reaches here.
+	// Rootless containers expose an all-zero /proc/kallsyms. Serve the real
+	// symbol names with synthetic addresses so an unmodified tracer resolves
+	// every kernel symbol without an external System.map. A privileged kernel
+	// reports real addresses; those must survive, so the rewrite applies only
+	// while the real file hides them. An explicit BPFTIME_KALLSYMS_PATH
+	// redirect takes precedence in resolve_redirected_path() and never
+	// reaches here.
 	if (is_synthetic_kallsyms_path(path_text) &&
 	    real_kallsyms_hides_addresses()) {
-		SPDLOG_DEBUG("serving built-in synthetic /proc/kallsyms");
-		return synthetic_kallsyms_content();
+		const auto *rewritten = rewritten_real_kallsyms();
+		return rewritten ? *rewritten : synthetic_kallsyms_content();
 	}
 	if (is_tracepoint_id) {
 		// When tracefs is accessible, the real id file carries a valid
