@@ -234,11 +234,19 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 				outer.pc = user_ip;
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
-				// __sys_connect takes fd, sockaddr*, addrlen directly.
-				if (prog->kprobe_abi == syscall_kprobe_abi::sys_connect) {
+				if (prog->kprobe_abi == syscall_kprobe_abi::sys_connect ||
+				    prog->kprobe_abi == syscall_kprobe_abi::sys_accept4) {
 					PT_REGS_PARM1(&outer) = arg1;
 					PT_REGS_PARM2(&outer) = arg2;
 					PT_REGS_PARM3(&outer) = arg3;
+				}
+				if (prog->kprobe_abi == syscall_kprobe_abi::sys_accept4) {
+					PT_REGS_PARM4(&outer) = arg4;
+#ifdef __NR_accept
+					// accept() calls __sys_accept4 with flags = 0.
+					if (sys_nr == __NR_accept)
+						PT_REGS_PARM4(&outer) = 0;
+#endif
 				}
 				run_callback(prog, outer);
 #else
@@ -347,6 +355,12 @@ int syscall_trace_attach_impl::detach_by_id(int id)
 			SPDLOG_ERROR("Unreachable branch reached!");
 			return -EINVAL;
 		}
+#ifdef __NR_accept
+		if (ent->kprobe_abi == syscall_kprobe_abi::sys_accept4 &&
+		    ent->attach_type != ATTACH_SYSCALL_TRACE)
+			(ent->is_enter ? sys_enter_callbacks[__NR_accept] :
+					 sys_exit_callbacks[__NR_accept]).erase(ent.get());
+#endif
 		attach_entries.erase(itr);
 		return 0;
 	} else {
@@ -414,6 +428,13 @@ int syscall_trace_attach_impl::create_attach_with_ebpf_callback(
 				sys_exit_callbacks[priv_data.sys_nr].insert(
 					raw_ptr);
 		}
+#ifdef __NR_accept
+		// Both syscall entry points call the same kernel function.
+		if (priv_data.kprobe_abi == syscall_kprobe_abi::sys_accept4 &&
+		    attach_type != ATTACH_SYSCALL_TRACE)
+			(is_enter ? sys_enter_callbacks[__NR_accept] :
+				    sys_exit_callbacks[__NR_accept]).insert(raw_ptr);
+#endif
 		return id;
 	} catch (const std::bad_cast &ex) {
 		SPDLOG_ERROR(
