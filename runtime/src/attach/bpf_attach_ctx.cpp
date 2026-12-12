@@ -32,6 +32,12 @@
 #include <vector>
 #include <variant>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <atomic>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/syscall.h>
+#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <cuda.h>
 #include "nv_attach_private_data.hpp"
@@ -39,6 +45,147 @@
 extern "C" uint64_t bpftime_set_retval(uint64_t value);
 namespace bpftime
 {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define BPFTIME_UPROBE_OOP 1
+// Bumped in fork children so out-of-process uprobe hits re-read pid/tid.
+static std::atomic<uint32_t> oop_fork_gen{ 1 };
+static const int oop_atfork = pthread_atfork(
+	nullptr, nullptr, [] { oop_fork_gen.fetch_add(1); });
+
+static bool parse_hex(const char *&p, uintptr_t &out) noexcept
+{
+	uintptr_t v = 0;
+	const char *s = p;
+	for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p)
+		v = (v << 4) |
+		    (*p <= '9' ? uintptr_t(*p - '0') : uintptr_t(*p - 'a' + 10));
+	out = v;
+	return p != s;
+}
+
+// Raw-syscall /proc/self/maps lookup for sp's readable VMA: no fopen, no
+// malloc, no glibc locks (safe even inside malloc/dlopen uprobes).
+static void find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi) noexcept
+{
+	int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	char buf[4096], line[64];
+	size_t lp = 0;
+	for (ssize_t n; (n = syscall(SYS_read, fd, buf, sizeof(buf))) > 0;) {
+		for (ssize_t i = 0; i < n; ++i) {
+			if (buf[i] != '\n') {
+				if (lp + 1 < sizeof(line))
+					line[lp++] = buf[i];
+				continue;
+			}
+			line[lp] = '\0';
+			lp = 0;
+			const char *p = line;
+			uintptr_t s = 0, e = 0;
+			if (parse_hex(p, s) && *p++ == '-' && parse_hex(p, e) &&
+			    *p++ == ' ' && *p == 'r' && sp >= s && sp < e) {
+				lo = s, hi = e;
+				syscall(SYS_close, fd);
+				return;
+			}
+		}
+	}
+	syscall(SYS_close, fd);
+}
+
+// Out-of-process uprobe hit: hand regs, fsbase and (if needed) a bounded
+// stack snapshot to the collector instead of running the program here.
+static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
+			    uint64_t cookie, bool need_stack, const void *mem,
+			    size_t mem_size)
+{
+	struct thread_info {
+		uint32_t gen;
+		int pid, tid;
+		uintptr_t lo, hi;
+	};
+	// initial-exec static TLS avoids __tls_get_addr / malloc / loader locks.
+	static __thread thread_info ti __attribute__((tls_model("initial-exec"))) = {};
+	static __thread bool in_push __attribute__((tls_model("initial-exec"))) = false;
+	if (in_push)
+		return;
+	in_push = true;
+	const uint32_t gen = oop_fork_gen.load(std::memory_order_relaxed);
+	if (oop_atfork != 0 || ti.gen != gen) {
+		ti.gen = gen;
+		ti.pid = (int)syscall(SYS_getpid);
+		ti.tid = (int)syscall(SYS_gettid);
+		ti.lo = ti.hi = 0;
+	}
+	uint64_t fsbase = 0, sp = 0;
+#if defined(__x86_64__)
+	__asm__ volatile("mov %%fs:0, %0" : "=r"(fsbase));
+	constexpr size_t sp_off = 19 * 8;
+#else
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(fsbase));
+	constexpr size_t sp_off = 31 * 8;
+#endif
+	if (mem && mem_size >= sp_off + 8)
+		memcpy(&sp, (const uint8_t *)mem + sp_off, 8);
+	size_t stack_len = 0;
+	if (need_stack && sp != 0) {
+		if (sp < ti.lo || sp >= ti.hi)
+			find_sp_vma(sp, ti.lo, ti.hi);
+		stack_len = (sp >= ti.lo && sp < ti.hi) ? ti.hi - sp :
+							  4096 - (sp & 4095);
+	}
+#if BPFTIME_ENABLE_MPK
+	int saved = shm_holder.global_shared_memory.open_mpk_write_window();
+#endif
+	ring->try_push(prog_id, ti.pid, ti.tid, cookie, fsbase, sp, mem,
+		       mem_size, stack_len ? (const void *)sp : nullptr,
+		       stack_len);
+#if BPFTIME_ENABLE_MPK
+	shm_holder.global_shared_memory.restore_mpk_rights(saved);
+#endif
+	in_push = false;
+}
+
+// Classify a uprobe program once at attach time: programs that write target
+// memory (bpf_probe_write_user returns -EPERM on the collector) or require
+// in-process Frida/return-override helpers stay in-process. Kernel-only
+// bpf_get_stack(..., flags=0) already returns -ENOTSUP in userspace.
+struct oop_prog_info {
+	bool supported = true;
+	bool need_stack = false;
+};
+static oop_prog_info classify_oop_prog(const bpftime_prog *prog)
+{
+	oop_prog_info info;
+	const auto &insns = prog->get_insns();
+	for (size_t i = 0; i < insns.size(); ++i) {
+		const auto &in = insns[i];
+		if (in.code != 0x85 || in.src_reg != 0)
+			continue;
+		if (in.imm == 67) {
+			const bool zero_flags =
+				i > 0 &&
+				(insns[i - 1].code == 0xb7 ||
+				 insns[i - 1].code == 0xb4) &&
+				insns[i - 1].dst_reg == 4 &&
+				insns[i - 1].imm == 0;
+			if (!zero_flags)
+				return { false, false };
+			continue;
+		}
+		if (in.imm == 27 || in.imm == 36 || in.imm == 58 ||
+		    in.imm == 173 || in.imm == 183 || in.imm == 184 ||
+		    in.imm == 186 || in.imm == 187)
+			return { false, false };
+		if (in.imm == 4 || in.imm == 12 || in.imm == 45 ||
+		    (in.imm >= 112 && in.imm <= 115))
+			info.need_stack = true;
+	}
+	return info;
+}
+#endif
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config)
 {
@@ -503,6 +650,19 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		}
 #endif
 		auto cookie = handler.attach_cookie;
+#if BPFTIME_UPROBE_OOP
+		auto *oop_ring =
+			(attach_type == (int)bpf_event_type::BPF_TYPE_UPROBE ||
+			 attach_type == (int)bpf_event_type::BPF_TYPE_URETPROBE) ?
+				shm_holder.global_shared_memory.get_uprobe_oop_ring() :
+				nullptr;
+		const auto oop_info = oop_ring ? classify_oop_prog(prog) :
+						 oop_prog_info{ false, false };
+		if (!oop_info.supported)
+			oop_ring = nullptr;
+		const bool need_stack = oop_info.need_stack;
+		const int32_t prog_id = handler.prog_id;
+#endif
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 		if (dynamic_cast<attach::trap::trap_attach_impl *>(attach_impl)) {
 			if (int err = prog->prepare_for_signal_execution(); err < 0)
@@ -511,6 +671,16 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 #endif
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
+#if BPFTIME_UPROBE_OOP
+				if (oop_ring) {
+					push_uprobe_hit(oop_ring, prog_id,
+							cookie.value_or(0), need_stack,
+							mem, mem_size);
+					if (ret)
+						*ret = 0;
+					return 0;
+				}
+#endif
 				if (auto *ctx = attach::current_signal_callback)
 					ctx->cookie = cookie;
 				else

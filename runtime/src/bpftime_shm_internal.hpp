@@ -11,9 +11,11 @@
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
@@ -172,6 +174,108 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
+// Lock-free bounded MPSC ring for out-of-process uprobes, allocated only
+// when the collector sets BPFTIME_UPROBE_OUT_OF_PROCESS=1. Producers never
+// wait: a full ring drops the hit and bumps dropped_.
+struct uprobe_oop_ring {
+	static constexpr std::size_t CAPACITY = 1024;
+	static constexpr std::size_t MAX_REGS_BYTES = 288;
+	static constexpr std::size_t MAX_STACK_BYTES = 8192;
+
+	struct slot {
+		std::atomic<std::uint64_t> seq{ 0 };
+		std::atomic<std::int32_t> pid{ 0 }; // also used to reclaim
+		std::int32_t prog_id = -1, tid = 0;
+		std::uint32_t regs_len = 0, stack_len = 0;
+		std::uint64_t cookie = 0, fsbase = 0, user_sp = 0;
+		std::uint8_t regs[MAX_REGS_BYTES]{};
+		std::uint8_t stack[MAX_STACK_BYTES]{};
+	};
+
+	alignas(64) std::atomic<std::uint64_t> head_{ 0 };
+	alignas(64) std::atomic<std::uint64_t> tail_{ 0 };
+	alignas(64) std::atomic<std::uint64_t> dropped_{ 0 };
+	slot slots_[CAPACITY];
+
+	uprobe_oop_ring() noexcept
+	{
+		for (std::size_t i = 0; i < CAPACITY; ++i)
+			slots_[i].seq.store(i, std::memory_order_relaxed);
+	}
+
+	bool try_push(int32_t prog_id, int32_t pid, int32_t tid,
+		      uint64_t cookie, uint64_t fsbase, uint64_t user_sp,
+		      const void *regs, std::size_t regs_len,
+		      const void *stack, std::size_t stack_len) noexcept
+	{
+		uint64_t pos = head_.load(std::memory_order_relaxed);
+		for (;;) {
+			const auto diff = (int64_t)(slots_[pos % CAPACITY].seq.load(
+						  std::memory_order_acquire) -
+					  pos);
+			if (diff < 0) {
+				dropped_.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			if (diff == 0 && head_.compare_exchange_weak(
+						 pos, pos + 1,
+						 std::memory_order_relaxed))
+				break;
+			if (diff > 0)
+				pos = head_.load(std::memory_order_relaxed);
+		}
+		auto &s = slots_[pos % CAPACITY];
+		s.pid.store(pid, std::memory_order_release);
+		s.prog_id = prog_id, s.tid = tid;
+		s.regs_len = std::min(regs_len, MAX_REGS_BYTES);
+		s.stack_len = std::min(stack_len, MAX_STACK_BYTES);
+		s.cookie = cookie, s.fsbase = fsbase, s.user_sp = user_sp;
+		if (regs && s.regs_len)
+			std::memcpy(s.regs, regs, s.regs_len);
+		if (stack && s.stack_len)
+			std::memcpy(s.stack, stack, s.stack_len);
+		s.seq.store(pos + 1, std::memory_order_release);
+		return true;
+	}
+
+	// Returns the next ready slot, or reclaims one whose producer was
+	// SIGKILLed between claiming and publishing it.
+	slot *peek_ready(uint64_t &pos) noexcept
+	{
+		pos = tail_.load(std::memory_order_relaxed);
+		auto &s = slots_[pos % CAPACITY];
+		const uint64_t seq = s.seq.load(std::memory_order_acquire);
+		if (seq == pos + 1)
+			return &s;
+#if defined(__unix__) || defined(__APPLE__)
+		const int32_t wpid = s.pid.load(std::memory_order_acquire);
+		if (seq == pos && pos < head_.load(std::memory_order_acquire) &&
+		    wpid > 0 && ::kill(wpid, 0) != 0 && errno == ESRCH) {
+			// Producer may have published right before exiting.
+			if (s.seq.load(std::memory_order_acquire) == pos + 1)
+				return &s;
+			finish_pop(pos);
+		}
+#endif
+		return nullptr;
+	}
+
+	void finish_pop(uint64_t pos) noexcept
+	{
+		auto &s = slots_[pos % CAPACITY];
+		// Clear pid before releasing seq so a reused slot never sees a
+		// stale dead pid from a prior wrap before the new writer runs.
+		s.pid.store(0, std::memory_order_relaxed);
+		s.seq.store(pos + CAPACITY, std::memory_order_release);
+		tail_.store(pos + 1, std::memory_order_relaxed);
+	}
+
+	uint64_t dropped() const noexcept
+	{
+		return dropped_.load(std::memory_order_relaxed);
+	}
+};
+
 // global bpftime share memory
 class bpftime_shm {
 	std::optional<std::function<void(bool)>> mock_setter;
@@ -194,6 +298,7 @@ class bpftime_shm {
 
 	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
+	uprobe_oop_ring *uprobe_oop = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
@@ -449,6 +554,10 @@ public:
 	int poll_gpu_ringbuf_map(
 		int mapfd, const std::function<void(const void *, uint64_t)> &);
 #endif
+	uprobe_oop_ring *get_uprobe_oop_ring() const noexcept
+	{
+		return uprobe_oop;
+	}
 	~bpftime_shm();
 };
 

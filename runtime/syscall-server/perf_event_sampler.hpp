@@ -47,7 +47,15 @@ class software_perf_event_sampler {
 	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	~software_perf_event_sampler() { close_all(); }
+	~software_perf_event_sampler()
+	{
+		if (auto *ring = shm_holder.global_shared_memory.get_uprobe_oop_ring();
+		    ring != nullptr && (oop_handled_ > 0 || ring->dropped() > 0)) {
+			SPDLOG_INFO("Out-of-process uprobe summary: handled={}, dropped={}",
+				    oop_handled_, ring->dropped());
+		}
+		close_all();
+	}
 
 	// Lock-free, signal-free, zero-extra-thread poll invoked inline from
 	// the collector's existing epoll_wait loop.
@@ -61,6 +69,7 @@ class software_perf_event_sampler {
 		} guard{ busy_ };
 
 		const auto now = std::chrono::steady_clock::now();
+		drain_uprobe_oop_ring();
 		if (has_polled_ && now - last_poll_ < std::chrono::milliseconds(5))
 			return;
 		has_polled_ = true;
@@ -429,6 +438,7 @@ class software_perf_event_sampler {
 		missing_tls_logged_pids_.clear();
 		tls_cache_.clear();
 		next_tls_scan_.clear();
+		oop_comm_progs_.clear();
 		drain_cursor_ = 0;
 		has_reconciled_ = false;
 	}
@@ -658,6 +668,62 @@ class software_perf_event_sampler {
 		current_perf_sample_override = prev_ov;
 	}
 
+	// Run uprobe hits pushed by agents in BPFTIME_UPROBE_OUT_OF_PROCESS mode.
+	void drain_uprobe_oop_ring()
+	{
+		auto *ring = shm_holder.global_shared_memory.get_uprobe_oop_ring();
+		uint64_t pos = 0;
+		for (size_t n = 0; ring && n < uprobe_oop_ring::CAPACITY; ++n) {
+			auto *s = ring->peek_ready(pos);
+			if (!s)
+				break;
+			bpftime_prog *prog = ctx_.find_instantiated_prog(s->prog_id);
+			if (!prog && ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config()) == 0)
+				prog = ctx_.find_instantiated_prog(s->prog_id);
+			if (prog) {
+				const int pid = s->pid.load(std::memory_order_relaxed);
+				if (oop_handled_ == 0) {
+					SPDLOG_INFO("Out-of-process uprobe ring active (first prog_id={}, pid={})",
+						    s->prog_id, pid);
+				}
+				++oop_handled_;
+				const size_t regs_len = std::min<size_t>(
+					s->regs_len, uprobe_oop_ring::MAX_REGS_BYTES);
+				const size_t stack_len = std::min<size_t>(
+					s->stack_len, uprobe_oop_ring::MAX_STACK_BYTES);
+				auto [cit, inserted] = oop_comm_progs_.emplace(s->prog_id, false);
+				if (inserted) {
+					for (const auto &in : prog->get_insns())
+						if (in.code == 0x85 && in.src_reg == 0 &&
+						    (in.imm == 16 || in.imm == 12)) {
+							cit->second = true;
+							break;
+						}
+				}
+				char comm[16]{};
+				if (cit->second) {
+					char cpath[64];
+					std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", pid, s->tid);
+					if (size_t cn = read_proc_file(cpath, comm, sizeof(comm));
+					    cn > 0 && comm[cn - 1] == '\n')
+						comm[cn - 1] = '\0';
+				}
+				perf_sample_override ov{ pid, s->tid, s->fsbase, s->user_sp,
+							 stack_len ? s->stack : nullptr,
+							 stack_len, comm[0] ? comm : nullptr };
+				const auto *prev_ov = current_perf_sample_override;
+				const auto prev_cookie = current_thread_bpf_cookie;
+				current_perf_sample_override = &ov;
+				current_thread_bpf_cookie = s->cookie;
+				uint64_t ret = 0;
+				(void)prog->bpftime_prog_exec(s->regs, regs_len, &ret);
+				current_thread_bpf_cookie = prev_cookie;
+				current_perf_sample_override = prev_ov;
+			}
+			ring->finish_pop(pos);
+		}
+	}
+
 	void drain_samples()
 	{
 		const size_t n_entries = entries_.size();
@@ -713,7 +779,9 @@ class software_perf_event_sampler {
 	std::unordered_set<int> missing_tls_logged_pids_;
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
+	std::unordered_map<int, bool> oop_comm_progs_;
 	size_t drain_cursor_ = 0;
+	uint64_t oop_handled_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

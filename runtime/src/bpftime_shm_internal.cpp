@@ -1,3 +1,4 @@
+#include <cstring>
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (c) 2022, eunomia-bpf org
@@ -1012,6 +1013,16 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		return;
 	}
 	bpftime_set_probe_read_window_config(get_runtime_config());
+	// The collector owns the out-of-process uprobe ring; agents find it.
+	if (open_type == shm_open_type::SHM_OPEN_ONLY)
+		uprobe_oop = segment.get_segment_manager()
+				     ->find_no_lock<uprobe_oop_ring>(
+					     "bpftime_uprobe_oop_ring")
+				     .first;
+	else if (const char *v = std::getenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+		 v && std::strcmp(v, "1") == 0)
+		uprobe_oop = shm_find_or_construct<uprobe_oop_ring>(
+			segment, "bpftime_uprobe_oop_ring");
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	// Move CommSharedMem from the agent’s local memory to shared memory to
 	// improve performance.
@@ -1363,6 +1374,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	}
 	// The segment goes away with this object; leases must not touch it.
 	vcpu_locks = nullptr;
+	uprobe_oop = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
