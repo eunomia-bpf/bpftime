@@ -314,7 +314,7 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
 		new_fd, func_name, addr, retprobe, ref_ctr_off);
 
-	return set_handler_with_grow(new_fd, [&]() {
+	return set_handler_or_enomem(new_fd, [&]() {
 		return manager->set_handler(
 			new_fd,
 			bpftime::bpf_perf_event_handler(retprobe, addr, func_name,
@@ -332,7 +332,7 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 	}
 	SPDLOG_DEBUG("Set fd {} to uprobe, pid={}, name={}, offset={}", fd, pid,
 		     name, offset);
-	return set_handler_with_grow(fd, [&]() {
+	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_perf_event_handler{ retprobe, offset, pid, name,
@@ -352,7 +352,7 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 	SPDLOG_DEBUG("Set fd {} to ureplace, pid={}, name={}, offset={}", fd,
 		     pid, name, offset);
 	if (is_replace) {
-		return set_handler_with_grow(fd, [&]() {
+		return set_handler_or_enomem(fd, [&]() {
 			return manager->set_handler(
 				fd,
 				bpf_perf_event_handler(
@@ -361,7 +361,7 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				segment);
 		});
 	} else {
-		return set_handler_with_grow(fd, [&]() {
+		return set_handler_or_enomem(fd, [&]() {
 			return manager->set_handler(
 				fd,
 				bpf_perf_event_handler(
@@ -379,7 +379,7 @@ int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
-	return set_handler_with_grow(fd, [&]() {
+	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_perf_event_handler(pid, tracepoint_id, segment),
@@ -398,7 +398,7 @@ int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
 	shm_write_window_guard shm_window(*this);
-	return set_handler_with_grow(fd, [&]() {
+	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd,
 					    bpftime::bpf_perf_event_handler(
 						    cpu, sample_type, config, segment),
@@ -437,7 +437,7 @@ int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 		SPDLOG_ERROR("Unable to find an available id: {}", next_id);
 		return -ENOSPC;
 	}
-	return set_handler_with_grow(next_id, [&]() {
+	return set_handler_or_enomem(next_id, [&]() {
 		return manager->set_handler(next_id, bpf_link_handler(bpf_fd, perf_fd,
 									cookie),
 					    segment);
@@ -565,7 +565,7 @@ int bpftime_shm::epoll_create_at(int fd)
 		errno = EEXIST;
 		return -1;
 	}
-	fd = set_handler_with_grow(fd, [&]() {
+	fd = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, bpftime::epoll_handler(segment),
 					    segment);
 	});
@@ -781,7 +781,7 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 	SPDLOG_DEBUG(
 		"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
 		fd, prog_name, prog_type, insn_cnt);
-	return set_handler_with_grow(fd, [&]() {
+	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_prog_handler(segment, insn, insn_cnt, prog_name,
@@ -830,7 +830,7 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
-	return set_handler_with_grow(fd, [&]() {
+	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, bpftime::bpf_link_handler(*args),
 					    segment);
 	});
@@ -878,7 +878,6 @@ bool bpftime_shm::is_exist_fake_fd(int fd) const
 
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
-	, shm_name_(shm_name)
 {
 	// Get the config from env because the shared memory is not initialized
 	auto config = construct_runtime_config_from_env();
@@ -1064,65 +1063,26 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 #endif
 }
 
-bool bpftime_shm::try_grow(size_t additional_mb)
+int bpftime_shm::report_shm_exhaustion(int fd)
 {
-	if (additional_mb == 0) {
-		additional_mb = static_cast<size_t>(
-		    get_runtime_config().shm_memory_size);
-	}
-	const size_t extra_bytes = static_cast<size_t>(additional_mb) << 20;
+	// A handler may already have been moved into its slot before
+	// map_init() ran out of segment space; roll the slot back so the
+	// failed fd stays unused. Construction-time failures leave the
+	// slot unused, and clearing it again is a no-op. Never let the
+	// rollback itself throw past this point.
 	try {
-		// Boost 1.74 exposes grow as a static named operation on the
-		// shared memory backing store. Grow the underlying object, then
-		// reopen the segment so it maps the enlarged size.
-		if (!boost::interprocess::managed_shared_memory::grow(
-			    shm_name_.c_str(), extra_bytes)) {
-			SPDLOG_WARN("Failed to grow shared memory by {} MB (grow returned false)",
-				    additional_mb);
-			return false;
+		if (manager) {
+			manager->clear_id_at(fd, segment);
 		}
-		// Destroy and reopen the segment so it remaps the grown object.
-		segment.~managed_shared_memory();
-		new (&segment) boost::interprocess::managed_shared_memory(
-		    boost::interprocess::open_only, shm_name_.c_str());
-		// The segment may have been remapped to a new address; refresh all
-		// cached object pointers found via the segment manager.
-		auto *seg_mgr = segment.get_segment_manager();
-		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
-			bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
-			.first;
-		runtime_config = seg_mgr->find_no_lock<struct runtime_config>(
-			bpftime::DEFAULT_AGENT_CONFIG_NAME)
-				 .first;
-		injected_pids = seg_mgr->find_no_lock<alive_agent_pids>(
-			bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)
-				.first;
-		alive_syscall_server_pids =
-			seg_mgr->find_no_lock<alive_syscall_server_pid_set>(
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)
-				.first;
-		epoch_state = seg_mgr->find_no_lock<bpftime_global_epoch_state>(
-			"bpftime_global_epoch_state")
-				.first;
-		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
-			"bpftime_vcpu_locks")
-				.first;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		auto pair = segment.get_segment_manager()
-			->find_no_lock<cuda::CommSharedMem>("cuda_comm_shared_mem");
-		cuda_comm_shared_mem = pair.first;
-#endif
-		SPDLOG_DEBUG("Shared memory grown by {} MB", additional_mb);
-		return true;
-	} catch (const std::exception &e) {
-		SPDLOG_WARN("Failed to grow shared memory by {} MB: {}", additional_mb,
-			    e.what());
-		return false;
 	} catch (...) {
-		SPDLOG_WARN("Failed to grow shared memory by {} MB (unknown error)",
-			    additional_mb);
-		return false;
 	}
+	SPDLOG_ERROR("bpftime shared memory exhausted while creating a "
+		     "handler at fd {}: increase BPFTIME_SHM_MEMORY_MB "
+		     "before starting the syscall server (the segment "
+		     "cannot grow while other processes have it mapped), "
+		     "then retry",
+		     fd);
+	return -ENOMEM;
 }
 
 std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
@@ -1205,7 +1165,7 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 	};
 	verifier::set_map_descriptors(helpers);
 #endif
-	int rc = set_handler_with_grow(fd, [&]() {
+	int rc = set_handler_or_enomem(fd, [&]() {
 		if (!std::holds_alternative<unused_handler>(manager->get_handler(fd))) {
 			SPDLOG_DEBUG(
 				"Creating map handler at {}, which must destroy the existing handler");
@@ -1258,7 +1218,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 						     segment, handler.attr);
 		dup_handler.share_map_impl_from(handler);
 		handler.inc_map_refcount();
-		return set_handler_with_grow(newfd, [&]() {
+		return set_handler_or_enomem(newfd, [&]() {
 			return manager->set_handler(newfd, std::move(dup_handler),
 						    segment);
 		});
@@ -1266,7 +1226,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 
 	// Fallback: create an independent map if the source map doesn't support
 	// sharing (e.g. legacy shm objects).
-	return set_handler_with_grow(newfd, [&]() {
+	return set_handler_or_enomem(newfd, [&]() {
 		return manager->set_handler(
 			newfd,
 			bpftime::bpf_map_handler(newfd, fallback_name.c_str(),
@@ -1365,11 +1325,15 @@ int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 			     errno);
 		return fd;
 	}
-	set_handler_with_grow(fd, [&]() {
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd, bpf_perf_event_handler(type, attach_argument, segment),
 			segment);
 	});
+	if (rc < 0) {
+		close(fd);
+		return rc;
+	}
 	return fd;
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -1547,7 +1511,7 @@ int bpftime_shm::add_memfd_handler(const char *name, int flags)
 {
 	shm_write_window_guard shm_window(*this);
 	int fd = open_fake_fd();
-	fd = set_handler_with_grow(fd, [&]() {
+	fd = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, memfd_handler(name, flags, segment),
 					    segment);
 	});
@@ -1560,7 +1524,7 @@ int bpftime_shm::add_memfd_handler_at_fd(int fd, const char *name, int flags)
 {
 	if (fd < 0 || (std::size_t)fd >= manager->size())
 		return -ENOSPC;
-	int rc = set_handler_with_grow(fd, [&]() {
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, memfd_handler(name, flags, segment),
 					    segment);
 	});

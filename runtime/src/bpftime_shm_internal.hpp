@@ -22,7 +22,6 @@
 #include <handler/handler_manager.hpp>
 #include <optional>
 #include <cstdint>
-#include <string>
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 namespace bpftime
@@ -178,8 +177,6 @@ class bpftime_shm {
 	std::optional<std::function<void(bool)>> mock_setter;
 
 	bpftime::shm_open_type open_type;
-	// Name of the shared memory backing store, needed to grow the segment.
-	std::string shm_name_;
 	// shared memory segment
 	boost::interprocess::managed_shared_memory segment;
 
@@ -302,28 +299,26 @@ private:
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 
-	// Calls f() to set a handler, growing shared memory on bad_alloc.
-	// On bad_alloc, rolls back any partially written handler slot, grows the
-	// segment, and retries once. Returns -ENOMEM if growth or retry fails.
-	template <typename F>
-	int set_handler_with_grow(int fd, F &&f)
+	// Roll back a partially installed handler slot after a Boost
+	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
+	// The segment is never grown while mapped: other processes keep the
+	// old mapping, so growing it here would strand them on a smaller
+	// mapping (and a remap would orphan their raw pointers into it).
+	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
+	int report_shm_exhaustion(int fd);
+
+	// Calls f() to set a handler. Handler construction and map_init()
+	// allocate in the segment, so exhaustion surfaces here as
+	// boost::interprocess::bad_alloc; translate it to -ENOMEM (after
+	// rolling back the slot) instead of letting it escape to callers,
+	// including across the syscall-server / agent boundary.
+	template <typename F> int set_handler_or_enomem(int fd, F &&f)
 	{
-		for (int attempt = 0; attempt < 2; ++attempt) {
-			try {
-				return f();
-			} catch (const boost::interprocess::bad_alloc &) {
-				if (manager) {
-					manager->clear_id_at(fd, segment);
-				}
-				if (attempt == 0 && try_grow(
-					    static_cast<size_t>(
-					        get_runtime_config().shm_memory_size))) {
-					continue;
-				}
-				return -ENOMEM;
-			}
+		try {
+			return f();
+		} catch (const boost::interprocess::bad_alloc &) {
+			return report_shm_exhaustion(fd);
 		}
-		return -ENOMEM;
 	}
 
 public:
@@ -463,7 +458,6 @@ public:
 	{
 		return open_type;
 	}
-	bool try_grow(size_t additional_mb = 0);
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool register_cuda_host_memory();
 	cuda::CommSharedMem *get_cuda_comm_shared_mem() const

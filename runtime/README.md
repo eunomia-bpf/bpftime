@@ -194,6 +194,10 @@ The runtime uses CMake with several build options:
    - Check `BPFTIME_GLOBAL_SHM_NAME` environment variable
    - Use `bpftime_remove_global_shm()` to clean up
    - Export/import JSON for debugging
+   - The segment is sized once at creation by `BPFTIME_SHM_MEMORY_MB` and
+     cannot grow while other processes have it mapped; map/program creation
+     on an exhausted segment fails with `-ENOMEM` (the log names the
+     variable). Restart the syscall server with a larger value to retry.
 
 2. **Map Operation Failures**
    - Verify map type compatibility

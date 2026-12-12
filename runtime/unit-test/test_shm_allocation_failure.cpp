@@ -730,4 +730,74 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 	memory.cleanup();
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
 }
+
+TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
+	  "keep working",
+	  "[allocation][shm]")
+{
+	const std::string shm_name =
+		"bpftime-shm-exhaustion-test-" + std::to_string(getpid());
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
+	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
+	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
+	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "128", 1) == 0);
+
+	bpftime::bpftime_shm shm(
+		shm_name.c_str(),
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	const int good_fd = 5;
+	REQUIRE(shm.add_bpf_map(good_fd, "exhaustion_good",
+				bpftime::bpf_map_attr{
+					.type = static_cast<int>(
+						bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
+					.key_size = 4,
+					.value_size = 4,
+					.max_ents = 10 }) == good_fd);
+	uint32_t key = 0;
+	uint32_t value = 42;
+	REQUIRE(shm.bpf_map_update_elem(good_fd, &key, &value, 0, true) == 0);
+
+	// 4096 entries x 4096 bytes = 16 MiB in a 4 MiB segment: the Boost
+	// allocation fails. It must surface as -ENOMEM (never an escaping
+	// bad_alloc), and the failed fd must not keep a handler slot.
+	const int big_fd = 6;
+	REQUIRE(shm.add_bpf_map(big_fd, "exhaustion_big",
+				bpftime::bpf_map_attr{
+					.type = static_cast<int>(
+						bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
+					.key_size = 4,
+					.value_size = 4096,
+					.max_ents = 4096 }) == -ENOMEM);
+	REQUIRE_FALSE(shm.is_exist_fake_fd(big_fd));
+	REQUIRE_FALSE(shm.is_map_fd(big_fd));
+
+	const void *got = shm.bpf_map_lookup_elem(good_fd, &key, true);
+	REQUIRE(got != nullptr);
+	REQUIRE(*static_cast<const uint32_t *>(got) == 42);
+
+	// A second process attached to the same segment still reads the
+	// existing map: exhaustion must not grow or remap the segment
+	// underneath attached peers.
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		bpftime::bpftime_shm attached(
+			shm_name.c_str(), bpftime::shm_open_type::SHM_OPEN_ONLY);
+		uint32_t child_key = 0;
+		const void *child_got =
+			attached.bpf_map_lookup_elem(good_fd, &child_key, true);
+		_exit(child_got != nullptr &&
+			      *static_cast<const uint32_t *>(child_got) == 42
+			      ? 0
+			      : 20);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+}
 #endif
