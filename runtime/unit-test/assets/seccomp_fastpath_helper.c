@@ -26,8 +26,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -189,6 +193,41 @@ report_seccomp_mode(void)
 	}
 	fclose(status);
 	report("seccomp_mode", mode == 2, mode < 0 ? ENODATA : mode);
+}
+
+static int worker_epfd;
+
+static void *
+passthrough_worker(void *arg)
+{
+	long tid = (long)arg;
+	struct epoll_event ev[2];
+	for (int i = 0; i < 40; i++) {
+		char path[96];
+		snprintf(path, sizeof(path), "/tmp/bpftime_fp_%ld_%ld_%d",
+			 (long)getpid(), tid, i);
+		int fd = (int)raw_syscall(__NR_openat, AT_FDCWD, (long)path,
+					  O_CREAT | O_RDWR | O_EXCL, 0600, 0, 0);
+		if (fd < 0 || raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0) != 0 ||
+		    raw_syscall(__NR_unlinkat, AT_FDCWD, (long)path, 0, 0, 0, 0) != 0 ||
+		    raw_syscall(__NR_epoll_pwait, worker_epfd, (long)ev, 2, 1, 0, 0) != 0)
+			return (void *)1;
+	}
+	return NULL;
+}
+
+static int indefinite_wait_epfd;
+static volatile int indefinite_wait_stop;
+
+static void *
+indefinite_waiter(void *arg)
+{
+	(void)arg;
+	struct epoll_event ev[2];
+	while (!indefinite_wait_stop)
+		raw_syscall(__NR_epoll_pwait, indefinite_wait_epfd,
+			    (long)ev, 2, -1, 0, 0);
+	return NULL;
 }
 
 int
@@ -462,8 +501,13 @@ main(int argc, char **argv)
 				PROT_READ | PROT_WRITE, MAP_SHARED, rb_fd, 0);
 			if (page != MAP_FAILED) {
 				mmap_ok = 1;
-				raw_syscall(__NR_munmap, (long)page,
-					    ring_size, 0, 0, 0, 0);
+				long unmap_rc = raw_syscall(
+					__NR_munmap, (long)page, ring_size, 0,
+					0, 0, 0);
+				volatile unsigned long probe =
+					*(volatile unsigned long *)page;
+				(void)probe;
+				mmap_ok = unmap_rc == 0;
 			}
 			close(rb_fd);
 		}
@@ -494,6 +538,101 @@ main(int argc, char **argv)
 			close(perf_fd);
 		}
 		report("ioctl_perf_event_enable", ok, errno);
+	}
+
+	{
+		struct rlimit lim = { RLIM_INFINITY, RLIM_INFINITY };
+		struct rlimit old = { 0xdeadbeefUL, 0xdeadbeefUL };
+		long rc = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
+				      (long)&lim, (long)&old, 0, 0);
+		report("prlimit_memlock",
+		       rc == 0 && old.rlim_cur != 0xdeadbeefUL, errno);
+	}
+	/* Pool starvation guard: eight indefinite epoll waits pin every
+	 * seccomp notification worker. A ninth notification (the bpf()
+	 * below) must still be served. Each sliced wait peeks the listener
+	 * between 1 ms slices and yields with EINTR when work is queued, so
+	 * one waiter frees a worker; without the yield this bpf() would hang
+	 * until an event arrived. */
+	{
+		enum { WAITER_COUNT = 8 };
+		indefinite_wait_epfd =
+			(int)raw_syscall(__NR_epoll_create1, 0, 0, 0, 0, 0, 0);
+		int wakefd = eventfd(0, EFD_CLOEXEC);
+		int yield_ok = indefinite_wait_epfd >= 0 && wakefd >= 0;
+		pthread_t waiters[WAITER_COUNT];
+		struct epoll_event registered = {
+			.events = EPOLLIN,
+			.data.fd = wakefd,
+		};
+		if (yield_ok &&
+		    epoll_ctl(indefinite_wait_epfd, EPOLL_CTL_ADD, wakefd,
+			      &registered) != 0)
+			yield_ok = 0;
+		int started = 0;
+		for (int t = 0; yield_ok && t < WAITER_COUNT; t++) {
+			if (pthread_create(&waiters[t], NULL,
+					   indefinite_waiter, NULL) == 0)
+				started++;
+			else
+				yield_ok = 0;
+		}
+		if (yield_ok) {
+			/* Let every waiter enter and pin a worker. */
+			usleep(300 * 1000);
+			struct timespec deadline;
+			clock_gettime(CLOCK_MONOTONIC, &deadline);
+			deadline.tv_sec += 10;
+			int ninth_fd = bpf_map_create(BPF_MAP_TYPE_HASH,
+						     sizeof(uint32_t),
+						     sizeof(uint64_t), 4);
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			int in_time = now.tv_sec < deadline.tv_sec ||
+					  (now.tv_sec == deadline.tv_sec &&
+					   now.tv_nsec <= deadline.tv_nsec);
+			yield_ok = ninth_fd >= 0 && in_time;
+			if (ninth_fd >= 0)
+				close(ninth_fd);
+		}
+		indefinite_wait_stop = 1;
+		if (wakefd >= 0) {
+			uint64_t one = 1;
+			ssize_t wr = write(wakefd, &one, sizeof(one));
+			(void)wr;
+		}
+		for (int t = 0; t < started; t++) {
+			void *rv = (void *)1;
+			if (pthread_join(waiters[t], &rv) != 0 || rv != NULL)
+				yield_ok = 0;
+		}
+		if (wakefd >= 0)
+			close(wakefd);
+		if (indefinite_wait_epfd >= 0)
+			raw_syscall(__NR_close, indefinite_wait_epfd, 0, 0, 0, 0,
+				    0);
+		report("epoll_waiter_yield", yield_ok, errno);
+	}
+	{
+		worker_epfd = (int)raw_syscall(__NR_epoll_create1, 0, 0, 0, 0, 0, 0);
+		pthread_t th[4];
+		int ok = worker_epfd >= 0;
+		int started = 0;
+		for (long t = 0; ok && t < 4; t++) {
+			if (pthread_create(&th[t], NULL, passthrough_worker,
+					   (void *)t) == 0)
+				started++;
+			else
+				ok = 0;
+		}
+		for (int t = 0; t < started; t++) {
+			void *rv = (void *)1;
+			if (pthread_join(th[t], &rv) != 0 || rv != NULL)
+				ok = 0;
+		}
+		if (worker_epfd >= 0)
+			ok = ok && raw_syscall(__NR_close, worker_epfd, 0, 0, 0, 0, 0) == 0;
+		report("native_passthrough_workers", ok, errno);
 	}
 
 	close(pipefds[0]);
