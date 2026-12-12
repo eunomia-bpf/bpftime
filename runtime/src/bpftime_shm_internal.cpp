@@ -1070,8 +1070,11 @@ int bpftime_shm::report_shm_exhaustion(int fd)
 	// failed fd stays unused. Construction-time failures leave the
 	// slot unused, and clearing it again is a no-op. Never let the
 	// rollback itself throw past this point.
+	// Only roll back if the fd slot is empty (not already allocated),
+	// to avoid destroying a pre-existing handler installed by a
+	// previous operation (e.g. bpftime_progs_create, add_uprobe, etc.).
 	try {
-		if (manager) {
+		if (manager && !manager->is_allocated(fd)) {
 			manager->clear_id_at(fd, segment);
 		}
 	} catch (...) {
