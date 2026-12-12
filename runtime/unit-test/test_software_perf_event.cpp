@@ -9,6 +9,7 @@
 #include <csignal>
 #include <sys/wait.h>
 #endif
+#include <array>
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
@@ -810,5 +811,98 @@ TEST_CASE("Out-of-process sampler filters >64 threads by CPU activity and bounds
 	sampler.poll();
 	REQUIRE(sampler.attached_count() == 0);
 	REQUIRE(sampler.idle_scans_size() == 0);
+}
+
+TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates probe_read_kernel",
+	  "[perf_event][software_perf_event]")
+{
+	scoped_perf_shm env("PerfOverrideSafetyShm");
+	int map_fd = bpftime_maps_create(
+		-1, "safety_out",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 3 });
+	REQUIRE(map_fd >= 0);
+
+	// Test helper calls through a real instantiated eBPF program under
+	// current_perf_sample_override:
+	//   [0] = bpf_probe_write_user(&collector_word, &src, 8) -> must be -EPERM
+	//   [1] = bpf_probe_read_kernel(&tmp, 8, 0x1000)         -> must be -EFAULT
+	//   [2] = bpf_probe_read_kernel(&tmp, 8, fake_sp)        -> reads stack snapshot
+	uint64_t collector_word = 0x1122334455667788ULL;
+	const uint64_t target_word = 0xdeadbeefcafebabeULL;
+	const uint64_t fake_sp = 0x7fff20000000ULL;
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	auto ld64 = [&](uint8_t r, uint64_t v) {
+		return std::array<ebpf_inst, 2>{
+			mk(0x18, r, 0, 0, static_cast<int32_t>(v)),
+			mk(0x00, 0, 0, 0, static_cast<int32_t>(v >> 32)),
+		};
+	};
+	std::vector<ebpf_inst> insns;
+	auto push = [&](std::initializer_list<ebpf_inst> l) {
+		insns.insert(insns.end(), l.begin(), l.end());
+	};
+	auto store_slot = [&](int32_t slot, uint8_t src_reg) {
+		push({ mk(0x62, 10, 0, -4, slot), mk(0x18, 1, 1, 0, map_fd),
+		       mk(0x00, 0, 0, 0, 0), mk(0xbf, 2, 10, 0, 0),
+		       mk(0x07, 2, 0, 0, -4), mk(0x85, 0, 0, 0, 1),
+		       mk(0x15, 0, 0, 1, 0), mk(0x7b, 0, src_reg, 0, 0) });
+	};
+	// [0]: probe_write_user(&collector_word, r10-16, 8)
+	auto a_dst = ld64(1, reinterpret_cast<uintptr_t>(&collector_word));
+	push({ mk(0x62, 10, 0, -16, 0), a_dst[0], a_dst[1],
+	       mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -16),
+	       mk(0xb7, 3, 0, 0, 8), mk(0x85, 0, 0, 0, 36),
+	       mk(0xbf, 6, 0, 0, 0) });
+	store_slot(0, 6);
+	// [1]: probe_read_kernel(r10-16, 8, &collector_word) must NOT read collector memory
+	auto a_col = ld64(3, reinterpret_cast<uintptr_t>(&collector_word));
+	push({ mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+	       mk(0xb7, 2, 0, 0, 8), a_col[0], a_col[1],
+	       mk(0x85, 0, 0, 0, 113), mk(0xbf, 6, 0, 0, 0) });
+	store_slot(1, 6);
+	// [2]: probe_read_kernel(r10-16, 8, fake_sp) reads snapshot word
+	auto a_sp = ld64(3, fake_sp);
+	push({ mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+	       mk(0xb7, 2, 0, 0, 8), a_sp[0], a_sp[1],
+	       mk(0x85, 0, 0, 0, 113), mk(0x79, 6, 10, -16, 0) });
+	store_slot(2, 6);
+	push({ mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0) });
+
+	int prog_fd = bpftime_progs_create(-1, insns.data(), insns.size(),
+					   "test_override_safety",
+					   BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+
+	bpftime::bpf_attach_ctx ctx;
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime::bpftime_get_runtime_config()) == 0);
+	bpftime::bpftime_prog *prog = ctx.find_instantiated_prog(prog_fd);
+	REQUIRE(prog != nullptr);
+
+	// Use a non-existent remote PID so any fallback process_vm_readv fails
+	// with ESRCH, proving probe_read_kernel never reads collector memory.
+	bpftime::perf_sample_override ov{
+		std::numeric_limits<int>::max(), 1, 0, fake_sp,
+		reinterpret_cast<const uint8_t *>(&target_word),
+		sizeof(target_word), nullptr
+	};
+	bpftime::current_perf_sample_override = &ov;
+	uint64_t ret = 0;
+	REQUIRE(prog->bpftime_prog_exec(nullptr, 0, &ret) == 0);
+	bpftime::current_perf_sample_override = nullptr;
+
+	auto val = [&](uint32_t k) {
+		return *static_cast<const int64_t *>(
+			bpftime_map_lookup_elem(map_fd, &k));
+	};
+	REQUIRE(collector_word == 0x1122334455667788ULL);
+	REQUIRE(val(0) == -EPERM);
+	REQUIRE(val(1) == -EFAULT);
+	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
 }
 #endif
