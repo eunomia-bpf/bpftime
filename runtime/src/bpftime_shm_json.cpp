@@ -17,6 +17,12 @@
 #endif
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <cstdlib>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 #include <variant>
@@ -275,12 +281,32 @@ extern "C" int bpftime_export_global_shm_to_json(const char *filename)
 					  filename);
 }
 
+// Write every byte of payload, retrying on EINTR and short writes.
+static int write_all(int fd, const std::string &payload)
+{
+	for (std::size_t off = 0; off < payload.size();) {
+		ssize_t n = ::write(fd, payload.data() + off,
+				    payload.size() - off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (n == 0)
+				errno = EIO;
+			return -1;
+		}
+		off += static_cast<std::size_t>(n);
+	}
+	return 0;
+}
+
 int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 					const char *filename)
 {
-	std::ofstream file(filename);
 	json j;
-
+	if (filename == nullptr || filename[0] == '\0') {
+		SPDLOG_ERROR("Invalid JSON export filename");
+		return -1;
+	}
 	const handler_manager *manager = shm.get_manager();
 	if (!manager) {
 		SPDLOG_ERROR("No manager found in the shared memory");
@@ -363,8 +389,75 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			return -1;
 		}
 	}
-	// write the json to file
-	file << j.dump(4);
-	file.close();
-	return 0;
+	// Serialize in memory so a failure never truncates the target.
+	const std::string payload = j.dump(4);
+	// Export through a symlink's target; the link itself must survive.
+	std::string target = filename;
+	bool dangling_link = false;
+	struct stat st {};
+	if (::lstat(filename, &st) == 0 && S_ISLNK(st.st_mode)) {
+		char *rp = ::realpath(filename, nullptr);
+		if (rp)
+			target = rp;
+		else if (errno == ENOENT)
+			dangling_link = true;
+		else {
+			SPDLOG_ERROR("Failed to resolve {}: {}", filename,
+				     strerror(errno));
+			return -1;
+		}
+		::free(rp);
+	}
+	const bool exists = ::stat(filename, &st) == 0;
+	if (exists && S_ISDIR(st.st_mode)) {
+		SPDLOG_ERROR("Refusing to export JSON over directory {}", target);
+		return -1;
+	}
+	// A FIFO or device cannot be renamed; a dangling link has no snapshot.
+	if (dangling_link || (exists && !S_ISREG(st.st_mode))) {
+		int fd = ::open(target.c_str(),
+				O_WRONLY | O_CLOEXEC |
+					(dangling_link ? O_CREAT : 0),
+				static_cast<mode_t>(0666));
+		if (fd < 0) {
+			SPDLOG_ERROR("open({}): {}", target, strerror(errno));
+			return -1;
+		}
+		int err = write_all(fd, payload) == 0 ? 0 : errno;
+		if (::close(fd) != 0 && err == 0)
+			err = errno;
+		if (err != 0)
+			SPDLOG_ERROR("write({}): {}", target, strerror(err));
+		return err == 0 ? 0 : -1;
+	}
+	// Rename a sibling temporary so readers never see a partial file.
+	const std::string dir = target.substr(0, target.find_last_of('/') + 1);
+	std::string tmp_path;
+	int fd = -1;
+	for (int attempt = 0; attempt < 64 && fd < 0; attempt++) {
+		tmp_path = dir + ".bpftime-export-" +
+			   std::to_string(::getpid()) + "-" +
+			   std::to_string(attempt);
+		fd = ::open(tmp_path.c_str(),
+			    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+			    static_cast<mode_t>(exists ? 0600 : 0666));
+		if (fd < 0 && errno != EEXIST)
+			break;
+	}
+	if (fd < 0) {
+		SPDLOG_ERROR("open({}): {}", tmp_path, strerror(errno));
+		return -1;
+	}
+	int err = (exists && ::fchmod(fd, st.st_mode & 0777) != 0) ? errno : 0;
+	if (err == 0 && write_all(fd, payload) != 0)
+		err = errno;
+	if (::close(fd) != 0 && err == 0)
+		err = errno;
+	if (err == 0 && ::rename(tmp_path.c_str(), target.c_str()) == 0)
+		return 0;
+	if (err == 0)
+		err = errno;
+	::unlink(tmp_path.c_str());
+	SPDLOG_ERROR("Export to {} failed: {}", target, strerror(err));
+	return -1;
 }
