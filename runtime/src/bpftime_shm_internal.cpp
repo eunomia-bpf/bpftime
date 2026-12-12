@@ -394,6 +394,29 @@ int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    segment);
 }
 
+int bpftime_shm::configure_software_perf_event(int fd,
+					       uint64_t sample_period_or_freq,
+					       bool is_freq, int target_pid,
+					       bool initially_enabled)
+{
+	shm_write_window_guard shm_window(*this);
+	if (!manager || !is_software_perf_event_handler_fd(fd))
+		return -EINVAL;
+	auto &handler =
+		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
+	auto &sw = std::get<software_perf_event_shared_ptr>(handler.data);
+	if (!sw)
+		return -EINVAL;
+	sw->sample_period_or_freq = sample_period_or_freq;
+	sw->is_freq = is_freq;
+	sw->target_pid = target_pid;
+	if (initially_enabled)
+		handler.enable();
+	else
+		handler.disable();
+	return 0;
+}
+
 int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {

@@ -2,7 +2,14 @@
 
 #include "handler/perf_event_handler.hpp"
 #include "bpftime_shm.hpp"
+#include "bpf_attach_ctx.hpp"
 #include "common_def.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "perf_event_sampler.hpp"
+#include <csignal>
+#include <sys/wait.h>
+#endif
+#include <array>
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
@@ -17,6 +24,7 @@
 #if __linux__
 #include <linux/bpf.h>
 #include <sched.h>
+#include <sys/prctl.h>
 
 extern "C" uint64_t bpf_perf_event_output(uint64_t, uint64_t, uint64_t,
 					  uint64_t, uint64_t);
@@ -357,3 +365,544 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == nullptr);
 	REQUIRE(errno == ENOMEM);
 }
+
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+int64_t probe_unprivileged_perf_open()
+{
+	struct perf_event_attr probe {};
+	probe.type = PERF_TYPE_SOFTWARE;
+	probe.size = sizeof(probe);
+	probe.config = PERF_COUNT_SW_CPU_CLOCK;
+	probe.sample_period = 10000000ULL;
+	probe.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID |
+			    PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
+	probe.exclude_kernel = 1;
+	probe.exclude_hv = 1;
+#if defined(__x86_64__)
+	probe.sample_regs_user = (1ULL << PERF_REG_X86_IP) |
+				 (1ULL << PERF_REG_X86_SP);
+#elif defined(__aarch64__)
+	probe.sample_regs_user = (1ULL << 31) | (1ULL << 32);
+#endif
+	probe.sample_stack_user = 4096;
+	int64_t fd = bpftime::seccomp::raw_syscall(
+		SYS_perf_event_open, reinterpret_cast<int64_t>(&probe), 0, -1,
+		-1, PERF_FLAG_FD_CLOEXEC, 0);
+	if (fd >= 0)
+		close(static_cast<int>(fd));
+	return fd;
+}
+
+struct scoped_perf_shm {
+	std::string shm_name;
+	shm_remove remover;
+	bool had_prev;
+	std::string prev;
+	pid_t child = -1;
+
+	explicit scoped_perf_shm(const char *tag)
+		: shm_name(std::string(tag) + "-" + std::to_string(getpid())),
+		  remover{ std::string(shm_name) },
+		  had_prev(getenv("BPFTIME_GLOBAL_SHM_NAME") != nullptr),
+		  prev(had_prev ? getenv("BPFTIME_GLOBAL_SHM_NAME") : "")
+	{
+		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
+			       1) == 0);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	}
+	void kill_child()
+	{
+		if (child > 0) {
+			kill(child, SIGKILL);
+			waitpid(child, nullptr, 0);
+			child = -1;
+		}
+	}
+	~scoped_perf_shm()
+	{
+		kill_child();
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
+		if (had_prev)
+			setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(), 1);
+		else
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	}
+};
+
+// Creates a 2-slot array map ([0]=sample count, [1]=last pid_tgid) and an eBPF
+// program that increments slot 0 and stores bpf_get_current_pid_tgid() in slot 1.
+std::pair<int, int> create_counting_perf_prog(const char *name)
+{
+	int map_fd = bpftime_maps_create(
+		-1, name,
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 2 });
+	REQUIRE(map_fd >= 0);
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	const std::vector<ebpf_inst> prog = {
+		mk(0x85, 0, 0, 0, 14),  mk(0xbf, 6, 0, 0, 0),
+		mk(0x62, 10, 0, -4, 0), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
+		mk(0x62, 10, 0, -4, 1), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),   mk(0x7b, 0, 6, 0, 0),
+		mk(0xb7, 0, 0, 0, 0),   mk(0x95, 0, 0, 0, 0),
+	};
+	int prog_fd = bpftime_progs_create(-1, prog.data(), prog.size(), name,
+					   BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+	return { map_fd, prog_fd };
+}
+} // namespace
+
+TEST_CASE("Collector resolves target thread TLS fsbase without LD_PRELOAD via tcbhead_t scan",
+	  "[perf_event][software_perf_event]")
+{
+#if !defined(__x86_64__)
+	SKIP("tcbhead_t dual self-pointer scan is x86_64 glibc specific");
+#else
+	auto read_fs = []() -> uint64_t {
+		uint64_t v = 0;
+		__asm__ volatile("mov %%fs:0, %0" : "=r"(v));
+		return v;
+	};
+	struct entry_t {
+		int tid;
+		uint64_t fsbase;
+	};
+	constexpr int kWorkers = 16;
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pfd[0]);
+		entry_t entries[kWorkers + 1]{};
+		entries[0] = { static_cast<int>(syscall(SYS_gettid)),
+			       read_fs() };
+		std::atomic<int> ready{ 0 };
+		std::vector<std::thread> ths;
+		for (int i = 0; i < kWorkers; ++i) {
+			ths.emplace_back([&, i] {
+				entries[i + 1] = {
+					static_cast<int>(syscall(SYS_gettid)),
+					read_fs()
+				};
+				ready.fetch_add(1, std::memory_order_release);
+				for (;;)
+					pause();
+			});
+		}
+		while (ready.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		(void)write(pfd[1], entries, sizeof(entries));
+		close(pfd[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	close(pfd[1]);
+	struct child_guard {
+		pid_t pid;
+		~child_guard() { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); }
+	} cg{ child };
+
+	entry_t gt[kWorkers + 1]{};
+	for (size_t got = 0; got < sizeof(gt);) {
+		ssize_t r = read(pfd[0], reinterpret_cast<char *>(gt) + got,
+				 sizeof(gt) - got);
+		REQUIRE(r > 0);
+		got += static_cast<size_t>(r);
+	}
+	close(pfd[0]);
+
+	bpftime::software_perf_event_sampler sampler;
+	for (int i = 0; i <= kWorkers; ++i)
+		REQUIRE(sampler.lookup_cached_or_scan_tls(child, gt[i].tid) ==
+			gt[i].fsbase);
+#endif
+}
+
+TEST_CASE("Collector resolves TLS fsbase when thread TCB mappings carry an anonymous name",
+	  "[perf_event][software_perf_event]")
+{
+#if !defined(__x86_64__)
+	SKIP("tcbhead_t dual self-pointer scan is x86_64 glibc specific");
+#else
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+	// glibc.mem.decorate_maps and PR_SET_VMA_ANON_NAME users show thread
+	// stacks as "[anon:...]" in /proc/<pid>/maps; the scan must still read
+	// them.
+	struct entry_t {
+		int tid;
+		uint64_t fsbase;
+		int named;
+	};
+	constexpr int kWorkers = 4;
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pfd[0]);
+		auto describe_self = []() -> entry_t {
+			uint64_t fs = 0;
+			__asm__ volatile("mov %%fs:0, %0" : "=r"(fs));
+			entry_t e{ static_cast<int>(syscall(SYS_gettid)), fs, 0 };
+			FILE *f = fopen("/proc/self/maps", "r");
+			if (f == nullptr)
+				return e;
+			char line[512];
+			while (fgets(line, sizeof(line), f)) {
+				unsigned long start = 0, end = 0;
+				if (sscanf(line, "%lx-%lx", &start, &end) == 2 &&
+				    start <= fs && fs < end) {
+					e.named = prctl(PR_SET_VMA,
+							PR_SET_VMA_ANON_NAME,
+							start, end - start,
+							"tls test") == 0;
+					break;
+				}
+			}
+			fclose(f);
+			return e;
+		};
+		entry_t entries[kWorkers + 1]{};
+		entries[0] = describe_self();
+		std::atomic<int> ready{ 0 };
+		std::vector<std::thread> ths;
+		for (int i = 0; i < kWorkers; ++i) {
+			ths.emplace_back([&, i] {
+				entries[i + 1] = describe_self();
+				ready.fetch_add(1, std::memory_order_release);
+				for (;;)
+					pause();
+			});
+		}
+		while (ready.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		(void)write(pfd[1], entries, sizeof(entries));
+		close(pfd[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	close(pfd[1]);
+	struct child_guard {
+		pid_t pid;
+		~child_guard() { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); }
+	} cg{ child };
+
+	entry_t gt[kWorkers + 1]{};
+	for (size_t got = 0; got < sizeof(gt);) {
+		ssize_t r = read(pfd[0], reinterpret_cast<char *>(gt) + got,
+				 sizeof(gt) - got);
+		REQUIRE(r > 0);
+		got += static_cast<size_t>(r);
+	}
+	close(pfd[0]);
+	for (int i = 1; i <= kWorkers; ++i) {
+		if (!gt[i].named)
+			SKIP("kernel does not support PR_SET_VMA_ANON_NAME");
+	}
+
+	bpftime::software_perf_event_sampler sampler;
+	for (int i = 1; i <= kWorkers; ++i)
+		REQUIRE(sampler.lookup_cached_or_scan_tls(child, gt[i].tid) ==
+			gt[i].fsbase);
+#endif
+}
+
+TEST_CASE("Out-of-process software perf_event sampler captures real child samples without signals",
+	  "[perf_event][software_perf_event]")
+{
+	if (int64_t r = probe_unprivileged_perf_open(); r < 0)
+		SKIP("Kernel denied unprivileged perf_event_open (errno=" +
+		     std::to_string(-r) + ")");
+
+	scoped_perf_shm env("SoftwarePerfSamplerShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		volatile uint64_t acc = 0;
+		for (;;)
+			acc = acc * 1664525ULL + 1013904223ULL;
+		_exit(0);
+	}
+	env.child = child;
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_perf");
+	int pfds[4];
+	for (int cpu = 0; cpu < 4; ++cpu) {
+		pfds[cpu] = bpftime_add_software_perf_event(
+			cpu, 0, PERF_COUNT_SW_CPU_CLOCK);
+		REQUIRE(pfds[cpu] >= 0);
+		REQUIRE(bpftime_configure_software_perf_event(
+				pfds[cpu], 200, true, child, true) == 0);
+		REQUIRE(bpftime_attach_perf_to_bpf(pfds[cpu], prog_fd) >= 0);
+	}
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto end = std::chrono::steady_clock::now() +
+			 std::chrono::milliseconds(400);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+
+	uint32_t k0 = 0, k1 = 1;
+	auto *cnt = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	auto *pt = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k1));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(pt != nullptr);
+	REQUIRE(*cnt >= 5);
+	REQUIRE(static_cast<int>(*pt >> 32) == child);
+	REQUIRE(static_cast<int>(*pt & 0xffffffffu) == child);
+
+	for (int fd : pfds)
+		REQUIRE(bpftime_perf_event_disable(fd) == 0);
+	sampler.poll();
+	const uint64_t frozen = *cnt;
+	for (int i = 0; i < 10; ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		sampler.poll();
+	}
+	REQUIRE(*cnt == frozen);
+}
+
+TEST_CASE("parse_proc_stat_cpu_ticks handles comm containing ')' and spaces",
+	  "[perf_event][software_perf_event]")
+{
+	uint64_t ticks = 0;
+	REQUIRE(bpftime::software_perf_event_sampler::parse_proc_stat_cpu_ticks(
+		"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0",
+		ticks));
+	REQUIRE(ticks == 123 + 456);
+	REQUIRE_FALSE(
+		bpftime::software_perf_event_sampler::parse_proc_stat_cpu_ticks(
+			"broken_stat_line", ticks));
+}
+
+extern "C" {
+uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
+				  uint64_t);
+long bpftime_get_current_task_tpbase_offset() noexcept;
+int64_t bpftime_probe_read(uint64_t, int64_t, uint64_t, uint64_t, uint64_t);
+int64_t bpf_probe_read_str(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+}
+
+TEST_CASE("perf_sample_override routes fsbase, synthetic task_struct, stack snapshot, and probe_read_str",
+	  "[perf_event][software_perf_event]")
+{
+	const uint8_t fake_stack[64] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+					 0x77, 0x88 };
+	const char target_str[] = "hello_override_str";
+	bpftime::perf_sample_override ov{ getpid(),
+					  static_cast<int>(syscall(SYS_gettid)),
+					  0x7f1234567800ULL,
+					  0x7fff00001000ULL,
+					  fake_stack,
+					  sizeof(fake_stack),
+					  nullptr };
+	struct ov_guard {
+		const bpftime::perf_sample_override *prev;
+		~ov_guard() { bpftime::current_perf_sample_override = prev; }
+	} guard{ bpftime::current_perf_sample_override };
+	bpftime::current_perf_sample_override = &ov;
+
+	const uint64_t task_ptr = bpftime_get_current_task(0, 0, 0, 0, 0);
+	REQUIRE(task_ptr != 0);
+	uint64_t read_fsbase = 0;
+	REQUIRE(bpftime_probe_read(
+			reinterpret_cast<uint64_t>(&read_fsbase), 8,
+			task_ptr + static_cast<uint64_t>(
+					   bpftime_get_current_task_tpbase_offset()),
+			0, 0) == 0);
+	REQUIRE(read_fsbase == ov.fsbase);
+
+	uint64_t stack_word = 0;
+	REQUIRE(bpftime_probe_read(reinterpret_cast<uint64_t>(&stack_word), 8,
+				   ov.stack_rsp, 0, 0) == 0);
+	REQUIRE(stack_word == 0x8877665544332211ULL);
+
+	char str_buf[32] = {};
+	REQUIRE(bpf_probe_read_str(reinterpret_cast<uint64_t>(str_buf),
+				   sizeof(str_buf),
+				   reinterpret_cast<uint64_t>(target_str), 0,
+				   0) ==
+		static_cast<int64_t>(sizeof(target_str)));
+	REQUIRE(std::string(str_buf) == target_str);
+}
+
+TEST_CASE("Out-of-process sampler filters >64 threads by CPU activity and bounds idle_scans_",
+	  "[perf_event][software_perf_event]")
+{
+	if (int64_t r = probe_unprivileged_perf_open(); r < 0)
+		SKIP("Kernel denied unprivileged perf_event_open (errno=" +
+		     std::to_string(-r) + ")");
+
+	scoped_perf_shm env("SoftwarePerfFilterIdleShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		std::vector<std::thread> sleepers;
+		for (int i = 0; i < 68; ++i)
+			sleepers.emplace_back([] { for (;;) pause(); });
+		std::thread busy([] {
+			volatile uint64_t x = 1;
+			for (;;)
+				x = x * 1664525ULL + 1013904223ULL;
+		});
+		volatile uint64_t y = 2;
+		for (;;)
+			y = y * 1664525ULL + 1013904223ULL;
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_filter");
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 200, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto end = std::chrono::steady_clock::now() +
+			 std::chrono::milliseconds(700);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+	}
+	uint32_t k0 = 0;
+	auto *cnt = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(*cnt >= 5);
+	REQUIRE(sampler.attached_count() > 0);
+	REQUIRE(sampler.attached_count() < 30);
+
+	env.kill_child();
+	std::this_thread::sleep_for(std::chrono::milliseconds(520));
+	sampler.poll();
+	REQUIRE(sampler.attached_count() == 0);
+	REQUIRE(sampler.idle_scans_size() == 0);
+}
+
+TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates probe_read_kernel",
+	  "[perf_event][software_perf_event]")
+{
+	scoped_perf_shm env("PerfOverrideSafetyShm");
+	int map_fd = bpftime_maps_create(
+		-1, "safety_out",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 3 });
+	REQUIRE(map_fd >= 0);
+
+	// Test helper calls through a real instantiated eBPF program under
+	// current_perf_sample_override:
+	//   [0] = bpf_probe_write_user(&collector_word, &src, 8) -> must be -EPERM
+	//   [1] = bpf_probe_read_kernel(&tmp, 8, 0x1000)         -> must be -EFAULT
+	//   [2] = bpf_probe_read_kernel(&tmp, 8, fake_sp)        -> reads stack snapshot
+	uint64_t collector_word = 0x1122334455667788ULL;
+	const uint64_t target_word = 0xdeadbeefcafebabeULL;
+	const uint64_t fake_sp = 0x7fff20000000ULL;
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	auto ld64 = [&](uint8_t r, uint64_t v) {
+		return std::array<ebpf_inst, 2>{
+			mk(0x18, r, 0, 0, static_cast<int32_t>(v)),
+			mk(0x00, 0, 0, 0, static_cast<int32_t>(v >> 32)),
+		};
+	};
+	std::vector<ebpf_inst> insns;
+	auto push = [&](std::initializer_list<ebpf_inst> l) {
+		insns.insert(insns.end(), l.begin(), l.end());
+	};
+	auto store_slot = [&](int32_t slot, uint8_t src_reg) {
+		push({ mk(0x62, 10, 0, -4, slot), mk(0x18, 1, 1, 0, map_fd),
+		       mk(0x00, 0, 0, 0, 0), mk(0xbf, 2, 10, 0, 0),
+		       mk(0x07, 2, 0, 0, -4), mk(0x85, 0, 0, 0, 1),
+		       mk(0x15, 0, 0, 1, 0), mk(0x7b, 0, src_reg, 0, 0) });
+	};
+	// [0]: probe_write_user(&collector_word, r10-16, 8)
+	auto a_dst = ld64(1, reinterpret_cast<uintptr_t>(&collector_word));
+	push({ mk(0x62, 10, 0, -16, 0), a_dst[0], a_dst[1],
+	       mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -16),
+	       mk(0xb7, 3, 0, 0, 8), mk(0x85, 0, 0, 0, 36),
+	       mk(0xbf, 6, 0, 0, 0) });
+	store_slot(0, 6);
+	// [1]: probe_read_kernel(r10-16, 8, &collector_word) must NOT read collector memory
+	auto a_col = ld64(3, reinterpret_cast<uintptr_t>(&collector_word));
+	push({ mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+	       mk(0xb7, 2, 0, 0, 8), a_col[0], a_col[1],
+	       mk(0x85, 0, 0, 0, 113), mk(0xbf, 6, 0, 0, 0) });
+	store_slot(1, 6);
+	// [2]: probe_read_kernel(r10-16, 8, fake_sp) reads snapshot word
+	auto a_sp = ld64(3, fake_sp);
+	push({ mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+	       mk(0xb7, 2, 0, 0, 8), a_sp[0], a_sp[1],
+	       mk(0x85, 0, 0, 0, 113), mk(0x79, 6, 10, -16, 0) });
+	store_slot(2, 6);
+	push({ mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0) });
+
+	int prog_fd = bpftime_progs_create(-1, insns.data(), insns.size(),
+					   "test_override_safety",
+					   BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+
+	bpftime::bpf_attach_ctx ctx;
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime::bpftime_get_runtime_config()) == 0);
+	bpftime::bpftime_prog *prog = ctx.find_instantiated_prog(prog_fd);
+	REQUIRE(prog != nullptr);
+
+	// Use a non-existent remote PID so any fallback process_vm_readv fails
+	// with ESRCH, proving probe_read_kernel never reads collector memory.
+	bpftime::perf_sample_override ov{
+		std::numeric_limits<int>::max(), 1, 0, fake_sp,
+		reinterpret_cast<const uint8_t *>(&target_word),
+		sizeof(target_word), nullptr
+	};
+	bpftime::current_perf_sample_override = &ov;
+	uint64_t ret = 0;
+	REQUIRE(prog->bpftime_prog_exec(nullptr, 0, &ret) == 0);
+	bpftime::current_perf_sample_override = nullptr;
+
+	auto val = [&](uint32_t k) {
+		return *static_cast<const int64_t *>(
+			bpftime_map_lookup_elem(map_fd, &k));
+	};
+	REQUIRE(collector_word == 0x1122334455667788ULL);
+	REQUIRE(val(0) == -EPERM);
+	REQUIRE(val(1) == -EFAULT);
+	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
+}
+#endif

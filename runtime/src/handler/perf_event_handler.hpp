@@ -10,6 +10,7 @@
 #include <boost/interprocess/containers/list.hpp>
 #include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/containers/vector.hpp>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -125,6 +126,10 @@ struct software_perf_event_data {
 	int64_t config;
 	// Field `sample_type` of perf_event_attr
 	int32_t sample_type;
+	// Sampling configuration from perf_event_attr (period in ns or frequency in Hz)
+	uint64_t sample_period_or_freq = 0;
+	bool is_freq = false;
+	int target_pid = -1;
 	int pagesize;
 	uint64_t event_generation;
 	uint64_t producer_buffer_generation = 1;
@@ -191,18 +196,21 @@ struct bpf_perf_event_handler {
 	// It's an integer, since we can have custom perf event types
 	int type;
 	mutable bool enabled = false;
+	bool is_enabled() const noexcept
+	{
+		return std::atomic_ref<bool>(enabled).load(
+			std::memory_order_acquire);
+	}
 	int enable() const
 	{
-		enabled = true;
-		// TODO: implement enable logic.
-		// If This is a server, should inject the agent into the target
-		// process.
-
+		std::atomic_ref<bool>(enabled).store(true,
+						     std::memory_order_release);
 		return 0;
 	}
 	int disable() const
 	{
-		enabled = false;
+		std::atomic_ref<bool>(enabled).store(false,
+						     std::memory_order_release);
 		return 0;
 	}
 

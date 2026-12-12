@@ -49,6 +49,7 @@
 #include "syscall_server_utils.hpp"
 #include "rootless_map_files.hpp"
 #include "seccomp_raw_syscall.hpp"
+#include "perf_event_sampler.hpp"
 #include "synthetic_kallsyms.hpp"
 #include <optional>
 #include <sys/mman.h>
@@ -1455,8 +1456,20 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			return reserved_fd;
 		int fd = bpftime_add_software_perf_event_at(
 			reserved_fd, cpu, attr->sample_type, attr->config);
-		if (fd < 0)
+		if (fd < 0) {
 			orig_close_fn(reserved_fd);
+		} else {
+			const uint64_t rate = attr->freq ? attr->sample_freq :
+							   attr->sample_period;
+			(void)bpftime_configure_software_perf_event(
+				fd, rate, attr->freq != 0, pid,
+				attr->disabled == 0);
+			if (attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+			    attr->config == PERF_COUNT_SW_TASK_CLOCK) {
+				has_software_perf_clock_events_.store(
+					true, std::memory_order_release);
+			}
+		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {
@@ -1617,7 +1630,7 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0)
-			return res;
+			return bpftime_is_software_perf_event(fd) ? 0 : res;
 		SPDLOG_WARN(
 			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
 			res);
@@ -1695,6 +1708,10 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 		using namespace std::chrono;
 		auto start = steady_clock::now();
 		for (;;) {
+			if (has_software_perf_clock_events_.load(
+				    std::memory_order_acquire)) {
+				bpftime::get_software_perf_sampler().poll();
+			}
 			int kernel_result =
 				orig_epoll_wait_fn(epfd, evt, maxevents, 0);
 			if (kernel_result != 0)

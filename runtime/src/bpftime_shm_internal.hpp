@@ -381,6 +381,10 @@ public:
 	// Create a software perf event instance, with the specified fd
 	int add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    int64_t config);
+	int configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled);
 
 	// add replace function fd
 	int add_uprobe_override(int fd, int pid, const char *name,

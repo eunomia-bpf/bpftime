@@ -67,6 +67,10 @@
 #define PATH_MAX 4096
 
 using namespace std;
+namespace bpftime
+{
+thread_local const perf_sample_override *current_perf_sample_override = nullptr;
+} // namespace bpftime
 bpftime::bpf_attach_ctx &get_global_attach_ctx();
 __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
 {
@@ -189,6 +193,25 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
 	return strncmp(s1, s2, s1_sz);
 }
 
+#if __linux__
+static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
+				     void *dst, const void *src,
+				     size_t size) noexcept
+{
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+	if (ov->stack_data != nullptr && ov->stack_len > 0 &&
+	    addr >= ov->stack_rsp && size <= ov->stack_len &&
+	    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
+		memcpy(dst, ov->stack_data + (addr - ov->stack_rsp), size);
+		return true;
+	}
+	struct iovec local = { dst, size };
+	struct iovec remote = { const_cast<void *>(src), size };
+	return syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote, 1,
+		       0) == static_cast<ssize_t>(size);
+}
+#endif
+
 #ifdef ENABLE_PROBE_READ_CHECK
 static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
@@ -207,6 +230,10 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 				      &copied) == KERN_SUCCESS &&
 	       copied == size;
 #elif __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		return probe_read_perf_override(ov, dst, src, size);
+	}
 	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
 							  getpid();
 	const auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot)
@@ -269,6 +296,23 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 }
 #endif
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+static __thread const void *bpftime_current_synthetic_task_base
+	__attribute__((tls_model("initial-exec"))) = nullptr;
+static __thread size_t bpftime_current_synthetic_task_size
+	__attribute__((tls_model("initial-exec"))) = 0;
+
+static inline bool is_current_synthetic_task_range(uintptr_t addr,
+						   size_t size) noexcept
+{
+	const auto base = reinterpret_cast<uintptr_t>(
+		bpftime_current_synthetic_task_base);
+	const size_t len = bpftime_current_synthetic_task_size;
+	return base != 0 && addr >= base && size <= len &&
+	       (addr - base) <= (len - size);
+}
+#endif
+
 int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 			   uint64_t)
 {
@@ -276,11 +320,29 @@ int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 		SPDLOG_ERROR("Invalid size: {}", size);
 		return -EFAULT;
 	}
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	if (unlikely(bpftime::current_perf_sample_override != nullptr) &&
+	    is_current_synthetic_task_range(static_cast<uintptr_t>(ptr),
+					    static_cast<size_t>(size))) {
+		memcpy((void *)dst, (const void *)(uintptr_t)ptr, (size_t)size);
+		return 0;
+	}
+#endif
 #ifdef ENABLE_PROBE_READ_CHECK
 	return probe_read_memory((void *)dst, (void *)ptr, (size_t)size) ?
 		       0 :
 		       -EFAULT;
 #else
+#if __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		return probe_read_perf_override(ov, (void *)dst,
+						(const void *)(uintptr_t)ptr,
+						static_cast<size_t>(size)) ?
+			       0 :
+			       -EFAULT;
+	}
+#endif
 	memcpy((void *)dst, (void *)ptr, (size_t)size);
 	return 0;
 #endif
@@ -315,6 +377,9 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 				 uint64_t, uint64_t)
 {
+	if (unlikely(bpftime::current_perf_sample_override != nullptr)) {
+		return -EPERM;
+	}
 	if (unlikely(len < 0)) {
 		SPDLOG_ERROR("Invalid len: {}", len);
 		return -EFAULT;
@@ -565,6 +630,12 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		return (static_cast<uint64_t>(static_cast<uint32_t>(ov->pid))
+			<< 32) |
+		       static_cast<uint32_t>(ov->tid);
+	}
 	// If registering the fork handler failed, the cache is still the
 	// parent's after a fork, so read the identity directly. The probe
 	// access cache above falls back the same way. This exceptional path
@@ -744,6 +815,8 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			free(task);
 			return 0;
 		}
+		bpftime_current_synthetic_task_base = task;
+		bpftime_current_synthetic_task_size = task_storage_size;
 	}
 	static const size_t tpbase_offset = [] {
 		const auto &config = bpftime::get_agent_bootstrap_config();
@@ -759,6 +832,12 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	}();
 	if (tpbase_offset != SIZE_MAX) {
 		void *thread_pointer = __builtin_thread_pointer();
+		if (const auto *ov = bpftime::current_perf_sample_override;
+		    ov != nullptr) {
+			thread_pointer =
+				reinterpret_cast<void *>(static_cast<uintptr_t>(
+					ov->fsbase));
+		}
 		memcpy(task + tpbase_offset, &thread_pointer,
 		       sizeof(thread_pointer));
 	}
@@ -894,6 +973,12 @@ read_current_comm_fallback(uint64_t buf, uint64_t size)
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->comm != nullptr) {
+		bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size,
+				  ov->comm);
+		return 0;
+	}
 #if __linux__
 	// If the fork handler could not be registered, a forked child might keep
 	// an in-progress once word, so bypass the cache and resolve every call
@@ -1010,6 +1095,35 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 	auto dst = (char *)(uintptr_t)buf;
 	auto src = (const char *)(uintptr_t)ptr;
 #ifndef ENABLE_PROBE_READ_CHECK
+#if __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->pid > 0) {
+		size_t copied = 0;
+		while (copied < (size_t)bufsz) {
+			size_t chunk = std::min<size_t>(
+				256, (size_t)bufsz - copied);
+			const uintptr_t addr =
+				static_cast<uintptr_t>(ptr) + copied;
+			const size_t page_rem = 4096 - (addr & 4095u);
+			chunk = std::min(chunk, page_rem);
+			if (bpftime_probe_read(
+				    reinterpret_cast<uint64_t>(dst + copied),
+				    static_cast<int64_t>(chunk),
+				    static_cast<uint64_t>(addr), 0, 0) != 0) {
+				memset(dst, 0, (size_t)bufsz);
+				return -EFAULT;
+			}
+			if (auto *nul = static_cast<char *>(
+				    memchr(dst + copied, '\0', chunk));
+			    nul != nullptr) {
+				return static_cast<int64_t>((nul - dst) + 1);
+			}
+			copied += chunk;
+		}
+		dst[(size_t)bufsz - 1] = '\0';
+		return static_cast<int64_t>(bufsz);
+	}
+#endif
 	for (size_t i = 0; i < (size_t)bufsz; i++) {
 		if (src[i] == '\0') {
 			dst[i] = '\0';
