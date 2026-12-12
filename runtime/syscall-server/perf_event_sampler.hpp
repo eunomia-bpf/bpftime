@@ -874,7 +874,8 @@ class software_perf_event_sampler {
 				return;
 
 			size_t stack_len = 0;
-			while (stack_len < DEFAULT_STACK_SAMPLE_BYTES) {
+			while (stack_len < DEFAULT_STACK_SAMPLE_BYTES &&
+			       sp <= UINTPTR_MAX - stack_len) {
 				const uintptr_t addr = static_cast<uintptr_t>(sp) + stack_len;
 				const size_t chunk = std::min<size_t>(4096 - (addr & 4095u),
 								      DEFAULT_STACK_SAMPLE_BYTES - stack_len);
