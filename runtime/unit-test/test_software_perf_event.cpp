@@ -905,4 +905,169 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 	REQUIRE(val(1) == -EFAULT);
 	REQUIRE(static_cast<uint64_t>(val(2)) == target_word);
 }
+
+TEST_CASE("parse_proc_syscall_sp_pc and Off-CPU wall-clock capture sleeping child without LD_PRELOAD",
+	  "[perf_event][software_perf_event]")
+{
+	uint64_t sp = 0, pc = 0;
+	REQUIRE(bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+		"230 0x1 0x1 0x7fff10 0x0 0x0 0x0 0x7fff4a649210 0x7fc9ed6440bc\n",
+		sp, pc));
+	REQUIRE(sp == 0x7fff4a649210ULL);
+	REQUIRE(pc == 0x7fc9ed6440bcULL);
+	REQUIRE_FALSE(bpftime::software_perf_event_sampler::parse_proc_syscall_sp_pc(
+		"running\n", sp, pc));
+
+	const char *old_wc = getenv("BPFTIME_PERF_WALL_CLOCK");
+	struct wc_guard {
+		bool had;
+		std::string prev;
+		~wc_guard()
+		{
+			if (had)
+				setenv("BPFTIME_PERF_WALL_CLOCK", prev.c_str(), 1);
+			else
+				unsetenv("BPFTIME_PERF_WALL_CLOCK");
+		}
+	} wcg{ old_wc != nullptr, old_wc ? old_wc : "" };
+	REQUIRE(setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1) == 0);
+
+	scoped_perf_shm env("SoftwarePerfOffCpuShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_offcpu");
+	int pfd = bpftime_add_software_perf_event(0, 0, PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 20, true, child, true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+	}
+	uint32_t k0 = 0, k1 = 1;
+	auto *cnt = static_cast<const uint64_t *>(bpftime_map_lookup_elem(map_fd, &k0));
+	auto *pt = static_cast<const uint64_t *>(bpftime_map_lookup_elem(map_fd, &k1));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(pt != nullptr);
+	REQUIRE(*cnt >= 3);
+	REQUIRE(static_cast<int>(*pt >> 32) == child);
+	REQUIRE(static_cast<int>(*pt & 0xffffffffu) == child);
+}
+TEST_CASE("BPFTIME_PERF_WALL_CLOCK=1 skips idle workers and =all samples them",
+	  "[perf_event][software_perf_event]")
+{
+	using mode = bpftime::software_perf_event_sampler::wall_clock_mode;
+	using bpftime::software_perf_event_sampler;
+	REQUIRE(software_perf_event_sampler::parse_wall_clock_mode(nullptr) == mode::off);
+	for (const char *v : { "1", "true", "YES" })
+		REQUIRE(software_perf_event_sampler::parse_wall_clock_mode(v) ==
+			mode::active_workers);
+	for (const char *v : { "all", "ALL" })
+		REQUIRE(software_perf_event_sampler::parse_wall_clock_mode(v) ==
+			mode::all_workers);
+	for (const char *v : { "", "0", "no", "false", "off", "auto", "any" })
+		REQUIRE(software_perf_event_sampler::parse_wall_clock_mode(v) == mode::off);
+
+	const char *old_wc = getenv("BPFTIME_PERF_WALL_CLOCK");
+	struct wc_guard {
+		bool had;
+		std::string prev;
+		~wc_guard()
+		{
+			if (had)
+				setenv("BPFTIME_PERF_WALL_CLOCK", prev.c_str(), 1);
+			else
+				unsetenv("BPFTIME_PERF_WALL_CLOCK");
+		}
+	} wcg{ old_wc != nullptr, old_wc ? old_wc : "" };
+
+	scoped_perf_shm env("SoftwarePerfWallWorkerShm");
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pfd[0]);
+		std::atomic<int> worker_tid{ 0 };
+		std::thread worker([&] {
+			worker_tid.store(static_cast<int>(syscall(SYS_gettid)));
+			for (;;)
+				pause();
+		});
+		while (worker_tid.load() == 0)
+			usleep(1000);
+		const int tid = worker_tid.load();
+		(void)write(pfd[1], &tid, sizeof(tid));
+		close(pfd[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	close(pfd[1]);
+	int worker = 0;
+	REQUIRE(read(pfd[0], &worker, sizeof(worker)) == sizeof(worker));
+	close(pfd[0]);
+
+	// Program: seen[(u32)bpf_get_current_pid_tgid()] = 1
+	int map_fd = bpftime_maps_create(-1, "test_wall_seen",
+					 { .type = BPF_MAP_TYPE_HASH,
+					   .key_size = 4,
+					   .value_size = 4,
+					   .max_ents = 16 });
+	REQUIRE(map_fd >= 0);
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	const std::vector<ebpf_inst> prog = {
+		mk(0x85, 0, 0, 0, 14),	mk(0x63, 10, 0, -4, 0),
+		mk(0x18, 1, 1, 0, map_fd), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0),	mk(0x07, 2, 0, 0, -4),
+		mk(0xbf, 3, 10, 0, 0),	mk(0x07, 3, 0, 0, -4),
+		mk(0xb7, 4, 0, 0, 0),	mk(0x85, 0, 0, 0, 2),
+		mk(0xb7, 0, 0, 0, 0),	mk(0x95, 0, 0, 0, 0),
+	};
+	int prog_fd = bpftime_progs_create(-1, prog.data(), prog.size(),
+					   "test_wall_seen", BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+	int perf_fd = bpftime_add_software_perf_event(0, 0, PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(perf_fd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(perf_fd, 20, true, child, true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(perf_fd, prog_fd) >= 0);
+
+	auto poll_for = [](software_perf_event_sampler &sampler, int ms) {
+		const auto end = std::chrono::steady_clock::now() +
+				 std::chrono::milliseconds(ms);
+		while (std::chrono::steady_clock::now() < end) {
+			sampler.poll();
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		}
+	};
+	// The worker never runs, so after more than 6 reconciles (500 ms each)
+	// it counts as idle; only then compare the two modes.
+	auto worker_sampled_once_idle = [&](const char *value) {
+		REQUIRE(setenv("BPFTIME_PERF_WALL_CLOCK", value, 1) == 0);
+		software_perf_event_sampler sampler;
+		poll_for(sampler, 3700);
+		const int main_tid = child;
+		bpftime_map_delete_elem(map_fd, &main_tid);
+		bpftime_map_delete_elem(map_fd, &worker);
+		poll_for(sampler, 600);
+		REQUIRE(bpftime_map_lookup_elem(map_fd, &main_tid) != nullptr);
+		return bpftime_map_lookup_elem(map_fd, &worker) != nullptr;
+	};
+	REQUIRE_FALSE(worker_sampled_once_idle("1"));
+	REQUIRE(worker_sampled_once_idle("all"));
+}
 #endif
