@@ -429,6 +429,7 @@ class software_perf_event_sampler {
 		missing_tls_logged_pids_.clear();
 		tls_cache_.clear();
 		next_tls_scan_.clear();
+		drain_cursor_ = 0;
 		has_reconciled_ = false;
 	}
 
@@ -492,7 +493,9 @@ class software_perf_event_sampler {
 
 		std::erase_if(tid_activity_, [&](const auto &kv) { return !live_tids.count(kv.first); });
 		std::erase_if(tls_cache_, [&](const auto &kv) {
-			return !live_tids.count(static_cast<int>(static_cast<uint32_t>(kv.first)));
+			const int pid = static_cast<int>(kv.first >> 32);
+			const int tid = static_cast<int>(static_cast<uint32_t>(kv.first));
+			return !live_pids.count(pid) || !live_tids.count(tid);
 		});
 		std::erase_if(next_tls_scan_, [&](const auto &kv) {
 			if (live_pids.count(kv.first))
@@ -624,7 +627,8 @@ class software_perf_event_sampler {
 		if (off + 8 <= len) {
 			const uint64_t stack_size = load_unaligned<uint64_t>(rec + off);
 			off += 8;
-			if (stack_size > 0 && off + stack_size + 8 <= len) {
+			if (stack_size > 0 && stack_size <= len - off &&
+			    len - off - stack_size >= 8) {
 				stack_ptr = rec + off;
 				dyn_size = static_cast<size_t>(std::min<uint64_t>(
 					load_unaligned<uint64_t>(rec + off + stack_size), stack_size));
@@ -656,17 +660,29 @@ class software_perf_event_sampler {
 
 	void drain_samples()
 	{
+		const size_t n_entries = entries_.size();
+		if (n_entries == 0)
+			return;
 		const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+		const size_t per_entry = std::max<size_t>(4, MAX_SAMPLES_PER_POLL / n_entries);
+		const size_t start = drain_cursor_ % n_entries;
+		drain_cursor_ = (start + 1) % n_entries;
 		size_t processed = 0;
 		std::vector<uint8_t> scratch;
-		for (auto &[_, e] : entries_) {
-			if (processed >= MAX_SAMPLES_PER_POLL)
-				break;
+		auto it = entries_.begin();
+		std::advance(it, static_cast<std::ptrdiff_t>(start));
+		for (size_t seen = 0; seen < n_entries && processed < MAX_SAMPLES_PER_POLL; ++seen) {
+			if (it == entries_.end())
+				it = entries_.begin();
+			auto &e = it->second;
+			++it;
 			auto *hdr = reinterpret_cast<perf_event_mmap_page *>(e.mmap_base);
 			const uint8_t *ring = reinterpret_cast<const uint8_t *>(e.mmap_base) + page_size;
 			const uint64_t head = __atomic_load_n(&hdr->data_head, __ATOMIC_ACQUIRE);
 			uint64_t tail = e.tail;
-			while (tail < head && processed < MAX_SAMPLES_PER_POLL) {
+			size_t entry_done = 0;
+			while (tail < head && processed < MAX_SAMPLES_PER_POLL &&
+			       entry_done < per_entry) {
 				struct perf_event_header rh {};
 				copy_from_ring(ring, e.data_size, tail, reinterpret_cast<uint8_t *>(&rh), sizeof(rh));
 				if (rh.size < sizeof(rh) || rh.size > e.data_size || tail + rh.size > head) {
@@ -679,6 +695,7 @@ class software_perf_event_sampler {
 					copy_from_ring(ring, e.data_size, tail, scratch.data(), rh.size);
 					handle_sample(e, scratch.data(), rh.size);
 					++processed;
+					++entry_done;
 				}
 				tail += rh.size;
 			}
@@ -696,6 +713,7 @@ class software_perf_event_sampler {
 	std::unordered_set<int> missing_tls_logged_pids_;
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
+	size_t drain_cursor_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

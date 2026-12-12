@@ -348,16 +348,6 @@ int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 #endif
 }
 
-int64_t bpftime_probe_read_kernel(uint64_t dst, int64_t size, uint64_t ptr,
-				  uint64_t a4, uint64_t a5)
-{
-	const auto *saved = bpftime::current_perf_sample_override;
-	bpftime::current_perf_sample_override = nullptr;
-	int64_t res = bpftime_probe_read(dst, size, ptr, a4, a5);
-	bpftime::current_perf_sample_override = saved;
-	return res;
-}
-
 #if defined(ENABLE_PROBE_WRITE_CHECK) || defined(ENABLE_PROBE_READ_CHECK)
 static bool probe_write_memory(void *dst, const void *src, size_t size)
 {
@@ -387,6 +377,9 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 				 uint64_t, uint64_t)
 {
+	if (unlikely(bpftime::current_perf_sample_override != nullptr)) {
+		return -EPERM;
+	}
 	if (unlikely(len < 0)) {
 		SPDLOG_ERROR("Invalid len: {}", len);
 		return -EFAULT;
@@ -2089,7 +2082,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_probe_read_kernel,
 			    .name = "bpf_probe_read_kernel",
-			    .fn = (void *)bpftime_probe_read_kernel,
+			    .fn = (void *)bpftime_probe_read,
 		    } },
 		  { BPF_FUNC_probe_read_user,
 		    bpftime_helper_info{
