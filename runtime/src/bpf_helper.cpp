@@ -418,10 +418,10 @@ uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 }
 
 #if __linux__
-static int get_host_nspid(const char *procfs, const char *entry, int fallback)
+// Keep the optional procfs pathname off the default identity path's stack.
+static __attribute__((noinline)) int
+read_host_nspid(const char *procfs, const char *entry, int fallback)
 {
-	if (procfs == nullptr || procfs[0] == '\0')
-		return fallback;
 	char path[PATH_MAX];
 	int length = snprintf(path, sizeof(path), "%s/%s/status", procfs, entry);
 	if (length < 0 || static_cast<size_t>(length) >= sizeof(path))
@@ -449,6 +449,12 @@ static int get_host_nspid(const char *procfs, const char *entry, int fallback)
 	free(line);
 	fclose(file);
 	return result;
+}
+static int get_host_nspid(const char *procfs, const char *entry, int fallback)
+{
+	if (procfs == nullptr || procfs[0] == '\0')
+		return fallback;
+	return read_host_nspid(procfs, entry, fallback);
 }
 static thread_local uint64_t bpftime_cached_host_identity = 0;
 #endif
