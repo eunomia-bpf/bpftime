@@ -919,13 +919,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		oop_enabled ? uprobe_oop_ring::configured_capacity() : 0;
 	const std::size_t oop_stack =
 		oop_enabled ? uprobe_oop_ring::configured_stack_bytes() : 0;
-	if (oop_enabled) {
-		const std::size_t ring_mb =
-			(uprobe_oop_ring::required_bytes(oop_cap, oop_stack) +
-			 (2ULL << 20) - 1) >>
-			20;
-		memory_size = std::min<size_t>(memory_size + ring_mb, 10240);
-	}
+	if (oop_enabled)
+		memory_size = uprobe_oop_ring::shm_size_mb(memory_size, oop_cap,
+							   oop_stack);
 	// Seed the process-local fallback so get_runtime_config() never
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);

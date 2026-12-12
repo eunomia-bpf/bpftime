@@ -271,6 +271,20 @@ struct uprobe_oop_ring {
 		       cap * (sizeof(slot) + stack_bytes);
 	}
 
+	// Segment size in MiB with room for the ring. Grows the configured
+	// size up to 10240 MiB, and never shrinks a larger configured size.
+	static std::size_t shm_size_mb(std::size_t configured_mb,
+				       std::size_t cap,
+				       std::size_t stack_bytes) noexcept
+	{
+		const std::size_t ring_mb =
+			(required_bytes(cap, stack_bytes) + (2ULL << 20) - 1) >>
+			20;
+		return std::max(configured_mb,
+				std::min<std::size_t>(configured_mb + ring_mb,
+						      10240));
+	}
+
 	uprobe_oop_ring(const shm_init_ctx &ctx,
 			std::size_t cap = DEFAULT_CAPACITY,
 			std::size_t stack_bytes = DEFAULT_STACK_BYTES)

@@ -1180,6 +1180,14 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "-4096", 1);
 	REQUIRE(R::configured_stack_bytes() == 8192);
 
+	// The ring adds to the configured segment size, capped at 10240 MiB,
+	// and a configured size above the cap is kept as it is.
+	const std::size_t ring_mb =
+		(R::required_bytes(1024, 8192) + (2ULL << 20) - 1) >> 20;
+	REQUIRE(R::shm_size_mb(50, 1024, 8192) == 50 + ring_mb);
+	REQUIRE(R::shm_size_mb(10239, 1024, 8192) == 10240);
+	REQUIRE(R::shm_size_mb(20480, 1024, 8192) == 20480);
+
 	setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
 	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "64", 1);
 	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "24576", 1);
