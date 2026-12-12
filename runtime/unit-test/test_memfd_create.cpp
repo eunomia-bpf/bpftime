@@ -32,6 +32,7 @@ struct shm_fixture {
 	~shm_fixture()
 	{
 		bpftime_destroy_global_shm();
+		bpftime_remove_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_NO_CREATE);
 		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
