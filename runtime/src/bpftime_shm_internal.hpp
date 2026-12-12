@@ -299,6 +299,28 @@ private:
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 
+	// Roll back a partially installed handler slot after a Boost
+	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
+	// The segment is never grown while mapped: other processes keep the
+	// old mapping, so growing it here would strand them on a smaller
+	// mapping (and a remap would orphan their raw pointers into it).
+	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
+	int report_shm_exhaustion(int fd);
+
+	// Calls f() to set a handler. Handler construction and map_init()
+	// allocate in the segment, so exhaustion surfaces here as
+	// boost::interprocess::bad_alloc; translate it to -ENOMEM (after
+	// rolling back the slot) instead of letting it escape to callers,
+	// including across the syscall-server / agent boundary.
+	template <typename F> int set_handler_or_enomem(int fd, F &&f)
+	{
+		try {
+			return f();
+		} catch (const boost::interprocess::bad_alloc &) {
+			return report_shm_exhaustion(fd);
+		}
+	}
+
 public:
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
