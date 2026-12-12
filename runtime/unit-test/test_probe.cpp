@@ -653,7 +653,7 @@ TEST_CASE("Test probe read-ahead keeps event coherence for direct stores")
 	// A store that bypasses bpf_probe_write_user (e.g. a direct memory write)
 	// is not observable until the next event: within an event the helper
 	// presents one coherent snapshot.
-	uint64_t src[2] = { 5, 6 };
+	alignas(16) uint64_t src[2] = { 5, 6 };
 	uint64_t dst[2] = {};
 	{
 		bpftime::attach::attach_callback_scope scope;
