@@ -475,3 +475,58 @@ TEST_CASE("The trampoline survives a teardown that clears the global")
 	REQUIRE(_bpftime__syscall_dispatcher(11, 0, 0, 0, 0, 0, 0, 0, 0,
 					     0) == -ENOSYS);
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("__sys_accept4 probes cover accept and accept4 with direct arguments")
+{
+	auto &syscalls = std::get<0>(get_global_syscall_id_table());
+	syscall_trace_attach_impl attacher;
+	attacher.set_original_syscall_function(_bpftime_counting_syscall);
+	syscall_trace_attach_private_data data;
+	REQUIRE(data.initialize_from_string("__sys_accept4") == 0);
+	bpftime::pt_regs observed = {};
+	int enters = 0, exits = 0;
+	int64_t observed_ret = 0;
+	int entry = attacher.create_attach_with_ebpf_callback(
+		[&](const void *p, size_t, uint64_t *) {
+			observed = *static_cast<const bpftime::pt_regs *>(p);
+			++enters;
+			return 0;
+		},
+		data, ATTACH_SYSCALL_KPROBE);
+	int exit = attacher.create_attach_with_ebpf_callback(
+		[&](const void *p, size_t, uint64_t *) {
+			observed_ret = PT_REGS_RC(
+				static_cast<const bpftime::pt_regs *>(p));
+			++exits;
+			return 0;
+		},
+		data, ATTACH_SYSCALL_KRETPROBE);
+	REQUIRE(entry >= 0);
+	REQUIRE(exit >= 0);
+	syscall_call_count = 0;
+	for (const char *name : { "accept4", "accept" }) {
+		if (!syscalls.contains(name))
+			continue;
+		INFO(name);
+		int64_t ret = attacher.dispatch_syscall(syscalls.at(name), 7,
+				0x2000, 0x3000, 0x80000, 0, 0);
+		REQUIRE(PT_REGS_PARM1(&observed) == 7);
+		REQUIRE(PT_REGS_PARM2(&observed) == 0x2000);
+		REQUIRE(PT_REGS_PARM3(&observed) == 0x3000);
+		REQUIRE(PT_REGS_PARM4(&observed) ==
+			(std::string_view(name) == "accept" ? 0 : 0x80000));
+		REQUIRE(enters == syscall_call_count);
+		REQUIRE(exits == syscall_call_count);
+		REQUIRE(observed_ret == ret);
+	}
+	REQUIRE(attacher.detach_by_id(entry) == 0);
+	REQUIRE(attacher.detach_by_id(exit) == 0);
+	const int before = syscall_call_count;
+	for (const char *name : { "accept4", "accept" })
+		if (syscalls.contains(name))
+			attacher.dispatch_syscall(syscalls.at(name), 7, 0, 0, 0, 0, 0);
+	REQUIRE(enters == before);
+	REQUIRE(exits == before);
+}
+#endif
