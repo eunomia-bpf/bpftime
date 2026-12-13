@@ -32,7 +32,7 @@ typedef struct _GumInvocationListener GumInvocationListener;
 namespace bpftime
 {
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 namespace cuda
 {
 	// The old 1<<30 value makes the shared segment too large for Boost IPC.
@@ -84,7 +84,9 @@ union HelperCallResponse {
 		int result;
 	} map_update, map_delete, trace_printk, puts;
 	struct {
-		const void *value;
+		// Device-side address returned to the GPU helper, stored as an
+		// integer rather than a host pointer inside cross-process SHM.
+		uintptr_t value;
 	} map_lookup;
 	struct {
 		uint64_t result;
@@ -100,6 +102,12 @@ struct CommSharedMem {
 	HelperCallResponse resp;
 	uint64_t time_sum[8];
 };
+} // namespace cuda
+#endif
+
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+namespace cuda
+{
 struct CUDAContext {
 	// Indicate whether cuda watcher thread should stop
 	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
@@ -143,10 +151,23 @@ inline uintptr_t get_cuda_shared_mem_device_pointer() noexcept
 } // namespace cuda
 #endif
 
+
 class base_attach_manager;
 
 class handler_manager;
 class bpftime_prog;
+
+struct perf_sample_override {
+	int pid = 0;
+	int tid = 0;
+	uint64_t fsbase = 0;
+	uint64_t stack_rsp = 0;
+	const uint8_t *stack_data = nullptr;
+	size_t stack_len = 0;
+	const char *comm = nullptr;
+};
+
+extern thread_local const perf_sample_override *current_perf_sample_override;
 
 using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg2, int64_t arg3,
@@ -177,6 +198,13 @@ public:
 	// Same, using the handler manager of the global shared memory.
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
+	// Attach link handlers that are not yet instantiated without resetting
+	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
+	int attach_uninstantiated_handlers(const runtime_config &config);
+	// Instantiate only bpf_prog_handler entries from global SHM without
+	// attaching any uprobes or tracepoints (used by out-of-process perf
+	// event sampling in the collector).
+	int instantiate_progs_from_handlers(const runtime_config &config);
 	// Register an attach implementation. Attach manager will take its
 	// ownership. The third argument is a function that initializes a
 	// corresponding attach private data with the given string.
@@ -227,9 +255,6 @@ private:
 	std::thread cuda_watcher_thread;
 #endif
 
-	constexpr static int CURRENT_ID_OFFSET = 65536;
-	volatile int current_id = CURRENT_ID_OFFSET;
-
 	// Helpers provided by attach impls
 	std::map<int, bpftime_helper_info> helpers;
 
@@ -266,7 +291,7 @@ private:
 	int instantiate_perf_event_handler_at(
 		int id, const bpf_perf_event_handler &perf_handler);
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 	std::vector<attach::MapBasicInfo>
 	create_map_basic_info(int filled_size);
 #endif

@@ -70,3 +70,13 @@ cover a rootless end-to-end attach for a non-syscall tracepoint; the
 regression tests live in `runtime/unit-test/test_tracepoint_id.cpp` (#857).
 Changing only one side silently turns the profiler startup into a fatal
 failure.
+
+### Probe event lists without tracefs
+
+Userspace PMU probes do not register tracefs events. When native read-open of
+`kprobe_events` or `uprobe_events` fails with ENOENT, EACCES or EPERM, the
+synthetic filesystem serves an empty cached read-only list under both
+`/sys/kernel/tracing` and `/sys/kernel/debug/tracing`. This lets loader cleanup
+scan for stale events without requiring a mounted or privileged tracefs.
+Readable native lists remain native. Write-capable opens and fopen modes keep
+the native path; tracefs command registration/deletion is not emulated here.

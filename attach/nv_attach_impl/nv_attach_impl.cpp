@@ -326,9 +326,11 @@ nv_attach_impl::nv_attach_impl()
 		ctx->impl = this;
 		auto ctx_ptr = ctx.get();
 		this->hooker_contexts.push_back(std::move(ctx));
+		GumAttachOptions options = {};
+		options.listener_function_data = ctx_ptr;
 		if (auto result = gum_interceptor_attach(
 			    interceptor, (gpointer)addr,
-			    (GumInvocationListener *)listener, ctx_ptr);
+			    (GumInvocationListener *)listener, &options);
 		    result != GUM_ATTACH_OK) {
 			SPDLOG_ERROR(
 				"Unable to attach to CUDA functions: func={}, err={}",
@@ -341,7 +343,7 @@ nv_attach_impl::nv_attach_impl()
 				     gpointer replacement,
 				     std::atomic<void *> &original_slot) {
 		void *addr = GSIZE_TO_POINTER(
-			gum_module_find_export_by_name(nullptr, symbol_name));
+			gum_module_find_global_export_by_name(symbol_name));
 		if (addr == nullptr) {
 			SPDLOG_DEBUG(
 				"Skipping replace hook for {} - symbol not found",
@@ -352,9 +354,12 @@ nv_attach_impl::nv_attach_impl()
 			return;
 		}
 		gpointer original_tmp = nullptr;
+		GumReplaceOptions options = {};
+		options.replacement_data = &hook_state;
 		auto err = gum_interceptor_replace(interceptor, addr,
-						   replacement, &hook_state,
-						   (gpointer *)&original_tmp);
+						   replacement,
+						   (gpointer *)&original_tmp,
+						   &options);
 		if (err == GUM_REPLACE_OK) {
 			original_slot.store(original_tmp,
 					    std::memory_order_release);
@@ -370,38 +375,38 @@ nv_attach_impl::nv_attach_impl()
 			      register_fatbin_addr);
 	}
 	{
-		void *register_function_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterFunction"));
+		void *register_function_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterFunction"));
 		register_hook(AttachedToFunction::RegisterFunction,
 			      register_function_addr);
 	}
 	{
-		void *register_variable_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterVar"));
+		void *register_variable_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterVar"));
 		register_hook(AttachedToFunction::RegisterVariable,
 			      register_variable_addr);
 	}
 	{
-		void *register_fatbin_end_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "__cudaRegisterFatBinaryEnd"));
+		void *register_fatbin_end_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"__cudaRegisterFatBinaryEnd"));
 		register_hook(AttachedToFunction::RegisterFatbinEnd,
 			      register_fatbin_end_addr);
 	}
 
 	{
-		void *cuda_memcpy_to_symbol_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "cudaMemcpyToSymbol"));
+		void *cuda_memcpy_to_symbol_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"cudaMemcpyToSymbol"));
 		register_hook(AttachedToFunction::CudaMemcpyToSymbol,
 			      cuda_memcpy_to_symbol_addr);
 	}
 	{
-		void *cuda_memcpy_to_symbol_async_addr =
-			GSIZE_TO_POINTER(gum_module_find_export_by_name(
-				nullptr, "cudaMemcpyToSymbolAsync"));
+		void *cuda_memcpy_to_symbol_async_addr = GSIZE_TO_POINTER(
+			gum_module_find_global_export_by_name(
+				"cudaMemcpyToSymbolAsync"));
 		register_hook(AttachedToFunction::CudaMemcpyToSymbolAsync,
 			      cuda_memcpy_to_symbol_async_addr);
 	}
@@ -1630,10 +1635,7 @@ void nv_attach_impl::build_host_symbol_cache_once()
 			for (auto &sym : syms) {
 				if (sym.name.empty() || sym.start == 0)
 					continue;
-				host_symbol_ranges.push_back(host_symbol_range{
-					.start = sym.start,
-					.end = sym.end,
-					.name = std::move(sym.name) });
+				host_symbol_ranges.push_back(std::move(sym));
 			}
 		}
 		std::sort(host_symbol_ranges.begin(), host_symbol_ranges.end(),
@@ -1665,9 +1667,13 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 		return s;
 	};
 
+	// dladdr() only sees dynamic symbols and returns the nearest preceding
+	// one, including zero-sized symbols such as `_fini`. Kernel host stubs
+	// and CUDA globals are usually not exported, so accept dladdr only on
+	// an exact start match and otherwise consult the full symbol tables.
 	Dl_info info{};
-	if (dladdr(addr, &info) != 0 && info.dli_sname != nullptr &&
-	    info.dli_sname[0] != '\0') {
+	if (dladdr(addr, &info) != 0 && info.dli_saddr == addr &&
+	    info.dli_sname != nullptr && info.dli_sname[0] != '\0') {
 		return normalize_cuda_stub(std::string(info.dli_sname));
 	}
 
@@ -1675,18 +1681,10 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 	if (host_symbol_ranges.empty())
 		return std::nullopt;
 
-	const std::uintptr_t needle = (std::uintptr_t)addr;
-	auto it = std::upper_bound(
-		host_symbol_ranges.begin(), host_symbol_ranges.end(), needle,
-		[](std::uintptr_t v, const auto &p) { return v < p.start; });
-	if (it == host_symbol_ranges.begin())
-		return std::nullopt;
-	--it;
-	if (it->end > it->start) {
-		if (needle >= it->end)
-			return std::nullopt;
-	}
-	return normalize_cuda_stub(it->name);
+	if (const auto *sym = elf_introspect::find_symbol(
+		    host_symbol_ranges, (std::uintptr_t)addr))
+		return normalize_cuda_stub(sym->name);
+	return std::nullopt;
 }
 
 void nv_attach_impl::prefill_patched_kernel_functions_from_loaded_fatbins()

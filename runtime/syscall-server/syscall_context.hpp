@@ -22,9 +22,8 @@
 #include <atomic>
 #include <future>
 #include <mutex>
-#include <memory>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <thread>
 // #include "pos/include/common.h"
 // #include "pos/include/utils/command_caller.h"
@@ -39,13 +38,6 @@ constexpr const int MOCKED_URETPROBE_BIT = 0;
 constexpr const int MOCKED_KPROBE_TYPE_VALUE = 8;
 constexpr const int MOCKED_KRETPROBE_BIT = 0;
 
-
-#if defined(__linux__)
-namespace bpftime
-{
-class ringbuf_eventfd_exporter;
-}
-#endif
 
 class syscall_context {
 	using syscall_fn = long (*)(long, ...);
@@ -156,14 +148,7 @@ class syscall_context {
 	void release_map_in_map_refs(int outer_fd);
 	void release_owned_map_fd(int fd);
 	void release_unreferenced_deferred_maps();
-#if defined(__linux__)
-	// Lazily-started AF_UNIX SCM_RIGHTS exporter that lets producer
-	// processes (injected agents) obtain a dup of each ringbuf kernel
-	// eventfd without ptrace or /proc/<pid>/fd access.
-	std::unique_ptr<bpftime::ringbuf_eventfd_exporter> mapfd_exporter;
-	std::mutex mapfd_exporter_mutex;
-	void ensure_ringbuf_eventfd_exporter();
-#endif
+
     public:
 	// enable mock the syscall behavior in userspace
 	std::atomic<bool> enable_mock{ true };
@@ -180,6 +165,11 @@ class syscall_context {
 	// deadlock on the same std::call_once). Use this, never start_up()
 	// directly, when pre-warming before installing the seccomp filter.
 	void try_startup();
+
+#if __linux__
+	long handle_prlimit64(pid_t pid, unsigned int resource,
+			      const void *new_limit, void *old_limit) noexcept;
+#endif
 
 	// handle syscall
 	int handle_close(int);
@@ -214,6 +204,11 @@ class syscall_context {
 					 unsigned short mode);
 	FILE *fopen_with_map_files_fallback(const char *pathname,
 					    const char *flags);
+
+	// Set once a loader creates a SW_CPU_CLOCK / SW_TASK_CLOCK software
+	// perf event so loaders without clock-based sampling never enter the
+	// sampler poll path or instantiate a second attach context.
+	std::atomic<bool> has_software_perf_clock_events_{ false };
 
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	void initialize_cuda();

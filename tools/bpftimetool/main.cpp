@@ -34,8 +34,12 @@ using namespace bpftime;
 static int run_ebpf_and_measure(bpftime_prog &prog,
 				std::vector<uint8_t> &data_in, int repeat_N)
 {
+	if (repeat_N <= 0) {
+		std::cerr << "Invalid repeat count " << repeat_N << std::endl;
+		return 1;
+	}
 	// Test the program
-	uint64_t return_val;
+	uint64_t return_val = 0;
 	void *memory = data_in.data();
 	size_t memory_size = data_in.size();
 
@@ -44,7 +48,10 @@ static int run_ebpf_and_measure(bpftime_prog &prog,
 
 	// Run the program
 	for (int i = 0; i < repeat_N; i++) {
-		prog.bpftime_prog_exec(memory, memory_size, &return_val);
+		if (prog.bpftime_prog_exec(memory, memory_size, &return_val) < 0) {
+			std::cerr << "Failed to execute eBPF program" << std::endl;
+			return 1;
+		}
 	}
 
 	// End timer
@@ -70,22 +77,37 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 	cout << "Repeat N: " << repeat_N << " with run type " << run_type
 	     << endl;
 	std::vector<uint8_t> data_in;
+	std::error_code ec;
+	if (std::filesystem::is_directory(data_in_file, ec)) {
+		cerr << "Data in file is a directory" << endl;
+		return 1;
+	}
 	std::ifstream ifs(data_in_file, std::ios::binary | std::ios::ate);
 	if (!ifs.is_open()) {
 		cerr << "Unable to open data in file" << endl;
 		return 1;
 	}
 	std::streamsize size = ifs.tellg();
-	ifs.seekg(0, std::ios::beg);
-	data_in.resize(size);
-	if (!ifs.read((char *)data_in.data(), size)) {
-		cerr << "Unable to read data in file" << endl;
+	if (size < 0) {
+		cerr << "Unable to determine size of data in file" << endl;
 		return 1;
+	}
+	ifs.seekg(0, std::ios::beg);
+	if (size > 0) {
+		data_in.resize(size);
+		if (!ifs.read((char *)data_in.data(), size)) {
+			cerr << "Unable to read data in file" << endl;
+			return 1;
+		}
 	}
 	try {
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		const handler_manager *manager =
 			shm_holder.global_shared_memory.get_manager();
+		if (manager == nullptr) {
+			cerr << "Unable to access shared memory manager" << endl;
+			return 1;
+		}
 		size_t handler_size = manager->size();
 		if ((size_t)id >= handler_size || id < 0) {
 			cerr << "Invalid id " << id << " not exist" << endl;
@@ -102,17 +124,27 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 				.add_helper_group_to_prog(&new_prog);
 			bpftime::bpftime_helper_group::get_shm_maps_helper_group()
 				.add_helper_group_to_prog(&new_prog);
+			int load_result = 0;
 			if (run_type == "JIT") {
-				new_prog.bpftime_prog_load(true);
+				load_result = new_prog.bpftime_prog_load(true);
 			} else if (run_type == "AOT") {
 				if (prog.aot_insns.size() == 0) {
 					cerr << "AOT instructions not found" << endl;
 					return 1;
 				}
-				new_prog.load_aot_object(std::vector<uint8_t>(
-					prog.aot_insns.begin(), prog.aot_insns.end()));
+				load_result = new_prog.load_aot_object(
+					std::vector<uint8_t>(prog.aot_insns.begin(),
+							     prog.aot_insns.end()));
 			} else if (run_type == "INTERPRET") {
-				new_prog.bpftime_prog_load(false);
+				load_result = new_prog.bpftime_prog_load(false);
+			} else {
+				cerr << "Unknown run type " << run_type << endl;
+				return 1;
+			}
+			if (load_result < 0) {
+				cerr << "Failed to load eBPF program in "
+				     << run_type << " mode" << endl;
+				return 1;
 			}
 			return run_ebpf_and_measure(new_prog, data_in, repeat_N);
 		} else {

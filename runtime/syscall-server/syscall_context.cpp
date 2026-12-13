@@ -27,8 +27,7 @@
 #include <asm/unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include "ringbuf_eventfd.hpp"
-#include "handler/handler_manager.hpp"
+#include <sys/resource.h>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
 #endif
@@ -50,6 +49,7 @@
 #include "syscall_server_utils.hpp"
 #include "rootless_map_files.hpp"
 #include "seccomp_raw_syscall.hpp"
+#include "perf_event_sampler.hpp"
 #include "synthetic_kallsyms.hpp"
 #include <optional>
 #include <sys/mman.h>
@@ -90,7 +90,13 @@ std::string resolve_uprobe_map_file(const char *name)
 {
 	pid_t pid = 0;
 	unsigned long long start = 0, end = 0;
-	if (!rootless::parse_map_files_path(name, pid, start, end))
+	const bool map_file =
+		rootless::parse_map_files_path(name, pid, start, end);
+	if (!map_file
+#if defined(__x86_64__) || defined(__aarch64__)
+	    && strncmp(name, "/proc/self/fd/", 14) != 0
+#endif
+	)
 		return std::string(name);
 #if defined(__linux__)
 	// Raw readlinkat bypasses the interposed syscall/open symbols and keeps
@@ -103,9 +109,9 @@ std::string resolve_uprobe_map_file(const char *name)
 		buffer[rc] = '\0';
 		if (buffer[0] == '/')
 			return std::string(buffer, (size_t)rc);
-	} else if (rc == -EPERM || rc == -EACCES) {
+	} else if (map_file && (rc == -EPERM || rc == -EACCES)) {
 		if (auto resolution = rootless::resolve_map_files_path(name))
-			return resolution->accessible_path;
+			return resolution->logical_path;
 	}
 	SPDLOG_WARN("Unable to resolve uprobe map file {}", name);
 	return std::string(name);
@@ -432,30 +438,8 @@ syscall_context::~syscall_context()
 		release_map_in_map_refs(fd);
 }
 
-#if defined(__linux__)
-void syscall_context::ensure_ringbuf_eventfd_exporter()
-{
-	std::lock_guard<std::mutex> guard(mapfd_exporter_mutex);
-	if (mapfd_exporter)
-		return;
-	auto exporter = std::make_unique<bpftime::ringbuf_eventfd_exporter>(
-		bpftime::get_global_shm_name(),
-		[](int map_fd) -> int {
-			return bpftime_ringbuf_creator_eventfd(map_fd);
-		});
-	if (exporter->start())
-		mapfd_exporter = std::move(exporter);
-	else
-		SPDLOG_WARN(
-			"ringbuf eventfd exporter unavailable; cross-process ringbuf wakeup falls back to the polling loop");
-}
-#endif
 void syscall_context::release_owned_map_fd(int fd)
 {
-#if defined(__linux__)
-	if (bpftime_is_ringbuf_map(fd))
-		bpftime_ringbuf_drop_local_eventfd(fd);
-#endif
 	bpftime_close(fd);
 	(void)orig_close_fn(fd);
 }
@@ -485,6 +469,15 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
 		return bpftime_map_update_elem(fd, key, value, flags);
 	}
+	if (attr.flags & BPF_F_RDONLY) {
+		errno = EPERM;
+		return -1;
+	}
+	// The kernel checks fd-array flags before resolving the inner map fd.
+	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS && flags) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	const int inner_fd = *static_cast<const int *>(value);
 	if (!bpftime_is_map_fd(inner_fd)) {
@@ -500,7 +493,9 @@ long syscall_context::handle_map_update(int fd, const void *key,
 		std::lock_guard lock(map_in_map_refs_mutex);
 		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 		if (result < 0) {
+			int saved_errno = errno;
 			release_owned_map_fd(owned_fd);
+			errno = saved_errno;
 			return result;
 		}
 		auto &refs = map_in_map_refs[fd];
@@ -607,10 +602,6 @@ int syscall_context::handle_close(int fd)
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 	release_map_in_map_refs(fd);
-#if defined(__linux__)
-	if (bpftime_is_ringbuf_map(fd))
-		bpftime_ringbuf_drop_local_eventfd(fd);
-#endif
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
 	if (closing_prog)
@@ -683,7 +674,8 @@ int syscall_context::handle_openat(int fd, const char *file, int oflag,
 	// Synthetic files are cached real files on disk: open the materialized
 	// host path directly, so every later read/pread/mmap/stat uses the
 	// ordinary kernel file path with no per-open temp fd allocation.
-	if (auto real_path = resolve_redirected_path(*path); real_path) {
+	if (auto real_path = resolve_redirected_path(
+		    *path, (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0); real_path) {
 		SPDLOG_DEBUG("Redirecting openat {} -> {}", file,
 			     *real_path);
 		return orig_openat_fn(AT_FDCWD, real_path->c_str(), oflag,
@@ -699,7 +691,9 @@ int syscall_context::handle_open(const char *file, int oflag,
 		return open_with_map_files_fallback(file, oflag, mode);
 	SPDLOG_DEBUG("Calling mocked open");
 	try_startup();
-	if (auto real_path = resolve_redirected_path(std::filesystem::path(file));
+	if (auto real_path = resolve_redirected_path(
+		    std::filesystem::path(file),
+		    (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting open {} -> {}", file, *real_path);
 		return orig_open_fn(real_path->c_str(), oflag, mode);
@@ -825,6 +819,30 @@ int syscall_context::create_kernel_bpf_prog_in_userspace(int cmd,
 	return id;
 }
 
+#if __linux__
+long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
+				     const void *new_limit,
+				     void *old_limit) noexcept
+{
+	const int saved_errno = errno;
+	long result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				     (long)new_limit, (long)old_limit, 0L, 0L);
+	if (result != -1 || errno != EPERM || resource != RLIMIT_MEMLOCK ||
+	    new_limit == nullptr || !mock_active_for_current_thread() ||
+	    run_with_kernel || (pid != 0 && pid != getpid()))
+		return result;
+
+	// Userspace BPF maps consume SHM, not kernel locked memory. A denied
+	// setup raise can succeed logically without changing the host limit.
+	// Let the kernel validate/copy old_limit, including EFAULT and aliasing.
+	result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+				0L, (long)old_limit, 0L, 0L);
+	if (result == 0)
+		errno = saved_errno;
+	return result;
+}
+#endif
+
 long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 {
 	if (!mock_active_for_current_thread()) {
@@ -833,6 +851,19 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 	}
 	try_startup();
 	errno = 0;
+	// The kernel copies min(size, sizeof(*attr)) bytes of the user pointer
+	// into a zeroed bpf_attr, so a NULL pointer faults only for a non-zero
+	// size and is otherwise the all-zero request. cilium/ebpf's
+	// ProbeBPFSyscall() issues bpf(0, NULL, 0) at startup.
+	union bpf_attr zero_attr;
+	if (attr == nullptr) {
+		if (size != 0) {
+			errno = EFAULT;
+			return -1;
+		}
+		memset(&zero_attr, 0, sizeof(zero_attr));
+		attr = &zero_attr;
+	}
 	char *errmsg;
 	switch (cmd) {
 	case 36: // BPF_TOKEN_CREATE, absent from the bundled Linux UAPI headers.
@@ -880,6 +911,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			}
 			return create_kernel_bpf_map(fd, bpftime_map_type);
 		}
+		if (attr->map_type == BPF_MAP_TYPE_UNSPEC) {
+			errno = EINVAL;
+			return -1;
+		}
 		SPDLOG_DEBUG(
 			"Creating map type={}, name={}, key_size={}, value_size={}",
 			attr->map_type, attr->map_name, attr->key_size,
@@ -907,7 +942,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					attr->map_flags,
 					attr->map_ifindex,
 					attr->btf_vmlinux_value_type_id,
-					attr->btf_id,
+					attr->btf_fd,
 					attr->btf_key_type_id,
 					attr->btf_value_type_id,
 					attr->map_extra,
@@ -920,10 +955,6 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				// The map keeps the reserved real fd, so the
 				// program sees a kernel fd number.
 				close_occupied_fds();
-#if defined(__linux__)
-				if (attr->map_type == BPF_MAP_TYPE_RINGBUF)
-					ensure_ringbuf_eventfd_exporter();
-#endif
 				return id;
 			}
 			// Internal failures return a negative errno as the
@@ -1014,6 +1045,90 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value);
+	}
+	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
+		if (run_with_kernel) {
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr,
+					       (long)size);
+		}
+		// The kernel's contract: batch.count reports how many elements
+		// were processed, an update batch stops at the first failing
+		// element, and a drain that runs out of elements before count
+		// fails with ENOENT. A drain starts from the first key still
+		// present, since every key it took is deleted: the position
+		// lives in the map itself and in_batch/out_batch stay unused.
+		auto &batch = attr->batch;
+		bpftime::bpf_map_attr map_attr{};
+		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
+					 nullptr) < 0)
+			return -1;
+		const size_t key_size = map_attr.key_size;
+		const size_t value_size =
+			bpftime_map_value_size_from_syscall(batch.map_fd);
+		auto *keys = (char *)(uintptr_t)batch.keys;
+		auto *values = (char *)(uintptr_t)batch.values;
+		const uint32_t want = batch.count;
+		if (want > 0 && (!keys || !values)) {
+			errno = EFAULT;
+			return -1;
+		}
+		uint32_t done = 0;
+		if (cmd == BPF_MAP_UPDATE_BATCH) {
+			for (; done < want; done++) {
+				if (handle_map_update(batch.map_fd,
+						      keys + done * key_size,
+						      values + done * value_size,
+						      batch.elem_flags) < 0)
+					break;
+			}
+			batch.count = done;
+			return done == want ? 0 : -1;
+		}
+		// The kernel's hash drain rejects batch.flags; its generic
+		// update batch above leaves it unchecked.
+		if (batch.flags != 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		// Walk up to count keys into the caller's buffer, then take
+		// each value out; a key removed in between is skipped.
+		uint32_t walked = 0;
+		const char *prev = nullptr;
+		for (; walked < want; walked++) {
+			char *key = keys + walked * key_size;
+			if (bpftime_map_get_next_key(batch.map_fd, prev, key) != 0)
+				break;
+			prev = key;
+		}
+		for (uint32_t i = 0; i < walked; i++) {
+			char *key = keys + i * key_size;
+			errno = 0;
+			if (bpftime_map_lookup_and_delete_elem(
+				    batch.map_fd, key,
+				    values + done * value_size) != 0) {
+				// The kernel's syscall drain stops at the
+				// first element the map cannot serve (for
+				// example ENOTSUP on ARRAY) and reports it;
+				// only ENOENT, an element removed in between,
+				// is skipped.
+				if (errno != ENOENT) {
+					batch.count = 0;
+					return -1;
+				}
+				continue;
+			}
+			if (i != done)
+				memcpy(keys + done * key_size, key, key_size);
+			done++;
+		}
+		batch.count = done;
+		if (walked < want) {
+			errno = ENOENT;
+			return -1;
+		}
+		return 0;
 	}
 	case BPF_MAP_GET_NEXT_KEY: {
 		SPDLOG_DEBUG("Getting next key for map {}, key={:x}",
@@ -1293,6 +1408,13 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			attr->config >> PERF_UPROBE_REF_CTR_OFFSET_SHIFT;
 		std::string name = (const char *)(uintptr_t)attr->config1;
 		uint64_t addr = attr->config2;
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+		if (name.starts_with("rocm__")) {
+			auto new_name = name.substr(6);
+			return bpftime_rocm_attach_create(-1, new_name.c_str(),
+							  is_ret_probe);
+		}
+#endif
 		SPDLOG_DEBUG(
 			"Creating kprobe func_name={} addr={} retprobe={} ref_ctr_off={} attr->config={:x}",
 			name, addr, is_ret_probe, ref_ctr_off, attr->config);
@@ -1356,8 +1478,20 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			return reserved_fd;
 		int fd = bpftime_add_software_perf_event_at(
 			reserved_fd, cpu, attr->sample_type, attr->config);
-		if (fd < 0)
+		if (fd < 0) {
 			orig_close_fn(reserved_fd);
+		} else {
+			const uint64_t rate = attr->freq ? attr->sample_freq :
+							   attr->sample_period;
+			(void)bpftime_configure_software_perf_event(
+				fd, rate, attr->freq != 0, pid,
+				attr->disabled == 0);
+			if (attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+			    attr->config == PERF_COUNT_SW_TASK_CLOCK) {
+				has_software_perf_clock_events_.store(
+					true, std::memory_order_release);
+			}
+		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {
@@ -1518,7 +1652,7 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0)
-			return res;
+			return bpftime_is_software_perf_event(fd) ? 0 : res;
 		SPDLOG_WARN(
 			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
 			res);
@@ -1561,66 +1695,24 @@ int syscall_context::handle_epoll_ctl(int epfd, int op, int fd,
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_epoll_ctl_fn(epfd, op, fd, evt);
 	try_startup();
-	bool is_ringbuf = bpftime_is_ringbuf_map(fd);
-	bool is_swpe = bpftime_is_software_perf_event(fd);
-	if (is_ringbuf || is_swpe) {
-		if (op == EPOLL_CTL_ADD) {
-			int err = is_ringbuf
-					 ? bpftime_add_ringbuf_fd_to_epoll(
-						 fd, epfd, evt->data)
-					 : bpftime_add_software_perf_event_fd_to_epoll(
-						 fd, epfd, evt->data);
-			if (err != 0)
+	if (op == EPOLL_CTL_ADD) {
+		if (bpftime_is_ringbuf_map(fd)) {
+			int err = bpftime_add_ringbuf_fd_to_epoll(fd, epfd,
+								  evt->data);
+			if (err == 0) {
 				return err;
-#if defined(__linux__)
-			if (is_ringbuf) {
-				// Register the ringbuf's kernel eventfd with
-				// the real kernel epfd so blocked consumers
-				// wake without a userspace polling loop. A
-				// failure only degrades latency (the legacy
-				// poll path still works); keep the userspace
-				// registration intact.
-				int eventfd =
-					bpftime_ringbuf_get_local_eventfd(fd);
-				if (eventfd >= 0 &&
-				    orig_epoll_ctl_fn(epfd, EPOLL_CTL_ADD,
-						      eventfd, evt) != 0) {
-					SPDLOG_DEBUG(
-						"kernel epoll add of ringbuf eventfd {} failed: {}",
-						eventfd, errno);
-				}
 			}
-#endif
-			return 0;
+		} else if (bpftime_is_software_perf_event(fd)) {
+			int err = bpftime_add_software_perf_event_fd_to_epoll(
+				fd, epfd, evt->data);
+			if (err == 0)
+				return err;
+
+		} else {
+			SPDLOG_DEBUG(
+				"Unsupported map fd for mocked epoll_ctl: {}, call the original one..",
+				fd);
 		}
-#if defined(__linux__)
-		if (op == EPOLL_CTL_MOD) {
-			if (is_ringbuf) {
-				int eventfd =
-					bpftime_ringbuf_get_local_eventfd(fd);
-				if (eventfd >= 0)
-					orig_epoll_ctl_fn(epfd, EPOLL_CTL_MOD,
-							  eventfd, evt);
-			}
-			return 0;
-		}
-		if (op == EPOLL_CTL_DEL) {
-			if (is_ringbuf) {
-				int eventfd =
-					bpftime_ringbuf_get_local_eventfd(fd);
-				if (eventfd >= 0)
-					orig_epoll_ctl_fn(epfd, EPOLL_CTL_DEL,
-							  eventfd, nullptr);
-			}
-			if (bpftime_is_epoll_handler(epfd))
-				bpftime_epoll_remove_origin(epfd, fd);
-			return 0;
-		}
-#endif
-	} else if (op == EPOLL_CTL_ADD) {
-		SPDLOG_WARN(
-			"Unsupported map fd for mocked epoll_ctl: {}, call the original one..",
-			fd);
 	}
 
 	return orig_epoll_ctl_fn(epfd, op, fd, evt);
@@ -1635,72 +1727,13 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 	try_startup();
 	if (bpftime_is_epoll_handler(epfd)) {
-#if defined(__linux__)
-		// Fast path: every userspace source on this epfd is a ringbuf
-		// with a real kernel eventfd registered on the kernel epfd, so
-		// the kernel performs the blocking. No 1ms polling loop, no
-		// sigprocmask: signals interrupt the syscall with native EINTR.
-		if (!bpftime_epoll_requires_userspace_polling(epfd)) {
-			using namespace std::chrono;
-			auto start = steady_clock::now();
-			for (;;) {
-				if (timeout == 0) {
-					// Non-blocking: consult the real kernel
-					// epfd first (it may hold ordinary fds
-					// registered alongside ringbufs), then
-					// userspace sources.
-					int kernel_result = orig_epoll_wait_fn(
-						epfd, evt, maxevents, 0);
-					if (kernel_result != 0)
-						return kernel_result;
-					return bpftime_epoll_poll_userspace(
-						epfd, evt, maxevents);
-				}
-				int ready = bpftime_epoll_poll_userspace(
-					epfd, evt, maxevents);
-				if (ready > 0)
-					return ready;
-				// Drain eventfds of empty ringbufs, re-checking
-				// SHM afterwards so a submit racing the drain
-				// cannot lose a wakeup.
-				if (bpftime_epoll_prepare_kernel_block(epfd))
-					continue;
-				int block_timeout = timeout;
-				if (timeout > 0) {
-					auto elapsed = duration_cast<
-						milliseconds>(
-						steady_clock::now() - start);
-					block_timeout =
-						timeout - (int)elapsed.count();
-					if (block_timeout <= 0)
-						return 0;
-				}
-				int kernel_result = orig_epoll_wait_fn(
-					epfd, evt, maxevents, block_timeout);
-				if (kernel_result <= 0)
-					return kernel_result;
-				int userspace = bpftime_epoll_poll_userspace(
-					epfd, evt, maxevents);
-				if (userspace > 0)
-					return userspace;
-				// The kernel event came from a non-mocked fd
-				// registered on the same kernel epfd, or a
-				// ringbuf record consumed concurrently. Drain
-				// and re-check once; if SHM has data, collect
-				// it, otherwise return the kernel events as-is
-				// (spurious readiness is legal for
-				// level-triggered epoll).
-				if (bpftime_epoll_prepare_kernel_block(epfd))
-					continue;
-				return kernel_result;
-			}
-		}
-#endif
-		// Legacy path: software perf event sources (no kernel backing
-		// fd) and non-Linux builds keep the userspace polling loop.
 		using namespace std::chrono;
 		auto start = steady_clock::now();
 		for (;;) {
+			if (has_software_perf_clock_events_.load(
+				    std::memory_order_acquire)) {
+				bpftime::get_software_perf_sampler().poll();
+			}
 			int kernel_result =
 				orig_epoll_wait_fn(epfd, evt, maxevents, 0);
 			if (kernel_result != 0)
@@ -1766,7 +1799,9 @@ FILE *syscall_context::handle_fopen(const char *pathname, const char *flags)
 	SPDLOG_DEBUG("Calling mocked fopen");
 	try_startup();
 	if (auto real_path =
-		    resolve_redirected_path(std::filesystem::path(pathname));
+		    resolve_redirected_path(
+		    std::filesystem::path(pathname),
+		    flags != nullptr && strpbrk(flags, "wa+") != nullptr);
 	    real_path) {
 		SPDLOG_DEBUG("Redirecting fopen {} -> {}", pathname,
 			     *real_path);

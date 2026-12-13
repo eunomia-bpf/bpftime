@@ -914,23 +914,26 @@ static void *lpm_test_command(void *arg)
 			       sizeof(uint32_t));
 			if (info->cmd == 0) {
 				uint32_t value = j;
-				if (info->map->map_update_elem(
-					    key_p, &value, 0, false) != 0) {
+				ret = info->map->map_update_elem(key_p, &value,
+								 0, false);
+				if (ret != 0 && ret != -EBUSY) {
 					info->ok = false;
 					break;
 				}
 			} else if (info->cmd == 1) {
 				errno = 0;
 				ret = info->map->map_delete_elem(key_p, false);
-				if (ret != 0 && errno != ENOENT) {
+				if (ret != 0 && ret != -EBUSY &&
+				    errno != ENOENT) {
 					info->ok = false;
 					break;
 				}
 			} else if (info->cmd == 2) {
-				errno = 0;
+				errno = EDEADLK;
 				const void *result = info->map->map_lookup_elem(
 					key_p, false);
-				if (result == nullptr && errno != ENOENT) {
+				if (result == nullptr && errno != ENOENT &&
+				    errno != EDEADLK) {
 					info->ok = false;
 					break;
 				}
@@ -957,7 +960,8 @@ static void setup_lpm_mt_test_info(struct lpm_mt_test_info *info,
 	inet_pton(AF_INET, "192.168.1.0", &info->key[3].data);
 }
 
-// Multi-threaded test exercising bpf_map_handler::map_lock (should_lock = true)
+// Multi-threaded test: concurrent update, delete and lock-free lookup through
+// bpf_map_handler
 TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 {
 	const char *SHARED_MEMORY_NAME = "LPMTrieMultiThreadTestShm";

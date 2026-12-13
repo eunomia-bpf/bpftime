@@ -67,5 +67,14 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
       compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_jit_buffer_test PRIVATE cxx_std_17)
     add_test(NAME bpftime_ubpf_jit_buffer COMMAND bpftime_ubpf_jit_buffer_test)
+
+    add_executable(bpftime_ubpf_local_calls_test
+      test/ubpf_local_calls.cpp
+      $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+    target_link_libraries(bpftime_ubpf_local_calls_test PRIVATE bpftime_vm)
+    target_include_directories(bpftime_ubpf_local_calls_test PRIVATE
+      compat/ubpf-vm)
+    target_compile_features(bpftime_ubpf_local_calls_test PRIVATE cxx_std_17)
+    add_test(NAME bpftime_ubpf_local_calls COMMAND bpftime_ubpf_local_calls_test)
   endif()
 endif()

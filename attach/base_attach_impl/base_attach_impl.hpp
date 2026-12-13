@@ -2,6 +2,7 @@
 #define _BPFTIME_BASE_ATTACH_IMPL_HPP
 
 #include "spdlog/spdlog.h"
+#include <atomic>
 #include <cstdint>
 #include <cerrno>
 #include <functional>
@@ -12,6 +13,15 @@ namespace bpftime
 {
 namespace attach
 {
+struct MapBasicInfo {
+	bool enabled;
+	int key_size;
+	int value_size;
+	int max_entries;
+	int map_type;
+	void *extra_buffer;
+	uint64_t max_thread_count;
+};
 using override_return_set_callback = std::function<void(uint64_t, uint64_t)>;
 
 // Used by filter to record the return value
@@ -27,11 +37,14 @@ inline thread_local unsigned current_thread_attach_callback_depth = 0;
 inline thread_local unsigned long long
 	current_thread_attach_event_generation = 0;
 inline thread_local bool current_thread_attach_callbacks_suppressed = false;
+inline std::atomic<bool> process_attach_callbacks_suppressed{ false };
 
 class attach_callback_scope {
     public:
 	attach_callback_scope()
-		: active(!current_thread_attach_callbacks_suppressed &&
+		: active(!process_attach_callbacks_suppressed.load(
+				 std::memory_order_acquire) &&
+			 !current_thread_attach_callbacks_suppressed &&
 			 current_thread_attach_callback_depth == 0)
 	{
 		if (active) {
@@ -83,6 +96,12 @@ class attach_callback_suppression_scope {
 	bool previous;
 };
 
+struct stack_walk_data {
+	static constexpr size_t max_frames = 127;
+	size_t count = 0;
+	uint64_t frames[max_frames] = {};
+};
+
 // A wrapper function for an entry function of an ebpf program
 using ebpf_run_callback = std::function<int(void *memory, size_t memory_size,
 					    uint64_t *return_value)>;
@@ -125,6 +144,12 @@ class base_attach_impl {
 		SPDLOG_WARN(
 			"Not implemented yet: call_attach_specific_function");
 		return nullptr;
+	}
+
+	virtual bool is_module_mapped(const char *module_name) const
+	{
+		(void)module_name;
+		return true;
 	}
 
 	virtual ~base_attach_impl(){};

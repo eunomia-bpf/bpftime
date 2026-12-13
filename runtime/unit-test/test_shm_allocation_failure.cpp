@@ -85,7 +85,10 @@ struct parent_shm_guard {
 
 	~parent_shm_guard()
 	{
-		cleanup();
+		if (initialized) {
+			cleanup();
+			bpftime_remove_global_shm();
+		}
 	}
 };
 
@@ -210,7 +213,9 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 			_exit(125);
 		}
 		close(output_pipe[1]);
-		if (setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
+		if (unsetenv("BPFTIME_LOG_OUTPUT") != 0 ||
+		    unsetenv("SPDLOG_LEVEL") != 0 ||
+		    setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
 			    0 ||
 		    setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) != 0 ||
@@ -278,7 +283,7 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 	return { status, std::move(output) };
 }
 
-helper_result run_agent_preload_without_shm()
+helper_result run_agent_without_shm(bool load_with_dlopen = false)
 {
 	const std::string shm_name = "bpftime-agent-missing-shm-test-" +
 				     std::to_string(getpid());
@@ -300,11 +305,15 @@ helper_result run_agent_preload_without_shm()
 		    setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
 			    0 ||
-		    setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1) != 0) {
+		    setenv("BPFTIME_TEST_AGENT_LIBRARY", BPFTIME_AGENT_LIBRARY,
+			   1) != 0 ||
+		    (load_with_dlopen ? unsetenv("LD_PRELOAD") :
+			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1)) != 0) {
 			_exit(126);
 		}
 		execl(BPFTIME_SHM_ALLOCATION_TEST_HELPER,
-		      BPFTIME_SHM_ALLOCATION_TEST_HELPER, "check-sigusr1",
+		      BPFTIME_SHM_ALLOCATION_TEST_HELPER,
+		      load_with_dlopen ? "agent-dlopen" : "check-sigusr1",
 		      nullptr);
 		_exit(127);
 	}
@@ -424,10 +433,46 @@ TEST_CASE("Syscall server preserves the console logger level name",
 	REQUIRE(result.output.empty());
 }
 
+TEST_CASE("Syscall server exits safely with debug file logging",
+	  "[allocation][syscall_server][logging][cleanup]")
+{
+	const std::string log_path = "/tmp/bpftime-syscall-exit-" +
+				     std::to_string(getpid()) + ".log";
+	unlink(log_path.c_str());
+	std::string shm_name;
+	auto result = run_allocation_helper("startup-ok", "4", "128",
+					    log_path.c_str(), "debug", false,
+					    &shm_name);
+	std::ifstream log(log_path);
+	std::string contents{ std::istreambuf_iterator<char>(log), {} };
+	unlink(log_path.c_str());
+	const bool shm_was_left =
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 0);
+	REQUIRE(result.output.empty());
+	REQUIRE(contents.find("[debug]") != std::string::npos);
+	REQUIRE(contents.find("bpftime-syscall-server started") !=
+		std::string::npos);
+	REQUIRE_FALSE(shm_was_left);
+}
+
 TEST_CASE("Agent preload keeps missing shared memory off host stdio",
 	  "[allocation][agent][logging]")
 {
-	auto result = run_agent_preload_without_shm();
+	auto result = run_agent_without_shm();
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 100);
+	REQUIRE(result.output.empty());
+}
+
+TEST_CASE("Agent resolves dependencies with dlopen without host side effects",
+	  "[agent][link][logging]")
+{
+	auto result = run_agent_without_shm(true);
+	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 100);
 	REQUIRE(result.output.empty());
@@ -479,6 +524,7 @@ TEST_CASE("Syscall server keeps shared memory while an agent pid is alive",
 		run_waiting_helper_with_live_pid(shm_name,
 						 live_pid_set::alive_agent);
 
+	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 	REQUIRE(result.output.empty());
@@ -497,6 +543,7 @@ TEST_CASE("Syscall server keeps shared memory while a peer server pid is alive",
 		run_waiting_helper_with_live_pid(shm_name,
 						 live_pid_set::syscall_server);
 
+	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 	REQUIRE(result.output.empty());
@@ -578,7 +625,7 @@ TEST_CASE("Agent preload never blocks on missing or locked shared memory",
 	  "[allocation][agent][shm]")
 {
 	const auto start = std::chrono::steady_clock::now();
-	const auto missing = run_agent_preload_without_shm();
+	const auto missing = run_agent_without_shm();
 	const auto missing_ms = std::chrono::duration_cast<
 		std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - start)
@@ -635,7 +682,7 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 	  "[allocation][agent][shm]")
 {
 	const std::string shm_name =
-		"bpftime-root-trailer-test-" + std::to_string(getpid());
+		"bpftime-find-no-lock-test-" + std::to_string(getpid());
 	env_var_guard name_guard("BPFTIME_GLOBAL_SHM_NAME");
 	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
 	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
@@ -649,6 +696,9 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 	const uint64_t expected_epoch =
 		bpftime::shm_holder.global_shared_memory.begin_new_session();
 	REQUIRE(expected_epoch > 0);
+	bpftime::runtime_config console_cfg{};
+	console_cfg.set_logger_output_path("console");
+	bpftime_set_runtime_config(std::move(console_cfg));
 
 	// Fork a child that permanently wedges Boost's non-robust
 	// segment_manager mutex via SIGKILL inside atomic_func().
@@ -679,10 +729,13 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 
 	// Both SHM_OPEN_ONLY and LD_PRELOAD agent attach must succeed without
 	// touching segment.find() / Boost's wedged segment_manager lock.
+	int stdio_pipe[2]{ -1, -1 };
+	REQUIRE(pipe(stdio_pipe) == 0);
 	pid_t client = fork();
 	REQUIRE(client >= 0);
 	if (client == 0) {
 		alarm(5);
+		close(stdio_pipe[0]);
 		bpftime::bpftime_shm attached(
 			shm_name.c_str(), bpftime::shm_open_type::SHM_OPEN_ONLY);
 		if (attached.get_manager() == nullptr ||
@@ -690,6 +743,10 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 		    !attached.add_pid_into_alive_agent_set(getpid()))
 			_exit(20);
 		attached.remove_pid_from_alive_agent_set(getpid());
+		if (dup2(stdio_pipe[1], STDOUT_FILENO) == -1 ||
+		    dup2(stdio_pipe[1], STDERR_FILENO) == -1)
+			_exit(21);
+		close(stdio_pipe[1]);
 		unsetenv("BPFTIME_LOG_OUTPUT");
 		unsetenv("SPDLOG_LEVEL");
 		setenv("HOME", "/proc/bpftime-unwritable-home", 1);
@@ -700,10 +757,22 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 		      nullptr);
 		_exit(127);
 	}
+	close(stdio_pipe[1]);
+	std::string client_stdio;
+	char sbuf[512];
+	for (;;) {
+		ssize_t n = read(stdio_pipe[0], sbuf, sizeof(sbuf));
+		if (n > 0)
+			client_stdio.append(sbuf, static_cast<size_t>(n));
+		else if (n == 0 || errno != EINTR)
+			break;
+	}
+	close(stdio_pipe[0]);
 	int client_status = 0;
 	REQUIRE(waitpid(client, &client_status, 0) == client);
 	REQUIRE(WIFEXITED(client_status));
 	REQUIRE(WEXITSTATUS(client_status) == 100);
+	REQUIRE(client_stdio.empty());
 
 	memory.cleanup();
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());

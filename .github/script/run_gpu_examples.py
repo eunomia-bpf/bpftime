@@ -23,6 +23,7 @@ EXAMPLES = [
     dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process"),
     dict(name="threadscheduling_dynamic_hook", path="threadscheduling_dynamic_hook", executable="./threadscheduling", victim="./vec_add 4 64", expected="mapping probe started", mode="dynamic-attach"),
     dict(name="cudagraph", path="cudagraph", executable="./cuda_probe", victim="./vec_add_graph", expected="calls:", mode="two-process"),
+    dict(name="cudagraph-streams", path="cudagraph", executable="./cuda_probe", victim="./vec_add_streams 4 50", expected="calls: 200", mode="two-process"),
     dict(name="threadhist-gpu-kernel-shared-map", path="threadhist-gpu-kernel-shared-map", executable="./threadhist", victim="./vec_add", expected="value(0)=", mode="two-process"),
     dict(name="directly_run_on_gpu", path="directly_run_on_gpu", executable="./directly_run", victim="", expected="GEMM C[0]=", mode="direct-run"),
     dict(name="kernelretsnoop", path="kernelretsnoop", executable="./kernelretsnoop", victim="./vec_add", expected="Thread (", mode="two-process"),

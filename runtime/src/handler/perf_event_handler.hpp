@@ -10,6 +10,7 @@
 #include <boost/interprocess/containers/list.hpp>
 #include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/containers/vector.hpp>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -68,6 +69,27 @@ at the head, if the remaining buffer space at the tail is not enough
 - Add data_head with the corresponding size. modular with buf_len
 */
 
+// Vector growth must use allocate_aligned, not allocator v2's unaligned
+// allocation_command. Retain the existing segment-manager offset pointer.
+template <class T>
+struct perf_page_allocator : boost::interprocess::allocator<
+	T, boost::interprocess::managed_shared_memory::segment_manager> {
+	using base = boost::interprocess::allocator<
+		T, boost::interprocess::managed_shared_memory::segment_manager>;
+	using base::base;
+	using version = boost::interprocess::version_type<perf_page_allocator, 1>;
+	template <class U> struct rebind { using other = perf_page_allocator<U>; };
+	typename base::pointer allocate(typename base::size_type count)
+	{
+		if (count > this->max_size())
+			throw boost::interprocess::bad_alloc();
+		return typename base::pointer(static_cast<T *>(
+			this->get_segment_manager()->allocate_aligned(
+				count * sizeof(T),
+				boost::interprocess::mapped_region::get_page_size())));
+	}
+};
+
 struct software_perf_event_buffer {
 	using segment_manager =
 		boost::interprocess::managed_shared_memory::segment_manager;
@@ -77,7 +99,11 @@ struct software_perf_event_buffer {
 	using bytes_vec =
 		boost::interprocess::vector<uint8_t, bytes_vec_allocator>;
 	int pagesize;
-	bytes_vec mmap_buffer;
+	using mapped_bytes_vec = boost::interprocess::vector<
+		uint8_t, perf_page_allocator<uint8_t>>;
+	static_assert(sizeof(mapped_bytes_vec) == sizeof(bytes_vec));
+	static_assert(alignof(mapped_bytes_vec) == alignof(bytes_vec));
+	mapped_bytes_vec mmap_buffer;
 	bytes_vec copy_buffer;
 
 	software_perf_event_buffer(int pagesize, segment_manager *manager);
@@ -125,6 +151,10 @@ struct software_perf_event_data {
 	int64_t config;
 	// Field `sample_type` of perf_event_attr
 	int32_t sample_type;
+	// Sampling configuration from perf_event_attr (period in ns or frequency in Hz)
+	uint64_t sample_period_or_freq = 0;
+	bool is_freq = false;
+	int target_pid = -1;
 	int pagesize;
 	uint64_t event_generation;
 	uint64_t producer_buffer_generation = 1;
@@ -191,18 +221,21 @@ struct bpf_perf_event_handler {
 	// It's an integer, since we can have custom perf event types
 	int type;
 	mutable bool enabled = false;
+	bool is_enabled() const noexcept
+	{
+		return std::atomic_ref<bool>(enabled).load(
+			std::memory_order_acquire);
+	}
 	int enable() const
 	{
-		enabled = true;
-		// TODO: implement enable logic.
-		// If This is a server, should inject the agent into the target
-		// process.
-
+		std::atomic_ref<bool>(enabled).store(true,
+						     std::memory_order_release);
 		return 0;
 	}
 	int disable() const
 	{
-		enabled = false;
+		std::atomic_ref<bool>(enabled).store(false,
+						     std::memory_order_release);
 		return 0;
 	}
 

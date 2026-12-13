@@ -154,10 +154,12 @@ frida_internal_attach_entry::frida_internal_attach_entry(
 		ensure_listener(basic_attach_type);
 	} else if (basic_attach_type == ATTACH_UPROBE_OVERRIDE) {
 		gum_interceptor_begin_transaction(interceptor);
+		GumReplaceOptions options = {};
+		options.replacement_data = this;
 		if (int err = gum_interceptor_replace(
 			    interceptor, function,
 			    (void *)__bpftime_frida_attach_manager__override_handler,
-			    this, nullptr);
+			    nullptr, &options);
 		    err < 0) {
 			auto message = build_frida_attach_failure_message(
 				"gum_interceptor_replace", function,
@@ -177,7 +179,7 @@ frida_internal_attach_entry::frida_internal_attach_entry(
 				user_ret_ctx = ctx;
 			});
 	}
-	this->interceptor = gum_object_ref(interceptor);
+	this->interceptor = (GumInterceptor *)g_object_ref(interceptor);
 }
 
 frida_internal_attach_entry::~frida_internal_attach_entry()
@@ -193,7 +195,7 @@ frida_internal_attach_entry::~frida_internal_attach_entry()
 		gum_interceptor_revert(interceptor, function);
 		SPDLOG_DEBUG("Reverted function replace");
 	}
-	gum_object_unref(interceptor);
+	g_object_unref(interceptor);
 	SPDLOG_DEBUG("Destructor of frida_internal_attach_entry exiting..");
 }
 
@@ -201,17 +203,6 @@ bool frida_internal_attach_entry::has_override() const
 {
 	for (auto v : user_attaches) {
 		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
-			return true;
-		}
-	}
-	return false;
-}
-
-bool frida_internal_attach_entry::has_uprobe_or_uretprobe() const
-{
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE ||
-		    v->get_type() == ATTACH_URETPROBE) {
 			return true;
 		}
 	}
@@ -273,19 +264,22 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	bpftime::pt_regs regs;
 
 	ctx = gum_interceptor_get_current_invocation();
-	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
-	auto hook_entry = (frida_internal_attach_entry *)
-		gum_invocation_context_get_replacement_data(ctx);
-	hook_entry->is_overrided = false;
-	curr_thread_override_return_callback =
-		hook_entry->override_return_callback;
-
 	auto arg0 = gum_invocation_context_get_nth_argument(ctx, 0);
 	auto arg1 = gum_invocation_context_get_nth_argument(ctx, 1);
 	auto arg2 = gum_invocation_context_get_nth_argument(ctx, 2);
 	auto arg3 = gum_invocation_context_get_nth_argument(ctx, 3);
 	auto arg4 = gum_invocation_context_get_nth_argument(ctx, 4);
 	ufunc_func func = (ufunc_func)ctx->function;
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return func((void *)arg0, (void *)arg1, (void *)arg2,
+			    (void *)arg3, (void *)arg4);
+
+	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+	auto hook_entry = (frida_internal_attach_entry *)
+		gum_invocation_context_get_replacement_data(ctx);
+	hook_entry->is_overrided = false;
+	curr_thread_override_return_callback =
+		hook_entry->override_return_callback;
 
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
@@ -303,10 +297,16 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 			return (void *)value;
 		}
 	} catch (const std::exception &e) {
-		SPDLOG_ERROR("frida override callback threw: {}", e.what());
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR("frida override callback threw: {}",
+				     e.what());
 		current_thread_gum_cpu_context.reset();
 	} catch (...) {
-		SPDLOG_ERROR("frida override callback threw an unknown exception");
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR(
+				"frida override callback threw an unknown exception");
 		current_thread_gum_cpu_context.reset();
 	}
 	return func((void *)arg0, (void *)arg1, (void *)arg2, (void *)arg3,
@@ -316,6 +316,8 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 				     gpointer user_data)
 {
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return;
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uprobe at uprobe_listener_on_enter");
 	bpftime::pt_regs regs;
@@ -328,9 +330,15 @@ static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 		current_thread_gum_cpu_context = ctx->cpu_context;
 		hook_entry->iterate_uprobe_callbacks(regs);
 	} catch (const std::exception &e) {
-		SPDLOG_ERROR("frida uprobe callback threw: {}", e.what());
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR("frida uprobe callback threw: {}",
+				     e.what());
 	} catch (...) {
-		SPDLOG_ERROR("frida uprobe callback threw an unknown exception");
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR(
+				"frida uprobe callback threw an unknown exception");
 	}
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
@@ -339,6 +347,8 @@ static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 static void uprobe_listener_on_leave(GumInvocationContext *ctx,
 				     gpointer user_data)
 {
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return;
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uretprobe at uprobe_listener_on_leave");
 	bpftime::pt_regs regs;
@@ -346,8 +356,14 @@ static void uprobe_listener_on_leave(GumInvocationContext *ctx,
 	try {
 		hook_entry->iterate_uretprobe_callbacks(regs);
 	} catch (const std::exception &e) {
-		SPDLOG_ERROR("frida uretprobe callback threw: {}", e.what());
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR("frida uretprobe callback threw: {}",
+				     e.what());
 	} catch (...) {
-		SPDLOG_ERROR("frida uretprobe callback threw an unknown exception");
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR(
+				"frida uretprobe callback threw an unknown exception");
 	}
 }

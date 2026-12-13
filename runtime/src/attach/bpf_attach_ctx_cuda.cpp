@@ -13,7 +13,8 @@
 #include "cuda.h"
 
 extern "C" {
-extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, ...);
+extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size,
+				     uint64_t p1, uint64_t p2, uint64_t p3);
 }
 
 #define CUDART_SAFE_CALL(x, error)                                             \
@@ -140,7 +141,7 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 					auto ptr =
 					bpftime_map_lookup_elem_with_origin(
 						map_fd, req.key, false);
-					resp.value = nullptr;
+					resp.value = 0;
 					if (ptr) {
 						const auto host_ptr =
 							reinterpret_cast<
@@ -162,7 +163,7 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 
 						if (is_device_ptr) {
 							// GPU maps can return a CUDA device pointer directly.
-							resp.value = const_cast<void *>(ptr);
+							resp.value = host_ptr;
 						} else {
 							const auto comm_host_base =
 								reinterpret_cast<
@@ -178,11 +179,10 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 									intptr_t>(
 									comm_host_base);
 							resp.value =
-								reinterpret_cast<void *>(
-									static_cast<uintptr_t>(
-										static_cast<intptr_t>(
-											comm_device_base) +
-										offset));
+								static_cast<uintptr_t>(
+									static_cast<intptr_t>(
+										comm_device_base) +
+									offset);
 						}
 					}
 					SPDLOG_DEBUG(
@@ -321,54 +321,6 @@ void bpf_attach_ctx::stop_cuda_watcher_thread()
 			}
 		}
 	}
-}
-std::vector<attach::MapBasicInfo>
-bpf_attach_ctx::create_map_basic_info(int filled_size)
-{
-	std::vector<attach::MapBasicInfo> local_basic_info(filled_size);
-	for (auto &entry : local_basic_info) {
-		entry.enabled = false;
-		entry.key_size = 0;
-		entry.value_size = 0;
-		entry.max_entries = 0;
-		entry.map_type = 0;
-		entry.extra_buffer = nullptr;
-		entry.max_thread_count = 0;
-	}
-	const auto &handler_manager =
-		*shm_holder.global_shared_memory.get_manager();
-	for (size_t i = 0; i < handler_manager.size(); i++) {
-		const auto &current_handler = handler_manager.get_handler(i);
-		if (std::holds_alternative<bpf_map_handler>(current_handler)) {
-			auto &local = local_basic_info[i];
-			const auto &map =
-				std::get<bpf_map_handler>(current_handler);
-			auto gpu_buffer = map.get_gpu_map_extra_buffer();
-			SPDLOG_INFO(
-				"Copying map fd {} to device, key size={}, value size={}, max ent={}, map_type = {}, gpu_buffer = {:x}",
-				i, map.get_key_size(), map.get_value_size(),
-				map.get_max_entries(), (int)map.type,
-				(uintptr_t)gpu_buffer);
-
-			if (i >= local_basic_info.size()) {
-				SPDLOG_ERROR(
-					"Too large map fd: {}, max to be {}", i,
-					local_basic_info.size());
-				return {};
-			}
-
-			local.enabled = true;
-			local.key_size = map.get_key_size();
-			local.value_size = map.get_value_size();
-			local.max_entries = map.get_max_entries();
-			local.map_type = (int)map.type;
-			local.extra_buffer = gpu_buffer;
-			local.max_thread_count =
-				map.get_gpu_map_max_thread_count();
-		}
-	}
-
-	return local_basic_info;
 }
 
 namespace cuda

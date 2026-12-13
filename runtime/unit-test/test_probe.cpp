@@ -4,7 +4,9 @@
 #include <malloc.h>
 #endif
 #include "bpftime_helper_group.hpp"
+#include "bpftime_config.hpp"
 #include "base_attach_impl.hpp"
+#include "bpftime_config.hpp"
 #include <algorithm>
 #include "catch2/catch_test_macros.hpp"
 #include "spdlog/spdlog.h"
@@ -266,6 +268,8 @@ TEST_CASE("Test default SIGSEGV handler is preserved")
 extern "C" uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t,
 	uint64_t, uint64_t);
 extern "C" long bpftime_get_current_task_tpbase_offset() noexcept;
+extern "C" uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t,
+	uint64_t, uint64_t);
 extern "C" uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t);
 
 TEST_CASE("Task and seq_write helpers are registered")
@@ -308,6 +312,7 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		const size_t offset = expected - sizeof(void *);
 		const std::string text = std::to_string(offset);
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
+		bpftime::reload_agent_bootstrap_config_from_env();
 		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
 		if (task == nullptr || malloc_usable_size(task) < expected ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
@@ -316,9 +321,9 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		memcpy(&observed, task + offset, sizeof(observed));
 		if (observed != __builtin_thread_pointer())
 			_exit(2);
-		// Check late fields before the thread-pointer slot without reading
-		// beyond the allocation, including with the old 4 KiB buffer.
-		if (!std::all_of(task, task + offset, [](uint8_t b) { return b == 0; }))
+		// Check a late byte before the thread-pointer slot, beyond the old
+		// 4 KiB buffer, while earlier identity fields carry live values.
+		if (task[offset - 1] != 0)
 			_exit(3);
 		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
 			_exit(4);
@@ -380,6 +385,72 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
+TEST_CASE("Task identity fields match the cached helper across threads and fork", "[task-identity]")
+{
+	struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
+	if (!btf || libbpf_get_error(btf))
+		SKIP("Host BTF is required for task field offsets");
+	long offsets[2] = { -1, -1 };
+	const char *names[] = { "pid", "tgid" };
+	for (uint32_t id = 1; id < btf__type_cnt(btf); ++id) {
+		const auto *type = btf__type_by_id(btf, id);
+		if (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
+		    strcmp(btf__name_by_offset(btf, type->name_off),
+			   "task_struct"))
+			continue;
+		const auto *members =
+			reinterpret_cast<const btf_member *>(type + 1);
+		for (uint32_t i = 0; i < BTF_INFO_VLEN(type->info); ++i)
+			for (int n = 0; n < 2; ++n)
+				if (!strcmp(btf__name_by_offset(
+						    btf, members[i].name_off),
+					    names[n]) &&
+				    btf__resolve_size(btf, members[i].type) ==
+					    4)
+					offsets[n] = members[i].offset / 8;
+		if (offsets[0] >= 0 && offsets[1] >= 0)
+			break;
+	}
+	btf__free(btf);
+	REQUIRE(offsets[0] >= 0);
+	REQUIRE(offsets[1] >= 0);
+	auto identity = [] {
+		return bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	};
+	auto from_task = [&] {
+		auto *task = reinterpret_cast<const uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		uint32_t tid = 0, tgid = 0;
+		if (task) {
+			memcpy(&tid, task + offsets[0], sizeof(tid));
+			memcpy(&tgid, task + offsets[1], sizeof(tgid));
+		}
+		return (uint64_t(tgid) << 32) | tid;
+	};
+	const uint64_t parent = identity();
+	REQUIRE(from_task() == parent);
+	uint64_t worker_task = 0, worker_identity = 0;
+	std::thread worker([&] {
+		worker_task = from_task();
+		worker_identity = identity();
+	});
+	worker.join();
+	REQUIRE(worker_task == worker_identity);
+	REQUIRE(uint32_t(worker_task) != uint32_t(parent));
+	REQUIRE((worker_task >> 32) == (parent >> 32));
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (!child)
+		_exit(from_task() == identity() &&
+				      (from_task() >> 32) != (parent >> 32) ?
+			      0 :
+			      1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
 #if defined(__linux__) && defined(ENABLE_PROBE_READ_CHECK)
 namespace
 {
@@ -389,6 +460,73 @@ static void fill_rolling_pattern(uint8_t *p, size_t n)
 		p[i] = static_cast<uint8_t>(i * 31 + 7);
 }
 } // namespace
+
+TEST_CASE("Probe window adapts descending reads within page bounds")
+{
+	struct restore_config {
+		uint32_t saved = std::atomic_ref(bpftime::probe_read_window_config_snapshot).load();
+		~restore_config() { std::atomic_ref(bpftime::probe_read_window_config_snapshot).store(saved); }
+	} restore;
+	bpftime::runtime_config cfg;
+	bpftime::bpftime_set_probe_read_window_config(cfg);
+	alignas(4096) uint64_t page[512] = {};
+	auto read = [&](int slot) {
+		uint64_t dst = 0;
+		errno = EDOM;
+		REQUIRE(bpftime_probe_read((uint64_t)&dst, 8, (uint64_t)(page + slot), 0, 0) == 0);
+		REQUIRE(errno == EDOM);
+		return dst;
+	};
+	{
+		bpftime::attach::attach_callback_scope scope;
+		REQUIRE(read(255) == 0); // CFA - 8
+		page[254] = page[253] = page[256] = 1;
+		for (int slot : { 256, 254, 253 }) REQUIRE(read(slot) == 0);
+		REQUIRE(read(231) == 0); // descending miss shifts lookbehind to 448 B
+		page[207] = 2;
+		REQUIRE(read(207) == 0);
+		uint64_t large[128];
+		REQUIRE(bpftime_probe_read((uint64_t)large, sizeof(large), (uint64_t)(page + 300), 0, 0) == 0);
+		REQUIRE(read(270) == 0); // direction survives an exact large read
+		page[246] = 5;
+		REQUIRE(read(246) == 0);
+	}
+	{
+		bpftime::attach::attach_callback_scope scope;
+		REQUIRE(read(207) == 2); // next event fetches fresh bytes
+		cfg.probe_read_window_bytes = 0;
+		bpftime::bpftime_set_probe_read_window_config(cfg);
+		page[207] = 3;
+		REQUIRE(read(207) == 3); // disabling also bypasses a populated cache
+	}
+	cfg.probe_read_window_bytes = 512;
+	cfg.probe_read_lookbehind_bytes = 0;
+	bpftime::bpftime_set_probe_read_window_config(cfg);
+	{
+		bpftime::attach::attach_callback_scope scope;
+		REQUIRE(read(255) == 0);
+		page[254] = 4;
+		REQUIRE(read(254) == 4); // zero lookbehind remains forward
+	}
+	const size_t page_size = sysconf(_SC_PAGESIZE);
+	auto *pages = static_cast<uint64_t *>(mmap(nullptr, 3 * page_size, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	REQUIRE(pages != MAP_FAILED);
+	REQUIRE(mprotect(pages + page_size / 8, page_size, PROT_READ | PROT_WRITE) == 0);
+	bpftime::bpftime_set_probe_read_window_config(bpftime::runtime_config{});
+	{
+		bpftime::attach::attach_callback_scope scope;
+		uint64_t dst[2];
+		for (size_t slot : { page_size / 8, 2 * page_size / 8 - 1 }) {
+			errno = EDOM;
+			REQUIRE(bpftime_probe_read((uint64_t)dst, 8, (uint64_t)(pages + slot), 0, 0) == 0);
+			REQUIRE(errno == EDOM);
+		}
+		REQUIRE(bpftime_probe_read((uint64_t)dst, 16, (uint64_t)(pages + 2 * page_size / 8 - 1), 0, 0) == -EFAULT);
+		REQUIRE(errno == EDOM);
+	}
+	REQUIRE(munmap(pages, 3 * page_size) == 0);
+}
 
 TEST_CASE("Test probe read-ahead serves overlapping reads in one event")
 {
@@ -429,7 +567,7 @@ TEST_CASE("Test probe read-ahead serves overlapping reads in one event")
 
 TEST_CASE("Test probe read-ahead keeps one coherent view per event")
 {
-	uint64_t src[4] = { 1, 2, 3, 4 };
+	alignas(32) uint64_t src[4] = { 1, 2, 3, 4 };
 	uint64_t dst[4] = {};
 	{
 		bpftime::attach::attach_callback_scope scope;
@@ -454,7 +592,7 @@ TEST_CASE("Test probe read-ahead keeps one coherent view per event")
 
 TEST_CASE("Test probe read-ahead is fresh across separate events")
 {
-	uint64_t src[4] = { 1, 2, 3, 4 };
+	alignas(32) uint64_t src[4] = { 1, 2, 3, 4 };
 	uint64_t dst[4] = {};
 	// First event populates the window for this address.
 	{
@@ -553,9 +691,9 @@ TEST_CASE("Test probe write invalidates the read-ahead window")
 
 TEST_CASE("Test probe read-ahead falls back for reads larger than the window")
 {
-	// 256 bytes exceeds the 128-byte window, so the exact path is used and the
+	// 8192 bytes exceeds the 512-byte cap, so the exact path is used and the
 	// result must match the source regardless of window state.
-	constexpr size_t n = 256;
+	constexpr size_t n = 8192;
 	auto *src = new uint8_t[n];
 	auto *dst = new uint8_t[n]();
 	fill_rolling_pattern(src, n);
@@ -583,7 +721,7 @@ TEST_CASE("Test probe read-ahead keeps event coherence for direct stores")
 	// A store that bypasses bpf_probe_write_user (e.g. a direct memory write)
 	// is not observable until the next event: within an event the helper
 	// presents one coherent snapshot.
-	uint64_t src[2] = { 5, 6 };
+	alignas(16) uint64_t src[2] = { 5, 6 };
 	uint64_t dst[2] = {};
 	{
 		bpftime::attach::attach_callback_scope scope;
@@ -655,10 +793,11 @@ TEST_CASE("Test probe read-ahead pins the in-event destination trust contract")
 	// memcpy. The destination is the BPF program's own trusted buffer; an
 	// intentionally invalid in-event destination is a contract violation that
 	// raises SIGSEGV in the child, pinned here via fork so the test host lives.
-	uint64_t src[2] = { 1, 2 };
+	alignas(16) uint64_t src[2] = { 1, 2 };
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
+		signal(SIGSEGV, SIG_DFL);
 		bpftime::attach::attach_callback_scope scope;
 		if (!scope.entered())
 			_exit(20);

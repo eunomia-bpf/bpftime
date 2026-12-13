@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "syscall_context.hpp"
+#include "perf_event_sampler.hpp"
 #include "syscall_server_utils.hpp"
 #include "syscall_server_internal_dispatch.hpp"
 #if defined(__x86_64__)
@@ -33,6 +34,11 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <utility>
+
+bpftime::bpf_attach_ctx &get_global_attach_ctx()
+{
+	return bpftime::get_software_perf_sampler().attach_ctx();
+}
 
 // 0 = uninitialized, 1 = in progress, 2 = done, 3 = disabled
 static int ctx_initialized = 0;
@@ -219,6 +225,19 @@ static bool initialize_ctx() noexcept
 		tls_initializing = 1;
 		try {
 			new (&context.ctx) syscall_context;
+			// Register after the logger is constructed, so interposed
+			// libc calls bypass both logging and the context before its
+			// dependencies are destroyed. In particular, the late SHM
+			// destructor calls munmap after spdlog's registry is gone.
+			if (std::atexit([]() {
+				    __atomic_store_n(&ctx_initialized, 3,
+						     __ATOMIC_RELEASE);
+			    }) != 0) {
+				tls_initializing = 0;
+				__atomic_store_n(&ctx_initialized, 3,
+						 __ATOMIC_RELEASE);
+				return false;
+			}
 		} catch (...) {
 			tls_initializing = 0;
 			__atomic_store_n(&ctx_initialized, 3, __ATOMIC_RELEASE);
@@ -472,7 +491,9 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		const auto *file = reinterpret_cast<const char *>(arg2);
 		if (file != nullptr) {
 			if (auto real_path = bpftime::resolve_redirected_path(
-				    std::filesystem::path(file));
+				    std::filesystem::path(file),
+				    sysno == __NR_openat &&
+				    (arg3 & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
 			    real_path) {
 				return fallback_syscall(sysno, AT_FDCWD,
 							(long)real_path->c_str(),
@@ -498,6 +519,14 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 				return context->handle_sysbpf(cmd, attr, size);
 			},
 			call_original);
+	} else if (sysno == __NR_prlimit64) {
+		return context->handle_prlimit64((pid_t)arg1, (unsigned int)arg2,
+					       (const void *)arg3, (void *)arg4);
+#ifdef __NR_setrlimit
+	} else if (sysno == __NR_setrlimit) {
+		return context->handle_prlimit64(0, (unsigned int)arg1,
+					       (const void *)arg2, nullptr);
+#endif
 	} else if (sysno == __NR_perf_event_open) {
 		safe_spdlog_debug("SYS_PERF_EVENT_OPEN {} {} {} {} {} {}", arg1,
 				  arg2, arg3, arg4, arg5, arg6);

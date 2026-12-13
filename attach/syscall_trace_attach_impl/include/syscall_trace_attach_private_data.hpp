@@ -10,6 +10,8 @@ enum class syscall_kprobe_abi : uint8_t {
 	syscall_wrapper,
 	do_mmap,
 	do_munmap,
+	sys_connect,
+	sys_accept4,
 };
 
 enum class syscall_trace_event : uint8_t {

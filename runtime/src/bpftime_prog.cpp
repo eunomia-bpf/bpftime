@@ -53,9 +53,6 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 }
 #endif
 
-#include <atomic>
-#include <chrono>
-#include <functional>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <cstdio>
@@ -88,85 +85,6 @@ bpftime_ubpf_shm_bounds_check(void *context, uint64_t addr, uint64_t size)
 	return shm_holder.global_shared_memory.is_within_shm_segment(
 		addr, size);
 }
-class bpf_cpu_execution_guard {
-    public:
-	bpf_cpu_execution_guard()
-	{
-		if (bpftime_get_current_bpf_cpu() >= 0)
-			return;
-		// Map-free programs may use only process-local runtime config.
-		if (!shm_holder.global_shared_memory.get_manager())
-			return;
-		cpu = bpftime_get_native_cpu();
-		if (cpu < 0) {
-			warn_throttled([] { SPDLOG_WARN("sched_getcpu failed; BPF execution skipped"); });
-			return;
-		}
-		if (cpu >= BPFTIME_MAX_CPU_COUNT) {
-			// `cpu` is a member, so it cannot be captured by a lambda;
-			// copy it into a local first.
-			const int cpu_for_log = cpu;
-			warn_throttled([cpu_for_log] {
-				SPDLOG_WARN(
-					"logical cpu {} exceeds BPFTIME_MAX_CPU_COUNT={}; BPF execution skipped",
-					cpu_for_log, BPFTIME_MAX_CPU_COUNT);
-			});
-			return;
-		}
-		if (!shm_holder.global_shared_memory.acquire_bpf_cpu(cpu)) {
-			const int cpu_for_log = cpu;
-			warn_throttled([cpu_for_log] {
-				SPDLOG_WARN(
-					"per-CPU lock for cpu {} unavailable; BPF execution skipped",
-					cpu_for_log);
-			});
-			return;
-		}
-		bpftime_set_current_bpf_cpu(cpu);
-		owns_lock = true;
-	}
-
-	~bpf_cpu_execution_guard() { release(); }
-
-	bool entered() const
-	{
-		return owns_lock || bpftime_get_current_bpf_cpu() >= 0 ||
-		       !shm_holder.global_shared_memory.get_manager();
-	}
-
-	void release()
-	{
-		if (!owns_lock)
-			return;
-		bpftime_set_current_bpf_cpu(-1);
-		shm_holder.global_shared_memory.unlock_bpf_cpu(cpu);
-		owns_lock = false;
-	}
-
-    private:
-	// Rate-limit degradation warnings: a hot BPF path must not spam the log on
-	// every event when the environment is outside the supported CPU range.
-	// Shared 5s rate limiter; the emit callable runs SPDLOG_WARN only when admitted.
-	template <class F> static void warn_throttled(F &&emit)
-	{
-		static std::atomic<std::int64_t> last_log_ns{0};
-		constexpr std::int64_t MIN_INTERVAL_NS = 5'000'000'000LL;
-		std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-				   std::chrono::steady_clock::now().time_since_epoch())
-				   .count();
-		std::int64_t prev = last_log_ns.load(std::memory_order_relaxed);
-		if (now - prev < MIN_INTERVAL_NS)
-			return;
-		if (!last_log_ns.compare_exchange_strong(prev, now,
-							      std::memory_order_relaxed))
-			return;
-		emit();
-	}
-
-	int cpu = -1;
-	bool owns_lock = false;
-};
-
 } // namespace
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -267,39 +185,10 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 
 bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name, runtime_config config)
-	: name(name)
+	: bpftime_prog(insn, insn_cnt,
+		       (bpftime::bpftime_set_runtime_config(std::move(config)),
+			name))
 {
-	// BPFtime_prog relies on the global shared memory being properly
-	// initialized to function.
-	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
-	insns.assign(insn, insn + insn_cnt);
-	bpftime::bpftime_set_runtime_config(std::move(config));
-	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
-	std::string vm_name_str = (std::string)vm_name;
-
-	if (vm_name_str == "llvm") {
-		SPDLOG_DEBUG("Creating vm with name {}", vm_name_str);
-	} else if (vm_name_str == "ubpf") {
-		SPDLOG_DEBUG("Creating vm with name {}", vm_name_str);
-	} else {
-		SPDLOG_DEBUG("Trying enabling non-builtin vm {}", vm_name_str);
-	}
-
-	vm = ebpf_create(vm_name);
-	// uBPF runs with runtime bounds checking enabled; whitelist the SHM
-	// segment that backs BPF maps. No-op (-1) on backends without the hook.
-	ebpf_register_data_bounds_check(vm,
-				       bpftime_ubpf_shm_bounds_check, nullptr);
-	// Disable bounds check because we have no implementation yet
-	// ebpf_toggle_bounds_check(vm, false);
-	if (!is_cuda()) {
-		ebpf_set_lddw_helpers(vm, map_ptr_by_fd, nullptr, map_val,
-				      nullptr, nullptr);
-	} else {
-		SPDLOG_INFO("Do not set lddw helpers due to cuda program");
-		ebpf_set_lddw_helpers(vm, map_ptr_by_fd, nullptr, map_val,
-				      nullptr, nullptr);
-	}
 }
 
 bpftime_prog::~bpftime_prog()
@@ -332,14 +221,11 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// (call) are handled by the VM itself and are not audited here,
 	// mirroring prepare_for_signal_execution().
 	//
-	// CUDA programs (cuda__*) are exempt: their helpers (e.g. 503 =
-	// bpf_get_block_idx) are resolved on the device side. They are never
-	// registered into this host VM; ptxpass generates device PTX from an
-	// isolated VM with its own helper table, and the runtime trampoline
-	// provides the actual implementations (e.g. _bpf_helper_ext_0503).
-	// This VM is only used here to produce that device code, so the
-	// host-side audit does not apply.
-	if (!is_cuda()) {
+	// CUDA and ROCm helpers are resolved by their device compilers, not
+	// registered into this host VM. The CUDA trampoline and ROCm helper
+	// bitcode provide their implementations; each backend validates its
+	// supported helpers, so the host-side audit does not apply.
+	if (!is_cuda() && !is_rocm()) {
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -360,9 +246,9 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 			}
 		}
 	}
-	// CUDA programs never reach the jitted fn (execute throws, signal exec
+	// GPU programs never reach the jitted fn (execute throws, signal exec
 	// returns ENOTSUP); keep the pre-cleanup guard to avoid compiling them.
-	if (jit && !is_cuda()) {
+	if (jit && !is_cuda() && !is_rocm()) {
 #if defined(__x86_64__)
 		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
 		// handles r0 atomics correctly, so do not change its path.
@@ -436,16 +322,24 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			current_thread_exec_ctx = saved_ctx;
 		}
 	} exec_ctx_guard(memory, memory_size);
-	if (is_cuda()) {
-		throw std::runtime_error("Unable to execute CUDA program");
+	if (is_cuda() || is_rocm()) {
+		throw std::runtime_error("Unable to execute CUDA/ROCm program");
 	}
 	uint64_t val = 0;
 	int res = 0;
 	shm_write_window_guard shm_window;
-	bpf_cpu_execution_guard cpu_guard;
-	if (!cpu_guard.entered()) {
-		return -EAGAIN;
-	}
+	struct bpf_cpu_pin_guard {
+		bool outermost;
+		bpf_cpu_pin_guard() noexcept
+			: outermost(bpftime_enter_bpf_exec())
+		{
+		}
+		~bpf_cpu_pin_guard() noexcept
+		{
+			if (outermost)
+				bpftime_leave_bpf_exec();
+		}
+	} cpu_pin;
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,
@@ -463,7 +357,6 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	}
 	*return_val = current_thread_tail_call_ret.value_or(val);
 	current_thread_tail_call_ret.reset();
-	cpu_guard.release();
 	return res;
 }
 
@@ -491,7 +384,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	// The MPK access transition has not been audited for signal callbacks.
 	return -ENOTSUP;
 #endif
-	if (is_cuda() || loaded_from_aot)
+	if (is_cuda() || is_rocm() || loaded_from_aot)
 		return -ENOTSUP;
 	const char *backend = ebpf_get_vm_name(vm);
 	if (strcmp(backend, "llvm") != 0 && strcmp(backend, "ubpf") != 0)

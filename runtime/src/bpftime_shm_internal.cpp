@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime_shm.hpp"
+#include "base_attach_impl.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/memfd_handler.hpp"
 #include <ebpf-vm.h>
@@ -46,10 +47,13 @@ void stop_cuda_watcher_before_shm_unmap();
 #include <sys/mman.h>
 
 static bool global_shm_initialized = false;
+static std::optional<bpftime::runtime_config> uninitialized_shm_config;
 
 extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 {
 	using namespace bpftime;
+	reload_agent_bootstrap_config_from_env();
+	uninitialized_shm_config.reset();
 	// Use placement new, which will not allocate memory, but just
 	// call the constructor
 	new (&shm_holder.global_shared_memory) bpftime_shm(type);
@@ -113,7 +117,9 @@ extern "C" void bpftime_remove_global_shm()
 	}
 }
 
-static __attribute__((destructor(65535))) void __destruct_shm()
+// Run after default-priority C++ destructors and their atexit callbacks, which
+// still need the mapping to remove live syscall-server and agent records.
+static __attribute__((destructor(101))) void __destruct_shm()
 {
 	// If the global shm was never successfully initialized (e.g. a process
 	// that links the runtime but never created/opened shm, or whose
@@ -127,11 +133,16 @@ static __attribute__((destructor(65535))) void __destruct_shm()
 	// by an agent instance
 	if (bpftime::shm_holder.global_shared_memory.get_open_type() ==
 	    bpftime::shm_open_type::SHM_OPEN_ONLY) {
+		const int saved_errno = errno;
+		bpftime::attach::process_attach_callbacks_suppressed.store(
+			true, std::memory_order_seq_cst);
 		// Try our best to remove the current pid from alive agent's set
 		int self_pid = getpid();
 		// It doesn't matter if the current pid is not in the set
 		bpftime::shm_holder.global_shared_memory
 			.remove_pid_from_alive_agent_set(self_pid);
+		errno = saved_errno;
+		return;
 	}
 
 	bpftime_destroy_global_shm();
@@ -144,7 +155,7 @@ bpftime_shm_holder shm_holder;
 
 shm_write_window_guard::shm_write_window_guard()
 	: saved_rights(bpftime_protect_open_write_window()) {}
-shm_write_window_guard::shm_write_window_guard(bpftime_shm &shm) {
+shm_write_window_guard::shm_write_window_guard(const bpftime_shm &shm) {
 #if BPFTIME_ENABLE_MPK
 	saved_rights = shm.open_mpk_write_window();
 	instance = &shm;
@@ -299,10 +310,32 @@ int bpftime_shm::bpf_map_get_next_key(int fd, const void *key, void *next_key,
 		       -1;
 }
 
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
+				 bool retprobe)
+{
+	int new_fd = fd.has_value() ? *fd : open_fake_fd();
+	SPDLOG_INFO(
+		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
+		new_fd, func_name, retprobe);
+
+	std::string attach_string = "rocm:";
+	if (retprobe)
+		attach_string += "exit:";
+	else
+		attach_string += "entry:";
+	attach_string += func_name;
+	return manager->set_handler(
+		new_fd,
+		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
+						segment),
+		segment);
+}
+#endif
 int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 			    uint64_t addr, bool retprobe, size_t ref_ctr_off)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
 	SPDLOG_DEBUG(
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
@@ -317,7 +350,7 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -334,7 +367,7 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -360,7 +393,7 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 
 int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -381,11 +414,34 @@ int bpftime_shm::add_software_perf_event(int cpu, int32_t sample_type,
 int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	return manager->set_handler(fd,
 				    bpftime::bpf_perf_event_handler(
 					    cpu, sample_type, config, segment),
 				    segment);
+}
+
+int bpftime_shm::configure_software_perf_event(int fd,
+					       uint64_t sample_period_or_freq,
+					       bool is_freq, int target_pid,
+					       bool initially_enabled)
+{
+	shm_write_window_guard shm_window(*this);
+	if (!manager || !is_software_perf_event_handler_fd(fd))
+		return -EINVAL;
+	auto &handler =
+		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
+	auto &sw = std::get<software_perf_event_shared_ptr>(handler.data);
+	if (!sw)
+		return -EINVAL;
+	sw->sample_period_or_freq = sample_period_or_freq;
+	sw->is_freq = is_freq;
+	sw->target_pid = target_pid;
+	if (initially_enabled)
+		handler.enable();
+	else
+		handler.disable();
+	return 0;
 }
 
 int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
@@ -402,7 +458,7 @@ int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
 int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 					    std::optional<uint64_t> cookie)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	SPDLOG_DEBUG("Try attaching prog fd {} to perf fd {}, with cookie = {}",
 		     bpf_fd, perf_fd, cookie.has_value());
 	if (cookie) {
@@ -426,7 +482,7 @@ int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 
 int bpftime_shm::perf_event_enable(int fd) const
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_perf_fd(fd)) {
 		errno = ENOENT;
 		return -1;
@@ -438,7 +494,7 @@ int bpftime_shm::perf_event_enable(int fd) const
 
 int bpftime_shm::perf_event_disable(int fd) const
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_perf_fd(fd)) {
 		errno = ENOENT;
 		return -1;
@@ -451,7 +507,7 @@ int bpftime_shm::perf_event_disable(int fd) const
 int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
 						  epoll_data_t extra_data)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_epoll_fd(epoll_fd)) {
 		SPDLOG_ERROR("Fd {} is expected to be an epoll fd", epoll_fd);
 		errno = EINVAL;
@@ -477,7 +533,7 @@ int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
 	}
 	if (auto ptr = perf_handler.try_get_software_perf_data_weak_ptr();
 	    ptr.has_value()) {
-		epoll_inst.files.emplace_back(ptr.value(), extra_data, swpe_fd);
+		epoll_inst.files.emplace_back(ptr.value(), extra_data);
 		return 0;
 	} else {
 		SPDLOG_ERROR(
@@ -490,7 +546,7 @@ int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
 int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
 				      epoll_data_t extra_data)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_epoll_fd(epoll_fd)) {
 		SPDLOG_ERROR("Fd {} is expected to be an epoll fd", epoll_fd);
 		errno = EINVAL;
@@ -510,7 +566,7 @@ int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
 	auto ringbuf_map_impl = map_inst.try_get_ringbuf_map_impl();
 	if (auto val = ringbuf_map_impl.value_or(nullptr)) {
 		epoll_inst.files.emplace_back(val->create_impl_weak_ptr(),
-					      extra_data, ringbuf_fd);
+					      extra_data);
 		SPDLOG_DEBUG("Ringbuf {} added to epoll {}", ringbuf_fd,
 			     epoll_fd);
 		return 0;
@@ -537,7 +593,7 @@ int bpftime_shm::epoll_create()
 
 int bpftime_shm::epoll_create_at(int fd)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (manager->is_allocated(fd)) {
 		SPDLOG_ERROR(
 			"Creating epoll instance, but fd {} is already occupied",
@@ -750,7 +806,7 @@ int bpftime_shm::open_fake_fd()
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -768,7 +824,7 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 // add a bpf link fd
 int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!args) {
 		errno = EINVAL;
 		return -1;
@@ -817,7 +873,7 @@ void bpftime_shm::close_fd(int fd)
 }
 
 #if BPFTIME_ENABLE_MPK
-int bpftime_shm::open_mpk_write_window()
+int bpftime_shm::open_mpk_write_window() const
 {
 	if (manager == nullptr || !is_mpk_init) {
 		return -1;
@@ -829,7 +885,7 @@ int bpftime_shm::open_mpk_write_window()
 	return saved;
 }
 
-void bpftime_shm::restore_mpk_rights(int saved)
+void bpftime_shm::restore_mpk_rights(int saved) const
 {
 	if (saved <= 0 || manager == nullptr || !is_mpk_init) {
 		return;
@@ -849,67 +905,6 @@ bool bpftime_shm::is_exist_fake_fd(int fd) const
 	return manager->is_allocated(fd);
 }
 
-#if defined(__linux__)
-namespace
-{
-constexpr uint64_t SHM_ROOT_TRAILER_MAGIC = 0x42504654524f4f54ULL;
-constexpr uint64_t SHM_ROOT_TRAILER_READY = 0x5245414459563031ULL;
-constexpr uint64_t SHM_ROOT_NULL_OFFSET = UINT64_MAX;
-
-// Fixed read-only root directory appended as one page past Boost's managed
-// segment size inside the same POSIX SHM object. Server publishes offsets once
-// with a release store to `ready`; SHM_OPEN_ONLY clients resolve all top-level
-// pointers with zero Boost segment_manager mutex acquisitions.
-struct bpftime_shm_root_trailer {
-	uint64_t magic;
-	uint64_t boost_size;
-	uint64_t manager_off;
-	uint64_t runtime_config_off;
-	uint64_t injected_pids_off;
-	uint64_t alive_syscall_server_pids_off;
-	uint64_t epoch_state_off;
-	uint64_t cpu_exec_locks_off;
-	uint64_t cuda_comm_off;
-	std::atomic<uint64_t> ready;
-};
-
-std::string posix_shm_object_name(const char *shm_name)
-{
-	if (shm_name == nullptr || shm_name[0] == '\0')
-		return {};
-	return shm_name[0] == '/' ? std::string(shm_name)
-				  : (std::string("/") + shm_name);
-}
-
-size_t shm_trailer_page_size() noexcept
-{
-	const long pg = sysconf(_SC_PAGESIZE);
-	return pg > 0 ? static_cast<size_t>(pg) : 4096u;
-}
-
-uint64_t to_shm_offset(const void *base, size_t boost_size,
-		       const void *ptr) noexcept
-{
-	if (ptr == nullptr || base == nullptr)
-		return SHM_ROOT_NULL_OFFSET;
-	const auto b = reinterpret_cast<uintptr_t>(base);
-	const auto p = reinterpret_cast<uintptr_t>(ptr);
-	if (p < b || p - b >= boost_size)
-		return SHM_ROOT_NULL_OFFSET;
-	return static_cast<uint64_t>(p - b);
-}
-
-template <typename T>
-T *from_shm_offset(void *base, size_t boost_size, uint64_t off) noexcept
-{
-	if (base == nullptr || off == SHM_ROOT_NULL_OFFSET ||
-	    off >= boost_size || boost_size - off < sizeof(T))
-		return nullptr;
-	return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + off);
-}
-} // namespace
-#endif
-
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {
@@ -920,117 +915,51 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	// Seed the process-local fallback so get_runtime_config() never
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
-	bool loaded_from_root_trailer = false;
+	bpftime_set_probe_read_window_config(config);
 	if (type == shm_open_type::SHM_OPEN_ONLY) {
 		SPDLOG_DEBUG("start: bpftime_shm for client setup");
 		// open the shm
 		segment = boost::interprocess::managed_shared_memory(
 			boost::interprocess::open_only, shm_name);
-#if defined(__linux__)
-		const std::string shm_obj = posix_shm_object_name(shm_name);
-		const size_t page_sz = shm_trailer_page_size();
-		const size_t boost_sz = segment.get_size();
-		const size_t trailer_off =
-			(boost_sz + page_sz - 1) & ~(page_sz - 1);
-		if (!shm_obj.empty() && page_sz >= sizeof(bpftime_shm_root_trailer)) {
-			int fd = shm_open(shm_obj.c_str(), O_RDONLY | O_CLOEXEC, 0);
-			if (fd >= 0) {
-				(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-				struct stat sb{};
-				if (fstat(fd, &sb) == 0 && sb.st_size > 0 &&
-				    static_cast<size_t>(sb.st_size) >=
-					    trailer_off +
-						    sizeof(bpftime_shm_root_trailer)) {
-					void *map = mmap(
-						nullptr, page_sz, PROT_READ,
-						MAP_SHARED, fd,
-						static_cast<off_t>(trailer_off));
-					if (map != MAP_FAILED) {
-						const auto *tr = static_cast<
-							const bpftime_shm_root_trailer *>(
-							map);
-						if (tr->ready.load(
-							    std::memory_order_acquire) ==
-							    SHM_ROOT_TRAILER_READY &&
-						    tr->magic ==
-							    SHM_ROOT_TRAILER_MAGIC &&
-						    tr->boost_size == boost_sz) {
-							void *base =
-								segment.get_address();
-							manager = from_shm_offset<
-								bpftime::handler_manager>(
-								base, boost_sz,
-								tr->manager_off);
-							runtime_config = from_shm_offset<
-								struct runtime_config>(
-								base, boost_sz,
-								tr->runtime_config_off);
-							injected_pids = from_shm_offset<
-								alive_agent_pids>(
-								base, boost_sz,
-								tr->injected_pids_off);
-							alive_syscall_server_pids =
-								from_shm_offset<
-									alive_syscall_server_pid_set>(
-									base,
-									boost_sz,
-									tr->alive_syscall_server_pids_off);
-							epoch_state = from_shm_offset<
-								bpftime_global_epoch_state>(
-								base, boost_sz,
-								tr->epoch_state_off);
-							cpu_exec_locks = from_shm_offset<
-								bpftime_cpu_exec_locks>(
-								base, boost_sz,
-								tr->cpu_exec_locks_off);
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-							cuda_comm_shared_mem =
-								from_shm_offset<
-									cuda::CommSharedMem>(
-									base,
-									boost_sz,
-									tr->cuda_comm_off);
-#endif
-							loaded_from_root_trailer =
-								(manager != nullptr);
-						}
-						munmap(map, page_sz);
-					}
-				}
-				close(fd);
-			}
-		}
-#endif
-		if (!loaded_from_root_trailer) {
-			manager = segment.find<bpftime::handler_manager>(
-						 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
-					  .first;
-			runtime_config =
-				segment.find<struct runtime_config>(
-					       bpftime::DEFAULT_AGENT_CONFIG_NAME)
-					.first;
-
-			injected_pids =
-				segment.find<alive_agent_pids>(
-					       bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)
-					.first;
-			alive_syscall_server_pids =
-				segment.find<alive_syscall_server_pid_set>(
-					       bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)
-					.first;
-			epoch_state = segment.find<bpftime_global_epoch_state>(
-						     "bpftime_global_epoch_state")
-					      .first;
-			cpu_exec_locks = segment.find<bpftime_cpu_exec_locks>(
-						 "bpftime_cpu_exec_locks")
-					  .first;
-		}
+		// The syscall server constructs these named objects once under
+		// exclusive shm_lifecycle_lock, and the agent opens the segment
+		// only under LOCK_SH | LOCK_NB, so for the agent the named index
+		// is static. find_no_lock reads it without Boost's non-robust
+		// segment_manager mutex.
+		auto *seg_mgr = segment.get_segment_manager();
+		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
+					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
+				  .first;
+		runtime_config =
+			seg_mgr->find_no_lock<struct runtime_config>(
+				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
+				.first;
+		injected_pids =
+			seg_mgr->find_no_lock<alive_agent_pids>(
+				       bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)
+				.first;
+		alive_syscall_server_pids =
+			seg_mgr->find_no_lock<alive_syscall_server_pid_set>(
+				       bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)
+				.first;
 		if (injected_pids == nullptr ||
 		    alive_syscall_server_pids == nullptr) {
 			SPDLOG_WARN(
 				"PID bookkeeping objects missing from shared memory; "
 				"the segment likely uses an incompatible older layout, "
 				"so alive-PID tracking is disabled for this process");
+		}
+		epoch_state = seg_mgr->find_no_lock<bpftime_global_epoch_state>(
+					     "bpftime_global_epoch_state")
+				      .first;
+		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
+					    "bpftime_vcpu_locks")
+				     .first;
+		if (vcpu_locks == nullptr) {
+			SPDLOG_WARN(
+				"vCPU slots missing from shared memory; the segment "
+				"likely uses an older layout, so BPF programs see "
+				"the real CPU");
 		}
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
@@ -1048,25 +977,25 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				memory_size << 20);
 		}
 
-		manager = segment.find_or_construct<bpftime::handler_manager>(
-			bpftime::DEFAULT_GLOBAL_HANDLER_NAME)(segment,
-							      max_fd_count);
+		manager = shm_find_or_construct<bpftime::handler_manager>(
+			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
+			max_fd_count);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
-		runtime_config = segment.find_or_construct<struct runtime_config>(
-			bpftime::DEFAULT_AGENT_CONFIG_NAME)(config);
+		runtime_config = shm_find_or_construct<struct runtime_config>(
+			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
 
-		injected_pids = segment.find_or_construct<alive_agent_pids>(
-			bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)();
+		injected_pids = shm_find_or_construct<alive_agent_pids>(
+			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
 		alive_syscall_server_pids =
-			segment.find_or_construct<alive_syscall_server_pid_set>(
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)();
+			shm_find_or_construct<alive_syscall_server_pid_set>(
+				segment,
+				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
 		epoch_state =
-			segment.find_or_construct<bpftime_global_epoch_state>(
-				"bpftime_global_epoch_state")();
-		cpu_exec_locks =
-			segment.find_or_construct<bpftime_cpu_exec_locks>(
-				"bpftime_cpu_exec_locks")();
+			shm_find_or_construct<bpftime_global_epoch_state>(
+				segment, "bpftime_global_epoch_state");
+		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
+			segment, "bpftime_vcpu_locks");
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -1082,25 +1011,26 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			shm_name, memory_size << 20);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: segment");
 
-		manager = segment.construct<bpftime::handler_manager>(
-			bpftime::DEFAULT_GLOBAL_HANDLER_NAME)(segment,
-							      max_fd_count);
+		manager = shm_construct<bpftime::handler_manager>(
+			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
+			max_fd_count);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
-		runtime_config = segment.construct<struct runtime_config>(
-			bpftime::DEFAULT_AGENT_CONFIG_NAME)(config);
+		runtime_config = shm_construct<struct runtime_config>(
+			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
 		SPDLOG_DEBUG(
 			"done: bpftime_shm for server setup: runtime_config");
 
-		injected_pids = segment.construct<alive_agent_pids>(
-			bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)();
+		injected_pids = shm_construct<alive_agent_pids>(
+			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
 		alive_syscall_server_pids =
-			segment.construct<alive_syscall_server_pid_set>(
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)();
-		epoch_state = segment.construct<bpftime_global_epoch_state>(
-			"bpftime_global_epoch_state")();
-		cpu_exec_locks = segment.construct<bpftime_cpu_exec_locks>(
-			"bpftime_cpu_exec_locks")();
+			shm_construct<alive_syscall_server_pid_set>(
+				segment,
+				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
+		epoch_state = shm_construct<bpftime_global_epoch_state>(
+			segment, "bpftime_global_epoch_state");
+		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
+			segment, "bpftime_vcpu_locks");
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm
@@ -1108,16 +1038,17 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			"NOT creating global shm. This is only for testing purpose.");
 		return;
 	}
+	bpftime_set_probe_read_window_config(get_runtime_config());
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	// Move CommSharedMem from the agent’s local memory to shared memory to
 	// improve performance.
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
-		if (!loaded_from_root_trailer) {
-			auto pair = segment.find<cuda::CommSharedMem>(
-				"cuda_comm_shared_mem");
-			cuda_comm_shared_mem = pair.first;
-		}
-		if (cuda_comm_shared_mem == nullptr)
+		auto pair = segment.get_segment_manager()
+				    ->find_no_lock<cuda::CommSharedMem>(
+					    "cuda_comm_shared_mem");
+		// Server builds this under shm_lifecycle_lock; no polling.
+		cuda_comm_shared_mem = pair.first;
+		if (pair.first == nullptr)
 			SPDLOG_ERROR(
 				"CommSharedMem not found in shared memory; did syscall-server initialize CUDA support?");
 		// Register the shared communication memory for CUDA device
@@ -1132,93 +1063,13 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			cuda_comm_shared_mem = pair.first;
 		} else {
 			cuda_comm_shared_mem =
-				segment.construct<cuda::CommSharedMem>(
-					"cuda_comm_shared_mem")();
+				shm_construct<cuda::CommSharedMem>(
+					segment, "cuda_comm_shared_mem");
 			memset(cuda_comm_shared_mem, 0,
 			       sizeof(cuda::CommSharedMem));
 			SPDLOG_DEBUG(
 				"Constructed CommSharedMem in shared memory at {:p}",
 				(void *)cuda_comm_shared_mem);
-		}
-	}
-#endif
-
-#if defined(__linux__)
-	if (open_type == shm_open_type::SHM_CREATE_ONLY ||
-	    open_type == shm_open_type::SHM_CREATE_OR_OPEN ||
-	    open_type == shm_open_type::SHM_REMOVE_AND_CREATE) {
-		const std::string shm_obj = posix_shm_object_name(shm_name);
-		const size_t page_sz = shm_trailer_page_size();
-		const size_t boost_sz = segment.get_size();
-		const size_t trailer_off =
-			(boost_sz + page_sz - 1) & ~(page_sz - 1);
-		if (!shm_obj.empty() &&
-		    page_sz >= sizeof(bpftime_shm_root_trailer)) {
-			int fd = shm_open(shm_obj.c_str(), O_RDWR | O_CLOEXEC,
-					  0666);
-			if (fd >= 0) {
-				(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-				struct stat sb{};
-				const size_t needed = trailer_off + page_sz;
-				if (fstat(fd, &sb) == 0 &&
-				    (static_cast<size_t>(sb.st_size) >=
-					     needed ||
-				     ftruncate(fd, static_cast<off_t>(needed)) ==
-					     0)) {
-					void *map = mmap(
-						nullptr, page_sz,
-						PROT_READ | PROT_WRITE,
-						MAP_SHARED, fd,
-						static_cast<off_t>(trailer_off));
-					if (map != MAP_FAILED) {
-						auto *tr = static_cast<
-							bpftime_shm_root_trailer *>(
-							map);
-						const void *base =
-							segment.get_address();
-						tr->magic =
-							SHM_ROOT_TRAILER_MAGIC;
-						tr->boost_size = boost_sz;
-						tr->manager_off = to_shm_offset(
-							base, boost_sz,
-							manager);
-						tr->runtime_config_off =
-							to_shm_offset(
-								base, boost_sz,
-								runtime_config);
-						tr->injected_pids_off =
-							to_shm_offset(
-								base, boost_sz,
-								injected_pids);
-						tr->alive_syscall_server_pids_off =
-							to_shm_offset(
-								base, boost_sz,
-								alive_syscall_server_pids);
-						tr->epoch_state_off =
-							to_shm_offset(
-								base, boost_sz,
-								epoch_state);
-						tr->cpu_exec_locks_off =
-							to_shm_offset(
-								base, boost_sz,
-								cpu_exec_locks);
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-						tr->cuda_comm_off =
-							to_shm_offset(
-								base, boost_sz,
-								cuda_comm_shared_mem);
-#else
-						tr->cuda_comm_off =
-							SHM_ROOT_NULL_OFFSET;
-#endif
-						tr->ready.store(
-							SHM_ROOT_TRAILER_READY,
-							std::memory_order_release);
-						munmap(map, page_sz);
-					}
-				}
-				close(fd);
-			}
 		}
 	}
 #endif
@@ -1237,43 +1088,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_ERROR("pkey_mprotect failed");
 		return;
 	}
-	if (cpu_exec_locks != nullptr) {
-		const auto page_sz =
-			static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-		const auto start = reinterpret_cast<std::uintptr_t>(
-					   cpu_exec_locks->locks) &
-				   ~(page_sz - 1);
-		const auto end =
-			(reinterpret_cast<std::uintptr_t>(
-				 cpu_exec_locks->locks + BPFTIME_MAX_CPU_COUNT) +
-			 page_sz - 1) &
-			~(page_sz - 1);
-		if (pkey_mprotect(reinterpret_cast<void *>(start), end - start,
-				  PROT_READ | PROT_WRITE, 0) == -1) {
-			SPDLOG_ERROR(
-				"pkey_mprotect reset for cpu_exec_locks failed");
-			return;
-		}
-	}
 	is_mpk_init = true;
 #endif
-}
-
-void bpftime_shm::unlock_bpf_cpu(int cpu)
-{
-	shm_write_window_guard shm_window;
-	if (cpu_exec_locks != nullptr && cpu >= 0 &&
-	    cpu < BPFTIME_MAX_CPU_COUNT)
-		cpu_exec_locks->locks[cpu].unlock();
-}
-
-bool bpftime_shm::acquire_bpf_cpu(int cpu)
-{
-	shm_write_window_guard shm_window;
-	if (cpu_exec_locks == nullptr || cpu < 0 ||
-	    cpu >= BPFTIME_MAX_CPU_COUNT)
-		return false;
-	return cpu_exec_locks->locks[cpu].lock_and_recover();
 }
 
 std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
@@ -1285,7 +1101,8 @@ std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
 						  __ATOMIC_ACQUIRE);
 		if (a & 1U) {
 			// Writer in progress.
-			usleep(1000);
+			if (i + 1 < max_tries)
+				usleep(1000);
 			continue;
 		}
 		std::uint64_t b = __atomic_load_n(&epoch_state->epoch_seq,
@@ -1298,7 +1115,7 @@ std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
 
 std::uint64_t bpftime_shm::begin_new_session()
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!epoch_state) {
 		SPDLOG_WARN("begin_new_session: epoch_state missing");
 		reset_server_state();
@@ -1331,7 +1148,7 @@ int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
 int bpftime_shm::add_bpf_map(int fd, const char *name,
 			     bpftime::bpf_map_attr attr)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	bool fd_self_allocated = false;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
@@ -1372,7 +1189,7 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_map_fd(oldfd)) {
 		SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
 		errno = EBADF;
@@ -1446,7 +1263,8 @@ bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 
 void bpftime_shm::set_runtime_config(struct runtime_config &&config)
 {
-	shm_write_window_guard shm_window;
+	bpftime_set_probe_read_window_config(config);
+	shm_write_window_guard shm_window(*this);
 	if (runtime_config == nullptr) {
 		SPDLOG_INFO(
 			"global runtime_config is nullptr, set current process config");
@@ -1469,18 +1287,28 @@ const struct runtime_config &bpftime_shm::get_runtime_config()
 
 const bpftime::runtime_config &bpftime_get_runtime_config()
 {
+	if (!global_shm_initialized) {
+		if (!uninitialized_shm_config.has_value())
+			uninitialized_shm_config.emplace(
+				bpftime::construct_runtime_config_from_env());
+		return *uninitialized_shm_config;
+	}
 	return shm_holder.global_shared_memory.get_runtime_config();
 }
 
 void bpftime_set_runtime_config(bpftime::runtime_config &&cfg)
 {
+	if (!global_shm_initialized) {
+		uninitialized_shm_config.emplace(std::move(cfg));
+		return;
+	}
 	shm_holder.global_shared_memory.set_runtime_config(std::move(cfg));
 }
 
 std::optional<void *>
 bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz) const
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (!is_software_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected {} to be an perf event fd", fd);
 		errno = EINVAL;
@@ -1491,7 +1319,7 @@ bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz) const
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	int fd = open_fake_fd();
 	if (fd < 0) {
 		SPDLOG_ERROR("Unable to allocate id for custom perf event: {}",
@@ -1554,6 +1382,14 @@ bool bpftime_shm::register_cuda_host_memory()
 #endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
+	// Late host closes (including logger files) use native syscalls after
+	// the fake kernel's shared memory is released.
+	try {
+		set_enable_mock(false);
+	} catch (...) {
+	}
+	// The segment goes away with this object; leases must not touch it.
+	vcpu_locks = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
@@ -1583,7 +1419,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (injected_pids == nullptr) {
 		return true;
 	}
@@ -1591,7 +1427,7 @@ bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 }
 bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (injected_pids == nullptr) {
 		return true;
 	}
@@ -1610,7 +1446,7 @@ bool bpftime_shm::iterate_all_pids_in_alive_agent_set(
 
 bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
@@ -1619,7 +1455,7 @@ bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 
 bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
@@ -1668,7 +1504,7 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 #endif
 int bpftime_shm::add_memfd_handler(const char *name, int flags)
 {
-	shm_write_window_guard shm_window;
+	shm_write_window_guard shm_window(*this);
 	int fd = open_fake_fd();
 	fd = manager->set_handler(fd, memfd_handler(name, flags, segment),
 				  segment);

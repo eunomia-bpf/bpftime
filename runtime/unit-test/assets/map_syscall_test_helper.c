@@ -11,6 +11,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/bpf.h>
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -65,6 +67,42 @@ static int map_lookup_and_delete(int fd, const void *key, void *value)
 	attr.key = (unsigned long long)(unsigned long)key;
 	attr.value = (unsigned long long)(unsigned long)value;
 	return bpf_call(BPF_MAP_LOOKUP_AND_DELETE_ELEM, &attr);
+}
+
+static int map_delete(int fd, const void *key)
+{
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = fd;
+	attr.key = (unsigned long long)(unsigned long)key;
+	return bpf_call(BPF_MAP_DELETE_ELEM, &attr);
+}
+
+static int map_get_next_key(int fd, const void *key, void *next_key)
+{
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.map_fd = fd;
+	attr.key = (unsigned long long)(unsigned long)key;
+	attr.next_key = (unsigned long long)(unsigned long)next_key;
+	return bpf_call(BPF_MAP_GET_NEXT_KEY, &attr);
+}
+
+/* bpf(cmd, NULL, size): the kernel reads an all-zero attr when size is 0
+ * and faults on the NULL pointer otherwise. cilium/ebpf probes bpf() with
+ * bpf(0, NULL, 0); the call must fail while the caller keeps running. */
+static int check_null_attr(void)
+{
+	errno = 0;
+	long ret = syscall(__NR_bpf, BPF_MAP_CREATE, NULL, 0);
+	printf("zero_size_ret=%ld\n", ret);
+	printf("zero_size_errno=%d\n", errno);
+	errno = 0;
+	ret = syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, NULL,
+		      sizeof(union bpf_attr));
+	printf("sized_ret=%ld\n", ret);
+	printf("sized_errno=%d\n", errno);
+	return 0;
 }
 
 /* A write-only map must reject an fd-based read with EPERM, not ENOENT: the
@@ -214,10 +252,231 @@ static int check_map_held_by_prog(void)
 	return 0;
 }
 
+/* The batch calls cilium/ebpf relies on: BPF_MAP_UPDATE_BATCH (also its
+ * probe for batch support) and BPF_MAP_LOOKUP_AND_DELETE_BATCH draining a hash
+ * map in two rounds. count reports the processed elements, and the round that
+ * runs out of elements fails with ENOENT. */
+static int check_batch(void)
+{
+	int fd = map_create(BPF_MAP_TYPE_HASH, sizeof(unsigned int),
+			    sizeof(unsigned long long), 8, 0);
+	if (fd < 0) {
+		printf("create_ok=0 create_errno=%d\n", errno);
+		return 0;
+	}
+	unsigned int keys[4] = { 1, 2, 3, 4 };
+	unsigned long long values[4] = { 10, 20, 30, 40 };
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = fd;
+	attr.batch.keys = (unsigned long long)(unsigned long)keys;
+	attr.batch.values = (unsigned long long)(unsigned long)values;
+	attr.batch.count = 4;
+	/* cilium/ebpf callers put BPF_NOEXIST here (BatchOptions.Flags); the
+	 * kernel's update batch leaves batch.flags unchecked. */
+	attr.batch.flags = BPF_NOEXIST;
+	errno = 0;
+	int ret = bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
+	printf("update_ret=%d\n", ret);
+	printf("update_count=%u\n", attr.batch.count);
+
+	unsigned int out_keys[8];
+	unsigned long long out_values[8];
+	unsigned int drained = 0, pairs_ok = 1;
+	for (int round = 0; round < 2; round++) {
+		memset(&attr, 0, sizeof(attr));
+		attr.batch.map_fd = fd;
+		attr.batch.keys =
+			(unsigned long long)(unsigned long)(out_keys + drained);
+		attr.batch.values =
+			(unsigned long long)(unsigned long)(out_values + drained);
+		attr.batch.count = round == 0 ? 3 : 8;
+		errno = 0;
+		ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+		printf("drain%d_ret=%d\n", round, ret);
+		printf("drain%d_errno=%d\n", round, ret == 0 ? 0 : errno);
+		printf("drain%d_count=%u\n", round, attr.batch.count);
+		drained += attr.batch.count;
+	}
+	for (unsigned int i = 0; i < drained; i++)
+		pairs_ok &= out_values[i] == out_keys[i] * 10ULL;
+	printf("pairs_ok=%u\n", pairs_ok);
+	unsigned long long left = 0;
+	errno = 0;
+	ret = map_lookup(fd, &keys[0], &left);
+	printf("after_ret=%d\n", ret);
+	printf("after_errno=%d\n", errno);
+
+	/* Null buffers with a non-zero count fail with EFAULT, not a crash. */
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = fd;
+	attr.batch.count = 1;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+	printf("null_ret=%d\n", ret);
+	printf("null_errno=%d\n", ret == 0 ? 0 : errno);
+
+	/* A map type that cannot drain reports its error instead of success. */
+	int array_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
+				  sizeof(unsigned long long), 2, 0);
+	unsigned int a_key = 0;
+	unsigned long long a_value = 0;
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = array_fd;
+	attr.batch.keys = (unsigned long long)(unsigned long)&a_key;
+	attr.batch.values = (unsigned long long)(unsigned long)&a_value;
+	attr.batch.count = 1;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+	printf("array_ret=%d\n", ret);
+	printf("array_errno=%d\n", ret == 0 ? 0 : errno);
+	printf("array_count=%u\n", attr.batch.count);
+	return 0;
+}
+
+static int check_map_flags_all(void)
+{
+	unsigned int key = 3, next_key = 0;
+	unsigned long long value = 0x123456789abcdef0ULL, out = 0;
+
+	/* Default fixed-size hash map */
+	int hash_ro = map_create(BPF_MAP_TYPE_HASH, sizeof(key), sizeof(value),
+				 16, BPF_F_RDONLY);
+	int hash_wo = map_create(BPF_MAP_TYPE_HASH, sizeof(key), sizeof(value),
+				 16, BPF_F_WRONLY);
+	if (hash_ro < 0 || hash_wo < 0) {
+		printf("hash_create_ok=0 errno=%d\n", errno);
+		return 0;
+	}
+	errno = 0;
+	printf("hash_ro_update_ret=%d\n",
+	       map_update(hash_ro, &key, &value, BPF_ANY));
+	printf("hash_ro_update_errno=%d\n", errno);
+	errno = 0;
+	printf("hash_ro_delete_ret=%d\n", map_delete(hash_ro, &key));
+	printf("hash_ro_delete_errno=%d\n", errno);
+	errno = 0;
+	printf("hash_ro_lad_ret=%d\n",
+	       map_lookup_and_delete(hash_ro, &key, &out));
+	printf("hash_ro_lad_errno=%d\n", errno);
+	errno = 0;
+	printf("hash_ro_lookup_ret=%d\n", map_lookup(hash_ro, &key, &out));
+	printf("hash_ro_lookup_errno=%d\n", errno);
+
+	printf("hash_wo_update_ret=%d\n",
+	       map_update(hash_wo, &key, &value, BPF_ANY));
+	errno = 0;
+	printf("hash_wo_lookup_ret=%d\n", map_lookup(hash_wo, &key, &out));
+	printf("hash_wo_lookup_errno=%d\n", errno);
+	errno = 0;
+	printf("hash_wo_next_ret=%d\n",
+	       map_get_next_key(hash_wo, NULL, &next_key));
+	printf("hash_wo_next_errno=%d\n", errno);
+	errno = 0;
+	printf("hash_wo_lad_ret=%d\n",
+	       map_lookup_and_delete(hash_wo, &key, &out));
+	printf("hash_wo_lad_errno=%d\n", errno);
+	printf("hash_wo_exist_ret=%d\n",
+	       map_update(hash_wo, &key, &value, BPF_EXIST));
+
+	/* Array map */
+	int arr_ro = map_create(BPF_MAP_TYPE_ARRAY, sizeof(key), sizeof(value),
+				4, BPF_F_RDONLY);
+	int arr_wo = map_create(BPF_MAP_TYPE_ARRAY, sizeof(key), sizeof(value),
+				4, BPF_F_WRONLY);
+	if (arr_ro < 0 || arr_wo < 0) {
+		printf("arr_create_ok=0 errno=%d\n", errno);
+		return 0;
+	}
+	errno = 0;
+	printf("arr_ro_update_ret=%d\n",
+	       map_update(arr_ro, &key, &value, BPF_ANY));
+	printf("arr_ro_update_errno=%d\n", errno);
+	printf("arr_ro_lookup_ret=%d\n", map_lookup(arr_ro, &key, &out));
+	printf("arr_wo_update_ret=%d\n",
+	       map_update(arr_wo, &key, &value, BPF_ANY));
+	errno = 0;
+	printf("arr_wo_lookup_ret=%d\n", map_lookup(arr_wo, &key, &out));
+	printf("arr_wo_lookup_errno=%d\n", errno);
+
+	/* Queue map */
+	int q_ro = map_create(BPF_MAP_TYPE_QUEUE, 0, sizeof(value), 4,
+			      BPF_F_RDONLY);
+	int q_wo = map_create(BPF_MAP_TYPE_QUEUE, 0, sizeof(value), 4,
+			      BPF_F_WRONLY);
+	if (q_ro < 0 || q_wo < 0) {
+		printf("q_create_ok=0 errno=%d\n", errno);
+		return 0;
+	}
+	errno = 0;
+	printf("q_ro_update_ret=%d\n", map_update(q_ro, NULL, &value, BPF_ANY));
+	printf("q_ro_update_errno=%d\n", errno);
+	errno = 0;
+	printf("q_ro_lad_ret=%d\n", map_lookup_and_delete(q_ro, NULL, &out));
+	printf("q_ro_lad_errno=%d\n", errno);
+	printf("q_wo_update_ret=%d\n", map_update(q_wo, NULL, &value, BPF_ANY));
+	errno = 0;
+	printf("q_wo_lookup_ret=%d\n", map_lookup(q_wo, NULL, &out));
+	printf("q_wo_lookup_errno=%d\n", errno);
+	errno = 0;
+	printf("q_wo_lad_ret=%d\n", map_lookup_and_delete(q_wo, NULL, &out));
+	printf("q_wo_lad_errno=%d\n", errno);
+
+	/* Map-in-map RDONLY must reject before inner-fd lookup/dup */
+	int mim_ro = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS, sizeof(unsigned int),
+				sizeof(unsigned int), 2, BPF_F_RDONLY);
+	if (mim_ro < 0) {
+		printf("mim_create_ok=0 errno=%d\n", errno);
+		return 0;
+	}
+	unsigned int outer_key = 0;
+	int bogus_inner_fd = 99999;
+	errno = 0;
+	printf("mim_ro_update_ret=%d\n",
+	       map_update(mim_ro, &outer_key, &bogus_inner_fd, BPF_ANY));
+	printf("mim_ro_update_errno=%d\n", errno);
+	return 0;
+}
+
+static int check_perf_set_bpf(void)
+{
+	struct bpf_insn insns[] = {
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	union bpf_attr program = {0};
+	program.prog_type = BPF_PROG_TYPE_PERF_EVENT;
+	program.insns = (unsigned long long)(unsigned long)insns;
+	program.insn_cnt = 2;
+	program.license = (unsigned long long)(unsigned long)"GPL";
+	int prog = bpf_call(BPF_PROG_LOAD, &program);
+	if (prog < 0)
+		return 2;
+	struct perf_event_attr clock = {0};
+	clock.size = sizeof(clock);
+	clock.type = PERF_TYPE_SOFTWARE;
+	clock.config = PERF_COUNT_SW_CPU_CLOCK;
+	clock.sample_period = 10000000;
+	clock.disabled = 1;
+	int event = syscall(__NR_perf_event_open, &clock, -1, 0, -1, 0);
+	if (event < 0)
+		return 3;
+	printf("set_bpf_ret=%d\n", ioctl(event, PERF_EVENT_IOC_SET_BPF, prog));
+	close(event);
+	close(prog);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
 		return 64;
+	}
+	if (strcmp(argv[1], "perf-set-bpf") == 0) {
+		return check_perf_set_bpf();
+	}
+	if (strcmp(argv[1], "null-attr") == 0) {
+		return check_null_attr();
 	}
 	if (strcmp(argv[1], "lookup-errno") == 0) {
 		return check_lookup_errno();
@@ -230,6 +489,12 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "map-held-by-prog") == 0) {
 		return check_map_held_by_prog();
+	}
+	if (strcmp(argv[1], "batch") == 0) {
+		return check_batch();
+	}
+	if (strcmp(argv[1], "map-flags-all") == 0) {
+		return check_map_flags_all();
 	}
 	return 64;
 }

@@ -25,6 +25,15 @@ The runtime implements a sophisticated shared memory architecture using Boost.In
 
 ## Implementation Details
 
+### Startup configuration
+
+`bpftime_config.hpp` defines process-local `agent_bootstrap_config` in `.bss`
+for pre-SHM admission, SHM naming, explicit log output, rootless seccomp, host
+procfs, and task TLS offset, preserving `errno` without retaining `getenv`
+pointers. Shared settings continue to use `runtime_config` through
+`bpftime_get_runtime_config()` (`bpftime_runtime_config_v2` in SHM) without an
+extra local copy.
+
 ### Core APIs (`include/bpftime.hpp`)
 
 The main runtime API provides C interfaces for:
@@ -32,6 +41,11 @@ The main runtime API provides C interfaces for:
 - Map operations: `bpftime_maps_create()`, lookup/update/delete
 - Event attachment: `bpftime_uprobe_create()`, `bpftime_link_create()`
 - Shared memory: `bpftime_initialize_global_shm()`, JSON import/export
+
+Userspace tail calls retain a caller-supplied context larger than 64 bytes,
+including the remaining extent of an interior alias. Targets share that memory,
+so their context writes reach the caller. Short contexts retain the 64-byte
+zero-padded copy; program-built replacement contexts retain their 64-byte copy.
 
 ### BPF Maps Implementation (`src/bpf_map/`)
 
@@ -43,12 +57,30 @@ Pure userspace implementations optimized for performance:
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
-- **Map-in-maps**: array of maps
+- **Map-in-maps**: array of maps. Array-of-maps updates accept `BPF_ANY`;
+  nonzero update flags return `EINVAL` before changing the stored inner map.
+
+`LRU_PERCPU_HASH` uses a shared key set with per-CPU values, each rounded to
+8 bytes for every possible CPU. Helpers access the current CPU; syscalls
+transfer the complete value vector. Lookup remains lock-free, and insertion
+into a full map scans preallocated recency metadata and evicts a cold key
+under an existing write stripe. Storage is allocated at map creation. The
+common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
+and `BPF_F_NO_PREALLOC` returns the kernel `ENOTSUPP` value (524).
+Syscall read/write restrictions are enforced while helpers retain program
+access. Creation validates padded value and storage dimensions.
 
 Key features:
 - Zero-copy operations via shared memory
 - Custom optimizations (fixed-size hash tables, per-CPU structures)
 - Extended operations (push/pop/peek for queues/stacks)
+
+#### Map Creation Flag Semantics
+`BPF_F_RDONLY` and `BPF_F_WRONLY` restrict **fd-based syscall** operations (`from_syscall == true`) uniformly across all map backends at the `bpf_map_handler` boundary, failing with `EPERM`:
+- `BPF_F_RDONLY` rejects `update`, `delete`, `push`, `pop`, and `lookup_and_delete`.
+- `BPF_F_WRONLY` rejects `lookup`, `get_next_key`, `peek`, `pop`, and `lookup_and_delete`.
+
+**BPF-program helper access (`from_syscall == false`) is unrestricted** by `BPF_F_RDONLY` / `BPF_F_WRONLY`. The separate program-side flags (`BPF_F_RDONLY_PROG` / `BPF_F_WRONLY_PROG`) are not currently enforced on the BPF-program helper path.
 
 #### Shared Maps (`shared/`)
 Bridge between kernel and userspace eBPF programs:
@@ -214,6 +246,15 @@ fork handler fails, each call resolves the identity directly instead.
    - Monitor syscall interception
    - Profile map operations
 
+## NUMA node helper
+
+On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) queries the running CPU's
+physical NUMA node by resolving `__vdso_getcpu` from `linux-vdso.so.1` once
+during helper group registration (falling back to `syscall(SYS_getcpu, ...)` if
+the vDSO symbol is unavailable). This uses the native vDSO without binding the
+shared libraries to `getcpu@GLIBC_2.29`, preserves `errno`, and returns zero on
+failure.
+
 ## Synthetic task helpers
 
 `bpf_get_current_task` and `bpf_get_current_task_btf` return a zero-filled,
@@ -290,7 +331,12 @@ window by `memcpy`. It is active only while an attach callback is running
 (`current_thread_attach_callback_depth > 0`) and is bound to an event
 generation, so it can never satisfy a read from a previous event. It installs
 no signal handler, no BPF instruction, and no caller-facing API, and the
-out-of-event exact-read path is byte-for-byte unchanged.
+out-of-event exact-read path keeps one syscall and preserves host `errno`.
+
+`BPFTIME_PROBE_READ_WINDOW_BYTES` sets 0–512 bytes (default 512; 0 disables caching).
+The window lives in static TLS, so 512 bytes is also its upper bound.
+`BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` sets lookbehind (default 64, capped at window size;
+0 selects forward reads). Descending reads automatically bias the window backward.
 
 Two deliberate, documented contracts apply while the window is active:
 
@@ -351,6 +397,21 @@ The full rule, the two mutually-exclusive interception paths, and the
 boundary gates are recorded in the rootless dependency boundary sections of
 this file and `attach/README.md`.
 
+### Shared-library injection entry
+
+`libbpftime-syscall-server.so` exports
+`bpftime_syscall_server_main(const char *, int *)` for library injectors.
+The entry selects resident policy `1` so notification workers retain their code.
+It also refreshes configuration before the first explicit startup and runs the
+existing environment-gated initializer on its caller thread. A launcher can load
+with BPFTIME_GO_SECCOMP absent from the injected libc environment, restore its
+real environment, then invoke the entry on the original startup thread before
+application code runs. Workers are created before that thread's filter; later
+application threads inherit it. An already-started runtime skips reinitialization.
+The existing preload constructor keeps its startup behavior. Static launch still
+requires bootstrap TLS/environment setup; static workload callback TLS remains a
+separate host-process contract.
+
 ## Platform compatibility notes
 
 This section collects the non-obvious constraints that keep the runtime
@@ -383,15 +444,6 @@ they cannot preprocessor-collide with the members of the project's own
 constant, mirror it in the shim with the same numeric value and keep the two in
 sync; a missing constant is a compile error on macOS, not a silent divergence.
 
-### Spinlocks
-
-Darwin libpthread does not provide `pthread_spinlock_t`. Code that needs a
-spinlock includes `runtime/include/spinlock_wrapper.hpp`, which supplies a
-`Spinlock`-backed `pthread_spinlock_t` on platforms without
-`_POSIX_SPIN_LOCKS` and forwards to the real pthread spinlock elsewhere.
-Headers that reference `pthread_spinlock_t` must include this wrapper
-directly rather than relying on transitive inclusion.
-
 ### Type strictness differences (libc++ vs libstdc++)
 
 arm64 macOS uses libc++, which rejects `std::min`/`std::max` calls whose
@@ -399,3 +451,39 @@ operands are related but distinct integer types (e.g. `uint64_t` =
 `unsigned long long` vs `size_t` = `unsigned long`), while libstdc++ accepts
 them. Cast both operands to the same type explicitly at the call site instead
 of relying on implicit conversion.
+
+### MEMLOCK setup for userspace BPF loaders
+
+In pure userspace mode, the syscall server acknowledges a valid current-process
+`prlimit64` / native `setrlimit(RLIMIT_MEMLOCK)` request when the kernel denies it
+with `EPERM`. bpftime maps use shared memory rather than kernel locked memory.
+This lets unchanged loaders such as eCapture v2.12.0 continue past their infinite
+MEMLOCK setup request. The server first invokes the kernel to validate the
+request; malformed inputs retain their errors. It obtains any old-limit output
+through a native query. Queries report the real limit, and a denied raise does
+not increase actual `mlock` privileges. Requests the kernel accepts still take
+effect normally. Other resources, foreign PIDs, disabled emulation and
+`BPFTIME_RUN_WITH_KERNEL` retain native behavior. The Go seccomp filter diverts
+only MEMLOCK resource requests for this compatibility path.
+
+### Current cgroup identity
+
+On Linux, `bpf_get_current_cgroup_id` resolves the cgroup-v2 path from
+`/proc/self/cgroup` and the directory inode under `/sys/fs/cgroup` on its first
+lookup. Its process-wide atomic snapshot is shared by threads and cleared in
+the fork child. Unlike the kernel's per-call task lookup, moving the process or
+one of its threads to another cgroup after publication leaves the parent using its old ID; a fork child or a new
+executable resolves again. Concurrent cold lookups may race, with the first publication
+winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
+unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
+Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+
+### Current-task identity fields
+
+On Linux x86_64/AArch64, the existing task view used by
+`bpf_get_current_task`/`bpf_get_current_task_btf` fills BTF-resolved 32-bit
+`task_struct.pid` and `tgid` from the same host identity cache as
+`bpf_get_current_pid_tgid`. The fields refresh after fork and match each thread;
+the thread-pointer slot keeps its existing configuration and fallback behavior.
+Identity offsets require host BTF. This view supplies identity and TLS metadata;
+full task counters and socket/file producer contexts remain separate capabilities.

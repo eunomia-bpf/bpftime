@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include "nv_attach_fatbin_record.hpp"
+#include "nv_elf_introspect.hpp"
 #include <tuple>
 #include <variant>
 #include <vector>
@@ -42,15 +43,7 @@ std::string filter_compiled_ptx_for_ebpf_program(std::string input,
 
 constexpr int ATTACH_CUDA_PROBE = 8;
 constexpr int ATTACH_CUDA_RETPROBE = 9;
-struct MapBasicInfo {
-	bool enabled;
-	int key_size;
-	int value_size;
-	int max_entries;
-	int map_type;
-	void *extra_buffer;
-	uint64_t max_thread_count;
-};
+
 struct nv_hooker_func_t {
 	void *func;
 };
@@ -250,12 +243,7 @@ class nv_attach_impl final : public base_attach_impl {
 			std::once_flag host_symbol_cache_once;
 	// Absolute address sorted list of host function symbols across loaded
 	// modules (best-effort).
-	struct host_symbol_range {
-		std::uintptr_t start = 0;
-		std::uintptr_t end = 0;
-		std::string name;
-	};
-	std::vector<host_symbol_range> host_symbol_ranges;
+	std::vector<elf_introspect::symbol_range> host_symbol_ranges;
 
 		mutable std::mutex patched_global_cache_mutex;
 		std::unordered_map<std::string, std::pair<CUdeviceptr, size_t>>

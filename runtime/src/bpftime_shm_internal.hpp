@@ -10,6 +10,7 @@
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -62,18 +63,10 @@ struct bpftime_global_epoch_state {
 
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
-struct bpftime_cpu_exec_locks {
-#if BPFTIME_ENABLE_MPK
-	// Pad by one page on each side so `locks` can stay on default pkey 0:
-	// BPF code runs with PKRU write-disabled for the SHM pkey while holding
-	// `locks[cpu]`, and Linux's robust-futex exit walk faults (-EFAULT) if
-	// the mutex page carries a write-disabled pkey on SIGKILL.
-	std::byte mpk_head_pad[4096];
-#endif
-	robust_shm_mutex locks[BPFTIME_MAX_CPU_COUNT];
-#if BPFTIME_ENABLE_MPK
-	std::byte mpk_tail_pad[4096];
-#endif
+struct bpftime_vcpu_locks {
+	// One slot per possible CPU.
+	uint32_t ncpu = bpftime_possible_cpus();
+	robust_shm_recovering_mutex locks[BPFTIME_MAX_CPU_COUNT];
 };
 
 // Fixed-capacity, lock-free PID table stored directly in shared memory.
@@ -201,7 +194,7 @@ class bpftime_shm {
 	alive_syscall_server_pid_set *alive_syscall_server_pids = nullptr;
 
 	bpftime_global_epoch_state *epoch_state = nullptr;
-	bpftime_cpu_exec_locks *cpu_exec_locks = nullptr;
+	bpftime_vcpu_locks *vcpu_locks = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
@@ -218,6 +211,20 @@ class bpftime_shm {
 #endif
 
     public:
+	std::pair<void *, size_t> mapped_region() const
+	{
+		return { segment.get_address(), segment.get_size() };
+	}
+	std::shared_ptr<array_map_impl> retain_array_map(int fd)
+	{
+		auto *map = try_get_map_handler(fd);
+		return map ? map->retain_array_map(segment) : nullptr;
+	}
+	std::shared_ptr<fix_size_hash_map_impl> retain_hash_map(int fd)
+	{
+		auto *map = try_get_map_handler(fd);
+		return map ? map->retain_hash_map(segment) : nullptr;
+	}
 	// True when the fully-contained [addr, addr+size) range lies inside the
 	// mapped SHM segment. Backends with runtime memory safety checks
 	// (uBPF) use this to admit BPF map/context accesses that the kernel
@@ -280,14 +287,22 @@ class bpftime_shm {
 	// Returns 0 if the epoch object isn't available.
 	// Returns UINT64_MAX if the epoch couldn't be stabilized within max_tries.
 	std::uint64_t read_stable_epoch_seq(int max_tries = 200) const;
-	void unlock_bpf_cpu(int cpu);
-	// Blocking, exception-safe per-CPU lock used on the BPF hot path. It
-	// preserves the serialization semantics of lock() (waits through normal
-	// contention) but catches locking exceptions, returning false instead of
-	// letting one propagate through the Frida C trampoline into
-	// std::terminate. The caller skips BPF execution only on a locking
-	// error, never on ordinary contention.
-	bool acquire_bpf_cpu(int cpu);
+	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
+	// The CPU's own slot first; if a preempted holder still has it, the
+	// next free slot after it, which belongs to another CPU.
+	int try_lease_vcpu(int cpu) noexcept
+	{
+		return vcpu_locks ? try_lease_shm_slot(vcpu_locks->locks,
+						      (int)vcpu_locks->ncpu, cpu) :
+				    -1;
+	}
+	void release_vcpu(int vcpu) noexcept
+	{
+		if (vcpu_locks)
+			release_shm_slot(vcpu_locks->locks,
+					 static_cast<int>(vcpu_locks->ncpu),
+					 vcpu);
+	}
 
 	const handler_variant &get_handler(int fd) const;
 	bool is_epoll_fd(int fd) const;
@@ -373,6 +388,10 @@ public:
 	// Create an kprobe
 	int add_kprobe(std::optional<int> fd, const char *func_name,
 		       uint64_t addr, bool retprobe, size_t ref_ctr_off);
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+	int add_rocm_attach(std::optional<int> fd, const char *func_name,
+			    bool retprobe);
+#endif
 	// create a tracepoint fd
 	int add_tracepoint(int fd, int pid, int32_t tracepoint_id);
 	// create a software perf event fd, typically for a perf event
@@ -381,6 +400,10 @@ public:
 	// Create a software perf event instance, with the specified fd
 	int add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    int64_t config);
+	int configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled);
 
 	// add replace function fd
 	int add_uprobe_override(int fd, int pid, const char *name,
@@ -417,8 +440,8 @@ public:
 	int translate_shared_map_type_to_kernel_map_type(int type);
 
 #if BPFTIME_ENABLE_MPK
-	int open_mpk_write_window();
-	void restore_mpk_rights(int saved);
+	int open_mpk_write_window() const;
+	void restore_mpk_rights(int saved) const;
 #endif
 
 	// initialize the shared memory globally

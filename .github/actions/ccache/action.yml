@@ -20,8 +20,10 @@ runs:
         fi
         if command -v apt-get >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-          $SUDO apt-get update -y
-          $SUDO apt-get install -y --no-install-recommends ccache
+          # A stalled apt mirror otherwise hangs this step until the job's
+          # 6 h limit; fail within minutes so the job can be rerun.
+          timeout 300 $SUDO apt-get update -y
+          timeout 300 $SUDO apt-get install -y --no-install-recommends ccache
         elif command -v dnf >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
           $SUDO dnf install -y ccache

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise bpftimetool run repeat validation and real program execution."""
+"""Exercise bpftimetool run arguments, execution, and JSON graph restore."""
 
 import json
 import os
@@ -8,7 +8,7 @@ import struct
 import sys
 import tempfile
 
-from test_load import run
+from test_load import MAP, run
 
 
 # Increment the input counter and return it. The final result verifies that
@@ -26,6 +26,66 @@ PROGRAM = {
         "type": 1, "cnt": 4, "insns": INSNS.hex(), "attach_fds": [],
     },
 }
+INVALID_PROGRAM = {
+    "type": "bpf_prog_handler",
+    "name": "run_test_invalid_opcode",
+    "attr": {
+        "type": 1, "cnt": 1, "insns": "ff00000000000000", "attach_fds": [],
+    },
+}
+
+
+def check_json_round_trip(cli, env, data, shm_path):
+    # Program fd 7 already exists. Load the target before linking, but put the
+    # link at a lower fd so the exported JSON has a forward reference.
+    records = {
+        "8": MAP,
+        "9": {
+            "type": "bpf_perf_event_handler",
+            "attr": {
+                "type": 2, "pid": -1, "tracepoint_id": 1,
+                "data_type": "tracepoint_perf_event_data",
+            },
+            "enabled": False,
+        },
+        "5": {
+            "type": "bpf_link_handler",
+            "attr": {"prog_fd": 7, "target_fd": 9},
+        },
+    }
+    for fd, record in records.items():
+        result = run(cli, env, "load", fd, json.dumps(record))
+        assert result.returncode == 0, (fd, result.stdout)
+
+    def export_and_check(path):
+        result = run(cli, env, "export", str(path))
+        assert result.returncode == 0, result.stdout
+        state = json.loads(path.read_text())
+        assert set(state) == {"7", *records}, sorted(state)
+        for fd, record in records.items():
+            assert state[fd] == record, (fd, state[fd])
+        program = state["7"]
+        for key in ("type", "name"):
+            assert program[key] == PROGRAM[key], key
+        # #1092 initializes the handler type, so the JSON round-trip must keep
+        # it along with the instruction bytes.
+        assert program["attr"]["type"] == PROGRAM["attr"]["type"], program["attr"]["type"]
+        for key in ("cnt", "insns"):
+            assert program["attr"][key] == PROGRAM["attr"][key], key
+
+    original = data.with_name("original.json")
+    export_and_check(original)
+    result = run(cli, env, "remove")
+    assert result.returncode == 0 and not shm_path.exists(), result.stdout
+    result = run(cli, env, "import", str(original))
+    assert result.returncode == 0, result.stdout
+    export_and_check(data.with_name("restored.json"))
+
+    # The restored program is executable, not just present in the export. No
+    # probe is attached; run the same in-memory counter as the argument tests.
+    result = run(cli, env, "run", "7", str(data), "repeat", "3")
+    assert result.returncode == 0, result.stdout
+    assert "Return value: 3\n" in result.stdout, result.stdout
 
 
 def main():
@@ -100,15 +160,33 @@ def main():
                     assert f"Return value: {count}\n" in result.stdout, result.stdout
                 result = run(cli, env, "run", "7", "--repeat=3", name, cwd=directory)
                 assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
+            # A directory opens successfully with ifstream on Linux but
+            # tellg() returns -1; reject it instead of crashing on resize.
+            result = run(cli, env, "run", "7", directory)
+            assert result.returncode == 1, (result.returncode, result.stdout)
+            assert "is a directory" in result.stdout, result.stdout
+            assert "Time taken:" not in result.stdout, result.stdout
             result = run(cli, env, "run", "7", str(data), "repeat", "3", "type", "INTERPRET")
             assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
             result = run(cli, env, "run", "7", str(data), "type", "AOT")
             assert result.returncode == 1 and "AOT instructions not found" in result.stdout, result.stdout
+            check_json_round_trip(cli, env, data, shm_path)
+
+            # An invalid opcode must fail load/exec instead of exiting 0
+            # with a bogus "Return value:".
+            result = run(cli, env, "load", "10", json.dumps(INVALID_PROGRAM))
+            assert result.returncode == 0, result.stdout
+            for run_type in ("INTERPRET", "JIT"):
+                result = run(cli, env, "run", "10", str(data), "type", run_type)
+                assert result.returncode == 1, (run_type, result.returncode, result.stdout)
+                assert "Return value:" not in result.stdout, result.stdout
+                assert "Time taken:" not in result.stdout, result.stdout
+
         finally:
             result = run(cli, env, "remove")
             assert result.returncode == 0, result.stdout
             assert not shm_path.exists(), f"leaked {shm_path}"
-    print("PASS: bpftimetool run repeat validation and execution")
+    print("PASS: bpftimetool run validation, execution and JSON graph round-trip")
 
 
 if __name__ == "__main__":

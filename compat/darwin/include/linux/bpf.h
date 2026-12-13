@@ -33,8 +33,14 @@
 #define BPF_F_LOCK 4
 
 /* Map creation flags. */
+#define BPF_F_NO_PREALLOC (1U << 0)
+#define BPF_F_NO_COMMON_LRU (1U << 1)
+#define BPF_F_NUMA_NODE (1U << 2)
 #define BPF_F_RDONLY (1U << 3)
 #define BPF_F_WRONLY (1U << 4)
+#define BPF_F_ZERO_SEED (1U << 6)
+#define BPF_F_RDONLY_PROG (1U << 7)
+#define BPF_F_WRONLY_PROG (1U << 8)
 
 /* Ring-buffer notification flags. */
 #define BPF_RB_NO_WAKEUP (1ULL << 0)
