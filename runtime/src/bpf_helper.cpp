@@ -234,7 +234,7 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 			       size);
 			return true;
 		}
-		if (tr && ov->stack_len > 0)
+		if (tr)
 			tr->stack_overflow = true;
 	}
 

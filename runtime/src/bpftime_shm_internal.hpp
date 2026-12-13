@@ -511,10 +511,6 @@ struct uprobe_oop_ring {
 				if (h.key.compare_exchange_strong(
 					    expected, key,
 					    std::memory_order_acq_rel)) {
-					h.stack_bytes.store(
-						0, std::memory_order_relaxed);
-					h.samples.store(
-						0, std::memory_order_release);
 					slot_h = &h;
 					break;
 				}

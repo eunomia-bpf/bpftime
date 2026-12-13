@@ -59,6 +59,8 @@ struct pre_shm_destroy_registry {
 	std::vector<std::pair<void *, void (*)(void *)>> hooks;
 };
 
+std::atomic<bool> has_pre_shm_destroy_hooks{ false };
+
 pre_shm_destroy_registry &pre_shm_destroy_hooks() noexcept
 {
 	// Heap-allocated singleton so it remains valid during destructor(101).
@@ -68,6 +70,10 @@ pre_shm_destroy_registry &pre_shm_destroy_hooks() noexcept
 
 void run_pre_shm_destroy_hooks() noexcept
 {
+	// Fast path: processes without registered hooks (e.g. preloaded agents)
+	// never allocate the registry or acquire a mutex during teardown.
+	if (!has_pre_shm_destroy_hooks.load(std::memory_order_acquire))
+		return;
 	auto &reg = pre_shm_destroy_hooks();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (const auto &[owner, fn] : reg.hooks) {
@@ -90,11 +96,13 @@ void register_pre_shm_destroy_hook(void *owner, void (*fn)(void *)) noexcept
 		}
 	}
 	reg.hooks.emplace_back(owner, fn);
+	has_pre_shm_destroy_hooks.store(true, std::memory_order_release);
 }
 
 void unregister_pre_shm_destroy_hook(void *owner) noexcept
 {
-	if (!owner)
+	if (!owner ||
+	    !has_pre_shm_destroy_hooks.load(std::memory_order_acquire))
 		return;
 	auto &reg = pre_shm_destroy_hooks();
 	std::lock_guard<std::mutex> lk(reg.mu);

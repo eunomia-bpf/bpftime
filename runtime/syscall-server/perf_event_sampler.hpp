@@ -760,19 +760,31 @@ class software_perf_event_sampler {
 		(void)raw_sys(SYS_nanosleep, reinterpret_cast<int64_t>(&ts), 0);
 	}
 
+	struct oop_comm_entry {
+		uint64_t key = 0;
+		char comm[16]{};
+	};
+
+	struct oop_worker_scratch {
+		oop_read_cache read_cache{};
+		oop_comm_entry comm_cache[32]{};
+	};
+
 	static void pre_shm_destroy_cb(void *owner) noexcept
 	{
-		static_cast<software_perf_event_sampler *>(owner)
-			->stop_oop_workers();
+		auto *self = static_cast<software_perf_event_sampler *>(owner);
+		if (bpftime_global_shm_is_initialized()) {
+			self->oop_destroyed_ring_.store(
+				shm_holder.global_shared_memory
+					.get_uprobe_oop_ring(),
+				std::memory_order_release);
+		}
+		self->stop_oop_workers();
 	}
 
-	static const char *lookup_cached_comm(int pid, int tid) noexcept
+	static const char *lookup_cached_comm(oop_comm_entry (&cache)[32],
+					      int pid, int tid) noexcept
 	{
-		struct comm_entry {
-			uint64_t key = 0;
-			char comm[16]{};
-		};
-		static thread_local comm_entry cache[32]{};
 		const uint64_t key = (static_cast<uint64_t>(
 					      static_cast<uint32_t>(pid))
 				      << 32) |
@@ -794,7 +806,7 @@ class software_perf_event_sampler {
 
 	size_t drain_uprobe_oop_shard(uprobe_oop_ring *ring, size_t shard,
 				      uint64_t &local_gen,
-				      oop_read_cache &read_cache)
+				      oop_worker_scratch &scratch)
 	{
 		if (!ring)
 			return 0;
@@ -860,7 +872,9 @@ class software_perf_event_sampler {
 					ring->slot_stack(shard, pos);
 				const char *comm_ptr =
 					needs_comm ?
-						lookup_cached_comm(pid, s->tid) :
+						lookup_cached_comm(
+							scratch.comm_cache, pid,
+							s->tid) :
 						nullptr;
 				oop_read_tracker tracker{};
 				perf_sample_override ov{};
@@ -874,7 +888,7 @@ class software_perf_event_sampler {
 				ov.comm = comm_ptr;
 				ov.event_gen = ++local_gen;
 				ov.tracker = adaptive ? &tracker : nullptr;
-				ov.read_cache = &read_cache;
+				ov.read_cache = &scratch.read_cache;
 				const auto *prev_ov =
 					current_perf_sample_override;
 				const auto prev_cookie =
@@ -900,7 +914,8 @@ class software_perf_event_sampler {
 
 	void ensure_oop_workers_started(uprobe_oop_ring *ring)
 	{
-		if (!ring)
+		if (!ring ||
+		    oop_destroyed_ring_.load(std::memory_order_acquire) == ring)
 			return;
 		if (oop_workers_init_.load(std::memory_order_acquire)) {
 			if (oop_owner_pid_ == ::getpid())
@@ -909,7 +924,8 @@ class software_perf_event_sampler {
 			stop_oop_workers();
 		}
 		std::lock_guard<std::mutex> lk(oop_worker_mu_);
-		if (oop_workers_init_.load(std::memory_order_relaxed))
+		if (oop_workers_init_.load(std::memory_order_relaxed) ||
+		    oop_destroyed_ring_.load(std::memory_order_acquire) == ring)
 			return;
 		oop_spin_us_ = uprobe_oop_ring::configured_spin_us();
 		oop_worker_count_ = ring->worker_count();
@@ -919,7 +935,7 @@ class software_perf_event_sampler {
 			oop_workers_.emplace_back([this, sh]() {
 				uint64_t local_gen =
 					static_cast<uint64_t>(sh + 1u) << 48;
-				oop_read_cache read_cache{};
+				oop_worker_scratch scratch{};
 				auto last_active =
 					std::chrono::steady_clock::now();
 				uint64_t idle_sleep_us = 10;
@@ -933,7 +949,7 @@ class software_perf_event_sampler {
 					}
 					if (drain_uprobe_oop_shard(
 						    r, sh, local_gen,
-						    read_cache) > 0) {
+						    scratch) > 0) {
 						last_active =
 							std::chrono::steady_clock::now();
 						idle_sleep_us = 10;
@@ -965,7 +981,7 @@ class software_perf_event_sampler {
 						      .get_uprobe_oop_ring())
 					drain_uprobe_oop_shard(r, sh,
 							       local_gen,
-							       read_cache);
+							       scratch);
 			});
 		}
 		oop_workers_init_.store(true, std::memory_order_release);
@@ -1004,7 +1020,7 @@ class software_perf_event_sampler {
 		if (oop_worker_count_ > 0)
 			return; // dedicated adaptive-spin workers own the shards
 		drain_uprobe_oop_shard(ring, 0, oop_inline_gen_,
-				       oop_inline_read_cache_);
+				       oop_inline_scratch_);
 	}
 
 	void drain_samples()
@@ -1074,7 +1090,8 @@ class software_perf_event_sampler {
 	uint32_t oop_worker_count_ = 0;
 	uint64_t oop_spin_us_ = uprobe_oop_ring::DEFAULT_SPIN_US;
 	uint64_t oop_inline_gen_ = (1ULL << 56);
-	oop_read_cache oop_inline_read_cache_{};
+	std::atomic<const uprobe_oop_ring *> oop_destroyed_ring_{ nullptr };
+	oop_worker_scratch oop_inline_scratch_{};
 	bool has_polled_ = false, has_reconciled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else
