@@ -335,7 +335,8 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	// Never block on the hot path: a contended lock drops this one sample
 	// and the trylock skip counter records the loss.
 	robust_shm_trylock_guard guard(output_lock);
-	if (!guard.owns_lock()) {
+	if (!guard.owns_lock() ||
+	    resize_in_progress.load(std::memory_order_acquire) != 0) {
 		errno = EBUSY;
 		return -1;
 	}
@@ -356,11 +357,15 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size)
 	// dead owner. Recovery is safe because a dead producer never published
 	// a partial record.
 	robust_shm_lock_guard guard(output_lock, "perf-event ring resize");
-	if (!guard.owns_lock()) {
+	if (!guard.owns_lock() ||
+	    resize_in_progress.load(std::memory_order_acquire) != 0) {
 		errno = EBUSY;
 		return nullptr;
 	}
-	return consumer_buffer.ensure_mmap_buffer(buffer_size);
+	resize_in_progress.store(1, std::memory_order_release);
+	void *res = consumer_buffer.ensure_mmap_buffer(buffer_size);
+	resize_in_progress.store(0, std::memory_order_release);
+	return res;
 }
 
 size_t software_perf_event_data::mmap_size() const

@@ -145,6 +145,11 @@ struct software_perf_event_data {
 	// ring is always consistent and EOWNERDEAD recovery marks the mutex
 	// consistent without tainting it.
 	mutable robust_shm_recovering_mutex output_lock;
+	// Non-zero while ensure_mmap_buffer() is resizing the Boost SHM vector.
+	// A producer dying mid-output leaves data_head untouched (safe to recover),
+	// whereas a holder dying mid-resize leaves resize_in_progress != 0 so
+	// subsequent callers fail open with EBUSY instead of reading a stale vector.
+	std::atomic<uint32_t> resize_in_progress{ 0 };
 	software_perf_event_data(
 		int cpu, int64_t config, int32_t sample_type,
 		boost::interprocess::managed_shared_memory &memory);
@@ -154,18 +159,6 @@ struct software_perf_event_data {
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data() const;
-
-#if defined(BPFTIME_UNIT_TESTING)
-	// Test-only seam for dead-holder recovery tests.
-	void lock_for_testing() const
-	{
-		(void)output_lock.lock_and_recover();
-	}
-	void unlock_for_testing() const
-	{
-		output_lock.unlock();
-	}
-#endif
 };
 
 using software_perf_event_shared_ptr = boost::interprocess::managed_shared_ptr<

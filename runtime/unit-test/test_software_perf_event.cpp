@@ -186,8 +186,12 @@ TEST_CASE("Software perf event ring merges concurrent producers",
 
 	constexpr int producer_count = 4;
 	constexpr int events_per_producer = 256;
+	const uint64_t skips_before =
+		bpftime::shm_trylock_skips.load(std::memory_order_relaxed);
 	std::atomic<bool> start{ false };
 	std::atomic<bool> output_failed{ false };
+	std::atomic<int> published{ 0 };
+	std::atomic<int> busy_drops{ 0 };
 	std::vector<std::thread> producers;
 	producers.reserve(producer_count);
 	for (int producer = 0; producer < producer_count; producer++) {
@@ -198,20 +202,20 @@ TEST_CASE("Software perf event ring merges concurrent producers",
 			for (int sequence = 0; sequence < events_per_producer;
 			     sequence++) {
 				event_payload payload{ producer, sequence };
-				// A contended ring lock fails open with
-				// -EBUSY; the sample is retried so every
-				// record is eventually published exactly once
-				// and in a valid ring slot.
-				while (perf->output_data(&payload,
-							 sizeof(payload)) !=
-				       0) {
-					if (errno != EBUSY) {
-						output_failed.store(
-							true,
-							std::memory_order_release);
-						break;
-					}
-					std::this_thread::yield();
+				// Match production helper behavior: never retry
+				// on contention; either publish or record EBUSY.
+				errno = 0;
+				if (perf->output_data(&payload,
+						      sizeof(payload)) == 0) {
+					published.fetch_add(
+						1, std::memory_order_relaxed);
+				} else if (errno == EBUSY) {
+					busy_drops.fetch_add(
+						1, std::memory_order_relaxed);
+				} else {
+					output_failed.store(
+						true,
+						std::memory_order_release);
 				}
 			}
 		});
@@ -222,6 +226,13 @@ TEST_CASE("Software perf event ring merges concurrent producers",
 		producer.join();
 	}
 	REQUIRE_FALSE(output_failed.load(std::memory_order_acquire));
+	const int total_published = published.load(std::memory_order_relaxed);
+	const int total_busy = busy_drops.load(std::memory_order_relaxed);
+	REQUIRE(total_published + total_busy ==
+		producer_count * events_per_producer);
+	REQUIRE(total_published > 0);
+	REQUIRE(bpftime::shm_trylock_skips.load(std::memory_order_relaxed) -
+			skips_before >= static_cast<uint64_t>(total_busy));
 
 	REQUIRE(perf->has_data());
 
@@ -257,9 +268,9 @@ TEST_CASE("Software perf event ring merges concurrent producers",
 		tail += sample.header.size;
 	}
 
-	REQUIRE(record_count == producer_count * events_per_producer);
+	REQUIRE(record_count == total_published);
 	for (int count : seen) {
-		REQUIRE(count == 1);
+		REQUIRE(count <= 1);
 	}
 
 	constexpr size_t max_payload_size =

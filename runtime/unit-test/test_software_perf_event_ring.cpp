@@ -23,6 +23,15 @@
 
 namespace
 {
+} // namespace
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/wait.h>
+#endif
+
+namespace
+{
 struct ring_payload {
 	int event_index;
 	int sequence;
@@ -252,7 +261,7 @@ TEST_CASE("Software perf event ring recovers a SIGKILLed lock holder",
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		close(pipefd[0]);
-		event->lock_for_testing();
+		(void)event->output_lock.lock_and_recover();
 		char ready = 'r';
 		ssize_t written = write(pipefd[1], &ready, 1);
 		(void)written;
@@ -317,17 +326,66 @@ TEST_CASE("Software perf event output fails open while the ring lock is held",
 	REQUIRE(event->ensure_mmap_buffer(getpagesize() + 64 * 1024) !=
 		nullptr);
 
-	event->lock_for_testing();
+	(void)event->output_lock.lock_and_recover();
 	int payload = 9;
 	errno = 0;
 	REQUIRE(event->output_data(&payload, sizeof(payload)) == -1);
 	REQUIRE(errno == EBUSY);
 	REQUIRE_FALSE(event->has_data());
-	event->unlock_for_testing();
+	event->output_lock.unlock();
 
 	errno = 0;
 	REQUIRE(event->output_data(&payload, sizeof(payload)) == 0);
 	REQUIRE(event->has_data());
+}
+
+
+TEST_CASE("Software perf event ring taints if a holder dies mid-resize",
+	  "[perf_event][software_perf_event][ring]")
+{
+	const std::string shm_name =
+		"SoftwarePerfResizeTaintTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(shm_name) };
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, shm_name.c_str(),
+		16 * 1024 * 1024);
+	auto *event = shm.construct<bpftime::software_perf_event_data>(
+		"resize_taint_perf")(0, 0, 0, shm);
+	REQUIRE(event != nullptr);
+	REQUIRE(event->ensure_mmap_buffer(getpagesize() + 64 * 1024) !=
+		nullptr);
+
+	int pipefd[2]{ -1, -1 };
+	REQUIRE(pipe(pipefd) == 0);
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(pipefd[0]);
+		(void)event->output_lock.lock_and_recover();
+		event->resize_in_progress.store(1, std::memory_order_release);
+		char ready = 'r';
+		ssize_t written = write(pipefd[1], &ready, 1);
+		(void)written;
+		close(pipefd[1]);
+		raise(SIGKILL);
+		_exit(21);
+	}
+	close(pipefd[1]);
+	char ready = 0;
+	REQUIRE(read(pipefd[0], &ready, 1) == 1);
+	close(pipefd[0]);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFSIGNALED(status));
+
+	int payload = 42;
+	errno = 0;
+	REQUIRE(event->output_data(&payload, sizeof(payload)) == -1);
+	REQUIRE(errno == EBUSY);
+	errno = 0;
+	REQUIRE(event->ensure_mmap_buffer(getpagesize() + 128 * 1024) ==
+		nullptr);
+	REQUIRE(errno == EBUSY);
 }
 
 #endif
