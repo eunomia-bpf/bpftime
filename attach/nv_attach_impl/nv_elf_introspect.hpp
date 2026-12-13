@@ -30,5 +30,13 @@ std::vector<const __fatBinC_Wrapper_t *>
 scan_fatbin_wrappers(const void *section_addr, std::size_t section_size);
 
 std::vector<symbol_range> read_function_symbols(const loaded_module &mod);
+std::vector<symbol_range> read_function_symbols(const std::string &path,
+						std::uintptr_t base);
+
+// Look up `addr` in a start-sorted symbol list. An exact start match wins;
+// otherwise only a sized symbol containing `addr` is accepted. A zero-sized
+// symbol is never treated as an open-ended range.
+const symbol_range *find_symbol(const std::vector<symbol_range> &sorted,
+				std::uintptr_t addr);
 
 } // namespace bpftime::attach::elf_introspect
