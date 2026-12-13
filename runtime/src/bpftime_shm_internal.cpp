@@ -908,159 +908,127 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 	const auto &cfg = get_runtime_config();
 	if (!vcpu_locks || cfg.async_tail_call_rules[0] == '\0')
 		return;
-	const uint32_t real_ncpu = vcpu_locks->ncpu;
-	const uint32_t cap = std::min(
-		cfg.async_tail_call_queue_size,
-		bpftime_async_tail_call_ring::MAX_CAPACITY);
-	uint32_t p2 = 16;
-	while ((p2 << 1) <= cap)
-		p2 <<= 1;
-	bpftime_async_tail_call_ring::rule tmp
-		[bpftime_async_tail_call_ring::MAX_RULES];
-	const uint32_t nr = bpftime_async_tail_call_ring::parse_rules(
-		cfg.async_tail_call_rules, tmp,
-		bpftime_async_tail_call_ring::MAX_RULES);
-	bool has_positive = false;
-	for (uint32_t i = 0; i < nr; ++i)
-		if (!tmp[i].negate)
-			has_positive = true;
-	if (!has_positive) {
-		SPDLOG_WARN("BPFTIME_ASYNC_EXEC has no positive rules: {}",
-			    cfg.async_tail_call_rules);
+	bpftime_async_tail_call_ring::rule tmp[bpftime_async_tail_call_ring::MAX_RULES];
+	if (bpftime_async_tail_call_ring::parse_rules(
+		    cfg.async_tail_call_rules, tmp,
+		    bpftime_async_tail_call_ring::MAX_RULES) == 0)
 		return;
-	}
+	uint32_t cap = 16;
+	while ((cap << 1) <= std::min(cfg.async_tail_call_queue_size,
+				      bpftime_async_tail_call_ring::MAX_CAPACITY))
+		cap <<= 1;
 	async_tail_call_ring =
 		find_or_create ?
 			shm_find_or_construct<bpftime_async_tail_call_ring>(
 				segment, "bpftime_async_tail_call_ring",
-				segment, real_ncpu, p2,
+				segment, vcpu_locks->ncpu, cap,
 				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules) :
 			shm_construct<bpftime_async_tail_call_ring>(
 				segment, "bpftime_async_tail_call_ring",
-				segment, real_ncpu, p2,
+				segment, vcpu_locks->ncpu, cap,
 				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules);
-	SPDLOG_INFO(
-		"Async exec enabled: rules='{}' ({} rules), queue={}, stack={}B, real_ncpu={}",
-		cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
-		async_tail_call_ring->capacity,
-		async_tail_call_ring->max_stack_bytes, real_ncpu);
+	SPDLOG_INFO("Async exec enabled: rules='{}' ({}), queue={}, stack={}B, real_ncpu={}",
+		    cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
+		    async_tail_call_ring->capacity,
+		    async_tail_call_ring->max_stack_bytes, vcpu_locks->ncpu);
 }
 
-bool bpftime_shm::all_prog_arrays_async_eligible() const noexcept
-{
-	if (!manager)
-		return false;
-	const size_t n = manager->size();
-	for (size_t fd = 0; fd < n; ++fd) {
-		if (!manager->is_allocated(fd))
-			continue;
-		const auto &h = manager->get_handler(fd);
-		if (!std::holds_alternative<bpf_map_handler>(h))
-			continue;
-		const auto *pa =
-			std::get<bpf_map_handler>(h).try_get_prog_array_impl();
-		if (!pa)
-			continue;
-		for (int32_t entry : pa->entries()) {
-			if (entry == prog_array_map_impl::INVALID_ENTRY)
-				continue;
-			// Kernel prog ids cannot execute inside userspace
-			// collector continuations.
-			if (!prog_array_map_impl::is_userspace_prog_fd_entry(
-				    entry))
-				return false;
-			const int pfd =
-				prog_array_map_impl::decode_userspace_prog_fd(
-					entry);
-			if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
-			    !manager->is_allocated(pfd))
-				return false;
-			const auto &ph = manager->get_handler(pfd);
-			if (!std::holds_alternative<bpf_prog_handler>(ph))
-				return false;
-			const auto &prog_h = std::get<bpf_prog_handler>(ph);
-			bool dummy_tc = false;
-			if (!bpftime_audit_async_tail_call_insns(
-				    prog_h.insns.data(), prog_h.insns.size(),
-				    dummy_tc))
-				return false;
-		}
-	}
-	return true;
-}
-
-bool bpftime_shm::prog_may_trigger_async_tail_call(
-	const std::vector<int> &map_fds) const noexcept
+uint8_t bpftime_shm::compute_prog_async_flags(
+	const bpftime_prog &prog) const noexcept
 {
 	if (!manager || !async_tail_call_ring)
-		return false;
+		return 0;
 	const size_t n = manager->size();
-	int worklist[16];
-	size_t head = 0, tail = 0;
-	auto push_pa = [&](int fd) {
-		if (fd < 0 || static_cast<size_t>(fd) >= n ||
-		    !manager->is_allocated(fd) || tail >= 16)
-			return;
-		const auto &h = manager->get_handler(fd);
-		if (!std::holds_alternative<bpf_map_handler>(h) ||
-		    !std::get<bpf_map_handler>(h).try_get_prog_array_impl())
-			return;
-		for (size_t i = 0; i < tail; ++i)
-			if (worklist[i] == fd)
-				return;
-		worklist[tail++] = fd;
-	};
-	for (int fd : map_fds)
-		push_pa(fd);
-	while (head < tail) {
-		const auto *pa = std::get<bpf_map_handler>(
-					 manager->get_handler(worklist[head++]))
-					 .try_get_prog_array_impl();
-		if (!pa)
-			continue;
-		const auto &ents = pa->entries();
-		for (size_t idx = 0; idx < ents.size(); ++idx) {
-			const int32_t entry = ents[idx];
-			if (entry == prog_array_map_impl::INVALID_ENTRY ||
-			    !prog_array_map_impl::is_userspace_prog_fd_entry(
-				    entry))
-				continue;
-			const int pfd =
-				prog_array_map_impl::decode_userspace_prog_fd(
-					entry);
-			if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
-			    !manager->is_allocated(pfd))
-				continue;
-			const auto &ph = manager->get_handler(pfd);
-			if (!std::holds_alternative<bpf_prog_handler>(ph))
-				continue;
-			const auto &prog_h = std::get<bpf_prog_handler>(ph);
-			bool calls_tc = false;
-			const bool elig = bpftime_audit_async_tail_call_insns(
-				prog_h.insns.data(), prog_h.insns.size(),
-				calls_tc);
-			if (elig &&
-			    (!calls_tc || all_prog_arrays_async_eligible()) &&
-			    async_tail_call_ring->match_rule_mask(
-				    prog_h.name.c_str(),
-				    static_cast<int32_t>(idx)) != 0)
-				return true;
-			if (calls_tc) {
-				for (size_t k = 0; k < prog_h.insns.size();
-				     ++k) {
-					const auto &ins = prog_h.insns[k];
-					if (ins.code == 0x18) {
-						if (ins.src_reg == 1)
-							push_pa(ins.imm);
-						++k;
-					}
+	const int self_fd = prog.get_prog_fd();
+	if (self_fd < 0 || static_cast<size_t>(self_fd) >= n ||
+	    !manager->is_allocated(self_fd) ||
+	    !std::holds_alternative<bpf_prog_handler>(
+		    manager->get_handler(self_fd)))
+		return 0;
+	const auto &self_h =
+		std::get<bpf_prog_handler>(manager->get_handler(self_fd));
+	const uint8_t bits = prog.get_async_audit_bits();
+	const bool self_ok = (bits & ASYNC_AUDIT_ELIGIBLE) != 0;
+	bool chain_ok = true, has_tc_match = false;
+	if (bits & ASYNC_AUDIT_TAIL_CALL) {
+		int wl[16];
+		size_t head = 0, tail = 0;
+		auto scan_insns = [&](const ebpf_inst *ins, size_t cnt) {
+			for (size_t k = 0; k < cnt; ++k) {
+				if (ins[k].code != 0x18)
+					continue;
+				const int fd = ins[k].src_reg == 1 ? ins[k].imm : -1;
+				++k;
+				if (fd < 0 || static_cast<size_t>(fd) >= n ||
+				    !manager->is_allocated(fd))
+					continue;
+				const auto &h = manager->get_handler(fd);
+				if (!std::holds_alternative<bpf_map_handler>(h) ||
+				    !std::get<bpf_map_handler>(h).try_get_prog_array_impl())
+					continue;
+				bool seen = false;
+				for (size_t i = 0; i < tail; ++i)
+					seen |= (wl[i] == fd);
+				if (!seen) {
+					if (tail < 16)
+						wl[tail++] = fd;
+					else
+						chain_ok = false;
 				}
+			}
+		};
+		scan_insns(self_h.insns.data(), self_h.insns.size());
+		if (tail == 0)
+			chain_ok = false;
+		while (head < tail && chain_ok) {
+			const auto *pa = std::get<bpf_map_handler>(
+						 manager->get_handler(wl[head++]))
+						 .try_get_prog_array_impl();
+			if (!pa)
+				continue;
+			const auto &ents = pa->entries();
+			for (size_t idx = 0; idx < ents.size(); ++idx) {
+				const int32_t e = ents[idx];
+				if (e == prog_array_map_impl::INVALID_ENTRY)
+					continue;
+				const int pfd =
+					prog_array_map_impl::is_userspace_prog_fd_entry(e) ?
+						prog_array_map_impl::decode_userspace_prog_fd(e) : -1;
+				if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
+				    !manager->is_allocated(pfd) ||
+				    !std::holds_alternative<bpf_prog_handler>(
+					    manager->get_handler(pfd))) {
+					chain_ok = false;
+					break;
+				}
+				const auto &ph = std::get<bpf_prog_handler>(
+					manager->get_handler(pfd));
+				const uint8_t eb = bpftime_audit_async_insns(
+					ph.insns.data(), ph.insns.size());
+				if (!(eb & ASYNC_AUDIT_ELIGIBLE)) {
+					chain_ok = false;
+					break;
+				}
+				if (async_tail_call_ring->match_rule_mask(
+					    ph.name.c_str(), static_cast<int32_t>(idx)) != 0)
+					has_tc_match = true;
+				if (eb & ASYNC_AUDIT_TAIL_CALL)
+					scan_insns(ph.insns.data(), ph.insns.size());
 			}
 		}
 	}
-	return false;
+	uint8_t flags = (self_ok && chain_ok ? ASYNC_FLAG_CHAIN_OK : 0) |
+			(chain_ok && has_tc_match ? ASYNC_FLAG_TAIL_CALL : 0);
+	if ((flags & ASYNC_FLAG_CHAIN_OK) &&
+	    async_tail_call_ring->matches_entry(prog.prog_name()))
+		flags |= ASYNC_FLAG_ENTRY;
+	if ((bits & ASYNC_AUDIT_NEEDS_STACK) &&
+	    (self_h.type == bpf_prog_type::BPF_PROG_TYPE_KPROBE ||
+	     self_h.type == bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT))
+		flags |= ASYNC_FLAG_STACK_SNAP;
+	return flags;
 }
 
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)

@@ -65,6 +65,9 @@ class software_perf_event_sampler {
 
 	size_t drain_async_tail_calls()
 	{
+		if (!bpftime_global_shm_is_initialized() ||
+		    !shm_holder.global_shared_memory.has_async_tail_call_ring())
+			return 0;
 		if (busy_.test_and_set(std::memory_order_acquire))
 			return 0;
 		struct clear_guard {
@@ -736,89 +739,57 @@ class software_perf_event_sampler {
 
 	size_t drain_async_tail_calls_locked() noexcept
 	{
-		auto *ring =
-			shm_holder.global_shared_memory.get_async_tail_call_ring();
+		auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
 		if (!ring)
 			return 0;
 		size_t drained = 0;
 		for (uint32_t i = 0; i < ring->capacity; ++i) {
 			const uint32_t idx = (atc_cursor_++) & ring->mask;
 			auto &slot = ring->slots[idx];
-			if (slot.ready.load(std::memory_order_acquire) == 0)
-				continue;
-			if (!slot.lock.try_lock())
+			if (slot.ready.load(std::memory_order_acquire) == 0 ||
+			    !slot.lock.try_lock())
 				continue;
 			if (slot.ready.load(std::memory_order_acquire) == 0) {
 				slot.lock.unlock();
 				continue;
 			}
 			if (slot.executing != 0) {
-				// A previous collector died mid-continuation.
 				slot.executing = 0;
 				slot.ready.store(0, std::memory_order_release);
 				slot.lock.unlock();
-				ring->dead_skipped.fetch_add(
-					1, std::memory_order_relaxed);
+				ring->dead_skipped.fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
 			slot.executing = 1;
 			try {
-				bpftime_prog *prog = ctx_.find_instantiated_prog(
-					slot.target_prog_fd);
+				bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
 				if (!prog) {
-					(void)ctx_.instantiate_progs_from_handlers(
-						bpftime_get_runtime_config());
-					prog = ctx_.find_instantiated_prog(
-						slot.target_prog_fd);
+					(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+					prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
 				}
 				if (prog && slot.ctx_len > 0) {
-					uint8_t ctx_copy
-						[bpftime_async_tail_call_ring::
-							 MAX_CTX_BYTES];
-					std::memcpy(ctx_copy, slot.ctx_buf,
-						    slot.ctx_len);
+					uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+					std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
 					perf_sample_override ov{
-						slot.pid,
-						slot.tid,
-						slot.fsbase,
-						slot.stack_rsp,
-						slot.stack_len ?
-							ring->stack_buf(idx) :
-							nullptr,
-						slot.stack_len,
-						slot.comm[0] ? slot.comm :
-							       nullptr,
-						slot.ktime_ns,
-						slot.has_cookie != 0,
-						slot.attach_cookie,
-						slot.func_ip
+						slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
+						slot.stack_len ? ring->stack_buf(idx) : nullptr,
+						slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
+						slot.ktime_ns, slot.has_cookie != 0,
+						slot.attach_cookie, slot.func_ip
 					};
 					struct ov_guard_t {
 						const perf_sample_override *prev;
-						explicit ov_guard_t(
-							const perf_sample_override *cur) noexcept
+						explicit ov_guard_t(const perf_sample_override *c) noexcept
 							: prev(current_perf_sample_override)
-						{
-							current_perf_sample_override = cur;
-						}
-						~ov_guard_t() noexcept
-						{
-							current_perf_sample_override = prev;
-						}
+						{ current_perf_sample_override = c; }
+						~ov_guard_t() noexcept { current_perf_sample_override = prev; }
 					} ov_guard(&ov);
-					std::optional<scoped_async_vcpu_override>
-						vcpu_guard;
-					if (slot.tail_call_depth > 0) {
-						vcpu_guard.emplace(
-							static_cast<int>(
-								ring->real_ncpu +
-								idx));
-					}
-					scoped_async_tail_call_depth depth_guard(
-						slot.tail_call_depth);
+					scoped_async_vcpu_override vcpu_guard(
+						slot.tail_call_depth > 0 ?
+							static_cast<int>(ring->real_ncpu + idx) : -1);
+					scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
 					uint64_t ret = 0;
-					(void)prog->bpftime_prog_exec(
-						ctx_copy, slot.ctx_len, &ret);
+					(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
 				}
 			} catch (...) {
 			}
