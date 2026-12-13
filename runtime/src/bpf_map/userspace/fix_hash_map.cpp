@@ -29,7 +29,7 @@ basic_hash_map_impl<Lru>::basic_hash_map_impl(managed_shared_memory &memory,
 template <bool Lru>
 void *basic_hash_map_impl<Lru>::elem_lookup(const void *key)
 {
-	void *value = map_impl.elem_lookup(key);
+	void *value = map_impl.elem_lookup(key, Lru);
 	if (value == nullptr)
 		errno = ENOENT;
 	return value;

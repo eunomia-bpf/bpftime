@@ -73,25 +73,31 @@ TEST_CASE("LRU Hash Map Basic Operations", "[lru_hash][basic]")
 				0);
 		}
 
-		// Access all elements except key=0 so key=0 becomes the LRU
-		for (uint32_t i = 1; i < map_capacity; i++) {
+		// Read oldest key=0 plus keys 2..N-1 so key=1 becomes the true LRU
+		// (distinguishes LRU recency refresh from FIFO eviction).
+		uint32_t oldest_key = 0;
+		REQUIRE(lru_map.elem_lookup(&oldest_key) != nullptr);
+		for (uint32_t i = 2; i < map_capacity; i++) {
 			void *result = lru_map.elem_lookup(&i);
 			REQUIRE(result != nullptr);
 		}
 
-		// Insert a new element; key=0 should be evicted
+		// Insert a new element; key=1 should be evicted while key=0 survives
 		uint32_t new_key = map_capacity;
 		uint64_t new_value = 999;
 		REQUIRE(lru_map.elem_update(&new_key, &new_value,
 					     BPF_NOEXIST) == 0);
 
-		// Verify the new element exists
+		// Verify the new element and refreshed oldest key=0 both exist
 		void *result = lru_map.elem_lookup(&new_key);
 		REQUIRE(result != nullptr);
 		REQUIRE(*(uint64_t *)result == new_value);
+		result = lru_map.elem_lookup(&oldest_key);
+		REQUIRE(result != nullptr);
+		REQUIRE(*(uint64_t *)result == 0);
 
-		// Verify key=0 was evicted
-		uint32_t evicted_key = 0;
+		// Verify untouched key=1 was evicted and lookup sets ENOENT
+		uint32_t evicted_key = 1;
 		errno = 0;
 		result = lru_map.elem_lookup(&evicted_key);
 		REQUIRE(result == nullptr);

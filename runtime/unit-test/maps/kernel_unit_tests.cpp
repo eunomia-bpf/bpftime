@@ -588,7 +588,8 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 					shm_name, idx);
 				fn(shm_name, false);
 			},
-			std::make_unique<shm_initializer>(shm_name, true, shm_size));
+			std::make_unique<shm_initializer>(shm_name, true,
+							  shm_size));
 	};
 
 	start_and_run_task(test_hashmap, "_SHM__PARALLEL_TEST_HASHMAP");
@@ -776,23 +777,29 @@ TEST_CASE("test_lru_hashmap (kernel)", "[kernel]")
 	REQUIRE(map.elem_update(&absent, &value, BPF_EXIST) < 0);
 	REQUIRE(errno == ENOENT);
 
-	// Touch keys 2..4 so key 1 is the least recently used entry.
-	for (key = 2; key <= 4; key++)
+	// Touch oldest key 1 plus keys 3..4 so key 2 is the true LRU entry.
+	for (long long k : { 1LL, 3LL, 4LL }) {
+		key = k;
 		REQUIRE(map.elem_lookup(&key) != nullptr);
+	}
 
-	// A fifth key evicts the LRU entry instead of failing.
+	// A fifth key evicts untouched key 2 while refreshed key 1 survives.
 	key = 5;
 	value = 50;
 	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
 	key = 1;
+	auto *kept = static_cast<long long *>(map.elem_lookup(&key));
+	REQUIRE(kept != nullptr);
+	REQUIRE(*kept == 10);
+	key = 2;
 	errno = 0;
 	REQUIRE(map.elem_lookup(&key) == nullptr);
 	REQUIRE(errno == ENOENT);
 
 	// lookup_and_delete returns the value and drops the entry.
-	key = 2;
+	key = 3;
 	REQUIRE(map.lookup_and_delete(&key, &out) == 0);
-	REQUIRE(out == 20);
+	REQUIRE(out == 30);
 	errno = 0;
 	REQUIRE(map.elem_lookup(&key) == nullptr);
 	REQUIRE(errno == ENOENT);
