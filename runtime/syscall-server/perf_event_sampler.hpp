@@ -865,6 +865,7 @@ class software_perf_event_sampler {
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else
 	void poll() {}
+	size_t drain_async_tail_calls() { return 0; }
 
     private:
 	bpf_attach_ctx ctx_;
