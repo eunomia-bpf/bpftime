@@ -917,10 +917,15 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 		p2 <<= 1;
 	bpftime_async_tail_call_ring::rule tmp
 		[bpftime_async_tail_call_ring::MAX_RULES];
-	if (bpftime_async_tail_call_ring::parse_rules(
-		    cfg.async_tail_call_rules, tmp,
-		    bpftime_async_tail_call_ring::MAX_RULES) == 0) {
-		SPDLOG_WARN("BPFTIME_ASYNC_TAIL_CALL has no valid rules: {}",
+	const uint32_t nr = bpftime_async_tail_call_ring::parse_rules(
+		cfg.async_tail_call_rules, tmp,
+		bpftime_async_tail_call_ring::MAX_RULES);
+	bool has_positive = false;
+	for (uint32_t i = 0; i < nr; ++i)
+		if (!tmp[i].negate)
+			has_positive = true;
+	if (!has_positive) {
+		SPDLOG_WARN("BPFTIME_ASYNC_EXEC has no positive rules: {}",
 			    cfg.async_tail_call_rules);
 		return;
 	}
@@ -937,7 +942,7 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules);
 	SPDLOG_INFO(
-		"Async tail_call enabled: rules='{}' ({} rules), queue={}, stack={}B, real_ncpu={}",
+		"Async exec enabled: rules='{}' ({} rules), queue={}, stack={}B, real_ncpu={}",
 		cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
 		async_tail_call_ring->capacity,
 		async_tail_call_ring->max_stack_bytes, real_ncpu);

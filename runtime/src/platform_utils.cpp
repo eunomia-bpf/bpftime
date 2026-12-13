@@ -15,6 +15,7 @@ constinit thread_local int current_bpf_cpu = BPF_CPU_OUTSIDE_EXEC;
 constinit thread_local int current_real_cpu = BPF_CPU_LAZY_UNSET;
 constinit thread_local bool current_bpf_vcpu_leased = false;
 constinit thread_local bool current_bpf_prefer_async = false;
+constinit thread_local bool current_bpf_async_excluded = false;
 constinit thread_local int current_async_slot = -1;
 constinit thread_local uint32_t current_async_hint = 0;
 constinit thread_local uint8_t current_async_tc_hits[16] = {};
@@ -155,12 +156,19 @@ uint8_t &bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept
 	return current_async_tc_hits[rule_idx & 15u];
 }
 
-bool bpftime_enter_bpf_exec(bool prefer_async_slot) noexcept
+bool bpftime_is_async_exec_excluded() noexcept
+{
+	return current_bpf_async_excluded;
+}
+
+bool bpftime_enter_bpf_exec(bool prefer_async_slot,
+			    bool async_excluded) noexcept
 {
 	if (current_bpf_cpu != BPF_CPU_OUTSIDE_EXEC)
 		return false;
 	current_bpf_cpu = BPF_CPU_LAZY_UNSET;
 	current_bpf_prefer_async = prefer_async_slot;
+	current_bpf_async_excluded = async_excluded;
 	current_async_slot = -1;
 	if (current_async_tc_dirty) {
 		__builtin_memset(current_async_tc_hits, 0,
@@ -184,6 +192,7 @@ void bpftime_leave_bpf_exec() noexcept
 		current_bpf_vcpu_leased = false;
 	}
 	current_bpf_prefer_async = false;
+	current_bpf_async_excluded = false;
 	current_real_cpu = BPF_CPU_LAZY_UNSET;
 	current_bpf_cpu = BPF_CPU_OUTSIDE_EXEC;
 }

@@ -80,9 +80,10 @@ struct bpftime_async_tail_call_ring {
 	static constexpr uint32_t MAX_CTX_BYTES = 320;
 
 	struct rule {
+		bool negate = false;
 		bool is_index = false;
 		int32_t prog_index = -1;
-		uint8_t nth = 1;
+		uint8_t nth = 0; // 0 = entry offload; 1..32 = N-th tail_call
 		char pattern[32]{};
 	};
 
@@ -158,26 +159,28 @@ struct bpftime_async_tail_call_ring {
 			for (; *end && *end != ','; ++end)
 				if (*end == ':')
 					colon = end;
+			bool negate = false;
+			if (*p == '!') {
+				negate = true;
+				++p;
+			}
 			const char *pe = colon ? colon : end;
 			while (pe > p && (pe[-1] == ' ' || pe[-1] == '\t'))
 				--pe;
-			uint8_t nth = 1;
+			bool has_nth = false;
+			unsigned long nth_val = 0;
 			if (colon && colon + 1 < end) {
-				unsigned long v = 0;
-				bool ok = false;
 				for (const char *q = colon + 1; q < end; ++q)
 					if (*q >= '0' && *q <= '9') {
-						v = v * 10 + (unsigned)(*q - '0');
-						ok = true;
+						nth_val = nth_val * 10 +
+							  (unsigned)(*q - '0');
+						has_nth = true;
 					}
-				if (ok)
-					nth = static_cast<uint8_t>(
-						std::clamp(v, 1UL, 32UL));
 			}
 			const size_t plen = static_cast<size_t>(pe - p);
 			if (plen > 0) {
 				rule &r = out[count] = {};
-				r.nth = nth;
+				r.negate = negate;
 				if (*p == '#' && plen > 1) {
 					int32_t idx = 0;
 					bool ok = true;
@@ -187,6 +190,9 @@ struct bpftime_async_tail_call_ring {
 					if (ok) {
 						r.is_index = true;
 						r.prog_index = idx;
+						r.nth = has_nth ?
+							static_cast<uint8_t>(std::clamp(nth_val, 1UL, 32UL)) :
+							1;
 						++count;
 					}
 				} else {
@@ -194,6 +200,9 @@ struct bpftime_async_tail_call_ring {
 						plen, sizeof(r.pattern) - 1);
 					std::memcpy(r.pattern, p, n);
 					r.pattern[n] = '\0';
+					r.nth = has_nth ?
+						static_cast<uint8_t>(std::clamp(nth_val, 0UL, 32UL)) :
+						0;
 					++count;
 				}
 			}
@@ -215,11 +224,45 @@ struct bpftime_async_tail_call_ring {
 			stack_storage.resize(size_t(capacity) * max_stack_bytes);
 	}
 
+	bool is_excluded(const char *prog_name,
+			 int32_t idx = -1) const noexcept
+	{
+		for (uint32_t i = 0; i < rule_count; ++i) {
+			if (!rules[i].negate)
+				continue;
+			if (rules[i].is_index) {
+				if (idx >= 0 && rules[i].prog_index == idx)
+					return true;
+			} else if (prog_name &&
+				   glob_match(rules[i].pattern, prog_name)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool matches_entry(const char *prog_name) const noexcept
+	{
+		if (!prog_name || is_excluded(prog_name, -1))
+			return false;
+		for (uint32_t i = 0; i < rule_count; ++i) {
+			if (!rules[i].negate && !rules[i].is_index &&
+			    rules[i].nth == 0 &&
+			    glob_match(rules[i].pattern, prog_name))
+				return true;
+		}
+		return false;
+	}
+
 	uint16_t match_rule_mask(const char *prog_name,
 				 int32_t idx) const noexcept
 	{
+		if (is_excluded(prog_name, idx))
+			return 0;
 		uint16_t m = 0;
 		for (uint32_t i = 0; i < rule_count; ++i) {
+			if (rules[i].negate || rules[i].nth == 0)
+				continue;
 			if (rules[i].is_index) {
 				if (rules[i].prog_index == idx)
 					m |= static_cast<uint16_t>(1u << i);

@@ -199,9 +199,12 @@ bpftime_prog::~bpftime_prog()
 
 bool bpftime_audit_async_tail_call_insns(const struct ebpf_inst *insns,
 					 size_t insn_cnt,
-					 bool &calls_tail_call) noexcept
+					 bool &calls_tail_call,
+					 bool *needs_stack_snapshot) noexcept
 {
 	calls_tail_call = false;
+	if (needs_stack_snapshot)
+		*needs_stack_snapshot = false;
 	if (!insns || insn_cnt == 0)
 		return false;
 	bool eligible = true;
@@ -218,16 +221,28 @@ bool bpftime_audit_async_tail_call_insns(const struct ebpf_inst *insns,
 			continue;
 		if (inst.imm == 12) { // bpf_tail_call
 			calls_tail_call = true;
+			if (needs_stack_snapshot)
+				*needs_stack_snapshot = true;
 			continue;
 		}
+		// Programs reading arbitrary target memory need a stack snapshot.
+		switch (inst.imm) {
+		case 4:   // probe_read
+		case 112: // probe_read_user
+		case 113: // probe_read_kernel
+		case 114: // probe_read_user_str
+		case 115: // probe_read_kernel_str
+			if (needs_stack_snapshot)
+				*needs_stack_snapshot = true;
+			break;
 		// Reject target-mutating, signal, target-stack-walk, and
-		// unforwarded identity/clock helpers so they always execute
-		// synchronously in the target process:
+		// unforwarded identity/attach-TLS helpers so they always
+		// execute synchronously in the target process:
 		// 15=get_current_uid_gid, 27=get_stackid, 36=probe_write_user,
 		// 58=override_return, 67=get_stack, 80=get_current_cgroup_id,
 		// 109=send_signal, 117=send_signal_thread,
-		// 125=ktime_get_boot_ns, 187=set_retval.
-		switch (inst.imm) {
+		// 125=ktime_get_boot_ns, 183=get_func_arg,
+		// 184=get_func_ret_id, 186=get_retval, 187=set_retval.
 		case 15:
 		case 27:
 		case 36:
@@ -237,6 +252,9 @@ bool bpftime_audit_async_tail_call_insns(const struct ebpf_inst *insns,
 		case 109:
 		case 117:
 		case 125:
+		case 183:
+		case 184:
+		case 186:
 		case 187:
 			eligible = false;
 			break;
@@ -254,6 +272,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	program_loaded = false;
 	async_tail_call_eligible = false;
 	calls_tail_call_helper = false;
+	async_needs_stack_snapshot = false;
 	cached_chain_state.store(0, std::memory_order_relaxed);
 	cached_may_trigger_state.store(0, std::memory_order_relaxed);
 	referenced_map_fds.clear();
@@ -282,7 +301,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
 		async_tail_call_eligible = bpftime_audit_async_tail_call_insns(
-			insns.data(), insns.size(), calls_tail_call_helper);
+			insns.data(), insns.size(), calls_tail_call_helper,
+			&async_needs_stack_snapshot);
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -395,27 +415,44 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	uint64_t val = 0;
 	int res = 0;
 	shm_write_window_guard shm_window;
-	bool prefer_async = false;
-	if (calls_tail_call_helper &&
-	    bpftime::current_perf_sample_override == nullptr &&
+	uint8_t async_flags = 0;
+	if (bpftime::current_perf_sample_override == nullptr &&
 	    bpftime_global_shm_is_initialized()) {
 		if (auto *ring = bpftime::shm_holder.global_shared_memory
 					 .get_async_tail_call_ring()) {
-			prefer_async = cached_may_trigger_async(
+			async_flags = cached_async_exec_flags(
 				ring->prog_array_gen.load(
 					std::memory_order_acquire),
-				[](const std::vector<int> &fds) noexcept {
-					return bpftime::shm_holder
-						.global_shared_memory
-						.prog_may_trigger_async_tail_call(
-							fds);
+				[](const bpftime_prog &p) noexcept -> uint8_t {
+					auto &shm = bpftime::shm_holder
+							    .global_shared_memory;
+					auto *r = shm.get_async_tail_call_ring();
+					if (!r)
+						return 0;
+					if (r->is_excluded(p.prog_name(), -1))
+						return 4u; // excluded
+					uint8_t f = 0;
+					if (p.get_prog_fd() >= 0 &&
+					    p.is_async_tail_call_eligible() &&
+					    r->matches_entry(p.prog_name()))
+						f |= 2u; // entry :0
+					if (p.does_call_tail_call() &&
+					    shm.prog_may_trigger_async_tail_call(
+						    p.get_referenced_map_fds()))
+						f |= 1u; // tail_call :N
+					return f;
 				});
 		}
 	}
+	const bool async_excluded = (async_flags & 4u) != 0;
+	const bool entry_async = (async_flags & 2u) != 0;
+	const bool prefer_async = !entry_async && (async_flags & 1u) != 0;
 	struct bpf_cpu_pin_guard {
 		bool outermost;
-		explicit bpf_cpu_pin_guard(bool prefer_async) noexcept
-			: outermost(bpftime_enter_bpf_exec(prefer_async))
+		explicit bpf_cpu_pin_guard(bool prefer_async,
+					   bool excluded) noexcept
+			: outermost(bpftime_enter_bpf_exec(prefer_async,
+							   excluded))
 		{
 		}
 		~bpf_cpu_pin_guard() noexcept
@@ -423,7 +460,13 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			if (outermost)
 				bpftime_leave_bpf_exec();
 		}
-	} cpu_pin(prefer_async);
+	} cpu_pin(prefer_async, async_excluded);
+	if (cpu_pin.outermost && entry_async &&
+	    bpftime_try_offload_async_exec(this, prog_fd, memory, memory_size,
+					   0)) {
+		*return_val = 0;
+		return 0;
+	}
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,
@@ -526,6 +569,7 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 	loaded_from_aot = true;
 	async_tail_call_eligible = false;
 	calls_tail_call_helper = false;
+	async_needs_stack_snapshot = false;
 	cached_chain_state.store(0, std::memory_order_relaxed);
 	cached_may_trigger_state.store(0, std::memory_order_relaxed);
 	referenced_map_fds.clear();

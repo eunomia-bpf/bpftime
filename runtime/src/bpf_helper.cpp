@@ -1474,6 +1474,19 @@ static bool async_tc_find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi,
 	return false;
 }
 
+static bool is_prog_async_eligible(const bpftime::bpftime_prog *prog,
+				   bpftime::bpftime_async_tail_call_ring *ring) noexcept
+{
+	if (!prog || !prog->is_async_tail_call_eligible())
+		return false;
+	if (prog->does_call_tail_call() &&
+	    !prog->cached_async_chain_eligible(
+		    ring->prog_array_gen.load(std::memory_order_acquire),
+		    &check_all_prog_arrays_async_eligible))
+		return false;
+	return true;
+}
+
 static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 					int to_call_fd, int idx,
 					const void *next_ctx,
@@ -1482,13 +1495,8 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	auto &shm = bpftime::shm_holder.global_shared_memory;
 	auto *ring = shm.get_async_tail_call_ring();
 	if (!ring || bpftime::current_perf_sample_override != nullptr ||
-	    !prog || !prog->is_async_tail_call_eligible() ||
-	    next_size > bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES)
-		return false;
-	if (prog->does_call_tail_call() &&
-	    !prog->cached_async_chain_eligible(
-		    ring->prog_array_gen.load(std::memory_order_acquire),
-		    &check_all_prog_arrays_async_eligible))
+	    bpftime_is_async_exec_excluded() ||
+	    !is_prog_async_eligible(prog, ring))
 		return false;
 	const uint16_t mask = ring->match_rule_mask(prog->prog_name(), idx);
 	if (mask == 0)
@@ -1504,9 +1512,32 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	}
 	if (!trigger)
 		return false;
+	if (!bpftime::bpftime_try_offload_async_exec(
+		    prog, to_call_fd, next_ctx, next_size,
+		    static_cast<uint8_t>(current_tail_call_depth)))
+		return false;
+	bpftime::current_thread_tail_call_ret = 0;
+	return true;
+}
+} // namespace
+} // extern "C"
+
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
+				    int target_prog_fd, const void *next_ctx,
+				    size_t next_size,
+				    uint8_t tail_call_depth) noexcept
+{
+	auto &shm = bpftime::shm_holder.global_shared_memory;
+	auto *ring = shm.get_async_tail_call_ring();
+	if (!ring || bpftime::current_perf_sample_override != nullptr ||
+	    target_prog_fd < 0 || !is_prog_async_eligible(prog, ring) ||
+	    next_size > bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES)
+		return false;
 
 	bool is_pt_regs_prog = false;
-	const auto &h = shm.get_handler(to_call_fd);
+	const auto &h = shm.get_handler(target_prog_fd);
 	if (std::holds_alternative<bpftime::bpf_prog_handler>(h)) {
 		const auto ptype =
 			std::get<bpftime::bpf_prog_handler>(h).type;
@@ -1549,10 +1580,10 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	if (next_ctx && next_size > 0)
 		memcpy(slot.ctx_buf, next_ctx, next_size);
 	slot.ctx_len = static_cast<uint32_t>(next_size);
-	slot.target_prog_fd = to_call_fd;
+	slot.target_prog_fd = target_prog_fd;
 	slot.pid = ti.pid;
 	slot.tid = ti.tid;
-	slot.tail_call_depth = static_cast<uint8_t>(current_tail_call_depth);
+	slot.tail_call_depth = tail_call_depth;
 	slot.ktime_ns = bpftime::bpftime_async_tail_call_ring::monotonic_ns();
 	slot.comm[0] = '\0';
 	(void)bpftime_get_current_comm(
@@ -1576,7 +1607,8 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 		memcpy(&sp, slot.ctx_buf + sp_off, 8);
 	slot.stack_rsp = sp;
 	uint32_t stack_len = 0;
-	if (is_pt_regs_prog && ring->max_stack_bytes > 0 && sp != 0) {
+	if (is_pt_regs_prog && prog->needs_async_stack_snapshot() &&
+	    ring->max_stack_bytes > 0 && sp != 0) {
 		uintptr_t copy_hi = 0;
 		if (sp >= ti.lo && sp < ti.hi) {
 			copy_hi = ti.hi;
@@ -1611,13 +1643,23 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	slot.executing = 0;
 	slot.ready.store(1, std::memory_order_release);
 	ring->enqueued.fetch_add(1, std::memory_order_relaxed);
-	bpftime::current_thread_tail_call_ret = 0;
 	errno = saved_errno;
 	in_push = false;
 	return true;
 }
-} // namespace
+} // namespace bpftime
+#else
+} // extern "C"
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *, int, const void *,
+				    size_t, uint8_t) noexcept
+{
+	return false;
+}
+} // namespace bpftime
 #endif
+extern "C" {
 
 uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 {

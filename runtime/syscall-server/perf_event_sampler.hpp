@@ -56,7 +56,7 @@ class software_perf_event_sampler {
 				const auto fb = r->sync_fallbacks.load(std::memory_order_relaxed);
 				const auto dead = r->dead_skipped.load(std::memory_order_relaxed);
 				if (enq || fb || dead)
-					SPDLOG_INFO("Async tail_call summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+					SPDLOG_INFO("Async exec summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
 						    enq, r->consumed.load(std::memory_order_relaxed), fb, dead);
 			}
 		}

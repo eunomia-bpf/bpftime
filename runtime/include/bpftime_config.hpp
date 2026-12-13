@@ -122,8 +122,10 @@ struct runtime_config {
 	uint64_t map_gpu_thread_count = 0;
 	bool has_map_gpu_thread_count = false;
 
-	// Optional out-of-process async bpf_tail_call offload:
-	// comma-separated "<glob_or_#index>:<nth>" rules (empty = disabled).
+	// Optional out-of-process async BPF execution offload (BPFTIME_ASYNC_EXEC):
+	// comma-separated "[!]<glob_or_#index>[:nth]" rules (empty = disabled;
+	// :0 / omitted on name = entry offload; :1..32 = N-th bpf_tail_call;
+	// leading '!' excludes matching programs from async offload).
 	char async_tail_call_rules[256] = "";
 	uint32_t async_tail_call_queue_size = 128;
 	uint32_t async_tail_call_stack_size = 16384;
