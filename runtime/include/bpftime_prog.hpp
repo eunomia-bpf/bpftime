@@ -54,26 +54,14 @@ class bpftime_prog {
 	bool cached_async_chain_eligible(uint64_t gen,
 					 bool (*compute)()) const noexcept
 	{
-		if (cached_chain_gen.load(std::memory_order_acquire) != gen) {
-			const bool ok = compute();
-			cached_chain_eligible.store(ok,
-						    std::memory_order_relaxed);
-			cached_chain_gen.store(gen, std::memory_order_release);
-			return ok;
-		}
-		return cached_chain_eligible.load(std::memory_order_relaxed);
-	}
-	uint16_t cached_async_rule_mask(const void *ring_id,
-					uint16_t (*compute)(const void *,
-							    const char *)) const noexcept
-	{
-		if (cached_async_ring.load(std::memory_order_acquire) != ring_id) {
-			const uint16_t m = compute(ring_id, name.c_str());
-			cached_async_mask.store(m, std::memory_order_relaxed);
-			cached_async_ring.store(ring_id, std::memory_order_release);
-			return m;
-		}
-		return cached_async_mask.load(std::memory_order_relaxed);
+		const uint64_t s =
+			cached_chain_state.load(std::memory_order_acquire);
+		if ((s >> 1) == gen)
+			return (s & 1ULL) != 0;
+		const bool ok = compute();
+		cached_chain_state.store((gen << 1) | (ok ? 1ULL : 0ULL),
+					 std::memory_order_release);
+		return ok;
 	}
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name);
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name,
@@ -146,10 +134,7 @@ class bpftime_prog {
 	bool loaded_from_aot = false;
 	bool async_tail_call_eligible = false;
 	bool calls_tail_call_helper = false;
-	mutable std::atomic<const void *> cached_async_ring{ nullptr };
-	mutable std::atomic<uint16_t> cached_async_mask{ 0 };
-	mutable std::atomic<uint64_t> cached_chain_gen{ 0 };
-	mutable std::atomic<bool> cached_chain_eligible{ false };
+	mutable std::atomic<uint64_t> cached_chain_state{ 0 };
 	std::map<unsigned, bool> signal_safe_helpers;
 	// Indices of all helpers registered into the VM (via
 	// bpftime_prog_register_raw_helper). Used to reject programs calling

@@ -37,10 +37,9 @@ int bpftime_get_perf_output_cpu();
 int bpftime_get_current_cpu();
 int bpftime_possible_cpus();
 int bpftime_vcpu_slot_count();
-int bpftime_current_leased_vcpu() noexcept;
-bool bpftime_is_vcpu_lease_exhausted() noexcept;
+int bpftime_claim_or_get_async_slot() noexcept;
 uint8_t &bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
-bool bpftime_enter_bpf_exec() noexcept;
+bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
 void bpftime_leave_bpf_exec() noexcept;
 
 struct scoped_async_vcpu_override {

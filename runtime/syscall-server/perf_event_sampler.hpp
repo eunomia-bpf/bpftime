@@ -50,21 +50,14 @@ class software_perf_event_sampler {
 	~software_perf_event_sampler()
 	{
 		if (bpftime_global_shm_is_initialized()) {
-			if (auto *ring = shm_holder.global_shared_memory
-						 .get_async_tail_call_ring()) {
-				const uint64_t enq = ring->enqueued.load(
-					std::memory_order_relaxed);
-				const uint64_t con = ring->consumed.load(
-					std::memory_order_relaxed);
-				const uint64_t fb = ring->sync_fallbacks.load(
-					std::memory_order_relaxed);
-				const uint64_t dead = ring->dead_skipped.load(
-					std::memory_order_relaxed);
-				if (enq > 0 || fb > 0 || dead > 0) {
-					SPDLOG_INFO(
-						"Async tail_call summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
-						enq, con, fb, dead);
-				}
+			if (auto *r = shm_holder.global_shared_memory
+					      .get_async_tail_call_ring()) {
+				const auto enq = r->enqueued.load(std::memory_order_relaxed);
+				const auto fb = r->sync_fallbacks.load(std::memory_order_relaxed);
+				const auto dead = r->dead_skipped.load(std::memory_order_relaxed);
+				if (enq || fb || dead)
+					SPDLOG_INFO("Async tail_call summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+						    enq, r->consumed.load(std::memory_order_relaxed), fb, dead);
 			}
 		}
 		close_all();
@@ -741,88 +734,97 @@ class software_perf_event_sampler {
 		current_perf_sample_override = prev_ov;
 	}
 
-	size_t drain_async_tail_calls_locked()
+	size_t drain_async_tail_calls_locked() noexcept
 	{
-		auto &shm = shm_holder.global_shared_memory;
-		auto *ring = shm.get_async_tail_call_ring();
+		auto *ring =
+			shm_holder.global_shared_memory.get_async_tail_call_ring();
 		if (!ring)
 			return 0;
-		if (!ring->consumer_lock.try_lock())
-			return 0;
-		struct consumer_unlock_guard {
-			robust_shm_recovering_mutex &m;
-			~consumer_unlock_guard() { m.unlock(); }
-		} lock_guard{ ring->consumer_lock };
-		(void)ring->recover_crashed_consumer();
+		ring->last_drain_ns.store(
+			bpftime_async_tail_call_ring::monotonic_ns(),
+			std::memory_order_release);
 		size_t drained = 0;
-		uint64_t pos = 0;
-		while (drained < ring->capacity &&
-		       ring->peek_ready(pos, atc_stalled_pos_,
-					atc_stalled_since_)) {
-			const uint32_t idx =
-				static_cast<uint32_t>(pos & ring->mask);
+		for (uint32_t i = 0; i < ring->capacity; ++i) {
+			const uint32_t idx = (atc_cursor_++) & ring->mask;
 			auto &slot = ring->slots[idx];
-			const int32_t prog_fd = slot.target_prog_fd;
-			const int32_t vcpu =
-				slot.vcpu.load(std::memory_order_acquire);
-			ring->active_vcpu.store(vcpu, std::memory_order_relaxed);
-			ring->active_pos.store(pos, std::memory_order_release);
-			bpftime_prog *prog = ctx_.find_instantiated_prog(prog_fd);
-			if (!prog) {
-				(void)ctx_.instantiate_progs_from_handlers(
-					bpftime_get_runtime_config());
-				prog = ctx_.find_instantiated_prog(prog_fd);
+			if (slot.ready.load(std::memory_order_acquire) == 0)
+				continue;
+			if (!slot.lock.try_lock())
+				continue;
+			if (slot.ready.load(std::memory_order_acquire) == 0) {
+				slot.lock.unlock();
+				continue;
 			}
-			if (prog && slot.ctx_len > 0) {
-				uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
-				std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
-				perf_sample_override ov{
-					slot.pid,
-					slot.tid,
-					slot.fsbase,
-					slot.stack_rsp,
-					slot.stack_len ? ring->stack_buf(idx) :
-							 nullptr,
-					slot.stack_len,
-					slot.comm[0] ? slot.comm : nullptr,
-					slot.ktime_ns,
-					slot.has_cookie != 0,
-					slot.attach_cookie,
-					slot.func_ip
-				};
-				const auto *prev_ov = current_perf_sample_override;
-				current_perf_sample_override = &ov;
-				{
-					scoped_async_vcpu_override vcpu_guard(vcpu);
+			if (slot.executing != 0) {
+				// A previous collector died mid-continuation.
+				slot.executing = 0;
+				slot.ready.store(0, std::memory_order_release);
+				slot.lock.unlock();
+				ring->dead_skipped.fetch_add(
+					1, std::memory_order_relaxed);
+				continue;
+			}
+			slot.executing = 1;
+			try {
+				bpftime_prog *prog = ctx_.find_instantiated_prog(
+					slot.target_prog_fd);
+				if (!prog) {
+					(void)ctx_.instantiate_progs_from_handlers(
+						bpftime_get_runtime_config());
+					prog = ctx_.find_instantiated_prog(
+						slot.target_prog_fd);
+				}
+				if (prog && slot.ctx_len > 0) {
+					uint8_t ctx_copy
+						[bpftime_async_tail_call_ring::
+							 MAX_CTX_BYTES];
+					std::memcpy(ctx_copy, slot.ctx_buf,
+						    slot.ctx_len);
+					perf_sample_override ov{
+						slot.pid,
+						slot.tid,
+						slot.fsbase,
+						slot.stack_rsp,
+						slot.stack_len ?
+							ring->stack_buf(idx) :
+							nullptr,
+						slot.stack_len,
+						slot.comm[0] ? slot.comm :
+							       nullptr,
+						slot.ktime_ns,
+						slot.has_cookie != 0,
+						slot.attach_cookie,
+						slot.func_ip
+					};
+					struct ov_guard_t {
+						const perf_sample_override *prev;
+						explicit ov_guard_t(
+							const perf_sample_override *cur) noexcept
+							: prev(current_perf_sample_override)
+						{
+							current_perf_sample_override = cur;
+						}
+						~ov_guard_t() noexcept
+						{
+							current_perf_sample_override = prev;
+						}
+					} ov_guard(&ov);
+					scoped_async_vcpu_override vcpu_guard(
+						static_cast<int>(
+							ring->real_ncpu + idx));
 					scoped_async_tail_call_depth depth_guard(
 						slot.tail_call_depth);
 					uint64_t ret = 0;
 					(void)prog->bpftime_prog_exec(
 						ctx_copy, slot.ctx_len, &ret);
 				}
-				current_perf_sample_override = prev_ov;
+			} catch (...) {
 			}
-			ring->clear_vcpu_in_flight(vcpu, pos);
-			ring->release_consumed(pos);
-			ring->active_pos.store(
-				bpftime_async_tail_call_ring::INVALID_POS,
-				std::memory_order_release);
-			ring->active_vcpu.store(-1, std::memory_order_relaxed);
+			slot.executing = 0;
+			slot.ready.store(0, std::memory_order_release);
+			slot.lock.unlock();
+			ring->consumed.fetch_add(1, std::memory_order_relaxed);
 			++drained;
-		}
-		if (drained > 0) {
-			const auto now = std::chrono::steady_clock::now();
-			if (!has_atc_log_ ||
-			    now - last_atc_log_ >= std::chrono::seconds(30)) {
-				has_atc_log_ = true;
-				last_atc_log_ = now;
-				SPDLOG_INFO(
-					"Async tail_call stats: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
-					ring->enqueued.load(std::memory_order_relaxed),
-					ring->consumed.load(std::memory_order_relaxed),
-					ring->sync_fallbacks.load(std::memory_order_relaxed),
-					ring->dead_skipped.load(std::memory_order_relaxed));
-			}
 		}
 		return drained;
 	}
@@ -883,10 +885,8 @@ class software_perf_event_sampler {
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
-	bool has_polled_ = false, has_reconciled_ = false, has_atc_log_ = false;
-	uint64_t atc_stalled_pos_ = bpftime_async_tail_call_ring::INVALID_POS;
-	std::chrono::steady_clock::time_point atc_stalled_since_{};
-	std::chrono::steady_clock::time_point last_atc_log_{};
+	bool has_polled_ = false, has_reconciled_ = false;
+	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else
 	void poll() {}

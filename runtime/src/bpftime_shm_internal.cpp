@@ -908,26 +908,13 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 	const auto &cfg = get_runtime_config();
 	if (!vcpu_locks || cfg.async_tail_call_rules[0] == '\0')
 		return;
-	const uint32_t real_ncpu =
-		static_cast<uint32_t>(bpftime_possible_cpus());
-	if (real_ncpu >= static_cast<uint32_t>(BPFTIME_MAX_CPU_COUNT)) {
-		SPDLOG_WARN(
-			"Async tail_call disabled: real CPU count {} reaches max vCPU limit {}",
-			real_ncpu, BPFTIME_MAX_CPU_COUNT);
-		return;
-	}
-	const uint32_t avail =
-		static_cast<uint32_t>(BPFTIME_MAX_CPU_COUNT) - real_ncpu;
-	uint32_t cap = std::min(cfg.async_tail_call_queue_size, avail);
-	uint32_t p2 = 1;
+	const uint32_t real_ncpu = vcpu_locks->ncpu;
+	const uint32_t cap = std::min(
+		cfg.async_tail_call_queue_size,
+		bpftime_async_tail_call_ring::MAX_CAPACITY);
+	uint32_t p2 = 16;
 	while ((p2 << 1) <= cap)
 		p2 <<= 1;
-	if (p2 < 16) {
-		SPDLOG_WARN(
-			"Async tail_call disabled: insufficient vCPU headroom ({})",
-			avail);
-		return;
-	}
 	bpftime_async_tail_call_ring::rule tmp
 		[bpftime_async_tail_call_ring::MAX_RULES];
 	if (bpftime_async_tail_call_ring::parse_rules(
@@ -941,19 +928,19 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 		find_or_create ?
 			shm_find_or_construct<bpftime_async_tail_call_ring>(
 				segment, "bpftime_async_tail_call_ring",
-				segment, p2, cfg.async_tail_call_stack_size,
+				segment, real_ncpu, p2,
+				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules) :
 			shm_construct<bpftime_async_tail_call_ring>(
 				segment, "bpftime_async_tail_call_ring",
-				segment, p2, cfg.async_tail_call_stack_size,
+				segment, real_ncpu, p2,
+				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules);
-	vcpu_locks->ncpu = real_ncpu + async_tail_call_ring->capacity;
 	SPDLOG_INFO(
-		"Async tail_call enabled: rules='{}' ({} rules), queue={}, stack={}B, vcpus={} (real={} + async={})",
+		"Async tail_call enabled: rules='{}' ({} rules), queue={}, stack={}B, real_ncpu={}",
 		cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
 		async_tail_call_ring->capacity,
-		async_tail_call_ring->max_stack_bytes, vcpu_locks->ncpu,
-		real_ncpu, async_tail_call_ring->capacity);
+		async_tail_call_ring->max_stack_bytes, real_ncpu);
 }
 
 bool bpftime_shm::all_prog_arrays_async_eligible() const noexcept
@@ -1490,22 +1477,9 @@ bpftime::bpftime_shm::~bpftime_shm()
 		set_enable_mock(false);
 	} catch (...) {
 	}
-	// The segment goes away with this object; clear every segment-backed
-	// pointer so a destroyed union member never leaves dangling addresses.
-	manager = nullptr;
-	runtime_config = nullptr;
-	injected_pids = nullptr;
-	alive_syscall_server_pids = nullptr;
-	epoch_state = nullptr;
+	// The segment goes away with this object; leases must not touch it.
 	vcpu_locks = nullptr;
 	async_tail_call_ring = nullptr;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	cuda_comm_shared_mem = nullptr;
-#endif
-#if BPFTIME_ENABLE_MPK
-	is_mpk_init = false;
-	pkey = 0;
-#endif
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}

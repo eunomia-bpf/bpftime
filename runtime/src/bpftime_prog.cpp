@@ -384,8 +384,8 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	shm_write_window_guard shm_window;
 	struct bpf_cpu_pin_guard {
 		bool outermost;
-		bpf_cpu_pin_guard() noexcept
-			: outermost(bpftime_enter_bpf_exec())
+		explicit bpf_cpu_pin_guard(bool prefer_async) noexcept
+			: outermost(bpftime_enter_bpf_exec(prefer_async))
 		{
 		}
 		~bpf_cpu_pin_guard() noexcept
@@ -393,7 +393,10 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			if (outermost)
 				bpftime_leave_bpf_exec();
 		}
-	} cpu_pin;
+	} cpu_pin(calls_tail_call_helper &&
+		  bpftime::current_perf_sample_override == nullptr &&
+		  bpftime::shm_holder.global_shared_memory
+			  .has_async_tail_call_ring());
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,

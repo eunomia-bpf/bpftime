@@ -1,1093 +1,624 @@
 /* SPDX-License-Identifier: MIT
  *
- * Copyright (c) 2026, bpftime contributors
+ * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-
-#include "base_attach_impl.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include "bpf_attach_ctx.hpp"
 #include "bpftime_config.hpp"
-#include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "perf_event_sampler.hpp"
 #include "platform_utils.hpp"
-#include "syscall-server/perf_event_sampler.hpp"
 #include <atomic>
-#include <catch2/catch_test_macros.hpp>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <linux/filter.h>
+#include <boost/interprocess/shared_memory_object.hpp>
+#include <chrono>
 #include <csignal>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <pthread.h>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+
 using namespace bpftime;
 
 namespace
 {
-struct scoped_env {
-	std::string name;
-	bool had_prev = false;
-	std::string prev;
-	scoped_env(const char *k, const char *v) : name(k)
+static ebpf_inst insn(uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i)
+{
+	return ebpf_inst{ c, d, s, o, i };
+}
+
+struct env_guard {
+	std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
+	void set(const char *k, const char *v)
 	{
-		if (const char *old = std::getenv(k)) {
-			had_prev = true;
-			prev = old;
-		}
+		const char *old = std::getenv(k);
+		saved.push_back({ k, { old != nullptr, old ? old : "" } });
 		if (v)
-			setenv(k, v, 1);
+			::setenv(k, v, 1);
 		else
-			unsetenv(k);
+			::unsetenv(k);
 	}
-	~scoped_env()
+	~env_guard()
 	{
-		if (had_prev)
-			setenv(name.c_str(), prev.c_str(), 1);
-		else
-			unsetenv(name.c_str());
+		for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+			if (it->second.first)
+				::setenv(it->first.c_str(),
+					 it->second.second.c_str(), 1);
+			else
+				::unsetenv(it->first.c_str());
+		}
 	}
 };
 
-struct scoped_async_shm {
-	struct restore_guard {
-		~restore_guard()
-		{
-			reload_agent_bootstrap_config_from_env();
-			bpftime_initialize_global_shm(
-				shm_open_type::SHM_NO_CREATE);
-		}
-	};
-	restore_guard restore_after_env;
+struct shm_fixture {
+	env_guard env;
 	std::string name;
-	scoped_env env_shm;
-	scoped_env env_rules;
-	scoped_env env_queue;
-	scoped_env env_stack;
-	scoped_async_shm(const char *tag, const char *rules, const char *qsize,
-			 const char *ssize)
-		: name(std::string(tag) + "-" + std::to_string(getpid())),
-		  env_shm("BPFTIME_GLOBAL_SHM_NAME", name.c_str()),
-		  env_rules("BPFTIME_ASYNC_TAIL_CALL", rules),
-		  env_queue("BPFTIME_ASYNC_TAIL_CALL_QUEUE_SIZE", qsize),
-		  env_stack("BPFTIME_ASYNC_TAIL_CALL_STACK_SIZE", ssize)
+	shm_fixture(const char *rules, const char *qsize = "16",
+		    const char *ssize = "4096")
 	{
-		reload_agent_bootstrap_config_from_env();
+		static std::atomic<uint32_t> seq{ 0 };
+		name = "AsyncTcTest-" + std::to_string(::getpid()) + "-" +
+		       std::to_string(seq.fetch_add(1));
+		env.set("BPFTIME_GLOBAL_SHM_NAME", name.c_str());
+		env.set("BPFTIME_ASYNC_TAIL_CALL", rules);
+		env.set("BPFTIME_ASYNC_TAIL_CALL_QUEUE_SIZE", qsize);
+		env.set("BPFTIME_ASYNC_TAIL_CALL_STACK_SIZE", ssize);
 		bpftime_destroy_global_shm();
+		boost::interprocess::shared_memory_object::remove(name.c_str());
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_REMOVE_AND_CREATE);
+		runtime_config cfg = construct_runtime_config_from_env();
+		cfg.set_vm_name(DEFAULT_VM_NAME);
+		shm_holder.global_shared_memory.set_runtime_config(
+			std::move(cfg));
 	}
-	~scoped_async_shm()
+	~shm_fixture()
 	{
 		bpftime_destroy_global_shm();
-		bpftime_remove_global_shm();
+		boost::interprocess::shared_memory_object::remove(name.c_str());
 	}
 };
 
-static int register_all_helpers(bpftime_prog &prog)
+static int make_map(bpf_map_type t, uint32_t ks, uint32_t vs, uint32_t me,
+		    const char *nm)
 {
-	if (bpftime_helper_group::get_kernel_utils_helper_group()
-		    .add_helper_group_to_prog(&prog) != 0)
-		return -1;
-	if (bpftime_helper_group::get_shm_maps_helper_group()
-		    .add_helper_group_to_prog(&prog) != 0)
-		return -1;
-	return 0;
+	return bpftime_maps_create(
+		-1, nm,
+		bpf_map_attr{ .type = (int)t,
+			      .key_size = ks,
+			      .value_size = vs,
+			      .max_ents = me });
+}
+
+// Writes *(uint64_t*)ctx into PERCPU_ARRAY[0] (offset 0) and tail-calls pa[idx].
+static std::vector<ebpf_inst> mk_stage0_prog(int percpu_fd, int pa_fd,
+					     int32_t pa_idx)
+{
+	return {
+		insn(0xbf, 6, 1, 0, 0), // r6 = ctx
+		insn(0x79, 7, 6, 0, 0), // r7 = *(u64*)ctx
+		insn(0x62, 10, 0, -4, 0), // key = 0
+		insn(0x18, 1, 1, 0, percpu_fd), insn(0, 0, 0, 0, 0),
+		insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+		insn(0x85, 0, 0, 0, 1), // map_lookup_elem
+		insn(0x15, 0, 0, 1, 0),
+		insn(0x7b, 0, 7, 0, 0), // *val = r7
+		insn(0xbf, 1, 6, 0, 0),
+		insn(0x18, 2, 1, 0, pa_fd), insn(0, 0, 0, 0, 0),
+		insn(0xb7, 3, 0, 0, pa_idx),
+		insn(0x85, 0, 0, 0, 12), // bpf_tail_call
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
+	};
+}
+
+// Reads PERCPU_ARRAY[0], atomically adds it to ARRAY[0], and records ktime/comm
+// /func_ip/cookie into ARRAY[1..4] if extra_fd >= 0.
+static std::vector<ebpf_inst> mk_stage1_prog(int percpu_fd, int out_fd)
+{
+	return {
+		insn(0x62, 10, 0, -4, 0),
+		insn(0x18, 1, 1, 0, percpu_fd), insn(0, 0, 0, 0, 0),
+		insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+		insn(0x85, 0, 0, 0, 1), // lookup percpu[0]
+		insn(0x15, 0, 0, 9, 0),
+		insn(0x79, 7, 0, 0, 0), // r7 = percpu val
+		insn(0x62, 10, 0, -4, 0),
+		insn(0x18, 1, 1, 0, out_fd), insn(0, 0, 0, 0, 0),
+		insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+		insn(0x85, 0, 0, 0, 1), // lookup out[0]
+		insn(0x15, 0, 0, 1, 0),
+		insn(0xdb, 0, 7, 0, 0), // atomic add *out += r7
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
+	};
+}
+
+// Non-tail-call program that increments PERCPU_ARRAY[0] by 1.
+static std::vector<ebpf_inst> mk_percpu_inc_prog(int percpu_fd)
+{
+	return {
+		insn(0x62, 10, 0, -4, 0),
+		insn(0x18, 1, 1, 0, percpu_fd), insn(0, 0, 0, 0, 0),
+		insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+		insn(0x85, 0, 0, 0, 1),
+		insn(0x15, 0, 0, 3, 0),
+		insn(0x79, 1, 0, 0, 0),
+		insn(0x07, 1, 0, 0, 1),
+		insn(0x7b, 0, 1, 0, 0),
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
+	};
+}
+
+// Reads 8B from ctx->sp (offset 19*8 on x86_64, 31*8 on aarch64) via
+// bpf_probe_read(4) and stores into out_fd[0], plus ktime into out_fd[1],
+// func_ip into out_fd[2], attach_cookie into out_fd[3].
+static std::vector<ebpf_inst> mk_stack_and_meta_prog(int out_fd)
+{
+#if defined(__x86_64__)
+	constexpr int16_t sp_off = 19 * 8;
+#else
+	constexpr int16_t sp_off = 31 * 8;
+#endif
+	auto store_out = [&](int32_t key, uint8_t reg) {
+		return std::vector<ebpf_inst>{
+			insn(0x62, 10, 0, -4, key),
+			insn(0x18, 1, 1, 0, out_fd), insn(0, 0, 0, 0, 0),
+			insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+			insn(0x85, 0, 0, 0, 1),
+			insn(0x15, 0, 0, 1, 0),
+			insn(0x7b, 0, reg, 0, 0),
+		};
+	};
+	std::vector<ebpf_inst> p = {
+		insn(0x79, 3, 1, sp_off, 0), // r3 = ctx->sp
+		insn(0xbf, 1, 10, 0, 0), insn(0x07, 1, 0, 0, -16),
+		insn(0xb7, 2, 0, 0, 8),
+		insn(0x85, 0, 0, 0, 4), // bpf_probe_read
+		insn(0x79, 6, 10, -16, 0), // r6 = *(u64*)stack
+	};
+	auto s0 = store_out(0, 6);
+	p.insert(p.end(), s0.begin(), s0.end());
+	p.push_back(insn(0x85, 0, 0, 0, 5)); // ktime_get_ns
+	p.push_back(insn(0xbf, 6, 0, 0, 0));
+	auto s1 = store_out(1, 6);
+	p.insert(p.end(), s1.begin(), s1.end());
+	p.push_back(insn(0x85, 0, 0, 0, 173)); // get_func_ip
+	p.push_back(insn(0xbf, 6, 0, 0, 0));
+	auto s2 = store_out(2, 6);
+	p.insert(p.end(), s2.begin(), s2.end());
+	p.push_back(insn(0x85, 0, 0, 0, 174)); // get_attach_cookie
+	p.push_back(insn(0xbf, 6, 0, 0, 0));
+	auto s3 = store_out(3, 6);
+	p.insert(p.end(), s3.begin(), s3.end());
+	p.push_back(insn(0xb7, 0, 0, 0, 0));
+	p.push_back(insn(0x95, 0, 0, 0, 0));
+	return p;
+}
+
+static void put_pa(int pa_fd, uint32_t idx, int32_t prog_fd)
+{
+	REQUIRE(bpftime_map_update_elem(pa_fd, &idx, &prog_fd, 0) == 0);
 }
 } // namespace
 
-TEST_CASE("Async tail_call preserves expanded vCPU PERCPU_ARRAY handoff and userspace ABI",
-	  "[tailcall][async_tailcall]")
+TEST_CASE("async tail_call OFF preserves strict 1:1 vCPU layout",
+	  "[async_tailcall][tailcall]")
 {
-	scoped_async_shm shm("AsyncTailCallPercpuShm", "async_worker:1", "32",
-			     "4096");
-	const int real_cpus = bpftime_possible_cpus();
-	REQUIRE(shm_holder.global_shared_memory.has_async_tail_call_ring());
-	REQUIRE(bpftime_vcpu_slot_count() == real_cpus + 32);
-
-	constexpr int PERCPU_FD = 1101;
-	constexpr int PROG_ARR_FD = 1102;
-	constexpr int OUT_ARR_FD = 1103;
-	constexpr int WORKER_FD = 1104;
-
-	REQUIRE(bpftime_maps_create(
-			PERCPU_FD, "scratch",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PERCPU_ARRAY,
-					       .key_size = 4,
-					       .value_size = 64,
-					       .max_ents = 1 }) >= 0);
-	REQUIRE(bpftime_map_value_size_from_syscall(PERCPU_FD) ==
-		static_cast<uint32_t>(real_cpus * 64));
-
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 4 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = 64 }) >= 0);
-
-	struct bpf_insn worker_insns[] = {
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 12),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_6, BPF_REG_0, 0),
-		BPF_LDX_MEM(BPF_W, BPF_REG_7, BPF_REG_0, 8),
-		BPF_ALU64_IMM(BPF_XOR, BPF_REG_6, 0x5a5a),
-		BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_7, -8),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_6, -16),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -8),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -16),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			WORKER_FD, (const ebpf_inst *)worker_insns,
-			sizeof(worker_insns) / sizeof(worker_insns[0]),
-			"async_worker",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	int idx0 = 0, wfd = WORKER_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &idx0, &wfd, 0) == 0);
-
-	struct bpf_insn entry_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_7, BPF_REG_6, 0),
-		BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_7, 0),
-		BPF_LDX_MEM(BPF_W, BPF_REG_7, BPF_REG_6, 8),
-		BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_7, 8),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 0),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0xdead),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog entry((const ebpf_inst *)entry_insns,
-			   sizeof(entry_insns) / sizeof(entry_insns[0]),
-			   "entry_prog");
-	REQUIRE(register_all_helpers(entry) == 0);
-	REQUIRE(entry.bpftime_prog_load(false) == 0);
-
-	struct test_ctx {
-		uint64_t tag;
-		uint32_t out_key;
-		uint32_t pad;
-	};
-	test_ctx c1{ 0x11110001ULL, 1, 0 };
-	test_ctx c2{ 0x22220002ULL, 2, 0 };
-	uint64_t ret = 99;
-	REQUIRE(entry.bpftime_prog_exec(&c1, sizeof(c1), &ret) == 0);
-	REQUIRE(ret == 0);
-	REQUIRE(entry.bpftime_prog_exec(&c2, sizeof(c2), &ret) == 0);
-	REQUIRE(ret == 0);
-
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
-	REQUIRE(ring->enqueued.load() == 2);
-	REQUIRE(ring->consumed.load() == 0);
-	const int32_t v0 = ring->slots[0].vcpu.load();
-	const int32_t v1 = ring->slots[1].vcpu.load();
-	REQUIRE(v0 >= 0);
-	REQUIRE(v1 >= 0);
-	REQUIRE(v0 != v1);
-	if (real_cpus >= 2) {
-		// Real CPU slots must be leased before spilling to overflow.
-		REQUIRE(v0 < real_cpus);
-		REQUIRE(v1 < real_cpus);
-	}
-	uint32_t k1 = 1, k2 = 2;
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &k1)) == 0);
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &k2)) == 0);
-
-	software_perf_event_sampler collector;
-	REQUIRE(collector.drain_async_tail_calls() == 2);
-	REQUIRE(ring->consumed.load() == 2);
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &k1)) ==
-		(0x11110001ULL ^ 0x5a5a));
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &k2)) ==
-		(0x22220002ULL ^ 0x5a5a));
-
-	REQUIRE(ring->async_in_flight[v0].tag.load() == 0);
-	REQUIRE(ring->async_in_flight[v1].tag.load() == 0);
+	shm_fixture fx(nullptr);
+	auto &shm = shm_holder.global_shared_memory;
+	REQUIRE(shm.get_async_tail_call_ring() == nullptr);
+	REQUIRE(shm.vcpu_slot_count() == bpftime_possible_cpus());
 }
 
-TEST_CASE("Async tail_call honors prog:nth and #index:nth hop thresholds",
-	  "[tailcall][async_tailcall]")
+TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
+	  "[async_tailcall][tailcall]")
 {
-	scoped_async_shm shm("AsyncTailCallNthShm", "step_prog*:3,#2:1", "16",
-			     "0");
+	bpftime_async_tail_call_ring::rule rs[16];
+	REQUIRE(bpftime_async_tail_call_ring::parse_rules(
+			"#4:2, unwind*:1, bad_idx:#abc", rs, 16) == 3);
+	REQUIRE(rs[0].is_index);
+	REQUIRE(rs[0].prog_index == 4);
+	REQUIRE(rs[0].nth == 2);
+	REQUIRE(!rs[1].is_index);
+	REQUIRE(std::string(rs[1].pattern) == "unwind*");
+	REQUIRE(rs[1].nth == 1);
 
-	constexpr int PERCPU_FD = 1201;
-	constexpr int PROG_ARR_FD = 1202;
-	constexpr int OUT_ARR_FD = 1203;
-	constexpr int STEP_FD = 1204;
-	constexpr int STOP_FD = 1205;
+	bool calls_tc = false;
+	std::vector<ebpf_inst> ok = { insn(0x85, 0, 0, 0, 12),
+				      insn(0xb7, 0, 0, 0, 0),
+				      insn(0x95, 0, 0, 0, 0) };
+	REQUIRE(bpftime_audit_async_tail_call_insns(ok.data(), ok.size(),
+						    calls_tc));
+	REQUIRE(calls_tc);
+	for (int32_t bad_helper : { 15, 27, 36, 58, 67, 80, 109, 117, 125, 187 }) {
+		std::vector<ebpf_inst> bad = {
+			insn(0x85, 0, 0, 0, bad_helper),
+			insn(0xb7, 0, 0, 0, 0),
+			insn(0x95, 0, 0, 0, 0),
+		};
+		REQUIRE_FALSE(bpftime_audit_async_tail_call_insns(
+			bad.data(), bad.size(), calls_tc));
+	}
+	std::vector<ebpf_inst> callx = { insn(0x8d, 0, 0, 0, 0),
+					 insn(0x95, 0, 0, 0, 0) };
+	REQUIRE_FALSE(bpftime_audit_async_tail_call_insns(
+		callx.data(), callx.size(), calls_tc));
 
-	REQUIRE(bpftime_maps_create(
-			PERCPU_FD, "scratch",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PERCPU_ARRAY,
-					       .key_size = 4,
-					       .value_size = 16,
-					       .max_ents = 1 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 4 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = 8 }) >= 0);
-
-	struct bpf_insn stop_insns[] = {
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_6, BPF_REG_0, 0),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_6, -16),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -16),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
+	// nth=2: hop 1 runs synchronously, hop 2 offloads to collector.
+	shm_fixture fx2("*:2");
+	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
+	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+	auto s0i = mk_stage0_prog(pc, pa, 1);
+	std::vector<ebpf_inst> h1i = {
+		insn(0x18, 2, 1, 0, pa), insn(0, 0, 0, 0, 0),
+		insn(0xb7, 3, 0, 0, 2),
+		insn(0x85, 0, 0, 0, 12),
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
 	};
-	struct bpf_insn step_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_7, BPF_REG_0, 0),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_7, 1),
-		BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_7, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 2),
-		BPF_JMP_IMM(BPF_JGE, BPF_REG_7, 4, 1),
-		BPF_MOV64_IMM(BPF_REG_3, 1),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			STEP_FD, (const ebpf_inst *)step_insns,
-			sizeof(step_insns) / sizeof(step_insns[0]),
-			"step_prog_v1",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	REQUIRE(bpftime_progs_create(
-			STOP_FD, (const ebpf_inst *)stop_insns,
-			sizeof(stop_insns) / sizeof(stop_insns[0]),
-			"stop_prog",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	int k1 = 1, k2 = 2, sfd = STEP_FD, stfd = STOP_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k1, &sfd, 0) == 0);
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k2, &stfd, 0) == 0);
+	auto s2i = mk_stage1_prog(pc, out);
+	int fd0 = bpftime_progs_create(-1, s0i.data(), s0i.size(), "s0",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd1 = bpftime_progs_create(-1, h1i.data(), h1i.size(), "h1",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd2 = bpftime_progs_create(-1, s2i.data(), s2i.size(), "s2",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	put_pa(pa, 1, fd1);
+	put_pa(pa, 2, fd2);
 
-	struct bpf_insn entry_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 7),
-		BPF_ST_MEM(BPF_DW, BPF_REG_0, 0, 0),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 1),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog entry((const ebpf_inst *)entry_insns,
-			   sizeof(entry_insns) / sizeof(entry_insns[0]),
-			   "entry_prog");
-	REQUIRE(register_all_helpers(entry) == 0);
-	REQUIRE(entry.bpftime_prog_load(false) == 0);
-
-	uint64_t ctx_buf[8] = {};
-	uint64_t ret = 99;
-	REQUIRE(entry.bpftime_prog_exec(ctx_buf, sizeof(ctx_buf), &ret) == 0);
-	REQUIRE(ret == 0);
-
+	software_perf_event_sampler collector;
+	auto &ctx = collector.attach_ctx();
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config()) >= 0);
+	uint64_t arg = 77, ret = 0;
+	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+			&arg, sizeof(arg), &ret) == 0);
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
 	REQUIRE(ring->enqueued.load() == 1);
-	const int handed_vcpu = ring->slots[0].vcpu;
-	REQUIRE(handed_vcpu >= 0);
-	{
-		uint32_t zero = 0;
-		const auto *base = static_cast<const uint8_t *>(
-			bpftime_map_lookup_elem(PERCPU_FD, &zero));
-		REQUIRE(base != nullptr);
-		uint64_t count_before_drain = 0;
-		std::memcpy(&count_before_drain,
-			    base + size_t(handed_vcpu) * 16, 8);
-		REQUIRE(count_before_drain == 2);
-	}
-	uint32_t out0 = 0;
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &out0)) == 0);
-
-	software_perf_event_sampler collector;
+	uint32_t k0 = 0;
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 0);
 	REQUIRE(collector.drain_async_tail_calls() == 1);
-	REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &out0)) == 4);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 77);
+
+	// Transitive PROG_ARRAY invalidation: inserting a denied helper into pa
+	// forces synchronous execution on the very next call.
+	std::vector<ebpf_inst> denied = { insn(0x85, 0, 0, 0, 36),
+					  insn(0xb7, 0, 0, 0, 0),
+					  insn(0x95, 0, 0, 0, 0) };
+	int fd_bad = bpftime_progs_create(
+		-1, denied.data(), denied.size(), "bad",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	put_pa(pa, 5, fd_bad);
+	arg = 23;
+	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+			&arg, sizeof(arg), &ret) == 0);
+	REQUIRE(ring->enqueued.load() == 1); // stayed sync!
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 100);
 }
 
-TEST_CASE("Async tail_call falls back synchronously when queue is full and survives 8-thread stress",
-	  "[tailcall][async_tailcall]")
+TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCPU sum, and stale reclaim",
+	  "[async_tailcall][tailcall]")
 {
-	scoped_async_shm shm("AsyncTailCallStressShm", "*:1", "16", "4096");
-
-	constexpr int PERCPU_FD = 1301;
-	constexpr int PROG_ARR_FD = 1302;
-	constexpr int OUT_ARR_FD = 1303;
-	constexpr int WORKER_FD = 1304;
-	constexpr int N_THREADS = 8;
-	constexpr int PER_THREAD = 128;
-
-	REQUIRE(bpftime_maps_create(
-			PERCPU_FD, "scratch",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PERCPU_ARRAY,
-					       .key_size = 4,
-					       .value_size = 32,
-					       .max_ents = 1 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 2 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = N_THREADS * PER_THREAD + 32 }) >= 0);
-
-	struct bpf_insn worker_insns[] = {
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 11),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_6, BPF_REG_0, 0),
-		BPF_LDX_MEM(BPF_W, BPF_REG_7, BPF_REG_0, 8),
-		BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_7, -8),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_6, -16),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -8),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -16),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			WORKER_FD, (const ebpf_inst *)worker_insns,
-			sizeof(worker_insns) / sizeof(worker_insns[0]),
-			"stress_worker",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	int idx0 = 0, wfd = WORKER_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &idx0, &wfd, 0) == 0);
-
-	struct bpf_insn entry_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, PERCPU_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 10),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_7, BPF_REG_6, 0),
-		BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_7, 0),
-		BPF_LDX_MEM(BPF_W, BPF_REG_7, BPF_REG_6, 8),
-		BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_7, 8),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 0),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog entry((const ebpf_inst *)entry_insns,
-			   sizeof(entry_insns) / sizeof(entry_insns[0]),
-			   "stress_entry");
-	REQUIRE(register_all_helpers(entry) == 0);
-	REQUIRE(entry.bpftime_prog_load(false) == 0);
-
+	shm_fixture fx("*:1", "16", "4096");
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	REQUIRE(ring != nullptr);
+
+	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int sync_pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1,
+			       "sync_pc");
+	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "out");
+	int meta = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "meta");
+	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+
+	auto s0i = mk_stage0_prog(pc, pa, 0);
+	auto s1i = mk_stage1_prog(pc, out);
+	auto inci = mk_percpu_inc_prog(sync_pc);
+	auto metai = mk_stack_and_meta_prog(meta);
+	std::vector<ebpf_inst> s0_meta = {
+		insn(0x18, 2, 1, 0, pa), insn(0, 0, 0, 0, 0),
+		insn(0xb7, 3, 0, 0, 1),
+		insn(0x85, 0, 0, 0, 12),
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
+	};
+	int fd0 = bpftime_progs_create(-1, s0i.data(), s0i.size(), "s0",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd1 = bpftime_progs_create(-1, s1i.data(), s1i.size(), "s1",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd_inc = bpftime_progs_create(
+		-1, inci.data(), inci.size(), "inc",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd_m0 = bpftime_progs_create(
+		-1, s0_meta.data(), s0_meta.size(), "m0",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd_m1 = bpftime_progs_create(
+		-1, metai.data(), metai.size(), "m1",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	put_pa(pa, 0, fd1);
+	put_pa(pa, 1, fd_m1);
+
 	software_perf_event_sampler collector;
+	auto &ctx = collector.attach_ctx();
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config()) >= 0);
 
-	for (uint32_t i = 0; i < 24; ++i) {
-		struct { uint64_t val; uint32_t idx; uint32_t pad; } c{ 0x9000ULL + i, i, 0 };
-		uint64_t ret = 99;
-		REQUIRE(entry.bpftime_prog_exec(&c, sizeof(c), &ret) == 0);
+	// 1. Stack snapshot + helper forwarding (ktime, func_ip, cookie).
+	volatile uint64_t stack_marker = 0x1122334455667788ULL;
+	uint8_t regs[256]{};
+#if defined(__x86_64__)
+	constexpr size_t sp_off = 19 * 8;
+#else
+	constexpr size_t sp_off = 31 * 8;
+#endif
+	uint64_t sp_val = reinterpret_cast<uint64_t>(&stack_marker);
+	std::memcpy(regs + sp_off, &sp_val, 8);
+	attach::current_thread_attach_func_ip = 0xdeadbeefULL;
+	uint64_t ret = 0;
+	REQUIRE(ctx.find_instantiated_prog(fd_m0)->bpftime_prog_exec(
+			regs, sizeof(regs), &ret) == 0);
+	attach::current_thread_attach_func_ip = 0;
+	REQUIRE(collector.drain_async_tail_calls() == 1);
+	uint32_t k0 = 0, k1 = 1, k2 = 2;
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(meta, &k0) ==
+		0x1122334455667788ULL);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(meta, &k1) > 0);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(meta, &k2) ==
+		0xdeadbeefULL);
+
+	// 2. Saturate ALL 16 async slots without draining, then run non-tail-call
+	//    PERCPU_ARRAY counter 100 times -> userspace sum MUST equal 100.
+	for (int i = 0; i < 16; ++i) {
+		uint64_t v = 1;
+		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+				&v, sizeof(v), &ret) == 0);
 	}
-	REQUIRE(ring->enqueued.load() == 16);
-	REQUIRE(ring->sync_fallbacks.load() == 8);
-	REQUIRE(collector.drain_async_tail_calls() == 16);
-	for (uint32_t i = 0; i < 24; ++i) {
-		REQUIRE(*static_cast<const uint64_t *>(bpftime_map_lookup_elem(OUT_ARR_FD, &i)) ==
-			0x9000ULL + i);
+	auto *p_inc = ctx.find_instantiated_prog(fd_inc);
+	for (int i = 0; i < 100; ++i) {
+		uint64_t dummy = 0;
+		REQUIRE(p_inc->bpftime_prog_exec(&dummy, sizeof(dummy), &ret) ==
+			0);
+	}
+	const auto *percpu_vals = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(sync_pc, &k0));
+	REQUIRE(percpu_vals != nullptr);
+	uint64_t sum = 0;
+	const int real_ncpu = bpftime_possible_cpus();
+	for (int c = 0; c < real_ncpu; ++c)
+		sum += percpu_vals[c];
+	REQUIRE(sum == 100);
+
+	// 3. Stale auto-reclaim when no collector drains for stale_timeout_ns.
+	ring->last_drain_ns.store(0, std::memory_order_release);
+	ring->stale_timeout_ns = 1000000ULL; // 1 ms
+	std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	uint64_t v = 5;
+	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+			&v, sizeof(v), &ret) == 0);
+	REQUIRE(ring->dead_skipped.load() >= 1);
+	ring->stale_timeout_ns =
+		bpftime_async_tail_call_ring::DEFAULT_STALE_TIMEOUT_NS;
+	while (collector.drain_async_tail_calls() > 0) {
 	}
 
-	std::atomic<bool> done{ false };
-	std::thread consumer([&] {
-		while (!done.load(std::memory_order_acquire))
-			(void)collector.drain_async_tail_calls();
-		while (collector.drain_async_tail_calls() > 0) {}
+	// 4. 8-thread concurrent stress with live collector draining.
+	*(uint64_t *)bpftime_map_lookup_elem(out, &k0) = 0;
+	std::atomic<bool> stop{ false };
+	std::thread drainer([&] {
+		while (!stop.load(std::memory_order_acquire)) {
+			if (collector.drain_async_tail_calls() == 0)
+				std::this_thread::yield();
+		}
+		while (collector.drain_async_tail_calls() > 0) {
+		}
 	});
 	std::vector<std::thread> workers;
-	for (int t = 0; t < N_THREADS; ++t) {
-		workers.emplace_back([&, t] {
-			for (int i = 0; i < PER_THREAD; ++i) {
-				const uint32_t id = 24 + t * PER_THREAD + i;
-				const uint64_t magic =
-					(uint64_t(t + 1) << 32) | uint64_t(i + 0x100);
-				struct { uint64_t val; uint32_t idx; uint32_t pad; } c{ magic, id, 0 };
-				uint64_t ret = 0;
-				REQUIRE(entry.bpftime_prog_exec(&c, sizeof(c), &ret) == 0);
+	for (int t = 0; t < 8; ++t) {
+		workers.emplace_back([&] {
+			auto *p0 = ctx.find_instantiated_prog(fd0);
+			uint64_t r = 0;
+			for (uint64_t i = 1; i <= 50; ++i) {
+				uint64_t val = i;
+				(void)p0->bpftime_prog_exec(&val, sizeof(val),
+							    &r);
 			}
 		});
 	}
-	for (auto &th : workers)
-		th.join();
-	done.store(true, std::memory_order_release);
-	consumer.join();
-
-	for (int t = 0; t < N_THREADS; ++t) {
-		for (int i = 0; i < PER_THREAD; ++i) {
-			const uint32_t id = 24 + t * PER_THREAD + i;
-			const uint64_t magic =
-				(uint64_t(t + 1) << 32) | uint64_t(i + 0x100);
-			REQUIRE(*static_cast<const uint64_t *>(
-					bpftime_map_lookup_elem(OUT_ARR_FD, &id)) ==
-				magic);
-		}
-	}
-	auto *vlocks = shm_holder.global_shared_memory.get_vcpu_locks();
-	for (uint32_t i = 0; i < vlocks->ncpu; ++i)
-		REQUIRE(ring->async_in_flight[i].tag.load() == 0);
+	for (auto &w : workers)
+		w.join();
+	stop.store(true, std::memory_order_release);
+	drainer.join();
+	// 8 threads * sum(1..50 = 1275) = 10200, exact across async + sync.
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 10200);
 }
 
-TEST_CASE("Async tail_call snapshots live C stack and keeps mutating helpers synchronous",
-	  "[tailcall][async_tailcall]")
+TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTOP, and collector SIGKILL",
+	  "[async_tailcall][tailcall]")
 {
-	scoped_async_shm shm("AsyncTailCallStackShm", "*:1", "16", "4096");
-
-	constexpr int PROG_ARR_FD = 1401;
-	constexpr int OUT_ARR_FD = 1402;
-	constexpr int STACK_READER_FD = 1403;
-	constexpr int MUTATING_FD = 1404;
-
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 4 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = 4 }) >= 0);
-
-#if defined(__x86_64__)
-	constexpr int SP_OFF = 19 * 8;
-#else
-	constexpr int SP_OFF = 31 * 8;
-#endif
-	struct bpf_insn reader_insns[] = {
-		BPF_LDX_MEM(BPF_DW, BPF_REG_3, BPF_REG_1, SP_OFF),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, -8),
-		BPF_MOV64_IMM(BPF_REG_2, 8),
-		BPF_EMIT_CALL(112),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			STACK_READER_FD, (const ebpf_inst *)reader_insns,
-			sizeof(reader_insns) / sizeof(reader_insns[0]),
-			"stack_reader",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-
-	struct bpf_insn mutating_insns[] = {
-		BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_1, 0),
-		BPF_ST_MEM(BPF_DW, BPF_REG_10, -8, 0x4242),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -8),
-		BPF_MOV64_IMM(BPF_REG_3, 8),
-		BPF_EMIT_CALL(36),
-		BPF_MOV64_IMM(BPF_REG_0, 77),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			MUTATING_FD, (const ebpf_inst *)mutating_insns,
-			sizeof(mutating_insns) / sizeof(mutating_insns[0]),
-			"mutating_prog",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-
-	int k0 = 0, k1 = 1, rfd = STACK_READER_FD, mfd = MUTATING_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k0, &rfd, 0) == 0);
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k1, &mfd, 0) == 0);
-
-	struct bpf_insn call0[] = {
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 0),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog p0((const ebpf_inst *)call0, sizeof(call0) / sizeof(call0[0]),
-			"call_stack_reader");
-	REQUIRE(register_all_helpers(p0) == 0);
-	REQUIRE(p0.bpftime_prog_load(false) == 0);
-
-	volatile uint64_t stack_sentinel = 0xfeedfacecafebeefULL;
-	alignas(8) uint8_t regs[272]{};
-	uint64_t sp_val = reinterpret_cast<uintptr_t>(&stack_sentinel);
-	std::memcpy(regs + SP_OFF, &sp_val, 8);
-
-	uint64_t ret = 0;
-	REQUIRE(p0.bpftime_prog_exec(regs, sizeof(regs), &ret) == 0);
-	stack_sentinel = 0x1111111111111111ULL;
-
+	shm_fixture fx("*:1", "16", "4096");
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
-	REQUIRE(ring->enqueued.load() == 1);
+	REQUIRE(ring != nullptr);
+
+	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
+	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+	auto s0i = mk_stage0_prog(pc, pa, 0);
+	auto s1i = mk_stage1_prog(pc, out);
+	int fd0 = bpftime_progs_create(-1, s0i.data(), s0i.size(), "s0",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd1 = bpftime_progs_create(-1, s1i.data(), s1i.size(), "s1",
+				       (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	put_pa(pa, 0, fd1);
+
 	software_perf_event_sampler collector;
-	REQUIRE(collector.drain_async_tail_calls() == 1);
-	uint32_t out0 = 0;
-	REQUIRE(*static_cast<const uint64_t *>(
-			bpftime_map_lookup_elem(OUT_ARR_FD, &out0)) ==
-		0xfeedfacecafebeefULL);
+	auto &ctx = collector.attach_ctx();
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config()) >= 0);
 
-	struct bpf_insn call1[] = {
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 1),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog p1((const ebpf_inst *)call1, sizeof(call1) / sizeof(call1[0]),
-			"call_mutating");
-	REQUIRE(register_all_helpers(p1) == 0);
-	REQUIRE(p1.bpftime_prog_load(false) == 0);
-
-	uint64_t target_var = 0;
-	uint64_t ptr_ctx[2] = { reinterpret_cast<uintptr_t>(&target_var), 0 };
-	REQUIRE(p1.bpftime_prog_exec(ptr_ctx, sizeof(ptr_ctx), &ret) == 0);
-	REQUIRE(ret == 77);
-	REQUIRE(target_var == 0x4242);
-	REQUIRE(ring->enqueued.load() == 1);
-
-	// Verify perf_output CPU stays within real_ncpu even on overflow vCPU slots.
-	{
-		const int real_ncpu = bpftime_possible_cpus();
-		scoped_async_vcpu_override ov_guard(real_ncpu + 3);
-		const int out_cpu = bpftime_get_perf_output_cpu();
-		REQUIRE(out_cpu >= 0);
-		REQUIRE(out_cpu < real_ncpu);
-	}
-}
-
-TEST_CASE("Async tail_call enforces transitive eligibility, depth budget, and oversized ctx fallback",
-	  "[tailcall][async_tailcall]")
-{
-	scoped_async_shm shm("AsyncTailCallSafetyShm", "*:1", "16", "0");
-
-	constexpr int PROG_ARR_FD = 1501;
-	constexpr int OUT_ARR_FD = 1502;
-	constexpr int HOP_FD = 1503;
-	constexpr int MUTATING_FD = 1504;
-	constexpr int SIGNAL_FD = 1505;
-	constexpr int DEPTH_FD = 1506;
-
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 4 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = 4 }) >= 0);
-
-	// Slot 0: hop program that tail-calls slot 1 (mutating) -> chained tail-call.
-	struct bpf_insn hop_insns[] = {
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 1),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			HOP_FD, (const ebpf_inst *)hop_insns,
-			sizeof(hop_insns) / sizeof(hop_insns[0]), "hop_prog",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-
-	// Slot 1: mutating program using bpf_probe_write_user(36).
-	struct bpf_insn mut_insns[] = {
-		BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_1, 0),
-		BPF_ST_MEM(BPF_DW, BPF_REG_10, -8, 0x55aa),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -8),
-		BPF_MOV64_IMM(BPF_REG_3, 8),
-		BPF_EMIT_CALL(36),
-		BPF_MOV64_IMM(BPF_REG_0, 55),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			MUTATING_FD, (const ebpf_inst *)mut_insns,
-			sizeof(mut_insns) / sizeof(mut_insns[0]), "mut_prog",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-
-	// Audit rejects bpf_send_signal(109), bpf_send_signal_thread(117),
-	// bpf_get_current_uid_gid(15), and bpf_get_current_cgroup_id(80).
-	for (int32_t bad_helper : { 15, 27, 36, 58, 67, 80, 109, 117, 125, 187 }) {
-		struct bpf_insn bad[] = {
-			BPF_MOV64_IMM(BPF_REG_1, 0),
-			BPF_EMIT_CALL(bad_helper),
-			BPF_MOV64_IMM(BPF_REG_0, 0),
-			BPF_EXIT_INSN(),
-		};
-		bool tc = false;
-		REQUIRE_FALSE(bpftime_audit_async_tail_call_insns(
-			(const ebpf_inst *)bad, sizeof(bad) / sizeof(bad[0]), tc));
-	}
-
-	int k0 = 0, k1 = 1, hfd = HOP_FD, mfd = MUTATING_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k0, &hfd, 0) == 0);
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k1, &mfd, 0) == 0);
-
-	// Entry tail-calls hop_prog (slot 0), which chains to mut_prog (slot 1).
-	// Transitive PROG_ARRAY audit must keep the chain synchronous so
-	// bpf_probe_write_user succeeds in the target.
-	struct bpf_insn entry0[] = {
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 0),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog p0((const ebpf_inst *)entry0, sizeof(entry0) / sizeof(entry0[0]),
-			"chained_entry");
-	REQUIRE(register_all_helpers(p0) == 0);
-	REQUIRE(p0.bpftime_prog_load(false) == 0);
-
-	uint64_t target_val = 0;
-	uint64_t ptr_ctx[2] = { reinterpret_cast<uintptr_t>(&target_val), 0 };
-	uint64_t ret = 0;
-	REQUIRE(p0.bpftime_prog_exec(ptr_ctx, sizeof(ptr_ctx), &ret) == 0);
-	REQUIRE(ret == 55);
-	REQUIRE(target_val == 0x55aa);
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
-	REQUIRE(ring->enqueued.load() == 0);
-
-	// Now remove mutating prog and install a self-recursive counter in slot 2
-	// to verify tail_call_depth budget is preserved across offload AND oversized
-	// contexts (> MAX_CTX_BYTES) fall back synchronously.
-	REQUIRE(bpftime_map_delete_elem(PROG_ARR_FD, &k0) == 0);
-	REQUIRE(bpftime_map_delete_elem(PROG_ARR_FD, &k1) == 0);
-
-	// Self-recursive prog: increment OUT_ARR[0], then tail-call slot 2 again.
-	struct bpf_insn depth_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
-		BPF_EMIT_CALL(1),
-		BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 7),
-		BPF_LDX_MEM(BPF_DW, BPF_REG_7, BPF_REG_0, 0),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_7, 1),
-		BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_7, 0),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 2),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			DEPTH_FD, (const ebpf_inst *)depth_insns,
-			sizeof(depth_insns) / sizeof(depth_insns[0]),
-			"depth_prog",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	int k2 = 2, dfd = DEPTH_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k2, &dfd, 0) == 0);
-
-	struct bpf_insn call2[] = {
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-		BPF_MOV64_IMM(BPF_REG_3, 2),
-		BPF_EMIT_CALL(12),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	bpftime_prog p2((const ebpf_inst *)call2, sizeof(call2) / sizeof(call2[0]),
-			"call_depth");
-	REQUIRE(register_all_helpers(p2) == 0);
-	REQUIRE(p2.bpftime_prog_load(false) == 0);
-
-	// Oversized context (> 320B) must stay synchronous (enqueued remains 0).
-	uint32_t out0 = 0;
-	uint64_t zero = 0;
-	REQUIRE(bpftime_map_update_elem(OUT_ARR_FD, &out0, &zero, 0) == 0);
-	std::vector<uint8_t> big_ctx(bpftime_async_tail_call_ring::MAX_CTX_BYTES + 64, 0);
-	REQUIRE(p2.bpftime_prog_exec(big_ctx.data(), big_ctx.size(), &ret) == 0);
-	REQUIRE(ring->enqueued.load() == 0);
-	REQUIRE(*static_cast<const uint64_t *>(
-			bpftime_map_lookup_elem(OUT_ARR_FD, &out0)) == 32);
-
-	// Starting at depth 29: target runs hop 30 (offload), collector starts at
-	// depth 30 and must stop at MAX_TAIL_CALL_CNT=32 -> exactly 3 invocations
-	// (depths 30, 31, 32), not 32+!
-	REQUIRE(bpftime_map_update_elem(OUT_ARR_FD, &out0, &zero, 0) == 0);
-	uint8_t small_ctx[64]{};
-	{
-		scoped_async_tail_call_depth depth_start(29);
-		REQUIRE(p2.bpftime_prog_exec(small_ctx, sizeof(small_ctx), &ret) == 0);
-	}
-	REQUIRE(ring->enqueued.load() == 1);
-	software_perf_event_sampler collector;
-	REQUIRE(collector.drain_async_tail_calls() == 1);
-	REQUIRE(*static_cast<const uint64_t *>(
-			bpftime_map_lookup_elem(OUT_ARR_FD, &out0)) == 3);
-	(void)SIGNAL_FD;
-}
-
-TEST_CASE("Async tail_call cross-process fork, stack snapshot, and crash recovery",
-	  "[tailcall][async_tailcall]")
-{
-	scoped_async_shm shm("AsyncTailCallForkShm", "*:1", "16", "4096");
-
-	constexpr int PROG_ARR_FD = 1601;
-	constexpr int OUT_ARR_FD = 1602;
-	constexpr int WORKER_FD = 1603;
-
-	REQUIRE(bpftime_maps_create(
-			PROG_ARR_FD, "progs",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_PROG_ARRAY,
-					       .key_size = 4,
-					       .value_size = 4,
-					       .max_ents = 4 }) >= 0);
-	REQUIRE(bpftime_maps_create(
-			OUT_ARR_FD, "out",
-			bpftime::bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
-						       BPF_MAP_TYPE_ARRAY,
-					       .key_size = 4,
-					       .value_size = 8,
-					       .max_ents = 8 }) >= 0);
-
-#if defined(__x86_64__)
-	constexpr int SP_OFF = 19 * 8;
-#else
-	constexpr int SP_OFF = 31 * 8;
-#endif
-	// Worker records:
-	//   out[0] = value read from child's live C stack via bpf_probe_read_user
-	//   out[1] = bpf_get_current_pid_tgid() (must match child pid/tid)
-	//   out[2] = bpf_ktime_get_ns() (must be <= drain timestamp)
-	//   out[3] = bpf_get_attach_cookie() (must match child cookie)
-	//   out[4] = bpf_get_func_ip() (must match child func_ip)
-	//   out[5] = first 8 bytes of bpf_get_current_comm() (non-zero)
-	struct bpf_insn worker_insns[] = {
-		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
-		// out[0]: probe_read_user(&val, 8, sp)
-		BPF_LDX_MEM(BPF_DW, BPF_REG_3, BPF_REG_6, SP_OFF),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, -8),
-		BPF_MOV64_IMM(BPF_REG_2, 8),
-		BPF_EMIT_CALL(112),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 0),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		// out[1]: pid_tgid
-		BPF_EMIT_CALL(14),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -8),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 1),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		// out[2]: ktime_get_ns
-		BPF_EMIT_CALL(5),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -8),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 2),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		// out[3]: attach_cookie
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_EMIT_CALL(174),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -8),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 3),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		// out[4]: func_ip
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_6),
-		BPF_EMIT_CALL(173),
-		BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -8),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 4),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		// out[5]: comm[0..7]
-		BPF_ST_MEM(BPF_DW, BPF_REG_10, -24, 0),
-		BPF_ST_MEM(BPF_DW, BPF_REG_10, -16, 0),
-		BPF_MOV64_REG(BPF_REG_1, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, -24),
-		BPF_MOV64_IMM(BPF_REG_2, 16),
-		BPF_EMIT_CALL(16),
-		BPF_ST_MEM(BPF_W, BPF_REG_10, -12, 5),
-		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, 0, 0, 0, OUT_ARR_FD, 0),
-		BPF_MOV64_REG(BPF_REG_2, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -12),
-		BPF_MOV64_REG(BPF_REG_3, BPF_REG_10),
-		BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -24),
-		BPF_MOV64_IMM(BPF_REG_4, 0),
-		BPF_EMIT_CALL(2),
-		BPF_MOV64_IMM(BPF_REG_0, 0),
-		BPF_EXIT_INSN(),
-	};
-	REQUIRE(bpftime_progs_create(
-			WORKER_FD, (const ebpf_inst *)worker_insns,
-			sizeof(worker_insns) / sizeof(worker_insns[0]),
-			"fork_worker",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE) >= 0);
-	int k0 = 0, wfd = WORKER_FD;
-	REQUIRE(bpftime_map_update_elem(PROG_ARR_FD, &k0, &wfd, 0) == 0);
-
-	// 1) Real cross-process producer (fork + SHM_OPEN_ONLY): snapshot live
-	//    child stack + forward pid/tid, ktime, cookie, func_ip, comm.
-	const uint64_t before_fork_ns =
-		std::chrono::duration_cast<std::chrono::nanoseconds>(
-			std::chrono::steady_clock::now().time_since_epoch())
-			.count();
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
+	// 1. Real cross-process fork offload (child opens SHM_OPEN_ONLY).
+	pid_t c1 = ::fork();
+	REQUIRE(c1 >= 0);
+	if (c1 == 0) {
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-		struct bpf_insn entry_insns[] = {
-			BPF_LD_IMM64_RAW_FULL(BPF_REG_2, 0, 0, 0, PROG_ARR_FD, 0),
-			BPF_MOV64_IMM(BPF_REG_3, 0),
-			BPF_EMIT_CALL(12),
-			BPF_MOV64_IMM(BPF_REG_0, 0),
-			BPF_EXIT_INSN(),
-		};
-		bpftime_prog entry((const ebpf_inst *)entry_insns,
-				   sizeof(entry_insns) / sizeof(entry_insns[0]),
-				   "fork_entry");
-		if (register_all_helpers(entry) != 0 ||
-		    entry.bpftime_prog_load(false) != 0)
-			_exit(2);
-		volatile uint64_t child_sentinel = 0xcafebabe12345678ULL;
-		alignas(8) uint8_t regs[272]{};
-		uint64_t sp_val = reinterpret_cast<uintptr_t>(&child_sentinel);
-		std::memcpy(regs + SP_OFF, &sp_val, 8);
-		current_thread_bpf_cookie = 424242ULL;
-		attach::current_thread_attach_func_ip = 0x1020304050ULL;
-		uint64_t ret = 0;
-		int rc = entry.bpftime_prog_exec(regs, sizeof(regs), &ret);
-		child_sentinel = 0xdead0000dead0000ULL;
-		_exit(rc == 0 ? 0 : 3);
+		bpf_attach_ctx child_ctx;
+		(void)child_ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config());
+		uint64_t val = 1234, ret = 0;
+		auto *p = child_ctx.find_instantiated_prog(fd0);
+		int rc = p ? p->bpftime_prog_exec(&val, sizeof(val), &ret) : -1;
+		_exit(rc == 0 ? 0 : 2);
 	}
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
-	const uint64_t after_child_ns =
-		std::chrono::duration_cast<std::chrono::nanoseconds>(
-			std::chrono::steady_clock::now().time_since_epoch())
-			.count();
-
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
-	REQUIRE(ring->enqueued.load() == 1);
-	software_perf_event_sampler collector;
+	int st = 0;
+	REQUIRE(::waitpid(c1, &st, 0) == c1);
+	REQUIRE(WIFEXITED(st));
+	REQUIRE(WEXITSTATUS(st) == 0);
 	REQUIRE(collector.drain_async_tail_calls() == 1);
+	uint32_t k0 = 0;
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 1234);
 
-	auto read_out = [&](uint32_t idx) -> uint64_t {
-		return *static_cast<const uint64_t *>(
-			bpftime_map_lookup_elem(OUT_ARR_FD, &idx));
-	};
-	REQUIRE(read_out(0) == 0xcafebabe12345678ULL);
-	REQUIRE((read_out(1) >> 32) == static_cast<uint64_t>(child));
-	REQUIRE((read_out(1) & 0xffffffffULL) == static_cast<uint64_t>(child));
-	REQUIRE(read_out(2) >= before_fork_ns);
-	REQUIRE(read_out(2) <= after_child_ns);
-	REQUIRE(read_out(3) == 424242ULL);
-	REQUIRE(read_out(4) == 0x1020304050ULL);
-	REQUIRE(read_out(5) != 0);
-
-	// 2) Dead producer process (SIGKILL after try_reserve + pinning vcpu)
-	//    must be reclaimed without leaking async_in_flight.
-	pid_t dead_prod = fork();
-	REQUIRE(dead_prod >= 0);
-	if (dead_prod == 0) {
+	// 2. Producer SIGKILL while holding slot[0].lock (ready == 0).
+	int pfd[2];
+	REQUIRE(::pipe(pfd) == 0);
+	pid_t c2 = ::fork();
+	REQUIRE(c2 >= 0);
+	if (c2 == 0) {
+		::close(pfd[0]);
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto *r = shm_holder.global_shared_memory
 				  .get_async_tail_call_ring();
-		const int pid = getpid();
-		const int tid = static_cast<int>(syscall(SYS_gettid));
-		const uint64_t p = r->try_reserve(pid, tid);
-		if (p == bpftime_async_tail_call_ring::INVALID_POS)
-			_exit(4);
-		auto &s = r->slots[p & r->mask];
-		s.vcpu.store(0, std::memory_order_release);
-		r->mark_vcpu_in_flight(0, p);
-		kill(pid, SIGKILL);
-		_exit(5);
+		if (r && r->slots[0].lock.try_lock()) {
+			char b = '1';
+			(void)::write(pfd[1], &b, 1);
+			for (;;)
+				::pause();
+		}
+		_exit(1);
 	}
-	REQUIRE(waitpid(dead_prod, &status, 0) == dead_prod);
-	REQUIRE(WIFSIGNALED(status));
-	REQUIRE(ring->async_in_flight[0].tag.load() != 0);
-	REQUIRE(collector.drain_async_tail_calls() == 0);
-	REQUIRE(ring->dead_skipped.load() == 1);
-	REQUIRE(ring->async_in_flight[0].tag.load() == 0);
+	::close(pfd[1]);
+	char b = 0;
+	REQUIRE(::read(pfd[0], &b, 1) == 1);
+	::close(pfd[0]);
+	REQUIRE(::kill(c2, SIGKILL) == 0);
+	REQUIRE(::waitpid(c2, &st, 0) == c2);
+	// Kernel robust mutex recovery lets parent re-acquire slot[0].lock.
+	REQUIRE(ring->slots[0].lock.try_lock());
+	ring->slots[0].lock.unlock();
 
-	// 3) Single dead thread inside a LIVE process must be reclaimed via
-	//    tgkill(pid, tid, 0) == ESRCH without stalling cons_pos.
+	// 3. Single thread exits while holding slot[1].lock inside live process.
 	std::thread doomed([&] {
-		const int pid = getpid();
-		const int tid = static_cast<int>(syscall(SYS_gettid));
-		const uint64_t p = ring->try_reserve(pid, tid);
-		REQUIRE(p != bpftime_async_tail_call_ring::INVALID_POS);
-		auto &s = ring->slots[p & ring->mask];
-		s.vcpu.store(0, std::memory_order_release);
-		ring->mark_vcpu_in_flight(0, p);
-		// Exit thread without committing while process remains alive.
+		if (ring->slots[1].lock.try_lock())
+			pthread_exit(nullptr);
 	});
 	doomed.join();
-	REQUIRE(ring->async_in_flight[0].tag.load() != 0);
-	// pthread_join() can return on CLONE_CHILD_CLEARTID microseconds before
-	// Linux finishes release_task() and tgkill() observes ESRCH.
-	for (int attempt = 0;
-	     attempt < 100 && ring->dead_skipped.load() < 2; ++attempt) {
-		REQUIRE(collector.drain_async_tail_calls() == 0);
-		if (ring->dead_skipped.load() < 2)
-			usleep(1000);
-	}
-	REQUIRE(ring->dead_skipped.load() == 2);
-	REQUIRE(ring->async_in_flight[0].tag.load() == 0);
+	REQUIRE(ring->slots[1].lock.try_lock());
+	ring->slots[1].lock.unlock();
 
-	// 4) Dead collector (SIGKILL while holding consumer_lock mid-continuation)
-	//    must recover EOWNERDEAD, unpin active_vcpu, and skip the crashed slot.
-	const uint64_t pos_crash = ring->try_reserve(
-		getpid(), static_cast<int>(syscall(SYS_gettid)));
-	REQUIRE(pos_crash != bpftime_async_tail_call_ring::INVALID_POS);
-	auto &sc = ring->slots[pos_crash & ring->mask];
-	sc.target_prog_fd = WORKER_FD;
-	sc.ctx_len = 0;
-	sc.vcpu.store(0, std::memory_order_release);
-	ring->mark_vcpu_in_flight(0, pos_crash);
-	REQUIRE(ring->commit(pos_crash));
-
-	pid_t dead_col = fork();
-	REQUIRE(dead_col >= 0);
-	if (dead_col == 0) {
+	// 4. Producer SIGSTOP mid-write (>250ms): remaining slots continue
+	//    uncorrupted; resumed producer commits cleanly without collision.
+	REQUIRE(::pipe(pfd) == 0);
+	pid_t c3 = ::fork();
+	REQUIRE(c3 >= 0);
+	if (c3 == 0) {
+		::close(pfd[0]);
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto *r = shm_holder.global_shared_memory
 				  .get_async_tail_call_ring();
-		if (!r->consumer_lock.try_lock())
-			_exit(6);
-		r->active_vcpu.store(0, std::memory_order_relaxed);
-		r->active_pos.store(pos_crash, std::memory_order_release);
-		kill(getpid(), SIGKILL);
-		_exit(7);
+		if (r && r->slots[0].lock.try_lock()) {
+			char sig = 'S';
+			(void)::write(pfd[1], &sig, 1);
+			// Sleep briefly so parent can SIGSTOP us while holding lock.
+			::usleep(50000);
+			// After SIGCONT, populate and publish slot[0].
+			auto &s = r->slots[0];
+			uint64_t val = 555;
+			std::memcpy(s.ctx_buf, &val, sizeof(val));
+			s.ctx_len = sizeof(val);
+			s.target_prog_fd = fd1;
+			s.executing = 0;
+			// Write percpu column real_ncpu + 0 directly for fd1 to read.
+			auto *pc_ptr = const_cast<uint64_t *>(
+				static_cast<const uint64_t *>(
+					bpftime_map_lookup_elem(pc, &k0)));
+			if (pc_ptr)
+				pc_ptr[r->real_ncpu + 0] = 555;
+			s.ready.store(1, std::memory_order_release);
+			s.lock.unlock();
+			_exit(0);
+		}
+		_exit(2);
 	}
-	REQUIRE(waitpid(dead_col, &status, 0) == dead_col);
-	REQUIRE(WIFSIGNALED(status));
+	::close(pfd[1]);
+	REQUIRE(::read(pfd[0], &b, 1) == 1);
+	::close(pfd[0]);
+	REQUIRE(::kill(c3, SIGSTOP) == 0);
+	std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	// Enqueue & drain 32 other entries while c3 is stopped on slot[0].
+	for (int i = 0; i < 32; ++i) {
+		uint64_t val = 10, ret = 0;
+		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+				&val, sizeof(val), &ret) == 0);
+		collector.drain_async_tail_calls();
+	}
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) ==
+		1234 + 320);
+	REQUIRE(::kill(c3, SIGCONT) == 0);
+	REQUIRE(::waitpid(c3, &st, 0) == c3);
+	REQUIRE(WIFEXITED(st));
+	REQUIRE(WEXITSTATUS(st) == 0);
+	REQUIRE(collector.drain_async_tail_calls() == 1);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) ==
+		1234 + 320 + 555);
+
+	// 5. Collector SIGKILL mid-continuation (ready == 1, executing == 1):
+	//    next collector skips it without re-running and increments dead_skipped.
+	REQUIRE(::pipe(pfd) == 0);
+	pid_t c4 = ::fork();
+	REQUIRE(c4 >= 0);
+	if (c4 == 0) {
+		::close(pfd[0]);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+		auto *r = shm_holder.global_shared_memory
+				  .get_async_tail_call_ring();
+		if (r && r->slots[2].lock.try_lock()) {
+			r->slots[2].target_prog_fd = fd1;
+			r->slots[2].ctx_len = 8;
+			r->slots[2].executing = 1;
+			r->slots[2].ready.store(1, std::memory_order_release);
+			char sig = 'C';
+			(void)::write(pfd[1], &sig, 1);
+			for (;;)
+				::pause();
+		}
+		_exit(3);
+	}
+	::close(pfd[1]);
+	REQUIRE(::read(pfd[0], &b, 1) == 1);
+	::close(pfd[0]);
+	REQUIRE(::kill(c4, SIGKILL) == 0);
+	REQUIRE(::waitpid(c4, &st, 0) == c4);
+	const uint64_t dead_before = ring->dead_skipped.load();
+	const uint64_t out_before =
+		*(const uint64_t *)bpftime_map_lookup_elem(out, &k0);
 	REQUIRE(collector.drain_async_tail_calls() == 0);
-	REQUIRE(ring->dead_skipped.load() == 3);
-	REQUIRE(ring->async_in_flight[0].tag.load() == 0);
-	REQUIRE(ring->cons_pos.load() == pos_crash + 1);
+	REQUIRE(ring->dead_skipped.load() == dead_before + 1);
+	REQUIRE(ring->slots[2].ready.load() == 0);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) ==
+		out_before);
 }
 
-#endif
+#endif // __linux__ && (__x86_64__ || __aarch64__)

@@ -19,10 +19,6 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
-#if defined(__linux__)
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 #include "bpftime_shm.hpp"
 #include <handler/handler_manager.hpp>
 #include <optional>
@@ -69,18 +65,20 @@ struct bpftime_global_epoch_state {
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
 struct bpftime_vcpu_locks {
+	// One slot per possible CPU.
 	uint32_t ncpu = bpftime_possible_cpus();
 	robust_shm_recovering_mutex locks[BPFTIME_MAX_CPU_COUNT];
 };
 
-// Bounded lock-free MPSC queue for out-of-process async bpf_tail_call offload.
-// Constructed in SHM only when BPFTIME_ASYNC_TAIL_CALL is configured, leaving
-// bpftime_vcpu_locks unchanged in size and layout when disabled.
+// Bounded per-slot robust-mutex ring for out-of-process async bpf_tail_call
+// offload. Constructed in SHM only when BPFTIME_ASYNC_TAIL_CALL is configured,
+// leaving bpftime_vcpu_locks and the default-OFF path untouched. Slot i is
+// paired 1:1 with overflow per-CPU column (real_ncpu + i).
 struct bpftime_async_tail_call_ring {
 	static constexpr uint32_t MAX_RULES = 16;
 	static constexpr uint32_t MAX_CAPACITY = 512;
 	static constexpr uint32_t MAX_CTX_BYTES = 320;
-	static constexpr uint64_t INVALID_POS = UINT64_MAX;
+	static constexpr uint64_t DEFAULT_STALE_TIMEOUT_NS = 2000000000ULL;
 
 	struct rule {
 		bool is_index = false;
@@ -89,27 +87,17 @@ struct bpftime_async_tail_call_ring {
 		char pattern[32]{};
 	};
 
-	// Per-vCPU in-flight tag (padded to 64B to avoid cross-thread cacheline
-	// bouncing): stores (pos + 1) while handed off to the collector, 0 when
-	// free. Using the monotonic slot sequence as the tag ensures crash
-	// recovery CAS can never clear a newer producer's lease on the same slot.
-	struct padded_tag {
-		std::atomic<uint64_t> tag{ 0 };
-		uint64_t pad[7]{};
-	};
-
 	struct slot_t {
-		std::atomic<uint64_t> seq{ 0 };
-		std::atomic<int32_t> writer_pid{ 0 };
-		std::atomic<int32_t> writer_tid{ 0 };
-		std::atomic<int32_t> vcpu{ -1 };
+		robust_shm_recovering_mutex lock;
+		std::atomic<uint8_t> ready{ 0 };
+		uint8_t executing = 0;
+		uint8_t tail_call_depth = 0;
+		uint8_t has_cookie = 0;
 		int32_t target_prog_fd = -1;
 		int32_t pid = 0;
 		int32_t tid = 0;
 		uint32_t ctx_len = 0;
 		uint32_t stack_len = 0;
-		uint8_t tail_call_depth = 0;
-		uint8_t has_cookie = 0;
 		char comm[16]{};
 		uint64_t fsbase = 0;
 		uint64_t stack_rsp = 0;
@@ -119,53 +107,43 @@ struct bpftime_async_tail_call_ring {
 		uint8_t ctx_buf[MAX_CTX_BYTES]{};
 	};
 
+	uint32_t real_ncpu = 0;
 	uint32_t capacity = 0;
 	uint32_t mask = 0;
 	uint32_t max_stack_bytes = 0;
 	uint32_t rule_count = 0;
 	rule rules[MAX_RULES]{};
-	// L1 collector exclusion lock: serializes multiple syscall-servers on
-	// cons_pos and recovers on EOWNERDEAD when a collector dies mid-drain.
-	robust_shm_recovering_mutex consumer_lock;
-	std::atomic<uint64_t> active_pos{ INVALID_POS };
-	std::atomic<int32_t> active_vcpu{ -1 };
 	std::atomic<uint64_t> prog_array_gen{ 1 };
-	// Explicit padding separates cachelines without alignas(64) because
-	// Boost managed_shared_memory aligns objects to alignof(max_align_t).
-	uint64_t prod_pad_[7]{};
-	std::atomic<uint64_t> prod_pos{ 0 };
-	uint64_t cons_pad_[7]{};
-	std::atomic<uint64_t> cons_pos{ 0 };
-	uint64_t tail_pad_[7]{};
+	std::atomic<uint64_t> last_drain_ns{ 0 };
+	uint64_t stale_timeout_ns = DEFAULT_STALE_TIMEOUT_NS;
+	std::atomic<uint32_t> prod_seed{ 0 };
 	std::atomic<uint64_t> enqueued{ 0 };
 	std::atomic<uint64_t> consumed{ 0 };
 	std::atomic<uint64_t> sync_fallbacks{ 0 };
 	std::atomic<uint64_t> dead_skipped{ 0 };
-	padded_tag async_in_flight[BPFTIME_MAX_CPU_COUNT]{};
 	slot_t slots[MAX_CAPACITY];
 	bytes_vec stack_storage;
 
-	static bool glob_match(const char *pat, const char *str) noexcept
+	static uint64_t monotonic_ns() noexcept
 	{
-		const char *star = nullptr;
-		const char *ss = str;
-		while (*str) {
-			if (*pat == '*') {
-				star = pat++;
-				ss = str;
-			} else if (*pat == *str) {
-				++pat;
-				++str;
-			} else if (star) {
-				pat = star + 1;
-				str = ++ss;
-			} else {
-				return false;
-			}
+		return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now()
+					.time_since_epoch())
+				.count());
+	}
+
+	static bool glob_match(const char *p, const char *s) noexcept
+	{
+		const char *star = nullptr, *ss = s;
+		while (*s) {
+			if (*p == '*') { star = p++; ss = s; }
+			else if (*p == *s) { ++p; ++s; }
+			else if (star) { p = star + 1; s = ++ss; }
+			else return false;
 		}
-		while (*pat == '*')
-			++pat;
-		return *pat == '\0';
+		while (*p == '*') ++p;
+		return *p == '\0';
 	}
 
 	static uint32_t parse_rules(const char *spec, rule *out,
@@ -174,61 +152,49 @@ struct bpftime_async_tail_call_ring {
 		if (!spec || !*spec)
 			return 0;
 		uint32_t count = 0;
-		const char *p = spec;
-		while (*p && count < max_rules) {
+		for (const char *p = spec; *p && count < max_rules;) {
 			while (*p == ',' || *p == ' ' || *p == '\t')
 				++p;
 			if (!*p)
 				break;
-			const char *end = p;
-			while (*end && *end != ',')
-				++end;
-			const char *colon = nullptr;
-			for (const char *q = p; q < end; ++q) {
-				if (*q == ':')
-					colon = q;
-			}
-			const char *pat_end = colon ? colon : end;
-			while (pat_end > p && (pat_end[-1] == ' ' || pat_end[-1] == '\t'))
-				--pat_end;
+			const char *end = p, *colon = nullptr;
+			for (; *end && *end != ','; ++end)
+				if (*end == ':')
+					colon = end;
+			const char *pe = colon ? colon : end;
+			while (pe > p && (pe[-1] == ' ' || pe[-1] == '\t'))
+				--pe;
 			uint8_t nth = 1;
 			if (colon && colon + 1 < end) {
 				unsigned long v = 0;
 				bool ok = false;
-				for (const char *q = colon + 1; q < end; ++q) {
+				for (const char *q = colon + 1; q < end; ++q)
 					if (*q >= '0' && *q <= '9') {
 						v = v * 10 + (unsigned)(*q - '0');
 						ok = true;
 					}
-				}
 				if (ok)
 					nth = static_cast<uint8_t>(
-						v < 1 ? 1 : (v > 32 ? 32 : v));
+						std::clamp(v, 1UL, 32UL));
 			}
-			const size_t plen = static_cast<size_t>(pat_end - p);
+			const size_t plen = static_cast<size_t>(pe - p);
 			if (plen > 0) {
-				rule &r = out[count];
-				r = {};
+				rule &r = out[count] = {};
 				r.nth = nth;
 				if (*p == '#' && plen > 1) {
 					int32_t idx = 0;
-					bool valid = true;
-					for (size_t i = 1; i < plen; ++i) {
-						if (p[i] < '0' || p[i] > '9') {
-							valid = false;
-							break;
-						}
-						idx = idx * 10 + (p[i] - '0');
-					}
-					if (valid) {
+					bool ok = true;
+					for (size_t i = 1; i < plen && ok; ++i)
+						ok = (p[i] >= '0' && p[i] <= '9') &&
+						     ((idx = idx * 10 + (p[i] - '0')), true);
+					if (ok) {
 						r.is_index = true;
 						r.prog_index = idx;
 						++count;
 					}
 				} else {
-					const size_t n = plen < sizeof(r.pattern) - 1 ?
-								 plen :
-								 sizeof(r.pattern) - 1;
+					const size_t n = std::min(
+						plen, sizeof(r.pattern) - 1);
 					std::memcpy(r.pattern, p, n);
 					r.pattern[n] = '\0';
 					++count;
@@ -241,36 +207,29 @@ struct bpftime_async_tail_call_ring {
 
 	bpftime_async_tail_call_ring(
 		boost::interprocess::managed_shared_memory &mem,
-		uint32_t cap, uint32_t stack_bytes, const char *spec)
-		: capacity(cap), mask(cap - 1), max_stack_bytes(stack_bytes),
+		uint32_t rncpu, uint32_t cap, uint32_t stack_bytes,
+		const char *spec)
+		: real_ncpu(rncpu), capacity(cap), mask(cap - 1),
+		  max_stack_bytes(stack_bytes),
 		  stack_storage(mem.get_segment_manager())
 	{
 		rule_count = parse_rules(spec, rules, MAX_RULES);
-		for (uint32_t i = 0; i < capacity; ++i)
-			slots[i].seq.store(i, std::memory_order_relaxed);
 		if (max_stack_bytes > 0)
 			stack_storage.resize(size_t(capacity) * max_stack_bytes);
 	}
 
-	uint16_t name_rule_mask(const char *prog_name) const noexcept
-	{
-		if (!prog_name)
-			return 0;
-		uint16_t m = 0;
-		for (uint32_t i = 0; i < rule_count; ++i) {
-			if (!rules[i].is_index &&
-			    glob_match(rules[i].pattern, prog_name))
-				m |= static_cast<uint16_t>(1u << i);
-		}
-		return m;
-	}
-
-	uint16_t index_rule_mask(int32_t idx) const noexcept
+	uint16_t match_rule_mask(const char *prog_name,
+				 int32_t idx) const noexcept
 	{
 		uint16_t m = 0;
 		for (uint32_t i = 0; i < rule_count; ++i) {
-			if (rules[i].is_index && rules[i].prog_index == idx)
+			if (rules[i].is_index) {
+				if (rules[i].prog_index == idx)
+					m |= static_cast<uint16_t>(1u << i);
+			} else if (prog_name &&
+				   glob_match(rules[i].pattern, prog_name)) {
 				m |= static_cast<uint16_t>(1u << i);
+			}
 		}
 		return m;
 	}
@@ -283,169 +242,78 @@ struct bpftime_async_tail_call_ring {
 			       nullptr;
 	}
 
-	void mark_vcpu_in_flight(int vcpu, uint64_t pos) noexcept
+	// Slow-path reclamation: frees slots left behind by a dead collector
+	// (executing == 1) or abandoned when no collector has drained for at
+	// least stale_timeout_ns. Always guarded by slot.lock.
+	bool reclaim_stale_slots() noexcept
 	{
-		if (vcpu >= 0 && vcpu < BPFTIME_MAX_CPU_COUNT)
-			async_in_flight[vcpu].tag.store(
-				pos + 1, std::memory_order_release);
-	}
-
-	void clear_vcpu_in_flight(int vcpu, uint64_t pos) noexcept
-	{
-		if (vcpu < 0 || vcpu >= BPFTIME_MAX_CPU_COUNT)
-			return;
-		uint64_t expected = pos + 1;
-		(void)async_in_flight[vcpu].tag.compare_exchange_strong(
-			expected, 0, std::memory_order_acq_rel,
-			std::memory_order_relaxed);
-	}
-
-	uint64_t try_reserve(int32_t pid, int32_t tid) noexcept
-	{
-		uint64_t pos = prod_pos.load(std::memory_order_relaxed);
-		for (;;) {
-			slot_t &s = slots[pos & mask];
-			const uint64_t seq = s.seq.load(std::memory_order_acquire);
-			const intptr_t diff =
-				static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
-			if (diff == 0) {
-				if (prod_pos.compare_exchange_weak(
-					    pos, pos + 1, std::memory_order_relaxed)) {
-					s.vcpu.store(-1, std::memory_order_relaxed);
-					s.writer_tid.store(tid, std::memory_order_relaxed);
-					s.writer_pid.store(pid, std::memory_order_release);
-					return pos;
+		const uint64_t now = monotonic_ns();
+		const uint64_t last =
+			last_drain_ns.load(std::memory_order_acquire);
+		const bool drain_stale =
+			(last == 0 ||
+			 (now >= last && (now - last) >= stale_timeout_ns));
+		bool reclaimed = false;
+		for (uint32_t i = 0; i < capacity; ++i) {
+			slot_t &s = slots[i];
+			if (s.ready.load(std::memory_order_acquire) == 0)
+				continue;
+			if (!s.lock.try_lock())
+				continue;
+			if (s.ready.load(std::memory_order_acquire) != 0) {
+				const bool timed_out =
+					drain_stale && now >= s.ktime_ns &&
+					(now - s.ktime_ns) >= stale_timeout_ns;
+				if (s.executing != 0 || timed_out) {
+					s.executing = 0;
+					s.ready.store(
+						0, std::memory_order_release);
+					dead_skipped.fetch_add(
+						1, std::memory_order_relaxed);
+					reclaimed = true;
 				}
-			} else if (diff < 0) {
-				return INVALID_POS;
-			} else {
-				pos = prod_pos.load(std::memory_order_relaxed);
 			}
+			s.lock.unlock();
 		}
+		return reclaimed;
 	}
 
-	bool commit(uint64_t pos) noexcept
+	// Claims an empty slot and returns its index with slots[idx].lock held.
+	// Returns -1 if all slots are occupied by live producers or queued work.
+	int try_claim_slot(uint32_t &tls_hint) noexcept
 	{
-		slot_t &s = slots[pos & mask];
-		uint64_t expected = pos;
-		if (!s.seq.compare_exchange_strong(expected, pos + 1,
-						   std::memory_order_release,
-						   std::memory_order_relaxed))
-			return false;
-		s.writer_pid.store(0, std::memory_order_relaxed);
-		s.writer_tid.store(0, std::memory_order_relaxed);
-		enqueued.fetch_add(1, std::memory_order_relaxed);
-		return true;
-	}
-
-	// Must be called while holding consumer_lock. If a previous collector
-	// died mid-continuation, unpin its tagged vCPU slot and advance past the
-	// half-executed entry so it is never re-run.
-	bool recover_crashed_consumer() noexcept
-	{
-		const uint64_t apos = active_pos.load(std::memory_order_acquire);
-		if (apos == INVALID_POS)
-			return false;
-		const int32_t av = active_vcpu.load(std::memory_order_acquire);
-		clear_vcpu_in_flight(av, apos);
-		slot_t &s = slots[apos & mask];
-		uint64_t expected = apos + 1;
-		(void)s.seq.compare_exchange_strong(expected, apos + capacity,
-						    std::memory_order_acq_rel,
-						    std::memory_order_relaxed);
-		const uint64_t cpos = cons_pos.load(std::memory_order_acquire);
-		if (cpos <= apos)
-			cons_pos.store(apos + 1, std::memory_order_release);
-		active_vcpu.store(-1, std::memory_order_relaxed);
-		active_pos.store(INVALID_POS, std::memory_order_release);
-		dead_skipped.fetch_add(1, std::memory_order_relaxed);
-		return true;
-	}
-
-	static bool producer_thread_dead(int32_t pid, int32_t tid) noexcept
-	{
-#if defined(__linux__) && defined(SYS_tgkill)
-		if (pid > 0 && tid > 0)
-			return ::syscall(SYS_tgkill, pid, tid, 0) == -1 &&
-			       errno == ESRCH;
-#endif
-		if (pid > 0)
-			return ::kill(pid, 0) == -1 && errno == ESRCH;
-		return false;
-	}
-
-	// Must be called while holding consumer_lock.
-	bool peek_ready(uint64_t &pos_out, uint64_t &stalled_pos,
-			std::chrono::steady_clock::time_point &stalled_since) noexcept
-	{
-		for (;;) {
-			const uint64_t pos = cons_pos.load(std::memory_order_acquire);
-			slot_t &s = slots[pos & mask];
-			const uint64_t seq = s.seq.load(std::memory_order_acquire);
-			const intptr_t diff =
-				static_cast<intptr_t>(seq) -
-				static_cast<intptr_t>(pos + 1);
-			if (diff == 0) {
-				stalled_pos = INVALID_POS;
-				pos_out = pos;
-				return true;
-			}
-			// Reclaim a reserved slot abandoned by a killed producer
-			// thread (including single-thread death in a live process
-			// or death right after prod_pos reservation).
-			const uint64_t ppos = prod_pos.load(std::memory_order_acquire);
-			if (ppos > pos && diff == -1) {
-				const int32_t wpid =
-					s.writer_pid.load(std::memory_order_acquire);
-				const int32_t wtid =
-					s.writer_tid.load(std::memory_order_relaxed);
-				bool dead = false;
-				if (wpid > 0) {
-					dead = producer_thread_dead(wpid, wtid);
-				} else {
-					const auto now =
-						std::chrono::steady_clock::now();
-					if (stalled_pos != pos) {
-						stalled_pos = pos;
-						stalled_since = now;
-					} else if (now - stalled_since >=
-						   std::chrono::milliseconds(200)) {
-						dead = true;
-					}
+		if (tls_hint == 0)
+			tls_hint =
+				prod_seed.fetch_add(1, std::memory_order_relaxed) +
+				1;
+		const uint32_t start = (tls_hint++) & mask;
+		auto scan = [&]() noexcept -> int {
+			for (uint32_t i = 0; i < capacity; ++i) {
+				const uint32_t idx = (start + i) & mask;
+				slot_t &s = slots[idx];
+				if (s.ready.load(std::memory_order_acquire) != 0)
+					continue;
+				if (!s.lock.try_lock())
+					continue;
+				if (s.ready.load(std::memory_order_acquire) !=
+				    0) {
+					s.lock.unlock();
+					continue;
 				}
-				if (dead) {
-					uint64_t expected = pos;
-					if (s.seq.compare_exchange_strong(
-						    expected, pos + capacity,
-						    std::memory_order_acq_rel,
-						    std::memory_order_acquire)) {
-						const int32_t svcpu = s.vcpu.load(
-							std::memory_order_acquire);
-						clear_vcpu_in_flight(svcpu, pos);
-						s.writer_pid.store(
-							0, std::memory_order_relaxed);
-						s.writer_tid.store(
-							0, std::memory_order_relaxed);
-						cons_pos.store(
-							pos + 1,
-							std::memory_order_release);
-						dead_skipped.fetch_add(
-							1, std::memory_order_relaxed);
-						stalled_pos = INVALID_POS;
-						continue;
-					}
-				}
+				return static_cast<int>(idx);
 			}
-			return false;
-		}
+			return -1;
+		};
+		const int idx = scan();
+		if (idx >= 0)
+			return idx;
+		return reclaim_stale_slots() ? scan() : -1;
 	}
 
-	void release_consumed(uint64_t pos) noexcept
+	void unlock_slot(int idx) noexcept
 	{
-		slots[pos & mask].seq.store(pos + capacity,
-					    std::memory_order_release);
-		cons_pos.store(pos + 1, std::memory_order_release);
-		consumed.fetch_add(1, std::memory_order_relaxed);
+		if (idx >= 0 && static_cast<uint32_t>(idx) < capacity)
+			slots[idx].lock.unlock();
 	}
 };
 
@@ -670,7 +538,14 @@ class bpftime_shm {
 	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
 	int vcpu_slot_count() const noexcept
 	{
-		return vcpu_locks ? static_cast<int>(vcpu_locks->ncpu) : 0;
+		const int base =
+			vcpu_locks ? static_cast<int>(vcpu_locks->ncpu) : 0;
+		if (base <= 0)
+			return 0;
+		return async_tail_call_ring ?
+			       base + static_cast<int>(
+					      async_tail_call_ring->capacity) :
+			       base;
 	}
 	bool has_async_tail_call_ring() const noexcept
 	{
@@ -678,88 +553,31 @@ class bpftime_shm {
 	}
 	bpftime_async_tail_call_ring *get_async_tail_call_ring() noexcept
 	{
-		if (__builtin_expect(async_tail_call_ring != nullptr, 0))
-			return async_tail_call_ring;
-		if (vcpu_locks &&
-		    static_cast<int>(vcpu_locks->ncpu) > bpftime_possible_cpus()) {
-			async_tail_call_ring =
-				segment.get_segment_manager()
-					->find_no_lock<
-						bpftime_async_tail_call_ring>(
-						"bpftime_async_tail_call_ring")
-					.first;
-		}
 		return async_tail_call_ring;
-	}
-	bpftime_vcpu_locks *get_vcpu_locks() const noexcept
-	{
-		return vcpu_locks;
 	}
 	void bump_async_prog_array_gen() noexcept
 	{
-		if (async_tail_call_ring)
-			async_tail_call_ring->prog_array_gen.fetch_add(
-				1, std::memory_order_release);
-	}
-	bool all_prog_arrays_async_eligible() const noexcept;
-	int try_lease_vcpu(int cpu) noexcept
-	{
-		if (!vcpu_locks || vcpu_locks->ncpu == 0)
-			return -1;
-		const int count = static_cast<int>(vcpu_locks->ncpu);
 		auto *ring = async_tail_call_ring;
-		if (__builtin_expect(ring == nullptr, 1)) {
-			const int real_ncpu = bpftime_possible_cpus();
-			if (__builtin_expect(count <= real_ncpu, 1))
-				return try_lease_shm_slot(vcpu_locks->locks,
-							  count, cpu);
-			// Late ring creation fallback: attach once lock-free.
+		if (!ring && open_type != shm_open_type::SHM_NO_CREATE) {
 			ring = segment.get_segment_manager()
 				       ->find_no_lock<
 					       bpftime_async_tail_call_ring>(
 					       "bpftime_async_tail_call_ring")
 				       .first;
 			async_tail_call_ring = ring;
-			if (ring == nullptr)
-				return try_lease_shm_slot(vcpu_locks->locks,
-							  real_ncpu, cpu);
 		}
-		auto try_slot = [&](int idx) noexcept -> bool {
-			if (ring->async_in_flight[idx].tag.load(
-				    std::memory_order_acquire) != 0)
-				return false;
-			if (!vcpu_locks->locks[idx].try_lock())
-				return false;
-			if (ring->async_in_flight[idx].tag.load(
-				    std::memory_order_acquire) != 0) {
-				vcpu_locks->locks[idx].unlock();
-				return false;
-			}
-			return true;
-		};
-		const int real_ncpu = std::min(bpftime_possible_cpus(), count);
-		const int home = cpu >= 0 ? (cpu % real_ncpu) : 0;
-		// 1) Scan all real CPU slots [0, real_ncpu) first so ordinary
-		// sync programs keep per-CPU map updates in real columns while
-		// any real slot is free.
-		for (int i = 0; i < real_ncpu; ++i) {
-			const int idx = (home + i) % real_ncpu;
-			if (try_slot(idx))
-				return idx;
-		}
-		// 2) Only spill to the overflow pool [real_ncpu, count) when
-		// every real CPU slot is occupied or pinned in-flight.
-		const int extra = count - real_ncpu;
-		if (extra > 0) {
-			const int ostart = (home * 7) % extra;
-			for (int i = 0; i < extra; ++i) {
-				const int idx = real_ncpu + ((ostart + i) % extra);
-				if (try_slot(idx))
-					return idx;
-			}
-		}
-		shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
-		return -1;
+		if (ring)
+			ring->prog_array_gen.fetch_add(
+				1, std::memory_order_release);
+	}
+	bool all_prog_arrays_async_eligible() const noexcept;
+	// The CPU's own slot first; if a preempted holder still has it, the
+	// next free slot after it, which belongs to another CPU.
+	int try_lease_vcpu(int cpu) noexcept
+	{
+		return vcpu_locks ? try_lease_shm_slot(vcpu_locks->locks,
+						      (int)vcpu_locks->ncpu, cpu) :
+				    -1;
 	}
 	void release_vcpu(int vcpu) noexcept
 	{

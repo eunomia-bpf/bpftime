@@ -1474,14 +1474,6 @@ static bool async_tc_find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi,
 	return false;
 }
 
-static uint16_t compute_prog_async_mask(const void *ring_ptr,
-					const char *name) noexcept
-{
-	return static_cast<const bpftime::bpftime_async_tail_call_ring *>(
-		       ring_ptr)
-		->name_rule_mask(name);
-}
-
 static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 					int to_call_fd, int idx,
 					const void *next_ctx,
@@ -1491,17 +1483,14 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	auto *ring = shm.get_async_tail_call_ring();
 	if (!ring || bpftime::current_perf_sample_override != nullptr ||
 	    !prog || !prog->is_async_tail_call_eligible() ||
-	    next_size > bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES ||
-	    bpftime_is_vcpu_lease_exhausted())
+	    next_size > bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES)
 		return false;
 	if (prog->does_call_tail_call() &&
 	    !prog->cached_async_chain_eligible(
 		    ring->prog_array_gen.load(std::memory_order_acquire),
 		    &check_all_prog_arrays_async_eligible))
 		return false;
-	const uint16_t mask =
-		prog->cached_async_rule_mask(ring, &compute_prog_async_mask) |
-		ring->index_rule_mask(idx);
+	const uint16_t mask = ring->match_rule_mask(prog->prog_name(), idx);
 	if (mask == 0)
 		return false;
 	bool trigger = false;
@@ -1517,19 +1506,14 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 		return false;
 
 	bool is_pt_regs_prog = false;
-	{
-		const auto &h = shm.get_handler(to_call_fd);
-		if (std::holds_alternative<bpftime::bpf_prog_handler>(h)) {
-			const auto ptype =
-				std::get<bpftime::bpf_prog_handler>(h).type;
-			is_pt_regs_prog =
-				(ptype ==
-					 bpftime::bpf_prog_type::
-						 BPF_PROG_TYPE_KPROBE ||
-				 ptype ==
-					 bpftime::bpf_prog_type::
-						 BPF_PROG_TYPE_PERF_EVENT);
-		}
+	const auto &h = shm.get_handler(to_call_fd);
+	if (std::holds_alternative<bpftime::bpf_prog_handler>(h)) {
+		const auto ptype =
+			std::get<bpftime::bpf_prog_handler>(h).type;
+		is_pt_regs_prog =
+			(ptype == bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE ||
+			 ptype == bpftime::bpf_prog_type::
+					  BPF_PROG_TYPE_PERF_EVENT);
 	}
 
 	struct thread_info {
@@ -1553,14 +1537,14 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 		ti.vma_failed = false;
 	}
 
-	const uint64_t pos = ring->try_reserve(ti.pid, ti.tid);
-	if (pos == bpftime::bpftime_async_tail_call_ring::INVALID_POS) {
+	const int slot_idx = bpftime_claim_or_get_async_slot();
+	if (slot_idx < 0 ||
+	    ring->slots[slot_idx].ready.load(std::memory_order_relaxed) != 0) {
 		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
 		errno = saved_errno;
 		in_push = false;
 		return false;
 	}
-	const uint32_t slot_idx = static_cast<uint32_t>(pos & ring->mask);
 	auto &slot = ring->slots[slot_idx];
 	if (next_ctx && next_size > 0)
 		memcpy(slot.ctx_buf, next_ctx, next_size);
@@ -1569,7 +1553,7 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	slot.pid = ti.pid;
 	slot.tid = ti.tid;
 	slot.tail_call_depth = static_cast<uint8_t>(current_tail_call_depth);
-	slot.ktime_ns = bpftime_ktime_get_ns(0, 0, 0, 0, 0);
+	slot.ktime_ns = bpftime::bpftime_async_tail_call_ring::monotonic_ns();
 	slot.comm[0] = '\0';
 	(void)bpftime_get_current_comm(
 		reinterpret_cast<uint64_t>(slot.comm), sizeof(slot.comm), 0, 0,
@@ -1600,13 +1584,6 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 			uintptr_t vlo = 0, vhi = 0;
 			bool is_main_stack = false;
 			if (async_tc_find_sp_vma(sp, vlo, vhi, is_main_stack)) {
-				// On Linux NPTL, anonymous rw-p mmap() allocations adjacent to a
-				// pthread stack merge in /proc/self/maps and can later munmap().
-				// Clamp pthread stacks at fsbase/tpidr_el0 (inside the thread's
-				// own stack top, strictly above all C frames); main [stack] is
-				// VM_GROWSDOWN and never merges above. Non-standard stacks
-				// (sigaltstack, coroutines) mark vma_failed so steady-state hot
-				// paths never re-read /proc/self/maps.
 				if (fsbase > sp && fsbase <= vhi &&
 				    (fsbase - sp) <= (64ULL << 20)) {
 					ti.lo = vlo;
@@ -1624,29 +1601,16 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 			}
 		}
 		if (copy_hi > sp) {
-			const size_t avail = copy_hi - sp;
-			stack_len = static_cast<uint32_t>(
-				std::min<size_t>(avail, ring->max_stack_bytes));
-			memcpy(ring->stack_buf(slot_idx),
+			stack_len = static_cast<uint32_t>(std::min<size_t>(
+				copy_hi - sp, ring->max_stack_bytes));
+			memcpy(ring->stack_buf(static_cast<uint32_t>(slot_idx)),
 			       reinterpret_cast<const void *>(sp), stack_len);
 		}
 	}
 	slot.stack_len = stack_len;
-
-	// Store slot.vcpu before tagging async_in_flight[vcpu] so dead-producer
-	// reclamation always observes the valid vCPU slot to unpin.
-	const int vcpu = bpftime_current_leased_vcpu();
-	slot.vcpu.store(vcpu, std::memory_order_release);
-	if (vcpu >= 0)
-		ring->mark_vcpu_in_flight(vcpu, pos);
-	if (!ring->commit(pos)) {
-		if (vcpu >= 0)
-			ring->clear_vcpu_in_flight(vcpu, pos);
-		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
-		errno = saved_errno;
-		in_push = false;
-		return false;
-	}
+	slot.executing = 0;
+	slot.ready.store(1, std::memory_order_release);
+	ring->enqueued.fetch_add(1, std::memory_order_relaxed);
 	bpftime::current_thread_tail_call_ret = 0;
 	errno = saved_errno;
 	in_push = false;
