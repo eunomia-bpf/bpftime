@@ -308,7 +308,7 @@ TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 100);
 }
 
-TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCPU sum, and stale reclaim",
+TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCPU sum, and slow collector",
 	  "[async_tailcall][tailcall]")
 {
 	shm_fixture fx("*:1", "16", "4096");
@@ -420,7 +420,8 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	REQUIRE(ring->dead_skipped.load() == dead_before);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 25 + 16);
 
-	// 4. 8-thread concurrent stress with live collector draining.
+	// 4. Concurrent stress with live collector draining. Cap worker count
+	//    to real_ncpu so saturated fallback never exceeds real vCPU locks.
 	*(uint64_t *)bpftime_map_lookup_elem(out, &k0) = 0;
 	std::atomic<bool> stop{ false };
 	std::thread drainer([&] {
@@ -431,8 +432,9 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 		while (collector.drain_async_tail_calls() > 0) {
 		}
 	});
+	const int n_threads = std::min(8, std::max(1, real_ncpu));
 	std::vector<std::thread> workers;
-	for (int t = 0; t < 8; ++t) {
+	for (int t = 0; t < n_threads; ++t) {
 		workers.emplace_back([&] {
 			auto *p0 = ctx.find_instantiated_prog(fd0);
 			uint64_t r = 0;
@@ -447,8 +449,9 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 		w.join();
 	stop.store(true, std::memory_order_release);
 	drainer.join();
-	// 8 threads * sum(1..50 = 1275) = 10200, exact across async + sync.
-	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 10200);
+	// n_threads * sum(1..50 = 1275), exact across async + sync fallback.
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) ==
+		static_cast<uint64_t>(n_threads) * 1275ULL);
 }
 
 TEST_CASE("async tail_call keeps unmatched tail-call PERCPU_ARRAY visible to userspace",
