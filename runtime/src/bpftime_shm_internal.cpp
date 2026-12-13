@@ -986,6 +986,78 @@ bool bpftime_shm::all_prog_arrays_async_eligible() const noexcept
 	return true;
 }
 
+bool bpftime_shm::prog_may_trigger_async_tail_call(
+	const std::vector<int> &map_fds) const noexcept
+{
+	if (!manager || !async_tail_call_ring)
+		return false;
+	const size_t n = manager->size();
+	int worklist[16];
+	size_t head = 0, tail = 0;
+	auto push_pa = [&](int fd) {
+		if (fd < 0 || static_cast<size_t>(fd) >= n ||
+		    !manager->is_allocated(fd) || tail >= 16)
+			return;
+		const auto &h = manager->get_handler(fd);
+		if (!std::holds_alternative<bpf_map_handler>(h) ||
+		    !std::get<bpf_map_handler>(h).try_get_prog_array_impl())
+			return;
+		for (size_t i = 0; i < tail; ++i)
+			if (worklist[i] == fd)
+				return;
+		worklist[tail++] = fd;
+	};
+	for (int fd : map_fds)
+		push_pa(fd);
+	while (head < tail) {
+		const auto *pa = std::get<bpf_map_handler>(
+					 manager->get_handler(worklist[head++]))
+					 .try_get_prog_array_impl();
+		if (!pa)
+			continue;
+		const auto &ents = pa->entries();
+		for (size_t idx = 0; idx < ents.size(); ++idx) {
+			const int32_t entry = ents[idx];
+			if (entry == prog_array_map_impl::INVALID_ENTRY ||
+			    !prog_array_map_impl::is_userspace_prog_fd_entry(
+				    entry))
+				continue;
+			const int pfd =
+				prog_array_map_impl::decode_userspace_prog_fd(
+					entry);
+			if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
+			    !manager->is_allocated(pfd))
+				continue;
+			const auto &ph = manager->get_handler(pfd);
+			if (!std::holds_alternative<bpf_prog_handler>(ph))
+				continue;
+			const auto &prog_h = std::get<bpf_prog_handler>(ph);
+			bool calls_tc = false;
+			const bool elig = bpftime_audit_async_tail_call_insns(
+				prog_h.insns.data(), prog_h.insns.size(),
+				calls_tc);
+			if (elig &&
+			    (!calls_tc || all_prog_arrays_async_eligible()) &&
+			    async_tail_call_ring->match_rule_mask(
+				    prog_h.name.c_str(),
+				    static_cast<int32_t>(idx)) != 0)
+				return true;
+			if (calls_tc) {
+				for (size_t k = 0; k < prog_h.insns.size();
+				     ++k) {
+					const auto &ins = prog_h.insns[k];
+					if (ins.code == 0x18) {
+						if (ins.src_reg == 1)
+							push_pa(ins.imm);
+						++k;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {

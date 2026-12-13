@@ -63,6 +63,19 @@ class bpftime_prog {
 					 std::memory_order_release);
 		return ok;
 	}
+	bool cached_may_trigger_async(
+		uint64_t gen,
+		bool (*compute)(const std::vector<int> &)) const noexcept
+	{
+		const uint64_t s =
+			cached_may_trigger_state.load(std::memory_order_acquire);
+		if ((s >> 1) == gen)
+			return (s & 1ULL) != 0;
+		const bool ok = compute(referenced_map_fds);
+		cached_may_trigger_state.store((gen << 1) | (ok ? 1ULL : 0ULL),
+					       std::memory_order_release);
+		return ok;
+	}
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name);
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name,
 		     runtime_config config);
@@ -135,6 +148,8 @@ class bpftime_prog {
 	bool async_tail_call_eligible = false;
 	bool calls_tail_call_helper = false;
 	mutable std::atomic<uint64_t> cached_chain_state{ 0 };
+	mutable std::atomic<uint64_t> cached_may_trigger_state{ 0 };
+	std::vector<int> referenced_map_fds;
 	std::map<unsigned, bool> signal_safe_helpers;
 	// Indices of all helpers registered into the VM (via
 	// bpftime_prog_register_raw_helper). Used to reject programs calling

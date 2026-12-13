@@ -740,9 +740,6 @@ class software_perf_event_sampler {
 			shm_holder.global_shared_memory.get_async_tail_call_ring();
 		if (!ring)
 			return 0;
-		ring->last_drain_ns.store(
-			bpftime_async_tail_call_ring::monotonic_ns(),
-			std::memory_order_release);
 		size_t drained = 0;
 		for (uint32_t i = 0; i < ring->capacity; ++i) {
 			const uint32_t idx = (atc_cursor_++) & ring->mask;

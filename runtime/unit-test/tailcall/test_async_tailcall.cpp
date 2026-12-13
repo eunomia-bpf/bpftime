@@ -399,18 +399,26 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 		sum += percpu_vals[c];
 	REQUIRE(sum == 100);
 
-	// 3. Stale auto-reclaim when no collector drains for stale_timeout_ns.
-	ring->last_drain_ns.store(0, std::memory_order_release);
-	ring->stale_timeout_ns = 1000000ULL; // 1 ms
-	std::this_thread::sleep_for(std::chrono::milliseconds(5));
-	uint64_t v = 5;
-	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
-			&v, sizeof(v), &ret) == 0);
-	REQUIRE(ring->dead_skipped.load() >= 1);
-	ring->stale_timeout_ns =
-		bpftime_async_tail_call_ring::DEFAULT_STALE_TIMEOUT_NS;
-	while (collector.drain_async_tail_calls() > 0) {
+	// 3. Slow collector preserves all 16 queued continuations while
+	//    saturated producers fall back synchronously without dropping work.
+	*(uint64_t *)bpftime_map_lookup_elem(out, &k0) = 0;
+	const uint64_t fb_before = ring->sync_fallbacks.load();
+	const uint64_t dead_before = ring->dead_skipped.load();
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	for (int i = 0; i < 5; ++i) {
+		uint64_t v = 5;
+		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(
+				&v, sizeof(v), &ret) == 0);
 	}
+	REQUIRE(ring->sync_fallbacks.load() >= fb_before + 5);
+	// All 5 overflow calls ran synchronously; 16 queued slots wait intact.
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 25);
+	size_t drained = 0;
+	while (size_t d = collector.drain_async_tail_calls())
+		drained += d;
+	REQUIRE(drained == 16);
+	REQUIRE(ring->dead_skipped.load() == dead_before);
+	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 25 + 16);
 
 	// 4. 8-thread concurrent stress with live collector draining.
 	*(uint64_t *)bpftime_map_lookup_elem(out, &k0) = 0;
@@ -441,6 +449,64 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	drainer.join();
 	// 8 threads * sum(1..50 = 1275) = 10200, exact across async + sync.
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 10200);
+}
+
+TEST_CASE("async tail_call keeps unmatched tail-call PERCPU_ARRAY visible to userspace",
+	  "[async_tailcall][tailcall]")
+{
+	shm_fixture fx("stage1:1", "16", "4096");
+	int pc_unmatched = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4,
+				    8, 1, "pc_unm");
+	int pa_unmatched = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4,
+				    4, "pa_unm");
+	std::vector<ebpf_inst> s0 = {
+		insn(0xbf, 6, 1, 0, 0),
+		insn(0x62, 10, 0, -4, 0),
+		insn(0x18, 1, 1, 0, pc_unmatched), insn(0, 0, 0, 0, 0),
+		insn(0xbf, 2, 10, 0, 0), insn(0x07, 2, 0, 0, -4),
+		insn(0x85, 0, 0, 0, 1), // map_lookup_elem
+		insn(0x15, 0, 0, 2, 0),
+		insn(0x79, 3, 0, 0, 0),
+		insn(0x07, 3, 0, 0, 1),
+		insn(0x7b, 0, 3, 0, 0),
+		insn(0xbf, 1, 6, 0, 0),
+		insn(0x18, 2, 1, 0, pa_unmatched), insn(0, 0, 0, 0, 0),
+		insn(0xb7, 3, 0, 0, 0),
+		insn(0x85, 0, 0, 0, 12), // bpf_tail_call
+		insn(0xb7, 0, 0, 0, 0),
+		insn(0x95, 0, 0, 0, 0),
+	};
+	std::vector<ebpf_inst> leaf = {
+		insn(0xb7, 0, 0, 0, 7),
+		insn(0x95, 0, 0, 0, 0),
+	};
+	int fd_u0 = bpftime_progs_create(
+		-1, s0.data(), s0.size(), "unmatched_entry",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	int fd_u1 = bpftime_progs_create(
+		-1, leaf.data(), leaf.size(), "other_leaf",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	put_pa(pa_unmatched, 0, fd_u1);
+	software_perf_event_sampler collector;
+	auto &ctx = collector.attach_ctx();
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config()) >= 0);
+	auto *pu0 = ctx.find_instantiated_prog(fd_u0);
+	for (int i = 0; i < 100; ++i) {
+		uint64_t dummy = 0, uret = 0;
+		REQUIRE(pu0->bpftime_prog_exec(&dummy, sizeof(dummy), &uret) ==
+			0);
+		REQUIRE(uret == 7);
+	}
+	uint32_t uk0 = 0;
+	const auto *uvals = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(pc_unmatched, &uk0));
+	REQUIRE(uvals != nullptr);
+	uint64_t usum = 0;
+	const int real_ncpu = bpftime_possible_cpus();
+	for (int c = 0; c < real_ncpu; ++c)
+		usum += uvals[c];
+	REQUIRE(usum == 100);
 }
 
 TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTOP, and collector SIGKILL",

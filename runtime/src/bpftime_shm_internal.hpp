@@ -78,7 +78,6 @@ struct bpftime_async_tail_call_ring {
 	static constexpr uint32_t MAX_RULES = 16;
 	static constexpr uint32_t MAX_CAPACITY = 512;
 	static constexpr uint32_t MAX_CTX_BYTES = 320;
-	static constexpr uint64_t DEFAULT_STALE_TIMEOUT_NS = 2000000000ULL;
 
 	struct rule {
 		bool is_index = false;
@@ -114,8 +113,6 @@ struct bpftime_async_tail_call_ring {
 	uint32_t rule_count = 0;
 	rule rules[MAX_RULES]{};
 	std::atomic<uint64_t> prog_array_gen{ 1 };
-	std::atomic<uint64_t> last_drain_ns{ 0 };
-	uint64_t stale_timeout_ns = DEFAULT_STALE_TIMEOUT_NS;
 	std::atomic<uint32_t> prod_seed{ 0 };
 	std::atomic<uint64_t> enqueued{ 0 };
 	std::atomic<uint64_t> consumed{ 0 };
@@ -242,17 +239,12 @@ struct bpftime_async_tail_call_ring {
 			       nullptr;
 	}
 
-	// Slow-path reclamation: frees slots left behind by a dead collector
-	// (executing == 1) or abandoned when no collector has drained for at
-	// least stale_timeout_ns. Always guarded by slot.lock.
-	bool reclaim_stale_slots() noexcept
+	// Slow-path reclamation: frees only slots left behind by a collector
+	// that died mid-continuation (executing != 0). Queued slots of a live
+	// slow collector are never dropped; when all slots are busy,
+	// try_claim_slot() returns -1 and producers fall back to sync.
+	bool reclaim_dead_collector_slots() noexcept
 	{
-		const uint64_t now = monotonic_ns();
-		const uint64_t last =
-			last_drain_ns.load(std::memory_order_acquire);
-		const bool drain_stale =
-			(last == 0 ||
-			 (now >= last && (now - last) >= stale_timeout_ns));
 		bool reclaimed = false;
 		for (uint32_t i = 0; i < capacity; ++i) {
 			slot_t &s = slots[i];
@@ -260,18 +252,13 @@ struct bpftime_async_tail_call_ring {
 				continue;
 			if (!s.lock.try_lock())
 				continue;
-			if (s.ready.load(std::memory_order_acquire) != 0) {
-				const bool timed_out =
-					drain_stale && now >= s.ktime_ns &&
-					(now - s.ktime_ns) >= stale_timeout_ns;
-				if (s.executing != 0 || timed_out) {
-					s.executing = 0;
-					s.ready.store(
-						0, std::memory_order_release);
-					dead_skipped.fetch_add(
-						1, std::memory_order_relaxed);
-					reclaimed = true;
-				}
+			if (s.ready.load(std::memory_order_acquire) != 0 &&
+			    s.executing != 0) {
+				s.executing = 0;
+				s.ready.store(0, std::memory_order_release);
+				dead_skipped.fetch_add(
+					1, std::memory_order_relaxed);
+				reclaimed = true;
 			}
 			s.lock.unlock();
 		}
@@ -307,7 +294,7 @@ struct bpftime_async_tail_call_ring {
 		const int idx = scan();
 		if (idx >= 0)
 			return idx;
-		return reclaim_stale_slots() ? scan() : -1;
+		return reclaim_dead_collector_slots() ? scan() : -1;
 	}
 
 	void unlock_slot(int idx) noexcept
@@ -574,6 +561,8 @@ class bpftime_shm {
 				1, std::memory_order_release);
 	}
 	bool all_prog_arrays_async_eligible() const noexcept;
+	bool prog_may_trigger_async_tail_call(
+		const std::vector<int> &map_fds) const noexcept;
 	// The CPU's own slot first; if a preempted holder still has it, the
 	// next free slot after it, which belongs to another CPU.
 	int try_lease_vcpu(int cpu) noexcept

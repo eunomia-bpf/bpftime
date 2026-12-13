@@ -254,6 +254,9 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	program_loaded = false;
 	async_tail_call_eligible = false;
 	calls_tail_call_helper = false;
+	cached_chain_state.store(0, std::memory_order_relaxed);
+	cached_may_trigger_state.store(0, std::memory_order_relaxed);
+	referenced_map_fds.clear();
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -283,6 +286,16 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
+				if (calls_tail_call_helper &&
+				    inst.src_reg == 1 && inst.imm >= 0) {
+					bool seen = false;
+					for (int fd : referenced_map_fds)
+						if (fd == inst.imm)
+							seen = true;
+					if (!seen)
+						referenced_map_fds.push_back(
+							inst.imm);
+				}
 				// Second instruction of a LDDW is data, not code.
 				++i;
 				continue;
@@ -382,6 +395,23 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	uint64_t val = 0;
 	int res = 0;
 	shm_write_window_guard shm_window;
+	bool prefer_async = false;
+	if (calls_tail_call_helper &&
+	    bpftime::current_perf_sample_override == nullptr &&
+	    bpftime_global_shm_is_initialized()) {
+		if (auto *ring = bpftime::shm_holder.global_shared_memory
+					 .get_async_tail_call_ring()) {
+			prefer_async = cached_may_trigger_async(
+				ring->prog_array_gen.load(
+					std::memory_order_acquire),
+				[](const std::vector<int> &fds) noexcept {
+					return bpftime::shm_holder
+						.global_shared_memory
+						.prog_may_trigger_async_tail_call(
+							fds);
+				});
+		}
+	}
 	struct bpf_cpu_pin_guard {
 		bool outermost;
 		explicit bpf_cpu_pin_guard(bool prefer_async) noexcept
@@ -393,10 +423,7 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			if (outermost)
 				bpftime_leave_bpf_exec();
 		}
-	} cpu_pin(calls_tail_call_helper &&
-		  bpftime::current_perf_sample_override == nullptr &&
-		  bpftime::shm_holder.global_shared_memory
-			  .has_async_tail_call_ring());
+	} cpu_pin(prefer_async);
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,
@@ -499,6 +526,9 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 	loaded_from_aot = true;
 	async_tail_call_eligible = false;
 	calls_tail_call_helper = false;
+	cached_chain_state.store(0, std::memory_order_relaxed);
+	cached_may_trigger_state.store(0, std::memory_order_relaxed);
+	referenced_map_fds.clear();
 	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");
