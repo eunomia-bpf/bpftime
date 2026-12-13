@@ -1655,23 +1655,25 @@ TEST_CASE("Out-of-process uprobe: opt-in TLS pointer-chain extra slab snapshot",
 	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
 		return ebpf_inst{ c, d, s, o, i };
 	};
-	auto tls_block = std::make_unique<uint64_t[]>(16);
+	// Place synthetic TLS, mid_node, and frame arena >= 16 KiB apart so
+	// allocator locality never places mid_node inside [fsbase-4096, fsbase+4096].
+	std::vector<uint64_t> backing(8192, 0);
+	uint64_t *tls_block = &backing[0];
 	struct mid_node {
 		uint64_t pad0 = 0;
 		uint64_t pad1 = 0;
 		uint64_t frame_anchor = 0;
 	};
-	auto mid = std::make_unique<mid_node>();
-	std::vector<uint64_t> arena(32, 0);
+	auto *mid = reinterpret_cast<mid_node *>(&backing[2048]);
+	uint64_t *arena = &backing[4096];
 	uint64_t *anchor = &arena[16];
 	anchor[0] = 0x1111222233334444ULL;
 	anchor[-8] = 0x5555666677778888ULL;
 	mid->frame_anchor = reinterpret_cast<uint64_t>(anchor);
-	tls_block[4] = reinterpret_cast<uint64_t>(mid.get());
-	const uint64_t fake_fsbase =
-		reinterpret_cast<uint64_t>(tls_block.get());
-	auto mutable_word =
-		std::make_unique<uint64_t>(0xAAAABBBBCCCCDDDDULL);
+	tls_block[4] = reinterpret_cast<uint64_t>(mid);
+	const uint64_t fake_fsbase = reinterpret_cast<uint64_t>(tls_block);
+	uint64_t *mutable_word = &backing[6144];
+	*mutable_word = 0xAAAABBBBCCCCDDDDULL;
 
 	int out_map = bpftime_maps_create(
 		-1, "oop_chain_map",
@@ -1728,8 +1730,7 @@ TEST_CASE("Out-of-process uprobe: opt-in TLS pointer-chain extra slab snapshot",
 	REQUIRE(chain_prog_fd >= 0);
 
 	uint64_t ctx_regs[4]{ fake_fsbase + 32,
-			      reinterpret_cast<uint64_t>(mutable_word.get()), 0,
-			      0 };
+			      reinterpret_cast<uint64_t>(mutable_word), 0, 0 };
 	const int my_pid = getpid();
 	bpftime::software_perf_event_sampler sampler;
 
@@ -1757,17 +1758,15 @@ TEST_CASE("Out-of-process uprobe: opt-in TLS pointer-chain extra slab snapshot",
 		learned.back_bytes, learned.fwd_bytes));
 
 	// Event 2: push with frozen chain + extra slab, then clobber before drain.
-	const uint64_t c_addr[2] = {
-		fake_fsbase + 32, reinterpret_cast<uint64_t>(mid.get()) + 16
-	};
-	const uint64_t c_val[2] = { reinterpret_cast<uint64_t>(mid.get()),
+	const uint64_t c_addr[2] = { fake_fsbase + 32,
+				     reinterpret_cast<uint64_t>(mid) + 16 };
+	const uint64_t c_val[2] = { reinterpret_cast<uint64_t>(mid),
 				    reinterpret_cast<uint64_t>(anchor) };
 	REQUIRE(ring->try_push(chain_prog_fd, my_pid, my_pid, 77, fake_fsbase,
 			       0, ctx_regs, sizeof(ctx_regs), nullptr, 0,
-			       reinterpret_cast<uint64_t>(arena.data()),
-			       reinterpret_cast<uint64_t>(anchor), arena.data(),
-			       arena.size() * sizeof(uint64_t), 2, c_addr,
-			       c_val));
+			       reinterpret_cast<uint64_t>(arena),
+			       reinterpret_cast<uint64_t>(anchor), arena,
+			       32 * sizeof(uint64_t), 2, c_addr, c_val));
 	tls_block[4] = 0;
 	mid->frame_anchor = 0;
 	anchor[0] = 0xDEADBEEFDEADBEEFULL;
@@ -1791,7 +1790,7 @@ TEST_CASE("Out-of-process uprobe: opt-in TLS pointer-chain extra slab snapshot",
 	auto *anchor2 = reinterpret_cast<uint64_t *>(guarded + 4096 + 128);
 	anchor2[0] = 0x2222333344445555ULL;
 	anchor2[-8] = 0x6666777788889999ULL;
-	const uint64_t c_val2[2] = { reinterpret_cast<uint64_t>(mid.get()),
+	const uint64_t c_val2[2] = { reinterpret_cast<uint64_t>(mid),
 				     reinterpret_cast<uint64_t>(anchor2) };
 	const uint64_t bad_lo = reinterpret_cast<uint64_t>(anchor2) - 2048;
 	bool denied = false;
