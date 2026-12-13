@@ -635,6 +635,9 @@ struct uprobe_oop_ring {
 				tmp.fwd_bytes = h.fwd_bytes.load(
 					std::memory_order_relaxed);
 				// Re-validate in case a dead-PID slot was reclaimed.
+				// The fence keeps the plain depth/off[] loads above
+				// from being reordered after the re-check.
+				std::atomic_thread_fence(std::memory_order_acquire);
 				if (h.key.load(std::memory_order_acquire) !=
 					    key ||
 				    h.ready.load(std::memory_order_acquire) != 1)
