@@ -70,9 +70,9 @@ $(call allow-override,CC,$(CROSS_COMPILE)cc)
 $(call allow-override,LD,$(CROSS_COMPILE)ld)
 
 .PHONY: all
-all: $(APPS) vec_add_graph
+all: $(APPS) vec_add_graph vec_add_streams
 
-vec_add_graph: vec_add_graph.cu
+vec_add_graph vec_add_streams: %: %.cu
 	@NVCC_BIN="$(NVCC)"; \
 	if command -v "$$NVCC_BIN" >/dev/null 2>&1; then \
 		NVCC_BIN="$$(command -v "$$NVCC_BIN")"; \
@@ -86,15 +86,15 @@ vec_add_graph: vec_add_graph.cu
 		done; \
 	fi; \
 	if [ -x "$$NVCC_BIN" ]; then \
-		"$$NVCC_BIN" -cudart shared vec_add_graph.cu -o vec_add_graph -g; \
+		"$$NVCC_BIN" -cudart shared $< -o $@ -g; \
 	else \
-		echo "Warning: nvcc not found, skipping vec_add_graph build (set BPFTIME_CUDA_ROOT/CUDA_HOME/CUDA_PATH, add nvcc to PATH, or override NVCC=...)"; \
+		echo "Warning: nvcc not found, skipping $@ build (set BPFTIME_CUDA_ROOT/CUDA_HOME/CUDA_PATH, add nvcc to PATH, or override NVCC=...)"; \
 	fi
 
 .PHONY: clean
 clean:
 	$(call msg,CLEAN)
-	$(Q)rm -rf $(OUTPUT) $(APPS) vec_add_graph
+	$(Q)rm -rf $(OUTPUT) $(APPS) vec_add_graph vec_add_streams
 
 $(OUTPUT) $(OUTPUT)/libbpf $(BPFTOOL_OUTPUT):
 	$(call msg,MKDIR,$@)
