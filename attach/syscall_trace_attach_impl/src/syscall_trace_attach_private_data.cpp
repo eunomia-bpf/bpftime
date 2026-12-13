@@ -46,6 +46,9 @@ int syscall_trace_attach_private_data::initialize_from_string(
 	else if (sv == "__sys_connect") {
 		syscall_name = "connect";
 		kprobe_abi = syscall_kprobe_abi::sys_connect;
+	} else if (sv == "__sys_accept4") {
+		syscall_name = "accept4";
+		kprobe_abi = syscall_kprobe_abi::sys_accept4;
 	} else if (sv.starts_with(kernel_do_prefix)) {
 		syscall_name = sv.substr(kernel_do_prefix.size());
 		if (syscall_name == "mmap")
