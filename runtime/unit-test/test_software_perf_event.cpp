@@ -1117,6 +1117,53 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	sampler.poll();
 	REQUIRE(sval(0) == 0);
 	REQUIRE(sval(2) == -EPERM);
+
+	// 3) bpf_override_return (58) and bpf_set_retval (187) have no target call
+	//    to change on the collector. They must fail with -EOPNOTSUPP instead
+	//    of throwing, which would terminate the collector.
+	int ret_map = bpftime_maps_create(
+		-1, "oop_retval_map",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 2 });
+	REQUIRE(ret_map >= 0);
+	const std::vector<ebpf_inst> ret_prog = {
+		mk(0xb7, 2, 0, 0, 0),
+		mk(0x85, 0, 0, 0, 58),               // bpf_override_return(ctx, 0)
+		mk(0xbf, 7, 0, 0, 0),
+		mk(0xb7, 1, 0, 0, 0),
+		mk(0x85, 0, 0, 0, 187),              // bpf_set_retval(0)
+		mk(0xbf, 8, 0, 0, 0),
+		// map[0] = r7
+		mk(0x62, 10, 0, -4, 0),
+		mk(0x18, 1, 1, 0, ret_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),
+		mk(0x7b, 0, 7, 0, 0),
+		// map[1] = r8
+		mk(0x62, 10, 0, -4, 1),
+		mk(0x18, 1, 1, 0, ret_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),
+		mk(0x7b, 0, 8, 0, 0),
+		mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+	};
+	int ret_prog_fd = bpftime_progs_create(
+		-1, ret_prog.data(), ret_prog.size(), "oop_retval_prog",
+		BPF_PROG_TYPE_KPROBE);
+	REQUIRE(ret_prog_fd >= 0);
+	REQUIRE(ring->try_push(ret_prog_fd, dead, dead, 0, 0, synthetic_sp,
+			       stack_regs, sizeof(stack_regs), nullptr, 0));
+	sampler.poll();
+	auto rval = [&](uint32_t k) {
+		return *static_cast<const int64_t *>(
+			bpftime_map_lookup_elem(ret_map, &k));
+	};
+	REQUIRE(rval(0) == -EOPNOTSUPP);
+	REQUIRE(rval(1) == -EOPNOTSUPP);
 }
 
 TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes",

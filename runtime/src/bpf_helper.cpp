@@ -169,6 +169,26 @@ static const int probe_access_atfork_status = pthread_atfork(
 uint64_t bpftime_override_return(uint64_t ctx, uint64_t value);
 uint64_t bpftime_set_retval(uint64_t retval);
 
+// A program run on the collector (software perf samples, out-of-process
+// uprobes) has no target call to change, and the attach-side helpers throw
+// when no return-override callback is set, which would terminate the
+// collector. Fail the call instead, like bpf_probe_write_user does there.
+static uint64_t bpftime_override_return_helper(uint64_t ctx, uint64_t value,
+					       uint64_t, uint64_t, uint64_t)
+{
+	if (unlikely(bpftime::current_perf_sample_override != nullptr))
+		return (uint64_t)-EOPNOTSUPP;
+	return bpftime_override_return(ctx, value);
+}
+
+static uint64_t bpftime_set_retval_helper(uint64_t retval, uint64_t, uint64_t,
+					  uint64_t, uint64_t)
+{
+	if (unlikely(bpftime::current_perf_sample_override != nullptr))
+		return (uint64_t)-EOPNOTSUPP;
+	return bpftime_set_retval(retval);
+}
+
 uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 			      uint64_t p2, uint64_t p3)
 {
@@ -1760,8 +1780,8 @@ bool helper_is_async_signal_safe(unsigned index, void *fn)
 {
 	if ((index == 173 && fn == (void *)bpftime_get_func_ip) ||
 	    (index == 174 && fn == (void *)bpftime_get_attach_cookie) ||
-	    (index == 58 && fn == (void *)bpftime_override_return) ||
-	    (index == 187 && fn == (void *)bpftime_set_retval))
+	    (index == 58 && fn == (void *)bpftime_override_return_helper) ||
+	    (index == 187 && fn == (void *)bpftime_set_retval_helper))
 		return true;
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 	using namespace attach::trap;
@@ -2163,7 +2183,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_override_return,
 			    .name = "bpf_override_return",
-			    .fn = (void *)bpftime_override_return,
+			    .fn = (void *)bpftime_override_return_helper,
 		    } },
 		  { BPF_FUNC_strncmp,
 		    bpftime_helper_info{
@@ -2181,7 +2201,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_set_retval,
 			    .name = "bpf_set_retval",
-			    .fn = (void *)bpftime_set_retval,
+			    .fn = (void *)bpftime_set_retval_helper,
 		    } },
 		  { BPF_FUNC_probe_read_user_str,
 		    bpftime_helper_info{
