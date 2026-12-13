@@ -1,7 +1,9 @@
 #ifndef _BPFTIME_FRIDA_INTERNAL_ATTACH_ENTRY_HPP
 #define _BPFTIME_FRIDA_INTERNAL_ATTACH_ENTRY_HPP
 #include "frida_attach_entry.hpp"
+#include <atomic>
 #include <frida-gum.h>
+#include <memory>
 #include <vector>
 #include "frida_uprobe_attach_impl.hpp"
 namespace bpftime
@@ -13,15 +15,29 @@ namespace attach
 // attaches or uretprobe attaches. This entry was related with a function
 // address
 class frida_internal_attach_entry {
+	struct fast_uprobe_slot {
+		void *original_fn = nullptr;
+		void *target_fn = nullptr;
+		std::atomic<frida_internal_attach_entry *> entry{ nullptr };
+	};
+
 	void *function;
 	GumInterceptor *interceptor;
 	std::vector<frida_attach_entry *> user_attaches;
 	GumInvocationListener *uprobe_listener = nullptr;
 	GumInvocationListener *uretprobe_listener = nullptr;
+	std::unique_ptr<fast_uprobe_slot> fast_slot;
+	void *fast_thunk = nullptr;
+	bool fast_uprobe_active = false;
+
+	bool try_attach_fast_uprobe();
+	void detach_fast_uprobe();
 
 	friend class frida_attach_impl;
 
     public:
+	static void *dispatch_fast_uprobe(void *slot_ptr,
+					  const bpftime::pt_regs *regs);
 	// Whether the function `bpftime_set_retval` is invoked. If this is set
 	// to true, the return value should be overrided by `user_ret`
 	bool is_overrided = false;

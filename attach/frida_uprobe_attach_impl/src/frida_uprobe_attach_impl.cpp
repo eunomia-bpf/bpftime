@@ -7,6 +7,7 @@
 #include "frida-gum.h"
 #include "frida_attach_private_data.hpp"
 #include "frida_attach_utils.hpp"
+#include "frida_register_conversion.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
 #include <cerrno>
@@ -31,6 +32,13 @@ using namespace bpftime::attach;
 
 thread_local std::optional<void *>
 	bpftime::attach::current_thread_gum_cpu_context;
+#if defined(__linux__)
+__attribute__((tls_model("initial-exec"))) thread_local const bpftime::pt_regs *
+	bpftime::attach::current_thread_fast_pt_regs = nullptr;
+#else
+thread_local const bpftime::pt_regs *
+	bpftime::attach::current_thread_fast_pt_regs = nullptr;
+#endif
 
 frida_attach_impl::~frida_attach_impl()
 {
@@ -324,8 +332,17 @@ void *frida_attach_impl::call_attach_specific_function(const std::string& name,
 		if (out == nullptr)
 			return nullptr;
 		out->count = 0;
-		if (!current_thread_gum_cpu_context.has_value() ||
-		    backtracer == nullptr) {
+		GumCpuContext synthesized_ctx{};
+		const GumCpuContext *cpu_ctx = nullptr;
+		if (current_thread_gum_cpu_context.has_value()) {
+			cpu_ctx = static_cast<const GumCpuContext *>(
+				*current_thread_gum_cpu_context);
+		} else if (current_thread_fast_pt_regs != nullptr) {
+			convert_pt_regs_to_gum_cpu_context(
+				*current_thread_fast_pt_regs, synthesized_ctx);
+			cpu_ctx = &synthesized_ctx;
+		}
+		if (cpu_ctx == nullptr || backtracer == nullptr) {
 			// The caller may run outside a Frida hook: a syscall-trace
 			// or tracepoint program gets a synthesized pt_regs and has
 			// no Gum invocation to unwind. No frames is a normal
@@ -341,8 +358,7 @@ void *frida_attach_impl::call_attach_specific_function(const std::string& name,
 		} array;
 		array.len = 0;
 		gum_backtracer_generate(
-			static_cast<GumBacktracer *>(backtracer),
-			(GumCpuContext *)*current_thread_gum_cpu_context,
+			static_cast<GumBacktracer *>(backtracer), cpu_ctx,
 			(GumReturnAddressArray *)&array);
 		out->count =
 			std::min<size_t>(array.len, stack_walk_data::max_frames);

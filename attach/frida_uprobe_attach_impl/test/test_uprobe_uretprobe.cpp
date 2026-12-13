@@ -168,3 +168,120 @@ TEST_CASE("Test the mix usage of uprobe and uretprobe")
 	REQUIRE(b == j);
 	REQUIRE(ret == dummy);
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <atomic>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+extern "C" __attribute__((noinline)) double
+__test_fast_uprobe_abi(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+		       uint64_t a5, uint64_t a6, double f0, double f1,
+		       double f2, double f3)
+{
+	asm volatile(""
+		     : "+r"(a1), "+r"(a2), "+r"(a3), "+r"(a4), "+r"(a5),
+		       "+r"(a6), "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3));
+	return static_cast<double>(a1 + a2 + a3 + a4 + a5 + a6) +
+	       f0 * 2.0 + f1 * 3.0 + f2 * 5.0 + f3 * 7.0;
+}
+
+TEST_CASE("Fast uprobe trampoline preserves GP/XMM arguments and user selectors")
+{
+	frida_attach_impl man;
+	auto *fn = reinterpret_cast<void *>(&__test_fast_uprobe_abi);
+	pt_regs seen{};
+	int hits = 0;
+
+	int id = man.create_uprobe_at(fn, [&](const pt_regs &regs) {
+		seen = regs;
+		++hits;
+	});
+	REQUIRE(id >= 0);
+
+	double got = __test_fast_uprobe_abi(1, 2, 3, 4, 5, 6, 1.5, 2.5, 3.5, 4.5);
+	REQUIRE(got == (21.0 + 3.0 + 7.5 + 17.5 + 31.5));
+	REQUIRE(hits == 1);
+	REQUIRE(PT_REGS_PARM1(&seen) == 1);
+	REQUIRE(PT_REGS_PARM2(&seen) == 2);
+	REQUIRE(PT_REGS_PARM3(&seen) == 3);
+	REQUIRE(PT_REGS_PARM4(&seen) == 4);
+	REQUIRE(PT_REGS_PARM5(&seen) == 5);
+	REQUIRE(PT_REGS_PARM6(&seen) == 6);
+	REQUIRE(seen.ip == reinterpret_cast<uintptr_t>(fn));
+	REQUIRE(seen.cs == 0x33);
+	REQUIRE(seen.ss == 0x2b);
+	REQUIRE(seen.sp != 0);
+
+	// Attaching a uretprobe onto the same function transparently downgrades
+	// from replace_fast to probe+call listeners while preserving both probes.
+	int ret_hits = 0;
+	int ret_id = man.create_uretprobe_at(fn, [&](const pt_regs &) {
+		++ret_hits;
+	});
+	REQUIRE(ret_id >= 0);
+	got = __test_fast_uprobe_abi(2, 3, 4, 5, 6, 7, 1.0, 2.0, 3.0, 4.0);
+	REQUIRE(got == (27.0 + 2.0 + 6.0 + 15.0 + 28.0));
+	REQUIRE(hits == 2);
+	REQUIRE(ret_hits == 1);
+
+	REQUIRE(man.detach_by_id(ret_id) == 0);
+	REQUIRE(man.detach_by_id(id) == 0);
+	hits = 0;
+	got = __test_fast_uprobe_abi(10, 20, 30, 40, 50, 60, 1.0, 1.0, 1.0, 1.0);
+	REQUIRE(got == 227.0);
+	REQUIRE(hits == 0);
+}
+
+TEST_CASE("Fast uprobe trampoline handles concurrent calls across fresh threads")
+{
+	frida_attach_impl man;
+	auto *fn = reinterpret_cast<void *>(&__test_fast_uprobe_abi);
+	std::atomic<uint64_t> hits{ 0 };
+	int id = man.create_uprobe_at(fn, [&](const pt_regs &regs) {
+		if (PT_REGS_PARM1(&regs) == 42)
+			hits.fetch_add(1, std::memory_order_relaxed);
+	});
+	REQUIRE(id >= 0);
+
+	constexpr int kThreads = 4;
+	constexpr int kIters = 2000;
+	std::vector<std::thread> workers;
+	for (int t = 0; t < kThreads; ++t) {
+		workers.emplace_back([t]() {
+			for (int i = 0; i < kIters; ++i) {
+				double got = __test_fast_uprobe_abi(
+					42, t, i, 1, 2, 3, 0.5, 1.0, 1.5, 2.0);
+				REQUIRE(got ==
+					static_cast<double>(48 + t + i) + 25.5);
+			}
+		});
+	}
+	for (auto &w : workers)
+		w.join();
+	REQUIRE(hits.load(std::memory_order_relaxed) ==
+		static_cast<uint64_t>(kThreads * kIters));
+	REQUIRE(man.detach_by_id(id) == 0);
+}
+
+TEST_CASE("BPFTIME_FRIDA_FAST_UPROBE=0 falls back to probe listener cleanly")
+{
+	setenv("BPFTIME_FRIDA_FAST_UPROBE", "0", 1);
+	frida_attach_impl man;
+	auto *fn = reinterpret_cast<void *>(&__test_fast_uprobe_abi);
+	int hits = 0;
+	uint64_t p1 = 0;
+	int id = man.create_uprobe_at(fn, [&](const pt_regs &regs) {
+		++hits;
+		p1 = PT_REGS_PARM1(&regs);
+	});
+	REQUIRE(id >= 0);
+	double got = __test_fast_uprobe_abi(7, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0);
+	unsetenv("BPFTIME_FRIDA_FAST_UPROBE");
+	REQUIRE(got == 9.0);
+	REQUIRE(hits == 1);
+	REQUIRE(p1 == 7);
+	REQUIRE(man.detach_by_id(id) == 0);
+}
+#endif

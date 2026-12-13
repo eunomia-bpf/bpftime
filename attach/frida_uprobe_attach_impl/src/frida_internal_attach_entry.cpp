@@ -1,11 +1,17 @@
 #include "frida_internal_attach_entry.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida_attach_entry.hpp"
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <exception>
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <frida_register_conversion.hpp>
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+#endif
 using namespace bpftime::attach;
 
 extern "C" uint64_t __bpftime_frida_attach_manager__replace_handler();
@@ -15,6 +21,159 @@ static void uprobe_listener_on_enter(GumInvocationContext *context,
 				     gpointer user_data);
 static void uprobe_listener_on_leave(GumInvocationContext *context,
 				     gpointer user_data);
+
+#if defined(__linux__) && defined(__x86_64__)
+namespace bpftime::attach
+{
+// Verify pt_regs layout matches the hand-written fast uprobe trampoline offsets.
+static_assert(sizeof(bpftime::pt_regs) == 168);
+static_assert(offsetof(bpftime::pt_regs, r15) == 0);
+static_assert(offsetof(bpftime::pt_regs, r14) == 8);
+static_assert(offsetof(bpftime::pt_regs, r13) == 16);
+static_assert(offsetof(bpftime::pt_regs, r12) == 24);
+static_assert(offsetof(bpftime::pt_regs, bp) == 32);
+static_assert(offsetof(bpftime::pt_regs, bx) == 40);
+static_assert(offsetof(bpftime::pt_regs, r11) == 48);
+static_assert(offsetof(bpftime::pt_regs, r10) == 56);
+static_assert(offsetof(bpftime::pt_regs, r9) == 64);
+static_assert(offsetof(bpftime::pt_regs, r8) == 72);
+static_assert(offsetof(bpftime::pt_regs, ax) == 80);
+static_assert(offsetof(bpftime::pt_regs, cx) == 88);
+static_assert(offsetof(bpftime::pt_regs, dx) == 96);
+static_assert(offsetof(bpftime::pt_regs, si) == 104);
+static_assert(offsetof(bpftime::pt_regs, di) == 112);
+static_assert(offsetof(bpftime::pt_regs, orig_ax) == 120);
+static_assert(offsetof(bpftime::pt_regs, ip) == 128);
+static_assert(offsetof(bpftime::pt_regs, cs) == 136);
+static_assert(offsetof(bpftime::pt_regs, flags) == 144);
+static_assert(offsetof(bpftime::pt_regs, sp) == 152);
+static_assert(offsetof(bpftime::pt_regs, ss) == 160);
+
+void *frida_internal_attach_entry::dispatch_fast_uprobe(
+	void *slot_ptr, const bpftime::pt_regs *regs)
+{
+	auto *slot = static_cast<fast_uprobe_slot *>(slot_ptr);
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return slot->original_fn;
+	auto *entry = slot->entry.load(std::memory_order_acquire);
+	if (entry == nullptr)
+		return slot->original_fn;
+	const bpftime::pt_regs *prev_regs = current_thread_fast_pt_regs;
+	current_thread_fast_pt_regs = regs;
+	try {
+		entry->iterate_uprobe_callbacks(*regs);
+	} catch (const std::exception &e) {
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR("frida fast uprobe callback threw: {}",
+				     e.what());
+	} catch (...) {
+		if (!process_attach_callbacks_suppressed.load(
+			    std::memory_order_acquire))
+			SPDLOG_ERROR(
+				"frida fast uprobe callback threw an unknown exception");
+	}
+	current_thread_fast_pt_regs = prev_regs;
+	return slot->original_fn;
+}
+} // namespace bpftime::attach
+
+extern "C" __attribute__((visibility("hidden"), used)) void *
+bpftime_fast_uprobe_dispatch(void *slot_ptr, const bpftime::pt_regs *regs)
+{
+	return bpftime::attach::frida_internal_attach_entry::
+		dispatch_fast_uprobe(slot_ptr, regs);
+}
+
+extern "C" __attribute__((visibility("hidden"))) void
+bpftime_fast_uprobe_entry();
+__asm__(
+	".text\n"
+	".hidden bpftime_fast_uprobe_entry\n"
+	".globl bpftime_fast_uprobe_entry\n"
+	".type bpftime_fast_uprobe_entry, @function\n"
+	"bpftime_fast_uprobe_entry:\n"
+	"  endbr64\n"
+	"  pushfq\n"
+	"  lea -312(%rsp), %rsp\n"
+	"  movaps %xmm0,   0(%rsp)\n"
+	"  movaps %xmm1,  16(%rsp)\n"
+	"  movaps %xmm2,  32(%rsp)\n"
+	"  movaps %xmm3,  48(%rsp)\n"
+	"  movaps %xmm4,  64(%rsp)\n"
+	"  movaps %xmm5,  80(%rsp)\n"
+	"  movaps %xmm6,  96(%rsp)\n"
+	"  movaps %xmm7, 112(%rsp)\n"
+	"  mov %r15, 128(%rsp)\n"
+	"  mov %r14, 136(%rsp)\n"
+	"  mov %r13, 144(%rsp)\n"
+	"  mov %r12, 152(%rsp)\n"
+	"  mov %rbp, 160(%rsp)\n"
+	"  mov %rbx, 168(%rsp)\n"
+	"  mov %r10, 184(%rsp)\n"
+	"  mov %r9,  192(%rsp)\n"
+	"  mov %r8,  200(%rsp)\n"
+	"  mov %rax, 208(%rsp)\n"
+	"  mov %rcx, 216(%rsp)\n"
+	"  mov %rdx, 224(%rsp)\n"
+	"  mov %rsi, 232(%rsp)\n"
+	"  mov %rdi, 240(%rsp)\n"
+	"  mov 320(%rsp), %rax\n"      /* orig_r11 pushed by per-slot thunk */
+	"  mov %rax, 176(%rsp)\n"      /* pt_regs.r11 */
+	"  movq $0,    248(%rsp)\n"    /* pt_regs.orig_ax */
+	"  mov 8(%r11), %rax\n"        /* slot->target_fn */
+	"  mov %rax, 256(%rsp)\n"      /* pt_regs.ip */
+	"  movq $0x33, 264(%rsp)\n"    /* pt_regs.cs = __USER_CS */
+	"  mov 312(%rsp), %rax\n"      /* orig_eflags */
+	"  mov %rax, 272(%rsp)\n"      /* pt_regs.flags */
+	"  lea 328(%rsp), %rax\n"      /* orig_rsp at function entry */
+	"  mov %rax, 280(%rsp)\n"      /* pt_regs.sp */
+	"  movq $0x2b, 288(%rsp)\n"    /* pt_regs.ss = __USER_DS */
+	"  mov %r11, %rdi\n"           /* arg1: slot */
+	"  lea 128(%rsp), %rsi\n"      /* arg2: &pt_regs */
+	"  cld\n"
+	"  call bpftime_fast_uprobe_dispatch\n"
+	"  mov %rax, 320(%rsp)\n"      /* place original_fn at orig_rsp - 8 */
+	"  movaps   0(%rsp), %xmm0\n"
+	"  movaps  16(%rsp), %xmm1\n"
+	"  movaps  32(%rsp), %xmm2\n"
+	"  movaps  48(%rsp), %xmm3\n"
+	"  movaps  64(%rsp), %xmm4\n"
+	"  movaps  80(%rsp), %xmm5\n"
+	"  movaps  96(%rsp), %xmm6\n"
+	"  movaps 112(%rsp), %xmm7\n"
+	"  mov 128(%rsp), %r15\n"
+	"  mov 136(%rsp), %r14\n"
+	"  mov 144(%rsp), %r13\n"
+	"  mov 152(%rsp), %r12\n"
+	"  mov 160(%rsp), %rbp\n"
+	"  mov 168(%rsp), %rbx\n"
+	"  mov 176(%rsp), %r11\n"
+	"  mov 184(%rsp), %r10\n"
+	"  mov 192(%rsp), %r9\n"
+	"  mov 200(%rsp), %r8\n"
+	"  mov 208(%rsp), %rax\n"
+	"  mov 216(%rsp), %rcx\n"
+	"  mov 224(%rsp), %rdx\n"
+	"  mov 232(%rsp), %rsi\n"
+	"  mov 240(%rsp), %rdi\n"
+	"  lea 312(%rsp), %rsp\n"
+	"  popfq\n"
+	"  ret\n"
+	".size bpftime_fast_uprobe_entry, .-bpftime_fast_uprobe_entry\n"
+	".section .note.GNU-stack,\"\",@progbits\n"
+	".previous\n"
+);
+
+static bool fast_uprobe_enabled() noexcept
+{
+	const char *env = std::getenv("BPFTIME_FRIDA_FAST_UPROBE");
+	if (env == nullptr || env[0] == '\0')
+		return true;
+	return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+	       std::strcmp(env, "off") != 0 && std::strcmp(env, "no") != 0;
+}
+#endif
 
 namespace
 {
@@ -113,10 +272,137 @@ std::string build_frida_attach_failure_message(const char *operation,
 
 } // namespace
 
+bool frida_internal_attach_entry::try_attach_fast_uprobe()
+{
+#if defined(__linux__) && defined(__x86_64__)
+	static_assert(offsetof(fast_uprobe_slot, original_fn) == 0);
+	static_assert(offsetof(fast_uprobe_slot, target_fn) == 8);
+	if (!fast_uprobe_enabled())
+		return false;
+	auto slot = std::make_unique<fast_uprobe_slot>();
+	slot->target_fn = function;
+	slot->entry.store(this, std::memory_order_release);
+
+	void *page = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED)
+		return false;
+	auto *p = static_cast<uint8_t *>(page);
+	size_t i = 0;
+	// endbr64 (CET/IBT landing pad; NOP on pre-CET CPUs)
+	p[i++] = 0xf3;
+	p[i++] = 0x0f;
+	p[i++] = 0x1e;
+	p[i++] = 0xfa;
+	// push %r11
+	p[i++] = 0x41;
+	p[i++] = 0x53;
+	// movabs $slot, %r11
+	p[i++] = 0x49;
+	p[i++] = 0xbb;
+	const uint64_t slot_addr =
+		static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slot.get()));
+	std::memcpy(p + i, &slot_addr, sizeof(slot_addr));
+	i += sizeof(slot_addr);
+	// jmp *0(%rip) followed by 64-bit address of bpftime_fast_uprobe_entry
+	p[i++] = 0xff;
+	p[i++] = 0x25;
+	const uint32_t disp0 = 0;
+	std::memcpy(p + i, &disp0, sizeof(disp0));
+	i += sizeof(disp0);
+	const uint64_t entry_addr = static_cast<uint64_t>(
+		reinterpret_cast<uintptr_t>(&bpftime_fast_uprobe_entry));
+	std::memcpy(p + i, &entry_addr, sizeof(entry_addr));
+	if (::mprotect(page, 4096, PROT_READ | PROT_EXEC) != 0) {
+		::munmap(page, 4096);
+		return false;
+	}
+
+	gum_interceptor_begin_transaction(interceptor);
+	const GumReplaceReturn rr = gum_interceptor_replace_fast(
+		interceptor, function, page, &slot->original_fn, nullptr);
+	gum_interceptor_end_transaction(interceptor);
+	if (rr != GUM_REPLACE_OK || slot->original_fn == nullptr) {
+		::munmap(page, 4096);
+		SPDLOG_DEBUG(
+			"gum_interceptor_replace_fast declined {} (err={}); falling back to probe listener",
+			describe_attach_target(function), (int)rr);
+		return false;
+	}
+	fast_slot = std::move(slot);
+	fast_thunk = page;
+	fast_uprobe_active = true;
+	return true;
+#else
+	return false;
+#endif
+}
+
+void frida_internal_attach_entry::detach_fast_uprobe()
+{
+#if defined(__linux__) && defined(__x86_64__)
+	if (!fast_uprobe_active)
+		return;
+	if (fast_slot != nullptr)
+		fast_slot->entry.store(nullptr, std::memory_order_release);
+	gum_interceptor_begin_transaction(interceptor);
+	gum_interceptor_revert(interceptor, function);
+	gum_interceptor_end_transaction(interceptor);
+	fast_uprobe_active = false;
+	if (process_attach_callbacks_suppressed.load(
+		    std::memory_order_acquire)) {
+		// Process teardown may still have detached threads executing
+		// the thunk or slot; leave both mapped for OS cleanup.
+		fast_thunk = nullptr;
+		(void)fast_slot.release();
+		return;
+	}
+	if (fast_thunk != nullptr) {
+		::munmap(fast_thunk, 4096);
+		fast_thunk = nullptr;
+	}
+	fast_slot.reset();
+#endif
+}
+
 void frida_internal_attach_entry::ensure_listener(int attach_type)
 {
 	if (attach_type != ATTACH_UPROBE && attach_type != ATTACH_URETPROBE)
 		return;
+	if (attach_type == ATTACH_UPROBE) {
+		if (fast_uprobe_active || uprobe_listener != nullptr)
+			return;
+		if (uretprobe_listener == nullptr && try_attach_fast_uprobe())
+			return;
+	}
+	if (attach_type == ATTACH_URETPROBE && uretprobe_listener != nullptr)
+		return;
+
+	// Downgrade from replace_fast to standard probe+call listeners when a
+	// uretprobe is attached onto a function that already has a fast uprobe.
+	if (attach_type == ATTACH_URETPROBE && fast_uprobe_active) {
+		detach_fast_uprobe();
+		auto *entry_listener = gum_make_probe_listener(
+			uprobe_listener_on_enter, this, nullptr);
+		if (entry_listener == nullptr)
+			throw std::runtime_error(
+				"Unable to create Frida listener");
+		gum_interceptor_begin_transaction(interceptor);
+		if (int err = gum_interceptor_attach(interceptor, function,
+						     entry_listener, nullptr);
+		    err < 0) {
+			auto message = build_frida_attach_failure_message(
+				"gum_interceptor_attach", function,
+				ATTACH_UPROBE, err);
+			g_object_unref(entry_listener);
+			gum_interceptor_end_transaction(interceptor);
+			SPDLOG_ERROR("{}", message);
+			throw std::runtime_error(message);
+		}
+		gum_interceptor_end_transaction(interceptor);
+		uprobe_listener = entry_listener;
+	}
+
 	auto **slot = attach_type == ATTACH_UPROBE ? &uprobe_listener :
 						     &uretprobe_listener;
 	if (*slot != nullptr)
@@ -185,15 +471,19 @@ frida_internal_attach_entry::frida_internal_attach_entry(
 frida_internal_attach_entry::~frida_internal_attach_entry()
 {
 	SPDLOG_DEBUG("Destroy internal attach at {:x}", (uintptr_t)function);
-	for (auto *listener : { uprobe_listener, uretprobe_listener }) {
-		if (listener != nullptr) {
-			gum_interceptor_detach(interceptor, listener);
-			g_object_unref(listener);
+	if (fast_uprobe_active) {
+		detach_fast_uprobe();
+	} else {
+		for (auto *listener : { uprobe_listener, uretprobe_listener }) {
+			if (listener != nullptr) {
+				gum_interceptor_detach(interceptor, listener);
+				g_object_unref(listener);
+			}
 		}
-	}
-	if (!uprobe_listener && !uretprobe_listener) {
-		gum_interceptor_revert(interceptor, function);
-		SPDLOG_DEBUG("Reverted function replace");
+		if (!uprobe_listener && !uretprobe_listener) {
+			gum_interceptor_revert(interceptor, function);
+			SPDLOG_DEBUG("Reverted function replace");
+		}
 	}
 	g_object_unref(interceptor);
 	SPDLOG_DEBUG("Destructor of frida_internal_attach_entry exiting..");

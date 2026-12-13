@@ -58,6 +58,12 @@ using frida_attach_entry_callback =
 	std::variant<callback_variant, ebpf_callback_args>;
 
 extern thread_local std::optional<void *> current_thread_gum_cpu_context;
+#if defined(__linux__)
+extern __attribute__((tls_model("initial-exec"))) thread_local const pt_regs *
+	current_thread_fast_pt_regs;
+#else
+extern thread_local const pt_regs *current_thread_fast_pt_regs;
+#endif
 // The frida uprobe attach implementation
 class frida_attach_impl final : public base_attach_impl {
     public:
