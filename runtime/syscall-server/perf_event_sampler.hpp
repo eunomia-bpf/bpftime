@@ -856,7 +856,10 @@ class software_perf_event_sampler {
 		has_wall_polled_ = true;
 		last_wall_poll_ = now;
 
-		uint8_t stack_buf[DEFAULT_STACK_SAMPLE_BYTES];
+		const size_t stack_cap = configured_stack_sample_bytes();
+		if (offcpu_stack_buf_.size() != stack_cap)
+			offcpu_stack_buf_.resize(stack_cap);
+		uint8_t *stack_buf = offcpu_stack_buf_.data();
 		size_t emitted = 0;
 		auto sample_one = [&](const wall_target &wt) {
 			if (oncpu_seen_tids_.count(wt.tid))
@@ -874,11 +877,11 @@ class software_perf_event_sampler {
 				return;
 
 			size_t stack_len = 0;
-			while (stack_len < DEFAULT_STACK_SAMPLE_BYTES &&
+			while (stack_len < stack_cap &&
 			       sp <= UINTPTR_MAX - stack_len) {
 				const uintptr_t addr = static_cast<uintptr_t>(sp) + stack_len;
 				const size_t chunk = std::min<size_t>(4096 - (addr & 4095u),
-								      DEFAULT_STACK_SAMPLE_BYTES - stack_len);
+								      stack_cap - stack_len);
 				if (!raw_vm_read(wt.pid, addr, stack_buf + stack_len, chunk))
 					break;
 				stack_len += chunk;
@@ -938,6 +941,7 @@ class software_perf_event_sampler {
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
 	std::vector<wall_target> wall_main_targets_, wall_worker_targets_;
+	std::vector<uint8_t> offcpu_stack_buf_;
 	size_t wall_worker_cursor_ = 0;
 	std::unordered_set<int> oncpu_seen_tids_;
 	bool has_polled_ = false, has_reconciled_ = false, has_wall_polled_ = false;
