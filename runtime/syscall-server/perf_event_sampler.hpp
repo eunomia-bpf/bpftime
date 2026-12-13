@@ -806,9 +806,14 @@ class software_perf_event_sampler {
 							current_perf_sample_override = prev;
 						}
 					} ov_guard(&ov);
-					scoped_async_vcpu_override vcpu_guard(
-						static_cast<int>(
-							ring->real_ncpu + idx));
+					std::optional<scoped_async_vcpu_override>
+						vcpu_guard;
+					if (slot.tail_call_depth > 0) {
+						vcpu_guard.emplace(
+							static_cast<int>(
+								ring->real_ncpu +
+								idx));
+					}
 					scoped_async_tail_call_depth depth_guard(
 						slot.tail_call_depth);
 					uint64_t ret = 0;

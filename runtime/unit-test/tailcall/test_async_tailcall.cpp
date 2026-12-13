@@ -598,6 +598,17 @@ TEST_CASE("async exec :0 entry offload and !prog_name exclusion",
 		0xcafebabeULL);
 
 	// 2. Light uprobe without probe_read/tail_call offloads with 0B stack copy.
+	//    Also verify a :0 entry-offloaded PERCPU_ARRAY counter runs on real
+	//    vCPUs [0, real_ncpu) so userspace reads the exact sum after drain.
+	int pc_async = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8,
+				1, "pc_async");
+	auto async_pc_insns = mk_percpu_inc_prog(pc_async);
+	int fd_pc_async = bpftime_progs_create(
+		-1, async_pc_insns.data(), async_pc_insns.size(),
+		"async_percpu_uprobe",
+		(int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+	REQUIRE(ctx.instantiate_progs_from_handlers(
+			bpftime_get_runtime_config()) >= 0);
 	REQUIRE(ctx.find_instantiated_prog(fd_cnt)->bpftime_prog_exec(
 			regs, sizeof(regs), &ret) == 0);
 	uint32_t copied_stack = 999;
@@ -607,6 +618,22 @@ TEST_CASE("async exec :0 entry offload and !prog_name exclusion",
 	REQUIRE(copied_stack == 0);
 	REQUIRE(collector.drain_async_tail_calls() == 1);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(cnt, &k0) == 1);
+
+	auto *ppc_async = ctx.find_instantiated_prog(fd_pc_async);
+	for (int i = 0; i < 12; ++i) {
+		uint64_t dummy = 0;
+		REQUIRE(ppc_async->bpftime_prog_exec(&dummy, sizeof(dummy),
+						     &ret) == 0);
+	}
+	REQUIRE(collector.drain_async_tail_calls() == 12);
+	const auto *avals = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(pc_async, &k0));
+	REQUIRE(avals != nullptr);
+	uint64_t asum = 0;
+	const int real_ncpu_async = bpftime_possible_cpus();
+	for (int c = 0; c < real_ncpu_async; ++c)
+		asum += avals[c];
+	REQUIRE(asum == 12);
 
 	// 3. Excluded prog (!sync_counter*) stays strictly synchronous on real vCPUs.
 	const uint64_t enq_before = ring->enqueued.load();
@@ -732,6 +759,7 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 			std::memcpy(s.ctx_buf, &val, sizeof(val));
 			s.ctx_len = sizeof(val);
 			s.target_prog_fd = fd1;
+			s.tail_call_depth = 1;
 			s.executing = 0;
 			// Write percpu column real_ncpu + 0 directly for fd1 to read.
 			auto *pc_ptr = const_cast<uint64_t *>(
