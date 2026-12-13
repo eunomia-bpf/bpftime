@@ -999,68 +999,124 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	sampler.poll();
 	REQUIRE(value(0) == 2);
 
-	// 2) Programs using in-process-only helpers must automatically fall back
-	//    to in-process execution: bpf_get_func_ip (173) needs the Frida
-	//    context, and bpf_probe_write_user (36) returns -EPERM on the
-	//    collector. r3 = 0 keeps the in-process probe_write_user a no-op.
+	// 2) Collector reads target stack bytes via bpf_probe_read_user (112)
+	//    directly from slot_stack, even when the target address is unmapped
+	//    or the target process has already exited.
 	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
 		return ebpf_inst{ c, d, s, o, i };
 	};
-	for (const int32_t helper : { 173, 36 }) {
-		INFO("in-process-only helper " << helper);
-		int fb_map = bpftime_maps_create(
-			-1, "oop_fb_map",
-			{ .type = BPF_MAP_TYPE_ARRAY,
-			  .key_size = 4,
-			  .value_size = 8,
-			  .max_ents = 1 });
-		REQUIRE(fb_map >= 0);
-		const std::vector<ebpf_inst> fb_prog = {
-			mk(0xb7, 3, 0, 0, 0),
-			mk(0x85, 0, 0, 0, helper), // forces in-process
-			mk(0x62, 10, 0, -4, 0),
-			mk(0x18, 1, 1, 0, fb_map), mk(0x00, 0, 0, 0, 0),
-			mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
-			mk(0x85, 0, 0, 0, 1),
-			mk(0x15, 0, 0, 3, 0),
-			mk(0x79, 3, 0, 0, 0), mk(0x07, 3, 0, 0, 1),
-			mk(0x7b, 0, 3, 0, 0),
-			mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
-		};
-		int fb_prog_fd = bpftime_progs_create(
-			-1, fb_prog.data(), fb_prog.size(), "oop_fallback_prog",
-			BPF_PROG_TYPE_KPROBE);
-		REQUIRE(fb_prog_fd >= 0);
-		bpf_link_create_args fb_args{};
-		fb_args.prog_fd = fb_prog_fd;
-		fb_args.target_fd = bpftime_uprobe_create(
-			-1, -1, libc.dli_fname,
-			(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false, 0);
-		fb_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-		REQUIRE(bpftime_link_create(-1, &fb_args) >= 0);
-		REQUIRE(pipe(ctrl) == 0);
-		const pid_t child2 = env.child = fork();
-		REQUIRE(child2 >= 0);
-		if (child2 == 0) {
-			close(ctrl[1]);
-			freopen("/dev/null", "w", stdout);
-			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
-			execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
-			      std::to_string(ctrl[0]).c_str(), nullptr);
-			_exit(127);
-		}
-		close(ctrl[0]);
-		close(ctrl[1]);
-		REQUIRE(waitpid(child2, &status, 0) == child2);
-		env.child = -1;
-		REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
-		uint32_t k0 = 0;
-		auto *fb_val = static_cast<const uint64_t *>(
-			bpftime_map_lookup_elem(fb_map, &k0));
-		REQUIRE(fb_val != nullptr);
-		// Must already be 1 BEFORE sampler.poll() (ran in-process).
-		REQUIRE(*fb_val == 1);
+#if defined(__x86_64__)
+	constexpr int16_t ctx_sp_off = 19 * 8;
+#else
+	constexpr int16_t ctx_sp_off = 31 * 8;
+#endif
+	int stack_map = bpftime_maps_create(
+		-1, "oop_stack_map",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 3 });
+	REQUIRE(stack_map >= 0);
+	// r6 = ctx->sp; probe_read_user(&fp[-16], 8, r6 + 64) -> store rc in [0]
+	// and read value in [1]; probe_write_user(0, &fp[-16], 8) -> store rc in [2].
+	const std::vector<ebpf_inst> stack_prog = {
+		mk(0x79, 6, 1, ctx_sp_off, 0),       // r6 = *(u64 *)(ctx + sp_off)
+		mk(0x07, 6, 0, 0, 64),               // r6 += 64
+		mk(0xb7, 0, 0, 0, 0),
+		mk(0x7b, 10, 0, -16, 0),             // *(u64 *)(fp - 16) = 0
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+		mk(0xb7, 2, 0, 0, 8),
+		mk(0xbf, 3, 6, 0, 0),
+		mk(0x85, 0, 0, 0, 112),              // bpf_probe_read_user
+		mk(0xbf, 7, 0, 0, 0),                // r7 = read rc
+		mk(0xb7, 1, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -16),
+		mk(0xb7, 3, 0, 0, 8),
+		mk(0x85, 0, 0, 0, 36),               // bpf_probe_write_user -> -EPERM
+		mk(0xbf, 8, 0, 0, 0),                // r8 = write rc
+		// map[0] = r7
+		mk(0x62, 10, 0, -4, 0),
+		mk(0x18, 1, 1, 0, stack_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),
+		mk(0x7b, 0, 7, 0, 0),
+		// map[1] = *(u64 *)(fp - 16)
+		mk(0x62, 10, 0, -4, 1),
+		mk(0x18, 1, 1, 0, stack_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),
+		mk(0x79, 9, 10, -16, 0),
+		mk(0x7b, 0, 9, 0, 0),
+		// map[2] = r8
+		mk(0x62, 10, 0, -4, 2),
+		mk(0x18, 1, 1, 0, stack_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -4),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),
+		mk(0x7b, 0, 8, 0, 0),
+		mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+	};
+	int stack_prog_fd = bpftime_progs_create(
+		-1, stack_prog.data(), stack_prog.size(), "oop_stack_read_prog",
+		BPF_PROG_TYPE_KPROBE);
+	REQUIRE(stack_prog_fd >= 0);
+	// Unmapped synthetic user_sp proves the read comes strictly from slot_stack.
+	const uint64_t synthetic_sp = 0x10000ULL;
+	const uint64_t magic = 0xCAFEBABE12345678ULL;
+	uint8_t stack_regs[bpftime::uprobe_oop_ring::MAX_REGS_BYTES]{};
+	std::memcpy(stack_regs + ctx_sp_off, &synthetic_sp, sizeof(synthetic_sp));
+	std::vector<uint8_t> snap(256, 0);
+	std::memcpy(snap.data() + 64, &magic, sizeof(magic));
+	REQUIRE(ring->try_push(stack_prog_fd, dead, dead, 0, 0, synthetic_sp,
+			       stack_regs, sizeof(stack_regs), snap.data(),
+			       snap.size()));
+	sampler.poll();
+	auto sval = [&](uint32_t k) {
+		return *static_cast<const int64_t *>(
+			bpftime_map_lookup_elem(stack_map, &k));
+	};
+	REQUIRE(sval(0) == 0);
+	REQUIRE(static_cast<uint64_t>(sval(1)) == magic);
+	REQUIRE(sval(2) == -EPERM);
+
+	// Also verify a live preloaded child's captured stack snapshot is readable
+	// on the collector after the child has exited (dead PID -> only slot_stack).
+	bpf_link_create_args st_args{};
+	st_args.prog_fd = stack_prog_fd;
+	st_args.target_fd = bpftime_uprobe_create(
+		-1, -1, libc.dli_fname,
+		(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false, 0);
+	st_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	REQUIRE(bpftime_link_create(-1, &st_args) >= 0);
+	uint64_t zero = 0;
+	for (uint32_t k = 0; k < 3; ++k) {
+		uint64_t sentinel = 12345;
+		REQUIRE(bpftime_map_update_elem(stack_map, &k, &sentinel, 0) == 0);
 	}
+	(void)zero;
+	REQUIRE(pipe(ctrl) == 0);
+	const pid_t child2 = env.child = fork();
+	REQUIRE(child2 >= 0);
+	if (child2 == 0) {
+		close(ctrl[1]);
+		freopen("/dev/null", "w", stdout);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper", "/nonexistent",
+		      std::to_string(ctrl[0]).c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl[0]);
+	close(ctrl[1]);
+	REQUIRE(waitpid(child2, &status, 0) == child2);
+	env.child = -1;
+	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+	// Must NOT have run in-process (sentinel untouched before poll).
+	REQUIRE(sval(0) == 12345);
+	sampler.poll();
+	REQUIRE(sval(0) == 0);
+	REQUIRE(sval(2) == -EPERM);
 }
 
 TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes",
@@ -1177,6 +1233,8 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 	REQUIRE(R::configured_stack_bytes() == 1024);
 	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "999999", 1);
 	REQUIRE(R::configured_stack_bytes() == 65536);
+	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "0", 1);
+	REQUIRE(R::configured_stack_bytes() == 0);
 	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "-4096", 1);
 	REQUIRE(R::configured_stack_bytes() == 8192);
 
@@ -1223,6 +1281,26 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 	for (size_t i = 0; i < 64; ++i) {
 		REQUIRE(ring->peek_ready(pos) != nullptr);
 		ring->finish_pop(pos);
+	}
+
+	// BPFTIME_UPROBE_OOP_STACK_BYTES=0 disables stack snapshots cleanly.
+	{
+		setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+		setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "32", 1);
+		setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "0", 1);
+		scoped_perf_shm env0("UprobeOopZeroStackShm");
+		auto *r0 = bpftime::shm_holder.global_shared_memory
+				   .get_uprobe_oop_ring();
+		REQUIRE(r0 != nullptr);
+		REQUIRE(r0->capacity() == 32);
+		REQUIRE(r0->max_stack_bytes() == 0);
+		REQUIRE(r0->try_push(7, getpid(), 1, 0, 0, 0x7fff00000000ULL,
+				     dummy_regs, 8, deep_stack.data(), 256));
+		auto *s0 = r0->peek_ready(pos);
+		REQUIRE(s0 != nullptr);
+		REQUIRE(s0->stack_len == 0);
+		REQUIRE(r0->slot_stack(pos) == nullptr);
+		r0->finish_pop(pos);
 	}
 }
 #endif

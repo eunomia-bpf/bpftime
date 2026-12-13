@@ -239,6 +239,8 @@ struct uprobe_oop_ring {
 
 	static std::size_t normalize_stack_bytes(std::size_t v) noexcept
 	{
+		if (v == 0)
+			return 0;
 		const std::size_t clamped =
 			std::clamp(v, MIN_STACK_BYTES, MAX_STACK_BYTES);
 		return clamped & ~std::size_t{ 7 };
@@ -257,8 +259,7 @@ struct uprobe_oop_ring {
 	static std::size_t configured_stack_bytes() noexcept
 	{
 		std::uint64_t v = 0;
-		if (!parse_env_u64("BPFTIME_UPROBE_OOP_STACK_BYTES", v) ||
-		    v == 0)
+		if (!parse_env_u64("BPFTIME_UPROBE_OOP_STACK_BYTES", v))
 			return DEFAULT_STACK_BYTES;
 		return normalize_stack_bytes(static_cast<std::size_t>(
 			std::min<std::uint64_t>(v, MAX_STACK_BYTES)));
@@ -296,14 +297,19 @@ struct uprobe_oop_ring {
 		auto raw_slots = slot_alloc.allocate(cap);
 		for (std::size_t i = 0; i < cap; ++i)
 			new (raw_slots.get() + i) slot();
-		try {
-			auto raw_stacks = byte_alloc.allocate(cap * stack_bytes);
-			std::memset(raw_stacks.get(), 0, cap * stack_bytes);
-			slots_ = raw_slots;
-			stacks_ = raw_stacks;
-		} catch (...) {
-			slot_alloc.deallocate(raw_slots, cap);
-			throw;
+		slots_ = raw_slots;
+		if (stack_bytes > 0) {
+			try {
+				auto raw_stacks =
+					byte_alloc.allocate(cap * stack_bytes);
+				std::memset(raw_stacks.get(), 0,
+					    cap * stack_bytes);
+				stacks_ = raw_stacks;
+			} catch (...) {
+				slots_ = nullptr;
+				slot_alloc.deallocate(raw_slots, cap);
+				throw;
+			}
 		}
 		capacity_ = static_cast<std::uint32_t>(cap);
 		stack_bytes_ = static_cast<std::uint32_t>(stack_bytes);
@@ -321,6 +327,8 @@ struct uprobe_oop_ring {
 
 	std::uint8_t *slot_stack(std::uint64_t pos) noexcept
 	{
+		if (!stacks_ || stack_bytes_ == 0)
+			return nullptr;
 		const std::size_t idx =
 			static_cast<std::size_t>(pos) &
 			(static_cast<std::size_t>(capacity_) - 1);
@@ -332,7 +340,7 @@ struct uprobe_oop_ring {
 		      const void *regs, std::size_t regs_len,
 		      const void *stack, std::size_t stack_len) noexcept
 	{
-		if (!slots_ || !stacks_ || capacity_ == 0 || stack_bytes_ == 0)
+		if (!slots_ || capacity_ == 0 || (stack_bytes_ > 0 && !stacks_))
 			return false;
 		const std::size_t mask = static_cast<std::size_t>(capacity_) - 1;
 		uint64_t pos = head_.load(std::memory_order_relaxed);
@@ -356,7 +364,9 @@ struct uprobe_oop_ring {
 		s.pid.store(pid, std::memory_order_release);
 		s.prog_id = prog_id, s.tid = tid;
 		s.regs_len = std::min(regs_len, MAX_REGS_BYTES);
-		s.stack_len = std::min<std::size_t>(stack_len, stack_bytes_);
+		s.stack_len = (stack && stacks_ && stack_bytes_ > 0) ?
+				      std::min<std::size_t>(stack_len, stack_bytes_) :
+				      0;
 		s.cookie = cookie, s.fsbase = fsbase, s.user_sp = user_sp;
 		if (regs && s.regs_len)
 			std::memcpy(s.regs, regs, s.regs_len);
@@ -370,7 +380,7 @@ struct uprobe_oop_ring {
 	// SIGKILLed between claiming and publishing it.
 	slot *peek_ready(uint64_t &pos) noexcept
 	{
-		if (!slots_ || !stacks_ || capacity_ == 0)
+		if (!slots_ || capacity_ == 0)
 			return nullptr;
 		pos = tail_.load(std::memory_order_relaxed);
 		auto &s = slot_at(pos);
