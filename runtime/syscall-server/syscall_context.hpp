@@ -205,6 +205,11 @@ class syscall_context {
 	FILE *fopen_with_map_files_fallback(const char *pathname,
 					    const char *flags);
 
+	// Set once a loader creates a SW_CPU_CLOCK / SW_TASK_CLOCK software
+	// perf event so loaders without clock-based sampling never enter the
+	// sampler poll path or instantiate a second attach context.
+	std::atomic<bool> has_software_perf_clock_events_{ false };
+
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	void initialize_cuda();
 	int poll_gpu_ringbuf_map(int mapfd, void *ctx,

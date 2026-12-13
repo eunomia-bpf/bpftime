@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "syscall_context.hpp"
+#include "perf_event_sampler.hpp"
 #include "syscall_server_utils.hpp"
 #include "syscall_server_internal_dispatch.hpp"
 #if defined(__x86_64__)
@@ -33,6 +34,11 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <utility>
+
+bpftime::bpf_attach_ctx &get_global_attach_ctx()
+{
+	return bpftime::get_software_perf_sampler().attach_ctx();
+}
 
 // 0 = uninitialized, 1 = in progress, 2 = done, 3 = disabled
 static int ctx_initialized = 0;
