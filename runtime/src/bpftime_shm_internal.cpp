@@ -1448,6 +1448,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	// The segment goes away with this object; leases must not touch it.
 	async_tail_call_ring = nullptr;
 	vcpu_locks = nullptr;
+	runtime_config = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
