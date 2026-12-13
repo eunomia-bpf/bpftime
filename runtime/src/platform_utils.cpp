@@ -117,6 +117,8 @@ int bpftime_possible_cpus()
 
 int bpftime_vcpu_slot_count()
 {
+	if (!bpftime_global_shm_is_initialized())
+		return bpftime_possible_cpus();
 	auto &shm = bpftime::shm_holder.global_shared_memory;
 	const int slots = shm.vcpu_slot_count();
 	return slots > 0 ? slots : bpftime_possible_cpus();

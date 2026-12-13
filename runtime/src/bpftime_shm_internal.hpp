@@ -557,8 +557,11 @@ class bpftime_shm {
 	}
 	void bump_async_prog_array_gen() noexcept
 	{
+		if (!bpftime_global_shm_is_initialized())
+			return;
 		auto *ring = async_tail_call_ring;
-		if (!ring && open_type != shm_open_type::SHM_NO_CREATE) {
+		if (!ring && open_type != shm_open_type::SHM_NO_CREATE &&
+		    segment.get_segment_manager() != nullptr) {
 			ring = segment.get_segment_manager()
 				       ->find_no_lock<
 					       bpftime_async_tail_call_ring>(
