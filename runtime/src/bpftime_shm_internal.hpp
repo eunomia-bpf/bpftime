@@ -22,6 +22,11 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 #include "bpftime_shm.hpp"
 #include <handler/handler_manager.hpp>
 #include <optional>
@@ -194,13 +199,21 @@ struct uprobe_oop_ring {
 	static constexpr std::size_t MIN_STACK_BYTES = 1024;
 	static constexpr std::size_t MAX_STACK_BYTES = 65536;
 	static constexpr std::size_t SITE_HINTS = 64;
+	static constexpr std::size_t CHAIN_HINTS = 512;
+	static constexpr std::size_t MAX_CHAIN_DEPTH = 4;
 
 	struct slot {
 		std::atomic<std::uint64_t> seq{ 0 };
 		std::atomic<std::int32_t> pid{ 0 }; // also used to reclaim
 		std::int32_t prog_id = -1, tid = 0;
 		std::uint32_t regs_len = 0, stack_len = 0;
+		std::uint32_t extra_len = 0;
+		std::uint8_t chain_len = 0;
+		std::uint8_t pad0_[3]{};
 		std::uint64_t cookie = 0, fsbase = 0, user_sp = 0;
+		std::uint64_t extra_addr = 0, extra_anchor = 0;
+		std::uint64_t chain_addr[MAX_CHAIN_DEPTH]{};
+		std::uint64_t chain_val[MAX_CHAIN_DEPTH]{};
 		std::uint8_t regs[MAX_REGS_BYTES]{};
 	};
 
@@ -214,13 +227,33 @@ struct uprobe_oop_ring {
 		std::atomic<std::uint64_t> drained{ 0 };
 		std::atomic<std::uint64_t> zero_stack{ 0 };
 		std::atomic<std::uint64_t> stack_bytes{ 0 };
-		std::uint8_t pad_tail[32]{};
+		std::atomic<std::uint64_t> extra_bytes{ 0 };
+		std::uint8_t pad_tail[24]{};
 	};
 
 	struct site_hint {
 		std::atomic<std::uint64_t> key{ 0 };
 		std::atomic<std::uint32_t> stack_bytes{ 0 };
 		std::atomic<std::uint32_t> samples{ 0 };
+	};
+
+	struct extra_chain_hint_data {
+		std::uint8_t depth = 0;
+		std::int32_t off[MAX_CHAIN_DEPTH]{};
+		std::uint32_t back_bytes = 0;
+		std::uint32_t fwd_bytes = 0;
+	};
+
+	struct extra_chain_hint {
+		std::atomic<std::uint64_t> key{ 0 };
+		std::atomic<std::uint32_t> ready{ 0 };
+		std::int32_t pid = 0;
+		std::int32_t prog_id = -1;
+		std::uint8_t depth = 0;
+		std::uint8_t pad_[3]{};
+		std::int32_t off[MAX_CHAIN_DEPTH]{};
+		std::atomic<std::uint32_t> back_bytes{ 0 };
+		std::atomic<std::uint32_t> fwd_bytes{ 0 };
 	};
 
 	shard_state shards_[MAX_SHARDS];
@@ -232,9 +265,11 @@ struct uprobe_oop_ring {
 	std::uint32_t configured_workers_ = 0;
 	std::uint32_t stack_bytes_ = 0;
 	std::uint32_t adaptive_stack_ = 1;
+	std::uint32_t extra_chain_enabled_ = 0;
 	boost::interprocess::offset_ptr<slot> slots_{ nullptr };
 	boost::interprocess::offset_ptr<std::uint8_t> stacks_{ nullptr };
 	site_hint hints_[SITE_HINTS];
+	extra_chain_hint chain_hints_[CHAIN_HINTS];
 
 	static bool parse_env_u64(const char *name, std::uint64_t &out) noexcept
 	{
@@ -323,6 +358,12 @@ struct uprobe_oop_ring {
 		return std::strcmp(raw, "0") != 0;
 	}
 
+	static bool configured_extra_chain() noexcept
+	{
+		const char *raw = std::getenv("BPFTIME_UPROBE_OOP_EXTRA_CHAIN");
+		return raw != nullptr && std::strcmp(raw, "1") == 0;
+	}
+
 	static std::size_t required_bytes(std::size_t cap,
 					  std::size_t stack_bytes) noexcept
 	{
@@ -355,11 +396,28 @@ struct uprobe_oop_ring {
 		return k ? k : 1ULL;
 	}
 
+	static constexpr std::uint64_t chain_key(std::int32_t prog_id,
+						 std::int32_t pid) noexcept
+	{
+		std::uint64_t k =
+			(static_cast<std::uint64_t>(
+				 static_cast<std::uint32_t>(prog_id))
+			 << 32) ^
+			(static_cast<std::uint64_t>(
+				 static_cast<std::uint32_t>(pid)) *
+			 0xbf58476d1ce4e5b9ULL);
+		k ^= k >> 30;
+		k *= 0x94d049bb133111ebULL;
+		k ^= k >> 31;
+		return k ? k : 1ULL;
+	}
+
 	uprobe_oop_ring(const shm_init_ctx &ctx,
 			std::size_t cap = DEFAULT_CAPACITY,
 			std::size_t stack_bytes = DEFAULT_STACK_BYTES,
 			std::uint32_t workers = DEFAULT_WORKERS,
-			bool adaptive_stack = true)
+			bool adaptive_stack = true,
+			bool extra_chain = false)
 	{
 		cap = normalize_capacity(cap);
 		stack_bytes = normalize_stack_bytes(stack_bytes);
@@ -390,6 +448,7 @@ struct uprobe_oop_ring {
 		shard_capacity_ = static_cast<std::uint32_t>(cap / shards);
 		stack_bytes_ = static_cast<std::uint32_t>(stack_bytes);
 		adaptive_stack_ = adaptive_stack ? 1u : 0u;
+		extra_chain_enabled_ = extra_chain ? 1u : 0u;
 		for (std::uint32_t sh = 0; sh < shards; ++sh) {
 			const std::size_t base =
 				static_cast<std::size_t>(sh) * shard_capacity_;
@@ -408,6 +467,10 @@ struct uprobe_oop_ring {
 	}
 	std::size_t max_stack_bytes() const noexcept { return stack_bytes_; }
 	bool adaptive_stack() const noexcept { return adaptive_stack_ != 0; }
+	bool extra_chain_enabled() const noexcept
+	{
+		return extra_chain_enabled_ != 0;
+	}
 
 	std::size_t shard_for_pid(std::int32_t pid) const noexcept
 	{
@@ -540,10 +603,222 @@ struct uprobe_oop_ring {
 			slot_h->samples.fetch_add(1, std::memory_order_release);
 	}
 
+	bool get_extra_chain_hint(std::int32_t prog_id, std::int32_t pid,
+				  extra_chain_hint_data &out) const noexcept
+	{
+		if (!extra_chain_enabled() || stack_bytes_ == 0 || pid <= 0)
+			return false;
+		const std::uint64_t key = chain_key(prog_id, pid);
+		const std::size_t start = key & (CHAIN_HINTS - 1);
+		for (std::size_t probe = 0; probe < 16; ++probe) {
+			const auto &h = chain_hints_[(start + probe) &
+						     (CHAIN_HINTS - 1)];
+			const std::uint64_t hk =
+				h.key.load(std::memory_order_acquire);
+			if (hk == 0)
+				return false;
+			if (hk == key) {
+				if (h.ready.load(std::memory_order_acquire) != 1)
+					return false;
+				const std::int32_t hpid = h.pid;
+				const std::int32_t hprog = h.prog_id;
+				const std::uint8_t hdepth = h.depth;
+				if (hpid != pid || hprog != prog_id ||
+				    hdepth == 0 || hdepth > MAX_CHAIN_DEPTH)
+					return false;
+				extra_chain_hint_data tmp{};
+				tmp.depth = hdepth;
+				for (std::uint8_t i = 0; i < hdepth; ++i)
+					tmp.off[i] = h.off[i];
+				tmp.back_bytes = h.back_bytes.load(
+					std::memory_order_relaxed);
+				tmp.fwd_bytes = h.fwd_bytes.load(
+					std::memory_order_relaxed);
+				// Re-validate in case a dead-PID slot was reclaimed.
+				if (h.key.load(std::memory_order_acquire) !=
+					    key ||
+				    h.ready.load(std::memory_order_acquire) != 1)
+					return false;
+				out = tmp;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool has_extra_chain_hint(std::int32_t prog_id,
+				  std::int32_t pid) const noexcept
+	{
+		extra_chain_hint_data dummy{};
+		return get_extra_chain_hint(prog_id, pid, dummy);
+	}
+
+	bool record_extra_chain_hint(std::int32_t prog_id, std::int32_t pid,
+				     std::uint8_t depth,
+				     const std::int32_t *off,
+				     std::uint32_t back_bytes,
+				     std::uint32_t fwd_bytes) noexcept
+	{
+		if (!extra_chain_enabled() || stack_bytes_ == 0 || pid <= 0 ||
+		    depth == 0 || depth > MAX_CHAIN_DEPTH || !off)
+			return false;
+		const std::uint64_t key = chain_key(prog_id, pid);
+		const std::size_t start = key & (CHAIN_HINTS - 1);
+		for (std::size_t probe = 0; probe < 16; ++probe) {
+			auto &h = chain_hints_[(start + probe) &
+					       (CHAIN_HINTS - 1)];
+			const std::uint64_t hk =
+				h.key.load(std::memory_order_acquire);
+			if (hk == key)
+				return false;
+			if (hk == 0) {
+				std::uint64_t expected = 0;
+				if (h.key.compare_exchange_strong(
+					    expected, key,
+					    std::memory_order_acq_rel)) {
+					h.pid = pid;
+					h.prog_id = prog_id;
+					h.depth = depth;
+					for (std::uint8_t i = 0; i < depth; ++i)
+						h.off[i] = off[i];
+					h.back_bytes.store(
+						back_bytes,
+						std::memory_order_relaxed);
+					h.fwd_bytes.store(
+						fwd_bytes,
+						std::memory_order_relaxed);
+					h.ready.store(
+						1, std::memory_order_release);
+					return true;
+				}
+				if (expected == key)
+					return false;
+			}
+		}
+#if defined(__unix__) || defined(__APPLE__)
+		// Probe window full: reclaim a slot owned by an exited PID.
+		for (std::size_t probe = 0; probe < 16; ++probe) {
+			auto &h = chain_hints_[(start + probe) &
+					       (CHAIN_HINTS - 1)];
+			if (h.ready.load(std::memory_order_acquire) != 1)
+				continue;
+			const std::int32_t old_pid = h.pid;
+			if (old_pid <= 0 ||
+			    !(::kill(old_pid, 0) != 0 && errno == ESRCH))
+				continue;
+			std::uint32_t exp_ready = 1;
+			if (!h.ready.compare_exchange_strong(
+				    exp_ready, 2, std::memory_order_acq_rel))
+				continue;
+			h.pid = pid;
+			h.prog_id = prog_id;
+			h.depth = depth;
+			for (std::uint8_t i = 0; i < depth; ++i)
+				h.off[i] = off[i];
+			h.back_bytes.store(back_bytes,
+					   std::memory_order_relaxed);
+			h.fwd_bytes.store(fwd_bytes, std::memory_order_relaxed);
+			h.key.store(key, std::memory_order_release);
+			h.ready.store(1, std::memory_order_release);
+			return true;
+		}
+#endif
+		return false;
+	}
+
+	void update_extra_chain_bounds(std::int32_t prog_id, std::int32_t pid,
+				       std::size_t max_back,
+				       std::size_t max_fwd,
+				       bool overflowed) noexcept
+	{
+		if (!extra_chain_enabled() || stack_bytes_ == 0 || pid <= 0)
+			return;
+		if (!overflowed && max_back == 0 && max_fwd == 0)
+			return;
+		const std::uint64_t key = chain_key(prog_id, pid);
+		const std::size_t start = key & (CHAIN_HINTS - 1);
+		for (std::size_t probe = 0; probe < 16; ++probe) {
+			auto &h = chain_hints_[(start + probe) &
+					       (CHAIN_HINTS - 1)];
+			const std::uint64_t hk =
+				h.key.load(std::memory_order_acquire);
+			if (hk == 0)
+				return;
+			if (hk == key) {
+				if (h.ready.load(std::memory_order_acquire) != 1)
+					return;
+				const std::size_t max_extra =
+					std::min<std::size_t>(stack_bytes_ / 2,
+							      8192u);
+				const std::uint32_t want_back =
+					static_cast<std::uint32_t>(
+						std::min<std::size_t>(
+							overflowed ?
+								max_extra :
+								((max_back +
+								  1024u + 511u) &
+								 ~std::size_t{ 511 }),
+							max_extra));
+				const std::uint32_t want_fwd =
+					static_cast<std::uint32_t>(
+						std::min<std::size_t>(
+							(max_fwd + 256u +
+							 255u) &
+								~std::size_t{ 255 },
+							std::min<std::size_t>(
+								max_extra / 2,
+								2048u)));
+				std::uint32_t cur_b = h.back_bytes.load(
+					std::memory_order_relaxed);
+				while (want_back > cur_b &&
+				       !h.back_bytes.compare_exchange_weak(
+					       cur_b, want_back,
+					       std::memory_order_relaxed)) {
+				}
+				std::uint32_t cur_f = h.fwd_bytes.load(
+					std::memory_order_relaxed);
+				while (want_fwd > cur_f &&
+				       !h.fwd_bytes.compare_exchange_weak(
+					       cur_f, want_fwd,
+					       std::memory_order_relaxed)) {
+				}
+				return;
+			}
+		}
+	}
+
+#if defined(__linux__)
+	static ssize_t safe_copy_from_self(int pid, std::uintptr_t remote_addr,
+					   void *local_dst,
+					   std::size_t len) noexcept
+	{
+		if (!local_dst || len == 0 || remote_addr < 0x10000ULL ||
+		    remote_addr > UINTPTR_MAX - len)
+			return -1;
+		struct iovec liov {
+			local_dst, len
+		};
+		struct iovec riov {
+			reinterpret_cast<void *>(remote_addr), len
+		};
+		return static_cast<ssize_t>(::syscall(SYS_process_vm_readv, pid,
+						      &liov, 1UL, &riov, 1UL,
+						      0UL));
+	}
+#endif
+
 	bool try_push(int32_t prog_id, int32_t pid, int32_t tid,
 		      uint64_t cookie, uint64_t fsbase, uint64_t user_sp,
 		      const void *regs, std::size_t regs_len,
-		      const void *stack, std::size_t stack_len) noexcept
+		      const void *stack, std::size_t stack_len,
+		      std::uint64_t extra_addr = 0,
+		      std::uint64_t extra_anchor = 0,
+		      const void *extra = nullptr, std::size_t extra_len = 0,
+		      std::uint8_t chain_len = 0,
+		      const std::uint64_t *chain_addr = nullptr,
+		      const std::uint64_t *chain_val = nullptr,
+		      bool safe_extra_copy = false,
+		      bool *pvmr_denied = nullptr) noexcept
 	{
 		if (!slots_ || capacity_ == 0 || shard_capacity_ == 0 ||
 		    (stack_bytes_ > 0 && !stacks_))
@@ -581,11 +856,134 @@ struct uprobe_oop_ring {
 					std::min<std::size_t>(stack_len,
 							      stack_bytes_)) :
 				0;
+		s.extra_len = 0;
+		s.extra_addr = 0;
+		s.extra_anchor = 0;
+		s.chain_len = (chain_addr && chain_val) ?
+				      std::min<std::uint8_t>(chain_len,
+							     MAX_CHAIN_DEPTH) :
+				      0;
+		for (std::uint8_t i = 0; i < s.chain_len; ++i) {
+			s.chain_addr[i] = chain_addr[i];
+			s.chain_val[i] = chain_val[i];
+		}
 		s.cookie = cookie, s.fsbase = fsbase, s.user_sp = user_sp;
 		if (regs && s.regs_len)
 			std::memcpy(s.regs, regs, s.regs_len);
-		if (stack && s.stack_len)
-			std::memcpy(slot_stack(shard, pos), stack, s.stack_len);
+		if (std::uint8_t *slab = slot_stack(shard, pos); slab) {
+			if (stack && s.stack_len)
+				std::memcpy(slab, stack, s.stack_len);
+			const std::size_t extra_room =
+				stack_bytes_ > s.stack_len ?
+					(stack_bytes_ - s.stack_len) :
+					0;
+			const std::size_t req_extra =
+				(extra_len > 0 && extra_room > 0) ?
+					std::min<std::size_t>(extra_len,
+							      extra_room) :
+					0;
+			if (req_extra > 0) {
+#if defined(__linux__)
+				if (safe_extra_copy) {
+					const bool denied =
+						pvmr_denied && *pvmr_denied;
+					if (!denied && extra_addr != 0 &&
+					    extra_anchor >= extra_addr) {
+						std::uint8_t *dst =
+							slab + s.stack_len;
+						errno = 0;
+						const ssize_t n =
+							safe_copy_from_self(
+								pid, extra_addr,
+								dst, req_extra);
+						if (n > 0 &&
+						    extra_addr +
+								    static_cast<std::uint64_t>(
+									    n) >
+							    extra_anchor) {
+							s.extra_addr =
+								extra_addr;
+							s.extra_anchor =
+								extra_anchor;
+							s.extra_len =
+								static_cast<std::uint32_t>(
+									n);
+						} else if (n < 0 &&
+							   (errno == EPERM ||
+							    errno == ENOSYS)) {
+							if (pvmr_denied)
+								*pvmr_denied =
+									true;
+						} else {
+							const std::uintptr_t cur_page =
+								static_cast<std::uintptr_t>(
+									extra_anchor) &
+								~std::uintptr_t{
+									4095
+								};
+							const std::uintptr_t want_hi =
+								static_cast<std::uintptr_t>(
+									extra_addr) +
+								req_extra;
+							std::uintptr_t tries[2]{};
+							std::size_t ntries = 0;
+							if (cur_page >= 4096 &&
+							    extra_addr <
+								    cur_page -
+									    4096)
+								tries[ntries++] =
+									cur_page -
+									4096;
+							if (cur_page >
+							    extra_addr)
+								tries[ntries++] =
+									cur_page;
+							for (std::size_t ti = 0;
+							     ti < ntries;
+							     ++ti) {
+								const std::uintptr_t lo =
+									tries[ti];
+								if (want_hi <= lo)
+									continue;
+								const std::size_t flen =
+									std::min<std::size_t>(
+										want_hi -
+											lo,
+										extra_room);
+								const ssize_t n2 =
+									safe_copy_from_self(
+										pid,
+										lo,
+										dst,
+										flen);
+								if (n2 > 0 &&
+								    lo + static_cast<std::size_t>(
+										 n2) >
+									    extra_anchor) {
+									s.extra_addr =
+										lo;
+									s.extra_anchor =
+										extra_anchor;
+									s.extra_len =
+										static_cast<std::uint32_t>(
+											n2);
+									break;
+								}
+							}
+						}
+					}
+				} else
+#endif
+				if (extra) {
+					std::memcpy(slab + s.stack_len, extra,
+						    req_extra);
+					s.extra_addr = extra_addr;
+					s.extra_anchor = extra_anchor;
+					s.extra_len = static_cast<std::uint32_t>(
+						req_extra);
+				}
+			}
+		}
 		s.seq.store(pos + 1, std::memory_order_release);
 		return true;
 	}
@@ -647,6 +1045,13 @@ struct uprobe_oop_ring {
 						slen,
 					std::memory_order_relaxed);
 			}
+			if (const std::uint32_t elen = s.extra_len; elen > 0) {
+				st.extra_bytes.store(
+					st.extra_bytes.load(
+						std::memory_order_relaxed) +
+						elen,
+					std::memory_order_relaxed);
+			}
 		}
 		// Clear pid before releasing seq so a reused slot never sees a
 		// stale dead pid from a prior wrap before the new writer runs.
@@ -685,6 +1090,15 @@ struct uprobe_oop_ring {
 		uint64_t total = 0;
 		for (std::uint32_t sh = 0; sh < active_shards_; ++sh)
 			total += shards_[sh].stack_bytes.load(
+				std::memory_order_relaxed);
+		return total;
+	}
+
+	uint64_t extra_bytes_copied() const noexcept
+	{
+		uint64_t total = 0;
+		for (std::uint32_t sh = 0; sh < active_shards_; ++sh)
+			total += shards_[sh].extra_bytes.load(
 				std::memory_order_relaxed);
 		return total;
 	}

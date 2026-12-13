@@ -157,9 +157,23 @@ class base_attach_manager;
 class handler_manager;
 class bpftime_prog;
 
+struct oop_read_event {
+	uintptr_t addr = 0;
+	uint64_t val8 = 0;
+	uint32_t size = 0;
+	bool from_stack = false;
+};
+
 struct oop_read_tracker {
+	static constexpr uint32_t MAX_LOG = 128;
 	size_t max_stack_off = 0;
 	bool stack_overflow = false;
+	size_t max_extra_back = 0;
+	size_t max_extra_fwd = 0;
+	bool extra_overflow = false;
+	bool learn_chain = false;
+	uint32_t log_len = 0;
+	oop_read_event log[MAX_LOG]{};
 };
 
 struct oop_read_cache {
@@ -175,6 +189,7 @@ struct oop_read_cache {
 };
 
 struct perf_sample_override {
+	static constexpr size_t MAX_CHAIN_DEPTH = 4;
 	int pid = 0;
 	int tid = 0;
 	uint64_t fsbase = 0;
@@ -183,6 +198,13 @@ struct perf_sample_override {
 	size_t stack_len = 0;
 	const char *comm = nullptr;
 	uint64_t event_gen = 0;
+	uint64_t extra_addr = 0;
+	uint64_t extra_anchor = 0;
+	const uint8_t *extra_data = nullptr;
+	size_t extra_len = 0;
+	uint8_t chain_len = 0;
+	uint64_t chain_addr[MAX_CHAIN_DEPTH]{};
+	uint64_t chain_val[MAX_CHAIN_DEPTH]{};
 	oop_read_tracker *tracker = nullptr;
 	oop_read_cache *read_cache = nullptr;
 };

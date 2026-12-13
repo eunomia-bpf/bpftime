@@ -213,12 +213,58 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
 }
 
 #if __linux__
+static bool oop_log_stack_read(const bpftime::perf_sample_override *ov,
+			       bpftime::oop_read_tracker *tr, uintptr_t addr,
+			       uint64_t val8) noexcept
+{
+	if (tr->log_len >= bpftime::oop_read_tracker::MAX_LOG)
+		return false;
+	const bool val_on_stack =
+		ov->stack_rsp != 0 && val8 >= ov->stack_rsp &&
+		val8 - ov->stack_rsp < 65536;
+	// Positive offsets from fsbase hold pthread TSD (struct pthread);
+	// negative offsets only qualify as static TLS when not pointing into
+	// the active C stack (secondary threads place fsbase above their stack).
+	const bool in_tls =
+		ov->fsbase != 0 && !val_on_stack &&
+		((addr >= ov->fsbase && addr - ov->fsbase <= 4096) ||
+		 (addr < ov->fsbase && ov->fsbase - addr <= 4096 &&
+		  !(ov->stack_rsp != 0 && addr >= ov->stack_rsp &&
+		    addr - ov->stack_rsp < 65536)));
+	bool matches_prev = in_tls;
+	for (uint32_t i = 0; !matches_prev && i < tr->log_len; ++i) {
+		const uint64_t p = tr->log[i].val8;
+		if (p >= 0x10000ULL && p < 0x00007ffffffff000ULL &&
+		    (p & 7u) == 0 && addr >= p && addr - p < 2048) {
+			matches_prev = true;
+		}
+	}
+	if (!matches_prev)
+		return false;
+	tr->log[tr->log_len++] = { addr, val8, 8, true };
+	return true;
+}
+
 static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 				     void *dst, const void *src,
 				     size_t size) noexcept
 {
 	const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
 	auto *tr = ov->tracker;
+	for (uint8_t i = 0; i < ov->chain_len &&
+			    i < bpftime::perf_sample_override::MAX_CHAIN_DEPTH;
+	     ++i) {
+		const uintptr_t ca = static_cast<uintptr_t>(ov->chain_addr[i]);
+		if (ca != 0 && size <= 8 && addr >= ca &&
+		    (addr - ca) <= (8 - size)) {
+			memcpy(dst,
+			       reinterpret_cast<const uint8_t *>(
+				       &ov->chain_val[i]) +
+				       (addr - ca),
+			       size);
+			return true;
+		}
+	}
 	if (ov->stack_rsp != 0 && addr >= ov->stack_rsp &&
 	    addr - ov->stack_rsp < 65536) {
 		const size_t end_off = (addr - ov->stack_rsp) + size;
@@ -232,11 +278,46 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 		    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
 			memcpy(dst, ov->stack_data + (addr - ov->stack_rsp),
 			       size);
+			if (tr && tr->learn_chain && size == 8) {
+				uint64_t val8 = 0;
+				memcpy(&val8, dst, 8);
+				oop_log_stack_read(ov, tr, addr, val8);
+			}
 			return true;
 		}
 		if (tr)
 			tr->stack_overflow = true;
 	}
+	bool near_extra = false;
+	if (const uintptr_t anchor = static_cast<uintptr_t>(ov->extra_anchor);
+	    tr && anchor != 0) {
+		const bool in_back = addr < anchor && (anchor - addr <= 16384);
+		const bool in_fwd = addr >= anchor && (addr - anchor <= 4096) &&
+				    size <= 4096 - (addr - anchor);
+		if (in_back || in_fwd) {
+			near_extra = true;
+			if (addr < anchor) {
+				const size_t back =
+					static_cast<size_t>(anchor - addr);
+				if (back > tr->max_extra_back)
+					tr->max_extra_back = back;
+			}
+			if (addr <= UINTPTR_MAX - size && addr + size > anchor) {
+				const size_t fwd = static_cast<size_t>(
+					(addr + size) - anchor);
+				if (fwd > tr->max_extra_fwd)
+					tr->max_extra_fwd = fwd;
+			}
+		}
+	}
+	if (ov->extra_data != nullptr && ov->extra_len > 0 &&
+	    addr >= ov->extra_addr && size <= ov->extra_len &&
+	    (addr - ov->extra_addr) <= (ov->extra_len - size)) {
+		memcpy(dst, ov->extra_data + (addr - ov->extra_addr), size);
+		return true;
+	}
+	if (tr && near_extra && ov->extra_len > 0)
+		tr->extra_overflow = true;
 
 	bool ok = false;
 	// Per-event 4-slot x 512 B read-ahead cache owned by the collector
@@ -293,6 +374,14 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 		struct iovec remote = { const_cast<void *>(src), size };
 		ok = syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote,
 			     1, 0) == static_cast<ssize_t>(size);
+	}
+	if (ok && tr && tr->learn_chain &&
+	    tr->log_len < bpftime::oop_read_tracker::MAX_LOG) {
+		uint64_t val8 = 0;
+		if (size == 8)
+			memcpy(&val8, dst, 8);
+		tr->log[tr->log_len++] = { addr, val8,
+					   static_cast<uint32_t>(size), false };
 	}
 	return ok;
 }

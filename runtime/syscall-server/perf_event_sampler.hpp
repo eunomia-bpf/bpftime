@@ -72,11 +72,16 @@ class software_perf_event_sampler {
 							(ring->stack_bytes_copied() /
 							 pushed) :
 							0;
+					const uint64_t avg_eb =
+						pushed ?
+							(ring->extra_bytes_copied() /
+							 pushed) :
+							0;
 					SPDLOG_INFO(
-						"Out-of-process uprobe summary: handled={}, dropped={}, pushed={}, zero_stack={}, avg_stack_bytes={}",
+						"Out-of-process uprobe summary: handled={}, dropped={}, pushed={}, zero_stack={}, avg_stack_bytes={}, avg_extra_bytes={}",
 						handled, ring->dropped(), pushed,
 						ring->zero_stack_pushed(),
-						avg_sb);
+						avg_sb, avg_eb);
 				}
 			}
 		}
@@ -765,9 +770,15 @@ class software_perf_event_sampler {
 		char comm[16]{};
 	};
 
+	struct oop_learn_budget_entry {
+		uint64_t key = 0;
+		uint32_t seen = 0;
+	};
+
 	struct oop_worker_scratch {
 		oop_read_cache read_cache{};
 		oop_comm_entry comm_cache[32]{};
+		oop_learn_budget_entry learn_budget[32]{};
 	};
 
 	static void pre_shm_destroy_cb(void *owner) noexcept
@@ -780,6 +791,167 @@ class software_perf_event_sampler {
 				std::memory_order_release);
 		}
 		self->stop_oop_workers();
+	}
+
+	static bool is_canonical_aligned_ptr(uint64_t v) noexcept
+	{
+		return v >= 0x10000ULL && v < 0x00007ffffffff000ULL &&
+		       (v & 7u) == 0;
+	}
+
+	// Discover a TLS-rooted pointer chain (1..4 hops) whose terminal pointer
+	// anchors a clustered set of non-stack reads (e.g. a thread's ephemeral
+	// interpreter frame arena), and publish it to the ring's hint table.
+	static void learn_extra_chain(uprobe_oop_ring *ring, int32_t prog_id,
+				      int pid, uint64_t fsbase,
+				      uint64_t stack_rsp,
+				      const oop_read_tracker &tr) noexcept
+	{
+		if (fsbase == 0 || tr.log_len < 2)
+			return;
+		struct chain_node {
+			uintptr_t ptr = 0;
+			uint8_t depth = 0;
+			int32_t off[uprobe_oop_ring::MAX_CHAIN_DEPTH]{};
+			uint32_t hop_log_idx = 0;
+		};
+		chain_node nodes[16]{};
+		uint32_t n_nodes = 0;
+		bool is_hop_read[oop_read_tracker::MAX_LOG]{};
+		for (uint32_t i = 0; i < tr.log_len && n_nodes < 16; ++i) {
+			const auto &e = tr.log[i];
+			if (e.size != 8 || !is_canonical_aligned_ptr(e.val8) ||
+			    e.val8 == fsbase)
+				continue;
+			const bool addr_on_stack =
+				stack_rsp != 0 && e.addr >= stack_rsp &&
+				e.addr - stack_rsp < 65536;
+			const bool val_on_stack =
+				stack_rsp != 0 && e.val8 >= stack_rsp &&
+				e.val8 - stack_rsp < 65536;
+			const bool in_tls =
+				!val_on_stack &&
+				((e.addr >= fsbase && e.addr - fsbase <= 4096) ||
+				 (e.addr < fsbase && fsbase - e.addr <= 4096 &&
+				  !addr_on_stack));
+			if (in_tls) {
+				auto &nd = nodes[n_nodes++];
+				nd.ptr = static_cast<uintptr_t>(e.val8);
+				nd.depth = 1;
+				nd.off[0] = static_cast<int32_t>(
+					static_cast<intptr_t>(e.addr) -
+					static_cast<intptr_t>(fsbase));
+				nd.hop_log_idx = i;
+				is_hop_read[i] = true;
+				continue;
+			}
+			for (uint32_t j = 0; j < n_nodes && n_nodes < 16; ++j) {
+				const auto &par = nodes[j];
+				if (par.depth >=
+				    uprobe_oop_ring::MAX_CHAIN_DEPTH)
+					continue;
+				if (e.addr >= par.ptr &&
+				    e.addr - par.ptr < 2048) {
+					auto &nd = nodes[n_nodes++];
+					nd.ptr = static_cast<uintptr_t>(e.val8);
+					nd.depth =
+						static_cast<uint8_t>(par.depth +
+								     1u);
+					for (uint8_t k = 0; k < par.depth; ++k)
+						nd.off[k] = par.off[k];
+					nd.off[par.depth] =
+						static_cast<int32_t>(e.addr -
+								     par.ptr);
+					nd.hop_log_idx = i;
+					is_hop_read[i] = true;
+					break;
+				}
+			}
+		}
+		if (n_nodes == 0)
+			return;
+		int best_idx = -1;
+		uint32_t best_hits = 0;
+		size_t best_back = 0, best_fwd = 0;
+		for (uint32_t ni = 0; ni < n_nodes; ++ni) {
+			const auto &nd = nodes[ni];
+			uintptr_t seen_addrs[16]{};
+			uint32_t hits = 0;
+			bool has_struct = false;
+			size_t max_back = 0, max_fwd = 0;
+			for (uint32_t i = 0; i < tr.log_len; ++i) {
+				const auto &r = tr.log[i];
+				if (r.from_stack || is_hop_read[i])
+					continue;
+				const bool in_back =
+					r.addr < nd.ptr &&
+					(nd.ptr - r.addr <= 8192);
+				const bool in_fwd =
+					r.addr >= nd.ptr &&
+					(r.addr - nd.ptr < 4096);
+				if (!in_back && !in_fwd)
+					continue;
+				bool dup = false;
+				for (uint32_t s = 0; s < hits && s < 16; ++s) {
+					if (seen_addrs[s] == r.addr) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					if (hits < 16)
+						seen_addrs[hits] = r.addr;
+					++hits;
+				}
+				if (r.size >= 32)
+					has_struct = true;
+				if (r.addr < nd.ptr) {
+					max_back = std::max<size_t>(
+						max_back, nd.ptr - r.addr);
+				}
+				if (r.addr <= UINTPTR_MAX - r.size &&
+				    r.addr + r.size > nd.ptr) {
+					max_fwd = std::max<size_t>(
+						max_fwd,
+						(r.addr + r.size) - nd.ptr);
+				}
+			}
+			const bool ok = (hits >= 2) || (hits >= 1 && has_struct);
+			if (!ok)
+				continue;
+			if (best_idx < 0 ||
+			    nd.depth > nodes[best_idx].depth ||
+			    (nd.depth == nodes[best_idx].depth &&
+			     hits > best_hits)) {
+				best_idx = static_cast<int>(ni);
+				best_hits = hits;
+				best_back = max_back;
+				best_fwd = max_fwd;
+			}
+		}
+		if (best_idx < 0)
+			return;
+		const auto &best = nodes[best_idx];
+		const size_t max_stack = ring->max_stack_bytes();
+		const size_t back_cap =
+			std::min<size_t>(max_stack / 2, 4096u);
+		const size_t fwd_cap =
+			std::min<size_t>(std::max<size_t>(max_stack / 4, 512u),
+					 1024u);
+		const uint32_t back_bytes = static_cast<uint32_t>(std::clamp<size_t>(
+			(best_back + 1024u + 511u) & ~std::size_t{ 511 },
+			std::min<size_t>(1024u, back_cap), back_cap));
+		const uint32_t fwd_bytes = static_cast<uint32_t>(std::clamp<size_t>(
+			(best_fwd + 256u + 255u) & ~std::size_t{ 255 },
+			std::min<size_t>(256u, fwd_cap), fwd_cap));
+		if (ring->record_extra_chain_hint(prog_id, pid, best.depth,
+						  best.off, back_bytes,
+						  fwd_bytes)) {
+			SPDLOG_INFO(
+				"Out-of-process uprobe learned extra snapshot chain (prog_id={}, pid={}, depth={}, off0={}, back_bytes={}, fwd_bytes={}, hits={})",
+				prog_id, pid, best.depth, best.off[0],
+				back_bytes, fwd_bytes, best_hits);
+		}
 	}
 
 	static const char *lookup_cached_comm(oop_comm_entry (&cache)[32],
@@ -813,6 +985,7 @@ class software_perf_event_sampler {
 		const size_t shard_cap = ring->shard_capacity();
 		const size_t max_stack = ring->max_stack_bytes();
 		const bool adaptive = ring->adaptive_stack();
+		const bool extra_chain = ring->extra_chain_enabled();
 		uint64_t pos = 0;
 		size_t drained = 0;
 		for (size_t n = 0; n < shard_cap; ++n) {
@@ -868,6 +1041,15 @@ class software_perf_event_sampler {
 					uprobe_oop_ring::MAX_REGS_BYTES);
 				const size_t stack_len = std::min<size_t>(
 					s->stack_len, max_stack);
+				const size_t extra_room =
+					max_stack > stack_len ?
+						(max_stack - stack_len) :
+						0;
+				const size_t extra_len = std::min<size_t>(
+					s->extra_len, extra_room);
+				const uint8_t chain_len = std::min<uint8_t>(
+					s->chain_len,
+					uprobe_oop_ring::MAX_CHAIN_DEPTH);
 				const uint8_t *slab =
 					ring->slot_stack(shard, pos);
 				const char *comm_ptr =
@@ -877,6 +1059,27 @@ class software_perf_event_sampler {
 							s->tid) :
 						nullptr;
 				oop_read_tracker tracker{};
+				if (extra_chain && max_stack > 0 &&
+				    s->fsbase != 0 && s->extra_len == 0 &&
+				    !ring->has_extra_chain_hint(s->prog_id,
+								pid)) {
+					const uint64_t ckey =
+						uprobe_oop_ring::chain_key(
+							s->prog_id, pid);
+					auto &be =
+						scratch.learn_budget[ckey & 31u];
+					if (be.key != ckey) {
+						be.key = ckey;
+						be.seen = 0;
+					}
+					++be.seen;
+					if (be.seen <= 256 ||
+					    (be.seen <= 1024 &&
+					     (be.seen & 15u) == 0) ||
+					    (be.seen & (be.seen - 1u)) == 0) {
+						tracker.learn_chain = true;
+					}
+				}
 				perf_sample_override ov{};
 				ov.pid = pid;
 				ov.tid = s->tid;
@@ -887,7 +1090,20 @@ class software_perf_event_sampler {
 				ov.stack_len = ov.stack_data ? stack_len : 0;
 				ov.comm = comm_ptr;
 				ov.event_gen = ++local_gen;
-				ov.tracker = adaptive ? &tracker : nullptr;
+				ov.extra_addr = s->extra_addr;
+				ov.extra_anchor = s->extra_anchor;
+				ov.extra_data = (slab && extra_len) ?
+							(slab + stack_len) :
+							nullptr;
+				ov.extra_len = ov.extra_data ? extra_len : 0;
+				ov.chain_len = chain_len;
+				for (uint8_t i = 0; i < chain_len; ++i) {
+					ov.chain_addr[i] = s->chain_addr[i];
+					ov.chain_val[i] = s->chain_val[i];
+				}
+				ov.tracker = (adaptive || extra_chain) ?
+						     &tracker :
+						     nullptr;
 				ov.read_cache = &scratch.read_cache;
 				const auto *prev_ov =
 					current_perf_sample_override;
@@ -905,6 +1121,20 @@ class software_perf_event_sampler {
 						s->prog_id, s->cookie,
 						tracker.max_stack_off,
 						tracker.stack_overflow);
+				}
+				if (extra_chain) {
+					if (tracker.learn_chain) {
+						learn_extra_chain(
+							ring, s->prog_id, pid,
+							s->fsbase, s->user_sp,
+							tracker);
+					} else if (ov.extra_anchor != 0) {
+						ring->update_extra_chain_bounds(
+							s->prog_id, pid,
+							tracker.max_extra_back,
+							tracker.max_extra_fwd,
+							tracker.extra_overflow);
+					}
 				}
 			}
 			ring->finish_pop_shard(shard, pos);

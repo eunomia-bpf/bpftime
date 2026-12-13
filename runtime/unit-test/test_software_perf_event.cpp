@@ -9,6 +9,7 @@
 #include "shm_allocation_test_paths.hpp"
 #include <dlfcn.h>
 #include <csignal>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #endif
 #include <array>
@@ -999,6 +1000,8 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	auto &slot1 = ring->slot_at(stuck_pos + 1);
 	slot1.regs_len = 0x100000;
 	slot1.stack_len = 0x100000;
+	slot1.extra_len = 0x100000;
+	slot1.chain_len = 0xFF;
 	sampler.poll();
 	REQUIRE(value(0) == 2);
 
@@ -1617,5 +1620,193 @@ TEST_CASE("Out-of-process uprobe workers: a forked collector child exits cleanly
 	INFO("child status " << status);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Out-of-process uprobe: opt-in TLS pointer-chain extra slab snapshot",
+	  "[perf_event][software_perf_event]")
+{
+	struct env_guard {
+		~env_guard()
+		{
+			unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+			unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
+			unsetenv("BPFTIME_UPROBE_OOP_EXTRA_CHAIN");
+		}
+	} eg;
+
+	unsetenv("BPFTIME_UPROBE_OOP_EXTRA_CHAIN");
+	REQUIRE_FALSE(bpftime::uprobe_oop_ring::configured_extra_chain());
+
+	setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "0", 1);
+	setenv("BPFTIME_UPROBE_OOP_EXTRA_CHAIN", "1", 1);
+	REQUIRE(bpftime::uprobe_oop_ring::configured_extra_chain());
+
+	scoped_perf_shm env("UprobeOopExtraChainShm");
+	auto *ring =
+		bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring();
+	REQUIRE(ring != nullptr);
+	REQUIRE(ring->extra_chain_enabled());
+	bpftime::runtime_config cfg;
+	cfg.set_vm_name(DEFAULT_VM_NAME);
+	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+		std::move(cfg));
+
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	auto tls_block = std::make_unique<uint64_t[]>(16);
+	struct mid_node {
+		uint64_t pad0 = 0;
+		uint64_t pad1 = 0;
+		uint64_t frame_anchor = 0;
+	};
+	auto mid = std::make_unique<mid_node>();
+	std::vector<uint64_t> arena(32, 0);
+	uint64_t *anchor = &arena[16];
+	anchor[0] = 0x1111222233334444ULL;
+	anchor[-8] = 0x5555666677778888ULL;
+	mid->frame_anchor = reinterpret_cast<uint64_t>(anchor);
+	tls_block[4] = reinterpret_cast<uint64_t>(mid.get());
+	const uint64_t fake_fsbase =
+		reinterpret_cast<uint64_t>(tls_block.get());
+	auto mutable_word =
+		std::make_unique<uint64_t>(0xAAAABBBBCCCCDDDDULL);
+
+	int out_map = bpftime_maps_create(
+		-1, "oop_chain_map",
+		{ .type = BPF_MAP_TYPE_ARRAY,
+		  .key_size = 4,
+		  .value_size = 8,
+		  .max_ents = 3 });
+	REQUIRE(out_map >= 0);
+
+	const std::vector<ebpf_inst> chain_prog = {
+		mk(0x79, 6, 1, 0, 0),
+		mk(0x79, 7, 1, 8, 0),
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -8),
+		mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 6, 0, 0),
+		mk(0x85, 0, 0, 0, 112),
+		mk(0x79, 8, 10, -8, 0), mk(0x07, 8, 0, 0, 16),
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+		mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 8, 0, 0),
+		mk(0x85, 0, 0, 0, 112),
+		mk(0x79, 9, 10, -16, 0),
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -24),
+		mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 9, 0, 0),
+		mk(0x85, 0, 0, 0, 112),
+		mk(0xbf, 3, 9, 0, 0), mk(0x07, 3, 0, 0, -64),
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -32),
+		mk(0xb7, 2, 0, 0, 8),
+		mk(0x85, 0, 0, 0, 112),
+		mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -40),
+		mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 7, 0, 0),
+		mk(0x85, 0, 0, 0, 112),
+		mk(0x62, 10, 0, -44, 0),
+		mk(0x18, 1, 1, 0, out_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -44),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),
+		mk(0x79, 2, 10, -24, 0), mk(0x7b, 0, 2, 0, 0),
+		mk(0x62, 10, 0, -44, 1),
+		mk(0x18, 1, 1, 0, out_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -44),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),
+		mk(0x79, 2, 10, -32, 0), mk(0x7b, 0, 2, 0, 0),
+		mk(0x62, 10, 0, -44, 2),
+		mk(0x18, 1, 1, 0, out_map), mk(0x00, 0, 0, 0, 0),
+		mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -44),
+		mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 2, 0),
+		mk(0x79, 2, 10, -40, 0), mk(0x7b, 0, 2, 0, 0),
+		mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+	};
+	int chain_prog_fd = bpftime_progs_create(
+		-1, chain_prog.data(), chain_prog.size(), "oop_chain_prog",
+		BPF_PROG_TYPE_KPROBE);
+	REQUIRE(chain_prog_fd >= 0);
+
+	uint64_t ctx_regs[4]{ fake_fsbase + 32,
+			      reinterpret_cast<uint64_t>(mutable_word.get()), 0,
+			      0 };
+	const int my_pid = getpid();
+	bpftime::software_perf_event_sampler sampler;
+
+	// Event 1: collector runs via process_vm_readv and auto-learns
+	// the 2-hop TLS chain (off[0]=32, off[1]=16) around anchor.
+	REQUIRE(ring->try_push(chain_prog_fd, my_pid, my_pid, 77, fake_fsbase,
+			       0, ctx_regs, sizeof(ctx_regs), nullptr, 0));
+	sampler.poll();
+
+	auto mval = [&](uint32_t k) {
+		return *static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(out_map, &k));
+	};
+	REQUIRE(mval(0) == 0x1111222233334444ULL);
+	REQUIRE(mval(1) == 0x5555666677778888ULL);
+	REQUIRE(mval(2) == 0xAAAABBBBCCCCDDDDULL);
+
+	bpftime::uprobe_oop_ring::extra_chain_hint_data learned{};
+	REQUIRE(ring->get_extra_chain_hint(chain_prog_fd, my_pid, learned));
+	REQUIRE(learned.depth == 2);
+	REQUIRE(learned.off[0] == 32);
+	REQUIRE(learned.off[1] == 16);
+	REQUIRE_FALSE(ring->record_extra_chain_hint(
+		chain_prog_fd, my_pid, learned.depth, learned.off,
+		learned.back_bytes, learned.fwd_bytes));
+
+	// Event 2: push with frozen chain + extra slab, then clobber before drain.
+	const uint64_t c_addr[2] = {
+		fake_fsbase + 32, reinterpret_cast<uint64_t>(mid.get()) + 16
+	};
+	const uint64_t c_val[2] = { reinterpret_cast<uint64_t>(mid.get()),
+				    reinterpret_cast<uint64_t>(anchor) };
+	REQUIRE(ring->try_push(chain_prog_fd, my_pid, my_pid, 77, fake_fsbase,
+			       0, ctx_regs, sizeof(ctx_regs), nullptr, 0,
+			       reinterpret_cast<uint64_t>(arena.data()),
+			       reinterpret_cast<uint64_t>(anchor), arena.data(),
+			       arena.size() * sizeof(uint64_t), 2, c_addr,
+			       c_val));
+	tls_block[4] = 0;
+	mid->frame_anchor = 0;
+	anchor[0] = 0xDEADBEEFDEADBEEFULL;
+	anchor[-8] = 0xDEADBEEFDEADBEEFULL;
+	*mutable_word = 0x123456789ABCDEF0ULL;
+
+	sampler.poll();
+	REQUIRE(mval(0) == 0x1111222233334444ULL);
+	REQUIRE(mval(1) == 0x5555666677778888ULL);
+	REQUIRE(mval(2) == 0x123456789ABCDEF0ULL);
+
+	// Event 3: safe_extra_copy must never fault when requested extra
+	// window straddles PROT_NONE guard pages on both sides, and must
+	// freeze the live anchor page before munmap.
+	auto *guarded = static_cast<uint8_t *>(
+		::mmap(nullptr, 3 * 4096, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	REQUIRE(guarded != MAP_FAILED);
+	REQUIRE(::mprotect(guarded, 4096, PROT_NONE) == 0);
+	REQUIRE(::mprotect(guarded + 2 * 4096, 4096, PROT_NONE) == 0);
+	auto *anchor2 = reinterpret_cast<uint64_t *>(guarded + 4096 + 128);
+	anchor2[0] = 0x2222333344445555ULL;
+	anchor2[-8] = 0x6666777788889999ULL;
+	const uint64_t c_val2[2] = { reinterpret_cast<uint64_t>(mid.get()),
+				     reinterpret_cast<uint64_t>(anchor2) };
+	const uint64_t bad_lo = reinterpret_cast<uint64_t>(anchor2) - 2048;
+	bool denied = false;
+	REQUIRE(ring->try_push(chain_prog_fd, my_pid, my_pid, 77, fake_fsbase,
+			       0, ctx_regs, sizeof(ctx_regs), nullptr, 0,
+			       bad_lo, reinterpret_cast<uint64_t>(anchor2),
+			       nullptr, 2048 + 4096, 2, c_addr, c_val2,
+			       /*safe_extra_copy=*/true, &denied));
+	REQUIRE_FALSE(denied);
+	REQUIRE(::munmap(guarded, 3 * 4096) == 0);
+	*mutable_word = 0xFEDCBA9876543210ULL;
+
+	sampler.poll();
+	REQUIRE(mval(0) == 0x2222333344445555ULL);
+	REQUIRE(mval(1) == 0x6666777788889999ULL);
+	REQUIRE(mval(2) == 0xFEDCBA9876543210ULL);
 }
 #endif

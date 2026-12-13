@@ -990,6 +990,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		oop_enabled ? uprobe_oop_ring::configured_workers() : 0;
 	const bool oop_adaptive =
 		oop_enabled && uprobe_oop_ring::configured_adaptive_stack();
+	const bool oop_extra_chain =
+		oop_enabled && uprobe_oop_ring::configured_extra_chain();
 	if (oop_enabled)
 		memory_size = uprobe_oop_ring::shm_size_mb(memory_size, oop_cap,
 							   oop_stack);
@@ -1131,7 +1133,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			uprobe_oop = shm_find_or_construct<uprobe_oop_ring>(
 				segment, "bpftime_uprobe_oop_ring",
 				shm_init_ctx(segment), oop_cap, oop_stack,
-				oop_workers, oop_adaptive);
+				oop_workers, oop_adaptive, oop_extra_chain);
 		} catch (const boost::interprocess::bad_alloc &e) {
 			SPDLOG_WARN(
 				"Failed to allocate uprobe_oop_ring (capacity={}, stack_bytes={}, workers={}): {}; falling back to in-process uprobes",

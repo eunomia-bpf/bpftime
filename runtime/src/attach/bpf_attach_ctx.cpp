@@ -102,14 +102,21 @@ static bool find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi) noexcept
 	return false;
 }
 
-// Out-of-process uprobe hit: hand regs, fsbase and (when configured) a bounded
-// C-stack snapshot to the collector instead of running the program here.
+static bool is_valid_user_ptr(uintptr_t p) noexcept
+{
+	return p >= 0x10000ULL && p < 0x00007ffffffff000ULL && (p & 7u) == 0;
+}
+
+// Out-of-process uprobe hit: hand regs, fsbase, bounded C-stack snapshot and
+// (when opted in via BPFTIME_UPROBE_OOP_EXTRA_CHAIN=1 and auto-learned) a
+// TLS-rooted extra slab snapshot to the collector.
 static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 			    uint64_t cookie, const void *mem, size_t mem_size)
 {
 	struct thread_info {
 		uint32_t gen;
 		int pid, tid;
+		bool pvmr_denied;
 		uintptr_t lo, hi;
 		bool vma_failed;
 	};
@@ -125,6 +132,7 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 		ti.gen = gen;
 		ti.pid = (int)syscall(SYS_getpid);
 		ti.tid = (int)syscall(SYS_gettid);
+		ti.pvmr_denied = false;
 		ti.lo = ti.hi = 0;
 		ti.vma_failed = false;
 	}
@@ -154,12 +162,106 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 			stack_len = std::min(avail, limit);
 		}
 	}
+	uint64_t chain_addr[uprobe_oop_ring::MAX_CHAIN_DEPTH]{};
+	uint64_t chain_val[uprobe_oop_ring::MAX_CHAIN_DEPTH]{};
+	uint8_t chain_len = 0;
+	uint64_t extra_addr = 0, extra_anchor = 0;
+	size_t extra_len = 0;
+	uprobe_oop_ring::extra_chain_hint_data ch{};
+	if (ring->extra_chain_enabled() && max_stack > 0 && fsbase != 0 &&
+	    !ti.pvmr_denied &&
+	    ring->get_extra_chain_hint(prog_id, ti.pid, ch)) {
+		uintptr_t cur = static_cast<uintptr_t>(fsbase);
+		bool chain_ok = true;
+		for (uint8_t d = 0; d < ch.depth; ++d) {
+			const uintptr_t ptr_addr = static_cast<uintptr_t>(
+				static_cast<intptr_t>(cur) + ch.off[d]);
+			if (!is_valid_user_ptr(ptr_addr)) {
+				chain_ok = false;
+				break;
+			}
+			uint64_t val = 0;
+			errno = 0;
+			const ssize_t r = uprobe_oop_ring::safe_copy_from_self(
+				ti.pid, ptr_addr, &val, sizeof(val));
+			if (r != static_cast<ssize_t>(sizeof(val))) {
+				if (r < 0 &&
+				    (errno == EPERM || errno == ENOSYS))
+					ti.pvmr_denied = true;
+				chain_ok = false;
+				break;
+			}
+			chain_addr[d] = ptr_addr;
+			chain_val[d] = val;
+			chain_len = static_cast<uint8_t>(d + 1u);
+			if (!is_valid_user_ptr(static_cast<uintptr_t>(val))) {
+				chain_ok = false;
+				break;
+			}
+			cur = static_cast<uintptr_t>(val);
+		}
+		if (chain_ok && !ti.pvmr_denied) {
+			const uintptr_t want_lo =
+				cur > ch.back_bytes ? (cur - ch.back_bytes) :
+						      0x10000ULL;
+			const uintptr_t want_hi =
+				cur <= UINTPTR_MAX - ch.fwd_bytes ?
+					(cur + ch.fwd_bytes) :
+					cur;
+			uintptr_t copy_lo = std::max<uintptr_t>(want_lo,
+								0x10000ULL);
+			uintptr_t copy_hi = want_hi;
+			if (copy_hi > copy_lo) {
+				size_t extra_want = copy_hi - copy_lo;
+				size_t rem = max_stack > stack_len ?
+						     (max_stack - stack_len) :
+						     0;
+				if (extra_want > rem && max_stack >= 4096) {
+					const size_t reserve =
+						std::min<size_t>(extra_want,
+								 max_stack / 2);
+					if (reserve > rem &&
+					    max_stack - reserve >= 2048) {
+						stack_len = max_stack - reserve;
+						rem = reserve;
+					}
+				}
+				if (extra_want > rem && rem > 0) {
+					const size_t avail_fwd =
+						copy_hi > cur ? (copy_hi - cur) :
+								0;
+					const size_t fwd_keep =
+						std::min<size_t>(
+							avail_fwd,
+							std::max<size_t>(
+								std::min<size_t>(
+									rem,
+									128u),
+								rem / 4));
+					copy_hi = std::min(copy_hi,
+							   cur + fwd_keep);
+					copy_lo = (copy_hi > rem) ?
+							  std::max(copy_lo,
+								   copy_hi - rem) :
+							  copy_lo;
+				}
+				if (copy_hi > copy_lo &&
+				    (copy_hi - copy_lo) <= rem) {
+					extra_addr = copy_lo;
+					extra_anchor = cur;
+					extra_len = copy_hi - copy_lo;
+				}
+			}
+		}
+	}
 #if BPFTIME_ENABLE_MPK
 	int saved = shm_holder.global_shared_memory.open_mpk_write_window();
 #endif
 	ring->try_push(prog_id, ti.pid, ti.tid, cookie, fsbase, sp, mem,
 		       mem_size, stack_len ? (const void *)sp : nullptr,
-		       stack_len);
+		       stack_len, extra_addr, extra_anchor, nullptr, extra_len,
+		       chain_len, chain_addr, chain_val,
+		       /*safe_extra_copy=*/true, &ti.pvmr_denied);
 #if BPFTIME_ENABLE_MPK
 	shm_holder.global_shared_memory.restore_mpk_rights(saved);
 #endif
