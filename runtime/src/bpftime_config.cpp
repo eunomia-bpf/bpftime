@@ -260,6 +260,26 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		runtime_config.map_gpu_thread_count = *v;
 		runtime_config.has_map_gpu_thread_count = true;
 	}
+	if (const char *rules = std::getenv("BPFTIME_ASYNC_TAIL_CALL");
+	    rules != nullptr && *rules != '\0') {
+		if (!copy_env(runtime_config.async_tail_call_rules,
+			      "BPFTIME_ASYNC_TAIL_CALL")) {
+			SPDLOG_WARN(
+				"BPFTIME_ASYNC_TAIL_CALL exceeds {} bytes; ignoring",
+				sizeof(runtime_config.async_tail_call_rules) - 1);
+		}
+	}
+	if (auto q = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_TAIL_CALL_QUEUE_SIZE", 16u, 512u)) {
+		uint32_t p2 = 16;
+		while (p2 < *q && p2 < 512u)
+			p2 <<= 1;
+		runtime_config.async_tail_call_queue_size = p2;
+	}
+	if (auto s = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_TAIL_CALL_STACK_SIZE", 0u, 65536u)) {
+		runtime_config.async_tail_call_stack_size = *s;
+	}
 	errno = saved_errno;
 	return runtime_config;
 }

@@ -8,6 +8,7 @@
 
 #include "bpftime_config.hpp"
 #include <ebpf-vm.h>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <vector>
@@ -41,6 +42,22 @@ class bpftime_prog {
 	const char *prog_name() const
 	{
 		return name.c_str();
+	}
+	bool is_async_tail_call_eligible() const noexcept
+	{
+		return async_tail_call_eligible;
+	}
+	uint16_t cached_async_rule_mask(const void *ring_id,
+					uint16_t (*compute)(const void *,
+							    const char *)) const noexcept
+	{
+		if (cached_async_ring.load(std::memory_order_acquire) != ring_id) {
+			const uint16_t m = compute(ring_id, name.c_str());
+			cached_async_mask.store(m, std::memory_order_relaxed);
+			cached_async_ring.store(ring_id, std::memory_order_release);
+			return m;
+		}
+		return cached_async_mask.load(std::memory_order_relaxed);
 	}
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name);
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name,
@@ -111,6 +128,9 @@ class bpftime_prog {
 	bool program_loaded = false;
 	bool signal_ready = false;
 	bool loaded_from_aot = false;
+	bool async_tail_call_eligible = true;
+	mutable std::atomic<const void *> cached_async_ring{ nullptr };
+	mutable std::atomic<uint16_t> cached_async_mask{ 0 };
 	std::map<unsigned, bool> signal_safe_helpers;
 	// Indices of all helpers registered into the VM (via
 	// bpftime_prog_register_raw_helper). Used to reject programs calling

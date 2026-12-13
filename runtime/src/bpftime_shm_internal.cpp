@@ -902,6 +902,60 @@ bool bpftime_shm::is_exist_fake_fd(int fd) const
 	return manager->is_allocated(fd);
 }
 
+void bpftime_shm::init_async_tail_call(bool find_or_create)
+{
+	const auto &cfg = get_runtime_config();
+	if (!vcpu_locks || cfg.async_tail_call_rules[0] == '\0')
+		return;
+	const uint32_t real_ncpu =
+		static_cast<uint32_t>(bpftime_possible_cpus());
+	if (real_ncpu >= static_cast<uint32_t>(BPFTIME_MAX_CPU_COUNT)) {
+		SPDLOG_WARN(
+			"Async tail_call disabled: real CPU count {} reaches max vCPU limit {}",
+			real_ncpu, BPFTIME_MAX_CPU_COUNT);
+		return;
+	}
+	const uint32_t avail =
+		static_cast<uint32_t>(BPFTIME_MAX_CPU_COUNT) - real_ncpu;
+	uint32_t cap = std::min(cfg.async_tail_call_queue_size, avail);
+	uint32_t p2 = 1;
+	while ((p2 << 1) <= cap)
+		p2 <<= 1;
+	if (p2 < 16) {
+		SPDLOG_WARN(
+			"Async tail_call disabled: insufficient vCPU headroom ({})",
+			avail);
+		return;
+	}
+	bpftime_async_tail_call_ring::rule tmp
+		[bpftime_async_tail_call_ring::MAX_RULES];
+	if (bpftime_async_tail_call_ring::parse_rules(
+		    cfg.async_tail_call_rules, tmp,
+		    bpftime_async_tail_call_ring::MAX_RULES) == 0) {
+		SPDLOG_WARN("BPFTIME_ASYNC_TAIL_CALL has no valid rules: {}",
+			    cfg.async_tail_call_rules);
+		return;
+	}
+	async_tail_call_ring =
+		find_or_create ?
+			shm_find_or_construct<bpftime_async_tail_call_ring>(
+				segment, "bpftime_async_tail_call_ring",
+				segment, p2, cfg.async_tail_call_stack_size,
+				cfg.async_tail_call_rules) :
+			shm_construct<bpftime_async_tail_call_ring>(
+				segment, "bpftime_async_tail_call_ring",
+				segment, p2, cfg.async_tail_call_stack_size,
+				cfg.async_tail_call_rules);
+	vcpu_locks->real_ncpu = real_ncpu;
+	vcpu_locks->ncpu = real_ncpu + async_tail_call_ring->capacity;
+	SPDLOG_INFO(
+		"Async tail_call enabled: rules='{}' ({} rules), queue={}, stack={}B, vcpus={} (real={} + async={})",
+		cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
+		async_tail_call_ring->capacity,
+		async_tail_call_ring->max_stack_bytes, vcpu_locks->ncpu,
+		real_ncpu, async_tail_call_ring->capacity);
+}
+
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {
@@ -958,6 +1012,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				"likely uses an older layout, so BPF programs see "
 				"the real CPU");
 		}
+		async_tail_call_ring =
+			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
+				       "bpftime_async_tail_call_ring")
+				.first;
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
 		   type == shm_open_type::SHM_CREATE_ONLY) {
@@ -993,6 +1051,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		init_async_tail_call(true);
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -1028,6 +1087,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		init_async_tail_call(false);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm
@@ -1386,6 +1446,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	} catch (...) {
 	}
 	// The segment goes away with this object; leases must not touch it.
+	async_tail_call_ring = nullptr;
 	vcpu_locks = nullptr;
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do

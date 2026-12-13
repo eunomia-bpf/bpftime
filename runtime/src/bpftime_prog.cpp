@@ -202,6 +202,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	signal_ready = false;
 	loaded_from_aot = false;
 	program_loaded = false;
+	async_tail_call_eligible = true;
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -233,10 +234,16 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 				++i;
 				continue;
 			}
-			if (inst.code == 0x8d) // Indirect CALLX cannot be audited here.
+			if (inst.code == 0x8d) { // Indirect CALLX cannot be audited here.
+				async_tail_call_eligible = false;
 				break;
+			}
 			if (inst.code != 0x85 || inst.src_reg != 0)
 				continue;
+			// Mutating helpers (probe_write_user=36, override_return=58,
+			// set_retval=187) must execute synchronously in the target.
+			if (inst.imm == 36 || inst.imm == 58 || inst.imm == 187)
+				async_tail_call_eligible = false;
 			if (registered_helper_ids.count(
 				    static_cast<unsigned>(inst.imm)) == 0) {
 				SPDLOG_ERROR(

@@ -1391,6 +1391,205 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 	}
 }
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+static std::atomic<uint32_t> async_tc_fork_gen{ 1 };
+static const int async_tc_atfork = pthread_atfork(
+	nullptr, nullptr, [] { async_tc_fork_gen.fetch_add(1); });
+
+static bool async_tc_parse_hex(const char *&p, uintptr_t &out) noexcept
+{
+	uintptr_t v = 0;
+	const char *s = p;
+	for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p)
+		v = (v << 4) |
+		    (*p <= '9' ? uintptr_t(*p - '0') : uintptr_t(*p - 'a' + 10));
+	out = v;
+	return p != s;
+}
+
+// Raw-syscall /proc/self/maps scan for sp's readable VMA: zero malloc, zero
+// glibc locks, called at most once per thread to discover stack bounds.
+static bool async_tc_find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi,
+				 bool &is_main_stack) noexcept
+{
+	int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char buf[4096], line[160];
+	size_t lp = 0;
+	for (ssize_t n; (n = syscall(SYS_read, fd, buf, sizeof(buf))) > 0;) {
+		for (ssize_t i = 0; i < n; ++i) {
+			if (buf[i] != '\n') {
+				if (lp + 1 < sizeof(line))
+					line[lp++] = buf[i];
+				continue;
+			}
+			line[lp] = '\0';
+			const size_t len = lp;
+			lp = 0;
+			const char *p = line;
+			uintptr_t s = 0, e = 0;
+			if (async_tc_parse_hex(p, s) && *p++ == '-' &&
+			    async_tc_parse_hex(p, e) && *p++ == ' ' &&
+			    *p == 'r' && sp >= s && sp < e) {
+				lo = s;
+				hi = e;
+				is_main_stack = (len >= 7 &&
+						 memcmp(line + len - 7, "[stack]", 7) == 0);
+				syscall(SYS_close, fd);
+				return true;
+			}
+		}
+	}
+	syscall(SYS_close, fd);
+	return false;
+}
+
+static uint16_t compute_prog_async_mask(const void *ring_ptr,
+					const char *name) noexcept
+{
+	return static_cast<const bpftime::bpftime_async_tail_call_ring *>(
+		       ring_ptr)
+		->name_rule_mask(name);
+}
+
+static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
+					int to_call_fd, int idx,
+					const void *next_ctx,
+					size_t next_size) noexcept
+{
+	auto &shm = bpftime::shm_holder.global_shared_memory;
+	auto *ring = shm.get_async_tail_call_ring();
+	if (!ring || bpftime::current_perf_sample_override != nullptr ||
+	    !prog || !prog->is_async_tail_call_eligible() ||
+	    bpftime_is_vcpu_lease_exhausted())
+		return false;
+	const uint16_t mask =
+		prog->cached_async_rule_mask(ring, &compute_prog_async_mask) |
+		ring->index_rule_mask(idx);
+	if (mask == 0)
+		return false;
+	bool trigger = false;
+	for (uint32_t m = mask; m != 0; m &= (m - 1)) {
+		const uint32_t r = static_cast<uint32_t>(__builtin_ctz(m));
+		uint8_t &hits = bpftime_async_tail_call_hit_slot(r);
+		if (hits < 255)
+			++hits;
+		if (hits >= ring->rules[r].nth)
+			trigger = true;
+	}
+	if (!trigger)
+		return false;
+
+	struct thread_info {
+		uint32_t gen;
+		int pid, tid;
+		uintptr_t lo, hi;
+		bool vma_failed;
+	};
+	static __thread thread_info ti __attribute__((tls_model("initial-exec"))) = {};
+	static __thread bool in_push __attribute__((tls_model("initial-exec"))) = false;
+	if (in_push)
+		return false;
+	in_push = true;
+	const int saved_errno = errno;
+	const uint32_t gen = async_tc_fork_gen.load(std::memory_order_relaxed);
+	if (async_tc_atfork != 0 || ti.gen != gen) {
+		ti.gen = gen;
+		ti.pid = (int)syscall(SYS_getpid);
+		ti.tid = (int)syscall(SYS_gettid);
+		ti.lo = ti.hi = 0;
+		ti.vma_failed = false;
+	}
+
+	const uint64_t pos = ring->try_reserve(ti.pid);
+	if (pos == bpftime::bpftime_async_tail_call_ring::INVALID_POS) {
+		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		errno = saved_errno;
+		in_push = false;
+		return false;
+	}
+	const uint32_t slot_idx = static_cast<uint32_t>(pos & ring->mask);
+	auto &slot = ring->slots[slot_idx];
+	const size_t copy_ctx = std::min(
+		next_size,
+		size_t(bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES));
+	if (next_ctx && copy_ctx > 0)
+		memcpy(slot.ctx_buf, next_ctx, copy_ctx);
+	slot.ctx_len = static_cast<uint32_t>(copy_ctx);
+	slot.target_prog_fd = to_call_fd;
+	slot.pid = ti.pid;
+	slot.tid = ti.tid;
+
+	uint64_t fsbase = 0, sp = 0;
+#if defined(__x86_64__)
+	__asm__ volatile("mov %%fs:0, %0" : "=r"(fsbase));
+	constexpr size_t sp_off = 19 * 8;
+#else
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(fsbase));
+	constexpr size_t sp_off = 31 * 8;
+#endif
+	slot.fsbase = fsbase;
+	if (copy_ctx >= sp_off + 8)
+		memcpy(&sp, slot.ctx_buf + sp_off, 8);
+	slot.stack_rsp = sp;
+	uint32_t stack_len = 0;
+	if (ring->max_stack_bytes > 0 && sp != 0) {
+		uintptr_t copy_hi = 0;
+		if (sp >= ti.lo && sp < ti.hi) {
+			copy_hi = ti.hi;
+		} else if (!ti.vma_failed) {
+			uintptr_t vlo = 0, vhi = 0;
+			bool is_main_stack = false;
+			if (async_tc_find_sp_vma(sp, vlo, vhi, is_main_stack)) {
+				// On Linux NPTL, anonymous rw-p mmap() allocations adjacent to a
+				// pthread stack merge in /proc/self/maps and can later munmap().
+				// Clamp pthread stacks at fsbase/tpidr_el0 (inside the thread's
+				// own stack top, strictly above all C frames); main [stack] is
+				// VM_GROWSDOWN and never merges above. Non-standard stacks stay
+				// within the current live page and are not cached across calls.
+				if (fsbase > sp && fsbase <= vhi &&
+				    (fsbase - sp) <= (64ULL << 20)) {
+					ti.lo = vlo;
+					ti.hi = static_cast<uintptr_t>(fsbase);
+					copy_hi = ti.hi;
+				} else if (is_main_stack) {
+					ti.lo = vlo;
+					ti.hi = vhi;
+					copy_hi = ti.hi;
+				} else {
+					copy_hi = (sp & ~uintptr_t(4095)) + 4096;
+				}
+			} else {
+				ti.vma_failed = true;
+			}
+		}
+		if (copy_hi > sp) {
+			const size_t avail = copy_hi - sp;
+			stack_len = static_cast<uint32_t>(
+				std::min<size_t>(avail, ring->max_stack_bytes));
+			memcpy(ring->stack_buf(slot_idx),
+			       reinterpret_cast<const void *>(sp), stack_len);
+		}
+	}
+	slot.stack_len = stack_len;
+
+	const int vcpu = bpftime_current_leased_vcpu();
+	if (vcpu >= 0)
+		shm.mark_vcpu_async_in_flight(vcpu);
+	slot.vcpu = vcpu;
+	ring->commit(pos);
+	bpftime::current_thread_tail_call_ret = 0;
+	errno = saved_errno;
+	in_push = false;
+	return true;
+}
+} // namespace
+#endif
+
 uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 {
 	int fd = (int)prog_array;
@@ -1467,6 +1666,11 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 		if (next_context == context)
 			bpftime_prepare_tail_call_context(context, ctx);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+		if (try_offload_async_tail_call(prog, to_call_fd, idx,
+						next_context, next_size))
+			return 0;
+#endif
 		uint64_t retval = 0;
 		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {

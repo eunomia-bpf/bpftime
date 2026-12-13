@@ -20,13 +20,14 @@ class per_cpu_array_map_impl {
 	bytes_vec data;
 
 	int ncpu;
+	int slot_count;
 	uint32_t value_size;
 	uint32_t max_ent;
 	// Per-CPU values are 8-byte aligned, the layout the bpf syscall uses.
 	uint32_t stride() const { return (value_size + 7U) & ~7U; }
 	uint8_t *data_at(size_t idx, size_t cpu)
 	{
-		return data.data() + (idx * ncpu + cpu) * stride();
+		return data.data() + (idx * slot_count + cpu) * stride();
 	}
 
     public:
@@ -34,7 +35,8 @@ class per_cpu_array_map_impl {
 
 	per_cpu_array_map_impl(
 		boost::interprocess::managed_shared_memory &memory,
-		uint32_t value_size, uint32_t max_entries, uint32_t ncpu);
+		uint32_t value_size, uint32_t max_entries, uint32_t ncpu,
+		uint32_t slot_count = 0);
 	per_cpu_array_map_impl(
 		boost::interprocess::managed_shared_memory &memory,
 		uint32_t value_size, uint32_t max_entries);

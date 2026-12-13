@@ -47,7 +47,39 @@ class software_perf_event_sampler {
 	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	~software_perf_event_sampler() { close_all(); }
+	~software_perf_event_sampler()
+	{
+		if (bpftime_global_shm_is_initialized()) {
+			if (auto *ring = shm_holder.global_shared_memory
+						 .get_async_tail_call_ring()) {
+				const uint64_t enq = ring->enqueued.load(
+					std::memory_order_relaxed);
+				const uint64_t con = ring->consumed.load(
+					std::memory_order_relaxed);
+				const uint64_t fb = ring->sync_fallbacks.load(
+					std::memory_order_relaxed);
+				const uint64_t dead = ring->dead_skipped.load(
+					std::memory_order_relaxed);
+				if (enq > 0 || fb > 0 || dead > 0) {
+					SPDLOG_INFO(
+						"Async tail_call summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+						enq, con, fb, dead);
+				}
+			}
+		}
+		close_all();
+	}
+
+	size_t drain_async_tail_calls()
+	{
+		if (busy_.test_and_set(std::memory_order_acquire))
+			return 0;
+		struct clear_guard {
+			std::atomic_flag &f;
+			~clear_guard() { f.clear(std::memory_order_release); }
+		} guard{ busy_ };
+		return drain_async_tail_calls_locked();
+	}
 
 	// Lock-free, signal-free, zero-extra-thread poll invoked inline from
 	// the collector's existing epoll_wait loop.
@@ -60,6 +92,7 @@ class software_perf_event_sampler {
 			~clear_guard() { f.clear(std::memory_order_release); }
 		} guard{ busy_ };
 
+		(void)drain_async_tail_calls_locked();
 		const auto now = std::chrono::steady_clock::now();
 		if (has_polled_ && now - last_poll_ < std::chrono::milliseconds(5))
 			return;
@@ -708,6 +741,69 @@ class software_perf_event_sampler {
 		current_perf_sample_override = prev_ov;
 	}
 
+	size_t drain_async_tail_calls_locked()
+	{
+		auto &shm = shm_holder.global_shared_memory;
+		auto *ring = shm.get_async_tail_call_ring();
+		if (!ring)
+			return 0;
+		auto *vlocks = shm.get_vcpu_locks();
+		size_t drained = 0;
+		uint64_t pos = 0;
+		while (drained < ring->capacity && ring->peek_ready(pos, vlocks)) {
+			const uint32_t idx =
+				static_cast<uint32_t>(pos & ring->mask);
+			auto &slot = ring->slots[idx];
+			const int32_t prog_fd = slot.target_prog_fd;
+			const int32_t vcpu = slot.vcpu;
+			bpftime_prog *prog = ctx_.find_instantiated_prog(prog_fd);
+			if (!prog) {
+				(void)ctx_.instantiate_progs_from_handlers(
+					bpftime_get_runtime_config());
+				prog = ctx_.find_instantiated_prog(prog_fd);
+			}
+			if (prog && slot.ctx_len > 0) {
+				uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+				std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
+				perf_sample_override ov{
+					slot.pid, slot.tid, slot.fsbase,
+					slot.stack_rsp,
+					slot.stack_len ? ring->stack_buf(idx) :
+							 nullptr,
+					slot.stack_len, nullptr
+				};
+				const auto *prev_ov = current_perf_sample_override;
+				current_perf_sample_override = &ov;
+				{
+					scoped_async_vcpu_override vcpu_guard(vcpu);
+					uint64_t ret = 0;
+					(void)prog->bpftime_prog_exec(
+						ctx_copy, slot.ctx_len, &ret);
+				}
+				current_perf_sample_override = prev_ov;
+			}
+			if (vcpu >= 0)
+				shm.clear_vcpu_async_in_flight(vcpu);
+			ring->release_consumed(pos);
+			++drained;
+		}
+		if (drained > 0) {
+			const auto now = std::chrono::steady_clock::now();
+			if (!has_atc_log_ ||
+			    now - last_atc_log_ >= std::chrono::seconds(30)) {
+				has_atc_log_ = true;
+				last_atc_log_ = now;
+				SPDLOG_INFO(
+					"Async tail_call stats: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+					ring->enqueued.load(std::memory_order_relaxed),
+					ring->consumed.load(std::memory_order_relaxed),
+					ring->sync_fallbacks.load(std::memory_order_relaxed),
+					ring->dead_skipped.load(std::memory_order_relaxed));
+			}
+		}
+		return drained;
+	}
+
 	void drain_samples()
 	{
 		const size_t n_entries = entries_.size();
@@ -764,7 +860,8 @@ class software_perf_event_sampler {
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
-	bool has_polled_ = false, has_reconciled_ = false;
+	bool has_polled_ = false, has_reconciled_ = false, has_atc_log_ = false;
+	std::chrono::steady_clock::time_point last_atc_log_{};
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else
 	void poll() {}

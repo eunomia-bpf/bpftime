@@ -8,6 +8,8 @@
 #include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
+#include <cstring>
+#include <vector>
 #include <bpf_map/userspace/per_cpu_hash_map.hpp>
 #include <cerrno>
 #include <unistd.h>
@@ -19,21 +21,24 @@ basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries)
 	: basic_per_cpu_hash_map_impl(memory, key_size, value_size, max_entries,
-				bpftime_possible_cpus())
+				bpftime_possible_cpus(),
+				bpftime_vcpu_slot_count())
 {
 }
 
 template <bool Lru>
 basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
-	uint32_t value_size, uint32_t max_entries, int ncpu)
+	uint32_t value_size, uint32_t max_entries, int ncpu, int slots)
 	: impl(memory, max_entries, key_size,
-	       size_t((value_size + 7U) & ~7U) * std::max(1, ncpu)),
-	  value_size(value_size), ncpu(std::max(1, ncpu))
+	       size_t((value_size + 7U) & ~7U) *
+		       std::max(1, slots > ncpu ? slots : ncpu)),
+	  value_size(value_size), ncpu(std::max(1, ncpu)),
+	  slot_count(std::max(1, slots > ncpu ? slots : ncpu))
 {
 	SPDLOG_DEBUG(
-		"Initializing per cpu hash, key size {}, value size {}, ncpu {}",
-		key_size, value_size, this->ncpu);
+		"Initializing per cpu hash, key size {}, value size {}, ncpu {}, slots {}",
+		key_size, value_size, this->ncpu, this->slot_count);
 }
 
 template <bool Lru>
@@ -44,7 +49,7 @@ void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup(const void *key)
 		errno = ENOENT;
 		return nullptr;
 	}
-	if (cpu < 0 || cpu >= ncpu) {
+	if (cpu < 0 || cpu >= slot_count) {
 		errno = EINVAL;
 		return nullptr;
 	}
@@ -64,7 +69,7 @@ long basic_per_cpu_hash_map_impl<Lru>::elem_update(const void *key, const void *
 		return -1;
 	flags &= 0xFFFFFFFFULL;
 	int cpu = my_sched_getcpu();
-	if (cpu < 0 || cpu >= ncpu) {
+	if (cpu < 0 || cpu >= slot_count) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -122,7 +127,13 @@ long basic_per_cpu_hash_map_impl<Lru>::lookup_and_delete_userspace(const void *k
 		errno = EINVAL;
 		return -1;
 	}
-	return impl.erase(key, value, from_syscall);
+	if (slot_count <= ncpu)
+		return impl.erase(key, value, from_syscall);
+	std::vector<uint8_t> tmp(size_t(stride()) * slot_count);
+	long rc = impl.erase(key, tmp.data(), from_syscall);
+	if (rc == 0)
+		std::memcpy(value, tmp.data(), size_t(stride()) * ncpu);
+	return rc;
 }
 template class basic_per_cpu_hash_map_impl<false>;
 template class basic_per_cpu_hash_map_impl<true>;

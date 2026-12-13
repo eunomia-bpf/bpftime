@@ -14,6 +14,8 @@ constexpr int BPF_CPU_LAZY_UNSET = -1;
 constinit thread_local int current_bpf_cpu = BPF_CPU_OUTSIDE_EXEC;
 constinit thread_local int current_real_cpu = BPF_CPU_LAZY_UNSET;
 constinit thread_local bool current_bpf_vcpu_leased = false;
+constinit thread_local uint8_t current_async_tc_hits[16] = {};
+constinit thread_local bool current_async_tc_dirty = false;
 
 #if __linux__
 int query_native_cpu()
@@ -76,7 +78,13 @@ int bpftime_get_current_cpu()
 
 int bpftime_get_perf_output_cpu()
 {
-	return current_bpf_cpu >= 0 ? current_bpf_cpu : bpftime_get_current_cpu();
+	const int real_ncpu = bpftime_possible_cpus();
+	if (current_bpf_cpu >= 0 && current_bpf_cpu < real_ncpu)
+		return current_bpf_cpu;
+	int cpu = bpftime_get_current_cpu();
+	if (cpu >= 0 && cpu < real_ncpu)
+		return cpu;
+	return current_bpf_cpu >= 0 ? (current_bpf_cpu % real_ncpu) : 0;
 }
 
 int bpftime_possible_cpus()
@@ -85,11 +93,41 @@ int bpftime_possible_cpus()
 			       (long)bpftime::BPFTIME_MAX_CPU_COUNT);
 }
 
+int bpftime_vcpu_slot_count()
+{
+	auto &shm = bpftime::shm_holder.global_shared_memory;
+	const int slots = shm.vcpu_slot_count();
+	return slots > 0 ? slots : bpftime_possible_cpus();
+}
+
+bool bpftime_is_vcpu_lease_exhausted() noexcept
+{
+	return current_bpf_cpu == BPF_CPU_LEASE_EXHAUSTED;
+}
+
+int bpftime_current_leased_vcpu() noexcept
+{
+	return current_bpf_vcpu_leased && current_bpf_cpu >= 0 ?
+		       current_bpf_cpu :
+		       -1;
+}
+
+uint8_t &bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept
+{
+	current_async_tc_dirty = true;
+	return current_async_tc_hits[rule_idx & 15u];
+}
+
 bool bpftime_enter_bpf_exec() noexcept
 {
 	if (current_bpf_cpu != BPF_CPU_OUTSIDE_EXEC)
 		return false;
 	current_bpf_cpu = BPF_CPU_LAZY_UNSET;
+	if (current_async_tc_dirty) {
+		__builtin_memset(current_async_tc_hits, 0,
+				 sizeof(current_async_tc_hits));
+		current_async_tc_dirty = false;
+	}
 	return true;
 }
 
@@ -102,6 +140,21 @@ void bpftime_leave_bpf_exec() noexcept
 	}
 	current_real_cpu = BPF_CPU_LAZY_UNSET;
 	current_bpf_cpu = BPF_CPU_OUTSIDE_EXEC;
+}
+
+scoped_async_vcpu_override::scoped_async_vcpu_override(int vcpu) noexcept
+	: prev_cpu(current_bpf_cpu), prev_leased(current_bpf_vcpu_leased)
+{
+	if (vcpu >= 0) {
+		current_bpf_cpu = vcpu;
+		current_bpf_vcpu_leased = false;
+	}
+}
+
+scoped_async_vcpu_override::~scoped_async_vcpu_override() noexcept
+{
+	current_bpf_cpu = prev_cpu;
+	current_bpf_vcpu_leased = prev_leased;
 }
 
 #if __APPLE__

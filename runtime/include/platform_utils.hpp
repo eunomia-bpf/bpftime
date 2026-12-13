@@ -36,8 +36,22 @@ int bpftime_get_perf_output_cpu();
 // The real CPU the thread runs on, cached for the outermost BPF exec.
 int bpftime_get_current_cpu();
 int bpftime_possible_cpus();
+int bpftime_vcpu_slot_count();
+int bpftime_current_leased_vcpu() noexcept;
+bool bpftime_is_vcpu_lease_exhausted() noexcept;
+uint8_t &bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
 bool bpftime_enter_bpf_exec() noexcept;
 void bpftime_leave_bpf_exec() noexcept;
+
+struct scoped_async_vcpu_override {
+	int prev_cpu;
+	bool prev_leased;
+	explicit scoped_async_vcpu_override(int vcpu) noexcept;
+	~scoped_async_vcpu_override() noexcept;
+	scoped_async_vcpu_override(const scoped_async_vcpu_override &) = delete;
+	scoped_async_vcpu_override &
+	operator=(const scoped_async_vcpu_override &) = delete;
+};
 
 namespace bpftime::rootless
 {
