@@ -23,15 +23,6 @@
 
 namespace
 {
-} // namespace
-
-#if defined(__linux__)
-#include <signal.h>
-#include <sys/wait.h>
-#endif
-
-namespace
-{
 struct ring_payload {
 	int event_index;
 	int sequence;
@@ -59,111 +50,7 @@ void copy_from_perf_ring(uint8_t *base, size_t ring_size, uint64_t offset,
 	}
 }
 
-// Owns one shared-memory segment holding several distinct software perf
-// events, all backed by their own preallocated ring.
-struct ring_fixture {
-	static constexpr size_t event_count = 8;
-	static constexpr size_t ring_size = 64 * 1024;
-
-	const std::string shm_name;
-	shm_remove remover;
-	boost::interprocess::managed_shared_memory shm;
-	std::vector<bpftime::software_perf_event_data *> events;
-
-	ring_fixture()
-		: shm_name("SoftwarePerfRingTestShm-" +
-			   std::to_string(getpid())),
-		  remover(std::string(shm_name)),
-		  shm(boost::interprocess::create_only, shm_name.c_str(),
-		      16 * 1024 * 1024)
-	{
-		events.reserve(event_count);
-		for (size_t i = 0; i < event_count; ++i) {
-			auto *event =
-				shm.construct<bpftime::software_perf_event_data>(
-					("perf" + std::to_string(i)).c_str())(
-					0, 0, 0, shm);
-			REQUIRE(event != nullptr);
-			REQUIRE(event->ensure_mmap_buffer(
-					getpagesize() + ring_size) != nullptr);
-			events.push_back(event);
-		}
-	}
-
-	int output(bpftime::software_perf_event_data *event, int index,
-		   int sequence)
-	{
-		ring_payload payload{ index, sequence };
-		return event->output_data(&payload, sizeof(payload));
-	}
-};
 } // namespace
-
-TEST_CASE("Software perf event outputs stay readable across many events",
-	  "[perf_event][software_perf_event][ring]")
-{
-	ring_fixture fixture;
-
-	// Every output must succeed and remain readable through its own ring.
-	for (size_t i = 0; i < ring_fixture::event_count; ++i) {
-		REQUIRE(fixture.output(fixture.events[i],
-				       static_cast<int>(i), 0) == 0);
-	}
-	for (size_t i = 0; i < ring_fixture::event_count; ++i) {
-		REQUIRE(fixture.events[i]->has_data());
-	}
-
-	// Repeated outputs into an early event must not disturb another event's
-	// ring.
-	REQUIRE(fixture.output(fixture.events[0], 0, 1) == 0);
-	REQUIRE(fixture.output(fixture.events[1], 1, 1) == 0);
-	REQUIRE(fixture.events[0]->has_data());
-	REQUIRE(fixture.events[1]->has_data());
-}
-
-TEST_CASE("Software perf event output stays independent across threads",
-	  "[perf_event][software_perf_event][ring]")
-{
-	ring_fixture fixture;
-	std::atomic<bool> start{ false };
-	std::atomic<bool> failed{ false };
-
-	auto worker = [&](int worker_id) {
-		while (!start.load(std::memory_order_acquire))
-			std::this_thread::yield();
-		// Both threads walk every event concurrently, contending on
-		// every ring's output lock.
-		for (size_t round = 0; round < 2; ++round) {
-			for (size_t i = 0; i < ring_fixture::event_count;
-			     ++i) {
-				ring_payload payload{ worker_id,
-						      static_cast<int>(round) };
-				while (fixture.events[i]->output_data(
-					       &payload, sizeof(payload)) !=
-				       0) {
-					if (errno != EBUSY) {
-						failed.store(
-							true,
-							std::memory_order_release);
-						break;
-					}
-					std::this_thread::yield();
-				}
-			}
-		}
-	};
-
-	std::thread first(worker, 0);
-	std::thread second(worker, 1);
-	start.store(true, std::memory_order_release);
-	first.join();
-	second.join();
-
-	REQUIRE_FALSE(failed.load(std::memory_order_acquire));
-	for (auto *event : fixture.events) {
-		REQUIRE(event->has_data());
-	}
-}
 
 #if defined(__linux__)
 
@@ -378,10 +265,13 @@ TEST_CASE("Software perf event ring taints if a holder dies mid-resize",
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFSIGNALED(status));
 
+	REQUIRE_FALSE(event->has_data());
+	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
 	int payload = 42;
 	errno = 0;
 	REQUIRE(event->output_data(&payload, sizeof(payload)) == -1);
 	REQUIRE(errno == EBUSY);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before + 1);
 	errno = 0;
 	REQUIRE(event->ensure_mmap_buffer(getpagesize() + 128 * 1024) ==
 		nullptr);

@@ -314,6 +314,10 @@ software_perf_event_data::software_perf_event_data(
 
 bool software_perf_event_data::has_data() const
 {
+	robust_shm_trylock_guard guard(output_lock);
+	if (!guard.owns_lock() ||
+	    resize_in_progress.load(std::memory_order_acquire) != 0)
+		return false;
 	return consumer_buffer.has_data();
 }
 
@@ -335,8 +339,12 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	// Never block on the hot path: a contended lock drops this one sample
 	// and the trylock skip counter records the loss.
 	robust_shm_trylock_guard guard(output_lock);
-	if (!guard.owns_lock() ||
-	    resize_in_progress.load(std::memory_order_acquire) != 0) {
+	if (!guard.owns_lock()) {
+		errno = EBUSY;
+		return -1;
+	}
+	if (resize_in_progress.load(std::memory_order_acquire) != 0) {
+		shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
 		errno = EBUSY;
 		return -1;
 	}
@@ -362,6 +370,8 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size)
 		errno = EBUSY;
 		return nullptr;
 	}
+	if (buffer_size <= consumer_buffer.mmap_buffer.size())
+		return consumer_buffer.mmap_buffer.data();
 	resize_in_progress.store(1, std::memory_order_release);
 	void *res = consumer_buffer.ensure_mmap_buffer(buffer_size);
 	resize_in_progress.store(0, std::memory_order_release);
