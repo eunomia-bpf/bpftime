@@ -13,7 +13,6 @@
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
-#include <chrono>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -165,7 +164,7 @@ void copy_from_perf_ring(uint8_t *base, size_t ring_size, uint64_t offset,
 }
 } // namespace
 
-TEST_CASE("Software perf event buffers shard concurrent producers by thread",
+TEST_CASE("Software perf event ring merges concurrent producers",
 	  "[perf_event][software_perf_event]")
 {
 	const std::string shared_memory_name =
@@ -199,11 +198,20 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 			for (int sequence = 0; sequence < events_per_producer;
 			     sequence++) {
 				event_payload payload{ producer, sequence };
-				if (perf->output_data(&payload,
-						      sizeof(payload)) != 0) {
-					output_failed.store(
-						true,
-						std::memory_order_release);
+				// A contended ring lock fails open with
+				// -EBUSY; the sample is retried so every
+				// record is eventually published exactly once
+				// and in a valid ring slot.
+				while (perf->output_data(&payload,
+							 sizeof(payload)) !=
+				       0) {
+					if (errno != EBUSY) {
+						output_failed.store(
+							true,
+							std::memory_order_release);
+						break;
+					}
+					std::this_thread::yield();
 				}
 			}
 		});
@@ -216,22 +224,6 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 	REQUIRE_FALSE(output_failed.load(std::memory_order_acquire));
 
 	REQUIRE(perf->has_data());
-	// Shards of exited threads are only reclaimed once every
-	// `software_perf_event_reclaim_drain_interval` (64) drains, and a joined
-	// thread can still answer `tgkill` until the kernel reaps it, so retry a
-	// few reclamation rounds instead of relying on a single one.
-	bool shards_reclaimed = false;
-	for (int round = 0; round < 32 && !shards_reclaimed; round++) {
-		for (int i = 0; i < 64; i++) {
-			REQUIRE(perf->has_data());
-		}
-		shards_reclaimed = perf->producer_shards.empty();
-		if (!shards_reclaimed) {
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(10));
-		}
-	}
-	REQUIRE(shards_reclaimed);
 
 	auto *header = (perf_event_mmap_page *)raw_buffer;
 	auto *base = (uint8_t *)raw_buffer + getpagesize();
