@@ -1065,20 +1065,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 
 int bpftime_shm::report_shm_exhaustion(int fd)
 {
-	// A handler may already have been moved into its slot before
-	// map_init() ran out of segment space; roll the slot back so the
-	// failed fd stays unused. Construction-time failures leave the
-	// slot unused, and clearing it again is a no-op. Never let the
-	// rollback itself throw past this point.
-	// Only roll back if the fd slot is empty (not already allocated),
-	// to avoid destroying a pre-existing handler installed by a
-	// previous operation (e.g. bpftime_progs_create, add_uprobe, etc.).
-	try {
-		if (manager && !manager->is_allocated(fd)) {
-			manager->clear_id_at(fd, segment);
-		}
-	} catch (...) {
-	}
+	// Slot rollback for map_init() exhaustion happens inside
+	// handler_manager::set_handler() where slot ownership is known.
+	// Construction-time failures never touch the slot, so do not call
+	// clear_id_at() here (which could destroy an existing handler at fd).
 	SPDLOG_ERROR("bpftime shared memory exhausted while creating a "
 		     "handler at fd {}: increase BPFTIME_SHM_MEMORY_MB "
 		     "before starting the syscall server (the segment "

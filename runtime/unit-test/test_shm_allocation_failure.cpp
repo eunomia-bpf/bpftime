@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -771,6 +772,15 @@ TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
 					.max_ents = 4096 }) == -ENOMEM);
 	REQUIRE_FALSE(shm.is_exist_fake_fd(big_fd));
 	REQUIRE_FALSE(shm.is_map_fd(big_fd));
+
+	// A construction-time allocation failure targeting an already-allocated
+	// fd must return -ENOMEM without clearing or disturbing the existing
+	// handler at good_fd.
+	std::vector<ebpf_inst> huge_insns(600000);
+	REQUIRE(shm.add_bpf_prog(good_fd, huge_insns.data(), huge_insns.size(),
+				 "exhaustion_prog", 0) == -ENOMEM);
+	REQUIRE(shm.is_exist_fake_fd(good_fd));
+	REQUIRE(shm.is_map_fd(good_fd));
 
 	const void *got = shm.bpf_map_lookup_elem(good_fd, &key, true);
 	REQUIRE(got != nullptr);

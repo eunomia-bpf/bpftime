@@ -309,8 +309,8 @@ private:
 
 	// Calls f() to set a handler. Handler construction and map_init()
 	// allocate in the segment, so exhaustion surfaces here as
-	// boost::interprocess::bad_alloc; translate it to -ENOMEM (after
-	// rolling back the slot) instead of letting it escape to callers,
+	// boost::interprocess::bad_alloc; translate it to -ENOMEM instead
+	// of letting it escape to callers,
 	// including across the syscall-server / agent boundary.
 	template <typename F> int set_handler_or_enomem(int fd, F &&f)
 	{
