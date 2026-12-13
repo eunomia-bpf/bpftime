@@ -15,12 +15,15 @@
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #if __linux__
 #include <fcntl.h>
@@ -46,6 +49,61 @@ void stop_cuda_watcher_before_shm_unmap();
 
 static bool global_shm_initialized = false;
 static std::optional<bpftime::runtime_config> uninitialized_shm_config;
+
+namespace bpftime
+{
+namespace
+{
+struct pre_shm_destroy_registry {
+	std::mutex mu;
+	std::vector<std::pair<void *, void (*)(void *)>> hooks;
+};
+
+pre_shm_destroy_registry &pre_shm_destroy_hooks() noexcept
+{
+	// Heap-allocated singleton so it remains valid during destructor(101).
+	static auto *reg = new pre_shm_destroy_registry();
+	return *reg;
+}
+
+void run_pre_shm_destroy_hooks() noexcept
+{
+	auto &reg = pre_shm_destroy_hooks();
+	std::lock_guard<std::mutex> lk(reg.mu);
+	for (const auto &[owner, fn] : reg.hooks) {
+		if (fn)
+			fn(owner);
+	}
+}
+} // namespace
+
+void register_pre_shm_destroy_hook(void *owner, void (*fn)(void *)) noexcept
+{
+	if (!owner || !fn)
+		return;
+	auto &reg = pre_shm_destroy_hooks();
+	std::lock_guard<std::mutex> lk(reg.mu);
+	for (auto &[o, f] : reg.hooks) {
+		if (o == owner) {
+			f = fn;
+			return;
+		}
+	}
+	reg.hooks.emplace_back(owner, fn);
+}
+
+void unregister_pre_shm_destroy_hook(void *owner) noexcept
+{
+	if (!owner)
+		return;
+	auto &reg = pre_shm_destroy_hooks();
+	std::lock_guard<std::mutex> lk(reg.mu);
+	reg.hooks.erase(
+		std::remove_if(reg.hooks.begin(), reg.hooks.end(),
+			       [owner](const auto &e) { return e.first == owner; }),
+		reg.hooks.end());
+}
+} // namespace bpftime
 
 extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 {
@@ -83,6 +141,7 @@ extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
 	if (global_shm_initialized) {
+		run_pre_shm_destroy_hooks();
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 		stop_cuda_watcher_before_shm_unmap();
 #endif
@@ -919,6 +978,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		oop_enabled ? uprobe_oop_ring::configured_capacity() : 0;
 	const std::size_t oop_stack =
 		oop_enabled ? uprobe_oop_ring::configured_stack_bytes() : 0;
+	const std::uint32_t oop_workers =
+		oop_enabled ? uprobe_oop_ring::configured_workers() : 0;
+	const bool oop_adaptive =
+		oop_enabled && uprobe_oop_ring::configured_adaptive_stack();
 	if (oop_enabled)
 		memory_size = uprobe_oop_ring::shm_size_mb(memory_size, oop_cap,
 							   oop_stack);
@@ -1059,11 +1122,12 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		try {
 			uprobe_oop = shm_find_or_construct<uprobe_oop_ring>(
 				segment, "bpftime_uprobe_oop_ring",
-				shm_init_ctx(segment), oop_cap, oop_stack);
+				shm_init_ctx(segment), oop_cap, oop_stack,
+				oop_workers, oop_adaptive);
 		} catch (const boost::interprocess::bad_alloc &e) {
 			SPDLOG_WARN(
-				"Failed to allocate uprobe_oop_ring (capacity={}, stack_bytes={}): {}; falling back to in-process uprobes",
-				oop_cap, oop_stack, e.what());
+				"Failed to allocate uprobe_oop_ring (capacity={}, stack_bytes={}, workers={}): {}; falling back to in-process uprobes",
+				oop_cap, oop_stack, oop_workers, e.what());
 			uprobe_oop = nullptr;
 		}
 	}

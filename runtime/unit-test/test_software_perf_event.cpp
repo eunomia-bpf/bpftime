@@ -912,9 +912,12 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	  "[perf_event][software_perf_event]")
 {
 	// Only the collector opts in; the agent finds the ring by name.
+	// Use single-shard inline mode (workers=0) for deterministic slot tests.
 	REQUIRE(setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1) == 0);
+	REQUIRE(setenv("BPFTIME_UPROBE_OOP_WORKERS", "0", 1) == 0);
 	scoped_perf_shm env("UprobeOopShm");
 	unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+	unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
 	auto *ring = bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring();
 	REQUIRE(ring != nullptr);
 	bpftime::runtime_config cfg;
@@ -979,16 +982,16 @@ TEST_CASE("Out-of-process uprobe: preloaded agent pushes the hit, collector runs
 	}
 	// Slot 0 wrapped to pos == CAPACITY+1; finish_pop must have cleared pid,
 	// so an in-flight writer before pid publish cannot be prematurely reclaimed.
-	const uint64_t stuck_pos = ring->head_.fetch_add(1);
+	const uint64_t stuck_pos = ring->shard_head(0).fetch_add(1);
 	auto &slot0 = ring->slot_at(stuck_pos);
 	REQUIRE(slot0.pid.load() == 0);
 	uint64_t out_pos = 0;
 	REQUIRE(ring->peek_ready(out_pos) == nullptr);
-	REQUIRE(ring->tail_.load() == stuck_pos);
+	REQUIRE(ring->shard_tail(0).load() == stuck_pos);
 	// Now simulate SIGKILL after writer published dead pid (seq still stuck_pos).
 	slot0.pid.store(dead, std::memory_order_release);
 	REQUIRE(ring->peek_ready(out_pos) == nullptr);
-	REQUIRE(ring->tail_.load() == stuck_pos + 1);
+	REQUIRE(ring->shard_tail(0).load() == stuck_pos + 1);
 	REQUIRE(slot0.pid.load() == 0);
 	// Corrupt oversized lengths in SHM must be clamped safely on drain.
 	REQUIRE(ring->try_push(prog_fd, dead, dead, 0, 0, 0, dummy_regs,
@@ -1256,14 +1259,40 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 			unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
 			unsetenv("BPFTIME_UPROBE_OOP_RING_CAPACITY");
 			unsetenv("BPFTIME_UPROBE_OOP_STACK_BYTES");
+			unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
+			unsetenv("BPFTIME_UPROBE_OOP_SPIN_US");
+			unsetenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK");
 		}
 	} eg;
 	using R = bpftime::uprobe_oop_ring;
 
 	unsetenv("BPFTIME_UPROBE_OOP_RING_CAPACITY");
 	unsetenv("BPFTIME_UPROBE_OOP_STACK_BYTES");
+	unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
+	unsetenv("BPFTIME_UPROBE_OOP_SPIN_US");
+	unsetenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK");
 	REQUIRE(R::configured_capacity() == 1024);
 	REQUIRE(R::configured_stack_bytes() == 8192);
+	REQUIRE(R::configured_workers() == 4);
+	REQUIRE(R::configured_spin_us() == 200);
+	REQUIRE(R::configured_adaptive_stack());
+
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "0", 1);
+	REQUIRE(R::configured_workers() == 0);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "3", 1);
+	REQUIRE(R::configured_workers() == 2);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "16", 1);
+	REQUIRE(R::configured_workers() == 4);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "bad", 1);
+	REQUIRE(R::configured_workers() == 4);
+
+	setenv("BPFTIME_UPROBE_OOP_SPIN_US", "0", 1);
+	REQUIRE(R::configured_spin_us() == 0);
+	setenv("BPFTIME_UPROBE_OOP_SPIN_US", "999999", 1);
+	REQUIRE(R::configured_spin_us() == 10000);
+	setenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK", "0", 1);
+	REQUIRE_FALSE(R::configured_adaptive_stack());
+	unsetenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK");
 
 	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "50", 1);
 	REQUIRE(R::configured_capacity() == 64);
@@ -1296,6 +1325,7 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 	setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
 	setenv("BPFTIME_UPROBE_OOP_RING_CAPACITY", "64", 1);
 	setenv("BPFTIME_UPROBE_OOP_STACK_BYTES", "24576", 1);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "0", 1);
 	scoped_perf_shm env("UprobeOopConfigShm");
 	auto *ring = bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring();
 	REQUIRE(ring != nullptr);
@@ -1348,6 +1378,209 @@ TEST_CASE("Out-of-process uprobe ring honors configurable capacity and stack byt
 		REQUIRE(s0->stack_len == 0);
 		REQUIRE(r0->slot_stack(pos) == nullptr);
 		r0->finish_pop(pos);
+	}
+}
+
+TEST_CASE("Out-of-process uprobe: PID-sharded workers, adaptive stack, and cache invalidation",
+	  "[perf_event][software_perf_event]")
+{
+	struct env_guard {
+		~env_guard()
+		{
+			unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+			unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
+			unsetenv("BPFTIME_UPROBE_OOP_SPIN_US");
+			unsetenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK");
+		}
+	} eg;
+
+	// 1) Multi-process PID-sharded drain with 4 dedicated adaptive-spin workers.
+	{
+		setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+		setenv("BPFTIME_UPROBE_OOP_WORKERS", "4", 1);
+		setenv("BPFTIME_UPROBE_OOP_SPIN_US", "200", 1);
+		setenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK", "1", 1);
+		scoped_perf_shm env("UprobeOopShardedWorkersShm");
+		auto *ring = bpftime::shm_holder.global_shared_memory
+				     .get_uprobe_oop_ring();
+		REQUIRE(ring != nullptr);
+		REQUIRE(ring->active_shards() == 4);
+		REQUIRE(ring->worker_count() == 4);
+		REQUIRE(ring->shard_capacity() == ring->capacity() / 4);
+
+		bpftime::runtime_config cfg;
+		cfg.set_vm_name(DEFAULT_VM_NAME);
+		bpftime::shm_holder.global_shared_memory.set_runtime_config(
+			std::move(cfg));
+		auto [map_fd, prog_fd] =
+			create_counting_perf_prog("oop_mt_uprobe");
+		Dl_info libc{};
+		REQUIRE(dladdr(reinterpret_cast<void *>(&getpgid), &libc) != 0);
+		bpf_link_create_args args{};
+		args.prog_fd = prog_fd;
+		args.target_fd = bpftime_uprobe_create(
+			-1, -1, libc.dli_fname,
+			(uintptr_t)&getpgid - (uintptr_t)libc.dli_fbase, false,
+			0);
+		args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+		REQUIRE(bpftime_link_create(-1, &args) >= 0);
+
+		bpftime::software_perf_event_sampler sampler;
+		sampler.poll(); // starts the 4 adaptive-spin worker threads
+
+		constexpr int kChildren = 8;
+		std::vector<pid_t> pids;
+		for (int i = 0; i < kChildren; ++i) {
+			int ctrl[2];
+			REQUIRE(pipe(ctrl) == 0);
+			pid_t c = fork();
+			REQUIRE(c >= 0);
+			if (c == 0) {
+				close(ctrl[1]);
+				freopen("/dev/null", "w", stdout);
+				setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+				execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper",
+				      "/nonexistent",
+				      std::to_string(ctrl[0]).c_str(), nullptr);
+				_exit(127);
+			}
+			close(ctrl[0]);
+			close(ctrl[1]);
+			pids.push_back(c);
+		}
+		for (pid_t c : pids) {
+			int st = 0;
+			REQUIRE(waitpid(c, &st, 0) == c);
+			REQUIRE((WIFEXITED(st) && WEXITSTATUS(st) == 0));
+		}
+
+		auto count = [&]() {
+			uint32_t k0 = 0;
+			return *static_cast<const uint64_t *>(
+				bpftime_map_lookup_elem(map_fd, &k0));
+		};
+		const auto deadline = std::chrono::steady_clock::now() +
+				      std::chrono::seconds(3);
+		while (count() < static_cast<uint64_t>(kChildren) &&
+		       std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(5));
+		}
+		REQUIRE(count() == static_cast<uint64_t>(kChildren));
+		REQUIRE(ring->dropped() == 0);
+		// Stack-free counter program must shrink adaptive stack hint to 0 B.
+		REQUIRE(ring->hint_stack_limit(prog_fd, 0) == 0);
+
+		// A subsequent real preloaded child must now copy 0 stack bytes.
+		const uint64_t zero_before = ring->zero_stack_pushed();
+		int ctrl2[2];
+		REQUIRE(pipe(ctrl2) == 0);
+		pid_t c_after = fork();
+		REQUIRE(c_after >= 0);
+		if (c_after == 0) {
+			close(ctrl2[1]);
+			freopen("/dev/null", "w", stdout);
+			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+			execl(BPFTIME_AGENT_DLOPEN_HELPER, "helper",
+			      "/nonexistent",
+			      std::to_string(ctrl2[0]).c_str(), nullptr);
+			_exit(127);
+		}
+		close(ctrl2[0]);
+		close(ctrl2[1]);
+		int st_after = 0;
+		REQUIRE(waitpid(c_after, &st_after, 0) == c_after);
+		REQUIRE((WIFEXITED(st_after) && WEXITSTATUS(st_after) == 0));
+		const auto dl2 = std::chrono::steady_clock::now() +
+				 std::chrono::seconds(3);
+		while (count() < static_cast<uint64_t>(kChildren + 1) &&
+		       std::chrono::steady_clock::now() < dl2) {
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(5));
+		}
+		REQUIRE(count() == static_cast<uint64_t>(kChildren + 1));
+		REQUIRE(ring->zero_stack_pushed() > zero_before);
+
+		// Explicit SHM destruction while OOP workers are running must
+		// cleanly join the workers via the pre-destroy hook before unmap.
+		bpftime_destroy_global_shm();
+		REQUIRE_FALSE(bpftime_global_shm_is_initialized());
+	}
+
+	// 2) Per-event collector read-ahead cache invalidation across mutated
+	//    target memory.
+	{
+		setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+		setenv("BPFTIME_UPROBE_OOP_WORKERS", "0", 1);
+		setenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK", "1", 1);
+		scoped_perf_shm env("UprobeOopReadCacheShm");
+		auto *ring = bpftime::shm_holder.global_shared_memory
+				     .get_uprobe_oop_ring();
+		REQUIRE(ring != nullptr);
+		bpftime::runtime_config cfg;
+		cfg.set_vm_name(DEFAULT_VM_NAME);
+		bpftime::shm_holder.global_shared_memory.set_runtime_config(
+			std::move(cfg));
+
+		auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o,
+			     int32_t i) {
+			return ebpf_inst{ c, d, s, o, i };
+		};
+		auto mutable_word =
+			std::make_unique<uint64_t>(0xAAAABBBBCCCCDDDDULL);
+		int out_map = bpftime_maps_create(
+			-1, "oop_cache_map",
+			{ .type = BPF_MAP_TYPE_ARRAY,
+			  .key_size = 4,
+			  .value_size = 8,
+			  .max_ents = 1 });
+		REQUIRE(out_map >= 0);
+
+		// Program receives ctx[0]=&mutable_word, calls probe_read_user
+		// twice (same 512 B cache window) and writes the result to map[0].
+		const std::vector<ebpf_inst> read_prog = {
+			mk(0x79, 6, 1, 0, 0),
+			mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -8),
+			mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 6, 0, 0),
+			mk(0x85, 0, 0, 0, 112),
+			mk(0xbf, 1, 10, 0, 0), mk(0x07, 1, 0, 0, -16),
+			mk(0xb7, 2, 0, 0, 8), mk(0xbf, 3, 6, 0, 0),
+			mk(0x85, 0, 0, 0, 112),
+			mk(0x62, 10, 0, -20, 0),
+			mk(0x18, 1, 1, 0, out_map), mk(0x00, 0, 0, 0, 0),
+			mk(0xbf, 2, 10, 0, 0), mk(0x07, 2, 0, 0, -20),
+			mk(0x85, 0, 0, 0, 1),
+			mk(0x15, 0, 0, 2, 0),
+			mk(0x79, 2, 10, -16, 0), mk(0x7b, 0, 2, 0, 0),
+			mk(0xb7, 0, 0, 0, 0), mk(0x95, 0, 0, 0, 0),
+		};
+		int read_prog_fd = bpftime_progs_create(
+			-1, read_prog.data(), read_prog.size(),
+			"oop_cache_prog", BPF_PROG_TYPE_KPROBE);
+		REQUIRE(read_prog_fd >= 0);
+
+		uint64_t ctx_regs[2]{ reinterpret_cast<uint64_t>(
+					      mutable_word.get()),
+				      0 };
+		const int my_pid = getpid();
+		bpftime::software_perf_event_sampler sampler;
+
+		auto mval = [&]() {
+			uint32_t k0 = 0;
+			return *static_cast<const uint64_t *>(
+				bpftime_map_lookup_elem(out_map, &k0));
+		};
+
+		REQUIRE(ring->try_push(read_prog_fd, my_pid, my_pid, 77, 0, 0,
+				       ctx_regs, sizeof(ctx_regs), nullptr, 0));
+		sampler.poll();
+		REQUIRE(mval() == 0xAAAABBBBCCCCDDDDULL);
+
+		*mutable_word = 0x123456789ABCDEF0ULL;
+		REQUIRE(ring->try_push(read_prog_fd, my_pid, my_pid, 77, 0, 0,
+				       ctx_regs, sizeof(ctx_regs), nullptr, 0));
+		sampler.poll();
+		REQUIRE(mval() == 0x123456789ABCDEF0ULL);
 	}
 }
 #endif

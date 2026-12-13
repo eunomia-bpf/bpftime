@@ -103,7 +103,7 @@ static bool find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi) noexcept
 }
 
 // Out-of-process uprobe hit: hand regs, fsbase and (when configured) a bounded
-// stack snapshot to the collector instead of running the program here.
+// C-stack snapshot to the collector instead of running the program here.
 static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 			    uint64_t cookie, const void *mem, size_t mem_size)
 {
@@ -119,6 +119,7 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 	if (in_push)
 		return;
 	in_push = true;
+	const int saved_errno = errno;
 	const uint32_t gen = oop_fork_gen.load(std::memory_order_relaxed);
 	if (oop_atfork != 0 || ti.gen != gen) {
 		ti.gen = gen;
@@ -137,14 +138,21 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 #endif
 	if (mem && mem_size >= sp_off + 8)
 		memcpy(&sp, (const uint8_t *)mem + sp_off, 8);
+	const size_t max_stack = ring->max_stack_bytes();
 	size_t stack_len = 0;
-	if (ring->max_stack_bytes() > 0 && sp != 0) {
-		if (sp < ti.lo || sp >= ti.hi) {
-			if (!ti.vma_failed && !find_sp_vma(sp, ti.lo, ti.hi))
-				ti.vma_failed = true;
+	if (max_stack > 0 && sp != 0) {
+		const size_t limit = ring->hint_stack_limit(prog_id, cookie);
+		if (limit > 0) {
+			if (sp < ti.lo || sp >= ti.hi) {
+				if (!ti.vma_failed &&
+				    !find_sp_vma(sp, ti.lo, ti.hi))
+					ti.vma_failed = true;
+			}
+			const size_t avail = (sp >= ti.lo && sp < ti.hi) ?
+						     (ti.hi - sp) :
+						     (4096 - (sp & 4095));
+			stack_len = std::min(avail, limit);
 		}
-		stack_len = (sp >= ti.lo && sp < ti.hi) ? ti.hi - sp :
-							  4096 - (sp & 4095);
 	}
 #if BPFTIME_ENABLE_MPK
 	int saved = shm_holder.global_shared_memory.open_mpk_write_window();
@@ -155,6 +163,7 @@ static void push_uprobe_hit(uprobe_oop_ring *ring, int32_t prog_id,
 #if BPFTIME_ENABLE_MPK
 	shm_holder.global_shared_memory.restore_mpk_rights(saved);
 #endif
+	errno = saved_errno;
 	in_push = false;
 }
 #endif

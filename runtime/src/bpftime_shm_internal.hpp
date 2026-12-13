@@ -176,19 +176,24 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
-// Lock-free bounded MPSC ring for out-of-process uprobes, allocated only
-// when the collector sets BPFTIME_UPROBE_OUT_OF_PROCESS=1. Producers never
-// wait: a full ring drops the hit and bumps dropped_. Capacity and per-slot
-// stack snapshot size are configured by the collector via
-// BPFTIME_UPROBE_OOP_RING_CAPACITY and BPFTIME_UPROBE_OOP_STACK_BYTES.
+// Lock-free PID-sharded bounded MPSC rings for out-of-process uprobes,
+// allocated only when the collector sets BPFTIME_UPROBE_OUT_OF_PROCESS=1.
+// Producers never wait: a full shard drops the hit and bumps dropped_.
+// Capacity, stack snapshot cap, worker count and adaptive slim-copy are
+// configured by the collector via BPFTIME_UPROBE_OOP_* environment variables.
 struct uprobe_oop_ring {
 	static constexpr std::size_t DEFAULT_CAPACITY = 1024;
 	static constexpr std::size_t MIN_CAPACITY = 16;
 	static constexpr std::size_t MAX_CAPACITY = 16384;
+	static constexpr std::size_t MAX_SHARDS = 4;
+	static constexpr std::size_t DEFAULT_WORKERS = 4;
+	static constexpr std::uint64_t DEFAULT_SPIN_US = 200;
+	static constexpr std::uint64_t MAX_SPIN_US = 10000;
 	static constexpr std::size_t MAX_REGS_BYTES = 288;
 	static constexpr std::size_t DEFAULT_STACK_BYTES = 8192;
 	static constexpr std::size_t MIN_STACK_BYTES = 1024;
 	static constexpr std::size_t MAX_STACK_BYTES = 65536;
+	static constexpr std::size_t SITE_HINTS = 64;
 
 	struct slot {
 		std::atomic<std::uint64_t> seq{ 0 };
@@ -202,16 +207,37 @@ struct uprobe_oop_ring {
 	// Explicit 64-byte spacing without over-alignment (Boost.Interprocess
 	// named allocations are only 8-byte aligned, so alignas(64) risks movaps
 	// faults under optimizing compilers).
-	std::atomic<std::uint64_t> head_{ 0 };
-	std::uint8_t pad_head_[56]{};
-	std::atomic<std::uint64_t> tail_{ 0 };
-	std::uint8_t pad_tail_[56]{};
+	struct shard_state {
+		std::atomic<std::uint64_t> head{ 0 };
+		std::uint8_t pad_head[56]{};
+		std::atomic<std::uint64_t> tail{ 0 };
+		std::uint8_t pad_tail[56]{};
+	};
+
+	struct site_hint {
+		std::atomic<std::uint64_t> key{ 0 };
+		std::atomic<std::uint32_t> stack_bytes{ 0 };
+		std::atomic<std::uint32_t> samples{ 0 };
+	};
+
+	shard_state shards_[MAX_SHARDS];
 	std::atomic<std::uint64_t> dropped_{ 0 };
 	std::uint8_t pad_dropped_[56]{};
+	std::atomic<std::uint64_t> pushed_{ 0 };
+	std::uint8_t pad_pushed_[56]{};
+	std::atomic<std::uint64_t> zero_stack_pushed_{ 0 };
+	std::uint8_t pad_zero_stack_[56]{};
+	std::atomic<std::uint64_t> stack_bytes_copied_{ 0 };
+	std::uint8_t pad_stack_bytes_[56]{};
 	std::uint32_t capacity_ = 0;
+	std::uint32_t shard_capacity_ = 0;
+	std::uint32_t active_shards_ = 1;
+	std::uint32_t configured_workers_ = 0;
 	std::uint32_t stack_bytes_ = 0;
+	std::uint32_t adaptive_stack_ = 1;
 	boost::interprocess::offset_ptr<slot> slots_{ nullptr };
 	boost::interprocess::offset_ptr<std::uint8_t> stacks_{ nullptr };
+	site_hint hints_[SITE_HINTS];
 
 	static bool parse_env_u64(const char *name, std::uint64_t &out) noexcept
 	{
@@ -246,14 +272,25 @@ struct uprobe_oop_ring {
 		return clamped & ~std::size_t{ 7 };
 	}
 
+	static std::uint32_t normalize_workers(std::uint64_t v) noexcept
+	{
+		if (v == 0)
+			return 0;
+		if (v == 1)
+			return 1;
+		if (v < MAX_SHARDS)
+			return 2;
+		return static_cast<std::uint32_t>(MAX_SHARDS);
+	}
+
 	static std::size_t configured_capacity() noexcept
 	{
 		std::uint64_t v = 0;
 		if (!parse_env_u64("BPFTIME_UPROBE_OOP_RING_CAPACITY", v) ||
 		    v == 0)
 			return DEFAULT_CAPACITY;
-		return normalize_capacity(
-			static_cast<std::size_t>(std::min<std::uint64_t>(v, MAX_CAPACITY)));
+		return normalize_capacity(static_cast<std::size_t>(
+			std::min<std::uint64_t>(v, MAX_CAPACITY)));
 	}
 
 	static std::size_t configured_stack_bytes() noexcept
@@ -263,6 +300,30 @@ struct uprobe_oop_ring {
 			return DEFAULT_STACK_BYTES;
 		return normalize_stack_bytes(static_cast<std::size_t>(
 			std::min<std::uint64_t>(v, MAX_STACK_BYTES)));
+	}
+
+	static std::uint32_t configured_workers() noexcept
+	{
+		std::uint64_t v = 0;
+		if (!parse_env_u64("BPFTIME_UPROBE_OOP_WORKERS", v))
+			return static_cast<std::uint32_t>(DEFAULT_WORKERS);
+		return normalize_workers(v);
+	}
+
+	static std::uint64_t configured_spin_us() noexcept
+	{
+		std::uint64_t v = 0;
+		if (!parse_env_u64("BPFTIME_UPROBE_OOP_SPIN_US", v))
+			return DEFAULT_SPIN_US;
+		return std::min<std::uint64_t>(v, MAX_SPIN_US);
+	}
+
+	static bool configured_adaptive_stack() noexcept
+	{
+		const char *raw = std::getenv("BPFTIME_UPROBE_OOP_ADAPTIVE_STACK");
+		if (!raw)
+			return true;
+		return std::strcmp(raw, "0") != 0;
 	}
 
 	static std::size_t required_bytes(std::size_t cap,
@@ -286,12 +347,27 @@ struct uprobe_oop_ring {
 						      10240));
 	}
 
+	static constexpr std::uint64_t site_key(std::int32_t prog_id,
+						std::uint64_t cookie) noexcept
+	{
+		const std::uint64_t k =
+			(static_cast<std::uint64_t>(
+				 static_cast<std::uint32_t>(prog_id))
+			 << 32) ^
+			(cookie * 0x9e3779b97f4a7c15ULL);
+		return k ? k : 1ULL;
+	}
+
 	uprobe_oop_ring(const shm_init_ctx &ctx,
 			std::size_t cap = DEFAULT_CAPACITY,
-			std::size_t stack_bytes = DEFAULT_STACK_BYTES)
+			std::size_t stack_bytes = DEFAULT_STACK_BYTES,
+			std::uint32_t workers = DEFAULT_WORKERS,
+			bool adaptive_stack = true)
 	{
 		cap = normalize_capacity(cap);
 		stack_bytes = normalize_stack_bytes(stack_bytes);
+		workers = normalize_workers(workers);
+		const std::uint32_t shards = workers == 0 ? 1u : workers;
 		auto slot_alloc = ctx.allocator<slot>();
 		auto byte_alloc = ctx.allocator<std::uint8_t>();
 		auto raw_slots = slot_alloc.allocate(cap);
@@ -312,27 +388,163 @@ struct uprobe_oop_ring {
 			}
 		}
 		capacity_ = static_cast<std::uint32_t>(cap);
+		active_shards_ = shards;
+		configured_workers_ = workers;
+		shard_capacity_ = static_cast<std::uint32_t>(cap / shards);
 		stack_bytes_ = static_cast<std::uint32_t>(stack_bytes);
-		for (std::size_t i = 0; i < cap; ++i)
-			raw_slots[i].seq.store(i, std::memory_order_relaxed);
+		adaptive_stack_ = adaptive_stack ? 1u : 0u;
+		for (std::uint32_t sh = 0; sh < shards; ++sh) {
+			const std::size_t base =
+				static_cast<std::size_t>(sh) * shard_capacity_;
+			for (std::size_t i = 0; i < shard_capacity_; ++i)
+				raw_slots[base + i].seq.store(
+					i, std::memory_order_relaxed);
+		}
 	}
 
 	std::size_t capacity() const noexcept { return capacity_; }
-	std::size_t max_stack_bytes() const noexcept { return stack_bytes_; }
-
-	slot &slot_at(std::uint64_t pos) noexcept
+	std::size_t shard_capacity() const noexcept { return shard_capacity_; }
+	std::uint32_t active_shards() const noexcept { return active_shards_; }
+	std::uint32_t worker_count() const noexcept
 	{
-		return slots_.get()[pos & (static_cast<std::size_t>(capacity_) - 1)];
+		return configured_workers_;
+	}
+	std::size_t max_stack_bytes() const noexcept { return stack_bytes_; }
+	bool adaptive_stack() const noexcept { return adaptive_stack_ != 0; }
+
+	std::size_t shard_for_pid(std::int32_t pid) const noexcept
+	{
+		return active_shards_ > 1 ?
+			       (static_cast<std::uint32_t>(pid) &
+				(active_shards_ - 1u)) :
+			       0u;
 	}
 
-	std::uint8_t *slot_stack(std::uint64_t pos) noexcept
+	std::atomic<std::uint64_t> &shard_head(std::size_t shard) noexcept
+	{
+		return shards_[shard].head;
+	}
+
+	std::atomic<std::uint64_t> &shard_tail(std::size_t shard) noexcept
+	{
+		return shards_[shard].tail;
+	}
+
+	slot &slot_at(std::size_t shard, std::uint64_t pos) noexcept
+	{
+		const std::size_t base = shard * shard_capacity_;
+		return slots_.get()[base +
+				    (static_cast<std::size_t>(pos) &
+				     (static_cast<std::size_t>(shard_capacity_) -
+				      1))];
+	}
+
+	slot &slot_at(std::uint64_t pos) noexcept { return slot_at(0, pos); }
+
+	std::uint8_t *slot_stack(std::size_t shard, std::uint64_t pos) noexcept
 	{
 		if (!stacks_ || stack_bytes_ == 0)
 			return nullptr;
 		const std::size_t idx =
-			static_cast<std::size_t>(pos) &
-			(static_cast<std::size_t>(capacity_) - 1);
-		return stacks_.get() + idx * static_cast<std::size_t>(stack_bytes_);
+			shard * shard_capacity_ +
+			(static_cast<std::size_t>(pos) &
+			 (static_cast<std::size_t>(shard_capacity_) - 1));
+		return stacks_.get() +
+		       idx * static_cast<std::size_t>(stack_bytes_);
+	}
+
+	std::uint8_t *slot_stack(std::uint64_t pos) noexcept
+	{
+		return slot_stack(0, pos);
+	}
+
+	// Producer-side O(1) lock-free lookup of adaptive C-stack copy limit.
+	std::size_t hint_stack_limit(std::int32_t prog_id,
+				     std::uint64_t cookie) const noexcept
+	{
+		const std::size_t cap = stack_bytes_;
+		if (cap == 0 || !adaptive_stack())
+			return cap;
+		const std::uint64_t key = site_key(prog_id, cookie);
+		const std::size_t start = key & (SITE_HINTS - 1);
+		for (std::size_t probe = 0; probe < 8; ++probe) {
+			const auto &h =
+				hints_[(start + probe) & (SITE_HINTS - 1)];
+			const std::uint64_t hk =
+				h.key.load(std::memory_order_acquire);
+			if (hk == 0)
+				return cap;
+			if (hk == key) {
+				if (h.samples.load(std::memory_order_acquire) <
+				    4)
+					return cap;
+				return std::min<std::size_t>(
+					h.stack_bytes.load(
+						std::memory_order_relaxed),
+					cap);
+			}
+		}
+		return cap;
+	}
+
+	// Collector-side lock-free update of adaptive C-stack copy limit.
+	void record_site_stack_usage(std::int32_t prog_id, std::uint64_t cookie,
+				     std::size_t max_off,
+				     bool overflowed) noexcept
+	{
+		if (!adaptive_stack() || stack_bytes_ == 0)
+			return;
+		const std::uint32_t cap = stack_bytes_;
+		const std::uint64_t key = site_key(prog_id, cookie);
+		const std::size_t start = key & (SITE_HINTS - 1);
+		site_hint *slot_h = nullptr;
+		for (std::size_t probe = 0; probe < 8; ++probe) {
+			auto &h = hints_[(start + probe) & (SITE_HINTS - 1)];
+			const std::uint64_t hk =
+				h.key.load(std::memory_order_acquire);
+			if (hk == key) {
+				slot_h = &h;
+				break;
+			}
+			if (hk == 0) {
+				std::uint64_t expected = 0;
+				if (h.key.compare_exchange_strong(
+					    expected, key,
+					    std::memory_order_acq_rel)) {
+					h.stack_bytes.store(
+						0, std::memory_order_relaxed);
+					h.samples.store(
+						0, std::memory_order_release);
+					slot_h = &h;
+					break;
+				}
+				if (expected == key) {
+					slot_h = &h;
+					break;
+				}
+			}
+		}
+		if (!slot_h)
+			return;
+		std::uint32_t needed = 0;
+		if (overflowed) {
+			needed = cap;
+		} else if (max_off > 0) {
+			const std::size_t padded =
+				(max_off + 1024u + 1023u) & ~std::size_t{ 1023 };
+			needed = static_cast<std::uint32_t>(
+				std::min<std::size_t>(padded, cap));
+		}
+		std::uint32_t cur =
+			slot_h->stack_bytes.load(std::memory_order_relaxed);
+		while (needed > cur &&
+		       !slot_h->stack_bytes.compare_exchange_weak(
+			       cur, needed, std::memory_order_relaxed)) {
+		}
+		const std::uint32_t seen =
+			slot_h->samples.load(std::memory_order_relaxed);
+		if (seen < 8)
+			slot_h->samples.fetch_add(1, std::memory_order_release);
 	}
 
 	bool try_push(int32_t prog_id, int32_t pid, int32_t tid,
@@ -340,79 +552,119 @@ struct uprobe_oop_ring {
 		      const void *regs, std::size_t regs_len,
 		      const void *stack, std::size_t stack_len) noexcept
 	{
-		if (!slots_ || capacity_ == 0 || (stack_bytes_ > 0 && !stacks_))
+		if (!slots_ || capacity_ == 0 || shard_capacity_ == 0 ||
+		    (stack_bytes_ > 0 && !stacks_))
 			return false;
-		const std::size_t mask = static_cast<std::size_t>(capacity_) - 1;
-		uint64_t pos = head_.load(std::memory_order_relaxed);
+		const std::size_t shard = shard_for_pid(pid);
+		const std::size_t cap = shard_capacity_;
+		const std::size_t mask = cap - 1;
+		const std::size_t base = shard * cap;
+		auto &st = shards_[shard];
+		uint64_t pos = st.head.load(std::memory_order_relaxed);
 		for (;;) {
 			const auto diff =
-				(int64_t)(slots_[pos & mask].seq.load(
+				(int64_t)(slots_[base + (pos & mask)].seq.load(
 						  std::memory_order_acquire) -
 					  pos);
 			if (diff < 0) {
-				dropped_.fetch_add(1, std::memory_order_relaxed);
+				dropped_.fetch_add(1,
+						   std::memory_order_relaxed);
 				return false;
 			}
-			if (diff == 0 && head_.compare_exchange_weak(
+			if (diff == 0 && st.head.compare_exchange_weak(
 						 pos, pos + 1,
 						 std::memory_order_relaxed))
 				break;
 			if (diff > 0)
-				pos = head_.load(std::memory_order_relaxed);
+				pos = st.head.load(std::memory_order_relaxed);
 		}
-		auto &s = slots_[pos & mask];
+		auto &s = slots_[base + (pos & mask)];
 		s.pid.store(pid, std::memory_order_release);
 		s.prog_id = prog_id, s.tid = tid;
 		s.regs_len = std::min(regs_len, MAX_REGS_BYTES);
-		s.stack_len = (stack && stacks_ && stack_bytes_ > 0) ?
-				      std::min<std::size_t>(stack_len, stack_bytes_) :
-				      0;
+		s.stack_len =
+			(stack && stacks_ && stack_bytes_ > 0) ?
+				static_cast<std::uint32_t>(
+					std::min<std::size_t>(stack_len,
+							      stack_bytes_)) :
+				0;
 		s.cookie = cookie, s.fsbase = fsbase, s.user_sp = user_sp;
 		if (regs && s.regs_len)
 			std::memcpy(s.regs, regs, s.regs_len);
 		if (stack && s.stack_len)
-			std::memcpy(slot_stack(pos), stack, s.stack_len);
+			std::memcpy(slot_stack(shard, pos), stack, s.stack_len);
 		s.seq.store(pos + 1, std::memory_order_release);
+		pushed_.fetch_add(1, std::memory_order_relaxed);
+		if (s.stack_len == 0)
+			zero_stack_pushed_.fetch_add(
+				1, std::memory_order_relaxed);
+		else
+			stack_bytes_copied_.fetch_add(
+				s.stack_len, std::memory_order_relaxed);
 		return true;
 	}
 
-	// Returns the next ready slot, or reclaims one whose producer was
-	// SIGKILLed between claiming and publishing it.
-	slot *peek_ready(uint64_t &pos) noexcept
+	// Returns the next ready slot for a shard, or reclaims one whose
+	// producer was SIGKILLed between claiming and publishing it.
+	slot *peek_ready_shard(std::size_t shard, uint64_t &pos) noexcept
 	{
-		if (!slots_ || capacity_ == 0)
+		if (!slots_ || capacity_ == 0 || shard >= active_shards_)
 			return nullptr;
-		pos = tail_.load(std::memory_order_relaxed);
-		auto &s = slot_at(pos);
+		auto &st = shards_[shard];
+		pos = st.tail.load(std::memory_order_relaxed);
+		auto &s = slot_at(shard, pos);
 		const uint64_t seq = s.seq.load(std::memory_order_acquire);
 		if (seq == pos + 1)
 			return &s;
 #if defined(__unix__) || defined(__APPLE__)
 		const int32_t wpid = s.pid.load(std::memory_order_acquire);
-		if (seq == pos && pos < head_.load(std::memory_order_acquire) &&
-		    wpid > 0 && ::kill(wpid, 0) != 0 && errno == ESRCH) {
+		if (seq == pos &&
+		    pos < st.head.load(std::memory_order_acquire) && wpid > 0 &&
+		    ::kill(wpid, 0) != 0 && errno == ESRCH) {
 			// Producer may have published right before exiting.
 			if (s.seq.load(std::memory_order_acquire) == pos + 1)
 				return &s;
-			finish_pop(pos);
+			finish_pop_shard(shard, pos);
 		}
 #endif
 		return nullptr;
 	}
 
-	void finish_pop(uint64_t pos) noexcept
+	slot *peek_ready(uint64_t &pos) noexcept
 	{
-		auto &s = slot_at(pos);
+		return peek_ready_shard(0, pos);
+	}
+
+	void finish_pop_shard(std::size_t shard, uint64_t pos) noexcept
+	{
+		auto &s = slot_at(shard, pos);
 		// Clear pid before releasing seq so a reused slot never sees a
 		// stale dead pid from a prior wrap before the new writer runs.
 		s.pid.store(0, std::memory_order_relaxed);
-		s.seq.store(pos + capacity_, std::memory_order_release);
-		tail_.store(pos + 1, std::memory_order_relaxed);
+		s.seq.store(pos + shard_capacity_, std::memory_order_release);
+		shards_[shard].tail.store(pos + 1, std::memory_order_relaxed);
 	}
+
+	void finish_pop(uint64_t pos) noexcept { finish_pop_shard(0, pos); }
 
 	uint64_t dropped() const noexcept
 	{
 		return dropped_.load(std::memory_order_relaxed);
+	}
+
+	uint64_t pushed() const noexcept
+	{
+		return pushed_.load(std::memory_order_relaxed);
+	}
+
+	uint64_t zero_stack_pushed() const noexcept
+	{
+		return zero_stack_pushed_.load(std::memory_order_relaxed);
+	}
+
+	uint64_t stack_bytes_copied() const noexcept
+	{
+		return stack_bytes_copied_.load(std::memory_order_relaxed);
 	}
 };
 
@@ -732,6 +984,9 @@ union bpftime_shm_holder {
 };
 
 extern bpftime_shm_holder shm_holder;
+
+void register_pre_shm_destroy_hook(void *owner, void (*fn)(void *)) noexcept;
+void unregister_pre_shm_destroy_hook(void *owner) noexcept;
 
 } // namespace bpftime
 

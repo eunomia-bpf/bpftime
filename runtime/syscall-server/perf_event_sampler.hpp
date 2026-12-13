@@ -23,11 +23,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,12 +50,35 @@ class software_perf_event_sampler {
 	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	software_perf_event_sampler()
+	{
+		register_pre_shm_destroy_hook(this, &pre_shm_destroy_cb);
+	}
+
 	~software_perf_event_sampler()
 	{
-		if (auto *ring = shm_holder.global_shared_memory.get_uprobe_oop_ring();
-		    ring != nullptr && (oop_handled_ > 0 || ring->dropped() > 0)) {
-			SPDLOG_INFO("Out-of-process uprobe summary: handled={}, dropped={}",
-				    oop_handled_, ring->dropped());
+		unregister_pre_shm_destroy_hook(this);
+		stop_oop_workers();
+		if (bpftime_global_shm_is_initialized()) {
+			if (auto *ring = shm_holder.global_shared_memory
+						 .get_uprobe_oop_ring();
+			    ring != nullptr) {
+				const uint64_t handled = oop_handled_.load(
+					std::memory_order_relaxed);
+				if (handled > 0 || ring->dropped() > 0) {
+					const uint64_t pushed = ring->pushed();
+					const uint64_t avg_sb =
+						pushed ?
+							(ring->stack_bytes_copied() /
+							 pushed) :
+							0;
+					SPDLOG_INFO(
+						"Out-of-process uprobe summary: handled={}, dropped={}, pushed={}, zero_stack={}, avg_stack_bytes={}",
+						handled, ring->dropped(), pushed,
+						ring->zero_stack_pushed(),
+						avg_sb);
+				}
+			}
 		}
 		close_all();
 	}
@@ -121,7 +147,10 @@ class software_perf_event_sampler {
 		if (!has_reconciled_ || now - last_reconcile_ >= std::chrono::milliseconds(500)) {
 			has_reconciled_ = true;
 			last_reconcile_ = now;
-			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+			{
+				std::lock_guard<std::mutex> lk(oop_prog_mu_);
+				(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+			}
 			reconcile_threads(specs);
 		}
 		drain_samples();
@@ -695,12 +724,17 @@ class software_perf_event_sampler {
 			}
 		}
 
-		bpftime_prog *prog = ctx_.find_instantiated_prog(e.prog_id);
-		if (!prog) {
-			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
-			if (!(prog = ctx_.find_instantiated_prog(e.prog_id)))
-				return;
+		bpftime_prog *prog = nullptr;
+		{
+			std::lock_guard<std::mutex> lk(oop_prog_mu_);
+			prog = ctx_.find_instantiated_prog(e.prog_id);
+			if (!prog) {
+				(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+				prog = ctx_.find_instantiated_prog(e.prog_id);
+			}
 		}
+		if (!prog)
+			return;
 
 		const int pid = sample_pid ? static_cast<int>(sample_pid) : e.pid;
 		const int tid = sample_tid ? static_cast<int>(sample_tid) : e.tid;
@@ -718,64 +752,240 @@ class software_perf_event_sampler {
 		current_perf_sample_override = prev_ov;
 	}
 
+	static void raw_sleep_us(uint64_t us) noexcept
+	{
+		struct timespec ts {};
+		ts.tv_sec = static_cast<time_t>(us / 1000000ULL);
+		ts.tv_nsec = static_cast<long>((us % 1000000ULL) * 1000ULL);
+		(void)raw_sys(SYS_nanosleep, reinterpret_cast<int64_t>(&ts), 0);
+	}
+
+	static void pre_shm_destroy_cb(void *owner) noexcept
+	{
+		static_cast<software_perf_event_sampler *>(owner)
+			->stop_oop_workers();
+	}
+
+	static const char *lookup_cached_comm(int pid, int tid) noexcept
+	{
+		struct comm_entry {
+			uint64_t key = 0;
+			char comm[16]{};
+		};
+		static thread_local comm_entry cache[32]{};
+		const uint64_t key = (static_cast<uint64_t>(
+					      static_cast<uint32_t>(pid))
+				      << 32) |
+				     static_cast<uint32_t>(tid);
+		auto &slot = cache[(key * 0x9e3779b97f4a7c15ULL) >> 59];
+		if (slot.key != key) {
+			slot.key = key;
+			slot.comm[0] = '\0';
+			char cpath[64];
+			std::snprintf(cpath, sizeof(cpath),
+				      "/proc/%d/task/%d/comm", pid, tid);
+			if (size_t cn = read_proc_file(cpath, slot.comm,
+						       sizeof(slot.comm));
+			    cn > 0 && slot.comm[cn - 1] == '\n')
+				slot.comm[cn - 1] = '\0';
+		}
+		return slot.comm[0] ? slot.comm : nullptr;
+	}
+
+	size_t drain_uprobe_oop_shard(uprobe_oop_ring *ring, size_t shard,
+				      uint64_t &local_gen)
+	{
+		if (!ring)
+			return 0;
+		const size_t shard_cap = ring->shard_capacity();
+		const size_t max_stack = ring->max_stack_bytes();
+		const bool adaptive = ring->adaptive_stack();
+		uint64_t pos = 0;
+		size_t drained = 0;
+		for (size_t n = 0; n < shard_cap; ++n) {
+			auto *s = ring->peek_ready_shard(shard, pos);
+			if (!s)
+				break;
+			++drained;
+			bpftime_prog *prog = nullptr;
+			bool needs_comm = false;
+			{
+				std::lock_guard<std::mutex> lk(oop_prog_mu_);
+				prog = ctx_.find_instantiated_prog(s->prog_id);
+				if (!prog &&
+				    ctx_.instantiate_progs_from_handlers(
+					    bpftime_get_runtime_config()) == 0)
+					prog = ctx_.find_instantiated_prog(
+						s->prog_id);
+				if (prog) {
+					auto [cit, inserted] =
+						oop_comm_progs_.emplace(
+							s->prog_id, false);
+					if (inserted) {
+						for (const auto &in :
+						     prog->get_insns()) {
+							if (in.code == 0x85 &&
+							    in.src_reg == 0 &&
+							    (in.imm == 16 ||
+							     in.imm == 12)) {
+								cit->second =
+									true;
+								break;
+							}
+						}
+					}
+					needs_comm = cit->second;
+				}
+			}
+			if (prog) {
+				const int pid =
+					s->pid.load(std::memory_order_relaxed);
+				const uint64_t prev_h = oop_handled_.fetch_add(
+					1, std::memory_order_relaxed);
+				if (prev_h == 0) {
+					SPDLOG_INFO(
+						"Out-of-process uprobe ring active (first prog_id={}, pid={}, capacity={}, stack_bytes={}, workers={}, spin_us={}, adaptive={})",
+						s->prog_id, pid,
+						ring->capacity(), max_stack,
+						oop_worker_count_, oop_spin_us_,
+						adaptive ? 1 : 0);
+				}
+				const size_t regs_len = std::min<size_t>(
+					s->regs_len,
+					uprobe_oop_ring::MAX_REGS_BYTES);
+				const size_t stack_len = std::min<size_t>(
+					s->stack_len, max_stack);
+				const uint8_t *slab =
+					ring->slot_stack(shard, pos);
+				const char *comm_ptr =
+					needs_comm ?
+						lookup_cached_comm(pid, s->tid) :
+						nullptr;
+				oop_read_tracker tracker{};
+				perf_sample_override ov{};
+				ov.pid = pid;
+				ov.tid = s->tid;
+				ov.fsbase = s->fsbase;
+				ov.stack_rsp = s->user_sp;
+				ov.stack_data = (slab && stack_len) ? slab :
+								      nullptr;
+				ov.stack_len = ov.stack_data ? stack_len : 0;
+				ov.comm = comm_ptr;
+				ov.event_gen = ++local_gen;
+				ov.tracker = adaptive ? &tracker : nullptr;
+				const auto *prev_ov =
+					current_perf_sample_override;
+				const auto prev_cookie =
+					current_thread_bpf_cookie;
+				current_perf_sample_override = &ov;
+				current_thread_bpf_cookie = s->cookie;
+				uint64_t ret = 0;
+				(void)prog->bpftime_prog_exec(s->regs, regs_len,
+							      &ret);
+				current_thread_bpf_cookie = prev_cookie;
+				current_perf_sample_override = prev_ov;
+				if (adaptive) {
+					ring->record_site_stack_usage(
+						s->prog_id, s->cookie,
+						tracker.max_stack_off,
+						tracker.stack_overflow);
+				}
+			}
+			ring->finish_pop_shard(shard, pos);
+		}
+		return drained;
+	}
+
+	void ensure_oop_workers_started(uprobe_oop_ring *ring)
+	{
+		if (!ring || oop_workers_init_.load(std::memory_order_acquire))
+			return;
+		std::lock_guard<std::mutex> lk(oop_worker_mu_);
+		if (oop_workers_init_.load(std::memory_order_relaxed))
+			return;
+		oop_spin_us_ = uprobe_oop_ring::configured_spin_us();
+		oop_worker_count_ = ring->worker_count();
+		oop_owner_pid_ = ::getpid();
+		oop_stop_.store(false, std::memory_order_relaxed);
+		for (uint32_t sh = 0; sh < oop_worker_count_; ++sh) {
+			oop_workers_.emplace_back([this, sh]() {
+				uint64_t local_gen =
+					static_cast<uint64_t>(sh + 1u) << 48;
+				auto last_active =
+					std::chrono::steady_clock::now();
+				uint64_t idle_sleep_us = 10;
+				while (!oop_stop_.load(
+					std::memory_order_acquire)) {
+					auto *r = shm_holder.global_shared_memory
+							  .get_uprobe_oop_ring();
+					if (!r) {
+						raw_sleep_us(200);
+						continue;
+					}
+					if (drain_uprobe_oop_shard(
+						    r, sh, local_gen) > 0) {
+						last_active =
+							std::chrono::steady_clock::now();
+						idle_sleep_us = 10;
+						continue;
+					}
+					if (oop_spin_us_ > 0) {
+						const auto idle_us =
+							static_cast<uint64_t>(
+								std::chrono::duration_cast<
+									std::chrono::microseconds>(
+									std::chrono::steady_clock::now() -
+									last_active)
+									.count());
+						if (idle_us < oop_spin_us_) {
+#if defined(__x86_64__)
+							__builtin_ia32_pause();
+#elif defined(__aarch64__)
+							__asm__ volatile(
+								"yield");
+#endif
+							continue;
+						}
+					}
+					raw_sleep_us(idle_sleep_us);
+					idle_sleep_us = std::min<uint64_t>(
+						idle_sleep_us * 2, 250);
+				}
+				if (auto *r = shm_holder.global_shared_memory
+						      .get_uprobe_oop_ring())
+					drain_uprobe_oop_shard(r, sh,
+							       local_gen);
+			});
+		}
+		oop_workers_init_.store(true, std::memory_order_release);
+	}
+
+	void stop_oop_workers()
+	{
+		oop_stop_.store(true, std::memory_order_release);
+		std::lock_guard<std::mutex> lk(oop_worker_mu_);
+		const bool same_proc =
+			(oop_owner_pid_ == 0 || oop_owner_pid_ == ::getpid());
+		for (auto &t : oop_workers_) {
+			if (same_proc && t.joinable())
+				t.join();
+		}
+		oop_workers_.clear();
+		oop_owner_pid_ = 0;
+		oop_workers_init_.store(false, std::memory_order_release);
+	}
+
 	// Run uprobe hits pushed by agents in BPFTIME_UPROBE_OUT_OF_PROCESS mode.
 	void drain_uprobe_oop_ring()
 	{
 		auto *ring = shm_holder.global_shared_memory.get_uprobe_oop_ring();
 		if (!ring)
 			return;
-		const size_t cap = ring->capacity();
-		const size_t max_stack = ring->max_stack_bytes();
-		uint64_t pos = 0;
-		for (size_t n = 0; n < cap; ++n) {
-			auto *s = ring->peek_ready(pos);
-			if (!s)
-				break;
-			bpftime_prog *prog = ctx_.find_instantiated_prog(s->prog_id);
-			if (!prog && ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config()) == 0)
-				prog = ctx_.find_instantiated_prog(s->prog_id);
-			if (prog) {
-				const int pid = s->pid.load(std::memory_order_relaxed);
-				if (oop_handled_ == 0) {
-					SPDLOG_INFO("Out-of-process uprobe ring active (first prog_id={}, pid={}, capacity={}, stack_bytes={})",
-						    s->prog_id, pid, cap, max_stack);
-				}
-				++oop_handled_;
-				const size_t regs_len = std::min<size_t>(
-					s->regs_len, uprobe_oop_ring::MAX_REGS_BYTES);
-				const size_t stack_len = std::min<size_t>(
-					s->stack_len, max_stack);
-				auto [cit, inserted] = oop_comm_progs_.emplace(s->prog_id, false);
-				if (inserted) {
-					for (const auto &in : prog->get_insns())
-						if (in.code == 0x85 && in.src_reg == 0 &&
-						    (in.imm == 16 || in.imm == 12)) {
-							cit->second = true;
-							break;
-						}
-				}
-				char comm[16]{};
-				if (cit->second) {
-					char cpath[64];
-					std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", pid, s->tid);
-					if (size_t cn = read_proc_file(cpath, comm, sizeof(comm));
-					    cn > 0 && comm[cn - 1] == '\n')
-						comm[cn - 1] = '\0';
-				}
-				perf_sample_override ov{ pid, s->tid, s->fsbase, s->user_sp,
-							 stack_len ? ring->slot_stack(pos) : nullptr,
-							 stack_len, comm[0] ? comm : nullptr };
-				const auto *prev_ov = current_perf_sample_override;
-				const auto prev_cookie = current_thread_bpf_cookie;
-				current_perf_sample_override = &ov;
-				current_thread_bpf_cookie = s->cookie;
-				uint64_t ret = 0;
-				(void)prog->bpftime_prog_exec(s->regs, regs_len, &ret);
-				current_thread_bpf_cookie = prev_cookie;
-				current_perf_sample_override = prev_ov;
-			}
-			ring->finish_pop(pos);
-		}
+		ensure_oop_workers_started(ring);
+		if (oop_worker_count_ > 0)
+			return; // dedicated adaptive-spin workers own the shards
+		static thread_local uint64_t inline_gen = (1ULL << 56);
+		drain_uprobe_oop_shard(ring, 0, inline_gen);
 	}
 
 	void drain_samples()
@@ -835,7 +1045,15 @@ class software_perf_event_sampler {
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	std::unordered_map<int, bool> oop_comm_progs_;
 	size_t drain_cursor_ = 0;
-	uint64_t oop_handled_ = 0;
+	std::atomic<uint64_t> oop_handled_{ 0 };
+	std::atomic<bool> oop_workers_init_{ false };
+	std::atomic<bool> oop_stop_{ false };
+	std::mutex oop_worker_mu_;
+	std::mutex oop_prog_mu_;
+	std::vector<std::thread> oop_workers_;
+	pid_t oop_owner_pid_ = 0;
+	uint32_t oop_worker_count_ = 0;
+	uint64_t oop_spin_us_ = uprobe_oop_ring::DEFAULT_SPIN_US;
 	bool has_polled_ = false, has_reconciled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

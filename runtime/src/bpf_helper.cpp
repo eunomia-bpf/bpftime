@@ -218,16 +218,93 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 				     size_t size) noexcept
 {
 	const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-	if (ov->stack_data != nullptr && ov->stack_len > 0 &&
-	    addr >= ov->stack_rsp && size <= ov->stack_len &&
-	    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
-		memcpy(dst, ov->stack_data + (addr - ov->stack_rsp), size);
-		return true;
+	auto *tr = ov->tracker;
+	if (ov->stack_rsp != 0 && addr >= ov->stack_rsp &&
+	    addr - ov->stack_rsp < 65536) {
+		const size_t end_off = (addr - ov->stack_rsp) + size;
+		const bool above_tls =
+			ov->fsbase != 0 && ov->fsbase > ov->stack_rsp &&
+			addr >= ov->fsbase;
+		if (tr && !above_tls && end_off > tr->max_stack_off)
+			tr->max_stack_off = end_off;
+		if (ov->stack_data != nullptr && ov->stack_len > 0 &&
+		    size <= ov->stack_len &&
+		    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
+			memcpy(dst, ov->stack_data + (addr - ov->stack_rsp),
+			       size);
+			return true;
+		}
+		if (tr && ov->stack_len > 0)
+			tr->stack_overflow = true;
 	}
-	struct iovec local = { dst, size };
-	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote, 1,
-		       0) == static_cast<ssize_t>(size);
+
+	bool ok = false;
+	// Per-event 4-slot x 512 B read-ahead cache on the collector thread.
+	// Strictly invalidated whenever (pid, event_gen) changes.
+	if (ov->event_gen != 0 && size <= 512) {
+		struct ov_cache_slot {
+			uintptr_t base = 0;
+			size_t len = 0;
+			char data[512];
+		};
+		struct ov_cache {
+			uint64_t gen = 0;
+			int pid = 0;
+			unsigned next = 0;
+			ov_cache_slot slots[4];
+		};
+		static thread_local ov_cache cache;
+		if (cache.gen != ov->event_gen || cache.pid != ov->pid) {
+			cache.gen = ov->event_gen;
+			cache.pid = ov->pid;
+			cache.next = 0;
+			for (auto &sl : cache.slots)
+				sl.len = 0;
+		}
+		for (const auto &sl : cache.slots) {
+			if (sl.len > 0 && addr >= sl.base &&
+			    addr - sl.base <= sl.len &&
+			    size <= sl.len - (addr - sl.base)) {
+				memcpy(dst, sl.data + (addr - sl.base), size);
+				ok = true;
+				break;
+			}
+		}
+		if (!ok) {
+			const size_t page_off = addr & 4095u;
+			if (size <= 4096u - page_off) {
+				const size_t behind = std::min<size_t>(
+					{ 64u, page_off, 512u - size });
+				const uintptr_t start = addr - behind;
+				const size_t fetch = std::min<size_t>(
+					512u, 4096u - (page_off - behind));
+				auto &sl = cache.slots[cache.next & 3u];
+				struct iovec wl = { sl.data, fetch };
+				struct iovec wr = {
+					reinterpret_cast<void *>(start), fetch
+				};
+				ssize_t got = syscall(SYS_process_vm_readv,
+						      ov->pid, &wl, 1, &wr, 1,
+						      0);
+				if (got >= static_cast<ssize_t>(behind + size)) {
+					sl.base = start;
+					sl.len = static_cast<size_t>(got);
+					cache.next = (cache.next + 1u) & 3u;
+					memcpy(dst, sl.data + behind, size);
+					ok = true;
+				} else {
+					sl.len = 0;
+				}
+			}
+		}
+	}
+	if (!ok) {
+		struct iovec local = { dst, size };
+		struct iovec remote = { const_cast<void *>(src), size };
+		ok = syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote,
+			     1, 0) == static_cast<ssize_t>(size);
+	}
+	return ok;
 }
 #endif
 

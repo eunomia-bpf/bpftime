@@ -157,6 +157,11 @@ class base_attach_manager;
 class handler_manager;
 class bpftime_prog;
 
+struct oop_read_tracker {
+	size_t max_stack_off = 0;
+	bool stack_overflow = false;
+};
+
 struct perf_sample_override {
 	int pid = 0;
 	int tid = 0;
@@ -165,6 +170,8 @@ struct perf_sample_override {
 	const uint8_t *stack_data = nullptr;
 	size_t stack_len = 0;
 	const char *comm = nullptr;
+	uint64_t event_gen = 0;
+	oop_read_tracker *tracker = nullptr;
 };
 
 extern thread_local const perf_sample_override *current_perf_sample_override;
