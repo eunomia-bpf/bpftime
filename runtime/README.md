@@ -53,7 +53,7 @@ The runtime provides a comprehensive set of BPF map types organized into three c
 
 #### Userspace Maps (`userspace/`)
 Pure userspace implementations optimized for performance:
-- **Basic maps**: array, hash (preallocated fixed-size slots)
+- **Basic maps**: array, preallocated fixed-slot hash (`HASH`, `LRU_HASH`)
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
@@ -69,6 +69,10 @@ common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
 and `BPF_F_NO_PREALLOC` returns the kernel `ENOTSUPP` value (524).
 Syscall read/write restrictions are enforced while helpers retain program
 access. Creation validates padded value and storage dimensions.
+`LRU_HASH` shares the same preallocated fixed-slot table: lookup is
+lock-free, writes take the 64-way striped recovering mutexes, and a full
+map evicts the coldest key from per-slot recency metadata without any
+dynamic shared-memory allocation or a global lock.
 
 Key features:
 - Zero-copy operations via shared memory

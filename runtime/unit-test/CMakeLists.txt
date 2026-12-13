@@ -51,7 +51,6 @@ set(TEST_SOURCES
     maps/test_lpm_trie_lockfree.cpp
     maps/test_map_lock_dead_owner.cpp
 
-    maps/test_lru_var_hash_map.cpp
     maps/test_lru_hash_map.cpp
     maps/test_map_flags_enforcement.cpp
     maps/test_map_helper_errno.cpp

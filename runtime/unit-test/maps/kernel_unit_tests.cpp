@@ -749,3 +749,62 @@ again:
 	if (j++ < 5)
 		goto again;
 }
+
+// Creation-flag enforcement (BPF_F_RDONLY/BPF_F_WRONLY) lives in
+// bpf_map_handler and is covered by test_map_flags_enforcement.cpp. This
+// case exercises the preallocated LRU backend directly over real SHM.
+TEST_CASE("test_lru_hashmap (kernel)", "[kernel]")
+{
+	shm_initializer shm(SHM_NAME, true);
+	auto &mem = *shm.mem;
+	long long key, next_key, value, out;
+	lru_hash_map_impl map(mem, 4, sizeof(key), sizeof(value));
+
+	for (key = 1; key <= 4; key++) {
+		value = key * 10;
+		REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == 0);
+	}
+
+	// BPF_NOEXIST on an existing key and BPF_EXIST on an absent key.
+	key = 1;
+	value = 999;
+	errno = 0;
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) < 0);
+	REQUIRE(errno == EEXIST);
+	long long absent = 42;
+	errno = 0;
+	REQUIRE(map.elem_update(&absent, &value, BPF_EXIST) < 0);
+	REQUIRE(errno == ENOENT);
+
+	// Touch keys 2..4 so key 1 is the least recently used entry.
+	for (key = 2; key <= 4; key++)
+		REQUIRE(map.elem_lookup(&key) != nullptr);
+
+	// A fifth key evicts the LRU entry instead of failing.
+	key = 5;
+	value = 50;
+	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
+	key = 1;
+	errno = 0;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
+
+	// lookup_and_delete returns the value and drops the entry.
+	key = 2;
+	REQUIRE(map.lookup_and_delete(&key, &out) == 0);
+	REQUIRE(out == 20);
+	errno = 0;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
+
+	// Iteration visits every surviving key exactly once.
+	size_t count = 0;
+	key = 0;
+	REQUIRE(map.map_get_next_key(nullptr, &next_key) == 0);
+	do {
+		++count;
+		key = next_key;
+	} while (map.map_get_next_key(&key, &next_key) == 0);
+	REQUIRE(errno == ENOENT);
+	REQUIRE(count == 3);
+}
