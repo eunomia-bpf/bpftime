@@ -1062,6 +1062,8 @@ static uint64_t kernel_map_helper_result(long result)
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t)
 {
+	// A miss sets errno for the syscall path; a probe must not change the
+	// traced thread's errno.
 	const int saved_errno = errno;
 	auto value = (uint64_t)bpftime::shm_holder.global_shared_memory
 			     .bpf_map_lookup_elem((int)map, (void *)key, false);
