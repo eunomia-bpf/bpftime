@@ -12,6 +12,7 @@
 #include "bpftime_epoll.h"
 #endif
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include <bpf_map/userspace/prog_array.hpp>
 #include <cerrno>
 #include <spdlog/spdlog.h>
@@ -159,6 +160,7 @@ long prog_array_map_impl::elem_update(const void *key, const void *value,
 	int32_t v = *(int32_t *)value;
 	if (bpftime_is_prog_fd(v)) {
 		data[k] = encode_userspace_prog_fd(v);
+		shm_holder.global_shared_memory.bump_async_prog_array_gen();
 		SPDLOG_DEBUG("prog array: update slot {} to bpftime prog fd {}",
 			     k, v);
 		return 0;
@@ -173,6 +175,7 @@ long prog_array_map_impl::elem_update(const void *key, const void *value,
 		return -1;
 	}
 	data[k] = info.id;
+	shm_holder.global_shared_memory.bump_async_prog_array_gen();
 	SPDLOG_DEBUG("prog array: update slot {} to prog fd {}, id {}", k, v,
 		     info.id);
 	return 0;
@@ -188,6 +191,7 @@ long prog_array_map_impl::elem_delete(const void *key)
 		return -1;
 	}
 	data[k] = INVALID_ENTRY;
+	shm_holder.global_shared_memory.bump_async_prog_array_gen();
 	return 0;
 }
 

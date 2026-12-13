@@ -53,6 +53,15 @@ struct scoped_async_vcpu_override {
 	operator=(const scoped_async_vcpu_override &) = delete;
 };
 
+struct scoped_async_tail_call_depth {
+	uint32_t prev_depth;
+	explicit scoped_async_tail_call_depth(uint32_t depth) noexcept;
+	~scoped_async_tail_call_depth() noexcept;
+	scoped_async_tail_call_depth(const scoped_async_tail_call_depth &) = delete;
+	scoped_async_tail_call_depth &
+	operator=(const scoped_async_tail_call_depth &) = delete;
+};
+
 namespace bpftime::rootless
 {
 // Use the tracefs mount path as the stable ID input. The debugfs alias must

@@ -47,6 +47,22 @@ class bpftime_prog {
 	{
 		return async_tail_call_eligible;
 	}
+	bool does_call_tail_call() const noexcept
+	{
+		return calls_tail_call_helper;
+	}
+	bool cached_async_chain_eligible(uint64_t gen,
+					 bool (*compute)()) const noexcept
+	{
+		if (cached_chain_gen.load(std::memory_order_acquire) != gen) {
+			const bool ok = compute();
+			cached_chain_eligible.store(ok,
+						    std::memory_order_relaxed);
+			cached_chain_gen.store(gen, std::memory_order_release);
+			return ok;
+		}
+		return cached_chain_eligible.load(std::memory_order_relaxed);
+	}
 	uint16_t cached_async_rule_mask(const void *ring_id,
 					uint16_t (*compute)(const void *,
 							    const char *)) const noexcept
@@ -128,9 +144,12 @@ class bpftime_prog {
 	bool program_loaded = false;
 	bool signal_ready = false;
 	bool loaded_from_aot = false;
-	bool async_tail_call_eligible = true;
+	bool async_tail_call_eligible = false;
+	bool calls_tail_call_helper = false;
 	mutable std::atomic<const void *> cached_async_ring{ nullptr };
 	mutable std::atomic<uint16_t> cached_async_mask{ 0 };
+	mutable std::atomic<uint64_t> cached_chain_gen{ 0 };
+	mutable std::atomic<bool> cached_chain_eligible{ false };
 	std::map<unsigned, bool> signal_safe_helpers;
 	// Indices of all helpers registered into the VM (via
 	// bpftime_prog_register_raw_helper). Used to reject programs calling
@@ -153,6 +172,11 @@ class bpftime_prog {
 	std::optional<std::vector<char>> cuda_elf_binary;
 #endif
 };
+
+// Audit BPF bytecode for safe out-of-process async bpf_tail_call execution.
+bool bpftime_audit_async_tail_call_insns(const struct ebpf_inst *insns,
+					 size_t insn_cnt,
+					 bool &calls_tail_call) noexcept;
 
 } // namespace bpftime
 #endif

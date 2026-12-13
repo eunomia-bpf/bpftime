@@ -197,12 +197,63 @@ bpftime_prog::~bpftime_prog()
 	ebpf_destroy(vm);
 }
 
+bool bpftime_audit_async_tail_call_insns(const struct ebpf_inst *insns,
+					 size_t insn_cnt,
+					 bool &calls_tail_call) noexcept
+{
+	calls_tail_call = false;
+	if (!insns || insn_cnt == 0)
+		return false;
+	bool eligible = true;
+	for (size_t i = 0; i < insn_cnt; ++i) {
+		const struct ebpf_inst &inst = insns[i];
+		if (inst.code == 0x18) {
+			++i;
+			continue;
+		}
+		if (inst.code == 0x8d) { // Indirect CALLX cannot be audited.
+			return false;
+		}
+		if (inst.code != 0x85 || inst.src_reg != 0)
+			continue;
+		if (inst.imm == 12) { // bpf_tail_call
+			calls_tail_call = true;
+			continue;
+		}
+		// Reject target-mutating, signal, target-stack-walk, and
+		// unforwarded identity/clock helpers so they always execute
+		// synchronously in the target process:
+		// 15=get_current_uid_gid, 27=get_stackid, 36=probe_write_user,
+		// 58=override_return, 67=get_stack, 80=get_current_cgroup_id,
+		// 109=send_signal, 117=send_signal_thread,
+		// 125=ktime_get_boot_ns, 187=set_retval.
+		switch (inst.imm) {
+		case 15:
+		case 27:
+		case 36:
+		case 58:
+		case 67:
+		case 80:
+		case 109:
+		case 117:
+		case 125:
+		case 187:
+			eligible = false;
+			break;
+		default:
+			break;
+		}
+	}
+	return eligible;
+}
+
 int bpftime_prog::bpftime_prog_load(bool jit)
 {
 	signal_ready = false;
 	loaded_from_aot = false;
 	program_loaded = false;
-	async_tail_call_eligible = true;
+	async_tail_call_eligible = false;
+	calls_tail_call_helper = false;
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -227,6 +278,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// bitcode provide their implementations; each backend validates its
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
+		async_tail_call_eligible = bpftime_audit_async_tail_call_insns(
+			insns.data(), insns.size(), calls_tail_call_helper);
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -234,16 +287,10 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 				++i;
 				continue;
 			}
-			if (inst.code == 0x8d) { // Indirect CALLX cannot be audited here.
-				async_tail_call_eligible = false;
+			if (inst.code == 0x8d) // Indirect CALLX cannot be audited here.
 				break;
-			}
 			if (inst.code != 0x85 || inst.src_reg != 0)
 				continue;
-			// Mutating helpers (probe_write_user=36, override_return=58,
-			// set_retval=187) must execute synchronously in the target.
-			if (inst.imm == 36 || inst.imm == 58 || inst.imm == 187)
-				async_tail_call_eligible = false;
 			if (registered_helper_ids.count(
 				    static_cast<unsigned>(inst.imm)) == 0) {
 				SPDLOG_ERROR(
@@ -447,6 +494,8 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 {
 	signal_ready = false;
 	loaded_from_aot = true;
+	async_tail_call_eligible = false;
+	calls_tail_call_helper = false;
 	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");

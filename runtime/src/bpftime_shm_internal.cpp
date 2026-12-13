@@ -3,6 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "base_attach_impl.hpp"
 #include "handler/map_handler.hpp"
@@ -946,7 +947,6 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 				segment, "bpftime_async_tail_call_ring",
 				segment, p2, cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules);
-	vcpu_locks->real_ncpu = real_ncpu;
 	vcpu_locks->ncpu = real_ncpu + async_tail_call_ring->capacity;
 	SPDLOG_INFO(
 		"Async tail_call enabled: rules='{}' ({} rules), queue={}, stack={}B, vcpus={} (real={} + async={})",
@@ -956,9 +956,54 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 		real_ncpu, async_tail_call_ring->capacity);
 }
 
+bool bpftime_shm::all_prog_arrays_async_eligible() const noexcept
+{
+	if (!manager)
+		return false;
+	const size_t n = manager->size();
+	for (size_t fd = 0; fd < n; ++fd) {
+		if (!manager->is_allocated(fd))
+			continue;
+		const auto &h = manager->get_handler(fd);
+		if (!std::holds_alternative<bpf_map_handler>(h))
+			continue;
+		const auto *pa =
+			std::get<bpf_map_handler>(h).try_get_prog_array_impl();
+		if (!pa)
+			continue;
+		for (int32_t entry : pa->entries()) {
+			if (entry == prog_array_map_impl::INVALID_ENTRY)
+				continue;
+			// Kernel prog ids cannot execute inside userspace
+			// collector continuations.
+			if (!prog_array_map_impl::is_userspace_prog_fd_entry(
+				    entry))
+				return false;
+			const int pfd =
+				prog_array_map_impl::decode_userspace_prog_fd(
+					entry);
+			if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
+			    !manager->is_allocated(pfd))
+				return false;
+			const auto &ph = manager->get_handler(pfd);
+			if (!std::holds_alternative<bpf_prog_handler>(ph))
+				return false;
+			const auto &prog_h = std::get<bpf_prog_handler>(ph);
+			bool dummy_tc = false;
+			if (!bpftime_audit_async_tail_call_insns(
+				    prog_h.insns.data(), prog_h.insns.size(),
+				    dummy_tc))
+				return false;
+		}
+	}
+	return true;
+}
+
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {
+	// Warm the possible-CPU cache once outside BPF hot paths.
+	(void)bpftime_possible_cpus();
 	// Get the config from env because the shared memory is not initialized
 	auto config = construct_runtime_config_from_env();
 	size_t memory_size = config.shm_memory_size;

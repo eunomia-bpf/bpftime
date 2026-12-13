@@ -747,15 +747,26 @@ class software_perf_event_sampler {
 		auto *ring = shm.get_async_tail_call_ring();
 		if (!ring)
 			return 0;
-		auto *vlocks = shm.get_vcpu_locks();
+		if (!ring->consumer_lock.try_lock())
+			return 0;
+		struct consumer_unlock_guard {
+			robust_shm_recovering_mutex &m;
+			~consumer_unlock_guard() { m.unlock(); }
+		} lock_guard{ ring->consumer_lock };
+		(void)ring->recover_crashed_consumer();
 		size_t drained = 0;
 		uint64_t pos = 0;
-		while (drained < ring->capacity && ring->peek_ready(pos, vlocks)) {
+		while (drained < ring->capacity &&
+		       ring->peek_ready(pos, atc_stalled_pos_,
+					atc_stalled_since_)) {
 			const uint32_t idx =
 				static_cast<uint32_t>(pos & ring->mask);
 			auto &slot = ring->slots[idx];
 			const int32_t prog_fd = slot.target_prog_fd;
-			const int32_t vcpu = slot.vcpu;
+			const int32_t vcpu =
+				slot.vcpu.load(std::memory_order_acquire);
+			ring->active_vcpu.store(vcpu, std::memory_order_relaxed);
+			ring->active_pos.store(pos, std::memory_order_release);
 			bpftime_prog *prog = ctx_.find_instantiated_prog(prog_fd);
 			if (!prog) {
 				(void)ctx_.instantiate_progs_from_handlers(
@@ -766,25 +777,37 @@ class software_perf_event_sampler {
 				uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
 				std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
 				perf_sample_override ov{
-					slot.pid, slot.tid, slot.fsbase,
+					slot.pid,
+					slot.tid,
+					slot.fsbase,
 					slot.stack_rsp,
 					slot.stack_len ? ring->stack_buf(idx) :
 							 nullptr,
-					slot.stack_len, nullptr
+					slot.stack_len,
+					slot.comm[0] ? slot.comm : nullptr,
+					slot.ktime_ns,
+					slot.has_cookie != 0,
+					slot.attach_cookie,
+					slot.func_ip
 				};
 				const auto *prev_ov = current_perf_sample_override;
 				current_perf_sample_override = &ov;
 				{
 					scoped_async_vcpu_override vcpu_guard(vcpu);
+					scoped_async_tail_call_depth depth_guard(
+						slot.tail_call_depth);
 					uint64_t ret = 0;
 					(void)prog->bpftime_prog_exec(
 						ctx_copy, slot.ctx_len, &ret);
 				}
 				current_perf_sample_override = prev_ov;
 			}
-			if (vcpu >= 0)
-				shm.clear_vcpu_async_in_flight(vcpu);
+			ring->clear_vcpu_in_flight(vcpu, pos);
 			ring->release_consumed(pos);
+			ring->active_pos.store(
+				bpftime_async_tail_call_ring::INVALID_POS,
+				std::memory_order_release);
+			ring->active_vcpu.store(-1, std::memory_order_relaxed);
 			++drained;
 		}
 		if (drained > 0) {
@@ -861,6 +884,8 @@ class software_perf_event_sampler {
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false, has_atc_log_ = false;
+	uint64_t atc_stalled_pos_ = bpftime_async_tail_call_ring::INVALID_POS;
+	std::chrono::steady_clock::time_point atc_stalled_since_{};
 	std::chrono::steady_clock::time_point last_atc_log_{};
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

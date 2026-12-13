@@ -1045,6 +1045,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
+		}
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
 		return bpftime_map_lookup_and_delete_elem(
@@ -1142,6 +1147,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
+		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
 		}
 		return (long)(uintptr_t)bpftime_map_get_next_key(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,

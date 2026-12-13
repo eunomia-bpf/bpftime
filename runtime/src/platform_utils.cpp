@@ -89,8 +89,14 @@ int bpftime_get_perf_output_cpu()
 
 int bpftime_possible_cpus()
 {
-	return (int)std::clamp(sysconf(_SC_NPROCESSORS_CONF), 1L,
-			       (long)bpftime::BPFTIME_MAX_CPU_COUNT);
+	static std::atomic<int> cached{ 0 };
+	int n = cached.load(std::memory_order_relaxed);
+	if (__builtin_expect(n > 0, 1))
+		return n;
+	n = (int)std::clamp(sysconf(_SC_NPROCESSORS_CONF), 1L,
+			    (long)bpftime::BPFTIME_MAX_CPU_COUNT);
+	cached.store(n, std::memory_order_relaxed);
+	return n;
 }
 
 int bpftime_vcpu_slot_count()

@@ -899,6 +899,9 @@ uint64_t bpf_get_current_uid_gid(uint64_t, uint64_t, uint64_t, uint64_t,
 
 uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	auto now = std::chrono::steady_clock::now();
 	auto ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
 	return ns.time_since_epoch().count();
@@ -1213,6 +1216,9 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 				 uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	struct timespec ts;
 #if __APPLE__
 	clock_gettime(CLOCK_MONOTONIC, &ts); // or CLOCK_MONOTONIC_RAW
@@ -1391,12 +1397,32 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 	}
 }
 
+static thread_local uint32_t current_tail_call_depth = 0;
+
+scoped_async_tail_call_depth::scoped_async_tail_call_depth(
+	uint32_t depth) noexcept
+	: prev_depth(current_tail_call_depth)
+{
+	current_tail_call_depth = depth;
+}
+
+scoped_async_tail_call_depth::~scoped_async_tail_call_depth() noexcept
+{
+	current_tail_call_depth = prev_depth;
+}
+
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 namespace
 {
 static std::atomic<uint32_t> async_tc_fork_gen{ 1 };
 static const int async_tc_atfork = pthread_atfork(
 	nullptr, nullptr, [] { async_tc_fork_gen.fetch_add(1); });
+
+static bool check_all_prog_arrays_async_eligible() noexcept
+{
+	return bpftime::shm_holder.global_shared_memory
+		.all_prog_arrays_async_eligible();
+}
 
 static bool async_tc_parse_hex(const char *&p, uintptr_t &out) noexcept
 {
@@ -1465,7 +1491,13 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	auto *ring = shm.get_async_tail_call_ring();
 	if (!ring || bpftime::current_perf_sample_override != nullptr ||
 	    !prog || !prog->is_async_tail_call_eligible() ||
+	    next_size > bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES ||
 	    bpftime_is_vcpu_lease_exhausted())
+		return false;
+	if (prog->does_call_tail_call() &&
+	    !prog->cached_async_chain_eligible(
+		    ring->prog_array_gen.load(std::memory_order_acquire),
+		    &check_all_prog_arrays_async_eligible))
 		return false;
 	const uint16_t mask =
 		prog->cached_async_rule_mask(ring, &compute_prog_async_mask) |
@@ -1483,6 +1515,22 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	}
 	if (!trigger)
 		return false;
+
+	bool is_pt_regs_prog = false;
+	{
+		const auto &h = shm.get_handler(to_call_fd);
+		if (std::holds_alternative<bpftime::bpf_prog_handler>(h)) {
+			const auto ptype =
+				std::get<bpftime::bpf_prog_handler>(h).type;
+			is_pt_regs_prog =
+				(ptype ==
+					 bpftime::bpf_prog_type::
+						 BPF_PROG_TYPE_KPROBE ||
+				 ptype ==
+					 bpftime::bpf_prog_type::
+						 BPF_PROG_TYPE_PERF_EVENT);
+		}
+	}
 
 	struct thread_info {
 		uint32_t gen;
@@ -1505,7 +1553,7 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 		ti.vma_failed = false;
 	}
 
-	const uint64_t pos = ring->try_reserve(ti.pid);
+	const uint64_t pos = ring->try_reserve(ti.pid, ti.tid);
 	if (pos == bpftime::bpftime_async_tail_call_ring::INVALID_POS) {
 		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
 		errno = saved_errno;
@@ -1514,15 +1562,22 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	}
 	const uint32_t slot_idx = static_cast<uint32_t>(pos & ring->mask);
 	auto &slot = ring->slots[slot_idx];
-	const size_t copy_ctx = std::min(
-		next_size,
-		size_t(bpftime::bpftime_async_tail_call_ring::MAX_CTX_BYTES));
-	if (next_ctx && copy_ctx > 0)
-		memcpy(slot.ctx_buf, next_ctx, copy_ctx);
-	slot.ctx_len = static_cast<uint32_t>(copy_ctx);
+	if (next_ctx && next_size > 0)
+		memcpy(slot.ctx_buf, next_ctx, next_size);
+	slot.ctx_len = static_cast<uint32_t>(next_size);
 	slot.target_prog_fd = to_call_fd;
 	slot.pid = ti.pid;
 	slot.tid = ti.tid;
+	slot.tail_call_depth = static_cast<uint8_t>(current_tail_call_depth);
+	slot.ktime_ns = bpftime_ktime_get_ns(0, 0, 0, 0, 0);
+	slot.comm[0] = '\0';
+	(void)bpftime_get_current_comm(
+		reinterpret_cast<uint64_t>(slot.comm), sizeof(slot.comm), 0, 0,
+		0);
+	uint64_t cookie = 0;
+	slot.has_cookie = bpftime_get_current_thread_cookie(&cookie) ? 1 : 0;
+	slot.attach_cookie = slot.has_cookie ? cookie : 0;
+	slot.func_ip = bpftime::attach::current_thread_attach_func_ip;
 
 	uint64_t fsbase = 0, sp = 0;
 #if defined(__x86_64__)
@@ -1533,11 +1588,11 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	constexpr size_t sp_off = 31 * 8;
 #endif
 	slot.fsbase = fsbase;
-	if (copy_ctx >= sp_off + 8)
+	if (is_pt_regs_prog && next_size >= sp_off + 8)
 		memcpy(&sp, slot.ctx_buf + sp_off, 8);
 	slot.stack_rsp = sp;
 	uint32_t stack_len = 0;
-	if (ring->max_stack_bytes > 0 && sp != 0) {
+	if (is_pt_regs_prog && ring->max_stack_bytes > 0 && sp != 0) {
 		uintptr_t copy_hi = 0;
 		if (sp >= ti.lo && sp < ti.hi) {
 			copy_hi = ti.hi;
@@ -1549,8 +1604,9 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 				// pthread stack merge in /proc/self/maps and can later munmap().
 				// Clamp pthread stacks at fsbase/tpidr_el0 (inside the thread's
 				// own stack top, strictly above all C frames); main [stack] is
-				// VM_GROWSDOWN and never merges above. Non-standard stacks stay
-				// within the current live page and are not cached across calls.
+				// VM_GROWSDOWN and never merges above. Non-standard stacks
+				// (sigaltstack, coroutines) mark vma_failed so steady-state hot
+				// paths never re-read /proc/self/maps.
 				if (fsbase > sp && fsbase <= vhi &&
 				    (fsbase - sp) <= (64ULL << 20)) {
 					ti.lo = vlo;
@@ -1561,7 +1617,7 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 					ti.hi = vhi;
 					copy_hi = ti.hi;
 				} else {
-					copy_hi = (sp & ~uintptr_t(4095)) + 4096;
+					ti.vma_failed = true;
 				}
 			} else {
 				ti.vma_failed = true;
@@ -1577,11 +1633,20 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	}
 	slot.stack_len = stack_len;
 
+	// Store slot.vcpu before tagging async_in_flight[vcpu] so dead-producer
+	// reclamation always observes the valid vCPU slot to unpin.
 	const int vcpu = bpftime_current_leased_vcpu();
+	slot.vcpu.store(vcpu, std::memory_order_release);
 	if (vcpu >= 0)
-		shm.mark_vcpu_async_in_flight(vcpu);
-	slot.vcpu = vcpu;
-	ring->commit(pos);
+		ring->mark_vcpu_in_flight(vcpu, pos);
+	if (!ring->commit(pos)) {
+		if (vcpu >= 0)
+			ring->clear_vcpu_in_flight(vcpu, pos);
+		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		errno = saved_errno;
+		in_push = false;
+		return false;
+	}
 	bpftime::current_thread_tail_call_ret = 0;
 	errno = saved_errno;
 	in_push = false;
@@ -1610,8 +1675,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 
 	if (bpftime_is_prog_fd(to_call_fd)) {
 		constexpr uint32_t MAX_TAIL_CALL_CNT = 32;
-		static thread_local uint32_t tail_call_depth = 0;
-		if (tail_call_depth >= MAX_TAIL_CALL_CNT) {
+		if (current_tail_call_depth >= MAX_TAIL_CALL_CNT) {
 			SPDLOG_ERROR("tail call depth limit exceeded");
 			return -1;
 		}
@@ -1626,7 +1690,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 			{
 				depth--;
 			}
-		} guard(tail_call_depth);
+		} guard(current_tail_call_depth);
 
 		bpftime::bpftime_prog *prog = nullptr;
 		try {
@@ -1713,6 +1777,9 @@ uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
 {
 	if (auto *signal_ctx = bpftime::attach::current_signal_callback)
 		return signal_ctx->cookie.value_or(0);
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->has_cookie)
+		return ov->attach_cookie;
 	uint64_t cookie;
 	if (bpftime_get_current_thread_cookie(&cookie)) {
 		SPDLOG_DEBUG("Get cookie: {}", cookie);
@@ -1727,6 +1794,9 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
 	if (auto *ctx = bpftime::attach::current_signal_callback)
 		return ctx->function_ip;
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->func_ip != 0)
+		return ov->func_ip;
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 
