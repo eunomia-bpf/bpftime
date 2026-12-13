@@ -1,15 +1,9 @@
 #include "bpftime_logger.hpp"
 #include "spdlog/spdlog.h"
-#include <algorithm>
 #include <cstdlib>
-#include <cstring>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <frida-gum.h>
-#include <optional>
 #include "text_segment_transformer.hpp"
-
-#include <string>
 
 // Same default as runtime/include/bpftime_config.hpp, which this target does
 // not include because it pulls in Boost.Interprocess.
@@ -68,7 +62,7 @@ extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 
 	const char *agent_so = getenv("AGENT_SO");
 	if (agent_so == nullptr) {
-		if (std::string(data) != "") {
+		if (data != nullptr && data[0] != '\0') {
 			SPDLOG_INFO("Using agent path from frida data..");
 			agent_so = data;
 		} else {
@@ -76,11 +70,6 @@ extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 				"Please set AGENT_SO to the bpftime-agent when use this tranformer");
 			return;
 		}
-	}
-	if (!agent_so) {
-		SPDLOG_CRITICAL(
-			"Please set AGENT_SO to the bpftime-agent when use this tranformer");
-		return;
 	}
 	SPDLOG_DEBUG("Using agent {}", agent_so);
 	cs_arch_register_x86();
