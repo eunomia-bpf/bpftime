@@ -898,8 +898,14 @@ class software_perf_event_sampler {
 
 	void ensure_oop_workers_started(uprobe_oop_ring *ring)
 	{
-		if (!ring || oop_workers_init_.load(std::memory_order_acquire))
+		if (!ring)
 			return;
+		if (oop_workers_init_.load(std::memory_order_acquire)) {
+			if (oop_owner_pid_ == ::getpid())
+				return;
+			// Forked child: the parent's workers do not run here.
+			stop_oop_workers();
+		}
 		std::lock_guard<std::mutex> lk(oop_worker_mu_);
 		if (oop_workers_init_.load(std::memory_order_relaxed))
 			return;
@@ -966,11 +972,19 @@ class software_perf_event_sampler {
 		std::lock_guard<std::mutex> lk(oop_worker_mu_);
 		const bool same_proc =
 			(oop_owner_pid_ == 0 || oop_owner_pid_ == ::getpid());
-		for (auto &t : oop_workers_) {
-			if (same_proc && t.joinable())
-				t.join();
+		if (same_proc) {
+			for (auto &t : oop_workers_) {
+				if (t.joinable())
+					t.join();
+			}
+			oop_workers_.clear();
+		} else {
+			// In a forked child these are joinable copies of the
+			// parent's threads; destroying them calls std::terminate.
+			// Leave them unowned instead.
+			new std::vector<std::thread>(std::move(oop_workers_));
+			oop_workers_.clear();
 		}
-		oop_workers_.clear();
 		oop_owner_pid_ = 0;
 		oop_workers_init_.store(false, std::memory_order_release);
 	}

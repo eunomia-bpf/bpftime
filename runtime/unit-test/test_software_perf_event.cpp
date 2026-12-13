@@ -1583,4 +1583,39 @@ TEST_CASE("Out-of-process uprobe: PID-sharded workers, adaptive stack, and cache
 		REQUIRE(mval() == 0x123456789ABCDEF0ULL);
 	}
 }
+
+TEST_CASE("Out-of-process uprobe workers: a forked collector child exits cleanly",
+	  "[perf_event][software_perf_event]")
+{
+	struct env_guard {
+		~env_guard()
+		{
+			unsetenv("BPFTIME_UPROBE_OUT_OF_PROCESS");
+			unsetenv("BPFTIME_UPROBE_OOP_WORKERS");
+		}
+	} eg;
+	setenv("BPFTIME_UPROBE_OUT_OF_PROCESS", "1", 1);
+	setenv("BPFTIME_UPROBE_OOP_WORKERS", "2", 1);
+	scoped_perf_shm env("UprobeOopForkedCollectorShm");
+	REQUIRE(bpftime::shm_holder.global_shared_memory.get_uprobe_oop_ring() !=
+		nullptr);
+	bpftime::software_perf_event_sampler sampler;
+	sampler.poll(); // starts the worker threads in this process
+
+	pid_t c = fork();
+	REQUIRE(c >= 0);
+	if (c == 0) {
+		// The parent's workers do not exist here. Draining must start
+		// this process's own workers, and tearing the sampler down must
+		// not destroy the parent's joinable std::thread copies.
+		sampler.poll();
+		sampler.~software_perf_event_sampler();
+		_exit(0);
+	}
+	int status = 0;
+	REQUIRE(waitpid(c, &status, 0) == c);
+	INFO("child status " << status);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
 #endif
