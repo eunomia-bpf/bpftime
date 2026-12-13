@@ -162,6 +162,18 @@ struct oop_read_tracker {
 	bool stack_overflow = false;
 };
 
+struct oop_read_cache {
+	struct slot {
+		uintptr_t base = 0;
+		size_t len = 0;
+		char data[512];
+	};
+	uint64_t gen = 0;
+	int pid = 0;
+	unsigned next = 0;
+	slot slots[4]{};
+};
+
 struct perf_sample_override {
 	int pid = 0;
 	int tid = 0;
@@ -172,6 +184,7 @@ struct perf_sample_override {
 	const char *comm = nullptr;
 	uint64_t event_gen = 0;
 	oop_read_tracker *tracker = nullptr;
+	oop_read_cache *read_cache = nullptr;
 };
 
 extern thread_local const perf_sample_override *current_perf_sample_override;

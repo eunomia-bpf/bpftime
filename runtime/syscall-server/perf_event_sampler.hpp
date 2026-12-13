@@ -793,7 +793,8 @@ class software_perf_event_sampler {
 	}
 
 	size_t drain_uprobe_oop_shard(uprobe_oop_ring *ring, size_t shard,
-				      uint64_t &local_gen)
+				      uint64_t &local_gen,
+				      oop_read_cache &read_cache)
 	{
 		if (!ring)
 			return 0;
@@ -873,6 +874,7 @@ class software_perf_event_sampler {
 				ov.comm = comm_ptr;
 				ov.event_gen = ++local_gen;
 				ov.tracker = adaptive ? &tracker : nullptr;
+				ov.read_cache = &read_cache;
 				const auto *prev_ov =
 					current_perf_sample_override;
 				const auto prev_cookie =
@@ -917,6 +919,7 @@ class software_perf_event_sampler {
 			oop_workers_.emplace_back([this, sh]() {
 				uint64_t local_gen =
 					static_cast<uint64_t>(sh + 1u) << 48;
+				oop_read_cache read_cache{};
 				auto last_active =
 					std::chrono::steady_clock::now();
 				uint64_t idle_sleep_us = 10;
@@ -929,7 +932,8 @@ class software_perf_event_sampler {
 						continue;
 					}
 					if (drain_uprobe_oop_shard(
-						    r, sh, local_gen) > 0) {
+						    r, sh, local_gen,
+						    read_cache) > 0) {
 						last_active =
 							std::chrono::steady_clock::now();
 						idle_sleep_us = 10;
@@ -960,7 +964,8 @@ class software_perf_event_sampler {
 				if (auto *r = shm_holder.global_shared_memory
 						      .get_uprobe_oop_ring())
 					drain_uprobe_oop_shard(r, sh,
-							       local_gen);
+							       local_gen,
+							       read_cache);
 			});
 		}
 		oop_workers_init_.store(true, std::memory_order_release);
@@ -998,8 +1003,8 @@ class software_perf_event_sampler {
 		ensure_oop_workers_started(ring);
 		if (oop_worker_count_ > 0)
 			return; // dedicated adaptive-spin workers own the shards
-		static thread_local uint64_t inline_gen = (1ULL << 56);
-		drain_uprobe_oop_shard(ring, 0, inline_gen);
+		drain_uprobe_oop_shard(ring, 0, oop_inline_gen_,
+				       oop_inline_read_cache_);
 	}
 
 	void drain_samples()
@@ -1068,6 +1073,8 @@ class software_perf_event_sampler {
 	pid_t oop_owner_pid_ = 0;
 	uint32_t oop_worker_count_ = 0;
 	uint64_t oop_spin_us_ = uprobe_oop_ring::DEFAULT_SPIN_US;
+	uint64_t oop_inline_gen_ = (1ULL << 56);
+	oop_read_cache oop_inline_read_cache_{};
 	bool has_polled_ = false, has_reconciled_ = false;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

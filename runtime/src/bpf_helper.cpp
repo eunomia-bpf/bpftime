@@ -239,21 +239,11 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 	}
 
 	bool ok = false;
-	// Per-event 4-slot x 512 B read-ahead cache on the collector thread.
+	// Per-event 4-slot x 512 B read-ahead cache owned by the collector
+	// worker (not static TLS, so libbpftime-agent.so keeps a small PT_TLS).
 	// Strictly invalidated whenever (pid, event_gen) changes.
-	if (ov->event_gen != 0 && size <= 512) {
-		struct ov_cache_slot {
-			uintptr_t base = 0;
-			size_t len = 0;
-			char data[512];
-		};
-		struct ov_cache {
-			uint64_t gen = 0;
-			int pid = 0;
-			unsigned next = 0;
-			ov_cache_slot slots[4];
-		};
-		static thread_local ov_cache cache;
+	if (ov->read_cache != nullptr && ov->event_gen != 0 && size <= 512) {
+		auto &cache = *ov->read_cache;
 		if (cache.gen != ov->event_gen || cache.pid != ov->pid) {
 			cache.gen = ov->event_gen;
 			cache.pid = ov->pid;
