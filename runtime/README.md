@@ -53,7 +53,7 @@ The runtime provides a comprehensive set of BPF map types organized into three c
 
 #### Userspace Maps (`userspace/`)
 Pure userspace implementations optimized for performance:
-- **Basic maps**: array, hash (fixed & variable size)
+- **Basic maps**: array, hash (preallocated fixed-size slots)
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
