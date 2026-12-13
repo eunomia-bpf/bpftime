@@ -52,6 +52,15 @@ struct scoped_env {
 };
 
 struct scoped_async_shm {
+	struct restore_guard {
+		~restore_guard()
+		{
+			reload_agent_bootstrap_config_from_env();
+			bpftime_initialize_global_shm(
+				shm_open_type::SHM_NO_CREATE);
+		}
+	};
+	restore_guard restore_after_env;
 	std::string name;
 	scoped_env env_shm;
 	scoped_env env_rules;
@@ -66,6 +75,7 @@ struct scoped_async_shm {
 		  env_stack("BPFTIME_ASYNC_TAIL_CALL_STACK_SIZE", ssize)
 	{
 		reload_agent_bootstrap_config_from_env();
+		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_REMOVE_AND_CREATE);
 	}
@@ -73,7 +83,6 @@ struct scoped_async_shm {
 	{
 		bpftime_destroy_global_shm();
 		bpftime_remove_global_shm();
-		reload_agent_bootstrap_config_from_env();
 	}
 };
 

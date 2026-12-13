@@ -1445,10 +1445,22 @@ bpftime::bpftime_shm::~bpftime_shm()
 		set_enable_mock(false);
 	} catch (...) {
 	}
-	// The segment goes away with this object; leases must not touch it.
-	async_tail_call_ring = nullptr;
-	vcpu_locks = nullptr;
+	// The segment goes away with this object; clear every segment-backed
+	// pointer so a destroyed union member never leaves dangling addresses.
+	manager = nullptr;
 	runtime_config = nullptr;
+	injected_pids = nullptr;
+	alive_syscall_server_pids = nullptr;
+	epoch_state = nullptr;
+	vcpu_locks = nullptr;
+	async_tail_call_ring = nullptr;
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+	cuda_comm_shared_mem = nullptr;
+#endif
+#if BPFTIME_ENABLE_MPK
+	is_mpk_init = false;
+	pkey = 0;
+#endif
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
@@ -1458,6 +1470,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	if (!cuda_host_memory_registered) {
 		return;
 	}
+	cuda_host_memory_registered = false;
 	cudaError_t err = cudaHostUnregister(base_addr);
 	// Use fprintf here to avoid spdlog de-initialized issues
 	if (err != cudaSuccess) {
