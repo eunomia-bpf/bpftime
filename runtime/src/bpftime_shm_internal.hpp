@@ -211,7 +211,10 @@ struct uprobe_oop_ring {
 		std::atomic<std::uint64_t> head{ 0 };
 		std::uint8_t pad_head[56]{};
 		std::atomic<std::uint64_t> tail{ 0 };
-		std::uint8_t pad_tail[56]{};
+		std::atomic<std::uint64_t> drained{ 0 };
+		std::atomic<std::uint64_t> zero_stack{ 0 };
+		std::atomic<std::uint64_t> stack_bytes{ 0 };
+		std::uint8_t pad_tail[32]{};
 	};
 
 	struct site_hint {
@@ -223,12 +226,6 @@ struct uprobe_oop_ring {
 	shard_state shards_[MAX_SHARDS];
 	std::atomic<std::uint64_t> dropped_{ 0 };
 	std::uint8_t pad_dropped_[56]{};
-	std::atomic<std::uint64_t> pushed_{ 0 };
-	std::uint8_t pad_pushed_[56]{};
-	std::atomic<std::uint64_t> zero_stack_pushed_{ 0 };
-	std::uint8_t pad_zero_stack_[56]{};
-	std::atomic<std::uint64_t> stack_bytes_copied_{ 0 };
-	std::uint8_t pad_stack_bytes_[56]{};
 	std::uint32_t capacity_ = 0;
 	std::uint32_t shard_capacity_ = 0;
 	std::uint32_t active_shards_ = 1;
@@ -590,13 +587,6 @@ struct uprobe_oop_ring {
 		if (stack && s.stack_len)
 			std::memcpy(slot_stack(shard, pos), stack, s.stack_len);
 		s.seq.store(pos + 1, std::memory_order_release);
-		pushed_.fetch_add(1, std::memory_order_relaxed);
-		if (s.stack_len == 0)
-			zero_stack_pushed_.fetch_add(
-				1, std::memory_order_relaxed);
-		else
-			stack_bytes_copied_.fetch_add(
-				s.stack_len, std::memory_order_relaxed);
 		return true;
 	}
 
@@ -620,7 +610,7 @@ struct uprobe_oop_ring {
 			// Producer may have published right before exiting.
 			if (s.seq.load(std::memory_order_acquire) == pos + 1)
 				return &s;
-			finish_pop_shard(shard, pos);
+			finish_pop_shard(shard, pos, false);
 		}
 #endif
 		return nullptr;
@@ -631,14 +621,38 @@ struct uprobe_oop_ring {
 		return peek_ready_shard(0, pos);
 	}
 
-	void finish_pop_shard(std::size_t shard, uint64_t pos) noexcept
+	void finish_pop_shard(std::size_t shard, uint64_t pos,
+			      bool count_stats = true) noexcept
 	{
 		auto &s = slot_at(shard, pos);
+		auto &st = shards_[shard];
+		if (count_stats) {
+			// Single-consumer per shard: plain load+add+store
+			// avoids locked RMW instructions on both producer and
+			// consumer hot paths.
+			const std::uint32_t slen = s.stack_len;
+			st.drained.store(
+				st.drained.load(std::memory_order_relaxed) + 1,
+				std::memory_order_relaxed);
+			if (slen == 0) {
+				st.zero_stack.store(
+					st.zero_stack.load(
+						std::memory_order_relaxed) +
+						1,
+					std::memory_order_relaxed);
+			} else {
+				st.stack_bytes.store(
+					st.stack_bytes.load(
+						std::memory_order_relaxed) +
+						slen,
+					std::memory_order_relaxed);
+			}
+		}
 		// Clear pid before releasing seq so a reused slot never sees a
 		// stale dead pid from a prior wrap before the new writer runs.
 		s.pid.store(0, std::memory_order_relaxed);
 		s.seq.store(pos + shard_capacity_, std::memory_order_release);
-		shards_[shard].tail.store(pos + 1, std::memory_order_relaxed);
+		st.tail.store(pos + 1, std::memory_order_relaxed);
 	}
 
 	void finish_pop(uint64_t pos) noexcept { finish_pop_shard(0, pos); }
@@ -650,17 +664,29 @@ struct uprobe_oop_ring {
 
 	uint64_t pushed() const noexcept
 	{
-		return pushed_.load(std::memory_order_relaxed);
+		uint64_t total = 0;
+		for (std::uint32_t sh = 0; sh < active_shards_; ++sh)
+			total += shards_[sh].drained.load(
+				std::memory_order_relaxed);
+		return total;
 	}
 
 	uint64_t zero_stack_pushed() const noexcept
 	{
-		return zero_stack_pushed_.load(std::memory_order_relaxed);
+		uint64_t total = 0;
+		for (std::uint32_t sh = 0; sh < active_shards_; ++sh)
+			total += shards_[sh].zero_stack.load(
+				std::memory_order_relaxed);
+		return total;
 	}
 
 	uint64_t stack_bytes_copied() const noexcept
 	{
-		return stack_bytes_copied_.load(std::memory_order_relaxed);
+		uint64_t total = 0;
+		for (std::uint32_t sh = 0; sh < active_shards_; ++sh)
+			total += shards_[sh].stack_bytes.load(
+				std::memory_order_relaxed);
+		return total;
 	}
 };
 
