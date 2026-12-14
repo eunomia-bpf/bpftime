@@ -37,8 +37,8 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 		bpftime_hasher::next_prime(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
-	fix_size_hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
+			  sizeof(uint64_t));
 
 	uint32_t key = 0;
 	for (;; ++key) {
@@ -61,8 +61,8 @@ TEST_CASE("Fixed hash map propagates update flags and failures",
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
-	fix_size_hash_map_impl map(segment, 1, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, 1, sizeof(uint32_t),
+			  sizeof(uint64_t));
 	uint32_t key = 1, other_key = 2, missing_key = 99;
 	uint64_t v1 = 11, v2 = 22;
 
@@ -109,8 +109,8 @@ TEST_CASE("Fixed hash map supports inserts, overwrites and reinsertion",
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
-	fix_size_hash_map_impl map(segment, 2, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, 2, sizeof(uint32_t),
+			  sizeof(uint64_t));
 	uint32_t key = 1, other_key = 2, missing_key = 99;
 	uint64_t v1 = 11, v2 = 22, v3 = 33;
 

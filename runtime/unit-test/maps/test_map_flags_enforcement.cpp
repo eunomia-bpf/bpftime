@@ -3,18 +3,17 @@
 // Copyright (c) 2026, eunomia-bpf org
 // All rights reserved.
 //
-// Enforcement of BPF_F_RDONLY / BPF_F_WRONLY on the userspace hash map
-// backends. The kernel applies these flags only to fd-based syscall access
-// (the map fd carries O_RDONLY/O_WRONLY; see map_get_sys_perms() checks in
+// Enforcement of BPF_F_RDONLY / BPF_F_WRONLY in bpf_map_handler. The
+// kernel applies these flags only to fd-based syscall access (the map fd
+// carries O_RDONLY/O_WRONLY; see map_get_sys_perms() checks in
 // kernel/bpf/syscall.c): a BPF_F_RDONLY map stays fully writable by its
 // owning BPF program, whose access is governed by the separate
-// BPF_F_RDONLY_PROG/BPF_F_WRONLY_PROG flags instead. The backend therefore
+// BPF_F_RDONLY_PROG/BPF_F_WRONLY_PROG flags instead. The handler therefore
 // rejects an operation only when from_syscall is true.
 #include "catch2/catch_test_macros.hpp"
 #include "linux/bpf.h"
 #include "bpftime_handler.hpp"
 #include "unit-test/common_def.hpp"
-#include <bpf_map/userspace/lru_var_hash_map.hpp>
 #include "bpftime_shm.hpp"
 #include <cerrno>
 #include <cstring>
@@ -26,153 +25,6 @@
 
 using namespace boost::interprocess;
 using namespace bpftime;
-
-namespace
-{
-
-struct shm_initializer {
-	std::unique_ptr<::shm_remove> remover;
-	std::unique_ptr<managed_shared_memory> mem;
-	shm_initializer(const char *memory_name, size_t memory_size = 20 << 20)
-	{
-		remover = std::make_unique<::shm_remove>(memory_name);
-		mem = std::make_unique<managed_shared_memory>(
-		    create_only, memory_name, memory_size);
-	}
-};
-
-// Syscall path (from_syscall == true): every forbidden operation must fail
-// with EPERM, matching the kernel fd-mode checks.
-template <typename MapImpl>
-static void run_syscall_rdonly_checks(managed_shared_memory &mem)
-{
-	int key = 1, next_key = 0;
-	int value = 1234;
-	{
-		MapImpl map(mem, sizeof(key), sizeof(value), 16, BPF_F_RDONLY);
-
-		// The permission check happens before the
-		// BPF_EXIST/NOEXIST/ENOENT/E2BIG logic, so all update flags
-		// report EPERM rather than their usual errno.
-		errno = 0;
-		REQUIRE(map.elem_update(&key, &value, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(map.elem_update(&key, &value, BPF_EXIST, true) == -1);
-		REQUIRE(errno == EPERM);
-
-		// Delete is a write as well; on an empty map the old code
-		// returned ENOENT, the kernel requires EPERM first.
-		errno = 0;
-		REQUIRE(map.elem_delete(&key, true) == -1);
-		REQUIRE(errno == EPERM);
-
-		// Reads remain allowed: the map is simply empty.
-		errno = 0;
-		REQUIRE(map.elem_lookup(&key, true) == nullptr);
-		REQUIRE(errno == ENOENT);
-		errno = 0;
-		REQUIRE(map.map_get_next_key(nullptr, &next_key, true) == -1);
-		REQUIRE(errno == ENOENT);
-	}
-}
-
-template <typename MapImpl>
-static void run_syscall_wronly_checks(managed_shared_memory &mem)
-{
-	int key = 1, another_key = 2, next_key = 0;
-	int value = 1234;
-	{
-		MapImpl map(mem, sizeof(key), sizeof(value), 16, BPF_F_WRONLY);
-
-		// Writes are allowed on a write-only map.
-		REQUIRE(map.elem_update(&key, &value, BPF_ANY, true) == 0);
-		REQUIRE(map.elem_update(&another_key, &value, BPF_NOEXIST,
-					true) == 0);
-
-		// Reads must fail with EPERM.
-		errno = 0;
-		REQUIRE(map.elem_lookup(&key, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(map.map_get_next_key(nullptr, &next_key, true) == -1);
-		REQUIRE(errno == EPERM);
-
-		// Deletes are writes and stay allowed.
-		REQUIRE(map.elem_delete(&another_key, true) == 0);
-	}
-}
-
-// BPF helper path (from_syscall == false): creation flags must not restrict
-// the owning program at all.
-template <typename MapImpl>
-static void run_helper_bypass_checks(managed_shared_memory &mem)
-{
-	int key = 1, next_key = 0;
-	int value = 1234;
-	{
-		// A read-only map can still be mutated by its BPF program.
-		MapImpl map(mem, sizeof(key), sizeof(value), 16, BPF_F_RDONLY);
-		REQUIRE(map.elem_update(&key, &value, BPF_ANY, false) == 0);
-		REQUIRE(map.elem_lookup(&key, false) != nullptr);
-		REQUIRE(map.elem_delete(&key, false) == 0);
-		errno = 0;
-		REQUIRE(map.elem_lookup(&key, false) == nullptr);
-		REQUIRE(errno == ENOENT);
-	}
-	{
-		// A write-only map can still be read by its BPF program.
-		MapImpl map(mem, sizeof(key), sizeof(value), 16, BPF_F_WRONLY);
-		REQUIRE(map.elem_update(&key, &value, BPF_ANY, false) == 0);
-		REQUIRE(map.elem_lookup(&key, false) != nullptr);
-		REQUIRE(map.map_get_next_key(nullptr, &next_key, false) == 0);
-		REQUIRE(next_key == key);
-		REQUIRE(map.elem_delete(&key, false) == 0);
-	}
-}
-
-template <typename MapImpl>
-static void run_unflagged_checks(managed_shared_memory &mem)
-{
-	int key = 1, new_value = 5678, next_key = 0;
-	int value = 1234;
-	{
-		MapImpl map(mem, sizeof(key), sizeof(value), 16, 0);
-
-		REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST, true) == 0);
-		// Replacing an existing key must keep working.
-		REQUIRE(map.elem_update(&key, &new_value, BPF_EXIST, true) ==
-			0);
-
-		void *ptr = map.elem_lookup(&key, true);
-		REQUIRE(ptr != nullptr);
-		REQUIRE(*static_cast<int *>(ptr) == new_value);
-
-		REQUIRE(map.map_get_next_key(nullptr, &next_key, true) == 0);
-		REQUIRE(next_key == key);
-
-		REQUIRE(map.elem_delete(&key, true) == 0);
-		errno = 0;
-		REQUIRE(map.elem_lookup(&key, true) == nullptr);
-		REQUIRE(errno == ENOENT);
-	}
-}
-
-} // namespace
-
-TEST_CASE("LRU hash map enforces BPF_F_RDONLY/BPF_F_WRONLY", "[map_flags]")
-{
-	shm_initializer shm("_LRU_HASH_MAP_FLAGS_TEST");
-	auto &mem = *shm.mem;
-	run_syscall_rdonly_checks<lru_var_hash_map_impl>(mem);
-	run_syscall_wronly_checks<lru_var_hash_map_impl>(mem);
-	run_helper_bypass_checks<lru_var_hash_map_impl>(mem);
-	run_unflagged_checks<lru_var_hash_map_impl>(mem);
-}
 
 // End-to-end check through bpf_map_handler dispatch (the path used by both
 // BPF helpers, from_syscall=false, and the syscall wrappers,

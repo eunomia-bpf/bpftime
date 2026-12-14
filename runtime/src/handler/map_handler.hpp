@@ -26,7 +26,7 @@
 
 namespace bpftime
 {
-class fix_size_hash_map_impl;
+template <bool Lru> class basic_hash_map_impl;
 using char_allocator = boost::interprocess::allocator<
 	char, boost::interprocess::managed_shared_memory::segment_manager>;
 
@@ -200,7 +200,7 @@ class bpf_map_handler {
 	uint32_t get_userspace_value_size() const;
 	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
-	std::shared_ptr<fix_size_hash_map_impl> retain_hash_map(
+	std::shared_ptr<basic_hash_map_impl<false>> retain_hash_map(
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
