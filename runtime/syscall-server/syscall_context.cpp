@@ -1367,17 +1367,20 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 	case BPF_PROG_TEST_RUN: {
 		// Run a bpftime program in this process, as the kernel runs a
 		// program on a copy of ctx_in (or data_in without a context).
-		// Output buffers and flags are not supported yet.
+		// The buffer the program ran on is copied back to the matching
+		// output buffer (data_out or ctx_out). Flags are not supported.
 		int prog_fd = (int)attr->test.prog_fd;
 		if (!bpftime_is_prog_fd(prog_fd))
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr, (long)size);
-		if (attr->test.data_out || attr->test.ctx_out ||
-		    attr->test.flags) {
+		const bool use_ctx = attr->test.ctx_size_in != 0;
+		// Only the buffer the program runs on has an output; a data
+		// program has no separate context to return, and the reverse.
+		if (attr->test.flags ||
+		    (use_ctx ? attr->test.data_out : attr->test.ctx_out)) {
 			errno = EINVAL;
 			return -1;
 		}
-		const bool use_ctx = attr->test.ctx_size_in != 0;
 		const auto *in = (const uint8_t *)(uintptr_t)(
 			use_ctx ? attr->test.ctx_in : attr->test.data_in);
 		const size_t in_size = use_ctx ? attr->test.ctx_size_in :
@@ -1431,6 +1434,32 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		attr->test.retval = (uint32_t)retval;
 		attr->test.duration = (uint32_t)std::min<uint64_t>(ns, UINT32_MAX);
+		if (use_ctx) {
+			// bpf_ctx_finish(): no output for a zero ctx_size_out;
+			// otherwise copy what fits and report the full size.
+			auto *out = (uint8_t *)(uintptr_t)attr->test.ctx_out;
+			if (out != nullptr && attr->test.ctx_size_out != 0) {
+				memcpy(out, mem.data(),
+				       std::min<size_t>(mem.size(),
+							attr->test.ctx_size_out));
+				attr->test.ctx_size_out = (uint32_t)mem.size();
+			}
+			return 0;
+		}
+		// bpf_test_finish(): a zero data_size_out is unbounded;
+		// a short buffer gets what fits and the call fails with ENOSPC.
+		size_t copied = mem.size();
+		if (attr->test.data_size_out != 0 &&
+		    copied > attr->test.data_size_out)
+			copied = attr->test.data_size_out;
+		if (attr->test.data_out != 0)
+			memcpy((void *)(uintptr_t)attr->test.data_out, mem.data(),
+			       copied);
+		attr->test.data_size_out = (uint32_t)mem.size();
+		if (copied < mem.size()) {
+			errno = ENOSPC;
+			return -1;
+		}
 		return 0;
 	}
 	case BPF_PROG_ATTACH: {
