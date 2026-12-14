@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <boost/scope_exit.hpp>
 #include <dlfcn.h>
+#include <sys/epoll.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -40,10 +41,14 @@ static int tracepoint_test_openat(int dirfd, const char *path, int flags, ...)
 	}
 	return reinterpret_cast<fn>(__real_dlsym(RTLD_NEXT, "openat"))(dirfd, path, flags, mode);
 }
+// Defined in test_epoll.cpp; passes through unless that test arms it.
+extern "C" int bpftime_test_epoll_wait(int, struct epoll_event *, int, int);
 extern "C" void *__wrap_dlsym(void *handle, const char *name) noexcept
 {
 	if (handle == RTLD_NEXT && strcmp(name, "openat") == 0)
 		return reinterpret_cast<void *>(tracepoint_test_openat);
+	if (handle == RTLD_NEXT && strcmp(name, "epoll_wait") == 0)
+		return reinterpret_cast<void *>(bpftime_test_epoll_wait);
 	return __real_dlsym(handle, name);
 }
 

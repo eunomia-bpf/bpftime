@@ -5,6 +5,7 @@
 #if __linux__
 #include "bpftime_shm.hpp"
 #include "common_def.hpp"
+#include "syscall_context.hpp"
 #include <boost/scope_exit.hpp>
 #include <array>
 #include <csignal>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <linux/bpf.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -307,5 +309,100 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	sigset_t after;
 	REQUIRE(sigpending(&after) == 0);
 	CHECK(sigismember(&after, SIGINT) == 0);
+}
+// The syscall context resolves epoll_wait through dlsym, which this test
+// binary wraps (test_tracepoint_id.cpp). When armed, raise SIGINT right
+// before the context's non-blocking kernel poll: outside the userspace
+// wait's own sleep, where the host handler used to run without EINTR.
+static thread_local bool epoll_signal_before_kernel_poll;
+extern "C" int bpftime_test_epoll_wait(int epfd, struct epoll_event *evt,
+				       int maxevents, int timeout)
+{
+	if (epoll_signal_before_kernel_poll) {
+		epoll_signal_before_kernel_poll = false;
+		raise(SIGINT);
+	}
+	return epoll_wait(epfd, evt, maxevents, timeout);
+}
+
+TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR",
+	  "[epoll][syscall-server]")
+{
+	sigset_t original;
+	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const bool had_name = old_name != nullptr;
+	const std::string previous_name = old_name ? old_name : "";
+	const std::string name =
+		"EpollStopSignalShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	int epfd = -1;
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		epoll_signal_before_kernel_poll = false;
+		sigset_t drain;
+		sigemptyset(&drain);
+		sigaddset(&drain, SIGINT);
+		pthread_sigmask(SIG_BLOCK, &drain, nullptr);
+		const timespec zero{ .tv_sec = 0, .tv_nsec = 0 };
+		siginfo_t drained;
+		while (sigtimedwait(&drain, &drained, &zero) >= 0) {
+		}
+		pthread_sigmask(SIG_SETMASK, &original, nullptr);
+		struct sigaction reset;
+		std::memset(&reset, 0, sizeof(reset));
+		reset.sa_handler = SIG_DFL;
+		sigaction(SIGINT, &reset, nullptr);
+		if (epfd >= 0) {
+			bpftime_close(epfd);
+			close(epfd);
+		}
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
+		if (had_name)
+			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
+			       1);
+		else
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	};
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	syscall_context ctx;
+	epfd = ctx.handle_epoll_create1(EPOLL_CLOEXEC);
+	REQUIRE(epfd >= 0);
+	REQUIRE(bpftime_is_epoll_handler(epfd));
+
+	struct sigaction sa;
+	std::memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = epoll_signal_test_handler;
+	REQUIRE(sigaction(SIGINT, &sa, nullptr) == 0);
+	sigset_t unblock;
+	sigemptyset(&unblock);
+	sigaddset(&unblock, SIGINT);
+	REQUIRE(pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr) == 0);
+	epoll_signal_test_seen = 0;
+	epoll_signal_before_kernel_poll = true;
+
+	// bpftrace 0.14 leaves its poll loop only when epoll_wait fails with
+	// EINTR, so a handler that runs while the wait times out with 0 makes
+	// it wait forever.
+	errno = 0;
+	std::array<epoll_event, 4> events;
+	const int count =
+		ctx.handle_epoll_wait(epfd, events.data(), events.size(), 100);
+	const int wait_errno = errno;
+	CHECK_FALSE(epoll_signal_before_kernel_poll);
+	CHECK(count == -1);
+	CHECK(wait_errno == EINTR);
+	CHECK(epoll_signal_test_seen == 1);
+	sigset_t mask_after;
+	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &mask_after) == 0);
+	CHECK(sigismember(&mask_after, SIGINT) == 0);
+	CHECK(sigismember(&mask_after, SIGTERM) ==
+	      sigismember(&original, SIGTERM));
 }
 #endif
