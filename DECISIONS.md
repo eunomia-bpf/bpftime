@@ -2,11 +2,9 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** (#1136; moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
+- **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** ([#1136](https://github.com/eunomia-bpf/bpftime/pull/1136), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1136#issuecomment-7682613998); moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
   - Replaces the Boost.Interprocess `unordered_map` + `shared_ptr` + global L2 `map_lock` backend with the constructor-preallocated `basic_bpftime_hash_map<true>` (`should_lock = false`, lock-free lookups, zero post-construction dynamic SHM allocation, net -392 lines), accepting the eviction-heavy insert scan trade-off in exchange for eliminating hot-path dynamic SHM allocation and global lock tainting.
   > 我们现在还有啥 PR 能处理? 有啥是不是过度设计导致的一堆问题? 运行时开关是不是太多了? 还有啥残留的? 比如说 6? 能不能都并行开 MR 解决?
-  >
-  > 先把复杂度降低? 让并行的 omp 去做?
   >
   > 4 个净降复杂度 / 消 Four-Zeros 债的 Ready PR 这些必须是净减少代码
 
