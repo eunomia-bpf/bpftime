@@ -87,6 +87,19 @@ def check_json_round_trip(cli, env, data, shm_path):
     assert result.returncode == 0, result.stdout
     assert "Return value: 3\n" in result.stdout, result.stdout
 
+    # remove --prog drops the program, its link and the perf event the link
+    # attaches to; the map and the segment stay.
+    for value in ("8", "99"):
+        result = run(cli, env, "remove", "--prog", value)
+        assert result.returncode == 1, result.stdout
+        assert "is not a program id" in result.stdout, result.stdout
+    result = run(cli, env, "remove", "--prog", "7")
+    assert result.returncode == 0 and shm_path.exists(), result.stdout
+    remaining = data.with_name("after-remove.json")
+    result = run(cli, env, "export", str(remaining))
+    assert result.returncode == 0, result.stdout
+    assert set(json.loads(remaining.read_text())) == {"8"}, remaining.read_text()
+
 
 def main():
     if len(sys.argv) != 2:
