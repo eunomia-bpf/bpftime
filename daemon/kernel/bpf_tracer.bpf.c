@@ -587,6 +587,56 @@ int tracepoint__syscalls__sys_enter_close(struct trace_event_raw_sys_enter *ctx)
 	return 0;
 }
 
+// oldfd of a dup3() in flight, keyed by pid_tgid
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 10240);
+	__type(key, u64);
+	__type(value, u32);
+} dup3_param_start SEC(".maps");
+
+// libbpf 1.4+ creates a map with a temporary fd, dup3()s it onto a
+// placeholder fd and closes the temporary one. Follow the dup3() so the
+// fd the program's instructions refer to still resolves to the map.
+SEC("tracepoint/syscalls/sys_enter_dup3")
+int tracepoint__syscalls__sys_enter_dup3(struct trace_event_raw_sys_enter *ctx)
+{
+	if (!filter_target()) {
+		return 0;
+	}
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 oldfd = (u32)ctx->args[0];
+	bpf_map_update_elem(&dup3_param_start, &pid_tgid, &oldfd, 0);
+	return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_dup3")
+int tracepoint__syscalls__sys_exit_dup3(struct trace_event_raw_sys_exit *ctx)
+{
+	if (!filter_target()) {
+		return 0;
+	}
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 *oldfd = bpf_map_lookup_elem(&dup3_param_start, &pid_tgid);
+	if (!oldfd) {
+		return 0; /* missed entry */
+	}
+	int newfd = (int)ctx->ret;
+	if (newfd >= 0) {
+		u64 key = MAKE_PFD(pid_tgid >> 32, *oldfd);
+		struct bpf_fd_data *pfd = bpf_map_lookup_elem(&bpf_fd_map, &key);
+		if (pfd) {
+			struct bpf_fd_data data = *pfd;
+			set_bpf_fd_data(newfd, &data);
+		} else {
+			// newfd now refers to a file that is not a bpf object
+			clear_bpf_fd(newfd);
+		}
+	}
+	bpf_map_delete_elem(&dup3_param_start, &pid_tgid);
+	return 0;
+}
+
 struct ioctl_args_t {
 	int fd;
 	unsigned long req;
