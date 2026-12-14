@@ -345,6 +345,57 @@ void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
 	}
 }
 
+void software_perf_event_buffer::read_wrapped(uint64_t offset, void *dst,
+					      size_t size) const
+{
+	const uint8_t *base_addr =
+		(const uint8_t *)mmap_buffer.data() + pagesize;
+	const uint8_t *copy_start = base_addr + (offset & (mmap_size() - 1));
+	if (size + copy_start <= base_addr + mmap_size()) {
+		memcpy(dst, copy_start, size);
+	} else {
+		size_t len_first = base_addr + mmap_size() - copy_start;
+		size_t len_second = size - len_first;
+		memcpy(dst, copy_start, len_first);
+		memcpy((uint8_t *)dst + len_first, base_addr, len_second);
+	}
+}
+
+bool software_perf_event_buffer::drain_next_to_heap(std::vector<uint8_t> &out)
+{
+	if (mmap_size() == 0)
+		return false;
+	auto &header = get_header_ref();
+	uint64_t data_tail = smp_load_acquire_u64(&header.data_tail);
+	uint64_t data_head = smp_load_acquire_u64(&header.data_head);
+	if (data_tail == data_head)
+		return false;
+	if (data_head < data_tail) {
+		SPDLOG_ERROR("Invalid perf buffer state: head {} < tail {}",
+			     data_head, data_tail);
+		smp_store_release_u64(&header.data_tail, data_head);
+		return false;
+	}
+
+	perf_event_header record_header;
+	read_wrapped(data_tail, &record_header, sizeof(record_header));
+	if (record_header.size < sizeof(record_header) ||
+	    record_header.size > mmap_size()) {
+		SPDLOG_ERROR("Invalid perf record size {}, dropping data",
+			     record_header.size);
+		smp_store_release_u64(&header.data_tail, data_head);
+		return false;
+	}
+	if (record_header.size > data_head - data_tail)
+		return false;
+
+	out.resize(record_header.size);
+	read_wrapped(data_tail, out.data(), record_header.size);
+	smp_store_release_u64(&header.data_tail,
+			      data_tail + record_header.size);
+	return true;
+}
+
 software_perf_event_data::software_perf_event_data(
 	int cpu, int64_t config, int32_t sample_type,
 	boost::interprocess::managed_shared_memory &memory)
@@ -366,6 +417,19 @@ bool software_perf_event_data::has_data() const
 		return false;
 	}
 	return consumer_buffer.has_data();
+}
+
+bool software_perf_event_data::drain_next_to_heap(std::vector<uint8_t> &out)
+{
+	// Same guard as has_data(): resize_lock keeps mmap_buffer from moving
+	// under the copy, and a buffer a dead resizer left tainted or not
+	// BUFFER_READY is skipped rather than read.
+	robust_shm_lock_guard guard(resize_lock, "perf-event buffer resize");
+	if (!guard.owns_lock() ||
+	    buffer_state.load(std::memory_order_acquire) != BUFFER_READY) {
+		return false;
+	}
+	return consumer_buffer.drain_next_to_heap(out);
 }
 
 const perf_event_mmap_page &

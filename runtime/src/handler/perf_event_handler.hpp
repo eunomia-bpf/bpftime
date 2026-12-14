@@ -22,6 +22,7 @@
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include <variant>
+#include <vector>
 
 namespace bpftime
 {
@@ -105,12 +106,18 @@ struct software_perf_event_buffer {
 	bool append_lost_record(uint64_t lost);
 	size_t mmap_size() const;
 	bool has_data() const;
+	// Pop one perf record into a process-local heap buffer and advance
+	// the consumer tail. The destination needs no shared-memory segment,
+	// so collectors living outside the bpftime SHM domain can consume
+	// samples directly.
+	bool drain_next_to_heap(std::vector<uint8_t> &out);
 
     private:
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
 	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	void read_wrapped(uint64_t offset, void *dst, size_t size) const;
 };
 
 struct software_perf_event_data {
@@ -145,6 +152,9 @@ struct software_perf_event_data {
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data() const;
+	// Pop one record into a heap buffer while holding resize_lock, only
+	// when the consumer buffer is BUFFER_READY.
+	bool drain_next_to_heap(std::vector<uint8_t> &out);
 	uint64_t pending_lost_records() const noexcept
 	{
 		return lost_records.load(std::memory_order_relaxed);
