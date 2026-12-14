@@ -263,6 +263,27 @@ TEST_CASE("BPF_PROG_TYPE_KPROBE programs go through the userspace verifier",
 }
 #endif
 
+TEST_CASE("a program reaches an inner map after the loader closes every fd",
+	  "[map_syscall][map_in_map]")
+{
+	const std::string shm_name = shm_name_for("inner-map-held-by-prog");
+	remove(("/dev/shm/" + shm_name).c_str());
+	auto result =
+		run_map_helper("inner-map-held-by-prog", shm_name.c_str());
+	remove(("/dev/shm/" + shm_name).c_str());
+
+	REQUIRE(result.status == 0);
+	REQUIRE(field(result.fields, "inner_update_ret") == 0);
+	REQUIRE(field(result.fields, "outer_update_ret") == 0);
+	REQUIRE(field(result.fields, "close_inner_ret") == 0);
+	REQUIRE(field(result.fields, "close_outer_ret") == 0);
+	// The program holds the outer map, so its slot is not reused.
+	REQUIRE(field(result.fields, "reused_outer") == 0);
+	REQUIRE(field(result.fields, "other_update_ret") == 0);
+	// The program still finds the value through outer[0] -> inner[0].
+	REQUIRE(field(result.fields, "run_ret") == 0);
+	REQUIRE(field(result.fields, "run_retval") == 42);
+}
 TEST_CASE("intercepted map batch update and lookup-and-delete",
 	  "[map_syscall]")
 {
