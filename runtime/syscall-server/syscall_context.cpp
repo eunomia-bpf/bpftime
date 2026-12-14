@@ -5,6 +5,8 @@
  */
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
+#include "bpf_attach_ctx.hpp"
 #include <algorithm>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -1359,6 +1361,60 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			// TODO: handle the rest info
 			return 0;
 		}
+		return 0;
+	}
+	case BPF_PROG_TEST_RUN: {
+		// Run a bpftime program in this process, as the kernel runs a
+		// program on a copy of ctx_in (or data_in without a context).
+		// Output buffers and flags are not supported yet.
+		int prog_fd = (int)attr->test.prog_fd;
+		if (!bpftime_is_prog_fd(prog_fd))
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr, (long)size);
+		if (attr->test.data_out || attr->test.ctx_out ||
+		    attr->test.flags) {
+			errno = EINVAL;
+			return -1;
+		}
+		const bool use_ctx = attr->test.ctx_size_in != 0;
+		const auto *in = (const uint8_t *)(uintptr_t)(
+			use_ctx ? attr->test.ctx_in : attr->test.data_in);
+		const size_t in_size = use_ctx ? attr->test.ctx_size_in :
+						 attr->test.data_size_in;
+		if (in == nullptr && in_size != 0) {
+			errno = EFAULT;
+			return -1;
+		}
+		std::vector<uint8_t> mem(in, in + in_size);
+		const auto &handler = std::get<bpftime::bpf_prog_handler>(
+			bpftime::shm_holder.global_shared_memory.get_handler(
+				prog_fd));
+		bpftime::bpftime_prog prog(handler.insns.data(),
+					   handler.insns.size(),
+					   handler.name.c_str());
+		prog.set_prog_fd(prog_fd);
+		if (bpftime::load_prog_and_helpers(
+			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		const uint32_t repeat = attr->test.repeat ? attr->test.repeat : 1;
+		uint64_t retval = 0;
+		const auto start = std::chrono::steady_clock::now();
+		for (uint32_t i = 0; i < repeat; i++) {
+			if (prog.bpftime_prog_exec(mem.data(), mem.size(),
+						   &retval) < 0) {
+				errno = EINVAL;
+				return -1;
+			}
+		}
+		const uint64_t ns =
+			std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - start)
+				.count() /
+			repeat;
+		attr->test.retval = (uint32_t)retval;
+		attr->test.duration = (uint32_t)std::min<uint64_t>(ns, UINT32_MAX);
 		return 0;
 	}
 	case BPF_PROG_ATTACH: {
