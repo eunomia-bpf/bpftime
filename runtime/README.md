@@ -361,14 +361,16 @@ Two deliberate, documented contracts apply while the window is active:
    the hooked thread and the profiled target code is not running concurrently.
 2. **Destination trust.** Source-address fault isolation is unchanged: a bad
    source still returns `-EFAULT` via the kernel, and the out-of-event exact
-   path keeps a fully fault-safe destination. The in-event hit/fill `memcpy`
-   writes the BPF program's own destination buffer, which the verifier requires
-   to be a valid, sufficiently large stack/map buffer. In builds with the
-   verifier disabled, an intentionally invalid in-event destination is therefore
+   path keeps a fully fault-safe destination. A read that fills the window
+   lands the requested bytes in the destination through the same
+   `process_vm_readv`, so an invalid destination returns `-EFAULT` there as
+   well. A read served from the window (a hit) writes the BPF program's own
+   destination buffer with `memcpy`; the verifier requires that buffer to be a
+   valid, sufficiently large stack/map buffer. In builds with the verifier
+   disabled, an intentionally invalid destination on a window hit is therefore
    a trusted-buffer contract violation that raises a host `SIGSEGV`, rather
-   than the `-EFAULT` the exact syscall path would return; this boundary is
-   pinned by a regression test. Restoring full destination fault isolation on
-   the cached path requires a protected-copy backend, tracked in #838.
+   than `-EFAULT`; both cases are pinned by regression tests. Destination
+   fault isolation on window hits is tracked in #838.
 
 ### Build-time sanitizer precondition
 
