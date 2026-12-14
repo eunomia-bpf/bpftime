@@ -217,7 +217,6 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				lock_fd = -1;
 				return;
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 	} catch (...) {
 		if (lock_fd >= 0) {
