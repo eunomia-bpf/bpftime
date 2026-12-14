@@ -1932,13 +1932,13 @@ bool nv_attach_impl::bootstrap_existing_fatbins()
 	prefill_patched_kernel_functions_from_loaded_fatbins();
 	if (ingested == 0)
 		return all_loaded;
-	// A probe whose kernel is in none of the ingested modules never fires.
-	// Kernels loaded at run time through cuModuleLoadData,
-	// cuModuleLoadDataEx or cuLibraryLoadData are not seen here (#1117).
+	// A probe that no pass instrumented in the modules loaded so far does
+	// not fire for them. Kernels loaded through cuModuleLoadData,
+	// cuModuleLoadDataEx or cuLibraryLoadData are never seen here (#1117).
 	for (const auto &[program, kernel] : find_unpatched_probe_kernels(
 		     hook_entries, patched_probe_kernels)) {
 		SPDLOG_WARN(
-			"nv_attach_impl: kernel {} (program {}) was not found in any loaded CUDA module, so this probe will not fire; kernels loaded at run time with cuModuleLoadData/cuModuleLoadDataEx/cuLibraryLoadData are not instrumented",
+			"nv_attach_impl: no PTX pass instrumented kernel {} (program {}) in the CUDA modules loaded so far (kernel not present, or the pass failed; see errors above); kernels loaded with cuModuleLoadData/cuModuleLoadDataEx/cuLibraryLoadData are not instrumented",
 			kernel, program);
 	}
 	return all_loaded;
