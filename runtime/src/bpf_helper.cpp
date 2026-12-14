@@ -1061,73 +1061,56 @@ static uint64_t kernel_map_helper_result(long result)
 
 // SHM allocation exceptions inside map backends are caught centrally in
 // with_robust_shm_lock (runtime/include/robust_shm_mutex.hpp).
-extern "C++" {
-template <typename Fn> static uint64_t run_map_helper(Fn &&fn) noexcept
-{
-	const int saved_errno = errno;
-	errno = 0;
-	const uint64_t res = kernel_map_helper_result(fn());
-	return errno = saved_errno, res;
-}
-}
-
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
 	const int saved_errno = errno;
-	const void *val =
-		bpftime::shm_holder.global_shared_memory.bpf_map_lookup_elem(
-			(int)map, (void *)key, false);
-	return errno = saved_errno, (uint64_t)val;
+	auto value = (uint64_t)bpftime::shm_holder.global_shared_memory
+			     .bpf_map_lookup_elem((int)map, (void *)key, false);
+	errno = saved_errno;
+	return value;
 }
 
 uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t value, uint64_t flags,
 					uint64_t) noexcept
 {
-	return run_map_helper([&] {
-		return bpftime::shm_holder.global_shared_memory
-			.bpf_map_update_elem((int)map, (void *)key,
-					     (void *)value, flags, false);
-	});
+	return kernel_map_helper_result(
+		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
+			(int)map, (void *)key, (void *)value, flags, false));
 }
 
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
-	return run_map_helper([&] {
-		return bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
-			(int)map, (void *)key, false);
-	});
+	return kernel_map_helper_result(
+		bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
+			(int)map, (void *)key, false));
 }
 
 uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
 				      uint64_t flags, uint64_t,
 				      uint64_t) noexcept
 {
-	return run_map_helper([&] {
-		return bpftime::shm_holder.global_shared_memory
-			.bpf_map_push_elem((int)map, (void *)value, flags,
-					   false);
-	});
+	return kernel_map_helper_result(
+		bpftime::shm_holder.global_shared_memory.bpf_map_push_elem(
+			(int)map, (void *)value, flags, false));
 }
 
 uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				     uint64_t, uint64_t) noexcept
 {
-	return run_map_helper([&] {
-		return bpftime::shm_holder.global_shared_memory
-			.bpf_map_pop_elem((int)map, (void *)value, false);
-	});
+	return kernel_map_helper_result(
+		bpftime::shm_holder.global_shared_memory.bpf_map_pop_elem(
+			(int)map, (void *)value, false));
 }
 
 uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				      uint64_t, uint64_t) noexcept
 {
-	return run_map_helper([&] {
-		return bpftime::shm_holder.global_shared_memory
-			.bpf_map_peek_elem((int)map, (void *)value, false);
-	});
+	return kernel_map_helper_result(
+		bpftime::shm_holder.global_shared_memory.bpf_map_peek_elem(
+			(int)map, (void *)value, false));
 }
 
 #ifdef ENABLE_PROBE_READ_CHECK
