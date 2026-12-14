@@ -36,6 +36,7 @@
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include "bpftime-verifier.hpp"
@@ -1147,6 +1148,15 @@ static uint64_t kernel_map_helper_result(long result)
 	return (uint64_t)-(errno != 0 ? errno : EINVAL);
 }
 
+// A map helper's first argument is a map fd. The kernel verifier rejects any
+// other scalar there; here a value above INT_MAX would be truncated by (int)
+// to some unrelated fd (0x100000005 -> 5), so map it to -1, which no map
+// handler has, and the helper fails like any other non-map fd.
+static inline int map_helper_fd(uint64_t map)
+{
+	return map > (uint64_t)INT_MAX ? -1 : (int)map;
+}
+
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
@@ -1154,7 +1164,7 @@ uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 	// traced thread's errno.
 	const int saved_errno = errno;
 	auto value = (uint64_t)bpftime::shm_holder.global_shared_memory
-			     .bpf_map_lookup_elem((int)map, (void *)key, false);
+			     .bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
 	errno = saved_errno;
 	return value;
 }
@@ -1165,7 +1175,7 @@ uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
-			(int)map, (void *)key, (void *)value, flags, false));
+			map_helper_fd(map), (void *)key, (void *)value, flags, false));
 }
 
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
@@ -1173,7 +1183,7 @@ uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
-			(int)map, (void *)key, false));
+			map_helper_fd(map), (void *)key, false));
 }
 
 uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
@@ -1182,7 +1192,7 @@ uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_push_elem(
-			(int)map, (void *)value, flags, false));
+			map_helper_fd(map), (void *)value, flags, false));
 }
 
 uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
@@ -1190,7 +1200,7 @@ uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_pop_elem(
-			(int)map, (void *)value, false));
+			map_helper_fd(map), (void *)value, false));
 }
 
 uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
@@ -1198,7 +1208,7 @@ uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_peek_elem(
-			(int)map, (void *)value, false));
+			map_helper_fd(map), (void *)value, false));
 }
 
 #ifdef ENABLE_PROBE_READ_CHECK
