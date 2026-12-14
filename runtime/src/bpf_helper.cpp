@@ -73,9 +73,22 @@ thread_local const perf_sample_override *current_perf_sample_override = nullptr;
 bpftime::bpf_attach_ctx &get_global_attach_ctx();
 __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
 {
-	static bpftime::bpf_attach_ctx *const empty =
-		new bpftime::bpf_attach_ctx();
-	return *empty;
+	SPDLOG_WARN(
+		"Calling mocked get_global_attach_ctx, this is not expected");
+	throw std::runtime_error(
+		"Calling mocked get_global_attach_ctx, this is not expected");
+}
+
+// Helpers are noexcept, so they reach the attach context through this
+// boundary: a process without an agent or syscall server links only the weak
+// fallback above, which throws, and the helper sees nullptr instead.
+static bpftime::bpf_attach_ctx *global_attach_ctx_or_null() noexcept
+{
+	try {
+		return &get_global_attach_ctx();
+	} catch (...) {
+		return nullptr;
+	}
 }
 
 #if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
@@ -1670,9 +1683,11 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 			}
 		} guard(current_tail_call_depth);
 
+		auto *attach_ctx = global_attach_ctx_or_null();
 		bpftime::bpftime_prog *prog =
-			get_global_attach_ctx().find_instantiated_prog(
-				to_call_fd);
+			attach_ctx == nullptr ?
+				nullptr :
+				attach_ctx->find_instantiated_prog(to_call_fd);
 		std::optional<bpftime::bpftime_prog> fallback;
 		if (prog == nullptr) {
 			const auto &handler = std::get<bpftime::bpf_prog_handler>(
@@ -1923,9 +1938,11 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 
 	const int ATTACH_UPROBE = 6;
 
-	auto &attach_ctx = get_global_attach_ctx();
+	auto *attach_ctx = global_attach_ctx_or_null();
+	if (attach_ctx == nullptr)
+		return -ENOTSUP;
 	auto attach_impl =
-		attach_ctx.get_attach_impl_by_attach_type(ATTACH_UPROBE);
+		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
 	if (!attach_impl.has_value()) {
 		SPDLOG_ERROR(
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
@@ -1998,9 +2015,11 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 	}
 	const int ATTACH_UPROBE = 6;
 
-	auto &attach_ctx = get_global_attach_ctx();
+	auto *attach_ctx = global_attach_ctx_or_null();
+	if (attach_ctx == nullptr)
+		return -ENOTSUP;
 	auto attach_impl =
-		attach_ctx.get_attach_impl_by_attach_type(ATTACH_UPROBE);
+		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
 	if (!attach_impl.has_value()) {
 		SPDLOG_ERROR(
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
