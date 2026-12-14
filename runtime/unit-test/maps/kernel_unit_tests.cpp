@@ -20,8 +20,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-static const std::string SHM_NAME_storage = test_shm_name("_HASH_MAP_TEST");
-static const char *SHM_NAME = SHM_NAME_storage.c_str();
+static const test_shm_name SHM_NAME("_HASH_MAP_TEST");
 
 using namespace boost::interprocess;
 using namespace bpftime;

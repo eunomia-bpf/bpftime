@@ -39,10 +39,8 @@ struct TestValue {
 
 TEST_CASE("Queue Map Constructor Validation", "[queue_map][constructor]")
 {
-	const std::string SHARED_MEMORY_NAME_CV_storage =
-		test_shm_name("QueueMapConstructorTestShmCatch2");
-	const char *SHARED_MEMORY_NAME_CV =
-		SHARED_MEMORY_NAME_CV_storage.c_str();
+	const test_shm_name SHARED_MEMORY_NAME_CV(
+		"QueueMapConstructorTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE_CV = 1024; // Small, just for
 						   // constructor test
 
@@ -64,9 +62,7 @@ TEST_CASE("Queue Map Constructor Validation", "[queue_map][constructor]")
 
 TEST_CASE("Queue Map Core Operations", "[queue_map][core]")
 {
-	const std::string SHARED_MEMORY_NAME_storage =
-		test_shm_name("QueueMapCoreTestShmCatch2");
-	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
+	const test_shm_name SHARED_MEMORY_NAME("QueueMapCoreTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536; // 64KB
 
 	// RAII for shared memory segment removal
@@ -271,10 +267,8 @@ TEST_CASE("Queue Map Core Operations", "[queue_map][core]")
 // Concurrency test for queue map 
 TEST_CASE("Queue Map Conceptual Concurrency Test", "[queue_map][concurrency]")
 {
-	const std::string SHARED_MEMORY_NAME_CONC_storage =
-		test_shm_name("QueueMapConcTestShmCatch2");
-	const char *SHARED_MEMORY_NAME_CONC =
-		SHARED_MEMORY_NAME_CONC_storage.c_str();
+	const test_shm_name SHARED_MEMORY_NAME_CONC(
+		"QueueMapConcTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE_CONC = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME_CONC)));
@@ -374,9 +368,7 @@ TEST_CASE("Queue Map Conceptual Concurrency Test", "[queue_map][concurrency]")
 // Based on kernel test_queuemap function
 TEST_CASE("Queue Map Kernel Style Test", "[queue_map][kernel_style]")
 {
-	const std::string SHARED_MEMORY_NAME_storage =
-		test_shm_name("QueueMapKernelTestShmCatch2");
-	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
+	const test_shm_name SHARED_MEMORY_NAME("QueueMapKernelTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 	const int MAP_SIZE = 32;
 
@@ -463,9 +455,8 @@ TEST_CASE("Queue Map Kernel Style Test", "[queue_map][kernel_style]")
 TEST_CASE("Queue Map Standard Interface Kernel Style",
 	  "[queue_map][kernel_style][std_interface]")
 {
-	const std::string SHARED_MEMORY_NAME_storage =
-		test_shm_name("QueueMapStdKernelTestShmCatch2");
-	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
+	const test_shm_name SHARED_MEMORY_NAME(
+		"QueueMapStdKernelTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 	const int MAP_SIZE = 32;
 

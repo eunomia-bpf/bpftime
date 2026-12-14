@@ -32,9 +32,7 @@ using namespace bpftime;
 TEST_CASE("LRU hash map flags distinguish helper and syscall access",
 	  "[map_flags]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("_LRU_HASH_MAP_HANDLER_FLAGS_TEST");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name("_LRU_HASH_MAP_HANDLER_FLAGS_TEST");
 	::shm_remove remover(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 8 << 20);
 	auto *manager = segment.construct<handler_manager>(
@@ -119,9 +117,8 @@ TEST_CASE("LRU hash map flags distinguish helper and syscall access",
 TEST_CASE("map shim separates syscall and BPF-helper access origin",
 	  "[map_flags]")
 {
-	const std::string shm_name_storage =
-		test_shm_name("_MAP_FLAGS_SHIM_TEST_SHM");
-	::shm_remove remover(shm_name_storage.c_str());
+	const test_shm_name shm_name("_MAP_FLAGS_SHIM_TEST_SHM");
+	::shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 

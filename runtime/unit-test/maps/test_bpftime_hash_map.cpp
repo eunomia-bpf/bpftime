@@ -25,8 +25,8 @@ using namespace bpftime;
 
 TEST_CASE("bpftime_hash_map basic operations", "[bpftime_hash_map]")
 {
-	const std::string shm_name = test_shm_name("bpftime_hash_map_test");
-	managed_shared_memory segment(open_or_create, shm_name.c_str(), 65536);
+	const test_shm_name shm_name("bpftime_hash_map_test");
+	managed_shared_memory segment(open_or_create, shm_name, 65536);
 
 	size_t num_buckets = 10;
 	size_t key_size = 4; // Example key size
@@ -200,7 +200,7 @@ TEST_CASE("bpftime_hash_map basic operations", "[bpftime_hash_map]")
 		for (int i = 0; i < (int)num_buckets; ++i)
 			REQUIRE(map.elem_update(&i, &absent));
 	}
-	shared_memory_object::remove(shm_name.c_str());
+	shared_memory_object::remove(shm_name);
 }
 
 #if defined(__linux__)

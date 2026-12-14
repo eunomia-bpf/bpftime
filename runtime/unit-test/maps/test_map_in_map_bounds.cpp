@@ -31,9 +31,7 @@ struct shm_cleanup {
 TEST_CASE("Array-of-maps rejects out-of-range lookup keys",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_map_in_map_bounds_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name("bpftime_map_in_map_bounds_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	array_map_of_maps_impl map(segment, 2);
@@ -47,9 +45,7 @@ TEST_CASE("Array-of-maps rejects out-of-range lookup keys",
 TEST_CASE("Hash-of-maps stores inner map descriptors",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_hash_of_maps_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name("bpftime_hash_of_maps_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 2, 0);
@@ -70,9 +66,8 @@ TEST_CASE("Hash-of-maps stores inner map descriptors",
 TEST_CASE("Array-of-maps syscall lookup returns null for empty slot",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_array_map_in_map_syscall_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name(
+		"bpftime_array_map_in_map_syscall_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	array_map_of_maps_impl map(segment, 2);
@@ -123,9 +118,8 @@ TEST_CASE("Array-of-maps updates accept only BPF_ANY",
 TEST_CASE("Hash-of-maps syscall lookup rejects zero inner fd",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_hash_map_in_map_syscall_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name(
+		"bpftime_hash_map_in_map_syscall_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);
@@ -161,9 +155,8 @@ TEST_CASE("Hash-of-maps syscall lookup rejects zero inner fd",
 TEST_CASE("Hash-of-maps lookups never see a half-written inner id",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_hash_of_maps_torn_id_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name(
+		"bpftime_hash_of_maps_torn_id_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);
@@ -194,9 +187,8 @@ TEST_CASE("Hash-of-maps lookups never see a half-written inner id",
 TEST_CASE("Hash-of-maps lookups never return the id of a key that reused the slot",
 	  "[maps][map_in_map]")
 {
-	static const std::string shm_name_storage =
-		test_shm_name("bpftime_hash_of_maps_slot_reuse_test");
-	static const char *shm_name = shm_name_storage.c_str();
+	static const test_shm_name shm_name(
+		"bpftime_hash_of_maps_slot_reuse_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);

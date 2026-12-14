@@ -42,9 +42,8 @@ int64_t as_signed(uint64_t value)
 #if __linux__
 TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 {
-	const std::string shm_name_storage =
-		test_shm_name("_MAP_HELPER_ERRNO_SHM");
-	::shm_remove remover(shm_name_storage.c_str());
+	const test_shm_name shm_name("_MAP_HELPER_ERRNO_SHM");
+	::shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 
@@ -94,9 +93,8 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 
 TEST_CASE("map lookup helper keeps the host errno on a miss", "[map_helpers]")
 {
-	const std::string shm_name_storage =
-		test_shm_name("_MAP_HELPER_ERRNO_SHM");
-	::shm_remove remover(shm_name_storage.c_str());
+	const test_shm_name shm_name("_MAP_HELPER_ERRNO_SHM");
+	::shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 

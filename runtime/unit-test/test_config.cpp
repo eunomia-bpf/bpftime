@@ -6,9 +6,7 @@
 #include <boost/interprocess/interprocess_fwd.hpp>
 using namespace bpftime;
 using namespace boost::interprocess;
-static const std::string SHM_NAME_storage =
-	test_shm_name("_BPFTIME_CONFIG_TEST");
-static const char *SHM_NAME = SHM_NAME_storage.c_str();
+static const test_shm_name SHM_NAME("_BPFTIME_CONFIG_TEST");
 
 static std::string test_string = "aaaabbb";
 

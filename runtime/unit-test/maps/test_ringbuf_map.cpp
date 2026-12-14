@@ -38,9 +38,7 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 	  "delivered",
 	  "[ringbuf_map]")
 {
-	const std::string SHM_NAME_storage =
-		test_shm_name("RingbufMapWrapTestShmCatch2");
-	const char *SHM_NAME = SHM_NAME_storage.c_str();
+	const test_shm_name SHM_NAME("RingbufMapWrapTestShmCatch2");
 	shm_remove remover((std::string(SHM_NAME)));
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, SHM_NAME, 1 << 20);
