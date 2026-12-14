@@ -35,7 +35,8 @@ struct CommSharedMem;
 
 namespace bpftime
 {
-
+template <bool Lru> class basic_hash_map_impl;
+using hash_map_impl = basic_hash_map_impl<false>;
 class shm_lifecycle_lock {
     public:
 	explicit shm_lifecycle_lock(const char *shm_name,
@@ -424,7 +425,7 @@ class bpftime_shm {
 		auto *map = try_get_map_handler(fd);
 		return map ? map->retain_array_map(segment) : nullptr;
 	}
-	std::shared_ptr<fix_size_hash_map_impl> retain_hash_map(int fd)
+	std::shared_ptr<hash_map_impl> retain_hash_map(int fd)
 	{
 		auto *map = try_get_map_handler(fd);
 		return map ? map->retain_hash_map(segment) : nullptr;

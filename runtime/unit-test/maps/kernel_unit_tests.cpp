@@ -52,7 +52,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	auto &mem = *shm.mem;
 
 	long long key, next_key, first_key, value;
-	fix_size_hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
 	key = 1;
 	value = 1234;
 	/* Insert key=1 element. */
@@ -154,7 +154,7 @@ static void test_hashmap_sizes(std::string memory_name = SHM_NAME,
 
 	for (i = 1; i <= 512; i <<= 1)
 		for (j = 1; j <= 1 << 18; j <<= 1) {
-			fix_size_hash_map_impl map(mem, 2, i, j);
+			hash_map_impl map(mem, 2, i, j);
 			usleep(10);
 		}
 }
@@ -296,7 +296,7 @@ TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
 }
 
 #define VALUE_SIZE 3
-static inline void fill_hashmap(fix_size_hash_map_impl &map, int max_entries)
+static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 {
 	int i, ret;
 	long long key, value[VALUE_SIZE] = {};
@@ -318,7 +318,7 @@ static void test_hashmap_walk(std::string memory_name = SHM_NAME,
 	long long key, value[VALUE_SIZE], next_key;
 	bool next_key_valid = true;
 
-	fix_size_hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
 	fill_hashmap(map, max_entries);
 
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
@@ -530,7 +530,7 @@ TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 	} key;
 	int i, value;
 
-	fix_size_hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
@@ -588,7 +588,8 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 					shm_name, idx);
 				fn(shm_name, false);
 			},
-			std::make_unique<shm_initializer>(shm_name, true, shm_size));
+			std::make_unique<shm_initializer>(shm_name, true,
+							  shm_size));
 	};
 
 	start_and_run_task(test_hashmap, "_SHM__PARALLEL_TEST_HASHMAP");
@@ -608,7 +609,7 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 #define DO_UPDATE 1
 #define DO_DELETE 0
 
-static int map_update_retriable(fix_size_hash_map_impl &map, const void *key,
+static int map_update_retriable(hash_map_impl &map, const void *key,
 				const void *value, int flags, int attempts,
 				std::mutex &lock)
 {
@@ -633,7 +634,7 @@ static int map_update_retriable(fix_size_hash_map_impl &map, const void *key,
 	return 0;
 }
 
-static int map_delete_retriable(fix_size_hash_map_impl &map, const void *key,
+static int map_delete_retriable(hash_map_impl &map, const void *key,
 				int attempts, std::mutex &lock)
 {
 	int delay = rand() % MIN_DELAY_RANGE_US;
@@ -658,7 +659,7 @@ static int map_delete_retriable(fix_size_hash_map_impl &map, const void *key,
 }
 
 static void test_update_delete(unsigned int fn, int do_update,
-			       fix_size_hash_map_impl &map,
+			       hash_map_impl &map,
 			       const char *shm_name, std::mutex &lock)
 {
 	int i, key, value, err;
@@ -697,7 +698,7 @@ TEST_CASE("test_map_parallel (kernel)", "[kernel][large_memory]")
 
 	int i, key = 0, value = 0, j = 0;
 
-	fix_size_hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
 	std::mutex lock;
 again:
 	/* Use the same fd in children to add elements to this map:
@@ -748,4 +749,69 @@ again:
 	map.elem_delete(&key);
 	if (j++ < 5)
 		goto again;
+}
+
+// Creation-flag enforcement (BPF_F_RDONLY/BPF_F_WRONLY) lives in
+// bpf_map_handler and is covered by test_map_flags_enforcement.cpp. This
+// case exercises the preallocated LRU backend directly over real SHM.
+TEST_CASE("test_lru_hashmap (kernel)", "[kernel]")
+{
+	shm_initializer shm(SHM_NAME, true);
+	auto &mem = *shm.mem;
+	long long key, next_key, value, out;
+	lru_hash_map_impl map(mem, 4, sizeof(key), sizeof(value));
+
+	for (key = 1; key <= 4; key++) {
+		value = key * 10;
+		REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == 0);
+	}
+
+	// BPF_NOEXIST on an existing key and BPF_EXIST on an absent key.
+	key = 1;
+	value = 999;
+	errno = 0;
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) < 0);
+	REQUIRE(errno == EEXIST);
+	long long absent = 42;
+	errno = 0;
+	REQUIRE(map.elem_update(&absent, &value, BPF_EXIST) < 0);
+	REQUIRE(errno == ENOENT);
+
+	// Touch oldest key 1 plus keys 3..4 so key 2 is the true LRU entry.
+	for (long long k : { 1LL, 3LL, 4LL }) {
+		key = k;
+		REQUIRE(map.elem_lookup(&key) != nullptr);
+	}
+
+	// A fifth key evicts untouched key 2 while refreshed key 1 survives.
+	key = 5;
+	value = 50;
+	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
+	key = 1;
+	auto *kept = static_cast<long long *>(map.elem_lookup(&key));
+	REQUIRE(kept != nullptr);
+	REQUIRE(*kept == 10);
+	key = 2;
+	errno = 0;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
+
+	// lookup_and_delete returns the value and drops the entry.
+	key = 3;
+	REQUIRE(map.lookup_and_delete(&key, &out) == 0);
+	REQUIRE(out == 30);
+	errno = 0;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+	REQUIRE(errno == ENOENT);
+
+	// Iteration visits every surviving key exactly once.
+	size_t count = 0;
+	key = 0;
+	REQUIRE(map.map_get_next_key(nullptr, &next_key) == 0);
+	do {
+		++count;
+		key = next_key;
+	} while (map.map_get_next_key(&key, &next_key) == 0);
+	REQUIRE(errno == ENOENT);
+	REQUIRE(count == 3);
 }
