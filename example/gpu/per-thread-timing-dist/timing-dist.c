@@ -89,6 +89,9 @@ int main(int argc, char **argv)
 	struct timing_dist_bpf *skel;
 	int err;
 
+	/* Line-buffer stdout so each report reaches a log file or pipe as it
+	 * is printed, not only once a full buffer has accumulated. */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	libbpf_set_print(libbpf_print_fn);
 
 	signal(SIGINT, sig_handler);
