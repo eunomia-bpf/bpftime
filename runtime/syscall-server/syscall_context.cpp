@@ -1434,28 +1434,30 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		attr->test.retval = (uint32_t)retval;
 		attr->test.duration = (uint32_t)std::min<uint64_t>(ns, UINT32_MAX);
-		if (use_ctx) {
-			// bpf_ctx_finish(): no output for a zero ctx_size_out;
-			// otherwise copy what fits and report the full size.
-			auto *out = (uint8_t *)(uintptr_t)attr->test.ctx_out;
-			if (out != nullptr && attr->test.ctx_size_out != 0) {
-				memcpy(out, mem.data(),
-				       std::min<size_t>(mem.size(),
-							attr->test.ctx_size_out));
-				attr->test.ctx_size_out = (uint32_t)mem.size();
-			}
-			return 0;
-		}
-		// bpf_test_finish(): a zero data_size_out is unbounded;
-		// a short buffer gets what fits and the call fails with ENOSPC.
 		size_t copied = mem.size();
-		if (attr->test.data_size_out != 0 &&
-		    copied > attr->test.data_size_out)
-			copied = attr->test.data_size_out;
-		if (attr->test.data_out != 0)
-			memcpy((void *)(uintptr_t)attr->test.data_out, mem.data(),
-			       copied);
-		attr->test.data_size_out = (uint32_t)mem.size();
+		if (use_ctx) {
+			// bpf_ctx_finish(): without ctx_out nothing is written;
+			// otherwise copy what fits in ctx_size_out, report the
+			// full size, and fail with ENOSPC when it is short.
+			auto *out = (uint8_t *)(uintptr_t)attr->test.ctx_out;
+			if (out == nullptr)
+				return 0;
+			copied = std::min<size_t>(copied,
+						  attr->test.ctx_size_out);
+			memcpy(out, mem.data(), copied);
+			attr->test.ctx_size_out = (uint32_t)mem.size();
+		} else {
+			// bpf_test_finish(): a zero data_size_out is unbounded;
+			// a short buffer gets what fits and the call fails with
+			// ENOSPC.
+			if (attr->test.data_size_out != 0 &&
+			    copied > attr->test.data_size_out)
+				copied = attr->test.data_size_out;
+			if (attr->test.data_out != 0)
+				memcpy((void *)(uintptr_t)attr->test.data_out,
+				       mem.data(), copied);
+			attr->test.data_size_out = (uint32_t)mem.size();
+		}
 		if (copied < mem.size()) {
 			errno = ENOSPC;
 			return -1;

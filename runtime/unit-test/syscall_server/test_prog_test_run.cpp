@@ -194,6 +194,32 @@ TEST_CASE("BPF_PROG_TEST_RUN copies the buffer back to data_out or ctx_out",
 		REQUIRE(out[1] == 2);
 		REQUIRE(run.test.ctx_size_out == sizeof(in));
 	}
+
+	SECTION("a short ctx_out gets what fits and ENOSPC")
+	{
+		run.test.ctx_in = (uint64_t)(uintptr_t)in;
+		run.test.ctx_size_in = sizeof(in);
+		run.test.ctx_out = (uint64_t)(uintptr_t)out;
+		run.test.ctx_size_out = sizeof(out[0]);
+		REQUIRE(ctx.handle_sysbpf(BPF_PROG_TEST_RUN, &run,
+					  sizeof(run)) == -1);
+		REQUIRE(errno == ENOSPC);
+		REQUIRE(out[0] == 7);
+		REQUIRE(out[1] == 0);
+		REQUIRE(run.test.ctx_size_out == sizeof(in));
+	}
+
+	SECTION("a zero ctx_size_out copies nothing and reports ENOSPC")
+	{
+		run.test.ctx_in = (uint64_t)(uintptr_t)in;
+		run.test.ctx_size_in = sizeof(in);
+		run.test.ctx_out = (uint64_t)(uintptr_t)out;
+		REQUIRE(ctx.handle_sysbpf(BPF_PROG_TEST_RUN, &run,
+					  sizeof(run)) == -1);
+		REQUIRE(errno == ENOSPC);
+		REQUIRE(out[0] == 0);
+		REQUIRE(run.test.ctx_size_out == sizeof(in));
+	}
 	// The caller's input buffers are never written.
 	REQUIRE(in[0] == 1);
 	REQUIRE(ctx.handle_close(prog_fd) == 0);
