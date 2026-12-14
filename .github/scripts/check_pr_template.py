@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Validate a GitHub pull request description against the repository Markdown template using AST tokens."""
+"""Validate a PR description against the repository Markdown template using CommonMark AST tokens."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +12,7 @@ from pathlib import Path
 from markdown_it import MarkdownIt
 
 CHOICE_HEADING_MARKERS = ("type of change",)
+CHECKLIST_HEADING_MARKERS = ("checklist",)
 
 
 @dataclass
@@ -58,9 +58,9 @@ def item_fingerprint(text: str) -> str:
     out: list[str] = []
     depth = 0
     for ch in cleaned:
-        if ch == "(":
+        if ch in ("(", "（"):
             depth += 1
-        elif ch == ")":
+        elif ch in (")", "）"):
             if depth > 0:
                 depth -= 1
         elif depth == 0 and ch not in "[]":
@@ -72,7 +72,7 @@ def parse_task_prefix(raw: str) -> tuple[bool, str] | None:
     stripped = raw.lstrip()
     if stripped.startswith("[ ]"):
         return False, stripped[3:].strip()
-    if stripped.startswith("[x]") or stripped.startswith("[X]"):
+    if stripped.startswith(("[x]", "[X]")):
         return True, stripped[3:].strip()
     return None
 
@@ -131,16 +131,19 @@ def is_choice_section(section: Section) -> bool:
     return any(marker in section.norm_heading for marker in CHOICE_HEADING_MARKERS)
 
 
-def validate_body(
-    template_text: str,
-    body_text: str,
-    *,
-    require_checklist_checked: bool = True,
-) -> list[str]:
-    if not body_text.strip():
-        return ["Pull request description is empty."]
+def is_checklist_section(section: Section) -> bool:
+    return any(marker in section.norm_heading for marker in CHECKLIST_HEADING_MARKERS)
 
+
+def fingerprint_matches(req_fp: str, body_fps: list[str]) -> bool:
+    return any(bfp == req_fp or bfp.startswith(req_fp) for bfp in body_fps)
+
+
+def validate_body(template_text: str, body_text: str) -> list[str]:
     errors: list[str] = []
+    if not body_text.strip():
+        return ["PR description is empty."]
+
     tpl_sections = parse_sections(template_text)
     body_sections = parse_sections(body_text)
     body_by_norm = {s.norm_heading: s for s in body_sections}
@@ -152,7 +155,8 @@ def validate_body(
             continue
 
         if is_choice_section(tpl_sec):
-            if sum(1 for item in body_sec.task_items if item.checked) < 1:
+            checked = sum(1 for item in body_sec.task_items if item.checked)
+            if checked < 1:
                 errors.append(
                     f"Section '## {tpl_sec.heading}' must have at least one option checked ('- [x]')."
                 )
@@ -160,7 +164,7 @@ def validate_body(
 
         tpl_prose = set(tpl_sec.prose_lines)
         tpl_fences = set(tpl_sec.fenced_blocks)
-        if tpl_prose or not tpl_sec.task_items:
+        if not is_checklist_section(tpl_sec) and (tpl_prose or not tpl_sec.task_items):
             added_prose = [line for line in body_sec.prose_lines if line not in tpl_prose]
             added_fences = [blk for blk in body_sec.fenced_blocks if blk not in tpl_fences]
             if not added_prose and not added_fences:
@@ -169,24 +173,24 @@ def validate_body(
                 )
 
         if tpl_sec.task_items:
-            body_fps = {item_fingerprint(item.text) for item in body_sec.task_items}
+            body_fps = [item_fingerprint(item.text) for item in body_sec.task_items]
             missing_items = [
                 item.text[:60]
                 for item in tpl_sec.task_items
-                if item_fingerprint(item.text) not in body_fps
+                if not fingerprint_matches(item_fingerprint(item.text), body_fps)
             ]
             if missing_items:
                 errors.append(
                     f"Section '## {tpl_sec.heading}' is missing {len(missing_items)} required checklist item(s), "
                     f"starting with: {missing_items[0]!r}"
                 )
-            if require_checklist_checked:
-                unchecked = [item.text[:60] for item in body_sec.task_items if not item.checked]
-                if unchecked:
-                    errors.append(
-                        f"Section '## {tpl_sec.heading}' has {len(unchecked)} unchecked checklist item(s), "
-                        f"starting with: {unchecked[0]!r}"
-                    )
+
+            unchecked = [item.text[:60] for item in body_sec.task_items if not item.checked]
+            if unchecked:
+                errors.append(
+                    f"Section '## {tpl_sec.heading}' has {len(unchecked)} unchecked checklist item(s), "
+                    f"starting with: {unchecked[0]!r}"
+                )
 
     return errors
 
@@ -198,8 +202,6 @@ def load_body(args: argparse.Namespace) -> str:
         return str(pr.get("body") or "")
     if args.body_file:
         return Path(args.body_file).read_text(encoding="utf-8")
-    if args.body_env:
-        return os.environ.get(args.body_env, "")
     return sys.stdin.read()
 
 
@@ -207,18 +209,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Validate PR Markdown description against repository template via CommonMark AST."
     )
-    parser.add_argument("--template", required=True, type=Path, help="Path to pull request template.")
+    parser.add_argument("--template", required=True, type=Path, help="Path to repository PR template.")
     parser.add_argument("--body-file", type=Path, help="Read PR description from a Markdown file.")
-    parser.add_argument("--body-env", help="Read PR description from an environment variable.")
     parser.add_argument("--github-event", type=Path, help="Read pull_request.body from GitHub event JSON.")
-    parser.add_argument("--allow-unchecked-checklist", action="store_true")
     args = parser.parse_args(argv)
 
-    errors = validate_body(
-        args.template.read_text(encoding="utf-8"),
-        load_body(args),
-        require_checklist_checked=not args.allow_unchecked_checklist,
-    )
+    template_text = args.template.read_text(encoding="utf-8")
+    body_text = load_body(args)
+    errors = validate_body(template_text, body_text)
     if errors:
         print(f"FAIL: PR description does not satisfy {args.template}:", file=sys.stderr)
         for err in errors:

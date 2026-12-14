@@ -27,7 +27,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install markdown-it-py
-        run: python3 -m pip install --quiet markdown-it-py
+        run: python3 -m pip install --quiet markdown-it-py==3.0.0
 
       - name: Validate PR description against template
         run: |
