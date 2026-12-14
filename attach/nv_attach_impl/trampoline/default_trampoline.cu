@@ -160,7 +160,11 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 
 		if (lane_is_active && lane_id == active_lane) {
 			spin_lock(&__bpftime_comm_lock);
-			fill_request(g_data->req);
+			// Once latched, the host may still be reading the request
+			// that timed out, so req is left untouched; the latch test
+			// below then returns the local fallback.
+			if (*(volatile int *)&g_data->occupy_flag == 0)
+				fill_request(g_data->req);
 
 			const unsigned long long timeout_resp =
 				(req_id == (int)HelperOperation::MAP_LOOKUP) ?
