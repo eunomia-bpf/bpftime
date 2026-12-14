@@ -297,10 +297,28 @@ static void start_go_seccomp_workers()
 	}
 }
 
+// The filter covers the installing thread and the threads it creates later;
+// threads that already exist keep running without it (#1049).
+static long count_process_threads()
+{
+	int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	char buf[4096];
+	ssize_t len = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (len <= 0)
+		return -1;
+	buf[len] = '\0';
+	const char *line = strstr(buf, "\nThreads:");
+	return line ? strtol(line + strlen("\nThreads:"), nullptr, 10) : -1;
+}
+
 static bool setup_go_seccomp_tracer()
 {
 	if (getenv("BPFTIME_GO_SECCOMP") == nullptr)
 		return false;
+	const long threads_before = count_process_threads();
 	start_go_seccomp_workers();
 	struct sock_filter filter[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
@@ -428,6 +446,11 @@ static bool setup_go_seccomp_tracer()
 	}
 	go_seccomp_listener.store(listener, std::memory_order_release);
 	SPDLOG_INFO("Using rootless seccomp notification for Go syscalls");
+	if (threads_before > 1)
+		SPDLOG_WARN("{} threads existed before the seccomp filter was "
+			    "installed; syscalls from the other {} and the "
+			    "threads they create reach the kernel directly",
+			    threads_before, threads_before - 1);
 	return true;
 }
 
