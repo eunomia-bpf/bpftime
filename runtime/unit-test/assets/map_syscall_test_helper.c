@@ -467,6 +467,45 @@ static int check_perf_set_bpf(void)
 	return 0;
 }
 
+static int load_kprobe(struct bpf_insn *insns, unsigned int cnt)
+{
+	union bpf_attr program;
+	memset(&program, 0, sizeof(program));
+	program.prog_type = BPF_PROG_TYPE_KPROBE;
+	program.insns = (unsigned long long)(unsigned long)insns;
+	program.insn_cnt = cnt;
+	program.license = (unsigned long long)(unsigned long)"GPL";
+	errno = 0;
+	return bpf_call(BPF_PROG_LOAD, &program);
+}
+
+/* libbpf loads kprobe, uprobe and USDT programs as BPF_PROG_TYPE_KPROBE. */
+static int check_kprobe_verifier(void)
+{
+	struct bpf_insn good[] = {
+		/* r0 = *(u64 *)(r1 + 8); r0 = 0; exit */
+		{ .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+		  .src_reg = BPF_REG_1, .off = 8 },
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	struct bpf_insn bad[] = {
+		/* r1 = 0xdeadbeef ll; r0 = *(u64 *)(r1 + 0); exit */
+		{ .code = BPF_LD | BPF_IMM | BPF_DW, .dst_reg = BPF_REG_1,
+		  .imm = (int)0xdeadbeef },
+		{ 0 },
+		{ .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+		  .src_reg = BPF_REG_1 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	int good_fd = load_kprobe(good, 3);
+	printf("kprobe_good_ok=%d\n", good_fd >= 0);
+	int bad_fd = load_kprobe(bad, 4);
+	printf("kprobe_bad_ret=%d\n", bad_fd < 0 ? -1 : 0);
+	printf("kprobe_bad_errno=%d\n", bad_fd < 0 ? errno : 0);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
@@ -495,6 +534,9 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "map-flags-all") == 0) {
 		return check_map_flags_all();
+	}
+	if (strcmp(argv[1], "kprobe-verifier") == 0) {
+		return check_kprobe_verifier();
 	}
 	return 64;
 }

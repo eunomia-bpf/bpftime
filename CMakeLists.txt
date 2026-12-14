@@ -156,6 +156,10 @@ endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE YES)
 
 if(${ENABLE_EBPF_VERIFIER})
+  # ebpf-verifier fetches its own Catch2 (v3.0.1), which then serves every
+  # test target; use the pinned submodule instead so all tests build.
+  set(FETCHCONTENT_SOURCE_DIR_CATCH2 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Catch2"
+    CACHE PATH "Catch2 source used by FetchContent")
   add_subdirectory(bpftime-verifier)
 else()
   message(STATUS "Skipping ebpf verifier")

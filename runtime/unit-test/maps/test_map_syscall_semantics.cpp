@@ -243,6 +243,24 @@ TEST_CASE("a map stays reserved while a loaded program references it",
 	// Closing the last referencing program releases the map.
 	REQUIRE(field(result.fields, "reused_after_prog_close") == 1);
 }
+#ifdef ENABLE_EBPF_VERIFIER
+TEST_CASE("BPF_PROG_TYPE_KPROBE programs go through the userspace verifier",
+	  "[map_syscall]")
+{
+	const std::string shm_name = shm_name_for("kprobe-verifier");
+	remove(("/dev/shm/" + shm_name).c_str());
+	REQUIRE(setenv("BPFTIME_VERIFIER_LEVEL", "STRICT", 1) == 0);
+	auto result = run_map_helper("kprobe-verifier", shm_name.c_str());
+	unsetenv("BPFTIME_VERIFIER_LEVEL");
+	remove(("/dev/shm/" + shm_name).c_str());
+
+	REQUIRE(result.status == 0);
+	REQUIRE(field(result.fields, "kprobe_good_ok") == 1);
+	REQUIRE(field(result.fields, "kprobe_bad_ret") == -1);
+	REQUIRE(field(result.fields, "kprobe_bad_errno") == EINVAL);
+}
+#endif
+
 TEST_CASE("intercepted map batch update and lookup-and-delete",
 	  "[map_syscall]")
 {

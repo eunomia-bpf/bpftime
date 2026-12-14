@@ -1361,6 +1361,20 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	if (!manager) {
 		return -1;
 	}
+#ifdef ENABLE_BPFTIME_VERIFIER
+	// libbpf creates a map and then dup3()s it onto a reserved fd; the
+	// program refers to the new fd, so the verifier must know it too.
+	{
+		auto descriptors = verifier::get_map_descriptors();
+		if (auto itr = descriptors.find(oldfd);
+		    itr != descriptors.end()) {
+			auto descriptor = itr->second;
+			descriptor.original_fd = newfd;
+			descriptors[newfd] = descriptor;
+			verifier::set_map_descriptors(descriptors);
+		}
+	}
+#endif
 
 	// Get the original map handler
 	auto &handler =

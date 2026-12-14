@@ -19,6 +19,7 @@ set(TEST_SOURCES
     test/simple.cpp
     test/map.cpp
     test/non_kernel_helper.cpp
+    test/kprobe.cpp
 )
 
 if(NOT TARGET Catch2)
