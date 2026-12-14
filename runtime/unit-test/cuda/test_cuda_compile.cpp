@@ -85,7 +85,8 @@ TEST_CASE("CUDA watcher stops before shared-memory teardown")
 {
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 	bpf_attach_ctx ctx;
-	auto *comm = shm_holder.global_shared_memory.get_cuda_comm_shared_mem();
+	auto *comm = ctx.get_cuda_comm_shared_mem_ptr();
+	REQUIRE(comm != nullptr);
 	comm->request_id = -1;
 	comm->flag2 = 0;
 	comm->flag1 = 1;

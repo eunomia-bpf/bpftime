@@ -21,6 +21,9 @@ EXAMPLES = [
     dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="total events:", mode="two-process"),
     dict(name="gpu_shared_map", path="gpu_shared_map", executable="./gpu_shared_map", victim="./vec_add", expected="counter[0]=", mode="two-process"),
     dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process"),
+    # Two concurrent agents on one server: regression test for the per-process
+    # CUDA helper mailbox (concurrent agents used to share CommSharedMem).
+    dict(name="threadscheduling_two_agents", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-agents"),
     dict(name="threadscheduling_dynamic_hook", path="threadscheduling_dynamic_hook", executable="./threadscheduling", victim="./vec_add 4 64", expected="mapping probe started", mode="dynamic-attach"),
     dict(name="cudagraph", path="cudagraph", executable="./cuda_probe", victim="./vec_add_graph", expected="calls:", mode="two-process"),
     dict(name="cudagraph-streams", path="cudagraph", executable="./cuda_probe", victim="./vec_add_streams 4 50", expected="calls: 200", mode="two-process"),
@@ -73,7 +76,7 @@ def main() -> int:
                 env=run_env).returncode == 0
         out = os.path.join(logs, name)
         os.makedirs(out, exist_ok=True)
-        for log in ("server.log", "client.log", "tool.log"):
+        for log in ("server.log", "client.log", "client2.log", "tool.log"):
             if os.path.exists(log):
                 shutil.copy(log, out)
         elapsed = time.monotonic() - start
