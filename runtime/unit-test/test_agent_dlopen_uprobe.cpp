@@ -15,6 +15,8 @@
 #include <linux/filter.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdint>
@@ -95,7 +97,8 @@ dso_symbol dso_symbol_offset(const char *lib_path, const char *symbol)
 	return { std::move(mapped_path), offset };
 }
 
-int create_hit_prog(int prog_fd, int map_fd, const char *name)
+int create_hit_prog(int prog_fd, int map_fd, const char *name,
+		    bpf_prog_type type = BPF_PROG_TYPE_KPROBE)
 {
 	bpf_insn prog[] = {
 		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_FD, 0, 0,
@@ -113,7 +116,7 @@ int create_hit_prog(int prog_fd, int map_fd, const char *name)
 	};
 	return bpftime_progs_create(
 		prog_fd, reinterpret_cast<const ebpf_inst *>(prog),
-		sizeof(prog) / sizeof(prog[0]), name, BPF_PROG_TYPE_KPROBE);
+		sizeof(prog) / sizeof(prog[0]), name, type);
 }
 
 int create_array_map(int fd, const char *name)
@@ -184,6 +187,64 @@ TEST_CASE("Preloaded transformer preserves host pthread keys",
 		REQUIRE(errno == EINTR);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+// Without CAP_SYS_RAWIO the transformer cannot map page zero and falls back
+// to the low trampoline. A syscall tracepoint other than the memory syscalls
+// must still fire there (#141).
+TEST_CASE("Low syscall trampoline traces non-memory syscalls",
+	  "[agent][transformer][syscall]")
+{
+	shm_fixture shm;
+	REQUIRE(create_array_map(MAP_A_FD, "low_tramp_map") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "low_tramp_prog",
+				BPF_PROG_TYPE_TRACEPOINT) >= 0);
+	// The tracefs-free ID of syscalls/sys_enter_getpgid.
+	int perf_fd = bpftime_tracepoint_create(
+		-1, -1, 0x40000000 + 2 * (SYS_getpgid + 1));
+	REQUIRE(perf_fd >= 0);
+	bpf_link_create_args args{};
+	args.prog_fd = PROG_A_FD;
+	args.target_fd = static_cast<uint32_t>(perf_fd);
+	args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	REQUIRE(bpftime_link_create(-1, &args) >= 0);
+
+	int ctrl_pipe[2];
+	int out_pipe[2];
+	REQUIRE(pipe(ctrl_pipe) == 0);
+	REQUIRE(pipe(out_pipe) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ctrl_pipe[1]);
+		close(out_pipe[0]);
+		dup2(out_pipe[1], STDOUT_FILENO);
+		close(out_pipe[1]);
+		// Fails harmlessly when not root; that run already lacks it.
+		(void)prctl(PR_CAPBSET_DROP, 17 /* CAP_SYS_RAWIO */, 0, 0, 0);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_TRANSFORMER_LIBRARY, 1);
+		setenv("AGENT_SO", BPFTIME_AGENT_LIBRARY, 1);
+		unsetenv("BPFTIME_AGENT_USE_DLOPEN");
+		unsetenv("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
+		std::string fd_arg = std::to_string(ctrl_pipe[0]);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER,
+		      "bpftime-agent-dlopen-helper",
+		      BPFTIME_AGENT_DLOPEN_TARGET_LIB, fd_arg.c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl_pipe[0]);
+	close(out_pipe[1]);
+	REQUIRE(read_line(out_pipe[0]) == "ready");
+	const uint64_t hits = read_map_value(MAP_A_FD);
+	char cmd = 'q';
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	close(ctrl_pipe[1]);
+	close(out_pipe[0]);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(hits >= 1);
 }
 
 #endif
