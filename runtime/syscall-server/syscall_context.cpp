@@ -7,6 +7,7 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "bpf_attach_ctx.hpp"
+#include "platform_utils.hpp"
 #include <algorithm>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -1400,19 +1401,34 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		const uint32_t repeat = attr->test.repeat ? attr->test.repeat : 1;
 		uint64_t retval = 0;
-		const auto start = std::chrono::steady_clock::now();
-		for (uint32_t i = 0; i < repeat; i++) {
-			if (prog.bpftime_prog_exec(mem.data(), mem.size(),
-						   &retval) < 0) {
-				errno = EINVAL;
-				return -1;
+		// One outer exec around the loop, like the kernel's
+		// migrate_disable(): every run shares one CPU slot and runs
+		// here, never offloaded by an async entry rule.
+		struct exec_guard {
+			const bool outermost = bpftime_enter_bpf_exec();
+			~exec_guard()
+			{
+				if (outermost)
+					bpftime_leave_bpf_exec();
 			}
+		};
+		int err = 0;
+		uint64_t ns = 0;
+		{
+			exec_guard guard;
+			const auto start = std::chrono::steady_clock::now();
+			for (uint32_t i = 0; i < repeat && err >= 0; i++)
+				err = prog.bpftime_prog_exec(
+					mem.data(), mem.size(), &retval);
+			ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				     std::chrono::steady_clock::now() - start)
+				     .count() /
+			     repeat;
 		}
-		const uint64_t ns =
-			std::chrono::duration_cast<std::chrono::nanoseconds>(
-				std::chrono::steady_clock::now() - start)
-				.count() /
-			repeat;
+		if (err < 0) {
+			errno = EINVAL;
+			return -1;
+		}
 		attr->test.retval = (uint32_t)retval;
 		attr->test.duration = (uint32_t)std::min<uint64_t>(ns, UINT32_MAX);
 		return 0;
