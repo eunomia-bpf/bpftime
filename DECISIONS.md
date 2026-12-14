@@ -2,8 +2,8 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-13: opt-in Off-CPU wall-clock sampling via `BPFTIME_PERF_WALL_CLOCK`** (#1128; split out of #1126 as an independent opt-in feature).
-  - Keeps `BPFTIME_PERF_WALL_CLOCK` disabled by default (zero behavior change on `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK`). When enabled (`1`/`main` or `all`), the collector samples sleeping (`S`/`D`) target threads out of process using `/proc/<pid>/task/<tid>/syscall` (`SP`/`PC`) + `process_vm_readv` bounded by `BPFTIME_PERF_STACK_BYTES` (shared with On-CPU sampling) and dispatches through the same `perf_sample_override` path with zero `LD_PRELOAD` and zero target signals.
+- **2026-12-13: opt-in Off-CPU wall-clock sampling via `BPFTIME_PERF_WALL_CLOCK`** (#1128, [maintainer confirmation](https://github.com/eunomia-bpf/bpftime/pull/1128#issuecomment-7682630376); split out of #1126 as an independent opt-in feature).
+  - Keeps `BPFTIME_PERF_WALL_CLOCK` disabled by default (zero behavior change on `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK`). When enabled (`1`/`true`/`yes` or `all`), the collector samples sleeping (`S`/`D`) target threads out of process using `/proc/<pid>/task/<tid>/syscall` (`SP`/`PC`) + `process_vm_readv` bounded by `BPFTIME_PERF_STACK_BYTES` (shared with On-CPU sampling) and dispatches through the same `perf_sample_override` path with zero `LD_PRELOAD` and zero target signals.
   > 零 LD_PRELOAD 升级路线：先实测验证 tcbhead_t 双自指针 + /proc/<tid>/syscall Off-CPU 墙钟，把 #1126 里的 pthread_create 拦截和 128 KiB SHM 表彻底删掉，变成真·零 LD_PRELOAD 版本。试试。能和内存一起 work？
   >
   > b
