@@ -240,6 +240,8 @@ default accurate unwinding behavior.
 
 Every `BPFTIME_*` variable that the runtime, the agent, the syscall server and the attach backends read on master, with the code that reads it. Variables in `runtime/src/bpftime_config.cpp` are read by the loader (syscall server) and stored in shared memory, so agents use the loader's values; the others are read directly by the process named in the "Read in" column.
 
+A new environment variable needs a maintainer's agreement before it is added, in an issue or in a maintainer's comment on the pull request ([`DECISIONS.md`](DECISIONS.md), 2026-11-26 and 2026-12-14).
+
 General runtime:
 
 | Variable | Read in | Effect |
