@@ -27,8 +27,6 @@ uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t);
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key,
 					uint64_t flags, uint64_t, uint64_t);
-uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key,
-					 uint64_t, uint64_t, uint64_t);
 uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
 				      uint64_t flags, uint64_t, uint64_t);
 uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
