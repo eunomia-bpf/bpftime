@@ -219,10 +219,32 @@ __device__ void *array_map_offset(uint64_t idx, const MapBasicInfo &info,
 			getGlobalThreadId() * info.value_size);
 }
 
+// The device array maps hold max_entries values; the host-side lookup and
+// update already reject a key past the end. Force-inlined with internal
+// linkage so the PTX backend emits no function of its own and only the
+// helpers that run these checks change in the generated header.
+static __device__ __forceinline__ bool
+gpu_array_key_out_of_range(const MapBasicInfo &info, uint64_t key)
+{
+	switch (info.map_type) {
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
+	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+		return *(uint32_t *)(uintptr_t)key >=
+		       (uint32_t)info.max_entries;
+	default:
+		return false;
+	}
+}
+
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
 	const auto &map_info = ::map_info[map];
+	if (gpu_array_key_out_of_range(map_info, key))
+		return 0;
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
 		auto real_key = *(uint32_t *)(uintptr_t)key;
@@ -271,6 +293,8 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 	uint64_t map, uint64_t key, uint64_t value, uint64_t flags, uint64_t a)
 {
 	const auto &map_info = ::map_info[map];
+	if (gpu_array_key_out_of_range(map_info, key))
+		return (uint64_t)-7; // -E2BIG, as the kernel's array map
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
 		auto real_key = *(uint32_t *)(uintptr_t)key;
@@ -385,6 +409,9 @@ _bpf_helper_ext_0025(uint64_t ctx, uint64_t map, uint64_t flags, uint64_t data,
 {
 	const auto &map_info = ::map_info[map];
 	if (map_info.map_type == BPF_MAP_TYPE_GPU_RINGBUF_MAP) {
+		// Each slot holds a length word and value_size payload bytes.
+		if (data_size > (uint64_t)map_info.value_size)
+			return (uint64_t)-7; // -E2BIG
 		auto tid = getGlobalThreadId();
 		if (tid >= map_info.max_thread_count) {
 			// Avoid OOB writes if the map was sized for fewer
