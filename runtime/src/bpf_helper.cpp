@@ -1164,7 +1164,8 @@ uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 	// traced thread's errno.
 	const int saved_errno = errno;
 	auto value = (uint64_t)bpftime::shm_holder.global_shared_memory
-			     .bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
+			     .bpf_map_lookup_elem(map_helper_fd(map),
+						  (void *)key, false);
 	errno = saved_errno;
 	return value;
 }
@@ -1175,7 +1176,8 @@ uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 {
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
-			map_helper_fd(map), (void *)key, (void *)value, flags, false));
+			map_helper_fd(map), (void *)key, (void *)value, flags,
+			false));
 }
 
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
