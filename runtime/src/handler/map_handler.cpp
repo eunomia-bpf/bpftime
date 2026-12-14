@@ -36,7 +36,6 @@
 #include <handler/map_handler.hpp>
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
-#include <bpf_map/userspace/var_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf_map/shared/array_map_kernel_user.hpp>

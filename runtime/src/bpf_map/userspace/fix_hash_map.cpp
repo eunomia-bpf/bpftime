@@ -27,7 +27,10 @@ fix_size_hash_map_impl::fix_size_hash_map_impl(managed_shared_memory &memory,
 
 void *fix_size_hash_map_impl::elem_lookup(const void *key)
 {
-	return map_impl.elem_lookup(key);
+	void *value = map_impl.elem_lookup(key);
+	if (value == nullptr)
+		errno = ENOENT;
+	return value;
 }
 
 long fix_size_hash_map_impl::elem_update(const void *key, const void *value,
