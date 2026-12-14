@@ -29,8 +29,10 @@ template <bool Lru> class basic_hash_map_impl;
 using hash_map_impl = basic_hash_map_impl<false>;
 class shm_lifecycle_lock {
     public:
+	enum class mode { exclusive, try_shared, try_exclusive };
 	explicit shm_lifecycle_lock(const char *shm_name,
 				    bool shared_non_blocking = false) noexcept;
+	shm_lifecycle_lock(const char *shm_name, mode lock_mode) noexcept;
 	~shm_lifecycle_lock();
 	bool owns_lock() const noexcept { return lock_fd >= 0; }
 
@@ -422,6 +424,8 @@ class bpftime_shm {
 	// Call with the lifecycle lock held. Unknown state always preserves
 	// shm.
 	bool try_remove_unused_shm() noexcept;
+	// Leave the alive set and remove the segment if no participant is
+	// left. Agents only try the lifecycle lock and never wait for it.
 	void leave_and_try_cleanup(bool server) noexcept;
 	std::pair<void *, size_t> mapped_region() const
 	{

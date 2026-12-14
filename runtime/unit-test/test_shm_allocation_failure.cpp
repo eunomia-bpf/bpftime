@@ -715,13 +715,16 @@ TEST_CASE("Uncertain bookkeeping and replaced names preserve shared memory",
 		REQUIRE(lock.owns_lock());
 		REQUIRE_FALSE(shm.try_remove_unused_shm());
 	}
-	SECTION("Lifecycle lock timeout preserves the segment")
+	SECTION("Agent exit under lifecycle lock contention preserves the segment")
 	{
 		bpftime::shm_lifecycle_lock lock(name.c_str());
 		REQUIRE(lock.owns_lock());
-		bpftime::shm_lifecycle_lock competing(name.c_str());
+		bpftime::shm_lifecycle_lock competing(
+			name.c_str(),
+			bpftime::shm_lifecycle_lock::mode::try_exclusive);
 		REQUIRE_FALSE(competing.owns_lock());
-		shm.leave_and_try_cleanup(true);
+		// Must return at once instead of waiting for the held lock.
+		shm.leave_and_try_cleanup(false);
 	}
 	REQUIRE(boost::interprocess::shared_memory_object::remove(
 		name.c_str()));

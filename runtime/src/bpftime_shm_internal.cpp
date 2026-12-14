@@ -172,6 +172,13 @@ shm_write_window_guard::~shm_write_window_guard() {
 }
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
+	: shm_lifecycle_lock(shm_name, shared_non_blocking ? mode::try_shared :
+							     mode::exclusive)
+{
+}
+
+shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
+				       mode lock_mode) noexcept
 {
 #if __linux__
 	try {
@@ -198,8 +205,12 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 		(void)fchmod(lock_fd, 0666);
 		// Preload readers use LOCK_SH|LOCK_NB so concurrent agents do
 		// not contend while failing open if a server holds LOCK_EX.
-		const int op =
-			shared_non_blocking ? (LOCK_SH | LOCK_NB) : LOCK_EX;
+		// Agent exit cleanup uses LOCK_EX|LOCK_NB for the same reason.
+		const int op = lock_mode == mode::try_shared ?
+				       (LOCK_SH | LOCK_NB) :
+			       lock_mode == mode::try_exclusive ?
+				       (LOCK_EX | LOCK_NB) :
+				       LOCK_EX;
 		while (flock(lock_fd, op) != 0) {
 			if (errno != EINTR) {
 				close(lock_fd);
@@ -216,7 +227,7 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 	}
 #else
 	(void)shm_name;
-	(void)shared_non_blocking;
+	(void)lock_mode;
 	lock_fd = 0;
 #endif
 }
@@ -1696,15 +1707,20 @@ bool bpftime_shm::try_remove_unused_shm() noexcept
 
 void bpftime_shm::leave_and_try_cleanup(bool server) noexcept
 {
-	shm_lifecycle_lock lock(segment_name.c_str());
-	if (!lock.owns_lock()) {
-		disable_automatic_cleanup();
-		return;
-	}
 	try {
-		bool removed = server ? remove_pid_from_alive_syscall_server_set(getpid())
-			: remove_pid_from_alive_agent_set(getpid());
-		if (removed)
+		// The PID tables are lock-free, so leaving needs no lock.
+		if (server)
+			remove_pid_from_alive_syscall_server_set(getpid());
+		else
+			remove_pid_from_alive_agent_set(getpid());
+		// An agent runs this inside the host's exit, where bpftime never
+		// waits: it only tries the lock. A holder is a live participant
+		// that checks again itself, and anything left behind is reclaimed
+		// by the next server start.
+		shm_lifecycle_lock lock(segment_name.c_str(),
+					server ? shm_lifecycle_lock::mode::exclusive :
+						 shm_lifecycle_lock::mode::try_exclusive);
+		if (lock.owns_lock())
 			try_remove_unused_shm();
 	} catch (...) {
 		disable_automatic_cleanup();
