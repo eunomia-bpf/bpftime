@@ -26,11 +26,6 @@ namespace
 constexpr int SRC_FD = 1;
 constexpr int DUP_FD = 7;
 
-struct lru_key {
-	uint32_t thread;
-	uint32_t slot;
-};
-
 struct lpm_key {
 	uint32_t prefixlen;
 	uint32_t addr;
@@ -55,21 +50,22 @@ struct dup_lock_fixture {
 } // namespace
 
 // A map type whose handler takes map_lock, so a holder of the lock reached
-// through one descriptor is observable through the other. LRU_HASH keeps
-// should_lock = true; LPM_TRIE, HASH and the map-in-map types do not after
-// #1024 and #1027, and lock inside their own impls instead.
-TEST_CASE("dup'd LRU hash descriptors share one map lock",
+// through one descriptor is observable through the other. QUEUE keeps
+// should_lock = true; LPM_TRIE, HASH, LRU_HASH and the map-in-map types do
+// not after #1024, #1027 and #1136, and lock inside their own impls instead.
+TEST_CASE("dup'd queue descriptors share one map lock",
 	  "[maps][map_lock][dup]")
 {
 	dup_lock_fixture fx;
 	bpf_map_attr attr{};
-	attr.type = static_cast<int>(bpftime::bpf_map_type::BPF_MAP_TYPE_LRU_HASH);
-	attr.key_size = sizeof(lru_key);
+	attr.type = static_cast<int>(bpftime::bpf_map_type::BPF_MAP_TYPE_QUEUE);
+	attr.key_size = 0;
 	attr.value_size = sizeof(uint32_t);
 	attr.max_ents = 256;
 	REQUIRE(fx.mgr->set_handler(
 			SRC_FD,
-			bpf_map_handler(SRC_FD, "lru_dup_lock", fx.segment, attr),
+			bpf_map_handler(SRC_FD, "queue_dup_lock", fx.segment,
+					attr),
 			fx.segment) == SRC_FD);
 	auto &source = std::get<bpf_map_handler>((*fx.mgr)[SRC_FD]);
 
@@ -88,10 +84,8 @@ TEST_CASE("dup'd LRU hash descriptors share one map lock",
 	// on syscall access and returns -EBUSY on non-blocking helper access.
 	std::atomic<bool> waiter_entered{ false };
 	REQUIRE(source.get_map_lock().lock("dup-source"));
-	lru_key busy_key{ 0, 0 };
 	uint32_t busy_val = 1;
-	REQUIRE(dup.map_update_elem(&busy_key, &busy_val, BPF_ANY, false) ==
-		-EBUSY);
+	REQUIRE(dup.map_push_elem(&busy_val, 0, false) == -EBUSY);
 	std::thread waiter([&] {
 		REQUIRE(dup.get_map_lock().lock("dup-waiter"));
 		waiter_entered.store(true, std::memory_order_release);
@@ -103,13 +97,16 @@ TEST_CASE("dup'd LRU hash descriptors share one map lock",
 	waiter.join();
 	REQUIRE(waiter_entered.load(std::memory_order_acquire));
 
-	// Concurrent syscall updates/lookups across both dup'd descriptors
-	// serialize on the shared SHM lock and stay coherent.
+	// Concurrent syscall pushes and pops across both dup'd descriptors
+	// serialize on the shared SHM lock and stay coherent: every thread
+	// pushes before it pops, so no pop finds the queue empty, and what was
+	// pushed is exactly what was popped.
 	constexpr int kThreads = 4;
 	constexpr int kIters = 5000;
-	constexpr int kKeysPerThread = 16;
 	std::atomic<bool> go{ false };
 	std::atomic<int> errors{ 0 };
+	std::atomic<uint64_t> pushed_sum{ 0 };
+	std::atomic<uint64_t> popped_sum{ 0 };
 	std::vector<std::thread> workers;
 	for (int t = 0; t < kThreads; ++t) {
 		workers.emplace_back([&, t] {
@@ -120,26 +117,23 @@ TEST_CASE("dup'd LRU hash descriptors share one map lock",
 			while (!go.load(std::memory_order_acquire))
 				std::this_thread::yield();
 			for (int i = 0; i < kIters; ++i) {
-				lru_key key{ static_cast<uint32_t>(t),
-					     static_cast<uint32_t>(
-						     i % kKeysPerThread) };
 				uint32_t value = static_cast<uint32_t>(t + i);
-				if (writer.map_update_elem(&key, &value,
-							   BPF_ANY,
-							   true) != 0) {
+				if (writer.map_push_elem(&value, 0, true) !=
+				    0) {
 					errors.fetch_add(1,
 							 std::memory_order_relaxed);
 					return;
 				}
-				const uint32_t *got =
-					static_cast<const uint32_t *>(
-						reader.map_lookup_elem(&key,
-								       true));
-				if (got == nullptr || *got != value) {
+				pushed_sum.fetch_add(value,
+						     std::memory_order_relaxed);
+				uint32_t got = 0;
+				if (reader.map_pop_elem(&got, true) != 0) {
 					errors.fetch_add(1,
 							 std::memory_order_relaxed);
 					return;
 				}
+				popped_sum.fetch_add(got,
+						     std::memory_order_relaxed);
 			}
 		});
 	}
@@ -147,6 +141,9 @@ TEST_CASE("dup'd LRU hash descriptors share one map lock",
 	for (auto &th : workers)
 		th.join();
 	REQUIRE(errors.load(std::memory_order_relaxed) == 0);
+	REQUIRE(pushed_sum.load() == popped_sum.load());
+	uint32_t leftover = 0;
+	REQUIRE(source.map_pop_elem(&leftover, true) != 0);
 
 	fx.mgr->clear_id_at(DUP_FD, fx.segment);
 	fx.mgr->clear_id_at(SRC_FD, fx.segment);
