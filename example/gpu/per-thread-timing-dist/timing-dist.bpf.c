@@ -123,15 +123,25 @@ int BPF_KRETPROBE(timed_work_kernel_exit)
 			__atomic_add_fetch(&s->sum, delta, __ATOMIC_RELAXED);
 			__atomic_add_fetch(&s->count, 1, __ATOMIC_RELAXED);
 
-			u64 old_min = s->min;
-			if (delta < old_min) {
-				__sync_val_compare_and_swap(&s->min, old_min,
-							    delta);
+			// Retry a failed compare-and-swap until this sample no
+			// longer improves the stored value. Each failure means
+			// another thread stored a value, so the bound (the
+			// demo's 256 threads) is never the reason to stop.
+			u64 cur = s->min;
+			for (int i = 0; i < 256 && delta < cur; i++) {
+				u64 prev = __sync_val_compare_and_swap(
+					&s->min, cur, delta);
+				if (prev == cur)
+					break;
+				cur = prev;
 			}
-			u64 old_max = s->max;
-			if (delta > old_max) {
-				__sync_val_compare_and_swap(&s->max, old_max,
-							    delta);
+			cur = s->max;
+			for (int i = 0; i < 256 && delta > cur; i++) {
+				u64 prev = __sync_val_compare_and_swap(
+					&s->max, cur, delta);
+				if (prev == cur)
+					break;
+				cur = prev;
 			}
 		}
 	}

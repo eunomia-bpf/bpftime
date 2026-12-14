@@ -38,11 +38,10 @@ endif
 all: $(APPS) timed_work_kernel
 
 timed_work_kernel: timed_work_kernel.cu
-	@if command -v nvcc >/dev/null 2>&1; then \
-		nvcc timed_work_kernel.cu -o timed_work_kernel -g; \
-	else \
-		echo "Warning: CUDA not found, skipping timed_work_kernel build"; \
-	fi
+	@command -v nvcc >/dev/null 2>&1 || { \
+		echo "Error: nvcc not found; timed_work_kernel needs the CUDA toolkit" >&2; \
+		exit 1; }
+	nvcc -cudart shared timed_work_kernel.cu -o timed_work_kernel -g
 
 clean:
 	$(call msg,CLEAN)

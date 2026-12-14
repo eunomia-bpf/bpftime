@@ -35,6 +35,7 @@ EXAMPLES = [
     dict(name="launchlate", path="launchlate", executable="./launchlate", victim="./vec_add", expected="Monitoring CUDA kernel launch latency", mode="two-process"),
     dict(name="launchlate-kernel-gpu-shared-map", path="launchlate-kernel-gpu-shared-map", executable="./launchlate", victim="./vec_add", expected="Monitoring CUDA kernel launch latency", mode="two-process"),
     dict(name="mem_trace", path="mem_trace", executable="./mem_trace", victim="./vec_add", expected="counter[0]=", mode="two-process"),
+    dict(name="per-thread-timing-dist", path="per-thread-timing-dist", executable="./timing-dist", victim="./timed_work_kernel", expected="Total threads:", mode="two-process"),
     dict(name="host_map_test", path="host_map_test", executable="./host_map_test", victim="./vec_add", expected="(call_count)", mode="two-process"),
     dict(name="cutlass", path="cutlass", executable="./counter/cutlass_launch_counter", victim="./gemm/cutlass_gemm --shape 1024x1024x1024 --launches 4 --warmup 1 --verify", expected="CUTLASS launches:", mode="two-process"),
 ]

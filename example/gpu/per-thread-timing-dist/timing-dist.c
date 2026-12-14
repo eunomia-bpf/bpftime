@@ -45,10 +45,13 @@ static void print_summary(struct bpf_map *s)
 	}
 
 	printf("Summary:\n");
-	printf("  Min: %" PRIu64 " ns\n", val.min == UINT64_MAX ? 0 : val.min);
+	if (val.count == 0) {
+		printf("  No timed_work_kernel thread has finished yet\n");
+		return;
+	}
+	printf("  Min: %" PRIu64 " ns\n", val.min);
 	printf("  Max: %" PRIu64 " ns\n", val.max);
-	printf("  Avg: %" PRIu64 " ns\n",
-	       val.count > 0 ? val.sum / val.count : 0);
+	printf("  Avg: %" PRIu64 " ns\n", val.sum / val.count);
 	printf("  Total threads: %" PRIu64 "\n", val.count);
 }
 
@@ -71,11 +74,11 @@ static void print_log2_hist(struct bpf_map *h)
 		if (count > 0) {
 			if (i == 63) {
 				printf("  [%" PRIu64 ", ...): %" PRIu64 "\n",
-				       1ULL << i, count);
+				       (uint64_t)1 << i, count);
 			} else {
 				printf("  [%" PRIu64 ", %" PRIu64 "): %" PRIu64
 				       "\n",
-				       1ULL << i, 1ULL << (i + 1), count);
+				       (uint64_t)1 << i, (uint64_t)1 << (i + 1), count);
 			}
 		}
 	}
