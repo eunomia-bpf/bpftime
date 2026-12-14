@@ -83,3 +83,29 @@ TEST_CASE("Test string replace")
 	REQUIRE(replaced.find(".extern .func") == std::string::npos);
 	REQUIRE(replaced.find(".visible .func bpf_main") == std::string::npos);
 }
+
+TEST_CASE("Probe kernels that no PTX pass modified are reported")
+{
+	std::map<int, nv_attach_entry> entries;
+	nv_attach_entry probe;
+	probe.program_name = "probe_vec_add";
+	probe.kernels = { "_Z6vecAddPKfS0_Pfi", "_Z9late_loadPi" };
+	probe.config = nullptr;
+	entries.emplace(1, probe);
+	nv_attach_entry capture;
+	capture.program_name = "mem_capture";
+	capture.kernels = { "__memcapture" };
+	capture.config = nullptr;
+	entries.emplace(2, capture);
+
+	std::set<std::string> patched = { "_Z6vecAddPKfS0_Pfi",
+					  "__memcapture" };
+	auto missing = find_unpatched_probe_kernels(entries, patched);
+	REQUIRE(missing.size() == 1);
+	REQUIRE(missing[0].first == "probe_vec_add");
+	REQUIRE(missing[0].second == "_Z9late_loadPi");
+
+	patched.insert("_Z9late_loadPi");
+	REQUIRE(find_unpatched_probe_kernels(entries, patched).empty());
+	REQUIRE(find_unpatched_probe_kernels(entries, {}).size() == 3);
+}

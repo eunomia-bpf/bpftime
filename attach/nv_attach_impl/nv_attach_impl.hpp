@@ -230,6 +230,9 @@ class nv_attach_impl final : public base_attach_impl {
 		pass_configurations;
 	std::map<std::string, ptxpass::runtime_response::RuntimeResponse>
 		patch_cache;
+	// Probe kernels that a PTX pass has modified in some ingested module.
+	// Written by hack_fatbin() together with its patched PTX output.
+	std::set<std::string> patched_probe_kernels;
 	mutable std::mutex cuda_symbol_map_mutex;
 	std::unordered_map<std::string, CUfunction> patched_kernel_by_name;
 	std::unordered_map<CUfunction, std::string> kernel_name_by_cufunction;
@@ -254,6 +257,11 @@ class nv_attach_impl final : public base_attach_impl {
 	};
 
 std::string add_semicolon_for_variable_lines(std::string input);
+// Returns (program name, kernel) for every kernel named by an attach entry
+// that is not in `patched_kernels`, i.e. no PTX pass instrumented it.
+std::vector<std::pair<std::string, std::string>>
+find_unpatched_probe_kernels(const std::map<int, nv_attach_entry> &entries,
+			     const std::set<std::string> &patched_kernels);
 } // namespace attach
 } // namespace bpftime
 #endif /* _BPFTIME_NV_ATTACH_IMPL_HPP */
