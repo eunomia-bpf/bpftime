@@ -712,7 +712,7 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 // on a namespace mismatch. The namespace is read once per process.
 uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 					 uint64_t nsdata, uint64_t size,
-					 uint64_t)
+					 uint64_t) noexcept
 {
 	struct pidns_info {
 		uint32_t pid;
@@ -1147,8 +1147,6 @@ static uint64_t kernel_map_helper_result(long result)
 	return (uint64_t)-(errno != 0 ? errno : EINVAL);
 }
 
-// SHM allocation exceptions inside map backends are caught centrally in
-// with_robust_shm_lock (runtime/include/robust_shm_mutex.hpp).
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
@@ -2534,7 +2532,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		    bpftime_helper_info{
 			    .index = BPF_FUNC_get_ns_current_pid_tgid,
 			    .name = "bpf_get_ns_current_pid_tgid",
-			    .fn = (void *)bpftime_get_ns_current_pid_tgid,
+			    .fn = bpftime_get_ns_current_pid_tgid,
 		    } },
 		  { BPF_FUNC_get_current_uid_gid,
 		    bpftime_helper_info{

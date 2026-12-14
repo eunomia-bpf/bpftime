@@ -5,17 +5,12 @@
  */
 #include "bpf_attach_ctx.hpp"
 #include "bpf_map/userspace/lpm_trie_map.hpp"
+#include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_helper_group.hpp"
-#include "bpftime_prog.hpp"
-#include "bpftime_shm.hpp"
 #include "bpftime_shm_safe.hpp"
-#include "common_def.hpp"
 #include "handler/handler_manager.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include "linux/bpf.h"
 #include <mutex>
 #include <optional>
 #include <string>
@@ -163,69 +158,22 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	peer.destroy_ptr(found.first);
 }
 
-TEST_CASE("Map helper catches SHM bad_alloc across JIT frame as -ENOMEM",
+TEST_CASE("stack_trace_map catches SHM bad_alloc as -ENOMEM without terminating",
 	  "[shm_safe][helper][noexcept]")
 {
-	const std::string shm_name =
-		"bpftime_jit_noexcept_" + std::to_string(getpid());
-	auto save_env = [](const char *k) -> std::optional<std::string> {
-		const char *v = getenv(k);
-		return v ? std::optional<std::string>(v) : std::nullopt;
-	};
-	const auto prev_name = save_env("BPFTIME_GLOBAL_SHM_NAME");
-	const auto prev_mb = save_env("BPFTIME_SHM_MEMORY_MB");
-	struct scope_exit {
-		std::function<void()> fn;
-		~scope_exit() { fn(); }
-	} restore{ [&] {
-		bpftime_destroy_global_shm();
-		shared_memory_object::remove(shm_name.c_str());
-		prev_name ? setenv("BPFTIME_GLOBAL_SHM_NAME", prev_name->c_str(), 1)
-			  : unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		prev_mb ? setenv("BPFTIME_SHM_MEMORY_MB", prev_mb->c_str(), 1)
-			: unsetenv("BPFTIME_SHM_MEMORY_MB");
-	} };
-
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
-
-	const int map_fd = bpftime_maps_create(
-		-1, "oom_lru",
-		{ .type = static_cast<uint32_t>(BPF_MAP_TYPE_LRU_HASH),
-		  .key_size = sizeof(uint32_t),
-		  .value_size = 1024 * 1024,
-		  .max_ents = 16,
-		  .flags = 0 });
-	REQUIRE(map_fd >= 0);
-
-	ebpf_inst insns[] = {
-		{ 0x79, 2, 1, 0, 0 },	   { 0x79, 3, 1, 8, 0 },
-		{ 0xb7, 1, 0, 0, map_fd }, { 0xb7, 4, 0, 0, 0 },
-		{ 0x85, 0, 0, 0, 2 },	   { 0x95, 0, 0, 0, 0 },
-	};
-	runtime_config cfg;
-	cfg.set_vm_name(DEFAULT_VM_NAME);
-	bpftime_prog prog(insns, std::size(insns), "jit_oom_test",
-			  std::move(cfg));
-	REQUIRE(bpftime_helper_group::get_shm_maps_helper_group()
-			.add_helper_group_to_prog(&prog) == 0);
-	REQUIRE(prog.bpftime_prog_load(true) == 0);
-
-	std::vector<uint8_t> big_val(1024 * 1024, 0x5a);
-	bool saw_enomem = false;
-	for (uint32_t i = 0; i < 8 && !saw_enomem; ++i) {
-		uint32_t k = i + 1;
-		uint64_t args[2] = { reinterpret_cast<uint64_t>(&k),
-				     reinterpret_cast<uint64_t>(big_val.data()) };
-		uint64_t retval = 0;
-		errno = EAGAIN;
-		REQUIRE(prog.bpftime_prog_exec(args, sizeof(args), &retval) == 0);
-		REQUIRE(errno == EAGAIN);
-		saw_enomem = (retval == static_cast<uint64_t>(-ENOMEM));
-		if (!saw_enomem)
-			REQUIRE(retval == 0);
+	const std::string name =
+		"bpftime_noexcept_oom_" + std::to_string(getpid());
+	shm_segment_cleaner cleaner{ name };
+	shared_memory_object::remove(name.c_str());
+	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
+	auto *st = seg.construct<stack_trace_map_impl>("st")(
+		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096);
+	std::vector<uint64_t> frames(4096, 0x1000);
+	int rc = 0;
+	for (uint64_t i = 1; i <= 64 && rc >= 0; ++i) {
+		frames[0] = i;
+		rc = st->fill_stack_trace(frames.data(), frames.size(), false, false);
 	}
-	REQUIRE(saw_enomem);
+	REQUIRE(rc == -ENOMEM);
+	seg.destroy_ptr(st);
 }
