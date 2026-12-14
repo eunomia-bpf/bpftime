@@ -1,0 +1,84 @@
+name: Mixed kernel and userspace probes with the daemon
+
+# Runs example/mixed-kernel-user under bpftime_daemon on a GitHub-hosted
+# runner (root through sudo): a kernel kprobe and a uprobe that the daemon
+# moves into bpftime update the same kernel hash map.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/test-mixed-kernel-user.yml"
+      - ".github/script/run_mixed_kernel_user.sh"
+      - ".github/actions/ccache/**"
+      - "daemon/**"
+      - "attach/**"
+      - "runtime/**"
+      - "tools/cli/**"
+      - "vm/**"
+      - "example/mixed-kernel-user/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+  pull_request:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/test-mixed-kernel-user.yml"
+      - ".github/script/run_mixed_kernel_user.sh"
+      - ".github/actions/ccache/**"
+      - "daemon/**"
+      - "attach/**"
+      - "runtime/**"
+      - "tools/cli/**"
+      - "vm/**"
+      - "example/mixed-kernel-user/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  mixed-kernel-user:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
+        with:
+          variant: mixed-kernel-user
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libelf-dev zlib1g-dev libssl-dev make cmake git libboost-all-dev \
+            binutils-dev libyaml-cpp-dev clang llvm pkg-config
+      - name: Build and install bpftime with the daemon
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBPFTIME_LLVM_JIT=OFF \
+            -DBUILD_BPFTIME_DAEMON=ON \
+            -DBPFTIME_ENABLE_UNIT_TESTING=OFF \
+            -DENABLE_EBPF_VERIFIER=OFF
+          cmake --build build --target install -j"$(nproc)"
+      - name: Build the example
+        run: make -C example/mixed-kernel-user -j"$(nproc)"
+      - name: Run the example under the daemon
+        run: sudo -E bash .github/script/run_mixed_kernel_user.sh
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed-kernel-user-logs
+          path: ${{ runner.temp }}/mixed-kernel-user
+          if-no-files-found: ignore
