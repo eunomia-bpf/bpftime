@@ -18,6 +18,8 @@
 #include <cstdint>
 
 extern "C" {
+uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
+					uint64_t, uint64_t);
 uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t value, uint64_t flags,
 					uint64_t);
@@ -83,6 +85,34 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 	// Deleting a present key succeeds.
 	REQUIRE(bpftime_map_delete_elem_helper(lru_hash_fd, key_arg, 0, 0, 0) ==
 		0);
+
+	bpftime_destroy_global_shm();
+}
+
+TEST_CASE("map lookup helper keeps the host errno on a miss", "[map_helpers]")
+{
+	::shm_remove remover("_MAP_HELPER_ERRNO_SHM");
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	// A HASH lookup miss sets errno = ENOENT inside the backend; the
+	// helper runs on a hooked thread and must leave that thread's errno
+	// as it found it.
+	constexpr int hash_fd = 1402;
+	REQUIRE(bpftime_maps_create(
+			hash_fd, "helper_errno_lookup",
+			bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
+					      BPF_MAP_TYPE_HASH,
+				      .key_size = sizeof(uint32_t),
+				      .value_size = sizeof(uint64_t),
+				      .max_ents = 2,
+				      .flags = 0 }) >= 0);
+	uint32_t absent_key = 9;
+	errno = E2BIG;
+	REQUIRE(bpftime_map_lookup_elem_helper(
+			hash_fd, (uint64_t)(uintptr_t)&absent_key, 0, 0, 0) ==
+		0);
+	REQUIRE(errno == E2BIG);
 
 	bpftime_destroy_global_shm();
 }

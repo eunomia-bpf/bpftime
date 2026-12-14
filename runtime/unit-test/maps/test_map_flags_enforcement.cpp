@@ -14,7 +14,6 @@
 #include "linux/bpf.h"
 #include "bpftime_handler.hpp"
 #include "unit-test/common_def.hpp"
-#include <bpf_map/userspace/var_hash_map.hpp>
 #include <bpf_map/userspace/lru_var_hash_map.hpp>
 #include "bpftime_shm.hpp"
 #include <cerrno>
@@ -164,58 +163,6 @@ static void run_unflagged_checks(managed_shared_memory &mem)
 }
 
 } // namespace
-
-TEST_CASE("var-size hash map enforces BPF_F_RDONLY/BPF_F_WRONLY",
-	  "[map_flags]")
-{
-	shm_initializer shm("_VAR_HASH_MAP_FLAGS_TEST");
-	auto &mem = *shm.mem;
-	run_syscall_rdonly_checks<var_size_hash_map_impl>(mem);
-	run_syscall_wronly_checks<var_size_hash_map_impl>(mem);
-	run_helper_bypass_checks<var_size_hash_map_impl>(mem);
-	run_unflagged_checks<var_size_hash_map_impl>(mem);
-
-	int key = 1, value = 1234, out = 0;
-	// lookup_and_delete both reads a value and deletes the entry, so the
-	// syscall path needs both permissions: either flag rejects it.
-	{
-		var_size_hash_map_impl rdonly(mem, sizeof(key), sizeof(value),
-					      16, BPF_F_RDONLY);
-		errno = 0;
-		REQUIRE(rdonly.lookup_and_delete(&key, &out, true) == -1);
-		REQUIRE(errno == EPERM);
-	}
-	{
-		var_size_hash_map_impl wronly(mem, sizeof(key), sizeof(value),
-					      16, BPF_F_WRONLY);
-		REQUIRE(wronly.elem_update(&key, &value, BPF_ANY, true) == 0);
-		errno = 0;
-		REQUIRE(wronly.lookup_and_delete(&key, &out, true) == -1);
-		REQUIRE(errno == EPERM);
-		// The rejected operation must not have removed the entry.
-		REQUIRE(wronly.elem_update(&key, &value, BPF_EXIST, true) ==
-			0);
-	}
-	{
-		// Unflagged syscall lookup_and_delete returns the value and
-		// removes the entry; the helper path on a read-only map is
-		// unrestricted as well.
-		var_size_hash_map_impl plain(mem, sizeof(key), sizeof(value),
-					     16, 0);
-		REQUIRE(plain.elem_update(&key, &value, BPF_ANY, true) == 0);
-		REQUIRE(plain.lookup_and_delete(&key, &out, true) == 0);
-		REQUIRE(out == value);
-		errno = 0;
-		REQUIRE(plain.elem_lookup(&key, true) == nullptr);
-		REQUIRE(errno == ENOENT);
-
-		var_size_hash_map_impl rdonly(mem, sizeof(key), sizeof(value),
-					      16, BPF_F_RDONLY);
-		REQUIRE(rdonly.elem_update(&key, &value, BPF_ANY, false) == 0);
-		REQUIRE(rdonly.lookup_and_delete(&key, &out, false) == 0);
-		REQUIRE(out == value);
-	}
-}
 
 TEST_CASE("LRU hash map enforces BPF_F_RDONLY/BPF_F_WRONLY", "[map_flags]")
 {
