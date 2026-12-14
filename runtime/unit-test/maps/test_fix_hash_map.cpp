@@ -1,3 +1,4 @@
+#include "unit-test/common_def.hpp"
 #include <bpf_map/bpftime_hash_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -28,7 +29,9 @@ struct shm_cleanup {
 TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 	  "[maps][hash][iteration]")
 {
-	static const char *shm_name = "bpftime_fix_hash_iteration_test";
+	static const std::string shm_name_storage =
+		test_shm_name("bpftime_fix_hash_iteration_test");
+	static const char *shm_name = shm_name_storage.c_str();
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
@@ -57,7 +60,9 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 TEST_CASE("Fixed hash map propagates update flags and failures",
 	  "[maps][hash]")
 {
-	static const char *shm_name = "bpftime_fix_hash_errors_test";
+	static const std::string shm_name_storage =
+		test_shm_name("bpftime_fix_hash_errors_test");
+	static const char *shm_name = shm_name_storage.c_str();
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
@@ -105,7 +110,9 @@ TEST_CASE("Fixed hash map propagates update flags and failures",
 TEST_CASE("Fixed hash map supports inserts, overwrites and reinsertion",
 	  "[maps][hash]")
 {
-	static const char *shm_name = "bpftime_fix_hash_success_test";
+	static const std::string shm_name_storage =
+		test_shm_name("bpftime_fix_hash_success_test");
+	static const char *shm_name = shm_name_storage.c_str();
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 

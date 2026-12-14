@@ -21,7 +21,9 @@
 using namespace boost::interprocess;
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_TEST_ENTERNAL_MAP_SHM";
+static const std::string SHM_NAME_storage =
+	test_shm_name("BPFTIME_TEST_ENTERNAL_MAP_SHM");
+static const char *SHM_NAME = SHM_NAME_storage.c_str();
 static const char *HANDLER_NAME = "my_handler";
 static const int test_map_type = 2000;
 

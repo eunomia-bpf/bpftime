@@ -20,7 +20,9 @@
 using namespace boost::interprocess;
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_PER_CPU_HASH_SHM";
+static const std::string SHM_NAME_storage =
+	test_shm_name("BPFTIME_PER_CPU_HASH_SHM");
+static const char *SHM_NAME = SHM_NAME_storage.c_str();
 
 TEST_CASE("Test basic operations of hash map")
 {
@@ -115,8 +117,10 @@ TEST_CASE("Test basic operations of hash map")
 TEST_CASE("Per-CPU hash helper flags preserve conditional update semantics",
 	  "[maps][percpu_hash][update_flags]")
 {
-	shm_remove remover("BPFTIME_PER_CPU_HASH_FLAGS_SHM");
-	managed_shared_memory mem(create_only, "BPFTIME_PER_CPU_HASH_FLAGS_SHM",
+	const std::string shm_name_storage =
+		test_shm_name("BPFTIME_PER_CPU_HASH_FLAGS_SHM");
+	shm_remove remover(shm_name_storage.c_str());
+	managed_shared_memory mem(create_only, shm_name_storage.c_str(),
 				 20 << 20);
 	per_cpu_hash_map_impl map(mem, sizeof(uint32_t), sizeof(uint64_t), 1);
 	uint32_t key = 1, missing = 2;

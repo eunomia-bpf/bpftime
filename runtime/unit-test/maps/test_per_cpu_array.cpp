@@ -15,7 +15,8 @@
 using namespace boost::interprocess;
 using namespace bpftime;
 
-static const char *SHM_NAME = "_PER_CPU_ARRAY_SHM";
+static const std::string SHM_NAME_storage = test_shm_name("_PER_CPU_ARRAY_SHM");
+static const char *SHM_NAME = SHM_NAME_storage.c_str();
 
 TEST_CASE("Test basic operations of array map")
 {
@@ -95,8 +96,11 @@ TEST_CASE("Test basic operations of array map")
 
 TEST_CASE("Per-CPU maps keep each CPU's value 8-byte aligned, as the bpf syscall does")
 {
-	shm_remove remover("_PER_CPU_STRIDE_SHM");
-	managed_shared_memory mem(create_only, "_PER_CPU_STRIDE_SHM", 1 << 20);
+	const std::string shm_name_storage =
+		test_shm_name("_PER_CPU_STRIDE_SHM");
+	shm_remove remover(shm_name_storage.c_str());
+	managed_shared_memory mem(create_only, shm_name_storage.c_str(),
+				  1 << 20);
 	// Three CPUs of a 4-byte value, each padded to 8 bytes.
 	const uint32_t in[6] = { 10, 0, 11, 0, 12, 0 };
 	uint32_t zero = 0;

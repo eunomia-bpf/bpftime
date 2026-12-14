@@ -11,6 +11,17 @@
 #include <unistd.h>
 #endif
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <unistd.h>
+
+// Shared-memory name for a test segment: the base name plus this process's
+// pid. Two test processes running at once (two CI jobs on one runner, or
+// tests started in parallel) then never open or remove each other's
+// segment, and a segment left behind by a crashed run does not break the
+// next one. Compute it before fork() when a child must open the same segment.
+static inline std::string test_shm_name(const char *base)
+{
+	return std::string(base) + "-" + std::to_string(getpid());
+}
 
 #if defined(__linux__)
 // Number of online processors, with an explicit failure instead of a silent

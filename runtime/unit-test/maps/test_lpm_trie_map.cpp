@@ -229,7 +229,9 @@ TEST_CASE("TLPM Order Independence", "[lpm_trie][kernel_style][tlpm]")
 TEST_CASE("LPM Trie Map vs TLPM Comparison",
 	  "[lpm_trie][kernel_style][comparison]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieComparisonTestShm_v2";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieComparisonTestShm_v2");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 1024 * 1024; // 1MB for large tests
 	const int keysize = 4; // 4 bytes for IPv4-like testing
 
@@ -366,7 +368,9 @@ TEST_CASE("LPM Trie Map vs TLPM Comparison",
 // Test real-world IPv4/IPv6 addresses
 TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieIPTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieIPTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -516,7 +520,9 @@ TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 // Test complex deletion scenarios
 TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieDeleteTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieDeleteTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -661,7 +667,9 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 // Test update flags (BPF_EXIST, BPF_NOEXIST, BPF_ANY)
 TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieUpdateFlagsTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieUpdateFlagsTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -799,7 +807,9 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 // Test full map capacity
 TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieFullMapTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieFullMapTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -964,7 +974,9 @@ static void setup_lpm_mt_test_info(struct lpm_mt_test_info *info,
 // bpf_map_handler
 TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieMultiThreadTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieMultiThreadTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 4 * 1024 * 1024;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1022,7 +1034,9 @@ TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 TEST_CASE("LPM Trie String Iteration",
 	  "[lpm_trie][kernel_style][string_iteration]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieStringIterTestShm";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieStringIterTestShm");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1115,7 +1129,9 @@ struct ipv4_lpm_key {
 
 TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieConstructorTestShm_v2";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieConstructorTestShm_v2");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 1024;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1142,7 +1158,9 @@ TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 
 TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieIPv4TestShm_v2";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieIPv4TestShm_v2");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1285,7 +1303,9 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 
 TEST_CASE("LPM Trie Map Longest Prefix Match", "[lpm_trie_map][lpm]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieLPMTestShm_v2";
+	const std::string SHARED_MEMORY_NAME_storage =
+		test_shm_name("LPMTrieLPMTestShm_v2");
+	const char *SHARED_MEMORY_NAME = SHARED_MEMORY_NAME_storage.c_str();
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
