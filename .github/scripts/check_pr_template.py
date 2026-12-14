@@ -42,11 +42,6 @@ def fingerprint(text: str) -> str:
     return "".join("".join(out).split())[:20]
 
 
-def is_conditional_item(text: str) -> bool:
-    n = norm(text)
-    return n.startswith("if ") or "where applicable" in n
-
-
 def parse_sections(md_text: str) -> list[dict]:
     tokens = MarkdownIt("commonmark").enable("table").parse(md_text)
     sections: list[dict] = []
@@ -115,9 +110,9 @@ def validate_body(template_text: str, body_text: str) -> list[str]:
             ]
             if missing:
                 errors.append(f"Section '## {tpl['heading']}' is missing {len(missing)} required checklist item(s), starting with: {missing[0]!r}")
-            unchecked = [t[:60] for checked, t in sec["tasks"] if not checked and not is_conditional_item(t)]
+            unchecked = [t[:60] for checked, t in sec["tasks"] if not checked]
             if unchecked:
-                errors.append(f"Section '## {tpl['heading']}' has {len(unchecked)} unchecked mandatory checklist item(s), starting with: {unchecked[0]!r}")
+                errors.append(f"Section '## {tpl['heading']}' has {len(unchecked)} unchecked checklist item(s) (check every box and state the reason inline if not applicable), starting with: {unchecked[0]!r}")
     return errors
 
 

@@ -54,6 +54,8 @@
 
 ## Checklist
 
+<!-- Every checkbox must be checked before merge. If a conditional item does not apply, check the box and state the reason inline, e.g. `(N/A: ...)`. -->
+
 - [ ] My code follows the style guidelines and `AGENTS.md` of this project
 - [ ] Single responsibility (one PR, one thing): addresses one independent root cause or cohesive capability without bundling orthogonal changes ("A and B")
 - [ ] Necessity proven: explicitly stated the reproduced problem, why existing OS/library/runtime primitives cannot solve it directly, and exact `prod / test / doc` line deltas with zero extra baggage
