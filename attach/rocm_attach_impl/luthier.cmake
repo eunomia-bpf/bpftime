@@ -8,7 +8,7 @@ set(BPFTIME_LUTHIER_LLVM_SOURCE "" CACHE PATH "Optional matching llvm-project so
 set(BPFTIME_LUTHIER_ARCH "" CACHE STRING "AMDGPU architecture for Luthier, e.g. gfx1201")
 set(BPFTIME_LUTHIER_JOBS 8 CACHE STRING "Parallel jobs for the isolated Luthier build")
 if(NOT BPFTIME_ROCM_ROOT OR NOT BPFTIME_LUTHIER_ARCH)
-  message(FATAL_ERROR "Set BPFTIME_ROCM_ROOT and BPFTIME_LUTHIER_ARCH; see luthier-examples/README.md")
+  message(FATAL_ERROR "Set BPFTIME_ROCM_ROOT and BPFTIME_LUTHIER_ARCH; see example/rocm-luthier/README.md")
 endif()
 set(_llvm "${BPFTIME_ROCM_ROOT}/lib/llvm")
 execute_process(COMMAND "${_llvm}/bin/llvm-config" --version
