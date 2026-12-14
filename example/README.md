@@ -59,6 +59,7 @@ For GPU dynamic attach, `bpftime trace` may extract PTX from the target executab
 Attach uprobe, uretprobe or all syscall tracepoints(currently x86 only) eBPF programs to a process or a group of processes
 
 - [`malloc`](https://github.com/eunomia-bpf/bpftime/tree/master/example/malloc): count the malloc calls in libc by pid. demonstrate how to use the userspace `uprobe` with basic `hashmap`.
+- [`mixed-kernel-user`](https://github.com/eunomia-bpf/bpftime/tree/master/example/mixed-kernel-user): a kernel `kprobe` and a userspace `uprobe` (moved into bpftime by `bpftime_daemon`) count into one shared kernel `hashmap`.
 - [`bashreadline`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bashreadline): Print entered bash commands from running shells.
 - [`sslsniff`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/sslsniff): Trace and print all SSL/TLS connections and raw traffic data.
 - [`funclatency`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/funclatency): Measure function latency distribution.
