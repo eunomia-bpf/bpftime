@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
@@ -503,6 +504,32 @@ static int check_kprobe_verifier(void)
 	int bad_fd = load_kprobe(bad, 4);
 	printf("kprobe_bad_ret=%d\n", bad_fd < 0 ? -1 : 0);
 	printf("kprobe_bad_errno=%d\n", bad_fd < 0 ? errno : 0);
+
+	/* libbpf creates a map, dup3()s it onto a reserved fd and closes the
+	 * original; the program then refers to the reserved fd. */
+	int map_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
+	int reserved = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	int dup_fd = (int)syscall(__NR_dup3, map_fd, reserved, O_CLOEXEC);
+	if (map_fd < 0 || reserved < 0 || dup_fd != reserved)
+		return 2;
+	close(map_fd);
+	struct bpf_insn lookup[] = {
+		/* *(u32 *)(r10 - 4) = 0; r2 = r10 - 4; r1 = map; call 1;
+		 * r0 = 0; exit */
+		{ .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+		  .off = -4 },
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+		  .src_reg = BPF_REG_10 },
+		{ .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_2,
+		  .imm = -4 },
+		{ .code = BPF_LD | BPF_IMM | BPF_DW, .dst_reg = BPF_REG_1,
+		  .src_reg = BPF_PSEUDO_MAP_FD, .imm = dup_fd },
+		{ 0 },
+		{ .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_map_lookup_elem },
+		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
+		{ .code = BPF_JMP | BPF_EXIT },
+	};
+	printf("kprobe_dup_map_ok=%d\n", load_kprobe(lookup, 8) >= 0);
 	return 0;
 }
 

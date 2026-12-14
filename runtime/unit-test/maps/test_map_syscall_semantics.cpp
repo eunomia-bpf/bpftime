@@ -258,6 +258,8 @@ TEST_CASE("BPF_PROG_TYPE_KPROBE programs go through the userspace verifier",
 	REQUIRE(field(result.fields, "kprobe_good_ok") == 1);
 	REQUIRE(field(result.fields, "kprobe_bad_ret") == -1);
 	REQUIRE(field(result.fields, "kprobe_bad_errno") == EINVAL);
+	// A program may refer to a map through the fd libbpf dup3()ed it onto.
+	REQUIRE(field(result.fields, "kprobe_dup_map_ok") == 1);
 }
 #endif
 
