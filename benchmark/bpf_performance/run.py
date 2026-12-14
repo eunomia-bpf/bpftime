@@ -14,6 +14,7 @@ Prints a Markdown table (also appended to $GITHUB_STEP_SUMMARY, and written
 to --markdown when given) and writes the raw numbers to --output as CSV.
 """
 import argparse
+import contextlib
 import csv
 import os
 import platform
@@ -23,6 +24,12 @@ import sys
 import tempfile
 
 import yaml
+
+
+def remove_shm():
+    # A missing segment means there is nothing left to clean up.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove("/dev/shm/bpftime_bpf_performance")
 
 
 def run_one(runner, test, env, args, workdir):
@@ -82,10 +89,7 @@ def main():
             BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"),
         )
         # Each test starts from an empty shared-memory segment.
-        try:
-            os.remove("/dev/shm/bpftime_bpf_performance")
-        except FileNotFoundError:
-            pass
+        remove_shm()
         bpftime_ns, bpftime_err = run_one(
             runner, dict(test, program_type="sockops"), env, args, bin_dir)
         kernel_ns, kernel_err = (None, "not run")
@@ -94,10 +98,7 @@ def main():
         results.append((name, kernel_ns, kernel_err, bpftime_ns, bpftime_err))
         print(f"{name}: kernel={kernel_ns} bpftime={bpftime_ns} {bpftime_err}",
               file=sys.stderr, flush=True)
-    try:
-        os.remove("/dev/shm/bpftime_bpf_performance")
-    except FileNotFoundError:
-        pass
+    remove_shm()
 
     with open(args.output, "w", newline="") as f:
         w = csv.writer(f)
