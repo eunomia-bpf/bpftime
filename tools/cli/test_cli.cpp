@@ -27,6 +27,8 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -284,5 +286,48 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 	} else {
 		CHECK(WEXITSTATUS(status) == 1);
 		CHECK(output.find("Library not found") != std::string::npos);
+	}
+}
+
+// `bpftime attach` must not deadlock a target whose main thread is inside
+// malloc() (#860). Frida's loader called pthread_create() on that thread and
+// waited forever on the glibc arena lock the thread itself held.
+TEST_CASE("attach does not hang a target that is allocating", "[cli][attach]")
+{
+	auto *progress = static_cast<volatile unsigned long *>(
+		mmap(nullptr, sizeof(long), PROT_READ | PROT_WRITE,
+		     MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+	REQUIRE(progress != MAP_FAILED);
+	pid_t target = fork();
+	REQUIRE(target >= 0);
+	if (target == 0) {
+		prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);
+		std::thread([] {
+			for (;;)
+				usleep(100000);
+		}).detach();
+		for (;;) {
+			void *volatile p = calloc(1, 24);
+			free(p);
+			++*progress;
+		}
+	}
+	struct reaper {
+		pid_t pid;
+		~reaper()
+		{
+			kill(pid, SIGKILL);
+			waitpid(pid, nullptr, 0);
+		}
+	} reap{ target };
+	const std::string attach = std::string("timeout 30 ") +
+				   BPFTIME_CLI_BINARY + " attach " +
+				   std::to_string(target) + " >/dev/null 2>&1";
+	for (int i = 0; i < 20; i++) {
+		INFO("attach " << i);
+		CHECK(std::system(attach.c_str()) == 0);
+		unsigned long before = *progress;
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		REQUIRE(*progress != before);
 	}
 }

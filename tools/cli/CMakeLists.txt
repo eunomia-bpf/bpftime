@@ -1,6 +1,7 @@
 add_executable(
     bpftime-cli-cpp
     main.cpp
+    ptrace_inject.cpp
 )
 
 set_target_properties(bpftime-cli-cpp PROPERTIES OUTPUT_NAME "bpftime")
@@ -12,7 +13,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
   target_compile_definitions(bpftime_cli_tool_tests PRIVATE
     BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
     BPFTIME_SYSCALL_SERVER_LIBRARY="$<TARGET_FILE:bpftime-syscall-server>")
-  add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
+  add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server
+    bpftime-agent)
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
 endif()
 

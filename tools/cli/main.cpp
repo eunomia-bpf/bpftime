@@ -1,5 +1,6 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_agent_ipc.hpp"
+#include "ptrace_inject.hpp"
 #include <bpftime_logger.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <cerrno>
@@ -284,6 +285,16 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 
 static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 {
+	// Frida's loader can deadlock a target that is inside malloc() (#860);
+	// it is used only where the ptrace injector does not apply.
+	switch (bpftime::cli::inject_by_ptrace(pid, inject_path, arg)) {
+	case bpftime::cli::ptrace_inject_result::injected:
+		return 0;
+	case bpftime::cli::ptrace_inject_result::failed:
+		return 1;
+	case bpftime::cli::ptrace_inject_result::unsupported:
+		break;
+	}
 	spdlog::info("Injecting to {}", pid);
 	frida_init();
 	auto injector = frida_injector_new();
