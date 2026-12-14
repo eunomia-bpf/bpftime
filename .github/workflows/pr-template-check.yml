@@ -1,0 +1,36 @@
+name: PR Template Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-template-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-template-check:
+    name: PR Template AST Check
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install markdown-it-py
+        run: python3 -m pip install --quiet markdown-it-py
+
+      - name: Validate PR description against template
+        run: |
+          python3 .github/scripts/check_pr_template.py \
+            --template .github/pull_request_template.md \
+            --github-event "$GITHUB_EVENT_PATH"
