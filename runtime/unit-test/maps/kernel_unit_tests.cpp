@@ -52,7 +52,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	auto &mem = *shm.mem;
 
 	long long key, next_key, first_key, value;
-	fix_size_hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
 	key = 1;
 	value = 1234;
 	/* Insert key=1 element. */
@@ -154,7 +154,7 @@ static void test_hashmap_sizes(std::string memory_name = SHM_NAME,
 
 	for (i = 1; i <= 512; i <<= 1)
 		for (j = 1; j <= 1 << 18; j <<= 1) {
-			fix_size_hash_map_impl map(mem, 2, i, j);
+			hash_map_impl map(mem, 2, i, j);
 			usleep(10);
 		}
 }
@@ -296,7 +296,7 @@ TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
 }
 
 #define VALUE_SIZE 3
-static inline void fill_hashmap(fix_size_hash_map_impl &map, int max_entries)
+static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 {
 	int i, ret;
 	long long key, value[VALUE_SIZE] = {};
@@ -318,7 +318,7 @@ static void test_hashmap_walk(std::string memory_name = SHM_NAME,
 	long long key, value[VALUE_SIZE], next_key;
 	bool next_key_valid = true;
 
-	fix_size_hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
 	fill_hashmap(map, max_entries);
 
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
@@ -530,7 +530,7 @@ TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 	} key;
 	int i, value;
 
-	fix_size_hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
@@ -609,7 +609,7 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 #define DO_UPDATE 1
 #define DO_DELETE 0
 
-static int map_update_retriable(fix_size_hash_map_impl &map, const void *key,
+static int map_update_retriable(hash_map_impl &map, const void *key,
 				const void *value, int flags, int attempts,
 				std::mutex &lock)
 {
@@ -634,7 +634,7 @@ static int map_update_retriable(fix_size_hash_map_impl &map, const void *key,
 	return 0;
 }
 
-static int map_delete_retriable(fix_size_hash_map_impl &map, const void *key,
+static int map_delete_retriable(hash_map_impl &map, const void *key,
 				int attempts, std::mutex &lock)
 {
 	int delay = rand() % MIN_DELAY_RANGE_US;
@@ -659,7 +659,7 @@ static int map_delete_retriable(fix_size_hash_map_impl &map, const void *key,
 }
 
 static void test_update_delete(unsigned int fn, int do_update,
-			       fix_size_hash_map_impl &map,
+			       hash_map_impl &map,
 			       const char *shm_name, std::mutex &lock)
 {
 	int i, key, value, err;
@@ -698,7 +698,7 @@ TEST_CASE("test_map_parallel (kernel)", "[kernel][large_memory]")
 
 	int i, key = 0, value = 0, j = 0;
 
-	fix_size_hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
 	std::mutex lock;
 again:
 	/* Use the same fd in children to add elements to this map:
