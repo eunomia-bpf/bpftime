@@ -38,9 +38,9 @@ typedef int gboolean;
 #include <cstdint>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <link.h>
 #include <sys/mman.h>
 #ifdef __linux__
+#include <link.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "bpftime_agent_ipc.hpp"
@@ -182,6 +182,7 @@ static agent_control_fn_t find_other_loaded_agent_control()
 	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0) {
 		self_name = self_info.dli_fname;
 	}
+#ifdef __linux__
 	struct FindCtx {
 		const char *self_name;
 		agent_control_fn_t found;
@@ -211,6 +212,10 @@ static agent_control_fn_t find_other_loaded_agent_control()
 		&ctx);
 
 	return ctx.found;
+#else
+	(void)self_name;
+	return nullptr;
+#endif
 }
 
 #ifdef __linux__
@@ -469,6 +474,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 				    gboolean *stay_resident);
 extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident);
 
+#ifdef __linux__
 static void initialize_preloaded_agent()
 {
 	int stay_resident = 0;
@@ -506,6 +512,7 @@ extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
 	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
 		    stack_end);
 }
+#endif
 // Simple "k=v" pairs separated by ';', space or tab. Each pair is split at
 // the first '=' and passed to the callback in original order; a callback
 // returning false stops the iteration.
@@ -928,6 +935,57 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 	install_agent_bootstrap_logger();
 	return configure_rocm_profiler(version, client, initialize_rocm_agent,
 				       finalize_rocm_agent);
+}
+#endif
+
+#ifdef __APPLE__
+// Stack-only, single-shot SHM probe matching Boost.Interprocess on Darwin
+// (/tmp/boost_interprocess/<name>). Preserves errno and stays inert if absent.
+static bool darwin_global_shm_ready_once() noexcept
+{
+	const int saved_errno = errno;
+	char path[320];
+	const char *name = get_global_shm_name();
+	bool ready = false;
+	if (name != nullptr && name[0] != '\0') {
+		int n = snprintf(path, sizeof(path),
+				 "/tmp/boost_interprocess/%s", name);
+		if (n > 0 && static_cast<size_t>(n) < sizeof(path))
+			ready = (access(path, F_OK) == 0);
+	}
+	errno = saved_errno;
+	return ready;
+}
+
+static void darwin_detach_at_process_exit_safe() noexcept
+{
+	try {
+		const pid_t init_pid =
+			agent_init_pid.load(std::memory_order_acquire);
+		if (init_pid == 0 || getpid() != init_pid)
+			return;
+		quiesce_agent_for_process_exit();
+	} catch (...) {
+	}
+}
+
+// Darwin has no __libc_start_main; dyld runs this constructor after initial
+// images are mapped. Stays synchronous, non-blocking, and inert without SHM.
+__attribute__((constructor)) static void bpftime_darwin_agent_entry()
+{
+	try {
+		if (agent::should_skip_agent_process())
+			return;
+		if (!darwin_global_shm_ready_once())
+			return;
+		int stay_resident = 0;
+		injected_with_frida = false;
+		bpftime_agent_main_impl("", &stay_resident);
+		if (std::atexit(darwin_detach_at_process_exit_safe) != 0)
+			SPDLOG_WARN(
+				"Unable to register bpftime process-exit cleanup");
+	} catch (...) {
+	}
 }
 #endif
 
