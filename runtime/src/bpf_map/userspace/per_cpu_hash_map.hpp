@@ -17,6 +17,7 @@ template <bool Lru> class basic_per_cpu_hash_map_impl {
 	basic_bpftime_hash_map<Lru> impl;
 	uint32_t value_size;
 	int ncpu;
+	int slot_count;
 	// Per-CPU values are 8-byte aligned, the layout the bpf syscall uses.
 	uint32_t stride() const { return (value_size + 7U) & ~7U; }
 
@@ -28,7 +29,7 @@ template <bool Lru> class basic_per_cpu_hash_map_impl {
 			      uint32_t max_entries);
 	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
-			      uint32_t max_entries, int ncpu);
+			      uint32_t max_entries, int ncpu, int slot_count = 0);
 	void *elem_lookup(const void *key);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);

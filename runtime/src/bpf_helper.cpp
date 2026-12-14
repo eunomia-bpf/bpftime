@@ -899,6 +899,9 @@ uint64_t bpf_get_current_uid_gid(uint64_t, uint64_t, uint64_t, uint64_t,
 
 uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	auto now = std::chrono::steady_clock::now();
 	auto ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
 	return ns.time_since_epoch().count();
@@ -1213,6 +1216,9 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 				 uint64_t)
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	struct timespec ts;
 #if __APPLE__
 	clock_gettime(CLOCK_MONOTONIC, &ts); // or CLOCK_MONOTONIC_RAW
@@ -1391,6 +1397,228 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 	}
 }
 
+static thread_local uint32_t current_tail_call_depth = 0;
+
+scoped_async_tail_call_depth::scoped_async_tail_call_depth(
+	uint32_t depth) noexcept
+	: prev_depth(current_tail_call_depth)
+{
+	current_tail_call_depth = depth;
+}
+
+scoped_async_tail_call_depth::~scoped_async_tail_call_depth() noexcept
+{
+	current_tail_call_depth = prev_depth;
+}
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+static std::atomic<uint32_t> async_tc_fork_gen{ 1 };
+static const int async_tc_atfork = pthread_atfork(
+	nullptr, nullptr, [] { async_tc_fork_gen.fetch_add(1); });
+
+static bool async_tc_parse_hex(const char *&p, uintptr_t &out) noexcept
+{
+	uintptr_t v = 0;
+	const char *s = p;
+	for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p)
+		v = (v << 4) | (*p <= '9' ? uintptr_t(*p - '0') : uintptr_t(*p - 'a' + 10));
+	out = v;
+	return p != s;
+}
+
+// Raw-syscall /proc/self/maps scan for sp's readable VMA (zero malloc/locks,
+// cached per thread) so bounded stack snapshots never fault past stack top.
+static bool async_tc_find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi,
+				 bool &is_main) noexcept
+{
+	int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char buf[4096], line[160];
+	size_t lp = 0;
+	for (ssize_t n; (n = syscall(SYS_read, fd, buf, sizeof(buf))) > 0;) {
+		for (ssize_t i = 0; i < n; ++i) {
+			if (buf[i] != '\n') {
+				if (lp + 1 < sizeof(line))
+					line[lp++] = buf[i];
+				continue;
+			}
+			line[lp] = '\0';
+			const size_t len = lp;
+			lp = 0;
+			const char *p = line;
+			uintptr_t s = 0, e = 0;
+			if (async_tc_parse_hex(p, s) && *p++ == '-' &&
+			    async_tc_parse_hex(p, e) && *p++ == ' ' &&
+			    *p == 'r' && sp >= s && sp < e) {
+				lo = s;
+				hi = e;
+				is_main = len >= 7 && memcmp(line + len - 7, "[stack]", 7) == 0;
+				syscall(SYS_close, fd);
+				return true;
+			}
+		}
+	}
+	syscall(SYS_close, fd);
+	return false;
+}
+
+static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
+					int idx, const void *next_ctx,
+					size_t next_size) noexcept
+{
+	auto *ring = bpftime::shm_holder.global_shared_memory
+			     .get_async_tail_call_ring();
+	if (!ring || bpftime::current_perf_sample_override || !prog)
+		return false;
+	const uint8_t af = prog->get_async_flags(
+		ring->prog_array_gen.load(std::memory_order_acquire));
+	if (!(af & bpftime::ASYNC_FLAG_CHAIN_OK))
+		return false;
+	const uint16_t mask = ring->match_rule_mask(prog->prog_name(), idx);
+	if (mask == 0)
+		return false;
+	bool trigger = false;
+	for (uint32_t m = mask; m != 0; m &= (m - 1)) {
+		const uint32_t r = static_cast<uint32_t>(__builtin_ctz(m));
+		uint8_t &hits = bpftime_async_tail_call_hit_slot(r);
+		if (hits < 255)
+			++hits;
+		if (hits >= ring->rules[r].nth)
+			trigger = true;
+	}
+	if (!trigger || !bpftime::bpftime_try_offload_async_exec(
+				prog, next_ctx, next_size,
+				static_cast<uint8_t>(current_tail_call_depth),
+				af))
+		return false;
+	bpftime::current_thread_tail_call_ret = 0;
+	return true;
+}
+} // namespace
+} // extern "C"
+
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
+				    const void *next_ctx, size_t next_size,
+				    uint8_t tail_call_depth,
+				    uint8_t af) noexcept
+{
+	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	if (!ring || current_perf_sample_override || !prog ||
+	    prog->get_prog_fd() < 0 || !(af & ASYNC_FLAG_CHAIN_OK) ||
+	    next_size > bpftime_async_tail_call_ring::MAX_CTX_BYTES)
+		return false;
+
+	struct thread_info {
+		uint32_t gen;
+		int pid, tid;
+		uintptr_t lo, hi;
+		bool vma_failed;
+	};
+	static __thread thread_info ti __attribute__((tls_model("initial-exec"))) = {};
+	static __thread bool in_push __attribute__((tls_model("initial-exec"))) = false;
+	if (in_push)
+		return false;
+	in_push = true;
+	const int saved_errno = errno;
+	const uint32_t gen = async_tc_fork_gen.load(std::memory_order_relaxed);
+	if (async_tc_atfork != 0 || ti.gen != gen) {
+		ti = { gen, (int)syscall(SYS_getpid), (int)syscall(SYS_gettid),
+		       0, 0, false };
+	}
+
+	const int slot_idx = bpftime_claim_or_get_async_slot();
+	if (slot_idx < 0 ||
+	    ring->slots[slot_idx].ready.load(std::memory_order_relaxed) != 0) {
+		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		errno = saved_errno;
+		in_push = false;
+		return false;
+	}
+	auto &slot = ring->slots[slot_idx];
+	if (next_ctx && next_size > 0)
+		memcpy(slot.ctx_buf, next_ctx, next_size);
+	slot.ctx_len = static_cast<uint32_t>(next_size);
+	slot.target_prog_fd = prog->get_prog_fd();
+	slot.pid = ti.pid;
+	slot.tid = ti.tid;
+	slot.tail_call_depth = tail_call_depth;
+	slot.ktime_ns = bpftime_ktime_get_ns(0, 0, 0, 0, 0);
+	slot.comm[0] = '\0';
+	(void)bpftime_get_current_comm(
+		reinterpret_cast<uint64_t>(slot.comm), sizeof(slot.comm), 0, 0, 0);
+	uint64_t cookie = 0;
+	slot.has_cookie = bpftime_get_current_thread_cookie(&cookie) ? 1 : 0;
+	slot.attach_cookie = slot.has_cookie ? cookie : 0;
+	slot.func_ip = attach::current_thread_attach_func_ip;
+
+	uint64_t fsbase = 0, sp = 0;
+#if defined(__x86_64__)
+	__asm__ volatile("mov %%fs:0, %0" : "=r"(fsbase));
+	constexpr size_t sp_off = 19 * 8;
+#else
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(fsbase));
+	constexpr size_t sp_off = 31 * 8;
+#endif
+	slot.fsbase = fsbase;
+	uint32_t stack_len = 0;
+	if ((af & ASYNC_FLAG_STACK_SNAP) && ring->max_stack_bytes > 0 &&
+	    next_size >= sp_off + 8) {
+		memcpy(&sp, slot.ctx_buf + sp_off, 8);
+		if (sp != 0) {
+			uintptr_t copy_hi = (sp >= ti.lo && sp < ti.hi) ? ti.hi : 0;
+			if (!copy_hi && !ti.vma_failed) {
+				uintptr_t vlo = 0, vhi = 0;
+				bool is_main = false;
+				if (async_tc_find_sp_vma(sp, vlo, vhi, is_main) &&
+				    ((fsbase > sp && fsbase <= vhi &&
+				      (fsbase - sp) <= (64ULL << 20)) ||
+				     is_main)) {
+					ti.lo = vlo;
+					ti.hi = (fsbase > sp && fsbase <= vhi &&
+						 (fsbase - sp) <= (64ULL << 20)) ?
+							static_cast<uintptr_t>(fsbase) : vhi;
+					copy_hi = ti.hi;
+				} else {
+					ti.vma_failed = true;
+				}
+			}
+			if (copy_hi > sp) {
+				stack_len = static_cast<uint32_t>(std::min<size_t>(
+					copy_hi - sp, ring->max_stack_bytes));
+				memcpy(ring->stack_buf(static_cast<uint32_t>(slot_idx)),
+				       reinterpret_cast<const void *>(sp), stack_len);
+			}
+		}
+	}
+	slot.stack_rsp = sp;
+	slot.stack_len = stack_len;
+	slot.executing = 0;
+	slot.ready.store(1, std::memory_order_release);
+	ring->enqueued.fetch_add(1, std::memory_order_relaxed);
+	errno = saved_errno;
+	in_push = false;
+	return true;
+}
+} // namespace bpftime
+#else
+} // extern "C"
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *, const void *, size_t,
+				    uint8_t, uint8_t) noexcept
+{
+	return false;
+}
+} // namespace bpftime
+#endif
+extern "C" {
+
 uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 {
 	int fd = (int)prog_array;
@@ -1411,8 +1639,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 
 	if (bpftime_is_prog_fd(to_call_fd)) {
 		constexpr uint32_t MAX_TAIL_CALL_CNT = 32;
-		static thread_local uint32_t tail_call_depth = 0;
-		if (tail_call_depth >= MAX_TAIL_CALL_CNT) {
+		if (current_tail_call_depth >= MAX_TAIL_CALL_CNT) {
 			SPDLOG_ERROR("tail call depth limit exceeded");
 			return -1;
 		}
@@ -1427,7 +1654,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 			{
 				depth--;
 			}
-		} guard(tail_call_depth);
+		} guard(current_tail_call_depth);
 
 		bpftime::bpftime_prog *prog = nullptr;
 		try {
@@ -1443,6 +1670,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 			fallback.emplace(handler.insns.data(), handler.insns.size(),
 					 handler.name.c_str());
 			prog = &*fallback;
+			prog->set_prog_fd(to_call_fd);
 			if (bpftime::load_prog_and_helpers(
 				    prog,
 				    bpftime::bpftime_get_runtime_config()) < 0)
@@ -1467,6 +1695,11 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 		if (next_context == context)
 			bpftime_prepare_tail_call_context(context, ctx);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+		if (try_offload_async_tail_call(prog, idx, next_context,
+						next_size))
+			return 0;
+#endif
 		uint64_t retval = 0;
 		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {
@@ -1509,6 +1742,9 @@ uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
 {
 	if (auto *signal_ctx = bpftime::attach::current_signal_callback)
 		return signal_ctx->cookie.value_or(0);
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->has_cookie)
+		return ov->attach_cookie;
 	uint64_t cookie;
 	if (bpftime_get_current_thread_cookie(&cookie)) {
 		SPDLOG_DEBUG("Get cookie: {}", cookie);
@@ -1523,6 +1759,9 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
 	if (auto *ctx = bpftime::attach::current_signal_callback)
 		return ctx->function_ip;
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->func_ip != 0)
+		return ov->func_ip;
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 

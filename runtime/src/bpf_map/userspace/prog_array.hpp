@@ -34,6 +34,17 @@ class prog_array_map_impl {
 	long elem_delete(const void *key);
 
 	int map_get_next_key(const void *key, void *next_key);
+
+	const i32_vec &entries() const noexcept { return data; }
+	static constexpr int32_t INVALID_ENTRY = -1;
+	static constexpr bool is_userspace_prog_fd_entry(int32_t v) noexcept
+	{
+		return v < INVALID_ENTRY;
+	}
+	static constexpr int decode_userspace_prog_fd(int32_t v) noexcept
+	{
+		return -v - 2;
+	}
 };
 } // namespace bpftime
 #endif

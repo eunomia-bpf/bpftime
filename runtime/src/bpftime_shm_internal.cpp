@@ -3,6 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "base_attach_impl.hpp"
 #include "handler/map_handler.hpp"
@@ -902,9 +903,139 @@ bool bpftime_shm::is_exist_fake_fd(int fd) const
 	return manager->is_allocated(fd);
 }
 
+void bpftime_shm::init_async_tail_call(bool find_or_create)
+{
+	const auto &cfg = get_runtime_config();
+	if (!vcpu_locks || cfg.async_tail_call_rules[0] == '\0')
+		return;
+	bpftime_async_tail_call_ring::rule tmp[bpftime_async_tail_call_ring::MAX_RULES];
+	if (bpftime_async_tail_call_ring::parse_rules(
+		    cfg.async_tail_call_rules, tmp,
+		    bpftime_async_tail_call_ring::MAX_RULES) == 0)
+		return;
+	uint32_t cap = 16;
+	while ((cap << 1) <= std::min(cfg.async_tail_call_queue_size,
+				      bpftime_async_tail_call_ring::MAX_CAPACITY))
+		cap <<= 1;
+	async_tail_call_ring =
+		find_or_create ?
+			shm_find_or_construct<bpftime_async_tail_call_ring>(
+				segment, "bpftime_async_tail_call_ring",
+				segment, vcpu_locks->ncpu, cap,
+				cfg.async_tail_call_stack_size,
+				cfg.async_tail_call_rules) :
+			shm_construct<bpftime_async_tail_call_ring>(
+				segment, "bpftime_async_tail_call_ring",
+				segment, vcpu_locks->ncpu, cap,
+				cfg.async_tail_call_stack_size,
+				cfg.async_tail_call_rules);
+	SPDLOG_INFO("Async exec enabled: rules='{}' ({}), queue={}, stack={}B, real_ncpu={}",
+		    cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
+		    async_tail_call_ring->capacity,
+		    async_tail_call_ring->max_stack_bytes, vcpu_locks->ncpu);
+}
+
+uint8_t bpftime_shm::compute_prog_async_flags(
+	const bpftime_prog &prog) const noexcept
+{
+	if (!manager || !async_tail_call_ring)
+		return 0;
+	const size_t n = manager->size();
+	const int self_fd = prog.get_prog_fd();
+	if (self_fd < 0 || static_cast<size_t>(self_fd) >= n ||
+	    !manager->is_allocated(self_fd) ||
+	    !std::holds_alternative<bpf_prog_handler>(
+		    manager->get_handler(self_fd)))
+		return 0;
+	const auto &self_h =
+		std::get<bpf_prog_handler>(manager->get_handler(self_fd));
+	const uint8_t bits = prog.get_async_audit_bits();
+	const bool self_ok = (bits & ASYNC_AUDIT_ELIGIBLE) != 0;
+	bool chain_ok = true, has_tc_match = false;
+	if (bits & ASYNC_AUDIT_TAIL_CALL) {
+		int wl[16];
+		size_t head = 0, tail = 0;
+		auto scan_insns = [&](const ebpf_inst *ins, size_t cnt) {
+			for (size_t k = 0; k < cnt; ++k) {
+				if (ins[k].code != 0x18)
+					continue;
+				const int fd = ins[k].src_reg == 1 ? ins[k].imm : -1;
+				++k;
+				if (fd < 0 || static_cast<size_t>(fd) >= n ||
+				    !manager->is_allocated(fd))
+					continue;
+				const auto &h = manager->get_handler(fd);
+				if (!std::holds_alternative<bpf_map_handler>(h) ||
+				    !std::get<bpf_map_handler>(h).try_get_prog_array_impl())
+					continue;
+				bool seen = false;
+				for (size_t i = 0; i < tail; ++i)
+					seen |= (wl[i] == fd);
+				if (!seen) {
+					if (tail < 16)
+						wl[tail++] = fd;
+					else
+						chain_ok = false;
+				}
+			}
+		};
+		scan_insns(self_h.insns.data(), self_h.insns.size());
+		if (tail == 0)
+			chain_ok = false;
+		while (head < tail && chain_ok) {
+			const auto *pa = std::get<bpf_map_handler>(
+						 manager->get_handler(wl[head++]))
+						 .try_get_prog_array_impl();
+			if (!pa)
+				continue;
+			const auto &ents = pa->entries();
+			for (size_t idx = 0; idx < ents.size(); ++idx) {
+				const int32_t e = ents[idx];
+				if (e == prog_array_map_impl::INVALID_ENTRY)
+					continue;
+				const int pfd =
+					prog_array_map_impl::is_userspace_prog_fd_entry(e) ?
+						prog_array_map_impl::decode_userspace_prog_fd(e) : -1;
+				if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
+				    !manager->is_allocated(pfd) ||
+				    !std::holds_alternative<bpf_prog_handler>(
+					    manager->get_handler(pfd))) {
+					chain_ok = false;
+					break;
+				}
+				const auto &ph = std::get<bpf_prog_handler>(
+					manager->get_handler(pfd));
+				const uint8_t eb = bpftime_audit_async_insns(
+					ph.insns.data(), ph.insns.size());
+				if (!(eb & ASYNC_AUDIT_ELIGIBLE)) {
+					chain_ok = false;
+					break;
+				}
+				if (async_tail_call_ring->match_rule_mask(
+					    ph.name.c_str(), static_cast<int32_t>(idx)) != 0)
+					has_tc_match = true;
+				if (eb & ASYNC_AUDIT_TAIL_CALL)
+					scan_insns(ph.insns.data(), ph.insns.size());
+			}
+		}
+	}
+	uint8_t flags = (self_ok && chain_ok ? ASYNC_FLAG_CHAIN_OK : 0) |
+			(chain_ok && has_tc_match ? ASYNC_FLAG_TAIL_CALL : 0);
+	if ((flags & ASYNC_FLAG_CHAIN_OK) &&
+	    async_tail_call_ring->matches_entry(prog.prog_name()))
+		flags |= ASYNC_FLAG_ENTRY;
+	if ((bits & ASYNC_AUDIT_NEEDS_STACK) &&
+	    (self_h.type == bpf_prog_type::BPF_PROG_TYPE_KPROBE ||
+	     self_h.type == bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT))
+		flags |= ASYNC_FLAG_STACK_SNAP;
+	return flags;
+}
+
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {
+	// Warm the possible-CPU cache once outside BPF hot paths.
+	(void)bpftime_possible_cpus();
 	// Get the config from env because the shared memory is not initialized
 	auto config = construct_runtime_config_from_env();
 	size_t memory_size = config.shm_memory_size;
@@ -958,6 +1089,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				"likely uses an older layout, so BPF programs see "
 				"the real CPU");
 		}
+		async_tail_call_ring =
+			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
+				       "bpftime_async_tail_call_ring")
+				.first;
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
 		   type == shm_open_type::SHM_CREATE_ONLY) {
@@ -993,6 +1128,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		init_async_tail_call(true);
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
 		SPDLOG_DEBUG(
@@ -1028,6 +1164,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		init_async_tail_call(false);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm
@@ -1385,8 +1522,23 @@ bpftime::bpftime_shm::~bpftime_shm()
 		set_enable_mock(false);
 	} catch (...) {
 	}
-	// The segment goes away with this object; leases must not touch it.
+	// The segment goes away with this object; clear every segment-backed
+	// pointer so a destroyed union member never leaves dangling addresses.
+	local_runtime_config.reset();
+	manager = nullptr;
+	runtime_config = nullptr;
+	injected_pids = nullptr;
+	alive_syscall_server_pids = nullptr;
+	epoch_state = nullptr;
 	vcpu_locks = nullptr;
+	async_tail_call_ring = nullptr;
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+	cuda_comm_shared_mem = nullptr;
+#endif
+#if BPFTIME_ENABLE_MPK
+	is_mpk_init = false;
+	pkey = 0;
+#endif
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
@@ -1396,6 +1548,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	if (!cuda_host_memory_registered) {
 		return;
 	}
+	cuda_host_memory_registered = false;
 	cudaError_t err = cudaHostUnregister(base_addr);
 	// Use fprintf here to avoid spdlog de-initialized issues
 	if (err != cudaSuccess) {

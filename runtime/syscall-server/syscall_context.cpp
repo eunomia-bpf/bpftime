@@ -992,6 +992,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		// EPERM for a write-only map's fd read, EINVAL for a null key).
 		// Only default to ENOENT when it left errno untouched, which the
 		// handle_sysbpf prologue's `errno = 0` exposes.
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
+		}
 		errno = 0;
 		auto value_ptr = bpftime_map_lookup_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
@@ -1039,6 +1044,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
+		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
 		}
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
@@ -1137,6 +1147,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
+		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
 		}
 		return (long)(uintptr_t)bpftime_map_get_next_key(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
@@ -1733,6 +1748,10 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 			if (has_software_perf_clock_events_.load(
 				    std::memory_order_acquire)) {
 				bpftime::get_software_perf_sampler().poll();
+			} else if (bpftime::shm_holder.global_shared_memory
+					   .has_async_tail_call_ring()) {
+				bpftime::get_software_perf_sampler()
+					.drain_async_tail_calls();
 			}
 			int kernel_result =
 				orig_epoll_wait_fn(epfd, evt, maxevents, 0);

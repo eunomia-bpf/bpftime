@@ -165,6 +165,10 @@ struct perf_sample_override {
 	const uint8_t *stack_data = nullptr;
 	size_t stack_len = 0;
 	const char *comm = nullptr;
+	uint64_t ktime_ns = 0;
+	bool has_cookie = false;
+	uint64_t attach_cookie = 0;
+	uint64_t func_ip = 0;
 };
 
 extern thread_local const perf_sample_override *current_perf_sample_override;
