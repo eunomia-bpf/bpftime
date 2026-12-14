@@ -74,7 +74,7 @@ static const u64 (*bpf_get_block_dim)(u64 *x, u64 *y, u64 *z) = (void *)504;
 static const u64 (*bpf_get_thread_idx)(u64 *x, u64 *y, u64 *z) = (void *)505;
 
 SEC("kprobe/timed_work_kernel")
-int BPF_KPROBE(timed_work_kernel_enter)
+int BPF_KPROBE(cuda__work_enter)
 {
 	u64 block_x, block_y, block_z;
 	bpf_get_block_idx(&block_x, &block_y, &block_z);
@@ -92,7 +92,7 @@ int BPF_KPROBE(timed_work_kernel_enter)
 }
 
 SEC("kretprobe/timed_work_kernel")
-int BPF_KRETPROBE(timed_work_kernel_exit)
+int BPF_KRETPROBE(cuda__work_exit)
 {
 	u64 block_x, block_y, block_z;
 	bpf_get_block_idx(&block_x, &block_y, &block_z);
