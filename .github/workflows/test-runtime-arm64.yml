@@ -95,3 +95,11 @@ jobs:
         run: |
           cmake --build build --target bpftime_seccomp_failure_tests -j2
           ctest --test-dir build -R seccomp --output-on-failure
+      - name: Build and preload the text-segment transformer
+        # The syscall trampoline is x86_64 only. The library and its link
+        # check must still link here, or preloading it kills the host process.
+        run: |
+          cmake --build build --target bpftime_lto_link_check bpftime_text_segment_transformer -j2
+          lib="$PWD/build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
+          test -f "$lib"
+          LD_PRELOAD="$lib" /bin/true

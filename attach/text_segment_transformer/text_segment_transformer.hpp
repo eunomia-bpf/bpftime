@@ -16,6 +16,7 @@ namespace bpftime
 	// behavior instead of terminating it.
 bool setup_syscall_tracer();
 // Get current callback function when a syscall was invoked. Default to be a function that directly calls the syscall
+// (nullptr on architectures without a trampoline)
 syscall_hooker_func_t get_call_hook();
 // Set the syscall callback function
 void set_call_hook(syscall_hooker_func_t hook);
