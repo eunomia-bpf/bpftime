@@ -35,6 +35,15 @@ def main():
     compiler = sys.argv[2]
     env = dict(os.environ, BPFTIME_VM_NAME="llvm", SPDLOG_LEVEL="info")
     failures = 0
+    for invalid in ("2junk", "abc", "2147483648", "0x10"):
+        result = subprocess.run(
+            [cli, "load", "missing.o", invalid], env=env,
+            capture_output=True, text=True, timeout=10,
+        )
+        # Argument errors print usage before any object or shared memory access.
+        if result.returncode != 1 or "Usage:" not in result.stderr:
+            print(f"FAIL: load accepted invalid ID {invalid}", file=sys.stderr)
+            failures += 1
     with tempfile.TemporaryDirectory(prefix="bpftime-aot-run-") as directory:
         work = Path(directory)
         source = work / "fixture.c"
