@@ -305,6 +305,8 @@ bpftime-aot compile -o output/
 bpftime-aot load output/program.o 0
 ```
 
+The object that `load` stores is used by `bpftimetool run <id> <input> type AOT`. Agents do not use it yet: a program attached in a traced process is always built from its bytecode (`bpf_attach_ctx::instantiate_prog_handler_at` reads `insns` and ignores the stored object) and JIT-compiled, or interpreted with `BPFTIME_DISABLE_JIT`, so precompiling does not remove the JIT cost at agent start-up. Running stored AOT objects in agents is tracked in [#155](https://github.com/eunomia-bpf/bpftime/issues/155).
+
 ## Development and Testing Tools
 
 ### ARM64 Build Testing
