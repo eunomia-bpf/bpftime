@@ -92,3 +92,23 @@ TEST_CASE("xdp_adjust_head: relocation that does not fit is rejected", "[xdp]")
 	 * must be moved there; relocating 60 bytes would run past buffer_end. */
 	REQUIRE(bpftime_xdp_adjust_head(&xdp, -16) == -EINVAL);
 }
+
+extern "C" long bpftime_xdp_adjust_tail(xdp_md_userspace *, int);
+
+TEST_CASE("xdp_adjust_tail clears only the newly exposed bytes", "[xdp]")
+{
+	fixture f(8, 64);
+	const auto end = f.xdp.data_end;
+	const auto before = f.buf;
+	REQUIRE(bpftime_xdp_adjust_tail(&f.xdp, 65) == -EINVAL);
+	REQUIRE(f.xdp.data_end == end);
+	REQUIRE(bpftime_xdp_adjust_tail(&f.xdp, 0) == 0);
+	REQUIRE(bpftime_xdp_adjust_tail(&f.xdp, -8) == 0);
+	REQUIRE(f.xdp.data_end == end - 8);
+	REQUIRE(f.buf == before);
+	REQUIRE(bpftime_xdp_adjust_tail(&f.xdp, 16) == 0);
+	REQUIRE(f.xdp.data_end == end + 8);
+	auto expected = before;
+	std::memset(expected.data() + 64, 0, 16);
+	REQUIRE(f.buf == expected);
+}

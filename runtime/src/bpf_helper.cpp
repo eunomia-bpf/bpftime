@@ -1885,6 +1885,8 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md, int delta)
 	    data > xdp_md->buffer_end) {
 		return -EINVAL;
 	}
+	if (delta > 0)
+		memset(reinterpret_cast<void *>(xdp_md->data_end), 0, delta);
 	xdp_md->data_end = data;
 	return 0;
 }
