@@ -6,6 +6,7 @@
 
 - [Building and Test](#building-and-test)
   - [Table of Contents](#table-of-contents)
+  - [Use release archives](#use-release-archives)
   - [Use docker image](#use-docker-image)
   - [Install Dependencies](#install-dependencies)
     - [Build and install all things](#build-and-install-all-things)
@@ -24,6 +25,30 @@
   - [More compile options](#more-compile-options)
 
 <!-- /TOC -->
+
+## Use release archives
+
+Releases published from the `Build and push docker image` workflow carry three
+assets next to the release notes:
+
+- `bpftime-<version>-src.tar.gz`: the tagged source tree including every
+  submodule. GitHub's automatic "Source code" archives omit submodules and do
+  not build; use this archive for source builds and package recipes.
+- `bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz`: the `~/.bpftime`
+  install directory from the release Docker image (`RelWithDebInfo`, LLVM JIT).
+  It is built on Ubuntu 24.04 and links against its system libraries; on
+  other distributions, build from the source archive instead.
+- `SHA256SUMS`: checksums of both archives.
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+mkdir -p ~/.bpftime
+tar -xzf bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz -C ~/.bpftime --strip-components=1
+export PATH="$PATH:$HOME/.bpftime"
+```
+
+The `bpftime` CLI looks for its libraries in `~/.bpftime`; pass
+`--install-location <dir>` if you unpack them elsewhere.
 
 ## Use docker image
 
