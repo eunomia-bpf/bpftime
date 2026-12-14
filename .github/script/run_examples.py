@@ -27,7 +27,7 @@ EXAMPLES = [
     dict(name="minimal", path="minimal", executable="./uprobe", victim="./victim", syscall_trace=False, expected=""),
     dict(name="opensnoop", path="tracing/opensnoop", executable="./opensnoop", victim="./victim", syscall_trace=True, expected="   0 test.txt"),
     dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="/bin/wget https://www.google.com", syscall_trace=False, expected="----- DATA -----"),
-    dict(name="bashreadline", path="tracing/bashreadline", executable="./readline", victim="/bin/bash", syscall_trace=False, expected="info"),
+    dict(name="bashreadline", path="tracing/bashreadline", executable="./readline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected="bpftime-readline-test"),
     dict(name="syscount", path="tracing/syscount", executable="./syscount", victim="/bin/bash", syscall_trace=False, expected="info"),
     dict(name="funclatency", path="tracing/funclatency", executable="./funclatency -i 1 ./victim:plus", victim="./victim", syscall_trace=False, expected="|*"),
     dict(name="mountsnoop", path="tracing/mountsnoop", executable="./mountsnoop", victim="./victim", syscall_trace=True, expected="mount("),
