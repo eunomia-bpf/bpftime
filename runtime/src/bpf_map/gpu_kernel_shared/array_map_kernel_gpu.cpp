@@ -254,21 +254,29 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 		    itr != agent_gpu_shared_mem.end()) {
 			return itr->second;
 		}
-		const auto comm_host_base = reinterpret_cast<uintptr_t>(
-			shm_holder.global_shared_memory.get_cuda_comm_shared_mem());
-		const auto comm_device_base =
-			bpftime::cuda::get_cuda_shared_mem_device_pointer();
-		if (comm_host_base == 0 || comm_device_base == 0) {
+		const auto seg_host_base =
+			shm_holder.global_shared_memory.get_segment_base();
+		const auto seg_device_base =
+			shm_holder.global_shared_memory
+				.get_cuda_segment_device_base();
+		if (seg_host_base == 0 || seg_device_base == 0) {
 			throw std::runtime_error(
 				"CUDA shared memory device pointer not initialized");
 		}
 		const auto host_ptr =
 			reinterpret_cast<uintptr_t>(value_data.data());
+		const auto seg_size =
+			shm_holder.global_shared_memory.get_segment_size();
+		if (host_ptr < seg_host_base ||
+		    host_ptr >= seg_host_base + seg_size) {
+			throw std::runtime_error(
+				"map value buffer is outside the shared memory segment");
+		}
 		const auto offset = static_cast<intptr_t>(host_ptr) -
-				    static_cast<intptr_t>(comm_host_base);
+				    static_cast<intptr_t>(seg_host_base);
 		CUdeviceptr dev_ptr = static_cast<CUdeviceptr>(
 			static_cast<uintptr_t>(
-				static_cast<intptr_t>(comm_device_base) + offset));
+				static_cast<intptr_t>(seg_device_base) + offset));
 		agent_gpu_shared_mem[pid] = dev_ptr;
 		return dev_ptr;
 	}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-#include "catch2/catch_test_macros.hpp"
-#include "bpftime_handler.hpp"
-#include "bpftime_shm.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include <bpftime_handler.hpp>
+#include <bpftime_shm.hpp>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -47,7 +47,7 @@ struct lru_map_fixture {
 };
 } // namespace
 
-TEST_CASE("Container map helper trylocks while HASH/PERCPU_HASH/PERF/BLOOM avoid global map_lock",
+TEST_CASE("LRU_HASH helper and syscall ops avoid the global map_lock like HASH",
 	  "[map_lock][dead_owner]")
 {
 	lru_map_fixture fx;
@@ -63,31 +63,30 @@ TEST_CASE("Container map helper trylocks while HASH/PERCPU_HASH/PERF/BLOOM avoid
 	while (!started.load(std::memory_order_acquire))
 		std::this_thread::yield();
 	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
-	std::atomic<int> skipped{ 0 }, errno_dirty{ 0 };
+	std::atomic<int> succeeded{ 0 };
 	std::array<std::thread, 2> waiters;
 	for (int w = 0; w < 2; ++w)
 		waiters[w] = std::thread([&, w] {
 			uint32_t key = (uint32_t)(w + 1);
 			uint64_t value = 0x1000 + (uint64_t)w;
-			errno = 0;
-			if (map.map_update_elem(&key, &value, 0, false) ==
-			    -EBUSY) {
-				skipped.fetch_add(1, std::memory_order_relaxed);
-				errno_dirty.fetch_add(errno != 0,
-						      std::memory_order_relaxed);
-			}
+			// The preallocated LRU backend locks its own write
+			// stripe, so a held global map_lock must not block or
+			// skip the helper path.
+			if (map.map_update_elem(&key, &value, 0, false) == 0)
+				succeeded.fetch_add(1,
+						    std::memory_order_relaxed);
 		});
 	for (auto &t : waiters)
 		t.join();
-	const uint64_t skips_after = bpftime::get_shm_trylock_skip_count();
-	release.store(true, std::memory_order_release);
-	holder.join();
+	REQUIRE(succeeded.load() == 2);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before);
+
+	// The blocking syscall path bypasses map_lock as well.
 	uint32_t sys_key = 9;
 	uint64_t sys_val = 0x9000;
-	REQUIRE(skipped.load() == 2);
-	REQUIRE(errno_dirty.load() == 0);
-	REQUIRE(skips_after - skips_before == 2);
 	REQUIRE(map.map_update_elem(&sys_key, &sys_val, 0, true) == 0);
+	release.store(true, std::memory_order_release);
+	holder.join();
 
 	bpf_map_handler hmap(2, (int)bpf_map_type::BPF_MAP_TYPE_HASH, 4, 8, 64,
 			     0, "hmap", fx.segment);
@@ -135,13 +134,36 @@ TEST_CASE("Container map helper trylocks while HASH/PERCPU_HASH/PERF/BLOOM avoid
 		m->map_free(fx.segment);
 
 #if defined(__linux__)
+	// Container maps that still delegate to map_lock (QUEUE) must fail
+	// open after an owner dies holding the lock: helper trylocks report
+	// -EBUSY without clobbering errno, and the blocking path latches
+	// EBUSY instead of aborting the host process. The handler must live
+	// in the shared segment: a stack-local mutex would be copied
+	// copy-on-write by fork and never observed as owner-dead.
+	const std::string lock_shm_name =
+		"MapLockQueueShm-" + std::to_string(getpid());
+	::shm_remove qremover(lock_shm_name.c_str());
+	managed_shared_memory qsegment(create_only, lock_shm_name.c_str(),
+				       8 << 20);
+	auto *qmgr = qsegment.construct<handler_manager>(
+		"queue_lock_manager")(qsegment, MIN_MAX_FD_COUNT);
+	constexpr int qfd = 6;
+	REQUIRE(qmgr->set_handler(
+			qfd,
+			bpf_map_handler(qfd,
+					(int)bpf_map_type::BPF_MAP_TYPE_QUEUE, 0,
+					sizeof(uint64_t), 16, 0, "robust_queue",
+					qsegment),
+			qsegment) == qfd);
+	auto &qmap = std::get<bpf_map_handler>((*qmgr)[qfd]);
+	REQUIRE(const_cast<bpf_map_handler &>(qmap).map_init(qsegment) == 0);
 	int pipefd[2]{ -1, -1 };
 	REQUIRE(pipe(pipefd) == 0);
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		close(pipefd[0]);
-		if (!map.get_map_lock().lock("child"))
+		if (!qmap.get_map_lock().lock("child"))
 			_exit(30);
 		char ready = 'r';
 		(void)write(pipefd[1], &ready, 1);
@@ -157,14 +179,17 @@ TEST_CASE("Container map helper trylocks while HASH/PERCPU_HASH/PERF/BLOOM avoid
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFSIGNALED(status));
 	REQUIRE(WTERMSIG(status) == SIGKILL);
-	uint32_t key = 7;
 	uint64_t value = 42;
 	errno = 0;
-	REQUIRE(map.map_update_elem(&key, &value, 0, false) == -EBUSY);
+	REQUIRE(qmap.map_push_elem(&value, 0, false) == -EBUSY);
 	REQUIRE(errno == 0);
-	REQUIRE(map.map_lookup_elem(&key, false) == nullptr);
+	errno = 0;
+	REQUIRE(qmap.map_pop_elem(&value, false) == -EBUSY);
 	REQUIRE(errno == 0);
-	REQUIRE(map.map_update_elem(&key, &value, 0, true) == -1);
+	errno = 0;
+	REQUIRE(qmap.map_push_elem(&value, 0, true) == -1);
 	REQUIRE(errno == EBUSY);
+	qmgr->clear_id_at(qfd, qsegment);
+	qsegment.destroy_ptr(qmgr);
 #endif
 }

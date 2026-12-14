@@ -514,7 +514,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 					errno = 0;
 					long result;
 					if constexpr (std::is_same_v<decltype(impl.get()),
-								     fix_size_hash_map_impl *>) {
+								     hash_map_impl *>) {
 						// A probe must not wait on a CPU map writer.
 						result = op == 2 ?
 							impl->elem_update(&key, value, flags, false) :

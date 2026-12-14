@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs one GPU example the way its README describes (server and victim,
-# direct run, or late attach) and checks its output. Called by
+# direct run, late attach, or two concurrent victims) and checks its
+# output. Called by
 # run_gpu_examples.py for each example from the repository root, with
 # GPU_EXAMPLE_NAME, GPU_EXAMPLE_PATH, GPU_EXAMPLE_EXECUTABLE,
 # GPU_EXAMPLE_VICTIM, GPU_EXAMPLE_EXPECTED and GPU_EXAMPLE_MODE set and
@@ -59,7 +60,7 @@ rm -f /dev/shm/sem.bpftime* || true
 # Re-check after cleanup: lingering processes can keep shm pinned.
 df -h /dev/shm || true
 # ensure previous logs do not interfere
-rm -f server.log client.log tool.log || true
+rm -f server.log client.log client2.log tool.log || true
 : > server.log
 : > client.log
 : > tool.log
@@ -201,37 +202,68 @@ else
   # binary. Run it in the background and bound the window ourselves so
   # an exit-137 caused by an external OOM kill (before the window
   # elapses) is distinguishable from our own timeout teardown.
-  env BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/client.log" 2>&1 &
-  CLIENT_PID=$!
-  CLIENT_KILLED_INTENTIONALLY=0
+  # two-agents starts a second concurrent victim against the same server:
+  # the regression case for concurrent CUDA agents, where each agent must
+  # use its own helper mailbox instead of one shared CommSharedMem.
+  CLIENT_COUNT=1
+  if [ "$EXAMPLE_MODE" = "two-agents" ]; then
+    CLIENT_COUNT=2
+    : > "$ROOT_DIR/client2.log"
+  fi
+  CLIENT_LOGS=(client.log client2.log)
+  CLIENT_PIDS=()
+  for ((i = 0; i < CLIENT_COUNT; ++i)); do
+    env BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/${CLIENT_LOGS[$i]}" 2>&1 &
+    CLIENT_PIDS+=("$!")
+  done
   for ((elapsed = 0; elapsed < CLIENT_TIMEOUT; ++elapsed)); do
-    if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
+    ALIVE=0
+    for pid in "${CLIENT_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        ALIVE=1
+      fi
+    done
+    if [ "$ALIVE" -eq 0 ]; then
       break
     fi
     sleep 1
   done
-  if kill -0 "$CLIENT_PID" 2>/dev/null; then
-    # Still running after the bounded window: intended teardown.
-    kill -9 "$CLIENT_PID" 2>/dev/null || true
-    CLIENT_KILLED_INTENTIONALLY=1
-  fi
   # Reap with a script-level bound: only wait once the process is
   # observed dead, so an uninterruptible victim cannot stall the job
   # past the teardown window. If it survives the grace period the
   # SIGKILL did not take effect, which is a real failure rather than
   # an intended teardown — do not fabricate a passing 137.
-  grace=0
-  while [ "$grace" -lt 10 ] &&
-        kill -0 "$CLIENT_PID" 2>/dev/null; do
-    sleep 1
-    grace=$((grace + 1))
+  CLIENT_RCS=()
+  CLIENT_KILLED=()
+  for ((i = 0; i < CLIENT_COUNT; ++i)); do
+    pid="${CLIENT_PIDS[$i]}"
+    killed=0
+    if kill -0 "$pid" 2>/dev/null; then
+      # Still running after the bounded window: intended teardown.
+      kill -9 "$pid" 2>/dev/null || true
+      killed=1
+    fi
+    grace=0
+    while [ "$grace" -lt 10 ] &&
+          kill -0 "$pid" 2>/dev/null; do
+      sleep 1
+      grace=$((grace + 1))
+    done
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null
+      rc=$?
+    else
+      echo "FAILURE: client $i still alive after teardown grace period"
+      rc=1
+    fi
+    CLIENT_RCS+=("$rc")
+    CLIENT_KILLED+=("$killed")
   done
-  if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
-    wait "$CLIENT_PID" 2>/dev/null
-    CLIENT_RC=$?
-  else
-    echo "FAILURE: client still alive after teardown grace period"
-    CLIENT_RC=1
+  CLIENT_RC="${CLIENT_RCS[0]}"
+  CLIENT_KILLED_INTENTIONALLY="${CLIENT_KILLED[0]}"
+  if [ "$CLIENT_COUNT" -gt 1 ]; then
+    CLIENT2_RC="${CLIENT_RCS[1]}"
+    CLIENT2_KILLED_INTENTIONALLY="${CLIENT_KILLED[1]}"
   fi
   set -e
   popd >/dev/null
@@ -262,8 +294,28 @@ if [ -n "${CLIENT_RC:-}" ] && [ "$CLIENT_RC" -ne 0 ] &&
   echo "FAILURE: victim/client exited unexpectedly with code $CLIENT_RC (intentional_kill=${CLIENT_KILLED_INTENTIONALLY:-0})"; tail -n 200 client.log || true
   RESULT=1
 fi
+# Same exit-code rule for the second concurrent victim (two-agents mode).
+if [ -n "${CLIENT2_RC:-}" ] && [ "$CLIENT2_RC" -ne 0 ] &&
+   { [ "$CLIENT2_RC" -ne 137 ] ||
+     [ "${CLIENT2_KILLED_INTENTIONALLY:-0}" -ne 1 ]; }; then
+  echo "FAILURE: second victim exited unexpectedly with code $CLIENT2_RC (intentional_kill=${CLIENT2_KILLED_INTENTIONALLY:-0})"; tail -n 200 client2.log || true
+  RESULT=1
+fi
+LOG_FILES="server.log client.log tool.log"
+if [ "$EXAMPLE_MODE" = "two-agents" ]; then
+  LOG_FILES="$LOG_FILES client2.log"
+  # Concurrent-agent regression: an illegal memory access or CUDA error in
+  # either victim's log is a failure even when the expected server output
+  # appeared, because that is exactly how the shared-mailbox bug showed up.
+  if grep -Eiq "(illegal memory|CUDA error|cudaError)" client.log client2.log; then
+    echo "FAILURE: CUDA/illegal-memory error in a victim log"
+    echo "--- client.log (tail) ---"; tail -n 200 client.log || true
+    echo "--- client2.log (tail) ---"; tail -n 200 client2.log || true
+    RESULT=1
+  fi
+fi
 # treat crashes as failure even if expected string appears
-if grep -Eiq "(core dumped|Segmentation fault|Aborted)" server.log client.log tool.log; then
+if grep -Eiq "(core dumped|Segmentation fault|Aborted)" $LOG_FILES; then
   echo "Detected crash in logs"; tail -n 200 server.log || true; tail -n 200 client.log || true; tail -n 200 tool.log || true; RESULT=1
 else
   EXAMPLE_NAME="${GPU_EXAMPLE_NAME}"

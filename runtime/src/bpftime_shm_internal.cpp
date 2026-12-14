@@ -1195,37 +1195,12 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	}
 	bpftime_set_probe_read_window_config(get_runtime_config());
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	// Move CommSharedMem from the agent’s local memory to shared memory to
-	// improve performance.
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
-		auto pair = segment.get_segment_manager()
-				    ->find_no_lock<cuda::CommSharedMem>(
-					    "cuda_comm_shared_mem");
-		// Server builds this under shm_lifecycle_lock; no polling.
-		cuda_comm_shared_mem = pair.first;
-		if (pair.first == nullptr)
-			SPDLOG_ERROR(
-				"CommSharedMem not found in shared memory; did syscall-server initialize CUDA support?");
-		// Register the shared communication memory for CUDA device
-		// mapping. This must happen after we have located the
-		// CommSharedMem in the shared segment.
-		if (cuda_comm_shared_mem != nullptr)
-			register_cuda_host_memory();
-	} else {
-		auto pair = segment.find<cuda::CommSharedMem>(
-			"cuda_comm_shared_mem");
-		if (pair.first != nullptr) {
-			cuda_comm_shared_mem = pair.first;
-		} else {
-			cuda_comm_shared_mem =
-				shm_construct<cuda::CommSharedMem>(
-					segment, "cuda_comm_shared_mem");
-			memset(cuda_comm_shared_mem, 0,
-			       sizeof(cuda::CommSharedMem));
-			SPDLOG_DEBUG(
-				"Constructed CommSharedMem in shared memory at {:p}",
-				(void *)cuda_comm_shared_mem);
-		}
+		// Register the whole shm segment for device mapping: map values
+		// returned by host-side lookups live in this segment and need a
+		// device-visible alias. The helper mailbox is per-process pinned
+		// memory owned by CUDAContext, not part of the segment.
+		register_cuda_host_memory();
 	}
 #endif
 
@@ -1570,6 +1545,29 @@ bool bpftime_shm::register_cuda_host_memory()
 	cuda_host_memory_registered = true;
 	return true;
 }
+
+uintptr_t bpftime_shm::get_cuda_segment_device_base()
+{
+	if (cuda_segment_device_base.has_value())
+		return *cuda_segment_device_base;
+
+	uintptr_t result = 0;
+	if (cuda_host_memory_registered && segment.get_address() != nullptr) {
+		void *device_ptr = nullptr;
+		cudaError_t err = cudaHostGetDevicePointer(
+			&device_ptr, segment.get_address(), 0);
+		if (err == cudaSuccess) {
+			result = reinterpret_cast<uintptr_t>(device_ptr);
+		} else {
+			cudaGetLastError();
+			SPDLOG_WARN(
+				"cudaHostGetDevicePointer() for shm segment failed: {}",
+				cudaGetErrorString(err));
+		}
+	}
+	cuda_segment_device_base = result;
+	return result;
+}
 #endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
@@ -1589,9 +1587,6 @@ bpftime::bpftime_shm::~bpftime_shm()
 	epoch_state = nullptr;
 	vcpu_locks = nullptr;
 	async_tail_call_ring = nullptr;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	cuda_comm_shared_mem = nullptr;
-#endif
 #if BPFTIME_ENABLE_MPK
 	is_mpk_init = false;
 	pkey = 0;

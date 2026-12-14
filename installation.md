@@ -6,6 +6,7 @@
 
 - [Building and Test](#building-and-test)
   - [Table of Contents](#table-of-contents)
+  - [Use release archives](#use-release-archives)
   - [Use docker image](#use-docker-image)
   - [Install Dependencies](#install-dependencies)
     - [Build and install all things](#build-and-install-all-things)
@@ -18,11 +19,36 @@
     - [Compile with LTO enabled](#compile-with-lto-enabled)
     - [Compile with userspace verifier](#compile-with-userspace-verifier)
     - [Compile with libbpf disabled](#compile-with-libbpf-disabled)
+    - [Reduce the size of the agent](#reduce-the-size-of-the-agent)
     - [Testing targets](#testing-targets)
   - [Compile only the vm (No runtime, No uprobe)](#compile-only-the-vm-no-runtime-no-uprobe)
   - [More compile options](#more-compile-options)
 
 <!-- /TOC -->
+
+## Use release archives
+
+Releases published from the `Build and push docker image` workflow carry three
+assets next to the release notes:
+
+- `bpftime-<version>-src.tar.gz`: the tagged source tree including every
+  submodule. GitHub's automatic "Source code" archives omit submodules and do
+  not build; use this archive for source builds and package recipes.
+- `bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz`: the `~/.bpftime`
+  install directory from the release Docker image (`RelWithDebInfo`, LLVM JIT).
+  It is built on Ubuntu 24.04 and links against its system libraries; on
+  other distributions, build from the source archive instead.
+- `SHA256SUMS`: checksums of both archives.
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+mkdir -p ~/.bpftime
+tar -xzf bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz -C ~/.bpftime --strip-components=1
+export PATH="$PATH:$HOME/.bpftime"
+```
+
+The `bpftime` CLI looks for its libraries in `~/.bpftime`; pass
+`--install-location <dir>` if you unpack them elsewhere.
 
 ## Use docker image
 
@@ -203,6 +229,26 @@ This flag can be used to compile `bpftime` on macOS. It will disable all the lib
 cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBBPF=OFF
 cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
 ```
+
+### Reduce the size of the agent
+
+Most of `libbpftime-agent.so` is the statically linked LLVM that `BPFTIME_LLVM_JIT=ON` (the default) brings in. Frida and the other dependencies add only a few MB. If you do not need the LLVM JIT or `bpftime-aot`, build without it; programs then run on the uBPF VM, which becomes the default VM:
+
+```sh
+cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=OFF
+cmake --build build --config Release --target install
+```
+
+Sizes of `libbpftime-agent.so` from the same `Release` build tree (x86-64, GCC 12, LLVM 15):
+
+| | `BPFTIME_LLVM_JIT=ON` | `BPFTIME_LLVM_JIT=OFF` |
+| --- | --- | --- |
+| file | 76.4 MB | 28.4 MB |
+| after `strip --strip-debug` | 61.5 MB | 13.5 MB |
+| `.text` | 30.9 MB | 3.1 MB |
+| resident agent pages in a process started with `LD_PRELOAD` | 27 MB | 4.6 MB |
+
+A smaller agent is read and mapped faster, which mainly shortens the first injection into a process (`bpftime attach` or `LD_PRELOAD`) when the file is not in the page cache. Running `strip --strip-debug` on the installed `libbpftime-agent.so` removes the debug sections as well, at the cost of symbolized backtraces.
 
 ### Compile with CUDA/GPU attach support
 

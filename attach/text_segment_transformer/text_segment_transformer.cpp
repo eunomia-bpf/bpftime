@@ -55,7 +55,12 @@ static const size_t LOW_TRAMPOLINE_SLOT_SIZE = 16;
 static uintptr_t low_trampoline_begin;
 static uintptr_t low_trampoline_end;
 static bool use_low_trampoline;
+#if defined(__x86_64__)
 static syscall_hooker_func_t call_hook = &call_orig_syscall;
+#else
+// No trampoline yet, so nothing ever enters the hook.
+static syscall_hooker_func_t call_hook = nullptr;
+#endif
 extern "C" {
 thread_local uintptr_t bpftime_vfork_return_ip = 0;
 thread_local unsigned bpftime_syscall_dispatch_active = 0;
@@ -233,6 +238,7 @@ syscall_hooker_cxx(int64_t sys_nr, int64_t arg1, int64_t arg2, int64_t arg3,
 			 user_sp, user_bp);
 }
 
+#if defined(__x86_64__)
 static bool is_memory_syscall(int64_t sysno)
 {
 	return sysno == __NR_mmap || sysno == __NR_munmap ||
@@ -415,6 +421,7 @@ static inline bool rewrite_segment(uint8_t *code, size_t len, int perm)
 	}
 	return true;
 }
+#endif
 
 struct MapEntry {
 	uint64_t begin, end;
@@ -446,6 +453,10 @@ void set_call_hook(syscall_hooker_func_t hook)
 
 bool setup_syscall_tracer()
 {
+#if !defined(__x86_64__)
+	SPDLOG_ERROR("Syscall tracing is not implemented on this architecture");
+	return false;
+#else
 	// Setup page mappings
 
 	if (auto mmap_addr =
@@ -609,6 +620,7 @@ bool setup_syscall_tracer()
 		}
 	}
 	return true;
+#endif
 }
 
 } // namespace bpftime

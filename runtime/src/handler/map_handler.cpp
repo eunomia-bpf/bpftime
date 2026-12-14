@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 
-#include "bpf_map/userspace/lru_var_hash_map.hpp"
 #include "bpf_map/userspace/per_cpu_array_map.hpp"
 #include "bpf_map/userspace/per_cpu_hash_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
@@ -50,8 +49,6 @@
 namespace bpftime
 {
 
-using hash_map_impl = fix_size_hash_map_impl;
-
 namespace {
 #if defined(__GNUC__) || defined(__clang__)
 #define BPFTIME_ALWAYS_INLINE __attribute__((always_inline))
@@ -90,8 +87,9 @@ constexpr bool is_percpu_map_v =
 	std::is_same_v<T, lru_per_cpu_hash_map_impl>;
 
 template <typename T>
-constexpr bool is_lru_hash_v =
-	std::is_same_v<T, lru_var_hash_map_impl>;
+constexpr bool is_fixed_hash_v =
+	std::is_same_v<T, hash_map_impl> ||
+	std::is_same_v<T, lru_hash_map_impl>;
 
 template <typename T>
 constexpr bool is_map_in_map_v =
@@ -132,7 +130,7 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
 		return fn(static_cast<bloom_filter_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
-		return fn(static_cast<lru_var_hash_map_impl *>(get_ptr()));
+		return fn(static_cast<lru_hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
 		return fn(static_cast<lpm_trie_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
@@ -249,16 +247,7 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 				if (from_syscall && (this->flags & BPF_F_WRONLY))
 					return errno = EPERM, nullptr;
 			}
-			if constexpr (is_lru_hash_v<impl_t>) {
-				// LRU enforces BPF_F_RDONLY/WRONLY only on
-				// syscall access; helpers pass false.
-				return with_robust_shm_lock(
-					impl->should_lock, from_syscall, map_lock,
-					[&]() -> const void * {
-						return impl->elem_lookup(
-							key, from_syscall);
-					});
-			} else if constexpr (is_percpu_map_v<impl_t>) {
+			if constexpr (is_percpu_map_v<impl_t>) {
 				return with_robust_shm_lock(
 					impl->should_lock, from_syscall, map_lock,
 					[&]() -> const void * {
@@ -327,14 +316,10 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> long {
-					// LRU enforces BPF_F_RDONLY only on
-					// syscall access; helpers pass false.
-					// HASH and LPM_TRIE lock internally:
+					// Fixed-slot hashes (HASH, LRU_HASH)
+					// and LPM_TRIE lock internally:
 					// try_lock on helper paths.
-					if constexpr (is_lru_hash_v<impl_t> ||
-						      std::is_same_v<
-							      impl_t,
-							      hash_map_impl> ||
+					if constexpr (is_fixed_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
 							      lpm_trie_map_impl>)
@@ -404,12 +389,6 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> int {
-					// LRU enforces BPF_F_WRONLY only on
-					// syscall access; helpers pass false.
-					if constexpr (is_lru_hash_v<impl_t>)
-						return impl->map_get_next_key(
-							key, next_key,
-							from_syscall);
 					return impl->map_get_next_key(
 						key, next_key);
 				});
@@ -450,12 +429,10 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> long {
-					// LRU enforces BPF_F_RDONLY only on
-					// syscall access; helpers pass false.
-					if constexpr (is_lru_hash_v<impl_t> ||
-						      std::is_same_v<
-							      impl_t,
-							      hash_map_impl> ||
+					// Fixed-slot hashes (HASH, LRU_HASH)
+					// and LPM_TRIE lock internally:
+					// try_lock on helper paths.
+					if constexpr (is_fixed_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
 							      lpm_trie_map_impl>) {
@@ -709,10 +686,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return 0;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		map_impl_ptr = shm_construct<lru_var_hash_map_impl>(
+		map_impl_ptr = shm_construct<lru_hash_map_impl>(
 			memory, boost::interprocess::anonymous_instance, memory,
-			key_size, value_size, max_entries,
-			static_cast<uint32_t>(flags));
+			max_entries, key_size, value_size);
 		init_refcnt();
 		return 0;
 	}
@@ -921,7 +897,7 @@ bpf_map_handler::retain_array_map(managed_shared_memory &memory) const
 	return retain_impl(memory, array.value_or(nullptr));
 }
 
-std::shared_ptr<fix_size_hash_map_impl>
+std::shared_ptr<basic_hash_map_impl<false>>
 bpf_map_handler::retain_hash_map(managed_shared_memory &memory) const
 {
 	if (type != bpf_map_type::BPF_MAP_TYPE_HASH)
@@ -1215,7 +1191,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 			});
 	}
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		auto impl = static_cast<lru_var_hash_map_impl *>(
+		auto impl = static_cast<lru_hash_map_impl *>(
 			map_impl_ptr.get());
 		return with_robust_shm_lock(
 			impl->should_lock, from_syscall, map_lock, [&] {
