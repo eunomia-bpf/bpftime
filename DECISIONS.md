@@ -2,6 +2,23 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-13: opt-in generic out-of-process async BPF execution (`BPFTIME_ASYNC_EXEC`) with per-slot overflow per-CPU scratchpad (`real_ncpu + K`), positive allowlist rules, and configurable stack snapshot size** (#1141; refines the 2026-11-27 `#1028` per-CPU slot layout only when explicitly enabled).
+  - **Default-OFF invariant (`BPFTIME_ASYNC_EXEC` unset).** Strict `1:1` layout with `real_ncpu` vCPU slots and `real_ncpu` per-CPU map columns, unchanged `bpftime_vcpu_locks` and `try_lease_vcpu()`, and zero extra SHM allocation — identical to `#1028`.
+  - **Opt-in generic async mode (`BPFTIME_ASYNC_EXEC` set).** Any read-only BPF program (uprobe, tracepoint, standalone or `bpf_tail_call` chain) may opt into out-of-process execution via positive allowlist `BPFTIME_ASYNC_EXEC` (`<glob_or_#index>[:nth]`: `:0`/omitted on name = entry offload, `:1..32` = N-th `bpf_tail_call` offload; unlisted programs remain synchronous by default without needing `!` exclusion rules), `BPFTIME_ASYNC_EXEC_QUEUE_SIZE` (power of 2 in `[16, 512]`, default `128`), and `BPFTIME_ASYNC_EXEC_STACK_SIZE` (`0..65536` bytes, default `16384`; auto `0 B` for programs that do not call `probe_read*` or `bpf_tail_call`). Keeps `bpftime_vcpu_locks` (`[0, real_ncpu)`) untouched for `:0` collector runs, non-tail-call, and unmatched programs while pairing each ring slot `i ∈ [0, K)` 1:1 with a `robust_shm_recovering_mutex` (L1) and internal overflow column `real_ncpu + i` in `PERCPU_ARRAY`/`PERCPU_HASH`. Matched `:N` (`N >= 1`) tail-call chains treat their per-CPU map columns `[real_ncpu, real_ncpu + K)` strictly as private Stage-0-to-continuation handoff scratchpads (including on events that stay synchronous because a runtime index does not match or `:N` has not been reached), not as userspace-summed per-CPU counters. Captures bounded stack snapshots via per-thread cached `/proc/self/maps` + `pthread_atfork`, clamps `bpf_perf_event_output()` to `[0, real_ncpu)`, falls back synchronously when saturated (preserving live slow-collector slots), and drains inline from existing collector syscalls with zero extra threads.
+  > 代表啥：机器人检查到新 PR 推翻了旧决策，按仓库规矩它无权放行，必须你在 DECISIONS.md 写明“只在开启 BPFTIME_ASYNC_TAIL_CALL 时允许额外槽位，默认关闭时仍严格维持 1:1”。这个同意 带上我的原话
+  >
+  > 我说把 vcpu 扩展变成 cpu 加上操为
+  >
+  > 本质上，任何通用的 ebpf 都可以选择异步
+  >
+  > 另外异步也允许按照 prog name 指定什么异步什么不异步之类的
+  >
+  > 另外还可以有一个 snapshot 的机制，允许配置 snap shot 多少字节，按这个做并且测试不同后配置，你看看怎么做代码整体最简单，最少，性能最好，比上面两个开销都小而且都好
+  >
+  > 改，压缩，功能不变，性能不变或者更好。exlude 好像可以不用？你想想？
+  >
+  > “命中 :N 规则的链把 per-CPU map 当私有交接 scratchpad，不做用户态求和”，
+
 - **2026-12-05: ROCm map helper worker** ([#407](https://github.com/eunomia-bpf/bpftime/pull/407)). The maintainer approved the opt-in ROCm worker polling coherent requests, sleeping while idle, and joining after instrumented dispatches finish. Preallocated Hash helpers reuse the same channel and the existing Hash backend.
   > 把前三个做了。另外我就是maintainer，我接受第四种做法
 

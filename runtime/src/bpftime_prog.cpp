@@ -197,11 +197,59 @@ bpftime_prog::~bpftime_prog()
 	ebpf_destroy(vm);
 }
 
+uint8_t bpftime_audit_async_insns(const struct ebpf_inst *insns,
+				  size_t insn_cnt) noexcept
+{
+	if (!insns || insn_cnt == 0)
+		return 0;
+	uint8_t bits = ASYNC_AUDIT_ELIGIBLE;
+	for (size_t i = 0; i < insn_cnt; ++i) {
+		const struct ebpf_inst &inst = insns[i];
+		if (inst.code == 0x18) {
+			++i;
+			continue;
+		}
+		if (inst.code == 0x8d) // Indirect CALLX cannot be audited.
+			return 0;
+		if (inst.code != 0x85 || inst.src_reg != 0)
+			continue;
+		switch (inst.imm) {
+		case 12: // bpf_tail_call
+			bits |= ASYNC_AUDIT_TAIL_CALL | ASYNC_AUDIT_NEEDS_STACK;
+			break;
+		case 4: case 112: case 113: case 114: case 115: // probe_read*
+			bits |= ASYNC_AUDIT_NEEDS_STACK;
+			break;
+		// Target-mutating, signal, target-stack-walk, and unforwarded
+		// identity/attach-TLS helpers stay synchronous.
+		case 15: case 27: case 36: case 58: case 67: case 80: case 109:
+		case 117: case 125: case 183: case 184: case 186: case 187:
+			bits &= ~ASYNC_AUDIT_ELIGIBLE;
+			break;
+		default:
+			break;
+		}
+	}
+	return bits;
+}
+
+uint8_t bpftime_prog::compute_async_flags_slow(uint64_t gen) const noexcept
+{
+	const uint8_t flags = static_cast<uint8_t>(
+		bpftime::shm_holder.global_shared_memory
+			.compute_prog_async_flags(*this) &
+		0xFu);
+	async_flags_cache.store((gen << 4) | flags, std::memory_order_release);
+	return flags;
+}
+
 int bpftime_prog::bpftime_prog_load(bool jit)
 {
 	signal_ready = false;
 	loaded_from_aot = false;
 	program_loaded = false;
+	async_audit_bits = 0;
+	async_flags_cache.store(0, std::memory_order_relaxed);
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -226,6 +274,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// bitcode provide their implementations; each backend validates its
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
+		async_audit_bits =
+			bpftime_audit_async_insns(insns.data(), insns.size());
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -328,10 +378,20 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	uint64_t val = 0;
 	int res = 0;
 	shm_write_window_guard shm_window;
+	uint8_t af = 0;
+	if (!bpftime::current_perf_sample_override &&
+	    bpftime_global_shm_is_initialized()) {
+		if (auto *ring = bpftime::shm_holder.global_shared_memory
+					 .get_async_tail_call_ring()) {
+			af = get_async_flags(ring->prog_array_gen.load(
+				std::memory_order_acquire));
+		}
+	}
+	const bool entry_async = (af & ASYNC_FLAG_ENTRY) != 0;
 	struct bpf_cpu_pin_guard {
 		bool outermost;
-		bpf_cpu_pin_guard() noexcept
-			: outermost(bpftime_enter_bpf_exec())
+		explicit bpf_cpu_pin_guard(bool prefer_async) noexcept
+			: outermost(bpftime_enter_bpf_exec(prefer_async))
 		{
 		}
 		~bpf_cpu_pin_guard() noexcept
@@ -339,7 +399,12 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			if (outermost)
 				bpftime_leave_bpf_exec();
 		}
-	} cpu_pin;
+	} cpu_pin(!entry_async && (af & ASYNC_FLAG_TAIL_CALL) != 0);
+	if (cpu_pin.outermost && entry_async &&
+	    bpftime_try_offload_async_exec(this, memory, memory_size, 0, af)) {
+		*return_val = 0;
+		return 0;
+	}
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,
@@ -440,6 +505,8 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 {
 	signal_ready = false;
 	loaded_from_aot = true;
+	async_audit_bits = 0;
+	async_flags_cache.store(0, std::memory_order_relaxed);
 	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");

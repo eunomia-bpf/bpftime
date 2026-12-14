@@ -8,6 +8,7 @@
 
 #include "bpftime_config.hpp"
 #include <ebpf-vm.h>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <vector>
@@ -41,6 +42,17 @@ class bpftime_prog {
 	const char *prog_name() const
 	{
 		return name.c_str();
+	}
+	void set_prog_fd(int fd) noexcept { prog_fd = fd; }
+	int get_prog_fd() const noexcept { return prog_fd; }
+	uint8_t get_async_audit_bits() const noexcept { return async_audit_bits; }
+	// 4-bit async exec flags keyed on prog_array_gen (bit0=tail_call, bit1=entry,
+	// bit2=chain_ok, bit3=stack_snap).
+	uint8_t get_async_flags(uint64_t gen) const noexcept
+	{
+		const uint64_t s = async_flags_cache.load(std::memory_order_acquire);
+		return (s >> 4) == gen ? static_cast<uint8_t>(s & 0xFULL) :
+					 compute_async_flags_slow(gen);
 	}
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name);
 	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name,
@@ -111,6 +123,10 @@ class bpftime_prog {
 	bool program_loaded = false;
 	bool signal_ready = false;
 	bool loaded_from_aot = false;
+	int prog_fd = -1;
+	uint8_t async_audit_bits = 0;
+	mutable std::atomic<uint64_t> async_flags_cache{ 0 };
+	uint8_t compute_async_flags_slow(uint64_t gen) const noexcept;
 	std::map<unsigned, bool> signal_safe_helpers;
 	// Indices of all helpers registered into the VM (via
 	// bpftime_prog_register_raw_helper). Used to reject programs calling
@@ -133,6 +149,21 @@ class bpftime_prog {
 	std::optional<std::vector<char>> cuda_elf_binary;
 #endif
 };
+
+constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1u;
+constexpr uint8_t ASYNC_AUDIT_TAIL_CALL = 2u;
+constexpr uint8_t ASYNC_AUDIT_NEEDS_STACK = 4u;
+
+constexpr uint8_t ASYNC_FLAG_TAIL_CALL = 1u;
+constexpr uint8_t ASYNC_FLAG_ENTRY = 2u;
+constexpr uint8_t ASYNC_FLAG_CHAIN_OK = 4u;
+constexpr uint8_t ASYNC_FLAG_STACK_SNAP = 8u;
+
+uint8_t bpftime_audit_async_insns(const struct ebpf_inst *insns,
+				  size_t insn_cnt) noexcept;
+bool bpftime_try_offload_async_exec(const bpftime_prog *prog, const void *ctx,
+				    size_t ctx_size, uint8_t tail_call_depth,
+				    uint8_t async_flags) noexcept;
 
 } // namespace bpftime
 #endif

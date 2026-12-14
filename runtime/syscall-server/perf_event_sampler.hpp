@@ -47,7 +47,35 @@ class software_perf_event_sampler {
 	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	~software_perf_event_sampler() { close_all(); }
+	~software_perf_event_sampler()
+	{
+		if (bpftime_global_shm_is_initialized()) {
+			if (auto *r = shm_holder.global_shared_memory
+					      .get_async_tail_call_ring()) {
+				const auto enq = r->enqueued.load(std::memory_order_relaxed);
+				const auto fb = r->sync_fallbacks.load(std::memory_order_relaxed);
+				const auto dead = r->dead_skipped.load(std::memory_order_relaxed);
+				if (enq || fb || dead)
+					SPDLOG_INFO("Async exec summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+						    enq, r->consumed.load(std::memory_order_relaxed), fb, dead);
+			}
+		}
+		close_all();
+	}
+
+	size_t drain_async_tail_calls()
+	{
+		if (!bpftime_global_shm_is_initialized() ||
+		    !shm_holder.global_shared_memory.has_async_tail_call_ring())
+			return 0;
+		if (busy_.test_and_set(std::memory_order_acquire))
+			return 0;
+		struct clear_guard {
+			std::atomic_flag &f;
+			~clear_guard() { f.clear(std::memory_order_release); }
+		} guard{ busy_ };
+		return drain_async_tail_calls_locked();
+	}
 
 	// Lock-free, signal-free, zero-extra-thread poll invoked inline from
 	// the collector's existing epoll_wait loop.
@@ -60,6 +88,7 @@ class software_perf_event_sampler {
 			~clear_guard() { f.clear(std::memory_order_release); }
 		} guard{ busy_ };
 
+		(void)drain_async_tail_calls_locked();
 		const auto now = std::chrono::steady_clock::now();
 		if (has_polled_ && now - last_poll_ < std::chrono::milliseconds(5))
 			return;
@@ -708,6 +737,71 @@ class software_perf_event_sampler {
 		current_perf_sample_override = prev_ov;
 	}
 
+	size_t drain_async_tail_calls_locked() noexcept
+	{
+		auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+		if (!ring)
+			return 0;
+		size_t drained = 0;
+		for (uint32_t i = 0; i < ring->capacity; ++i) {
+			const uint32_t idx = (atc_cursor_++) & ring->mask;
+			auto &slot = ring->slots[idx];
+			if (slot.ready.load(std::memory_order_acquire) == 0 ||
+			    !slot.lock.try_lock())
+				continue;
+			if (slot.ready.load(std::memory_order_acquire) == 0) {
+				slot.lock.unlock();
+				continue;
+			}
+			if (slot.executing != 0) {
+				slot.executing = 0;
+				slot.ready.store(0, std::memory_order_release);
+				slot.lock.unlock();
+				ring->dead_skipped.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			slot.executing = 1;
+			try {
+				bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+				if (!prog) {
+					(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+					prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+				}
+				if (prog && slot.ctx_len > 0) {
+					uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+					std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
+					perf_sample_override ov{
+						slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
+						slot.stack_len ? ring->stack_buf(idx) : nullptr,
+						slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
+						slot.ktime_ns, slot.has_cookie != 0,
+						slot.attach_cookie, slot.func_ip
+					};
+					struct ov_guard_t {
+						const perf_sample_override *prev;
+						explicit ov_guard_t(const perf_sample_override *c) noexcept
+							: prev(current_perf_sample_override)
+						{ current_perf_sample_override = c; }
+						~ov_guard_t() noexcept { current_perf_sample_override = prev; }
+					} ov_guard(&ov);
+					scoped_async_vcpu_override vcpu_guard(
+						slot.tail_call_depth > 0 ?
+							static_cast<int>(ring->real_ncpu + idx) : -1);
+					scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
+					uint64_t ret = 0;
+					(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
+				}
+			} catch (...) {
+			}
+			slot.executing = 0;
+			slot.ready.store(0, std::memory_order_release);
+			slot.lock.unlock();
+			ring->consumed.fetch_add(1, std::memory_order_relaxed);
+			++drained;
+		}
+		return drained;
+	}
+
 	void drain_samples()
 	{
 		const size_t n_entries = entries_.size();
@@ -765,9 +859,11 @@ class software_perf_event_sampler {
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
+	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else
 	void poll() {}
+	size_t drain_async_tail_calls() { return 0; }
 
     private:
 	bpf_attach_ctx ctx_;

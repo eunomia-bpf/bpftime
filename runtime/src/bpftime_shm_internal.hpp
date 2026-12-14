@@ -69,6 +69,210 @@ struct bpftime_vcpu_locks {
 	robust_shm_recovering_mutex locks[BPFTIME_MAX_CPU_COUNT];
 };
 
+// Bounded per-slot robust-mutex ring for opt-in out-of-process async BPF
+// execution (BPFTIME_ASYNC_EXEC). Constructed in SHM only when configured,
+// leaving bpftime_vcpu_locks and the default-OFF path untouched. Slot i is
+// paired 1:1 with overflow per-CPU column (real_ncpu + i).
+class bpftime_prog;
+
+struct bpftime_async_tail_call_ring {
+	static constexpr uint32_t MAX_RULES = 16;
+	static constexpr uint32_t MAX_CAPACITY = 512;
+	static constexpr uint32_t MAX_CTX_BYTES = 320;
+
+	struct rule {
+		bool is_index = false;
+		int32_t prog_index = -1;
+		uint8_t nth = 0; // 0 = entry offload; 1..32 = N-th tail_call
+		char pattern[32]{};
+	};
+
+	struct slot_t {
+		robust_shm_recovering_mutex lock;
+		std::atomic<uint8_t> ready{ 0 };
+		std::atomic<uint8_t> executing{ 0 };
+		uint8_t tail_call_depth = 0;
+		uint8_t has_cookie = 0;
+		int32_t target_prog_fd = -1;
+		int32_t pid = 0;
+		int32_t tid = 0;
+		uint32_t ctx_len = 0;
+		uint32_t stack_len = 0;
+		char comm[16]{};
+		uint64_t fsbase = 0;
+		uint64_t stack_rsp = 0;
+		uint64_t ktime_ns = 0;
+		uint64_t attach_cookie = 0;
+		uint64_t func_ip = 0;
+		uint8_t ctx_buf[MAX_CTX_BYTES]{};
+	};
+
+	uint32_t real_ncpu = 0, capacity = 0, mask = 0, max_stack_bytes = 0,
+		 rule_count = 0;
+	rule rules[MAX_RULES]{};
+	std::atomic<uint64_t> prog_array_gen{ 1 };
+	std::atomic<uint32_t> prod_seed{ 0 };
+	std::atomic<uint64_t> enqueued{ 0 }, consumed{ 0 }, sync_fallbacks{ 0 },
+		dead_skipped{ 0 };
+	slot_t slots[MAX_CAPACITY];
+	bytes_vec stack_storage;
+
+	static bool glob_match(const char *p, const char *s) noexcept
+	{
+		const char *star = nullptr, *ss = s;
+		while (*s) {
+			if (*p == '*') { star = p++; ss = s; }
+			else if (*p == *s) { ++p; ++s; }
+			else if (star) { p = star + 1; s = ++ss; }
+			else return false;
+		}
+		while (*p == '*') ++p;
+		return *p == '\0';
+	}
+
+	static uint32_t parse_rules(const char *spec, rule *out,
+				    uint32_t max_rules) noexcept
+	{
+		if (!spec || !*spec)
+			return 0;
+		uint32_t count = 0;
+		for (const char *p = spec; *p && count < max_rules;) {
+			while (*p == ',' || *p == ' ' || *p == '\t')
+				++p;
+			if (!*p)
+				break;
+			const char *end = p, *colon = nullptr;
+			for (; *end && *end != ','; ++end)
+				if (*end == ':')
+					colon = end;
+			const char *pe = colon ? colon : end;
+			while (pe > p && (pe[-1] == ' ' || pe[-1] == '\t'))
+				--pe;
+			bool has_nth = false;
+			unsigned long nth_val = 0;
+			if (colon && colon + 1 < end) {
+				for (const char *q = colon + 1; q < end; ++q)
+					if (*q >= '0' && *q <= '9') {
+						nth_val = nth_val * 10 + (unsigned)(*q - '0');
+						has_nth = true;
+					}
+			}
+			const size_t plen = static_cast<size_t>(pe - p);
+			if (plen > 0) {
+				rule &r = out[count] = {};
+				if (*p == '#' && plen > 1) {
+					int32_t idx = 0;
+					bool ok = true;
+					for (size_t i = 1; i < plen && ok; ++i)
+						ok = (p[i] >= '0' && p[i] <= '9') &&
+						     ((idx = idx * 10 + (p[i] - '0')), true);
+					if (ok) {
+						r.is_index = true;
+						r.prog_index = idx;
+						r.nth = has_nth ?
+							static_cast<uint8_t>(std::clamp(nth_val, 1UL, 32UL)) : 1;
+						++count;
+					}
+				} else {
+					const size_t n = std::min(plen, sizeof(r.pattern) - 1);
+					std::memcpy(r.pattern, p, n);
+					r.pattern[n] = '\0';
+					r.nth = has_nth ?
+						static_cast<uint8_t>(std::clamp(nth_val, 0UL, 32UL)) : 0;
+					++count;
+				}
+			}
+			p = end;
+		}
+		return count;
+	}
+
+	bpftime_async_tail_call_ring(
+		boost::interprocess::managed_shared_memory &mem,
+		uint32_t rncpu, uint32_t cap, uint32_t stack_bytes,
+		const char *spec)
+		: real_ncpu(rncpu), capacity(cap), mask(cap - 1),
+		  max_stack_bytes(stack_bytes),
+		  stack_storage(mem.get_segment_manager())
+	{
+		rule_count = parse_rules(spec, rules, MAX_RULES);
+		if (max_stack_bytes > 0)
+			stack_storage.resize(size_t(capacity) * max_stack_bytes);
+	}
+
+	bool matches_entry(const char *prog_name) const noexcept
+	{
+		if (!prog_name)
+			return false;
+		for (uint32_t i = 0; i < rule_count; ++i)
+			if (!rules[i].is_index && rules[i].nth == 0 &&
+			    glob_match(rules[i].pattern, prog_name))
+				return true;
+		return false;
+	}
+
+	uint16_t match_rule_mask(const char *prog_name,
+				 int32_t idx) const noexcept
+	{
+		uint16_t m = 0;
+		for (uint32_t i = 0; i < rule_count; ++i) {
+			if (rules[i].nth == 0)
+				continue;
+			if (rules[i].is_index ? (rules[i].prog_index == idx) :
+			    (prog_name && glob_match(rules[i].pattern, prog_name)))
+				m |= static_cast<uint16_t>(1u << i);
+		}
+		return m;
+	}
+
+	uint8_t *stack_buf(uint32_t idx) noexcept
+	{
+		return max_stack_bytes ?
+			       stack_storage.data() + size_t(idx) * max_stack_bytes :
+			       nullptr;
+	}
+
+	// Claims an empty slot (pass 0) or reclaims a slot left behind by a
+	// collector that died mid-continuation (executing != 0, pass 1). Live
+	// queued slots are never dropped; full ring returns -1 for sync fallback.
+	int try_claim_slot(uint32_t &tls_hint) noexcept
+	{
+		if (tls_hint == 0)
+			tls_hint = prod_seed.fetch_add(1, std::memory_order_relaxed) + 1;
+		const uint32_t start = (tls_hint++) & mask;
+		for (int pass = 0; pass < 2; ++pass) {
+			for (uint32_t i = 0; i < capacity; ++i) {
+				const uint32_t idx = (start + i) & mask;
+				slot_t &s = slots[idx];
+				const uint8_t rdy = s.ready.load(std::memory_order_acquire);
+				if (rdy != 0 &&
+				    (pass == 0 ||
+				     s.executing.load(std::memory_order_relaxed) == 0))
+					continue;
+				if (!s.lock.try_lock())
+					continue;
+				if (s.ready.load(std::memory_order_acquire) == 0)
+					return static_cast<int>(idx);
+				if (pass == 1 &&
+				    s.executing.load(std::memory_order_relaxed) != 0) {
+					s.executing.store(0, std::memory_order_relaxed);
+					s.ready.store(0, std::memory_order_release);
+					dead_skipped.fetch_add(1, std::memory_order_relaxed);
+					return static_cast<int>(idx);
+				}
+				s.lock.unlock();
+			}
+		}
+		return -1;
+	}
+
+	void unlock_slot(int idx) noexcept
+	{
+		if (idx >= 0 && static_cast<uint32_t>(idx) < capacity)
+			slots[idx].lock.unlock();
+	}
+};
+
 // Fixed-capacity, lock-free PID table stored directly in shared memory.
 // Slot value 0 means empty. Every operation is atomic: no heap/SHM
 // allocation and no interprocess lock, so a process killed mid-operation
@@ -194,6 +398,7 @@ class bpftime_shm {
 
 	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
+	bpftime_async_tail_call_ring *async_tail_call_ring = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
@@ -287,6 +492,22 @@ class bpftime_shm {
 	// Returns UINT64_MAX if the epoch couldn't be stabilized within max_tries.
 	std::uint64_t read_stable_epoch_seq(int max_tries = 200) const;
 	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
+	int vcpu_slot_count() const noexcept
+	{
+		if (!vcpu_locks || vcpu_locks->ncpu == 0)
+			return 0;
+		return static_cast<int>(vcpu_locks->ncpu) +
+		       (async_tail_call_ring ?
+				static_cast<int>(async_tail_call_ring->capacity) : 0);
+	}
+	bool has_async_tail_call_ring() const noexcept { return async_tail_call_ring != nullptr; }
+	bpftime_async_tail_call_ring *get_async_tail_call_ring() noexcept { return async_tail_call_ring; }
+	void bump_async_prog_array_gen() noexcept
+	{
+		if (async_tail_call_ring)
+			async_tail_call_ring->prog_array_gen.fetch_add(1, std::memory_order_release);
+	}
+	uint8_t compute_prog_async_flags(const bpftime_prog &prog) const noexcept;
 	// The CPU's own slot first; if a preempted holder still has it, the
 	// next free slot after it, which belongs to another CPU.
 	int try_lease_vcpu(int cpu) noexcept
@@ -312,6 +533,7 @@ private:
 	// Returns the map handler for `fd`, or nullptr (with errno=ENOENT) if
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
+	void init_async_tail_call(bool find_or_create);
 
 public:
 	bool is_ringbuf_map_fd(int fd) const;
