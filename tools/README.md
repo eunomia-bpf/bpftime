@@ -98,6 +98,15 @@ bpftime attach 1234
 bpftime attach -s 1234
 ```
 
+**Known limitation**: `attach` can hang a multithreaded target for good.
+Frida's injector creates its bootstrap thread with `pthread_create()` on the
+target's main thread. If that thread is inside a glibc `malloc`/`calloc` call
+at that moment, it already holds the `main_arena` lock, and `pthread_create()`
+waits on the same lock (`allocate_stack` -> `_dl_allocate_tls` -> `calloc`).
+The target and `bpftime attach` then both stop responding (#860). For
+allocation-heavy processes, start the target under bpftime instead
+(`bpftime start`, or `LD_PRELOAD` of the agent), which needs no injection.
+
 #### `detach` - Detach all attached agents
 Requests synchronous detachment over the Linux agent IPC socket. `bpftime start` and Frida injection enable IPC automatically. Bare `LD_PRELOAD` starts without control threads; set `BPFTIME_ENABLE_AGENT_IPC=1` to enable IPC, or `0` to keep it disabled for `bpftime start`. Host signal dispositions are preserved.
 
