@@ -287,6 +287,10 @@ std::string filter_compiled_ptx_for_ebpf_program(std::string input)
 std::pair<size_t, size_t> find_kernel_body(const std::string &ptx,
 					   const std::string &kernel)
 {
+	// Most PTX blobs in a fatbin do not contain the target kernel. A plain
+	// substring search rules them out without the regex scan below.
+	if (ptx.find(kernel) == std::string::npos)
+		return { std::string::npos, std::string::npos };
 	static std::regex kernel_entry(
 		R"((\.visible\s+)?\.entry\s+(\w+)\s*\(([^)]*)\))");
 	std::smatch m;
