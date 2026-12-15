@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Run example/mixed-kernel-user under bpftime_daemon: an unmodified libbpf
 # loader attaches a kernel kprobe (do_unlinkat) and a uprobe (libc malloc)
-# that share one hash map. The daemon moves the uprobe into bpftime, so a
-# victim started with the bpftime agent must show both counters in the same
-# map: unlinks counted by the kernel and mallocs counted in userspace.
+# that share one hash map and one perf event array. The daemon moves the
+# uprobe into bpftime, so a victim started with the bpftime agent must show
+# both counters in the same map (unlinks counted by the kernel, mallocs
+# counted in userspace) and perf records from both programs in the same
+# perf buffer.
 # Run as root from the repository root after `cmake --build build --target
 # install` (bpftime installed in ~/.bpftime of the invoking user, or
 # BPFTIME_INSTALL).
@@ -66,8 +68,12 @@ wait_for "$logs/victim.log" "^pid [0-9]+:" 30 || fail "the victim did not start"
 victim=$(grep -Eo '^pid [0-9]+' "$logs/victim.log" | head -n1 | cut -d' ' -f2)
 
 if ! wait_for "$logs/mixed.log" \
-	"^pid=$victim kernel unlinks: [1-9][0-9]* user mallocs: [1-9]" 30; then
+	"^pid=$victim kernel unlinks: [1-9][0-9]* user mallocs: [1-9][0-9]* " 30; then
 	fail "pid $victim does not have both a kernel and a userspace count in the shared map"
 fi
+if ! wait_for "$logs/mixed.log" \
+	"^pid=$victim .* kernel records: [1-9][0-9]* user records: [1-9]" 30; then
+	fail "pid $victim does not have perf records from both the kernel and userspace program"
+fi
 grep -E "^pid=$victim " "$logs/mixed.log" | tail -n1
-echo "kprobe (kernel) and uprobe (bpftime) counted pid $victim in the same map"
+echo "kprobe (kernel) and uprobe (bpftime) counted pid $victim in the same map and sent records through the same perf event array"
