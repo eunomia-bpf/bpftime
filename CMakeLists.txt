@@ -287,10 +287,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   )
 endif()
 
-if(${BUILD_BPFTIME_DAEMON} AND ${BPFTIME_BUILD_WITH_LIBBPF})
-  add_subdirectory(daemon)
-endif()
-
 add_subdirectory(tools)
 
 if(${BUILD_ATTACH_IMPL_EXAMPLE})

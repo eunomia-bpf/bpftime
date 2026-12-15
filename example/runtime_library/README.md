@@ -26,7 +26,7 @@ git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conforman
 cmake -S . -B build-library -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_UBPF_JIT=ON \
   -DBPFTIME_ENABLE_FRIDA=OFF -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-  -DBUILD_BPFTIME_DAEMON=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
+  -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
   -DBPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE=ON -DBPFTIME_ENABLE_UNIT_TESTING=ON
 cmake --build build-library --target runtime_library -j2
 ./build-library/example/runtime_library/runtime_library

@@ -98,7 +98,6 @@ jobs:
           echo "Building bpftime with CMake (INFO)"
           cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
             -DBPFTIME_LLVM_JIT=1 \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DTEST_LCOV=YES \
             -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'"
@@ -111,7 +110,6 @@ jobs:
           echo "Building bpftime with CMake (TRACE)"
           cmake -Bbuild-trace -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
             -DBPFTIME_LLVM_JIT=1 \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DTEST_LCOV=YES \
             -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" \

@@ -86,7 +86,7 @@ jobs:
 
       - name: Build for frida uprobe attach tests
         run: |
-          cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -DBUILD_BPFTIME_DAEMON=OFF -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
+          cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
           cmake --build build --config Debug --target bpftime_frida_uprobe_attach_tests -j$(nproc)
       - name: Run frida uprobe attach tests
         run: |
@@ -114,7 +114,7 @@ jobs:
         run: |
           # A separate build tree keeps the frida build (and its ccache hits)
           # intact instead of deleting the build directory.
-          cmake -DTEST_LCOV=ON -DBUILD_BPFTIME_DAEMON=OFF -B build-syscall -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
+          cmake -DTEST_LCOV=ON -B build-syscall -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
           cmake --build build-syscall --config Debug --target bpftime_syscall_trace_attach_tests -j$(nproc)
 
       - name: Run syscall trace uprobe attach tests

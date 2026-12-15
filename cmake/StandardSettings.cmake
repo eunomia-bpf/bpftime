@@ -108,8 +108,6 @@ endif()
 # whether to enable eBPF verifier in userspace
 option(ENABLE_EBPF_VERIFIER "Whether to enable ebpf verifier" OFF)
 
-# whether to build with bpftime daemon
-option(BUILD_BPFTIME_DAEMON "Whether to build the bpftime daemon" ON)
 
 # whether to build single static library
 option(BPFTIME_BUILD_STATIC_LIB "Whether to build a single static library for different archive files" OFF)

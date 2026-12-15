@@ -39,12 +39,8 @@ make unit-test
 # Run runtime tests only
 make unit-test-runtime
 
-# Run daemon tests only
-make unit-test-daemon
-
 # Run specific test binary
 ./build/runtime/unit-test/bpftime_runtime_tests
-./build/daemon/test/bpftime_daemon_tests
 ```
 
 ### Running Examples
@@ -98,11 +94,7 @@ The codebase is organized into distinct components that interact through well-de
    - `syscall_trace_attach_impl/`: Syscall interception
    - `nv_attach_impl/`: CUDA/GPU event attachment
 
-4. **`daemon/`** - System monitoring and kernel interaction
-   - Monitors kernel eBPF operations
-   - Can redirect to userspace runtime
-
-5. **`bpftime-verifier/`** - Safety verification
+4. **`bpftime-verifier/`** - Safety verification
    - Wraps PREVAIL verifier for userspace
    - Optional kernel verifier integration
 

@@ -73,7 +73,6 @@ jobs:
         run: |
           cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
             -DBPFTIME_LLVM_JIT=1 \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF
       - name: Build tool targets
         run: |

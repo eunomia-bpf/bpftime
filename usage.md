@@ -151,18 +151,16 @@ The default behavior is using LLVM JIT, you can also use ubpf JIT by compile wit
 
 ### Run with kernel eBPF and kernel verifier
 
-You can run the eBPF program in userspace with kernel eBPF in two ways. The kernel must have eBPF support enabled, and kernel version should be higher enough to support mmap eBPF map.
+You can run eBPF programs in userspace together with the Linux kernel eBPF loader and kernel verifier via `libbpftime-syscall-server.so`. The kernel must have eBPF support enabled, and the kernel version must be new enough to support mmap eBPF maps.
 
-- Use `BPFTIME_RUN_WITH_KERNEL` to load the eBPF eBPF application with kernel eBPF loader and kernel verifier. The program will be load into the kernel for verify, but can still run in userspace with bpftime agent.
-- Use `BPFTIME_NOT_LOAD_PATTERN` to skip loading the eBPF program into the kernel when the `BPFTIME_RUN_WITH_KERNEL` is set. The pattern is a regular expression to match the program name. This can help skip some userspace only eBPF programs which is not supported by kernel verifier.
-
-1. with the shared library `libbpftime-syscall-server.so`, for example:
+- Use `BPFTIME_RUN_WITH_KERNEL` to load the eBPF application with the kernel eBPF loader and kernel verifier. The program is loaded into the kernel for verification and can still run in userspace with the bpftime agent.
+- Use `BPFTIME_NOT_LOAD_PATTERN` to skip loading matching eBPF programs into the kernel when `BPFTIME_RUN_WITH_KERNEL` is set (regular expression on program name), which skips userspace-only programs unsupported by the kernel verifier.
 
 ```sh
 BPFTIME_NOT_LOAD_PATTERN=start_.* BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
-2. Using daemon mode, see <https://github.com/eunomia-bpf/bpftime/tree/master/daemon>
+Note: legacy kernel daemon mode (`daemon/`) was archived at commit `f6b464f` and removed from `master`; use `BPFTIME_RUN_WITH_KERNEL=true` with `libbpftime-syscall-server.so` for kernel/userspace cooperation.
 
 ### Control Log Level
 

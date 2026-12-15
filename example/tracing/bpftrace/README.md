@@ -47,7 +47,6 @@ And then:
 $ sudo SPDLOG_LEVEL=error ~/.bpftime/bpftime start -s cat build/install_manifest.txt
 [2023-10-27 19:17:41.677] [info] Entering bpftime agent
 [2023-10-27 19:17:41.986] [info] Global shm constructed. shm_open_type 1 for bpftime_maps_shm
-/root/.bpftime/bpftime_daemon
 /root/.bpftime/bpftimetool
 /root/.bpftime/libbpftime-agent.so
 /root/.bpftime/libbpftime-agent-transformer.so
