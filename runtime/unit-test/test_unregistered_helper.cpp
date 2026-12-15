@@ -121,7 +121,8 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 			REQUIRE(prog.bpftime_prog_load(jit) == 0);
 			REQUIRE(prog.prepare_for_signal_execution() == -ENOTSUP);
 			uint64_t result = 0;
-			REQUIRE_THROWS(prog.bpftime_prog_exec(nullptr, 0, &result));
+			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &result) ==
+				-EINVAL);
 		}
 	}
 #endif
