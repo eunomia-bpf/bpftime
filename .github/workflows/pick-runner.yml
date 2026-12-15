@@ -2,14 +2,16 @@ name: Pick runner
 
 # Picks where a workflow's Linux jobs run: the organization's runners (by
 # default the x64 VM runners, [self-hosted, linux, x64, vm]) when they have
-# room for all of this workflow's jobs now, GitHub's runners otherwise. Room
-# is the runners' slots minus the jobs already running or waiting for them in
-# the newest runs, so a workflow never queues behind a full set of
-# organization runners, and a down cluster, whose jobs keep waiting, sends
-# later runs to GitHub. A fork or any API error also picks GitHub. The
-# repository or organization variables BPFTIME_LINUX_RUNNER (a JSON list of
-# runner labels) and BPFTIME_LINUX_RUNNER_SLOTS (slot count) override the
-# choice and capacity for the x64 jobs without editing workflow files.
+# room for all of this workflow's jobs now, GitHub's runners otherwise. For
+# the x64 VM runners, room is the free slots the cluster reports (arc-slots)
+# when it answers. Otherwise room is the runners' slots minus the jobs
+# already running or waiting for them in the newest runs, so a workflow never
+# queues behind a full set of organization runners, and a down cluster, whose
+# jobs keep waiting, sends later runs to GitHub. A fork or any API error also
+# picks GitHub. The repository or organization variables BPFTIME_LINUX_RUNNER
+# (a JSON list of runner labels) and BPFTIME_LINUX_RUNNER_SLOTS (slot count,
+# used when the cluster does not answer) override the choice and capacity for
+# the x64 jobs without editing workflow files.
 
 on:
   workflow_call:
