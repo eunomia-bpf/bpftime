@@ -30,26 +30,40 @@ struct bloom_test_shm {
 	}
 };
 
+// (1 - e^(-k*n/m))^k for the filter's power-of-two bit array of
+// max_entries * nr_hashes * 7 / 5 bits.
+double theoretical_false_positive_rate(uint32_t max_entries,
+				       unsigned int nr_hashes, int n_add)
+{
+	size_t bits = 1;
+	while (bits < static_cast<size_t>(max_entries) * nr_hashes * 7 / 5)
+		bits <<= 1;
+	double k = nr_hashes;
+	return std::pow(1.0 - std::exp(-k * n_add / static_cast<double>(bits)),
+			k);
+}
+
 double measure_false_positive_rate(managed_shared_memory &shm,
 				   BloomHashAlgorithm algo, uint32_t max_entries,
 				   unsigned int nr_hashes, int n_add,
 				   int n_probe, uint32_t seed)
 {
-	bloom_filter_map_impl bf(shm, sizeof(int), max_entries, nr_hashes, algo);
-	std::mt19937 gen(seed);
-	std::uniform_int_distribution<int> dist(1, 100000000);
-	std::set<int> added;
+	bloom_filter_map_impl bf(shm, sizeof(uint64_t), max_entries, nr_hashes,
+				 algo);
+	std::mt19937_64 gen(seed);
+	std::uniform_int_distribution<uint64_t> dist(1, UINT64_MAX);
+	std::set<uint64_t> added;
 	while (static_cast<int>(added.size()) < n_add) {
-		int v = dist(gen);
+		uint64_t v = dist(gen);
 		if (added.insert(v).second)
 			REQUIRE(bf.map_push_elem(&v, BPF_ANY) == 0);
 	}
-	for (int v : added)
+	for (uint64_t v : added)
 		REQUIRE(bf.map_peek_elem(&v) == 0);
 
 	int false_positives = 0;
 	for (int i = 0; i < n_probe; ++i) {
-		int v;
+		uint64_t v;
 		do {
 			v = dist(gen);
 		} while (added.count(v) > 0);
@@ -174,11 +188,12 @@ TEST_CASE("Bloom Filter False Positive Bounds Across Algorithms and Loads",
 			env.shm, algo, 1000, 5, 100, 500, 42);
 		REQUIRE(low_fp < 0.1);
 
-		// Medium load: 30% of max_entries -> bounded false-positive rate
+		// 80% of max_entries: the rate stays within 5x of theory, which
+		// a hash that reaches only part of the bit array does not
 		double med_fp = measure_false_positive_rate(
-			env.shm, algo, 10000, 5, 3000, 2000, 12345);
-		REQUIRE(med_fp >= 0.0);
-		REQUIRE(med_fp < 0.5);
+			env.shm, algo, 5000, 5, 4000, 20000, 12345);
+		REQUIRE(med_fp <=
+			5.0 * theoretical_false_positive_rate(5000, 5, 4000));
 
 		// Overloaded: 2x max_entries -> observable but not saturated (100%)
 		double high_fp = measure_false_positive_rate(
