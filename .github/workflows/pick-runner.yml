@@ -39,7 +39,14 @@ on:
 
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # The organization's pick runners (small VMs in the eunomia-bpf cluster)
+    # start this job at once. On GitHub's runners it waited behind every
+    # queued hosted job before it could send anything to the VM runners.
+    # Setting the variable BPFTIME_PICK_ON_GITHUB (any value) moves it back to
+    # GitHub, for example while the cluster is down; pull requests from forks
+    # see no variables and always use the pick runners. A fork's own runs
+    # stay on GitHub, which has no pick runners for it.
+    runs-on: ${{ (github.repository != 'eunomia-bpf/bpftime' || vars.BPFTIME_PICK_ON_GITHUB) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","pick"]') }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -64,6 +71,14 @@ jobs:
           [ -n "$FORCED" ] && pick "$FORCED" "BPFTIME_LINUX_RUNNER picks $FORCED"
           [ "$GITHUB_REPOSITORY" = eunomia-bpf/bpftime ] || pick "$hosted" "GitHub: the organization runners serve eunomia-bpf/bpftime only"
           SLOTS=${SLOTS_OVERRIDE:-$SLOTS}
+          # On the pick runners the cluster answers how many VM runner slots are
+          # free (arc-slots), without one API call per queued run: during a large
+          # queue those calls exceed the token's hourly limit.
+          if [ "$local_labels" = '["self-hosted","linux","x64","vm"]' ] &&
+            free=$(curl -fsS --max-time 5 http://arc-slots.arc-runners.svc.cluster.local:8080/ | jq -er .free); then
+            [ "$free" -ge "$JOBS" ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
+            pick "$hosted" "GitHub: $free VM slots free; this workflow $JOBS jobs"
+          fi
           case "$SLOTS" in ''|*[!0-9]*) pick "$hosted" "GitHub: invalid BPFTIME_LINUX_RUNNER_SLOTS=$SLOTS" ;; esac
           # A job waiting for the organization runners belongs to a run that
           # has not completed, and that run's own status is often still
