@@ -1,8 +1,9 @@
 // Archived OSDI '25 paper prototype helpers moved out of core runtime/extension/.
 // These single-ring liburing helpers back the Redis durability-tuning paper
-// experiments in this directory (helper IDs 1006..1010). To reproduce the
-// original BPFTIME_ENABLE_IOURING_EXT=1 build verbatim, check out commit
-// 9b10f4c in Git history.
+// experiments in this directory (helper IDs 1006..1010). Reference copy only:
+// no build compiles this file and current bpftime does not register these
+// helpers. To run the benchmark, build the runtime from commit 9b10f4c with
+// -DBPFTIME_ENABLE_IOURING_EXT=1 (see README.md).
 #if defined(__linux__)
 #include <cstddef>
 #include <cstdint>

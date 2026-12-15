@@ -47,6 +47,16 @@ Before building and running the benchmark, make sure you have the following inst
 
 ## Building and Running
 
+> **Runtime needed (OSDI '25 paper artifact):** every implementation in this directory calls the experimental single-ring `io_uring` helpers (`EXTENDED_UFUNC_IOURING_*`, helper IDs `1006..1010`), which current bpftime no longer registers. Build the runtime from commit `9b10f4c`, the last commit that has them, with the extension turned on:
+>
+> ```bash
+> git checkout 9b10f4c
+> cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1 -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
+> cmake --build build --config RelWithDebInfo -j
+> ```
+>
+> [`iouring_ext_helpers.cpp`](iouring_ext_helpers.cpp) keeps the helper code for reference only; no build compiles it.
+
 ### Building Redis
 
 The benchmark uses a modified version of Redis that includes support for BPFtime extensions. To build Redis:
@@ -94,8 +104,6 @@ make
 ```
 
 **IO_uring Implementation:**
-
-> **Note (OSDI '25 paper artifact)**: The experimental single-ring `io_uring` helpers (`EXTENDED_UFUNC_IOURING_*`, helper IDs `1006..1010`) were moved out of core `runtime/extension/` into [`iouring_ext_helpers.cpp`](iouring_ext_helpers.cpp). To reproduce the original `-DBPFTIME_ENABLE_IOURING_EXT=1` build verbatim, check out commit `9b10f4c` in Git history.
 
 ```bash
 cd poc-iouring-minimal
