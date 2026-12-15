@@ -72,11 +72,13 @@ Useful overrides: `BUILD_DIR` (or `BPFTIME_REPO_ROOT`), `RUN_SECONDS`,
 `LOG_DIR`, `LIBC_PATH`, `BPFTIME_SHM_MEMORY_MB`. The script fails unless all of
 the following are observed:
 
-1. bpftime creates both `malloc` and `free` userspace uprobe perf-event
-   handlers on the detected `libc.so.6`;
-2. both profiler `BPF_LINK_CREATE` perf-event links (with `bpf_cookie`) are
-   emulated and attached in userspace;
-3. the bpftime agent reports `Attach successfully` inside the victim;
+1. `libbpftime-syscall-server.so` enters rootless seccomp mode and creates both
+   `malloc` and `free` userspace uprobe perf-event handlers on `libc.so.6`;
+2. the collector logs `Attached probes` after emulating both `BPF_LINK_CREATE`
+   perf-event links (with `bpf_cookie`) in userspace;
+3. `libbpftime-agent.so` finishes attaching inside the victim (`Attach
+   successfully`, or `Attach finished with ...` when the upstream profiler's
+   kernel-only tracepoint/perf handlers are skipped in userspace);
 4. the collector exports a `Profiles` payload whose `process.executable.name`
    is `victim`.
 
