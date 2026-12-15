@@ -22,7 +22,7 @@ You should test it with two types of server:
 
 ## Usage
 
-- Build and run bpftime_daemon. see <https://github.com/eunomia-bpf/bpftime>
+- Build and run `bpftime_daemon` from the archived pre-removal revision ([commit `f6b464f`](https://github.com/eunomia-bpf/bpftime/tree/f6b464f/daemon); the legacy daemon used in this historical paper experiment was archived and removed from `master`).
 - Run the go-server (./go-server/main). If not runnable, build it with `go build main.go`
 - Run rust_example from <https://github.com/eunomia-bpf/deepflow/tree/main/build-results> . If unable to run, see <https://github.com/eunomia-bpf/deepflow/blob/main/build.md> for how to build it
 - Use attach mode to run bpftime agent. `bpftime attach PID`. PID could be retrived from `ps -aux | grep main`

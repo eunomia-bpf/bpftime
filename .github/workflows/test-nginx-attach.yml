@@ -69,7 +69,7 @@ jobs:
           variant: debian12
       - name: Build
         run: |
-          cmake -DCMAKE_BUILD_TYPE:STRING=Release -DBUILD_ATTACH_IMPL_EXAMPLE=YES -DBPFTIME_LLVM_JIT=YES -DBUILD_BPFTIME_DAEMON=OFF -DLLVM_DIR=/usr/lib/llvm-15/cmake -B build -S .
+          cmake -DCMAKE_BUILD_TYPE:STRING=Release -DBUILD_ATTACH_IMPL_EXAMPLE=YES -DBPFTIME_LLVM_JIT=YES -DLLVM_DIR=/usr/lib/llvm-15/cmake -B build -S .
           cmake --build build --config Release --target attach_impl_example_nginx -j$(nproc)
       - name: Display version of nginx
         run: |

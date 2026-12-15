@@ -92,7 +92,6 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=cmake/riscv64-toolchain.cmake \
             -DCMAKE_SYSROOT="$PKG_CONFIG_SYSROOT_DIR" \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=ON \
             -DENABLE_EBPF_VERIFIER=OFF \
             -DBPFTIME_LLVM_JIT=ON \

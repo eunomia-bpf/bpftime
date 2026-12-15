@@ -16,7 +16,6 @@ ENV PATH="${PATH}:/usr/lib/llvm-16/bin"
 
 RUN rm -rf build && mkdir build && cmake -Bbuild \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DBUILD_BPFTIME_DAEMON=1 \
     -DCMAKE_C_COMPILER=/usr/lib/llvm-16/bin/clang \
     -DCMAKE_CXX_COMPILER=/usr/lib/llvm-16/bin/clang++ \
     -DLLVM_CONFIG=/usr/lib/llvm-16/bin/llvm-config \

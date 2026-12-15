@@ -71,7 +71,7 @@ jobs:
           cmake -G Ninja -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBUILD_BPFTIME_DAEMON=OFF \
+            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
           cmake --build build --target bpftime_runtime_tests -j2
       - name: Test runtime

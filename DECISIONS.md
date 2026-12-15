@@ -5,6 +5,10 @@ Newest first. Read before starting a change. A pull request that reverses an ent
 - **2026-12-15: fold new tests into the existing test file when a change only modifies existing code** ([#1176](https://github.com/eunomia-bpf/bpftime/pull/1176#issuecomment-7720636885), [#1178](https://github.com/eunomia-bpf/bpftime/pull/1178#issuecomment-7720637371); stated in `CLAUDE.md` and the pull request template by [#1208](https://github.com/eunomia-bpf/bpftime/pull/1208)).
   > We avoid creating new test files when only modifying an existing code file unless a separate file is strictly required.
 
+- **2026-12-14: archive and remove legacy kernel `daemon/` mode from `master`** (archived in Git history at commit `f6b464f`). Unprivileged userspace `syscall-server` (including rootless `BPFTIME_GO_SECCOMP=1` and `BPFTIME_RUN_WITH_KERNEL=true`) and `agent` preload mode are the supported paths; `example/otel-ebpf-profiler` moves to rootless seccomp userspace mode, and the historical paper `benchmark/deepflow/` points to archived commit `f6b464f`.
+  > daemon 方式直接归档并且移出去?
+  > 这个改成用 rootless 的 scecomp 工作. 别的修. 论文当时的 deepflow 就指向旧的代码.
+
 - **2026-12-14: a new environment variable needs a maintainer's agreement** ([#1187](https://github.com/eunomia-bpf/bpftime/pull/1187#issuecomment-7716670663)). Restates the 2026-11-26 rule below for environment variables; `usage.md` lists every `BPFTIME_*` variable the runtime reads.
   > 另外要写进去一条规则, 新增新的环境变量也需要同意
 
