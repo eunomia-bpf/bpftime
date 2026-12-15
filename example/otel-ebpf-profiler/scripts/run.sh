@@ -117,7 +117,7 @@ kill -0 "${COLLECTOR_PID}" 2>/dev/null || { echo "collector exited before export
 [[ "$(grep -Eh 'Created uprobe/uretprobe perf event handler, module name .*libc\.so\.6,' "${LOG_DIR}"/bpftime-collector*log* 2>/dev/null | wc -l)" -ge 2 ]] ||
 	{ echo "bpftime did not create both malloc/free uprobe handlers" >&2; exit 1; }
 grep -Fq "Attached probes" "${LOG_DIR}/collector.log" ||
-	{ echo "bpftime did not emulate both profiler BPF_LINK_CREATE links" >&2; exit 1; }
+	{ echo "collector did not report its attached probes" >&2; exit 1; }
 grep -Fq "Attach successfully" "${LOG_DIR}"/bpftime-*log* 2>/dev/null ||
 	{ echo "bpftime agent did not attach inside the victim" >&2; exit 1; }
 grep -q "Profiles" "${LOG_DIR}/collector.log" && grep -q "process.executable.name: Str(victim)" "${LOG_DIR}/collector.log" ||

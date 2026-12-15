@@ -63,7 +63,7 @@ and system link dependencies remain. Neither `bpftime-agent.so` nor
 Catch2, argparse and uBPF's nested bpf_conformance sources are currently
 repository **configuration** dependencies; this executable does not link them
 and does not build the conformance runner. Python is used only by the test driver.
-The reduced build disables LLVM, Frida, libbpf, the verifier, daemon and CUDA.
+The reduced build disables LLVM, Frida, libbpf, the verifier and CUDA.
 Other configurations may add their own link/build dependencies.
 
 ## Lifecycle and ownership
