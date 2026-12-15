@@ -217,13 +217,6 @@ if(${BPFTIME_BUILD_WITH_LIBBPF})
 endif()
 add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
 
-if(BPFTIME_ENABLE_IOURING_EXT)
-  target_link_libraries(${PROJECT_NAME}
-    PUBLIC
-    uring
-  )
-endif()
-
 if(${ENABLE_EBPF_VERIFIER})
   target_include_directories(${PROJECT_NAME} PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
   target_link_libraries(${PROJECT_NAME} PRIVATE bpftime-verifier)

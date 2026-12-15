@@ -100,11 +100,6 @@ if(BPFTIME_ENABLE_MPK)
     add_definitions(-DBPFTIME_ENABLE_MPK)
 endif()
 
-option(BPFTIME_ENABLE_IOURING_EXT "Enable iouring helpers extensions." OFF)
-if(BPFTIME_ENABLE_IOURING_EXT)
-    add_definitions(-DBPFTIME_ENABLE_IOURING_EXT)
-endif()
-
 # whether to enable eBPF verifier in userspace
 option(ENABLE_EBPF_VERIFIER "Whether to enable ebpf verifier" OFF)
 
