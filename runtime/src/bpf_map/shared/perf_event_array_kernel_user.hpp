@@ -50,6 +50,7 @@ class perf_event_array_kernel_user_impl {
 	int map_get_next_key(const void *key, void *next_key);
 
 	struct user_ringbuffer_wrapper *ensure_current_map_user_ringbuf();
+	// Returns 0, or a negative errno.
 	int output_data_into_kernel(const void *buf, size_t size);
 	int get_user_ringbuf_fd();
 };
