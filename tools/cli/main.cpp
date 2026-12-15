@@ -282,16 +282,45 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 	return pid;
 }
 
+#ifdef __linux__
+extern "C" const unsigned char bpftime_frida_bootstrap_start[],
+	bpftime_frida_bootstrap_end[];
+__asm__(".pushsection .rodata\n"
+	".balign 16\n"
+	".globl bpftime_frida_bootstrap_start\n"
+	".hidden bpftime_frida_bootstrap_start\n"
+	"bpftime_frida_bootstrap_start:\n"
+	".incbin \"" BPFTIME_FRIDA_BOOTSTRAP "\"\n"
+	".globl bpftime_frida_bootstrap_end\n"
+	".hidden bpftime_frida_bootstrap_end\n"
+	"bpftime_frida_bootstrap_end:\n"
+	".popsection\n");
+#endif
+
 static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 {
 	spdlog::info("Injecting to {}", pid);
 	frida_init();
 	auto injector = frida_injector_new();
 	GError *err = nullptr;
+#ifdef __linux__
+	// Frida 17 maps the injected library itself; frida_bootstrap.c loads
+	// the agent with the target's dlopen instead.
+	std::string request = std::to_string(strlen(inject_path)) + ":" +
+			      inject_path + arg;
+	GBytes *bootstrap = g_bytes_new_static(
+		bpftime_frida_bootstrap_start,
+		bpftime_frida_bootstrap_end - bpftime_frida_bootstrap_start);
+	auto id = frida_injector_inject_library_blob_sync(
+		injector, pid, bootstrap, "bpftime_frida_bootstrap",
+		request.c_str(), nullptr, &err);
+	g_bytes_unref(bootstrap);
+#else
 	auto id = frida_injector_inject_library_file_sync(injector, pid,
 							  inject_path,
 							  "bpftime_agent_main",
 							  arg, nullptr, &err);
+#endif
 	if (err) {
 		spdlog::error("Failed to inject: {}", err->message);
 		g_error_free(err);
