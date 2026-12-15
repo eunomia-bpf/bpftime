@@ -15,6 +15,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef BPFTIME_CLI_BINARY
@@ -289,10 +291,13 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 	}
 }
 
-// `bpftime attach` must not deadlock a target whose main thread is inside
-// malloc() (#860). Frida's loader called pthread_create() on that thread and
-// waited forever on the glibc arena lock the thread itself held.
-TEST_CASE("attach does not hang a target that is allocating", "[cli][attach]")
+namespace
+{
+// Attach `attaches` times to a forked child that runs `body` on its main
+// thread next to an idle thread. `body` increments `*progress` as it runs;
+// after each attach the child must still be making progress.
+template <typename Body>
+void check_attach_keeps_target_running(Body body, int attaches)
 {
 	auto *progress = static_cast<volatile unsigned long *>(
 		mmap(nullptr, sizeof(long), PROT_READ | PROT_WRITE,
@@ -306,11 +311,8 @@ TEST_CASE("attach does not hang a target that is allocating", "[cli][attach]")
 			for (;;)
 				usleep(100000);
 		}).detach();
-		for (;;) {
-			void *volatile p = calloc(1, 24);
-			free(p);
-			++*progress;
-		}
+		body(progress);
+		_exit(0);
 	}
 	struct reaper {
 		pid_t pid;
@@ -323,11 +325,92 @@ TEST_CASE("attach does not hang a target that is allocating", "[cli][attach]")
 	const std::string attach = std::string("timeout 30 ") +
 				   BPFTIME_CLI_BINARY + " attach " +
 				   std::to_string(target) + " >/dev/null 2>&1";
-	for (int i = 0; i < 20; i++) {
+	for (int i = 0; i < attaches; i++) {
 		INFO("attach " << i);
 		CHECK(std::system(attach.c_str()) == 0);
 		unsigned long before = *progress;
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		REQUIRE(*progress != before);
 	}
+}
+
+void allocate_forever(volatile unsigned long *progress)
+{
+	for (;;) {
+		void *volatile p = calloc(1, 24);
+		free(p);
+		*progress = *progress + 1;
+	}
+}
+
+volatile unsigned long *small_stack_progress;
+
+void allocate_forever_on_small_stack()
+{
+	allocate_forever(small_stack_progress);
+}
+
+void *map_page0()
+{
+	return mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+} // namespace
+
+// `bpftime attach` must not deadlock a target whose main thread is inside
+// malloc() (#860). Frida's loader called pthread_create() on that thread and
+// waited forever on the glibc arena lock the thread itself held.
+TEST_CASE("attach does not hang a target that is allocating", "[cli][attach]")
+{
+	check_attach_keeps_target_running(allocate_forever, 20);
+}
+
+// `bpftime attach -s` maps page 0 executable with a NOP sled, so a call that
+// returns to address 0 does not fault there; the injector must still see its
+// calls complete and give the thread back.
+TEST_CASE("attach works when the target maps page 0", "[cli][attach]")
+{
+	void *probe = map_page0();
+	if (probe == MAP_FAILED)
+		SKIP("cannot map page 0 here (needs CAP_SYS_RAWIO)");
+	munmap(probe, 4096);
+	check_attach_keeps_target_running(
+		[](volatile unsigned long *progress) {
+			void *page0 = map_page0();
+			if (page0 == MAP_FAILED)
+				_exit(1);
+			memset(page0, 0x90, 4096); // nop
+			allocate_forever(progress);
+		},
+		5);
+}
+
+// A main thread on a small stack (a coroutine, a goroutine) must not run
+// dlopen() and the agent on that stack. Loading the agent needs more than the
+// 4 KiB here, and the guard page below it turns an overflow into a crash
+// instead of silent corruption.
+TEST_CASE("attach works when the main thread runs on a small stack",
+	  "[cli][attach]")
+{
+	check_attach_keeps_target_running(
+		[](volatile unsigned long *progress) {
+			const size_t page = 4096, size = 4096;
+			auto *mem = static_cast<char *>(
+				mmap(nullptr, page + size,
+				     PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+			if (mem == MAP_FAILED ||
+			    mprotect(mem, page, PROT_NONE) != 0)
+				_exit(1);
+			ucontext_t caller, coroutine;
+			getcontext(&coroutine);
+			coroutine.uc_stack.ss_sp = mem + page;
+			coroutine.uc_stack.ss_size = size;
+			coroutine.uc_link = nullptr;
+			small_stack_progress = progress;
+			makecontext(&coroutine, allocate_forever_on_small_stack,
+				    0);
+			swapcontext(&caller, &coroutine);
+		},
+		5);
 }

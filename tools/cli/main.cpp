@@ -283,7 +283,7 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 	return pid;
 }
 
-static int inject_by_frida(int pid, const char *inject_path, const char *arg)
+static int inject_library(int pid, const char *inject_path, const char *arg)
 {
 	// Frida's loader can deadlock a target that is inside malloc() (#860);
 	// it is used only where the ptrace injector does not apply.
@@ -1042,10 +1042,10 @@ int main(int argc, const char **argv)
 					"text_segment_transformer" /
 					AGENT_TRANSFORMER_LIBRARY,
 				"agent-transformer");
-			return inject_by_frida(pid, transformer_path.c_str(),
+			return inject_library(pid, transformer_path.c_str(),
 					       agent_path.c_str());
 		} else {
-			return inject_by_frida(pid, agent_path.c_str(), "");
+			return inject_library(pid, agent_path.c_str(), "");
 		}
 	} else if (program.is_subcommand_used("trace")) {
 		auto pid = trace_command.get<int>("pid");
@@ -1188,7 +1188,7 @@ int main(int argc, const char **argv)
 		} else
 #endif
 		{
-			rc = inject_by_frida(pid, agent_path.c_str(),
+			rc = inject_library(pid, agent_path.c_str(),
 					     agent_arg.c_str());
 			agent_attached = (rc == 0);
 		}
