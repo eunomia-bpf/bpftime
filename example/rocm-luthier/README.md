@@ -107,7 +107,7 @@ C++ `return`. Luthier inserts/inlines the LLVM IR payload; the example does not
 splice a separately linked HSACO function into the kernel. This low-level test
 supplies IR directly. For real eBPF compilation, entry/return probes and device
 `bpf_test_println`, use the separate
-[ROCm eBPF example](../../../example/rocm-ebpf/README.md).
+[ROCm eBPF example](../rocm-ebpf/README.md).
 
 The tool uses an explicitly configured report file and forwards recoverable
 failures before submission. Upstream Luthier still has fatal-error paths.
