@@ -57,7 +57,7 @@ endif()
 
 add_executable(bpftime_luthier_probe probe_tool.cpp)
 target_compile_features(bpftime_luthier_probe PRIVATE cxx_std_17)
-target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party")
+target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party")
 target_compile_definitions(bpftime_luthier_probe PRIVATE
   BPFTIME_LUTHIER_APPLICATION="${_examples}/luthier_vector_add"
   BPFTIME_LUTHIER_TOOL_LIBRARY="${_examples}/${CMAKE_SHARED_LIBRARY_PREFIX}bpftime_luthier_probe_tool${CMAKE_SHARED_LIBRARY_SUFFIX}"

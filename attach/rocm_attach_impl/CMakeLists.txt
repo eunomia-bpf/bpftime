@@ -1,7 +1,7 @@
 include(luthier.cmake)
 
 if(BPFTIME_BUILD_LUTHIER_EXAMPLES)
-    add_subdirectory(luthier-examples)
+    add_subdirectory("${CMAKE_SOURCE_DIR}/example/rocm-luthier" "${CMAKE_CURRENT_BINARY_DIR}/luthier-examples")
 endif()
 
 # The Luthier verifier can be built before enabling the ROCm attach backend.
