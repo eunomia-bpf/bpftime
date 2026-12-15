@@ -88,6 +88,19 @@ jobs:
             "~[#test_attach_uprobe_with_ebpf_trap]" \
             "~[#test_shm_progs_attach]" \
             "~[#test_user_to_kernel_tailcall]"
+      - name: Test Frida uprobe attach
+        # The Frida attach tests patch code at run time, so the step above
+        # leaves them out for the gVisor sandbox. GitHub's hosted arm64
+        # runner is not sandboxed: run them there, that is, whenever
+        # BPFTIME_ARM64_RUNNER selects no other runner. The trap backend
+        # tests stay x86-64 only.
+        if: ${{ !vars.BPFTIME_ARM64_RUNNER }}
+        run: |
+          cmake --build build --target bpftime_frida_uprobe_attach_tests -j2
+          ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests \
+            --durations yes "~Test with backtrace"
+          ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes \
+            "[#test_attach_filter_with_ebpf],[#test_attach_replace],[#test_attach_uprobe_with_ebpf],[#test_shm_progs_attach]"
       - name: Build and run seccomp failure tests
         # The test links seccomp_notifier.cpp standalone with --wrap seams and
         # mocks raw_syscall, so it needs no kernel seccomp support and is safe
