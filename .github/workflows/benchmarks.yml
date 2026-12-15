@@ -2,6 +2,12 @@ name: Benchmarks
 
 on:
   workflow_dispatch:
+    inputs:
+      probe_check:
+        description: "1 = build with the default bpf_probe_read/write checks (ENABLE_PROBE_*_CHECK=ON); 0 = the unchecked benchmark build"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
   push:
     branches: ["master"]
     paths:
@@ -89,7 +95,9 @@ jobs:
       # deleting build trees defeats the ccache/object reuse policy.
 
       - name: build benchmarks
-        run: make benchmark
+        env:
+          PROBE_CHECK: ${{ inputs.probe_check || '0' }}
+        run: make benchmark BENCHMARK_PROBE_CHECK="$PROBE_CHECK"
 
       - name: run micro-benchmarks
         run: |
@@ -180,16 +188,16 @@ jobs:
       # call per run (which can fail on its installation rate limit) for
       # output nothing consumes.
       - name: Setup Pages
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/configure-pages@v5
       - name: Build with Jekyll
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/jekyll-build-pages@v1
         with:
           source: ./
           destination: ./_site
       - name: Upload artifact
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/upload-pages-artifact@v3
 
   # Deployment job
@@ -199,7 +207,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build-and-run
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
     steps:
       - name: Deploy to GitHub Pages
         id: deployment

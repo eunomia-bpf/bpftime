@@ -77,14 +77,18 @@ release-with-static-lib: ## build the release version with libbpftime archive
 				   -DBPFTIME_BUILD_STATIC_LIB=ON
 	cmake --build build --config RelWithDebInfo --target install  -j$(JOBS)
 
+# BENCHMARK_PROBE_CHECK=1 builds the probe read/write checks that a default
+# build has, to measure bpf_probe_read_user/bpf_probe_write_user as shipped.
+BENCHMARK_PROBE_CHECK ?= 0
+
 benchmark: ## build and run the benchmark
 	cmake -Bbuild -DLLVM_DIR=/usr/lib/llvm-15/cmake \
 		-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
 		-DBPFTIME_LLVM_JIT=1 \
 		-DBPFTIME_ENABLE_LTO=1 \
 		-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO \
-		-DENABLE_PROBE_WRITE_CHECK=0 \
-		-DENABLE_PROBE_READ_CHECK=0 \
+		-DENABLE_PROBE_WRITE_CHECK=$(BENCHMARK_PROBE_CHECK) \
+		-DENABLE_PROBE_READ_CHECK=$(BENCHMARK_PROBE_CHECK) \
 		-DBUILD_ATTACH_IMPL_EXAMPLE=1
 	cmake --build build --config RelWithDebInfo --target install -j
 	# build the mpk version
