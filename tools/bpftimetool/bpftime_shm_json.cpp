@@ -571,13 +571,46 @@ class shm_json_import {
 			invalid("unsupported perf event type");
 		}
 	}
+	void discard_handler(int fd)
+	{
+		auto &handlers = shm.manager->handlers;
+		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
+			return;
+		if (auto *map = std::get_if<bpf_map_handler>(&handlers[fd]))
+			map->map_free(shm.segment);
+		handlers[fd] = unused_handler{};
+	}
+	int install_prepared_handlers()
+	{
+		auto &handlers = shm.manager->handlers;
+		for (const auto &[fd, handler] : staged) {
+			if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
+				return -ENOSPC;
+			if (shm.manager->is_allocated(fd))
+				return -EEXIST;
+			if (std::holds_alternative<unused_handler>(handler))
+				return -EINVAL;
+		}
+		size_t attempted = 0;
+		try {
+			for (auto &[fd, handler] : staged) {
+				++attempted;
+				handlers[fd] = std::move(handler);
+			}
+		} catch (...) {
+			while (attempted)
+				discard_handler(staged[--attempted].first);
+			throw;
+		}
+		return 0;
+	}
 public:
 	explicit shm_json_import(bpftime_shm &shm) : shm(shm) {}
 	~shm_json_import()
 	{
 		if (!committed && published)
 			for (auto &[fd, handler] : staged)
-				shm.manager->discard_handler(fd, shm.segment);
+				discard_handler(fd);
 		for (auto &[fd, handler] : staged)
 			if (auto *map = std::get_if<bpf_map_handler>(&handler))
 				map->map_free(shm.segment);
@@ -627,7 +660,7 @@ public:
 				}
 			}, value);
 		}
-		if (shm.manager->install_prepared_handlers(staged, shm.segment) < 0)
+		if (install_prepared_handlers() < 0)
 			invalid("handler slots changed before import commit");
 		published = true;
 #ifdef ENABLE_BPFTIME_VERIFIER
