@@ -396,8 +396,14 @@ may cross the syscall-server / attach boundary.
   - **No parallel rewrites of already-idempotent paths** (check whether the
     existing initializer/lookup already skips instantiated entries before
     writing a new `reconcile_*` or `refresh_*` state machine).
-- Do not over-test, and **forbid unnecessary mock tests**. Add concise,
-  high-signal regression tests that exercise the real `bpftime` binaries,
+- Do not over-test, **do not create new standalone test files**, and **forbid
+  unnecessary mock tests**. When modifying existing production code, fold new
+  test cases into the existing test file covering that module (for example
+  `tools/aot/test_run.py`, `runtime/unit-test/maps/test_*.cpp`, or
+  `bpftime-verifier/test/simple.cpp`) rather than creating new standalone
+  Python scripts or single-case `.cpp` test files; only create a new test file
+  when strictly required or when introducing a new production code file. Add
+  concise, high-signal regression tests that exercise the real `bpftime` binaries,
   shared-memory maps/handlers, attach paths, and target programs directly. Never
   write fake CLI/script stubs, slice production scripts with `sed`/`awk`, assert
   on source text via regexes in place of execution, or build mock harnesses
