@@ -153,26 +153,52 @@ class software_perf_event_sampler {
 
 	static bool parse_proc_stat_cpu_ticks(const char *buf, uint64_t &ticks_out) noexcept
 	{
+		uint64_t start_ticks = 0;
+		return parse_proc_stat_activity(buf, ticks_out, start_ticks);
+	}
+
+	// Parse utime+stime (fields 14-15) and starttime (field 22) from a
+	// /proc/<pid>/task/<tid>/stat line. Field 2 (comm) may contain spaces
+	// and ')' characters, so scanning starts after the final ')'. The
+	// starttime is best effort: truncated lines still yield CPU ticks and
+	// leave start_ticks_out at 0, meaning the thread generation is unknown.
+	// Numeric fields are accumulated by hand instead of strtoull(): this
+	// is cheaper than strtoull's locale handling even with the seven
+	// extra token scans needed to reach field 22.
+	static bool parse_proc_stat_activity(const char *buf, uint64_t &ticks_out,
+					     uint64_t &start_ticks_out) noexcept
+	{
+		start_ticks_out = 0;
 		const char *p = buf ? std::strrchr(buf, ')') : nullptr;
 		if (!p)
 			return false;
 		++p;
 		uint64_t utime = 0;
-		for (int field = 3; *p && field <= 15; ++field) {
+		bool have_ticks = false;
+		for (int field = 3; *p && field <= 22; ++field) {
 			while (*p == ' ')
 				++p;
 			if (!*p)
 				break;
-			if (field == 14) {
-				utime = std::strtoull(p, nullptr, 10);
-			} else if (field == 15) {
-				ticks_out = utime + std::strtoull(p, nullptr, 10);
-				return true;
+			if (field == 14 || field == 15 || field == 22) {
+				uint64_t value = 0;
+				while (*p >= '0' && *p <= '9') {
+					value = value * 10 +
+						static_cast<uint64_t>(*p - '0');
+					++p;
+				}
+				if (field == 14)
+					utime = value;
+				else if (field == 15) {
+					ticks_out = utime + value;
+					have_ticks = true;
+				} else
+					start_ticks_out = value;
 			}
 			while (*p && *p != ' ')
 				++p;
 		}
-		return false;
+		return have_ticks;
 	}
 
 	static constexpr size_t DEFAULT_DATA_PAGES = 16; // 64 KiB SPSC ring per tid
@@ -244,13 +270,22 @@ class software_perf_event_sampler {
 	struct perf_tid_entry {
 		int fd = -1, pid = 0, tid = 0, prog_id = -1;
 		uint64_t sample_period = 0, tail = 0;
+		// /proc stat field 22 (starttime) of the thread generation this
+		// fd was opened against; 0 when the generation is unknown.
+		uint64_t start_ticks = 0;
 		void *mmap_base = MAP_FAILED;
 		size_t mmap_len = 0, data_size = 0;
 		char comm[16]{};
 	};
 	struct tid_activity {
 		uint64_t ticks = 0;
+		uint64_t start_ticks = 0;
 		uint32_t idle = 0;
+	};
+	// Live identity of a tid observed during the current reconcile.
+	struct thread_identity {
+		int pid = 0;
+		uint64_t start_ticks = 0;
 	};
 
 	template <typename T> static T load_unaligned(const void *p) noexcept
@@ -510,6 +545,70 @@ class software_perf_event_sampler {
 		has_reconciled_ = false;
 	}
 
+	// Fold one /proc stat observation into tid_activity_. Returns true when
+	// the tid now belongs to a different thread generation (a recycled
+	// TID): the baseline is reset so CPU ticks from the dead and live
+	// threads are never merged, and any TLS pointer cached for the live
+	// (pid, tid) slot is forgotten. delta_out receives the tick delta
+	// credited to this observation (a fresh baseline credits at most one
+	// tick).
+	bool record_thread_activity(int tid, int pid, uint64_t ticks,
+				    uint64_t start_ticks,
+				    uint64_t &delta_out) noexcept
+	{
+		auto [it, inserted] = tid_activity_.emplace(tid, tid_activity{});
+		bool recycled = false;
+		if (!inserted && start_ticks != 0 && it->second.start_ticks != 0 &&
+		    start_ticks != it->second.start_ticks) {
+			it->second = tid_activity{};
+			inserted = true;
+			recycled = true;
+		}
+		if (inserted) {
+			it->second.start_ticks = start_ticks;
+			delta_out = ticks > 0 ? 1 : 0;
+		} else {
+			delta_out = ticks >= it->second.ticks ?
+					    ticks - it->second.ticks :
+					    0;
+		}
+		it->second.ticks = ticks;
+		if (start_ticks != 0)
+			it->second.start_ticks = start_ticks;
+		it->second.idle = delta_out > 0 ? 0 : it->second.idle + 1;
+		if (recycled)
+			tls_cache_.erase(make_tls_key(pid, tid));
+		return recycled;
+	}
+
+	// Close entries whose tid was recycled to a different live process or
+	// thread generation. A zero starttime on either side means the
+	// generation is unknown, so only the pid mismatch can decide then.
+	size_t evict_stale_generations(
+		const std::unordered_map<int, thread_identity> &live_identity) noexcept
+	{
+		size_t evicted = 0;
+		for (auto it = entries_.begin(); it != entries_.end();) {
+			auto lit = live_identity.find(it->second.tid);
+			const bool stale =
+				lit != live_identity.end() &&
+				(lit->second.pid != it->second.pid ||
+				 (lit->second.start_ticks != 0 &&
+				  it->second.start_ticks != 0 &&
+				  lit->second.start_ticks != it->second.start_ticks));
+			if (stale) {
+				tls_cache_.erase(make_tls_key(it->second.pid,
+							      it->second.tid));
+				close_entry(it->second);
+				it = entries_.erase(it);
+				++evicted;
+			} else {
+				++it;
+			}
+		}
+		return evicted;
+	}
+
 	template <typename SpecVec> void reconcile_threads(const SpecVec &specs)
 	{
 		const int self_pid = getpid();
@@ -520,6 +619,7 @@ class software_perf_event_sampler {
 			size_t spec_idx;
 			int pid, tid;
 			uint64_t delta_ticks;
+			uint64_t start_ticks = 0;
 		};
 		std::unordered_set<tid_key, tid_key_hash> live_keys;
 		std::unordered_set<int> live_tids, live_pids;
@@ -551,28 +651,34 @@ class software_perf_event_sampler {
 
 		const bool filter_idle = candidates.size() > 64;
 		std::unordered_map<int, uint64_t> tid_delta;
+		std::unordered_map<int, thread_identity> live_identity;
 		for (const auto &c : candidates) {
 			if (tid_delta.count(c.tid))
 				continue;
 			char path[64], buf[512];
 			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", c.pid, c.tid);
-			uint64_t ticks = 0, delta = 0;
-			auto [it, inserted] = tid_activity_.emplace(c.tid, tid_activity{});
+			uint64_t ticks = 0, start_ticks = 0, delta = 0;
 			if (read_proc_file(path, buf, sizeof(buf)) &&
-			    parse_proc_stat_cpu_ticks(buf, ticks)) {
-				delta = inserted ? (ticks > 0 ? 1 : 0) :
-						   (ticks >= it->second.ticks ? ticks - it->second.ticks : 0);
-				it->second.ticks = ticks;
+			    parse_proc_stat_activity(buf, ticks, start_ticks)) {
+				(void)record_thread_activity(c.tid, c.pid, ticks,
+							     start_ticks, delta);
+			} else {
+				tid_activity_.emplace(c.tid, tid_activity{})
+					.first->second.idle++;
 			}
+			live_identity.emplace(c.tid,
+					      thread_identity{ c.pid, start_ticks });
 			tid_delta.emplace(c.tid, delta);
-			it->second.idle = delta > 0 ? 0 : (it->second.idle + 1);
 		}
 
 		std::erase_if(tid_activity_, [&](const auto &kv) { return !live_tids.count(kv.first); });
 		std::erase_if(tls_cache_, [&](const auto &kv) {
 			const int pid = static_cast<int>(kv.first >> 32);
 			const int tid = static_cast<int>(static_cast<uint32_t>(kv.first));
-			return !live_pids.count(pid) || !live_tids.count(tid);
+			if (!live_pids.count(pid) || !live_tids.count(tid))
+				return true;
+			auto lit = live_identity.find(tid);
+			return lit != live_identity.end() && lit->second.pid != pid;
 		});
 		std::erase_if(next_tls_scan_, [&](const auto &kv) {
 			if (live_pids.count(kv.first))
@@ -580,6 +686,11 @@ class software_perf_event_sampler {
 			missing_tls_logged_pids_.erase(kv.first);
 			return true;
 		});
+
+		// Recycled TIDs: evict fds pinned to the dead thread generation
+		// before the liveness sweep so the live thread gets a fresh
+		// perf_event_open in the open loop of this same reconcile pass.
+		(void)evict_stale_generations(live_identity);
 
 		for (auto it = entries_.begin(); it != entries_.end();) {
 			auto ait = tid_activity_.find(it->first.tid);
@@ -593,8 +704,13 @@ class software_perf_event_sampler {
 			}
 		}
 
-		for (auto &c : candidates)
+		for (auto &c : candidates) {
 			c.delta_ticks = tid_delta[c.tid];
+			auto lit = live_identity.find(c.tid);
+			c.start_ticks = lit != live_identity.end() ?
+						 lit->second.start_ticks :
+						 0;
+		}
 		std::sort(candidates.begin(), candidates.end(),
 			  [](const candidate &a, const candidate &b) { return a.delta_ticks > b.delta_ticks; });
 
@@ -634,7 +750,7 @@ class software_perf_event_sampler {
 				break;
 			}
 			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id,
-					  spec.is_freq ? 0 : pe.sample_period, 0,
+					  spec.is_freq ? 0 : pe.sample_period, 0, c.start_ticks,
 					  reinterpret_cast<void *>(map_ret), mmap_len, data_size, {} };
 			char cpath[64];
 			std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", c.pid, c.tid);
@@ -861,6 +977,7 @@ class software_perf_event_sampler {
 	bool has_polled_ = false, has_reconciled_ = false;
 	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
+	friend struct software_perf_event_sampler_test_access;
 #else
 	void poll() {}
 	size_t drain_async_tail_calls() { return 0; }

@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <thread>
@@ -703,6 +704,183 @@ TEST_CASE("parse_proc_stat_cpu_ticks handles comm containing ')' and spaces",
 	REQUIRE_FALSE(
 		bpftime::software_perf_event_sampler::parse_proc_stat_cpu_ticks(
 			"broken_stat_line", ticks));
+}
+
+TEST_CASE("parse_proc_stat_activity parses starttime alongside CPU ticks",
+	  "[perf_event][software_perf_event]")
+{
+	using S = bpftime::software_perf_event_sampler;
+	// Full 22-field line; comm contains spaces and parentheses. Fields:
+	// 14=utime 123, 15=stime 456, 22=starttime 778899.
+	const char *full =
+		"4242 (worker (pool) 0:0) S 1 4242 4242 0 -1 4194304 0 0 0 0 "
+		"123 456 0 0 20 0 1 0 778899";
+	uint64_t ticks = 0, start = 0;
+	REQUIRE(S::parse_proc_stat_activity(full, ticks, start));
+	REQUIRE(ticks == 123 + 456);
+	REQUIRE(start == 778899);
+
+	// The legacy 2-arg overload stays source-compatible and agrees.
+	uint64_t legacy_ticks = 0;
+	REQUIRE(S::parse_proc_stat_cpu_ticks(full, legacy_ticks));
+	REQUIRE(legacy_ticks == ticks);
+
+	// Truncated lines keep yielding ticks; an absent starttime stays 0,
+	// meaning the thread generation is unknown rather than stale.
+	uint64_t short_ticks = 0, short_start = 99;
+	REQUIRE(S::parse_proc_stat_activity(
+		"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0",
+		short_ticks, short_start));
+	REQUIRE(short_ticks == 123 + 456);
+	REQUIRE(short_start == 0);
+
+	ticks = start = 0;
+	REQUIRE_FALSE(S::parse_proc_stat_activity("broken_stat_line", ticks,
+						  start));
+
+	// Real kernel output: every live thread reports a nonzero starttime.
+	FILE *f = std::fopen("/proc/self/stat", "r");
+	REQUIRE(f != nullptr);
+	char buf[512];
+	size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+	std::fclose(f);
+	REQUIRE(n > 0);
+	buf[n] = '\0';
+	uint64_t real_ticks = 0, real_start = 0, real_legacy = 0;
+	REQUIRE(S::parse_proc_stat_activity(buf, real_ticks, real_start));
+	REQUIRE(real_start > 0);
+	REQUIRE(S::parse_proc_stat_cpu_ticks(buf, real_legacy));
+	REQUIRE(real_legacy == real_ticks);
+}
+
+namespace bpftime {
+struct software_perf_event_sampler_test_access {
+	static bool record_activity(software_perf_event_sampler &s, int tid,
+				    int pid, uint64_t ticks,
+				    uint64_t start_ticks, uint64_t &delta)
+	{
+		return s.record_thread_activity(tid, pid, ticks, start_ticks,
+						delta);
+	}
+	static void seed_entry(software_perf_event_sampler &s, int prog_id,
+			       int64_t config, int pid, int tid,
+			       uint64_t start_ticks)
+	{
+		software_perf_event_sampler::perf_tid_entry e{};
+		e.pid = pid;
+		e.tid = tid;
+		e.prog_id = prog_id;
+		e.start_ticks = start_ticks;
+		s.entries_.emplace(
+			software_perf_event_sampler::tid_key{ prog_id, config,
+							      tid },
+			e);
+	}
+	static void seed_tls(software_perf_event_sampler &s, int pid, int tid,
+			     uint64_t fsbase)
+	{
+		s.tls_cache_[software_perf_event_sampler::make_tls_key(pid,
+								       tid)] =
+			fsbase;
+	}
+	static bool tls_cached(const software_perf_event_sampler &s, int pid,
+			       int tid)
+	{
+		return s.tls_cache_.count(
+			       software_perf_event_sampler::make_tls_key(
+				       pid, tid)) != 0;
+	}
+	static bool has_entry(const software_perf_event_sampler &s, int prog_id,
+			      int64_t config, int tid)
+	{
+		return s.entries_.count(software_perf_event_sampler::tid_key{
+			       prog_id, config, tid }) != 0;
+	}
+	static uint64_t activity_ticks(const software_perf_event_sampler &s,
+				       int tid)
+	{
+		auto it = s.tid_activity_.find(tid);
+		return it == s.tid_activity_.end() ? 0 : it->second.ticks;
+	}
+	static uint64_t activity_start(const software_perf_event_sampler &s,
+				       int tid)
+	{
+		auto it = s.tid_activity_.find(tid);
+		return it == s.tid_activity_.end() ? 0 : it->second.start_ticks;
+	}
+	static size_t evict_stale(software_perf_event_sampler &s, int tid,
+				  int pid, uint64_t start_ticks)
+	{
+		std::unordered_map<int,
+				   software_perf_event_sampler::thread_identity>
+			live;
+		live.emplace(tid,
+			     software_perf_event_sampler::thread_identity{
+				     pid, start_ticks });
+		return s.evict_stale_generations(live);
+	}
+};
+} // namespace bpftime
+
+TEST_CASE("Sampler evicts recycled TID entries and resets the tick baseline",
+	  "[perf_event][software_perf_event]")
+{
+	using S = bpftime::software_perf_event_sampler;
+	using A = bpftime::software_perf_event_sampler_test_access;
+	constexpr int prog_id = 11;
+	constexpr int64_t config = 1;
+	constexpr int tid = 4242;
+	constexpr int old_pid = 1000, new_pid = 2000;
+	constexpr uint64_t old_start = 100, new_start = 999;
+
+	S sampler;
+	// Dead thread generation: an fd pinned to (old_pid, tid, old_start),
+	// a cached TLS pointer, and an accumulated 50-tick baseline.
+	A::seed_entry(sampler, prog_id, config, old_pid, tid, old_start);
+	A::seed_tls(sampler, old_pid, tid, 0xdead0000ULL);
+	uint64_t delta = 0;
+	REQUIRE_FALSE(A::record_activity(sampler, 
+		tid, old_pid, 50, old_start, delta));
+	REQUIRE(A::activity_ticks(sampler, tid) == 50);
+	REQUIRE(A::activity_start(sampler, tid) == old_start);
+
+	// The tid is recycled to a new generation within one reconcile
+	// window: the baseline must reset instead of subtracting ticks across
+	// generations (3 < 50 would clamp to 0 on the merged-generation path).
+	A::seed_tls(sampler, new_pid, tid, 0xbeef0000ULL);
+	REQUIRE(A::record_activity(sampler, 
+		tid, new_pid, 3, new_start, delta));
+	REQUIRE(delta == 1);
+	REQUIRE(A::activity_ticks(sampler, tid) == 3);
+	REQUIRE(A::activity_start(sampler, tid) == new_start);
+	REQUIRE_FALSE(A::tls_cached(sampler, new_pid, tid));
+
+	// Same-generation observations keep accumulating deltas as before.
+	REQUIRE_FALSE(A::record_activity(sampler, 
+		tid, new_pid, 10, new_start, delta));
+	REQUIRE(delta == 7);
+	REQUIRE(A::activity_ticks(sampler, tid) == 10);
+
+	// Live identity of the recycled tid (different pid and starttime):
+	// the stale fd closes and evicts immediately and its TLS cache dies
+	// with it. entries_.count(key) is now 0, so the open loop of the
+	// same reconcile pass issues a fresh perf_event_open.
+	REQUIRE(A::evict_stale(sampler, tid, new_pid,
+						     new_start) == 1);
+	REQUIRE_FALSE(A::has_entry(sampler, prog_id, config, tid));
+	REQUIRE_FALSE(A::tls_cached(sampler, old_pid, tid));
+
+	// Controls: a matching generation is retained; an unknown (zero)
+	// starttime never triggers a starttime-based eviction, but a pid
+	// mismatch still does.
+	A::seed_entry(sampler, prog_id, config, new_pid, tid, new_start);
+	REQUIRE(A::evict_stale(sampler, tid, new_pid,
+						     new_start) == 0);
+	REQUIRE(A::has_entry(sampler, prog_id, config, tid));
+	REQUIRE(A::evict_stale(sampler, tid, new_pid, 0) == 0);
+	REQUIRE(A::has_entry(sampler, prog_id, config, tid));
+	REQUIRE(A::evict_stale(sampler, tid, old_pid, 0) == 1);
+	REQUIRE_FALSE(A::has_entry(sampler, prog_id, config, tid));
 }
 
 extern "C" {
