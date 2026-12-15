@@ -2,6 +2,12 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-15: forbid short-window PID/TID wraparound reuse defenses and speculative mechanisms without a real-world trigger** (`#1222` closed).
+  - **Explicitly out of scope (reject as over-engineering):**
+    1. **Do not add short-window PID/TID wraparound reuse handling** (such as parsing `/proc/.../stat` field 22 `starttime`, adding generation-tracking tables, extra reconcile-loop hash maps, or defensive test harnesses) unless a concrete production workload reproduces PID/TID recycling loss;
+    2. **Do not stack defensive mechanisms, caches, fallback layers, or heavy unit tests for hypothetical edge cases discovered only by static code audit.** Every bug fix or mechanism addition must document a concrete real-world trigger or reproduction in the pull request template (enforced in `.github/pull_request_template.md`).
+  > Maintainer direction: explicitly do not consider short-window PID/TID reuse; strictly prohibit layering mechanisms for non-production hypothetical scenarios and require every PR template to state the real trigger scenario.
+
 - **2026-12-15: fold new tests into the existing test file when a change only modifies existing code** ([#1176](https://github.com/eunomia-bpf/bpftime/pull/1176#issuecomment-7720636885), [#1178](https://github.com/eunomia-bpf/bpftime/pull/1178#issuecomment-7720637371); stated in `CLAUDE.md` and the pull request template by [#1208](https://github.com/eunomia-bpf/bpftime/pull/1208)).
   > We avoid creating new test files when only modifying an existing code file unless a separate file is strictly required.
 

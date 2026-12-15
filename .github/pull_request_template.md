@@ -1,3 +1,7 @@
+## Real-World Trigger & Reproduction
+
+<!-- Required: cite the concrete workload, issue, failing test, error log, or measured bottleneck that actually triggered this change (governance/doc PRs may cite the maintainer decision or closed PR). Do not add defensive mechanisms or heavy tests for hypothetical static-audit-only edge cases (such as short-window PID/TID wraparound reuse) without prior maintainer agreement. -->
+
 ## Description
 
 **Problem statement**:
@@ -57,6 +61,7 @@
 - [ ] My code follows the style guidelines and `AGENTS.md` of this project
 - [ ] Single responsibility (one PR, one thing): addresses one independent root cause or cohesive capability without bundling orthogonal changes ("A and B")
 - [ ] Necessity proven: explicitly stated the reproduced problem, why existing OS/library/runtime primitives cannot solve it directly, and exact `prod / test / doc` line deltas with zero extra baggage
+- [ ] Real-world trigger proven: the Real-World Trigger & Reproduction section above cites an observed failure, workload, benchmark bottleneck, or maintainer direction — not a hypothetical static-audit-only edge case (e.g., short-window PID/TID wraparound reuse) without a reproduced trigger
 - [ ] I have performed a self-review of my own code and my changes generate no new warnings
 - [ ] No over-engineering: smallest necessary diff (~50-100 prod lines target where feasible), no speculative abstractions, unrequested teardown/GC state machines without a production caller, test-only IPC/control-plane backdoors, parallel rewrites of already-idempotent functions, unused config knobs, or unnecessary new `.so` libraries
 - [ ] No over-testing, no unnecessary new test files, and no unnecessary mock tests: fold new cases into existing test files unless strictly required or a new production code file is created; keep regression tests concise and real (no fake CLI/script stubs, script slicing, source-regex assertions, or mock scaffolding where real components can run)
