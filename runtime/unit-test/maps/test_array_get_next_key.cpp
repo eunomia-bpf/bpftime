@@ -72,7 +72,8 @@ void check_array_iteration(int fd)
 TEST_CASE("prog array get_next_key follows kernel array semantics",
 	  "[prog_array][map_iteration]")
 {
-	shm_remove remover("BPFTIME_PROG_ARRAY_ITER_TEST_SHM");
+	const test_shm_name shm_name("BPFTIME_PROG_ARRAY_ITER_TEST_SHM");
+	shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	create_map_or_skip(prog_array_fd, "prog_array_iter",

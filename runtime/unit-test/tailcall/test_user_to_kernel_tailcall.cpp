@@ -14,7 +14,8 @@
 #include "bpftime_shm_internal.hpp"
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_PROG_ARRAY_AND_TAIL_CALL_TEST_SHM";
+static const test_shm_name SHM_NAME(
+	"BPFTIME_PROG_ARRAY_AND_TAIL_CALL_TEST_SHM");
 static const int PROG_ARRAY_MAP_FD = 1001;
 TEST_CASE("Test tail calling from userspace to kernel")
 {

@@ -34,7 +34,8 @@ struct TestValue {
 
 TEST_CASE("Stack Map Constructor Validation", "[stack_map][constructor]")
 {
-	const char *SHARED_MEMORY_NAME = "StackMapConstructorTestShmCatch2";
+	const test_shm_name SHARED_MEMORY_NAME(
+		"StackMapConstructorTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 1024; // Small, just for
 						// constructor test
 
@@ -56,7 +57,7 @@ TEST_CASE("Stack Map Constructor Validation", "[stack_map][constructor]")
 
 TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 {
-	const char *SHARED_MEMORY_NAME = "StackMapCoreTestShmCatch2";
+	const test_shm_name SHARED_MEMORY_NAME("StackMapCoreTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536; // 64KB
 
 	// RAII for shared memory segment removal
@@ -303,7 +304,8 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 
 TEST_CASE("Stack Map Conceptual Concurrency Test", "[stack_map][concurrency]")
 {
-	const char *SHARED_MEMORY_NAME_CONC = "StackMapConcTestShmCatch2";
+	const test_shm_name SHARED_MEMORY_NAME_CONC(
+		"StackMapConcTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE_CONC = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME_CONC)));
@@ -395,7 +397,7 @@ TEST_CASE("Stack Map Conceptual Concurrency Test", "[stack_map][concurrency]")
 // Based on kernel test_stackmap function
 TEST_CASE("Stack Map Kernel Style Test", "[stack_map][kernel_style]")
 {
-	const char *SHARED_MEMORY_NAME = "StackMapKernelTestShmCatch2";
+	const test_shm_name SHARED_MEMORY_NAME("StackMapKernelTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 	const int MAP_SIZE = 32;
 
@@ -482,7 +484,8 @@ TEST_CASE("Stack Map Kernel Style Test", "[stack_map][kernel_style]")
 TEST_CASE("Stack Map Standard Interface Kernel Style",
 	  "[stack_map][kernel_style][std_interface]")
 {
-	const char *SHARED_MEMORY_NAME = "StackMapStdKernelTestShmCatch2";
+	const test_shm_name SHARED_MEMORY_NAME(
+		"StackMapStdKernelTestShmCatch2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 	const int MAP_SIZE = 32;
 

@@ -39,7 +39,7 @@ struct shm_cleanup {
 // fixed-slot backend, backed by a real managed shared memory segment.
 TEST_CASE("LRU Hash Map Basic Operations", "[lru_hash][basic]")
 {
-	static const char *shm_name = "LRUHashMapBasicTestShm";
+	const test_shm_name shm_name("LRUHashMapBasicTestShm");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
 
@@ -138,7 +138,7 @@ TEST_CASE("LRU Hash Map Basic Operations", "[lru_hash][basic]")
 // Update flags test (BPF_EXIST, BPF_NOEXIST, BPF_ANY)
 TEST_CASE("LRU Hash Map Update Flags", "[lru_hash][flags]")
 {
-	static const char *shm_name = "LRUHashMapFlagsTestShm";
+	const test_shm_name shm_name("LRUHashMapFlagsTestShm");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
 
@@ -202,7 +202,7 @@ TEST_CASE("LRU Hash Map Update Flags", "[lru_hash][flags]")
 // Capacity and iteration tests
 TEST_CASE("LRU Hash Map Capacity Limits", "[lru_hash][capacity]")
 {
-	static const char *shm_name = "LRUHashMapCapacityTestShm";
+	const test_shm_name shm_name("LRUHashMapCapacityTestShm");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
 
@@ -251,7 +251,7 @@ TEST_CASE("LRU Hash Map Capacity Limits", "[lru_hash][capacity]")
 
 TEST_CASE("LRU Hash Map Iteration", "[lru_hash][iterator]")
 {
-	static const char *shm_name = "LRUHashMapIterTestShm";
+	const test_shm_name shm_name("LRUHashMapIterTestShm");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
 

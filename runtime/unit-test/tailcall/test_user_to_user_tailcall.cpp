@@ -8,7 +8,7 @@
 
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_USER_TO_USER_TAIL_CALL_TEST_SHM";
+static const test_shm_name SHM_NAME("BPFTIME_USER_TO_USER_TAIL_CALL_TEST_SHM");
 static const int PROG_ARRAY_MAP_FD = 1001;
 static const int TAIL_CALL_TARGET_FD = 1002;
 
@@ -85,7 +85,8 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 	static const int ZERO_TARGET_FD = 1004;
 	static const int TAIL_TARGET_FD = 1005;
 	static const int ALIAS_ZERO_TARGET_FD = 1006;
-	shm_remove remover("BPFTIME_TAIL_CALL_CTX_BOUNDS_TEST_SHM");
+	const test_shm_name shm_name("BPFTIME_TAIL_CALL_CTX_BOUNDS_TEST_SHM");
+	shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 	REQUIRE(bpftime_maps_create(PROG_ARRAY_MAP_FD, "prog_array",
