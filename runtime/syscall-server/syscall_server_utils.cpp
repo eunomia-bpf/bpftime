@@ -557,14 +557,9 @@ void start_up(syscall_context &ctx)
 				}
 			}
 			if (runtime_config.enable_ufunc_helper_group) {
-				for (auto x : bpftime_helper_group::
-					     get_shm_maps_helper_group()
-						     .get_helper_ids()) {
-					helper_ids.push_back(x);
-				}
-				// non_kernel_helpers =
 				for (const auto &[k, v] :
 				     get_ufunc_helper_protos()) {
+					helper_ids.push_back(k);
 					non_kernel_helpers[k] = v;
 				}
 			}
