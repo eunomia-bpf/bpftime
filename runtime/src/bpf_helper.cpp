@@ -70,6 +70,22 @@ using namespace std;
 namespace bpftime
 {
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
+namespace
+{
+thread_local std::unordered_map<int, std::unique_ptr<bpftime_prog>>
+	*current_test_run_prog_cache = nullptr;
+} // namespace
+
+scoped_test_run_prog_cache::scoped_test_run_prog_cache()
+	: prev(current_test_run_prog_cache)
+{
+	current_test_run_prog_cache = &progs;
+}
+
+scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
+{
+	current_test_run_prog_cache = prev;
+}
 } // namespace bpftime
 bpftime::bpf_attach_ctx &get_global_attach_ctx();
 __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
@@ -1758,24 +1774,48 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 			}
 		} guard(current_tail_call_depth);
 
-		auto *attach_ctx = global_attach_ctx_or_null();
-		bpftime::bpftime_prog *prog =
-			attach_ctx == nullptr ?
-				nullptr :
-				attach_ctx->find_instantiated_prog(to_call_fd);
-		std::optional<bpftime::bpftime_prog> fallback;
-		if (prog == nullptr) {
-			const auto &handler = std::get<bpftime::bpf_prog_handler>(
-				bpftime::shm_holder.global_shared_memory.get_handler(
-					to_call_fd));
-			fallback.emplace(handler.insns.data(), handler.insns.size(),
-					 handler.name.c_str());
-			prog = &*fallback;
-			prog->set_prog_fd(to_call_fd);
+		auto compile_tail_call_target =
+			[&]() -> std::unique_ptr<bpftime::bpftime_prog> {
+			const auto &handler =
+				std::get<bpftime::bpf_prog_handler>(
+					bpftime::shm_holder.global_shared_memory
+						.get_handler(to_call_fd));
+			auto target = std::make_unique<bpftime::bpftime_prog>(
+				handler.insns.data(), handler.insns.size(),
+				handler.name.c_str());
+			target->set_prog_fd(to_call_fd);
 			if (bpftime::load_prog_and_helpers(
-				    prog,
+				    target.get(),
 				    bpftime::bpftime_get_runtime_config()) < 0)
-				return -1;
+				return nullptr;
+			return target;
+		};
+
+		bpftime::bpftime_prog *prog = nullptr;
+		std::unique_ptr<bpftime::bpftime_prog> fallback;
+		if (auto *cache = bpftime::current_test_run_prog_cache;
+		    __builtin_expect(cache != nullptr, 0)) {
+			if (auto it = cache->find(to_call_fd);
+			    it != cache->end()) {
+				prog = it->second.get();
+			} else {
+				auto target = compile_tail_call_target();
+				if (!target)
+					return -1;
+				prog = target.get();
+				cache->emplace(to_call_fd, std::move(target));
+			}
+		} else {
+			if (auto *attach_ctx = global_attach_ctx_or_null();
+			    attach_ctx != nullptr)
+				prog = attach_ctx->find_instantiated_prog(
+					to_call_fd);
+			if (prog == nullptr) {
+				fallback = compile_tail_call_target();
+				if (!fallback)
+					return -1;
+				prog = fallback.get();
+			}
 		}
 
 		char context[64];

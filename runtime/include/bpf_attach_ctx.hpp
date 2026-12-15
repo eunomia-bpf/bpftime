@@ -21,6 +21,7 @@
 #include <set>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -338,6 +339,23 @@ private:
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
+
+// Call-scoped cache of JIT-compiled tail-call targets for BPF_PROG_TEST_RUN.
+// Owned on the stack of BPF_PROG_TEST_RUN so targets are compiled once per
+// test-run call and discarded on return (no stale fd reuse, no cross-thread
+// state, and untouched on the agent hot path).
+class scoped_test_run_prog_cache {
+    public:
+	scoped_test_run_prog_cache();
+	~scoped_test_run_prog_cache();
+	scoped_test_run_prog_cache(const scoped_test_run_prog_cache &) = delete;
+	scoped_test_run_prog_cache &
+	operator=(const scoped_test_run_prog_cache &) = delete;
+
+    private:
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> progs;
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> *prev = nullptr;
+};
 
 } // namespace bpftime
 

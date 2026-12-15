@@ -1419,6 +1419,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		uint64_t ns = 0;
 		{
 			exec_guard guard;
+			bpftime::scoped_test_run_prog_cache tail_call_cache;
 			const auto start = std::chrono::steady_clock::now();
 			for (uint32_t i = 0; i < repeat && err >= 0; i++)
 				err = prog.bpftime_prog_exec(
