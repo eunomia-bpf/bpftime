@@ -314,8 +314,8 @@ next to the code in that component's `README.md`
 (see `attach/trap_uprobe_attach_impl/README.md` for the established format,
 including its Host process contract section). Do not add any file or
 directory at the top level of the repository, and do not change the
-top-level `README.md`; new files go into an existing directory. Do not
-commit pull-request review artifacts.
+top-level `README.md`; new files and directories go under an existing
+top-level directory. Do not commit pull-request review artifacts.
 
 ## Syscall Interception and Seccomp Layering
 

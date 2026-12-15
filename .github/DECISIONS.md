@@ -4,7 +4,7 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)). New files go into an existing directory. `DECISIONS.md` and `codecov.yml` moved to `.github/`, and `compat/` to `runtime/compat/`.
+- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)). New files and directories go under an existing top-level directory. `DECISIONS.md` and `codecov.yml` moved to `.github/`, and `compat/` to `runtime/compat/`.
   > 禁止建立新的顶层文件和文件夹以及改顶层readme
 
 - **2026-12-15: short-window TID wraparound reuse does not justify speculative generation tracking** ([#1222](https://github.com/eunomia-bpf/bpftime/pull/1222#issuecomment-7727493085), closed).
