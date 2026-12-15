@@ -68,5 +68,6 @@ endif()
 target_include_directories(bpftime_syscall_trace_attach_tests PRIVATE ${SYSCALL_TRACE_ATTACH_IMPL_INCLUDE} ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
 
 add_test(NAME bpftime_syscall_trace_attach_tests COMMAND bpftime_syscall_trace_attach_tests)
+set_tests_properties(bpftime_syscall_trace_attach_tests PROPERTIES LABELS unit)
 
 set_property(TARGET bpftime_syscall_trace_attach_tests PROPERTY CXX_STANDARD 20)

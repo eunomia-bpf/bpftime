@@ -43,5 +43,7 @@ endif()
 target_include_directories(bpftime_nv_attach_tests PRIVATE ${CMAKE_SOURCE_DIR}/runtime/ ${NV_ATTACH_IMPL_INCLUDE} ${CMAKE_SOURCE_DIR}/attach/nv_attach_impl/pass/ptxpass_core/include ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
 
 add_test(NAME bpftime_nv_attach_tests COMMAND bpftime_nv_attach_tests)
+# Links libcuda, which only an NVIDIA driver installation provides.
+set_tests_properties(bpftime_nv_attach_tests PROPERTIES LABELS gpu)
 
 set_property(TARGET bpftime_nv_attach_tests PROPERTY CXX_STANDARD 20)

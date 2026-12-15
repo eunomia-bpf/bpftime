@@ -41,7 +41,14 @@ make unit-test-runtime
 
 # Run specific test binary
 ./build/runtime/unit-test/bpftime_runtime_tests
+
+# Run the registered CTest tests that need no root, kernel BPF or GPU
+ctest --test-dir build -L unit
 ```
+
+Every `add_test` carries CTest `LABELS` naming what the test needs to pass:
+`unit` (an ordinary user, no special hardware), `kernel_bpf` (loads programs
+into the kernel), `privileged` (root or `CAP_BPF`), `gpu` (a GPU driver).
 
 ### Running Examples
 

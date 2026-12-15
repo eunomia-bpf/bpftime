@@ -14,6 +14,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
     BPFTIME_SYSCALL_SERVER_LIBRARY="$<TARGET_FILE:bpftime-syscall-server>")
   add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
+  set_tests_properties(bpftime_cli_tool_tests PROPERTIES LABELS unit)
 endif()
 
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)

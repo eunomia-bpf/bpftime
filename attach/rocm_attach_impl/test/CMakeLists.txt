@@ -8,6 +8,7 @@ if(NOT LLVM_ENABLE_RTTI)
     target_compile_options(bpftime_rocm_ebpf_tests PRIVATE -fno-rtti)
 endif()
 add_test(NAME rocm_ebpf_compiler COMMAND bpftime_rocm_ebpf_tests)
+set_tests_properties(rocm_ebpf_compiler PROPERTIES LABELS unit)
 
 # Explicit/manual target: the normal CTest suite does not require a GPU.
 set(channel_test "${CMAKE_CURRENT_BINARY_DIR}/rocm_channel_tests")
@@ -39,12 +40,12 @@ add_test(NAME rocm_profiler_lifecycle
       "-DAGENT=$<TARGET_FILE:bpftime-agent>"
       "-DMOCK_DIR=$<TARGET_FILE_DIR:bpftime_rocm_test_sdk>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_profiler.cmake")
-set_tests_properties(rocm_profiler_lifecycle PROPERTIES TIMEOUT 30)
+set_tests_properties(rocm_profiler_lifecycle PROPERTIES TIMEOUT 30 LABELS unit)
 
 if(BPFTIME_ENABLE_FRIDA)
     add_test(NAME rocm_cli_launch
         COMMAND ${CMAKE_COMMAND} "-DCLI=$<TARGET_FILE:bpftime-cli-cpp>"
           "-DAGENT=$<TARGET_FILE:bpftime-agent>"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/check_cli.cmake")
-    set_tests_properties(rocm_cli_launch PROPERTIES TIMEOUT 30)
+    set_tests_properties(rocm_cli_launch PROPERTIES TIMEOUT 30 LABELS unit)
 endif()

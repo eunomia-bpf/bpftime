@@ -20,6 +20,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
     add_test(NAME runtime_library_${mode}
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test.py
         $<TARGET_FILE:runtime_library> ${mode})
-    set_tests_properties(runtime_library_${mode} PROPERTIES TIMEOUT 60)
+    set_tests_properties(runtime_library_${mode} PROPERTIES TIMEOUT 60
+      LABELS unit)
   endforeach()
 endif()

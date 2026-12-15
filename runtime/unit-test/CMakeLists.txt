@@ -306,6 +306,9 @@ endif()
 
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
+# tailcall/test_user_to_kernel_tailcall.cpp loads a program into the kernel.
+set_tests_properties(bpftime_runtime_tests PROPERTIES
+    LABELS "kernel_bpf;privileged")
 
 # Keep allocator/linker interposition out of the general runtime executable.
 # --wrap and the explicit C++ symbols require a static runtime, an ELF linker
@@ -334,7 +337,8 @@ if(ENABLE_EBPF_VERIFIER AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
             "-Wl,--wrap=_ZN7bpftime8verifier19get_map_descriptorsEv"
             "-Wl,--wrap=_ZN7bpftime8verifier19set_map_descriptorsERKSt3mapIiNS0_20BpftimeMapDescriptorESt4lessIiESaISt4pairIKiS2_EEE")
         add_test(NAME bpftime_json_verifier_tests COMMAND bpftime_json_verifier_tests)
-        set_tests_properties(bpftime_json_verifier_tests PROPERTIES TIMEOUT 60)
+        set_tests_properties(bpftime_json_verifier_tests PROPERTIES TIMEOUT 60
+            LABELS unit)
     endif()
 endif()
 

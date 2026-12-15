@@ -29,6 +29,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
   foreach(mode interpreter jit)
     add_test(NAME macos_uprobe_demo_${mode}
       COMMAND macos_uprobe_demo ${mode})
-    set_tests_properties(macos_uprobe_demo_${mode} PROPERTIES TIMEOUT 60)
+    set_tests_properties(macos_uprobe_demo_${mode} PROPERTIES TIMEOUT 60
+      LABELS unit)
   endforeach()
 endif()

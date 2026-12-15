@@ -86,6 +86,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   target_link_options(bpftime_seccomp_failure_tests PRIVATE
     -Wl,--wrap=ioctl -Wl,--wrap=prctl -Wl,--wrap=syscall)
   add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
+  set_tests_properties(bpftime_seccomp_failure_tests PROPERTIES LABELS unit)
 endif()
 
 # Rootless map_files resolution: pure fallback/validation logic plus a live
@@ -105,6 +106,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       Catch2::Catch2WithMain spdlog::spdlog)
   add_test(NAME bpftime_rootless_map_files_tests
            COMMAND bpftime_rootless_map_files_tests)
+  set_tests_properties(bpftime_rootless_map_files_tests PROPERTIES LABELS unit)
 endif()
 
 set_target_properties(bpftime-syscall-server PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)

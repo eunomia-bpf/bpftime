@@ -45,6 +45,7 @@ target_include_directories(bpftime_lto_link_check
 )
 
 add_test(NAME lto_link_check COMMAND bpftime_lto_link_check)
+set_tests_properties(lto_link_check PROPERTIES LABELS unit)
 
 if (${TEST_LCOV}) 
     target_compile_options(bpftime_text_segment_transformer PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
