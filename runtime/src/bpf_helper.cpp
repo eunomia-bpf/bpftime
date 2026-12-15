@@ -236,8 +236,8 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 	}
 	struct iovec local = { dst, size };
 	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote, 1,
-		       0) == static_cast<ssize_t>(size);
+	return syscall(SYS_process_vm_readv, static_cast<long>(ov->pid), &local,
+		       1L, &remote, 1L, 0L) == static_cast<ssize_t>(size);
 }
 #endif
 
@@ -300,9 +300,10 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 			struct iovec wide_local = { window->storage, fetch };
 			struct iovec wide_remote = { reinterpret_cast<void *>(start),
 						    fetch };
-			ssize_t got = syscall(SYS_process_vm_readv, pid,
-					      &wide_local, 1, &wide_remote, 1,
-					      0);
+			ssize_t got = syscall(SYS_process_vm_readv,
+					      static_cast<long>(pid),
+					      &wide_local, 1L, &wide_remote, 1L,
+					      0L);
 			if (got >= (ssize_t)(behind + size)) {
 				window->base = reinterpret_cast<const char *>(start);
 				window->len = (size_t)got;
@@ -317,8 +318,8 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 	}
 	struct iovec local = { dst, size };
 	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, pid, &local, 1, &remote, 1,
-		       0) == (ssize_t)size;
+	return syscall(SYS_process_vm_readv, static_cast<long>(pid), &local, 1L,
+		       &remote, 1L, 0L) == (ssize_t)size;
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
@@ -395,8 +396,10 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 	struct iovec local = { const_cast<void *>(src), size };
 	struct iovec remote = { dst, size };
 	return syscall(SYS_process_vm_writev,
-		       probe_access_atfork_status == 0 ? probe_access_pid : getpid(),
-		       &local, 1, &remote, 1, 0) == (ssize_t)size;
+		       static_cast<long>(probe_access_atfork_status == 0 ?
+						 probe_access_pid :
+						 getpid()),
+		       &local, 1L, &remote, 1L, 0L) == (ssize_t)size;
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
