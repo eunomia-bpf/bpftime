@@ -174,7 +174,6 @@ Use `bpftime_register_map_ops()` to register custom map implementations without 
 
 The runtime uses CMake with several build options:
 - `BPFTIME_LLVM_JIT`: Enable LLVM JIT backend
-- `BPFTIME_ENABLE_IOURING_EXT`: IO uring support
 - `BPFTIME_ENABLE_MPK`: Memory Protection Keys
 - `BPFTIME_BUILD_WITH_LIBBPF`: Kernel map sharing
 

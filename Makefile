@@ -53,11 +53,7 @@ build: ## build the package with test and all components
 	cmake -Bbuild -DBPFTIME_ENABLE_UNIT_TESTING=1 -DBUILD_BPFTIME_DAEMON=1 -DCMAKE_BUILD_TYPE:STRING=Debug
 	cmake --build build --config Debug  -j$(JOBS)
 
-build-iouring: ## build the package with iouring extension
-	cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1 -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
-	cmake --build build --config RelWithDebInfo  -j$(JOBS)
-
-build-wo-libbpf: ## build the package with iouring extension
+build-wo-libbpf: ## build the package without libbpf
 	cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBBPF=OFF
 	cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
 

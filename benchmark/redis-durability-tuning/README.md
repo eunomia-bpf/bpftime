@@ -95,6 +95,8 @@ make
 
 **IO_uring Implementation:**
 
+> **Note (OSDI '25 paper artifact)**: The experimental single-ring `io_uring` helpers (`EXTENDED_UFUNC_IOURING_*`, helper IDs `1006..1010`) were moved out of core `runtime/extension/` into [`iouring_ext_helpers.cpp`](iouring_ext_helpers.cpp). To reproduce the original `-DBPFTIME_ENABLE_IOURING_EXT=1` build verbatim, check out commit `9b10f4c` in Git history.
+
 ```bash
 cd poc-iouring-minimal
 make
