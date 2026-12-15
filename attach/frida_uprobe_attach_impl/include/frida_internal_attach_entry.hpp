@@ -32,6 +32,13 @@ class frida_internal_attach_entry {
 	override_return_set_callback override_return_callback;
 
 	bool has_override() const;
+	// Resolved entry address of the probed function. On ARM64 this is the
+	// canonical PC handed to uprobe callbacks instead of Frida's
+	// inline-hook trampoline address.
+	void *get_function() const
+	{
+		return function;
+	}
 	int ensure_listener(int attach_type);
 	// Runs the failable Frida listener/replace setup after construction.
 	int init(int basic_attach_type);
