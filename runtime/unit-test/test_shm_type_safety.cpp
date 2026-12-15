@@ -5,10 +5,12 @@
  */
 #include "bpf_attach_ctx.hpp"
 #include "bpf_map/userspace/lpm_trie_map.hpp"
+#include "bpf_map/userspace/stack_trace_map.hpp"
+#include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include <cstring>
+#include <cerrno>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -80,6 +82,22 @@ static_assert(!shm_safe_type<std::unordered_map<int, int>>);
 static_assert(!shm_safe_type<std::mutex>);
 static_assert(!shm_safe_type<std::variant<int, void *>>);
 
+uint64_t sample_noexcept_fn(uint64_t) noexcept { return 0; }
+uint64_t sample_var_noexcept_fn(uint64_t, ...) noexcept { return 0; }
+uint64_t sample_throw_fn(uint64_t) { return 0; }
+uint64_t sample_var_throw_fn(uint64_t, ...) { return 0; }
+template <typename T = bpftime_helper_fn>
+constexpr bool helper_fn_has_public_raw_v = requires(T f) { f.raw; };
+static_assert(std::is_constructible_v<bpftime_helper_fn, decltype(&sample_noexcept_fn)>);
+static_assert(std::is_constructible_v<bpftime_helper_fn, decltype(&sample_var_noexcept_fn)>);
+static_assert(!std::is_constructible_v<bpftime_helper_fn, decltype(&sample_throw_fn)>);
+static_assert(!std::is_constructible_v<bpftime_helper_fn, decltype(&sample_var_throw_fn)>);
+static_assert(!std::is_constructible_v<bpftime_helper_fn, void *>);
+static_assert(!std::is_aggregate_v<bpftime_helper_fn> && !helper_fn_has_public_raw_v<>);
+static_assert(std::is_nothrow_invocable_v<
+	      decltype(attach::signal_callback_context::override_return),
+	      uint64_t, uint64_t>);
+
 struct shm_segment_cleaner {
 	std::string name;
 	~shm_segment_cleaner()
@@ -138,4 +156,24 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	REQUIRE(*fallback == 0xfeedfacecafebeefULL);
 
 	peer.destroy_ptr(found.first);
+}
+
+TEST_CASE("stack_trace_map catches SHM bad_alloc as -ENOMEM without terminating",
+	  "[shm_safe][helper][noexcept]")
+{
+	const std::string name =
+		"bpftime_noexcept_oom_" + std::to_string(getpid());
+	shm_segment_cleaner cleaner{ name };
+	shared_memory_object::remove(name.c_str());
+	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
+	auto *st = seg.construct<stack_trace_map_impl>("st")(
+		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096);
+	std::vector<uint64_t> frames(4096, 0x1000);
+	int rc = 0;
+	for (uint64_t i = 1; i <= 64 && rc >= 0; ++i) {
+		frames[0] = i;
+		rc = st->fill_stack_trace(frames.data(), frames.size(), false, false);
+	}
+	REQUIRE(rc == -ENOMEM);
+	seg.destroy_ptr(st);
 }
