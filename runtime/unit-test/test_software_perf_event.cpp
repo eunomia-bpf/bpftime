@@ -25,6 +25,7 @@
 #include <linux/bpf.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
 #if BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
 #endif
@@ -201,6 +202,85 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
 					       payload.size()) == -1);
 	CHECK(errno == E2BIG);
+}
+
+TEST_CASE("Shared perf output reports an unopenable user ringbuf as an error",
+	  "[perf_event][kernel_user]")
+{
+	// With BPF privileges, back the map with a real kernel perf event
+	// array; without them the map is created without a user ringbuf.
+	LIBBPF_OPTS(bpf_map_create_opts, opts);
+	const int kernel_fd = bpf_map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+					     "nothrow_perf", 4, 4, 1, &opts);
+	bpf_map_info info{};
+	uint32_t info_len = sizeof(info);
+	if (kernel_fd >= 0)
+		REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info, &info_len) ==
+			0);
+
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	struct cleanup {
+		bool had_name;
+		std::string old_name;
+		int kernel_fd;
+		int map_fd = -1;
+		~cleanup()
+		{
+			if (map_fd >= 0)
+				bpftime_close(map_fd);
+			if (kernel_fd >= 0)
+				close(kernel_fd);
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+			if (had_name)
+				setenv("BPFTIME_GLOBAL_SHM_NAME",
+				       old_name.c_str(), 1);
+			else
+				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} cleanup{ old_name != nullptr, old_name ? old_name : "", kernel_fd };
+	const std::string name =
+		"SharedPerfNoThrowTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	bpftime::bpf_map_attr attr;
+	attr.type = (int)bpftime::bpf_map_type::
+		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+	attr.key_size = 4;
+	attr.value_size = 4;
+	attr.max_ents = 1;
+	attr.kernel_bpf_map_id = info.id;
+	try {
+		cleanup.map_fd =
+			bpftime_maps_create(-1, "nothrow_perf", attr);
+	} catch (...) {
+		SKIP("Kernel lacks the user ringbuf transporter");
+	}
+	if (cleanup.map_fd < 0)
+		SKIP("Kernel lacks the user ringbuf transporter");
+
+	// Without CAP_SYS_ADMIN the per-process user ringbuf cannot be opened
+	// by id. The helper must report that instead of letting the exception
+	// reach std::terminate() through its noexcept boundary.
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		if (geteuid() == 0 && setresuid(65534, 65534, 65534) != 0)
+			_exit(2);
+		uint32_t payload = 42;
+		const auto ret = bpf_perf_event_output(
+			0, cleanup.map_fd, 0,
+			reinterpret_cast<uint64_t>(&payload), sizeof(payload));
+		_exit(ret == static_cast<uint64_t>(-1) ? 0 : 1);
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
 }
 #endif
 #endif

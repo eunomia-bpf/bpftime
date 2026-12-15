@@ -1458,8 +1458,19 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 	else if (map_ty == bpftime::bpf_map_type::
 				   BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY) {
-		return (uint64_t)bpftime_shared_perf_event_output(
-			fd, (const void *)(uintptr_t)data, (size_t)size);
+		// The first output in a process opens the per-process user
+		// ring buffer, which throws when the kernel map cannot be
+		// opened (for example without CAP_SYS_ADMIN/CAP_BPF).
+		try {
+			return (uint64_t)bpftime_shared_perf_event_output(
+				fd, (const void *)(uintptr_t)data,
+				(size_t)size);
+		} catch (...) {
+			SPDLOG_ERROR(
+				"Unable to output to shared perf event array {}, errno={}",
+				fd, errno);
+			return (uint64_t)-1;
+		}
 	}
 #endif
 	else {
