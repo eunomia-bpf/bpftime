@@ -112,7 +112,7 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 			kernel_perf_id, errno);
 		return;
 	}
-	bpf_map_info map_info;
+	bpf_map_info map_info{};
 	uint32_t map_info_size = sizeof(map_info);
 	if (int err = bpf_obj_get_info_by_fd(user_rb_fd, &map_info,
 					     &map_info_size);
