@@ -20,6 +20,8 @@
 #include <elf.h>
 #include <fstream>
 #include <initializer_list>
+#include <optional>
+#include <pthread.h>
 #include <linux/futex.h>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -43,7 +45,10 @@ constexpr uintptr_t return_trap = 1ULL << 63;
 constexpr size_t call_stack_size = 8 << 20;
 // dlopen() and bpftime_agent_main() together; generous for a large agent.
 constexpr int call_timeout_ms = 60000;
-constexpr int stop_timeout_ms = 5000;
+// A PTRACE_INTERRUPT stop comes at once unless the thread is in an
+// uninterruptible sleep; that wait is not bounded, so that the CLI never
+// detaches from a thread that is about to stop.
+constexpr int no_timeout = -1;
 
 struct code_range {
 	uintptr_t start, end;
@@ -183,7 +188,8 @@ bool signal_in_mask(const std::string &hex_mask, int sig)
 
 constexpr int stop_exited = -1, stop_timed_out = -2;
 
-// Wait at most `timeout_ms` for the next ptrace-stop of `tid`. Returns the
+// Wait at most `timeout_ms` (or forever for no_timeout) for the next
+// ptrace-stop of `tid`. Returns the
 // signal of a signal-delivery-stop, 0 for an interrupt or group stop,
 // stop_exited if it is gone and stop_timed_out on timeout.
 int wait_stop(int tid, int timeout_ms)
@@ -193,7 +199,8 @@ int wait_stop(int tid, int timeout_ms)
 	useconds_t pause = 50;
 	int status;
 	for (;;) {
-		pid_t r = waitpid(tid, &status, __WALL | WNOHANG);
+		pid_t r = waitpid(tid, &status,
+				  __WALL | (timeout_ms < 0 ? 0 : WNOHANG));
 		if (r == tid)
 			break;
 		if (r < 0 && errno != EINTR)
@@ -215,7 +222,7 @@ bool interrupt(int tid)
 {
 	if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0)
 		return false;
-	for (int sig; (sig = wait_stop(tid, stop_timeout_ms)) != 0;)
+	for (int sig; (sig = wait_stop(tid, no_timeout)) != 0;)
 		if (sig < 0 || ptrace(PTRACE_CONT, tid, 0, sig) != 0)
 			return false;
 	return true;
@@ -263,11 +270,10 @@ call_result remote_call(int tid, user_regs_struct regs, uintptr_t sp,
 	// call (timed_out, left in that stop) or turns out to have just returned.
 	bool expired = false;
 	for (;;) {
-		int sig = wait_stop(tid, expired ? stop_timeout_ms :
-						   call_timeout_ms);
+		int sig = wait_stop(tid, expired ? no_timeout : call_timeout_ms);
 		if (sig == stop_timed_out) {
-			if (expired || ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0)
-				return call_result::timed_out;
+			if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0)
+				return call_result::lost;
 			expired = true;
 			continue;
 		}
@@ -367,12 +373,45 @@ std::string load_and_run(int tid, const user_regs_struct &saved,
 	if (in_call)
 		return error + " within " +
 		       std::to_string(call_timeout_ms / 1000) + " s";
-	if (last == call_result::returned)
-		call(small_sp, libc.munmap, { stack, call_stack_size },
-		     ignored);
+	if (last == call_result::returned &&
+	    !call(small_sp, libc.munmap, { stack, call_stack_size }, ignored) &&
+	    in_call)
+		return "remote munmap() did not return within " +
+		       std::to_string(call_timeout_ms / 1000) + " s";
 	// The calls may have changed the interrupted code's errno.
 	copy_remote(tid, errno_addr, &saved_errno, sizeof(int), true);
 	return error;
+}
+
+// Holds back the signals that end the CLI. If the CLI died while the target
+// runs a call, the kernel would resume the thread inside the call, and its
+// return to the trap would kill the target.
+struct cli_signals_held {
+	sigset_t old_mask;
+	cli_signals_held()
+	{
+		sigset_t held;
+		sigemptyset(&held);
+		for (int sig : { SIGINT, SIGTERM, SIGHUP, SIGQUIT })
+			sigaddset(&held, sig);
+		pthread_sigmask(SIG_BLOCK, &held, &old_mask);
+	}
+	~cli_signals_held()
+	{
+		pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+	}
+};
+
+// Mark the x87 component of an XSTATE buffer as present, so that Linux also
+// takes MXCSR from the buffer when it is written back.
+void take_legacy_area(std::vector<char> &xstate, size_t len)
+{
+	uint64_t xstate_bv;
+	if (len < 520)
+		return;
+	memcpy(&xstate_bv, &xstate[512], sizeof(xstate_bv));
+	xstate_bv |= 1;
+	memcpy(&xstate[512], &xstate_bv, sizeof(xstate_bv));
 }
 
 // Give the calls the x87/SSE control state the ABI expects at a call (an
@@ -384,14 +423,11 @@ std::vector<char> default_fpu_state(std::vector<char> xstate, size_t len)
 	uint16_t fcw = 0x37f, fsw = 0;
 	uint8_t ftw = 0;
 	uint32_t mxcsr = 0x1f80;
-	uint64_t xstate_bv;
 	memcpy(&xstate[0], &fcw, sizeof(fcw));
 	memcpy(&xstate[2], &fsw, sizeof(fsw));
 	memcpy(&xstate[4], &ftw, sizeof(ftw));
 	memcpy(&xstate[24], &mxcsr, sizeof(mxcsr));
-	memcpy(&xstate_bv, &xstate[512], sizeof(xstate_bv));
-	xstate_bv |= 1; // take the x87 state, and with it MXCSR, from here
-	memcpy(&xstate[512], &xstate_bv, sizeof(xstate_bv));
+	take_legacy_area(xstate, len);
 	return xstate;
 }
 } // namespace
@@ -452,6 +488,8 @@ ptrace_inject_result inject_by_ptrace(int pid, const char *library,
 	}
 	bool in_call = false;
 	std::string error;
+	// Released when this function returns, after the detach.
+	std::optional<cli_signals_held> blocked;
 	if (!safe) {
 		error = "the main thread did not stop outside glibc's "
 			"allocator; the target was not changed";
@@ -459,6 +497,8 @@ ptrace_inject_result inject_by_ptrace(int pid, const char *library,
 		auto call_state = default_fpu_state(xstate, xstate_iov.iov_len);
 		iovec call_iov{ call_state.data(), xstate_iov.iov_len };
 		ptrace(PTRACE_SETREGSET, tid, NT_X86_XSTATE, &call_iov);
+		take_legacy_area(xstate, xstate_iov.iov_len);
+		blocked.emplace();
 		error = load_and_run(tid, saved, libc, library, arg, in_call);
 	}
 	if (in_call) {

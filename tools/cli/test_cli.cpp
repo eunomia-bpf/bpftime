@@ -322,12 +322,23 @@ void check_attach_keeps_target_running(Body body, int attaches)
 			waitpid(pid, nullptr, 0);
 		}
 	} reap{ target };
-	const std::string attach = std::string("timeout 30 ") +
-				   BPFTIME_CLI_BINARY + " attach " +
-				   std::to_string(target) + " >/dev/null 2>&1";
+	// Longer than the injector's 60 s call timeout; the output must show
+	// that the ptrace injector, not the Frida fallback, did the attach.
+	const std::string attach =
+		std::string("BPFTIME_LOG_OUTPUT=console timeout 90 ") +
+		BPFTIME_CLI_BINARY + " attach " + std::to_string(target) +
+		" 2>&1";
 	for (int i = 0; i < attaches; i++) {
 		INFO("attach " << i);
-		CHECK(std::system(attach.c_str()) == 0);
+		std::string output;
+		FILE *cli = popen(attach.c_str(), "r");
+		REQUIRE(cli != nullptr);
+		char buf[512];
+		for (size_t n; (n = fread(buf, 1, sizeof(buf), cli)) > 0;)
+			output.append(buf, n);
+		INFO(output);
+		CHECK(pclose(cli) == 0);
+		CHECK(output.find("with ptrace") != std::string::npos);
 		unsigned long before = *progress;
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		REQUIRE(*progress != before);
