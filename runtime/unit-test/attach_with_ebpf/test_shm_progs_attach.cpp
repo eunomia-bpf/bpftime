@@ -30,7 +30,7 @@ using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
 static const char *HANDLER_NAME = "my_handler";
-static const char *SHM_NAME = "my_shm_attach_test";
+static const test_shm_name SHM_NAME("my_shm_attach_test");
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function

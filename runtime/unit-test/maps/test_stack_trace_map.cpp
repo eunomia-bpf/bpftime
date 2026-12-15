@@ -10,7 +10,7 @@
 #include <map>
 #include <random>
 #include <vector>
-static const char *SHM_NAME = "BPFTIME_TEST_STACK_TRACE_MAP";
+static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
 using namespace boost::interprocess;
 

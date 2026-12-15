@@ -3,6 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "unit-test/common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "spdlog/spdlog.h"
 #include "bpftime_handler.hpp"
@@ -14,7 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const char *SHM_NAME = "my_shm_maps_test";
+static const test_shm_name SHM_NAME("my_shm_maps_test");
 static const char *HANDLER_NAME = "my_handler";
 
 struct named_shm_remove {
@@ -100,7 +101,7 @@ static void handle_sub_process()
 
 TEST_CASE("Test shm hash maps with sub process")
 {
-	struct shm_remove remover(SHM_NAME);
+	bpftime::shm_remove remover(SHM_NAME);
 
 	// The side that creates the mapping
 	// Needs enough room for the handler table + multiple map instances.
