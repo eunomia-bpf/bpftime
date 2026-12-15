@@ -11,6 +11,7 @@
 #include <linux/bpf.h>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace
 {
@@ -223,5 +224,126 @@ TEST_CASE("BPF_PROG_TEST_RUN copies the buffer back to data_out or ctx_out",
 	// The caller's input buffers are never written.
 	REQUIRE(in[0] == 1);
 	REQUIRE(ctx.handle_close(prog_fd) == 0);
+}
+
+TEST_CASE("BPF_PROG_TEST_RUN caches tail-call targets per call and drops them on return",
+	  "[syscall-server][prog-test-run]")
+{
+	shm_fixture fixture;
+	syscall_context ctx;
+
+	union bpf_attr map_attr {};
+	map_attr.map_type = BPF_MAP_TYPE_PROG_ARRAY;
+	map_attr.key_size = sizeof(uint32_t);
+	map_attr.value_size = sizeof(uint32_t);
+	map_attr.max_entries = 8;
+	int prog_array_fd = (int)ctx.handle_sysbpf(BPF_MAP_CREATE, &map_attr,
+						   sizeof(map_attr));
+	REQUIRE(prog_array_fd >= 0);
+
+	char license[] = "GPL";
+	auto load_prog = [&](const std::vector<struct bpf_insn> &insns) {
+		union bpf_attr load {};
+		load.prog_type = BPF_PROG_TYPE_KPROBE;
+		load.insn_cnt = (uint32_t)insns.size();
+		load.insns = (uint64_t)(uintptr_t)insns.data();
+		load.license = (uint64_t)(uintptr_t)license;
+		return (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &load,
+					      sizeof(load));
+	};
+
+	auto make_hop = [&](int32_t next_idx) {
+		// *(u64 *)r1 += 1; bpf_tail_call(r1, prog_array_fd, next_idx); return 0
+		return std::vector<struct bpf_insn>{
+			{ (uint8_t)(BPF_LDX | BPF_MEM | BPF_DW), BPF_REG_0,
+			  BPF_REG_1, 0, 0 },
+			{ (uint8_t)(BPF_ALU64 | BPF_ADD | BPF_K), BPF_REG_0, 0,
+			  0, 1 },
+			{ (uint8_t)(BPF_STX | BPF_MEM | BPF_DW), BPF_REG_1,
+			  BPF_REG_0, 0, 0 },
+			{ (uint8_t)(BPF_LD | BPF_IMM | BPF_DW), BPF_REG_2,
+			  BPF_PSEUDO_MAP_FD, 0, prog_array_fd },
+			{ 0, 0, 0, 0, 0 },
+			{ (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K), BPF_REG_3, 0,
+			  0, next_idx },
+			{ (uint8_t)(BPF_JMP | BPF_CALL), 0, 0, 0, 12 },
+			{ (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K), BPF_REG_0, 0,
+			  0, 0 },
+			{ (uint8_t)(BPF_JMP | BPF_EXIT), 0, 0, 0, 0 },
+		};
+	};
+
+	auto make_leaf = [&](int32_t delta) {
+		// *(u64 *)r1 += delta; return *(u64 *)r1
+		return std::vector<struct bpf_insn>{
+			{ (uint8_t)(BPF_LDX | BPF_MEM | BPF_DW), BPF_REG_0,
+			  BPF_REG_1, 0, 0 },
+			{ (uint8_t)(BPF_ALU64 | BPF_ADD | BPF_K), BPF_REG_0, 0,
+			  0, delta },
+			{ (uint8_t)(BPF_STX | BPF_MEM | BPF_DW), BPF_REG_1,
+			  BPF_REG_0, 0, 0 },
+			{ (uint8_t)(BPF_JMP | BPF_EXIT), 0, 0, 0, 0 },
+		};
+	};
+
+	constexpr uint32_t kHops = 5;
+	int entry_fd = load_prog(make_hop(0));
+	REQUIRE(entry_fd >= 0);
+	std::vector<int> target_fds(kHops, -1);
+	for (uint32_t i = 0; i < kHops; i++) {
+		target_fds[i] = load_prog(i + 1 < kHops ? make_hop((int32_t)(i + 1)) :
+							  make_leaf(1));
+		REQUIRE(target_fds[i] >= 0);
+		uint32_t key = i;
+		uint32_t val = (uint32_t)target_fds[i];
+		union bpf_attr upd {};
+		upd.map_fd = prog_array_fd;
+		upd.key = (uint64_t)(uintptr_t)&key;
+		upd.value = (uint64_t)(uintptr_t)&val;
+		REQUIRE(ctx.handle_sysbpf(BPF_MAP_UPDATE_ELEM, &upd,
+					  sizeof(upd)) == 0);
+	}
+
+	uint64_t in[16] = {};
+	uint64_t out[16] = {};
+	union bpf_attr run {};
+	run.test.prog_fd = entry_fd;
+	run.test.repeat = 1000;
+	run.test.ctx_in = (uint64_t)(uintptr_t)in;
+	run.test.ctx_size_in = sizeof(in);
+	run.test.ctx_out = (uint64_t)(uintptr_t)out;
+	run.test.ctx_size_out = sizeof(out);
+	REQUIRE(ctx.handle_sysbpf(BPF_PROG_TEST_RUN, &run, sizeof(run)) == 0);
+	REQUIRE(run.test.retval == (kHops + 1) * run.test.repeat);
+	REQUIRE(out[0] == (kHops + 1) * run.test.repeat);
+
+	// Closing and reloading the leaf (potentially reusing the same fd slot)
+	// must execute the new program on the next BPF_PROG_TEST_RUN call.
+	const int old_leaf_fd = target_fds.back();
+	REQUIRE(ctx.handle_close(old_leaf_fd) == 0);
+	int new_leaf_fd = load_prog(make_leaf(10));
+	REQUIRE(new_leaf_fd >= 0);
+	target_fds.back() = new_leaf_fd;
+	{
+		uint32_t key = kHops - 1;
+		uint32_t val = (uint32_t)new_leaf_fd;
+		union bpf_attr upd {};
+		upd.map_fd = prog_array_fd;
+		upd.key = (uint64_t)(uintptr_t)&key;
+		upd.value = (uint64_t)(uintptr_t)&val;
+		REQUIRE(ctx.handle_sysbpf(BPF_MAP_UPDATE_ELEM, &upd,
+					  sizeof(upd)) == 0);
+	}
+
+	out[0] = 0;
+	run.test.repeat = 1;
+	REQUIRE(ctx.handle_sysbpf(BPF_PROG_TEST_RUN, &run, sizeof(run)) == 0);
+	REQUIRE(run.test.retval == kHops + 10);
+	REQUIRE(out[0] == kHops + 10);
+
+	for (int fd : target_fds)
+		REQUIRE(ctx.handle_close(fd) == 0);
+	REQUIRE(ctx.handle_close(entry_fd) == 0);
+	REQUIRE(ctx.handle_close(prog_array_fd) == 0);
 }
 #endif
