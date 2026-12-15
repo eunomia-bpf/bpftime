@@ -11,9 +11,6 @@
 #include <spdlog/spdlog.h>
 using namespace std;
 using namespace bpftime;
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 extern "C" {
