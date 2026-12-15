@@ -69,7 +69,6 @@ sudo bpftime attach <pid>
 sudo cmake --install build
 
 # Build with specific features
-cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1  # IO uring support
 cmake -Bbuild -DBPFTIME_LLVM_JIT=1           # LLVM JIT backend
 cmake -Bbuild -DBPFTIME_ENABLE_MPK=1         # Memory Protection Keys
 ```
