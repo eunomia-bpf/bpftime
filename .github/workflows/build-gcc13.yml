@@ -8,7 +8,6 @@ on:
       - ".github/actions/ccache/**"
       - "attach/**"
       - "benchmark/**"
-      - "daemon/**"
       - "cmake/**"
       - "runtime/**"
       - "tools/**"
@@ -23,7 +22,6 @@ on:
       - ".github/actions/ccache/**"
       - "attach/**"
       - "benchmark/**"
-      - "daemon/**"
       - "cmake/**"
       - "runtime/**"
       - "tools/**"
@@ -79,7 +77,6 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DBPFTIME_LLVM_JIT=OFF \
             -DBPFTIME_BUILD_WITH_LIBBPF=ON \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF \
             -DENABLE_EBPF_VERIFIER=OFF
 
@@ -100,30 +97,6 @@ jobs:
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
           readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
-
-      - name: Configure daemon build and tests
-        env:
-          CC: gcc-13
-          CXX: g++-13
-        run: |
-          cmake -S . -B build-daemon \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=gcc-13 \
-            -DCMAKE_CXX_COMPILER=g++-13 \
-            -DBPFTIME_LLVM_JIT=OFF \
-            -DBPFTIME_BUILD_WITH_LIBBPF=ON \
-            -DBUILD_BPFTIME_DAEMON=ON \
-            -DBPFTIME_ENABLE_UNIT_TESTING=ON \
-            -DENABLE_EBPF_VERIFIER=OFF
-
-      - name: Build daemon targets
-        run: cmake --build build-daemon -j$(nproc) --target bpftime_daemon bpftime_daemon_tests
-
-      - name: Smoke test daemon CLI
-        run: ./build-daemon/daemon/bpftime_daemon --help >/dev/null
-
-      - name: Run daemon tests
-        run: ./build-daemon/daemon/test/bpftime_daemon_tests
 
       - name: List build outputs (first 200 lines)
         if: always()
