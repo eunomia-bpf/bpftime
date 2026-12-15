@@ -12,7 +12,7 @@ Safety Redlines and Host-process safety invariants are binding here.
   (preallocate at setup), no non-robust cross-process locks, and **no
   unapproved active syscalls** (`write`, `read`, `socket`, `connect`,
   `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; preserve host `errno`
-  — only explicit exemptions in `DECISIONS.md` apply).
+  — only explicit exemptions in `.github/DECISIONS.md` apply).
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and
@@ -36,7 +36,7 @@ Safety Redlines and Host-process safety invariants are binding here.
   `STACK_TRACE`, where `should_lock = true` delegates locking solely to
   `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
   lock, new lock callsite, or lock
-  policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires
+  policy change outside the approved L0–L3 inventory in `.github/DECISIONS.md` requires
   an explicit recorded reason and prior maintainer approval.
 - Every internal fd (shared memory, eventfd, sockets) is `O_CLOEXEC`/
   `SOCK_CLOEXEC`, and process-local locks stay safe after a multi-threaded

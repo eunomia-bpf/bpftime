@@ -449,9 +449,9 @@ constructors have run. Do not reintroduce an explicit priority here.
 ### macOS `linux/bpf.h` shim
 
 macOS has no `<linux/bpf.h>`. Apple builds add
-`compat/darwin/include` to the include path only inside the `if(APPLE)` block
+`runtime/compat/darwin/include` to the include path only inside the `if(APPLE)` block
 of `runtime/CMakeLists.txt`; Linux builds never see this directory and keep
-using the genuine kernel header. The shim (`compat/darwin/include/linux/bpf.h`)
+using the genuine kernel header. The shim (`runtime/compat/darwin/include/linux/bpf.h`)
 declares `BPF_MAP_TYPE_*` as unscoped **enum** constants rather than macros so
 they cannot preprocessor-collide with the members of the project's own
 `enum class bpf_map_type` in `bpftime_shm.hpp`. When adding a new kernel uapi

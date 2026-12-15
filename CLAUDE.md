@@ -234,7 +234,7 @@ same pull request.
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
    `eventfd`, etc.), preserving host `errno` (both to avoid latency/blocking
    and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Only
-   maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
+   maintainer-approved exemptions recorded in `.github/DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per
    miss of the configured per-event read-ahead window and once per read outside
@@ -254,7 +254,7 @@ same pull request.
    `boost::interprocess::interprocess_*mutex`, custom spinlocks, or bespoke
    lock wrappers outside `runtime/include/robust_shm_mutex.hpp` is forbidden.
    Adding any new lock, new lock callsite, or changing any existing lock in the
-   L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
+   L0–L3 inventory requires recording the explicit reason in `.github/DECISIONS.md` and
    obtaining prior maintainer approval.
 3. **No hijacking host global resources in constructors.** Never clobber
    host signal handlers (e.g. `SIGUSR1`); do not spawn unsolicited background
@@ -285,11 +285,11 @@ same pull request.
 ## Maintainer decisions
 
 Design and process questions the maintainers have settled are recorded in
-[`DECISIONS.md`](DECISIONS.md), newest first, each with its date, its pull
+[`.github/DECISIONS.md`](.github/DECISIONS.md), newest first, each with its date, its pull
 requests and the maintainer's words verbatim. **Read it before starting a
 change.** Authors and reviewers check every pull request against it. A pull
 request that reverses an entry is a design problem until a maintainer decides
-again, and that new decision is added to `DECISIONS.md` before or in the change
+again, and that new decision is added to `.github/DECISIONS.md` before or in the change
 that relies on it.
 
 ## Trap and RISC-V backend constraints
@@ -312,9 +312,10 @@ establish native concurrent patch/restore behavior.
 Keep cross-cutting constraints in this file; keep detailed component design
 next to the code in that component's `README.md`
 (see `attach/trap_uprobe_attach_impl/README.md` for the established format,
-including its Host process contract section). Do not create a root `docs/`
-directory and do not commit pull-request review artifacts. The main README
-stays user-facing and does not host maintenance invariants.
+including its Host process contract section). Do not add any file or
+directory at the top level of the repository, and do not change the
+top-level `README.md`; new files go into an existing directory. Do not
+commit pull-request review artifacts.
 
 ## Syscall Interception and Seccomp Layering
 
@@ -415,7 +416,7 @@ may cross the syscall-server / attach boundary.
 - **Alternative designs in reviews are options.** A review that suggests a
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
-  block the pull request, and once chosen it is recorded in `DECISIONS.md`.
+  block the pull request, and once chosen it is recorded in `.github/DECISIONS.md`.
 - **Anti-ratchet simplicity gate.** Never add a persistent cache, hash table,
   or cross-call state machine unless a measured end-to-end bottleneck proves a
   stateless fix is too slow. If review finds edge cases in a cache or state
@@ -436,5 +437,5 @@ Before opening or updating a pull request, self-review against this checklist:
 3. Is there any over-testing or any unnecessary mock test (fake stubs, script slicing, source-regex checks, or mock scaffolding in place of real execution)?
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
-6. Does it reverse an entry in `DECISIONS.md`, or add a new
+6. Does it reverse an entry in `.github/DECISIONS.md`, or add a new
    mechanism without recorded maintainer agreement?
