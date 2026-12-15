@@ -62,6 +62,7 @@ set(TEST_SOURCES
     ../fuzz/map_ops_fuzzer.cpp
 
     test_bpftime_shm_json.cpp
+    ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp
     test_handler_manager_bounds.cpp
     test_probe.cpp
     test_process_filter.cpp
@@ -294,7 +295,12 @@ else()
     target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain ${CUDA_LIBS})
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server")
+if(${ENABLE_EBPF_VERIFIER})
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
+endif()
+
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
 # Keep allocator/linker interposition out of the general runtime executable.
@@ -311,7 +317,13 @@ if(ENABLE_EBPF_VERIFIER AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         int main() { return 0; }
     " BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
     if(BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
-        add_executable(bpftime_json_verifier_tests test_bpftime_json_verifier.cpp)
+        add_executable(bpftime_json_verifier_tests
+            test_bpftime_json_verifier.cpp
+            ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp)
+        target_include_directories(bpftime_json_verifier_tests PRIVATE
+            "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
+        target_compile_definitions(bpftime_json_verifier_tests PRIVATE
+            ENABLE_BPFTIME_VERIFIER)
         target_link_libraries(bpftime_json_verifier_tests PRIVATE
             runtime bpftime-verifier Catch2::Catch2WithMain)
         target_link_options(bpftime_json_verifier_tests PRIVATE

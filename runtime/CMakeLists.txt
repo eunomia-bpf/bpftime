@@ -63,7 +63,6 @@ set(sources
 
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
-  src/bpftime_shm_json.cpp
   src/bpftime_prog.cpp
   src/bpftime_config.cpp
   src/ufunc.cpp
@@ -263,7 +262,7 @@ if(APPLE)
   # Darwin header. Provide them via the cross-platform compat shim; placed first
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
-  target_include_directories(${PROJECT_NAME} BEFORE PRIVATE
+  target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
 			     ${CMAKE_SOURCE_DIR}/compat/darwin/include)
 endif()
 
