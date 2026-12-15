@@ -285,7 +285,9 @@ int main(int argc, const char **argv)
 	load_command.add_description(
 		"Load an eBPF AOTed ELF file into shared memory");
 	load_command.add_argument("PATH").help("Path to the ELF file");
-	load_command.add_argument("ID").help("ID of the program to load");
+	load_command.add_argument("ID")
+		.help("ID of the program to load")
+		.scan<'d', int>();
 
 	program.add_subparser(load_command);
 	program.add_subparser(build_command);
@@ -322,9 +324,8 @@ int main(int argc, const char **argv)
 		return compile_ebpf_program(
 			compile_command.get<std::string>("output"));
 	} else if (program.is_subcommand_used(load_command)) {
-		auto id_str = load_command.get<std::string>("ID");
 		return load_ebpf_program(load_command.get<std::string>("PATH"),
-					 atoi(id_str.c_str()));
+					 load_command.get<int>("ID"));
 	}
 	return 0;
 }
