@@ -26,12 +26,13 @@ struct bpf_lpm_trie_key {
 // 2 * max_entries fixed nodes preallocated at creation and linked by uint32_t
 // indices. Every intermediate node keeps two children, so the pool always
 // holds the tree.
-//
 // Lookups take no lock. A writer publishes a fully built node or unlinks one
 // with a single store, so a reader walking concurrently always sees a
-// well-formed tree. Freed nodes queue in a FIFO ring and are recycled only
-// after every node freed before them, so a value pointer returned by a lookup
-// stays valid until the queue cycles. A lookup notes the ring's free position
+// well-formed tree. Freed nodes queue in a FIFO ring; allocation recycles the
+// oldest queued node ahead of any never-used pool slot once the queue reaches
+// a bounded grace depth, so a value pointer returned by a lookup stays valid
+// until at least grace later frees. After the fresh slots run out the ring is
+// drained in FIFO order as before. A lookup notes the ring's free position
 // before the walk; if allocation passed it by the end, a node freed during the
 // walk may have been rewritten, and the lookup retries, returning NULL after a
 // few attempts like a trylock skip. No counter is left half-updated by a dead
@@ -60,8 +61,9 @@ class lpm_trie_map_impl {
 
 	uint32_t _root = NIL;
 	std::atomic<size_t> n_entries{ 0 };
-	// Written only under _write_lock: never-used nodes are handed out first,
-	// then freed ones in FIFO order through the ring.
+	// Written only under _write_lock: freed nodes are recycled from the
+	// FIFO ring once its bounded grace depth fills; never-used nodes cover
+	// the grace window, and are reused only once the pool is exhausted.
 	uint32_t _fresh = 0;
 	std::atomic<uint64_t> _ring_head{ 0 }, _ring_tail{ 0 };
 	mutable robust_shm_recovering_mutex _write_lock;

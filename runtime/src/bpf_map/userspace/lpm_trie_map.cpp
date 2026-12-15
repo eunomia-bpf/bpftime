@@ -201,18 +201,31 @@ const bpf_lpm_trie_key *lpm_trie_map_impl::checked_key(const void *key,
 // store, so a dead writer at most leaks the node it was handling.
 uint32_t lpm_trie_map_impl::alloc_node()
 {
+	const uint64_t head = _ring_head.load(std::memory_order_relaxed);
+	const uint64_t queued =
+		_ring_tail.load(std::memory_order_relaxed) - head;
+	// Recycle a freed node before touching a never-used pool slot, but keep
+	// a bounded FIFO grace depth queued: a node is reused only once at least
+	// grace later frees have piled up, so a value pointer handed out by a
+	// lock-free lookup stays valid across a bounded number of writes (see
+	// elem_lookup). Recycling first also caps the pool pages that steady
+	// insert/delete churn ever faults in. Once every fresh slot is gone the
+	// remaining queued nodes are drained regardless of grace.
+	constexpr uint64_t MAX_RECYCLE_GRACE = 4096;
+	const uint64_t grace =
+		std::min<uint64_t>(_pool_size / 4, MAX_RECYCLE_GRACE);
+	if (queued != 0 && (queued >= grace || _fresh == _pool_size)) {
+		const uint32_t idx = ring()[head % _pool_size];
+		_ring_head.store(head + 1, std::memory_order_relaxed);
+		// A lookup may still stand on this node: order the head move
+		// before the rewrite, so a lookup that reads new contents also
+		// sees the move (see elem_lookup).
+		std::atomic_thread_fence(std::memory_order_release);
+		return idx;
+	}
 	if (_fresh < _pool_size)
 		return _fresh++;
-	const uint64_t head = _ring_head.load(std::memory_order_relaxed);
-	if (head == _ring_tail.load(std::memory_order_relaxed))
-		return NIL;
-	const uint32_t idx = ring()[head % _pool_size];
-	_ring_head.store(head + 1, std::memory_order_relaxed);
-	// A lookup may still stand on this node: order the head move before
-	// the rewrite, so a lookup that reads new contents also sees the move
-	// (see elem_lookup).
-	std::atomic_thread_fence(std::memory_order_release);
-	return idx;
+	return NIL;
 }
 
 void lpm_trie_map_impl::free_node(uint32_t idx)

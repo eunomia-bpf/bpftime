@@ -22,6 +22,9 @@
 #include <thread>
 #include <unistd.h>
 #include <array>
+#include <algorithm>
+#include <cstdint>
+#include <numeric>
 #include <vector>
 
 using bpftime::lpm_trie_map_impl;
@@ -436,5 +439,89 @@ TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 	writer.join();
 
 	REQUIRE(bad.load() == 0);
+	shm.destroy_ptr(trie);
+}
+
+TEST_CASE("LPM trie churn recycles freed nodes inside a bounded node-index window",
+	  "[lpm_trie][lockfree]")
+{
+	// The node pool is fully tmpfs-backed at construction, so mincore cannot
+	// observe allocation order; instead measure the high-water node-index
+	// window through the value pointers elem_lookup returns. A writer that
+	// burns never-used nodes first walks the whole 2 * max_entries pool under
+	// sustained insert/delete churn, while grace-buffered recycling keeps the
+	// working set inside the bounded FIFO grace depth.
+	const std::string name = "LPMLockFreeRecycle-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	constexpr unsigned MAX_ENTRIES = 65536;
+	constexpr uint32_t POOL_SIZE = 2 * MAX_ENTRIES;
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, name.c_str(), 8u << 20);
+	auto *trie = shm.construct<lpm_trie_map_impl>("lpm")(
+		shm, sizeof(ipv4_key), sizeof(uint32_t), MAX_ENTRIES);
+	REQUIRE(trie != nullptr);
+
+	// Anchor prefixes the concurrent readers resolve; the churned /32 routes
+	// live under the first anchor, the reader probe under the second.
+	uint32_t anchor_val = 42, reader_val = 99;
+	auto anchor = k4(10, 0, 0, 0, 8);
+	auto reader_anchor = k4(192, 168, 0, 0, 16);
+	REQUIRE(trie->elem_update(&anchor, &anchor_val, BPF_ANY) == 0);
+	REQUIRE(trie->elem_update(&reader_anchor, &reader_val, BPF_ANY) == 0);
+
+	std::atomic<bool> stop{ false };
+	std::atomic<uint64_t> lookups{ 0 }, bad{ 0 };
+	std::vector<std::thread> readers;
+	for (int t = 0; t < 4; ++t)
+		readers.emplace_back([&]() {
+			auto probe = k4(192, 168, 9, 9, 32);
+			while (!stop.load(std::memory_order_relaxed)) {
+				const void *v = trie->elem_lookup(&probe);
+				if (!v || !one_of(v, { reader_val }))
+					bad.fetch_add(1, std::memory_order_relaxed);
+				lookups.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+
+	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
+	uintptr_t lo = UINTPTR_MAX, hi = 0;
+	uint64_t stride_gcd = 0;
+	constexpr unsigned ROUNDS = 2048, SPAN = 128; // 262144 allocs > POOL_SIZE
+	uint32_t seq = 1;
+	for (unsigned round = 0; round < ROUNDS; ++round) {
+		for (unsigned i = 0; i < SPAN; ++i) {
+			auto k = k4(10, (seq >> 16) & 0xff, (seq >> 8) & 0xff,
+				    seq & 0xff, 32);
+			uint32_t v = seq;
+			REQUIRE(trie->elem_update(&k, &v, BPF_ANY) == 0);
+			const void *p = trie->elem_lookup(&k);
+			REQUIRE(p != nullptr);
+			const auto addr = reinterpret_cast<uintptr_t>(p);
+			lo = std::min(lo, addr);
+			hi = std::max(hi, addr);
+			if (addr > lo)
+				stride_gcd = std::gcd(stride_gcd, addr - lo);
+			REQUIRE(trie->elem_delete(&k) == 0);
+			++seq;
+		}
+	}
+	stop.store(true);
+	for (auto &t : readers)
+		t.join();
+
+	REQUIRE(bad.load() == 0);
+	REQUIRE(lookups.load() > 0);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before);
+	REQUIRE(trie->get_current_entries() == 2);
+	REQUIRE(one_of(trie->elem_lookup(&anchor), { anchor_val }));
+
+	// Self-calibrate the per-node stride from the observed value addresses,
+	// then turn the pointer window into a node-index window. Grace-buffered
+	// recycling stays within min(pool / 4, 4096) plus the live entries; a
+	// fresh-first allocator would have crossed the entire pool by now.
+	REQUIRE(stride_gcd != 0);
+	const uint64_t index_span = (hi - lo) / stride_gcd;
+	INFO("index_span=" << index_span << " pool=" << POOL_SIZE);
+	REQUIRE(index_span < POOL_SIZE / 8);
 	shm.destroy_ptr(trie);
 }
