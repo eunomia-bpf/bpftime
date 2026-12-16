@@ -11,6 +11,10 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpf_attach_ctx.hpp"
+#include "frida_attach_private_data.hpp"
+#include "frida_attach_utils.hpp"
+#include "frida_uprobe_attach_impl.hpp"
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <poll.h>
@@ -223,6 +227,13 @@ struct dlopen_child {
 	}
 };
 
+extern "C" __attribute__((noinline)) int
+bpftime_dlopen_test_main_program_func(int value)
+{
+	asm volatile("" ::: "memory");
+	return value + 1;
+}
+
 } // namespace
 
 #if defined(__x86_64__)
@@ -358,5 +369,46 @@ TEST_CASE(
 	REQUIRE(read_map_value(MAP_B_FD) == 1);
 
 	REQUIRE(child.wait_exit() == 0);
+}
+
+TEST_CASE(
+	"Late attach gate attaches a pending main-program uprobe with an empty module name",
+	"[agent][dlopen]")
+{
+	using namespace bpftime;
+	using namespace bpftime::attach;
+	shm_fixture shm;
+	REQUIRE(create_array_map(MAP_A_FD, "dlopen_main_map") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_main_prog") >= 0);
+
+	bpf_attach_ctx ctx;
+	ctx.register_attach_impl(
+		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
+		[](const std::string_view &sv, int &err) {
+			std::unique_ptr<attach_private_data> data =
+				std::make_unique<frida_attach_private_data>();
+			if (int e = data->initialize_from_string(sv); e < 0) {
+				err = e;
+				return std::unique_ptr<attach_private_data>();
+			}
+			return data;
+		});
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
+
+	// "" names the main program; the link is pending until the next pass.
+	void *base = get_module_base_addr("");
+	REQUIRE(base != nullptr);
+	create_uprobe_link(
+		PROG_A_FD, "",
+		(uintptr_t)&bpftime_dlopen_test_main_program_func -
+			(uintptr_t)base);
+	REQUIRE(ctx.attach_uninstantiated_handlers(config) == 0);
+	REQUIRE(bpftime_dlopen_test_main_program_func(1) == 2);
+	REQUIRE(read_map_value(MAP_A_FD) == 1);
+
+	ctx.destroy_all_attach_links();
+	ctx.reset_instantiated_state();
 }
 #endif

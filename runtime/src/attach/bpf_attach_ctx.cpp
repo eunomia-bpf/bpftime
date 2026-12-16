@@ -234,8 +234,9 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 	std::optional<shm_lifecycle_lock> shm_lock;
 	// Avoid re-scanning the same still-unmapped module path for every
 	// pending uprobe link in this single pass (zero allocation, no state
-	// retained between passes).
-	std::string_view last_missed;
+	// retained between passes). Unset until a miss: "" names the main
+	// program, which is always mapped.
+	std::optional<std::string_view> last_missed;
 	for (int i = 0; i < (int)manager->size(); i++) {
 		if (!manager->is_allocated(i) ||
 		    instantiated_handlers.contains(i) ||
