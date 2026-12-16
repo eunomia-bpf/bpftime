@@ -7,8 +7,6 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_object.hpp"
 #include "unit-test/common_def.hpp"
-#include <stdio.h>
-#include <stdarg.h>
 #include <catch2/catch_test_macros.hpp>
 
 using namespace bpftime;
@@ -17,14 +15,6 @@ struct data {
 	int a;
 	int b;
 } __attribute__((__packed__));
-
-static void dump_type(void *ctx, const char *fmt, va_list args)
-{
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	vprintf(fmt, args);
-#pragma GCC diagnostic pop
-}
 
 TEST_CASE("Test helpers")
 {

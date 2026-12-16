@@ -706,9 +706,6 @@ again:
 	 * child_1 adds key=1, key=1025, key=2049, ...
 	 * child_1023 adds key=1023, ...
 	 */
-	// data[0] = fd;
-	// data[1] = DO_UPDATE;
-	// run_parallel(TASKS, test_update_delete, data);
 	run_parallel(TASKS, [&](int idx) {
 		test_update_delete(idx, DO_UPDATE, map, SHM_NAME, lock);
 	});
