@@ -4,18 +4,6 @@
 
 > 必须是原话，不允许非原话写，上下文你可以补充 context
 
-
-- **2026-12-16: `DECISIONS.md` and `codecov.yml` stay at the top level; `compat/darwin/include/linux` and `include/bpf` move** ([#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761077265), [#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761084727)). #1233 moves them to `runtime/compat/darwin/include/linux` and `runtime/include/bpf`.
-  > DECISIONS.md→ .github/DECISIONS.md，codecov.yml→ .github/codecov.yml， 不改.
-
-  > [兼容/达尔文/包含/ Linux](https://github.com/eunomia-bpf/bpftime/tree/master/compat/darwin/include/linux) 和 include bpf 改掉
-
-- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)). New files and directories go under an existing top-level directory.
-  > 禁止建立新的顶层文件和文件夹以及改顶层readme
-
-- **2026-12-15: short-window TID wraparound reuse does not justify speculative generation tracking** ([#1222](https://github.com/eunomia-bpf/bpftime/pull/1222#issuecomment-7727493085), closed).
-  > Closing per maintainer decision: short-window TID wraparound reuse is not observed in production workloads and does not justify adding speculative generation-tracking complexity and extra reconcile-loop state. Recorded in DECISIONS.md.
-
 Every entry quotes the human author or maintainer verbatim in a `>`
 blockquote immediately after its `- **YYYY-MM-DD: ...**` title line, before
 any context or follow-up bullets. AI summaries, paraphrases, or automated
@@ -42,6 +30,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - `.github/scripts/check_pr_template.py` enforces both rules through a pure
     CommonMark AST (`--decisions DECISIONS.md`), with zero regex.
 
+- **2026-12-16: `DECISIONS.md` and `codecov.yml` stay at the top level; `compat/darwin/include/linux` and `include/bpf` move** ([#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761077265), [#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761084727)).
+
+  > DECISIONS.md→ .github/DECISIONS.md，codecov.yml→ .github/codecov.yml， 不改.
+
+  > [兼容/达尔文/包含/ Linux](https://github.com/eunomia-bpf/bpftime/tree/master/compat/darwin/include/linux) 和 include bpf 改掉
+
+  #1233 moves them to `runtime/compat/darwin/include/linux` and `runtime/include/bpf`.
 
 - **2026-12-16: keep the LPM_TRIE free-ring reuse grace window; do not recycle freed ring nodes ahead of fresh pool slots** ([#1236](https://github.com/eunomia-bpf/bpftime/pull/1236#issuecomment-7763178797), closed).
 
@@ -52,6 +47,12 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 卡点：2026-11-27 的 DECISIONS.md 当初刻意选择先消耗新槽，目的是拉长无锁读端的节点复用安全宽限期；改成优先复用会缩短无锁读宽限期，而实测性能提升很小。
   >
   > 建议：建议关闭（为了很小的收益去削弱无锁读安全窗口，不划算）。杀掉
+
+- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)).
+
+  > 禁止建立新的顶层文件和文件夹以及改顶层readme
+
+  New files and directories go under an existing top-level directory.
 
 - **2026-12-15: short-window TID wraparound reuse does not justify speculative generation tracking** ([#1222](https://github.com/eunomia-bpf/bpftime/pull/1222#issuecomment-7727493085), closed).
 
