@@ -9,6 +9,11 @@
 namespace bpftime
 {
 
+// Per-thread .bss scratch for the non-mmapable kernel array syscall fallback.
+struct kernel_array_lookup_tag {};
+using kernel_array_lookup_scratch =
+	bpf_lookup_scratch_pool<kernel_array_lookup_tag>;
+
 // implementation of array map
 class array_map_kernel_user_impl {
 	bytes_vec value_data;
