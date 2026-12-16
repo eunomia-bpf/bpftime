@@ -416,6 +416,16 @@ may cross the syscall-server / attach boundary.
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
   block the pull request, and once chosen it is recorded in `DECISIONS.md`.
+- **Anti-ratchet simplicity gate.** Never add a persistent cache, hash table,
+  or cross-call state machine unless a measured end-to-end bottleneck proves a
+  stateless fix is too slow. If review finds edge cases in a cache or state
+  machine added in the same pull request, delete the cache and fall back to the
+  stateless implementation instead of extending it with more flags, arrays, or
+  edge-case tests.
+- **Test leanliness gate.** Never copy-paste more than 30 lines of test
+  harness boilerplate between test cases; extract one shared helper in the
+  existing test file, and keep the test diff proportional to the production
+  diff.
 
 Before opening or updating a pull request, self-review against this checklist:
 
