@@ -90,3 +90,19 @@ jobs:
       run: make build-vm
     - name: test
       run: ctest --test-dir vm/build --output-on-failure
+    - name: bpf_conformance (llvm-jit)
+      # Unmodified upstream instruction-semantics suite (#1216). The runner
+      # exits non-zero when a test fails; the floor also fails a run that
+      # silently executes fewer tests. Raise it when coverage grows.
+      shell: bash
+      run: |
+        cmake --build vm/build --target bpftime_vm_bpf_conformance_runner -j"$(nproc)"
+        cmake -S third_party/ubpf/external/bpf_conformance -B bpf_conformance_build -DCMAKE_BUILD_TYPE=Release
+        cmake --build bpf_conformance_build --target bpf_conformance_runner -j"$(nproc)"
+        bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
+          --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
+          --plugin_path vm/build/compat/llvm-vm/llvm-jit/test/bpf_conformance_runner/bpftime_vm_bpf_conformance_runner \
+          | tee bpf_conformance.log
+        passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' bpf_conformance.log)
+        echo "bpf_conformance passed: ${passed:-0} (floor 308)"
+        test "${passed:-0}" -ge 308
