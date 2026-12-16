@@ -3,15 +3,57 @@
  * Copyright (c) 2026, bpftime contributors
  * All rights reserved.
  */
+#include "bpftime_config.hpp"
+#include "bpftime_helper_group.hpp"
+#include "bpftime_prog.hpp"
 #include "catch2/catch_test_macros.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ebpf_inst.h>
+#include <iterator>
+#include <string>
 #include <unistd.h>
 
 extern "C" {
 uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 			      uint64_t p2, uint64_t p3);
+uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
+			       uint64_t data_len);
+}
+
+// Run fn with stdout redirected into a pipe and return what it printed.
+// Keep fn free of Catch2 assertions: success reporters (-s/--success) would
+// otherwise write into the captured pipe.
+template <typename F> static std::string capture_stdout(F &&fn)
+{
+	int saved_stdout = dup(STDOUT_FILENO);
+	REQUIRE(saved_stdout >= 0);
+	// Flush buffered framework output so it cannot leak into the capture.
+	fflush(stdout);
+	int pipefd[2];
+	REQUIRE(pipe(pipefd) == 0);
+	int redirect_rc = dup2(pipefd[1], STDOUT_FILENO);
+	close(pipefd[1]);
+	if (redirect_rc >= 0) {
+		fn();
+		fflush(stdout);
+	}
+	int restore_rc = dup2(saved_stdout, STDOUT_FILENO);
+	close(saved_stdout);
+
+	char buf[256] = {};
+	size_t off = 0;
+	ssize_t n;
+	while (off < sizeof(buf) - 1 &&
+	       (n = read(pipefd[0], buf + off, sizeof(buf) - 1 - off)) > 0)
+		off += static_cast<size_t>(n);
+	close(pipefd[0]);
+
+	REQUIRE(redirect_rc >= 0);
+	REQUIRE(restore_rc >= 0);
+	return std::string(buf, off);
 }
 
 // bpf_trace_printk is dispatched by the eBPF VMs as a fixed five-register
@@ -22,44 +64,83 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 	  "[helpers][trace_printk]")
 {
 	static constexpr const char fmt[] = "p1=%llu p2=%llu p3=%llu\n";
-	constexpr uint64_t P1 = 1122334455;
-	constexpr uint64_t P2 = 2233445566;
-	constexpr uint64_t P3 = 3344556677;
-	constexpr const char expected[] =
-		"p1=1122334455 p2=2233445566 p3=3344556677\n";
-
-	int saved_stdout = dup(STDOUT_FILENO);
-	REQUIRE(saved_stdout >= 0);
-	// Flush buffered framework output so it cannot leak into the capture.
-	fflush(stdout);
-	int pipefd[2];
-	REQUIRE(pipe(pipefd) == 0);
-	int redirect_rc = dup2(pipefd[1], STDOUT_FILENO);
-	close(pipefd[1]);
-
-	// Keep this window free of Catch2 assertions: success reporters
-	// (-s/--success) would otherwise write into the captured pipe.
 	uint64_t helper_rc = 0;
-	if (redirect_rc >= 0) {
+	auto out = capture_stdout([&] {
 		helper_rc = bpftime_trace_printk(
-			reinterpret_cast<uint64_t>(fmt), sizeof(fmt), P1, P2,
-			P3);
-		fflush(stdout);
-	}
-	int restore_rc = dup2(saved_stdout, STDOUT_FILENO);
-	close(saved_stdout);
-
-	char buf[sizeof(expected) + 16] = {};
-	size_t off = 0;
-	ssize_t n;
-	while (off < sizeof(buf) - 1 &&
-	       (n = read(pipefd[0], buf + off, sizeof(buf) - 1 - off)) > 0)
-		off += static_cast<size_t>(n);
-	close(pipefd[0]);
-
-	REQUIRE(redirect_rc >= 0);
-	REQUIRE(restore_rc >= 0);
+			reinterpret_cast<uint64_t>(fmt), sizeof(fmt),
+			1122334455, 2233445566, 3344556677);
+	});
 	REQUIRE(helper_rc == 0);
-	REQUIRE(off == sizeof(expected) - 1);
-	REQUIRE(std::memcmp(buf, expected, off) == 0);
+	REQUIRE(out == "p1=1122334455 p2=2233445566 p3=3344556677\n");
+}
+
+// libbpf's bpf_printk() calls bpf_trace_vprintk (helper 177) when it is given
+// more than three arguments; such programs used to fail to load (#1244).
+TEST_CASE("bpf_trace_vprintk prints an argument array",
+	  "[helpers][trace_printk]")
+{
+	static const char fmt[] = "%d %s %llx %u %c\n";
+	static const char name[] = "comm";
+	static const uint64_t args[] = { (uint64_t)-7, (uint64_t)name, 0xabcU,
+					 4294967295U, 'z' };
+	static constexpr const char expected[] = "-7 comm abc 4294967295 z\n";
+
+	SECTION("a program calling helper 177 loads and runs")
+	{
+		auto lo = [](const void *p) {
+			return (int32_t)(uint32_t)(uintptr_t)p;
+		};
+		auto hi = [](const void *p) {
+			return (int32_t)(uint32_t)((uintptr_t)p >> 32);
+		};
+		const ebpf_inst insns[] = {
+			{ EBPF_OP_LDDW, 1, 0, 0, lo(fmt) },
+			{ 0, 0, 0, 0, hi(fmt) },
+			{ EBPF_OP_MOV64_IMM, 2, 0, 0, sizeof(fmt) },
+			{ EBPF_OP_LDDW, 3, 0, 0, lo(args) },
+			{ 0, 0, 0, 0, hi(args) },
+			{ EBPF_OP_MOV64_IMM, 4, 0, 0, sizeof(args) },
+			{ EBPF_OP_CALL, 0, 0, 0, 177 },
+			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+		};
+		bpftime::runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime::bpftime_prog prog(insns, std::size(insns),
+					   "trace_vprintk", std::move(config));
+		REQUIRE(bpftime::bpftime_helper_group::
+				get_kernel_utils_helper_group()
+					.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(false) == 0);
+		uint64_t ret = 0, ctx = 0;
+		int exec_rc = -1;
+		auto out = capture_stdout([&] {
+			exec_rc = prog.bpftime_prog_exec(&ctx, sizeof(ctx),
+							 &ret);
+		});
+		REQUIRE(exec_rc == 0);
+		REQUIRE(out == expected);
+		REQUIRE(ret == sizeof(expected) - 1);
+	}
+
+	SECTION("arguments the kernel rejects return -EINVAL")
+	{
+		auto call = [](const char *f, size_t f_size, const void *data,
+			       uint64_t len) {
+			return (int64_t)bpftime_trace_vprintk(
+				(uint64_t)f, f_size, (uint64_t)data, len);
+		};
+		static const uint64_t many[13] = {};
+		static const char unterminated[] = { '%', 'd' };
+		// data_len not a multiple of 8, over 12 arguments, or no data.
+		REQUIRE(call(fmt, sizeof(fmt), args, 12) == -EINVAL);
+		REQUIRE(call("%d\n", 4, many, sizeof(many)) == -EINVAL);
+		REQUIRE(call("%d\n", 4, nullptr, 8) == -EINVAL);
+		// More conversions than arguments, a conversion the kernel
+		// does not support, and a format without its terminator.
+		REQUIRE(call(fmt, sizeof(fmt), args, 32) == -EINVAL);
+		REQUIRE(call("%n\n", 4, args, 8) == -EINVAL);
+		REQUIRE(call("%*d\n", 5, args, 16) == -EINVAL);
+		REQUIRE(call(unterminated, sizeof(unterminated), args, 8) ==
+			-EINVAL);
+	}
 }

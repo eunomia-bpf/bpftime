@@ -212,6 +212,50 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 	return 0;
 }
 
+// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
+// more than three arguments. As in the kernel, data holds data_len / 8 u64
+// arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
+// fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
+// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
+// never reads past the twelve values passed below. Returns the bytes printed.
+uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
+			       uint64_t data_len) noexcept
+{
+	const char *f = (const char *)fmt;
+	uint64_t a[12] = {};
+	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
+	    !f || !memchr(f, 0, fmt_size))
+		return -EINVAL;
+	if (data_len)
+		memcpy(a, (const void *)data, data_len);
+	uint64_t num_spec = 0;
+	for (const char *p = f; *p; p++) {
+		unsigned char c = *p;
+		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
+			return -EINVAL;
+		if (c != '%')
+			continue;
+		if (*++p == '%')
+			continue;
+		if (num_spec++ >= data_len / 8)
+			return -EINVAL;
+		p += strspn(p, "0+- ");
+		if (*p >= '1' && *p <= '9')
+			p += strspn(p, "0123456789");
+		if (*p == 's' || *p == 'c' || *p == 'p')
+			continue;
+		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
+		if (!*p || !strchr("diuxX", *p))
+			return -EINVAL;
+	}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+	int ret = printf(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+			 a[8], a[9], a[10], a[11]);
+#pragma GCC diagnostic pop
+	return ret < 0 ? -EIO : ret;
+}
+
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 {
 	return -EOPNOTSUPP;
@@ -2560,6 +2604,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  helper_entry(BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns),
 		  helper_entry(BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write),
 		  helper_entry(BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk),
+		  helper_entry(BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk),
 		  helper_entry(BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32),
 		  helper_entry(BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid),
 #if __linux__
