@@ -94,13 +94,13 @@ static std::optional<T> parse_numeric_env(const char* env_name,
 
 	try {
 		// Parse based on type
-		T value;
+		std::conditional_t<std::is_unsigned_v<T>, unsigned long long, T> value;
 		if constexpr (std::is_same_v<T, int>) {
 			value = std::stoi(env_str);
 		} else if constexpr (std::is_same_v<T, long>) {
 			value = std::stol(env_str);
 		} else if constexpr (std::is_unsigned_v<T>) {
-			value = static_cast<T>(std::stoull(env_str));
+			value = std::stoull(env_str);
 		} else {
 			// Fallback for other types
 			value = static_cast<T>(std::stoll(env_str));
@@ -119,7 +119,7 @@ static std::optional<T> parse_numeric_env(const char* env_name,
 		}
 		
 		SPDLOG_INFO("Setting {} to: {}", env_name, value);
-		return value;
+		return static_cast<T>(value);
 	} catch (...) {
 		SPDLOG_ERROR("Invalid value for {}: {}", env_name, env_str);
 		return std::nullopt;
