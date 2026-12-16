@@ -13,14 +13,19 @@ namespace bpftime
 
 using namespace boost::interprocess;
 
+// Per-thread .bss scratch for kernel hash syscall lookups.
+struct kernel_hash_lookup_tag {};
+using kernel_hash_lookup_scratch =
+	bpf_lookup_scratch_pool<kernel_hash_lookup_tag>;
+
 // implementation of hash map
 class hash_map_kernel_user_impl {
 
 	uint32_t _key_size;
 	uint32_t _value_size;
 
-	bytes_vec key_vec;
-	bytes_vec value_vec;
+	// Per-map exact-size buffer for values larger than slot_capacity.
+	bytes_vec oversized_value;
 
 	int kernel_map_id = -1;
 	int map_fd = -1;

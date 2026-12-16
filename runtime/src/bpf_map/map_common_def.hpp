@@ -9,6 +9,9 @@
 #include <cinttypes>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/vector.hpp>
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -159,6 +162,31 @@ struct local_gpu_devptr_cache {
 inline local_gpu_devptr_cache g_local_gpu_devptr_cache{};
 static_assert(std::is_trivially_destructible_v<local_gpu_devptr_cache>);
 #endif
+// Allocation-free per-thread scratch for kernel map lookups that copy the
+// value out by syscall. Fixed .bss pool: no heap, pthread key, or TLS
+// destructor. Overflow threads share a lane; zero/oversized -> nullptr.
+template <typename Tag> class bpf_lookup_scratch_pool {
+    public:
+	static constexpr std::size_t slot_count = 8;
+	static constexpr std::size_t slot_capacity = 4096;
+	static constexpr std::size_t lane_count = 32;
+	static void *acquire(std::size_t value_size) noexcept
+	{
+		if (value_size == 0 || value_size > slot_capacity)
+			return nullptr;
+		thread_local uint32_t lane = 0, cursor = 0;
+		if (lane == 0)
+			lane = 1 + (next_lane_.fetch_add(
+					    1, std::memory_order_relaxed) &
+				    (lane_count - 1));
+		return pool_[(lane - 1) * slot_count +
+			     (cursor++ & (slot_count - 1))].data();
+	}
+    private:
+	inline static std::atomic<uint32_t> next_lane_{ 0 };
+	inline static std::array<std::array<uint8_t, slot_capacity>,
+				 lane_count * slot_count> pool_{};
+};
 } // namespace bpftime
 
 #endif

@@ -27,19 +27,24 @@ void hash_map_kernel_user_impl::init_map_fd()
 	if (res < 0) {
 		SPDLOG_ERROR("Failed to get info for kernel map id {}",
 			      kernel_map_id);
+		close(map_fd);
+		map_fd = -1;
+		return;
 	}
 	_key_size = info.key_size;
 	_value_size = info.value_size;
+	// Values above the fixed slot capacity use one per-map buffer, sized
+	// once here so the lookup path never allocates.
+	if (_value_size > kernel_hash_lookup_scratch::slot_capacity)
+		oversized_value.resize(_value_size);
 	SPDLOG_DEBUG("create kernel user hash map key size {}, value size {}",
 		      _key_size, _value_size);
-	key_vec.resize(_key_size);
-	value_vec.resize(_value_size);
 }
 
 hash_map_kernel_user_impl::hash_map_kernel_user_impl(
 	managed_shared_memory &memory, int km_id)
-	: key_vec(1, memory.get_segment_manager()),
-	  value_vec(1, memory.get_segment_manager()), kernel_map_id(km_id)
+	: oversized_value(1, memory.get_segment_manager()),
+	  kernel_map_id(km_id)
 {
 }
 
@@ -48,14 +53,20 @@ void *hash_map_kernel_user_impl::elem_lookup(const void *key)
 	SPDLOG_TRACE("Peform elem lookup of hash map");
 	if (map_fd < 0) {
 		init_map_fd();
+		if (map_fd < 0)
+			return nullptr;
 	}
-	// Allocate as a local variable to make
-	//  it thread safe, since we use sharable lock
-	int res = bpf_map_lookup_elem(map_fd, key, value_vec.data());
-	if (res < 0) {
+	if (_value_size == 0)
 		return nullptr;
-	}
-	return value_vec.data();
+	// Rotating per-thread .bss slot; oversized values use the per-map buffer.
+	void *slot = _value_size > kernel_hash_lookup_scratch::slot_capacity
+			     ? oversized_value.data()
+			     : kernel_hash_lookup_scratch::acquire(_value_size);
+	if (slot == nullptr)
+		return nullptr;
+	if (bpf_map_lookup_elem(map_fd, key, slot) < 0)
+		return nullptr;
+	return slot;
 }
 
 long hash_map_kernel_user_impl::elem_update(const void *key, const void *value,
