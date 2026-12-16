@@ -9,7 +9,9 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <cstdint>
+#include <ctime>
 #include <vector>
 
 using namespace bpftime;
@@ -81,6 +83,38 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 			std::vector<uint32_t>{ 7 });
 		REQUIRE(prog.bpftime_prog_load(false) == 0);
 	}
+
+#ifdef CLOCK_TAI
+	SECTION("bpf_ktime_get_tai_ns (208) loads and reads CLOCK_TAI") {
+		const ebpf_inst insns[] = {
+			{ .code = 0x85, .imm = 208 },
+			exit_insn,
+		};
+		bpftime::runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime_prog prog(insns, 2, "t_ktime_tai", std::move(config));
+		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
+				.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(false) == 0);
+		auto tai_ns = [] {
+			timespec ts{};
+			REQUIRE(clock_gettime(CLOCK_TAI, &ts) == 0);
+			return (uint64_t)ts.tv_sec * 1000000000ULL +
+			       (uint64_t)ts.tv_nsec;
+		};
+		uint64_t ret = 0;
+		// The first exec may compile the program (LLVM), which does not
+		// keep errno; warm it so the errno check covers the helper only.
+		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
+		const uint64_t before = tai_ns();
+		errno = EDOM;
+		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
+		REQUIRE(errno == EDOM);
+		const uint64_t after = tai_ns();
+		REQUIRE(before <= ret);
+		REQUIRE(ret <= after);
+	}
+#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	SECTION("CUDA program calling device-side helper must still load") {
 		// GPU programs (cuda__*) get their helpers (e.g. 503 =
