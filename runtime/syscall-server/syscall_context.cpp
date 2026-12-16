@@ -80,9 +80,6 @@
 #endif
 
 using namespace bpftime;
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 namespace fmt_lib = spdlog::fmt_lib;
 
@@ -1060,6 +1057,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			(void *)(uintptr_t)attr->value);
 	}
 	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_DELETE_BATCH:
 	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
 		if (run_with_kernel) {
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
@@ -1067,11 +1065,12 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)size);
 		}
 		// The kernel's contract: batch.count reports how many elements
-		// were processed, an update batch stops at the first failing
-		// element, and a drain that runs out of elements before count
-		// fails with ENOENT. A drain starts from the first key still
-		// present, since every key it took is deleted: the position
-		// lives in the map itself and in_batch/out_batch stay unused.
+		// were processed, update/delete batch stops at the first
+		// failing element, and a drain that runs out of elements before
+		// count fails with ENOENT. A drain starts from the first key
+		// still present, since every key it took is deleted: the
+		// position lives in the map itself and in_batch/out_batch stay
+		// unused.
 		auto &batch = attr->batch;
 		bpftime::bpf_map_attr map_attr{};
 		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
@@ -1083,7 +1082,8 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		auto *keys = (char *)(uintptr_t)batch.keys;
 		auto *values = (char *)(uintptr_t)batch.values;
 		const uint32_t want = batch.count;
-		if (want > 0 && (!keys || !values)) {
+		const bool needs_values = cmd != BPF_MAP_DELETE_BATCH;
+		if (want > 0 && (!keys || (needs_values && !values))) {
 			errno = EFAULT;
 			return -1;
 		}
@@ -1094,6 +1094,22 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 						      keys + done * key_size,
 						      values + done * value_size,
 						      batch.elem_flags) < 0)
+					break;
+			}
+			batch.count = done;
+			return done == want ? 0 : -1;
+		}
+		if (cmd == BPF_MAP_DELETE_BATCH) {
+			// Like the update batch, the kernel's generic delete
+			// batch checks only elem_flags.
+			if (batch.elem_flags != 0) {
+				errno = EINVAL;
+				return -1;
+			}
+			for (; done < want; done++) {
+				if (handle_map_delete(batch.map_fd,
+						      keys + done * key_size) <
+				    0)
 					break;
 			}
 			batch.count = done;

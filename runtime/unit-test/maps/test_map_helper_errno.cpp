@@ -121,4 +121,47 @@ TEST_CASE("map lookup helper keeps the host errno on a miss", "[map_helpers]")
 
 	bpftime_destroy_global_shm();
 }
+TEST_CASE("map helpers reject a map argument above INT_MAX",
+	  "[map_helpers]")
+{
+	::shm_remove remover("_MAP_HELPER_ERRNO_SHM");
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	constexpr int array_fd = 1404;
+	REQUIRE(bpftime_maps_create(
+			array_fd, "helper_map_arg_range",
+			bpf_map_attr{ .type = (int)bpftime::bpf_map_type::
+					      BPF_MAP_TYPE_ARRAY,
+				      .key_size = sizeof(uint32_t),
+				      .value_size = sizeof(uint64_t),
+				      .max_ents = 1,
+				      .flags = 0 }) >= 0);
+	uint32_t key = 0;
+	uint64_t value = 0x1122334455667788ULL;
+	const uint64_t key_arg = (uint64_t)(uintptr_t)&key;
+	const uint64_t value_arg = (uint64_t)(uintptr_t)&value;
+	REQUIRE(bpftime_map_update_elem_helper(array_fd, key_arg, value_arg,
+					       BPF_ANY, 0) == 0);
+	REQUIRE(bpftime_map_lookup_elem_helper(array_fd, key_arg, 0, 0, 0) !=
+		0);
+
+	// (int) would truncate these to array_fd; the kernel verifier never
+	// lets such a scalar reach a map helper.
+	for (uint64_t bogus : { (1ULL << 32) | (uint64_t)array_fd,
+				(0xffffffffULL << 32) | (uint64_t)array_fd }) {
+		REQUIRE(bpftime_map_lookup_elem_helper(bogus, key_arg, 0, 0,
+						       0) == 0);
+		REQUIRE(as_signed(bpftime_map_update_elem_helper(
+				bogus, key_arg, value_arg, BPF_ANY, 0)) < 0);
+		REQUIRE(as_signed(bpftime_map_delete_elem_helper(
+				bogus, key_arg, 0, 0, 0)) < 0);
+	}
+	auto *stored = (const uint64_t *)bpftime_map_lookup_elem_helper(
+		array_fd, key_arg, 0, 0, 0);
+	REQUIRE(stored != nullptr);
+	REQUIRE(*stored == value);
+
+	bpftime_destroy_global_shm();
+}
 #endif

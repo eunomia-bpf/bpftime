@@ -1,9 +1,15 @@
 # Maintainer decisions
 
+必须是原话，不允许非原话写，上下文你可以补充 context
+
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
 - **2026-12-15: short-window TID wraparound reuse does not justify speculative generation tracking** ([#1222](https://github.com/eunomia-bpf/bpftime/pull/1222#issuecomment-7727493085), closed).
   > Closing per maintainer decision: short-window TID wraparound reuse is not observed in production workloads and does not justify adding speculative generation-tracking complexity and extra reconcile-loop state. Recorded in DECISIONS.md.
+
+- **2026-12-16: keep the LPM_TRIE free-ring reuse grace window; do not recycle freed ring nodes ahead of fresh pool slots** ([#1236](https://github.com/eunomia-bpf/bpftime/pull/1236#issuecomment-7763178797), closed).
+  > Closing per maintainer decision: prioritizing immediate ring-node recycling shortens the lock-free reader reuse grace window that was deliberately chosen for LPM_TRIE safety, while the measured throughput gain is marginal.
+
 
 - **2026-12-15: fold new tests into the existing test file when a change only modifies existing code** ([#1176](https://github.com/eunomia-bpf/bpftime/pull/1176#issuecomment-7720636885), [#1178](https://github.com/eunomia-bpf/bpftime/pull/1178#issuecomment-7720637371); stated in `CLAUDE.md` and the pull request template by [#1208](https://github.com/eunomia-bpf/bpftime/pull/1208)).
   > We avoid creating new test files when only modifying an existing code file unless a separate file is strictly required.

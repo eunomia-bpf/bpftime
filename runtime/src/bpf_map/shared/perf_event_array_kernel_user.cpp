@@ -67,8 +67,7 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 		SPDLOG_ERROR(
 			"Max data size for shared perf event array is {} bytes",
 			480 - 32);
-		errno = E2BIG;
-		return -1;
+		return -E2BIG;
 	}
 	SPDLOG_DEBUG("Received data output for kernel perf event array {}",
 		     kernel_perf_id);
@@ -76,8 +75,9 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 	SPDLOG_DEBUG("User ringbuf ensured: {:x}", (uintptr_t)user_rb);
 	void *mem = user_rb->reserve(size + 8);
 	if (!mem) {
-		SPDLOG_ERROR("Failed to reserve for user ringbuf: {}", errno);
-		return errno;
+		int err = errno ? errno : ENOSPC;
+		SPDLOG_ERROR("Failed to reserve for user ringbuf: {}", err);
+		return -err;
 	}
 	*(uint64_t *)(mem) = (uint64_t)size;
 	memcpy((char *)mem + 8, buf, size);
@@ -112,7 +112,7 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 			kernel_perf_id, errno);
 		return;
 	}
-	bpf_map_info map_info;
+	bpf_map_info map_info{};
 	uint32_t map_info_size = sizeof(map_info);
 	if (int err = bpf_obj_get_info_by_fd(user_rb_fd, &map_info,
 					     &map_info_size);

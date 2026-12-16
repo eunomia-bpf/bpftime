@@ -1,3 +1,4 @@
+#include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
@@ -410,10 +411,15 @@ CUDAContext::CUDAContext()
 
 	// Record this process's view of the shm segment. Host pointers returned
 	// by map lookups live inside it and must be rebased on shm_device_base.
-	auto &shm = shm_holder.global_shared_memory;
-	shm_host_base = shm.get_segment_base();
-	shm_size = shm.get_segment_size();
-	shm_device_base = shm.get_cuda_segment_device_base();
+	// A context can exist before the global segment does (the get_stack
+	// unit tests keep one at namespace scope). There is no segment to
+	// record then, and reading it would dereference its null header.
+	if (bpftime_global_shm_is_initialized()) {
+		auto &shm = shm_holder.global_shared_memory;
+		shm_host_base = shm.get_segment_base();
+		shm_size = shm.get_segment_size();
+		shm_device_base = shm.get_cuda_segment_device_base();
+	}
 	if (shm_device_base == 0) {
 		SPDLOG_WARN(
 			"shm segment is not registered for the device; GPU map lookups may fail");
