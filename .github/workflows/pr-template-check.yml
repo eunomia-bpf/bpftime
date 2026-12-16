@@ -33,4 +33,5 @@ jobs:
         run: |
           python3 .github/scripts/check_pr_template.py \
             --template .github/pull_request_template.md \
+            --decisions DECISIONS.md \
             --github-event "$GITHUB_EVENT_PATH"
