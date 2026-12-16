@@ -152,7 +152,6 @@ static void handle_sub_process()
 	// test for no attach
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello aaa", 'c');
 	SPDLOG_INFO("origin func return: {}", res);
-	// REQUIRE(res == 35);
 	assert(res == 35);
 	managed_shared_memory segment(open_only, SHM_NAME);
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
