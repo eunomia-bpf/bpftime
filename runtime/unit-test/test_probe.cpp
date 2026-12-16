@@ -840,5 +840,56 @@ TEST_CASE("Test probe read-ahead returns EFAULT for a cross-page straddle")
 			 PROT_READ | PROT_WRITE) == 0);
 	REQUIRE(munmap(pages, (size_t)page_size * 2) == 0);
 }
+
+__attribute__((noinline)) static void poison_caller_stack_upper32()
+{
+	volatile uint64_t scrub[64];
+	for (auto &slot : scrub)
+		slot = 0x7fffdead00000000ULL;
+}
+
+TEST_CASE("Test probe read and write pass 64-bit zero flags after dirty stack")
+{
+	const long page_size = sysconf(_SC_PAGESIZE);
+	REQUIRE(page_size > 0);
+	auto *pages = static_cast<uint8_t *>(
+		mmap(nullptr, (size_t)page_size * 2, PROT_READ | PROT_WRITE,
+		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	REQUIRE(pages != MAP_FAILED);
+	uint64_t expected_a = 0x1122334455667788ULL;
+	uint64_t expected_b = 0x8877665544332211ULL;
+	std::memcpy(pages + 64, &expected_a, sizeof(expected_a));
+	std::memcpy(pages + page_size + 64, &expected_b, sizeof(expected_b));
+
+	uint64_t got_a = 0, got_b = 0;
+	poison_caller_stack_upper32();
+	REQUIRE(bpftime_probe_read((uint64_t)&got_a, sizeof(got_a),
+				   (uint64_t)(pages + 64), 0, 0) == 0);
+	REQUIRE(got_a == expected_a);
+
+	{
+		bpftime::attach::attach_callback_scope scope;
+		REQUIRE(scope.entered());
+		poison_caller_stack_upper32();
+		REQUIRE(bpftime_probe_read((uint64_t)&got_a, sizeof(got_a),
+					   (uint64_t)(pages + 64), 0, 0) == 0);
+		poison_caller_stack_upper32();
+		REQUIRE(bpftime_probe_read((uint64_t)&got_b, sizeof(got_b),
+					   (uint64_t)(pages + page_size + 64),
+					   0, 0) == 0);
+	}
+	REQUIRE(got_a == expected_a);
+	REQUIRE(got_b == expected_b);
+
+	uint64_t written = 0xaabbccddeeff0011ULL;
+	poison_caller_stack_upper32();
+	REQUIRE(bpftime_probe_write_user((uint64_t)(pages + 64),
+					 (uint64_t)&written, sizeof(written), 0,
+					 0) == 0);
+	uint64_t check = 0;
+	std::memcpy(&check, pages + 64, sizeof(check));
+	REQUIRE(check == written);
+	REQUIRE(munmap(pages, (size_t)page_size * 2) == 0);
+}
 #endif
 #endif
