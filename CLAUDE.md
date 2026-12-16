@@ -191,10 +191,10 @@ the tracking entry and the regression coverage in the same pull request.
    replaced with a silent no-op (load-time rejection of unregistered helper
    calls is implemented in #705). JIT compilation required for
    signal-context execution finishes before a probe is armed. The verifier
-   is currently opt-in (`ENABLE_EBPF_VERIFIER`, default OFF) and
-   kprobe-shaped sections are not yet verified; this gap is tracked in
-   issue #699, and deployments that cannot verify probes must treat them
-   as trusted.
+   is currently opt-in (`ENABLE_EBPF_VERIFIER`, default OFF); when built,
+   it checks tracepoint, socket-filter and `BPF_PROG_TYPE_KPROBE` loads
+   (libbpf kprobe, uprobe, USDT and GPU probes). Deployments built without
+   it must treat probes as trusted (issue #699).
 8. **Restore global host state and release resources.** CPU affinity,
    signal masks, page permissions, and dynamic linker state touched by
    bpftime are restored on every exit path. Shared-memory ownership must
