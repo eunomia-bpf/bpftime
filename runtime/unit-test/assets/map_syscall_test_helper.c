@@ -340,7 +340,8 @@ static int check_batch(void)
 	(void)bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
 	attr = (union bpf_attr){ .batch = { .map_fd = fd,
 					    .keys = (unsigned long)keys,
-					    .count = 2 } };
+					    .count = 2,
+					    .flags = 1 } };
 	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
 	printf("del_ret=%d\ndel_count=%u\n", ret, attr.batch.count);
 

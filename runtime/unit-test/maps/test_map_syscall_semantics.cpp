@@ -271,8 +271,9 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "array_ret") == -1);
 	REQUIRE(field(result.fields, "array_errno") == ENOTSUP);
 	REQUIRE(field(result.fields, "array_count") == 0);
-	// BPF_MAP_DELETE_BATCH deletes with values=NULL, stops at first error,
-	// and works on LPM_TRIE maps as well as HASH maps.
+	// BPF_MAP_DELETE_BATCH deletes with values=NULL, ignores batch.flags
+	// like the kernel, stops at first error, and works on LPM_TRIE maps as
+	// well as HASH maps.
 	REQUIRE(field(result.fields, "del_ret") == 0);
 	REQUIRE(field(result.fields, "del_count") == 2);
 	REQUIRE(field(result.fields, "del_part_ret") == -1);

@@ -1103,7 +1103,9 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return done == want ? 0 : -1;
 		}
 		if (cmd == BPF_MAP_DELETE_BATCH) {
-			if (batch.flags != 0 || batch.elem_flags != 0) {
+			// Like the update batch, the kernel's generic delete
+			// batch checks only elem_flags.
+			if (batch.elem_flags != 0) {
 				errno = EINVAL;
 				return -1;
 			}
