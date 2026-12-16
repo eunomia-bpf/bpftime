@@ -159,7 +159,7 @@ struct probe_read_ahead_window {
 // would be allocated inside a helper that can run while the host holds its
 // malloc lock. A late dlopen() of the agent must fit its TLS into glibc's
 // small static-TLS surplus, which is why the window is capped at 512 bytes
-// (maintainer decision, `.github/DECISIONS.md` 2026-11-27).
+// (maintainer decision, DECISIONS.md 2026-11-27).
 thread_local probe_read_ahead_window tls_probe_read_ahead;
 
 static inline probe_read_ahead_window *get_probe_read_ahead_window() noexcept

@@ -59,7 +59,7 @@ Pull Request Template; link a related issue or discussion if one exists.
 * **DO** follow our [Coding and Style](#style-guidelines) guidelines, and keep code
 changes as small as possible.
 
-* **DO** read [.github/DECISIONS.md](.github/DECISIONS.md) before starting a change. It records
+* **DO** read [DECISIONS.md](DECISIONS.md) before starting a change. It records
 the design questions the maintainers have settled; a pull request that reverses
 one of them needs a new maintainer decision first.
 

@@ -4,7 +4,12 @@
 
 Newest first. Read before starting a change. A pull request that reverses an entry is a design problem until a maintainer decides again. Every entry quotes the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)). New files and directories go under an existing top-level directory. `DECISIONS.md` and `codecov.yml` moved to `.github/`, and `compat/` to `runtime/compat/`.
+- **2026-12-16: `DECISIONS.md` and `codecov.yml` stay at the top level; `compat/darwin/include/linux` and `include/bpf` move** ([#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761077265), [#1233 comment](https://github.com/eunomia-bpf/bpftime/pull/1233#issuecomment-7761084727)). #1233 moves them to `runtime/compat/darwin/include/linux` and `runtime/include/bpf`.
+  > DECISIONS.md→ .github/DECISIONS.md，codecov.yml→ .github/codecov.yml， 不改.
+
+  > [兼容/达尔文/包含/ Linux](https://github.com/eunomia-bpf/bpftime/tree/master/compat/darwin/include/linux) 和 include bpf 改掉
+
+- **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)). New files and directories go under an existing top-level directory.
   > 禁止建立新的顶层文件和文件夹以及改顶层readme
 
 - **2026-12-15: short-window TID wraparound reuse does not justify speculative generation tracking** ([#1222](https://github.com/eunomia-bpf/bpftime/pull/1222#issuecomment-7727493085), closed).

@@ -238,7 +238,7 @@ default accurate unwinding behavior.
 
 Every `BPFTIME_*` variable that the runtime, the agent, the syscall server and the attach backends read on master, with the code that reads it. Variables in `runtime/src/bpftime_config.cpp` are read by the loader (syscall server) and stored in shared memory, so agents use the loader's values; the others are read directly by the process named in the "Read in" column.
 
-A new environment variable needs a maintainer's agreement before it is added, in an issue or in a maintainer's comment on the pull request ([`.github/DECISIONS.md`](https://github.com/eunomia-bpf/bpftime/blob/master/.github/DECISIONS.md), 2026-11-26 and 2026-12-14).
+A new environment variable needs a maintainer's agreement before it is added, in an issue or in a maintainer's comment on the pull request ([`DECISIONS.md`](DECISIONS.md), 2026-11-26 and 2026-12-14).
 
 General runtime:
 
@@ -256,7 +256,7 @@ General runtime:
 | `BPFTIME_FRIDA_FUZZY_BACKTRACER` | `bpftime_config.cpp` | Set to use Frida's fuzzy stack unwinder. See [Use fuzzy stack unwinding](#use-fuzzy-stack-unwinding). |
 | `BPFTIME_PROBE_READ_WINDOW_BYTES` | `bpftime_config.cpp` | Read-ahead window of the probe-read cache, 0–512 bytes. Default 512. |
 | `BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` | `bpftime_config.cpp` | Bytes the window starts before the requested address, 0–512 and at most the window. Default 64. |
-| `BPFTIME_ASYNC_EXEC` | `bpftime_config.cpp` | Allowlist (`<glob_or_#index>[:nth]`) of programs to run out of process in the loader, at entry or at their N-th `bpf_tail_call` (`.github/DECISIONS.md`, 2026-12-13). Unset: every program runs synchronously. |
+| `BPFTIME_ASYNC_EXEC` | `bpftime_config.cpp` | Allowlist (`<glob_or_#index>[:nth]`) of programs to run out of process in the loader, at entry or at their N-th `bpf_tail_call` (`DECISIONS.md`, 2026-12-13). Unset: every program runs synchronously. |
 | `BPFTIME_ASYNC_EXEC_QUEUE_SIZE` | `bpftime_config.cpp` | Ring size for those runs, rounded up to a power of two in 16–512. Default 128. |
 | `BPFTIME_ASYNC_EXEC_STACK_SIZE` | `bpftime_config.cpp` | Stack snapshot bytes captured with each queued run, 0–65536. Default 16384. |
 
