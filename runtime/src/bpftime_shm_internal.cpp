@@ -45,6 +45,8 @@ void stop_cuda_watcher_before_shm_unmap();
 #include <unistd.h>
 #include <variant>
 #include <sys/mman.h>
+#include <atomic>
+#include <dlfcn.h>
 
 static bool global_shm_initialized = false;
 static std::optional<bpftime::runtime_config> uninitialized_shm_config;
@@ -230,6 +232,50 @@ shm_lifecycle_lock::~shm_lifecycle_lock()
 #endif
 }
 
+namespace {
+using close_fn = int (*)(int);
+// Close via the real libc symbol: inside the syscall server the
+// interposed close() would clear the shared handler table.
+int close_raw_fd(int fd) noexcept
+{
+	close_fn fn = ::close;
+#if defined(__linux__) || defined(__APPLE__)
+	static std::atomic<close_fn> cached_close;
+	fn = cached_close.load(std::memory_order_acquire);
+	if (fn == nullptr) {
+		int dl_saved_errno = errno;
+		fn = reinterpret_cast<close_fn>(dlsym(RTLD_NEXT, "close"));
+		errno = dl_saved_errno;
+		if (fn == nullptr)
+			fn = ::close;
+		cached_close.store(fn, std::memory_order_release);
+	}
+#endif
+	int call_saved_errno = errno;
+	int rc = fn(fd);
+	errno = call_saved_errno;
+	return rc;
+}
+// Owns an open_fake_fd() descriptor until commit(rc); a -1 fd is a no-op.
+class fake_fd_guard {
+	int fd;
+    public:
+	explicit fake_fd_guard(int reserved_fd) : fd(reserved_fd) {}
+	fake_fd_guard(const fake_fd_guard &) = delete;
+	fake_fd_guard &operator=(const fake_fd_guard &) = delete;
+	~fake_fd_guard()
+	{
+		if (fd >= 0)
+			close_raw_fd(fd);
+	}
+	int commit(int rc)
+	{
+		if (rc >= 0)
+			fd = -1;
+		return rc;
+	}
+};
+} // namespace
 const bpf_map_handler *bpftime_shm::try_get_map_handler(int fd) const
 {
 	if (!is_map_fd(fd)) {
@@ -315,6 +361,7 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 				 bool retprobe)
 {
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
+	fake_fd_guard new_fd_guard(fd.has_value() ? -1 : new_fd);
 	SPDLOG_INFO(
 		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
 		new_fd, func_name, retprobe);
@@ -325,11 +372,12 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 	else
 		attach_string += "entry:";
 	attach_string += func_name;
-	return manager->set_handler(
+	int rc = manager->set_handler(
 		new_fd,
 		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
 						segment),
 		segment);
+	return new_fd_guard.commit(rc);
 }
 #endif
 int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
@@ -337,49 +385,57 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 {
 	shm_write_window_guard shm_window(*this);
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
+	fake_fd_guard new_fd_guard(fd.has_value() ? -1 : new_fd);
 	SPDLOG_DEBUG(
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
 		new_fd, func_name, addr, retprobe, ref_ctr_off);
 
-	return set_handler_or_enomem(new_fd, [&]() {
+	int rc = set_handler_or_enomem(new_fd, [&]() {
 		return manager->set_handler(
 			new_fd,
 			bpftime::bpf_perf_event_handler(retprobe, addr, func_name,
 							ref_ctr_off, segment),
 			segment);
 	});
+	return new_fd_guard.commit(rc);
 }
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
 {
 	shm_write_window_guard shm_window(*this);
+	bool fd_self_allocated = fd < 0;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
 	SPDLOG_DEBUG("Set fd {} to uprobe, pid={}, name={}, offset={}", fd, pid,
 		     name, offset);
-	return set_handler_or_enomem(fd, [&]() {
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_perf_event_handler{ retprobe, offset, pid, name,
 							 ref_ctr_off, segment },
 			segment);
 	});
+	return fd_guard.commit(rc);
 }
 
 int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
 	shm_write_window_guard shm_window(*this);
+	bool fd_self_allocated = fd < 0;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
 	SPDLOG_DEBUG("Set fd {} to ureplace, pid={}, name={}, offset={}", fd,
 		     pid, name, offset);
+	int rc;
 	if (is_replace) {
-		return set_handler_or_enomem(fd, [&]() {
+		rc = set_handler_or_enomem(fd, [&]() {
 			return manager->set_handler(
 				fd,
 				bpf_perf_event_handler(
@@ -388,7 +444,7 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				segment);
 		});
 	} else {
-		return set_handler_or_enomem(fd, [&]() {
+		rc = set_handler_or_enomem(fd, [&]() {
 			return manager->set_handler(
 				fd,
 				bpf_perf_event_handler(
@@ -397,28 +453,34 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				segment);
 		});
 	}
+	return fd_guard.commit(rc);
 }
 
 int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 {
 	shm_write_window_guard shm_window(*this);
+	bool fd_self_allocated = fd < 0;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
-	return set_handler_or_enomem(fd, [&]() {
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_perf_event_handler(pid, tracepoint_id, segment),
 			segment);
 	});
+	return fd_guard.commit(rc);
 }
 
 int bpftime_shm::add_software_perf_event(int cpu, int32_t sample_type,
 					 int64_t config)
 {
-	return add_software_perf_event(open_fake_fd(), cpu, sample_type,
-				       config);
+	int fd = open_fake_fd();
+	fake_fd_guard fd_guard(fd);
+	return fd_guard.commit(
+		add_software_perf_event(fd, cpu, sample_type, config));
 }
 
 int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
@@ -487,11 +549,13 @@ int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 		SPDLOG_ERROR("Unable to find an available id: {}", next_id);
 		return -ENOSPC;
 	}
-	return set_handler_or_enomem(next_id, [&]() {
+	fake_fd_guard next_id_guard(next_id);
+	int rc = set_handler_or_enomem(next_id, [&]() {
 		return manager->set_handler(next_id, bpf_link_handler(bpf_fd, perf_fd,
 									cookie),
 					    segment);
 	});
+	return next_id_guard.commit(rc);
 }
 
 int bpftime_shm::perf_event_enable(int fd) const
@@ -824,20 +888,23 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
 	shm_write_window_guard shm_window(*this);
+	bool fd_self_allocated = fd < 0;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
 	SPDLOG_DEBUG(
 		"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
 		fd, prog_name, prog_type, insn_cnt);
-	return set_handler_or_enomem(fd, [&]() {
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_prog_handler(segment, insn, insn_cnt, prog_name,
 						  prog_type),
 			segment);
 	});
+	return fd_guard.commit(rc);
 }
 
 // add a bpf link fd
@@ -876,14 +943,17 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		errno = EBADF;
 		return -1;
 	}
+	bool fd_self_allocated = fd < 0;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
 	}
-	return set_handler_or_enomem(fd, [&]() {
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, bpftime::bpf_link_handler(*args),
 					    segment);
 	});
+	return fd_guard.commit(rc);
 }
 
 void bpftime_shm::close_fd(int fd)
@@ -1304,6 +1374,7 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 		if (fd < 0)
 			return fd;
 	}
+	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
 	if (!manager) {
 		return -1;
 	}
@@ -1328,12 +1399,7 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 		return manager->set_handler(
 			fd, bpftime::bpf_map_handler(fd, name, segment, attr), segment);
 	});
-	if (rc < 0 && fd_self_allocated) {
-		// set_handler already rolled back the handler slot; close the OS
-		// fd allocated in this call so failed creates do not leak fds.
-		close(fd);
-	}
-	return rc;
+	return fd_guard.commit(rc);
 }
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
@@ -1353,10 +1419,12 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 		errno = EBADF;
 		return -1;
 	}
+	bool newfd_self_allocated = newfd < 0;
 	if (newfd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		newfd = open_fake_fd();
 	}
+	fake_fd_guard newfd_guard(newfd_self_allocated ? newfd : -1);
 	if (!manager) {
 		return -1;
 	}
@@ -1395,21 +1463,21 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 						     segment, handler.attr);
 		dup_handler.share_map_impl_from(handler);
 		handler.inc_map_refcount();
-		return set_handler_or_enomem(newfd, [&]() {
+		return newfd_guard.commit(set_handler_or_enomem(newfd, [&]() {
 			return manager->set_handler(newfd, std::move(dup_handler),
 						    segment);
-		});
+		}));
 	}
 
 	// Fallback: create an independent map if the source map doesn't support
 	// sharing (e.g. legacy shm objects).
-	return set_handler_or_enomem(newfd, [&]() {
+	return newfd_guard.commit(set_handler_or_enomem(newfd, [&]() {
 		return manager->set_handler(
 			newfd,
 			bpftime::bpf_map_handler(newfd, fallback_name.c_str(),
 						 segment, handler.attr),
 			segment);
-	});
+	}));
 }
 
 const handler_manager *bpftime_shm::get_manager() const
@@ -1502,16 +1570,13 @@ int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 			     errno);
 		return fd;
 	}
+	fake_fd_guard fd_guard(fd);
 	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd, bpf_perf_event_handler(type, attach_argument, segment),
 			segment);
 	});
-	if (rc < 0) {
-		close(fd);
-		return rc;
-	}
-	return fd;
+	return fd_guard.commit(rc);
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 bool bpftime_shm::register_cuda_host_memory()
@@ -1724,13 +1789,14 @@ int bpftime_shm::add_memfd_handler(const char *name, int flags)
 {
 	shm_write_window_guard shm_window(*this);
 	int fd = open_fake_fd();
-	fd = set_handler_or_enomem(fd, [&]() {
+	fake_fd_guard fd_guard(fd);
+	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, memfd_handler(name, flags, segment),
 					    segment);
 	});
-	SPDLOG_DEBUG("Created memfd handler at {}, name {}, flags {}", fd, name,
+	SPDLOG_DEBUG("Created memfd handler at {}, name {}, flags {}", rc, name,
 		     flags);
-	return fd;
+	return fd_guard.commit(rc);
 }
 
 int bpftime_shm::add_memfd_handler_at_fd(int fd, const char *name, int flags)

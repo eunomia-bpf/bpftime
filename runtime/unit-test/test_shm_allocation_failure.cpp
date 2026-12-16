@@ -12,6 +12,7 @@
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <chrono>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <cerrno>
@@ -1008,5 +1009,262 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		} catch (...) {
 		}
 	}
+}
+
+// Executable-level close() interposition probe, mirroring the exported
+// close() of the syscall server. It always forwards to the real libc
+// symbol, so its only observable effect is recording the fd argument while
+// armed. The runtime's close_raw_fd() must resolve libc through
+// dlsym(RTLD_NEXT, "close") and therefore never reach this probe.
+static bool intercept_close_active = false;
+static int intercepted_close_fd = -1;
+
+extern "C" int close(int fd)
+{
+	using libc_close_fn = int (*)(int);
+	static libc_close_fn real_close = reinterpret_cast<libc_close_fn>(
+		dlsym(RTLD_NEXT, "close"));
+	if (intercept_close_active)
+		intercepted_close_fd = fd;
+	return real_close(fd);
+}
+
+struct intercept_close_guard {
+	intercept_close_guard()
+	{
+		intercept_close_active = true;
+		intercepted_close_fd = -1;
+	}
+	~intercept_close_guard()
+	{
+		intercept_close_active = false;
+	}
+};
+
+// Count the kernel descriptors of this process. Every mocked handle
+// reserves a real /dev/null fd in open_fake_fd(), so a registration that
+// fails after the reservation but forgets to close it grows this count.
+// The directory iterator keeps one fd of its own, a constant offset across
+// snapshots.
+static size_t count_open_fds()
+{
+	size_t count = 0;
+	std::error_code ec;
+	for (const auto &entry :
+	     std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+		(void)entry;
+		++count;
+	}
+	return count;
+}
+
+TEST_CASE("Failed handler registration releases the reserved OS fd",
+  "[allocation][shm][fd-leak]")
+{
+	const ebpf_inst prog_code[] = {
+		{ .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0,
+		  .imm = 0 },
+		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0,
+		  .imm = 0 },
+	};
+	const bpftime::bpf_map_attr small_attr {
+		.type = static_cast<int>(
+			bpftime::bpf_map_type::BPFTIME_MAP_TYPE_ARRAY),
+		.key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint32_t),
+		.max_ents = 1
+	};
+
+	// Phase 1: occupy every handler slot, then release the OS descriptor
+	// of one slot while keeping its handler installed. open_fake_fd()
+	// reuses that fd number and set_handler() rejects the occupied slot
+	// with -EEXIST, so each factory fails after reserving the fd.
+	// Factories that deliberately replace an occupied map slot are
+	// covered in phase 2.
+	{
+		const std::string shm_name =
+			"bpftime-shm-fd-leak-slots-" + std::to_string(getpid());
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+		env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
+		env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
+		REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
+		REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "64", 1) == 0);
+
+		bpftime::bpftime_shm shm(
+			shm_name.c_str(),
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		const int source_map_fd =
+			shm.add_bpf_map(-1, "fd_leak_source", small_attr);
+		REQUIRE(source_map_fd >= 3);
+		const int prog_fd =
+			shm.add_bpf_prog(-1, prog_code, 2, "fd_leak_prog", 0);
+		REQUIRE(prog_fd >= 3);
+
+		int reusable_fd = -1;
+		for (;;) {
+			int fd = shm.add_bpf_map(-1, "fd_leak_fill",
+						 small_attr);
+			if (fd < 0) {
+				REQUIRE(fd == -ENOSPC);
+				break;
+			}
+			if (reusable_fd < 0)
+				reusable_fd = fd;
+		}
+		REQUIRE(reusable_fd >= 3);
+		// Keep the handler slot but free the kernel descriptor so the
+		// next open_fake_fd() reuses exactly this number.
+		REQUIRE(close(reusable_fd) == 0);
+
+		struct bpf_link_create_args link_args {};
+		link_args.prog_fd = static_cast<__u32>(prog_fd);
+		link_args.attach_type = 0;
+		auto run_failed_registrations = [&] {
+			REQUIRE(shm.add_kprobe(std::nullopt, "fd_leak_kprobe",
+					       0, false, 0) < 0);
+			REQUIRE(shm.add_uprobe(-1, 0, "fd_leak_uprobe", 0,
+					       false, 0) < 0);
+			REQUIRE(shm.add_uprobe_override(
+				-1, 0, "fd_leak_ureplace", 0, true) < 0);
+			REQUIRE(shm.add_tracepoint(-1, 0, 0) < 0);
+			REQUIRE(shm.add_software_perf_event(0, 0, 0) < 0);
+			REQUIRE(shm.add_bpf_prog(-1, prog_code, 2,
+						 "fd_leak_prog2", 0) < 0);
+			REQUIRE(shm.add_bpf_link(-1, &link_args) < 0);
+			REQUIRE(shm.add_bpf_prog_attach_target(
+				0, prog_fd, std::nullopt) < 0);
+			REQUIRE(shm.add_memfd_handler("fd_leak_memfd", 0) < 0);
+		};
+		const size_t fds_before = count_open_fds();
+		for (int i = 0; i < 8; ++i)
+			run_failed_registrations();
+		REQUIRE(count_open_fds() == fds_before);
+
+		// A pre-existing handle stays usable: failed reservations
+		// only close the fd reserved in the same call.
+		uint32_t key = 0;
+		uint32_t value = 7;
+		REQUIRE(shm.bpf_map_update_elem(source_map_fd, &key, &value, 0,
+						true) == 0);
+		const void *got =
+			shm.bpf_map_lookup_elem(source_map_fd, &key, true);
+		REQUIRE(got != nullptr);
+		REQUIRE(*static_cast<const uint32_t *>(got) == 7);
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+	}
+
+	// Phase 2: exhaust the segment while handler slots are still free, so
+	// map creation and dup_bpf_map(), which replace an occupied slot,
+	// fail with -ENOMEM after reserving the fd.
+	{
+		const std::string shm_name =
+			"bpftime-shm-fd-leak-memory-" +
+			std::to_string(getpid());
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+		env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
+		env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
+		REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "1", 1) == 0);
+		REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "512", 1) == 0);
+
+		// Keep the source map name and the drain allocations in the
+		// same shm size class: once the drain name cannot be created,
+		// dup_bpf_map()'s map name cannot be created either.
+		const std::string drain_name(4096, 'n');
+		bpftime::bpf_map_attr fill_attr = small_attr;
+		fill_attr.value_size = 1024;
+		fill_attr.max_ents = 64;
+		bpftime::bpftime_shm shm(
+			shm_name.c_str(),
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		const int source_map_fd =
+			shm.add_bpf_map(-1, drain_name.c_str(), fill_attr);
+		REQUIRE(source_map_fd >= 3);
+		bool exhausted = false;
+		for (int i = 0; i < 512; ++i) {
+			int rc = shm.add_bpf_map(-1, drain_name.c_str(),
+						 fill_attr);
+			if (rc < 0) {
+				REQUIRE(rc == -ENOMEM);
+				exhausted = true;
+				break;
+			}
+		}
+		REQUIRE(exhausted);
+		// Drain the remaining fragments until even the name-sized shm
+		// allocation used by every handler constructor fails.
+		bool drained = false;
+		for (int i = 0; i < 512; ++i) {
+			int rc = shm.add_kprobe(std::nullopt,
+						drain_name.c_str(), 0, false, 0);
+			if (rc < 0) {
+				REQUIRE(rc == -ENOMEM);
+				drained = true;
+				break;
+			}
+		}
+		REQUIRE(drained);
+		const size_t fds_before = count_open_fds();
+		for (int i = 0; i < 8; ++i) {
+			REQUIRE(shm.add_bpf_map(-1, drain_name.c_str(),
+						fill_attr) == -ENOMEM);
+			REQUIRE(shm.dup_bpf_map(source_map_fd, -1) ==
+				-ENOMEM);
+		}
+		REQUIRE(count_open_fds() == fds_before);
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+	}
+}
+
+TEST_CASE("Reserved fd release bypasses an interposed close",
+  "[allocation][shm][fd-leak]")
+{
+	const bpftime::bpf_map_attr small_attr {
+		.type = static_cast<int>(
+			bpftime::bpf_map_type::BPFTIME_MAP_TYPE_ARRAY),
+		.key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint32_t),
+		.max_ents = 1
+	};
+	const std::string shm_name =
+		"bpftime-shm-fd-leak-interpose-" + std::to_string(getpid());
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
+	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
+	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
+	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "64", 1) == 0);
+
+	bpftime::bpftime_shm shm(
+		shm_name.c_str(),
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	int reusable_fd = -1;
+	for (;;) {
+		int fd = shm.add_bpf_map(-1, "interpose_fill", small_attr);
+		if (fd < 0) {
+			REQUIRE(fd == -ENOSPC);
+			break;
+		}
+		if (reusable_fd < 0)
+			reusable_fd = fd;
+	}
+	REQUIRE(reusable_fd >= 3);
+	// Keep the handler slot but release the kernel descriptor, so the next
+	// open_fake_fd() reuses this number and set_handler() returns -EEXIST.
+	REQUIRE(close(reusable_fd) == 0);
+
+	{
+		intercept_close_guard arm;
+		REQUIRE(shm.add_kprobe(std::nullopt, "interpose_kprobe", 0,
+				       false, 0) < 0);
+	}
+	// close_raw_fd() resolved libc via RTLD_NEXT: the interposer never
+	// saw the reserved descriptor, and the real libc close() released it.
+	REQUIRE(intercepted_close_fd != reusable_fd);
+	REQUIRE(fcntl(reusable_fd, F_GETFD) == -1);
+	REQUIRE(errno == EBADF);
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
 }
 #endif
