@@ -95,3 +95,15 @@ jobs:
         shell: bash
         run: |
           ./build/attach/nv_attach_impl/test/bpftime_nv_attach_tests
+
+      - name: Build runtime unit tests with CUDA attach enabled
+        run: |
+          cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
+
+      - name: Run CUDA watcher regression
+        shell: bash
+        run: |
+          # The binary also builds a CUDA context at static initialization
+          # (runtime/unit-test/test_get_stack.cpp), before any global shm.
+          ./build/runtime/unit-test/bpftime_runtime_tests \
+            "CUDA watcher stops before shared-memory teardown"
