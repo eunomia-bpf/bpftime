@@ -14,20 +14,13 @@
 #include "spdlog/common.h"
 #include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
-#include <chrono>
-#include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
-#include <limits>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
-#include <random>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -49,7 +42,6 @@ typedef int gboolean;
 #endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
-#include <spdlog/cfg/env.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "nv_attach_private_data.hpp"
 #include "nv_attach_impl.hpp"

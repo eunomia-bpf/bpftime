@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <memory>
 #include <string>
-#include <vector>
 #if __linux__
 #include <fcntl.h>
 #include <sys/file.h>

@@ -13,9 +13,7 @@
 #include "handler/link_handler.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <cstring>
 #include <string>
-#include <unistd.h>
 #include <cerrno>
 #include <cstdint>
 #include <map>
@@ -31,7 +29,6 @@
 #include <utility>
 #include <vector>
 #include <variant>
-#include <sys/resource.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <cuda.h>
 #include "nv_attach_private_data.hpp"
@@ -42,7 +39,6 @@
 #include <linux/bpf.h>
 #endif
 
-extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 namespace bpftime
 {
 
