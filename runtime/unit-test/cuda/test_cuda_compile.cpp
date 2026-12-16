@@ -9,41 +9,14 @@
 #include <thread>
 using namespace bpftime;
 
-/**
- * @brief
-
-static void *(* const bpf_map_lookup_elem)(void *map, const void *key) = (void
-*) 1;
-
-
-int my_main(char* mem, unsigned long len) {
-
-    int buf[4]={111,0,0,0};
-    int* value = bpf_map_lookup_elem((void*)1,buf);
-    ((int*)mem)[0] = *value;
-
-    return 0;
-}
- *
- */
 static const struct ebpf_inst test_prog[] = {
-	// // r3 = 23333
-	// { EBPF_OP_MOV64_IMM, 3, 0, 0, 23333 },
-	// // *(u32 *)(r1 + 0) = r3
-	// { EBPF_OP_STXW, 1, 3, 0, 0 },
 	// r6 = r1
 	{ EBPF_OP_MOV64_REG, 6, 1, 0, 0 },
-	// // r1 = 111
 	{ EBPF_OP_MOV64_IMM, 1, 0, 0, 111 },
-	// // *(u32 *)(r10 - 16) = r1
 	{ EBPF_OP_STXW, 10, 1, -16, 0 },
-	// // r1 = 0
 	{ EBPF_OP_MOV64_IMM, 1, 0, 0, 0 },
-	// // *(u32 *)(r10 - 4) = r1
 	{ EBPF_OP_STXW, 10, 1, -4, 0 },
-	// // *(u32 *)(r10 - 8) = r1
 	{ EBPF_OP_STXW, 10, 1, -8, 0 },
-	// // *(u32 *)(r10 - 12) = r1
 	{ EBPF_OP_STXW, 10, 1, -12, 0 },
 	// r2 = r10
 	{ EBPF_OP_MOV64_REG, 2, 10, 0, 0 },
