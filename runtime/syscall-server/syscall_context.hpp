@@ -62,6 +62,11 @@ class syscall_context {
 	mmap_fn orig_mmap_fn = nullptr;
 	fopen_fn orig_fopen_fn = nullptr;
 
+	// mmap/munmap interposers run concurrently on multiple threads; guard
+	// this set so a concurrent insert/rehash never races find/erase. It is
+	// process-local like the container (not shared memory), hence a plain
+	// std::mutex matching map_in_map_refs_mutex below.
+	std::mutex mocked_mmap_values_mutex;
 	std::unordered_set<uintptr_t> mocked_mmap_values;
 	std::mutex map_in_map_refs_mutex;
 	std::unordered_map<int, std::unordered_map<std::string, int>>
