@@ -6,8 +6,9 @@ benchmark/syscall/benchmark.py and benchmark/mpk/benchmark.py, and emits:
 
 * a flat JSON object mapping "suite/environment/operation" to the average
   time in nanoseconds (used as the baseline for later runs), and
-* a Markdown table, optionally compared against such a baseline file,
-  that the Benchmarks workflow posts as a sticky pull-request comment.
+* a Markdown table with same-run reference ratios and a baseline ratio
+  delta, optionally compared against such a baseline file, that the
+  Benchmarks workflow posts as a sticky pull-request comment.
 
 Missing or malformed result files are reported in the output instead of
 failing, so a partially failed benchmark run still produces a summary.
@@ -15,6 +16,7 @@ failing, so a partially failed benchmark run still produces a summary.
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 
@@ -79,10 +81,61 @@ def collect_results(root):
     return results, missing, skipped
 
 
-def format_delta(current, base):
-    if not base:
+def _is_finite_number(value):
+    """Finite int/float only: booleans, NaN and infinities cannot be ratios."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+# (suite, environment) -> (reference suite, reference environment, label).
+# The operation suffix is preserved; syscall rows have no operation.
+# A same-run reference cancels the cross-runner variance that raw
+# nanosecond deltas between CI runs are dominated by.
+_REFERENCES = {
+    ("uprobe", "userspace_uprobe"): ("uprobe", "kernel_uprobe", "kernel_uprobe"),
+    ("mpk", "standard"): ("uprobe", "kernel_uprobe", "kernel_uprobe"),
+    ("mpk", "mpk"): ("mpk", "standard", "mpk/standard"),
+    ("syscall", "userspace_syscall"):
+        ("syscall", "kernel_tracepoint", "kernel_tracepoint"),
+    ("syscall", "kernel_tracepoint"): ("syscall", "native", "native"),
+}
+
+
+def reference_for(key):
+    """Same-run (ref_key, ref_label); reference/unpaired rows give (None, None)."""
+    suite, _, rest = key.partition("/")
+    env, _, op = rest.partition("/")
+    rule = _REFERENCES.get((suite, env))
+    if rule is None:
+        return None, None
+    ref_suite, ref_env, label = rule
+    ref_key = f"{ref_suite}/{ref_env}/{op}" if op else f"{ref_suite}/{ref_env}"
+    return ref_key, label
+
+
+def compute_ratio(value, ref_value):
+    """Return value / ref_value for finite, non-negative values over a >0 ref."""
+    if (_is_finite_number(value) and _is_finite_number(ref_value)
+            and ref_value > 0 and value >= 0):
+        return value / ref_value
+    return None
+
+
+def format_ratio(ratio):
+    if ratio is None:
         return "n/a"
-    return f"{(current - base) / base * 100:+.2f}%"
+    return f"{ratio:.2f}x ({(ratio - 1.0) * 100:+.1f}%)"
+
+
+def format_ns(value):
+    return f"{value:.2f}" if _is_finite_number(value) else "n/a"
+
+
+def format_delta(current, base):
+    """Percent change of current over base; n/a unless both are finite > 0."""
+    if _is_finite_number(current) and _is_finite_number(base) and base > 0:
+        return f"{(current - base) / base * 100:+.2f}%"
+    return "n/a"
 
 
 def short_sha(sha):
@@ -109,29 +162,66 @@ def render_markdown(results, missing, baseline, title, baseline_info=None,
     else:
         if baseline:
             lines += [
-                "| Benchmark | Base avg (ns) | This run avg (ns) | Change |",
-                "|-----------|---------------|-------------------|--------|",
+                "| Benchmark | Ref | This (ns) | Raw Δ | This vs Ref | "
+                "Base vs Ref | Ratio Δ |",
+                "|-----------|-----|-----------|-------|-------------|"
+                "-------------|---------|",
             ]
         else:
             lines += [
-                "| Benchmark | Avg (ns) |",
-                "|-----------|----------|",
+                "| Benchmark | Ref | Avg (ns) | vs Ref |",
+                "|-----------|-----|----------|--------|",
             ]
         for key in sorted(results):
             current = results[key]
-            if baseline:
-                base = baseline.get(key)
-                base_str = f"{base:.2f}" if isinstance(base, (int, float)) else "n/a"
-                base_val = base if isinstance(base, (int, float)) else None
+            ref_key, ref_label = reference_for(key)
+            if not baseline:
+                if ref_key is None:
+                    ref_cell = vs_ref = "—"
+                else:
+                    ref_cell = f"`{ref_label}`"
+                    vs_ref = format_ratio(
+                        compute_ratio(current, results.get(ref_key)))
                 lines.append(
-                    f"| `{key}` | {base_str} | {current:.2f} | "
-                    f"{format_delta(current, base_val)} |"
+                    f"| `{key}` | {ref_cell} | {format_ns(current)} | {vs_ref} |"
                 )
+                continue
+            base = baseline.get(key)
+            if ref_key is not None:
+                ref_cell = f"`{ref_label}`"
+                this_ratio = compute_ratio(current, results.get(ref_key))
+                base_ratio = compute_ratio(base, baseline.get(ref_key))
+                this_vs_ref = format_ratio(this_ratio)
+                base_vs_ref = format_ratio(base_ratio)
+                ratio_delta = format_delta(this_ratio, base_ratio)
             else:
-                lines.append(f"| `{key}` | {current:.2f} |")
+                ref_cell = this_vs_ref = base_vs_ref = "—"
+                ratio_delta = "—"
+            lines.append(
+                f"| `{key}` | {ref_cell} | {format_ns(current)} | "
+                f"{format_delta(current, base)} | {this_vs_ref} | "
+                f"{base_vs_ref} | {ratio_delta} |"
+            )
         lines.append("")
-        lines.append("*Times in nanoseconds, lower is better. "
-                     "Shared CI runners are noisy; treat small changes with care.*")
+        if baseline:
+            lines.append(
+                "*Times in nanoseconds, lower is better. `This vs Ref` and "
+                "`Base vs Ref` divide each benchmark by its same-run "
+                "reference (e.g. userspace uprobe over kernel uprobe): "
+                "below `1.00x` / negative `%` is faster than the reference, "
+                "above is slower. `Ratio Δ` compares this run's ratio with "
+                "the `master` baseline ratio (negative = improved vs the "
+                "reference, positive = regressed). `Raw Δ` is the raw "
+                "nanosecond change across runs; it is sensitive to shared "
+                "CI runner variance, and kernel-trap and pure-userspace "
+                "paths can shift at different rates across hypervisor types.*"
+            )
+        else:
+            lines.append(
+                "*Times in nanoseconds, lower is better. `vs Ref` divides "
+                "each benchmark by its same-run reference: below `1.00x` / "
+                "negative `%` is faster than the reference, above is slower.*"
+            )
         if commit:
             lines.append(f"*This run: {short_sha(commit)}.*")
         if baseline:
