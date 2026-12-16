@@ -48,6 +48,7 @@ class ringbuf {
 	bool has_data() const;
 	void *reserve(size_t size, int self_fd);
 	void submit(const void *sample, bool discard);
+	uint64_t query(uint64_t flags) const;
 	int fetch_data(int (*)(void *ctx, void *data, size_t len), void *ctx);
 	ringbuf(uint32_t max_ent,
 		boost::interprocess::managed_shared_memory &memory);
@@ -88,6 +89,7 @@ class ringbuf_map_impl {
 	void *get_producer_page() const;
 	void *reserve(size_t size, int self_fd);
 	void submit(const void *sample, bool discard);
+	uint64_t query(uint64_t flags) const;
 };
 
 } // namespace bpftime

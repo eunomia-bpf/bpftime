@@ -1396,6 +1396,12 @@ uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 	return 0;
 }
 
+uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
+			   uint64_t) noexcept
+{
+	return bpftime_ringbuf_query(map_helper_fd(rb), flags);
+}
+
 uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			       uint64_t data, uint64_t size) noexcept
 {
@@ -2527,6 +2533,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  helper_entry(BPF_FUNC_ringbuf_discard, "bpf_ringbuf_discard", bpf_ringbuf_discard),
 		  helper_entry(BPF_FUNC_perf_event_output, "bpf_perf_event_output", bpf_perf_event_output),
 		  helper_entry(BPF_FUNC_ringbuf_output, "bpf_ringbuf_output", bpf_ringbuf_output),
+		  helper_entry(BPF_FUNC_ringbuf_query, "bpf_ringbuf_query", bpf_ringbuf_query),
 		  helper_entry(BPF_FUNC_tail_call, "bpf_tail_call", bpftime_tail_call),
 		  helper_entry(BPF_FUNC_get_attach_cookie, "bpf_get_attach_cookie", bpftime_get_attach_cookie),
 		  helper_entry(BPF_FUNC_get_func_ip, "bpf_get_func_ip", bpftime_get_func_ip) }
