@@ -331,6 +331,40 @@ static int check_batch(void)
 	printf("array_ret=%d\n", ret);
 	printf("array_errno=%d\n", ret == 0 ? 0 : errno);
 	printf("array_count=%u\n", attr.batch.count);
+
+	/* BPF_MAP_DELETE_BATCH: values=NULL, partial ENOENT stop, and LPM_TRIE. */
+	attr = (union bpf_attr){ .batch = { .map_fd = fd,
+					    .keys = (unsigned long)keys,
+					    .values = (unsigned long)values,
+					    .count = 4 } };
+	(void)bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
+	attr = (union bpf_attr){ .batch = { .map_fd = fd,
+					    .keys = (unsigned long)keys,
+					    .count = 2,
+					    .flags = 1 } };
+	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
+	printf("del_ret=%d\ndel_count=%u\n", ret, attr.batch.count);
+
+	unsigned int partial[3] = { 3, 99, 4 };
+	attr = (union bpf_attr){ .batch = { .map_fd = fd,
+					    .keys = (unsigned long)partial,
+					    .count = 3 } };
+	errno = 0;
+	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
+	printf("del_part_ret=%d\ndel_part_errno=%d\ndel_part_count=%u\n",
+	       ret, ret == 0 ? 0 : errno, attr.batch.count);
+
+	int lpm_fd = map_create(BPF_MAP_TYPE_LPM_TRIE, sizeof(unsigned long long),
+				sizeof(unsigned long long), 8, BPF_F_NO_PREALLOC);
+	unsigned long long lpm_keys[2] = { 0, 1 };
+	attr = (union bpf_attr){ .batch = { .map_fd = lpm_fd,
+					    .keys = (unsigned long)lpm_keys,
+					    .values = (unsigned long)values,
+					    .count = 2 } };
+	(void)bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
+	attr.batch.values = 0;
+	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
+	printf("lpm_del_ret=%d\nlpm_del_count=%u\n", ret, attr.batch.count);
 	return 0;
 }
 
