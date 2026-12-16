@@ -13,6 +13,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#ifdef __linux__
+#include <link.h>
+#include <sys/stat.h>
+#endif
 #if __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -367,6 +371,38 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 	(void)module_name;
 	return true;
 #else
-	return get_module_base_addr(module_name) != nullptr;
+	if (get_module_base_addr(module_name) != nullptr)
+		return true;
+	if (!module_name || !*module_name)
+		return false;
+	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
+	// loaded through a symlink, match the requested path by (st_dev, st_ino).
+	const int saved_errno = errno;
+	bool found = false;
+	struct stat target;
+	if (stat(module_name, &target) == 0) {
+		struct match_ctx {
+			dev_t dev;
+			ino_t ino;
+			bool found;
+		} ctx{ target.st_dev, target.st_ino, false };
+		dl_iterate_phdr(
+			[](struct dl_phdr_info *info, size_t, void *data) {
+				auto *match = static_cast<match_ctx *>(data);
+				struct stat sb;
+				if (info->dlpi_name && *info->dlpi_name &&
+				    stat(info->dlpi_name, &sb) == 0 &&
+				    sb.st_dev == match->dev &&
+				    sb.st_ino == match->ino) {
+					match->found = true;
+					return 1;
+				}
+				return 0;
+			},
+			&ctx);
+		found = ctx.found;
+	}
+	errno = saved_errno;
+	return found;
 #endif
 }
