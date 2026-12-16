@@ -67,6 +67,18 @@ bpftime start -s ./target_application
 bpftime start --rocm ./hip_application
 ```
 
+**Known limitation: a program that traces its own syscalls.** Syscall
+tracepoints (`tracepoint/syscalls/*`) fire only in a process started with
+`-s` (or attached with `attach -s`), which loads the syscall-rewriting
+transformer; preloading `libbpftime-agent.so` alone does not rewrite syscalls.
+The agent also
+instantiates links once, when it starts. A program that loads, attaches and
+then triggers its own syscall tracepoint from `main()` creates its link after
+that point, so in-process self-tracing sees no events. Load the BPF program in
+one process (`bpftime load`) and run the traced program in another
+(`bpftime start -s`), as in the examples above. See
+[#165](https://github.com/eunomia-bpf/bpftime/issues/165).
+
 `--rocm` sets `BPFTIME_ROCM_ATTACH=1` and adds the agent's absolute path to
 `ROCP_TOOL_LIBRARIES`, preserving existing profiler tools and `LD_PRELOAD`.
 The ROCm runtime loads the SDK and agent on its first runtime call; `rocprofv3`
