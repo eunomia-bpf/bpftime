@@ -28,9 +28,6 @@
 // #include "pos/include/common.h"
 // #include "pos/include/utils/command_caller.h"
 // #include "pos/cli/cli.h"
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 constexpr const int MOCKED_UPROBE_TYPE_VALUE = 9;
 constexpr const int MOCKED_URETPROBE_BIT = 0;
