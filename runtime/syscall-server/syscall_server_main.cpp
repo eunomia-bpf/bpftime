@@ -27,7 +27,6 @@
 #include <atomic>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
-#include <spdlog/cfg/env.h>
 #include <cstdarg>
 #include <sched.h>
 #include <sys/epoll.h>

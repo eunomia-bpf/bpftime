@@ -8,13 +8,11 @@
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
-#include <csignal>
 #include <cstddef>
 #include <exception>
 #include <optional>
 #include <signal.h>
 #include <sys/select.h>
-#include <cerrno>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
 #if __linux__
@@ -22,7 +20,6 @@
 #elif __APPLE__
 #include "bpftime_epoll.h"
 #endif
-#include <thread>
 #include <chrono>
 #include <variant>
 

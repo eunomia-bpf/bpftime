@@ -8,11 +8,9 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstddef>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -29,8 +27,6 @@
 #include "cuda.h"
 #include "nv_attach_impl.hpp"
 #endif
-typedef struct _GumInterceptor GumInterceptor;
-typedef struct _GumInvocationListener GumInvocationListener;
 
 namespace bpftime
 {
@@ -184,7 +180,6 @@ inline uintptr_t get_cuda_shared_mem_device_pointer() noexcept
 #endif
 
 
-class base_attach_manager;
 
 class handler_manager;
 class bpftime_prog;
