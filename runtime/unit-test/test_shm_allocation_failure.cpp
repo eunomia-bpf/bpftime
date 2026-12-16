@@ -1069,16 +1069,16 @@ TEST_CASE("Failed handler registration releases the reserved OS fd",
 	};
 	const bpftime::bpf_map_attr small_attr {
 		.type = static_cast<int>(
-			bpftime::bpf_map_type::BPFTIME_MAP_TYPE_ARRAY),
+			bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
 		.key_size = sizeof(uint32_t),
 		.value_size = sizeof(uint32_t),
 		.max_ents = 1
 	};
 
-	// Phase 1: occupy every handler slot, then release the OS descriptor
-	// of one slot while keeping its handler installed. open_fake_fd()
-	// reuses that fd number and set_handler() rejects the occupied slot
-	// with -EEXIST, so each factory fails after reserving the fd.
+	// Phase 1: register a map, then release its OS descriptor while
+	// keeping its handler installed. open_fake_fd() reuses that lowest
+	// free fd number and set_handler() rejects the occupied slot with
+	// -EEXIST, so each factory fails after reserving the fd.
 	// Factories that deliberately replace an occupied map slot are
 	// covered in phase 2.
 	{
@@ -1089,7 +1089,7 @@ TEST_CASE("Failed handler registration releases the reserved OS fd",
 		env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
 		env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
 		REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
-		REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "64", 1) == 0);
+		REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "1024", 1) == 0);
 
 		bpftime::bpftime_shm shm(
 			shm_name.c_str(),
@@ -1101,17 +1101,8 @@ TEST_CASE("Failed handler registration releases the reserved OS fd",
 			shm.add_bpf_prog(-1, prog_code, 2, "fd_leak_prog", 0);
 		REQUIRE(prog_fd >= 3);
 
-		int reusable_fd = -1;
-		for (;;) {
-			int fd = shm.add_bpf_map(-1, "fd_leak_fill",
-						 small_attr);
-			if (fd < 0) {
-				REQUIRE(fd == -ENOSPC);
-				break;
-			}
-			if (reusable_fd < 0)
-				reusable_fd = fd;
-		}
+		const int reusable_fd =
+			shm.add_bpf_map(-1, "fd_leak_fill", small_attr);
 		REQUIRE(reusable_fd >= 3);
 		// Keep the handler slot but free the kernel descriptor so the
 		// next open_fake_fd() reuses exactly this number.
@@ -1224,7 +1215,7 @@ TEST_CASE("Reserved fd release bypasses an interposed close",
 {
 	const bpftime::bpf_map_attr small_attr {
 		.type = static_cast<int>(
-			bpftime::bpf_map_type::BPFTIME_MAP_TYPE_ARRAY),
+			bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
 		.key_size = sizeof(uint32_t),
 		.value_size = sizeof(uint32_t),
 		.max_ents = 1
@@ -1235,21 +1226,13 @@ TEST_CASE("Reserved fd release bypasses an interposed close",
 	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
 	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
 	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
-	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "64", 1) == 0);
+	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "1024", 1) == 0);
 
 	bpftime::bpftime_shm shm(
 		shm_name.c_str(),
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	int reusable_fd = -1;
-	for (;;) {
-		int fd = shm.add_bpf_map(-1, "interpose_fill", small_attr);
-		if (fd < 0) {
-			REQUIRE(fd == -ENOSPC);
-			break;
-		}
-		if (reusable_fd < 0)
-			reusable_fd = fd;
-	}
+	const int reusable_fd =
+		shm.add_bpf_map(-1, "interpose_fill", small_attr);
 	REQUIRE(reusable_fd >= 3);
 	// Keep the handler slot but release the kernel descriptor, so the next
 	// open_fake_fd() reuses this number and set_handler() returns -EEXIST.

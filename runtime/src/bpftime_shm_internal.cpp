@@ -1459,11 +1459,13 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	}
 
 	if (handler.can_share_map_impl()) {
-		bpftime::bpf_map_handler dup_handler(newfd, shared_name.c_str(),
-						     segment, handler.attr);
-		dup_handler.share_map_impl_from(handler);
-		handler.inc_map_refcount();
+		// Construct inside set_handler_or_enomem so a bad_alloc from the
+		// shm name allocation becomes -ENOMEM and the guard closes newfd.
 		return newfd_guard.commit(set_handler_or_enomem(newfd, [&]() {
+			bpftime::bpf_map_handler dup_handler(
+				newfd, shared_name.c_str(), segment, handler.attr);
+			dup_handler.share_map_impl_from(handler);
+			handler.inc_map_refcount();
 			return manager->set_handler(newfd, std::move(dup_handler),
 						    segment);
 		}));
