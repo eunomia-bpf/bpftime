@@ -48,6 +48,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 建议：建议关闭（为了很小的收益去削弱无锁读安全窗口，不划算）。杀掉
 
+- **2026-12-15: replace the redundant `epoch_seq` seqlock polling and `usleep` retries with a plain atomic session counter** (updates `epoch_state` in the 2026-11-26 L0 inventory)
+
+  > epoch_seq 顺序锁 + 3 次重扫 + usleep 等待（runtime/src/attach/bpf_attach_ctx.cpp:90-212、runtime/src/bpftime_shm_internal.cpp:744-776, 1243-1263）：shm_lifecycle_lock 文件锁本身已经排除了共享内存会话切换竞争，外层又叠了一套顺序锁重扫，还在 LD_PRELOAD 代理初始化路径里调用了 usleep(1000) / usleep(50000)，与“构造初始化路径不睡眠”红线冲谁干的
+  >
+  > 开，净删除
+
+  `shm_lifecycle_lock` already serializes SHM session reset against agent initialization and `dlopen()` attach, and `is_map_referenced_by_prog()` runs inside the syscall server under `deferred_map_close_mutex`, so the odd/even seqlock retry loops and `usleep(1000)` / `usleep(50000)` stalls in `read_stable_epoch_seq()`, `init_attach_ctx_from_handlers()`, and `is_map_referenced_by_prog()` are redundant and violate `runtime/agent/AGENTS.md` ("Never sleep/poll in the constructor init path"). Keep `bpftime_global_epoch_state::epoch_seq` as a single-load monotonic atomic counter for session-change detection.
+
 - **2026-12-15: no new files or directories at the top level, and no changes to the top-level `README.md`** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)).
 
   > 禁止建立新的顶层文件和文件夹以及改顶层readme

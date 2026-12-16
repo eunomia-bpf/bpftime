@@ -337,21 +337,14 @@ static void start_agent_ipc_server_once()
 						uint64_t epoch =
 							shm_holder
 								.global_shared_memory
-								.read_stable_epoch_seq();
-						std::string out;
-						if (epoch ==
-						    BPFTIME_EPOCH_SEQ_MISSING) {
-							out = "epoch_seq=missing\n";
-						} else if (
-							epoch ==
-							BPFTIME_EPOCH_SEQ_UNSTABLE) {
-							out = "epoch_seq=unstable\n";
-						} else {
-							out = "epoch_seq=" +
-							      std::to_string(
-								      epoch) +
-							      "\n";
-						}
+								.read_epoch_seq();
+						std::string out =
+							epoch == BPFTIME_EPOCH_SEQ_MISSING ?
+								"epoch_seq=missing\n" :
+								"epoch_seq=" +
+									std::to_string(
+										epoch) +
+									"\n";
 						(void)::send(cfd, out.data(),
 							     out.size(),
 							     MSG_NOSIGNAL);

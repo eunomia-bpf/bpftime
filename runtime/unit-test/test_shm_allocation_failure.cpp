@@ -740,7 +740,7 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 		bpftime::bpftime_shm attached(
 			shm_name.c_str(), bpftime::shm_open_type::SHM_OPEN_ONLY);
 		if (attached.get_manager() == nullptr ||
-		    attached.read_stable_epoch_seq() != expected_epoch ||
+		    attached.read_epoch_seq() != expected_epoch ||
 		    !attached.add_pid_into_alive_agent_set(getpid()))
 			_exit(20);
 		attached.remove_pid_from_alive_agent_set(getpid());
