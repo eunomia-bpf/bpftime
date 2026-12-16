@@ -20,7 +20,7 @@ void percpu_array_map_kernel_user_impl::init_map_fd()
 			kernel_map_fd);
 		return;
 	}
-	bpf_map_info map_info;
+	bpf_map_info map_info{};
 	uint32_t sz = sizeof(map_info);
 	if (int err = bpf_obj_get_info_by_fd(kernel_map_fd, &map_info, &sz);
 	    err < 0) {
