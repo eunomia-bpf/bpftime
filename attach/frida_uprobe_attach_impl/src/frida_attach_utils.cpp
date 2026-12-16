@@ -345,7 +345,6 @@ int from_cb_idx_to_attach_type(int idx)
 		SPDLOG_ERROR("Unreachable branch reached!");
 		return -1;
 	}
-	return 0;
 }
 } // namespace attach
 } // namespace bpftime
