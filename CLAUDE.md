@@ -291,6 +291,12 @@ change.** Authors and reviewers check every pull request against it. A pull
 request that reverses an entry is a design problem until a maintainer decides
 again, and that new decision is added to `DECISIONS.md` before or in the change
 that relies on it.
+Against that record, every `DECISIONS.md` entry MUST quote the human author or
+maintainer verbatim in a `>` blockquote IMMEDIATELY FIRST after its
+`- **YYYY-MM-DD: ...**` title line and before any technical summary or
+follow-up bullets; AI summaries, paraphrases, or automated closing comments
+are not valid quotes. This is enforced by
+`.github/scripts/check_pr_template.py --decisions DECISIONS.md`.
 
 ## Trap and RISC-V backend constraints
 
@@ -351,6 +357,14 @@ may cross the syscall-server / attach boundary.
 
 ## Single-Purpose PRs, Minimal Change, Anti-Over-Engineering & Anti-Over-Testing
 
+- **Requirement source and mechanisms up front.** Every pull request must open
+  with `## Requirement Source (Verbatim Human Quote)` as its first section,
+  quoting the human author/maintainer verbatim in a `>` blockquote (or citing
+  concrete autonomous bug-fix evidence for zero-scope-expansion crash/race/CI
+  fixes), and must include a `## Mechanisms & Simplicity` section. Ship zero
+  unnecessary caches or copies, add no unit tests purely for config/flag/env
+  defaults or parsing, and keep cleanup/removal PRs net-negative lines with
+  zero tombstone tests.
 - **One PR, one thing (strictly no `and` bundling).** Every pull request must
   solve one independent root cause or deliver one cohesive capability (together
   with its own regression coverage and corresponding documentation). Never
@@ -438,3 +452,8 @@ Before opening or updating a pull request, self-review against this checklist:
 5. Are any new shared libraries or cross-process state strictly necessary?
 6. Does it reverse an entry in `DECISIONS.md`, or add a new
    mechanism without recorded maintainer agreement?
+7. Does the PR open with `## Requirement Source (Verbatim Human Quote)`
+   quoting the human author/maintainer verbatim (or concrete autonomous
+   bug-fix evidence) and include `## Mechanisms & Simplicity`, with no
+   config/default-only unit tests and net-negative, zero-tombstone cleanup
+   diffs?
