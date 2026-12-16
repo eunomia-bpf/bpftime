@@ -80,9 +80,6 @@
 #endif
 
 using namespace bpftime;
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 namespace fmt_lib = spdlog::fmt_lib;
 
