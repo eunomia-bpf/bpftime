@@ -84,8 +84,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
 
-- **2026-12-14: the `bpftime attach` `main_arena` deadlock is a bug and is to be fixed** ([#860](https://github.com/eunomia-bpf/bpftime/issues/860); said when closing the documentation-only [#1162](https://github.com/eunomia-bpf/bpftime/pull/1162) in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1162#issuecomment-7716628415)). The fix is proposed in [#1199](https://github.com/eunomia-bpf/bpftime/pull/1199); its design is open for the maintainer to confirm.
+- **2026-12-14: the `bpftime attach` `main_arena` deadlock is a bug and is to be fixed** ([#860](https://github.com/eunomia-bpf/bpftime/issues/860); said when closing the documentation-only [#1162](https://github.com/eunomia-bpf/bpftime/pull/1162) in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1162#issuecomment-7716628415)).
+
   > 这个明确是 bug, 怎么修? 关掉这个 PR. 要修
+
+  The fix is proposed in [#1199](https://github.com/eunomia-bpf/bpftime/pull/1199); its design is open for the maintainer to confirm.
 
 - **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** ([#1136](https://github.com/eunomia-bpf/bpftime/pull/1136), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1136#issuecomment-7682613998); moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
 
