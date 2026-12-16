@@ -1192,10 +1192,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			if (reject_unsupported_program_helpers(attr))
 				return -1;
 			// tracepoint -> BPF_PROG_TYPE_TRACEPOINT
-			// uprobe/uretprobe -> BPF_PROG_TYPE_SOCKET_FILTER
+			// libbpf kprobe/uprobe/uretprobe/usdt (and GPU
+			// probes) -> BPF_PROG_TYPE_KPROBE, pt_regs context
+			// older uprobe loaders -> BPF_PROG_TYPE_SOCKET_FILTER
 			std::optional<std::string> simple_section_name;
 			if (attr->prog_type == BPF_PROG_TYPE_TRACEPOINT) {
 				simple_section_name = "tracepoint";
+			} else if (attr->prog_type == BPF_PROG_TYPE_KPROBE) {
+				simple_section_name = "kprobe/";
 			} else if (attr->prog_type ==
 				   BPF_PROG_TYPE_SOCKET_FILTER) {
 				simple_section_name = "uprobe";
@@ -1203,7 +1207,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 #ifdef ENABLE_BPFTIME_VERIFIER
 			auto verifier_mode =
 				bpftime_get_runtime_config().verifier_mode;
-			// Only do verification for tracepoint/uprobe/uretprobe
+			// Only do verification for tracepoint/kprobe/uprobe
 			if (simple_section_name.has_value() &&
 			    verifier_mode != BPFTIME_NO_VERIFY) {
 				SPDLOG_DEBUG("Verifying program {}",

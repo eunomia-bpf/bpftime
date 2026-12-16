@@ -168,6 +168,10 @@ if(ENABLE_PROBE_READ_CHECK)
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_PROBE_READ_CHECK=1)
 endif()
 
+if(ENABLE_EBPF_VERIFIER)
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1)
+endif()
+
 if(ENABLE_PROBE_WRITE_CHECK)
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_PROBE_WRITE_CHECK=1)
 endif()

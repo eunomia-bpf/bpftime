@@ -13,6 +13,7 @@
 #include <bpftime-verifier.hpp>
 #include <crab_verifier.hpp>
 #include <asm_unmarshal.hpp>
+#include <exception>
 #include <streambuf>
 #include <variant>
 #include <platform-impl.hpp>
@@ -61,9 +62,9 @@ class string_capture_streambuf final : public std::streambuf {
 };
 } // namespace
 
-std::optional<std::string> verify_ebpf_program(const uint64_t *raw_inst,
-					       size_t num_inst,
-					       const std::string &section_name)
+static std::optional<std::string>
+verify_ebpf_program_impl(const uint64_t *raw_inst, size_t num_inst,
+			 const std::string &section_name)
 {
 	raw_program prog;
 	prog.filename = "BPFTIME_VERIFIER";
@@ -99,6 +100,23 @@ std::optional<std::string> verify_ebpf_program(const uint64_t *raw_inst,
 		return {};
 	} else {
 		return verifier_message;
+	}
+}
+
+std::optional<std::string> verify_ebpf_program(const uint64_t *raw_inst,
+					       size_t num_inst,
+					       const std::string &section_name)
+{
+	// The platform callbacks throw for sections, helpers, map fds and map
+	// types they cannot describe. Report that as a failed verification so
+	// the caller applies its verifier mode instead of unwinding out of the
+	// BPF_PROG_LOAD handler.
+	try {
+		return verify_ebpf_program_impl(raw_inst, num_inst,
+						section_name);
+	} catch (const std::exception &e) {
+		return std::string("Verifier cannot check this program: ") +
+		       e.what();
 	}
 }
 
