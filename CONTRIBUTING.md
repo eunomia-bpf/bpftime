@@ -63,6 +63,10 @@ changes as small as possible.
 the design questions the maintainers have settled; a pull request that reverses
 one of them needs a new maintainer decision first.
 
+* **DO** put new files and directories under an existing top-level
+directory. Do not add files or directories at the top level of the
+repository, and do not change the top-level `README.md`.
+
 * **DO** include corresponding tests whenever possible.
 
 * **DO** include a benchmark and a performance impact analysis in every pull
