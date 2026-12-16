@@ -139,67 +139,80 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 }
 
 #if BPFTIME_BUILD_WITH_LIBBPF
+// A BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY map in a fresh global shm. With
+// BPF privileges it is backed by a real kernel perf event array; without them
+// it is created without a user ringbuf. map_fd stays -1 when the kernel lacks
+// the user ringbuf transporter. The destructor restores the global shm and
+// BPFTIME_GLOBAL_SHM_NAME.
+struct kernel_user_perf_map {
+	bool had_name;
+	std::string old_name;
+	std::string shm_name;
+	int kernel_fd;
+	int map_fd = -1;
+	kernel_user_perf_map(const char *map_name, const std::string &shm_prefix)
+	{
+		const char *old = getenv("BPFTIME_GLOBAL_SHM_NAME");
+		had_name = old != nullptr;
+		old_name = old ? old : "";
+		shm_name = shm_prefix + "-" + std::to_string(getpid());
+		LIBBPF_OPTS(bpf_map_create_opts, opts);
+		kernel_fd = bpf_map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+					   map_name, 4, 4, 1, &opts);
+		bpf_map_info info{};
+		uint32_t info_len = sizeof(info);
+		if (kernel_fd >= 0)
+			REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info,
+						       &info_len) == 0);
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
+			       1) == 0);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		bpftime::bpf_map_attr attr;
+		attr.type = (int)bpftime::bpf_map_type::
+			BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+		attr.key_size = 4;
+		attr.value_size = 4;
+		attr.max_ents = 1;
+		attr.kernel_bpf_map_id = info.id;
+		try {
+			map_fd = bpftime_maps_create(-1, map_name, attr);
+		} catch (...) {
+		}
+	}
+	~kernel_user_perf_map()
+	{
+		boost::interprocess::shared_memory_object::remove(
+			shm_name.c_str());
+		if (map_fd >= 0)
+			bpftime_close(map_fd);
+		if (kernel_fd >= 0)
+			close(kernel_fd);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
+		if (had_name)
+			setenv("BPFTIME_GLOBAL_SHM_NAME", old_name.c_str(), 1);
+		else
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	}
+};
+
 TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	  "[perf_event][kernel_user]")
 {
-	// With BPF privileges the map is backed by a real kernel perf event
-	// array; without them it is created without a user ringbuf. The size
-	// check fails before either is used.
-	LIBBPF_OPTS(bpf_map_create_opts, opts);
-	const int kernel_fd = bpf_map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY,
-					     "errno_perf", 4, 4, 1, &opts);
-	bpf_map_info info{};
-	uint32_t info_len = sizeof(info);
-	if (kernel_fd >= 0)
-		REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info, &info_len) ==
-			0);
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	struct cleanup {
-		bool had_name;
-		std::string old_name;
-		int kernel_fd;
-		int map_fd = -1;
-		~cleanup()
-		{
-			if (map_fd >= 0)
-				bpftime_close(map_fd);
-			if (kernel_fd >= 0)
-				close(kernel_fd);
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-			if (had_name)
-				setenv("BPFTIME_GLOBAL_SHM_NAME",
-				       old_name.c_str(), 1);
-			else
-				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ old_name != nullptr, old_name ? old_name : "", kernel_fd };
-	const std::string name =
-		"SharedPerfErrnoTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	bpftime::bpf_map_attr attr;
-	attr.type = (int)bpftime::bpf_map_type::
-		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
-	attr.key_size = 4;
-	attr.value_size = 4;
-	attr.max_ents = 1;
-	attr.kernel_bpf_map_id = info.id;
-	try {
-		cleanup.map_fd = bpftime_maps_create(-1, "errno_perf", attr);
-	} catch (...) {
-	}
-	if (cleanup.map_fd < 0)
+	kernel_user_perf_map map("errno_perf", "SharedPerfErrnoTestShm");
+	if (map.map_fd < 0)
 		SKIP("Kernel lacks the user ringbuf transporter");
 
-	// A record is limited to 448 bytes.
+	// A record is limited to 448 bytes. The size check fails before the
+	// user ringbuf, if any, is used.
 	std::array<uint8_t, 449> payload{};
 	errno = 0;
-	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
+	CHECK(bpftime_shared_perf_event_output(map.map_fd, payload.data(),
 					       payload.size()) == -1);
 	CHECK(errno == E2BIG);
 }
@@ -207,60 +220,8 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 TEST_CASE("Shared perf output reports an unopenable user ringbuf as an error",
 	  "[perf_event][kernel_user]")
 {
-	// With BPF privileges, back the map with a real kernel perf event
-	// array; without them the map is created without a user ringbuf.
-	LIBBPF_OPTS(bpf_map_create_opts, opts);
-	const int kernel_fd = bpf_map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY,
-					     "nothrow_perf", 4, 4, 1, &opts);
-	bpf_map_info info{};
-	uint32_t info_len = sizeof(info);
-	if (kernel_fd >= 0)
-		REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info, &info_len) ==
-			0);
-
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	struct cleanup {
-		bool had_name;
-		std::string old_name;
-		int kernel_fd;
-		int map_fd = -1;
-		~cleanup()
-		{
-			if (map_fd >= 0)
-				bpftime_close(map_fd);
-			if (kernel_fd >= 0)
-				close(kernel_fd);
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-			if (had_name)
-				setenv("BPFTIME_GLOBAL_SHM_NAME",
-				       old_name.c_str(), 1);
-			else
-				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ old_name != nullptr, old_name ? old_name : "", kernel_fd };
-	const std::string name =
-		"SharedPerfNoThrowTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	bpftime::bpf_map_attr attr;
-	attr.type = (int)bpftime::bpf_map_type::
-		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
-	attr.key_size = 4;
-	attr.value_size = 4;
-	attr.max_ents = 1;
-	attr.kernel_bpf_map_id = info.id;
-	try {
-		cleanup.map_fd =
-			bpftime_maps_create(-1, "nothrow_perf", attr);
-	} catch (...) {
-		SKIP("Kernel lacks the user ringbuf transporter");
-	}
-	if (cleanup.map_fd < 0)
+	kernel_user_perf_map map("nothrow_perf", "SharedPerfNoThrowTestShm");
+	if (map.map_fd < 0)
 		SKIP("Kernel lacks the user ringbuf transporter");
 
 	// Without CAP_SYS_ADMIN the per-process user ringbuf cannot be opened
@@ -273,8 +234,8 @@ TEST_CASE("Shared perf output reports an unopenable user ringbuf as an error",
 			_exit(2);
 		uint32_t payload = 42;
 		const auto ret = bpf_perf_event_output(
-			0, cleanup.map_fd, 0,
-			reinterpret_cast<uint64_t>(&payload), sizeof(payload));
+			0, map.map_fd, 0, reinterpret_cast<uint64_t>(&payload),
+			sizeof(payload));
 		_exit(ret == static_cast<uint64_t>(-1) ? 0 : 1);
 	}
 	int status = 0;
