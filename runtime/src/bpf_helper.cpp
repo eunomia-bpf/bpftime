@@ -46,6 +46,7 @@
 #include "spdlog/spdlog.h"
 #include <map>
 #include <stdio.h>
+#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -1326,6 +1327,72 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
+// bpf_snprintf (helper 165) formats into str as the kernel helper does. data
+// holds data_len / 8 u64 arguments, at most 12 (MAX_BPRINTF_VARARGS); each
+// conversion is %[0+- ][width] followed by s, c, p or [l[l]]d/i/u/x/X with
+// one argument, and anything else returns -EINVAL. A %s string is copied
+// with bpf_probe_read_str into a 512-byte scratch buffer shared by all %s
+// arguments (-ENOSPC once it is full); an unreadable one prints as an empty
+// string, as in the kernel. Returns the length of the whole formatted string
+// including its NUL, also when str_size truncated it.
+uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
+			  uint64_t data, uint64_t data_len) noexcept
+{
+	const char *f = (const char *)fmt;
+	uint64_t a[12] = {};
+	char strings[512];
+	size_t used = 0;
+	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
+	    !f || (str_size && !str))
+		return -EINVAL;
+	if (data_len)
+		memcpy(a, (const void *)data, data_len);
+	uint64_t n = 0;
+	for (const char *p = f; *p; p++) {
+		unsigned char c = *p;
+		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
+			return -EINVAL;
+		if (c != '%')
+			continue;
+		if (*++p == '%')
+			continue;
+		if (n >= data_len / 8)
+			return -EINVAL;
+		p += strspn(p, "0+- ");
+		p += strspn(p, "0123456789");
+		if (*p == 's') {
+			if (used == sizeof(strings))
+				return -ENOSPC;
+			int64_t got = bpf_probe_read_str(
+				(uint64_t)(strings + used),
+				sizeof(strings) - used, a[n], 0, 0);
+			if (got <= 0) {
+				strings[used] = '\0';
+				got = 1;
+			}
+			a[n++] = (uint64_t)(strings + used);
+			used += (size_t)got;
+			continue;
+		}
+		if (*p == 'c' || (*p == 'p' && !isalnum((unsigned char)p[1]))) {
+			n++;
+			continue;
+		}
+		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
+		if (!*p || !strchr("diuxX", *p))
+			return -EINVAL;
+		n++;
+	}
+	int saved_errno = errno;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+	int ret = snprintf((char *)str, str_size, f, a[0], a[1], a[2], a[3],
+			   a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+#pragma GCC diagnostic pop
+	errno = saved_errno;
+	return ret < 0 ? -EINVAL : (uint64_t)ret + 1;
+}
+
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 				 uint64_t) noexcept
 {
@@ -2502,6 +2569,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  helper_entry(BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns),
 		  helper_entry(BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns),
 		  helper_entry(BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write),
+		  helper_entry(BPF_FUNC_snprintf, "bpf_snprintf", bpftime_snprintf),
 		  helper_entry(BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk),
 		  helper_entry(BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32),
 		  helper_entry(BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid),
