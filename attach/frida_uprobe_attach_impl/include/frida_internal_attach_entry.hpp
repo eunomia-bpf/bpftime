@@ -26,8 +26,6 @@ class frida_internal_attach_entry {
 	// to true, the return value should be overrided by `user_ret`
 	bool is_overrided = false;
 	uint64_t user_ret = 0;
-	// Extra context when overriding the return value
-	uint64_t user_ret_ctx = 0;
 	override_return_set_callback override_return_callback;
 
 	bool has_override() const;
