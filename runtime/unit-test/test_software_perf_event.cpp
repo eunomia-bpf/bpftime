@@ -25,6 +25,9 @@
 #include <linux/bpf.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#if BPFTIME_BUILD_WITH_LIBBPF
+#include <bpf/bpf.h>
+#endif
 
 extern "C" uint64_t bpf_perf_event_output(uint64_t, uint64_t, uint64_t,
 					  uint64_t, uint64_t);
@@ -133,6 +136,73 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 	// test itself stays identical on every success and error path.
 	CHECK(CPU_EQUAL(&before, &after));
 }
+
+#if BPFTIME_BUILD_WITH_LIBBPF
+TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
+	  "[perf_event][kernel_user]")
+{
+	// With BPF privileges the map is backed by a real kernel perf event
+	// array; without them it is created without a user ringbuf. The size
+	// check fails before either is used.
+	LIBBPF_OPTS(bpf_map_create_opts, opts);
+	const int kernel_fd = bpf_map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+					     "errno_perf", 4, 4, 1, &opts);
+	bpf_map_info info{};
+	uint32_t info_len = sizeof(info);
+	if (kernel_fd >= 0)
+		REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info, &info_len) ==
+			0);
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	struct cleanup {
+		bool had_name;
+		std::string old_name;
+		int kernel_fd;
+		int map_fd = -1;
+		~cleanup()
+		{
+			if (map_fd >= 0)
+				bpftime_close(map_fd);
+			if (kernel_fd >= 0)
+				close(kernel_fd);
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+			if (had_name)
+				setenv("BPFTIME_GLOBAL_SHM_NAME",
+				       old_name.c_str(), 1);
+			else
+				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		}
+	} cleanup{ old_name != nullptr, old_name ? old_name : "", kernel_fd };
+	const std::string name =
+		"SharedPerfErrnoTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	bpftime::bpf_map_attr attr;
+	attr.type = (int)bpftime::bpf_map_type::
+		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+	attr.key_size = 4;
+	attr.value_size = 4;
+	attr.max_ents = 1;
+	attr.kernel_bpf_map_id = info.id;
+	try {
+		cleanup.map_fd = bpftime_maps_create(-1, "errno_perf", attr);
+	} catch (...) {
+	}
+	if (cleanup.map_fd < 0)
+		SKIP("Kernel lacks the user ringbuf transporter");
+
+	// A record is limited to 448 bytes.
+	std::array<uint8_t, 449> payload{};
+	errno = 0;
+	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
+					       payload.size()) == -1);
+	CHECK(errno == E2BIG);
+}
+#endif
 #endif
 
 namespace
