@@ -558,6 +558,11 @@ static int refresh_attach_session(const gchar *data)
 	}
 
 	std::lock_guard<std::mutex> guard(detach_mutex);
+	shm_lifecycle_lock shm_lock(get_global_shm_name(), true);
+	if (!shm_lock.owns_lock()) {
+		SPDLOG_WARN("agent_control: SHM lifecycle lock busy");
+		return -EAGAIN;
+	}
 	agent_loader_scope loader_scope;
 	agent_session_attached = false;
 	agent_init_pid.store(0, std::memory_order_release);
