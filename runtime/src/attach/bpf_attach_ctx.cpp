@@ -232,6 +232,11 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 	if (!epoch_ok())
 		return 0;
 	std::optional<shm_lifecycle_lock> shm_lock;
+	// Avoid re-scanning the same still-unmapped module path for every
+	// pending uprobe link in this single pass (zero allocation, no state
+	// retained between passes). Unset until a miss: "" names the main
+	// program, which is always mapped.
+	std::optional<std::string_view> last_missed;
 	for (int i = 0; i < (int)manager->size(); i++) {
 		if (!manager->is_allocated(i) ||
 		    instantiated_handlers.contains(i) ||
@@ -262,9 +267,12 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 					perf_handler.data);
 			if (impl_it != attach_impls.end() &&
 			    impl_it->second.first != nullptr &&
-			    !impl_it->second.first->is_module_mapped(
-				    uprobe_data._module_name.c_str()))
+			    (last_missed == uprobe_data._module_name ||
+			     !impl_it->second.first->is_module_mapped(
+				     uprobe_data._module_name.c_str()))) {
+				last_missed = uprobe_data._module_name;
 				continue;
+			}
 		}
 		if (!shm_lock) {
 			shm_lock.emplace(get_global_shm_name(), true);
