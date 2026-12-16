@@ -2,6 +2,7 @@
 #include "frida_uprobe_attach_impl.hpp"
 #include <atomic>
 #include <base_attach_impl.hpp>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -140,4 +141,15 @@ TEST_CASE("Detached background threads calling hooked target survive std::exit")
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Detaching an unknown frida attach id reports -ENOENT")
+{
+	// A fresh manager holds no entries, so this exercises the not-found
+	// branch directly, independent of whether a live intercept can be
+	// installed in the current environment.
+	frida_attach_impl impl;
+	errno = 0;
+	REQUIRE(impl.detach_by_id(1234567) == -ENOENT);
+	REQUIRE(errno == ENOENT);
 }

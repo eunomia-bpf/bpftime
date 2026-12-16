@@ -151,7 +151,8 @@ int frida_attach_impl::detach_by_id(int id)
 		}
 	} else {
 		SPDLOG_ERROR("Unable to find attach id {}", id);
-		errno = -ENOENT;
+		errno = ENOENT;
+		return -ENOENT;
 	}
 	if (drop_func_addr)
 		internal_attaches.erase(drop_func_addr);
