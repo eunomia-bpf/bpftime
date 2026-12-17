@@ -1056,6 +1056,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value);
 	}
+	case BPF_MAP_LOOKUP_BATCH:
 	case BPF_MAP_UPDATE_BATCH:
 	case BPF_MAP_DELETE_BATCH:
 	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
@@ -1086,6 +1087,54 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		if (want > 0 && (!keys || (needs_values && !values))) {
 			errno = EFAULT;
 			return -1;
+		}
+		if (cmd == BPF_MAP_LOOKUP_BATCH) {
+			// generic_map_lookup_batch() accepts only BPF_F_LOCK in
+			// elem_flags; bpftime has no spin-lock maps, so any
+			// nonzero value is invalid.
+			if (batch.elem_flags != 0) {
+				errno = EINVAL;
+				return -1;
+			}
+			if (want == 0)
+				return 0;
+			// A NULL in_batch starts at the first key. The last key
+			// served goes back through out_batch so the next call
+			// resumes at the following key; reaching the end still
+			// returns the partial batch in count plus ENOENT.
+			const char *in = batch.in_batch
+				? (const char *)(uintptr_t)batch.in_batch :
+					 nullptr;
+			uint32_t got = 0;
+			for (; got < want; got++) {
+				const char *prev =
+					got ? keys + (got - 1) * key_size : in;
+				char *key = keys + got * key_size;
+				if (bpftime_map_get_next_key(batch.map_fd, prev,
+							     key) != 0)
+					break;
+				errno = 0;
+				const void *value =
+					bpftime_map_lookup_elem(batch.map_fd,
+								key);
+				if (value == nullptr) {
+					if (errno == 0)
+						errno = ENOENT;
+					batch.count = got;
+					return -1;
+				}
+				memcpy(values + got * value_size, value,
+				       value_size);
+			}
+			batch.count = got;
+			if (got)
+				memcpy((void *)(uintptr_t)batch.out_batch,
+				       keys + (got - 1) * key_size, key_size);
+			if (got < want) {
+				errno = ENOENT;
+				return -1;
+			}
+			return 0;
 		}
 		uint32_t done = 0;
 		if (cmd == BPF_MAP_UPDATE_BATCH) {
