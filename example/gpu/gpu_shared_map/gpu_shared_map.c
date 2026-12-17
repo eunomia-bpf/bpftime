@@ -53,6 +53,10 @@ int main()
 		if (bpf_map_lookup_elem(mapfd, &key, &value) == 0) {
 			printf("counter[0]=%lu\n", (unsigned long)value);
 		}
+		if (bpf_map_lookup_elem(bpf_map__fd(skel->maps.bound_check), &key,
+					&value) == 0 &&
+		    value == 1)
+			printf("array bound check: ok\n");
 		uint32_t *prev_key = NULL;
 		key = 0;
 		int err = 0;
