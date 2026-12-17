@@ -525,10 +525,11 @@ void start_up(syscall_context &ctx)
 			// Only the segment creator — or a loader reclaiming a
 			// stale segment left by a crashed/SIGKILL'd server with
 			// no other live syscall-server PID — may reset handlers.
+			// Removing the segment at exit stays with its creator.
 			const bool owns_session =
 				created_shm ||
 				!has_other_alive_syscall_server(getpid());
-			startup_state().owns_shm = owns_session;
+			startup_state().owns_shm = created_shm;
 			std::atexit(remove_syscall_server_global_shm);
 			if (!shm_holder.global_shared_memory
 				     .add_pid_into_alive_syscall_server_set(
