@@ -38,12 +38,68 @@ class bpftime_hasher {
 		return n;
 	}
 
-	static size_t hash_func(const void *key, size_t key_size)
+	// Bucket counts round up to a power of two so bucket lookup is a mask
+	// instead of a hardware integer divide on the map hot path.
+	static inline size_t next_pow2(size_t n) noexcept
 	{
-		size_t hash = 0;
-		for (size_t i = 0; i < key_size; i++)
-			hash = hash * 31 + ((const uint8_t *)key)[i];
-		return hash;
+		if (n <= 1)
+			return 1;
+		constexpr size_t max_pow2 = size_t(1)
+					    << (sizeof(size_t) * 8 - 1);
+		if (n >= max_pow2)
+			return max_pow2;
+		size_t p = 1;
+		while (p < n)
+			p <<= 1;
+		return p;
+	}
+
+	// SplitMix64 finalizer: full avalanche, so the low bits stay well
+	// mixed under a power-of-two bucket mask.
+	static inline uint64_t mix64(uint64_t x) noexcept
+	{
+		x += 0x9e3779b97f4a7c15ULL;
+		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+		return x ^ (x >> 31);
+	}
+
+	template <bool Atomic = false>
+	static inline uint64_t load_word(const uint8_t *p, size_t n) noexcept
+	{
+		uint64_t word = 0;
+		if constexpr (Atomic) {
+			if (n == 8 && (reinterpret_cast<uintptr_t>(p) & 7U) == 0)
+				return __atomic_load_n(
+					reinterpret_cast<const uint64_t *>(p),
+					__ATOMIC_RELAXED);
+			uint8_t chunk[8] = {};
+			for (size_t j = 0; j < n; ++j)
+				chunk[j] = __atomic_load_n(p + j,
+							   __ATOMIC_RELAXED);
+			std::memcpy(&word, chunk, 8);
+		} else {
+			std::memcpy(&word, p, n);
+		}
+		return word;
+	}
+
+	// Word-at-a-time key hash (host-endian, in-memory only — not persisted
+	// across endianness). memcpy loads are unaligned-safe and free of
+	// strict-aliasing UB; a zero-padded tail keeps short keys distinct.
+	// Atomic=true streams relaxed atomic loads without allocating a buffer.
+	template <bool Atomic = false>
+	static size_t hash_func(const void *key, size_t key_size) noexcept
+	{
+		const auto *bytes = static_cast<const uint8_t *>(key);
+		uint64_t h = 0x9e3779b97f4a7c15ULL ^ uint64_t(key_size);
+		size_t off = 0;
+		for (; off + 8 <= key_size; off += 8)
+			h = mix64(h ^ load_word<Atomic>(bytes + off, 8));
+		if (off < key_size)
+			h = mix64(h ^ load_word<Atomic>(bytes + off,
+							key_size - off));
+		return static_cast<size_t>(h);
 	}
 };
 
@@ -93,6 +149,11 @@ template <bool Lru> class basic_bpftime_hash_map {
 	bucket_hdr *bucket(size_t b) const noexcept
 	{
 		return reinterpret_cast<bucket_hdr *>(raw(b * sizeof(bucket_hdr)));
+	}
+	size_t bucket_index(const void *key) const noexcept
+	{
+		return bpftime_hasher::hash_func(key, _key_size) &
+		       (_num_buckets - 1);
 	}
 	slot_hdr *slot(size_t i) const noexcept
 	{
@@ -247,11 +308,10 @@ template <bool Lru> class basic_bpftime_hash_map {
 			return errno = ENOMEM, -1;
 		// Keys may be concurrently reused; atomic reads plus the generation
 		// check under the victim stripe keep unlinking on the right bucket.
-		size_t hash = 0;
-		auto *key = static_cast<const uint8_t *>(get_key(victim));
-		for (size_t i = 0; i < _key_size; ++i)
-			hash = hash * 31 + __atomic_load_n(&key[i], __ATOMIC_RELAXED);
-		const size_t b = hash % _num_buckets;
+		// Stream relaxed atomic loads word by word so concurrent slot reuse
+		// cannot race and large keys never heap-allocate on the hot path.
+		const size_t b = bpftime_hasher::hash_func<true>(
+			get_key(victim), _key_size) & (_num_buckets - 1);
 		return with_robust_shm_lock(true, blocking,
 			_stripes[b % NUM_LOCK_STRIPES], [&]() -> long {
 				if (load_state(victim) != generation)
@@ -274,8 +334,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 	{
 		if (_max_element_count == 0)
 			return END_IDX;
-		const auto *bh = bucket(
-			bpftime_hasher::hash_func(key, _key_size) % _num_buckets);
+		const auto *bh = bucket(bucket_index(key));
 		for (;;) {
 			const uint32_t d1 =
 				__atomic_load_n(&bh->del_gen, __ATOMIC_ACQUIRE);
@@ -321,11 +380,11 @@ template <bool Lru> class basic_bpftime_hash_map {
 	basic_bpftime_hash_map(managed_shared_memory &memory, size_t num_buckets,
 			 size_t key_size, size_t value_size)
 		: _key_size(key_size), _value_size(value_size),
-		  _slots_offset(bpftime_hasher::next_prime(num_buckets) *
+		  _slots_offset(bpftime_hasher::next_pow2(num_buckets) *
 				sizeof(bucket_hdr)),
 		  _val_offset(sizeof(slot_hdr) + align8(key_size)),
 		  _elem_stride(_val_offset + align8(value_size)),
-		  _num_buckets(bpftime_hasher::next_prime(num_buckets)),
+		  _num_buckets(bpftime_hasher::next_pow2(num_buckets)),
 		  _max_element_count(num_buckets), _count(0), _alloc_cursor(0),
 		  _free_head(END_IDX), data_buffer(memory.get_segment_manager())
 	{
@@ -364,8 +423,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 			errno = EINVAL;
 			return -1;
 		}
-		const size_t b =
-			bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+		const size_t b = bucket_index(key);
 		return with_robust_shm_lock(
 			true, blocking, _stripes[b % NUM_LOCK_STRIPES],
 			[&]() -> long {
@@ -470,8 +528,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 			errno = ENOENT;
 			return -1;
 		}
-		const size_t b =
-			bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+		const size_t b = bucket_index(key);
 		return with_robust_shm_lock(
 			true, blocking, _stripes[b % NUM_LOCK_STRIPES],
 			[&]() -> long {
