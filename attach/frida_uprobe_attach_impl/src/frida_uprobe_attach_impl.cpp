@@ -33,6 +33,9 @@
 
 using namespace bpftime::attach;
 
+#if defined(__linux__) && !defined(__CUDACC__)
+__attribute__((tls_model("initial-exec")))
+#endif
 thread_local std::optional<void *>
 	bpftime::attach::current_thread_gum_cpu_context;
 
