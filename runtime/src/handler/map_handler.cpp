@@ -756,8 +756,11 @@ std::shared_ptr<T> bpf_map_handler::retain_impl(managed_shared_memory &memory,
 	if (!ptr || !map_refcnt_ptr)
 		return {};
 	auto *refs = map_refcnt_ptr.get();
+	// The shared map lock lives as long as the map: whoever drops the last
+	// reference, map_free() or this deleter, destroys it.
+	auto *lock = map_lock_ptr.get();
 	refs->fetch_add(1, std::memory_order_relaxed);
-	return { ptr, [refs, &memory](T *ptr) {
+	return { ptr, [refs, lock, &memory](T *ptr) {
 			// Teardown may already have unmapped the process's SHM
 			// view.
 			if (!bpftime_global_shm_is_initialized())
@@ -766,6 +769,8 @@ std::shared_ptr<T> bpf_map_handler::retain_impl(managed_shared_memory &memory,
 			    1) {
 				memory.destroy_ptr(ptr);
 				memory.destroy_ptr(refs);
+				if (lock != nullptr)
+					memory.destroy_ptr(lock);
 			}
 		} };
 }

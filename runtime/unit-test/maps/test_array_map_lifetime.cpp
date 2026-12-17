@@ -35,3 +35,34 @@ TEST_CASE("Array backing survives fd close and reuse", "[array_lifetime]")
 	}
 	bpftime_destroy_global_shm();
 }
+
+TEST_CASE("Retained array backing frees the map lock with the map",
+	  "[array_lifetime]")
+{
+	::shm_remove remover{ std::string(get_global_shm_name()) };
+	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
+	boost::interprocess::managed_shared_memory observer(
+		boost::interprocess::open_only, get_global_shm_name());
+	constexpr int fd = 1202;
+	const bpf_map_attr attr{ .type = int(bpf_map_type::BPF_MAP_TYPE_ARRAY),
+				 .key_size = 4,
+				 .value_size = 8,
+				 .max_ents = 2 };
+	auto &shm = shm_holder.global_shared_memory;
+	// Create and close once so the descriptor slot exists before measuring.
+	REQUIRE(bpftime_maps_create(fd, "warmup", attr) == fd);
+	bpftime_close(fd);
+	const auto free_before = observer.get_free_memory();
+	REQUIRE(bpftime_maps_create(fd, "retained", attr) == fd);
+	{
+		shm_write_window_guard window(shm);
+		auto retained = shm.retain_array_map(fd);
+		REQUIRE(retained);
+		// The descriptor goes first, so the retained reference is the
+		// last one and its release frees the map.
+		bpftime_close(fd);
+		retained.reset();
+	}
+	CHECK(observer.get_free_memory() == free_before);
+	bpftime_destroy_global_shm();
+}
