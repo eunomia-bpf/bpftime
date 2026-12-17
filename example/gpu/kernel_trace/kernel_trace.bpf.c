@@ -9,6 +9,7 @@ struct kernel_trace_event {
 	u64 block_x, block_y, block_z;
 	u64 thread_x, thread_y, thread_z;
 	u64 globaltimer;
+	s64 oversize_ret;
 };
 
 struct {
@@ -34,6 +35,10 @@ int cuda__kernel_trace()
 	if (ev.block_x != 0 || ev.block_y != 0 || ev.block_z != 0 ||
 	    ev.thread_x != 0 || ev.thread_y != 0 || ev.thread_z != 0)
 		return 0;
+	// A payload one byte over value_size must be refused with -E2BIG (-7).
+	char over[sizeof(ev) + 1] = {};
+	ev.oversize_ret =
+		bpf_perf_event_output(NULL, &events, 0, over, sizeof(over));
 	ev.globaltimer = bpf_get_globaltimer();
 	bpf_perf_event_output(NULL, &events, 0, &ev, sizeof(ev));
 	return 0;

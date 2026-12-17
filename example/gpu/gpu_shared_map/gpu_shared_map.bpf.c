@@ -27,6 +27,14 @@ struct {
 	__type(value, u64);
 } counter_per_thread SEC(".maps");
 
+// 1 once the device helpers refused a key one past the end of counter.
+struct {
+	__uint(type, BPF_MAP_TYPE_GPU_ARRAY_MAP);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, u64);
+} bound_check SEC(".maps");
+
 // At the CUDA kernel return point, update the counter for a fixed key.
 // NOTE: Non-atomic overwrite semantics; last-writer-wins. For accurate sums,
 // aggregate before write or shard keys to avoid contention.
@@ -53,6 +61,12 @@ int cuda__retprobe()
 		u32 pid = (bpf_get_current_pid_tgid() >> 32);
 		// update (Host-to-Device memcpy in slow path)
 		bpf_map_update_elem(&counter_per_thread, &pid, &newv, (u64)BPF_ANY);
+		// counter has one entry: key 1 must give NULL and -E2BIG (-7).
+		u32 past = 1;
+		u64 ok = !bpf_map_lookup_elem(&counter, &past) &&
+			 bpf_map_update_elem(&counter, &past, &newv,
+					     (u64)BPF_ANY) == -7;
+		bpf_map_update_elem(&bound_check, &key, &ok, (u64)BPF_ANY);
 	}
 	return 0;
 }
