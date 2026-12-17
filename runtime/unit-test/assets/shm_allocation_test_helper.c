@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/un.h>
 #include <sys/time.h>
 #include <errno.h>
@@ -257,6 +258,26 @@ __attribute__((constructor)) static void install_host_signal(void)
 }
 
 extern void bpftime_agent_main(const char *, int *) __attribute__((weak));
+static int agent_ipc(const char *req, char *resp, size_t cap)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return -1;
+	struct timeval timeout = { 2, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int len = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+			   "bpftime-agent-%d", getpid());
+	int connected = connect(fd, (struct sockaddr *)&addr,
+				offsetof(struct sockaddr_un, sun_path) + 1 + len) == 0;
+	memset(resp, 0, cap);
+	if (connected && req &&
+	    (send(fd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req) ||
+	     shutdown(fd, SHUT_WR) != 0 || recv(fd, resp, cap - 1, MSG_WAITALL) <= 0))
+		resp[0] = '\0';
+	close(fd);
+	return connected;
+}
+
 static int check_agent_policy(void)
 {
 	if (getenv("BPFTIME_TEST_FRIDA")) {
@@ -283,23 +304,26 @@ static int check_agent_policy(void)
 		if (entry->d_name[0] != '.') ++threads;
 	closedir(tasks);
 	if (threads != 1 + enabled) return 4;
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0) return 5;
-	struct timeval timeout = { 2, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	int len = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
-			   "bpftime-agent-%d", getpid());
-	int connected = connect(fd, (struct sockaddr *)&addr,
-				offsetof(struct sockaddr_un, sun_path) + 1 + len) == 0;
+	char response[32];
+	int connected = agent_ipc(NULL, response, sizeof(response));
+	if (connected < 0) return 5;
 	int result = connected != enabled;
 	if (enabled && connected) {
-		char response[4] = {0};
-		if (send(fd, "detach", 6, MSG_NOSIGNAL) != 6) result = 6;
-		shutdown(fd, SHUT_WR);
-		if (recv(fd, response, 3, MSG_WAITALL) != 3 || strcmp(response, "ok\n")) result = 7;
+		// A refresh must fail open while a server holds the SHM
+		// lifecycle lock exclusively, and succeed once it is released.
+		char lock_path[PATH_MAX];
+		snprintf(lock_path, sizeof(lock_path), "/tmp/bpftime-shm-%s.lock",
+			 getenv("BPFTIME_GLOBAL_SHM_NAME"));
+		int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+		if (lock_fd < 0 || flock(lock_fd, LOCK_EX) != 0) result = 9;
+		agent_ipc("refresh ", response, sizeof(response));
+		if (!result && strncmp(response, "err refresh", 11) != 0) result = 10;
+		if (lock_fd >= 0) close(lock_fd);
+		agent_ipc("refresh ", response, sizeof(response));
+		if (!result && strcmp(response, "ok\n") != 0) result = 11;
+		agent_ipc("detach", response, sizeof(response));
+		if (!result && strcmp(response, "ok\n") != 0) result = 7;
 	}
-	close(fd);
 	return result;
 }
 

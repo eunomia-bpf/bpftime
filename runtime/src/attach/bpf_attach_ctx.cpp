@@ -82,132 +82,95 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 	if (failed_count)
 		*failed_count = 0;
 	std::lock_guard<std::mutex> lock(ctx_mutex);
-	for (int attempt = 0; attempt < 3; attempt++) {
-		auto seq = shm_holder.global_shared_memory.read_stable_epoch_seq();
-		if (seq == BPFTIME_EPOCH_SEQ_MISSING) {
-			SPDLOG_WARN(
-				"bpftime: shm epoch state missing; session tracking is disabled");
-			seq = 0;
-		}
-		if (seq == BPFTIME_EPOCH_SEQ_UNSTABLE) {
+	auto seq = shm_holder.global_shared_memory.read_epoch_seq();
+	if (seq == BPFTIME_EPOCH_SEQ_MISSING) {
+		SPDLOG_WARN(
+			"bpftime: shm epoch state missing; session tracking is disabled");
+		seq = 0;
+	}
+	// Detect shm session switch and rebind.
+	if (seq != last_epoch_seq_seen) {
+		if (last_epoch_seq_seen != 0) {
 			SPDLOG_INFO(
-				"bpftime: shm epoch_seq is unstable before handler scan; retrying");
-			continue;
+				"bpftime: shm session changed (epoch_seq {} -> {}), rebinding",
+				(unsigned long long)last_epoch_seq_seen,
+				(unsigned long long)seq);
+		} else {
+			SPDLOG_INFO("bpftime: shm epoch_seq = {}",
+				    (unsigned long long)seq);
 		}
-		// Detect shm session switch and rebind.
-		if (seq != last_epoch_seq_seen) {
-			if (last_epoch_seq_seen != 0) {
-				SPDLOG_INFO(
-					"bpftime: shm session changed (epoch_seq {} -> {}), rebinding",
-					(unsigned long long)last_epoch_seq_seen,
-					(unsigned long long)seq);
-			} else {
-				SPDLOG_INFO("bpftime: shm epoch_seq = {}",
-					    (unsigned long long)seq);
-			}
-			destroy_all_attach_links_unlocked();
-			reset_instantiated_state_unlocked();
-			last_epoch_seq_seen = seq;
-		}
-		const std::uint64_t epoch_before = last_epoch_seq_seen;
-		// Failed (handler id, first error) pairs of this scan. The
-		// vector stays empty on the common success path, so a normal
-		// scan performs no heap allocation here.
-		std::vector<std::pair<int, int>> failures;
-		auto record_failure = [&](int id, int err) {
-			for (const auto &[seen_id, _] : failures) {
-				if (seen_id == id)
-					return;
-			}
-			failures.emplace_back(id, err);
-		};
-		for (int i = 0; i < (int)manager->size(); i++) {
-			if (manager->is_allocated(i)) {
-				std::set<int> stk;
-				if (int err = instantiate_handler_at(
-					    manager, i, stk, config, false);
-				    err < 0) {
-					SPDLOG_DEBUG(
-						"Failed to instantiate handler {}: {}",
-						i, err);
-					// Unable to instantiate handler may not be an
-					// error. We can continue trying to instantiate
-					// other handlers.
-					record_failure(i, err);
-				}
-			}
-		}
-		SPDLOG_DEBUG(
-			"Main initializing for handlers done; initializing CUDA link handles");
-		/// Initialize nvda links at the last time, because they require
-		/// map_basic_info
-		for (int i = 0; i < (int)manager->size(); i++) {
-			if (manager->is_allocated(i)) {
-				std::set<int> stk;
-				if (int err = instantiate_handler_at(
-					    manager, i, stk, config, true);
-				    err < 0) {
-					SPDLOG_DEBUG(
-						"Failed to instantiate handler {}: {}",
-						i, err);
-					record_failure(i, err);
-				}
-			}
-		}
-		// Emit the aggregate warning and hand the distinct failed
-		// handler count to the caller only when this scan is about
-		// to be accepted as stable, so an unstable retry never logs
-		// a stale partial result. A handler that failed one pass but
-		// succeeded the other is instantiated by the end of the
-		// scan, so drop it from the final failure set.
-		auto finalize_scan = [&]() {
-			if (failures.empty())
+		destroy_all_attach_links_unlocked();
+		reset_instantiated_state_unlocked();
+		last_epoch_seq_seen = seq;
+	}
+	// Failed (handler id, first error) pairs of this scan. The
+	// vector stays empty on the common success path, so a normal
+	// scan performs no heap allocation here.
+	std::vector<std::pair<int, int>> failures;
+	auto record_failure = [&](int id, int err) {
+		for (const auto &[seen_id, _] : failures) {
+			if (seen_id == id)
 				return;
-			std::string detail;
-			int failed_total = 0;
-			for (const auto &[id, err] : failures) {
-				if (instantiated_handlers.contains(id))
-					continue;
-				if (failed_total > 0)
-					detail += ", ";
-				detail += std::to_string(id) + " (" +
-					  std::to_string(err) + ")";
-				++failed_total;
+		}
+		failures.emplace_back(id, err);
+	};
+	for (int i = 0; i < (int)manager->size(); i++) {
+		if (manager->is_allocated(i)) {
+			std::set<int> stk;
+			if (int err = instantiate_handler_at(
+				    manager, i, stk, config, false);
+			    err < 0) {
+				SPDLOG_DEBUG(
+					"Failed to instantiate handler {}: {}",
+					i, err);
+				// Unable to instantiate handler may not be an
+				// error. We can continue trying to instantiate
+				// other handlers.
+				record_failure(i, err);
 			}
-			if (failed_total == 0)
-				return;
+		}
+	}
+	SPDLOG_DEBUG(
+		"Main initializing for handlers done; initializing CUDA link handles");
+	/// Initialize nvda links at the last time, because they require
+	/// map_basic_info
+	for (int i = 0; i < (int)manager->size(); i++) {
+		if (manager->is_allocated(i)) {
+			std::set<int> stk;
+			if (int err = instantiate_handler_at(
+				    manager, i, stk, config, true);
+			    err < 0) {
+				SPDLOG_DEBUG(
+					"Failed to instantiate handler {}: {}",
+					i, err);
+				record_failure(i, err);
+			}
+		}
+	}
+	// A handler that failed one pass but succeeded the other is
+	// instantiated by the end of the scan, so drop it from the final
+	// failure set.
+	if (!failures.empty()) {
+		std::string detail;
+		int failed_total = 0;
+		for (const auto &[id, err] : failures) {
+			if (instantiated_handlers.contains(id))
+				continue;
+			if (failed_total > 0)
+				detail += ", ";
+			detail += std::to_string(id) + " (" +
+				  std::to_string(err) + ")";
+			++failed_total;
+		}
+		if (failed_total > 0) {
 			SPDLOG_WARN(
 				"bpftime: {} handler(s) could not be instantiated: {}",
 				failed_total, detail);
 			if (failed_count)
 				*failed_count = failed_total;
-		};
-		const std::uint64_t epoch_after =
-			shm_holder.global_shared_memory.read_stable_epoch_seq();
-		if (epoch_after == BPFTIME_EPOCH_SEQ_MISSING) {
-			finalize_scan();
-			return 0;
 		}
-		if (epoch_after == BPFTIME_EPOCH_SEQ_UNSTABLE) {
-			SPDLOG_INFO(
-				"bpftime: shm epoch_seq is unstable after handler scan; retrying");
-			destroy_all_attach_links_unlocked();
-			reset_instantiated_state_unlocked();
-			continue;
-		}
-		if (epoch_after == epoch_before || epoch_after == last_epoch_seq_seen) {
-			finalize_scan();
-			return 0;
-		}
-		SPDLOG_INFO(
-			"bpftime: shm epoch_seq changed during handler scan ({} -> {}), retrying",
-			(unsigned long long)epoch_before,
-			(unsigned long long)epoch_after);
-		destroy_all_attach_links_unlocked();
-		reset_instantiated_state_unlocked();
-		last_epoch_seq_seen = epoch_after;
 	}
-	return -EAGAIN;
+	return 0;
 }
 
 int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
@@ -221,9 +184,9 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 		return 0;
 	auto epoch_ok = [&]() noexcept {
 		const std::uint64_t s =
-			shm_holder.global_shared_memory.read_stable_epoch_seq(1);
-		return s != BPFTIME_EPOCH_SEQ_UNSTABLE &&
-		       (s == BPFTIME_EPOCH_SEQ_MISSING || s == last_epoch_seq_seen);
+			shm_holder.global_shared_memory.read_epoch_seq();
+		return s == BPFTIME_EPOCH_SEQ_MISSING ||
+		       s == last_epoch_seq_seen;
 	};
 	if (!epoch_ok())
 		return 0;
