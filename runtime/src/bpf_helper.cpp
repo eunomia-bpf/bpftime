@@ -502,6 +502,21 @@ uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
 }
 
+// bpf_ktime_get_tai_ns (208): the kernel reads CLOCK_TAI. Linux's vDSO serves
+// CLOCK_TAI, so the call stays in userspace; CLOCK_REALTIME stands in on
+// systems without CLOCK_TAI (TAI differs from it only by a constant offset).
+uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
+				  uint64_t) noexcept
+{
+	timespec spec{};
+#ifdef CLOCK_TAI
+	clock_gettime(CLOCK_TAI, &spec);
+#else
+	clock_gettime(CLOCK_REALTIME, &spec);
+#endif
+	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+}
+
 #if __linux__
 // Keep the optional procfs pathname off the default identity path's stack.
 static __attribute__((noinline)) int
@@ -2525,6 +2540,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  helper_entry(BPF_FUNC_probe_read_user, "bpf_probe_read_user", bpftime_probe_read),
 		  helper_entry(BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns),
 		  helper_entry(BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns),
+		  helper_entry(BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns),
 		  helper_entry(BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write),
 		  helper_entry(BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk),
 		  helper_entry(BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32),
