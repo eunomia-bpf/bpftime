@@ -232,5 +232,10 @@ TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 	for (auto &w : workers)
 		w.join();
 
-	REQUIRE(ebusy_drops.load(std::memory_order_relaxed) < 200);
+	// The drop rate depends on how the runner schedules the two threads:
+	// 0.14% on a 234-core x86_64 host, 7.5% (299 of 4000) on a 2-vCPU
+	// arm64 CI runner. A quarter of all operations still separates the
+	// bounded retries from the ~48% a single-shot trylock drops.
+	REQUIRE(ebusy_drops.load(std::memory_order_relaxed) <
+		nr_threads * ops_per_thread / 4);
 }
