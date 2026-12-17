@@ -175,8 +175,8 @@ class software_perf_event_sampler {
 		return false;
 	}
 
-	static constexpr size_t DEFAULT_DATA_PAGES = 16; // 64 KiB SPSC ring per tid
-	static constexpr size_t MIN_DATA_PAGES = 4;
+	static constexpr size_t DEFAULT_DATA_BYTES = 65536; // 64 KiB SPSC ring per tid (16x4KiB or 1x64KiB)
+	static constexpr size_t MIN_DATA_PAGES = 1;
 	static constexpr size_t MAX_DATA_PAGES = 1024;
 	static constexpr uint32_t DEFAULT_STACK_SAMPLE_BYTES = 8192;
 	static constexpr uint32_t MIN_STACK_SAMPLE_BYTES = 1024;
@@ -209,14 +209,17 @@ class software_perf_event_sampler {
 	static size_t configured_ring_data_pages(uint32_t stack_bytes,
 						 size_t page_size) noexcept
 	{
-		uint64_t v = DEFAULT_DATA_PAGES;
+		const size_t ps = page_size ? page_size : 4096;
+		const size_t default_pages = std::max<size_t>(
+			MIN_DATA_PAGES, (DEFAULT_DATA_BYTES + ps - 1) / ps);
+		uint64_t v = default_pages;
 		uint64_t parsed = 0;
 		if (parse_env_u64("BPFTIME_PERF_RING_PAGES", parsed) && parsed > 0)
 			v = parsed;
-		const size_t ps = page_size ? page_size : 4096;
-		// Leave room for at least two full-size samples (header + regs + stack).
+		// Leave room for at least two full-size samples (header + regs + stack)
+		// without multiplying beyond a 64 KiB page's capacity on 64 KiB kernels.
 		const size_t min_for_stack =
-			((static_cast<size_t>(stack_bytes) + 4096 + ps - 1) / ps) * 2;
+			((static_cast<size_t>(stack_bytes) + 4096) * 2 + ps - 1) / ps;
 		size_t want = static_cast<size_t>(std::min<uint64_t>(v, MAX_DATA_PAGES));
 		want = std::max(want, std::max(MIN_DATA_PAGES, min_for_stack));
 		size_t pow2 = MIN_DATA_PAGES;
@@ -508,6 +511,8 @@ class software_perf_event_sampler {
 		next_tls_scan_.clear();
 		drain_cursor_ = 0;
 		has_reconciled_ = false;
+		perf_open_err_logged_ = false;
+		perf_mmap_err_logged_ = false;
 	}
 
 	template <typename SpecVec> void reconcile_threads(const SpecVec &specs)
@@ -623,13 +628,38 @@ class software_perf_event_sampler {
 
 			int64_t fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
-			if (fd < 0)
+			if (fd < 0) {
+				if (!perf_open_err_logged_) {
+					perf_open_err_logged_ = true;
+					SPDLOG_WARN("software_perf_event_sampler: perf_event_open failed for tid={} (errno={})",
+						    c.tid, static_cast<int>(-fd));
+				}
 				continue;
-			const size_t data_size = data_pages * page_size;
-			const size_t mmap_len = page_size + data_size;
+			}
+			size_t min_pages = MIN_DATA_PAGES;
+			const size_t min_one_sample =
+				(static_cast<size_t>(stack_sample_bytes) + 4096 + page_size - 1) /
+				page_size;
+			while (min_pages < min_one_sample && min_pages < data_pages)
+				min_pages <<= 1;
+			size_t cur_pages = data_pages;
+			size_t data_size = cur_pages * page_size;
+			size_t mmap_len = page_size + data_size;
 			int64_t map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
 						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			while (map_ret == -EPERM && cur_pages > min_pages) {
+				cur_pages >>= 1;
+				data_size = cur_pages * page_size;
+				mmap_len = page_size + data_size;
+				map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
+						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			}
 			if (map_ret < 0 && map_ret > -4096) {
+				if (!perf_mmap_err_logged_) {
+					perf_mmap_err_logged_ = true;
+					SPDLOG_WARN("software_perf_event_sampler: perf ring mmap failed for tid={} len={} (errno={}, page_size={})",
+						    c.tid, mmap_len, static_cast<int>(-map_ret), page_size);
+				}
 				(void)raw_sys(SYS_close, fd);
 				break;
 			}
@@ -859,6 +889,7 @@ class software_perf_event_sampler {
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
+	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
 	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
 #else

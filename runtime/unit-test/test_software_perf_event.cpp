@@ -1016,6 +1016,11 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 	unsetenv("BPFTIME_PERF_RING_PAGES");
 	REQUIRE(S::configured_stack_sample_bytes() == 8192);
 	REQUIRE(S::configured_ring_data_pages(8192, 4096) == 16);
+	// On 64 KiB page-size hosts (e.g., ARM64 64K kernels), keep the default
+	// ring to 1 data page (64 KiB data, 128 KiB total mmap) so it stays below
+	// Linux's default 516 KiB kernel.perf_event_mlock_kb limit.
+	REQUIRE(S::configured_ring_data_pages(8192, 65536) == 1);
+	REQUIRE(S::configured_ring_data_pages(65528, 65536) == 4);
 
 	// Validation, 8-byte alignment, clamping, power-of-two & auto-sizing.
 	setenv("BPFTIME_PERF_STACK_BYTES", "24581", 1);
