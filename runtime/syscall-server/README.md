@@ -87,8 +87,9 @@ A loader that attaches a `SEC("perf_event")` program with
 `bpf_program__attach_perf_event()` on a `PERF_TYPE_SOFTWARE` event with
 `PERF_COUNT_SW_CPU_CLOCK` or `PERF_COUNT_SW_TASK_CLOCK` runs that program in
 userspace, without root (#1126). Other perf event types and configs are not
-sampled by bpftime; hardware events still go to the kernel's
-`perf_event_open`.
+sampled by bpftime and go to the kernel's `perf_event_open`: hardware events,
+and every `PERF_TYPE_SOFTWARE` config other than these two and
+`PERF_COUNT_SW_BPF_OUTPUT` (for example `PERF_COUNT_SW_DUMMY`).
 
 - Sampling runs in the loader, the process that has
   `libbpftime-syscall-server.so` preloaded, not in the target. The loader opens
