@@ -1146,6 +1146,20 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 		bpftime_map_lookup_elem(map_fd, &k0));
 	REQUIRE(cnt != nullptr);
 	REQUIRE(*cnt >= 5);
+	// Verify poll() drains ready samples inside the 5ms spec-scan throttle window.
+	bool drained_within_window = false;
+	for (int attempt = 0; attempt < 20 && !drained_within_window; ++attempt) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(6));
+		sampler.poll();
+		const uint64_t before = *cnt;
+		// Wait 2ms (< 5ms spec-scan throttle) and verify poll() still drains.
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		sampler.poll();
+		if (*cnt > before) {
+			drained_within_window = true;
+		}
+	}
+	REQUIRE(drained_within_window);
 	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
 }
 #endif
