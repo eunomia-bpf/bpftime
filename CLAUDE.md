@@ -420,6 +420,17 @@ may cross the syscall-server / attach boundary.
   or kernel conditions (such as `fork` + `SIGKILL`/`SIGSEGV` mid-lock) that
   cannot be reproduced deterministically otherwise. Do not re-test wiring,
   incidental defaults, or behavior that already has coverage.
+- **Prefer upstream suites over large hand-written tests for general BPF
+  behavior.** Delegate general BPF ISA, verifier, map and helper semantics, and
+  baseline performance to the upstream Linux kernel
+  `tools/testing/selftests/bpf` suites, `bpf_conformance`, unmodified
+  `bcc`/`libbpf-tools`, and `microsoft/bpf_performance` (tracking #1216),
+  instead of re-encoding them in large self-written Catch2 suites. Keep
+  self-written Catch2 tests in `runtime/unit-test/` strictly to
+  `bpftime`-specific userspace boundaries the kernel suites cannot cover —
+  shared-memory layout and crash recovery, `LD_PRELOAD` zero-allocation
+  hot-path redlines, dead-owner recovery, cross-process races, and Frida/trap
+  attach mechanics — and keep each one short and lean.
 - **New mechanisms need a maintainer's agreement first.** Before writing a
   new lock or other synchronization primitive, a new shared-memory layout or
   attach path, a new thread, constructor, environment variable or protocol, or
