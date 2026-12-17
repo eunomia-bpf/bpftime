@@ -310,6 +310,8 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "lookup1_errno") == ENOENT);
 	REQUIRE(field(result.fields, "lookup1_count") == 1);
 	REQUIRE(field(result.fields, "lookup_pairs") == 3);
+	REQUIRE(field(result.fields, "lookup_nullout_ret") == -1);
+	REQUIRE(field(result.fields, "lookup_nullout_errno") == EFAULT);
 }
 
 TEST_CASE("intercepted bpf() enforces BPF_F_RDONLY/WRONLY across map types",

@@ -1101,37 +1101,56 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			// A NULL in_batch starts at the first key. The last key
 			// served goes back through out_batch so the next call
 			// resumes at the following key; reaching the end still
-			// returns the partial batch in count plus ENOENT.
+			// returns the partial batch in count plus ENOENT. As in
+			// the kernel, an element deleted between get_next_key and
+			// its lookup is retried from the same key up to three
+			// times (MAP_LOOKUP_RETRIES) before failing with EINTR,
+			// any other lookup error leaves count at 0, and a NULL
+			// out_batch fails with EFAULT.
 			const char *in = batch.in_batch
 				? (const char *)(uintptr_t)batch.in_batch :
 					 nullptr;
+			batch.count = 0;
 			uint32_t got = 0;
-			for (; got < want; got++) {
+			int retry = 3, end_errno = 0;
+			while (got < want) {
 				const char *prev =
 					got ? keys + (got - 1) * key_size : in;
 				char *key = keys + got * key_size;
+				errno = 0;
 				if (bpftime_map_get_next_key(batch.map_fd, prev,
-							     key) != 0)
+							     key) != 0) {
+					end_errno = errno ? errno : ENOENT;
 					break;
+				}
 				errno = 0;
 				const void *value =
 					bpftime_map_lookup_elem(batch.map_fd,
 								key);
 				if (value == nullptr) {
-					if (errno == 0)
-						errno = ENOENT;
-					batch.count = got;
-					return -1;
+					if (errno != 0 && errno != ENOENT)
+						return -1;
+					if (retry-- > 0)
+						continue;
+					end_errno = EINTR;
+					break;
 				}
 				memcpy(values + got * value_size, value,
 				       value_size);
+				got++;
+				retry = 3;
 			}
 			batch.count = got;
-			if (got)
+			if (got) {
+				if (!batch.out_batch) {
+					errno = EFAULT;
+					return -1;
+				}
 				memcpy((void *)(uintptr_t)batch.out_batch,
 				       keys + (got - 1) * key_size, key_size);
-			if (got < want) {
-				errno = ENOENT;
+			}
+			if (end_errno) {
+				errno = end_errno;
 				return -1;
 			}
 			return 0;

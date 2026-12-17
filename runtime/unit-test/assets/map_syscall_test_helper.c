@@ -398,6 +398,14 @@ static int check_batch(void)
 	for (unsigned int i = 0; i < 3; i++)
 		lookup_pairs += lb_vals[i] == lb_keys[i] * 100ULL;
 	printf("lookup_pairs=%u\n", lookup_pairs);
+	/* A NULL out_batch fails with EFAULT after the page is copied. */
+	attr.batch.in_batch = 0;
+	attr.batch.out_batch = 0;
+	attr.batch.count = 2;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
+	printf("lookup_nullout_ret=%d\nlookup_nullout_errno=%d\n", ret,
+	       ret == 0 ? 0 : errno);
 	return 0;
 }
 
