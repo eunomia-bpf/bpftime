@@ -314,20 +314,15 @@ TEST_CASE("JSON rollback frees a map when its refcount allocation fails", "[json
 			~reservation_guard() { memory.deallocate(allocation); }
 		} reservation{ observer, allocation };
 		const auto constrained_free = observer.get_free_memory();
-		// Calibrate against this allocator instead of assuming Boost's block
-		// size. map_init distinguishes the two exhaustion stages: an
-		// implementation allocation failure still throws bad_alloc, while a
-		// refcount/lock failure after the implementation succeeded is rolled
-		// back and reported as -ENOMEM. That return code marks the rollback
-		// window this test exercises.
+		// -ENOMEM: lock/refcount alloc failed after impl succeeded;
+		// bad_alloc means the impl itself did not fit.
 		{
 			bpf_map_handler probe(40, "json_map", observer, attr);
 			try {
 				reached_refcount_failure =
 					probe.map_init(observer) == -ENOMEM;
 			} catch (const boost::interprocess::bad_alloc &) {
-				// The implementation itself did not fit at this
-				// constraint; keep shrinking the reserved window.
+				// Impl did not fit at this constraint.
 			}
 			probe.map_free(observer);
 		}
