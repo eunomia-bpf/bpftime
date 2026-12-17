@@ -27,6 +27,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
     invariants, `DECISIONS.md` reversals, and actual scope/design rather than
     blocking solely over quote provenance or phrasing.
 
+- **2026-12-16: delegate general BPF correctness and performance validation to upstream Linux kernel selftests and standard suites instead of hand-writing large Catch2 tests** (tracking [#1216](https://github.com/eunomia-bpf/bpftime/issues/1216); initial suite PRs #1192, #1218, #1219, #1223, #1190).
+
+  > bpftime 的正确性测试要不要考虑一大部分不要自己写? 性能呢? 看看? 开一个 issue?
+  >
+  > 单元测试是不是说过尽可能拿 linux 内核单元测试承接, 而不是自己写?
+
+  - General BPF ISA, verifier, map semantics, helper behavior, and baseline performance belong in upstream suites (`linux/tools/testing/selftests/bpf` — `verifier` and `test_maps`/`prog_tests`, `bpf_conformance`, unmodified `bcc/libbpf-tools`, and `microsoft/bpf_performance`) rather than duplicating them in `runtime/unit-test/`.
+  - Self-written Catch2 unit tests in `runtime/unit-test/` are reserved strictly for `bpftime`-specific userspace behavior that upstream kernel tests cannot cover (shared-memory layout/recovery, `LD_PRELOAD` / zero-alloc hot-path redlines, dead-owner recovery, cross-process races, Frida/trap attach mechanics) and must stay short and lean.
+
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**
 
   > bpftime 也要和我们这些模板看齐，每个 pr 要求带上作者原话，写在 agent.md 和template和check之类的，另外decisition要求也是作者原话，必须是人类原话，人类原话最前面
