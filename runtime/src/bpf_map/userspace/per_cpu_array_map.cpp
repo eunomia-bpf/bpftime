@@ -53,6 +53,15 @@ void *per_cpu_array_map_impl::elem_lookup(const void *key)
 	});
 }
 
+void *per_cpu_array_map_impl::elem_lookup_on_cpu(const void *key,
+						  uint32_t cpu)
+{
+	if (key == nullptr || *(const uint32_t *)key >= max_ent ||
+	    cpu >= (uint32_t)ncpu)
+		return nullptr;
+	return data_at(*(const uint32_t *)key, cpu);
+}
+
 long per_cpu_array_map_impl::elem_update(const void *key, const void *value,
 					 uint64_t flags)
 {

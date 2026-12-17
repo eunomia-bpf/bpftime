@@ -289,6 +289,27 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 		});
 }
 
+const void *bpf_map_handler::map_lookup_percpu_elem(const void *key,
+						    uint32_t cpu) const
+{
+	// Per-CPU maps take no map_lock on lookup (should_lock is false).
+	shm_write_window_guard shm_window;
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
+		return static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+		return static_cast<per_cpu_hash_map_impl *>(map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return static_cast<lru_per_cpu_hash_map_impl *>(
+			       map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	default:
+		return nullptr;
+	}
+}
+
 long bpf_map_handler::map_update_elem(const void *key, const void *value,
 				      uint64_t flags, bool from_syscall) const
 {
