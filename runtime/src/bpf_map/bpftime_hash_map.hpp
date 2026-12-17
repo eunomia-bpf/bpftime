@@ -128,7 +128,9 @@ template <bool Lru> class basic_bpftime_hash_map {
 	mutable robust_shm_recovering_mutex _stripes[NUM_LOCK_STRIPES];
 	bytes_vec data_buffer;
 
-	// Optional sequence counter and per-slot ages follow the fixed slot pool.
+	// Optional LRU CLOCK metadata following the fixed slot pool, keeping
+	// the existing (N + 1) * uint64_t SHM layout unchanged: slot 0 is the
+	// shared CLOCK hand and slots [1..N] hold per-slot ref flags (0/1).
 	uint64_t *lru_data() const noexcept
 	{
 		return reinterpret_cast<uint64_t *>(raw(
@@ -136,10 +138,12 @@ template <bool Lru> class basic_bpftime_hash_map {
 	}
 	void touch(size_t idx) const noexcept
 	{
-		if constexpr (Lru)
-			__atomic_store_n(lru_data() + 1 + idx,
-				__atomic_add_fetch(lru_data(), 1, __ATOMIC_RELAXED),
-				__ATOMIC_RELAXED);
+		if constexpr (Lru) {
+			uint64_t *r = lru_data() + 1 + idx;
+			if (!__atomic_load_n(r, __ATOMIC_RELAXED))
+				__atomic_store_n(r, uint64_t(1),
+						 __ATOMIC_RELAXED);
+		}
 	}
 
 	uint8_t *raw(size_t off) const noexcept
@@ -289,20 +293,47 @@ template <bool Lru> class basic_bpftime_hash_map {
 		return 0L;
 	}
 
+	// 1-bit CLOCK from lru_data()[0]: a cold slot (0) on a filled entry is
+	// the immediate victim (O(1) under steady streaming); a hot slot (1)
+	// earns one second chance. Bounded at two revolutions; one revolution
+	// without a filled slot returns ENOMEM (dead-writer leaked pool).
 	long evict_oldest(bool blocking)
 	{
+		const size_t n = _max_element_count;
+		if (n == 0)
+			return errno = ENOMEM, -1;
+		uint64_t *meta = lru_data();
+		uint64_t *refs = meta + 1;
+		const uint64_t start =
+			__atomic_fetch_add(meta, 1, __ATOMIC_RELAXED);
 		uint32_t victim = END_IDX, generation = 0;
-		uint64_t oldest = UINT64_MAX;
-		for (size_t i = 0; i < _max_element_count; ++i) {
-			uint32_t state = load_state(i);
-			if ((state & 3U) != SLOT_FILLED)
-				continue;
-			uint64_t age = __atomic_load_n(lru_data() + 1 + i, __ATOMIC_RELAXED);
-			if (age < oldest) {
-				oldest = age;
-				victim = i;
-				generation = state;
+		bool saw_filled = false;
+		for (size_t scanned = 0, i = start % n; scanned < 2 * n;
+		     ++scanned, i = (i + 1 == n ? 0 : i + 1)) {
+			// The second revolution takes the first filled slot
+			// whatever its flag, so lookups that re-set flags
+			// during the sweep cannot make a full-map insert fail.
+			if (scanned >= n ||
+			    !__atomic_load_n(refs + i, __ATOMIC_RELAXED)) {
+				uint32_t state = load_state(i);
+				if ((state & 3U) == SLOT_FILLED) {
+					victim = i;
+					generation = state;
+					if (scanned > 0)
+						__atomic_store_n(meta,
+							start + scanned + 1,
+							__ATOMIC_RELAXED);
+					break;
+				}
+			} else {
+				__atomic_store_n(refs + i, uint64_t(0),
+						 __ATOMIC_RELAXED);
+				if (!saw_filled &&
+				    (load_state(i) & 3U) == SLOT_FILLED)
+					saw_filled = true;
 			}
+			if (scanned + 1 == n && !saw_filled)
+				break;
 		}
 		if (victim == END_IDX)
 			return errno = ENOMEM, -1;
@@ -487,7 +518,9 @@ template <bool Lru> class basic_bpftime_hash_map {
 				__atomic_store_n(&slot(claim)->next_idx, head,
 						 __ATOMIC_RELAXED);
 				if constexpr (Lru)
-					touch(claim);
+					__atomic_store_n(lru_data() + 1 + claim,
+							 uint64_t(0),
+							 __ATOMIC_RELAXED);
 				store_state(claim,
 					    ((gen + 1U) << 2) | SLOT_FILLED);
 				__atomic_store_n(&bh->head_idx, claim,
