@@ -1759,8 +1759,12 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 	SPDLOG_DEBUG("tail call helper: calling prog fd {}", to_call_fd);
 
 	if (bpftime_is_prog_fd(to_call_fd)) {
-		constexpr uint32_t MAX_TAIL_CALL_CNT = 32;
-		if (current_tail_call_depth >= MAX_TAIL_CALL_CNT) {
+		// Keep the kernel-compatible 32-call cap on foreground workload
+		// threads, and allow 128 tail calls on out-of-process collector
+		// threads (software perf sampling / async tail-call drain).
+		const uint32_t max_tail_call_cnt =
+			bpftime::current_perf_sample_override ? 128u : 32u;
+		if (current_tail_call_depth >= max_tail_call_cnt) {
 			SPDLOG_ERROR("tail call depth limit exceeded");
 			return -1;
 		}
