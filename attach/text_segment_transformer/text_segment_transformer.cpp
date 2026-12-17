@@ -239,12 +239,6 @@ syscall_hooker_cxx(int64_t sys_nr, int64_t arg1, int64_t arg2, int64_t arg3,
 }
 
 #if defined(__x86_64__)
-static bool is_memory_syscall(int64_t sysno)
-{
-	return sysno == __NR_mmap || sysno == __NR_munmap ||
-	       sysno == __NR_mremap || sysno == __NR_brk;
-}
-
 static bool is_accumulator_register(unsigned reg)
 {
 	return reg == X86_REG_RAX || reg == X86_REG_EAX || reg == X86_REG_AX ||
@@ -353,8 +347,12 @@ static inline bool rewrite_segment(uint8_t *code, size_t len, int perm)
 				uint8_t *curr_pos =
 					(uint8_t *)(uintptr_t)curr_insn->address;
 				if (use_low_trampoline) {
+					// Only a syscall whose number is a known
+					// immediate can be sent to its slot; any
+					// other one is left as a native syscall.
 					if (candidate.immediate == nullptr ||
-					    !is_memory_syscall(candidate.sysno)) {
+					    candidate.sysno < 0 ||
+					    candidate.sysno >= NR_syscalls) {
 						candidate = {};
 						continue;
 					}
