@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-16: use approximate 1-bit CLOCK eviction in `LRU_HASH` while keeping the existing `(N + 1) * uint64_t` SHM layout unchanged** (#1246; refines #1136).
+
+  > 没必要吧. 和 Linux 内核的近似 LRU 思路一致，并发吞吐高得多可以, 但是能不能不要改布局
+
+  - Replaces `basic_bpftime_hash_map<true>`'s `O(N)` eviction scan and shared atomic lookup counter with 1-bit second-chance CLOCK eviction matching Linux `BPF_MAP_TYPE_LRU_HASH`, reusing `lru_data()[0]` as the CLOCK hand and `lru_data()[1 + idx]` as each slot's `0`/`1` reference flag so the shared-memory `data_buffer` size and offsets stay byte-for-byte identical to `master`.
+
 - **2026-12-16: do not block pull requests over requirement-quote links or question phrasing**
 
   > 你通知一下 eunomia bof 巡检 agent, 过于严格, 原话和需求不需要这样卡.
