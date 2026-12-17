@@ -366,6 +366,46 @@ static int check_batch(void)
 	attr.batch.values = 0;
 	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
 	printf("lpm_del_ret=%d\nlpm_del_count=%u\n", ret, attr.batch.count);
+	/* BPF_MAP_LOOKUP_BATCH is non-destructive: the first page returns its
+	 * count and the resume key in out_batch; continuing past the last
+	 * element still returns the final partial batch in count and ENOENT. */
+	int lb_fd = map_create(BPF_MAP_TYPE_HASH, sizeof(unsigned int),
+			       sizeof(unsigned long long), 4, 0);
+	for (unsigned int k = 1; k <= 3; k++) {
+		unsigned long long lv = k * 100ULL;
+		map_update(lb_fd, &k, &lv, 0);
+	}
+	unsigned int lb_keys[4] = { 0 }, lb_cursor = 0;
+	unsigned long long lb_vals[4] = { 0 };
+	memset(&attr, 0, sizeof(attr));
+	attr.batch.map_fd = lb_fd;
+	attr.batch.keys = (unsigned long)lb_keys;
+	attr.batch.values = (unsigned long)lb_vals;
+	attr.batch.out_batch = (unsigned long)&lb_cursor;
+	attr.batch.count = 2;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
+	printf("lookup0_ret=%d\nlookup0_count=%u\n", ret, attr.batch.count);
+	attr.batch.in_batch = (unsigned long)&lb_cursor;
+	attr.batch.keys = (unsigned long)(lb_keys + 2);
+	attr.batch.values = (unsigned long)(lb_vals + 2);
+	attr.batch.count = 4;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
+	printf("lookup1_ret=%d\nlookup1_errno=%d\nlookup1_count=%u\n",
+	       ret, ret == 0 ? 0 : errno, attr.batch.count);
+	unsigned int lookup_pairs = 0;
+	for (unsigned int i = 0; i < 3; i++)
+		lookup_pairs += lb_vals[i] == lb_keys[i] * 100ULL;
+	printf("lookup_pairs=%u\n", lookup_pairs);
+	/* A NULL out_batch fails with EFAULT after the page is copied. */
+	attr.batch.in_batch = 0;
+	attr.batch.out_batch = 0;
+	attr.batch.count = 2;
+	errno = 0;
+	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
+	printf("lookup_nullout_ret=%d\nlookup_nullout_errno=%d\n", ret,
+	       ret == 0 ? 0 : errno);
 	return 0;
 }
 

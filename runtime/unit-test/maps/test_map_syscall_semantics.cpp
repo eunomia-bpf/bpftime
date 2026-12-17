@@ -301,6 +301,17 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "del_part_count") == 1);
 	REQUIRE(field(result.fields, "lpm_del_ret") == 0);
 	REQUIRE(field(result.fields, "lpm_del_count") == 2);
+	// BPF_MAP_LOOKUP_BATCH walks the map without mutating it: the first
+	// page fills its count, then resuming via out_batch returns the last
+	// element in count with ENOENT, and every key/value pair stays intact.
+	REQUIRE(field(result.fields, "lookup0_ret") == 0);
+	REQUIRE(field(result.fields, "lookup0_count") == 2);
+	REQUIRE(field(result.fields, "lookup1_ret") == -1);
+	REQUIRE(field(result.fields, "lookup1_errno") == ENOENT);
+	REQUIRE(field(result.fields, "lookup1_count") == 1);
+	REQUIRE(field(result.fields, "lookup_pairs") == 3);
+	REQUIRE(field(result.fields, "lookup_nullout_ret") == -1);
+	REQUIRE(field(result.fields, "lookup_nullout_errno") == EFAULT);
 }
 
 TEST_CASE("intercepted bpf() enforces BPF_F_RDONLY/WRONLY across map types",
