@@ -729,52 +729,31 @@ bool bpftime_shm::is_prog_fd(int fd) const
 // Derive program-held map references from the LDDW pseudo map instructions
 // (BPF_LD|BPF_IMM|BPF_DW opcode 0x18, src BPF_PSEUDO_MAP_FD=1 or
 // BPF_PSEUDO_MAP_VALUE=2, map fd in imm) already persisted in each loaded
-// program's shm instruction stream. BPF/close emulation is serialized by
-// the syscall server dispatch lock, and agent processes only read the
-// table; the epoch seqlock additionally rejects scans spanning a session
-// reset (clear_all). After three unstable or missing epoch reads the map
-// stays reserved rather than being released while state is changing.
+// program's shm instruction stream. Only called inside the syscall server
+// under deferred_map_close_mutex.
 bool bpftime_shm::is_map_referenced_by_prog(int fd) const
 {
 	if (manager == nullptr || !is_map_fd(fd))
 		return false;
 	constexpr std::uint8_t lddw_opcode = 0x18;
-	for (int attempt = 0; attempt < 3; attempt++) {
-		auto before = read_stable_epoch_seq();
-		if (before == BPFTIME_EPOCH_SEQ_UNSTABLE ||
-		    before == BPFTIME_EPOCH_SEQ_MISSING) {
-			usleep(50000);
+	for (std::size_t i = 0, n = manager->size(); i < n; i++) {
+		if (!manager->is_allocated((int)i))
 			continue;
-		}
-		bool found = false;
-		for (std::size_t i = 0, n = manager->size(); i < n && !found;
-		     i++) {
-			if (!manager->is_allocated((int)i))
+		const auto *prog = std::get_if<bpftime::bpf_prog_handler>(
+			&manager->get_handler((int)i));
+		if (prog == nullptr)
+			continue;
+		for (std::size_t j = 0; j < prog->insns.size();) {
+			auto insn = prog->insns[j++];
+			if (insn.code != lddw_opcode)
 				continue;
-			const auto *prog =
-				std::get_if<bpftime::bpf_prog_handler>(
-					&manager->get_handler((int)i));
-			if (prog == nullptr)
-				continue;
-			for (std::size_t j = 0; j < prog->insns.size();) {
-				auto insn = prog->insns[j++];
-				if (insn.code != lddw_opcode)
-					continue;
-				if ((insn.src_reg == 1 || insn.src_reg == 2) &&
-				    insn.imm == fd) {
-					found = true;
-					break;
-				}
-				j++; // LDDW occupies a second slot
-			}
+			if ((insn.src_reg == 1 || insn.src_reg == 2) &&
+			    insn.imm == fd)
+				return true;
+			j++; // LDDW occupies a second slot
 		}
-		auto after = read_stable_epoch_seq();
-		if (after != BPFTIME_EPOCH_SEQ_UNSTABLE &&
-		    after != BPFTIME_EPOCH_SEQ_MISSING && after == before)
-			return found;
-		usleep(50000);
 	}
-	return true;
+	return false;
 }
 
 bool bpftime_shm::is_perf_fd(int fd) const
@@ -1239,25 +1218,11 @@ int bpftime_shm::report_shm_exhaustion(int fd)
 	return -ENOMEM;
 }
 
-std::uint64_t bpftime_shm::read_stable_epoch_seq(int max_tries) const
+std::uint64_t bpftime_shm::read_epoch_seq() const noexcept
 {
 	if (!epoch_state)
 		return BPFTIME_EPOCH_SEQ_MISSING;
-	for (int i = 0; i < max_tries; i++) {
-		std::uint64_t a = __atomic_load_n(&epoch_state->epoch_seq,
-						  __ATOMIC_ACQUIRE);
-		if (a & 1U) {
-			// Writer in progress.
-			if (i + 1 < max_tries)
-				usleep(1000);
-			continue;
-		}
-		std::uint64_t b = __atomic_load_n(&epoch_state->epoch_seq,
-						  __ATOMIC_ACQUIRE);
-		if (a == b)
-			return a;
-	}
-	return BPFTIME_EPOCH_SEQ_UNSTABLE;
+	return __atomic_load_n(&epoch_state->epoch_seq, __ATOMIC_ACQUIRE);
 }
 
 std::uint64_t bpftime_shm::begin_new_session()
@@ -1268,12 +1233,12 @@ std::uint64_t bpftime_shm::begin_new_session()
 		reset_server_state();
 		return 0;
 	}
-	// Mark updating (odd).
-	__atomic_add_fetch(&epoch_state->epoch_seq, 1, __ATOMIC_ACQ_REL);
+	// Advance session counter before clearing handlers so lock-free readers
+	// (such as dlopen attach pre-checks) immediately observe a session change;
+	// shm_lifecycle_lock serializes full initialization and handler attach.
+	std::uint64_t seq =
+		__atomic_add_fetch(&epoch_state->epoch_seq, 1, __ATOMIC_ACQ_REL);
 	reset_server_state();
-	// Mark stable (even).
-	std::uint64_t seq = __atomic_add_fetch(&epoch_state->epoch_seq, 1,
-					       __ATOMIC_ACQ_REL);
 	return seq;
 }
 

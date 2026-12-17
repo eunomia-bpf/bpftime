@@ -41,13 +41,10 @@ class shm_lifecycle_lock {
 	int lock_fd = -1;
 };
 
-static constexpr std::uint64_t BPFTIME_EPOCH_SEQ_UNSTABLE = UINT64_MAX;
 static constexpr std::uint64_t BPFTIME_EPOCH_SEQ_MISSING = UINT64_MAX - 1;
 
-// Shared-memory global tracing session version.
-// Use epoch_seq as a simple seqlock:
-// - odd  : server is updating/resetting handlers
-// - even : stable; session_id = epoch_seq / 2
+// Shared-memory global tracing session counter.
+// Monotonically incremented by begin_new_session() under shm_lifecycle_lock.
 struct bpftime_global_epoch_state {
 	std::uint64_t epoch_seq = 0;
 };
@@ -478,12 +475,11 @@ class bpftime_shm {
 	// already-injected agents keep the same mapping.
 	void reset_server_state();
 	// Server-side: start a new session (epoch++) and clear handlers. Returns
-	// the new stable epoch_seq (even).
+	// the new monotonic epoch_seq.
 	std::uint64_t begin_new_session();
-	// Agent/observer: best-effort read a stable epoch_seq (even).
-	// Returns 0 if the epoch object isn't available.
-	// Returns UINT64_MAX if the epoch couldn't be stabilized within max_tries.
-	std::uint64_t read_stable_epoch_seq(int max_tries = 200) const;
+	// Agent/observer: read the current session epoch_seq without sleeping.
+	// Returns BPFTIME_EPOCH_SEQ_MISSING if the epoch object isn't available.
+	std::uint64_t read_epoch_seq() const noexcept;
 	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
 	int vcpu_slot_count() const noexcept
 	{

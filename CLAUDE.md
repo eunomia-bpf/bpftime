@@ -242,7 +242,7 @@ same pull request.
    (`ENABLE_PROBE_WRITE_CHECK`); one-time
    cold TLS/`.bss` identity initialization, and userspace vDSO
    `clock_gettime`). Prefer preallocated fixed-size lock-free atomics (L0, e.g.
-   fixed atomic PID arrays, `epoch_state` seqlock, `ARRAY`, `PERCPU_ARRAY`,
+   fixed atomic PID arrays, `epoch_state` atomic session counter, `ARRAY`, `PERCPU_ARRAY`,
    `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, and lock-free `HASH` / `PERCPU_HASH`
    lookups; per-CPU maps and primary hash/array/bloom maps must never use a
    global `map_lock`). All host cross-process shared-memory lock primitives,

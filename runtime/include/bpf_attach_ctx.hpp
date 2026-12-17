@@ -276,7 +276,7 @@ public:
 
 private:
 	mutable std::mutex ctx_mutex;
-	// Stable shm epoch_seq last seen (even). Used to detect session switch and
+	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
 	int destroy_instantiated_attach_link_unlocked(int link_id);
