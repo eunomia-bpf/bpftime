@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-16: do not block pull requests over requirement-quote links or question phrasing**
+
+  > 你通知一下 eunomia bof 巡检 agent, 过于严格, 原话和需求不需要这样卡.
+
+  - A verbatim human quote in `## Requirement Source (Verbatim Human Quote)`
+    does not require a public GitHub issue, discussion, or comment link, and a
+    quote phrased as a question still counts when the pull request implements
+    it.
+  - Reviewers should judge pull requests on code correctness, tests, safety
+    invariants, `DECISIONS.md` reversals, and actual scope/design rather than
+    blocking solely over quote provenance or phrasing.
+
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**
 
   > bpftime 也要和我们这些模板看齐，每个 pr 要求带上作者原话，写在 agent.md 和template和check之类的，另外decisition要求也是作者原话，必须是人类原话，人类原话最前面
