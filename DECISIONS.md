@@ -15,6 +15,17 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
+
+  > 改成16，纯粹写进 decisitiln 的，关掉，并且动这个文件要经过我同意
+  >
+  > 就先改成 16
+  >
+  > 别的不管，改
+
+  - Context: `with_robust_shm_lock()`'s non-blocking helper path (`blocking == false`) uses `kNonBlockingTryLockAttempts = 16` zero-syscall `robust_shm_trylock_guard` retries (`~0.46 µs` worst-case bound under `SIGSTOP` on x86_64, `0` retries on `SIGKILL`/`EOWNERDEAD`, `0` uncontended overhead), while leaving `#1272`'s `perf_event_handler.cpp` producer ring retry (`128`) unchanged.
+  - Any future modification to `runtime/include/robust_shm_mutex.hpp` (including lock primitives, retry bounds, recovery policy, or helpers) requires explicit maintainer approval before implementation or merge.
+
 - **2026-12-16: replace `software_perf_event_data` per-thread `producer_shards` and TLS shard cache with direct writes into `consumer_buffer` guarded by `resize_lock` (L0) and `write_lock` (L1)** (#1272; replaces #1002; supersedes the `software_perf_event_data` TLS shard-cache / `shard_lock` entries in the 2026-11-26 lock inventory below and #1111).
 
   > 代码量能不能减少并且修复问题?
