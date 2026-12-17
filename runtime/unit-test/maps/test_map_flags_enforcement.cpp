@@ -587,3 +587,52 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY on queue, stack, a
 		manager->clear_id_at(fd, segment);
 	segment.destroy_ptr(manager);
 }
+
+TEST_CASE("queue and stack map creation rejects kernel-invalid attributes",
+	  "[map_flags]")
+{
+	const std::string shm_name =
+		"_MAP_HANDLER_QUEUE_STACK_CREATE_TEST_" +
+		std::to_string(getpid());
+	::shm_remove remover(shm_name.c_str());
+	managed_shared_memory segment(create_only, shm_name.c_str(), 8 << 20);
+	auto *manager = segment.construct<handler_manager>(
+		"_queue_stack_create_manager")(segment, MIN_MAX_FD_COUNT);
+
+	const int fd = 20;
+	// set_handler runs bpf_map_handler::map_init and returns its result:
+	// a positive fd on success, a negative errno when the kernel's
+	// queue_stack_map_alloc_check() would reject the attributes.
+	auto try_create = [&](bpftime::bpf_map_type t, uint32_t ksz,
+			      uint32_t vsz, uint32_t max_ents,
+			      uint64_t mflags) {
+		return manager->set_handler(
+			fd,
+			bpf_map_handler(fd, (int)t, ksz, vsz, max_ents,
+					mflags, "qs_create", segment),
+			segment);
+	};
+
+	for (auto mtype : { bpftime::bpf_map_type::BPF_MAP_TYPE_QUEUE,
+			    bpftime::bpf_map_type::BPF_MAP_TYPE_STACK }) {
+		REQUIRE(try_create(mtype, 4, sizeof(int), 8, 0) == -EINVAL);
+		REQUIRE(try_create(mtype, 0, 0, 8, 0) == -EINVAL);
+		REQUIRE(try_create(mtype, 0, sizeof(int), 0, 0) == -EINVAL);
+		REQUIRE(try_create(mtype, 0, sizeof(int), 8,
+				   BPF_F_NO_PREALLOC) == -EINVAL);
+		REQUIRE(try_create(mtype, 0, sizeof(int), 8,
+				   BPF_F_RDONLY | BPF_F_WRONLY) == -EINVAL);
+		// A valid keyless map is still created, but plain delete is
+		// unsupported: elements leave through pop only, so delete is
+		// EINVAL like the kernel.
+		REQUIRE(try_create(mtype, 0, sizeof(int), 8, 0) == fd);
+		auto &keyless =
+			std::get<bpf_map_handler>((*manager)[fd]);
+		errno = 0;
+		REQUIRE(keyless.map_delete_elem(nullptr, true) == -1);
+		REQUIRE(errno == EINVAL);
+		manager->clear_id_at(fd, segment);
+	}
+
+	segment.destroy_ptr(manager);
+}
