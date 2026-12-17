@@ -91,6 +91,8 @@ class software_perf_event_sampler {
 		} guard{ busy_ };
 
 		(void)drain_async_tail_calls_locked();
+		if (!entries_.empty())
+			drain_samples();
 		const auto now = std::chrono::steady_clock::now();
 		if (has_polled_ && now - last_poll_ < std::chrono::milliseconds(5))
 			return;
@@ -851,7 +853,7 @@ class software_perf_event_sampler {
 		const size_t n_entries = entries_.size();
 		if (n_entries == 0)
 			return;
-		const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+		static const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 		const size_t per_entry = std::max<size_t>(4, MAX_SAMPLES_PER_POLL / n_entries);
 		const size_t start = drain_cursor_ % n_entries;
 		drain_cursor_ = (start + 1) % n_entries;
