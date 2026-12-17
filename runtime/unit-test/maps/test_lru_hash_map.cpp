@@ -11,6 +11,7 @@
 #include "../common_def.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <array>
 #include <cstring>
 #include <cerrno>
 #include <cstdlib>
@@ -247,6 +248,31 @@ TEST_CASE("LRU Hash Map Capacity Limits", "[lru_hash][capacity]")
 		cur = next;
 	}
 	REQUIRE(visited == small_capacity);
+
+	SECTION("Large keys (>64 bytes) evict cleanly without heap allocation")
+	{
+		constexpr size_t large_key_size = 96;
+		lru_hash_map_impl big_map(shm, 4, large_key_size,
+					  sizeof(uint64_t));
+		auto make_key = [](uint64_t id) {
+			std::array<uint8_t, large_key_size> k{};
+			std::memcpy(k.data(), &id, sizeof(id));
+			k[large_key_size - 1] = static_cast<uint8_t>(id ^ 0x5a);
+			return k;
+		};
+		for (uint64_t i = 0; i < 6; ++i) {
+			auto k = make_key(i);
+			uint64_t v = i * 100 + 7;
+			REQUIRE(big_map.elem_update(k.data(), &v,
+						    BPF_NOEXIST) == 0);
+		}
+		auto k0 = make_key(0);
+		auto k5 = make_key(5);
+		REQUIRE(big_map.elem_lookup(k0.data()) == nullptr);
+		void *found = big_map.elem_lookup(k5.data());
+		REQUIRE(found != nullptr);
+		REQUIRE(*static_cast<uint64_t *>(found) == 507);
+	}
 }
 
 TEST_CASE("LRU Hash Map Iteration", "[lru_hash][iterator]")
