@@ -539,22 +539,32 @@ std::pair<int, int> create_counting_perf_prog(const char *name)
 		{ .type = BPF_MAP_TYPE_ARRAY,
 		  .key_size = 4,
 		  .value_size = 8,
-		  .max_ents = 2 });
+		  .max_ents = 4 });
 	REQUIRE(map_fd >= 0);
 	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
 		return ebpf_inst{ c, d, s, o, i };
 	};
 	const std::vector<ebpf_inst> prog = {
 		mk(0x85, 0, 0, 0, 14),  mk(0xbf, 6, 0, 0, 0),
+		mk(0x85, 0, 0, 0, 5),   mk(0xbf, 7, 0, 0, 0),
 		mk(0x62, 10, 0, -4, 0), mk(0x18, 1, 1, 0, map_fd),
 		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
 		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
-		mk(0x15, 0, 0, 2, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
 		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
 		mk(0x62, 10, 0, -4, 1), mk(0x18, 1, 1, 0, map_fd),
 		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
 		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
 		mk(0x15, 0, 0, 1, 0),   mk(0x7b, 0, 6, 0, 0),
+		mk(0x62, 10, 0, -4, 2), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x55, 3, 0, 1, 0),   mk(0x7b, 0, 7, 0, 0),
+		mk(0x62, 10, 0, -4, 3), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 1, 0),   mk(0x7b, 0, 7, 0, 0),
 		mk(0xb7, 0, 0, 0, 0),   mk(0x95, 0, 0, 0, 0),
 	};
 	int prog_fd = bpftime_progs_create(-1, prog.data(), prog.size(), name,
@@ -784,6 +794,59 @@ TEST_CASE("Out-of-process software perf_event sampler captures real child sample
 		sampler.poll();
 	}
 	REQUIRE(*cnt == frozen);
+}
+
+TEST_CASE("Software perf_event sampler propagates kernel PERF_SAMPLE_TIME to bpf_ktime_get_ns",
+	  "[perf_event][software_perf_event]")
+{
+	if (int64_t r = probe_unprivileged_perf_open(); r < 0)
+		SKIP("Kernel denied unprivileged perf_event_open (errno=" +
+		     std::to_string(-r) + ")");
+
+	scoped_perf_shm env("SoftwarePerfSampleTimeShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		volatile uint64_t acc = 0;
+		for (;;)
+			acc = acc * 1664525ULL + 1013904223ULL;
+		_exit(0);
+	}
+	env.child = child;
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_perf_ts");
+	int pfd = bpftime_add_software_perf_event(0, 0, PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 200, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	sampler.poll(); // attach perf_event fd for child
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+	struct timespec ts {};
+	REQUIRE(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	const uint64_t before_poll_ns =
+		static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+		static_cast<uint64_t>(ts.tv_nsec);
+	sampler.poll(); // drain accumulated batch in one poll
+
+	uint32_t k0 = 0, k2 = 2, k3 = 3;
+	auto *cnt = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k0));
+	auto *first_ts = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k2));
+	auto *last_ts = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &k3));
+	REQUIRE(cnt != nullptr);
+	REQUIRE(first_ts != nullptr);
+	REQUIRE(last_ts != nullptr);
+	REQUIRE(*cnt >= 4);
+	REQUIRE(*first_ts > 0);
+	REQUIRE(*first_ts < before_poll_ns);
+	REQUIRE(*last_ts > *first_ts);
+	REQUIRE(*last_ts - *first_ts >= 5000000ULL);
 }
 
 TEST_CASE("parse_proc_stat_cpu_ticks handles comm containing ')' and spaces",
