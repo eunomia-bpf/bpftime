@@ -249,7 +249,11 @@ template <bool Lru> class basic_bpftime_hash_map {
 		bool saw_filled = false;
 		for (size_t scanned = 0, i = start % n; scanned < 2 * n;
 		     ++scanned, i = (i + 1 == n ? 0 : i + 1)) {
-			if (!__atomic_load_n(refs + i, __ATOMIC_RELAXED)) {
+			// The second revolution takes the first filled slot
+			// whatever its flag, so lookups that re-set flags
+			// during the sweep cannot make a full-map insert fail.
+			if (scanned >= n ||
+			    !__atomic_load_n(refs + i, __ATOMIC_RELAXED)) {
 				uint32_t state = load_state(i);
 				if ((state & 3U) == SLOT_FILLED) {
 					victim = i;

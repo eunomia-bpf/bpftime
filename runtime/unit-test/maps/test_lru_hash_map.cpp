@@ -16,6 +16,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <set>
+#include <atomic>
+#include <thread>
 #include "linux/bpf.h"
 
 using namespace boost::interprocess;
@@ -411,3 +413,36 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 	}
 }
 #endif
+
+TEST_CASE("LRU CLOCK eviction succeeds while lookups re-set reference flags",
+	  "[lru_hash][capacity]")
+{
+	const test_shm_name shm_name("LRUClockConcurrentTouchShm");
+	shm_cleanup cleanup(shm_name);
+	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
+	for (uint32_t cap : { 1U, 2U }) {
+		lru_hash_map_impl m(shm, cap, sizeof(uint32_t), sizeof(uint64_t));
+		uint64_t v = 1;
+		for (uint32_t k = 0; k < cap; ++k)
+			REQUIRE(m.elem_update(&k, &v, BPF_ANY) == 0);
+		std::atomic<uint32_t> last{ cap - 1 };
+		std::atomic<bool> stop{ false };
+		// Keep every live key hot so the sweep keeps finding set flags.
+		std::thread toucher([&] {
+			while (!stop.load(std::memory_order_relaxed))
+				for (uint32_t d = 0, l = last.load(); d < cap; ++d) {
+					uint32_t k = l - d;
+					(void)m.elem_lookup(&k);
+				}
+		});
+		size_t failed = 0;
+		for (uint32_t k = cap; k < cap + 200000; ++k) {
+			failed += m.elem_update(&k, &v, BPF_ANY) != 0;
+			last.store(k, std::memory_order_relaxed);
+		}
+		stop = true;
+		toucher.join();
+		INFO("capacity " << cap);
+		REQUIRE(failed == 0);
+	}
+}
