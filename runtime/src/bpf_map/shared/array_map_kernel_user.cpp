@@ -103,13 +103,16 @@ const kernel_array_local *resolve_kernel_array(shm_map_slot slot, int km_id,
 		err_out);
 }
 
+// Kernel BPF_F_MMAPABLE arrays lay elements out every round_up(value_size, 8)
+// bytes (kernel/bpf/arraymap.c), the same stride the mapping is sized with.
 uint8_t *mmap_elem_ptr(const kernel_array_local &local,
 		       const void *key) noexcept
 {
 	const auto k = *static_cast<const uint32_t *>(key);
 	return k < local.max_entries ?
 		       static_cast<uint8_t *>(local.mmap_ptr) +
-			       static_cast<size_t>(k) * local.value_size :
+			       static_cast<size_t>(k) *
+				       roundup(local.value_size, 8) :
 		       nullptr;
 }
 } // namespace
