@@ -193,6 +193,50 @@ static int trigger_synthetic_file_caching(void)
 	return 0;
 }
 
+static int fd_is_eventfd(int fd)
+{
+	char link_path[64];
+	char target[128];
+	snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+	ssize_t len = readlink(link_path, target, sizeof(target) - 1);
+	if (len < 0)
+		return 0;
+	target[len] = 0;
+	return strcmp(target, "anon_inode:[eventfd]") == 0;
+}
+
+static int check_perf_dummy_passthrough(void)
+{
+	struct perf_event_attr dummy;
+	memset(&dummy, 0, sizeof(dummy));
+	dummy.type = PERF_TYPE_SOFTWARE;
+	dummy.size = sizeof(dummy);
+	dummy.config = PERF_COUNT_SW_DUMMY;
+	dummy.ksymbol = 1;
+
+	int dummy_fd = syscall(__NR_perf_event_open, &dummy, -1, 0, -1, 0);
+	if (dummy_fd >= 0) {
+		int is_mock = fd_is_eventfd(dummy_fd);
+		close(dummy_fd);
+		if (is_mock)
+			return 21;
+	}
+
+	struct perf_event_attr bpf_out;
+	memset(&bpf_out, 0, sizeof(bpf_out));
+	bpf_out.type = PERF_TYPE_SOFTWARE;
+	bpf_out.size = sizeof(bpf_out);
+	bpf_out.config = PERF_COUNT_SW_BPF_OUTPUT;
+	bpf_out.sample_type = PERF_SAMPLE_RAW;
+
+	int out_fd = syscall(__NR_perf_event_open, &bpf_out, -1, 0, -1, 0);
+	if (out_fd < 0)
+		return 22;
+	int ok = fd_is_eventfd(out_fd);
+	close(out_fd);
+	return ok ? 0 : 23;
+}
+
 static int trigger_perf_mmap(void)
 {
 	struct perf_event_attr attr;
@@ -347,6 +391,9 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "perf-mmap") == 0) {
 		return trigger_perf_mmap();
+	}
+	if (strcmp(argv[1], "perf-dummy") == 0) {
+		return check_perf_dummy_passthrough();
 	}
 	if (strcmp(argv[1], "check-sigusr1") == 0) {
 		return check_sigusr1_default();
