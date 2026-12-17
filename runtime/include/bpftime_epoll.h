@@ -39,6 +39,7 @@ typedef int64_t __s64;
 typedef off_t off64_t;
 
 enum perf_event_type {
+	PERF_RECORD_LOST = 2,
 	PERF_RECORD_SAMPLE = 9,
 };
 
