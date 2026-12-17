@@ -2575,6 +2575,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		  helper_entry(BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user),
 		  helper_entry(BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval),
 		  helper_entry(BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str),
+		  helper_entry(BPF_FUNC_probe_read_kernel_str, "bpf_probe_read_kernel_str", bpf_probe_read_str),
 		  helper_entry(BPF_FUNC_probe_read_str, "bpf_probe_str", bpf_probe_read_str),
 		  helper_entry(BPF_FUNC_get_stack, "bpf_get_stack", bpftime_get_stack),
 		  helper_entry(BPF_FUNC_get_stackid, "bpf_get_stackid", bpftime_get_stackid),
