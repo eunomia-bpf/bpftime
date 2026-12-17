@@ -79,7 +79,6 @@ set(TEST_SOURCES
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
     test_software_perf_event.cpp
-    test_software_perf_event_cache.cpp
     test_ringbuf_tail_wrap.cpp
     test_epoll.cpp
     test_unregistered_helper.cpp

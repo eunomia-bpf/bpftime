@@ -4,10 +4,12 @@
 #include "bpftime_shm.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "common_def.hpp"
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#include "perf_event_sampler.hpp"
+#if defined(__linux__)
 #include <csignal>
 #include <sys/wait.h>
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "perf_event_sampler.hpp"
 #endif
 #include <array>
 #include <atomic>
@@ -235,7 +237,7 @@ void copy_from_perf_ring(uint8_t *base, size_t ring_size, uint64_t offset,
 }
 } // namespace
 
-TEST_CASE("Software perf event buffers shard concurrent producers by thread",
+TEST_CASE("Software perf event direct buffer serializes concurrent producers non-blockingly",
 	  "[perf_event][software_perf_event]")
 {
 	const std::string shared_memory_name =
@@ -257,7 +259,10 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 
 	constexpr int producer_count = 4;
 	constexpr int events_per_producer = 256;
+	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
 	std::atomic<bool> start{ false };
+	std::atomic<int> accepted_count{ 0 };
+	std::atomic<int> busy_count{ 0 };
 	std::atomic<bool> output_failed{ false };
 	std::vector<std::thread> producers;
 	producers.reserve(producer_count);
@@ -269,8 +274,16 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 			for (int sequence = 0; sequence < events_per_producer;
 			     sequence++) {
 				event_payload payload{ producer, sequence };
-				if (perf->output_data(&payload,
-						      sizeof(payload)) != 0) {
+				errno = 0;
+				const int ret = perf->output_data(
+					&payload, sizeof(payload));
+				if (ret == 0) {
+					accepted_count.fetch_add(
+						1, std::memory_order_relaxed);
+				} else if (ret == -1 && errno == EBUSY) {
+					busy_count.fetch_add(
+						1, std::memory_order_relaxed);
+				} else {
 					output_failed.store(
 						true,
 						std::memory_order_release);
@@ -284,24 +297,14 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 		producer.join();
 	}
 	REQUIRE_FALSE(output_failed.load(std::memory_order_acquire));
+	const int accepted = accepted_count.load(std::memory_order_acquire);
+	const int busy = busy_count.load(std::memory_order_acquire);
+	REQUIRE(accepted > 0);
+	REQUIRE(accepted + busy == producer_count * events_per_producer);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() - skips_before ==
+		static_cast<uint64_t>(busy));
 
 	REQUIRE(perf->has_data());
-	// Shards of exited threads are only reclaimed once every
-	// `software_perf_event_reclaim_drain_interval` (64) drains, and a joined
-	// thread can still answer `tgkill` until the kernel reaps it, so retry a
-	// few reclamation rounds instead of relying on a single one.
-	bool shards_reclaimed = false;
-	for (int round = 0; round < 32 && !shards_reclaimed; round++) {
-		for (int i = 0; i < 64; i++) {
-			REQUIRE(perf->has_data());
-		}
-		shards_reclaimed = perf->producer_shards.empty();
-		if (!shards_reclaimed) {
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(10));
-		}
-	}
-	REQUIRE(shards_reclaimed);
 
 	auto *header = (perf_event_mmap_page *)raw_buffer;
 	auto *base = (uint8_t *)raw_buffer + getpagesize();
@@ -311,7 +314,21 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 
 	std::vector<int> seen(producer_count * events_per_producer, 0);
 	int record_count = 0;
+	uint64_t lost_reported = 0;
 	while (tail < head) {
+		perf_event_header record_header;
+		copy_from_perf_ring(base, ring_size, tail, &record_header,
+				    sizeof(record_header));
+		if (record_header.type == PERF_RECORD_LOST) {
+			bpftime::perf_sample_lost lost_rec;
+			REQUIRE(record_header.size == sizeof(lost_rec));
+			copy_from_perf_ring(base, ring_size, tail, &lost_rec,
+					    sizeof(lost_rec));
+			REQUIRE(lost_rec.lost > 0);
+			lost_reported += lost_rec.lost;
+			tail += record_header.size;
+			continue;
+		}
 		bpftime::perf_sample_raw sample;
 		copy_from_perf_ring(base, ring_size, tail, &sample,
 				    sizeof(sample));
@@ -335,9 +352,11 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 		tail += sample.header.size;
 	}
 
-	REQUIRE(record_count == producer_count * events_per_producer);
+	REQUIRE(record_count == accepted);
+	REQUIRE(lost_reported + perf->pending_lost_records() ==
+		static_cast<uint64_t>(busy));
 	for (int count : seen) {
-		REQUIRE(count == 1);
+		REQUIRE(count <= 1);
 	}
 
 	constexpr size_t max_payload_size =
@@ -345,11 +364,16 @@ TEST_CASE("Software perf event buffers shard concurrent producers by thread",
 		sizeof(bpftime::perf_sample_raw) - (sizeof(uint64_t) - 1);
 	std::vector<uint8_t> boundary_payload(max_payload_size + 1);
 	const uint64_t head_before_boundary = header->data_head;
+	const uint64_t pending_before_boundary = perf->pending_lost_records();
 	REQUIRE(perf->output_data(boundary_payload.data(), max_payload_size) ==
 		0);
 	REQUIRE(perf->has_data());
+	REQUIRE(perf->pending_lost_records() == 0);
+	const size_t lost_bytes =
+		pending_before_boundary > 0 ? sizeof(bpftime::perf_sample_lost) :
+					      0;
 	REQUIRE(header->data_head - head_before_boundary ==
-		aligned_perf_record_size(max_payload_size));
+		lost_bytes + aligned_perf_record_size(max_payload_size));
 	errno = 0;
 	REQUIRE(perf->output_data(boundary_payload.data(),
 				  boundary_payload.size()) == -1);
@@ -1089,6 +1113,123 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	REQUIRE(buffer.get_header_ref().data_tail == 77);
 	REQUIRE(grown[page] == 0x35);
 	REQUIRE(grown[5 * page - 1] == 0);
+}
+
+TEST_CASE("Software perf event skips held lock, writes across fork, and recovers EOWNERDEAD",
+	  "[perf_event][software_perf_event]")
+{
+	const std::string name =
+		"PerfDirectLockTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, name.c_str(),
+		4 * 1024 * 1024);
+	auto *perf = shm.construct<bpftime::software_perf_event_data>("perf")(
+		0, 0, 0, shm);
+	REQUIRE(perf != nullptr);
+	const size_t ring_size = 64 * 1024;
+	void *raw = perf->ensure_mmap_buffer(getpagesize() + ring_size);
+	REQUIRE(raw != nullptr);
+
+	// 1. Contended write_lock must return -1/EBUSY, count skip + lost_records.
+	REQUIRE(perf->write_lock.lock("test-hold"));
+	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
+	event_payload skipped{ 0, 0 };
+	errno = 0;
+	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -1);
+	REQUIRE(errno == EBUSY);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before + 1);
+	REQUIRE(perf->pending_lost_records() == 1);
+	perf->write_lock.unlock();
+
+	// 2. Parent and forked child write directly; first write emits PERF_RECORD_LOST.
+	event_payload p1{ 1, 10 };
+	REQUIRE(perf->output_data(&p1, sizeof(p1)) == 0);
+	REQUIRE(perf->pending_lost_records() == 0);
+	pid_t writer = fork();
+	REQUIRE(writer >= 0);
+	if (writer == 0) {
+		event_payload p2{ 2, 20 };
+		_exit(perf->output_data(&p2, sizeof(p2)) == 0 ? 0 : 1);
+	}
+	int status = 0;
+	REQUIRE(waitpid(writer, &status, 0) == writer);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+
+	// 3. SIGKILLed owner holding write_lock triggers EOWNERDEAD recovery.
+	auto kill_child_holding = [&](auto hold_fn) {
+		int ready[2];
+		REQUIRE(pipe(ready) == 0);
+		pid_t victim = fork();
+		REQUIRE(victim >= 0);
+		if (victim == 0) {
+			close(ready[0]);
+			if (!hold_fn())
+				_exit(2);
+			char ok = 1;
+			if (write(ready[1], &ok, 1) != 1)
+				_exit(3);
+			close(ready[1]);
+			for (;;)
+				pause();
+		}
+		close(ready[1]);
+		char ok = 0;
+		REQUIRE(read(ready[0], &ok, 1) == 1);
+		close(ready[0]);
+		REQUIRE(kill(victim, SIGKILL) == 0);
+		REQUIRE(waitpid(victim, &status, 0) == victim);
+		REQUIRE(WIFSIGNALED(status));
+	};
+	kill_child_holding([&]() { return perf->write_lock.lock("victim"); });
+
+	event_payload p3{ 3, 30 };
+	REQUIRE(perf->output_data(&p3, sizeof(p3)) == 0);
+	REQUIRE(perf->has_data());
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == raw);
+
+	auto *hdr = static_cast<perf_event_mmap_page *>(raw);
+	auto *base = static_cast<uint8_t *>(raw) + getpagesize();
+	const size_t rec_sz = aligned_perf_record_size(sizeof(event_payload));
+	REQUIRE(hdr->data_head - hdr->data_tail ==
+		sizeof(bpftime::perf_sample_lost) + 3 * rec_sz);
+	bpftime::perf_sample_lost lost_rec{};
+	copy_from_perf_ring(base, ring_size, hdr->data_tail, &lost_rec,
+			    sizeof(lost_rec));
+	REQUIRE(lost_rec.header.type == PERF_RECORD_LOST);
+	REQUIRE(lost_rec.header.size == sizeof(lost_rec));
+	REQUIRE(lost_rec.lost == 1);
+	for (int i = 0; i < 3; ++i) {
+		event_payload got{};
+		copy_from_perf_ring(
+			base, ring_size,
+			hdr->data_tail + sizeof(lost_rec) + i * rec_sz +
+				sizeof(bpftime::perf_sample_raw),
+			&got, sizeof(got));
+		REQUIRE(got.producer == i + 1);
+		REQUIRE(got.sequence == (i + 1) * 10);
+	}
+
+	// 4. SIGKILL mid-resize (resize_lock + BUFFER_RESIZING) must fail closed
+	// on all producer and consumer entrypoints without touching mmap_buffer.
+	kill_child_holding([&]() {
+		if (!perf->resize_lock.lock("resize-victim"))
+			return false;
+		perf->buffer_state.store(
+			bpftime::software_perf_event_data::BUFFER_RESIZING,
+			std::memory_order_release);
+		return true;
+	});
+	errno = 0;
+	REQUIRE(perf->output_data(&p3, sizeof(p3)) == -1);
+	REQUIRE(errno == EBUSY);
+	REQUIRE_FALSE(perf->has_data());
+	REQUIRE(perf->mmap_size() == 0);
+	errno = 0;
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + 2 * ring_size) ==
+		nullptr);
+	REQUIRE(errno == EBUSY);
 }
 
 #endif

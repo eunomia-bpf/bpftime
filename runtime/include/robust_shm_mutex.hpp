@@ -135,6 +135,11 @@ class robust_shm_mutex {
 		return ok;
 	}
 
+	bool is_unrecoverable() const noexcept
+	{
+		return unrecoverable.load(std::memory_order_acquire) != 0;
+	}
+
 	void unlock() { pthread_mutex_unlock(&mutex); }
 };
 
@@ -194,13 +199,34 @@ class robust_shm_lock_guard {
 class robust_shm_trylock_guard {
 	robust_shm_mutex *mutex;
 
-    public:
-	explicit robust_shm_trylock_guard(robust_shm_mutex &m) noexcept
-		: mutex(m.try_lock() ? &m : nullptr)
+	static inline void cpu_relax() noexcept
 	{
-		if (!mutex)
-			shm_trylock_skips.fetch_add(1,
-						    std::memory_order_relaxed);
+#if defined(__x86_64__) || defined(__i386__)
+		asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+		asm volatile("yield" ::: "memory");
+#elif defined(__riscv)
+		asm volatile("nop" ::: "memory");
+#endif
+	}
+
+    public:
+	explicit robust_shm_trylock_guard(robust_shm_mutex &m,
+					  unsigned max_attempts = 1) noexcept
+		: mutex(nullptr)
+	{
+		const unsigned limit = max_attempts == 0 ? 1 : max_attempts;
+		for (unsigned i = 0; i < limit; ++i) {
+			if (m.try_lock()) {
+				mutex = &m;
+				return;
+			}
+			if (m.is_unrecoverable())
+				break;
+			if (i + 1 < limit)
+				cpu_relax();
+		}
+		shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
 	}
 	~robust_shm_trylock_guard()
 	{

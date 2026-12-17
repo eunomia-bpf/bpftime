@@ -15,6 +15,20 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-16: replace `software_perf_event_data` per-thread `producer_shards` and TLS shard cache with direct writes into `consumer_buffer` guarded by `resize_lock` (L0) and `write_lock` (L1)** (#1272; replaces #1002; supersedes the `software_perf_event_data` TLS shard-cache / `shard_lock` entries in the 2026-11-26 lock inventory below and #1111).
+
+  > 代码量能不能减少并且修复问题?
+  >
+  > 这个没问题
+
+  - Context: the maintainer approved removing `producer_shards` (accepting the resulting `software_perf_event_data` shared-memory layout change between matching server and agent builds) to replace #1002 with a smaller direct-write design.
+  - Removes `software_perf_event_shard`, `producer_shards`, the 6-slot `initial-exec` TLS `software_perf_event_shard_cache`, cached TID + `pthread_atfork`, `SYS_tgkill` reclamation, `copy_buffer`, and `drain_producer_shards()` double-copy from `runtime/src/handler/perf_event_handler.{hpp,cpp}`.
+  - Separates structural resize safety from producer serialization with strict lock order `resize_lock -> write_lock`:
+    - `resize_lock` (L0 taint-on-death `robust_shm_mutex`, consumer-only) + atomic `buffer_state` (`UNINITIALIZED` / `READY` / `RESIZING`) protect `ensure_mmap_buffer()` (`mmap_buffer.resize()`), `has_data()`, and `mmap_size()`. A `SIGKILL` mid-resize latches `resize_lock` unrecoverable and leaves `buffer_state == RESIZING` so all callers fail closed without touching a torn Boost vector.
+    - `write_lock` (L1 self-healing `robust_shm_recovering_mutex`) guards `output_data()` via bounded non-blocking `robust_shm_trylock_guard(write_lock, 128)` (zero syscalls, returns `-1`/`EBUSY` on timeout) and is acquired inside `resize_lock` only when growing `mmap_buffer`. Because `append_record_parts()` writes unpublished bytes before advancing `data_head` with `smp_store_release_u64`, a `SIGKILL`ed producer leaves `consumer_buffer` consistent and recovers automatically on `EOWNERDEAD`.
+  - Tracks contention skips and ring-full drops in per-ring `lost_records` and emits standard Linux `PERF_RECORD_LOST` (`perf_sample_lost`) records on the next successful write so consumers never suffer silent loss.
+  - Changes the `software_perf_event_data` shared-memory layout (requires matching server and agent builds), saves 256 bytes of `initial-exec` static TLS per thread, removes `getpid()`/`SYS_gettid`/`SYS_tgkill`/`pthread_atfork` and dynamic Boost SHM shard allocation from the producer hot path, and reduces per-event SHM from `O(threads * ring_size)` to `O(1)`.
+
 - **2026-12-16: use approximate 1-bit CLOCK eviction in `LRU_HASH` while keeping the existing `(N + 1) * uint64_t` SHM layout unchanged** (#1246; refines #1136).
 
   > 没必要吧. 和 Linux 内核的近似 LRU 思路一致，并发吞吐高得多可以, 但是能不能不要改布局
