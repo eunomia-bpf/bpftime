@@ -1,3 +1,5 @@
+#include <atomic>
+#include <thread>
 #include "catch2/catch_message.hpp"
 #include "../common_def.hpp"
 #include <boost/interprocess/creation_tags.hpp>
@@ -283,3 +285,48 @@ TEST_CASE("bpftime_hash_map recovers stripe after child dies mid-upsert or mid-e
 	REQUIRE(map->get_elem_count() == 4);
 }
 #endif
+TEST_CASE("bpftime_hash_map non-blocking helper writes absorb brief stripe contention")
+{
+	const char *shm_name = "test_bpftime_hash_map_trylock_spin";
+	struct shm_cleanup {
+		const char *n;
+		~shm_cleanup() { boost::interprocess::shared_memory_object::remove(n); }
+	} cleanup{ shm_name };
+	boost::interprocess::shared_memory_object::remove(shm_name);
+	boost::interprocess::managed_shared_memory seg(
+		boost::interprocess::create_only, shm_name, 4 << 20);
+	auto *map = seg.construct<bpftime::bpftime_hash_map>("map")(
+		seg, 64, sizeof(uint64_t), sizeof(uint64_t));
+
+	constexpr int kThreads = 4;
+	constexpr int kIters = 1000;
+	std::atomic<int> ready{ 0 };
+	std::atomic<bool> go{ false };
+	std::atomic<int> ebusy_drops{ 0 };
+	std::vector<std::thread> workers;
+	for (int t = 0; t < kThreads; ++t) {
+		workers.emplace_back([&, t]() {
+			// Pick keys that collide on the same lock stripe (stripe 0).
+			uint64_t key = static_cast<uint64_t>(t);
+			while (bpftime::bpftime_hasher::hash_func(&key, sizeof(key)) % 64 != 0)
+				key += kThreads;
+			ready.fetch_add(1, std::memory_order_release);
+			while (!go.load(std::memory_order_acquire))
+				;
+			for (int i = 0; i < kIters; ++i) {
+				uint64_t val = static_cast<uint64_t>(i);
+				if (map->upsert(&key, &val, 0, false, 0, sizeof(val)) == -EBUSY)
+					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
+				if (map->erase(&key, nullptr, false) == -EBUSY)
+					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+	}
+	while (ready.load(std::memory_order_acquire) < kThreads)
+		;
+	go.store(true, std::memory_order_release);
+	for (auto &w : workers)
+		w.join();
+	// Single-attempt trylock drops >50% under 4-thread single-stripe contention.
+	REQUIRE(ebusy_drops.load() < (kThreads * kIters * 2) / 100);
+}

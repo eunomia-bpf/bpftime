@@ -256,7 +256,11 @@ with_robust_shm_lock(bool should_lock, bool blocking, robust_shm_mutex &lock,
 		}
 		return fn();
 	}
-	robust_shm_trylock_guard g(lock);
+	// Retry briefly with cpu_relax() so sub-microsecond cross-thread
+	// contention resolves without dropping map writes, while reentry
+	// or a stopped peer still exits with -EBUSY within microseconds.
+	constexpr unsigned kNonBlockingTryLockAttempts = 128;
+	robust_shm_trylock_guard g(lock, kNonBlockingTryLockAttempts);
 	if (!g.owns_lock()) {
 		if constexpr (std::is_pointer_v<Ret>)
 			return Ret(nullptr);
