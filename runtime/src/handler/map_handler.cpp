@@ -555,7 +555,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		    max_entries > (1ULL << 31))
 			return -E2BIG;
 		const uint64_t entry = 8 + ((uint64_t(key_size) + 7) & ~7ULL) + all_cpus;
-		const uint64_t overhead = bpftime_hasher::next_prime(max_entries) * 8ULL +
+		const uint64_t overhead = bpftime_hasher::next_pow2(max_entries) * 8ULL +
 			(uint64_t(max_entries) + 1) * 8;
 		if (overhead > SIZE_MAX || entry > (SIZE_MAX - overhead) / max_entries)
 			return -E2BIG;
