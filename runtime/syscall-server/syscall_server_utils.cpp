@@ -400,6 +400,23 @@ static bool pid_is_alive(int pid)
 	return kill(pid, 0) == 0 || errno == EPERM;
 }
 
+// Returns true if another live syscall-server PID is registered, or if the
+// snapshot fails (conservative: never wipe a potentially active session).
+static bool has_other_alive_syscall_server(pid_t skip_pid) noexcept
+{
+	bool has_alive = false;
+	const bool snapshot_ok =
+		shm_holder.global_shared_memory
+			.iterate_all_pids_in_alive_syscall_server_set(
+				[&](int pid) {
+					if (!has_alive && pid != skip_pid &&
+					    pid_is_alive(pid)) {
+						has_alive = true;
+					}
+				});
+	return !snapshot_ok || has_alive;
+}
+
 static void remove_syscall_server_global_shm() noexcept
 {
 	if (startup_state().shm_name.empty()) {
@@ -443,22 +460,7 @@ static void remove_syscall_server_global_shm() noexcept
 		shm_holder.global_shared_memory
 			.remove_pid_from_alive_syscall_server_set(getpid());
 
-		bool has_alive_server = false;
-		bool server_snapshot_ok =
-			shm_holder.global_shared_memory
-				.iterate_all_pids_in_alive_syscall_server_set(
-					[&](int pid) {
-						if (has_alive_server) {
-							return;
-						}
-						if (pid_is_alive(pid)) {
-							has_alive_server = true;
-						}
-					});
-		if (!server_snapshot_ok) {
-			return;
-		}
-		if (has_alive_server) {
+		if (has_other_alive_syscall_server(-1)) {
 			return;
 		}
 
@@ -518,8 +520,15 @@ void start_up(syscall_context &ctx)
 			startup_state().owner_pid = getpid();
 			shm_lifecycle_lock lifecycle_lock(
 				startup_state().shm_name.c_str());
-			startup_state().owns_shm =
+			const bool created_shm =
 				initialize_global_shm_with_ownership();
+			// Only the segment creator — or a loader reclaiming a
+			// stale segment left by a crashed/SIGKILL'd server with
+			// no other live syscall-server PID — may reset handlers.
+			const bool owns_session =
+				created_shm ||
+				!has_other_alive_syscall_server(getpid());
+			startup_state().owns_shm = owns_session;
 			std::atexit(remove_syscall_server_global_shm);
 			if (!shm_holder.global_shared_memory
 				     .add_pid_into_alive_syscall_server_set(
@@ -531,7 +540,13 @@ void start_up(syscall_context &ctx)
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 			ctx.initialize_cuda();
 #endif
-			shm_holder.global_shared_memory.begin_new_session();
+			if (owns_session) {
+				shm_holder.global_shared_memory
+					.begin_new_session();
+			} else {
+				SPDLOG_DEBUG(
+					"start_up: attaching to active syscall-server session; preserving live handlers");
+			}
 			shm_holder.global_shared_memory.set_mock_setter(
 				[&](bool flg) {
 					ctx.enable_mock_after_initialized.store(
