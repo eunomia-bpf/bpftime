@@ -129,6 +129,11 @@ class bpf_map_handler {
 	// *
 	const void *map_lookup_elem(const void *key,
 				    bool from_syscall = false) const;
+	// bpf_map_lookup_percpu_elem: the value of key on cpu in a
+	// PERCPU_ARRAY, PERCPU_HASH or LRU_PERCPU_HASH map; nullptr for any
+	// other map type, a missing key or cpu >= the number of CPUs.
+	const void *map_lookup_percpu_elem(const void *key,
+					   uint32_t cpu) const;
 	// * BPF_MAP_UPDATE_ELEM
 	// *	Description
 	// *		Create or update an element (key/value pair) in a

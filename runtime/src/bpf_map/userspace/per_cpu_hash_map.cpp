@@ -62,6 +62,18 @@ void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup(const void *key)
 }
 
 template <bool Lru>
+void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup_on_cpu(const void *key,
+							   uint32_t cpu)
+{
+	if (key == nullptr || cpu >= (uint32_t)ncpu)
+		return nullptr;
+	void *base = impl.elem_lookup(key, true);
+	if (base == nullptr)
+		return nullptr;
+	return static_cast<uint8_t *>(base) + size_t(stride()) * cpu;
+}
+
+template <bool Lru>
 long basic_per_cpu_hash_map_impl<Lru>::elem_update(const void *key, const void *value,
 					uint64_t flags)
 {

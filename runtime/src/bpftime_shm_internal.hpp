@@ -594,6 +594,8 @@ public:
 
 	const void *bpf_map_lookup_elem(int fd, const void *key,
 					bool from_syscall) const;
+	const void *bpf_map_lookup_percpu_elem(int fd, const void *key,
+					       uint32_t cpu) const;
 
 	long bpf_map_update_elem(int fd, const void *key, const void *value,
 				 uint64_t flags, bool from_syscall) const;

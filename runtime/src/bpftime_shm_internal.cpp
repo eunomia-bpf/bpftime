@@ -252,6 +252,13 @@ const void *bpftime_shm::bpf_map_lookup_elem(int fd, const void *key,
 	return handler ? handler->map_lookup_elem(key, from_syscall) : nullptr;
 }
 
+const void *bpftime_shm::bpf_map_lookup_percpu_elem(int fd, const void *key,
+						    uint32_t cpu) const
+{
+	auto *handler = try_get_map_handler(fd);
+	return handler ? handler->map_lookup_percpu_elem(key, cpu) : nullptr;
+}
+
 long bpftime_shm::bpf_map_update_elem(int fd, const void *key,
 				      const void *value, uint64_t flags,
 				      bool from_syscall) const

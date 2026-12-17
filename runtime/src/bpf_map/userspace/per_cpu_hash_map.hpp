@@ -32,6 +32,9 @@ template <bool Lru> class basic_per_cpu_hash_map_impl {
 			      uint32_t max_entries, int ncpu, int slot_count = 0);
 	void *elem_lookup(const void *key);
 
+	// bpf_map_lookup_percpu_elem: the value of key on a given CPU.
+	void *elem_lookup_on_cpu(const void *key, uint32_t cpu);
+
 	long elem_update(const void *key, const void *value, uint64_t flags);
 
 	long elem_delete(const void *key);

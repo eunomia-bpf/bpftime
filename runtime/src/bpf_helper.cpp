@@ -1206,6 +1206,17 @@ uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 		.bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
 }
 
+uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
+					       uint64_t cpu, uint64_t,
+					       uint64_t) noexcept
+{
+	host_errno_guard preserve_host_errno;
+	return (uint64_t)bpftime::shm_holder.global_shared_memory
+		.bpf_map_lookup_percpu_elem(map_helper_fd(map), (void *)key,
+					    cpu > UINT32_MAX ? UINT32_MAX :
+							       (uint32_t)cpu);
+}
+
 uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t value, uint64_t flags,
 					uint64_t) noexcept
@@ -2591,6 +2602,7 @@ const bpftime_helper_group &bpftime_helper_group::get_shm_maps_helper_group()
 		helper_entry(BPF_FUNC_map_push_elem, "bpf_map_push_elem", bpftime_map_push_elem_helper),
 		helper_entry(BPF_FUNC_map_pop_elem, "bpf_map_pop_elem", bpftime_map_pop_elem_helper),
 		helper_entry(BPF_FUNC_map_peek_elem, "bpf_map_peek_elem", bpftime_map_peek_elem_helper),
+		helper_entry(BPF_FUNC_map_lookup_percpu_elem, "bpf_map_lookup_percpu_elem", bpftime_map_lookup_percpu_elem_helper),
 	} };
 
 	return shm_maps_group;

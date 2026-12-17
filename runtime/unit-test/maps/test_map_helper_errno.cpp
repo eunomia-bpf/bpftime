@@ -14,10 +14,14 @@
 #include "linux/bpf.h"
 #include "unit-test/common_def.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_helper_group.hpp"
+#include "platform_utils.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 extern "C" {
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
@@ -33,6 +37,9 @@ uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				     uint64_t, uint64_t);
 uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				      uint64_t, uint64_t);
+uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
+					       uint64_t cpu, uint64_t,
+					       uint64_t);
 }
 
 using namespace boost::interprocess;
@@ -246,6 +253,59 @@ TEST_CASE("map helpers reject a map argument above INT_MAX",
 		array_fd, key_arg, 0, 0, 0);
 	REQUIRE(stored != nullptr);
 	REQUIRE(*stored == value);
+
+	bpftime_destroy_global_shm();
+}
+
+TEST_CASE("bpf_map_lookup_percpu_elem (195) reads the value of one CPU",
+	  "[map_helpers]")
+{
+	::shm_remove remover("_MAP_HELPER_ERRNO_SHM");
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	auto ids = bpftime_helper_group::get_shm_maps_helper_group()
+			   .get_helper_ids();
+	REQUIRE(std::count(ids.begin(), ids.end(), 195) == 1);
+
+	const uint32_t ncpu = (uint32_t)bpftime_possible_cpus();
+	std::vector<uint64_t> per_cpu(ncpu);
+	for (uint32_t cpu = 0; cpu < ncpu; cpu++)
+		per_cpu[cpu] = 0x1000 + cpu;
+	uint32_t key = 0, absent_key = 3;
+	const uint64_t key_arg = (uint64_t)(uintptr_t)&key;
+	int fd = 1405;
+	for (auto type : { bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY,
+			   bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH,
+			   bpftime::bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH,
+			   bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY }) {
+		const bool percpu =
+			type != bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY;
+		REQUIRE(bpftime_maps_create(
+				++fd, "helper_percpu_lookup",
+				bpf_map_attr{ .type = (int)type,
+					      .key_size = sizeof(uint32_t),
+					      .value_size = sizeof(uint64_t),
+					      .max_ents = 2,
+					      .flags = 0 }) >= 0);
+		REQUIRE(bpftime_map_update_elem(fd, &key, per_cpu.data(),
+						BPF_ANY) == 0);
+		errno = E2BIG;
+		for (uint32_t cpu = 0; cpu < ncpu; cpu++) {
+			auto *v = (const uint64_t *)
+				bpftime_map_lookup_percpu_elem_helper(
+					fd, key_arg, cpu, 0, 0);
+			REQUIRE((v != nullptr) == percpu);
+			if (v != nullptr)
+				REQUIRE(*v == per_cpu[cpu]);
+		}
+		// Like the kernel: NULL for a CPU out of range or a missing key.
+		REQUIRE(bpftime_map_lookup_percpu_elem_helper(fd, key_arg, ncpu,
+							      0, 0) == 0);
+		REQUIRE(bpftime_map_lookup_percpu_elem_helper(
+				fd, (uint64_t)(uintptr_t)&absent_key, 0, 0,
+				0) == 0);
+		REQUIRE(errno == E2BIG);
+	}
 
 	bpftime_destroy_global_shm();
 }
