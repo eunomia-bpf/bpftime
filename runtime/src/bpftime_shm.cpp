@@ -374,6 +374,16 @@ void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 	return impl ? impl->reserve(size, fd) : nullptr;
 }
 
+uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
+{
+	// Called from a helper: no log line for a non-ringbuf fd.
+	auto &shm = shm_holder.global_shared_memory;
+	if (!shm.is_ringbuf_map_fd(fd))
+		return 0;
+	auto impl = shm.try_get_ringbuf_map_impl(fd);
+	return impl.has_value() ? impl.value()->query(flags) : 0;
+}
+
 void bpftime_ringbuf_submit(int fd, void *data, int discard)
 {
 	shm_write_window_guard shm_window;

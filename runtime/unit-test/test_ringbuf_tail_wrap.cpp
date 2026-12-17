@@ -3,7 +3,9 @@
 
 #if __linux__
 #include "bpftime_shm.hpp"
+#include "bpftime_helper_group.hpp"
 #include "common_def.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +14,9 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+
+extern "C" uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t,
+				      uint64_t, uint64_t);
 
 // Ringbuf records are 8-byte headers followed by the payload, both kept
 // adjacent in a power-of-two data area. When a header lands in the very
@@ -83,11 +88,32 @@ TEST_CASE("ringbuf keeps tail-straddling records contiguous and consumable",
 			b = 0;
 		bpftime_ringbuf_submit(rb_fd, payload, 0);
 
+		// bpf_ringbuf_query (134) sees the submitted record until it
+		// is drained, including across the wrap.
+		const uint64_t prod =
+			bpf_ringbuf_query(rb_fd, BPF_RB_PROD_POS, 0, 0, 0);
+		const uint64_t cons =
+			bpf_ringbuf_query(rb_fd, BPF_RB_CONS_POS, 0, 0, 0);
+		REQUIRE(prod - cons >= 8 + sizeof(rec));
+		REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_AVAIL_DATA, 0, 0, 0) ==
+			prod - cons);
+
 		const int drained =
 			bpftime_poll_from_ringbuf(rb_fd, &received, drain);
 		REQUIRE(drained == 1);
 		REQUIRE(received == seq + 1);
+		REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_CONS_POS, 0, 0, 0) ==
+			prod);
+		REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_AVAIL_DATA, 0, 0, 0) ==
+			0);
 	}
+	auto ids = bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
+			   .get_helper_ids();
+	REQUIRE(std::count(ids.begin(), ids.end(), 134) == 1);
+	REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_RING_SIZE, 0, 0, 0) == 4096);
+	// Like the kernel, an unknown flag returns 0; so does a non-ringbuf fd.
+	REQUIRE(bpf_ringbuf_query(rb_fd, 99, 0, 0, 0) == 0);
+	REQUIRE(bpf_ringbuf_query(rb_fd + 1, BPF_RB_RING_SIZE, 0, 0, 0) == 0);
 }
 
 #endif /* __linux__ */

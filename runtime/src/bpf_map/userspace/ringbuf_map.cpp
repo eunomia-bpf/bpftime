@@ -164,6 +164,10 @@ void *ringbuf_map_impl::reserve(size_t size, int self_fd)
 {
 	return ringbuf_impl->reserve(size, self_fd);
 }
+uint64_t ringbuf_map_impl::query(uint64_t flags) const
+{
+	return ringbuf_impl->query(flags);
+}
 void ringbuf_map_impl::submit(const void *sample, bool discard)
 {
 	return ringbuf_impl->submit(sample, discard);
@@ -331,6 +335,29 @@ void ringbuf::submit(const void *sample, bool discard)
 	if (discard)
 		new_len |= BPF_RINGBUF_DISCARD_BIT;
 	__atomic_exchange_n(&hdr->len, new_len, __ATOMIC_ACQ_REL);
+}
+
+// bpf_ringbuf_query(): lock-free reads of the positions, in the kernel's
+// order; unknown flags return 0 as in the kernel. The flag values are
+// uapi linux/bpf.h's, which this file cannot include: it redefines the
+// BPF_RINGBUF_* header bits above.
+uint64_t ringbuf::query(uint64_t flags) const
+{
+	switch (flags) {
+	case 0: /* BPF_RB_AVAIL_DATA */ {
+		unsigned long cons = smp_load_acquire_ul(consumer_pos.get());
+		unsigned long prod = smp_load_acquire_ul(producer_pos.get());
+		return prod - cons;
+	}
+	case 1: /* BPF_RB_RING_SIZE */
+		return (uint64_t)mask() + 1;
+	case 2: /* BPF_RB_CONS_POS */
+		return smp_load_acquire_ul(consumer_pos.get());
+	case 3: /* BPF_RB_PROD_POS */
+		return smp_load_acquire_ul(producer_pos.get());
+	default:
+		return 0;
+	}
 }
 ringbuf::~ringbuf()
 {
