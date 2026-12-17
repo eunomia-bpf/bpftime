@@ -263,17 +263,8 @@ class fake_fd_guard {
 	explicit fake_fd_guard(int reserved_fd) : fd(reserved_fd) {}
 	fake_fd_guard(const fake_fd_guard &) = delete;
 	fake_fd_guard &operator=(const fake_fd_guard &) = delete;
-	~fake_fd_guard()
-	{
-		if (fd >= 0)
-			close_raw_fd(fd);
-	}
-	int commit(int rc)
-	{
-		if (rc >= 0)
-			fd = -1;
-		return rc;
-	}
+	~fake_fd_guard() { if (fd >= 0) close_raw_fd(fd); }
+	int commit(int rc) { if (rc >= 0) fd = -1; return rc; }
 };
 } // namespace
 const bpf_map_handler *bpftime_shm::try_get_map_handler(int fd) const
@@ -372,12 +363,11 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 	else
 		attach_string += "entry:";
 	attach_string += func_name;
-	int rc = manager->set_handler(
+	return new_fd_guard.commit(manager->set_handler(
 		new_fd,
 		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
 						segment),
-		segment);
-	return new_fd_guard.commit(rc);
+		segment));
 }
 #endif
 int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
@@ -390,14 +380,13 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
 		new_fd, func_name, addr, retprobe, ref_ctr_off);
 
-	int rc = set_handler_or_enomem(new_fd, [&]() {
+	return new_fd_guard.commit(set_handler_or_enomem(new_fd, [&]() {
 		return manager->set_handler(
 			new_fd,
 			bpftime::bpf_perf_event_handler(retprobe, addr, func_name,
 							ref_ctr_off, segment),
 			segment);
-	});
-	return new_fd_guard.commit(rc);
+	}));
 }
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
@@ -411,14 +400,13 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
 	SPDLOG_DEBUG("Set fd {} to uprobe, pid={}, name={}, offset={}", fd, pid,
 		     name, offset);
-	int rc = set_handler_or_enomem(fd, [&]() {
+	return fd_guard.commit(set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_perf_event_handler{ retprobe, offset, pid, name,
 							 ref_ctr_off, segment },
 			segment);
-	});
-	return fd_guard.commit(rc);
+	}));
 }
 
 int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
@@ -897,14 +885,13 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 	SPDLOG_DEBUG(
 		"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
 		fd, prog_name, prog_type, insn_cnt);
-	int rc = set_handler_or_enomem(fd, [&]() {
+	return fd_guard.commit(set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
 			fd,
 			bpftime::bpf_prog_handler(segment, insn, insn_cnt, prog_name,
 						  prog_type),
 			segment);
-	});
-	return fd_guard.commit(rc);
+	}));
 }
 
 // add a bpf link fd
@@ -949,11 +936,10 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		fd = open_fake_fd();
 	}
 	fake_fd_guard fd_guard(fd_self_allocated ? fd : -1);
-	int rc = set_handler_or_enomem(fd, [&]() {
+	return fd_guard.commit(set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, bpftime::bpf_link_handler(*args),
 					    segment);
-	});
-	return fd_guard.commit(rc);
+	}));
 }
 
 void bpftime_shm::close_fd(int fd)
