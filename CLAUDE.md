@@ -295,7 +295,8 @@ Against that record, every `DECISIONS.md` entry MUST quote the human author or
 maintainer verbatim in a `>` blockquote IMMEDIATELY FIRST after its
 `- **YYYY-MM-DD: ...**` title line and before any technical summary or
 follow-up bullets; AI summaries, paraphrases, or automated closing comments
-are not valid quotes. This is enforced by
+are not valid quotes. A public issue or comment link is optional and not
+required. This is enforced by
 `.github/scripts/check_pr_template.py --decisions DECISIONS.md`.
 
 ## Trap and RISC-V backend constraints
@@ -360,9 +361,10 @@ may cross the syscall-server / attach boundary.
 
 - **Requirement source and mechanisms up front.** Every pull request must open
   with `## Requirement Source (Verbatim Human Quote)` as its first section,
-  quoting the human author/maintainer verbatim in a `>` blockquote (or citing
-  concrete autonomous bug-fix evidence for zero-scope-expansion crash/race/CI
-  fixes), and must include a `## Mechanisms & Simplicity` section. Ship zero
+  quoting the human author/maintainer verbatim in a `>` blockquote (a public
+  issue/comment link is optional and not required; zero-scope-expansion
+  crash/race/CI fixes may cite concrete autonomous bug-fix evidence), and must
+  include a `## Mechanisms & Simplicity` section. Ship zero
   unnecessary caches or copies, add no unit tests purely for config/flag/env
   defaults or parsing, and keep cleanup/removal PRs net-negative lines with
   zero tombstone tests.

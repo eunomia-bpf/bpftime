@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-16: a public link is optional and not required for verbatim human quotes in pull requests or `DECISIONS.md`**
+
+  > 公开链接 本身就不是硬性需求. 删掉
+
+  - `.github/pull_request_template.md` and `CLAUDE.md` require the human author or maintainer's verbatim words in a `>` blockquote; linking a public issue, discussion, or comment is optional when one exists and never blocks review or merge.
+
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**
 
   > bpftime 也要和我们这些模板看齐，每个 pr 要求带上作者原话，写在 agent.md 和template和check之类的，另外decisition要求也是作者原话，必须是人类原话，人类原话最前面
