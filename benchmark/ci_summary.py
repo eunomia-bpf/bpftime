@@ -161,12 +161,15 @@ def render_markdown(results, missing, baseline, title, baseline_info=None,
         lines.append("No benchmark results were produced; see the job log.")
     else:
         if baseline:
-            lines += [
+            baseline_header = (
                 "| Benchmark | Ref | This (ns) | Raw Δ | This vs Ref | "
-                "Base vs Ref | Ratio Δ |",
+                "Base vs Ref | Ratio Δ |"
+            )
+            baseline_separator = (
                 "|-----------|-----|-----------|-------|-------------|"
-                "-------------|---------|",
-            ]
+                "-------------|---------|"
+            )
+            lines += [baseline_header, baseline_separator]
         else:
             lines += [
                 "| Benchmark | Ref | Avg (ns) | vs Ref |",
