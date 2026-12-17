@@ -397,6 +397,15 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -1;
+	// Queue and stack maps have no plain delete operation in the kernel:
+	// elements leave only through pop (BPF_MAP_LOOKUP_AND_DELETE_ELEM and
+	// the bpf_map_pop_elem helper), so BPF_MAP_DELETE_ELEM fails with
+	// EINVAL instead of dequeuing.
+	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK) {
+		errno = EINVAL;
+		return -1;
+	}
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -563,11 +572,28 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, key_size, value_size, max_entries);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		return make_impl.template operator()<queue_map_impl>(
-			memory, value_size, max_entries);
-	case bpf_map_type::BPF_MAP_TYPE_STACK:
+	case bpf_map_type::BPF_MAP_TYPE_STACK: {
+		// Mirrors the kernel's queue_stack_map_alloc_check(): queue
+		// and stack maps are keyless and accept only the NUMA-node and
+		// access flags, so a nonzero key size, an empty value or map,
+		// BPF_F_NO_PREALLOC and every other creation flag fail with
+		// EINVAL before shared memory is touched.
+		const uint64_t allowed = BPF_F_NUMA_NODE | BPF_F_RDONLY |
+			BPF_F_WRONLY | BPF_F_RDONLY_PROG |
+			BPF_F_WRONLY_PROG;
+		if (key_size != 0 || value_size == 0 || max_entries == 0 ||
+		    (flags & ~allowed) ||
+		    (flags & (BPF_F_RDONLY | BPF_F_WRONLY)) ==
+			(BPF_F_RDONLY | BPF_F_WRONLY) ||
+		    (flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) ==
+			(BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG))
+			return -EINVAL;
+		if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE)
+			return make_impl.template operator()<queue_map_impl>(
+				memory, value_size, max_entries);
 		return make_impl.template operator()<stack_map_impl>(
 			memory, value_size, max_entries);
+	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
 		if (key_size != 0) {
 			SPDLOG_ERROR("Bloom filter key_size must be 0, got {}",
