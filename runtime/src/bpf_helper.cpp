@@ -1426,8 +1426,9 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			"Unable to get current cpu when running perf event output");
 		return (uint64_t)-1;
 	}
-	// Software perf events are sharded by (pid, tid) and the consumer polls
-	// every slot, so no per-cpu invariant has to be emulated in userspace.
+	// Software perf events write directly into their consumer ring under a
+	// non-blocking robust mutex and the consumer polls every slot, so no
+	// per-cpu invariant has to be emulated in userspace.
 	// Pinning the thread to the current cpu around each output cost three
 	// scheduler syscalls (getaffinity + two setaffinity) and forced two
 	// migrations per event for no correctness benefit. The cpu index comes

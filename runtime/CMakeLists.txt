@@ -314,8 +314,6 @@ endif()
 if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
   enable_testing()
   message(STATUS "Build unit tests for the runtime. Tests should always be found in the unit-test folder\n")
-  # Lets unit tests observe internal caches that have no public surface.
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UNIT_TESTING=1)
   add_subdirectory(unit-test)
 endif()
 
