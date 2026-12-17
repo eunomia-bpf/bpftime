@@ -377,6 +377,14 @@ TEST_CASE("Syscall server perf mmap reports shared memory exhaustion",
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 }
 
+TEST_CASE("Syscall server passes unsupported software perf configs to kernel",
+	  "[allocation][syscall_server]")
+{
+	auto result = run_allocation_helper("perf-dummy", "4", "128", "console");
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 0);
+}
+
 TEST_CASE("Syscall server keeps logger sink failures off host stdio",
 	  "[allocation][syscall_server][logging]")
 {

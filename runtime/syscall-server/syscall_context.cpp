@@ -1677,7 +1677,10 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			(int32_t)attr->config);
 		SPDLOG_DEBUG("Created tracepoint perf event with fd {}", fd);
 		return fd;
-	} else if ((int)attr->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
+	} else if ((int)attr->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE &&
+		   (attr->config == PERF_COUNT_SW_BPF_OUTPUT ||
+		    attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+		    attr->config == PERF_COUNT_SW_TASK_CLOCK)) {
 		SPDLOG_DEBUG("Detected software perf event creation");
 		int reserved_fd = orig_syscall_fn(
 			__NR_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK);
