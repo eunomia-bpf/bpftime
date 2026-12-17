@@ -72,24 +72,20 @@ template <bool Lru> class basic_bpftime_hash_map {
 	mutable robust_shm_recovering_mutex _stripes[NUM_LOCK_STRIPES];
 	bytes_vec data_buffer;
 
-	// LRU CLOCK state after the slot pool: a 64-byte-padded hand (no false
-	// sharing of its RMW) plus N reference bytes (0 cold/inserted, 1 hot).
-	uint64_t *lru_hand() const noexcept
+	// Optional LRU CLOCK metadata following the fixed slot pool, keeping
+	// the existing (N + 1) * uint64_t SHM layout unchanged: slot 0 is the
+	// shared CLOCK hand and slots [1..N] hold per-slot ref flags (0/1).
+	uint64_t *lru_data() const noexcept
 	{
 		return reinterpret_cast<uint64_t *>(raw(
 			_slots_offset + _max_element_count * _elem_stride));
 	}
-	uint8_t *lru_ref() const noexcept
-	{
-		return raw(_slots_offset +
-			   _max_element_count * _elem_stride + 64);
-	}
 	void touch(size_t idx) const noexcept
 	{
 		if constexpr (Lru) {
-			uint8_t *r = lru_ref() + idx;
+			uint64_t *r = lru_data() + 1 + idx;
 			if (!__atomic_load_n(r, __ATOMIC_RELAXED))
-				__atomic_store_n(r, uint8_t(1),
+				__atomic_store_n(r, uint64_t(1),
 						 __ATOMIC_RELAXED);
 		}
 	}
@@ -236,19 +232,19 @@ template <bool Lru> class basic_bpftime_hash_map {
 		return 0L;
 	}
 
-	// 1-bit CLOCK from the shared hand: a cold byte (0) on a filled slot is
-	// the immediate victim (O(1) under steady streaming); a hot byte earns
-	// one second chance. Two revolutions max; one revolution without a
-	// filled slot returns ENOMEM (dead-writer leaked pool) instead of
-	// hanging.
+	// 1-bit CLOCK from lru_data()[0]: a cold slot (0) on a filled entry is
+	// the immediate victim (O(1) under steady streaming); a hot slot (1)
+	// earns one second chance. Bounded at two revolutions; one revolution
+	// without a filled slot returns ENOMEM (dead-writer leaked pool).
 	long evict_oldest(bool blocking)
 	{
 		const size_t n = _max_element_count;
 		if (n == 0)
 			return errno = ENOMEM, -1;
-		uint8_t *refs = lru_ref();
+		uint64_t *meta = lru_data();
+		uint64_t *refs = meta + 1;
 		const uint64_t start =
-			__atomic_fetch_add(lru_hand(), 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(meta, 1, __ATOMIC_RELAXED);
 		uint32_t victim = END_IDX, generation = 0;
 		bool saw_filled = false;
 		for (size_t scanned = 0, i = start % n; scanned < 2 * n;
@@ -259,13 +255,13 @@ template <bool Lru> class basic_bpftime_hash_map {
 					victim = i;
 					generation = state;
 					if (scanned > 0)
-						__atomic_store_n(lru_hand(),
+						__atomic_store_n(meta,
 							start + scanned + 1,
 							__ATOMIC_RELAXED);
 					break;
 				}
 			} else {
-				__atomic_store_n(refs + i, uint8_t(0),
+				__atomic_store_n(refs + i, uint64_t(0),
 						 __ATOMIC_RELAXED);
 				if (!saw_filled &&
 				    (load_state(i) & 3U) == SLOT_FILLED)
@@ -362,7 +358,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 	{
 		data_buffer.resize(
 			_slots_offset + _max_element_count * _elem_stride +
-			(Lru ? 64 + num_buckets * sizeof(uint8_t) : 0), 0);
+			(Lru ? (num_buckets + 1) * sizeof(uint64_t) : 0), 0);
 		for (size_t b = 0; b < _num_buckets; ++b)
 			bucket(b)->head_idx = END_IDX;
 	}
@@ -460,8 +456,8 @@ template <bool Lru> class basic_bpftime_hash_map {
 				__atomic_store_n(&slot(claim)->next_idx, head,
 						 __ATOMIC_RELAXED);
 				if constexpr (Lru)
-					__atomic_store_n(lru_ref() + claim,
-							 uint8_t(0),
+					__atomic_store_n(lru_data() + 1 + claim,
+							 uint64_t(0),
 							 __ATOMIC_RELAXED);
 				store_state(claim,
 					    ((gen + 1U) << 2) | SLOT_FILLED);
