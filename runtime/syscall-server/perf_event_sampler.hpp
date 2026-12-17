@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -249,6 +251,7 @@ class software_perf_event_sampler {
 		uint64_t sample_period = 0, tail = 0;
 		void *mmap_base = MAP_FAILED;
 		size_t mmap_len = 0, data_size = 0;
+		bool has_monotonic_time = false;
 		char comm[16]{};
 	};
 	struct tid_activity {
@@ -625,9 +628,17 @@ class software_perf_event_sampler {
 			pe.exclude_hv = 1;
 			pe.sample_regs_user = arch_user_regs_mask();
 			pe.sample_stack_user = stack_sample_bytes;
+			pe.use_clockid = 1;
+			pe.clockid = CLOCK_MONOTONIC;
 
 			int64_t fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+			if (fd == -EINVAL) {
+				pe.use_clockid = 0;
+				pe.clockid = 0;
+				fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
+					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+			}
 			if (fd < 0) {
 				if (!perf_open_err_logged_) {
 					perf_open_err_logged_ = true;
@@ -665,7 +676,8 @@ class software_perf_event_sampler {
 			}
 			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id,
 					  spec.is_freq ? 0 : pe.sample_period, 0,
-					  reinterpret_cast<void *>(map_ret), mmap_len, data_size, {} };
+					  reinterpret_cast<void *>(map_ret), mmap_len, data_size,
+					  pe.use_clockid != 0, {} };
 			char cpath[64];
 			std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", c.pid, c.tid);
 			if (size_t n = read_proc_file(cpath, e.comm, sizeof(e.comm)); n > 0 && e.comm[n - 1] == '\n')
@@ -692,6 +704,7 @@ class software_perf_event_sampler {
 		const uint64_t ip = load_unaligned<uint64_t>(rec + off);
 		const uint32_t sample_pid = load_unaligned<uint32_t>(rec + off + 8);
 		const uint32_t sample_tid = load_unaligned<uint32_t>(rec + off + 12);
+		const uint64_t sample_time = load_unaligned<uint64_t>(rec + off + 16);
 		const uint64_t abi = load_unaligned<uint64_t>(rec + off + 24);
 		off += 32;
 
@@ -759,7 +772,8 @@ class software_perf_event_sampler {
 				    pid, tid);
 		}
 		perf_sample_override ov{ pid, tid, fsbase, user_sp, stack_ptr, dyn_size,
-					 e.comm[0] ? e.comm : nullptr };
+					 e.comm[0] ? e.comm : nullptr,
+					 e.has_monotonic_time ? sample_time : 0 };
 		const auto *prev_ov = current_perf_sample_override;
 		current_perf_sample_override = &ov;
 		uint64_t ret = 0;
