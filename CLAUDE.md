@@ -362,10 +362,12 @@ may cross the syscall-server / attach boundary.
   with `## Requirement Source (Verbatim Human Quote)` as its first section,
   quoting the human author/maintainer verbatim in a `>` blockquote (or citing
   concrete autonomous bug-fix evidence for zero-scope-expansion crash/race/CI
-  fixes), and must include a `## Mechanisms & Simplicity` section. Ship zero
-  unnecessary caches or copies, add no unit tests purely for config/flag/env
-  defaults or parsing, and keep cleanup/removal PRs net-negative lines with
-  zero tombstone tests.
+  fixes), and must include a `## Mechanisms & Simplicity` section. A verbatim
+  human quote does not require a public issue or comment link and may be
+  phrased as a question; do not block review solely on quote provenance or
+  phrasing. Ship zero unnecessary caches or copies, add no unit tests purely
+  for config/flag/env defaults or parsing, and keep cleanup/removal PRs
+  net-negative lines with zero tombstone tests.
 - **One PR, one thing (strictly no `and` bundling).** Every pull request must
   solve one independent root cause or deliver one cohesive capability (together
   with its own regression coverage and corresponding documentation). Never

@@ -1,6 +1,6 @@
 ## Requirement Source (Verbatim Human Quote)
 
-<!-- Required as the VERY FIRST section of every pull request, above every other section. Quote the human author or maintainer who requested this change verbatim in a Markdown blockquote (`> ...`) and link the public issue, discussion, or comment where they said it. Never substitute AI-generated summaries, paraphrases, or automated closing comments for the human words. The only exception is a purely autonomous crash/race/CI fix with zero behavior or scope expansion: write `Autonomous bug fix (no new requirement)` and attach the concrete failing command, test, or error log that proves it. -->
+<!-- Required as the VERY FIRST section of every pull request, above every other section. Quote the human author or maintainer who requested this change verbatim in a Markdown blockquote (`> ...`); link a public issue, discussion, or comment if one exists. A verbatim human quote without a public link (including one phrased as a question from direct discussion) is valid and should not block review. Never substitute AI-generated summaries, paraphrases, or automated closing comments for the human words. The only exception is a purely autonomous crash/race/CI fix with zero behavior or scope expansion: write `Autonomous bug fix (no new requirement)` and attach the concrete failing command, test, or error log that proves it. -->
 
 ## Real-World Trigger & Reproduction
 
