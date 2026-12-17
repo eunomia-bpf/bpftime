@@ -630,10 +630,15 @@ public:
 				if constexpr (std::is_same_v<T, map_definition>) {
 					staged.emplace_back(fd, bpf_map_handler(fd, d.name.c_str(), shm.segment, d.attr));
 					// Register ownership before map_init: it can allocate an
-					// implementation and then throw allocating its refcount.
+					// implementation and then fail allocating its refcount.
 					auto &map = std::get<bpf_map_handler>(staged.back().second);
-					if (map.map_init(shm.segment) < 0)
-						invalid("failed to initialize map at fd " + std::to_string(fd));
+					int map_init_rc = map.map_init(shm.segment);
+					if (map_init_rc < 0) {
+						throw std::system_error(
+							-map_init_rc, std::generic_category(),
+							"failed to initialize map at fd " +
+								std::to_string(fd));
+					}
 #ifdef ENABLE_BPFTIME_VERIFIER
 					if (!descriptors)
 						descriptors.emplace(verifier::get_map_descriptors());
