@@ -80,7 +80,7 @@ void operator delete[](void *p, std::size_t) noexcept
 // ---- real Frida attach context, overriding the weak mock in bpf_helper ---
 static attach::frida_attach_impl *g_frida = nullptr;
 
-bpf_attach_ctx &get_global_attach_ctx()
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	static bpf_attach_ctx ctx;
 	static const bool initialized = [] {
@@ -98,7 +98,7 @@ bpf_attach_ctx &get_global_attach_ctx()
 		return true;
 	}();
 	(void)initialized;
-	return ctx;
+	return &ctx;
 }
 
 extern "C" int64_t bpftime_get_stackid(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -262,7 +262,7 @@ int main()
 		return 1;
 	}
 
-	(void)get_global_attach_ctx();
+	(void)try_get_global_attach_ctx();
 	if (g_frida->create_uprobe_at((void *)&bench_leaf, on_leaf) < 0) {
 		std::fprintf(stderr, "create_uprobe_at failed\n");
 		return 1;

@@ -78,7 +78,6 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 
 	int &map_fd = cleanup.map_fd;
 	uint64_t expected_ret = static_cast<uint64_t>(-1);
-	int expected_errno = ENOENT;
 	SECTION("Unknown map")
 	{
 	}
@@ -96,7 +95,6 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 			  .value_size = 4,
 			  .max_ents = 1 });
 		REQUIRE(map_fd >= 0);
-		expected_errno = EINVAL;
 	}
 	SECTION("Successful output")
 	{
@@ -119,11 +117,10 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 								0) == 0);
 		}
 		expected_ret = 0;
-		expected_errno = 0;
 	}
 
 	uint32_t payload = 42;
-	errno = 0;
+	errno = EAGAIN;
 	const auto ret =
 		bpf_perf_event_output(0, map_fd, 0,
 				      reinterpret_cast<uint64_t>(&payload),
@@ -132,8 +129,8 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 	cpu_set_t after;
 	REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
 	CHECK(ret == expected_ret);
-	if (expected_ret == static_cast<uint64_t>(-1))
-		CHECK(output_errno == expected_errno);
+	// BPF helpers must preserve host errno on both success and failure.
+	CHECK(output_errno == EAGAIN);
 	// The helper must not touch scheduler state at all: the mask set by the
 	// test itself stays identical on every success and error path.
 	CHECK(CPU_EQUAL(&before, &after));

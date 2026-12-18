@@ -116,9 +116,9 @@ union bpf_attach_ctx_holder {
 };
 static bpf_attach_ctx_holder ctx_holder;
 
-bpf_attach_ctx &get_global_attach_ctx()
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
-	return ctx_holder.ctx;
+	return &ctx_holder.ctx;
 }
 
 static void apply_injected_kv_overrides(const gchar *data);
