@@ -49,7 +49,7 @@ jobs:
       actions: read
     with:
       hosted: ubuntu-latest
-      jobs: 3
+      jobs: ${{ github.event_name == 'pull_request' && 1 || 3 }}
 
   build:
     needs: pick-runner
@@ -61,13 +61,9 @@ jobs:
       # does not cancel the ubuntu/fedora jobs and hide their real results.
       fail-fast: false
       matrix:
-        include:
-          - container: ubuntu-2204
-            image: manjusakalza/bpftime-base-image:ubuntu-2204
-          - container: fedora-39
-            image: manjusakalza/bpftime-base-image:fedora-39
-          - container: openeuler-2403sp2
-            image: openeuler/openeuler:24.03-lts-sp1
+        # PRs validate on Ubuntu 22.04 to avoid tripling runner load; Fedora
+        # and openEuler run on master pushes and manual dispatch.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"container":"ubuntu-2204","image":"manjusakalza/bpftime-base-image:ubuntu-2204"}]' || '[{"container":"ubuntu-2204","image":"manjusakalza/bpftime-base-image:ubuntu-2204"},{"container":"fedora-39","image":"manjusakalza/bpftime-base-image:fedora-39"},{"container":"openeuler-2403sp2","image":"openeuler/openeuler:24.03-lts-sp1"}]') }}
     container:
       image: "${{ matrix.image }}"
       options: --privileged

@@ -73,7 +73,9 @@ jobs:
       # the others and hide their real results (GitHub defaults to true).
       fail-fast: false
       matrix:
-        build_type: [Debug, Release]
+        # PRs validate Release under qemu-user; Debug + Release both run on
+        # master pushes and manual dispatch.
+        build_type: ${{ fromJSON(github.event_name == 'pull_request' && '["Release"]' || '["Debug","Release"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
