@@ -115,15 +115,16 @@ std::string build_frida_attach_failure_message(const char *operation,
 // previous value on every exit path (override early-return and exceptions
 // included), so one hook never leaves its callback installed for later hooks.
 struct override_return_scope_guard {
-	std::optional<override_return_set_callback> saved;
-	override_return_scope_guard(override_return_set_callback next)
-		: saved(std::move(curr_thread_override_return_callback))
+	override_return_set_callback saved;
+	explicit override_return_scope_guard(
+		override_return_set_callback next) noexcept
+		: saved(curr_thread_override_return_callback)
 	{
-		curr_thread_override_return_callback = std::move(next);
+		curr_thread_override_return_callback = next;
 	}
-	~override_return_scope_guard()
+	~override_return_scope_guard() noexcept
 	{
-		curr_thread_override_return_callback = std::move(saved);
+		curr_thread_override_return_callback = saved;
 	}
 };
 
@@ -170,7 +171,6 @@ frida_internal_attach_entry::frida_internal_attach_entry(
 	: function(function),
 	  interceptor((GumInterceptor *)g_object_ref(interceptor))
 {
-	override_return_callback = nullptr;
 }
 
 int frida_internal_attach_entry::init(int basic_attach_type)
@@ -197,14 +197,18 @@ int frida_internal_attach_entry::init(int basic_attach_type)
 	}
 	gum_interceptor_end_transaction(interceptor);
 	is_replaced = true;
-	override_return_callback = override_return_set_callback(
-		[&](uint64_t ctx, uint64_t v) {
+	override_return_callback = {
+		[](void *raw, uint64_t ctx, uint64_t v) noexcept {
+			auto *self =
+				static_cast<frida_internal_attach_entry *>(raw);
 			SPDLOG_DEBUG(
 				"Frida attach manager: received override return, value {}, context {:x}",
 				v, ctx);
-			is_overrided = true;
-			user_ret = v;
-		});
+			self->is_overrided = true;
+			self->user_ret = v;
+		},
+		this,
+	};
 	return 0;
 }
 
