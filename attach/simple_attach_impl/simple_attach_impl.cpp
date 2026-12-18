@@ -1,5 +1,6 @@
 #include "simple_attach_impl.hpp"
 #include "spdlog/spdlog.h"
+#include <cerrno>
 
 using namespace bpftime::simple_attach;
 using namespace bpftime;
@@ -18,9 +19,11 @@ int simple_attach_impl::create_attach_with_ebpf_callback(
 			predefined_attach_type, attach_type);
 		return -1;
 	}
-	auto &attach_private_data =
-		dynamic_cast<const simple_attach_private_data &>(private_data);
-	this->argument = attach_private_data.data;
+	const auto *attach_private_data =
+		dynamic_cast<const simple_attach_private_data *>(&private_data);
+	if (!attach_private_data)
+		return -EINVAL;
+	this->argument = attach_private_data->data;
 	this->ebpf_callback = cb;
 	usable_id = allocate_id();
 	SPDLOG_DEBUG("Registered through simple attach impl, type = {}",
