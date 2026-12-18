@@ -18,7 +18,8 @@ int determine_uprobe_retprobe_bit();
 int determine_kprobe_perf_type();
 int determine_kprobe_retprobe_bit();
 
-void start_up(syscall_context &ctx);
+// 0 on success, negative errno-style code on one-time startup failure.
+int start_up(syscall_context &ctx);
 // Compute the generated content for a virtual synthetic file (rootless
 // tracefs event id, event_source type/format, hidden-address kallsyms).
 // Returns nullopt when the virtual path must be served by the real file.
