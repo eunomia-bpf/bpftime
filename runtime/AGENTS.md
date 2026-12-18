@@ -5,14 +5,11 @@ ringbufs, syscall emulation (`syscall-server/`), and the injected agent
 (`agent/`). Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
 Safety Redlines and Host-process safety invariants are binding here.
 
-- Hot paths (uprobe/syscall callbacks, BPF helpers, ringbuf/map operations,
-  constructor early-exit and detach) obey the "Four Zeros": no libc heap
-  allocation (and no `static` heap-owning C++ containers with `__cxa_atexit`
-  destructors), no dynamic Boost `segment_manager` shared-memory allocation
-  (preallocate at setup), no non-robust cross-process locks, and **no
-  unapproved active syscalls** (`write`, `read`, `socket`, `connect`,
-  `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; preserve host `errno`
-  — only explicit exemptions in `DECISIONS.md` apply).
+- **Runtime five redlines (`DECISIONS.md` 2026-12-18)**:
+  - Zero C++ exceptions (`#1281`): `runtime/` and `attach/` must never use `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit negative `errno` / status values, replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` guards are allowed solely around legacy Boost allocation calls (zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
+  - Zero `std::` containers & zero runtime alloc/free (`#1280`): preallocate flat fixed arrays mapped once at setup/map creation; forbid `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, and `static` heap containers with `__cxa_atexit`) in `runtime/`; actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` ASAP.
+  - Minimal concurrency & zero lock poisoning (`#1282`, `#1289`): prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only minimal unavoidable cross-process writes may use short, bounded non-blocking self-healing `robust_shm_recovering_mutex`; keep `runtime/` code as small as possible.
+  - Preserve host `errno` and **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply).
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and
@@ -32,12 +29,16 @@ Safety Redlines and Host-process safety invariants are binding here.
   `pthread_spinlock_t`, `boost::interprocess::interprocess_*mutex`, custom
   spinlocks, or bespoke lock wrappers outside
   `runtime/include/robust_shm_mutex.hpp`, and never nest
-  private inner locks inside L2 container maps (`QUEUE`, `STACK`,
+  private inner locks inside legacy container maps (`QUEUE`, `STACK`,
   `STACK_TRACE`, where `should_lock = true` delegates locking solely to
   `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
   lock, new lock callsite, or lock
   policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires
-  an explicit recorded reason and prior maintainer approval.
+  an explicit recorded reason and prior maintainer approval. Lock poisoning
+  (taint / latch-on-death) is forbidden: new code must never introduce or move
+  structures onto a poison-on-death `robust_shm_mutex(false)` lock; design
+  shared-memory structures to be preallocated and crash-safe with lock-free
+  atomics or self-healing `robust_shm_recovering_mutex`.
 - Every internal fd (shared memory, eventfd, sockets) is `O_CLOEXEC`/
   `SOCK_CLOEXEC`, and process-local locks stay safe after a multi-threaded
   `fork()`.

@@ -99,7 +99,7 @@ The codebase is organized into distinct components that interact through well-de
 
 ### Key Architectural Patterns
 
-1. **Shared Memory Architecture**: Uses boost::interprocess for zero-copy IPC between processes
+1. **Shared Memory Architecture**: Currently uses `boost::interprocess` for zero-copy IPC between processes; per the 2026-12-18 runtime redlines (#1280) this is the legacy substrate under active replacement with preallocated flat shared-memory mappings, so no new dynamic Boost containers or runtime shared-memory allocations may be added.
    - Central `handler_manager` registry in shared memory
    - File descriptor abstraction for kernel compatibility
    - Shared-memory objects are constructed through `bpftime::shm_construct` / `bpftime::shm_find_or_construct` (`runtime/include/bpftime_shm_safe.hpp`), where `shm_safe_type<T>` rejects `virtual` functions/`vptr`, raw/member pointers (including `mmap` addresses and `CUcontext`/`CUstream` handles), C++ references, and process-local STL heap containers or `std::mutex` at compile time, and `shm_init_ctx` prevents constructors from storing `managed_shared_memory &`. Plain `int` OS file descriptors pass C++ integer traits and are forbidden inside SHM objects by review rule; per-process OS/driver handles belong in `.bss` tables outside SHM.
@@ -147,7 +147,11 @@ the tracking entry and the regression coverage in the same pull request.
    `terminate`, or otherwise end the host because of an internal error.
    Return or record the error and disable only the affected bpftime
    operation. No C++ exception may cross an exported C or interposition
-   boundary; catch at the boundary and fail open. Tracked residual sites are
+   boundary: under the 2026-12-18 zero-exception redline (#1281,
+   `-fno-exceptions`) errors return explicit error codes, and the only
+   residual `catch` blocks are temporary narrow guards around legacy Boost
+   allocation calls that fail open until `boost::interprocess` is removed.
+   Tracked residual sites are
    collected under issue #605. The text-segment transformer's `exit(1)`
    sites were removed in #761, which now returns the failure and leaves the
    untransformed segment running. Every `bpftime_shm` construction seeds
@@ -224,16 +228,10 @@ same pull request.
    support a fast, zero-allocation early exit before touching shared memory,
    the logger, or Frida, so inherited injection never slows or breaks
    unrelated child utilities.
-2. **Hot-path "Four Zeros".** In uprobe/syscall callbacks, BPF helpers,
-   ringbuf/map operations, and constructor early-exit/detach paths: (a) zero
-   libc heap allocations (`malloc`/`new`/STL growth/logging allocations, and no
-   `static` heap-owning C++ containers whose `__cxa_atexit` destructors race
-   live threads during `exit(0)`); (b) zero dynamic Boost `segment_manager`
-   shared-memory allocations — preallocate at setup; (c) zero non-robust
-   cross-process locks; (d) **zero unapproved active syscalls** (`write`,
+2. **Hot-path "Four Zeros", zero exceptions (`-fno-exceptions`), zero `std::` containers in `runtime/`, zero lock poisoning, minimal code.** Across `runtime/` and `attach/`: (a) zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch` for error handling — return explicit error codes, use `std::get_if` instead of bare `std::get`, #1281); (b) flat preallocated arrays mapped once at setup — zero runtime dynamic allocation/deallocation, zero `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap containers with `__cxa_atexit` destructors) in `runtime/`, and zero dynamic Boost `segment_manager` allocations (actively replace `boost::interprocess`, #1280); (c) prefer lock-free atomics and process/thread-local tables (#1282), zero non-robust cross-process locks, zero ad-hoc `std::mutex` in `runtime/`, and zero lock poisoning; (d) **zero unapproved active syscalls** (`write`,
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
    `eventfd`, etc.), preserving host `errno` (both to avoid latency/blocking
-   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Only
+   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Keep `runtime/` code as small as possible. Only
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per
@@ -255,7 +253,10 @@ same pull request.
    lock wrappers outside `runtime/include/robust_shm_mutex.hpp` is forbidden.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
-   obtaining prior maintainer approval.
+   obtaining prior maintainer approval. Lock poisoning (taint / latch-on-death)
+   is forbidden: never introduce a new poison-on-death `robust_shm_mutex(false)`
+   lock; design shared-memory structures to be preallocated and crash-safe so
+   dead owners recover cleanly.
 3. **No hijacking host global resources in constructors.** Never clobber
    host signal handlers (e.g. `SIGUSR1`); do not spawn unsolicited background
    threads under `LD_PRELOAD`; preserve `errno`; avoid reentrant `malloc`.
