@@ -37,6 +37,12 @@ constexpr size_t URET_STACK_DEPTH = 128;
 // How far an out-of-line slot may be from the probed code.
 constexpr intptr_t NEAR_DISTANCE = (intptr_t)1 << 30;
 
+// BPF/probe callbacks that returned a negative error while running on the
+// SIGTRAP handler frame. A signal handler must not log (spdlog can
+// lock/allocate), so failures are counted lock-free here and exposed via
+// trap_callback_exception_count() for tests/diagnostics.
+std::atomic<uint64_t> callback_exception_count{ 0 };
+
 // A user facing attach entry. Owned by the engine so that an in-flight
 // signal handler on another thread can never observe a destroyed entry.
 struct attach_entry {
@@ -70,7 +76,9 @@ struct attach_entry {
 		} else if (const auto *args =
 				   std::get_if<ebpf_callback_args>(&callback)) {
 			uint64_t ret = 0;
-			args->ebpf_cb((void *)&regs, sizeof(regs), &ret);
+			if (args->ebpf_cb((void *)&regs, sizeof(regs), &ret) < 0)
+				callback_exception_count.fetch_add(
+					1, std::memory_order_relaxed);
 		}
 	}
 };
@@ -170,11 +178,6 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 static_assert(std::atomic<void *>::is_always_lock_free);
 __attribute__((tls_model("initial-exec"))) thread_local trap_tls *tl_slot = nullptr;
 std::atomic<uint64_t> exhausted_slots{ 0 };
-// BPF/probe callbacks that threw while running on the SIGTRAP handler frame.
-// A signal handler must not log (spdlog can lock/allocate) or let an exception
-// unwind through the kernel frame, so failures are counted lock-free here and
-// exposed via trap_callback_exception_count() for tests/diagnostics.
-std::atomic<uint64_t> callback_exception_count{ 0 };
 
 trap_tls *claim_thread_slot()
 {
@@ -935,29 +938,23 @@ void trap_engine::handle_hit(probe_site *site, ucontext_t *uc)
 		tl_slot->current_sp = arch::get_sp(uc);
 		tl_slot->phase = 1;
 		bool overrided = false;
-		try {
-			if (site->has_override) {
-				tl_slot->override = override_state{};
-				tl_slot->callback.override_return = set_override;
-				for (auto *e : site->entries) {
-					if (e->type == ATTACH_UPROBE_OVERRIDE) {
-						e->run<ATTACH_UPROBE_OVERRIDE_INDEX>(
-							regs);
-						break;
-					}
-				}
-				tl_slot->callback.override_return = nullptr;
-				overrided = tl_slot->override.is_overrided;
-			} else {
-				for (auto *e : site->entries) {
-					if (e->type == ATTACH_UPROBE)
-						e->run<ATTACH_UPROBE_INDEX>(regs);
+		if (site->has_override) {
+			tl_slot->override = override_state{};
+			tl_slot->callback.override_return = set_override;
+			for (auto *e : site->entries) {
+				if (e->type == ATTACH_UPROBE_OVERRIDE) {
+					e->run<ATTACH_UPROBE_OVERRIDE_INDEX>(
+						regs);
+					break;
 				}
 			}
-		} catch (...) {
-			// Signal-frame safe: count only, no allocation or logging here.
-			callback_exception_count.fetch_add(
-				1, std::memory_order_relaxed);
+			tl_slot->callback.override_return = nullptr;
+			overrided = tl_slot->override.is_overrided;
+		} else {
+			for (auto *e : site->entries) {
+				if (e->type == ATTACH_UPROBE)
+					e->run<ATTACH_UPROBE_INDEX>(regs);
+			}
 		}
 		current_signal_callback = nullptr;
 		tl_slot->callback.override_return = nullptr;
@@ -1015,15 +1012,9 @@ void trap_engine::handle_return(ucontext_t *uc)
 	tl_slot->current_sp = arch::get_sp(uc);
 	tl_slot->phase = 2;
 	tl_slot->return_value = arch::get_return_value(uc);
-	try {
-		for (auto *e : site->entries) {
-			if (e->type == ATTACH_URETPROBE)
-				e->run<ATTACH_URETPROBE_INDEX>(regs);
-		}
-	} catch (...) {
-		// Signal-frame safe: count only, no allocation or logging here.
-		callback_exception_count.fetch_add(
-			1, std::memory_order_relaxed);
+	for (auto *e : site->entries) {
+		if (e->type == ATTACH_URETPROBE)
+			e->run<ATTACH_URETPROBE_INDEX>(regs);
 	}
 	current_signal_callback = nullptr;
 	tl_slot->phase = 0;
