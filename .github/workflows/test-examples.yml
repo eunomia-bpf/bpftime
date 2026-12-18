@@ -63,6 +63,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build libboost-dev zlib1g-dev
       - name: Initialize required submodules
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Build direct runtime-library example
@@ -97,9 +98,13 @@ jobs:
       image: "manjusakalza/bpftime-base-image:${{matrix.container.image}}"
       options: --privileged
     steps:
-      - uses: actions/checkout@v2
-        with:
-          submodules: "recursive"
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -273,9 +278,12 @@ jobs:
           - false
 
     steps:
-      - uses: actions/checkout@v2
-        with:
-          submodules: "recursive"
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/bpftool
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
