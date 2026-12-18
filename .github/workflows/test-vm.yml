@@ -23,6 +23,8 @@ on:
       - "CMakeLists.txt"
       - "Makefile"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read
@@ -68,7 +70,41 @@ jobs:
       if: startsWith(matrix.container,'ubuntu')
       with:
         python-version: '3.8'
+    - name: bpf_conformance (uBPF interpreter and JIT)
+      # Unmodified upstream instruction-semantics suite (#1216) against the
+      # vendored uBPF that the ubpf-vm backend links, through uBPF's own
+      # conformance plugin. The runner exits 0 when it finds no tests, so
+      # each mode also has a floor. Raise it when coverage grows.
+      shell: bash
+      run: |
+        cmake -S third_party/ubpf -B ubpf_conformance_build -DCMAKE_BUILD_TYPE=Release -DUBPF_ENABLE_TESTS=true -DUBPF_INSTALL_GIT_HOOKS=OFF
+        cmake --build ubpf_conformance_build --target ubpf_plugin -j"$(nproc)"
+        for mode in --interpret --jit; do
+          ubpf_conformance_build/external/bpf_conformance/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
+            --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
+            --plugin_path ubpf_conformance_build/bin/ubpf_plugin --plugin_options "$mode" \
+            | tee "ubpf_conformance${mode}.log"
+          passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' "ubpf_conformance${mode}.log")
+          echo "bpf_conformance uBPF ${mode#--} passed: ${passed:-0} (floor 308)"
+          test "${passed:-0}" -ge 308
+        done
     - name: build
       run: make build-vm
     - name: test
       run: ctest --test-dir vm/build --output-on-failure
+    - name: bpf_conformance (llvm-jit)
+      # Unmodified upstream instruction-semantics suite (#1216). The runner
+      # exits non-zero when a test fails; the floor also fails a run that
+      # silently executes fewer tests. Raise it when coverage grows.
+      shell: bash
+      run: |
+        cmake --build vm/build --target bpftime_vm_bpf_conformance_runner -j"$(nproc)"
+        cmake -S third_party/ubpf/external/bpf_conformance -B bpf_conformance_build -DCMAKE_BUILD_TYPE=Release
+        cmake --build bpf_conformance_build --target bpf_conformance_runner -j"$(nproc)"
+        bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
+          --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
+          --plugin_path vm/build/compat/llvm-vm/llvm-jit/test/bpf_conformance_runner/bpftime_vm_bpf_conformance_runner \
+          | tee bpf_conformance.log
+        passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' bpf_conformance.log)
+        echo "bpf_conformance passed: ${passed:-0} (floor 308)"
+        test "${passed:-0}" -ge 308

@@ -53,7 +53,7 @@ The runtime provides a comprehensive set of BPF map types organized into three c
 
 #### Userspace Maps (`userspace/`)
 Pure userspace implementations optimized for performance:
-- **Basic maps**: array, hash (fixed & variable size)
+- **Basic maps**: array, preallocated fixed-slot hash (`HASH`, `LRU_HASH`)
 - **Per-CPU maps**: per-cpu array/hash with CPU affinity
 - **Specialized structures**: ringbuf, queue, stack, bloom filter
 - **Advanced types**: LPM trie, LRU hash, prog array, stack trace
@@ -69,6 +69,10 @@ common-LRU mode is supported; `BPF_F_NO_COMMON_LRU` returns `EOPNOTSUPP`,
 and `BPF_F_NO_PREALLOC` returns the kernel `ENOTSUPP` value (524).
 Syscall read/write restrictions are enforced while helpers retain program
 access. Creation validates padded value and storage dimensions.
+`LRU_HASH` shares the same preallocated fixed-slot table: lookup is
+lock-free, writes take the 64-way striped recovering mutexes, and a full
+map evicts the coldest key from per-slot recency metadata without any
+dynamic shared-memory allocation or a global lock.
 
 Key features:
 - Zero-copy operations via shared memory
@@ -170,7 +174,6 @@ Use `bpftime_register_map_ops()` to register custom map implementations without 
 
 The runtime uses CMake with several build options:
 - `BPFTIME_LLVM_JIT`: Enable LLVM JIT backend
-- `BPFTIME_ENABLE_IOURING_EXT`: IO uring support
 - `BPFTIME_ENABLE_MPK`: Memory Protection Keys
 - `BPFTIME_BUILD_WITH_LIBBPF`: Kernel map sharing
 
@@ -194,6 +197,10 @@ The runtime uses CMake with several build options:
    - Check `BPFTIME_GLOBAL_SHM_NAME` environment variable
    - Use `bpftime_remove_global_shm()` to clean up
    - Export/import JSON for debugging
+   - The segment is sized once at creation by `BPFTIME_SHM_MEMORY_MB` and
+     cannot grow while other processes have it mapped; map/program creation
+     on an exhausted segment fails with `-ENOMEM` (the log names the
+     variable). Restart the syscall server with a larger value to retry.
 
 2. **Map Operation Failures**
    - Verify map type compatibility
@@ -214,6 +221,13 @@ translate them to the first `NSpid` value in `self/status` and
 thread caches the translation on its first call; later calls do no procfs I/O
 or identity syscalls. A forked child refills the cache. If registering the
 fork handler fails, each call resolves the identity directly instead.
+
+`bpf_get_ns_current_pid_tgid` answers for the traced process's own PID
+namespace: it compares `dev` and `ino` with `stat("/proc/self/ns/pid")`, read
+once per process, and reports the namespace-local IDs, `getpid()` and
+`gettid()`; the `BPFTIME_HOST_PROCFS` translation applies to
+`bpf_get_current_pid_tgid` only. Any other namespace fails with `-EINVAL`
+and zeroes the output, as in the kernel.
 
 ### Performance Optimization
 
@@ -435,9 +449,9 @@ constructors have run. Do not reintroduce an explicit priority here.
 ### macOS `linux/bpf.h` shim
 
 macOS has no `<linux/bpf.h>`. Apple builds add
-`compat/darwin/include` to the include path only inside the `if(APPLE)` block
+`runtime/compat/darwin/include` to the include path only inside the `if(APPLE)` block
 of `runtime/CMakeLists.txt`; Linux builds never see this directory and keep
-using the genuine kernel header. The shim (`compat/darwin/include/linux/bpf.h`)
+using the genuine kernel header. The shim (`runtime/compat/darwin/include/linux/bpf.h`)
 declares `BPF_MAP_TYPE_*` as unscoped **enum** constants rather than macros so
 they cannot preprocessor-collide with the members of the project's own
 `enum class bpf_map_type` in `bpftime_shm.hpp`. When adding a new kernel uapi
@@ -477,3 +491,13 @@ executable resolves again. Concurrent cold lookups may race, with the first publ
 winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
 unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
 Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+
+### Current-task identity fields
+
+On Linux x86_64/AArch64, the existing task view used by
+`bpf_get_current_task`/`bpf_get_current_task_btf` fills BTF-resolved 32-bit
+`task_struct.pid` and `tgid` from the same host identity cache as
+`bpf_get_current_pid_tgid`. The fields refresh after fork and match each thread;
+the thread-pointer slot keeps its existing configuration and fallback behavior.
+Identity offsets require host BTF. This view supplies identity and TLS metadata;
+full task counters and socket/file producer contexts remain separate capabilities.

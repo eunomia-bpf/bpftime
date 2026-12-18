@@ -13,6 +13,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#ifdef __linux__
+#include <link.h>
+#include <sys/stat.h>
+#endif
 #if __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -29,6 +33,9 @@
 
 using namespace bpftime::attach;
 
+#if defined(__linux__) && !defined(__CUDACC__)
+__attribute__((tls_model("initial-exec")))
+#endif
 thread_local std::optional<void *>
 	bpftime::attach::current_thread_gum_cpu_context;
 
@@ -172,7 +179,7 @@ int frida_attach_impl::detach_by_func_addr(const void *func)
 	}
 }
 
-extern "C" uint64_t bpftime_set_retval(uint64_t value);
+extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 int frida_attach_impl::create_attach_with_ebpf_callback(
 	ebpf_run_callback &&cb, const attach_private_data &private_data,
 	int attach_type)
@@ -308,11 +315,11 @@ void frida_attach_impl::register_custom_helpers(
 	ebpf_helper_register_callback register_callback)
 {
 	register_callback(BPF_FUNC_get_func_arg, "bpf_get_func_arg",
-			  (void *)bpftime_get_func_arg);
+			  bpftime_get_func_arg);
 	register_callback(BPF_FUNC_get_func_ret, "bpf_get_func_ret_id",
-			  (void *)bpftime_get_func_ret);
+			  bpftime_get_func_ret);
 	register_callback(BPF_FUNC_get_retval, "bpf_get_retval",
-			  (void *)bpftime_get_retval);
+			  bpftime_get_retval);
 }
 
 void *frida_attach_impl::call_attach_specific_function(const std::string& name,
@@ -367,6 +374,38 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 	(void)module_name;
 	return true;
 #else
-	return get_module_base_addr(module_name) != nullptr;
+	if (get_module_base_addr(module_name) != nullptr)
+		return true;
+	if (!module_name || !*module_name)
+		return false;
+	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
+	// loaded through a symlink, match the requested path by (st_dev, st_ino).
+	const int saved_errno = errno;
+	bool found = false;
+	struct stat target;
+	if (stat(module_name, &target) == 0) {
+		struct match_ctx {
+			dev_t dev;
+			ino_t ino;
+			bool found;
+		} ctx{ target.st_dev, target.st_ino, false };
+		dl_iterate_phdr(
+			[](struct dl_phdr_info *info, size_t, void *data) {
+				auto *match = static_cast<match_ctx *>(data);
+				struct stat sb;
+				if (info->dlpi_name && *info->dlpi_name &&
+				    stat(info->dlpi_name, &sb) == 0 &&
+				    sb.st_dev == match->dev &&
+				    sb.st_ino == match->ino) {
+					match->found = true;
+					return 1;
+				}
+				return 0;
+			},
+			&ctx);
+		found = ctx.found;
+	}
+	errno = saved_errno;
+	return found;
 #endif
 }

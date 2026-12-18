@@ -121,6 +121,7 @@ class handler_manager {
 	handler_manager &operator=(handler_manager &&) noexcept = default;
 
     private:
+	friend class shm_json_import;
 	handler_variant_vector handlers;
 };
 static_assert(shm_safe_type<handler_manager>);

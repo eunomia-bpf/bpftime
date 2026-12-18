@@ -16,18 +16,20 @@ namespace bpftime
 
 per_cpu_array_map_impl::per_cpu_array_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t value_size,
-	uint32_t max_entries, uint32_t ncpu)
+	uint32_t max_entries, uint32_t ncpu, uint32_t slots)
 	: data(memory.get_segment_manager()), ncpu(ncpu),
+	  slot_count(slots > ncpu ? (int)slots : (int)ncpu),
 	  value_size(value_size), max_ent(max_entries)
 {
-	data.resize(size_t(max_entries) * ncpu * stride());
+	data.resize(size_t(max_entries) * slot_count * stride());
 }
 
 per_cpu_array_map_impl::per_cpu_array_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t value_size,
 	uint32_t max_entries)
 	: per_cpu_array_map_impl(memory, value_size, max_entries,
-				 bpftime_possible_cpus())
+				 bpftime_possible_cpus(),
+				 bpftime_vcpu_slot_count())
 {
 }
 
@@ -38,7 +40,7 @@ void *per_cpu_array_map_impl::elem_lookup(const void *key)
 			errno = ENOENT;
 			return nullptr;
 		}
-		if (cpu < 0 || cpu >= ncpu) {
+		if (cpu < 0 || cpu >= slot_count) {
 			errno = EINVAL;
 			return nullptr;
 		}
@@ -49,6 +51,15 @@ void *per_cpu_array_map_impl::elem_lookup(const void *key)
 		}
 		return data_at(key_val, cpu);
 	});
+}
+
+void *per_cpu_array_map_impl::elem_lookup_on_cpu(const void *key,
+						  uint32_t cpu)
+{
+	if (key == nullptr || *(const uint32_t *)key >= max_ent ||
+	    cpu >= (uint32_t)ncpu)
+		return nullptr;
+	return data_at(*(const uint32_t *)key, cpu);
 }
 
 long per_cpu_array_map_impl::elem_update(const void *key, const void *value,
@@ -62,7 +73,7 @@ long per_cpu_array_map_impl::elem_update(const void *key, const void *value,
 			errno = ENOENT;
 			return -1;
 		}
-		if (cpu < 0 || cpu >= ncpu) {
+		if (cpu < 0 || cpu >= slot_count) {
 			errno = EINVAL;
 			return -1;
 		}

@@ -156,6 +156,10 @@ endif()
 set(CMAKE_POSITION_INDEPENDENT_CODE YES)
 
 if(${ENABLE_EBPF_VERIFIER})
+  # ebpf-verifier fetches its own Catch2 (v3.0.1), which then serves every
+  # test target; use the pinned submodule instead so all tests build.
+  set(FETCHCONTENT_SOURCE_DIR_CATCH2 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Catch2"
+    CACHE PATH "Catch2 source used by FetchContent")
   add_subdirectory(bpftime-verifier)
 else()
   message(STATUS "Skipping ebpf verifier")
@@ -265,13 +269,21 @@ if(${BPFTIME_BUILD_STATIC_LIB})
 
   bpftime_add_static_lib_component_command(runtime)
   bpftime_add_static_lib_component_command(spdlog)
+  add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
+  set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)
+  set_property(TARGET bpftime_shm_json_obj PROPERTY POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(bpftime_shm_json_obj PRIVATE runtime)
+  if(${ENABLE_EBPF_VERIFIER})
+    target_compile_definitions(bpftime_shm_json_obj PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_link_libraries(bpftime_shm_json_obj PRIVATE bpftime-verifier)
+  endif()
   add_custom_command(OUTPUT "libbpftime.a"
     ${BPFTIME_STATIC_LIB_AR_CMDS}
     ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS}
-    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o
+    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o $<TARGET_OBJECTS:bpftime_shm_json_obj>
     COMMAND ${CMAKE_COMMAND} -E remove_directory objs
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${BPFTIME_STATIC_LIB_DEPS}
+    DEPENDS ${BPFTIME_STATIC_LIB_DEPS} bpftime_shm_json_obj
   )
   add_custom_target(bpftime_static_target ALL DEPENDS "libbpftime.a")
   add_library(bpftime_static STATIC IMPORTED GLOBAL)
@@ -285,10 +297,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libbpftime.a
     DESTINATION ~/.bpftime
   )
-endif()
-
-if(${BUILD_BPFTIME_DAEMON} AND ${BPFTIME_BUILD_WITH_LIBBPF})
-  add_subdirectory(daemon)
 endif()
 
 add_subdirectory(tools)

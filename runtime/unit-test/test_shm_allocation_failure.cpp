@@ -15,12 +15,16 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <linux/bpf.h>
 #include <filesystem>
 #include <set>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -369,6 +373,14 @@ TEST_CASE("Syscall server perf mmap reports shared memory exhaustion",
 	  "[allocation][syscall_server]")
 {
 	auto result = run_allocation_helper("perf-mmap", "4", "128", "console");
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 0);
+}
+
+TEST_CASE("Syscall server passes unsupported software perf configs to kernel",
+	  "[allocation][syscall_server]")
+{
+	auto result = run_allocation_helper("perf-dummy", "4", "128", "console");
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 }
@@ -739,7 +751,7 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 		bpftime::bpftime_shm attached(
 			shm_name.c_str(), bpftime::shm_open_type::SHM_OPEN_ONLY);
 		if (attached.get_manager() == nullptr ||
-		    attached.read_stable_epoch_seq() != expected_epoch ||
+		    attached.read_epoch_seq() != expected_epoch ||
 		    !attached.add_pid_into_alive_agent_set(getpid()))
 			_exit(20);
 		attached.remove_pid_from_alive_agent_set(getpid());
@@ -776,5 +788,233 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 
 	memory.cleanup();
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+}
+
+TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
+	  "keep working",
+	  "[allocation][shm]")
+{
+	const std::string shm_name =
+		"bpftime-shm-exhaustion-test-" + std::to_string(getpid());
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
+	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
+	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
+	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "128", 1) == 0);
+
+	bpftime::bpftime_shm shm(
+		shm_name.c_str(),
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	const int good_fd = 5;
+	REQUIRE(shm.add_bpf_map(good_fd, "exhaustion_good",
+				bpftime::bpf_map_attr{
+					.type = static_cast<int>(
+						bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
+					.key_size = 4,
+					.value_size = 4,
+					.max_ents = 10 }) == good_fd);
+	uint32_t key = 0;
+	uint32_t value = 42;
+	REQUIRE(shm.bpf_map_update_elem(good_fd, &key, &value, 0, true) == 0);
+
+	// 4096 entries x 4096 bytes = 16 MiB in a 4 MiB segment: the Boost
+	// allocation fails. It must surface as -ENOMEM (never an escaping
+	// bad_alloc), and the failed fd must not keep a handler slot.
+	const int big_fd = 6;
+	REQUIRE(shm.add_bpf_map(big_fd, "exhaustion_big",
+				bpftime::bpf_map_attr{
+					.type = static_cast<int>(
+						bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY),
+					.key_size = 4,
+					.value_size = 4096,
+					.max_ents = 4096 }) == -ENOMEM);
+	REQUIRE_FALSE(shm.is_exist_fake_fd(big_fd));
+	REQUIRE_FALSE(shm.is_map_fd(big_fd));
+
+	// A construction-time allocation failure targeting an already-allocated
+	// fd must return -ENOMEM without clearing or disturbing the existing
+	// handler at good_fd.
+	std::vector<ebpf_inst> huge_insns(600000);
+	REQUIRE(shm.add_bpf_prog(good_fd, huge_insns.data(), huge_insns.size(),
+				 "exhaustion_prog", 0) == -ENOMEM);
+	REQUIRE(shm.is_exist_fake_fd(good_fd));
+	REQUIRE(shm.is_map_fd(good_fd));
+
+	const void *got = shm.bpf_map_lookup_elem(good_fd, &key, true);
+	REQUIRE(got != nullptr);
+	REQUIRE(*static_cast<const uint32_t *>(got) == 42);
+
+	// A second process attached to the same segment still reads the
+	// existing map: exhaustion must not grow or remap the segment
+	// underneath attached peers.
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		alarm(10);
+		bpftime::bpftime_shm attached(
+			shm_name.c_str(), bpftime::shm_open_type::SHM_OPEN_ONLY);
+		uint32_t child_key = 0;
+		const void *child_got =
+			attached.bpf_map_lookup_elem(good_fd, &child_key, true);
+		_exit(child_got != nullptr &&
+			      *static_cast<const uint32_t *>(child_got) == 42
+			      ? 0
+			      : 20);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+}
+
+TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-stale shm",
+	  "[shm][ringbuf]")
+{
+	const std::string tag = std::to_string(getpid());
+	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
+
+	SECTION("Live session: exec'd preloaded child preserves ringbuf and cursor")
+	{
+		const std::string shm =
+			"bpftime-shm-allocation-test-startup-ok-" + tag;
+		boost::interprocess::shared_memory_object::remove(shm.c_str());
+		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) == 0);
+		parent_shm_guard guard;
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		guard.initialized = true;
+		REQUIRE(bpftime::shm_holder.global_shared_memory
+				.add_pid_into_alive_syscall_server_set(
+					getpid()));
+		guard.added_as_syscall_server = true;
+		guard.pid_added = true;
+
+		const int rb = bpftime_maps_create(
+			100, "live_ring",
+			{ .type = BPF_MAP_TYPE_RINGBUF, .max_ents = 4096 });
+		REQUIRE(rb >= 0);
+
+		struct drain_state {
+			uint64_t next_seq = 0;
+			int bad = 0;
+		} st;
+		auto cb = +[](void *ctx, void *data, size_t len) -> int {
+			auto *s = static_cast<drain_state *>(ctx);
+			uint64_t v = 0;
+			if (len != sizeof(v)) {
+				s->bad++;
+				return 0;
+			}
+			std::memcpy(&v, data, sizeof(v));
+			if (v != s->next_seq++)
+				s->bad++;
+			return 0;
+		};
+		auto emit = [&](uint64_t seq) {
+			bpftime::shm_write_window_guard w;
+			void *p = bpftime_ringbuf_reserve(rb, sizeof(seq));
+			REQUIRE(p != nullptr);
+			std::memcpy(p, &seq, sizeof(seq));
+			bpftime_ringbuf_submit(rb, p, 0);
+		};
+		for (uint64_t i = 0; i < 3; ++i)
+			emit(i);
+		REQUIRE(bpftime_poll_from_ringbuf(rb, &st, cb) == 3);
+		REQUIRE(st.bad == 0);
+
+		const auto child = run_allocation_helper(
+			"startup-ok", "4", "128", nullptr, nullptr, false,
+			nullptr, false);
+		REQUIRE(WIFEXITED(child.status));
+		REQUIRE(WEXITSTATUS(child.status) == 0);
+
+		REQUIRE(bpftime_is_ringbuf_map(rb));
+		REQUIRE(bpftime_poll_from_ringbuf(rb, &st, cb) == 0);
+		emit(3);
+		REQUIRE(bpftime_poll_from_ringbuf(rb, &st, cb) == 1);
+		REQUIRE(st.next_seq == 4);
+		REQUIRE(st.bad == 0);
+
+		guard.cleanup();
+		try {
+			boost::interprocess::shared_memory_object::remove(
+				shm.c_str());
+		} catch (...) {
+		}
+	}
+
+	SECTION("Crashed server: SIGKILL-stale shm is reclaimed and reset")
+	{
+		const std::string shm = "bpftime_ringbuf_stale_" + tag;
+		auto spawn = [&](const std::string &rdy,
+				 const std::string &rel) -> pid_t {
+			unlink(rdy.c_str());
+			unlink(rel.c_str());
+			pid_t pid = fork();
+			REQUIRE(pid >= 0);
+			if (pid == 0) {
+				setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
+				setenv("BPFTIME_SHM_MEMORY_MB", "4", 1);
+				setenv("BPFTIME_MAX_FD_COUNT", "128", 1);
+				setenv("BPFTIME_HELPER_READY_FILE", rdy.c_str(), 1);
+				setenv("BPFTIME_HELPER_RELEASE_FILE", rel.c_str(), 1);
+				setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1);
+				execl(BPFTIME_SHM_ALLOCATION_TEST_HELPER,
+				      BPFTIME_SHM_ALLOCATION_TEST_HELPER,
+				      "startup-wait", nullptr);
+				_exit(127);
+			}
+			return pid;
+		};
+		const std::string ra = "/tmp/bpftime-sa-r-" + tag;
+		const std::string xa = "/tmp/bpftime-sa-x-" + tag;
+		const std::string rb = "/tmp/bpftime-sb-r-" + tag;
+		const std::string xb = "/tmp/bpftime-sb-x-" + tag;
+		boost::interprocess::shared_memory_object::remove(shm.c_str());
+
+		pid_t srv_a = spawn(ra, xa);
+		REQUIRE(wait_for_file(ra));
+		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) == 0);
+		parent_shm_guard guard;
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_OPEN_ONLY);
+		guard.initialized = true;
+		const int stale_rb = bpftime_maps_create(
+			100, "stale_ring",
+			{ .type = BPF_MAP_TYPE_RINGBUF, .max_ents = 4096 });
+		REQUIRE(stale_rb >= 0);
+		guard.cleanup();
+
+		REQUIRE(kill(srv_a, SIGKILL) == 0);
+		int st = 0;
+		while (waitpid(srv_a, &st, 0) == -1)
+			REQUIRE(errno == EINTR);
+
+		pid_t srv_b = spawn(rb, xb);
+		REQUIRE(wait_for_file(rb));
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_OPEN_ONLY);
+		guard.initialized = true;
+		REQUIRE_FALSE(bpftime_is_ringbuf_map(stale_rb));
+		guard.cleanup();
+
+		std::ofstream(xb).flush();
+		while (waitpid(srv_b, &st, 0) == -1)
+			REQUIRE(errno == EINTR);
+		REQUIRE(WIFEXITED(st));
+		REQUIRE(WEXITSTATUS(st) == 0);
+		for (const auto *p : { ra.c_str(), xa.c_str(), rb.c_str(), xb.c_str() })
+			unlink(p);
+		try {
+			boost::interprocess::shared_memory_object::remove(
+				shm.c_str());
+		} catch (...) {
+		}
+	}
 }
 #endif

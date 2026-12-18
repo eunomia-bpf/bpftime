@@ -30,7 +30,7 @@ class perf_event_array_kernel_user_impl {
 	uint32_t dummy = 0xffffffff;
 	uint32_t max_ent;
 	int kernel_perf_id;
-	int user_rb_id;
+	int user_rb_id = -1;
 	int pfd = -1;
 	int transporter_prog_fd = -1;
     public:
@@ -50,6 +50,7 @@ class perf_event_array_kernel_user_impl {
 	int map_get_next_key(const void *key, void *next_key);
 
 	struct user_ringbuffer_wrapper *ensure_current_map_user_ringbuf();
+	// Returns 0, or a negative errno.
 	int output_data_into_kernel(const void *buf, size_t size);
 	int get_user_ringbuf_fd();
 };

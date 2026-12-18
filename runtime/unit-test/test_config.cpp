@@ -6,7 +6,7 @@
 #include <boost/interprocess/interprocess_fwd.hpp>
 using namespace bpftime;
 using namespace boost::interprocess;
-static const char *SHM_NAME = "_BPFTIME_CONFIG_TEST";
+static const test_shm_name SHM_NAME("_BPFTIME_CONFIG_TEST");
 
 static std::string test_string = "aaaabbb";
 
@@ -141,4 +141,15 @@ TEST_CASE("Startup POD snapshots survive environment changes", "[config]")
 	REQUIRE(reader.get_runtime_config().map_gpu_thread_count == 8);
 	REQUIRE(std::string(get_agent_bootstrap_config().host_procfs) ==
 		"/target-procfs");
+}
+
+TEST_CASE("Async sizes clamp before narrowing to 32 bits", "[config]")
+{
+	config_env_guard queue("BPFTIME_ASYNC_EXEC_QUEUE_SIZE");
+	config_env_guard stack("BPFTIME_ASYNC_EXEC_STACK_SIZE");
+	REQUIRE(setenv(queue.name, "4294967296", 1) == 0);
+	REQUIRE(setenv(stack.name, "4294967296", 1) == 0);
+	auto config = construct_runtime_config_from_env();
+	CHECK(config.async_tail_call_queue_size == 512);
+	CHECK(config.async_tail_call_stack_size == 65536);
 }

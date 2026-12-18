@@ -14,20 +14,13 @@
 #include "spdlog/common.h"
 #include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
-#include <chrono>
-#include <csignal>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
-#include <limits>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
-#include <random>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -49,7 +42,6 @@ typedef int gboolean;
 #endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
-#include <spdlog/cfg/env.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "nv_attach_private_data.hpp"
 #include "nv_attach_impl.hpp"
@@ -345,21 +337,14 @@ static void start_agent_ipc_server_once()
 						uint64_t epoch =
 							shm_holder
 								.global_shared_memory
-								.read_stable_epoch_seq();
-						std::string out;
-						if (epoch ==
-						    BPFTIME_EPOCH_SEQ_MISSING) {
-							out = "epoch_seq=missing\n";
-						} else if (
-							epoch ==
-							BPFTIME_EPOCH_SEQ_UNSTABLE) {
-							out = "epoch_seq=unstable\n";
-						} else {
-							out = "epoch_seq=" +
-							      std::to_string(
-								      epoch) +
-							      "\n";
-						}
+								.read_epoch_seq();
+						std::string out =
+							epoch == BPFTIME_EPOCH_SEQ_MISSING ?
+								"epoch_seq=missing\n" :
+								"epoch_seq=" +
+									std::to_string(
+										epoch) +
+									"\n";
 						(void)::send(cfd, out.data(),
 							     out.size(),
 							     MSG_NOSIGNAL);
@@ -573,6 +558,11 @@ static int refresh_attach_session(const gchar *data)
 	}
 
 	std::lock_guard<std::mutex> guard(detach_mutex);
+	shm_lifecycle_lock shm_lock(get_global_shm_name(), true);
+	if (!shm_lock.owns_lock()) {
+		SPDLOG_WARN("agent_control: SHM lifecycle lock busy");
+		return -EAGAIN;
+	}
 	agent_loader_scope loader_scope;
 	agent_session_attached = false;
 	agent_init_pid.store(0, std::memory_order_release);

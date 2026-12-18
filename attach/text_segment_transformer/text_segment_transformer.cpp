@@ -55,7 +55,12 @@ static const size_t LOW_TRAMPOLINE_SLOT_SIZE = 16;
 static uintptr_t low_trampoline_begin;
 static uintptr_t low_trampoline_end;
 static bool use_low_trampoline;
+#if defined(__x86_64__)
 static syscall_hooker_func_t call_hook = &call_orig_syscall;
+#else
+// No trampoline yet, so nothing ever enters the hook.
+static syscall_hooker_func_t call_hook = nullptr;
+#endif
 extern "C" {
 thread_local uintptr_t bpftime_vfork_return_ip = 0;
 thread_local unsigned bpftime_syscall_dispatch_active = 0;
@@ -233,12 +238,7 @@ syscall_hooker_cxx(int64_t sys_nr, int64_t arg1, int64_t arg2, int64_t arg3,
 			 user_sp, user_bp);
 }
 
-static bool is_memory_syscall(int64_t sysno)
-{
-	return sysno == __NR_mmap || sysno == __NR_munmap ||
-	       sysno == __NR_mremap || sysno == __NR_brk;
-}
-
+#if defined(__x86_64__)
 static bool is_accumulator_register(unsigned reg)
 {
 	return reg == X86_REG_RAX || reg == X86_REG_EAX || reg == X86_REG_AX ||
@@ -347,8 +347,12 @@ static inline bool rewrite_segment(uint8_t *code, size_t len, int perm)
 				uint8_t *curr_pos =
 					(uint8_t *)(uintptr_t)curr_insn->address;
 				if (use_low_trampoline) {
+					// Only a syscall whose number is a known
+					// immediate can be sent to its slot; any
+					// other one is left as a native syscall.
 					if (candidate.immediate == nullptr ||
-					    !is_memory_syscall(candidate.sysno)) {
+					    candidate.sysno < 0 ||
+					    candidate.sysno >= NR_syscalls) {
 						candidate = {};
 						continue;
 					}
@@ -415,6 +419,7 @@ static inline bool rewrite_segment(uint8_t *code, size_t len, int perm)
 	}
 	return true;
 }
+#endif
 
 struct MapEntry {
 	uint64_t begin, end;
@@ -446,6 +451,10 @@ void set_call_hook(syscall_hooker_func_t hook)
 
 bool setup_syscall_tracer()
 {
+#if !defined(__x86_64__)
+	SPDLOG_ERROR("Syscall tracing is not implemented on this architecture");
+	return false;
+#else
 	// Setup page mappings
 
 	if (auto mmap_addr =
@@ -609,6 +618,7 @@ bool setup_syscall_tracer()
 		}
 	}
 	return true;
+#endif
 }
 
 } // namespace bpftime

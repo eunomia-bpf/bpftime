@@ -51,7 +51,6 @@ set(TEST_SOURCES
     maps/test_lpm_trie_lockfree.cpp
     maps/test_map_lock_dead_owner.cpp
 
-    maps/test_lru_var_hash_map.cpp
     maps/test_lru_hash_map.cpp
     maps/test_map_flags_enforcement.cpp
     maps/test_map_helper_errno.cpp
@@ -63,6 +62,7 @@ set(TEST_SOURCES
     ../fuzz/map_ops_fuzzer.cpp
 
     test_bpftime_shm_json.cpp
+    ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp
     test_handler_manager_bounds.cpp
     test_probe.cpp
     test_process_filter.cpp
@@ -79,7 +79,6 @@ set(TEST_SOURCES
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
     test_software_perf_event.cpp
-    test_software_perf_event_cache.cpp
     test_ringbuf_tail_wrap.cpp
     test_epoll.cpp
     test_unregistered_helper.cpp
@@ -99,6 +98,7 @@ set(TEST_SOURCES
     tailcall/test_user_to_kernel_tailcall.cpp
     tailcall/test_user_to_user_tailcall.cpp
     tailcall/test_prog_array_thread_local.cpp
+    tailcall/test_async_tailcall.cpp
 
 )
 # These tests instantiate attach::frida_attach_impl directly, so they only
@@ -149,11 +149,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE
             test_rootless_seccomp_constructor.cpp
-            syscall_server/test_seccomp_fastpath.cpp)
+            syscall_server/test_seccomp_fastpath.cpp
+            syscall_server/test_dup3_equal_fd.cpp)
     endif()
     target_sources(bpftime_runtime_tests PRIVATE
         test_get_current_uid_gid.cpp
-        test_get_current_comm.cpp)
+        test_get_current_comm.cpp
+        syscall_server/test_prog_test_run.cpp)
     target_link_options(bpftime_runtime_tests PRIVATE
         -Wl,--wrap=getuid -Wl,--wrap=getgid
         # Runtime unit tests require BPFTIME_BUILD_WITH_LIBBPF.
@@ -163,6 +165,10 @@ endif()
 
 if(ENABLE_PROBE_READ_CHECK)
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_PROBE_READ_CHECK=1)
+endif()
+
+if(ENABLE_EBPF_VERIFIER)
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1)
 endif()
 
 if(ENABLE_PROBE_WRITE_CHECK)
@@ -292,8 +298,44 @@ else()
     target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain ${CUDA_LIBS})
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server")
+if(${ENABLE_EBPF_VERIFIER})
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
+endif()
+
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
+
+# Keep allocator/linker interposition out of the general runtime executable.
+# --wrap and the explicit C++ symbols require a static runtime, an ELF linker
+# and the Itanium/libstdc++ ABI used by the Linux verifier CI job.
+if(ENABLE_EBPF_VERIFIER AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT BUILD_SHARED_LIBS AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("
+        #include <map>
+        #ifndef __GLIBCXX__
+        #error This test requires libstdc++
+        #endif
+        int main() { return 0; }
+    " BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
+    if(BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
+        add_executable(bpftime_json_verifier_tests
+            test_bpftime_json_verifier.cpp
+            ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp)
+        target_include_directories(bpftime_json_verifier_tests PRIVATE
+            "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
+        target_compile_definitions(bpftime_json_verifier_tests PRIVATE
+            ENABLE_BPFTIME_VERIFIER)
+        target_link_libraries(bpftime_json_verifier_tests PRIVATE
+            runtime bpftime-verifier Catch2::Catch2WithMain)
+        target_link_options(bpftime_json_verifier_tests PRIVATE
+            "-Wl,--wrap=_ZN7bpftime8verifier19get_map_descriptorsEv"
+            "-Wl,--wrap=_ZN7bpftime8verifier19set_map_descriptorsERKSt3mapIiNS0_20BpftimeMapDescriptorESt4lessIiESaISt4pairIKiS2_EEE")
+        add_test(NAME bpftime_json_verifier_tests COMMAND bpftime_json_verifier_tests)
+        set_tests_properties(bpftime_json_verifier_tests PROPERTIES TIMEOUT 60)
+    endif()
+endif()
 
 # These are necessary ebpf program required by the test
 set(used_ebpf_programs

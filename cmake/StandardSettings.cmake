@@ -100,16 +100,9 @@ if(BPFTIME_ENABLE_MPK)
     add_definitions(-DBPFTIME_ENABLE_MPK)
 endif()
 
-option(BPFTIME_ENABLE_IOURING_EXT "Enable iouring helpers extensions." OFF)
-if(BPFTIME_ENABLE_IOURING_EXT)
-    add_definitions(-DBPFTIME_ENABLE_IOURING_EXT)
-endif()
-
 # whether to enable eBPF verifier in userspace
 option(ENABLE_EBPF_VERIFIER "Whether to enable ebpf verifier" OFF)
 
-# whether to build with bpftime daemon
-option(BUILD_BPFTIME_DAEMON "Whether to build the bpftime daemon" ON)
 
 # whether to build single static library
 option(BPFTIME_BUILD_STATIC_LIB "Whether to build a single static library for different archive files" OFF)

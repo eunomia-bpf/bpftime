@@ -36,6 +36,7 @@
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include "bpftime-verifier.hpp"
@@ -51,6 +52,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <ctime>
+#include <sys/stat.h>
 #include <filesystem>
 #include "bpftime.hpp"
 #include "bpftime_shm.hpp"
@@ -69,6 +71,22 @@ using namespace std;
 namespace bpftime
 {
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
+namespace
+{
+thread_local std::unordered_map<int, std::unique_ptr<bpftime_prog>>
+	*current_test_run_prog_cache = nullptr;
+} // namespace
+
+scoped_test_run_prog_cache::scoped_test_run_prog_cache()
+	: prev(current_test_run_prog_cache)
+{
+	current_test_run_prog_cache = &progs;
+}
+
+scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
+{
+	current_test_run_prog_cache = prev;
+}
 } // namespace bpftime
 bpftime::bpf_attach_ctx &get_global_attach_ctx();
 __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
@@ -77,6 +95,18 @@ __attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
 		"Calling mocked get_global_attach_ctx, this is not expected");
 	throw std::runtime_error(
 		"Calling mocked get_global_attach_ctx, this is not expected");
+}
+
+// Helpers are noexcept, so they reach the attach context through this
+// boundary: a process without an agent or syscall server links only the weak
+// fallback above, which throws, and the helper sees nullptr instead.
+static bpftime::bpf_attach_ctx *global_attach_ctx_or_null() noexcept
+{
+	try {
+		return &get_global_attach_ctx();
+	} catch (...) {
+		return nullptr;
+	}
 }
 
 #if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
@@ -166,11 +196,11 @@ static const int probe_access_atfork_status = pthread_atfork(
 	});
 #endif
 
-uint64_t bpftime_override_return(uint64_t ctx, uint64_t value);
-uint64_t bpftime_set_retval(uint64_t retval);
+uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept;
+uint64_t bpftime_set_retval(uint64_t retval) noexcept;
 
 uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
-			      uint64_t p2, uint64_t p3)
+			      uint64_t p2, uint64_t p3) noexcept
 {
 	(void)fmt_size;
 	const char *fmt_str = (const char *)fmt;
@@ -182,12 +212,12 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 	return 0;
 }
 
-uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t)
+uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 {
 	return -EOPNOTSUPP;
 }
 
-long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
+long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2) noexcept
 {
 	return strncmp(s1, s2, s1_sz);
 }
@@ -206,8 +236,8 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 	}
 	struct iovec local = { dst, size };
 	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, ov->pid, &local, 1, &remote, 1,
-		       0) == static_cast<ssize_t>(size);
+	return syscall(SYS_process_vm_readv, static_cast<long>(ov->pid), &local,
+		       1L, &remote, 1L, 0L) == static_cast<ssize_t>(size);
 }
 #endif
 
@@ -270,9 +300,10 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 			struct iovec wide_local = { window->storage, fetch };
 			struct iovec wide_remote = { reinterpret_cast<void *>(start),
 						    fetch };
-			ssize_t got = syscall(SYS_process_vm_readv, pid,
-					      &wide_local, 1, &wide_remote, 1,
-					      0);
+			ssize_t got = syscall(SYS_process_vm_readv,
+					      static_cast<long>(pid),
+					      &wide_local, 1L, &wide_remote, 1L,
+					      0L);
 			if (got >= (ssize_t)(behind + size)) {
 				window->base = reinterpret_cast<const char *>(start);
 				window->len = (size_t)got;
@@ -287,8 +318,8 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 	}
 	struct iovec local = { dst, size };
 	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, pid, &local, 1, &remote, 1,
-		       0) == (ssize_t)size;
+	return syscall(SYS_process_vm_readv, static_cast<long>(pid), &local, 1L,
+		       &remote, 1L, 0L) == (ssize_t)size;
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
@@ -313,7 +344,7 @@ static inline bool is_current_synthetic_task_range(uintptr_t addr,
 #endif
 
 int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
-			   uint64_t)
+			   uint64_t) noexcept
 {
 	if (unlikely(size < 0)) {
 		SPDLOG_ERROR("Invalid size: {}", size);
@@ -365,8 +396,10 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 	struct iovec local = { const_cast<void *>(src), size };
 	struct iovec remote = { dst, size };
 	return syscall(SYS_process_vm_writev,
-		       probe_access_atfork_status == 0 ? probe_access_pid : getpid(),
-		       &local, 1, &remote, 1, 0) == (ssize_t)size;
+		       static_cast<long>(probe_access_atfork_status == 0 ?
+						 probe_access_pid :
+						 getpid()),
+		       &local, 1L, &remote, 1L, 0L) == (ssize_t)size;
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
@@ -374,7 +407,7 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 #endif
 
 int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
-				 uint64_t, uint64_t)
+				 uint64_t, uint64_t) noexcept
 {
 	if (unlikely(bpftime::current_perf_sample_override != nullptr)) {
 		return -EPERM;
@@ -445,7 +478,7 @@ static uint64_t bpftime_prng_seed_userspace() noexcept
 	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
 }
 
-uint64_t bpftime_get_prandom_u32()
+uint64_t bpftime_get_prandom_u32() noexcept
 {
 	uint64_t s = bpftime_prng_state;
 	if (__builtin_expect(s == 0, 0))
@@ -457,20 +490,8 @@ uint64_t bpftime_get_prandom_u32()
 	return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL);
 }
 
-uint64_t bpftime_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-				     uint64_t)
-{
-	timespec spec;
-#ifdef __APPLE__
-	clock_gettime(CLOCK_MONOTONIC, &spec); // or CLOCK_MONOTONIC_RAW
-#else
-	clock_gettime(CLOCK_MONOTONIC_COARSE, &spec);
-#endif
-	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
-}
-
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-				   uint64_t)
+				   uint64_t) noexcept
 {
 	timespec spec{};
 #ifdef CLOCK_BOOTTIME
@@ -478,6 +499,21 @@ uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 		return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
 #endif
 	clock_gettime(CLOCK_MONOTONIC, &spec);
+	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+}
+
+// bpf_ktime_get_tai_ns (208): the kernel reads CLOCK_TAI. Linux's vDSO serves
+// CLOCK_TAI, so the call stays in userspace; CLOCK_REALTIME stands in on
+// systems without CLOCK_TAI (TAI differs from it only by a constant offset).
+uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
+				  uint64_t) noexcept
+{
+	timespec spec{};
+#ifdef CLOCK_TAI
+	clock_gettime(CLOCK_TAI, &spec);
+#else
+	clock_gettime(CLOCK_REALTIME, &spec);
+#endif
 	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
 }
 
@@ -538,9 +574,22 @@ static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
 static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
 
+#if __linux__
+constexpr uint64_t BPFTIME_PIDNS_INO_UNAVAILABLE = UINT64_MAX;
+// This process's PID namespace as stat(2) reports /proc/self/ns/pid, filled by
+// the first bpf_get_ns_current_pid_tgid call (or BPFTIME_PIDNS_INO_UNAVAILABLE
+// if /proc/self/ns/pid is unavailable, so failed lookups are not retried).
+static std::atomic<uint64_t> bpftime_cached_pidns_dev{ 0 };
+static std::atomic<uint64_t> bpftime_cached_pidns_ino{ 0 };
+#endif
+
 static void bpftime_refresh_cached_identity_in_child()
 {
 	bpftime_cached_tgid = getpid();
+#if __linux__
+	// A child forked after unshare(CLONE_NEWPID) lives in the new namespace.
+	bpftime_cached_pidns_ino.store(0, std::memory_order_relaxed);
+#endif
 	bpftime_prng_state = 0;
 	// tid is meaningless in the child; the next helper call refills it.
 #if __linux__
@@ -607,7 +656,7 @@ static __attribute__((noinline)) uint64_t read_current_cgroup_id()
 }
 
 static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
-					    uint64_t, uint64_t)
+					    uint64_t, uint64_t) noexcept
 {
 	if (bpftime_identity_atfork_status != 0)
 		return 0;
@@ -633,7 +682,7 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 #endif
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
-				      uint64_t)
+				      uint64_t) noexcept
 {
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov != nullptr && ov->pid > 0) {
@@ -676,6 +725,67 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 	return bpftime_cached_host_identity;
 #else
 	return ((uint64_t)bpftime_cached_tgid << 32) | bpftime_cached_tid;
+#endif
+}
+
+// bpf_get_ns_current_pid_tgid(dev, ino, nsdata, size) reports the calling pid
+// and tgid as seen in the PID namespace identified by (dev, ino). bpftime runs
+// inside the traced process, so it answers for that process's own namespace;
+// any other (dev, ino) fails with -EINVAL and zeroes nsdata, as the kernel does
+// on a namespace mismatch. The namespace is read once per process.
+uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
+					 uint64_t nsdata, uint64_t size,
+					 uint64_t) noexcept
+{
+	struct pidns_info {
+		uint32_t pid;
+		uint32_t tgid;
+	};
+	auto *info = reinterpret_cast<pidns_info *>((uintptr_t)nsdata);
+	if (info == nullptr)
+		return (uint64_t)(int64_t)-EINVAL;
+	if (size != sizeof(pidns_info)) {
+		memset(info, 0, size);
+		return (uint64_t)(int64_t)-EINVAL;
+	}
+#if __linux__
+	uint64_t ns_ino =
+		bpftime_cached_pidns_ino.load(std::memory_order_acquire);
+	if (ns_ino == 0) {
+		int saved_errno = errno;
+		struct stat st {};
+		if (stat("/proc/self/ns/pid", &st) == 0 && st.st_ino != 0 &&
+		    (uint64_t)st.st_ino != BPFTIME_PIDNS_INO_UNAVAILABLE) {
+			bpftime_cached_pidns_dev.store(
+				st.st_dev, std::memory_order_relaxed);
+			ns_ino = st.st_ino;
+		} else {
+			ns_ino = BPFTIME_PIDNS_INO_UNAVAILABLE;
+		}
+		bpftime_cached_pidns_ino.store(ns_ino,
+					       std::memory_order_release);
+		errno = saved_errno;
+	}
+	if (ns_ino == BPFTIME_PIDNS_INO_UNAVAILABLE || ino != ns_ino ||
+	    dev != bpftime_cached_pidns_dev.load(std::memory_order_relaxed)) {
+		memset(info, 0, sizeof(*info));
+		return (uint64_t)(int64_t)-EINVAL;
+	}
+	// The namespace-local ids are the cached getpid()/gettid() values (the
+	// BPFTIME_HOST_PROCFS translation belongs to bpf_get_current_pid_tgid);
+	// this call fills the thread's cache.
+	(void)bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	if (bpftime_identity_atfork_status != 0) {
+		info->tgid = (uint32_t)getpid();
+		info->pid = (uint32_t)syscall(SYS_gettid);
+		return 0;
+	}
+	info->tgid = (uint32_t)bpftime_cached_tgid;
+	info->pid = (uint32_t)bpftime_cached_tid;
+	return 0;
+#else
+	memset(info, 0, sizeof(*info));
+	return (uint64_t)(int64_t)-EOPNOTSUPP;
 #endif
 }
 
@@ -724,12 +834,18 @@ static long btf_member_offset(const struct btf *btf, int type_id,
 #endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+struct task_struct_layout {
+	size_t size = 64 * 1024;
+	long tpbase = -1;
+	long pid = -1;
+	long tgid = -1;
+};
 // Kernel BTF may hold several task_struct structs (empty forwards on 5.4
 // kernels), so scan every non-empty candidate instead of a name lookup.
-static const std::pair<size_t, long> &resolve_task_layout()
+static const task_struct_layout &resolve_task_layout()
 {
-	static const std::pair<size_t, long> layout = []() {
-		std::pair<size_t, long> result{ 64 * 1024, -1 };
+	static const task_struct_layout layout = []() {
+		task_struct_layout result;
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 		struct btf *btf = btf__parse_raw("/sys/kernel/btf/vmlinux");
 		if (btf != nullptr && libbpf_get_error(btf) == 0) {
@@ -753,7 +869,25 @@ static const std::pair<size_t, long> &resolve_task_layout()
 					continue;
 				int64_t size = btf__resolve_size(btf, (int)id);
 				if (size >= (int64_t)sizeof(void *))
-					result.first = (size_t)size;
+					result.size = (size_t)size;
+				result.pid = result.tgid = -1;
+				for (auto field :
+				     { std::pair{ "pid", &result.pid },
+				       std::pair{ "tgid", &result.tgid } }) {
+					int member_type = 0;
+					long offset =
+						btf_member_offset(btf, id,
+								  field.first,
+								  &member_type);
+					if (offset >= 0 &&
+					    size_t(offset) <=
+						    result.size -
+							    sizeof(uint32_t) &&
+					    btf__resolve_size(btf,
+							      member_type) ==
+						    sizeof(uint32_t))
+						*field.second = offset;
+				}
 				long offset = 0;
 				int type_id = (int)id;
 				for (const char *member : path) {
@@ -766,7 +900,7 @@ static const std::pair<size_t, long> &resolve_task_layout()
 					}
 					offset += m;
 				}
-				result.second = offset;
+				result.tpbase = offset;
 				if (offset >= 0)
 					break;
 			}
@@ -780,7 +914,7 @@ static const std::pair<size_t, long> &resolve_task_layout()
 
 long bpftime_get_current_task_tpbase_offset() noexcept
 {
-	long offset = resolve_task_layout().second;
+	long offset = resolve_task_layout().tpbase;
 	if (offset >= 0)
 		return offset;
 #if defined(__x86_64__)
@@ -792,7 +926,7 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 #endif
 
 uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
-				  uint64_t)
+				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	// Keep the per-thread task storage on the heap through a pthread key
@@ -804,7 +938,7 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	// BTF when available so programs that read the TLS base through
 	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
 	static const auto &task_layout = resolve_task_layout();
-	static const size_t task_storage_size = task_layout.first;
+	static const size_t task_storage_size = task_layout.size;
 	static pthread_key_t task_key;
 	static const int task_key_status = pthread_key_create(&task_key, free);
 	if (task_key_status != 0)
@@ -835,6 +969,19 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			       (size_t)resolved :
 			       SIZE_MAX;
 	}();
+	// Kernel task fields and helper 14 describe the same cached host
+	// identity. Refresh copied fields after fork as well as on ordinary
+	// helper calls.
+	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
+		int saved_errno = errno;
+		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+		errno = saved_errno;
+		uint32_t pid = identity, tgid = identity >> 32;
+		if (task_layout.pid >= 0)
+			memcpy(task + task_layout.pid, &pid, sizeof(pid));
+		if (task_layout.tgid >= 0)
+			memcpy(task + task_layout.tgid, &tgid, sizeof(tgid));
+	}
 	if (tpbase_offset != SIZE_MAX) {
 		void *thread_pointer = __builtin_thread_pointer();
 		if (const auto *ov = bpftime::current_perf_sample_override;
@@ -853,15 +1000,19 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 }
 
 uint64_t bpf_get_current_uid_gid(uint64_t, uint64_t, uint64_t, uint64_t,
-				 uint64_t)
+				 uint64_t) noexcept
 {
 	// Credentials can change after startup, so query them on every call.
 	return (static_cast<uint64_t>(getgid()) << 32) |
 	       static_cast<uint32_t>(getuid());
 }
 
-uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t,
+			      uint64_t) noexcept
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	auto now = std::chrono::steady_clock::now();
 	auto ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
 	return ns.time_since_epoch().count();
@@ -976,7 +1127,7 @@ read_current_comm_fallback(uint64_t buf, uint64_t size)
 }
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
-				  uint64_t, uint64_t)
+				  uint64_t, uint64_t) noexcept
 {
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov != nullptr && ov->comm != nullptr) {
@@ -1010,6 +1161,25 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 // keep the -1 + errno contract. A backend that already returns a specific
 // kernel errno (for example -ENOTSUP from an unsupported operation) passes
 // through unchanged.
+namespace
+{
+// A BPF map helper runs inside an intercepted host function, so the errno a
+// map backend sets to report its own failure (ENOENT on a miss, E2BIG on a
+// full queue) is not the host's to keep: it becomes the helper's negative
+// return value, and the host thread must see whatever it had before.
+class host_errno_guard {
+	int saved = errno;
+    public:
+	host_errno_guard() = default;
+	~host_errno_guard()
+	{
+		errno = saved;
+	}
+	host_errno_guard(const host_errno_guard &) = delete;
+	host_errno_guard &operator=(const host_errno_guard &) = delete;
+};
+} // namespace
+
 static uint64_t kernel_map_helper_result(long result)
 {
 	if (result >= 0)
@@ -1019,52 +1189,80 @@ static uint64_t kernel_map_helper_result(long result)
 	return (uint64_t)-(errno != 0 ? errno : EINVAL);
 }
 
-uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
-					uint64_t, uint64_t)
+// A map helper's first argument is a map fd. The kernel verifier rejects any
+// other scalar there; here a value above INT_MAX would be truncated by (int)
+// to some unrelated fd (0x100000005 -> 5), so map it to -1, which no map
+// handler has, and the helper fails like any other non-map fd.
+static inline int map_helper_fd(uint64_t map)
 {
+	return map > (uint64_t)INT_MAX ? -1 : (int)map;
+}
+
+uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
+					uint64_t, uint64_t) noexcept
+{
+	host_errno_guard preserve_host_errno;
 	return (uint64_t)bpftime::shm_holder.global_shared_memory
-		.bpf_map_lookup_elem((int)map, (void *)key, false);
+		.bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
+}
+
+uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
+					       uint64_t cpu, uint64_t,
+					       uint64_t) noexcept
+{
+	host_errno_guard preserve_host_errno;
+	return (uint64_t)bpftime::shm_holder.global_shared_memory
+		.bpf_map_lookup_percpu_elem(map_helper_fd(map), (void *)key,
+					    cpu > UINT32_MAX ? UINT32_MAX :
+							       (uint32_t)cpu);
 }
 
 uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t value, uint64_t flags,
-					uint64_t)
+					uint64_t) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
-			(int)map, (void *)key, (void *)value, flags, false));
+			map_helper_fd(map), (void *)key, (void *)value, flags,
+			false));
 }
 
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
-					uint64_t, uint64_t)
+					uint64_t, uint64_t) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
-			(int)map, (void *)key, false));
+			map_helper_fd(map), (void *)key, false));
 }
 
 uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
-				      uint64_t flags, uint64_t, uint64_t)
+				      uint64_t flags, uint64_t,
+				      uint64_t) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_push_elem(
-			(int)map, (void *)value, flags, false));
+			map_helper_fd(map), (void *)value, flags, false));
 }
 
 uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
-				     uint64_t, uint64_t)
+				     uint64_t, uint64_t) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_pop_elem(
-			(int)map, (void *)value, false));
+			map_helper_fd(map), (void *)value, false));
 }
 
 uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
-				      uint64_t, uint64_t)
+				      uint64_t, uint64_t) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_peek_elem(
-			(int)map, (void *)value, false));
+			map_helper_fd(map), (void *)value, false));
 }
 
 #ifdef ENABLE_PROBE_READ_CHECK
@@ -1092,7 +1290,7 @@ static void clear_probe_memory(void *dst, size_t size)
 #endif
 
 int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
-			   uint64_t)
+			   uint64_t) noexcept
 {
 	if (bufsz == 0)
 		return 0;
@@ -1174,8 +1372,11 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 }
 
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-				 uint64_t)
+				 uint64_t) noexcept
 {
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->ktime_ns != 0)
+		return ov->ktime_ns;
 	struct timespec ts;
 #if __APPLE__
 	clock_gettime(CLOCK_MONOTONIC, &ts); // or CLOCK_MONOTONIC_RAW
@@ -1186,7 +1387,7 @@ uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 }
 
 uint64_t bpf_ringbuf_output(uint64_t rb, uint64_t data, uint64_t size,
-			    uint64_t flags, uint64_t)
+			    uint64_t flags, uint64_t) noexcept
 {
 	int fd = (int)rb;
 	if (flags & ~(BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP))
@@ -1202,7 +1403,7 @@ uint64_t bpf_ringbuf_output(uint64_t rb, uint64_t data, uint64_t size,
 }
 
 uint64_t bpf_ringbuf_reserve(uint64_t rb, uint64_t size, uint64_t flags,
-			     uint64_t, uint64_t)
+			     uint64_t, uint64_t) noexcept
 {
 	int fd = (int)rb;
 	if (flags != 0) {
@@ -1213,7 +1414,7 @@ uint64_t bpf_ringbuf_reserve(uint64_t rb, uint64_t size, uint64_t flags,
 }
 
 uint64_t bpf_ringbuf_submit(uint64_t data, uint64_t flags, uint64_t, uint64_t,
-			    uint64_t)
+			    uint64_t) noexcept
 {
 	int32_t *ptr = (int32_t *)(uintptr_t)data;
 	int fd = ptr[-1];
@@ -1227,7 +1428,7 @@ uint64_t bpf_ringbuf_submit(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 }
 
 uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
-			     uint64_t)
+			     uint64_t) noexcept
 {
 	int32_t *ptr = (int32_t *)(uintptr_t)data;
 	int fd = ptr[-1];
@@ -1240,17 +1441,26 @@ uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 	return 0;
 }
 
-uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
-			       uint64_t data, uint64_t size)
+uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
+			   uint64_t) noexcept
 {
+	return bpftime_ringbuf_query(map_helper_fd(rb), flags);
+}
+
+uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
+			       uint64_t data, uint64_t size) noexcept
+{
+	(void)ctx;
+	(void)flags;
 	int32_t current_cpu = bpftime_get_perf_output_cpu();
 	if (unlikely(current_cpu == -1)) {
 		SPDLOG_DEBUG(
 			"Unable to get current cpu when running perf event output");
 		return (uint64_t)-1;
 	}
-	// Software perf events are sharded by (pid, tid) and the consumer polls
-	// every slot, so no per-cpu invariant has to be emulated in userspace.
+	// Software perf events write directly into their consumer ring under a
+	// non-blocking robust mutex and the consumer polls every slot, so no
+	// per-cpu invariant has to be emulated in userspace.
 	// Pinning the thread to the current cpu around each output cost three
 	// scheduler syscalls (getaffinity + two setaffinity) and forced two
 	// migrations per event for no correctness benefit. The cpu index comes
@@ -1279,9 +1489,14 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 		}
 		int32_t perf_handler_fd =
 			__atomic_load_n(val_ptr, __ATOMIC_ACQUIRE);
-		return (uint64_t)bpftime_perf_event_output(
-			perf_handler_fd, (const void *)(uintptr_t)data,
-			(size_t)size);
+		const int saved_errno = errno;
+		try {
+			return (uint64_t)bpftime_perf_event_output(
+				perf_handler_fd, (const void *)(uintptr_t)data,
+				(size_t)size);
+		} catch (...) {
+			return errno = saved_errno, (uint64_t)-ENOMEM;
+		}
 	}
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 	else if (map_ty == bpftime::bpf_map_type::
@@ -1354,7 +1569,230 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 	}
 }
 
-uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
+static thread_local uint32_t current_tail_call_depth = 0;
+
+scoped_async_tail_call_depth::scoped_async_tail_call_depth(
+	uint32_t depth) noexcept
+	: prev_depth(current_tail_call_depth)
+{
+	current_tail_call_depth = depth;
+}
+
+scoped_async_tail_call_depth::~scoped_async_tail_call_depth() noexcept
+{
+	current_tail_call_depth = prev_depth;
+}
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+static std::atomic<uint32_t> async_tc_fork_gen{ 1 };
+static const int async_tc_atfork = pthread_atfork(
+	nullptr, nullptr, [] { async_tc_fork_gen.fetch_add(1); });
+
+static bool async_tc_parse_hex(const char *&p, uintptr_t &out) noexcept
+{
+	uintptr_t v = 0;
+	const char *s = p;
+	for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p)
+		v = (v << 4) | (*p <= '9' ? uintptr_t(*p - '0') : uintptr_t(*p - 'a' + 10));
+	out = v;
+	return p != s;
+}
+
+// Raw-syscall /proc/self/maps scan for sp's readable VMA (zero malloc/locks,
+// cached per thread) so bounded stack snapshots never fault past stack top.
+static bool async_tc_find_sp_vma(uintptr_t sp, uintptr_t &lo, uintptr_t &hi,
+				 bool &is_main) noexcept
+{
+	int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps",
+			      O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char buf[4096], line[160];
+	size_t lp = 0;
+	for (ssize_t n; (n = syscall(SYS_read, fd, buf, sizeof(buf))) > 0;) {
+		for (ssize_t i = 0; i < n; ++i) {
+			if (buf[i] != '\n') {
+				if (lp + 1 < sizeof(line))
+					line[lp++] = buf[i];
+				continue;
+			}
+			line[lp] = '\0';
+			const size_t len = lp;
+			lp = 0;
+			const char *p = line;
+			uintptr_t s = 0, e = 0;
+			if (async_tc_parse_hex(p, s) && *p++ == '-' &&
+			    async_tc_parse_hex(p, e) && *p++ == ' ' &&
+			    *p == 'r' && sp >= s && sp < e) {
+				lo = s;
+				hi = e;
+				is_main = len >= 7 && memcmp(line + len - 7, "[stack]", 7) == 0;
+				syscall(SYS_close, fd);
+				return true;
+			}
+		}
+	}
+	syscall(SYS_close, fd);
+	return false;
+}
+
+static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
+					int idx, const void *next_ctx,
+					size_t next_size) noexcept
+{
+	auto *ring = bpftime::shm_holder.global_shared_memory
+			     .get_async_tail_call_ring();
+	if (!ring || bpftime::current_perf_sample_override || !prog)
+		return false;
+	const uint8_t af = prog->get_async_flags(
+		ring->prog_array_gen.load(std::memory_order_acquire));
+	if (!(af & bpftime::ASYNC_FLAG_CHAIN_OK))
+		return false;
+	const uint16_t mask = ring->match_rule_mask(prog->prog_name(), idx);
+	if (mask == 0)
+		return false;
+	bool trigger = false;
+	for (uint32_t m = mask; m != 0; m &= (m - 1)) {
+		const uint32_t r = static_cast<uint32_t>(__builtin_ctz(m));
+		uint8_t &hits = bpftime_async_tail_call_hit_slot(r);
+		if (hits < 255)
+			++hits;
+		if (hits >= ring->rules[r].nth)
+			trigger = true;
+	}
+	if (!trigger || !bpftime::bpftime_try_offload_async_exec(
+				prog, next_ctx, next_size,
+				static_cast<uint8_t>(current_tail_call_depth),
+				af))
+		return false;
+	bpftime::current_thread_tail_call_ret = 0;
+	return true;
+}
+} // namespace
+} // extern "C"
+
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
+				    const void *next_ctx, size_t next_size,
+				    uint8_t tail_call_depth,
+				    uint8_t af) noexcept
+{
+	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	if (!ring || current_perf_sample_override || !prog ||
+	    prog->get_prog_fd() < 0 || !(af & ASYNC_FLAG_CHAIN_OK) ||
+	    next_size > bpftime_async_tail_call_ring::MAX_CTX_BYTES)
+		return false;
+
+	struct thread_info {
+		uint32_t gen;
+		int pid, tid;
+		uintptr_t lo, hi;
+		bool vma_failed;
+	};
+	static __thread thread_info ti __attribute__((tls_model("initial-exec"))) = {};
+	static __thread bool in_push __attribute__((tls_model("initial-exec"))) = false;
+	if (in_push)
+		return false;
+	in_push = true;
+	const int saved_errno = errno;
+	const uint32_t gen = async_tc_fork_gen.load(std::memory_order_relaxed);
+	if (async_tc_atfork != 0 || ti.gen != gen) {
+		ti = { gen, (int)syscall(SYS_getpid), (int)syscall(SYS_gettid),
+		       0, 0, false };
+	}
+
+	const int slot_idx = bpftime_claim_or_get_async_slot();
+	if (slot_idx < 0 ||
+	    ring->slots[slot_idx].ready.load(std::memory_order_relaxed) != 0) {
+		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		errno = saved_errno;
+		in_push = false;
+		return false;
+	}
+	auto &slot = ring->slots[slot_idx];
+	if (next_ctx && next_size > 0)
+		memcpy(slot.ctx_buf, next_ctx, next_size);
+	slot.ctx_len = static_cast<uint32_t>(next_size);
+	slot.target_prog_fd = prog->get_prog_fd();
+	slot.pid = ti.pid;
+	slot.tid = ti.tid;
+	slot.tail_call_depth = tail_call_depth;
+	slot.ktime_ns = bpftime_ktime_get_ns(0, 0, 0, 0, 0);
+	slot.comm[0] = '\0';
+	(void)bpftime_get_current_comm(
+		reinterpret_cast<uint64_t>(slot.comm), sizeof(slot.comm), 0, 0, 0);
+	uint64_t cookie = 0;
+	slot.has_cookie = bpftime_get_current_thread_cookie(&cookie) ? 1 : 0;
+	slot.attach_cookie = slot.has_cookie ? cookie : 0;
+	slot.func_ip = attach::current_thread_attach_func_ip;
+
+	uint64_t fsbase = 0, sp = 0;
+#if defined(__x86_64__)
+	__asm__ volatile("mov %%fs:0, %0" : "=r"(fsbase));
+	constexpr size_t sp_off = 19 * 8;
+#else
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(fsbase));
+	constexpr size_t sp_off = 31 * 8;
+#endif
+	slot.fsbase = fsbase;
+	uint32_t stack_len = 0;
+	if ((af & ASYNC_FLAG_STACK_SNAP) && ring->max_stack_bytes > 0 &&
+	    next_size >= sp_off + 8) {
+		memcpy(&sp, slot.ctx_buf + sp_off, 8);
+		if (sp != 0) {
+			uintptr_t copy_hi = (sp >= ti.lo && sp < ti.hi) ? ti.hi : 0;
+			if (!copy_hi && !ti.vma_failed) {
+				uintptr_t vlo = 0, vhi = 0;
+				bool is_main = false;
+				if (async_tc_find_sp_vma(sp, vlo, vhi, is_main) &&
+				    ((fsbase > sp && fsbase <= vhi &&
+				      (fsbase - sp) <= (64ULL << 20)) ||
+				     is_main)) {
+					ti.lo = vlo;
+					ti.hi = (fsbase > sp && fsbase <= vhi &&
+						 (fsbase - sp) <= (64ULL << 20)) ?
+							static_cast<uintptr_t>(fsbase) : vhi;
+					copy_hi = ti.hi;
+				} else {
+					ti.vma_failed = true;
+				}
+			}
+			if (copy_hi > sp) {
+				stack_len = static_cast<uint32_t>(std::min<size_t>(
+					copy_hi - sp, ring->max_stack_bytes));
+				memcpy(ring->stack_buf(static_cast<uint32_t>(slot_idx)),
+				       reinterpret_cast<const void *>(sp), stack_len);
+			}
+		}
+	}
+	slot.stack_rsp = sp;
+	slot.stack_len = stack_len;
+	slot.executing = 0;
+	slot.ready.store(1, std::memory_order_release);
+	ring->enqueued.fetch_add(1, std::memory_order_relaxed);
+	errno = saved_errno;
+	in_push = false;
+	return true;
+}
+} // namespace bpftime
+#else
+} // extern "C"
+namespace bpftime
+{
+bool bpftime_try_offload_async_exec(const bpftime_prog *, const void *, size_t,
+				    uint8_t, uint8_t) noexcept
+{
+	return false;
+}
+} // namespace bpftime
+#endif
+extern "C" {
+
+uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
+			   uint64_t index) noexcept
 {
 	int fd = (int)prog_array;
 	if (!bpftime_is_prog_array(fd)) {
@@ -1373,9 +1811,12 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 	SPDLOG_DEBUG("tail call helper: calling prog fd {}", to_call_fd);
 
 	if (bpftime_is_prog_fd(to_call_fd)) {
-		constexpr uint32_t MAX_TAIL_CALL_CNT = 32;
-		static thread_local uint32_t tail_call_depth = 0;
-		if (tail_call_depth >= MAX_TAIL_CALL_CNT) {
+		// Keep the kernel-compatible 32-call cap on foreground workload
+		// threads, and allow 128 tail calls on out-of-process collector
+		// threads (software perf sampling / async tail-call drain).
+		const uint32_t max_tail_call_cnt =
+			bpftime::current_perf_sample_override ? 128u : 32u;
+		if (current_tail_call_depth >= max_tail_call_cnt) {
 			SPDLOG_ERROR("tail call depth limit exceeded");
 			return -1;
 		}
@@ -1390,26 +1831,50 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 			{
 				depth--;
 			}
-		} guard(tail_call_depth);
+		} guard(current_tail_call_depth);
+
+		auto compile_tail_call_target =
+			[&]() -> std::unique_ptr<bpftime::bpftime_prog> {
+			const auto &handler =
+				std::get<bpftime::bpf_prog_handler>(
+					bpftime::shm_holder.global_shared_memory
+						.get_handler(to_call_fd));
+			auto target = std::make_unique<bpftime::bpftime_prog>(
+				handler.insns.data(), handler.insns.size(),
+				handler.name.c_str());
+			target->set_prog_fd(to_call_fd);
+			if (bpftime::load_prog_and_helpers(
+				    target.get(),
+				    bpftime::bpftime_get_runtime_config()) < 0)
+				return nullptr;
+			return target;
+		};
 
 		bpftime::bpftime_prog *prog = nullptr;
-		try {
-			prog = get_global_attach_ctx().find_instantiated_prog(
-				to_call_fd);
-		} catch (const std::exception &) {
-		}
-		std::optional<bpftime::bpftime_prog> fallback;
-		if (prog == nullptr) {
-			const auto &handler = std::get<bpftime::bpf_prog_handler>(
-				bpftime::shm_holder.global_shared_memory.get_handler(
-					to_call_fd));
-			fallback.emplace(handler.insns.data(), handler.insns.size(),
-					 handler.name.c_str());
-			prog = &*fallback;
-			if (bpftime::load_prog_and_helpers(
-				    prog,
-				    bpftime::bpftime_get_runtime_config()) < 0)
-				return -1;
+		std::unique_ptr<bpftime::bpftime_prog> fallback;
+		if (auto *cache = bpftime::current_test_run_prog_cache;
+		    __builtin_expect(cache != nullptr, 0)) {
+			if (auto it = cache->find(to_call_fd);
+			    it != cache->end()) {
+				prog = it->second.get();
+			} else {
+				auto target = compile_tail_call_target();
+				if (!target)
+					return -1;
+				prog = target.get();
+				cache->emplace(to_call_fd, std::move(target));
+			}
+		} else {
+			if (auto *attach_ctx = global_attach_ctx_or_null();
+			    attach_ctx != nullptr)
+				prog = attach_ctx->find_instantiated_prog(
+					to_call_fd);
+			if (prog == nullptr) {
+				fallback = compile_tail_call_target();
+				if (!fallback)
+					return -1;
+				prog = fallback.get();
+			}
 		}
 
 		char context[64];
@@ -1430,6 +1895,11 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 		}
 		if (next_context == context)
 			bpftime_prepare_tail_call_context(context, ctx);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+		if (try_offload_async_tail_call(prog, idx, next_context,
+						next_size))
+			return 0;
+#endif
 		uint64_t retval = 0;
 		int err = prog->bpftime_prog_exec(next_context, next_size, &retval);
 		if (err < 0) {
@@ -1468,10 +1938,14 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array, uint64_t index)
 }
 
 uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
-				   uint64_t)
+				   uint64_t) noexcept
 {
+	(void)ctx;
 	if (auto *signal_ctx = bpftime::attach::current_signal_callback)
 		return signal_ctx->cookie.value_or(0);
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->has_cookie)
+		return ov->attach_cookie;
 	uint64_t cookie;
 	if (bpftime_get_current_thread_cookie(&cookie)) {
 		SPDLOG_DEBUG("Get cookie: {}", cookie);
@@ -1482,10 +1956,14 @@ uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
 	}
 }
 
-uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t,
+			     uint64_t) noexcept
 {
 	if (auto *ctx = bpftime::attach::current_signal_callback)
 		return ctx->function_ip;
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr && ov->func_ip != 0)
+		return ov->func_ip;
 	return bpftime::attach::current_thread_attach_func_ip;
 }
 
@@ -1508,7 +1986,7 @@ static void bpftime_init_vdso_getcpu()
 }
 
 static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
-					 uint64_t, uint64_t)
+					 uint64_t, uint64_t) noexcept
 {
 	unsigned node = 0;
 	const int saved_errno = errno;
@@ -1525,7 +2003,7 @@ static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
 }
 #endif
 
-uint64_t bpftime_get_smp_processor_id()
+uint64_t bpftime_get_smp_processor_id() noexcept
 {
 	int cpu = my_sched_getcpu();
 	if (cpu == -1) {
@@ -1537,7 +2015,7 @@ uint64_t bpftime_get_smp_processor_id()
 
 // From https://github.com/microsoft/ebpf-for-windows
 int64_t bpftime_csum_diff(const void *from, int from_size, const void *to,
-			  int to_size, int seed)
+			  int to_size, int seed) noexcept
 {
 	int csum_diff = -EINVAL;
 
@@ -1571,7 +2049,7 @@ Exit:
 
 #define ETH_HLEN 14 /* Total octets in header.	 */
 
-long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset)
+long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset) noexcept
 {
 	// We don't use xdp meta data
 	uint64_t data = xdp->data + offset;
@@ -1596,7 +2074,8 @@ long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset)
 	return 0;
 }
 
-long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md, int delta)
+long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
+			     int delta) noexcept
 {
 	// We don't use xdp meta data
 	uint64_t data = xdp_md->data_end + delta;
@@ -1604,12 +2083,14 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md, int delta)
 	    data > xdp_md->buffer_end) {
 		return -EINVAL;
 	}
+	if (delta > 0)
+		memset(reinterpret_cast<void *>(xdp_md->data_end), 0, delta);
 	xdp_md->data_end = data;
 	return 0;
 }
 
 long bpftime_xdp_load_bytes(struct xdp_md_userspace *xdp_md, __u32 offset,
-			    void *buf, __u32 len)
+			    void *buf, __u32 len) noexcept
 {
 	// We don't support fragmented packets
 	uint64_t data = xdp_md->data + offset;
@@ -1622,8 +2103,9 @@ long bpftime_xdp_load_bytes(struct xdp_md_userspace *xdp_md, __u32 offset,
 using namespace bpftime;
 
 int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
-			    uint64_t, uint64_t)
+			    uint64_t, uint64_t) noexcept
 {
+	(void)ctx_raw;
 	if (!(flags & BPF_F_USER_STACK)) {
 		SPDLOG_ERROR(
 			"bpftime_get_stackid only supports collect user stack!");
@@ -1632,9 +2114,11 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 
 	const int ATTACH_UPROBE = 6;
 
-	auto &attach_ctx = get_global_attach_ctx();
+	auto *attach_ctx = global_attach_ctx_or_null();
+	if (attach_ctx == nullptr)
+		return -ENOTSUP;
 	auto attach_impl =
-		attach_ctx.get_attach_impl_by_attach_type(ATTACH_UPROBE);
+		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
 	if (!attach_impl.has_value()) {
 		SPDLOG_ERROR(
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
@@ -1659,28 +2143,33 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 		frame_count -= frames_to_skip;
 	}
 	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
+	const int saved_errno = errno;
 	int real_map_fd = (int)map_raw;
 	shm_write_window_guard shm_window;
+	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
+		return errno = saved_errno, -EINVAL;
 	auto &map_handler = std::get<bpf_map_handler>(
 		shm_holder.global_shared_memory.get_handler(real_map_fd));
 
 	robust_shm_trylock_guard guard(map_handler.get_map_lock());
 	if (!guard.owns_lock())
-		return -EBUSY;
-	auto impl = *shm_holder.global_shared_memory.try_get_stack_trace_impl(
+		return errno = saved_errno, -EBUSY;
+	auto impl = shm_holder.global_shared_memory.try_get_stack_trace_impl(
 		real_map_fd);
-	int ret = impl->fill_stack_trace(frames, frame_count,
-					 flags & BPF_F_REUSE_STACKID,
-					 flags & BPF_F_FAST_STACK_CMP);
+	if (!impl.has_value() || *impl == nullptr)
+		return errno = saved_errno, -EINVAL;
+	int ret = (*impl)->fill_stack_trace(frames, frame_count,
+					    flags & BPF_F_REUSE_STACKID,
+					    flags & BPF_F_FAST_STACK_CMP);
 
 	SPDLOG_DEBUG("Got stackid {}", ret);
 	// Keep negative errno values (e.g. -EEXIST on a collision) intact;
 	// valid stack ids are non-negative and unchanged by the conversion.
-	return ret;
+	return errno = saved_errno, ret;
 }
 
 int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
-			  uint64_t flags, uint64_t)
+			  uint64_t flags, uint64_t) noexcept
 {
 	if (!(flags & BPF_F_USER_STACK)) {
 		SPDLOG_DEBUG(
@@ -1702,9 +2191,11 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 	}
 	const int ATTACH_UPROBE = 6;
 
-	auto &attach_ctx = get_global_attach_ctx();
+	auto *attach_ctx = global_attach_ctx_or_null();
+	if (attach_ctx == nullptr)
+		return -ENOTSUP;
 	auto attach_impl =
-		attach_ctx.get_attach_impl_by_attach_type(ATTACH_UPROBE);
+		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
 	if (!attach_impl.has_value()) {
 		SPDLOG_ERROR(
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
@@ -2035,6 +2526,13 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 	return get_extension_helper_group();
 }
 
+template <typename Fn>
+static std::pair<const unsigned int, bpftime_helper_info>
+helper_entry(unsigned int id, const char *name, Fn fn)
+{
+	return { id, bpftime_helper_info{ id, name, fn } };
+}
+
 // Utility function to get the kernel utilities helper group
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
@@ -2047,208 +2545,50 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 	(void)vdso_getcpu_ready;
 #endif
 	static const bpftime_helper_group kernel_helper_group = {
-		{ { BPF_FUNC_probe_read,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_read,
-			    .name = "bpf_probe_read",
-			    .fn = (void *)bpftime_probe_read,
-		    } },
+		{ helper_entry(BPF_FUNC_probe_read, "bpf_probe_read", bpftime_probe_read),
 #if defined(__linux__) && defined(__x86_64__)
-		  { BPF_FUNC_get_numa_node_id,
-		    bpftime_helper_info{ BPF_FUNC_get_numa_node_id,
-				       "bpf_get_numa_node_id",
-				       (void *)bpftime_get_numa_node_id } },
+		  helper_entry(BPF_FUNC_get_numa_node_id, "bpf_get_numa_node_id", bpftime_get_numa_node_id),
 #endif
-		  { BPF_FUNC_get_smp_processor_id,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_smp_processor_id,
-			    .name = "bpf_get_smp_processor_id",
-			    .fn = (void *)bpftime_get_smp_processor_id,
-		    } },
-		  { BPF_FUNC_csum_diff,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_csum_diff,
-			    .name = "bpf_csum_diff",
-			    .fn = (void *)bpftime_csum_diff,
-		    } },
-		  { BPF_FUNC_xdp_adjust_head,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_xdp_adjust_head,
-			    .name = "bpf_xdp_adjust_head",
-			    .fn = (void *)bpftime_xdp_adjust_head,
-		    } },
-		  { BPF_FUNC_xdp_adjust_tail,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_xdp_adjust_tail,
-			    .name = "bpf_xdp_adjust_tail",
-			    .fn = (void *)bpftime_xdp_adjust_tail,
-		    } },
-		  { BPF_FUNC_probe_read_kernel,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_read_kernel,
-			    .name = "bpf_probe_read_kernel",
-			    .fn = (void *)bpftime_probe_read,
-		    } },
-		  { BPF_FUNC_probe_read_user,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_read_user,
-			    .name = "bpf_probe_read_user",
-			    .fn = (void *)bpftime_probe_read,
-		    } },
-		  { BPF_FUNC_ktime_get_ns,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ktime_get_ns,
-			    .name = "bpf_ktime_get_ns",
-			    .fn = (void *)bpftime_ktime_get_ns,
-		    } },
-		  { BPF_FUNC_ktime_get_boot_ns,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ktime_get_boot_ns,
-			    .name = "bpf_ktime_get_boot_ns",
-			    .fn = (void *)bpftime_ktime_get_boot_ns,
-		    } },
-		  { BPF_FUNC_seq_write,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_seq_write,
-			    .name = "bpf_seq_write",
-			    .fn = (void *)bpftime_seq_write,
-		    } },
-		  { BPF_FUNC_trace_printk,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_trace_printk,
-			    .name = "bpf_trace_printk",
-			    .fn = (void *)bpftime_trace_printk,
-		    } },
-		  { BPF_FUNC_get_prandom_u32,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_prandom_u32,
-			    .name = "bpf_get_prandom_u32",
-			    .fn = (void *)bpftime_get_prandom_u32,
-		    } },
-		  { BPF_FUNC_get_current_pid_tgid,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_pid_tgid,
-			    .name = "bpf_get_current_pid_tgid",
-			    .fn = (void *)bpftime_get_current_pid_tgid,
-		    } },
+		  helper_entry(BPF_FUNC_get_smp_processor_id, "bpf_get_smp_processor_id", bpftime_get_smp_processor_id),
+		  helper_entry(BPF_FUNC_csum_diff, "bpf_csum_diff", bpftime_csum_diff),
+		  helper_entry(BPF_FUNC_xdp_adjust_head, "bpf_xdp_adjust_head", bpftime_xdp_adjust_head),
+		  helper_entry(BPF_FUNC_xdp_adjust_tail, "bpf_xdp_adjust_tail", bpftime_xdp_adjust_tail),
+		  helper_entry(BPF_FUNC_probe_read_kernel, "bpf_probe_read_kernel", bpftime_probe_read),
+		  helper_entry(BPF_FUNC_probe_read_user, "bpf_probe_read_user", bpftime_probe_read),
+		  helper_entry(BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns),
+		  helper_entry(BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns),
+		  helper_entry(BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns),
+		  helper_entry(BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write),
+		  helper_entry(BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk),
+		  helper_entry(BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32),
+		  helper_entry(BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid),
 #if __linux__
-		  { BPF_FUNC_get_current_cgroup_id,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_cgroup_id,
-			    .name = "bpf_get_current_cgroup_id",
-			    .fn = (void *)bpftime_get_current_cgroup_id } },
+		  helper_entry(BPF_FUNC_get_current_cgroup_id, "bpf_get_current_cgroup_id", bpftime_get_current_cgroup_id),
 #endif
-		  { BPF_FUNC_get_current_uid_gid,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_uid_gid,
-			    .name = "bpf_get_current_uid_gid",
-			    .fn = (void *)bpf_get_current_uid_gid } },
-		  { BPF_FUNC_get_current_task,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_task,
-			    .name = "bpf_get_current_task",
-			    .fn = (void *)bpftime_get_current_task } },
-		  { BPF_FUNC_get_current_task_btf,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_task_btf,
-			    .name = "bpf_get_current_task_btf",
-			    .fn = (void *)bpftime_get_current_task } },
-		  { BPF_FUNC_get_current_comm,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_current_comm,
-			    .name = "bpf_get_current_comm",
-			    .fn = (void *)bpftime_get_current_comm,
-		    } },
-		  { BPF_FUNC_override_return,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_override_return,
-			    .name = "bpf_override_return",
-			    .fn = (void *)bpftime_override_return,
-		    } },
-		  { BPF_FUNC_strncmp,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_strncmp,
-			    .name = "bpf_strncmp",
-			    .fn = (void *)bpftime_strncmp,
-		    } },
-		  { BPF_FUNC_probe_write_user,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_write_user,
-			    .name = "bpf_probe_write_user",
-			    .fn = (void *)bpftime_probe_write_user,
-		    } },
-		  { BPF_FUNC_set_retval,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_set_retval,
-			    .name = "bpf_set_retval",
-			    .fn = (void *)bpftime_set_retval,
-		    } },
-		  { BPF_FUNC_probe_read_user_str,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_read_user_str,
-			    .name = "bpf_probe_read_str",
-			    .fn = (void *)bpf_probe_read_str,
-		    } },
-		  { BPF_FUNC_probe_read_str,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_probe_read_str,
-			    .name = "bpf_probe_str",
-			    .fn = (void *)bpf_probe_read_str,
-		    } },
-		  { BPF_FUNC_get_stack,
-		    bpftime_helper_info{ .index = BPF_FUNC_get_stack,
-					 .name = "bpf_get_stack",
-					 .fn = (void *)bpftime_get_stack } },
-		  { BPF_FUNC_get_stackid,
-		    bpftime_helper_info{ .index = BPF_FUNC_get_stackid,
-					 .name = "bpf_get_stackid",
-					 .fn = (void *)bpftime_get_stackid } },
-
-		  { BPF_FUNC_ktime_get_coarse_ns,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ktime_get_coarse_ns,
-			    .name = "bpf_ktime_get_coarse_ns",
-			    .fn = (void *)bpf_ktime_get_coarse_ns } },
-
-		  { BPF_FUNC_ringbuf_reserve,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ringbuf_reserve,
-			    .name = "bpf_ringbuf_reserve",
-			    .fn = (void *)bpf_ringbuf_reserve,
-		    } },
-		  { BPF_FUNC_ringbuf_submit,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ringbuf_submit,
-			    .name = "bpf_ringbuf_submit",
-			    .fn = (void *)bpf_ringbuf_submit,
-		    } },
-		  { BPF_FUNC_ringbuf_discard,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_ringbuf_discard,
-			    .name = "bpf_ringbuf_discard",
-			    .fn = (void *)bpf_ringbuf_discard,
-		    } },
-		  { BPF_FUNC_perf_event_output,
-		    bpftime_helper_info{ .index = BPF_FUNC_perf_event_output,
-					 .name = "bpf_perf_event_output",
-					 .fn = (void *)bpf_perf_event_output } },
-		  { BPF_FUNC_ringbuf_output,
-		    bpftime_helper_info{ .index = BPF_FUNC_ringbuf_output,
-					 .name = "bpf_ringbuf_output",
-					 .fn = (void *)bpf_ringbuf_output } },
-		  { BPF_FUNC_tail_call,
-		    bpftime_helper_info{ .index = BPF_FUNC_tail_call,
-					 .name = "bpf_tail_call",
-					 .fn = (void *)bpftime_tail_call } },
-		  { BPF_FUNC_get_attach_cookie,
-		    bpftime_helper_info{
-			    .index = BPF_FUNC_get_attach_cookie,
-			    .name = "bpf_get_attach_cookie",
-			    .fn = (void *)bpftime_get_attach_cookie } },
-		  { BPF_FUNC_get_func_ip,
-		    bpftime_helper_info{ .index = BPF_FUNC_get_func_ip,
-					 .name = "bpf_get_func_ip",
-					 .fn = (void *)bpftime_get_func_ip } } }
+		  helper_entry(BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid),
+		  helper_entry(BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid),
+		  helper_entry(BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task),
+		  helper_entry(BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task),
+		  helper_entry(BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm),
+		  helper_entry(BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return),
+		  helper_entry(BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp),
+		  helper_entry(BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user),
+		  helper_entry(BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval),
+		  helper_entry(BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str),
+		  helper_entry(BPF_FUNC_probe_read_kernel_str, "bpf_probe_read_kernel_str", bpf_probe_read_str),
+		  helper_entry(BPF_FUNC_probe_read_str, "bpf_probe_str", bpf_probe_read_str),
+		  helper_entry(BPF_FUNC_get_stack, "bpf_get_stack", bpftime_get_stack),
+		  helper_entry(BPF_FUNC_get_stackid, "bpf_get_stackid", bpftime_get_stackid),
+		  helper_entry(BPF_FUNC_ktime_get_coarse_ns, "bpf_ktime_get_coarse_ns", bpf_ktime_get_coarse_ns),
+		  helper_entry(BPF_FUNC_ringbuf_reserve, "bpf_ringbuf_reserve", bpf_ringbuf_reserve),
+		  helper_entry(BPF_FUNC_ringbuf_submit, "bpf_ringbuf_submit", bpf_ringbuf_submit),
+		  helper_entry(BPF_FUNC_ringbuf_discard, "bpf_ringbuf_discard", bpf_ringbuf_discard),
+		  helper_entry(BPF_FUNC_perf_event_output, "bpf_perf_event_output", bpf_perf_event_output),
+		  helper_entry(BPF_FUNC_ringbuf_output, "bpf_ringbuf_output", bpf_ringbuf_output),
+		  helper_entry(BPF_FUNC_ringbuf_query, "bpf_ringbuf_query", bpf_ringbuf_query),
+		  helper_entry(BPF_FUNC_tail_call, "bpf_tail_call", bpftime_tail_call),
+		  helper_entry(BPF_FUNC_get_attach_cookie, "bpf_get_attach_cookie", bpftime_get_attach_cookie),
+		  helper_entry(BPF_FUNC_get_func_ip, "bpf_get_func_ip", bpftime_get_func_ip) }
 
 	};
 
@@ -2257,42 +2597,13 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 const bpftime_helper_group &bpftime_helper_group::get_shm_maps_helper_group()
 {
 	static const bpftime_helper_group shm_maps_group = { {
-		{ BPF_FUNC_map_lookup_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_lookup_elem,
-			  .name = "bpf_map_lookup_elem",
-			  .fn = (void *)bpftime_map_lookup_elem_helper,
-		  } },
-		{ BPF_FUNC_map_update_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_update_elem,
-			  .name = "bpf_map_update_elem",
-			  .fn = (void *)bpftime_map_update_elem_helper,
-		  } },
-		{ BPF_FUNC_map_delete_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_delete_elem,
-			  .name = "bpf_map_delete_elem",
-			  .fn = (void *)bpftime_map_delete_elem_helper,
-		  } },
-		{ BPF_FUNC_map_push_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_push_elem,
-			  .name = "bpf_map_push_elem",
-			  .fn = (void *)bpftime_map_push_elem_helper,
-		  } },
-		{ BPF_FUNC_map_pop_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_pop_elem,
-			  .name = "bpf_map_pop_elem",
-			  .fn = (void *)bpftime_map_pop_elem_helper,
-		  } },
-		{ BPF_FUNC_map_peek_elem,
-		  bpftime_helper_info{
-			  .index = BPF_FUNC_map_peek_elem,
-			  .name = "bpf_map_peek_elem",
-			  .fn = (void *)bpftime_map_peek_elem_helper,
-		  } },
+		helper_entry(BPF_FUNC_map_lookup_elem, "bpf_map_lookup_elem", bpftime_map_lookup_elem_helper),
+		helper_entry(BPF_FUNC_map_update_elem, "bpf_map_update_elem", bpftime_map_update_elem_helper),
+		helper_entry(BPF_FUNC_map_delete_elem, "bpf_map_delete_elem", bpftime_map_delete_elem_helper),
+		helper_entry(BPF_FUNC_map_push_elem, "bpf_map_push_elem", bpftime_map_push_elem_helper),
+		helper_entry(BPF_FUNC_map_pop_elem, "bpf_map_pop_elem", bpftime_map_pop_elem_helper),
+		helper_entry(BPF_FUNC_map_peek_elem, "bpf_map_peek_elem", bpftime_map_peek_elem_helper),
+		helper_entry(BPF_FUNC_map_lookup_percpu_elem, "bpf_map_lookup_percpu_elem", bpftime_map_lookup_percpu_elem_helper),
 	} };
 
 	return shm_maps_group;

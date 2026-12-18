@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,7 +50,35 @@ class software_perf_event_sampler {
 	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	~software_perf_event_sampler() { close_all(); }
+	~software_perf_event_sampler()
+	{
+		if (bpftime_global_shm_is_initialized()) {
+			if (auto *r = shm_holder.global_shared_memory
+					      .get_async_tail_call_ring()) {
+				const auto enq = r->enqueued.load(std::memory_order_relaxed);
+				const auto fb = r->sync_fallbacks.load(std::memory_order_relaxed);
+				const auto dead = r->dead_skipped.load(std::memory_order_relaxed);
+				if (enq || fb || dead)
+					SPDLOG_INFO("Async exec summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
+						    enq, r->consumed.load(std::memory_order_relaxed), fb, dead);
+			}
+		}
+		close_all();
+	}
+
+	size_t drain_async_tail_calls()
+	{
+		if (!bpftime_global_shm_is_initialized() ||
+		    !shm_holder.global_shared_memory.has_async_tail_call_ring())
+			return 0;
+		if (busy_.test_and_set(std::memory_order_acquire))
+			return 0;
+		struct clear_guard {
+			std::atomic_flag &f;
+			~clear_guard() { f.clear(std::memory_order_release); }
+		} guard{ busy_ };
+		return drain_async_tail_calls_locked();
+	}
 
 	// Lock-free, signal-free, zero-extra-thread poll invoked inline from
 	// the collector's existing epoll_wait loop.
@@ -61,6 +91,9 @@ class software_perf_event_sampler {
 			~clear_guard() { f.clear(std::memory_order_release); }
 		} guard{ busy_ };
 
+		(void)drain_async_tail_calls_locked();
+		if (!entries_.empty())
+			drain_samples();
 		const auto now = std::chrono::steady_clock::now();
 		if (has_polled_ && now - last_poll_ < std::chrono::milliseconds(5))
 			return;
@@ -201,8 +234,8 @@ class software_perf_event_sampler {
 		return false;
 	}
 
-	static constexpr size_t DEFAULT_DATA_PAGES = 16; // 64 KiB SPSC ring per tid
-	static constexpr size_t MIN_DATA_PAGES = 4;
+	static constexpr size_t DEFAULT_DATA_BYTES = 65536; // 64 KiB SPSC ring per tid (16x4KiB or 1x64KiB)
+	static constexpr size_t MIN_DATA_PAGES = 1;
 	static constexpr size_t MAX_DATA_PAGES = 1024;
 	static constexpr uint32_t DEFAULT_STACK_SAMPLE_BYTES = 8192;
 	static constexpr uint32_t MIN_STACK_SAMPLE_BYTES = 1024;
@@ -235,14 +268,17 @@ class software_perf_event_sampler {
 	static size_t configured_ring_data_pages(uint32_t stack_bytes,
 						 size_t page_size) noexcept
 	{
-		uint64_t v = DEFAULT_DATA_PAGES;
+		const size_t ps = page_size ? page_size : 4096;
+		const size_t default_pages = std::max<size_t>(
+			MIN_DATA_PAGES, (DEFAULT_DATA_BYTES + ps - 1) / ps);
+		uint64_t v = default_pages;
 		uint64_t parsed = 0;
 		if (parse_env_u64("BPFTIME_PERF_RING_PAGES", parsed) && parsed > 0)
 			v = parsed;
-		const size_t ps = page_size ? page_size : 4096;
-		// Leave room for at least two full-size samples (header + regs + stack).
+		// Leave room for at least two full-size samples (header + regs + stack)
+		// without multiplying beyond a 64 KiB page's capacity on 64 KiB kernels.
 		const size_t min_for_stack =
-			((static_cast<size_t>(stack_bytes) + 4096 + ps - 1) / ps) * 2;
+			((static_cast<size_t>(stack_bytes) + 4096) * 2 + ps - 1) / ps;
 		size_t want = static_cast<size_t>(std::min<uint64_t>(v, MAX_DATA_PAGES));
 		want = std::max(want, std::max(MIN_DATA_PAGES, min_for_stack));
 		size_t pow2 = MIN_DATA_PAGES;
@@ -278,6 +314,7 @@ class software_perf_event_sampler {
 		uint64_t sample_period = 0, tail = 0;
 		void *mmap_base = MAP_FAILED;
 		size_t mmap_len = 0, data_size = 0;
+		bool has_monotonic_time = false;
 		char comm[16]{};
 	};
 	struct tid_activity {
@@ -554,6 +591,8 @@ class software_perf_event_sampler {
 		wall_worker_cursor_ = 0;
 		oncpu_seen_tids_.clear();
 		has_reconciled_ = false;
+		perf_open_err_logged_ = false;
+		perf_mmap_err_logged_ = false;
 	}
 
 	template <typename SpecVec> void reconcile_threads(const SpecVec &specs)
@@ -670,22 +709,56 @@ class software_perf_event_sampler {
 			pe.exclude_hv = 1;
 			pe.sample_regs_user = arch_user_regs_mask();
 			pe.sample_stack_user = stack_sample_bytes;
+			pe.use_clockid = 1;
+			pe.clockid = CLOCK_MONOTONIC;
 
 			int64_t fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
-			if (fd < 0)
+			if (fd == -EINVAL) {
+				pe.use_clockid = 0;
+				pe.clockid = 0;
+				fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
+					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+			}
+			if (fd < 0) {
+				if (!perf_open_err_logged_) {
+					perf_open_err_logged_ = true;
+					SPDLOG_WARN("software_perf_event_sampler: perf_event_open failed for tid={} (errno={})",
+						    c.tid, static_cast<int>(-fd));
+				}
 				continue;
-			const size_t data_size = data_pages * page_size;
-			const size_t mmap_len = page_size + data_size;
+			}
+			size_t min_pages = MIN_DATA_PAGES;
+			const size_t min_one_sample =
+				(static_cast<size_t>(stack_sample_bytes) + 4096 + page_size - 1) /
+				page_size;
+			while (min_pages < min_one_sample && min_pages < data_pages)
+				min_pages <<= 1;
+			size_t cur_pages = data_pages;
+			size_t data_size = cur_pages * page_size;
+			size_t mmap_len = page_size + data_size;
 			int64_t map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
 						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			while (map_ret == -EPERM && cur_pages > min_pages) {
+				cur_pages >>= 1;
+				data_size = cur_pages * page_size;
+				mmap_len = page_size + data_size;
+				map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
+						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			}
 			if (map_ret < 0 && map_ret > -4096) {
+				if (!perf_mmap_err_logged_) {
+					perf_mmap_err_logged_ = true;
+					SPDLOG_WARN("software_perf_event_sampler: perf ring mmap failed for tid={} len={} (errno={}, page_size={})",
+						    c.tid, mmap_len, static_cast<int>(-map_ret), page_size);
+				}
 				(void)raw_sys(SYS_close, fd);
 				break;
 			}
 			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id,
 					  spec.is_freq ? 0 : pe.sample_period, 0,
-					  reinterpret_cast<void *>(map_ret), mmap_len, data_size, {} };
+					  reinterpret_cast<void *>(map_ret), mmap_len, data_size,
+					  pe.use_clockid != 0, {} };
 			char cpath[64];
 			std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", c.pid, c.tid);
 			if (size_t n = read_proc_file(cpath, e.comm, sizeof(e.comm)); n > 0 && e.comm[n - 1] == '\n')
@@ -736,6 +809,7 @@ class software_perf_event_sampler {
 		const uint64_t ip = load_unaligned<uint64_t>(rec + off);
 		const uint32_t sample_pid = load_unaligned<uint32_t>(rec + off + 8);
 		const uint32_t sample_tid = load_unaligned<uint32_t>(rec + off + 12);
+		const uint64_t sample_time = load_unaligned<uint64_t>(rec + off + 16);
 		const uint64_t abi = load_unaligned<uint64_t>(rec + off + 24);
 		off += 32;
 
@@ -792,7 +866,73 @@ class software_perf_event_sampler {
 		const int tid = sample_tid ? static_cast<int>(sample_tid) : e.tid;
 		if (wall_clock_enabled())
 			oncpu_seen_tids_.insert(tid);
-		dispatch_sample(e.prog_id, pid, tid, user_sp, stack_ptr, dyn_size, e.comm, ctx);
+		dispatch_sample(e.prog_id, pid, tid, user_sp, stack_ptr, dyn_size, e.comm, ctx,
+					e.has_monotonic_time ? sample_time : 0);
+	}
+
+	size_t drain_async_tail_calls_locked() noexcept
+	{
+		auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+		if (!ring)
+			return 0;
+		size_t drained = 0;
+		for (uint32_t i = 0; i < ring->capacity; ++i) {
+			const uint32_t idx = (atc_cursor_++) & ring->mask;
+			auto &slot = ring->slots[idx];
+			if (slot.ready.load(std::memory_order_acquire) == 0 ||
+			    !slot.lock.try_lock())
+				continue;
+			if (slot.ready.load(std::memory_order_acquire) == 0) {
+				slot.lock.unlock();
+				continue;
+			}
+			if (slot.executing != 0) {
+				slot.executing = 0;
+				slot.ready.store(0, std::memory_order_release);
+				slot.lock.unlock();
+				ring->dead_skipped.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			slot.executing = 1;
+			try {
+				bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+				if (!prog) {
+					(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+					prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+				}
+				if (prog && slot.ctx_len > 0) {
+					uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+					std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
+					perf_sample_override ov{
+						slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
+						slot.stack_len ? ring->stack_buf(idx) : nullptr,
+						slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
+						slot.ktime_ns, slot.has_cookie != 0,
+						slot.attach_cookie, slot.func_ip
+					};
+					struct ov_guard_t {
+						const perf_sample_override *prev;
+						explicit ov_guard_t(const perf_sample_override *c) noexcept
+							: prev(current_perf_sample_override)
+						{ current_perf_sample_override = c; }
+						~ov_guard_t() noexcept { current_perf_sample_override = prev; }
+					} ov_guard(&ov);
+					scoped_async_vcpu_override vcpu_guard(
+						slot.tail_call_depth > 0 ?
+							static_cast<int>(ring->real_ncpu + idx) : -1);
+					scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
+					uint64_t ret = 0;
+					(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
+				}
+			} catch (...) {
+			}
+			slot.executing = 0;
+			slot.ready.store(0, std::memory_order_release);
+			slot.lock.unlock();
+			ring->consumed.fetch_add(1, std::memory_order_relaxed);
+			++drained;
+		}
+		return drained;
 	}
 
 	void drain_samples()
@@ -800,7 +940,7 @@ class software_perf_event_sampler {
 		const size_t n_entries = entries_.size();
 		if (n_entries == 0)
 			return;
-		const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+		static const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 		const size_t per_entry = std::max<size_t>(4, MAX_SAMPLES_PER_POLL / n_entries);
 		const size_t start = drain_cursor_ % n_entries;
 		drain_cursor_ = (start + 1) % n_entries;
@@ -945,9 +1085,12 @@ class software_perf_event_sampler {
 	size_t wall_worker_cursor_ = 0;
 	std::unordered_set<int> oncpu_seen_tids_;
 	bool has_polled_ = false, has_reconciled_ = false, has_wall_polled_ = false;
+	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
+	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{}, last_wall_poll_{};
 #else
 	void poll() {}
+	size_t drain_async_tail_calls() { return 0; }
 
     private:
 	bpf_attach_ctx ctx_;

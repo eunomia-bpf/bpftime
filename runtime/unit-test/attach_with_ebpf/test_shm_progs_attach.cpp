@@ -30,7 +30,7 @@ using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
 static const char *HANDLER_NAME = "my_handler";
-static const char *SHM_NAME = "my_shm_attach_test";
+static const test_shm_name SHM_NAME("my_shm_attach_test");
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function
@@ -152,7 +152,6 @@ static void handle_sub_process()
 	// test for no attach
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello aaa", 'c');
 	SPDLOG_INFO("origin func return: {}", res);
-	// REQUIRE(res == 35);
 	assert(res == 35);
 	managed_shared_memory segment(open_only, SHM_NAME);
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;

@@ -243,6 +243,26 @@ TEST_CASE("a map stays reserved while a loaded program references it",
 	// Closing the last referencing program releases the map.
 	REQUIRE(field(result.fields, "reused_after_prog_close") == 1);
 }
+#ifdef ENABLE_EBPF_VERIFIER
+TEST_CASE("BPF_PROG_TYPE_KPROBE programs go through the userspace verifier",
+	  "[map_syscall]")
+{
+	const std::string shm_name = shm_name_for("kprobe-verifier");
+	remove(("/dev/shm/" + shm_name).c_str());
+	REQUIRE(setenv("BPFTIME_VERIFIER_LEVEL", "STRICT", 1) == 0);
+	auto result = run_map_helper("kprobe-verifier", shm_name.c_str());
+	unsetenv("BPFTIME_VERIFIER_LEVEL");
+	remove(("/dev/shm/" + shm_name).c_str());
+
+	REQUIRE(result.status == 0);
+	REQUIRE(field(result.fields, "kprobe_good_ok") == 1);
+	REQUIRE(field(result.fields, "kprobe_bad_ret") == -1);
+	REQUIRE(field(result.fields, "kprobe_bad_errno") == EINVAL);
+	// A program may refer to a map through the fd libbpf dup3()ed it onto.
+	REQUIRE(field(result.fields, "kprobe_dup_map_ok") == 1);
+}
+#endif
+
 TEST_CASE("intercepted map batch update and lookup-and-delete",
 	  "[map_syscall]")
 {
@@ -271,6 +291,27 @@ TEST_CASE("intercepted map batch update and lookup-and-delete",
 	REQUIRE(field(result.fields, "array_ret") == -1);
 	REQUIRE(field(result.fields, "array_errno") == ENOTSUP);
 	REQUIRE(field(result.fields, "array_count") == 0);
+	// BPF_MAP_DELETE_BATCH deletes with values=NULL, ignores batch.flags
+	// like the kernel, stops at first error, and works on LPM_TRIE maps as
+	// well as HASH maps.
+	REQUIRE(field(result.fields, "del_ret") == 0);
+	REQUIRE(field(result.fields, "del_count") == 2);
+	REQUIRE(field(result.fields, "del_part_ret") == -1);
+	REQUIRE(field(result.fields, "del_part_errno") == ENOENT);
+	REQUIRE(field(result.fields, "del_part_count") == 1);
+	REQUIRE(field(result.fields, "lpm_del_ret") == 0);
+	REQUIRE(field(result.fields, "lpm_del_count") == 2);
+	// BPF_MAP_LOOKUP_BATCH walks the map without mutating it: the first
+	// page fills its count, then resuming via out_batch returns the last
+	// element in count with ENOENT, and every key/value pair stays intact.
+	REQUIRE(field(result.fields, "lookup0_ret") == 0);
+	REQUIRE(field(result.fields, "lookup0_count") == 2);
+	REQUIRE(field(result.fields, "lookup1_ret") == -1);
+	REQUIRE(field(result.fields, "lookup1_errno") == ENOENT);
+	REQUIRE(field(result.fields, "lookup1_count") == 1);
+	REQUIRE(field(result.fields, "lookup_pairs") == 3);
+	REQUIRE(field(result.fields, "lookup_nullout_ret") == -1);
+	REQUIRE(field(result.fields, "lookup_nullout_errno") == EFAULT);
 }
 
 TEST_CASE("intercepted bpf() enforces BPF_F_RDONLY/WRONLY across map types",

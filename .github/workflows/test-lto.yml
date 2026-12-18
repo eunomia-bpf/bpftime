@@ -22,6 +22,8 @@ on:
       - "cmake/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read
@@ -37,7 +39,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-          fetch-depth: 0
 
       - name: Initialize bpftool submodules (libbpf)
         run: |
@@ -61,7 +62,6 @@ jobs:
             -DBPFTIME_ENABLE_LTO=ON \
             -DBPFTIME_LLVM_JIT=OFF \
             -DBPFTIME_BUILD_WITH_LIBBPF=ON \
-            -DBUILD_BPFTIME_DAEMON=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF \
             -DENABLE_EBPF_VERIFIER=OFF
 

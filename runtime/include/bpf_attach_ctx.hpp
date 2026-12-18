@@ -8,8 +8,8 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -19,6 +19,7 @@
 #include <set>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,8 +27,6 @@
 #include "cuda.h"
 #include "nv_attach_impl.hpp"
 #endif
-typedef struct _GumInterceptor GumInterceptor;
-typedef struct _GumInvocationListener GumInvocationListener;
 
 namespace bpftime
 {
@@ -108,20 +107,49 @@ struct CommSharedMem {
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 namespace cuda
 {
+// The device-side twin of this struct lives in
+// attach/nv_attach_impl/trampoline/default_trampoline.cu, and the two must
+// describe the same bytes: the host allocates and zeroes this one, the device
+// reads and writes those bytes through the offsets it compiled from its own
+// copy. `trampoline_ptx.h` is generated from the device copy, so a change to
+// either size means regenerating it (make -C attach/nv_attach_impl/trampoline).
+// The shipped `trampoline_ptx.h` bakes in the offsets of the fields it touches:
+// `1048600` is `req.map_update.value` and `2097184` is `resp`. Pinning them
+// here turns a silent layout skew into a build error on the host, which is
+// where it can be fixed.
+static_assert(offsetof(CommSharedMem, req) +
+			      offsetof(HelperCallRequest, map_update) +
+			      GPU_HELPER_MAX_BUF ==
+		      1048600,
+	      "CommSharedMem/req layout changed: regenerate trampoline_ptx.h");
+static_assert(offsetof(CommSharedMem, resp) == 2097184,
+	      "CommSharedMem/resp offset changed: regenerate trampoline_ptx.h");
 struct CUDAContext {
 	// Indicate whether cuda watcher thread should stop
 	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
 		std::make_shared<std::atomic<bool>>(false);
 
-	// Shared memory region for CUDA
+	// Per-process mailbox in pinned host memory. Every agent owns its own
+	// copy, so concurrent agents cannot steal or overwrite each other's
+	// helper requests.
 	cuda::CommSharedMem *cuda_shared_mem;
-	// Mapped device pointer
+	// Device-visible pointer of the private mailbox
 	uintptr_t cuda_shared_mem_device_pointer;
+	// Base address and size of the shm segment in this process. Values
+	// returned by host-side map lookups live inside this segment, so device
+	// pointers must be derived from the segment base.
+	uintptr_t shm_host_base;
+	std::size_t shm_size;
+	// Device-visible base address of the registered shm segment
+	uintptr_t shm_device_base;
 
-	CUDAContext(cuda::CommSharedMem *mem);
+	CUDAContext();
 
-	CUDAContext(CUDAContext &&) = default;
-	CUDAContext &operator=(CUDAContext &&) = default;
+	// Owns a cudaFreeHost-managed raw pointer, so a defaulted move would
+	// copy it and free the mailbox twice. Instances are only held behind
+	// std::unique_ptr and are never moved.
+	CUDAContext(CUDAContext &&) = delete;
+	CUDAContext &operator=(CUDAContext &&) = delete;
 	CUDAContext(const CUDAContext &) = delete;
 	CUDAContext &operator=(const CUDAContext &) = delete;
 
@@ -152,7 +180,6 @@ inline uintptr_t get_cuda_shared_mem_device_pointer() noexcept
 #endif
 
 
-class base_attach_manager;
 
 class handler_manager;
 class bpftime_prog;
@@ -165,6 +192,10 @@ struct perf_sample_override {
 	const uint8_t *stack_data = nullptr;
 	size_t stack_len = 0;
 	const char *comm = nullptr;
+	uint64_t ktime_ns = 0;
+	bool has_cookie = false;
+	uint64_t attach_cookie = 0;
+	uint64_t func_ip = 0;
 };
 
 extern thread_local const perf_sample_override *current_perf_sample_override;
@@ -236,11 +267,16 @@ public:
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	std::optional<attach::nv_attach_impl *> find_nv_attach_impl() const;
+	// The per-process CUDA mailbox owned by this context (used by tests)
+	cuda::CommSharedMem *get_cuda_comm_shared_mem_ptr() const
+	{
+		return cuda_ctx ? cuda_ctx->cuda_shared_mem : nullptr;
+	}
 #endif
 
 private:
 	mutable std::mutex ctx_mutex;
-	// Stable shm epoch_seq last seen (even). Used to detect session switch and
+	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
 	int destroy_instantiated_attach_link_unlocked(int link_id);
@@ -298,6 +334,23 @@ private:
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
+
+// Call-scoped cache of JIT-compiled tail-call targets for BPF_PROG_TEST_RUN.
+// Owned on the stack of BPF_PROG_TEST_RUN so targets are compiled once per
+// test-run call and discarded on return (no stale fd reuse, no cross-thread
+// state, and untouched on the agent hot path).
+class scoped_test_run_prog_cache {
+    public:
+	scoped_test_run_prog_cache();
+	~scoped_test_run_prog_cache();
+	scoped_test_run_prog_cache(const scoped_test_run_prog_cache &) = delete;
+	scoped_test_run_prog_cache &
+	operator=(const scoped_test_run_prog_cache &) = delete;
+
+    private:
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> progs;
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> *prev = nullptr;
+};
 
 } // namespace bpftime
 

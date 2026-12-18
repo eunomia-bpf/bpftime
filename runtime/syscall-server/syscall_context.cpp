@@ -5,6 +5,9 @@
  */
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
+#include "bpf_attach_ctx.hpp"
+#include "platform_utils.hpp"
 #include <algorithm>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -77,9 +80,6 @@
 #endif
 
 using namespace bpftime;
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 namespace fmt_lib = spdlog::fmt_lib;
 
@@ -992,6 +992,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		// EPERM for a write-only map's fd read, EINVAL for a null key).
 		// Only default to ENOENT when it left errno untouched, which the
 		// handle_sysbpf prologue's `errno = 0` exposes.
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
+		}
 		errno = 0;
 		auto value_ptr = bpftime_map_lookup_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
@@ -1040,13 +1045,20 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
+		}
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
 		return bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value);
 	}
+	case BPF_MAP_LOOKUP_BATCH:
 	case BPF_MAP_UPDATE_BATCH:
+	case BPF_MAP_DELETE_BATCH:
 	case BPF_MAP_LOOKUP_AND_DELETE_BATCH: {
 		if (run_with_kernel) {
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
@@ -1054,11 +1066,12 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)size);
 		}
 		// The kernel's contract: batch.count reports how many elements
-		// were processed, an update batch stops at the first failing
-		// element, and a drain that runs out of elements before count
-		// fails with ENOENT. A drain starts from the first key still
-		// present, since every key it took is deleted: the position
-		// lives in the map itself and in_batch/out_batch stay unused.
+		// were processed, update/delete batch stops at the first
+		// failing element, and a drain that runs out of elements before
+		// count fails with ENOENT. A drain starts from the first key
+		// still present, since every key it took is deleted: the
+		// position lives in the map itself and in_batch/out_batch stay
+		// unused.
 		auto &batch = attr->batch;
 		bpftime::bpf_map_attr map_attr{};
 		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
@@ -1070,9 +1083,77 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		auto *keys = (char *)(uintptr_t)batch.keys;
 		auto *values = (char *)(uintptr_t)batch.values;
 		const uint32_t want = batch.count;
-		if (want > 0 && (!keys || !values)) {
+		const bool needs_values = cmd != BPF_MAP_DELETE_BATCH;
+		if (want > 0 && (!keys || (needs_values && !values))) {
 			errno = EFAULT;
 			return -1;
+		}
+		if (cmd == BPF_MAP_LOOKUP_BATCH) {
+			// generic_map_lookup_batch() accepts only BPF_F_LOCK in
+			// elem_flags; bpftime has no spin-lock maps, so any
+			// nonzero value is invalid.
+			if (batch.elem_flags != 0) {
+				errno = EINVAL;
+				return -1;
+			}
+			if (want == 0)
+				return 0;
+			// A NULL in_batch starts at the first key. The last key
+			// served goes back through out_batch so the next call
+			// resumes at the following key; reaching the end still
+			// returns the partial batch in count plus ENOENT. As in
+			// the kernel, an element deleted between get_next_key and
+			// its lookup is retried from the same key up to three
+			// times (MAP_LOOKUP_RETRIES) before failing with EINTR,
+			// any other lookup error leaves count at 0, and a NULL
+			// out_batch fails with EFAULT.
+			const char *in = batch.in_batch
+				? (const char *)(uintptr_t)batch.in_batch :
+					 nullptr;
+			batch.count = 0;
+			uint32_t got = 0;
+			int retry = 3, end_errno = 0;
+			while (got < want) {
+				const char *prev =
+					got ? keys + (got - 1) * key_size : in;
+				char *key = keys + got * key_size;
+				errno = 0;
+				if (bpftime_map_get_next_key(batch.map_fd, prev,
+							     key) != 0) {
+					end_errno = errno ? errno : ENOENT;
+					break;
+				}
+				errno = 0;
+				const void *value =
+					bpftime_map_lookup_elem(batch.map_fd,
+								key);
+				if (value == nullptr) {
+					if (errno != 0 && errno != ENOENT)
+						return -1;
+					if (retry-- > 0)
+						continue;
+					end_errno = EINTR;
+					break;
+				}
+				memcpy(values + got * value_size, value,
+				       value_size);
+				got++;
+				retry = 3;
+			}
+			batch.count = got;
+			if (got) {
+				if (!batch.out_batch) {
+					errno = EFAULT;
+					return -1;
+				}
+				memcpy((void *)(uintptr_t)batch.out_batch,
+				       keys + (got - 1) * key_size, key_size);
+			}
+			if (end_errno) {
+				errno = end_errno;
+				return -1;
+			}
+			return 0;
 		}
 		uint32_t done = 0;
 		if (cmd == BPF_MAP_UPDATE_BATCH) {
@@ -1081,6 +1162,22 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 						      keys + done * key_size,
 						      values + done * value_size,
 						      batch.elem_flags) < 0)
+					break;
+			}
+			batch.count = done;
+			return done == want ? 0 : -1;
+		}
+		if (cmd == BPF_MAP_DELETE_BATCH) {
+			// Like the update batch, the kernel's generic delete
+			// batch checks only elem_flags.
+			if (batch.elem_flags != 0) {
+				errno = EINVAL;
+				return -1;
+			}
+			for (; done < want; done++) {
+				if (handle_map_delete(batch.map_fd,
+						      keys + done * key_size) <
+				    0)
 					break;
 			}
 			batch.count = done;
@@ -1138,6 +1235,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
+		if (bpftime::shm_holder.global_shared_memory
+			    .has_async_tail_call_ring()) {
+			bpftime::get_software_perf_sampler()
+				.drain_async_tail_calls();
+		}
 		return (long)(uintptr_t)bpftime_map_get_next_key(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->next_key);
@@ -1158,10 +1260,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			if (reject_unsupported_program_helpers(attr))
 				return -1;
 			// tracepoint -> BPF_PROG_TYPE_TRACEPOINT
-			// uprobe/uretprobe -> BPF_PROG_TYPE_SOCKET_FILTER
+			// libbpf kprobe/uprobe/uretprobe/usdt (and GPU
+			// probes) -> BPF_PROG_TYPE_KPROBE, pt_regs context
+			// older uprobe loaders -> BPF_PROG_TYPE_SOCKET_FILTER
 			std::optional<std::string> simple_section_name;
 			if (attr->prog_type == BPF_PROG_TYPE_TRACEPOINT) {
 				simple_section_name = "tracepoint";
+			} else if (attr->prog_type == BPF_PROG_TYPE_KPROBE) {
+				simple_section_name = "kprobe/";
 			} else if (attr->prog_type ==
 				   BPF_PROG_TYPE_SOCKET_FILTER) {
 				simple_section_name = "uprobe";
@@ -1169,7 +1275,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 #ifdef ENABLE_BPFTIME_VERIFIER
 			auto verifier_mode =
 				bpftime_get_runtime_config().verifier_mode;
-			// Only do verification for tracepoint/uprobe/uretprobe
+			// Only do verification for tracepoint/kprobe/uprobe
 			if (simple_section_name.has_value() &&
 			    verifier_mode != BPFTIME_NO_VERIFY) {
 				SPDLOG_DEBUG("Verifying program {}",
@@ -1346,6 +1452,107 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		return 0;
 	}
+	case BPF_PROG_TEST_RUN: {
+		// Run a bpftime program in this process, as the kernel runs a
+		// program on a copy of ctx_in (or data_in without a context).
+		// The buffer the program ran on is copied back to the matching
+		// output buffer (data_out or ctx_out). Flags are not supported.
+		int prog_fd = (int)attr->test.prog_fd;
+		if (!bpftime_is_prog_fd(prog_fd))
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr, (long)size);
+		const bool use_ctx = attr->test.ctx_size_in != 0;
+		// Only the buffer the program runs on has an output; a data
+		// program has no separate context to return, and the reverse.
+		if (attr->test.flags ||
+		    (use_ctx ? attr->test.data_out : attr->test.ctx_out)) {
+			errno = EINVAL;
+			return -1;
+		}
+		const auto *in = (const uint8_t *)(uintptr_t)(
+			use_ctx ? attr->test.ctx_in : attr->test.data_in);
+		const size_t in_size = use_ctx ? attr->test.ctx_size_in :
+						 attr->test.data_size_in;
+		if (in == nullptr && in_size != 0) {
+			errno = EFAULT;
+			return -1;
+		}
+		std::vector<uint8_t> mem(in, in + in_size);
+		const auto &handler = std::get<bpftime::bpf_prog_handler>(
+			bpftime::shm_holder.global_shared_memory.get_handler(
+				prog_fd));
+		bpftime::bpftime_prog prog(handler.insns.data(),
+					   handler.insns.size(),
+					   handler.name.c_str());
+		prog.set_prog_fd(prog_fd);
+		if (bpftime::load_prog_and_helpers(
+			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		const uint32_t repeat = attr->test.repeat ? attr->test.repeat : 1;
+		uint64_t retval = 0;
+		// One outer exec around the loop, like the kernel's
+		// migrate_disable(): every run shares one CPU slot and runs
+		// here, never offloaded by an async entry rule.
+		struct exec_guard {
+			const bool outermost = bpftime_enter_bpf_exec();
+			~exec_guard()
+			{
+				if (outermost)
+					bpftime_leave_bpf_exec();
+			}
+		};
+		int err = 0;
+		uint64_t ns = 0;
+		{
+			exec_guard guard;
+			bpftime::scoped_test_run_prog_cache tail_call_cache;
+			const auto start = std::chrono::steady_clock::now();
+			for (uint32_t i = 0; i < repeat && err >= 0; i++)
+				err = prog.bpftime_prog_exec(
+					mem.data(), mem.size(), &retval);
+			ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				     std::chrono::steady_clock::now() - start)
+				     .count() /
+			     repeat;
+		}
+		if (err < 0) {
+			errno = EINVAL;
+			return -1;
+		}
+		attr->test.retval = (uint32_t)retval;
+		attr->test.duration = (uint32_t)std::min<uint64_t>(ns, UINT32_MAX);
+		size_t copied = mem.size();
+		if (use_ctx) {
+			// bpf_ctx_finish(): without ctx_out nothing is written;
+			// otherwise copy what fits in ctx_size_out, report the
+			// full size, and fail with ENOSPC when it is short.
+			auto *out = (uint8_t *)(uintptr_t)attr->test.ctx_out;
+			if (out == nullptr)
+				return 0;
+			copied = std::min<size_t>(copied,
+						  attr->test.ctx_size_out);
+			memcpy(out, mem.data(), copied);
+			attr->test.ctx_size_out = (uint32_t)mem.size();
+		} else {
+			// bpf_test_finish(): a zero data_size_out is unbounded;
+			// a short buffer gets what fits and the call fails with
+			// ENOSPC.
+			if (attr->test.data_size_out != 0 &&
+			    copied > attr->test.data_size_out)
+				copied = attr->test.data_size_out;
+			if (attr->test.data_out != 0)
+				memcpy((void *)(uintptr_t)attr->test.data_out,
+				       mem.data(), copied);
+			attr->test.data_size_out = (uint32_t)mem.size();
+		}
+		if (copied < mem.size()) {
+			errno = ENOSPC;
+			return -1;
+		}
+		return 0;
+	}
 	case BPF_PROG_ATTACH: {
 		auto prog_fd = attr->attach_bpf_fd;
 		auto target_fd = attr->target_fd;
@@ -1470,7 +1677,10 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			(int32_t)attr->config);
 		SPDLOG_DEBUG("Created tracepoint perf event with fd {}", fd);
 		return fd;
-	} else if ((int)attr->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
+	} else if ((int)attr->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE &&
+		   (attr->config == PERF_COUNT_SW_BPF_OUTPUT ||
+		    attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+		    attr->config == PERF_COUNT_SW_TASK_CLOCK)) {
 		SPDLOG_DEBUG("Detected software perf event creation");
 		int reserved_fd = orig_syscall_fn(
 			__NR_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -1733,6 +1943,10 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 			if (has_software_perf_clock_events_.load(
 				    std::memory_order_acquire)) {
 				bpftime::get_software_perf_sampler().poll();
+			} else if (bpftime::shm_holder.global_shared_memory
+					   .has_async_tail_call_ring()) {
+				bpftime::get_software_perf_sampler()
+					.drain_async_tail_calls();
 			}
 			int kernel_result =
 				orig_epoll_wait_fn(epfd, evt, maxevents, 0);

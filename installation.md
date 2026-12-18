@@ -6,6 +6,7 @@
 
 - [Building and Test](#building-and-test)
   - [Table of Contents](#table-of-contents)
+  - [Use release archives](#use-release-archives)
   - [Use docker image](#use-docker-image)
   - [Install Dependencies](#install-dependencies)
     - [Build and install all things](#build-and-install-all-things)
@@ -18,11 +19,36 @@
     - [Compile with LTO enabled](#compile-with-lto-enabled)
     - [Compile with userspace verifier](#compile-with-userspace-verifier)
     - [Compile with libbpf disabled](#compile-with-libbpf-disabled)
+    - [Reduce the size of the agent](#reduce-the-size-of-the-agent)
     - [Testing targets](#testing-targets)
   - [Compile only the vm (No runtime, No uprobe)](#compile-only-the-vm-no-runtime-no-uprobe)
   - [More compile options](#more-compile-options)
 
 <!-- /TOC -->
+
+## Use release archives
+
+Releases published from the `Build and push docker image` workflow carry three
+assets next to the release notes:
+
+- `bpftime-<version>-src.tar.gz`: the tagged source tree including every
+  submodule. GitHub's automatic "Source code" archives omit submodules and do
+  not build; use this archive for source builds and package recipes.
+- `bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz`: the `~/.bpftime`
+  install directory from the release Docker image (`RelWithDebInfo`, LLVM JIT).
+  It is built on Ubuntu 24.04 and links against its system libraries; on
+  other distributions, build from the source archive instead.
+- `SHA256SUMS`: checksums of both archives.
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+mkdir -p ~/.bpftime
+tar -xzf bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz -C ~/.bpftime --strip-components=1
+export PATH="$PATH:$HOME/.bpftime"
+```
+
+The `bpftime` CLI looks for its libraries in `~/.bpftime`; pass
+`--install-location <dir>` if you unpack them elsewhere.
 
 ## Use docker image
 
@@ -64,7 +90,6 @@ Install all things that could be installed to `~/.bpftime`, includes:
 - `bpftime`: A cli tool used for injecting agent & server to userspace programs
 - `bpftime-vm`: A cli tool used for compiling eBPF programs into native programs, or run the compiled program
 - `bpftimetool`: A cli tool used to manage things stored in shared memory, such as the data of maps or programs
-- `bpftime_daemon`: An executable used for implementing the similar thing like syscall server, but don't need to be injected to the userspace program
 - `libbpftime-agent.so`, `libbpftime-agent-transformer.so`: Libraries needed by bpftime agent
 - `libbpftime-syscall-server.so`: Library needed by bpftime syscall server
 
@@ -96,7 +121,7 @@ See the [Makefile](https://github.com/eunomia-bpf/bpftime/blob/master/Makefile) 
 
 ### Build on macOS (Apple Silicon)
 
-The cross-platform core of bpftime builds on macOS `arm64` (Apple Silicon), using the same configuration as the `Build on macOS` GitHub Actions workflow. Components that depend on the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf support, `bpftime-syscall-server` and `bpftime_daemon` — are not available on macOS.
+The cross-platform core of bpftime builds on macOS `arm64` (Apple Silicon), using the same configuration as the `Build on macOS` GitHub Actions workflow. Components that depend on the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf support and `bpftime-syscall-server` — are not available on macOS.
 
 Install the build tools and initialize the submodules:
 
@@ -113,7 +138,6 @@ cmake -S . -B build -G Ninja \
   -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
   -DBPFTIME_LLVM_JIT=OFF \
   -DBPFTIME_UBPF_JIT=ON \
-  -DBUILD_BPFTIME_DAEMON=OFF \
   -DBPFTIME_ENABLE_FRIDA=OFF \
   -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
   -DENABLE_EBPF_VERIFIER=OFF
@@ -122,7 +146,7 @@ cmake --build build --target runtime
 
 `BPFTIME_ENABLE_FRIDA` defaults to `ON` on non-RISC-V platforms; the configuration above sets it `OFF` to match the CI gate and avoid any Frida devkit download. To build the Frida-based userspace uprobe backend, pass `-DBPFTIME_ENABLE_FRIDA=ON` instead: CMake then downloads the pinned Frida Core and Frida Gum `macos-arm64` devkits into `third_party/frida/` and builds the `bpftime_frida_uprobe_attach_impl` target together with the runtime.
 
-On macOS `arm64` the supported scope is the `runtime` library (shared-memory maps, helpers and handler management), the `ubpf` VM (interpreter and JIT) and the optional `bpftime_frida_uprobe_attach_impl` Frida backend. Everything requiring the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf, the syscall server and the daemon — remains Linux-only.
+On macOS `arm64` the supported scope is the `runtime` library (shared-memory maps, helpers and handler management), the `ubpf` VM (interpreter and JIT) and the optional `bpftime_frida_uprobe_attach_impl` Frida backend. Everything requiring the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf and the syscall server — remains Linux-only.
 
 ## Detailed things about building
 
@@ -141,11 +165,9 @@ You may be interested in the following cmake options:
 - `BPFTIME_LLVM_JIT`: Whether to use LLVM JIT as the ebpf runtime. Requires LLVM >= 15. It's recommended to enable this, since the ubpf intepreter is no longer maintained. Default to `ON`.
 - `BPFTIME_UBPF_JIT`: Whether to use uBPF JIT backend. Default to `ON`.
 - `LLVM_DIR`: Specify the installing directory of LLVM. CMake may not discover the LLVM installation by default. Set this option to the directory that contains `LLVMConfig.cmake`, such as `/usr/lib/llvm-15/cmake` on Ubuntu
-- `BUILD_BPFTIME_DAEMON`: Build with the daemon for loading the eBPF program into the kernel and using the kernel verifier. Default to `ON`.
 - `BPFTIME_BUILD_WITH_LIBBPF`: Build bpftime with libbpf. When disabled, it can only be run in userspace but can be easily ported to other platforms, e.g. macOS. Default to `ON`.
 - `BPFTIME_BUILD_STATIC_LIB`: Build bpftime runtime into a whole static libraries. It can be easily linked into other programs. Default to `OFF`.
 - `BPFTIME_ENABLE_MPK`: Enable Memory Protection Keys for the shared memory. Default to `OFF`.
-- `BPFTIME_ENABLE_IOURING_EXT`: Enable iouring helpers extensions. Default to `OFF`.
 - `ENABLE_PROBE_WRITE_CHECK`: Enable the probe write check. It will check the bpf_probe_write_user operation and report the error if the probe write address is invalid. Default to `ON`.
 - `ENABLE_PROBE_READ_CHECK`: Enable the probe read check. It will check the bpf_probe_write operation and report the error if the probe read address is invalid. Default to `ON`.
 - `BPFTIME_ENABLE_CUDA_ATTACH`: Enable CUDA/GPU attach support. Requires `BPFTIME_CUDA_ROOT` to be set to the CUDA installation directory (e.g., `/usr/local/cuda-12.8`). Default to `OFF`.
@@ -204,6 +226,26 @@ cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBB
 cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
 ```
 
+### Reduce the size of the agent
+
+Most of `libbpftime-agent.so` is the statically linked LLVM that `BPFTIME_LLVM_JIT=ON` (the default) brings in. Frida and the other dependencies add only a few MB. If you do not need the LLVM JIT or `bpftime-aot`, build without it; programs then run on the uBPF VM, which becomes the default VM:
+
+```sh
+cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=OFF
+cmake --build build --config Release --target install
+```
+
+Sizes of `libbpftime-agent.so` from the same `Release` build tree (x86-64, GCC 12, LLVM 15):
+
+| | `BPFTIME_LLVM_JIT=ON` | `BPFTIME_LLVM_JIT=OFF` |
+| --- | --- | --- |
+| file | 76.4 MB | 28.4 MB |
+| after `strip --strip-debug` | 61.5 MB | 13.5 MB |
+| `.text` | 30.9 MB | 3.1 MB |
+| resident agent pages in a process started with `LD_PRELOAD` | 27 MB | 4.6 MB |
+
+A smaller agent is read and mapped faster, which mainly shortens the first injection into a process (`bpftime attach` or `LD_PRELOAD`) when the file is not in the page cache. Running `strip --strip-debug` on the installed `libbpftime-agent.so` removes the debug sections as well, at the cost of symbolized backtraces.
+
 ### Compile with CUDA/GPU attach support
 
 To enable CUDA attach support, set `BPFTIME_ENABLE_CUDA_ATTACH=1` and specify the CUDA installation path:
@@ -220,7 +262,6 @@ Note: Ensure that `BPFTIME_CUDA_ROOT` points to your CUDA installation directory
 
 We have some targets for unit testing, they are:
 
-- `bpftime_daemon_tests`
 - `bpftime_runtime_tests`
 - `llvm_jit_tests`
 

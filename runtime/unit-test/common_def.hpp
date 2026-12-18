@@ -11,6 +11,25 @@
 #include <unistd.h>
 #endif
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <unistd.h>
+
+// Shared-memory name for a test segment: the base name plus this process's
+// pid. Two test processes running at once (two CI jobs on one runner, or
+// tests started in parallel) then never open or remove each other's
+// segment, and a segment left behind by a crashed run does not break the
+// next one. Declare it before fork() when a child must open the same segment.
+// It is a std::string that also converts to const char *, so it is used
+// wherever a fixed name was.
+struct test_shm_name : std::string {
+	explicit test_shm_name(const char *base)
+		: std::string(std::string(base) + "-" + std::to_string(getpid()))
+	{
+	}
+	operator const char *() const
+	{
+		return c_str();
+	}
+};
 
 #if defined(__linux__)
 // Number of online processors, with an explicit failure instead of a silent
@@ -89,7 +108,7 @@ static inline std::vector<int> allowed_test_cpus()
 #endif
 struct shm_remove {
 	std::string filename;
-	shm_remove(const std::string &&filename) : filename(filename)
+	shm_remove(const std::string &filename) : filename(filename)
 	{
 		boost::interprocess::shared_memory_object::remove(
 			filename.c_str());

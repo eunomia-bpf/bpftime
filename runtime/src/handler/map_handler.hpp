@@ -7,6 +7,7 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
+#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
@@ -25,7 +26,7 @@
 
 namespace bpftime
 {
-class fix_size_hash_map_impl;
+template <bool Lru> class basic_hash_map_impl;
 using char_allocator = boost::interprocess::allocator<
 	char, boost::interprocess::managed_shared_memory::segment_manager>;
 
@@ -128,6 +129,11 @@ class bpf_map_handler {
 	// *
 	const void *map_lookup_elem(const void *key,
 				    bool from_syscall = false) const;
+	// bpf_map_lookup_percpu_elem: the value of key on cpu in a
+	// PERCPU_ARRAY, PERCPU_HASH or LRU_PERCPU_HASH map; nullptr for any
+	// other map type, a missing key or cpu >= the number of CPUs.
+	const void *map_lookup_percpu_elem(const void *key,
+					   uint32_t cpu) const;
 	// * BPF_MAP_UPDATE_ELEM
 	// *	Description
 	// *		Create or update an element (key/value pair) in a
@@ -199,7 +205,7 @@ class bpf_map_handler {
 	uint32_t get_userspace_value_size() const;
 	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
-	std::shared_ptr<fix_size_hash_map_impl> retain_hash_map(
+	std::shared_ptr<basic_hash_map_impl<false>> retain_hash_map(
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
@@ -277,6 +283,13 @@ class bpf_map_handler {
 
 	void *get_gpu_map_extra_buffer() const;
 	uint64_t get_gpu_map_max_thread_count() const;
+	const prog_array_map_impl *try_get_prog_array_impl() const noexcept
+	{
+		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)
+			return nullptr;
+		return static_cast<const prog_array_map_impl *>(
+			map_impl_ptr.get());
+	}
 };
 
 } // namespace bpftime

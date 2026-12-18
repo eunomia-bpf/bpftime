@@ -63,7 +63,6 @@ set(sources
 
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
-  src/bpftime_shm_json.cpp
   src/bpftime_prog.cpp
   src/bpftime_config.cpp
   src/ufunc.cpp
@@ -72,14 +71,12 @@ set(sources
 
   src/bpf_map/userspace/array_map.cpp
   src/bpf_map/userspace/fix_hash_map.cpp
-  src/bpf_map/userspace/var_hash_map.cpp
   src/bpf_map/userspace/ringbuf_map.cpp
   src/bpf_map/userspace/perf_event_array_map.cpp
   src/bpf_map/userspace/per_cpu_array_map.cpp
   src/bpf_map/userspace/per_cpu_hash_map.cpp
   src/bpf_map/userspace/prog_array.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
-  src/bpf_map/userspace/lru_var_hash_map.cpp
 
   src/bpf_map/userspace/queue.cpp
   src/bpf_map/userspace/stack.cpp
@@ -219,13 +216,6 @@ if(${BPFTIME_BUILD_WITH_LIBBPF})
 endif()
 add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
 
-if(BPFTIME_ENABLE_IOURING_EXT)
-  target_link_libraries(${PROJECT_NAME}
-    PUBLIC
-    uring
-  )
-endif()
-
 if(${ENABLE_EBPF_VERIFIER})
   target_include_directories(${PROJECT_NAME} PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
   target_link_libraries(${PROJECT_NAME} PRIVATE bpftime-verifier)
@@ -265,8 +255,8 @@ if(APPLE)
   # Darwin header. Provide them via the cross-platform compat shim; placed first
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
-  target_include_directories(${PROJECT_NAME} BEFORE PRIVATE
-			     ${CMAKE_SOURCE_DIR}/compat/darwin/include)
+  target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
+			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
 endif()
 
 set(RUNTIME_LINK_LIBS
@@ -324,8 +314,6 @@ endif()
 if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
   enable_testing()
   message(STATUS "Build unit tests for the runtime. Tests should always be found in the unit-test folder\n")
-  # Lets unit tests observe internal caches that have no public surface.
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UNIT_TESTING=1)
   add_subdirectory(unit-test)
 endif()
 

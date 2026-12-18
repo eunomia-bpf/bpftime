@@ -12,9 +12,6 @@
 #include "bpftime_vm_compat.hpp"
 #include "platform_utils.hpp"
 #include "ebpf-vm.h"
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include "nvPTXCompiler.h"
-#endif
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
@@ -57,16 +54,6 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 #include <stdexcept>
 #include <cstdio>
 
-#define NVPTXCOMPILER_SAFE_CALL(x)                                             \
-	do {                                                                   \
-		nvPTXCompileResult result = x;                                 \
-		if (result != NVPTXCOMPILE_SUCCESS) {                          \
-			SPDLOG_ERROR("error: {} failed with error code {}",    \
-				     #x, (int)result);                         \
-			return {};                                             \
-		}                                                              \
-	} while (0)
-
 using namespace std;
 namespace bpftime
 {
@@ -87,70 +74,6 @@ bpftime_ubpf_shm_bounds_check(void *context, uint64_t addr, uint64_t size)
 }
 } // namespace
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-std::optional<std::vector<char>> compile_ptx_to_elf(const std::string &ptx_code,
-						    const char *cpu_target)
-{
-	unsigned int minor_version, major_version;
-	NVPTXCOMPILER_SAFE_CALL(
-		nvPTXCompilerGetVersion(&major_version, &minor_version));
-	SPDLOG_INFO("ptx compiler version: {}.{}", major_version,
-		    minor_version);
-	SPDLOG_DEBUG("Starting compiling with ptx code: \n{}", ptx_code);
-	nvPTXCompilerHandle handle = nullptr;
-	NVPTXCOMPILER_SAFE_CALL(nvPTXCompilerCreate(
-		&handle, (size_t)ptx_code.size(), ptx_code.c_str()));
-	const auto deleter = [](struct nvPTXCompiler *ptr) {
-		if (auto err = nvPTXCompilerDestroy(&ptr);
-		    err != NVPTXCOMPILE_SUCCESS) {
-			SPDLOG_ERROR("Unable to destroy compiler: {}",
-				     (int)err);
-		}
-	};
-	std::unique_ptr<struct nvPTXCompiler, decltype(deleter)> compiler(
-		handle, deleter);
-	std::string opt1 = "--gpu-name=";
-	opt1 += cpu_target;
-	const char *compile_options[] = { opt1.c_str(), "--verbose" };
-
-	if (auto result = nvPTXCompilerCompile(compiler.get(),
-					       std::size(compile_options),
-					       compile_options);
-	    result != NVPTXCOMPILE_SUCCESS) {
-		size_t sz;
-		NVPTXCOMPILER_SAFE_CALL(
-			nvPTXCompilerGetErrorLogSize(compiler.get(), &sz));
-		std::string error(sz, 0);
-		if (sz != 0) {
-			NVPTXCOMPILER_SAFE_CALL(nvPTXCompilerGetErrorLog(
-				compiler.get(), (char *)error.c_str()));
-			SPDLOG_ERROR("Unable to compile ptx: {}", error);
-			return {};
-		}
-	}
-	size_t elf_size;
-	NVPTXCOMPILER_SAFE_CALL(
-		nvPTXCompilerGetCompiledProgramSize(compiler.get(), &elf_size));
-	std::vector<char> elf_binary(elf_size, 0);
-	NVPTXCOMPILER_SAFE_CALL(nvPTXCompilerGetCompiledProgram(
-		compiler.get(), (void *)elf_binary.data()));
-
-	{
-		size_t info_size;
-
-		NVPTXCOMPILER_SAFE_CALL(nvPTXCompilerGetInfoLogSize(
-			compiler.get(), &info_size));
-		std::string info(info_size, 0);
-		if (info_size != 0) {
-			NVPTXCOMPILER_SAFE_CALL(nvPTXCompilerGetInfoLog(
-				compiler.get(), (char *)info.c_str()));
-			SPDLOG_INFO("Compiler log: {}", info);
-		}
-	}
-
-	return elf_binary;
-}
-#endif
 thread_local std::optional<uint64_t> current_thread_bpf_cookie;
 thread_local std::optional<uint64_t> current_thread_tail_call_ret;
 thread_local std::optional<exec_context_info> current_thread_exec_ctx;
@@ -197,11 +120,59 @@ bpftime_prog::~bpftime_prog()
 	ebpf_destroy(vm);
 }
 
+uint8_t bpftime_audit_async_insns(const struct ebpf_inst *insns,
+				  size_t insn_cnt) noexcept
+{
+	if (!insns || insn_cnt == 0)
+		return 0;
+	uint8_t bits = ASYNC_AUDIT_ELIGIBLE;
+	for (size_t i = 0; i < insn_cnt; ++i) {
+		const struct ebpf_inst &inst = insns[i];
+		if (inst.code == 0x18) {
+			++i;
+			continue;
+		}
+		if (inst.code == 0x8d) // Indirect CALLX cannot be audited.
+			return 0;
+		if (inst.code != 0x85 || inst.src_reg != 0)
+			continue;
+		switch (inst.imm) {
+		case 12: // bpf_tail_call
+			bits |= ASYNC_AUDIT_TAIL_CALL | ASYNC_AUDIT_NEEDS_STACK;
+			break;
+		case 4: case 112: case 113: case 114: case 115: // probe_read*
+			bits |= ASYNC_AUDIT_NEEDS_STACK;
+			break;
+		// Target-mutating, signal, target-stack-walk, and unforwarded
+		// identity/attach-TLS helpers stay synchronous.
+		case 15: case 27: case 36: case 58: case 67: case 80: case 109:
+		case 117: case 125: case 183: case 184: case 186: case 187:
+			bits &= ~ASYNC_AUDIT_ELIGIBLE;
+			break;
+		default:
+			break;
+		}
+	}
+	return bits;
+}
+
+uint8_t bpftime_prog::compute_async_flags_slow(uint64_t gen) const noexcept
+{
+	const uint8_t flags = static_cast<uint8_t>(
+		bpftime::shm_holder.global_shared_memory
+			.compute_prog_async_flags(*this) &
+		0xFu);
+	async_flags_cache.store((gen << 4) | flags, std::memory_order_release);
+	return flags;
+}
+
 int bpftime_prog::bpftime_prog_load(bool jit)
 {
 	signal_ready = false;
 	loaded_from_aot = false;
 	program_loaded = false;
+	async_audit_bits = 0;
+	async_flags_cache.store(0, std::memory_order_relaxed);
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -226,6 +197,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// bitcode provide their implementations; each backend validates its
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
+		async_audit_bits =
+			bpftime_audit_async_insns(insns.data(), insns.size());
 		for (size_t i = 0; i < insns.size(); ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -323,15 +296,26 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 		}
 	} exec_ctx_guard(memory, memory_size);
 	if (is_cuda() || is_rocm()) {
-		throw std::runtime_error("Unable to execute CUDA/ROCm program");
+		SPDLOG_ERROR("Unable to execute CUDA/ROCm program");
+		return -EINVAL;
 	}
 	uint64_t val = 0;
 	int res = 0;
 	shm_write_window_guard shm_window;
+	uint8_t af = 0;
+	if (!bpftime::current_perf_sample_override &&
+	    bpftime_global_shm_is_initialized()) {
+		if (auto *ring = bpftime::shm_holder.global_shared_memory
+					 .get_async_tail_call_ring()) {
+			af = get_async_flags(ring->prog_array_gen.load(
+				std::memory_order_acquire));
+		}
+	}
+	const bool entry_async = (af & ASYNC_FLAG_ENTRY) != 0;
 	struct bpf_cpu_pin_guard {
 		bool outermost;
-		bpf_cpu_pin_guard() noexcept
-			: outermost(bpftime_enter_bpf_exec())
+		explicit bpf_cpu_pin_guard(bool prefer_async) noexcept
+			: outermost(bpftime_enter_bpf_exec(prefer_async))
 		{
 		}
 		~bpf_cpu_pin_guard() noexcept
@@ -339,7 +323,12 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			if (outermost)
 				bpftime_leave_bpf_exec();
 		}
-	} cpu_pin;
+	} cpu_pin(!entry_async && (af & ASYNC_FLAG_TAIL_CALL) != 0);
+	if (cpu_pin.outermost && entry_async &&
+	    bpftime_try_offload_async_exec(this, memory, memory_size, 0, af)) {
+		*return_val = 0;
+		return 0;
+	}
 	SPDLOG_DEBUG(
 		"Calling bpftime_prog::bpftime_prog_exec, memory={:x}, memory_size={}, return_val={:x}, prog_name={}",
 		(uintptr_t)memory, memory_size, (uintptr_t)return_val,
@@ -440,6 +429,8 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 {
 	signal_ready = false;
 	loaded_from_aot = true;
+	async_audit_bits = 0;
+	async_flags_cache.store(0, std::memory_order_relaxed);
 	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");

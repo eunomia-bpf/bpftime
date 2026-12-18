@@ -44,6 +44,9 @@ struct tool_arguments {
 		load.add_argument("JSON");
 		export_cmd.add_argument("filename");
 		import_cmd.add_argument("filename");
+		remove.add_argument("--prog")
+			.action(integer("prog", 0))
+			.help("remove only this program and its links");
 		run.add_argument("id").action(integer("id", 0));
 		run.add_argument("data_file");
 		// This argparse version accepts a missing option value if it has

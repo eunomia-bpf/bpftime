@@ -1,3 +1,4 @@
+#include "unit-test/common_def.hpp"
 #include <bpf_map/bpftime_hash_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -28,7 +29,7 @@ struct shm_cleanup {
 TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 	  "[maps][hash][iteration]")
 {
-	static const char *shm_name = "bpftime_fix_hash_iteration_test";
+	static const test_shm_name shm_name("bpftime_fix_hash_iteration_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
@@ -37,8 +38,8 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 		bpftime_hasher::next_prime(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
-	fix_size_hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
+			  sizeof(uint64_t));
 
 	uint32_t key = 0;
 	for (;; ++key) {
@@ -57,12 +58,12 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 TEST_CASE("Fixed hash map propagates update flags and failures",
 	  "[maps][hash]")
 {
-	static const char *shm_name = "bpftime_fix_hash_errors_test";
+	static const test_shm_name shm_name("bpftime_fix_hash_errors_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
-	fix_size_hash_map_impl map(segment, 1, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, 1, sizeof(uint32_t),
+			  sizeof(uint64_t));
 	uint32_t key = 1, other_key = 2, missing_key = 99;
 	uint64_t v1 = 11, v2 = 22;
 
@@ -105,12 +106,12 @@ TEST_CASE("Fixed hash map propagates update flags and failures",
 TEST_CASE("Fixed hash map supports inserts, overwrites and reinsertion",
 	  "[maps][hash]")
 {
-	static const char *shm_name = "bpftime_fix_hash_success_test";
+	static const test_shm_name shm_name("bpftime_fix_hash_success_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
-	fix_size_hash_map_impl map(segment, 2, sizeof(uint32_t),
-				   sizeof(uint64_t));
+	hash_map_impl map(segment, 2, sizeof(uint32_t),
+			  sizeof(uint64_t));
 	uint32_t key = 1, other_key = 2, missing_key = 99;
 	uint64_t v1 = 11, v2 = 22, v3 = 33;
 

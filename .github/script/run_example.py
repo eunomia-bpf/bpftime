@@ -3,6 +3,7 @@ import asyncio
 import typing
 import signal
 import os
+import pty
 
 SERVER_TIMEOUT = 30
 AGENT_TIMEOUT = 30
@@ -11,6 +12,11 @@ SERVER_START_SIGNAL = "bpftime-syscall-server started"
 # own before deciding it is the usual long-lived victim.
 EXIT_GRACE = 5
 CLEANUP_TIMEOUT = 10
+# The bashreadline example probes readline() in an interactive bash, which
+# only calls readline() when its stdin is a terminal: the test runs the
+# victim on a pseudo-terminal and types this line into it.
+READLINE_INPUT = b": bpftime-readline-test\n"
+READLINE_RETYPE = 3
 
 
 async def handle_stdout(
@@ -98,8 +104,9 @@ async def main():
     server_out = None
     agent_out = None
     early_errors: typing.List[str] = []
+    tty_master = None
     try:
-        bashreadline_patch = "readline" in executable
+        bashreadline = "readline" in executable
         should_exit = asyncio.Event()
         # Run the syscall-server
         server = await asyncio.subprocess.create_subprocess_exec(
@@ -129,6 +136,9 @@ async def main():
         # Start the agent
         agent_env = dict(os.environ)
         agent_env["SPDLOG_LEVEL"] = "debug"
+        agent_stdin = None
+        if bashreadline:
+            tty_master, agent_stdin = pty.openpty()
         agent = await asyncio.subprocess.create_subprocess_exec(
             *(
                 " ".join(
@@ -136,22 +146,40 @@ async def main():
                     + (["-s", victim] if syscall_trace == "1" else [victim])
                 ).split()
             ),
+            stdin=agent_stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=agent_env,
         )
+        if agent_stdin is not None:
+            os.close(agent_stdin)
+        # bash echoes the typed line on its own output, so for bashreadline
+        # only the probe's report on the server side counts.
         agent_out = asyncio.create_task(
             handle_stdout(
                 agent.stdout, should_exit, "AGENT",
-                [(expected_str_signal, expected_str)], True, early_errors,
+                [] if bashreadline else [(expected_str_signal, expected_str)],
+                True, early_errors,
             )
         )
-        if bashreadline_patch:
-            return
-        await asyncio.wait_for(expected_str_signal.wait(), AGENT_TIMEOUT)
+        if bashreadline:
+            # Retype until the probe reports, in case bash starts reading
+            # after the first line arrived.
+            async def type_lines():
+                while not expected_str_signal.is_set():
+                    os.write(tty_master, READLINE_INPUT)
+                    await asyncio.sleep(READLINE_RETYPE)
+
+            await asyncio.wait_for(type_lines(), AGENT_TIMEOUT)
+        else:
+            await asyncio.wait_for(expected_str_signal.wait(), AGENT_TIMEOUT)
     finally:
         failed = None
         should_exit.set()
+        if tty_master is not None:
+            # Hanging up the terminal ends the interactive bash, which
+            # ignores the SIGINT used below.
+            os.close(tty_master)
         try:
             out_tasks = [task for task in (server_out, agent_out) if task is not None]
             # The gather below is the only place the children are reaped, so it

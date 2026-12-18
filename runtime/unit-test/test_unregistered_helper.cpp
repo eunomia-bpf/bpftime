@@ -9,7 +9,10 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <cstdint>
+#include <ctime>
+#include <string>
 #include <vector>
 
 using namespace bpftime;
@@ -42,24 +45,24 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 	// r0 = 0
 	struct ebpf_inst mov_r0 = { .code = 0xb7, .dst_reg = 0,
 				    .src_reg = 0, .off = 0, .imm = 0 };
-	// BPF_FUNC_probe_read_kernel_str (115) is not part of any helper
-	// group shipped with bpftime, so the VM never registers its
-	// implementation for calls.
-	struct ebpf_inst call_115 = { .code = 0x85, .dst_reg = 0,
+	// BPF_FUNC_send_signal (109) is not part of any helper group shipped
+	// with bpftime (DECISIONS.md forbids sending signals), so the VM never
+	// registers its implementation for calls.
+	struct ebpf_inst call_109 = { .code = 0x85, .dst_reg = 0,
 				      .src_reg = 0, .off = 0,
-				      .imm = 115 };
+				      .imm = 109 };
 	struct ebpf_inst exit_insn = { .code = 0x95, .dst_reg = 0,
 				       .src_reg = 0, .off = 0, .imm = 0 };
 
 	SECTION("Unregistered helper must fail load") {
 		bpftime::runtime_config config;
 		config.set_vm_name("llvm");
-		std::vector<struct ebpf_inst> insns = { mov_r0, call_115,
+		std::vector<struct ebpf_inst> insns = { mov_r0, call_109,
 							exit_insn };
 		bpftime_prog prog(insns.data(), insns.size(), "t_unreg_helper",
 				  std::move(config));
 		REQUIRE(collect_helper_calls(insns) ==
-			std::vector<uint32_t>{ 115 });
+			std::vector<uint32_t>{ 109 });
 		REQUIRE(prog.bpftime_prog_load(false) < 0);
 	}
 
@@ -81,6 +84,73 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 			std::vector<uint32_t>{ 7 });
 		REQUIRE(prog.bpftime_prog_load(false) == 0);
 	}
+
+	SECTION("bpf_probe_read_kernel_str (115) loads and copies a string") {
+		// libbpf's BPF_CORE_READ_STR_INTO and many tools call 115; it
+		// shares bpf_probe_read_str with 45 and 114 (#1244).
+		static const char src[] = "text";
+		static char dst[8];
+		auto lo = [](const void *p) {
+			return (int32_t)(uint32_t)(uintptr_t)p;
+		};
+		auto hi = [](const void *p) {
+			return (int32_t)(uint32_t)((uintptr_t)p >> 32);
+		};
+		std::vector<struct ebpf_inst> insns = {
+			{ .code = 0x18, .dst_reg = 1, .imm = lo(dst) },
+			{ .imm = hi(dst) },
+			{ .code = 0xb7,
+			  .dst_reg = 2,
+			  .imm = (int32_t)sizeof(dst) },
+			{ .code = 0x18, .dst_reg = 3, .imm = lo(src) },
+			{ .imm = hi(src) },
+			{ .code = 0x85, .imm = 115 },
+			exit_insn,
+		};
+		bpftime::runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime_prog prog(insns.data(), insns.size(), "t_read_kstr",
+				  std::move(config));
+		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
+				.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(false) == 0);
+		uint64_t ret = 0, ctx = 0;
+		REQUIRE(prog.bpftime_prog_exec(&ctx, sizeof(ctx), &ret) == 0);
+		REQUIRE(ret == sizeof(src));
+		REQUIRE(std::string(dst) == src);
+	}
+
+#ifdef CLOCK_TAI
+	SECTION("bpf_ktime_get_tai_ns (208) loads and reads CLOCK_TAI") {
+		const ebpf_inst insns[] = {
+			{ .code = 0x85, .imm = 208 },
+			exit_insn,
+		};
+		bpftime::runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime_prog prog(insns, 2, "t_ktime_tai", std::move(config));
+		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
+				.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(false) == 0);
+		auto tai_ns = [] {
+			timespec ts{};
+			REQUIRE(clock_gettime(CLOCK_TAI, &ts) == 0);
+			return (uint64_t)ts.tv_sec * 1000000000ULL +
+			       (uint64_t)ts.tv_nsec;
+		};
+		uint64_t ret = 0;
+		// The first exec may compile the program (LLVM), which does not
+		// keep errno; warm it so the errno check covers the helper only.
+		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
+		const uint64_t before = tai_ns();
+		errno = EDOM;
+		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
+		REQUIRE(errno == EDOM);
+		const uint64_t after = tai_ns();
+		REQUIRE(before <= ret);
+		REQUIRE(ret <= after);
+	}
+#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	SECTION("CUDA program calling device-side helper must still load") {
 		// GPU programs (cuda__*) get their helpers (e.g. 503 =
@@ -121,7 +191,8 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 			REQUIRE(prog.bpftime_prog_load(jit) == 0);
 			REQUIRE(prog.prepare_for_signal_execution() == -ENOTSUP);
 			uint64_t result = 0;
-			REQUIRE_THROWS(prog.bpftime_prog_exec(nullptr, 0, &result));
+			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &result) ==
+				-EINVAL);
 		}
 	}
 #endif

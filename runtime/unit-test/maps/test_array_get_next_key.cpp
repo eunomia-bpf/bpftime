@@ -72,7 +72,8 @@ void check_array_iteration(int fd)
 TEST_CASE("prog array get_next_key follows kernel array semantics",
 	  "[prog_array][map_iteration]")
 {
-	shm_remove remover("BPFTIME_PROG_ARRAY_ITER_TEST_SHM");
+	const test_shm_name shm_name("BPFTIME_PROG_ARRAY_ITER_TEST_SHM");
+	shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	create_map_or_skip(prog_array_fd, "prog_array_iter",
@@ -101,6 +102,26 @@ TEST_CASE("prog array get_next_key follows kernel array semantics",
 	SECTION("perf event array")
 	{
 		check_array_iteration(perf_array_fd);
+	}
+
+	SECTION("invalid key or value size is rejected")
+	{
+		for (int type : { (int)BPF_MAP_TYPE_PROG_ARRAY,
+				  (int)BPF_MAP_TYPE_PERF_EVENT_ARRAY }) {
+			CAPTURE(type);
+			REQUIRE(bpftime_maps_create(
+					-1, "bad_key",
+					bpf_map_attr{ .type = type,
+						      .key_size = 8,
+						      .value_size = 4,
+						      .max_ents = 4 }) < 0);
+			REQUIRE(bpftime_maps_create(
+					-1, "bad_value",
+					bpf_map_attr{ .type = type,
+						      .key_size = 4,
+						      .value_size = 8,
+						      .max_ents = 4 }) < 0);
+		}
 	}
 }
 

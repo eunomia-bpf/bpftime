@@ -1,5 +1,5 @@
 #include "bpftime_helper_group.hpp"
-#include "bpftime_prog.hpp"
+#include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linux/filter.h>
@@ -8,7 +8,7 @@
 
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_USER_TO_USER_TAIL_CALL_TEST_SHM";
+static const test_shm_name SHM_NAME("BPFTIME_USER_TO_USER_TAIL_CALL_TEST_SHM");
 static const int PROG_ARRAY_MAP_FD = 1001;
 static const int TAIL_CALL_TARGET_FD = 1002;
 
@@ -85,7 +85,8 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 	static const int ZERO_TARGET_FD = 1004;
 	static const int TAIL_TARGET_FD = 1005;
 	static const int ALIAS_ZERO_TARGET_FD = 1006;
-	shm_remove remover("BPFTIME_TAIL_CALL_CTX_BOUNDS_TEST_SHM");
+	const test_shm_name shm_name("BPFTIME_TAIL_CALL_CTX_BOUNDS_TEST_SHM");
+	shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 	REQUIRE(bpftime_maps_create(PROG_ARRAY_MAP_FD, "prog_array",
@@ -261,6 +262,89 @@ TEST_CASE("Test tail call bounds entry context copies but preserves replacement 
 					       &ret) == 0);
 		REQUIRE(ret == large.back());
 		REQUIRE(large.front() == 0x1357);
+	}
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);
+}
+
+TEST_CASE("Tail-call depth cap is 32 on foreground threads and 128 on collector threads")
+{
+	constexpr int DEPTH_PA_FD = 1010;
+	constexpr int DEPTH_HOP_FD = 1011;
+	const test_shm_name shm_name("BPFTIME_TAIL_CALL_DEPTH_CAP_TEST_SHM");
+	shm_remove remover(shm_name);
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	REQUIRE(bpftime_maps_create(DEPTH_PA_FD, "depth_prog_array",
+				    bpftime::bpf_map_attr{
+					    .type = (int)bpftime::bpf_map_type::
+						    BPF_MAP_TYPE_PROG_ARRAY,
+					    .key_size = 4,
+					    .value_size = 4,
+					    .max_ents = 4 }) >= 0);
+	// Hop over ctx {remaining, count}: count down, count up, tail-call
+	// itself; return count at 0 or -1 when the depth cap rejects the call.
+	const struct bpf_insn hop[] = {
+		BPF_LDX_MEM(BPF_DW, 6, 1, 0),
+		BPF_JMP_IMM(BPF_JEQ, 6, 0, 10),
+		BPF_ALU64_IMM(BPF_SUB, 6, 1),
+		BPF_STX_MEM(BPF_DW, 1, 6, 0),
+		BPF_LDX_MEM(BPF_DW, 7, 1, 8),
+		BPF_ALU64_IMM(BPF_ADD, 7, 1),
+		BPF_STX_MEM(BPF_DW, 1, 7, 8),
+		BPF_MOV64_IMM(2, DEPTH_PA_FD),
+		BPF_MOV64_IMM(3, 0),
+		BPF_EMIT_CALL(0x0c),
+		BPF_MOV64_IMM(0, -1),
+		BPF_EXIT_INSN(),
+		BPF_LDX_MEM(BPF_DW, 0, 1, 8),
+		BPF_EXIT_INSN(),
+	};
+	REQUIRE(bpftime_progs_create(DEPTH_HOP_FD, (const ebpf_inst *)hop,
+				     std::size(hop), "depth_cap_hop",
+				     (int)bpftime::bpf_prog_type::
+					     BPF_PROG_TYPE_PERF_EVENT) >= 0);
+	int key = 0, val = DEPTH_HOP_FD;
+	REQUIRE(bpftime_map_update_elem(DEPTH_PA_FD, &key, &val, 0) >= 0);
+	auto run_chain = [&](bool jit, uint64_t hops, uint64_t &count) {
+		auto config = bpftime_get_runtime_config();
+		config.jit_enabled = jit;
+		bpftime_set_runtime_config(std::move(config));
+		bpftime_prog prog((const ebpf_inst *)hop, std::size(hop),
+				  "depth_cap_entry");
+		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
+				.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(jit) == 0);
+		// 80-byte host context (> the 64-byte tail-call scratch) keeps the
+		// buffer in place across hops, so both return value and counter
+		// propagate through the whole chain.
+		uint64_t ctx[10] = { hops, 0 };
+		uint64_t ret = 0;
+		REQUIRE(prog.bpftime_prog_exec(ctx, sizeof(ctx), &ret) == 0);
+		count = ctx[1];
+		return ret;
+	};
+	for (bool jit : { false, true }) {
+		uint64_t count = 0;
+		// 32 successful tail calls (33 program bodies including the
+		// entry); the 33rd tail call is rejected with -1, but its
+		// program body still counts once before attempting it.
+		REQUIRE(run_chain(jit, 32, count) == 32);
+		REQUIRE(count == 32);
+		REQUIRE(static_cast<int64_t>(run_chain(jit, 33, count)) == -1);
+		REQUIRE(count == 33);
+		perf_sample_override ov{ getpid(), 0, 0, 0, nullptr, 0,
+					 nullptr };
+		struct ov_guard {
+			const perf_sample_override *prev;
+			~ov_guard() { current_perf_sample_override = prev; }
+		} guard{ current_perf_sample_override };
+		current_perf_sample_override = &ov;
+		REQUIRE(run_chain(jit, 128, count) == 128);
+		REQUIRE(count == 128);
+		REQUIRE(static_cast<int64_t>(run_chain(jit, 129, count)) ==
+			-1);
+		REQUIRE(count == 129);
 	}
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);

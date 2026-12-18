@@ -11,10 +11,16 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpf_attach_ctx.hpp"
+#include "frida_attach_private_data.hpp"
+#include "frida_attach_utils.hpp"
+#include "frida_uprobe_attach_impl.hpp"
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdint>
@@ -95,7 +101,8 @@ dso_symbol dso_symbol_offset(const char *lib_path, const char *symbol)
 	return { std::move(mapped_path), offset };
 }
 
-int create_hit_prog(int prog_fd, int map_fd, const char *name)
+int create_hit_prog(int prog_fd, int map_fd, const char *name,
+		    bpf_prog_type type = BPF_PROG_TYPE_KPROBE)
 {
 	bpf_insn prog[] = {
 		BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_FD, 0, 0,
@@ -113,7 +120,7 @@ int create_hit_prog(int prog_fd, int map_fd, const char *name)
 	};
 	return bpftime_progs_create(
 		prog_fd, reinterpret_cast<const ebpf_inst *>(prog),
-		sizeof(prog) / sizeof(prog[0]), name, BPF_PROG_TYPE_KPROBE);
+		sizeof(prog) / sizeof(prog[0]), name, type);
 }
 
 int create_array_map(int fd, const char *name)
@@ -159,6 +166,77 @@ std::string read_line(int fd)
 	return result;
 }
 
+// Spawns bpftime-agent-dlopen-helper under the preloaded agent and owns the
+// control pipe, output pipe, and child lifetime.
+struct dlopen_child {
+	pid_t pid = -1;
+	int input = -1;
+	int output = -1;
+
+	dlopen_child(const char *lib_path)
+	{
+		int ctrl_pipe[2], out_pipe[2];
+		REQUIRE(pipe(ctrl_pipe) == 0);
+		REQUIRE(pipe(out_pipe) == 0);
+		pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			close(ctrl_pipe[1]);
+			close(out_pipe[0]);
+			dup2(out_pipe[1], STDOUT_FILENO);
+			close(out_pipe[1]);
+			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+			unsetenv("BPFTIME_ENABLE_AGENT_IPC");
+			unsetenv("BPFTIME_AGENT_DENY_PROCESS");
+			unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
+			std::string fd_arg = std::to_string(ctrl_pipe[0]);
+			execl(BPFTIME_AGENT_DLOPEN_HELPER,
+			      "bpftime-agent-dlopen-helper", lib_path,
+			      fd_arg.c_str(), nullptr);
+			_exit(127);
+		}
+		close(ctrl_pipe[0]);
+		close(out_pipe[1]);
+		input = ctrl_pipe[1];
+		output = out_pipe[0];
+	}
+
+	void command(char cmd)
+	{
+		REQUIRE(write(input, &cmd, 1) == 1);
+		REQUIRE(read_line(output) == "done");
+	}
+
+	int wait_exit()
+	{
+		REQUIRE(write(input, "q", 1) == 1);
+		int status = 0;
+		REQUIRE(waitpid(pid, &status, 0) == pid);
+		pid = -1;
+		REQUIRE(WIFEXITED(status));
+		return WEXITSTATUS(status);
+	}
+
+	~dlopen_child()
+	{
+		if (pid > 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, nullptr, 0);
+		}
+		if (input >= 0)
+			close(input);
+		if (output >= 0)
+			close(output);
+	}
+};
+
+extern "C" __attribute__((noinline)) int
+bpftime_dlopen_test_main_program_func(int value)
+{
+	asm volatile("" ::: "memory");
+	return value + 1;
+}
+
 } // namespace
 
 #if defined(__x86_64__)
@@ -186,6 +264,64 @@ TEST_CASE("Preloaded transformer preserves host pthread keys",
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
+// Without CAP_SYS_RAWIO the transformer cannot map page zero and falls back
+// to the low trampoline. A syscall tracepoint other than the memory syscalls
+// must still fire there (#141).
+TEST_CASE("Low syscall trampoline traces non-memory syscalls",
+	  "[agent][transformer][syscall]")
+{
+	shm_fixture shm;
+	REQUIRE(create_array_map(MAP_A_FD, "low_tramp_map") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "low_tramp_prog",
+				BPF_PROG_TYPE_TRACEPOINT) >= 0);
+	// The tracefs-free ID of syscalls/sys_enter_getpgid.
+	int perf_fd = bpftime_tracepoint_create(
+		-1, -1, 0x40000000 + 2 * (SYS_getpgid + 1));
+	REQUIRE(perf_fd >= 0);
+	bpf_link_create_args args{};
+	args.prog_fd = PROG_A_FD;
+	args.target_fd = static_cast<uint32_t>(perf_fd);
+	args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	REQUIRE(bpftime_link_create(-1, &args) >= 0);
+
+	int ctrl_pipe[2];
+	int out_pipe[2];
+	REQUIRE(pipe(ctrl_pipe) == 0);
+	REQUIRE(pipe(out_pipe) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ctrl_pipe[1]);
+		close(out_pipe[0]);
+		dup2(out_pipe[1], STDOUT_FILENO);
+		close(out_pipe[1]);
+		// Fails harmlessly when not root; that run already lacks it.
+		(void)prctl(PR_CAPBSET_DROP, 17 /* CAP_SYS_RAWIO */, 0, 0, 0);
+		setenv("LD_PRELOAD", BPFTIME_AGENT_TRANSFORMER_LIBRARY, 1);
+		setenv("AGENT_SO", BPFTIME_AGENT_LIBRARY, 1);
+		unsetenv("BPFTIME_AGENT_USE_DLOPEN");
+		unsetenv("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
+		std::string fd_arg = std::to_string(ctrl_pipe[0]);
+		execl(BPFTIME_AGENT_DLOPEN_HELPER,
+		      "bpftime-agent-dlopen-helper",
+		      BPFTIME_AGENT_DLOPEN_TARGET_LIB, fd_arg.c_str(), nullptr);
+		_exit(127);
+	}
+	close(ctrl_pipe[0]);
+	close(out_pipe[1]);
+	REQUIRE(read_line(out_pipe[0]) == "ready");
+	const uint64_t hits = read_map_value(MAP_A_FD);
+	char cmd = 'q';
+	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	close(ctrl_pipe[1]);
+	close(out_pipe[0]);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(hits >= 1);
+}
+
 #endif
 
 TEST_CASE(
@@ -206,66 +342,20 @@ TEST_CASE(
 	// exercises skipping unmapped modules without force-loading them.
 	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
 
-	int ctrl_pipe[2];
-	int out_pipe[2];
-	REQUIRE(pipe(ctrl_pipe) == 0);
-	REQUIRE(pipe(out_pipe) == 0);
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		close(ctrl_pipe[1]);
-		close(out_pipe[0]);
-		dup2(out_pipe[1], STDOUT_FILENO);
-		close(out_pipe[1]);
-		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
-		unsetenv("BPFTIME_ENABLE_AGENT_IPC");
-		unsetenv("BPFTIME_AGENT_DENY_PROCESS");
-		unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
-		std::string fd_arg = std::to_string(ctrl_pipe[0]);
-		execl(BPFTIME_AGENT_DLOPEN_HELPER,
-		      "bpftime-agent-dlopen-helper", late_sym.path.c_str(),
-		      fd_arg.c_str(), nullptr);
-		_exit(127);
-	}
-	close(ctrl_pipe[0]);
-	close(out_pipe[1]);
-	struct child_cleanup {
-		pid_t pid;
-		int input, output;
-		~child_cleanup()
-		{
-			if (pid > 0) {
-				kill(pid, SIGKILL);
-				waitpid(pid, nullptr, 0);
-			}
-			close(input);
-			close(output);
-		}
-	} cleanup{ child, ctrl_pipe[1], out_pipe[0] };
-
-	REQUIRE(read_line(out_pipe[0]) == "ready");
+	dlopen_child child(late_sym.path.c_str());
+	REQUIRE(read_line(child.output) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 	REQUIRE(read_map_value(MAP_B_FD) == 0);
 
-	char cmd = 'l';
-	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
-	REQUIRE(read_line(out_pipe[0]) == "done");
+	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
 	REQUIRE(read_map_value(MAP_B_FD) == 1);
 
-	cmd = 'c';
-	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
-	REQUIRE(read_line(out_pipe[0]) == "done");
+	child.command('c');
 	REQUIRE(read_map_value(MAP_A_FD) == 3);
 	REQUIRE(read_map_value(MAP_B_FD) == 2);
 
-	cmd = 'q';
-	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	cleanup.pid = -1;
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(child.wait_exit() == 0);
 }
 
 TEST_CASE(
@@ -281,44 +371,8 @@ TEST_CASE(
 	create_uprobe_link(PROG_A_FD, initial_sym.path.c_str(),
 			   initial_sym.offset);
 
-	int ctrl_pipe[2];
-	int out_pipe[2];
-	REQUIRE(pipe(ctrl_pipe) == 0);
-	REQUIRE(pipe(out_pipe) == 0);
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		close(ctrl_pipe[1]);
-		close(out_pipe[0]);
-		dup2(out_pipe[1], STDOUT_FILENO);
-		close(out_pipe[1]);
-		setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
-		unsetenv("BPFTIME_ENABLE_AGENT_IPC");
-		unsetenv("BPFTIME_AGENT_DENY_PROCESS");
-		unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
-		std::string fd_arg = std::to_string(ctrl_pipe[0]);
-		execl(BPFTIME_AGENT_DLOPEN_HELPER,
-		      "bpftime-agent-dlopen-helper", late_sym.path.c_str(),
-		      fd_arg.c_str(), nullptr);
-		_exit(127);
-	}
-	close(ctrl_pipe[0]);
-	close(out_pipe[1]);
-	struct child_cleanup {
-		pid_t pid;
-		int input, output;
-		~child_cleanup()
-		{
-			if (pid > 0) {
-				kill(pid, SIGKILL);
-				waitpid(pid, nullptr, 0);
-			}
-			close(input);
-			close(output);
-		}
-	} cleanup{ child, ctrl_pipe[1], out_pipe[0] };
-
-	REQUIRE(read_line(out_pipe[0]) == "ready");
+	dlopen_child child(late_sym.path.c_str());
+	REQUIRE(read_line(child.output) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 
 	// Register the second uprobe link AFTER the child has already finished
@@ -327,18 +381,95 @@ TEST_CASE(
 	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_post_prog_b") >= 0);
 	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
 
-	char cmd = 'l';
-	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
-	REQUIRE(read_line(out_pipe[0]) == "done");
+	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
 	REQUIRE(read_map_value(MAP_B_FD) == 1);
 
-	cmd = 'q';
-	REQUIRE(write(ctrl_pipe[1], &cmd, 1) == 1);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	cleanup.pid = -1;
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
+	REQUIRE(child.wait_exit() == 0);
+}
+
+TEST_CASE(
+	"Preloaded agent attaches canonical uprobe when child dlopens a symlink",
+	"[agent][dlopen]")
+{
+	shm_fixture shm;
+	const auto late_sym = dso_symbol_offset(
+		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
+	const std::string symlink_path = "/tmp/bpftime-dlopen-symlink-" +
+					 std::to_string(getpid()) + ".so.1";
+	unlink(symlink_path.c_str());
+	REQUIRE(symlink(late_sym.path.c_str(), symlink_path.c_str()) == 0);
+	struct symlink_cleanup {
+		std::string path;
+		~symlink_cleanup() { unlink(path.c_str()); }
+	} guard{ symlink_path };
+
+	REQUIRE(create_array_map(MAP_A_FD, "dlopen_symlink_map_a") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_symlink_prog_a") >=
+		0);
+	// The link targets the canonical realpath; the child dlopens the alias.
+	create_uprobe_link(PROG_A_FD, late_sym.path.c_str(), late_sym.offset);
+
+	dlopen_child child(symlink_path.c_str());
+	REQUIRE(read_line(child.output) == "ready");
+	REQUIRE(read_map_value(MAP_A_FD) == 0);
+
+	child.command('l');
+	REQUIRE(read_map_value(MAP_A_FD) == 1);
+	child.command('c');
+	REQUIRE(read_map_value(MAP_A_FD) == 2);
+
+	// A second link on the same canonical path, registered after the
+	// symlink dlopen, attaches on the next dlopen and fires as well.
+	REQUIRE(create_array_map(MAP_B_FD, "dlopen_symlink_map_b") >= 0);
+	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_symlink_prog_b") >=
+		0);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	child.command('l');
+	REQUIRE(read_map_value(MAP_A_FD) == 3);
+	REQUIRE(read_map_value(MAP_B_FD) == 1);
+
+	REQUIRE(child.wait_exit() == 0);
+}
+
+TEST_CASE(
+	"Late attach gate attaches a pending main-program uprobe with an empty module name",
+	"[agent][dlopen]")
+{
+	using namespace bpftime;
+	using namespace bpftime::attach;
+	shm_fixture shm;
+	REQUIRE(create_array_map(MAP_A_FD, "dlopen_main_map") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_main_prog") >= 0);
+
+	bpf_attach_ctx ctx;
+	ctx.register_attach_impl(
+		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
+		[](const std::string_view &sv, int &err) {
+			std::unique_ptr<attach_private_data> data =
+				std::make_unique<frida_attach_private_data>();
+			if (int e = data->initialize_from_string(sv); e < 0) {
+				err = e;
+				return std::unique_ptr<attach_private_data>();
+			}
+			return data;
+		});
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
+
+	// "" names the main program; the link is pending until the next pass.
+	void *base = get_module_base_addr("");
+	REQUIRE(base != nullptr);
+	create_uprobe_link(
+		PROG_A_FD, "",
+		(uintptr_t)&bpftime_dlopen_test_main_program_func -
+			(uintptr_t)base);
+	REQUIRE(ctx.attach_uninstantiated_handlers(config) == 0);
+	REQUIRE(bpftime_dlopen_test_main_program_func(1) == 2);
+	REQUIRE(read_map_value(MAP_A_FD) == 1);
+
+	ctx.destroy_all_attach_links();
+	ctx.reset_instantiated_state();
 }
 #endif

@@ -176,7 +176,6 @@ frida_internal_attach_entry::frida_internal_attach_entry(
 					v, ctx);
 				is_overrided = true;
 				user_ret = v;
-				user_ret_ctx = ctx;
 			});
 	}
 	this->interceptor = (GumInterceptor *)g_object_ref(interceptor);

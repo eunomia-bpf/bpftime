@@ -193,3 +193,49 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	}
 	REQUIRE(map->get_elem_count() == total_keys);
 }
+
+TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
+	  "[bpftime_hash_map][concurrent]")
+{
+	const std::string name =
+		"bpftime_hmap_nonblock_" + std::to_string(getpid());
+	shm_remove remover(name.c_str());
+	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+	auto *map = segment.construct<bpftime_hash_map>(
+		"hmap")(segment, 4, sizeof(uint64_t), sizeof(uint64_t));
+
+	// Two threads avoid oversubscribing 2-vCPU CI runners while contending
+	// on the same key/stripe on every call (single-shot trylock drops ~48%;
+	// 16 bounded non-blocking retries drop <1%).
+	constexpr int nr_threads = 2;
+	constexpr int ops_per_thread = 2000;
+	std::atomic<int> ready{ 0 };
+	std::atomic<bool> go{ false };
+	std::atomic<uint64_t> ebusy_drops{ 0 };
+	std::vector<std::thread> workers;
+	for (int t = 0; t < nr_threads; ++t) {
+		workers.emplace_back([&, t] {
+			ready.fetch_add(1, std::memory_order_acq_rel);
+			while (!go.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			const uint64_t key = 1;
+			for (int i = 0; i < ops_per_thread; ++i) {
+				uint64_t val = (uint64_t)t * ops_per_thread + i;
+				if (map->upsert(&key, &val, 0, false, 0, sizeof(val)) != 0)
+					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+	}
+	while (ready.load(std::memory_order_acquire) < nr_threads)
+		std::this_thread::yield();
+	go.store(true, std::memory_order_release);
+	for (auto &w : workers)
+		w.join();
+
+	// The drop rate depends on how the runner schedules the two threads:
+	// 0.14% on a 234-core x86_64 host, 7.5% (299 of 4000) on a 2-vCPU
+	// arm64 CI runner. A quarter of all operations still separates the
+	// bounded retries from the ~48% a single-shot trylock drops.
+	REQUIRE(ebusy_drops.load(std::memory_order_relaxed) <
+		nr_threads * ops_per_thread / 4);
+}

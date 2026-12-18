@@ -80,3 +80,36 @@ synthetic filesystem serves an empty cached read-only list under both
 scan for stale events without requiring a mounted or privileged tracefs.
 Readable native lists remain native. Write-capable opens and fopen modes keep
 the native path; tracefs command registration/deletion is not emulated here.
+
+## `SEC("perf_event")` programs: software CPU sampling
+
+A loader that attaches a `SEC("perf_event")` program with
+`bpf_program__attach_perf_event()` on a `PERF_TYPE_SOFTWARE` event with
+`PERF_COUNT_SW_CPU_CLOCK` or `PERF_COUNT_SW_TASK_CLOCK` runs that program in
+userspace, without root (#1126). Other perf event types and configs are not
+sampled by bpftime and go to the kernel's `perf_event_open`: hardware events,
+and every `PERF_TYPE_SOFTWARE` config other than these two and
+`PERF_COUNT_SW_BPF_OUTPUT` (for example `PERF_COUNT_SW_DUMMY`).
+
+- Sampling runs in the loader, the process that has
+  `libbpftime-syscall-server.so` preloaded, not in the target. The loader opens
+  unprivileged per-thread `perf_event_open(PERF_TYPE_SOFTWARE,
+  exclude_kernel = 1)` events on the target's threads, reads the samples from
+  their mmap rings and runs the program on each one with a
+  `struct bpf_perf_event_data` context (user registers, `sample_period`).
+- The target is the `pid` given to `perf_event_open`. With `pid = -1` it is
+  every process of the loader's effective UID plus every process running the
+  bpftime agent. Thread lists are refreshed about every 500 ms; above 64
+  candidate threads, idle threads are skipped.
+- Samples are drained while the loader waits in `epoll_wait` on a bpftime
+  ring buffer or perf buffer, which is what `ring_buffer__poll()` and
+  `perf_buffer__poll()` do. A loader that never polls one sees no samples.
+- `sample_freq` and `sample_period` are passed through. With neither set the
+  defaults are 20 Hz (`freq = 1`) or a 50 ms period.
+- `BPFTIME_PERF_STACK_BYTES` sets the user stack copied with each sample
+  (default 8192, clamped to 1024..65528) and `BPFTIME_PERF_RING_PAGES` the
+  data pages of each thread's ring (default 16, rounded up to a power of two,
+  at most 1024).
+- The process must be allowed to open perf events on its targets
+  (`kernel.perf_event_paranoid` <= 2 for user-only sampling of same-UID
+  processes).

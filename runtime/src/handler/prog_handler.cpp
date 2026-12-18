@@ -15,7 +15,8 @@ bpf_prog_handler::bpf_prog_handler(managed_shared_memory &mem,
 	aot_insns(shm_aot_inst_vector_allocator(mem.get_segment_manager())),
 	  name(char_allocator(mem.get_segment_manager()))
 {
-	insns.assign(insn, insn + insn_cnt);
+	if (insn_cnt != 0)
+		insns.assign(insn, insn + insn_cnt);
 	this->name = prog_name;
 }
 } // namespace bpftime

@@ -18,19 +18,13 @@
 #include <sys/types.h>
 #include <spdlog/spdlog.h>
 #include <unordered_set>
-#include <pthread.h>
 #include <atomic>
-#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 // #include "pos/include/common.h"
 // #include "pos/include/utils/command_caller.h"
 // #include "pos/cli/cli.h"
-#if __APPLE__
-using namespace bpftime_epoll;
-#endif
 
 constexpr const int MOCKED_UPROBE_TYPE_VALUE = 9;
 constexpr const int MOCKED_URETPROBE_BIT = 0;

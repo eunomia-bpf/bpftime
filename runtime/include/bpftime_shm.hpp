@@ -243,7 +243,10 @@ long bpftime_get_current_task_tpbase_offset() noexcept;
 int bpftime_protect_open_write_window();
 void bpftime_protect_restore(int saved);
 
-// import the global shared memory from json file
+// JSON import/load restore definitions, not map values or live queue state.
+// The caller must quiesce the registry (no concurrent readers or writers).
+// Occupied descriptors are rejected. On an operation error, the preexisting
+// registry is unchanged; this is not crash recovery. Returns 0 or -1 (errno).
 int bpftime_import_global_shm_from_json(const char *filename);
 // export the global shared memory to json file
 int bpftime_export_global_shm_to_json(const char *filename);
@@ -436,6 +439,7 @@ void bpftime_close(int fd);
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size);
 void bpftime_ringbuf_submit(int fd, void *data, int discard);
+uint64_t bpftime_ringbuf_query(int fd, uint64_t flags);
 int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		       int timeout);
 

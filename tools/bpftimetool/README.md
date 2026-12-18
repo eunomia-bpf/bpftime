@@ -166,6 +166,17 @@ bpftimetool remove
 
 **Warning:** This destroys all loaded eBPF programs, maps, and state for all processes using bpftime.
 
+To remove a single program instead, pass its id (see `bpftimetool export`):
+
+```bash
+bpftimetool remove --prog 4
+```
+
+This also removes the program's links and the perf events they attach to; maps
+stay. Program ids are the loader's file descriptors, so it refuses while a
+bpftime loader is still running. Agents that already attached the program keep
+running it until they restart.
+
 **Use cases:**
 - Clean up after crashes
 - Reset test environment

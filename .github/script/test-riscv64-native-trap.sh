@@ -30,7 +30,6 @@ echo "hardware provenance must be supplied separately by the operator"
 
 cmake -S . -B "$build_dir" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE="$build_type" \
-    -DBUILD_BPFTIME_DAEMON=OFF \
     -DBPFTIME_ENABLE_UNIT_TESTING=ON \
     -DBPFTIME_ENABLE_FRIDA=OFF \
     -DBPFTIME_ENABLE_TRAP_UPROBE=ON \

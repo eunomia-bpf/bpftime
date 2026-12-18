@@ -39,7 +39,8 @@ void create_target_prog(int fd)
 TEST_CASE("prog array lookup keeps a per-thread result slot",
 	  "[prog_array][tailcall][tls]")
 {
-	shm_remove remover("BPFTIME_PROG_ARRAY_TLS_TEST_SHM");
+	const test_shm_name shm_name("BPFTIME_PROG_ARRAY_TLS_TEST_SHM");
+	shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
 		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 

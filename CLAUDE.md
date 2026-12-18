@@ -39,12 +39,8 @@ make unit-test
 # Run runtime tests only
 make unit-test-runtime
 
-# Run daemon tests only
-make unit-test-daemon
-
 # Run specific test binary
 ./build/runtime/unit-test/bpftime_runtime_tests
-./build/daemon/test/bpftime_daemon_tests
 ```
 
 ### Running Examples
@@ -69,7 +65,6 @@ sudo bpftime attach <pid>
 sudo cmake --install build
 
 # Build with specific features
-cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1  # IO uring support
 cmake -Bbuild -DBPFTIME_LLVM_JIT=1           # LLVM JIT backend
 cmake -Bbuild -DBPFTIME_ENABLE_MPK=1         # Memory Protection Keys
 ```
@@ -98,17 +93,13 @@ The codebase is organized into distinct components that interact through well-de
    - `syscall_trace_attach_impl/`: Syscall interception
    - `nv_attach_impl/`: CUDA/GPU event attachment
 
-4. **`daemon/`** - System monitoring and kernel interaction
-   - Monitors kernel eBPF operations
-   - Can redirect to userspace runtime
-
-5. **`bpftime-verifier/`** - Safety verification
+4. **`bpftime-verifier/`** - Safety verification
    - Wraps PREVAIL verifier for userspace
    - Optional kernel verifier integration
 
 ### Key Architectural Patterns
 
-1. **Shared Memory Architecture**: Uses boost::interprocess for zero-copy IPC between processes
+1. **Shared Memory Architecture**: Currently uses `boost::interprocess` for zero-copy IPC between processes; per the 2026-12-18 runtime redlines (#1280) this is the legacy substrate under active replacement with preallocated flat shared-memory mappings, so no new dynamic Boost containers or runtime shared-memory allocations may be added.
    - Central `handler_manager` registry in shared memory
    - File descriptor abstraction for kernel compatibility
    - Shared-memory objects are constructed through `bpftime::shm_construct` / `bpftime::shm_find_or_construct` (`runtime/include/bpftime_shm_safe.hpp`), where `shm_safe_type<T>` rejects `virtual` functions/`vptr`, raw/member pointers (including `mmap` addresses and `CUcontext`/`CUstream` handles), C++ references, and process-local STL heap containers or `std::mutex` at compile time, and `shm_init_ctx` prevents constructors from storing `managed_shared_memory &`. Plain `int` OS file descriptors pass C++ integer traits and are forbidden inside SHM objects by review rule; per-process OS/driver handles belong in `.bss` tables outside SHM.
@@ -156,7 +147,11 @@ the tracking entry and the regression coverage in the same pull request.
    `terminate`, or otherwise end the host because of an internal error.
    Return or record the error and disable only the affected bpftime
    operation. No C++ exception may cross an exported C or interposition
-   boundary; catch at the boundary and fail open. Tracked residual sites are
+   boundary: under the 2026-12-18 zero-exception redline (#1281,
+   `-fno-exceptions`) errors return explicit error codes, and the only
+   residual `catch` blocks are temporary narrow guards around legacy Boost
+   allocation calls that fail open until `boost::interprocess` is removed.
+   Tracked residual sites are
    collected under issue #605. The text-segment transformer's `exit(1)`
    sites were removed in #761, which now returns the failure and leaves the
    untransformed segment running. Every `bpftime_shm` construction seeds
@@ -200,10 +195,10 @@ the tracking entry and the regression coverage in the same pull request.
    replaced with a silent no-op (load-time rejection of unregistered helper
    calls is implemented in #705). JIT compilation required for
    signal-context execution finishes before a probe is armed. The verifier
-   is currently opt-in (`ENABLE_EBPF_VERIFIER`, default OFF) and
-   kprobe-shaped sections are not yet verified; this gap is tracked in
-   issue #699, and deployments that cannot verify probes must treat them
-   as trusted.
+   is currently opt-in (`ENABLE_EBPF_VERIFIER`, default OFF); when built,
+   it checks tracepoint, socket-filter and `BPF_PROG_TYPE_KPROBE` loads
+   (libbpf kprobe, uprobe, USDT and GPU probes). Deployments built without
+   it must treat probes as trusted (issue #699).
 8. **Restore global host state and release resources.** CPU affinity,
    signal masks, page permissions, and dynamic linker state touched by
    bpftime are restored on every exit path. Shared-memory ownership must
@@ -233,16 +228,10 @@ same pull request.
    support a fast, zero-allocation early exit before touching shared memory,
    the logger, or Frida, so inherited injection never slows or breaks
    unrelated child utilities.
-2. **Hot-path "Four Zeros".** In uprobe/syscall callbacks, BPF helpers,
-   ringbuf/map operations, and constructor early-exit/detach paths: (a) zero
-   libc heap allocations (`malloc`/`new`/STL growth/logging allocations, and no
-   `static` heap-owning C++ containers whose `__cxa_atexit` destructors race
-   live threads during `exit(0)`); (b) zero dynamic Boost `segment_manager`
-   shared-memory allocations — preallocate at setup; (c) zero non-robust
-   cross-process locks; (d) **zero unapproved active syscalls** (`write`,
+2. **Hot-path "Four Zeros", zero exceptions (`-fno-exceptions`), zero `std::` containers in `runtime/`, zero lock poisoning, zero internal `errno` mutation, minimal code.** Across `runtime/` and `attach/`: (a) zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch` for error handling — return explicit error codes, use `std::get_if` instead of bare `std::get`, #1281); (b) flat preallocated arrays mapped once at setup — zero runtime dynamic allocation/deallocation, zero `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap containers with `__cxa_atexit` destructors) in `runtime/`, and zero dynamic Boost `segment_manager` allocations (actively replace `boost::interprocess`, #1280); (c) prefer lock-free atomics and process/thread-local tables (#1282), zero non-robust cross-process locks, zero ad-hoc `std::mutex` in `runtime/`, and zero lock poisoning; (d) **zero unapproved active syscalls** (`write`,
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
-   `eventfd`, etc.), preserving host `errno` (both to avoid latency/blocking
-   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Only
+   `eventfd`, etc.) and **zero internal `errno` writes** inside `runtime/src/` and `attach/` — return negative error codes directly instead of mutating `errno`, save/restore host `errno` at outermost host-injection boundaries (`agent/`, attach trampolines, `LD_PRELOAD` shims) so host threads never observe `errno` changes, and convert `-rc` to `errno = -rc; return -1` solely at the outermost `runtime/syscall-server/` POSIX emulation edge (both to avoid latency/blocking
+   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Keep `runtime/` code as small as possible. Only
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per
@@ -251,7 +240,7 @@ same pull request.
    (`ENABLE_PROBE_WRITE_CHECK`); one-time
    cold TLS/`.bss` identity initialization, and userspace vDSO
    `clock_gettime`). Prefer preallocated fixed-size lock-free atomics (L0, e.g.
-   fixed atomic PID arrays, `epoch_state` seqlock, `ARRAY`, `PERCPU_ARRAY`,
+   fixed atomic PID arrays, `epoch_state` atomic session counter, `ARRAY`, `PERCPU_ARRAY`,
    `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, and lock-free `HASH` / `PERCPU_HASH`
    lookups; per-CPU maps and primary hash/array/bloom maps must never use a
    global `map_lock`). All host cross-process shared-memory lock primitives,
@@ -264,7 +253,10 @@ same pull request.
    lock wrappers outside `runtime/include/robust_shm_mutex.hpp` is forbidden.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
-   obtaining prior maintainer approval.
+   obtaining prior maintainer approval. Lock poisoning (taint / latch-on-death)
+   is forbidden: never introduce a new poison-on-death `robust_shm_mutex(false)`
+   lock; design shared-memory structures to be preallocated and crash-safe so
+   dead owners recover cleanly.
 3. **No hijacking host global resources in constructors.** Never clobber
    host signal handlers (e.g. `SIGUSR1`); do not spawn unsolicited background
    threads under `LD_PRELOAD`; preserve `errno`; avoid reentrant `malloc`.
@@ -300,6 +292,12 @@ change.** Authors and reviewers check every pull request against it. A pull
 request that reverses an entry is a design problem until a maintainer decides
 again, and that new decision is added to `DECISIONS.md` before or in the change
 that relies on it.
+Against that record, every `DECISIONS.md` entry MUST quote the human author or
+maintainer verbatim in a `>` blockquote IMMEDIATELY FIRST after its
+`- **YYYY-MM-DD: ...**` title line and before any technical summary or
+follow-up bullets; AI summaries, paraphrases, or automated closing comments
+are not valid quotes. This is enforced by
+`.github/scripts/check_pr_template.py --decisions DECISIONS.md`.
 
 ## Trap and RISC-V backend constraints
 
@@ -321,9 +319,10 @@ establish native concurrent patch/restore behavior.
 Keep cross-cutting constraints in this file; keep detailed component design
 next to the code in that component's `README.md`
 (see `attach/trap_uprobe_attach_impl/README.md` for the established format,
-including its Host process contract section). Do not create a root `docs/`
-directory and do not commit pull-request review artifacts. The main README
-stays user-facing and does not host maintenance invariants.
+including its Host process contract section). Do not add any file or
+directory at the top level of the repository, and do not change the
+top-level `README.md`; new files and directories go under an existing
+top-level directory. Do not commit pull-request review artifacts.
 
 ## Syscall Interception and Seccomp Layering
 
@@ -360,6 +359,16 @@ may cross the syscall-server / attach boundary.
 
 ## Single-Purpose PRs, Minimal Change, Anti-Over-Engineering & Anti-Over-Testing
 
+- **Requirement source and mechanisms up front.** Every pull request must open
+  with `## Requirement Source (Verbatim Human Quote)` as its first section,
+  quoting the human author/maintainer verbatim in a `>` blockquote (or citing
+  concrete autonomous bug-fix evidence for zero-scope-expansion crash/race/CI
+  fixes), and must include a `## Mechanisms & Simplicity` section. A verbatim
+  human quote does not require a public issue or comment link and may be
+  phrased as a question; do not block review solely on quote provenance or
+  phrasing. Ship zero unnecessary caches or copies, add no unit tests purely
+  for config/flag/env defaults or parsing, and keep cleanup/removal PRs
+  net-negative lines with zero tombstone tests.
 - **One PR, one thing (strictly no `and` bundling).** Every pull request must
   solve one independent root cause or deliver one cohesive capability (together
   with its own regression coverage and corresponding documentation). Never
@@ -396,8 +405,15 @@ may cross the syscall-server / attach boundary.
   - **No parallel rewrites of already-idempotent paths** (check whether the
     existing initializer/lookup already skips instantiated entries before
     writing a new `reconcile_*` or `refresh_*` state machine).
-- Do not over-test, and **forbid unnecessary mock tests**. Add concise,
-  high-signal regression tests that exercise the real `bpftime` binaries,
+- Do not over-test, **do not add a new test file when an existing one covers
+  the module**, and **forbid unnecessary mock tests**. When modifying existing
+  production code, fold new test cases into the existing test file covering
+  that module (for example
+  `tools/aot/test_run.py`, `runtime/unit-test/maps/test_*.cpp`, or
+  `bpftime-verifier/test/simple.cpp`) rather than creating new standalone
+  Python scripts or single-case `.cpp` test files; only create a new test file
+  when strictly required or when introducing a new production code file. Add
+  concise, high-signal regression tests that exercise the real `bpftime` binaries,
   shared-memory maps/handlers, attach paths, and target programs directly. Never
   write fake CLI/script stubs, slice production scripts with `sed`/`awk`, assert
   on source text via regexes in place of execution, or build mock harnesses
@@ -405,6 +421,17 @@ may cross the syscall-server / attach boundary.
   or kernel conditions (such as `fork` + `SIGKILL`/`SIGSEGV` mid-lock) that
   cannot be reproduced deterministically otherwise. Do not re-test wiring,
   incidental defaults, or behavior that already has coverage.
+- **Prefer upstream suites over large hand-written tests for general BPF
+  behavior.** Delegate general BPF ISA, verifier, map and helper semantics, and
+  baseline performance to the upstream Linux kernel
+  `tools/testing/selftests/bpf` suites, `bpf_conformance`, unmodified
+  `bcc`/`libbpf-tools`, and `microsoft/bpf_performance` (tracking #1216),
+  instead of re-encoding them in large self-written Catch2 suites. Keep
+  self-written Catch2 tests in `runtime/unit-test/` strictly to
+  `bpftime`-specific userspace boundaries the kernel suites cannot cover —
+  shared-memory layout and crash recovery, `LD_PRELOAD` zero-allocation
+  hot-path redlines, dead-owner recovery, cross-process races, and Frida/trap
+  attach mechanics — and keep each one short and lean.
 - **New mechanisms need a maintainer's agreement first.** Before writing a
   new lock or other synchronization primitive, a new shared-memory layout or
   attach path, a new thread, constructor, environment variable or protocol, or
@@ -418,6 +445,16 @@ may cross the syscall-server / attach boundary.
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
   block the pull request, and once chosen it is recorded in `DECISIONS.md`.
+- **Anti-ratchet simplicity gate.** Never add a persistent cache, hash table,
+  or cross-call state machine unless a measured end-to-end bottleneck proves a
+  stateless fix is too slow. If review finds edge cases in a cache or state
+  machine added in the same pull request, delete the cache and fall back to the
+  stateless implementation instead of extending it with more flags, arrays, or
+  edge-case tests.
+- **Test leanliness gate.** Never copy-paste more than 30 lines of test
+  harness boilerplate between test cases; extract one shared helper in the
+  existing test file, and keep the test diff proportional to the production
+  diff.
 
 Before opening or updating a pull request, self-review against this checklist:
 
@@ -430,3 +467,8 @@ Before opening or updating a pull request, self-review against this checklist:
 5. Are any new shared libraries or cross-process state strictly necessary?
 6. Does it reverse an entry in `DECISIONS.md`, or add a new
    mechanism without recorded maintainer agreement?
+7. Does the PR open with `## Requirement Source (Verbatim Human Quote)`
+   quoting the human author/maintainer verbatim (or concrete autonomous
+   bug-fix evidence) and include `## Mechanisms & Simplicity`, with no
+   config/default-only unit tests and net-negative, zero-tombstone cleanup
+   diffs?

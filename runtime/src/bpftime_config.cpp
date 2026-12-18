@@ -94,13 +94,13 @@ static std::optional<T> parse_numeric_env(const char* env_name,
 
 	try {
 		// Parse based on type
-		T value;
+		std::conditional_t<std::is_unsigned_v<T>, unsigned long long, T> value;
 		if constexpr (std::is_same_v<T, int>) {
 			value = std::stoi(env_str);
 		} else if constexpr (std::is_same_v<T, long>) {
 			value = std::stol(env_str);
 		} else if constexpr (std::is_unsigned_v<T>) {
-			value = static_cast<T>(std::stoull(env_str));
+			value = std::stoull(env_str);
 		} else {
 			// Fallback for other types
 			value = static_cast<T>(std::stoll(env_str));
@@ -119,7 +119,7 @@ static std::optional<T> parse_numeric_env(const char* env_name,
 		}
 		
 		SPDLOG_INFO("Setting {} to: {}", env_name, value);
-		return value;
+		return static_cast<T>(value);
 	} catch (...) {
 		SPDLOG_ERROR("Invalid value for {}: {}", env_name, env_str);
 		return std::nullopt;
@@ -259,6 +259,26 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 	if (auto v = parse_numeric_env<uint64_t>("BPFTIME_MAP_GPU_THREAD_COUNT")) {
 		runtime_config.map_gpu_thread_count = *v;
 		runtime_config.has_map_gpu_thread_count = true;
+	}
+	if (const char *rules = std::getenv("BPFTIME_ASYNC_EXEC");
+	    rules != nullptr && *rules != '\0') {
+		if (!copy_env(runtime_config.async_tail_call_rules,
+			      "BPFTIME_ASYNC_EXEC")) {
+			SPDLOG_WARN(
+				"BPFTIME_ASYNC_EXEC exceeds {} bytes; ignoring",
+				sizeof(runtime_config.async_tail_call_rules) - 1);
+		}
+	}
+	if (auto q = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_EXEC_QUEUE_SIZE", 16u, 512u)) {
+		uint32_t p2 = 16;
+		while (p2 < *q && p2 < 512u)
+			p2 <<= 1;
+		runtime_config.async_tail_call_queue_size = p2;
+	}
+	if (auto s = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_EXEC_STACK_SIZE", 0u, 65536u)) {
+		runtime_config.async_tail_call_stack_size = *s;
 	}
 	errno = saved_errno;
 	return runtime_config;

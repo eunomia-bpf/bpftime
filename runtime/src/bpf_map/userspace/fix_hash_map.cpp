@@ -16,7 +16,8 @@ static bool is_good_update_flag(uint64_t flags)
 namespace bpftime
 {
 
-fix_size_hash_map_impl::fix_size_hash_map_impl(managed_shared_memory &memory,
+template <bool Lru>
+basic_hash_map_impl<Lru>::basic_hash_map_impl(managed_shared_memory &memory,
 					       size_t num_buckets,
 					       size_t key_size,
 					       size_t value_size)
@@ -25,28 +26,38 @@ fix_size_hash_map_impl::fix_size_hash_map_impl(managed_shared_memory &memory,
 {
 }
 
-void *fix_size_hash_map_impl::elem_lookup(const void *key)
+template <bool Lru>
+void *basic_hash_map_impl<Lru>::elem_lookup(const void *key)
 {
-	return map_impl.elem_lookup(key);
+	void *value = map_impl.elem_lookup(key, Lru);
+	if (value == nullptr)
+		errno = ENOENT;
+	return value;
 }
 
-long fix_size_hash_map_impl::elem_update(const void *key, const void *value,
-					 uint64_t flags, bool from_syscall)
+template <bool Lru>
+long basic_hash_map_impl<Lru>::elem_update(const void *key,
+					   const void *value,
+					   uint64_t flags, bool from_syscall)
 {
 	if (!is_good_update_flag(flags)) {
 		errno = EINVAL;
 		return -1;
 	}
-	return map_impl.upsert(key, value, flags, from_syscall, 0, _value_size);
+	return map_impl.upsert(key, value, flags, from_syscall, 0,
+				_value_size);
 }
 
-long fix_size_hash_map_impl::elem_delete(const void *key, bool from_syscall)
+template <bool Lru>
+long basic_hash_map_impl<Lru>::elem_delete(const void *key, bool from_syscall)
 {
 	return map_impl.erase(key, nullptr, from_syscall);
 }
 
-int fix_size_hash_map_impl::lookup_and_delete(const void *key, void *value_out,
-					      bool from_syscall)
+template <bool Lru>
+int basic_hash_map_impl<Lru>::lookup_and_delete(const void *key,
+						void *value_out,
+						bool from_syscall)
 {
 	if (value_out == nullptr) {
 		errno = EINVAL;
@@ -55,9 +66,14 @@ int fix_size_hash_map_impl::lookup_and_delete(const void *key, void *value_out,
 	return (int)map_impl.erase(key, value_out, from_syscall);
 }
 
-int fix_size_hash_map_impl::map_get_next_key(const void *key, void *next_key)
+template <bool Lru>
+int basic_hash_map_impl<Lru>::map_get_next_key(const void *key,
+						void *next_key)
 {
 	return map_impl.map_get_next_key(key, next_key);
 }
+
+template class basic_hash_map_impl<false>;
+template class basic_hash_map_impl<true>;
 
 } // namespace bpftime

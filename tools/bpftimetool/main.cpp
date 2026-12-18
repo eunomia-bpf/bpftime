@@ -6,6 +6,8 @@
 #include <bpftime_shm.hpp>
 #include <ostream>
 #include <stdlib.h>
+#include <signal.h>
+#include <cerrno>
 #include <string>
 #include <filesystem>
 #include <spdlog/spdlog.h>
@@ -167,6 +169,39 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 	return 0;
 }
 
+// Program ids are the loader's file descriptors, so a program is removed only
+// after every loader has exited. Closing it also removes its links and the
+// perf events they attach to (handler_manager::clear_id_at); maps stay.
+static int remove_program(int id)
+{
+	try {
+		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	} catch (const boost::interprocess::interprocess_exception &e) {
+		cerr << "Error: Failed to access shared memory: " << e.what()
+		     << endl;
+		return 1;
+	}
+	bool loader_alive = false;
+	shm_holder.global_shared_memory
+		.iterate_all_pids_in_alive_syscall_server_set([&](int pid) {
+			if (kill(pid, 0) == 0 || errno == EPERM)
+				loader_alive = true;
+		});
+	if (loader_alive) {
+		cerr << "Error: a bpftime loader is still running; program ids are its file descriptors, so stop it first"
+		     << endl;
+		return 1;
+	}
+	if (!bpftime_is_prog_fd(id)) {
+		cerr << "Error: " << id
+		     << " is not a program id; list ids with bpftimetool export"
+		     << endl;
+		return 1;
+	}
+	bpftime_close(id);
+	return 0;
+}
+
 // Main program
 int main(int argc, char *argv[])
 {
@@ -230,11 +265,13 @@ int main(int argc, char *argv[])
 	} else if (args.program.is_subcommand_used(args.import_cmd)) {
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_CREATE_OR_OPEN);
-		auto runtime_config = bpftime::construct_runtime_config_from_env();
-		bpftime_set_runtime_config(std::move(runtime_config));
+		// Opening an existing segment must not replace its runtime config.
 		auto filename = args.import_cmd.get<std::string>("filename");
 		return bpftime_import_global_shm_from_json(filename.c_str());
 	} else if (args.program.is_subcommand_used(args.remove)) {
+		if (auto id = args.remove.present<int>("--prog")) {
+			return remove_program(*id);
+		}
 		bpftime_remove_global_shm();
 		return 0;
 	} else if (args.program.is_subcommand_used(args.run)) {

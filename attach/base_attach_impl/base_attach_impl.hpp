@@ -11,6 +11,24 @@
 #include <stdexcept>
 namespace bpftime
 {
+// Compile-time noexcept gate for BPF helpers invoked across uBPF/LLVM JIT
+// frames (which lack DWARF .eh_frame unwind info).
+class bpftime_helper_fn {
+	void *raw = nullptr;
+
+    public:
+	constexpr bpftime_helper_fn() noexcept = default;
+	template <typename R, typename... Args>
+	constexpr bpftime_helper_fn(R (*f)(Args...) noexcept) noexcept
+		: raw(reinterpret_cast<void *>(f)) {}
+	template <typename R, typename... Args>
+	constexpr bpftime_helper_fn(R (*f)(Args..., ...) noexcept) noexcept
+		: raw(reinterpret_cast<void *>(f)) {}
+	constexpr operator void *() const noexcept { return raw; }
+	constexpr bool
+	operator==(const bpftime_helper_fn &) const noexcept = default;
+};
+
 namespace attach
 {
 struct MapBasicInfo {
@@ -24,18 +42,33 @@ struct MapBasicInfo {
 };
 using override_return_set_callback = std::function<void(uint64_t, uint64_t)>;
 
+// Per-variable initial-exec TLS on Linux (excluding nvcc device passes): keeps
+// hot callback counters off __tls_get_addr (which can re-enter libc malloc)
+// without propagating -ftls-model=initial-exec via INTERFACE to nvcc, tests,
+// or third-party dlopen plugins. Matches DECISIONS.md #984 static-TLS budget.
+#if defined(__linux__) && !defined(__CUDACC__)
+#define BPFTIME_ATTACH_TLS_IE __attribute__((tls_model("initial-exec")))
+#else
+#define BPFTIME_ATTACH_TLS_IE
+#endif
+
 // Used by filter to record the return value
 // Use inline thread_local to ensure ODR
+BPFTIME_ATTACH_TLS_IE
 inline thread_local std::optional<override_return_set_callback>
 	curr_thread_override_return_callback;
 // Function address exposed while an attach callback is running.
+BPFTIME_ATTACH_TLS_IE
 inline thread_local uintptr_t current_thread_attach_func_ip = 0;
 
+BPFTIME_ATTACH_TLS_IE
 inline thread_local unsigned current_thread_attach_callback_depth = 0;
 // Bumped once per top-level attach callback (event). Lets event-scoped helper
 // caches distinguish one callback event from the next on the same thread.
+BPFTIME_ATTACH_TLS_IE
 inline thread_local unsigned long long
 	current_thread_attach_event_generation = 0;
+BPFTIME_ATTACH_TLS_IE
 inline thread_local bool current_thread_attach_callbacks_suppressed = false;
 inline std::atomic<bool> process_attach_callbacks_suppressed{ false };
 
@@ -69,16 +102,13 @@ class attach_callback_scope {
 struct signal_callback_context {
 	uintptr_t function_ip = 0;
 	std::optional<uint64_t> cookie;
-	void (*override_return)(uint64_t, uint64_t) = nullptr;
+	void (*override_return)(uint64_t, uint64_t) noexcept = nullptr;
 };
-#if defined(__linux__)
-__attribute__((tls_model("initial-exec")))
-#endif
+BPFTIME_ATTACH_TLS_IE
 inline thread_local signal_callback_context *current_signal_callback = nullptr;
-#if defined(__linux__)
-__attribute__((tls_model("initial-exec")))
-#endif
+BPFTIME_ATTACH_TLS_IE
 inline thread_local unsigned signal_handler_depth = 0;
+#undef BPFTIME_ATTACH_TLS_IE
 
 class attach_callback_suppression_scope {
     public:
@@ -107,8 +137,8 @@ using ebpf_run_callback = std::function<int(void *memory, size_t memory_size,
 					    uint64_t *return_value)>;
 
 // A callback to register bpf helpers
-using ebpf_helper_register_callback =
-	std::function<int(unsigned index, const char *name, void *func)>;
+using ebpf_helper_register_callback = std::function<int(
+	unsigned index, const char *name, bpftime_helper_fn func)>;
 // The base of all attach implementations
 class base_attach_impl {
     public:
@@ -164,7 +194,7 @@ class base_attach_impl {
 extern "C" {
 
 // Set the return value of the current context
-inline uint64_t bpftime_set_retval(uint64_t value)
+inline uint64_t bpftime_set_retval(uint64_t value) noexcept
 {
 	using namespace bpftime::attach;
 	if (auto *ctx = current_signal_callback) {
@@ -173,19 +203,19 @@ inline uint64_t bpftime_set_retval(uint64_t value)
 		ctx->override_return(0, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback.has_value()) {
-		curr_thread_override_return_callback.value()(0, value);
+	if (curr_thread_override_return_callback.has_value() &&
+	    *curr_thread_override_return_callback) {
+		(*curr_thread_override_return_callback)(0, value);
 	} else {
 		spdlog::error(
 			"Called bpftime_set_retval, but no retval callback was set");
-		throw std::invalid_argument(
-			"Called bpftime_set_retval, but no retval callback was set");
+		return (uint64_t)-EINVAL;
 	}
 	return 0;
 }
 
 // Override the return value of the current context
-inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value)
+inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept
 {
 	using namespace bpftime::attach;
 	if (auto *signal_ctx = current_signal_callback) {
@@ -194,15 +224,15 @@ inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value)
 		signal_ctx->override_return(ctx, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback.has_value()) {
+	if (curr_thread_override_return_callback.has_value() &&
+	    *curr_thread_override_return_callback) {
 		spdlog::debug("Overriding return value for ctx {:x} with {}",
 			      ctx, value);
-		curr_thread_override_return_callback.value()(ctx, value);
+		(*curr_thread_override_return_callback)(ctx, value);
 	} else {
 		spdlog::error(
 			"Called bpftime_override_return, but no retval callback was set");
-		throw std::invalid_argument(
-			"Called bpftime_override_return, but no retval callback was set");
+		return (uint64_t)-EINVAL;
 	}
 	return 0;
 }
