@@ -77,31 +77,28 @@ nv_gpu_ringbuf_map_impl::~nv_gpu_ringbuf_map_impl()
 {
 }
 
-void *nv_gpu_ringbuf_map_impl::elem_lookup(const void *key)
+void *nv_gpu_ringbuf_map_impl::elem_lookup(const void *, int *err_out)
 {
 	SPDLOG_ERROR("Element lookup is not supported by gpu ringbuf map");
-	errno = -ENOTSUP;
+	if (err_out)
+		*err_out = -ENOTSUP;
 	return nullptr;
 }
 
-long nv_gpu_ringbuf_map_impl::elem_update(const void *key, const void *value,
-					  uint64_t flags)
+long nv_gpu_ringbuf_map_impl::elem_update(const void *, const void *, uint64_t)
 {
 	SPDLOG_ERROR("Element update is not supported by gpu ringbuf map");
-	errno = -ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
-long nv_gpu_ringbuf_map_impl::elem_delete(const void *key)
+long nv_gpu_ringbuf_map_impl::elem_delete(const void *)
 {
 	SPDLOG_ERROR("Element delete is not supported by gpu ringbuf map");
-	errno = -ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
-int nv_gpu_ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
+int nv_gpu_ringbuf_map_impl::map_get_next_key(const void *, void *)
 {
 	SPDLOG_ERROR("Get next key is not supported by gpu ringbuf map");
-	errno = -ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }

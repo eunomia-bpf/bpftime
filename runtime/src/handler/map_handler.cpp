@@ -543,10 +543,17 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		}
 	};
 	const auto make_gpu_impl = [&]<typename T>(auto &&...args) {
-		make_impl.template operator()<T>(
+		int rc = make_impl.template operator()<T>(
 			std::forward<decltype(args)>(args)...);
+		if constexpr (requires(T *p) { p->get_gpu_mem_buffer(); }) {
+			if (rc == 0 && static_cast<T *>(map_impl_ptr.get())
+					       ->get_gpu_mem_buffer() == 0) {
+				map_free(memory);
+				rc = -ENOMEM;
+			}
+		}
 		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return rc;
 	};
 #endif
 
