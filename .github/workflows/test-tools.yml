@@ -78,7 +78,10 @@ jobs:
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF
       - name: Build tool targets
         run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-aot-cli bpftimetool -j$(nproc)
+          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
+      - name: Test attach
+        run: |
+          python3 tools/cli/test_attach.py build/tools/cli/bpftime build/runtime/agent/libbpftime-agent.so
       - name: Test AOT runner
         run: |
           python3 tools/aot/test_run.py build/tools/aot/bpftime-aot cc

@@ -16,6 +16,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Embedded into the CLI; see frida_bootstrap.c.
+  add_library(bpftime-frida-bootstrap SHARED frida_bootstrap.c)
+  target_link_libraries(bpftime-frida-bootstrap PRIVATE ${CMAKE_DL_LIBS})
+  set(BPFTIME_FRIDA_BOOTSTRAP_DIR "${CMAKE_CURRENT_BINARY_DIR}/frida-bootstrap")
+  set_target_properties(bpftime-frida-bootstrap PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${BPFTIME_FRIDA_BOOTSTRAP_DIR}")
+  set(BPFTIME_FRIDA_BOOTSTRAP
+    "${BPFTIME_FRIDA_BOOTSTRAP_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}bpftime-frida-bootstrap${CMAKE_SHARED_LIBRARY_SUFFIX}")
+  add_dependencies(bpftime-cli-cpp bpftime-frida-bootstrap)
+  target_compile_definitions(bpftime-cli-cpp PRIVATE
+    BPFTIME_FRIDA_BOOTSTRAP="${BPFTIME_FRIDA_BOOTSTRAP}")
+  set_property(SOURCE main.cpp APPEND PROPERTY
+    OBJECT_DEPENDS "${BPFTIME_FRIDA_BOOTSTRAP}")
+endif()
+
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
 target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a argparse spdlog::spdlog bpftime_vm_compat runtime)
 # Link the VM compat static libs exactly once via runtime to avoid duplicate symbols
