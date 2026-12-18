@@ -9,7 +9,6 @@
 #include <cinttypes>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/vector.hpp>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -180,12 +179,12 @@ template <typename Tag> class bpf_lookup_scratch_pool {
 					    1, std::memory_order_relaxed) &
 				    (lane_count - 1));
 		return pool_[(lane - 1) * slot_count +
-			     (cursor++ & (slot_count - 1))].data();
+			     (cursor++ & (slot_count - 1))];
 	}
     private:
 	inline static std::atomic<uint32_t> next_lane_{ 0 };
-	inline static std::array<std::array<uint8_t, slot_capacity>,
-				 lane_count * slot_count> pool_{};
+	alignas(64) inline static uint8_t
+		pool_[lane_count * slot_count][slot_capacity];
 };
 } // namespace bpftime
 
