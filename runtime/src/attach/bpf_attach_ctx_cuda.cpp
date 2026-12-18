@@ -17,9 +17,7 @@ extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size,
 				     uint64_t p1, uint64_t p2, uint64_t p3);
 }
 
-// Defined in bpf_helper.cpp with C linkage; no shared header exists for the
-// helper entry points, matching the local extern style in bpf_attach_ctx.cpp
-// and test_get_current_pid_tgid.cpp.
+// Defined in bpf_helper.cpp with C linkage.
 extern "C" uint64_t
 	bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				     uint64_t);

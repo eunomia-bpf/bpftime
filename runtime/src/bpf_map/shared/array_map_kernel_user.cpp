@@ -63,22 +63,20 @@ void cleanup_kernel_array_local(kernel_array_local_entry &entry) noexcept
 	}
 }
 
-const kernel_array_local_entry *resolve_kernel_array_local(shm_local_key key,
-							   int kernel_map_id,
-							   uint32_t fallback_vs,
-							   uint32_t fallback_me)
+const kernel_array_local_entry *
+resolve_kernel_array_local(shm_local_key key, int kernel_map_id,
+			   uint32_t fallback_vs, uint32_t fallback_me,
+			   int *err_out = nullptr) noexcept
 {
 	return g_kernel_array_local_table.get_or_init(
 		key,
-		[&](kernel_array_local_entry &out) -> bool {
+		[&](kernel_array_local_entry &out) noexcept -> int {
 			int fd = bpf_map_get_fd_by_id(kernel_map_id);
 			if (fd < 0) {
-				const int saved_errno = errno;
 				SPDLOG_ERROR(
-					"Failed to get fd for kernel map id {}",
-					kernel_map_id);
-				errno = saved_errno;
-				return false;
+					"Failed to get fd for kernel map id {}: {}",
+					kernel_map_id, fd);
+				return fd;
 			}
 			out.map_fd = fd;
 			out.value_size = fallback_vs;
@@ -90,7 +88,7 @@ const kernel_array_local_entry *resolve_kernel_array_local(shm_local_key key,
 				SPDLOG_ERROR(
 					"Failed to get info for kernel map id {}",
 					kernel_map_id);
-				return true;
+				return 0;
 			}
 			out.value_size = info.value_size;
 			out.max_entries = info.max_entries;
@@ -104,7 +102,7 @@ const kernel_array_local_entry *resolve_kernel_array_local(shm_local_key key,
 				SPDLOG_ERROR(
 					"Failed to mmap for kernel map id {}, err={}",
 					kernel_map_id, errno);
-				return true;
+				return 0;
 			}
 			int prot = (info.map_flags & BPF_F_RDONLY_PROG) ?
 					   PROT_READ :
@@ -116,13 +114,13 @@ const kernel_array_local_entry *resolve_kernel_array_local(shm_local_key key,
 					"Failed to re-mmap for kernel map id {}, err={}, prot={}",
 					kernel_map_id, errno, prot);
 				munmap(reserved, mmap_sz);
-				return true;
+				return 0;
 			}
 			out.mmap_ptr = mmaped;
 			out.mmap_sz = mmap_sz;
-			return true;
+			return 0;
 		},
-		cleanup_kernel_array_local);
+		cleanup_kernel_array_local, err_out);
 }
 #endif
 
@@ -191,7 +189,6 @@ void *array_map_kernel_user_impl::elem_lookup(const void *key)
 		return nullptr;
 	return value_data.data();
 #else
-	errno = ENOTSUP;
 	return nullptr;
 #endif
 }
@@ -212,10 +209,11 @@ long array_map_kernel_user_impl::elem_update(const void *key, const void *value,
 		return 0;
 	}
 #if __linux__
+	int err = 0;
 	const auto *local = resolve_kernel_array_local(
-		local_key_, kernel_map_id, _value_size, _max_entries);
+		local_key_, kernel_map_id, _value_size, _max_entries, &err);
 	if (local == nullptr)
-		return -1;
+		return err != 0 ? err : -EPERM;
 	if (local->mmap_ptr != nullptr) {
 		auto key_val = *(const uint32_t *)key;
 		if (key_val >= local->max_entries) {
@@ -231,8 +229,7 @@ long array_map_kernel_user_impl::elem_update(const void *key, const void *value,
 	}
 	return bpf_map_update_elem(local->map_fd, key, value, flags);
 #else
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 #endif
 }
 
@@ -249,10 +246,11 @@ long array_map_kernel_user_impl::elem_delete(const void *key)
 		return 0;
 	}
 #if __linux__
+	int err = 0;
 	const auto *local = resolve_kernel_array_local(
-		local_key_, kernel_map_id, _value_size, _max_entries);
+		local_key_, kernel_map_id, _value_size, _max_entries, &err);
 	if (local == nullptr)
-		return -1;
+		return err != 0 ? err : -EPERM;
 	if (local->mmap_ptr != nullptr) {
 		auto key_val = *(const uint32_t *)key;
 		if (key_val >= local->max_entries) {
@@ -267,8 +265,7 @@ long array_map_kernel_user_impl::elem_delete(const void *key)
 	}
 	return bpf_map_delete_elem(local->map_fd, key);
 #else
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 #endif
 }
 

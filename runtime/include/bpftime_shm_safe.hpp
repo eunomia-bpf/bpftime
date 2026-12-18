@@ -292,15 +292,12 @@ inline void release_local_key(
 	if (sm == nullptr || key.gen == 0 ||
 	    key.slot >= DEFAULT_SHM_LOCAL_TABLE_CAPACITY)
 		return;
-	try {
-		if (auto f = sm->find<detail::shm_local_key_counter>(
-			    "bpftime_shm_local_keys");
-		    f.first != nullptr) {
-			f.first->live_slots[key.slot >> 6].fetch_and(
-				~(1ULL << (key.slot & 63u)),
-				std::memory_order_release);
-		}
-	} catch (...) {
+	auto f = sm->find<detail::shm_local_key_counter>(
+		"bpftime_shm_local_keys");
+	if (f.first != nullptr) {
+		f.first->live_slots[key.slot >> 6].fetch_and(
+			~(1ULL << (key.slot & 63u)),
+			std::memory_order_release);
 	}
 }
 
@@ -323,7 +320,8 @@ class shm_local_table {
 
 	struct slot {
 		std::atomic<uint64_t> tag{ 0 };
-		std::atomic<int> fail_errno{ 0 };
+		// Negative errno code from the last failed init, 0 otherwise.
+		std::atomic<int> fail_code{ 0 };
 		Payload payload{};
 	};
 	static_assert(std::is_trivially_destructible_v<slot>);
@@ -355,84 +353,73 @@ class shm_local_table {
 
 	template <typename InitFn, typename CleanupFn = shm_noop_cleanup>
 	Payload *get_or_init(shm_local_key key, InitFn &&init_fn,
-			     CleanupFn &&on_stale_replace = {}) noexcept
+			     CleanupFn &&on_stale_replace = {},
+			     int *err_out = nullptr) noexcept
 	{
-		if (key.gen == 0) [[unlikely]] {
-			errno = EINVAL;
+		static_assert(
+			std::is_nothrow_invocable_r_v<int, InitFn, Payload &>,
+			"init_fn must be noexcept and return 0 or a negative "
+			"errno code");
+		static_assert(std::is_nothrow_invocable_v<CleanupFn,
+							  Payload &>);
+		auto report = [err_out](int rc) -> Payload * {
+			if (err_out != nullptr)
+				*err_out = rc;
 			return nullptr;
-		}
+		};
+		if (key.gen == 0) [[unlikely]]
+			return report(-EINVAL);
 		const uint64_t base = base_tag_for(key.gen);
 		slot &s = slots_[key.slot & (Capacity - 1)];
 		uint64_t t = s.tag.load(std::memory_order_acquire);
 		if (t == (base | STATE_READY)) [[likely]]
 			return &s.payload;
-		if (t == (base | STATE_FAILED)) {
-			const int err =
-				s.fail_errno.load(std::memory_order_relaxed);
-			if (err != 0)
-				errno = err;
-			return nullptr;
-		}
+		if (t == (base | STATE_FAILED)) [[unlikely]]
+			return report(s.fail_code.load(
+				std::memory_order_relaxed));
 		const uint32_t cur_ep = static_cast<uint32_t>(base >> 32);
 		const uint32_t slot_ep = static_cast<uint32_t>(t >> 32);
 		const uint64_t slot_st = t & 3ULL;
-		if (slot_ep == cur_ep && slot_st == STATE_BUSY) {
-			errno = EBUSY;
-			return nullptr;
-		}
+		if (slot_ep == cur_ep && slot_st == STATE_BUSY) [[unlikely]]
+			return report(-EBUSY);
 		const uint64_t prev_t = t;
 		if (!s.tag.compare_exchange_strong(
 			    t, base | STATE_BUSY, std::memory_order_acq_rel,
 			    std::memory_order_acquire)) {
 			if (t == (base | STATE_READY))
 				return &s.payload;
-			if (t == (base | STATE_FAILED)) {
-				const int err = s.fail_errno.load(
-					std::memory_order_relaxed);
-				if (err != 0)
-					errno = err;
-			} else {
-				errno = EBUSY;
-			}
-			return nullptr;
+			if (t == (base | STATE_FAILED))
+				return report(s.fail_code.load(
+					std::memory_order_relaxed));
+			return report(-EBUSY);
 		}
-		const int caller_errno = errno;
 		if ((prev_t & 3ULL) == STATE_READY &&
 		    static_cast<uint32_t>(prev_t >> 32) == cur_ep) {
-			try {
-				on_stale_replace(s.payload);
-			} catch (...) {
-			}
+			on_stale_replace(s.payload);
 		}
 		s.payload = Payload{};
 		Payload tmp{};
-		bool ok = false;
-		int saved_err = 0;
-		try {
-			errno = 0;
-			ok = init_fn(tmp);
-			saved_err = errno;
-		} catch (...) {
-			ok = false;
-			saved_err = errno != 0 ? errno : ENOMEM;
-		}
-		if (ok) {
+		const int rc = init_fn(tmp);
+		if (rc == 0) {
 			s.payload = tmp;
-			s.fail_errno.store(0, std::memory_order_relaxed);
+			s.fail_code.store(0, std::memory_order_relaxed);
 			s.tag.store(base | STATE_READY,
 				    std::memory_order_release);
-			errno = caller_errno;
+			if (err_out != nullptr)
+				*err_out = 0;
 			return &s.payload;
 		}
-		s.fail_errno.store(saved_err, std::memory_order_relaxed);
+		const int fail_rc = rc < 0 ? rc : -ENOMEM;
+		s.fail_code.store(fail_rc, std::memory_order_relaxed);
 		s.tag.store(base | STATE_FAILED, std::memory_order_release);
-		errno = saved_err != 0 ? saved_err : caller_errno;
-		return nullptr;
+		return report(fail_rc);
 	}
 
 	template <typename CleanupFn>
 	void evict(shm_local_key key, CleanupFn &&cleanup_fn) noexcept
 	{
+		static_assert(
+			std::is_nothrow_invocable_v<CleanupFn, Payload &>);
 		if (key.gen == 0)
 			return;
 		const uint64_t base = base_tag_for(key.gen);
@@ -444,17 +431,11 @@ class shm_local_table {
 		if (s.tag.compare_exchange_strong(
 			    t, base | STATE_BUSY, std::memory_order_acq_rel,
 			    std::memory_order_acquire)) {
-			const int caller_errno = errno;
-			if (was_ready) {
-				try {
-					cleanup_fn(s.payload);
-				} catch (...) {
-				}
-			}
+			if (was_ready)
+				cleanup_fn(s.payload);
 			s.payload = Payload{};
-			s.fail_errno.store(0, std::memory_order_relaxed);
+			s.fail_code.store(0, std::memory_order_relaxed);
 			s.tag.store(STATE_IDLE, std::memory_order_release);
-			errno = caller_errno;
 		}
 	}
 };

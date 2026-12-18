@@ -17,6 +17,7 @@ class nv_gpu_shared_array_map_impl {
 	uint64_t value_size;
 	uint64_t max_entries;
 	shm_local_key local_key_{};
+	int init_err_ = 0;
 
 	// Host-side staging buffer for single entry
 	bytes_vec value_buffer;
@@ -35,6 +36,10 @@ class nv_gpu_shared_array_map_impl {
 
 	int map_get_next_key(const void *key, void *next_key);
 
+	int init_error() const noexcept
+	{
+		return init_err_;
+	}
 	CUdeviceptr get_gpu_mem_buffer()
 	{
 		return try_initialize_for_agent_and_get_mapped_address();

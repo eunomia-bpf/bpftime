@@ -33,25 +33,26 @@ void cleanup_kernel_hash_local(kernel_hash_local_entry &entry) noexcept
 	}
 }
 
-int resolve_kernel_hash_fd(shm_local_key key, int kernel_map_id)
+int resolve_kernel_hash_fd(shm_local_key key, int kernel_map_id) noexcept
 {
+	int err = 0;
 	const auto *local = g_kernel_hash_local_table.get_or_init(
 		key,
-		[&](kernel_hash_local_entry &out) -> bool {
+		[&](kernel_hash_local_entry &out) noexcept -> int {
 			int fd = bpf_map_get_fd_by_id(kernel_map_id);
 			if (fd < 0) {
-				const int saved_errno = errno;
 				SPDLOG_ERROR(
-					"Failed to get fd for kernel map id {}",
-					kernel_map_id);
-				errno = saved_errno;
-				return false;
+					"Failed to get fd for kernel map id {}: {}",
+					kernel_map_id, fd);
+				return fd;
 			}
 			out.map_fd = fd;
-			return true;
+			return 0;
 		},
-		cleanup_kernel_hash_local);
-	return local != nullptr ? local->map_fd : -1;
+		cleanup_kernel_hash_local, &err);
+	if (local != nullptr)
+		return local->map_fd;
+	return err != 0 ? err : -EPERM;
 }
 
 } // namespace
@@ -93,7 +94,7 @@ long hash_map_kernel_user_impl::elem_update(const void *key, const void *value,
 {
 	int fd = resolve_kernel_hash_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_update_elem(fd, key, value, flags);
 }
 
@@ -101,7 +102,7 @@ long hash_map_kernel_user_impl::elem_delete(const void *key)
 {
 	int fd = resolve_kernel_hash_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_delete_elem(fd, key);
 }
 
@@ -109,7 +110,7 @@ int hash_map_kernel_user_impl::map_get_next_key(const void *key, void *next_key)
 {
 	int fd = resolve_kernel_hash_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_get_next_key(fd, key, next_key);
 }
 

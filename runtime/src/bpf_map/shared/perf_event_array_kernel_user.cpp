@@ -80,39 +80,40 @@ void cleanup_perf_user_rb_local(perf_user_rb_local_entry &entry) noexcept
 	}
 }
 
-perf_user_rb_local_entry *resolve_perf_user_rb_local(bpftime::shm_local_key key,
-						     int user_rb_id)
+perf_user_rb_local_entry *
+resolve_perf_user_rb_local(bpftime::shm_local_key key, int user_rb_id,
+			   int *err_out = nullptr) noexcept
 {
-	if (user_rb_id <= 0)
+	if (user_rb_id <= 0) {
+		if (err_out != nullptr)
+			*err_out = -EPERM;
 		return nullptr;
+	}
 	return g_perf_user_rb_local_table.get_or_init(
 		key,
-		[&](perf_user_rb_local_entry &out) -> bool {
+		[&](perf_user_rb_local_entry &out) noexcept -> int {
 			LIBBPF_OPTS(user_ring_buffer_opts, opts);
 			int fd = bpf_map_get_fd_by_id(user_rb_id);
 			if (fd < 0) {
-				const int saved_errno = errno;
 				SPDLOG_ERROR(
 					"Failed to get user_rb_fd from user_rb_id {}, err={}",
-					user_rb_id, saved_errno);
-				errno = saved_errno;
-				return false;
+					user_rb_id, fd);
+				return fd;
 			}
 			user_ring_buffer *rb = user_ring_buffer__new(fd, &opts);
 			if (rb == nullptr) {
-				const int saved_errno = errno;
+				const int e = errno;
 				close(fd);
 				SPDLOG_ERROR(
 					"Failed to initialize user ringbuffer for id {}",
 					user_rb_id);
-				errno = saved_errno;
-				return false;
+				return e > 0 ? -e : -ENOMEM;
 			}
 			out.rb = rb;
 			out.user_rb_fd = fd;
-			return true;
+			return 0;
 		},
-		cleanup_perf_user_rb_local);
+		cleanup_perf_user_rb_local, err_out);
 }
 
 } // namespace
@@ -122,8 +123,10 @@ namespace bpftime
 
 int perf_event_array_kernel_user_impl::get_user_ringbuf_fd()
 {
-	auto *local = resolve_perf_user_rb_local(local_key_, user_rb_id);
-	return local != nullptr ? local->user_rb_fd : -1;
+	int err = 0;
+	auto *local = resolve_perf_user_rb_local(local_key_, user_rb_id, &err);
+	return local != nullptr ? local->user_rb_fd :
+				  (err != 0 ? err : -EPERM);
 }
 
 int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
@@ -137,9 +140,11 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 	}
 	if (user_rb_id <= 0)
 		return -EPERM;
-	auto *user_rb = resolve_perf_user_rb_local(local_key_, user_rb_id);
+	int rb_err = 0;
+	auto *user_rb =
+		resolve_perf_user_rb_local(local_key_, user_rb_id, &rb_err);
 	if (user_rb == nullptr || user_rb->rb == nullptr)
-		return -(errno ? errno : EPERM);
+		return rb_err != 0 ? rb_err : -EPERM;
 	void *mem = user_ring_buffer__reserve(user_rb->rb,
 					      static_cast<uint32_t>(size + 8));
 	if (!mem) {
@@ -202,31 +207,26 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 			close(pfd);
 		return;
 	}
-	try {
-		local_key_ = ctx.allocate_local_key();
-	} catch (...) {
-		(void)ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
-		close(bpf_fd);
-		if (pfd >= 0)
-			close(pfd);
-		throw;
-	}
-	auto *daemon_entry = g_perf_daemon_local_table.get_or_init(
-		local_key_,
-		[&](perf_daemon_local_entry &out) -> bool {
-			out.pfd = pfd;
-			out.transporter_prog_fd = bpf_fd;
-			return true;
-		},
-		cleanup_perf_daemon_local);
-	if (daemon_entry == nullptr) {
+	auto abort_daemon = [&]() noexcept {
 		(void)ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
 		close(bpf_fd);
 		if (pfd >= 0)
 			close(pfd);
 		release_local_key(seg_alloc_.get_segment_manager(), local_key_);
-		throw std::runtime_error(
-			"Perf daemon local table slot unavailable");
+		local_key_ = {};
+	};
+	local_key_ = ctx.allocate_local_key();
+	if (local_key_.gen == 0 ||
+	    g_perf_daemon_local_table.get_or_init(
+		    local_key_,
+		    [&](perf_daemon_local_entry &out) noexcept -> int {
+			    out.pfd = pfd;
+			    out.transporter_prog_fd = bpf_fd;
+			    return 0;
+		    },
+		    cleanup_perf_daemon_local) == nullptr) {
+		abort_daemon();
+		return;
 	}
 	user_rb_id = map_info.id;
 }

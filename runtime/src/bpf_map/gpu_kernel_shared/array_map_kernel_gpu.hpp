@@ -37,6 +37,11 @@ class array_map_kernel_gpu_impl {
 
 	void *get_raw_data() const;
 
+	int init_error() const noexcept
+	{
+		return (has_kernel_map && local_key_.gen == 0) ? -ENOSPC : 0;
+	}
+
 	CUdeviceptr try_initialize_for_agent_and_get_mapped_address();
 };
 

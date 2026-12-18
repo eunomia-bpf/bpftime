@@ -539,6 +539,14 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		make_impl.template operator()<T>(
 			std::forward<decltype(args)>(args)...);
 		shm_holder.global_shared_memory.set_enable_mock(true);
+		if constexpr (requires(const T &t) { t.init_error(); }) {
+			if (int err = static_cast<const T *>(map_impl_ptr.get())
+					      ->init_error();
+			    err != 0) {
+				map_free(memory);
+				return err;
+			}
+		}
 		return 0;
 	};
 #endif

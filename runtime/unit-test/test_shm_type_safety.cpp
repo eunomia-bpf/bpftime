@@ -6,6 +6,7 @@
 #include "bpf_attach_ctx.hpp"
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf_map/shared/array_map_kernel_user.hpp"
+#include "bpf_map/shared/hash_map_kernel_user.hpp"
 #endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
@@ -210,23 +211,23 @@ TEST_CASE("shm_local_table negative caching, eviction, and fork isolation",
 	errno = EAGAIN;
 	auto *entry = g_test_local_table.get_or_init(
 		ok_key,
-		[&](dummy_local_fd &out) {
+		[&](dummy_local_fd &out) noexcept -> int {
 			++init_calls;
-			errno = EINVAL;
 			out.fd = pfd[0];
 			out.owner_pid = getpid();
-			return true;
+			return 0;
 		},
 		close_dummy);
 	REQUIRE(entry != nullptr);
 	REQUIRE(entry->fd == pfd[0]);
 	REQUIRE(init_calls == 1);
+	// The table never reads or mutates host errno.
 	REQUIRE(errno == EAGAIN);
 
 	auto *hit = g_test_local_table.get_or_init(
-		ok_key, [&](dummy_local_fd &) {
+		ok_key, [&](dummy_local_fd &) noexcept -> int {
 			++init_calls;
-			return true;
+			return 0;
 		});
 	REQUIRE(hit == entry);
 	REQUIRE(init_calls == 1);
@@ -238,11 +239,11 @@ TEST_CASE("shm_local_table negative caching, eviction, and fork isolation",
 	if (child == 0) {
 		int child_inits = 0;
 		auto *c_entry = g_test_local_table.get_or_init(
-			ok_key, [&](dummy_local_fd &out) {
+			ok_key, [&](dummy_local_fd &out) noexcept -> int {
 				++child_inits;
 				out.fd = 99;
 				out.owner_pid = getpid();
-				return true;
+				return 0;
 			});
 		const bool ok = (c_entry != nullptr && child_inits == 1 &&
 				 c_entry->fd == 99 &&
@@ -261,10 +262,10 @@ TEST_CASE("shm_local_table negative caching, eviction, and fork isolation",
 	shm_local_key next_gen_key{ 3u, 12u };
 	auto *replaced = g_test_local_table.get_or_init(
 		next_gen_key,
-		[&](dummy_local_fd &out) {
+		[&](dummy_local_fd &out) noexcept -> int {
 			out.fd = pfd2[0];
 			out.owner_pid = getpid();
-			return true;
+			return 0;
 		},
 		close_dummy);
 	REQUIRE(replaced != nullptr);
@@ -281,28 +282,35 @@ TEST_CASE("shm_local_table negative caching, eviction, and fork isolation",
 	REQUIRE(g_test_local_table.find(next_gen_key) == nullptr);
 	close(pfd2[1]);
 
-	// Negative cache: failed open runs once and replays errno on later hits.
+	// Negative cache: a failed init runs once and replays its negative
+	// error code on later hits through the error out-parameter.
 	shm_local_key bad_key{ 7u, 19u };
 	int fail_calls = 0;
-	errno = 0;
+	int err = 0;
 	REQUIRE(g_test_local_table.get_or_init(
-			bad_key, [&](dummy_local_fd &) {
+			bad_key,
+			[&](dummy_local_fd &) noexcept -> int {
 				++fail_calls;
-				errno = ENOENT;
-				return false;
-			}) == nullptr);
+				return -ENOENT;
+			},
+			shm_noop_cleanup{}, &err) == nullptr);
 	REQUIRE(fail_calls == 1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
+	// A cached failure keeps host errno untouched and does not re-init.
 	errno = EAGAIN;
+	err = 0;
 	REQUIRE(g_test_local_table.get_or_init(
-			bad_key, [&](dummy_local_fd &) {
+			bad_key,
+			[&](dummy_local_fd &) noexcept -> int {
 				++fail_calls;
-				return true;
-			}) == nullptr);
+				return 0;
+			},
+			shm_noop_cleanup{}, &err) == nullptr);
 	REQUIRE(fail_calls == 1);
-	REQUIRE(errno == ENOENT);
-	g_test_local_table.evict(bad_key, [](dummy_local_fd &) {});
+	REQUIRE(err == -ENOENT);
+	REQUIRE(errno == EAGAIN);
+	g_test_local_table.evict(bad_key, [](dummy_local_fd &) noexcept {});
 }
 
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
@@ -340,14 +348,31 @@ TEST_CASE("array_map_kernel_user_impl isolates local state outside SHM",
 
 	auto inv = peer.find<array_map_kernel_user_impl>("ku_invalid");
 	REQUIRE(inv.first != nullptr);
-	errno = 0;
+	// An unopenable kernel map stays a stable nullptr on every lookup;
+	// the failure is negative-cached inside the process-local table.
 	REQUIRE(inv.first->elem_lookup(&k) == nullptr);
-	const int first_err = errno;
-	errno = 0;
 	REQUIRE(inv.first->elem_lookup(&k) == nullptr);
-	REQUIRE(errno == first_err);
 
 	peer.destroy_ptr(inv.first);
 	peer.destroy_ptr(found.first);
+}
+
+TEST_CASE("hash_map_kernel_user_impl returns a stable negative code for an "
+	  "unopenable kernel map",
+	  "[shm_safe]")
+{
+	const std::string shm_name =
+		"bpftime_test_ku_hash_" + std::to_string(getpid());
+	shared_memory_object::remove(shm_name.c_str());
+	shm_segment_cleaner cleaner{ shm_name };
+	managed_shared_memory mem(create_only, shm_name.c_str(), 1 << 20);
+	auto *h = shm_construct<hash_map_kernel_user_impl>(
+		mem, "ku_hash_invalid", shm_init_ctx(mem), 0x7fffffff);
+	uint32_t k = 0;
+	const long rc = h->elem_delete(&k);
+	REQUIRE(rc < 0);
+	REQUIRE(h->elem_delete(&k) == rc);
+	REQUIRE(h->map_get_next_key(nullptr, &k) == rc);
+	mem.destroy_ptr(h);
 }
 #endif

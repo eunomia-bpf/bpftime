@@ -38,41 +38,38 @@ void cleanup_kernel_percpu_local(kernel_percpu_local_entry &entry) noexcept
 	}
 }
 
-int resolve_kernel_percpu_fd(shm_local_key key, int kernel_map_id)
+int resolve_kernel_percpu_fd(shm_local_key key, int kernel_map_id) noexcept
 {
+	int err = 0;
 	const auto *local = g_kernel_percpu_local_table.get_or_init(
 		key,
-		[&](kernel_percpu_local_entry &out) -> bool {
+		[&](kernel_percpu_local_entry &out) noexcept -> int {
 			int fd = bpf_map_get_fd_by_id(kernel_map_id);
 			if (fd < 0) {
-				const int saved_errno = errno;
 				SPDLOG_ERROR(
 					"Unable to open kernel map id {}: {}",
-					kernel_map_id, saved_errno);
-				errno = saved_errno;
-				return false;
+					kernel_map_id, fd);
+				return fd;
 			}
 			out.map_fd = fd;
-			return true;
+			return 0;
 		},
-		cleanup_kernel_percpu_local);
-	return local != nullptr ? local->map_fd : -1;
+		cleanup_kernel_percpu_local, &err);
+	if (local != nullptr)
+		return local->map_fd;
+	return err != 0 ? err : -EPERM;
 }
 
 } // namespace
 
 void *percpu_array_map_kernel_user_impl::elem_lookup(const void *key)
 {
-	if (_value_size == 0 || ncpu <= 0) {
-		errno = EINVAL;
+	if (_value_size == 0 || ncpu <= 0)
 		return nullptr;
-	}
 	const size_t needed =
 		percpu_elem_stride(_value_size) * static_cast<size_t>(ncpu);
-	if (value_data.size() < needed) {
-		errno = EINVAL;
+	if (value_data.size() < needed)
 		return nullptr;
-	}
 	int fd = resolve_kernel_percpu_fd(local_key_, kernel_map_id);
 	if (fd < 0)
 		return nullptr;
@@ -87,7 +84,7 @@ long percpu_array_map_kernel_user_impl::elem_update(const void *key,
 {
 	int fd = resolve_kernel_percpu_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_update_elem(fd, key, value, flags);
 }
 
@@ -95,7 +92,7 @@ long percpu_array_map_kernel_user_impl::elem_delete(const void *key)
 {
 	int fd = resolve_kernel_percpu_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_delete_elem(fd, key);
 }
 
@@ -104,7 +101,7 @@ int percpu_array_map_kernel_user_impl::map_get_next_key(const void *key,
 {
 	int fd = resolve_kernel_percpu_fd(local_key_, kernel_map_id);
 	if (fd < 0)
-		return -1;
+		return fd;
 	return bpf_map_get_next_key(fd, key, next_key);
 }
 
