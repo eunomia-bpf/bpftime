@@ -43,3 +43,11 @@ bpftime_frida_bootstrap(const char *data, int *stay_resident)
 	if (!resident)
 		dlclose(library);
 }
+
+__attribute__((visibility("default"))) void
+bpftime_static_loader_bootstrap(const char *server_path, int *stay_resident)
+{
+	*stay_resident = 1;
+	if (!dlopen(server_path, RTLD_NOW))
+		fprintf(stderr, "bpftime: static loader: %s\n", dlerror());
+}
