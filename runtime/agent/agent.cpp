@@ -87,7 +87,7 @@ using agent_control_fn_t = void (*)(const gchar *);
 // by text-transformer
 bool injected_with_frida = true;
 
-static std::once_flag agent_ipc_once;
+static std::atomic<bool> agent_ipc_started{ false };
 static std::atomic<bool> agent_ipc_stop{ false };
 #ifdef __linux__
 static int agent_ipc_fd = -1;
@@ -226,7 +226,8 @@ static void start_agent_ipc_server_once()
 	if (!injected_with_frida &&
 	    !get_agent_bootstrap_config().enable_agent_ipc)
 		return;
-	std::call_once(agent_ipc_once, []() {
+	if (agent_ipc_started.exchange(true, std::memory_order_acq_rel))
+		return;
 		sockaddr_un addr {};
 		socklen_t len = 0;
 		if (!bpftime::make_agent_ipc_addr(getpid(), addr, len)) {
@@ -378,7 +379,6 @@ static void start_agent_ipc_server_once()
 		});
 		SPDLOG_INFO("agent ipc: listening (abstract) for pid {}",
 			    (int)getpid());
-	});
 #else
 	(void)0;
 #endif

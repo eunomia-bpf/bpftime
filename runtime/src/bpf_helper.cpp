@@ -49,7 +49,6 @@
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
-#include <mutex>
 #include <time.h>
 #include <unistd.h>
 #include <ctime>
@@ -1633,11 +1632,11 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 		// Helper reached without any published exec context: the
 		// real size is unknown, so keep the historical 64-byte copy
 		// (still capped to the destination buffer) and warn once.
-		static std::once_flag tail_call_ctx_info_warn_once;
-		std::call_once(tail_call_ctx_info_warn_once, [] {
+		static std::atomic<bool> tail_call_ctx_info_warned{ false };
+		if (!tail_call_ctx_info_warned.exchange(
+			    true, std::memory_order_relaxed))
 			SPDLOG_WARN(
 				"tail_call: exec context info is unavailable; copying the full 64-byte tail-call context");
-		});
 	}
 	memcpy(context, reinterpret_cast<const void *>(ctx_addr),
 	       copy_size);
