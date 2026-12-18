@@ -238,22 +238,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		    *env.segment) != map_fd) {
 		return 0;
 	}
-	const auto &map = std::get<bpf_map_handler>((*env.manager)[map_fd]);
+	const auto *map = std::get_if<bpf_map_handler>(&(*env.manager)[map_fd]);
+	if (!map) {
+		env.manager->clear_id_at(map_fd, *env.segment);
+		return 0;
+	}
 
 	// Per-CPU maps exchange all CPU slots on the syscall path, so size the
 	// value buffer for the larger of the two layouts.
 	std::vector<uint8_t> key(std::max<uint32_t>(key_size, 1));
 	std::vector<uint8_t> next_key(key.size());
-	std::vector<uint8_t> value(std::max(map.get_userspace_value_size(),
+	std::vector<uint8_t> value(std::max(map->get_userspace_value_size(),
 					    value_size));
 	last_value_buffer_size = value.size();
 
 	for (size_t i = 0; i < max_ops_per_input && !in.empty(); i++) {
 		const uint8_t op = in.byte();
 		if (shape.key == key_kind::no_key)
-			run_keyless_op(map, op, in, value);
+			run_keyless_op(*map, op, in, value);
 		else
-			run_keyed_op(map, shape, op, in, key, next_key, value,
+			run_keyed_op(*map, shape, op, in, key, next_key, value,
 				     value_size);
 	}
 
