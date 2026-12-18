@@ -662,10 +662,13 @@ template <typename T, bool PageAligned = false> class shm_vector {
 				}
 			}
 		}
-		if (op)
-			h->deallocate(op);
+		// Publish the new block before freeing the old one: a crash in
+		// between then leaks the old block instead of leaving data_
+		// pointing at freed memory.
 		data_ = np;
 		cap_ = new_cap;
+		if (op)
+			h->deallocate(op);
 		return true;
 	}
 
@@ -915,10 +918,12 @@ class shm_string {
 			char *np = static_cast<char *>(h->allocate(n + 1));
 			if (!np)
 				return false;
-			if (char *op = data_.get())
-				h->deallocate(op);
+			char *op = data_.get();
+			// Publish before freeing, as in grow_to().
 			data_ = np;
 			cap_ = n + 1;
+			if (op)
+				h->deallocate(op);
 		}
 		char *p = data_.get();
 		if (!p)

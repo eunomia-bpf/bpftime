@@ -104,7 +104,11 @@ static int build_ebpf_program(const std::string &ebpf_elf,
 static int compile_ebpf_program(const std::filesystem::path &output)
 {
 	using namespace bpftime;
-	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (int rc = bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	    rc < 0) {
+		SPDLOG_ERROR("Unable to open bpftime shared memory: {}", rc);
+		return 1;
+	}
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
 	for (size_t i = 0; i < manager->size(); i++) {
@@ -159,7 +163,11 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 		SPDLOG_ERROR("Unable to read ELF");
 		return 1;
 	}
-	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (int rc = bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	    rc < 0) {
+		SPDLOG_ERROR("Unable to open bpftime shared memory: {}", rc);
+		return 1;
+	}
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
 	size_t handler_size = manager->size();
