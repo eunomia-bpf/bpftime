@@ -807,7 +807,7 @@ class software_perf_event_sampler {
 				continue;
 			}
 			slot.executing = 1;
-			try {
+			{
 				bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
 				if (!prog) {
 					(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
@@ -837,7 +837,6 @@ class software_perf_event_sampler {
 					uint64_t ret = 0;
 					(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
 				}
-			} catch (...) {
 			}
 			slot.executing = 0;
 			slot.ready.store(0, std::memory_order_release);

@@ -54,6 +54,9 @@ target_link_directories(bpftime_nv_attach_impl PUBLIC ${CUDA_LIBRARY_PATH} )
 target_link_libraries(bpftime_nv_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC llvmbpf_vm bpftime_vm_compat ptxpass_core)
 
 set_property(TARGET bpftime_nv_attach_impl PROPERTY CXX_STANDARD 20)
+if(NOT MSVC)
+    target_compile_options(bpftime_nv_attach_impl PRIVATE -fno-exceptions)
+endif()
 
 # nv_attach_impl includes internal llvmbpf headers that include LLVM headers
 # (e.g. vm/llvm-jit/src/llvm_jit_context.hpp). Make sure LLVM include dirs are

@@ -39,7 +39,7 @@ struct fatbin_record {
 	std::map<std::string, std::string> original_ptx;
 	bool all_ptx_not_modified = true;
 	bool ptx_loaded = false;
-	void try_loading_ptxs(class nv_attach_impl &);
+	bool try_loading_ptxs(class nv_attach_impl &);
 	virtual ~fatbin_record();
 	bool find_and_fill_variable_info(void *ptr, const char *symbol_name);
 	bool find_and_fill_function_info(void *ptr, const char *symbol_name);

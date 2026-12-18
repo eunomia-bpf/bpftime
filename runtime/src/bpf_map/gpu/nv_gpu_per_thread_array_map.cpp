@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <stdexcept>
 #include <unistd.h>
 
 using namespace bpftime;
@@ -58,8 +57,9 @@ nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to allocate GPU buffer for nv_gpu_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to allocate GPU buffer for nv_gpu_array_map_impl");
+		server_gpu_shared_mem = 0;
+		flat_shm_mark_oom();
+		return;
 	}
 	if (auto err = cuMemsetD8(server_gpu_shared_mem, 0, total_buffer_size);
 	    err != CUDA_SUCCESS) {
@@ -72,8 +72,10 @@ nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to open CUDA IPC handle for nv_gpu_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to open CUDA IPC handle for nv_gpu_array_map_impl");
+		cuMemFree(server_gpu_shared_mem);
+		server_gpu_shared_mem = 0;
+		flat_shm_mark_oom();
+		return;
 	}
 }
 

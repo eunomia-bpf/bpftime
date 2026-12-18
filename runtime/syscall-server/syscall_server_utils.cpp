@@ -489,9 +489,7 @@ static int initialize_global_shm_with_ownership()
 int start_up(syscall_context &ctx)
 {
 	std::call_once(startup_state().once, [&ctx]() {
-		// Residual Boost/verifier allocations become a stored error code.
-		try {
-			SPDLOG_INFO("Starting syscall server..");
+		SPDLOG_INFO("Starting syscall server..");
 			auto runtime_config =
 				construct_runtime_config_from_env();
 			SPDLOG_INFO("Initialize syscall server");
@@ -576,10 +574,6 @@ int start_up(syscall_context &ctx)
 			setenv("BPFTIME_USED", "1", 0);
 			SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
 			SPDLOG_INFO("bpftime-syscall-server started");
-		} catch (...) {
-			SPDLOG_ERROR("syscall server startup failed");
-			startup_state().startup_result = -EIO;
-		}
 	});
 	return startup_state().startup_result;
 }

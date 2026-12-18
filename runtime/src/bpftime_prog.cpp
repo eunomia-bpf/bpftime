@@ -51,7 +51,6 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 #endif
 
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 #include <cstdio>
 
 using namespace std;
@@ -96,6 +95,10 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	}
 
 	vm = ebpf_create(vm_name);
+	if (!vm) {
+		SPDLOG_ERROR("Failed to create VM instance for {}", vm_name);
+		return;
+	}
 	// uBPF runs with runtime bounds checking enabled; whitelist the SHM
 	// segment that backs BPF maps. No-op (-1) on backends without the hook.
 	ebpf_register_data_bounds_check(vm,
@@ -116,6 +119,8 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 
 bpftime_prog::~bpftime_prog()
 {
+	if (!vm)
+		return;
 	ebpf_unload_code(vm);
 	ebpf_destroy(vm);
 }
@@ -173,6 +178,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	program_loaded = false;
 	async_audit_bits = 0;
 	async_flags_cache.store(0, std::memory_order_relaxed);
+	if (!vm)
+		return -EINVAL;
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
@@ -257,7 +264,7 @@ int bpftime_prog::bpftime_prog_unload()
 {
 	signal_ready = false;
 	program_loaded = false;
-	if (jitted) {
+	if (!vm || jitted) {
 		// ignore for jit
 		return 0;
 	}
@@ -295,6 +302,8 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			current_thread_exec_ctx = saved_ctx;
 		}
 	} exec_ctx_guard(memory, memory_size);
+	if (!vm)
+		return -EINVAL;
 	if (is_cuda() || is_rocm()) {
 		SPDLOG_ERROR("Unable to execute CUDA/ROCm program");
 		return -EINVAL;
@@ -352,6 +361,8 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 int bpftime_prog::bpftime_prog_register_raw_helper(
 	struct bpftime_helper_info info)
 {
+	if (!vm)
+		return -EINVAL;
 	int result = ebpf_register(vm, info.index, info.name.c_str(), info.fn);
 	if (result == 0) {
 		signal_ready = false;
@@ -367,7 +378,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	// another link must not mutate state read by an existing signal callback.
 	if (signal_ready)
 		return 0;
-	if (!program_loaded)
+	if (!vm || !program_loaded)
 		return -EINVAL;
 #if BPFTIME_ENABLE_MPK
 	// The MPK access transition has not been audited for signal callbacks.
@@ -431,6 +442,8 @@ int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
 	loaded_from_aot = true;
 	async_audit_bits = 0;
 	async_flags_cache.store(0, std::memory_order_relaxed);
+	if (!vm)
+		return -EINVAL;
 	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");

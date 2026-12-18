@@ -79,6 +79,9 @@ target_include_directories(bpftime_rocm_attach_impl SYSTEM PRIVATE
 target_compile_definitions(bpftime_rocm_attach_impl PRIVATE AMD_INTERNAL_BUILD __HIP_PLATFORM_AMD__=1)
 
 set_property(TARGET bpftime_rocm_attach_impl PROPERTY CXX_STANDARD 23)
+if(NOT MSVC)
+    target_compile_options(bpftime_rocm_attach_impl PRIVATE -fno-exceptions)
+endif()
 # Only the Luthier-facing TU uses LLVM types; the attach implementation still
 # needs RTTI for bpftime's attach_private_data interface.
 if(NOT LLVM_ENABLE_RTTI)

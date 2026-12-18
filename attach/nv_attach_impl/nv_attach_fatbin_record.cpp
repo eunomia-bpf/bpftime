@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <dlfcn.h>
 #include <iterator>
-#include <stdexcept>
 #include <ptx_pass_config.h>
 #include "ptx_compiler/ptx_compiler.hpp"
 #include <utility>
@@ -20,22 +19,6 @@
 			SPDLOG_ERROR("{}: {}", message, (int)err);             \
 		}                                                              \
 	} while (false)
-#define CUDA_DRIVER_CHECK_EXCEPTION(expr, message)                             \
-	do {                                                                   \
-		if (auto err = expr; err != CUDA_SUCCESS) {                    \
-			SPDLOG_ERROR("{}: {}", message, (int)err);             \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (false)
-#define NVPTXCOMPILER_CHECK_EXCEPTION(x, message)                              \
-	do {                                                                   \
-		nvPTXCompileResult result = x;                                 \
-		if (result != NVPTXCOMPILE_SUCCESS) {                          \
-			SPDLOG_ERROR("error: {} failed with error code {}\n",  \
-				     #x, (int)result);                         \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (0)
 namespace bpftime::attach
 {
 using bpftime::attach::rewrite_ptx_target;
@@ -105,9 +88,13 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 	std::string sm_arch = get_gpu_sm_arch();
 	SPDLOG_INFO("Compiling PTXs with sm_arch {}", sm_arch);
 
-	unsigned major, minor;
-	NVPTXCOMPILER_CHECK_EXCEPTION(nvPTXCompilerGetVersion(&major, &minor),
-				      "Unable to get compiler version");
+	unsigned major = 0, minor = 0;
+	if (nvPTXCompileResult res = nvPTXCompilerGetVersion(&major, &minor);
+	    res != NVPTXCOMPILE_SUCCESS) {
+		SPDLOG_ERROR("Unable to get PTX compiler version: {}",
+			     (int)res);
+		return {};
+	}
 	SPDLOG_INFO("Compiler version: {}.{}", major, minor);
 
 	std::map<std::string, std::vector<uint8_t>> compiled_ptx;
@@ -172,24 +159,34 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 	});
 	return compiled_ptx;
 }
-void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
+bool fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 {
 	if (ptx_loaded)
-		return;
+		return true;
 	if (impl.shared_mem_ptr == 0) {
-		throw std::runtime_error(
+		SPDLOG_ERROR(
 			"shared_mem_ptr is not initialized before loading PTX");
+		return false;
 	}
 	SPDLOG_INFO("Loading & patching current fatbin..");
 
-	auto patched_ptx = *impl.hack_fatbin(original_ptx);
+	auto patched_opt = impl.hack_fatbin(original_ptx);
+	if (!patched_opt) {
+		SPDLOG_ERROR("Failed to patch fatbin PTX");
+		return false;
+	}
+	auto &patched_ptx = *patched_opt;
 
 	auto compiled_ptx = compile_ptxs(impl, patched_ptx);
 
 	for (const auto &[name, ptx_and_trampoline_flag] : patched_ptx) {
-		const auto &ptx = std::get<0>(ptx_and_trampoline_flag);
 		bool added_trampoline = std::get<1>(ptx_and_trampoline_flag);
-		const auto &compiled_elf = compiled_ptx.at(name);
+		auto compiled_itr = compiled_ptx.find(name);
+		if (compiled_itr == compiled_ptx.end()) {
+			SPDLOG_ERROR("Compiled PTX missing for module {}", name);
+			return false;
+		}
+		const auto &compiled_elf = compiled_itr->second;
 		auto sha256_string =
 			sha256(compiled_elf.data(), compiled_elf.size());
 		if (auto itr = module_pool->find(sha256_string);
@@ -219,40 +216,63 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 					     name, (int)err);
 				SPDLOG_ERROR("Info: {}", info_buf);
 				SPDLOG_ERROR("Error: {}", error_buf);
-				throw std::runtime_error(
-					"Unable to compile module");
+				return false;
 			}
 			if (added_trampoline) {
 				CUdeviceptr const_data_ptr, map_basic_info_ptr;
 				size_t const_data_size, map_basic_info_size;
 				SPDLOG_INFO(
 					"Copying trampoline data to device");
-				CUDA_DRIVER_CHECK_EXCEPTION(
-					cuModuleGetGlobal(&const_data_ptr,
-							  &const_data_size,
-							  module, "constData"),
-					"Unable to get pointer of constData");
+				auto fail_unload = [&](const char *msg,
+						       CUresult err) -> bool {
+					SPDLOG_ERROR("{}: {}", msg, (int)err);
+					cuModuleUnload(module);
+					return false;
+				};
+				if (auto err = cuModuleGetGlobal(
+					    &const_data_ptr, &const_data_size,
+					    module, "constData");
+				    err != CUDA_SUCCESS) {
+					return fail_unload(
+						"Unable to get pointer of constData",
+						err);
+				}
 				SPDLOG_INFO(
-			"constData symbol device_ptr={:x} size={} shared_mem_ptr={:x}",
-			(uintptr_t)const_data_ptr, const_data_size,
-			(uintptr_t)impl.shared_mem_ptr);
-		CUDA_DRIVER_CHECK_EXCEPTION(
-					cuModuleGetGlobal(&map_basic_info_ptr,
-							  &map_basic_info_size,
-							  module, "map_info"),
-					"Unable to get pointer of map_info");
-				SPDLOG_INFO("map_info symbol device_ptr={:x} size={}",
-			    (uintptr_t)map_basic_info_ptr, map_basic_info_size);
-		CUDA_DRIVER_CHECK_EXCEPTION(
-					cuMemcpyHtoD(const_data_ptr,
-						     &impl.shared_mem_ptr,
-						     const_data_size),
-					"Unable to copy constData pointer to device");
-				CUDA_DRIVER_CHECK_EXCEPTION(
-					cuMemcpyHtoD(map_basic_info_ptr,
-						     impl.map_basic_info->data(),
-						     map_basic_info_size),
-					"Unable to copy constData pointer to device");
+					"constData symbol device_ptr={:x} size={} shared_mem_ptr={:x}",
+					(uintptr_t)const_data_ptr,
+					const_data_size,
+					(uintptr_t)impl.shared_mem_ptr);
+				if (auto err = cuModuleGetGlobal(
+					    &map_basic_info_ptr,
+					    &map_basic_info_size, module,
+					    "map_info");
+				    err != CUDA_SUCCESS) {
+					return fail_unload(
+						"Unable to get pointer of map_info",
+						err);
+				}
+				SPDLOG_INFO(
+					"map_info symbol device_ptr={:x} size={}",
+					(uintptr_t)map_basic_info_ptr,
+					map_basic_info_size);
+				if (auto err = cuMemcpyHtoD(
+					    const_data_ptr,
+					    &impl.shared_mem_ptr,
+					    const_data_size);
+				    err != CUDA_SUCCESS) {
+					return fail_unload(
+						"Unable to copy constData pointer to device",
+						err);
+				}
+				if (auto err = cuMemcpyHtoD(
+					    map_basic_info_ptr,
+					    impl.map_basic_info->data(),
+					    map_basic_info_size);
+				    err != CUDA_SUCCESS) {
+					return fail_unload(
+						"Unable to copy map_info to device",
+						err);
+				}
 				SPDLOG_INFO("Trampoline data copied");
 			}
 			auto ptr = std::make_shared<ptx_in_module>(module);
@@ -262,6 +282,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 		}
 	}
 	ptx_loaded = true;
+	return true;
 }
 
 } // namespace bpftime::attach

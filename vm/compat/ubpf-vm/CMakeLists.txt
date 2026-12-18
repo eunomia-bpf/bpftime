@@ -1,4 +1,7 @@
 add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.cpp)
+if(NOT MSVC)
+  target_compile_options(bpftime_ubpf_vm_obj PRIVATE -fno-exceptions)
+endif()
 
 # add_subdirectory(ubpf)
 set(UBPF_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/ubpf)

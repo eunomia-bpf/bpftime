@@ -2,7 +2,6 @@
 #include "syscall_table.hpp"
 #include <charconv>
 #include <cerrno>
-#include <stdexcept>
 #include <string>
 #include <syscall_trace_attach_private_data.hpp>
 using namespace bpftime::attach;

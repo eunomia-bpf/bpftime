@@ -7,7 +7,6 @@
 #include "spdlog/spdlog.h"
 #include <cerrno>
 #include <cstdint>
-#include <stdexcept>
 #include <unistd.h>
 
 using namespace bpftime;

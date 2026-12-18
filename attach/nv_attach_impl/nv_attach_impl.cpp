@@ -29,7 +29,6 @@
 #include <set>
 #include <regex>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <fcntl.h>
 #include <sys/ptrace.h>
@@ -279,14 +278,15 @@ nv_attach_impl::nv_attach_impl()
 	auto interceptor = gum_interceptor_obtain();
 	if (interceptor == nullptr) {
 		SPDLOG_ERROR("Failed to obtain Frida interceptor");
-		throw std::runtime_error(
-			"Failed to initialize Frida interceptor");
+		enabled.store(false, std::memory_order_release);
+		return;
 	}
 	auto listener =
 		g_object_new(cuda_runtime_function_hooker_get_type(), nullptr);
 	if (listener == nullptr) {
 		SPDLOG_ERROR("Failed to create Frida listener");
-		throw std::runtime_error("Failed to initialize Frida listener");
+		enabled.store(false, std::memory_order_release);
+		return;
 	}
 	this->frida_interceptor = interceptor;
 	this->frida_listener = listener;
@@ -296,11 +296,26 @@ nv_attach_impl::nv_attach_impl()
 						std::memory_order_release);
 
 	bool transaction_open = false;
-	try {
+	auto abort_init = [&]() {
+		enabled.store(false, std::memory_order_release);
+		if (transaction_open) {
+			gum_interceptor_end_transaction(interceptor);
+			transaction_open = false;
+		}
+		gum_interceptor_begin_transaction(interceptor);
+		gum_interceptor_detach(interceptor,
+				       (GumInvocationListener *)listener);
+		gum_interceptor_end_transaction(interceptor);
+		g_object_unref(listener);
+		frida_listener = nullptr;
+	};
 	gum_interceptor_begin_transaction(interceptor);
 	transaction_open = true;
 
+	bool attach_ok = true;
 	auto register_hook = [&](AttachedToFunction func, void *addr) {
+		if (!attach_ok)
+			return;
 		if (addr == nullptr) {
 			SPDLOG_WARN(
 				"Skipping hook registration for function {} - symbol not found",
@@ -321,8 +336,7 @@ nv_attach_impl::nv_attach_impl()
 			SPDLOG_ERROR(
 				"Unable to attach to CUDA functions: func={}, err={}",
 				(int)func, (int)result);
-			throw std::runtime_error(
-				"Failed to attach to CUDA function");
+			attach_ok = false;
 		}
 	};
 	auto replace_hook_once = [&](const char *symbol_name,
@@ -440,6 +454,10 @@ nv_attach_impl::nv_attach_impl()
 		hook_state.orig_cuda_memcpy_from_symbol_async);
 	gum_interceptor_end_transaction(interceptor);
 	transaction_open = false;
+	if (!attach_ok) {
+		abort_init();
+		return;
+	}
 
 	this->original_cuda_launch_kernel =
 		hook_state.orig_cuda_launch_kernel.load(
@@ -522,7 +540,12 @@ nv_attach_impl::nv_attach_impl()
 		std::vector<char> buf(10 << 20);
 		print_config(buf.size(), buf.data());
 
-		auto json = nlohmann::json::parse(buf.data());
+		auto json = nlohmann::json::parse(buf.data(), nullptr, false);
+		if (json.is_discarded() || !json.is_object()) {
+			SPDLOG_ERROR("Unable to parse pass config JSON for {}",
+				     path.c_str());
+			continue;
+		}
 		ptxpass::pass_config::from_json(json, config);
 		SPDLOG_INFO("Retrived config of {}", path.c_str());
 		SPDLOG_DEBUG("Config {}", json.dump(4));
@@ -547,28 +570,14 @@ nv_attach_impl::nv_attach_impl()
 		}
 		auto compiler = load_nv_attach_impl_ptx_compiler(
 			compiler_lib, this->ptx_compiler_dl_handle);
-		if (!compiler)
-			throw std::runtime_error("Unable to load PTX compiler");
+		if (!compiler) {
+			SPDLOG_ERROR("Unable to load PTX compiler");
+			abort_init();
+			return;
+		}
 		this->ptx_compiler = *compiler;
 	}
 	nv_attach_set_active_impl(this);
-	} catch (...) {
-		// Initialization may fail after hooks were committed. Detach the
-		// listener before constructor unwinding destroys its contexts.
-		enabled.store(false, std::memory_order_release);
-		try {
-			if (transaction_open)
-				gum_interceptor_end_transaction(interceptor);
-			gum_interceptor_begin_transaction(interceptor);
-			gum_interceptor_detach(
-				interceptor, (GumInvocationListener *)listener);
-			gum_interceptor_end_transaction(interceptor);
-		} catch (...) {
-		}
-		g_object_unref(listener);
-		frida_listener = nullptr;
-		throw;
-	}
 }
 
 nv_attach_impl::~nv_attach_impl()
@@ -949,57 +958,65 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 							     kMinBufBytes;
 						     buf_bytes <= kMaxBufBytes;
 						     buf_bytes <<= 1) {
-							try {
-								std::vector<char> buf(
-									buf_bytes);
-								buf.back() =
-									'\0';
-								const int len =
-									(buf_bytes >
-									 (size_t)std::numeric_limits<
-										 int>::
-										 max()) ?
-										std::numeric_limits<
-											int>::
-											max() :
-										(int)buf_bytes;
-								int err =
-									hook_entry
-										.config
-										->process_input(
-											input_json
-												.c_str(),
-											len,
-											buf.data());
-								if (err !=
-								    ptxpass::ExitCode::
-									    Success) {
-									SPDLOG_ERROR(
-										"Unable to run pass on kernel {}: {}",
-										kernel,
-										(int)err);
-									return;
-								}
-
-								auto json = nlohmann::json::parse(
-									buf.data(),
-									nullptr,
-									/*allow_exceptions=*/
-									true,
-									/*ignore_comments=*/
-									true);
-								using namespace ptxpass::
-									runtime_response;
-								from_json(json,
-									  resp);
-								parsed = true;
-								break;
-							} catch (
-								const std::exception
-									&e) {
-								last_parse_error =
-									e.what();
+							std::vector<char> buf(
+								buf_bytes);
+							buf.back() = '\0';
+							const int len =
+								(buf_bytes >
+								 (size_t)std::numeric_limits<
+									 int>::
+									 max()) ?
+									std::numeric_limits<
+										int>::
+										max() :
+									(int)buf_bytes;
+							int err =
+								hook_entry
+									.config
+									->process_input(
+										input_json
+											.c_str(),
+										len,
+										buf.data());
+							if (err !=
+							    ptxpass::ExitCode::
+								    Success) {
+								SPDLOG_ERROR(
+									"Unable to run pass on kernel {}: {}",
+									kernel,
+									(int)err);
+								return;
 							}
+
+							auto json = nlohmann::json::parse(
+								buf.data(),
+								nullptr,
+								/*allow_exceptions=*/
+								false,
+								/*ignore_comments=*/
+								true);
+							if (json.is_discarded() ||
+							    !json.is_object() ||
+							    !json.contains(
+								    "output_ptx") ||
+							    !json["output_ptx"]
+								     .is_string() ||
+							    !json.contains(
+								    "modified") ||
+							    !json["modified"]
+								     .is_boolean()) {
+								last_parse_error =
+									"truncated or invalid JSON response";
+								continue;
+							}
+							resp.output_ptx =
+								json["output_ptx"]
+									.get<std::string>();
+							resp.modified =
+								json["modified"]
+									.get<bool>();
+							parsed = true;
+							break;
 						}
 						if (!parsed) {
 							SPDLOG_ERROR(
@@ -1700,13 +1717,10 @@ static void ensure_cuda_context_for_current_thread()
 		return;
 	int dev_index = 0;
 	if (const char *p = getenv("BPFTIME_CUDA_DEVICE"); p && p[0] != '\0') {
-		try {
-			dev_index = std::stoi(std::string(p));
-			if (dev_index < 0)
-				dev_index = 0;
-		} catch (...) {
-			dev_index = 0;
-		}
+		char *end = nullptr;
+		long parsed = std::strtol(p, &end, 10);
+		if (end != p && parsed >= 0)
+			dev_index = static_cast<int>(parsed);
 	}
 	CUdevice dev = 0;
 	err = cuDeviceGet(&dev, dev_index);
@@ -1891,22 +1905,10 @@ void nv_attach_impl::bootstrap_existing_fatbins_once()
 	std::lock_guard<std::mutex> guard(late_bootstrap_mutex);
 	if (late_bootstrap_done.load(std::memory_order_acquire))
 		return;
-	bool ok = false;
-	// A failure leaves late_bootstrap_done clear, so a later call retries,
-	// matching the previous std::call_once exception-retry semantics.
-	try {
-		ensure_cuda_context_for_current_thread();
-		build_host_symbol_cache_once();
-		bootstrap_existing_fatbins();
-		ok = true;
-	} catch (const std::exception &ex) {
-		SPDLOG_WARN("nv_attach_impl: late bootstrap failed: {}", ex.what());
-	} catch (...) {
-		SPDLOG_WARN("nv_attach_impl: late bootstrap failed");
-	}
-	if (ok) {
-		late_bootstrap_done.store(true, std::memory_order_release);
-	}
+	ensure_cuda_context_for_current_thread();
+	build_host_symbol_cache_once();
+	bootstrap_existing_fatbins();
+	late_bootstrap_done.store(true, std::memory_order_release);
 }
 
 void nv_attach_impl::reset_late_bootstrap_state_for_next_attach()
@@ -1927,20 +1929,9 @@ void nv_attach_impl::start_late_bootstrap_async()
 	// Run bootstrap in the caller thread (typically agent init/refresh),
 	// not inside cudaLaunchKernel. This avoids detached background threads
 	// that can outlive the trace session and crash during teardown.
-	try {
-		ensure_cuda_context_for_current_thread();
-		this->bootstrap_existing_fatbins_once();
-		if (!this->late_bootstrap_done.load(
-			    std::memory_order_acquire)) {
-			this->late_bootstrap_started.store(
-				false, std::memory_order_release);
-		}
-	} catch (const std::exception &ex) {
-		SPDLOG_WARN("nv_attach_impl: bootstrap failed: {}", ex.what());
-		this->late_bootstrap_started.store(false,
-						   std::memory_order_release);
-	} catch (...) {
-		SPDLOG_WARN("nv_attach_impl: bootstrap failed");
+	ensure_cuda_context_for_current_thread();
+	this->bootstrap_existing_fatbins_once();
+	if (!this->late_bootstrap_done.load(std::memory_order_acquire)) {
 		this->late_bootstrap_started.store(false,
 						   std::memory_order_release);
 	}

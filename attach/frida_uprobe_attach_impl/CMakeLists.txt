@@ -103,3 +103,6 @@ target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE ${FRIDA_UPR
 add_test(NAME bpftime_frida_uprobe_attach_tests COMMAND bpftime_frida_uprobe_attach_tests)
 
 set_property(TARGET bpftime_frida_uprobe_attach_tests bpftime_frida_uprobe_attach_impl PROPERTY CXX_STANDARD 20)
+if(NOT MSVC)
+    target_compile_options(bpftime_frida_uprobe_attach_impl PRIVATE -fno-exceptions)
+endif()

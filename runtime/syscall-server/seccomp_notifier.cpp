@@ -214,94 +214,80 @@ static void send_seccomp_response(int listener,
 	}
 }
 
-static void start_go_seccomp_workers()
+static void *go_seccomp_worker_main(void *arg)
+{
+	const pid_t owner_tgid = static_cast<pid_t>(reinterpret_cast<intptr_t>(arg));
+	int listener;
+	while ((listener = go_seccomp_listener.load(
+			std::memory_order_acquire)) < 0) {
+		if (listener == -2)
+			return nullptr; // installation failed before publishing a listener
+		sched_yield();
+	}
+	for (;;) {
+		struct seccomp_notif request = {};
+		struct seccomp_notif_resp response = {};
+		if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &request) < 0) {
+			if (errno == EINTR || errno == ENOENT)
+				continue;
+			return nullptr;
+		}
+
+		response.id = request.id;
+		// SECCOMP_RET_USER_NOTIF filters are inherited across
+		// fork/execve. Emulating notifications from a child
+		// process would mutate this process's fd table (e.g.
+		// Go forkAndExecInChild closing fds before execve) or
+		// dereference child user pointers in parent memory.
+		if (raw_syscall(SYS_tgkill, owner_tgid,
+				static_cast<pid_t>(request.pid), 0, 0, 0,
+				0) != 0) {
+			response.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+		} else {
+			int64_t args[] = {
+				(int64_t)request.data.nr,
+				(int64_t)request.data.args[0],
+				(int64_t)request.data.args[1],
+				(int64_t)request.data.args[2],
+				(int64_t)request.data.args[3],
+				(int64_t)request.data.args[4],
+				(int64_t)request.data.args[5],
+			};
+			int64_t result = dispatch_seccomp_syscall(args);
+			if (result < 0 && result >= -4095)
+				response.error = (int32_t)result;
+			else
+				response.val = result;
+		}
+		send_seccomp_response(listener, response);
+	}
+}
+
+static bool start_go_seccomp_workers()
 {
 	const pid_t owner_tgid = getpid();
 	constexpr size_t worker_count = 4;
 	for (size_t i = 0; i < worker_count; i++) {
-		std::thread([owner_tgid] {
-			int listener;
-			while ((listener = go_seccomp_listener.load(
-					std::memory_order_acquire)) < 0) {
-				if (listener == -2)
-					return; // installation failed before publishing a listener
-				std::this_thread::yield();
-			}
-			for (;;) {
-				struct seccomp_notif request = {};
-				struct seccomp_notif_resp response = {};
-				bool received = false;
-				try {
-					if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV,
-						  &request) < 0) {
-						if (errno == EINTR || errno == ENOENT)
-							continue;
-						return;
-					}
-					received = true;
-
-					response.id = request.id;
-					// SECCOMP_RET_USER_NOTIF filters are inherited across
-					// fork/execve. Emulating notifications from a child
-					// process would mutate this process's fd table (e.g.
-					// Go forkAndExecInChild closing fds before execve) or
-					// dereference child user pointers in parent memory.
-					if (raw_syscall(SYS_tgkill, owner_tgid,
-							static_cast<pid_t>(
-								request.pid),
-							0, 0, 0, 0) != 0) {
-						response.flags =
-							SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-					} else {
-						int64_t args[] = {
-							(int64_t)request.data.nr,
-							(int64_t)request.data
-								.args[0],
-							(int64_t)request.data
-								.args[1],
-							(int64_t)request.data
-								.args[2],
-							(int64_t)request.data
-								.args[3],
-							(int64_t)request.data
-								.args[4],
-							(int64_t)request.data
-								.args[5],
-						};
-						int64_t result =
-							dispatch_seccomp_syscall(
-								args);
-						if (result < 0 &&
-						    result >= -4095)
-							response.error =
-								(int32_t)result;
-						else
-							response.val = result;
-					}
-					send_seccomp_response(listener,
-							      response);
-				} catch (...) {
-					// An acquired notification still blocks its host thread.
-					// If emulation fails, ask the kernel to run the original
-					// syscall instead of abandoning that thread indefinitely.
-					if (received) {
-						response = {};
-						response.id = request.id;
-						response.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-						send_seccomp_response(listener,
-								      response);
-					}
-				}
-			}
-		}).detach();
+		pthread_t tid;
+		if (pthread_create(
+			    &tid, nullptr, go_seccomp_worker_main,
+			    reinterpret_cast<void *>(
+				    static_cast<intptr_t>(owner_tgid))) != 0) {
+			go_seccomp_listener.store(-2,
+						  std::memory_order_release);
+			return false;
+		}
+		pthread_detach(tid);
 	}
+	return true;
 }
 
 static bool setup_go_seccomp_tracer()
 {
 	if (getenv("BPFTIME_GO_SECCOMP") == nullptr)
 		return false;
-	start_go_seccomp_workers();
+	if (!start_go_seccomp_workers())
+		return false;
 	struct sock_filter filter[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 			 offsetof(struct seccomp_data, arch)),
@@ -436,16 +422,7 @@ bool install_seccomp_tracer()
 {
 	if (getenv("BPFTIME_GO_SECCOMP") == nullptr)
 		return false;
-	try {
-		return setup_go_seccomp_tracer();
-	} catch (...) {
-		// Once installed, the kernel filter still needs its published listener.
-		if (go_seccomp_listener.load(std::memory_order_acquire) >= 0)
-			return true;
-		// A later worker constructor can fail after earlier workers start.
-		go_seccomp_listener.store(-2, std::memory_order_release);
-		return false;
-	}
+	return setup_go_seccomp_tracer();
 }
 
 } // namespace seccomp

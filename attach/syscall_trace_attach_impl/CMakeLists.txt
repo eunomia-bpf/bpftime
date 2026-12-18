@@ -33,6 +33,9 @@ target_include_directories(bpftime_syscall_trace_attach_impl PRIVATE
 target_link_libraries(bpftime_syscall_trace_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog)
 
 set_property(TARGET bpftime_syscall_trace_attach_impl PROPERTY CXX_STANDARD 20)
+if(NOT MSVC)
+    target_compile_options(bpftime_syscall_trace_attach_impl PRIVATE -fno-exceptions)
+endif()
 
 set(TEST_SOURCES
     test/test_private_data_parsing.cpp

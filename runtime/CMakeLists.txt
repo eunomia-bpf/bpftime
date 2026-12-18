@@ -280,6 +280,10 @@ target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})
 # hang. The agent already places its PT_TLS segment in static TLS (its
 # attach-time variables are initial-exec), so compiling the runtime the same
 # way only removes __tls_get_addr calls and adds no static TLS.
+if(NOT MSVC)
+  target_compile_options(${PROJECT_NAME} PRIVATE -fno-exceptions)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
   target_compile_options(${PROJECT_NAME} PRIVATE -ftls-model=initial-exec)
 endif()

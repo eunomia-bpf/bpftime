@@ -12,6 +12,9 @@ endif()
 add_dependencies(bpftime-agent ${AGENT_DEPS})
 
 set_target_properties(bpftime-agent PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
+if(NOT MSVC)
+  target_compile_options(bpftime-agent PRIVATE -fno-exceptions)
+endif()
 
 if(UNIX AND NOT APPLE)
   target_link_options(bpftime-agent PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/agent.version)

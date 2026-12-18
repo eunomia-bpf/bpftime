@@ -1,4 +1,7 @@
 add_library(bpftime_llvm_vm_obj OBJECT compat_llvm.cpp)
+if(NOT MSVC)
+  target_compile_options(bpftime_llvm_vm_obj PRIVATE -fno-exceptions)
+endif()
 
 add_dependencies(bpftime_llvm_vm_obj llvmbpf_vm spdlog::spdlog bpftime_vm_compat)
 

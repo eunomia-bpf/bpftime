@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.15)
 
 add_library(bpftime_vm STATIC ./src/ebpf-vm.cpp)
+if(NOT MSVC)
+  target_compile_options(bpftime_vm PRIVATE -fno-exceptions)
+endif()
 
 target_include_directories(bpftime_vm PRIVATE ./include INTERFACE ./include)
 

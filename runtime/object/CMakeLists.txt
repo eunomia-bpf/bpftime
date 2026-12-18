@@ -2,6 +2,9 @@
 add_library(bpftime-object OBJECT
     bpf_object.cpp
   )
+if(NOT MSVC)
+  target_compile_options(bpftime-object PRIVATE -fno-exceptions)
+endif()
 
 # frida-gum is optional: it is not built on architectures without frida
 # support (riscv64). Without this guard FRIDA_GUM_INSTALL_DIR is empty and

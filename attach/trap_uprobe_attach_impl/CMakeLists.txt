@@ -19,6 +19,9 @@ target_link_options(bpftime_trap_uprobe_attach_impl INTERFACE -Wl,-z,now)
 
 set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY CXX_STANDARD 20)
 set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY POSITION_INDEPENDENT_CODE ON)
+if(NOT MSVC)
+    target_compile_options(bpftime_trap_uprobe_attach_impl PRIVATE -fno-exceptions)
+endif()
 
 if(BPFTIME_TRAP_ATTACH_BUILD_TESTS)
     set(TRAP_TEST_SOURCES
