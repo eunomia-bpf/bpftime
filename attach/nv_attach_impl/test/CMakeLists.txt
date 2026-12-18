@@ -3,7 +3,6 @@ set(TEST_SOURCES
     test_register_guard.cpp
     test_ptxpass.cpp
     test_elf_symbol_lookup.cpp
-    # test_kernel_finder.cpp
 )
 add_executable(bpftime_nv_attach_tests ${TEST_SOURCES})
 
