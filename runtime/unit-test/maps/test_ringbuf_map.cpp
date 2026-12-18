@@ -4,6 +4,7 @@
 #include "../common_def.hpp"
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <unistd.h>
@@ -75,11 +76,18 @@ namespace
 {
 struct tracked_handle {
 	std::atomic<uint64_t> &destroyed;
+	bool alive = true;
 	~tracked_handle()
 	{
 		destroyed.fetch_add(1, std::memory_order_relaxed);
 	}
 };
+
+void release_tracked(tracked_handle *h)
+{
+	h->alive = false;
+	delete h;
+}
 } // namespace
 
 TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
@@ -92,7 +100,7 @@ TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
 	std::vector<tracked_handle *> results(num_threads, nullptr);
 	std::vector<std::thread> threads;
 	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
-	auto factory = [&]() noexcept {
+	auto factory = [&](int *) noexcept {
 		constructed.fetch_add(1, std::memory_order_relaxed);
 		return new (std::nothrow) tracked_handle{ destroyed };
 	};
@@ -100,15 +108,18 @@ TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
 		threads.emplace_back([&, i] {
 			start_gate.arrive_and_wait();
 			for (int j = 0; j < 2000; ++j)
-				results[i] = registry.get_or_create(42, factory);
+				results[i] = registry.get_or_create(
+					42, factory, release_tracked);
 		});
 	for (auto &t : threads)
 		t.join();
 	REQUIRE(results[0] != nullptr);
 	for (std::size_t i = 1; i < num_threads; ++i)
 		REQUIRE(results[i] == results[0]);
+	// Every handle that lost the publish race was released; exactly one
+	// winner stays in the write-once table, and the test frees it directly.
 	REQUIRE(destroyed.load() == constructed.load() - 1);
-	registry.clear();
+	delete results[0];
 	REQUIRE(destroyed.load() == constructed.load());
 }
 
@@ -118,17 +129,40 @@ TEST_CASE("perf user ringbuf registry returns null on failure, invalid key, or "
 {
 	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
 	std::atomic<uint64_t> destroyed{ 0 };
-	auto make = [&]() noexcept {
-		return new (std::nothrow) tracked_handle{ destroyed };
+	std::vector<tracked_handle *> made;
+	auto make = [&](int *) noexcept {
+		auto *h = new (std::nothrow) tracked_handle{ destroyed };
+		made.push_back(h);
+		return h;
 	};
-	REQUIRE(registry.get_or_create(0, make) == nullptr);
-	REQUIRE(registry.get_or_create(-1, make) == nullptr);
-	REQUIRE(registry.get_or_create(7, []() noexcept { return nullptr; }) ==
+	int err = 0;
+	// A stale host errno must never feed the explicit error codes.
+	errno = EAGAIN;
+	REQUIRE(registry.get_or_create(0, make, release_tracked, &err) ==
 		nullptr);
-	REQUIRE(registry.get_or_create(7, make) != nullptr);
-	for (int n = 1; n < int(decltype(registry)::capacity); ++n)
-		REQUIRE(registry.get_or_create(n + 1000, make) != nullptr);
-	REQUIRE(registry.get_or_create(9999, make) == nullptr);
-	registry.clear();
+	REQUIRE(err == -EPERM);
+	REQUIRE(registry.get_or_create(-1, make, release_tracked, &err) ==
+		nullptr);
+	REQUIRE(err == -EPERM);
+	REQUIRE(registry.get_or_create(
+			7,
+			[](int *factory_err) noexcept {
+				if (factory_err)
+					*factory_err = -ENOMEM;
+				return static_cast<tracked_handle *>(nullptr);
+			},
+			release_tracked, &err) == nullptr);
+	REQUIRE(err == -ENOMEM);
+	REQUIRE(registry.get_or_create(7, make, release_tracked) != nullptr);
+	for (int n = 1; n < decltype(registry)::capacity; ++n)
+		REQUIRE(registry.get_or_create(n + 1000, make,
+					       release_tracked) != nullptr);
+	errno = EAGAIN;
+	REQUIRE(registry.get_or_create(9999, make, release_tracked, &err) ==
+		nullptr);
+	REQUIRE(err == -ENOMEM);
+	for (auto *h : made)
+		if (h->alive)
+			delete h;
 	REQUIRE(destroyed.load() == decltype(registry)::capacity);
 }

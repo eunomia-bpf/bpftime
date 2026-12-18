@@ -9,36 +9,46 @@
 #if __linux__
 #include <linux/perf_event.h>
 #endif
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <pthread.h>
 #include <vector>
 
+// Opaque libbpf handle, fully defined by <bpf/libbpf.h> in the .cpp.
+struct user_ring_buffer;
+
 namespace bpftime
 {
 
-// Process-local lock-free .bss table of per-map user ring buffer handles.
-// Slots are write-once (id: 0 -> key > 0) and scanned linearly, so concurrent
-// callers converge on one slot without locks, open-addressed hashing,
-// exceptions, or __cxa_atexit destructors.
-template <typename Wrapper> class perf_user_ringbuf_registry {
+// Process-local lock-free .bss table of ring buffer handles. Slots are
+// write-once (id: 0 -> key > 0) and scanned linearly, so concurrent callers
+// converge on one slot with a plain fixed C array: no heap, no std
+// containers, no locks, no exceptions, and no __cxa_atexit destructors.
+// A handle that loses the publish race is handed back to the caller's
+// release function instead of being deleted. Error codes are written to
+// err_out; host errno is neither read nor mutated here.
+template <typename Handle> class perf_user_ringbuf_registry {
 	struct slot {
 		std::atomic<int> id{ 0 };
-		std::atomic<Wrapper *> rb{ nullptr };
+		std::atomic<Handle *> rb{ nullptr };
 	};
 	static_assert(std::atomic<int>::is_always_lock_free &&
-		      std::atomic<Wrapper *>::is_always_lock_free);
-	std::array<slot, 64> slots{};
+		      std::atomic<Handle *>::is_always_lock_free);
+	slot slots[64]{};
 
     public:
-	static constexpr std::size_t capacity = 64;
+	static constexpr int capacity = 64;
 
 	template <typename Factory>
-	Wrapper *get_or_create(int key, Factory &&factory) noexcept
+	Handle *get_or_create(int key, Factory &&factory,
+			      void (*release)(Handle *),
+			      int *err_out = nullptr) noexcept
 	{
-		if (key <= 0)
+		if (key <= 0) {
+			if (err_out)
+				*err_out = -EPERM;
 			return nullptr;
+		}
 		for (slot &s : slots) {
 			int k = s.id.load(std::memory_order_acquire);
 			if (k == 0)
@@ -47,29 +57,22 @@ template <typename Wrapper> class perf_user_ringbuf_registry {
 					std::memory_order_acquire);
 			if (k != 0 && k != key)
 				continue;
-			if (Wrapper *w = s.rb.load(std::memory_order_acquire))
+			if (Handle *w = s.rb.load(std::memory_order_acquire))
 				return w;
-			Wrapper *cand = factory();
+			Handle *cand = factory(err_out);
 			if (!cand)
 				return nullptr;
-			Wrapper *exp = nullptr;
+			Handle *exp = nullptr;
 			if (s.rb.compare_exchange_strong(
 				    exp, cand, std::memory_order_acq_rel,
 				    std::memory_order_acquire))
 				return cand;
-			delete cand;
+			release(cand);
 			return exp;
 		}
+		if (err_out)
+			*err_out = -ENOMEM;
 		return nullptr;
-	}
-
-	void clear() noexcept
-	{
-		for (slot &s : slots) {
-			delete s.rb.exchange(nullptr,
-					     std::memory_order_acq_rel);
-			s.id.store(0, std::memory_order_release);
-		}
 	}
 };
 
@@ -107,11 +110,10 @@ class perf_event_array_kernel_user_impl {
 
 	int map_get_next_key(const void *key, void *next_key);
 
-	struct user_ringbuffer_wrapper *
-	ensure_current_map_user_ringbuf(int *err_out = nullptr);
+	::user_ring_buffer *
+	ensure_current_map_user_ringbuf(int *err_out = nullptr) noexcept;
 	// Returns 0, or a negative errno.
 	int output_data_into_kernel(const void *buf, size_t size);
-	int get_user_ringbuf_fd();
 };
 
 // Create a bpf program that will check if the user_ringbuf has data and copy
