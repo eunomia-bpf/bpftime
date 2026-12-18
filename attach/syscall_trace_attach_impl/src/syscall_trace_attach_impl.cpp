@@ -134,14 +134,21 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 #endif
 	SPDLOG_DEBUG("Syscall callback {} {} {} {} {} {} {}", sys_nr, arg1,
 		     arg2, arg3, arg4, arg5, arg6);
-	// Keep the std::function target within its small-object buffer. A syscall
-	// can be issued while libc holds its malloc lock, so allocating here would
-	// recursively enter malloc and deadlock the target process.
-	struct override_state {
+	// Store the override callback as a trivial (fn, ctx) pair: a syscall can
+	// run while libc holds its malloc lock, so neither constructing the
+	// callback nor touching the TLS slot may allocate or call __cxa_thread_atexit.
+	struct syscall_override_state {
 		bool is_overrided = false;
 		uint64_t user_ret = 0;
 		uint64_t user_ret_ctx = 0;
 	} override_state;
+	constexpr auto set_override_return = [](void *raw, uint64_t ctx,
+						uint64_t v) noexcept {
+		auto *state = static_cast<syscall_override_state *>(raw);
+		state->is_overrided = true;
+		state->user_ret = v;
+		state->user_ret_ctx = ctx;
+	};
 	auto run_callback = [](syscall_trace_attach_entry *prog,
 			       const auto &ctx) noexcept {
 		auto ctx_copy = ctx;
@@ -281,13 +288,8 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	if (run_enter) {
 		int *const errp = &errno;
 		const int saved_errno = *errp;
-		curr_thread_override_return_callback =
-			override_return_set_callback([state = &override_state](
-						     uint64_t ctx, uint64_t v) {
-				state->is_overrided = true;
-				state->user_ret = v;
-				state->user_ret_ctx = ctx;
-			});
+		curr_thread_override_return_callback = { set_override_return,
+							 &override_state };
 		run_enter_callbacks(sys_enter_callbacks[sys_nr]);
 		run_enter_callbacks(global_enter_callbacks);
 		curr_thread_override_return_callback.reset();
@@ -313,13 +315,8 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	if (run_exit) {
 		int *const errp = &errno;
 		const int saved_errno = *errp;
-		curr_thread_override_return_callback =
-			override_return_set_callback([state = &override_state](
-						     uint64_t ctx, uint64_t v) {
-				state->is_overrided = true;
-				state->user_ret = v;
-				state->user_ret_ctx = ctx;
-			});
+		curr_thread_override_return_callback = { set_override_return,
+							 &override_state };
 		run_exit_callbacks(sys_exit_callbacks[sys_nr], ret);
 		run_exit_callbacks(global_exit_callbacks, ret);
 		curr_thread_override_return_callback.reset();

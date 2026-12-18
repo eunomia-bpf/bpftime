@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <functional>
 #include <optional>
+#include <type_traits>
 #include "attach_private_data.hpp"
 namespace bpftime
 {
@@ -39,7 +40,29 @@ struct MapBasicInfo {
 	void *extra_buffer;
 	uint64_t max_thread_count;
 };
-using override_return_set_callback = std::function<void(uint64_t, uint64_t)>;
+struct override_return_set_callback {
+	void (*fn)(void *, uint64_t, uint64_t) noexcept = nullptr;
+	void *ctx = nullptr;
+
+	constexpr bool has_value() const noexcept
+	{
+		return fn != nullptr;
+	}
+	constexpr explicit operator bool() const noexcept
+	{
+		return fn != nullptr;
+	}
+	constexpr void reset() noexcept
+	{
+		fn = nullptr;
+		ctx = nullptr;
+	}
+	void operator()(uint64_t ctx_val, uint64_t value) const noexcept
+	{
+		fn(ctx, ctx_val, value);
+	}
+};
+static_assert(std::is_trivially_destructible_v<override_return_set_callback>);
 
 // Per-variable initial-exec TLS on Linux (excluding nvcc device passes): keeps
 // hot callback counters off __tls_get_addr (which can re-enter libc malloc)
@@ -51,11 +74,12 @@ using override_return_set_callback = std::function<void(uint64_t, uint64_t)>;
 #define BPFTIME_ATTACH_TLS_IE
 #endif
 
-// Used by filter to record the return value
-// Use inline thread_local to ensure ODR
+// Used by filter to record the return value.
+// Kept trivially destructible and constinit so no TU emits __cxa_thread_atexit
+// (which allocates via libc calloc on first thread touch).
 BPFTIME_ATTACH_TLS_IE
-inline thread_local std::optional<override_return_set_callback>
-	curr_thread_override_return_callback;
+inline constinit thread_local override_return_set_callback
+	curr_thread_override_return_callback{};
 // Function address exposed while an attach callback is running.
 BPFTIME_ATTACH_TLS_IE
 inline thread_local uintptr_t current_thread_attach_func_ip = 0;
@@ -202,9 +226,8 @@ inline uint64_t bpftime_set_retval(uint64_t value) noexcept
 		ctx->override_return(0, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback.has_value() &&
-	    *curr_thread_override_return_callback) {
-		(*curr_thread_override_return_callback)(0, value);
+	if (curr_thread_override_return_callback) {
+		curr_thread_override_return_callback(0, value);
 	} else {
 		spdlog::error(
 			"Called bpftime_set_retval, but no retval callback was set");
@@ -223,11 +246,10 @@ inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept
 		signal_ctx->override_return(ctx, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback.has_value() &&
-	    *curr_thread_override_return_callback) {
+	if (curr_thread_override_return_callback) {
 		spdlog::debug("Overriding return value for ctx {:x} with {}",
 			      ctx, value);
-		(*curr_thread_override_return_callback)(ctx, value);
+		curr_thread_override_return_callback(ctx, value);
 	} else {
 		spdlog::error(
 			"Called bpftime_override_return, but no retval callback was set");

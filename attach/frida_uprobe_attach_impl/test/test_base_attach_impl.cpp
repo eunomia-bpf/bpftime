@@ -35,8 +35,11 @@ TEST_CASE("Test bpftime_set_retval")
 	curr_thread_override_return_callback.reset();
 	REQUIRE(bpftime_set_retval(0) == static_cast<uint64_t>(-EINVAL));
 	bool called = false;
-	curr_thread_override_return_callback = [&](uint64_t, uint64_t) {
-		called = true;
+	curr_thread_override_return_callback = {
+		[](void *p, uint64_t, uint64_t) noexcept {
+			*static_cast<bool *>(p) = true;
+		},
+		&called,
 	};
 	REQUIRE(bpftime_set_retval(0) == 0);
 	REQUIRE(called);
@@ -49,8 +52,11 @@ TEST_CASE("Test bpftime_override_return")
 		static_cast<uint64_t>(-EINVAL));
 
 	bool called = false;
-	curr_thread_override_return_callback = [&](uint64_t, uint64_t) {
-		called = true;
+	curr_thread_override_return_callback = {
+		[](void *p, uint64_t, uint64_t) noexcept {
+			*static_cast<bool *>(p) = true;
+		},
+		&called,
 	};
 	REQUIRE(bpftime_override_return(0, 0) == 0);
 	REQUIRE(called);
