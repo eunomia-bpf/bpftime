@@ -14,10 +14,13 @@ namespace attach
 // address
 class frida_internal_attach_entry {
 	void *function;
-	GumInterceptor *interceptor;
+	GumInterceptor *interceptor = nullptr;
 	std::vector<frida_attach_entry *> user_attaches;
 	GumInvocationListener *uprobe_listener = nullptr;
 	GumInvocationListener *uretprobe_listener = nullptr;
+	// Set only after gum_interceptor_replace succeeds, so the destructor
+	// reverts exactly the entries it replaced.
+	bool is_replaced = false;
 
 	friend class frida_attach_impl;
 
@@ -29,7 +32,9 @@ class frida_internal_attach_entry {
 	override_return_set_callback override_return_callback;
 
 	bool has_override() const;
-	void ensure_listener(int attach_type);
+	int ensure_listener(int attach_type);
+	// Runs the failable Frida listener/replace setup after construction.
+	int init(int basic_attach_type);
 	void run_filter_callback(const pt_regs &regs) const;
 	void iterate_uprobe_callbacks(const pt_regs &regs) const;
 	void iterate_uretprobe_callbacks(const pt_regs &regs) const;
@@ -38,9 +43,9 @@ class frida_internal_attach_entry {
 	frida_internal_attach_entry &
 	operator=(const frida_internal_attach_entry &) = delete;
 	~frida_internal_attach_entry();
-	frida_internal_attach_entry(void *function, int basic_attach_type,
+	frida_internal_attach_entry(void *function,
 				    GumInterceptor *interceptor);
-	frida_internal_attach_entry(frida_internal_attach_entry &&) = default;
+	frida_internal_attach_entry(frida_internal_attach_entry &&) = delete;
 };
 } // namespace attach
 } // namespace bpftime
