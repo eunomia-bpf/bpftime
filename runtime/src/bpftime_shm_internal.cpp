@@ -631,7 +631,7 @@ bool bpftime_shm::is_prog_fd(int fd) const
 // (BPF_LD|BPF_IMM|BPF_DW opcode 0x18, src BPF_PSEUDO_MAP_FD=1 or
 // BPF_PSEUDO_MAP_VALUE=2, map fd in imm) already persisted in each loaded
 // program's shm instruction stream. Only called inside the syscall server
-// under deferred_map_close_mutex.
+// from syscall_context::handle_close().
 bool bpftime_shm::is_map_referenced_by_prog(int fd) const
 {
 	if (manager == nullptr || !is_map_fd(fd))

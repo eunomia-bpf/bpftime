@@ -5,7 +5,8 @@
  */
 #ifndef _SYSCALL_CONTEXT_HPP
 #define _SYSCALL_CONTEXT_HPP
-#include <set>
+#include "bpftime_config.hpp"
+#include <array>
 #include <unordered_map>
 #if defined(__linux__)
 #include "linux/perf_event.h"
@@ -65,8 +66,8 @@ class syscall_context {
 	// Map fds the caller closed while a loaded program still references
 	// them. Their slot and fd number stay reserved until the last such
 	// program is closed, matching the kernel's program-held map reference.
-	std::mutex deferred_map_close_mutex;
-	std::set<int> deferred_map_closes;
+	std::array<std::atomic<uint64_t>, MAX_MAX_FD_COUNT / 64>
+		deferred_map_closes{};
 	bool original_functions_resolved_ = false;
 	bool init_original_functions() noexcept
 	{
@@ -146,7 +147,6 @@ class syscall_context {
 	long handle_map_delete(int fd, const void *key);
 	void release_map_in_map_refs(int outer_fd);
 	void release_owned_map_fd(int fd);
-	void release_unreferenced_deferred_maps();
 
     public:
 	// enable mock the syscall behavior in userspace
