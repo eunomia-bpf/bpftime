@@ -766,6 +766,7 @@ extern "C" int bpftime_import_global_shm_from_json(const char *filename)
 {
 	if (!bpftime_global_shm_is_initialized()) {
 		SPDLOG_ERROR("Global shared memory is not initialized");
+		errno = ENODEV;
 		return -1;
 	}
 	return bpftime::bpftime_import_shm_from_json(
@@ -776,6 +777,7 @@ extern "C" int bpftime_import_shm_handler_from_json(int fd, const char *text)
 {
 	if (!bpftime_global_shm_is_initialized()) {
 		SPDLOG_ERROR("Global shared memory is not initialized");
+		errno = ENODEV;
 		return -1;
 	}
 	return bpftime::bpftime_import_shm_handler_from_json(
