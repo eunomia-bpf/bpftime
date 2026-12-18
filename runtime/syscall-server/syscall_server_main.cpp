@@ -224,6 +224,12 @@ static bool initialize_ctx() noexcept
 		tls_initializing = 1;
 		try {
 			new (&context.ctx) syscall_context;
+			if (!context.ctx.original_functions_resolved()) {
+				tls_initializing = 0;
+				__atomic_store_n(&ctx_initialized, 3,
+						 __ATOMIC_RELEASE);
+				return false;
+			}
 			// Register after the logger is constructed, so interposed
 			// libc calls bypass both logging and the context before its
 			// dependencies are destroyed. In particular, the late SHM
@@ -704,11 +710,8 @@ int bpftime_syscall_server_prewarm() noexcept
 	// directly here would recurse (open -> handle_open -> try_startup).
 	if (!initialize_ctx())
 		return -1;
-	try {
-		context.ctx.try_startup();
-	} catch (...) {
+	if (!context.ctx.try_startup())
 		return -1;
-	}
 	return 0;
 }
 #endif

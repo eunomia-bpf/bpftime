@@ -45,7 +45,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
-#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <vector>
@@ -411,7 +410,9 @@ bool syscall_context::mock_active_for_current_thread() const noexcept
 
 syscall_context::syscall_context()
 {
-	init_original_functions();
+	original_functions_resolved_ = init_original_functions();
+	if (!original_functions_resolved_)
+		return;
 	enable_mock.store(false, std::memory_order_relaxed);
 	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
 	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
@@ -543,7 +544,7 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-void syscall_context::initialize_cuda()
+bool syscall_context::initialize_cuda()
 {
 	SPDLOG_INFO("Initializing CUDA at syscall-server side");
 	initializing_cuda.store(true, std::memory_order_release);
@@ -558,14 +559,14 @@ void syscall_context::initialize_cuda()
 		SPDLOG_ERROR(
 			"Unable to initialize CUDA from syscall server side: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to initialize CUDA from syscall server side");
+		return false;
 	}
-	SPDLOG_INFO("CUDA initialized at syscall server side");
+	SPDLOG_INFO("CUDA initialized at syscall-server side");
+	return true;
 }
 #endif
 
-void syscall_context::try_startup()
+bool syscall_context::try_startup()
 {
 	++mock_disable_depth;
 	struct mock_disable_guard {
@@ -574,13 +575,12 @@ void syscall_context::try_startup()
 			--mock_disable_depth;
 		}
 	} guard;
-	try {
-		start_up(*this);
-	} catch (...) {
+	if (start_up(*this) != 0) {
 		enable_mock_after_initialized.store(false,
 						    std::memory_order_relaxed);
-		throw;
+		return false;
 	}
+	return true;
 }
 
 int syscall_context::handle_close(int fd)
@@ -588,7 +588,8 @@ int syscall_context::handle_close(int fd)
 	if (!mock_active_for_current_thread())
 		return orig_close_fn(fd);
 	SPDLOG_DEBUG("Calling mocked close");
-	try_startup();
+	if (!try_startup())
+		return orig_close_fn(fd);
 	{
 		std::lock_guard lock(deferred_map_close_mutex);
 		if (deferred_map_closes.count(fd)) {
@@ -669,7 +670,8 @@ int syscall_context::handle_openat(int fd, const char *file, int oflag,
 {
 	if (!mock_active_for_current_thread())
 		return openat_with_map_files_fallback(fd, file, oflag, mode);
-	try_startup();
+	if (!try_startup())
+		return openat_with_map_files_fallback(fd, file, oflag, mode);
 	auto path = resolve_filename_and_fd_to_full_path(fd, file);
 	if (!path) {
 		SPDLOG_WARN("Failed to resolve fd={}/file=`{}`", fd, file);
@@ -694,7 +696,8 @@ int syscall_context::handle_open(const char *file, int oflag,
 	if (!mock_active_for_current_thread())
 		return open_with_map_files_fallback(file, oflag, mode);
 	SPDLOG_DEBUG("Calling mocked open");
-	try_startup();
+	if (!try_startup())
+		return open_with_map_files_fallback(file, oflag, mode);
 	if (auto real_path = resolve_redirected_path(
 		    std::filesystem::path(file),
 		    (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
@@ -853,7 +856,9 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return orig_syscall_fn(__NR_bpf, (long)cmd,
 				       (long)(uintptr_t)attr, (long)size);
 	}
-	try_startup();
+	if (!try_startup())
+		return orig_syscall_fn(__NR_bpf, (long)cmd,
+				       (long)(uintptr_t)attr, (long)size);
 	errno = 0;
 	// The kernel copies min(size, sizeof(*attr)) bytes of the user pointer
 	// into a zeroed bpf_attr, so a NULL pointer faults only for a non-zero
@@ -1287,7 +1292,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				auto result = verifier::verify_ebpf_program(
 					(uint64_t *)(uintptr_t)attr->insns,
 					(size_t)attr->insn_cnt,
-					simple_section_name.value());
+					*simple_section_name);
 				if (result.has_value()) {
 					auto message = fmt_lib::format(
 						"{}{}",
@@ -1482,12 +1487,17 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return -1;
 		}
 		std::vector<uint8_t> mem(in, in + in_size);
-		const auto &handler = std::get<bpftime::bpf_prog_handler>(
-			bpftime::shm_holder.global_shared_memory.get_handler(
-				prog_fd));
-		bpftime::bpftime_prog prog(handler.insns.data(),
-					   handler.insns.size(),
-					   handler.name.c_str());
+		const auto *handler =
+			std::get_if<bpftime::bpf_prog_handler>(
+				&bpftime::shm_holder.global_shared_memory
+					 .get_handler(prog_fd));
+		if (handler == nullptr) {
+			errno = EINVAL;
+			return -1;
+		}
+		bpftime::bpftime_prog prog(handler->insns.data(),
+					   handler->insns.size(),
+					   handler->name.c_str());
 		prog.set_prog_fd(prog_fd);
 		if (bpftime::load_prog_and_helpers(
 			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {
@@ -1584,7 +1594,11 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 				       (uint64_t)(uintptr_t)attr, (uint64_t)pid,
 				       (uint64_t)cpu, (uint64_t)group_fd,
 				       (uint64_t)flags);
-	try_startup();
+	if (!try_startup())
+		return orig_syscall_fn(__NR_perf_event_open,
+				       (uint64_t)(uintptr_t)attr, (uint64_t)pid,
+				       (uint64_t)cpu, (uint64_t)group_fd,
+				       (uint64_t)flags);
 	if ((int)attr->type == determine_uprobe_perf_type()) {
 		if (run_with_kernel) {
 			SPDLOG_INFO(
@@ -1741,7 +1755,8 @@ void *syscall_context::handle_mmap(void *addr, size_t length, int prot,
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_mmap_fn(addr, length, prot, flags, fd, offset);
-	try_startup();
+	if (!try_startup())
+		return orig_mmap_fn(addr, length, prot, flags, fd, offset);
 	SPDLOG_DEBUG("Called normal mmap");
 	return handle_mmap64(addr, length, prot, flags, fd, offset);
 }
@@ -1753,7 +1768,8 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_mmap64_fn(addr, length, prot, flags, fd, offset);
-	try_startup();
+	if (!try_startup())
+		return orig_mmap64_fn(addr, length, prot, flags, fd, offset);
 	SPDLOG_DEBUG("Calling mocked mmap64");
 	if (fd != -1 && bpftime_is_ringbuf_map(fd)) {
 		SPDLOG_DEBUG("Entering mmap64 handling for ringbuf fd: {}", fd);
@@ -1828,7 +1844,8 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		return orig_ioctl_fn(fd, req, data);
 	}
 	SPDLOG_DEBUG("Calling mocked ioctl..");
-	try_startup();
+	if (!try_startup())
+		return orig_ioctl_fn(fd, req, data);
 	int res;
 	if (req == PERF_EVENT_IOC_ENABLE) {
 		SPDLOG_DEBUG("Enabling perf event {}", fd);
@@ -1889,7 +1906,8 @@ int syscall_context::handle_epoll_create1(int flags)
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_epoll_create1_fn(flags);
-	try_startup();
+	if (!try_startup())
+		return orig_epoll_create1_fn(flags);
 	int fd = orig_epoll_create1_fn(flags);
 	if (fd < 0)
 		return fd;
@@ -1908,7 +1926,8 @@ int syscall_context::handle_epoll_ctl(int epfd, int op, int fd,
 	if (!mock_enabled_for_current_thread() || run_with_kernel ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_epoll_ctl_fn(epfd, op, fd, evt);
-	try_startup();
+	if (!try_startup())
+		return orig_epoll_ctl_fn(epfd, op, fd, evt);
 	if (op == EPOLL_CTL_ADD) {
 		if (bpftime_is_ringbuf_map(fd)) {
 			int err = bpftime_add_ringbuf_fd_to_epoll(fd, epfd,
@@ -1939,7 +1958,8 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
-	try_startup();
+	if (!try_startup())
+		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 	if (bpftime_is_epoll_handler(epfd)) {
 		using namespace std::chrono;
 		auto start = steady_clock::now();
@@ -1987,12 +2007,9 @@ int syscall_context::handle_munmap(void *addr, size_t size)
 	auto handle_mocked_munmap = [&]() {
 		if (auto itr = mocked_mmap_values.find((uintptr_t)addr);
 		    itr != mocked_mmap_values.end()) {
-			try {
-				SPDLOG_DEBUG(
-					"Handling munmap of mocked addr: {:x}, size {}",
-					(uintptr_t)addr, size);
-			} catch (...) {
-			}
+			SPDLOG_DEBUG(
+				"Handling munmap of mocked addr: {:x}, size {}",
+				(uintptr_t)addr, size);
 			mocked_mmap_values.erase(itr);
 			return true;
 		}
@@ -2004,7 +2021,8 @@ int syscall_context::handle_munmap(void *addr, size_t size)
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_munmap_fn(addr, size);
-	try_startup();
+	if (!try_startup())
+		return orig_munmap_fn(addr, size);
 	if (handle_mocked_munmap())
 		return 0;
 	return orig_munmap_fn(addr, size);
@@ -2015,7 +2033,8 @@ FILE *syscall_context::handle_fopen(const char *pathname, const char *flags)
 	if (!mock_active_for_current_thread())
 		return fopen_with_map_files_fallback(pathname, flags);
 	SPDLOG_DEBUG("Calling mocked fopen");
-	try_startup();
+	if (!try_startup())
+		return fopen_with_map_files_fallback(pathname, flags);
 	if (auto real_path =
 		    resolve_redirected_path(
 		    std::filesystem::path(pathname),
@@ -2038,7 +2057,9 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
 		return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				       (long)flags);
-	try_startup();
+	if (!try_startup())
+		return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
+				       (long)flags);
 	if (bpftime_is_map_fd(oldfd)) {
 		if (newfd >= 0 && oldfd != newfd)
 			bpftime_local_epoll_on_fd_close(newfd);
@@ -2060,7 +2081,8 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 	    !bpftime_is_map_fd(fd)) {
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 	}
-	try_startup();
+	if (!try_startup())
+		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 	for (;;) {
 		int newfd = (int)orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 		if (newfd < 0)
@@ -2085,7 +2107,9 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 		return orig_syscall_fn(__NR_memfd_create, (long)name,
 				       (long)flags);
 	}
-	try_startup();
+	if (!try_startup())
+		return orig_syscall_fn(__NR_memfd_create, (long)name,
+				       (long)flags);
 #if defined(__linux__) && defined(__NR_memfd_create)
 	// Back the mocked fd with a real kernel memfd so that ftruncate,
 	// write, read and MAP_SHARED mmap keep their native semantics.

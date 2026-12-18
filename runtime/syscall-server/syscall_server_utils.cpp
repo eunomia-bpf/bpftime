@@ -49,7 +49,8 @@ namespace bpftime
 {
 struct syscall_server_startup_state {
 	std::once_flag once;
-	std::exception_ptr exception;
+	// Negative errno-style code records the one-time startup failure.
+	int startup_result = 0;
 	std::string shm_name;
 	pid_t owner_pid = -1;
 	bool owns_shm = false;
@@ -437,99 +438,103 @@ static void remove_syscall_server_global_shm() noexcept
 		}
 		return;
 	}
-	if (getpid() != startup_state().owner_pid) {
-		try {
-			shm_holder.global_shared_memory
-				.remove_pid_from_alive_syscall_server_set(
-					getpid());
-		} catch (...) {
-		}
-		return;
-	}
-	if (!startup_state().owns_shm) {
-		try {
-			shm_holder.global_shared_memory
-				.remove_pid_from_alive_syscall_server_set(
-					getpid());
-		} catch (...) {
-		}
+	// Non-owners/non-creators only detach bookkeeping; the PID set is lock-free.
+	if (getpid() != startup_state().owner_pid ||
+	    !startup_state().owns_shm) {
+		shm_holder.global_shared_memory
+			.remove_pid_from_alive_syscall_server_set(getpid());
 		return;
 	}
 	shm_lifecycle_lock lifecycle_lock(startup_state().shm_name.c_str());
-	try {
+	shm_holder.global_shared_memory
+		.remove_pid_from_alive_syscall_server_set(getpid());
+
+	if (has_other_alive_syscall_server(-1)) {
+		return;
+	}
+
+	bool has_alive_agent = false;
+	bool agent_snapshot_ok =
 		shm_holder.global_shared_memory
-			.remove_pid_from_alive_syscall_server_set(getpid());
-
-		if (has_other_alive_syscall_server(-1)) {
-			return;
-		}
-
-		bool has_alive_agent = false;
-		bool agent_snapshot_ok =
-			shm_holder.global_shared_memory
-				.iterate_all_pids_in_alive_agent_set([&](int pid) {
-					if (has_alive_agent) {
-						return;
-					}
-					if (pid_is_alive(pid)) {
-						has_alive_agent = true;
-					}
-				});
-		if (!agent_snapshot_ok) {
-			return;
-		}
-		if (has_alive_agent) {
-			return;
-		}
+			.iterate_all_pids_in_alive_agent_set([&](int pid) {
+				if (has_alive_agent) {
+					return;
+				}
+				if (pid_is_alive(pid)) {
+					has_alive_agent = true;
+				}
+			});
+	if (!agent_snapshot_ok || has_alive_agent) {
+		return;
+	}
+	// Boost remove() is the only throwing call in this noexcept handler.
+	try {
 		boost::interprocess::shared_memory_object::remove(
 			startup_state().shm_name.c_str());
 	} catch (...) {
 	}
 }
 
-static bool initialize_global_shm_with_ownership()
+// 1 = created the segment, 0 = attached to an existing one, negative = error.
+// The Boost open is the one remaining throwing boundary here.
+static int initialize_global_shm_with_ownership()
 {
 	try {
 		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-		return true;
+		return 1;
 	} catch (const boost::interprocess::interprocess_exception &error) {
 		if (error.get_error_code() !=
 		    boost::interprocess::already_exists_error) {
+			SPDLOG_ERROR("Failed to create shared memory: {}",
+				     error.what());
 			boost::interprocess::shared_memory_object::remove(
 				startup_state().shm_name.c_str());
-			throw;
+			return -EIO;
 		}
-	} catch (...) {
+	} catch (const std::exception &error) {
+		SPDLOG_ERROR("Failed to create shared memory: {}",
+			     error.what());
 		boost::interprocess::shared_memory_object::remove(
 			startup_state().shm_name.c_str());
-		throw;
+		return -EIO;
 	}
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
-	return false;
+	try {
+		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
+	} catch (const std::exception &error) {
+		SPDLOG_ERROR("Failed to open shared memory: {}", error.what());
+		return -EIO;
+	}
+	return 0;
 }
 
-void start_up(syscall_context &ctx)
+int start_up(syscall_context &ctx)
 {
 	std::call_once(startup_state().once, [&ctx]() {
+		// Residual Boost/verifier allocations become a stored error code.
 		try {
 			SPDLOG_INFO("Starting syscall server..");
-			auto runtime_config = construct_runtime_config_from_env();
+			auto runtime_config =
+				construct_runtime_config_from_env();
 			SPDLOG_INFO("Initialize syscall server");
 
 			startup_state().shm_name = get_global_shm_name();
 			startup_state().owner_pid = getpid();
 			shm_lifecycle_lock lifecycle_lock(
 				startup_state().shm_name.c_str());
-			const bool created_shm =
+			const int shm_ownership =
 				initialize_global_shm_with_ownership();
+			if (shm_ownership < 0) {
+				startup_state().startup_result = shm_ownership;
+				return;
+			}
 			// Only the segment creator — or a loader reclaiming a
 			// stale segment left by a crashed/SIGKILL'd server with
 			// no other live syscall-server PID — may reset handlers.
 			// Removing the segment at exit stays with its creator.
 			const bool owns_session =
-				created_shm ||
+				shm_ownership == 1 ||
 				!has_other_alive_syscall_server(getpid());
-			startup_state().owns_shm = created_shm;
+			startup_state().owns_shm = shm_ownership == 1;
 			std::atexit(remove_syscall_server_global_shm);
 			if (!shm_holder.global_shared_memory
 				     .add_pid_into_alive_syscall_server_set(
@@ -539,7 +544,10 @@ void start_up(syscall_context &ctx)
 				startup_state().owns_shm = false;
 			}
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-			ctx.initialize_cuda();
+			if (!ctx.initialize_cuda()) {
+				startup_state().startup_result = -EIO;
+				return;
+			}
 #endif
 			if (owns_session) {
 				shm_holder.global_shared_memory
@@ -590,11 +598,11 @@ void start_up(syscall_context &ctx)
 			SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
 			SPDLOG_INFO("bpftime-syscall-server started");
 		} catch (...) {
-			startup_state().exception = std::current_exception();
+			SPDLOG_ERROR("syscall server startup failed");
+			startup_state().startup_result = -EIO;
 		}
 	});
-	if (startup_state().exception)
-		std::rethrow_exception(startup_state().exception);
+	return startup_state().startup_result;
 }
 
 /*

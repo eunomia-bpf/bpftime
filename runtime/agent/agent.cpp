@@ -141,15 +141,12 @@ static void install_agent_bootstrap_logger() noexcept
 static void reset_syscall_trace_global() noexcept
 {
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
-	try {
-		// Clear the instance first and keep the original syscall entry
-		// published: the text-segment trampoline can still dispatch a
-		// syscall after this, and must run the original one then
-		// rather than throw or dereference the freed instance.
-		bpftime::attach::global_syscall_trace_attach_impl.store(
-			nullptr, std::memory_order_release);
-	} catch (...) {
-	}
+	// Clear the instance first and keep the original syscall entry
+	// published: the text-segment trampoline can still dispatch a
+	// syscall after this, and must run the original one then
+	// rather than throw or dereference the freed instance.
+	bpftime::attach::global_syscall_trace_attach_impl.store(
+		nullptr, std::memory_order_release);
 #endif
 }
 
@@ -160,6 +157,8 @@ bpftime_agent_control(const gchar *data)
 	// External control entrypoint used to avoid loading multiple agent copies
 	// into the same target process (Frida typically loads via /proc/self/fd/*).
 	install_agent_bootstrap_logger();
+	// refresh_attach_session() may allocate (config strings) or start the IPC
+	// thread; keep this exported C boundary fail-open instead of terminating.
 	try {
 		(void)refresh_attach_session(data);
 	} catch (...) {
@@ -377,11 +376,8 @@ static void start_agent_ipc_server_once()
 			if (agent_ipc_thread.joinable())
 				agent_ipc_thread.detach();
 		});
-		try {
-			SPDLOG_INFO("agent ipc: listening (abstract) for pid {}",
-				    (int)getpid());
-		} catch (...) {
-		}
+		SPDLOG_INFO("agent ipc: listening (abstract) for pid {}",
+			    (int)getpid());
 	});
 #else
 	(void)0;
@@ -423,14 +419,12 @@ static int perform_detach()
 static void stop_syscall_dispatch_at_exit() noexcept
 {
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
-	try {
-		auto *impl =
-			bpftime::attach::global_syscall_trace_attach_impl.load(
-				std::memory_order_acquire);
-		if (impl != nullptr)
-			impl->dispatch_process_exit();
-	} catch (...) {
-	}
+	// dispatch_process_exit() is noexcept (callbacks catch internally).
+	auto *impl =
+		bpftime::attach::global_syscall_trace_attach_impl.load(
+			std::memory_order_acquire);
+	if (impl != nullptr)
+		impl->dispatch_process_exit();
 #endif
 	// libc and DSO teardown may issue mmap/munmap after the runtime shared
 	// memory has been destroyed. Stop dispatching BPF programs before those
@@ -451,11 +445,8 @@ static void quiesce_agent_for_process_exit() noexcept
 	stop_syscall_dispatch_at_exit();
 	if (global_ctx_constructed.load(std::memory_order_acquire) &&
 	    bpftime_global_shm_is_initialized()) {
-		try {
-			shm_holder.global_shared_memory
-				.remove_pid_from_alive_agent_set(getpid());
-		} catch (...) {
-		}
+		shm_holder.global_shared_memory
+			.remove_pid_from_alive_agent_set(getpid());
 	}
 	__atomic_store_n(&initialized, AGENT_EXITING, __ATOMIC_SEQ_CST);
 	errno = saved_errno;
@@ -674,26 +665,17 @@ static void bpftime_agent_main_impl(const gchar *data,
 	auto init_fail = [&]() noexcept {
 		if (!claimed_initialization)
 			return;
-		try {
-			reset_syscall_trace_global();
-		} catch (...) {
-		}
+		reset_syscall_trace_global();
 		if (ctx_constructed) {
-			try {
-				ctx_holder.destroy();
-			} catch (...) {
-			}
+			// ~bpf_attach_ctx() is noexcept (watcher handled internally).
+			ctx_holder.destroy();
 			ctx_constructed = false;
 		}
 		global_ctx_constructed.store(false, std::memory_order_release);
 		agent_init_pid.store(0, std::memory_order_release);
 		if (recorded_alive_pid) {
-			try {
-				shm_holder.global_shared_memory
-					.remove_pid_from_alive_agent_set(
-						getpid());
-			} catch (...) {
-			}
+			shm_holder.global_shared_memory
+				.remove_pid_from_alive_agent_set(getpid());
 			recorded_alive_pid = false;
 		}
 		__atomic_store_n(&initialized, AGENT_UNINITIALIZED,
@@ -941,19 +923,13 @@ static void bpftime_agent_main_impl(const gchar *data,
 			}
 			__atomic_store_n(&initialized, AGENT_READY,
 					 __ATOMIC_SEQ_CST);
-			try {
-				SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
-			} catch (...) {
-			}
-			try {
-				if (failed_handlers > 0) {
-					SPDLOG_WARN(
-						"Attach finished with {} handler(s) not instantiated",
-						failed_handlers);
-				} else {
-					SPDLOG_INFO("Attach successfully");
-				}
-			} catch (...) {
+			SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
+			if (failed_handlers > 0) {
+				SPDLOG_WARN(
+					"Attach finished with {} handler(s) not instantiated",
+					failed_handlers);
+			} else {
+				SPDLOG_INFO("Attach successfully");
 			}
 		} catch (const std::exception &) {
 			init_fail();
@@ -983,6 +959,8 @@ static bool initialize_rocm_agent() noexcept
 
 static void finalize_rocm_agent() noexcept
 {
+	// perform_detach() still allocates while collecting links; this finalizer
+	// is noexcept, so swallow the failure instead of terminating the host.
 	try {
 		(void)perform_detach();
 	} catch (...) {
@@ -1056,16 +1034,14 @@ extern "C" int64_t syscall_callback(int64_t sys_nr, int64_t arg1, int64_t arg2,
 				    int64_t arg6, int64_t user_ip,
 				    int64_t user_sp, int64_t user_bp)
 {
-	try {
-		auto *impl =
-			bpftime::attach::global_syscall_trace_attach_impl.load(
-				std::memory_order_acquire);
-		if (impl != nullptr) {
-			return impl->dispatch_syscall(
-				sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
-				user_ip, user_sp, user_bp);
-		}
-	} catch (...) {
+	// dispatch_syscall() is noexcept (per-callback internal catch, atomics only).
+	auto *impl =
+		bpftime::attach::global_syscall_trace_attach_impl.load(
+			std::memory_order_acquire);
+	if (impl != nullptr) {
+		return impl->dispatch_syscall(
+			sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
+			user_ip, user_sp, user_bp);
 	}
 	if (orig_hooker != nullptr)
 		return orig_hooker(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
@@ -1085,10 +1061,8 @@ _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *hooker)
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;
 	gboolean val = FALSE;
-	try {
-		bpftime_agent_main_impl("", &val);
-		SPDLOG_INFO("Agent syscall trace setup exiting..");
-	} catch (...) {
-	}
+	// bpftime_agent_main_impl() fails open internally and never throws.
+	bpftime_agent_main_impl("", &val);
+	SPDLOG_INFO("Agent syscall trace setup exiting..");
 }
 #endif
