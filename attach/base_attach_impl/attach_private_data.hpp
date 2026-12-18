@@ -1,9 +1,9 @@
 #ifndef _BPFTIME_ATTACH_PRIVATE_DATA_HPP
 #define _BPFTIME_ATTACH_PRIVATE_DATA_HPP
 
+#include <cerrno>
 #include <string_view>
 #include "spdlog/spdlog.h"
-#include <stdexcept>
 namespace bpftime
 {
 namespace attach
@@ -20,13 +20,12 @@ struct attach_private_data {
 	{
 		SPDLOG_ERROR(
 			"Not implemented: attach_private_data::initialize_from_string");
-		throw std::runtime_error(
-			"Not implemented: attach_private_data::initialize_from_string");
+		return -ENOTSUP;
 	}
 	virtual std::string to_string() const
 	{
 		SPDLOG_ERROR("Not implemented: attach_private_data::to_string");
-		throw std::runtime_error("attach_private_data::to_string");
+		return "";
 	};
 };
 } // namespace attach

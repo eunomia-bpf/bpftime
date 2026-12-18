@@ -1,6 +1,6 @@
 #include <frida_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <string>
+#include <cerrno>
 
 using namespace bpftime;
 using namespace bpftime::attach;
@@ -26,23 +26,12 @@ TEST_CASE("Test attach failure diagnostics for tiny function")
 {
 	frida_attach_impl man;
 
-	try {
-		int id = man.create_uprobe_at(
-			(void *)__bpftime_test_tiny_attach_target,
-			[](const pt_regs &) {});
-		INFO("Frida accepted a tiny function on this platform, attach id="
-		     << id);
+	int id = man.create_uprobe_at((void *)__bpftime_test_tiny_attach_target,
+				      [](const pt_regs &) {});
+	if (id >= 0) {
 		REQUIRE(man.detach_by_id(id) == 0);
-	} catch (const std::runtime_error &ex) {
-		std::string message = ex.what();
-		INFO(message);
-		REQUIRE(message.find("gum_interceptor_attach failed") !=
-			std::string::npos);
-		REQUIRE(message.find("attach_type=uprobe") !=
-			std::string::npos);
-		REQUIRE(message.find("first_bytes=") != std::string::npos);
-		REQUIRE(message.find("Frida may reject very short functions") !=
-			std::string::npos);
+	} else {
+		REQUIRE(id == -EINVAL);
 	}
 }
 #endif

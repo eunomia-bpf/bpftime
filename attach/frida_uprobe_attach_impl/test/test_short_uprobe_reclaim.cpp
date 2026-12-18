@@ -4,7 +4,6 @@
 #include <cerrno>
 #include <array>
 #include <cstring>
-#include <stdexcept>
 
 using namespace bpftime::attach;
 
@@ -23,9 +22,9 @@ TEST_CASE("Unsupported empty markers leave host text unchanged",
 		__bpftime_test_empty_marker_target);
 	std::array<unsigned char, 8> original;
 	std::memcpy(original.data(), target, original.size());
-	REQUIRE_THROWS_AS(impl.create_uprobe_at(
-		(void *)__bpftime_test_empty_marker_target,
-		[](const bpftime::pt_regs &) {}), std::runtime_error);
+	REQUIRE(impl.create_uprobe_at(
+			(void *)__bpftime_test_empty_marker_target,
+			[](const bpftime::pt_regs &) {}) == -EINVAL);
 	REQUIRE(std::memcmp(original.data(), target, original.size()) == 0);
 	__bpftime_test_empty_marker_target();
 }

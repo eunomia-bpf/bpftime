@@ -38,21 +38,21 @@ class frida_attach_entry {
 		else
 			current_thread_attach_func_ip = 0;
 
-		if (std::holds_alternative<callback_variant>(callback)) {
+		if (const auto *direct_cb =
+			    std::get_if<callback_variant>(&callback)) {
 			SPDLOG_DEBUG(
 				"Run filter callback with original callback");
-			std::get<callback_index>(
-				std::get<callback_variant>(callback))(regs);
-		} else {
-			auto &ebpf_call_args =
-				std::get<ebpf_callback_args>(callback);
-
+			if (const auto *fn =
+				    std::get_if<callback_index>(direct_cb))
+				(*fn)(regs);
+		} else if (const auto *ebpf_call_args =
+			   std::get_if<ebpf_callback_args>(&callback)) {
 			SPDLOG_DEBUG(
 				"Run filter callback with ebpf callback function, type {}",
-				ebpf_call_args.attach_type);
+				ebpf_call_args->attach_type);
 			uint64_t ret = 0;
-			int err = ebpf_call_args.ebpf_cb((void *)&regs,
-							 sizeof(regs), &ret);
+			int err = ebpf_call_args->ebpf_cb((void *)&regs,
+							  sizeof(regs), &ret);
 			if (err < 0) {
 				SPDLOG_ERROR("Unable to run ebpf callback: {}",
 					     err);
