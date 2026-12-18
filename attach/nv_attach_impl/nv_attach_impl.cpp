@@ -160,6 +160,29 @@ resolve_ptxpass_library_path(const std::filesystem::path &baked,
 	}
 	return baked;
 }
+
+// Non-throwing PassConfig extraction: json::value() returns the default for
+// missing or mistyped fields, so malformed runner output cannot throw.
+void parse_pass_config(const nlohmann::json &json,
+		       ptxpass::pass_config::PassConfig &config)
+{
+	using string_vec = std::vector<std::string>;
+	config.name = json.value("name", std::string{});
+	config.description = json.value("description", std::string{});
+	config.attach_type = json.value("attach_type", 0);
+	config.parameters =
+		json.value("parameters", nlohmann::json::object());
+	config.validation =
+		json.value("validation", nlohmann::json::object());
+	nlohmann::json points =
+		json.value("attach_points", nlohmann::json::object());
+	if (!points.is_object())
+		points = nlohmann::json::object();
+	config.attach_points.includes =
+		points.value("includes", string_vec{});
+	config.attach_points.excludes =
+		points.value("excludes", string_vec{});
+}
 } // namespace
 
 // Exercised by the tests below; the picker itself stays internal.
@@ -750,19 +773,18 @@ nv_attach_impl::nv_attach_impl()
 		if (!output)
 			continue;
 
-		try {
-			auto json = nlohmann::json::parse(*output);
-			ptxpass::pass_config::from_json(json, config);
-			SPDLOG_INFO("Retrieved config of {}", path.c_str());
-			SPDLOG_DEBUG("Config {}", json.dump(4));
-			this->pass_configurations.emplace_back(
-				std::make_unique<pass_cfg_with_exec_path>(
-					path, config));
-		} catch (const std::exception &e) {
-			SPDLOG_ERROR(
-				"Unable to parse PTX pass config from {}: {}",
-				path.c_str(), e.what());
+		auto json = nlohmann::json::parse(*output, nullptr, false);
+		if (json.is_discarded() || !json.is_object()) {
+			SPDLOG_ERROR("Unable to parse PTX pass config from {}",
+				     path.c_str());
+			continue;
 		}
+		parse_pass_config(json, config);
+		SPDLOG_INFO("Retrieved config of {}", path.c_str());
+		SPDLOG_DEBUG("Config {}", json.dump(4));
+		this->pass_configurations.emplace_back(
+			std::make_unique<pass_cfg_with_exec_path>(path,
+								  config));
 	}
 	{
 		const char *provided_compiler_lib =
