@@ -15,6 +15,10 @@ class bpftime_ubpf_vm : public compat::bpftime_vm_impl {
 	~bpftime_ubpf_vm() override;
 	bpftime_ubpf_vm(const bpftime_ubpf_vm &) = delete;
 	bpftime_ubpf_vm &operator=(const bpftime_ubpf_vm &) = delete;
+	bool is_valid() const noexcept
+	{
+		return ubpf_vm != nullptr;
+	}
 	std::string get_error_message();
 	bool toggle_bounds_check(bool enable);
 	void register_error_print_callback(int (*fn)(FILE *, const char *,

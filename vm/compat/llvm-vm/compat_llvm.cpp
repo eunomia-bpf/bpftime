@@ -39,14 +39,13 @@ int bpftime_llvm_vm::exec(void *mem, size_t mem_len, uint64_t &bpf_return_value)
 
 std::vector<uint8_t> bpftime_llvm_vm::do_aot_compile(bool print_ir)
 {
-	std::optional<std::vector<uint8_t>> bytecode_optional =
-		bpftime::llvmbpf_vm::do_aot_compile(print_ir);
+	auto bytecode_optional = bpftime::llvmbpf_vm::do_aot_compile(print_ir);
 	if (bytecode_optional.has_value()) {
-		return bytecode_optional.value();
-	} else {
-		throw std::runtime_error(
-			"bpftime_llvm_vm::do_aot_compile: AOT compilation failed, bytecode_optional is empty.");
+		return std::move(*bytecode_optional);
 	}
+	SPDLOG_ERROR(
+		"bpftime_llvm_vm::do_aot_compile: AOT compilation failed, bytecode_optional is empty.");
+	return {};
 }
 
 std::optional<compat::precompiled_ebpf_function>
