@@ -1,0 +1,68 @@
+name: Kernel map selftests on bpftime
+
+# Builds the kernel's unmodified test_maps and runs each subtest in its own
+# process under the syscall server. Nightly; the summary lists subtests that
+# do not pass and the job fails only below the --min-passed floor.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/test-kernel-map-selftests.yml"
+      - ".github/script/run_kernel_map_tests.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  map-selftests:
+    if: github.event_name != 'schedule' || github.repository == 'eunomia-bpf/bpftime'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      KERNEL_TAG: v6.12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
+        with:
+          variant: kernel-map-selftests
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y binutils-dev libboost1.74-all-dev libelf-dev \
+            zlib1g-dev ninja-build libyaml-cpp-dev clang-15 libc6-dev-i386
+      - name: Build the syscall server
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
+          cmake --build build --target bpftime-syscall-server
+      - name: Fetch the kernel selftests
+        run: |
+          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
+            https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
+            '/tools/testing/selftests/bpf/*' '/tools/include/' \
+            '/tools/arch/x86/include/uapi/' '/tools/lib/' '/kernel/bpf/'
+      - name: Run test_maps on bpftime
+        # Raise the floor whenever another subtest passes; never lower it.
+        run: |
+          python3 .github/script/run_kernel_map_tests.py --kernel-src "$RUNNER_TEMP/linux" \
+            --clang clang-15 --libbpf build/libbpf \
+            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --workdir "$RUNNER_TEMP/kernel-map-tests" --min-passed 20 \
+            --output "$RUNNER_TEMP/kernel-map-tests.json"
+      - name: Upload the per-subtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-map-tests
+          path: ${{ runner.temp }}/kernel-map-tests.json
+          if-no-files-found: ignore
