@@ -89,6 +89,12 @@ jobs:
               sleep 5
             done
           }
+          # repo.openeuler.org and the mirrors its metalink hands out served
+          # the CI runners at a few KB/s on 2026-12-18, so these two install
+          # steps took one to two and a half hours; mirrors.aliyun.com
+          # served the same packages at MB/s.
+          sed -i -e 's#https\?://repo.openeuler.org#https://mirrors.aliyun.com/openeuler#g' \
+            -e '/^metalink=/d' -e '/^mirrorlist=/d' /etc/yum.repos.d/*.repo
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
       - uses: actions/checkout@v2
