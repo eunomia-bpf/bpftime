@@ -342,44 +342,6 @@ jobs:
           LD_PRELOAD="$SERVER" \
             "$HELPER"
 
-      - name: build runtime with mpk enable
-        if: matrix.container != 'openeuler-2403sp2'
-        run: |
-          # Keep the MPK configuration in its own build tree instead of
-          # deleting build/: ccache and the first build's objects stay warm.
-          cmake -Bbuild-mpk -DTEST_LCOV=ON -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_ENABLE_MPK=YES -DCMAKE_BUILD_TYPE=Debug -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          mkdir -p build-mpk/runtime/pos/include/proto/
-          mkdir -p build-mpk/runtime/pos/cuda_impl/proto/
-          ln -sf /usr/lib/llvm-*/include/clang-c/ /usr/include/ || true
-          ln -sf /usr/lib/llvm-*/lib/libclang.so /usr/lib || true
-          # Single authoritative test build. The prior tolerated warm-up plus
-          # commented sed workarounds masked build failures and duplicated the
-          # same target; this build now succeeds on its own.
-          cmake --build build-mpk --config Debug --target bpftime_runtime_tests -j$(nproc)
-      - name: test runtime with mpk
-        if: matrix.container != 'openeuler-2403sp2'
-        run: sh .github/script/run_with_backtrace.sh ./build-mpk/runtime/unit-test/bpftime_runtime_tests
-      - name: Generate runtime with mpk enable coverage (Ubuntu)
-        if: "matrix.container == 'ubuntu-2204'"
-        run: |
-          GCOV_BIN=$(command -v gcov-12 || command -v gcov-11 || command -v gcov || echo gcov)
-          lcov --capture --directory . --output-file coverage-runtime-mpk.info --gcov-tool "$GCOV_BIN"
-          lcov --remove coverage-runtime-mpk.info '/usr/*' --output-file coverage-runtime-mpk.info
-          lcov --list coverage-runtime-mpk.info
-      - name: Generate runtime with mpk enable coverage (Fedora)
-        if: "matrix.container == 'fedora-39'"
-        run: |
-          lcov --capture --directory . --output-file coverage-runtime-mpk.info
-          lcov --remove coverage-runtime-mpk.info '/usr/*' --output-file coverage-runtime-mpk.info
-          lcov --list coverage-runtime-mpk.info
-      - name: Upload runtime-mpk coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-runtime-mpk-${{matrix.container}}
-          include-hidden-files: false
-          path: |
-            ./coverage-runtime-mpk.info
-
       - uses: codecov/codecov-action@v4
         # Only the Ubuntu and Fedora legs generate coverage-runtime.info
         # (TEST_LCOV=ON plus an lcov capture step); the openEuler leg builds

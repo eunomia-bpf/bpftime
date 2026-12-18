@@ -58,26 +58,6 @@ extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 	SPDLOG_INFO("Global shm initialized");
 }
 
-extern "C" int bpftime_protect_open_write_window()
-{
-#if BPFTIME_ENABLE_MPK
-	if (global_shm_initialized.load(std::memory_order_acquire))
-		return bpftime::shm_holder.global_shared_memory
-			.open_mpk_write_window();
-#endif
-	return -1;
-}
-extern "C" void bpftime_protect_restore(int saved)
-{
-#if BPFTIME_ENABLE_MPK
-	if (global_shm_initialized.load(std::memory_order_acquire))
-		bpftime::shm_holder.global_shared_memory.restore_mpk_rights(
-			saved);
-#else
-	(void)saved;
-#endif
-}
-
 extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
@@ -148,23 +128,6 @@ namespace bpftime
 
 bpftime_shm_holder shm_holder;
 
-shm_write_window_guard::shm_write_window_guard()
-	: saved_rights(bpftime_protect_open_write_window()) {}
-shm_write_window_guard::shm_write_window_guard(const bpftime_shm &shm) {
-#if BPFTIME_ENABLE_MPK
-	saved_rights = shm.open_mpk_write_window();
-	instance = &shm;
-#else
-	(void)shm;
-#endif
-}
-shm_write_window_guard::~shm_write_window_guard() {
-#if BPFTIME_ENABLE_MPK
-	if (instance != nullptr) instance->restore_mpk_rights(saved_rights);
-	else
-#endif
-		bpftime_protect_restore(saved_rights);
-}
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
 {
@@ -341,7 +304,6 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 			    uint64_t addr, bool retprobe, size_t ref_ctr_off)
 {
-	shm_write_window_guard shm_window(*this);
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
 	SPDLOG_DEBUG(
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
@@ -358,7 +320,6 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
 {
-	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -377,7 +338,6 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
-	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -407,7 +367,6 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 
 int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 {
-	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -430,7 +389,6 @@ int bpftime_shm::add_software_perf_event(int cpu, int32_t sample_type,
 int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
-	shm_write_window_guard shm_window(*this);
 	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd,
 					    bpftime::bpf_perf_event_handler(
@@ -444,7 +402,6 @@ int bpftime_shm::configure_software_perf_event(int fd,
 					       bool is_freq, int target_pid,
 					       bool initially_enabled)
 {
-	shm_write_window_guard shm_window(*this);
 	if (!manager || !is_software_perf_event_handler_fd(fd))
 		return -EINVAL;
 	auto *handler =
@@ -476,7 +433,6 @@ int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
 int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 					    std::optional<uint64_t> cookie)
 {
-	shm_write_window_guard shm_window(*this);
 	SPDLOG_DEBUG("Try attaching prog fd {} to perf fd {}, with cookie = {}",
 		     bpf_fd, perf_fd, cookie.has_value());
 	if (cookie) {
@@ -502,7 +458,6 @@ int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
 
 int bpftime_shm::perf_event_enable(int fd) const
 {
-	shm_write_window_guard shm_window(*this);
 	if (!is_perf_fd(fd)) {
 		errno = ENOENT;
 		return -1;
@@ -514,7 +469,6 @@ int bpftime_shm::perf_event_enable(int fd) const
 
 int bpftime_shm::perf_event_disable(int fd) const
 {
-	shm_write_window_guard shm_window(*this);
 	if (!is_perf_fd(fd)) {
 		errno = ENOENT;
 		return -1;
@@ -683,7 +637,6 @@ int bpftime_shm::open_fake_fd()
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
-	shm_write_window_guard shm_window(*this);
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -703,7 +656,6 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 // add a bpf link fd
 int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 {
-	shm_write_window_guard shm_window(*this);
 	if (!args) {
 		errno = EINVAL;
 		return -1;
@@ -752,30 +704,6 @@ void bpftime_shm::close_fd(int fd)
 		manager->clear_id_at(fd, segment);
 	}
 }
-
-#if BPFTIME_ENABLE_MPK
-int bpftime_shm::open_mpk_write_window() const
-{
-	if (manager == nullptr || !is_mpk_init) {
-		return -1;
-	}
-	int saved = pkey_get(pkey);
-	if (saved > 0 && pkey_set(pkey, 0) == -1) {
-		SPDLOG_ERROR("pkey_set write window failed");
-	}
-	return saved;
-}
-
-void bpftime_shm::restore_mpk_rights(int saved) const
-{
-	if (saved <= 0 || manager == nullptr || !is_mpk_init) {
-		return;
-	}
-	if (pkey_set(pkey, saved) == -1) {
-		SPDLOG_ERROR("pkey_set restore failed");
-	}
-}
-#endif
 
 bool bpftime_shm::is_exist_fake_fd(int fd) const
 {
@@ -1072,22 +1000,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	}
 #endif
 
-#if BPFTIME_ENABLE_MPK
-	// init mpk key
-	pkey = pkey_alloc(0, PKEY_DISABLE_WRITE);
-	if (pkey == -1) {
-		SPDLOG_ERROR("pkey_alloc failed");
-		return;
-	}
-
-	// protect shm segment
-	if (pkey_mprotect(segment.get_address(), segment.get_size(),
-			  PROT_READ | PROT_WRITE, pkey) == -1) {
-		SPDLOG_ERROR("pkey_mprotect failed");
-		return;
-	}
-	is_mpk_init = true;
-#endif
 }
 
 int bpftime_shm::report_shm_exhaustion(int fd)
@@ -1114,7 +1026,6 @@ std::uint64_t bpftime_shm::read_epoch_seq() const noexcept
 
 std::uint64_t bpftime_shm::begin_new_session()
 {
-	shm_write_window_guard shm_window(*this);
 	if (!epoch_state) {
 		SPDLOG_WARN("begin_new_session: epoch_state missing");
 		reset_server_state();
@@ -1147,7 +1058,6 @@ int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
 int bpftime_shm::add_bpf_map(int fd, const char *name,
 			     bpftime::bpf_map_attr attr)
 {
-	shm_write_window_guard shm_window(*this);
 	bool fd_self_allocated = false;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
@@ -1190,7 +1100,6 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
-	shm_write_window_guard shm_window(*this);
 	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)). Without this
 	// guard the source slot would be treated as the slot to replace,
 	// freeing the live map through map_free() and then rebuilding a
@@ -1294,7 +1203,6 @@ bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 void bpftime_shm::set_runtime_config(struct runtime_config &&config)
 {
 	bpftime_set_probe_read_window_config(config);
-	shm_write_window_guard shm_window(*this);
 	if (runtime_config == nullptr) {
 		SPDLOG_INFO(
 			"global runtime_config is nullptr, set current process config");
@@ -1339,7 +1247,6 @@ std::optional<void *>
 bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
 						int *err_out) const
 {
-	shm_write_window_guard shm_window(*this);
 	if (!is_software_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected {} to be an perf event fd", fd);
 		if (err_out)
@@ -1355,7 +1262,6 @@ bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
-	shm_write_window_guard shm_window(*this);
 	int fd = open_fake_fd();
 	if (fd < 0) {
 		SPDLOG_ERROR("Unable to allocate id for custom perf event: {}",
@@ -1462,10 +1368,6 @@ bpftime::bpftime_shm::~bpftime_shm()
 	epoch_state = nullptr;
 	vcpu_locks = nullptr;
 	async_tail_call_ring = nullptr;
-#if BPFTIME_ENABLE_MPK
-	is_mpk_init = false;
-	pkey = 0;
-#endif
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
@@ -1496,7 +1398,6 @@ bpftime::bpftime_shm::~bpftime_shm()
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 {
-	shm_write_window_guard shm_window(*this);
 	if (injected_pids == nullptr) {
 		return true;
 	}
@@ -1504,7 +1405,6 @@ bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 }
 bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 {
-	shm_write_window_guard shm_window(*this);
 	if (injected_pids == nullptr) {
 		return true;
 	}
@@ -1523,7 +1423,6 @@ bool bpftime_shm::iterate_all_pids_in_alive_agent_set(
 
 bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 {
-	shm_write_window_guard shm_window(*this);
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
@@ -1532,7 +1431,6 @@ bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 
 bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)
 {
-	shm_write_window_guard shm_window(*this);
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}

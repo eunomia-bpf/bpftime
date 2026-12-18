@@ -248,7 +248,6 @@ auto call_with_context_debug(spdlog::format_string_t<Args...> fmt, F &&f,
 {
 	if (!initialize_ctx())
 		return fallback();
-	bpftime::shm_write_window_guard shm_window;
 	safe_spdlog_debug(fmt, std::forward<Args>(args)...);
 	return handle_exceptions(std::forward<F>(f),
 				 std::forward<Fallback>(fallback));

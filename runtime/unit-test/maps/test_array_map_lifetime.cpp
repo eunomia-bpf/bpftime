@@ -17,8 +17,6 @@ TEST_CASE("Array backing survives fd close and reuse", "[array_lifetime]")
 	REQUIRE(bpftime_maps_create(fd, "retained", attr) == fd);
 	auto &shm = shm_holder.global_shared_memory;
 	{
-		// Direct implementation access bypasses the public API's MPK window.
-		shm_write_window_guard window(shm);
 		auto retained = shm.retain_array_map(fd);
 		REQUIRE(retained);
 		uint32_t key = 0;

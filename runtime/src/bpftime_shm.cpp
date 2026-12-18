@@ -278,7 +278,6 @@ void *bpftime_get_ringbuf_producer_page(int ringbuf_fd)
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 {
-	shm_write_window_guard shm_window;
 	auto *impl = get_ringbuf_impl_or_einval(fd);
 	return impl ? impl->reserve(size, fd) : nullptr;
 }
@@ -295,7 +294,6 @@ uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
 
 void bpftime_ringbuf_submit(int fd, void *data, int discard)
 {
-	shm_write_window_guard shm_window;
 	if (auto *impl = get_ringbuf_impl_or_einval(fd))
 		impl->submit(data, discard);
 }
@@ -347,7 +345,6 @@ void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 {
-	shm_write_window_guard shm_window;
 	auto &shm = shm_holder.global_shared_memory;
 	if (!shm.is_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected fd {} to be a perf event handler", fd);
@@ -369,7 +366,6 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 {
-	shm_write_window_guard shm_window;
 	SPDLOG_DEBUG("Output data into shared perf event array fd {}", map_fd);
 	auto &shm = shm_holder.global_shared_memory;
 	if (!shm.is_shared_perf_event_array_map_fd(map_fd)) {

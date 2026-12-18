@@ -237,11 +237,6 @@ bool bpftime_global_shm_is_initialized();
 // task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
 long bpftime_get_current_task_tpbase_offset() noexcept;
 
-// Open the per-thread MPK write window; nested windows keep the outer open.
-// No-ops without MPK or before the global shm exists.
-int bpftime_protect_open_write_window();
-void bpftime_protect_restore(int saved);
-
 // JSON import/load restore definitions, not map values or live queue state.
 // The caller must quiesce the registry (no concurrent readers or writers).
 // Occupied descriptors are rejected. On an operation error, the preexisting
@@ -458,19 +453,5 @@ int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty);
 
 }
-
-namespace bpftime {
-class bpftime_shm;
-class shm_write_window_guard {
-	int saved_rights = -1;
-	const bpftime_shm *instance = nullptr;
-    public:
-	shm_write_window_guard();
-	explicit shm_write_window_guard(const bpftime_shm &shm);
-	~shm_write_window_guard();
-	shm_write_window_guard(const shm_write_window_guard &) = delete;
-	shm_write_window_guard &operator=(const shm_write_window_guard &) = delete;
-};
-} // namespace bpftime
 
 #endif // BPFTIME_SHM_CPP_H

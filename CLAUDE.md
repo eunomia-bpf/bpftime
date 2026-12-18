@@ -66,7 +66,6 @@ sudo cmake --install build
 
 # Build with specific features
 cmake -Bbuild -DBPFTIME_LLVM_JIT=1           # LLVM JIT backend
-cmake -Bbuild -DBPFTIME_ENABLE_MPK=1         # Memory Protection Keys
 ```
 
 ## Architecture & Code Structure

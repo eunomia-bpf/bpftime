@@ -300,7 +300,6 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	}
 	uint64_t val = 0;
 	int res = 0;
-	shm_write_window_guard shm_window;
 	uint8_t af = 0;
 	if (!bpftime::current_perf_sample_override &&
 	    bpftime_global_shm_is_initialized()) {
@@ -369,10 +368,6 @@ int bpftime_prog::prepare_for_signal_execution()
 		return 0;
 	if (!program_loaded)
 		return -EINVAL;
-#if BPFTIME_ENABLE_MPK
-	// The MPK access transition has not been audited for signal callbacks.
-	return -ENOTSUP;
-#endif
 	if (is_cuda() || is_rocm() || loaded_from_aot)
 		return -ENOTSUP;
 	const char *backend = ebpf_get_vm_name(vm);

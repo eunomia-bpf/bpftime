@@ -54,7 +54,7 @@ is ON the agent uses the trap backend; otherwise it falls back to frida.
   list of audited helpers; unaudited helpers return `-ENOTSUP` at admission.
   Currently accepted built-ins are function IP, attach cookie, return override
   and the trap argument/return helpers. Map operations, printing, tail calls,
-  dynamic stack collection, AOT objects, custom VMs and MPK execution are not
+  dynamic stack collection, AOT objects, and custom VMs are not
   admitted. Accepted programs are eagerly JIT-compiled; an unavailable JIT
   also rejects admission. Ordinary execution and other backends retain their
   existing behavior.
