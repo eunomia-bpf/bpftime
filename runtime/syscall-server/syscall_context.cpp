@@ -1676,6 +1676,11 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 		return orig_mmap64_fn(addr, length, prot, flags, fd, offset);
 	try_startup();
 	SPDLOG_DEBUG("Calling mocked mmap64");
+	auto record_mocked_mmap = [&](void *p) {
+		std::lock_guard lock(mocked_mmap_values_mutex);
+		mocked_mmap_values.insert((uintptr_t)p);
+		return p;
+	};
 	if (fd != -1 && bpftime_is_ringbuf_map(fd)) {
 		SPDLOG_DEBUG("Entering mmap64 handling for ringbuf fd: {}", fd);
 		if (prot == (PROT_WRITE | PROT_READ)) {
@@ -1684,12 +1689,7 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 				SPDLOG_DEBUG(
 					"Mapping consumer page {} to ringbuf fd {}",
 					ptr, fd);
-				{
-					std::lock_guard lock(
-						mocked_mmap_values_mutex);
-					mocked_mmap_values.insert((uintptr_t)ptr);
-				}
-				return ptr;
+				return record_mocked_mmap(ptr);
 			}
 		} else if (prot == (PROT_READ)) {
 			if (auto ptr = bpftime_get_ringbuf_producer_page(fd);
@@ -1698,24 +1698,14 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 					"Mapping producer page {} to ringbuf fd {}",
 					ptr, fd);
 
-				{
-					std::lock_guard lock(
-						mocked_mmap_values_mutex);
-					mocked_mmap_values.insert((uintptr_t)ptr);
-				}
-				return ptr;
+				return record_mocked_mmap(ptr);
 			}
 		}
 	} else if (fd != -1 && bpftime_is_array_map(fd)) {
 		SPDLOG_DEBUG("Entering mmap64 which handled array map");
 		if (auto val = bpftime_get_array_map_raw_data(fd);
 		    val != nullptr) {
-			{
-				std::lock_guard lock(
-					mocked_mmap_values_mutex);
-				mocked_mmap_values.insert((uintptr_t)val);
-			}
-			return val;
+			return record_mocked_mmap(val);
 		}
 	} else if (fd != -1 && bpftime_is_software_perf_event(fd)) {
 		SPDLOG_DEBUG(
@@ -1724,12 +1714,7 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 		if (auto ptr = bpftime_get_software_perf_event_raw_buffer(
 			    fd, length);
 		    ptr != nullptr) {
-			{
-				std::lock_guard lock(
-					mocked_mmap_values_mutex);
-				mocked_mmap_values.insert((uintptr_t)ptr);
-			}
-			return ptr;
+			return record_mocked_mmap(ptr);
 		}
 		if (errno == 0) {
 			errno = ENOMEM;
@@ -1923,17 +1908,9 @@ int syscall_context::handle_munmap(void *addr, size_t size)
 {
 	auto handle_mocked_munmap = [&]() {
 		bool found = false;
-		// Critical section is find + erase only: the debug log (and any
-		// formatting/allocation it may perform) runs after the lock is
-		// released, so no external work happens while holding the mutex.
 		{
 			std::lock_guard lock(mocked_mmap_values_mutex);
-			auto itr =
-				mocked_mmap_values.find((uintptr_t)addr);
-			if (itr != mocked_mmap_values.end()) {
-				mocked_mmap_values.erase(itr);
-				found = true;
-			}
+			found = mocked_mmap_values.erase((uintptr_t)addr) > 0;
 		}
 		if (found) {
 			try {

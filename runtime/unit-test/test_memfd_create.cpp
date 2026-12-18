@@ -187,99 +187,59 @@ TEST_CASE("mocked memfd_create preserves MFD_CLOEXEC",
 	REQUIRE(ctx.handle_close(fd) == 0);
 }
 
-// Regression for the process-local mocked-mmap tracking set: the
-// mmap/munmap interposers run on every loader thread, so the underlying
-// container is mutated concurrently. Threads own disjoint map ranges (giving
-// deterministic per-call results) while all hammering the same set, forcing
-// repeated rehash alongside concurrent find/erase. An unsynchronized
-// container loses/corrupts entries or crashes under this churn.
 TEST_CASE("mocked mmap/munmap tracking stays correct under concurrent "
 	  "rehash",
 	  "[syscall-server][mmap]")
 {
 	shm_fixture fixture;
 	syscall_context ctx;
-	// Run the one-time loader startup (which opens a new shared-memory
-	// session) before creating maps, so the map fds and their raw addresses
-	// stay valid for the whole exercise instead of being reset by startup.
 	ctx.try_startup();
 
-	constexpr int kThreadCount = 8;
-	constexpr int kMapsPerThread = 64;
-	constexpr int kMapCount = kThreadCount * kMapsPerThread;
-	constexpr int kRounds = 200;
-	constexpr size_t kRegionSize = sizeof(uint64_t) * 4;
-
-	std::vector<int> fds;
-	std::vector<void *> addrs;
-	fds.reserve(kMapCount);
-	addrs.reserve(kMapCount);
-	for (int i = 0; i < kMapCount; ++i) {
-		bpftime::bpf_map_attr attr{
-			.type = BPF_MAP_TYPE_ARRAY,
-			.key_size = sizeof(uint32_t),
-			.value_size = sizeof(uint64_t),
-			.max_ents = 4
-		};
-		int fd = bpftime_maps_create(
-			-1, ("mmap_race_map_" + std::to_string(i)).c_str(),
-			attr);
-		REQUIRE(fd >= 0);
-		void *raw = bpftime_get_array_map_raw_data(fd);
-		REQUIRE(raw != nullptr);
-		fds.push_back(fd);
-		addrs.push_back(raw);
+	constexpr int kThreads = 8, kPerThread = 64, kRounds = 200;
+	constexpr size_t kSize = sizeof(uint64_t) * 4;
+	const bpftime::bpf_map_attr attr{ .type = BPF_MAP_TYPE_ARRAY,
+					  .key_size = sizeof(uint32_t),
+					  .value_size = sizeof(uint64_t),
+					  .max_ents = 4 };
+	std::vector<int> fds(kThreads * kPerThread);
+	std::vector<void *> addrs(kThreads * kPerThread);
+	for (int i = 0; i < kThreads * kPerThread; ++i) {
+		fds[i] = bpftime_maps_create(
+			-1, ("mmap_race_" + std::to_string(i)).c_str(), attr);
+		REQUIRE(fds[i] >= 0);
+		addrs[i] = bpftime_get_array_map_raw_data(fds[i]);
+		REQUIRE(addrs[i] != nullptr);
 	}
 
+	std::atomic<bool> go{ false };
+	std::atomic<int> errors{ 0 };
 	std::vector<std::thread> workers;
-	workers.reserve(kThreadCount);
-	std::atomic<bool> start{ false };
-	// Catch2 assertions are kept on the main thread; workers only record
-	// mismatches, which are checked after every thread has joined.
-	std::atomic<int> mismatches{ 0 };
-	for (int t = 0; t < kThreadCount; ++t) {
-		const int begin = t * kMapsPerThread;
-		const int end = begin + kMapsPerThread;
-		workers.emplace_back([&, begin, end]() {
-			while (!start.load(std::memory_order_acquire))
+	for (int t = 0; t < kThreads; ++t) {
+		workers.emplace_back([&, b = t * kPerThread] {
+			while (!go.load(std::memory_order_acquire))
 				;
-			for (int round = 0; round < kRounds; ++round) {
-				// Grow the shared set through rehash first.
-				for (int i = begin; i < end; ++i) {
-					void *mapped = ctx.handle_mmap64(
-						nullptr, kRegionSize,
-						PROT_READ, MAP_SHARED,
-						fds[i], 0);
-					if (mapped != addrs[i])
-						mismatches.fetch_add(
-							1,
-							std::memory_order_relaxed);
-				}
-				// Then shrink it with concurrent find/erase.
-				// Each address is owned by this worker alone,
-				// so the mocked path must always return 0.
-				for (int i = begin; i < end; ++i) {
+			for (int r = 0; r < kRounds; ++r) {
+				for (int i = b; i < b + kPerThread; ++i)
+					if (ctx.handle_mmap64(nullptr, kSize,
+							      PROT_READ,
+							      MAP_SHARED,
+							      fds[i],
+							      0) != addrs[i])
+						errors.fetch_add(1);
+				for (int i = b; i < b + kPerThread; ++i)
 					if (ctx.handle_munmap(addrs[i],
-							       kRegionSize) !=
-					    0)
-						mismatches.fetch_add(
-							1,
-							std::memory_order_relaxed);
-				}
+							      kSize) != 0)
+						errors.fetch_add(1);
 			}
 		});
 	}
-	start.store(true, std::memory_order_release);
-	for (auto &worker : workers)
-		worker.join();
-	REQUIRE(mismatches.load() == 0);
-
-	// The container must still be usable single-threaded after the churn.
-	void *mapped = ctx.handle_mmap64(nullptr, kRegionSize, PROT_READ,
-					 MAP_SHARED, fds[0], 0);
-	REQUIRE(mapped == addrs[0]);
-	REQUIRE(ctx.handle_munmap(addrs[0], kRegionSize) == 0);
-
+	go.store(true, std::memory_order_release);
+	for (auto &w : workers)
+		w.join();
+	REQUIRE(errors.load() == 0);
+	REQUIRE(ctx.handle_mmap64(nullptr, kSize, PROT_READ, MAP_SHARED, fds[0],
+				  0) == addrs[0]);
+	REQUIRE(ctx.handle_munmap(addrs[0], kSize) == 0);
 	for (int fd : fds)
 		REQUIRE(ctx.handle_close(fd) == 0);
 }
