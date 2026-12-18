@@ -179,6 +179,15 @@ void teardown_gdrcopy_slot(gdrcopy_slot &slot)
 	slot.state.store(0, std::memory_order_release);
 }
 
+// Drops one reader pin; the last reader of a CLOSING slot tears it down.
+void release_reader_pin(gdrcopy_slot &slot)
+{
+	uint32_t prev =
+		slot.state.fetch_sub(kSlotReaderInc, std::memory_order_acq_rel);
+	if ((prev & kSlotClosing) && (prev >> 3) == 1)
+		teardown_gdrcopy_slot(slot);
+}
+
 // Pins an existing READY slot for reading (is_writer=false) or reserves a
 // fresh WRITING slot (is_writer=true); returns nullptr to fail open when busy,
 // closing, or full.
@@ -194,6 +203,15 @@ gdrcopy_slot *acquire_mapping_slot(const void *key, bool &is_writer)
 					    s, s + kSlotReaderInc,
 					    std::memory_order_acq_rel,
 					    std::memory_order_acquire)) {
+					// The slot may have been torn down and
+					// reused by another map between the key
+					// check and the pin; the pin keeps the key
+					// stable, so check it once more.
+					if (slot.key.load(std::memory_order_acquire) !=
+					    key) {
+						release_reader_pin(slot);
+						return nullptr;
+					}
 					is_writer = false;
 					return &slot;
 				}
@@ -211,13 +229,23 @@ gdrcopy_slot *acquire_mapping_slot(const void *key, bool &is_writer)
 		    expected, kSlotWriting, std::memory_order_acq_rel,
 		    std::memory_order_acquire))
 		return nullptr;
-	free_slot->key.store(key, std::memory_order_release);
+	// seq_cst on the key store and on the verification loads: with
+	// release/acquire the store may be ordered after the loads (store-load
+	// reordering), so two writers of the same key could each miss the
+	// other's slot and both publish it.
+	free_slot->key.store(key, std::memory_order_seq_cst);
 	for (auto &slot : mapping_table.slots) {
 		if (&slot != free_slot &&
-		    slot.key.load(std::memory_order_acquire) == key) {
+		    slot.key.load(std::memory_order_seq_cst) == key) {
 			free_slot->key.store(nullptr,
 					     std::memory_order_release);
-			free_slot->state.store(0, std::memory_order_release);
+			// A destroy may have marked this slot CLOSING after
+			// seeing our key; then the reset is ours to finish.
+			uint32_t writing = kSlotWriting;
+			if (!free_slot->state.compare_exchange_strong(
+				    writing, 0, std::memory_order_acq_rel,
+				    std::memory_order_acquire))
+				teardown_gdrcopy_slot(*free_slot);
 			return nullptr;
 		}
 	}
@@ -238,10 +266,7 @@ struct gdrcopy_slot_guard {
 				    std::memory_order_acquire))
 				teardown_gdrcopy_slot(*slot);
 		} else {
-			uint32_t prev = slot->state.fetch_sub(
-				kSlotReaderInc, std::memory_order_acq_rel);
-			if ((prev & kSlotClosing) && (prev >> 3) == 1)
-				teardown_gdrcopy_slot(*slot);
+			release_reader_pin(*slot);
 		}
 	}
 };
@@ -422,11 +447,26 @@ void destroy_gdrcopy_mapping_for_owner(const void *mapping_key,
 	for (auto &slot : mapping_table.slots) {
 		if (slot.key.load(std::memory_order_acquire) != mapping_key)
 			continue;
-		const uint32_t prev =
-			slot.state.fetch_or(kSlotClosing,
-					    std::memory_order_acq_rel);
-		if ((prev & kSlotReady) && !(prev & kSlotClosing) &&
-		    (prev >> 3) == 0)
+		// Mark CLOSING only on an occupied slot that is not closing
+		// yet: a writer that lost the reservation race may free the
+		// slot between the key check and here, and an unconditional
+		// fetch_or would then leave a keyless CLOSING slot that nothing
+		// ever frees. If the slot was reused by another map in that
+		// window, that map's mapping is torn down and re-created on its
+		// next lookup; clearing the flag again instead could drop a
+		// CLOSING set by that map's own destroy.
+		uint32_t prev = slot.state.load(std::memory_order_acquire);
+		bool marked = false;
+		while (prev != 0 && !(prev & kSlotClosing)) {
+			if (slot.state.compare_exchange_weak(
+				    prev, prev | kSlotClosing,
+				    std::memory_order_acq_rel,
+				    std::memory_order_acquire)) {
+				marked = true;
+				break;
+			}
+		}
+		if (marked && (prev & kSlotReady) && (prev >> 3) == 0)
 			teardown_gdrcopy_slot(slot);
 	}
 }
