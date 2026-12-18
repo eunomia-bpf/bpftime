@@ -32,6 +32,7 @@ EXAMPLES = [
     dict(name="funclatency", path="tracing/funclatency", executable="./funclatency -i 1 ./victim:plus", victim="./victim", syscall_trace=False, expected="|*"),
     dict(name="mountsnoop", path="tracing/mountsnoop", executable="./mountsnoop", victim="./victim", syscall_trace=True, expected="mount("),
     dict(name="sigsnoop", path="tracing/sigsnoop", executable="./sigsnoop", victim="./victim", syscall_trace=True, expected="victim           0         -1      0"),
+    dict(name="usm_file_deny", path="usm-file-deny", executable="./usm_file_deny", victim="./victim", syscall_trace=True, expected="/etc/passwd: EPERM, /proc/self/stat: ok"),
     dict(name="tailcall_minimal", path="bpf_features/tailcall_minimal", executable="./tailcall_minimal", victim="./victim", syscall_trace=False, expected="See /sys/kernel/debug/tracing/trace_pipe for output (5)", privileged=True),
     dict(name="usdt_minimal", path="minimal/usdt_minimal", executable="./usdt_minimal", victim="./victim", syscall_trace=False, expected="bpf:"),
     dict(name="get_stack_id_example", path="bpf_features/get_stack_id_example", executable="./get_stack_id_example", victim="./victim", syscall_trace=False, expected="Function: malloc enter"),
