@@ -18,18 +18,21 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
+    # Tight component scope: the nginx attach job builds the nginx plugins and
+    # their shared controller under example/attach_implementation/, so only
+    # attach/runtime/VM code, those nginx example sources, and shared build
+    # inputs start it in pull requests. Master pushes keep the broad allowlist.
     paths:
       - ".github/workflows/test-nginx-attach.yml"
-      - ".github/actions/ccache/**"
-      - ".github/script/run_nginx_attach_example.py"
       - "attach/**"
-      - "example/attach_implementation/**"
       - "runtime/**"
       - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
+      - "example/attach_implementation/nginx*"
+      - "example/attach_implementation/nginx*/**"
+      - "example/attach_implementation/controller/**"
+      - "example/attach_implementation/CMakeLists.txt"
       - "CMakeLists.txt"
-      - ".gitmodules"
+      - "cmake/**"
 
 permissions:
   contents: read

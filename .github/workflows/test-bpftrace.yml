@@ -18,18 +18,18 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    paths:
-      - ".github/workflows/test-bpftrace.yml"
-      - ".github/actions/ccache/**"
-      - "attach/**"
-      - "example/malloc/**"
-      - "example/tracing/bpftrace/**"
-      - "runtime/**"
-      - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
-      - "CMakeLists.txt"
-      - ".gitmodules"
+    # Documentation and other non-code changes never rerun the bpftrace
+    # tests; master pushes and manual dispatches keep full coverage.
+    paths-ignore:
+      - "**.md"
+      - "document/**"
+      - "images/**"
+      - "CITATION.cff"
+      - "LICENSE"
+      - "CODE_OF_CONDUCT.md"
+      - ".vscode/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
 
 env:
   BPFTIME_VM_NAME: llvm

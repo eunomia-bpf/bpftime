@@ -14,15 +14,15 @@ on:
       - ".gitmodules"
   pull_request:
     branches: [master]
+    # Tight component scope: VM tests only rebuild on VM/uBPF code or shared
+    # build-input changes in pull requests; master pushes keep the broader
+    # allowlist above.
     paths:
       - ".github/workflows/test-vm.yml"
-      - ".github/actions/ccache/**"
       - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
+      - "third_party/ubpf/**"
       - "CMakeLists.txt"
-      - "Makefile"
-      - ".gitmodules"
+      - "cmake/**"
 
 permissions:
   contents: read

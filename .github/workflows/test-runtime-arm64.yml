@@ -16,7 +16,19 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    paths: *runtime_paths
+    # Documentation and other non-code changes never rerun the arm64 runtime
+    # tests; master pushes and manual dispatches keep full coverage. The push
+    # trigger above keeps the shared *runtime_paths allowlist.
+    paths-ignore:
+      - "**.md"
+      - "document/**"
+      - "images/**"
+      - "CITATION.cff"
+      - "LICENSE"
+      - "CODE_OF_CONDUCT.md"
+      - ".vscode/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}

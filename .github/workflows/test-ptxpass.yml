@@ -16,16 +16,20 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
+    # Tight component scope: only GPU/CUDA code, the runtime headers and
+    # handlers it loads, and shared build inputs occupy the GPU runners on
+    # pull requests; master pushes and manual dispatches keep full coverage.
     paths:
       - ".github/workflows/test-ptxpass.yml"
-      - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
-      - "runtime/**"
-      - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
+      - "runtime/src/bpf_map/gpu/**"
+      - "runtime/src/bpf_map/gpu_kernel_shared/**"
+      - "runtime/src/bpf_map/map_common_def.hpp"
+      - "runtime/include/**"
+      - "runtime/src/handler/**"
+      - "runtime/src/attach/**"
       - "CMakeLists.txt"
-      - ".gitmodules"
+      - "cmake/**"
 
 permissions:
   contents: read
@@ -43,7 +47,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-          fetch-depth: 0
 
       - name: Initialize bpftool submodules (libbpf)
         run: |
