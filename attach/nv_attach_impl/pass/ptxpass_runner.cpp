@@ -38,8 +38,6 @@ bool write_all(int fd, const char *data, size_t length)
 		if (written <= 0) {
 			if (written < 0 && errno == EINTR)
 				continue;
-			if (written == 0)
-				errno = EIO;
 			return false;
 		}
 		data += written;
@@ -102,8 +100,7 @@ int main(int argc, char **argv)
 		return rc;
 	if (!write_all(kResultFd, output.data(),
 		       strnlen(output.data(), output.size()))) {
-		std::cerr << "Unable to write PTX pass output: "
-			  << std::strerror(errno) << "\n";
+		std::cerr << "Unable to write PTX pass output\n";
 		return 70;
 	}
 	close(kResultFd);
