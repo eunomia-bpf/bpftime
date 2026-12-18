@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iostream>
 #include <sched.h>
 #include <variant>
 #include <boost/interprocess/containers/vector.hpp>
