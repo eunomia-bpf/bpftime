@@ -199,13 +199,18 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
 					       payload.size()) == -1);
 	CHECK(errno == E2BIG);
-	if (kernel_fd < 0) {
-		// Unprivileged output must return -1 with errno instead of throwing.
-		errno = 0;
-		CHECK(bpftime_shared_perf_event_output(
-			      cleanup.map_fd, payload.data(), 16) == -1);
-		CHECK(errno == EPERM);
-	}
+	// A map whose kernel side cannot be resolved (map id 0 never exists)
+	// reports -1/EPERM on output instead of throwing, with or without
+	// privileges.
+	attr.kernel_bpf_map_id = 0;
+	const int broken_fd = bpftime_maps_create(-1, "errno_perf_bad", attr);
+	REQUIRE(broken_fd >= 0);
+	errno = 0;
+	CHECK(bpftime_shared_perf_event_output(broken_fd, payload.data(), 16) ==
+	      -1);
+	CHECK(errno == EPERM);
+	bpftime_close(broken_fd);
+	close(broken_fd);
 }
 #endif
 #endif
