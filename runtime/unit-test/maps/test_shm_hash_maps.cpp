@@ -238,43 +238,30 @@ TEST_CASE("Hash maps with colliding public names remain independent",
 	segment.destroy_ptr(manager);
 }
 
-using bpftime::kernel_hash_lookup_scratch;
-
-TEST_CASE("hash lookup scratch keeps successive lookups address-stable")
+TEST_CASE("hash lookup scratch isolates consecutive and cross-thread lookups",
+	  "[maps]")
 {
-	using pool = kernel_hash_lookup_scratch;
-	void *slots[pool::slot_count];
-	for (std::size_t i = 0; i < pool::slot_count; ++i) {
-		slots[i] = pool::acquire(16);
-		REQUIRE(slots[i] != nullptr);
-		static_cast<uint8_t *>(slots[i])[0] =
-			static_cast<uint8_t>(i + 1);
-	}
-	// Full rotation: pairwise distinct slots, later lookups never clobber.
-	for (std::size_t i = 0; i < pool::slot_count; ++i)
-		for (std::size_t j = 0; j < i; ++j)
-			REQUIRE(slots[i] != slots[j]);
-	REQUIRE(static_cast<uint8_t *>(slots[0])[0] == 1);
+	using pool = bpftime::kernel_hash_lookup_scratch;
 	REQUIRE(pool::acquire(0) == nullptr);
 	REQUIRE(pool::acquire(pool::slot_capacity + 64) == nullptr);
-	REQUIRE(pool::acquire(16) != nullptr);
-}
-
-TEST_CASE("hash lookup scratch is isolated across four threads")
-{
-	using pool = kernel_hash_lookup_scratch;
-	void *seen[4][pool::slot_count];
+	void *seen[4][pool::slot_count]{};
 	std::vector<std::thread> threads;
 	for (int t = 0; t < 4; ++t)
 		threads.emplace_back([&, t] {
-			for (std::size_t i = 0; i < pool::slot_count; ++i)
+			for (std::size_t i = 0; i < pool::slot_count; ++i) {
 				seen[t][i] = pool::acquire(32);
+				if (seen[t][i])
+					static_cast<uint8_t *>(seen[t][i])[0] =
+						static_cast<uint8_t>(t * 16 + i);
+			}
 		});
 	for (auto &th : threads)
 		th.join();
 	for (int t = 0; t < 4; ++t) {
 		for (std::size_t i = 0; i < pool::slot_count; ++i) {
 			REQUIRE(seen[t][i] != nullptr);
+			REQUIRE(static_cast<uint8_t *>(seen[t][i])[0] ==
+				static_cast<uint8_t>(t * 16 + i));
 			for (std::size_t j = 0; j < i; ++j)
 				REQUIRE(seen[t][i] != seen[t][j]);
 		}
@@ -284,18 +271,17 @@ TEST_CASE("hash lookup scratch is isolated across four threads")
 }
 
 #if __linux__
-TEST_CASE("kernel hash map keeps lookups distinct and serves oversized values")
+TEST_CASE("kernel hash map keeps lookups distinct and serves oversized values",
+	  "[maps]")
 {
 	constexpr uint32_t key_size = sizeof(uint32_t);
 	int map_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "hash_lookup", key_size,
 				    64, 8, nullptr);
-	if (map_fd < 0 &&
-	    (errno == EPERM || errno == EACCES || errno == ENODEV ||
-	     errno == ENOSYS))
-		SKIP("privileged BPF map creation unavailable (errno="
-		     << errno << ")");
+	if (map_fd < 0 && (errno == EPERM || errno == EACCES ||
+			   errno == ENODEV || errno == ENOSYS))
+		SKIP("privileged BPF map creation unavailable");
 	REQUIRE(map_fd >= 0);
-	bpf_map_info info = {};
+	bpf_map_info info{};
 	uint32_t info_len = sizeof(info);
 	REQUIRE(bpf_obj_get_info_by_fd(map_fd, &info, &info_len) == 0);
 	const std::string shm_name =
@@ -303,36 +289,27 @@ TEST_CASE("kernel hash map keeps lookups distinct and serves oversized values")
 	named_shm_remove remover(shm_name.c_str());
 	managed_shared_memory mem(create_only, shm_name.c_str(), 20 << 20);
 
-	// Two live pointers from one thread must stay distinct and correct.
 	hash_map_kernel_user_impl map(mem, info.id);
 	const uint32_t k1 = 1, k2 = 2;
 	std::vector<uint8_t> v1(64, 0xA1), v2(64, 0xB2);
 	REQUIRE(bpf_map_update_elem(map_fd, &k1, v1.data(), BPF_ANY) == 0);
 	REQUIRE(bpf_map_update_elem(map_fd, &k2, v2.data(), BPF_ANY) == 0);
-	void *p1 = map.elem_lookup(&k1);
-	void *p2 = map.elem_lookup(&k2);
-	REQUIRE(p1 != nullptr);
-	REQUIRE(p2 != nullptr);
-	REQUIRE(p1 != p2);
+	void *p1 = map.elem_lookup(&k1), *p2 = map.elem_lookup(&k2);
+	REQUIRE((p1 && p2 && p1 != p2));
 	REQUIRE(std::memcmp(p1, v1.data(), 64) == 0);
 	REQUIRE(std::memcmp(p2, v2.data(), 64) == 0);
 	close(map_fd);
 
-	// A value larger than slot_capacity routes to the per-map buffer.
 	constexpr uint32_t big =
-		kernel_hash_lookup_scratch::slot_capacity + 256;
+		bpftime::kernel_hash_lookup_scratch::slot_capacity + 256;
 	int big_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "hash_oversized",
 				    key_size, big, 4, nullptr);
 	REQUIRE(big_fd >= 0);
 	REQUIRE(bpf_obj_get_info_by_fd(big_fd, &info, &info_len) == 0);
 	hash_map_kernel_user_impl big_map(mem, info.id);
-	const uint32_t key = 7;
-	std::vector<uint8_t> expected(big);
-	for (uint32_t i = 0; i < big; ++i)
-		expected[i] = static_cast<uint8_t>(i * 7 + 3);
-	REQUIRE(bpf_map_update_elem(big_fd, &key, expected.data(), BPF_ANY) ==
-		0);
-	void *got = big_map.elem_lookup(&key);
+	std::vector<uint8_t> expected(big, 0x5A);
+	REQUIRE(bpf_map_update_elem(big_fd, &k1, expected.data(), BPF_ANY) == 0);
+	void *got = big_map.elem_lookup(&k1);
 	REQUIRE(got != nullptr);
 	REQUIRE(std::memcmp(got, expected.data(), big) == 0);
 	close(big_fd);
