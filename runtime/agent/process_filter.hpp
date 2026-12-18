@@ -54,16 +54,19 @@ inline bool process_filter_skips(const char *deny, const char *allow,
 // only inside that entry, so the interposer must supply argv[0] itself.
 inline bool should_skip_agent_process(const char *argv0_override = nullptr) noexcept
 {
-	int saved_errno = errno;
+	// Outermost LD_PRELOAD admission boundary: preserve host errno across
+	// readlink() on every exit path, including invalid-config fail-closed.
+	struct errno_guard {
+		int saved;
+		~errno_guard() noexcept { errno = saved; }
+	} guard{ errno };
 	const auto &bootstrap = get_agent_bootstrap_config();
 	if (bootstrap.invalid_process_filter)
 		return true;
 	const char *deny = bootstrap.deny_process;
 	const char *allow = bootstrap.allow_process;
-	if ((deny == nullptr || *deny == '\0') && (allow == nullptr || *allow == '\0')) {
-		errno = saved_errno;
+	if ((deny == nullptr || *deny == '\0') && (allow == nullptr || *allow == '\0'))
 		return false;
-	}
 	const char *argv0_name = argv0_override;
 #if defined(__linux__)
 	if (!argv0_name)
@@ -83,9 +86,7 @@ inline bool should_skip_agent_process(const char *argv0_override = nullptr) noex
 #else
 	const char *exe_name = nullptr;
 #endif
-	bool skip = process_filter_skips(deny, allow, argv0_name, exe_name);
-	errno = saved_errno;
-	return skip;
+	return process_filter_skips(deny, allow, argv0_name, exe_name);
 }
 } // namespace bpftime::agent
 #endif
