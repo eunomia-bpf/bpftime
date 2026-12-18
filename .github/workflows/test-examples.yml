@@ -19,18 +19,22 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    # Documentation and other non-code changes never rerun the integrated
-    # example tests; master pushes keep full coverage.
-    paths-ignore:
-      - "**.md"
-      - "document/**"
-      - "images/**"
-      - "CITATION.cff"
-      - "LICENSE"
-      - "CODE_OF_CONDUCT.md"
-      - ".vscode/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/pull_request_template.md"
+    paths:
+      - ".github/workflows/test-examples.yml"
+      - ".github/actions/ccache/**"
+      - ".github/script/run_example.py"
+      - ".github/script/run_examples.py"
+      - "attach/**"
+      - "example/**"
+      - "runtime/**"
+      - "tools/**"
+      - "vm/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read

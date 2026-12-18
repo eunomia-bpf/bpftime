@@ -26,18 +26,28 @@ on:
       - "CMakeLists.txt"
   pull_request:
     branches: [master]
-    # Documentation and other non-code changes never rerun the RISC-V cross
-    # build; master pushes and manual dispatches keep full coverage.
-    paths-ignore:
-      - "**.md"
-      - "document/**"
-      - "images/**"
-      - "CITATION.cff"
-      - "LICENSE"
-      - "CODE_OF_CONDUCT.md"
-      - ".vscode/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/pull_request_template.md"
+    paths:
+      - ".github/workflows/test-riscv64.yml"
+      - ".github/actions/ccache/**"
+      - "attach/base_attach_impl/**"
+      - "attach/trap_uprobe_attach_impl/**"
+      - "attach/CMakeLists.txt"
+      - "runtime/agent/**"
+      - "runtime/src/**"
+      - "runtime/include/**"
+      - "runtime/object/**"
+      - "runtime/unit-test/**"
+      - "runtime/CMakeLists.txt"
+      - "cmake/libbpf.cmake"
+      - ".github/script/setup-riscv64-sysroot.sh"
+      - "third_party/vmlinux/riscv/**"
+      - "runtime/include/bpftime_config.hpp"
+      - "runtime/src/bpftime_config.cpp"
+      - "cmake/StandardSettings.cmake"
+      - "cmake/riscv64-toolchain.cmake"
+      - "CMakeLists.txt"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read

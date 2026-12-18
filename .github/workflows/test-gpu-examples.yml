@@ -22,21 +22,24 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    # Tight component scope: only GPU/CUDA code, the runtime headers and
-    # handlers it loads, and shared build inputs occupy the GPU runners on
-    # pull requests. The push trigger above keeps the broad *gpu_paths
-    # allowlist, and manual dispatches still run everything.
     paths:
+      # GPU/CUDA scopes, the runtime, attach and VM code the GPU examples
+      # load (helpers, maps, handlers, the agent), and build inputs.
       - ".github/workflows/test-gpu-examples.yml"
-      - "attach/nv_attach_impl/**"
-      - "runtime/src/bpf_map/gpu/**"
-      - "runtime/src/bpf_map/gpu_kernel_shared/**"
-      - "runtime/src/bpf_map/map_common_def.hpp"
-      - "runtime/include/**"
-      - "runtime/src/handler/**"
-      - "runtime/src/attach/**"
-      - "CMakeLists.txt"
+      - ".github/actions/ccache/**"
+      - ".github/script/run_gpu_example.sh"
+      - ".github/script/run_gpu_examples.py"
+      - "attach/**"
+      - "benchmark/gpu/**"
+      - "example/gpu/**"
+      - "runtime/**"
+      - "vm/**"
       - "cmake/**"
+      - "third_party/**"
+      - "**/CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}

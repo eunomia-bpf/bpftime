@@ -17,16 +17,19 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    # Tight component scope: tool tests only rebuild on tools/runtime/VM code
-    # or shared build-input changes in pull requests; master pushes keep the
-    # broader allowlist above.
     paths:
       - ".github/workflows/test-tools.yml"
-      - "tools/**"
+      - ".github/actions/ccache/**"
+      - "attach/**"
       - "runtime/**"
+      - "tools/**"
       - "vm/**"
-      - "CMakeLists.txt"
       - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read

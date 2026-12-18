@@ -14,14 +14,17 @@ on:
       - ".gitmodules"
   pull_request:
     branches: [master]
-    # Tight component scope: the verifier only rebuilds on verifier code or
-    # shared build-input changes in pull requests; master pushes keep the
-    # broader allowlist above.
     paths:
       - ".github/workflows/test-verifier.yml"
+      - ".github/actions/ccache/**"
       - "bpftime-verifier/**"
-      - "CMakeLists.txt"
+      - "runtime/**"
       - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read
