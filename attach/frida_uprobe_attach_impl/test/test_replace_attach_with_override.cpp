@@ -54,3 +54,24 @@ TEST_CASE("Test attaching replace programs and revert")
 	REQUIRE(__bpftime_func_to_replace(a, b) == expected_result);
 	REQUIRE(invoke_times == 0);
 }
+
+TEST_CASE("Override handler restores the thread return callback on exit")
+{
+	frida_attach_impl man;
+	auto func_addr =
+		find_function_addr_by_name("__bpftime_func_to_replace");
+	REQUIRE(func_addr != nullptr);
+	curr_thread_override_return_callback.reset();
+	int id = man.create_uprobe_override_at(
+		func_addr, [&](const bpftime::pt_regs &regs) {
+			bpftime_set_retval(PT_REGS_PARM1(&regs) +
+					   PT_REGS_PARM2(&regs));
+		});
+	REQUIRE(id >= 0);
+	REQUIRE(call_replace_func(0xabce, 0x1234) == 0xabce + 0x1234);
+	// Leaving the per-thread callback engaged would leak this hook into
+	// later calls on the same thread.
+	REQUIRE_FALSE(curr_thread_override_return_callback.has_value());
+	REQUIRE(man.detach_by_id(id) >= 0);
+	REQUIRE_FALSE(curr_thread_override_return_callback.has_value());
+}
