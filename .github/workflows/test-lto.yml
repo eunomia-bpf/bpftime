@@ -33,8 +33,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  pick-runner:
+    uses: ./.github/workflows/pick-runner.yml
+    permissions:
+      actions: read
+    with:
+      hosted: ubuntu-24.04
+      jobs: 1
+
   lto-link-check:
-    runs-on: ubuntu-24.04
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v4
         with:
