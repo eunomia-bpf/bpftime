@@ -5,13 +5,11 @@
 #include "cuda.h"
 #include "linux/bpf.h"
 #include "spdlog/spdlog.h"
-#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
-#include <stdexcept>
-#include <vector>
+#include <cstring>
 #include <unistd.h>
 
 using namespace bpftime;
@@ -19,12 +17,12 @@ using namespace bpftime;
 nv_gpu_shared_array_map_impl::nv_gpu_shared_array_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries)
-	: agent_cuda_context(nullptr), agent_stream(nullptr),
-	  value_size(value_size), max_entries(max_entries),
-	  value_buffer(memory.get_segment_manager())
+	: gpu_mem_handle{}, server_gpu_shared_mem(0),
+	  owner_cuda_context(nullptr), agent_cuda_context(nullptr),
+	  agent_stream(nullptr), value_size(value_size),
+	  max_entries(max_entries), value_buffer(memory.get_segment_manager())
 {
 	// Record the CUDA context that owns the device memory on server side
-	owner_cuda_context = nullptr;
 	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
 		cuCtxGetCurrent(&owner_cuda_context);
@@ -43,8 +41,8 @@ nv_gpu_shared_array_map_impl::nv_gpu_shared_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to allocate GPU buffer for nv_gpu_shared_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to allocate GPU buffer for nv_gpu_shared_array_map_impl");
+		server_gpu_shared_mem = 0;
+		return;
 	}
 	if (auto err = cuMemsetD8(server_gpu_shared_mem, 0, total_buffer_size);
 	    err != CUDA_SUCCESS) {
@@ -57,23 +55,27 @@ nv_gpu_shared_array_map_impl::nv_gpu_shared_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to open CUDA IPC handle for nv_gpu_shared_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to open CUDA IPC handle for nv_gpu_shared_array_map_impl");
+		cuMemFree(server_gpu_shared_mem);
+		server_gpu_shared_mem = 0;
+		return;
 	}
 }
 
-void *nv_gpu_shared_array_map_impl::elem_lookup(const void *key)
+void *nv_gpu_shared_array_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	auto key_val = *(uint32_t *)key;
 	if (key_val >= max_entries) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	auto base = try_initialize_for_agent_and_get_mapped_address();
-	if (shm_holder.global_shared_memory.get_open_type() ==
-		    shm_open_type::SHM_OPEN_ONLY &&
-	    (base == 0 || agent_cuda_context == nullptr)) {
-		errno = EINVAL;
+	if (base == 0 ||
+	    (shm_holder.global_shared_memory.get_open_type() ==
+		     shm_open_type::SHM_OPEN_ONLY &&
+	     agent_cuda_context == nullptr)) {
+		if (err_out)
+			*err_out = server_gpu_shared_mem ? -EINVAL : -ENOMEM;
 		return nullptr;
 	}
 	auto total_buffer_size = (uint64_t)value_size * max_entries;
@@ -114,6 +116,8 @@ void *nv_gpu_shared_array_map_impl::elem_lookup(const void *key)
 			"Unable to copy bytes from GPU to host with stream {}: {}",
 			(intptr_t)agent_stream, (int)err);
 		cuCtxPopCurrent(&target_ctx);
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	cuCtxPopCurrent(&target_ctx);
@@ -127,23 +131,18 @@ long nv_gpu_shared_array_map_impl::elem_update(const void *key,
 					       uint64_t flags)
 {
 	if (!bpftime::check_update_flags(flags))
-		return -1;
+		return -EINVAL;
 	auto key_val = *(uint32_t *)key;
-	if ((key_val < max_entries) && flags == BPF_NOEXIST) {
-		errno = EEXIST;
-		return -1;
-	}
-	if (key_val >= max_entries) {
-		errno = E2BIG;
-		return -1;
-	}
+	if ((key_val < max_entries) && flags == BPF_NOEXIST)
+		return -EEXIST;
+	if (key_val >= max_entries)
+		return -E2BIG;
 	auto base = try_initialize_for_agent_and_get_mapped_address();
-	if (shm_holder.global_shared_memory.get_open_type() ==
-		    shm_open_type::SHM_OPEN_ONLY &&
-	    (base == 0 || agent_cuda_context == nullptr)) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (base == 0 ||
+	    (shm_holder.global_shared_memory.get_open_type() ==
+		     shm_open_type::SHM_OPEN_ONLY &&
+	     agent_cuda_context == nullptr))
+		return server_gpu_shared_mem == 0 ? -ENOMEM : -EINVAL;
 	CUcontext target_ctx = nullptr;
 	if (shm_holder.global_shared_memory.get_open_type() ==
 	    shm_open_type::SHM_OPEN_ONLY) {
@@ -171,18 +170,16 @@ long nv_gpu_shared_array_map_impl::elem_update(const void *key,
 		SPDLOG_ERROR(
 			"Unable to copy {} bytes from host to GPU with stream {}: {}",
 			value_size, (intptr_t)agent_stream, (int)err);
-		errno = EINVAL;
 		cuCtxPopCurrent(&target_ctx);
-		return -1;
+		return -EINVAL;
 	}
 	cuCtxPopCurrent(&target_ctx);
 	return 0;
 }
 
-long nv_gpu_shared_array_map_impl::elem_delete(const void *key)
+long nv_gpu_shared_array_map_impl::elem_delete(const void *)
 {
-	errno = EINVAL;
-	return -1;
+	return -EINVAL;
 }
 
 int nv_gpu_shared_array_map_impl::map_get_next_key(const void *key,
@@ -199,10 +196,8 @@ int nv_gpu_shared_array_map_impl::map_get_next_key(const void *key,
 			next_key_val = 0;
 			return 0;
 		}
-		if (key_val + 1 == max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val + 1 == max_entries)
+			return -ENOENT;
 		next_key_val = key_val + 1;
 		return 0;
 	}
@@ -215,6 +210,8 @@ nv_gpu_shared_array_map_impl::~nv_gpu_shared_array_map_impl()
 		this, "BPF_MAP_TYPE_GPU_ARRAY_MAP", total_buffer_size);
 	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
+		if (server_gpu_shared_mem == 0)
+			return;
 		// Server side: free device memory
 		CUcontext prev_ctx = nullptr;
 		bool did_switch_ctx = false;
@@ -246,6 +243,8 @@ nv_gpu_shared_array_map_impl::~nv_gpu_shared_array_map_impl()
 CUdeviceptr
 nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
+	if (server_gpu_shared_mem == 0)
+		return 0;
 	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
 		return server_gpu_shared_mem;
@@ -257,33 +256,21 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 				getpid());
 			if (auto err = cuInit(0); err != CUDA_SUCCESS) {
 				SPDLOG_ERROR("cuInit failed: {}", (int)err);
-				errno = EINVAL;
 				return 0;
 			}
 
-			// Build candidate device indices.
-			std::vector<int> candidates;
-			if (const char *p = getenv("BPFTIME_CUDA_DEVICE");
-			    p && p[0] != '\0') {
-				errno = 0;
-				char *end = nullptr;
-				long v = strtol(p, &end, 10);
-				if (errno == 0 && end && end[0] == '\0' && v >= 0 &&
-				    v <= std::numeric_limits<int>::max()) {
-					candidates.push_back((int)v);
-				}
+			int env_dev = -1;
+			if (const char *p = getenv("BPFTIME_CUDA_DEVICE"); p) {
+				int v = -1;
+				const char *end = p + std::strlen(p);
+				if (auto [e, ec] = std::from_chars(p, end, v);
+				    ec == std::errc{} && e == end && v >= 0)
+					env_dev = v;
 			}
 			int count = 0;
-			if (cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) {
-				for (int i = 0; i < count; i++)
-					candidates.push_back(i);
-			} else {
-				candidates.push_back(0);
-			}
-			std::sort(candidates.begin(), candidates.end());
-			candidates.erase(
-				std::unique(candidates.begin(), candidates.end()),
-				candidates.end());
+			if (cuDeviceGetCount(&count) != CUDA_SUCCESS ||
+			    count <= 0)
+				count = 1;
 
 			// Try current context first if available.
 			CUdeviceptr ptr = 0;
@@ -302,7 +289,10 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 
 			// Otherwise probe devices by temporarily setting their primary ctx.
 			if (ptr == 0) {
-				for (int d : candidates) {
+				for (int i = -1; i < count; ++i) {
+					int d = i < 0 ? env_dev : i;
+					if (d < 0 || (i >= 0 && d == env_dev))
+						continue;
 					CUdevice dev = 0;
 					if (cuDeviceGet(&dev, d) != CUDA_SUCCESS)
 						continue;
@@ -337,7 +327,6 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 			if (ptr == 0 || agent_cuda_context == nullptr) {
 				SPDLOG_ERROR(
 					"Unable to map CUDA IPC memory for shared array map on any device");
-				errno = EINVAL;
 				return 0;
 			}
 
@@ -355,7 +344,6 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 						(int)err2);
 					if (tmp_prev != agent_cuda_context)
 						cuCtxSetCurrent(tmp_prev);
-					errno = EINVAL;
 					return 0;
 				}
 				if (tmp_prev != agent_cuda_context)

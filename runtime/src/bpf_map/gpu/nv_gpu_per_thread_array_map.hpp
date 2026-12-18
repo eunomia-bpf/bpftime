@@ -27,7 +27,7 @@ class nv_gpu_per_thread_array_map_impl {
 			      uint64_t value_size,
 			      uint64_t max_entries, uint64_t thread_count);
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);
 

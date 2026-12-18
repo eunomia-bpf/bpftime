@@ -72,11 +72,12 @@ nv_gpu_array_host_map_impl::nv_gpu_array_host_map_impl(
 		    (uintptr_t)data_buffer.data());
 }
 
-void *nv_gpu_array_host_map_impl::elem_lookup(const void *key)
+void *nv_gpu_array_host_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	auto key_val = *(uint32_t *)key;
 	if (key_val >= max_entries) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	// Memory barrier: ensure we see latest GPU writes
@@ -88,17 +89,12 @@ long nv_gpu_array_host_map_impl::elem_update(const void *key, const void *value,
 					     uint64_t flags)
 {
 	if (unlikely(!check_update_flags(flags)))
-		return -1;
+		return -EINVAL;
 	auto key_val = *(uint32_t *)key;
-	if (unlikely(key_val < max_entries && flags == BPF_NOEXIST)) {
-		errno = EEXIST;
-		return -1;
-	}
-
-	if (unlikely(key_val >= max_entries)) {
-		errno = E2BIG;
-		return -1;
-	}
+	if (unlikely(key_val < max_entries && flags == BPF_NOEXIST))
+		return -EEXIST;
+	if (unlikely(key_val >= max_entries))
+		return -E2BIG;
 	std::memcpy(data_buffer.data() + (uint64_t)key_val * entry_size, value,
 		    entry_size);
 	// Memory barrier: ensure CPU writes are visible to GPU
@@ -106,10 +102,9 @@ long nv_gpu_array_host_map_impl::elem_update(const void *key, const void *value,
 	return 0;
 }
 
-long nv_gpu_array_host_map_impl::elem_delete(const void *key)
+long nv_gpu_array_host_map_impl::elem_delete(const void *)
 {
-	errno = EINVAL;
-	return -1;
+	return -EINVAL;
 }
 
 int nv_gpu_array_host_map_impl::map_get_next_key(const void *key,
@@ -126,10 +121,8 @@ int nv_gpu_array_host_map_impl::map_get_next_key(const void *key,
 			next_key = 0;
 			return 0;
 		}
-		if (key_val + 1 == max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val + 1 == max_entries)
+			return -ENOENT;
 		next_key_val = key_val + 1;
 		return 0;
 	}
