@@ -3,26 +3,18 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "spdlog/spdlog.h"
 #include <bpf_map/userspace/perf_event_array_map.hpp>
 #include <cerrno>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 
 namespace bpftime
 {
 perf_event_array_map_impl::perf_event_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
-	uint32_t value_size, uint32_t max_entries)
+	boost::interprocess::managed_shared_memory &memory, uint32_t,
+	uint32_t, uint32_t max_entries)
 	// Default value of fd map is -1
 	: data(max_entries, -1, memory.get_segment_manager())
 {
-	if (key_size != 4 || value_size != 4) {
-		SPDLOG_ERROR(
-			"Key size and value size of perf_event_array must be 4");
-		throw std::runtime_error(
-			"Key size and value size of perf_event_array must be 4");
-	}
 }
 
 void *perf_event_array_map_impl::elem_lookup(const void *key)

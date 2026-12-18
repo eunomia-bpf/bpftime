@@ -190,12 +190,8 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	attr.value_size = 4;
 	attr.max_ents = 1;
 	attr.kernel_bpf_map_id = info.id;
-	try {
-		cleanup.map_fd = bpftime_maps_create(-1, "errno_perf", attr);
-	} catch (...) {
-	}
-	if (cleanup.map_fd < 0)
-		SKIP("Kernel lacks the user ringbuf transporter");
+	cleanup.map_fd = bpftime_maps_create(-1, "errno_perf", attr);
+	REQUIRE(cleanup.map_fd >= 0);
 
 	// A record is limited to 448 bytes.
 	std::array<uint8_t, 449> payload{};
@@ -203,6 +199,18 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
 					       payload.size()) == -1);
 	CHECK(errno == E2BIG);
+	// A map whose kernel side cannot be resolved (map id 0 never exists)
+	// reports -1/EPERM on output instead of throwing, with or without
+	// privileges.
+	attr.kernel_bpf_map_id = 0;
+	const int broken_fd = bpftime_maps_create(-1, "errno_perf_bad", attr);
+	REQUIRE(broken_fd >= 0);
+	errno = 0;
+	CHECK(bpftime_shared_perf_event_output(broken_fd, payload.data(), 16) ==
+	      -1);
+	CHECK(errno == EPERM);
+	bpftime_close(broken_fd);
+	close(broken_fd);
 }
 #endif
 #endif

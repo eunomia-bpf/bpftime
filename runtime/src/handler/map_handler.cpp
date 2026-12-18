@@ -551,6 +551,8 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			max_entries, memory);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
+		if (key_size != 4 || value_size != 4)
+			return -EINVAL;
 		return make_impl.template operator()<perf_event_array_map_impl>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
@@ -645,6 +647,8 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
 			attr.kernel_bpf_map_id);
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
+		if (key_size != 4 || value_size != 4)
+			return -EINVAL;
 		return make_impl.template operator()<prog_array_map_impl>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
