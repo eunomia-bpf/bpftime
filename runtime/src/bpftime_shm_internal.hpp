@@ -534,6 +534,12 @@ private:
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 	void init_async_tail_call(bool find_or_create);
 
+	// Called with local_epolls_mutex held, before slot `fd` is cleared or
+	// replaced (close, dup3 onto it). Drops the epoll instance at `fd`;
+	// a ringbuf registration on `fd` moves to another fd sharing the same
+	// ringbuf (dup/dup3) and is dropped only when none is left.
+	void drop_local_epoll_state_locked(int fd);
+
 	// Roll back a partially installed handler slot after a Boost
 	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
 	// The segment is never grown while mapped: other processes keep the

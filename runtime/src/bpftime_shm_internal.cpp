@@ -873,16 +873,46 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 	});
 }
 
+void bpftime_shm::drop_local_epoll_state_locked(int fd)
+{
+	local_epolls.erase(fd);
+	// Like the kernel, keep a ringbuf registration while another fd still
+	// refers to the same ringbuf: retarget it at that fd.
+	int alias = -1;
+	ringbuf_map_impl *impl = is_ringbuf_map_fd(fd) ?
+					 try_get_ringbuf_map_impl(fd).value_or(
+						 nullptr) :
+					 nullptr;
+	bool searched = false;
+	for (auto &[_, entries] : local_epolls) {
+		for (auto &e : entries) {
+			if (e.fd != fd || !e.is_ringbuf || impl == nullptr)
+				continue;
+			if (!searched) {
+				searched = true;
+				for (std::size_t i = 0; i < manager->size(); i++) {
+					if ((int)i != fd && is_ringbuf_map_fd(i) &&
+					    try_get_ringbuf_map_impl(i).value_or(
+						    nullptr) == impl) {
+						alias = (int)i;
+						break;
+					}
+				}
+			}
+			if (alias >= 0)
+				e.fd = alias;
+		}
+		std::erase_if(entries, [fd](const local_epoll_entry &e) {
+			return e.fd == fd;
+		});
+	}
+}
+
 void bpftime_shm::close_fd(int fd)
 {
 	{
 		std::lock_guard<std::mutex> lock(local_epolls_mutex);
-		local_epolls.erase(fd);
-		for (auto &[_, entries] : local_epolls) {
-			std::erase_if(entries, [fd](const local_epoll_entry &e) {
-				return e.fd == fd;
-			});
-		}
+		drop_local_epoll_state_locked(fd);
 	}
 	if (manager) {
 		manager->clear_id_at(fd, segment);
@@ -1364,6 +1394,12 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	// map name when possible so we can share the same container in shm.
 	std::string shared_name = handler.name.c_str();
 	std::string fallback_name = std::string("dup_") + handler.name.c_str();
+	// dup3 closes newfd first: drop any epoll state this process kept
+	// for it (an epoll instance, or a registration on its ringbuf).
+	{
+		std::lock_guard<std::mutex> lock(local_epolls_mutex);
+		drop_local_epoll_state_locked(newfd);
+	}
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {

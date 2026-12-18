@@ -6,6 +6,7 @@
 #include "bpftime_shm.hpp"
 #include "common_def.hpp"
 #include <boost/scope_exit.hpp>
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <cerrno>
@@ -160,6 +161,115 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 			CHECK(events[i].events == EPOLLOUT);
 			CHECK(events[i].data.u64 == 99);
 		}
+	}
+}
+
+TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
+	  "[epoll][ringbuf][dup]")
+{
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const bool had_name = old_name != nullptr;
+	const std::string previous_name = old_name ? old_name : "";
+	const std::string name = "EpollDupShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	std::vector<int> fds;
+	bool initialized = false;
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		if (initialized) {
+			for (int fd : fds) {
+				if (fd >= 0) {
+					bpftime_close(fd);
+					close(fd);
+				}
+			}
+			bpftime_destroy_global_shm();
+			bpftime_initialize_global_shm(
+				bpftime::shm_open_type::SHM_NO_CREATE);
+		}
+		if (had_name)
+			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
+			       1);
+		else
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	};
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	initialized = true;
+
+	auto make_ringbuf = [&]() {
+		const int fd = bpftime_maps_create(
+			-1, "epoll_dup_ring",
+			{ .type = BPF_MAP_TYPE_RINGBUF,
+			  .max_ents = static_cast<uint32_t>(getpagesize()) });
+		fds.push_back(fd);
+		REQUIRE(fd >= 0);
+		return fd;
+	};
+	auto make_epoll = [&]() {
+		const int fd = bpftime_epoll_create();
+		fds.push_back(fd);
+		REQUIRE(fd >= 0);
+		return fd;
+	};
+	auto submit = [](int fd) {
+		auto *payload = bpftime_ringbuf_reserve(fd, sizeof(uint64_t));
+		REQUIRE(payload != nullptr);
+		*static_cast<uint64_t *>(payload) = 42;
+		bpftime_ringbuf_submit(fd, payload, 0);
+	};
+	std::array<epoll_event, 4> events{};
+
+	SECTION("closing the original keeps a dup'd ringbuf registered")
+	{
+		const int epoll_fd = make_epoll();
+		const int ring = make_ringbuf();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(
+				ring, epoll_fd, { .u64 = 7 }) == 0);
+		const int copy = bpftime_maps_dup(ring, -1);
+		fds.push_back(copy);
+		REQUIRE(copy >= 0);
+		bpftime_close(ring);
+		close(ring);
+		fds.erase(std::find(fds.begin(), fds.end(), ring));
+		submit(copy);
+		REQUIRE(bpftime_epoll_wait(epoll_fd, events.data(),
+					   events.size(), 0) == 1);
+		CHECK(events[0].data.u64 == 7);
+	}
+	SECTION("closing the only ringbuf fd drops its registration")
+	{
+		const int epoll_fd = make_epoll();
+		const int ring = make_ringbuf();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(
+				ring, epoll_fd, { .u64 = 7 }) == 0);
+		bpftime_close(ring);
+		const int other = make_ringbuf();
+		submit(other);
+		CHECK(bpftime_epoll_wait(epoll_fd, events.data(),
+					 events.size(), 0) == 0);
+	}
+	SECTION("dup3 of a map onto an epoll fd ends the epoll instance")
+	{
+		const int epoll_fd = make_epoll();
+		const int ring = make_ringbuf();
+		REQUIRE(bpftime_maps_dup(ring, epoll_fd) == epoll_fd);
+		CHECK(bpftime_is_epoll_handler(epoll_fd) == 0);
+		CHECK(bpftime_is_ringbuf_map(epoll_fd) == 1);
+	}
+	SECTION("dup3 onto a registered ringbuf fd drops the registration")
+	{
+		const int epoll_fd = make_epoll();
+		const int registered = make_ringbuf();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(
+				registered, epoll_fd, { .u64 = 7 }) == 0);
+		const int other = make_ringbuf();
+		REQUIRE(bpftime_maps_dup(other, registered) == registered);
+		submit(other);
+		CHECK(bpftime_epoll_wait(epoll_fd, events.data(),
+					 events.size(), 0) == 0);
 	}
 }
 
