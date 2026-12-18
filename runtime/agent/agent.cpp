@@ -959,33 +959,30 @@ static bool darwin_global_shm_ready_once() noexcept
 
 static void darwin_detach_at_process_exit_safe() noexcept
 {
-	try {
-		const pid_t init_pid =
-			agent_init_pid.load(std::memory_order_acquire);
-		if (init_pid == 0 || getpid() != init_pid)
-			return;
-		quiesce_agent_for_process_exit();
-	} catch (...) {
-	}
+	// atexit handlers are inherited across fork(); only the process that
+	// initialized the agent may quiesce it.
+	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
+	if (init_pid == 0 || getpid() != init_pid)
+		return;
+	quiesce_agent_for_process_exit();
 }
 
 // Darwin has no __libc_start_main; dyld runs this constructor after initial
 // images are mapped. Stays synchronous, non-blocking, and inert without SHM.
-__attribute__((constructor)) static void bpftime_darwin_agent_entry()
+// Every callee is noexcept (the impl keeps its legacy Boost allocation
+// boundaries internal), so the constructor never throws into the host.
+__attribute__((constructor)) static void
+bpftime_darwin_agent_entry() noexcept
 {
-	try {
-		if (agent::should_skip_agent_process())
-			return;
-		if (!darwin_global_shm_ready_once())
-			return;
-		int stay_resident = 0;
-		injected_with_frida = false;
-		bpftime_agent_main_impl("", &stay_resident);
-		if (std::atexit(darwin_detach_at_process_exit_safe) != 0)
-			SPDLOG_WARN(
-				"Unable to register bpftime process-exit cleanup");
-	} catch (...) {
-	}
+	if (agent::should_skip_agent_process())
+		return;
+	if (!darwin_global_shm_ready_once())
+		return;
+	int stay_resident = 0;
+	injected_with_frida = false;
+	bpftime_agent_main_impl("", &stay_resident);
+	if (std::atexit(darwin_detach_at_process_exit_safe) != 0)
+		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
 }
 #endif
 
