@@ -61,7 +61,7 @@ bpftime::bpf_attach_ctx mock_attach_ctx;
 
 } // namespace
 
-bpftime::bpf_attach_ctx &get_global_attach_ctx()
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	static const bool initialized = [] {
 		mock_attach_ctx.register_attach_impl(
@@ -73,7 +73,7 @@ bpftime::bpf_attach_ctx &get_global_attach_ctx()
 		return true;
 	}();
 	(void)initialized;
-	return mock_attach_ctx;
+	return &mock_attach_ctx;
 }
 
 extern "C" int64_t bpftime_get_stack(uint64_t, uint64_t, uint64_t, uint64_t,

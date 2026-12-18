@@ -1,6 +1,7 @@
 #include "bpftime_config.hpp"
 #include "spdlog/spdlog.h"
 #include <cerrno>
+#include <cstdlib>
 #include <string_view>
 #include <optional>
 #include <limits>
@@ -81,51 +82,57 @@ const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
 	return bootstrap_config;
 }
 } // namespace bpftime
-// Helper function to parse and validate numeric environment variables
-template<typename T>
-static std::optional<T> parse_numeric_env(const char* env_name, 
-                                          T min_value = std::numeric_limits<T>::min(),
-                                          T max_value = std::numeric_limits<T>::max())
+// Numeric env parsing without exceptions. strto* skips leading whitespace,
+// consumes the longest numeric prefix (matching std::sto*), reports ERANGE,
+// and leaves end == start for an empty/non-numeric prefix.
+template <typename Wide, typename T>
+static std::optional<T> clamp_numeric_env(const char *env_name,
+					  const char *env_str, char *end,
+					  int parse_errno, Wide value,
+					  T min_value, T max_value) noexcept
 {
-	const char* env_str = std::getenv(env_name);
-	if (env_str == nullptr) {
-		return std::nullopt;
-	}
-
-	try {
-		// Parse based on type
-		std::conditional_t<std::is_unsigned_v<T>, unsigned long long, T> value;
-		if constexpr (std::is_same_v<T, int>) {
-			value = std::stoi(env_str);
-		} else if constexpr (std::is_same_v<T, long>) {
-			value = std::stol(env_str);
-		} else if constexpr (std::is_unsigned_v<T>) {
-			value = std::stoull(env_str);
-		} else {
-			// Fallback for other types
-			value = static_cast<T>(std::stoll(env_str));
-		}
-		
-		if (value < min_value) {
-			SPDLOG_WARN("{} value {} is below minimum {}, using minimum",
-			           env_name, value, min_value);
-			return min_value;
-		}
-		
-		if (value > max_value) {
-			SPDLOG_WARN("{} value {} exceeds maximum {}, using maximum",
-			           env_name, value, max_value);
-			return max_value;
-		}
-		
-		SPDLOG_INFO("Setting {} to: {}", env_name, value);
-		return static_cast<T>(value);
-	} catch (...) {
+	if (end == env_str || parse_errno == ERANGE) {
 		SPDLOG_ERROR("Invalid value for {}: {}", env_name, env_str);
 		return std::nullopt;
 	}
+	if (value < static_cast<Wide>(min_value)) {
+		SPDLOG_WARN("{} value {} is below minimum {}, using minimum",
+			    env_name, value, min_value);
+		return min_value;
+	}
+	if (value > static_cast<Wide>(max_value)) {
+		SPDLOG_WARN("{} value {} exceeds maximum {}, using maximum",
+			    env_name, value, max_value);
+		return max_value;
+	}
+	SPDLOG_INFO("Setting {} to: {}", env_name, value);
+	return static_cast<T>(value);
 }
 
+template<typename T>
+static std::optional<T> parse_numeric_env(const char* env_name,
+                                          T min_value = std::numeric_limits<T>::min(),
+                                          T max_value = std::numeric_limits<T>::max()) noexcept
+{
+	const char *env_str = std::getenv(env_name);
+	if (env_str == nullptr)
+		return std::nullopt;
+	const int saved_errno = errno;
+	errno = 0;
+	char *end = nullptr;
+	if constexpr (std::is_unsigned_v<T>) {
+		const auto value = std::strtoull(env_str, &end, 10);
+		const int parse_errno = errno;
+		errno = saved_errno;
+		return clamp_numeric_env(env_name, env_str, end, parse_errno,
+					 value, min_value, max_value);
+	}
+	const auto value = std::strtoll(env_str, &end, 10);
+	const int parse_errno = errno;
+	errno = saved_errno;
+	return clamp_numeric_env(env_name, env_str, end, parse_errno, value,
+				 min_value, max_value);
+}
 static void process_token(const std::string_view &token, runtime_config &config)
 {
 	if (token == "ufunc") {

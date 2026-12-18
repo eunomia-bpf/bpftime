@@ -33,9 +33,9 @@
 #include <sys/types.h>
 #include <utility>
 
-bpftime::bpf_attach_ctx &get_global_attach_ctx()
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
-	return bpftime::get_software_perf_sampler().attach_ctx();
+	return &bpftime::get_software_perf_sampler().attach_ctx();
 }
 
 // 0 = uninitialized, 1 = in progress, 2 = done, 3 = disabled

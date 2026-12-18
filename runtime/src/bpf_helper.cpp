@@ -11,7 +11,6 @@
 #include "handler/map_handler.hpp"
 #include "linux/bpf.h"
 #include <algorithm>
-#include <stdexcept>
 #include <system_error>
 #if __APPLE__
 #include <cstdint>
@@ -87,26 +86,17 @@ scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
 {
 	current_test_run_prog_cache = prev;
 }
-} // namespace bpftime
-bpftime::bpf_attach_ctx &get_global_attach_ctx();
-__attribute__((weak)) bpftime::bpf_attach_ctx &get_global_attach_ctx()
-{
-	SPDLOG_WARN(
-		"Calling mocked get_global_attach_ctx, this is not expected");
-	throw std::runtime_error(
-		"Calling mocked get_global_attach_ctx, this is not expected");
-}
 
-// Helpers are noexcept, so they reach the attach context through this
-// boundary: a process without an agent or syscall server links only the weak
-// fallback above, which throws, and the helper sees nullptr instead.
-static bpftime::bpf_attach_ctx *global_attach_ctx_or_null() noexcept
+} // namespace bpftime
+
+// Helpers are noexcept, so they reach the attach context through this weak
+// boundary: a process without an agent or syscall server links only this
+// fallback, and the helper sees nullptr instead.
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept;
+__attribute__((weak)) bpftime::bpf_attach_ctx *
+try_get_global_attach_ctx() noexcept
 {
-	try {
-		return &get_global_attach_ctx();
-	} catch (...) {
-		return nullptr;
-	}
+	return nullptr;
 }
 
 #if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
@@ -1450,6 +1440,7 @@ uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
 uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			       uint64_t data, uint64_t size) noexcept
 {
+	host_errno_guard preserve_host_errno;
 	(void)ctx;
 	(void)flags;
 	int32_t current_cpu = bpftime_get_perf_output_cpu();
@@ -1484,19 +1475,13 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 		if (val_ptr == nullptr) {
 			SPDLOG_ERROR("Invalid map fd for perf event output: {}",
 				     fd);
-			errno = EINVAL;
 			return (uint64_t)-1;
 		}
 		int32_t perf_handler_fd =
 			__atomic_load_n(val_ptr, __ATOMIC_ACQUIRE);
-		const int saved_errno = errno;
-		try {
-			return (uint64_t)bpftime_perf_event_output(
-				perf_handler_fd, (const void *)(uintptr_t)data,
-				(size_t)size);
-		} catch (...) {
-			return errno = saved_errno, (uint64_t)-ENOMEM;
-		}
+		return (uint64_t)bpftime_perf_event_output(
+			perf_handler_fd, (const void *)(uintptr_t)data,
+			(size_t)size);
 	}
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 	else if (map_ty == bpftime::bpf_map_type::
@@ -1835,13 +1820,15 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 
 		auto compile_tail_call_target =
 			[&]() -> std::unique_ptr<bpftime::bpftime_prog> {
-			const auto &handler =
-				std::get<bpftime::bpf_prog_handler>(
-					bpftime::shm_holder.global_shared_memory
+			const auto *handler =
+				std::get_if<bpftime::bpf_prog_handler>(
+					&bpftime::shm_holder.global_shared_memory
 						.get_handler(to_call_fd));
+			if (handler == nullptr)
+				return nullptr;
 			auto target = std::make_unique<bpftime::bpftime_prog>(
-				handler.insns.data(), handler.insns.size(),
-				handler.name.c_str());
+				handler->insns.data(), handler->insns.size(),
+				handler->name.c_str());
 			target->set_prog_fd(to_call_fd);
 			if (bpftime::load_prog_and_helpers(
 				    target.get(),
@@ -1865,7 +1852,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 				cache->emplace(to_call_fd, std::move(target));
 			}
 		} else {
-			if (auto *attach_ctx = global_attach_ctx_or_null();
+			if (auto *attach_ctx = ::try_get_global_attach_ctx();
 			    attach_ctx != nullptr)
 				prog = attach_ctx->find_instantiated_prog(
 					to_call_fd);
@@ -2114,7 +2101,7 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 
 	const int ATTACH_UPROBE = 6;
 
-	auto *attach_ctx = global_attach_ctx_or_null();
+	auto *attach_ctx = ::try_get_global_attach_ctx();
 	if (attach_ctx == nullptr)
 		return -ENOTSUP;
 	auto attach_impl =
@@ -2185,7 +2172,7 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 	}
 	const int ATTACH_UPROBE = 6;
 
-	auto *attach_ctx = global_attach_ctx_or_null();
+	auto *attach_ctx = ::try_get_global_attach_ctx();
 	if (attach_ctx == nullptr)
 		return -ENOTSUP;
 	auto attach_impl =
