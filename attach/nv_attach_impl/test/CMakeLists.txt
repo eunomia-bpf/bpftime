@@ -26,9 +26,9 @@ if(${ENABLE_EBPF_VERIFIER} AND NOT TARGET Catch2)
 endif()
 
 add_dependencies(bpftime_nv_attach_tests Catch2 bpftime_nv_attach_impl
-    ptxpass_core ptxpass_kprobe_entry ptxpass_kretprobe spdlog::spdlog)
+    ptxpass_core ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture spdlog::spdlog)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptxpass_test_paths.hpp"
-    CONTENT "#define BPFTIME_KPROBE_ENTRY_PASS \"$<TARGET_FILE:ptxpass_kprobe_entry>\"\n#define BPFTIME_KRETPROBE_PASS \"$<TARGET_FILE:ptxpass_kretprobe>\"\n")
+    CONTENT "#define BPFTIME_KPROBE_ENTRY_PASS \"$<TARGET_FILE:ptxpass_kprobe_entry>\"\n#define BPFTIME_KRETPROBE_PASS \"$<TARGET_FILE:ptxpass_kretprobe>\"\n#define BPFTIME_KPROBE_MEMCAPTURE_PASS \"$<TARGET_FILE:ptxpass_kprobe_memcapture>\"\n")
 target_include_directories(bpftime_nv_attach_tests PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS})
