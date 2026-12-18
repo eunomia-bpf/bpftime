@@ -1005,30 +1005,27 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				.first;
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
-		   type == shm_open_type::SHM_CREATE_ONLY) {
-		SPDLOG_DEBUG(
-			"start: bpftime_shm for create or open setup for memory size {}",
-			memory_size);
-		if (type == shm_open_type::SHM_CREATE_ONLY) {
-			segment = managed_shared_memory(
-				create_only, shm_name, memory_size << 20);
-		} else {
-			segment = managed_shared_memory(
-				open_or_create, shm_name, memory_size << 20);
-		}
+		   type == shm_open_type::SHM_CREATE_ONLY ||
+		   type == shm_open_type::SHM_REMOVE_AND_CREATE) {
+		SPDLOG_DEBUG("start: bpftime_shm setup, memory size {}",
+			     memory_size);
+		if (type == shm_open_type::SHM_REMOVE_AND_CREATE)
+			shm_remove_segment(shm_name);
+		segment = (type == shm_open_type::SHM_CREATE_OR_OPEN) ?
+				  managed_shared_memory(open_or_create,
+							shm_name,
+							memory_size << 20) :
+				  managed_shared_memory(create_only, shm_name,
+							memory_size << 20);
 		if (!segment.ok()) {
 			init_err = segment.error();
 			return;
 		}
-
 		manager = shm_find_or_construct<bpftime::handler_manager>(
 			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
 			max_fd_count);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
-
 		runtime_config = shm_find_or_construct<struct runtime_config>(
 			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
-
 		injected_pids = shm_find_or_construct<alive_agent_pids>(
 			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
 		alive_syscall_server_pids =
@@ -1046,54 +1043,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			init_err = -ENOMEM;
 			return;
 		}
-		init_async_tail_call(true);
-		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
-	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
-		SPDLOG_DEBUG(
-			"start: bpftime_shm for server setup for memory size {}",
-			memory_size);
-		shm_remove_segment(shm_name);
-		// create the shm
-		SPDLOG_DEBUG(
-			"done: bpftime_shm for server setup: remove installed segment");
-		segment = managed_shared_memory(
-			create_only,
-			// Allocate 20M bytes of memory by default
-			shm_name, memory_size << 20);
-		if (!segment.ok()) {
-			init_err = segment.error();
-			return;
-		}
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: segment");
-
-		manager = shm_construct<bpftime::handler_manager>(
-			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
-			max_fd_count);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
-
-		runtime_config = shm_construct<struct runtime_config>(
-			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
-		SPDLOG_DEBUG(
-			"done: bpftime_shm for server setup: runtime_config");
-
-		injected_pids = shm_construct<alive_agent_pids>(
-			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
-		alive_syscall_server_pids =
-			shm_construct<alive_syscall_server_pid_set>(
-				segment,
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
-		epoch_state = shm_construct<bpftime_global_epoch_state>(
-			segment, "bpftime_global_epoch_state");
-		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
-			segment, "bpftime_vcpu_locks");
-		if (!manager || !runtime_config || !injected_pids ||
-		    !alive_syscall_server_pids || !epoch_state ||
-		    !vcpu_locks) {
-			init_err = -ENOMEM;
-			return;
-		}
-		init_async_tail_call(false);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
+		init_async_tail_call(type !=
+				     shm_open_type::SHM_REMOVE_AND_CREATE);
+		SPDLOG_DEBUG("done: bpftime_shm setup");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
 		// not create any shm
 		SPDLOG_WARN(

@@ -15,7 +15,7 @@ bpf_prog_handler::bpf_prog_handler(managed_shared_memory &mem,
 	  aot_insns(mem.get_segment_manager()),
 	  name(prog_name, mem.get_segment_manager())
 {
-	if (insn_cnt != 0)
-		insns.assign(insn, insn + insn_cnt);
+	if (insn_cnt != 0 && insns.resize(insn_cnt))
+		std::memcpy(insns.data(), insn, insn_cnt * sizeof(ebpf_inst));
 }
 } // namespace bpftime

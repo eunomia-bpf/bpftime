@@ -120,24 +120,16 @@ struct shm_remove {
 	}
 };
 
-namespace bpftime_test_detail
-{
-template <typename F> struct scope_exit_guard {
+template <typename F> struct bpftime_scope_exit {
 	F fn;
-	~scope_exit_guard() { fn(); }
+	bpftime_scope_exit(F f) : fn(std::move(f)) {}
+	~bpftime_scope_exit() { fn(); }
 };
-struct scope_exit_maker {
-	template <typename F> scope_exit_guard<F> operator+(F &&f) const
-	{
-		return { std::forward<F>(f) };
-	}
-};
-} // namespace bpftime_test_detail
 #define BPFTIME_SCOPE_EXIT_CAT2(a, b) a##b
 #define BPFTIME_SCOPE_EXIT_CAT(a, b) BPFTIME_SCOPE_EXIT_CAT2(a, b)
 #define BPFTIME_SCOPE_EXIT_ALL(capture)                                        \
-	auto BPFTIME_SCOPE_EXIT_CAT(_bpftime_scope_exit_, __LINE__) =          \
-		::bpftime_test_detail::scope_exit_maker{} + [capture]()
+	::bpftime_scope_exit BPFTIME_SCOPE_EXIT_CAT(_bpftime_scope_exit_,      \
+						    __LINE__) = [capture]()
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)

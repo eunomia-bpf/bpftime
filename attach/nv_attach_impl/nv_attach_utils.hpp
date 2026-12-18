@@ -16,21 +16,15 @@ namespace attach
 {
 inline std::string demangle_symbol(const char *name)
 {
-	if (name == nullptr)
-		return {};
+	if (!name) return {};
 	int status = 0;
-	char *demangled = abi::__cxa_demangle(name, nullptr, nullptr, &status);
-	if (status == 0 && demangled != nullptr) {
-		std::string out(demangled);
-		std::free(demangled);
-		return out;
-	}
-	std::free(demangled);
-	return std::string(name);
+	char *d = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+	std::string out = (status == 0 && d) ? d : name;
+	std::free(d);
+	return out;
 }
 
-template <class Fn>
-inline void run_parallel_indexed(size_t count, Fn &&fn)
+template <class Fn> inline void run_parallel_indexed(size_t count, Fn &&fn)
 {
 	if (count == 0)
 		return;
