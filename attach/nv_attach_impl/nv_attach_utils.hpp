@@ -7,9 +7,9 @@
 #include <cstdlib>
 #include <cxxabi.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <string>
 #include <thread>
-#include <vector>
 namespace bpftime
 {
 namespace attach
@@ -34,29 +34,35 @@ inline void run_parallel_indexed(size_t count, Fn &&fn)
 {
 	if (count == 0)
 		return;
-	const size_t workers = std::min<size_t>(
-		count, std::max<size_t>(1, std::thread::hardware_concurrency()));
-	if (workers <= 1) {
-		for (size_t i = 0; i < count; ++i)
-			fn(i);
-		return;
-	}
 	std::atomic<size_t> next{ 0 };
-	std::vector<std::thread> threads;
-	threads.reserve(workers);
-	for (size_t w = 0; w < workers; ++w) {
-		threads.emplace_back([&]() {
-			for (;;) {
-				const size_t idx =
-					next.fetch_add(1, std::memory_order_relaxed);
-				if (idx >= count)
-					break;
-				fn(idx);
-			}
-		});
+	auto drain = [&]() {
+		for (size_t i;
+		     (i = next.fetch_add(1, std::memory_order_relaxed)) < count;)
+			fn(i);
+	};
+	using drain_t = decltype(drain);
+	constexpr size_t max_workers = 64;
+	pthread_t tids[max_workers];
+	const size_t want =
+		std::min<size_t>(
+			count,
+			std::max<size_t>(1, std::thread::hardware_concurrency())) -
+		1;
+	size_t started = 0;
+	for (; started < want && started < max_workers; ++started) {
+		if (pthread_create(
+			    &tids[started], nullptr,
+			    [](void *p) -> void * {
+				    (*static_cast<drain_t *>(p))();
+				    return nullptr;
+			    },
+			    &drain) != 0) {
+			break;
+		}
 	}
-	for (auto &t : threads)
-		t.join();
+	drain();
+	for (size_t i = 0; i < started; ++i)
+		pthread_join(tids[i], nullptr);
 }
 extern "C" {
 typedef struct {
