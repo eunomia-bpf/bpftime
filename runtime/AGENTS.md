@@ -7,12 +7,23 @@ Safety Redlines and Host-process safety invariants are binding here.
 
 - Hot paths (uprobe/syscall callbacks, BPF helpers, ringbuf/map operations,
   constructor early-exit and detach) obey the "Four Zeros": no libc heap
-  allocation (and no `static` heap-owning C++ containers with `__cxa_atexit`
-  destructors), no dynamic Boost `segment_manager` shared-memory allocation
-  (preallocate at setup), no non-robust cross-process locks, and **no
-  unapproved active syscalls** (`write`, `read`, `socket`, `connect`,
+  allocation or deallocation (no `std::unordered_map`, `std::map`, growing
+  `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap-owning
+  C++ containers with `__cxa_atexit` destructors in injected code — only
+  zero-alloc trivially destructible tools like `std::atomic`, `std::array`,
+  `std::span`, `std::string_view`, POD `std::optional`), no dynamic Boost
+  `segment_manager` shared-memory allocation (preallocate flat fixed layouts
+  once at setup and eliminate `boost::interprocess` dynamic containers, #1280),
+  no non-robust cross-process locks or ad-hoc `std::mutex` in injected code,
+  and **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`,
   `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; preserve host `errno`
   — only explicit exemptions in `DECISIONS.md` apply).
+- **Zero C++ exceptions (`#1281`)**: `runtime/` and `attach/` must never use
+  `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit
+  negative `errno` / status values and use `std::get_if` instead of bare
+  `std::get`. Keep narrow `catch (...)` guards only at third-party Boost/STL
+  allocation boundaries (with zero allocations or throwing logs inside `catch`)
+  until Boost dynamic allocation is removed, targeting `-fno-exceptions`.
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and

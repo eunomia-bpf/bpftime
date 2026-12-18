@@ -224,16 +224,25 @@ same pull request.
    support a fast, zero-allocation early exit before touching shared memory,
    the logger, or Frida, so inherited injection never slows or breaks
    unrelated child utilities.
-2. **Hot-path "Four Zeros".** In uprobe/syscall callbacks, BPF helpers,
+2. **Hot-path "Four Zeros", no exceptions, no dynamic `std::` heap containers, and no lock poisoning.** In uprobe/syscall callbacks, BPF helpers,
    ringbuf/map operations, and constructor early-exit/detach paths: (a) zero
    libc heap allocations (`malloc`/`new`/STL growth/logging allocations, and no
-   `static` heap-owning C++ containers whose `__cxa_atexit` destructors race
-   live threads during `exit(0)`); (b) zero dynamic Boost `segment_manager`
-   shared-memory allocations — preallocate at setup; (c) zero non-robust
-   cross-process locks; (d) **zero unapproved active syscalls** (`write`,
+   heap-allocating or `__cxa_atexit` `std::` containers such as `std::unordered_map`,
+   `std::map`, growing `std::vector`, heap `std::string`, or `std::shared_ptr`
+   in injected/static code — use only zero-alloc trivially destructible tools
+   such as `std::atomic`, `std::array`, `std::span`, `std::string_view`, or POD
+   `std::optional`); (b) zero dynamic Boost `segment_manager`
+   shared-memory allocations — preallocate flat fixed arrays once at setup and
+   remove `boost::interprocess` dynamic containers (#1280); (c) zero non-robust
+   cross-process locks, zero ad-hoc `std::mutex` in injected code, and zero
+   lock poisoning; (d) **zero unapproved active syscalls** (`write`,
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
    `eventfd`, etc.), preserving host `errno` (both to avoid latency/blocking
-   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Only
+   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Across
+   all of `runtime/` and `attach/`, **zero C++ exceptions**: never `throw` or
+   use `try/catch` for error handling (return explicit error codes/statuses,
+   use `std::get_if` instead of bare `std::get`, target `-fno-exceptions`,
+   #1281). Only
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per

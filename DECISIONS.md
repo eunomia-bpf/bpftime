@@ -15,6 +15,22 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: forbid C++ exceptions in `runtime/` and `attach/` (return error codes), forbid dynamic `std::` heap containers and runtime alloc/free on injected paths, remove `boost::interprocess`, and keep cleanup PRs net-negative** (#1280, #1281, #1282, #1283).
+
+  > 立刻通知别的, 立刻清理掉, 不要异常, 全部换成返回值
+  >
+  > std::unordered_map 是什么? 我们是不是不能任何 std 的数据结构, 在 runtime 里面, 也不能 execpetion, 也不能 lock, 也不能 poison 或者任何分配回收内存
+  >
+  > 包括我们能不能做到运行时 try catch 清零
+  >
+  > 是不是最有价值的是把 boost::interprocess 踢掉? 踢掉还差多少? 怎么踢掉最好? 改多少代码?
+  >
+  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
+
+  - **Zero C++ exceptions (`#1281`)**: `runtime/` (`src/`, `agent/`, `syscall-server/`) and `attach/` must not throw C++ exceptions or use `try/catch` for error handling; return explicit error codes/statuses (`-EINVAL`, `-ENOMEM`, `-EPERM`, `-EBUSY`, `-ENOTSUP`, `nullptr`, `std::optional`), replace bare `std::get` with `std::get_if`, and never call throwing formatters or heap allocations inside `noexcept` helpers or `catch (...)`. Narrow `catch (...)` boundaries are tolerated only around third-party Boost/STL allocation calls until #1280 eliminates `boost::interprocess`, targeting `-fno-exceptions`.
+  - **No dynamic `std::` heap containers or runtime alloc/free on injected paths (`#1280`)**: Injected code (`runtime/agent/`, BPF map/ringbuf/helper paths) and global `static` storage must never use heap-allocating or `__cxa_atexit`-destructed `std::` containers (`std::unordered_map`, `std::map`, `std::list`, `std::set`, growing `std::vector`, heap `std::string`, `std::shared_ptr`) or perform dynamic allocation/deallocation after setup. Only zero-allocation trivially destructible value tools (`std::atomic`, `std::array`, `std::span`, `std::string_view`, POD `std::optional`) are permitted on hot injected paths; preallocate flat fixed arrays once at setup/map creation and eliminate `boost::interprocess` dynamic containers.
+  - **Minimal locking (`#1282`) and net-negative cleanup**: Prefer lock-free atomics and process/thread-local tables over cross-process locks; do not add ad-hoc `std::mutex` in injected code; architectural cleanup and simplification PRs must be net-negative lines of code.
+
 - **2026-12-18: forbid lock poisoning (taint / latch-on-death) across shared-memory locks** (supersedes the L2 poison-on-death policy in the 2026-11-26 lock inventory below; new code must never introduce poison-on-death locks, and remaining legacy tainting locks are to be migrated to preallocated crash-safe layouts and removed).
 
   > 毒化是什么? 我们应该完整禁止毒化.
