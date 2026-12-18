@@ -20,7 +20,6 @@
 #include <unordered_set>
 #include <atomic>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 // #include "pos/include/common.h"
 // #include "pos/include/utils/command_caller.h"
@@ -68,15 +67,17 @@ class syscall_context {
 	// program is closed, matching the kernel's program-held map reference.
 	std::mutex deferred_map_close_mutex;
 	std::set<int> deferred_map_closes;
-	void init_original_functions()
+	bool original_functions_resolved_ = false;
+	bool init_original_functions() noexcept
 	{
-		auto require_symbol = [](const char *name) {
+		bool ok = true;
+		auto require_symbol = [&ok](const char *name) -> void * {
 			void *symbol = dlsym(RTLD_NEXT, name);
-			if (symbol == nullptr)
-				throw std::runtime_error(
-					std::string(
-						"Unable to resolve original ") +
-					name);
+			if (symbol == nullptr) {
+				SPDLOG_ERROR("Unable to resolve original {}",
+					     name);
+				ok = false;
+			}
 			return symbol;
 		};
 
@@ -96,14 +97,18 @@ class syscall_context {
 		orig_fopen_fn = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
 		if (orig_fopen_fn == nullptr)
 			orig_fopen_fn = (fopen_fn)dlsym(RTLD_NEXT, "fopen64");
-		if (orig_fopen_fn == nullptr)
-			throw std::runtime_error(
-				"Unable to resolve original fopen");
+		if (orig_fopen_fn == nullptr) {
+			SPDLOG_ERROR("Unable to resolve original fopen");
+			ok = false;
+		}
+		if (!ok)
+			return false;
 
 		// To avoid polluting other child processes,
 		// unset the LD_PRELOAD env var after syscall context being
 		// initialized
 		unsetenv("LD_PRELOAD");
+		return true;
 	}
 
 	int create_kernel_bpf_map(int fd, int bpftime_map_type);
@@ -152,13 +157,15 @@ class syscall_context {
 	std::atomic<bool> enable_mock_after_initialized{ true };
 	syscall_context();
 	virtual ~syscall_context();
+	// False when required libc symbols could not be resolved.
+	bool original_functions_resolved() const noexcept { return original_functions_resolved_; }
 	syscall_fn orig_syscall_fn = nullptr;
 	// Public, recursion-safe one-time startup. It holds mock_disable_depth for
 	// its whole duration so the SHM/mmap syscalls issued during initialization
 	// hit the real libc instead of re-entering interposed handlers (which would
 	// deadlock on the same std::call_once). Use this, never start_up()
 	// directly, when pre-warming before installing the seccomp filter.
-	void try_startup();
+	bool try_startup();
 
 #if __linux__
 	long handle_prlimit64(pid_t pid, unsigned int resource,
@@ -205,7 +212,7 @@ class syscall_context {
 	std::atomic<bool> has_software_perf_clock_events_{ false };
 
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	void initialize_cuda();
+	bool initialize_cuda();
 	int poll_gpu_ringbuf_map(int mapfd, void *ctx,
 
 				 void (*)(const void *, uint64_t, void *));

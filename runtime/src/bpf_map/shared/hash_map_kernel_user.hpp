@@ -5,13 +5,9 @@
  */
 #ifndef _BPFTIME_KERNEL_HASH_MAP_HPP
 #define _BPFTIME_KERNEL_HASH_MAP_HPP
-#include <boost/container_hash/hash_fwd.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/map.hpp>
 #include <boost/interprocess/containers/vector.hpp>
 #include <bpf_map/map_common_def.hpp>
-#include <boost/unordered/unordered_map.hpp>
-#include <boost/functional/hash.hpp>
 namespace bpftime
 {
 

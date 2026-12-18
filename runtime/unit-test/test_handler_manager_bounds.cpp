@@ -6,7 +6,7 @@
 #include "catch2/catch_test_macros.hpp"
 
 #include "bpftime_shm_internal.hpp"
-#include "handler/epoll_handler.hpp"
+#include "handler/link_handler.hpp"
 #include "handler/handler_manager.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
@@ -60,20 +60,21 @@ TEST_CASE("handler_manager rejects out-of-range fds without corrupting shm")
 	managed_shared_memory segment(create_only, seg_name, 1 << 20);
 	handler_manager manager(segment, TEST_FD_COUNT);
 
-	REQUIRE(manager.set_handler(0, epoll_handler(segment), segment) == 0);
+	REQUIRE(manager.set_handler(0, bpf_link_handler(0, 0), segment) == 0);
 
 	// Out-of-range writes must fail instead of writing past the pool
 	REQUIRE(manager.set_handler(static_cast<int>(TEST_FD_COUNT),
-				    epoll_handler(segment), segment) ==
+				    bpf_link_handler(0, 0), segment) ==
 		-ENOSPC);
 	REQUIRE(manager.set_handler(static_cast<int>(TEST_FD_COUNT) + 1,
-				    epoll_handler(segment), segment) ==
+				    bpf_link_handler(0, 0), segment) ==
 		-ENOSPC);
-	REQUIRE(manager.set_handler(-1, epoll_handler(segment), segment) ==
+	REQUIRE(manager.set_handler(-1, bpf_link_handler(0, 0), segment) ==
 		-ENOSPC);
 
 	// The in-range slot must still hold the original handler
-	REQUIRE(std::holds_alternative<epoll_handler>(manager.get_handler(0)));
+	REQUIRE(std::holds_alternative<bpf_link_handler>(
+		manager.get_handler(0)));
 
 	// Out-of-range reads must return the unused sentinel, not read past
 	// the end of the pool

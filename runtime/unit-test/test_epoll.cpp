@@ -4,6 +4,7 @@
 
 #if __linux__
 #include "bpftime_shm.hpp"
+#include "local_epoll.hpp"
 #include "common_def.hpp"
 #include <boost/scope_exit.hpp>
 #include <array>
@@ -160,6 +161,118 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 			CHECK(events[i].events == EPOLLOUT);
 			CHECK(events[i].data.u64 == 99);
 		}
+	}
+}
+
+TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
+	  "[epoll][ringbuf][dup]")
+{
+	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	const std::string prev = old_name ? old_name : "";
+	const std::string name = "EpollDupShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	int fds[16];
+	size_t fd_count = 0;
+	auto track = [&](int fd) {
+		REQUIRE(fd >= 0);
+		fds[fd_count++] = fd;
+		return fd;
+	};
+	auto close_tracked = [&](int fd) {
+		bpftime_local_epoll_on_fd_close(fd);
+		bpftime_close(fd);
+		close(fd);
+		for (size_t i = 0; i < fd_count; ++i)
+			if (fds[i] == fd)
+				fds[i] = -1;
+	};
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		for (size_t i = 0; i < fd_count; ++i)
+			if (fds[i] >= 0) {
+				bpftime_local_epoll_on_fd_close(fds[i]);
+				bpftime_close(fds[i]);
+				close(fds[i]);
+			}
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
+		if (old_name)
+			setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(), 1);
+		else
+			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	};
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+	bpftime_destroy_global_shm();
+	bpftime_initialize_global_shm(
+		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+
+	auto make_rb = [&]() {
+		return track(bpftime_maps_create(
+			-1, "epoll_dup_ring",
+			{ .type = BPF_MAP_TYPE_RINGBUF,
+			  .max_ents = static_cast<uint32_t>(getpagesize()) }));
+	};
+	auto submit = [](int fd) {
+		auto *p = bpftime_ringbuf_reserve(fd, sizeof(uint64_t));
+		REQUIRE(p != nullptr);
+		*static_cast<uint64_t *>(p) = 42;
+		bpftime_ringbuf_submit(fd, p, 0);
+	};
+	std::array<epoll_event, 4> events{};
+	const int epfd = track(bpftime_epoll_create());
+
+	SECTION("dup + close retargets ringbuf; closing unrelated fds keeps epoll")
+	{
+		const int ring = make_rb();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(ring, epfd, { .u64 = 7 }) == 0);
+		const int plain = dup(STDERR_FILENO);
+		REQUIRE(plain >= 0);
+		bpftime_local_epoll_on_fd_close(plain);
+		bpftime_close(plain);
+		close(plain);
+		const int copy = track(bpftime_maps_dup(ring, -1));
+		close_tracked(ring);
+		CHECK(bpftime_is_epoll_handler(epfd) == 1);
+		submit(copy);
+		REQUIRE(bpftime_epoll_wait(epfd, events.data(), 4, 0) == 1);
+		CHECK(events[0].data.u64 == 7);
+	}
+	SECTION("closing last ringbuf or software perf fd drops registration")
+	{
+		const int ring = make_rb();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(ring, epfd, { .u64 = 7 }) == 0);
+		close_tracked(ring);
+		const int other = make_rb();
+		submit(other);
+		CHECK(bpftime_epoll_wait(epfd, events.data(), 4, 0) == 0);
+
+		const int evt = bpftime_add_software_perf_event(0, 0, 0);
+		REQUIRE(evt >= 0);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(evt, 2 * getpagesize()) != nullptr);
+		REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt, epfd, { .u64 = 9 }) == 0);
+		close_tracked(evt);
+		const int reused = track(bpftime_add_software_perf_event(0, 0, 0));
+		REQUIRE(reused == evt);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(reused, 2 * getpagesize()) != nullptr);
+		const uint64_t v = 42;
+		REQUIRE(bpftime_perf_event_output(reused, &v, sizeof(v)) == 0);
+		CHECK(bpftime_epoll_wait(epfd, events.data(), 4, 0) == 0);
+	}
+	SECTION("dup3 over epoll or registered ringbuf drops stale state")
+	{
+		const int registered = make_rb();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(registered, epfd, { .u64 = 7 }) == 0);
+		const int other = make_rb();
+		bpftime_local_epoll_on_fd_close(registered);
+		REQUIRE(bpftime_maps_dup(other, registered) == registered);
+		submit(other);
+		CHECK(bpftime_epoll_wait(epfd, events.data(), 4, 0) == 0);
+
+		bpftime_local_epoll_on_fd_close(epfd);
+		REQUIRE(bpftime_maps_dup(other, epfd) == epfd);
+		CHECK(bpftime_is_epoll_handler(epfd) == 0);
+		CHECK(bpftime_is_ringbuf_map(epfd) == 1);
 	}
 }
 
