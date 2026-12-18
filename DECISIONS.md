@@ -16,19 +16,20 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
-- **2026-12-18: explicit `runtime/` C++ standard-library allowlist (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial value helpers) to avoid raw pointers** (#1303; clarifies the 2026-12-18 runtime redlines `#1280` below).
+- **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) and build-time symbol gates while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 
   > 标准库是不是可以白名单啥的？
   >
   > 避免裸指针
   >
   > 去
+  >
+  > https://github.com/eunomia-bpf/bpftime/pull/1303 我觉得这样不如通过编译器参数控制
+  >
+  > 改文档并且把编译器track 的issue 开起来，然后你现在就去一个个修一个个做
 
-  - **Guiding preference**: Prefer zero-allocation, `-fno-exceptions`-safe, trivially destructible (zero `__cxa_atexit` registration), lock-free and syscall-free C++ standard-library primitives over raw C arrays and raw `(ptr, len)` pointer pairs in `runtime/`.
-  - **Explicit allowlist**:
-    - Fixed-size / non-owning bounds-carrying views: `std::array<T, N>` (use bounds checks + `[]`; avoid throwing `.at()`), `std::span<T>` / `std::span<const T>`, and `std::string_view` (avoid throwing `.at()`).
-    - Lock-free atomics and trivial value wrappers: `std::atomic<T>` (where `is_always_lock_free`) + `std::memory_order`; `std::optional<T>` for trivial value types (use `has_value()` / `*opt`; avoid throwing `.value()`); `std::variant<...>` with non-throwing `std::get_if` (not bare `std::get`); trivial `std::pair` / `std::tuple`.
-    - Zero-overhead compile-time & foundational headers: `<cstdint>`, `<cstddef>`, `<cstring>`, `<type_traits>`, `<limits>`, `<bit>`, `<charconv>` (`std::from_chars` / `std::to_chars`), and non-allocating `<algorithm>` utilities (`std::min`, `std::max`, `std::clamp`, `std::fill`, `std::copy`).
+  - **Primary enforcement (compiler flags + build-time symbol gate, tracked in #1315)**: Rather than relying solely on manual prose lists, enforce `runtime/` and `attach/` redlines mechanically in CMake: compile clean translation units (and progressively full targets as #1280/#1281 land) with `-fno-exceptions` (plus `-Werror=exit-time-destructors` on Clang) and verify via a post-build `nm -u` symbol gate that protected object files emit zero `_Znwm`/`_Znam` (`operator new`), zero `__cxa_throw`, and zero `__cxa_atexit`.
+  - **Zero-overhead `std::` views preferred over raw pointers**: Any `std::` value/view primitive that compiles cleanly under `-fno-exceptions` with zero heap allocation, zero `__cxa_atexit`, and zero hidden locks/syscalls is preferred over raw C arrays and raw `(ptr, len)` pointer pairs — notably `std::array<T, N>` (bounds checks + `[]`), `std::span<T>`, `std::string_view`, lock-free `std::atomic<T>`, trivial `std::optional<T>` / `std::variant<...>` (with `std::get_if`) / `std::pair` / `std::tuple`, `<charconv>`, `<type_traits>`, `<bit>`, and non-allocating `<algorithm>`.
   - **Existing prohibitions unchanged**: The 2026-12-18 runtime redlines (`#1280`/`#1281`/`#1282`) and the 2026-11-26 compile-flag background-thread decision stay exactly as written; this entry adds no new prohibitions.
 
 - **2026-12-18: unify `QUEUE` and `STACK` maps onto one preallocated circular buffer guarded by an internal `robust_shm_recovering_mutex` (`should_lock = false`)** (replaces closed #1214; executes the 2026-12-18 lock-poisoning ban and runtime redlines above).
