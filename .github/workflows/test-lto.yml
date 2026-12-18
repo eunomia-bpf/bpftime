@@ -46,12 +46,18 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
-      - name: Initialize required submodules
+      - name: Initialize bpftool submodules (libbpf)
         run: |
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf
-          git -C third_party/bpftool submodule update --init --depth 1 libbpf
-          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+          rm -rf third_party/bpftool/libbpf
+          git submodule update --init --recursive third_party/bpftool
+
+      - name: Initialize ubpf submodules (bpf_conformance)
+        run: |
+          rm -rf third_party/ubpf/external/bpf_conformance
+          git submodule update --init --recursive third_party/ubpf
 
       - name: Install dependencies
         run: |

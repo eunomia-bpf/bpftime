@@ -2,6 +2,8 @@ name: Build and Test VM
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "45 4 * * *"
   push:
     branches: [master]
     paths:
