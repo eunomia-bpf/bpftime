@@ -1,6 +1,9 @@
 name: Build and run all integrated tests (examples)
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 4 * * *"
   push:
     branches: ["master"]
     paths:
@@ -51,7 +54,7 @@ jobs:
       actions: read
     with:
       hosted: ubuntu-22.04
-      jobs: 12
+      jobs: ${{ github.event_name == 'pull_request' && 6 || 12 }}
 
   runtime-library:
     runs-on: ubuntu-22.04
@@ -85,11 +88,9 @@ jobs:
         enable_jit:
           - true
           - false
-        container:
-          - image: ubuntu-2204
-            name: ubuntu
-          - image: fedora-39
-            name: fedora
+        # PRs validate on Ubuntu 22.04; Fedora runs on master pushes, nightly
+        # schedule, and manual dispatch.
+        container: ${{ fromJSON(github.event_name == 'pull_request' && '[{"image":"ubuntu-2204","name":"ubuntu"}]' || '[{"image":"ubuntu-2204","name":"ubuntu"},{"image":"fedora-39","name":"fedora"}]') }}
     # The VM runners or GitHub's, whichever is picked for this run; job
     # containers on a VM runner run --privileged against that VM's own kernel.
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-22.04"') }}
@@ -128,18 +129,6 @@ jobs:
             -DTEST_LCOV=YES \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          # mkdir -p build/runtime/pos/include/proto/
-          # mkdir -p build/runtime/pos/cuda_impl/proto/
-          # ln -sf /usr/lib/llvm-*/include/clang-c/ /usr/include/ || true
-          # ln -sf /usr/lib/llvm-*/lib/libclang.so /usr/lib || true
-          # cmake --build build --config RelWithDebInfo --target install -j || true
-          # sed -i "s/&::descriptor_table_pos_2finclude_2fproto_2fhandle_2eproto/nullptr/g" build/runtime/pos/cuda_impl/proto/*.pb.cc
-          # cmake --build build --config RelWithDebInfo --target install -j || true
-          # sed -i "s/&::descriptor_table_pos_2finclude_2fproto_2fhandle_2eproto/nullptr/g" build/runtime/pos/cuda_impl/proto/*.pb.cc
-          # cmake --build build --config RelWithDebInfo --target install -j || true
-          # sed -i "s/&::descriptor_table_pos_2finclude_2fproto_2fhandle_2eproto/nullptr/g" build/runtime/pos/cuda_impl/proto/*.pb.cc
-          # cmake --build build --config RelWithDebInfo --target install -j || true
-          # sed -i "s/&::descriptor_table_pos_2finclude_2fproto_2fhandle_2eproto/nullptr/g" build/runtime/pos/cuda_impl/proto/*.pb.cc
           cmake --build build --config RelWithDebInfo --target install -j
       - name: Build and install runtime (without llvm-jit)
         if: ${{!matrix.enable_jit}}
@@ -263,11 +252,7 @@ jobs:
           # Use a harmless non-empty default for the unprivileged case.
           - options: "--init"
             enable: false
-        container:
-          - image: ubuntu-2204
-            name: ubuntu
-          - image: fedora-39
-            name: fedora
+        container: ${{ fromJSON(github.event_name == 'pull_request' && '[{"image":"ubuntu-2204","name":"ubuntu"}]' || '[{"image":"ubuntu-2204","name":"ubuntu"},{"image":"fedora-39","name":"fedora"}]') }}
         enable_jit:
           - true
           - false

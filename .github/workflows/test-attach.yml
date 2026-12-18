@@ -2,6 +2,8 @@ name: Build and Attach Tests Workflow
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
   push:
     branches: ["master"]
     paths:
@@ -43,7 +45,7 @@ jobs:
       actions: read
     with:
       hosted: ubuntu-latest
-      jobs: 2
+      jobs: ${{ github.event_name == 'pull_request' && 1 || 2 }}
 
   build_and_test_attach:
     needs: pick-runner
@@ -55,9 +57,7 @@ jobs:
       # the others and hide their real results (GitHub defaults to true).
       fail-fast: false
       matrix:
-        container:
-          - ubuntu-2204
-          - fedora-39
+        container: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-2204"]' || '["ubuntu-2204","fedora-39"]') }}
     container:
       image: "manjusakalza/bpftime-base-image:${{matrix.container}}"
       options: --privileged -v /sys/kernel/debug/:/sys/kernel/debug:rw -v /sys/kernel/tracing:/sys/kernel/tracing:rw
