@@ -20,6 +20,7 @@
 #include <spdlog/spdlog.h>
 #include <string>
 #include "spdlog/fmt/bin_to_hex.h"
+#include <bpf_map/shared/kernel_user_map_local.hpp>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
 #include <cerrno>
 #include <cstring>
@@ -34,6 +35,27 @@ static int create_transporter_prog(int user_ringbuf_fd, int kernel_perf_fd);
 
 namespace bpftime
 {
+namespace
+{
+struct perf_daemon_local {
+	int pfd;
+	int prog_fd;
+	pid_t owner_pid;
+};
+constinit process_local_slot_table<perf_daemon_local> g_perf_daemon_local{};
+
+void cleanup_perf_daemon(perf_daemon_local &e) noexcept
+{
+	if (e.pfd >= 0) {
+		if (e.owner_pid == getpid())
+			ioctl(e.pfd, PERF_EVENT_IOC_DISABLE, 0);
+		detail::close_local_fd(e.pfd);
+	}
+	detail::close_local_fd(e.prog_fd);
+}
+
+} // namespace
+
 // C++-linkage release hook matching the registry's function-pointer slot;
 // libbpf's own symbol has C language linkage.
 static void free_user_ring_buffer(user_ring_buffer *rb) noexcept
@@ -41,8 +63,9 @@ static void free_user_ring_buffer(user_ring_buffer *rb) noexcept
 	user_ring_buffer__free(rb);
 }
 
-// Trivially destructible .bss table: fixed C slots, zero heap, no
-// __cxa_atexit race. Holds libbpf's opaque handles directly.
+// Process-local .bss registry for the user ring buffer handle, kept as merged
+// by the lock-free ringbuf registry change. It is keyed by the kernel perf id
+// and is independent of this map's handler-slot local handle table.
 static perf_user_ringbuf_registry<user_ring_buffer> g_user_rb_registry;
 
 int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
@@ -61,7 +84,8 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 	if (!user_rb)
 		return err < 0 ? err : -EPERM;
 	SPDLOG_DEBUG("User ringbuf ensured: {:x}", (uintptr_t)user_rb);
-	void *mem = user_ring_buffer__reserve(user_rb, size + 8);
+	void *mem = user_ring_buffer__reserve(user_rb,
+					      static_cast<uint32_t>(size + 8));
 	if (!mem) {
 		int reserve_errno = errno;
 		SPDLOG_ERROR("Failed to reserve for user ringbuf: {}",
@@ -79,9 +103,10 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 // constructor of perf_event_array_kernel_user_impl Only one instance of map and
 // ebpf program is required, so just put them in the daemon
 perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
+	const shm_init_ctx &, shm_map_slot local_slot, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries, int kernel_perf_id)
-	: max_ent(max_entries), kernel_perf_id(kernel_perf_id)
+	: max_ent(max_entries), kernel_perf_id(kernel_perf_id),
+	  local_slot_(local_slot)
 {
 	if (key_size != 4 || value_size != 4) {
 		SPDLOG_ERROR(
@@ -111,20 +136,32 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 		return;
 	}
 	int kernel_perf_fd = bpf_map_get_fd_by_id(kernel_perf_id);
-	pfd = create_intervally_triggered_perf_event(10);
-	transporter_prog_fd =
-		(pfd >= 0 && kernel_perf_fd >= 0) ?
-			create_transporter_prog(user_rb_fd, kernel_perf_fd) :
-			-1;
+	int pfd = create_intervally_triggered_perf_event(10);
+	int bpf_fd = (pfd >= 0 && kernel_perf_fd >= 0) ?
+			     create_transporter_prog(user_rb_fd, kernel_perf_fd) :
+			     -1;
 	if (kernel_perf_fd >= 0)
 		close(kernel_perf_fd);
-	if (transporter_prog_fd < 0 ||
-	    ioctl(pfd, PERF_EVENT_IOC_SET_BPF, transporter_prog_fd) < 0 ||
+	close(user_rb_fd);
+	if (bpf_fd < 0 || ioctl(pfd, PERF_EVENT_IOC_SET_BPF, bpf_fd) < 0 ||
 	    ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
 		SPDLOG_ERROR(
 			"Failed to initialize transporter program for shared perf event array id {}, err={}",
 			kernel_perf_id, errno);
-		close(user_rb_fd);
+		detail::close_local_fd(bpf_fd);
+		detail::close_local_fd(pfd);
+		return;
+	}
+	const pid_t pid = getpid();
+	if (!g_perf_daemon_local.get_or_init(
+		    local_slot_, static_cast<uint32_t>(kernel_perf_id),
+		    [pfd, bpf_fd, pid](perf_daemon_local &out) noexcept -> int {
+			    out = { pfd, bpf_fd, pid };
+			    return 0;
+		    })) {
+		(void)ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
+		detail::close_local_fd(bpf_fd);
+		detail::close_local_fd(pfd);
 		return;
 	}
 	user_rb_id = map_info.id;
@@ -134,12 +171,7 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 }
 perf_event_array_kernel_user_impl::~perf_event_array_kernel_user_impl()
 {
-	if (pfd >= 0) {
-		ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
-		close(pfd);
-	}
-	if (transporter_prog_fd >= 0)
-		close(transporter_prog_fd);
+	g_perf_daemon_local.evict(local_slot_, cleanup_perf_daemon);
 }
 
 void *perf_event_array_kernel_user_impl::elem_lookup(const void *key,
@@ -200,6 +232,7 @@ int perf_event_array_kernel_user_impl::map_get_next_key(const void *key,
 	*out = k + 1;
 	return 0;
 }
+
 user_ring_buffer *
 perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf(
 	int *err_out) noexcept
@@ -413,7 +446,12 @@ int create_intervally_triggered_perf_event(int duration_ms)
 	pe_attr.sample_type = PERF_SAMPLE_RAW;
 	pe_attr.freq = 0;
 
-	return syscall(__NR_perf_event_open, &pe_attr, 0, -1, -1, 0);
+#ifdef PERF_FLAG_FD_CLOEXEC
+	const unsigned long perf_flags = PERF_FLAG_FD_CLOEXEC;
+#else
+	const unsigned long perf_flags = 0;
+#endif
+	return syscall(__NR_perf_event_open, &pe_attr, 0, -1, -1, perf_flags);
 }
 } // namespace bpftime
 

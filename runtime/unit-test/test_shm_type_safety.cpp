@@ -4,6 +4,12 @@
  * All rights reserved.
  */
 #include "bpf_attach_ctx.hpp"
+#if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
+#include "bpf_map/shared/array_map_kernel_user.hpp"
+#include "bpf_map/shared/hash_map_kernel_user.hpp"
+#include "bpf_map/shared/percpu_array_map_kernel_user.hpp"
+#include "bpf_map/shared/perf_event_array_kernel_user.hpp"
+#endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_helper_group.hpp"
@@ -11,6 +17,7 @@
 #include "handler/handler_manager.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
+#include <fcntl.h>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -54,6 +61,13 @@ struct nested_stl_bad {
 };
 
 static_assert(shm_safe_type<int>);
+static_assert(shm_safe_type<shm_map_slot>);
+#if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
+static_assert(shm_safe_type<array_map_kernel_user_impl>);
+static_assert(shm_safe_type<hash_map_kernel_user_impl>);
+static_assert(shm_safe_type<percpu_array_map_kernel_user_impl>);
+static_assert(shm_safe_type<perf_event_array_kernel_user_impl>);
+#endif
 static_assert(shm_safe_type<pod_shm_entry>);
 static_assert(shm_safe_type<uint64_t[8]>);
 static_assert(shm_safe_type<std::optional<pod_shm_entry>>);
@@ -177,3 +191,104 @@ TEST_CASE("stack_trace_map catches SHM bad_alloc as -ENOMEM without terminating"
 	REQUIRE(rc == -ENOMEM);
 	seg.destroy_ptr(st);
 }
+
+TEST_CASE("process_local_slot_table direct-indexes slots with rollback and eviction",
+	  "[shm_safe]")
+{
+	static process_local_slot_table<int, 16> tbl{};
+	int pfd[2] = { -1, -1 };
+	REQUIRE(pipe(pfd) == 0);
+	constexpr shm_map_slot s1 = 3;
+	constexpr shm_map_slot s2 = 7;
+	constexpr uint32_t id1 = 1001, id2 = 1002, id3 = 1003;
+	int calls = 0, err = 0;
+	int *e1 = tbl.get_or_init(s1, id1, [&](int &o) noexcept {
+		++calls;
+		o = pfd[0];
+		return 0;
+	});
+	REQUIRE((e1 && *e1 == pfd[0]));
+	REQUIRE(tbl.get_or_init(s1, id1, [&](int &) noexcept {
+		++calls;
+		return 0;
+	}) == e1);
+	REQUIRE(calls == 1);
+	int *e2 = tbl.get_or_init(s2, id2, [](int &o) noexcept { o = 77; return 0; });
+	REQUIRE((e2 && *e2 == 77 && tbl.find(s1, id1) == e1));
+
+	// A failed initializer rolls the slot back to empty, and the same
+	// slot can be initialized again afterwards.
+	constexpr shm_map_slot s3 = 11;
+	REQUIRE(tbl.get_or_init(s3, id3, [](int &) noexcept { return -ENOENT; },
+				&err) == nullptr);
+	REQUIRE(err == -ENOENT);
+	REQUIRE(tbl.get_or_init(s3, id3, [](int &o) noexcept { o = 88; return 0; }) != nullptr);
+
+	// Slots outside the fixed capacity fail without touching the table.
+	REQUIRE(tbl.get_or_init(16, id1, [](int &) noexcept { return 0; },
+				&err) == nullptr);
+	REQUIRE(tbl.find(16, id1) == nullptr);
+
+	tbl.evict(s1, [](int &fd) noexcept { close(fd); fd = -1; });
+	errno = 0;
+	REQUIRE((fcntl(pfd[0], F_GETFD) == -1 && errno == EBADF));
+	REQUIRE((tbl.find(s1, id1) == nullptr && tbl.find(s2, id2) == e2));
+	tbl.evict(s2, [](int &) noexcept {});
+	tbl.evict(s3, [](int &) noexcept {});
+	close(pfd[1]);
+}
+
+TEST_CASE("process_local_slot_table rejects a recycled slot with a stale identity",
+	  "[shm_safe]")
+{
+	static process_local_slot_table<int, 8> tbl{};
+	constexpr shm_map_slot slot = 4;
+	constexpr uint32_t map_a = 11, map_b = 22;
+	// Slot N was populated for map A and never evicted in this process,
+	// then the handler slot was recycled for a different map B.
+	int *a = tbl.get_or_init(slot, map_a,
+				 [](int &o) noexcept { o = 5; return 0; });
+	int err = 0;
+	REQUIRE(a != nullptr);
+	REQUIRE(tbl.find(slot, map_b) == nullptr);
+	REQUIRE(tbl.get_or_init(slot, map_b,
+				[](int &o) noexcept { o = 6; return 0; },
+				&err) == nullptr);
+	REQUIRE(err == -ESTALE);
+	REQUIRE(tbl.find(slot, map_a) == a);
+}
+
+#if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
+TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
+{
+	const std::string name = "bpftime_test_ku_" + std::to_string(getpid());
+	shared_memory_object::remove(name.c_str());
+	shm_segment_cleaner cleaner{ name };
+	uint32_t k = 2;
+	uint64_t v = 0xdeadbeefcafebabeULL;
+	{
+		managed_shared_memory creator(create_only, name.c_str(), 1 << 20);
+		auto *arr = shm_construct<array_map_kernel_user_impl>(
+			creator, "arr", shm_init_ctx(creator), shm_map_slot{ 1 },
+			-1, 8u, 4u);
+		REQUIRE(arr->elem_update(&k, &v, 0) == 0);
+		shm_construct<array_map_kernel_user_impl>(
+			creator, "arr_bad", shm_init_ctx(creator),
+			shm_map_slot{ 2 }, 0x7fffffff, 8u, 4u);
+		shm_construct<hash_map_kernel_user_impl>(
+			creator, "hash_bad", shm_init_ctx(creator),
+			shm_map_slot{ 3 }, 0x7fffffff);
+	}
+	managed_shared_memory peer(open_only, name.c_str());
+	auto *arr = peer.find<array_map_kernel_user_impl>("arr").first;
+	auto *bad_arr = peer.find<array_map_kernel_user_impl>("arr_bad").first;
+	auto *bad_hash = peer.find<hash_map_kernel_user_impl>("hash_bad").first;
+	REQUIRE((arr && *static_cast<uint64_t *>(arr->elem_lookup(&k)) == v));
+	REQUIRE(bad_arr->elem_lookup(&k) == nullptr);
+	const long rc = bad_hash->elem_delete(&k);
+	REQUIRE((rc < 0 && bad_hash->map_get_next_key(nullptr, &k) == rc));
+	peer.destroy_ptr(bad_hash);
+	peer.destroy_ptr(bad_arr);
+	peer.destroy_ptr(arr);
+}
+#endif

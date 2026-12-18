@@ -5,31 +5,21 @@
  */
 #ifndef _BPFTIME_KERNEL_HASH_MAP_HPP
 #define _BPFTIME_KERNEL_HASH_MAP_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
+#include "bpftime_shm_safe.hpp"
 #include <bpf_map/map_common_def.hpp>
 namespace bpftime
 {
 
-using namespace boost::interprocess;
-
-// implementation of hash map
 class hash_map_kernel_user_impl {
-
-	uint32_t _key_size;
-	uint32_t _value_size;
-
-	bytes_vec key_vec;
+	uint32_t _value_size = 0;
 	bytes_vec value_vec;
-
 	int kernel_map_id = -1;
-	int map_fd = -1;
-
-	void init_map_fd();
+	shm_map_slot local_slot_;
 
     public:
 	const static bool should_lock = false;
-	hash_map_kernel_user_impl(managed_shared_memory &memory, int km_id);
+	hash_map_kernel_user_impl(const shm_init_ctx &ctx,
+				  shm_map_slot local_slot, int km_id);
 	~hash_map_kernel_user_impl();
 
 	void *elem_lookup(const void *key);
