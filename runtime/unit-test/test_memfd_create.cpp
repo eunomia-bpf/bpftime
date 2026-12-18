@@ -10,7 +10,9 @@
 #include <linux/bpf.h>
 #include <linux/memfd.h>
 #include <cerrno>
-#include <string>
+#include <atomic>
+#include <thread>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -182,5 +184,109 @@ TEST_CASE("mocked memfd_create preserves MFD_CLOEXEC",
 	REQUIRE(flags >= 0);
 	REQUIRE((flags & FD_CLOEXEC) != 0);
 	REQUIRE(ctx.handle_close(fd) == 0);
+}
+
+// libbpf maps an array map once per user (a skeleton's .bss, a second
+// skeleton or ring_buffer on a reused fd), and every mocked mmap of one map
+// returns the same shared-memory address. Each munmap must release only its
+// own mapping: none of them may reach the kernel while the map is shared.
+TEST_CASE("mocked munmap of a twice-mapped array map stays emulated",
+	  "[syscall-server][mmap]")
+{
+	shm_fixture fixture;
+	syscall_context ctx;
+	ctx.try_startup();
+	bpftime::bpf_map_attr attr{
+		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint64_t), .max_ents = 4
+	};
+	int fd = bpftime_maps_create(-1, "mmap_twice_map", attr);
+	REQUIRE(fd >= 0);
+	void *raw = bpftime_get_array_map_raw_data(fd);
+	REQUIRE(raw != nullptr);
+	constexpr size_t len = 4096;
+	REQUIRE(ctx.handle_mmap64(nullptr, len, PROT_READ | PROT_WRITE,
+				  MAP_SHARED, fd, 0) == raw);
+	REQUIRE(ctx.handle_mmap64(nullptr, len, PROT_READ | PROT_WRITE,
+				  MAP_SHARED, fd, 0) == raw);
+	REQUIRE(ctx.handle_munmap(raw, len) == 0);
+	REQUIRE(ctx.handle_munmap(raw, len) == 0);
+	// The shared map data is still mapped and usable.
+	uint32_t key = 1;
+	uint64_t value = 0x55aa55aa55aa55aaULL;
+	REQUIRE(bpftime_map_update_elem(fd, &key, &value, 0) == 0);
+	REQUIRE(static_cast<const uint64_t *>(raw)[1] == value);
+	REQUIRE(ctx.handle_close(fd) == 0);
+}
+
+// Hammer a bounded set of maps from several threads. Every mocked mmap of a
+// map returns its single shared address, so concurrent retain/release must
+// keep the reference count exact: a munmap stays emulated while a mapping is
+// live and the flat table returns to empty after a balanced run. The map
+// count stays below the fixed table capacity on purpose.
+TEST_CASE("lock-free mocked mmap tracking stays correct under concurrency",
+	  "[syscall-server][mmap]")
+{
+	shm_fixture fixture;
+	syscall_context ctx;
+	ctx.try_startup();
+
+	constexpr int kThreads = 8;
+	constexpr int kMaps = 32;
+	constexpr int kRounds = 200;
+	constexpr size_t kSize = sizeof(uint64_t) * 4;
+	const bpftime::bpf_map_attr attr{
+		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint64_t), .max_ents = 4
+	};
+	int fds[kMaps];
+	void *addrs[kMaps];
+	for (int i = 0; i < kMaps; ++i) {
+		const std::string name =
+			"mmap_concurrency_map_" + std::to_string(i);
+		fds[i] = bpftime_maps_create(-1, name.c_str(), attr);
+		REQUIRE(fds[i] >= 0);
+		addrs[i] = bpftime_get_array_map_raw_data(fds[i]);
+		REQUIRE(addrs[i] != nullptr);
+	}
+
+	std::atomic<bool> go{ false };
+	std::atomic<int> errors{ 0 };
+	std::vector<std::thread> workers;
+	for (int t = 0; t < kThreads; ++t) {
+		workers.emplace_back([&] {
+			while (!go.load(std::memory_order_acquire))
+				;
+			for (int r = 0; r < kRounds; ++r) {
+				for (int i = 0; i < kMaps; ++i)
+					if (ctx.handle_mmap64(nullptr, kSize,
+							      PROT_READ,
+							      MAP_SHARED,
+							      fds[i], 0) !=
+					    addrs[i])
+						errors.fetch_add(
+							1,
+							std::memory_order_relaxed);
+				for (int i = 0; i < kMaps; ++i)
+					if (ctx.handle_munmap(addrs[i], kSize) !=
+					    0)
+						errors.fetch_add(
+							1,
+							std::memory_order_relaxed);
+			}
+		});
+	}
+	go.store(true, std::memory_order_release);
+	for (auto &worker : workers)
+		worker.join();
+	REQUIRE(errors.load(std::memory_order_acquire) == 0);
+
+	// The balanced run reclaimed every slot: a fresh mapping is tracked
+	// again and a second munmap has nothing left to emulate.
+	REQUIRE(ctx.handle_mmap64(nullptr, kSize, PROT_READ, MAP_SHARED,
+				  fds[0], 0) == addrs[0]);
+	REQUIRE(ctx.handle_munmap(addrs[0], kSize) == 0);
+	for (int fd : fds)
+		REQUIRE(ctx.handle_close(fd) == 0);
 }
 #endif

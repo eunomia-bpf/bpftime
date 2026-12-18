@@ -58,7 +58,19 @@ class syscall_context {
 	mmap_fn orig_mmap_fn = nullptr;
 	fopen_fn orig_fopen_fn = nullptr;
 
-	std::unordered_set<uintptr_t> mocked_mmap_values;
+	// Lock-free, fixed-capacity tracking of addresses returned by mocked
+	// mmap(). The same address may be mapped more than once, so each slot
+	// counts live mappings; munmap drops the last one before the slot is
+	// forgotten. Atomics only: no mutex, no heap allocation, and correct
+	// across threads and fork().
+	static constexpr uint32_t mocked_mmap_table_capacity = 256;
+	struct mocked_mmap_slot {
+		std::atomic<uintptr_t> addr{ 0 };
+		std::atomic<uint32_t> refs{ 0 };
+	};
+	mocked_mmap_slot mocked_mmap_table[mocked_mmap_table_capacity];
+	void mocked_mmap_retain(uintptr_t addr) noexcept;
+	bool mocked_mmap_release(uintptr_t addr) noexcept;
 	std::mutex map_in_map_refs_mutex;
 	std::unordered_map<int, std::unordered_map<std::string, int>>
 		map_in_map_refs;
