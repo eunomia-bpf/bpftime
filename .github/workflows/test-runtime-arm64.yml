@@ -16,7 +16,18 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    paths: *runtime_paths
+    paths:
+      - ".github/workflows/test-runtime-arm64.yml"
+      - ".github/actions/ccache/**"
+      - "attach/**"
+      - "runtime/**"
+      - "vm/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}

@@ -33,6 +33,8 @@ on:
       - "third_party/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read

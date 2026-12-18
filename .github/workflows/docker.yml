@@ -31,6 +31,8 @@ on:
       - "third_party/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true

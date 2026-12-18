@@ -22,7 +22,24 @@ on:
       - ".gitmodules"
   pull_request:
     branches: ["master"]
-    paths: *gpu_paths
+    paths:
+      # GPU/CUDA scopes, the runtime, attach and VM code the GPU examples
+      # load (helpers, maps, handlers, the agent), and build inputs.
+      - ".github/workflows/test-gpu-examples.yml"
+      - ".github/actions/ccache/**"
+      - ".github/script/run_gpu_example.sh"
+      - ".github/script/run_gpu_examples.py"
+      - "attach/**"
+      - "benchmark/gpu/**"
+      - "example/gpu/**"
+      - "runtime/**"
+      - "vm/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "**/CMakeLists.txt"
+      - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -46,7 +63,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-          fetch-depth: 0
 
       - name: Initialize bpftool submodules (libbpf)
         shell: bash

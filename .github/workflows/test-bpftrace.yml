@@ -30,6 +30,8 @@ on:
       - "third_party/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 env:
   BPFTIME_VM_NAME: llvm
