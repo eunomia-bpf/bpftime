@@ -483,7 +483,6 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 					if (op == 1)
 						return reinterpret_cast<uint64_t>(
 							impl->elem_lookup(&key));
-					const int saved_errno = errno;
 					errno = 0;
 					long result;
 					if constexpr (std::is_same_v<decltype(impl.get()),
@@ -497,10 +496,8 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 							impl->elem_update(&key, value, flags) :
 							impl->elem_delete(&key);
 					}
-					const int op_errno = errno;
-					errno = saved_errno;
 					return result < 0 ?
-						       -int64_t(op_errno ? op_errno : EIO) :
+						       -int64_t(errno ? errno : EIO) :
 						       result;
 				};
 				return true;

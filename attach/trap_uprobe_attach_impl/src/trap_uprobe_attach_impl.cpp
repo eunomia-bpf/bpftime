@@ -1158,7 +1158,7 @@ int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
 	const bool callable = variant ?
 		std::visit([](const auto &fn) { return bool(fn); },
 			   *variant) :
-		bool(args->ebpf_cb);
+		(args && bool(args->ebpf_cb));
 	if (!callable)
 		return -EINVAL;
 	if (func_addr == nullptr) {
