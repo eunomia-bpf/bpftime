@@ -16,9 +16,11 @@
 #ifndef BPFTIME_ROOTLESS_MAP_FILES_HPP
 #define BPFTIME_ROOTLESS_MAP_FILES_HPP
 
+#include <array>
+#include <climits>
 #include <cstdio>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -27,15 +29,25 @@ namespace bpftime
 namespace rootless
 {
 
+struct fixed_path {
+	std::array<char, PATH_MAX> buf{};
+	size_t len = 0;
+	const char *c_str() const noexcept { return buf.data(); }
+	const char *data() const noexcept { return buf.data(); }
+	size_t size() const noexcept { return len; }
+	operator std::string_view() const noexcept { return { buf.data(), len }; }
+	bool operator==(std::string_view o) const noexcept { return std::string_view(*this) == o; }
+};
+
 struct mapped_file_resolution {
 	// Backing file path decoded from the /proc/<pid>/maps line, i.e. the
 	// map_files readlink target.
-	std::string logical_path;
+	fixed_path logical_path;
 	// Path that is actually openable by this process: normally
 	// /proc/<pid>/root + logical_path, or logical_path itself when
 	// /proc/<pid>/root is denied by ptrace permissions and the mapping
 	// lives in the same mount namespace.
-	std::string accessible_path;
+	fixed_path accessible_path;
 };
 
 // Parse "/proc/<pid>/map_files/<start>-<end>" with no trailing characters.
@@ -67,9 +79,9 @@ namespace detail
 // and the st_dev/st_ino validation are testable without procfs permission
 // control. Stat results use kernel-style negative errno values (e.g.
 // -EACCES); nullptr stat structs are treated as a failed stat.
-std::optional<std::string>
-select_accessible_path(const std::string &logical_path,
-		       const std::string &proc_root_path, int root_stat_rc,
+std::optional<std::string_view>
+select_accessible_path(std::string_view logical_path,
+		       std::string_view proc_root_path, int root_stat_rc,
 		       const struct stat *root_st, int logical_stat_rc,
 		       const struct stat *logical_st,
 		       unsigned long long maps_inode, dev_t maps_dev);
