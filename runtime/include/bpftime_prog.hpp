@@ -13,8 +13,7 @@
 #include <optional>
 #include <vector>
 #include <string>
-#include <map>
-#include <set>
+#include <array>
 namespace bpftime
 {
 
@@ -114,11 +113,8 @@ class bpftime_prog {
 	uint8_t async_audit_bits = 0;
 	mutable std::atomic<uint64_t> async_flags_cache{ 0 };
 	uint8_t compute_async_flags_slow(uint64_t gen) const noexcept;
-	std::map<unsigned, bool> signal_safe_helpers;
-	// Indices of all helpers registered into the VM (via
-	// bpftime_prog_register_raw_helper). Used to reject programs calling
-	// helpers that were never registered instead of failing at exec time.
-	std::set<unsigned> registered_helper_ids;
+	static constexpr uint8_t HELPER_REGISTERED = 1u, HELPER_SIGNAL_SAFE = 2u;
+	std::array<uint8_t, 1024> helper_flags{};
 
 	// used in jit
 	ebpf_jit_fn fn = nullptr;
