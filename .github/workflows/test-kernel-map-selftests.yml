@@ -1,8 +1,9 @@
 name: Kernel map selftests on bpftime
 
-# Builds the kernel's unmodified test_maps and runs each subtest in its own
-# process under the syscall server. Nightly; the summary lists subtests that
-# do not pass and the job fails only below the --min-passed floor.
+# Runs unmodified Linux v6.6 LTS test_maps on bpftime using an explicit
+# per-subtest manifest (pass / xfail / not_applicable). Pull requests run
+# --fast (all pass entries, zero regression); schedule/dispatch run full
+# discovery across all 43 entries.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -10,8 +11,13 @@ on:
   pull_request:
     branches: ["master"]
     paths:
+      - "runtime/src/bpf_map/**"
+      - "runtime/src/handler/map_handler.*"
+      - "runtime/src/bpftime_shm*"
+      - "runtime/syscall-server/**"
       - ".github/workflows/test-kernel-map-selftests.yml"
       - ".github/script/run_kernel_map_tests.py"
+      - "!**.md"
 
 permissions:
   contents: read
@@ -26,11 +32,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      KERNEL_TAG: v6.12
+      KERNEL_TAG: v6.6
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: "recursive"
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -44,7 +53,14 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
           cmake --build build --target bpftime-syscall-server
+      - name: Cache kernel selftests source
+        id: linux-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/linux
+          key: linux-selftests-maps-${{ env.KERNEL_TAG }}-v1
       - name: Fetch the kernel selftests
+        if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
             https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
@@ -52,12 +68,13 @@ jobs:
             '/tools/testing/selftests/bpf/*' '/tools/include/' \
             '/tools/arch/x86/include/uapi/' '/tools/lib/' '/kernel/bpf/'
       - name: Run test_maps on bpftime
-        # Raise the floor whenever another subtest passes; never lower it.
         run: |
-          python3 .github/script/run_kernel_map_tests.py --kernel-src "$RUNNER_TEMP/linux" \
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then fast=(--fast); else fast=(); fi
+          python3 .github/script/run_kernel_map_tests.py "${fast[@]}" \
+            --kernel-src "$RUNNER_TEMP/linux" \
             --clang clang-15 --libbpf build/libbpf \
             --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
-            --workdir "$RUNNER_TEMP/kernel-map-tests" --min-passed 20 \
+            --workdir "$RUNNER_TEMP/kernel-map-tests" \
             --output "$RUNNER_TEMP/kernel-map-tests.json"
       - name: Upload the per-subtest results
         if: always()
