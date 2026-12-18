@@ -22,7 +22,6 @@
 #endif
 #include <memory>
 #include <string>
-#include <stdexcept>
 #include <typeinfo>
 #include <utility>
 #include <unistd.h>
@@ -69,22 +68,24 @@ int frida_attach_impl::attach_at(void *func_addr,
 	}
 	auto itr = internal_attaches.find(func_addr);
 	int current_attach_type;
-	if (std::holds_alternative<callback_variant>(cb)) {
-		current_attach_type = from_cb_idx_to_attach_type(
-			std::get<callback_variant>(cb).index());
-
-	} else {
+	if (const auto *direct = std::get_if<callback_variant>(&cb)) {
 		current_attach_type =
-			std::get<ebpf_callback_args>(cb).attach_type;
+			from_cb_idx_to_attach_type(direct->index());
+	} else if (const auto *args =
+		   std::get_if<ebpf_callback_args>(&cb)) {
+		current_attach_type = args->attach_type;
+	} else {
+		return -EINVAL;
 	}
 	if (itr == internal_attaches.end()) {
-		// Create a frida attach entry
-		itr = internal_attaches
-			      .emplace(func_addr,
-				       std::make_unique<
-					       frida_internal_attach_entry>(
-					       func_addr, current_attach_type,
-					       (GumInterceptor *)interceptor))
+		// Run the failable Frida setup before the entry enters the
+		// map, so a failed attach leaves no partially initialized
+		// entry behind.
+		auto entry = std::make_unique<frida_internal_attach_entry>(
+			func_addr, (GumInterceptor *)interceptor);
+		if (int err = entry->init(current_attach_type); err < 0)
+			return err;
+		itr = internal_attaches.emplace(func_addr, std::move(entry))
 			      .first;
 		SPDLOG_DEBUG("Created frida attach entry for func addr {:x}",
 			     (uintptr_t)func_addr);
@@ -95,7 +96,9 @@ int frida_attach_impl::attach_at(void *func_addr,
 	}
 
 	auto &inner_attach = itr->second;
-	inner_attach->ensure_listener(current_attach_type);
+	if (int err = inner_attach->ensure_listener(current_attach_type);
+	    err < 0)
+		return err;
 	int used_id = this->allocate_id();
 	frida_attach_entry ent(used_id, std::move(cb), func_addr);
 	int result = ent.self_id;
@@ -186,126 +189,124 @@ int frida_attach_impl::create_attach_with_ebpf_callback(
 {
 	SPDLOG_DEBUG("Attaching with private_data type {}",
 		     typeid(private_data).name());
-	try {
-		auto &sub = dynamic_cast<const frida_attach_private_data &>(
-			private_data);
-		SPDLOG_DEBUG(
-			"Attaching with ebpf callback, private data offset={:x}, module name={}",
-			sub.addr, sub.module_name);
-		// Check if module path exists in the current process's map
-		// Only check if the module_name is not empty. If it's empty, it
-		// means we won't rely on module_name
-		if (!sub.module_name.empty()) {
-			bool ok = false;
+	const auto *sub =
+		dynamic_cast<const frida_attach_private_data *>(&private_data);
+	if (sub == nullptr) {
+		SPDLOG_ERROR(
+			"Frida attach manager expected a private data of type frida_attach_private_data, got {}",
+			typeid(private_data).name());
+		return -EINVAL;
+	}
+	SPDLOG_DEBUG(
+		"Attaching with ebpf callback, private data offset={:x}, module name={}",
+		sub->addr, sub->module_name);
+	// Check if module path exists in the current process's map
+	// Only check if the module_name is not empty. If it's empty, it
+	// means we won't rely on module_name
+	if (!sub->module_name.empty()) {
+		bool ok = false;
 #if __APPLE__
-			// Darwin has no /proc/self/maps; dyld owns the loaded
-			// image list. Match by exact path or same filesystem
-			// object (symlinks such as /tmp -> /private/tmp).
-			const uint32_t img_cnt = _dyld_image_count();
-			for (uint32_t i = 0; i < img_cnt; ++i) {
-				const char *img = _dyld_get_image_name(i);
-				if (!img)
-					continue;
+		// Darwin has no /proc/self/maps; dyld owns the loaded
+		// image list. Match by exact path or same filesystem
+		// object (symlinks such as /tmp -> /private/tmp).
+		const uint32_t img_cnt = _dyld_image_count();
+		for (uint32_t i = 0; i < img_cnt; ++i) {
+			const char *img = _dyld_get_image_name(i);
+			if (!img)
+				continue;
+			std::error_code ec;
+			if (sub->module_name == img ||
+			    (std::filesystem::exists(img, ec) &&
+			     std::filesystem::equivalent(
+				     sub->module_name, img, ec))) {
+				ok = true;
+				break;
+			}
+		}
+#else
+		std::ifstream ifs("/proc/self/maps");
+		std::string line;
+		while (ifs) {
+			std::getline(ifs, line);
+			SPDLOG_DEBUG("Checking map line {}", line);
+			char *module_path;
+			if (sscanf(line.c_str(), "%*s%*s%*s%*s%*s%ms",
+				   &module_path) == 1) {
+				std::string curr_module(module_path);
+				free(module_path);
+				SPDLOG_DEBUG("Checking {}",
+					     curr_module);
 				std::error_code ec;
-				if (sub.module_name == img ||
-				    (std::filesystem::exists(img, ec) &&
-				     std::filesystem::equivalent(
-					     sub.module_name, img, ec))) {
-					ok = true;
-					break;
+				if (std::filesystem::exists(curr_module, ec) &&
+				    !ec) {
+					bool matched =
+						std::filesystem::equivalent(
+							sub->module_name,
+							curr_module, ec) &&
+						!ec;
+					SPDLOG_DEBUG(
+						"Checked {}, matched={}",
+						curr_module, matched);
+					if (matched) {
+						ok = true;
+						break;
+					}
+				} else {
+					SPDLOG_DEBUG(
+						"{} doesn't exist, skipped",
+						curr_module);
 				}
 			}
-#else
-			std::ifstream ifs("/proc/self/maps");
-			std::string line;
-			while (ifs) {
-				std::getline(ifs, line);
-				SPDLOG_DEBUG("Checking map line {}", line);
-				char *module_path;
-				if (sscanf(line.c_str(), "%*s%*s%*s%*s%*s%ms",
-					   &module_path) == 1) {
-					std::string curr_module(module_path);
-					free(module_path);
-					SPDLOG_DEBUG("Checking {}",
-						     curr_module);
-					if (std::filesystem::exists(
-						    curr_module)) {
-						bool matched = std::filesystem::
-							equivalent(
-								sub.module_name,
-								curr_module);
-						SPDLOG_DEBUG(
-							"Checked {}, matched={}",
-							curr_module, matched);
-						if (matched) {
-							ok = true;
-							break;
-						}
+		}
+#endif
+		if (!ok) {
+			SPDLOG_INFO(
+				"Unable to attach: module name {} doesn't exist in current process's memory maps",
+				sub->module_name);
+			return -EINVAL;
+		}
+	}
+	ebpf_callback_args args{ .ebpf_cb = cb,
+				 .attach_type = attach_type };
+	if (attach_type == ATTACH_UPROBE ||
+	    attach_type == ATTACH_URETPROBE ||
+	    attach_type == ATTACH_UPROBE_OVERRIDE) {
+		return attach_at_with_ebpf_callback(
+			(void *)(uintptr_t)sub->addr, std::move(args));
+	} else if (attach_type == ATTACH_UREPLACE) {
+		return attach_at_with_ebpf_callback(
+			(void *)(uintptr_t)sub->addr,
+			ebpf_callback_args{
+				.ebpf_cb = [=](void *memory,
+					       size_t memory_size,
+					       uint64_t *return_value)
+					-> int {
+					if (int err = cb(memory,
+							 memory_size,
+							 return_value);
+					    err < 0) {
+						SPDLOG_ERROR(
+							"Failed to run ebpf callback at frida attach manager for attach type {}, err={}",
+							attach_type,
+							err);
+						return err;
 					} else {
 						SPDLOG_DEBUG(
-							"{} doesn't exist, skipped",
-							curr_module);
+							"Override return value in ureplace: {}",
+							*return_value);
+						bpftime_set_retval(
+							*return_value);
+						return err;
 					}
-				}
-			}
-#endif
-			if (!ok) {
-				SPDLOG_INFO(
-					"Unable to attach: module name {} doesn't exist in current process's memory maps",
-					sub.module_name);
-				return -EINVAL;
-			}
-		}
-		ebpf_callback_args args{ .ebpf_cb = cb,
-					 .attach_type = attach_type };
-		if (attach_type == ATTACH_UPROBE ||
-		    attach_type == ATTACH_URETPROBE ||
-		    attach_type == ATTACH_UPROBE_OVERRIDE) {
-			return attach_at_with_ebpf_callback(
-				(void *)(uintptr_t)sub.addr, std::move(args));
-		} else if (attach_type == ATTACH_UREPLACE) {
-			return attach_at_with_ebpf_callback(
-				(void *)(uintptr_t)sub.addr,
-				ebpf_callback_args{
-					.ebpf_cb = [=](void *memory,
-						       size_t memory_size,
-						       uint64_t *return_value)
-						-> int {
-						if (int err = cb(memory,
-								 memory_size,
-								 return_value);
-						    err < 0) {
-							SPDLOG_ERROR(
-								"Failed to run ebpf callback at frida attach manager for attach type {}, err={}",
-								attach_type,
-								err);
-							return err;
-						} else {
-							SPDLOG_DEBUG(
-								"Override return value in ureplace: {}",
-								*return_value);
-							bpftime_set_retval(
-								*return_value);
-							return err;
-						}
-					},
-					.attach_type =
-						ATTACH_UPROBE_OVERRIDE });
+				},
+				.attach_type =
+					ATTACH_UPROBE_OVERRIDE });
 
-		} else {
-			SPDLOG_ERROR(
-				"Unsupported attach type by frida attach manager: {}",
-				attach_type);
-			return -ENOTSUP;
-		}
-	} catch (const std::bad_cast &ex) {
+	} else {
 		SPDLOG_ERROR(
-			"Frida attach manager expected a private data of type frida_attach_private_data: {}",
-			ex.what());
-		return -EINVAL;
-	} catch (const std::runtime_error &ex) {
-		SPDLOG_ERROR("Frida runtime attach failed: {}", ex.what());
-		return -EINVAL;
+			"Unsupported attach type by frida attach manager: {}",
+			attach_type);
+		return -ENOTSUP;
 	}
 }
 static constexpr int BPF_FUNC_get_func_arg = 183;
