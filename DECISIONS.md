@@ -15,6 +15,15 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: unify `QUEUE` and `STACK` maps onto one preallocated circular buffer guarded by an internal `robust_shm_recovering_mutex` (`should_lock = false`)** (replaces closed #1214; executes the 2026-12-18 lock-poisoning ban and runtime redlines above).
+
+  > 1214 关闭
+  >
+  > 代码量能不能净讲少不少
+
+  - Unifies `queue_map_impl` and `stack_map_impl` into a single header-only preallocated circular buffer (`queue_stack_map_impl<bool IsStack>`) with an internal self-healing `robust_shm_recovering_mutex` (L1, via `with_robust_shm_lock`), removing `queue.cpp`, `stack.cpp`, constructor `throw std::invalid_argument`, dynamic `vector::erase`/`insert`, and delegation to `bpf_map_handler::map_lock`.
+  - `dup()`ed descriptors referencing the same `map_impl_ptr` share the internal recovering mutex automatically with zero changes to `bpf_map_handler` lock allocation and zero lock poisoning.
+
 - **2026-12-18: runtime core redlines — zero C++ exceptions (`-fno-exceptions`), zero `std::` containers / runtime alloc-free / Boost dynamic containers, minimal lock-free or self-healing concurrency, zero lock poisoning, minimal runtime code, and replace `boost::interprocess` ASAP** (#1280, #1281, #1282, #1283).
 
   > 编译与错误处理：全 runtime 零异常、零 try/catch（-fno-exceptions），全走错误码。

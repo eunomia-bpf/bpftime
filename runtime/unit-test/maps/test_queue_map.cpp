@@ -5,7 +5,6 @@
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,8 +39,14 @@ struct QueueTestValue {
 TEST_CASE("Queue Map Constructor Validation", "[queue_map][constructor]")
 {
 	queue_test_shm env("ctor", 4096);
-	REQUIRE_THROWS_AS(queue_map_impl(env.shm, 0, 0), std::invalid_argument);
-	REQUIRE_THROWS_AS(queue_map_impl(env.shm, 0, 5), std::invalid_argument);
+	int v = 1;
+	queue_map_impl z0(env.shm, 0, 0), z1(env.shm, 0, 5);
+	errno = 0;
+	REQUIRE(z0.map_push_elem(&v, BPF_ANY) == -1);
+	REQUIRE(errno == EINVAL);
+	errno = 0;
+	REQUIRE(z1.map_push_elem(&v, BPF_ANY) == -1);
+	REQUIRE(errno == EINVAL);
 }
 
 TEST_CASE("Queue Map Core Operations", "[queue_map][core]")
@@ -140,22 +145,15 @@ TEST_CASE("Queue Map Concurrency Test", "[queue_map][concurrency]")
 {
 	queue_test_shm env("conc");
 	queue_map_impl q(env.shm, sizeof(int), 10);
-	std::mutex mu;
 	std::vector<std::thread> threads;
 
 	for (int tid = 0; tid < 5; ++tid) {
 		threads.emplace_back([&, tid] {
-			for (int i = 0; i < 20; ++i) {
+			for (int i = 0; i < 200; ++i) {
 				int v = tid * 1000 + i, out = 0;
-				{
-					std::lock_guard<std::mutex> g(mu);
-					q.map_push_elem(&v, BPF_EXIST);
-				}
+				q.map_push_elem(&v, BPF_EXIST);
 				std::this_thread::yield();
-				{
-					std::lock_guard<std::mutex> g(mu);
-					q.map_pop_elem(&out);
-				}
+				q.map_pop_elem(&out);
 			}
 		});
 	}

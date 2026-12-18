@@ -134,62 +134,69 @@ TEST_CASE("LRU_HASH helper and syscall ops avoid the global map_lock like HASH",
 		m->map_free(fx.segment);
 
 #if defined(__linux__)
-	// Container maps that still delegate to map_lock (QUEUE) must fail
-	// open after an owner dies holding the lock: helper trylocks report
-	// -EBUSY without clobbering errno, and the blocking path latches
-	// EBUSY instead of aborting the host process. The handler must live
-	// in the shared segment: a stack-local mutex would be copied
-	// copy-on-write by fork and never observed as owner-dead.
-	const std::string lock_shm_name =
-		"MapLockQueueShm-" + std::to_string(getpid());
-	::shm_remove qremover(lock_shm_name.c_str());
-	managed_shared_memory qsegment(create_only, lock_shm_name.c_str(),
-				       8 << 20);
-	auto *qmgr = qsegment.construct<handler_manager>(
-		"queue_lock_manager")(qsegment, MIN_MAX_FD_COUNT);
-	constexpr int qfd = 6;
-	REQUIRE(qmgr->set_handler(
-			qfd,
-			bpf_map_handler(qfd,
-					(int)bpf_map_type::BPF_MAP_TYPE_QUEUE, 0,
-					sizeof(uint64_t), 16, 0, "robust_queue",
-					qsegment),
-			qsegment) == qfd);
+	// QUEUE/STACK lock internally via robust_shm_recovering_mutex, so
+	// holding map_lock does not block them, dup'd fds share the same lock,
+	// and SIGKILL mid-operation recovers without poisoning.
+	const std::string qname = "MapLockQueueShm-" + std::to_string(getpid());
+	::shm_remove qremover(qname.c_str());
+	managed_shared_memory qseg(create_only, qname.c_str(), 8 << 20);
+	auto *qmgr = qseg.construct<handler_manager>("queue_lock_manager")(
+		qseg, MIN_MAX_FD_COUNT);
+	constexpr int qfd = 6, dupfd = 7;
+	bpf_map_attr qattr{ .type = (int)bpf_map_type::BPF_MAP_TYPE_QUEUE,
+			    .value_size = sizeof(uint64_t),
+			    .max_ents = 64 };
+	REQUIRE(qmgr->set_handler(qfd, bpf_map_handler(qfd, "rq", qseg, qattr),
+				  qseg) == qfd);
 	auto &qmap = std::get<bpf_map_handler>((*qmgr)[qfd]);
-	REQUIRE(const_cast<bpf_map_handler &>(qmap).map_init(qsegment) == 0);
-	int pipefd[2]{ -1, -1 };
-	REQUIRE(pipe(pipefd) == 0);
+	REQUIRE(const_cast<bpf_map_handler &>(qmap).map_init(qseg) == 0);
+	bpf_map_handler qdup_h(dupfd, "rq", qseg, qattr);
+	qdup_h.share_map_impl_from(qmap);
+	qmap.inc_map_refcount();
+	REQUIRE(qmgr->set_handler(dupfd, std::move(qdup_h), qseg) == dupfd);
+	auto &qdup = std::get<bpf_map_handler>((*qmgr)[dupfd]);
+
+	// External map_lock is bypassed; dup'd descriptors share internal lock.
+	constexpr uint64_t kBpfExist = 2;
+	REQUIRE(qmap.get_map_lock().lock("global-held"));
+	std::atomic<int> dup_err{ 0 };
+	std::vector<std::thread> dup_workers;
+	for (int t = 0; t < 4; ++t)
+		dup_workers.emplace_back([&, t] {
+			auto &a = (t & 1) ? qdup : qmap;
+			auto &b = (t & 1) ? qmap : qdup;
+			for (int i = 0; i < 2000; ++i) {
+				uint64_t v = uint64_t(t * 10000 + i), out = 0;
+				if (a.map_push_elem(&v, kBpfExist, true) != 0 ||
+				    b.map_pop_elem(&out, true) != 0)
+					dup_err.fetch_add(1);
+			}
+		});
+	for (auto &th : dup_workers)
+		th.join();
+	qmap.get_map_lock().unlock();
+	REQUIRE(dup_err.load() == 0);
+
+	// SIGKILL during concurrent pushes/pops must never poison the queue.
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
-		close(pipefd[0]);
-		if (!qmap.get_map_lock().lock("child"))
-			_exit(30);
-		char ready = 'r';
-		(void)write(pipefd[1], &ready, 1);
-		close(pipefd[1]);
-		raise(SIGKILL);
-		_exit(31);
+		for (uint64_t i = 0;; ++i) {
+			uint64_t out = 0;
+			(void)qmap.map_push_elem(&i, kBpfExist, true);
+			(void)qmap.map_pop_elem(&out, true);
+		}
 	}
-	close(pipefd[1]);
-	char ready = 0;
-	REQUIRE(read(pipefd[0], &ready, 1) == 1);
-	close(pipefd[0]);
+	usleep(5000);
+	REQUIRE(kill(child, SIGKILL) == 0);
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFSIGNALED(status));
-	REQUIRE(WTERMSIG(status) == SIGKILL);
-	uint64_t value = 42;
-	errno = 0;
-	REQUIRE(qmap.map_push_elem(&value, 0, false) == -EBUSY);
-	REQUIRE(errno == 0);
-	errno = 0;
-	REQUIRE(qmap.map_pop_elem(&value, false) == -EBUSY);
-	REQUIRE(errno == 0);
-	errno = 0;
-	REQUIRE(qmap.map_push_elem(&value, 0, true) == -1);
-	REQUIRE(errno == EBUSY);
-	qmgr->clear_id_at(qfd, qsegment);
-	qsegment.destroy_ptr(qmgr);
+	uint64_t v = 42, out = 0;
+	REQUIRE(qmap.map_push_elem(&v, kBpfExist, true) == 0);
+	REQUIRE(qdup.map_pop_elem(&out, true) == 0);
+	qmgr->clear_id_at(dupfd, qseg);
+	qmgr->clear_id_at(qfd, qseg);
+	qseg.destroy_ptr(qmgr);
 #endif
 }
