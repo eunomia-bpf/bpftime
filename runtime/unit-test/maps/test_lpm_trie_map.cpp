@@ -486,23 +486,25 @@ TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 	REQUIRE(*(uint64_t *)result == 0xdeadbeef);
 
 	// Test some lookups that should not match any entry
-	errno = 0;
+	int err = 0;
+	errno = EDOM;
 	inet_pton(AF_INET, "10.0.0.1", key_ipv4->data);
-	result = trie_ipv4->elem_lookup(key_ipv4);
+	result = trie_ipv4->elem_lookup(key_ipv4, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
-	errno = 0;
+	err = 0;
 	inet_pton(AF_INET, "11.11.11.11", key_ipv4->data);
-	result = trie_ipv4->elem_lookup(key_ipv4);
+	result = trie_ipv4->elem_lookup(key_ipv4, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
-	errno = 0;
+	err = 0;
 	inet_pton(AF_INET6, "2a00:ffff::", key_ipv6->data);
-	result = trie_ipv6->elem_lookup(key_ipv6);
+	result = trie_ipv6->elem_lookup(key_ipv6, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
+	REQUIRE(errno == EDOM);
 
 	// Cleanup
 	if (trie_ipv4) {
@@ -575,24 +577,20 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 	REQUIRE(trie->elem_update(key, &value, 0) == 0);
 
 	// remove non-existent node
+	int err = 0;
 	key->prefixlen = 32;
 	inet_pton(AF_INET, "10.0.0.1", key->data);
-	errno = 0;
-	void *result = trie->elem_lookup(key);
+	void *result = trie->elem_lookup(key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	key->prefixlen = 30; // unused prefix so far
 	inet_pton(AF_INET, "192.255.0.0", key->data);
-	errno = 0;
-	REQUIRE(trie->elem_delete(key) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(trie->elem_delete(key) == -ENOENT);
 
 	key->prefixlen = 16; // same prefix as the root node
 	inet_pton(AF_INET, "192.255.0.0", key->data);
-	errno = 0;
-	REQUIRE(trie->elem_delete(key) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(trie->elem_delete(key) == -ENOENT);
 
 	// assert initial lookup
 	key->prefixlen = 32;
@@ -647,10 +645,10 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 
 	key->prefixlen = 32;
 	inet_pton(AF_INET, "192.168.128.1", key->data);
-	errno = 0;
-	result = trie->elem_lookup(key);
+	err = 0;
+	result = trie->elem_lookup(key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	// Cleanup
 	if (trie) {
@@ -687,7 +685,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	key.prefixlen = 32;
 	key.data = 0;
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle BPF_EXIST differently for empty tries
 	int update_result = trie->elem_update(&key, &value, BPF_EXIST);
 	if (update_result == 0) {
@@ -696,8 +693,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result == -ENOENT);
 	}
 
 	// add a new node
@@ -710,9 +707,7 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	REQUIRE(*(uint32_t *)lookup_result2 == value);
 
 	// add the same node as new node (Error)
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -1);
-	REQUIRE(errno == EEXIST);
+	REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
 
 	// overwrite the existed node
 	value = 4;
@@ -733,7 +728,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	key.prefixlen = 8;
 	key.data = 0;
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle BPF_EXIST differently for LPM tries
 	// Let's check if this is actually supported
 	int update_result2 = trie->elem_update(&key, &value, BPF_EXIST);
@@ -744,8 +738,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result3 != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result3 == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result2 == -ENOENT);
 	}
 
 	// add a new node which is the prefix of the first node
@@ -777,7 +771,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 
 	// overwrite the intermediate node (Error)
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle intermediate nodes differently
 	int update_result3 = trie->elem_update(&key, &value, BPF_EXIST);
 	if (update_result3 == 0) {
@@ -786,8 +779,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result4 != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result4 == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result3 == -ENOENT);
 	}
 
 	// Cleanup
@@ -852,10 +845,8 @@ TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 	key.prefixlen = 32;
 	key.data = 0;
 	value = 3;
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, BPF_ANY) == -1);
-	// bpftime uses ENOSPC instead of E2BIG for capacity exceeded
-	REQUIRE(errno == ENOSPC);
+	// bpftime uses -ENOSPC instead of -E2BIG for capacity exceeded
+	REQUIRE(trie->elem_update(&key, &value, BPF_ANY) == -ENOSPC);
 
 	// update the value of an existed node with BPF_EXIST
 	key.prefixlen = 16;
@@ -921,19 +912,18 @@ static void *lpm_test_command(void *arg)
 					break;
 				}
 			} else if (info->cmd == 1) {
-				errno = 0;
 				ret = info->map->map_delete_elem(key_p, false);
 				if (ret != 0 && ret != -EBUSY &&
-				    errno != ENOENT) {
+				    ret != -ENOENT) {
 					info->ok = false;
 					break;
 				}
 			} else if (info->cmd == 2) {
-				errno = EDEADLK;
+				int err = 0;
 				const void *result = info->map->map_lookup_elem(
-					key_p, false);
-				if (result == nullptr && errno != ENOENT &&
-				    errno != EDEADLK) {
+					key_p, false, &err);
+				if (result == nullptr && err != -ENOENT &&
+				    err != -EBUSY) {
 					info->ok = false;
 					break;
 				}
@@ -1068,9 +1058,8 @@ TEST_CASE("LPM Trie String Iteration",
 		REQUIRE(*(uint32_t *)result == value);
 
 		// re-add i-th element (Error)
-		errno = 0;
-		REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -1);
-		REQUIRE(errno == EEXIST);
+		REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) ==
+			-EEXIST);
 
 		// Overwrite i-th element
 		flags = i % 2 ? 0 : BPF_EXIST;
@@ -1093,9 +1082,7 @@ TEST_CASE("LPM Trie String Iteration",
 	key.prefixlen = sizeof(key.data) * 8;
 	memset(key.data, 0, sizeof(key.data));
 	value = 0;
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, 0) == -1);
-	REQUIRE(errno == ENOSPC);
+	REQUIRE(trie->elem_update(&key, &value, 0) == -ENOSPC);
 
 	// Cleanup
 	if (trie) {
@@ -1239,10 +1226,10 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 		REQUIRE(trie->get_current_entries() == 0);
 
 		// Verify deletion
-		errno = 0;
-		result = trie->elem_lookup(&key);
+		int err = 0;
+		result = trie->elem_lookup(&key, &err);
 		REQUIRE(result == nullptr);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(err == -ENOENT);
 	}
 
 	SECTION("Invalid Operations")
@@ -1251,40 +1238,32 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 		key.prefixlen = 40; // Invalid prefix length (> 32 for IPv4)
 		key.data = htonl(0xC0A80000);
 		uint32_t value = 1;
+		int err = 0;
+		errno = EDOM;
 
 		// Invalid prefix length
-		errno = 0;
-		REQUIRE(trie->elem_update(&key, &value, 0) == -1);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_update(&key, &value, 0) == -EINVAL);
 
 		// Null key
-		errno = 0;
-		REQUIRE(trie->elem_lookup(nullptr) == nullptr);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_lookup(nullptr, &err) == nullptr);
+		REQUIRE(err == -EINVAL);
 
 		// Null value
-		errno = 0;
 		key.prefixlen = 16;
-		REQUIRE(trie->elem_update(&key, nullptr, 0) == -1);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_update(&key, nullptr, 0) == -EINVAL);
+		REQUIRE(errno == EDOM);
 	}
 
 	SECTION("Unsupported Operations")
 	{
 		uint32_t value = 1;
+		errno = EDOM;
 
 		// Push/Pop/Peek operations should not be supported
-		errno = 0;
-		REQUIRE(trie->map_push_elem(&value, 0) == -1);
-		REQUIRE(errno == ENOTSUP);
-
-		errno = 0;
-		REQUIRE(trie->map_pop_elem(&value) == -1);
-		REQUIRE(errno == ENOTSUP);
-
-		errno = 0;
-		REQUIRE(trie->map_peek_elem(&value) == -1);
-		REQUIRE(errno == ENOTSUP);
+		REQUIRE(trie->map_push_elem(&value, 0) == -ENOTSUP);
+		REQUIRE(trie->map_pop_elem(&value) == -ENOTSUP);
+		REQUIRE(trie->map_peek_elem(&value) == -ENOTSUP);
+		REQUIRE(errno == EDOM);
 	}
 
 	// Cleanup
@@ -1376,10 +1355,10 @@ TEST_CASE("LPM Trie Map Longest Prefix Match", "[lpm_trie_map][lpm]")
 
 	// Test 192.168.1.1 -> should not match anything
 	lookup_key.data = htonl(0xC0A80101); // 192.168.1.1
-	errno = 0;
-	result = trie->elem_lookup(&lookup_key);
+	int err = 0;
+	result = trie->elem_lookup(&lookup_key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	// Cleanup
 	if (trie) {

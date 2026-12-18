@@ -306,7 +306,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 	{
 		const size_t n = _max_element_count;
 		if (n == 0)
-			return errno = ENOMEM, -1;
+			return -ENOMEM;
 		uint64_t *meta = lru_data();
 		uint64_t *refs = meta + 1;
 		const uint64_t start =
@@ -341,7 +341,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 				break;
 		}
 		if (victim == END_IDX)
-			return errno = ENOMEM, -1;
+			return -ENOMEM;
 		// Keys may be concurrently reused; atomic reads plus the generation
 		// check under the victim stripe keep unlinking on the right bucket.
 		// Stream relaxed atomic loads word by word so concurrent slot reuse
@@ -351,7 +351,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 		return with_robust_shm_lock(true, blocking,
 			_stripes[b % NUM_LOCK_STRIPES], [&]() -> long {
 				if (load_state(victim) != generation)
-					return errno = EAGAIN, -1;
+					return -EAGAIN;
 				uint32_t prev = END_IDX;
 				for (uint32_t i = __atomic_load_n(&bucket(b)->head_idx,
 					__ATOMIC_RELAXED); i != END_IDX;
@@ -359,7 +359,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 					if (i == victim)
 						return unlink_slot(b, prev, i, nullptr);
 				}
-				return errno = EAGAIN, -1;
+				return -EAGAIN;
 			}, "bpftime_hash_map_lru");
 	}
 
@@ -455,10 +455,8 @@ template <bool Lru> class basic_bpftime_hash_map {
 	long upsert_once(const void *key, const void *value, uint64_t flags,
 		    bool blocking, size_t slice_offset, size_t slice_size)
 	{
-		if (key == nullptr || value == nullptr) {
-			errno = EINVAL;
-			return -1;
-		}
+		if (key == nullptr || value == nullptr)
+			return -EINVAL;
 		const size_t b = bucket_index(key);
 		return with_robust_shm_lock(
 			true, blocking, _stripes[b % NUM_LOCK_STRIPES],
@@ -473,10 +471,8 @@ template <bool Lru> class basic_bpftime_hash_map {
 					if (!bytes_equal_atomic(get_key(idx),
 								key, _key_size))
 						continue;
-					if (flags == FLAG_NOEXIST) {
-						errno = EEXIST;
-						return -1L;
-					}
+					if (flags == FLAG_NOEXIST)
+						return -EEXIST;
 					bytes_write_atomic(
 						static_cast<uint8_t *>(
 							get_value(idx)) +
@@ -486,17 +482,13 @@ template <bool Lru> class basic_bpftime_hash_map {
 						touch(idx);
 					return 0L;
 				}
-				if (flags == FLAG_EXIST) {
-					errno = ENOENT;
-					return -1L;
-				}
+				if (flags == FLAG_EXIST)
+					return -ENOENT;
 				size_t cur =
 					_count.load(std::memory_order_acquire);
 				for (;;) {
-					if (cur >= _max_element_count) {
-						errno = E2BIG;
-						return -1L;
-					}
+					if (cur >= _max_element_count)
+						return -E2BIG;
 					if (_count.compare_exchange_weak(
 						    cur, cur + 1,
 						    std::memory_order_acq_rel,
@@ -508,8 +500,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 				if (claim == END_IDX) {
 					_count.fetch_sub(
 						1, std::memory_order_acq_rel);
-					errno = E2BIG;
-					return -1L;
+					return -E2BIG;
 				}
 				auto *vp =
 					static_cast<uint8_t *>(get_value(claim));
@@ -542,31 +533,25 @@ template <bool Lru> class basic_bpftime_hash_map {
 		if constexpr (!Lru)
 			return upsert_once(key, value, flags, blocking,
 						  slice_offset, slice_size);
-		const int saved_errno = errno;
 		// Release the inserter stripe before acquiring an eviction stripe.
 		for (unsigned attempt = 0;; ++attempt) {
 			long result = upsert_once(key, value, flags, blocking,
-					  slice_offset, slice_size);
-			if (result == 0) {
-				errno = saved_errno;
-				return 0;
-			}
-			if (errno != E2BIG)
+						  slice_offset, slice_size);
+			if (result != -E2BIG)
 				return result;
 			if (!blocking && attempt == 3)
-				return errno = ENOMEM, -1;
-			if (evict_oldest(blocking) < 0 && errno != EAGAIN)
-				return -1;
+				return -ENOMEM;
+			long evict_rc = evict_oldest(blocking);
+			if (evict_rc < 0 && evict_rc != -EAGAIN)
+				return evict_rc;
 		}
 	}
 
 	long erase(const void *key, void *value_out, bool blocking,
 		   size_t copy_bytes = 0)
 	{
-		if (key == nullptr) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key == nullptr)
+			return -ENOENT;
 		const size_t b = bucket_index(key);
 		return with_robust_shm_lock(
 			true, blocking, _stripes[b % NUM_LOCK_STRIPES],
@@ -587,8 +572,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 							   value_out,
 							   copy_bytes);
 				}
-				errno = ENOENT;
-				return -1L;
+				return -ENOENT;
 			},
 			"bpftime_hash_map");
 	}
@@ -596,7 +580,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 	int map_get_next_key(const void *key, void *next_key) const noexcept
 	{
 		if (next_key == nullptr)
-			return errno = EINVAL, -1;
+			return -EINVAL;
 		uint8_t buf[256];
 		void *out = _key_size <= sizeof(buf) ? buf : next_key;
 		const size_t found = key ? find_slot(key) : END_IDX;
@@ -618,7 +602,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 				return 0;
 			}
 		}
-		return errno = ENOENT, -1;
+		return -ENOENT;
 	}
 
 	bool elem_update(const void *k, const void *v)

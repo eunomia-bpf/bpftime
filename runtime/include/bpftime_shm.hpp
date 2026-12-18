@@ -340,6 +340,9 @@ int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 // get the map value size from the global shared memory by fd
 uint32_t bpftime_map_value_size_from_syscall(int fd);
 
+// Map element shims below return 0 on success or a negative -errno code on
+// failure without mutating host errno (only legacy unmigrated backends such as
+// stack_trace and GPU maps still report -1 + errno).
 // use from bpf syscall to get the next key
 int bpftime_map_get_next_key(int fd, const void *key, void *next_key);
 // use from bpf syscall to lookup the elem

@@ -41,20 +41,24 @@ basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
 }
 
 template <bool Lru>
-void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup(const void *key)
+void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup(const void *key,
+						    int *err_out)
 {
 	int cpu = my_sched_getcpu();
 	if (key == nullptr) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	if (cpu < 0 || cpu >= slot_count) {
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	void *base = impl.elem_lookup(key, true);
 	if (base == nullptr) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	return static_cast<uint8_t *>(base) + size_t(stride()) * cpu;
@@ -77,13 +81,11 @@ long basic_per_cpu_hash_map_impl<Lru>::elem_update(const void *key, const void *
 					uint64_t flags)
 {
 	if (!check_update_flags(flags))
-		return -1;
+		return -EINVAL;
 	flags &= 0xFFFFFFFFULL;
 	int cpu = my_sched_getcpu();
-	if (cpu < 0 || cpu >= slot_count) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (cpu < 0 || cpu >= slot_count)
+		return -EINVAL;
 	return impl.upsert(key, value, flags, false, size_t(cpu) * stride(),
 			   value_size);
 }
@@ -103,12 +105,7 @@ int basic_per_cpu_hash_map_impl<Lru>::map_get_next_key(const void *key, void *ne
 template <bool Lru>
 void *basic_per_cpu_hash_map_impl<Lru>::elem_lookup_userspace(const void *key)
 {
-	void *base = impl.elem_lookup(key);
-	if (base == nullptr) {
-		errno = ENOENT;
-		return nullptr;
-	}
-	return base;
+	return impl.elem_lookup(key);
 }
 
 template <bool Lru>
@@ -117,7 +114,7 @@ long basic_per_cpu_hash_map_impl<Lru>::elem_update_userspace(const void *key,
 						  uint64_t flags)
 {
 	if (!check_update_flags(flags))
-		return -1;
+		return -EINVAL;
 	flags &= 0xFFFFFFFFULL;
 	return impl.upsert(key, value, flags, true, 0,
 			   size_t(stride()) * ncpu);
@@ -134,10 +131,8 @@ long basic_per_cpu_hash_map_impl<Lru>::lookup_and_delete_userspace(const void *k
 							void *value,
 							bool from_syscall)
 {
-	if (value == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (value == nullptr)
+		return -EINVAL;
 	// Clamp the copy to value size when slots exceed ncpu.
 	return impl.erase(key, value, from_syscall, size_t(stride()) * ncpu);
 }

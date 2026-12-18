@@ -17,11 +17,12 @@ perf_event_array_map_impl::perf_event_array_map_impl(
 {
 }
 
-void *perf_event_array_map_impl::elem_lookup(const void *key)
+void *perf_event_array_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	int32_t k = *(int32_t *)key;
 	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	return &data[k];
@@ -30,11 +31,10 @@ void *perf_event_array_map_impl::elem_lookup(const void *key)
 long perf_event_array_map_impl::elem_update(const void *key, const void *value,
 					    uint64_t flags)
 {
+	(void)flags;
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= data.size())
+		return -EINVAL;
 	int32_t v = *(int32_t *)value;
 	__atomic_store_n(&data[k], v, __ATOMIC_RELEASE);
 	return 0;
@@ -43,10 +43,8 @@ long perf_event_array_map_impl::elem_update(const void *key, const void *value,
 long perf_event_array_map_impl::elem_delete(const void *key)
 {
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= data.size())
+		return -EINVAL;
 	__atomic_store_n(&data[k], -1, __ATOMIC_RELEASE);
 	return 0;
 }
@@ -64,10 +62,8 @@ int perf_event_array_map_impl::map_get_next_key(const void *key, void *next_key)
 		*out = 0;
 		return 0;
 	}
-	if (index == data.size() - 1) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (index == data.size() - 1)
+		return -ENOENT;
 	*out = index + 1;
 	return 0;
 }

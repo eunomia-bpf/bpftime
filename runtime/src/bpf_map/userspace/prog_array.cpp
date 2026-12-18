@@ -52,15 +52,12 @@ static long raw_bpf_syscall(long cmd, union bpf_attr *attr,
 			 : "memory", "cc");
 	long ret = x0;
 #endif
-	if (ret < 0) {
-		errno = (int)-ret;
-		return -1;
-	}
 	return ret;
 #else
 	// Other Linux architectures do not build the syscall() interposer,
 	// so the libc wrapper reaches the kernel directly.
-	return ::syscall(__NR_bpf, cmd, attr, size);
+	long ret = ::syscall(__NR_bpf, cmd, attr, size);
+	return ret < 0 ? -(errno ? errno : EIO) : ret;
 #endif
 }
 
@@ -88,9 +85,7 @@ my_bpf_syscall_fd(long cmd, union bpf_attr *attr, unsigned long size)
 	long fd;
 	do {
 		fd = raw_bpf_syscall(cmd, attr, size);
-		// The wrapper keeps libc conventions (-1 + errno), so the
-		// retry inspects errno rather than a raw -EAGAIN return.
-	} while (fd < 0 && errno == EAGAIN && --attempts > 0);
+	} while (fd == -EAGAIN && --attempts > 0);
 	return fd;
 }
 
@@ -144,22 +139,25 @@ prog_array_map_impl::prog_array_map_impl(
 
 #if __linux__
 
-void *prog_array_map_impl::elem_lookup(const void *key)
+void *prog_array_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	int32_t k = *(int32_t *)key;
 	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	int32_t value = data[k];
 	if (value == INVALID_ENTRY) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	if (is_userspace_prog_fd_entry(value)) {
 		int fd = decode_userspace_prog_fd(value);
 		if (!bpftime_is_prog_fd(fd)) {
-			errno = ENOENT;
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		current_thread_lookup_val = fd;
@@ -168,7 +166,8 @@ void *prog_array_map_impl::elem_lookup(const void *key)
 	int fd = my_bpf_prog_get_fd_by_id(value);
 	if (fd < 0) {
 		SPDLOG_ERROR("Unable to retrieve prog fd of id {}", value);
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
 	SPDLOG_DEBUG("prog array: fd of prog id {} is {}", value, fd);
@@ -179,11 +178,10 @@ void *prog_array_map_impl::elem_lookup(const void *key)
 long prog_array_map_impl::elem_update(const void *key, const void *value,
 				      uint64_t flags)
 {
+	(void)flags;
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= data.size())
+		return -EINVAL;
 	int32_t v = *(int32_t *)value;
 	if (bpftime_is_prog_fd(v)) {
 		data[k] = encode_userspace_prog_fd(v);
@@ -199,7 +197,7 @@ long prog_array_map_impl::elem_update(const void *key, const void *value,
 		SPDLOG_ERROR(
 			"Unable to get info of fd {} when adding into prog array: {}",
 			v, err);
-		return -1;
+		return err;
 	}
 	data[k] = info.id;
 	shm_holder.global_shared_memory.bump_async_prog_array_gen();
@@ -213,10 +211,8 @@ long prog_array_map_impl::elem_update(const void *key, const void *value,
 long prog_array_map_impl::elem_delete(const void *key)
 {
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= data.size()) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= data.size())
+		return -EINVAL;
 	data[k] = INVALID_ENTRY;
 	shm_holder.global_shared_memory.bump_async_prog_array_gen();
 	return 0;
@@ -235,10 +231,8 @@ int prog_array_map_impl::map_get_next_key(const void *key, void *next_key)
 		*out = 0;
 		return 0;
 	}
-	if (index == data.size() - 1) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (index == data.size() - 1)
+		return -ENOENT;
 	*out = index + 1;
 	return 0;
 }

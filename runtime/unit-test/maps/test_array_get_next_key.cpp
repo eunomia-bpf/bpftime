@@ -63,9 +63,9 @@ void check_array_iteration(int fd)
 	// The last index is the only one that ends the walk.
 	const uint32_t last = 3;
 	next = 0xffffffffu;
-	errno = 0;
-	REQUIRE(bpftime_map_get_next_key(fd, &last, &next) == -1);
-	REQUIRE(errno == ENOENT);
+	errno = EDOM;
+	REQUIRE(bpftime_map_get_next_key(fd, &last, &next) == -ENOENT);
+	REQUIRE(errno == EDOM);
 }
 } // namespace
 

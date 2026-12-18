@@ -111,7 +111,7 @@ class lpm_trie_map_impl {
 			  unsigned int value_size, unsigned int max_entries);
 	~lpm_trie_map_impl();
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 	long elem_update(const void *key, const void *value, uint64_t flags,
 			 bool from_syscall = true);
 	long elem_delete(const void *key, bool from_syscall = true);

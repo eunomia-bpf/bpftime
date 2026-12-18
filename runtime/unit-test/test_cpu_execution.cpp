@@ -260,12 +260,12 @@ TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
 	per_cpu_array_map_impl map(mem, sizeof(uint64_t), 4, 0);
 	uint32_t key = 0;
 	uint64_t val = 99;
-	errno = 0;
-	REQUIRE(map.elem_lookup(&key) == nullptr);
-	REQUIRE(errno == EINVAL);
-	errno = 0;
-	REQUIRE(map.elem_update(&key, &val, 0) == -1);
-	REQUIRE(errno == EINVAL);
+	int err = 0;
+	errno = EDOM;
+	REQUIRE(map.elem_lookup(&key, &err) == nullptr);
+	REQUIRE(err == -EINVAL);
+	REQUIRE(map.elem_update(&key, &val, 0) == -EINVAL);
+	REQUIRE(errno == EDOM);
 }
 
 namespace

@@ -96,9 +96,10 @@ class bloom_filter_map_impl {
 	 * @brief elem_lookup is not supported for Bloom Filter.
 	 * Use map_peek_elem instead for membership testing.
 	 * @param key Ignored.
-	 * @return Always returns nullptr with errno set to EOPNOTSUPP.
+	 * @return Always returns nullptr (and sets *err_out = -EOPNOTSUPP if
+	 * non-null).
 	 */
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	/**
 	 * @brief Implements BPF_MAP_UPDATE_ELEM for Bloom Filter (Push

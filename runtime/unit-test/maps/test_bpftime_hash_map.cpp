@@ -278,8 +278,8 @@ TEST_CASE("bpftime_hash_map recovers stripe after child dies mid-upsert or mid-e
 		REQUIRE(map->upsert(&k, good_val.data(), 0, false, 0, val_sz) ==
 			0);
 	uint32_t k3 = 3;
-	REQUIRE(map->upsert(&k3, good_val.data(), 0, false, 0, val_sz) == -1);
-	REQUIRE(errno == E2BIG);
+	REQUIRE(map->upsert(&k3, good_val.data(), 0, false, 0, val_sz) ==
+		-E2BIG);
 	REQUIRE(map->get_elem_count() == 4);
 }
 #endif

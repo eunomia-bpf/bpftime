@@ -74,10 +74,8 @@ template <bool IsStack> class queue_stack_map_impl {
 				const unsigned int head = head_of(s),
 						   count = count_of(s);
 				if (_value_size == 0 || _max_entries == 0 ||
-				    count == 0) {
-					errno = ENOENT;
-					return -1;
-				}
+				    count == 0)
+					return -ENOENT;
 				if (value != nullptr)
 					std::memcpy(value,
 						    slot_ptr(read_index(head,
@@ -112,10 +110,8 @@ template <bool IsStack> class queue_stack_map_impl {
 			true, blocking, lock, [&]() -> void * {
 				const uint64_t s = load_state();
 				if (_value_size == 0 || _max_entries == 0 ||
-				    count_of(s) == 0) {
-					errno = ENOENT;
+				    count_of(s) == 0)
 					return nullptr;
-				}
 				return slot_ptr(
 					read_index(head_of(s), count_of(s)));
 			},
@@ -135,28 +131,23 @@ template <bool IsStack> class queue_stack_map_impl {
 
 	int map_get_next_key(const void *, void *) const noexcept
 	{
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	long map_push_elem(const void *value, uint64_t flags,
 			   bool blocking = true)
 	{
 		if (value == nullptr || _value_size == 0 || _max_entries == 0 ||
-		    (flags != BPF_ANY && flags != BPF_EXIST)) {
-			errno = EINVAL;
-			return -1;
-		}
+		    (flags != BPF_ANY && flags != BPF_EXIST))
+			return -EINVAL;
 		return with_robust_shm_lock(
 			true, blocking, lock, [&]() -> long {
 				const uint64_t s = load_state();
 				const unsigned int head = head_of(s),
 						   count = count_of(s);
 				if (count >= _max_entries) {
-					if (flags != BPF_EXIST) {
-						errno = E2BIG;
-						return -1;
-					}
+					if (flags != BPF_EXIST)
+						return -E2BIG;
 					std::memcpy(slot_ptr(head), value,
 						    _value_size);
 					publish(next_index(head), count);
@@ -172,19 +163,15 @@ template <bool IsStack> class queue_stack_map_impl {
 
 	long map_pop_elem(void *value, bool blocking = true)
 	{
-		if (value == nullptr) {
-			errno = EINVAL;
-			return -1;
-		}
+		if (value == nullptr)
+			return -EINVAL;
 		return read_elem(value, true, blocking);
 	}
 
 	long map_peek_elem(void *value, bool blocking = true)
 	{
-		if (value == nullptr) {
-			errno = EINVAL;
-			return -1;
-		}
+		if (value == nullptr)
+			return -EINVAL;
 		return read_elem(value, false, blocking);
 	}
 

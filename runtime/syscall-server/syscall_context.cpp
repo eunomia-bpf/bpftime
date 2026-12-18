@@ -462,6 +462,45 @@ void syscall_context::release_map_in_map_refs(int outer_fd)
 		release_owned_map_fd(fd);
 }
 
+// Callers must zero errno beforehand so legacy -1 + errno backends remain
+// distinguishable from converted backends returning -EPERM (-1).
+static inline long finish_map_syscall(long rc) noexcept
+{
+	if (rc >= 0)
+		return rc;
+	if (rc < -1)
+		errno = static_cast<int>(-rc);
+	else if (errno == 0)
+		errno = EPERM;
+	return -1;
+}
+
+static inline const void *lookup_map_for_syscall(int fd,
+						 const void *key) noexcept
+{
+	errno = 0;
+	auto &shm = bpftime::shm_holder.global_shared_memory;
+	if (!shm.is_map_fd(fd)) {
+		errno = ENOENT;
+		return nullptr;
+	}
+	auto *handler =
+		std::get_if<bpftime::bpf_map_handler>(&shm.get_handler(fd));
+	if (!handler) {
+		errno = ENOENT;
+		return nullptr;
+	}
+	int err = 0;
+	const void *value_ptr = handler->map_lookup_elem(key, true, &err);
+	if (value_ptr == nullptr) {
+		if (err < 0)
+			errno = -err;
+		else if (errno == 0)
+			errno = ENOENT;
+	}
+	return value_ptr;
+}
+
 long syscall_context::handle_map_update(int fd, const void *key,
 					const void *value, uint64_t flags)
 {
@@ -470,7 +509,9 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
 	    (type != bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS &&
 	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
-		return bpftime_map_update_elem(fd, key, value, flags);
+		errno = 0;
+		return finish_map_syscall(
+			bpftime_map_update_elem(fd, key, value, flags));
 	}
 	if (attr.flags & BPF_F_RDONLY) {
 		errno = EPERM;
@@ -494,12 +535,14 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	int replaced_fd = -1;
 	{
 		std::lock_guard lock(map_in_map_refs_mutex);
+		errno = 0;
 		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 		if (result < 0) {
+			long rc = finish_map_syscall(result);
 			int saved_errno = errno;
 			release_owned_map_fd(owned_fd);
 			errno = saved_errno;
-			return result;
+			return rc;
 		}
 		auto &refs = map_in_map_refs[fd];
 		if (auto it = refs.find(owned_key); it != refs.end())
@@ -517,16 +560,19 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 	bpftime::bpf_map_type type;
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
 	    (type != bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS &&
-	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS))
-		return bpftime_map_delete_elem(fd, key);
+	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
+		errno = 0;
+		return finish_map_syscall(bpftime_map_delete_elem(fd, key));
+	}
 
 	std::string owned_key(static_cast<const char *>(key), attr.key_size);
 	int removed_fd = -1;
 	{
 		std::lock_guard lock(map_in_map_refs_mutex);
+		errno = 0;
 		long result = bpftime_map_delete_elem(fd, key);
 		if (result < 0)
-			return result;
+			return finish_map_syscall(result);
 		if (auto outer = map_in_map_refs.find(fd);
 		    outer != map_in_map_refs.end()) {
 			if (auto it = outer->second.find(owned_key);
@@ -1006,14 +1052,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			bpftime::get_software_perf_sampler()
 				.drain_async_tail_calls();
 		}
-		errno = 0;
-		auto value_ptr = bpftime_map_lookup_elem(
+		auto value_ptr = lookup_map_for_syscall(
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
-		if (value_ptr == nullptr) {
-			if (errno == 0)
-				errno = ENOENT;
+		if (value_ptr == nullptr)
 			return -1;
-		}
 		memcpy((void *)(uintptr_t)attr->value, value_ptr,
 		       bpftime_map_value_size_from_syscall(attr->map_fd));
 		maybe_complete_system_analysis(
@@ -1061,9 +1103,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
-		return bpftime_map_lookup_and_delete_elem(
+		errno = 0;
+		return finish_map_syscall(bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
-			(void *)(uintptr_t)attr->value);
+			(void *)(uintptr_t)attr->value));
 	}
 	case BPF_MAP_LOOKUP_BATCH:
 	case BPF_MAP_UPDATE_BATCH:
@@ -1127,15 +1170,16 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					got ? keys + (got - 1) * key_size : in;
 				char *key = keys + got * key_size;
 				errno = 0;
-				if (bpftime_map_get_next_key(batch.map_fd, prev,
-							     key) != 0) {
+				int next_rc = bpftime_map_get_next_key(
+					batch.map_fd, prev, key);
+				if (next_rc != 0) {
+					(void)finish_map_syscall(next_rc);
 					end_errno = errno ? errno : ENOENT;
 					break;
 				}
-				errno = 0;
 				const void *value =
-					bpftime_map_lookup_elem(batch.map_fd,
-								key);
+					lookup_map_for_syscall(batch.map_fd,
+							       key);
 				if (value == nullptr) {
 					if (errno != 0 && errno != ENOENT)
 						return -1;
@@ -1211,9 +1255,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		for (uint32_t i = 0; i < walked; i++) {
 			char *key = keys + i * key_size;
 			errno = 0;
-			if (bpftime_map_lookup_and_delete_elem(
-				    batch.map_fd, key,
-				    values + done * value_size) != 0) {
+			long lad_rc = bpftime_map_lookup_and_delete_elem(
+				batch.map_fd, key, values + done * value_size);
+			if (lad_rc != 0) {
+				(void)finish_map_syscall(lad_rc);
 				// The kernel's syscall drain stops at the
 				// first element the map cannot serve (for
 				// example ENOTSUP on ARRAY) and reports it;
@@ -1249,9 +1294,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			bpftime::get_software_perf_sampler()
 				.drain_async_tail_calls();
 		}
-		return (long)(uintptr_t)bpftime_map_get_next_key(
+		errno = 0;
+		return finish_map_syscall(bpftime_map_get_next_key(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
-			(void *)(uintptr_t)attr->next_key);
+			(void *)(uintptr_t)attr->next_key));
 	}
 	case BPF_PROG_LOAD:
 		// Load a program?

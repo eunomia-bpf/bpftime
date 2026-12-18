@@ -203,12 +203,12 @@ TEST_CASE("map helpers leave the host errno untouched", "[map_helpers]")
 	REQUIRE(bpftime_map_push_elem_helper(queue_fd, value_arg, 0, 0, 0) == 0);
 	REQUIRE(errno == sentinel);
 
-	// The syscall-facing path is the opposite: a program libbpf caller
-	// branches on -1 + errno, so there it must survive.
-	errno = 0;
+	// Internal shm/map lookups never mutate errno; the outermost
+	// syscall-server boundary converts nullptr/err_out to ENOENT.
+	errno = sentinel;
 	REQUIRE(bpftime_map_lookup_elem_with_origin(lru_errno_fd, &absent_key,
 						     true) == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(errno == sentinel);
 
 	shm_window.reset();
 	bpftime_destroy_global_shm();

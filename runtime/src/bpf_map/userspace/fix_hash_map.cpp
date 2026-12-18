@@ -29,10 +29,7 @@ basic_hash_map_impl<Lru>::basic_hash_map_impl(managed_shared_memory &memory,
 template <bool Lru>
 void *basic_hash_map_impl<Lru>::elem_lookup(const void *key)
 {
-	void *value = map_impl.elem_lookup(key, Lru);
-	if (value == nullptr)
-		errno = ENOENT;
-	return value;
+	return map_impl.elem_lookup(key, Lru);
 }
 
 template <bool Lru>
@@ -40,10 +37,8 @@ long basic_hash_map_impl<Lru>::elem_update(const void *key,
 					   const void *value,
 					   uint64_t flags, bool from_syscall)
 {
-	if (!is_good_update_flag(flags)) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (!is_good_update_flag(flags))
+		return -EINVAL;
 	return map_impl.upsert(key, value, flags, from_syscall, 0,
 				_value_size);
 }
@@ -59,10 +54,8 @@ int basic_hash_map_impl<Lru>::lookup_and_delete(const void *key,
 						void *value_out,
 						bool from_syscall)
 {
-	if (value_out == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (value_out == nullptr)
+		return -EINVAL;
 	return (int)map_impl.erase(key, value_out, from_syscall);
 }
 

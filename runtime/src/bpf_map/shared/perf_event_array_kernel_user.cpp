@@ -72,9 +72,10 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 	}
 	SPDLOG_DEBUG("Received data output for kernel perf event array {}",
 		     kernel_perf_id);
-	auto user_rb = ensure_current_map_user_ringbuf();
+	int err = 0;
+	auto user_rb = ensure_current_map_user_ringbuf(&err);
 	if (!user_rb)
-		return -(errno ? errno : EPERM);
+		return err < 0 ? err : -EPERM;
 	SPDLOG_DEBUG("User ringbuf ensured: {:x}", (uintptr_t)user_rb);
 	void *mem = user_rb->reserve(size + 8);
 	if (!mem) {
@@ -156,11 +157,13 @@ perf_event_array_kernel_user_impl::~perf_event_array_kernel_user_impl()
 		close(transporter_prog_fd);
 }
 
-void *perf_event_array_kernel_user_impl::elem_lookup(const void *key)
+void *perf_event_array_kernel_user_impl::elem_lookup(const void *key,
+						     int *err_out)
 {
 	int32_t k = *(int32_t *)key;
 	if (k < 0 || (size_t)k >= max_ent) {
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	SPDLOG_INFO(
@@ -173,11 +176,10 @@ long perf_event_array_kernel_user_impl::elem_update(const void *key,
 						    const void *value,
 						    uint64_t flags)
 {
+	(void)flags;
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= max_ent) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= max_ent)
+		return -EINVAL;
 	int32_t v = *(int32_t *)value;
 	SPDLOG_INFO(
 		"Updating key {}, value {} from perf event array kernel user, which is useless",
@@ -188,10 +190,8 @@ long perf_event_array_kernel_user_impl::elem_update(const void *key,
 long perf_event_array_kernel_user_impl::elem_delete(const void *key)
 {
 	int32_t k = *(int32_t *)key;
-	if (k < 0 || (size_t)k >= max_ent) {
-		errno = EINVAL;
-		return -1;
-	}
+	if (k < 0 || (size_t)k >= max_ent)
+		return -EINVAL;
 	SPDLOG_INFO(
 		"Deleting key {} from perf event array kernel user, which is useless",
 		k);
@@ -208,22 +208,19 @@ int perf_event_array_kernel_user_impl::map_get_next_key(const void *key,
 	}
 	int32_t k = *(int32_t *)key;
 	// The last key
-	if ((size_t)(k + 1) == max_ent) {
-		errno = ENOENT;
-		return -1;
-	}
-	if (k < 0 || (size_t)k >= max_ent) {
-		errno = EINVAL;
-		return -1;
-	}
+	if ((size_t)(k + 1) == max_ent)
+		return -ENOENT;
+	if (k < 0 || (size_t)k >= max_ent)
+		return -EINVAL;
 	*out = k + 1;
 	return 0;
 }
 user_ringbuffer_wrapper *
-perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf()
+perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf(int *err_out)
 {
 	if (user_rb_id <= 0) {
-		errno = EPERM;
+		if (err_out)
+			*err_out = -EPERM;
 		return nullptr;
 	}
 	ensure_user_rb_map_initialized();
@@ -232,7 +229,8 @@ perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf()
 		return itr->second.get();
 	auto ptr = std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
 	if (!ptr->rb) {
-		errno = ptr->init_errno ? ptr->init_errno : EPERM;
+		if (err_out)
+			*err_out = -(ptr->init_errno ? ptr->init_errno : EPERM);
 		return nullptr;
 	}
 	auto *raw_ptr = ptr.get();
