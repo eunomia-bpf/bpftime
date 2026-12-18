@@ -22,7 +22,7 @@ nv_gpu_array_host_map_impl::try_initialize_for_agent_and_get_mapped_address()
 		return (CUdeviceptr)data_buffer.data();
 	}
 	return static_cast<CUdeviceptr>(
-		local_gpu_devptr_cache::instance().get_or_init(this, [&]() {
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_array_host_map_impl at pid {}, "
 				"shared mem addr={:x}",
@@ -140,6 +140,5 @@ int nv_gpu_array_host_map_impl::map_get_next_key(const void *key,
 
 nv_gpu_array_host_map_impl::~nv_gpu_array_host_map_impl()
 {
-	local_gpu_devptr_cache::instance().erase(this);
 	SPDLOG_DEBUG("Destroying nv_gpu_array_host_map_impl");
 }

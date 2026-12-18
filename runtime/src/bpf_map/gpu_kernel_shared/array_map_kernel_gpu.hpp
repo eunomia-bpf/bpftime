@@ -20,6 +20,7 @@ class array_map_kernel_gpu_impl {
 	int map_fd = -1;
 	int kernel_map_id = -1;
 	bool has_kernel_map = false;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
 	void *mmap_ptr;
 

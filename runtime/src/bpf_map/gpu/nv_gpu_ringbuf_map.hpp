@@ -31,6 +31,7 @@ class nv_gpu_ringbuf_map_impl {
 	uint64_t thread_count;
 
 	uint64_t entry_size;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
     public:
 	const static bool should_lock = true;

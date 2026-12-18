@@ -17,6 +17,7 @@ class nv_gpu_per_thread_array_map_impl {
 	uint64_t thread_count;
 
 	uint64_t entry_size;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
 	bytes_vec value_buffer;
 

@@ -18,6 +18,7 @@ class nv_gpu_shared_array_host_map_impl {
 
 	uint64_t value_size;
 	uint64_t max_entries;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
     public:
 	const static bool should_lock = true;

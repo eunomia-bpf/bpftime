@@ -28,7 +28,7 @@ nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 		return (CUdeviceptr)data_buffer.data();
 	}
 	return static_cast<CUdeviceptr>(
-		local_gpu_devptr_cache::instance().get_or_init(this, [&]() {
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_ringbuf_map_impl at pid {}",
 				getpid());
@@ -77,7 +77,6 @@ int nv_gpu_ringbuf_map_impl::drain_data(
 
 nv_gpu_ringbuf_map_impl::~nv_gpu_ringbuf_map_impl()
 {
-	local_gpu_devptr_cache::instance().erase(this);
 }
 
 void *nv_gpu_ringbuf_map_impl::elem_lookup(const void *key)

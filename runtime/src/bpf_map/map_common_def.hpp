@@ -11,8 +11,12 @@
 #include <boost/interprocess/containers/vector.hpp>
 #include <cstdint>
 #include <functional>
-#include <mutex>
-#include <unordered_map>
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#include <atomic>
+#include <chrono>
+#include <sched.h>
+#include <type_traits>
+#endif
 #include "platform_utils.hpp"
 
 namespace bpftime
@@ -82,31 +86,72 @@ static inline bool check_update_flags(uint64_t flags)
 	return true;
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
+// Trivially destructible lock-free .bss cache keyed by per-instance SHM
+// token (even >= 2; odd = init in progress), avoiding both static C++ heap
+// containers in injected code and cross-process SHM address-reuse aliasing.
 struct local_gpu_devptr_cache {
-	std::mutex mu;
-	std::unordered_map<const void *, uint64_t> entries;
-	static local_gpu_devptr_cache &instance()
+	struct slot {
+		std::atomic<uint64_t> token;
+		std::atomic<uint64_t> devptr;
+	};
+	static constexpr size_t CAPACITY = 256;
+	slot slots[CAPACITY];
+
+	static inline std::atomic<uint64_t> seq{ 1 };
+	static uint64_t next_token() noexcept
 	{
-		static local_gpu_devptr_cache inst;
-		return inst;
+		const uint64_t now = static_cast<uint64_t>(
+			std::chrono::steady_clock::now().time_since_epoch().count());
+		const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+		return (((now << 16) ^ id) << 1) | 2ULL;
 	}
 	template <typename InitFn>
-	uint64_t get_or_init(const void *owner, InitFn &&init_fn)
+	uint64_t get_or_init(uint64_t ready_tok, InitFn &&init_fn)
 	{
-		std::lock_guard<std::mutex> lock(mu);
-		if (auto it = entries.find(owner); it != entries.end())
-			return it->second;
-		uint64_t ptr = static_cast<uint64_t>(init_fn());
-		if (ptr != 0)
-			entries.emplace(owner, ptr);
-		return ptr;
-	}
-	void erase(const void *owner)
-	{
-		std::lock_guard<std::mutex> lock(mu);
-		entries.erase(owner);
+		if (ready_tok < 2 || (ready_tok & 1ULL) != 0)
+			return static_cast<uint64_t>(init_fn());
+		const uint64_t busy_tok = ready_tok | 1ULL;
+		const size_t start =
+			(ready_tok ^ (ready_tok >> 16)) & (CAPACITY - 1);
+		for (size_t i = 0; i < CAPACITY;) {
+			auto &s = slots[(start + i) & (CAPACITY - 1)];
+			uint64_t cur = s.token.load(std::memory_order_acquire);
+			if (cur == ready_tok)
+				return s.devptr.load(std::memory_order_relaxed);
+			if (cur == busy_tok) {
+				sched_yield();
+				continue;
+			}
+			if (cur == 0) {
+				if (!s.token.compare_exchange_strong(
+					    cur, busy_tok,
+					    std::memory_order_acq_rel,
+					    std::memory_order_acquire))
+					continue;
+				struct release_guard {
+					std::atomic<uint64_t> &tok;
+					bool committed = false;
+					~release_guard()
+					{
+						if (!committed)
+							tok.store(0, std::memory_order_release);
+					}
+				} guard{ s.token };
+				uint64_t ptr = static_cast<uint64_t>(init_fn());
+				if (ptr != 0) {
+					s.devptr.store(ptr, std::memory_order_relaxed);
+					s.token.store(ready_tok, std::memory_order_release);
+					guard.committed = true;
+				}
+				return ptr;
+			}
+			++i;
+		}
+		return static_cast<uint64_t>(init_fn());
 	}
 };
+inline local_gpu_devptr_cache g_local_gpu_devptr_cache{};
+static_assert(std::is_trivially_destructible_v<local_gpu_devptr_cache>);
 #endif
 } // namespace bpftime
 

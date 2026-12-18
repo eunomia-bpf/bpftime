@@ -73,7 +73,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
 
-  - Context: removes `pid_devptr_map` (`boost::unordered_map<int, CUdeviceptr>` in `managed_shared_memory`) from all 6 CUDA map backends (`nv_gpu_ringbuf_map`, `nv_gpu_shared_array_map`, `nv_gpu_shared_array_host_map`, `nv_gpu_array_host_map`, `nv_gpu_per_thread_array_map`, `array_map_kernel_gpu`) and removes unused `nv_gpu_ringbuf_map_impl::local_buffer`, storing each process's own `CUdeviceptr` in a shared 25-line process-local `local_gpu_devptr_cache` (requires matching server and agent builds).
+  - Context: removes `pid_devptr_map` (`boost::unordered_map<int, CUdeviceptr>` in `managed_shared_memory`) from all 6 CUDA map backends (`nv_gpu_ringbuf_map`, `nv_gpu_shared_array_map`, `nv_gpu_shared_array_host_map`, `nv_gpu_array_host_map`, `nv_gpu_per_thread_array_map`, `array_map_kernel_gpu`) and removes unused `nv_gpu_ringbuf_map_impl::local_buffer`. Computes the non-kernel `array_map_kernel_gpu` device pointer directly from segment base + offset without caching, and stores mapped IPC/host-registered `CUdeviceptr` handles in a lock-free, trivially destructible `.bss` table (`g_local_gpu_devptr_cache`) keyed by per-instance `uint64_t cache_token` (zero new lock, zero `static` heap-owning C++ container, immune to SHM address-reuse aliasing; requires matching server and agent builds).
 
 - **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
 

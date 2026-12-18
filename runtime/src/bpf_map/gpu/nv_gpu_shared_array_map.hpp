@@ -21,6 +21,7 @@ class nv_gpu_shared_array_map_impl {
 	CUstream agent_stream;
 	uint64_t value_size;
 	uint64_t max_entries;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
 	// Host-side staging buffer for single entry
 	bytes_vec value_buffer;

@@ -210,7 +210,6 @@ int nv_gpu_shared_array_map_impl::map_get_next_key(const void *key,
 
 nv_gpu_shared_array_map_impl::~nv_gpu_shared_array_map_impl()
 {
-	local_gpu_devptr_cache::instance().erase(this);
 	auto total_buffer_size = (uint64_t)value_size * max_entries;
 	bpftime::gpu::gdrcopy::destroy_gdrcopy_mapping_for_owner(
 		this, "BPF_MAP_TYPE_GPU_ARRAY_MAP", total_buffer_size);
@@ -252,7 +251,7 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 		return server_gpu_shared_mem;
 	}
 	return static_cast<CUdeviceptr>(
-		local_gpu_devptr_cache::instance().get_or_init(this, [&]() -> CUdeviceptr {
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() -> CUdeviceptr {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_shared_array_map_impl at pid {}",
 				getpid());

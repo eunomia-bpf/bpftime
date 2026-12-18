@@ -226,7 +226,6 @@ int array_map_kernel_gpu_impl::map_get_next_key(const void *key, void *next_key)
 
 array_map_kernel_gpu_impl::~array_map_kernel_gpu_impl()
 {
-	local_gpu_devptr_cache::instance().erase(this);
 	if (map_fd >= 0) {
 		close(map_fd);
 	}
@@ -245,49 +244,35 @@ CUdeviceptr
 array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 {
 	if (!has_kernel_map) {
-		return static_cast<CUdeviceptr>(
-			local_gpu_devptr_cache::instance().get_or_init(
-				this, [&]() {
-					const auto seg_host_base =
-						shm_holder.global_shared_memory
-							.get_segment_base();
-					const auto seg_device_base =
-						shm_holder.global_shared_memory
-							.get_cuda_segment_device_base();
-					if (seg_host_base == 0 ||
-					    seg_device_base == 0) {
-						throw std::runtime_error(
-							"CUDA shared memory device pointer not initialized");
-					}
-					const auto host_ptr =
-						reinterpret_cast<uintptr_t>(
-							value_data.data());
-					const auto seg_size =
-						shm_holder.global_shared_memory
-							.get_segment_size();
-					if (host_ptr < seg_host_base ||
-					    host_ptr >=
-						    seg_host_base + seg_size) {
-						throw std::runtime_error(
-							"map value buffer is outside the shared memory segment");
-					}
-					const auto offset =
-						static_cast<intptr_t>(host_ptr) -
-						static_cast<intptr_t>(
-							seg_host_base);
-					return static_cast<CUdeviceptr>(
-						static_cast<uintptr_t>(
-							static_cast<intptr_t>(
-								seg_device_base) +
-							offset));
-				}));
+		const auto seg_host_base =
+			shm_holder.global_shared_memory.get_segment_base();
+		const auto seg_device_base =
+			shm_holder.global_shared_memory
+				.get_cuda_segment_device_base();
+		if (seg_host_base == 0 || seg_device_base == 0) {
+			throw std::runtime_error(
+				"CUDA shared memory device pointer not initialized");
+		}
+		const auto host_ptr =
+			reinterpret_cast<uintptr_t>(value_data.data());
+		const auto seg_size =
+			shm_holder.global_shared_memory.get_segment_size();
+		if (host_ptr < seg_host_base ||
+		    host_ptr >= seg_host_base + seg_size) {
+			throw std::runtime_error(
+				"map value buffer is outside the shared memory segment");
+		}
+		const auto offset = static_cast<intptr_t>(host_ptr) -
+				    static_cast<intptr_t>(seg_host_base);
+		return static_cast<CUdeviceptr>(static_cast<uintptr_t>(
+			static_cast<intptr_t>(seg_device_base) + offset));
 	}
 	if (!init_map_fd() || mmap_ptr == nullptr) {
 		throw std::runtime_error(
 			"Kernel map is not mmap-able (required for kernel-gpu-shared map)");
 	}
 	return static_cast<CUdeviceptr>(
-		local_gpu_devptr_cache::instance().get_or_init(this, [&]() {
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
 			auto size = bpf_map_mmap_sz(_value_size, _max_entries);
 			SPDLOG_INFO(
 				"Initializing array_map_kernel_gpu_impl at pid {}, mmap_ptr = 0x{:x}, mmap_sz = {}",
