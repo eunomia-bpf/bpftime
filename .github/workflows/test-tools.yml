@@ -2,8 +2,6 @@ name: Build and test bpftime tools
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "15 5 * * *"
   push:
     branches: ["master"]
     paths:

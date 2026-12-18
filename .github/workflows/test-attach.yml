@@ -2,8 +2,6 @@ name: Build and Attach Tests Workflow
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 5 * * *"
   push:
     branches: ["master"]
     paths:

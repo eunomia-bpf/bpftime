@@ -2,8 +2,6 @@ name: Build and test runtime
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * *"
   push:
     branches: ["master"]
     paths:

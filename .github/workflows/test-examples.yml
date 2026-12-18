@@ -2,8 +2,6 @@ name: Build and run all integrated tests (examples)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "30 4 * * *"
   push:
     branches: ["master"]
     paths:
@@ -88,8 +86,7 @@ jobs:
         enable_jit:
           - true
           - false
-        # PRs validate on Ubuntu 22.04; Fedora runs on master pushes, nightly
-        # schedule, and manual dispatch.
+        # PRs validate on Ubuntu 22.04; Fedora runs on master pushes and manual dispatch.
         container: ${{ fromJSON(github.event_name == 'pull_request' && '[{"image":"ubuntu-2204","name":"ubuntu"}]' || '[{"image":"ubuntu-2204","name":"ubuntu"},{"image":"fedora-39","name":"fedora"}]') }}
     # The VM runners or GitHub's, whichever is picked for this run; job
     # containers on a VM runner run --privileged against that VM's own kernel.
