@@ -1,6 +1,9 @@
 name: Build and Test VM
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: "45 4 * * *"
   push:
     branches: [master]
     paths:
@@ -39,7 +42,7 @@ jobs:
       actions: read
     with:
       hosted: ubuntu-latest
-      jobs: 2
+      jobs: ${{ github.event_name == 'pull_request' && 1 || 2 }}
 
   build:
     needs: pick-runner
@@ -51,17 +54,18 @@ jobs:
       # the others and hide their real results (GitHub defaults to true).
       fail-fast: false
       matrix:
-        container:
-          - ubuntu-2204
-          - fedora-39
+        container: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-2204"]' || '["ubuntu-2204","fedora-39"]') }}
     container: 
       image: "manjusakalza/bpftime-base-image:${{matrix.container}}"
       options: --privileged
     steps:
 
-    - uses: actions/checkout@v2
-      with:
-        submodules: 'recursive'
+    - uses: actions/checkout@v4
+    - name: Initialize required submodules
+      run: |
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        git submodule update --init --depth 1 third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf vm/llvm-jit
+        git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
     - name: Enable ccache
       uses: ./.github/actions/ccache
       with:
