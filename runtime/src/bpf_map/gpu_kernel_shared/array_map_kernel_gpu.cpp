@@ -115,18 +115,22 @@ array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
 	}
 }
 
-void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
+void *array_map_kernel_gpu_impl::elem_lookup(const void *key, int *err_out)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
 		if (key_val >= _max_entries) {
-			errno = ENOENT;
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		return &value_data[key_val * _value_size];
 	}
-	if (!init_map_fd())
+	if (!init_map_fd()) {
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
+	}
 	SPDLOG_DEBUG("Run lookup of shared array map, key={:x}",
 		     (uintptr_t)key);
 	if (mmap_ptr != nullptr) {
@@ -134,8 +138,9 @@ void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
 
 		SPDLOG_DEBUG("mmap handled, key={}", key_val);
 		if (key_val >= _max_entries) {
-			errno = ENOENT;
 			SPDLOG_DEBUG("Returned ENOENT");
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		auto result = &((uint8_t *)mmap_ptr)[key_val * _value_size];
@@ -145,6 +150,8 @@ void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
 	// fallback to read kernel maps
 	int res = bpf_map_lookup_elem(map_fd, key, value_data.data());
 	if (res < 0) {
+		if (err_out)
+			*err_out = res == -1 ? -errno : res;
 		return nullptr;
 	}
 	return (void *)value_data.data();
@@ -155,22 +162,18 @@ long array_map_kernel_gpu_impl::elem_update(const void *key, const void *value,
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &value_data[key_val * _value_size]);
 		return 0;
 	}
 	if (!init_map_fd())
-		return -1;
+		return -ENOENT;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &((uint8_t *)mmap_ptr)[key_val * _value_size]);
 		return 0;
@@ -183,21 +186,17 @@ long array_map_kernel_gpu_impl::elem_delete(const void *key)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&value_data[key_val * _value_size], 0, _value_size);
 		return 0;
 	}
 	if (!init_map_fd())
-		return -1;
+		return -ENOENT;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&((uint8_t *)mmap_ptr)[key_val * _value_size], 0,
 		       _value_size);
 		return 0;
@@ -215,10 +214,8 @@ int array_map_kernel_gpu_impl::map_get_next_key(const void *key, void *next_key)
 	}
 	uint32_t deref_key = *(uint32_t *)key;
 	// Last element
-	if (deref_key == _max_entries - 1) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (deref_key == _max_entries - 1)
+		return -ENOENT;
 	auto key_val = *(uint32_t *)key;
 	*(uint32_t *)next_key = key_val + 1;
 	return 0;

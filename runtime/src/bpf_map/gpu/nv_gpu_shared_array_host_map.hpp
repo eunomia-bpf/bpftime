@@ -27,7 +27,7 @@ class nv_gpu_shared_array_host_map_impl {
 		boost::interprocess::managed_shared_memory &memory,
 		uint64_t value_size, uint64_t max_entries);
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);
 

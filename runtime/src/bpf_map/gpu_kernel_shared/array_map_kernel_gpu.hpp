@@ -33,7 +33,7 @@ class array_map_kernel_gpu_impl {
 		uint32_t value_size, uint32_t max_entries);
 	~array_map_kernel_gpu_impl();
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);
 
