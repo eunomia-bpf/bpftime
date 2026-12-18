@@ -25,6 +25,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Zero host `errno` save/restore wrappers**: Do not add or keep `saved_errno`, `errno_guard`, `host_errno_guard`, or RAII wrappers that save `errno` on entry and write `errno = saved` on exit in `runtime/` or `attach/` (including `agent/`, `bpf_helper.cpp`, `syscall-server/`, and attach trampolines). Existing save/restore guards and tests asserting host `errno` preservation are removed rather than maintained.
   - **Existing `errno` write rules unchanged**: Internal implementations in `runtime/src/` and `attach/` still must not write `errno = ...` (return explicit negative error codes directly); only the outermost `runtime/syscall-server/` POSIX emulation edge converts internal negative return codes to `errno = -rc; return -1`, without adding `saved_errno` save/restore guards. `runtime/include/robust_shm_mutex.hpp` retains its separate explicit-approval gate (#1274).
 
+- **2026-12-18: pin `example/otel-ebpf-profiler` to official release tag `v0.0.202632` instead of tracking rolling upstream `main`** (#1326; CI workflow split into #1334).
+
+  > 能不能指定 release 版本，不要追
+  >
+  > 嗯，example。去锁定，并且example 里面要加入 ci 确保能 work，example 的文档也要按照对外标准写好
+
+  - `example/otel-ebpf-profiler` pins upstream `open-telemetry/opentelemetry-ebpf-profiler` to official release tag `v0.0.202632` (`af6a487f9f0f`), avoiding rolling `main` ABI and config churn.
+  - `example/otel-ebpf-profiler/scripts/run.sh --mode all` runs the unmodified pinned collector end-to-end as an unprivileged user across both uprobe mode (`probe_links`) and default out-of-process On-CPU sampling (C and Python targets without `LD_PRELOAD` on the targets); the GitHub Actions gate (`.github/workflows/test-examples.yml`) is added in #1334. Upgrades move deliberately between official release tags.
+
+
 - **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 
   > 标准库是不是可以白名单啥的？

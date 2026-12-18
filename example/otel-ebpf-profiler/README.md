@@ -1,86 +1,73 @@
-# OpenTelemetry eBPF profiler rootless userspace example
+# OpenTelemetry eBPF Profiler on bpftime (Rootless Userspace)
 
-This example runs the unmodified upstream
-[OpenTelemetry eBPF profiler](https://github.com/open-telemetry/opentelemetry-ebpf-profiler)
-(a Go program built on `cilium/ebpf`) and drives its `malloc`/`free` uprobes
-against a looping victim completely in userspace on top of bpftime — no `sudo`,
-no kernel eBPF, and no `bpftime_daemon`.
+Run the unmodified upstream [OpenTelemetry eBPF profiler](https://github.com/open-telemetry/opentelemetry-ebpf-profiler) at pinned release tag **`v0.0.202632`** (`af6a487f9f0f`) in Linux userspace on `bpftime`, as an unprivileged user with zero kernel eBPF capabilities. The run script exercises two workflows:
 
-## How the rootless seccomp mode works
+- **`--mode cpu`**: out-of-process On-CPU sampling of native C (DWARF unwinding) and Python 3 targets, with zero `LD_PRELOAD` on the targets.
+- **`--mode probe`**: `malloc`/`free` uprobes attached inside a target through `libbpftime-agent.so`, exporting full call stacks.
 
-The Go collector issues `bpf(2)` and `perf_event_open(2)` through raw syscall
-instructions that bypass glibc. With `BPFTIME_GO_SECCOMP=1`,
-`libbpftime-syscall-server.so` installs a seccomp `USER_NOTIF` filter from a
-dynamic-loader constructor (covering the Go runtime entry point) and emulates
-every captured call in userspace: synthetic `/proc/kallsyms` and tracefs event
-IDs, the profiler's map types (including `PROG_ARRAY` tail calls and
-`LPM_TRIE`), and `perf_event_open` uprobe/uretprobe links with `bpf_cookie`.
-The collector and the victim open the same named shared-memory segment
-(`BPFTIME_GLOBAL_SHM_NAME`); the victim's `libbpftime-agent.so` constructor
-enumerates the published handlers and attaches the `malloc`/`free` uprobes
-in-process with Frida. The profiler then receives samples with the victim's
-call stacks and exports them through its debug exporter.
+## Architecture
 
-## Prerequisites
+```mermaid
+flowchart LR
+    subgraph Collector["otelcol-ebpf-profiler (v0.0.202632)"]
+        Go["Go collector"]
+        SS["libbpftime-syscall-server.so<br/>(BPFTIME_GO_SECCOMP=1)"]
+        Go -- "bpf(2) / perf_event_open(2)<br/>via seccomp USER_NOTIF" --> SS
+    end
 
-Build the bpftime runtime libraries from the repository root (the LLVM JIT is
-not required; the uBPF interpreter is enough):
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build --target bpftime-agent bpftime-syscall-server -j"$(nproc)"
+    SS -- "CPU mode: per-thread perf_event_open<br/>(exclude_kernel=1)" --> CpuTarget["C & Python targets<br/>(zero LD_PRELOAD)"]
+    SS -- "Probe mode: maps & links" --> SHM["Shared Memory"]
+    SHM --> Agent["libbpftime-agent.so"]
+    Agent --> ProbeTarget["C victim (malloc/free)"]
 ```
 
-Build the tested upstream profiler revision from a `git clone` (Go 1.25 and
-LLVM 17 are required):
+With `BPFTIME_GO_SECCOMP=1`, `libbpftime-syscall-server.so` installs a seccomp `USER_NOTIF` filter that emulates the collector's raw `bpf(2)` and `perf_event_open(2)` syscalls. CPU mode opens unprivileged per-thread software `perf_event` rings (`exclude_kernel=1`) on same-UID targets and runs the profiler's eBPF unwinder in userspace; probe mode publishes uprobe handlers that `libbpftime-agent.so` attaches in the target via Frida.
+
+## Build (Pinned Tag `v0.0.202632`)
+
+### 1. bpftime runtime libraries
 
 ```sh
-git clone https://github.com/open-telemetry/opentelemetry-ebpf-profiler.git
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_WITH_LIBBPF=ON
+cmake --build build --target bpftime-agent bpftime-syscall-server bpftime_text_segment_transformer -j"$(nproc)"
+```
+
+### 2. Dynamic upstream collector
+
+Requires Go 1.25+ and Clang/LLVM 17. A dynamic ELF (`PT_INTERP`) is required so `LD_PRELOAD` runs on the unmodified upstream source:
+
+```sh
+git clone --depth 1 --branch v0.0.202632 \
+  https://github.com/open-telemetry/opentelemetry-ebpf-profiler.git
 cd opentelemetry-ebpf-profiler
-git checkout 39d09634147c707f035ddda78186054bfe037629
-make ebpf otelcol-ebpf-profiler
-```
-
-### Rootless mode requires a dynamic collector
-
-The default `make` target sets `CGO_ENABLED=0` and produces a statically linked
-executable with no `PT_INTERP`, so `LD_PRELOAD` (and the bpftime seccomp
-constructor) never runs. Rebuild the collector as a dynamic ELF (build flags
-only, no upstream source change):
-
-```sh
+make ebpf generate-collector
 cd cmd/otelcol-ebpf-profiler
 CGO_ENABLED=1 go build -tags "osusergo,netgo" \
   -ldflags "-linkmode=external" -o ../../otelcol-ebpf-profiler-dyn
+readelf -l ../../otelcol-ebpf-profiler-dyn | grep INTERP
 ```
 
-Verify with `readelf -l otelcol-ebpf-profiler-dyn | grep INTERP` and point
-`OTEL_COLLECTOR_BIN` at this `*-dyn` binary.
+## Quick Start
 
-## Run (rootless userspace, no sudo)
-
-From this directory, point the example at the dynamic collector. The script
-auto-detects the victim's `libc.so.6` via `ldd` (override with `LIBC_PATH`):
+From `example/otel-ebpf-profiler/`:
 
 ```sh
-cc -O2 -g -Wall -Wextra victim-src/victim.c -o victim
-OTEL_COLLECTOR_BIN=/path/to/opentelemetry-ebpf-profiler/otelcol-ebpf-profiler-dyn \
-  ./scripts/run.sh
+OTEL_COLLECTOR_BIN=/path/to/otelcol-ebpf-profiler-dyn ./scripts/run.sh --mode all
+OTEL_COLLECTOR_BIN=/path/to/otelcol-ebpf-profiler-dyn ./scripts/run.sh --mode cpu
+OTEL_COLLECTOR_BIN=/path/to/otelcol-ebpf-profiler-dyn ./scripts/run.sh --mode probe
 ```
 
-Useful overrides: `BUILD_DIR` (or `BPFTIME_REPO_ROOT`), `RUN_SECONDS`,
-`LOG_DIR`, `LIBC_PATH`, `BPFTIME_SHM_MEMORY_MB`. The script fails unless all of
-the following are observed:
+Both modes run unprivileged and verify exported OpenTelemetry `Profiles` payloads before exiting `0`. Logs land in `.run-logs/<timestamp>/<mode>/`.
 
-1. `libbpftime-syscall-server.so` enters rootless seccomp mode and creates both
-   `malloc` and `free` userspace uprobe perf-event handlers on `libc.so.6`;
-2. the collector logs `Attached probes` after emulating both `BPF_LINK_CREATE`
-   perf-event links (with `bpf_cookie`) in userspace;
-3. `libbpftime-agent.so` finishes attaching inside the victim (`Attach
-   successfully`, or `Attach finished with ...` when the upstream profiler's
-   kernel-only tracepoint/perf handlers are skipped in userspace);
-4. the collector exports a `Profiles` payload whose `process.executable.name`
-   is `victim`.
+| Mode | Target `LD_PRELOAD` | Config | Verified checks |
+| --- | --- | --- | --- |
+| `cpu` | None | `config/otelcol-cpu.yaml` | Rootless seccomp active, `Attached tracer program`, `Profiles` with `cpu_victim` frames and all four symbolized Python frames (`py_hot_leaf`, `py_mid_compute`, `py_outer_dispatch`, `py_main`) |
+| `probe` | `libbpftime-agent.so` | `config/otelcol.yaml` | Rootless seccomp active, `malloc`/`free` handlers on `libc.so.6`, `Attached probes`, agent attach banner, `Profiles` for `victim` |
 
-Logs are written under `.run-logs/<timestamp>/`: `collector.log`,
-`bpftime-collector.log`, `bpftime-victim.log`, and `victim.log`.
+## Requirements & Options
+
+- **System**: Linux (`x86_64` or `aarch64`), unprivileged user. CPU mode requires `kernel.perf_event_paranoid <= 2` for per-thread `exclude_kernel=1` software `perf_event_open`.
+  - Out-of-process symbolization of sibling processes (for example the Python target under `run.sh --mode cpu`) requires `kernel.yama.ptrace_scope=0`, so `process_vm_readv` can inspect non-descendant target processes.
+- **Python**: standard dynamically linked system Python 3 (for example Debian/Ubuntu `/usr/bin/python3` or Conda Python).
+- **Overrides**: `BUILD_DIR`, `RUN_SECONDS` (default `12`), `LOG_DIR`, `LIBC_PATH`, `PYTHON_BIN`, `BPFTIME_SHM_MEMORY_MB` (default `512`).
