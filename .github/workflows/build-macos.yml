@@ -74,9 +74,8 @@ jobs:
             -DBPFTIME_BUILD_MACOS_EXAMPLE=ON \
             -DBPFTIME_ENABLE_UNIT_TESTING=ON
 
-      # syscall-server pulls in Linux-only headers (asm/unistd.h,
-      # sys/epoll.h) and stays out of the Darwin gate; the agent dylib is
-      # built for the DYLD_INSERT_LIBRARIES preload test.
+      # syscall-server still uses Linux-only headers and stays out; the agent
+      # dylib and the preload example now join the Darwin gate.
       - name: Build runtime, examples, bpftimetool and Frida tests
         run: |
           cmake --build build --target \
