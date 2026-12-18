@@ -3,6 +3,7 @@
 #include <bpftime_logger.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +11,6 @@
 #include <frida-core.h>
 #include <argparse/argparse.hpp>
 #include <filesystem>
-#include <stdexcept>
 #include <unistd.h>
 #include <vector>
 #include <string>
@@ -26,6 +26,7 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if __linux__
 #include <grp.h>
@@ -54,10 +55,14 @@ const char *strchrnul(const char *s, int c)
 	}
 	return s;
 }
-int execvpe(const char *file, char *const argv[], char *const envp[])
+static int exec_command_env(const char *file, char *const argv[],
+			    char *const envp[])
 {
-	for (const char *path = getenv("PATH"); path && *path;
-	     path = strchr(path, ':') + 1) {
+	if (strchr(file, '/') != nullptr) {
+		execve(file, argv, envp);
+		return errno;
+	}
+	for (const char *path = getenv("PATH"); path && *path;) {
 		char buf[PATH_MAX];
 		const char *end = strchrnul(path, ':');
 		size_t len = end - path;
@@ -66,10 +71,10 @@ int execvpe(const char *file, char *const argv[], char *const envp[])
 		strcpy(buf + len + 1, file);
 		execve(buf, argv, envp);
 		if (errno != ENOENT)
-			return -1;
+			return errno;
+		path = *end ? end + 1 : nullptr;
 	}
-	errno = ENOENT;
-	return -1;
+	return ENOENT;
 }
 #elif __linux__
 extern char **environ;
@@ -77,6 +82,12 @@ constexpr const char *AGENT_LIBRARY = "libbpftime-agent.so";
 constexpr const char *SYSCALL_SERVER_LIBRARY = "libbpftime-syscall-server.so";
 constexpr const char *AGENT_TRANSFORMER_LIBRARY =
 	"libbpftime-agent-transformer.so";
+static int exec_command_env(const char *file, char *const argv[],
+			    char *const envp[])
+{
+	execvpe(file, argv, envp);
+	return errno;
+}
 #else
 #error "Unsupported Platform"
 #endif
@@ -169,9 +180,9 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		for (const auto &str : argv)
 			argv_arr.push_back(str.c_str());
 		argv_arr.push_back(nullptr);
-		execvpe(path, (char *const *)argv_arr.data(),
-			(char *const *)env_arr.data());
-		const int exec_error = errno;
+		const int exec_error =
+			exec_command_env(path, (char *const *)argv_arr.data(),
+					 (char *const *)env_arr.data());
 		spdlog::error("execvpe failed for {}: {}", path,
 			      strerror(exec_error));
 		_exit(exec_error == ENOENT ? 127 : 126);
@@ -274,8 +285,8 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 		for (const auto &str : argv)
 			argv_arr.push_back(str.c_str());
 		argv_arr.push_back(nullptr);
-		execvpe(path, (char *const *)argv_arr.data(),
-			(char *const *)env_arr.data());
+		exec_command_env(path, (char *const *)argv_arr.data(),
+				 (char *const *)env_arr.data());
 		_exit(127);
 	}
 	subprocess_pid = pid;
@@ -338,11 +349,11 @@ static std::vector<int> find_pids_by_comm(const std::string &comm_name)
 		if (!is_all_digits(leaf))
 			continue;
 		int pid = 0;
-		try {
-			pid = std::stoi(leaf);
-		} catch (...) {
+		auto res = std::from_chars(
+			leaf.data(), leaf.data() + leaf.size(), pid);
+		if (res.ec != std::errc{} ||
+		    res.ptr != leaf.data() + leaf.size())
 			continue;
-		}
 		std::ifstream ifs(entry.path() / "comm");
 		if (!ifs.is_open())
 			continue;
@@ -736,57 +747,47 @@ extract_path_and_args(const argparse::ArgumentParser &parser,
 		      bool include_runtime_env_options,
 		      bool include_kernel_loader_options)
 {
-	std::vector<std::string> items;
-	std::vector<std::string> env_args;
-	try {
-		items = parser.get<std::vector<std::string>>("COMMAND");
-		if (include_runtime_env_options) {
-			if (parser.get<bool>("--no-jit")) {
-				env_args.emplace_back(
-					"BPFTIME_DISABLE_JIT=true");
-			}
-			if (include_kernel_loader_options &&
-			    parser.get<bool>("--run-with-kernel-verifier")) {
-				env_args.emplace_back(
-					"BPFTIME_RUN_WITH_KERNEL=true");
-			}
-			if (include_kernel_loader_options &&
-			    parser.is_used("--bpftime-not-load-pattern")) {
-				env_args.emplace_back(
-					"BPFTIME_NOT_LOAD_PATTERN=" +
-					parser.get<std::string>(
-						"--bpftime-not-load-pattern"));
-			}
-			if (parser.is_used("--spdlog-level")) {
-				env_args.emplace_back(
-					"SPDLOG_LEVEL=" +
-					parser.get<std::string>(
-						"--spdlog-level"));
-			}
-			if (parser.is_used("--bpftime-log-output")) {
-				env_args.emplace_back(
-					"BPFTIME_LOG_OUTPUT=" +
-					parser.get<std::string>(
-						"--bpftime-log-output"));
-			}
-			if (parser.get<bool>("--allow-external-maps")) {
-				env_args.emplace_back(
-					"BPFTIME_ALLOW_EXTERNAL_MAPS=true");
-			}
-			if (parser.get<bool>("--fuzzy-backtracer")) {
-				env_args.emplace_back(
-					"BPFTIME_FRIDA_FUZZY_BACKTRACER=true");
-			}
-			if (parser.is_used("--memory-size")) {
-				env_args.emplace_back(
-					"BPFTIME_SHM_MEMORY_MB=" +
-					std::to_string(parser.get<int>(
-						"--memory-size")));
-			}
-		}
-	} catch (std::logic_error &err) {
+	auto maybe_items = parser.present<std::vector<std::string>>("COMMAND");
+	if (!maybe_items || maybe_items->empty()) {
 		std::cerr << parser;
 		exit(1);
+	}
+	std::vector<std::string> items = std::move(*maybe_items);
+	std::vector<std::string> env_args;
+	if (include_runtime_env_options) {
+		if (parser.get<bool>("--no-jit")) {
+			env_args.emplace_back("BPFTIME_DISABLE_JIT=true");
+		}
+		if (include_kernel_loader_options &&
+		    parser.get<bool>("--run-with-kernel-verifier")) {
+			env_args.emplace_back("BPFTIME_RUN_WITH_KERNEL=true");
+		}
+		if (include_kernel_loader_options) {
+			if (auto pat = parser.present<std::string>(
+				    "--bpftime-not-load-pattern")) {
+				env_args.emplace_back(
+					"BPFTIME_NOT_LOAD_PATTERN=" + *pat);
+			}
+		}
+		if (auto level = parser.present<std::string>("--spdlog-level")) {
+			env_args.emplace_back("SPDLOG_LEVEL=" + *level);
+		}
+		if (auto out = parser.present<std::string>(
+			    "--bpftime-log-output")) {
+			env_args.emplace_back("BPFTIME_LOG_OUTPUT=" + *out);
+		}
+		if (parser.get<bool>("--allow-external-maps")) {
+			env_args.emplace_back(
+				"BPFTIME_ALLOW_EXTERNAL_MAPS=true");
+		}
+		if (parser.get<bool>("--fuzzy-backtracer")) {
+			env_args.emplace_back(
+				"BPFTIME_FRIDA_FUZZY_BACKTRACER=true");
+		}
+		if (auto mem_mb = parser.present<int>("--memory-size")) {
+			env_args.emplace_back("BPFTIME_SHM_MEMORY_MB=" +
+					      std::to_string(*mem_mb));
+		}
 	}
 	std::string executable = items[0];
 	items.erase(items.begin());
@@ -1250,7 +1251,7 @@ int main(int argc, const char **argv)
 		try {
 			bpftime_initialize_global_shm(
 				bpftime::shm_open_type::SHM_OPEN_ONLY);
-		} catch (std::exception &ex) {
+		} catch (const boost::interprocess::interprocess_exception &) {
 			SPDLOG_WARN(
 				"Shared memory not created, seems syscall server is not running");
 			return 0;

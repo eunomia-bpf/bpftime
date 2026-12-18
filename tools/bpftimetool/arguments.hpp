@@ -1,10 +1,12 @@
 #pragma once
 
 #include <argparse/argparse.hpp>
-#include <cerrno>
+#include <cctype>
+#include <charconv>
 #include <climits>
-#include <cstdlib>
+#include <exception>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Own subparsers for as long as the root parser references them. Keeping the
@@ -18,21 +20,44 @@ struct tool_arguments {
 	argparse::ArgumentParser remove{"remove", "", argparse::default_arguments::help};
 	argparse::ArgumentParser run{"run", "", argparse::default_arguments::help};
 	argparse::ArgumentParser cuda{"run-on-cuda", "", argparse::default_arguments::help};
+	std::string error;
 
-	static auto integer(const std::string &name, int minimum)
+	tool_arguments(const tool_arguments &) = delete;
+	tool_arguments &operator=(const tool_arguments &) = delete;
+
+	static bool parse_nonneg_int(std::string_view value, int minimum, int &out)
 	{
 		// Retain decimal +N/leading whitespace compatibility with strtol.
-		return [name, minimum](const std::string &value) {
-			errno = 0;
-			char *end = nullptr;
-			long number = strtol(value.c_str(), &end, 10);
-			if (errno != 0 || end == value.c_str() || *end != '\0' ||
-			    number < minimum || number > INT_MAX) {
-				throw std::runtime_error("invalid " + name + " '" + value +
-					"'; expected an integer from " +
-					std::to_string(minimum) + " to " + std::to_string(INT_MAX));
+		const char *p = value.data();
+		const char *end = p + value.size();
+		while (p < end && std::isspace(static_cast<unsigned char>(*p)))
+			++p;
+		if (p < end && *p == '+')
+			++p;
+		if (p >= end || *p < '0' || *p > '9')
+			return false;
+		int number = 0;
+		auto res = std::from_chars(p, end, number, 10);
+		if (res.ec != std::errc{} || res.ptr != end || number < minimum)
+			return false;
+		out = number;
+		return true;
+	}
+
+	auto integer(const std::string &name, int minimum)
+	{
+		return [this, name, minimum](const std::string &value) -> int {
+			int number = 0;
+			if (!parse_nonneg_int(value, minimum, number)) {
+				if (error.empty()) {
+					error = "invalid " + name + " '" + value +
+						"'; expected an integer from " +
+						std::to_string(minimum) + " to " +
+						std::to_string(INT_MAX);
+				}
+				return 0;
 			}
-			return static_cast<int>(number);
+			return number;
 		};
 	}
 
@@ -69,8 +94,10 @@ struct tool_arguments {
 		}
 	}
 
-	void parse(int argc, char **argv)
+	bool parse(int argc, char **argv, std::string &err_out)
 	{
+		error.clear();
+		err_out.clear();
 		std::vector<std::string> args(argv, argv + argc);
 		if (argc > 1 && args[1] == "run") {
 			size_t positionals = 0;
@@ -87,13 +114,27 @@ struct tool_arguments {
 				}
 			}
 		}
-		program.parse_args(args);
-		if (argc == 1)
-			throw std::runtime_error("a command is required");
+		try {
+			program.parse_args(args);
+		} catch (const std::exception &err) {
+			err_out = err.what();
+			return false;
+		}
+		if (!error.empty()) {
+			err_out = error;
+			return false;
+		}
+		if (argc == 1) {
+			err_out = "a command is required";
+			return false;
+		}
 		if (argc > 1 && args[1] == "run-on-cuda") {
 			auto dims = cuda.get<std::vector<int>>("dimensions");
-			if (!dims.empty() && dims.size() != 6)
-				throw std::runtime_error("provide all six CUDA dimensions");
+			if (!dims.empty() && dims.size() != 6) {
+				err_out = "provide all six CUDA dimensions";
+				return false;
+			}
 		}
+		return true;
 	}
 };

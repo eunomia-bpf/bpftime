@@ -82,17 +82,16 @@ def main():
 #include <iostream>
 int main(int argc, char **argv) {
     tool_arguments args(argv[0], true);
-    try {
-        args.parse(argc, argv);
-        auto dims = args.cuda.get<std::vector<int>>("dimensions");
-        std::cout << args.cuda.get<std::string>("program") << " "
-                  << args.cuda.present<int>("count").value_or(1);
-        for (int dim : dims) std::cout << " " << dim;
-        std::cout << "\n";
-    } catch (const std::exception &e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    std::string err;
+    if (!args.parse(argc, argv, err)) {
+        std::cerr << "Error: " << err << "\n";
         return 1;
     }
+    auto dims = args.cuda.get<std::vector<int>>("dimensions");
+    std::cout << args.cuda.get<std::string>("program") << " "
+              << args.cuda.present<int>("count").value_or(1);
+    for (int dim : dims) std::cout << " " << dim;
+    std::cout << "\n";
 }
 """)
         repo = Path(__file__).resolve().parents[2]

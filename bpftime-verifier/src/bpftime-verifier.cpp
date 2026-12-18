@@ -84,17 +84,20 @@ verify_ebpf_program_impl(const uint64_t *raw_inst, size_t num_inst,
 	global_program_info = prog.info;
 	std::vector<std::vector<std::string> > notes;
 	auto unmarshal_result = unmarshal(prog, notes);
-	if (std::holds_alternative<std::string>(unmarshal_result)) {
-		return std::get<std::string>(unmarshal_result);
+	if (const auto *err = std::get_if<std::string>(&unmarshal_result)) {
+		return *err;
 	}
-	auto inst_seq = std::get<InstructionSeq>(unmarshal_result);
+	const auto *inst_seq = std::get_if<InstructionSeq>(&unmarshal_result);
+	if (!inst_seq) {
+		return std::string("Unexpected unmarshal result");
+	}
 	ebpf_verifier_stats_t stats;
 	stats.max_instruction_count = stats.total_unreachable =
 		stats.total_warnings = 0;
 	std::string verifier_message;
 	string_capture_streambuf capture_buffer(verifier_message);
 	std::ostream message_stream(&capture_buffer);
-	auto result = ebpf_verify_program(message_stream, inst_seq, prog.info,
+	auto result = ebpf_verify_program(message_stream, *inst_seq, prog.info,
 					  &verifier_options, &stats);
 	if (result) {
 		return {};
