@@ -45,7 +45,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
-#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <vector>
@@ -410,7 +409,9 @@ bool syscall_context::mock_active_for_current_thread() const noexcept
 
 syscall_context::syscall_context()
 {
-	init_original_functions();
+	original_functions_resolved_ = init_original_functions();
+	if (!original_functions_resolved_)
+		return;
 	enable_mock.store(false, std::memory_order_relaxed);
 	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
 	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
@@ -541,7 +542,7 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-void syscall_context::initialize_cuda()
+bool syscall_context::initialize_cuda()
 {
 	SPDLOG_INFO("Initializing CUDA at syscall-server side");
 	initializing_cuda.store(true, std::memory_order_release);
@@ -556,14 +557,14 @@ void syscall_context::initialize_cuda()
 		SPDLOG_ERROR(
 			"Unable to initialize CUDA from syscall server side: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to initialize CUDA from syscall server side");
+		return false;
 	}
-	SPDLOG_INFO("CUDA initialized at syscall server side");
+	SPDLOG_INFO("CUDA initialized at syscall-server side");
+	return true;
 }
 #endif
 
-void syscall_context::try_startup()
+bool syscall_context::try_startup()
 {
 	++mock_disable_depth;
 	struct mock_disable_guard {
@@ -572,13 +573,12 @@ void syscall_context::try_startup()
 			--mock_disable_depth;
 		}
 	} guard;
-	try {
-		start_up(*this);
-	} catch (...) {
+	if (start_up(*this) != 0) {
 		enable_mock_after_initialized.store(false,
 						    std::memory_order_relaxed);
-		throw;
+		return false;
 	}
+	return true;
 }
 
 int syscall_context::handle_close(int fd)
@@ -1283,7 +1283,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				auto result = verifier::verify_ebpf_program(
 					(uint64_t *)(uintptr_t)attr->insns,
 					(size_t)attr->insn_cnt,
-					simple_section_name.value());
+					*simple_section_name);
 				if (result.has_value()) {
 					auto message = fmt_lib::format(
 						"{}{}",
@@ -1478,12 +1478,17 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return -1;
 		}
 		std::vector<uint8_t> mem(in, in + in_size);
-		const auto &handler = std::get<bpftime::bpf_prog_handler>(
-			bpftime::shm_holder.global_shared_memory.get_handler(
-				prog_fd));
-		bpftime::bpftime_prog prog(handler.insns.data(),
-					   handler.insns.size(),
-					   handler.name.c_str());
+		const auto *handler =
+			std::get_if<bpftime::bpf_prog_handler>(
+				&bpftime::shm_holder.global_shared_memory
+					 .get_handler(prog_fd));
+		if (handler == nullptr) {
+			errno = EINVAL;
+			return -1;
+		}
+		bpftime::bpftime_prog prog(handler->insns.data(),
+					   handler->insns.size(),
+					   handler->name.c_str());
 		prog.set_prog_fd(prog_fd);
 		if (bpftime::load_prog_and_helpers(
 			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {
@@ -1983,12 +1988,9 @@ int syscall_context::handle_munmap(void *addr, size_t size)
 	auto handle_mocked_munmap = [&]() {
 		if (auto itr = mocked_mmap_values.find((uintptr_t)addr);
 		    itr != mocked_mmap_values.end()) {
-			try {
-				SPDLOG_DEBUG(
-					"Handling munmap of mocked addr: {:x}, size {}",
-					(uintptr_t)addr, size);
-			} catch (...) {
-			}
+			SPDLOG_DEBUG(
+				"Handling munmap of mocked addr: {:x}, size {}",
+				(uintptr_t)addr, size);
 			mocked_mmap_values.erase(itr);
 			return true;
 		}
