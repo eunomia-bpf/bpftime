@@ -382,8 +382,7 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 	auto &shm = shm_holder.global_shared_memory;
 	if (!shm.is_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected fd {} to be a perf event handler", fd);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 	auto *sw = shm.try_get_software_perf_data(fd);
 	if (sw != nullptr) {
@@ -393,8 +392,7 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 		SPDLOG_ERROR(
 			"Expected perf event handler {} to be a software perf event handler",
 			fd);
-		errno = ENOTSUP;
-		return -1;
+		return -ENOTSUP;
 	}
 }
 
