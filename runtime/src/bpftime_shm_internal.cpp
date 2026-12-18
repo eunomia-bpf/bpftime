@@ -538,82 +538,66 @@ bpftime_shm::try_get_software_perf_data(int fd) const
 	return handler ? handler->try_get_software_perf_data() : nullptr;
 }
 
-bool bpftime_shm::is_stack_trace_map_fd(int fd) const
+const bpf_map_handler *
+bpftime_shm::find_map_handler(int fd, bpf_map_type type) const
 {
 	if (!is_map_fd(fd))
-		return false;
-	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE;
+		return nullptr;
+	const auto *h = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return (h && h->type == type) ? h : nullptr;
+}
+
+bool bpftime_shm::is_stack_trace_map_fd(int fd) const
+{
+	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_STACK_TRACE) != nullptr;
 }
 std::optional<stack_trace_map_impl *>
 bpftime_shm::try_get_stack_trace_impl(int fd) const
 {
-	if (!is_stack_trace_map_fd(fd)) {
-		SPDLOG_ERROR("Expected fd {} to be an stack trace map fd", fd);
-		return {};
-	}
-	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_handler ? map_handler->try_get_stack_trace_map_impl() : std::nullopt;
+	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_STACK_TRACE))
+		return h->try_get_stack_trace_map_impl();
+	SPDLOG_ERROR("Expected fd {} to be an stack trace map fd", fd);
+	return {};
 }
 
 bool bpftime_shm::is_map_fd(int fd) const
 {
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		return false;
-	}
-	const auto &handler = manager->get_handler(fd);
-	return std::holds_alternative<bpftime::bpf_map_handler>(handler);
+	return manager != nullptr && fd >= 0 &&
+	       (std::size_t)fd < manager->size() &&
+	       std::holds_alternative<bpftime::bpf_map_handler>(
+		       manager->get_handler(fd));
 }
 bool bpftime_shm::is_ringbuf_map_fd(int fd) const
 {
-	if (!is_map_fd(fd))
-		return false;
-	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_RINGBUF;
+	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF) != nullptr;
 }
 bool bpftime_shm::is_shared_perf_event_array_map_fd(int fd) const
 {
-	if (!is_map_fd(fd))
-		return false;
-	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY) != nullptr;
 }
 bool bpftime_shm::is_array_map_fd(int fd) const
 {
-	if (!is_map_fd(fd))
-		return false;
-	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_ARRAY;
+	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_ARRAY) != nullptr;
 }
-
 bool bpftime_shm::is_prog_array_map_fd(int fd) const
 {
-	if (!is_map_fd(fd))
-		return false;
-	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY;
+	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) != nullptr;
 }
 std::optional<ringbuf_map_impl *>
 bpftime_shm::try_get_ringbuf_map_impl(int fd) const
 {
-	if (!is_ringbuf_map_fd(fd)) {
-		SPDLOG_ERROR("Expected fd {} to be an ringbuf map fd", fd);
-		return {};
-	}
-	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_handler ? map_handler->try_get_ringbuf_map_impl() : std::nullopt;
+	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF))
+		return h->try_get_ringbuf_map_impl();
+	SPDLOG_ERROR("Expected fd {} to be an ringbuf map fd", fd);
+	return {};
 }
-
 std::optional<array_map_impl *>
 bpftime_shm::try_get_array_map_impl(int fd) const
 {
-	if (!is_array_map_fd(fd)) {
-		SPDLOG_ERROR("Expected fd {} to be an array map fd", fd);
-		return {};
-	}
-	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
-	return map_handler ? map_handler->try_get_array_map_impl() : std::nullopt;
+	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_ARRAY))
+		return h->try_get_array_map_impl();
+	SPDLOG_ERROR("Expected fd {} to be an array map fd", fd);
+	return {};
 }
 bool bpftime_shm::is_prog_fd(int fd) const
 {

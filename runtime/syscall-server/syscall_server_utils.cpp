@@ -537,10 +537,8 @@ int start_up(syscall_context &ctx)
 			SPDLOG_DEBUG(
 				"start_up: attaching to active syscall-server session; preserving live handlers");
 		}
-		shm_holder.global_shared_memory.set_mock_setter([&](bool flg) {
-			ctx.enable_mock_after_initialized.store(
-				flg, std::memory_order_relaxed);
-		});
+		shm_holder.global_shared_memory.set_mock_flag(
+			&ctx.enable_mock_after_initialized);
 #ifdef ENABLE_BPFTIME_VERIFIER
 		std::vector<int32_t> helper_ids;
 		std::map<int32_t, bpftime::verifier::BpftimeHelperProrotype>

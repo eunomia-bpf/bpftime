@@ -367,7 +367,7 @@ using alive_syscall_server_pid_set = atomic_pid_set<64>;
 // global bpftime share memory
 class bpftime_shm {
 	friend class shm_json_import;
-	std::optional<std::function<void(bool)>> mock_setter;
+	std::atomic<bool> *mock_flag = nullptr;
 
 	bpftime::shm_open_type open_type;
 	// shared memory segment
@@ -440,13 +440,13 @@ class bpftime_shm {
 	}
 	void set_enable_mock(bool flag)
 	{
-		if (mock_setter.has_value())
-			(*mock_setter)(flag);
+		if (mock_flag)
+			mock_flag->store(flag, std::memory_order_relaxed);
 	}
-	// Set a callback to configure whether syscall server should enable mock
-	void set_mock_setter(std::function<void(bool)> &&fn)
+	// Register the atomic flag toggled by set_enable_mock().
+	void set_mock_flag(std::atomic<bool> *flag)
 	{
-		mock_setter = fn;
+		mock_flag = flag;
 	}
 	// Get the configuration object
 	const struct runtime_config &get_runtime_config();
@@ -526,6 +526,11 @@ private:
 	// Returns the map handler for `fd`, or nullptr (with errno=ENOENT) if
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
+
+	// Returns the map handler when `fd` holds a map of `type`, otherwise
+	// nullptr. Backs the typed is_*_map_fd and try_get_*_impl accessors.
+	const bpf_map_handler *find_map_handler(int fd,
+						 bpf_map_type type) const;
 	void init_async_tail_call(bool find_or_create);
 
 	// Roll back a partially installed handler slot after a Boost
@@ -561,14 +566,6 @@ public:
 	bool is_stack_trace_map_fd(int fd) const;
 	std::optional<stack_trace_map_impl *>
 	try_get_stack_trace_impl(int fd) const;
-
-	int find_minimal_unused_fd() const
-	{
-		if (!manager) {
-			return -1;
-		}
-		return manager->find_minimal_unused_idx();
-	}
 
 	std::optional<ringbuf_map_impl *>
 	try_get_ringbuf_map_impl(int fd) const;

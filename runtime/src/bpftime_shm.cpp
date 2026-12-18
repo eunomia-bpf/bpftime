@@ -15,11 +15,6 @@
 
 using namespace bpftime;
 
-int bpftime_find_minimal_unused_fd()
-{
-	return shm_holder.global_shared_memory.find_minimal_unused_fd();
-}
-
 int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
 	return shm_holder.global_shared_memory.add_bpf_link(fd, args);
