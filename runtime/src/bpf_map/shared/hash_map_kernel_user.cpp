@@ -33,18 +33,13 @@ void hash_map_kernel_user_impl::init_map_fd()
 	}
 	_key_size = info.key_size;
 	_value_size = info.value_size;
-	// Values above the fixed slot capacity use one per-map buffer, sized
-	// once here so the lookup path never allocates.
-	if (_value_size > kernel_hash_lookup_scratch::slot_capacity)
-		oversized_value.resize(_value_size);
 	SPDLOG_DEBUG("create kernel user hash map key size {}, value size {}",
 		      _key_size, _value_size);
 }
 
 hash_map_kernel_user_impl::hash_map_kernel_user_impl(
-	managed_shared_memory &memory, int km_id)
-	: oversized_value(1, memory.get_segment_manager()),
-	  kernel_map_id(km_id)
+	managed_shared_memory &, int km_id)
+	: kernel_map_id(km_id)
 {
 }
 
@@ -58,10 +53,8 @@ void *hash_map_kernel_user_impl::elem_lookup(const void *key)
 	}
 	if (_value_size == 0)
 		return nullptr;
-	// Rotating per-thread .bss slot; oversized values use the per-map buffer.
-	void *slot = _value_size > kernel_hash_lookup_scratch::slot_capacity
-			     ? oversized_value.data()
-			     : kernel_hash_lookup_scratch::acquire(_value_size);
+	// Fixed .bss slot; acquire() rejects zero-sized or oversized values.
+	void *slot = kernel_hash_lookup_scratch::acquire(_value_size);
 	if (slot == nullptr)
 		return nullptr;
 	if (bpf_map_lookup_elem(map_fd, key, slot) < 0)

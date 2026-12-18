@@ -24,9 +24,6 @@ class hash_map_kernel_user_impl {
 	uint32_t _key_size;
 	uint32_t _value_size;
 
-	// Per-map exact-size buffer for values larger than slot_capacity.
-	bytes_vec oversized_value;
-
 	int kernel_map_id = -1;
 	int map_fd = -1;
 

@@ -271,7 +271,7 @@ TEST_CASE("hash lookup scratch isolates consecutive and cross-thread lookups",
 }
 
 #if __linux__
-TEST_CASE("kernel hash map keeps lookups distinct and serves oversized values",
+TEST_CASE("kernel hash map keeps lookups distinct and rejects oversized values",
 	  "[maps]")
 {
 	constexpr uint32_t key_size = sizeof(uint32_t);
@@ -309,9 +309,7 @@ TEST_CASE("kernel hash map keeps lookups distinct and serves oversized values",
 	hash_map_kernel_user_impl big_map(mem, info.id);
 	std::vector<uint8_t> expected(big, 0x5A);
 	REQUIRE(bpf_map_update_elem(big_fd, &k1, expected.data(), BPF_ANY) == 0);
-	void *got = big_map.elem_lookup(&k1);
-	REQUIRE(got != nullptr);
-	REQUIRE(std::memcmp(got, expected.data(), big) == 0);
+	REQUIRE(big_map.elem_lookup(&k1) == nullptr);
 	close(big_fd);
 }
 #endif
