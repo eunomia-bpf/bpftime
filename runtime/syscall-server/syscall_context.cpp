@@ -1439,8 +1439,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)size);
 		// Keep a regular-file backing: fstat() on the emulated handle
 		// must report S_ISREG so callers can tell it apart from a
-		// kernel anonymous-inode bpf fd (see
-		// test_system_analysis_ptregs.cpp).
+		// kernel anonymous-inode bpf fd.
 		int fd = create_unlinked_mock_fd(true);
 		SPDLOG_DEBUG(
 			"Created system-analysis raw tracepoint handle {} with pt_regs offset {}",
