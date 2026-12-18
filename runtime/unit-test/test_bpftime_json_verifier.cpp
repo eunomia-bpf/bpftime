@@ -9,8 +9,7 @@
 #include <linux/bpf.h>
 #include <spdlog/spdlog.h>
 
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -127,16 +126,16 @@ struct temporary_directory {
 // or any assertion, so fixture-construction exceptions also unlink our segment.
 struct owned_segment {
 	std::string name;
-	boost::interprocess::managed_shared_memory view;
+	bpftime::managed_shared_memory view;
 
 	explicit owned_segment(const std::string &directory)
 		: name(std::filesystem::path(directory).filename().string()),
-		  view(boost::interprocess::create_only, name.c_str(), 20U << 20)
+		  view(bpftime::create_only, name.c_str(), 20U << 20)
 	{
 	}
 	~owned_segment()
 	{
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shared_memory_object::remove(name.c_str());
 	}
 };
 

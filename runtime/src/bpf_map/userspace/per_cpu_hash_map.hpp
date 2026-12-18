@@ -5,7 +5,7 @@
  */
 #ifndef _BPFTIME_PER_CPU_HASH_MAP_HPP
 #define _BPFTIME_PER_CPU_HASH_MAP_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <bpf_map/bpftime_hash_map.hpp>
 #include <bpf_map/map_common_def.hpp>
 #include <cstdint>
@@ -24,10 +24,10 @@ template <bool Lru> class basic_per_cpu_hash_map_impl {
     public:
 	const static bool should_lock = false;
 
-	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
+	basic_per_cpu_hash_map_impl(managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
 			      uint32_t max_entries);
-	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
+	basic_per_cpu_hash_map_impl(managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
 			      uint32_t max_entries, int ncpu, int slot_count = 0);
 	void *elem_lookup(const void *key, int *err_out = nullptr);

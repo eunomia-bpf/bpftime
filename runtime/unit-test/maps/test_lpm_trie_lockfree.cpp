@@ -10,7 +10,7 @@
 #include "robust_shm_mutex.hpp"
 #include "../common_def.hpp"
 #include "linux/bpf.h"
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -56,8 +56,8 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 {
 	const std::string name = "LPMLockFreeChurn-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 4 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 4 << 20);
 	// 1024 entries: the 2048-node pool keeps about 2000 freed nodes queued,
 	// so a node is recycled at least about 1000 writes after its free.
 	auto *trie = shm.construct<lpm_trie_map_impl>("lpm")(
@@ -151,8 +151,8 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 {
 	const std::string name = "LPMLockFreeDeadWriter-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
@@ -218,8 +218,8 @@ TEST_CASE("LPM trie helper lookups from many threads of one process never skip",
 {
 	const std::string name = "LPMLockFreeSamePid-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 4 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 4 << 20);
 	constexpr int MAP_FD = 1;
 	auto *mgr = shm.construct<bpftime::handler_manager>("LPMSamePidMgr")(
 		shm, MIN_MAX_FD_COUNT);
@@ -275,8 +275,8 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 {
 	const std::string name = "LPMWordwise-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 8 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 8 << 20);
 
 	// Exercise pure-byte (1, 3), 32-bit (4), 32-bit+tail (5, 7),
 	// 64-bit (8), 64-bit+tail (9), 64+32 (12), 64+32+tail (13),
@@ -370,8 +370,8 @@ TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 	const std::string name =
 		"LPMWordwiseChurn12B-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 8 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 8 << 20);
 
 	struct key12 {
 		uint32_t prefixlen;

@@ -23,7 +23,7 @@ class nv_gpu_per_thread_array_map_impl {
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_per_thread_array_map_impl(boost::interprocess::managed_shared_memory &memory,
+	nv_gpu_per_thread_array_map_impl(managed_shared_memory &memory,
 			      uint64_t value_size,
 			      uint64_t max_entries, uint64_t thread_count);
 

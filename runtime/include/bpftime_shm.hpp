@@ -2,13 +2,8 @@
 #define BPFTIME_SHM_CPP_H
 
 #include "bpftime_config.hpp"
-#include <boost/interprocess/interprocess_fwd.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstddef>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <cstdint>
 #include <functional>
 #if __linux__
@@ -127,7 +122,7 @@ enum class bpf_map_type {
 		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 2,
 	BPF_MAP_TYPE_GPU_RINGBUF_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_RINGBUF,
 
-	// GPU maps using boost::interprocess + cudaHostRegister (for Tegra/platforms without IPC)
+	// GPU maps using shared memory + cudaHostRegister (for Tegra/platforms without IPC)
 	BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 10,
 	BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 11,
 
@@ -220,7 +215,8 @@ int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
 
 extern "C" {
 // initialize the global shared memory for store bpf progs and maps
-void bpftime_initialize_global_shm(bpftime::shm_open_type type);
+// returns 0 on success, or a negative errno value on failure.
+int bpftime_initialize_global_shm(bpftime::shm_open_type type);
 // destroy the global shared memory data structure
 //
 // Note: this will NO remove the global shared memory from system

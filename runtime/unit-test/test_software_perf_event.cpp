@@ -13,7 +13,7 @@
 #endif
 #include <array>
 #include <atomic>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -246,8 +246,8 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 	const size_t shared_memory_size = 16 * 1024 * 1024;
 	shm_remove remover{ std::string(shared_memory_name) };
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shared_memory_name.c_str(),
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
@@ -389,8 +389,8 @@ TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
 	const size_t shared_memory_size = 16 * 1024 * 1024;
 	shm_remove remover{ std::string(shared_memory_name) };
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shared_memory_name.c_str(),
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
@@ -447,8 +447,8 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	const size_t shared_memory_size = 1024 * 1024;
 	shm_remove remover{ std::string(shared_memory_name) };
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shared_memory_name.c_str(),
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
@@ -1172,9 +1172,9 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 TEST_CASE("Software perf buffers support native shared-memory mmap",
 			"[perf_event][mmap]")
 {
-	using namespace boost::interprocess;
+using namespace bpftime;
 	const std::string name = "PerfNativeMapping-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
+	::shm_remove remover{ std::string(name) };
 	managed_shared_memory memory(create_only, name.c_str(), 256 * 1024);
 	const size_t page = getpagesize();
 	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
@@ -1183,13 +1183,19 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	REQUIRE(data != nullptr);
 	REQUIRE(reinterpret_cast<uintptr_t>(data) % page == 0);
 	const auto offset = data - static_cast<uint8_t *>(memory.get_address());
-	shared_memory_object object(open_only, name.c_str(), read_write);
-	mapped_region alias(object, read_write, offset, 3 * page);
-	auto &header = *static_cast<perf_event_mmap_page *>(alias.get_address());
+	const std::string shm_path = "/" + name;
+	int shm_fd = ::shm_open(shm_path.c_str(), O_RDWR | O_CLOEXEC, 0);
+	REQUIRE(shm_fd >= 0);
+	void *alias = ::mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE,
+			     MAP_SHARED, shm_fd, static_cast<off_t>(offset));
+	::close(shm_fd);
+	REQUIRE(alias != MAP_FAILED);
+	auto &header = *static_cast<perf_event_mmap_page *>(alias);
 	buffer.get_header_ref().data_head = 99;
 	REQUIRE(header.data_head == 99);
 	header.data_tail = 77;
 	REQUIRE(buffer.get_header_ref().data_tail == 77);
+	::munmap(alias, 3 * page);
 	data[page] = 0x35;
 	// Once mapped, refusing to grow preserves the live consumer mapping.
 	int err = 0;
@@ -1210,8 +1216,8 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	const std::string name =
 		"PerfDirectLockTestShm-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(),
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(),
 		4 * 1024 * 1024);
 	auto *perf = shm.construct<bpftime::software_perf_event_data>("perf")(
 		0, 0, 0, shm);

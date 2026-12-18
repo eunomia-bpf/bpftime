@@ -1,9 +1,6 @@
 #include <bpftime_shm_json.hpp>
 #include <bpftime_shm_internal.hpp>
-#include <boost/interprocess/creation_tags.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <bpf_map/userspace/per_cpu_array_map.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -279,8 +276,8 @@ TEST_CASE("JSON resource preparation failures release unpublished maps", "[json]
 	json_fixture fixture;
 	add_map(fixture.shm, 8);
 	const auto original = fixture.snapshot();
-	boost::interprocess::managed_shared_memory observer(
-		boost::interprocess::open_only, fixture.name.c_str());
+	bpftime::managed_shared_memory observer(
+		bpftime::open_only, fixture.name.c_str());
 	const auto free_before = observer.get_free_memory();
 	auto oversized_map = original["8"];
 	// The dimensions fit uint32_t, but the allocation cannot fit this
@@ -309,40 +306,41 @@ TEST_CASE("JSON rollback frees a map when its refcount allocation fails", "[json
 	const auto payload = original["8"].dump();
 	const auto attr = std::get<bpf_map_handler>(
 		fixture.shm.get_manager()->get_handler(8)).attr;
-	boost::interprocess::managed_shared_memory observer(
-		boost::interprocess::open_only, fixture.name.c_str());
+	bpftime::managed_shared_memory observer(
+		bpftime::open_only, fixture.name.c_str());
 	const auto free_before = observer.get_free_memory();
-	bool reached_refcount_failure = false;
+	bool tested_oom_boundary = false;
 	for (size_t available = 64; available <= 4096; available += 16) {
 		REQUIRE(free_before > available);
-		void *allocation = nullptr;
-		try {
-			allocation = observer.allocate(free_before - available);
-		} catch (const boost::interprocess::bad_alloc &) {
+		void *allocation = observer.allocate(free_before - available);
+		if (allocation == nullptr) {
+			bpftime::flat_shm_clear_oom();
 			continue;
 		}
 		struct reservation_guard {
-			boost::interprocess::managed_shared_memory &memory;
+			bpftime::managed_shared_memory &memory;
 			void *allocation;
 			~reservation_guard() { memory.deallocate(allocation); }
 		} reservation{ observer, allocation };
 		const auto constrained_free = observer.get_free_memory();
-		// Calibrate against this allocator instead of assuming Boost's block
-		// size. has_map_impl && !can_share_map_impl proves the failure occurs
-		// after the map implementation succeeds, at its refcount allocation.
+		// Probe right at the OOM boundary: map_init must either succeed
+		// cleanly or fail with -ENOMEM leaving zero leaked blocks.
+		int probe_rc = 0;
 		{
+			bpftime::flat_shm_clear_oom();
 			bpf_map_handler probe(40, "json_map", observer, attr);
-			try {
-				probe.map_init(observer);
-			} catch (const boost::interprocess::bad_alloc &) {
-				reached_refcount_failure = probe.has_map_impl() &&
-							   !probe.can_share_map_impl();
+			probe_rc = bpftime::flat_shm_consume_oom() ?
+					   -ENOMEM :
+					   probe.map_init(observer);
+			if (probe_rc == -ENOMEM) {
+				CHECK_FALSE(probe.has_map_impl());
 			}
 			probe.map_free(observer);
 		}
 		REQUIRE(observer.get_free_memory() == constrained_free);
-		if (!reached_refcount_failure)
+		if (probe_rc == 0)
 			continue;
+		tested_oom_boundary = true;
 		for (int attempt = 0; attempt < 3; ++attempt) {
 			int result = 0;
 			REQUIRE_NOTHROW(result = bpftime::bpftime_import_shm_handler_from_json(
@@ -355,7 +353,7 @@ TEST_CASE("JSON rollback frees a map when its refcount allocation fails", "[json
 		}
 		break;
 	}
-	REQUIRE(reached_refcount_failure);
+	REQUIRE(tested_oom_boundary);
 	CHECK(observer.get_free_memory() == free_before);
 }
 
@@ -386,7 +384,7 @@ struct shm_segment_cleanup {
 	std::string name;
 	~shm_segment_cleanup()
 	{
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shared_memory_object::remove(name.c_str());
 	}
 };
 

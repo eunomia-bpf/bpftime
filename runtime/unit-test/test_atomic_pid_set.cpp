@@ -10,8 +10,7 @@
 #include <thread>
 #include <vector>
 #if defined(__linux__)
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -95,10 +94,10 @@ TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 	using table_t = bpftime::atomic_pid_set<64>;
 	const std::string name =
 		"bpftime-pid-set-kill-test-" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(name.c_str());
+	bpftime::shared_memory_object::remove(name.c_str());
 	{
-		boost::interprocess::managed_shared_memory segment(
-			boost::interprocess::create_only, name.c_str(),
+		bpftime::managed_shared_memory segment(
+			bpftime::create_only, name.c_str(),
 			1 << 20);
 		auto *pids = segment.find_or_construct<table_t>("pids")();
 		pid_t child = fork();
@@ -126,6 +125,6 @@ TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 		REQUIRE(seen);
 		REQUIRE(pids->remove(getpid()));
 	}
-	boost::interprocess::shared_memory_object::remove(name.c_str());
+	bpftime::shared_memory_object::remove(name.c_str());
 }
 #endif

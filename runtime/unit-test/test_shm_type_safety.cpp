@@ -21,7 +21,6 @@
 #include <vector>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace
 {
@@ -166,9 +165,12 @@ TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace
 	shm_segment_cleaner cleaner{ name };
 	shared_memory_object::remove(name.c_str());
 	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
-	// A segment too small for the preallocated buckets fails at creation.
-	REQUIRE_THROWS(seg.construct<stack_trace_map_impl>("big")(
-		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096));
+	// A segment too small for the preallocated buckets fails at creation
+	// without throwing.
+	REQUIRE(seg.construct<stack_trace_map_impl>("big")(
+			seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096) ==
+		nullptr);
+	bpftime::flat_shm_clear_oom();
 	auto *st = seg.construct<stack_trace_map_impl>("st")(
 		seg, sizeof(uint32_t), 64 * sizeof(uint64_t), 16);
 	const auto free_before = seg.get_free_memory();

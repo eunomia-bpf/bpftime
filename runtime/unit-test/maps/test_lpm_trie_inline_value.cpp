@@ -8,7 +8,7 @@
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "../common_def.hpp"
 
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -24,14 +24,14 @@ using bpftime::bpf_lpm_trie_key;
 struct lpm_fixture {
 	const std::string shm_name;
 	shm_remove remover;
-	boost::interprocess::managed_shared_memory shm;
+	bpftime::managed_shared_memory shm;
 	bpftime::lpm_trie_map_impl *trie = nullptr;
 
 	lpm_fixture(size_t value_size)
 		: shm_name("LPMInlineValueTestShm-" + std::to_string(getpid()) +
 			   "-" + std::to_string(value_size)),
 		  remover(std::string(shm_name)),
-		  shm(boost::interprocess::create_only, shm_name.c_str(),
+		  shm(bpftime::create_only, shm_name.c_str(),
 		      4 * 1024 * 1024)
 	{
 		trie = shm.construct<bpftime::lpm_trie_map_impl>(
@@ -163,8 +163,8 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 	{
 		// Construct inside a short-lived handle so any stored reference
 		// to the creator's stack managed_shared_memory becomes dangling.
-		boost::interprocess::managed_shared_memory creator(
-			boost::interprocess::create_only, shm_name.c_str(),
+		bpftime::managed_shared_memory creator(
+			bpftime::create_only, shm_name.c_str(),
 			4 * 1024 * 1024);
 		auto *trie = creator.construct<bpftime::lpm_trie_map_impl>(
 			"LPMCrossHandleInstance")(
@@ -179,8 +179,8 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		alarm(2);
-		boost::interprocess::managed_shared_memory attached(
-			boost::interprocess::open_only, shm_name.c_str());
+		bpftime::managed_shared_memory attached(
+			bpftime::open_only, shm_name.c_str());
 		auto [trie, count] = attached.find<bpftime::lpm_trie_map_impl>(
 			"LPMCrossHandleInstance");
 		if (!trie || count != 1)

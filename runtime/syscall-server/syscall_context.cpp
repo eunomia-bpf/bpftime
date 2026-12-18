@@ -10,7 +10,6 @@
 #include "platform_utils.hpp"
 #include <algorithm>
 #include <bit>
-#include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif

@@ -12,7 +12,7 @@
 using namespace bpftime;
 
 nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
-	boost::interprocess::managed_shared_memory &memory,
+	managed_shared_memory &memory,
 	uint64_t max_entries, uint64_t key_size, uint64_t value_size)
 	: array_map(memory, value_size, max_entries), _key_size(key_size),
 	  _num_buckets(bpftime_hasher::next_prime(max_entries)), _count(0),

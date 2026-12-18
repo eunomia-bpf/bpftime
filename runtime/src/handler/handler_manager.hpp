@@ -8,17 +8,11 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "spdlog/spdlog.h"
-#include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <sched.h>
 #include <variant>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
 #include <handler/prog_handler.hpp>
@@ -27,17 +21,8 @@
 
 namespace bpftime
 {
-using managed_shared_memory = boost::interprocess::managed_shared_memory;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 struct unused_handler {};
-
-using boost::interprocess::allocator;
-using boost::interprocess::vector;
 
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
 constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
@@ -58,18 +43,16 @@ inline const char *get_global_shm_name()
 struct shm_remove {
 	shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			get_global_shm_name());
+		shm_remove_segment(get_global_shm_name());
 	}
 	shm_remove(const char *name)
 	{
-		boost::interprocess::shared_memory_object::remove(name);
+		shm_remove_segment(name);
 	}
 	~shm_remove()
 	{
 		SPDLOG_INFO("Destroy shm {}", get_global_shm_name());
-		boost::interprocess::shared_memory_object::remove(
-			get_global_shm_name());
+		shm_remove_segment(get_global_shm_name());
 	}
 };
 
@@ -78,11 +61,7 @@ using handler_variant =
 		     bpf_prog_handler, bpf_perf_event_handler>;
 static_assert(shm_safe_type<handler_variant>);
 
-using handler_variant_allocator =
-	allocator<handler_variant, managed_shared_memory::segment_manager>;
-
-using handler_variant_vector =
-	boost::interprocess::vector<handler_variant, handler_variant_allocator>;
+using handler_variant_vector = shm_vector<handler_variant>;
 
 // handler manager for keep bpf maps and progs fds
 // This struct will be put on shared memory

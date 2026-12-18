@@ -5,7 +5,7 @@
  */
 #ifndef _FIX_HASHMAP_HPP
 #define _FIX_HASHMAP_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <bpf_map/map_common_def.hpp>
 #include <bpf_map/bpftime_hash_map.hpp>
 

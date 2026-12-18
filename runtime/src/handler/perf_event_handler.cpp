@@ -10,15 +10,11 @@
 #endif
 #include "spdlog/spdlog.h"
 #include <bit>
-#include <boost/interprocess/detail/segment_manager_helper.hpp>
 #include <cstring>
 #include <handler/perf_event_handler.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <unistd.h>
 #include <cerrno>
 #include <limits>
-#include <new>
 #include <variant>
 
 namespace bpftime
@@ -38,49 +34,46 @@ static inline void smp_store_release_u64(T *p, uint64_t v) noexcept
 
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int type, const char *attach_arg,
-	boost::interprocess::managed_shared_memory &mem)
+	managed_shared_memory &mem)
 	: type(type),
 	  data(custom_perf_event_data{
-		  .attach_argument = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+		  .attach_argument = shm_string(
+			  attach_arg, mem.get_segment_manager()) })
 {
 	SPDLOG_DEBUG(
 		"Creating custom perf event handler: type={}, attach_arg={}",
 		type, attach_arg);
-	std::get<custom_perf_event_data>(data).attach_argument = attach_arg;
 }
 
 // attach to replace or filter self define types
 bpf_perf_event_handler::bpf_perf_event_handler(
 	bpf_event_type type, uint64_t offset, int pid, const char *module_name,
-	boost::interprocess::managed_shared_memory &mem, bool default_enabled)
+	managed_shared_memory &mem, bool default_enabled)
 	: type((int)type), enabled(default_enabled),
 	  data(uprobe_perf_event_data{
 		  .offset = offset,
 		  .pid = pid,
-		  ._module_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+		  ._module_name = shm_string(
+			  module_name, mem.get_segment_manager()) })
 {
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
 }
 
 // create uprobe/uretprobe with new perf event attr
 bpf_perf_event_handler::bpf_perf_event_handler(
 	bool is_retprobe, uint64_t offset, int pid, const char *module_name,
-	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
+	size_t ref_ctr_off, managed_shared_memory &mem)
 	: data(uprobe_perf_event_data{
 		  .offset = offset,
 		  .pid = pid,
 		  .ref_ctr_off = ref_ctr_off,
-		  ._module_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+		  ._module_name = shm_string(
+			  module_name, mem.get_segment_manager()) })
 {
 	if (is_retprobe) {
 		type = (int)bpf_event_type::BPF_TYPE_URETPROBE;
 	} else {
 		type = (int)bpf_event_type::BPF_TYPE_UPROBE;
 	}
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
 	SPDLOG_INFO(
 		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
 		module_name, offset);
@@ -88,14 +81,13 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 
 bpf_perf_event_handler::bpf_perf_event_handler(
 	bool is_retprobe, uint64_t addr, const char *func_name,
-	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
+	size_t ref_ctr_off, managed_shared_memory &mem)
 	: data(kprobe_perf_event_data{
-		  .func_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())),
+		  .func_name = shm_string(
+			  func_name, mem.get_segment_manager()),
 		  .addr = addr,
 		  .ref_ctr_off = ref_ctr_off })
 {
-	std::get<kprobe_perf_event_data>(data).func_name = func_name;
 	if (is_retprobe) {
 		type = (int)bpf_event_type::BPF_TYPE_KRETPROBE;
 	} else {
@@ -108,7 +100,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 // create tracepoint
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int pid, int32_t tracepoint_id,
-	boost::interprocess::managed_shared_memory &mem)
+	managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_TRACEPOINT),
 	  data(tracepoint_perf_event_data{ .pid = pid,
 					   .tracepoint_id = tracepoint_id })
@@ -117,14 +109,13 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int cpu, int32_t sample_type, int64_t config,
-	boost::interprocess::managed_shared_memory &mem)
+	managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_SOFTWARE),
-	  data(boost::interprocess::make_managed_unique_ptr(
+	  data(shm_unique_ptr<software_perf_event_data>(
 		  mem.construct<software_perf_event_data>(
-			  boost::interprocess::anonymous_instance)(
+			  anonymous_instance)(
 			  cpu, config, sample_type, mem),
-		  mem))
-
+		  mem.get_segment_manager()))
 {
 }
 
@@ -184,8 +175,8 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 	// Crash-safe one-time allocation: never frees an existing buffer during
 	// init, so a SIGKILLed holder cannot leave a dangling pointer or cause a
 	// double-free after EOWNERDEAD recovery.
-	void *raw = seg_mgr ? seg_mgr->allocate_aligned(
-				      buffer_size, page_size, std::nothrow) :
+	void *raw = seg_mgr ? seg_mgr->allocate_aligned(buffer_size,
+							 page_size) :
 			      nullptr;
 	if (raw == nullptr) {
 		SPDLOG_ERROR("Unable to allocate {}-byte perf buffer",
@@ -319,7 +310,7 @@ void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
 
 software_perf_event_data::software_perf_event_data(
 	int cpu, int64_t config, int32_t sample_type,
-	boost::interprocess::managed_shared_memory &memory)
+	managed_shared_memory &memory)
 	: cpu(cpu), config(config), sample_type(sample_type),
 	  pagesize(getpagesize()),
 	  consumer_buffer(pagesize, memory.get_segment_manager())

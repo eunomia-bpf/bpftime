@@ -5,10 +5,7 @@
  */
 #ifndef _RINGBUF_MAP_HPP
 #define _RINGBUF_MAP_HPP
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstddef>
 #include <cstdint>
 #include "robust_shm_mutex.hpp"
@@ -16,18 +13,16 @@
 namespace bpftime
 {
 class ringbuf {
-	using vec_allocator = boost::interprocess::allocator<
-		char,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using buf_vec = boost::interprocess::vector<char, vec_allocator>;
+	using buf_vec = shm_vector<char, true>;
 	uint32_t max_ent;
 	uint32_t mask() const noexcept { return max_ent - 1; }
-	boost::interprocess::offset_ptr<unsigned long> consumer_pos;
-	boost::interprocess::offset_ptr<unsigned long> producer_pos;
-	boost::interprocess::offset_ptr<uint8_t> data;
+	shm_offset_ptr<unsigned long> consumer_pos;
+	shm_offset_ptr<unsigned long> producer_pos;
+	shm_offset_ptr<uint8_t> data;
 	// Self-healing robust mutex: a producer killed mid-reserve recovers via
 	// EOWNERDEAD without poisoning the ring.
 	mutable robust_shm_recovering_mutex reserve_lock;
+	// page-aligned raw buffer
 	buf_vec raw_buffer;
 
     public:
@@ -36,8 +31,7 @@ class ringbuf {
 	void submit(const void *sample, bool discard);
 	uint64_t query(uint64_t flags) const;
 	int fetch_data(int (*)(void *ctx, void *data, size_t len), void *ctx);
-	ringbuf(uint32_t max_ent,
-		boost::interprocess::managed_shared_memory &memory);
+	ringbuf(uint32_t max_ent, managed_shared_memory &memory);
 	~ringbuf() = default;
 	friend class ringbuf_map_impl;
 
@@ -51,8 +45,7 @@ class ringbuf_map_impl {
     public:
 	static constexpr bool should_lock = false;
 
-	ringbuf_map_impl(uint32_t max_ent,
-			 boost::interprocess::managed_shared_memory &memory)
+	ringbuf_map_impl(uint32_t max_ent, managed_shared_memory &memory)
 		: ringbuf_impl(max_ent, memory)
 	{
 	}

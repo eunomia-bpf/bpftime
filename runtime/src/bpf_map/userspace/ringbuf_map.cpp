@@ -72,14 +72,21 @@ int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 	return -1;
 }
 
-ringbuf::ringbuf(uint32_t max_ent,
-		 boost::interprocess::managed_shared_memory &memory)
+ringbuf::ringbuf(uint32_t max_ent, managed_shared_memory &memory)
 	: max_ent(max_ent),
 	  raw_buffer(static_cast<size_t>(getpagesize()) * 2 +
 			     static_cast<size_t>(max_ent) * 2,
-		     vec_allocator(memory.get_segment_manager()))
+		     memory.get_segment_manager())
 {
 	const auto page_size = static_cast<size_t>(getpagesize());
+	const size_t required =
+		static_cast<size_t>(page_size) * 2 +
+		static_cast<size_t>(max_ent) * 2;
+	if (page_size < sizeof(unsigned long) ||
+	    raw_buffer.size() < required) {
+		flat_shm_mark_oom();
+		return;
+	}
 	consumer_pos = reinterpret_cast<unsigned long *>(&raw_buffer[0]);
 	producer_pos =
 		reinterpret_cast<unsigned long *>(&raw_buffer[page_size]);

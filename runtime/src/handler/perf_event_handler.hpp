@@ -6,15 +6,10 @@
 #ifndef _PERF_EVENT_HANDLER
 #define _PERF_EVENT_HANDLER
 #include "spdlog/spdlog.h"
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/string.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
 #endif
@@ -25,11 +20,6 @@
 namespace bpftime
 {
 
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 struct perf_sample_raw {
 	struct perf_event_header header;
@@ -68,11 +58,10 @@ at the head, if the remaining buffer space at the tail is not enough
 */
 
 struct software_perf_event_buffer {
-	using segment_manager =
-		boost::interprocess::managed_shared_memory::segment_manager;
+	using segment_manager = managed_shared_memory::segment_manager;
 	int pagesize;
-	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
-	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
+	shm_offset_ptr<segment_manager> seg_mgr;
+	shm_offset_ptr<uint8_t> buf_ptr;
 	size_t buf_size = 0;
 
 	software_perf_event_buffer(int pagesize, segment_manager *manager);
@@ -117,7 +106,7 @@ struct software_perf_event_data {
 	mutable robust_shm_recovering_mutex write_lock;
 	software_perf_event_data(
 		int cpu, int64_t config, int32_t sample_type,
-		boost::interprocess::managed_shared_memory &memory);
+		managed_shared_memory &memory);
 	~software_perf_event_data();
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
@@ -131,19 +120,18 @@ struct software_perf_event_data {
 	}
 };
 
-using software_perf_event_unique_ptr = boost::interprocess::managed_unique_ptr<
-	software_perf_event_data,
-	boost::interprocess::managed_shared_memory>::type;
+using software_perf_event_unique_ptr =
+	shm_unique_ptr<software_perf_event_data>;
 
 struct uprobe_perf_event_data {
 	uint64_t offset;
 	int pid;
 	size_t ref_ctr_off;
-	boost_shm_string _module_name;
+	shm_string _module_name;
 };
 
 struct kprobe_perf_event_data {
-	boost_shm_string func_name;
+	shm_string func_name;
 	uint64_t addr;
 	size_t ref_ctr_off;
 };
@@ -155,7 +143,7 @@ struct tracepoint_perf_event_data {
 };
 
 struct custom_perf_event_data {
-	boost_shm_string attach_argument;
+	shm_string attach_argument;
 };
 
 using perf_event_data_variant =
@@ -196,27 +184,27 @@ struct bpf_perf_event_handler {
 	// attach to replace or filter self define types
 	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,
 			       const char *module_name,
-			       boost::interprocess::managed_shared_memory &mem,
+			       managed_shared_memory &mem,
 			       bool default_enabled = false);
 
 	// create uprobe/uretprobe  with new perf event attr
 	bpf_perf_event_handler(bool is_retprobe, uint64_t offset, int pid,
 			       const char *module_name, size_t ref_ctr_off,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 
 	// create kprobe/kretprobe
 	bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
 			       const char *func_name, size_t ref_ctr_off,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 	// create tracepoint
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 	// create software perf event
 	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 };
 
 } // namespace bpftime

@@ -8,7 +8,7 @@
 #include "bpf_map/userspace/array_map.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
@@ -176,7 +176,7 @@ struct bpftime_async_tail_call_ring {
 	}
 
 	bpftime_async_tail_call_ring(
-		boost::interprocess::managed_shared_memory &mem,
+		managed_shared_memory &mem,
 		uint32_t rncpu, uint32_t cap, uint32_t stack_bytes,
 		const char *spec)
 		: real_ncpu(rncpu), capacity(cap), mask(cap - 1),
@@ -370,8 +370,9 @@ class bpftime_shm {
 	std::optional<std::function<void(bool)>> mock_setter;
 
 	bpftime::shm_open_type open_type;
+	int init_err = 0;
 	// shared memory segment
-	boost::interprocess::managed_shared_memory segment;
+	managed_shared_memory segment;
 
 	// manage the bpf fds in the shared memory
 	bpftime::handler_manager *manager = nullptr;
@@ -537,17 +538,15 @@ private:
 	int report_shm_exhaustion(int fd);
 
 	// Calls f() to set a handler. Handler construction and map_init()
-	// allocate in the segment, so exhaustion surfaces here as
-	// boost::interprocess::bad_alloc; translate it to -ENOMEM instead
-	// of letting it escape to callers,
-	// including across the syscall-server / agent boundary.
+	// allocate in the segment; translate segment exhaustion to -ENOMEM.
 	template <typename F> int set_handler_or_enomem(int fd, F &&f)
 	{
-		try {
-			return f();
-		} catch (const boost::interprocess::bad_alloc &) {
+		flat_shm_clear_oom();
+		const int rc = f();
+		if (rc == -ENOMEM || flat_shm_consume_oom()) {
 			return report_shm_exhaustion(fd);
 		}
+		return rc;
 	}
 
 public:
@@ -685,6 +684,8 @@ public:
 					   int *err_out = nullptr) const;
 
 	int add_custom_perf_event(int type, const char *attach_argument);
+	bool ok() const noexcept { return init_err == 0; }
+	int init_error() const noexcept { return init_err; }
 	bpftime::shm_open_type get_open_type() const
 	{
 		return open_type;

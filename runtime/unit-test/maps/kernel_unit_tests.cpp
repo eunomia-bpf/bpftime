@@ -6,9 +6,7 @@
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <algorithm>
-#include <boost/interprocess/creation_tags.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include "bpf_map/userspace/fix_hash_map.hpp"
 #include <cstddef>
 #include <cstring>
@@ -22,7 +20,6 @@
 #include <vector>
 static const test_shm_name SHM_NAME("_HASH_MAP_TEST");
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 struct shm_initializer {
@@ -36,11 +33,11 @@ struct shm_initializer {
 		if (should_create) {
 			remover = std::make_unique<shm_remove>(memory_name);
 			mem = std::make_unique<managed_shared_memory>(
-				boost::interprocess::create_only, memory_name,
+				bpftime::create_only, memory_name,
 				memory_size);
 		} else {
 			mem = std::make_unique<managed_shared_memory>(
-				boost::interprocess::open_only, memory_name);
+				bpftime::open_only, memory_name);
 		}
 	}
 };

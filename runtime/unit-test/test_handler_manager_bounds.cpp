@@ -8,15 +8,13 @@
 #include "bpftime_shm_internal.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/handler_manager.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #include <variant>
 #include <vector>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace

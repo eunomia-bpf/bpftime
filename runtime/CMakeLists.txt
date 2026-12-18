@@ -42,7 +42,6 @@ endif()
 #
 # Create library, setup header and source files
 #
-find_package(Boost REQUIRED)
 
 # Find all headers and implementation files
 if(NOT DEFINED ARCH)
@@ -138,9 +137,6 @@ add_custom_target(
   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
 )
 
-message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
-
-
 target_include_directories(${PROJECT_NAME}
   PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../vm/include
@@ -150,7 +146,6 @@ target_include_directories(${PROJECT_NAME}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${SPDLOG_INCLUDE}
-  ${Boost_INCLUDE_DIRS}
 )
 
 target_link_libraries(${PROJECT_NAME}

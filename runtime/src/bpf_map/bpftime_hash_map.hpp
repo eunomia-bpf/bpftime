@@ -11,8 +11,6 @@
 namespace bpftime
 {
 
-using namespace boost::interprocess;
-
 class bpftime_hasher {
     private:
 	static inline bool is_prime(size_t n)
@@ -424,9 +422,11 @@ template <bool Lru> class basic_bpftime_hash_map {
 		  _max_element_count(num_buckets), _count(0), _alloc_cursor(0),
 		  _free_head(END_IDX), data_buffer(memory.get_segment_manager())
 	{
-		data_buffer.resize(
-			_slots_offset + _max_element_count * _elem_stride +
-			(Lru ? (num_buckets + 1) * sizeof(uint64_t) : 0), 0);
+		if (!data_buffer.resize(
+			    _slots_offset + _max_element_count * _elem_stride +
+				    (Lru ? (num_buckets + 1) * sizeof(uint64_t) : 0),
+			    0))
+			return;
 		for (size_t b = 0; b < _num_buckets; ++b)
 			bucket(b)->head_idx = END_IDX;
 	}

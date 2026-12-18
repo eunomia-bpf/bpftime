@@ -99,7 +99,7 @@ int array_map_kernel_gpu_impl::init_map_fd()
 }
 
 array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
-	boost::interprocess::managed_shared_memory &memory, int km_id,
+	managed_shared_memory &memory, int km_id,
 	uint32_t value_size, uint32_t max_entries)
 	: value_data(1, memory.get_segment_manager()),
 	  _value_size(value_size),

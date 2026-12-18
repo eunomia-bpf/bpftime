@@ -41,6 +41,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Zero-overhead `std::` views preferred over raw pointers**: Non-allocating, trivially destructible `std::` value/view primitives are allowed in `runtime/` and preferred over raw C arrays and raw `(ptr, len)` pointer pairs — notably `std::array<T, N>`, `std::span<T>`, `std::string_view`, lock-free `std::atomic<T>`, trivial `std::optional<T>` / `std::variant<...>` / `std::pair` / `std::tuple`, `<charconv>`, `<type_traits>`, `<bit>`, and non-allocating `<algorithm>`. Avoid throwing/aborting accessors (`.at()`, `.value()`, throwing `std::get`): under `-fno-exceptions`, `.at()` still calls libstdc++ `std::__throw_*` and `.value()`/`std::get` abort; use explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if`.
   - **Existing decisions unchanged**: The 2026-12-18 runtime redlines (`#1280`/`#1281`/`#1282`, including zero heap `std::` containers and zero global static heap containers in `runtime/`) and the 2026-11-26 compile-flag background-thread decision stay exactly as written; this entry adds no new prohibitions.
 
+- **2026-12-18: remove all Boost dependencies across the repository (`bpftime_flat_shm.hpp` replacing `boost::interprocess`) and approve exception removal in `runtime/include/robust_shm_mutex.hpp` to enable `-fno-exceptions`** (#1280, #1281, #1283).
+
+  > 能不能去掉 boost 并且non exception
+  >
+  > 立刻做，全部清零，不要 boost
+
+  - Replaces `boost::interprocess::managed_shared_memory`, `offset_ptr`, `vector`, `basic_string`, and `managed_unique_ptr` with the self-contained POSIX shared-memory segment and position-independent containers in `runtime/include/bpftime_flat_shm.hpp` (using a process-shared `robust_shm_recovering_mutex` for allocator/registry mutations, lock-free `find_no_lock` lookups, and non-throwing thread-local OOM rollback).
+  - Removes `find_package(Boost REQUIRED)` and all `#include <boost/...>` directives across `runtime/`, `attach/`, `tools/`, `example/`, and `benchmark/`.
+  - Grants explicit maintainer approval (per the 2026-12-17 `#1274` gate) to modify `runtime/include/robust_shm_mutex.hpp` strictly to remove its 2 constructor `throw std::runtime_error` calls and 1 `try/catch` around `SPDLOG_ERROR` under `SPDLOG_NO_EXCEPTIONS`, leaving lock retry (`16`) and self-healing recovery policy unchanged so `runtime`, `bpftime-agent`, `bpftime-syscall-server`, and `attach/*` compile with `-fno-exceptions`.
+
 - **2026-12-18: unify `QUEUE` and `STACK` maps onto one preallocated circular buffer guarded by an internal `robust_shm_recovering_mutex` (`should_lock = false`)** (replaces closed #1214; executes the 2026-12-18 lock-poisoning ban and runtime redlines above).
 
   > 1214 关闭

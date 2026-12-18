@@ -1,8 +1,5 @@
 #ifndef _PROG_HANDLER_HPP
 #define _PROG_HANDLER_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <ebpf-vm.h>
 #include "bpftime_shm.hpp"
 #include <utility>
@@ -11,12 +8,6 @@
 namespace bpftime
 {
 
-using managed_shared_memory = boost::interprocess::managed_shared_memory;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 using cookie_fd_pair = std::pair<int, std::optional<uint64_t> >;
 
@@ -43,23 +34,12 @@ class bpf_prog_handler {
 	bpf_prog_handler &operator=(const bpf_prog_handler &) = delete;
 	bpf_prog_handler &operator=(bpf_prog_handler &&) noexcept = default;
 
-	using shm_ebpf_inst_vector_allocator = boost::interprocess::allocator<
-		ebpf_inst, managed_shared_memory::segment_manager>;
-
-	using inst_vector =
-		boost::interprocess::vector<ebpf_inst,
-					    shm_ebpf_inst_vector_allocator>;
-
-	using shm_aot_inst_vector_allocator = boost::interprocess::allocator<
-		uint8_t, managed_shared_memory::segment_manager>;
-
-	using aot_inst_vector =
-		boost::interprocess::vector<uint8_t,
-					    shm_aot_inst_vector_allocator>;
+	using inst_vector = shm_vector<ebpf_inst>;
+	using aot_inst_vector = shm_vector<uint8_t>;
 	inst_vector insns;
 	aot_inst_vector aot_insns;
 
-	boost_shm_string name;
+	shm_string name;
 };
 
 } // namespace bpftime

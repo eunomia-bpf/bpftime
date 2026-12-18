@@ -6,9 +6,7 @@
 #ifndef _BPFTIME_SHM_SAFE_HPP
 #define _BPFTIME_SHM_SAFE_HPP
 
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -155,9 +153,16 @@ template <typename... Es>
 struct is_shm_safe_compound<std::variant<Es...>>
 	: std::bool_constant<(is_shm_safe_impl<Es>::value && ...)> {};
 
-template <typename E, typename Alloc>
-struct is_shm_safe_compound<boost::interprocess::vector<E, Alloc>>
+template <typename E, bool PageAligned>
+struct is_shm_safe_compound<shm_vector<E, PageAligned>>
 	: is_shm_safe_impl<E> {};
+
+template <typename E>
+struct is_shm_safe_compound<shm_offset_ptr<E>>
+	: std::bool_constant<std::is_void_v<E> || is_shm_safe_impl<E>::value> {};
+
+template <typename E>
+struct is_shm_safe_compound<shm_unique_ptr<E>> : is_shm_safe_impl<E> {};
 
 template <typename T> struct is_shm_safe_unqualified {
 	static constexpr bool value =
@@ -205,10 +210,9 @@ T *shm_find_or_construct(Memory &memory, const char *name, Args &&...args)
 // constructors instead of a process-local managed_shared_memory& (#959).
 class shm_init_ctx {
     public:
-	using segment_manager_t =
-		boost::interprocess::managed_shared_memory::segment_manager;
+	using segment_manager_t = managed_shared_memory::segment_manager;
 
-	shm_init_ctx(boost::interprocess::managed_shared_memory &mem) noexcept
+	shm_init_ctx(managed_shared_memory &mem) noexcept
 		: sm_(mem.get_segment_manager())
 	{
 	}
@@ -224,14 +228,6 @@ class shm_init_ctx {
 	segment_manager_t *segment_manager() const noexcept
 	{
 		return sm_;
-	}
-
-	template <typename T>
-	boost::interprocess::allocator<T, segment_manager_t>
-	allocator() const noexcept
-	{
-		return boost::interprocess::allocator<T, segment_manager_t>(
-			sm_);
 	}
 
     private:

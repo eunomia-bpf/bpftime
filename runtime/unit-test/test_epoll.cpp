@@ -7,7 +7,6 @@
 #include "local_epoll.hpp"
 #include "common_def.hpp"
 #include "syscall_context.hpp"
-#include <boost/scope_exit.hpp>
 #include <array>
 #include <csignal>
 #include <cerrno>
@@ -64,7 +63,7 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 	shm_remove remover{ std::string(name) };
 	std::vector<int> fds;
 	bool initialized = false;
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		pthread_sigmask(SIG_SETMASK, &original, nullptr);
 		if (initialized) {
@@ -188,7 +187,7 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 			if (fds[i] == fd)
 				fds[i] = -1;
 	};
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		for (size_t i = 0; i < fd_count; ++i)
 			if (fds[i] >= 0) {
@@ -316,7 +315,7 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	shm_remove remover{ std::string(name) };
 	std::vector<int> fds;
 	bool initialized = false;
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		epoll_signal_after_probe = false;
 		if (sender.joinable())
@@ -450,7 +449,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 		"EpollStopSignalShm-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
 	int epfd = -1;
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		epoll_signal_before_kernel_poll = false;
 		sigset_t drain;

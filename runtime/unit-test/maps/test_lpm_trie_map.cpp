@@ -11,7 +11,7 @@
 #include "bpftime_handler.hpp"
 #include "bpftime_shm.hpp"
 #include "../common_def.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstring>
 #include <cerrno>
 #include <arpa/inet.h>
@@ -235,8 +235,8 @@ TEST_CASE("LPM Trie Map vs TLPM Comparison",
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	size_t n_matches, n_matches_after_delete;
@@ -371,8 +371,8 @@ TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	test_bpf_lpm_trie_key_u8 *key_ipv4;
@@ -523,8 +523,8 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	test_bpf_lpm_trie_key_u8 *key;
@@ -664,8 +664,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	lpm_trie_int_key key;
@@ -797,8 +797,8 @@ TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	lpm_trie_int_key key;
@@ -959,8 +959,8 @@ TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	struct lpm_mt_test_info info[3]; // update, delete, lookup
@@ -1017,8 +1017,8 @@ TEST_CASE("LPM Trie String Iteration",
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	static const char *const keys[] = {
@@ -1107,8 +1107,8 @@ TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	// map_init rejects invalid attributes with -EINVAL.
@@ -1144,8 +1144,8 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	// Create LPM Trie for IPv4 (key_size = 4 bytes prefixlen + 4 bytes
@@ -1279,8 +1279,8 @@ TEST_CASE("LPM Trie Map Longest Prefix Match", "[lpm_trie_map][lpm]")
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHARED_MEMORY_NAME,
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
 	bpftime::lpm_trie_map_impl *trie = nullptr;

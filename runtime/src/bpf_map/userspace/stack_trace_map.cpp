@@ -11,7 +11,7 @@
 using namespace bpftime;
 
 stack_trace_map_impl::stack_trace_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
+	managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries)
 	: max_entries(max_entries),
 	  max_stack_entries(value_size / sizeof(uint64_t)),

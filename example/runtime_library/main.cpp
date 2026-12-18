@@ -2,7 +2,7 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
 #include "simple_attach_impl.hpp"
-#include <boost/interprocess/exceptions.hpp>
+#include <cerrno>
 #include <cstdlib>
 #include <charconv>
 #include <chrono>
@@ -65,12 +65,13 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	session s;
 	// Never open or remove an existing session, even on a name collision.
 	s.owns_shm = true; // Also clean up if registry allocation throws.
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	} catch (const boost::interprocess::interprocess_exception &error) {
-		if (error.get_error_code() == boost::interprocess::already_exists_error)
+	if (int rc = bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	    rc < 0) {
+		if (rc == -EEXIST)
 			s.owns_shm = false; // An existing segment belongs to someone else.
-		throw;
+		throw std::runtime_error(
+			std::string("failed to create shared memory: ") +
+			std::strerror(-rc));
 	}
 	runtime_config config;
 	config.set_vm_name("ubpf");
@@ -209,16 +210,8 @@ int main(int argc, char **argv)
 		for (uint32_t i = 0; i < cycles; ++i) {
 			uint64_t count = run_lifecycle(events, mode == "jit");
 			require(open_fd_count() == fds, "file descriptors leaked");
-#ifdef __APPLE__
-			// Boost.Interprocess falls back to files under
-			// /tmp/boost_interprocess on Darwin.
-			require(!std::filesystem::exists(
-					"/tmp/boost_interprocess/" + name),
+			require(!bpftime::shm_segment_exists(name.c_str()),
 				"shared memory leaked");
-#else
-			require(!std::filesystem::exists("/dev/shm/" + name),
-				"shared memory leaked");
-#endif
 			std::cout << "cycle=" << i + 1 << " events=" << events
 				  << " count=" << count << " detached_count="
 				  << count << '\n';

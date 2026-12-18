@@ -19,7 +19,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include "shm_allocation_test_paths.hpp"
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <sys/statvfs.h>
 #include <cstdio>
 #include <cstdlib>
@@ -48,7 +48,7 @@ run_helper(const char *mode = nullptr)
 {
 	const std::string shm_name =
 		"SeccompFastpathTestShm-" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime::shared_memory_object::remove(shm_name.c_str());
 
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
@@ -98,7 +98,7 @@ run_helper(const char *mode = nullptr)
 	int status = 0;
 	while (waitpid(pid, &status, 0) == -1)
 		REQUIRE(errno == EINTR);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime::shared_memory_object::remove(shm_name.c_str());
 
 	helper_outcome result;
 	result.exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;

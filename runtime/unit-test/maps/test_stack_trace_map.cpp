@@ -13,7 +13,6 @@
 #include <thread>
 static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
-using namespace boost::interprocess;
 
 TEST_CASE("Test stack trace map 1")
 {

@@ -10,8 +10,9 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <unistd.h>
+#include <utility>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -110,16 +111,33 @@ struct shm_remove {
 	std::string filename;
 	shm_remove(const std::string &filename) : filename(filename)
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		bpftime::shm_remove_segment(filename.c_str());
 	}
 
 	~shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		bpftime::shm_remove_segment(filename.c_str());
 	}
 };
+
+namespace bpftime_test_detail
+{
+template <typename F> struct scope_exit_guard {
+	F fn;
+	~scope_exit_guard() { fn(); }
+};
+struct scope_exit_maker {
+	template <typename F> scope_exit_guard<F> operator+(F &&f) const
+	{
+		return { std::forward<F>(f) };
+	}
+};
+} // namespace bpftime_test_detail
+#define BPFTIME_SCOPE_EXIT_CAT2(a, b) a##b
+#define BPFTIME_SCOPE_EXIT_CAT(a, b) BPFTIME_SCOPE_EXIT_CAT2(a, b)
+#define BPFTIME_SCOPE_EXIT_ALL(capture)                                        \
+	auto BPFTIME_SCOPE_EXIT_CAT(_bpftime_scope_exit_, __LINE__) =          \
+		::bpftime_test_detail::scope_exit_maker{} + [capture]()
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)

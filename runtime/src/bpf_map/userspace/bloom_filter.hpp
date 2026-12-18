@@ -8,12 +8,10 @@
 
 #include <algorithm>
 #include <bit>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <ctime>
+#include "bpftime_flat_shm.hpp"
 #if defined(__linux__)
 #include <sys/random.h>
 #elif defined(__APPLE__)
@@ -31,10 +29,7 @@ enum class BloomHashAlgorithm {
 // Lock-free BPF_MAP_TYPE_BLOOM_FILTER using preallocated power-of-two bitset
 // and atomic release/acquire bit ops (matches kernel bloom_filter.c).
 class bloom_filter_map_impl {
-	using byte_allocator = boost::interprocess::allocator<
-		uint8_t,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using byte_vector = boost::interprocess::vector<uint8_t, byte_allocator>;
+	using byte_vector = shm_vector<uint8_t>;
 
 	unsigned int _value_size;
 	unsigned int _max_entries;
@@ -143,14 +138,14 @@ class bloom_filter_map_impl {
 	static constexpr bool should_lock = false;
 
 	bloom_filter_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		unsigned int value_size, unsigned int max_entries,
 		unsigned int nr_hashes,
 		BloomHashAlgorithm hash_algorithm = BloomHashAlgorithm::DJB2)
 		: _value_size(value_size), _max_entries(max_entries),
 		  _nr_hashes(nr_hashes), _hash_algorithm(hash_algorithm),
 		  _hash_seed(generate_random_seed()),
-		  bit_array(byte_allocator(memory.get_segment_manager()))
+		  bit_array(memory.get_segment_manager())
 	{
 		size_t bits = std::clamp<size_t>(
 			(static_cast<size_t>(max_entries) * _nr_hashes * 7) / 5,

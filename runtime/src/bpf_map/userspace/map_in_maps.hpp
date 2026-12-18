@@ -18,7 +18,7 @@ namespace bpftime
 class array_map_of_maps_impl : public array_map_impl {
     public:
 	array_map_of_maps_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint32_t max_entries)
 		: array_map_impl(memory, sizeof(int), max_entries)
 	{
@@ -65,7 +65,7 @@ class hash_map_of_maps_impl {
     public:
 	static constexpr bool should_lock = false;
 	hash_map_of_maps_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint32_t key_size, uint32_t max_entries, uint32_t /*flags*/)
 		: map_impl(memory, max_entries, key_size, sizeof(int))
 	{

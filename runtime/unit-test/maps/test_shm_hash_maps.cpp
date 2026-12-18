@@ -8,7 +8,7 @@
 #include "spdlog/spdlog.h"
 #include "bpftime_handler.hpp"
 #include <array>
-#include <boost/interprocess/creation_tags.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstdint>
 #include <linux/bpf.h>
 #include <string>
@@ -21,16 +21,15 @@ static const char *HANDLER_NAME = "my_handler";
 struct named_shm_remove {
 	explicit named_shm_remove(const char *name) : name(name)
 	{
-		boost::interprocess::shared_memory_object::remove(name);
+		bpftime::shared_memory_object::remove(name);
 	}
 	~named_shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(name);
+		bpftime::shared_memory_object::remove(name);
 	}
 	const char *name;
 };
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 static void test_insert_map(int fd, bpftime::handler_manager &manager_ref,

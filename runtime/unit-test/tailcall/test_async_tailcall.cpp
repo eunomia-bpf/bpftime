@@ -12,7 +12,7 @@
 #include "perf_event_sampler.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -81,7 +81,7 @@ struct shm_fixture {
 		set_env("BPFTIME_ASYNC_EXEC_QUEUE_SIZE", qsize);
 		set_env("BPFTIME_ASYNC_EXEC_STACK_SIZE", ssize);
 		bpftime_destroy_global_shm();
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shared_memory_object::remove(name.c_str());
 		bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 		runtime_config cfg = construct_runtime_config_from_env();
 		cfg.set_vm_name(DEFAULT_VM_NAME);
@@ -90,7 +90,7 @@ struct shm_fixture {
 	~shm_fixture()
 	{
 		bpftime_destroy_global_shm();
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shared_memory_object::remove(name.c_str());
 		for (auto it = saved.rbegin(); it != saved.rend(); ++it)
 			it->second.first ? ::setenv(it->first.c_str(), it->second.second.c_str(), 1) :
 					   ::unsetenv(it->first.c_str());

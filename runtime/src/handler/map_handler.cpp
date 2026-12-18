@@ -510,21 +510,29 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return 0;
 	}
 
-	const auto init_refcnt = [&]() {
+	const auto init_refcnt = [&]() -> bool {
 		if (map_refcnt_ptr.get() == nullptr) {
 			map_refcnt_ptr = shm_construct<map_refcount_t>(
-				memory, boost::interprocess::anonymous_instance,
-				1);
-		} else {
-			map_refcnt_ptr->store(1, std::memory_order_relaxed);
+				memory, anonymous_instance, 1);
+			return map_refcnt_ptr.get() != nullptr;
 		}
+		map_refcnt_ptr->store(1, std::memory_order_relaxed);
+		return true;
 	};
 
-	const auto make_impl = [&]<typename T>(auto &&...args) {
-		map_impl_ptr = shm_construct<T>(
-			memory, boost::interprocess::anonymous_instance,
+	const auto make_impl = [&]<typename T>(auto &&...args) -> int {
+		T *ptr = shm_construct<T>(
+			memory, anonymous_instance,
 			std::forward<decltype(args)>(args)...);
-		init_refcnt();
+		if (!ptr) {
+			return -ENOMEM;
+		}
+		map_impl_ptr = ptr;
+		if (!init_refcnt()) {
+			memory.destroy_ptr(ptr);
+			map_impl_ptr = nullptr;
+			return -ENOMEM;
+		}
 		return 0;
 	};
 
@@ -737,32 +745,34 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
 		const uint64_t requested_thread_count = thread_count;
-		for (;;) {
-			try {
-				map_impl_ptr =
-					shm_construct<nv_gpu_ringbuf_map_impl>(
-						memory,
-						boost::interprocess::
-							anonymous_instance,
-						memory, value_size, max_entries,
-						thread_count);
+		while (thread_count > 0) {
+			if (auto *ptr = shm_construct<nv_gpu_ringbuf_map_impl>(
+				    memory, anonymous_instance, memory,
+				    value_size, max_entries, thread_count)) {
+				map_impl_ptr = ptr;
 				break;
-			} catch (const boost::interprocess::bad_alloc &) {
-				if (thread_count <= 1) {
-					shm_holder.global_shared_memory
-						.set_enable_mock(true);
-					return -ENOMEM;
-				}
-				thread_count = std::max<uint64_t>(
-					1, thread_count / 2);
 			}
+			if (thread_count <= 1) {
+				shm_holder.global_shared_memory
+					.set_enable_mock(true);
+				return -ENOMEM;
+			}
+			thread_count = std::max<uint64_t>(
+				1, thread_count / 2);
 		}
 		if (thread_count != requested_thread_count) {
 			SPDLOG_WARN(
 				"Clamped GPU ringbuf thread count from {} to {} due to shared memory pressure; override via BPFTIME_MAP_GPU_THREAD_COUNT",
 				requested_thread_count, thread_count);
 		}
-		init_refcnt();
+		if (!init_refcnt()) {
+			memory.destroy_ptr(
+				static_cast<nv_gpu_ringbuf_map_impl *>(
+					map_impl_ptr.get()));
+			map_impl_ptr = nullptr;
+			shm_holder.global_shared_memory.set_enable_mock(true);
+			return -ENOMEM;
+		}
 		shm_holder.global_shared_memory.set_enable_mock(true);
 		return 0;
 	}

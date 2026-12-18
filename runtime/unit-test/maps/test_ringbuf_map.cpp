@@ -3,7 +3,7 @@
 
 #include "../common_def.hpp"
 #include <bpf_map/userspace/ringbuf_map.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -46,8 +46,8 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 {
 	const test_shm_name SHM_NAME("RingbufMapWrapTestShmCatch2");
 	shm_remove remover((std::string(SHM_NAME)));
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHM_NAME, 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, SHM_NAME, 1 << 20);
 
 	const uint32_t max_ent = getpagesize();
 	bpftime::ringbuf_map_impl map(max_ent, shm);
