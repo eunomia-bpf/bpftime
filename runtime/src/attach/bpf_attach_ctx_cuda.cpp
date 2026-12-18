@@ -284,9 +284,14 @@ void bpf_attach_ctx::stop_cuda_watcher_thread()
 			g_cuda_watcher_stop_flag.reset();
 		}
 	}
-	if (cuda_watcher_thread.joinable() &&
-	    cuda_watcher_thread.get_id() != std::this_thread::get_id())
-		cuda_watcher_thread.join();
+	if (cuda_watcher_thread.joinable()) {
+		// The watcher cannot join itself; detach so ~std::thread does
+		// not terminate the process.
+		if (cuda_watcher_thread.get_id() == std::this_thread::get_id())
+			cuda_watcher_thread.detach();
+		else
+			cuda_watcher_thread.join();
+	}
 }
 
 namespace cuda
