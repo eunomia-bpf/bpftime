@@ -2079,8 +2079,7 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 	try_startup();
 #if defined(__linux__) && defined(__NR_memfd_create)
 	// Back the mocked fd with a real kernel memfd so that ftruncate,
-	// write, read and MAP_SHARED mmap keep their native semantics. The SHM
-	// handler table only records bookkeeping at the same fd number.
+	// write, read and MAP_SHARED mmap keep their native semantics.
 	int fd = (int)orig_syscall_fn(__NR_memfd_create, (long)name,
 				      (long)flags);
 	if (fd < 0)
@@ -2099,14 +2098,10 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 		}
 		fd = moved;
 	}
-	int rc = bpftime_add_memfd_handler_at_fd(fd, name, flags);
-	if (rc < 0) {
-		orig_close_fn(fd);
-		return rc;
-	}
 	return fd;
 #else
-	return bpftime_add_memfd_handler(name, flags);
+	errno = ENOSYS;
+	return -1;
 #endif
 }
 

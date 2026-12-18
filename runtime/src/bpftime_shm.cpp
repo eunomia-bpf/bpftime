@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 #include "bpftime_prog.hpp"
-#include "handler/epoll_handler.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
@@ -412,8 +411,6 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		return -1;
 	}
 	using namespace std::chrono;
-	auto &epoll_inst =
-		std::get<epoll_handler>(shm.get_manager()->get_handler(fd));
 	auto start_time = high_resolution_clock::now();
 	int next_id = 0;
 	sigset_t orig_sigset;
@@ -484,42 +481,11 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 			}
 		}
 
-		for (const auto &p : epoll_inst.files) {
-			if (std::holds_alternative<software_perf_event_weak_ptr>(
-				    p.file)) {
-				if (auto ptr =
-					    std::get<software_perf_event_weak_ptr>(
-						    p.file)
-						    .lock();
-				    ptr) {
-					if (ptr->has_data() &&
-					    next_id < max_evt) {
-						out_evts[next_id++] =
-							epoll_event{
-								.events =
-									EPOLLIN,
-								.data = p.data
-							};
-					}
-				}
-			} else if (std::holds_alternative<ringbuf_weak_ptr>(
-					   p.file)) {
-				if (auto ptr =
-					    std::get<ringbuf_weak_ptr>(p.file)
-						    .lock();
-				    ptr) {
-					if (ptr->has_data() &&
-					    next_id < max_evt) {
-						out_evts[next_id++] =
-							epoll_event{
-								.events =
-									EPOLLIN,
-								.data = p.data
-							};
-					}
-				}
-			}
-		}
+		int ready_now = shm.poll_epoll_ready(fd, out_evts + next_id,
+						     max_evt - next_id);
+		if (ready_now < 0)
+			break;
+		next_id += ready_now;
 		if (next_id > 0 || timeout == 0) {
 			break;
 		} else {
@@ -602,12 +568,10 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 		errno = EINVAL;
 		return -1;
 	}
-	auto &handler = std::get<bpf_perf_event_handler>(shm.get_handler(fd));
-	if (std::holds_alternative<software_perf_event_shared_ptr>(
-		    handler.data)) {
+	auto *sw = shm.try_get_software_perf_data(fd);
+	if (sw != nullptr) {
 		SPDLOG_DEBUG("Perf out value to fd {}, sz {}", fd, sz);
-		return std::get<software_perf_event_shared_ptr>(handler.data)
-			->output_data(buf, sz);
+		return sw->output_data(buf, sz);
 	} else {
 		SPDLOG_ERROR(
 			"Expected perf event handler {} to be a software perf event handler",
@@ -704,8 +668,7 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 			      int (*cb)(void *, void *, size_t))
 {
 	auto *impl = get_ringbuf_impl_or_einval(rb_fd);
-	return impl ? impl->create_impl_shared_ptr()->fetch_data(cb, ctx) :
-		      -EINVAL;
+	return impl ? impl->fetch_data(cb, ctx) : -EINVAL;
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -719,15 +682,3 @@ int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 	return 0;
 }
 #endif
-
-int bpftime_add_memfd_handler(const char *name, int flags)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_memfd_handler(name, flags);
-}
-
-int bpftime_add_memfd_handler_at_fd(int fd, const char *name, int flags)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_memfd_handler_at_fd(fd, name, flags);
-}

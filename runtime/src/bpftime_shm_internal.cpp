@@ -7,9 +7,7 @@
 #include "bpftime_shm.hpp"
 #include "base_attach_impl.hpp"
 #include "handler/map_handler.hpp"
-#include "handler/memfd_handler.hpp"
 #include <ebpf-vm.h>
-#include "handler/epoll_handler.hpp"
 #include "handler/handler_manager.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
@@ -450,7 +448,7 @@ int bpftime_shm::configure_software_perf_event(int fd,
 		return -EINVAL;
 	auto &handler =
 		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
-	auto &sw = std::get<software_perf_event_shared_ptr>(handler.data);
+	auto *sw = handler.try_get_software_perf_data();
 	if (!sw)
 		return -EINVAL;
 	sw->sample_period_or_freq = sample_period_or_freq;
@@ -528,75 +526,37 @@ int bpftime_shm::perf_event_disable(int fd) const
 int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
 						  epoll_data_t extra_data)
 {
-	shm_write_window_guard shm_window(*this);
-	if (!is_epoll_fd(epoll_fd)) {
-		SPDLOG_ERROR("Fd {} is expected to be an epoll fd", epoll_fd);
+	if (!is_epoll_fd(epoll_fd) ||
+	    try_get_software_perf_data(swpe_fd) == nullptr) {
 		errno = EINVAL;
 		return -1;
 	}
-	auto &epoll_inst =
-		std::get<epoll_handler>(manager->get_handler(epoll_fd));
-	if (!is_software_perf_event_handler_fd(swpe_fd)) {
-		SPDLOG_ERROR(
-			"Fd {} is expected to be an software perf event handler",
-			swpe_fd);
+	std::lock_guard<std::mutex> lock(local_epolls_mutex);
+	auto it = local_epolls.find(epoll_fd);
+	if (it == local_epolls.end()) {
 		errno = EINVAL;
 		return -1;
 	}
-	auto &perf_handler =
-		std::get<bpf_perf_event_handler>(manager->get_handler(swpe_fd));
-	if (perf_handler.type != (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
-		SPDLOG_ERROR(
-			"Expected perf fd {} to be a software perf event instance",
-			swpe_fd);
-		errno = EINVAL;
-		return -1;
-	}
-	if (auto ptr = perf_handler.try_get_software_perf_data_weak_ptr();
-	    ptr.has_value()) {
-		epoll_inst.files.emplace_back(ptr.value(), extra_data);
-		return 0;
-	} else {
-		SPDLOG_ERROR(
-			"Expected perf handler {} to have software perf event data",
-			swpe_fd);
-		errno = EINVAL;
-		return -1;
-	}
+	it->second.push_back(local_epoll_entry{ false, swpe_fd, extra_data });
+	return 0;
 }
 int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
 				      epoll_data_t extra_data)
 {
-	shm_write_window_guard shm_window(*this);
-	if (!is_epoll_fd(epoll_fd)) {
-		SPDLOG_ERROR("Fd {} is expected to be an epoll fd", epoll_fd);
+	if (!is_epoll_fd(epoll_fd) ||
+	    try_get_ringbuf_map_impl(ringbuf_fd).value_or(nullptr) == nullptr) {
 		errno = EINVAL;
 		return -1;
 	}
-	auto &epoll_inst =
-		std::get<epoll_handler>(manager->get_handler(epoll_fd));
-
-	if (!is_map_fd(ringbuf_fd)) {
-		SPDLOG_ERROR("Fd {} is expected to be an map fd", ringbuf_fd);
+	std::lock_guard<std::mutex> lock(local_epolls_mutex);
+	auto it = local_epolls.find(epoll_fd);
+	if (it == local_epolls.end()) {
 		errno = EINVAL;
 		return -1;
 	}
-	auto &map_inst =
-		std::get<bpf_map_handler>(manager->get_handler(ringbuf_fd));
-
-	auto ringbuf_map_impl = map_inst.try_get_ringbuf_map_impl();
-	if (auto val = ringbuf_map_impl.value_or(nullptr)) {
-		epoll_inst.files.emplace_back(val->create_impl_weak_ptr(),
-					      extra_data);
-		SPDLOG_DEBUG("Ringbuf {} added to epoll {}", ringbuf_fd,
-			     epoll_fd);
-		return 0;
-	} else {
-		errno = EINVAL;
-		SPDLOG_ERROR("Map fd {} is expected to be an ringbuf map",
-			     ringbuf_fd);
-		return -1;
-	}
+	it->second.push_back(local_epoll_entry{ true, ringbuf_fd, extra_data });
+	SPDLOG_DEBUG("Ringbuf {} added to epoll {}", ringbuf_fd, epoll_fd);
+	return 0;
 }
 int bpftime_shm::epoll_create()
 {
@@ -614,18 +574,26 @@ int bpftime_shm::epoll_create()
 
 int bpftime_shm::epoll_create_at(int fd)
 {
-	shm_write_window_guard shm_window(*this);
-	if (manager->is_allocated(fd)) {
+	if (fd < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (manager != nullptr && manager->is_allocated(fd)) {
 		SPDLOG_ERROR(
 			"Creating epoll instance, but fd {} is already occupied",
 			fd);
 		errno = EEXIST;
 		return -1;
 	}
-	fd = set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd, bpftime::epoll_handler(segment),
-					    segment);
-	});
+	std::lock_guard<std::mutex> lock(local_epolls_mutex);
+	if (local_epolls.count(fd) != 0) {
+		SPDLOG_ERROR(
+			"Creating epoll instance, but fd {} is already occupied",
+			fd);
+		errno = EEXIST;
+		return -1;
+	}
+	local_epolls.emplace(fd, std::vector<local_epoll_entry>{});
 	SPDLOG_DEBUG("Epoll instance created: fd={}", fd);
 	return fd;
 }
@@ -636,13 +604,46 @@ const handler_variant &bpftime_shm::get_handler(int fd) const
 }
 bool bpftime_shm::is_epoll_fd(int fd) const
 {
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		SPDLOG_ERROR("Invalid fd: {}", fd);
+	if (fd < 0)
 		return false;
+	std::lock_guard<std::mutex> lock(local_epolls_mutex);
+	return local_epolls.count(fd) != 0;
+}
+int bpftime_shm::poll_epoll_ready(int fd, struct epoll_event *out_evts,
+				  int max_evt) const
+{
+	std::lock_guard<std::mutex> lock(local_epolls_mutex);
+	auto it = local_epolls.find(fd);
+	if (it == local_epolls.end())
+		return -1;
+	int ready_cnt = 0;
+	for (const auto &p : it->second) {
+		if (ready_cnt >= max_evt)
+			break;
+		bool ready = false;
+		if (p.is_ringbuf) {
+			if (auto impl = try_get_ringbuf_map_impl(p.fd);
+			    impl.value_or(nullptr) != nullptr)
+				ready = impl.value()->has_data();
+		} else if (auto *sw = try_get_software_perf_data(p.fd)) {
+			ready = sw->has_data();
+		}
+		if (ready) {
+			out_evts[ready_cnt++] = epoll_event{
+				.events = EPOLLIN, .data = p.data
+			};
+		}
 	}
-	const auto &handler = manager->get_handler(fd);
-	return std::holds_alternative<bpftime::epoll_handler>(handler);
+	return ready_cnt;
+}
+software_perf_event_data *
+bpftime_shm::try_get_software_perf_data(int fd) const
+{
+	if (!is_software_perf_event_handler_fd(fd))
+		return nullptr;
+	const auto &handler =
+		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
+	return handler.try_get_software_perf_data();
 }
 
 bool bpftime_shm::is_stack_trace_map_fd(int fd) const
@@ -874,6 +875,15 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 
 void bpftime_shm::close_fd(int fd)
 {
+	{
+		std::lock_guard<std::mutex> lock(local_epolls_mutex);
+		local_epolls.erase(fd);
+		for (auto &[_, entries] : local_epolls) {
+			std::erase_if(entries, [fd](const local_epoll_entry &e) {
+				return e.fd == fd;
+			});
+		}
+	}
 	if (manager) {
 		manager->clear_id_at(fd, segment);
 	}
@@ -1568,6 +1578,10 @@ bpftime::bpftime_shm::~bpftime_shm()
 	// The segment goes away with this object; clear every segment-backed
 	// pointer so a destroyed union member never leaves dangling addresses.
 	local_runtime_config.reset();
+	{
+		std::lock_guard<std::mutex> lock(local_epolls_mutex);
+		local_epolls.clear();
+	}
 	manager = nullptr;
 	runtime_config = nullptr;
 	injected_pids = nullptr;
@@ -1665,6 +1679,10 @@ bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
 
 void bpftime_shm::reset_server_state()
 {
+	{
+		std::lock_guard<std::mutex> lock(local_epolls_mutex);
+		local_epolls.clear();
+	}
 	if (manager == nullptr) {
 		return;
 	}
@@ -1692,31 +1710,4 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 	return impl->drain_data(fn);
 }
 #endif
-int bpftime_shm::add_memfd_handler(const char *name, int flags)
-{
-	shm_write_window_guard shm_window(*this);
-	int fd = open_fake_fd();
-	fd = set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd, memfd_handler(name, flags, segment),
-					    segment);
-	});
-	SPDLOG_DEBUG("Created memfd handler at {}, name {}, flags {}", fd, name,
-		     flags);
-	return fd;
-}
-
-int bpftime_shm::add_memfd_handler_at_fd(int fd, const char *name, int flags)
-{
-	if (fd < 0 || (std::size_t)fd >= manager->size())
-		return -ENOSPC;
-	int rc = set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd, memfd_handler(name, flags, segment),
-					    segment);
-	});
-	if (rc >= 0)
-		SPDLOG_DEBUG(
-			"Created memfd handler at {}, name {}, flags {}",
-			fd, name, flags);
-	return rc;
-}
 } // namespace bpftime

@@ -15,6 +15,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <functional>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
@@ -391,6 +394,13 @@ class bpftime_shm {
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
+	struct local_epoll_entry {
+		bool is_ringbuf;
+		int fd;
+		epoll_data_t data;
+	};
+	mutable std::mutex local_epolls_mutex;
+	std::unordered_map<int, std::vector<local_epoll_entry>> local_epolls;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool cuda_host_memory_registered = false;
 	// Cached device-visible base address of the shm segment in this process.
@@ -663,13 +673,13 @@ public:
 
 	int epoll_create();
 	int epoll_create_at(int fd);
+	int poll_epoll_ready(int fd, struct epoll_event *out_evts,
+			     int max_evt) const;
+	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.
 	// The fake fd should be closed by the caller.
 	void close_fd(int fd);
 	bool is_exist_fake_fd(int fd) const;
-
-	int add_memfd_handler(const char *name, int flags);
-	int add_memfd_handler_at_fd(int fd, const char *name, int flags);
 
 	int translate_shared_map_type_to_kernel_map_type(int type);
 

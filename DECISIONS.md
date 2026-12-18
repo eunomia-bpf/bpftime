@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-17: keep loader-only `epoll` and `memfd` state out of shared memory, inline `ringbuf` in `ringbuf_map_impl`, and drop `managed_shared_ptr`/`managed_weak_ptr` from SHM** (#1280, #1283).
+
+  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
+
+  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` (neither is read by target agents), stores emulated `epoll` descriptors in process-local `bpftime_shm::local_epolls`, returns the native kernel `memfd` directly on Linux, inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting >200 LOC net.
+
 - **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
 
   > 改成16，纯粹写进 decisitiln 的，关掉，并且动这个文件要经过我同意
