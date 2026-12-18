@@ -11,8 +11,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <pthread.h>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace bpftime
@@ -22,7 +20,7 @@ namespace bpftime
 // Linux): lock()/try_lock() latch ENOTRECOVERABLE on EOWNERDEAD; lock_and_recover()
 // marks pure mutual-exclusion slots consistent.
 class robust_shm_mutex {
-	pthread_mutex_t mutex;
+	pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 	std::atomic<uint32_t> unrecoverable{ 0 };
 	const bool recover_dead_owner;
 
@@ -36,28 +34,28 @@ class robust_shm_mutex {
 	}
 
     public:
-	robust_shm_mutex(bool recover = false)
+	// unrecoverable states: 0 = healthy, 1 = dead owner latched, 2 = init failed
+	robust_shm_mutex(bool recover = false) noexcept
 		: recover_dead_owner(recover)
 	{
 		pthread_mutexattr_t attr;
 		int rc = pthread_mutexattr_init(&attr);
-		if (rc != 0)
-			throw std::runtime_error(
-				"pthread_mutexattr_init failed: " +
-				std::to_string(rc));
-		if ((rc = pthread_mutexattr_setpshared(
-			     &attr, PTHREAD_PROCESS_SHARED)) != 0
+		if (rc == 0) {
+			rc = pthread_mutexattr_setpshared(
+				&attr, PTHREAD_PROCESS_SHARED);
 #ifdef __linux__
-		    || (rc = pthread_mutexattr_setrobust(
-				&attr, PTHREAD_MUTEX_ROBUST)) != 0
+			if (rc == 0)
+				rc = pthread_mutexattr_setrobust(
+					&attr, PTHREAD_MUTEX_ROBUST);
 #endif
-		    || (rc = pthread_mutex_init(&mutex, &attr)) != 0) {
+			if (rc == 0)
+				rc = pthread_mutex_init(&mutex, &attr);
 			pthread_mutexattr_destroy(&attr);
-			throw std::runtime_error(
-				"failed to initialize process-shared robust mutex: " +
-				std::to_string(rc));
 		}
-		pthread_mutexattr_destroy(&attr);
+		if (rc != 0) {
+			unrecoverable.store(2, std::memory_order_release);
+			SPDLOG_ERROR("robust_shm_mutex init failed: rc={}", rc);
+		}
 	}
 	~robust_shm_mutex() { pthread_mutex_destroy(&mutex); }
 	robust_shm_mutex(const robust_shm_mutex &) = delete;
@@ -74,12 +72,9 @@ class robust_shm_mutex {
 			    pthread_mutex_consistent(&mutex) == 0)
 				return true;
 			latch_dead_owner();
-			try {
-				SPDLOG_ERROR(
-					"SHM robust mutex (guard '{}') owner died (EOWNERDEAD); latching unrecoverable, future lockers fail with EBUSY",
-					label ? label : "unlabeled");
-			} catch (...) {
-			}
+			SPDLOG_ERROR(
+				"SHM robust mutex (guard '{}') owner died (EOWNERDEAD); latching unrecoverable, future lockers fail with EBUSY",
+				label ? label : "unlabeled");
 			return errno = EBUSY, false;
 		}
 		if (rc == ENOTRECOVERABLE)
@@ -94,6 +89,8 @@ class robust_shm_mutex {
 
 	bool lock_and_recover()
 	{
+		if (unrecoverable.load(std::memory_order_acquire) == 2)
+			return errno = EBUSY, false;
 		int rc = pthread_mutex_lock(&mutex);
 #ifdef __linux__
 		if (rc == EOWNERDEAD) {
