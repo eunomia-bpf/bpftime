@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <ubpf.h>
 #include <bpftime_vm_compat.hpp>
@@ -15,7 +14,11 @@ namespace bpftime::vm::compat
 
 std::unique_ptr<bpftime_vm_impl> create_ubpf_vm_instance()
 {
-	return std::make_unique<ubpf::bpftime_ubpf_vm>();
+	auto vm = std::make_unique<ubpf::bpftime_ubpf_vm>();
+	if (!vm->is_valid()) {
+		return nullptr;
+	}
+	return vm;
 }
 
 } // namespace bpftime::vm::compat
@@ -26,14 +29,16 @@ bpftime_ubpf_vm::bpftime_ubpf_vm()
 {
 	ubpf_vm = ubpf_create();
 	if (!ubpf_vm) {
-		throw std::runtime_error(
-			"Unable to create ubpf virtual machine");
+		error_string = "Unable to create ubpf virtual machine";
+		SPDLOG_ERROR("{}", error_string);
 	}
 }
 
 bpftime_ubpf_vm::~bpftime_ubpf_vm()
 {
-	ubpf_destroy(ubpf_vm);
+	if (ubpf_vm) {
+		ubpf_destroy(ubpf_vm);
+	}
 }
 
 std::string bpftime_ubpf_vm::get_error_message()
@@ -43,20 +48,25 @@ std::string bpftime_ubpf_vm::get_error_message()
 
 bool bpftime_ubpf_vm::toggle_bounds_check(bool enable)
 {
-	return ubpf_toggle_bounds_check(ubpf_vm, enable);
+	return ubpf_vm ? ubpf_toggle_bounds_check(ubpf_vm, enable) : false;
 }
 
 void bpftime_ubpf_vm::register_error_print_callback(int (*fn)(FILE *,
 							      const char *,
 							      ...))
 {
-	ubpf_set_error_print(ubpf_vm, fn);
+	if (ubpf_vm) {
+		ubpf_set_error_print(ubpf_vm, fn);
+	}
 }
 
 int bpftime_ubpf_vm::register_external_function(size_t index,
 						const std::string &name,
 						void *fn)
 {
+	if (!ubpf_vm) {
+		return -1;
+	}
 	// Allocate one more id
 	size_t next_id = next_helper_id++;
 	helper_id_map[index] = next_id;
@@ -70,12 +80,18 @@ int bpftime_ubpf_vm::register_external_function(size_t index,
 int bpftime_ubpf_vm::register_data_bounds_check(
 	bool (*fn)(void *context, uint64_t addr, uint64_t size), void *context)
 {
+	if (!ubpf_vm) {
+		return -1;
+	}
 	return ubpf_register_data_bounds_check(ubpf_vm, context,
 					       reinterpret_cast<ubpf_bounds_check>(fn));
 }
 
 int bpftime_ubpf_vm::load_code(const void *code, size_t code_len)
 {
+	if (!ubpf_vm) {
+		return -1;
+	}
 	SPDLOG_DEBUG("Loading instructions of ubpf vm with length {}",
 		     code_len);
 	if (code_len % 8 != 0) {
@@ -218,17 +234,23 @@ int bpftime_ubpf_vm::load_code(const void *code, size_t code_len)
 
 void bpftime_ubpf_vm::unload_code()
 {
-	ubpf_unload_code(ubpf_vm);
+	if (ubpf_vm) {
+		ubpf_unload_code(ubpf_vm);
+	}
 }
 
 int bpftime_ubpf_vm::exec(void *mem, size_t mem_len, uint64_t &bpf_return_value)
 {
-	return ubpf_exec(ubpf_vm, mem, mem_len, &bpf_return_value);
+	return ubpf_vm ? ubpf_exec(ubpf_vm, mem, mem_len, &bpf_return_value) :
+			 -1;
 }
 
 std::optional<bpftime::vm::compat::precompiled_ebpf_function>
 bpftime_ubpf_vm::compile()
 {
+	if (!ubpf_vm) {
+		return {};
+	}
 	// uBPF emits native code into a fixed-size scratch buffer (64 KiB by
 	// default). Large programs can overflow it; double the buffer and
 	// retry instead of failing the whole program load. A failed compile
@@ -276,12 +298,12 @@ void bpftime_ubpf_vm::set_lddw_helpers(uint64_t (*map_by_fd)(uint32_t),
 
 int bpftime_ubpf_vm::set_unwind_function_index(size_t idx)
 {
-	return ubpf_set_unwind_function_index(ubpf_vm, idx);
+	return ubpf_vm ? ubpf_set_unwind_function_index(ubpf_vm, idx) : -1;
 }
 
 int bpftime_ubpf_vm::set_pointer_secret(uint64_t secret)
 {
-	return ubpf_set_pointer_secret(ubpf_vm, secret);
+	return ubpf_vm ? ubpf_set_pointer_secret(ubpf_vm, secret) : -1;
 }
 
 namespace bpftime::vm::compat

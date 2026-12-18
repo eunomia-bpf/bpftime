@@ -96,6 +96,19 @@ void add_map(bpftime_shm &shm, int fd)
 }
 } // namespace
 
+TEST_CASE("C JSON import entry points report ENODEV without global shared memory",
+	  "[json]")
+{
+	if (bpftime_global_shm_is_initialized())
+		SKIP("global shared memory is already initialized in this process");
+	errno = 0;
+	CHECK(bpftime_import_global_shm_from_json("/nonexistent.json") == -1);
+	CHECK(errno == ENODEV);
+	errno = 0;
+	CHECK(bpftime_import_shm_handler_from_json(3, "{}") == -1);
+	CHECK(errno == ENODEV);
+}
+
 TEST_CASE("JSON instruction hex decoding is strict", "[json]")
 {
 	unsigned char expected[] = { 0x12, 0x34, 0xab, 0xff };

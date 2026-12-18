@@ -8,7 +8,6 @@
 #include <optional>
 #include <string>
 #include <map>
-#include <iostream>
 
 #ifndef EBPF_STACK_SIZE
 // Compatible to C headers
@@ -235,15 +234,14 @@ create_vm_instance(const std::string &vm_name_str)
 {
 	if (vm_name_str.empty()) {
 		SPDLOG_ERROR("VM name string is empty");
-		throw std::runtime_error("VM name cannot be empty");
+		return nullptr;
 	}
-	std::string vm_name = vm_name_str;
 	auto &vm_factory_map = detail::get_vm_factory_map();
-	auto it = vm_factory_map.find(vm_name);
+	auto it = vm_factory_map.find(vm_name_str);
 	if (it == vm_factory_map.end()) {
-		SPDLOG_ERROR("No VM factory registered for name: {}", vm_name);
-		throw std::runtime_error("Unknown VM type requested: " +
-					 vm_name);
+		SPDLOG_ERROR("No VM factory registered for name: {}",
+			     vm_name_str);
+		return nullptr;
 	}
 	return it->second(); // use callback function to config vm
 }
