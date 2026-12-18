@@ -161,27 +161,47 @@ resolve_ptxpass_library_path(const std::filesystem::path &baked,
 	return baked;
 }
 
-// Non-throwing PassConfig extraction: json::value() returns the default for
-// missing or mistyped fields, so malformed runner output cannot throw.
+// Non-throwing PassConfig extraction: checks each field's JSON type before
+// reading via get_ptr<>() so missing or mistyped fields fall back to defaults
+// without throwing type_error.
 void parse_pass_config(const nlohmann::json &json,
 		       ptxpass::pass_config::PassConfig &config)
 {
-	using string_vec = std::vector<std::string>;
-	config.name = json.value("name", std::string{});
-	config.description = json.value("description", std::string{});
-	config.attach_type = json.value("attach_type", 0);
+	auto str_field = [](const nlohmann::json &obj, const char *key) {
+		auto it = obj.find(key);
+		return it != obj.end() && it->is_string() ?
+			       *it->get_ptr<const std::string *>() :
+			       std::string{};
+	};
+	auto str_list = [](const nlohmann::json &obj, const char *key) {
+		std::vector<std::string> out;
+		auto it = obj.find(key);
+		if (it != obj.end() && it->is_array()) {
+			for (const auto &e : *it) {
+				if (e.is_string())
+					out.push_back(
+						*e.get_ptr<const std::string *>());
+			}
+		}
+		return out;
+	};
+	config.name = str_field(json, "name");
+	config.description = str_field(json, "description");
+	config.attach_type = 0;
+	if (auto it = json.find("attach_type");
+	    it != json.end() && it->is_number_integer()) {
+		config.attach_type = static_cast<int>(
+			*it->get_ptr<const nlohmann::json::number_integer_t *>());
+	}
 	config.parameters =
 		json.value("parameters", nlohmann::json::object());
 	config.validation =
 		json.value("validation", nlohmann::json::object());
-	nlohmann::json points =
-		json.value("attach_points", nlohmann::json::object());
-	if (!points.is_object())
-		points = nlohmann::json::object();
-	config.attach_points.includes =
-		points.value("includes", string_vec{});
-	config.attach_points.excludes =
-		points.value("excludes", string_vec{});
+	if (auto it = json.find("attach_points");
+	    it != json.end() && it->is_object()) {
+		config.attach_points.includes = str_list(*it, "includes");
+		config.attach_points.excludes = str_list(*it, "excludes");
+	}
 }
 } // namespace
 
