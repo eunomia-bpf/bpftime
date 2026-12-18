@@ -5,25 +5,11 @@ ringbufs, syscall emulation (`syscall-server/`), and the injected agent
 (`agent/`). Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
 Safety Redlines and Host-process safety invariants are binding here.
 
-- Hot paths (uprobe/syscall callbacks, BPF helpers, ringbuf/map operations,
-  constructor early-exit and detach) obey the "Four Zeros": no libc heap
-  allocation or deallocation (no `std::unordered_map`, `std::map`, growing
-  `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap-owning
-  C++ containers with `__cxa_atexit` destructors in injected code — only
-  zero-alloc trivially destructible tools like `std::atomic`, `std::array`,
-  `std::span`, `std::string_view`, POD `std::optional`), no dynamic Boost
-  `segment_manager` shared-memory allocation (preallocate flat fixed layouts
-  once at setup and eliminate `boost::interprocess` dynamic containers, #1280),
-  no non-robust cross-process locks or ad-hoc `std::mutex` in injected code,
-  and **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`,
-  `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; preserve host `errno`
-  — only explicit exemptions in `DECISIONS.md` apply).
-- **Zero C++ exceptions (`#1281`)**: `runtime/` and `attach/` must never use
-  `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit
-  negative `errno` / status values and use `std::get_if` instead of bare
-  `std::get`. Keep narrow `catch (...)` guards only at third-party Boost/STL
-  allocation boundaries (with zero allocations or throwing logs inside `catch`)
-  until Boost dynamic allocation is removed, targeting `-fno-exceptions`.
+- **Runtime five redlines (`DECISIONS.md` 2026-12-18)**:
+  - Zero C++ exceptions (`#1281`): `runtime/` and `attach/` must never use `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit negative `errno` / status values, replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` guards are allowed solely around legacy Boost allocation calls (zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
+  - Zero `std::` containers & zero runtime alloc/free (`#1280`): preallocate flat fixed arrays mapped once at setup/map creation; forbid `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, and `static` heap containers with `__cxa_atexit`) in `runtime/`; actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` ASAP.
+  - Minimal concurrency & zero lock poisoning (`#1282`, `#1289`): prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only minimal unavoidable cross-process writes may use short, bounded non-blocking self-healing `robust_shm_recovering_mutex`; keep `runtime/` code as small as possible.
+  - Preserve host `errno` and **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply).
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and

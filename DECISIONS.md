@@ -15,21 +15,17 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-18: forbid C++ exceptions in `runtime/` and `attach/` (return error codes), forbid dynamic `std::` heap containers and runtime alloc/free on injected paths, remove `boost::interprocess`, and keep cleanup PRs net-negative** (#1280, #1281, #1282, #1283).
+- **2026-12-18: runtime core redlines — zero C++ exceptions (`-fno-exceptions`), zero `std::` containers / runtime alloc-free / Boost dynamic containers, minimal lock-free or self-healing concurrency, zero lock poisoning, minimal runtime code, and replace `boost::interprocess` ASAP** (#1280, #1281, #1282, #1283).
 
+  > 编译与错误处理：全 runtime 零异常、零 try/catch（-fno-exceptions），全走错误码。
+  > 数据布局与内存：全定长扁平数组 + 启动/建表一次性预映射，运行期零动态分配、零回收、零 Boost 动态容器、零全局静态堆容器。不能任何 std 的数据结构, 在 runtime 里面, 也不能 execpetion, 也不能 lock, 也不能 poison 或者任何分配回收内存
+  > 并发：能进程/线程本地化或原子无锁解决的绝不加锁；仅剩极少数必须跨进程互斥的写入点使用短临界区、有界非阻塞、可自愈的健壮锁，彻底告别锁毒化。 runtime 代码尽可能少. 这几条, 写进 decesion, 确保修, 所有 PR 都扫描和修, 替换掉 boost尽快做
+  >
   > 立刻通知别的, 立刻清理掉, 不要异常, 全部换成返回值
-  >
-  > std::unordered_map 是什么? 我们是不是不能任何 std 的数据结构, 在 runtime 里面, 也不能 execpetion, 也不能 lock, 也不能 poison 或者任何分配回收内存
-  >
-  > 包括我们能不能做到运行时 try catch 清零
-  >
-  > 是不是最有价值的是把 boost::interprocess 踢掉? 踢掉还差多少? 怎么踢掉最好? 改多少代码?
-  >
-  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
 
-  - **Zero C++ exceptions (`#1281`)**: `runtime/` (`src/`, `agent/`, `syscall-server/`) and `attach/` must not throw C++ exceptions or use `try/catch` for error handling; return explicit error codes/statuses (`-EINVAL`, `-ENOMEM`, `-EPERM`, `-EBUSY`, `-ENOTSUP`, `nullptr`, `std::optional`), replace bare `std::get` with `std::get_if`, and never call throwing formatters or heap allocations inside `noexcept` helpers or `catch (...)`. Narrow `catch (...)` boundaries are tolerated only around third-party Boost/STL allocation calls until #1280 eliminates `boost::interprocess`, targeting `-fno-exceptions`.
-  - **No dynamic `std::` heap containers or runtime alloc/free on injected paths (`#1280`)**: Injected code (`runtime/agent/`, BPF map/ringbuf/helper paths) and global `static` storage must never use heap-allocating or `__cxa_atexit`-destructed `std::` containers (`std::unordered_map`, `std::map`, `std::list`, `std::set`, growing `std::vector`, heap `std::string`, `std::shared_ptr`) or perform dynamic allocation/deallocation after setup. Only zero-allocation trivially destructible value tools (`std::atomic`, `std::array`, `std::span`, `std::string_view`, POD `std::optional`) are permitted on hot injected paths; preallocate flat fixed arrays once at setup/map creation and eliminate `boost::interprocess` dynamic containers.
-  - **Minimal locking (`#1282`) and net-negative cleanup**: Prefer lock-free atomics and process/thread-local tables over cross-process locks; do not add ad-hoc `std::mutex` in injected code; architectural cleanup and simplification PRs must be net-negative lines of code.
+  - **Compile & error handling (`#1281`)**: Zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch`) across `runtime/` and `attach/`; return explicit error codes/statuses (`-EINVAL`, `-ENOMEM`, `-EPERM`, `-EBUSY`, `-ENOTSUP`, `nullptr`), replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` boundaries are permitted solely around legacy third-party Boost allocation calls (with zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
+  - **Data layout & memory (`#1280`)**: Preallocated flat fixed-size arrays mapped once at startup/map creation; zero runtime dynamic allocation or deallocation, zero global `static` heap containers (`__cxa_atexit`), zero `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`) in `runtime/`, and actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` with flat shared-memory mappings ASAP.
+  - **Concurrency & size discipline (`#1282`, `#1283`)**: Prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only the minimal unavoidable cross-process write sites may use short, bounded non-blocking, self-healing `robust_shm_recovering_mutex`; lock poisoning is completely forbidden (entry below). Keep `runtime/` code as small and general as possible, and keep cleanup/simplification PRs net-negative.
 
 - **2026-12-18: forbid lock poisoning (taint / latch-on-death) across shared-memory locks** (supersedes the L2 poison-on-death policy in the 2026-11-26 lock inventory below; new code must never introduce poison-on-death locks, and remaining legacy tainting locks are to be migrated to preallocated crash-safe layouts and removed).
 

@@ -224,25 +224,10 @@ same pull request.
    support a fast, zero-allocation early exit before touching shared memory,
    the logger, or Frida, so inherited injection never slows or breaks
    unrelated child utilities.
-2. **Hot-path "Four Zeros", no exceptions, no dynamic `std::` heap containers, and no lock poisoning.** In uprobe/syscall callbacks, BPF helpers,
-   ringbuf/map operations, and constructor early-exit/detach paths: (a) zero
-   libc heap allocations (`malloc`/`new`/STL growth/logging allocations, and no
-   heap-allocating or `__cxa_atexit` `std::` containers such as `std::unordered_map`,
-   `std::map`, growing `std::vector`, heap `std::string`, or `std::shared_ptr`
-   in injected/static code — use only zero-alloc trivially destructible tools
-   such as `std::atomic`, `std::array`, `std::span`, `std::string_view`, or POD
-   `std::optional`); (b) zero dynamic Boost `segment_manager`
-   shared-memory allocations — preallocate flat fixed arrays once at setup and
-   remove `boost::interprocess` dynamic containers (#1280); (c) zero non-robust
-   cross-process locks, zero ad-hoc `std::mutex` in injected code, and zero
-   lock poisoning; (d) **zero unapproved active syscalls** (`write`,
+2. **Hot-path "Four Zeros", zero exceptions (`-fno-exceptions`), zero `std::` containers in `runtime/`, zero lock poisoning, minimal code.** Across `runtime/` and `attach/`: (a) zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch` for error handling — return explicit error codes, use `std::get_if` instead of bare `std::get`, #1281); (b) flat preallocated arrays mapped once at setup — zero runtime dynamic allocation/deallocation, zero `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap containers with `__cxa_atexit` destructors) in `runtime/`, and zero dynamic Boost `segment_manager` allocations (actively replace `boost::interprocess`, #1280); (c) prefer lock-free atomics and process/thread-local tables (#1282), zero non-robust cross-process locks, zero ad-hoc `std::mutex` in `runtime/`, and zero lock poisoning; (d) **zero unapproved active syscalls** (`write`,
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
    `eventfd`, etc.), preserving host `errno` (both to avoid latency/blocking
-   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Across
-   all of `runtime/` and `attach/`, **zero C++ exceptions**: never `throw` or
-   use `try/catch` for error handling (return explicit error codes/statuses,
-   use `std::get_if` instead of bare `std::get`, target `-fno-exceptions`,
-   #1281). Only
+   and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Keep `runtime/` code as small as possible. Only
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
    for probe reads in the default build (`ENABLE_PROBE_READ_CHECK`), once per
