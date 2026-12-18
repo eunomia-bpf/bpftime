@@ -51,7 +51,6 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 #endif
 
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 #include <cstdio>
 
 using namespace std;
@@ -219,8 +218,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 			}
 		}
 	}
-	// GPU programs never reach the jitted fn (execute throws, signal exec
-	// returns ENOTSUP); keep the pre-cleanup guard to avoid compiling them.
+	// GPU programs never reach the jitted fn (execute returns -EINVAL,
+	// signal exec returns -ENOTSUP); keep the guard to avoid compiling them.
 	if (jit && !is_cuda() && !is_rocm()) {
 #if defined(__x86_64__)
 		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
