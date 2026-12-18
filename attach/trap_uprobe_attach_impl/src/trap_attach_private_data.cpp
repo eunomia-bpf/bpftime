@@ -6,49 +6,48 @@
 #include "trap_attach_private_data.hpp"
 #include "trap_attach_utils.hpp"
 #include <cerrno>
+#include <charconv>
 #include <spdlog/spdlog.h>
 #include <string>
 #include <utility>
 
 using namespace bpftime::attach::trap;
 
+namespace {
+bool parse_u64(std::string_view sv, uint64_t &out) noexcept
+{
+	const auto [ptr, ec] =
+		std::from_chars(sv.data(), sv.data() + sv.size(), out);
+	return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+} // namespace
+
 int trap_attach_private_data::initialize_from_string(const std::string_view &sv)
 {
 	SPDLOG_DEBUG("Resolving trap attach private data from string {}", sv);
-	try {
-		if (sv.find(':') == std::string_view::npos) {
-			addr = std::stoull(std::string(sv));
-			module_name.clear();
-			SPDLOG_DEBUG("Resolved address {:x} from string {}",
-				     addr, sv);
-			return 0;
-		}
-		auto pos = sv.find_last_of(':');
-		if (pos == sv.length() - 1) {
-			SPDLOG_ERROR(
-				"Unable to parse `{}`, offset part cannot be empty",
-				sv);
+	if (sv.find(':') == std::string_view::npos) {
+		uint64_t parsed = 0;
+		if (!parse_u64(sv, parsed)) {
+			SPDLOG_ERROR("Unable to parse attach target `{}`", sv);
 			return -EINVAL;
 		}
-		auto module_part = sv.substr(0, pos);
-		auto offset_part = std::string(sv.substr(pos + 1));
-		auto resolved_module = resolve_mapped_module_path(module_part);
-		if (!resolved_module) {
-			SPDLOG_ERROR("Unable to resolve mapped module path `{}`",
-				     module_part);
-			return -ENOENT;
-		}
-		uintptr_t offset = std::stoull(offset_part);
-		addr = (uintptr_t)resolve_function_addr_by_module_offset(
-			*resolved_module, offset);
-		module_name = std::move(*resolved_module);
-		SPDLOG_DEBUG("Resolved address {:x} from string {}", addr, sv);
+		addr = parsed;
+		module_name.clear();
 		return 0;
-	} catch (const std::exception &ex) {
-		SPDLOG_ERROR("Unable to parse attach target `{}`: {}", sv,
-			     ex.what());
-		return -EINVAL;
 	}
+	auto pos = sv.find_last_of(':');
+	if (pos == sv.length() - 1)
+		return -EINVAL;
+	auto resolved_module = resolve_mapped_module_path(sv.substr(0, pos));
+	if (!resolved_module)
+		return -ENOENT;
+	uint64_t offset = 0;
+	if (!parse_u64(sv.substr(pos + 1), offset))
+		return -EINVAL;
+	addr = (uintptr_t)resolve_function_addr_by_module_offset(
+		*resolved_module, static_cast<uintptr_t>(offset));
+	module_name = std::move(*resolved_module);
+	return 0;
 }
 
 std::string trap_attach_private_data::to_string() const

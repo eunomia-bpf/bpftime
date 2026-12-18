@@ -63,13 +63,14 @@ struct attach_entry {
 		current_signal_callback->function_ip =
 			(callback_index == ATTACH_UPROBE_INDEX ||
 			 callback_index == ATTACH_URETPROBE_INDEX) ? function : 0;
-		if (std::holds_alternative<callback_variant>(callback)) {
-			std::get<callback_index>(
-				std::get<callback_variant>(callback))(regs);
-		} else {
-			auto &args = std::get<ebpf_callback_args>(callback);
+		if (const auto *variant =
+			    std::get_if<callback_variant>(&callback)) {
+			if (auto *fn = std::get_if<callback_index>(variant))
+				(*fn)(regs);
+		} else if (const auto *args =
+				   std::get_if<ebpf_callback_args>(&callback)) {
 			uint64_t ret = 0;
-			args.ebpf_cb((void *)&regs, sizeof(regs), &ret);
+			args->ebpf_cb((void *)&regs, sizeof(regs), &ret);
 		}
 	}
 };
@@ -1152,10 +1153,12 @@ int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
 {
 	if (current_signal_callback)
 		return -EOPNOTSUPP;
-	const bool callable = std::holds_alternative<callback_variant>(cb) ?
+	const auto *variant = std::get_if<callback_variant>(&cb);
+	const auto *args = std::get_if<ebpf_callback_args>(&cb);
+	const bool callable = variant ?
 		std::visit([](const auto &fn) { return bool(fn); },
-			   std::get<callback_variant>(cb)) :
-		bool(std::get<ebpf_callback_args>(cb).ebpf_cb);
+			   *variant) :
+		(args && bool(args->ebpf_cb));
 	if (!callable)
 		return -EINVAL;
 	if (func_addr == nullptr) {
@@ -1163,11 +1166,10 @@ int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
 		return -EINVAL;
 	}
 	int type;
-	if (std::holds_alternative<callback_variant>(cb))
-		type = from_cb_idx_to_attach_type(
-			(int)std::get<callback_variant>(cb).index());
+	if (variant)
+		type = from_cb_idx_to_attach_type((int)variant->index());
 	else
-		type = std::get<ebpf_callback_args>(cb).attach_type;
+		type = args->attach_type;
 	int id = allocate_id();
 	int res = trap_engine::get().attach(this, id, (uintptr_t)func_addr,
 					    std::move(cb), type);

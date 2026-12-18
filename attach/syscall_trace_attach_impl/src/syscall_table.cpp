@@ -60,7 +60,7 @@ const syscall_tracepoint_table &get_global_syscall_tracepoint_name_table()
 	static std::optional<syscall_tracepoint_table> value;
 	if (!value)
 		value = create_syscall_tracepoint_id_table();
-	return value.value();
+	return *value;
 }
 
 syscall_tracepoint_table create_syscall_tracepoint_id_table()

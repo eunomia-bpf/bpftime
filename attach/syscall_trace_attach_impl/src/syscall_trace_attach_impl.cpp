@@ -53,12 +53,9 @@ void syscall_trace_attach_impl::run_process_fork_callbacks(
 	ctx.parent_pid = parent_pid;
 	ctx.child_pid = child_pid;
 	for (auto prog : process_fork_callbacks) {
-		try {
-			auto ctx_copy = ctx;
-			uint64_t callback_ret = 0;
-			prog->cb(&ctx_copy, sizeof(ctx_copy), &callback_ret);
-		} catch (...) {
-		}
+		auto ctx_copy = ctx;
+		uint64_t callback_ret = 0;
+		prog->cb(&ctx_copy, sizeof(ctx_copy), &callback_ret);
 	}
 }
 
@@ -72,12 +69,9 @@ void syscall_trace_attach_impl::run_process_callbacks(
 	ctx.pid = static_cast<int>(getpid());
 #endif
 	for (auto prog : callbacks) {
-		try {
-			auto ctx_copy = ctx;
-			uint64_t callback_ret = 0;
-			prog->cb(&ctx_copy, sizeof(ctx_copy), &callback_ret);
-		} catch (...) {
-		}
+		auto ctx_copy = ctx;
+		uint64_t callback_ret = 0;
+		prog->cb(&ctx_copy, sizeof(ctx_copy), &callback_ret);
 	}
 }
 
@@ -150,14 +144,10 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	} override_state;
 	auto run_callback = [](syscall_trace_attach_entry *prog,
 			       const auto &ctx) noexcept {
-		try {
-			auto ctx_copy = ctx;
-			uint64_t callback_ret = 0;
-			int err = prog->cb(&ctx_copy, sizeof(ctx_copy),
-					   &callback_ret);
-			SPDLOG_DEBUG("ret {}, err {}", callback_ret, err);
-		} catch (...) {
-		}
+		auto ctx_copy = ctx;
+		uint64_t callback_ret = 0;
+		int err = prog->cb(&ctx_copy, sizeof(ctx_copy), &callback_ret);
+		SPDLOG_DEBUG("ret {}, err {}", callback_ret, err);
 	};
 	auto run_enter_callbacks = [&](const auto &callbacks) noexcept {
 		for (auto prog : callbacks) {
@@ -289,6 +279,8 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	};
 
 	if (run_enter) {
+		int *const errp = &errno;
+		const int saved_errno = *errp;
 		curr_thread_override_return_callback =
 			override_return_set_callback([state = &override_state](
 						     uint64_t ctx, uint64_t v) {
@@ -299,6 +291,7 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 		run_enter_callbacks(sys_enter_callbacks[sys_nr]);
 		run_enter_callbacks(global_enter_callbacks);
 		curr_thread_override_return_callback.reset();
+		*errp = saved_errno;
 		if (override_state.is_overrided) {
 			return override_state.user_ret;
 		}
@@ -307,14 +300,19 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	int64_t ret = orig_syscall(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
 				   user_ip, user_sp, user_bp);
 	if (run_process_fork && ret > 0) {
+		int *const errp = &errno;
+		const int saved_errno = *errp;
 #ifdef __linux__
 		int parent_pid = static_cast<int>(::syscall(SYS_gettid));
 #else
 		int parent_pid = static_cast<int>(getpid());
 #endif
 		run_process_fork_callbacks(parent_pid, static_cast<int>(ret));
+		*errp = saved_errno;
 	}
 	if (run_exit) {
+		int *const errp = &errno;
+		const int saved_errno = *errp;
 		curr_thread_override_return_callback =
 			override_return_set_callback([state = &override_state](
 						     uint64_t ctx, uint64_t v) {
@@ -325,6 +323,7 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 		run_exit_callbacks(sys_exit_callbacks[sys_nr], ret);
 		run_exit_callbacks(global_exit_callbacks, ret);
 		curr_thread_override_return_callback.reset();
+		*errp = saved_errno;
 		if (override_state.is_overrided) {
 			return override_state.user_ret;
 		}
@@ -380,68 +379,64 @@ int syscall_trace_attach_impl::create_attach_with_ebpf_callback(
 			attach_type);
 		return -ENOTSUP;
 	}
-	try {
-		auto &priv_data =
-			dynamic_cast<const syscall_trace_attach_private_data &>(
-				private_data);
-		if (priv_data.event == syscall_trace_event::syscall &&
-		    (priv_data.sys_nr >= (int)std::size(sys_enter_callbacks) ||
-		     priv_data.sys_nr < -1)) {
-			SPDLOG_ERROR("Invalid sys nr {}", priv_data.sys_nr);
-			return -EINVAL;
-		}
-		if (priv_data.event != syscall_trace_event::syscall &&
-		    attach_type != ATTACH_SYSCALL_TRACE)
-			return -ENOTSUP;
-		bool is_enter = attach_type == ATTACH_SYSCALL_KPROBE ||
-				(attach_type == ATTACH_SYSCALL_TRACE &&
-				 priv_data.is_enter);
-		auto ent_ptr = std::make_unique<syscall_trace_attach_entry>(
-				syscall_trace_attach_entry{
-					.cb = cb,
-					.sys_nr = priv_data.sys_nr,
-					.is_enter = is_enter,
-					.attach_type = attach_type,
-					.kprobe_abi = priv_data.kprobe_abi,
-					.event = priv_data.event });
-		auto raw_ptr = ent_ptr.get();
-		int id = allocate_id();
-		attach_entries[id] = std::move(ent_ptr);
-		if (priv_data.event == syscall_trace_event::sched_process_fork) {
-			process_fork_callbacks.insert(raw_ptr);
-		} else if (priv_data.event ==
-			   syscall_trace_event::sched_process_exec) {
-			process_exec_callbacks.insert(raw_ptr);
-		} else if (priv_data.event ==
-			   syscall_trace_event::sched_process_exit) {
-			process_exit_callbacks.insert(raw_ptr);
-		} else if (is_enter) {
-			if (priv_data.sys_nr == -1)
-				global_enter_callbacks.insert(raw_ptr);
-			else
-				sys_enter_callbacks[priv_data.sys_nr].insert(
-					raw_ptr);
-		} else {
-			if (priv_data.sys_nr == -1)
-				global_exit_callbacks.insert(raw_ptr);
-			else
-				sys_exit_callbacks[priv_data.sys_nr].insert(
-					raw_ptr);
-		}
-#ifdef __NR_accept
-		// Both syscall entry points call the same kernel function.
-		if (priv_data.kprobe_abi == syscall_kprobe_abi::sys_accept4 &&
-		    attach_type != ATTACH_SYSCALL_TRACE)
-			(is_enter ? sys_enter_callbacks[__NR_accept] :
-				    sys_exit_callbacks[__NR_accept]).insert(raw_ptr);
-#endif
-		return id;
-	} catch (const std::bad_cast &ex) {
+	const auto *priv_data =
+		dynamic_cast<const syscall_trace_attach_private_data *>(
+			&private_data);
+	if (!priv_data) {
 		SPDLOG_ERROR(
-			"Syscall trace attach manager expected a private data of type syscall_trace_attach_private_data: {}",
-			ex.what());
+			"Syscall trace attach manager expected a private data of type syscall_trace_attach_private_data");
 		return -EINVAL;
 	}
+	if (priv_data->event == syscall_trace_event::syscall &&
+	    (priv_data->sys_nr >= (int)std::size(sys_enter_callbacks) ||
+	     priv_data->sys_nr < -1)) {
+		SPDLOG_ERROR("Invalid sys nr {}", priv_data->sys_nr);
+		return -EINVAL;
+	}
+	if (priv_data->event != syscall_trace_event::syscall &&
+	    attach_type != ATTACH_SYSCALL_TRACE)
+		return -ENOTSUP;
+	bool is_enter = attach_type == ATTACH_SYSCALL_KPROBE ||
+			(attach_type == ATTACH_SYSCALL_TRACE &&
+			 priv_data->is_enter);
+	auto ent_ptr = std::make_unique<syscall_trace_attach_entry>(
+		syscall_trace_attach_entry{
+			.cb = cb,
+			.sys_nr = priv_data->sys_nr,
+			.is_enter = is_enter,
+			.attach_type = attach_type,
+			.kprobe_abi = priv_data->kprobe_abi,
+			.event = priv_data->event });
+	auto raw_ptr = ent_ptr.get();
+	int id = allocate_id();
+	attach_entries[id] = std::move(ent_ptr);
+	if (priv_data->event == syscall_trace_event::sched_process_fork) {
+		process_fork_callbacks.insert(raw_ptr);
+	} else if (priv_data->event ==
+		   syscall_trace_event::sched_process_exec) {
+		process_exec_callbacks.insert(raw_ptr);
+	} else if (priv_data->event ==
+		   syscall_trace_event::sched_process_exit) {
+		process_exit_callbacks.insert(raw_ptr);
+	} else if (is_enter) {
+		if (priv_data->sys_nr == -1)
+			global_enter_callbacks.insert(raw_ptr);
+		else
+			sys_enter_callbacks[priv_data->sys_nr].insert(raw_ptr);
+	} else {
+		if (priv_data->sys_nr == -1)
+			global_exit_callbacks.insert(raw_ptr);
+		else
+			sys_exit_callbacks[priv_data->sys_nr].insert(raw_ptr);
+	}
+#ifdef __NR_accept
+	// Both syscall entry points call the same kernel function.
+	if (priv_data->kprobe_abi == syscall_kprobe_abi::sys_accept4 &&
+	    attach_type != ATTACH_SYSCALL_TRACE)
+		(is_enter ? sys_enter_callbacks[__NR_accept] :
+			    sys_exit_callbacks[__NR_accept]).insert(raw_ptr);
+#endif
+	return id;
 }
 
 extern "C" int64_t _bpftime__syscall_dispatcher(int64_t sys_nr, int64_t arg1,
