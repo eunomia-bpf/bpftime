@@ -65,7 +65,7 @@ class nv_gpu_shared_hash_map_impl {
 	const static bool should_lock = true;
 
 	nv_gpu_shared_hash_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint64_t max_entries, uint64_t key_size, uint64_t value_size);
 
 	void *elem_lookup(const void *key);

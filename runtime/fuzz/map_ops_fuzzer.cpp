@@ -19,8 +19,6 @@
 #include "bpftime_handler.hpp"
 #include "bpftime_shm.hpp"
 #include <algorithm>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,7 +29,7 @@
 #include <variant>
 #include <vector>
 
-using boost::interprocess::managed_shared_memory;
+using bpftime::managed_shared_memory;
 using bpftime::bpf_map_handler;
 using bpftime::handler_manager;
 
@@ -107,12 +105,12 @@ struct fuzz_env {
 	fuzz_env()
 		: name("bpftime_map_ops_fuzz_" + std::to_string(getpid()))
 	{
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shm_remove_segment(name.c_str());
 		segment = std::make_unique<managed_shared_memory>(
-			boost::interprocess::create_only, name.c_str(),
+			bpftime::create_only, name.c_str(),
 			fuzz_shm_size);
 		manager = segment->construct<handler_manager>(
-			boost::interprocess::anonymous_instance)(
+			bpftime::anonymous_instance)(
 			*segment, MIN_MAX_FD_COUNT);
 	}
 	// Every input releases its map before returning, so only the segment
@@ -121,7 +119,7 @@ struct fuzz_env {
 	~fuzz_env()
 	{
 		segment.reset();
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::shm_remove_segment(name.c_str());
 	}
 };
 

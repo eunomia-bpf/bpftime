@@ -27,9 +27,8 @@
 #include <random>
 #include <thread>
 #include <vector>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace

@@ -3,13 +3,10 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include <boost/interprocess/interprocess_fwd.hpp>
-#include <boost/interprocess/smart_ptr/shared_ptr.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 #if __APPLE__
 #include "bpftime_epoll.h"
 #endif
@@ -135,7 +132,7 @@ int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 }
 
 ringbuf_map_impl::ringbuf_map_impl(
-	uint32_t max_ent, boost::interprocess::managed_shared_memory &memory)
+	uint32_t max_ent, managed_shared_memory &memory)
 	: ringbuf_impl(max_ent, memory)
 {
 }
@@ -161,26 +158,21 @@ void ringbuf_map_impl::submit(const void *sample, bool discard)
 	return ringbuf_impl.submit(sample, discard);
 }
 
-ringbuf::ringbuf(uint32_t max_ent,
-		 boost::interprocess::managed_shared_memory &memory)
+ringbuf::ringbuf(uint32_t max_ent, managed_shared_memory &memory)
 	: max_ent(max_ent),
-	  raw_buffer(boost::interprocess::make_managed_unique_ptr(
-		  memory.construct<buf_vec>(
-			  boost::interprocess::anonymous_instance)(
-			  getpagesize() * 2 + size_t(max_ent) * 2,
-			  vec_allocator(memory.get_segment_manager())),
-		  memory))
+	  raw_buffer(size_t(getpagesize()) * 2 + size_t(max_ent) * 2,
+		     memory.get_segment_manager())
 {
 	const auto page_size = getpagesize();
-
-	if ((size_t)page_size < sizeof(unsigned long)) {
-		throw std::runtime_error(
-			"Page size is expected to be greater than sizeof(unsigned long)");
+	const size_t required = size_t(page_size) * 2 + size_t(max_ent) * 2;
+	if ((size_t)page_size < sizeof(unsigned long) ||
+	    raw_buffer.size() < required) {
+		flat_shm_mark_oom();
+		return;
 	}
-	consumer_pos = (unsigned long *)(uintptr_t)(&((*raw_buffer)[0]));
-	producer_pos =
-		(unsigned long *)(uintptr_t)(&((*raw_buffer)[page_size]));
-	data = (uint8_t *)(uintptr_t)(&((*raw_buffer)[page_size * 2]));
+	consumer_pos = (unsigned long *)(uintptr_t)(&raw_buffer[0]);
+	producer_pos = (unsigned long *)(uintptr_t)(&raw_buffer[page_size]);
+	data = (uint8_t *)(uintptr_t)(&raw_buffer[page_size * 2]);
 }
 
 int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)

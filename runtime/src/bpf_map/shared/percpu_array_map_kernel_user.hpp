@@ -32,7 +32,7 @@ class percpu_array_map_kernel_user_impl {
 
 	int map_get_next_key(const void *key, void *next_key);
 	percpu_array_map_kernel_user_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		int kernel_map_id);
 	~percpu_array_map_kernel_user_impl();
 };

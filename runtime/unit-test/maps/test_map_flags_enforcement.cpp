@@ -23,7 +23,6 @@
 #include <variant>
 #include <vector>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 // End-to-end check through bpf_map_handler dispatch (the path used by both

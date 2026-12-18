@@ -25,7 +25,7 @@
 #include <chrono>
 #include <thread>
 #include <bpftime_logger.hpp>
-#include <boost/interprocess/exceptions.hpp>
+#include <cstring>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <nv_attach_impl.hpp>
 #include <nv_attach_private_data.hpp>
@@ -35,19 +35,16 @@ using namespace bpftime;
 
 static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 {
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-		return true;
-	} catch (const boost::interprocess::interprocess_exception &e) {
+	if (int rc = bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	    rc < 0) {
 		const std::string shm_path =
 			std::string("/dev/shm/") + bpftime::get_global_shm_name();
-		cerr << "Error: Failed to access shared memory: " << e.what()
-		     << endl
+		cerr << "Error: Failed to access shared memory: "
+		     << std::strerror(-rc) << endl
 		     << "Hint: Shared memory may not exist, be corrupted, or permission denied."
 		     << endl
 		     << "Current shared memory: " << shm_path << endl;
-		if (std::string(e.what()).find("Permission denied") !=
-		    std::string::npos) {
+		if (rc == -EACCES) {
 			cerr << "Try running with sudo or check if the shared memory was created by root."
 			     << endl;
 		} else if (export_argv0) {
@@ -64,6 +61,7 @@ static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 		}
 		return false;
 	}
+	return true;
 }
 
 static int run_ebpf_and_measure(bpftime_prog &prog,

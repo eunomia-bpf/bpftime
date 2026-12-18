@@ -31,7 +31,6 @@
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif
-#include <boost/interprocess/exceptions.hpp>
 #include <charconv>
 #include <climits>
 #include <limits>
@@ -651,12 +650,17 @@ public:
 #endif
 		for (const auto &[fd, value] : plan) {
 			if (const auto *d = std::get_if<map_definition>(&value)) {
+				flat_shm_clear_oom();
 				staged.emplace_back(fd, bpf_map_handler(fd, d->name.c_str(), shm.segment, d->attr));
-				// Register ownership before map_init: it can allocate an
-				// implementation and then throw allocating its refcount.
+				if (flat_shm_consume_oom())
+					return r.fail("out of shared memory for map at fd " + std::to_string(fd), ENOMEM);
+				// Register ownership before map_init so cleanup runs on failure.
 				auto *map = std::get_if<bpf_map_handler>(&staged.back().second);
-				if (!map || map->map_init(shm.segment) < 0)
+				if (!map)
 					return r.fail("failed to initialize map at fd " + std::to_string(fd));
+				if (int rc = map->map_init(shm.segment); rc < 0)
+					return r.fail("failed to initialize map at fd " + std::to_string(fd),
+						      rc == -ENOMEM ? ENOMEM : EINVAL);
 #ifdef ENABLE_BPFTIME_VERIFIER
 				if (!descriptors)
 					descriptors.emplace(verifier::get_map_descriptors());
@@ -720,12 +724,8 @@ static int apply_json_import(bpftime_shm &shm, const char *operation,
 		if (!transaction.apply(document, err))
 			return fail_import(operation, target, err);
 		return 0;
-	} catch (const boost::interprocess::bad_alloc &) {
-		err.code = ENOMEM;
 	} catch (const std::bad_alloc &) {
 		err.code = ENOMEM;
-	} catch (const boost::interprocess::interprocess_exception &) {
-		err.code = EIO;
 	}
 	return fail_import(operation, target, err);
 }

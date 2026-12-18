@@ -7,7 +7,6 @@
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
 #include "spdlog/spdlog.h"
-#include <boost/interprocess/exceptions.hpp>
 #include <cerrno>
 #include <handler/handler_manager.hpp>
 #include <variant>
@@ -16,8 +15,7 @@ namespace bpftime
 {
 handler_manager::handler_manager(managed_shared_memory &mem,
 				 size_t max_fd_count)
-	: handlers(max_fd_count,
-		   handler_variant_allocator(mem.get_segment_manager()))
+	: handlers(max_fd_count, mem.get_segment_manager())
 {
 }
 
@@ -75,23 +73,20 @@ int handler_manager::set_handler(int fd, handler_variant &&handler,
 			"Unable to set a handler to unused_handler with set_handler, please use clear_id_at");
 		return -ENOTSUP;
 	}
+	if (flat_shm_has_oom()) {
+		return -ENOMEM;
+	}
 	SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 	handlers[fd] = std::move(handler);
 	if (std::holds_alternative<bpf_map_handler>(handlers[fd])) {
 		auto &map_handler = std::get<bpf_map_handler>(handlers[fd]);
 		if (!map_handler.has_map_impl()) {
-			int init_rc;
-			try {
-				init_rc = map_handler.map_init(memory);
-			} catch (const boost::interprocess::bad_alloc &) {
-				clear_id_at(fd, memory);
-				throw;
-			}
+			const int init_rc = map_handler.map_init(memory);
 			if (init_rc != 0) {
-				// map_init rejected the configuration (e.g. bad
-				// map-in-map value_size). Roll back the slot so the
-				// failed fd is not left as an empty handler that later
-				// lookups would dereference.
+				// map_init rejected the configuration or ran
+				// out of shared memory. Roll back the slot so
+				// the failed fd is not left as an empty
+				// handler that later lookups would dereference.
 				SPDLOG_ERROR("map_init failed for fd {}: {}", fd,
 					     init_rc);
 				clear_id_at(fd, memory);

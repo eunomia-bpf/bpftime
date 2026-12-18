@@ -5,42 +5,30 @@
  */
 #ifndef _RINGBUF_MAP_HPP
 #define _RINGBUF_MAP_HPP
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
-#include <boost/interprocess/smart_ptr/deleter.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include "robust_shm_mutex.hpp"
-#include <vector>
 
 namespace bpftime
 {
 class ringbuf {
-	using vec_allocator = boost::interprocess::allocator<
-		char,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using buf_vec = boost::interprocess::vector<char, vec_allocator>;
-	using buf_vec_unique_ptr = boost::interprocess::managed_unique_ptr<
-		buf_vec, boost::interprocess::managed_shared_memory>::type;
+	using buf_vec = shm_vector<char, true>;
 	uint32_t max_ent;
 	uint32_t mask() const
 	{
 		return max_ent - 1;
 	}
-	boost::interprocess::offset_ptr<unsigned long> consumer_pos;
-	boost::interprocess::offset_ptr<unsigned long> producer_pos;
-	boost::interprocess::offset_ptr<uint8_t> data;
+	shm_offset_ptr<unsigned long> consumer_pos;
+	shm_offset_ptr<unsigned long> producer_pos;
+	shm_offset_ptr<uint8_t> data;
 	// Process-shared robust mutex: a producer killed while holding it is
 	// recovered through EOWNERDEAD in lock_and_recover().
 	mutable robust_shm_mutex reserve_lock;
-	// raw buffer
-	buf_vec_unique_ptr raw_buffer;
+	// page-aligned raw buffer
+	buf_vec raw_buffer;
 
     public:
 	bool has_data() const;
@@ -48,8 +36,7 @@ class ringbuf {
 	void submit(const void *sample, bool discard);
 	uint64_t query(uint64_t flags) const;
 	int fetch_data(int (*)(void *ctx, void *data, size_t len), void *ctx);
-	ringbuf(uint32_t max_ent,
-		boost::interprocess::managed_shared_memory &memory);
+	ringbuf(uint32_t max_ent, managed_shared_memory &memory);
 	friend class ringbuf_map_impl;
 	~ringbuf();
 
@@ -63,8 +50,7 @@ class ringbuf_map_impl {
 
     public:
 	const static bool should_lock = false;
-	ringbuf_map_impl(uint32_t max_ent,
-			 boost::interprocess::managed_shared_memory &memory);
+	ringbuf_map_impl(uint32_t max_ent, managed_shared_memory &memory);
 
 	void *elem_lookup(const void *key);
 

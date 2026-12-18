@@ -30,7 +30,7 @@ class nv_gpu_shared_array_map_impl {
 	const static bool should_lock = true;
 
 	nv_gpu_shared_array_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint64_t value_size, uint64_t max_entries);
 
 	void *elem_lookup(const void *key);

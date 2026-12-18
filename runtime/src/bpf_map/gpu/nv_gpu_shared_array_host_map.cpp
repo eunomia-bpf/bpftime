@@ -13,7 +13,7 @@
 using namespace bpftime;
 
 nv_gpu_shared_array_host_map_impl::nv_gpu_shared_array_host_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
+	managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries)
 	: data_buffer(memory.get_segment_manager()),
 	  value_size(value_size), max_entries(max_entries)
@@ -24,7 +24,7 @@ nv_gpu_shared_array_host_map_impl::nv_gpu_shared_array_host_map_impl(
 		"value_size={}, max_entries={}, total_buffer_size={}",
 		value_size, max_entries, total_buffer_size);
 
-	// Allocate in boost::interprocess shared memory
+	// Allocate in shared memory
 	data_buffer.resize(total_buffer_size);
 	std::memset(data_buffer.data(), 0, total_buffer_size);
 

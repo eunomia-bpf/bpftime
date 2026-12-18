@@ -34,12 +34,12 @@ static uint32_t generate_random_seed() noexcept
 }
 
 bloom_filter_map_impl::bloom_filter_map_impl(
-	boost::interprocess::managed_shared_memory &memory,
+	managed_shared_memory &memory,
 	unsigned int value_size, unsigned int max_entries,
 	unsigned int nr_hashes, BloomHashAlgorithm hash_algorithm)
 	: _value_size(value_size), _max_entries(max_entries),
 	  _nr_hashes(nr_hashes), _hash_algorithm(hash_algorithm),
-	  bit_array(byte_allocator(memory.get_segment_manager()))
+	  bit_array(memory.get_segment_manager())
 {
 	// Calculate optimal bit array size
 	_bit_array_size_bits =

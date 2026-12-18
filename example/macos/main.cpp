@@ -56,11 +56,7 @@ static size_t open_fd_count()
 
 static bool shm_residue_exists(const std::string &name)
 {
-#ifdef __APPLE__
-	return std::filesystem::exists("/tmp/boost_interprocess/" + name);
-#else
-	return std::filesystem::exists("/dev/shm/" + name);
-#endif
+	return bpftime::shm_segment_exists(name.c_str());
 }
 
 // Owns the whole runtime session; close() is idempotent and also runs from the

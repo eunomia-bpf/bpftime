@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <utility>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 namespace bpftime
 {
 
@@ -36,7 +36,7 @@ class nv_gpu_ringbuf_map_impl {
     public:
 	const static bool should_lock = true;
 	nv_gpu_ringbuf_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 
 		uint64_t value_size, uint64_t max_entries,
 		uint64_t thread_count);

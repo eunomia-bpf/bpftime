@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <catch2/catch_test_macros.hpp>
-#include <boost/scope_exit.hpp>
+#include "common_def.hpp"
 #include <cstdint>
 #include <unistd.h>
 
@@ -38,7 +38,7 @@ TEST_CASE("bpf_get_current_uid_gid reports current unsigned credentials",
 {
 	{
 		const auto *previous = current_credentials;
-		BOOST_SCOPE_EXIT_ALL(=)
+		BPFTIME_SCOPE_EXIT_ALL(=)
 		{
 			current_credentials = previous;
 		};

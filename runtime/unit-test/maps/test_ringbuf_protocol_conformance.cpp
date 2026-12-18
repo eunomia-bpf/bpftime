@@ -19,7 +19,7 @@
 #include "../common_def.hpp"
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -64,8 +64,8 @@ TEST_CASE("ringbuf skips discarded records and keeps consuming",
 	const std::string name =
 		"RingbufConformanceDiscard-" + std::to_string(getpid());
 	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 
@@ -107,8 +107,8 @@ TEST_CASE("ringbuf blocks consumption on a BUSY record and resumes after submit"
 	const std::string name =
 		"RingbufConformanceBusy-" + std::to_string(getpid());
 	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 
@@ -162,8 +162,8 @@ TEST_CASE("ringbuf returns ENOSPC when full and recovers after draining",
 	const std::string name =
 		"RingbufConformanceFull-" + std::to_string(getpid());
 	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 
@@ -197,8 +197,8 @@ TEST_CASE("ringbuf delivers randomized zero and odd-sized records across laps",
 	const std::string name =
 		"RingbufConformanceRandom-" + std::to_string(getpid());
 	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 

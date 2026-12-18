@@ -15,7 +15,7 @@
 #include "spdlog/spdlog.h"
 #include <cstdlib>
 #include "bpftime_object.hpp"
-#include <boost/interprocess/creation_tags.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -26,7 +26,6 @@
 #include <bpftime_prog.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <unit-test/common_def.hpp>
-using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
 static const char *HANDLER_NAME = "my_handler";

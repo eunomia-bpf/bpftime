@@ -10,7 +10,7 @@
 namespace bpftime
 {
 perf_event_array_map_impl::perf_event_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t,
+	managed_shared_memory &memory, uint32_t,
 	uint32_t, uint32_t max_entries)
 	// Default value of fd map is -1
 	: data(max_entries, -1, memory.get_segment_manager())

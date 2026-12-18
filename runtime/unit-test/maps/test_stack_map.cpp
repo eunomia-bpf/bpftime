@@ -2,7 +2,7 @@
 #include "bpf_map/userspace/stack.hpp"
 #include "../common_def.hpp"
 #include <linux/bpf.h>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -10,7 +10,6 @@
 #include <vector>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace {
 struct stack_test_shm {

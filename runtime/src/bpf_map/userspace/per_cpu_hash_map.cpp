@@ -17,7 +17,7 @@ namespace bpftime
 {
 template <bool Lru>
 basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
+	managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries)
 	: basic_per_cpu_hash_map_impl(memory, key_size, value_size, max_entries,
 				bpftime_possible_cpus(),
@@ -27,7 +27,7 @@ basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
 
 template <bool Lru>
 basic_per_cpu_hash_map_impl<Lru>::basic_per_cpu_hash_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
+	managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries, int ncpu, int slots)
 	: impl(memory, max_entries, key_size,
 	       size_t((value_size + 7U) & ~7U) *

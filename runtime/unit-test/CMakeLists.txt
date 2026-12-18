@@ -11,7 +11,7 @@ if(${ENABLE_EBPF_VERIFIER} AND NOT TARGET Catch2)
     # if not enable verifier, we will use the catch2 from submodule
 endif()
 
-find_package(Boost REQUIRED)
+# Unit-test targets rely on runtime's self-contained bpftime_flat_shm.hpp.
 
 # Manual diagnostic: keep optional static-glibc dependencies out of normal CI.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_FRIDA
@@ -131,7 +131,7 @@ endforeach()
 # Keep this object unlinked so its runtime_config definition cannot violate ODR.
 add_library(bpftime_config_header_test OBJECT test_default_vm_header.cpp)
 target_include_directories(bpftime_config_header_test PRIVATE
-    ${BPFTIME_RUNTIME_INCLUDE} ${Boost_INCLUDE_DIRS})
+    ${BPFTIME_RUNTIME_INCLUDE})
 target_compile_definitions(bpftime_config_header_test PRIVATE
     $<$<BOOL:${BPFTIME_LLVM_JIT}>:BPFTIME_LLVM_JIT=1>
     $<$<BOOL:${BPFTIME_UBPF_JIT}>:BPFTIME_UBPF_JIT=1>)
@@ -304,7 +304,7 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
 # Keep allocator/linker interposition out of the general runtime executable.

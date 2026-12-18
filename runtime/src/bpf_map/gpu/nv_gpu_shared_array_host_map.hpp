@@ -9,10 +9,10 @@
 namespace bpftime
 {
 
-// GPU shared array map using boost::interprocess + cudaHostRegister
+// GPU shared array map using shared memory + cudaHostRegister
 // This is for platforms that don't support CUDA IPC (e.g., Tegra)
 class nv_gpu_shared_array_host_map_impl {
-	// Data buffer in boost::interprocess shared memory
+	// Data buffer in shared memory
 	// Layout: char BUF[MAX_ENTRIES][VALUE_SIZE]
 	bytes_vec data_buffer;
 
@@ -24,7 +24,7 @@ class nv_gpu_shared_array_host_map_impl {
 	const static bool should_lock = true;
 
 	nv_gpu_shared_array_host_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint64_t value_size, uint64_t max_entries);
 
 	void *elem_lookup(const void *key);

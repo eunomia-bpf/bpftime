@@ -9,7 +9,6 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
-#include <boost/scope_exit.hpp>
 #include <linux/bpf.h>
 #include <string>
 #include <unistd.h>
@@ -32,7 +31,7 @@ TEST_CASE("ringbuf keeps tail-straddling records contiguous and consumable",
 	const std::string name = "RingbufTailShm-" + std::to_string(getpid());
 	shm_remove remover{ std::string(name) };
 	bool initialized = false;
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		if (initialized) {
 			bpftime_destroy_global_shm();

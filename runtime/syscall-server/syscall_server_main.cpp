@@ -12,7 +12,6 @@
 #else
 #include <asm-generic/unistd.h>
 #endif
-#include <boost/interprocess/exceptions.hpp>
 #include "bpftime_shm.hpp"
 #include <cstdio>
 #if __linux__
@@ -265,11 +264,6 @@ auto handle_exceptions(F &&f, Fallback &&fallback) noexcept -> decltype(f())
 {
 	try {
 		return f();
-	} catch (const boost::interprocess::bad_alloc &e) {
-		safe_spdlog_error("Boost interprocess bad_alloc: {}", e.what());
-		safe_spdlog_error(
-			"Falling back to the original host operation");
-		return fallback();
 	} catch (const std::exception &e) {
 		safe_spdlog_error("bpftime syscall interposer failed: {}",
 				  e.what());

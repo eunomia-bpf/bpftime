@@ -26,8 +26,6 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
-#include <boost/interprocess/exceptions.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #if __linux__
 #include <grp.h>
 #include <spawn.h>
@@ -1251,7 +1249,7 @@ int main(int argc, const char **argv)
 		try {
 			bpftime_initialize_global_shm(
 				bpftime::shm_open_type::SHM_OPEN_ONLY);
-		} catch (const boost::interprocess::interprocess_exception &) {
+		} catch (std::exception &ex) {
 			SPDLOG_WARN(
 				"Shared memory not created, seems syscall server is not running");
 			return 0;

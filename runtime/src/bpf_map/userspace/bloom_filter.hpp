@@ -20,9 +20,7 @@
 #ifndef BPFTIME_BLOOM_FILTER_MAP_HPP
 #define BPFTIME_BLOOM_FILTER_MAP_HPP
 
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <cstdint>
 
 namespace bpftime
@@ -45,12 +43,7 @@ class bloom_filter_map_impl {
 	size_t _bit_array_size_bytes;
 	uint32_t _bit_array_mask;
 
-	// Vector type and allocator for storing bit array
-	using byte_allocator = boost::interprocess::allocator<
-		uint8_t,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using byte_vector =
-		boost::interprocess::vector<uint8_t, byte_allocator>;
+	using byte_vector = shm_vector<uint8_t>;
 
 	byte_vector bit_array;
 
@@ -75,7 +68,7 @@ class bloom_filter_map_impl {
 	 * @param hash_algorithm Hash algorithm to use (default DJB2).
 	 */
 	bloom_filter_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		unsigned int value_size, unsigned int max_entries,
 		unsigned int nr_hashes,
 		BloomHashAlgorithm hash_algorithm = BloomHashAlgorithm::DJB2);

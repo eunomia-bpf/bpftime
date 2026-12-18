@@ -5,7 +5,7 @@
  */
 #ifndef _BPFTIME_PERF_EVENT_ARRAY_KERNEL_USER
 #define _BPFTIME_PERF_EVENT_ARRAY_KERNEL_USER
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #if __linux__
 #include <linux/perf_event.h>
 #endif
@@ -36,7 +36,7 @@ class perf_event_array_kernel_user_impl {
     public:
 	const static bool should_lock = false;
 	perf_event_array_kernel_user_impl(
-		boost::interprocess::managed_shared_memory &memory,
+		managed_shared_memory &memory,
 		uint32_t key_size, uint32_t value_size, uint32_t max_entries,
 		int kernel_perf_id);
 	~perf_event_array_kernel_user_impl();

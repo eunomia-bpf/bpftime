@@ -95,7 +95,7 @@ template <bool IsStack> class queue_stack_map_impl {
     public:
 	static constexpr bool should_lock = false;
 
-	queue_stack_map_impl(boost::interprocess::managed_shared_memory &memory,
+	queue_stack_map_impl(managed_shared_memory &memory,
 			     unsigned int value_size, unsigned int max_entries)
 		: _value_size(value_size), _max_entries(max_entries),
 		  data(size_t(value_size) * max_entries, 0,

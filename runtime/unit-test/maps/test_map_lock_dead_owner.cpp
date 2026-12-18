@@ -15,7 +15,6 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #endif
-using namespace boost::interprocess;
 using namespace bpftime;
 namespace
 {

@@ -14,7 +14,7 @@
 #include "handler/prog_handler.hpp"
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <sstream>
@@ -22,7 +22,6 @@
 #include <unistd.h>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace {
 // Restores the process-wide default logger even when a REQUIRE aborts the

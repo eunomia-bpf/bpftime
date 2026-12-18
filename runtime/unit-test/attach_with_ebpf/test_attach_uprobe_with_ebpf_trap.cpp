@@ -215,7 +215,6 @@ TEST_CASE("uBPF x86 non-r0 fetch atomic remains eligible for trap JIT")
 
 TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 {
-	using namespace boost::interprocess;
 	for (int helper : { 6, 67, 173 }) {
 		CAPTURE(helper);
 		const std::string name = "bpftime_trap_admission_" + std::to_string(getpid());

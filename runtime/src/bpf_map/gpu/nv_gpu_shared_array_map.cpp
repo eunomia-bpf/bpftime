@@ -17,7 +17,7 @@
 using namespace bpftime;
 
 nv_gpu_shared_array_map_impl::nv_gpu_shared_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
+	managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries)
 	: agent_cuda_context(nullptr), agent_stream(nullptr),
 	  value_size(value_size), max_entries(max_entries),

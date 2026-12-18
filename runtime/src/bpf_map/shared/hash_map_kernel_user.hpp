@@ -5,13 +5,11 @@
  */
 #ifndef _BPFTIME_KERNEL_HASH_MAP_HPP
 #define _BPFTIME_KERNEL_HASH_MAP_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <bpf_map/map_common_def.hpp>
 namespace bpftime
 {
 
-using namespace boost::interprocess;
 
 // implementation of hash map
 class hash_map_kernel_user_impl {

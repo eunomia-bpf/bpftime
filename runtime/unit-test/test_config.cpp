@@ -3,9 +3,8 @@
 #include <cerrno>
 #include "bpftime_shm_internal.hpp"
 #include "./common_def.hpp"
-#include <boost/interprocess/interprocess_fwd.hpp>
+#include "bpftime_flat_shm.hpp"
 using namespace bpftime;
-using namespace boost::interprocess;
 static const test_shm_name SHM_NAME("_BPFTIME_CONFIG_TEST");
 
 static std::string test_string = "aaaabbb";

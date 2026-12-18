@@ -92,7 +92,7 @@ lpm_trie_map_impl::lpm_trie_map_impl(const shm_init_ctx &ctx,
 				     unsigned int max_entries)
 	: _key_size(key_size), _value_size(value_size),
 	  _max_entries(max_entries),
-	  _pool(bytes_vec_allocator(ctx.segment_manager()))
+	  _pool(ctx.segment_manager())
 {
 	_data_size = key_size - sizeof(uint32_t); // Subtract prefixlen field
 	_max_prefixlen = _data_size * 8; // Maximum prefix length in bits

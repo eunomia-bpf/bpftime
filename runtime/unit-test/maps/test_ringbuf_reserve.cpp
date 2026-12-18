@@ -9,7 +9,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "../common_def.hpp"
 #include <bpf_map/userspace/ringbuf_map.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -79,8 +79,8 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	const std::string shm_name =
 		"RingbufReserveWrapShm-" + std::to_string(getpid());
 	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shm_name.c_str(), 1 << 20);
 	const char *MAP_NAME = "ringbuf_reserve_mp_map";
 	auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(MAP_NAME)(
 		RING_SIZE, shm);
@@ -100,8 +100,8 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 #if defined(__linux__)
 	auto child_run = +[](uint64_t producer, const char *segment,
 			     const char *map_name) -> int {
-		boost::interprocess::managed_shared_memory child_shm(
-			boost::interprocess::open_only, segment);
+		bpftime::managed_shared_memory child_shm(
+			bpftime::open_only, segment);
 		auto found =
 			child_shm.find<bpftime::ringbuf_map_impl>(map_name);
 		if (found.first == nullptr || found.second != 1)
@@ -165,8 +165,8 @@ TEST_CASE("Ringbuf reserve waits for a live lock holder",
 	const std::string shm_name =
 		"RingbufReserveLiveHolderShm-" + std::to_string(getpid());
 	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shm_name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 	std::atomic<bool> holder_started{ false };
@@ -198,8 +198,8 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	const std::string shm_name =
 		"RingbufReserveDeadHolderShm-" + std::to_string(getpid());
 	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, shm_name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = map.get_ringbuf();
 	int pipefd[2];

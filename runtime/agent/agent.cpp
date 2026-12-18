@@ -734,12 +734,12 @@ static void bpftime_agent_main_impl(const gchar *data,
 				std::in_place, get_global_shm_name(), true);
 			if (!shm_lock->owns_lock())
 				return init_fail();
-			try {
-				bpftime_initialize_global_shm(
-					shm_open_type::SHM_OPEN_ONLY);
-			} catch (const std::exception &ex) {
-				SPDLOG_ERROR("Unable to initialize shared memory: {}",
-					     ex.what());
+			if (int rc = bpftime_initialize_global_shm(
+				    shm_open_type::SHM_OPEN_ONLY);
+			    rc < 0) {
+				SPDLOG_ERROR(
+					"Unable to initialize shared memory: {}",
+					std::strerror(-rc));
 				return init_fail();
 			}
 			auto &runtime_config = bpftime_get_runtime_config();

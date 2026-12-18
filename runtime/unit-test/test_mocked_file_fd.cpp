@@ -12,7 +12,7 @@
 #include "syscall_context.hpp"
 #include "syscall_server_utils.hpp"
 #include "seccomp_bpf_compat.hpp"
-#include <boost/scope_exit.hpp>
+#include "common_def.hpp"
 #include <cstddef>
 #include <cstring>
 #include <cerrno>
@@ -249,9 +249,9 @@ TEST_CASE("explicit BTF and kallsyms overrides redirect without copies",
 	REQUIRE(btf_fd >= 0);
 	REQUIRE(write(btf_fd, "BTF", 3) == 3);
 	REQUIRE(close(btf_fd) == 0);
-	BOOST_SCOPE_EXIT_ALL(&) { unlink(btf_template); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { unlink(btf_template); };
 	setenv("BPFTIME_BTF_PATH", btf_template, 1);
-	BOOST_SCOPE_EXIT_ALL(&) { unsetenv("BPFTIME_BTF_PATH"); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { unsetenv("BPFTIME_BTF_PATH"); };
 	auto btf = bpftime::resolve_redirected_path(
 		"/sys/kernel/btf/vmlinux");
 	REQUIRE(btf.has_value());
@@ -266,9 +266,9 @@ TEST_CASE("explicit BTF and kallsyms overrides redirect without copies",
 	REQUIRE(kallsyms_fd >= 0);
 	REQUIRE(write(kallsyms_fd, "0 T _stext\n", 11) == 11);
 	REQUIRE(close(kallsyms_fd) == 0);
-	BOOST_SCOPE_EXIT_ALL(&) { unlink(kallsyms_template); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { unlink(kallsyms_template); };
 	setenv("BPFTIME_KALLSYMS_PATH", kallsyms_template, 1);
-	BOOST_SCOPE_EXIT_ALL(&) { unsetenv("BPFTIME_KALLSYMS_PATH"); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { unsetenv("BPFTIME_KALLSYMS_PATH"); };
 	auto kallsyms = bpftime::resolve_redirected_path("/proc/kallsyms");
 	REQUIRE(kallsyms.has_value());
 	REQUIRE(*kallsyms == kallsyms_template);
@@ -329,7 +329,7 @@ TEST_CASE("uprobe proc fd paths retain their backing file after close",
 	syscall_context ctx;
 	int source_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
 	REQUIRE(source_fd >= 0);
-	BOOST_SCOPE_EXIT_ALL(&) { if (source_fd >= 0) close(source_fd); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { if (source_fd >= 0) close(source_fd); };
 	const std::string proc_path =
 		"/proc/self/fd/" + std::to_string(source_fd);
 	const std::string backing = std::filesystem::read_symlink(proc_path);
@@ -360,7 +360,7 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	char tmp_path[] = "/tmp/bpftime-uprobe-mf.XXXXXX";
 	int tmp_fd = mkstemp(tmp_path);
 	REQUIRE(tmp_fd >= 0);
-	BOOST_SCOPE_EXIT_ALL(&)
+	BPFTIME_SCOPE_EXIT_ALL(&)
 	{
 		close(tmp_fd);
 		unlink(tmp_path);
@@ -369,7 +369,7 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	void *mapping =
 		mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE, tmp_fd, 0);
 	REQUIRE(mapping != MAP_FAILED);
-	BOOST_SCOPE_EXIT_ALL(&) { munmap(mapping, 4096); };
+	BPFTIME_SCOPE_EXIT_ALL(&) { munmap(mapping, 4096); };
 
 	int pipefd[2];
 	REQUIRE(pipe(pipefd) == 0);

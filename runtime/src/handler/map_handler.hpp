@@ -14,9 +14,6 @@
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/string.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
@@ -27,12 +24,6 @@
 namespace bpftime
 {
 template <bool Lru> class basic_hash_map_impl;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 // bpf map handler
 // all map data will be put on shared memory, so it can be accessed by
@@ -40,13 +31,13 @@ using boost_shm_string =
 class bpf_map_handler {
     public:
 	bpf_map_attr attr;
-	using general_map_impl_ptr = boost::interprocess::offset_ptr<void>;
+	using general_map_impl_ptr = shm_offset_ptr<void>;
 	using map_refcount_t = std::atomic_uint32_t;
-	using map_refcount_ptr = boost::interprocess::offset_ptr<map_refcount_t>;
+	using map_refcount_ptr = shm_offset_ptr<map_refcount_t>;
 	bpf_map_type type;
-	boost_shm_string name;
+	shm_string name;
 	bpf_map_handler(int id, const char *name,
-			boost::interprocess::managed_shared_memory &mem,
+			managed_shared_memory &mem,
 			bpf_map_attr attr)
 		: bpf_map_handler(id, attr.type, attr.key_size, attr.value_size,
 				  attr.max_ents, attr.flags, name, mem)
@@ -57,16 +48,15 @@ class bpf_map_handler {
 	bpf_map_handler(int id, int type, uint32_t key_size,
 			uint32_t value_size, uint32_t max_ents, uint64_t flags,
 			const char *name,
-			boost::interprocess::managed_shared_memory &mem)
+			managed_shared_memory &mem)
 		: type((bpf_map_type)type),
-		  name(char_allocator(mem.get_segment_manager())),
+		  name(name, mem.get_segment_manager()),
 		  map_impl_ptr(nullptr), max_entries(max_ents), flags(flags),
 		  key_size(key_size), value_size(value_size)
 
 	{
 		SPDLOG_DEBUG("Create map with type {}", type);
 		this->id = id;
-		this->name = name;
 	}
 	bpf_map_handler(const bpf_map_handler &) = delete;
 	bpf_map_handler(bpf_map_handler &&other) noexcept
@@ -200,15 +190,15 @@ class bpf_map_handler {
 	// *
 	int bpf_map_get_next_key(const void *key, void *next_key,
 				 bool from_syscall = false) const;
-	void map_free(boost::interprocess::managed_shared_memory &memory) const;
-	int map_init(boost::interprocess::managed_shared_memory &memory);
+	void map_free(managed_shared_memory &memory) const;
+	int map_init(managed_shared_memory &memory);
 	uint32_t get_userspace_value_size() const;
 	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
 	std::shared_ptr<basic_hash_map_impl<false>> retain_hash_map(
-		boost::interprocess::managed_shared_memory &memory) const;
+		managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
-		boost::interprocess::managed_shared_memory &memory) const;
+		managed_shared_memory &memory) const;
 	std::optional<perf_event_array_kernel_user_impl *>
 	try_get_shared_perf_event_array_map_impl() const;
 
@@ -263,7 +253,7 @@ class bpf_map_handler {
 	// The underlying data structure of the map
 	mutable general_map_impl_ptr map_impl_ptr;
 	template <typename T>
-	std::shared_ptr<T> retain_impl(boost::interprocess::managed_shared_memory &memory, T *ptr) const;
+	std::shared_ptr<T> retain_impl(managed_shared_memory &memory, T *ptr) const;
 	mutable map_refcount_ptr map_refcnt_ptr = nullptr;
 	uint32_t max_entries = 0;
 	uint64_t flags = 0;

@@ -65,7 +65,7 @@ int percpu_array_map_kernel_user_impl::map_get_next_key(const void *key,
 	return bpf_map_get_next_key(kernel_map_fd, key, next_key);
 }
 percpu_array_map_kernel_user_impl::percpu_array_map_kernel_user_impl(
-	boost::interprocess::managed_shared_memory &memory, int kernel_map_id)
+	managed_shared_memory &memory, int kernel_map_id)
 	: kernel_map_id(kernel_map_id),
 	  value_data(1, memory.get_segment_manager())
 {

@@ -93,7 +93,7 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 // constructor of perf_event_array_kernel_user_impl Only one instance of map and
 // ebpf program is required, so just put them in the daemon
 perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
+	managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries, int kernel_perf_id)
 	: max_ent(max_entries), kernel_perf_id(kernel_perf_id)
 {

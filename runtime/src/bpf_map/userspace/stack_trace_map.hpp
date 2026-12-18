@@ -50,7 +50,7 @@ class stack_trace_map_impl {
     public:
 	// Per-bucket stripes replace the handler's global map_lock.
 	static constexpr bool should_lock = false;
-	stack_trace_map_impl(boost::interprocess::managed_shared_memory &memory,
+	stack_trace_map_impl(managed_shared_memory &memory,
 			     uint32_t key_size, uint32_t value_size,
 			     uint32_t max_entries);
 	void *elem_lookup(const void *key);

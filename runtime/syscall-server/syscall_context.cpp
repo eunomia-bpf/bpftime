@@ -9,7 +9,6 @@
 #include "bpf_attach_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
-#include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif

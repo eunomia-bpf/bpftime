@@ -15,7 +15,7 @@ namespace bpftime
 {
 
 per_cpu_array_map_impl::per_cpu_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t value_size,
+	managed_shared_memory &memory, uint32_t value_size,
 	uint32_t max_entries, uint32_t ncpu, uint32_t slots)
 	: data(memory.get_segment_manager()), ncpu(ncpu),
 	  slot_count(slots > ncpu ? (int)slots : (int)ncpu),
@@ -25,7 +25,7 @@ per_cpu_array_map_impl::per_cpu_array_map_impl(
 }
 
 per_cpu_array_map_impl::per_cpu_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t value_size,
+	managed_shared_memory &memory, uint32_t value_size,
 	uint32_t max_entries)
 	: per_cpu_array_map_impl(memory, value_size, max_entries,
 				 bpftime_possible_cpus(),

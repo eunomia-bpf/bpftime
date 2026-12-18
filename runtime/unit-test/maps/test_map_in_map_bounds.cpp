@@ -1,7 +1,6 @@
 #include "unit-test/common_def.hpp"
 #include <bpf_map/userspace/map_in_maps.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
+#include "bpftime_flat_shm.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <cerrno>
@@ -10,7 +9,6 @@
 #include <string>
 #include <thread>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace
