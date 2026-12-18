@@ -82,6 +82,55 @@ bool wait_for_marker(const fs::path &log, const std::string &marker,
 	return read_file(log).find(marker) != std::string::npos;
 }
 
+// Fork argv/envp into a new process group, redirecting both streams to log.
+// Drop to an unprivileged UID when requested so the static-loader path runs
+// without root regardless of the invoking user. Returns the child PID.
+pid_t spawn_captured(const std::vector<std::string> &args,
+		     const std::vector<std::string> &env, const fs::path &log,
+		     bool drop_privileges)
+{
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		setpgid(0, 0);
+		int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
+		    dup2(fd, STDERR_FILENO) < 0)
+			_exit(125);
+		close(fd);
+		if (drop_privileges && geteuid() == 0 &&
+		    (setgroups(0, nullptr) != 0 || setgid(1001) != 0 ||
+		     setuid(1001) != 0))
+			_exit(125);
+		std::vector<char *> argv, envp;
+		for (const auto &a : args)
+			argv.push_back(const_cast<char *>(a.c_str()));
+		argv.push_back(nullptr);
+		for (const auto &e : env)
+			envp.push_back(const_cast<char *>(e.c_str()));
+		envp.push_back(nullptr);
+		execve(argv[0], argv.data(), envp.data());
+		_exit(errno == ENOENT ? 127 : 126);
+	}
+	return pid;
+}
+
+// Poll waitpid(WNOHANG) until the child exits or the timeout elapses.
+bool wait_within(pid_t pid, int &status, std::chrono::seconds timeout)
+{
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	for (;;) {
+		pid_t done = waitpid(pid, &status, WNOHANG);
+		if (done == pid)
+			return true;
+		if (done < 0 && errno != EINTR)
+			return false;
+		if (std::chrono::steady_clock::now() > deadline)
+			return false;
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+}
+
 struct terminated_child {
 	int wait_status = -1;
 	bool exited = false;
@@ -97,28 +146,7 @@ terminated_child terminate_after_marker(const std::vector<std::string> &args,
 					const fs::path &log,
 					std::string &reason)
 {
-	pid_t pid = fork();
-	REQUIRE(pid >= 0);
-	if (pid == 0) {
-		setpgid(0, 0);
-		int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		if (fd < 0)
-			_exit(125);
-		dup2(fd, STDOUT_FILENO);
-		dup2(fd, STDERR_FILENO);
-		std::vector<std::string> argv_storage = args;
-		std::vector<char *> argv;
-		for (auto &item : argv_storage)
-			argv.push_back(item.data());
-		argv.push_back(nullptr);
-		std::vector<std::string> env_storage = env;
-		std::vector<char *> envp;
-		for (auto &item : env_storage)
-			envp.push_back(item.data());
-		envp.push_back(nullptr);
-		execve(argv[0], argv.data(), envp.data());
-		_exit(errno == ENOENT ? 127 : 126);
-	}
+	pid_t pid = spawn_captured(args, env, log, false);
 
 	terminated_child run;
 	if (!wait_for_marker(log, marker, std::chrono::seconds(kReadyTimeoutSeconds))) {
@@ -130,20 +158,8 @@ terminated_child terminate_after_marker(const std::vector<std::string> &args,
 	}
 	kill(pid, SIGTERM);
 
-	auto deadline = std::chrono::steady_clock::now() +
-			std::chrono::seconds(kExitTimeoutSeconds);
-	for (;;) {
-		pid_t done = waitpid(pid, &run.wait_status, WNOHANG);
-		if (done == pid) {
-			run.exited = true;
-			break;
-		}
-		if (done < 0 && errno != EINTR)
-			break;
-		if (std::chrono::steady_clock::now() > deadline)
-			break;
-		std::this_thread::sleep_for(std::chrono::milliseconds(20));
-	}
+	run.exited = wait_within(pid, run.wait_status,
+				 std::chrono::seconds(kExitTimeoutSeconds));
 	if (!run.exited) {
 		reason = "launcher outlived SIGTERM";
 		kill(-pid, SIGKILL);
@@ -155,6 +171,26 @@ terminated_child terminate_after_marker(const std::vector<std::string> &args,
 	run.output = read_file(log);
 	return run;
 }
+std::vector<std::string> base_env(const std::string &shm, bool console_log)
+{
+	std::vector<std::string> env;
+	for (char **e = environ; *e; ++e) {
+		std::string s(*e);
+		if (s.rfind("LD_PRELOAD=", 0) == 0 ||
+		    s.rfind("BPFTIME_GO_SECCOMP=", 0) == 0 ||
+		    s.rfind("BPFTIME_GLOBAL_SHM_NAME=", 0) == 0 ||
+		    s.rfind("BPFTIME_SHM_MEMORY_MB=", 0) == 0 ||
+		    s.rfind("BPFTIME_LOG_OUTPUT=", 0) == 0)
+			continue;
+		env.push_back(std::move(s));
+	}
+	env.push_back("BPFTIME_GLOBAL_SHM_NAME=" + shm);
+	env.push_back("BPFTIME_SHM_MEMORY_MB=8");
+	if (console_log)
+		env.push_back("BPFTIME_LOG_OUTPUT=console");
+	return env;
+}
+
 } // namespace
 
 TEST_CASE("the launcher forwards SIGTERM and returns the child's result",
@@ -171,20 +207,7 @@ TEST_CASE("the launcher forwards SIGTERM and returns the child's result",
 	fs::path log = fs::temp_directory_path() /
 		       (unique_name("bpftime-cli-term") + ".log");
 	const std::string shm = unique_name("bpftime-cli-term");
-	std::vector<std::string> env;
-	for (char **entry = environ; *entry; ++entry) {
-		std::string item(*entry);
-		if (item.rfind("LD_PRELOAD=", 0) == 0 ||
-		    item.rfind("BPFTIME_GO_SECCOMP=", 0) == 0 ||
-		    item.rfind("BPFTIME_GLOBAL_SHM_NAME=", 0) == 0 ||
-		    item.rfind("BPFTIME_SHM_MEMORY_MB=", 0) == 0 ||
-		    item.rfind("BPFTIME_LOG_OUTPUT=", 0) == 0)
-			continue;
-		env.push_back(item);
-	}
-	env.push_back("BPFTIME_GLOBAL_SHM_NAME=" + shm);
-	env.push_back("BPFTIME_SHM_MEMORY_MB=8");
-	env.push_back("BPFTIME_LOG_OUTPUT=console");
+	auto env = base_env(shm, true);
 	env.push_back("SPDLOG_LEVEL=off");
 
 	const fs::path install =
@@ -373,3 +396,74 @@ TEST_CASE("attach completes while main thread churns malloc", "[cli][attach]")
 	CHECK(WIFEXITED(st));
 	CHECK(alive);
 }
+
+#if defined(BPFTIME_STATIC_LOADER_CLIENT) && defined(BPFTIME_STATIC_LOADER_FAULT)
+TEST_CASE("static loader launch and fault recovery", "[cli][static-loader]")
+{
+	const fs::path root =
+		fs::temp_directory_path() / unique_name("bpftime-static-loader");
+	const fs::path malformed = root / "malformed", special = root / "special";
+	fs::path installed = root;
+	for (int i = 0; i < 7; ++i)
+		installed /= "installed";
+	fs::create_directories(malformed);
+	fs::create_directories(special);
+	fs::create_directories(installed);
+	{ std::ofstream(malformed / "libbpftime-syscall-server.so") << "invalid ELF\n"; }
+	REQUIRE(mkfifo((special / "libbpftime-syscall-server.so").c_str(), 0644) == 0);
+	const fs::path launcher = installed / "bpftime";
+	fs::copy_file(BPFTIME_CLI_BINARY, launcher);
+	chmod(root.c_str(), 0755);
+	for (auto &e : fs::recursive_directory_iterator(root))
+		if (e.is_directory() || e.path() == launcher)
+			chmod(e.path().c_str(), 0755);
+		else
+			chmod(e.path().c_str(), 0644);
+	const fs::path srv = fs::path(BPFTIME_SYSCALL_SERVER_LIBRARY).parent_path();
+	const fs::path fault = fs::path(BPFTIME_STATIC_LOADER_FAULT).parent_path();
+	struct spec {
+		const char *name;
+		fs::path install;
+		std::vector<std::string> cmd;
+		int code;
+		const char *marker, *diag;
+		bool console, sigint;
+	};
+	const std::vector<spec> cases = {
+		{ "static-bpf", srv, { BPFTIME_STATIC_LOADER_CLIENT, "map" }, 37, "STATIC_CLIENT_PASS", nullptr, true, false },
+		{ "entry-fault", fault, { BPFTIME_STATIC_LOADER_CLIENT, "plain" }, 37, "STATIC_CLIENT_PASS", "static loader entry did not return normally", true, false },
+		{ "malformed-library", malformed, { BPFTIME_STATIC_LOADER_CLIENT, "plain" }, 37, "STATIC_CLIENT_PASS", "using ordinary startup", true, false },
+		{ "special-library", special, { BPFTIME_STATIC_LOADER_CLIENT, "plain" }, 37, "STATIC_CLIENT_PASS", "using ordinary startup", true, false },
+		{ "default-silence", srv, { BPFTIME_STATIC_LOADER_CLIENT, "plain" }, 37, "STATIC_CLIENT_PASS", nullptr, false, false },
+		{ "target-signal", srv, { BPFTIME_STATIC_LOADER_CLIENT, "term" }, 143, "STATIC_CLIENT_PASS", nullptr, true, false },
+		{ "forward-interrupt", srv, { BPFTIME_STATIC_LOADER_CLIENT, "wait" }, 130, "STATIC_CLIENT_PASS", nullptr, true, true },
+		{ "dynamic", srv, { "/bin/sh", "-c", "printf DYNAMIC_CLIENT_PASS; exit 37" }, 37, "DYNAMIC_CLIENT_PASS", nullptr, true, false },
+	};
+	for (const auto &c : cases) {
+		const std::string shm = unique_name(c.name);
+		const fs::path log = root / (std::string(c.name) + ".log");
+		auto env = base_env(shm, c.console);
+		std::vector<std::string> args = { launcher.string(), "-i", c.install.string(), "load" };
+		args.insert(args.end(), c.cmd.begin(), c.cmd.end());
+		const pid_t pid = spawn_captured(args, env, log, true);
+		if (c.sigint && wait_for_marker(log, c.marker, std::chrono::seconds(10)))
+			kill(pid, SIGINT);
+		int status = 0;
+		const bool exited = wait_within(pid, status, std::chrono::seconds(30));
+		kill(-pid, SIGKILL);
+		if (!exited)
+			waitpid(pid, &status, 0);
+		const std::string output = read_file(log);
+		remove_shm(shm);
+		INFO("case=" << c.name << "\n" << output);
+		REQUIRE(exited);
+		REQUIRE(WIFEXITED(status));
+		CHECK(WEXITSTATUS(status) == c.code);
+		CHECK(output.find(c.marker) != std::string::npos);
+		if (c.diag) CHECK(output.find(c.diag) != std::string::npos);
+		if (!c.console) CHECK(output == std::string(c.marker) + "\n");
+	}
+	std::error_code ec;
+	fs::remove_all(root, ec);
+}
+#endif
