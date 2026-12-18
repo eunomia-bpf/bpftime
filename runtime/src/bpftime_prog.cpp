@@ -209,8 +209,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 				break;
 			if (inst.code != 0x85 || inst.src_reg != 0)
 				continue;
-			if (registered_helper_ids.count(
-				    static_cast<unsigned>(inst.imm)) == 0) {
+			if (auto id = (unsigned)inst.imm;
+			    id >= helper_flags.size() || !(helper_flags[id] & HELPER_REGISTERED)) {
 				SPDLOG_ERROR(
 					"Program {} calls helper {} which is not registered in the VM. Register the helper (e.g. bpftime_helper_group::add_helper_group_to_prog) or check the bytecode before loading.",
 					name, inst.imm);
@@ -351,12 +351,14 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 int bpftime_prog::bpftime_prog_register_raw_helper(
 	struct bpftime_helper_info info)
 {
+	if (info.index >= helper_flags.size())
+		return -EINVAL;
 	int result = ebpf_register(vm, info.index, info.name ? info.name : "",
 				   info.fn);
 	if (result == 0) {
 		signal_ready = false;
-		signal_safe_helpers[info.index] = helper_is_async_signal_safe(info.index, info.fn);
-		registered_helper_ids.insert(info.index);
+		helper_flags[info.index] = HELPER_REGISTERED |
+			(helper_is_async_signal_safe(info.index, info.fn) ? HELPER_SIGNAL_SAFE : 0);
 	}
 	return result;
 }
@@ -395,9 +397,8 @@ int bpftime_prog::prepare_for_signal_execution()
 				continue;
 			return -ENOTSUP;
 		}
-		auto helper = signal_safe_helpers.find((unsigned)inst.imm);
-		if (inst.src_reg != 0 || helper == signal_safe_helpers.end() ||
-		    !helper->second) {
+		if (auto id = (unsigned)inst.imm; inst.src_reg != 0 ||
+		    id >= helper_flags.size() || !(helper_flags[id] & HELPER_SIGNAL_SAFE)) {
 			SPDLOG_ERROR("Trap attach rejected for {}: helper {} is not async-signal-safe",
 				     name, inst.imm);
 			return -ENOTSUP;
