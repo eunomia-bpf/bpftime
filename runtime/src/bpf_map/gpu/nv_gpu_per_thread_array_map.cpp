@@ -86,10 +86,8 @@ void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key)
 	}
 	auto base =
 		try_initialize_for_agent_and_get_mapped_address();
-	if (base == 0) {
-		errno = EINVAL;
+	if (base == 0)
 		return nullptr;
-	}
 	auto total_buffer_size =
 		(uint64_t)entry_size * max_entries;
 	auto copy_offset_bytes = (uint64_t)key_val * entry_size;
