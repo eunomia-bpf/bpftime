@@ -15,7 +15,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <functional>
-#include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
@@ -392,13 +391,7 @@ class bpftime_shm {
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
-	struct local_epoll_entry {
-		bool is_ringbuf;
-		int fd;
-		epoll_data_t data;
-	};
-	std::vector<std::optional<std::vector<local_epoll_entry>>> local_epolls;
-	size_t local_epoll_count = 0;
+	uint64_t shm_generation = 0;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool cuda_host_memory_registered = false;
 	// Cached device-visible base address of the shm segment in this process.
@@ -522,7 +515,10 @@ class bpftime_shm {
 	}
 
 	const handler_variant &get_handler(int fd) const;
-	bool is_epoll_fd(int fd) const;
+	uint64_t local_generation() const noexcept
+	{
+		return shm_generation;
+	}
 
 	bool is_map_fd(int fd) const;
 
@@ -531,12 +527,6 @@ private:
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 	void init_async_tail_call(bool find_or_create);
-
-	// Called before slot `fd` is cleared or replaced (close, dup3 onto it).
-	// Drops the epoll instance at `fd`; a ringbuf registration on `fd` moves
-	// to another fd sharing the same ringbuf (dup/dup3) and is dropped only
-	// when none is left.
-	void drop_local_epoll_state(int fd);
 
 	// Roll back a partially installed handler slot after a Boost
 	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
@@ -670,15 +660,6 @@ public:
 
 	// disable a perf event
 	int perf_event_disable(int fd) const;
-	int add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
-				 epoll_data_t extra_data);
-	int add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
-					     epoll_data_t extra_data);
-
-	int epoll_create();
-	int epoll_create_at(int fd);
-	int poll_epoll_ready(int fd, struct epoll_event *out_evts,
-			     int max_evt) const;
 	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.
 	// The fake fd should be closed by the caller.

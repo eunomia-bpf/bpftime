@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: move loader-only `epoll` state completely out of `bpftime_shm` and `runtime/` into a flat fixed-size `syscall-server` table, drop `memfd_handler`, inline `ringbuf` in `ringbuf_map_impl`, and drop `managed_shared_ptr`/`managed_weak_ptr` from SHM** (#1280, #1283, #1285).
+
+  > 把 epoll 本地状态彻底搬出 bpftime_shm，runtime 必须极小。
+  >
+  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
+
+  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` and deletes all `epoll` state, declarations, and implementation from `bpftime_shm` and `libruntime` (`libbpftime-agent.so` links zero `epoll` code or `.bss`). Emulated `epoll` descriptors live strictly in `runtime/syscall-server/local_epoll.{hpp,cpp}` as a trivially destructible flat fixed-size `.bss` table (`64` instances / `1024` entries, `~24 KiB` zero-init `.bss`, zero `std::` containers, zero runtime heap allocation/deallocation, zero new locks, zero exceptions). Returns the native kernel `memfd` directly on Linux (`ENOSYS` on non-Linux), inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
+
 - **2026-12-18: runtime core redlines — zero C++ exceptions (`-fno-exceptions`), zero `std::` containers / runtime alloc-free / Boost dynamic containers, minimal lock-free or self-healing concurrency, zero lock poisoning, minimal runtime code, and replace `boost::interprocess` ASAP** (#1280, #1281, #1282, #1283).
 
   > 编译与错误处理：全 runtime 零异常、零 try/catch（-fno-exceptions），全走错误码。
@@ -38,12 +46,6 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Cross-process shared-memory data structures must be preallocated and crash-safe (so a writer killed by `SIGKILL` mid-operation leaves the structure consistent via single-store publication or fixed-slot invariants) and use self-healing `robust_shm_recovering_mutex` (or lock-free atomics) rather than tainting/latching the lock permanently `unrecoverable`.
   - Introducing any new poison-on-death / tainting `robust_shm_mutex(false)` lock or moving an existing structure onto a tainting lock is forbidden.
   - Remaining legacy tainting sites on `master` (`STACK_TRACE` via #1135, `QUEUE`/`STACK` on `bpf_map_handler::map_lock`, and consumer-only `software_perf_event_data::resize_lock`) must be migrated to preallocated crash-safe layouts in follow-up PRs before deleting the `unrecoverable` / `latch_dead_owner()` poisoning path from `runtime/include/robust_shm_mutex.hpp`.
-
-- **2026-12-17: keep loader-only `epoll` and `memfd` state out of shared memory, inline `ringbuf` in `ringbuf_map_impl`, and drop `managed_shared_ptr`/`managed_weak_ptr` from SHM** (#1280, #1283).
-
-  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
-
-  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` (neither is read by target agents), stores emulated `epoll` descriptors in a fixed-index process-local table (`bpftime_shm::local_epolls`, zero new locks and zero allocation in `SHM_OPEN_ONLY` agents), returns the native kernel `memfd` directly on Linux, inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
 
 - **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
 

@@ -26,7 +26,6 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/epoll.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
@@ -37,14 +36,13 @@ namespace bpftime
 void stop_cuda_watcher_before_shm_unmap();
 } // namespace bpftime
 #endif
-#elif __APPLE__
-#include "bpftime_epoll.h"
 #endif
 #include <unistd.h>
 #include <variant>
 #include <sys/mman.h>
 
 static bool global_shm_initialized = false;
+static std::atomic<uint64_t> next_shm_generation{ 0 };
 static std::optional<bpftime::runtime_config> uninitialized_shm_config;
 
 extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
@@ -446,18 +444,18 @@ int bpftime_shm::configure_software_perf_event(int fd,
 	shm_write_window_guard shm_window(*this);
 	if (!manager || !is_software_perf_event_handler_fd(fd))
 		return -EINVAL;
-	auto &handler =
-		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
-	auto *sw = handler.try_get_software_perf_data();
+	auto *handler =
+		std::get_if<bpf_perf_event_handler>(&manager->get_handler(fd));
+	auto *sw = handler ? handler->try_get_software_perf_data() : nullptr;
 	if (!sw)
 		return -EINVAL;
 	sw->sample_period_or_freq = sample_period_or_freq;
 	sw->is_freq = is_freq;
 	sw->target_pid = target_pid;
 	if (initially_enabled)
-		handler.enable();
+		handler->enable();
 	else
-		handler.disable();
+		handler->disable();
 	return 0;
 }
 
@@ -523,108 +521,18 @@ int bpftime_shm::perf_event_disable(int fd) const
 	return handler.disable();
 }
 
-int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
-						  epoll_data_t extra_data)
-{
-	if (!is_epoll_fd(epoll_fd) ||
-	    try_get_software_perf_data(swpe_fd) == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
-	local_epolls[epoll_fd]->push_back(
-		local_epoll_entry{ false, swpe_fd, extra_data });
-	return 0;
-}
-int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
-				      epoll_data_t extra_data)
-{
-	if (!is_epoll_fd(epoll_fd) ||
-	    try_get_ringbuf_map_impl(ringbuf_fd).value_or(nullptr) == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
-	local_epolls[epoll_fd]->push_back(
-		local_epoll_entry{ true, ringbuf_fd, extra_data });
-	SPDLOG_DEBUG("Ringbuf {} added to epoll {}", ringbuf_fd, epoll_fd);
-	return 0;
-}
-int bpftime_shm::epoll_create()
-{
-	int fd = open_fake_fd();
-	if (fd < 0)
-		return fd;
-	if (epoll_create_at(fd) < 0) {
-		int saved_errno = errno;
-		close(fd);
-		errno = saved_errno;
-		return -1;
-	}
-	return fd;
-}
-
-int bpftime_shm::epoll_create_at(int fd)
-{
-	if (fd < 0 || static_cast<size_t>(fd) >= local_epolls.size()) {
-		errno = EINVAL;
-		return -1;
-	}
-	if ((manager != nullptr && manager->is_allocated(fd)) ||
-	    local_epolls[fd].has_value()) {
-		SPDLOG_ERROR(
-			"Creating epoll instance, but fd {} is already occupied",
-			fd);
-		errno = EEXIST;
-		return -1;
-	}
-	local_epolls[fd].emplace();
-	++local_epoll_count;
-	SPDLOG_DEBUG("Epoll instance created: fd={}", fd);
-	return fd;
-}
-
 const handler_variant &bpftime_shm::get_handler(int fd) const
 {
 	return manager->get_handler(fd);
-}
-bool bpftime_shm::is_epoll_fd(int fd) const
-{
-	return local_epoll_count > 0 && fd >= 0 &&
-	       static_cast<size_t>(fd) < local_epolls.size() &&
-	       local_epolls[fd].has_value();
-}
-int bpftime_shm::poll_epoll_ready(int fd, struct epoll_event *out_evts,
-				  int max_evt) const
-{
-	if (!is_epoll_fd(fd))
-		return -1;
-	int ready_cnt = 0;
-	for (const auto &p : *local_epolls[fd]) {
-		if (ready_cnt >= max_evt)
-			break;
-		bool ready = false;
-		if (p.is_ringbuf) {
-			if (auto impl = try_get_ringbuf_map_impl(p.fd);
-			    impl.value_or(nullptr) != nullptr)
-				ready = impl.value()->has_data();
-		} else if (auto *sw = try_get_software_perf_data(p.fd)) {
-			ready = sw->has_data();
-		}
-		if (ready) {
-			out_evts[ready_cnt++] = epoll_event{
-				.events = EPOLLIN, .data = p.data
-			};
-		}
-	}
-	return ready_cnt;
 }
 software_perf_event_data *
 bpftime_shm::try_get_software_perf_data(int fd) const
 {
 	if (!is_software_perf_event_handler_fd(fd))
 		return nullptr;
-	const auto &handler =
-		std::get<bpf_perf_event_handler>(manager->get_handler(fd));
-	return handler.try_get_software_perf_data();
+	const auto *handler =
+		std::get_if<bpf_perf_event_handler>(&manager->get_handler(fd));
+	return handler ? handler->try_get_software_perf_data() : nullptr;
 }
 
 bool bpftime_shm::is_stack_trace_map_fd(int fd) const
@@ -854,61 +762,8 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 	});
 }
 
-void bpftime_shm::drop_local_epoll_state(int fd)
-{
-	if (local_epoll_count == 0)
-		return;
-	if (fd >= 0 && static_cast<size_t>(fd) < local_epolls.size() &&
-	    local_epolls[fd].has_value()) {
-		local_epolls[fd].reset();
-		--local_epoll_count;
-	}
-	if (local_epoll_count == 0)
-		return;
-	// Epoll entries only name ringbuf map or software perf event fds
-	// (see add_ringbuf_to_epoll / add_software_perf_event_to_epoll), and
-	// both callers run before the slot is cleared, so any other fd (an
-	// ordinary close() by the host) has nothing to drop.
-	if (!is_ringbuf_map_fd(fd) && !is_software_perf_event_handler_fd(fd))
-		return;
-	// Like the kernel, keep a ringbuf registration while another fd still
-	// refers to the same ringbuf: retarget it at that fd.
-	int alias = -1;
-	ringbuf_map_impl *impl = is_ringbuf_map_fd(fd) ?
-					 try_get_ringbuf_map_impl(fd).value_or(
-						 nullptr) :
-					 nullptr;
-	bool searched = false;
-	for (auto &slot : local_epolls) {
-		if (!slot)
-			continue;
-		auto &entries = *slot;
-		for (auto &e : entries) {
-			if (e.fd != fd || !e.is_ringbuf || impl == nullptr)
-				continue;
-			if (!searched) {
-				searched = true;
-				for (std::size_t i = 0; i < manager->size(); i++) {
-					if ((int)i != fd && is_ringbuf_map_fd(i) &&
-					    try_get_ringbuf_map_impl(i).value_or(
-						    nullptr) == impl) {
-						alias = (int)i;
-						break;
-					}
-				}
-			}
-			if (alias >= 0)
-				e.fd = alias;
-		}
-		std::erase_if(entries, [fd](const local_epoll_entry &e) {
-			return e.fd == fd;
-		});
-	}
-}
-
 void bpftime_shm::close_fd(int fd)
 {
-	drop_local_epoll_state(fd);
 	if (manager) {
 		manager->clear_id_at(fd, segment);
 	}
@@ -1156,8 +1011,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = shm_find_or_construct<bpftime::handler_manager>(
 			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
 			max_fd_count);
-		local_epolls.assign(manager->size(), std::nullopt);
-		local_epoll_count = 0;
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
 		runtime_config = shm_find_or_construct<struct runtime_config>(
@@ -1193,8 +1046,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = shm_construct<bpftime::handler_manager>(
 			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
 			max_fd_count);
-		local_epolls.assign(manager->size(), std::nullopt);
-		local_epoll_count = 0;
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
 		runtime_config = shm_construct<struct runtime_config>(
@@ -1220,6 +1071,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			"NOT creating global shm. This is only for testing purpose.");
 		return;
 	}
+	shm_generation =
+		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	bpftime_set_probe_read_window_config(get_runtime_config());
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
@@ -1393,9 +1246,6 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	// map name when possible so we can share the same container in shm.
 	std::string shared_name = handler.name.c_str();
 	std::string fallback_name = std::string("dup_") + handler.name.c_str();
-	// dup3 closes newfd first: drop any epoll state this process kept
-	// for it (an epoll instance, or a registration on its ringbuf).
-	drop_local_epoll_state(newfd);
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {
@@ -1610,8 +1460,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 	// The segment goes away with this object; clear every segment-backed
 	// pointer so a destroyed union member never leaves dangling addresses.
 	local_runtime_config.reset();
-	local_epolls.clear();
-	local_epoll_count = 0;
+	shm_generation = 0;
 	manager = nullptr;
 	runtime_config = nullptr;
 	injected_pids = nullptr;
@@ -1709,9 +1558,8 @@ bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
 
 void bpftime_shm::reset_server_state()
 {
-	for (auto &slot : local_epolls)
-		slot.reset();
-	local_epoll_count = 0;
+	shm_generation =
+		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	if (manager == nullptr) {
 		return;
 	}
