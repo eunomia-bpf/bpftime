@@ -238,13 +238,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
     when saturated (preserving live slow-collector slots), and drains inline
     from existing collector syscalls with zero extra threads.
 
-- **2026-12-05: ROCm map helper worker** ([#407](https://github.com/eunomia-bpf/bpftime/pull/407)).
-
 - **2026-12-13: opt-in Off-CPU wall-clock sampling via `BPFTIME_PERF_WALL_CLOCK`** (#1128, [maintainer confirmation](https://github.com/eunomia-bpf/bpftime/pull/1128#issuecomment-7682630376); split out of #1126 as an independent opt-in feature).
-  - Keeps `BPFTIME_PERF_WALL_CLOCK` disabled by default (zero behavior change on `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK`). When enabled (`1`/`true`/`yes` or `all`), the collector samples sleeping (`S`/`D`) target threads out of process using `/proc/<pid>/task/<tid>/syscall` (`SP`/`PC`) + `process_vm_readv` bounded by `BPFTIME_PERF_STACK_BYTES` (shared with On-CPU sampling) and dispatches through the same `perf_sample_override` path with zero `LD_PRELOAD` and zero target signals.
   > 零 LD_PRELOAD 升级路线：先实测验证 tcbhead_t 双自指针 + /proc/<tid>/syscall Off-CPU 墙钟，把 #1126 里的 pthread_create 拦截和 128 KiB SHM 表彻底删掉，变成真·零 LD_PRELOAD 版本。试试。能和内存一起 work？
   >
   > b
+  - Keeps `BPFTIME_PERF_WALL_CLOCK` disabled by default (zero behavior change on `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK`). When enabled (`1`/`true`/`yes` or `all`), the collector samples sleeping (`S`/`D`) target threads out of process using `/proc/<pid>/task/<tid>/syscall` (`SP`/`PC`) + `process_vm_readv` bounded by `BPFTIME_PERF_STACK_BYTES` (shared with On-CPU sampling) and dispatches through the same `perf_sample_override` path with zero `LD_PRELOAD` and zero target signals.
+
+- **2026-12-05: ROCm map helper worker** ([#407](https://github.com/eunomia-bpf/bpftime/pull/407)).
   > 把前三个做了。另外我就是maintainer，我接受第四种做法
 
   The maintainer approved the opt-in ROCm worker polling coherent requests,
