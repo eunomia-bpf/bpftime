@@ -15,30 +15,22 @@ namespace bpftime
 
 static uint32_t generate_random_seed() noexcept
 {
-	const int saved_errno = errno;
 	uint32_t seed = 0;
 #if defined(__linux__)
 	if (getrandom(&seed, sizeof(seed), GRND_NONBLOCK) ==
-	    (ssize_t)sizeof(seed)) {
-		errno = saved_errno;
+	    (ssize_t)sizeof(seed))
 		return seed;
-	}
 #elif defined(__APPLE__)
-	seed = arc4random();
-	errno = saved_errno;
-	return seed;
+	return arc4random();
 #endif
 	struct timespec ts;
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
 		uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL +
 			      (uint64_t)ts.tv_nsec;
-		seed = static_cast<uint32_t>(ns) ^
+		return static_cast<uint32_t>(ns) ^
 		       static_cast<uint32_t>(ns >> 32) ^ 0x9e3779b9u;
-	} else {
-		seed = 0x9e3779b9u;
 	}
-	errno = saved_errno;
-	return seed;
+	return 0x9e3779b9u;
 }
 
 bloom_filter_map_impl::bloom_filter_map_impl(
