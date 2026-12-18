@@ -12,7 +12,6 @@
 #else
 #include <asm-generic/unistd.h>
 #endif
-#include <boost/interprocess/exceptions.hpp>
 #include "bpftime_shm.hpp"
 #include <cstdio>
 #if __linux__
@@ -22,7 +21,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <fcntl.h>
 #include <atomic>
 #include <spdlog/spdlog.h>
@@ -56,25 +54,8 @@ template <typename... Args>
 inline void safe_spdlog_debug(spdlog::format_string_t<Args...> fmt,
 			      Args &&...args) noexcept
 {
-	if (spdlog::default_logger_raw()) {
-		try {
-			spdlog::debug(fmt, std::forward<Args>(args)...);
-		} catch (...) {
-		}
-	}
-}
-
-template <typename... Args>
-inline void safe_spdlog_error(spdlog::format_string_t<Args...> fmt,
-			      Args &&...args) noexcept
-{
-	if (__atomic_load_n(&ctx_initialized, __ATOMIC_ACQUIRE) == 2 &&
-	    spdlog::default_logger_raw()) {
-		try {
-			spdlog::error(fmt, std::forward<Args>(args)...);
-		} catch (...) {
-		}
-	}
+	if (spdlog::default_logger_raw())
+		spdlog::debug(fmt, std::forward<Args>(args)...);
 }
 
 template <typename T> static T resolve_next_symbol(const char *name) noexcept
@@ -222,35 +203,24 @@ static bool initialize_ctx() noexcept
 	if (__atomic_compare_exchange_n(&ctx_initialized, &expected, 1, false,
 					__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
 		tls_initializing = 1;
+		bool ok = false;
 		try {
 			new (&context.ctx) syscall_context;
-			if (!context.ctx.original_functions_resolved()) {
-				tls_initializing = 0;
-				__atomic_store_n(&ctx_initialized, 3,
-						 __ATOMIC_RELEASE);
-				return false;
-			}
 			// Register after the logger is constructed, so interposed
 			// libc calls bypass both logging and the context before its
 			// dependencies are destroyed. In particular, the late SHM
 			// destructor calls munmap after spdlog's registry is gone.
-			if (std::atexit([]() {
-				    __atomic_store_n(&ctx_initialized, 3,
-						     __ATOMIC_RELEASE);
-			    }) != 0) {
-				tls_initializing = 0;
-				__atomic_store_n(&ctx_initialized, 3,
-						 __ATOMIC_RELEASE);
-				return false;
-			}
+			ok = context.ctx.original_functions_resolved() &&
+			     std::atexit([]() {
+				     __atomic_store_n(&ctx_initialized, 3,
+						      __ATOMIC_RELEASE);
+			     }) == 0;
 		} catch (...) {
-			tls_initializing = 0;
-			__atomic_store_n(&ctx_initialized, 3, __ATOMIC_RELEASE);
-			return false;
 		}
 		tls_initializing = 0;
-		__atomic_store_n(&ctx_initialized, 2, __ATOMIC_RELEASE);
-		return true;
+		__atomic_store_n(&ctx_initialized, ok ? 2 : 3,
+				 __ATOMIC_RELEASE);
+		return ok;
 	} else {
 		while ((state = __atomic_load_n(&ctx_initialized,
 						__ATOMIC_ACQUIRE)) == 1) {
@@ -260,36 +230,15 @@ static bool initialize_ctx() noexcept
 	}
 }
 
+// Temporary outer boundary until throwing runtime/map paths stop throwing.
 template <typename F, typename Fallback>
 auto handle_exceptions(F &&f, Fallback &&fallback) noexcept -> decltype(f())
 {
 	try {
 		return f();
-	} catch (const boost::interprocess::bad_alloc &e) {
-		safe_spdlog_error("Boost interprocess bad_alloc: {}", e.what());
-		safe_spdlog_error(
-			"Falling back to the original host operation");
-		return fallback();
-	} catch (const std::exception &e) {
-		safe_spdlog_error("bpftime syscall interposer failed: {}",
-				  e.what());
-		return fallback();
 	} catch (...) {
-		safe_spdlog_error(
-			"bpftime syscall interposer failed with an unknown exception");
 		return fallback();
 	}
-}
-
-template <typename F, typename Fallback>
-auto call_with_context(F &&f, Fallback &&fallback) noexcept
-	-> decltype(fallback())
-{
-	if (!initialize_ctx())
-		return fallback();
-	bpftime::shm_write_window_guard shm_window;
-	return handle_exceptions(std::forward<F>(f),
-				 std::forward<Fallback>(fallback));
 }
 
 template <typename F, typename Fallback, typename... Args>
@@ -297,12 +246,12 @@ auto call_with_context_debug(spdlog::format_string_t<Args...> fmt, F &&f,
 			     Fallback &&fallback, Args &&...args) noexcept
 	-> decltype(fallback())
 {
-	return call_with_context(
-		[&]() {
-			safe_spdlog_debug(fmt, std::forward<Args>(args)...);
-			return f();
-		},
-		std::forward<Fallback>(fallback));
+	if (!initialize_ctx())
+		return fallback();
+	bpftime::shm_write_window_guard shm_window;
+	safe_spdlog_debug(fmt, std::forward<Args>(args)...);
+	return handle_exceptions(std::forward<F>(f),
+				 std::forward<Fallback>(fallback));
 }
 
 extern "C" int epoll_wait(int epfd, epoll_event *evt, int maxevents,
@@ -533,144 +482,97 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 	if (!initialize_ctx())
 		return fallback_syscall(sysno, arg1, arg2, arg3, arg4, arg5,
 					arg6);
-	auto call_original = [&]() {
-		return context->orig_syscall_fn(sysno, arg1, arg2, arg3, arg4,
-						arg5, arg6);
-	};
-	if (sysno == __NR_bpf) {
-		safe_spdlog_debug("SYS_BPF {} {} {} {} {} {}", arg1, arg2, arg3,
-				  arg4, arg5, arg6);
-		int cmd = (int)arg1;
-		auto attr = (union bpf_attr *)(uintptr_t)arg2;
-		auto size = (size_t)arg3;
-		return handle_exceptions(
-			[&]() {
-				return context->handle_sysbpf(cmd, attr, size);
-			},
-			call_original);
-	} else if (sysno == __NR_prlimit64) {
-		return context->handle_prlimit64((pid_t)arg1, (unsigned int)arg2,
-					       (const void *)arg3, (void *)arg4);
+	// Temporary outer boundary until throwing runtime/map paths stop throwing.
+	try {
+		switch (sysno) {
+		case __NR_bpf:
+			safe_spdlog_debug("SYS_BPF {} {} {} {} {} {}", arg1,
+					  arg2, arg3, arg4, arg5, arg6);
+			return context->handle_sysbpf(
+				(int)arg1, (union bpf_attr *)(uintptr_t)arg2,
+				(size_t)arg3);
+		case __NR_prlimit64:
+			return context->handle_prlimit64(
+				(pid_t)arg1, (unsigned int)arg2,
+				(const void *)arg3, (void *)arg4);
 #ifdef __NR_setrlimit
-	} else if (sysno == __NR_setrlimit) {
-		return context->handle_prlimit64(0, (unsigned int)arg1,
-					       (const void *)arg2, nullptr);
+		case __NR_setrlimit:
+			return context->handle_prlimit64(
+				0, (unsigned int)arg1, (const void *)arg2,
+				nullptr);
 #endif
-	} else if (sysno == __NR_perf_event_open) {
-		safe_spdlog_debug("SYS_PERF_EVENT_OPEN {} {} {} {} {} {}", arg1,
-				  arg2, arg3, arg4, arg5, arg6);
-		return handle_exceptions(
-			[&]() {
-				return context->handle_perfevent(
-					(perf_event_attr *)(uintptr_t)arg1,
-					(pid_t)arg2, (int)arg3, (int)arg4,
-					(unsigned long)arg5);
-			},
-			call_original);
-	} else if (sysno == __NR_close) {
-		return handle_exceptions(
-			[&]() { return context->handle_close((int)arg1); },
-			call_original);
-	} else if (sysno == __NR_openat) {
-		return handle_exceptions(
-			[&]() {
-				return context->handle_openat(
-					(int)arg1, (const char *)arg2, (int)arg3,
-					(unsigned short)arg4);
-			},
-			call_original);
-	} else if (sysno == __NR_ioctl) {
-		safe_spdlog_debug("SYS_IOCTL {} {} {} {} {} {}", arg1, arg2,
-				  arg3, arg4, arg5, arg6);
-		return handle_exceptions(
-			[&]() {
-				return context->handle_ioctl(
-					(int)arg1, (unsigned long)arg2,
-					(unsigned long)arg3);
-			},
-			call_original);
-	} else if (sysno == __NR_epoll_create1) {
-		return handle_exceptions(
-			[&]() { return context->handle_epoll_create1((int)arg1); },
-			call_original);
-	} else if (sysno == __NR_epoll_ctl) {
-		return handle_exceptions(
-			[&]() {
-				return context->handle_epoll_ctl(
-					(int)arg1, (int)arg2, (int)arg3,
-					(struct epoll_event *)(uintptr_t)arg4);
-			},
-			call_original);
+		case __NR_perf_event_open:
+			safe_spdlog_debug(
+				"SYS_PERF_EVENT_OPEN {} {} {} {} {} {}", arg1,
+				arg2, arg3, arg4, arg5, arg6);
+			return context->handle_perfevent(
+				(perf_event_attr *)(uintptr_t)arg1, (pid_t)arg2,
+				(int)arg3, (int)arg4, (unsigned long)arg5);
+		case __NR_close:
+			return context->handle_close((int)arg1);
+		case __NR_openat:
+			return context->handle_openat(
+				(int)arg1, (const char *)arg2, (int)arg3,
+				(unsigned short)arg4);
+		case __NR_ioctl:
+			safe_spdlog_debug("SYS_IOCTL {} {} {} {} {} {}", arg1,
+					  arg2, arg3, arg4, arg5, arg6);
+			return context->handle_ioctl((int)arg1,
+						     (unsigned long)arg2,
+						     (unsigned long)arg3);
+		case __NR_epoll_create1:
+			return context->handle_epoll_create1((int)arg1);
+		case __NR_epoll_ctl:
+			return context->handle_epoll_ctl(
+				(int)arg1, (int)arg2, (int)arg3,
+				(struct epoll_event *)(uintptr_t)arg4);
 #ifdef __NR_epoll_wait
-	} else if (sysno == __NR_epoll_wait) {
-		return handle_exceptions(
-			[&]() {
-				return context->handle_epoll_wait(
-					(int)arg1,
-					(struct epoll_event *)(uintptr_t)arg2,
-					(int)arg3, (int)arg4);
-			},
-			call_original);
+		case __NR_epoll_wait:
+			return context->handle_epoll_wait(
+				(int)arg1,
+				(struct epoll_event *)(uintptr_t)arg2,
+				(int)arg3, (int)arg4);
 #endif
-	} else if (sysno == __NR_epoll_pwait) {
-		// Go's x/sys/unix.EpollWait uses epoll_pwait with a null signal
-		// mask on Linux. Route that form through the same userspace epoll
-		// implementation. Preserve the kernel semantics for callers which
-		// supply a temporary signal mask.
-		if (arg5 != 0)
-			return call_original();
-		return handle_exceptions(
-			[&]() {
+		case __NR_epoll_pwait:
+			// Go's x/sys/unix.EpollWait uses epoll_pwait with a null signal
+			// mask on Linux. Route that form through the same userspace epoll
+			// implementation. Preserve the kernel semantics for callers which
+			// supply a temporary signal mask.
+			if (arg5 == 0) {
 				return context->handle_epoll_wait(
 					(int)arg1,
 					(struct epoll_event *)(uintptr_t)arg2,
 					(int)arg3, (int)arg4);
-			},
-			call_original);
-	} else if (sysno == __NR_mmap) {
-		return handle_exceptions(
-			[&]() {
-				return (long)context->handle_mmap(
-					(void *)(uintptr_t)arg1, (size_t)arg2,
-					(int)arg3, (int)arg4, (int)arg5,
-					(off_t)arg6);
-			},
-			call_original);
-	} else if (sysno == __NR_munmap) {
-		return handle_exceptions(
-			[&]() {
-				return context->handle_munmap(
-					(void *)(uintptr_t)arg1, (size_t)arg2);
-			},
-			call_original);
-	} else if (sysno == __NR_dup3) {
-		safe_spdlog_debug("SYS_DUP3 oldfd={} newfd={} flags={}", arg1,
-				  arg2, arg3);
-		return handle_exceptions(
-			[&]() {
-				return context->handle_dup3(
-					(int)arg1, (int)arg2, (int)arg3);
-			},
-			call_original);
-	} else if (sysno == __NR_fcntl) {
-		return handle_exceptions(
-			[&]() {
-				return context->handle_fcntl(
-					(int)arg1, (int)arg2,
-					(unsigned long)arg3);
-			},
-			call_original);
-	} else if (sysno == __NR_memfd_create) {
-		safe_spdlog_debug("SYS_MEMFD_CREATE name={} flags={}",
-				  safe_ptr_str((const char *)arg1), arg2);
-		return handle_exceptions(
-			[&]() {
-				return context->handle_memfd_create(
-					(const char *)arg1, (int)arg2);
-			},
-			call_original);
+			}
+			break;
+		case __NR_mmap:
+			return (long)context->handle_mmap(
+				(void *)(uintptr_t)arg1, (size_t)arg2,
+				(int)arg3, (int)arg4, (int)arg5, (off_t)arg6);
+		case __NR_munmap:
+			return context->handle_munmap((void *)(uintptr_t)arg1,
+						      (size_t)arg2);
+		case __NR_dup3:
+			safe_spdlog_debug("SYS_DUP3 oldfd={} newfd={} flags={}",
+					  arg1, arg2, arg3);
+			return context->handle_dup3((int)arg1, (int)arg2,
+						    (int)arg3);
+		case __NR_fcntl:
+			return context->handle_fcntl((int)arg1, (int)arg2,
+						     (unsigned long)arg3);
+		case __NR_memfd_create:
+			safe_spdlog_debug("SYS_MEMFD_CREATE name={} flags={}",
+					  safe_ptr_str((const char *)arg1),
+					  arg2);
+			return context->handle_memfd_create((const char *)arg1,
+							    (int)arg2);
+		default:
+			break;
+		}
+	} catch (...) {
 	}
-	return call_original();
+	return context->orig_syscall_fn(sysno, arg1, arg2, arg3, arg4, arg5,
+					arg6);
 }
 
 extern "C" long syscall(long sysno, ...)
