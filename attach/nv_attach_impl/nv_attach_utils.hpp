@@ -1,13 +1,63 @@
 #ifndef _NV_ATTACH_UTILS_HPP
 #define _NV_ATTACH_UTILS_HPP
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
+#include <cxxabi.h>
 #include <dlfcn.h>
 #include <string>
+#include <thread>
+#include <vector>
 namespace bpftime
 {
 namespace attach
 {
+inline std::string demangle_symbol(const char *name)
+{
+	if (name == nullptr)
+		return {};
+	int status = 0;
+	char *demangled = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+	if (status == 0 && demangled != nullptr) {
+		std::string out(demangled);
+		std::free(demangled);
+		return out;
+	}
+	std::free(demangled);
+	return std::string(name);
+}
+
+template <class Fn>
+inline void run_parallel_indexed(size_t count, Fn &&fn)
+{
+	if (count == 0)
+		return;
+	const size_t workers = std::min<size_t>(
+		count, std::max<size_t>(1, std::thread::hardware_concurrency()));
+	if (workers <= 1) {
+		for (size_t i = 0; i < count; ++i)
+			fn(i);
+		return;
+	}
+	std::atomic<size_t> next{ 0 };
+	std::vector<std::thread> threads;
+	threads.reserve(workers);
+	for (size_t w = 0; w < workers; ++w) {
+		threads.emplace_back([&]() {
+			for (;;) {
+				const size_t idx =
+					next.fetch_add(1, std::memory_order_relaxed);
+				if (idx >= count)
+					break;
+				fn(idx);
+			}
+		});
+	}
+	for (auto &t : threads)
+		t.join();
+}
 extern "C" {
 typedef struct {
 	int magic;

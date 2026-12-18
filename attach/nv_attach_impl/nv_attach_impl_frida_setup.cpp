@@ -15,8 +15,8 @@
 #include <memory>
 #include <optional>
 #include <vector>
-#include <boost/core/demangle.hpp>
 #include "nv_attach_impl.hpp"
+#include "nv_attach_utils.hpp"
 #include <stdexcept>
 using namespace bpftime;
 using namespace attach;
@@ -837,7 +837,7 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 		    name) {
 			// Host stubs are name-mangled; also probe the demangled name.
 			std::string demangled =
-				boost::core::demangle(name->c_str());
+				demangle_symbol(name->c_str());
 			if (demangled.empty() || demangled == *name)
 				demangled.clear();
 			for (const auto &rec_uptr : impl->fatbin_records) {
