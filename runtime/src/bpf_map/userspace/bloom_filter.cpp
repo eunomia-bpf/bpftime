@@ -255,11 +255,13 @@ bool bloom_filter_map_impl::test_bit(uint32_t bit_index) const
 	return false;
 }
 
-void *bloom_filter_map_impl::elem_lookup(const void *key)
+void *bloom_filter_map_impl::elem_lookup(const void *key, int *err_out)
 {
+	(void)key;
 	SPDLOG_WARN(
 		"elem_lookup called on bloom filter - this should use map_peek_elem instead");
-	errno = EOPNOTSUPP;
+	if (err_out)
+		*err_out = -EOPNOTSUPP;
 	return nullptr;
 }
 
@@ -274,16 +276,14 @@ long bloom_filter_map_impl::elem_update(const void *key, const void *value,
 	if (value == nullptr) {
 		SPDLOG_ERROR(
 			"Bloom filter update failed: value pointer is nullptr");
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	if (flags != BPF_ANY) {
 		SPDLOG_ERROR(
 			"Bloom filter update failed: invalid flags ({}), only BPF_ANY supported",
 			flags);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	// Add element to bloom filter by setting corresponding bits
@@ -298,15 +298,16 @@ long bloom_filter_map_impl::elem_update(const void *key, const void *value,
 
 long bloom_filter_map_impl::elem_delete(const void *key)
 {
+	(void)key;
 	SPDLOG_TRACE("Bloom filter elem_delete: operation not supported");
-	errno = EOPNOTSUPP;
-	return -1;
+	return -EOPNOTSUPP;
 }
 
 int bloom_filter_map_impl::map_get_next_key(const void *key, void *next_key)
 {
-	errno = EOPNOTSUPP;
-	return -1;
+	(void)key;
+	(void)next_key;
+	return -EOPNOTSUPP;
 }
 
 long bloom_filter_map_impl::map_push_elem(const void *value, uint64_t flags)
@@ -314,16 +315,14 @@ long bloom_filter_map_impl::map_push_elem(const void *value, uint64_t flags)
 	if (value == nullptr) {
 		SPDLOG_ERROR(
 			"Bloom filter map_push_elem failed: value pointer is nullptr");
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	if (flags != BPF_ANY) {
 		SPDLOG_ERROR(
 			"Bloom filter map_push_elem failed: invalid flags ({}), only BPF_ANY supported",
 			flags);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	// Add element to bloom filter by setting corresponding bits
@@ -338,9 +337,9 @@ long bloom_filter_map_impl::map_push_elem(const void *value, uint64_t flags)
 
 long bloom_filter_map_impl::map_pop_elem(void *value)
 {
+	(void)value;
 	SPDLOG_TRACE("Bloom filter map_pop_elem: operation not supported");
-	errno = EOPNOTSUPP;
-	return -1;
+	return -EOPNOTSUPP;
 }
 
 long bloom_filter_map_impl::map_peek_elem(void *value)
@@ -348,8 +347,7 @@ long bloom_filter_map_impl::map_peek_elem(void *value)
 	if (value == nullptr) {
 		SPDLOG_ERROR(
 			"Bloom filter map_peek_elem failed: value pointer is nullptr");
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 
 	// Check if element might exist in bloom filter
@@ -358,8 +356,7 @@ long bloom_filter_map_impl::map_peek_elem(void *value)
 		if (!test_bit(bit_index)) {
 			SPDLOG_TRACE(
 				"Bloom filter map_peek_elem: element definitely not present");
-			errno = ENOENT;
-			return -1;
+			return -ENOENT;
 		}
 	}
 

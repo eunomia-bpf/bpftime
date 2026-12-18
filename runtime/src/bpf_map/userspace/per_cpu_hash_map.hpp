@@ -30,7 +30,7 @@ template <bool Lru> class basic_per_cpu_hash_map_impl {
 	basic_per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t value_size,
 			      uint32_t max_entries, int ncpu, int slot_count = 0);
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	// bpf_map_lookup_percpu_elem: the value of key on a given CPU.
 	void *elem_lookup_on_cpu(const void *key, uint32_t cpu);

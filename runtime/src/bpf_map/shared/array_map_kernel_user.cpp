@@ -120,10 +120,8 @@ void *array_map_kernel_user_impl::elem_lookup(const void *key)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
+		if (key_val >= _max_entries)
 			return nullptr;
-		}
 		return &value_data[key_val * _value_size];
 	}
 	if (!init_map_fd())
@@ -135,7 +133,6 @@ void *array_map_kernel_user_impl::elem_lookup(const void *key)
 
 		SPDLOG_DEBUG("mmap handled, key={}", key_val);
 		if (key_val >= _max_entries) {
-			errno = ENOENT;
 			SPDLOG_DEBUG("Returned ENOENT");
 			return nullptr;
 		}
@@ -156,22 +153,18 @@ long array_map_kernel_user_impl::elem_update(const void *key, const void *value,
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &value_data[key_val * _value_size]);
 		return 0;
 	}
 	if (!init_map_fd())
-		return -1;
+		return -ENOENT;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &((uint8_t *)mmap_ptr)[key_val * _value_size]);
 		return 0;
@@ -184,21 +177,17 @@ long array_map_kernel_user_impl::elem_delete(const void *key)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&value_data[key_val * _value_size], 0, _value_size);
 		return 0;
 	}
 	if (!init_map_fd())
-		return -1;
+		return -ENOENT;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&((uint8_t *)mmap_ptr)[key_val * _value_size], 0,
 		       _value_size);
 		return 0;
@@ -217,10 +206,8 @@ int array_map_kernel_user_impl::map_get_next_key(const void *key,
 	}
 	uint32_t deref_key = *(uint32_t *)key;
 	// Last element
-	if (deref_key == _max_entries - 1) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (deref_key == _max_entries - 1)
+		return -ENOENT;
 	auto key_val = *(uint32_t *)key;
 	*(uint32_t *)next_key = key_val + 1;
 	return 0;

@@ -41,12 +41,10 @@ TEST_CASE("Stack Map Constructor Validation", "[stack_map][constructor]")
 	stack_test_shm env("ctor", 4096);
 	int v = 1;
 	stack_map_impl z0(env.shm, 0, 0), z1(env.shm, 0, 5);
-	errno = 0;
-	REQUIRE(z0.map_push_elem(&v, BPF_ANY) == -1);
-	REQUIRE(errno == EINVAL);
-	errno = 0;
-	REQUIRE(z1.map_push_elem(&v, BPF_ANY) == -1);
-	REQUIRE(errno == EINVAL);
+	errno = EDOM;
+	REQUIRE(z0.map_push_elem(&v, BPF_ANY) == -EINVAL);
+	REQUIRE(z1.map_push_elem(&v, BPF_ANY) == -EINVAL);
+	REQUIRE(errno == EDOM);
 }
 
 TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
@@ -58,19 +56,13 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 		stack_map_impl s(env.shm, sizeof(int), 3);
 		int v1 = 10, v2 = 20, v3 = 30, v4 = 40, out = 0;
 
-		errno = 0;
-		REQUIRE(s.map_peek_elem(&out) == -1);
-		REQUIRE(errno == ENOENT);
-		errno = 0;
-		REQUIRE(s.map_pop_elem(&out) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(s.map_peek_elem(&out) == -ENOENT);
+		REQUIRE(s.map_pop_elem(&out) == -ENOENT);
 
 		REQUIRE(s.map_push_elem(&v1, BPF_ANY) == 0);
 		REQUIRE(s.map_push_elem(&v2, BPF_ANY) == 0);
 		REQUIRE(s.map_push_elem(&v3, BPF_ANY) == 0);
-		errno = 0;
-		REQUIRE(s.map_push_elem(&v4, BPF_ANY) == -1);
-		REQUIRE(errno == E2BIG);
+		REQUIRE(s.map_push_elem(&v4, BPF_ANY) == -E2BIG);
 
 		REQUIRE(s.map_peek_elem(&out) == 0);
 		REQUIRE(out == v3);
@@ -84,9 +76,7 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 			REQUIRE(s.map_pop_elem(&out) == 0);
 			REQUIRE(out == expected);
 		}
-		errno = 0;
-		REQUIRE(s.map_pop_elem(&out) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(s.map_pop_elem(&out) == -ENOENT);
 	}
 
 	SECTION("Push With BPF_EXIST Overwrite (Struct Operations)")
@@ -97,9 +87,7 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 
 		REQUIRE(s.map_push_elem(&t1, BPF_ANY) == 0);
 		REQUIRE(s.map_push_elem(&t2, BPF_ANY) == 0);
-		errno = 0;
-		REQUIRE(s.map_push_elem(&t3, BPF_ANY) == -1);
-		REQUIRE(errno == E2BIG);
+		REQUIRE(s.map_push_elem(&t3, BPF_ANY) == -E2BIG);
 
 		REQUIRE(s.map_push_elem(&t3, BPF_EXIST) == 0);
 		REQUIRE(s.map_peek_elem(&out) == 0);
@@ -108,9 +96,7 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 		REQUIRE(out == t3);
 		REQUIRE(s.map_pop_elem(&out) == 0);
 		REQUIRE(out == t2);
-		errno = 0;
-		REQUIRE(s.map_pop_elem(&out) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(s.map_pop_elem(&out) == -ENOENT);
 	}
 
 	SECTION("Invalid Flags, Null Pointers, and Standard Map Interface")
@@ -118,35 +104,22 @@ TEST_CASE("Stack Map Core Operations", "[stack_map][core]")
 		stack_map_impl s(env.shm, sizeof(int), 3);
 		int key = 0, val = 100, next_key = 0;
 
-		for (uint64_t bad : { uint64_t{ BPF_NOEXIST }, uint64_t{ 4 } }) {
-			errno = 0;
-			REQUIRE(s.map_push_elem(&val, bad) == -1);
-			REQUIRE(errno == EINVAL);
-		}
-		errno = 0;
-		REQUIRE(s.map_push_elem(nullptr, BPF_ANY) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(s.map_pop_elem(nullptr) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(s.map_peek_elem(nullptr) == -1);
-		REQUIRE(errno == EINVAL);
+		errno = EDOM;
+		for (uint64_t bad : { uint64_t{ BPF_NOEXIST }, uint64_t{ 4 } })
+			REQUIRE(s.map_push_elem(&val, bad) == -EINVAL);
+		REQUIRE(s.map_push_elem(nullptr, BPF_ANY) == -EINVAL);
+		REQUIRE(s.map_pop_elem(nullptr) == -EINVAL);
+		REQUIRE(s.map_peek_elem(nullptr) == -EINVAL);
 
-		errno = 0;
 		REQUIRE(s.elem_lookup(&key) == nullptr);
-		REQUIRE(errno == ENOENT);
 		REQUIRE(s.elem_update(&key, &val, BPF_ANY) == 0);
 		auto *p = static_cast<int *>(s.elem_lookup(&key));
 		REQUIRE(p != nullptr);
 		REQUIRE(*p == val);
 		REQUIRE(s.elem_delete(&key) == 0);
-		errno = 0;
-		REQUIRE(s.elem_delete(&key) == -1);
-		REQUIRE(errno == ENOENT);
-		errno = 0;
-		REQUIRE(s.map_get_next_key(&key, &next_key) == -1);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(s.elem_delete(&key) == -ENOENT);
+		REQUIRE(s.map_get_next_key(&key, &next_key) == -EINVAL);
+		REQUIRE(errno == EDOM);
 	}
 }
 
@@ -172,9 +145,7 @@ TEST_CASE("Stack Map Concurrency Test", "[stack_map][concurrency]")
 	int out = 0;
 	while (s.map_pop_elem(&out) == 0) {
 	}
-	errno = 0;
-	REQUIRE(s.map_pop_elem(&out) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(s.map_pop_elem(&out) == -ENOENT);
 }
 
 TEST_CASE("Stack Map Kernel Style Direct and Standard Interface",
@@ -194,10 +165,8 @@ TEST_CASE("Stack Map Kernel Style Direct and Standard Interface",
 			REQUIRE((use_std ? s.elem_update(&dummy_key, &vals[i], BPF_ANY) :
 					   s.map_push_elem(&vals[i], BPF_ANY)) == 0);
 		}
-		errno = 0;
 		REQUIRE((use_std ? s.elem_update(&dummy_key, &val, BPF_ANY) :
-				   s.map_push_elem(&val, BPF_ANY)) == -1);
-		REQUIRE(errno == E2BIG);
+				   s.map_push_elem(&val, BPF_ANY)) == -E2BIG);
 
 		if (use_std) {
 			auto *p = static_cast<uint32_t *>(s.elem_lookup(&dummy_key));
@@ -223,8 +192,7 @@ TEST_CASE("Stack Map Kernel Style Direct and Standard Interface",
 				REQUIRE(val == vals[i]);
 			}
 		}
-		errno = 0;
-		REQUIRE((use_std ? s.elem_delete(&dummy_key) : s.map_pop_elem(&val)) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE((use_std ? s.elem_delete(&dummy_key) :
+				   s.map_pop_elem(&val)) == -ENOENT);
 	}
 }

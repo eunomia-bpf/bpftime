@@ -65,11 +65,7 @@ static inline bool syscall_denied_by_flags(const uint64_t &map_flags,
 {
 	if (!from_syscall) [[likely]]
 		return false;
-	if (map_flags & forbidden_flags) [[unlikely]] {
-		errno = EPERM;
-		return true;
-	}
-	return false;
+	return (map_flags & forbidden_flags) != 0;
 }
 
 // Stable per-thread slot for the syscall map-in-map inner fd. The 4-byte value
@@ -237,11 +233,14 @@ bpf_map_handler::try_get_nv_gpu_ringbuf_map_impl() const
 	return static_cast<nv_gpu_ringbuf_map_impl *>(map_impl_ptr.get());
 }
 #endif
-const void *bpf_map_handler::map_lookup_elem(const void *key,
-					     bool from_syscall) const
+const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
+					     int *err_out) const
 {
-	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY)) {
+		if (err_out)
+			*err_out = -EPERM;
 		return nullptr;
+	}
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -254,7 +253,8 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 						if (from_syscall)
 							return impl->elem_lookup_userspace(
 								key);
-						return impl->elem_lookup(key);
+						return impl->elem_lookup(
+							key, err_out);
 					});
 			} else if constexpr (is_map_in_map_v<impl_t>) {
 				if (!from_syscall)
@@ -283,6 +283,13 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 					if constexpr (is_queue_or_stack_v<impl_t>)
 						return impl->elem_lookup(
 							key, from_syscall);
+					else if constexpr (requires {
+								   impl->elem_lookup(
+									   key,
+									   err_out);
+							   })
+						return impl->elem_lookup(
+							key, err_out);
 					return impl->elem_lookup(key);
 				});
 		},
@@ -293,6 +300,8 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 				return func_ptr(id, key, from_syscall);
 			SPDLOG_ERROR("[elem_lookup] Unsupported map type: {}",
 				     (int)type);
+			if (err_out)
+				*err_out = -EOPNOTSUPP;
 			return nullptr;
 		});
 }
@@ -322,7 +331,7 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 				      uint64_t flags, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
-		return -1;
+		return -EPERM;
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -370,7 +379,7 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 			SPDLOG_ERROR(
 				"[map_update_elem] Unsupported map type: {}",
 				(int)type);
-			return -1;
+			return -EOPNOTSUPP;
 		});
 }
 
@@ -378,7 +387,7 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 					  bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
-		return -1;
+		return -EPERM;
 	shm_write_window_guard shm_window;
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
 	// This operation historically guarded the kernel-user and prog-array
@@ -397,7 +406,7 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 		SPDLOG_ERROR(
 			"[bpf_map_get_next_key] Unsupported map type: {}",
 			(int)type);
-		return -1;
+		return -EOPNOTSUPP;
 	}
 #endif
 	return visit_map_impl(
@@ -420,23 +429,21 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 			SPDLOG_ERROR(
 				"[bpf_map_get_next_key] Unsupported map type: {}",
 				(int)type);
-			return -1;
+			return -EOPNOTSUPP;
 		});
 }
 
 long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
-		return -1;
+		return -EPERM;
 	// Queue and stack maps have no plain delete operation in the kernel:
 	// elements leave only through pop (BPF_MAP_LOOKUP_AND_DELETE_ELEM and
 	// the bpf_map_pop_elem helper), so BPF_MAP_DELETE_ELEM fails with
 	// EINVAL instead of dequeuing.
 	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
-	    type == bpf_map_type::BPF_MAP_TYPE_STACK) {
-		errno = EINVAL;
-		return -1;
-	}
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
+		return -EINVAL;
 	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
@@ -478,7 +485,7 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 			SPDLOG_ERROR(
 				"[bpf_map_delete_elem] Unsupported map type: {}",
 				(int)type);
-			return -1;
+			return -EOPNOTSUPP;
 		});
 }
 
@@ -717,34 +724,36 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
 		const uint64_t requested_thread_count = thread_count;
-		while (thread_count > 0) {
-			try {
-				map_impl_ptr =
-					shm_construct<nv_gpu_ringbuf_map_impl>(
-						memory,
-						boost::interprocess::
-							anonymous_instance,
-						memory, value_size, max_entries,
-						thread_count);
-				break;
-			} catch (const boost::interprocess::bad_alloc &) {
-				if (thread_count <= 1) {
-					shm_holder.global_shared_memory
-						.set_enable_mock(true);
-					throw;
-				}
-				thread_count = std::max<uint64_t>(
-					1, thread_count / 2);
+		const uint64_t entry_size =
+			(uint64_t(value_size) + sizeof(uint64_t)) *
+				max_entries +
+			sizeof(ringbuf_header);
+		const uint64_t free_bytes = memory.get_free_memory();
+		constexpr uint64_t kShmHeadroom = 64 * 1024;
+		if (thread_count > 1 && entry_size > 0) {
+			const uint64_t usable =
+				free_bytes > entry_size + kShmHeadroom ?
+					free_bytes - entry_size - kShmHeadroom :
+					0;
+			while (thread_count > 1 &&
+			       thread_count > usable / entry_size) {
+				thread_count =
+					std::max<uint64_t>(1, thread_count / 2);
 			}
+		}
+		if (thread_count == 0 ||
+		    (entry_size > 0 &&
+		     (thread_count + 1) > free_bytes / entry_size)) {
+			shm_holder.global_shared_memory.set_enable_mock(true);
+			return -ENOMEM;
 		}
 		if (thread_count != requested_thread_count) {
 			SPDLOG_WARN(
 				"Clamped GPU ringbuf thread count from {} to {} due to shared memory pressure; override via BPFTIME_MAP_GPU_THREAD_COUNT",
 				requested_thread_count, thread_count);
 		}
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return make_gpu_impl.template operator()<nv_gpu_ringbuf_map_impl>(
+			memory, value_size, max_entries, thread_count);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
@@ -976,7 +985,7 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 				    bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
-		return -1;
+		return -EPERM;
 	shm_write_window_guard shm_window;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
@@ -999,7 +1008,7 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall,
 				    BPF_F_RDONLY | BPF_F_WRONLY))
-		return -1;
+		return -EPERM;
 	shm_write_window_guard shm_window;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
@@ -1020,7 +1029,7 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall,
 				    BPF_F_RDONLY | BPF_F_WRONLY))
-		return -1;
+		return -EPERM;
 	shm_write_window_guard shm_window;
 	// The kernel dispatches by map type: queue/stack take the keyless pop
 	// path, the hash variants (HASH, PERCPU_HASH, LRU_HASH,
@@ -1062,15 +1071,14 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		SPDLOG_ERROR(
 			"map_lookup_and_delete_elem not supported for map type: {}",
 			(int)type);
-		errno = ENOTSUP;
-		return -1;
+		return -ENOTSUP;
 	}
 }
 
 long bpf_map_handler::map_peek_elem(void *value, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
-		return -1;
+		return -EPERM;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
 		return static_cast<queue_map_impl *>(map_impl_ptr.get())

@@ -67,14 +67,12 @@ TEST_CASE("LRU hash map flags distinguish helper and syscall access",
 		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY, false) ==
 			0);
 
-		// Syscall writes to a read-only map fail with EPERM.
-		errno = 0;
+		// Syscall writes to a read-only map fail with -EPERM without mutating errno.
+		errno = EDOM;
 		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(map.map_delete_elem(&key, true) == -1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
+		REQUIRE(map.map_delete_elem(&key, true) == -EPERM);
+		REQUIRE(errno == EDOM);
 		// Syscall reads on a read-only map stay allowed.
 		REQUIRE(map.map_lookup_elem(&key, true) != nullptr);
 	}
@@ -90,14 +88,14 @@ TEST_CASE("LRU hash map flags distinguish helper and syscall access",
 			0);
 		REQUIRE(next_key == key);
 
-		// Syscall reads from a write-only map fail with EPERM.
-		errno = 0;
-		REQUIRE(map.map_lookup_elem(&key, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
+		// Syscall reads from a write-only map fail with -EPERM without mutating errno.
+		int err = 0;
+		errno = EDOM;
+		REQUIRE(map.map_lookup_elem(&key, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
 		REQUIRE(map.bpf_map_get_next_key(nullptr, &next_key, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
+		REQUIRE(errno == EDOM);
 		// Syscall writes on a write-only map stay allowed.
 		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY, true) == 0);
 	}
@@ -156,14 +154,12 @@ TEST_CASE("map shim separates syscall and BPF-helper access origin",
 	REQUIRE(bpftime_map_update_elem_with_origin(
 			rdonly_fd, &key, &value, BPF_ANY, false) == 0);
 
-	// The same writes through the syscall shim fail with EPERM.
-	errno = 0;
+	// The same writes through the syscall shim fail with -EPERM without mutating errno.
+	errno = EDOM;
 	REQUIRE(bpftime_map_update_elem(rdonly_fd, &key, &value, BPF_ANY) ==
-		-1);
-	REQUIRE(errno == EPERM);
-	errno = 0;
-	REQUIRE(bpftime_map_delete_elem(rdonly_fd, &key) == -1);
-	REQUIRE(errno == EPERM);
+		-EPERM);
+	REQUIRE(bpftime_map_delete_elem(rdonly_fd, &key) == -EPERM);
+	REQUIRE(errno == EDOM);
 	// Reads remain allowed on a read-only map.
 	REQUIRE(bpftime_map_lookup_elem(rdonly_fd, &key) != nullptr);
 
@@ -173,10 +169,10 @@ TEST_CASE("map shim separates syscall and BPF-helper access origin",
 	REQUIRE(bpftime_map_lookup_elem_with_origin(wronly_fd, &key, false) !=
 		nullptr);
 
-	// Syscall reads from the write-only map fail with EPERM.
-	errno = 0;
+	// Syscall reads from the write-only map return nullptr without mutating errno.
+	errno = EDOM;
 	REQUIRE(bpftime_map_lookup_elem(wronly_fd, &key) == nullptr);
-	REQUIRE(errno == EPERM);
+	REQUIRE(errno == EDOM);
 	// Syscall writes remain allowed on a write-only map.
 	REQUIRE(bpftime_map_update_elem(wronly_fd, &key, &value, BPF_ANY) == 0);
 	// The BPF program may delete as well.
@@ -224,18 +220,15 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 				0);
 			REQUIRE(ro.map_lookup_elem(key, false) != nullptr);
 		}
-		errno = 0;
-		REQUIRE(ro.map_update_elem(key, s_val, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_delete_elem(key, true) == -1);
-		REQUIRE(errno == EPERM);
+		errno = EDOM;
+		REQUIRE(ro.map_update_elem(key, s_val, BPF_ANY, true) ==
+			-EPERM);
+		REQUIRE(ro.map_delete_elem(key, true) == -EPERM);
 		if (has_lad) {
-			errno = 0;
 			REQUIRE(ro.map_lookup_and_delete_elem(
-					key, lad_buf.data(), true) == -1);
-			REQUIRE(errno == EPERM);
+					key, lad_buf.data(), true) == -EPERM);
 		}
+		REQUIRE(errno == EDOM);
 		if (allow_helper_write) {
 			REQUIRE(ro.map_lookup_elem(key, true) != nullptr);
 			REQUIRE(ro.bpf_map_get_next_key(nullptr, next_key,
@@ -249,18 +242,17 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 		}
 
 		REQUIRE(wo.map_update_elem(key, s_val, BPF_ANY, true) == 0);
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(key, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.bpf_map_get_next_key(nullptr, next_key, true) == -1);
-		REQUIRE(errno == EPERM);
+		int err = 0;
+		errno = EDOM;
+		REQUIRE(wo.map_lookup_elem(key, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
+		REQUIRE(wo.bpf_map_get_next_key(nullptr, next_key, true) ==
+			-EPERM);
 		if (has_lad) {
-			errno = 0;
 			REQUIRE(wo.map_lookup_and_delete_elem(
-					key, lad_buf.data(), true) == -1);
-			REQUIRE(errno == EPERM);
+					key, lad_buf.data(), true) == -EPERM);
 		}
+		REQUIRE(errno == EDOM);
 		REQUIRE(wo.map_lookup_elem(key, false) != nullptr);
 		REQUIRE(wo.bpf_map_get_next_key(nullptr, next_key, false) == 0);
 		if (allow_delete)
@@ -372,28 +364,19 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 		uint32_t ro_k = static_cast<uint32_t>(ro_id);
 		uint32_t wo_k = static_cast<uint32_t>(wo_id);
 
-		errno = 0;
-		REQUIRE(ro.map_update_elem(&ro_k, dummy_buf, 0, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_delete_elem(&ro_k, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
+		REQUIRE(ro.map_update_elem(&ro_k, dummy_buf, 0, true) ==
+			-EPERM);
+		REQUIRE(ro.map_delete_elem(&ro_k, true) == -EPERM);
 		REQUIRE(ro.map_lookup_and_delete_elem(&ro_k, dummy_buf, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
 		REQUIRE(ro.map_lookup_elem(&ro_k, true) != nullptr);
 
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(&wo_k, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.bpf_map_get_next_key(nullptr, &nk, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
+		int err = 0;
+		REQUIRE(wo.map_lookup_elem(&wo_k, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
+		REQUIRE(wo.bpf_map_get_next_key(nullptr, &nk, true) == -EPERM);
 		REQUIRE(wo.map_lookup_and_delete_elem(&wo_k, dummy_buf, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
 		REQUIRE(wo.map_lookup_elem(&wo_k, false) != nullptr);
 		REQUIRE(wo.map_lookup_and_delete_elem(&wo_k, dummy_buf,
 						      false) == 0);
@@ -416,11 +399,11 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 		check_keyed_rw(ro, wo, &k, &nk, &inner_id, &inner_id, 0, false,
 			       false, is_hash);
 		// Syscall reads remain allowed on RDONLY (unpopulated slots
-		// either set ENOENT or leave errno == 0 for syscall_context
-		// to translate to ENOENT; neither returns EPERM).
-		errno = 0;
-		REQUIRE(ro.map_lookup_elem(&k, true) == nullptr);
-		REQUIRE(errno != EPERM);
+		// leave err_out == 0 for syscall_context to translate to ENOENT;
+		// neither reports -EPERM).
+		int err = 0;
+		REQUIRE(ro.map_lookup_elem(&k, true, &err) == nullptr);
+		REQUIRE(err != -EPERM);
 	}
 
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
@@ -435,26 +418,23 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY across keyed map b
 			bpftime::bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY,
 			sizeof(k), sizeof(int32_t), 4, BPF_F_WRONLY);
 
-		errno = 0;
-		REQUIRE(ro.map_update_elem(&k, &fake_prog_fd, 0, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_delete_elem(&k, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_lookup_elem(&k, true) == nullptr);
-		REQUIRE(errno == ENOENT);
+		int err = 0;
+		errno = EDOM;
+		REQUIRE(ro.map_update_elem(&k, &fake_prog_fd, 0, true) ==
+			-EPERM);
+		REQUIRE(ro.map_delete_elem(&k, true) == -EPERM);
+		REQUIRE(ro.map_lookup_elem(&k, true, &err) == nullptr);
+		REQUIRE(err == -ENOENT);
 		REQUIRE(ro.bpf_map_get_next_key(nullptr, &nk, true) == 0);
 
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(&k, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.bpf_map_get_next_key(nullptr, &nk, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(&k, false) == nullptr);
-		REQUIRE(errno == ENOENT);
+		err = 0;
+		REQUIRE(wo.map_lookup_elem(&k, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
+		REQUIRE(wo.bpf_map_get_next_key(nullptr, &nk, true) == -EPERM);
+		err = 0;
+		REQUIRE(wo.map_lookup_elem(&k, false, &err) == nullptr);
+		REQUIRE(err == -ENOENT);
+		REQUIRE(errno == EDOM);
 		REQUIRE(wo.bpf_map_get_next_key(nullptr, &nk, false) == 0);
 		REQUIRE(wo.map_delete_elem(&k, true) == 0);
 	}
@@ -498,22 +478,15 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY on queue, stack, a
 		uint64_t val = 0xabcdef0123456789ULL, out = 0;
 
 		REQUIRE(ro.map_push_elem(&val, BPF_ANY, false) == 0);
-		errno = 0;
-		REQUIRE(ro.map_push_elem(&val, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_update_elem(nullptr, &val, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_delete_elem(nullptr, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_pop_elem(&out, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
+		errno = EDOM;
+		REQUIRE(ro.map_push_elem(&val, BPF_ANY, true) == -EPERM);
+		REQUIRE(ro.map_update_elem(nullptr, &val, BPF_ANY, true) ==
+			-EPERM);
+		REQUIRE(ro.map_delete_elem(nullptr, true) == -EPERM);
+		REQUIRE(ro.map_pop_elem(&out, true) == -EPERM);
 		REQUIRE(ro.map_lookup_and_delete_elem(nullptr, &out, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
+		REQUIRE(errno == EDOM);
 
 		REQUIRE(ro.map_peek_elem(&out, true) == 0);
 		REQUIRE(out == val);
@@ -522,19 +495,15 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY on queue, stack, a
 		REQUIRE(out == val);
 
 		REQUIRE(wo.map_push_elem(&val, BPF_ANY, true) == 0);
-		errno = 0;
-		REQUIRE(wo.map_peek_elem(&out, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(nullptr, true) == nullptr);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.map_pop_elem(&out, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
+		int err = 0;
+		errno = EDOM;
+		REQUIRE(wo.map_peek_elem(&out, true) == -EPERM);
+		REQUIRE(wo.map_lookup_elem(nullptr, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
+		REQUIRE(wo.map_pop_elem(&out, true) == -EPERM);
 		REQUIRE(wo.map_lookup_and_delete_elem(nullptr, &out, true) ==
-			-1);
-		REQUIRE(errno == EPERM);
+			-EPERM);
+		REQUIRE(errno == EDOM);
 
 		out = 0;
 		REQUIRE(wo.map_peek_elem(&out, false) == 0);
@@ -556,30 +525,25 @@ TEST_CASE("bpf_map_handler enforces BPF_F_RDONLY/BPF_F_WRONLY on queue, stack, a
 		uint64_t probe = val;
 
 		REQUIRE(ro.map_push_elem(&val, BPF_ANY, false) == 0);
-		errno = 0;
-		REQUIRE(ro.map_push_elem(&val, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_update_elem(nullptr, &val, BPF_ANY, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(ro.map_delete_elem(nullptr, true) == -1);
-		REQUIRE(errno == EPERM);
+		int err = 0;
+		errno = EDOM;
+		REQUIRE(ro.map_push_elem(&val, BPF_ANY, true) == -EPERM);
+		REQUIRE(ro.map_update_elem(nullptr, &val, BPF_ANY, true) ==
+			-EPERM);
+		REQUIRE(ro.map_delete_elem(nullptr, true) == -EPERM);
 		REQUIRE(ro.map_peek_elem(&probe, true) == 0);
 		REQUIRE(ro.map_peek_elem(&probe, false) == 0);
 		// elem_lookup is unsupported on bloom filter, but allowed
-		// read on RDONLY must reach EOPNOTSUPP instead of EPERM.
-		errno = 0;
-		REQUIRE(ro.map_lookup_elem(nullptr, true) == nullptr);
-		REQUIRE(errno == EOPNOTSUPP);
+		// read on RDONLY must reach -EOPNOTSUPP instead of -EPERM.
+		REQUIRE(ro.map_lookup_elem(nullptr, true, &err) == nullptr);
+		REQUIRE(err == -EOPNOTSUPP);
 
 		REQUIRE(wo.map_push_elem(&val, BPF_ANY, true) == 0);
-		errno = 0;
-		REQUIRE(wo.map_peek_elem(&probe, true) == -1);
-		REQUIRE(errno == EPERM);
-		errno = 0;
-		REQUIRE(wo.map_lookup_elem(nullptr, true) == nullptr);
-		REQUIRE(errno == EPERM);
+		REQUIRE(wo.map_peek_elem(&probe, true) == -EPERM);
+		err = 0;
+		REQUIRE(wo.map_lookup_elem(nullptr, true, &err) == nullptr);
+		REQUIRE(err == -EPERM);
+		REQUIRE(errno == EDOM);
 		REQUIRE(wo.map_peek_elem(&probe, false) == 0);
 	}
 
@@ -628,9 +592,9 @@ TEST_CASE("queue and stack map creation rejects kernel-invalid attributes",
 		REQUIRE(try_create(mtype, 0, sizeof(int), 8, 0) == fd);
 		auto &keyless =
 			std::get<bpf_map_handler>((*manager)[fd]);
-		errno = 0;
-		REQUIRE(keyless.map_delete_elem(nullptr, true) == -1);
-		REQUIRE(errno == EINVAL);
+		errno = EDOM;
+		REQUIRE(keyless.map_delete_elem(nullptr, true) == -EINVAL);
+		REQUIRE(errno == EDOM);
 		manager->clear_id_at(fd, segment);
 	}
 

@@ -41,7 +41,7 @@ class per_cpu_array_map_impl {
 		boost::interprocess::managed_shared_memory &memory,
 		uint32_t value_size, uint32_t max_entries);
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	// bpf_map_lookup_percpu_elem: the value of key on a given CPU.
 	void *elem_lookup_on_cpu(const void *key, uint32_t cpu);
