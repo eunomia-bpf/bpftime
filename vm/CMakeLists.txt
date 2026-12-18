@@ -23,7 +23,8 @@ endif()
 
 if(NOT DEFINED SPDLOG_INCLUDE)
   message(STATUS "Adding spdlog seperately..")
-  # spdlog
+  # spdlog: compile without C++ exceptions (exports SPDLOG_NO_EXCEPTIONS and FMT_EXCEPTIONS=0)
+  set(SPDLOG_NO_EXCEPTIONS ON CACHE BOOL "Compile spdlog without C++ exceptions" FORCE)
   add_subdirectory(../third_party/spdlog ${CMAKE_CURRENT_BINARY_DIR}/spdlog)
   set(SPDLOG_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/spdlog/include)
 endif()
@@ -39,6 +40,14 @@ endif()
 
 add_subdirectory(compat)
 add_subdirectory(vm-core)
+
+if(NOT MSVC)
+  foreach(_target IN ITEMS bpftime_vm bpftime_ubpf_vm_obj bpftime_llvm_vm_obj)
+    if(TARGET ${_target})
+      target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+    endif()
+  endforeach()
+endif()
 
 #
 # Unit testing setup
