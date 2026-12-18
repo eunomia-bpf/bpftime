@@ -3,95 +3,112 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "bpftime_shm_json.hpp"
 #include "bpftime_shm.hpp"
-#include <ebpf-vm.h>
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
-#include <cstdio>
-#if __linux__
-#include <sys/epoll.h>
-#elif __APPLE__
-#include "bpftime_epoll.h"
-#endif
-#include <unistd.h>
-#include <algorithm>
-#include <cerrno>
-#include <cstring>
-#include <cstdlib>
-#include <fcntl.h>
-#include <string>
-#include <sys/stat.h>
-#include <utility>
-#include <vector>
-#include <variant>
-#include <fstream>
+#include <ebpf-vm.h>
 #include <json.hpp>
-#include "bpftime_shm_json.hpp"
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif
 #include <boost/interprocess/exceptions.hpp>
+#include <cerrno>
 #include <charconv>
-#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <limits>
+#include <map>
 #include <new>
+#include <optional>
 #include <set>
+#include <string>
+#include <sys/stat.h>
 #include <type_traits>
+#include <unistd.h>
+#include <utility>
+#include <variant>
+#include <vector>
 
 using namespace bpftime;
 using json = nlohmann::json;
-using namespace std;
-
-static json bpf_map_attr_to_json(const bpf_map_attr &attr)
-{
-	json j;
-	j["map_type"] = attr.type;
-	j["key_size"] = attr.key_size;
-	j["value_size"] = attr.value_size;
-	j["max_entries"] = attr.max_ents;
-	j["flags"] = attr.flags;
-	j["ifindex"] = attr.ifindex;
-	j["btf_vmlinux_value_type_id"] = attr.btf_vmlinux_value_type_id;
-	j["btf_id"] = attr.btf_id;
-	j["btf_key_type_id"] = attr.btf_key_type_id;
-	j["btf_value_type_id"] = attr.btf_value_type_id;
-	j["map_extra"] = attr.map_extra;
-
-	j["kernel_bpf_map_id"] = attr.kernel_bpf_map_id;
-	return j;
-}
-
-static json
-bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
-{
-	json j;
-	j["type"] = handler.type;
-	if (const auto *data = std::get_if<uprobe_perf_event_data>(&handler.data)) {
-		j["data_type"] = "uprobe_perf_event_data";
-		j["offset"] = data->offset;
-		j["pid"] = data->pid;
-		j["ref_ctr_off"] = data->ref_ctr_off;
-		j["_module_name"] = data->_module_name;
-	} else if (const auto *data =
-			   std::get_if<tracepoint_perf_event_data>(&handler.data)) {
-		j["data_type"] = "tracepoint_perf_event_data";
-		j["pid"] = data->pid;
-		j["tracepoint_id"] = data->tracepoint_id;
-	} else if (auto *data = handler.try_get_software_perf_data()) {
-		j["data_type"] = "software_perf_event_shared_ptr";
-		j["cpu"] = data->cpu;
-		j["config"] = data->config;
-		j["sample_type"] = data->sample_type;
-	}
-
-	return j;
-}
 
 namespace
 {
-// JSON is a portable definition graph, not a live-memory checkpoint.
-// Callers must quiesce the registry until the import completes.
+// Single-source schema for bpf_map_attr JSON export and import. The last
+// argument marks the four fields legacy exports may omit (defaulted to zero).
+template <typename Attr, typename Fn>
+bool visit_map_attr(Attr &&a, Fn &&fn)
+{
+	return fn("map_type", a.type, true) &&
+	       fn("key_size", a.key_size, true) &&
+	       fn("value_size", a.value_size, true) &&
+	       fn("max_entries", a.max_ents, true) &&
+	       fn("flags", a.flags, false) &&
+	       fn("ifindex", a.ifindex, false) &&
+	       fn("btf_vmlinux_value_type_id", a.btf_vmlinux_value_type_id, false) &&
+	       fn("btf_id", a.btf_id, false) &&
+	       fn("btf_key_type_id", a.btf_key_type_id, false) &&
+	       fn("btf_value_type_id", a.btf_value_type_id, false) &&
+	       fn("map_extra", a.map_extra, false) &&
+	       fn("kernel_bpf_map_id", a.kernel_bpf_map_id, false);
+}
+
+bool is_uprobe_type(bpf_event_type t)
+{
+	return t == bpf_event_type::BPF_TYPE_UPROBE ||
+	       t == bpf_event_type::BPF_TYPE_URETPROBE ||
+	       t == bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
+}
+
+// Shared by export and import so the data_type discriminator is defined once.
+const char *perf_data_type(bpf_event_type t)
+{
+	if (is_uprobe_type(t))
+		return "uprobe_perf_event_data";
+	if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
+		return "tracepoint_perf_event_data";
+	if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
+		return "software_perf_event_shared_ptr";
+	return nullptr;
+}
+
+json bpf_map_attr_to_json(const bpf_map_attr &attr)
+{
+	json j;
+	visit_map_attr(attr, [&](const char *k, const auto &v, bool) {
+		j[k] = v;
+		return true;
+	});
+	return j;
+}
+
+json bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
+{
+	json j{ { "type", handler.type } };
+	const auto dt = perf_data_type(static_cast<bpf_event_type>(handler.type));
+	if (const auto *d = std::get_if<uprobe_perf_event_data>(&handler.data)) {
+		j.update({ { "data_type", dt },
+			   { "offset", d->offset }, { "pid", d->pid },
+			   { "ref_ctr_off", d->ref_ctr_off },
+			   { "_module_name", d->_module_name } });
+	} else if (const auto *d =
+			   std::get_if<tracepoint_perf_event_data>(&handler.data)) {
+		j.update({ { "data_type", dt },
+			   { "pid", d->pid }, { "tracepoint_id", d->tracepoint_id } });
+	} else if (auto *d = handler.try_get_software_perf_data()) {
+		j.update({ { "data_type", dt },
+			   { "cpu", d->cpu }, { "config", d->config },
+			   { "sample_type", d->sample_type } });
+	}
+	return j;
+}
+
+// JSON is a portable definition graph, not a live-memory checkpoint; callers
+// must quiesce the registry until the import completes.
 struct parse_error {
 	int code = 0;
 	std::string message;
@@ -106,61 +123,49 @@ struct json_reader {
 		return false;
 	}
 
-	const json *field(const json &object, const char *key)
+	const json *field(const json &obj, const char *key)
 	{
-		if (!object.is_object()) {
-			fail("expected a JSON object");
-			return nullptr;
-		}
-		auto it = object.find(key);
-		if (it == object.end()) {
-			fail(std::string("missing key: ") + key);
-			return nullptr;
-		}
+		if (!obj.is_object())
+			return fail("expected a JSON object"), nullptr;
+		auto it = obj.find(key);
+		if (it == obj.end())
+			return fail(std::string("missing key: ") + key), nullptr;
 		return &(*it);
 	}
 
-	template <typename T> bool integer(const json &value, T &out)
+	template <typename T> bool integer(const json &v, T &out)
 	{
 		static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
-		if (!value.is_number_integer())
+		if (!v.is_number_integer())
 			return fail("expected an integer");
-		if (value.is_number_unsigned()) {
-			auto n = value.get<uint64_t>();
-			if (n > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+		constexpr auto lo = std::numeric_limits<T>::min();
+		constexpr auto hi = std::numeric_limits<T>::max();
+		if (v.is_number_unsigned()) {
+			auto n = v.get<uint64_t>();
+			if (n > static_cast<uint64_t>(hi))
 				return fail("integer is out of range");
 			out = static_cast<T>(n);
 			return true;
 		}
-		auto n = value.get<int64_t>();
+		auto n = v.get<int64_t>();
 		if constexpr (std::is_unsigned_v<T>) {
-			if (n < 0 || static_cast<uint64_t>(n) >
-					     std::numeric_limits<T>::max())
+			if (n < 0 || static_cast<uint64_t>(n) > hi)
 				return fail("integer is out of range");
-		} else if (n < std::numeric_limits<T>::min() ||
-			   n > std::numeric_limits<T>::max()) {
+		} else if (n < lo || n > hi) {
 			return fail("integer is out of range");
 		}
 		out = static_cast<T>(n);
 		return true;
 	}
 
-	template <typename T> bool req(const json &obj, const char *key, T &out)
-	{
-		const json *f = field(obj, key);
-		return f && integer(*f, out);
-	}
-
 	template <typename T>
-	bool opt(const json &obj, const char *key, T def, T &out)
+	bool num(const json &obj, const char *key, T &out, bool required = true)
 	{
 		if (!obj.is_object())
 			return fail("expected a JSON object");
 		auto it = obj.find(key);
-		if (it == obj.end()) {
-			out = def;
-			return true;
-		}
+		if (it == obj.end())
+			return required ? fail(std::string("missing key: ") + key) : true;
 		return integer(*it, out);
 	}
 
@@ -191,13 +196,12 @@ struct json_reader {
 
 	bool descriptor(const std::string &key, int &out)
 	{
-		if (key.empty() || (key.size() > 1 && key[0] == '0') ||
-		    !std::all_of(key.begin(), key.end(),
-				 [](char c) { return c >= '0' && c <= '9'; }))
+		if (key.empty() || key[0] < '0' || key[0] > '9' ||
+		    (key.size() > 1 && key[0] == '0'))
 			return fail("handler key must be a canonical nonnegative decimal fd");
 		int fd = -1;
-		auto res = std::from_chars(key.data(), key.data() + key.size(), fd);
-		if (res.ec != std::errc{} || res.ptr != key.data() + key.size())
+		auto [ptr, ec] = std::from_chars(key.data(), key.data() + key.size(), fd);
+		if (ec != std::errc{} || ptr != key.data() + key.size())
 			return fail("handler fd is out of range");
 		if (fd <= STDERR_FILENO)
 			return fail("handler fd is reserved for standard streams: " + key);
@@ -244,61 +248,73 @@ struct map_definition {
 };
 struct program_definition {
 	std::string name;
-	int type;
+	int type = 0;
 	std::vector<ebpf_inst> insns;
 	std::vector<int> legacy_targets;
 };
 struct perf_definition {
-	int type;
-	bool enabled;
+	int type = 0;
+	bool enabled = false;
 	std::string name;
 	uint64_t offset = 0;
 	size_t ref_ctr_off = 0;
-	int pid = 0;
-	int cpu = 0;
-	int32_t tracepoint_id = 0;
-	int32_t sample_type = 0;
+	int pid = 0, cpu = 0;
+	int32_t tracepoint_id = 0, sample_type = 0;
 	int64_t config = 0;
 };
 struct link_definition {
-	int prog_fd;
-	int target_fd;
+	int prog_fd = 0, target_fd = 0;
 };
 using definition = std::variant<map_definition, program_definition,
 				perf_definition, link_definition>;
 using import_plan = std::map<int, definition>;
 
-// Only implementations owned by the segment can be staged here. Restoration
-// of GPU, kernel-backed and custom maps is a separate compatibility decision.
+enum class key_rule : uint8_t { nonzero, zero, u32, lpm_trie };
+enum class val_rule : uint8_t { nonzero, zero, u32, u64_stride };
+enum class size_rule : uint8_t { none, ringbuf, dense_val, percpu_array, percpu_hash, hash_fixed, bloom };
+
+struct map_spec {
+	bpf_map_type type;
+	key_rule key;
+	val_rule val;
+	size_rule size;
+};
+
+// Only segment-owned implementations are staged here; GPU, kernel-backed and
+// custom maps are a separate compatibility decision.
+constexpr map_spec kImportableMaps[] = {
+	{ bpf_map_type::BPF_MAP_TYPE_HASH, key_rule::nonzero, val_rule::nonzero, size_rule::hash_fixed },
+	{ bpf_map_type::BPF_MAP_TYPE_ARRAY, key_rule::u32, val_rule::nonzero, size_rule::dense_val },
+	{ bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY, key_rule::u32, val_rule::u32, size_rule::none },
+	{ bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH, key_rule::nonzero, val_rule::nonzero, size_rule::percpu_hash },
+	{ bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, key_rule::u32, val_rule::nonzero, size_rule::percpu_array },
+	{ bpf_map_type::BPF_MAP_TYPE_LRU_HASH, key_rule::nonzero, val_rule::nonzero, size_rule::none },
+	{ bpf_map_type::BPF_MAP_TYPE_LPM_TRIE, key_rule::lpm_trie, val_rule::nonzero, size_rule::none },
+	{ bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS, key_rule::u32, val_rule::u32, size_rule::dense_val },
+	{ bpf_map_type::BPF_MAP_TYPE_QUEUE, key_rule::zero, val_rule::nonzero, size_rule::dense_val },
+	{ bpf_map_type::BPF_MAP_TYPE_STACK, key_rule::zero, val_rule::nonzero, size_rule::dense_val },
+	{ bpf_map_type::BPF_MAP_TYPE_RINGBUF, key_rule::zero, val_rule::zero, size_rule::ringbuf },
+	{ bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER, key_rule::zero, val_rule::nonzero, size_rule::bloom },
+#ifdef BPFTIME_BUILD_WITH_LIBBPF
+	{ bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, key_rule::u32, val_rule::u32, size_rule::none },
+	{ bpf_map_type::BPF_MAP_TYPE_STACK_TRACE, key_rule::u32, val_rule::u64_stride, size_rule::none },
+#endif
+};
+
 bool validate_import_map(const bpf_map_attr &attr, json_reader &r)
 {
-	switch (static_cast<bpf_map_type>(attr.type)) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-	case bpf_map_type::BPF_MAP_TYPE_STACK:
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF:
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
-		break;
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
-		break;
-#endif
-	default:
+	const map_spec *spec = nullptr;
+	for (const auto &entry : kImportableMaps)
+		if (entry.type == static_cast<bpf_map_type>(attr.type)) {
+			spec = &entry;
+			break;
+		}
+	if (!spec)
 		return r.fail("map type cannot be restored transactionally by this build: " +
 			      std::to_string(attr.type));
-	}
-	const auto type = static_cast<bpf_map_type>(attr.type);
 	if (attr.max_ents == 0)
 		return r.fail("map max_entries must be positive");
-	if (type == bpf_map_type::BPF_MAP_TYPE_RINGBUF) {
+	if (spec->size == size_rule::ringbuf) {
 		if (attr.key_size || attr.value_size || (attr.max_ents & (attr.max_ents - 1)))
 			return r.fail("ring buffer requires zero key/value sizes and power-of-two capacity");
 		const auto page_size = sysconf(_SC_PAGESIZE);
@@ -309,131 +325,89 @@ bool validate_import_map(const bpf_map_attr &attr, json_reader &r)
 	}
 	if (attr.value_size == 0)
 		return r.fail("map value_size must be positive");
-	const bool no_key = type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
-			    type == bpf_map_type::BPF_MAP_TYPE_STACK ||
-			    type == bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER;
-	if ((no_key && attr.key_size != 0) || (!no_key && attr.key_size == 0))
+	const bool key_ok =
+		spec->key == key_rule::zero ? attr.key_size == 0 :
+		spec->key == key_rule::u32 ? attr.key_size == sizeof(uint32_t) :
+		spec->key == key_rule::lpm_trie ? (attr.key_size > sizeof(uint32_t) && attr.key_size <= sizeof(uint32_t) + 256) :
+		attr.key_size != 0;
+	if (!key_ok)
 		return r.fail("invalid map key_size");
-	if ((type == bpf_map_type::BPF_MAP_TYPE_ARRAY ||
-	     type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY ||
-	     type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY ||
-	     type == bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS ||
-	     type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) &&
-	    attr.key_size != sizeof(uint32_t))
-		return r.fail("array map key_size must be four");
-	if ((type == bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS ||
-	     type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY ||
-	     type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY) &&
-	    attr.value_size != sizeof(uint32_t))
-		return r.fail("fd array map value_size must be four");
-	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE &&
-	    (attr.key_size <= sizeof(uint32_t) || attr.key_size > sizeof(uint32_t) + 256))
-		return r.fail("LPM trie key must include a prefix and 1..256 address bytes");
-	if (type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE &&
-	    (attr.key_size != sizeof(uint32_t) || attr.value_size % sizeof(uint64_t)))
-		return r.fail("stack trace map requires a four-byte key and eight-byte value stride");
-
-	// Check the arithmetic actually used by each implementation, not a
-	// hypothetical dense key/value allocation for every map. Bloom filters,
-	// sparse maps, and lazy kernel wrappers do not allocate max_entries values.
-	uint64_t cpu_count = 1;
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH) {
-		auto count = sysconf(_SC_NPROCESSORS_ONLN);
-		if (count <= 0 || static_cast<uint64_t>(count) > INT_MAX)
-			return r.fail("cannot determine per-CPU map size");
-		cpu_count = static_cast<uint64_t>(count);
-	}
+	const bool val_ok =
+		spec->val == val_rule::u32 ? attr.value_size == sizeof(uint32_t) :
+		spec->val == val_rule::u64_stride ? (attr.value_size % sizeof(uint64_t) == 0) :
+		true;
+	if (!val_ok)
+		return r.fail("invalid map value_size");
 	auto checked_product = [&](uint64_t count, uint64_t stride, uint64_t limit) {
 		return (stride > limit || count > limit / stride) ?
 			       r.fail("map dimensions overflow implementation size arithmetic") :
 			       true;
 	};
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-	case bpf_map_type::BPF_MAP_TYPE_STACK:
+	const bool percpu = spec->size == size_rule::percpu_array ||
+			    spec->size == size_rule::percpu_hash;
+	uint64_t cpus = 1;
+	if (percpu) {
+		auto n = sysconf(_SC_NPROCESSORS_ONLN);
+		if (n <= 0 || static_cast<uint64_t>(n) > std::numeric_limits<int>::max())
+			return r.fail("cannot determine per-CPU map size");
+		cpus = static_cast<uint64_t>(n);
+	}
+	switch (spec->size) {
+	case size_rule::dense_val:
 		return checked_product(attr.max_ents, attr.value_size, UINT32_MAX);
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
-		return checked_product(cpu_count, attr.value_size, UINT32_MAX) &&
-		       checked_product(attr.max_ents, cpu_count * attr.value_size, UINT32_MAX);
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-		return checked_product(cpu_count, attr.value_size, UINT32_MAX);
-	case bpf_map_type::BPF_MAP_TYPE_HASH:
+	case size_rule::percpu_array:
+		return checked_product(cpus, attr.value_size, UINT32_MAX) &&
+		       checked_product(attr.max_ents, cpus * attr.value_size, UINT32_MAX);
+	case size_rule::percpu_hash:
+		return checked_product(cpus, attr.value_size, UINT32_MAX);
+	case size_rule::hash_fixed:
 #ifndef BPFTIME_USE_VAR_HASH_MAP
-		// fix_size_hash_map_impl stores the rounded bucket count as uint32_t.
-		// The largest prime it can represent is 2^32 - 5.
+		// fix_size_hash_map_impl rounds the bucket count up to a uint32_t prime (<= 2^32 - 5).
 		if (attr.max_ents > UINT32_MAX - 4)
 			return r.fail("fixed hash rounded bucket count exceeds uint32_t");
-		// The fixed hash rounds its bucket count up to a prime. Twice the
-		// requested count bounds that rounding without repeating its search.
 		return checked_product(2 * static_cast<uint64_t>(attr.max_ents),
 				       4 + static_cast<uint64_t>(attr.key_size) + attr.value_size,
 				       std::numeric_limits<size_t>::max());
 #else
 		return true;
 #endif
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
+	case size_rule::bloom: {
 		const uint64_t hashes = (attr.map_extra & 0xf) ? (attr.map_extra & 0xf) : 5;
 		return checked_product(attr.max_ents, hashes * 7, std::numeric_limits<size_t>::max());
 	}
 	default:
-		return true; // The remaining constructors use checked containers or lazy state.
+		return true;
 	}
-}
-
-bool decode_map(const json &j, bpf_map_attr &a, json_reader &r)
-{
-	a = bpf_map_attr{};
-	return r.req(j, "map_type", a.type) && r.req(j, "key_size", a.key_size) &&
-	       r.req(j, "value_size", a.value_size) && r.req(j, "max_entries", a.max_ents) &&
-	       r.opt<uint64_t>(j, "flags", 0, a.flags) &&
-	       r.opt<uint32_t>(j, "ifindex", 0, a.ifindex) &&
-	       r.opt<uint32_t>(j, "btf_vmlinux_value_type_id", 0, a.btf_vmlinux_value_type_id) &&
-	       r.opt<uint32_t>(j, "btf_id", 0, a.btf_id) &&
-	       r.opt<uint32_t>(j, "btf_key_type_id", 0, a.btf_key_type_id) &&
-	       r.opt<uint32_t>(j, "btf_value_type_id", 0, a.btf_value_type_id) &&
-	       r.opt<uint64_t>(j, "map_extra", 0, a.map_extra) &&
-	       r.opt<uint32_t>(j, "kernel_bpf_map_id", 0, a.kernel_bpf_map_id);
 }
 
 bool decode_perf(const json &value, const json &a, perf_definition &p,
 		 json_reader &r)
 {
 	p = perf_definition{};
-	if (!r.req(a, "type", p.type) || !r.flag(value, "enabled", p.enabled))
+	if (!r.num(a, "type", p.type) || !r.flag(value, "enabled", p.enabled))
 		return false;
-	const char *expected_data_type;
-	switch (static_cast<bpf_event_type>(p.type)) {
-	case bpf_event_type::BPF_TYPE_UPROBE:
-	case bpf_event_type::BPF_TYPE_URETPROBE:
-	case bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE:
-		expected_data_type = "uprobe_perf_event_data";
-		if (!r.req(a, "pid", p.pid) || !r.req(a, "offset", p.offset) ||
-		    !r.opt<size_t>(a, "ref_ctr_off", 0, p.ref_ctr_off) ||
+	const auto t = static_cast<bpf_event_type>(p.type);
+	const char *expected = perf_data_type(t);
+	if (!expected)
+		return r.fail("unsupported perf event type");
+	if (is_uprobe_type(t)) {
+		if (!r.num(a, "pid", p.pid) || !r.num(a, "offset", p.offset) ||
+		    !r.num(a, "ref_ctr_off", p.ref_ctr_off, false) ||
 		    !r.str(a, "_module_name", p.name))
 			return false;
-		break;
-	case bpf_event_type::PERF_TYPE_TRACEPOINT:
-		expected_data_type = "tracepoint_perf_event_data";
-		if (!r.req(a, "pid", p.pid) || !r.req(a, "tracepoint_id", p.tracepoint_id))
+	} else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT) {
+		if (!r.num(a, "pid", p.pid) || !r.num(a, "tracepoint_id", p.tracepoint_id))
 			return false;
-		break;
-	case bpf_event_type::PERF_TYPE_SOFTWARE:
-		expected_data_type = "software_perf_event_shared_ptr";
-		if (!r.req(a, "cpu", p.cpu) || !r.req(a, "sample_type", p.sample_type) ||
-		    !r.req(a, "config", p.config))
-			return false;
-		break;
-	default:
-		return r.fail("unsupported perf event type");
+	} else if (!r.num(a, "cpu", p.cpu) ||
+		   !r.num(a, "sample_type", p.sample_type) ||
+		   !r.num(a, "config", p.config)) {
+		return false;
 	}
 	if (a.contains("data_type")) {
-		std::string data_type;
-		if (!r.str(a, "data_type", data_type))
+		std::string dt;
+		if (!r.str(a, "data_type", dt))
 			return false;
-		if (data_type != expected_data_type)
+		if (dt != expected)
 			return r.fail("perf event type and data_type disagree");
 	}
 	return true;
@@ -449,25 +423,27 @@ bool decode_handler(const json &value, definition &out, json_reader &r)
 	const json *attr_ptr = r.field(value, "attr");
 	if (!attr_ptr || !attr_ptr->is_object())
 		return attr_ptr ? r.fail("handler attr must be an object") : false;
-	const auto &a = *attr_ptr;
+	const json &a = *attr_ptr;
 	if (type == "bpf_map_handler") {
-		bpf_map_attr attr;
-		std::string name;
-		if (!decode_map(a, attr, r) || !r.str(value, "name", name) ||
-		    !validate_import_map(attr, r))
+		map_definition m{ {}, bpf_map_attr{} };
+		if (!visit_map_attr(m.attr,
+				    [&](const char *k, auto &v, bool req) {
+					    return r.num(a, k, v, req);
+				    }) ||
+		    !r.str(value, "name", m.name) || !validate_import_map(m.attr, r))
 			return false;
-		out = map_definition{ std::move(name), attr };
+		out = std::move(m);
 		return true;
 	}
 	if (type == "bpf_prog_handler") {
 		program_definition p;
 		std::string hex;
 		size_t count = 0;
-		if (!r.str(value, "name", p.name) || !r.req(a, "type", p.type))
+		if (!r.str(value, "name", p.name) || !r.num(a, "type", p.type))
 			return false;
 		if (p.type < 0)
 			return r.fail("program type must be nonnegative");
-		if (!r.str(a, "insns", hex) || !r.req(a, "cnt", count))
+		if (!r.str(a, "insns", hex) || !r.num(a, "cnt", count))
 			return false;
 		if (hex.size() % (2 * sizeof(ebpf_inst)) ||
 		    count != hex.size() / (2 * sizeof(ebpf_inst)))
@@ -499,8 +475,9 @@ bool decode_handler(const json &value, definition &out, json_reader &r)
 		return true;
 	}
 	if (type == "bpf_link_handler") {
-		link_definition link{};
-		if (!r.req(a, "prog_fd", link.prog_fd) || !r.req(a, "target_fd", link.target_fd))
+		link_definition link;
+		if (!r.num(a, "prog_fd", link.prog_fd) ||
+		    !r.num(a, "target_fd", link.target_fd))
 			return false;
 		out = link;
 		return true;
@@ -516,6 +493,7 @@ bool decode_document(const json &document, const handler_manager &manager,
 		return true; // Legacy empty exports used null rather than {}.
 	if (!document.is_object())
 		return r.fail("JSON root must be an fd-keyed object");
+	std::set<std::pair<int, int>> links;
 	for (const auto &[key, value] : document.items()) {
 		int fd = -1;
 		if (!r.descriptor(key, fd))
@@ -529,25 +507,18 @@ bool decode_document(const json &document, const handler_manager &manager,
 			err.message = "handler " + key + ": " + err.message;
 			return false;
 		}
+		if (const auto *l = std::get_if<link_definition>(&def))
+			links.emplace(l->prog_fd, l->target_fd);
 		plan.emplace(fd, std::move(def));
 	}
-	// Reserve explicit ids before translating the old program attach_fds
-	// representation into links. Do not allocate OS fds or duplicate an
-	// explicit link that already represents the same attachment.
-	std::set<std::pair<int, int>> links;
-	for (const auto &[fd, value] : plan)
-		if (const auto *l = std::get_if<link_definition>(&value))
-			links.emplace(l->prog_fd, l->target_fd);
+	// Reserve explicit ids before synthesizing links for legacy attach_fds.
+	int next = STDERR_FILENO + 1;
 	std::vector<std::pair<int, int>> legacy_links;
 	for (const auto &[fd, value] : plan)
 		if (const auto *p = std::get_if<program_definition>(&value))
 			for (int target : p->legacy_targets)
 				if (links.emplace(fd, target).second)
 					legacy_links.emplace_back(fd, target);
-	// Avoid standard handler slots. These are shared IDs, not OS-fd
-	// reservations; unlike open_fake_fd(), this cannot prevent collisions
-	// with ordinary host descriptors in this or another process.
-	int next = STDERR_FILENO + 1;
 	for (auto [prog, target] : legacy_links) {
 		while (static_cast<size_t>(next) < manager.size() &&
 		       (plan.count(next) || manager.is_allocated(next)))
@@ -577,20 +548,83 @@ bool decode_document(const json &document, const handler_manager &manager,
 int fail_import(const char *operation, const char *target,
 		const parse_error &err)
 {
-	if (!err.message.empty()) {
+	if (!err.message.empty())
 		SPDLOG_ERROR("JSON {} {} failed: {}", operation,
 			     target ? target : "(null)", err.message);
-	}
-	// Preserve errno at the outer POSIX -1 boundary for callers/tests
-	// checking ENOMEM on shared-memory exhaustion.
+	// Preserve errno at the outer POSIX -1 boundary for callers checking ENOMEM.
 	errno = err.code ? err.code : EIO;
 	return -1;
+}
+
+int write_and_close(int fd, const std::string &payload)
+{
+	int err = 0;
+	for (std::size_t off = 0; off < payload.size();) {
+		ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			err = n == 0 ? EIO : errno;
+			break;
+		}
+		off += static_cast<std::size_t>(n);
+	}
+	if (::close(fd) != 0 && err == 0)
+		err = errno;
+	return err;
+}
+
+bool export_handler(size_t i, const handler_variant &handler, json &out)
+{
+	if (const auto *p = std::get_if<bpf_prog_handler>(&handler)) {
+		out = { { "type", "bpf_prog_handler" },
+			{ "name", p->name.c_str() },
+			{ "attr", { { "type", p->type },
+				    { "insns", buffer_to_hex_string(
+					      reinterpret_cast<const unsigned char *>(p->insns.data()),
+					      sizeof(ebpf_inst) * p->insns.size()) },
+				    { "cnt", p->insns.size() } } } };
+		SPDLOG_INFO("find prog fd={} name={}", i, p->name);
+		return true;
+	}
+	if (const auto *m = std::get_if<bpf_map_handler>(&handler)) {
+		SPDLOG_INFO("bpf_map_handler name={} found at {}", m->name.c_str(), i);
+		out = { { "type", "bpf_map_handler" },
+			{ "name", m->name.c_str() },
+			{ "attr", bpf_map_attr_to_json(m->attr) } };
+		return true;
+	}
+	if (const auto *pe = std::get_if<bpf_perf_event_handler>(&handler)) {
+		out = { { "type", "bpf_perf_event_handler" },
+			{ "attr", bpf_perf_event_handler_attr_to_json(*pe) },
+			{ "enabled", pe->enabled } };
+		SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
+		return true;
+	}
+	if (const auto *l = std::get_if<bpf_link_handler>(&handler)) {
+		out = { { "type", "bpf_link_handler" },
+			{ "attr", { { "prog_fd", l->prog_id }, { "target_fd", l->attach_target_id } } } };
+		SPDLOG_INFO("bpf_link_handler found at {}, link {} -> {}", i, l->args.prog_fd, l->args.target_fd);
+		return true;
+	}
+	SPDLOG_ERROR("Unsupported handler type {}", handler.index());
+	return false;
+}
+
+template <typename Fn> int with_global_shm(Fn &&fn)
+{
+	if (!bpftime_global_shm_is_initialized()) {
+		SPDLOG_ERROR("Global shared memory is not initialized");
+		errno = ENODEV;
+		return -1;
+	}
+	return fn(shm_holder.global_shared_memory);
 }
 } // namespace
 
 namespace bpftime
 {
-// The only code with access to the segment allocator is the transaction.
+// The only code touching the segment allocator runs inside this transaction.
 // Decoding/validation owns ordinary C++ values and cannot change shared state.
 class shm_json_import {
 	bpftime_shm &shm;
@@ -598,43 +632,25 @@ class shm_json_import {
 	size_t published_count = 0;
 	bool committed = false;
 
-	void discard_handler(int fd)
-	{
-		auto &handlers = shm.manager->handlers;
-		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
-			return;
-		if (auto *map = std::get_if<bpf_map_handler>(&handlers[fd]))
-			map->map_free(shm.segment);
-		handlers[fd] = unused_handler{};
-	}
-	int install_prepared_handlers()
-	{
-		auto &handlers = shm.manager->handlers;
-		for (const auto &[fd, handler] : staged) {
-			if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
-				return -ENOSPC;
-			if (shm.manager->is_allocated(fd))
-				return -EEXIST;
-			if (std::holds_alternative<unused_handler>(handler))
-				return -EINVAL;
-		}
-		for (auto &[fd, handler] : staged) {
-			++published_count;
-			handlers[fd] = std::move(handler);
-		}
-		return 0;
-	}
 public:
 	explicit shm_json_import(bpftime_shm &shm) : shm(shm) {}
 	~shm_json_import()
 	{
+		auto &handlers = shm.manager->handlers;
 		if (!committed)
-			for (size_t i = 0; i < published_count; ++i)
-				discard_handler(staged[i].first);
+			for (size_t i = 0; i < published_count; ++i) {
+				int fd = staged[i].first;
+				if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
+					continue;
+				if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]))
+					m->map_free(shm.segment);
+				handlers[fd] = unused_handler{};
+			}
 		for (auto &[fd, handler] : staged)
-			if (auto *map = std::get_if<bpf_map_handler>(&handler))
-				map->map_free(shm.segment);
+			if (auto *m = std::get_if<bpf_map_handler>(&handler))
+				m->map_free(shm.segment);
 	}
+
 	bool apply(const json &document, parse_error &err)
 	{
 		json_reader r{ err };
@@ -650,15 +666,14 @@ public:
 		for (const auto &[fd, value] : plan) {
 			if (const auto *d = std::get_if<map_definition>(&value)) {
 				staged.emplace_back(fd, bpf_map_handler(fd, d->name.c_str(), shm.segment, d->attr));
-				// Register ownership before map_init: it can allocate an
-				// implementation and then throw allocating its refcount.
-				auto *map = std::get_if<bpf_map_handler>(&staged.back().second);
-				if (!map || map->map_init(shm.segment) < 0)
+				// Register ownership before map_init so partial allocation rolls back on throw.
+				auto *m = std::get_if<bpf_map_handler>(&staged.back().second);
+				if (!m || m->map_init(shm.segment) < 0)
 					return r.fail("failed to initialize map at fd " + std::to_string(fd));
 #ifdef ENABLE_BPFTIME_VERIFIER
 				if (!descriptors)
 					descriptors.emplace(verifier::get_map_descriptors());
-				(*descriptors)[fd] = verifier::BpftimeMapDescriptor{
+				(*descriptors)[fd] = {
 					.original_fd = fd,
 					.type = static_cast<uint32_t>(d->attr.type),
 					.key_size = d->attr.key_size,
@@ -671,24 +686,22 @@ public:
 				staged.emplace_back(fd, bpf_prog_handler(shm.segment, d->insns.data(),
 									 d->insns.size(), d->name.c_str(), d->type));
 			} else if (const auto *d = std::get_if<perf_definition>(&value)) {
-				const auto type = static_cast<bpf_event_type>(d->type);
-				if (type == bpf_event_type::BPF_TYPE_UPROBE ||
-				    type == bpf_event_type::BPF_TYPE_URETPROBE ||
-				    type == bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE) {
-					staged.emplace_back(fd, bpf_perf_event_handler(type, d->offset, d->pid,
+				const auto t = static_cast<bpf_event_type>(d->type);
+				if (is_uprobe_type(t))
+					staged.emplace_back(fd, bpf_perf_event_handler(t, d->offset, d->pid,
 										       d->name.c_str(), shm.segment, d->enabled));
-					if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second))
+				else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
+					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
+				else if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
+					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
+				else
+					return r.fail("unsupported perf event type");
+				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second)) {
+					if (is_uprobe_type(t))
 						if (auto *u = std::get_if<uprobe_perf_event_data>(&h->data))
 							u->ref_ctr_off = d->ref_ctr_off;
-				} else if (type == bpf_event_type::PERF_TYPE_TRACEPOINT) {
-					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
-				} else if (type == bpf_event_type::PERF_TYPE_SOFTWARE) {
-					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
-				} else {
-					return r.fail("unsupported perf event type");
-				}
-				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second))
 					h->enabled = d->enabled;
+				}
 			} else if (const auto *d = std::get_if<link_definition>(&value)) {
 				bpf_link_create_args args{};
 				args.prog_fd = d->prog_fd;
@@ -696,11 +709,16 @@ public:
 				staged.emplace_back(fd, bpf_link_handler(args));
 			}
 		}
-		if (install_prepared_handlers() < 0)
-			return r.fail("handler slots changed before import commit");
+		auto &handlers = shm.manager->handlers;
+		for (const auto &[fd, handler] : staged)
+			if (fd < 0 || static_cast<size_t>(fd) >= handlers.size() ||
+			    shm.manager->is_allocated(fd) || std::holds_alternative<unused_handler>(handler))
+				return r.fail("handler slots changed before import commit");
+		for (auto &[fd, handler] : staged) {
+			++published_count;
+			handlers[fd] = std::move(handler);
+		}
 #ifdef ENABLE_BPFTIME_VERIFIER
-		// This setter prepares a replacement and swaps only after all
-		// allocation succeeds. If it throws, only our new handlers roll back.
 		if (descriptors)
 			verifier::set_map_descriptors(*descriptors);
 #endif
@@ -715,9 +733,7 @@ static int apply_json_import(bpftime_shm &shm, const char *operation,
 	parse_error err;
 	try {
 		shm_json_import transaction(shm);
-		if (!transaction.apply(document, err))
-			return fail_import(operation, target, err);
-		return 0;
+		return transaction.apply(document, err) ? 0 : fail_import(operation, target, err);
 	} catch (const boost::interprocess::bad_alloc &) {
 		err.code = ENOMEM;
 	} catch (const std::bad_alloc &) {
@@ -758,56 +774,9 @@ int bpftime_import_shm_from_json(bpftime_shm &shm, const char *filename)
 	return apply_json_import(shm, "import", filename, document);
 }
 
-} // namespace bpftime
-
-extern "C" int bpftime_import_global_shm_from_json(const char *filename)
+int bpftime_export_shm_to_json(const bpftime_shm &shm, const char *filename)
 {
-	if (!bpftime_global_shm_is_initialized()) {
-		SPDLOG_ERROR("Global shared memory is not initialized");
-		errno = ENODEV;
-		return -1;
-	}
-	return bpftime::bpftime_import_shm_from_json(
-		shm_holder.global_shared_memory, filename);
-}
-
-extern "C" int bpftime_import_shm_handler_from_json(int fd, const char *text)
-{
-	if (!bpftime_global_shm_is_initialized()) {
-		SPDLOG_ERROR("Global shared memory is not initialized");
-		errno = ENODEV;
-		return -1;
-	}
-	return bpftime::bpftime_import_shm_handler_from_json(
-		shm_holder.global_shared_memory, fd, text);
-}
-
-extern "C" int bpftime_export_global_shm_to_json(const char *filename)
-{
-	return bpftime_export_shm_to_json(shm_holder.global_shared_memory,
-					  filename);
-}
-
-// Write every byte of payload, retrying on EINTR and short writes.
-static int write_all(int fd, const std::string &payload)
-{
-	for (std::size_t off = 0; off < payload.size();) {
-		ssize_t n = ::write(fd, payload.data() + off,
-				    payload.size() - off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return n == 0 ? -EIO : -errno;
-		off += static_cast<std::size_t>(n);
-	}
-	return 0;
-}
-
-int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
-					const char *filename)
-{
-	json j;
-	if (filename == nullptr || filename[0] == '\0') {
+	if (!filename || !filename[0]) {
 		SPDLOG_ERROR("Invalid JSON export filename");
 		return -1;
 	}
@@ -816,88 +785,30 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 		SPDLOG_ERROR("No manager found in the shared memory");
 		return -1;
 	}
-	for (std::size_t i = 0; i < manager->size(); i++) {
-		// skip uninitialized handlers
-		if (!manager->is_allocated(i)) {
+	json j;
+	for (std::size_t i = 0; i < manager->size(); ++i) {
+		if (!manager->is_allocated(i))
 			continue;
-		}
-		auto &handler = manager->get_handler(i);
-		// load the bpf prog
-		if (const auto *prog_handler =
-			    std::get_if<bpf_prog_handler>(&handler)) {
-			const ebpf_inst *insns = prog_handler->insns.data();
-			size_t cnt = prog_handler->insns.size();
-			const char *name = prog_handler->name.c_str();
-			// record the prog into json, key is the index of the
-			// prog
-			json attr = { { "type", prog_handler->type },
-				      { "insns",
-					buffer_to_hex_string(
-						(const unsigned char *)insns,
-						sizeof(ebpf_inst) * cnt) },
-				      { "cnt", cnt } };
-			j[std::to_string(i)] =
-				json{ { "type", "bpf_prog_handler" },
-				      { "attr", attr },
-				      { "name", name } };
-			// append attach fds to the json
-			SPDLOG_INFO("find prog fd={} name={}", i,
-				    prog_handler->name);
-		} else if (const auto *map_handler =
-				   std::get_if<bpf_map_handler>(&handler)) {
-			const char *name = map_handler->name.c_str();
-			SPDLOG_INFO("bpf_map_handler name={} found at {}", name,
-				    i);
-			bpf_map_attr attr = map_handler->attr;
-			j[std::to_string(i)] = { { "type", "bpf_map_handler" },
-						 { "name", name },
-						 { "attr", bpf_map_attr_to_json(
-								   attr) } };
-		} else if (const auto *perf_handler =
-				   std::get_if<bpf_perf_event_handler>(
-					   &handler)) {
-			j[std::to_string(i)] = {
-				{ "type", "bpf_perf_event_handler" },
-				{ "attr", bpf_perf_event_handler_attr_to_json(
-						  *perf_handler) },
-				{ "enabled", perf_handler->enabled }
-			};
-			SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
-		} else if (const auto *h =
-				   std::get_if<bpf_link_handler>(&handler)) {
-			j[std::to_string(i)] = {
-				{ "type", "bpf_link_handler" },
-				{ "attr",
-				  { { "prog_fd", h->prog_id },
-				    { "target_fd", h->attach_target_id } } }
-			};
-			SPDLOG_INFO(
-				"bpf_link_handler found at {}，link {} -> {}",
-				i, h->args.prog_fd, h->args.target_fd);
-		} else {
-			SPDLOG_ERROR("Unsupported handler type {}",
-				     handler.index());
+		json entry;
+		if (!export_handler(i, manager->get_handler(i), entry))
 			return -1;
-		}
+		j[std::to_string(i)] = std::move(entry);
 	}
-	// Serialize in memory so a failure never truncates the target.
 	const std::string payload = j.dump(4);
 	// Export through a symlink's target; the link itself must survive.
 	std::string target = filename;
 	bool dangling_link = false;
 	struct stat st {};
 	if (::lstat(filename, &st) == 0 && S_ISLNK(st.st_mode)) {
-		char *rp = ::realpath(filename, nullptr);
-		if (rp)
+		if (char *rp = ::realpath(filename, nullptr)) {
 			target = rp;
-		else if (errno == ENOENT)
+			::free(rp);
+		} else if (errno == ENOENT) {
 			dangling_link = true;
-		else {
-			SPDLOG_ERROR("Failed to resolve {}: {}", filename,
-				     strerror(errno));
+		} else {
+			SPDLOG_ERROR("Failed to resolve {}: {}", filename, strerror(errno));
 			return -1;
 		}
-		::free(rp);
 	}
 	const bool exists = ::stat(filename, &st) == 0;
 	if (exists && S_ISDIR(st.st_mode)) {
@@ -907,17 +818,13 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 	// A FIFO or device cannot be renamed; a dangling link has no snapshot.
 	if (dangling_link || (exists && !S_ISREG(st.st_mode))) {
 		int fd = ::open(target.c_str(),
-				O_WRONLY | O_CLOEXEC |
-					(dangling_link ? O_CREAT : 0),
+				O_WRONLY | O_CLOEXEC | (dangling_link ? O_CREAT : 0),
 				static_cast<mode_t>(0666));
 		if (fd < 0) {
 			SPDLOG_ERROR("open({}): {}", target, strerror(errno));
 			return -1;
 		}
-		int wrc = write_all(fd, payload);
-		int err = wrc < 0 ? -wrc : 0;
-		if (::close(fd) != 0 && err == 0)
-			err = errno;
+		int err = write_and_close(fd, payload);
 		if (err != 0)
 			SPDLOG_ERROR("write({}): {}", target, strerror(err));
 		return err == 0 ? 0 : -1;
@@ -926,12 +833,10 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 	const std::string dir = target.substr(0, target.find_last_of('/') + 1);
 	std::string tmp_path;
 	int fd = -1;
-	for (int attempt = 0; attempt < 64 && fd < 0; attempt++) {
-		tmp_path = dir + ".bpftime-export-" +
-			   std::to_string(::getpid()) + "-" +
-			   std::to_string(attempt);
-		fd = ::open(tmp_path.c_str(),
-			    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+	for (int attempt = 0; attempt < 64 && fd < 0; ++attempt) {
+		tmp_path = dir + ".bpftime-export-" + std::to_string(::getpid()) +
+			   "-" + std::to_string(attempt);
+		fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
 			    static_cast<mode_t>(exists ? 0600 : 0666));
 		if (fd < 0 && errno != EEXIST)
 			break;
@@ -941,13 +846,10 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 		return -1;
 	}
 	int err = (exists && ::fchmod(fd, st.st_mode & 0777) != 0) ? errno : 0;
-	if (err == 0) {
-		int wrc = write_all(fd, payload);
-		if (wrc < 0)
-			err = -wrc;
-	}
-	if (::close(fd) != 0 && err == 0)
-		err = errno;
+	if (err == 0)
+		err = write_and_close(fd, payload);
+	else
+		::close(fd);
 	if (err == 0 && ::rename(tmp_path.c_str(), target.c_str()) == 0)
 		return 0;
 	if (err == 0)
@@ -955,4 +857,24 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 	::unlink(tmp_path.c_str());
 	SPDLOG_ERROR("Export to {} failed: {}", target, strerror(err));
 	return -1;
+}
+} // namespace bpftime
+
+extern "C" int bpftime_import_global_shm_from_json(const char *filename)
+{
+	return with_global_shm([&](bpftime_shm &shm) {
+		return bpftime_import_shm_from_json(shm, filename);
+	});
+}
+
+extern "C" int bpftime_import_shm_handler_from_json(int fd, const char *text)
+{
+	return with_global_shm([&](bpftime_shm &shm) {
+		return bpftime_import_shm_handler_from_json(shm, fd, text);
+	});
+}
+
+extern "C" int bpftime_export_global_shm_to_json(const char *filename)
+{
+	return bpftime_export_shm_to_json(shm_holder.global_shared_memory, filename);
 }
