@@ -865,6 +865,12 @@ void bpftime_shm::drop_local_epoll_state(int fd)
 	}
 	if (local_epoll_count == 0)
 		return;
+	// Epoll entries only name ringbuf map or software perf event fds
+	// (see add_ringbuf_to_epoll / add_software_perf_event_to_epoll), and
+	// both callers run before the slot is cleared, so any other fd (an
+	// ordinary close() by the host) has nothing to drop.
+	if (!is_ringbuf_map_fd(fd) && !is_software_perf_event_handler_fd(fd))
+		return;
 	// Like the kernel, keep a ringbuf registration while another fd still
 	// refers to the same ringbuf: retarget it at that fd.
 	int alias = -1;

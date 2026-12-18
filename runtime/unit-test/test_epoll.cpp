@@ -251,6 +251,60 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 		CHECK(bpftime_epoll_wait(epoll_fd, events.data(),
 					 events.size(), 0) == 0);
 	}
+	SECTION("closing other fds keeps the registrations of an open epoll")
+	{
+		const int epoll_fd = make_epoll();
+		const int ring = make_ringbuf();
+		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(
+				ring, epoll_fd, { .u64 = 7 }) == 0);
+		// A host fd bpftime knows nothing about, and a non-ringbuf map.
+		const int plain = dup(STDERR_FILENO);
+		REQUIRE(plain >= 0);
+		bpftime_close(plain);
+		close(plain);
+		const int array = bpftime_maps_create(
+			-1, "epoll_dup_array",
+			{ .type = BPF_MAP_TYPE_ARRAY,
+			  .key_size = 4,
+			  .value_size = 8,
+			  .max_ents = 1 });
+		REQUIRE(array >= 0);
+		bpftime_close(array);
+		close(array);
+		CHECK(bpftime_is_epoll_handler(epoll_fd) == 1);
+		submit(ring);
+		REQUIRE(bpftime_epoll_wait(epoll_fd, events.data(),
+					   events.size(), 0) == 1);
+		CHECK(events[0].data.u64 == 7);
+	}
+	SECTION("closing a software perf event fd drops its registration")
+	{
+		const int epoll_fd = make_epoll();
+		const int evt = bpftime_add_software_perf_event(0, 0, 0);
+		REQUIRE(evt >= 0);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(
+				evt, 2 * getpagesize()) != nullptr);
+		REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(
+				evt, epoll_fd, { .u64 = 9 }) == 0);
+		const uint64_t payload = 42;
+		REQUIRE(bpftime_perf_event_output(evt, &payload,
+						  sizeof(payload)) == 0);
+		REQUIRE(bpftime_epoll_wait(epoll_fd, events.data(),
+					   events.size(), 0) == 1);
+		bpftime_close(evt);
+		close(evt);
+		// The next software perf event reuses the fd number; it must
+		// not inherit the dropped registration.
+		const int reused = bpftime_add_software_perf_event(0, 0, 0);
+		fds.push_back(reused);
+		REQUIRE(reused == evt);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(
+				reused, 2 * getpagesize()) != nullptr);
+		REQUIRE(bpftime_perf_event_output(reused, &payload,
+						  sizeof(payload)) == 0);
+		CHECK(bpftime_epoll_wait(epoll_fd, events.data(),
+					 events.size(), 0) == 0);
+	}
 	SECTION("dup3 of a map onto an epoll fd ends the epoll instance")
 	{
 		const int epoll_fd = make_epoll();
