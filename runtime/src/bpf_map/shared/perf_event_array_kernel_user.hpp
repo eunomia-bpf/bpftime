@@ -30,7 +30,7 @@ class perf_event_array_kernel_user_impl {
 	uint32_t dummy = 0xffffffff;
 	uint32_t max_ent;
 	int kernel_perf_id;
-	int user_rb_id;
+	int user_rb_id = -1;
 	int pfd = -1;
 	int transporter_prog_fd = -1;
     public:

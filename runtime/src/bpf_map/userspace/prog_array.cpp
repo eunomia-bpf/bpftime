@@ -16,7 +16,6 @@
 #include <bpf_map/userspace/prog_array.hpp>
 #include <cerrno>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 
 #ifndef offsetofend
 #define offsetofend(TYPE, FIELD)                                               \
@@ -137,14 +136,10 @@ constexpr int decode_userspace_prog_fd(int32_t value)
 static thread_local int32_t current_thread_lookup_val = 0;
 
 prog_array_map_impl::prog_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
-	uint32_t value_size, uint32_t max_entries)
+	boost::interprocess::managed_shared_memory &memory, uint32_t,
+	uint32_t, uint32_t max_entries)
 	: data(max_entries, INVALID_ENTRY, memory.get_segment_manager())
 {
-	if (key_size != 4 || value_size != 4) {
-		throw std::runtime_error(
-			"Key size and value size of prog_array must be 4");
-	}
 }
 
 #if __linux__

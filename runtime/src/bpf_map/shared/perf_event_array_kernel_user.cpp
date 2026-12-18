@@ -20,7 +20,6 @@
 #include <memory>
 #include <pthread.h>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 #include <string>
 #include "spdlog/fmt/bin_to_hex.h"
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
@@ -47,9 +46,10 @@ static inline void ensure_user_rb_map_initialized()
 namespace bpftime
 {
 struct user_ringbuffer_wrapper {
-	user_ring_buffer *rb;
-	int user_rb_id;
-	int user_rb_fd;
+	user_ring_buffer *rb = nullptr;
+	int user_rb_id = -1;
+	int user_rb_fd = -1;
+	int init_errno = 0;
 	user_ringbuffer_wrapper(int user_rb_id);
 	~user_ringbuffer_wrapper();
 	void *reserve(uint32_t size);
@@ -58,7 +58,8 @@ struct user_ringbuffer_wrapper {
 
 int perf_event_array_kernel_user_impl::get_user_ringbuf_fd()
 {
-	return ensure_current_map_user_ringbuf()->user_rb_fd;
+	auto *user_rb = ensure_current_map_user_ringbuf();
+	return user_rb ? user_rb->user_rb_fd : -1;
 }
 int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 							       size_t size)
@@ -72,6 +73,8 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 	SPDLOG_DEBUG("Received data output for kernel perf event array {}",
 		     kernel_perf_id);
 	auto user_rb = ensure_current_map_user_ringbuf();
+	if (!user_rb)
+		return -(errno ? errno : EPERM);
 	SPDLOG_DEBUG("User ringbuf ensured: {:x}", (uintptr_t)user_rb);
 	void *mem = user_rb->reserve(size + 8);
 	if (!mem) {
@@ -97,8 +100,7 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 	if (key_size != 4 || value_size != 4) {
 		SPDLOG_ERROR(
 			"Key size and value size of perf_event_array must be 4");
-		throw std::runtime_error(
-			"Key size and value size of perf_event_array must be 4");
+		return;
 	}
 	// Create corresponding user ringbuffer
 	LIBBPF_OPTS(bpf_map_create_opts, user_rb_opts);
@@ -119,45 +121,39 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 	    err < 0) {
 		SPDLOG_ERROR("Failed to get map info for user rb fd {}",
 			     user_rb_fd);
+		close(user_rb_fd);
+		return;
+	}
+	int kernel_perf_fd = bpf_map_get_fd_by_id(kernel_perf_id);
+	pfd = create_intervally_triggered_perf_event(10);
+	transporter_prog_fd =
+		(pfd >= 0 && kernel_perf_fd >= 0) ?
+			create_transporter_prog(user_rb_fd, kernel_perf_fd) :
+			-1;
+	if (kernel_perf_fd >= 0)
+		close(kernel_perf_fd);
+	if (transporter_prog_fd < 0 ||
+	    ioctl(pfd, PERF_EVENT_IOC_SET_BPF, transporter_prog_fd) < 0 ||
+	    ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
+		SPDLOG_ERROR(
+			"Failed to initialize transporter program for shared perf event array id {}, err={}",
+			kernel_perf_id, errno);
+		close(user_rb_fd);
 		return;
 	}
 	user_rb_id = map_info.id;
 	SPDLOG_DEBUG(
-		"Initialized perf_event_array_kernel_user_impl, kernel perf id {}, user ringbuffer id {}, user ringbuffer map type {}",
-		kernel_perf_id, user_rb_id, (int)map_info.type);
-	int &pfd = this->pfd;
-	pfd = create_intervally_triggered_perf_event(10);
-	int kernel_perf_fd = bpf_map_get_fd_by_id(kernel_perf_id);
-
-	int &bpf_fd = this->transporter_prog_fd;
-	bpf_fd = create_transporter_prog(user_rb_fd, kernel_perf_fd);
-
-	if (bpf_fd < 0) {
-		SPDLOG_ERROR(
-			"Unable to create transporter kernel ebpf program for shared perf event");
-		throw std::runtime_error(
-			"Unable to create transporter kernel ebpf program for shared perf event");
-	}
-	int err;
-	err = ioctl(pfd, PERF_EVENT_IOC_SET_BPF, bpf_fd);
-	if (err < 0) {
-		SPDLOG_ERROR("Failed to run PERF_EVENT_IOC_SET_BPF: {}", err);
-		throw std::runtime_error(
-			"Failed to run PERF_EVENT_IOC_SET_BPF");
-	}
-	err = ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0);
-	if (err < 0) {
-		SPDLOG_ERROR("Failed to run PERF_EVENT_IOC_ENABLE: {}", err);
-		throw std::runtime_error("Failed to run PERF_EVENT_IOC_ENABLE");
-	}
-
-	SPDLOG_DEBUG("Attached transporter ebpf program");
+		"Initialized perf_event_array_kernel_user_impl, kernel perf id {}, user ringbuffer id {}",
+		kernel_perf_id, user_rb_id);
 }
 perf_event_array_kernel_user_impl::~perf_event_array_kernel_user_impl()
 {
-	ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
-	close(pfd);
-	close(transporter_prog_fd);
+	if (pfd >= 0) {
+		ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
+		close(pfd);
+	}
+	if (transporter_prog_fd >= 0)
+		close(transporter_prog_fd);
 }
 
 void *perf_event_array_kernel_user_impl::elem_lookup(const void *key)
@@ -226,19 +222,22 @@ int perf_event_array_kernel_user_impl::map_get_next_key(const void *key,
 user_ringbuffer_wrapper *
 perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf()
 {
-	ensure_user_rb_map_initialized();
-	user_ringbuffer_wrapper *result;
-	if (auto itr = user_rb_map->find(kernel_perf_id);
-	    itr != user_rb_map->end()) {
-		result = itr->second.get();
-	} else {
-		auto ptr =
-			std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
-		auto raw_ptr = ptr.get();
-		user_rb_map->emplace(kernel_perf_id, std::move(ptr));
-		result = raw_ptr;
+	if (user_rb_id <= 0) {
+		errno = EPERM;
+		return nullptr;
 	}
-	return result;
+	ensure_user_rb_map_initialized();
+	if (auto itr = user_rb_map->find(kernel_perf_id);
+	    itr != user_rb_map->end())
+		return itr->second.get();
+	auto ptr = std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
+	if (!ptr->rb) {
+		errno = ptr->init_errno ? ptr->init_errno : EPERM;
+		return nullptr;
+	}
+	auto *raw_ptr = ptr.get();
+	user_rb_map->emplace(kernel_perf_id, std::move(ptr));
+	return raw_ptr;
 }
 user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 	: user_rb_id(user_rb_id)
@@ -248,17 +247,20 @@ user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 	SPDLOG_DEBUG("map id {} -> fd {}, user ring buffer", user_rb_id,
 		     user_rb_fd);
 	if (user_rb_fd < 0) {
+		init_errno = errno ? errno : EPERM;
 		SPDLOG_ERROR(
 			"Failed to get user_rb_fd from user_rb_id {}, err={}",
-			user_rb_id, errno);
-		throw std::runtime_error(
-			"Failed to get user_rb_fd from user_rb_id");
+			user_rb_id, init_errno);
+		return;
 	}
-
 	rb = user_ring_buffer__new(user_rb_fd, &opts);
 	if (!rb) {
-		throw std::runtime_error(
-			"Failed to initialize user ringbuffer! This SHOULD NOT Happen.");
+		init_errno = errno ? errno : ENOMEM;
+		close(user_rb_fd);
+		user_rb_fd = -1;
+		SPDLOG_ERROR("Failed to initialize user ringbuffer, err={}",
+			     init_errno);
+		return;
 	}
 	SPDLOG_DEBUG("User ringbuffer wrapper created, fd={}, id={}",
 		     user_rb_fd, user_rb_id);
@@ -266,7 +268,10 @@ user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 
 user_ringbuffer_wrapper::~user_ringbuffer_wrapper()
 {
-	user_ring_buffer__free(rb);
+	if (rb)
+		user_ring_buffer__free(rb);
+	if (user_rb_fd >= 0)
+		close(user_rb_fd);
 }
 void *user_ringbuffer_wrapper::reserve(uint32_t size)
 {
