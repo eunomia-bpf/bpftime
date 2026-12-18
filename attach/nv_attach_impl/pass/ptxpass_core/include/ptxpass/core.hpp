@@ -3,12 +3,15 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "json.hpp"
-#include <fstream>
 namespace ptxpass
 {
 
@@ -47,7 +50,7 @@ class AttachPointMatcher {
 	std::vector<std::regex> excludeRegexes;
 };
 
-// Read entire stdin into a string; throws std::runtime_error on error
+// Read entire stdin into a string; returns empty string on error
 std::string read_all_from_stdin();
 
 // Return true if s is empty or contains only whitespace (space, tab, newlines)
@@ -181,23 +184,96 @@ emit_runtime_response_and_return(const std::string &str, bool modified)
 	return output_json.dump();
 }
 
-static inline pass_config::PassConfig
-load_pass_config_from_file(const std::filesystem::path &path)
+static inline std::optional<pass_config::PassConfig>
+parse_pass_config_from_string(std::string_view raw,
+			      nlohmann::json *raw_json_out = nullptr)
 {
-	pass_config::PassConfig cfg;
-	std::ifstream ifs(path);
-	auto input_json = nlohmann::json::parse(ifs);
-	pass_config::from_json(input_json, cfg);
-	return cfg;
+	auto j = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+	if (j.is_discarded() || !j.is_object())
+		return std::nullopt;
+	pass_config::PassConfig out{};
+	auto str_vec = [](const nlohmann::json &o, const char *k,
+			  std::vector<std::string> &dst) {
+		auto it = o.find(k);
+		if (it == o.end() || !it->is_array())
+			return false;
+		dst.clear();
+		for (const auto &v : *it) {
+			if (!v.is_string())
+				return false;
+			dst.push_back(v.get_ref<const std::string &>());
+		}
+		return true;
+	};
+	if (auto it = j.find("name"); it != j.end() && it->is_string())
+		out.name = it->get_ref<const std::string &>();
+	if (auto it = j.find("description"); it != j.end() && it->is_string())
+		out.description = it->get_ref<const std::string &>();
+	if (auto it = j.find("attach_type");
+	    it != j.end() && it->is_number_integer())
+		out.attach_type = it->get<int>();
+	if (auto it = j.find("attach_points");
+	    it != j.end() && it->is_object()) {
+		if (!str_vec(*it, "includes", out.attach_points.includes) ||
+		    !str_vec(*it, "excludes", out.attach_points.excludes))
+			return std::nullopt;
+	}
+	if (auto it = j.find("parameters"); it != j.end())
+		out.parameters = *it;
+	if (auto it = j.find("validation"); it != j.end())
+		out.validation = *it;
+	if (raw_json_out)
+		*raw_json_out = std::move(j);
+	return out;
 }
 
-static inline runtime_request::RuntimeRequest
-pass_runtime_request_from_string(const std::string &str)
+static inline std::optional<pass_config::PassConfig>
+load_pass_config_from_file(const std::filesystem::path &path)
 {
-	runtime_request::RuntimeRequest runtime_request;
-	auto input_json = nlohmann::json::parse(str);
-	runtime_request::from_json(input_json, runtime_request);
-	return runtime_request;
+	std::ifstream ifs(path);
+	if (!ifs)
+		return std::nullopt;
+	std::string content((std::istreambuf_iterator<char>(ifs)),
+			    std::istreambuf_iterator<char>());
+	return parse_pass_config_from_string(content);
+}
+
+static inline std::optional<runtime_request::RuntimeRequest>
+pass_runtime_request_from_string(std::string_view str)
+{
+	auto j = nlohmann::json::parse(str.begin(), str.end(), nullptr, false);
+	auto in_it = j.is_object() ? j.find("input") : j.end();
+	auto insns_it = j.is_object() ? j.find("ebpf_instructions") : j.end();
+	if (j.is_discarded() || in_it == j.end() || !in_it->is_object() ||
+	    insns_it == j.end() || !insns_it->is_array())
+		return std::nullopt;
+	runtime_request::RuntimeRequest out;
+	auto get_str = [&](const char *k, std::string &dst) {
+		if (auto it = in_it->find(k);
+		    it != in_it->end() && it->is_string())
+			dst = it->get_ref<const std::string &>();
+	};
+	get_str("full_ptx", out.input.full_ptx);
+	get_str("to_patch_kernel", out.input.to_patch_kernel);
+	get_str("global_ebpf_map_info_symbol",
+		out.input.global_ebpf_map_info_symbol);
+	get_str("ebpf_communication_data_symbol",
+		out.input.ebpf_communication_data_symbol);
+	out.ebpf_instructions.reserve(insns_it->size());
+	for (const auto &item : *insns_it) {
+		auto hi = item.is_object() ? item.find("upper_32bit") :
+					     item.end();
+		auto lo = item.is_object() ? item.find("lower_32bit") :
+					     item.end();
+		if (hi == item.end() || !hi->is_number_unsigned() ||
+		    lo == item.end() || !lo->is_number_unsigned())
+			return std::nullopt;
+		EbpfInstructionPair pair;
+		pair.upper_32bit = hi->get<uint32_t>();
+		pair.lower_32bit = lo->get<uint32_t>();
+		out.ebpf_instructions.push_back(pair);
+	}
+	return out;
 }
 } // namespace ptxpass
 

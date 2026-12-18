@@ -6,9 +6,11 @@
 #include "vector_types.h"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <frida-gum.h>
 #include <iterator>
@@ -17,17 +19,8 @@
 #include <vector>
 #include <boost/core/demangle.hpp>
 #include "nv_attach_impl.hpp"
-#include <stdexcept>
 using namespace bpftime;
 using namespace attach;
-
-#define CUDA_DRIVER_CHECK_EXCEPTION(expr, message)                             \
-	do {                                                                   \
-		if (auto err = expr; err != CUDA_SUCCESS) {                    \
-			SPDLOG_ERROR("{}: {}", message, (int)err);             \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (false)
 
 extern "C" {
 
@@ -121,13 +114,11 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 			int dev_index = 0;
 			if (const char *p = getenv("BPFTIME_CUDA_DEVICE");
 			    p && p[0] != '\0') {
-				try {
-					dev_index = std::stoi(std::string(p));
-					if (dev_index < 0)
-						dev_index = 0;
-				} catch (...) {
-					dev_index = 0;
-				}
+				int parsed = 0;
+				const auto [end, ec] = std::from_chars(
+					p, p + std::strlen(p), parsed);
+				if (ec == std::errc{} && parsed >= 0)
+					dev_index = parsed;
 			}
 			CUdevice dev = 0;
 			if (cuDeviceGet(&dev, dev_index) == CUDA_SUCCESS) {
@@ -166,8 +157,13 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 	if (auto itr1 = impl->symbol_address_to_fatbin.find((void *)func);
 	    itr1 != impl->symbol_address_to_fatbin.end()) {
 		const auto &fatbin = *itr1->second;
-		const auto &handle =
-			fatbin.function_addr_to_symbol.at((void *)func);
+		auto handle_itr =
+			fatbin.function_addr_to_symbol.find((void *)func);
+		if (handle_itr == fatbin.function_addr_to_symbol.end()) {
+			return original(func, grid_dim, block_dim, args,
+					shared_mem, stream);
+		}
+		const auto &handle = handle_itr->second;
 		SPDLOG_DEBUG("Launching kernel..");
 		if (auto err = cuLaunchKernel(
 			    handle.func, grid_dim.x, grid_dim.y, grid_dim.z,
@@ -395,25 +391,15 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 	}
 }
 
-// Frida-Gum invokes these listeners through a C frame. A C++ exception
-// escaping across that frame is undefined behavior and surfaces as a glib
-// assertion (SIGTRAP with a core dump), the host crash reported in issue
-// #409. The wrappers contain every failure so the original CUDA runtime
-// call continues untouched when instrumentation cannot proceed.
+// Frida-Gum invokes these listeners through a C frame. The CUDA attach path
+// uses explicit error returns instead of C++ exceptions so instrumentation
+// failures never unwind through Frida-Gum or abort the host runtime call.
 static void example_listener_on_enter(GumInvocationListener *listener,
 				      GumInvocationContext *ic)
 {
-	try {
-		if (ic != nullptr)
-			example_listener_on_enter_impl(ic);
-	} catch (const std::exception &ex) {
-		SPDLOG_ERROR(
-			"CUDA attach on_enter failed, continuing without instrumentation: {}",
-			ex.what());
-	} catch (...) {
-		SPDLOG_ERROR(
-			"CUDA attach on_enter failed with an unknown error, continuing without instrumentation");
-	}
+	(void)listener;
+	if (ic != nullptr)
+		example_listener_on_enter_impl(ic);
 }
 
 static void example_listener_on_leave_impl(GumInvocationContext *ic)
@@ -441,17 +427,9 @@ static void example_listener_on_leave_impl(GumInvocationContext *ic)
 static void example_listener_on_leave(GumInvocationListener *listener,
 				      GumInvocationContext *ic)
 {
-	try {
-		if (ic != nullptr)
-			example_listener_on_leave_impl(ic);
-	} catch (const std::exception &ex) {
-		SPDLOG_ERROR(
-			"CUDA attach on_leave failed, continuing without instrumentation: {}",
-			ex.what());
-	} catch (...) {
-		SPDLOG_ERROR(
-			"CUDA attach on_leave failed with an unknown error, continuing without instrumentation");
-	}
+	(void)listener;
+	if (ic != nullptr)
+		example_listener_on_leave_impl(ic);
 }
 
 static void

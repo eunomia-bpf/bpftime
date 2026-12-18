@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <dlfcn.h>
 #include <iterator>
-#include <stdexcept>
 #include <ptx_pass_config.h>
 #include "ptx_compiler/ptx_compiler.hpp"
 #include <utility>
@@ -22,22 +21,6 @@
 			SPDLOG_ERROR("{}: {}", message, (int)err);             \
 		}                                                              \
 	} while (false)
-#define CUDA_DRIVER_CHECK_EXCEPTION(expr, message)                             \
-	do {                                                                   \
-		if (auto err = expr; err != CUDA_SUCCESS) {                    \
-			SPDLOG_ERROR("{}: {}", message, (int)err);             \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (false)
-#define NVPTXCOMPILER_CHECK_EXCEPTION(x, message)                              \
-	do {                                                                   \
-		nvPTXCompileResult result = x;                                 \
-		if (result != NVPTXCOMPILE_SUCCESS) {                          \
-			SPDLOG_ERROR("error: {} failed with error code {}\n",  \
-				     #x, (int)result);                         \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (0)
 namespace bpftime::attach
 {
 using bpftime::attach::rewrite_ptx_target;
@@ -108,8 +91,13 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 	SPDLOG_INFO("Compiling PTXs with sm_arch {}", sm_arch);
 
 	unsigned major, minor;
-	NVPTXCOMPILER_CHECK_EXCEPTION(nvPTXCompilerGetVersion(&major, &minor),
-				      "Unable to get compiler version");
+	if (nvPTXCompileResult ver_err = nvPTXCompilerGetVersion(&major, &minor);
+	    ver_err != NVPTXCOMPILE_SUCCESS) {
+		SPDLOG_ERROR(
+			"Unable to get nvPTXCompiler version: error code {}",
+			(int)ver_err);
+		return {};
+	}
 	SPDLOG_INFO("Compiler version: {}.{}", major, minor);
 
 	std::map<std::string, std::vector<uint8_t>> compiled_ptx;
@@ -117,7 +105,9 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 	boost::asio::thread_pool pool(std::thread::hardware_concurrency());
 	std::mutex map_lock;
 	for (const auto &[name, ptx_and_trampoline_flag] : patched_ptx) {
-		const auto &ptx = std::get<0>(ptx_and_trampoline_flag);
+		const auto &[ptx, unused_trampoline_flag] =
+			ptx_and_trampoline_flag;
+		(void)unused_trampoline_flag;
 
 			boost::asio::post(
 				pool,
@@ -142,27 +132,29 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 						name);
 					auto compiler = handler.create();
 					if (!compiler) {
-						throw std::runtime_error(
-							"Unable to create nv_attach_impl_ptx_compiler");
+						SPDLOG_ERROR(
+							"Unable to create nv_attach_impl_ptx_compiler for {}",
+							name);
+						return;
 					}
-						std::string gpu_name =
-							"--gpu-name=" + sm_arch;
-							const char *compile_options[] = {
-								gpu_name.c_str(), "--verbose",
-								"-O3"
-							};
-						if (auto err = handler.compile(
-							    compiler, ptx_fixed.c_str(),
-							    compile_options,
-							    std::size(compile_options));
-						    err != 0) {
-							SPDLOG_ERROR(
-								"Unable to compile: {}, error = {}",
-							err,
+					std::string gpu_name =
+						"--gpu-name=" + sm_arch;
+					const char *compile_options[] = {
+						gpu_name.c_str(), "--verbose",
+						"-O3"
+					};
+					if (auto err = handler.compile(
+						    compiler, ptx_fixed.c_str(),
+						    compile_options,
+						    std::size(compile_options));
+					    err != 0) {
+						SPDLOG_ERROR(
+							"Unable to compile {}: {}, error = {}",
+							name, err,
 							handler.get_error_log(
 								compiler));
-						throw std::runtime_error(
-							"Unable to compile");
+						handler.destroy(compiler);
+						return;
 					}
 					SPDLOG_DEBUG(
 						"Info: {}",
@@ -192,19 +184,30 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 	if (ptx_loaded)
 		return;
 	if (impl.shared_mem_ptr == 0) {
-		throw std::runtime_error(
+		SPDLOG_ERROR(
 			"shared_mem_ptr is not initialized before loading PTX");
+		return;
 	}
 	SPDLOG_INFO("Loading & patching current fatbin..");
 
-	auto patched_ptx = *impl.hack_fatbin(original_ptx);
+	auto patched_opt = impl.hack_fatbin(original_ptx);
+	if (!patched_opt) {
+		SPDLOG_ERROR("Failed to patch fatbin PTXs");
+		return;
+	}
+	auto patched_ptx = std::move(*patched_opt);
 
 	auto compiled_ptx = compile_ptxs(impl, patched_ptx);
 
 	for (const auto &[name, ptx_and_trampoline_flag] : patched_ptx) {
-		const auto &ptx = std::get<0>(ptx_and_trampoline_flag);
-		bool added_trampoline = std::get<1>(ptx_and_trampoline_flag);
-		const auto &compiled_elf = compiled_ptx.at(name);
+		const auto &[ptx, added_trampoline] = ptx_and_trampoline_flag;
+		(void)ptx;
+		auto compiled_itr = compiled_ptx.find(name);
+		if (compiled_itr == compiled_ptx.end()) {
+			SPDLOG_ERROR("Missing compiled PTX for {}", name);
+			return;
+		}
+		const auto &compiled_elf = compiled_itr->second;
 		auto sha256_string =
 			sha256(compiled_elf.data(), compiled_elf.size());
 		if (auto itr = module_pool->find(sha256_string);
@@ -234,41 +237,53 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 					     name, (int)err);
 				SPDLOG_ERROR("Info: {}", info_buf);
 				SPDLOG_ERROR("Error: {}", error_buf);
-				throw std::runtime_error(
-					"Unable to compile module");
+				return;
 			}
 			if (added_trampoline) {
+				if (!impl.map_basic_info.has_value()) {
+					SPDLOG_ERROR(
+						"map_basic_info is not initialized before loading trampoline for {}",
+						name);
+					CUDA_DRIVER_CHECK_NO_EXCEPTION(
+						cuModuleUnload(module),
+						"Unable to unload module");
+					return;
+				}
 				CUdeviceptr const_data_ptr, map_basic_info_ptr;
 				size_t const_data_size, map_basic_info_size;
+				SPDLOG_INFO("Copying trampoline data to device");
+				auto cuda_ok = [&](CUresult err, const char *msg) {
+					if (err == CUDA_SUCCESS)
+						return true;
+					SPDLOG_ERROR("{}: {}", msg, (int)err);
+					CUDA_DRIVER_CHECK_NO_EXCEPTION(
+						cuModuleUnload(module),
+						"Unable to unload module");
+					return false;
+				};
+				if (!cuda_ok(cuModuleGetGlobal(&const_data_ptr,
+							       &const_data_size,
+							       module, "constData"),
+					     "Unable to get pointer of constData") ||
+				    !cuda_ok(cuModuleGetGlobal(&map_basic_info_ptr,
+							       &map_basic_info_size,
+							       module, "map_info"),
+					     "Unable to get pointer of map_info") ||
+				    !cuda_ok(cuMemcpyHtoD(const_data_ptr,
+							  &impl.shared_mem_ptr,
+							  const_data_size),
+					     "Unable to copy constData pointer to device") ||
+				    !cuda_ok(cuMemcpyHtoD(map_basic_info_ptr,
+							  impl.map_basic_info->data(),
+							  map_basic_info_size),
+					     "Unable to copy map_info to device")) {
+					return;
+				}
 				SPDLOG_INFO(
-					"Copying trampoline data to device");
-				CUDA_DRIVER_CHECK_EXCEPTION(
-					cuModuleGetGlobal(&const_data_ptr,
-							  &const_data_size,
-							  module, "constData"),
-					"Unable to get pointer of constData");
-				SPDLOG_INFO(
-			"constData symbol device_ptr={:x} size={} shared_mem_ptr={:x}",
-			(uintptr_t)const_data_ptr, const_data_size,
-			(uintptr_t)impl.shared_mem_ptr);
-		CUDA_DRIVER_CHECK_EXCEPTION(
-					cuModuleGetGlobal(&map_basic_info_ptr,
-							  &map_basic_info_size,
-							  module, "map_info"),
-					"Unable to get pointer of map_info");
-				SPDLOG_INFO("map_info symbol device_ptr={:x} size={}",
-			    (uintptr_t)map_basic_info_ptr, map_basic_info_size);
-		CUDA_DRIVER_CHECK_EXCEPTION(
-					cuMemcpyHtoD(const_data_ptr,
-						     &impl.shared_mem_ptr,
-						     const_data_size),
-					"Unable to copy constData pointer to device");
-				CUDA_DRIVER_CHECK_EXCEPTION(
-					cuMemcpyHtoD(map_basic_info_ptr,
-						     impl.map_basic_info->data(),
-						     map_basic_info_size),
-					"Unable to copy constData pointer to device");
-				SPDLOG_INFO("Trampoline data copied");
+					"Trampoline data copied: constData={:x} ({}B) map_info={:x} ({}B) shared_mem_ptr={:x}",
+					(uintptr_t)const_data_ptr, const_data_size,
+					(uintptr_t)map_basic_info_ptr, map_basic_info_size,
+					(uintptr_t)impl.shared_mem_ptr);
 			}
 			auto ptr = std::make_shared<ptx_in_module>(module);
 			module_pool->insert(std::make_pair(sha256_string, ptr));
