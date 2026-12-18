@@ -594,7 +594,6 @@ namespace bpftime
 // Decoding/validation owns ordinary C++ values and cannot change shared state.
 class shm_json_import {
 	bpftime_shm &shm;
-	std::optional<shm_write_window_guard> write_window;
 	std::vector<std::pair<int, handler_variant>> staged;
 	size_t published_count = 0;
 	bool committed = false;
@@ -645,7 +644,6 @@ public:
 		if (!decode_document(document, *shm.manager, plan, err))
 			return false;
 		staged.reserve(plan.size());
-		write_window.emplace(shm);
 #ifdef ENABLE_BPFTIME_VERIFIER
 		std::optional<std::map<int, verifier::BpftimeMapDescriptor>> descriptors;
 #endif

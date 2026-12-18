@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -72,10 +71,6 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 				.max_ents = 2,
 				.flags = 0 }) >= 0);
 
-	// The helpers run inside bpftime_prog_exec, which holds the MPK write
-	// window; calling them directly, the test opens that window itself.
-	std::optional<shm_write_window_guard> shm_window(std::in_place);
-
 	uint32_t key = 7;
 	uint64_t value = 0x1122334455667788ULL;
 	const uint64_t key_arg = (uint64_t)(uintptr_t)&key;
@@ -106,7 +101,6 @@ TEST_CASE("map helpers report the kernel negative errno", "[map_helpers]")
 	REQUIRE(bpftime_map_delete_elem_helper(lru_hash_fd, key_arg, 0, 0, 0) ==
 		0);
 
-	shm_window.reset();
 	bpftime_destroy_global_shm();
 }
 

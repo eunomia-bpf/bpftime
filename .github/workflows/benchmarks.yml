@@ -115,7 +115,6 @@ jobs:
           # syscall/benchmark.py exits early unless it runs as root
           sudo python3 benchmark/syscall/benchmark.py
           sudo build/tools/bpftimetool/bpftimetool remove
-          python3 benchmark/mpk/benchmark.py --iter 3
 
       # microsoft/bpf_performance times map and helper programs through
       # BPF_PROG_TEST_RUN. Its Linux suite runs once on the kernel and once

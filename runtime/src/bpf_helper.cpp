@@ -2204,7 +2204,6 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	}
 	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
 	int real_map_fd = (int)map_raw;
-	shm_write_window_guard shm_window;
 	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
 		return -EINVAL;
 	auto *map_handler = std::get_if<bpf_map_handler>(
