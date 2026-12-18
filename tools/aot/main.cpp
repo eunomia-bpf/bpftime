@@ -55,19 +55,12 @@ int empty_helper() noexcept
 	return 0;
 }
 
-bpftime::bpftime_helper_group create_all_helpers()
+static void register_all_empty_helpers(bpftime::bpftime_prog &prog)
 {
-	bpftime::bpftime_helper_group helper_group;
-	for (int i = 0; i < 1000; i++) {
-		// add empty helpers so that we can be compatible with other use
-		// cases
-		bpftime::bpftime_helper_info info;
-		info.index = i;
-		info.name = "empty_helper";
-		info.fn = empty_helper;
-		helper_group.register_helper(info);
+	for (unsigned i = 0; i < 1000; i++) {
+		prog.bpftime_prog_register_raw_helper(
+			{ i, "empty_helper", empty_helper });
 	}
-	return helper_group;
 }
 
 static int build_ebpf_program(const std::string &ebpf_elf,
@@ -88,8 +81,7 @@ static int build_ebpf_program(const std::string &ebpf_elf,
 		bpftime::bpftime_prog bpftime_prog(
 			(const ebpf_inst *)bpf_program__insns(prog),
 			bpf_program__insn_cnt(prog), name);
-		auto helper_group = create_all_helpers();
-		helper_group.add_helper_group_to_prog(&bpftime_prog);
+		register_all_empty_helpers(bpftime_prog);
 		bpftime_prog.bpftime_prog_load(true);
 		auto vm = bpftime_prog.get_vm();
 		if (!vm || !vm->vm_instance) {
@@ -122,8 +114,7 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 			auto new_prog = bpftime_prog(prog.insns.data(),
 						     prog.insns.size(),
 						     prog.name.c_str());
-			auto helper_group = create_all_helpers();
-			helper_group.add_helper_group_to_prog(&new_prog);
+			register_all_empty_helpers(new_prog);
 			new_prog.bpftime_prog_load(true);
 			auto vm = new_prog.get_vm();
 			if (!vm || !vm->vm_instance) {
