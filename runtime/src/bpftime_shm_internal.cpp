@@ -130,7 +130,6 @@ static __attribute__((destructor(101))) void __destruct_shm()
 	// by an agent instance
 	if (bpftime::shm_holder.global_shared_memory.get_open_type() ==
 	    bpftime::shm_open_type::SHM_OPEN_ONLY) {
-		const int saved_errno = errno;
 		bpftime::attach::process_attach_callbacks_suppressed.store(
 			true, std::memory_order_seq_cst);
 		// Try our best to remove the current pid from alive agent's set
@@ -138,7 +137,6 @@ static __attribute__((destructor(101))) void __destruct_shm()
 		// It doesn't matter if the current pid is not in the set
 		bpftime::shm_holder.global_shared_memory
 			.remove_pid_from_alive_agent_set(self_pid);
-		errno = saved_errno;
 		return;
 	}
 
@@ -676,15 +674,13 @@ int bpftime_shm::open_fake_fd()
 		// the descriptor above fd 2 atomically and release the low
 		// descriptor instead of leaking it like the old dup() loop.
 		int duped = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-		int saved_errno = errno;
+		int err = errno;
 		// Slots below 3 are never allocated in the handler table, so
 		// the interposed close() on this low fd cannot disturb an
 		// existing mocked handler.
 		close(fd);
-		if (duped < 0) {
-			errno = saved_errno;
-			return -saved_errno;
-		}
+		if (duped < 0)
+			return -err;
 		fd = duped;
 	}
 	if (fd < 0) {

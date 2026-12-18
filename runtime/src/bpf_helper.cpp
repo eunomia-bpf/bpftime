@@ -281,10 +281,6 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
-	struct errno_guard {
-		int saved = errno;
-		~errno_guard() { errno = saved; }
-	} preserve_errno;
 	if (size == 0)
 		return true;
 #if __APPLE__
@@ -494,15 +490,13 @@ static inline uint64_t bpftime_splitmix64(uint64_t z) noexcept
 	return z ^ (z >> 31);
 }
 
-// Pure userspace seeding (zero active syscalls, preserving host errno):
+// Pure userspace seeding (zero active syscalls):
 // combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
 // addresses, and a monotonic per-seed sequence counter through SplitMix64.
 static uint64_t bpftime_prng_seed_userspace() noexcept
 {
-	const int saved_errno = errno;
 	struct timespec ts {};
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	errno = saved_errno;
 
 	uint64_t hw = 0;
 #if defined(__x86_64__)
@@ -706,7 +700,6 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 	if (bpftime_identity_atfork_status != 0)
 		return 0;
 	if (bpftime_cgroup_cache_state.load(std::memory_order_acquire) != 2) {
-		const int saved_errno = errno;
 		uint64_t id = read_current_cgroup_id();
 		uint8_t expected = 0;
 		if (bpftime_cgroup_cache_state.compare_exchange_strong(
@@ -719,7 +712,6 @@ static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
 		}
 		// If another caller is still publishing, use our own cold lookup
 		// rather than wait or read an ID that has not been published yet.
-		errno = saved_errno;
 		return id;
 	}
 	return bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
@@ -797,7 +789,6 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 	uint64_t ns_ino =
 		bpftime_cached_pidns_ino.load(std::memory_order_acquire);
 	if (ns_ino == 0) {
-		int saved_errno = errno;
 		struct stat st {};
 		if (stat("/proc/self/ns/pid", &st) == 0 && st.st_ino != 0 &&
 		    (uint64_t)st.st_ino != BPFTIME_PIDNS_INO_UNAVAILABLE) {
@@ -809,7 +800,6 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 		}
 		bpftime_cached_pidns_ino.store(ns_ino,
 					       std::memory_order_release);
-		errno = saved_errno;
 	}
 	if (ns_ino == BPFTIME_PIDNS_INO_UNAVAILABLE || ino != ns_ino ||
 	    dev != bpftime_cached_pidns_dev.load(std::memory_order_relaxed)) {
@@ -1018,9 +1008,7 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	// identity. Refresh copied fields after fork as well as on ordinary
 	// helper calls.
 	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
-		int saved_errno = errno;
 		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-		errno = saved_errno;
 		uint32_t pid = identity, tgid = identity >> 32;
 		if (task_layout.pid >= 0)
 			memcpy(task + task_layout.pid, &pid, sizeof(pid));
@@ -1204,25 +1192,6 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 // Pass those straight through to BPF programs; only legacy backends that still
 // return -1 with errno set (stack_trace_map, GPU maps, and blocking-lock
 // fallbacks) hit the errno fallback below, which disappears once they migrate.
-namespace
-{
-// A BPF map helper runs inside an intercepted host function, so the errno a
-// map backend sets to report its own failure (ENOENT on a miss, E2BIG on a
-// full queue) is not the host's to keep: it becomes the helper's negative
-// return value, and the host thread must see whatever it had before.
-class host_errno_guard {
-	int saved = errno;
-    public:
-	host_errno_guard() = default;
-	~host_errno_guard()
-	{
-		errno = saved;
-	}
-	host_errno_guard(const host_errno_guard &) = delete;
-	host_errno_guard &operator=(const host_errno_guard &) = delete;
-};
-} // namespace
-
 static uint64_t kernel_map_helper_result(long result)
 {
 	if (result >= 0)
@@ -1244,7 +1213,6 @@ static inline int map_helper_fd(uint64_t map)
 uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return (uint64_t)bpftime::shm_holder.global_shared_memory
 		.bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
 }
@@ -1253,7 +1221,6 @@ uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
 					       uint64_t cpu, uint64_t,
 					       uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return (uint64_t)bpftime::shm_holder.global_shared_memory
 		.bpf_map_lookup_percpu_elem(map_helper_fd(map), (void *)key,
 					    cpu > UINT32_MAX ? UINT32_MAX :
@@ -1264,7 +1231,6 @@ uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 					uint64_t value, uint64_t flags,
 					uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
 			map_helper_fd(map), (void *)key, (void *)value, flags,
@@ -1274,7 +1240,6 @@ uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
 uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
 					uint64_t, uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
 			map_helper_fd(map), (void *)key, false));
@@ -1284,7 +1249,6 @@ uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
 				      uint64_t flags, uint64_t,
 				      uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_push_elem(
 			map_helper_fd(map), (void *)value, flags, false));
@@ -1293,7 +1257,6 @@ uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
 uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				     uint64_t, uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_pop_elem(
 			map_helper_fd(map), (void *)value, false));
@@ -1302,7 +1265,6 @@ uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
 uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 				      uint64_t, uint64_t) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	return kernel_map_helper_result(
 		bpftime::shm_holder.global_shared_memory.bpf_map_peek_elem(
 			map_helper_fd(map), (void *)value, false));
@@ -1470,13 +1432,11 @@ uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 			return -EINVAL;
 		n++;
 	}
-	int saved_errno = errno;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 	int ret = snprintf((char *)str, str_size, f, a[0], a[1], a[2], a[3],
 			   a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
 #pragma GCC diagnostic pop
-	errno = saved_errno;
 	return ret < 0 ? -EINVAL : (uint64_t)ret + 1;
 }
 
@@ -1559,7 +1519,6 @@ uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
 uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			       uint64_t data, uint64_t size) noexcept
 {
-	host_errno_guard preserve_host_errno;
 	(void)ctx;
 	(void)flags;
 	int32_t current_cpu = bpftime_get_perf_output_cpu();
@@ -1801,7 +1760,6 @@ bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
 	if (in_push)
 		return false;
 	in_push = true;
-	const int saved_errno = errno;
 	const uint32_t gen = async_tc_fork_gen.load(std::memory_order_relaxed);
 	if (async_tc_atfork != 0 || ti.gen != gen) {
 		ti = { gen, (int)syscall(SYS_getpid), (int)syscall(SYS_gettid),
@@ -1812,7 +1770,6 @@ bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
 	if (slot_idx < 0 ||
 	    ring->slots[slot_idx].ready.load(std::memory_order_relaxed) != 0) {
 		ring->sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
-		errno = saved_errno;
 		in_push = false;
 		return false;
 	}
@@ -1877,7 +1834,6 @@ bool bpftime_try_offload_async_exec(const bpftime_prog *prog,
 	slot.executing = 0;
 	slot.ready.store(1, std::memory_order_release);
 	ring->enqueued.fetch_add(1, std::memory_order_relaxed);
-	errno = saved_errno;
 	in_push = false;
 	return true;
 }
@@ -2095,7 +2051,6 @@ static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
 					 uint64_t, uint64_t) noexcept
 {
 	unsigned node = 0;
-	const int saved_errno = errno;
 	int rc = -1;
 	if (auto fn = bpftime_vdso_getcpu.load(std::memory_order_acquire)) {
 		rc = fn(nullptr, &node, nullptr);
@@ -2104,7 +2059,6 @@ static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
 	}
 	if (rc != 0)
 		node = 0;
-	errno = saved_errno;
 	return node;
 }
 #endif
@@ -2249,23 +2203,22 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 		frame_count -= frames_to_skip;
 	}
 	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
-	const int saved_errno = errno;
 	int real_map_fd = (int)map_raw;
 	shm_write_window_guard shm_window;
 	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
-		return errno = saved_errno, -EINVAL;
+		return -EINVAL;
 	auto *map_handler = std::get_if<bpf_map_handler>(
 		&shm_holder.global_shared_memory.get_handler(real_map_fd));
 	if (map_handler == nullptr)
-		return errno = saved_errno, -EINVAL;
+		return -EINVAL;
 
 	robust_shm_trylock_guard guard(map_handler->get_map_lock());
 	if (!guard.owns_lock())
-		return errno = saved_errno, -EBUSY;
+		return -EBUSY;
 	auto impl = shm_holder.global_shared_memory.try_get_stack_trace_impl(
 		real_map_fd);
 	if (!impl.has_value() || *impl == nullptr)
-		return errno = saved_errno, -EINVAL;
+		return -EINVAL;
 	int ret = (*impl)->fill_stack_trace(frames, frame_count,
 					    flags & BPF_F_REUSE_STACKID,
 					    flags & BPF_F_FAST_STACK_CMP);
@@ -2273,7 +2226,7 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	SPDLOG_DEBUG("Got stackid {}", ret);
 	// Keep negative errno values (e.g. -EEXIST on a collision) intact;
 	// valid stack ids are non-negative and unchanged by the conversion.
-	return errno = saved_errno, ret;
+	return ret;
 }
 
 int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
