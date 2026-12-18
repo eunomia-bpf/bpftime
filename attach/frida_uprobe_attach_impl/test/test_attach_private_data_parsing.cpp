@@ -18,6 +18,24 @@ TEST_CASE("Test illegal parsing")
 			bpftime::attach::frida_attach_private_data>();
 		REQUIRE(priv->initialize_from_string("aaa:") == -EINVAL);
 	}
+	SECTION("Malformed numeric strings return -EINVAL without throwing")
+	{
+		auto priv = std::make_unique<
+			bpftime::attach::frida_attach_private_data>();
+		REQUIRE(priv->initialize_from_string("not-a-number") ==
+			-EINVAL);
+		REQUIRE(priv->initialize_from_string("12abc") == -EINVAL);
+		REQUIRE(priv->initialize_from_string("") == -EINVAL);
+		REQUIRE(priv->initialize_from_string(
+				"99999999999999999999999999") == -EINVAL);
+	}
+	SECTION("Plain decimal addresses still resolve")
+	{
+		auto priv = std::make_unique<
+			bpftime::attach::frida_attach_private_data>();
+		REQUIRE(priv->initialize_from_string("123456") == 0);
+		REQUIRE(priv->addr == 123456);
+	}
 }
 
 #if defined(__linux__)
