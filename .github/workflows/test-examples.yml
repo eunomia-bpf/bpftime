@@ -52,7 +52,7 @@ jobs:
       actions: read
     with:
       hosted: ubuntu-22.04
-      jobs: ${{ github.event_name == 'pull_request' && 6 || 12 }}
+      jobs: ${{ github.event_name == 'pull_request' && 7 || 13 }}
 
   runtime-library:
     runs-on: ubuntu-22.04
@@ -443,3 +443,58 @@ jobs:
           name: otel-ebpf-profiler-logs
           path: example/otel-ebpf-profiler/.run-logs/ci
           if-no-files-found: ignore
+
+  # Unmodified bcc libbpf-tools under bpftime (#1216).
+  # Uprobe tools only, so the job needs no privileged container.
+  libbpf-tools:
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-22.04"') }}
+    needs: [pick-runner, build-runtime]
+    container:
+      image: "manjusakalza/bpftime-base-image:ubuntu-2204"
+      options: --init
+    env:
+      BCC_REF: v0.37.0
+      BPFTIME_LOG_OUTPUT: console
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out unmodified bcc
+        uses: actions/checkout@v4
+        with:
+          repository: iovisor/bcc
+          ref: ${{ env.BCC_REF }}
+          path: bcc
+          submodules: recursive
+      - name: Download prebuilt runtime (with jit)
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-package-jit-ubuntu
+          path: ~/.bpftime
+      - name: Install build dependencies
+        # bpftool's bootstrap build (sign.c) needs the OpenSSL headers.
+        run: apt-get update -y && apt-get install -y libssl-dev
+      - name: Build libbpf-tools
+        run: |
+          chmod +x ~/.bpftime/*
+          LLVM_STRIP=$(command -v llvm-strip || ls /usr/bin/llvm-strip-* /usr/lib/llvm-*/bin/llvm-strip 2>/dev/null | sort -V | tail -n 1)
+          # funclatency awaits BPF_MAP_TYPE_CGROUP_ARRAY support in bpftime.
+          make -C bcc/libbpf-tools -j"$(nproc)" LLVM_STRIP="$LLVM_STRIP" \
+            bashreadline gethostlatency memleak
+      - name: Run libbpf-tools under bpftime
+        shell: bash
+        run: |
+          CLI="$HOME/.bpftime/bpftime -i $HOME/.bpftime"
+          failed=0
+          run_tool() {
+            rm -f /dev/shm/bpftime*
+            echo "::group::$1"
+            timeout -k 30s 10m python3 .github/script/run_example.py --server-only "$2" "$3" "$4" "$CLI" 0 || {
+              echo "::error title=libbpf-tools failed::$1"
+              failed=1
+            }
+            echo "::endgroup::"
+          }
+          run_tool bashreadline "stdbuf -oL bcc/libbpf-tools/bashreadline" "/bin/bash --norc --noprofile -i" ": bpftime-readline-test"
+          run_tool gethostlatency "stdbuf -oL bcc/libbpf-tools/gethostlatency" "getent ahosts localhost" "localhost"
+          run_tool memleak "stdbuf -oL bcc/libbpf-tools/memleak -p 1 1" "getent ahosts localhost" "allocations from stack"
+          rm -f /dev/shm/bpftime*
+          exit "$failed"
