@@ -75,8 +75,7 @@ void *nv_gpu_shared_array_map_impl::elem_lookup(const void *key, int *err_out)
 		     shm_open_type::SHM_OPEN_ONLY &&
 	     agent_cuda_context == nullptr)) {
 		if (err_out)
-			*err_out = server_gpu_shared_mem == 0 ? -ENOMEM :
-								-EINVAL;
+			*err_out = server_gpu_shared_mem ? -EINVAL : -ENOMEM;
 		return nullptr;
 	}
 	auto total_buffer_size = (uint64_t)value_size * max_entries;
@@ -261,14 +260,11 @@ nv_gpu_shared_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 			}
 
 			int env_dev = -1;
-			if (const char *p = getenv("BPFTIME_CUDA_DEVICE");
-			    p && p[0] != '\0') {
+			if (const char *p = getenv("BPFTIME_CUDA_DEVICE"); p) {
 				int v = -1;
 				const char *end = p + std::strlen(p);
-				auto [ptr_end, ec] =
-					std::from_chars(p, end, v);
-				if (ec == std::errc{} && ptr_end == end &&
-				    v >= 0)
+				if (auto [e, ec] = std::from_chars(p, end, v);
+				    ec == std::errc{} && e == end && v >= 0)
 					env_dev = v;
 			}
 			int count = 0;

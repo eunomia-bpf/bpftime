@@ -92,8 +92,7 @@ void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key,
 	auto base = try_initialize_for_agent_and_get_mapped_address();
 	if (base == 0) {
 		if (err_out)
-			*err_out = server_gpu_shared_mem == 0 ? -ENOMEM :
-								-EINVAL;
+			*err_out = server_gpu_shared_mem ? -EINVAL : -ENOMEM;
 		return nullptr;
 	}
 	auto total_buffer_size =

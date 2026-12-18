@@ -24,7 +24,7 @@ class array_map_kernel_gpu_impl {
 
 	void *mmap_ptr;
 
-	bool init_map_fd();
+	int init_map_fd();
 
     public:
 	const static bool should_lock = false;
