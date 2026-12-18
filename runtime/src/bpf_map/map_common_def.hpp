@@ -97,6 +97,10 @@ struct local_gpu_devptr_cache {
 	static constexpr size_t CAPACITY = 256;
 	slot slots[CAPACITY];
 
+	// Mixing the steady clock into the token keeps tokens distinct across
+	// server processes and restarts (the per-process sequence alone would
+	// repeat); the low bit stays clear so even tokens mean "ready" and odd
+	// tokens mean "initializing".
 	static inline std::atomic<uint64_t> seq{ 1 };
 	static uint64_t next_token() noexcept
 	{
@@ -113,15 +117,16 @@ struct local_gpu_devptr_cache {
 		const uint64_t busy_tok = ready_tok | 1ULL;
 		const size_t start =
 			(ready_tok ^ (ready_tok >> 16)) & (CAPACITY - 1);
-		for (size_t i = 0; i < CAPACITY;) {
+		for (size_t i = 0; i < CAPACITY; ++i) {
 			auto &s = slots[(start + i) & (CAPACITY - 1)];
 			uint64_t cur = s.token.load(std::memory_order_acquire);
 			if (cur == ready_tok)
 				return s.devptr.load(std::memory_order_relaxed);
-			if (cur == busy_tok) {
-				sched_yield();
-				continue;
-			}
+			// Another thread is initializing this slot. Injected
+			// hot paths never spin or block: report unavailable so
+			// the caller skips this event and may retry later.
+			if (cur == busy_tok)
+				return 0;
 			if (cur == 0) {
 				if (!s.token.compare_exchange_strong(
 					    cur, busy_tok,
@@ -145,9 +150,10 @@ struct local_gpu_devptr_cache {
 				}
 				return ptr;
 			}
-			++i;
 		}
-		return static_cast<uint64_t>(init_fn());
+		// Fixed-capacity table exhausted: fail non-blockingly instead
+		// of re-running the initializer uncached on every lookup.
+		return 0;
 	}
 };
 inline local_gpu_devptr_cache g_local_gpu_devptr_cache{};

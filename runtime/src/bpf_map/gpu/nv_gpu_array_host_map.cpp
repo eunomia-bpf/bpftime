@@ -9,7 +9,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 #include <unistd.h>
 
 using namespace bpftime;
@@ -34,14 +33,12 @@ nv_gpu_array_host_map_impl::try_initialize_for_agent_and_get_mapped_address()
 				SPDLOG_ERROR(
 					"Unable to convert cpu ptr to gpu ptr: {}",
 					(int)err);
-				throw std::runtime_error(
-					"Unable to convert cpu ptr to gpu ptr");
+				return (CUdeviceptr)0;
 			}
 			if (gpu_ptr == 0) {
 				SPDLOG_ERROR(
 					"Failed to convert CPU pointer to GPU pointer for per-GPU-thread array host map");
-				throw std::runtime_error(
-					"Failed to convert CPU pointer to GPU pointer!");
+				return (CUdeviceptr)0;
 			}
 			SPDLOG_INFO(
 				"Mapped shared memory for GPU access: cpu={:x}, gpu={:x}",

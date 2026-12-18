@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <stdexcept>
 using namespace bpftime;
 
 nv_gpu_ringbuf_map_impl::nv_gpu_ringbuf_map_impl(
@@ -39,8 +38,7 @@ nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 				SPDLOG_ERROR(
 					"Unable to map host ringbuf buffer into device address space, error={}",
 					(int)err);
-				throw std::runtime_error(
-					"Unable to map host ringbuf buffer into device address space");
+				return (CUdeviceptr)0;
 			}
 			SPDLOG_INFO("Mapped GPU memory for gpu ringbuf map: {}",
 				    (uintptr_t)device_ptr);

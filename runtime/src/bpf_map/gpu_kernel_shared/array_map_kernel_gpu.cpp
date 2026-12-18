@@ -250,8 +250,9 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 			shm_holder.global_shared_memory
 				.get_cuda_segment_device_base();
 		if (seg_host_base == 0 || seg_device_base == 0) {
-			throw std::runtime_error(
+			SPDLOG_ERROR(
 				"CUDA shared memory device pointer not initialized");
+			return 0;
 		}
 		const auto host_ptr =
 			reinterpret_cast<uintptr_t>(value_data.data());
@@ -259,8 +260,9 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 			shm_holder.global_shared_memory.get_segment_size();
 		if (host_ptr < seg_host_base ||
 		    host_ptr >= seg_host_base + seg_size) {
-			throw std::runtime_error(
+			SPDLOG_ERROR(
 				"map value buffer is outside the shared memory segment");
+			return 0;
 		}
 		const auto offset = static_cast<intptr_t>(host_ptr) -
 				    static_cast<intptr_t>(seg_host_base);
@@ -268,8 +270,9 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 			static_cast<intptr_t>(seg_device_base) + offset));
 	}
 	if (!init_map_fd() || mmap_ptr == nullptr) {
-		throw std::runtime_error(
+		SPDLOG_ERROR(
 			"Kernel map is not mmap-able (required for kernel-gpu-shared map)");
+		return 0;
 	}
 	return static_cast<CUdeviceptr>(
 		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
@@ -286,8 +289,7 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 				SPDLOG_ERROR(
 					"Unable to register host memory for kernel-gpu-shared map: {}",
 					(int)err);
-				throw std::runtime_error(
-					"Unable to register host memory");
+				return (CUdeviceptr)0;
 			}
 			CUdeviceptr dev_ptr = 0;
 			if (auto err =
@@ -296,8 +298,7 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 				SPDLOG_ERROR(
 					"cuMemHostGetDevicePointer failed for kernel-gpu-shared map host_ptr={:x}: {}",
 					(uintptr_t)mmap_ptr, (int)err);
-				throw std::runtime_error(
-					"Unable to get device pointer for kernel-gpu-shared map");
+				return (CUdeviceptr)0;
 			}
 			atexit(atexit_fn);
 			return dev_ptr;

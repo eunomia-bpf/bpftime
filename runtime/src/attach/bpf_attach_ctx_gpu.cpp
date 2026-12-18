@@ -35,6 +35,12 @@ bpf_attach_ctx::create_map_basic_info(int filled_size)
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 		gpu_buffer = map->get_gpu_map_extra_buffer();
 #endif
+		if (gpu_buffer == nullptr) {
+			SPDLOG_ERROR(
+				"GPU map fd {} has no device buffer; keeping it disabled instead of handing a null buffer to the device",
+				i);
+			continue;
+		}
 		SPDLOG_INFO(
 			"Copying map fd {} to device, key size={}, value size={}, max ent={}, map_type = {}, gpu_buffer = {:x}",
 			i, map->get_key_size(), map->get_value_size(),
