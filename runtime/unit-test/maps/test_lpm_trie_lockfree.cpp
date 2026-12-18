@@ -203,9 +203,9 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 		REQUIRE(trie->elem_update(&k, good.data(), BPF_NOEXIST) == 0);
 	}
 	auto extra = k4(10, 3, 0, 0, 32);
-	errno = 0;
-	REQUIRE(trie->elem_update(&extra, good.data(), BPF_ANY) == -1);
-	REQUIRE(errno == ENOSPC);
+	errno = EDOM;
+	REQUIRE(trie->elem_update(&extra, good.data(), BPF_ANY) == -ENOSPC);
+	REQUIRE(errno == EDOM);
 	for (uint8_t i = 0; i < MAX; ++i) {
 		auto k = k4(10, 2, 0, i, 32);
 		REQUIRE(trie->elem_lookup(&k) != nullptr);

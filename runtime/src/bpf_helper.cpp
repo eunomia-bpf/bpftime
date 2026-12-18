@@ -1165,13 +1165,11 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 #endif
 	return read_current_comm_fallback(buf, size);
 }
-// Userspace map backends report failure the libc way: -1 with the host errno
-// set. The kernel's bpf_map_*_elem helpers report a negative errno in the
-// return value instead, and BPF programs branch on -EEXIST/-ENOENT/-E2BIG.
-// Translate here, at the BPF-helper boundary only: the syscall-facing shims
-// keep the -1 + errno contract. A backend that already returns a specific
-// kernel errno (for example -ENOTSUP from an unsupported operation) passes
-// through unchanged.
+// Converted userspace map backends return negative kernel errno values
+// directly (-EEXIST/-ENOENT/-E2BIG/-ENOTSUP) without touching errno.
+// Pass those straight through to BPF programs; only legacy backends that still
+// return -1 with errno set (stack_trace_map, GPU maps, and blocking-lock
+// fallbacks) hit the errno fallback below, which disappears once they migrate.
 namespace
 {
 // A BPF map helper runs inside an intercepted host function, so the errno a

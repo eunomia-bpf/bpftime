@@ -164,7 +164,6 @@ const bpf_lpm_trie_key *lpm_trie_map_impl::checked_key(const void *key,
 {
 	if (!key) {
 		SPDLOG_ERROR("LPM Trie {} failed: key pointer is nullptr", op);
-		errno = EINVAL;
 		return nullptr;
 	}
 	const auto *lpm_key = static_cast<const bpf_lpm_trie_key *>(key);
@@ -172,7 +171,6 @@ const bpf_lpm_trie_key *lpm_trie_map_impl::checked_key(const void *key,
 		SPDLOG_ERROR(
 			"LPM Trie {} failed: prefixlen ({}) exceeds maximum ({})",
 			op, lpm_key->prefixlen, _max_prefixlen);
-		errno = EINVAL;
 		return nullptr;
 	}
 	return lpm_key;
@@ -222,11 +220,14 @@ uint32_t lpm_trie_map_impl::new_node(const bpf_lpm_trie_key *key,
 	return idx;
 }
 
-void *lpm_trie_map_impl::elem_lookup(const void *key)
+void *lpm_trie_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	const bpf_lpm_trie_key *lpm_key = checked_key(key, "elem_lookup");
-	if (!lpm_key)
+	if (!lpm_key) {
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
+	}
 
 	for (int attempt = 0; attempt < LOOKUP_ATTEMPTS; ++attempt) {
 		const uint64_t tail = _ring_tail.load(std::memory_order_acquire);
@@ -255,7 +256,8 @@ void *lpm_trie_map_impl::elem_lookup(const void *key)
 		if (_ring_head.load(std::memory_order_relaxed) > tail)
 			continue;
 		if (found == NIL) {
-			errno = ENOENT;
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		// The value lives in the node, so distinct keys never alias and
@@ -266,6 +268,8 @@ void *lpm_trie_map_impl::elem_lookup(const void *key)
 	// Freed nodes kept being recycled under the walk: skip like a
 	// contended trylock.
 	shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
+	if (err_out)
+		*err_out = -EBUSY;
 	return nullptr;
 }
 
@@ -289,19 +293,13 @@ long lpm_trie_map_impl::update_locked(const bpf_lpm_trie_key *key,
 	if (idx != NIL && node(idx)->prefixlen == matchlen) {
 		node_hdr *n = node(idx);
 		const bool im = n->flags & FLAG_IM;
-		if (flags == BPF_NOEXIST_FLAG && !im) {
-			errno = EEXIST;
-			return -1;
-		}
-		if (flags == BPF_EXIST_FLAG && im) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (flags == BPF_NOEXIST_FLAG && !im)
+			return -EEXIST;
+		if (flags == BPF_EXIST_FLAG && im)
+			return -ENOENT;
 		if (im && n_entries.load(std::memory_order_relaxed) >=
-				  _max_entries) {
-			errno = ENOSPC;
-			return -1;
-		}
+				  _max_entries)
+			return -ENOSPC;
 		std::memcpy(node_value(idx), value, _value_size);
 		if (im) {
 			n_entries.fetch_add(1, std::memory_order_relaxed);
@@ -310,19 +308,13 @@ long lpm_trie_map_impl::update_locked(const bpf_lpm_trie_key *key,
 		return 0;
 	}
 
-	if (flags == BPF_EXIST_FLAG) {
-		errno = ENOENT;
-		return -1;
-	}
-	if (n_entries.load(std::memory_order_relaxed) >= _max_entries) {
-		errno = ENOSPC;
-		return -1;
-	}
+	if (flags == BPF_EXIST_FLAG)
+		return -ENOENT;
+	if (n_entries.load(std::memory_order_relaxed) >= _max_entries)
+		return -ENOSPC;
 	const uint32_t leaf = new_node(key, key->prefixlen, value);
-	if (leaf == NIL) {
-		errno = ENOMEM;
-		return -1;
-	}
+	if (leaf == NIL)
+		return -ENOMEM;
 	uint32_t top = leaf;
 	if (idx != NIL && matchlen == key->prefixlen) {
 		// The new prefix covers idx: insert it as idx's parent.
@@ -334,8 +326,7 @@ long lpm_trie_map_impl::update_locked(const bpf_lpm_trie_key *key,
 		top = new_node(key, matchlen, nullptr);
 		if (top == NIL) {
 			free_node(leaf);
-			errno = ENOMEM;
-			return -1;
+			return -ENOMEM;
 		}
 		const int bit = extract_bit(key->data, matchlen);
 		__atomic_store_n(&node(top)->child[bit], leaf,
@@ -355,19 +346,17 @@ long lpm_trie_map_impl::elem_update(const void *key, const void *value,
 		SPDLOG_ERROR(
 			"LPM Trie elem_update failed: key ({:p}) or value ({:p}) pointer is nullptr",
 			key, value);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 	if (flags != BPF_ANY_FLAG && flags != BPF_NOEXIST_FLAG &&
 	    flags != BPF_EXIST_FLAG) {
 		SPDLOG_ERROR("LPM Trie elem_update failed: invalid flags ({})",
 			     flags);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 	const bpf_lpm_trie_key *lpm_key = checked_key(key, "elem_update");
 	if (!lpm_key)
-		return -1;
+		return -EINVAL;
 	return with_robust_shm_lock(
 		true, from_syscall, _write_lock,
 		[&]() -> long { return update_locked(lpm_key, value, flags); },
@@ -389,10 +378,8 @@ long lpm_trie_map_impl::delete_locked(const bpf_lpm_trie_key *key)
 		trim = &n->child[extract_bit(key->data, n->prefixlen)];
 	}
 	if (idx == NIL || node(idx)->prefixlen != key->prefixlen ||
-	    matchlen != key->prefixlen || (node(idx)->flags & FLAG_IM)) {
-		errno = ENOENT;
-		return -1;
-	}
+	    matchlen != key->prefixlen || (node(idx)->flags & FLAG_IM))
+		return -ENOENT;
 
 	node_hdr *n = node(idx);
 	if (n->child[0] != NIL && n->child[1] != NIL) {
@@ -421,7 +408,7 @@ long lpm_trie_map_impl::elem_delete(const void *key, bool from_syscall)
 {
 	const bpf_lpm_trie_key *lpm_key = checked_key(key, "elem_delete");
 	if (!lpm_key)
-		return -1;
+		return -EINVAL;
 	return with_robust_shm_lock(
 		true, from_syscall, _write_lock,
 		[&]() -> long { return delete_locked(lpm_key); }, "lpm_trie");
@@ -432,14 +419,11 @@ int lpm_trie_map_impl::map_get_next_key(const void *key, void *next_key)
 	if (!next_key) {
 		SPDLOG_ERROR(
 			"LPM Trie map_get_next_key failed: next_key pointer is nullptr");
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 	// Only the first key is supported: the leftmost real node.
-	if (key || load(&_root) == NIL) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (key || load(&_root) == NIL)
+		return -ENOENT;
 	auto *next_lpm_key = static_cast<bpf_lpm_trie_key *>(next_key);
 	for (int attempt = 0; attempt < LOOKUP_ATTEMPTS; ++attempt) {
 		const uint64_t tail = _ring_tail.load(std::memory_order_acquire);
@@ -461,33 +445,27 @@ int lpm_trie_map_impl::map_get_next_key(const void *key, void *next_key)
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (_ring_head.load(std::memory_order_relaxed) > tail)
 			continue;
-		if (found == NIL) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (found == NIL)
+			return -ENOENT;
 		return 0;
 	}
-	errno = EBUSY;
-	return -1;
+	return -EBUSY;
 }
 
 // These operations are not applicable to LPM Trie
 long lpm_trie_map_impl::map_push_elem(const void *value, uint64_t flags)
 {
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 long lpm_trie_map_impl::map_pop_elem(void *value)
 {
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 long lpm_trie_map_impl::map_peek_elem(void *value)
 {
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 } // namespace bpftime

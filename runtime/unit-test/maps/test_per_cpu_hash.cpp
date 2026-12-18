@@ -127,25 +127,21 @@ TEST_CASE("Per-CPU hash helper flags preserve conditional update semantics",
 	// The common flag validator reserves the high bits for custom operations;
 	// they must not bypass BPF_NOEXIST/BPF_EXIST in the low 32 bits.
 	for (uint64_t custom : { 0ULL, 1ULL << 32 }) {
-		errno = 0;
-		REQUIRE(map.elem_update(&key, &replacement, custom | 1) == -1);
-		REQUIRE(errno == EEXIST);
+		errno = EDOM;
+		REQUIRE(map.elem_update(&key, &replacement, custom | 1) ==
+			-EEXIST);
 		auto *stored = static_cast<uint64_t *>(map.elem_lookup_userspace(&key));
 		REQUIRE(stored != nullptr);
 		REQUIRE(std::equal(values.begin(), values.end(), stored));
-		errno = 0;
-		REQUIRE(map.elem_update(&missing, &replacement, custom | 2) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(map.elem_update(&missing, &replacement, custom | 2) ==
+			-ENOENT);
+		REQUIRE(errno == EDOM);
 	}
-	errno = 0;
-	REQUIRE(map.elem_update(&missing, &replacement, 0) == -1);
-	REQUIRE(errno == E2BIG);
+	REQUIRE(map.elem_update(&missing, &replacement, 0) == -E2BIG);
 	REQUIRE(map.elem_delete(&key) == 0);
 	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
 	REQUIRE(map.elem_lookup(&key) == nullptr);
-	errno = 0;
-	REQUIRE(map.elem_delete(&key) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.elem_delete(&key) == -ENOENT);
 	REQUIRE(map.elem_update(&missing, &replacement, 1) == 0);
 }
 
@@ -162,10 +158,10 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	std::vector<uint64_t> values(ncpu, 0x010203), out(ncpu);
 	uint32_t hot = 1, cold = 2, fresh = 3;
 	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) == 0);
-	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) == -1);
-	REQUIRE(errno == EEXIST);
-	REQUIRE(map.map_update_elem(&fresh, values.data(), BPF_EXIST, true) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) ==
+		-EEXIST);
+	REQUIRE(map.map_update_elem(&fresh, values.data(), BPF_EXIST, true) ==
+		-ENOENT);
 	REQUIRE(map.map_update_elem(&cold, values.data(), BPF_ANY, true) == 0);
 	const uint8_t replacement[3] = {4, 5, 6}, zero[3] = {};
 	ensure_on_certain_cpu<void>(sched_getcpu(), [&] {
@@ -177,9 +173,8 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 		REQUIRE(map.map_lookup_elem(&cold, true) != nullptr);
 		errno = EDOM;
 		REQUIRE(map.map_update_elem(&fresh, replacement, BPF_NOEXIST) == 0);
-		REQUIRE(errno == EDOM);
 		REQUIRE(map.map_lookup_elem(&cold, true) == nullptr);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(errno == EDOM);
 		auto *slots = static_cast<const uint8_t *>(map.map_lookup_elem(&fresh, true));
 		REQUIRE(slots != nullptr);
 		for (size_t i = 0; i < ncpu; ++i)
@@ -188,8 +183,7 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	});
 	REQUIRE(map.map_lookup_and_delete_elem(&hot, out.data(), true) == 0);
 	REQUIRE(map.map_lookup_elem(&hot, true) == nullptr);
-	REQUIRE(map.map_delete_elem(&hot, true) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.map_delete_elem(&hot, true) == -ENOENT);
 	size_t free_memory = mem.get_free_memory();
 	for (uint32_t key = 4; key < 2000; ++key)
 		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY, true) == 0);
@@ -197,8 +191,7 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 	uint32_t key;
 	REQUIRE(map.bpf_map_get_next_key(nullptr, &key, true) == 0);
 	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == 0);
-	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.bpf_map_get_next_key(&key, &key, true) == -ENOENT);
 	map.map_free(mem);
 }
 
@@ -216,16 +209,21 @@ TEST_CASE("LRU per-CPU syscall modes and creation bounds", "[maps][lru_percpu]")
 		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY) == 0);
 		REQUIRE(map.map_lookup_elem(&key) != nullptr);
 		bool readonly = mode == BPF_F_RDONLY;
-		REQUIRE((map.map_lookup_elem(&key, true) != nullptr) == readonly);
-		if (!readonly) REQUIRE(errno == EPERM);
-		REQUIRE(map.bpf_map_get_next_key(nullptr, &next, true) == (readonly ? 0 : -1));
-		if (!readonly) REQUIRE(errno == EPERM);
-		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY, true) == (readonly ? -1 : 0));
-		if (readonly) REQUIRE(errno == EPERM);
-		REQUIRE(map.map_lookup_and_delete_elem(&key, values.data(), true) == -1);
-		REQUIRE(errno == EPERM);
-		REQUIRE(map.map_delete_elem(&key, true) == (readonly ? -1 : 0));
-		if (readonly) REQUIRE(errno == EPERM);
+		int lookup_err = 0;
+		errno = EDOM;
+		REQUIRE((map.map_lookup_elem(&key, true, &lookup_err) !=
+			 nullptr) == readonly);
+		if (!readonly)
+			REQUIRE(lookup_err == -EPERM);
+		REQUIRE(map.bpf_map_get_next_key(nullptr, &next, true) ==
+			(readonly ? 0 : -EPERM));
+		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY,
+					    true) == (readonly ? -EPERM : 0));
+		REQUIRE(map.map_lookup_and_delete_elem(&key, values.data(),
+						       true) == -EPERM);
+		REQUIRE(map.map_delete_elem(&key, true) ==
+			(readonly ? -EPERM : 0));
+		REQUIRE(errno == EDOM);
 		REQUIRE(map.map_update_elem(&key, &value, BPF_ANY) == 0);
 		REQUIRE(map.map_delete_elem(&key) == 0);
 		map.map_free(mem);

@@ -27,7 +27,7 @@ class array_map_of_maps_impl : public array_map_impl {
 	{
 		// Kernel bpf_fd_array_map_update_elem accepts BPF_ANY only.
 		if (flags != 0)
-			return errno = EINVAL, -1;
+			return -EINVAL;
 		return array_map_impl::elem_update(key, value, flags);
 	}
 	void *elem_lookup(const void *key)
@@ -75,7 +75,7 @@ class hash_map_of_maps_impl {
 	{
 		int map_id = 0;
 		if (!map_impl.elem_lookup_copy(key, &map_id))
-			return errno = ENOENT, nullptr;
+			return nullptr;
 		return (void *)((u_int64_t)map_id);
 	}
 	// Slots are recycled after a delete, so copy the id while the slot
@@ -88,7 +88,7 @@ class hash_map_of_maps_impl {
 		// BPF_MAP_LOOKUP_ELEM on HASH_OF_MAPS. The helper path above
 		// sets it for the same reason.
 		if (!map_impl.elem_lookup_copy(key, &snapshot) || snapshot == 0)
-			return errno = ENOENT, nullptr;
+			return nullptr;
 		return &snapshot;
 	}
 	// Only the syscall path writes: the handler rejects helper updates and
@@ -96,7 +96,7 @@ class hash_map_of_maps_impl {
 	long elem_update(const void *key, const void *value, uint64_t flags)
 	{
 		if (flags > 2 /* BPF_EXIST */)
-			return errno = EINVAL, -1;
+			return -EINVAL;
 		return map_impl.upsert(key, value, flags, true, 0, sizeof(int));
 	}
 	long elem_delete(const void *key)

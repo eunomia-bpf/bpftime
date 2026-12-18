@@ -124,11 +124,12 @@ class bpf_map_handler {
 	// * 			the elements contain a spinlock.
 	// *
 	// *	Return
-	// *		Returns zero on success. On error, -1 is returned and
-	// *  		*errno* is set appropriately.
+	// *		Returns pointer to value on success, or nullptr on
+	// *		miss/error (optionally writing a negative error code to
+	// *		*err_out without modifying errno).
 	// *
-	const void *map_lookup_elem(const void *key,
-				    bool from_syscall = false) const;
+	const void *map_lookup_elem(const void *key, bool from_syscall = false,
+				    int *err_out = nullptr) const;
 	// bpf_map_lookup_percpu_elem: the value of key on cpu in a
 	// PERCPU_ARRAY, PERCPU_HASH or LRU_PERCPU_HASH map; nullptr for any
 	// other map type, a missing key or cpu >= the number of CPUs.
@@ -150,11 +151,8 @@ class bpf_map_handler {
 	// Update a spin_lock-ed map element.
 	// *
 	// *	Return
-	// *		Returns zero on success. On error, -1 is returned and
-	// *errno* *		is set appropriately.
-	// *
-	// *		May set *errno* to **EINVAL**, **EPERM**, **ENOMEM**,
-	// *		**E2BIG**, **EEXIST**, or **ENOENT**.
+	// *		Returns zero on success, or a negative error code
+	// *		(-EINVAL, -EPERM, -ENOMEM, -E2BIG, -EEXIST, -ENOENT).
 	// *
 	// *		**E2BIG**
 	// *			The number of elements in the map reached the
@@ -172,8 +170,7 @@ class bpf_map_handler {
 	// *		Look up and delete an element by key in a specified map.
 	// *
 	// *	Return
-	// *		Returns zero on success. On error, -1 is returned and
-	// *errno* *		is set appropriately.
+	// *		Returns zero on success, or a negative error code.
 	long map_delete_elem(const void *key, bool from_syscall = false) const;
 	// * BPF_MAP_GET_NEXT_KEY
 	// *	Description
@@ -182,8 +179,8 @@ class bpf_map_handler {
 	// *		all elements in the map.
 	// *
 	// *	Return
-	// *		Returns zero on success. On error, -1 is returned and
-	// *		*errno* is set appropriately.
+	// *		Returns zero on success, or a negative error code
+	// *		(-ENOENT after the last key, -EINVAL, -EPERM, -EBUSY).
 	// *
 	// *		The following cases can be used to iterate over all
 	// *		elements of the map:
@@ -193,10 +190,7 @@ class bpf_map_handler {
 	// *		element.  If *key* is found, the operation returns zero
 	// *		and sets the *next_key* pointer to the key of the
 	// *		next element. * If *key* is the last element, returns
-	// *		-1 and *errno* is set to **ENOENT**.
-	// *
-	// *		May set *errno* to **ENOMEM**, **EFAULT**, **EPERM**, or
-	// *		**EINVAL** on error.
+	// *		-ENOENT.
 	// *
 	int bpf_map_get_next_key(const void *key, void *next_key,
 				 bool from_syscall = false) const;

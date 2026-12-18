@@ -73,7 +73,7 @@ double measure_false_positive_rate(managed_shared_memory &shm,
 		if (rc == 0)
 			++false_positives;
 		else
-			REQUIRE(rc == -1);
+			REQUIRE(rc == -ENOENT);
 	}
 	return static_cast<double>(false_positives) / n_probe;
 }
@@ -124,7 +124,7 @@ TEST_CASE("Bloom Filter Basic Operations", "[bloom_filter][basic]")
 		REQUIRE(bf.map_peek_elem(&v1) == 0);
 		REQUIRE(bf.map_peek_elem(&v2) == 0);
 		int rc = bf.map_peek_elem(&v3);
-		REQUIRE((rc == 0 || rc == -1));
+		REQUIRE((rc == 0 || rc == -ENOENT));
 	}
 
 	SECTION("elem_update Interface")
@@ -139,41 +139,28 @@ TEST_CASE("Bloom Filter Basic Operations", "[bloom_filter][basic]")
 	SECTION("Invalid Operations")
 	{
 		int v = 123;
-		errno = 0;
-		REQUIRE(bf.map_push_elem(nullptr, BPF_ANY) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(bf.map_peek_elem(nullptr) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(bf.elem_update(nullptr, nullptr, BPF_ANY) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(bf.map_push_elem(&v, BPF_EXIST) == -1);
-		REQUIRE(errno == EINVAL);
-		errno = 0;
-		REQUIRE(bf.elem_update(nullptr, &v, BPF_EXIST) == -1);
-		REQUIRE(errno == EINVAL);
+		errno = EDOM;
+		REQUIRE(bf.map_push_elem(nullptr, BPF_ANY) == -EINVAL);
+		REQUIRE(bf.map_peek_elem(nullptr) == -EINVAL);
+		REQUIRE(bf.elem_update(nullptr, nullptr, BPF_ANY) == -EINVAL);
+		REQUIRE(bf.map_push_elem(&v, BPF_EXIST) == -EINVAL);
+		REQUIRE(bf.elem_update(nullptr, &v, BPF_EXIST) == -EINVAL);
+		REQUIRE(errno == EDOM);
 	}
 
 	SECTION("Unsupported Operations")
 	{
-		int v = 123, next_key = 0;
-		errno = 0;
-		REQUIRE(bf.elem_delete(nullptr) == -1);
-		REQUIRE(errno == EOPNOTSUPP);
-		errno = 0;
-		REQUIRE(bf.map_pop_elem(&v) == -1);
-		REQUIRE(errno == EOPNOTSUPP);
-		errno = 0;
-		REQUIRE(bf.map_get_next_key(nullptr, &next_key) == -1);
-		REQUIRE(errno == EOPNOTSUPP);
-		errno = 0;
-		REQUIRE(bf.elem_lookup(nullptr) == nullptr);
-		REQUIRE(errno == EOPNOTSUPP);
-		errno = 0;
-		REQUIRE(bf.elem_lookup(&v) == nullptr);
-		REQUIRE(errno == EOPNOTSUPP);
+		int v = 123, next_key = 0, err = 0;
+		errno = EDOM;
+		REQUIRE(bf.elem_delete(nullptr) == -EOPNOTSUPP);
+		REQUIRE(bf.map_pop_elem(&v) == -EOPNOTSUPP);
+		REQUIRE(bf.map_get_next_key(nullptr, &next_key) == -EOPNOTSUPP);
+		REQUIRE(bf.elem_lookup(nullptr, &err) == nullptr);
+		REQUIRE(err == -EOPNOTSUPP);
+		err = 0;
+		REQUIRE(bf.elem_lookup(&v, &err) == nullptr);
+		REQUIRE(err == -EOPNOTSUPP);
+		REQUIRE(errno == EDOM);
 	}
 }
 

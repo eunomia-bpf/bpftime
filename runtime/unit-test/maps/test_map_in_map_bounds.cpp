@@ -37,9 +37,9 @@ TEST_CASE("Array-of-maps rejects out-of-range lookup keys",
 	array_map_of_maps_impl map(segment, 2);
 
 	uint32_t invalid_key = 2;
-	errno = 0;
+	errno = EDOM;
 	REQUIRE(map.elem_lookup(&invalid_key) == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(errno == EDOM);
 }
 
 TEST_CASE("Hash-of-maps stores inner map descriptors",
@@ -60,7 +60,6 @@ TEST_CASE("Hash-of-maps stores inner map descriptors",
 	REQUIRE(next_key == key);
 	REQUIRE(map.elem_delete(&key) == 0);
 	REQUIRE(map.elem_lookup(&key) == nullptr);
-	REQUIRE(errno == ENOENT);
 }
 
 TEST_CASE("Array-of-maps syscall lookup returns null for empty slot",
@@ -108,9 +107,9 @@ TEST_CASE("Array-of-maps updates accept only BPF_ANY",
 	for (uint64_t flags : invalid_flags) {
 		INFO("update flags=" << flags);
 		REQUIRE(map.elem_update(&key, &replacement, 0) == 0);
-		errno = 0;
-		CHECK(map.elem_update(&key, &first, flags) == -1);
-		CHECK(errno == EINVAL);
+		errno = EDOM;
+		CHECK(map.elem_update(&key, &first, flags) == -EINVAL);
+		CHECK(errno == EDOM);
 		CHECK(map.elem_lookup(&key) == reinterpret_cast<void *>(23));
 	}
 }
@@ -125,24 +124,21 @@ TEST_CASE("Hash-of-maps syscall lookup rejects zero inner fd",
 	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);
 
 	uint32_t key = 7;
-	// Missing key: underlying lookup returns nullptr and reports ENOENT, so
-	// the syscall layer does not have to guess.
-	errno = 0;
+	// Missing key returns nullptr without mutating errno; the syscall
+	// boundary maps nullptr to ENOENT.
+	errno = EDOM;
 	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(errno == EDOM);
 
 	// Explicitly stored zero must also be rejected (exercises the *stored==0
-	// branch, distinct from the nullptr branch above), with the same errno.
+	// branch, distinct from the nullptr branch above).
 	int zero_fd = 0;
 	REQUIRE(map.elem_update(&key, &zero_fd, 0) == 0);
-	errno = 0;
 	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
-	REQUIRE(errno == ENOENT);
 
 	uint32_t missing_key = 9;
-	errno = 0;
 	REQUIRE(map.elem_lookup_userspace(&missing_key) == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(errno == EDOM);
 
 	int inner_fd = 17;
 	REQUIRE(map.elem_update(&key, &inner_fd, 0) == 0);

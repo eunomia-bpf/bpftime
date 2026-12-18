@@ -112,12 +112,12 @@ TEST_CASE("LRU Hash Map Basic Operations", "[lru_hash][basic]")
 		REQUIRE(result != nullptr);
 		REQUIRE(*(uint64_t *)result == 0);
 
-		// Verify untouched key=1 was evicted and lookup sets ENOENT
+		// Verify untouched key=1 was evicted without mutating errno
 		uint32_t evicted_key = 1;
-		errno = 0;
+		errno = EDOM;
 		result = lru_map.elem_lookup(&evicted_key);
 		REQUIRE(result == nullptr);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(errno == EDOM);
 	}
 
 	SECTION("Update and Delete Operations")
@@ -139,15 +139,13 @@ TEST_CASE("LRU Hash Map Basic Operations", "[lru_hash][basic]")
 		// Delete element
 		REQUIRE(lru_map.elem_delete(&key) == 0);
 
-		errno = 0;
+		errno = EDOM;
 		result = lru_map.elem_lookup(&key);
 		REQUIRE(result == nullptr);
-		REQUIRE(errno == ENOENT);
 
-		// Deleting again should fail
-		errno = 0;
-		REQUIRE(lru_map.elem_delete(&key) == -1);
-		REQUIRE(errno == ENOENT);
+		// Deleting again should fail with -ENOENT
+		REQUIRE(lru_map.elem_delete(&key) == -ENOENT);
+		REQUIRE(errno == EDOM);
 	}
 }
 
@@ -174,10 +172,9 @@ TEST_CASE("LRU Hash Map Update Flags", "[lru_hash][flags]")
 		REQUIRE(result != nullptr);
 		REQUIRE(*(uint64_t *)result == value1);
 
-		// Re-inserting the same key should fail
-		errno = 0;
-		REQUIRE(lru_map.elem_update(&key, &value2, BPF_NOEXIST) == -1);
-		REQUIRE(errno == EEXIST);
+		// Re-inserting the same key should fail with -EEXIST
+		REQUIRE(lru_map.elem_update(&key, &value2, BPF_NOEXIST) ==
+			-EEXIST);
 	}
 
 	SECTION("BPF_EXIST flag tests")
@@ -195,10 +192,9 @@ TEST_CASE("LRU Hash Map Update Flags", "[lru_hash][flags]")
 		// Delete element
 		REQUIRE(lru_map.elem_delete(&key) == 0);
 
-		// Using BPF_EXIST on a non-existent key should fail
-		errno = 0;
-		REQUIRE(lru_map.elem_update(&key, &value1, BPF_EXIST) == -1);
-		REQUIRE(errno == ENOENT);
+		// Using BPF_EXIST on a non-existent key should fail with -ENOENT
+		REQUIRE(lru_map.elem_update(&key, &value1, BPF_EXIST) ==
+			-ENOENT);
 	}
 
 	SECTION("BPF_ANY flag tests")
@@ -302,11 +298,10 @@ TEST_CASE("LRU Hash Map Iteration", "[lru_hash][iterator]")
 
 	SECTION("Iterate all keys with map_get_next_key")
 	{
-		// empty map: first next should fail
+		// empty map: first next should fail with -ENOENT
 		uint32_t next_key = 0;
-		errno = 0;
-		REQUIRE(lru_map.map_get_next_key(nullptr, &next_key) == -1);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(lru_map.map_get_next_key(nullptr, &next_key) ==
+			-ENOENT);
 
 		// fill some keys
 		uint32_t keys[] = { 10, 20, 30, 40 };
@@ -324,7 +319,7 @@ TEST_CASE("LRU Hash Map Iteration", "[lru_hash][iterator]")
 			visited.insert(cur);
 			ret = lru_map.map_get_next_key(&cur, &cur);
 		}
-		REQUIRE(errno == ENOENT);
+		REQUIRE(ret == -ENOENT);
 
 		// verify all inserted keys visited (order unspecified)
 		for (auto k : keys)
@@ -432,9 +427,10 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 		REQUIRE(m->get_elem_count() == cap);
 		uint32_t extra = (uint32_t)cap;
 		uint64_t good = 42;
-		errno = 0;
-		REQUIRE(m->upsert(&extra, &good, 0, true, 0, val_sz) == -1);
-		REQUIRE(errno == ENOMEM);
+		errno = EDOM;
+		REQUIRE(m->upsert(&extra, &good, 0, true, 0, val_sz) ==
+			-ENOMEM);
+		REQUIRE(errno == EDOM);
 		REQUIRE(munmap(buf, val_sz) == 0);
 	}
 }

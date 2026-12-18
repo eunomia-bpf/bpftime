@@ -78,12 +78,8 @@ static inline bool check_update_flags(uint64_t flags)
 	// Allow custom bpftime ops in the high 32 bits; validate only low 32
 	// bits
 	uint64_t base_flags = flags & 0xFFFFFFFFULL;
-	if (base_flags != 0 /*BPF_ANY*/ && base_flags != 1 /*BPF_NOEXIST*/ &&
-	    base_flags != 2 /*BPF_EXIST*/) {
-		errno = EINVAL;
-		return false;
-	}
-	return true;
+	return base_flags == 0 /*BPF_ANY*/ || base_flags == 1 /*BPF_NOEXIST*/ ||
+	       base_flags == 2 /*BPF_EXIST*/;
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 // Trivially destructible lock-free .bss cache keyed by per-instance SHM
