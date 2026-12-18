@@ -8,7 +8,6 @@
 #include <cstddef>
 
 #if defined(BPFTIME_ENABLE_GDRCOPY)
-#include <array>
 #include <atomic>
 #include <dlfcn.h>
 #include <type_traits>
@@ -26,7 +25,7 @@ using gdr_mh_t = detail::gdr_mh_t;
 using gdr_info_t = detail::gdr_info_t;
 constexpr uint32_t kGdrPinDefaultFlags = detail::kGdrPinDefaultFlags;
 
-constexpr std::array<const char *, 2> kGdrcopyLibraryNames = {
+constexpr const char *kGdrcopyLibraryNames[] = {
 	"libgdrapi.so",
 	"libgdrapi.so.2",
 };
@@ -35,7 +34,8 @@ constexpr std::array<const char *, 2> kGdrcopyLibraryNames = {
 // binaries can still run on systems without GDRCopy installed.
 struct gdrcopy_function_table {
 	void *lib_handle = nullptr;
-	bool initialized = false;
+	// 0 = uninitialized, 1 = loading, 2 = ready, 3 = unavailable
+	std::atomic<uint8_t> init_state{ 0 };
 
 	gdr_t (*gdr_open_fn)() = nullptr;
 	int (*gdr_close_fn)(gdr_t) = nullptr;
@@ -50,19 +50,23 @@ struct gdrcopy_function_table {
 	int (*gdr_copy_from_mapping_fn)(gdr_mh_t, void *, const void *,
 					size_t) = nullptr;
 };
-
-gdrcopy_function_table &get_gdrcopy_table()
-{
-	static gdrcopy_function_table function_table;
-	return function_table;
-}
+static_assert(std::is_trivially_destructible_v<gdrcopy_function_table>);
+static gdrcopy_function_table g_gdrcopy_table;
 
 bool ensure_gdrcopy_symbols_loaded(gdrcopy_function_table &function_table,
 				   const char *map_type_name)
 {
-	if (function_table.initialized) {
-		return function_table.lib_handle != nullptr;
-	}
+	const uint8_t cur =
+		function_table.init_state.load(std::memory_order_acquire);
+	if (cur == 2)
+		return true;
+	if (cur != 0)
+		return false;
+	uint8_t expected = 0;
+	if (!function_table.init_state.compare_exchange_strong(
+		    expected, 1, std::memory_order_acq_rel,
+		    std::memory_order_acquire))
+		return expected == 2;
 
 	for (const char *library_name : kGdrcopyLibraryNames) {
 		function_table.lib_handle =
@@ -76,7 +80,7 @@ bool ensure_gdrcopy_symbols_loaded(gdrcopy_function_table &function_table,
 		SPDLOG_INFO(
 			"GDRCopy requested for {} but libgdrapi.so is not available; falling back to cuMemcpy",
 			map_type_name);
-		function_table.initialized = true;
+		function_table.init_state.store(3, std::memory_order_release);
 		return false;
 	}
 
@@ -112,11 +116,11 @@ bool ensure_gdrcopy_symbols_loaded(gdrcopy_function_table &function_table,
 			"libgdrapi.so found but some required symbols are missing; disabling GDRCopy fast-path");
 		dlclose(function_table.lib_handle);
 		function_table.lib_handle = nullptr;
-		function_table.initialized = true;
+		function_table.init_state.store(3, std::memory_order_release);
 		return false;
 	}
 
-	function_table.initialized = true;
+	function_table.init_state.store(2, std::memory_order_release);
 	return true;
 }
 
@@ -128,96 +132,116 @@ struct gdrcopy_mapping_state {
 	gdr_mh_t gdr_memory_handle{};
 	void *mapped_bar_address = nullptr;
 	uint8_t *mapped_cpu_base = nullptr;
+	uint64_t total_buffer_size = 0;
 };
 
 // Fixed-capacity .bss slot table (one entry per GPU map, keyed by owner
-// pointer): lock-free single-writer publication, no mutex or heap use. A full
-// table or in-flight slot fails open to the cuMemcpy fallback.
-enum gdrcopy_slot_state : uint32_t {
-	GDRCOPY_SLOT_EMPTY = 0,
-	GDRCOPY_SLOT_WRITING = 1,
-	GDRCOPY_SLOT_READY = 2,
-	GDRCOPY_SLOT_DELETING = 3,
-};
+// pointer): lock-free single-writer publication + reader refcount so
+// destroy never unmaps a BAR mapping while readers are active.
+constexpr uint32_t kSlotWriting = 1u << 0;
+constexpr uint32_t kSlotReady = 1u << 1;
+constexpr uint32_t kSlotClosing = 1u << 2;
+constexpr uint32_t kSlotReaderInc = 1u << 3;
+constexpr size_t kGdrcopyMappingSlotCount = 256;
 
 struct gdrcopy_slot {
-	// One atomic word packs the state in its low 2 bits and the owner key
-	// pointer in the upper bits (owner objects are at least 4-byte aligned).
-	// Reserving a slot therefore publishes (key, WRITING) in a single atomic
-	// operation, so two callers can never both win a reservation for one key.
-	std::atomic<uintptr_t> word{ 0 };
+	std::atomic<const void *> key{ nullptr };
+	std::atomic<uint32_t> state{ 0 };
 	gdrcopy_mapping_state value;
 };
 
-constexpr size_t kGdrcopyMappingSlotCount = 256;
 struct gdrcopy_mapping_table {
 	gdrcopy_slot slots[kGdrcopyMappingSlotCount];
 };
 static_assert(std::is_trivially_destructible_v<gdrcopy_mapping_table>);
 static gdrcopy_mapping_table mapping_table;
 
-static uintptr_t gdrcopy_make_word(const void *key, uint32_t state)
+void teardown_gdrcopy_slot(gdrcopy_slot &slot)
 {
-	return reinterpret_cast<uintptr_t>(key) | (state & 3u);
+	gdrcopy_mapping_state &mapping = slot.value;
+	if (mapping.enabled && mapping.gdr_context) {
+		if (g_gdrcopy_table.gdr_unmap_fn) {
+			g_gdrcopy_table.gdr_unmap_fn(
+				mapping.gdr_context, mapping.gdr_memory_handle,
+				mapping.mapped_bar_address,
+				mapping.total_buffer_size);
+		}
+		if (g_gdrcopy_table.gdr_unpin_buffer_fn) {
+			g_gdrcopy_table.gdr_unpin_buffer_fn(
+				mapping.gdr_context, mapping.gdr_memory_handle);
+		}
+		if (g_gdrcopy_table.gdr_close_fn) {
+			g_gdrcopy_table.gdr_close_fn(mapping.gdr_context);
+		}
+	}
+	slot.value = {};
+	slot.key.store(nullptr, std::memory_order_release);
+	slot.state.store(0, std::memory_order_release);
 }
 
-static const void *gdrcopy_word_key(uintptr_t word)
-{
-	return reinterpret_cast<const void *>(word & ~uintptr_t{ 3 });
-}
-
-// Returns the READY slot for key, or a unique WRITING slot reserved for the
-// caller; nullptr when another thread owns the slot or the table is full.
-gdrcopy_slot *acquire_mapping_slot(const void *key)
+// Pins an existing READY slot for reading (is_writer=false) or reserves a
+// fresh WRITING slot (is_writer=true); returns nullptr to fail open when busy,
+// closing, or full.
+gdrcopy_slot *acquire_mapping_slot(const void *key, bool &is_writer)
 {
 	gdrcopy_slot *free_slot = nullptr;
 	for (auto &slot : mapping_table.slots) {
-		const uintptr_t w = slot.word.load(std::memory_order_acquire);
-		const uint32_t state = w & 3u;
-		if ((state == GDRCOPY_SLOT_READY ||
-		     state == GDRCOPY_SLOT_WRITING) &&
-		    gdrcopy_word_key(w) == key)
-			return state == GDRCOPY_SLOT_READY ? &slot : nullptr;
-		if (w == 0 && !free_slot)
+		if (slot.key.load(std::memory_order_acquire) == key) {
+			uint32_t s = slot.state.load(std::memory_order_acquire);
+			while ((s & (kSlotWriting | kSlotReady | kSlotClosing)) ==
+			       kSlotReady) {
+				if (slot.state.compare_exchange_weak(
+					    s, s + kSlotReaderInc,
+					    std::memory_order_acq_rel,
+					    std::memory_order_acquire)) {
+					is_writer = false;
+					return &slot;
+				}
+			}
+			return nullptr;
+		}
+		if (!free_slot &&
+		    slot.state.load(std::memory_order_acquire) == 0)
 			free_slot = &slot;
 	}
 	if (!free_slot)
 		return nullptr;
-	uintptr_t expected = 0;
-	if (!free_slot->word.compare_exchange_strong(
-		    expected, gdrcopy_make_word(key, GDRCOPY_SLOT_WRITING),
-		    std::memory_order_acq_rel, std::memory_order_acquire))
+	uint32_t expected = 0;
+	if (!free_slot->state.compare_exchange_strong(
+		    expected, kSlotWriting, std::memory_order_acq_rel,
+		    std::memory_order_acquire))
 		return nullptr;
-	// A concurrent caller may have reserved another slot for the same key.
-	// Release this reservation and fail open so the mapping is created once.
+	free_slot->key.store(key, std::memory_order_release);
 	for (auto &slot : mapping_table.slots) {
-		if (&slot == free_slot)
-			continue;
-		const uintptr_t w = slot.word.load(std::memory_order_acquire);
-		const uint32_t state = w & 3u;
-		if ((state == GDRCOPY_SLOT_READY ||
-		     state == GDRCOPY_SLOT_WRITING) &&
-		    gdrcopy_word_key(w) == key) {
-			free_slot->word.store(0, std::memory_order_release);
+		if (&slot != free_slot &&
+		    slot.key.load(std::memory_order_acquire) == key) {
+			free_slot->key.store(nullptr,
+					     std::memory_order_release);
+			free_slot->state.store(0, std::memory_order_release);
 			return nullptr;
 		}
 	}
+	is_writer = true;
 	return free_slot;
 }
 
-// Publishes a reserved WRITING slot as READY on every scope exit, so a failed
-// initialization stays cached as attempted=true, enabled=false.
-struct gdrcopy_slot_ready_guard {
+struct gdrcopy_slot_guard {
 	gdrcopy_slot *slot;
-	bool armed;
-	~gdrcopy_slot_ready_guard()
+	bool is_writer;
+	~gdrcopy_slot_guard()
 	{
-		if (armed) {
-			const uintptr_t w =
-				slot->word.load(std::memory_order_acquire);
-			slot->word.store(
-				(w & ~uintptr_t{ 3 }) | GDRCOPY_SLOT_READY,
-				std::memory_order_release);
+		if (is_writer) {
+			uint32_t expected = kSlotWriting;
+			if (!slot->state.compare_exchange_strong(
+				    expected, kSlotReady,
+				    std::memory_order_acq_rel,
+				    std::memory_order_acquire))
+				teardown_gdrcopy_slot(*slot);
+		} else {
+			uint32_t prev = slot->state.fetch_sub(
+				kSlotReaderInc, std::memory_order_acq_rel);
+			if ((prev & kSlotClosing) && (prev >> 3) == 1)
+				teardown_gdrcopy_slot(*slot);
 		}
 	}
 };
@@ -253,27 +277,22 @@ bool copy_from_device_to_host_with_gdrcopy(const void *mapping_key,
 		return false;
 	}
 
-	gdrcopy_slot *slot = acquire_mapping_slot(mapping_key);
+	if (!gdrcopy_enabled_for_per_key_bytes(per_key_bytes) ||
+	    !ensure_gdrcopy_symbols_loaded(g_gdrcopy_table, map_type_name)) {
+		return false;
+	}
+
+	bool is_writer = false;
+	gdrcopy_slot *slot = acquire_mapping_slot(mapping_key, is_writer);
 	if (!slot)
 		return false;
-	gdrcopy_slot_ready_guard ready_guard{
-		slot, (slot->word.load(std::memory_order_acquire) & 3u) ==
-			      GDRCOPY_SLOT_WRITING
-	};
+	gdrcopy_slot_guard slot_guard{ slot, is_writer };
 	gdrcopy_mapping_state &state = slot->value;
 
 	if (!state.attempted) {
 		state.attempted = true;
 
-		if (!gdrcopy_enabled_for_per_key_bytes(per_key_bytes)) {
-			return false;
-		}
-
-		auto &function_table = get_gdrcopy_table();
-		if (!ensure_gdrcopy_symbols_loaded(function_table,
-						   map_type_name)) {
-			return false;
-		}
+		auto &function_table = g_gdrcopy_table;
 
 		auto gdr_context_local = function_table.gdr_open_fn();
 		if (!gdr_context_local) {
@@ -364,6 +383,7 @@ bool copy_from_device_to_host_with_gdrcopy(const void *mapping_key,
 		state.gdr_memory_handle = gdr_memory_handle_local;
 		state.mapped_bar_address = mapped_bar_address_local;
 		state.mapped_cpu_base = mapped_cpu_base_local;
+		state.total_buffer_size = total_buffer_size;
 		state.enabled = true;
 
 		SPDLOG_INFO(
@@ -377,7 +397,7 @@ bool copy_from_device_to_host_with_gdrcopy(const void *mapping_key,
 		return false;
 	}
 
-	auto &function_table = get_gdrcopy_table();
+	auto &function_table = g_gdrcopy_table;
 	auto *source = state.mapped_cpu_base + copy_offset_bytes;
 	int gdr_status = function_table.gdr_copy_from_mapping_fn(
 		state.gdr_memory_handle, destination, source, copy_size_bytes);
@@ -393,47 +413,21 @@ bool copy_from_device_to_host_with_gdrcopy(const void *mapping_key,
 
 void destroy_gdrcopy_mapping_for_owner(const void *mapping_key,
 				       const char *map_type_name,
-				       uint64_t total_buffer_size)
+				       uint64_t)
 {
 	if (!mapping_key || !map_type_name) {
 		return;
 	}
 
 	for (auto &slot : mapping_table.slots) {
-		const uintptr_t w = slot.word.load(std::memory_order_acquire);
-		if ((w & 3u) != GDRCOPY_SLOT_READY ||
-		    gdrcopy_word_key(w) != mapping_key)
+		if (slot.key.load(std::memory_order_acquire) != mapping_key)
 			continue;
-		uintptr_t expected = w;
-		if (!slot.word.compare_exchange_strong(
-			    expected,
-			    gdrcopy_make_word(mapping_key, GDRCOPY_SLOT_DELETING),
-			    std::memory_order_acq_rel,
-			    std::memory_order_acquire))
-			return;
-		gdrcopy_mapping_state &mapping = slot.value;
-		if (mapping.enabled && mapping.gdr_context) {
-			auto &function_table = get_gdrcopy_table();
-			if (function_table.gdr_unmap_fn) {
-				function_table.gdr_unmap_fn(
-					mapping.gdr_context,
-					mapping.gdr_memory_handle,
-					mapping.mapped_bar_address,
-					total_buffer_size);
-			}
-			if (function_table.gdr_unpin_buffer_fn) {
-				function_table.gdr_unpin_buffer_fn(
-					mapping.gdr_context,
-					mapping.gdr_memory_handle);
-			}
-			if (function_table.gdr_close_fn) {
-				function_table.gdr_close_fn(
-					mapping.gdr_context);
-			}
-		}
-		slot.value = {};
-		slot.word.store(0, std::memory_order_release);
-		return;
+		const uint32_t prev =
+			slot.state.fetch_or(kSlotClosing,
+					    std::memory_order_acq_rel);
+		if ((prev & kSlotReady) && !(prev & kSlotClosing) &&
+		    (prev >> 3) == 0)
+			teardown_gdrcopy_slot(slot);
 	}
 }
 
