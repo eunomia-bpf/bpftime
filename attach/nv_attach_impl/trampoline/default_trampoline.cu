@@ -77,11 +77,11 @@ union HelperCallResponse {
  * - paramA: 设备端写入的参数，让主机端使用
  */
 struct CommSharedMem {
-	volatile int flag1;
-	volatile int flag2;
+	int flag1;
+	int flag2;
 	int occupy_flag;
-	volatile int request_id;
-	volatile long map_id;
+	int request_id;
+	long map_id;
 	HelperCallRequest req;
 	HelperCallResponse resp;
 	uint64_t time_sum[8];
@@ -160,11 +160,6 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 
 		if (lane_is_active && lane_id == active_lane) {
 			spin_lock(&__bpftime_comm_lock);
-			// Once latched, the host may still be reading the request
-			// that timed out, so req is left untouched; the latch test
-			// below then returns the local fallback.
-			if (*(volatile int *)&g_data->occupy_flag == 0)
-				fill_request(g_data->req);
 
 			const unsigned long long timeout_resp =
 				(req_id == (int)HelperOperation::MAP_LOOKUP) ?
@@ -172,49 +167,65 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 					~0ULL;
 			unsigned long long raw_resp = timeout_resp;
 
-			// Bound the host-response poll to 1,000,000 iterations so an
-			// unanswered request (exited host, rejected map_id, GPU reset)
-			// returns a local fallback (nullptr for lookup, -1 for integer
-			// helpers) and latches occupy_flag instead of hanging the SM or
-			// letting a later call consume a delayed in-flight host reply.
-			asm volatile("{ .reg .pred p0, p1, p_cont, p_poison; \n\t"
-				     "  .reg .b32 t, f2, occ;                \n\t"
-				     "  ld.global.u32 occ, [%3];             \n\t"
-				     "  setp.ne.u32 p_poison, occ, 0;        \n\t"
-				     "  @p_poison mov.b64 %0, %5;            \n\t"
-				     "  @p_poison bra spin_done;             \n\t"
-				     "  st.volatile.u32 [%6], %8;             \n\t"
-				     "  st.volatile.u64 [%7], %9;             \n\t"
-				     "  membar.sys;                          \n\t"
-				     "  st.global.u32 [%1], 1;               \n\t"
-				     "  mov.u32 t, 0;                        \n\t"
-				     "  spin_wait:                           \n\t"
-				     "  membar.sys;                          \n\t"
-				     "  ld.volatile.global.u32 f2, [%2];     \n\t"
-				     "  setp.eq.u32 p0, f2, 0;               \n\t"
-				     "  add.u32 t, t, 1;                     \n\t"
-				     "  setp.lt.u32 p1, t, 1000000;          \n\t"
-				     "  and.pred p_cont, p0, p1;             \n\t"
-				     "  @p_cont bra spin_wait;               \n\t"
-				     "  membar.sys;                          \n\t"
-				     "  @!p0 ld.global.u64 %0, [%4];         \n\t"
-				     "  @!p0 st.global.u32 [%2], 0;          \n\t"
-				     "  @p0 mov.b64 %0, %5;                  \n\t"
-				     "  @p0 st.global.u32 [%3], 1;           \n\t"
-				     "  @p0 st.global.u32 [%1], 0;           \n\t"
-				     "  membar.sys;                          \n\t"
-				     "  spin_done: }                         \n\t"
-				     : "=&l"(raw_resp)
+			// flag1 holds the device-written request generation and
+			// flag2 holds the host-echoed completion generation.
+			// While flag1 != flag2 a prior timed-out request is
+			// still in flight on the host: leave req untouched and
+			// return the local fallback without poisoning the
+			// channel so the next call recovers once the host
+			// echoes flag1.
+			uint32_t prev_seq = 0;
+			uint32_t ack_seq = 0;
+			asm volatile("membar.sys;                      \n\t"
+				     "ld.volatile.global.u32 %0, [%2]; \n\t"
+				     "ld.volatile.global.u32 %1, [%3]; \n\t"
+				     : "=&r"(prev_seq), "=&r"(ack_seq)
 				     : "l"(&g_data->flag1),
-				       "l"(&g_data->flag2),
-				       "l"(&g_data->occupy_flag),
-				       "l"(&g_data->resp),
-				       "l"(timeout_resp),
-				       "l"(&g_data->request_id),
-				       "l"(&g_data->map_id),
-				       "r"(req_id),
-				       "l"(map_id)
+				       "l"(&g_data->flag2)
 				     : "memory");
+
+			if (prev_seq == ack_seq) {
+				asm volatile("membar.sys;" ::: "memory");
+				fill_request(g_data->req);
+
+				uint32_t next_seq = prev_seq + 1;
+				if (next_seq == 0)
+					next_seq = 1;
+
+				// Bound the host-response poll to 1,000,000
+				// iterations so an unanswered request returns
+				// the local fallback instead of hanging the SM.
+				asm volatile(
+					"{ .reg .pred p0, p1, p_cont;            \n\t"
+					"  .reg .b32 t, f2;                      \n\t"
+					"  st.volatile.global.u32 [%5], %7;      \n\t"
+					"  st.volatile.global.u64 [%6], %8;      \n\t"
+					"  membar.sys;                           \n\t"
+					"  st.volatile.global.u32 [%1], %9;      \n\t"
+					"  mov.u32 t, 0;                         \n\t"
+					"  spin_wait:                            \n\t"
+					"  membar.sys;                           \n\t"
+					"  ld.volatile.global.u32 f2, [%2];      \n\t"
+					"  setp.ne.u32 p0, f2, %9;               \n\t"
+					"  add.u32 t, t, 1;                      \n\t"
+					"  setp.lt.u32 p1, t, 1000000;           \n\t"
+					"  and.pred p_cont, p0, p1;              \n\t"
+					"  @p_cont bra spin_wait;                \n\t"
+					"  membar.sys;                           \n\t"
+					"  @!p0 ld.volatile.global.u64 %0, [%3]; \n\t"
+					"  @p0 mov.b64 %0, %4; }                 \n\t"
+					: "=&l"(raw_resp)
+					: "l"(&g_data->flag1),
+					  "l"(&g_data->flag2),
+					  "l"(&g_data->resp),
+					  "l"(timeout_resp),
+					  "l"(&g_data->request_id),
+					  "l"(&g_data->map_id),
+					  "r"(req_id),
+					  "l"(map_id),
+					  "r"(next_seq)
+					: "memory");
+			}
 
 			__builtin_memcpy(&my_resp, &raw_resp, sizeof(my_resp));
 
@@ -659,12 +670,13 @@ int main()
 	std::thread hostThread([&]() {
 		std::cout << "[Host Thread] Start waiting...\n";
 
-		// 这里简单用轮询，检测到flag1=1就处理
+		// Poll for a new non-zero generation in flag1 and echo it in flag2
 		while (!should_exit.load()) {
-			if (hostMem->flag1 == 1) {
-				// 清掉flag1防止重复处理
-				hostMem->flag1 = 0;
-				// 假设处理数据 paramA
+			const int req_seq = __atomic_load_n(&hostMem->flag1,
+							    __ATOMIC_ACQUIRE);
+			const int ack_seq = __atomic_load_n(&hostMem->flag2,
+							    __ATOMIC_RELAXED);
+			if (req_seq != 0 && req_seq != ack_seq) {
 				std::cout
 					<< "[Host Thread] Got request: req_id="
 					<< hostMem->request_id
@@ -679,17 +691,13 @@ int main()
 						reinterpret_cast<uintptr_t>(
 							devPtrStr);
 				}
-				// std::atomic_thread_fence(std::memory_order_seq_cst);
-
-				// 处理完后, 把 flag2=1, 让设备端退出自旋
-				hostMem->flag2 = 1;
-
-				// 在实际开发中，可以加个内存栅栏，比如：
+				std::atomic_thread_fence(
+					std::memory_order_seq_cst);
+				__atomic_store_n(&hostMem->flag2, req_seq,
+						 __ATOMIC_RELEASE);
 				std::atomic_thread_fence(
 					std::memory_order_seq_cst);
 
-				// 处理一次就退出本线程循环
-				// break;
 				std::cout << "handle done, timesum = "
 					  << hostMem->time_sum[1] << std::endl;
 			}

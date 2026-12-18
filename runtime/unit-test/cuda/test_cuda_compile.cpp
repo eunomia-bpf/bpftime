@@ -87,12 +87,32 @@ TEST_CASE("CUDA watcher stops before shared-memory teardown")
 	bpf_attach_ctx ctx;
 	auto *comm = ctx.get_cuda_comm_shared_mem_ptr();
 	REQUIRE(comm != nullptr);
+	auto wait_ack = [&](int expected) {
+		for (int attempt = 0;
+		     attempt < 100 &&
+		     __atomic_load_n(&comm->flag2, __ATOMIC_ACQUIRE) != expected;
+		     attempt++)
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(1));
+		return __atomic_load_n(&comm->flag2, __ATOMIC_ACQUIRE);
+	};
+
 	comm->request_id = -1;
-	comm->flag2 = 0;
-	comm->flag1 = 1;
-	for (int attempt = 0; attempt < 100 && comm->flag2 != 1; attempt++)
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-	REQUIRE(comm->flag2 == 1);
+	__atomic_store_n(&comm->flag1, 1, __ATOMIC_RELEASE);
+	REQUIRE(wait_ack(1) == 1);
+	REQUIRE(__atomic_load_n(&comm->flag1, __ATOMIC_RELAXED) == 1);
+
+	// Subsequent request advances generation without clearing flag2 or
+	// latching the channel, including wraparound across -1 -> 1.
+	comm->request_id = (int)cuda::HelperOperation::GET_CURRENT_PID_TGID;
+	comm->resp.get_tid_pgid.result = 0;
+	__atomic_store_n(&comm->flag1, -1, __ATOMIC_RELEASE);
+	REQUIRE(wait_ack(-1) == -1);
+	REQUIRE(comm->resp.get_tid_pgid.result != 0);
+
+	comm->request_id = -1;
+	__atomic_store_n(&comm->flag1, 1, __ATOMIC_RELEASE);
+	REQUIRE(wait_ack(1) == 1);
 
 	bpftime_destroy_global_shm();
 	std::this_thread::sleep_for(std::chrono::milliseconds(5));

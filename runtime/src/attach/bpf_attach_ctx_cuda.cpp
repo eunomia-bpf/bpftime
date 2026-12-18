@@ -118,26 +118,25 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 	auto flag = cuda_ctx->cuda_watcher_should_stop;
 	cuda_watcher_thread = std::thread([flag, this]() {
 		auto *ctx = cuda_ctx.get();
-		// The device latches occupy_flag permanently after a helper
-		// request times out. Report it once on the host so a silent
-		// fallback-to-nullptr/-1 for every later GPU helper is visible.
-		bool occupy_latch_reported = false;
 
 		while (!flag->load()) {
-			// Read through volatile so the device-set latch cannot be
-			// cached away by the compiler on this host loop.
-			if (ctx != nullptr && !occupy_latch_reported &&
-			    *(const volatile int *)&ctx->cuda_shared_mem
-				     ->occupy_flag != 0) {
-				occupy_latch_reported = true;
-				SPDLOG_WARN(
-					"GPU helper latch (occupy_flag) is set: a host-bridge GPU helper request timed out, so later host-bridge helper calls on this channel return local fallbacks until the CUDA context is rebuilt; direct GPU map access is unaffected");
+			if (ctx == nullptr || ctx->cuda_shared_mem == nullptr) {
+				std::this_thread::sleep_for(
+					std::chrono::milliseconds(1));
+				continue;
 			}
-			if (ctx != nullptr && ctx->cuda_shared_mem->flag1 == 1) {
-				ctx->cuda_shared_mem->flag1 = 0;
-				auto req_id = ctx->cuda_shared_mem->request_id;
+			const int req_seq = __atomic_load_n(
+				&ctx->cuda_shared_mem->flag1, __ATOMIC_ACQUIRE);
+			const int ack_seq = __atomic_load_n(
+				&ctx->cuda_shared_mem->flag2, __ATOMIC_RELAXED);
+			if (req_seq != 0 && req_seq != ack_seq) {
+				auto req_id = __atomic_load_n(
+					&ctx->cuda_shared_mem->request_id,
+					__ATOMIC_RELAXED);
 
-				auto map_ptr = ctx->cuda_shared_mem->map_id;
+				auto map_ptr = __atomic_load_n(
+					&ctx->cuda_shared_mem->map_id,
+					__ATOMIC_RELAXED);
 				auto map_fd = map_ptr;
 				SPDLOG_DEBUG(
 					"CUDA Received call request id {}, map_ptr = {}, map_fd = {}",
@@ -301,9 +300,10 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 						    req_id);
 				}
 
-				// Make sure response writes are visible before signaling completion.
+				// Make sure response writes are visible before echoing req_seq.
 				std::atomic_thread_fence(std::memory_order_seq_cst);
-				ctx->cuda_shared_mem->flag2 = 1;
+				__atomic_store_n(&ctx->cuda_shared_mem->flag2,
+						 req_seq, __ATOMIC_RELEASE);
 				std::atomic_thread_fence(
 					std::memory_order_seq_cst);
 			}
