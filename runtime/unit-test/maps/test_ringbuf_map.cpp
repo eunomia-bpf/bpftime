@@ -8,6 +8,11 @@
 #include <cstring>
 #include <unistd.h>
 #include <vector>
+#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
+#include <atomic>
+#include <latch>
+#include <new>
+#include <thread>
 
 namespace
 {
@@ -65,4 +70,65 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 	REQUIRE(rb->fetch_data(collect, &got) == 2);
 	REQUIRE(got[0] == std::vector<uint8_t>(16, 0xAB));
 	REQUIRE(got[1] == std::vector<uint8_t>(16, 0xCD));
+}
+namespace
+{
+struct tracked_handle {
+	std::atomic<uint64_t> &destroyed;
+	~tracked_handle()
+	{
+		destroyed.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+} // namespace
+
+TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
+	  "one handle without leaks",
+	  "[ringbuf_map][maps]")
+{
+	constexpr std::size_t num_threads = 16;
+	std::atomic<uint64_t> constructed{ 0 }, destroyed{ 0 };
+	std::latch start_gate(num_threads);
+	std::vector<tracked_handle *> results(num_threads, nullptr);
+	std::vector<std::thread> threads;
+	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
+	auto factory = [&]() noexcept {
+		constructed.fetch_add(1, std::memory_order_relaxed);
+		return new (std::nothrow) tracked_handle{ destroyed };
+	};
+	for (std::size_t i = 0; i < num_threads; ++i)
+		threads.emplace_back([&, i] {
+			start_gate.arrive_and_wait();
+			for (int j = 0; j < 2000; ++j)
+				results[i] = registry.get_or_create(42, factory);
+		});
+	for (auto &t : threads)
+		t.join();
+	REQUIRE(results[0] != nullptr);
+	for (std::size_t i = 1; i < num_threads; ++i)
+		REQUIRE(results[i] == results[0]);
+	REQUIRE(destroyed.load() == constructed.load() - 1);
+	registry.clear();
+	REQUIRE(destroyed.load() == constructed.load());
+}
+
+TEST_CASE("perf user ringbuf registry returns null on failure, invalid key, or "
+	  "full table",
+	  "[ringbuf_map][maps]")
+{
+	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
+	std::atomic<uint64_t> destroyed{ 0 };
+	auto make = [&]() noexcept {
+		return new (std::nothrow) tracked_handle{ destroyed };
+	};
+	REQUIRE(registry.get_or_create(0, make) == nullptr);
+	REQUIRE(registry.get_or_create(-1, make) == nullptr);
+	REQUIRE(registry.get_or_create(7, []() noexcept { return nullptr; }) ==
+		nullptr);
+	REQUIRE(registry.get_or_create(7, make) != nullptr);
+	for (int n = 1; n < int(decltype(registry)::capacity); ++n)
+		REQUIRE(registry.get_or_create(n + 1000, make) != nullptr);
+	REQUIRE(registry.get_or_create(9999, make) == nullptr);
+	registry.clear();
+	REQUIRE(destroyed.load() == decltype(registry)::capacity);
 }

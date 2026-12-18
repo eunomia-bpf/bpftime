@@ -9,11 +9,69 @@
 #if __linux__
 #include <linux/perf_event.h>
 #endif
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <pthread.h>
 #include <vector>
 
 namespace bpftime
 {
+
+// Process-local lock-free .bss table of per-map user ring buffer handles.
+// Slots are write-once (id: 0 -> key > 0) and scanned linearly, so concurrent
+// callers converge on one slot without locks, open-addressed hashing,
+// exceptions, or __cxa_atexit destructors.
+template <typename Wrapper> class perf_user_ringbuf_registry {
+	struct slot {
+		std::atomic<int> id{ 0 };
+		std::atomic<Wrapper *> rb{ nullptr };
+	};
+	static_assert(std::atomic<int>::is_always_lock_free &&
+		      std::atomic<Wrapper *>::is_always_lock_free);
+	std::array<slot, 64> slots{};
+
+    public:
+	static constexpr std::size_t capacity = 64;
+
+	template <typename Factory>
+	Wrapper *get_or_create(int key, Factory &&factory) noexcept
+	{
+		if (key <= 0)
+			return nullptr;
+		for (slot &s : slots) {
+			int k = s.id.load(std::memory_order_acquire);
+			if (k == 0)
+				s.id.compare_exchange_strong(
+					k, key, std::memory_order_acq_rel,
+					std::memory_order_acquire);
+			if (k != 0 && k != key)
+				continue;
+			if (Wrapper *w = s.rb.load(std::memory_order_acquire))
+				return w;
+			Wrapper *cand = factory();
+			if (!cand)
+				return nullptr;
+			Wrapper *exp = nullptr;
+			if (s.rb.compare_exchange_strong(
+				    exp, cand, std::memory_order_acq_rel,
+				    std::memory_order_acquire))
+				return cand;
+			delete cand;
+			return exp;
+		}
+		return nullptr;
+	}
+
+	void clear() noexcept
+	{
+		for (slot &s : slots) {
+			delete s.rb.exchange(nullptr,
+					     std::memory_order_acq_rel);
+			s.id.store(0, std::memory_order_release);
+		}
+	}
+};
 
 // Here is an implementation of a perf event array that can output data from
 // both userspace and kernel space It's corresponded with a normal perf event

@@ -15,9 +15,8 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf_common.h>
-#include <map>
+#include <new>
 #include <unistd.h>
-#include <memory>
 #include <pthread.h>
 #include <spdlog/spdlog.h>
 #include <string>
@@ -34,15 +33,6 @@ static int create_transporter_prog(int user_ringbuf_fd, int kernel_perf_fd);
 #define BPF_MAP_TYPE_USER_RINGBUF 31
 #endif
 
-// kernel perf event array map id -> user_ring_buffer* for the current process
-using user_ringbuf_map =
-	std::map<int, std::unique_ptr<bpftime::user_ringbuffer_wrapper> >;
-user_ringbuf_map *user_rb_map = nullptr;
-static inline void ensure_user_rb_map_initialized()
-{
-	if (!user_rb_map)
-		user_rb_map = new user_ringbuf_map;
-}
 namespace bpftime
 {
 struct user_ringbuffer_wrapper {
@@ -55,6 +45,9 @@ struct user_ringbuffer_wrapper {
 	void *reserve(uint32_t size);
 	void submit(void *mem);
 };
+
+// Trivially destructible .bss table: zero heap init and no __cxa_atexit race.
+static perf_user_ringbuf_registry<user_ringbuffer_wrapper> g_user_rb_registry;
 
 int perf_event_array_kernel_user_impl::get_user_ringbuf_fd()
 {
@@ -223,19 +216,22 @@ perf_event_array_kernel_user_impl::ensure_current_map_user_ringbuf(int *err_out)
 			*err_out = -EPERM;
 		return nullptr;
 	}
-	ensure_user_rb_map_initialized();
-	if (auto itr = user_rb_map->find(kernel_perf_id);
-	    itr != user_rb_map->end())
-		return itr->second.get();
-	auto ptr = std::make_unique<user_ringbuffer_wrapper>(user_rb_id);
-	if (!ptr->rb) {
-		if (err_out)
-			*err_out = -(ptr->init_errno ? ptr->init_errno : EPERM);
-		return nullptr;
-	}
-	auto *raw_ptr = ptr.get();
-	user_rb_map->emplace(kernel_perf_id, std::move(ptr));
-	return raw_ptr;
+	return g_user_rb_registry.get_or_create(kernel_perf_id, [&]() noexcept {
+		auto *w = new (std::nothrow) user_ringbuffer_wrapper(user_rb_id);
+		if (!w) {
+			if (err_out)
+				*err_out = -ENOMEM;
+			return static_cast<user_ringbuffer_wrapper *>(nullptr);
+		}
+		if (!w->rb) {
+			if (err_out)
+				*err_out = -(w->init_errno ? w->init_errno
+							   : EPERM);
+			delete w;
+			return static_cast<user_ringbuffer_wrapper *>(nullptr);
+		}
+		return w;
+	});
 }
 user_ringbuffer_wrapper::user_ringbuffer_wrapper(int user_rb_id)
 	: user_rb_id(user_rb_id)
