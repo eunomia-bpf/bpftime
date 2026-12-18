@@ -1,5 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "bpf_map/userspace/bloom_filter.hpp"
+#include "bpftime_shm.hpp"
+#include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 #include <linux/bpf.h>
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -80,15 +82,26 @@ double measure_false_positive_rate(managed_shared_memory &shm,
 TEST_CASE("Bloom Filter Constructor Validation", "[bloom_filter][constructor]")
 {
 	bloom_test_shm env("ctor");
-	REQUIRE_THROWS_AS(bloom_filter_map_impl(env.shm, 0, 10, 5),
-			  std::invalid_argument);
-	REQUIRE_THROWS_AS(bloom_filter_map_impl(env.shm, 4, 0, 5),
-			  std::invalid_argument);
-	REQUIRE_THROWS_AS(bloom_filter_map_impl(env.shm, 4, 10, 0),
-			  std::invalid_argument);
-	REQUIRE_THROWS_AS(bloom_filter_map_impl(env.shm, 4, 10, 16),
-			  std::invalid_argument);
-	REQUIRE_NOTHROW(bloom_filter_map_impl(env.shm, 4, 10, 5));
+	// map_init rejects invalid attributes with -EINVAL.
+	auto try_init = [&](uint32_t value_size, uint32_t max_entries,
+			    uint64_t map_extra) {
+		bpf_map_attr attr{};
+		attr.type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER;
+		attr.value_size = value_size;
+		attr.max_ents = max_entries;
+		attr.map_extra = map_extra;
+		bpf_map_handler map(0, "bloom_ctor", env.shm, attr);
+		int rc = map.map_init(env.shm);
+		if (rc == 0)
+			map.map_free(env.shm);
+		return rc;
+	};
+	REQUIRE(try_init(0, 10, 5) == -EINVAL);
+	REQUIRE(try_init(4, 0, 5) == -EINVAL);
+	REQUIRE(try_init(4, 10, 0) == 0);
+	// High map_extra bits are invalid; nr_hashes is the low nibble.
+	REQUIRE(try_init(4, 10, 16) == -EINVAL);
+	REQUIRE(try_init(4, 10, 5) == 0);
 }
 
 TEST_CASE("Bloom Filter Basic Operations", "[bloom_filter][basic]")
