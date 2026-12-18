@@ -158,7 +158,7 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	peer.destroy_ptr(found.first);
 }
 
-TEST_CASE("stack_trace_map catches SHM bad_alloc as -ENOMEM without terminating",
+TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace",
 	  "[shm_safe][helper][noexcept]")
 {
 	const std::string name =
@@ -166,14 +166,19 @@ TEST_CASE("stack_trace_map catches SHM bad_alloc as -ENOMEM without terminating"
 	shm_segment_cleaner cleaner{ name };
 	shared_memory_object::remove(name.c_str());
 	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
+	// A segment too small for the preallocated buckets fails at creation.
+	REQUIRE_THROWS(seg.construct<stack_trace_map_impl>("big")(
+		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096));
 	auto *st = seg.construct<stack_trace_map_impl>("st")(
-		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096);
-	std::vector<uint64_t> frames(4096, 0x1000);
-	int rc = 0;
-	for (uint64_t i = 1; i <= 64 && rc >= 0; ++i) {
+		seg, sizeof(uint32_t), 64 * sizeof(uint64_t), 16);
+	const auto free_before = seg.get_free_memory();
+	std::vector<uint64_t> frames(64, 0x1000);
+	for (uint64_t i = 1; i <= 64; ++i) {
 		frames[0] = i;
-		rc = st->fill_stack_trace(frames.data(), frames.size(), false, false);
+		int rc = st->fill_stack_trace(frames.data(), frames.size(),
+					      false, false);
+		REQUIRE((rc >= 0 || rc == -EEXIST));
 	}
-	REQUIRE(rc == -ENOMEM);
+	REQUIRE(seg.get_free_memory() == free_before);
 	seg.destroy_ptr(st);
 }

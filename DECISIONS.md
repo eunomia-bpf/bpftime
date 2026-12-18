@@ -222,6 +222,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
 
+- **2026-12-13: `STACK_TRACE` takes no lock on lookups; writes take one of 64 recover-and-continue stripes over a preallocated `uint64_vec` slot table** ([#1135](https://github.com/eunomia-bpf/bpftime/pull/1135), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1135#issuecomment-7682614343); supersedes `STACK_TRACE` in the L2 `bpf_map_handler::map_lock` line of the lock inventory below, which moves to L1 self-healing stripes).
+
+  > 你抓到了一个非常关键的架构历史债——software_perf_event_data 目前在 master 上确实违反了热路径“零动态 Boost SHM 分配”原则：还有没有类似的问题, 需要一并修掉的
+  >
+  > 4 个净降复杂度 / 消 Four-Zeros 债的 Ready PR 这些必须是净减少代码
+  >
+  > 先把第 1135 号拉取请求按前面说的「档位二」精简收口：绝不退回毒化锁，保留预分配 + 可恢复锁，把桶布局简化成 uint64_vec 单字头（0 为空、n + 1 为已填 n 帧）、删掉双次清零、删掉生产头里的 friend 测试后门和重复 SIGKILL 测试。
+
+  `stack_trace_map_impl` sets `should_lock = false`, allocates one contiguous `uint64_vec` in the constructor (`slot[0] = 0` empty or `count + 1` filled, `slot[1..]` zero-padded frames), and guards writes with 64 per-map `robust_shm_recovering_mutex` stripes (`try_lock` on helper paths, blocking `lock` on syscall paths).
+
 - **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** ([#1136](https://github.com/eunomia-bpf/bpftime/pull/1136), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1136#issuecomment-7682613998); moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
 
   > 我们现在还有啥 PR 能处理? 有啥是不是过度设计导致的一堆问题? 运行时开关是不是太多了? 还有啥残留的? 比如说 6? 能不能都并行开 MR 解决?

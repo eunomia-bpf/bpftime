@@ -402,4 +402,35 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 	REQUIRE(WIFEXITED(status));
 	CHECK(WEXITSTATUS(status) == 0);
 }
+
+TEST_CASE("Map delete reports a negative-return map error through errno",
+	  "[syscall-server][map_delete_errno]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	// STACK_TRACE returns -ENOENT without touching errno; HASH still
+	// reports -1 with errno set. Both must reach the caller as -1/ENOENT.
+	for (auto type : { BPF_MAP_TYPE_STACK_TRACE, BPF_MAP_TYPE_HASH }) {
+		union bpf_attr a{};
+		a.map_type = type;
+		a.key_size = sizeof(uint32_t);
+		a.value_size = 4 * sizeof(uint64_t);
+		a.max_entries = 4;
+		int fd = (int)ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+		REQUIRE(fd >= 0);
+		uint32_t key = 3;
+		uint64_t value[4] = {};
+		a = {};
+		a.map_fd = fd;
+		a.key = reinterpret_cast<uintptr_t>(&key);
+		a.value = reinterpret_cast<uintptr_t>(value);
+		CHECK(ctx.handle_sysbpf(BPF_MAP_DELETE_ELEM, &a, sizeof(a)) ==
+		      -1);
+		CHECK(errno == ENOENT);
+		CHECK(ctx.handle_sysbpf(BPF_MAP_LOOKUP_AND_DELETE_ELEM, &a,
+					sizeof(a)) == -1);
+		CHECK(errno == ENOENT);
+		ctx.handle_close(fd);
+	}
+}
 #endif

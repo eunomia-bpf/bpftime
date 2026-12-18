@@ -850,6 +850,20 @@ long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
 }
 #endif
 
+// Map internals report a failure either as -1 with errno set or as a
+// negative errno value with errno untouched (DECISIONS.md, 2026-12-18
+// errno entry). The bpf(2) ABI wants -1 with errno set, so the second form
+// is converted here, at the outermost syscall-server boundary. Callers
+// clear errno before the map call, so -1 with errno still 0 is -EPERM.
+static long map_result_to_syscall(long rc)
+{
+	if (rc >= 0)
+		return rc;
+	if (rc != -1 || errno == 0)
+		errno = (int)-rc;
+	return -1;
+}
+
 long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 {
 	if (!mock_active_for_current_thread()) {
@@ -1042,8 +1056,9 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
-		return handle_map_delete(
-			attr->map_fd, (const void *)(uintptr_t)attr->key);
+		errno = 0;
+		return map_result_to_syscall(handle_map_delete(
+			attr->map_fd, (const void *)(uintptr_t)attr->key));
 	}
 	case BPF_MAP_LOOKUP_AND_DELETE_ELEM: {
 		SPDLOG_DEBUG("Lookup and delete map {}, key={:x}, value={:x}",
@@ -1061,9 +1076,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
-		return bpftime_map_lookup_and_delete_elem(
+		errno = 0;
+		return map_result_to_syscall(bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
-			(void *)(uintptr_t)attr->value);
+			(void *)(uintptr_t)attr->value));
 	}
 	case BPF_MAP_LOOKUP_BATCH:
 	case BPF_MAP_UPDATE_BATCH:
@@ -1184,9 +1200,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				return -1;
 			}
 			for (; done < want; done++) {
-				if (handle_map_delete(batch.map_fd,
-						      keys + done * key_size) <
-				    0)
+				errno = 0;
+				if (map_result_to_syscall(handle_map_delete(
+					    batch.map_fd,
+					    keys + done * key_size)) < 0)
 					break;
 			}
 			batch.count = done;
@@ -1211,9 +1228,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		for (uint32_t i = 0; i < walked; i++) {
 			char *key = keys + i * key_size;
 			errno = 0;
-			if (bpftime_map_lookup_and_delete_elem(
-				    batch.map_fd, key,
-				    values + done * value_size) != 0) {
+			if (map_result_to_syscall(
+				    bpftime_map_lookup_and_delete_elem(
+					    batch.map_fd, key,
+					    values + done * value_size)) != 0) {
 				// The kernel's syscall drain stops at the
 				// first element the map cannot serve (for
 				// example ENOTSUP on ARRAY) and reports it;

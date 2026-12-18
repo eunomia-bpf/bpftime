@@ -10,6 +10,7 @@
 #include <map>
 #include <random>
 #include <vector>
+#include <thread>
 static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
 using namespace boost::interprocess;
@@ -31,7 +32,11 @@ TEST_CASE("Test stack trace map 1")
 			REQUIRE(query_result[i] == test_stack[i]);
 	}
 	REQUIRE(impl.elem_delete(&id1) == 0);
-	REQUIRE((impl.elem_lookup(&id1) == nullptr && errno == ENOENT));
+	errno = EAGAIN;
+	REQUIRE(impl.elem_lookup(&id1) == nullptr);
+	REQUIRE(errno == EAGAIN);
+	REQUIRE(impl.elem_delete(&id1) == -ENOENT);
+	REQUIRE(errno == EAGAIN);
 }
 static std::map<int, std::vector<std::vector<uint64_t> > >
 make_collision(int max_entries, int total_count, int vector_size)
@@ -227,4 +232,39 @@ TEST_CASE("Test stack trace map 5: fast hash comparison keeps legacy id reuse")
 	REQUIRE(id2 == id1);
 	int id3 = impl.fill_stack_trace(stk2.data(), stk2.size(), true, true);
 	REQUIRE(id3 == id1);
+}
+
+TEST_CASE("Test stack trace map 6: concurrent fill, lookup and delete")
+{
+	constexpr uint32_t N = 128, T = 8;
+	shm_remove remover(SHM_NAME);
+	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
+	stack_trace_map_impl impl(mem, 4, 64, N);
+	uint64_t stacks[T][3], seed = 1;
+	uint32_t ids[T]{};
+	for (uint32_t t = 0; t < T; ++t) {
+		do {
+			stacks[t][0] = seed++;
+			stacks[t][1] = 0x1000 + t;
+			stacks[t][2] = 0x2000 + t;
+			ids[t] = stack_trace_map::hash_stack_frames(stacks[t], 3) % N;
+		} while (std::find(ids, ids + t, ids[t]) != ids + t);
+	}
+	std::thread ths[T];
+	for (uint32_t t = 0; t < T; ++t) {
+		ths[t] = std::thread([&, t] {
+			uint64_t out[8];
+			for (int i = 0; i < 64; ++i) {
+				int r;
+				while ((r = impl.fill_stack_trace(stacks[t], 3, true, false)) == -EBUSY) {}
+				REQUIRE(r == (int)ids[t]);
+				auto *p = (uint64_t *)impl.elem_lookup(&ids[t]);
+				REQUIRE((p && std::equal(stacks[t], stacks[t] + 3, p)));
+				while (impl.lookup_and_delete(&ids[t], out, false) == -EBUSY) {}
+				REQUIRE((std::equal(stacks[t], stacks[t] + 3, out) && out[3] == 0));
+			}
+		});
+	}
+	for (auto &th : ths)
+		th.join();
 }
