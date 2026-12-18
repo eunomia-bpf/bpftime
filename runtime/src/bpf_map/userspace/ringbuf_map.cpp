@@ -136,41 +136,29 @@ int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 
 ringbuf_map_impl::ringbuf_map_impl(
 	uint32_t max_ent, boost::interprocess::managed_shared_memory &memory)
-	: ringbuf_impl(boost::interprocess::make_managed_shared_ptr(
-		  memory.construct<ringbuf>(
-			  boost::interprocess::anonymous_instance)(max_ent,
-								   memory),
-		  memory))
+	: ringbuf_impl(max_ent, memory)
 {
-}
-ringbuf_weak_ptr ringbuf_map_impl::create_impl_weak_ptr()
-{
-	return ringbuf_weak_ptr(ringbuf_impl);
-}
-ringbuf_shared_ptr ringbuf_map_impl::create_impl_shared_ptr()
-{
-	return ringbuf_impl;
 }
 void *ringbuf_map_impl::get_consumer_page() const
 {
-	return ringbuf_impl->consumer_pos.get();
+	return ringbuf_impl.consumer_pos.get();
 }
 void *ringbuf_map_impl::get_producer_page() const
 {
-	return ringbuf_impl->producer_pos.get();
+	return ringbuf_impl.producer_pos.get();
 }
 
 void *ringbuf_map_impl::reserve(size_t size, int self_fd)
 {
-	return ringbuf_impl->reserve(size, self_fd);
+	return ringbuf_impl.reserve(size, self_fd);
 }
 uint64_t ringbuf_map_impl::query(uint64_t flags) const
 {
-	return ringbuf_impl->query(flags);
+	return ringbuf_impl.query(flags);
 }
 void ringbuf_map_impl::submit(const void *sample, bool discard)
 {
-	return ringbuf_impl->submit(sample, discard);
+	return ringbuf_impl.submit(sample, discard);
 }
 
 ringbuf::ringbuf(uint32_t max_ent,

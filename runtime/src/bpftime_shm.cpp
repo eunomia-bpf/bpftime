@@ -4,58 +4,14 @@
  * All rights reserved.
  */
 #include "bpftime_prog.hpp"
-#include "handler/epoll_handler.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
-#include <exception>
 #include <optional>
-#include <signal.h>
-#include <sys/select.h>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
-#if __linux__
-#include <sys/epoll.h>
-#elif __APPLE__
-#include "bpftime_epoll.h"
-#endif
-#include <chrono>
 #include <variant>
-
-#ifdef __APPLE__
-// Custom implementation for sigtimedwait
-int sigtimedwait(const sigset_t *set, siginfo_t *info,
-		 const struct timespec *timeout)
-{
-	struct timespec start, now;
-	clock_gettime(CLOCK_REALTIME, &start);
-	int sig;
-
-	while (true) {
-		// Try to wait for a signal
-		if (sigwait(set, &sig) == 0) {
-			if (info != nullptr) {
-				memset(info, 0, sizeof(*info));
-				info->si_signo = sig;
-			}
-			return sig;
-		}
-
-		// Check if the timeout has expired
-		clock_gettime(CLOCK_REALTIME, &now);
-		if ((now.tv_sec - start.tv_sec) > timeout->tv_sec ||
-		    ((now.tv_sec - start.tv_sec) == timeout->tv_sec &&
-		     (now.tv_nsec - start.tv_nsec) > timeout->tv_nsec)) {
-			errno = EAGAIN;
-			return -1;
-		}
-
-		// Sleep for a short time before retrying
-		usleep(1000); // Sleep for 1ms before retrying
-	}
-}
-#endif
 
 using namespace bpftime;
 
@@ -257,22 +213,6 @@ int bpftime_get_current_thread_cookie(uint64_t *out)
 	}
 	return 0;
 }
-int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
-				    epoll_data_t extra_data)
-{
-	return shm_holder.global_shared_memory.add_ringbuf_to_epoll(
-		ringbuf_fd, epoll_fd, extra_data);
-}
-
-int bpftime_epoll_create()
-{
-	return shm_holder.global_shared_memory.epoll_create();
-}
-
-int bpftime_epoll_create_at(int fd)
-{
-	return shm_holder.global_shared_memory.epoll_create_at(fd);
-}
 
 void bpftime_close(int fd)
 {
@@ -391,157 +331,6 @@ void bpftime_ringbuf_submit(int fd, void *data, int discard)
 		impl->submit(data, discard);
 }
 
-int bpftime_is_epoll_handler(int fd)
-{
-	return shm_holder.global_shared_memory.is_epoll_fd(fd);
-}
-
-int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
-		       int timeout)
-{
-	if (timeout < -1) {
-		SPDLOG_ERROR(
-			"bpftime_epoll_wait only accepts timeout=-1 when negative");
-		errno = EINVAL;
-		return -1;
-	}
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.is_epoll_fd(fd)) {
-		errno = EINVAL;
-		SPDLOG_ERROR("Expected {} to be an epoll fd", fd);
-		return -1;
-	}
-	using namespace std::chrono;
-	auto &epoll_inst =
-		std::get<epoll_handler>(shm.get_manager()->get_handler(fd));
-	auto start_time = high_resolution_clock::now();
-	int next_id = 0;
-	sigset_t orig_sigset;
-	sigset_t to_block;
-	sigemptyset(&to_block);
-	sigaddset(&to_block, SIGINT);
-	sigaddset(&to_block, SIGTERM);
-
-	// Block the delivery of some signals, so we would be able to catch
-	// them when sleeping
-	if (int err = sigprocmask(SIG_BLOCK, &to_block, &orig_sigset);
-	    err == -1) {
-		SPDLOG_ERROR(
-			"sigprocmask failed to block sigint & sigterm, errno={}. this SHOULD NOT HAPPEN",
-			errno);
-		errno = EINVAL;
-		return -1;
-	}
-	// timeout for waiting..
-	timespec ts{ .tv_sec = 0, .tv_nsec = 1000 * 1000 };
-	bool failed_with_intr = false;
-	while (next_id < max_evt) {
-		auto now_time = high_resolution_clock::now();
-		auto elasped =
-			duration_cast<milliseconds>(now_time - start_time);
-		if (timeout > 0 && elasped.count() > timeout) {
-			break;
-		}
-
-		// A perpetually ready source must not starve signal delivery.
-		// The no-data branch below was previously the only place that
-		// consumed a blocked SIGINT/SIGTERM; under a high-frequency
-		// tracepoint the ready path (next_id > 0) is taken every
-		// iteration, so the signal stayed pending and was never
-		// delivered, leaving the process unresponsive to SIGINT/SIGTERM.
-		// Poll for a pending blocked signal here so it is honored
-		// regardless of event readiness. sigpending is a cheap
-		// non-consuming probe; only when it reports a pending SIGINT/
-		// SIGTERM do we take the heavier sigtimedwait path to dequeue and
-		// dispatch it, keeping the common no-signal ready path inexpensive.
-		{
-			sigset_t pending_now;
-			if (sigpending(&pending_now) == 0 &&
-			    (sigismember(&pending_now, SIGINT) ||
-			     sigismember(&pending_now, SIGTERM))) {
-				siginfo_t sig_info;
-				const timespec nonblock{ .tv_sec = 0,
-							 .tv_nsec = 0 };
-				if (int sig = sigtimedwait(&to_block, &sig_info,
-							   &nonblock);
-				    sig > 0) {
-					SPDLOG_DEBUG(
-						"epoll_wait interrupted by pending signal {}",
-						sig);
-					// Invoke the original signal handler
-					struct sigaction act;
-					sigaction(sig, nullptr, &act);
-					if ((act.sa_flags & SA_SIGINFO) &&
-					    act.sa_sigaction) {
-						act.sa_sigaction(sig, &sig_info,
-								 nullptr);
-					} else if (auto f = act.sa_handler) {
-						f(sig);
-					}
-					failed_with_intr = true;
-					break;
-				}
-			}
-		}
-
-		for (const auto &p : epoll_inst.files) {
-			if (std::holds_alternative<software_perf_event_weak_ptr>(
-				    p.file)) {
-				if (auto ptr =
-					    std::get<software_perf_event_weak_ptr>(
-						    p.file)
-						    .lock();
-				    ptr) {
-					if (ptr->has_data() &&
-					    next_id < max_evt) {
-						out_evts[next_id++] =
-							epoll_event{
-								.events =
-									EPOLLIN,
-								.data = p.data
-							};
-					}
-				}
-			} else if (std::holds_alternative<ringbuf_weak_ptr>(
-					   p.file)) {
-				if (auto ptr =
-					    std::get<ringbuf_weak_ptr>(p.file)
-						    .lock();
-				    ptr) {
-					if (ptr->has_data() &&
-					    next_id < max_evt) {
-						out_evts[next_id++] =
-							epoll_event{
-								.events =
-									EPOLLIN,
-								.data = p.data
-							};
-					}
-				}
-			}
-		}
-		if (next_id > 0 || timeout == 0) {
-			break;
-		} else {
-			// Atomically restore the host mask while waiting. A separate
-			// unblock can deliver a signal before the wait starts, losing
-			// EINTR even though the host handler has already run.
-			if (pselect(0, nullptr, nullptr, nullptr, &ts,
-				    &orig_sigset) == -1 && errno == EINTR) {
-				failed_with_intr = true;
-				break;
-			}
-		}
-	}
-	// Restore the original sigmask
-	sigprocmask(SIG_SETMASK, &orig_sigset, nullptr);
-	if (failed_with_intr) {
-		errno = EINTR;
-		return -1;
-	}
-	return next_id;
-}
-
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
 				    int64_t config)
 {
@@ -573,13 +362,6 @@ int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 	return shm.add_uprobe_override(fd, pid, name, offset, is_replace);
 }
 
-int bpftime_add_software_perf_event_fd_to_epoll(int swpe_fd, int epoll_fd,
-						epoll_data_t extra_data)
-{
-	return shm_holder.global_shared_memory.add_software_perf_event_to_epoll(
-		swpe_fd, epoll_fd, extra_data);
-}
-
 int bpftime_is_software_perf_event(int fd)
 {
 	return shm_holder.global_shared_memory.is_software_perf_event_handler_fd(
@@ -602,12 +384,10 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 		errno = EINVAL;
 		return -1;
 	}
-	auto &handler = std::get<bpf_perf_event_handler>(shm.get_handler(fd));
-	if (std::holds_alternative<software_perf_event_shared_ptr>(
-		    handler.data)) {
+	auto *sw = shm.try_get_software_perf_data(fd);
+	if (sw != nullptr) {
 		SPDLOG_DEBUG("Perf out value to fd {}, sz {}", fd, sz);
-		return std::get<software_perf_event_shared_ptr>(handler.data)
-			->output_data(buf, sz);
+		return sw->output_data(buf, sz);
 	} else {
 		SPDLOG_ERROR(
 			"Expected perf event handler {} to be a software perf event handler",
@@ -704,8 +484,7 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 			      int (*cb)(void *, void *, size_t))
 {
 	auto *impl = get_ringbuf_impl_or_einval(rb_fd);
-	return impl ? impl->create_impl_shared_ptr()->fetch_data(cb, ctx) :
-		      -EINVAL;
+	return impl ? impl->fetch_data(cb, ctx) : -EINVAL;
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -719,15 +498,3 @@ int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 	return 0;
 }
 #endif
-
-int bpftime_add_memfd_handler(const char *name, int flags)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_memfd_handler(name, flags);
-}
-
-int bpftime_add_memfd_handler_at_fd(int fd, const char *name, int flags)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_memfd_handler_at_fd(fd, name, flags);
-}

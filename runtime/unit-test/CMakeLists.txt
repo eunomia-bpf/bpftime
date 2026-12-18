@@ -81,6 +81,7 @@ set(TEST_SOURCES
     test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_epoll.cpp
+    ../syscall-server/local_epoll.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp
     test_synthetic_kallsyms.cpp

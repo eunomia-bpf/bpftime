@@ -13,7 +13,6 @@
 #include <functional>
 #if __linux__
 #include <linux/types.h>
-#include <sys/epoll.h>
 #elif __APPLE__
 #include "bpftime_epoll.h"
 #endif
@@ -410,14 +409,6 @@ int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
 int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 					   uint64_t cookie);
 
-int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
-				    epoll_data_t extra_data);
-
-int bpftime_add_software_perf_event_fd_to_epoll(int swpe_fd, int epoll_fd,
-						epoll_data_t extra_data);
-
-int bpftime_epoll_create();
-int bpftime_epoll_create_at(int fd);
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd);
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd);
 
@@ -426,7 +417,6 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 
 int bpftime_is_ringbuf_map(int fd);
 int bpftime_is_array_map(int fd);
-int bpftime_is_epoll_handler(int fd);
 int bpftime_is_perf_event_fd(int fd);
 int bpftime_is_prog_fd(int fd);
 int bpftime_is_map_fd(int fd);
@@ -440,8 +430,6 @@ void bpftime_close(int fd);
 void *bpftime_ringbuf_reserve(int fd, uint64_t size);
 void bpftime_ringbuf_submit(int fd, void *data, int discard);
 uint64_t bpftime_ringbuf_query(int fd, uint64_t flags);
-int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
-		       int timeout);
 
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
 				    int64_t config);
@@ -467,8 +455,6 @@ int bpftime_add_custom_perf_event(int type, const char *attach_argument);
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*)(const void *, uint64_t, void *));
 #endif
-int bpftime_add_memfd_handler(const char *name, int flags);
-int bpftime_add_memfd_handler_at_fd(int fd, const char *name, int flags);
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty);
 
 }
