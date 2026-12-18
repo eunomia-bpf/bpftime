@@ -404,10 +404,6 @@ int bpftime_perf_event_enable(int fd);
 // disable the perf event
 int bpftime_perf_event_disable(int fd);
 
-// find the minimal unused fd in shared memory
-// Which is a available handler for bpf related object
-int bpftime_find_minimal_unused_fd();
-
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
 int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 					   uint64_t cookie);
