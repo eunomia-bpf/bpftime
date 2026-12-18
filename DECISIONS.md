@@ -23,6 +23,17 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` and deletes all `epoll` state, declarations, and implementation from `bpftime_shm` and `libruntime` (`libbpftime-agent.so` links zero `epoll` code or `.bss`). Emulated `epoll` descriptors live strictly in `runtime/syscall-server/local_epoll.{hpp,cpp}` as a trivially destructible flat fixed-size `.bss` table (`64` instances / `1024` entries, `~24 KiB` zero-init `.bss`, zero `std::` containers, zero runtime heap allocation/deallocation, zero new locks, zero exceptions). Returns the native kernel `memfd` directly on Linux (`ENOSYS` on non-Linux), inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
 
+- **2026-12-18: forbid mutating `errno` inside `runtime/src/` and `attach/` internals; preserve host `errno` at injection boundaries and set `errno` only at the outermost `syscall-server` POSIX emulation boundary** (extends the 2026-12-18 runtime redlines `#1281`).
+
+  > 能不能也禁止更改 errno？
+  >
+  > 对，立刻写进去
+
+  - **Zero internal `errno` writes**: Internal implementations in `runtime/src/` and `attach/` (BPF maps, handlers, shared-memory layers, helpers, attach backends) must not write `errno = ...` as an out-of-band error channel; return explicit negative error codes (`-EINVAL`, `-ENOENT`, `-EEXIST`, `-EBUSY`, `-ENOMEM`, etc.) directly or via explicit error out-parameters instead.
+  - **Transparent host `errno` preservation at injection boundaries**: Because underlying libc or kernel syscalls (such as `dlsym`, `clock_gettime`, `process_vm_readv`, or `futex`) can still overwrite `errno`, outermost host-injection entry points (`agent/`, attach trampolines, and `LD_PRELOAD` shims) save `errno` on entry and restore it on exit so host application threads never observe any `errno` change. Scattered inner `saved_errno` guards are removed as internal `errno` writes are eliminated.
+  - **Sole allowed `errno` setter (`syscall-server` POSIX emulation edge)**: `runtime/syscall-server/` emulates Linux syscalls for BPF loaders (such as `libbpf`), where POSIX requires returning `-1` with `errno` set on error; only the outermost syscall-emulation wrapper boundary converts internal negative return codes to `errno = -rc; return -1`.
+  - **Approval-gated file boundary**: `runtime/include/robust_shm_mutex.hpp` retains its separate explicit-approval gate from the 2026-12-17 `#1274` entry; its existing `errno` writes remain untouched until explicitly approved for modification.
+
 - **2026-12-18: runtime core redlines — zero C++ exceptions (`-fno-exceptions`), zero `std::` containers / runtime alloc-free / Boost dynamic containers, minimal lock-free or self-healing concurrency, zero lock poisoning, minimal runtime code, and replace `boost::interprocess` ASAP** (#1280, #1281, #1282, #1283).
 
   > 编译与错误处理：全 runtime 零异常、零 try/catch（-fno-exceptions），全走错误码。

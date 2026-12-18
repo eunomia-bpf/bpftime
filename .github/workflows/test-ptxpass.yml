@@ -26,6 +26,8 @@ on:
       - "third_party/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 permissions:
   contents: read
@@ -43,7 +45,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-          fetch-depth: 0
 
       - name: Initialize bpftool submodules (libbpf)
         run: |
