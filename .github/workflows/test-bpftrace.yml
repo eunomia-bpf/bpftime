@@ -722,8 +722,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PRs test the stricter INFO build; master pushes, nightly schedule,
-        # and dispatch test both INFO and TRACE.
+        # PRs test the stricter INFO build; master pushes and manual dispatch
+        # test both INFO and TRACE.
         log_level: ${{ fromJSON(github.event_name == 'pull_request' && '["INFO"]' || '["TRACE","INFO"]') }}
     # The VM runners or GitHub's, whichever is picked for this run; job
     # containers on a VM runner run --privileged against that VM's own kernel.
