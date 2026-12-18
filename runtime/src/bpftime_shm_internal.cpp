@@ -531,13 +531,8 @@ int bpftime_shm::add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
 		errno = EINVAL;
 		return -1;
 	}
-	std::lock_guard<std::mutex> lock(local_epolls_mutex);
-	auto it = local_epolls.find(epoll_fd);
-	if (it == local_epolls.end()) {
-		errno = EINVAL;
-		return -1;
-	}
-	it->second.push_back(local_epoll_entry{ false, swpe_fd, extra_data });
+	local_epolls[epoll_fd]->push_back(
+		local_epoll_entry{ false, swpe_fd, extra_data });
 	return 0;
 }
 int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
@@ -548,13 +543,8 @@ int bpftime_shm::add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
 		errno = EINVAL;
 		return -1;
 	}
-	std::lock_guard<std::mutex> lock(local_epolls_mutex);
-	auto it = local_epolls.find(epoll_fd);
-	if (it == local_epolls.end()) {
-		errno = EINVAL;
-		return -1;
-	}
-	it->second.push_back(local_epoll_entry{ true, ringbuf_fd, extra_data });
+	local_epolls[epoll_fd]->push_back(
+		local_epoll_entry{ true, ringbuf_fd, extra_data });
 	SPDLOG_DEBUG("Ringbuf {} added to epoll {}", ringbuf_fd, epoll_fd);
 	return 0;
 }
@@ -574,26 +564,20 @@ int bpftime_shm::epoll_create()
 
 int bpftime_shm::epoll_create_at(int fd)
 {
-	if (fd < 0) {
+	if (fd < 0 || static_cast<size_t>(fd) >= local_epolls.size()) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (manager != nullptr && manager->is_allocated(fd)) {
+	if ((manager != nullptr && manager->is_allocated(fd)) ||
+	    local_epolls[fd].has_value()) {
 		SPDLOG_ERROR(
 			"Creating epoll instance, but fd {} is already occupied",
 			fd);
 		errno = EEXIST;
 		return -1;
 	}
-	std::lock_guard<std::mutex> lock(local_epolls_mutex);
-	if (local_epolls.count(fd) != 0) {
-		SPDLOG_ERROR(
-			"Creating epoll instance, but fd {} is already occupied",
-			fd);
-		errno = EEXIST;
-		return -1;
-	}
-	local_epolls.emplace(fd, std::vector<local_epoll_entry>{});
+	local_epolls[fd].emplace();
+	++local_epoll_count;
 	SPDLOG_DEBUG("Epoll instance created: fd={}", fd);
 	return fd;
 }
@@ -604,20 +588,17 @@ const handler_variant &bpftime_shm::get_handler(int fd) const
 }
 bool bpftime_shm::is_epoll_fd(int fd) const
 {
-	if (fd < 0)
-		return false;
-	std::lock_guard<std::mutex> lock(local_epolls_mutex);
-	return local_epolls.count(fd) != 0;
+	return local_epoll_count > 0 && fd >= 0 &&
+	       static_cast<size_t>(fd) < local_epolls.size() &&
+	       local_epolls[fd].has_value();
 }
 int bpftime_shm::poll_epoll_ready(int fd, struct epoll_event *out_evts,
 				  int max_evt) const
 {
-	std::lock_guard<std::mutex> lock(local_epolls_mutex);
-	auto it = local_epolls.find(fd);
-	if (it == local_epolls.end())
+	if (!is_epoll_fd(fd))
 		return -1;
 	int ready_cnt = 0;
-	for (const auto &p : it->second) {
+	for (const auto &p : *local_epolls[fd]) {
 		if (ready_cnt >= max_evt)
 			break;
 		bool ready = false;
@@ -873,9 +854,17 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 	});
 }
 
-void bpftime_shm::drop_local_epoll_state_locked(int fd)
+void bpftime_shm::drop_local_epoll_state(int fd)
 {
-	local_epolls.erase(fd);
+	if (local_epoll_count == 0)
+		return;
+	if (fd >= 0 && static_cast<size_t>(fd) < local_epolls.size() &&
+	    local_epolls[fd].has_value()) {
+		local_epolls[fd].reset();
+		--local_epoll_count;
+	}
+	if (local_epoll_count == 0)
+		return;
 	// Like the kernel, keep a ringbuf registration while another fd still
 	// refers to the same ringbuf: retarget it at that fd.
 	int alias = -1;
@@ -884,7 +873,10 @@ void bpftime_shm::drop_local_epoll_state_locked(int fd)
 						 nullptr) :
 					 nullptr;
 	bool searched = false;
-	for (auto &[_, entries] : local_epolls) {
+	for (auto &slot : local_epolls) {
+		if (!slot)
+			continue;
+		auto &entries = *slot;
 		for (auto &e : entries) {
 			if (e.fd != fd || !e.is_ringbuf || impl == nullptr)
 				continue;
@@ -910,10 +902,7 @@ void bpftime_shm::drop_local_epoll_state_locked(int fd)
 
 void bpftime_shm::close_fd(int fd)
 {
-	{
-		std::lock_guard<std::mutex> lock(local_epolls_mutex);
-		drop_local_epoll_state_locked(fd);
-	}
+	drop_local_epoll_state(fd);
 	if (manager) {
 		manager->clear_id_at(fd, segment);
 	}
@@ -1161,6 +1150,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = shm_find_or_construct<bpftime::handler_manager>(
 			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
 			max_fd_count);
+		local_epolls.assign(manager->size(), std::nullopt);
+		local_epoll_count = 0;
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
 		runtime_config = shm_find_or_construct<struct runtime_config>(
@@ -1196,6 +1187,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = shm_construct<bpftime::handler_manager>(
 			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
 			max_fd_count);
+		local_epolls.assign(manager->size(), std::nullopt);
+		local_epoll_count = 0;
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
 		runtime_config = shm_construct<struct runtime_config>(
@@ -1396,10 +1389,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	std::string fallback_name = std::string("dup_") + handler.name.c_str();
 	// dup3 closes newfd first: drop any epoll state this process kept
 	// for it (an epoll instance, or a registration on its ringbuf).
-	{
-		std::lock_guard<std::mutex> lock(local_epolls_mutex);
-		drop_local_epoll_state_locked(newfd);
-	}
+	drop_local_epoll_state(newfd);
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {
@@ -1614,10 +1604,8 @@ bpftime::bpftime_shm::~bpftime_shm()
 	// The segment goes away with this object; clear every segment-backed
 	// pointer so a destroyed union member never leaves dangling addresses.
 	local_runtime_config.reset();
-	{
-		std::lock_guard<std::mutex> lock(local_epolls_mutex);
-		local_epolls.clear();
-	}
+	local_epolls.clear();
+	local_epoll_count = 0;
 	manager = nullptr;
 	runtime_config = nullptr;
 	injected_pids = nullptr;
@@ -1715,10 +1703,9 @@ bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
 
 void bpftime_shm::reset_server_state()
 {
-	{
-		std::lock_guard<std::mutex> lock(local_epolls_mutex);
-		local_epolls.clear();
-	}
+	for (auto &slot : local_epolls)
+		slot.reset();
+	local_epoll_count = 0;
 	if (manager == nullptr) {
 		return;
 	}

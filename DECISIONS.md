@@ -19,7 +19,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
 
-  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` (neither is read by target agents), stores emulated `epoll` descriptors in process-local `bpftime_shm::local_epolls`, returns the native kernel `memfd` directly on Linux, inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting >200 LOC net.
+  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` (neither is read by target agents), stores emulated `epoll` descriptors in a fixed-index process-local table (`bpftime_shm::local_epolls`, zero new locks and zero allocation in `SHM_OPEN_ONLY` agents), returns the native kernel `memfd` directly on Linux, inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
 
 - **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
 

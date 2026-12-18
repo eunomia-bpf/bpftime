@@ -15,8 +15,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <functional>
-#include <mutex>
-#include <unordered_map>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
@@ -399,8 +397,8 @@ class bpftime_shm {
 		int fd;
 		epoll_data_t data;
 	};
-	mutable std::mutex local_epolls_mutex;
-	std::unordered_map<int, std::vector<local_epoll_entry>> local_epolls;
+	std::vector<std::optional<std::vector<local_epoll_entry>>> local_epolls;
+	size_t local_epoll_count = 0;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool cuda_host_memory_registered = false;
 	// Cached device-visible base address of the shm segment in this process.
@@ -534,11 +532,11 @@ private:
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 	void init_async_tail_call(bool find_or_create);
 
-	// Called with local_epolls_mutex held, before slot `fd` is cleared or
-	// replaced (close, dup3 onto it). Drops the epoll instance at `fd`;
-	// a ringbuf registration on `fd` moves to another fd sharing the same
-	// ringbuf (dup/dup3) and is dropped only when none is left.
-	void drop_local_epoll_state_locked(int fd);
+	// Called before slot `fd` is cleared or replaced (close, dup3 onto it).
+	// Drops the epoll instance at `fd`; a ringbuf registration on `fd` moves
+	// to another fd sharing the same ringbuf (dup/dup3) and is dropped only
+	// when none is left.
+	void drop_local_epoll_state(int fd);
 
 	// Roll back a partially installed handler slot after a Boost
 	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
