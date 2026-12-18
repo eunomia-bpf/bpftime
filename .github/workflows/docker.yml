@@ -22,17 +22,6 @@ on:
     paths:
       - ".github/workflows/docker.yml"
       - "Dockerfile"
-      - "attach/**"
-      - "benchmark/**"
-      - "cmake/**"
-      - "runtime/**"
-      - "tools/**"
-      - "vm/**"
-      - "third_party/**"
-      - "CMakeLists.txt"
-      - ".gitmodules"
-      # Documentation-only changes do not start this workflow.
-      - "!**.md"
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
