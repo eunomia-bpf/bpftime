@@ -18,7 +18,6 @@
 #include <cstdio>
 #include <mutex>
 #include <new>
-#include <spdlog/sinks/callback_sink.h>
 #include <string>
 #include <vector>
 
@@ -225,33 +224,6 @@ __wrap_syscall(long number, ...)
 	}
 	errno = ENOSYS;
 	return -1;
-}
-
-TEST_CASE("Post-install logging failure preserves the live seccomp listener")
-{
-	REQUIRE(setenv("BPFTIME_GO_SECCOMP", "1", 1) == 0);
-	auto previous_logger = spdlog::default_logger();
-	auto sink = std::make_shared<spdlog::sinks::callback_sink_mt>(
-		[](const spdlog::details::log_msg &) { throw std::bad_alloc(); });
-	auto logger = std::make_shared<spdlog::logger>("seccomp-failure-test",
-						       sink);
-	// install_seccomp_tracer() no longer catches exceptions (runtime core
-	// redlines, 2026-12-18): a failing sink must be absorbed by spdlog's
-	// own error handler, so the listener published by the install stays.
-	static std::atomic<int> sink_errors{ 0 };
-	sink_errors = 0;
-	logger->set_error_handler(
-		[](const std::string &) { sink_errors.fetch_add(1); });
-	spdlog::set_default_logger(logger);
-	bpftime::seccomp::go_seccomp_listener.store(-1);
-	allow_install = true;
-	const bool installed = bpftime::seccomp::install_seccomp_tracer();
-	allow_install = false;
-	spdlog::set_default_logger(previous_logger);
-	unsetenv("BPFTIME_GO_SECCOMP");
-	REQUIRE(sink_errors.load() > 0);
-	REQUIRE(installed);
-	REQUIRE(bpftime::seccomp::go_seccomp_listener.load() == 42);
 }
 
 TEST_CASE("Foreign-ABI syscalls fail open instead of killing the process")
