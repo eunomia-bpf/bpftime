@@ -9,10 +9,9 @@
 
 #if defined(BPFTIME_ENABLE_GDRCOPY)
 #include <array>
+#include <atomic>
 #include <dlfcn.h>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace bpftime
 {
@@ -131,19 +130,97 @@ struct gdrcopy_mapping_state {
 	uint8_t *mapped_cpu_base = nullptr;
 };
 
-std::unordered_map<const void *, gdrcopy_mapping_state> &
-get_mapping_state_by_mapping_key()
+// Fixed-capacity .bss slot table (one entry per GPU map, keyed by owner
+// pointer): lock-free single-writer publication, no mutex or heap use. A full
+// table or in-flight slot fails open to the cuMemcpy fallback.
+enum gdrcopy_slot_state : uint32_t {
+	GDRCOPY_SLOT_EMPTY = 0,
+	GDRCOPY_SLOT_WRITING = 1,
+	GDRCOPY_SLOT_READY = 2,
+	GDRCOPY_SLOT_DELETING = 3,
+};
+
+struct gdrcopy_slot {
+	// One atomic word packs the state in its low 2 bits and the owner key
+	// pointer in the upper bits (owner objects are at least 4-byte aligned).
+	// Reserving a slot therefore publishes (key, WRITING) in a single atomic
+	// operation, so two callers can never both win a reservation for one key.
+	std::atomic<uintptr_t> word{ 0 };
+	gdrcopy_mapping_state value;
+};
+
+constexpr size_t kGdrcopyMappingSlotCount = 256;
+struct gdrcopy_mapping_table {
+	gdrcopy_slot slots[kGdrcopyMappingSlotCount];
+};
+static_assert(std::is_trivially_destructible_v<gdrcopy_mapping_table>);
+static gdrcopy_mapping_table mapping_table;
+
+static uintptr_t gdrcopy_make_word(const void *key, uint32_t state)
 {
-	static std::unordered_map<const void *, gdrcopy_mapping_state>
-		state_by_mapping_key;
-	return state_by_mapping_key;
+	return reinterpret_cast<uintptr_t>(key) | (state & 3u);
 }
 
-std::mutex &get_mapping_state_mutex()
+static const void *gdrcopy_word_key(uintptr_t word)
 {
-	static std::mutex mutex;
-	return mutex;
+	return reinterpret_cast<const void *>(word & ~uintptr_t{ 3 });
 }
+
+// Returns the READY slot for key, or a unique WRITING slot reserved for the
+// caller; nullptr when another thread owns the slot or the table is full.
+gdrcopy_slot *acquire_mapping_slot(const void *key)
+{
+	gdrcopy_slot *free_slot = nullptr;
+	for (auto &slot : mapping_table.slots) {
+		const uintptr_t w = slot.word.load(std::memory_order_acquire);
+		const uint32_t state = w & 3u;
+		if ((state == GDRCOPY_SLOT_READY ||
+		     state == GDRCOPY_SLOT_WRITING) &&
+		    gdrcopy_word_key(w) == key)
+			return state == GDRCOPY_SLOT_READY ? &slot : nullptr;
+		if (w == 0 && !free_slot)
+			free_slot = &slot;
+	}
+	if (!free_slot)
+		return nullptr;
+	uintptr_t expected = 0;
+	if (!free_slot->word.compare_exchange_strong(
+		    expected, gdrcopy_make_word(key, GDRCOPY_SLOT_WRITING),
+		    std::memory_order_acq_rel, std::memory_order_acquire))
+		return nullptr;
+	// A concurrent caller may have reserved another slot for the same key.
+	// Release this reservation and fail open so the mapping is created once.
+	for (auto &slot : mapping_table.slots) {
+		if (&slot == free_slot)
+			continue;
+		const uintptr_t w = slot.word.load(std::memory_order_acquire);
+		const uint32_t state = w & 3u;
+		if ((state == GDRCOPY_SLOT_READY ||
+		     state == GDRCOPY_SLOT_WRITING) &&
+		    gdrcopy_word_key(w) == key) {
+			free_slot->word.store(0, std::memory_order_release);
+			return nullptr;
+		}
+	}
+	return free_slot;
+}
+
+// Publishes a reserved WRITING slot as READY on every scope exit, so a failed
+// initialization stays cached as attempted=true, enabled=false.
+struct gdrcopy_slot_ready_guard {
+	gdrcopy_slot *slot;
+	bool armed;
+	~gdrcopy_slot_ready_guard()
+	{
+		if (armed) {
+			const uintptr_t w =
+				slot->word.load(std::memory_order_acquire);
+			slot->word.store(
+				(w & ~uintptr_t{ 3 }) | GDRCOPY_SLOT_READY,
+				std::memory_order_release);
+		}
+	}
+};
 
 bool gdrcopy_enabled_for_per_key_bytes(uint64_t per_key_bytes)
 {
@@ -176,8 +253,14 @@ bool copy_from_device_to_host_with_gdrcopy(const void *mapping_key,
 		return false;
 	}
 
-	std::lock_guard<std::mutex> guard(get_mapping_state_mutex());
-	auto &state = get_mapping_state_by_mapping_key()[mapping_key];
+	gdrcopy_slot *slot = acquire_mapping_slot(mapping_key);
+	if (!slot)
+		return false;
+	gdrcopy_slot_ready_guard ready_guard{
+		slot, (slot->word.load(std::memory_order_acquire) & 3u) ==
+			      GDRCOPY_SLOT_WRITING
+	};
+	gdrcopy_mapping_state &state = slot->value;
 
 	if (!state.attempted) {
 		state.attempted = true;
@@ -316,35 +399,42 @@ void destroy_gdrcopy_mapping_for_owner(const void *mapping_key,
 		return;
 	}
 
-	std::lock_guard<std::mutex> guard(get_mapping_state_mutex());
-	auto &state_by_mapping_key = get_mapping_state_by_mapping_key();
-
-	auto it = state_by_mapping_key.find(mapping_key);
-	if (it == state_by_mapping_key.end()) {
+	for (auto &slot : mapping_table.slots) {
+		const uintptr_t w = slot.word.load(std::memory_order_acquire);
+		if ((w & 3u) != GDRCOPY_SLOT_READY ||
+		    gdrcopy_word_key(w) != mapping_key)
+			continue;
+		uintptr_t expected = w;
+		if (!slot.word.compare_exchange_strong(
+			    expected,
+			    gdrcopy_make_word(mapping_key, GDRCOPY_SLOT_DELETING),
+			    std::memory_order_acq_rel,
+			    std::memory_order_acquire))
+			return;
+		gdrcopy_mapping_state &mapping = slot.value;
+		if (mapping.enabled && mapping.gdr_context) {
+			auto &function_table = get_gdrcopy_table();
+			if (function_table.gdr_unmap_fn) {
+				function_table.gdr_unmap_fn(
+					mapping.gdr_context,
+					mapping.gdr_memory_handle,
+					mapping.mapped_bar_address,
+					total_buffer_size);
+			}
+			if (function_table.gdr_unpin_buffer_fn) {
+				function_table.gdr_unpin_buffer_fn(
+					mapping.gdr_context,
+					mapping.gdr_memory_handle);
+			}
+			if (function_table.gdr_close_fn) {
+				function_table.gdr_close_fn(
+					mapping.gdr_context);
+			}
+		}
+		slot.value = {};
+		slot.word.store(0, std::memory_order_release);
 		return;
 	}
-	auto &state = it->second;
-	if (!state.enabled || !state.gdr_context) {
-		state_by_mapping_key.erase(it);
-		return;
-	}
-
-	auto &function_table = get_gdrcopy_table();
-	if (function_table.gdr_unmap_fn) {
-		function_table.gdr_unmap_fn(state.gdr_context,
-					    state.gdr_memory_handle,
-					    state.mapped_bar_address,
-					    total_buffer_size);
-	}
-	if (function_table.gdr_unpin_buffer_fn) {
-		function_table.gdr_unpin_buffer_fn(state.gdr_context,
-						   state.gdr_memory_handle);
-	}
-	if (function_table.gdr_close_fn) {
-		function_table.gdr_close_fn(state.gdr_context);
-	}
-
-	state_by_mapping_key.erase(it);
 }
 
 } // namespace gdrcopy
