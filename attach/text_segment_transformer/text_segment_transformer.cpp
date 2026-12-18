@@ -245,7 +245,7 @@ static bool is_accumulator_register(unsigned reg)
 	       reg == X86_REG_AL || reg == X86_REG_AH;
 }
 
-static bool setup_low_syscall_trampoline()
+static int setup_low_syscall_trampoline()
 {
 	constexpr size_t slots_size = NR_syscalls * LOW_TRAMPOLINE_SLOT_SIZE;
 	constexpr size_t mapping_size = (slots_size + 12 + 0xfff) & ~0xfff;
@@ -253,6 +253,7 @@ static bool setup_low_syscall_trampoline()
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 	void *mapping = MAP_FAILED;
+	int last_err = ENOMEM;
 	for (uintptr_t address = 0x10000; address < 0x10000000;
 	     address += 0x10000) {
 		mapping = mmap((void *)address, mapping_size,
@@ -261,9 +262,10 @@ static bool setup_low_syscall_trampoline()
 			       -1, 0);
 		if (mapping != MAP_FAILED)
 			break;
+		last_err = errno;
 	}
 	if (mapping == MAP_FAILED)
-		return false;
+		return last_err ? -last_err : -ENOMEM;
 
 	auto *base = static_cast<uint8_t *>(mapping);
 	auto *common = base + slots_size;
@@ -284,14 +286,13 @@ static bool setup_low_syscall_trampoline()
 	common[10] = 0xff;
 	common[11] = 0xe0; // jmp *%rax
 	if (mprotect(mapping, mapping_size, PROT_READ | PROT_EXEC) != 0) {
-		int saved_errno = errno;
+		int err = errno;
 		munmap(mapping, mapping_size);
-		errno = saved_errno;
-		return false;
+		return err ? -err : -EIO;
 	}
 	low_trampoline_begin = (uintptr_t)mapping;
 	low_trampoline_end = low_trampoline_begin + mapping_size;
-	return true;
+	return 0;
 }
 
 static inline bool rewrite_segment(uint8_t *code, size_t len, int perm)
@@ -461,10 +462,10 @@ bool setup_syscall_tracer()
 		    mmap(0x0, 0x1000, PROT_EXEC | PROT_READ | PROT_WRITE,
 			 MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
 	    mmap_addr == MAP_FAILED) {
-		if (!setup_low_syscall_trampoline()) {
+		if (int err = setup_low_syscall_trampoline(); err < 0) {
 			SPDLOG_ERROR(
-				"Failed to map either syscall trampoline: errno={}, message={}",
-				errno, strerror(errno));
+				"Failed to map either syscall trampoline: err={}, message={}",
+				-err, strerror(-err));
 			return false;
 		}
 		use_low_trampoline = true;
