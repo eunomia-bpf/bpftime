@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Verify the executable's lifecycle and concurrent process isolation."""
+import errno
 import os
 from pathlib import Path
 import re
@@ -11,9 +12,9 @@ import uuid
 exe, mode = sys.argv[1:]
 env = os.environ.copy()
 env.update(BPFTIME_SHM_MEMORY_MB="8", BPFTIME_MAX_FD_COUNT="128")
-# Boost.Interprocess uses POSIX shm under /dev/shm on Linux and falls back
-# to files under /tmp/boost_interprocess on Darwin.
-shm_dir = Path("/tmp/boost_interprocess") if sys.platform == "darwin" else Path("/dev/shm")
+# Flat SHM uses POSIX shm under /dev/shm on Linux and deterministic files under
+# /tmp/bpftime_shm on Darwin.
+shm_dir = Path("/tmp/bpftime_shm") if sys.platform == "darwin" else Path("/dev/shm")
 shm_dir.mkdir(parents=True, exist_ok=True)
 # Prove an inherited SHM name is untouched; never use the user's default.
 sentinel = shm_dir / ("runtime-library-sentinel-" + uuid.uuid4().hex)
@@ -65,7 +66,8 @@ try:
                        BPFTIME_MAX_FD_COUNT="1048576")
     failed = subprocess.run([exe], env=failure_env, capture_output=True,
                             text=True, timeout=10)
-    assert failed.returncode != 0 and "bad_alloc" in failed.stderr, failed
+    expected_oom = f"failed to create shared memory: {os.strerror(errno.ENOMEM)}"
+    assert failed.returncode != 0 and expected_oom in failed.stderr, failed
     failed_name = re.search(r"^shm=(.+)$", failed.stdout, re.M).group(1)
     assert not (shm_dir / failed_name).exists(), failed_name
     assert sentinel.read_bytes() == b"owned by test, must survive"
