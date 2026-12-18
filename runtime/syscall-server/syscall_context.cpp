@@ -1843,16 +1843,14 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 	} else if (fd != -1 && bpftime_is_software_perf_event(fd)) {
 		SPDLOG_DEBUG(
 			"Entering mocked mmap64: software perf event handler");
-		errno = 0;
+		int err = 0;
 		if (auto ptr = bpftime_get_software_perf_event_raw_buffer(
-			    fd, length);
+			    fd, length, &err);
 		    ptr != nullptr) {
 			mocked_mmap_values.insert((uintptr_t)ptr);
 			return ptr;
 		}
-		if (errno == 0) {
-			errno = ENOMEM;
-		}
+		errno = err != 0 ? -err : ENOMEM;
 		return MAP_FAILED;
 	}
 	SPDLOG_DEBUG(
