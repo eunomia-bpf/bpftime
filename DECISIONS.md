@@ -16,7 +16,7 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
-- **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) and build-time symbol gates while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
+- **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 
   > 标准库是不是可以白名单啥的？
   >
@@ -28,9 +28,9 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 改文档并且把编译器track 的issue 开起来，然后你现在就去一个个修一个个做
 
-  - **Primary enforcement (compiler flags + build-time symbol gate, tracked in #1315)**: Rather than relying solely on manual prose lists, enforce `runtime/` and `attach/` redlines mechanically in CMake: compile clean translation units (and progressively full targets as #1280/#1281 land) with `-fno-exceptions` (plus `-Werror=exit-time-destructors` on Clang) and verify via a post-build `nm -u` symbol gate that protected object files emit zero `_Znwm`/`_Znam` (`operator new`), zero `__cxa_throw`, and zero `__cxa_atexit`.
-  - **Zero-overhead `std::` views preferred over raw pointers**: Any `std::` value/view primitive that compiles cleanly under `-fno-exceptions` with zero heap allocation, zero `__cxa_atexit`, and zero hidden locks/syscalls is preferred over raw C arrays and raw `(ptr, len)` pointer pairs — notably `std::array<T, N>` (bounds checks + `[]`), `std::span<T>`, `std::string_view`, lock-free `std::atomic<T>`, trivial `std::optional<T>` / `std::variant<...>` (with `std::get_if`) / `std::pair` / `std::tuple`, `<charconv>`, `<type_traits>`, `<bit>`, and non-allocating `<algorithm>`.
-  - **Existing prohibitions unchanged**: The 2026-12-18 runtime redlines (`#1280`/`#1281`/`#1282`) and the 2026-11-26 compile-flag background-thread decision stay exactly as written; this entry adds no new prohibitions.
+  - **Compiler-flag enforcement (to be rolled out under #1315 / #1316)**: Rather than relying solely on a manual prose allowlist, enforce the zero-exception redline in CMake with `-fno-exceptions` (and `SPDLOG_NO_EXCEPTIONS`), fixing remaining translation units step by step. Any additional opt-in per-object symbol checks for hot-path `runtime/` objects are tracked separately as proposals in #1315 so setup-only GPU attachers and flag-gated background threads are unaffected.
+  - **Zero-overhead `std::` views preferred over raw pointers**: Non-allocating, trivially destructible `std::` value/view primitives are allowed in `runtime/` and preferred over raw C arrays and raw `(ptr, len)` pointer pairs — notably `std::array<T, N>`, `std::span<T>`, `std::string_view`, lock-free `std::atomic<T>`, trivial `std::optional<T>` / `std::variant<...>` / `std::pair` / `std::tuple`, `<charconv>`, `<type_traits>`, `<bit>`, and non-allocating `<algorithm>`. Avoid throwing/aborting accessors (`.at()`, `.value()`, throwing `std::get`): under `-fno-exceptions`, `.at()` still calls libstdc++ `std::__throw_*` and `.value()`/`std::get` abort; use explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if`.
+  - **Existing decisions unchanged**: The 2026-12-18 runtime redlines (`#1280`/`#1281`/`#1282`, including zero heap `std::` containers and zero global static heap containers in `runtime/`) and the 2026-11-26 compile-flag background-thread decision stay exactly as written; this entry adds no new prohibitions.
 
 - **2026-12-18: unify `QUEUE` and `STACK` maps onto one preallocated circular buffer guarded by an internal `robust_shm_recovering_mutex` (`should_lock = false`)** (replaces closed #1214; executes the 2026-12-18 lock-poisoning ban and runtime redlines above).
 
