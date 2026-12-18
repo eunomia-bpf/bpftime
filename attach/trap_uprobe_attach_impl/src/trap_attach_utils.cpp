@@ -4,19 +4,16 @@
  * All rights reserved.
  */
 #include "trap_attach_utils.hpp"
-#include <cerrno>
-#include <cstdio>
+#include "proc_maps_utils.hpp"
 #include <cstring>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <link.h>
 #include <spdlog/spdlog.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vector>
 
@@ -24,19 +21,6 @@ namespace bpftime::attach::trap
 {
 namespace
 {
-std::string get_executable_path()
-{
-	char exec_path[PATH_MAX] = { 0 };
-	ssize_t len =
-		readlink("/proc/self/exe", exec_path, sizeof(exec_path) - 1);
-	if (len < 0) {
-		SPDLOG_ERROR("Error retrieving executable path: {}", errno);
-		return "";
-	}
-	exec_path[len] = '\0';
-	return exec_path;
-}
-
 bool same_file(const std::string &a, const std::string &b)
 {
 	if (a == b)
@@ -63,7 +47,7 @@ struct loaded_module {
 std::vector<loaded_module> enumerate_modules()
 {
 	std::vector<loaded_module> result;
-	auto exe = get_executable_path();
+	auto exe = proc_maps::get_executable_path();
 	// Walk every loaded ELF object. dlpi_addr is the load bias (link-time
 	// vaddr subtracted from the runtime address); base is the runtime
 	// address corresponding to file offset 0, derived from PT_LOAD headers.
@@ -169,26 +153,6 @@ void *lookup_symbol_in_file(const loaded_module &m, const char *name)
 	munmap(map, size);
 	return result;
 }
-
-std::string unescape_proc_path(std::string path)
-{
-	std::string result;
-	result.reserve(path.size());
-	for (size_t i = 0; i < path.size(); i++) {
-		if (path[i] == '\\' && i + 3 < path.size() &&
-		    path[i + 1] >= '0' && path[i + 1] <= '7' &&
-		    path[i + 2] >= '0' && path[i + 2] <= '7' &&
-		    path[i + 3] >= '0' && path[i + 3] <= '7') {
-			result.push_back((char)((path[i + 1] - '0') * 64 +
-						(path[i + 2] - '0') * 8 +
-						path[i + 3] - '0'));
-			i += 3;
-		} else {
-			result.push_back(path[i]);
-		}
-	}
-	return result;
-}
 } // namespace
 
 void *get_module_base_addr(const char *module_name)
@@ -210,52 +174,13 @@ void *
 resolve_function_addr_by_module_offset(const std::string_view &module_name,
 				       uintptr_t func_offset)
 {
-	std::string target(module_name);
-	if (target.empty()) {
-		char exe_buf[PATH_MAX] = {};
-		ssize_t n = readlink("/proc/self/exe", exe_buf,
-				     sizeof(exe_buf) - 1);
-		if (n > 0)
-			target.assign(exe_buf, static_cast<size_t>(n));
-	}
+	std::string target = module_name.empty() ?
+				     proc_maps::get_executable_path() :
+				     std::string(module_name);
 	if (!target.empty()) {
-		struct stat target_st = {};
-		const bool have_st = stat(target.c_str(), &target_st) == 0;
-		std::ifstream maps("/proc/self/maps");
-		std::string line;
-		while (std::getline(maps, line)) {
-			unsigned long long start = 0, end = 0, pgoff = 0,
-					   inode = 0;
-			unsigned dev_major = 0, dev_minor = 0;
-			char perms[5] = {};
-			int path_offset = 0;
-			if (sscanf(line.c_str(),
-				   "%llx-%llx %4s %llx %x:%x %llu %n", &start,
-				   &end, perms, &pgoff, &dev_major, &dev_minor,
-				   &inode, &path_offset) != 7)
-				continue;
-			if (perms[2] != 'x' || end <= start)
-				continue;
-			if (func_offset < pgoff ||
-			    func_offset - pgoff >= end - start)
-				continue;
-			std::string path =
-				unescape_proc_path(line.substr(path_offset));
-			if (path.empty() || path.front() != '/' ||
-			    path.ends_with(" (deleted)"))
-				continue;
-			bool matched = (path == target) ||
-				       (have_st && inode != 0 &&
-					inode == target_st.st_ino &&
-					dev_major == major(target_st.st_dev) &&
-					dev_minor == minor(target_st.st_dev)) ||
-				       same_file(path, target);
-			if (matched) {
-				return reinterpret_cast<void *>(
-					static_cast<uintptr_t>(start) +
-					(func_offset -
-					 static_cast<uintptr_t>(pgoff)));
-			}
+		if (void *vma_addr = proc_maps::resolve_exec_vma_by_file_offset(
+			    target, func_offset)) {
+			return vma_addr;
 		}
 	}
 	void *base = get_module_base_addr(std::string(module_name).c_str());
@@ -274,41 +199,7 @@ resolve_function_addr_by_module_offset(const std::string_view &module_name,
 std::optional<std::string>
 resolve_mapped_module_path(const std::string_view &module_name)
 {
-	std::string name(module_name);
-	unsigned pid = 0;
-	unsigned long long wanted_start = 0, wanted_end = 0;
-	int consumed = 0;
-	if (sscanf(name.c_str(), "/proc/%u/map_files/%llx-%llx%n", &pid,
-		   &wanted_start, &wanted_end, &consumed) != 3 ||
-	    consumed != static_cast<int>(name.size()))
-		return name;
-	if ((pid_t)pid != getpid() || wanted_start >= wanted_end)
-		return {};
-
-	std::ifstream maps("/proc/self/maps");
-	std::string line;
-	while (std::getline(maps, line)) {
-		unsigned long long start, end, offset, inode;
-		unsigned dev_major, dev_minor;
-		char permissions[5] = {};
-		int path_offset = 0;
-		if (sscanf(line.c_str(), "%llx-%llx %4s %llx %x:%x %llu %n",
-			   &start, &end, permissions, &offset, &dev_major,
-			   &dev_minor, &inode, &path_offset) != 7 ||
-		    end <= wanted_start || start >= wanted_end)
-			continue;
-		std::string path = unescape_proc_path(line.substr(path_offset));
-		struct stat st = {};
-		if (path.empty() || path.front() != '/' ||
-		    path.ends_with(" (deleted)") ||
-		    stat(path.c_str(), &st) != 0 ||
-		    (inode != 0 && st.st_ino != inode) ||
-		    major(st.st_dev) != dev_major ||
-		    minor(st.st_dev) != dev_minor)
-			return {};
-		return path;
-	}
-	return {};
+	return proc_maps::resolve_mapped_module_path(module_name);
 }
 
 void *find_function_addr_by_name(const char *name)
