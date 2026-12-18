@@ -16,7 +16,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -312,12 +311,15 @@ private:
 	// Holds the ownership of all attach impls
 	std::vector<std::unique_ptr<attach::base_attach_impl>>
 		attach_impl_holders;
-	// Record which handlers were already instantiated
-	std::set<int> instantiated_handlers;
+	bool is_handler_instantiated(int id) const noexcept
+	{
+		return instantiated_progs.contains(id) ||
+		       instantiated_attach_links.contains(id) ||
+		       instantiated_perf_events.contains(id);
+	}
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
-				   std::set<int> &stk,
-				   const runtime_config &config,
+				   int depth, const runtime_config &config,
 				   bool handle_nv_attach_impl);
 	int instantiate_prog_handler_at(int id, const bpf_prog_handler &handler,
 					const runtime_config &config);
