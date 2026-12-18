@@ -379,9 +379,7 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	const ebpf_inst *insns = handler.insns.data();
 	size_t cnt = handler.insns.size();
 	const char *name = handler.name.c_str();
-	instantiated_progs[id] =
-		std::make_unique<bpftime_prog>(insns, cnt, name);
-	bpftime_prog *prog = instantiated_progs[id].get();
+	auto prog = std::make_unique<bpftime_prog>(insns, cnt, name);
 	prog->set_prog_fd(id);
 	// Attach-impl-defined helpers (e.g. the CUDA/GPU helper group) must be
 	// registered into the prog before it is loaded:
@@ -390,12 +388,13 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	for (const auto &item : helpers) {
 		prog->bpftime_prog_register_raw_helper(item.second);
 	}
-	if (int err = load_prog_and_helpers(prog, config); err < 0) {
+	if (int err = load_prog_and_helpers(prog.get(), config); err < 0) {
 		SPDLOG_ERROR(
 			"Failed to load program helpers for prog handler {}: {}",
 			id, err);
 		return err;
 	}
+	instantiated_progs[id] = std::move(prog);
 	instantiated_handlers.insert(id);
 	return 0;
 }
@@ -406,8 +405,13 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		"Instantiating link handler: prog {} -> perf event {}, cookie {}",
 		handler.prog_id, handler.attach_target_id,
 		handler.attach_cookie.value_or(0));
-	auto &[priv_data, attach_type] =
-		instantiated_perf_events[handler.attach_target_id];
+	auto perf_itr = instantiated_perf_events.find(handler.attach_target_id);
+	if (perf_itr == instantiated_perf_events.end()) {
+		SPDLOG_ERROR("Perf event handler {} is not instantiated",
+			     handler.attach_target_id);
+		return -ENOENT;
+	}
+	auto &[priv_data, attach_type] = perf_itr->second;
 	attach::base_attach_impl *attach_impl;
 	// Find what kind of attach type it is
 	if (auto itr = attach_impls.find(attach_type);
