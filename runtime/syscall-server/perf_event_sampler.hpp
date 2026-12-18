@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -191,12 +192,12 @@ class software_perf_event_sampler {
 		const char *raw = std::getenv(name);
 		if (!raw || raw[0] < '0' || raw[0] > '9')
 			return false;
-		char *end = nullptr;
-		errno = 0;
-		unsigned long long val = std::strtoull(raw, &end, 10);
-		if (errno != 0 || end == raw || *end != '\0')
+		const char *end = raw + std::strlen(raw);
+		uint64_t val = 0;
+		auto [ptr, ec] = std::from_chars(raw, end, val, 10);
+		if (ec != std::errc{} || ptr != end)
 			return false;
-		out = static_cast<uint64_t>(val);
+		out = val;
 		return true;
 	}
 
@@ -807,37 +808,34 @@ class software_perf_event_sampler {
 				continue;
 			}
 			slot.executing = 1;
-			try {
-				bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
-				if (!prog) {
-					(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
-					prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
-				}
-				if (prog && slot.ctx_len > 0) {
-					uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
-					std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
-					perf_sample_override ov{
-						slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
-						slot.stack_len ? ring->stack_buf(idx) : nullptr,
-						slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
-						slot.ktime_ns, slot.has_cookie != 0,
-						slot.attach_cookie, slot.func_ip
-					};
-					struct ov_guard_t {
-						const perf_sample_override *prev;
-						explicit ov_guard_t(const perf_sample_override *c) noexcept
-							: prev(current_perf_sample_override)
-						{ current_perf_sample_override = c; }
-						~ov_guard_t() noexcept { current_perf_sample_override = prev; }
-					} ov_guard(&ov);
-					scoped_async_vcpu_override vcpu_guard(
-						slot.tail_call_depth > 0 ?
-							static_cast<int>(ring->real_ncpu + idx) : -1);
-					scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
-					uint64_t ret = 0;
-					(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
-				}
-			} catch (...) {
+			bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+			if (!prog) {
+				(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+				prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+			}
+			if (prog && slot.ctx_len > 0) {
+				uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+				std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
+				perf_sample_override ov{
+					slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
+					slot.stack_len ? ring->stack_buf(idx) : nullptr,
+					slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
+					slot.ktime_ns, slot.has_cookie != 0,
+					slot.attach_cookie, slot.func_ip
+				};
+				struct ov_guard_t {
+					const perf_sample_override *prev;
+					explicit ov_guard_t(const perf_sample_override *c) noexcept
+						: prev(current_perf_sample_override)
+					{ current_perf_sample_override = c; }
+					~ov_guard_t() noexcept { current_perf_sample_override = prev; }
+				} ov_guard(&ov);
+				scoped_async_vcpu_override vcpu_guard(
+					slot.tail_call_depth > 0 ?
+						static_cast<int>(ring->real_ncpu + idx) : -1);
+				scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
+				uint64_t ret = 0;
+				(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
 			}
 			slot.executing = 0;
 			slot.ready.store(0, std::memory_order_release);

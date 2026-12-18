@@ -24,7 +24,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <dlfcn.h>
-#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <memory>
@@ -430,11 +429,8 @@ static void remove_syscall_server_global_shm() noexcept
 	if (!bpftime_global_shm_is_initialized()) {
 		if (startup_state().owns_shm &&
 		    getpid() == startup_state().owner_pid) {
-			try {
-				boost::interprocess::shared_memory_object::remove(
-					startup_state().shm_name.c_str());
-			} catch (...) {
-			}
+			boost::interprocess::shared_memory_object::remove(
+				startup_state().shm_name.c_str());
 		}
 		return;
 	}
@@ -467,140 +463,118 @@ static void remove_syscall_server_global_shm() noexcept
 	if (!agent_snapshot_ok || has_alive_agent) {
 		return;
 	}
-	// Boost remove() is the only throwing call in this noexcept handler.
-	try {
-		boost::interprocess::shared_memory_object::remove(
-			startup_state().shm_name.c_str());
-	} catch (...) {
-	}
+	boost::interprocess::shared_memory_object::remove(
+		startup_state().shm_name.c_str());
 }
 
 // 1 = created the segment, 0 = attached to an existing one, negative = error.
-// The Boost open is the one remaining throwing boundary here.
+// Narrow Boost-only boundary until boost::interprocess is replaced.
 static int initialize_global_shm_with_ownership()
 {
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-		return 1;
-	} catch (const boost::interprocess::interprocess_exception &error) {
-		if (error.get_error_code() !=
-		    boost::interprocess::already_exists_error) {
-			SPDLOG_ERROR("Failed to create shared memory: {}",
+	for (const auto mode : { shm_open_type::SHM_CREATE_ONLY,
+				 shm_open_type::SHM_CREATE_OR_OPEN }) {
+		try {
+			bpftime_initialize_global_shm(mode);
+			return mode == shm_open_type::SHM_CREATE_ONLY ? 1 : 0;
+		} catch (const boost::interprocess::interprocess_exception
+				 &error) {
+			if (mode == shm_open_type::SHM_CREATE_ONLY &&
+			    error.get_error_code() ==
+				    boost::interprocess::already_exists_error)
+				continue;
+			SPDLOG_ERROR("Failed to initialize shared memory: {}",
 				     error.what());
-			boost::interprocess::shared_memory_object::remove(
-				startup_state().shm_name.c_str());
+			if (mode == shm_open_type::SHM_CREATE_ONLY)
+				boost::interprocess::shared_memory_object::remove(
+					startup_state().shm_name.c_str());
 			return -EIO;
 		}
-	} catch (const std::exception &error) {
-		SPDLOG_ERROR("Failed to create shared memory: {}",
-			     error.what());
-		boost::interprocess::shared_memory_object::remove(
-			startup_state().shm_name.c_str());
-		return -EIO;
 	}
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
-	} catch (const std::exception &error) {
-		SPDLOG_ERROR("Failed to open shared memory: {}", error.what());
-		return -EIO;
-	}
-	return 0;
+	return -EIO;
 }
 
 int start_up(syscall_context &ctx)
 {
 	std::call_once(startup_state().once, [&ctx]() {
-		// Residual Boost/verifier allocations become a stored error code.
-		try {
-			SPDLOG_INFO("Starting syscall server..");
-			auto runtime_config =
-				construct_runtime_config_from_env();
-			SPDLOG_INFO("Initialize syscall server");
+		SPDLOG_INFO("Starting syscall server..");
+		auto runtime_config = construct_runtime_config_from_env();
+		SPDLOG_INFO("Initialize syscall server");
 
-			startup_state().shm_name = get_global_shm_name();
-			startup_state().owner_pid = getpid();
-			shm_lifecycle_lock lifecycle_lock(
-				startup_state().shm_name.c_str());
-			const int shm_ownership =
-				initialize_global_shm_with_ownership();
-			if (shm_ownership < 0) {
-				startup_state().startup_result = shm_ownership;
-				return;
-			}
-			// Only the segment creator — or a loader reclaiming a
-			// stale segment left by a crashed/SIGKILL'd server with
-			// no other live syscall-server PID — may reset handlers.
-			// Removing the segment at exit stays with its creator.
-			const bool owns_session =
-				shm_ownership == 1 ||
-				!has_other_alive_syscall_server(getpid());
-			startup_state().owns_shm = shm_ownership == 1;
-			std::atexit(remove_syscall_server_global_shm);
-			if (!shm_holder.global_shared_memory
-				     .add_pid_into_alive_syscall_server_set(
-					     getpid())) {
-				SPDLOG_WARN(
-					"Unable to record alive syscall-server pid; disabling automatic shm removal");
-				startup_state().owns_shm = false;
-			}
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-			if (!ctx.initialize_cuda()) {
-				startup_state().startup_result = -EIO;
-				return;
-			}
-#endif
-			if (owns_session) {
-				shm_holder.global_shared_memory
-					.begin_new_session();
-			} else {
-				SPDLOG_DEBUG(
-					"start_up: attaching to active syscall-server session; preserving live handlers");
-			}
-			shm_holder.global_shared_memory.set_mock_setter(
-				[&](bool flg) {
-					ctx.enable_mock_after_initialized.store(
-						flg, std::memory_order_relaxed);
-				});
-#ifdef ENABLE_BPFTIME_VERIFIER
-			std::vector<int32_t> helper_ids;
-			std::map<int32_t,
-				 bpftime::verifier::BpftimeHelperProrotype>
-				non_kernel_helpers;
-			if (runtime_config.enable_kernel_helper_group) {
-				for (auto x : bpftime_helper_group::
-					     get_kernel_utils_helper_group()
-						     .get_helper_ids()) {
-					helper_ids.push_back(x);
-				}
-			}
-			if (runtime_config.enable_shm_maps_helper_group) {
-				for (auto x : bpftime_helper_group::
-					     get_shm_maps_helper_group()
-						     .get_helper_ids()) {
-					helper_ids.push_back(x);
-				}
-			}
-			if (runtime_config.enable_ufunc_helper_group) {
-				for (const auto &[k, v] :
-				     get_ufunc_helper_protos()) {
-					helper_ids.push_back(k);
-					non_kernel_helpers[k] = v;
-				}
-			}
-			verifier::set_available_helpers(helper_ids);
-			SPDLOG_INFO("Enabling {} helpers", helper_ids.size());
-			verifier::set_non_kernel_helpers(non_kernel_helpers);
-#endif
-			bpftime_set_runtime_config(std::move(runtime_config));
-			// Set a variable to indicate the program that it's
-			// controlled by bpftime
-			setenv("BPFTIME_USED", "1", 0);
-			SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
-			SPDLOG_INFO("bpftime-syscall-server started");
-		} catch (...) {
-			SPDLOG_ERROR("syscall server startup failed");
-			startup_state().startup_result = -EIO;
+		startup_state().shm_name = get_global_shm_name();
+		startup_state().owner_pid = getpid();
+		shm_lifecycle_lock lifecycle_lock(
+			startup_state().shm_name.c_str());
+		const int shm_ownership =
+			initialize_global_shm_with_ownership();
+		if (shm_ownership < 0) {
+			startup_state().startup_result = shm_ownership;
+			return;
 		}
+		// Only the segment creator — or a loader reclaiming a
+		// stale segment left by a crashed/SIGKILL'd server with
+		// no other live syscall-server PID — may reset handlers.
+		// Removing the segment at exit stays with its creator.
+		const bool owns_session =
+			shm_ownership == 1 ||
+			!has_other_alive_syscall_server(getpid());
+		startup_state().owns_shm = shm_ownership == 1;
+		std::atexit(remove_syscall_server_global_shm);
+		if (!shm_holder.global_shared_memory
+			     .add_pid_into_alive_syscall_server_set(getpid())) {
+			SPDLOG_WARN(
+				"Unable to record alive syscall-server pid; disabling automatic shm removal");
+			startup_state().owns_shm = false;
+		}
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
+		if (!ctx.initialize_cuda()) {
+			startup_state().startup_result = -EIO;
+			return;
+		}
+#endif
+		if (owns_session) {
+			shm_holder.global_shared_memory.begin_new_session();
+		} else {
+			SPDLOG_DEBUG(
+				"start_up: attaching to active syscall-server session; preserving live handlers");
+		}
+		shm_holder.global_shared_memory.set_mock_setter([&](bool flg) {
+			ctx.enable_mock_after_initialized.store(
+				flg, std::memory_order_relaxed);
+		});
+#ifdef ENABLE_BPFTIME_VERIFIER
+		std::vector<int32_t> helper_ids;
+		std::map<int32_t, bpftime::verifier::BpftimeHelperProrotype>
+			non_kernel_helpers;
+		if (runtime_config.enable_kernel_helper_group) {
+			for (auto x : bpftime_helper_group::
+				     get_kernel_utils_helper_group()
+					     .get_helper_ids()) {
+				helper_ids.push_back(x);
+			}
+		}
+		if (runtime_config.enable_shm_maps_helper_group) {
+			for (auto x : bpftime_helper_group::
+				     get_shm_maps_helper_group()
+					     .get_helper_ids()) {
+				helper_ids.push_back(x);
+			}
+		}
+		if (runtime_config.enable_ufunc_helper_group) {
+			for (const auto &[k, v] : get_ufunc_helper_protos()) {
+				helper_ids.push_back(k);
+				non_kernel_helpers[k] = v;
+			}
+		}
+		verifier::set_available_helpers(helper_ids);
+		SPDLOG_INFO("Enabling {} helpers", helper_ids.size());
+		verifier::set_non_kernel_helpers(non_kernel_helpers);
+#endif
+		bpftime_set_runtime_config(std::move(runtime_config));
+		// Set a variable to indicate the program that it's
+		// controlled by bpftime
+		setenv("BPFTIME_USED", "1", 0);
+		SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
+		SPDLOG_INFO("bpftime-syscall-server started");
 	});
 	return startup_state().startup_result;
 }
@@ -637,7 +611,8 @@ static int parse_uint_from_file(const char *file, const char *fmt)
 
 int determine_uprobe_perf_type()
 {
-	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME, ec) || ec) {
 		SPDLOG_DEBUG("Using mocked uporbe type value {} for file {}",
 			     MOCKED_UPROBE_TYPE_VALUE, UPROBE_TYPE_FILE_NAME);
 		return MOCKED_UPROBE_TYPE_VALUE;
@@ -647,7 +622,8 @@ int determine_uprobe_perf_type()
 
 int determine_uprobe_retprobe_bit()
 {
-	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME, ec) || ec) {
 		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
 			     MOCKED_URETPROBE_BIT, URETPROBE_BIT_FILE_NAME);
 		return MOCKED_URETPROBE_BIT;
@@ -657,7 +633,8 @@ int determine_uprobe_retprobe_bit()
 }
 int determine_kprobe_perf_type()
 {
-	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME, ec) || ec) {
 		SPDLOG_DEBUG("Using mocked kprobe type value {} for file {}",
 			     MOCKED_KPROBE_TYPE_VALUE, KPROBE_TYPE_FILE_NAME);
 		return MOCKED_KPROBE_TYPE_VALUE;
@@ -666,7 +643,8 @@ int determine_kprobe_perf_type()
 }
 int determine_kprobe_retprobe_bit()
 {
-	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME, ec) || ec) {
 		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
 			     MOCKED_KRETPROBE_BIT, KRETPROBE_BIT_FILE_NAME);
 		return MOCKED_KRETPROBE_BIT;
@@ -827,7 +805,7 @@ resolve_filename_and_fd_to_full_path(int fd, const char *file)
 			     fd, ec.value(), ec.message());
 		return {};
 	}
-	if (!std::filesystem::is_directory(dir_path)) {
+	if (!std::filesystem::is_directory(dir_path, ec) || ec) {
 		SPDLOG_ERROR("fd {}, referring {}, is not a directory", fd,
 			     dir_path.c_str());
 		return {};
