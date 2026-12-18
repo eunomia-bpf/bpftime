@@ -2,10 +2,10 @@
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <thread>
 #include <vector>
-#include <stdexcept>
 
 extern "C" TRAP_TEST_TARGET int __trap_throw_target(int x)
 {
@@ -114,19 +114,23 @@ TEST_CASE("Trap backend: new threads get uret stacks without deadlock")
 	REQUIRE(thread_slot_exhaustion_count() == exhausted_before);
 }
 
-TEST_CASE("Trap backend: a throwing probe callback is contained and counted")
+TEST_CASE("Trap backend: a failing probe callback is contained and counted")
 {
 	trap_attach_impl man;
 	const uint64_t before = trap_callback_exception_count();
 
-	REQUIRE(man.create_uprobe_at(
+	REQUIRE(man.attach_at_with_ebpf_callback(
 			(void *)&__trap_throw_target,
-			[](const pt_regs &) {
-				throw std::runtime_error("probe boom");
+			ebpf_callback_args{
+				.ebpf_cb =
+					[](void *, size_t, uint64_t *) -> int {
+						return -EIO;
+					},
+				.attach_type = ATTACH_UPROBE,
 			}) >= 0);
 
-	// The SIGTRAP handler must contain the exception, keep the process
-	// alive, and resume the probed function normally.
+	// The SIGTRAP handler must record the negative error return, keep the
+	// process alive, and resume the probed function normally.
 	REQUIRE(__trap_throw_target(41) == 42);
 	REQUIRE(trap_callback_exception_count() == before + 1);
 }

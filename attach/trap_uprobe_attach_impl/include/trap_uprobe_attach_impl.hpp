@@ -71,9 +71,11 @@ std::optional<std::string> check_probe_target(const void *func_addr);
 uint64_t split_write_count();
 // Skipped probe hits when all preallocated thread slots were occupied.
 uint64_t thread_slot_exhaustion_count();
-// Number of probe/BPF callbacks that threw while running on the SIGTRAP
-// handler frame. Exceptions are contained (never unwind through the signal
-// frame); this makes those otherwise-silent failures observable.
+// Number of eBPF probe callbacks that returned a negative error code while
+// running on the SIGTRAP handler frame. Callbacks registered with
+// create_uprobe_at / create_uretprobe_at / create_uprobe_override_at must not
+// throw (C++ exceptions are disabled across attach backends and would unwind
+// through the signal frame).
 uint64_t trap_callback_exception_count();
 
 class trap_attach_impl final : public base_attach_impl {
