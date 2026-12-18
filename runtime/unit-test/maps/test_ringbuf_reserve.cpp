@@ -42,7 +42,6 @@ void produce(bpftime::ringbuf &rb, uint64_t producer, uint64_t seq)
 		payload_sizes[(producer + seq) % std::size(payload_sizes)];
 	void *sample = nullptr;
 	while ((sample = rb.reserve(size, MAP_FD)) == nullptr) {
-		REQUIRE(errno == ENOSPC);
 		sched_yield();
 	}
 	record_header hdr{ producer, seq };

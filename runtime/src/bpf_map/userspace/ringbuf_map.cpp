@@ -9,7 +9,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
 #if __APPLE__
 #include "bpftime_epoll.h"
 #endif
@@ -105,7 +104,6 @@ void *ringbuf_map_impl::elem_lookup(const void *key)
 {
 	SPDLOG_ERROR(
 		"Trying to perform lookup on a ringbuf map, which is not supported");
-	errno = ENOTSUP;
 	return nullptr;
 }
 
@@ -114,24 +112,21 @@ long ringbuf_map_impl::elem_update(const void *key, const void *value,
 {
 	SPDLOG_ERROR(
 		"Trying to perform update on a ringbuf map, which is not supported");
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 long ringbuf_map_impl::elem_delete(const void *key)
 {
 	SPDLOG_ERROR(
 		"Trying to perform delete on a ringbuf map, which is not supported");
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 {
 	SPDLOG_ERROR(
 		"Trying to perform map_get_next_key on a ringbuf map, which is not supported");
-	errno = ENOTSUP;
-	return -1;
+	return -ENOTSUP;
 }
 
 ringbuf_map_impl::ringbuf_map_impl(
@@ -161,22 +156,25 @@ void ringbuf_map_impl::submit(const void *sample, bool discard)
 	return ringbuf_impl.submit(sample, discard);
 }
 
+static inline size_t ringbuf_page_size() noexcept
+{
+	const int ps = getpagesize();
+	return ps > 0 && static_cast<size_t>(ps) >= sizeof(unsigned long) ?
+		       static_cast<size_t>(ps) :
+		       sizeof(unsigned long);
+}
+
 ringbuf::ringbuf(uint32_t max_ent,
 		 boost::interprocess::managed_shared_memory &memory)
 	: max_ent(max_ent),
 	  raw_buffer(boost::interprocess::make_managed_unique_ptr(
 		  memory.construct<buf_vec>(
 			  boost::interprocess::anonymous_instance)(
-			  getpagesize() * 2 + size_t(max_ent) * 2,
+			  ringbuf_page_size() * 2 + size_t(max_ent) * 2,
 			  vec_allocator(memory.get_segment_manager())),
 		  memory))
 {
-	const auto page_size = getpagesize();
-
-	if ((size_t)page_size < sizeof(unsigned long)) {
-		throw std::runtime_error(
-			"Page size is expected to be greater than sizeof(unsigned long)");
-	}
+	const size_t page_size = ringbuf_page_size();
 	consumer_pos = (unsigned long *)(uintptr_t)(&((*raw_buffer)[0]));
 	producer_pos =
 		(unsigned long *)(uintptr_t)(&((*raw_buffer)[page_size]));
@@ -251,7 +249,6 @@ struct ringbuf_hdr {
 void *ringbuf::reserve(size_t size, int self_fd)
 {
 	if (size & (BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) {
-		errno = E2BIG;
 		SPDLOG_ERROR(
 			"Try to reserve an area of {} bytes, which is too big for ringbuf map {}",
 			size, self_fd);
@@ -260,14 +257,12 @@ void *ringbuf::reserve(size_t size, int self_fd)
 	const unsigned long total_size =
 		(size + BPF_RINGBUF_HDR_SZ + 7) / 8 * 8;
 	if (total_size > max_ent) {
-		errno = E2BIG;
 		return nullptr;
 	}
 
 	// Publish BUSY_BIT headers before advancing producer_pos so a holder
 	// killed mid-reserve leaves a valid ring for the next recovered owner.
 	if (!reserve_lock.lock_and_recover()) {
-		errno = EBUSY;
 		return nullptr;
 	}
 	struct unlock_guard {
@@ -284,7 +279,6 @@ void *ringbuf::reserve(size_t size, int self_fd)
 	const unsigned long record_pos =
 		need_padding ? (prod_pos - off + max_ent) : prod_pos;
 	if ((record_pos - cons_pos) + total_size > max_ent) {
-		errno = ENOSPC;
 		return nullptr;
 	}
 
