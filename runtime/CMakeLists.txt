@@ -76,7 +76,6 @@ set(sources
   src/bpf_map/userspace/prog_array.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
 
-  src/bpf_map/userspace/bloom_filter.cpp
   src/bpf_map/userspace/lpm_trie_map.cpp
   extension/extension_helper.cpp
 )
