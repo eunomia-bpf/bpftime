@@ -1,147 +1,82 @@
 #include <inttypes.h>
 #include <signal.h>
-#include <stdio.h>
-#include <time.h>
 #include <stdint.h>
-#include <sys/resource.h>
-#include <bpf/libbpf.h>
-#include <bpf/bpf.h>
+#include <stdio.h>
 #include <unistd.h>
-#include <stdlib.h>
-#include ".output/timing-dist.skel.h"
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include "timing-dist.skel.h"
 
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
+struct summary_t { uint64_t min, max, sum, count; };
+
+static volatile sig_atomic_t exiting;
+static void sig_handler(int sig) { (void)sig; exiting = 1; }
+
+static void print_report(struct timing_dist_bpf *skel)
 {
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
-
-struct summary_t {
-	uint64_t min;
-	uint64_t max;
-	uint64_t sum;
-	uint64_t count;
-};
-
-static void print_summary(struct bpf_map *s)
-{
-	int fd = bpf_map__fd(s);
+	int hist_fd = bpf_map__fd(skel->maps.timing_dist);
+	int sum_fd = bpf_map__fd(skel->maps.summary_map);
 	uint32_t key = 0;
-	struct summary_t val;
-	int err;
+	struct summary_t s;
 
-	err = bpf_map_lookup_elem(fd, &key, &val);
-	if (err) {
-		fprintf(stderr, "bpf_map_lookup_elem failed for summary: %s\n",
-			strerror(errno));
-		return;
-	}
-
-	printf("Summary:\n");
-	if (val.count == 0) {
-		printf("  No timed_work_kernel thread has finished yet\n");
-		return;
-	}
-	printf("  Min: %" PRIu64 " ns\n", val.min);
-	printf("  Max: %" PRIu64 " ns\n", val.max);
-	printf("  Avg: %" PRIu64 " ns\n", val.sum / val.count);
-	printf("  Total threads: %" PRIu64 "\n", val.count);
-}
-
-static void print_log2_hist(struct bpf_map *h)
-{
-	int err, fd = bpf_map__fd(h);
-	uint32_t i;
-
-	printf("log2(nanoseconds):\n");
-
-	for (i = 0; i < 64; i++) {
-		uint64_t count;
-		err = bpf_map_lookup_elem(fd, &i, &count);
-		if (err) {
-			fprintf(stderr,
-				"bpf_map_lookup_elem failed for key %d: %s\n",
-				i, strerror(errno));
+	printf("\n--- Timing Distribution ---\nlog2(nanoseconds):\n");
+	for (uint32_t i = 0; i < 64; i++) {
+		uint64_t cnt = 0;
+		if (bpf_map_lookup_elem(hist_fd, &i, &cnt) != 0) {
+			perror("bpf_map_lookup_elem");
 			return;
 		}
-		if (count > 0) {
-			if (i == 63) {
-				printf("  [%" PRIu64 ", ...): %" PRIu64 "\n",
-				       (uint64_t)1 << i, count);
-			} else {
-				printf("  [%" PRIu64 ", %" PRIu64 "): %" PRIu64
-				       "\n",
-				       (uint64_t)1 << i, (uint64_t)1 << (i + 1), count);
-			}
-		}
+		if (cnt > 0 && i == 63)
+			printf("  [%" PRIu64 ", ...): %" PRIu64 "\n", (uint64_t)1 << i, cnt);
+		else if (cnt > 0)
+			printf("  [%" PRIu64 ", %" PRIu64 "): %" PRIu64 "\n",
+			       (uint64_t)1 << i, (uint64_t)1 << (i + 1), cnt);
 	}
+	if (bpf_map_lookup_elem(sum_fd, &key, &s) != 0) {
+		perror("bpf_map_lookup_elem");
+		return;
+	}
+	if (!s.count)
+		printf("Summary:\n  No timed_work_kernel thread has finished yet\n");
+	else
+		printf("Summary:\n  Min: %" PRIu64 " ns\n  Max: %" PRIu64 " ns\n"
+		       "  Avg: %" PRIu64 " ns\n  Total threads: %" PRIu64 "\n",
+		       s.min, s.max, s.sum / s.count, s.count);
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
 	struct timing_dist_bpf *skel;
-	int err;
+	struct summary_t init = { .min = UINT64_MAX };
+	uint32_t key = 0;
+	int err = 1;
 
-	/* Line-buffer stdout so each report reaches a log file or pipe as it
-	 * is printed, not only once a full buffer has accumulated. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	libbpf_set_print(libbpf_print_fn);
-
 	signal(SIGINT, sig_handler);
 	signal(SIGTERM, sig_handler);
 
-	skel = timing_dist_bpf__open();
+	skel = timing_dist_bpf__open_and_load();
 	if (!skel) {
-		fprintf(stderr, "Failed to open BPF skeleton\n");
+		fprintf(stderr, "Failed to open and load BPF skeleton\n");
 		return 1;
 	}
-
-	err = timing_dist_bpf__load(skel);
-	if (err) {
-		fprintf(stderr, "Failed to load and verify BPF skeleton\n");
+	if (bpf_map_update_elem(bpf_map__fd(skel->maps.summary_map), &key, &init, BPF_ANY)) {
+		perror("Failed to initialize summary map");
 		goto cleanup;
 	}
-
-	err = timing_dist_bpf__attach(skel);
-	if (err) {
+	if (timing_dist_bpf__attach(skel)) {
 		fprintf(stderr, "Failed to attach BPF skeleton\n");
 		goto cleanup;
 	}
 
-	// Initialize summary map
-	{
-		int summary_fd = bpf_map__fd(skel->maps.summary_map);
-		uint32_t key = 0;
-		struct summary_t init_val = {
-			.min = UINT64_MAX, .max = 0, .sum = 0, .count = 0
-		};
-		err = bpf_map_update_elem(summary_fd, &key, &init_val, BPF_ANY);
-		if (err) {
-			fprintf(stderr,
-				"Failed to initialize summary map: %s\n",
-				strerror(errno));
-			goto cleanup;
-		}
-	}
-
-	printf("Successfully started! Please run `timed_work_kernel` in another terminal.\n");
-	printf("BPF program attached. Tracing execution time of timed_work_kernel.\n");
-
+	err = 0;
+	printf("Tracing timed_work_kernel; run ./timed_work_kernel in another terminal.\n");
 	while (!exiting) {
 		sleep(2);
-		printf("\n--- Timing Distribution ---\n");
-		print_log2_hist(skel->maps.timing_dist);
-		print_summary(skel->maps.summary_map);
+		print_report(skel);
 	}
 
 cleanup:
 	timing_dist_bpf__destroy(skel);
-	return -err;
+	return err;
 }
