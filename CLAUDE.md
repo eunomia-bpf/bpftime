@@ -255,7 +255,10 @@ same pull request.
    lock wrappers outside `runtime/include/robust_shm_mutex.hpp` is forbidden.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
-   obtaining prior maintainer approval.
+   obtaining prior maintainer approval. Lock poisoning (taint / latch-on-death)
+   is forbidden: never introduce a new poison-on-death `robust_shm_mutex(false)`
+   lock; design shared-memory structures to be preallocated and crash-safe so
+   dead owners recover cleanly.
 3. **No hijacking host global resources in constructors.** Never clobber
    host signal handlers (e.g. `SIGUSR1`); do not spawn unsolicited background
    threads under `LD_PRELOAD`; preserve `errno`; avoid reentrant `malloc`.

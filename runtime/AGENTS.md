@@ -37,7 +37,11 @@ Safety Redlines and Host-process safety invariants are binding here.
   `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
   lock, new lock callsite, or lock
   policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires
-  an explicit recorded reason and prior maintainer approval.
+  an explicit recorded reason and prior maintainer approval. Lock poisoning
+  (taint / latch-on-death) is forbidden: new code must never introduce or move
+  structures onto a poison-on-death `robust_shm_mutex(false)` lock; design
+  shared-memory structures to be preallocated and crash-safe with lock-free
+  atomics or self-healing `robust_shm_recovering_mutex`.
 - Every internal fd (shared memory, eventfd, sockets) is `O_CLOEXEC`/
   `SOCK_CLOEXEC`, and process-local locks stay safe after a multi-threaded
   `fork()`.

@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: forbid lock poisoning (taint / latch-on-death) across shared-memory locks** (supersedes the L2 poison-on-death policy in the 2026-11-26 lock inventory below; new code must never introduce poison-on-death locks, and remaining legacy tainting locks are to be migrated to preallocated crash-safe layouts and removed).
+
+  > 毒化是什么? 我们应该完整禁止毒化.
+  >
+  > 明确写进 decisitin. 禁止毒化.
+  >
+  > 现在就写进去.
+
+  - Cross-process shared-memory data structures must be preallocated and crash-safe (so a writer killed by `SIGKILL` mid-operation leaves the structure consistent via single-store publication or fixed-slot invariants) and use self-healing `robust_shm_recovering_mutex` (or lock-free atomics) rather than tainting/latching the lock permanently `unrecoverable`.
+  - Introducing any new poison-on-death / tainting `robust_shm_mutex(false)` lock or moving an existing structure onto a tainting lock is forbidden.
+  - Remaining legacy tainting sites on `master` (`STACK_TRACE` via #1135, `QUEUE`/`STACK` on `bpf_map_handler::map_lock`, and consumer-only `software_perf_event_data::resize_lock`) must be migrated to preallocated crash-safe layouts in follow-up PRs before deleting the `unrecoverable` / `latch_dead_owner()` poisoning path from `runtime/include/robust_shm_mutex.hpp`.
+
 - **2026-12-17: bound `with_robust_shm_lock()` non-blocking retries to `16` attempts and require explicit maintainer approval before modifying `runtime/include/robust_shm_mutex.hpp`** (#1274; refines the 2026-11-26 hot-path `trylock` policy and lock gateway rule).
 
   > 改成16，纯粹写进 decisitiln 的，关掉，并且动这个文件要经过我同意
