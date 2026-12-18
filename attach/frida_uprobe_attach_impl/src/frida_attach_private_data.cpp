@@ -11,13 +11,14 @@ using namespace bpftime::attach;
 
 int frida_attach_private_data::initialize_from_string(const std::string_view &sv)
 {
+	auto parse_u64 = [&](std::string_view s, uint64_t &out) {
+		const auto [end, ec] =
+			std::from_chars(s.data(), s.data() + s.size(), out);
+		return ec == std::errc() && end == s.data() + s.size();
+	};
 	SPDLOG_DEBUG("Resolving frida attach private data from string {}", sv);
 	if (sv.find(':') == std::string_view::npos) {
-		// Resolve function address from the string. from_chars never
-		// throws and rejects signs, whitespace and trailing characters.
-		const auto [end, error] =
-			std::from_chars(sv.data(), sv.data() + sv.size(), addr);
-		if (error != std::errc() || end != sv.data() + sv.size()) {
+		if (!parse_u64(sv, addr)) {
 			SPDLOG_ERROR("Unable to parse attach target `{}`", sv);
 			return -EINVAL;
 		}
@@ -41,12 +42,7 @@ int frida_attach_private_data::initialize_from_string(const std::string_view &sv
 			return -ENOENT;
 		}
 		uint64_t offset = 0;
-		const auto [end, error] =
-			std::from_chars(offset_part.data(),
-					offset_part.data() + offset_part.size(),
-					offset);
-		if (error != std::errc() ||
-		    end != offset_part.data() + offset_part.size()) {
+		if (!parse_u64(offset_part, offset)) {
 			SPDLOG_ERROR("Unable to parse attach target `{}`", sv);
 			return -EINVAL;
 		}
