@@ -12,6 +12,7 @@
 #include <vector>
 #if defined(__linux__)
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #endif
 using namespace boost::interprocess;
@@ -177,24 +178,41 @@ TEST_CASE("LRU_HASH helper and syscall ops avoid the global map_lock like HASH",
 	qmap.get_map_lock().unlock();
 	REQUIRE(dup_err.load() == 0);
 
-	// SIGKILL during concurrent pushes/pops must never poison the queue.
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		for (uint64_t i = 0;; ++i) {
-			uint64_t out = 0;
-			(void)qmap.map_push_elem(&i, kBpfExist, true);
-			(void)qmap.map_pop_elem(&out, true);
+	// SIGKILL during concurrent pushes/pops must never poison the queue
+	// nor leave a phantom element. The child pushes i and then pops it, so
+	// after the kill at most one element is live and it is the value the
+	// child last announced in *last.
+	auto *last = static_cast<volatile uint64_t *>(
+		mmap(nullptr, sizeof(uint64_t), PROT_READ | PROT_WRITE,
+		     MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+	REQUIRE(last != MAP_FAILED);
+	for (uint64_t round = 1; round <= 200; ++round) {
+		*last = 0;
+		pid_t child = fork();
+		REQUIRE(child >= 0);
+		if (child == 0) {
+			for (uint64_t i = round << 32;; ++i) {
+				uint64_t out = 0;
+				*last = i;
+				(void)qmap.map_push_elem(&i, kBpfExist, true);
+				(void)qmap.map_pop_elem(&out, true);
+			}
 		}
+		usleep(200 + (round % 20) * 100);
+		REQUIRE(kill(child, SIGKILL) == 0);
+		int status = 0;
+		REQUIRE(waitpid(child, &status, 0) == child);
+		REQUIRE(WIFSIGNALED(status));
+		uint64_t out = 0;
+		if (qdup.map_pop_elem(&out, true) == 0)
+			REQUIRE(out == *last);
+		REQUIRE(qmap.map_pop_elem(&out, true) != 0);
 	}
-	usleep(5000);
-	REQUIRE(kill(child, SIGKILL) == 0);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFSIGNALED(status));
+	munmap(const_cast<uint64_t *>(last), sizeof(uint64_t));
 	uint64_t v = 42, out = 0;
 	REQUIRE(qmap.map_push_elem(&v, kBpfExist, true) == 0);
 	REQUIRE(qdup.map_pop_elem(&out, true) == 0);
+	REQUIRE(out == 42);
 	qmgr->clear_id_at(dupfd, qseg);
 	qmgr->clear_id_at(qfd, qseg);
 	qseg.destroy_ptr(qmgr);

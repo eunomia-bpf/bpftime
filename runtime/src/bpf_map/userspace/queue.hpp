@@ -15,13 +15,14 @@ namespace bpftime
 // Preallocated crash-safe circular buffer backing BPF_MAP_TYPE_QUEUE
 // (IsStack=false, FIFO) and BPF_MAP_TYPE_STACK (IsStack=true, LIFO).
 // Guarded internally by a self-healing robust_shm_recovering_mutex so dup()ed
-// descriptors share one lock and SIGKILL never poisons the map.
+// descriptors share one lock and SIGKILL never poisons the map. head and count
+// share one word, so every push, pop and overwrite publishes with a single
+// store and a writer killed mid-operation leaves the old or the new ring.
 template <bool IsStack> class queue_stack_map_impl {
 	unsigned int _value_size;
 	unsigned int _max_entries;
 	bytes_vec data;
-	unsigned int head = 0;
-	unsigned int count = 0;
+	uint64_t state = 0; // head in the low 32 bits, count in the high 32
 	mutable robust_shm_recovering_mutex lock;
 
 	uint8_t *slot_ptr(unsigned int idx) noexcept
@@ -32,7 +33,25 @@ template <bool IsStack> class queue_stack_map_impl {
 	{
 		return (idx + 1 == _max_entries) ? 0 : idx + 1;
 	}
-	unsigned int read_index() const noexcept
+	static unsigned int head_of(uint64_t s) noexcept
+	{
+		return (unsigned int)s;
+	}
+	static unsigned int count_of(uint64_t s) noexcept
+	{
+		return (unsigned int)(s >> 32);
+	}
+	uint64_t load_state() const noexcept
+	{
+		return __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+	}
+	void publish(unsigned int head, unsigned int count) noexcept
+	{
+		__atomic_store_n(&state, (uint64_t(count) << 32) | head,
+				 __ATOMIC_RELEASE);
+	}
+	unsigned int read_index(unsigned int head,
+				unsigned int count) const noexcept
 	{
 		if constexpr (!IsStack)
 			return head;
@@ -40,7 +59,8 @@ template <bool IsStack> class queue_stack_map_impl {
 		const unsigned int rem = _max_entries - head;
 		return off < rem ? head + off : off - rem;
 	}
-	unsigned int tail_index() const noexcept
+	unsigned int tail_index(unsigned int head,
+				unsigned int count) const noexcept
 	{
 		const unsigned int rem = _max_entries - head;
 		return count < rem ? head + count : count - rem;
@@ -50,6 +70,9 @@ template <bool IsStack> class queue_stack_map_impl {
 	{
 		return with_robust_shm_lock(
 			true, blocking, lock, [&]() -> long {
+				const uint64_t s = load_state();
+				const unsigned int head = head_of(s),
+						   count = count_of(s);
 				if (_value_size == 0 || _max_entries == 0 ||
 				    count == 0) {
 					errno = ENOENT;
@@ -57,13 +80,13 @@ template <bool IsStack> class queue_stack_map_impl {
 				}
 				if (value != nullptr)
 					std::memcpy(value,
-						    slot_ptr(read_index()),
+						    slot_ptr(read_index(head,
+									count)),
 						    _value_size);
-				if (pop) {
-					if constexpr (!IsStack)
-						head = next_index(head);
-					--count;
-				}
+				if (pop)
+					publish(IsStack ? head :
+							  next_index(head),
+						count - 1);
 				return 0;
 			},
 			"queue_stack_map");
@@ -87,12 +110,14 @@ template <bool IsStack> class queue_stack_map_impl {
 	{
 		return with_robust_shm_lock(
 			true, blocking, lock, [&]() -> void * {
+				const uint64_t s = load_state();
 				if (_value_size == 0 || _max_entries == 0 ||
-				    count == 0) {
+				    count_of(s) == 0) {
 					errno = ENOENT;
 					return nullptr;
 				}
-				return slot_ptr(read_index());
+				return slot_ptr(
+					read_index(head_of(s), count_of(s)));
 			},
 			"queue_stack_map");
 	}
@@ -124,6 +149,9 @@ template <bool IsStack> class queue_stack_map_impl {
 		}
 		return with_robust_shm_lock(
 			true, blocking, lock, [&]() -> long {
+				const uint64_t s = load_state();
+				const unsigned int head = head_of(s),
+						   count = count_of(s);
 				if (count >= _max_entries) {
 					if (flags != BPF_EXIST) {
 						errno = E2BIG;
@@ -131,12 +159,12 @@ template <bool IsStack> class queue_stack_map_impl {
 					}
 					std::memcpy(slot_ptr(head), value,
 						    _value_size);
-					head = next_index(head);
+					publish(next_index(head), count);
 					return 0;
 				}
-				std::memcpy(slot_ptr(tail_index()), value,
-					    _value_size);
-				++count;
+				std::memcpy(slot_ptr(tail_index(head, count)),
+					    value, _value_size);
+				publish(head, count + 1);
 				return 0;
 			},
 			"queue_stack_map");
@@ -162,7 +190,10 @@ template <bool IsStack> class queue_stack_map_impl {
 
 	unsigned int get_value_size() const noexcept { return _value_size; }
 	unsigned int get_max_entries() const noexcept { return _max_entries; }
-	size_t get_current_size() const noexcept { return count; }
+	size_t get_current_size() const noexcept
+	{
+		return count_of(load_state());
+	}
 };
 
 using queue_map_impl = queue_stack_map_impl<false>;
