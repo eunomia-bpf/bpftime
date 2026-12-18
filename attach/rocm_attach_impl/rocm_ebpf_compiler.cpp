@@ -9,31 +9,40 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/SourceMgr.h>
-#include <stdexcept>
+#include <optional>
+#include <spdlog/spdlog.h>
 
 namespace bpftime::attach
 {
-std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
-			      const std::string &entry,
-			      const std::vector<rocm_map_binding> &maps)
+namespace
+{
+std::nullopt_t compile_failed(const char *reason)
+{
+	SPDLOG_WARN("ROCm eBPF compilation failed: {}", reason);
+	return std::nullopt;
+}
+} // namespace
+std::optional<std::string> compile_rocm_ebpf(
+	const std::vector<ebpf_inst> &instructions, const std::string &entry,
+	const std::vector<rocm_map_binding> &maps)
 {
 	if (instructions.empty() || instructions.size() >= UINT16_MAX)
-		throw std::runtime_error("Invalid ROCm eBPF program length");
+		return compile_failed("Invalid ROCm eBPF program length");
 	std::vector<bool> continuation(instructions.size(), false);
 	for (size_t pc = 0; pc < instructions.size(); ++pc) {
 		if (instructions[pc].opcode != EBPF_OP_LDDW)
 			continue;
 		if (++pc >= instructions.size())
-			throw std::runtime_error("Incomplete LDDW");
+			return compile_failed("Incomplete LDDW");
 		const auto &high = instructions[pc];
 		if (high.opcode || high.dst || high.src || high.offset)
-			throw std::runtime_error("Invalid LDDW continuation");
+			return compile_failed("Invalid LDDW continuation");
 		continuation[pc] = true;
 	}
 	for (size_t pc = 0; pc < instructions.size(); ++pc) {
 		const auto &i = instructions[pc];
 		if (i.dst > 10 || i.src > 10)
-			throw std::runtime_error("Invalid eBPF register");
+			return compile_failed("Invalid eBPF register");
 		if (i.opcode == EBPF_OP_LDDW) {
 			if (i.src == 1) {
 				auto map =
@@ -52,18 +61,18 @@ std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
 				    map->info.value_size >
 					    int(rocm_max_value_size) ||
 				    instructions[pc + 1].imm != 0)
-					throw std::runtime_error(
+					return compile_failed(
 						"ROCm requires a retained Hash or Array map with value size <= 4096");
 			} else if (i.src != 0)
-				throw std::runtime_error(
+				return compile_failed(
 					"ROCm global-data relocations are not supported yet");
 			if (++pc >= instructions.size())
-				throw std::runtime_error("Incomplete LDDW");
+				return compile_failed("Incomplete LDDW");
 		} else if ((i.opcode & 0xf7) == EBPF_OP_CALL) {
 			if (i.opcode != EBPF_OP_CALL || i.src != 0 ||
 			    (i.imm != rocm_test_println_id &&
 			     (i.imm < 1 || i.imm > 3)))
-				throw std::runtime_error(
+				return compile_failed(
 					"ROCm supports map helpers 1/2/3 and bpf_test_println (506)");
 		} else if ((i.opcode & 7) == EBPF_CLS_JMP ||
 			   (i.opcode & 7) == EBPF_CLS_JMP32) {
@@ -75,7 +84,7 @@ std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
 			if (target < 0 ||
 			    target >= int64_t(instructions.size()) ||
 			    continuation[target])
-				throw std::runtime_error(
+				return compile_failed(
 					"Invalid eBPF branch target");
 		}
 	}
@@ -88,11 +97,17 @@ std::string compile_rocm_ebpf(const std::vector<ebpf_inst> &instructions,
 	vm.register_external_function(rocm_test_println_id, "bpf_test_println",
 				      nullptr);
 	if (vm.load_code(instructions.data(),
-			 instructions.size() * sizeof(ebpf_inst)))
-		throw std::runtime_error(vm.get_error_message());
+			 instructions.size() * sizeof(ebpf_inst))) {
+		SPDLOG_WARN("ROCm eBPF compilation failed: {}",
+			    vm.get_error_message());
+		return std::nullopt;
+	}
 	auto ir = vm.generate_llvm_ir(entry);
-	if (!ir)
-		throw std::runtime_error(vm.get_error_message());
+	if (!ir) {
+		SPDLOG_WARN("ROCm eBPF compilation failed: {}",
+			    vm.get_error_message());
+		return std::nullopt;
+	}
 	return std::move(*ir);
 }
 
@@ -142,8 +157,9 @@ create_rocm_module(const rocm_probe_snapshot &probes,
 			if (!name.consume_front("__llvmbpf_pseudo_map_fd_"))
 				continue;
 			uint32_t fd;
-			if (name.getAsInteger(16, fd) || !maps.contains(fd) ||
-			    !channel)
+			const bool bad_name = name.getAsInteger(16, fd);
+			auto map_it = maps.find(fd);
+			if (bad_name || map_it == maps.end() || !channel)
 				return llvm::make_error<llvm::StringError>(
 					"Unbound ROCm map relocation",
 					llvm::inconvertibleErrorCode());
@@ -151,7 +167,7 @@ create_rocm_module(const rocm_probe_snapshot &probes,
 				llvm::ConstantExpr::getIntToPtr(
 					llvm::ConstantInt::get(
 						llvm::Type::getInt64Ty(context),
-						maps.at(fd)),
+						map_it->second),
 					global.getType()));
 			global.eraseFromParent();
 		}

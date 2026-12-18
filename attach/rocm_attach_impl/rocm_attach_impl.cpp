@@ -5,7 +5,6 @@
 #include <climits>
 #include <map>
 #include <cerrno>
-#include <spdlog/spdlog.h>
 
 namespace bpftime::attach
 {
@@ -26,11 +25,7 @@ registry &probes()
 } // namespace
 bool has_rocm_probes() noexcept
 {
-	try {
-		return probes().active.load();
-	} catch (...) {
-		return false;
-	}
+	return probes().active.load();
 }
 rocm_probe_snapshot snapshot_rocm_probes()
 {
@@ -69,34 +64,27 @@ int rocm_attach_impl::create_attach_with_ebpf_callback(
 		dynamic_cast<const rocm_attach_private_data *>(&private_data);
 	if (!data || data->func_name.empty())
 		return -EINVAL;
-	try {
-		std::lock_guard lock(mutex);
-		auto &r = probes();
-		std::lock_guard registry_lock(r.mutex);
-		if (r.next_id == INT_MAX)
-			return -EOVERFLOW;
-		const int id = r.next_id++;
-		auto probe = std::make_shared<rocm_probe>();
-		probe->id = id;
-		probe->kernel = data->func_name;
-		probe->at_return = data->is_ret_probe;
-		probe->entry = "bpftime_rocm_probe_" + std::to_string(id);
-		probe->maps = data->maps;
-		probe->ir = compile_rocm_ebpf(data->instructions, probe->entry,
-					    probe->maps);
-		ids.insert(id);
-		try {
-			r.probes.emplace(id, std::move(probe));
-		} catch (...) {
-			ids.erase(id);
-			throw;
-		}
-		++r.generation;
-		r.active.store(true);
-		return id;
-	} catch (const std::exception &error) {
-		SPDLOG_ERROR("Cannot attach ROCm probe: {}", error.what());
+	std::lock_guard lock(mutex);
+	auto &r = probes();
+	std::lock_guard registry_lock(r.mutex);
+	if (r.next_id == INT_MAX)
+		return -EOVERFLOW;
+	const int id = r.next_id++;
+	auto probe = std::make_shared<rocm_probe>();
+	probe->id = id;
+	probe->kernel = data->func_name;
+	probe->at_return = data->is_ret_probe;
+	probe->entry = "bpftime_rocm_probe_" + std::to_string(id);
+	probe->maps = data->maps;
+	auto ir = compile_rocm_ebpf(data->instructions, probe->entry,
+				    probe->maps);
+	if (!ir)
 		return -EINVAL;
-	}
+	probe->ir = std::move(*ir);
+	ids.insert(id);
+	r.probes.emplace(id, std::move(probe));
+	++r.generation;
+	r.active.store(true);
+	return id;
 }
 } // namespace bpftime::attach

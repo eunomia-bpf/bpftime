@@ -31,14 +31,9 @@ using LoaderSnapshot =
 
 void diagnose(llvm::Error error) noexcept
 {
-	if (!error)
-		return;
-	try {
+	if (error)
 		SPDLOG_WARN("ROCm instrumentation: {}",
 			    llvm::toString(std::move(error)));
-	} catch (...) {
-		llvm::consumeError(std::move(error));
-	}
 }
 
 // Compose the pipeline from the data/loader components, using bpftime's own
@@ -327,28 +322,47 @@ bool prepare(state &s, const hsa_queue_t &queue,
 		tool.compiling_maps.clear();
 		for (const auto &probe : snapshot.probes)
 			for (const auto &map : probe->maps) {
-				if (!tool.channels.contains(
-					    info.agentOwner.handle)) {
+				auto channel_it =
+					tool.channels.find(info.agentOwner.handle);
+				if (channel_it == tool.channels.end()) {
 					// Do not create overlapping SHM
 					// registrations for different GPUs.
 					// Multi-device mappings need a shared
 					// registration with an explicit agent
 					// list.
-					if (!tool.channels.empty())
-						throw std::runtime_error(
+					if (!tool.channels.empty()) {
+						SPDLOG_WARN(
 							"ROCm Array maps currently support one GPU per agent");
-					tool.channels.emplace(
-						info.agentOwner.handle,
+						tool.failed.emplace(key,
+								   exec.handle);
+						return false;
+					}
+					auto channel =
 						std::make_unique<
 							rocm_helper_channel>(
 							core, amd,
-							info.agentOwner, map));
+							info.agentOwner, map);
+					if (channel->status() != 0) {
+						SPDLOG_WARN(
+							"ROCm helper channel initialization failed");
+						tool.failed.emplace(key,
+								   exec.handle);
+						return false;
+					}
+					channel_it =
+						tool.channels
+							.emplace(info.agentOwner.handle,
+								 std::move(channel))
+							.first;
 				}
-				auto &channel = tool.channels.at(
-					info.agentOwner.handle);
-				tool.compiling_channel = channel->address();
-				tool.compiling_maps[map.fd] =
-					channel->bind(map);
+				const int slot = channel_it->second->bind(map);
+				if (slot <= 0) {
+					tool.failed.emplace(key, exec.handle);
+					return false;
+				}
+				tool.compiling_channel =
+					channel_it->second->address();
+				tool.compiling_maps[map.fd] = slot;
 			}
 		tool.error.clear();
 		auto object = tool.runInstrumentationPipelineForDispatch(*kd);
@@ -404,41 +418,38 @@ bool prepare(state &s, const hsa_queue_t &queue,
 void capture_rocm_tables(const HsaApiTable &root,
 			 const luthier::DynamicLibrary &library) noexcept
 {
-	try {
-		auto &s = get_state();
-		std::lock_guard lock(s.mutex);
-		if (s.core)
-			return;
-		// Optional instrumentation entries must all be available;
-		// observing dispatches remains possible with smaller tables
-		// (e.g. the mock SDK).
-		CoreApiTable core{};
-		AmdExtTable amd{};
-		core.version = { HSA_CORE_API_TABLE_MAJOR_VERSION,
-				 sizeof(CoreApiTable),
-				 HSA_CORE_API_TABLE_STEP_VERSION };
-		amd.version = { HSA_AMD_EXT_API_TABLE_MAJOR_VERSION,
-				sizeof(AmdExtTable),
-				HSA_AMD_EXT_API_TABLE_STEP_VERSION };
-		copyElement(&core.version, &root.core_->version);
-		copyElement(&amd.version, &root.amd_ext_->version);
-		if (!core.hsa_system_get_major_extension_table_fn ||
-		    !core.hsa_executable_get_symbol_by_name_fn ||
-		    !core.hsa_executable_symbol_get_info_fn ||
-		    !core.hsa_signal_destroy_fn ||
-		    !core.hsa_signal_subtract_screlease_fn ||
-		    !amd.hsa_amd_signal_async_handler_fn ||
-		    !amd.hsa_amd_signal_create_fn ||
-		    !amd.hsa_amd_pointer_info_fn)
-			return;
-		auto core_snapshot =
-			std::make_unique<CoreSnapshot>(core, library);
-		auto amd_snapshot = std::make_unique<AmdSnapshot>(amd, library);
-		s.core = std::move(core_snapshot);
-		s.amd = std::move(amd_snapshot);
-		s.library = &library;
-	} catch (...) {
-	}
+	auto &s = get_state();
+	std::lock_guard lock(s.mutex);
+	if (s.core)
+		return;
+	// Optional instrumentation entries must all be available;
+	// observing dispatches remains possible with smaller tables
+	// (e.g. the mock SDK).
+	CoreApiTable core{};
+	AmdExtTable amd{};
+	core.version = { HSA_CORE_API_TABLE_MAJOR_VERSION,
+			 sizeof(CoreApiTable),
+			 HSA_CORE_API_TABLE_STEP_VERSION };
+	amd.version = { HSA_AMD_EXT_API_TABLE_MAJOR_VERSION,
+			sizeof(AmdExtTable),
+			HSA_AMD_EXT_API_TABLE_STEP_VERSION };
+	copyElement(&core.version, &root.core_->version);
+	copyElement(&amd.version, &root.amd_ext_->version);
+	if (!core.hsa_system_get_major_extension_table_fn ||
+	    !core.hsa_executable_get_symbol_by_name_fn ||
+	    !core.hsa_executable_symbol_get_info_fn ||
+	    !core.hsa_signal_destroy_fn ||
+	    !core.hsa_signal_subtract_screlease_fn ||
+	    !amd.hsa_amd_signal_async_handler_fn ||
+	    !amd.hsa_amd_signal_create_fn ||
+	    !amd.hsa_amd_pointer_info_fn)
+		return;
+	auto core_snapshot =
+		std::make_unique<CoreSnapshot>(core, library);
+	auto amd_snapshot = std::make_unique<AmdSnapshot>(amd, library);
+	s.core = std::move(core_snapshot);
+	s.amd = std::move(amd_snapshot);
+	s.library = &library;
 }
 void instrument_rocm_packets(
 	const hsa_queue_t &queue, const void *packets, uint64_t count,
@@ -448,65 +459,44 @@ void instrument_rocm_packets(
 		static_cast<const luthier::hsa::AqlPacket *>(packets);
 	for (uint64_t i = 0; i < count; ++i) {
 		auto packet = items[i];
-		try {
-			if (auto *dispatch = packet.asKernelDispatch()) {
-				auto &s = get_state();
-				std::lock_guard lock(s.mutex);
-				if (!prepare(s, queue, *dispatch))
-					packet = items[i];
-			}
-		} catch (const std::exception &e) {
-			packet = items[i];
-			try {
-				SPDLOG_WARN(
-					"ROCm instrumentation disabled for dispatch: {}",
-					e.what());
-			} catch (...) {
-			}
-		} catch (...) {
-			packet = items[i];
+		if (auto *dispatch = packet.asKernelDispatch()) {
+			auto &s = get_state();
+			std::lock_guard lock(s.mutex);
+			if (!prepare(s, queue, *dispatch))
+				packet = items[i];
 		}
 		writer(&packet, 1);
 	}
 }
 void invalidate_rocm_executable(hsa_executable_t exec) noexcept
 {
-	try {
-		auto &s = get_state();
-		std::lock_guard lock(s.mutex);
-		if (s.tool)
-			s.tool->invalidate(exec);
-	} catch (...) {
-	}
+	auto &s = get_state();
+	std::lock_guard lock(s.mutex);
+	if (s.tool)
+		s.tool->invalidate(exec);
 }
 void shutdown_rocm_instrumentation() noexcept
 {
-	try {
-		auto &s = get_state();
-		std::lock_guard lock(s.mutex);
-		s.disabled = true;
-		// Outstanding dispatches retain their code, hostcall service
-		// and args.
-		if (s.tool && !s.tool->pending.load()) {
-			Tool::destroyInstance();
-			s.tool = nullptr;
-		}
-	} catch (...) {
+	auto &s = get_state();
+	std::lock_guard lock(s.mutex);
+	s.disabled = true;
+	// Outstanding dispatches retain their code, hostcall service
+	// and args.
+	if (s.tool && !s.tool->pending.load()) {
+		Tool::destroyInstance();
+		s.tool = nullptr;
 	}
 }
 void suspend_rocm_instrumentation() noexcept
 {
-	try {
-		auto &s = get_state();
-		std::lock_guard lock(s.mutex);
-		// HSA owns the listener's signal. Stop and destroy the tool
-		// before the runtime tears down its signals; a later HSA init
-		// can rebuild it.
-		if (s.tool && !s.tool->pending.load()) {
-			Tool::destroyInstance();
-			s.tool = nullptr;
-		}
-	} catch (...) {
+	auto &s = get_state();
+	std::lock_guard lock(s.mutex);
+	// HSA owns the listener's signal. Stop and destroy the tool
+	// before the runtime tears down its signals; a later HSA init
+	// can rebuild it.
+	if (s.tool && !s.tool->pending.load()) {
+		Tool::destroyInstance();
+		s.tool = nullptr;
 	}
 }
 } // namespace bpftime::attach
