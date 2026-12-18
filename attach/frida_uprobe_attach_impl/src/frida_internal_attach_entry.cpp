@@ -111,6 +111,22 @@ std::string build_frida_attach_failure_message(const char *operation,
 		describe_attach_target(function), format_target_bytes(function));
 }
 
+// Saves the per-thread override-return callback on entry and restores the
+// previous value on every exit path (override early-return and exceptions
+// included), so one hook never leaves its callback installed for later hooks.
+struct override_return_scope_guard {
+	std::optional<override_return_set_callback> saved;
+	override_return_scope_guard(override_return_set_callback next)
+		: saved(std::move(curr_thread_override_return_callback))
+	{
+		curr_thread_override_return_callback = std::move(next);
+	}
+	~override_return_scope_guard()
+	{
+		curr_thread_override_return_callback = std::move(saved);
+	}
+};
+
 } // namespace
 
 int frida_internal_attach_entry::ensure_listener(int attach_type)
@@ -289,8 +305,8 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	auto hook_entry = (frida_internal_attach_entry *)
 		gum_invocation_context_get_replacement_data(ctx);
 	hook_entry->is_overrided = false;
-	curr_thread_override_return_callback =
-		hook_entry->override_return_callback;
+	override_return_scope_guard override_guard(
+		hook_entry->override_return_callback);
 
 	const int saved_errno = errno;
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
