@@ -63,3 +63,85 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 	REQUIRE(off == sizeof(expected) - 1);
 	REQUIRE(std::memcmp(buf, expected, off) == 0);
 }
+
+#include "bpftime_config.hpp"
+#include "bpftime_helper_group.hpp"
+#include "bpftime_prog.hpp"
+#include <cerrno>
+#include <ebpf_inst.h>
+#include <iterator>
+
+extern "C" uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size,
+				     uint64_t fmt, uint64_t data,
+				     uint64_t data_len);
+
+// bpf_snprintf (helper 165) formats into a caller buffer; programs calling it
+// used to be rejected at load time (#1244).
+TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
+{
+	static const char fmt[] = "%d %s %llx %5u %c";
+	static const char name[] = "comm";
+	static const uint64_t args[] = { (uint64_t)-7, (uint64_t)name, 0xabcU,
+					 42, 'z' };
+	static constexpr char expected[] = "-7 comm abc    42 z";
+	auto call = [](char *s, uint64_t size, const char *f, const void *data,
+		       uint64_t len) {
+		return (int64_t)bpftime_snprintf((uint64_t)s, size, (uint64_t)f,
+						 (uint64_t)data, len);
+	};
+
+	SECTION("a program calling helper 165 loads and runs")
+	{
+		static char buf[64];
+		auto lo = [](const void *p) {
+			return (int32_t)(uint32_t)(uintptr_t)p;
+		};
+		auto hi = [](const void *p) {
+			return (int32_t)(uint32_t)((uintptr_t)p >> 32);
+		};
+		const ebpf_inst insns[] = {
+			{ EBPF_OP_LDDW, 1, 0, 0, lo(buf) },
+			{ 0, 0, 0, 0, hi(buf) },
+			{ EBPF_OP_MOV64_IMM, 2, 0, 0, sizeof(buf) },
+			{ EBPF_OP_LDDW, 3, 0, 0, lo(fmt) },
+			{ 0, 0, 0, 0, hi(fmt) },
+			{ EBPF_OP_LDDW, 4, 0, 0, lo(args) },
+			{ 0, 0, 0, 0, hi(args) },
+			{ EBPF_OP_MOV64_IMM, 5, 0, 0, sizeof(args) },
+			{ EBPF_OP_CALL, 0, 0, 0, 165 },
+			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+		};
+		bpftime::runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime::bpftime_prog prog(insns, std::size(insns), "snprintf",
+					   std::move(config));
+		REQUIRE(bpftime::bpftime_helper_group::
+				get_kernel_utils_helper_group()
+					.add_helper_group_to_prog(&prog) == 0);
+		REQUIRE(prog.bpftime_prog_load(false) == 0);
+		uint64_t ret = 0, ctx = 0;
+		REQUIRE(prog.bpftime_prog_exec(&ctx, sizeof(ctx), &ret) == 0);
+		REQUIRE(std::strcmp(buf, expected) == 0);
+		REQUIRE(ret == sizeof(expected));
+	}
+
+	SECTION("truncation keeps the full length; bad arguments return -EINVAL")
+	{
+		char small[8];
+		REQUIRE(call(small, sizeof(small), fmt, args, sizeof(args)) ==
+			(int64_t)sizeof(expected));
+		REQUIRE(std::strcmp(small, "-7 comm") == 0);
+		REQUIRE(call(nullptr, 0, fmt, args, sizeof(args)) ==
+			(int64_t)sizeof(expected));
+		static const uint64_t many[13] = {};
+		// data_len not a multiple of 8, over 12 arguments, or no data.
+		REQUIRE(call(small, 8, fmt, args, 12) == -EINVAL);
+		REQUIRE(call(small, 8, "%d", many, sizeof(many)) == -EINVAL);
+		REQUIRE(call(small, 8, "%d", nullptr, 8) == -EINVAL);
+		// More conversions than arguments, or ones the kernel rejects.
+		REQUIRE(call(small, 8, fmt, args, 32) == -EINVAL);
+		REQUIRE(call(small, 8, "%n", args, 8) == -EINVAL);
+		REQUIRE(call(small, 8, "%*d", args, 16) == -EINVAL);
+		REQUIRE(call(small, 8, "%pK", args, 8) == -EINVAL);
+	}
+}
