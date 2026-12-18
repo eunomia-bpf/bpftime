@@ -2,7 +2,6 @@
 #include "syscall_table.hpp"
 #include <charconv>
 #include <cerrno>
-#include <stdexcept>
 #include <string>
 #include <syscall_trace_attach_private_data.hpp>
 using namespace bpftime::attach;
@@ -20,7 +19,7 @@ int32_t syscall_trace_attach_private_data::synthetic_id_for_event(
 	if (!enter && !event.starts_with(exit_prefix))
 		return 0;
 	auto name = event.substr(enter ? enter_prefix.size() : exit_prefix.size());
-	const auto &names = std::get<0>(get_global_syscall_id_table());
+	const auto &names = get_global_syscall_id_table().first;
 	auto found = names.find(std::string(name));
 	if (name.empty() || found == names.end() || found->second < 0 ||
 	    found->second >= (INT32_MAX - synthetic_id_base) / 2 - 1)
@@ -57,8 +56,7 @@ int syscall_trace_attach_private_data::initialize_from_string(
 			kprobe_abi = syscall_kprobe_abi::do_munmap;
 	}
 	if (!syscall_name.empty()) {
-		auto &syscall_ids =
-			std::get<0>(get_global_syscall_id_table());
+		auto &syscall_ids = get_global_syscall_id_table().first;
 		if (auto itr = syscall_ids.find(std::string(syscall_name));
 		    itr != syscall_ids.end()) {
 			sys_nr = itr->second;
@@ -78,8 +76,7 @@ int syscall_trace_attach_private_data::initialize_from_string(
 	if (tp_id >= synthetic_id_base) {
 		int offset = tp_id - synthetic_id_base;
 		int nr = offset / 2 - 1;
-		if (nr >= 0 &&
-		    !std::get<1>(get_global_syscall_id_table()).contains(nr))
+		if (nr >= 0 && !get_global_syscall_id_table().second.contains(nr))
 			return -EINVAL;
 		sys_nr = nr;
 		is_enter = offset % 2 == 0;
@@ -121,7 +118,7 @@ int syscall_trace_attach_private_data::initialize_from_string(
 			return 0;
 		} else {
 			auto &tp_name_to_sys_nr =
-				std::get<0>(get_global_syscall_id_table());
+				get_global_syscall_id_table().first;
 			std::string syscall_name;
 			bool is_enter;
 			if (name.starts_with("sys_enter_")) {

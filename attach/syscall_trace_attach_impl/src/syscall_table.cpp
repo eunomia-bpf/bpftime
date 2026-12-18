@@ -10,7 +10,6 @@
 #include <fstream>
 #include <map>
 #include <optional>
-#include <stdexcept>
 #include <syscall_id_list.h>
 static const char *SYSCALL_TRACEPOINT_ROOT =
 	"/sys/kernel/tracing/events/syscalls";
@@ -77,7 +76,7 @@ syscall_tracepoint_table create_syscall_tracepoint_id_table()
 			result[rootless::synthetic_tracepoint_id(path)] = mapped_name;
 		};
 		for (const auto &[name, unused] :
-		     std::get<0>(get_global_syscall_id_table())) {
+		     get_global_syscall_id_table().first) {
 			(void)unused;
 			add_synthetic("syscalls/sys_enter_" + name,
 				      "sys_enter_" + name);
@@ -120,9 +119,13 @@ syscall_tracepoint_table create_syscall_tracepoint_id_table()
 		if (id >= 0)
 			result[id] = tp_name;
 	};
-	for (const auto &entry :
-	     std::filesystem::directory_iterator(SYSCALL_TRACEPOINT_ROOT)) {
-		if (entry.is_directory()) {
+	std::error_code iter_error;
+	for (const auto &entry : std::filesystem::directory_iterator(
+		     SYSCALL_TRACEPOINT_ROOT, iter_error)) {
+		if (iter_error)
+			break;
+		std::error_code entry_error;
+		if (entry.is_directory(entry_error) && !entry_error) {
 			auto curr_path = entry.path();
 			auto tp_name = curr_path.filename();
 			add_entry(read_id(curr_path), tp_name);
