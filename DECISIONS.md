@@ -50,12 +50,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Context: `with_robust_shm_lock()`'s non-blocking helper path (`blocking == false`) uses `kNonBlockingTryLockAttempts = 16` zero-syscall `robust_shm_trylock_guard` retries (`~0.46 µs` worst-case bound under `SIGSTOP` on x86_64, `0` retries on `SIGKILL`/`EOWNERDEAD`, `0` uncontended overhead), while leaving `#1272`'s `perf_event_handler.cpp` producer ring retry (`128`) unchanged.
   - Any future modification to `runtime/include/robust_shm_mutex.hpp` (including lock primitives, retry bounds, recovery policy, or helpers) requires explicit maintainer approval before implementation or merge.
 
-- **2026-12-16: replace `software_perf_event_data` per-thread `producer_shards` and TLS shard cache with direct writes into `consumer_buffer` guarded by `resize_lock` (L0) and `write_lock` (L1)** (#1272; replaces #1002; supersedes the `software_perf_event_data` TLS shard-cache / `shard_lock` entries in the 2026-11-26 lock inventory below and #1111).
+- **2026-12-16: replace `software_perf_event_data` per-thread `producer_shards` and TLS shard cache with direct writes into `consumer_buffer` guarded by `resize_lock` (L0) and `write_lock` (L1)** (#1272; replaces #1002; supersedes the `software_perf_event_data` TLS shard-cache / `shard_lock` entries in the 2026-11-26 lock inventory below and #1111) (DEPRECATED in part — superseded by the 2026-12-18 redlines #1280/#1283: the taint-on-death `resize_lock` and the dynamic Boost vector resize must migrate to a preallocated crash-safe flat layout; the direct-write simplification and the self-healing `write_lock` remain valid).
 
   > 代码量能不能减少并且修复问题?
   >
   > 这个没问题
 
+  - **Deprecation note (2026-12-18):** the 2026-12-18 redlines (#1280, #1283) supersede the parts of this entry that rely on the taint-on-death `resize_lock` (a `robust_shm_mutex(false)` latched permanently `unrecoverable` when a `SIGKILL` lands mid-resize) and on the dynamic Boost `mmap_buffer.resize()` allocation; the 2026-12-18 entry names this consumer-only `resize_lock` as a legacy tainting site that must move to a preallocated crash-safe layout before the poisoning path is removed. The net-code-reduction direct-write design, the `PERF_RECORD_LOST` (`perf_sample_lost`) accounting, and the bounded self-healing `write_lock` (`robust_shm_recovering_mutex`) remain valid and aligned with the redlines.
   - Context: the maintainer approved removing `producer_shards` (accepting the resulting `software_perf_event_data` shared-memory layout change between matching server and agent builds) to replace #1002 with a smaller direct-write design.
   - Removes `software_perf_event_shard`, `producer_shards`, the 6-slot `initial-exec` TLS `software_perf_event_shard_cache`, cached TID + `pthread_atfork`, `SYS_tgkill` reclamation, `copy_buffer`, and `drain_producer_shards()` double-copy from `runtime/src/handler/perf_event_handler.{hpp,cpp}`.
   - Separates structural resize safety from producer serialization with strict lock order `resize_lock -> write_lock`:
@@ -401,7 +402,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   writer dies, so no repair step is needed. An update of an existing key still
   writes the value in place.
 
-- **2026-11-27: `bpftime_hash_map` write stripes recover from a dead owner instead of poisoning** (#1020; supersedes the `bpftime_hash_map` stripes in the L2 line of the lock inventory below, which move to the L1 recover-and-continue policy).
+- **2026-11-27: `bpftime_hash_map` write stripes recover from a dead owner instead of poisoning** (#1020; supersedes the `bpftime_hash_map` stripes in the L2 line of the lock inventory below, which move to the L1 recover-and-continue policy) (DEPRECATED in part — superseded by the 2026-12-18 zero-lock-poisoning redline #1283: the allowance that Boost-container maps keep poison-on-death no longer applies; all maps must use lock-free atomics or self-healing locks).
 
   > 修复 robust_shm_mutex.hpp try_lock EOWNERDEAD 漏 unlock 及 bpftime_hash_map.hpp 分片单槽位回滚自愈（消除子进程被杀后 pid_events 永久 EBUSY）+ DECISIONS.md
   >
@@ -413,6 +414,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > upsert/erase 两处改用新函数。和 master 相比，生产代码 +50/-10。为啥还是这么多?
 
+  - **Deprecation note (2026-12-18):** the recover-and-continue stripe policy in this entry is retained and reinforced by the 2026-12-18 redlines (#1282, #1283), but its final sentence ("Maps built on Boost containers keep poison-on-death.") is superseded: lock poisoning (taint / latch-on-death) is now completely forbidden for every map, including Boost-backed maps. Remaining Boost container maps must migrate to preallocated crash-safe flat layouts, after which the `unrecoverable` / `latch_dead_owner()` poisoning path is deleted from `runtime/include/robust_shm_mutex.hpp`.
   The `HASH`/`PERCPU_HASH` write path never leaves a bucket chain broken: an
   insert publishes the new slot with one release store to `head_idx`, an
   erase unlinks with one store, and the slot free list is lock-free. A writer
@@ -561,7 +563,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   teardown guarantee. The maintainer confirmed this exception on 2026-12-05
   (see above).
 
-- **2026-11-27: compile-time `noexcept` helper registration gate (`bpftime_helper_fn`), `-Werror=terminate` / `-Werror=exceptions` compiler flags, and minimal SHM allocation exception boundaries** (#1003).
+- **2026-11-27: compile-time `noexcept` helper registration gate (`bpftime_helper_fn`), `-Werror=terminate` / `-Werror=exceptions` compiler flags, and minimal SHM allocation exception boundaries** (#1003) (DEPRECATED in part — superseded by the 2026-12-18 zero-exception redline #1281: global `-fno-exceptions` with explicit error-code returns now applies across `runtime/` and `attach/`, and only temporary narrow `catch (...)` guards around legacy Boost allocation calls remain).
 
   > 有没有过度设计? 能不能小一点
   >
@@ -569,6 +571,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 是不是都要有 noexcept 的flag? 尽可能减少代码更改和减少 try cacth 和 throw
 
+  - **Deprecation note (2026-12-18):** the 2026-12-18 redline (#1281) supersedes this entry's acceptance of `try/catch` error-handling boundaries and its decision not to enable global `-fno-exceptions` on `runtime/`: `runtime/` and `attach/` must now compile with zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch`) and return explicit error codes or `nullptr`. The compile-time `bpftime_helper_fn` `noexcept` registration gate and the `-Werror=terminate` / `-Werror=exceptions` flags remain valid and complementary. The only residual `catch` blocks are temporary narrow guards around legacy `boost::interprocess` allocation calls, with no allocations or throwing logs inside, and they are removed together with `boost::interprocess`.
   The maintainer's words on #1003, as quoted in its reviews
   ([1](https://github.com/eunomia-bpf/bpftime/pull/1003#pullrequestreview-6088419441),
   [2](https://github.com/eunomia-bpf/bpftime/pull/1003#pullrequestreview-6088768620),
@@ -656,7 +659,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   O(1) direct-indexed `.bss` slot table; (c) GPU/CUDA maps and
   `bpf_attach_ctx_cuda` separated for GPU CI.
 
-- **2026-11-26: single-file SHM lock gateway (`runtime/include/robust_shm_mutex.hpp`), no global lock on per-CPU or primary hash/array/bloom maps, explicit L0–L3 lock inventory, and mandatory approval for any lock change** (#958, #988, #990).
+- **2026-11-26: single-file SHM lock gateway (`runtime/include/robust_shm_mutex.hpp`), no global lock on per-CPU or primary hash/array/bloom maps, explicit L0–L3 lock inventory, and mandatory approval for any lock change** (#958, #988, #990) (DEPRECATED in part — superseded by the 2026-12-18 concurrency redlines #1282/#1283: the L2 poison-on-death layer and the L3 ad-hoc process-local `std::mutex` layer are retired, while the single-file gateway, no-global-`map_lock` rule, L0 lock-free inventory, and approval gate remain in force).
 
   > 我们要确保仓库里面加任何锁都需要有明确的原因记录和批准流程, 不然一直出错?
   >
@@ -666,6 +669,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 按你说的去都改掉. 批准把 PERCPU_HASH 统一收敛到 bpftime_hash_map 的预分配定长槽位数组上（净删掉 per_cpu_hash_map 里的 Boost 哈希表与 key_template. 就在这个 PR 里面改; 文档的也要改, per cpu 这种都不要全局锁
 
+  - **Deprecation note (2026-12-18):** two parts of this inventory are superseded by the 2026-12-18 redlines (#1282, #1283). (a) The **L2 poison-on-death** layer: every cross-process lock must now be lock-free or a self-healing `robust_shm_recovering_mutex` with zero lock poisoning; the hash stripes, `LRU_HASH`, `LPM_TRIE`, and `HASH_OF_MAPS` listed here have already moved off `bpf_map_handler::map_lock` through #1020, #1136 and the entries above, and the remaining tainting sites (`QUEUE`/`STACK`/`STACK_TRACE` on `map_lock`, consumer-only `software_perf_event_data::resize_lock`) are tracked legacy migrations to preallocated crash-safe layouts. (b) The **L3** process-local `std::mutex` layer is legacy-only: no new ad-hoc `std::mutex` may be added in `runtime/`. The single-lock-file gateway, the ban on a global `map_lock` for per-CPU and primary maps, the L0 lock-free/atomic inventory, and the explicit reason-and-approval gate remain binding.
   1. **Single lock file (`runtime/include/robust_shm_mutex.hpp`):** all host
      cross-process shared-memory lock primitives, RAII guards,
      blocking-vs-`trylock` dispatch (`with_robust_shm_lock`), and skip
@@ -792,7 +796,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   recorded here. `#906` (`cb271dde`) and `#946` (`e368a0f2`) are reverted
   verbatim back to pure shared-memory ringbuf submission.
 
-- **2026-11-26: safety rules for the `LD_PRELOAD` agent** (#948, #951).
+- **2026-11-26: safety rules for the `LD_PRELOAD` agent** (#948, #951) (DEPRECATED in part — superseded by the 2026-12-18 zero-exception redline #1281: the catch-all-exceptions rule below is replaced by `-fno-exceptions` and explicit error-code returns; the lock, thread, waiting, and signal rules remain in force).
 
   > 大概就是我觉得 LD PRELOAD 里面有一些安全原则最好要遵守, 比如说 lock 必须只有有限的, fork 安全的 lock 机制; 不要任何可能会抛出错误或者导致宿主停下来的情况; 不要任何后台线程, 不要任何等待或者 block; 不要任何信号机制 这些也要记录进去
   >
@@ -807,6 +811,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > * 冲突： 没有 Frida 的架构靠 trap 后端（SIGTRAP），这条一定下，trap 后端单独定为例外
 
+  - **Deprecation note (2026-12-18):** the 2026-12-18 redline (#1281) supersedes the **Errors** rule below that every hook entry and `extern "C"` boundary catch all exceptions: `runtime/` and `attach/` now target zero C++ exceptions with `-fno-exceptions` and explicit error codes, and the only residual `catch` blocks are temporary narrow guards around legacy Boost allocation calls, removed together with `boost::interprocess`. The bans on `abort`/`exit`/`assert`/`std::terminate`, background threads, blocking and waits, and signal-handler replacement, plus the hot-path `trylock` rule, remain in force and are reinforced by the 2026-12-18 redlines.
   The syscall server is out of scope.
   - **Locks:** only lock-free atomics or fixed arrays, and glibc robust
     mutexes across processes. On hot paths take them with `trylock`; if the

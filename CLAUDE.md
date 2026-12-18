@@ -99,7 +99,7 @@ The codebase is organized into distinct components that interact through well-de
 
 ### Key Architectural Patterns
 
-1. **Shared Memory Architecture**: Uses boost::interprocess for zero-copy IPC between processes
+1. **Shared Memory Architecture**: Currently uses `boost::interprocess` for zero-copy IPC between processes; per the 2026-12-18 runtime redlines (#1280) this is the legacy substrate under active replacement with preallocated flat shared-memory mappings, so no new dynamic Boost containers or runtime shared-memory allocations may be added.
    - Central `handler_manager` registry in shared memory
    - File descriptor abstraction for kernel compatibility
    - Shared-memory objects are constructed through `bpftime::shm_construct` / `bpftime::shm_find_or_construct` (`runtime/include/bpftime_shm_safe.hpp`), where `shm_safe_type<T>` rejects `virtual` functions/`vptr`, raw/member pointers (including `mmap` addresses and `CUcontext`/`CUstream` handles), C++ references, and process-local STL heap containers or `std::mutex` at compile time, and `shm_init_ctx` prevents constructors from storing `managed_shared_memory &`. Plain `int` OS file descriptors pass C++ integer traits and are forbidden inside SHM objects by review rule; per-process OS/driver handles belong in `.bss` tables outside SHM.
@@ -147,7 +147,11 @@ the tracking entry and the regression coverage in the same pull request.
    `terminate`, or otherwise end the host because of an internal error.
    Return or record the error and disable only the affected bpftime
    operation. No C++ exception may cross an exported C or interposition
-   boundary; catch at the boundary and fail open. Tracked residual sites are
+   boundary: under the 2026-12-18 zero-exception redline (#1281,
+   `-fno-exceptions`) errors return explicit error codes, and the only
+   residual `catch` blocks are temporary narrow guards around legacy Boost
+   allocation calls that fail open until `boost::interprocess` is removed.
+   Tracked residual sites are
    collected under issue #605. The text-segment transformer's `exit(1)`
    sites were removed in #761, which now returns the failure and leaves the
    untransformed segment running. Every `bpftime_shm` construction seeds
