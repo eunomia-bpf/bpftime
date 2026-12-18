@@ -110,6 +110,14 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 		int &perf_fd = cleanup.perf_fd;
 		perf_fd = bpftime_add_software_perf_event(0, 0, 0);
 		REQUIRE(perf_fd >= 0);
+		// A data area that is not a power of two reports -EINVAL
+		// through err_out and leaves errno alone.
+		int err = 0;
+		errno = EAGAIN;
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(
+				perf_fd, 4 * getpagesize(), &err) == nullptr);
+		REQUIRE(err == -EINVAL);
+		REQUIRE(errno == EAGAIN);
 		REQUIRE(bpftime_get_software_perf_event_raw_buffer(
 				perf_fd, 2 * getpagesize()) != nullptr);
 		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
@@ -282,13 +290,12 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 			for (int sequence = 0; sequence < events_per_producer;
 			     sequence++) {
 				event_payload payload{ producer, sequence };
-				errno = 0;
 				const int ret = perf->output_data(
 					&payload, sizeof(payload));
 				if (ret == 0) {
 					accepted_count.fetch_add(
 						1, std::memory_order_relaxed);
-				} else if (ret == -1 && errno == EBUSY) {
+				} else if (ret == -EBUSY) {
 					busy_count.fetch_add(
 						1, std::memory_order_relaxed);
 				} else {
@@ -382,10 +389,10 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 					      0;
 	REQUIRE(header->data_head - head_before_boundary ==
 		lost_bytes + aligned_perf_record_size(max_payload_size));
-	errno = 0;
+	errno = EAGAIN;
 	REQUIRE(perf->output_data(boundary_payload.data(),
-				  boundary_payload.size()) == -1);
-	REQUIRE(errno == E2BIG);
+				  boundary_payload.size()) == -E2BIG);
+	REQUIRE(errno == EAGAIN);
 }
 
 TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
@@ -463,9 +470,12 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	REQUIRE(perf != nullptr);
 
 	const size_t ring_size = 2 * 1024 * 1024;
-	errno = 0;
-	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == nullptr);
-	REQUIRE(errno == ENOMEM);
+	int err = 0;
+	errno = EAGAIN;
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size, &err) ==
+		nullptr);
+	REQUIRE(err == -ENOMEM);
+	REQUIRE(errno == EAGAIN);
 }
 
 
@@ -1221,13 +1231,13 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	void *raw = perf->ensure_mmap_buffer(getpagesize() + ring_size);
 	REQUIRE(raw != nullptr);
 
-	// 1. Contended write_lock must return -1/EBUSY, count skip + lost_records.
+	// 1. Contended write_lock must return -EBUSY, count skip + lost_records.
 	REQUIRE(perf->write_lock.lock("test-hold"));
 	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
 	event_payload skipped{ 0, 0 };
-	errno = 0;
-	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -1);
-	REQUIRE(errno == EBUSY);
+	errno = EAGAIN;
+	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -EBUSY);
+	REQUIRE(errno == EAGAIN);
 	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before + 1);
 	REQUIRE(perf->pending_lost_records() == 1);
 	perf->write_lock.unlock();
@@ -1311,15 +1321,15 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 			std::memory_order_release);
 		return true;
 	});
-	errno = 0;
-	REQUIRE(perf->output_data(&p3, sizeof(p3)) == -1);
-	REQUIRE(errno == EBUSY);
+	errno = EAGAIN;
+	REQUIRE(perf->output_data(&p3, sizeof(p3)) == -EBUSY);
+	REQUIRE(errno == EAGAIN);
 	REQUIRE_FALSE(perf->has_data());
 	REQUIRE(perf->mmap_size() == 0);
-	errno = 0;
-	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + 2 * ring_size) ==
-		nullptr);
-	REQUIRE(errno == EBUSY);
+	int resize_err = 0;
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + 2 * ring_size,
+					 &resize_err) == nullptr);
+	REQUIRE(resize_err == -EBUSY);
 }
 
 #endif

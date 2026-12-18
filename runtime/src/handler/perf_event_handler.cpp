@@ -17,8 +17,8 @@
 #include <boost/interprocess/allocators/allocator.hpp>
 #include <unistd.h>
 #include <cerrno>
-#include <exception>
 #include <limits>
+#include <new>
 #include <variant>
 
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
@@ -77,12 +77,12 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	: type(type),
 	  data(custom_perf_event_data{
 		  .attach_argument = boost_shm_string(
+			  attach_arg ? attach_arg : "",
 			  char_allocator(mem.get_segment_manager())) })
 {
 	SPDLOG_DEBUG(
 		"Creating custom perf event handler: type={}, attach_arg={}",
-		type, attach_arg);
-	std::get<custom_perf_event_data>(data).attach_argument = attach_arg;
+		type, attach_arg ? attach_arg : "");
 }
 
 // attach to replace or filter self define types
@@ -94,9 +94,9 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 		  .offset = offset,
 		  .pid = pid,
 		  ._module_name = boost_shm_string(
+			  module_name ? module_name : "",
 			  char_allocator(mem.get_segment_manager())) })
 {
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
 }
 
 // create uprobe/uretprobe with new perf event attr
@@ -108,6 +108,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 		  .pid = pid,
 		  .ref_ctr_off = ref_ctr_off,
 		  ._module_name = boost_shm_string(
+			  module_name ? module_name : "",
 			  char_allocator(mem.get_segment_manager())) })
 {
 	if (is_retprobe) {
@@ -115,10 +116,9 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	} else {
 		type = (int)bpf_event_type::BPF_TYPE_UPROBE;
 	}
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
 	SPDLOG_INFO(
 		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
-		module_name, offset);
+		module_name ? module_name : "", offset);
 }
 
 bpf_perf_event_handler::bpf_perf_event_handler(
@@ -126,11 +126,11 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
 	: data(kprobe_perf_event_data{
 		  .func_name = boost_shm_string(
+			  func_name ? func_name : "",
 			  char_allocator(mem.get_segment_manager())),
 		  .addr = addr,
 		  .ref_ctr_off = ref_ctr_off })
 {
-	std::get<kprobe_perf_event_data>(data).func_name = func_name;
 	if (is_retprobe) {
 		type = (int)bpf_event_type::BPF_TYPE_KRETPROBE;
 	} else {
@@ -138,7 +138,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	}
 	SPDLOG_INFO(
 		"Created kprobe/kretprobe perf event handler, func_name {}, addr {:x}",
-		func_name, addr);
+		func_name ? func_name : "", addr);
 }
 // create tracepoint
 bpf_perf_event_handler::bpf_perf_event_handler(
@@ -175,66 +175,98 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 
 software_perf_event_buffer::software_perf_event_buffer(int pagesize,
 						       segment_manager *manager)
-	: pagesize(pagesize), mmap_buffer(pagesize, manager)
+	: pagesize(pagesize), seg_mgr(manager)
 {
-	perf_event_mmap_page &perf_header = get_header_ref();
-	perf_header.data_offset = pagesize;
-	perf_header.data_head = perf_header.data_tail = 0;
-	perf_header.data_size = 0;
+	const size_t page_size = static_cast<size_t>(pagesize);
+	void *p = (seg_mgr && page_size > 0) ?
+			  seg_mgr->allocate_aligned(page_size, page_size,
+						    std::nothrow) :
+			  nullptr;
+	if (p) {
+		std::memset(p, 0, page_size);
+		buf_ptr = static_cast<uint8_t *>(p);
+		buf_size = page_size;
+		perf_event_mmap_page &perf_header = get_header_ref();
+		perf_header.data_offset = pagesize;
+		perf_header.data_head = perf_header.data_tail = 0;
+		perf_header.data_size = 0;
+	}
+}
+
+software_perf_event_buffer::~software_perf_event_buffer()
+{
+	if (buf_ptr && seg_mgr)
+		seg_mgr->deallocate(buf_ptr.get());
 }
 
 const perf_event_mmap_page &
 software_perf_event_buffer::get_header_ref_const() const
 {
-	return *(perf_event_mmap_page *)(uintptr_t)(mmap_buffer.data());
+	return *(perf_event_mmap_page *)(uintptr_t)(buf_ptr.get());
 }
 
 perf_event_mmap_page &software_perf_event_buffer::get_header_ref()
 {
-	return *(perf_event_mmap_page *)(uintptr_t)(mmap_buffer.data());
+	return *(perf_event_mmap_page *)(uintptr_t)(buf_ptr.get());
 }
 
 bool software_perf_event_buffer::has_data() const
 {
+	if (!buf_ptr)
+		return false;
 	auto &ref = get_header_ref_const();
 	return smp_load_acquire_u64(&ref.data_tail) !=
 	       smp_load_acquire_u64(&ref.data_head);
 }
 
-void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size)
+void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
+						     int *err_out)
 {
 	const size_t page_size = static_cast<size_t>(pagesize);
-	if (buffer_size > mmap_buffer.size()) {
+	if (buffer_size > buf_size) {
 		if (buffer_size < page_size ||
 		    popcnt(buffer_size - page_size) != 1) {
 			SPDLOG_ERROR(
 				"Data size of a perf event buffer must be power of 2");
-			errno = EINVAL;
+			if (err_out)
+				*err_out = -EINVAL;
 			return nullptr;
 		}
 		SPDLOG_DEBUG("Expanding mmap buffer size to {}", buffer_size);
-		auto report_allocation_failure = [&](const std::exception
-							     &error) {
-			SPDLOG_ERROR(
-				"Unable to allocate {}-byte perf buffer: {}",
-				buffer_size, error.what());
-			errno = ENOMEM;
+		void *next = (seg_mgr && buffer_size <= seg_mgr->get_size()) ?
+				     seg_mgr->allocate_aligned(
+					     buffer_size, page_size,
+					     std::nothrow) :
+				     nullptr;
+		if (!next) {
+			SPDLOG_ERROR("Unable to allocate {}-byte perf buffer",
+				     buffer_size);
+			if (err_out)
+				*err_out = -ENOMEM;
 			return nullptr;
-		};
-		try {
-			mmap_buffer.resize(buffer_size);
-		} catch (const std::exception &e) {
-			return report_allocation_failure(e);
 		}
+		if (buf_ptr && buf_size > 0) {
+			std::memcpy(next, buf_ptr.get(), buf_size);
+			std::memset(static_cast<uint8_t *>(next) + buf_size, 0,
+				    buffer_size - buf_size);
+			seg_mgr->deallocate(buf_ptr.get());
+		} else {
+			std::memset(next, 0, buffer_size);
+			reinterpret_cast<perf_event_mmap_page *>(next)
+				->data_offset = pagesize;
+		}
+		buf_ptr = static_cast<uint8_t *>(next);
+		buf_size = buffer_size;
 		// Update data size in the mmap header
 		get_header_ref().data_size = buffer_size - page_size;
 	}
-	return mmap_buffer.data();
+	return buf_ptr.get();
 }
 
 size_t software_perf_event_buffer::mmap_size() const
 {
-	return mmap_buffer.size() - pagesize;
+	const size_t page_size = static_cast<size_t>(pagesize);
+	return buf_size > page_size ? buf_size - page_size : 0;
 }
 
 bool software_perf_event_buffer::append_record_parts(const void *first,
@@ -280,7 +312,7 @@ bool software_perf_event_buffer::append_record_parts(const void *first,
 	SPDLOG_DEBUG(
 		"Perf record of size {} outputed at head {}; new_head={} addr={:x}; available_size={}",
 		record_size, data_head, new_head,
-		(uintptr_t)((uint8_t *)mmap_buffer.data() + pagesize +
+		(uintptr_t)(buf_ptr.get() + pagesize +
 			    (data_head & (mmap_size() - 1))),
 		available_size);
 	return true;
@@ -310,8 +342,7 @@ int software_perf_event_buffer::output_data(const void *buf, size_t size,
 	if (dropped)
 		*dropped = false;
 	if (size > kMaxPerfSamplePayloadSize) {
-		errno = E2BIG;
-		return -1;
+		return -E2BIG;
 	}
 	const size_t record_size =
 		(sizeof(perf_sample_raw) + size + kPerfRecordAlignment - 1) &
@@ -333,7 +364,7 @@ int software_perf_event_buffer::output_data(const void *buf, size_t size,
 void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
 					       size_t size)
 {
-	uint8_t *base_addr = (uint8_t *)mmap_buffer.data() + pagesize;
+	uint8_t *base_addr = buf_ptr.get() + pagesize;
 	uint8_t *copy_start = base_addr + (offset & (mmap_size() - 1));
 	if (size + copy_start <= base_addr + mmap_size()) {
 		memcpy(copy_start, src, size);
@@ -377,8 +408,7 @@ software_perf_event_data::get_header_ref_const() const
 int software_perf_event_data::output_data(const void *buf, size_t size)
 {
 	if (size > kMaxPerfSamplePayloadSize) {
-		errno = E2BIG;
-		return -1;
+		return -E2BIG;
 	}
 	const uint32_t state = buffer_state.load(std::memory_order_acquire);
 	if (state == BUFFER_UNINITIALIZED) {
@@ -386,8 +416,7 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	}
 	if (state != BUFFER_READY) {
 		lost_records.fetch_add(1, std::memory_order_relaxed);
-		errno = EBUSY;
-		return -1;
+		return -EBUSY;
 	}
 	// Bounded non-blocking retry absorbs brief (~40 ns) peer appends when
 	// threads share a ring while still returning -EBUSY within microseconds
@@ -396,13 +425,11 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	robust_shm_trylock_guard guard(write_lock, kProducerTryLockAttempts);
 	if (!guard.owns_lock()) {
 		lost_records.fetch_add(1, std::memory_order_relaxed);
-		errno = EBUSY;
-		return -1;
+		return -EBUSY;
 	}
 	if (buffer_state.load(std::memory_order_acquire) != BUFFER_READY) {
 		lost_records.fetch_add(1, std::memory_order_relaxed);
-		errno = EBUSY;
-		return -1;
+		return -EBUSY;
 	}
 	const uint64_t pending_lost =
 		lost_records.load(std::memory_order_acquire);
@@ -424,31 +451,35 @@ perf_event_mmap_page &software_perf_event_data::get_header_ref()
 	return consumer_buffer.get_header_ref();
 }
 
-void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size)
+void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
+						   int *err_out)
 {
 	robust_shm_lock_guard resize_guard(resize_lock,
 					   "perf-event buffer resize");
 	if (!resize_guard.owns_lock()) {
-		errno = EBUSY;
+		if (err_out)
+			*err_out = -EBUSY;
 		return nullptr;
 	}
 	const uint32_t prev_state =
 		buffer_state.load(std::memory_order_acquire);
 	if (prev_state == BUFFER_RESIZING) {
-		errno = EBUSY;
+		if (err_out)
+			*err_out = -EBUSY;
 		return nullptr;
 	}
 	const size_t page_size = static_cast<size_t>(pagesize);
 	if (prev_state == BUFFER_READY &&
-	    buffer_size <= consumer_buffer.mmap_buffer.size()) {
-		return consumer_buffer.mmap_buffer.data();
+	    buffer_size <= consumer_buffer.buf_size) {
+		return consumer_buffer.buf_ptr.get();
 	}
-	if (buffer_size > consumer_buffer.mmap_buffer.size() &&
+	if (buffer_size > consumer_buffer.buf_size &&
 	    (buffer_size < page_size ||
 	     popcnt(buffer_size - page_size) != 1)) {
 		SPDLOG_ERROR(
 			"Data size of a perf event buffer must be power of 2");
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	buffer_state.store(BUFFER_RESIZING, std::memory_order_release);
@@ -456,14 +487,13 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size)
 					  "perf-event consumer buffer");
 	if (!write_guard.owns_lock()) {
 		buffer_state.store(prev_state, std::memory_order_release);
-		errno = EBUSY;
+		if (err_out)
+			*err_out = -EBUSY;
 		return nullptr;
 	}
-	void *raw = consumer_buffer.ensure_mmap_buffer(buffer_size);
+	void *raw = consumer_buffer.ensure_mmap_buffer(buffer_size, err_out);
 	if (raw == nullptr) {
-		const int saved_errno = errno;
 		buffer_state.store(prev_state, std::memory_order_release);
-		errno = saved_errno;
 		return nullptr;
 	}
 	buffer_state.store(consumer_buffer.mmap_size() > 0 ?
@@ -492,10 +522,10 @@ bpf_perf_event_handler::try_get_software_perf_data() const
 
 std::optional<void *>
 bpf_perf_event_handler::try_get_software_perf_data_raw_buffer(
-	size_t buffer_size) const
+	size_t buffer_size, int *err_out) const
 {
 	if (auto *sw = try_get_software_perf_data()) {
-		return sw->ensure_mmap_buffer(buffer_size);
+		return sw->ensure_mmap_buffer(buffer_size, err_out);
 	}
 	return {};
 }

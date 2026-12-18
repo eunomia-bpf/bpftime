@@ -1346,16 +1346,19 @@ void bpftime_set_runtime_config(bpftime::runtime_config &&cfg)
 }
 
 std::optional<void *>
-bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz) const
+bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
+						int *err_out) const
 {
 	shm_write_window_guard shm_window(*this);
 	if (!is_software_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected {} to be an perf event fd", fd);
-		errno = EINVAL;
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	const auto &handler = std::get<bpf_perf_event_handler>(get_handler(fd));
-	return handler.try_get_software_perf_data_raw_buffer(buffer_sz);
+	return handler.try_get_software_perf_data_raw_buffer(buffer_sz,
+							     err_out);
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
