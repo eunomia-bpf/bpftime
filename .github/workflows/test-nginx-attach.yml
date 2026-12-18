@@ -61,10 +61,13 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update -y
-          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git cmake gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests llvm-15
-      - uses: actions/checkout@v2
-        with:
-          submodules: "recursive"
+          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git cmake gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
