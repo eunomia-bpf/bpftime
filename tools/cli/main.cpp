@@ -34,6 +34,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #endif
+#if defined(__linux__) && defined(__x86_64__)
+#include "static_loader.hpp"
+#endif
 #ifdef __APPLE__
 #include <crt_externs.h>
 #include <cstdlib>
@@ -93,7 +96,8 @@ static int exec_command_env(const char *file, char *const argv[],
 #error "Unsupported Platform"
 #endif
 
-static int subprocess_pid = 0;
+static std::atomic<int> subprocess_pid{ 0 };
+static_assert(std::atomic<int>::is_always_lock_free);
 
 static std::atomic<bool> g_trace_interrupted{ false };
 static std::atomic<pid_t> g_trace_target_pid{ -1 };
@@ -892,8 +896,8 @@ static void add_kernel_loader_cli_options(argparse::ArgumentParser &command)
 
 static void signal_handler(int sig)
 {
-	if (subprocess_pid) {
-		kill(subprocess_pid, sig);
+	if (int pid = subprocess_pid.load(std::memory_order_relaxed)) {
+		kill(pid, sig);
 	} else if (sig == SIGTERM) {
 		signal(SIGTERM, SIG_DFL);
 		raise(SIGTERM);
@@ -1019,6 +1023,12 @@ int main(int argc, const char **argv)
 			"syscall-server");
 		auto [executable_path, extra_args, env_args] =
 			extract_path_and_args(load_command, true, true);
+#if defined(__linux__) && defined(__x86_64__)
+		if (auto status = run_static_loader(executable_path, extra_args,
+						    so_path.string(), env_args,
+						    subprocess_pid))
+			return *status;
+#endif
 		return run_command(executable_path.c_str(), extra_args,
 				   so_path.c_str(), nullptr, env_args);
 	} else if (program.is_subcommand_used("start")) {

@@ -36,6 +36,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(SOURCE main.cpp APPEND PROPERTY
     OBJECT_DEPENDS "${BPFTIME_FRIDA_BOOTSTRAP}")
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  target_sources(bpftime-cli-cpp PRIVATE static_loader.cpp)
+  target_link_libraries(bpftime-cli-cpp PRIVATE elf)
+  target_link_options(bpftime-cli-cpp PRIVATE "-Wl,--wrap=ptrace")
+  if(BPFTIME_ENABLE_UNIT_TESTING AND TARGET bpftime-syscall-server)
+    add_subdirectory(static-loader-client)
+    add_library(bpftime-static-loader-fault SHARED test_static_loader_fault.c)
+    set_target_properties(bpftime-static-loader-fault PROPERTIES
+      OUTPUT_NAME bpftime-syscall-server
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/static-loader-fault")
+    target_compile_definitions(bpftime_cli_tool_tests PRIVATE
+      BPFTIME_STATIC_LOADER_CLIENT="$<TARGET_FILE:bpftime-static-loader-client>"
+      BPFTIME_STATIC_LOADER_FAULT="$<TARGET_FILE:bpftime-static-loader-fault>")
+    add_dependencies(bpftime_cli_tool_tests
+      bpftime-static-loader-client bpftime-static-loader-fault)
+  endif()
+endif()
 
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
 target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a argparse spdlog::spdlog bpftime_vm_compat runtime)
