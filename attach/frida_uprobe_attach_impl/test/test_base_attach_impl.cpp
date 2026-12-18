@@ -141,3 +141,12 @@ TEST_CASE("Detached background threads calling hooked target survive std::exit")
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
+
+TEST_CASE("Detaching an unknown frida attach id reports -ENOENT")
+{
+	// A fresh manager holds no entries, so this exercises the not-found
+	// branch directly, independent of whether a live intercept can be
+	// installed in the current environment.
+	frida_attach_impl impl;
+	REQUIRE(impl.detach_by_id(1234567) == -ENOENT);
+}
