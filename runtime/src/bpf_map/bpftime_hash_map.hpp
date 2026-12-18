@@ -105,10 +105,10 @@ class bpftime_hasher {
 
 // Preallocated hash policies for HASH, PERCPU_HASH and common LRU (modeled
 // on kernel/bpf/hashtab.c): O(1) slot free-list reuse with zero tombstones,
-// lock-free lookup/iteration, and 64-way striped robust_shm_mutex writes.
+// lock-free lookup/iteration, and 1024-way striped robust_shm_mutex writes.
 template <bool Lru> class basic_bpftime_hash_map {
     public:
-	static constexpr size_t NUM_LOCK_STRIPES = 64;
+	static constexpr size_t NUM_LOCK_STRIPES = 1024;
 
     private:
 	static constexpr uint32_t SLOT_FREE = 0, SLOT_FILLED = 1,
