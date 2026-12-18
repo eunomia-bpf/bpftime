@@ -8,7 +8,6 @@
 #include <functional>
 #include <optional>
 #include "attach_private_data.hpp"
-#include <stdexcept>
 namespace bpftime
 {
 // Compile-time noexcept gate for BPF helpers invoked across uBPF/LLVM JIT

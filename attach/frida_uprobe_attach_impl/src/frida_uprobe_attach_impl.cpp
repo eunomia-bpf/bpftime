@@ -381,7 +381,6 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 		return false;
 	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
 	// loaded through a symlink, match the requested path by (st_dev, st_ino).
-	const int saved_errno = errno;
 	bool found = false;
 	struct stat target;
 	if (stat(module_name, &target) == 0) {
@@ -406,7 +405,6 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 			&ctx);
 		found = ctx.found;
 	}
-	errno = saved_errno;
 	return found;
 #endif
 }
