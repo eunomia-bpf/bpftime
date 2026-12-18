@@ -4,7 +4,7 @@
 #include "rocm_channel_abi.hpp"
 #include <luthier/HSA/ApiTable.h>
 #include <array>
-#include <thread>
+#include <pthread.h>
 
 namespace bpftime::attach
 {
@@ -16,8 +16,13 @@ class rocm_helper_channel {
 	void *host_base = nullptr, *device_base = nullptr;
 	size_t segment_size = 0;
 	std::array<rocm_map_binding, rocm_max_maps> maps{};
-	std::thread worker;
+	pthread_t worker{};
+	bool worker_started = false;
+	int init_status = 0;
+	int setup(const luthier::hsa::ApiTableContainer<CoreApiTable> &core,
+		  hsa_agent_t agent, const rocm_map_binding &first);
 	void serve() noexcept;
+	static void *thread_main(void *arg);
 
     public:
 	rocm_helper_channel(
@@ -27,7 +32,11 @@ class rocm_helper_channel {
 	~rocm_helper_channel();
 	rocm_helper_channel(const rocm_helper_channel &) = delete;
 	rocm_helper_channel &operator=(const rocm_helper_channel &) = delete;
-	uint64_t bind(const rocm_map_binding &map);
+	int status() const noexcept
+	{
+		return init_status;
+	}
+	int bind(const rocm_map_binding &map);
 	uint64_t address() const
 	{
 		return reinterpret_cast<uint64_t>(data);

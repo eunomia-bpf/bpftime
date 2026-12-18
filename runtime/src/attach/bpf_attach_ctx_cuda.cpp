@@ -8,7 +8,6 @@
 #include <optional>
 #include <cstdlib>
 #include <mutex>
-#include <system_error>
 #include <thread>
 #include <spdlog/spdlog.h>
 #include "cuda.h"
@@ -18,52 +17,12 @@ extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size,
 				     uint64_t p1, uint64_t p2, uint64_t p3);
 }
 
-#define CUDART_SAFE_CALL(x, error)                                             \
-	do {                                                                   \
-		if (auto result = x; result != cudaSuccess) {                  \
-			SPDLOG_ERROR("error: {} failed with error code {}",    \
-				     #x, (int)result);                         \
-			throw std::runtime_error(error);                       \
-		}                                                              \
-	} while (0)
-#define NV_SAFE_CALL(x, error_message)                                         \
-	do {                                                                   \
-		CUresult result = x;                                           \
-		if (result != CUDA_SUCCESS) {                                  \
-			SPDLOG_ERROR("error: {} failed with error code {}",    \
-				     #x, (int)result);                         \
-			throw std::runtime_error(error_message);               \
-		}                                                              \
-	} while (0)
-
 #define NV_SAFE_CALL_NO_THROW(x, error_message)                                \
 	do {                                                                   \
 		CUresult result = x;                                           \
 		if (result != CUDA_SUCCESS) {                                  \
 			SPDLOG_ERROR("error: {} failed with error code {}",    \
 				     #x, (int)result);                         \
-		}                                                              \
-	} while (0)
-
-#define NV_SAFE_CALL_2(x, error_message)                                       \
-	do {                                                                   \
-		CUresult result = x;                                           \
-		if (result != CUDA_SUCCESS) {                                  \
-			SPDLOG_ERROR(                                          \
-				"error: {} failed with error code {}: {}", #x, \
-				(int)result, error_message);                   \
-			return -1;                                             \
-		}                                                              \
-	} while (0)
-
-#define NV_SAFE_CALL_3(x, error_message)                                       \
-	do {                                                                   \
-		CUresult result = x;                                           \
-		if (result != CUDA_SUCCESS) {                                  \
-			SPDLOG_ERROR(                                          \
-				"error: {} failed with error code {}: {}", #x, \
-				(int)result, error_message);                   \
-			return {};                                             \
 		}                                                              \
 	} while (0)
 
@@ -325,22 +284,9 @@ void bpf_attach_ctx::stop_cuda_watcher_thread()
 			g_cuda_watcher_stop_flag.reset();
 		}
 	}
-	if (cuda_watcher_thread.joinable()) {
-		try {
-			cuda_watcher_thread.join();
-		} catch (const std::system_error &ex) {
-			SPDLOG_WARN("Failed to join CUDA watcher thread: {}",
-				    ex.what());
-			try {
-				if (cuda_watcher_thread.joinable())
-					cuda_watcher_thread.detach();
-			} catch (const std::system_error &detach_ex) {
-				SPDLOG_WARN(
-					"Failed to detach CUDA watcher thread after join failure: {}",
-					detach_ex.what());
-			}
-		}
-	}
+	if (cuda_watcher_thread.joinable() &&
+	    cuda_watcher_thread.get_id() != std::this_thread::get_id())
+		cuda_watcher_thread.join();
 }
 
 namespace cuda
@@ -348,11 +294,11 @@ namespace cuda
 
 void cuda_context_destroyer(CUcontext ptr)
 {
-	NV_SAFE_CALL(cuCtxDestroy(ptr), "destroy cuda context");
+	NV_SAFE_CALL_NO_THROW(cuCtxDestroy(ptr), "destroy cuda context");
 }
 void cuda_module_destroyer(CUmodule ptr)
 {
-	NV_SAFE_CALL(cuModuleUnload(ptr), "Unload CUDA module");
+	NV_SAFE_CALL_NO_THROW(cuModuleUnload(ptr), "Unload CUDA module");
 }
 
 std::optional<std::unique_ptr<cuda::CUDAContext>> create_cuda_context()
