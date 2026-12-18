@@ -29,9 +29,9 @@ on:
       local-slots:
         description: Jobs the organization's runners with those labels run at once
         type: number
-        # The x64 VM runners are three scale sets sharing these labels, with
-        # 4, 1 and 1 runners.
-        default: 6
+        # The x64 VM runners are three scale sets sharing these labels, up to
+        # 20 runners total (8 + 8 + 4) when arc-slots.yunwei37.com is unreachable.
+        default: 20
     outputs:
       runner:
         description: JSON value for runs-on
