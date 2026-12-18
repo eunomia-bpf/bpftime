@@ -214,7 +214,7 @@ class nv_attach_impl final : public base_attach_impl {
 		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
 		void clear_patched_state_for_next_session();
 
-		void bootstrap_existing_fatbins();
+		bool bootstrap_existing_fatbins();
 		void reset_late_bootstrap_state_for_next_attach();
 		void build_host_symbol_cache_once();
 		void prefill_patched_kernel_functions_from_loaded_fatbins();

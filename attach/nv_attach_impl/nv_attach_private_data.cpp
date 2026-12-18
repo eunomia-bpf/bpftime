@@ -12,14 +12,14 @@ std::string nv_attach_private_data::to_string() const
 	fmt_lib::memory_buffer buffer;
 	fmt_lib::format_to(std::back_inserter(buffer),
 			   "nv_attach_private_data: ");
-	if (std::holds_alternative<uintptr_t>(code_addr_or_func_name)) {
+	if (const auto *addr =
+		    std::get_if<uintptr_t>(&code_addr_or_func_name)) {
 		fmt_lib::format_to(std::back_inserter(buffer),
-				   "code_addr={:x} ",
-				   std::get<uintptr_t>(code_addr_or_func_name));
-	} else {
+				   "code_addr={:x} ", *addr);
+	} else if (const auto *name =
+			   std::get_if<std::string>(&code_addr_or_func_name)) {
 		fmt_lib::format_to(std::back_inserter(buffer), "func_name={} ",
-				   std::get<std::string>(
-					   code_addr_or_func_name));
+				   *name);
 	}
 	if (!func_names.empty()) {
 		fmt_lib::format_to(std::back_inserter(buffer), "func_names=");

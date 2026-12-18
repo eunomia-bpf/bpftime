@@ -115,12 +115,13 @@ TEST_CASE("parse_runtime_request parses full request with ebpf_instructions",
   "ebpf_instructions": [{"upper_32bit":0,"lower_32bit":100}, {"upper_32bit":0,"lower_32bit":200}, {"upper_32bit":0,"lower_32bit":300}]
 		})";
 		auto request = pass_runtime_request_from_string(json_request);
-		REQUIRE(request.input.full_ptx == ".version 7.0\n");
-		REQUIRE(request.input.to_patch_kernel == "foo");
-		REQUIRE(request.ebpf_instructions.size() == 3);
-		REQUIRE(request.ebpf_instructions[0].to_uint64() == 100);
-		REQUIRE(request.ebpf_instructions[1].to_uint64() == 200);
-		REQUIRE(request.ebpf_instructions[2].to_uint64() == 300);
+		REQUIRE(request.has_value());
+		REQUIRE(request->input.full_ptx == ".version 7.0\n");
+		REQUIRE(request->input.to_patch_kernel == "foo");
+		REQUIRE(request->ebpf_instructions.size() == 3);
+		REQUIRE(request->ebpf_instructions[0].to_uint64() == 100);
+		REQUIRE(request->ebpf_instructions[1].to_uint64() == 200);
+		REQUIRE(request->ebpf_instructions[2].to_uint64() == 300);
 	}
 }
 
@@ -330,12 +331,12 @@ TEST_CASE("JsonConfigLoader loads config from file", "[ptxpass_core]")
 })";
 	ofs.close();
 
-	pass_config::PassConfig cfg =
-		load_pass_config_from_file(temp_config_path);
-	REQUIRE(cfg.attach_points.includes.size() == 1);
-	REQUIRE(cfg.attach_points.includes[0] == "kprobe/.*");
-	REQUIRE(cfg.attach_points.excludes.empty());
-	REQUIRE(cfg.validation["require_entry"].get<bool>());
+	auto cfg = load_pass_config_from_file(temp_config_path);
+	REQUIRE(cfg.has_value());
+	REQUIRE(cfg->attach_points.includes.size() == 1);
+	REQUIRE(cfg->attach_points.includes[0] == "kprobe/.*");
+	REQUIRE(cfg->attach_points.excludes.empty());
+	REQUIRE(cfg->validation["require_entry"].get<bool>());
 
 	std::remove(temp_config_path.c_str());
 }
@@ -427,10 +428,11 @@ TEST_CASE("End-to-end JSON workflow with empty eBPF",
 	SECTION("parse_runtime_request handles minimal JSON")
 	{
 		auto request = pass_runtime_request_from_string(json_input);
-		REQUIRE(request.input.full_ptx.find(".version 7.0") !=
+		REQUIRE(request.has_value());
+		REQUIRE(request->input.full_ptx.find(".version 7.0") !=
 			std::string::npos);
-		REQUIRE(request.input.to_patch_kernel == "test");
-		REQUIRE(request.ebpf_instructions.empty());
+		REQUIRE(request->input.to_patch_kernel == "test");
+		REQUIRE(request->ebpf_instructions.empty());
 	}
 
 	SECTION("validation passes for minimal valid PTX")

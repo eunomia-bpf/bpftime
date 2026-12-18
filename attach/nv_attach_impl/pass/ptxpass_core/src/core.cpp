@@ -1,11 +1,11 @@
 #include "ptxpass/core.hpp"
 #include "spdlog/spdlog.h"
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <set>
 #include <string_view>
@@ -74,7 +74,8 @@ std::string read_all_from_stdin()
 {
 	std::string input(std::istreambuf_iterator<char>(std::cin), {});
 	if (!std::cin.good() && !std::cin.eof()) {
-		throw std::runtime_error("Failed to read from stdin");
+		SPDLOG_ERROR("Failed to read from stdin");
+		return {};
 	}
 	return input;
 }
@@ -96,25 +97,48 @@ std::string get_env(const char *key)
 	return v ? std::string(v) : std::string();
 }
 
+static bool parse_ptx_version_number(std::string_view sv, double &out)
+{
+	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+			       sv.front() == '\r' || sv.front() == '\n'))
+		sv.remove_prefix(1);
+	const char *end = sv.data() + sv.size();
+	unsigned long major = 0, minor = 0;
+	auto [p, ec] = std::from_chars(sv.data(), end, major);
+	if (ec != std::errc{})
+		return false;
+	out = static_cast<double>(major);
+	if (p < end && *p == '.') {
+		auto [q, fec] = std::from_chars(p + 1, end, minor);
+		if (fec == std::errc{} && q > p + 1) {
+			double scale = 1.0;
+			for (const char *c = p + 1; c < q; ++c)
+				scale *= 10.0;
+			out += static_cast<double>(minor) / scale;
+		}
+	}
+	return true;
+}
+
 // Validation: basic checks as placeholders
 bool validate_input(const std::string &input, const json &validation)
 {
-	if (validation.is_null())
+	if (validation.is_null() || !validation.is_object())
 		return true;
-	if (validation.contains("require_entry") &&
-	    validation["require_entry"].get<bool>()) {
+	if (auto it = validation.find("require_entry");
+	    it != validation.end() && it->is_boolean() && it->get<bool>()) {
 		if (!contains_entry_function(input))
 			return false;
 	}
-	if (validation.contains("require_ret") &&
-	    validation["require_ret"].get<bool>()) {
+	if (auto it = validation.find("require_ret");
+	    it != validation.end() && it->is_boolean() && it->get<bool>()) {
 		if (!contains_ret_instruction(input))
 			return false;
 	}
-	if (validation.contains("ptx_version_min")) {
+	if (auto it = validation.find("ptx_version_min");
+	    it != validation.end() && it->is_string()) {
 		if (!validate_ptx_version(
-			    input,
-			    validation["ptx_version_min"].get<std::string>()))
+			    input, it->get_ref<const std::string &>()))
 			return false;
 	}
 	return true;
@@ -136,23 +160,18 @@ bool validate_ptx_version(const std::string &input,
 {
 	// Expect line like: .version 7.0
 	double want = 0.0;
-	try {
-		want = std::stod(minVersion);
-	} catch (...) {
+	if (!parse_ptx_version_number(minVersion, want))
 		return true;
-	}
 	std::optional<bool> version_ok;
 	for_each_line(input, [&](std::string_view line) {
 		if (version_ok.has_value())
 			return;
 		if (line.rfind(".version", 0) == 0) {
-			std::string v(line.substr(8));
-			try {
-				double have = std::stod(v);
-				version_ok = have >= want;
-			} catch (...) {
-				version_ok = true;
-			}
+			double have = 0.0;
+			version_ok = parse_ptx_version_number(line.substr(8),
+							      have) ?
+					     (have >= want) :
+					     true;
 		}
 	});
 	return version_ok.value_or(true);
@@ -231,7 +250,7 @@ std::string compile_ebpf_to_ptx_from_words(
 		original_ptx = *optional_ptx;
 	} else {
 		SPDLOG_ERROR("Unable to produce PTX from eBPF");
-		throw std::runtime_error("Unable to produce PTX from eBPF");
+		return {};
 	}
 	std::string filtered_ptx;
 	filtered_ptx = filter_compiled_ptx_for_ebpf_program(original_ptx);
