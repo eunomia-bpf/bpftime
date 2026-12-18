@@ -16,15 +16,16 @@ using namespace bpftime;
 CUdeviceptr
 nv_gpu_per_thread_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() ==
+	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr == agent_gpu_shared_mem.end()) {
+		return server_gpu_shared_mem;
+	}
+	return static_cast<CUdeviceptr>(
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_array_map_impl at pid {}",
-				pid);
-			CUdeviceptr ptr;
+				getpid());
+			CUdeviceptr ptr = 0;
 			if (auto err = cuIpcOpenMemHandle(
 				    &ptr, gpu_mem_handle,
 				    CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
@@ -32,23 +33,17 @@ nv_gpu_per_thread_array_map_impl::try_initialize_for_agent_and_get_mapped_addres
 				SPDLOG_ERROR(
 					"Unable to map CUDA IPC memory, error={}",
 					(int)err);
-				throw std::runtime_error(
-					"Unable to map CUDA IPC memory!");
+				return (CUdeviceptr)0;
 			}
 			SPDLOG_INFO("Mapped GPU memory for gpu array map: {}",
 				    ptr);
-			agent_gpu_shared_mem[pid] = ptr;
-		}
-		return agent_gpu_shared_mem[pid];
-	} else {
-		return server_gpu_shared_mem;
-	}
+			return ptr;
+		}));
 }
 nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, uint64_t thread_count)
-	: agent_gpu_shared_mem(memory.get_segment_manager()),
-	  value_size(value_size), max_entries(max_entries),
+	: value_size(value_size), max_entries(max_entries),
 	  thread_count(thread_count), value_buffer(memory.get_segment_manager())
 {
 	entry_size = thread_count * value_size;
@@ -91,6 +86,8 @@ void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key)
 	}
 	auto base =
 		try_initialize_for_agent_and_get_mapped_address();
+	if (base == 0)
+		return nullptr;
 	auto total_buffer_size =
 		(uint64_t)entry_size * max_entries;
 	auto copy_offset_bytes = (uint64_t)key_val * entry_size;
