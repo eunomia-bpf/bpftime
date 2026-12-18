@@ -16,6 +16,12 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
+
+  > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
+
+  Maintainer confirmed removal (typo for `确认移除`) after reviewing the threat model and cross-process crash-isolation boundaries. `BPFTIME_ENABLE_MPK` was x86_64-only, only guarded accidental in-process writes outside the write window rather than cross-process corruption, and paid out-of-line call overhead on every map/program call in default builds. Cross-process crash safety is pursued instead through pointer-free flat shared memory and OS page-table isolation.
+
 - **2026-12-18: move `syscall-server/` out of `runtime/` to a top-level directory inside the same repository, with no new flags** (#1357).
 
   > 你觉得 bpftime 核心注入所有进程的 agent 是不是 c 写更好？另外，能不能把 syscall server 移动出来？

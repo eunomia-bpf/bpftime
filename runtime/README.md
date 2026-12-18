@@ -174,7 +174,6 @@ Use `bpftime_register_map_ops()` to register custom map implementations without 
 
 The runtime uses CMake with several build options:
 - `BPFTIME_LLVM_JIT`: Enable LLVM JIT backend
-- `BPFTIME_ENABLE_MPK`: Memory Protection Keys
 - `BPFTIME_BUILD_WITH_LIBBPF`: Kernel map sharing
 
 ## Testing
@@ -242,7 +241,6 @@ and zeroes the output, as in the kernel.
 
 3. **Shared Memory**
    - Tune allocation sizes in `bpftime_shm_internal.hpp`
-   - Use memory protection (MPK) for security
 
 ### Debugging Tools
 
