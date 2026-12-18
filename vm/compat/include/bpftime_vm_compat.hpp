@@ -8,7 +8,6 @@
 #include <optional>
 #include <string>
 #include <map>
-#include <iostream>
 
 #ifndef EBPF_STACK_SIZE
 // Compatible to C headers
