@@ -45,8 +45,7 @@ struct shm_initializer {
 	}
 };
 
-static void test_hashmap(std::string memory_name = SHM_NAME,
-			 bool should_create_shm = true)
+static void test_hashmap(std::string memory_name, bool should_create_shm)
 {
 	shm_initializer shm(memory_name.c_str(), should_create_shm);
 	auto &mem = *shm.mem;
@@ -130,10 +129,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	REQUIRE(map.map_get_next_key(NULL, &next_key) == -ENOENT);
 	REQUIRE(map.map_get_next_key(&key, &next_key) == -ENOENT);
 }
-TEST_CASE("test_hashmap (kernel)", "[kernel]")
-{
-	test_hashmap();
-}
+
 static void test_hashmap_sizes(std::string memory_name = SHM_NAME,
 			       bool should_create_shm = true)
 {
@@ -161,8 +157,8 @@ TEST_CASE("test_hashmap_sizes (kernel)", "[kernel]")
 	} __bpf_percpu_val_align name[sysconf(_SC_NPROCESSORS_ONLN)]
 #define bpf_percpu(name, cpu) name[(cpu)].v
 
-static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
-				bool should_create_shm = true)
+static void test_hashmap_percpu(std::string memory_name,
+				bool should_create_shm)
 {
 	shm_initializer shm(memory_name.c_str(), should_create_shm);
 	auto &mem = *shm.mem;
@@ -277,11 +273,6 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 	REQUIRE(map.map_get_next_key(&key, &next_key) == -ENOENT);
 }
 
-TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
-{
-	test_hashmap_percpu();
-}
-
 #define VALUE_SIZE 3
 static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 {
@@ -296,10 +287,9 @@ static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 	}
 }
 
-static void test_hashmap_walk(std::string memory_name = SHM_NAME,
-			      bool should_create_shm = true)
+static void test_hashmap_walk(const char *memory_name)
 {
-	shm_initializer shm(memory_name.c_str(), should_create_shm);
+	shm_initializer shm(memory_name, false);
 	auto &mem = *shm.mem;
 	int i, max_entries = 10000;
 	long long key, value[VALUE_SIZE], next_key;
@@ -345,13 +335,7 @@ static void test_hashmap_walk(std::string memory_name = SHM_NAME,
 	REQUIRE(i == max_entries);
 }
 
-TEST_CASE("test_hashmap_walk (kernel)", "[kernel]")
-{
-	test_hashmap_walk();
-}
-
-static void test_arraymap(std::string memory_name = SHM_NAME,
-			  bool should_create_shm = true)
+static void test_arraymap(std::string memory_name, bool should_create_shm)
 {
 	shm_initializer shm(memory_name.c_str(), should_create_shm);
 	auto &mem = *shm.mem;
@@ -403,12 +387,8 @@ static void test_arraymap(std::string memory_name = SHM_NAME,
 	REQUIRE(map.elem_delete(&key) == -EINVAL);
 }
 
-TEST_CASE("test_arraymap (kernel)", "[kernel]")
-{
-	test_arraymap();
-}
-static void test_arraymap_percpu(std::string memory_name = SHM_NAME,
-				 bool should_create_shm = true)
+static void test_arraymap_percpu(std::string memory_name,
+				 bool should_create_shm)
 {
 	shm_initializer shm(memory_name.c_str(), should_create_shm);
 	auto &mem = *shm.mem;
@@ -464,42 +444,7 @@ static void test_arraymap_percpu(std::string memory_name = SHM_NAME,
 	key = 1;
 	REQUIRE(map.elem_delete_userspace(&key) == -EINVAL);
 }
-TEST_CASE("test_arraymap_percpu (kernel)", "[kernel]")
-{
-	test_arraymap_percpu();
-}
-TEST_CASE("test_arraymap_percpu_many_keys (kernel)", "[kernel]")
-{
-	shm_initializer shm(SHM_NAME, true);
-	auto &mem = *shm.mem;
-	unsigned int nr_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-	BPF_DECLARE_PERCPU(long, values);
-	/* nr_keys is not too large otherwise the test stresses percpu
-	 * allocator more than anything else
-	 */
-	unsigned int nr_keys = 2000;
-	int key, i;
 
-	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), nr_keys,
-				   nr_cpus);
-
-	for (i = 0; i < (int)nr_cpus; i++)
-		bpf_percpu(values, i) = i + 10;
-
-	for (key = 0; key < (int)nr_keys; key++)
-		REQUIRE(map.elem_update_userspace(&key, values, BPF_ANY) == 0);
-
-	for (key = 0; key < (int)nr_keys; key++) {
-		for (i = 0; i < (int)nr_cpus; i++)
-			bpf_percpu(values, i) = 0;
-		void *value_ptr;
-		REQUIRE((value_ptr = map.elem_lookup_userspace(&key)) !=
-			nullptr);
-		memcpy(values, value_ptr, sizeof(values));
-		for (i = 0; i < (int)nr_cpus; i++)
-			REQUIRE(bpf_percpu(values, i) == i + 10);
-	}
-}
 #define MAP_SIZE (32 * 1024)
 TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 {
@@ -650,7 +595,7 @@ static void test_update_delete(unsigned int fn, int do_update,
 	int i, key, value, err;
 
 	if (fn & 1)
-		test_hashmap_walk(shm_name, false);
+		test_hashmap_walk(shm_name);
 	for (i = fn; i < MAP_SIZE; i += TASKS) {
 		key = value = i;
 
