@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """Run microsoft/bpf_performance against bpftime and, optionally, the kernel.
 
-Each test of bpf_performance's tests.yml runs in its own runner process, so
-a test that bpftime cannot load or run is reported as skipped instead of
-stopping the suite. The bpftime leg runs the runner under
-LD_PRELOAD=libbpftime-syscall-server.so; its programs are loaded as
-sockops instead of the Linux default XDP, because the runner asks for
-BPF_F_TEST_XDP_LIVE_FRAMES on XDP programs and bpftime has no live-frame
-mode. The program bodies are the same. The kernel leg (--kernel, needs
-root) runs the unmodified test definition.
-
-Prints a Markdown table (also appended to $GITHUB_STEP_SUMMARY, and written
-to --markdown when given) and writes the raw numbers to --output as CSV.
+Runs each Linux test in tests.yml in its own runner process so unsupported tests
+are reported as skipped. The bpftime leg loads programs as sockops (avoiding
+BPF_F_TEST_XDP_LIVE_FRAMES) under LD_PRELOAD=libbpftime-syscall-server.so; the
+kernel leg (--kernel, root) runs the unmodified test definition.
 """
 import argparse
 import contextlib
@@ -33,16 +26,13 @@ def remove_shm():
 
 
 def run_one(runner, test, env, args, workdir):
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".yml", dir=workdir, delete=False
-    ) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", dir=workdir, delete=False) as f:
         yaml.safe_dump({"tests": [test]}, f)
         path = f.name
-    cmd = [runner, "-i", path, "-c", str(args.iterations), "-p", str(args.cpus)]
     try:
         proc = subprocess.run(
-            cmd, cwd=workdir, env=env, capture_output=True, text=True,
-            timeout=args.timeout,
+            [runner, "-i", path, "-c", str(args.iterations), "-p", str(args.cpus)],
+            cwd=workdir, env=env, capture_output=True, text=True, timeout=args.timeout,
         )
     except subprocess.TimeoutExpired:
         return None, "timeout"
@@ -50,7 +40,7 @@ def run_one(runner, test, env, args, workdir):
         os.unlink(path)
     rows = [l for l in proc.stdout.splitlines() if l and not l.startswith("Timestamp,")]
     if proc.returncode != 0 or not rows:
-        err = (proc.stderr.strip().splitlines() or ["exit %d" % proc.returncode])[-1]
+        err = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
         return None, err[:160]
     # Timestamp,Test,Average Duration (ns),CPU 0 Duration (ns),...
     return int(rows[-1].split(",")[2]), ""
@@ -65,7 +55,7 @@ def main():
     p.add_argument("--timeout", type=int, default=60)
     p.add_argument("--filter", default="", help="only tests whose name matches this regex")
     p.add_argument("--shm-mb", type=int, default=1024,
-                   help="BPFTIME_SHM_MEMORY_MB; the large LPM and ring buffer tests need more than the default 50")
+                   help="BPFTIME_SHM_MEMORY_MB; large LPM/ringbuf tests need more than default 50")
     p.add_argument("--kernel", action="store_true", help="also run on the kernel (root)")
     p.add_argument("--output", default="bpf_performance.csv")
     p.add_argument("--markdown", default="", help="also write the table to this file")
@@ -74,30 +64,29 @@ def main():
     bin_dir = os.path.abspath(args.bin_dir)
     runner = os.path.join(bin_dir, "bpf_performance_runner")
     with open(os.path.join(bin_dir, "tests.yml")) as f:
-        tests = yaml.safe_load(f)["tests"]
-    tests = [t for t in tests if t.get("platform", "Linux") == "Linux"
-             and re.search(args.filter, t["name"])]
+        tests = [t for t in yaml.safe_load(f)["tests"]
+                 if t.get("platform", "Linux") == "Linux" and re.search(args.filter, t["name"])]
+
+    bpftime_env = dict(
+        os.environ,
+        LD_PRELOAD=os.path.abspath(args.syscall_server),
+        BPFTIME_GLOBAL_SHM_NAME="bpftime_bpf_performance",
+        BPFTIME_SHM_MEMORY_MB=str(args.shm_mb),
+        BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"),
+    )
+    kernel_env = dict(os.environ)
 
     results = []
     for test in tests:
         name = test["name"]
-        env = dict(os.environ)
-        env.update(
-            LD_PRELOAD=os.path.abspath(args.syscall_server),
-            BPFTIME_GLOBAL_SHM_NAME="bpftime_bpf_performance",
-            BPFTIME_SHM_MEMORY_MB=str(args.shm_mb),
-            BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"),
-        )
         # Each test starts from an empty shared-memory segment.
         remove_shm()
-        bpftime_ns, bpftime_err = run_one(
-            runner, dict(test, program_type="sockops"), env, args, bin_dir)
-        kernel_ns, kernel_err = (None, "not run")
-        if args.kernel:
-            kernel_ns, kernel_err = run_one(runner, test, dict(os.environ), args, bin_dir)
+        bpftime_ns, bpftime_err = run_one(runner, dict(test, program_type="sockops"), bpftime_env, args, bin_dir)
+        kernel_ns, kernel_err = (
+            run_one(runner, test, kernel_env, args, bin_dir) if args.kernel else (None, "not run")
+        )
         results.append((name, kernel_ns, kernel_err, bpftime_ns, bpftime_err))
-        print(f"{name}: kernel={kernel_ns} bpftime={bpftime_ns} {bpftime_err}",
-              file=sys.stderr, flush=True)
+        print(f"{name}: kernel={kernel_ns} bpftime={bpftime_ns} {bpftime_err}", file=sys.stderr, flush=True)
     remove_shm()
 
     with open(args.output, "w", newline="") as f:
@@ -106,11 +95,9 @@ def main():
         w.writerows(results)
 
     lines = [
-        f"### bpf_performance ({args.iterations} iterations, {args.cpus} CPU)",
-        "",
+        f"### bpf_performance ({args.iterations} iterations, {args.cpus} CPU)", "",
         f"Kernel {platform.release()}, {platform.machine()}. Each number is the"
-        " average duration of one run that `BPF_PROG_TEST_RUN` reports.",
-        "",
+        " average duration of one run that `BPF_PROG_TEST_RUN` reports.", "",
         "| Test | kernel ns/run | bpftime ns/run | bpftime / kernel |",
         "| --- | ---: | ---: | ---: |",
     ]
