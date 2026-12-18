@@ -120,10 +120,11 @@ syscall_tracepoint_table create_syscall_tracepoint_id_table()
 			result[id] = tp_name;
 	};
 	std::error_code iter_error;
-	for (const auto &entry : std::filesystem::directory_iterator(
-		     SYSCALL_TRACEPOINT_ROOT, iter_error)) {
-		if (iter_error)
-			break;
+	std::filesystem::directory_iterator it(SYSCALL_TRACEPOINT_ROOT,
+					       iter_error);
+	const std::filesystem::directory_iterator end;
+	for (; !iter_error && it != end; it.increment(iter_error)) {
+		const auto &entry = *it;
 		std::error_code entry_error;
 		if (entry.is_directory(entry_error) && !entry_error) {
 			auto curr_path = entry.path();
