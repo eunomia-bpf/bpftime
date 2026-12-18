@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <linux/bpf.h>
 #include <string>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -353,5 +354,52 @@ TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
 	}
 	ctx.handle_close(outer);
 	ctx.handle_close(inner);
+}
+// Run in a fresh process (startup runs once per process): a shm name longer
+// than NAME_MAX makes start_up() fail, and the handler call that ran it must
+// fall back to the original call instead of continuing on the mocked path.
+TEST_CASE("Startup failure child", "[.][startup_failure_child]")
+{
+	if (getenv("BPFTIME_TEST_STARTUP_FAILURE_CHILD") == nullptr)
+		return;
+	syscall_context ctx;
+	union bpf_attr a{};
+	// key_size 0 is invalid for ARRAY, so the kernel answers EINVAL with
+	// or without BPF privilege.
+	a.map_type = BPF_MAP_TYPE_ARRAY;
+	a.key_size = 0;
+	a.value_size = sizeof(uint32_t);
+	a.max_entries = 1;
+	errno = 0;
+	int kernel_fd = (int)syscall(__NR_bpf, BPF_MAP_CREATE, &a, sizeof(a));
+	const int kernel_errno = errno;
+	errno = 0;
+	int fd = (int)ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	// This first handler call runs the failing startup; it must still
+	// reach the kernel and return the kernel's answer.
+	const int handler_errno = errno;
+	REQUIRE(kernel_fd == -1);
+	CHECK(fd == -1);
+	CHECK(handler_errno == kernel_errno);
+	CHECK_FALSE(ctx.try_startup());
+}
+
+TEST_CASE("Handlers fall back to the original call when startup fails",
+	  "[syscall-server][startup_failure]")
+{
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		setenv("BPFTIME_TEST_STARTUP_FAILURE_CHILD", "1", 1);
+		setenv("BPFTIME_GLOBAL_SHM_NAME", std::string(300, 'x').c_str(),
+		       1);
+		execl("/proc/self/exe", "bpftime_runtime_tests",
+		      "[startup_failure_child]", (char *)nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	CHECK(WEXITSTATUS(status) == 0);
 }
 #endif
