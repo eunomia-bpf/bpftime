@@ -4,8 +4,6 @@
 #include "nv_attach_utils.hpp"
 #include "spdlog/spdlog.h"
 #include "nv_attach_impl.hpp"
-#include <boost/asio/post.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -102,81 +100,66 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 
 	std::map<std::string, std::vector<uint8_t>> compiled_ptx;
 	const auto &handler = impl.ptx_compiler;
-	boost::asio::thread_pool pool(std::thread::hardware_concurrency());
 	std::mutex map_lock;
-	for (const auto &[name, ptx_and_trampoline_flag] : patched_ptx) {
-		const auto &[ptx, unused_trampoline_flag] =
-			ptx_and_trampoline_flag;
-		(void)unused_trampoline_flag;
-
-			boost::asio::post(
-				pool,
-				[&handler, ptx, name, &compiled_ptx, &map_lock, this,
-				 sm_arch]() -> void {
-					const auto ptx_fixed =
-						rewrite_ptx_target(ptx, sm_arch);
-					auto sha256_string =
-						sha256(ptx_fixed.data(), ptx_fixed.size());
-					if (auto itr =
-						    this->ptx_pool->find(sha256_string);
-					    itr != this->ptx_pool->end()) {
-						SPDLOG_INFO(
-						"PTX {} ({}) found in cache",
-						name, sha256_string);
-					std::lock_guard<std::mutex> _guard(
-						map_lock);
-					compiled_ptx[name] = itr->second;
-				} else {
-					SPDLOG_INFO(
-						"Start compiling {}, not found in cache",
-						name);
-					auto compiler = handler.create();
-					if (!compiler) {
-						SPDLOG_ERROR(
-							"Unable to create nv_attach_impl_ptx_compiler for {}",
-							name);
-						return;
-					}
-					std::string gpu_name =
-						"--gpu-name=" + sm_arch;
-					const char *compile_options[] = {
-						gpu_name.c_str(), "--verbose",
-						"-O3"
-					};
-					if (auto err = handler.compile(
-						    compiler, ptx_fixed.c_str(),
-						    compile_options,
-						    std::size(compile_options));
-					    err != 0) {
-						SPDLOG_ERROR(
-							"Unable to compile {}: {}, error = {}",
-							name, err,
-							handler.get_error_log(
-								compiler));
-						handler.destroy(compiler);
-						return;
-					}
-					SPDLOG_DEBUG(
-						"Info: {}",
-						handler.get_info_log(compiler));
-					uint8_t *data;
-					size_t size;
-					handler.get_compiled_program(
-						compiler, &data, &size);
-					std::vector<uint8_t> compiled_program(
-						data, data + size);
-					handler.destroy(compiler);
-					std::lock_guard<std::mutex> _guard(
-						map_lock);
-					compiled_ptx[name] = compiled_program;
-					this->ptx_pool->insert(std::make_pair(
-						sha256_string,
-						compiled_program));
-					SPDLOG_INFO("Compile of {} done", name);
-				}
-			});
-	}
-	pool.join();
+	std::vector<
+		const std::pair<const std::string, std::tuple<std::string, bool>> *>
+		items;
+	items.reserve(patched_ptx.size());
+	for (const auto &kv : patched_ptx)
+		items.push_back(&kv);
+	run_parallel_indexed(items.size(), [&](size_t idx) {
+		const auto &[name, ptx_and_trampoline_flag] = *items[idx];
+		const auto &ptx = std::get<0>(ptx_and_trampoline_flag);
+		const auto ptx_fixed = rewrite_ptx_target(ptx, sm_arch);
+		auto sha256_string =
+			sha256(ptx_fixed.data(), ptx_fixed.size());
+		bool cache_hit = false;
+		{
+			std::lock_guard<std::mutex> _guard(map_lock);
+			if (auto itr = this->ptx_pool->find(sha256_string);
+			    itr != this->ptx_pool->end()) {
+				compiled_ptx[name] = itr->second;
+				cache_hit = true;
+			}
+		}
+		if (cache_hit) {
+			SPDLOG_INFO("PTX {} ({}) found in cache", name,
+				    sha256_string);
+			return;
+		}
+		SPDLOG_INFO("Start compiling {}, not found in cache", name);
+		auto compiler = handler.create();
+		if (!compiler) {
+			SPDLOG_ERROR(
+				"Unable to create nv_attach_impl_ptx_compiler for {}",
+				name);
+			return;
+		}
+		std::string gpu_name = "--gpu-name=" + sm_arch;
+		const char *compile_options[] = { gpu_name.c_str(),
+						  "--verbose", "-O3" };
+		if (auto err = handler.compile(compiler, ptx_fixed.c_str(),
+					       compile_options,
+					       std::size(compile_options));
+		    err != 0) {
+			SPDLOG_ERROR("Unable to compile {}: {}, error = {}",
+				     name, err,
+				     handler.get_error_log(compiler));
+			handler.destroy(compiler);
+			return;
+		}
+		SPDLOG_DEBUG("Info: {}", handler.get_info_log(compiler));
+		uint8_t *data;
+		size_t size;
+		handler.get_compiled_program(compiler, &data, &size);
+		std::vector<uint8_t> compiled_program(data, data + size);
+		handler.destroy(compiler);
+		std::lock_guard<std::mutex> _guard(map_lock);
+		compiled_ptx[name] = compiled_program;
+		this->ptx_pool->insert(
+			std::make_pair(sha256_string, compiled_program));
+		SPDLOG_INFO("Compile of {} done", name);
+	});
 	return compiled_ptx;
 }
 void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
