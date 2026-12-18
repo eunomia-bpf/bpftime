@@ -9,7 +9,6 @@
 #include "spdlog/spdlog.h"
 #include <algorithm>
 #include <cstring>
-#include <vector>
 #include <bpf_map/userspace/per_cpu_hash_map.hpp>
 #include <cerrno>
 #include <unistd.h>
@@ -139,13 +138,8 @@ long basic_per_cpu_hash_map_impl<Lru>::lookup_and_delete_userspace(const void *k
 		errno = EINVAL;
 		return -1;
 	}
-	if (slot_count <= ncpu)
-		return impl.erase(key, value, from_syscall);
-	std::vector<uint8_t> tmp(size_t(stride()) * slot_count);
-	long rc = impl.erase(key, tmp.data(), from_syscall);
-	if (rc == 0)
-		std::memcpy(value, tmp.data(), size_t(stride()) * ncpu);
-	return rc;
+	// Clamp the copy to value size when slots exceed ncpu.
+	return impl.erase(key, value, from_syscall, size_t(stride()) * ncpu);
 }
 template class basic_per_cpu_hash_map_impl<false>;
 template class basic_per_cpu_hash_map_impl<true>;
