@@ -1961,6 +1961,35 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	if (!try_startup())
 		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 	if (bpftime_is_epoll_handler(epfd)) {
+		// Keep SIGINT/SIGTERM blocked for the whole emulated wait.
+		// bpftime_epoll_wait consumes a pending one and reports EINTR, but
+		// one delivered between its calls (or after its last sleep) would
+		// run the host handler while the caller still gets 0, and a host
+		// that leaves its poll loop only on EINTR (bpftrace 0.14) would
+		// then wait forever. A non-blocking poll never reports EINTR, as
+		// in the kernel, so it leaves the mask alone.
+		struct stop_signal_block {
+			bool active;
+			sigset_t host_mask;
+			explicit stop_signal_block(bool block) : active(block)
+			{
+				if (!active)
+					return;
+				sigset_t stop;
+				sigemptyset(&stop);
+				sigaddset(&stop, SIGINT);
+				sigaddset(&stop, SIGTERM);
+				pthread_sigmask(SIG_BLOCK, &stop, &host_mask);
+			}
+			~stop_signal_block()
+			{
+				if (!active)
+					return;
+				int saved_errno = errno;
+				pthread_sigmask(SIG_SETMASK, &host_mask, nullptr);
+				errno = saved_errno;
+			}
+		} block_stop_signals(timeout != 0);
 		using namespace std::chrono;
 		auto start = steady_clock::now();
 		for (;;) {
@@ -1989,8 +2018,11 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 				auto elapsed = duration_cast<milliseconds>(
 					steady_clock::now() - start);
 				int remaining = timeout - (int)elapsed.count();
+				// A last non-blocking pass reports a stop signal
+				// that arrived after the final sleep as EINTR.
 				if (remaining <= 0)
-					return 0;
+					return bpftime_epoll_wait(epfd, evt,
+								  maxevents, 0);
 				userspace_timeout = std::min(remaining, 1);
 			}
 			int userspace_result = bpftime_epoll_wait(
