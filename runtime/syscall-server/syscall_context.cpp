@@ -9,6 +9,7 @@
 #include "bpf_attach_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
+#include <bit>
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
@@ -636,18 +637,19 @@ int syscall_context::handle_close(int fd)
 	SPDLOG_DEBUG("Calling mocked close");
 	if (!try_startup())
 		return orig_close_fn(fd);
-	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		if (deferred_map_closes.count(fd)) {
-			errno = EBADF;
-			return -1;
-		}
+	if (fd >= 0 && static_cast<size_t>(fd) < MAX_MAX_FD_COUNT) {
+		auto &w = deferred_map_closes[static_cast<size_t>(fd) >> 6];
+		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
+		if (w.load(std::memory_order_acquire) & bit)
+			return errno = EBADF, -1;
 		if (bpftime_is_map_referenced_by_prog(fd)) {
-			SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
-				     fd);
 			bpftime_local_epoll_on_fd_close(fd);
-			deferred_map_closes.insert(fd);
-			return 0;
+			if (w.fetch_or(bit) & bit)
+				return errno = EBADF, -1;
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			if (bpftime_is_map_referenced_by_prog(fd) ||
+			    !(w.fetch_and(~bit) & bit))
+				return 0;
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
@@ -655,30 +657,22 @@ int syscall_context::handle_close(int fd)
 	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
-	if (closing_prog)
-		release_unreferenced_deferred_maps();
-	return result;
-}
-
-void syscall_context::release_unreferenced_deferred_maps()
-{
-	std::vector<int> released;
-	{
-		std::lock_guard lock(deferred_map_close_mutex);
-		for (auto it = deferred_map_closes.begin();
-		     it != deferred_map_closes.end();) {
-			if (bpftime_is_map_referenced_by_prog(*it)) {
-				++it;
-				continue;
+	if (!closing_prog)
+		return result;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	for (size_t i = 0; i < deferred_map_closes.size(); ++i)
+		for (uint64_t b = deferred_map_closes[i].load(
+			     std::memory_order_relaxed);
+		     b; b &= b - 1) {
+			const int m = int((i << 6) | std::countr_zero(b));
+			const uint64_t bit = uint64_t{ 1 } << (m & 63);
+			if (!bpftime_is_map_referenced_by_prog(m) &&
+			    (deferred_map_closes[i].fetch_and(~bit) & bit)) {
+				release_map_in_map_refs(m);
+				release_owned_map_fd(m);
 			}
-			released.push_back(*it);
-			it = deferred_map_closes.erase(it);
 		}
-	}
-	for (int fd : released) {
-		release_map_in_map_refs(fd);
-		release_owned_map_fd(fd);
-	}
+	return result;
 }
 
 int syscall_context::openat_with_map_files_fallback(
