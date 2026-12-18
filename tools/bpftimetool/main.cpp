@@ -33,6 +33,39 @@
 using namespace std;
 using namespace bpftime;
 
+static bool open_existing_global_shm(const char *export_argv0 = nullptr)
+{
+	try {
+		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+		return true;
+	} catch (const boost::interprocess::interprocess_exception &e) {
+		const std::string shm_path =
+			std::string("/dev/shm/") + bpftime::get_global_shm_name();
+		cerr << "Error: Failed to access shared memory: " << e.what()
+		     << endl
+		     << "Hint: Shared memory may not exist, be corrupted, or permission denied."
+		     << endl
+		     << "Current shared memory: " << shm_path << endl;
+		if (std::string(e.what()).find("Permission denied") !=
+		    std::string::npos) {
+			cerr << "Try running with sudo or check if the shared memory was created by root."
+			     << endl;
+		} else if (export_argv0) {
+			cerr << "Try:" << endl
+			     << "  1. Remove corrupted shared memory: rm -f "
+			     << shm_path << endl
+			     << "  2. Restart bpftime server: bpftime load <your_ebpf_program>"
+			     << endl
+			     << "  3. Or use: " << export_argv0 << " remove"
+			     << endl;
+		} else {
+			cerr << "Hint: Shared memory does not exist. Please ensure bpftime server is running."
+			     << endl;
+		}
+		return false;
+	}
+}
+
 static int run_ebpf_and_measure(bpftime_prog &prog,
 				std::vector<uint8_t> &data_in, int repeat_N)
 {
@@ -102,71 +135,55 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 			return 1;
 		}
 	}
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-		const handler_manager *manager =
-			shm_holder.global_shared_memory.get_manager();
-		if (manager == nullptr) {
-			cerr << "Unable to access shared memory manager" << endl;
-			return 1;
-		}
-		size_t handler_size = manager->size();
-		if ((size_t)id >= handler_size || id < 0) {
-			cerr << "Invalid id " << id << " not exist" << endl;
-			return 1;
-		}
-		if (std::holds_alternative<bpf_prog_handler>(
-			    manager->get_handler(id))) {
-			const auto &prog =
-				std::get<bpf_prog_handler>(manager->get_handler(id));
-			auto new_prog =
-				bpftime_prog(prog.insns.data(), prog.insns.size(),
-					     prog.name.c_str());
-			bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
-				.add_helper_group_to_prog(&new_prog);
-			bpftime::bpftime_helper_group::get_shm_maps_helper_group()
-				.add_helper_group_to_prog(&new_prog);
-			int load_result = 0;
-			if (run_type == "JIT") {
-				load_result = new_prog.bpftime_prog_load(true);
-			} else if (run_type == "AOT") {
-				if (prog.aot_insns.size() == 0) {
-					cerr << "AOT instructions not found" << endl;
-					return 1;
-				}
-				load_result = new_prog.load_aot_object(
-					std::vector<uint8_t>(prog.aot_insns.begin(),
-							     prog.aot_insns.end()));
-			} else if (run_type == "INTERPRET") {
-				load_result = new_prog.bpftime_prog_load(false);
-			} else {
-				cerr << "Unknown run type " << run_type << endl;
-				return 1;
-			}
-			if (load_result < 0) {
-				cerr << "Failed to load eBPF program in "
-				     << run_type << " mode" << endl;
-				return 1;
-			}
-			return run_ebpf_and_measure(new_prog, data_in, repeat_N);
-		} else {
-			cerr << "Invalid id " << id << " not a bpf program" << endl;
-			return 1;
-		}
-	} catch (const boost::interprocess::interprocess_exception &e) {
-		cerr << "Error: Failed to access shared memory: " << e.what() << endl
-		     << "Hint: Shared memory may not exist, be corrupted, or permission denied." << endl;
-		std::string shm_name = bpftime::get_global_shm_name();
-		std::string shm_path = "/dev/shm/" + shm_name;
-		cerr << "Current shared memory: " << shm_path << endl;
-		if (std::string(e.what()).find("Permission denied") != std::string::npos) {
-			cerr << "Try running with sudo or check if the shared memory was created by root." << endl;
-		} else {
-			cerr << "Hint: Shared memory does not exist. Please ensure bpftime server is running." << endl;
-		}
+	if (!open_existing_global_shm()) {
 		return 1;
 	}
-	return 0;
+	const handler_manager *manager =
+		shm_holder.global_shared_memory.get_manager();
+	if (manager == nullptr) {
+		cerr << "Unable to access shared memory manager" << endl;
+		return 1;
+	}
+	size_t handler_size = manager->size();
+	if ((size_t)id >= handler_size || id < 0) {
+		cerr << "Invalid id " << id << " not exist" << endl;
+		return 1;
+	}
+	if (const auto *prog =
+		    std::get_if<bpf_prog_handler>(&manager->get_handler(id))) {
+		auto new_prog = bpftime_prog(prog->insns.data(),
+					     prog->insns.size(),
+					     prog->name.c_str());
+		bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
+			.add_helper_group_to_prog(&new_prog);
+		bpftime::bpftime_helper_group::get_shm_maps_helper_group()
+			.add_helper_group_to_prog(&new_prog);
+		int load_result = 0;
+		if (run_type == "JIT") {
+			load_result = new_prog.bpftime_prog_load(true);
+		} else if (run_type == "AOT") {
+			if (prog->aot_insns.size() == 0) {
+				cerr << "AOT instructions not found" << endl;
+				return 1;
+			}
+			load_result = new_prog.load_aot_object(
+				std::vector<uint8_t>(prog->aot_insns.begin(),
+						     prog->aot_insns.end()));
+		} else if (run_type == "INTERPRET") {
+			load_result = new_prog.bpftime_prog_load(false);
+		} else {
+			cerr << "Unknown run type " << run_type << endl;
+			return 1;
+		}
+		if (load_result < 0) {
+			cerr << "Failed to load eBPF program in " << run_type
+			     << " mode" << endl;
+			return 1;
+		}
+		return run_ebpf_and_measure(new_prog, data_in, repeat_N);
+	}
+	cerr << "Invalid id " << id << " not a bpf program" << endl;
+	return 1;
 }
 
 // Program ids are the loader's file descriptors, so a program is removed only
@@ -174,11 +191,7 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 // perf events they attach to (handler_manager::clear_id_at); maps stay.
 static int remove_program(int id)
 {
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-	} catch (const boost::interprocess::interprocess_exception &e) {
-		cerr << "Error: Failed to access shared memory: " << e.what()
-		     << endl;
+	if (!open_existing_global_shm()) {
 		return 1;
 	}
 	bool loader_alive = false;
@@ -218,10 +231,9 @@ int main(int argc, char *argv[])
 #else
 	tool_arguments args(argv[0]);
 #endif
-	try {
-		args.parse(argc, argv);
-	} catch (const std::exception &err) {
-		cerr << "Error: " << err.what() << endl << args.program;
+	std::string parse_err;
+	if (!args.parse(argc, argv, parse_err)) {
+		cerr << "Error: " << parse_err << endl << args.program;
 		return 1;
 	}
 	if (args.program.is_subcommand_used(args.load)) {
@@ -245,23 +257,10 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 
-		try {
-			bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-			return bpftime_export_global_shm_to_json(filename.c_str());
-		} catch (const boost::interprocess::interprocess_exception &e) {
-			cerr << "Error: Failed to access shared memory: " << e.what() << endl
-			     << "Hint: Shared memory may not exist, be corrupted, or permission denied." << endl
-			     << "Current shared memory: " << shm_path << endl;
-			if (std::string(e.what()).find("Permission denied") != std::string::npos) {
-				cerr << "Try running with sudo or check if the shared memory was created by root." << endl;
-			} else {
-				cerr << "Try:" << endl
-				     << "  1. Remove corrupted shared memory: rm -f " << shm_path << endl
-				     << "  2. Restart bpftime server: bpftime load <your_ebpf_program>" << endl
-				     << "  3. Or use: " << argv[0] << " remove" << endl;
-			}
+		if (!open_existing_global_shm(argv[0])) {
 			return 1;
 		}
+		return bpftime_export_global_shm_to_json(filename.c_str());
 	} else if (args.program.is_subcommand_used(args.import_cmd)) {
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_CREATE_OR_OPEN);
@@ -285,71 +284,59 @@ int main(int argc, char *argv[])
 		auto program_name = args.cuda.get<std::string>("program");
 		int run_count = args.cuda.present<int>("count").value_or(1);
 		auto dims = args.cuda.get<std::vector<int>>("dimensions");
-		try {
-			bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-			auto &runtime_config = bpftime_get_runtime_config();
-			bpftime_set_logger(
-				std::string(runtime_config.get_logger_output_path()));
-			bpf_attach_ctx ctx;
-			ctx.register_attach_impl(
-				{ bpftime::attach::ATTACH_CUDA_PROBE,
-				  bpftime::attach::ATTACH_CUDA_RETPROBE },
-				std::make_unique<attach::nv_attach_impl>(),
-				[](const std::string_view &sv, int &err) {
-					std::unique_ptr<
-						bpftime::attach::attach_private_data>
-						priv_data = std::make_unique<
-							bpftime::attach::
-								nv_attach_private_data>();
-					if (int e = priv_data->initialize_from_string(
-						    sv);
-					    e < 0) {
-						err = e;
-						return std::unique_ptr<
-							bpftime::attach::
-								attach_private_data>();
-					}
-					return priv_data;
-				});
-			ctx.init_attach_ctx_from_handlers(runtime_config);
-			if (auto impl = ctx.find_nv_attach_impl(); impl) {
-				const int id = (*impl)->find_attach_entry_by_program_name(
-					program_name.c_str());
-				if (id == -1) {
-					SPDLOG_ERROR("Unable to find program: {}",
-						     program_name.c_str());
-					return 1;
-				}
-				int err = 0;
-				if (!dims.empty()) {
-					err = (*impl)->run_attach_entry_on_gpu(
-						id, run_count, dims[0], dims[1], dims[2],
-						dims[3], dims[4], dims[5]);
-				} else {
-					err = (*impl)->run_attach_entry_on_gpu(
-						id, run_count);
-				}
-				if (err) {
-					SPDLOG_ERROR("Unable to run program: {}", err);
-					return 1;
-				}
-				return 0;
-			}
-			SPDLOG_ERROR("nv_attach_impl not found!");
-			return 1;
-		} catch (const boost::interprocess::interprocess_exception &e) {
-			cerr << "Error: Failed to access shared memory: " << e.what() << endl
-			     << "Hint: Shared memory may not exist, be corrupted, or permission denied." << endl;
-			std::string shm_name = bpftime::get_global_shm_name();
-			std::string shm_path = "/dev/shm/" + shm_name;
-			cerr << "Current shared memory: " << shm_path << endl;
-			if (std::string(e.what()).find("Permission denied") != std::string::npos) {
-				cerr << "Try running with sudo or check if the shared memory was created by root." << endl;
-			} else {
-				cerr << "Hint: Shared memory does not exist. Please ensure bpftime server is running." << endl;
-			}
+		if (!open_existing_global_shm()) {
 			return 1;
 		}
+		auto &runtime_config = bpftime_get_runtime_config();
+		bpftime_set_logger(
+			std::string(runtime_config.get_logger_output_path()));
+		bpf_attach_ctx ctx;
+		ctx.register_attach_impl(
+			{ bpftime::attach::ATTACH_CUDA_PROBE,
+			  bpftime::attach::ATTACH_CUDA_RETPROBE },
+			std::make_unique<attach::nv_attach_impl>(),
+			[](const std::string_view &sv, int &err) {
+				std::unique_ptr<
+					bpftime::attach::attach_private_data>
+					priv_data = std::make_unique<
+						bpftime::attach::
+							nv_attach_private_data>();
+				if (int e = priv_data->initialize_from_string(
+					    sv);
+				    e < 0) {
+					err = e;
+					return std::unique_ptr<
+						bpftime::attach::
+							attach_private_data>();
+				}
+				return priv_data;
+			});
+		ctx.init_attach_ctx_from_handlers(runtime_config);
+		if (auto impl = ctx.find_nv_attach_impl(); impl) {
+			const int id = (*impl)->find_attach_entry_by_program_name(
+				program_name.c_str());
+			if (id == -1) {
+				SPDLOG_ERROR("Unable to find program: {}",
+					     program_name.c_str());
+				return 1;
+			}
+			int err = 0;
+			if (!dims.empty()) {
+				err = (*impl)->run_attach_entry_on_gpu(
+					id, run_count, dims[0], dims[1], dims[2],
+					dims[3], dims[4], dims[5]);
+			} else {
+				err = (*impl)->run_attach_entry_on_gpu(
+					id, run_count);
+			}
+			if (err) {
+				SPDLOG_ERROR("Unable to run program: {}", err);
+				return 1;
+			}
+			return 0;
+		}
+		SPDLOG_ERROR("nv_attach_impl not found!");
+		return 1;
 	}
 #endif
 	return EXIT_SUCCESS;
