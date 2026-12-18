@@ -95,6 +95,11 @@ constexpr bool is_map_in_map_v =
 	std::is_same_v<T, array_map_of_maps_impl> ||
 	std::is_same_v<T, hash_map_of_maps_impl>;
 
+template <typename T>
+constexpr bool is_queue_or_stack_v =
+	std::is_same_v<T, queue_map_impl> ||
+	std::is_same_v<T, stack_map_impl>;
+
 // Compile-time dispatch over the builtin map implementations. Each known
 // type resolves the shared-memory pointer inside its case and invokes fn
 // with it. The preprocessor guards match map_init exactly, so types absent
@@ -275,6 +280,9 @@ const void *bpf_map_handler::map_lookup_elem(const void *key,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> const void * {
+					if constexpr (is_queue_or_stack_v<impl_t>)
+						return impl->elem_lookup(
+							key, from_syscall);
 					return impl->elem_lookup(key);
 				});
 		},
@@ -328,13 +336,15 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> long {
-					// Fixed-slot hashes (HASH, LRU_HASH)
-					// and LPM_TRIE lock internally:
-					// try_lock on helper paths.
+					// Fixed-slot hashes (HASH, LRU_HASH),
+					// LPM_TRIE, and QUEUE/STACK lock
+					// internally: try_lock on helper paths.
 					if constexpr (is_fixed_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
-							      lpm_trie_map_impl>)
+							      lpm_trie_map_impl> ||
+						      is_queue_or_stack_v<
+							      impl_t>)
 						return impl->elem_update(
 							key, value, flags,
 							from_syscall);
@@ -964,17 +974,16 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -1;
 	shm_write_window_guard shm_window;
-	auto call = [&](auto *impl) { return impl->map_push_elem(value, flags); };
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		return run_locked_map_op<queue_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags, from_syscall);
 	case bpf_map_type::BPF_MAP_TYPE_STACK:
-		return run_locked_map_op<stack_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags, from_syscall);
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
-		return run_locked_map_op<bloom_filter_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<bloom_filter_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags);
 	default:
 		SPDLOG_ERROR("map_push_elem not supported for map type: {}",
 			     (int)type);
@@ -988,14 +997,13 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 				    BPF_F_RDONLY | BPF_F_WRONLY))
 		return -1;
 	shm_write_window_guard shm_window;
-	auto call = [&](auto *impl) { return impl->map_pop_elem(value); };
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		return run_locked_map_op<queue_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_pop_elem(value, from_syscall);
 	case bpf_map_type::BPF_MAP_TYPE_STACK:
-		return run_locked_map_op<stack_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_pop_elem(value, from_syscall);
 	default:
 		SPDLOG_ERROR("map_pop_elem not supported for map type: {}",
 			     (int)type);
@@ -1021,7 +1029,9 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		return impl->lookup_and_delete_userspace(key, value,
 							 from_syscall);
 	};
-	auto call_pop = [&](auto *impl) { return impl->map_pop_elem(value); };
+	auto call_pop = [&](auto *impl) {
+		return impl->map_pop_elem(value, from_syscall);
+	};
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_HASH:
 		return run_locked_map_op<hash_map_impl>(
@@ -1057,17 +1067,16 @@ long bpf_map_handler::map_peek_elem(void *value, bool from_syscall) const
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
 		return -1;
-	auto call = [&](auto *impl) { return impl->map_peek_elem(value); };
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		return run_locked_map_op<queue_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value, from_syscall);
 	case bpf_map_type::BPF_MAP_TYPE_STACK:
-		return run_locked_map_op<stack_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value, from_syscall);
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
-		return run_locked_map_op<bloom_filter_map_impl>(
-			map_impl_ptr.get(), from_syscall, map_lock, call);
+		return static_cast<bloom_filter_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value);
 	default:
 		SPDLOG_ERROR("map_peek_elem not supported for map type: {}",
 			     (int)type);
