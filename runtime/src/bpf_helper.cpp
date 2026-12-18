@@ -136,10 +136,12 @@ static bpftime::bpf_attach_ctx *global_attach_ctx_or_null() noexcept
 // hooked thread and the profiled target code is not running concurrently.
 //
 // Destination contract (M2): source-address fault isolation is unchanged - a
-// bad source still returns -EFAULT via the kernel. The hit/fill memcpy writes
-// to the BPF program's own destination buffer, which the BPF verifier requires
-// to be a valid, large-enough stack/map buffer; a fully fault-safe destination
-// is still guaranteed on the out-of-event exact-read path. The trap/SIGTRAP
+// bad source still returns -EFAULT via the kernel. A fill lands the requested
+// bytes in the destination through the same process_vm_readv, so a bad
+// destination returns -EFAULT there too. A window hit writes the destination
+// with memcpy: it relies on the BPF verifier's guarantee that the destination
+// is a valid, large-enough stack/map buffer. The out-of-event exact-read path
+// keeps a fully fault-safe destination. The trap/SIGTRAP
 // signal path never opens an attach scope, so this window never activates there
 // (bpf_probe_read is also not in the async-signal-safe helper set).
 namespace
@@ -297,17 +299,26 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 						       offset, bytes - size });
 			const uintptr_t start = addr - behind;
 			const size_t fetch = std::min(bytes, 4096 - (offset - behind));
-			struct iovec wide_local = { window->storage, fetch };
+			// The kernel lands the requested bytes in dst itself, so
+			// an invalid dst makes the read short (-EFAULT) instead of
+			// faulting in a memcpy; they are then copied into the
+			// window so it stays complete.
+			struct iovec wide_local[3] = {
+				{ window->storage, behind },
+				{ dst, size },
+				{ window->storage + behind + size,
+				  fetch - behind - size },
+			};
 			struct iovec wide_remote = { reinterpret_cast<void *>(start),
 						    fetch };
 			ssize_t got = syscall(SYS_process_vm_readv,
 					      static_cast<long>(pid),
-					      &wide_local, 1L, &wide_remote, 1L,
+					      wide_local, 3L, &wide_remote, 1L,
 					      0L);
 			if (got >= (ssize_t)(behind + size)) {
 				window->base = reinterpret_cast<const char *>(start);
 				window->len = (size_t)got;
-				memcpy(dst, window->storage + behind, size);
+				memcpy(window->storage + behind, dst, size);
 				return true;
 			}
 			window->base = nullptr;

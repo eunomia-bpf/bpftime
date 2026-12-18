@@ -787,12 +787,29 @@ TEST_CASE("Test probe read keeps fault-safe destination outside an event")
 				   (uint64_t)src, 0, 0) == -EFAULT);
 }
 
+TEST_CASE("Test probe read-ahead fill returns EFAULT for a bad destination")
+{
+	// A read that fills the window lands the requested bytes through the
+	// same process_vm_readv, so an invalid destination fails with -EFAULT
+	// and leaves no window behind.
+	alignas(16) uint64_t src[2] = { 1, 2 };
+	uint64_t dst[2] = {};
+	bpftime::attach::attach_callback_scope scope;
+	REQUIRE(scope.entered());
+	REQUIRE(bpftime_probe_read((uint64_t) nullptr, sizeof(src),
+				   (uint64_t)src, 0, 0) == -EFAULT);
+	REQUIRE(bpftime_probe_read((uint64_t)dst, sizeof(src), (uint64_t)src,
+				   0, 0) == 0);
+	REQUIRE(dst[0] == 1);
+	REQUIRE(dst[1] == 2);
+}
+
 TEST_CASE("Test probe read-ahead pins the in-event destination trust contract")
 {
-	// Inside an event a small read is served through the window and landed by
-	// memcpy. The destination is the BPF program's own trusted buffer; an
-	// intentionally invalid in-event destination is a contract violation that
-	// raises SIGSEGV in the child, pinned here via fork so the test host lives.
+	// A read served from the window (a hit) is landed by memcpy. The
+	// destination is the BPF program's own trusted buffer; an intentionally
+	// invalid destination on a hit is a contract violation that raises
+	// SIGSEGV in the child, pinned here via fork so the test host lives.
 	alignas(16) uint64_t src[2] = { 1, 2 };
 	pid_t child = fork();
 	REQUIRE(child >= 0);
@@ -801,7 +818,11 @@ TEST_CASE("Test probe read-ahead pins the in-event destination trust contract")
 		bpftime::attach::attach_callback_scope scope;
 		if (!scope.entered())
 			_exit(20);
-		// Never returns: valid source, invalid destination through memcpy.
+		uint64_t dst[2] = {};
+		if (bpftime_probe_read((uint64_t)dst, sizeof(src),
+				       (uint64_t)src, 0, 0) != 0)
+			_exit(22);
+		// Never returns: window hit, invalid destination through memcpy.
 		(void)bpftime_probe_read((uint64_t) nullptr, sizeof(src),
 					 (uint64_t)src, 0, 0);
 		_exit(21);
