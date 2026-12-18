@@ -131,23 +131,23 @@ struct local_gpu_devptr_cache {
 				if (!s.token.compare_exchange_strong(
 					    cur, busy_tok,
 					    std::memory_order_acq_rel,
-					    std::memory_order_acquire))
+					    std::memory_order_acquire)) {
+					if (cur == ready_tok)
+						return s.devptr.load(
+							std::memory_order_relaxed);
+					if (cur == busy_tok)
+						return 0;
 					continue;
-				struct release_guard {
-					std::atomic<uint64_t> &tok;
-					bool committed = false;
-					~release_guard()
-					{
-						if (!committed)
-							tok.store(0, std::memory_order_release);
-					}
-				} guard{ s.token };
-				uint64_t ptr = static_cast<uint64_t>(init_fn());
-				if (ptr != 0) {
-					s.devptr.store(ptr, std::memory_order_relaxed);
-					s.token.store(ready_tok, std::memory_order_release);
-					guard.committed = true;
 				}
+				uint64_t ptr = static_cast<uint64_t>(init_fn());
+				if (ptr == 0) {
+					s.token.store(0,
+						      std::memory_order_release);
+					return 0;
+				}
+				s.devptr.store(ptr, std::memory_order_relaxed);
+				s.token.store(ready_tok,
+					      std::memory_order_release);
 				return ptr;
 			}
 		}
