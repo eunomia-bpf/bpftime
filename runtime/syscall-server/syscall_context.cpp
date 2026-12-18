@@ -462,6 +462,8 @@ void syscall_context::release_map_in_map_refs(int outer_fd)
 		release_owned_map_fd(fd);
 }
 
+// Callers must zero errno beforehand so legacy -1 + errno backends remain
+// distinguishable from converted backends returning -EPERM (-1).
 static inline long finish_map_syscall(long rc) noexcept
 {
 	if (rc >= 0)

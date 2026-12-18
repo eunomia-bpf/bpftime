@@ -724,36 +724,34 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
 		const uint64_t requested_thread_count = thread_count;
-		const uint64_t entry_size =
-			(uint64_t(value_size) + sizeof(uint64_t)) *
-				max_entries +
-			sizeof(ringbuf_header);
-		const uint64_t free_bytes = memory.get_free_memory();
-		constexpr uint64_t kShmHeadroom = 64 * 1024;
-		if (thread_count > 1 && entry_size > 0) {
-			const uint64_t usable =
-				free_bytes > entry_size + kShmHeadroom ?
-					free_bytes - entry_size - kShmHeadroom :
-					0;
-			while (thread_count > 1 &&
-			       thread_count > usable / entry_size) {
-				thread_count =
-					std::max<uint64_t>(1, thread_count / 2);
+		for (;;) {
+			try {
+				map_impl_ptr =
+					shm_construct<nv_gpu_ringbuf_map_impl>(
+						memory,
+						boost::interprocess::
+							anonymous_instance,
+						memory, value_size, max_entries,
+						thread_count);
+				break;
+			} catch (const boost::interprocess::bad_alloc &) {
+				if (thread_count <= 1) {
+					shm_holder.global_shared_memory
+						.set_enable_mock(true);
+					return -ENOMEM;
+				}
+				thread_count = std::max<uint64_t>(
+					1, thread_count / 2);
 			}
-		}
-		if (thread_count == 0 ||
-		    (entry_size > 0 &&
-		     (thread_count + 1) > free_bytes / entry_size)) {
-			shm_holder.global_shared_memory.set_enable_mock(true);
-			return -ENOMEM;
 		}
 		if (thread_count != requested_thread_count) {
 			SPDLOG_WARN(
 				"Clamped GPU ringbuf thread count from {} to {} due to shared memory pressure; override via BPFTIME_MAP_GPU_THREAD_COUNT",
 				requested_thread_count, thread_count);
 		}
-		return make_gpu_impl.template operator()<nv_gpu_ringbuf_map_impl>(
-			memory, value_size, max_entries, thread_count);
+		init_refcnt();
+		shm_holder.global_shared_memory.set_enable_mock(true);
+		return 0;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
