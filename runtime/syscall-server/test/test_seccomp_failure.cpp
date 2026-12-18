@@ -235,9 +235,13 @@ TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 		[](const spdlog::details::log_msg &) { throw std::bad_alloc(); });
 	auto logger = std::make_shared<spdlog::logger>("seccomp-failure-test",
 						       sink);
-	logger->set_error_handler([](const std::string &) {
-		throw std::bad_alloc();
-	});
+	// install_seccomp_tracer() no longer catches exceptions (runtime core
+	// redlines, 2026-12-18): a failing sink must be absorbed by spdlog's
+	// own error handler, so the listener published by the install stays.
+	static std::atomic<int> sink_errors{ 0 };
+	sink_errors = 0;
+	logger->set_error_handler(
+		[](const std::string &) { sink_errors.fetch_add(1); });
 	spdlog::set_default_logger(logger);
 	bpftime::seccomp::go_seccomp_listener.store(-1);
 	allow_install = true;
@@ -245,6 +249,7 @@ TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 	allow_install = false;
 	spdlog::set_default_logger(previous_logger);
 	unsetenv("BPFTIME_GO_SECCOMP");
+	REQUIRE(sink_errors.load() > 0);
 	REQUIRE(installed);
 	REQUIRE(bpftime::seccomp::go_seccomp_listener.load() == 42);
 }
