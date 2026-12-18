@@ -16,7 +16,7 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
-- **2026-12-18: explicit `runtime/` C++ standard-library allowlist (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial value helpers) to avoid raw pointers while keeping all heap-allocating `std::` containers forbidden** (clarifies the 2026-12-18 runtime redlines `#1280` below).
+- **2026-12-18: explicit `runtime/` C++ standard-library allowlist (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial value helpers) to avoid raw pointers** (#1303; clarifies the 2026-12-18 runtime redlines `#1280` below).
 
   > 标准库是不是可以白名单啥的？
   >
@@ -24,12 +24,12 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 去
 
-  - **Guiding invariant**: Any C++ standard-library type or utility in `runtime/` is allowed if and only if it satisfies all four properties: **(1) zero heap allocation**, **(2) zero exceptions (`-fno-exceptions`-safe)**, **(3) trivially destructible (zero `__cxa_atexit` registration)**, and **(4) zero hidden locks or syscalls**.
-  - **Explicit allowlist (preferred over raw C arrays and raw `(ptr, len)` pointer pairs)**:
-    - Fixed-size / non-owning bounds-carrying views: `std::array<T, N>` (use bounds checks + `[]`; never throwing `.at()`), `std::span<T>` / `std::span<const T>`, and `std::string_view` (never throwing `.at()`).
-    - Lock-free atomics and trivial value wrappers: `std::atomic<T>` (where `is_always_lock_free`) + `std::memory_order`; `std::optional<T>` for trivial value types (use `has_value()` / `*opt`; never throwing `.value()`); `std::variant<...>` strictly with non-throwing `std::get_if` (never bare `std::get`); trivial `std::pair` / `std::tuple`.
+  - **Guiding preference**: Prefer zero-allocation, `-fno-exceptions`-safe, trivially destructible (zero `__cxa_atexit` registration), lock-free and syscall-free C++ standard-library primitives over raw C arrays and raw `(ptr, len)` pointer pairs in `runtime/`.
+  - **Explicit allowlist**:
+    - Fixed-size / non-owning bounds-carrying views: `std::array<T, N>` (use bounds checks + `[]`; avoid throwing `.at()`), `std::span<T>` / `std::span<const T>`, and `std::string_view` (avoid throwing `.at()`).
+    - Lock-free atomics and trivial value wrappers: `std::atomic<T>` (where `is_always_lock_free`) + `std::memory_order`; `std::optional<T>` for trivial value types (use `has_value()` / `*opt`; avoid throwing `.value()`); `std::variant<...>` with non-throwing `std::get_if` (not bare `std::get`); trivial `std::pair` / `std::tuple`.
     - Zero-overhead compile-time & foundational headers: `<cstdint>`, `<cstddef>`, `<cstring>`, `<type_traits>`, `<limits>`, `<bit>`, `<charconv>` (`std::from_chars` / `std::to_chars`), and non-allocating `<algorithm>` utilities (`std::min`, `std::max`, `std::clamp`, `std::fill`, `std::copy`).
-  - **Still strictly forbidden in `runtime/`**: all heap-allocating or type-erased/ref-counted containers (`std::vector`, `std::string`, `std::unordered_map`, `std::map`, `std::set`, `std::unordered_set`, `std::list`, `std::deque`, `std::queue`, `std::stack`, `std::shared_ptr`, `std::weak_ptr`, `std::function`, `std::any`, heap-allocating `std::unique_ptr`), exceptions/throwing accessors (`<stdexcept>`, `throw`, `try/catch`, `.at()`, `std::get`, `.value()`), heavy runtime libraries (`<iostream>`, `<sstream>`, `<regex>`), standard synchronization/threading (`std::mutex`, `std::shared_mutex`, `std::condition_variable`, `std::thread`), and any global or function-local `static` object with a non-trivial destructor.
+  - **Existing prohibitions unchanged**: The 2026-12-18 runtime redlines (`#1280`/`#1281`/`#1282`) and the 2026-11-26 compile-flag background-thread decision stay exactly as written; this entry adds no new prohibitions.
 
 - **2026-12-18: unify `QUEUE` and `STACK` maps onto one preallocated circular buffer guarded by an internal `robust_shm_recovering_mutex` (`should_lock = false`)** (replaces closed #1214; executes the 2026-12-18 lock-poisoning ban and runtime redlines above).
 
