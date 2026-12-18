@@ -303,6 +303,91 @@ std::string filter_compiled_ptx_for_ebpf_program(std::string input)
 
 	return result;
 }
+bool ebpf_reads_register_before_write(const std::vector<uint64_t> &words,
+				      int reg)
+{
+	// Depth-first walk over the program's control flow; a path stops when
+	// it writes reg or exits. Instruction fields follow the eBPF ISA:
+	// opcode in bits 0-7, dst in bits 8-11, src in bits 12-15, offset in
+	// bits 16-31.
+	const size_t n = words.size();
+	std::vector<bool> seen(n, false);
+	std::vector<size_t> todo{ 0 };
+	while (!todo.empty()) {
+		size_t pc = todo.back();
+		todo.pop_back();
+		while (pc < n && !seen[pc]) {
+			seen[pc] = true;
+			const uint64_t w = words[pc];
+			const uint8_t op = w & 0xff;
+			const int dst = (w >> 8) & 0xf;
+			const int src = (w >> 12) & 0xf;
+			const int16_t off = (int16_t)((w >> 16) & 0xffff);
+			const uint8_t cls = op & 0x07;
+			const bool x = op & 0x08;
+			bool reads = false, writes = false, stop = false;
+			size_t next = pc + 1;
+			switch (cls) {
+			case 0x04: // ALU
+			case 0x07: // ALU64
+				if ((op & 0xf0) == 0xb0) { // mov
+					reads = x && src == reg;
+				} else {
+					reads = dst == reg || (x && src == reg);
+				}
+				writes = dst == reg;
+				break;
+			case 0x00: // LD: lddw writes dst; legacy abs/ind read
+				   // r6
+				if (op == 0x18) {
+					writes = dst == reg;
+					next = pc + 2;
+				} else {
+					reads = reg == 6 || src == reg;
+					writes = reg == 0;
+				}
+				break;
+			case 0x01: // LDX
+				reads = src == reg;
+				writes = dst == reg;
+				break;
+			case 0x02: // ST
+				reads = dst == reg;
+				break;
+			case 0x03: // STX, atomics included
+				reads = dst == reg || src == reg ||
+					(op == 0xdb && reg == 0);
+				break;
+			case 0x05: // JMP
+			case 0x06: // JMP32
+				switch (op & 0xf0) {
+				case 0x00: // ja
+					next = pc + 1 + off;
+					break;
+				case 0x80: // call: reads r1-r5, clobbers r0-r5
+					reads = reg >= 1 && reg <= 5;
+					writes = reg <= 5;
+					break;
+				case 0x90: // exit
+					reads = reg == 0;
+					stop = true;
+					break;
+				default: // conditional jump: both successors
+					reads = dst == reg || (x && src == reg);
+					todo.push_back(pc + 1 + off);
+					break;
+				}
+				break;
+			}
+			if (reads)
+				return true;
+			if (writes || stop)
+				break;
+			pc = next;
+		}
+	}
+	return false;
+}
 std::pair<size_t, size_t> find_kernel_body(const std::string &ptx,
 					   const std::string &kernel)
 {

@@ -51,6 +51,12 @@ patch_memcapture(const std::string &ptx,
 	std::ostringstream out_funcs;
 	std::string line;
 	int count = 0;
+	// The prologue below copies the PTX text of the instruction onto the
+	// eBPF stack and points r1 at it: one 8-byte local-memory store per 8
+	// characters, executed by every thread at every probed access. Skip it
+	// when no path of the program reads r1.
+	const bool push_text =
+		ptxpass::ebpf_reads_register_before_write(ebpf_words, 1);
 	while (std::getline(iss, line)) {
 		out_body << line << '\n';
 		if (std::regex_match(line, ld_st_pattern)) {
@@ -128,8 +134,10 @@ patch_memcapture(const std::string &ptx,
 						prep.push_back(t);
 					}
 				}
-				insts_local.insert(insts_local.begin(),
-						   prep.begin(), prep.end());
+				if (push_text)
+					insts_local.insert(insts_local.begin(),
+							   prep.begin(),
+							   prep.end());
 			}
 			const uint64_t *packed_words =
 				reinterpret_cast<const uint64_t *>(
