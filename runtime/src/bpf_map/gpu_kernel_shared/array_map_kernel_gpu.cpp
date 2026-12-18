@@ -108,11 +108,6 @@ array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
 	  kernel_map_id(km_id),
 	  has_kernel_map(km_id > 0),
 	  mmap_ptr(nullptr)
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	  ,
-	  agent_gpu_shared_mem(memory.get_segment_manager())
-#endif
-
 {
 	if (!has_kernel_map) {
 		value_data.resize(static_cast<size_t>(_value_size) *
@@ -249,19 +244,15 @@ CUdeviceptr
 array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 {
 	if (!has_kernel_map) {
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr != agent_gpu_shared_mem.end()) {
-			return itr->second;
-		}
 		const auto seg_host_base =
 			shm_holder.global_shared_memory.get_segment_base();
 		const auto seg_device_base =
 			shm_holder.global_shared_memory
 				.get_cuda_segment_device_base();
 		if (seg_host_base == 0 || seg_device_base == 0) {
-			throw std::runtime_error(
+			SPDLOG_ERROR(
 				"CUDA shared memory device pointer not initialized");
+			return 0;
 		}
 		const auto host_ptr =
 			reinterpret_cast<uintptr_t>(value_data.data());
@@ -269,58 +260,49 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 			shm_holder.global_shared_memory.get_segment_size();
 		if (host_ptr < seg_host_base ||
 		    host_ptr >= seg_host_base + seg_size) {
-			throw std::runtime_error(
+			SPDLOG_ERROR(
 				"map value buffer is outside the shared memory segment");
+			return 0;
 		}
 		const auto offset = static_cast<intptr_t>(host_ptr) -
 				    static_cast<intptr_t>(seg_host_base);
-		CUdeviceptr dev_ptr = static_cast<CUdeviceptr>(
-			static_cast<uintptr_t>(
-				static_cast<intptr_t>(seg_device_base) + offset));
-		agent_gpu_shared_mem[pid] = dev_ptr;
-		return dev_ptr;
+		return static_cast<CUdeviceptr>(static_cast<uintptr_t>(
+			static_cast<intptr_t>(seg_device_base) + offset));
 	}
 	if (!init_map_fd() || mmap_ptr == nullptr) {
-		throw std::runtime_error(
+		SPDLOG_ERROR(
 			"Kernel map is not mmap-able (required for kernel-gpu-shared map)");
+		return 0;
 	}
-	int pid = getpid();
-	if (auto itr = agent_gpu_shared_mem.find(pid);
-	    itr == agent_gpu_shared_mem.end()) {
-		auto size = bpf_map_mmap_sz(_value_size, _max_entries);
-
-		SPDLOG_INFO(
-			"Initializing array_map_kernel_gpu_impl at pid {}, mmap_ptr = 0x{:x}, mmap_sz = {}",
-			pid, (uintptr_t)mmap_ptr, size);
-		registered_host_memory = mmap_ptr;
-		if (auto err = cuMemHostRegister(
-			    mmap_ptr, size,
-			    CU_MEMHOSTREGISTER_PORTABLE |
-				    CU_MEMHOSTREGISTER_DEVICEMAP);
-		    err != CUDA_SUCCESS) {
-			SPDLOG_ERROR(
-				"Unable to register host memory for kernel-gpu-shared map: {}",
-				(int)err);
-
-			throw std::runtime_error(
-				"Unable to register host memory");
-		}
-		CUdeviceptr dev_ptr = 0;
-		if (auto err =
-			    cuMemHostGetDevicePointer(&dev_ptr, mmap_ptr, 0);
-		    err != CUDA_SUCCESS) {
-			SPDLOG_ERROR(
-				"cuMemHostGetDevicePointer failed for kernel-gpu-shared map host_ptr={:x}: {}",
-				(uintptr_t)mmap_ptr, (int)err);
-			throw std::runtime_error(
-				"Unable to get device pointer for kernel-gpu-shared map");
-		}
-		agent_gpu_shared_mem[pid] = dev_ptr;
-		atexit(atexit_fn);
-		return dev_ptr;
-	} else {
-		return itr->second;
-	}
+	return static_cast<CUdeviceptr>(
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
+			auto size = bpf_map_mmap_sz(_value_size, _max_entries);
+			SPDLOG_INFO(
+				"Initializing array_map_kernel_gpu_impl at pid {}, mmap_ptr = 0x{:x}, mmap_sz = {}",
+				getpid(), (uintptr_t)mmap_ptr, size);
+			registered_host_memory = mmap_ptr;
+			if (auto err = cuMemHostRegister(
+				    mmap_ptr, size,
+				    CU_MEMHOSTREGISTER_PORTABLE |
+					    CU_MEMHOSTREGISTER_DEVICEMAP);
+			    err != CUDA_SUCCESS) {
+				SPDLOG_ERROR(
+					"Unable to register host memory for kernel-gpu-shared map: {}",
+					(int)err);
+				return (CUdeviceptr)0;
+			}
+			CUdeviceptr dev_ptr = 0;
+			if (auto err =
+				    cuMemHostGetDevicePointer(&dev_ptr, mmap_ptr, 0);
+			    err != CUDA_SUCCESS) {
+				SPDLOG_ERROR(
+					"cuMemHostGetDevicePointer failed for kernel-gpu-shared map host_ptr={:x}: {}",
+					(uintptr_t)mmap_ptr, (int)err);
+				return (CUdeviceptr)0;
+			}
+			atexit(atexit_fn);
+			return dev_ptr;
+		}));
 }
 
 } // namespace bpftime
