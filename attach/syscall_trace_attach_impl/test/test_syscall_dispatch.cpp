@@ -2,9 +2,9 @@
 #include "bpftime_pt_regs.hpp"
 #include "syscall_trace_attach_private_data.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <syscall_trace_attach_impl.hpp>
 
 #ifdef __linux__
@@ -274,8 +274,7 @@ TEST_CASE("A failing exit callback is contained")
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	REQUIRE(attacher.create_attach_with_ebpf_callback(
 			[&](const void *, size_t, uint64_t *) -> int {
-				throw std::runtime_error(
-					"test callback failure");
+				return -EIO;
 			},
 			data, ATTACH_SYSCALL_TRACE) >= 0);
 	int later_callback_count = 0;
