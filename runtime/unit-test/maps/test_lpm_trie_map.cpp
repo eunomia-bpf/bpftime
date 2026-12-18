@@ -1116,7 +1116,7 @@ struct ipv4_lpm_key {
 TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 {
 	const test_shm_name SHARED_MEMORY_NAME("LPMTrieConstructorTestShm_v2");
-	const size_t SHARED_MEMORY_SIZE = 1024;
+	const size_t SHARED_MEMORY_SIZE = 4096;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
@@ -1124,20 +1124,30 @@ TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 		boost::interprocess::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
+	// map_init rejects invalid attributes with -EINVAL.
+	auto try_init = [&](uint32_t key_size, uint32_t value_size,
+			    uint32_t max_entries) {
+		bpftime::bpf_map_handler map(
+			0, (int)bpftime::bpf_map_type::BPF_MAP_TYPE_LPM_TRIE,
+			key_size, value_size, max_entries, 0, "lpm_ctor",
+			shm);
+		int rc = map.map_init(shm);
+		if (rc == 0)
+			map.map_free(shm);
+		return rc;
+	};
+
 	// Test invalid key_size (too small)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 3, 4, 10),
-			  std::invalid_argument);
+	REQUIRE(try_init(3, 4, 10) == -EINVAL);
 
 	// Test invalid value_size (0)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 8, 0, 10),
-			  std::invalid_argument);
+	REQUIRE(try_init(8, 0, 10) == -EINVAL);
 
 	// Test invalid max_entries (0)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 8, 4, 0),
-			  std::invalid_argument);
+	REQUIRE(try_init(8, 4, 0) == -EINVAL);
 
 	// Test valid construction
-	REQUIRE_NOTHROW(bpftime::lpm_trie_map_impl(shm, 8, 4, 10));
+	REQUIRE(try_init(8, 4, 10) == 0);
 }
 
 TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")

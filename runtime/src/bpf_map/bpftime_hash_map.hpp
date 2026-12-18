@@ -275,13 +275,18 @@ template <bool Lru> class basic_bpftime_hash_map {
 	}
 
 	// Called while the existing bucket stripe is held.
-	long unlink_slot(size_t b, uint32_t prev, uint32_t idx, void *value_out)
+	long unlink_slot(size_t b, uint32_t prev, uint32_t idx, void *value_out,
+			 size_t copy_bytes = 0)
 	{
 		auto *bh = bucket(b);
 		const uint32_t next = __atomic_load_n(&slot(idx)->next_idx,
 						    __ATOMIC_RELAXED);
-		if (value_out)
-			bytes_read_atomic(value_out, get_value(idx), _value_size);
+		if (value_out) {
+			if (copy_bytes == 0 || copy_bytes > _value_size)
+				copy_bytes = _value_size;
+			bytes_read_atomic(value_out, get_value(idx),
+					  copy_bytes);
+		}
 		__atomic_store_n(prev == END_IDX ? &bh->head_idx :
 				 &slot(prev)->next_idx, next, __ATOMIC_RELEASE);
 		__atomic_store_n(&bh->del_gen,
@@ -555,7 +560,8 @@ template <bool Lru> class basic_bpftime_hash_map {
 		}
 	}
 
-	long erase(const void *key, void *value_out, bool blocking)
+	long erase(const void *key, void *value_out, bool blocking,
+		   size_t copy_bytes = 0)
 	{
 		if (key == nullptr) {
 			errno = ENOENT;
@@ -577,7 +583,9 @@ template <bool Lru> class basic_bpftime_hash_map {
 					if (!bytes_equal_atomic(get_key(idx),
 								key, _key_size))
 						continue;
-					return unlink_slot(b, prev, idx, value_out);
+					return unlink_slot(b, prev, idx,
+							   value_out,
+							   copy_bytes);
 				}
 				errno = ENOENT;
 				return -1L;

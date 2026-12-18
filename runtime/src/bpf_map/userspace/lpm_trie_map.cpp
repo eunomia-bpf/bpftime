@@ -8,17 +8,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <stdexcept>
 
 namespace bpftime
 {
 
 namespace
 {
-constexpr uint32_t LPM_DATA_SIZE_MAX = 256;
-constexpr uint32_t LPM_DATA_SIZE_MIN = 1;
-constexpr uint32_t LPM_KEY_SIZE_MIN = sizeof(uint32_t) + LPM_DATA_SIZE_MIN;
-constexpr uint32_t LPM_KEY_SIZE_MAX = sizeof(uint32_t) + LPM_DATA_SIZE_MAX;
 constexpr uint64_t BPF_ANY_FLAG = 0, BPF_NOEXIST_FLAG = 1, BPF_EXIST_FLAG = 2;
 constexpr int LOOKUP_ATTEMPTS = 8;
 
@@ -99,20 +94,6 @@ lpm_trie_map_impl::lpm_trie_map_impl(const shm_init_ctx &ctx,
 	  _max_entries(max_entries),
 	  _pool(bytes_vec_allocator(ctx.segment_manager()))
 {
-	if (key_size < LPM_KEY_SIZE_MIN || key_size > LPM_KEY_SIZE_MAX) {
-		SPDLOG_ERROR("LPM Trie key_size ({}) must be between {} and {}",
-			     key_size, LPM_KEY_SIZE_MIN, LPM_KEY_SIZE_MAX);
-		throw std::invalid_argument("Invalid key_size for LPM Trie");
-	}
-	if (value_size == 0 || max_entries == 0 ||
-	    max_entries > (NIL - 1) / 2) {
-		SPDLOG_ERROR(
-			"LPM Trie value_size ({}) must be > 0 and max_entries ({}) in [1, {}]",
-			value_size, max_entries, (NIL - 1) / 2);
-		throw std::invalid_argument(
-			"Invalid value_size or max_entries for LPM Trie");
-	}
-
 	_data_size = key_size - sizeof(uint32_t); // Subtract prefixlen field
 	_max_prefixlen = _data_size * 8; // Maximum prefix length in bits
 	// At most max_entries leaves and max_entries - 1 intermediate nodes.

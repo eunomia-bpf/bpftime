@@ -3,48 +3,34 @@
 #include <spdlog/spdlog.h>
 #include <cerrno>
 #include <cstring>
-#include <stdexcept>
-#include <random>
-#include <chrono>
+#include <time.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#endif
 
 namespace bpftime
 {
 
-// Function to generate a secure random seed
-static uint32_t generate_random_seed()
+static uint32_t generate_random_seed() noexcept
 {
 	uint32_t seed = 0;
-
-	// Prefer std::random_device for user-space non-deterministic randomness
-	try {
-		std::random_device rd;
-		uint32_t v1 = static_cast<uint32_t>(rd());
-		uint32_t v2 = static_cast<uint32_t>(rd());
-		seed = v1 ^ ((v2 << 1) | (v2 >> 31));
-		SPDLOG_DEBUG(
-			"Generated hash seed from std::random_device: 0x{:08x}",
-			seed);
+#if defined(__linux__)
+	if (getrandom(&seed, sizeof(seed), GRND_NONBLOCK) ==
+	    (ssize_t)sizeof(seed))
 		return seed;
-	} catch (const std::exception &e) {
-		SPDLOG_WARN(
-			"std::random_device failed: {}. Falling back to timestamp-based seed",
-			e.what());
+#elif defined(__APPLE__)
+	return arc4random();
+#endif
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+			      (uint64_t)ts.tv_nsec;
+		return static_cast<uint32_t>(ns) ^
+		       static_cast<uint32_t>(ns >> 32) ^ 0x9e3779b9u;
 	}
-
-	// Fallback to timestamp-based seed if /dev/urandom is not available
-	auto now = std::chrono::high_resolution_clock::now();
-	auto duration = now.time_since_epoch();
-	auto nanoseconds =
-		std::chrono::duration_cast<std::chrono::nanoseconds>(duration)
-			.count();
-
-	// Mix timestamp with some constants to improve randomness
-	seed = static_cast<uint32_t>(nanoseconds) ^
-	       static_cast<uint32_t>(nanoseconds >> 32) ^
-	       0x9e3779b9; // Golden ratio constant
-
-	SPDLOG_DEBUG("Generated hash seed from timestamp: 0x{:08x}", seed);
-	return seed;
+	return 0x9e3779b9u;
 }
 
 bloom_filter_map_impl::bloom_filter_map_impl(
@@ -55,21 +41,6 @@ bloom_filter_map_impl::bloom_filter_map_impl(
 	  _nr_hashes(nr_hashes), _hash_algorithm(hash_algorithm),
 	  bit_array(byte_allocator(memory.get_segment_manager()))
 {
-	if (value_size == 0 || max_entries == 0) {
-		SPDLOG_ERROR(
-			"Bloom filter value_size ({}) or max_entries ({}) cannot be zero",
-			value_size, max_entries);
-		throw std::invalid_argument(
-			"Bloom filter value_size or max_entries cannot be zero");
-	}
-
-	if (_nr_hashes == 0 || _nr_hashes > 15) {
-		SPDLOG_ERROR(
-			"Bloom filter nr_hashes ({}) must be between 1 and 15",
-			_nr_hashes);
-		throw std::invalid_argument("Invalid number of hash functions");
-	}
-
 	// Calculate optimal bit array size
 	_bit_array_size_bits =
 		calculate_optimal_bit_array_size(max_entries, _nr_hashes);

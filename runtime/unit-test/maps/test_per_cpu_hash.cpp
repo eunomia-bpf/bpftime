@@ -242,3 +242,18 @@ TEST_CASE("LRU per-CPU syscall modes and creation bounds", "[maps][lru_percpu]")
 		REQUIRE(map.map_init(mem) == expected);
 	}
 }
+
+TEST_CASE("per-CPU hash lookup_and_delete clamps copy to ncpu when slots > ncpu",
+	  "[maps][per_cpu_hash]")
+{
+	shm_remove remover("BPFTIME_PERCPU_SLOTS_" + std::to_string(getpid()));
+	managed_shared_memory mem(create_only, remover.filename.c_str(), 1 << 20);
+	per_cpu_hash_map_impl map(mem, sizeof(uint32_t), sizeof(uint64_t), 16, 4, 8);
+	uint32_t key = 7;
+	uint64_t in[4] = { 11, 22, 33, 44 }, out[5] = { 0, 0, 0, 0, 0xdeadbeefcafeULL };
+	REQUIRE(map.elem_update_userspace(&key, in, BPF_ANY) == 0);
+	REQUIRE(map.lookup_and_delete_userspace(&key, out) == 0);
+	REQUIRE(std::memcmp(out, in, sizeof(in)) == 0);
+	REQUIRE(out[4] == 0xdeadbeefcafeULL);
+	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
+}

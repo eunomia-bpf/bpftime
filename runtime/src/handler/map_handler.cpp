@@ -628,16 +628,15 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, value_size, max_entries);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		if (key_size != 0) {
-			SPDLOG_ERROR("Bloom filter key_size must be 0, got {}",
-				     key_size);
+		// nr_hashes is the low nibble of map_extra (0 defaults to 5);
+		// stray high bits and zero-sized maps are kernel-invalid.
+		if (key_size != 0 || value_size == 0 || max_entries == 0 ||
+		    (attr.map_extra & ~0xFULL) != 0)
 			return -EINVAL;
-		}
 		unsigned int nr_hashes =
 			static_cast<unsigned int>(attr.map_extra & 0xF);
-		if (nr_hashes == 0) {
+		if (nr_hashes == 0)
 			nr_hashes = 5;
-		}
 		return make_impl.template operator()<bloom_filter_map_impl>(
 			memory, value_size, max_entries, nr_hashes,
 			BloomHashAlgorithm::JHASH);
@@ -761,6 +760,11 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, value_size, max_entries);
 #endif
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
+		if (key_size < lpm_trie_map_impl::LPM_KEY_SIZE_MIN ||
+		    key_size > lpm_trie_map_impl::LPM_KEY_SIZE_MAX ||
+		    value_size == 0 || max_entries == 0 ||
+		    max_entries > lpm_trie_map_impl::MAX_ENTRIES_LIMIT)
+			return -EINVAL;
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
 	default:

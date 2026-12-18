@@ -102,6 +102,10 @@ class lpm_trie_map_impl {
     public:
 	// Writes take _write_lock themselves; lookups take none.
 	static constexpr bool should_lock = false;
+	// Creation bounds enforced by bpf_map_handler::map_init (-EINVAL).
+	static constexpr uint32_t LPM_KEY_SIZE_MIN = sizeof(uint32_t) + 1;
+	static constexpr uint32_t LPM_KEY_SIZE_MAX = sizeof(uint32_t) + 256;
+	static constexpr uint32_t MAX_ENTRIES_LIMIT = (NIL - 1) / 2;
 
 	lpm_trie_map_impl(const shm_init_ctx &ctx, unsigned int key_size,
 			  unsigned int value_size, unsigned int max_entries);
