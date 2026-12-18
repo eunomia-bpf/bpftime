@@ -177,12 +177,11 @@ static agent_control_fn_t find_other_loaded_agent_control()
 		return sym;
 	}
 
+#ifdef __linux__
 	Dl_info self_info {};
 	const char *self_name = nullptr;
-	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0) {
+	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0)
 		self_name = self_info.dli_fname;
-	}
-#ifdef __linux__
 	struct FindCtx {
 		const char *self_name;
 		agent_control_fn_t found;
@@ -213,7 +212,7 @@ static agent_control_fn_t find_other_loaded_agent_control()
 
 	return ctx.found;
 #else
-	(void)self_name;
+	// Darwin has no dl_iterate_phdr; the RTLD_NEXT dlsym probe above suffices.
 	return nullptr;
 #endif
 }
@@ -939,9 +938,10 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 #endif
 
 #ifdef __APPLE__
-// Stack-only, single-shot SHM probe matching Boost.Interprocess on Darwin
-// (/tmp/boost_interprocess/<name>). Preserves errno and stays inert if absent.
-static bool darwin_global_shm_ready_once() noexcept
+// Darwin has no __libc_start_main; dyld runs this constructor. It stays inert
+// without a SHM session: one stack-only, errno-preserving access() of the
+// Boost.Interprocess path, no heap, thread or lock.
+static bool darwin_shm_ready() noexcept
 {
 	const int saved_errno = errno;
 	char path[320];
@@ -950,38 +950,30 @@ static bool darwin_global_shm_ready_once() noexcept
 	if (name != nullptr && name[0] != '\0') {
 		int n = snprintf(path, sizeof(path),
 				 "/tmp/boost_interprocess/%s", name);
-		if (n > 0 && static_cast<size_t>(n) < sizeof(path))
-			ready = (access(path, F_OK) == 0);
+		ready = n > 0 && static_cast<size_t>(n) < sizeof(path) &&
+			access(path, F_OK) == 0;
 	}
 	errno = saved_errno;
 	return ready;
 }
 
-static void darwin_detach_at_process_exit_safe() noexcept
+// atexit handlers survive fork(); only the initializing process quiesces.
+static void darwin_quiesce_at_exit() noexcept
 {
-	// atexit handlers are inherited across fork(); only the process that
-	// initialized the agent may quiesce it.
 	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
-	if (init_pid == 0 || getpid() != init_pid)
-		return;
-	quiesce_agent_for_process_exit();
+	if (init_pid != 0 && getpid() == init_pid)
+		quiesce_agent_for_process_exit();
 }
 
-// Darwin has no __libc_start_main; dyld runs this constructor after initial
-// images are mapped. Stays synchronous, non-blocking, and inert without SHM.
-// Every callee is noexcept (the impl keeps its legacy Boost allocation
-// boundaries internal), so the constructor never throws into the host.
 __attribute__((constructor)) static void
 bpftime_darwin_agent_entry() noexcept
 {
-	if (agent::should_skip_agent_process())
-		return;
-	if (!darwin_global_shm_ready_once())
+	if (agent::should_skip_agent_process() || !darwin_shm_ready())
 		return;
 	int stay_resident = 0;
 	injected_with_frida = false;
 	bpftime_agent_main_impl("", &stay_resident);
-	if (std::atexit(darwin_detach_at_process_exit_safe) != 0)
+	if (std::atexit(darwin_quiesce_at_exit) != 0)
 		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
 }
 #endif
