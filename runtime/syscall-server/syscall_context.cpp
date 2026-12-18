@@ -50,6 +50,7 @@
 #include <iterator>
 #include <vector>
 #include "syscall_server_utils.hpp"
+#include "local_epoll.hpp"
 #include "rootless_map_files.hpp"
 #include "seccomp_raw_syscall.hpp"
 #include "perf_event_sampler.hpp"
@@ -440,6 +441,7 @@ syscall_context::~syscall_context()
 
 void syscall_context::release_owned_map_fd(int fd)
 {
+	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
 	(void)orig_close_fn(fd);
 }
@@ -596,12 +598,14 @@ int syscall_context::handle_close(int fd)
 		if (bpftime_is_map_referenced_by_prog(fd)) {
 			SPDLOG_DEBUG("Deferring close of map fd {} referenced by a program",
 				     fd);
+			bpftime_local_epoll_on_fd_close(fd);
 			deferred_map_closes.insert(fd);
 			return 0;
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 	release_map_in_map_refs(fd);
+	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
 	if (closing_prog)
@@ -2036,10 +2040,15 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 				       (long)flags);
 	try_startup();
 	if (bpftime_is_map_fd(oldfd)) {
+		if (newfd >= 0 && oldfd != newfd)
+			bpftime_local_epoll_on_fd_close(newfd);
 		return bpftime_maps_dup(oldfd, newfd);
 	}
-	return orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
-			       (long)flags);
+	int rc = orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
+				 (long)flags);
+	if (rc >= 0 && newfd >= 0 && oldfd != newfd)
+		bpftime_local_epoll_on_fd_close(newfd);
+	return rc;
 }
 
 long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
@@ -2079,8 +2088,7 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 	try_startup();
 #if defined(__linux__) && defined(__NR_memfd_create)
 	// Back the mocked fd with a real kernel memfd so that ftruncate,
-	// write, read and MAP_SHARED mmap keep their native semantics. The SHM
-	// handler table only records bookkeeping at the same fd number.
+	// write, read and MAP_SHARED mmap keep their native semantics.
 	int fd = (int)orig_syscall_fn(__NR_memfd_create, (long)name,
 				      (long)flags);
 	if (fd < 0)
@@ -2099,14 +2107,10 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 		}
 		fd = moved;
 	}
-	int rc = bpftime_add_memfd_handler_at_fd(fd, name, flags);
-	if (rc < 0) {
-		orig_close_fn(fd);
-		return rc;
-	}
 	return fd;
 #else
-	return bpftime_add_memfd_handler(name, flags);
+	errno = ENOSYS;
+	return -1;
 #endif
 }
 

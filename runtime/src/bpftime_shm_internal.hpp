@@ -391,6 +391,7 @@ class bpftime_shm {
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
+	uint64_t shm_generation = 0;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool cuda_host_memory_registered = false;
 	// Cached device-visible base address of the shm segment in this process.
@@ -514,7 +515,10 @@ class bpftime_shm {
 	}
 
 	const handler_variant &get_handler(int fd) const;
-	bool is_epoll_fd(int fd) const;
+	uint64_t local_generation() const noexcept
+	{
+		return shm_generation;
+	}
 
 	bool is_map_fd(int fd) const;
 
@@ -656,20 +660,11 @@ public:
 
 	// disable a perf event
 	int perf_event_disable(int fd) const;
-	int add_ringbuf_to_epoll(int ringbuf_fd, int epoll_fd,
-				 epoll_data_t extra_data);
-	int add_software_perf_event_to_epoll(int swpe_fd, int epoll_fd,
-					     epoll_data_t extra_data);
-
-	int epoll_create();
-	int epoll_create_at(int fd);
+	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.
 	// The fake fd should be closed by the caller.
 	void close_fd(int fd);
 	bool is_exist_fake_fd(int fd) const;
-
-	int add_memfd_handler(const char *name, int flags);
-	int add_memfd_handler_at_fd(int fd, const char *name, int flags);
 
 	int translate_shared_map_type_to_kernel_map_type(int type);
 

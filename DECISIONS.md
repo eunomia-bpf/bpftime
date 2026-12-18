@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: move loader-only `epoll` state completely out of `bpftime_shm` and `runtime/` into a flat fixed-size `syscall-server` table, drop `memfd_handler`, inline `ringbuf` in `ringbuf_map_impl`, and drop `managed_shared_ptr`/`managed_weak_ptr` from SHM** (#1280, #1283, #1285).
+
+  > 把 epoll 本地状态彻底搬出 bpftime_shm，runtime 必须极小。
+  >
+  > 立刻去做, 代码都要净减少. 之前旧的几个 PR 能不能也迁移过来?
+
+  - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` and deletes all `epoll` state, declarations, and implementation from `bpftime_shm` and `libruntime` (`libbpftime-agent.so` links zero `epoll` code or `.bss`). Emulated `epoll` descriptors live strictly in `runtime/syscall-server/local_epoll.{hpp,cpp}` as a trivially destructible flat fixed-size `.bss` table (`64` instances / `1024` entries, `~24 KiB` zero-init `.bss`, zero `std::` containers, zero runtime heap allocation/deallocation, zero new locks, zero exceptions). Returns the native kernel `memfd` directly on Linux (`ENOSYS` on non-Linux), inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
+
 - **2026-12-18: forbid mutating `errno` inside `runtime/src/` and `attach/` internals; preserve host `errno` at injection boundaries and set `errno` only at the outermost `syscall-server` POSIX emulation boundary** (extends the 2026-12-18 runtime redlines `#1281`).
 
   > 能不能也禁止更改 errno？

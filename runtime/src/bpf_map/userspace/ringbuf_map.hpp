@@ -12,8 +12,6 @@
 #include <boost/interprocess/offset_ptr.hpp>
 #include <boost/interprocess/smart_ptr/deleter.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
-#include <boost/interprocess/smart_ptr/shared_ptr.hpp>
-#include <boost/interprocess/smart_ptr/weak_ptr.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -59,16 +57,9 @@ class ringbuf {
 	void unlock_for_testing() const { reserve_lock.unlock(); }
 };
 
-using ringbuf_shared_ptr = boost::interprocess::managed_shared_ptr<
-	ringbuf,
-	boost::interprocess::managed_shared_memory::segment_manager>::type;
-using ringbuf_weak_ptr = boost::interprocess::managed_weak_ptr<
-	ringbuf,
-	boost::interprocess::managed_shared_memory::segment_manager>::type;
-
 // implementation of ringbuf map
 class ringbuf_map_impl {
-	ringbuf_shared_ptr ringbuf_impl;
+	ringbuf ringbuf_impl;
 
     public:
 	const static bool should_lock = false;
@@ -82,8 +73,12 @@ class ringbuf_map_impl {
 	long elem_delete(const void *key);
 
 	int map_get_next_key(const void *key, void *next_key);
-	ringbuf_weak_ptr create_impl_weak_ptr();
-	ringbuf_shared_ptr create_impl_shared_ptr();
+	ringbuf *get_ringbuf() { return &ringbuf_impl; }
+	bool has_data() const { return ringbuf_impl.has_data(); }
+	int fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
+	{
+		return ringbuf_impl.fetch_data(cb, ctx);
+	}
 
 	void *get_consumer_page() const;
 	void *get_producer_page() const;

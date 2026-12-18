@@ -9,6 +9,7 @@ project(
 # and call only the local dispatch_syscall; the attach library is linked solely
 # for the #815 tracefs id synthesis path, not for seccomp capture.
 add_library(bpftime-syscall-server SHARED
+    local_epoll.cpp
     syscall_context.cpp
     syscall_server_main.cpp
     syscall_server_utils.cpp

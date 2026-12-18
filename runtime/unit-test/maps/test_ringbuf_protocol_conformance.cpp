@@ -67,7 +67,7 @@ TEST_CASE("ringbuf skips discarded records and keeps consuming",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto rb = map.create_impl_shared_ptr();
+	auto *rb = map.get_ringbuf();
 
 	void *kept = rb->reserve(16, MAP_FD);
 	REQUIRE(kept != nullptr);
@@ -110,7 +110,7 @@ TEST_CASE("ringbuf blocks consumption on a BUSY record and resumes after submit"
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto rb = map.create_impl_shared_ptr();
+	auto *rb = map.get_ringbuf();
 
 	// Reservation order: A (committed), B (left BUSY), C (committed
 	// behind B). A consumer that incorrectly skips BUSY records would
@@ -165,7 +165,7 @@ TEST_CASE("ringbuf returns ENOSPC when full and recovers after draining",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto rb = map.create_impl_shared_ptr();
+	auto *rb = map.get_ringbuf();
 
 	// Each record is 56 bytes (48 payload + 8 header); 73 fill 4088 of
 	// 4096 bytes, leaving only a header-sized gap that fits no record.
@@ -200,7 +200,7 @@ TEST_CASE("ringbuf delivers randomized zero and odd-sized records across laps",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto rb = map.create_impl_shared_ptr();
+	auto *rb = map.get_ringbuf();
 
 	prng rng{ 0x9e3779b97f4a7c15ULL };
 	// Include zero and odd sizes that stress 8-byte rounding; every

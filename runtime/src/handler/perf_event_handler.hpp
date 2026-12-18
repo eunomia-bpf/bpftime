@@ -14,8 +14,7 @@
 #include <cstdint>
 #include <optional>
 #include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/smart_ptr/shared_ptr.hpp>
-#include <boost/interprocess/smart_ptr/weak_ptr.hpp>
+#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
 #endif
@@ -151,12 +150,9 @@ struct software_perf_event_data {
 	}
 };
 
-using software_perf_event_shared_ptr = boost::interprocess::managed_shared_ptr<
+using software_perf_event_unique_ptr = boost::interprocess::managed_unique_ptr<
 	software_perf_event_data,
-	boost::interprocess::managed_shared_memory::segment_manager>::type;
-using software_perf_event_weak_ptr = boost::interprocess::managed_weak_ptr<
-	software_perf_event_data,
-	boost::interprocess::managed_shared_memory::segment_manager>::type;
+	boost::interprocess::managed_shared_memory>::type;
 
 struct uprobe_perf_event_data {
 	uint64_t offset;
@@ -183,7 +179,7 @@ struct custom_perf_event_data {
 
 using perf_event_data_variant =
 	std::variant<uprobe_perf_event_data, tracepoint_perf_event_data,
-		     software_perf_event_shared_ptr, custom_perf_event_data,
+		     software_perf_event_unique_ptr, custom_perf_event_data,
 		     kprobe_perf_event_data>;
 
 // perf event handler
@@ -210,8 +206,7 @@ struct bpf_perf_event_handler {
 	}
 
 	perf_event_data_variant data;
-	std::optional<software_perf_event_weak_ptr>
-	try_get_software_perf_data_weak_ptr() const;
+	software_perf_event_data *try_get_software_perf_data() const;
 
 	std::optional<void *>
 	try_get_software_perf_data_raw_buffer(size_t buffer_size) const;

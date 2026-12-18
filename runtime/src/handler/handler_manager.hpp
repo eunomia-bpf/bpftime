@@ -7,8 +7,6 @@
 #define _HANDLER_MANAGER_HPP
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
-#include "handler/epoll_handler.hpp"
-#include "handler/memfd_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
@@ -78,8 +76,7 @@ struct shm_remove {
 
 using handler_variant =
 	std::variant<unused_handler, bpf_map_handler, bpf_link_handler,
-		     bpf_prog_handler, bpf_perf_event_handler, epoll_handler,
-		     memfd_handler>;
+		     bpf_prog_handler, bpf_perf_event_handler>;
 static_assert(shm_safe_type<handler_variant>);
 
 using handler_variant_allocator =

@@ -5,7 +5,6 @@
  */
 #include "bpftime_shm.hpp"
 #include <ebpf-vm.h>
-#include "handler/epoll_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
@@ -82,11 +81,8 @@ bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
 		j["data_type"] = "tracepoint_perf_event_data";
 		j["pid"] = data.pid;
 		j["tracepoint_id"] = data.tracepoint_id;
-	} else if (std::holds_alternative<software_perf_event_shared_ptr>(
-			   handler.data)) {
+	} else if (auto *data = handler.try_get_software_perf_data()) {
 		j["data_type"] = "software_perf_event_shared_ptr";
-		auto &data =
-			std::get<software_perf_event_shared_ptr>(handler.data);
 		j["cpu"] = data->cpu;
 		j["config"] = data->config;
 		j["sample_type"] = data->sample_type;
@@ -802,10 +798,6 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 				{ "enabled", perf_handler.enabled }
 			};
 			SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
-		} else if (std::holds_alternative<epoll_handler>(handler)) {
-			auto &h = std::get<epoll_handler>(handler);
-			j[std::to_string(i)] = { { "type", "epoll_handler" } };
-			SPDLOG_INFO("epoll_handler found at {}", i);
 		} else if (std::holds_alternative<bpf_link_handler>(handler)) {
 			auto &h = std::get<bpf_link_handler>(handler);
 			j[std::to_string(i)] = {
@@ -817,13 +809,6 @@ int bpftime::bpftime_export_shm_to_json(const bpftime_shm &shm,
 			SPDLOG_INFO(
 				"bpf_link_handler found at {}，link {} -> {}",
 				i, h.args.prog_fd, h.args.target_fd);
-		} else if (std::holds_alternative<memfd_handler>(handler)) {
-			auto &h = std::get<memfd_handler>(handler);
-			j[std::to_string(i)] = { { "type", "memfd_handler" },
-						 { "attr",
-						   { { "flags", h.flags },
-						     { "name", h.name } } } };
-
 		} else {
 			SPDLOG_ERROR("Unsupported handler type {}",
 				     handler.index());

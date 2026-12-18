@@ -108,7 +108,7 @@ static int attach_uprobe(bpftime::handler_manager &manager_ref,
 	// attach uprobe
 	bpf_perf_event_handler hd(false, offset, -1, "", 0, segment);
 	hd.enable();
-	manager_ref.set_handler(4, hd, segment);
+	manager_ref.set_handler(4, std::move(hd), segment);
 	auto &prog_handler = std::get<bpf_prog_handler>(manager_ref[0]);
 	// the attach fd is 3
 	return manager_ref.set_handler_at_empty_slot(bpf_link_handler(0, 4),

@@ -154,7 +154,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	int cpu, int32_t sample_type, int64_t config,
 	boost::interprocess::managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_SOFTWARE),
-	  data(boost::interprocess::make_managed_shared_ptr(
+	  data(boost::interprocess::make_managed_unique_ptr(
 		  mem.construct<software_perf_event_data>(
 			  boost::interprocess::anonymous_instance)(
 			  cpu, config, sample_type, mem),
@@ -483,27 +483,21 @@ size_t software_perf_event_data::mmap_size() const
 	return consumer_buffer.mmap_size();
 }
 
-std::optional<software_perf_event_weak_ptr>
-bpf_perf_event_handler::try_get_software_perf_data_weak_ptr() const
+software_perf_event_data *
+bpf_perf_event_handler::try_get_software_perf_data() const
 {
-	if (std::holds_alternative<software_perf_event_shared_ptr>(data)) {
-		return software_perf_event_weak_ptr(
-			std::get<software_perf_event_shared_ptr>(data));
-	} else {
-		return {};
-	}
+	const auto *ptr = std::get_if<software_perf_event_unique_ptr>(&data);
+	return ptr ? ptr->get().get() : nullptr;
 }
 
 std::optional<void *>
 bpf_perf_event_handler::try_get_software_perf_data_raw_buffer(
 	size_t buffer_size) const
 {
-	if (std::holds_alternative<software_perf_event_shared_ptr>(data)) {
-		return std::get<software_perf_event_shared_ptr>(data)
-			->ensure_mmap_buffer(buffer_size);
-	} else {
-		return {};
+	if (auto *sw = try_get_software_perf_data()) {
+		return sw->ensure_mmap_buffer(buffer_size);
 	}
+	return {};
 }
 
 } // namespace bpftime

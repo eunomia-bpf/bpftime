@@ -68,7 +68,7 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	// context: instantiation fails with -ENOENT.
 	bpf_perf_event_handler event(false, 0, -1, "", 0, segment);
 	event.enable();
-	REQUIRE(manager->set_handler(1, event, segment) == 1);
+	REQUIRE(manager->set_handler(1, std::move(event), segment) == 1);
 	REQUIRE(manager->set_handler(2, bpf_link_handler(0, 1), segment) == 2);
 
 	runtime_config config;

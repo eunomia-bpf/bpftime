@@ -123,10 +123,10 @@ class software_perf_event_sampler {
 			if (!pe || !pe->is_enabled() ||
 			    pe->type != static_cast<int>(bpf_event_type::PERF_TYPE_SOFTWARE))
 				continue;
-			const auto *sw_ptr = std::get_if<software_perf_event_shared_ptr>(&pe->data);
-			if (!sw_ptr || !*sw_ptr)
+			const auto *sw_raw = pe->try_get_software_perf_data();
+			if (!sw_raw)
 				continue;
-			const auto &sw = **sw_ptr;
+			const auto &sw = *sw_raw;
 			if (sw.config != PERF_COUNT_SW_CPU_CLOCK && sw.config != PERF_COUNT_SW_TASK_CLOCK)
 				continue;
 			if (std::none_of(specs.begin(), specs.end(), [&](const active_spec &s) {
