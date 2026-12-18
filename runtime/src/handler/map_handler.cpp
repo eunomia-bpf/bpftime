@@ -464,7 +464,10 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 					if constexpr (is_fixed_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
-							      lpm_trie_map_impl>) {
+							      lpm_trie_map_impl> ||
+						      std::is_same_v<
+							      impl_t,
+							      stack_trace_map_impl>) {
 						return impl->elem_delete(
 							key, from_syscall);
 					} else if constexpr (
@@ -675,6 +678,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<prog_array_map_impl>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		if (key_size != sizeof(uint32_t) ||
+		    value_size % sizeof(uint64_t) != 0 || max_entries == 0)
+			return -EINVAL;
 		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
 #endif
