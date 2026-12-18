@@ -460,9 +460,12 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	REQUIRE(perf != nullptr);
 
 	const size_t ring_size = 2 * 1024 * 1024;
-	errno = 0;
-	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == nullptr);
-	REQUIRE(errno == ENOMEM);
+	int err = 0;
+	errno = EDOM;
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size, &err) ==
+		nullptr);
+	REQUIRE(err == -ENOMEM);
+	REQUIRE(errno == EDOM);
 }
 
 
@@ -1192,14 +1195,17 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	header.data_tail = 77;
 	REQUIRE(buffer.get_header_ref().data_tail == 77);
 	data[page] = 0x35;
-	auto *grown = static_cast<uint8_t *>(buffer.ensure_mmap_buffer(5 * page));
-	REQUIRE(grown != nullptr);
-	REQUIRE(reinterpret_cast<uintptr_t>(grown) % page == 0);
-	REQUIRE(buffer.mmap_size() == 4 * page);
+	// Once mapped, refusing to grow preserves the live consumer mapping.
+	int err = 0;
+	errno = EDOM;
+	REQUIRE(buffer.ensure_mmap_buffer(5 * page, &err) == nullptr);
+	REQUIRE(err == -EINVAL);
+	REQUIRE(errno == EDOM);
+	REQUIRE(buffer.ensure_mmap_buffer(3 * page) == data);
+	REQUIRE(buffer.mmap_size() == 2 * page);
 	REQUIRE(buffer.get_header_ref().data_head == 99);
 	REQUIRE(buffer.get_header_ref().data_tail == 77);
-	REQUIRE(grown[page] == 0x35);
-	REQUIRE(grown[5 * page - 1] == 0);
+	REQUIRE(data[page] == 0x35);
 }
 
 TEST_CASE("Software perf event skips held lock, writes across fork, and recovers EOWNERDEAD",
@@ -1298,25 +1304,20 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 		REQUIRE(got.sequence == (i + 1) * 10);
 	}
 
-	// 4. SIGKILL mid-resize (resize_lock + BUFFER_RESIZING) must fail closed
-	// on all producer and consumer entrypoints without touching mmap_buffer.
-	kill_child_holding([&]() {
-		if (!perf->resize_lock.lock("resize-victim"))
-			return false;
-		perf->buffer_state.store(
-			bpftime::software_perf_event_data::BUFFER_RESIZING,
-			std::memory_order_release);
-		return true;
-	});
-	errno = 0;
-	REQUIRE(perf->output_data(&p3, sizeof(p3)) == -1);
-	REQUIRE(errno == EBUSY);
-	REQUIRE_FALSE(perf->has_data());
-	REQUIRE(perf->mmap_size() == 0);
-	errno = 0;
-	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + 2 * ring_size) ==
+	// 4. Consumer reads (has_data/mmap_size) and post-init ensure_mmap_buffer
+	// are lock-free even while write_lock is held; growing a live ring fails
+	// with -EINVAL instead of relocating mapped memory.
+	REQUIRE(perf->write_lock.lock("test-read-lockfree"));
+	REQUIRE(perf->has_data());
+	REQUIRE(perf->mmap_size() == ring_size);
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + ring_size) == raw);
+	int err = 0;
+	errno = EDOM;
+	REQUIRE(perf->ensure_mmap_buffer(getpagesize() + 2 * ring_size, &err) ==
 		nullptr);
-	REQUIRE(errno == EBUSY);
+	REQUIRE(err == -EINVAL);
+	REQUIRE(errno == EDOM);
+	perf->write_lock.unlock();
 }
 
 #endif

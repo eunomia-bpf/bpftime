@@ -8,7 +8,7 @@
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/string.hpp>
-#include <boost/interprocess/containers/vector.hpp>
+#include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -67,37 +67,20 @@ at the head, if the remaining buffer space at the tail is not enough
 - Add data_head with the corresponding size. modular with buf_len
 */
 
-// Vector growth must use allocate_aligned, not allocator v2's unaligned
-// allocation_command. Retain the existing segment-manager offset pointer.
-template <class T>
-struct perf_page_allocator : boost::interprocess::allocator<
-	T, boost::interprocess::managed_shared_memory::segment_manager> {
-	using base = boost::interprocess::allocator<
-		T, boost::interprocess::managed_shared_memory::segment_manager>;
-	using base::base;
-	using version = boost::interprocess::version_type<perf_page_allocator, 1>;
-	template <class U> struct rebind { using other = perf_page_allocator<U>; };
-	typename base::pointer allocate(typename base::size_type count)
-	{
-		if (count > this->max_size())
-			throw boost::interprocess::bad_alloc();
-		return typename base::pointer(static_cast<T *>(
-			this->get_segment_manager()->allocate_aligned(
-				count * sizeof(T),
-				boost::interprocess::mapped_region::get_page_size())));
-	}
-};
-
 struct software_perf_event_buffer {
 	using segment_manager =
 		boost::interprocess::managed_shared_memory::segment_manager;
 	int pagesize;
-	using mapped_bytes_vec = boost::interprocess::vector<
-		uint8_t, perf_page_allocator<uint8_t>>;
-	mapped_bytes_vec mmap_buffer;
+	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
+	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
+	size_t buf_size = 0;
 
 	software_perf_event_buffer(int pagesize, segment_manager *manager);
-	void *ensure_mmap_buffer(size_t buffer_size);
+	~software_perf_event_buffer();
+	software_perf_event_buffer(const software_perf_event_buffer &) = delete;
+	software_perf_event_buffer &
+	operator=(const software_perf_event_buffer &) = delete;
+	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;
 	int output_data(const void *buf, size_t size, bool *dropped = nullptr);
@@ -122,23 +105,21 @@ struct software_perf_event_data {
 	uint64_t sample_period_or_freq = 0;
 	bool is_freq = false;
 	int target_pid = -1;
-	static constexpr uint32_t BUFFER_UNINITIALIZED = 0;
-	static constexpr uint32_t BUFFER_READY = 1;
-	static constexpr uint32_t BUFFER_RESIZING = 2;
 	int pagesize;
 	software_perf_event_buffer consumer_buffer;
-	std::atomic<uint32_t> buffer_state{ BUFFER_UNINITIALIZED };
+	// Published once with release semantics after buf_ptr is allocated;
+	// once true, the ring never relocates, so has_data()/mmap_size() and
+	// post-init ensure_mmap_buffer() are completely lock-free.
+	std::atomic<bool> buffer_ready{ false };
 	std::atomic<uint64_t> lost_records{ 0 };
-	// Lock order when both are acquired: resize_lock -> write_lock.
-	// resize_lock (L0, taint-on-death) guards structural mmap_buffer.resize()
-	// and consumer checks; write_lock (L1, self-healing) guards producer appends.
-	mutable robust_shm_mutex resize_lock;
+	// Self-healing lock serializing first-time ring allocation and
+	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
 	software_perf_event_data(
 		int cpu, int64_t config, int32_t sample_type,
 		boost::interprocess::managed_shared_memory &memory);
 	~software_perf_event_data();
-	void *ensure_mmap_buffer(size_t buffer_size);
+	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;
 	int output_data(const void *buf, size_t size);
@@ -209,7 +190,8 @@ struct bpf_perf_event_handler {
 	software_perf_event_data *try_get_software_perf_data() const;
 
 	std::optional<void *>
-	try_get_software_perf_data_raw_buffer(size_t buffer_size) const;
+	try_get_software_perf_data_raw_buffer(size_t buffer_size,
+					      int *err_out = nullptr) const;
 
 	// attach to replace or filter self define types
 	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,

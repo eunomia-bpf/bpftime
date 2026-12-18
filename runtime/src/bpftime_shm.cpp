@@ -342,10 +342,11 @@ int bpftime_is_software_perf_event(int fd)
 		fd);
 }
 
-void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size)
+void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
+						 int *err_out)
 {
 	return shm_holder.global_shared_memory
-		.get_software_perf_event_raw_buffer(fd, expected_size)
+		.get_software_perf_event_raw_buffer(fd, expected_size, err_out)
 		.value_or(nullptr);
 }
 

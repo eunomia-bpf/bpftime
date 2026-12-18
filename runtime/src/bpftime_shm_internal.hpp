@@ -681,7 +681,8 @@ public:
 	const handler_manager *get_manager() const;
 
 	std::optional<void *>
-	get_software_perf_event_raw_buffer(int fd, size_t buffer_sz) const;
+	get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
+					   int *err_out = nullptr) const;
 
 	int add_custom_perf_event(int type, const char *attach_argument);
 	bpftime::shm_open_type get_open_type() const
