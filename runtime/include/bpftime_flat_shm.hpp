@@ -89,20 +89,31 @@ inline bool format_shm_path(const char *name, char *out, size_t out_sz) noexcept
 #endif
 	return true;
 }
+
+inline int open_shm_fd(const char *path, int flags, mode_t mode) noexcept
+{
+#ifdef __APPLE__
+	if (flags & O_CREAT)
+		::mkdir("/tmp/bpftime_shm", 0777);
+	return ::open(path, flags, mode);
+#else
+	return ::shm_open(path, flags, mode);
+#endif
+}
+
+inline bool unlink_shm_path(const char *path) noexcept
+{
+#ifdef __APPLE__
+	return ::unlink(path) == 0;
+#else
+	return ::shm_unlink(path) == 0;
+#endif
+}
 } // namespace detail
 
-inline void flat_shm_clear_oom() noexcept
-{
-	detail::flat_shm_oom_slot() = false;
-}
-inline void flat_shm_mark_oom() noexcept
-{
-	detail::flat_shm_oom_slot() = true;
-}
-inline bool flat_shm_has_oom() noexcept
-{
-	return detail::flat_shm_oom_slot();
-}
+inline void flat_shm_clear_oom() noexcept { detail::flat_shm_oom_slot() = false; }
+inline void flat_shm_mark_oom() noexcept { detail::flat_shm_oom_slot() = true; }
+inline bool flat_shm_has_oom() noexcept { return detail::flat_shm_oom_slot(); }
 inline bool flat_shm_consume_oom() noexcept
 {
 	const bool v = detail::flat_shm_oom_slot();
@@ -131,11 +142,7 @@ inline bool shm_remove_segment(const char *name) noexcept
 	char path[256];
 	if (!detail::format_shm_path(name, path, sizeof(path)))
 		return false;
-#ifdef __APPLE__
-	return ::unlink(path) == 0;
-#else
-	return ::shm_unlink(path) == 0;
-#endif
+	return detail::unlink_shm_path(path);
 }
 
 inline bool shm_segment_exists(const char *name) noexcept
@@ -190,9 +197,7 @@ template <typename T> class shm_offset_ptr {
 	shm_offset_ptr() noexcept = default;
 	shm_offset_ptr(std::nullptr_t) noexcept {}
 	shm_offset_ptr(T *p) noexcept { set_raw(p); }
-
 	shm_offset_ptr(const shm_offset_ptr &o) noexcept { set_raw(o.get()); }
-	shm_offset_ptr(shm_offset_ptr &&o) noexcept { set_raw(o.get()); }
 
 	template <typename U,
 		  typename = std::enable_if_t<std::is_convertible_v<U *, T *>>>
@@ -217,12 +222,6 @@ template <typename T> class shm_offset_ptr {
 			set_raw(o.get());
 		return *this;
 	}
-	shm_offset_ptr &operator=(shm_offset_ptr &&o) noexcept
-	{
-		if (this != &o)
-			set_raw(o.get());
-		return *this;
-	}
 
 	T *get() const noexcept
 	{
@@ -237,38 +236,24 @@ template <typename T> class shm_offset_ptr {
 	bool operator!() const noexcept { return rel_ == kNull; }
 	bool operator==(std::nullptr_t) const noexcept { return rel_ == kNull; }
 	bool operator!=(std::nullptr_t) const noexcept { return rel_ != kNull; }
-	bool operator==(const shm_offset_ptr &o) const noexcept
-	{
-		return get() == o.get();
-	}
-	bool operator!=(const shm_offset_ptr &o) const noexcept
-	{
-		return get() != o.get();
-	}
+	bool operator==(const shm_offset_ptr &o) const noexcept { return get() == o.get(); }
+	bool operator!=(const shm_offset_ptr &o) const noexcept { return get() != o.get(); }
 
 	template <typename U = T,
 		  typename = std::enable_if_t<!std::is_void_v<U>>>
-	U &operator*() const noexcept
-	{
-		return *get();
-	}
+	U &operator*() const noexcept { return *get(); }
 	template <typename U = T,
 		  typename = std::enable_if_t<!std::is_void_v<U>>>
-	U *operator->() const noexcept
-	{
-		return get();
-	}
+	U *operator->() const noexcept { return get(); }
 	template <typename U = T,
 		  typename = std::enable_if_t<!std::is_void_v<U>>>
-	U &operator[](ptrdiff_t idx) const noexcept
-	{
-		return get()[idx];
-	}
+	U &operator[](ptrdiff_t idx) const noexcept { return get()[idx]; }
 };
 
 // Flat shared-memory segment header & coalescing allocator at offset 0 of
 // every mapped segment. All internal allocations serialize on a process-shared
-// self-healing mutex; named lookups (`find_no_lock`) are lock-free.
+// self-healing mutex with crash-consistent free-list store ordering; named
+// lookups (`find_no_lock`) are lock-free.
 struct alignas(16) flat_shm_header {
 	static constexpr uint64_t kMagic = 0x4250465453484D31ULL; // "BPFTSHM1"
 	static constexpr uint32_t kVersion = 1;
@@ -276,10 +261,11 @@ struct alignas(16) flat_shm_header {
 	static constexpr size_t kMaxNameLen = 64;
 
 	struct alignas(16) block_hdr {
-		uint64_t size_and_flags; // bit 0 = 1 allocated, 0 free
-		uint64_t next_free; // byte offset from segment base (0 = end)
+		std::atomic<uint64_t> size_and_flags; // bit 0 = 1 allocated, 0 free
+		std::atomic<uint64_t> next_free; // byte offset from segment base (0 = end)
 	};
 	static_assert(sizeof(block_hdr) == 16);
+	static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 	struct named_entry {
 		std::atomic<uint64_t> offset{ 0 };
@@ -291,8 +277,7 @@ struct alignas(16) flat_shm_header {
 	std::atomic<uint32_t> ready{ 0 };
 	uint64_t segment_size = 0;
 	uint64_t heap_start = 0;
-	uint64_t free_head = 0;
-	uint64_t free_bytes = 0;
+	std::atomic<uint64_t> free_head{ 0 };
 	mutable robust_shm_recovering_mutex alloc_mutex;
 	named_entry named[kMaxNamed];
 
@@ -305,6 +290,10 @@ struct alignas(16) flat_shm_header {
 	{
 		return reinterpret_cast<block_hdr *>(base_ptr() + off);
 	}
+	const block_hdr *block_at(uint64_t off) const noexcept
+	{
+		return reinterpret_cast<const block_hdr *>(base_ptr() + off);
+	}
 
 	void init(uint64_t total_size) noexcept
 	{
@@ -313,14 +302,14 @@ struct alignas(16) flat_shm_header {
 		segment_size = detail::shm_align_down(total_size, 16);
 		heap_start = detail::shm_align_up(sizeof(flat_shm_header), 16);
 		if (segment_size > heap_start + sizeof(block_hdr)) {
-			free_head = heap_start;
-			free_bytes = segment_size - heap_start;
-			block_hdr *b = block_at(free_head);
-			b->size_and_flags = free_bytes;
-			b->next_free = 0;
+			block_hdr *b =
+				::new (base_ptr() + heap_start) block_hdr();
+			b->size_and_flags.store(segment_size - heap_start,
+						std::memory_order_relaxed);
+			b->next_free.store(0, std::memory_order_relaxed);
+			free_head.store(heap_start, std::memory_order_release);
 		} else {
-			free_head = 0;
-			free_bytes = 0;
+			free_head.store(0, std::memory_order_release);
 		}
 		ready.store(1, std::memory_order_release);
 	}
@@ -329,7 +318,16 @@ struct alignas(16) flat_shm_header {
 	{
 		if (!alloc_mutex.lock_and_recover())
 			return 0;
-		const size_t avail = static_cast<size_t>(free_bytes);
+		size_t avail = 0;
+		for (uint64_t cur = free_head.load(std::memory_order_acquire);
+		     cur != 0;) {
+			const block_hdr *b = block_at(cur);
+			avail += static_cast<size_t>(
+				b->size_and_flags.load(
+					std::memory_order_acquire) &
+				~1ULL);
+			cur = b->next_free.load(std::memory_order_acquire);
+		}
 		alloc_mutex.unlock();
 		return avail;
 	}
@@ -364,17 +362,21 @@ struct alignas(16) flat_shm_header {
 			return nullptr;
 		}
 		uint64_t prev_off = 0;
-		uint64_t cur_off = free_head;
+		uint64_t cur_off = free_head.load(std::memory_order_acquire);
 		while (cur_off != 0) {
 			block_hdr *cur = block_at(cur_off);
-			const uint64_t cur_size = cur->size_and_flags & ~1ULL;
+			const uint64_t cur_size =
+				cur->size_and_flags.load(
+					std::memory_order_acquire) &
+				~1ULL;
 			const uint64_t cur_end = cur_off + cur_size;
 			const uint64_t pay_off = detail::shm_align_up(
 				cur_off + sizeof(block_hdr), align);
 			if (pay_off < cur_off + sizeof(block_hdr) ||
 			    pay_off > cur_end || payload > cur_end - pay_off) {
 				prev_off = cur_off;
-				cur_off = cur->next_free;
+				cur_off = cur->next_free.load(
+					std::memory_order_acquire);
 				continue;
 			}
 			const uint64_t hdr_off = pay_off - sizeof(block_hdr);
@@ -386,26 +388,50 @@ struct alignas(16) flat_shm_header {
 				alloc_end = cur_end;
 				suffix_size = 0;
 			}
-			const uint64_t old_next = cur->next_free;
-			uint64_t next_after = old_next;
+			const uint64_t old_next =
+				cur->next_free.load(std::memory_order_acquire);
+			// Crash-consistent update order behind a recovering
+			// mutex (any mid-operation SIGKILL leaks at most the
+			// in-flight bytes and never leaves overlapping blocks):
+			// 1. Initialize unreachable suffix header first.
 			if (suffix_size > 0) {
-				block_hdr *suf = block_at(alloc_end);
-				suf->size_and_flags = suffix_size;
-				suf->next_free = old_next;
-				next_after = alloc_end;
+				block_hdr *suf =
+					::new (base_ptr() + alloc_end) block_hdr();
+				suf->size_and_flags.store(
+					suffix_size, std::memory_order_relaxed);
+				suf->next_free.store(old_next,
+						     std::memory_order_relaxed);
 			}
+			// 2. Publish free-list split/unlink: shrink prefix
+			//    before linking suffix so cur never overlaps suf;
+			//    or replace cur with suffix/old_next in one store.
 			if (prefix_size > 0) {
-				cur->size_and_flags = prefix_size;
-				cur->next_free = next_after;
-			} else if (prev_off == 0) {
-				free_head = next_after;
+				cur->size_and_flags.store(
+					prefix_size, std::memory_order_release);
+				if (suffix_size > 0) {
+					cur->next_free.store(
+						alloc_end,
+						std::memory_order_release);
+				}
 			} else {
-				block_at(prev_off)->next_free = next_after;
+				std::atomic<uint64_t> *pred_link =
+					prev_off == 0 ?
+						&free_head :
+						&block_at(prev_off)->next_free;
+				pred_link->store(
+					suffix_size > 0 ? alloc_end : old_next,
+					std::memory_order_release);
 			}
-			block_hdr *ah = block_at(hdr_off);
-			ah->size_and_flags = alloc_total | 1ULL;
-			ah->next_free = 0;
-			free_bytes -= alloc_total;
+			// 3. Mark the now-unlinked allocated header with
+			//    release stores so neither store hoists above step 2.
+			std::atomic_signal_fence(std::memory_order_acq_rel);
+			block_hdr *ah =
+				prefix_size > 0 ?
+					::new (base_ptr() + hdr_off) block_hdr() :
+					cur;
+			ah->size_and_flags.store(alloc_total | 1ULL,
+						 std::memory_order_release);
+			ah->next_free.store(0, std::memory_order_release);
 			alloc_mutex.unlock();
 			return base_ptr() + pay_off;
 		}
@@ -430,41 +456,79 @@ struct alignas(16) flat_shm_header {
 			return;
 		const uint64_t blk_off =
 			static_cast<uint64_t>(p - base) - sizeof(block_hdr);
+		if ((blk_off & 15ULL) != 0)
+			return;
 		if (!alloc_mutex.lock_and_recover())
 			return;
 		block_hdr *blk = block_at(blk_off);
-		if ((blk->size_and_flags & 1ULL) == 0) {
+		const uint64_t raw_hdr =
+			blk->size_and_flags.load(std::memory_order_acquire);
+		if ((raw_hdr & 1ULL) == 0) {
 			alloc_mutex.unlock();
 			return;
 		}
-		uint64_t blk_size = blk->size_and_flags & ~1ULL;
-		blk->size_and_flags = blk_size;
-		free_bytes += blk_size;
+		const uint64_t blk_size = raw_hdr & ~1ULL;
+		if (blk_size < sizeof(block_hdr) || (blk_size & 15ULL) != 0 ||
+		    blk_size > segment_size - blk_off) {
+			alloc_mutex.unlock();
+			return;
+		}
 
 		uint64_t prev_off = 0;
-		uint64_t cur_off = free_head;
+		uint64_t cur_off = free_head.load(std::memory_order_acquire);
 		while (cur_off != 0 && cur_off < blk_off) {
 			prev_off = cur_off;
-			cur_off = block_at(cur_off)->next_free;
+			cur_off = block_at(cur_off)->next_free.load(
+				std::memory_order_acquire);
 		}
-		blk->next_free = cur_off;
-		if (cur_off != 0 && blk_off + blk_size == cur_off) {
-			block_hdr *c = block_at(cur_off);
-			blk_size += (c->size_and_flags & ~1ULL);
-			blk->size_and_flags = blk_size;
-			blk->next_free = c->next_free;
+		block_hdr *prev = prev_off ? block_at(prev_off) : nullptr;
+		const uint64_t prev_size =
+			prev ? (prev->size_and_flags.load(
+					std::memory_order_acquire) &
+				~1ULL) :
+			       0;
+		if ((prev && prev_off + prev_size > blk_off) ||
+		    (cur_off != 0 && blk_off + blk_size > cur_off)) {
+			alloc_mutex.unlock();
+			return;
 		}
-		if (prev_off == 0) {
-			free_head = blk_off;
-		} else {
-			block_hdr *prev = block_at(prev_off);
-			const uint64_t prev_size = prev->size_and_flags & ~1ULL;
-			if (prev_off + prev_size == blk_off) {
-				prev->size_and_flags = prev_size + blk_size;
-				prev->next_free = blk->next_free;
-			} else {
-				prev->next_free = blk_off;
+		const bool merge_prev =
+			prev && (prev_off + prev_size == blk_off);
+		const bool merge_next =
+			(cur_off != 0) && (blk_off + blk_size == cur_off);
+		uint64_t merged_size = blk_size;
+		uint64_t merged_next = cur_off;
+		if (merge_next) {
+			block_hdr *cur = block_at(cur_off);
+			merged_size += (cur->size_and_flags.load(
+						std::memory_order_acquire) &
+					~1ULL);
+			merged_next =
+				cur->next_free.load(std::memory_order_acquire);
+		}
+
+		// Crash-consistent insertion/coalescing order:
+		if (merge_prev) {
+			// Unlink cur before expanding prev so a SIGKILL in
+			// between leaks blk+cur instead of leaving prev
+			// overlapping a still-linked cur.
+			blk->size_and_flags.store(0, std::memory_order_relaxed);
+			if (merge_next) {
+				prev->next_free.store(
+					merged_next, std::memory_order_release);
 			}
+			prev->size_and_flags.store(prev_size + merged_size,
+						   std::memory_order_release);
+		} else {
+			// Prepare unreachable blk without mutating cur, then
+			// atomically link blk (replacing cur if merge_next).
+			blk->size_and_flags.store(merged_size,
+						  std::memory_order_relaxed);
+			blk->next_free.store(merged_next,
+					     std::memory_order_relaxed);
+			std::atomic<uint64_t> *pred_link =
+				prev ? &prev->next_free : &free_head;
+			pred_link->store(blk_off, std::memory_order_release);
 		}
 		alloc_mutex.unlock();
 	}
@@ -479,6 +543,8 @@ struct alignas(16) flat_shm_header {
 		return count;
 	}
 
+	// Lock-free lookup of root named objects (named slots are only mutated
+	// during server session setup/teardown).
 	template <typename T>
 	std::pair<T *, size_t> find_no_lock(const char *name) const noexcept
 	{
@@ -496,12 +562,6 @@ struct alignas(16) flat_shm_header {
 			}
 		}
 		return { nullptr, 0 };
-	}
-
-	template <typename T>
-	std::pair<T *, size_t> find(const char *name) const noexcept
-	{
-		return find_no_lock<T>(name);
 	}
 
 	// Returns true if registered, or sets *existing_out when already present.
@@ -546,28 +606,6 @@ struct alignas(16) flat_shm_header {
 		return true;
 	}
 
-	void *unregister_named(const char *name) noexcept
-	{
-		if (!name || !*name)
-			return nullptr;
-		if (!alloc_mutex.lock_and_recover())
-			return nullptr;
-		for (size_t i = 0; i < kMaxNamed; ++i) {
-			const uint64_t cur =
-				named[i].offset.load(std::memory_order_relaxed);
-			if (cur != 0 &&
-			    std::strncmp(named[i].name, name, kMaxNameLen) == 0) {
-				named[i].offset.store(
-					0, std::memory_order_release);
-				named[i].name[0] = '\0';
-				alloc_mutex.unlock();
-				return base_ptr() + cur;
-			}
-		}
-		alloc_mutex.unlock();
-		return nullptr;
-	}
-
 	void unregister_ptr(void *ptr) noexcept
 	{
 		if (!ptr)
@@ -604,15 +642,6 @@ struct alignas(16) flat_shm_header {
 		unregister_ptr(ptr);
 		ptr->~T();
 		deallocate(ptr);
-	}
-
-	template <typename T> bool destroy(const char *name) noexcept
-	{
-		void *p = unregister_named(name);
-		if (!p)
-			return false;
-		destroy_ptr(static_cast<T *>(p));
-		return true;
 	}
 };
 
@@ -662,14 +691,30 @@ template <typename T, bool PageAligned = false> class shm_vector {
 				}
 			}
 		}
-		// Publish the new block before freeing the old one: a crash in
-		// between then leaks the old block instead of leaving data_
-		// pointing at freed memory.
+		// Publish populated buffer before updating data_/cap_ and
+		// freeing op so a crash in between only leaks one block instead
+		// of leaving data_ pointing at freed memory or oversizing cap_.
+		std::atomic_thread_fence(std::memory_order_release);
 		data_ = np;
+		std::atomic_thread_fence(std::memory_order_release);
 		cap_ = new_cap;
+		std::atomic_thread_fence(std::memory_order_release);
 		if (op)
 			h->deallocate(op);
 		return true;
+	}
+
+	int prepare_resize(size_t n) noexcept
+	{
+		if (n == size_)
+			return 0;
+		if (n < size_) {
+			if (T *p = data_.get())
+				destroy_range(p + n, size_ - n);
+			size_ = n;
+			return 0;
+		}
+		return (n > cap_ && !grow_to(n)) ? -1 : 1;
 	}
 
     public:
@@ -721,28 +766,24 @@ template <typename T, bool PageAligned = false> class shm_vector {
 	void reset() noexcept
 	{
 		T *p = data_.get();
-		if (p) {
-			destroy_range(p, size_);
-			if (flat_shm_header *h = hdr_.get())
-				h->deallocate(p);
-		}
+		const size_t n = size_;
+		if (p)
+			destroy_range(p, n);
 		data_ = nullptr;
 		size_ = 0;
 		cap_ = 0;
+		std::atomic_thread_fence(std::memory_order_release);
+		if (p) {
+			if (flat_shm_header *h = hdr_.get())
+				h->deallocate(p);
+		}
 	}
 
 	bool resize(size_t n) noexcept
 	{
-		if (n == size_)
-			return true;
-		if (n < size_) {
-			if (T *p = data_.get())
-				destroy_range(p + n, size_ - n);
-			size_ = n;
-			return true;
-		}
-		if (n > cap_ && !grow_to(n))
-			return false;
+		const int st = prepare_resize(n);
+		if (st <= 0)
+			return st == 0;
 		T *p = data_.get();
 		if constexpr (std::is_trivially_default_constructible_v<T> &&
 			      std::is_trivially_copyable_v<T>) {
@@ -757,16 +798,9 @@ template <typename T, bool PageAligned = false> class shm_vector {
 
 	bool resize(size_t n, const T &val) noexcept
 	{
-		if (n == size_)
-			return true;
-		if (n < size_) {
-			if (T *p = data_.get())
-				destroy_range(p + n, size_ - n);
-			size_ = n;
-			return true;
-		}
-		if (n > cap_ && !grow_to(n))
-			return false;
+		const int st = prepare_resize(n);
+		if (st <= 0)
+			return st == 0;
 		T *p = data_.get();
 		for (size_t i = size_; i < n; ++i)
 			::new (p + i) T(val);
@@ -798,17 +832,9 @@ template <typename T, bool PageAligned = false> class shm_vector {
 		return true;
 	}
 
-	void clear() noexcept
-	{
-		if (T *p = data_.get())
-			destroy_range(p, size_);
-		size_ = 0;
-	}
-
 	T *data() noexcept { return data_.get(); }
 	const T *data() const noexcept { return data_.get(); }
 	size_t size() const noexcept { return size_; }
-	size_t capacity() const noexcept { return cap_; }
 	bool empty() const noexcept { return size_ == 0; }
 	T &operator[](size_t i) noexcept { return data_.get()[i]; }
 	const T &operator[](size_t i) const noexcept { return data_.get()[i]; }
@@ -820,145 +846,63 @@ template <typename T, bool PageAligned = false> class shm_vector {
 	const T *end() const noexcept { return data_.get() + size_; }
 };
 
-// Position-independent NUL-terminated string backed by flat_shm_header.
+// Position-independent NUL-terminated string backed by shm_vector<char>.
 class shm_string {
-	shm_offset_ptr<flat_shm_header> hdr_;
-	shm_offset_ptr<char> data_;
-	size_t len_ = 0;
-	size_t cap_ = 0;
+	shm_vector<char> buf_;
 
     public:
-	explicit shm_string(flat_shm_header *hdr) noexcept : hdr_(hdr) {}
-	shm_string(const char *s, flat_shm_header *hdr) noexcept : hdr_(hdr)
+	explicit shm_string(flat_shm_header *hdr) noexcept : buf_(hdr) {}
+	shm_string(const char *s, flat_shm_header *hdr) noexcept : buf_(hdr)
 	{
 		if (s)
 			(void)assign(s, std::strlen(s));
 	}
 	shm_string(std::string_view sv, flat_shm_header *hdr) noexcept
-		: hdr_(hdr)
+		: buf_(hdr)
 	{
 		(void)assign(sv.data(), sv.size());
 	}
 
-	shm_string(const shm_string &o) noexcept : hdr_(o.hdr_.get())
-	{
-		if (o.len_ > 0)
-			(void)assign(o.c_str(), o.len_);
-	}
-	shm_string(shm_string &&o) noexcept
-		: hdr_(o.hdr_.get()), data_(o.data_.get()), len_(o.len_),
-		  cap_(o.cap_)
-	{
-		o.data_ = nullptr;
-		o.len_ = 0;
-		o.cap_ = 0;
-	}
-
-	shm_string &operator=(const shm_string &o) noexcept
-	{
-		if (this != &o) {
-			if (!hdr_)
-				hdr_ = o.hdr_.get();
-			(void)assign(o.c_str(), o.len_);
-		}
-		return *this;
-	}
-	shm_string &operator=(shm_string &&o) noexcept
-	{
-		if (this == &o)
-			return *this;
-		reset();
-		hdr_ = o.hdr_.get();
-		data_ = o.data_.get();
-		len_ = o.len_;
-		cap_ = o.cap_;
-		o.data_ = nullptr;
-		o.len_ = 0;
-		o.cap_ = 0;
-		return *this;
-	}
-	shm_string &operator=(const char *s) noexcept
-	{
-		(void)assign(s ? s : "", s ? std::strlen(s) : 0);
-		return *this;
-	}
-	shm_string &operator=(std::string_view sv) noexcept
-	{
-		(void)assign(sv.data(), sv.size());
-		return *this;
-	}
-
-	~shm_string() { reset(); }
-
-	void reset() noexcept
-	{
-		if (char *p = data_.get()) {
-			if (flat_shm_header *h = hdr_.get())
-				h->deallocate(p);
-		}
-		data_ = nullptr;
-		len_ = 0;
-		cap_ = 0;
-	}
+	shm_string(const shm_string &) = delete;
+	shm_string &operator=(const shm_string &) = delete;
+	shm_string(shm_string &&) noexcept = default;
+	shm_string &operator=(shm_string &&) noexcept = default;
 
 	bool assign(const char *s, size_t n) noexcept
 	{
 		if (n == 0) {
-			if (char *p = data_.get())
+			if (char *p = buf_.data())
 				p[0] = '\0';
-			len_ = 0;
-			return true;
+			return buf_.resize(0);
 		}
-		if (n + 1 > cap_) {
-			flat_shm_header *h = hdr_.get();
-			if (!h) {
-				flat_shm_mark_oom();
-				return false;
-			}
-			char *np = static_cast<char *>(h->allocate(n + 1));
-			if (!np)
-				return false;
-			char *op = data_.get();
-			// Publish before freeing, as in grow_to().
-			data_ = np;
-			cap_ = n + 1;
-			if (op)
-				h->deallocate(op);
-		}
-		char *p = data_.get();
+		if (!buf_.resize(n + 1))
+			return false;
+		char *p = buf_.data();
 		if (!p)
 			return false;
 		std::memcpy(p, s, n);
 		p[n] = '\0';
-		len_ = n;
 		return true;
 	}
 
 	const char *c_str() const noexcept
 	{
-		const char *p = data_.get();
-		return p ? p : "";
+		const char *p = buf_.data();
+		return (p && !buf_.empty()) ? p : "";
 	}
 	const char *data() const noexcept { return c_str(); }
-	size_t size() const noexcept { return len_; }
-	size_t length() const noexcept { return len_; }
-	bool empty() const noexcept { return len_ == 0; }
+	size_t size() const noexcept
+	{
+		return buf_.empty() ? 0 : buf_.size() - 1;
+	}
+	bool empty() const noexcept { return size() == 0; }
 	operator std::string_view() const noexcept
 	{
-		return std::string_view(c_str(), len_);
-	}
-	bool operator==(const char *s) const noexcept
-	{
-		return s && std::string_view(c_str(), len_) == s;
+		return std::string_view(c_str(), size());
 	}
 	bool operator==(std::string_view sv) const noexcept
 	{
-		return std::string_view(c_str(), len_) == sv;
-	}
-	bool operator==(const shm_string &o) const noexcept
-	{
-		return std::string_view(c_str(), len_) ==
-		       std::string_view(o.c_str(), o.len_);
+		return std::string_view(c_str(), size()) == sv;
 	}
 };
 
@@ -1003,11 +947,13 @@ template <typename T> class shm_unique_ptr {
 
 	void reset(T *p = nullptr) noexcept
 	{
-		if (T *old = ptr_.get()) {
+		T *old = ptr_.get();
+		ptr_ = p;
+		std::atomic_thread_fence(std::memory_order_release);
+		if (old) {
 			if (flat_shm_header *h = hdr_.get())
 				h->destroy_ptr(old);
 		}
-		ptr_ = p;
 	}
 
 	T *get() const noexcept { return ptr_.get(); }
@@ -1061,7 +1007,8 @@ template <typename T> struct shm_construct_proxy {
 };
 
 // Direct POSIX shared-memory segment replacing boost::interprocess::managed_shared_memory.
-// Never throws; inspects `ok()` / `error()` after open or create.
+// Reports open/create/allocation failures via ok() / error() / OOM flag instead
+// of Boost exceptions.
 class managed_shared_memory {
 	void *addr_ = nullptr;
 	size_t size_ = 0;
@@ -1071,24 +1018,14 @@ class managed_shared_memory {
 	{
 		if (size < sizeof(flat_shm_header) + 64)
 			return -EINVAL;
-#ifdef __APPLE__
-		::mkdir("/tmp/bpftime_shm", 0777);
-		int fd = ::open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
-				0666);
-#else
-		int fd = ::shm_open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
-				    0666);
-#endif
+		int fd = detail::open_shm_fd(
+			path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0666);
 		if (fd < 0)
 			return -errno;
 		if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
 			const int e = errno;
 			::close(fd);
-#ifdef __APPLE__
-			::unlink(path);
-#else
-			::shm_unlink(path);
-#endif
+			detail::unlink_shm_path(path);
 			return -e;
 		}
 		fd_out = fd;
@@ -1098,11 +1035,7 @@ class managed_shared_memory {
 	static int open_fd_existing(const char *path, int &fd_out,
 				    size_t &size_out) noexcept
 	{
-#ifdef __APPLE__
-		int fd = ::open(path, O_RDWR | O_CLOEXEC, 0);
-#else
-		int fd = ::shm_open(path, O_RDWR | O_CLOEXEC, 0);
-#endif
+		int fd = detail::open_shm_fd(path, O_RDWR | O_CLOEXEC, 0);
 		if (fd < 0)
 			return -errno;
 		struct stat st {};
@@ -1145,11 +1078,7 @@ class managed_shared_memory {
 		const int map_err = errno;
 		::close(fd);
 		if (p == MAP_FAILED) {
-#ifdef __APPLE__
-			::unlink(path);
-#else
-			::shm_unlink(path);
-#endif
+			detail::unlink_shm_path(path);
 			err_ = -map_err;
 			return;
 		}
@@ -1291,15 +1220,6 @@ class managed_shared_memory {
 		}
 		return h->allocate(bytes);
 	}
-	void *allocate_aligned(size_t bytes, size_t align) noexcept
-	{
-		auto *h = get_segment_manager();
-		if (!h) {
-			flat_shm_mark_oom();
-			return nullptr;
-		}
-		return h->allocate_aligned(bytes, align);
-	}
 	void deallocate(void *ptr) noexcept
 	{
 		if (auto *h = get_segment_manager())
@@ -1326,11 +1246,6 @@ class managed_shared_memory {
 	{
 		auto *h = get_segment_manager();
 		return h ? h->find_no_lock<T>(name) : std::pair<T *, size_t>{ nullptr, 0 };
-	}
-	template <typename T> bool destroy(const char *name) noexcept
-	{
-		auto *h = get_segment_manager();
-		return h ? h->destroy<T>(name) : false;
 	}
 	template <typename T> void destroy_ptr(T *ptr) noexcept
 	{

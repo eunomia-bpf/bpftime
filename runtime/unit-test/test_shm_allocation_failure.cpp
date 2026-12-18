@@ -1016,4 +1016,80 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		}
 	}
 }
+
+TEST_CASE("flat_shm free list preserves disjointness across splits, triple merges, and mid-op SIGKILL",
+	  "[allocation][shm]")
+{
+	const std::string shm_name = "bpftime-flat-shm-crash-" + std::to_string(getpid());
+	bpftime::shared_memory_object::remove(shm_name.c_str());
+	bpftime::managed_shared_memory seg(bpftime::create_only, shm_name.c_str(), 1024 * 1024);
+	REQUIRE(seg.ok());
+	auto *hdr = seg.get_segment_manager();
+	const size_t initial_free = seg.get_free_memory();
+	auto check_free_list = [&]() {
+		REQUIRE(hdr->alloc_mutex.lock_and_recover());
+		uint64_t prev_end = hdr->heap_start;
+		size_t hops = 0;
+		for (uint64_t off = hdr->free_head.load(std::memory_order_acquire); off != 0;) {
+			const auto *b = hdr->block_at(off);
+			const uint64_t sf = b->size_and_flags.load(std::memory_order_acquire);
+			REQUIRE((++hops < 65536 && (off & 15ULL) == 0 && off >= prev_end));
+			REQUIRE(((sf & 1ULL) == 0 && sf >= sizeof(*b) && (sf & 15ULL) == 0 &&
+				 off + sf <= hdr->segment_size));
+			prev_end = off + sf;
+			off = b->next_free.load(std::memory_order_acquire);
+		}
+		hdr->alloc_mutex.unlock();
+	};
+	void *a = hdr->allocate_aligned(64, 16);
+	void *b = hdr->allocate_aligned(4096, 4096);
+	void *c = hdr->allocate_aligned(64, 16);
+	REQUIRE((a && b && c && (reinterpret_cast<uintptr_t>(b) & 4095U) == 0));
+	hdr->deallocate(a);
+	hdr->deallocate(c);
+	hdr->deallocate(b); // triple-merge prev + b + next
+	check_free_list();
+	REQUIRE(seg.get_free_memory() == initial_free);
+	for (int round = 0; round < 8; ++round) {
+		int pfd[2]{ -1, -1 };
+		REQUIRE(pipe(pfd) == 0);
+		pid_t pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			close(pfd[0]);
+			bpftime::managed_shared_memory cseg(bpftime::open_only, shm_name.c_str());
+			auto *chdr = cseg.get_segment_manager();
+			char ready = 1;
+			(void)write(pfd[1], &ready, 1);
+			close(pfd[1]);
+			void *ptrs[8]{};
+			for (size_t it = 0;; ++it) {
+				const size_t i = it & 7;
+				if (ptrs[i]) {
+					chdr->deallocate(ptrs[i]);
+					ptrs[i] = nullptr;
+				} else {
+					ptrs[i] = chdr->allocate_aligned(
+						(i & 1) ? 4096 : 128, (i & 1) ? 4096 : 16);
+				}
+			}
+		}
+		close(pfd[1]);
+		char ready = 0;
+		REQUIRE(read(pfd[0], &ready, 1) == 1);
+		close(pfd[0]);
+		usleep(2000);
+		REQUIRE(kill(pid, SIGKILL) == 0);
+		int st = 0;
+		REQUIRE(waitpid(pid, &st, 0) == pid);
+		check_free_list();
+		auto *p1 = static_cast<uint8_t *>(hdr->allocate_aligned(256, 64));
+		auto *p2 = static_cast<uint8_t *>(hdr->allocate_aligned(256, 64));
+		REQUIRE((p1 && p2 && (p1 + 256 <= p2 || p2 + 256 <= p1)));
+		hdr->deallocate(p1);
+		hdr->deallocate(p2);
+		check_free_list();
+	}
+	bpftime::shared_memory_object::remove(shm_name.c_str());
+}
 #endif
