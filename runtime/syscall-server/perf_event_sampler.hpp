@@ -150,8 +150,7 @@ class software_perf_event_sampler {
 			reconcile_threads(specs);
 		}
 		drain_samples();
-		if (wall_clock_enabled())
-			poll_offcpu_wall_clock(specs, now);
+		if (wall_mode_ != wall_clock_mode::off) poll_offcpu_wall_clock(specs, now);
 	}
 
 	size_t attached_count() const noexcept { return entries_.size(); }
@@ -160,9 +159,8 @@ class software_perf_event_sampler {
 
 	enum class wall_clock_mode { off, active_workers, all_workers };
 
-	// BPFTIME_PERF_WALL_CLOCK: 1/true/yes samples sleeping main threads and
-	// recently active workers; all also samples idle workers; anything else
-	// (including unset) leaves Off-CPU sampling off. Read once per sampler.
+	// BPFTIME_PERF_WALL_CLOCK, read once per sampler: unset/anything else = off;
+	// 1/true/yes = sleeping mains + active workers; all also includes idle workers.
 	static wall_clock_mode parse_wall_clock_mode(const char *v) noexcept
 	{
 		if (v == nullptr)
@@ -180,28 +178,13 @@ class software_perf_event_sampler {
 	{
 		if (!buf || std::strncmp(buf, "running", 7) == 0)
 			return false;
-		const char *p = buf;
-		uint64_t sp = 0, pc = 0;
-		int field = 0;
-		for (; *p && field < 9; ++field) {
-			while (*p == ' ' || *p == '\t')
-				++p;
-			if (!*p || *p == '\n')
-				break;
-			char *end = nullptr;
-			const uint64_t val = std::strtoull(p, &end, 0);
-			if (end == p)
-				return false;
-			if (field == 7)
-				sp = val;
-			else if (field == 8)
-				pc = val;
-			p = end;
-		}
-		if (field < 9 || !sp || !pc)
+		// /proc/<tid>/syscall lists nr, six args, then SP and PC.
+		long sp = 0, pc = 0;
+		if (std::sscanf(buf, "%*i %*i %*i %*i %*i %*i %*i %li %li",
+				&sp, &pc) != 2 ||
+		    sp == 0 || pc == 0)
 			return false;
-		sp_out = sp;
-		pc_out = pc;
+		sp_out = sp; pc_out = pc;
 		return true;
 	}
 
@@ -209,29 +192,16 @@ class software_perf_event_sampler {
 						    uint64_t &ticks_out) noexcept
 	{
 		const char *p = buf ? std::strrchr(buf, ')') : nullptr;
-		if (!p)
-			return false;
-		++p;
+		if (!p) return false;
+		// After "(comm)": state, ten skipped fields (4..13), utime, stime.
 		char st = '?';
-		uint64_t utime = 0;
-		for (int field = 3; *p && field <= 15; ++field) {
-			while (*p == ' ')
-				++p;
-			if (!*p)
-				break;
-			if (field == 3) {
-				st = *p;
-			} else if (field == 14) {
-				utime = std::strtoull(p, nullptr, 10);
-			} else if (field == 15) {
-				state_out = st;
-				ticks_out = utime + std::strtoull(p, nullptr, 10);
-				return true;
-			}
-			while (*p && *p != ' ')
-				++p;
-		}
-		return false;
+		unsigned long utime = 0, stime = 0;
+		if (std::sscanf(++p,
+				" %c %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %lu %lu",
+				&st, &utime, &stime) != 3)
+			return false;
+		state_out = st; ticks_out = utime + stime;
+		return true;
 	}
 
 	static constexpr size_t DEFAULT_DATA_BYTES = 65536; // 64 KiB SPSC ring per tid (16x4KiB or 1x64KiB)
@@ -295,8 +265,7 @@ class software_perf_event_sampler {
 
     private:
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
-	// Fixed .bss bounds for the opt-in wall-clock sampler so sampling and
-	// tid-scan ticks never grow a heap container.
+	// Fixed .bss bounds so wall-clock ticks never grow a heap container.
 	static constexpr size_t MAX_WALL_TARGETS = 2048;
 	static constexpr size_t MAX_ONCPU_SEEN = MAX_SAMPLES_PER_POLL;
 
@@ -367,16 +336,6 @@ class software_perf_event_sampler {
 		struct rlimit rl {};
 		return (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 256) ?
 			       std::min<size_t>(2048, rl.rlim_cur / 2) : 256;
-	}
-
-	bool wall_clock_enabled() const noexcept
-	{
-		return wall_mode_ != wall_clock_mode::off;
-	}
-
-	bool wall_clock_all_workers() const noexcept
-	{
-		return wall_mode_ == wall_clock_mode::all_workers;
 	}
 
 	static size_t read_proc_file(const char *path, char *buf, size_t cap) noexcept
@@ -595,10 +554,9 @@ class software_perf_event_sampler {
 		tls_cache_.clear();
 		next_tls_scan_.clear();
 		drain_cursor_ = 0;
-		wall_main_count_ = 0;
-		wall_worker_count_ = 0;
-		wall_worker_cursor_ = 0;
-		oncpu_seen_count_ = 0;
+		wall_main_count_ = wall_worker_count_ = 0;
+		wall_worker_cursor_ = oncpu_seen_count_ = 0;
+		last_wall_poll_ = {};
 		has_reconciled_ = false;
 		perf_open_err_logged_ = false;
 		perf_mmap_err_logged_ = false;
@@ -619,8 +577,7 @@ class software_perf_event_sampler {
 		std::unordered_set<int> live_tids, live_pids;
 		std::vector<candidate> candidates;
 		std::vector<std::pair<int, int>> pid_tids;
-		wall_main_count_ = 0;
-		wall_worker_count_ = 0;
+		wall_main_count_ = wall_worker_count_ = 0;
 
 		for (size_t si = 0; si < specs.size(); ++si) {
 			const auto &spec = specs[si];
@@ -873,8 +830,7 @@ class software_perf_event_sampler {
 
 		const int pid = sample_pid ? static_cast<int>(sample_pid) : e.pid;
 		const int tid = sample_tid ? static_cast<int>(sample_tid) : e.tid;
-		if (wall_clock_enabled())
-			mark_oncpu_seen(tid);
+		if (wall_mode_ != wall_clock_mode::off) mark_oncpu_seen(tid);
 		dispatch_sample(e.prog_id, pid, tid, user_sp, stack_ptr, dyn_size, e.comm, ctx,
 					e.has_monotonic_time ? sample_time : 0);
 	}
@@ -992,34 +948,27 @@ class software_perf_event_sampler {
 		}
 	}
 
-	void mark_oncpu_seen(int tid)
+	int find_oncpu_seen(int tid) const
 	{
 		for (size_t i = 0; i < oncpu_seen_count_; ++i)
 			if (oncpu_seen_tids_[i] == tid)
-				return;
-		if (oncpu_seen_count_ < MAX_ONCPU_SEEN)
-			oncpu_seen_tids_[oncpu_seen_count_++] = tid;
+				return static_cast<int>(i);
+		return -1;
 	}
 
-	bool oncpu_seen(int tid) const
+	void mark_oncpu_seen(int tid)
 	{
-		for (size_t i = 0; i < oncpu_seen_count_; ++i)
-			if (oncpu_seen_tids_[i] == tid)
-				return true;
-		return false;
+		if (find_oncpu_seen(tid) < 0 && oncpu_seen_count_ < MAX_ONCPU_SEEN)
+			oncpu_seen_tids_[oncpu_seen_count_++] = tid;
 	}
 
 	bool add_wall_target(bool is_main, const wall_target &wt)
 	{
-		if (is_main) {
-			if (wall_main_count_ >= MAX_WALL_TARGETS)
-				return false;
-			wall_main_targets_[wall_main_count_++] = wt;
-			return true;
-		}
-		if (wall_worker_count_ >= MAX_WALL_TARGETS)
+		wall_target *arr = is_main ? wall_main_targets_ : wall_worker_targets_;
+		size_t &cnt = is_main ? wall_main_count_ : wall_worker_count_;
+		if (cnt >= MAX_WALL_TARGETS)
 			return false;
-		wall_worker_targets_[wall_worker_count_++] = wt;
+		arr[cnt++] = wt;
 		return true;
 	}
 
@@ -1029,18 +978,16 @@ class software_perf_event_sampler {
 	{
 		if (specs.empty() || (wall_main_count_ == 0 && wall_worker_count_ == 0))
 			return;
-		uint64_t hz = (specs[0].is_freq && specs[0].rate > 0) ?
-				      std::clamp<uint64_t>(specs[0].rate, 1, 20) : 10;
-		if (has_wall_polled_ && now - last_wall_poll_ < std::chrono::milliseconds(1000 / hz))
+		const uint64_t hz = (specs[0].is_freq && specs[0].rate > 0) ?
+					    std::clamp<uint64_t>(specs[0].rate, 1, 20) : 10;
+		if (now - last_wall_poll_ < std::chrono::milliseconds(1000 / hz))
 			return;
-		has_wall_polled_ = true;
 		last_wall_poll_ = now;
 
 		const size_t stack_cap = configured_stack_sample_bytes();
-		uint8_t *stack_buf = offcpu_stack_buf_;
 		size_t emitted = 0;
 		auto sample_one = [&](const wall_target &wt) {
-			if (oncpu_seen(wt.tid))
+			if (find_oncpu_seen(wt.tid) >= 0)
 				return;
 			char path[64], buf[512], state = '?';
 			uint64_t ticks = 0, sp = 0, pc = 0;
@@ -1060,7 +1007,7 @@ class software_perf_event_sampler {
 				const uintptr_t addr = static_cast<uintptr_t>(sp) + stack_len;
 				const size_t chunk = std::min<size_t>(4096 - (addr & 4095u),
 								      stack_cap - stack_len);
-				if (!raw_vm_read(wt.pid, addr, stack_buf + stack_len, chunk))
+				if (!raw_vm_read(wt.pid, addr, offcpu_stack_buf_ + stack_len, chunk))
 					break;
 				stack_len += chunk;
 			}
@@ -1073,27 +1020,26 @@ class software_perf_event_sampler {
 #endif
 			char comm[16] = {};
 			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", wt.pid, wt.tid);
-			if (size_t n = read_proc_file(path, comm, sizeof(comm)); n > 0 && comm[n - 1] == '\n')
+			if (size_t n = read_proc_file(path, comm, sizeof(comm));
+			    n > 0 && comm[n - 1] == '\n')
 				comm[n - 1] = '\0';
 			dispatch_sample(wt.prog_id, wt.pid, wt.tid, sp,
-					stack_len ? stack_buf : nullptr, stack_len, comm, ctx);
+					stack_len ? offcpu_stack_buf_ : nullptr, stack_len,
+					comm, ctx);
 			++emitted;
 		};
 
 		for (size_t i = 0; i < wall_main_count_ && emitted < MAX_SAMPLES_PER_POLL; ++i)
 			sample_one(wall_main_targets_[i]);
-		const bool include_idle = wall_clock_all_workers();
-		if (wall_worker_count_ > 0 && emitted < MAX_SAMPLES_PER_POLL) {
-			const size_t n = wall_worker_count_;
-			wall_worker_cursor_ %= n;
-			for (size_t checked = 0; checked < n && emitted < MAX_SAMPLES_PER_POLL; ++checked) {
+		if (wall_worker_count_ && emitted < MAX_SAMPLES_PER_POLL) {
+			wall_worker_cursor_ %= wall_worker_count_;
+			for (size_t i = 0; i < wall_worker_count_ && emitted < MAX_SAMPLES_PER_POLL; ++i) {
 				const wall_target &wt = wall_worker_targets_[wall_worker_cursor_];
-				wall_worker_cursor_ = (wall_worker_cursor_ + 1) % n;
-				if (!include_idle) {
-					auto it = tid_activity_.find(wt.tid);
-					if (it == tid_activity_.end() || it->second.idle >= 6)
-						continue;
-				}
+				wall_worker_cursor_ = (wall_worker_cursor_ + 1) % wall_worker_count_;
+				auto it = tid_activity_.find(wt.tid);
+				if (wall_mode_ != wall_clock_mode::all_workers &&
+				    (it == tid_activity_.end() || it->second.idle >= 6))
+					continue;
 				sample_one(wt);
 			}
 		}
@@ -1110,15 +1056,12 @@ class software_perf_event_sampler {
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
-	wall_target wall_main_targets_[MAX_WALL_TARGETS];
-	size_t wall_main_count_ = 0;
-	wall_target wall_worker_targets_[MAX_WALL_TARGETS];
-	size_t wall_worker_count_ = 0;
+	wall_target wall_main_targets_[MAX_WALL_TARGETS], wall_worker_targets_[MAX_WALL_TARGETS];
+	size_t wall_main_count_ = 0, wall_worker_count_ = 0, wall_worker_cursor_ = 0,
+	       oncpu_seen_count_ = 0;
 	uint8_t offcpu_stack_buf_[MAX_STACK_SAMPLE_BYTES];
-	size_t wall_worker_cursor_ = 0;
 	int oncpu_seen_tids_[MAX_ONCPU_SEEN];
-	size_t oncpu_seen_count_ = 0;
-	bool has_polled_ = false, has_reconciled_ = false, has_wall_polled_ = false;
+	bool has_polled_ = false, has_reconciled_ = false;
 	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
 	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{}, last_wall_poll_{};
