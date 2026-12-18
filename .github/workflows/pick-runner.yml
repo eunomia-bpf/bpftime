@@ -70,7 +70,7 @@ jobs:
           # queue; it is used only when the cluster does not answer.
           if [ "$local_labels" = '["self-hosted","linux","x64","vm"]' ] &&
             free=$(curl -fsS --max-time 5 https://arc-slots.yunwei37.com/ | jq -er .free); then
-            [ "$free" -ge "$JOBS" ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
+            [ "$free" -gt 0 ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
             pick "$hosted" "GitHub: $free VM slots free; this workflow $JOBS jobs"
           fi
           case "$SLOTS" in ''|*[!0-9]*) pick "$hosted" "GitHub: invalid BPFTIME_LINUX_RUNNER_SLOTS=$SLOTS" ;; esac
