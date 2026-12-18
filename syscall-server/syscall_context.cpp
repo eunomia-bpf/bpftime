@@ -416,18 +416,7 @@ syscall_context::syscall_context()
 	enable_mock.store(true, std::memory_order_relaxed);
 }
 
-syscall_context::~syscall_context()
-{
-	std::vector<int> outer_fds;
-	{
-		std::lock_guard lock(map_in_map_refs_mutex);
-		outer_fds.reserve(map_in_map_refs.size());
-		for (const auto &[fd, unused] : map_in_map_refs)
-			outer_fds.push_back(fd);
-	}
-	for (int fd : outer_fds)
-		release_map_in_map_refs(fd);
-}
+syscall_context::~syscall_context() = default;
 
 void syscall_context::release_owned_map_fd(int fd)
 {
@@ -436,19 +425,41 @@ void syscall_context::release_owned_map_fd(int fd)
 	(void)orig_close_fn(fd);
 }
 
+static bool is_map_in_map_type(bpftime::bpf_map_type type)
+{
+	return type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS ||
+	       type == bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS;
+}
+
+// On the last outer fd close, walk the outer map's entries and release each
+// owned inner fd outside map_in_map_mutex so seccomp close cannot deadlock.
 void syscall_context::release_map_in_map_refs(int outer_fd)
 {
-	std::unordered_map<std::string, int> refs;
-	{
-		std::lock_guard lock(map_in_map_refs_mutex);
-		auto it = map_in_map_refs.find(outer_fd);
-		if (it == map_in_map_refs.end())
-			return;
-		refs = std::move(it->second);
-		map_in_map_refs.erase(it);
+	const auto *mgr = bpftime::shm_holder.global_shared_memory.get_manager();
+	if (!mgr || !mgr->is_allocated(outer_fd))
+		return;
+	const auto *h = std::get_if<bpftime::bpf_map_handler>(
+		&mgr->get_handler(outer_fd));
+	if (!h || !is_map_in_map_type(h->type) ||
+	    h->shared_map_refcount() != 1 || h->get_key_size() > 256)
+		return;
+	uint8_t cur[256], next[256];
+	const void *prev = nullptr;
+	for (;;) {
+		int owned_fd = -1;
+		{
+			std::lock_guard lock(map_in_map_mutex);
+			if (bpftime_map_get_next_key(outer_fd, prev, next) != 0)
+				break;
+			if (const auto *slot = static_cast<const int *>(
+				    bpftime_map_lookup_elem(outer_fd, next)))
+				owned_fd = *slot;
+			std::memcpy(cur, next, h->get_key_size());
+			prev = cur;
+		}
+		if (owned_fd > 0)
+			release_owned_map_fd(owned_fd);
 	}
-	for (const auto &[unused, fd] : refs)
-		release_owned_map_fd(fd);
 }
 
 // Callers must zero errno beforehand so legacy -1 + errno backends remain
@@ -496,8 +507,7 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	bpftime::bpf_map_attr attr;
 	bpftime::bpf_map_type type;
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
-	    (type != bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS &&
-	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
+	    !is_map_in_map_type(type)) {
 		errno = 0;
 		return finish_map_syscall(
 			bpftime_map_update_elem(fd, key, value, flags));
@@ -507,7 +517,8 @@ long syscall_context::handle_map_update(int fd, const void *key,
 		return -1;
 	}
 	// The kernel checks fd-array flags before resolving the inner map fd.
-	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS && flags) {
+	if (type == bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS &&
+	    flags) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -520,22 +531,21 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	const int owned_fd = bpftime_maps_dup(inner_fd, -1);
 	if (owned_fd < 0)
 		return -1;
-	std::string owned_key(static_cast<const char *>(key), attr.key_size);
 	int replaced_fd = -1;
+	long result;
 	{
-		std::lock_guard lock(map_in_map_refs_mutex);
+		std::lock_guard lock(map_in_map_mutex);
+		if (const auto *slot = static_cast<const int *>(
+			    bpftime_map_lookup_elem(fd, key)))
+			replaced_fd = *slot;
 		errno = 0;
-		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
-		if (result < 0) {
-			release_owned_map_fd(owned_fd);
-			return finish_map_syscall(result);
-		}
-		auto &refs = map_in_map_refs[fd];
-		if (auto it = refs.find(owned_key); it != refs.end())
-			replaced_fd = it->second;
-		refs[std::move(owned_key)] = owned_fd;
+		result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 	}
-	if (replaced_fd >= 0)
+	if (result < 0) {
+		release_owned_map_fd(owned_fd);
+		return finish_map_syscall(result);
+	}
+	if (replaced_fd > 0)
 		release_owned_map_fd(replaced_fd);
 	return 0;
 }
@@ -545,32 +555,24 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 	bpftime::bpf_map_attr attr;
 	bpftime::bpf_map_type type;
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
-	    (type != bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS &&
-	     type != bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)) {
+	    !is_map_in_map_type(type)) {
 		errno = 0;
 		return finish_map_syscall(bpftime_map_delete_elem(fd, key));
 	}
 
-	std::string owned_key(static_cast<const char *>(key), attr.key_size);
 	int removed_fd = -1;
+	long result;
 	{
-		std::lock_guard lock(map_in_map_refs_mutex);
+		std::lock_guard lock(map_in_map_mutex);
+		if (const auto *slot = static_cast<const int *>(
+			    bpftime_map_lookup_elem(fd, key)))
+			removed_fd = *slot;
 		errno = 0;
-		long result = bpftime_map_delete_elem(fd, key);
-		if (result < 0)
-			return finish_map_syscall(result);
-		if (auto outer = map_in_map_refs.find(fd);
-		    outer != map_in_map_refs.end()) {
-			if (auto it = outer->second.find(owned_key);
-			    it != outer->second.end()) {
-				removed_fd = it->second;
-				outer->second.erase(it);
-			}
-			if (outer->second.empty())
-				map_in_map_refs.erase(outer);
-		}
+		result = bpftime_map_delete_elem(fd, key);
 	}
-	if (removed_fd >= 0)
+	if (result < 0)
+		return finish_map_syscall(result);
+	if (removed_fd > 0)
 		release_owned_map_fd(removed_fd);
 	return 0;
 }

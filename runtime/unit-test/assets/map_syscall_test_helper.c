@@ -709,6 +709,42 @@ static int check_kprobe_verifier(void)
 	return 0;
 }
 
+/* An outer map keeps its inner maps while any dup()ed outer fd is open. */
+static int check_map_in_map_dup_close(void)
+{
+	alarm(5);
+	int inner = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, 0);
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.map_type = BPF_MAP_TYPE_ARRAY_OF_MAPS;
+	attr.key_size = 4;
+	attr.value_size = 4;
+	attr.max_entries = 1;
+	attr.inner_map_fd = inner;
+	int outer = bpf_call(BPF_MAP_CREATE, &attr);
+	if (inner < 0 || outer < 0)
+		return 2;
+	unsigned int outer_key = 0, inner_key = 1;
+	unsigned long long value = 42, out = 0;
+	if (map_update(inner, &inner_key, &value, BPF_ANY) != 0 ||
+	    map_update(outer, &outer_key, &inner, BPF_ANY) != 0)
+		return 3;
+	close(inner);
+	/* glibc fcntl() is not interposed; libbpf-style raw syscall is. */
+	int alias = (int)syscall(__NR_fcntl, outer, F_DUPFD_CLOEXEC, 0);
+	if (alias < 0)
+		return 4;
+	close(outer);
+	int stored = -1;
+	printf("alias_lookup_ret=%d\n", map_lookup(alias, &outer_key, &stored));
+	printf("inner_lookup_ret=%d\n", map_lookup(stored, &inner_key, &out));
+	printf("inner_value=%llu\n", out);
+	printf("last_close_ret=%d\n", close(alias));
+	printf("after_last_close_ret=%d\n",
+	       map_lookup(stored, &inner_key, &out));
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
@@ -743,6 +779,9 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "kprobe-verifier") == 0) {
 		return check_kprobe_verifier();
+	}
+	if (strcmp(argv[1], "map-in-map-dup-close") == 0) {
+		return check_map_in_map_dup_close();
 	}
 	return 64;
 }

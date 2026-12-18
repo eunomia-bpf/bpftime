@@ -7,7 +7,6 @@
 #define _SYSCALL_CONTEXT_HPP
 #include "bpftime_config.hpp"
 #include <array>
-#include <unordered_map>
 #if defined(__linux__)
 #include "linux/perf_event.h"
 #elif __APPLE__
@@ -58,9 +57,7 @@ class syscall_context {
 	mmap_fn orig_mmap_fn = nullptr;
 	fopen_fn orig_fopen_fn = nullptr;
 
-	std::mutex map_in_map_refs_mutex;
-	std::unordered_map<int, std::unordered_map<std::string, int>>
-		map_in_map_refs;
+	std::mutex map_in_map_mutex;
 	// Map fds the caller closed while a loaded program still references
 	// them. Their slot and fd number stay reserved until the last such
 	// program is closed, matching the kernel's program-held map reference.

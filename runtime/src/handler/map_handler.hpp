@@ -226,6 +226,12 @@ class bpf_map_handler {
 		map_impl_ptr = other.map_impl_ptr;
 		map_refcnt_ptr = other.map_refcnt_ptr;
 	}
+	uint32_t shared_map_refcount() const
+	{
+		return map_refcnt_ptr.get() != nullptr ?
+			       map_refcnt_ptr->load(std::memory_order_acquire) :
+			       1;
+	}
 	void inc_map_refcount() const
 	{
 		if (map_refcnt_ptr.get() != nullptr) {
