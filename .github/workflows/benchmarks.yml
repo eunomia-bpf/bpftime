@@ -40,6 +40,8 @@ on:
       - "CMakeLists.txt"
       - "Makefile"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages,
 # reading the master baseline artifact and commenting results on PRs

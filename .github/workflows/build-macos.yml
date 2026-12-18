@@ -34,6 +34,8 @@ on:
       - "example/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
 concurrency:
   group: build-macos-${{ github.ref }}
