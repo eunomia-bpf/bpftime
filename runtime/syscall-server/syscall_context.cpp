@@ -2034,8 +2034,12 @@ static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
 {
 	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
 		return false;
-	const auto [base_ptr, seg_size] =
-		bpftime::shm_holder.global_shared_memory.mapped_region();
+	const auto &shm = bpftime::shm_holder.global_shared_memory;
+	// SHM_NO_CREATE leaves the segment default-constructed: it has no
+	// header, so mapped_region() would dereference a null pointer.
+	if (shm.get_open_type() == bpftime::shm_open_type::SHM_NO_CREATE)
+		return false;
+	const auto [base_ptr, seg_size] = shm.mapped_region();
 	if (base_ptr == nullptr || seg_size == 0)
 		return false;
 	const auto a = reinterpret_cast<uintptr_t>(addr);

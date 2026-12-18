@@ -344,4 +344,24 @@ TEST_CASE("stateless mocked munmap stays safe under concurrency",
 	for (int fd : fds)
 		REQUIRE(ctx.handle_close(fd) == 0);
 }
+
+// A global shm opened with SHM_NO_CREATE has no segment, which is the state
+// every shm_fixture leaves behind. munmap must still reach the kernel.
+TEST_CASE("munmap passes through when the global shm has no segment",
+	  "[syscall-server][mmap]")
+{
+	{
+		shm_fixture fixture;
+	}
+	REQUIRE(bpftime_global_shm_is_initialized());
+	syscall_context ctx;
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	void *anon = mmap(nullptr, page, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(anon != MAP_FAILED);
+	REQUIRE(ctx.handle_munmap(anon, page) == 0);
+	errno = 0;
+	REQUIRE(msync(anon, page, MS_ASYNC) == -1);
+	REQUIRE(errno == ENOMEM);
+}
 #endif
