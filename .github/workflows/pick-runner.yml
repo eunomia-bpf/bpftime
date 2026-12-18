@@ -1,11 +1,15 @@
 name: Pick runner
 
 # Picks where a workflow's Linux jobs run: the organization's runners (by
-# default the x64 VM runners, [self-hosted, linux, x64, vm]) when they have
-# room for all of this workflow's jobs now, GitHub's runners otherwise. Room
-# is the runners' slots minus the jobs already running or waiting for them in
-# the newest runs, so a workflow never queues behind a full set of
-# organization runners, and a down cluster, whose jobs keep waiting, sends
+# default the x64 VM runners, [self-hosted, linux, x64, vm]) or GitHub's.
+# For the x64 VM runners the cluster reports its free slots (arc-slots), and
+# one free slot is enough to pick them: a workflow with more jobs than free
+# slots runs some of them as slots free up, instead of queueing behind
+# GitHub's hosted-runner limit; no free slot picks GitHub. When the cluster
+# does not answer, and for other runner labels, the organization's runners
+# are picked only when they have room for all of this workflow's jobs now.
+# Room is the runners' slots minus the jobs already running or waiting for
+# them in the newest runs, so a down cluster, whose jobs keep waiting, sends
 # later runs to GitHub. A fork or any API error also picks GitHub. The
 # repository or organization variables BPFTIME_LINUX_RUNNER (a JSON list of
 # runner labels) and BPFTIME_LINUX_RUNNER_SLOTS (slot count) override the
@@ -29,9 +33,9 @@ on:
       local-slots:
         description: Jobs the organization's runners with those labels run at once
         type: number
-        # The x64 VM runners are three scale sets sharing these labels, with
-        # 4, 1 and 1 runners.
-        default: 6
+        # The x64 VM runners are three scale sets sharing these labels, up to
+        # 20 runners total (8 + 8 + 4) when arc-slots.yunwei37.com is unreachable.
+        default: 20
     outputs:
       runner:
         description: JSON value for runs-on
@@ -70,7 +74,7 @@ jobs:
           # queue; it is used only when the cluster does not answer.
           if [ "$local_labels" = '["self-hosted","linux","x64","vm"]' ] &&
             free=$(curl -fsS --max-time 5 https://arc-slots.yunwei37.com/ | jq -er .free); then
-            [ "$free" -ge "$JOBS" ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
+            [ "$free" -gt 0 ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
             pick "$hosted" "GitHub: $free VM slots free; this workflow $JOBS jobs"
           fi
           case "$SLOTS" in ''|*[!0-9]*) pick "$hosted" "GitHub: invalid BPFTIME_LINUX_RUNNER_SLOTS=$SLOTS" ;; esac
