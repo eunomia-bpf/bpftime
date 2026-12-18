@@ -17,7 +17,6 @@ nv_gpu_shared_array_host_map_impl::nv_gpu_shared_array_host_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries)
 	: data_buffer(memory.get_segment_manager()),
-	  agent_gpu_shared_mem(memory.get_segment_manager()),
 	  value_size(value_size), max_entries(max_entries)
 {
 	auto total_buffer_size = (uint64_t)value_size * max_entries;
@@ -101,30 +100,26 @@ int nv_gpu_shared_array_host_map_impl::map_get_next_key(const void *key,
 
 nv_gpu_shared_array_host_map_impl::~nv_gpu_shared_array_host_map_impl()
 {
-	// Nothing to do - boost::interprocess handles cleanup automatically
+	local_gpu_devptr_cache::instance().erase(this);
 	SPDLOG_DEBUG("Destroying nv_gpu_shared_array_host_map_impl");
 }
 
 CUdeviceptr nv_gpu_shared_array_host_map_impl::
 	try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() ==
+	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
-		// Agent side: need to get GPU device pointer for shared memory
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr == agent_gpu_shared_mem.end()) {
+		return (CUdeviceptr)data_buffer.data();
+	}
+	return static_cast<CUdeviceptr>(
+		local_gpu_devptr_cache::instance().get_or_init(this, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_shared_array_host_map_impl at pid {}, "
 				"shared mem addr={:x}",
-				pid, (uintptr_t)data_buffer.data());
-
-			// Convert CPU pointer to GPU device pointer using the
-			// pre-registered shared memory mapping
-			void *cpu_ptr = data_buffer.data();
-			CUdeviceptr gpu_ptr;
-			auto err =
-				cuMemHostGetDevicePointer(&gpu_ptr, cpu_ptr, 0);
+				getpid(), (uintptr_t)data_buffer.data());
+			CUdeviceptr gpu_ptr = 0;
+			auto err = cuMemHostGetDevicePointer(
+				&gpu_ptr, data_buffer.data(), 0);
 			if (err != CUDA_SUCCESS) {
 				SPDLOG_ERROR(
 					"Unable to convert cpu ptr to gpu ptr: {}",
@@ -138,17 +133,10 @@ CUdeviceptr nv_gpu_shared_array_host_map_impl::
 				throw std::runtime_error(
 					"Failed to convert CPU pointer to GPU pointer!");
 			}
-
 			SPDLOG_INFO(
 				"Mapped shared memory for GPU access: cpu={:x}, gpu={:x}",
 				(uintptr_t)data_buffer.data(),
 				(uintptr_t)gpu_ptr);
-			agent_gpu_shared_mem[pid] = (CUdeviceptr)gpu_ptr;
-		}
-		return agent_gpu_shared_mem[pid];
-	} else {
-		// Server side: return CPU address (GPU access not needed on
-		// server)
-		return (CUdeviceptr)data_buffer.data();
-	}
+			return gpu_ptr;
+		}));
 }

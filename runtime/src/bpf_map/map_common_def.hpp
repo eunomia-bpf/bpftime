@@ -11,6 +11,8 @@
 #include <boost/interprocess/containers/vector.hpp>
 #include <cstdint>
 #include <functional>
+#include <mutex>
+#include <unordered_map>
 #include "platform_utils.hpp"
 
 namespace bpftime
@@ -79,12 +81,33 @@ static inline bool check_update_flags(uint64_t flags)
 	}
 	return true;
 }
-struct int_hasher {
-	size_t operator()(int const &data) const
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+struct local_gpu_devptr_cache {
+	std::mutex mu;
+	std::unordered_map<const void *, uint64_t> entries;
+	static local_gpu_devptr_cache &instance()
 	{
-		return data;
+		static local_gpu_devptr_cache inst;
+		return inst;
+	}
+	template <typename InitFn>
+	uint64_t get_or_init(const void *owner, InitFn &&init_fn)
+	{
+		std::lock_guard<std::mutex> lock(mu);
+		if (auto it = entries.find(owner); it != entries.end())
+			return it->second;
+		uint64_t ptr = static_cast<uint64_t>(init_fn());
+		if (ptr != 0)
+			entries.emplace(owner, ptr);
+		return ptr;
+	}
+	void erase(const void *owner)
+	{
+		std::lock_guard<std::mutex> lock(mu);
+		entries.erase(owner);
 	}
 };
+#endif
 } // namespace bpftime
 
 #endif

@@ -9,14 +9,6 @@
 namespace bpftime
 {
 
-using pid_devptr_map_value_ty = std::pair<const int, CUdeviceptr>;
-using pid_devptr_map_allocator =
-	allocator<pid_devptr_map_value_ty,
-		  managed_shared_memory::segment_manager>;
-using pid_devptr_map =
-	boost::unordered_map<int, CUdeviceptr, int_hasher, std::equal_to<int>,
-			     pid_devptr_map_allocator>;
-
 class nv_gpu_shared_array_map_impl {
 	// Single-copy device buffer: char BUF[MAX_ENTRIES][VALUE_SIZE]
 	CUipcMemHandle gpu_mem_handle;
@@ -27,7 +19,6 @@ class nv_gpu_shared_array_map_impl {
 	// To avoid deadlocks between memcpy with the kernel launched by user,
 	// we need to use a separate stream for async memcpy at the agent side.
 	CUstream agent_stream;
-	pid_devptr_map agent_gpu_shared_mem;
 	uint64_t value_size;
 	uint64_t max_entries;
 

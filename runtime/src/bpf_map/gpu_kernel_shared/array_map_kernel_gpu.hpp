@@ -6,20 +6,11 @@
 #ifndef _BPFTIME_KERNEL_GPU_MAP_HPP
 #define _BPFTIME_KERNEL_GPU_MAP_HPP
 #include <bpf_map/map_common_def.hpp>
-#include <boost/unordered_map.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include "cuda.h"
 
 namespace bpftime
 {
-using pid_devptr_map_value_ty = std::pair<const int, CUdeviceptr>;
-using pid_devptr_map_allocator = boost::interprocess::allocator<
-	pid_devptr_map_value_ty,
-	boost::interprocess::managed_shared_memory::segment_manager>;
-using pid_devptr_map =
-	boost::unordered_map<int, CUdeviceptr, bpftime::int_hasher,
-			     std::equal_to<int>, pid_devptr_map_allocator>;
 
 // implementation of array map
 class array_map_kernel_gpu_impl {
@@ -52,9 +43,6 @@ class array_map_kernel_gpu_impl {
 	void *get_raw_data() const;
 
 	CUdeviceptr try_initialize_for_agent_and_get_mapped_address();
-
-    private:
-	pid_devptr_map agent_gpu_shared_mem;
 };
 
 } // namespace bpftime

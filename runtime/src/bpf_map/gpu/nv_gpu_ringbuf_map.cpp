@@ -12,27 +12,26 @@ nv_gpu_ringbuf_map_impl::nv_gpu_ringbuf_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, uint64_t thread_count)
 	: data_buffer(memory.get_segment_manager()),
-	  agent_gpu_shared_mem(memory.get_segment_manager()),
 	  value_size(value_size), max_entries(max_entries),
-	  thread_count(thread_count), local_buffer(memory.get_segment_manager())
+	  thread_count(thread_count)
 {
 	entry_size = (value_size + sizeof(uint64_t)) * max_entries +
 		     sizeof(ringbuf_header);
-	local_buffer.resize(entry_size);
 	data_buffer.resize(entry_size * thread_count);
 }
 
 CUdeviceptr
 nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() !=
+	if (shm_holder.global_shared_memory.get_open_type() ==
 	    shm_open_type::SHM_REMOVE_AND_CREATE) {
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr == agent_gpu_shared_mem.end()) {
+		return (CUdeviceptr)data_buffer.data();
+	}
+	return static_cast<CUdeviceptr>(
+		local_gpu_devptr_cache::instance().get_or_init(this, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_ringbuf_map_impl at pid {}",
-				pid);
+				getpid());
 			CUdeviceptr device_ptr = 0;
 			if (auto err = cuMemHostGetDevicePointer(
 				    &device_ptr, (void *)data_buffer.data(), 0);
@@ -45,12 +44,8 @@ nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 			}
 			SPDLOG_INFO("Mapped GPU memory for gpu ringbuf map: {}",
 				    (uintptr_t)device_ptr);
-			agent_gpu_shared_mem[pid] = device_ptr;
-		}
-		return agent_gpu_shared_mem[pid];
-	} else {
-		return (CUdeviceptr)data_buffer.data();
-	}
+			return device_ptr;
+		}));
 }
 
 int nv_gpu_ringbuf_map_impl::drain_data(
@@ -82,6 +77,7 @@ int nv_gpu_ringbuf_map_impl::drain_data(
 
 nv_gpu_ringbuf_map_impl::~nv_gpu_ringbuf_map_impl()
 {
+	local_gpu_devptr_cache::instance().erase(this);
 }
 
 void *nv_gpu_ringbuf_map_impl::elem_lookup(const void *key)

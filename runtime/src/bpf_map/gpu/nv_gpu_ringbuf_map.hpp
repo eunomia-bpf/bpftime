@@ -7,16 +7,8 @@
 #include <functional>
 #include <utility>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/unordered_map.hpp>
 namespace bpftime
 {
-using pid_devptr_map_value_ty = std::pair<const int, CUdeviceptr>;
-using pid_devptr_map_allocator = boost::interprocess::allocator<
-	pid_devptr_map_value_ty,
-	boost::interprocess::managed_shared_memory::segment_manager>;
-using pid_devptr_map =
-	boost::unordered_map<int, CUdeviceptr, int_hasher, std::equal_to<int>,
-			     pid_devptr_map_allocator>;
 
 struct ringbuf_header {
 	uint64_t head;
@@ -34,12 +26,9 @@ class nv_gpu_ringbuf_map_impl {
 
 	// CUdeviceptr server_gpu_memory;
 	bytes_vec data_buffer;
-	pid_devptr_map agent_gpu_shared_mem;
 	uint64_t value_size;
 	uint64_t max_entries;
 	uint64_t thread_count;
-
-	bytes_vec local_buffer;
 
 	uint64_t entry_size;
 
