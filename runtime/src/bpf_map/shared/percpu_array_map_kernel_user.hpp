@@ -5,6 +5,7 @@
  */
 #ifndef _BPFTIME_PERCPU_ARRAY_MAP_KERNEL_USER_HPP
 #define _BPFTIME_PERCPU_ARRAY_MAP_KERNEL_USER_HPP
+#include "bpftime_shm_safe.hpp"
 #include <cstdint>
 #include <bpf_map/map_common_def.hpp>
 namespace bpftime
@@ -14,12 +15,10 @@ namespace bpftime
 // It just uses syscalls to operate the corresponding kernel map :(
 
 class percpu_array_map_kernel_user_impl {
-	uint32_t _value_size;
-	uint32_t _max_entries;
-	int kernel_map_fd = -1;
-	int kernel_map_id;
-    int ncpu;
-	void init_map_fd();
+	uint32_t _value_size = 0;
+	int kernel_map_id = -1;
+	int ncpu = 1;
+	shm_map_slot local_slot_;
 	bytes_vec value_data;
 
     public:
@@ -31,9 +30,9 @@ class percpu_array_map_kernel_user_impl {
 	long elem_delete(const void *key);
 
 	int map_get_next_key(const void *key, void *next_key);
-	percpu_array_map_kernel_user_impl(
-		boost::interprocess::managed_shared_memory &memory,
-		int kernel_map_id);
+	percpu_array_map_kernel_user_impl(const shm_init_ctx &ctx,
+					  shm_map_slot local_slot,
+					  int kernel_map_id);
 	~percpu_array_map_kernel_user_impl();
 };
 } // namespace bpftime
