@@ -18,6 +18,7 @@
 #endif
 #include <cerrno>
 #include <cctype>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -170,43 +171,47 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
 {
 #if __linux__
-	try {
-		std::string sanitized;
-		for (const unsigned char ch :
-		     std::string(shm_name == nullptr ? "" : shm_name)) {
-			if (std::isalnum(ch) || ch == '_' || ch == '-' ||
-			    ch == '.') {
-				sanitized.push_back(static_cast<char>(ch));
-			} else {
-				sanitized.push_back('_');
-			}
+	// Build the lock path in a fixed stack buffer: sanitize the shm
+	// name in place so the constructor never heap-allocates or throws.
+	char lock_path[256];
+	constexpr char prefix[] = "/tmp/bpftime-shm-";
+	constexpr char suffix[] = ".lock";
+	const size_t prefix_len = sizeof(prefix) - 1;
+	const size_t suffix_len = sizeof(suffix) - 1;
+	size_t pos = prefix_len;
+	memcpy(lock_path, prefix, prefix_len);
+	bool has_name = false;
+	if (shm_name != nullptr) {
+		for (const char *p = shm_name;
+		     *p != '\0' && pos < sizeof(lock_path) - suffix_len - 1;
+		     ++p) {
+			const unsigned char ch = (unsigned char)*p;
+			lock_path[pos++] =
+				(std::isalnum(ch) || ch == '_' ||
+				 ch == '-' || ch == '.') ?
+					static_cast<char>(ch) :
+					'_';
+			has_name = true;
 		}
-		if (sanitized.empty()) {
-			sanitized = "default";
-		}
-		std::string lock_path =
-			"/tmp/bpftime-shm-" + sanitized + ".lock";
-		lock_fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC,
-			       0666);
-		if (lock_fd < 0) {
-			return;
-		}
-		(void)fchmod(lock_fd, 0666);
-		// Preload readers use LOCK_SH|LOCK_NB so concurrent agents do
-		// not contend while failing open if a server holds LOCK_EX.
-		const int op =
-			shared_non_blocking ? (LOCK_SH | LOCK_NB) : LOCK_EX;
-		while (flock(lock_fd, op) != 0) {
-			if (errno != EINTR) {
-				close(lock_fd);
-				lock_fd = -1;
-				return;
-			}
-		}
-	} catch (...) {
-		if (lock_fd >= 0) {
+	}
+	if (!has_name) {
+		memcpy(lock_path + pos, "default", sizeof("default"));
+		pos += sizeof("default") - 1;
+	}
+	memcpy(lock_path + pos, suffix, suffix_len + 1);
+	lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+	if (lock_fd < 0)
+		return;
+	(void)fchmod(lock_fd, 0666);
+	// Preload readers use LOCK_SH|LOCK_NB so concurrent agents do
+	// not contend while failing open if a server holds LOCK_EX.
+	const int op =
+		shared_non_blocking ? (LOCK_SH | LOCK_NB) : LOCK_EX;
+	while (flock(lock_fd, op) != 0) {
+		if (errno != EINTR) {
 			close(lock_fd);
 			lock_fd = -1;
+			return;
 		}
 	}
 #else
@@ -232,7 +237,7 @@ const bpf_map_handler *bpftime_shm::try_get_map_handler(int fd) const
 		errno = ENOENT;
 		return nullptr;
 	}
-	return &std::get<bpftime::bpf_map_handler>(manager->get_handler(fd));
+	return std::get_if<bpftime::bpf_map_handler>(&manager->get_handler(fd));
 }
 
 uint32_t bpftime_shm::bpf_map_value_size(int fd) const
@@ -504,9 +509,9 @@ int bpftime_shm::perf_event_enable(int fd) const
 		errno = ENOENT;
 		return -1;
 	}
-	auto &handler = std::get<bpftime::bpf_perf_event_handler>(
-		manager->get_handler(fd));
-	return handler.enable();
+	auto *handler = std::get_if<bpftime::bpf_perf_event_handler>(
+		&manager->get_handler(fd));
+	return handler ? handler->enable() : -1;
 }
 
 int bpftime_shm::perf_event_disable(int fd) const
@@ -516,9 +521,9 @@ int bpftime_shm::perf_event_disable(int fd) const
 		errno = ENOENT;
 		return -1;
 	}
-	auto &handler = std::get<bpftime::bpf_perf_event_handler>(
-		manager->get_handler(fd));
-	return handler.disable();
+	auto *handler = std::get_if<bpftime::bpf_perf_event_handler>(
+		&manager->get_handler(fd));
+	return handler ? handler->disable() : -1;
 }
 
 const handler_variant &bpftime_shm::get_handler(int fd) const
@@ -539,8 +544,8 @@ bool bpftime_shm::is_stack_trace_map_fd(int fd) const
 {
 	if (!is_map_fd(fd))
 		return false;
-	auto &map_impl = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_impl.type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE;
+	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE;
 }
 std::optional<stack_trace_map_impl *>
 bpftime_shm::try_get_stack_trace_impl(int fd) const
@@ -549,8 +554,8 @@ bpftime_shm::try_get_stack_trace_impl(int fd) const
 		SPDLOG_ERROR("Expected fd {} to be an stack trace map fd", fd);
 		return {};
 	}
-	auto &map_handler = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_handler.try_get_stack_trace_map_impl();
+	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_handler ? map_handler->try_get_stack_trace_map_impl() : std::nullopt;
 }
 
 bool bpftime_shm::is_map_fd(int fd) const
@@ -566,31 +571,30 @@ bool bpftime_shm::is_ringbuf_map_fd(int fd) const
 {
 	if (!is_map_fd(fd))
 		return false;
-	auto &map_impl = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_impl.type == bpf_map_type::BPF_MAP_TYPE_RINGBUF;
+	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_RINGBUF;
 }
 bool bpftime_shm::is_shared_perf_event_array_map_fd(int fd) const
 {
 	if (!is_map_fd(fd))
 		return false;
-	auto &map_impl = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_impl.type ==
-	       bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
 }
 bool bpftime_shm::is_array_map_fd(int fd) const
 {
 	if (!is_map_fd(fd))
 		return false;
-	auto &map_impl = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_impl.type == bpf_map_type::BPF_MAP_TYPE_ARRAY;
+	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_ARRAY;
 }
 
 bool bpftime_shm::is_prog_array_map_fd(int fd) const
 {
 	if (!is_map_fd(fd))
 		return false;
-	auto &map_impl = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_impl.type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY;
+	auto *map_impl = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_impl && map_impl->type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY;
 }
 std::optional<ringbuf_map_impl *>
 bpftime_shm::try_get_ringbuf_map_impl(int fd) const
@@ -599,8 +603,8 @@ bpftime_shm::try_get_ringbuf_map_impl(int fd) const
 		SPDLOG_ERROR("Expected fd {} to be an ringbuf map fd", fd);
 		return {};
 	}
-	auto &map_handler = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_handler.try_get_ringbuf_map_impl();
+	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_handler ? map_handler->try_get_ringbuf_map_impl() : std::nullopt;
 }
 
 std::optional<array_map_impl *>
@@ -610,8 +614,8 @@ bpftime_shm::try_get_array_map_impl(int fd) const
 		SPDLOG_ERROR("Expected fd {} to be an array map fd", fd);
 		return {};
 	}
-	auto &map_handler = std::get<bpf_map_handler>(manager->get_handler(fd));
-	return map_handler.try_get_array_map_impl();
+	auto *map_handler = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	return map_handler ? map_handler->try_get_array_map_impl() : std::nullopt;
 }
 bool bpftime_shm::is_prog_fd(int fd) const
 {
@@ -842,12 +846,12 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 	const size_t n = manager->size();
 	const int self_fd = prog.get_prog_fd();
 	if (self_fd < 0 || static_cast<size_t>(self_fd) >= n ||
-	    !manager->is_allocated(self_fd) ||
-	    !std::holds_alternative<bpf_prog_handler>(
-		    manager->get_handler(self_fd)))
+	    !manager->is_allocated(self_fd))
 		return 0;
-	const auto &self_h =
-		std::get<bpf_prog_handler>(manager->get_handler(self_fd));
+	const auto *self_h =
+		std::get_if<bpf_prog_handler>(&manager->get_handler(self_fd));
+	if (self_h == nullptr)
+		return 0;
 	const uint8_t bits = prog.get_async_audit_bits();
 	const bool self_ok = (bits & ASYNC_AUDIT_ELIGIBLE) != 0;
 	bool chain_ok = true, has_tc_match = false;
@@ -864,8 +868,8 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 				    !manager->is_allocated(fd))
 					continue;
 				const auto &h = manager->get_handler(fd);
-				if (!std::holds_alternative<bpf_map_handler>(h) ||
-				    !std::get<bpf_map_handler>(h).try_get_prog_array_impl())
+				const auto *mh = std::get_if<bpf_map_handler>(&h);
+				if (mh == nullptr || !mh->try_get_prog_array_impl())
 					continue;
 				bool seen = false;
 				for (size_t i = 0; i < tail; ++i)
@@ -878,13 +882,15 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 				}
 			}
 		};
-		scan_insns(self_h.insns.data(), self_h.insns.size());
+		scan_insns(self_h->insns.data(), self_h->insns.size());
 		if (tail == 0)
 			chain_ok = false;
 		while (head < tail && chain_ok) {
-			const auto *pa = std::get<bpf_map_handler>(
-						 manager->get_handler(wl[head++]))
-						 .try_get_prog_array_impl();
+			auto *map_h = std::get_if<bpf_map_handler>(
+				&manager->get_handler(wl[head++]));
+			const auto *pa =
+				map_h ? map_h->try_get_prog_array_impl() :
+					nullptr;
 			if (!pa)
 				continue;
 			const auto &ents = pa->entries();
@@ -896,25 +902,27 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 					prog_array_map_impl::is_userspace_prog_fd_entry(e) ?
 						prog_array_map_impl::decode_userspace_prog_fd(e) : -1;
 				if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
-				    !manager->is_allocated(pfd) ||
-				    !std::holds_alternative<bpf_prog_handler>(
-					    manager->get_handler(pfd))) {
+				    !manager->is_allocated(pfd)) {
 					chain_ok = false;
 					break;
 				}
-				const auto &ph = std::get<bpf_prog_handler>(
-					manager->get_handler(pfd));
+				const auto *ph = std::get_if<bpf_prog_handler>(
+					&manager->get_handler(pfd));
+				if (ph == nullptr) {
+					chain_ok = false;
+					break;
+				}
 				const uint8_t eb = bpftime_audit_async_insns(
-					ph.insns.data(), ph.insns.size());
+					ph->insns.data(), ph->insns.size());
 				if (!(eb & ASYNC_AUDIT_ELIGIBLE)) {
 					chain_ok = false;
 					break;
 				}
 				if (async_tail_call_ring->match_rule_mask(
-					    ph.name.c_str(), static_cast<int32_t>(idx)) != 0)
+					    ph->name.c_str(), static_cast<int32_t>(idx)) != 0)
 					has_tc_match = true;
 				if (eb & ASYNC_AUDIT_TAIL_CALL)
-					scan_insns(ph.insns.data(), ph.insns.size());
+					scan_insns(ph->insns.data(), ph->insns.size());
 			}
 		}
 	}
@@ -924,8 +932,8 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 	    async_tail_call_ring->matches_entry(prog.prog_name()))
 		flags |= ASYNC_FLAG_ENTRY;
 	if ((bits & ASYNC_AUDIT_NEEDS_STACK) &&
-	    (self_h.type == bpf_prog_type::BPF_PROG_TYPE_KPROBE ||
-	     self_h.type == bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT))
+	    (self_h->type == bpf_prog_type::BPF_PROG_TYPE_KPROBE ||
+	     self_h->type == bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT))
 		flags |= ASYNC_FLAG_STACK_SNAP;
 	return flags;
 }
@@ -1239,9 +1247,11 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	}
 #endif
 
-	// Get the original map handler
-	auto &handler =
-		std::get<bpftime::bpf_map_handler>(manager->get_handler(oldfd));
+	auto *handler_ptr =
+		std::get_if<bpftime::bpf_map_handler>(&manager->get_handler(oldfd));
+	if (!handler_ptr)
+		return -1;
+	auto &handler = *handler_ptr;
 	// A dup(2)'d fd should reference the same underlying map. Keep the same
 	// map name when possible so we can share the same container in shm.
 	std::string shared_name = handler.name.c_str();
@@ -1295,8 +1305,8 @@ bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 {
 	if (!is_perf_event_handler_fd(fd))
 		return false;
-	const auto &hd = std::get<bpf_perf_event_handler>(get_handler(fd));
-	return hd.type == (int)bpf_event_type::PERF_TYPE_SOFTWARE;
+	const auto *hd = std::get_if<bpf_perf_event_handler>(&get_handler(fd));
+	return hd && hd->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE;
 }
 
 // local agent config can be used for test or local process
@@ -1354,8 +1364,11 @@ bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz) const
 		errno = EINVAL;
 		return nullptr;
 	}
-	const auto &handler = std::get<bpf_perf_event_handler>(get_handler(fd));
-	return handler.try_get_software_perf_data_raw_buffer(buffer_sz);
+	const auto *handler =
+		std::get_if<bpf_perf_event_handler>(&get_handler(fd));
+	return handler ?
+		       handler->try_get_software_perf_data_raw_buffer(buffer_sz) :
+		       nullptr;
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
@@ -1453,10 +1466,7 @@ bpftime::bpftime_shm::~bpftime_shm()
 {
 	// Late host closes (including logger files) use native syscalls after
 	// the fake kernel's shared memory is released.
-	try {
-		set_enable_mock(false);
-	} catch (...) {
-	}
+	set_enable_mock(false);
 	// The segment goes away with this object; clear every segment-backed
 	// pointer so a destroyed union member never leaves dangling addresses.
 	local_runtime_config.reset();
@@ -1573,10 +1583,10 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 		SPDLOG_ERROR("Expected {} to be a mapfd", mapfd);
 		return -1;
 	}
-	auto &map_handler =
-		std::get<bpf_map_handler>(manager->get_handler(mapfd));
-
-	auto impl_opt = map_handler.try_get_nv_gpu_ringbuf_map_impl();
+	auto *map_handler =
+		std::get_if<bpf_map_handler>(&manager->get_handler(mapfd));
+	auto impl_opt = map_handler ? map_handler->try_get_nv_gpu_ringbuf_map_impl() :
+				      std::nullopt;
 	if (!impl_opt) {
 		SPDLOG_ERROR(
 			"Failed to get nv_gpu_ringbuf_map_impl for mapfd {}",
