@@ -186,45 +186,106 @@ TEST_CASE("mocked memfd_create preserves MFD_CLOEXEC",
 	REQUIRE(ctx.handle_close(fd) == 0);
 }
 
-// libbpf maps an array map once per user (a skeleton's .bss, a second
-// skeleton or ring_buffer on a reused fd), and every mocked mmap of one map
-// returns the same shared-memory address. Each munmap must release only its
-// own mapping: none of them may reach the kernel while the map is shared.
-TEST_CASE("mocked munmap of a twice-mapped array map stays emulated",
+// Every mocked mmap (array map, ringbuf pages, software perf event buffer)
+// returns an interior address inside the shared-memory segment. Unmapping it
+// repeatedly or across >256 distinct objects stays emulated, while real OS
+// mappings and invalid zero-length munmaps still pass through to the kernel.
+TEST_CASE("mocked munmap stays emulated across repeated and >256 mappings",
 	  "[syscall-server][mmap]")
 {
 	shm_fixture fixture;
 	syscall_context ctx;
 	ctx.try_startup();
-	bpftime::bpf_map_attr attr{
+
+	const bpftime::bpf_map_attr array_attr{
 		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
 		.value_size = sizeof(uint64_t), .max_ents = 4
 	};
-	int fd = bpftime_maps_create(-1, "mmap_twice_map", attr);
+	int fd = bpftime_maps_create(-1, "mmap_twice_map", array_attr);
 	REQUIRE(fd >= 0);
 	void *raw = bpftime_get_array_map_raw_data(fd);
 	REQUIRE(raw != nullptr);
-	constexpr size_t len = 4096;
-	REQUIRE(ctx.handle_mmap64(nullptr, len, PROT_READ | PROT_WRITE,
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	REQUIRE(ctx.handle_mmap64(nullptr, page, PROT_READ | PROT_WRITE,
 				  MAP_SHARED, fd, 0) == raw);
-	REQUIRE(ctx.handle_mmap64(nullptr, len, PROT_READ | PROT_WRITE,
+	REQUIRE(ctx.handle_mmap64(nullptr, page, PROT_READ | PROT_WRITE,
 				  MAP_SHARED, fd, 0) == raw);
-	REQUIRE(ctx.handle_munmap(raw, len) == 0);
-	REQUIRE(ctx.handle_munmap(raw, len) == 0);
+	REQUIRE(ctx.handle_munmap(raw, page) == 0);
+	REQUIRE(ctx.handle_munmap(raw, page) == 0);
+	// Invalid zero-length munmap still passes through to the kernel.
+	errno = 0;
+	REQUIRE(ctx.handle_munmap(raw, 0) == -1);
+	REQUIRE(errno == EINVAL);
 	// The shared map data is still mapped and usable.
 	uint32_t key = 1;
 	uint64_t value = 0x55aa55aa55aa55aaULL;
 	REQUIRE(bpftime_map_update_elem(fd, &key, &value, 0) == 0);
 	REQUIRE(static_cast<const uint64_t *>(raw)[1] == value);
 	REQUIRE(ctx.handle_close(fd) == 0);
+
+	// Ringbuf consumer/producer pages and software perf event buffers also
+	// reside inside the shared-memory segment and stay emulated on munmap.
+	const bpftime::bpf_map_attr rb_attr{
+		.type = BPF_MAP_TYPE_RINGBUF, .key_size = 0,
+		.value_size = 0, .max_ents = static_cast<uint32_t>(page)
+	};
+	int rb_fd = bpftime_maps_create(-1, "mmap_ringbuf_map", rb_attr);
+	REQUIRE(rb_fd >= 0);
+	void *cons = ctx.handle_mmap64(nullptr, page, PROT_READ | PROT_WRITE,
+				       MAP_SHARED, rb_fd, 0);
+	void *prod = ctx.handle_mmap64(nullptr, page * 3, PROT_READ, MAP_SHARED,
+				       rb_fd, static_cast<off64_t>(page));
+	REQUIRE(cons == bpftime_get_ringbuf_consumer_page(rb_fd));
+	REQUIRE(prod == bpftime_get_ringbuf_producer_page(rb_fd));
+	REQUIRE(ctx.handle_munmap(cons, page) == 0);
+	REQUIRE(ctx.handle_munmap(prod, page * 3) == 0);
+	REQUIRE(ctx.handle_close(rb_fd) == 0);
+
+	int swpe_fd = bpftime_add_software_perf_event(0, 0, 0);
+	REQUIRE(swpe_fd >= 0);
+	void *swpe_buf = ctx.handle_mmap64(nullptr, page * 2,
+					   PROT_READ | PROT_WRITE, MAP_SHARED,
+					   swpe_fd, 0);
+	REQUIRE(swpe_buf != nullptr);
+	REQUIRE(swpe_buf != MAP_FAILED);
+	REQUIRE(ctx.handle_munmap(swpe_buf, page * 2) == 0);
+	REQUIRE(ctx.handle_close(swpe_fd) == 0);
+
+	// Exceed any fixed small-table cap (>256 distinct simultaneously live
+	// mocked addresses).
+	constexpr int kMany = 300;
+	std::vector<int> many_fds(kMany);
+	std::vector<void *> many_addrs(kMany);
+	for (int i = 0; i < kMany; ++i) {
+		const std::string name =
+			"mmap_many_map_" + std::to_string(i);
+		many_fds[i] = bpftime_maps_create(-1, name.c_str(), array_attr);
+		REQUIRE(many_fds[i] >= 0);
+		many_addrs[i] = ctx.handle_mmap64(nullptr, page,
+						  PROT_READ | PROT_WRITE,
+						  MAP_SHARED, many_fds[i], 0);
+		REQUIRE(many_addrs[i] ==
+			bpftime_get_array_map_raw_data(many_fds[i]));
+	}
+	for (int i = 0; i < kMany; ++i)
+		REQUIRE(ctx.handle_munmap(many_addrs[i], page) == 0);
+	// All 300 backing pages remain mapped inside SHM after munmap.
+	REQUIRE(static_cast<const uint64_t *>(many_addrs[kMany - 1])[0] == 0);
+	for (int mfd : many_fds)
+		REQUIRE(ctx.handle_close(mfd) == 0);
+
+	// Ordinary anonymous mappings outside SHM still pass through to kernel
+	// munmap.
+	void *anon = mmap(nullptr, page, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(anon != MAP_FAILED);
+	REQUIRE(ctx.handle_munmap(anon, page) == 0);
+	errno = 0;
+	REQUIRE(msync(anon, page, MS_ASYNC) == -1);
+	REQUIRE(errno == ENOMEM);
 }
 
-// Hammer a bounded set of maps from several threads. Every mocked mmap of a
-// map returns its single shared address, so concurrent retain/release must
-// keep the reference count exact: a munmap stays emulated while a mapping is
-// live and the flat table returns to empty after a balanced run. The map
-// count stays below the fixed table capacity on purpose.
-TEST_CASE("lock-free mocked mmap tracking stays correct under concurrency",
+TEST_CASE("stateless mocked munmap stays safe under concurrency",
 	  "[syscall-server][mmap]")
 {
 	shm_fixture fixture;
@@ -280,12 +341,6 @@ TEST_CASE("lock-free mocked mmap tracking stays correct under concurrency",
 	for (auto &worker : workers)
 		worker.join();
 	REQUIRE(errors.load(std::memory_order_acquire) == 0);
-
-	// The balanced run reclaimed every slot: a fresh mapping is tracked
-	// again and a second munmap has nothing left to emulate.
-	REQUIRE(ctx.handle_mmap64(nullptr, kSize, PROT_READ, MAP_SHARED,
-				  fds[0], 0) == addrs[0]);
-	REQUIRE(ctx.handle_munmap(addrs[0], kSize) == 0);
 	for (int fd : fds)
 		REQUIRE(ctx.handle_close(fd) == 0);
 }
