@@ -1797,11 +1797,12 @@ read_fatbin_bytes_from_wrapper(const __fatBinC_Wrapper_t &wrapper)
 }
 } // namespace
 
-void nv_attach_impl::bootstrap_existing_fatbins()
+bool nv_attach_impl::bootstrap_existing_fatbins()
 {
 	SPDLOG_INFO("nv_attach_impl: late attach bootstrap scanning fatbins..");
 	auto modules = elf_introspect::list_loaded_modules();
 	std::size_t ingested = 0;
+	bool ok = true;
 
 	for (const auto &mod : modules) {
 		// CUDA binaries may expose fatbin bytes either directly in
@@ -1823,13 +1824,16 @@ void nv_attach_impl::bootstrap_existing_fatbins()
 						std::move(extracted_ptx);
 					rec->module_pool = module_pool;
 					rec->ptx_pool = ptx_pool;
-					rec->try_loading_ptxs(*this);
-					fatbin_records.emplace_back(
-						std::move(rec));
-					ingested++;
-					SPDLOG_INFO(
-						"nv_attach_impl: ingested fatbin from .nv_fatbin in {}",
-						mod.path.c_str());
+					if (!rec->try_loading_ptxs(*this)) {
+						ok = false;
+					} else {
+						fatbin_records.emplace_back(
+							std::move(rec));
+						ingested++;
+						SPDLOG_INFO(
+							"nv_attach_impl: ingested fatbin from .nv_fatbin in {}",
+							mod.path.c_str());
+					}
 				}
 			}
 		}
@@ -1860,7 +1864,10 @@ void nv_attach_impl::bootstrap_existing_fatbins()
 				rec->original_ptx = std::move(extracted_ptx);
 				rec->module_pool = module_pool;
 				rec->ptx_pool = ptx_pool;
-				rec->try_loading_ptxs(*this);
+				if (!rec->try_loading_ptxs(*this)) {
+					ok = false;
+					continue;
+				}
 				fatbin_records.emplace_back(std::move(rec));
 				ingested++;
 			}
@@ -1877,11 +1884,14 @@ void nv_attach_impl::bootstrap_existing_fatbins()
 			rec->original_ptx = std::move(extracted_ptx);
 			rec->module_pool = module_pool;
 			rec->ptx_pool = ptx_pool;
-			rec->try_loading_ptxs(*this);
-			fatbin_records.emplace_back(std::move(rec));
-			ingested++;
-			SPDLOG_INFO(
-				"nv_attach_impl: ingested fatbin via external PTX directory fallback");
+			if (!rec->try_loading_ptxs(*this)) {
+				ok = false;
+			} else {
+				fatbin_records.emplace_back(std::move(rec));
+				ingested++;
+				SPDLOG_INFO(
+					"nv_attach_impl: ingested fatbin via external PTX directory fallback");
+			}
 		}
 	}
 
@@ -1889,6 +1899,7 @@ void nv_attach_impl::bootstrap_existing_fatbins()
 		"nv_attach_impl: late attach bootstrap ingested {} fatbin(s)",
 		ingested);
 	prefill_patched_kernel_functions_from_loaded_fatbins();
+	return ok;
 }
 
 void nv_attach_impl::bootstrap_existing_fatbins_once()
@@ -1907,7 +1918,12 @@ void nv_attach_impl::bootstrap_existing_fatbins_once()
 		return;
 	ensure_cuda_context_for_current_thread();
 	build_host_symbol_cache_once();
-	bootstrap_existing_fatbins();
+	// A failed PTX load leaves late_bootstrap_done clear, so a later call
+	// retries.
+	if (!bootstrap_existing_fatbins()) {
+		SPDLOG_WARN("nv_attach_impl: late bootstrap failed");
+		return;
+	}
 	late_bootstrap_done.store(true, std::memory_order_release);
 }
 

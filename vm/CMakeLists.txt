@@ -23,7 +23,10 @@ endif()
 
 if(NOT DEFINED SPDLOG_INCLUDE)
   message(STATUS "Adding spdlog seperately..")
-  # spdlog
+  # spdlog: the VM targets compile with -fno-exceptions, so build spdlog the
+  # same way as the top-level build (exports SPDLOG_NO_EXCEPTIONS and
+  # FMT_EXCEPTIONS=0 to every target linking spdlog::spdlog)
+  set(SPDLOG_NO_EXCEPTIONS ON CACHE BOOL "Compile spdlog without C++ exceptions" FORCE)
   add_subdirectory(../third_party/spdlog ${CMAKE_CURRENT_BINARY_DIR}/spdlog)
   set(SPDLOG_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/spdlog/include)
 endif()

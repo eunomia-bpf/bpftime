@@ -610,7 +610,8 @@ static int parse_uint_from_file(const char *file, const char *fmt)
 
 int determine_uprobe_perf_type()
 {
-	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME, ec)) {
 		SPDLOG_DEBUG("Using mocked uporbe type value {} for file {}",
 			     MOCKED_UPROBE_TYPE_VALUE, UPROBE_TYPE_FILE_NAME);
 		return MOCKED_UPROBE_TYPE_VALUE;
@@ -620,7 +621,8 @@ int determine_uprobe_perf_type()
 
 int determine_uprobe_retprobe_bit()
 {
-	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME, ec)) {
 		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
 			     MOCKED_URETPROBE_BIT, URETPROBE_BIT_FILE_NAME);
 		return MOCKED_URETPROBE_BIT;
@@ -630,7 +632,8 @@ int determine_uprobe_retprobe_bit()
 }
 int determine_kprobe_perf_type()
 {
-	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME, ec)) {
 		SPDLOG_DEBUG("Using mocked kprobe type value {} for file {}",
 			     MOCKED_KPROBE_TYPE_VALUE, KPROBE_TYPE_FILE_NAME);
 		return MOCKED_KPROBE_TYPE_VALUE;
@@ -639,7 +642,8 @@ int determine_kprobe_perf_type()
 }
 int determine_kprobe_retprobe_bit()
 {
-	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME)) {
+	std::error_code ec;
+	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME, ec)) {
 		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
 			     MOCKED_KRETPROBE_BIT, KRETPROBE_BIT_FILE_NAME);
 		return MOCKED_KRETPROBE_BIT;
@@ -800,7 +804,7 @@ resolve_filename_and_fd_to_full_path(int fd, const char *file)
 			     fd, ec.value(), ec.message());
 		return {};
 	}
-	if (!std::filesystem::is_directory(dir_path)) {
+	if (!std::filesystem::is_directory(dir_path, ec)) {
 		SPDLOG_ERROR("fd {}, referring {}, is not a directory", fd,
 			     dir_path.c_str());
 		return {};

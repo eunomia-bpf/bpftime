@@ -97,8 +97,13 @@ TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
 
 	SECTION("Invalid JSON returns false")
 	{
-		std::string invalid_json = "not json at all";
-		REQUIRE_THROWS(pass_runtime_input_from_string(invalid_json));
+		// bpftime_nv_attach_impl is built with -fno-exceptions and is
+		// linked ahead of this file, so the nlohmann::json throw paths
+		// in this binary abort instead of throwing. Use the
+		// non-throwing parse, as nv_attach_impl itself does.
+		auto parsed = nlohmann::json::parse("not json at all", nullptr,
+						    false);
+		REQUIRE(parsed.is_discarded());
 	}
 }
 

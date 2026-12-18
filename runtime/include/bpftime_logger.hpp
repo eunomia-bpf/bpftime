@@ -175,6 +175,8 @@ inline void bpftime_set_logger(const std::string &target) noexcept
 	auto logger = std::make_shared<spdlog::logger>(
 		logger_target == "console" ? "stderr" : "bpftime_logger",
 		std::move(sink));
+	// Inert while spdlog is built with SPDLOG_NO_EXCEPTIONS: spdlog then
+	// never calls the error handler. Kept for builds with exceptions on.
 	std::weak_ptr<spdlog::logger> weak_logger = logger;
 	logger->set_error_handler([weak_logger](const std::string &) {
 		if (auto failed_logger = weak_logger.lock())
