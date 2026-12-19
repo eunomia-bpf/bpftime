@@ -450,13 +450,11 @@ int bpftime_shm::attach_perf_to_bpf_at(int fd, int perf_fd, int bpf_fd,
 {
 	if (!is_perf_fd(perf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
 	if (!is_prog_fd(bpf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a prog fd", bpf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
 	return set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(fd, bpf_link_handler(bpf_fd, perf_fd,

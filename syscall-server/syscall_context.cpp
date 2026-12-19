@@ -1417,8 +1417,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				     .attach_perf_to_bpf_at(
 					     reserved_fd, target_fd, prog_fd,
 					     cookie);
-			if (id < 0)
+			if (id < 0) {
 				orig_close_fn(reserved_fd);
+				errno = -id;
+				return -1;
+			}
 		} else if (id < 0) {
 			orig_close_fn(reserved_fd);
 		}
@@ -1631,8 +1634,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		int id = bpftime::shm_holder.global_shared_memory
 			 .attach_perf_to_bpf_at(reserved_fd, target_fd,
 						prog_fd, {});
-		if (id < 0)
+		if (id < 0) {
 			orig_close_fn(reserved_fd);
+			errno = -id;
+			return -1;
+		}
 		SPDLOG_DEBUG("Created attach {}", id);
 		return id;
 	}
