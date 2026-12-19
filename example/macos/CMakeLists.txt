@@ -39,11 +39,11 @@ if(APPLE)
   set_target_properties(macos_preload_victim PROPERTIES
     BUILD_RPATH "$<TARGET_FILE_DIR:bpftime_macos_demo_target>")
   add_executable(macos_preload_driver preload_driver.cpp)
-  target_link_libraries(macos_preload_driver PRIVATE runtime)
+  target_link_libraries(macos_preload_driver PRIVATE runtime
+    bpftime_macos_demo_target)
   if(BPFTIME_ENABLE_UNIT_TESTING)
     add_test(NAME macos_preload_constructor COMMAND macos_preload_driver
-      $<TARGET_FILE:bpftime-agent> $<TARGET_FILE:macos_preload_victim>
-      $<TARGET_FILE:bpftime_macos_demo_target> 100)
+      $<TARGET_FILE:bpftime-agent> $<TARGET_FILE:macos_preload_victim>)
     set_tests_properties(macos_preload_constructor PROPERTIES TIMEOUT 60)
   endif()
 endif()
