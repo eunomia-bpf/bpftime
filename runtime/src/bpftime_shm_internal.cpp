@@ -128,7 +128,18 @@ static __attribute__((destructor(101))) void __destruct_shm()
 // not linked, and standalone slot allocation is then a plain handler-table
 // scan. When present, standalone allocation skips live epoll numbers so a
 // handler slot is never handed out on top of a local epoll.
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__APPLE__)
+// Mach-O has no weak undefined references: a plain weak declaration stays a
+// hard undefined symbol and the Darwin link fails when local_epoll is not
+// linked in. Ship a weak fallback definition instead; a strong definition
+// from a linked local epoll companion overrides it, keeping the same
+// semantics as the ELF weak reference below.
+__attribute__((weak)) int bpftime_is_epoll_handler(int fd)
+{
+	return 0;
+}
+#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
+#elif defined(__GNUC__) || defined(__clang__)
 __attribute__((weak)) int bpftime_is_epoll_handler(int fd);
 #define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
 #endif
