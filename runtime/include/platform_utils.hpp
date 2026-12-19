@@ -38,7 +38,7 @@ int bpftime_get_current_cpu();
 int bpftime_possible_cpus();
 int bpftime_vcpu_slot_count();
 int bpftime_claim_or_get_async_slot() noexcept;
-uint8_t &bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
+uint8_t *bpftime_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
 bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
 void bpftime_leave_bpf_exec() noexcept;
 

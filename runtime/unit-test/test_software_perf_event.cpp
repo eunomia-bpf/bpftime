@@ -887,11 +887,7 @@ TEST_CASE("perf_sample_override routes fsbase, synthetic task_struct, stack snap
 					  fake_stack,
 					  sizeof(fake_stack),
 					  nullptr };
-	struct ov_guard {
-		const bpftime::perf_sample_override *prev;
-		~ov_guard() { bpftime::current_perf_sample_override = prev; }
-	} guard{ bpftime::current_perf_sample_override };
-	bpftime::current_perf_sample_override = &ov;
+	bpftime::scoped_perf_sample_override guard(&ov);
 
 	const uint64_t task_ptr = bpftime_get_current_task(0, 0, 0, 0, 0);
 	REQUIRE(task_ptr != 0);
@@ -986,11 +982,10 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 		  .max_ents = 3 });
 	REQUIRE(map_fd >= 0);
 
-	// Test helper calls through a real instantiated eBPF program under
-	// current_perf_sample_override:
-	//   [0] = bpf_probe_write_user(&collector_word, &src, 8) -> must be -EPERM
-	//   [1] = bpf_probe_read_kernel(&tmp, 8, 0x1000)         -> must be -EFAULT
-	//   [2] = bpf_probe_read_kernel(&tmp, 8, fake_sp)        -> reads stack snapshot
+	// a real instantiated eBPF program under the perf-sample override:
+	//   [0] bpf_probe_write_user(&collector_word, &src, 8) -> -EPERM
+	//   [1] bpf_probe_read_kernel(&tmp, 8, 0x1000) -> -EFAULT
+	//   [2] bpf_probe_read_kernel(&tmp, 8, fake_sp) -> stack snapshot
 	uint64_t collector_word = 0x1122334455667788ULL;
 	const uint64_t target_word = 0xdeadbeefcafebabeULL;
 	const uint64_t fake_sp = 0x7fff20000000ULL;
@@ -1052,10 +1047,10 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 		reinterpret_cast<const uint8_t *>(&target_word),
 		sizeof(target_word), nullptr
 	};
-	bpftime::current_perf_sample_override = &ov;
+	bpftime::set_current_perf_sample_override(&ov);
 	uint64_t ret = 0;
 	REQUIRE(prog->bpftime_prog_exec(nullptr, 0, &ret) == 0);
-	bpftime::current_perf_sample_override = nullptr;
+	bpftime::set_current_perf_sample_override(nullptr);
 
 	auto val = [&](uint32_t k) {
 		return *static_cast<const int64_t *>(
