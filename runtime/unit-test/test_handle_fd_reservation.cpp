@@ -8,9 +8,8 @@
  *   - carry FD_CLOEXEC so handles never leak across execve,
  *   - return an fd >= 3 even when a standard descriptor is closed,
  *   - never leave a /tmp/bpftime-mock.* dentry behind.
- * BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on purpose so its
- * emulated handle's fstat() stays distinguishable from a kernel anonymous
- * inode or a rejected syscall.
+ * BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on purpose; see the
+ * fstat() contract in test_system_analysis_ptregs.cpp.
  */
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
@@ -225,10 +224,12 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 					   sizeof(attr)) == -1);
 	}
 
-	// BPF_RAW_TRACEPOINT_OPEN is intentionally not converted to /dev/null:
-	// its emulated handle must back an unlinked regular file so fstat()
-	// distinguishes it from a kernel anonymous inode or a rejected syscall,
-	// so this one path keeps using create_unlinked_mock_fd().
+	// BPF_RAW_TRACEPOINT_OPEN is intentionally not covered here and not
+	// converted to /dev/null: its emulated handle must back an unlinked
+	// regular file so fstat() distinguishes it from a kernel anonymous
+	// inode or a rejected syscall. That contract is asserted in
+	// test_system_analysis_ptregs.cpp, which keeps using
+	// create_unlinked_mock_fd() for this one path.
 
 	const auto after = snapshot_mock_tmp_entries();
 	for (const auto &name : after) {

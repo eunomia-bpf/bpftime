@@ -79,7 +79,9 @@ set(TEST_SOURCES
     ../syscall-server/local_epoll.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp
+    test_synthetic_kallsyms.cpp
     test_mocked_file_fd.cpp
+    test_system_analysis_ptregs.cpp
     test_handle_fd_reservation.cpp
     test_attach_failures.cpp
     test_memfd_create.cpp
