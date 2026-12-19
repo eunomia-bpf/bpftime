@@ -50,6 +50,7 @@ TEST_CASE("Trap backend: uprobe attach and revert")
 	REQUIRE(__trap_test_simple_add(2333, 6666) == 2333 * 2 + 6666);
 	REQUIRE(cap1.hits == 1);
 	REQUIRE(cap1.a == 2333);
+	REQUIRE(cap1.b == 6666);
 	int id2 = man.create_uprobe_at(func_addr, std::ref(cap2));
 	REQUIRE(id2 >= 0);
 	REQUIRE(id2 != id1);
@@ -57,6 +58,7 @@ TEST_CASE("Trap backend: uprobe attach and revert")
 	REQUIRE(cap1.hits == 2);
 	REQUIRE(cap2.hits == 1);
 	REQUIRE(cap2.a == 2333);
+	REQUIRE(cap2.b == 6666);
 	SECTION("Revert by id")
 	{
 		REQUIRE(man.detach_by_id(id1) == 0);
@@ -122,6 +124,7 @@ TEST_CASE("Trap backend: mixed uprobe and uretprobe")
 	REQUIRE(entry.hits == 1);
 	REQUIRE(exit_cb.hits == 1);
 	REQUIRE(entry.a == i);
+	REQUIRE(entry.b == j);
 	REQUIRE(exit_cb.rc == dummy);
 	int count = 0;
 	man.iterate_attaches([&](int id, const void *addr, int ty) {

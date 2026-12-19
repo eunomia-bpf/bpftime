@@ -54,6 +54,7 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 	uint64_t ret = __test_simple_add(2333, 6666);
 	REQUIRE(cap1.hits == 1);
 	REQUIRE(cap1.a == 2333);
+	REQUIRE(cap1.b == 6666);
 	REQUIRE(ret == 2333 * 2 + 6666);
 
 	int id2 = man.create_uprobe_at(func_addr,
@@ -63,6 +64,7 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 	REQUIRE(cap1.hits == 2);
 	REQUIRE(cap2.hits == 1);
 	REQUIRE(cap2.a == 2333);
+	REQUIRE(cap2.b == 6666);
 	REQUIRE(ret == 2333 * 2 + 6666);
 
 	SECTION("Revert by id")
@@ -138,5 +140,6 @@ TEST_CASE("Test the mix usage of uprobe and uretprobe")
 	REQUIRE(entry.hits == 1);
 	REQUIRE(exit_cb.hits == 1);
 	REQUIRE(entry.a == i);
+	REQUIRE(entry.b == j);
 	REQUIRE(exit_cb.rc == dummy);
 }
