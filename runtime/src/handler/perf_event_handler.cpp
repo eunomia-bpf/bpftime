@@ -101,7 +101,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int pid, int32_t tracepoint_id,
 	boost::interprocess::managed_shared_memory &mem)
-	: type(PERF_TYPE_TRACEPOINT),
+	: type(static_cast<int>(bpf_event_type::PERF_TYPE_TRACEPOINT)),
 	  data(tracepoint_perf_event_data{ .pid = pid,
 					   .tracepoint_id = tracepoint_id })
 {
@@ -110,7 +110,7 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int cpu, int32_t sample_type, int64_t config,
 	boost::interprocess::managed_shared_memory &mem)
-	: type(PERF_TYPE_SOFTWARE),
+	: type(static_cast<int>(bpf_event_type::PERF_TYPE_SOFTWARE)),
 	  data(boost::interprocess::make_managed_unique_ptr(
 		  mem.construct<software_perf_event_data>(
 			  boost::interprocess::anonymous_instance)(
