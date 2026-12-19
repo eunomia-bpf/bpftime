@@ -126,7 +126,7 @@ class RedisBenchmark:
             
             # Start Redis with the BPFtime extension
             cmd = [
-                "AGENT_SO=build/runtime/agent/libbpftime-agent.so",
+                "AGENT_SO=build/agent/libbpftime-agent.so",
                 "LD_PRELOAD=build/runtime/agent-transformer/libbpftime-agent-transformer.so",
                 str(REDIS_SERVER),
                 str(self.base_dir / "redis.conf")

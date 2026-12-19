@@ -84,6 +84,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
+- **2026-12-18: move `agent/` out of `runtime/` to a top-level directory inside the same repository, symmetric with top-level `syscall-server/`, with no new flags**
+
+  > runtime/agent/（1,253 行）：与顶层 syscall-server/ 对称升到顶层 agent/，这样 runtime/ 就只剩下两端共用的共享内存 + 纯用户态 map + helper + handler 极简底座。立刻做.
+
+  - **Single-repository top-level move, exact `syscall-server/` convention**: `runtime/agent/` moves to top-level `agent/` via `git mv` (full rename history) inside the same repository, mirroring the earlier `runtime/syscall-server/` move. The build target name `bpftime-agent`, the output `libbpftime-agent.so`, the exported-symbol version script, and the `~/.bpftime` install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/agent/` to `build/agent/`.
+  - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(agent)` under the existing unconditional build flow, and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added. Relative include directories are adjusted for the new depth only (`../runtime/include`, `../third_party/`).
+  - **Boundary preserved, zero hot-path change**: `agent/agent.cpp`, `process_filter.hpp`, and `agent.version` are byte-identical pure renames; the agent still links the `runtime` target in one direction and gains no new dependency. Only build wiring, build-tree path strings (CLI lookup, workflows, scripts, benchmark/example configs), workflow path filters (`agent/**` listed next to `syscall-server/**`), and documentation paths change; `runtime/` now holds only the shared-memory, userspace map, helper, and handler base used by both the agent and the syscall server.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
