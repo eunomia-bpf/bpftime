@@ -21,12 +21,12 @@ class ringbuf {
 		boost::interprocess::managed_shared_memory::segment_manager>;
 	using buf_vec = boost::interprocess::vector<char, vec_allocator>;
 	uint32_t max_ent;
-	uint32_t mask() const noexcept { return max_ent - 1; }
 	boost::interprocess::offset_ptr<unsigned long> consumer_pos;
 	boost::interprocess::offset_ptr<unsigned long> producer_pos;
 	boost::interprocess::offset_ptr<uint8_t> data;
 	// Self-healing robust mutex: a producer killed mid-reserve recovers via
-	// EOWNERDEAD without poisoning the ring.
+	// EOWNERDEAD without poisoning the ring. The header/position protocol
+	// itself runs in the no_std Rust runtime crate (runtime/src/ringbuf.rs).
 	mutable robust_shm_recovering_mutex reserve_lock;
 	buf_vec raw_buffer;
 

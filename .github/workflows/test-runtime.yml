@@ -97,6 +97,10 @@ jobs:
             -e '/^metalink=/d' -e '/^mirrorlist=/d' /etc/yum.repos.d/*.repo
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |

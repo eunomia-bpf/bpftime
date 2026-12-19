@@ -136,6 +136,56 @@ target_link_libraries(${PROJECT_NAME}
   bpftime_base_attach_impl
 )
 
+# ---------------------------------------------------------------------------
+# Panic-free no_std Rust runtime crate (Cargo.toml at this directory's
+# root). Zero external crates, so the build is fully offline. A link-time
+# gate (check_symbols.py) fails the build if the archive ever pulls in
+# panics, the allocator, exceptions, unwinding or abort. Cross-compilation
+# selects the matching rustc target triple.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+
+set(RUST_RUNTIME_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUST_RUNTIME_CARGO_TARGET_ARGS "")
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUST_RUNTIME_TARGET_TRIPLE aarch64-unknown-linux-gnu)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+    set(RUST_RUNTIME_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
+  endif()
+  if(DEFINED RUST_RUNTIME_TARGET_TRIPLE)
+    set(RUST_RUNTIME_CARGO_TARGET_ARGS --target ${RUST_RUNTIME_TARGET_TRIPLE})
+    set(RUST_RUNTIME_ARCHIVE
+      ${RUST_RUNTIME_TARGET_DIR}/${RUST_RUNTIME_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
+  endif()
+endif()
+if(NOT DEFINED RUST_RUNTIME_ARCHIVE)
+  set(RUST_RUNTIME_ARCHIVE ${RUST_RUNTIME_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+
+file(GLOB RUST_RUNTIME_SOURCES CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.rs)
+
+add_custom_command(
+  OUTPUT ${RUST_RUNTIME_ARCHIVE}
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline
+          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
+          --target-dir ${RUST_RUNTIME_TARGET_DIR}
+          ${RUST_RUNTIME_CARGO_TARGET_ARGS}
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py ${RUST_RUNTIME_ARCHIVE}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml ${RUST_RUNTIME_SOURCES}
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  COMMENT "Building panic-free no_std Rust runtime (libbpftime_runtime_rs.a)"
+  VERBATIM
+  USES_TERMINAL
+)
+add_custom_target(bpftime_runtime_rs_build DEPENDS ${RUST_RUNTIME_ARCHIVE})
+
+add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
+set_target_properties(bpftime_runtime_rs PROPERTIES
+  IMPORTED_LOCATION ${RUST_RUNTIME_ARCHIVE})
+add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
+
+target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_runtime_rs)
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
 
