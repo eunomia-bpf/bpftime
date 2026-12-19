@@ -1316,4 +1316,55 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	perf->write_lock.unlock();
 }
 
+TEST_CASE("Software perf event drain_next uses caller buffer and handles -ENOSPC and wrap",
+	  "[perf_event][software_perf_event]")
+{
+	const std::string name =
+		"PerfDrainNextTestShm-" + std::to_string(getpid());
+	shm_remove remover{ std::string(name) };
+	boost::interprocess::managed_shared_memory shm(
+		boost::interprocess::create_only, name.c_str(),
+		4 * 1024 * 1024);
+	auto *perf = shm.construct<bpftime::software_perf_event_data>("perf")(
+		0, 0, 0, shm);
+	REQUIRE(perf != nullptr);
+
+	size_t len = 99;
+	REQUIRE(perf->drain_next(nullptr, 16, &len) == -EINVAL);
+	REQUIRE(len == 0);
+	REQUIRE(perf->drain_next(nullptr, 0, &len) == 0);
+	REQUIRE(len == 0);
+
+	const size_t ring_size = static_cast<size_t>(getpagesize());
+	REQUIRE(perf->ensure_mmap_buffer(ring_size * 2) != nullptr);
+	REQUIRE(perf->drain_next(nullptr, 0, &len) == 0);
+
+	// Push and drain enough records to wrap across the end of the ring.
+	const size_t expected_sz = aligned_perf_record_size(sizeof(event_payload));
+	const int wrap_idx = static_cast<int>(ring_size / expected_sz);
+	std::array<uint8_t, 64> buf{};
+	REQUIRE(buf.size() >= expected_sz);
+	for (int i = 0; i < wrap_idx + 4; ++i) {
+		event_payload in{ 7, i };
+		REQUIRE(perf->output_data(&in, sizeof(in)) == 0);
+		if (i == 0 || i == wrap_idx) {
+			REQUIRE(perf->drain_next(nullptr, 0, &len) == -ENOSPC);
+			REQUIRE(len == expected_sz);
+			REQUIRE(perf->drain_next(buf.data(), expected_sz - 1,
+						 &len) == -ENOSPC);
+			REQUIRE(len == expected_sz);
+			REQUIRE(perf->has_data());
+		}
+		REQUIRE(perf->drain_next(buf.data(), buf.size(), &len) == 1);
+		REQUIRE(len == expected_sz);
+		event_payload out{};
+		memcpy(&out, buf.data() + sizeof(bpftime::perf_sample_raw),
+		       sizeof(out));
+		REQUIRE(out.producer == 7);
+		REQUIRE(out.sequence == i);
+	}
+	REQUIRE(perf->drain_next(buf.data(), buf.size(), &len) == 0);
+	REQUIRE(len == 0);
+}
+
 #endif
