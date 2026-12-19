@@ -273,6 +273,8 @@ void syscall_context::load_config_from_env()
 }
 
 #if __linux__
+extern "C" uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t,
+						 uint64_t, uint64_t) noexcept;
 namespace {
 // Rootless synthetic id of syscalls/sys_enter_bpf (rootless_synthetic_id_for_event).
 constexpr int32_t SYS_ENTER_BPF_SYNTHETIC_ID =
@@ -337,8 +339,10 @@ bool is_sys_enter_bpf_perf_event(int perf_fd) noexcept
 	       tp->tracepoint_id == SYS_ENTER_BPF_SYNTHETIC_ID;
 }
 
-// Runs one attached analysis program with the kernel tracepoint context.
-void run_analysis_program(const analysis_attach_entry &entry) noexcept
+// Runs one attached analysis program with the context the kernel tracepoint
+// builds for the bpf(cmd, attr, size) call being emulated.
+void run_analysis_program(const analysis_attach_entry &entry, int cmd,
+			  const union bpf_attr *attr, size_t size) noexcept
 {
 	const auto *handler = std::get_if<bpftime::bpf_prog_handler>(
 		&bpftime::shm_holder.global_shared_memory.get_handler(
@@ -356,25 +360,35 @@ void run_analysis_program(const analysis_attach_entry &entry) noexcept
 	uint64_t retval = 0;
 	if (entry.kind == analysis_event_kind::sys_enter_bpf_tracepoint) {
 		tracepoint_sys_enter_context tp{};
+		// common_pid is the kernel task pid, i.e. the calling thread id.
+		tp.common_pid = static_cast<int>(static_cast<uint32_t>(
+			bpftime_get_current_pid_tgid(0, 0, 0, 0, 0)));
 		tp.syscall_id = __NR_bpf;
+		tp.args[0] = static_cast<unsigned long>(cmd);
+		tp.args[1] = reinterpret_cast<uintptr_t>(attr);
+		tp.args[2] = size;
 		(void)prog.bpftime_prog_exec(&tp, sizeof(tp), &retval);
 	} else {
 		raw_tracepoint_context raw{ {
-			bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_PTREGS_OFFSET, 0 } };
+			bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_PTREGS_OFFSET, __NR_bpf } };
 		(void)prog.bpftime_prog_exec(&raw, sizeof(raw), &retval);
 	}
 	bpftime::current_thread_bpf_cookie.reset();
 }
 
-void fire_analysis_tracepoints() noexcept
+void fire_analysis_tracepoints(int cmd, const union bpf_attr *attr,
+			       size_t size) noexcept
 {
 	for (const auto &entry : analysis_attaches)
 		if (entry.handle_fd >= 0)
-			run_analysis_program(entry);
+			run_analysis_program(entry, cmd, attr, size);
 }
 } // namespace
 #else
-static inline void fire_analysis_tracepoints() noexcept {}
+static inline void fire_analysis_tracepoints(int, const union bpf_attr *,
+					     size_t) noexcept
+{
+}
 static inline void forget_analysis_attach(int) noexcept {}
 #endif
 bool syscall_context::mock_enabled_for_current_thread() const noexcept
@@ -1023,8 +1037,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
 		if (value_ptr == nullptr)
 			return -1;
-		// Fire attached analysis bytecode before copying the value out.
-		fire_analysis_tracepoints();
+		// Fire attached sys_enter analysis bytecode before copying the
+		// value out. Only lookups fire, as the replaced map completion
+		// did: the analysis request/response round trip needs no other
+		// command, and firing on every bpf() would re-run it needlessly.
+		fire_analysis_tracepoints(cmd, attr, size);
 		memcpy((void *)(uintptr_t)attr->value, value_ptr,
 		       bpftime_map_value_size_from_syscall(attr->map_fd));
 		return 0;
@@ -1386,12 +1403,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		} else if (id < 0) {
 			orig_close_fn(reserved_fd);
 		}
+		// Register under the fd returned to the caller: the fallback
+		// path closed reserved_fd and created the link under a new id.
 		if (id >= 0 && is_sys_enter_bpf_perf_event(target_fd) &&
 		    !register_analysis_attach(
-			    reserved_fd, prog_fd,
+			    id, prog_fd,
 			    attr->link_create.perf_event.bpf_cookie,
 			    analysis_event_kind::sys_enter_bpf_tracepoint)) {
-			handle_close(reserved_fd); errno = ENOSPC; return -1;
+			handle_close(id); errno = ENOSPC; return -1;
 		}
 		return id;
 	}

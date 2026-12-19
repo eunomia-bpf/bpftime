@@ -151,6 +151,24 @@ insn_vec build_mem152(int map_fd)
 		BPF_EXIT_INSN(),
 	};
 }
+
+// Copies 8-byte context fields (ctx offset -> value slot i) into the map value.
+insn_vec build_ctx_copy(int map_fd, std::initializer_list<int16_t> ctx_offsets)
+{
+	insn_vec code{
+		BPF_MOV64_REG(BPF_REG_6, BPF_REG_1), BPF_LD_MAP_FD(BPF_REG_1, map_fd), BPF_MOV64_REG(BPF_REG_2, BPF_REG_10), BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, -4),
+		BPF_ST_MEM(BPF_W, BPF_REG_2, 0, 0), BPF_EMIT_CALL(BPF_FUNC_map_lookup_elem), BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, (int16_t)(2 * ctx_offsets.size())),
+	};
+	int16_t slot = 0;
+	for (int16_t off : ctx_offsets) {
+		code.push_back(BPF_LDX_MEM(BPF_DW, BPF_REG_7, BPF_REG_6, off));
+		code.push_back(BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_7, slot));
+		slot += 8;
+	}
+	code.push_back(BPF_MOV64_IMM(BPF_REG_0, 0));
+	code.push_back(BPF_EXIT_INSN());
+	return code;
+}
 } // namespace
 
 TEST_CASE("generic system-analysis primitives serve both released layouts",
@@ -158,6 +176,8 @@ TEST_CASE("generic system-analysis primitives serve both released layouts",
 {
 	shm_test_fixture fixture;
 	syscall_context ctx;
+	// Start the session first: its reset would drop maps created below.
+	ctx.try_startup();
 	auto probe_read = [](void *d, size_t n, uint64_t a) { return bpftime_probe_read(reinterpret_cast<uint64_t>(d), n, a, 0, 0); };
 	// Canonical task window, entry-stack slot, and -EFAULT at both edges.
 	const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
@@ -211,6 +231,41 @@ TEST_CASE("generic system-analysis primitives serve both released layouts",
 	uint32_t off = ((insn >> 10) & 0xfffU) * 8U;
 #endif
 	REQUIRE(off == static_cast<uint32_t>(bpftime_get_current_task_tpbase_offset()));
+	REQUIRE(ctx.handle_close(link_fd) == 0);
+}
+
+TEST_CASE("sys_enter contexts carry the emulated bpf() call",
+	  "[syscall-server][system-analysis]")
+{
+	shm_test_fixture fixture;
+	syscall_context ctx;
+	// Start the session first: its reset would drop maps created below.
+	ctx.try_startup();
+	struct slots { uint64_t v[18]; } request{};
+	// raw_tracepoint/sys_enter: args[0] = pt_regs, args[1] = syscall nr.
+	int raw_map = create_analysis_map(sizeof(slots));
+	int handle = open_raw_tracepoint(ctx, load_prog(ctx, build_ctx_copy(raw_map, { 0, 8 }), BPF_PROG_TYPE_RAW_TRACEPOINT), "sys_enter");
+	REQUIRE(handle >= 0);
+	slots raw = run_analysis(ctx, raw_map, request);
+	REQUIRE(raw.v[0] == bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_PTREGS_OFFSET);
+	REQUIRE(raw.v[1] == (uint64_t)__NR_bpf);
+	REQUIRE(ctx.handle_close(handle) == 0);
+	// tracepoint/syscalls/sys_enter_bpf: common_pid, nr, (cmd, attr, size).
+	int tp_map = create_analysis_map(sizeof(slots));
+	int perf_fd = bpftime_tracepoint_create(-1, -1, SYS_ENTER_BPF_SYNTHETIC_ID);
+	REQUIRE(perf_fd >= 0);
+	union bpf_attr link_attr {};
+	link_attr.link_create.prog_fd = static_cast<uint32_t>(load_prog(ctx, build_ctx_copy(tp_map, { 0, 8, 16, 24, 32 }), BPF_PROG_TYPE_TRACEPOINT));
+	link_attr.link_create.target_fd = static_cast<uint32_t>(perf_fd);
+	link_attr.link_create.attach_type = BPF_PERF_EVENT;
+	int link_fd = ctx.handle_sysbpf(BPF_LINK_CREATE, &link_attr, sizeof(link_attr));
+	REQUIRE(link_fd >= 0);
+	slots tp = run_analysis(ctx, tp_map, request);
+	REQUIRE((tp.v[0] >> 32) == static_cast<uint64_t>(syscall(SYS_gettid)));
+	REQUIRE(tp.v[1] == (uint64_t)__NR_bpf);
+	REQUIRE(tp.v[2] == (uint64_t)BPF_MAP_LOOKUP_ELEM);
+	REQUIRE(tp.v[3] != 0); // the caller's bpf_attr pointer
+	REQUIRE(tp.v[4] == sizeof(union bpf_attr));
 	REQUIRE(ctx.handle_close(link_fd) == 0);
 }
 #endif

@@ -414,6 +414,28 @@ synthetic_kernel_probe_read(void *dst, uintptr_t addr, size_t size) noexcept
 	}
 	return 0;
 }
+
+// *_str over the synthetic windows, never dereferencing them: length with the
+// NUL (truncated to size), or -EFAULT with dst zeroed when the string leaves
+// them. 0 (never a valid length) when addr is not synthetic.
+static int64_t synthetic_kernel_probe_read_str(char *dst, uintptr_t addr,
+					       size_t size) noexcept
+{
+	for (size_t i = 0; i < size; i++) {
+		const int64_t served =
+			synthetic_kernel_probe_read(dst + i, addr + i, 1);
+		if (served == 1 && i == 0)
+			return 0;
+		if (served != 0) {
+			memset(dst, 0, size);
+			return -EFAULT;
+		}
+		if (dst[i] == '\0')
+			return (int64_t)i + 1;
+	}
+	dst[size - 1] = '\0';
+	return (int64_t)size;
+}
 #endif
 
 int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
@@ -1088,6 +1110,20 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 }
 
+// BTF task pointers are loaded directly by programs, so return the host-mapped
+// backing of the synthetic task window instead of its unmapped address.
+uint64_t bpftime_get_current_task_btf(uint64_t, uint64_t, uint64_t, uint64_t,
+				      uint64_t) noexcept
+{
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	if (bpftime_get_current_task(0, 0, 0, 0, 0) == 0)
+		return 0;
+	return (uint64_t)(uintptr_t)bpftime_current_synthetic_task_base;
+#else
+	return 0;
+#endif
+}
+
 uint64_t bpf_get_current_uid_gid(uint64_t, uint64_t, uint64_t, uint64_t,
 				 uint64_t) noexcept
 {
@@ -1358,6 +1394,12 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 
 	auto dst = (char *)(uintptr_t)buf;
 	auto src = (const char *)(uintptr_t)ptr;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	if (int64_t served = synthetic_kernel_probe_read_str(
+		    dst, static_cast<uintptr_t>(ptr), (size_t)bufsz);
+	    served != 0)
+		return served;
+#endif
 #ifndef ENABLE_PROBE_READ_CHECK
 #if __linux__
 	if (const auto *ov = bpftime::current_perf_sample_override;
@@ -2669,7 +2711,7 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		{ BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid },
 		{ BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid },
 		{ BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task },
-		{ BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task },
+		{ BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task_btf },
 		{ BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm },
 		{ BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return },
 		{ BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp },

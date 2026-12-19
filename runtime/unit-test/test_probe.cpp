@@ -428,6 +428,29 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
+extern "C" uint64_t bpftime_get_current_task_btf(uint64_t, uint64_t, uint64_t,
+	uint64_t, uint64_t);
+
+TEST_CASE("Synthetic task window serves string reads and BTF task loads")
+{
+	const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
+	REQUIRE(task == bpftime::SYNTHETIC_CURRENT_TASK_ADDR);
+	const uint64_t slot = task + bpftime_get_current_task_tpbase_offset();
+	char raw[8] = {}, str[8];
+	REQUIRE(bpftime_probe_read(reinterpret_cast<uint64_t>(raw), sizeof(raw), slot, 0, 0) == 0);
+	const size_t len = strnlen(raw, sizeof(raw) - 1);
+	memset(str, 'x', sizeof(str));
+	REQUIRE(bpf_probe_read_str(reinterpret_cast<uint64_t>(str), sizeof(str), slot, 0, 0) == (int64_t)len + 1);
+	REQUIRE((memcmp(str, raw, len) == 0 && str[len] == '\0'));
+	// Zero-filled entry stack is an empty string.
+	REQUIRE(bpf_probe_read_str(reinterpret_cast<uint64_t>(str), sizeof(str), bpftime::SYNTHETIC_TASK_STACK_ADDR, 0, 0) == 1);
+	REQUIRE(str[0] == '\0');
+	// BTF task pointers are loaded directly, so they must be host-mapped.
+	const auto *btf_task = reinterpret_cast<const char *>(bpftime_get_current_task_btf(0, 0, 0, 0, 0));
+	REQUIRE(btf_task != nullptr);
+	REQUIRE(memcmp(btf_task + (slot - task), raw, sizeof(raw)) == 0);
+}
+
 TEST_CASE("Task identity fields match the cached helper across threads and fork", "[task-identity]")
 {
 	struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
