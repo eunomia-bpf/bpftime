@@ -23,6 +23,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Behavior preserved, XDP helpers stay in the runtime**: the two generic userspace function (ufunc) helpers (IDs 1000 and 1001, used by `example/hotpatch/redis`) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The XDP helpers `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` stay in `runtime/src/bpf_helper.cpp`, and the userspace `xdp_md` layout becomes a file-local struct next to them, byte-identical to `example/xdp-counter/userspace_xdp.h`.
   - **Example ownership**: only the context header sits next to the userspace XDP example that documents the layout. No unbuilt copy of the ufunc helper group is kept, because the runtime still registers it (unlike the io_uring helpers moved in #1209, which the runtime no longer registers). After the change `runtime/` contains no `extension/` directory.
 
+- **2026-12-19: place the moved ELF object loader under the existing `tools/` directory, not a new top-level `object/`** (#1405).
+
+  > 这个不要 top level，你看看放在哪里合适。
+
+  - **No new top-level directory**: the 2026-12-15 rule forbidding new top-level files and directories stays in force. The ELF loader still leaves `runtime/` per the 2026-12-18 "拆出去" decision, but its destination is `tools/object/`, an existing top-level directory that already holds the loader's userspace consumers (`bpftimetool`, the CLI, and the AOT tool).
+  - **Wiring moves with it**: `tools/CMakeLists.txt` adds `object/` under the existing `BPFTIME_BUILD_WITH_LIBBPF` gate before its other subdirectories, the root `CMakeLists.txt` no longer adds it, and the relative build-interface include paths gain one depth level. The `bpftime-object` target name, public include directory, and every consumer link line are unchanged, and no CMake option, environment variable, or flag is added.
+
 - **2026-12-18: move the `runtime/object/` ELF object loader to a top-level `object/` directory with no new flags**.
 
   > runtime/object/ ELF 对象加载器（3 文件，285 行）... 这个也拆出去

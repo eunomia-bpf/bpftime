@@ -209,13 +209,6 @@ add_subdirectory(vm)
 
 add_subdirectory(attach)
 
-# Standalone ELF object loader. It stays outside runtime/ so the injected
-# agent core and the runtime target never pull libelf/libbpf; consumers link
-# the bpftime-object target explicitly.
-if(BPFTIME_BUILD_WITH_LIBBPF)
-  add_subdirectory(object)
-endif()
-
 add_subdirectory(runtime)
 
 # The syscall server is a top-level component: it links the `runtime`
