@@ -38,11 +38,28 @@ static_assert(sizeof(bpftime_task_struct) == 128 &&
 // its deepest written offset (a few pages on ordinary kernels).
 constexpr size_t kTaskStorageSize = 65536;
 
-// One fixed slot per thread, drawn from one pre-zeroed .bss pool. The task
-// region starts at offset 128, so the freelist link never overlays task data.
+// One fixed slot per thread from a pre-zeroed .bss pool: a 128 B hot-state
+// header, then the task region at offset 128 (no freelist-link overlap).
 struct alignas(64) bpftime_thread_ctx {
+	enum : uint8_t {
+		FLAG_HAS_COOKIE = 1u << 0,
+		FLAG_HAS_TAIL_RET = 1u << 1,
+		FLAG_VCPU_LEASED = 1u << 2,
+		FLAG_PREFER_ASYNC = 1u << 3,
+		FLAG_ASYNC_TC_DIRTY = 1u << 4,
+		FLAG_HAS_EXEC_CTX = 1u << 5,
+	};
 	uint32_t next_free; // lock-free freelist link, relaxed atomics
-	uint8_t header_pad[124];
+	uint8_t flags;
+	uint8_t header_pad0[3];
+	uint64_t bpf_cookie, tail_call_ret, prng_state, cached_host_identity;
+	int64_t cached_tid; // 0 = unresolved on both platforms
+	uint32_t tail_call_depth;
+	// Zero is unset; platform_utils stores these as value + 1.
+	int32_t bpf_cpu, real_cpu, async_slot;
+	uint32_t async_hint;
+	uint8_t async_tc_hits[16];
+	uint8_t header_pad[44]; // header ends at 128 bytes
 	// Host BTF readable: pid/tgid and the thread pointer are written at
 	// the resolved host task_struct offsets, matching the host BTF served
 	// to CO-RE programs. Host BTF absent: bpftime_task_struct is overlaid
@@ -51,12 +68,20 @@ struct alignas(64) bpftime_thread_ctx {
 		bpftime_task_struct synthetic;
 		uint8_t task_bytes[kTaskStorageSize];
 	} task;
+	// Cold per-thread state, kept out of the hot 128 B header.
+	const void *exec_ctx_ptr;
+	size_t exec_ctx_size;
+	const void *perf_override;
+	uintptr_t async_ti_lo, async_ti_hi;
+	uint32_t async_ti_gen;
+	int32_t async_ti_pid, async_ti_tid;
+	uint8_t async_ti_vma_failed, async_ti_in_push;
 };
-static_assert(sizeof(bpftime_thread_ctx) == 128 + kTaskStorageSize &&
+static_assert(offsetof(bpftime_thread_ctx, next_free) == 0 &&
+	      offsetof(bpftime_thread_ctx, task) == 128 &&
 	      std::is_trivially_destructible_v<bpftime_thread_ctx> &&
 	      std::is_trivially_copyable_v<bpftime_thread_ctx> &&
-	      std::is_standard_layout_v<bpftime_thread_ctx> &&
-	      offsetof(bpftime_thread_ctx, task) == 128);
+	      std::is_standard_layout_v<bpftime_thread_ctx>);
 #if defined(__linux__)
 #define BPFTIME_IE_TLS __attribute__((tls_model("initial-exec")))
 #else
@@ -65,6 +90,7 @@ static_assert(sizeof(bpftime_thread_ctx) == 128 + kTaskStorageSize &&
 // The guard stays outside the pool so fail-open binding keeps hook -> libc ->
 // hook reentrancy protection.
 extern thread_local bpftime_thread_ctx *g_thread_ctx BPFTIME_IE_TLS;
+extern thread_local uint32_t g_thread_ctx_reentry BPFTIME_IE_TLS;
 #undef BPFTIME_IE_TLS
 // Hot path: one initial-exec TLS load and two compares; nullptr while unbound,
 // during teardown (sentinel 1) and after fail open.
@@ -95,6 +121,88 @@ bpftime_resolve_current_task_btf_layout() noexcept;
 // Cold path: lazily bind a pool slot; fail open on exhaustion or key failure.
 bpftime_thread_ctx *get_thread_ctx() noexcept;
 uint64_t thread_ctx_overflow_count() noexcept;
+uint32_t thread_ctx_reentry_enter() noexcept;
+void thread_ctx_reentry_leave() noexcept;
+
+struct exec_ctx_saved {
+	const void *ptr;
+	size_t size;
+	bool has;
+};
+
+inline bool thread_bpf_cookie(uint64_t &out) noexcept
+{
+	auto *ctx = current_thread_ctx_if_present();
+	if (ctx == nullptr ||
+	    !(ctx->flags & bpftime_thread_ctx::FLAG_HAS_COOKIE))
+		return false;
+	out = ctx->bpf_cookie;
+	return true;
+}
+
+inline void set_thread_bpf_cookie(uint64_t cookie) noexcept
+{
+	if (auto *ctx = get_thread_ctx()) {
+		ctx->bpf_cookie = cookie;
+		ctx->flags |= bpftime_thread_ctx::FLAG_HAS_COOKIE;
+	}
+}
+
+inline void clear_thread_bpf_cookie() noexcept
+{
+	if (auto *ctx = current_thread_ctx_if_present())
+		ctx->flags &= ~bpftime_thread_ctx::FLAG_HAS_COOKIE;
+}
+
+inline void set_thread_tail_call_ret(uint64_t value) noexcept
+{
+	if (auto *ctx = get_thread_ctx()) {
+		ctx->tail_call_ret = value;
+		ctx->flags |= bpftime_thread_ctx::FLAG_HAS_TAIL_RET;
+	}
+}
+
+// Returns the stored result or `fallback`, then clears it (optional::reset).
+inline uint64_t take_thread_tail_call_ret(uint64_t fallback) noexcept
+{
+	auto *ctx = current_thread_ctx_if_present();
+	if (ctx == nullptr ||
+	    !(ctx->flags & bpftime_thread_ctx::FLAG_HAS_TAIL_RET))
+		return fallback;
+	const uint64_t value = ctx->tail_call_ret;
+	ctx->flags &= ~bpftime_thread_ctx::FLAG_HAS_TAIL_RET;
+	return value;
+}
+
+inline exec_ctx_saved save_thread_exec_ctx() noexcept
+{
+	auto *ctx = current_thread_ctx_if_present();
+	if (ctx == nullptr ||
+	    !(ctx->flags & bpftime_thread_ctx::FLAG_HAS_EXEC_CTX))
+		return { nullptr, 0, false };
+	return { ctx->exec_ctx_ptr, ctx->exec_ctx_size, true };
+}
+
+inline void set_thread_exec_ctx(const void *ptr, size_t size) noexcept
+{
+	if (auto *ctx = get_thread_ctx()) {
+		ctx->exec_ctx_ptr = ptr;
+		ctx->exec_ctx_size = size;
+		ctx->flags |= bpftime_thread_ctx::FLAG_HAS_EXEC_CTX;
+	}
+}
+
+inline void restore_thread_exec_ctx(exec_ctx_saved saved) noexcept
+{
+	if (auto *ctx = current_thread_ctx_if_present()) {
+		ctx->exec_ctx_ptr = saved.ptr;
+		ctx->exec_ctx_size = saved.size;
+		ctx->flags =
+			(ctx->flags & ~bpftime_thread_ctx::FLAG_HAS_EXEC_CTX) |
+			(saved.has ? bpftime_thread_ctx::FLAG_HAS_EXEC_CTX : 0);
+	}
+}
+
 } // namespace bpftime
 
 #endif // BPFTIME_THREAD_CTX_HPP

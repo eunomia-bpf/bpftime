@@ -89,15 +89,6 @@ bpftime_thread_ctx *pop_free_slot() noexcept
 	}
 	return nullptr;
 }
-uint32_t reentry_enter() noexcept
-{
-	return ++g_thread_ctx_reentry;
-}
-void reentry_leave() noexcept
-{
-	if (g_thread_ctx_reentry != 0)
-		--g_thread_ctx_reentry;
-}
 // pthread key destructor: block re-entry during teardown, recycle zeroed.
 void destroy_thread_ctx(void *ptr) noexcept
 {
@@ -121,16 +112,15 @@ bpftime_thread_ctx *get_thread_ctx() noexcept
 		return ctx;
 	if (g_thread_ctx == exiting_sentinel() || g_thread_ctx_reentry != 0)
 		return nullptr;
-	// Fail open when a hook re-enters through the glibc allocation in the
-	// cold binding instead of recursing into this function.
+	// Fail open on re-entry through the cold-binding glibc allocation.
 	struct reentry_guard {
 		reentry_guard() noexcept
 		{
-			(void)reentry_enter();
+			(void)thread_ctx_reentry_enter();
 		}
 		~reentry_guard() noexcept
 		{
-			reentry_leave();
+			thread_ctx_reentry_leave();
 		}
 	} guard;
 	pthread_once(&g_key_once, create_key);
@@ -369,4 +359,13 @@ bpftime_resolve_current_task_btf_layout() noexcept
 	return layout;
 }
 #endif
+uint32_t thread_ctx_reentry_enter() noexcept
+{
+	return ++g_thread_ctx_reentry;
+}
+void thread_ctx_reentry_leave() noexcept
+{
+	if (g_thread_ctx_reentry != 0)
+		--g_thread_ctx_reentry;
+}
 } // namespace bpftime

@@ -10,6 +10,7 @@
 #include "bpftime_internal.h"
 #include "bpftime_shm_internal.hpp"
 #include "bpftime_vm_compat.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include "platform_utils.hpp"
 #include "ebpf-vm.h"
 #include <cstring>
@@ -18,7 +19,6 @@
 #include <cstddef>
 #include <iterator>
 #include <memory>
-#include <optional>
 
 #if defined(__x86_64__)
 // The pinned uBPF x86_64 JIT emulates fetch-ALU atomics (add/or/and/xor with
@@ -95,10 +95,6 @@ bpftime_ubpf_shm_bounds_check(void *context, uint64_t addr, uint64_t size)
 		addr, size);
 }
 } // namespace
-
-thread_local std::optional<uint64_t> current_thread_bpf_cookie;
-thread_local std::optional<uint64_t> current_thread_tail_call_ret;
-thread_local std::optional<exec_context_info> current_thread_exec_ctx;
 
 bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name)
@@ -336,17 +332,15 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	// Tail calls run nested exec calls, so save and restore the outer
 	// value to keep the depth correct.
 	struct exec_ctx_guard {
-		std::optional<exec_context_info> saved_ctx;
+		exec_ctx_saved saved_ctx;
 		explicit exec_ctx_guard(const void *ptr, size_t size)
-			: saved_ctx(current_thread_exec_ctx)
+			: saved_ctx(save_thread_exec_ctx())
 		{
-			current_thread_exec_ctx = exec_context_info{
-				ptr, size
-			};
+			set_thread_exec_ctx(ptr, size);
 		}
 		~exec_ctx_guard()
 		{
-			current_thread_exec_ctx = saved_ctx;
+			restore_thread_exec_ctx(saved_ctx);
 		}
 	} exec_ctx_guard(memory, memory_size);
 	if (is_cuda() || is_rocm()) {
@@ -356,7 +350,7 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	uint64_t val = 0;
 	int res = 0;
 	uint8_t af = 0;
-	if (!bpftime::current_perf_sample_override &&
+	if (!bpftime::get_current_perf_sample_override() &&
 	    bpftime_global_shm_is_initialized()) {
 		if (auto *ring = bpftime::shm_holder.global_shared_memory
 					 .get_async_tail_call_ring()) {
@@ -397,8 +391,7 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			SPDLOG_ERROR("ebpf_exec returned error: {}", res);
 		}
 	}
-	*return_val = current_thread_tail_call_ret.value_or(val);
-	current_thread_tail_call_ret.reset();
+	*return_val = take_thread_tail_call_ret(val);
 	return res;
 }
 

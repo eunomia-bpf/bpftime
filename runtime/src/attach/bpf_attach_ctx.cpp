@@ -559,8 +559,10 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
 				if (auto *ctx = attach::current_signal_callback)
 					ctx->cookie = cookie;
+				else if (cookie.has_value())
+					bpftime::set_thread_bpf_cookie(*cookie);
 				else
-					current_thread_bpf_cookie = cookie;
+					bpftime::clear_thread_bpf_cookie();
 				int err = prog->bpftime_prog_exec(
 					(void *)mem, mem_size, ret);
 				return err;

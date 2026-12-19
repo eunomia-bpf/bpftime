@@ -4,6 +4,7 @@
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
 #include <atomic>
@@ -466,3 +467,20 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	REQUIRE(sched_setaffinity(0, sizeof(saved), &saved) == 0);
 }
 #endif
+
+// Without a bound context slot (pool exhaustion, teardown, hook re-entry),
+// async tail-call hit counting returns null instead of dereferencing it.
+TEST_CASE("Async tail-call hit counting fails open without a thread slot",
+	  "[cpu]")
+{
+	bool entered = true;
+	uint8_t *hits = nullptr;
+	std::thread([&] {
+		bpftime::thread_ctx_reentry_enter();
+		entered = bpftime_enter_bpf_exec();
+		hits = bpftime_async_tail_call_hit_slot(0);
+		bpftime::thread_ctx_reentry_leave();
+	}).join();
+	REQUIRE_FALSE(entered);
+	REQUIRE(hits == nullptr);
+}
