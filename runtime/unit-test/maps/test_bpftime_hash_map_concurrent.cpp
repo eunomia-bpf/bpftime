@@ -1,7 +1,7 @@
 // Concurrent invariant regression for the striped bpftime_hash_map.
 //
 // The map pairs 64-way striped robust-mutex writes with lock-free readers
-// (see bpftime_hash_map.hpp). Single-threaded CRUD and SIGKILL recovery are
+// (see fix_hash_map.hpp). Single-threaded CRUD and SIGKILL recovery are
 // covered elsewhere; this case pins the steady-state concurrency contract:
 //   - no lost inserts: after all writers finish, every owned key is present
 //     and get_elem_count() equals the number of distinct keys;
@@ -20,7 +20,7 @@
 // Pure SHM-backed, no privileged BPF or kernel map required.
 
 #include "../common_def.hpp"
-#include <bpf_map/bpftime_hash_map.hpp>
+#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <cstdint>
