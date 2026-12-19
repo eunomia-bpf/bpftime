@@ -109,7 +109,9 @@ void ensure_cuda_ctx()
 	static CUdevice device = 0;
 	auto &shm = shm_holder.global_shared_memory;
 	shm.set_enable_mock(false);
-	if (!device) {
+	// Guard on the context, not the device ordinal: GPU 0 is device 0,
+	// so `!device` created (and leaked) a context per map.
+	if (!context) {
 		cuDeviceGet(&device, 0);
 #if CUDA_VERSION >= 13000
 		// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
@@ -120,7 +122,13 @@ void ensure_cuda_ctx()
 #endif
 		SPDLOG_INFO("CUDA context for thread {} has been set to {:x}",
 			    gettid(), (uintptr_t)context);
+		return;
 	}
+	// cuCtxCreate made the context current on the creating thread; make
+	// it current here too when another thread creates a map.
+	CUcontext current = nullptr;
+	if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != context)
+		cuCtxPushCurrent(context);
 }
 
 uint64_t resolve_thread_count(const bpf_map_attr &attr)
