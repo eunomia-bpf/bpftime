@@ -3,7 +3,9 @@
 #include "nvPTXCompiler.h"
 #include "nv_attach_utils.hpp"
 #include "spdlog/spdlog.h"
+#include "cuda_module_image.hpp"
 #include "nv_attach_impl.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,9 +83,11 @@ bool fatbin_record::find_and_fill_function_info(void *ptr,
 	return false;
 }
 
-std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
+std::optional<std::map<std::string, std::vector<uint8_t>>>
+fatbin_record::compile_ptxs(
 	class nv_attach_impl &impl,
-	std::map<std::string, std::tuple<std::string, bool>> patched_ptx)
+	std::map<std::string, std::tuple<std::string, bool>> patched_ptx,
+	bool synchronous)
 {
 	std::string sm_arch = get_gpu_sm_arch();
 	SPDLOG_INFO("Compiling PTXs with sm_arch {}", sm_arch);
@@ -94,20 +98,23 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 		SPDLOG_ERROR(
 			"Unable to get nvPTXCompiler version: error code {}",
 			(int)ver_err);
-		return {};
+		return std::nullopt;
 	}
 	SPDLOG_INFO("Compiler version: {}.{}", major, minor);
 
 	std::map<std::string, std::vector<uint8_t>> compiled_ptx;
 	const auto &handler = impl.ptx_compiler;
 	std::mutex map_lock;
+	std::atomic<bool> failed{ false };
 	std::vector<
 		const std::pair<const std::string, std::tuple<std::string, bool>> *>
 		items;
 	items.reserve(patched_ptx.size());
 	for (const auto &kv : patched_ptx)
 		items.push_back(&kv);
-	run_parallel_indexed(items.size(), [&](size_t idx) {
+	auto compile_one = [&](size_t idx) {
+		if (failed.load(std::memory_order_relaxed))
+			return;
 		const auto &[name, ptx_and_trampoline_flag] = *items[idx];
 		const auto &ptx = std::get<0>(ptx_and_trampoline_flag);
 		const auto ptx_fixed = rewrite_ptx_target(ptx, sm_arch);
@@ -133,6 +140,7 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 			SPDLOG_ERROR(
 				"Unable to create nv_attach_impl_ptx_compiler for {}",
 				name);
+			failed.store(true, std::memory_order_relaxed);
 			return;
 		}
 		std::string gpu_name = "--gpu-name=" + sm_arch;
@@ -146,6 +154,7 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 				     name, err,
 				     handler.get_error_log(compiler));
 			handler.destroy(compiler);
+			failed.store(true, std::memory_order_relaxed);
 			return;
 		}
 		SPDLOG_DEBUG("Info: {}", handler.get_info_log(compiler));
@@ -159,28 +168,42 @@ std::map<std::string, std::vector<uint8_t>> fatbin_record::compile_ptxs(
 		this->ptx_pool->insert(
 			std::make_pair(sha256_string, compiled_program));
 		SPDLOG_INFO("Compile of {} done", name);
-	});
+	};
+	if (synchronous) {
+		for (size_t idx = 0; idx < items.size(); ++idx)
+			compile_one(idx);
+	} else {
+		run_parallel_indexed(items.size(), compile_one);
+	}
+	if (failed.load(std::memory_order_relaxed))
+		return std::nullopt;
 	return compiled_ptx;
 }
-void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
+int fatbin_record::try_loading_ptxs(class nv_attach_impl &impl,
+				    bool synchronous)
 {
 	if (ptx_loaded)
-		return;
+		return 0;
 	if (impl.shared_mem_ptr == 0) {
 		SPDLOG_ERROR(
 			"shared_mem_ptr is not initialized before loading PTX");
-		return;
+		return -1;
 	}
 	SPDLOG_INFO("Loading & patching current fatbin..");
 
-	auto patched_opt = impl.hack_fatbin(original_ptx);
+	auto patched_opt = impl.hack_fatbin(original_ptx, synchronous);
 	if (!patched_opt) {
 		SPDLOG_ERROR("Failed to patch fatbin PTXs");
-		return;
+		return -1;
 	}
 	auto patched_ptx = std::move(*patched_opt);
 
-	auto compiled_ptx = compile_ptxs(impl, patched_ptx);
+	auto compiled_opt = compile_ptxs(impl, patched_ptx, synchronous);
+	if (!compiled_opt) {
+		SPDLOG_ERROR("Failed to compile patched PTXs");
+		return -1;
+	}
+	const auto &compiled_ptx = *compiled_opt;
 
 	for (const auto &[name, ptx_and_trampoline_flag] : patched_ptx) {
 		const auto &[ptx, added_trampoline] = ptx_and_trampoline_flag;
@@ -188,7 +211,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 		auto compiled_itr = compiled_ptx.find(name);
 		if (compiled_itr == compiled_ptx.end()) {
 			SPDLOG_ERROR("Missing compiled PTX for {}", name);
-			return;
+			return -1;
 		}
 		const auto &compiled_elf = compiled_itr->second;
 		auto sha256_string =
@@ -212,6 +235,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 				(void *)info_buf, (void *)std::size(info_buf),
 				(void *)error_buf, (void *)std::size(error_buf)
 			};
+			ScopedDriverLoadGuard load_guard;
 			if (auto err = cuModuleLoadDataEx(
 				    &module, compiled_elf.data(),
 				    std::size(options), options, option_values);
@@ -220,7 +244,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 					     name, (int)err);
 				SPDLOG_ERROR("Info: {}", info_buf);
 				SPDLOG_ERROR("Error: {}", error_buf);
-				return;
+				return -1;
 			}
 			if (added_trampoline) {
 				if (!impl.map_basic_info.has_value()) {
@@ -230,7 +254,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 					CUDA_DRIVER_CHECK_NO_EXCEPTION(
 						cuModuleUnload(module),
 						"Unable to unload module");
-					return;
+					return -1;
 				}
 				CUdeviceptr const_data_ptr, map_basic_info_ptr;
 				size_t const_data_size, map_basic_info_size;
@@ -260,7 +284,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 							  impl.map_basic_info->data(),
 							  map_basic_info_size),
 					     "Unable to copy map_info to device")) {
-					return;
+					return -1;
 				}
 				SPDLOG_INFO(
 					"Trampoline data copied: constData={:x} ({}B) map_info={:x} ({}B) shared_mem_ptr={:x}",
@@ -275,6 +299,7 @@ void fatbin_record::try_loading_ptxs(class nv_attach_impl &impl)
 		}
 	}
 	ptx_loaded = true;
+	return 0;
 }
 
 } // namespace bpftime::attach

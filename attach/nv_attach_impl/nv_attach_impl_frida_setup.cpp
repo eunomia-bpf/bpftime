@@ -18,6 +18,7 @@
 #include <optional>
 #include <vector>
 #include "nv_attach_impl.hpp"
+#include "cuda_module_image.hpp"
 #include "nv_attach_utils.hpp"
 using namespace bpftime;
 using namespace attach;
@@ -70,6 +71,15 @@ using cu_launch_kernel_fn_t = CUresult (*)(CUfunction, unsigned int,
 					   unsigned int, unsigned int,
 					   unsigned int, unsigned int, CUstream,
 					   void **, void **);
+using cu_module_load_data_fn_t = CUresult (*)(CUmodule *, const void *);
+using cu_module_load_data_ex_fn_t =
+	CUresult (*)(CUmodule *, const void *, unsigned int, CUjit_option *,
+		     void **);
+#if CUDA_VERSION >= 12000
+using cu_library_load_data_fn_t =
+	CUresult (*)(CUlibrary *, const void *, CUjit_option *, void **,
+		     unsigned int, CUlibraryOption *, void **, unsigned int);
+#endif
 
 static bool cuda_graph_stream_is_capturing(cudaStream_t stream)
 {
@@ -297,7 +307,11 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 		auto current_fatbin = context->impl->current_fatbin;
 		if (current_fatbin == nullptr)
 			return;
-		current_fatbin->try_loading_ptxs(*context->impl);
+		if (current_fatbin->try_loading_ptxs(*context->impl) != 0) {
+			SPDLOG_WARN(
+				"Unable to load patched PTX for current fatbin; skipping function registration");
+			return;
+		}
 
 		auto func_addr =
 			gum_invocation_context_get_nth_argument(gum_ctx, 1);
@@ -331,7 +345,11 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 		auto current_fatbin = context->impl->current_fatbin;
 		if (current_fatbin == nullptr)
 			return;
-		current_fatbin->try_loading_ptxs(*context->impl);
+		if (current_fatbin->try_loading_ptxs(*context->impl) != 0) {
+			SPDLOG_WARN(
+				"Unable to load patched PTX for current fatbin; skipping variable registration");
+			return;
+		}
 		auto fatbin_handle =
 			gum_invocation_context_get_nth_argument(gum_ctx, 0);
 		auto var_addr =
@@ -570,6 +588,83 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
 				       sharedMemBytes, hStream, kernelParams,
 				       extra);
 }
+
+static void observe_driver_api_load_after_success(nv_attach_hook_state *state,
+						  const void *image)
+{
+	if (image == nullptr || ScopedDriverLoadGuard::active())
+		return;
+	auto *impl = state->active_impl.load(std::memory_order_acquire);
+	if (impl == nullptr || !impl->is_enabled())
+		return;
+	ScopedDriverLoadGuard guard;
+	(void)impl->observe_driver_api_load(image);
+}
+
+extern "C" CUresult cuda_driver_function__cuModuleLoadData(CUmodule *module,
+							   const void *image)
+{
+	auto gum_ctx = gum_interceptor_get_current_invocation();
+	auto *state = (nv_attach_hook_state *)
+		gum_invocation_context_get_replacement_data(gum_ctx);
+	if (state == nullptr)
+		state = &nv_attach_get_hook_state();
+	auto original = reinterpret_cast<cu_module_load_data_fn_t>(
+		state->orig_cu_module_load_data.load(std::memory_order_acquire));
+	if (!original)
+		return CUDA_ERROR_UNKNOWN;
+	const CUresult result = original(module, image);
+	if (result == CUDA_SUCCESS)
+		observe_driver_api_load_after_success(state, image);
+	return result;
+}
+
+extern "C" CUresult cuda_driver_function__cuModuleLoadDataEx(
+	CUmodule *module, const void *image, unsigned int numOptions,
+	CUjit_option *options, void **optionValues)
+{
+	auto gum_ctx = gum_interceptor_get_current_invocation();
+	auto *state = (nv_attach_hook_state *)
+		gum_invocation_context_get_replacement_data(gum_ctx);
+	if (state == nullptr)
+		state = &nv_attach_get_hook_state();
+	auto original = reinterpret_cast<cu_module_load_data_ex_fn_t>(
+		state->orig_cu_module_load_data_ex.load(
+			std::memory_order_acquire));
+	if (!original)
+		return CUDA_ERROR_UNKNOWN;
+	const CUresult result =
+		original(module, image, numOptions, options, optionValues);
+	if (result == CUDA_SUCCESS)
+		observe_driver_api_load_after_success(state, image);
+	return result;
+}
+
+#if CUDA_VERSION >= 12000
+extern "C" CUresult cuda_driver_function__cuLibraryLoadData(
+	CUlibrary *library, const void *code, CUjit_option *jitOptions,
+	void **jitOptionsValues, unsigned int numJitOptions,
+	CUlibraryOption *libraryOptions, void **libraryOptionValues,
+	unsigned int numLibraryOptions)
+{
+	auto gum_ctx = gum_interceptor_get_current_invocation();
+	auto *state = (nv_attach_hook_state *)
+		gum_invocation_context_get_replacement_data(gum_ctx);
+	if (state == nullptr)
+		state = &nv_attach_get_hook_state();
+	auto original = reinterpret_cast<cu_library_load_data_fn_t>(
+		state->orig_cu_library_load_data.load(
+			std::memory_order_acquire));
+	if (!original)
+		return CUDA_ERROR_UNKNOWN;
+	const CUresult result = original(
+		library, code, jitOptions, jitOptionsValues, numJitOptions,
+		libraryOptions, libraryOptionValues, numLibraryOptions);
+	if (result == CUDA_SUCCESS)
+		observe_driver_api_load_after_success(state, code);
+	return result;
+}
+#endif
 
 extern "C" cudaError_t cuda_runtime_function__cudaLaunchKernel_ptsz(
 	const void *func, dim3 grid_dim, dim3 block_dim, void **args,

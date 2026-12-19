@@ -111,6 +111,11 @@ struct nv_attach_hook_state {
 	std::atomic<void *> orig_cuda_launch_kernel{ nullptr };
 	std::atomic<void *> orig_cuda_launch_kernel_ptsz{ nullptr };
 	std::atomic<void *> orig_cu_launch_kernel{ nullptr };
+	std::atomic<void *> orig_cu_module_load_data{ nullptr };
+	std::atomic<void *> orig_cu_module_load_data_ex{ nullptr };
+#if CUDA_VERSION >= 12000
+	std::atomic<void *> orig_cu_library_load_data{ nullptr };
+#endif
 	std::atomic<void *> orig_cu_graph_add_kernel_node_v1{ nullptr };
 	std::atomic<void *> orig_cu_graph_add_kernel_node_v2{ nullptr };
 	std::atomic<void *> orig_cu_graph_exec_kernel_node_set_params_v1{ nullptr };
@@ -142,9 +147,11 @@ class nv_attach_impl final : public base_attach_impl {
 	nv_attach_impl();
 	virtual ~nv_attach_impl();
 	std::optional<std::map<std::string, std::tuple<std::string, bool>>>
-		hack_fatbin(std::map<std::string, std::string>);
+		hack_fatbin(std::map<std::string, std::string>,
+			    bool synchronous = false);
 	std::map<std::string, std::string>
-	extract_ptxs(std::vector<uint8_t> &&);
+	extract_ptxs(std::vector<uint8_t> &&, bool synchronous = false);
+	int observe_driver_api_load(const void *image);
 	void mirror_cuda_memcpy_to_symbol(const void *symbol, const void *src,
 					  size_t count, size_t offset,
 					  cudaMemcpyKind kind,
@@ -215,6 +222,8 @@ class nv_attach_impl final : public base_attach_impl {
 		void clear_patched_state_for_next_session();
 
 		bool bootstrap_existing_fatbins();
+		int load_fatbin_record(std::map<std::string, std::string> ptx,
+				       bool synchronous = false);
 		void reset_late_bootstrap_state_for_next_attach();
 		void build_host_symbol_cache_once();
 		void prefill_patched_kernel_functions_from_loaded_fatbins();

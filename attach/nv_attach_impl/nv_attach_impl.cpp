@@ -7,6 +7,7 @@
 #include "nvPTXCompiler.h"
 #include "nv_attach_private_data.hpp"
 #include "nv_attach_utils.hpp"
+#include "cuda_module_image.hpp"
 #include "ptx_compiler/ptx_compiler.hpp"
 #include "nv_elf_introspect.hpp"
 // #include "spdlog/common.h"
@@ -243,6 +244,20 @@ CUresult cuda_driver_function__cuLaunchKernel(
 	unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
 	unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
 	void **kernelParams, void **extra);
+CUresult cuda_driver_function__cuModuleLoadData(CUmodule *module,
+						const void *image);
+CUresult cuda_driver_function__cuModuleLoadDataEx(CUmodule *module,
+						  const void *image,
+						  unsigned int numOptions,
+						  CUjit_option *options,
+						  void **optionValues);
+#if CUDA_VERSION >= 12000
+CUresult cuda_driver_function__cuLibraryLoadData(
+	CUlibrary *library, const void *code, CUjit_option *jitOptions,
+	void **jitOptionsValues, unsigned int numJitOptions,
+	CUlibraryOption *libraryOptions, void **libraryOptionValues,
+	unsigned int numLibraryOptions);
+#endif
 CUresult cuda_driver_function__cuGraphAddKernelNode_v1(
 	CUgraphNode *phGraphNode, CUgraph hGraph,
 	const CUgraphNode *dependencies, size_t numDependencies,
@@ -418,6 +433,18 @@ nv_attach_impl::nv_attach_impl()
 	replace_hook_once("cuLaunchKernel",
 			  (gpointer)&cuda_driver_function__cuLaunchKernel,
 			  hook_state.orig_cu_launch_kernel);
+	replace_hook_once("cuModuleLoadData",
+			  (gpointer)&cuda_driver_function__cuModuleLoadData,
+			  hook_state.orig_cu_module_load_data);
+	replace_hook_once(
+		"cuModuleLoadDataEx",
+		(gpointer)&cuda_driver_function__cuModuleLoadDataEx,
+		hook_state.orig_cu_module_load_data_ex);
+#if CUDA_VERSION >= 12000
+	replace_hook_once("cuLibraryLoadData",
+			  (gpointer)&cuda_driver_function__cuLibraryLoadData,
+			  hook_state.orig_cu_library_load_data);
+#endif
 	replace_hook_once(
 		"cuGraphAddKernelNode",
 		(gpointer)&cuda_driver_function__cuGraphAddKernelNode_v1,
@@ -661,7 +688,8 @@ nv_attach_impl::find_original_kernel_name(CUfunction function) const
 }
 
 std::map<std::string, std::string>
-nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
+nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec,
+			     bool synchronous)
 {
 	std::map<std::string, std::string> all_ptx;
 
@@ -704,6 +732,12 @@ nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
 	    dis && dis[0] == '1') {
 		SPDLOG_WARN(
 			"Skipping cuobjdump-based PTX extraction because BPFTIME_CUDA_DISABLE_CUOBJDUMP=1");
+		return all_ptx;
+	}
+
+	if (synchronous) {
+		SPDLOG_DEBUG(
+			"Skipping cuobjdump-based PTX extraction inside driver-load hook");
 		return all_ptx;
 	}
 
@@ -885,7 +919,8 @@ nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
 	return all_ptx;
 }
 std::optional<std::map<std::string, std::tuple<std::string, bool>>>
-nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
+nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx,
+			    bool synchronous)
 {
 	/**
 	Here we can patch the PTX.
@@ -897,7 +932,7 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 	items.reserve(all_ptx.size());
 	for (const auto &kv : all_ptx)
 		items.push_back(&kv);
-	run_parallel_indexed(items.size(), [&](size_t idx) {
+	auto patch_one = [&](size_t idx) {
 		const auto &[file_name, original_ptx] = *items[idx];
 			auto current_ptx = original_ptx;
 			SPDLOG_INFO("Patching PTX: {}", file_name);
@@ -1051,7 +1086,13 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			this->patched_probe_kernels.insert(
 				modified_kernels.begin(),
 				modified_kernels.end());
-	});
+	};
+	if (synchronous) {
+		for (size_t idx = 0; idx < items.size(); ++idx)
+			patch_one(idx);
+	} else {
+		run_parallel_indexed(items.size(), patch_one);
+	}
 	if (spdlog::should_log(spdlog::level::debug)) {
 		char tmp_dir[] = "/tmp/bpftime-fatbin-work.XXXXXX";
 		if (mkdtemp(tmp_dir) == nullptr) {
@@ -1231,6 +1272,7 @@ int nv_attach_impl::run_attach_entry_on_gpu(int attach_id, int run_count,
 #else
 		CUDA_SAFE_CALL(cuCtxCreate(&context, 0, cuDevice));
 #endif
+		ScopedDriverLoadGuard load_guard;
 		CUDA_SAFE_CALL(cuModuleLoadDataEx(&module, output_elf.data(), 0,
 						  0, 0));
 		// fill data into it
@@ -1822,7 +1864,98 @@ read_fatbin_bytes_from_wrapper(const __fatBinC_Wrapper_t &wrapper)
 {
 	return read_fatbin_bytes_from_ptr(wrapper.data);
 }
+
+static std::optional<std::vector<uint8_t>>
+read_driver_api_fatbin_bytes(CudaModuleImageKind kind, const void *image)
+{
+	if (image == nullptr)
+		return std::nullopt;
+	if (kind == CudaModuleImageKind::Fatbin)
+		return read_fatbin_bytes_from_ptr(image);
+	if (kind == CudaModuleImageKind::FatbinWrapper)
+		return read_fatbin_bytes_from_wrapper(
+			*static_cast<const __fatBinC_Wrapper_t *>(image));
+	return std::nullopt;
+}
 } // namespace
+
+int nv_attach_impl::load_fatbin_record(std::map<std::string, std::string> ptx,
+				       bool synchronous)
+{
+	if (ptx.empty())
+		return 0;
+	auto rec = std::make_unique<fatbin_record>();
+	rec->original_ptx = std::move(ptx);
+	rec->module_pool = module_pool;
+	rec->ptx_pool = ptx_pool;
+	const int rc = rec->try_loading_ptxs(*this, synchronous);
+	if (rc != 0)
+		return rc;
+	fatbin_records.emplace_back(std::move(rec));
+	return 0;
+}
+
+int nv_attach_impl::observe_driver_api_load(const void *image)
+{
+	if (image == nullptr || shared_mem_ptr == 0)
+		return 0;
+	if (!map_basic_info.has_value() || map_basic_info->empty())
+		return 0;
+	if (hook_entries.empty() || !is_enabled())
+		return 0;
+
+	std::unique_lock<std::mutex> lock(late_bootstrap_mutex,
+					  std::try_to_lock);
+	if (!lock.owns_lock()) {
+		SPDLOG_DEBUG(
+			"nv_attach_impl: skipping driver API load observation; late bootstrap lock busy");
+		return 0;
+	}
+
+	const auto ingest_ptx = [this](std::map<std::string, std::string> ptx) {
+		if (ptx.empty())
+			return 0;
+		const int rc = load_fatbin_record(std::move(ptx), true);
+		if (rc == 0)
+			prefill_patched_kernel_functions_from_loaded_fatbins();
+		return rc;
+	};
+
+	const auto kind = classify_cuda_module_image(image);
+	switch (kind) {
+	case CudaModuleImageKind::PtxText: {
+		std::string ptx_text;
+		if (!extract_bounded_ptx_text(image, size_t(64) << 20,
+					      ptx_text)) {
+			SPDLOG_WARN(
+				"nv_attach_impl: PTX image exceeds the 64 MiB observation limit or is not NUL-terminated");
+			return 0;
+		}
+		std::map<std::string, std::string> ptx;
+		ptx.emplace("driver-api.ptx", std::move(ptx_text));
+		return ingest_ptx(std::move(ptx));
+	}
+	case CudaModuleImageKind::Fatbin:
+	case CudaModuleImageKind::FatbinWrapper: {
+		auto bytes = read_driver_api_fatbin_bytes(kind, image);
+		if (!bytes)
+			return 0;
+		auto ptx = extract_ptxs(std::move(*bytes), true);
+		return ingest_ptx(std::move(ptx));
+	}
+	case CudaModuleImageKind::ElfCubin: {
+		static std::atomic<bool> warned{ false };
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			SPDLOG_WARN(
+				"cuModuleLoadData[Ex]/cuLibraryLoadData received a pre-compiled ELF cubin without PTX; it runs unpatched because PTX instrumentation is unavailable");
+		}
+		return 0;
+	}
+	case CudaModuleImageKind::Unknown:
+	default:
+		return 0;
+	}
+}
 
 bool nv_attach_impl::bootstrap_existing_fatbins()
 {
@@ -1845,16 +1978,9 @@ bool nv_attach_impl::bootstrap_existing_fatbins()
 				auto extracted_ptx =
 					extract_ptxs(std::move(*bytes));
 				if (!extracted_ptx.empty()) {
-					auto rec =
-						std::make_unique<fatbin_record>();
-					rec->original_ptx =
-						std::move(extracted_ptx);
-					rec->module_pool = module_pool;
-					rec->ptx_pool = ptx_pool;
-					rec->try_loading_ptxs(*this);
-					if (rec->ptx_loaded) {
-						fatbin_records.emplace_back(
-							std::move(rec));
+					if (load_fatbin_record(std::move(
+								       extracted_ptx)) ==
+					    0) {
 						ingested++;
 						SPDLOG_INFO(
 							"nv_attach_impl: ingested fatbin from .nv_fatbin in {}",
@@ -1888,14 +2014,8 @@ bool nv_attach_impl::bootstrap_existing_fatbins()
 				if (extracted_ptx.empty())
 					continue;
 
-				auto rec = std::make_unique<fatbin_record>();
-				rec->original_ptx = std::move(extracted_ptx);
-				rec->module_pool = module_pool;
-				rec->ptx_pool = ptx_pool;
-				rec->try_loading_ptxs(*this);
-				if (rec->ptx_loaded) {
-					fatbin_records.emplace_back(
-						std::move(rec));
+				if (load_fatbin_record(std::move(extracted_ptx)) ==
+				    0) {
 					ingested++;
 				} else {
 					all_loaded = false;
@@ -1910,13 +2030,7 @@ bool nv_attach_impl::bootstrap_existing_fatbins()
 	if (ingested == 0) {
 		auto extracted_ptx = extract_ptxs({});
 		if (!extracted_ptx.empty()) {
-			auto rec = std::make_unique<fatbin_record>();
-			rec->original_ptx = std::move(extracted_ptx);
-			rec->module_pool = module_pool;
-			rec->ptx_pool = ptx_pool;
-			rec->try_loading_ptxs(*this);
-			if (rec->ptx_loaded) {
-				fatbin_records.emplace_back(std::move(rec));
+			if (load_fatbin_record(std::move(extracted_ptx)) == 0) {
 				ingested++;
 				SPDLOG_INFO(
 					"nv_attach_impl: ingested fatbin via external PTX directory fallback");

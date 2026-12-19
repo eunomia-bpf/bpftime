@@ -1,5 +1,10 @@
 #include "catch2/catch_test_macros.hpp"
+#include "catch2/generators/catch_generators.hpp"
+#include "cuda_module_image.hpp"
 #include "nv_attach_impl.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <string>
 
 using namespace bpftime;
 using namespace attach;
@@ -108,4 +113,88 @@ TEST_CASE("Probe kernels that no PTX pass modified are reported")
 	patched.insert("_Z9late_loadPi");
 	REQUIRE(find_unpatched_probe_kernels(entries, patched).empty());
 	REQUIRE(find_unpatched_probe_kernels(entries, {}).size() == 3);
+}
+
+TEST_CASE("Classify CUDA module images")
+{
+	REQUIRE(classify_cuda_module_image(nullptr) ==
+		CudaModuleImageKind::Unknown);
+	const char elf[] = "\x7f" "ELF";
+	REQUIRE(classify_cuda_module_image(elf) ==
+		CudaModuleImageKind::ElfCubin);
+	const uint8_t fatbin[] = { 0x50, 0xed, 0x55, 0xba };
+	REQUIRE(classify_cuda_module_image(fatbin) ==
+		CudaModuleImageKind::Fatbin);
+	const uint8_t wrapper[] = { 0xb1, 0x43, 0x62, 0x46 };
+	REQUIRE(classify_cuda_module_image(wrapper) ==
+		CudaModuleImageKind::FatbinWrapper);
+	REQUIRE(classify_cuda_module_image("") == CudaModuleImageKind::Unknown);
+
+	auto classify_text = [](const std::string &text) {
+		return classify_cuda_module_image(text.c_str());
+	};
+	REQUIRE(classify_text(".version 5.0\n") ==
+		CudaModuleImageKind::PtxText);
+	REQUIRE(classify_text(" \t\r\n// line comment\n/* block\ncomment */\n"
+			      ".version 8.0\n") ==
+		CudaModuleImageKind::PtxText);
+	REQUIRE(classify_text(".version5.0\n") ==
+		CudaModuleImageKind::Unknown);
+	REQUIRE(classify_text(".version") == CudaModuleImageKind::Unknown);
+	REQUIRE(classify_text(".address_size 64\n.version 5.0\n") ==
+		CudaModuleImageKind::Unknown);
+	REQUIRE(classify_text("// comment only\n") ==
+		CudaModuleImageKind::Unknown);
+	REQUIRE(classify_text("/* unclosed\n.version 5.0\n") ==
+		CudaModuleImageKind::Unknown);
+	REQUIRE(classify_text("\x01.version 5.0\n") ==
+		CudaModuleImageKind::Unknown);
+	std::string embedded_nul = "// bad";
+	embedded_nul.push_back('\0');
+	embedded_nul += "comment\n.version 5.0\n";
+	REQUIRE(classify_text(embedded_nul) == CudaModuleImageKind::Unknown);
+}
+
+TEST_CASE("Extract bounded PTX text")
+{
+	std::string out = "stale";
+	REQUIRE_FALSE(extract_bounded_ptx_text(nullptr, 64, out));
+	REQUIRE(out.empty());
+	REQUIRE_FALSE(extract_bounded_ptx_text(".ver", 4, out));
+	REQUIRE(out.empty());
+
+	const char ptx[] = "// header\n.version 5.0\n.address_size 64\n";
+	const size_t len = sizeof(ptx) - 1;
+	REQUIRE(extract_bounded_ptx_text(ptx, len + 1, out));
+	REQUIRE(out == ptx);
+	out = "stale";
+	REQUIRE_FALSE(extract_bounded_ptx_text(ptx, len, out));
+	REQUIRE(out.empty());
+
+	const char elf[] = "\x7f" "ELF\0.version 5.0\n";
+	REQUIRE_FALSE(extract_bounded_ptx_text(elf, sizeof(elf), out));
+	REQUIRE(out.empty());
+
+	const size_t size = GENERATE(5u << 10, 100u << 10);
+	std::string large = "// leading\n.version 5.0\n";
+	large.append(size - large.size(), ' ');
+	REQUIRE(extract_bounded_ptx_text(large.c_str(), size + 1, out));
+	REQUIRE(out.size() == size);
+	REQUIRE_FALSE(extract_bounded_ptx_text(large.c_str(), size, out));
+	REQUIRE(out.empty());
+}
+
+TEST_CASE("Scoped driver load guard tracks nesting")
+{
+	REQUIRE_FALSE(ScopedDriverLoadGuard::active());
+	{
+		ScopedDriverLoadGuard outer;
+		REQUIRE(ScopedDriverLoadGuard::active());
+		{
+			ScopedDriverLoadGuard inner;
+			REQUIRE(ScopedDriverLoadGuard::active());
+		}
+		REQUIRE(ScopedDriverLoadGuard::active());
+	}
+	REQUIRE_FALSE(ScopedDriverLoadGuard::active());
 }
