@@ -62,19 +62,43 @@ namespace bpftime
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
 namespace
 {
-thread_local std::unordered_map<int, std::unique_ptr<bpftime_prog>>
+thread_local scoped_test_run_prog_cache
 	*current_test_run_prog_cache = nullptr;
 } // namespace
 
 scoped_test_run_prog_cache::scoped_test_run_prog_cache()
 	: prev(current_test_run_prog_cache)
 {
-	current_test_run_prog_cache = &progs;
+	current_test_run_prog_cache = this;
 }
 
 scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
 {
 	current_test_run_prog_cache = prev;
+}
+
+bpftime_prog *scoped_test_run_prog_cache::find(int handler_id) const noexcept
+{
+	for (const auto &entry : entries) {
+		if (entry.used && entry.handler_id == handler_id)
+			return entry.prog.get();
+	}
+	return nullptr;
+}
+
+bpftime_prog *
+scoped_test_run_prog_cache::emplace(int handler_id,
+				    std::unique_ptr<bpftime_prog> prog)
+{
+	for (auto &entry : entries) {
+		if (!entry.used) {
+			entry = { .handler_id = handler_id,
+				  .prog = std::move(prog),
+				  .used = true };
+			return entry.prog.get();
+		}
+	}
+	return nullptr;
 }
 
 } // namespace bpftime
@@ -1900,15 +1924,18 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		std::unique_ptr<bpftime::bpftime_prog> fallback;
 		if (auto *cache = bpftime::current_test_run_prog_cache;
 		    __builtin_expect(cache != nullptr, 0)) {
-			if (auto it = cache->find(to_call_fd);
-			    it != cache->end()) {
-				prog = it->second.get();
+			if (bpftime::bpftime_prog *cached =
+				    cache->find(to_call_fd);
+			    cached != nullptr) {
+				prog = cached;
 			} else {
 				auto target = compile_tail_call_target();
 				if (!target)
 					return -1;
-				prog = target.get();
-				cache->emplace(to_call_fd, std::move(target));
+				prog = cache->emplace(to_call_fd,
+						      std::move(target));
+				if (prog == nullptr)
+					return -ENOSPC;
 			}
 		} else {
 			if (auto *attach_ctx = ::try_get_global_attach_ctx();

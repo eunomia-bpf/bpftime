@@ -10,6 +10,14 @@ namespace attach
 {
 // A base class for all attach-independent private data
 struct attach_private_data {
+	// RTTI-free identity tag. Backends compiled with -fno-rtti identify
+	// their own private data type through this tag instead of
+	// dynamic_cast/typeid. 0 means the concrete backend does not provide
+	// one, so unknown data keeps the original not-supported contract.
+	virtual int private_data_kind() const
+	{
+		return 0;
+	}
 	virtual ~attach_private_data() {};
 	// Initialize this private data structure from a string.
 	// This function should be implemented by things like

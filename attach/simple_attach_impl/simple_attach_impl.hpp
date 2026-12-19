@@ -5,6 +5,7 @@
 #include "base_attach_impl.hpp"
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -75,12 +76,13 @@ private:
     template <typename C>
     static auto test(int) -> decltype(
         std::declval<C>().register_attach_impl(
-            std::declval<std::initializer_list<int>>(),
+            std::declval<const int *>(),
+            std::declval<std::size_t>(),
             std::declval<std::unique_ptr<attach::base_attach_impl>>(),
-            std::declval<std::function<std::unique_ptr<attach::attach_private_data>(
-                const std::string_view &, int &)>>()
+            std::declval<attach::attach_private_data *(*)(
+                const std::string_view &, int &)>()
         ), std::true_type());
-    
+
     template <typename>
     static std::false_type test(...);
 
@@ -90,6 +92,15 @@ public:
 
 template <typename T>
 struct has_register_attach_impl : has_register_attach_impl_helper<T>::type {};
+
+// Plain function-pointer factory: register_attach_impl takes no capturing
+// callback, so the private data creator must be a free function.
+inline attach::attach_private_data *
+make_simple_attach_private_data(const std::string_view &sv, int &err)
+{
+	err = 0;
+	return new (std::nothrow) simple_attach_private_data(sv);
+}
 
 /// Adds an simple defined attach impl to the specified bpf_attach_ctx
 /// A simple attach impl consists up of a callback, an attach type integer, and
@@ -110,15 +121,10 @@ add_simple_attach_impl_to_attach_ctx(int attach_type, callback_type &&callback,
 		return impl_ptr->trigger(s);
 	};
 
+	const int attach_types[] = { attach_type };
 	attach_ctx.register_attach_impl(
-		{ attach_type }, std::move(simple_attach_impl),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach::attach_private_data> priv_data =
-				std::make_unique<simple_attach_private_data>(
-					sv);
-			err = 0;
-			return priv_data;
-		});
+		attach_types, 1, std::move(simple_attach_impl),
+		make_simple_attach_private_data);
 	return result;
 }
 

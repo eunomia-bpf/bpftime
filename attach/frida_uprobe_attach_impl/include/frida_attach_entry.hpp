@@ -43,8 +43,9 @@ class frida_attach_entry {
 			SPDLOG_DEBUG(
 				"Run filter callback with original callback");
 			if (const auto *fn =
-				    std::get_if<callback_index>(direct_cb))
-				(*fn)(regs);
+				    std::get_if<callback_index>(direct_cb);
+			    fn && fn->fn)
+				fn->fn(regs, fn->ctx);
 		} else if (const auto *ebpf_call_args =
 			   std::get_if<ebpf_callback_args>(&callback)) {
 			SPDLOG_DEBUG(

@@ -32,12 +32,15 @@ TEST_CASE("Test attaching filter programs and revert")
 	const uint64_t b = 0x1234;
 	const uint64_t expected_result = (a << 32) | b;
 	REQUIRE(__bpftime_func_to_filter(a, b) == expected_result);
-	int id = man.create_uprobe_override_at(
-		func_addr, [&](const pt_regs &regs) {
-			if (PT_REGS_PARM1(&regs) == a)
-				bpftime_set_retval(PT_REGS_PARM1(&regs) +
-						   PT_REGS_PARM2(&regs));
-		});
+	auto filter_cb = [&](const pt_regs &regs) {
+		uint64_t first_arg = PT_REGS_PARM1(&regs);
+		uint64_t second_arg = PT_REGS_PARM2(&regs);
+		if (first_arg == a) {
+			bpftime_set_retval(first_arg + second_arg);
+		}
+	};
+	int id =
+		man.create_uprobe_override_at(func_addr, frida_callback(filter_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(__bpftime_func_to_filter(1, 2) == (((uint64_t)1 << 32) | 2));
 	REQUIRE(call_filter_func(a, b) == a + b);

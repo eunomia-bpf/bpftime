@@ -15,9 +15,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
-#include <cstddef>
-#include <iterator>
 #include <memory>
+#include <string_view>
+#include <iterator>
 #include <optional>
 
 #if defined(__x86_64__)
@@ -102,10 +102,22 @@ thread_local std::optional<exec_context_info> current_thread_exec_ctx;
 
 bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name)
-	: name(name)
 {
 	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
-	insns.assign(insn, insn + insn_cnt);
+	if (insn_cnt <= BPFTIME_MAX_PROG_INSNS && insn != nullptr &&
+	    insn_cnt > 0) {
+		std::memcpy(insns.data(), insn,
+			    insn_cnt * sizeof(struct ebpf_inst));
+		this->insn_cnt = insn_cnt;
+	} else if (insn_cnt > BPFTIME_MAX_PROG_INSNS) {
+		SPDLOG_ERROR("Program {} has {} instructions, cap is {}",
+			     name ? name : "", insn_cnt,
+			     BPFTIME_MAX_PROG_INSNS);
+	}
+	if (name != nullptr) {
+		std::strncpy(this->name, name, BPFTIME_PROG_NAME_MAX - 1);
+		this->name[BPFTIME_PROG_NAME_MAX - 1] = '\0';
+	}
 	// libbpf and cilium/ebpf emit a poisoned helper call (0xbad2310) at
 	// every instruction whose CO-RE relocation failed. In a guarded
 	// bpf_core_field_exists() branch the poison is unreachable and the
@@ -116,7 +128,7 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// reachable poison then returns early with an unspecified r0, and
 	// the warning below keeps that failed relocation visible.
 	constexpr int32_t BPF_CORE_POISON_INSN_IMM = 0xbad2310;
-	for (size_t i = 0; i < insns.size(); ++i) {
+	for (size_t i = 0; i < insn_cnt; ++i) {
 		if (insns[i].code == 0x18) { // LDDW: next slot is data, not code
 			++i;
 			continue;
@@ -130,14 +142,14 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 		}
 	}
 	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
-	std::string vm_name_str = (std::string)vm_name;
+	const std::string_view vm_name_view(vm_name);
 
-	if (vm_name_str == "llvm") {
-		SPDLOG_DEBUG("Creating vm with name {}", vm_name_str);
-	} else if (vm_name_str == "ubpf") {
-		SPDLOG_DEBUG("Creating vm with name {}", vm_name_str);
+	if (vm_name_view == "llvm") {
+		SPDLOG_DEBUG("Creating vm with name {}", vm_name_view);
+	} else if (vm_name_view == "ubpf") {
+		SPDLOG_DEBUG("Creating vm with name {}", vm_name_view);
 	} else {
-		SPDLOG_DEBUG("Trying enabling non-builtin vm {}", vm_name_str);
+		SPDLOG_DEBUG("Trying enabling non-builtin vm {}", vm_name_view);
 	}
 
 	vm = ebpf_create(vm_name);
@@ -220,9 +232,9 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	async_flags_cache.store(0, std::memory_order_relaxed);
 	int res = -1;
 
-	SPDLOG_DEBUG("Load insn cnt {}", insns.size());
+	SPDLOG_DEBUG("Load insn cnt {}", insn_cnt);
 	res = ebpf_load(vm, insns.data(),
-			insns.size() * sizeof(struct ebpf_inst), &errmsg);
+			insn_cnt * sizeof(struct ebpf_inst), &errmsg);
 	if (res < 0) {
 		SPDLOG_ERROR("Failed to load insn: {}", errmsg);
 		return res;
@@ -243,8 +255,8 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
 		async_audit_bits =
-			bpftime_audit_async_insns(insns.data(), insns.size());
-		for (size_t i = 0; i < insns.size(); ++i) {
+			bpftime_audit_async_insns(insns.data(), insn_cnt);
+		for (size_t i = 0; i < insn_cnt; ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
 				// Second instruction of a LDDW is data, not code.
@@ -270,9 +282,9 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 		const char *cur_vm_name =
 			bpftime::bpftime_get_runtime_config()
 				.get_vm_name();
-		if (std::string(cur_vm_name) == "ubpf" &&
+		if (std::string_view(cur_vm_name) == "ubpf" &&
 		    ebpf_program_has_backward_jump(insns.data(),
-						    insns.size())) {
+						   insn_cnt)) {
 			// The uBPF JIT ignores ubpf_set_instruction_limit(),
 			// so native code containing a backward jump never
 			// terminates. Keep the bounded interpreter instead.
@@ -282,9 +294,9 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 #if defined(__x86_64__)
 		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
 		// handles r0 atomics correctly, so do not change its path.
-		if (std::string(cur_vm_name) == "ubpf" &&
+		if (std::string_view(cur_vm_name) == "ubpf" &&
 		    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(),
-							      insns.size())) {
+							      insn_cnt)) {
 			SPDLOG_WARN("uBPF x86_64 JIT cannot safely compile a fetch-atomic targeting r0; using the interpreter instead");
 			jitted = false;
 		} else
@@ -430,7 +442,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	const char *backend = ebpf_get_vm_name(vm);
 	if (strcmp(backend, "llvm") != 0 && strcmp(backend, "ubpf") != 0)
 		return -ENOTSUP;
-	for (size_t i = 0; i < insns.size(); ++i) {
+	for (size_t i = 0; i < insn_cnt; ++i) {
 		const auto &inst = insns[i];
 		if (inst.code == 0x18) { // LDDW's second word is data.
 			++i;
@@ -469,7 +481,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	// but a trap callback must be JIT-compiled. Reject this attach rather
 	// than compiling host-crashing code in the signal-admission path.
 	if (strcmp(backend, "ubpf") == 0 &&
-	    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(), insns.size())) {
+	    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(), insn_cnt)) {
 		SPDLOG_WARN("Rejecting trap attach: uBPF x86 JIT cannot safely compile a fetch-atomic targeting r0");
 		return -ENOTSUP;
 	}
@@ -485,13 +497,13 @@ int bpftime_prog::prepare_for_signal_execution()
 	return 0;
 }
 
-int bpftime_prog::load_aot_object(const std::vector<uint8_t> &buf)
+int bpftime_prog::load_aot_object(const uint8_t *buf, std::size_t size)
 {
 	signal_ready = false;
 	loaded_from_aot = true;
 	async_audit_bits = 0;
 	async_flags_cache.store(0, std::memory_order_relaxed);
-	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf.data(), buf.size());
+	ebpf_jit_fn res = ebpf_load_aot_object(vm, buf, size);
 	if (res == nullptr) {
 		SPDLOG_ERROR("Failed to load aot object");
 		return -1;

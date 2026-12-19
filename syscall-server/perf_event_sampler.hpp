@@ -538,8 +538,23 @@ class software_perf_event_sampler {
 				collect_proc_tids(spec.target_pid, pid_tids);
 			} else {
 				std::unordered_set<int> pids;
-				shm_holder.global_shared_memory.iterate_all_pids_in_alive_agent_set(
-					[&](int pid) { if (pid > 0 && pid != self_pid) pids.insert(pid); });
+				struct collect_pids_ctx {
+					std::unordered_set<int> *pids;
+					pid_t self_pid;
+				};
+				collect_pids_ctx collect_ctx{ &pids, self_pid };
+				shm_holder.global_shared_memory
+					.iterate_all_pids_in_alive_agent_set(
+						[](int pid, void *raw) {
+							auto *c = static_cast<
+								collect_pids_ctx *>(
+								raw);
+							if (pid > 0 &&
+							    pid != c->self_pid)
+								c->pids->insert(
+									pid);
+						},
+						&collect_ctx);
 				collect_same_uid_pids(self_pid, pids);
 				for (int pid : pids) {
 					live_pids.insert(pid);

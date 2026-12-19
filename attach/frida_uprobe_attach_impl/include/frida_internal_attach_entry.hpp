@@ -2,7 +2,7 @@
 #define _BPFTIME_FRIDA_INTERNAL_ATTACH_ENTRY_HPP
 #include "frida_attach_entry.hpp"
 #include <frida-gum.h>
-#include <vector>
+#include "frida_flat_tables.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 namespace bpftime
 {
@@ -15,7 +15,9 @@ namespace attach
 class frida_internal_attach_entry {
 	void *function;
 	GumInterceptor *interceptor = nullptr;
-	std::vector<frida_attach_entry *> user_attaches;
+	frida_attach_entry
+		*user_attaches[FRIDA_MAX_USER_ATTACHES_PER_FUNC] = {};
+	std::size_t user_attach_count = 0;
 	GumInvocationListener *uprobe_listener = nullptr;
 	GumInvocationListener *uretprobe_listener = nullptr;
 	// Set only after gum_interceptor_replace succeeds, so the destructor

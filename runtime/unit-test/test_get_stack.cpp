@@ -14,6 +14,16 @@
 #include <vector>
 namespace
 {
+
+// The mock backend never instantiates private data; the plain factory keeps
+// register_attach_impl free of capturing callbacks.
+bpftime::attach::attach_private_data *
+null_mock_private_data(const std::string_view &, int &err)
+{
+	err = 0;
+	return nullptr;
+}
+
 std::vector<uint64_t> mock_stack;
 // Set while a test plays a probe with no unwinding context: the attach
 // implementation has no Gum invocation and therefore no frames to return.
@@ -30,7 +40,8 @@ class mock_stack_attach_impl : public bpftime::attach::base_attach_impl {
 	{
 		return 0;
 	}
-	void *call_attach_specific_function(const std::string &name,
+
+	void *call_attach_specific_function(const char *name,
 					    void *data) override
 	{
 		auto *out =
@@ -52,12 +63,11 @@ bpftime::bpf_attach_ctx mock_attach_ctx;
 bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	static const bool initialized = [] {
+		static const int mock_attach_types[] = { 6 };
 		mock_attach_ctx.register_attach_impl(
-			{ 6 }, std::make_unique<mock_stack_attach_impl>(),
-			[](const std::string_view &, int &) {
-				return std::unique_ptr<
-					bpftime::attach::attach_private_data>();
-			});
+			mock_attach_types, 1,
+			std::make_unique<mock_stack_attach_impl>(),
+			null_mock_private_data);
 		return true;
 	}();
 	(void)initialized;

@@ -6,6 +6,7 @@
 #include <cstring>
 #if defined(__linux__)
 #include <cstdio>
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -107,10 +108,11 @@ TEST_CASE("Mapped module paths survive VMA splitting")
 		 "/proc/%d/map_files/%lx-%lx", getpid(),
 		 reinterpret_cast<uintptr_t>(mapping),
 		 reinterpret_cast<uintptr_t>(mapping) + page_size * 2);
-	const auto resolved = resolve_mapped_module_path(module_name);
+	char resolved[FRIDA_MAX_MODULE_PATH];
+	REQUIRE(resolve_mapped_module_path(module_name, resolved,
+					   sizeof(resolved)) == 0);
 	REQUIRE(munmap(mapping, page_size * 2) == 0);
-	REQUIRE(resolved.has_value());
-	REQUIRE(*resolved == file.path);
+	REQUIRE(std::strcmp(resolved, file.path) == 0);
 }
 
 // An address past the module's own mappings must not count as mapped, even

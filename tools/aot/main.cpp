@@ -210,7 +210,7 @@ static int run_ebpf_program(const std::filesystem::path &elf,
 		.add_helper_group_to_prog(&bpftime_prog);
 	bpftime::bpftime_helper_group::get_shm_maps_helper_group()
 		.add_helper_group_to_prog(&bpftime_prog);
-	if (bpftime_prog.load_aot_object(file_buf) < 0)
+	if (bpftime_prog.load_aot_object(file_buf.data(), file_buf.size()) < 0)
 		return 1;
 	uint64_t retval;
 	int ret = bpftime_prog.bpftime_prog_exec(mem.data(), mem.size(), &retval);

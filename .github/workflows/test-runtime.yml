@@ -165,7 +165,7 @@ jobs:
       - name: Install lcov
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev
+          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev clang
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
@@ -199,6 +199,65 @@ jobs:
         run: |
           export BPFTIME_VM_NAME=llvm
           sh .github/script/run_with_backtrace.sh ./build/runtime/unit-test/bpftime_runtime_tests
+      - name: Gate pure-uBPF agent against NEEDED libstdc++ (readelf -d)
+        if: "matrix.container == 'ubuntu-2204'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pure uBPF agent: no LLVM JIT and no GPU/libbpf backends.
+          # -nostdlib++ keeps the C++ standard library out of the dynamic
+          # section; the job fails if NEEDED libstdc++.so reappears. The
+          # remaining undefined C++ ABI symbols (boost::interprocess RTTI,
+          # the temporary bad-alloc exception guards, and spdlog iostream
+          # sinks) are printed so their removal can be tracked.
+          cmake -S . -B build-pureubpf \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
+            -DBPFTIME_ENABLE_ROCM_ATTACH=OFF -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
+            -DBPFTIME_ENABLE_UNIT_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS=-nostdlib++ \
+            -DCMAKE_EXE_LINKER_FLAGS=-nostdlib++
+          cmake --build build-pureubpf -j"$(nproc)" --target bpftime-agent
+          AGENT=build-pureubpf/runtime/agent/libbpftime-agent.so
+          if readelf -d "$AGENT" | grep -q 'NEEDED.*libstdc++'; then
+            echo "::error::libbpftime-agent.so declares a libstdc++.so dependency"
+            readelf -d "$AGENT"
+            exit 1
+          fi
+          echo "readelf -d NEEDED entries (no libstdc++.so):"
+          readelf -d "$AGENT" | grep NEEDED
+          echo "Remaining undefined C++ ABI symbols, grouped by source:"
+          nm -u --demangle "$AGENT" \
+            | grep -E 'std::|__cxa|__gnu_cxx|typeinfo|vtable' \
+            | sed -E 's/^[[:space:]]*U //; s/\(.*//' | sort -u \
+            | awk '
+                /typeinfo|type_info|vtable|VTT|__class_type_info|__si_class|__vmi_class|__function_type|__pointer_type/ { rtti++; next }
+                /__cxa_(throw|begin_catch|end_catch|rethrow|allocate_exception|free_exception|bad_cast|terminate|pure_virtual)|std::(bad_alloc|exception|runtime_error|length_error|system_error)/ { eh++; next }
+                /__cxa_guard|__cxa_thread|_ZTH|__cxa_atexit|__cxa_finalize/ { tls++; next }
+                /basic_iostream|basic_istream|basic_ostream|basic_streambuf|basic_filebuf|basic_ifstream|basic_istringstream|basic_stringbuf|ios_base|basic_ios|locale|numpunct|num_put|use_facet|ctype|char_traits|_Hash_bytes/ { iostream++; next }
+                /std::thread|condition_variable|std::chrono/ { thread++; next }
+                /filesystem|_Rb_tree|_Prime_rehash/ { other++; next }
+                { other++ }
+                END {
+                  printf "  boost::interprocess RTTI / typeinfo / vtable: %d\n", rtti+0
+                  printf "  exception runtime and std exception types:    %d\n", eh+0
+                  printf "  TLS guards / static init / atexit:            %d\n", tls+0
+                  printf "  iostream / locale (spdlog file sinks):         %d\n", iostream+0
+                  printf "  std::thread / condition_variable / chrono:     %d\n", thread+0
+                  printf "  filesystem / tree / hash / other:              %d\n", other+0
+                }'
+          # No-regression ratchet: the pure-uBPF agent still carries these
+          # unresolved C++ ABI symbols until boost::interprocess drops typeid
+          # (#1308), the temporary bad-alloc catch guards are removed (#1281),
+          # and spdlog file sinks stop using iostream/locale (#1411). Fail if
+          # the count grows, so removal work is never silently undone.
+          CPP_UNDEFINED=$(nm -u --demangle "$AGENT" \
+            | grep -cE 'std::|__cxa|__gnu_cxx|typeinfo|vtable' || true)
+          echo "Undefined C++ ABI symbol count: ${CPP_UNDEFINED} (ceiling: 93)"
+          if [ "${CPP_UNDEFINED}" -gt 93 ]; then
+            echo "::error::undefined C++ ABI symbols grew beyond the tracked ceiling; remove the new dependency or update the ceiling in the same PR with justification"
+            exit 1
+          fi
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |

@@ -2,11 +2,10 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <frida_attach_private_data.hpp>
 #include <spdlog/spdlog.h>
-#include <string>
 #include <string_view>
-#include <utility>
 using namespace bpftime::attach;
 
 int frida_attach_private_data::initialize_from_string(const std::string_view &sv)
@@ -35,11 +34,14 @@ int frida_attach_private_data::initialize_from_string(const std::string_view &sv
 		auto offset_part = sv.substr(pos + 1);
 		SPDLOG_DEBUG("Module part is `{}`, offset part is `{}`",
 			     module_part, offset_part);
-		auto resolved_module = resolve_mapped_module_path(module_part);
-		if (!resolved_module) {
+		char resolved_module[FRIDA_MAX_MODULE_PATH];
+		if (int err = resolve_mapped_module_path(
+			    module_part, resolved_module,
+			    sizeof(resolved_module));
+		    err < 0) {
 			SPDLOG_ERROR("Unable to resolve mapped module path `{}`",
 				     module_part);
-			return -ENOENT;
+			return err;
 		}
 		uint64_t offset = 0;
 		if (!parse_u64(offset_part, offset)) {
@@ -47,14 +49,16 @@ int frida_attach_private_data::initialize_from_string(const std::string_view &sv
 			return -EINVAL;
 		}
 		addr = (uintptr_t)resolve_function_addr_by_module_offset(
-			*resolved_module, static_cast<uintptr_t>(offset));
+			resolved_module, static_cast<uintptr_t>(offset));
 		if (addr == 0) {
 			// Leave unmapped modules retryable instead of binding address 0.
 			SPDLOG_DEBUG("Module `{}` is not mapped", module_part);
 			return -ENOENT;
 		}
 		SPDLOG_DEBUG("Resolved address: {:x} from string {}", addr, sv);
-		this->module_name = std::move(*resolved_module);
+		if (std::strlen(resolved_module) + 1 > sizeof(module_name))
+			return -ENAMETOOLONG;
+		std::strcpy(module_name, resolved_module);
 	}
 
 	return 0;

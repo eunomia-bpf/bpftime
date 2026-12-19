@@ -48,8 +48,7 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 	frida_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
-	int id1 = man.create_uprobe_at(func_addr,
-				       [&](const pt_regs &r) { cap1(r); });
+	int id1 = man.create_uprobe_at(func_addr, frida_callback(cap1));
 	REQUIRE(id1 >= 0);
 	uint64_t ret = __test_simple_add(2333, 6666);
 	REQUIRE(cap1.hits == 1);
@@ -57,8 +56,7 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 	REQUIRE(cap1.b == 6666);
 	REQUIRE(ret == 2333 * 2 + 6666);
 
-	int id2 = man.create_uprobe_at(func_addr,
-				       [&](const pt_regs &r) { cap2(r); });
+	int id2 = man.create_uprobe_at(func_addr, frida_callback(cap2));
 	REQUIRE(id2 >= 0);
 	ret = __test_simple_add(2333, 6666);
 	REQUIRE(cap1.hits == 2);
@@ -88,16 +86,14 @@ TEST_CASE("Test uretprobe and reverting")
 	frida_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
-	int id1 = man.create_uretprobe_at(func_addr,
-					  [&](const pt_regs &r) { cap1(r); });
+	int id1 = man.create_uretprobe_at(func_addr, frida_callback(cap1));
 	REQUIRE(id1 >= 0);
 	uint64_t dummy = __test_simple_add(2333, 6666);
 	REQUIRE(cap1.hits == 1);
 	REQUIRE(dummy == 2333 * 2 + 6666);
 	REQUIRE(cap1.rc == dummy);
 
-	int id2 = man.create_uretprobe_at(func_addr,
-					  [&](const pt_regs &r) { cap2(r); });
+	int id2 = man.create_uretprobe_at(func_addr, frida_callback(cap2));
 	REQUIRE(id2 >= 0);
 	dummy = __test_simple_add(2333, 6666);
 	REQUIRE(cap1.hits == 2);
@@ -127,11 +123,10 @@ TEST_CASE("Test the mix usage of uprobe and uretprobe")
 	frida_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
-	int id1 = man.create_uprobe_at(func_addr,
-				       [&](const pt_regs &r) { entry(r); });
+	int id1 = man.create_uprobe_at(func_addr, frida_callback(entry));
 	REQUIRE(id1 >= 0);
 	int id2 = man.create_uretprobe_at(
-		func_addr, [&](const pt_regs &r) { exit_cb(r); });
+		func_addr, frida_callback(exit_cb));
 	REQUIRE(id2 >= 0);
 	uint64_t i = GENERATE(take(10, random(0, 1000)));
 	uint64_t j = GENERATE(take(10, random(0, 1000)));

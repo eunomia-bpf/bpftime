@@ -14,7 +14,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
@@ -364,6 +363,12 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
+// Allocation-free callbacks for pid-set iteration and GPU ringbuf draining:
+// a plain function pointer plus an opaque caller context.
+using pid_iterate_callback = void (*)(int pid, void *ctx);
+using gpu_ringbuf_drain_callback =
+	void (*)(const void *buf, uint64_t size, void *ctx);
+
 // global bpftime share memory
 class bpftime_shm {
 	friend class shm_json_import;
@@ -453,7 +458,7 @@ class bpftime_shm {
 		// Iterate over all pids from the alive agent set. Returns false when
 		// the snapshot could not be read safely.
 		bool iterate_all_pids_in_alive_agent_set(
-			std::function<void(int)> &&cb);
+			pid_iterate_callback cb, void *ctx);
 		// Add a pid into alive syscall-server set
 		bool add_pid_into_alive_syscall_server_set(int pid);
 		// Remove a pid from alive syscall-server set
@@ -461,7 +466,7 @@ class bpftime_shm {
 		// Iterate over all pids from the alive syscall-server set. Returns
 		// false when the snapshot could not be read safely.
 		bool iterate_all_pids_in_alive_syscall_server_set(
-			std::function<void(int)> &&cb);
+			pid_iterate_callback cb, void *ctx);
 
 	// Server-side: clear all existing handlers (maps/progs/links/events) and
 	// reset per-session bookkeeping stored in shm. This is used to allow
@@ -690,8 +695,9 @@ public:
 	// Device-visible base address of the registered shm segment in this
 	// process. Returns 0 when the segment was not registered for the device.
 	uintptr_t get_cuda_segment_device_base();
-	int poll_gpu_ringbuf_map(
-		int mapfd, const std::function<void(const void *, uint64_t)> &);
+	int poll_gpu_ringbuf_map(int mapfd,
+				 gpu_ringbuf_drain_callback fn,
+				 void *fn_ctx);
 #endif
 	~bpftime_shm();
 };

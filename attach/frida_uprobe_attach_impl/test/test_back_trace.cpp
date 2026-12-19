@@ -55,29 +55,32 @@ TEST_CASE("Test with backtrace")
 	SECTION("fuzzy") { use_fuzzy_backtracer = true; }
 	frida_attach_impl impl(use_fuzzy_backtracer);
 	bool invoked = false;
+	auto back_trace_cb = [&](const pt_regs &regs) {
+		invoked = true;
+		stack_walk_data walk;
+		REQUIRE(impl.call_attach_specific_function(
+				"generate_stack", &walk) == &walk);
+		REQUIRE(walk.count > 0);
+		if (!use_fuzzy_backtracer) {
+			for (size_t i = 0; i < 4; i++) {
+				auto addr = walk.frames[i];
+				GumDebugSymbolDetails debug_details;
+				REQUIRE(gum_symbol_details_from_address(
+						(GumReturnAddress)addr,
+						&debug_details) == true);
+				SPDLOG_INFO("symbol name {}",
+					    debug_details.symbol_name);
+				constexpr std::string_view expected_name =
+					"__bpftime_test_attach_with_back_trace__func";
+				REQUIRE(std::string_view(
+						debug_details.symbol_name)
+						.starts_with(expected_name));
+			}
+		}
+	};
 	impl.create_uprobe_at(
 		(void *)&__bpftime_test_attach_with_back_trace__func5,
-		[&](const pt_regs &) {
-			invoked = true;
-			stack_walk_data walk;
-			REQUIRE(impl.call_attach_specific_function(
-					"generate_stack", &walk) == &walk);
-			REQUIRE(walk.count > 0);
-			if (!use_fuzzy_backtracer) {
-				const std::string expected =
-					"__bpftime_test_attach_with_back_trace__func";
-				for (size_t i = 0; i < 4; i++) {
-					GumDebugSymbolDetails details;
-					REQUIRE(gum_symbol_details_from_address(
-							(GumReturnAddress)walk.frames[i],
-							&details) == true);
-					SPDLOG_INFO("symbol name {}",
-						    details.symbol_name);
-					REQUIRE(std::string(details.symbol_name)
-							.starts_with(expected));
-				}
-			}
-		});
+		frida_callback(back_trace_cb));
 	REQUIRE(__bpftime_test_attach_with_back_trace__func1(100) == 635);
 	REQUIRE(invoked == true);
 }
@@ -87,22 +90,27 @@ TEST_CASE("Fuzzy backtracer recovers a call chain without unwind metadata")
 	std::array<std::size_t, 2> fixture_frames{};
 	for (const bool use_fuzzy_backtracer : { false, true }) {
 		frida_attach_impl impl(use_fuzzy_backtracer);
+		auto chain_cb = [&](const pt_regs &) {
+			stack_walk_data walk;
+			REQUIRE(impl.call_attach_specific_function(
+					"generate_stack", &walk) ==
+				&walk);
+			for (size_t i = 0; i < walk.count; ++i) {
+				const auto addr = walk.frames[i];
+				GumDebugSymbolDetails details;
+				if (gum_symbol_details_from_address(
+					    (GumReturnAddress)addr,
+					    &details) &&
+				    std::string_view(details.symbol_name)
+					    .starts_with(
+						    "__bpftime_test_stripped_back_trace__func")) {
+					fixture_frames[use_fuzzy_backtracer]++;
+				}
+			}
+		};
 		impl.create_uprobe_at(
 			(void *)&__bpftime_test_stripped_back_trace__func5,
-			[&](const pt_regs &) {
-				stack_walk_data walk;
-				REQUIRE(impl.call_attach_specific_function(
-						"generate_stack", &walk) == &walk);
-				for (size_t i = 0; i < walk.count; ++i) {
-					GumDebugSymbolDetails details;
-					if (gum_symbol_details_from_address(
-						    (GumReturnAddress)walk.frames[i],
-						    &details) &&
-					    std::string(details.symbol_name)
-						    .starts_with("__bpftime_test_stripped_back_trace__func"))
-						fixture_frames[use_fuzzy_backtracer]++;
-				}
-			});
+			frida_callback(chain_cb));
 		REQUIRE(__bpftime_test_stripped_back_trace__func1(1) == 16);
 	}
 	REQUIRE(fixture_frames[1] >= 3);
