@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise bpftime-aot run with native objects and real input files."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -75,6 +76,26 @@ def main():
             ("missing object", "absent.o", None, 1, None),
             ("missing input", "program.o", "absent.bin", 1, None),
         )
+        tool = Path(cli).parents[1] / "bpftimetool" / "bpftimetool"
+        isolated = dict(env, BPFTIME_GLOBAL_SHM_NAME=work.name)
+        state = work / "programs.json"
+        # Each program returns its own slot, making overwrites observable.
+        state.write_text(json.dumps({
+            str(fd): {"type": "bpf_prog_handler", "name": name,
+                      "attr": {"type": 1, "cnt": 2, "attach_fds": [],
+                               "insns": f"b7000000{fd:02x}0000009500000000000000"}}
+            for fd, name in [(7, "same"), (9, "same"), (11, "")]
+        }))
+        try:
+            subprocess.run([tool, "import", state], env=isolated, check=True)
+            subprocess.run([cli, "compile", "-o", work], env=isolated,
+                           check=True, timeout=30)
+        finally:
+            subprocess.run([tool, "remove"], env=isolated, check=True)
+        cases += (("first slot", "same.o", None, 0, 7),
+                  ("duplicate name", "same-9.o", None, 0, 9),
+                  ("unnamed slot", "prog-11.o", None, 0, 11))
+
         for name, obj, memory, status, value in cases:
             args = [cli, "run", str(work / obj)]
             if memory is not None:
