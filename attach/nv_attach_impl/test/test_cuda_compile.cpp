@@ -5,9 +5,10 @@
 #include "cuda_helper_abi.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include <bpftime_prog.hpp>
+#include <bpftime_shm.hpp>
+#include <cuda.h>
 #include <chrono>
 #include <cstdlib>
-#include <cuda.h>
 #include <iterator>
 #include <thread>
 
@@ -125,4 +126,26 @@ TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
 	// A CUDA context costs on the order of 100 MiB of device memory; four
 	// tiny maps allocate a few MiB at most.
 	CHECK((long long)free_before - (long long)free_after < 32LL << 20);
+}
+
+TEST_CASE("Closing a GPU array map releases its device buffer")
+{
+	REQUIRE(cuInit(0) == CUDA_SUCCESS);
+	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
+	bpf_map_attr attr;
+	attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+	attr.key_size = sizeof(uint32_t);
+	attr.value_size = 1 << 20;
+	attr.max_ents = 256; // 256 MiB device buffer
+	auto free_device_bytes = [] {
+		size_t free_bytes = 0, total = 0;
+		REQUIRE(cuMemGetInfo(&free_bytes, &total) == CUDA_SUCCESS);
+		return free_bytes;
+	};
+	int fd = bpftime_maps_create(-1, "gpu_free", attr);
+	REQUIRE(fd >= 0);
+	const size_t with_map = free_device_bytes();
+	bpftime_close(fd);
+	CHECK(free_device_bytes() >= with_map + (128u << 20));
+	bpftime_destroy_global_shm();
 }

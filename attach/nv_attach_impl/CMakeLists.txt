@@ -100,7 +100,12 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptx_pass_config.h"
      CONTENT "#pragma once\nstatic constexpr const char *DEFAULT_PTX_PASS_EXECUTABLE = \"$<JOIN:${PTX_PASS_EXECUTABLE},:>\";static constexpr const char* DEFAULT_PTX_COMPILER_SHARED_LIB=\"$<JOIN:${PTX_COMPILER_SHARED_LIB},:>\";\n")
 
 
-target_link_options(bpftime_nv_attach_impl PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_nv_attach_impl>" "-Wl,--no-whole-archive")
+# SHELL: keeps the three flags together. Given as separate options, CMake
+# de-duplicates the bare --whole-archive/--no-whole-archive against the ones
+# other targets (bpftime_ubpf_vm) already put on the consumer's link line, the
+# archive lands outside the window, and the unreferenced constructor that
+# registers the GPU map ops (bpf_attach_ctx_cuda.cpp) is dropped.
+target_link_options(bpftime_nv_attach_impl PUBLIC "SHELL:-Wl,--whole-archive $<TARGET_FILE:bpftime_nv_attach_impl> -Wl,--no-whole-archive")
 
 add_subdirectory(test)
 

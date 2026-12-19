@@ -93,9 +93,13 @@ int map_get_next_key(int id, const void *key, void *next_key,
 		});
 }
 
+template <typename Impl>
 void map_free(int id)
 {
-	segment_of().destroy_ptr(handler_of(id).get_map_impl_raw());
+	// Destroy through the concrete type so ~Impl releases its device
+	// buffers and host registrations.
+	segment_of().destroy_ptr(
+		static_cast<Impl *>(handler_of(id).get_map_impl_raw()));
 }
 
 // Lazily create the process CUDA context used while constructing GPU maps.
@@ -326,7 +330,7 @@ bool is_gpu_map_type(bpf_map_type type)
 
 #define GPU_MAP_OPS(IMPL, ALLOC_FN)                                            \
 	bpftime_map_ops {                                                     \
-		.alloc_map = ALLOC_FN, .map_free = map_free,                 \
+		.alloc_map = ALLOC_FN, .map_free = map_free<IMPL>,           \
 		.elem_lookup = elem_lookup<IMPL>,                             \
 		.elem_update = elem_update<IMPL>,                             \
 		.elem_delete = elem_delete<IMPL>,                             \
