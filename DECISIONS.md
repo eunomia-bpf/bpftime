@@ -396,6 +396,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
 
+- **2026-12-19: combine on-CPU and out-of-process wall-clock sampling by default with no new environment variable** ([#1356](https://github.com/eunomia-bpf/bpftime/pull/1356), superseding the earlier opt-in flag discussion from #1128).
+
+  > 不要引入新的环境变量。如果可以的话就用这个方式作为 cpu 采样的默认。
+  >
+  > 能不能 wall 和 on cpu 结合
+
+  - **Combined default, zero new knobs**: When a software `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK` BPF program is attached, running (on-CPU) threads are sampled by Linux `perf_event_open` while blocked (off-CPU) threads are sampled out of process from user `sp`/`pc` in `/proc/<pid>/task/<tid>/syscall` plus a bounded `process_vm_readv` stack snapshot; running lines in `/proc/<tid>/syscall` are skipped so active threads are never double-sampled, and no new `BPFTIME_*` environment variable is added.
+  - **Bounded multi-thousand-thread scaling**: Targets live in a fixed preallocated `std::array` table (`MAX_WALL_TARGETS = 2048`, zero runtime heap growth) populated main-threads-first (`tid == pid`). Each tick visits main threads first at their full configured rate and rate-bounds background blocked threads (`<= 500/s` total, `<= 16/tick`) so thousands of idle worker threads cannot saturate collector CPU or buffers, while active background threads still receive full kernel on-CPU perf sampling. System-wide specs only wall-sample registered alive agent PIDs.
+
 - **2026-12-18: `STACK_TRACE` is fully lock-free with a preallocated slot pool, atomic bucket indices, and a tagged lock-free free list (zero mutexes)** ([#1135](https://github.com/eunomia-bpf/bpftime/pull/1135); supersedes the 2026-12-13 64-stripe `robust_shm_recovering_mutex` design for this map and moves `STACK_TRACE` into the L0 lock-free layer of the lock inventory below).
 
   > 为啥还有锁? 这个本质上是啥

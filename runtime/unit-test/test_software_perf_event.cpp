@@ -576,6 +576,40 @@ std::pair<int, int> create_counting_perf_prog(const char *name)
 	REQUIRE(prog_fd >= 0);
 	return { map_fd, prog_fd };
 }
+
+// Attaches a CPU_CLOCK software perf event at the given frequency to one
+// target process and binds it to an already-created counting BPF program.
+void attach_cpu_clock(int rate, pid_t target_pid, int prog_fd)
+{
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, rate, true,
+						      target_pid, true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+}
+
+uint64_t read_map_u64(int map_fd, uint32_t key)
+{
+	auto *p = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &key));
+	return p ? *p : 0;
+}
+
+// Drives a fixed number of sampler ticks instead of polling until a
+// wall-clock deadline. A throttled runner (for example a container with
+// a CFS CPU quota) keeps advancing wall time while the collector is
+// descheduled, so sample counts follow the ticks the sampler actually
+// ran rather than the elapsed wall clock. The cadence stays above the
+// sampler's 5 ms internal poll throttle so every tick does full work.
+void run_sampler_ticks(bpftime::software_perf_event_sampler &sampler,
+		       int ticks, std::chrono::milliseconds cadence)
+{
+	for (int i = 0; i < ticks; ++i) {
+		sampler.poll();
+		std::this_thread::sleep_for(cadence);
+	}
+}
 } // namespace
 
 TEST_CASE("Collector resolves target thread TLS fsbase without LD_PRELOAD via tcbhead_t scan",
@@ -1165,6 +1199,196 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 	}
 	REQUIRE(drained_within_window);
 	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
+}
+TEST_CASE("Default software perf sampler combines wall-clock sampling for blocked threads",
+	  "[perf_event][software_perf_event]")
+{
+	scoped_perf_shm env("SoftwarePerfWallClockShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_wall");
+	attach_cpu_clock(50, child, prog_fd);
+
+	bpftime::software_perf_event_sampler sampler;
+	// Fixed ticks instead of a wall deadline: a blocked child is due
+	// every second tick at 50 Hz with a 10 ms cadence, so 25 ticks
+	// produce continuous samples regardless of scheduler contention.
+	run_sampler_ticks(sampler, 25, std::chrono::milliseconds(10));
+	REQUIRE(read_map_u64(map_fd, 0) >= 5);
+}
+
+TEST_CASE("Wall-clock sampling prioritizes the main thread over workers",
+	  "[perf_event][software_perf_event]")
+{
+	// 511 sleeping workers plus the main thread give twice as many
+	// targets as the per-tick sample cap. Every target shares one 100 Hz
+	// spec (10 ms period) while polling every 15 ms, so all 512 targets
+	// are due on every tick; the main thread is visited first and the
+	// background pass is capped at 16 samples per tick.
+	constexpr int kWorkers = 511;
+	scoped_perf_shm env("SoftwarePerfWallMainShm");
+	int ready[2];
+	REQUIRE(pipe(ready) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ready[0]);
+		std::atomic<int> started{ 0 };
+		std::vector<std::thread> workers;
+		workers.reserve(kWorkers);
+		for (int i = 0; i < kWorkers; ++i) {
+			workers.emplace_back([&] {
+				started.fetch_add(1,
+						  std::memory_order_release);
+				for (;;)
+					pause();
+			});
+		}
+		while (started.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		char ok = 1;
+		(void)write(ready[1], &ok, 1);
+		close(ready[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	close(ready[1]);
+	env.child = child;
+	char ok = 0;
+	REQUIRE(read(ready[0], &ok, 1) == 1);
+	close(ready[0]);
+
+	// Slot 0 counts every sample; slot 2 counts samples whose tid equals
+	// its pid, i.e. samples of the process main thread.
+	const int map_fd = bpftime_maps_create(
+		-1, "test_sw_wall_main",
+		{ .type = BPF_MAP_TYPE_ARRAY, .key_size = 4,
+		  .value_size = 8, .max_ents = 4 });
+	REQUIRE(map_fd >= 0);
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	const std::vector<ebpf_inst> prog = {
+		mk(0x85, 0, 0, 0, 14),  mk(0xbf, 6, 0, 0, 0),
+		mk(0x62, 10, 0, -4, 0), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
+		mk(0xbc, 4, 6, 0, 0),   mk(0xbf, 3, 6, 0, 0),
+		mk(0x77, 3, 0, 0, 32),  mk(0x5d, 4, 3, 10, 0),
+		mk(0x62, 10, 0, -4, 2), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
+		mk(0xb7, 0, 0, 0, 0),   mk(0x95, 0, 0, 0, 0),
+	};
+	const int prog_fd = bpftime_progs_create(
+		-1, prog.data(), prog.size(), "test_sw_wall_main",
+		BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+
+	attach_cpu_clock(100, child, prog_fd);
+
+	constexpr uint32_t k_total = 0, k_main = 2;
+	bpftime::software_perf_event_sampler sampler;
+	// 40 fixed ticks at a 15 ms cadence give every target the same
+	// sampler opportunities on any runner instead of coupling counts
+	// to a 700 ms wall-clock window that a throttled CI container can
+	// spend mostly descheduled.
+	run_sampler_ticks(sampler, 40, std::chrono::milliseconds(15));
+	const uint64_t total = read_map_u64(map_fd, k_total);
+	const uint64_t main_samples = read_map_u64(map_fd, k_main);
+	// The main thread is due on every tick (15 ms cadence vs 10 ms
+	// period), so the bound tolerates an occasional unreadable
+	// /proc snapshot but rejects main-thread starvation by workers.
+	REQUIRE(main_samples >= 30);
+	// Background workers still contribute rate-bounded samples
+	// (<= 500/s total, <= 16/tick) instead of saturating the collector.
+	REQUIRE(total > main_samples);
+	REQUIRE(total - main_samples >= 32);
+	// Main-thread priority keeps the main-to-total ratio bounded even
+	// with 511 sleeping background threads.
+	REQUIRE(main_samples * 32 >= total);
+}
+
+TEST_CASE("Wall-clock per-target rates avoid oversampling the slow target",
+	  "[perf_event][software_perf_event]")
+{
+	// Two single-threaded children, both blocked in pause(): a 1 Hz spec
+	// and a 20 Hz spec. The slow target must keep its own 1 s cadence
+	// instead of being sampled at the fast target's 20 Hz rate.
+	scoped_perf_shm env("SoftwarePerfWallMixedRateShm");
+	pid_t slow_pid = fork();
+	REQUIRE(slow_pid >= 0);
+	if (slow_pid == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	pid_t fast_pid = fork();
+	REQUIRE(fast_pid >= 0);
+	if (fast_pid == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	struct child_guard {
+		pid_t a, b;
+		~child_guard()
+		{
+			if (a > 0) {
+				kill(a, SIGKILL);
+				waitpid(a, nullptr, 0);
+			}
+			if (b > 0) {
+				kill(b, SIGKILL);
+				waitpid(b, nullptr, 0);
+			}
+		}
+	} cg{ slow_pid, fast_pid };
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [slow_map, slow_prog] =
+		create_counting_perf_prog("test_wall_slow");
+	auto [fast_map, fast_prog] =
+		create_counting_perf_prog("test_wall_fast");
+	attach_cpu_clock(1, slow_pid, slow_prog);	// 1 Hz, 1 s period
+	attach_cpu_clock(20, fast_pid, fast_prog);	// 20 Hz, 50 ms period
+
+	bpftime::software_perf_event_sampler sampler;
+	const auto start = std::chrono::steady_clock::now();
+	// A fixed tick count keeps sampler opportunities independent of
+	// wall time: a CFS-throttled runner keeps advancing the clock
+	// while the collector is descheduled, so count-based expectations
+	// must follow ticks that actually ran instead of a wall deadline.
+	run_sampler_ticks(sampler, 120, std::chrono::milliseconds(10));
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const uint64_t elapsed_s =
+		std::chrono::duration_cast<std::chrono::seconds>(elapsed)
+			.count();
+	const uint64_t slow_cnt = read_map_u64(slow_map, 0);
+	const uint64_t fast_cnt = read_map_u64(fast_map, 0);
+	// The 1 Hz target stays at roughly one sample per measured second
+	// (plus scheduling slack). An oversampled target running at the
+	// 20 Hz rate would produce tens of samples per second and fail
+	// this measured-window ceiling.
+	REQUIRE(slow_cnt >= 1);
+	REQUIRE(slow_cnt <= static_cast<uint64_t>(elapsed_s) + 2);
+	// 120 ticks against a 50 ms period yield ~24 fast samples on an
+	// unthrottled runner; throttling only adds overdue opportunities.
+	REQUIRE(fast_cnt >= 16);
+	REQUIRE(fast_cnt >= 3 * slow_cnt);
 }
 #endif
 
