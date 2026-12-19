@@ -2,14 +2,17 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include "json.hpp"
 namespace ptxpass
@@ -67,6 +70,19 @@ enum ExitCode {
 	TransformFailed = 66,
 	UnknownError = 70,
 };
+
+// Raw-PTX pass ABI v2. Normal outcomes are 0..2; errors are negative
+// ExitCode values so they cannot be mistaken for a status.
+enum PtxPassV2Status : int {
+	PTXPASS_V2_UNMODIFIED = 0,
+	PTXPASS_V2_MODIFIED = 1,
+	PTXPASS_V2_BUFFER_TOO_SMALL = 2,
+};
+
+using process_input_v2_fn = int (*)(const char *ptx, size_t ptx_len,
+				    const char *meta_json, size_t meta_len,
+				    char *out, size_t out_len,
+				    size_t *out_written);
 
 // Runtime I/O (JSON over stdin/stdout)
 namespace runtime_input
@@ -245,39 +261,100 @@ load_pass_config_from_file(const std::filesystem::path &path)
 static inline std::optional<runtime_request::RuntimeRequest>
 pass_runtime_request_from_string(std::string_view str)
 {
+	if (str.empty())
+		return std::nullopt;
 	auto j = nlohmann::json::parse(str.begin(), str.end(), nullptr, false);
-	auto in_it = j.is_object() ? j.find("input") : j.end();
-	auto insns_it = j.is_object() ? j.find("ebpf_instructions") : j.end();
-	if (j.is_discarded() || in_it == j.end() || !in_it->is_object() ||
+	if (j.is_discarded() || !j.is_object())
+		return std::nullopt;
+	auto in_it = j.find("input");
+	auto insns_it = j.find("ebpf_instructions");
+	if (in_it == j.end() || !in_it->is_object() ||
 	    insns_it == j.end() || !insns_it->is_array())
 		return std::nullopt;
 	runtime_request::RuntimeRequest out;
 	auto get_str = [&](const char *k, std::string &dst) {
-		if (auto it = in_it->find(k);
-		    it != in_it->end() && it->is_string())
-			dst = it->get_ref<const std::string &>();
+		auto it = in_it->find(k);
+		if (it == in_it->end())
+			return true;
+		if (!it->is_string())
+			return false;
+		dst = it->get_ref<const std::string &>();
+		return true;
 	};
-	get_str("full_ptx", out.input.full_ptx);
-	get_str("to_patch_kernel", out.input.to_patch_kernel);
-	get_str("global_ebpf_map_info_symbol",
-		out.input.global_ebpf_map_info_symbol);
-	get_str("ebpf_communication_data_symbol",
-		out.input.ebpf_communication_data_symbol);
+	if (!get_str("full_ptx", out.input.full_ptx) ||
+	    !get_str("to_patch_kernel", out.input.to_patch_kernel) ||
+	    !get_str("global_ebpf_map_info_symbol",
+		     out.input.global_ebpf_map_info_symbol) ||
+	    !get_str("ebpf_communication_data_symbol",
+		     out.input.ebpf_communication_data_symbol))
+		return std::nullopt;
+	auto read_u32 = [](const nlohmann::json &value, uint32_t &dst) {
+		if (!value.is_number_unsigned())
+			return false;
+		const auto n =
+			value.get_ref<const nlohmann::json::number_unsigned_t &>();
+		if (n > std::numeric_limits<uint32_t>::max())
+			return false;
+		dst = static_cast<uint32_t>(n);
+		return true;
+	};
 	out.ebpf_instructions.reserve(insns_it->size());
 	for (const auto &item : *insns_it) {
-		auto hi = item.is_object() ? item.find("upper_32bit") :
-					     item.end();
-		auto lo = item.is_object() ? item.find("lower_32bit") :
-					     item.end();
-		if (hi == item.end() || !hi->is_number_unsigned() ||
-		    lo == item.end() || !lo->is_number_unsigned())
+		if (!item.is_object())
 			return std::nullopt;
+		auto hi = item.find("upper_32bit");
+		auto lo = item.find("lower_32bit");
 		EbpfInstructionPair pair;
-		pair.upper_32bit = hi->get<uint32_t>();
-		pair.lower_32bit = lo->get<uint32_t>();
+		if (hi == item.end() || lo == item.end() ||
+		    !read_u32(*hi, pair.upper_32bit) ||
+		    !read_u32(*lo, pair.lower_32bit))
+			return std::nullopt;
 		out.ebpf_instructions.push_back(pair);
 	}
 	return out;
+}
+
+template <typename FastRejectFn, typename TransformFn>
+inline int run_process_input_v2(const char *ptx, size_t ptx_len,
+				const char *meta_json, size_t meta_len,
+				char *out, size_t out_len, size_t *out_written,
+				const pass_config::PassConfig &cfg,
+				FastRejectFn &&fast_reject,
+				TransformFn &&transform)
+{
+	if (out_written == nullptr)
+		return -ExitCode::InputError;
+	*out_written = 0;
+	if ((ptx == nullptr && ptx_len != 0) || meta_json == nullptr ||
+	    meta_len == 0 || (out == nullptr && out_len != 0))
+		return -ExitCode::InputError;
+	auto req = pass_runtime_request_from_string(
+		std::string_view(meta_json, meta_len));
+	if (!req)
+		return -ExitCode::InputError;
+	std::string_view ptx_view =
+		ptx != nullptr ? std::string_view(ptx, ptx_len) :
+				 std::string_view();
+	if (fast_reject(ptx_view, *req))
+		return PtxPassV2Status::PTXPASS_V2_UNMODIFIED;
+	std::string ptx_text(ptx_view);
+	if (!cfg.validation.is_null() && !cfg.validation.empty() &&
+	    !validate_input(ptx_text, cfg.validation))
+		return -ExitCode::TransformFailed;
+	auto result = transform(ptx_text, *req);
+	if (!result)
+		return -ExitCode::TransformFailed;
+	const auto &[output, modified] = *result;
+	if (!modified)
+		return PtxPassV2Status::PTXPASS_V2_UNMODIFIED;
+	if (output.size() > out_len) {
+		*out_written = output.size();
+		return PtxPassV2Status::PTXPASS_V2_BUFFER_TOO_SMALL;
+	}
+	if (out != nullptr && !output.empty())
+		std::memcpy(out, output.data(), output.size());
+	*out_written = output.size();
+	return PtxPassV2Status::PTXPASS_V2_MODIFIED;
 }
 } // namespace ptxpass
 

@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <cstring>
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <link.h>
@@ -307,6 +308,145 @@ TEST_CASE("PTX passes skip eBPF compilation for missing kernels", "[ptxpass]")
 		CAPTURE(path);
 		int status = run_pass_in_child(
 			path, MINIMAL_PTX, "missing_kernel", { UINT64_MAX });
+		REQUIRE(WIFEXITED(status));
+		REQUIRE(WEXITSTATUS(status) == 0);
+	}
+}
+
+static std::string make_runtime_metadata_json(const std::string &kernel,
+					      const std::vector<uint64_t> &words)
+{
+	ptxpass::runtime_request::RuntimeRequest req;
+	req.input.to_patch_kernel = kernel;
+	req.set_ebpf_instructions(words);
+	nlohmann::json json;
+	ptxpass::runtime_request::to_json(json, req);
+	json["input"].erase("full_ptx");
+	return json.dump();
+}
+
+static int run_v2_pass_checks(const char *path, const std::string &modified_ptx)
+{
+	pid_t pid = fork();
+	if (pid != 0) {
+		int status = 0;
+		if (pid < 0 || waitpid(pid, &status, 0) != pid)
+			return -1;
+		return status;
+	}
+
+#if defined(__GLIBC__)
+	void *handle = dlmopen(LM_ID_NEWLM, path, RTLD_NOW | RTLD_LOCAL);
+#else
+	void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+	if (handle == nullptr)
+		_exit(2);
+	auto process_input_v2 = reinterpret_cast<ptxpass::process_input_v2_fn>(
+		dlsym(handle, "process_input_v2"));
+	if (process_input_v2 == nullptr)
+		_exit(3);
+
+	{
+		auto meta = make_runtime_metadata_json("missing_kernel",
+						       { UINT64_MAX });
+		char sentinel[16];
+		std::memset(sentinel, 0x5a, sizeof(sentinel));
+		size_t written = 12345;
+		int status = process_input_v2(
+			MINIMAL_PTX.data(), MINIMAL_PTX.size(),
+			meta.data(), meta.size(), sentinel, sizeof(sentinel),
+			&written);
+		if (status != ptxpass::PtxPassV2Status::PTXPASS_V2_UNMODIFIED ||
+		    written != 0)
+			_exit(4);
+		for (char byte : sentinel) {
+			if (byte != 0x5a)
+				_exit(5);
+		}
+	}
+
+	for (const char *bad_meta :
+	     { "{not json", "[]", "null",
+	       R"({"input":[],"ebpf_instructions":[]})",
+	       R"({"input":{},"ebpf_instructions":{}})",
+	       R"({"input":{"to_patch_kernel":42},"ebpf_instructions":[]})",
+	       R"({"input":{"full_ptx":1},"ebpf_instructions":[]})",
+	       R"({"input":{"to_patch_kernel":"foo"},"ebpf_instructions":[{"upper_32bit":-1,"lower_32bit":0}]})",
+	       R"({"input":{"to_patch_kernel":"foo"},"ebpf_instructions":[{"upper_32bit":4294967296,"lower_32bit":0}]})",
+	       R"({"input":{"to_patch_kernel":"foo"},"ebpf_instructions":[{"upper_32bit":0}]})" }) {
+		size_t written = 12345;
+		int status = process_input_v2(
+			modified_ptx.data(), modified_ptx.size(), bad_meta,
+			std::strlen(bad_meta), nullptr, 0, &written);
+		if (status != -ptxpass::ExitCode::InputError || written != 0)
+			_exit(6);
+	}
+
+	using process_input_legacy_fn = int (*)(const char *, int, char *);
+	auto process_input = reinterpret_cast<process_input_legacy_fn>(
+		dlsym(handle, "process_input"));
+	if (process_input == nullptr)
+		_exit(7);
+	std::vector<uint64_t> words = { 0xb7, 0x95 };
+	ptxpass::runtime_request::RuntimeRequest request;
+	request.input.full_ptx = modified_ptx;
+	request.input.to_patch_kernel = "foo";
+	request.set_ebpf_instructions(words);
+	nlohmann::json legacy_input = request;
+	std::vector<char> legacy_output(4 << 20);
+	if (process_input(legacy_input.dump().c_str(),
+			  static_cast<int>(legacy_output.size()),
+			  legacy_output.data()) != ptxpass::ExitCode::Success)
+		_exit(8);
+	auto legacy_response =
+		nlohmann::json::parse(legacy_output.data())
+			.get<ptxpass::runtime_response::RuntimeResponse>();
+	if (!legacy_response.modified)
+		_exit(9);
+
+	auto meta = make_runtime_metadata_json("foo", words);
+	char tiny[8];
+	std::memset(tiny, 0x5a, sizeof(tiny));
+	size_t written = 0;
+	int status = process_input_v2(
+		modified_ptx.data(), modified_ptx.size(), meta.data(),
+		meta.size(), tiny, sizeof(tiny), &written);
+	if (status != ptxpass::PtxPassV2Status::PTXPASS_V2_BUFFER_TOO_SMALL ||
+	    written != legacy_response.output_ptx.size() ||
+	    written <= sizeof(tiny) || tiny[0] != 0x5a)
+		_exit(10);
+	std::vector<char> v2_output(written);
+	written = 0;
+	status = process_input_v2(
+		modified_ptx.data(), modified_ptx.size(), meta.data(),
+		meta.size(), v2_output.data(), v2_output.size(), &written);
+	if (status != ptxpass::PtxPassV2Status::PTXPASS_V2_MODIFIED ||
+	    written != legacy_response.output_ptx.size() ||
+	    std::memcmp(v2_output.data(), legacy_response.output_ptx.data(),
+			written) != 0)
+		_exit(11);
+	_exit(0);
+}
+
+TEST_CASE("PTX pass v2 ABI matches v1 and handles metadata and sizing",
+	  "[ptxpass]")
+{
+	std::string memcapture_ptx = KERNEL_WITH_BODY;
+	const std::string marker = "    mov.u32 %r1, 42;";
+	const auto marker_pos = memcapture_ptx.find(marker);
+	REQUIRE(marker_pos != std::string::npos);
+	memcapture_ptx.replace(
+		marker_pos, marker.size(),
+		"    ld.global.u32 %r1, [%rd1];\n    st.global.u32 [%rd2], %r1;");
+	const char *paths[] = { BPFTIME_KPROBE_ENTRY_PASS,
+				BPFTIME_KRETPROBE_PASS,
+				BPFTIME_KPROBE_MEMCAPTURE_PASS };
+	const std::string *inputs[] = { &KERNEL_WITH_BODY, &KERNEL_WITH_BODY,
+					&memcapture_ptx };
+	for (size_t i = 0; i < 3; ++i) {
+		CAPTURE(paths[i]);
+		int status = run_v2_pass_checks(paths[i], *inputs[i]);
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}

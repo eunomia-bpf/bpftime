@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <regex>
 #include <sstream>
@@ -526,8 +527,10 @@ nv_attach_impl::nv_attach_impl()
 		}
 		auto process_input =
 			(process_input_fn)dlsym(handle, "process_input");
-		if (!process_input) {
-			SPDLOG_ERROR("Symbol process_input not found in {}",
+		auto process_input_v2 = (ptxpass::process_input_v2_fn)dlsym(
+			handle, "process_input_v2");
+		if (!process_input && !process_input_v2) {
+			SPDLOG_ERROR("Symbol process_input or process_input_v2 not found in {}",
 				     path.c_str());
 			dlclose(handle);
 			continue;
@@ -550,7 +553,7 @@ nv_attach_impl::nv_attach_impl()
 		this->pass_configurations.emplace_back(
 			std::make_unique<pass_cfg_with_exec_path>(
 				path, *parsed_cfg, print_config, process_input,
-				handle));
+				process_input_v2, handle));
 	}
 	{
 		const char *provided_compiler_lib =
@@ -884,6 +887,45 @@ nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
 	SPDLOG_INFO("Got {} PTX files", all_ptx.size());
 	return all_ptx;
 }
+static bool run_ptx_pass_v2(const ptxpass::process_input_v2_fn process,
+			    const std::string &ptx,
+			    const std::string &meta_json,
+			    const std::string &kernel,
+			    ptxpass::runtime_response::RuntimeResponse &resp)
+{
+	size_t out_cap = ptx.size() * 2 + (64U << 10);
+	if (out_cap < (256U << 10))
+		out_cap = 256U << 10;
+	std::unique_ptr<char[]> out_buf;
+	size_t out_written = 0;
+	int status = 0;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		out_buf.reset(new (std::nothrow) char[out_cap]);
+		if (!out_buf) {
+			SPDLOG_ERROR(
+				"Unable to allocate {} bytes for PTX pass v2 output",
+				out_cap);
+			return false;
+		}
+		out_written = 0;
+		status = process(ptx.data(), ptx.size(), meta_json.data(),
+				 meta_json.size(), out_buf.get(), out_cap,
+				 &out_written);
+		if (status != ptxpass::PTXPASS_V2_BUFFER_TOO_SMALL ||
+		    out_written <= out_cap)
+			break;
+		out_cap = out_written;
+	}
+	if (status == ptxpass::PTXPASS_V2_MODIFIED && out_written <= out_cap) {
+		resp.output_ptx.assign(out_buf.get(), out_written);
+		resp.modified = true;
+		return true;
+	}
+	if (status == ptxpass::PTXPASS_V2_UNMODIFIED)
+		return true;
+	SPDLOG_ERROR("Unable to run pass v2 on kernel {}: {}", kernel, status);
+	return false;
+}
 std::optional<std::map<std::string, std::tuple<std::string, bool>>>
 nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 {
@@ -939,22 +981,38 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 						       input_json.size());
 
 					ptxpass::runtime_response::RuntimeResponse
-						resp;
-
-					cache_mutex.lock();
-					if (auto itr = this->patch_cache.find(
-						    sha256_string);
-					    itr != this->patch_cache.end()) {
-						SPDLOG_INFO(
-							"Patching request {} found in cache",
-							sha256_string);
-						resp = itr->second;
-						cache_mutex.unlock();
-					} else {
-						cache_mutex.unlock();
+						resp{};
+					bool cache_hit = false;
+					{
+						std::lock_guard<std::mutex>
+							cache_guard(
+								cache_mutex);
+						if (auto itr = this->patch_cache
+								       .find(sha256_string);
+						    itr != this->patch_cache
+									   .end()) {
+							SPDLOG_INFO(
+								"Patching request {} found in cache",
+								sha256_string);
+							resp = itr->second;
+							cache_hit = true;
+						}
+					}
+					if (!cache_hit) {
 						SPDLOG_INFO(
 							"Patching request {} not found in cache, patching..",
 							sha256_string);
+					}
+					if (!cache_hit &&
+					    hook_entry.config->process_input_v2) {
+						in["input"].erase("full_ptx");
+						if (!run_ptx_pass_v2(
+							    hook_entry.config
+								    ->process_input_v2,
+							    current_ptx, in.dump(),
+							    kernel, resp))
+							return;
+					} else if (!cache_hit) {
 						bool parsed = false;
 						std::string last_parse_error;
 						constexpr size_t kMinBufBytes =
@@ -1026,19 +1084,23 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 								last_parse_error);
 							return;
 						}
+					}
+					if (!cache_hit) {
 						std::lock_guard<std::mutex>
-							_cache_guard(
+							cache_guard(
 								cache_mutex);
 						patch_cache[sha256_string] =
 							resp;
 					}
-					current_ptx = resp.output_ptx;
+					if (resp.modified) {
+						current_ptx = std::move(
+							resp.output_ptx);
+						modified_kernels.push_back(
+							kernel);
+					}
 					should_add_trampoline =
 						should_add_trampoline ||
 						resp.modified;
-					if (resp.modified)
-						modified_kernels.push_back(
-							kernel);
 				}
 			}
 			if (!should_add_trampoline)
