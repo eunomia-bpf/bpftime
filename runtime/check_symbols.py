@@ -25,14 +25,41 @@ SUBSTR = (
     "_Unwind_Resume",
     "panicking",
 )
+# Undefined symbol type letters in GNU and BSD nm output.
+UNDEF_TYPES = {"U", "w", "v", "W", "V"}
 
 if len(sys.argv) != 2:
     sys.exit("usage: check_symbols.py <libbpftime_runtime_rs.a>")
-out = subprocess.run(["nm", "-u", sys.argv[1]], text=True,
-                     capture_output=True, check=True).stdout
-undef = {tok for line in out.splitlines() for tok in line.split()[1:]}
-bad = sorted(t for t in undef
-             if t in EXACT or any(mark in t for mark in SUBSTR))
+# BSD nm (macOS) exits non-zero when archive members carry no symbols, so the
+# return code is not authoritative; parse the lines and only fail on a missing
+# binary or an actual forbidden symbol.
+proc = subprocess.run(["nm", "-u", sys.argv[1]], text=True, capture_output=True)
+if proc.returncode != 0 and not proc.stdout.strip():
+    sys.exit("nm could not read the archive: " + proc.stderr.strip())
+
+undef = set()
+for line in proc.stdout.splitlines():
+    tokens = line.split()
+    # GNU: "                 U memcpy"; BSD: "                 U _memcpy".
+    # Archive member headers ("lib.a(member.o):") have no type letter and
+    # are skipped.
+    if len(tokens) >= 2 and tokens[0] in UNDEF_TYPES:
+        undef.update(tokens[1:])
+
+
+def names(symbol):
+    # macOS prefixes C symbols with one leading underscore.
+    yield symbol
+    if symbol.startswith("_"):
+        yield symbol[1:]
+
+
+bad = sorted(
+    symbol
+    for symbol in undef
+    if any(name in EXACT or any(mark in name for mark in SUBSTR)
+           for name in names(symbol))
+)
 if bad:
     sys.exit("forbidden undefined symbols: " + ", ".join(bad))
 print("PASS: no panic/heap/exception symbols in " + sys.argv[1])
