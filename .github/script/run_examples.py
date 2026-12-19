@@ -34,7 +34,10 @@ EXAMPLES = [
     dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="", syscall_trace=False, expected="----- DATA -----"),
     dict(name="bashreadline", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./bashreadline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected=": bpftime-readline-test", server_only=True),
     dict(name="gethostlatency", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./gethostlatency", victim="getent ahosts localhost", syscall_trace=False, expected="localhost", server_only=True),
-    dict(name="memleak", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./memleak -p 1 1", victim="getent ahosts localhost", syscall_trace=False, expected="allocations from stack", server_only=True),
+    dict(name="memleak", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./memleak -p 1 1", victim="getent ahosts localhost", syscall_trace=False, expected="allocations from stack", server_only=True,
+         # memleak's preallocated maps (a 1M-entry allocs hash and a 10240 x 1016-byte
+         # stack_traces map) need about 60 MiB, more than the 50 MiB default segment.
+         env={"BPFTIME_SHM_MEMORY_MB": "256"}),
     dict(name="syscount", path="tracing/syscount", executable="./syscount", victim="/bin/bash", syscall_trace=False, expected="info"),
     dict(name="funclatency", path="tracing/funclatency", executable="./funclatency -i 1 ./victim:plus", victim="./victim", syscall_trace=False, expected="|*"),
     dict(name="mountsnoop", path="tracing/mountsnoop", executable="./mountsnoop", victim="./victim", syscall_trace=True, expected="mount("),
@@ -146,7 +149,8 @@ def main() -> int:
             ]
             try:
                 ok = subprocess.run(
-                    cmd, cwd=os.path.join(root, "example", path), env=env).returncode == 0
+                    cmd, cwd=os.path.join(root, "example", path),
+                    env={**env, **ex.get("env", {})}).returncode == 0
             finally:
                 if tls_server is not None:
                     tls_server.shutdown()
