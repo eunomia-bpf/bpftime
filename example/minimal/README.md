@@ -116,7 +116,7 @@ server
 ```sh
 sudo ~/.bpftime/bpftime load example/minimal/syscall
 # or
-sudo LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/minimal/syscall
+sudo LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/minimal/syscall
 ```
 
 client

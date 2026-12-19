@@ -514,7 +514,7 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 		if (candidate.empty())
 			continue;
 		auto agent = candidate / "runtime" / "agent" / AGENT_LIBRARY;
-		auto server = candidate / "runtime" / "syscall-server" /
+		auto server = candidate / "syscall-server" /
 			      SYSCALL_SERVER_LIBRARY;
 		std::error_code ec;
 		if (std::filesystem::exists(agent, ec) &&
@@ -978,7 +978,7 @@ int main(int argc, const char **argv)
 	if (program.is_subcommand_used("load")) {
 		auto so_path = resolve_library_path_or_exit(
 			install_path, SYSCALL_SERVER_LIBRARY,
-			std::filesystem::path("runtime") / "syscall-server" /
+			std::filesystem::path("syscall-server") /
 				SYSCALL_SERVER_LIBRARY,
 			"syscall-server");
 		auto [executable_path, extra_args, env_args] =
@@ -1137,7 +1137,7 @@ int main(int argc, const char **argv)
 			"agent");
 		auto server_path = resolve_library_path_or_exit(
 			install_path, SYSCALL_SERVER_LIBRARY,
-			std::filesystem::path("runtime") / "syscall-server" /
+			std::filesystem::path("syscall-server") /
 				SYSCALL_SERVER_LIBRARY,
 			"syscall-server");
 		spdlog::info("trace: using syscall-server `{}`",

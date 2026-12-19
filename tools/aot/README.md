@@ -73,7 +73,7 @@ bpftime-aot compile [-o OUTPUT_DIR] [-e]
 1. Load eBPF programs into shared memory:
 
 ```bash
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
 2. Compile the loaded program to native code:

@@ -13,7 +13,7 @@ on:
     branches: ["master"]
     paths:
       - "runtime/src/**"
-      - "runtime/syscall-server/**"
+      - "syscall-server/**"
       - "runtime/agent/**"
       - "vm/**"
       - ".github/workflows/test-kernel-selftests.yml"
@@ -100,7 +100,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
-            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
             --agent build/runtime/agent/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()

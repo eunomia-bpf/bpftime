@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT_DIR=$(pwd)
 EXAMPLE_DIR="$ROOT_DIR/example/gpu/${GPU_EXAMPLE_PATH}"
 BUILD_DIR="$ROOT_DIR/build"
-SERVER_SO="$BUILD_DIR/runtime/syscall-server/libbpftime-syscall-server.so"
+SERVER_SO="$BUILD_DIR/syscall-server/libbpftime-syscall-server.so"
 AGENT_SO="$BUILD_DIR/runtime/agent/libbpftime-agent.so"
 EXE_REL="${GPU_EXAMPLE_EXECUTABLE}"
 VICTIM_REL="${GPU_EXAMPLE_VICTIM}"

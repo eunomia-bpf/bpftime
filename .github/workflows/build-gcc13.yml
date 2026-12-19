@@ -102,8 +102,8 @@ jobs:
           cmake --build build-no-libbpf --target install -j"$JOBS"
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
-          readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory
-          readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
+          readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory
+          readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
 
       - name: List build outputs (first 200 lines)
         if: always()
