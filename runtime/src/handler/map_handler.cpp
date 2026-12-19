@@ -15,13 +15,10 @@
 #include <type_traits>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 #include "cuda.h"
-#include "bpf_map/gpu/nv_gpu_per_thread_array_map.hpp"
-#include "bpf_map/gpu/nv_gpu_shared_array_map.hpp"
+#include "bpf_map/gpu/nv_gpu_array_map.hpp"
 #include "bpf_map/gpu/nv_gpu_ringbuf_map.hpp"
 #include "bpf_map/gpu_kernel_shared/array_map_kernel_gpu.hpp"
 #include "bpf_map/gpu/nv_gpu_shared_hash_map.hpp"
-#include "bpf_map/gpu/nv_gpu_array_host_map.hpp"
-#include "bpf_map/gpu/nv_gpu_shared_array_host_map.hpp"
 #endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include <bpf_map/userspace/perf_event_array_map.hpp>
@@ -155,19 +152,16 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-		return fn(static_cast<nv_gpu_per_thread_array_map_impl *>(
-			get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		return fn(static_cast<nv_gpu_shared_array_map_impl *>(get_ptr()));
+		return fn(static_cast<nv_gpu_device_array_map_impl *>(
+			get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
 		return fn(static_cast<nv_gpu_ringbuf_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
 		return fn(static_cast<array_map_kernel_gpu_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		return fn(static_cast<nv_gpu_array_host_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return fn(static_cast<nv_gpu_shared_array_host_map_impl *>(
-			get_ptr()));
+		return fn(static_cast<nv_gpu_host_array_map_impl *>(get_ptr()));
 #endif
 	default:
 		return on_default();
@@ -708,18 +702,22 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		ensure_cuda_ctx();
 		auto thread_count = get_thread_count(attr);
 		SPDLOG_INFO(
-			"Map {} (nv_gpu_per_thread_array_map_impl) has space for thread count {}",
+			"Map {} (nv_gpu_device_array_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
-		return make_gpu_impl.template operator()<nv_gpu_per_thread_array_map_impl>(
-			memory, value_size, max_entries, thread_count);
+		return make_gpu_impl.template operator()<
+			nv_gpu_device_array_map_impl>(
+			memory, value_size, max_entries,
+			nv_gpu_array_mode::per_thread, thread_count);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
 		ensure_cuda_ctx();
 		SPDLOG_INFO(
-			"Map {} (nv_gpu_shared_array_map_impl) shared array",
+			"Map {} (nv_gpu_device_array_map_impl) shared array",
 			name.c_str());
-		return make_gpu_impl.template operator()<nv_gpu_shared_array_map_impl>(
-			memory, value_size, max_entries);
+		return make_gpu_impl.template operator()<
+			nv_gpu_device_array_map_impl>(
+			memory, value_size, max_entries,
+			nv_gpu_array_mode::shared);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
 		ensure_cuda_ctx();
 		SPDLOG_INFO("Map {} (array_map_kernel_gpu_impl) shared array",
@@ -764,15 +762,15 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
-			"Map {} (nv_gpu_array_host_map_impl) has space for thread count {}",
+			"Map {} (nv_gpu_host_array_map_impl) has space for thread count {}",
 			name.c_str(), attr.gpu_thread_count);
-		return make_impl.template operator()<nv_gpu_array_host_map_impl>(
+		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
 			memory, value_size, max_entries, attr.gpu_thread_count);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
-			"Map {} (nv_gpu_shared_array_host_map_impl) shared array",
+			"Map {} (nv_gpu_host_array_map_impl) shared array",
 			name.c_str());
-		return make_impl.template operator()<nv_gpu_shared_array_host_map_impl>(
+		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
 			memory, value_size, max_entries);
 #endif
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
@@ -889,7 +887,7 @@ uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	switch (this->type) {
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-		return static_cast<nv_gpu_per_thread_array_map_impl *>(
+		return static_cast<nv_gpu_device_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_max_thread_count();
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
@@ -904,7 +902,7 @@ uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
 			       map_impl_ptr.get())
 			->get_max_thread_count();
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		return static_cast<nv_gpu_array_host_map_impl *>(
+		return static_cast<nv_gpu_host_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_max_thread_count();
 	default:
@@ -924,11 +922,8 @@ void *bpf_map_handler::get_gpu_map_extra_buffer() const
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-		return (void *)static_cast<nv_gpu_per_thread_array_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		return (void *)static_cast<nv_gpu_shared_array_map_impl *>(
+		return (void *)static_cast<nv_gpu_device_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
@@ -940,11 +935,8 @@ void *bpf_map_handler::get_gpu_map_extra_buffer() const
 			       map_impl_ptr.get())
 			->try_initialize_for_agent_and_get_mapped_address();
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		return (void *)static_cast<nv_gpu_array_host_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return (void *)static_cast<nv_gpu_shared_array_host_map_impl *>(
+		return (void *)static_cast<nv_gpu_host_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
 	default:
