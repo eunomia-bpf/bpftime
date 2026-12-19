@@ -66,14 +66,34 @@ extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn close(fd: i32) -> i32;
+}
+
+// The thread-local errno accessor is libc-specific: glibc exposes
+// `__errno_location`, while Darwin names the same slot `__error`. It is only
+// ever read, never assigned.
+#[cfg(target_os = "linux")]
+extern "C" {
     fn __errno_location() -> *mut i32;
+}
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn __error() -> *mut i32;
 }
 
 /// Read the host errno without ever writing it.
 #[inline]
 fn host_errno() -> i32 {
     // SAFETY: libc always provides a valid thread-local errno slot.
-    unsafe { ptr::read(__errno_location()) }
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            ptr::read(__errno_location())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ptr::read(__error())
+        }
+    }
 }
 
 #[inline]
