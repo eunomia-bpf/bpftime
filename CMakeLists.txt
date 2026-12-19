@@ -216,6 +216,9 @@ add_subdirectory(runtime)
 # self-contained and the fake kernel can be reasoned about independently.
 add_subdirectory(syscall-server)
 
+# The injected agent is a top-level component, symmetric with syscall-server/.
+add_subdirectory(agent)
+
 option(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE "Build the direct runtime-library example" OFF)
 if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
   add_subdirectory(example/runtime_library)

@@ -124,5 +124,5 @@ client
 ```sh 
 sudo ~/.bpftime/bpftime start -s example/minimal/victim
 # or
-sudo AGENT_SO=build/runtime/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so example/minimal/victim
+sudo AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so example/minimal/victim
 ```
