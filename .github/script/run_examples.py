@@ -12,9 +12,13 @@ Environment: PRIVILEGED ("true" in the privileged configuration); the
 prebuilt runtime is in ~/.bpftime and BPFTIME_VM_NAME is already set.
 """
 import glob
+import http.server
 import os
+import ssl
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 # The examples and expected output of the former matrix (which listed
@@ -26,7 +30,8 @@ EXAMPLES = [
     dict(name="malloc", path="malloc", executable="./malloc", victim="./victim", syscall_trace=False, expected="malloc calls: ", privileged=True),
     dict(name="minimal", path="minimal", executable="./uprobe", victim="./victim", syscall_trace=False, expected=""),
     dict(name="opensnoop", path="tracing/opensnoop", executable="./opensnoop", victim="./victim", syscall_trace=True, expected="   0 test.txt"),
-    dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="/bin/wget https://www.google.com", syscall_trace=False, expected="----- DATA -----"),
+    # sslsniff's victim is pointed at a localhost HTTPS server in main().
+    dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="", syscall_trace=False, expected="----- DATA -----"),
     dict(name="bashreadline", path="tracing/bashreadline", executable="./readline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected="bpftime-readline-test"),
     dict(name="syscount", path="tracing/syscount", executable="./syscount", victim="/bin/bash", syscall_trace=False, expected="info"),
     dict(name="funclatency", path="tracing/funclatency", executable="./funclatency -i 1 ./victim:plus", victim="./victim", syscall_trace=False, expected="|*"),
@@ -47,6 +52,39 @@ INCLUDE = [
     "third_party/bpftool/build/usr/include", "third_party/bpftool/build/usr/include/bpf",
     "third_party/bpftool/build/include", "third_party/bpftool/build/include/bpf",
 ]
+
+
+class _LocalHTTPSHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def local_https_server():
+    """Ephemeral localhost HTTPS server for the sslsniff example.
+
+    An external site may answer with an HTTP error behind the CI proxy, so a
+    self-signed localhost server provides deterministic TLS traffic.
+    """
+    tmp = tempfile.TemporaryDirectory()
+    key = os.path.join(tmp.name, "key.pem")
+    cert = os.path.join(tmp.name, "cert.pem")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=127.0.0.1"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _LocalHTTPSHandler)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, tmp
 
 
 def main() -> int:
@@ -88,12 +126,24 @@ def main() -> int:
                     os.remove(leftover)
                 except OSError:
                     pass
-            ok = subprocess.run(
-                ["timeout", "-k", "30s", "10m", "python3",
-                 os.path.join(root, ".github/script/run_example.py"),
-                 ex["executable"], ex["victim"], ex["expected"], cli,
-                 "1" if ex["syscall_trace"] else "0"],
-                cwd=os.path.join(root, "example", path), env=env).returncode == 0
+            tls_server = tls_tmp = None
+            if name == "sslsniff":
+                tls_server, tls_tmp = local_https_server()
+                ex["victim"] = (
+                    "/bin/wget --no-proxy --no-check-certificate -q -O /dev/null "
+                    f"https://127.0.0.1:{tls_server.server_port}/")
+            try:
+                ok = subprocess.run(
+                    ["timeout", "-k", "30s", "10m", "python3",
+                     os.path.join(root, ".github/script/run_example.py"),
+                     ex["executable"], ex["victim"], ex["expected"], cli,
+                     "1" if ex["syscall_trace"] else "0"],
+                    cwd=os.path.join(root, "example", path), env=env).returncode == 0
+            finally:
+                if tls_server is not None:
+                    tls_server.shutdown()
+                    tls_server.server_close()
+                    tls_tmp.cleanup()
         elapsed = time.monotonic() - start
         print("::endgroup::", flush=True)
         if not ok:
