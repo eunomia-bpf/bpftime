@@ -1,4 +1,4 @@
-# Runtime fuzz targets
+# Fuzz targets
 
 libFuzzer targets for the bpftime runtime.
 
@@ -44,7 +44,7 @@ CC=clang CXX=clang++ cmake -Bbuild-fuzz -DBPFTIME_ENABLE_FUZZING=ON \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build-fuzz --target bpftime_map_ops_fuzzer
 mkdir -p corpus
-./build-fuzz/runtime/fuzz/bpftime_map_ops_fuzzer corpus -max_len=4096
+./build-fuzz/tools/fuzz/bpftime_map_ops_fuzzer corpus -max_len=4096
 ```
 
 `BPFTIME_ENABLE_FUZZING` builds the whole tree with

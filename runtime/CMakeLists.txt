@@ -282,10 +282,6 @@ message(DEBUG "Successfully added all dependencies and linked against them.")
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-if(BPFTIME_ENABLE_FUZZING)
-  add_subdirectory(fuzz)
-endif()
-
 #
 # Unit testing setup
 #
