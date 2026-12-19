@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <linux/bpf.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -218,6 +219,41 @@ TEST_CASE("unhandled raw tracepoints pass through",
 		open_raw_tracepoint(ctx, "bpftime_unknown_event"));
 }
 
+TEST_CASE("unhandled events keep native dispatch for non-bpftime fds",
+	  "[syscall-server][system-analysis]")
+{
+	shm_test_fixture fixture;
+	clear_analysis_env();
+	syscall_context ctx;
+	prime_syscall_startup(ctx);
+
+	// Match the native bpf call with the same arguments. The kernel checks
+	// the program fd before resolving the event name, so a privileged
+	// runner can return EBADF while an unprivileged one returns EPERM. The
+	// emulator forwards the unhandled event and must reproduce the exact
+	// kernel result instead of synthesizing a program-fd error.
+	union bpf_attr attr{};
+	attr.raw_tracepoint.name =
+		reinterpret_cast<uint64_t>("bpftime_unknown_event");
+	int ordinary = open("/dev/null", O_RDONLY);
+	REQUIRE(ordinary >= 0);
+	const uint32_t prog_fds[] = { UINT32_MAX, (uint32_t)ordinary };
+	for (uint32_t prog_fd : prog_fds) {
+		attr.raw_tracepoint.prog_fd = prog_fd;
+		errno = 0;
+		long native_ret = ::syscall(__NR_bpf,
+					    (long)BPF_RAW_TRACEPOINT_OPEN,
+					    (long)(uintptr_t)&attr,
+					    (long)sizeof(attr));
+		int native_errno = errno;
+		errno = 0;
+		REQUIRE(ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
+					  sizeof(attr)) == native_ret);
+		REQUIRE(errno == native_errno);
+	}
+	close(ordinary);
+}
+
 TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
 	  "[syscall-server][system-analysis]")
 {
@@ -311,7 +347,10 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 	constexpr uint64_t raw_link_cookie = 0x5a17c0001ULL;
 	int maps[2], links[2], prog = -1;
 	union bpf_attr attr{};
-	attr.raw_tracepoint.prog_fd = UINT32_MAX;
+	attr.raw_tracepoint = {
+		.name = reinterpret_cast<uint64_t>("sys_enter"),
+		.prog_fd = UINT32_MAX,
+	};
 	REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
 				     sizeof(attr)) == -1);
 	REQUIRE(errno == EBADF);
@@ -387,8 +426,7 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 		REQUIRE(v != nullptr);
 		REQUIRE(v[0] == (i ? uint64_t(-EBADF) : uint64_t(SYS_write)));
 		REQUIRE(v[1] == (i ? uint64_t(-EBADF) : 999999));
-		if (i == 0)
-			REQUIRE(v[2] == raw_link_cookie);
+		REQUIRE(v[2] == (i ? 0 : raw_link_cookie));
 		bpftime_close(maps[i]);
 		close(maps[i]);
 	}
