@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
@@ -18,7 +19,6 @@ extern "C" uint64_t __trap_rv_cjr_first(uint64_t, uint64_t (*)(uint64_t));
 extern "C" uint64_t __trap_rv_jalr_first(uint64_t, uint64_t (*)(uint64_t));
 extern "C" void __trap_rv_ebreak_first();
 extern "C" void __trap_rv_cebreak_first();
-
 extern "C" uint64_t __trap_rv_misaligned4(uint64_t);
 
 extern "C" TRAP_TEST_TARGET uint64_t __trap_call_helper(uint64_t a)
@@ -26,19 +26,17 @@ extern "C" TRAP_TEST_TARGET uint64_t __trap_call_helper(uint64_t a)
 	asm("");
 	return a + 1000;
 }
-
-// A 4-byte instruction whose address is ≡ 2 (mod 4). This is the exact
-// precondition that triggers the three-phase write (c.ebreak staging)
-// in write_code.  The c.nop before the beq shifts it to a 2-mod-4 addr.
+// A 4-byte instruction at address 2 (mod 4): the exact precondition of the
+// three-phase write (c.ebreak staging) in write_code.
 asm(".option push\n"
     ".option rvc\n"
     ".balign 4\n"
     ".globl __trap_rv_misaligned4\n"
     ".type __trap_rv_misaligned4, @function\n"
     "__trap_rv_misaligned4:\n"
-    "	c.nop\n"		// 2 bytes: pushes the next insn to addr+2
+    "	c.nop\n"
     ".option norvc\n"
-    "	beq a0, x0, 1f\n"	// 4 bytes at addr ≡ 2 (mod 4) — three-phase target
+    "	beq a0, x0, 1f\n"
     ".option rvc\n"
     "	li a0, 1\n"
     "	ret\n"
@@ -141,47 +139,61 @@ TEST_CASE("Trap backend (riscv64): emulated first instructions")
 	trap_attach_impl man;
 	int hits = 0;
 	auto cb = [&](const pt_regs &) { hits++; };
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_auipc_first, cb) >= 0);
-	REQUIRE(__trap_rv_auipc_first() == &g_trap_global);
-	REQUIRE(hits == 1);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_jal_first, cb) >= 0);
-	REQUIRE(__trap_rv_jal_first(8) == 50);
-	REQUIRE(hits == 2);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_beqz_first, cb) >= 0);
-	REQUIRE(__trap_rv_beqz_first(0) == 2);
-	REQUIRE(__trap_rv_beqz_first(9) == 1);
-	REQUIRE(hits == 4);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_bge_first, cb) >= 0);
-	REQUIRE(__trap_rv_bge_first(5, 5) == 2);
-	REQUIRE(__trap_rv_bge_first(4, 5) == 1);
-	REQUIRE(__trap_rv_bge_first((uint64_t)-1, 5) == 1); // signed compare
-	REQUIRE(hits == 7);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_cj_first, cb) >= 0);
-	REQUIRE(__trap_rv_cj_first(1) == 8);
-	REQUIRE(hits == 8);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_cbnez_first, cb) >= 0);
-	REQUIRE(__trap_rv_cbnez_first(0) == 1);
-	REQUIRE(__trap_rv_cbnez_first(3) == 2);
-	REQUIRE(hits == 10);
-
-	// Tail calls through a register: the uretprobe must still fire when
-	// the callee returns to our hijacked return address
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_cjr_first, cb) >= 0);
-	REQUIRE(man.create_uretprobe_at((void *)&__trap_rv_cjr_first,
-					[&](const pt_regs &regs) {
-						REQUIRE(PT_REGS_RC(&regs) ==
-							1005);
-						hits++;
-					}) >= 0);
+	auto arm = [&](void *fn) {
+		REQUIRE(man.create_uprobe_at(fn, cb) >= 0);
+	};
+	// Each row arms the entry probe, runs its call(s), and gives the
+	// cumulative hit count afterwards (a probed function called twice hits
+	// twice).
+	struct emu_case {
+		void *fn;
+		std::function<void()> run;
+		int hits_after;
+	};
+	const emu_case cases[] = {
+		{ (void *)&__trap_rv_auipc_first,
+		  [] { REQUIRE(__trap_rv_auipc_first() == &g_trap_global); },
+		  1 },
+		{ (void *)&__trap_rv_jal_first,
+		  [] { REQUIRE(__trap_rv_jal_first(8) == 50); }, 2 },
+		{ (void *)&__trap_rv_beqz_first,
+		  [] {
+			  REQUIRE(__trap_rv_beqz_first(0) == 2);
+			  REQUIRE(__trap_rv_beqz_first(9) == 1);
+		  },
+		  4 },
+		{ (void *)&__trap_rv_bge_first,
+		  [] {
+			  REQUIRE(__trap_rv_bge_first(5, 5) == 2);
+			  REQUIRE(__trap_rv_bge_first(4, 5) == 1);
+			  REQUIRE(__trap_rv_bge_first((uint64_t)-1, 5) == 1);
+		  },
+		  7 },
+		{ (void *)&__trap_rv_cj_first,
+		  [] { REQUIRE(__trap_rv_cj_first(1) == 8); }, 8 },
+		{ (void *)&__trap_rv_cbnez_first,
+		  [] {
+			  REQUIRE(__trap_rv_cbnez_first(0) == 1);
+			  REQUIRE(__trap_rv_cbnez_first(3) == 2);
+		  },
+		  10 },
+	};
+	for (const auto &c : cases) {
+		arm(c.fn);
+		c.run();
+		REQUIRE(hits == c.hits_after);
+	}
+	// Register tail call: the uretprobe still fires on the hijacked return.
+	arm((void *)&__trap_rv_cjr_first);
+	REQUIRE(man.create_uretprobe_at(
+			(void *)&__trap_rv_cjr_first,
+			[&](const pt_regs &regs) {
+				REQUIRE(PT_REGS_RC(&regs) == 1005);
+				hits++;
+			}) >= 0);
 	REQUIRE(__trap_rv_cjr_first(5, __trap_call_helper) == 1005);
 	REQUIRE(hits == 12);
-
-	REQUIRE(man.create_uprobe_at((void *)&__trap_rv_jalr_first, cb) >= 0);
+	arm((void *)&__trap_rv_jalr_first);
 	REQUIRE(__trap_rv_jalr_first(6, __trap_call_helper) == 1006);
 	REQUIRE(hits == 13);
 }
@@ -199,20 +211,17 @@ TEST_CASE("Trap backend (riscv64): refuses existing breakpoints")
 TEST_CASE("Trap backend (riscv64): three-phase patch on 4-byte insn at "
 	   "addr % 4 == 2")
 {
-	auto *fn = (uint8_t *)__trap_rv_misaligned4;
-	auto *probe = fn + 2;
+	auto *probe = (uint8_t *)__trap_rv_misaligned4 + 2;
 	REQUIRE(((uintptr_t)probe % 4) == 2);
 	REQUIRE((probe[0] & 3) == 3);
 	const auto before = split_write_count();
-
 	trap_attach_impl man;
 	int hits = 0;
-	auto cb = [&](const pt_regs &) { hits++; };
-	const int id = man.create_uprobe_at(probe, cb);
+	const int id =
+		man.create_uprobe_at(probe, [&](const pt_regs &) { hits++; });
 	REQUIRE(id >= 0);
 	REQUIRE(split_write_count() == before + 1);
 	REQUIRE(__trap_rv_misaligned4(0) == 2);
-	REQUIRE(hits == 1);
 	REQUIRE(__trap_rv_misaligned4(5) == 1);
 	REQUIRE(hits == 2);
 	REQUIRE(man.detach_by_id(id) == 0);

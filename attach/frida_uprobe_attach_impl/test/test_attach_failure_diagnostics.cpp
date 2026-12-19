@@ -25,13 +25,12 @@ __bpftime_test_tiny_attach_target(uint64_t a)
 TEST_CASE("Test attach failure diagnostics for tiny function")
 {
 	frida_attach_impl man;
-
-	int id = man.create_uprobe_at((void *)__bpftime_test_tiny_attach_target,
-				      [](const pt_regs &) {});
-	if (id >= 0) {
+	int id = man.create_uprobe_at(
+		(void *)__bpftime_test_tiny_attach_target,
+		[](const pt_regs &) {});
+	if (id >= 0)
 		REQUIRE(man.detach_by_id(id) == 0);
-	} else {
+	else
 		REQUIRE(id == -EINVAL);
-	}
 }
 #endif

@@ -1,5 +1,4 @@
-// Miscellaneous trap backend tests: private data parsing, function address
-// resolution, and SIGTRAP signal chaining to the host handler.
+// Private data parsing, function address resolution, and SIGTRAP chaining.
 #include "trap_test_common.hpp"
 #include "trap_attach_private_data.hpp"
 #include "trap_attach_utils.hpp"
@@ -16,8 +15,6 @@
 using namespace bpftime;
 using namespace bpftime::attach::trap;
 
-// ---- Private data parsing tests ----
-
 extern "C" TRAP_TEST_TARGET int __trap_private_data_target(int x)
 {
 	asm("");
@@ -27,9 +24,12 @@ extern "C" TRAP_TEST_TARGET int __trap_private_data_target(int x)
 TEST_CASE("Trap backend: empty callbacks are rejected before interception")
 {
 	trap_attach_impl man;
-	REQUIRE(man.create_uprobe_at((void *)&__trap_private_data_target, {}) == -EINVAL);
-	REQUIRE(man.create_uretprobe_at((void *)&__trap_private_data_target, {}) == -EINVAL);
-	REQUIRE(man.create_uprobe_override_at((void *)&__trap_private_data_target, {}) == -EINVAL);
+	REQUIRE(man.create_uprobe_at((void *)&__trap_private_data_target, {}) ==
+		-EINVAL);
+	REQUIRE(man.create_uretprobe_at((void *)&__trap_private_data_target,
+					{}) == -EINVAL);
+	REQUIRE(man.create_uprobe_override_at(
+			(void *)&__trap_private_data_target, {}) == -EINVAL);
 	REQUIRE(__trap_private_data_target(41) == 42);
 }
 
@@ -37,9 +37,11 @@ TEST_CASE("Trap backend: callback cannot enter the detach control path")
 {
 	trap_attach_impl man;
 	int callback_error = 0;
-	int id = -1;
-	id = man.create_uprobe_at((void *)&__trap_private_data_target,
-		[&](const pt_regs &) { callback_error = man.detach_by_id(id); });
+	int id = man.create_uprobe_at(
+		(void *)&__trap_private_data_target,
+		[&](const pt_regs &) {
+			callback_error = man.detach_by_id(id);
+		});
 	REQUIRE(id >= 0);
 	REQUIRE(__trap_private_data_target(41) == 42);
 	REQUIRE(callback_error == -EOPNOTSUPP);
@@ -91,11 +93,9 @@ TEST_CASE("Trap backend: map_files module names resolve to the mapped path")
 {
 	REQUIRE(resolve_mapped_module_path("/usr/lib/libc.so.6") ==
 		std::string("/usr/lib/libc.so.6"));
-	// A range belonging to another process cannot be resolved
+	// A range belonging to another process cannot be resolved.
 	REQUIRE(!resolve_mapped_module_path("/proc/1/map_files/1000-2000"));
 }
-
-// ---- Function address resolution tests ----
 
 // Not exported from the executable (no -rdynamic), so dlsym cannot find it
 // and the ELF symbol table must be consulted.
@@ -129,12 +129,10 @@ TEST_CASE("Trap backend: resolve exported functions of shared libraries")
 	void *libc_base = get_module_base_addr(info.dli_fname);
 	REQUIRE(libc_base != nullptr);
 	REQUIRE(libc_base == info.dli_fbase);
-	// The runtime address of an exported function equals base + offset
-	// only when file offset 0 maps to the base, which holds for libc
+	// For libc, file offset 0 maps to the module base, so the exported
+	// function's runtime address sits above that base.
 	REQUIRE((uintptr_t)m > (uintptr_t)libc_base);
 }
-
-// ---- Signal chaining tests ----
 
 extern "C" TRAP_TEST_TARGET uint64_t __trap_chain_target(uint64_t a)
 {
@@ -164,22 +162,20 @@ TEST_CASE("Trap backend: chains to a pre-existing SIGTRAP handler")
 	int probe_hits = 0;
 	{
 		trap_attach_impl man;
-		REQUIRE(man.create_uprobe_at((void *)&__trap_chain_target,
-					     [&](const pt_regs &) {
-						     probe_hits++;
-					     }) >= 0);
+		REQUIRE(man.create_uprobe_at(
+				(void *)&__trap_chain_target,
+				[&](const pt_regs &) { ++probe_hits; }) >= 0);
 		REQUIRE(__trap_chain_target(1) == 101);
 		REQUIRE(probe_hits == 1);
 		REQUIRE(host_handler_hits == 0);
-		// A SIGTRAP that does not come from one of our breakpoints
-		// reaches the host handler
+		// A SIGTRAP that is not one of our breakpoints reaches the host.
 		raise(SIGTRAP);
 		REQUIRE(host_handler_hits == 1);
 		REQUIRE(__trap_chain_target(2) == 102);
 		REQUIRE(probe_hits == 2);
 	}
 	// After detaching, the function runs untouched and the host handler
-	// still receives its signals
+	// still receives its signals.
 	REQUIRE(__trap_chain_target(3) == 103);
 	REQUIRE(probe_hits == 2);
 	raise(SIGTRAP);

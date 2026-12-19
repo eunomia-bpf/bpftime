@@ -16,8 +16,7 @@ __trap_func_to_filter(uint64_t a, uint64_t b)
 	return (a << 32) | b;
 }
 
-TRAP_TEST_TARGET static uint64_t call_filter_func(uint64_t a,
-							       uint64_t b)
+TRAP_TEST_TARGET static uint64_t call_filter_func(uint64_t a, uint64_t b)
 {
 	return __trap_func_to_filter(a, b);
 }
@@ -34,15 +33,13 @@ TEST_CASE("Trap backend: filter attach (override return) and revert")
 
 	int id = man.create_uprobe_override_at(
 		func_addr, [&](const pt_regs &regs) {
-			uint64_t first = PT_REGS_PARM1(&regs);
-			uint64_t second = PT_REGS_PARM2(&regs);
-			if (first == a)
-				bpftime_set_retval(first + second);
+			if (PT_REGS_PARM1(&regs) == a)
+				bpftime_set_retval(PT_REGS_PARM1(&regs) +
+						   PT_REGS_PARM2(&regs));
 		});
 	REQUIRE(id >= 0);
-	// Not overridden: original body runs
+	// Not overridden: original body runs. Overridden: body skipped.
 	REQUIRE(__trap_func_to_filter(1, 2) == (((uint64_t)1 << 32) | 2));
-	// Overridden: body skipped, our value returned to the caller
 	REQUIRE(call_filter_func(a, b) == a + b);
 	REQUIRE(__trap_func_to_filter(a, b) == a + b);
 
@@ -83,20 +80,16 @@ TEST_CASE("Trap backend: override and probes cannot share a function")
 {
 	trap_attach_impl man;
 	auto func_addr = (void *)&__trap_func_to_filter;
-	int id = man.create_uprobe_override_at(func_addr,
-					       [](const pt_regs &) {});
+	auto noop = [](const pt_regs &) {};
+	int id = man.create_uprobe_override_at(func_addr, noop);
 	REQUIRE(id >= 0);
-	REQUIRE(man.create_uprobe_at(func_addr, [](const pt_regs &) {}) ==
-		-EEXIST);
-	REQUIRE(man.create_uretprobe_at(func_addr, [](const pt_regs &) {}) ==
-		-EEXIST);
+	REQUIRE(man.create_uprobe_at(func_addr, noop) == -EEXIST);
+	REQUIRE(man.create_uretprobe_at(func_addr, noop) == -EEXIST);
 	REQUIRE(man.detach_by_id(id) == 0);
 
-	int uid = man.create_uprobe_at(func_addr, [](const pt_regs &) {});
+	int uid = man.create_uprobe_at(func_addr, noop);
 	REQUIRE(uid >= 0);
-	REQUIRE(man.create_uprobe_override_at(func_addr,
-					      [](const pt_regs &) {}) ==
-		-EEXIST);
+	REQUIRE(man.create_uprobe_override_at(func_addr, noop) == -EEXIST);
 	REQUIRE(man.detach_by_id(uid) == 0);
 	REQUIRE(__trap_func_to_filter(1, 1) == (((uint64_t)1 << 32) | 1));
 }
