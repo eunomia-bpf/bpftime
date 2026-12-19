@@ -224,13 +224,17 @@ if(Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")  # ELF-only: nm spellin
     message(FATAL_ERROR "bpftime symbol gate requires an nm-compatible scanner")
   endif()
   set(_gate_expect platform_utils.cpp.o rootless_agent_entry.cpp.o
-      rootless_map_files.cpp.o seccomp_raw_syscall.cpp.o)
+      rootless_map_files.cpp.o raw_syscall.cpp.o)
   set(_gate_objects $<TARGET_OBJECTS:runtime> $<TARGET_OBJECTS:bpftime-syscall-server>)
   set(_gate_deps runtime bpftime-syscall-server)
   if(TARGET bpftime_frida_uprobe_attach_impl)
     list(APPEND _gate_expect frida_attach_entry.cpp.o frida_register_conversion.cpp.o)
     list(APPEND _gate_objects $<TARGET_OBJECTS:bpftime_frida_uprobe_attach_impl>)
     list(APPEND _gate_deps bpftime_frida_uprobe_attach_impl)
+  endif()
+  if(TARGET bpftime_perf_event_attach_impl)
+    list(APPEND _gate_objects $<TARGET_OBJECTS:bpftime_perf_event_attach_impl>)
+    list(APPEND _gate_deps bpftime_perf_event_attach_impl)
   endif()
   set(_gate_stamp ${CMAKE_BINARY_DIR}/bpftime_symbol_gate.stamp)
   add_custom_command(OUTPUT ${_gate_stamp}
