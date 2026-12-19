@@ -11,6 +11,10 @@ pub mod misc_maps;
 pub mod shm_atomic;
 
 #[cfg(not(test))]
+#[no_mangle]
+extern "C" fn rust_eh_personality() {}
+
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
