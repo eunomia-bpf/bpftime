@@ -110,7 +110,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - Cross-process shared-memory data structures must be preallocated and crash-safe (so a writer killed by `SIGKILL` mid-operation leaves the structure consistent via single-store publication or fixed-slot invariants) and use self-healing `robust_shm_recovering_mutex` (or lock-free atomics) rather than tainting/latching the lock permanently `unrecoverable`.
   - Introducing any new poison-on-death / tainting `robust_shm_mutex(false)` lock or moving an existing structure onto a tainting lock is forbidden.
-  - Remaining legacy tainting sites on `master` (`STACK_TRACE` via #1135, `QUEUE`/`STACK` on `bpf_map_handler::map_lock`, and consumer-only `software_perf_event_data::resize_lock`) must be migrated to preallocated crash-safe layouts in follow-up PRs before deleting the `unrecoverable` / `latch_dead_owner()` poisoning path from `runtime/include/robust_shm_mutex.hpp`.
+  - Remaining legacy tainting sites on `master` (`QUEUE`/`STACK` on `bpf_map_handler::map_lock`, and consumer-only `software_perf_event_data::resize_lock`; the `STACK_TRACE` site is resolved lock-free via #1135) must be migrated to preallocated crash-safe layouts in follow-up PRs before deleting the `unrecoverable` / `latch_dead_owner()` poisoning path from `runtime/include/robust_shm_mutex.hpp`.
 
 - **2026-12-17: cache per-process CUDA device pointers in a process-local table instead of SHM `boost::unordered_map` across GPU maps** (#1280).
 
@@ -248,6 +248,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
+
+- **2026-12-18: `STACK_TRACE` is fully lock-free with a preallocated slot pool, atomic bucket indices, and a tagged lock-free free list (zero mutexes)** ([#1135](https://github.com/eunomia-bpf/bpftime/pull/1135); supersedes the 2026-12-13 64-stripe `robust_shm_recovering_mutex` design for this map and moves `STACK_TRACE` into the L0 lock-free layer of the lock inventory below).
+
+  > 为啥还有锁? 这个本质上是啥
+  >
+  > 对啊, 立刻做, 别问我
+
+  `stack_trace_map_impl` keeps `should_lock = false` and maps everything once in the constructor: `buckets` is a fixed table of atomic slot indices (`UINT32_MAX` means empty), and `slots` is one contiguous preallocated `uint64_vec` of `max_entries + 64` fixed slots whose word 0 is either the published frame count or the index of the next free slot, forming an embedded Treiber-style lock-free free list headed by a 64-bit tagged `free_head` (32-bit monotonic ABA tag plus slot index). Lookups take one acquire load; deletes take one atomic exchange and a free-list push; `fill_stack_trace()` fills a privately popped slot and publishes it with one compare-and-exchange (without `BPF_F_REUSE_STACKID`) or one atomic exchange (with it), returning `-EEXIST` on a lost non-replace race and `-E2BIG` only when the spare pool is spent, matching Linux `kernel/bpf/stackmap.c`'s freelist-exhaustion errno and fixed-slot `pcpu_freelist` design. A writer killed between pop and publish leaks at most one spare slot without blocking anyone; no post-construction shared-memory allocation and no lock of any kind remain.
 
 - **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** ([#1136](https://github.com/eunomia-bpf/bpftime/pull/1136), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1136#issuecomment-7682613998); moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
 
@@ -672,9 +680,9 @@ the maintainer verbatim; changing a decision means adding a new entry.
   statements on execution paths (`bpftime_set_retval`,
   `bpftime_override_return`, and `bpftime_prog::bpftime_prog_exec` CUDA
   check) are replaced with error returns, and `try/catch` is placed strictly
-  at actual throwing boundaries (`stack_trace_map_impl::fill_stack_trace`,
-  `bpftime_perf_event_output`, external `ufunc` calls, and the helpers' access
-  to the weak `get_global_attach_ctx` fallback, which keeps throwing and
+  at actual throwing boundaries (`bpftime_perf_event_output`, external
+  `ufunc` calls, and the helpers' access to the weak
+  `get_global_attach_ctx` fallback, which keeps throwing and
   constructs no attach context).
 
 - **2026-11-27: non-blocking `dlopen()` retry and `L3` lock callsites for unmapped uprobes** (#970).
@@ -748,7 +756,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 按你说的去都改掉. 批准把 PERCPU_HASH 统一收敛到 bpftime_hash_map 的预分配定长槽位数组上（净删掉 per_cpu_hash_map 里的 Boost 哈希表与 key_template. 就在这个 PR 里面改; 文档的也要改, per cpu 这种都不要全局锁
 
-  - **Deprecation note (2026-12-18):** two parts of this inventory are superseded by the 2026-12-18 redlines (#1282, #1283). (a) The **L2 poison-on-death** layer: every cross-process lock must now be lock-free or a self-healing `robust_shm_recovering_mutex` with zero lock poisoning; the hash stripes, `LRU_HASH`, `LPM_TRIE`, and `HASH_OF_MAPS` listed here have already moved off `bpf_map_handler::map_lock` through #1020, #1136 and the entries above, and the remaining tainting sites (`QUEUE`/`STACK`/`STACK_TRACE` on `map_lock`, consumer-only `software_perf_event_data::resize_lock`) are tracked legacy migrations to preallocated crash-safe layouts. (b) The **L3** process-local `std::mutex` layer is legacy-only: no new ad-hoc `std::mutex` may be added in `runtime/`. The single-lock-file gateway, the ban on a global `map_lock` for per-CPU and primary maps, the L0 lock-free/atomic inventory, and the explicit reason-and-approval gate remain binding.
+  - **Deprecation note (2026-12-18):** two parts of this inventory are superseded by the 2026-12-18 redlines (#1282, #1283). (a) The **L2 poison-on-death** layer: every cross-process lock must now be lock-free or a self-healing `robust_shm_recovering_mutex` with zero lock poisoning; the hash stripes, `LRU_HASH`, `LPM_TRIE`, and `HASH_OF_MAPS` listed here have already moved off `bpf_map_handler::map_lock` through #1020, #1136 and the entries above, `STACK_TRACE` has moved to a fully lock-free preallocated slot pool through #1135, and the remaining tainting sites (`QUEUE`/`STACK` on `map_lock`, consumer-only `software_perf_event_data::resize_lock`) are tracked legacy migrations to preallocated crash-safe layouts. (b) The **L3** process-local `std::mutex` layer is legacy-only: no new ad-hoc `std::mutex` may be added in `runtime/`. The single-lock-file gateway, the ban on a global `map_lock` for per-CPU and primary maps, the L0 lock-free/atomic inventory, and the explicit reason-and-approval gate remain binding.
   1. **Single lock file (`runtime/include/robust_shm_mutex.hpp`):** all host
      cross-process shared-memory lock primitives, RAII guards,
      blocking-vs-`trylock` dispatch (`with_robust_shm_lock`), and skip
@@ -770,13 +778,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
        seqlock, `atomic_pid_set`, `ARRAY`, `PERCPU_ARRAY`, `PROG_ARRAY`,
        `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF` consumer & submit paths,
        `HASH` & `PERCPU_HASH` `lookup` / iteration / per-CPU slice updates,
-       and `software_perf_event_data` steady-state TLS shard cache;
+       `STACK_TRACE` lock-free slot pool (#1135), and `software_perf_event_data` steady-state TLS shard cache;
      - **L1 (short pointer-free SHM mutual exclusion via `robust_shm_mutex::lock_and_recover`):** `bpftime_shm::cpu_exec_locks` and
        `ringbuf::reserve_lock`;
      - **L2 (poison-on-death `robust_shm_mutex` via `with_robust_shm_lock` — `try_lock` on `LD_PRELOAD` helper hot paths, blocking `lock` on control-plane/consumer paths):** `bpftime_hash_map` 64 sharded write stripes
        (`HASH` / `PERCPU_HASH` `update` & `delete`),
        `bpf_map_handler::map_lock` (`LRU_HASH`, `LPM_TRIE`, `QUEUE`,
-       `STACK`, `STACK_TRACE`, `HASH_OF_MAPS`), and cold-start
+       `STACK`, `HASH_OF_MAPS`), and cold-start
        `software_perf_event_data::shard_lock`;
      - **L3 (control-plane / process-local):** `shm_lifecycle_lock`
        (`flock` around `/dev/shm` create/destroy) and process-local
