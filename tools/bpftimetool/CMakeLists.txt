@@ -21,7 +21,6 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
   target_link_libraries(bpftimetool PRIVATE ${CUDA_LIBS} bpftime_nv_attach_impl)
 endif()
 if(${BPFTIME_BUILD_WITH_LIBBPF})
-  set(LIBBPF_INCLUDE_DIRS ${CMAKE_CURRENT_BINARY_DIR}/../../runtime/object/libbpf)
   target_include_directories(bpftimetool PUBLIC
     ${LIBBPF_INCLUDE_DIRS}/uapi
     ${LIBBPF_INCLUDE_DIRS}

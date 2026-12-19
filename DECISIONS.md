@@ -23,6 +23,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Behavior preserved, XDP helpers stay in the runtime**: the two generic userspace function (ufunc) helpers (IDs 1000 and 1001, used by `example/hotpatch/redis`) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The XDP helpers `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` stay in `runtime/src/bpf_helper.cpp`, and the userspace `xdp_md` layout becomes a file-local struct next to them, byte-identical to `example/xdp-counter/userspace_xdp.h`.
   - **Example ownership**: only the context header sits next to the userspace XDP example that documents the layout. No unbuilt copy of the ufunc helper group is kept, because the runtime still registers it (unlike the io_uring helpers moved in #1209, which the runtime no longer registers). After the change `runtime/` contains no `extension/` directory.
 
+- **2026-12-18: move the `runtime/object/` ELF object loader to a top-level `object/` directory with no new flags**.
+
+  > runtime/object/ ELF 对象加载器（3 文件，285 行）... 这个也拆出去
+
+  - **Single-responsibility directory split**: the three ELF loader files (`CMakeLists.txt`, `bpf_object.cpp`, `bpftime_object.hpp`) move with `git mv` from `runtime/object/` to top-level `object/`, retaining full rename history. The CMake target name `bpftime-object` and its public include directory stay identical, so every consumer (`bpftimetool`, the CLI, the AOT tool, the attach examples, and the runtime unit tests) links and includes the loader exactly as before.
+  - **The runtime stays free of ELF parsing**: the root `CMakeLists.txt` adds `object/` under the existing `BPFTIME_BUILD_WITH_LIBBPF` gate before `runtime/`, while `runtime/CMakeLists.txt` no longer includes it. The `runtime` and `bpftime-agent` targets gain no dependency on `bpftime-object`, libelf, or libbpf; ELF parsing is pulled only by targets that explicitly link `bpftime-object`.
+  - **No new flags or knobs**: no CMake option, environment variable, or configuration flag is added. The change is limited to build wiring, relative include paths adjusted for the new directory depth, one workflow path filter, and resolving libbpf headers through the project-wide libbpf include directory in `bpftimetool`.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
