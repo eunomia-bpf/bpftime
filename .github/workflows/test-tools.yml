@@ -83,7 +83,7 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=ON
       - name: Build tool targets
         run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-static-loader-client bpftime-static-loader-fault bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
+          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-syscall-server bpftime-static-loader-client bpftime-static-loader-fault bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
       - name: Test CLI (end-to-end)
         run: |
           python3 tools/cli/test_cli.py build
