@@ -103,6 +103,7 @@ class bpftime_prog {
 		return false;
 	}
 #endif
+    private:
 	int bpftime_prog_set_insn(struct ebpf_inst *insn, size_t insn_cnt);
 	char name[BPFTIME_PROG_NAME_MAX] = {};
 	// vm at the first element
