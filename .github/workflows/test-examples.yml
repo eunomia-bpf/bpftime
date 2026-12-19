@@ -63,9 +63,22 @@ jobs:
       - name: Set up Rust toolchain
         run: |
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then
+                apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+              elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y curl
+              fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          cargo --version
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -108,9 +121,22 @@ jobs:
       - name: Set up Rust toolchain
         run: |
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then
+                apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+              elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y curl
+              fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          cargo --version
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -282,9 +308,22 @@ jobs:
       - name: Set up Rust toolchain
         run: |
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then
+                apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+              elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y curl
+              fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          cargo --version
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -390,9 +429,22 @@ jobs:
       - name: Set up Rust toolchain
         run: |
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then
+                apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+              elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y curl
+              fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          cargo --version
       - name: Download the prebuilt no-JIT runtime built by build-runtime
         uses: actions/download-artifact@v4
         with:
