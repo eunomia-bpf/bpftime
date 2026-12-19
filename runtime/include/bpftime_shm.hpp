@@ -424,6 +424,10 @@ int bpftime_is_map_fd(int fd);
 int bpftime_is_map_referenced_by_prog(int fd);
 int bpftime_is_prog_array(int fd);
 
+// Bump the async tail-call generation after a prog-array slot mutation; a no-op
+// until an async tail-call ring exists. Used by the userspace prog-array core.
+void bpftime_bump_prog_array_gen(void);
+
 void *bpftime_get_array_map_raw_data(int fd);
 
 void bpftime_close(int fd);

@@ -81,6 +81,12 @@ jobs:
           set -euo pipefail
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
+      - name: Set up Rust toolchain
+        run: |
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

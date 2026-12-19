@@ -7,7 +7,6 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
@@ -279,14 +278,6 @@ class bpf_map_handler {
 	{
 		return max_entries;
 	}
-	// Raw SHM-allocated implementation for attach-side external map ops.
-	void *get_map_impl_raw() const noexcept
-	{
-		return map_impl_ptr.get();
-	}
-	void install_external_map_impl(
-		void *raw,
-		boost::interprocess::managed_shared_memory &memory) const;
 	const prog_array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)

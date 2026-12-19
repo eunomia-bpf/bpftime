@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 
-#include "bpf_map/userspace/per_cpu_array_map.hpp"
 #include "bpf_map/userspace/per_cpu_hash_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
@@ -14,7 +13,6 @@
 #include <string>
 #include <type_traits>
 #include "bpf_map/userspace/lpm_trie_map.hpp"
-#include <bpf_map/userspace/perf_event_array_map.hpp>
 #include <bpf_map/userspace/queue.hpp>
 #include <bpf_map/userspace/stack.hpp>
 #include <bpf_map/userspace/bloom_filter.hpp>
@@ -26,8 +24,6 @@
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
  
-#include <bpf_map/userspace/prog_array.hpp>
-#include <bpf_map/userspace/map_in_maps.hpp>
 #include <unistd.h>
 
 namespace bpftime
