@@ -565,6 +565,17 @@ TEST_CASE("ebpf_reads_register_before_write follows eBPF data flow",
 		  0x0000000100000085ULL, 0x00000000000010bfULL,
 		  0x0000000000000095ULL },
 		1));
+	// gotol +1; exit; r0 = r1; exit: JMP32 ja takes its target from imm,
+	// so the walk must reach the read at pc 2
+	REQUIRE(ebpf_reads_register_before_write(
+		{ 0x0000000100000006ULL, 0x0000000000000095ULL,
+		  0x00000000000010bfULL, 0x0000000000000095ULL },
+		1));
+	// r0 = cmpxchg32(r1 + 0, r0, r2); r0 = 0; exit: 32-bit cmpxchg reads r0
+	REQUIRE(ebpf_reads_register_before_write({ 0x000000f1000021c3ULL,
+						   0x00000000000000b7ULL,
+						   0x0000000000000095ULL },
+						 0));
 }
 
 #if defined(__linux__)

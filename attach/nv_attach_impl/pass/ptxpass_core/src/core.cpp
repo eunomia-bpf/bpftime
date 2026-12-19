@@ -309,7 +309,7 @@ bool ebpf_reads_register_before_write(const std::vector<uint64_t> &words,
 	// Depth-first walk over the program's control flow; a path stops when
 	// it writes reg or exits. Instruction fields follow the eBPF ISA:
 	// opcode in bits 0-7, dst in bits 8-11, src in bits 12-15, offset in
-	// bits 16-31.
+	// bits 16-31, imm in bits 32-63.
 	const size_t n = words.size();
 	std::vector<bool> seen(n, false);
 	std::vector<size_t> todo{ 0 };
@@ -323,6 +323,7 @@ bool ebpf_reads_register_before_write(const std::vector<uint64_t> &words,
 			const int dst = (w >> 8) & 0xf;
 			const int src = (w >> 12) & 0xf;
 			const int16_t off = (int16_t)((w >> 16) & 0xffff);
+			const int32_t imm = (int32_t)(w >> 32);
 			const uint8_t cls = op & 0x07;
 			const bool x = op & 0x08;
 			bool reads = false, writes = false, stop = false;
@@ -355,14 +356,17 @@ bool ebpf_reads_register_before_write(const std::vector<uint64_t> &words,
 				reads = dst == reg;
 				break;
 			case 0x03: // STX, atomics included
+				// cmpxchg (0xdb, 32-bit 0xc3) also reads r0
 				reads = dst == reg || src == reg ||
-					(op == 0xdb && reg == 0);
+					(reg == 0 &&
+					 (op == 0xdb || op == 0xc3));
 				break;
 			case 0x05: // JMP
 			case 0x06: // JMP32
 				switch (op & 0xf0) {
-				case 0x00: // ja
-					next = pc + 1 + off;
+				case 0x00: // ja; gotol (JMP32 ja) jumps by imm
+					next = pc + 1 +
+					       (cls == 0x06 ? imm : off);
 					break;
 				case 0x80: // call: reads r1-r5, clobbers r0-r5
 					reads = reg >= 1 && reg <= 5;
