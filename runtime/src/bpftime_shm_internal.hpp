@@ -392,11 +392,6 @@ class bpftime_shm {
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
 	uint64_t shm_generation = 0;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool cuda_host_memory_registered = false;
-	// Cached device-visible base address of the shm segment in this process.
-	std::optional<uintptr_t> cuda_segment_device_base;
-#endif
 
     public:
 	std::pair<void *, size_t> mapped_region() const
@@ -674,8 +669,6 @@ public:
 	{
 		return open_type;
 	}
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool register_cuda_host_memory();
 	// Host base address and size of the shm segment. Map values returned by
 	// host-side lookups live inside this segment, so device-visible pointers
 	// must be derived from the segment base, not from a mailbox object.
@@ -687,12 +680,12 @@ public:
 	{
 		return segment.get_size();
 	}
-	// Device-visible base address of the registered shm segment in this
-	// process. Returns 0 when the segment was not registered for the device.
-	uintptr_t get_cuda_segment_device_base();
-	int poll_gpu_ringbuf_map(
-		int mapfd, const std::function<void(const void *, uint64_t)> &);
-#endif
+	// Segment used by attach-side map backends (e.g. the GPU maps under
+	// attach/nv_attach_impl) to construct their shared-memory objects.
+	boost::interprocess::managed_shared_memory &get_managed_segment()
+	{
+		return segment;
+	}
 	~bpftime_shm();
 };
 

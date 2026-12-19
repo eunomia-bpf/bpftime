@@ -13,7 +13,23 @@
 #include <bpftime_shm_internal.hpp>
 #include <variant>
 
+#include <bpftime_gpu_hooks.hpp>
 using namespace bpftime;
+namespace bpftime
+{
+static bpftime_gpu_attach_hooks g_gpu_attach_hooks;
+
+const bpftime_gpu_attach_hooks &bpftime_get_gpu_attach_hooks()
+{
+	return g_gpu_attach_hooks;
+}
+
+void bpftime_set_gpu_attach_hooks(const bpftime_gpu_attach_hooks *hooks)
+{
+	if (hooks)
+		g_gpu_attach_hooks = *hooks;
+}
+} // namespace bpftime
 
 int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
@@ -461,10 +477,9 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*fn)(const void *, uint64_t, void *))
 {
-	auto &shm = shm_holder.global_shared_memory;
-	shm.poll_gpu_ringbuf_map(mapfd, [=](const void *buf, uint64_t size) {
-		fn(buf, size, ctx);
-	});
-	return 0;
+	const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	if (!gpu_hooks.poll_gpu_ringbuf)
+		return -ENOTSUP;
+	return gpu_hooks.poll_gpu_ringbuf(mapfd, ctx, fn);
 }
 #endif

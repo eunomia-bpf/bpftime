@@ -6,6 +6,7 @@
 #ifndef _BPFTIME_KERNEL_GPU_MAP_HPP
 #define _BPFTIME_KERNEL_GPU_MAP_HPP
 #include <bpf_map/map_common_def.hpp>
+#include "bpf_map/local_gpu_devptr_cache.hpp"
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include "cuda.h"
 

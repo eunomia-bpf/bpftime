@@ -17,6 +17,7 @@
 #include <memory>
 #include <bpf_attach_ctx.hpp>
 #include <bpftime_shm_internal.hpp>
+#include <bpftime_gpu_hooks.hpp>
 #include <bpftime_prog.hpp>
 #include "bpftime_config.hpp"
 #include <spdlog/spdlog.h>
@@ -26,10 +27,6 @@
 #include <utility>
 #include <vector>
 #include <variant>
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include <cuda.h>
-#include "nv_attach_private_data.hpp"
-#endif
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 #include "bpf_map/userspace/fix_hash_map.hpp"
 #include "rocm_attach_private_data.hpp"
@@ -221,26 +218,37 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 bpf_attach_ctx::~bpf_attach_ctx()
 {
 	SPDLOG_INFO("Destructor: bpf_attach_ctx");
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (cuda_ctx) {
-		stop_cuda_watcher_thread();
+	const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	if (gpu_attach_state) {
+		if (gpu_hooks.stop_watcher)
+			gpu_hooks.stop_watcher(gpu_attach_state);
+		if (gpu_hooks.destroy_attach_state)
+			gpu_hooks.destroy_attach_state(gpu_attach_state);
+		gpu_attach_state = nullptr;
 	}
-#endif
+}
+
+void *bpf_attach_ctx::get_gpu_comm_shared_mem_ptr() const
+{
+	const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	if (!gpu_attach_state || !gpu_hooks.comm_shared_mem)
+		return nullptr;
+	return gpu_hooks.comm_shared_mem(gpu_attach_state);
 }
 
 // create a probe context
 bpf_attach_ctx::bpf_attach_ctx()
 {
 	SPDLOG_INFO("bpf_attach_ctx constructed");
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (auto ctx = cuda::create_cuda_context(); ctx) {
-		cuda_ctx = std::move(*ctx);
-		start_cuda_watcher_thread();
-	} else {
-		SPDLOG_WARN(
-			"CUDA shared communication memory not available; CUDA attach will be disabled for this process");
+	const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	if (gpu_hooks.create_attach_state) {
+		gpu_attach_state = gpu_hooks.create_attach_state();
+		if (gpu_attach_state && gpu_hooks.start_watcher)
+			gpu_hooks.start_watcher(gpu_attach_state);
+		if (!gpu_attach_state)
+			SPDLOG_WARN(
+				"GPU shared communication memory not available; the GPU attach will be disabled for this process");
 	}
-#endif
 }
 
 bpftime_prog *bpf_attach_ctx::find_instantiated_prog(int handler_id) const
@@ -501,48 +509,37 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		SPDLOG_INFO(
 			"Instantiating bpf link {} and the corresponding program {} is cuda program",
 			id, prog->prog_name());
-		if (!cuda_ctx) {
+		if (!gpu_attach_state) {
 			SPDLOG_WARN(
-				"CUDA context is not initialized; skipping CUDA attach for link {}",
+				"GPU attach state is not initialized; skipping CUDA attach for link {}",
 				id);
 			return -ENODEV;
 		}
-		if (handle_nv_attach_impl) {
-			SPDLOG_INFO(
-				"Handling link to CUDA program: {}, recording it..",
-				id);
-			auto *nv_attach_private_data =
-				dynamic_cast<attach::nv_attach_private_data *>(
-					priv_data.get());
-			if (!nv_attach_private_data)
-				return -EINVAL;
-			nv_attach_private_data->program_name = prog->prog_name();
-			nv_attach_private_data->comm_shared_mem =
-				this->cuda_ctx->cuda_shared_mem_device_pointer;
-			nv_attach_private_data->instructions = prog->get_insns();
-			SPDLOG_INFO(
-				"Loaded {} instructions (original) for cuda ebpf program",
-				prog->get_insns().size());
-			nv_attach_private_data->map_basic_info =
-				this->create_map_basic_info(1024);
-			attach_id =
-				attach_impl->create_attach_with_ebpf_callback(
-					[=](void *mem, size_t mem_size,
-					    uint64_t *ret) -> int { return 0; },
-					*priv_data, attach_type);
-		} else {
+		if (!handle_nv_attach_impl) {
 			SPDLOG_INFO(
 				"Skipping nv attach handler {} since we are not handling nv handles",
 				id);
 			return 0;
 		}
+		const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+		if (!gpu_hooks.instantiate_cuda_link)
+			return -ENOTSUP;
+		const auto &insns = prog->get_insns();
+		int new_attach_id = 0;
+		int rc = gpu_hooks.instantiate_cuda_link(
+			gpu_attach_state, priv_data.get(), attach_impl,
+			insns.data(), insns.size(),
+			prog->prog_name(), attach_type, &new_attach_id);
+		if (rc < 0)
+			return rc;
+		attach_id = new_attach_id;
 	} else
 #endif
 	{
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		if (auto p = dynamic_cast<attach::nv_attach_private_data *>(
-			    priv_data.get());
-		    p) {
+		if (const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+		    gpu_hooks.is_nv_attach_private_data &&
+		    gpu_hooks.is_nv_attach_private_data(priv_data.get())) {
 			SPDLOG_ERROR(
 				"A CUDA attach must be used with a CUDA program (program with name starts with `cuda__`), not {}",
 				prog->prog_name());

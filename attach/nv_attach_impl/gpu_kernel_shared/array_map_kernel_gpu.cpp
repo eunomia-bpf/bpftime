@@ -28,6 +28,10 @@
 namespace bpftime
 {
 
+// Defined in bpf_attach_ctx_cuda.cpp; device-visible base of the registered
+// shared-memory segment, or 0 before registration.
+uintptr_t nv_get_shm_device_base() noexcept;
+
 static size_t bpf_map_mmap_sz(unsigned int value_sz, unsigned int max_entries)
 {
 	const long page_sz = sysconf(_SC_PAGE_SIZE);
@@ -242,9 +246,7 @@ array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 	if (!has_kernel_map) {
 		const auto seg_host_base =
 			shm_holder.global_shared_memory.get_segment_base();
-		const auto seg_device_base =
-			shm_holder.global_shared_memory
-				.get_cuda_segment_device_base();
+		const auto seg_device_base = nv_get_shm_device_base();
 		if (seg_host_base == 0 || seg_device_base == 0) {
 			SPDLOG_ERROR(
 				"CUDA shared memory device pointer not initialized");
