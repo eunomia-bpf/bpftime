@@ -13,7 +13,7 @@ on:
     branches: ["master"]
     paths:
       - "runtime/src/**"
-      - "runtime/syscall-server/**"
+      - "syscall-server/**"
       - "runtime/agent/**"
       - "vm/**"
       - ".github/workflows/test-kernel-selftests.yml"
@@ -58,7 +58,8 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y build-essential cmake make python3 binutils-dev \
             libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
-            clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync
+            clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
+            bc bison flex dwarves
       - name: Build bpftime syscall-server and agent
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
@@ -75,13 +76,19 @@ jobs:
       - name: Fetch and build Linux v6.6 test_progs, test_maps, and bench
         if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
+          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none \
             https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
-          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
-            '/Makefile' '/tools/' '/include/uapi/' '/scripts/' '/kernel/bpf/'
           KS="$RUNNER_TEMP/linux/tools/testing/selftests/bpf"
+          KB="$RUNNER_TEMP/linux-build"
           mkdir -p "$KS/tools/build/bpftool" "$KS/tools/sbin"
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          # The v6.6 BPF programs need v6.6 kernel types, not the runner kernel's:
+          # build a v6.6 vmlinux with the selftests config and use its BTF.
+          make -C "$RUNNER_TEMP/linux" O="$KB" defconfig
+          "$RUNNER_TEMP/linux/scripts/kconfig/merge_config.sh" -m -O "$KB" \
+            "$KB/.config" "$KS/config" "$KS/config.x86_64"
+          make -C "$RUNNER_TEMP/linux" O="$KB" olddefconfig
+          make -C "$RUNNER_TEMP/linux" O="$KB" vmlinux -j"$JOBS"
           make -C "$RUNNER_TEMP/linux/tools/bpf/bpftool" \
             OUTPUT="$KS/tools/build/bpftool/" bootstrap -j"$JOBS"
           ln -sf ../build/bpftool/bootstrap/bpftool "$KS/tools/sbin/bpftool"
@@ -91,16 +98,20 @@ jobs:
           make -C "$KS" "$KS/uprobe_multi" CFLAGS="-O0 -Wall -I$KS" -j1
           MAKE_ARGS=(-o "$KS/bpf_testmod.ko" -o "$KS/tools/sbin/bpftool"
             CLANG=clang LLC=llc LLVM_STRIP=llvm-strip
-            VMLINUX_BTF=/sys/kernel/btf/vmlinux -j"$JOBS")
+            VMLINUX_BTF="$KB/vmlinux" -j"$JOBS")
           make -C "$KS" test_progs "${MAKE_ARGS[@]}"
           make -C "$KS" test_maps "${MAKE_ARGS[@]}"
           make -C "$KS" bench CC="gcc -fpatchable-function-entry=5" "${MAKE_ARGS[@]}"
+          # Cache only what the tests use: drop the kernel build and other sources.
+          rm -rf "$KB"
+          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
+            '/Makefile' '/tools/' '/include/uapi/' '/scripts/' '/kernel/bpf/'
       - name: Run kernel test_progs, test_maps, and bench on bpftime
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
-            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
             --agent build/runtime/agent/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()

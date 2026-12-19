@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Summarize the CI micro-benchmark results as Markdown and flat JSON.
 
-Reads the result files written by benchmark/uprobe/benchmark.py,
-benchmark/syscall/benchmark.py and benchmark/mpk/benchmark.py, and emits:
+Reads the result files written by benchmark/uprobe/benchmark.py and
+benchmark/syscall/benchmark.py, and emits:
 
 * a flat JSON object mapping "suite/environment/operation" to the average
   time in nanoseconds (used as the baseline for later runs), and
@@ -71,13 +71,6 @@ def collect_results(root):
             if isinstance(value, dict) and isinstance(value.get("avg"), (int, float)):
                 results[f"syscall/{env}"] = float(value["avg"])
 
-    mpk = load_json(os.path.join(root, "mpk", "benchmark-output.json"))
-    if mpk is None:
-        missing.append("mpk")
-    else:
-        for env in ("mpk", "standard"):
-            collect_avgs(mpk.get(env), f"mpk/{env}", results)
-
     return results, missing, skipped
 
 
@@ -93,8 +86,6 @@ def _is_finite_number(value):
 # nanosecond deltas between CI runs are dominated by.
 _REFERENCES = {
     ("uprobe", "userspace_uprobe"): ("uprobe", "kernel_uprobe", "kernel_uprobe"),
-    ("mpk", "standard"): ("uprobe", "kernel_uprobe", "kernel_uprobe"),
-    ("mpk", "mpk"): ("mpk", "standard", "mpk/standard"),
     ("syscall", "userspace_syscall"):
         ("syscall", "kernel_tracepoint", "kernel_tracepoint"),
     ("syscall", "kernel_tracepoint"): ("syscall", "native", "native"),

@@ -241,7 +241,6 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			*err_out = -EPERM;
 		return nullptr;
 	}
-	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> const void * {
@@ -310,7 +309,6 @@ const void *bpf_map_handler::map_lookup_percpu_elem(const void *key,
 						    uint32_t cpu) const
 {
 	// Per-CPU maps take no map_lock on lookup (should_lock is false).
-	shm_write_window_guard shm_window;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
 		return static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
@@ -332,7 +330,6 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -EPERM;
-	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -388,7 +385,6 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
 		return -EPERM;
-	shm_write_window_guard shm_window;
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
 	// This operation historically guarded the kernel-user and prog-array
 	// cases with __linux__, unlike the other map operations. On non-Linux
@@ -444,7 +440,6 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
 	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
 		return -EINVAL;
-	shm_write_window_guard shm_window;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -679,6 +674,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<prog_array_map_impl>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		if (key_size != sizeof(uint32_t) ||
+		    value_size % sizeof(uint64_t) != 0 || max_entries == 0)
+			return -EINVAL;
 		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
 #endif
@@ -995,7 +993,6 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -EPERM;
-	shm_write_window_guard shm_window;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
 		return static_cast<queue_map_impl *>(map_impl_ptr.get())
@@ -1018,7 +1015,6 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 	if (syscall_denied_by_flags(this->flags, from_syscall,
 				    BPF_F_RDONLY | BPF_F_WRONLY))
 		return -EPERM;
-	shm_write_window_guard shm_window;
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
 		return static_cast<queue_map_impl *>(map_impl_ptr.get())
@@ -1039,7 +1035,6 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 	if (syscall_denied_by_flags(this->flags, from_syscall,
 				    BPF_F_RDONLY | BPF_F_WRONLY))
 		return -EPERM;
-	shm_write_window_guard shm_window;
 	// The kernel dispatches by map type: queue/stack take the keyless pop
 	// path, the hash variants (HASH, PERCPU_HASH, LRU_HASH,
 	// LRU_PERCPU_HASH, STACK_TRACE) take a keyed lookup-then-delete. See

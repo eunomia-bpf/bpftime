@@ -44,7 +44,7 @@ check_dependencies() {
     fi
 
     # Check bpftime build files
-    if [[ ! -f "../../build/runtime/syscall-server/libbpftime-syscall-server.so" ]]; then
+    if [[ ! -f "../../build/syscall-server/libbpftime-syscall-server.so" ]]; then
         print_warning "bpftime server library file not found"
         print_info "Please run 'make build' in bpftime root directory first"
         exit 1
@@ -104,7 +104,7 @@ run_stack_demo_server_client() {
 
     # Start server side
     print_info "Starting Stack Server (monitor program)..."
-    LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_stack &
+    LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_stack &
     SERVER_PID=$!
 
     # Wait for server to start
@@ -170,7 +170,7 @@ run_stack_demo_manual() {
     echo
     print_info "Terminal 1 - Start Stack Server (monitor program):"
     echo "  cd $(pwd)"
-    echo "  LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_stack"
+    echo "  LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_stack"
     echo
     print_info "Terminal 2 - Start Client (target program):"
     echo "  cd $(pwd)"

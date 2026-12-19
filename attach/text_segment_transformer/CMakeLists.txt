@@ -6,7 +6,7 @@ add_dependencies(bpftime_text_segment_transformer spdlog::spdlog FridaGum)
 set_target_properties(bpftime_text_segment_transformer PROPERTIES CXX_STANDARD 20 OUTPUT_NAME "bpftime-agent-transformer")
 
 # This library is the frida/capstone text-segment backend for the in-process
-# uprobe path only. Rootless seccomp capture moved to runtime/syscall-server,
+# uprobe path only. Rootless seccomp capture moved to syscall-server,
 # so it must not link any seccomp/attach capture component anymore.
 target_link_libraries(bpftime_text_segment_transformer
     spdlog::spdlog

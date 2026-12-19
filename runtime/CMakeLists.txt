@@ -297,7 +297,6 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 
 add_subdirectory(agent)
-add_subdirectory(syscall-server)
 
 if(BPFTIME_ENABLE_FUZZING)
   add_subdirectory(fuzz)

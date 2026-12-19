@@ -95,7 +95,7 @@ Requirements:
 
 ```bash
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   example/gpu/host_map_test/host_map_test [thread_count]
 ```
 
@@ -119,7 +119,7 @@ Arguments:
 ```bash
 # Terminal 1: Monitor 20 threads
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   example/gpu/host_map_test/host_map_test 20
 
 # Terminal 2: Run with 10 threads/block, 2 blocks = 20 total threads

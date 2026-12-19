@@ -9,7 +9,7 @@ Safety Redlines and Host-process safety invariants are binding here.
   - Zero C++ exceptions (`#1281`): `runtime/` and `attach/` must never use `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit negative `errno` / status values, replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` guards are allowed solely around legacy Boost allocation calls (zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
   - Zero heap `std::` containers & zero runtime alloc/free (`#1280`) with compiler-enforced `-fno-exceptions` rollout (`#1315`): preallocate flat fixed storage mapped once at setup/map creation; forbid `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, and `static` heap containers with `__cxa_atexit`) in `runtime/`; actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` ASAP. Non-allocating, trivially destructible `std::` value/view primitives (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial `std::optional`/`std::variant`, `<charconv>`) are allowed and preferred over raw C arrays and raw `(ptr, len)` pointer pairs; use explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if` rather than `.at()`, `.value()`, or throwing `std::get`, with `-fno-exceptions` to be enforced in CMake under #1315.
   - Minimal concurrency & zero lock poisoning (`#1282`, `#1289`): prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only minimal unavoidable cross-process writes may use short, bounded non-blocking self-healing `robust_shm_recovering_mutex`; keep `runtime/` code as small as possible.
-  - Zero internal `errno` mutation, zero host `errno` save/restore wrappers, & **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply): `runtime/` and `attach/` must not write `errno = ...` (return negative error codes or explicit out-parameters instead) and must not add or keep `saved_errno` / `errno_guard` / `host_errno_guard` save/restore wrappers; set `errno = -rc` solely at the outermost `runtime/syscall-server/` POSIX syscall emulation boundary. `runtime/include/robust_shm_mutex.hpp` stays under its explicit-approval gate unless separately approved.
+  - Zero internal `errno` mutation, zero host `errno` save/restore wrappers, & **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply): `runtime/` and `attach/` must not write `errno = ...` (return negative error codes or explicit out-parameters instead) and must not add or keep `saved_errno` / `errno_guard` / `host_errno_guard` save/restore wrappers; set `errno = -rc` solely at the outermost `syscall-server/` POSIX syscall emulation boundary. `runtime/include/robust_shm_mutex.hpp` stays under its explicit-approval gate unless separately approved.
   - All BPF print goes through the shared-memory trace pipe ring buffer (hard redline, `DECISIONS.md` 2026-12-18, #253): the print helpers never write to the host `stdout`/`stderr`, even when no reader is attached, and a message with no ring available is dropped silently.
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
@@ -20,8 +20,9 @@ Safety Redlines and Host-process safety invariants are binding here.
   stripes). `LPM_TRIE` also keeps
   `should_lock = false`: a preallocated node pool with lock-free `lookup` and
   one recover-and-continue write lock. `HASH_OF_MAPS` stores its 4-byte inner
-  map ids in `bpftime_hash_map` and also keeps `should_lock = false`. All host
-  cross-process shared-memory lock primitives, RAII guards, and
+  map ids in `bpftime_hash_map` and also keeps `should_lock = false`.
+  `STACK_TRACE` is fully lock-free (L0): preallocated atomic buckets, a
+  fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes. All host
   blocking-vs-`trylock` dispatch live
   **exclusively** in `runtime/include/robust_shm_mutex.hpp`
   (`bpftime::robust_shm_mutex`, `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST`;
@@ -30,8 +31,8 @@ Safety Redlines and Host-process safety invariants are binding here.
   `pthread_spinlock_t`, `boost::interprocess::interprocess_*mutex`, custom
   spinlocks, or bespoke lock wrappers outside
   `runtime/include/robust_shm_mutex.hpp`, and never nest
-  private inner locks inside legacy container maps (`QUEUE`, `STACK`,
-  `STACK_TRACE`, where `should_lock = true` delegates locking solely to
+  private inner locks inside legacy container maps (`QUEUE`, `STACK`, where
+  `should_lock = true` delegates locking solely to
   `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
   lock, new lock callsite, or lock
   policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires

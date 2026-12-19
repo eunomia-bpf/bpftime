@@ -44,7 +44,7 @@ check_dependencies() {
     fi
 
     # Check bpftime build files
-    if [[ ! -f "../../build/runtime/syscall-server/libbpftime-syscall-server.so" ]]; then
+    if [[ ! -f "../../build/syscall-server/libbpftime-syscall-server.so" ]]; then
         print_warning "bpftime server library file not found"
         print_info "Please run 'make build' in bpftime root directory first"
         exit 1
@@ -120,14 +120,14 @@ run_comprehensive_test() {
     print_info "Starting queue monitor program, running for 10 seconds..."
 
     # Start queue monitor program for 10 seconds
-    timeout 10s bash -c "LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_queue" || true
+    timeout 10s bash -c "LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_queue" || true
 
     echo
     print_info "=== Part 2: Testing Stack functionality (LIFO - Last In, First Out) ==="
     print_info "Starting stack monitor program, running for 10 seconds..."
 
     # Start stack monitor program for 10 seconds
-    timeout 10s bash -c "LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_stack" || true
+    timeout 10s bash -c "LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_stack" || true
 
     echo
     print_info "=== Part 3: Comparison Test ==="
@@ -139,11 +139,11 @@ run_comprehensive_test() {
     STACK_OUTPUT="/tmp/stack_output.log"
 
     print_info "Starting queue monitor (background)..."
-    timeout 8s bash -c "LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_queue" >"$QUEUE_OUTPUT" 2>&1 &
+    timeout 8s bash -c "LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_queue" >"$QUEUE_OUTPUT" 2>&1 &
     QUEUE_PID=$!
 
     print_info "Starting stack monitor (background)..."
-    timeout 8s bash -c "LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_stack" >"$STACK_OUTPUT" 2>&1 &
+    timeout 8s bash -c "LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_stack" >"$STACK_OUTPUT" 2>&1 &
     STACK_PID=$!
 
     # Wait for monitor programs to complete

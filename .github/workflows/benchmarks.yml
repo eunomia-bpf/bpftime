@@ -17,6 +17,7 @@ on:
       - "attach/**"
       - "example/attach_implementation/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -33,6 +34,7 @@ on:
       - "attach/**"
       - "example/attach_implementation/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -113,7 +115,6 @@ jobs:
           # syscall/benchmark.py exits early unless it runs as root
           sudo python3 benchmark/syscall/benchmark.py
           sudo build/tools/bpftimetool/bpftimetool remove
-          python3 benchmark/mpk/benchmark.py --iter 3
 
       # microsoft/bpf_performance times map and helper programs through
       # BPF_PROG_TEST_RUN. Its Linux suite runs once on the kernel and once
@@ -145,7 +146,7 @@ jobs:
             cmake --build "$src/build" -j "$(nproc)"
           sudo python3 benchmark/bpf_performance/run.py --kernel \
             --bin-dir "$src/build/bin" \
-            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
             --output "$RUNNER_TEMP/bpf_performance.csv" \
             --markdown benchmark/bpf_performance/results.md
 
