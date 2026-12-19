@@ -16,6 +16,7 @@
 #include "trap_attach_private_data.hpp"
 #include "handler/handler_manager.hpp"
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 #include <bpftime_shm_internal.hpp>
 using namespace bpftime;
@@ -215,7 +216,6 @@ TEST_CASE("uBPF x86 non-r0 fetch atomic remains eligible for trap JIT")
 	REQUIRE(cell == 42);
 	REQUIRE(previous == 41);
 }
-
 #endif
 
 TEST_CASE("Trap runtime links reject unsafe programs before patching code")
@@ -302,22 +302,18 @@ TEST_CASE("Trap BPF execution cannot lazily compile an unprepared program")
 	REQUIRE(man.detach_by_id(id) == 0);
 }
 #endif
-
 #if defined(__linux__) && BPFTIME_UBPF_JIT
 
-TEST_CASE("uBPF backward-jump loop stays bounded through the default JIT path")
+static void
+check_backward_jump_stays_bounded(const ebpf_inst *code, size_t cnt,
+				  const char *name)
 {
 	// ubpf_set_instruction_limit() has no effect on JIT'd programs, so
 	// the default load path must keep a backward-jump program on the
 	// bounded interpreter instead of emitting a native endless loop.
-	const ebpf_inst code[] = {
-		{ .code = EBPF_OP_ADD64_IMM, .dst_reg = 0, .imm = 1 },
-		{ .code = EBPF_OP_JA, .off = -2 },
-		{ .code = EBPF_OP_EXIT },
-	};
 	bpftime::runtime_config config;
 	config.set_vm_name("ubpf");
-	bpftime::bpftime_prog prog(code, 3, "backward_jump_loop", config);
+	bpftime::bpftime_prog prog(code, cnt, name, config);
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
 	// A trap callback must run as JIT-compiled native code; an unbounded
 	// backward jump cannot be admitted there.
@@ -337,5 +333,23 @@ TEST_CASE("uBPF backward-jump loop stays bounded through the default JIT path")
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("uBPF backward-jump loops stay bounded through the default JIT path")
+{
+	// JA (BPF_JMP) reads its target from off; JA32/gotol (BPF_JMP32)
+	// reads it from imm, so both encodings must be recognized.
+	const ebpf_inst ja_loop[] = {
+		{ .code = EBPF_OP_ADD64_IMM, .dst_reg = 0, .imm = 1 },
+		{ .code = EBPF_OP_JA, .off = -2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	check_backward_jump_stays_bounded(ja_loop, 3, "backward_ja_loop");
+	const ebpf_inst ja32_loop[] = {
+		{ .code = EBPF_OP_ADD64_IMM, .dst_reg = 0, .imm = 1 },
+		{ .code = EBPF_OP_JA32, .imm = -2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	check_backward_jump_stays_bounded(ja32_loop, 3, "backward_ja32_loop");
 }
 #endif

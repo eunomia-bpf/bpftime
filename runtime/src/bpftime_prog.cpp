@@ -54,7 +54,8 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 // JIT backends emit each jump without any limit check, so a backward jump
 // runs forever in native code. The interpreter is always bounded, so such
 // programs must be steered away from the JIT. CALL, EXIT and the indirect
-// CALLX do not use the jump offset.
+// CALLX do not use the jump offset. JA32 (gotol) takes its target from imm;
+// every other jump takes it from off.
 static bool
 ebpf_program_has_backward_jump(const struct ebpf_inst *insn, size_t cnt)
 {
@@ -66,7 +67,7 @@ ebpf_program_has_backward_jump(const struct ebpf_inst *insn, size_t cnt)
 		const uint8_t op = in.code & EBPF_JMP_OP_MASK;
 		if (op == EBPF_MODE_CALL || op == EBPF_MODE_EXIT)
 			continue;
-		if (in.off < 0)
+		if (in.code == EBPF_OP_JA32 ? in.imm < 0 : in.off < 0)
 			return true;
 	}
 	return false;

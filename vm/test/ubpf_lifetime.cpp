@@ -82,21 +82,17 @@ int main()
 		      "Backend must be destroyed exactly once per VM");
 	}
 	// #1414: a runaway backward-jump loop must terminate at the
-	// instruction limit without any host stderr output.
-	{
+	// instruction limit without any host stderr output. JA reads its
+	// target from off while JA32 (gotol) reads it from imm.
+	auto check_loop_bounded = [&](const ebpf_inst *loop_code, size_t cnt) {
 		int fds[2];
 		check(pipe(fds) == 0, "pipe failed");
 		const int saved = dup(STDERR_FILENO);
 		check(saved >= 0 && dup2(fds[1], STDERR_FILENO) >= 0,
 		      "stderr redirect failed");
 		auto *loop_vm = ebpf_create("ubpf");
-		const ebpf_inst loop_code[] = {
-			{ EBPF_OP_ADD64_IMM, 0, 0, 0, 1 },
-			{ EBPF_OP_JA, 0, 0, -2, 0 },
-			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
-		};
-		check(ebpf_load(loop_vm, loop_code, sizeof(loop_code),
-				nullptr) == 0,
+		check(ebpf_load(loop_vm, loop_code,
+				cnt * sizeof(ebpf_inst), nullptr) == 0,
 		      "backward-jump loop should load");
 		uint64_t loop_result = 0;
 		check(ebpf_exec(loop_vm, nullptr, 0, &loop_result) != 0,
@@ -109,5 +105,17 @@ int main()
 		close(fds[0]);
 		close(saved);
 		check(captured == 0, "uBPF faults must not reach host stderr");
-	}
+	};
+	const ebpf_inst ja_loop[] = {
+		{ EBPF_OP_ADD64_IMM, 0, 0, 0, 1 },
+		{ EBPF_OP_JA, 0, 0, -2, 0 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	check_loop_bounded(ja_loop, 3);
+	const ebpf_inst ja32_loop[] = {
+		{ EBPF_OP_ADD64_IMM, 0, 0, 0, 1 },
+		{ EBPF_OP_JA32, 0, 0, 0, -2 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	check_loop_bounded(ja32_loop, 3);
 }
