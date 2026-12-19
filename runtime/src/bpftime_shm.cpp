@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime_prog.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
@@ -172,11 +173,7 @@ int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
 {
-	if (current_thread_bpf_cookie.has_value()) {
-		*out = *current_thread_bpf_cookie;
-		return 1;
-	}
-	return 0;
+	return bpftime::thread_bpf_cookie(*out) ? 1 : 0;
 }
 
 void bpftime_close(int fd)

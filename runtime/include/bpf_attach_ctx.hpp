@@ -8,6 +8,7 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -199,7 +200,39 @@ struct perf_sample_override {
 	uint64_t func_ip = 0;
 };
 
-extern thread_local const perf_sample_override *current_perf_sample_override;
+// Per-thread sampling override held in the slot (nullptr when none).
+inline const perf_sample_override *get_current_perf_sample_override() noexcept
+{
+	auto *ctx = bpftime::current_thread_ctx_if_present();
+	return ctx ? static_cast<const perf_sample_override *>(
+			     ctx->perf_override) :
+		     nullptr;
+}
+
+inline void
+set_current_perf_sample_override(const perf_sample_override *ov) noexcept
+{
+	if (auto *ctx = bpftime::get_thread_ctx())
+		ctx->perf_override = ov;
+}
+
+struct scoped_perf_sample_override {
+	const perf_sample_override *prev;
+	explicit scoped_perf_sample_override(
+		const perf_sample_override *ov) noexcept
+		: prev(get_current_perf_sample_override())
+	{
+		set_current_perf_sample_override(ov);
+	}
+	~scoped_perf_sample_override()
+	{
+		set_current_perf_sample_override(prev);
+	}
+	scoped_perf_sample_override(const scoped_perf_sample_override &) =
+		delete;
+	scoped_perf_sample_override &
+	operator=(const scoped_perf_sample_override &) = delete;
+};
 
 using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg2, int64_t arg3,

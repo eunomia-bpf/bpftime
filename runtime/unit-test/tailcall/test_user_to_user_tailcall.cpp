@@ -263,14 +263,7 @@ TEST_CASE(
 		perf_sample_override ov{
 			getpid(), 0, 0, 0, nullptr, 0, nullptr
 		};
-		struct ov_guard {
-			const perf_sample_override *prev;
-			~ov_guard()
-			{
-				current_perf_sample_override = prev;
-			}
-		} guard{ current_perf_sample_override };
-		current_perf_sample_override = &ov;
+		scoped_perf_sample_override guard(&ov);
 		REQUIRE(run_chain(jit, 128, count) == 128);
 		REQUIRE(count == 128);
 		REQUIRE(static_cast<int64_t>(run_chain(jit, 129, count)) == -1);

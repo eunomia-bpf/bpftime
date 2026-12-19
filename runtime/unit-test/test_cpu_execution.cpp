@@ -4,6 +4,7 @@
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
 #include <atomic>
@@ -466,3 +467,175 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	REQUIRE(sched_setaffinity(0, sizeof(saved), &saved) == 0);
 }
 #endif
+
+// Without a bound context slot (pool exhaustion, teardown, hook re-entry),
+// async tail-call hit counting returns null instead of dereferencing it.
+TEST_CASE("Async tail-call hit counting fails open without a thread slot",
+	  "[cpu]")
+{
+	bool entered = true;
+	uint8_t *hits = nullptr;
+	std::thread([&] {
+		bpftime::thread_ctx_reentry_enter();
+		entered = bpftime_enter_bpf_exec();
+		hits = bpftime_async_tail_call_hit_slot(0);
+		bpftime::thread_ctx_reentry_leave();
+	}).join();
+	REQUIRE_FALSE(entered);
+	REQUIRE(hits == nullptr);
+}
+
+// A thread with a live demand-paged .bss slot drives the normal bound path:
+// the exec bracket binds once, the hit pointer addresses that exact slot, and
+// the next bracket clears the previous run's dirty counters before reuse.
+TEST_CASE("Async tail-call hit counting binds a live slot and resets per exec",
+	  "[cpu]")
+{
+	struct bound_result {
+		bool first_enter = false;
+		bool second_enter = false;
+		bool ctx_present = false;
+		bool hit_in_slot = false;
+		uint8_t hit_value = 0;
+		bool dirty_after_hit = false;
+		uint8_t hit_after_reenter = 0;
+		bool dirty_cleared = false;
+	} r;
+	std::thread([&] {
+		r.first_enter = bpftime_enter_bpf_exec();
+		auto *ctx = bpftime::current_thread_ctx_if_present();
+		r.ctx_present = ctx != nullptr;
+		if (ctx == nullptr)
+			return;
+		uint8_t *hits = bpftime_async_tail_call_hit_slot(3);
+		r.hit_in_slot = hits == &ctx->async_tc_hits[3];
+		if (hits != nullptr) {
+			*hits = 7;
+			r.hit_value = ctx->async_tc_hits[3];
+		}
+		r.dirty_after_hit =
+			(ctx->flags &
+			 bpftime_thread_ctx::FLAG_ASYNC_TC_DIRTY) != 0;
+		bpftime_leave_bpf_exec();
+
+		// Re-entering with dirty hits zeroes the counter array and
+		// clears the flag before the next program runs.
+		r.second_enter = bpftime_enter_bpf_exec();
+		r.hit_after_reenter = ctx->async_tc_hits[3];
+		r.dirty_cleared =
+			(ctx->flags &
+			 bpftime_thread_ctx::FLAG_ASYNC_TC_DIRTY) == 0;
+		bpftime_leave_bpf_exec();
+	}).join();
+	REQUIRE(r.first_enter);
+	REQUIRE(r.second_enter);
+	REQUIRE(r.ctx_present);
+	REQUIRE(r.hit_in_slot);
+	REQUIRE(r.hit_value == 7);
+	REQUIRE(r.dirty_after_hit);
+	REQUIRE(r.hit_after_reenter == 0);
+	REQUIRE(r.dirty_cleared);
+}
+
+// The pthread-key destructor memsets a released slot to zero before returning
+// it to the freelist. The next thread pops that same LIFO slot and must observe
+// none of the previous owner's tail-call or per-thread state.
+TEST_CASE("A recycled thread slot is zeroed before the next thread binds it",
+	  "[cpu]")
+{
+	constexpr uint64_t word_a = 0xCAFEBABEDEADBEEFULL;
+	constexpr uint64_t tail_ret = 0x123456789ABCDEF0ULL;
+	constexpr uint64_t prng = 0x0F0F0F0F0F0F0F0FULL;
+	constexpr int64_t saved_tid = 987654;
+	constexpr uint32_t depth = 321;
+	constexpr uint32_t hint = 0x77;
+	int exec_marker = 0;
+
+	bpftime_thread_ctx *first_slot = nullptr;
+	bool first_dirtied = false;
+	std::thread([&] {
+		if (!bpftime_enter_bpf_exec())
+			return;
+		auto *ctx = bpftime::get_thread_ctx();
+		if (ctx == nullptr)
+			return;
+		set_thread_bpf_cookie(word_a);
+		set_thread_tail_call_ret(tail_ret);
+		set_thread_exec_ctx(&exec_marker, sizeof(exec_marker));
+		if (uint8_t *h = bpftime_async_tail_call_hit_slot(5))
+			*h = 0x5A;
+		ctx->tail_call_depth = depth;
+		ctx->prng_state = prng;
+		ctx->cached_tid = saved_tid;
+		ctx->async_hint = hint;
+		first_dirtied = ctx->bpf_cookie == word_a &&
+				ctx->tail_call_ret == tail_ret &&
+				ctx->async_tc_hits[5] == 0x5A &&
+				ctx->tail_call_depth == depth;
+		first_slot = ctx;
+		bpftime_leave_bpf_exec();
+	}).join();
+	REQUIRE(first_dirtied);
+	REQUIRE(first_slot != nullptr);
+
+	struct recycled_state {
+		bool same_slot;
+		bool enter_ok;
+		uint8_t flags;
+		uint64_t bpf_cookie, tail_call_ret, prng_state;
+		uint64_t cached_host_identity;
+		int64_t cached_tid;
+		uint32_t tail_call_depth, async_hint;
+		int32_t bpf_cpu, real_cpu, async_slot;
+		const void *exec_ctx_ptr;
+		size_t exec_ctx_size;
+		const void *perf_override;
+		uint8_t hits[16];
+	} st{};
+	std::thread([&] {
+		// get_thread_ctx binds the freed LIFO head without writing any
+		// slot field, so these bytes are exactly what the previous
+		// owner's destructor left behind.
+		auto *ctx = bpftime::get_thread_ctx();
+		st.same_slot = ctx == first_slot;
+		if (ctx == nullptr)
+			return;
+		st.flags = ctx->flags;
+		st.bpf_cookie = ctx->bpf_cookie;
+		st.tail_call_ret = ctx->tail_call_ret;
+		st.prng_state = ctx->prng_state;
+		st.cached_host_identity = ctx->cached_host_identity;
+		st.cached_tid = ctx->cached_tid;
+		st.tail_call_depth = ctx->tail_call_depth;
+		st.bpf_cpu = ctx->bpf_cpu;
+		st.real_cpu = ctx->real_cpu;
+		st.async_slot = ctx->async_slot;
+		st.async_hint = ctx->async_hint;
+		st.exec_ctx_ptr = ctx->exec_ctx_ptr;
+		st.exec_ctx_size = ctx->exec_ctx_size;
+		st.perf_override = ctx->perf_override;
+		for (uint32_t i = 0; i < 16; ++i)
+			st.hits[i] = ctx->async_tc_hits[i];
+		st.enter_ok = bpftime_enter_bpf_exec();
+		bpftime_leave_bpf_exec();
+	}).join();
+
+	REQUIRE(st.same_slot);
+	REQUIRE(st.enter_ok);
+	REQUIRE(st.flags == 0);
+	REQUIRE(st.bpf_cookie == 0);
+	REQUIRE(st.tail_call_ret == 0);
+	REQUIRE(st.prng_state == 0);
+	REQUIRE(st.cached_host_identity == 0);
+	REQUIRE(st.cached_tid == 0);
+	REQUIRE(st.tail_call_depth == 0);
+	REQUIRE(st.bpf_cpu == 0);
+	REQUIRE(st.real_cpu == 0);
+	REQUIRE(st.async_slot == 0);
+	REQUIRE(st.async_hint == 0);
+	REQUIRE(st.exec_ctx_ptr == nullptr);
+	REQUIRE(st.exec_ctx_size == 0);
+	REQUIRE(st.perf_override == nullptr);
+	for (uint8_t h : st.hits)
+		REQUIRE(h == 0);
+}

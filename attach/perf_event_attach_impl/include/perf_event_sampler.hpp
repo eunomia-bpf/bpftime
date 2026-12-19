@@ -773,11 +773,9 @@ class software_perf_event_sampler {
 		perf_sample_override ov{ pid, tid, fsbase, user_sp, stack_ptr, dyn_size,
 					 e.comm[0] ? e.comm : nullptr,
 					 e.has_monotonic_time ? sample_time : 0 };
-		const auto *prev_ov = current_perf_sample_override;
-		current_perf_sample_override = &ov;
+		scoped_perf_sample_override ov_guard(&ov);
 		uint64_t ret = 0;
 		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
-		current_perf_sample_override = prev_ov;
 	}
 
 	size_t drain_async_tail_calls_locked() noexcept
@@ -819,13 +817,7 @@ class software_perf_event_sampler {
 					slot.ktime_ns, slot.has_cookie != 0,
 					slot.attach_cookie, slot.func_ip
 				};
-				struct ov_guard_t {
-					const perf_sample_override *prev;
-					explicit ov_guard_t(const perf_sample_override *c) noexcept
-						: prev(current_perf_sample_override)
-					{ current_perf_sample_override = c; }
-					~ov_guard_t() noexcept { current_perf_sample_override = prev; }
-				} ov_guard(&ov);
+				scoped_perf_sample_override ov_guard(&ov);
 				scoped_async_vcpu_override vcpu_guard(
 					slot.tail_call_depth > 0 ?
 						static_cast<int>(ring->real_ncpu + idx) : -1);
