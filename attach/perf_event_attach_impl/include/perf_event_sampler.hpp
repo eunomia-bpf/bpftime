@@ -3,8 +3,8 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#ifndef BPFTIME_SYSCALL_SERVER_PERF_EVENT_SAMPLER_HPP
-#define BPFTIME_SYSCALL_SERVER_PERF_EVENT_SAMPLER_HPP
+#ifndef BPFTIME_PERF_EVENT_SAMPLER_HPP
+#define BPFTIME_PERF_EVENT_SAMPLER_HPP
 
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_config.hpp"
@@ -13,7 +13,7 @@
 #include "bpftime_shm_internal.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
-#include "seccomp_raw_syscall.hpp"
+#include "raw_syscall.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -255,12 +255,6 @@ class software_perf_event_sampler {
 		return v;
 	}
 
-	static int64_t raw_sys(long nr, int64_t a0 = 0, int64_t a1 = 0, int64_t a2 = 0,
-			       int64_t a3 = 0, int64_t a4 = 0, int64_t a5 = 0) noexcept
-	{
-		return seccomp::raw_syscall(nr, a0, a1, a2, a3, a4, a5);
-	}
-
 	static uint64_t arch_user_regs_mask() noexcept
 	{
 #if defined(__x86_64__)
@@ -302,7 +296,7 @@ class software_perf_event_sampler {
 		if (pid <= 0 || !addr || !dst || !len)
 			return false;
 		struct iovec loc{ dst, len }, rem{ reinterpret_cast<void *>(addr), len };
-		return raw_sys(SYS_process_vm_readv, pid, reinterpret_cast<int64_t>(&loc), 1,
+		return raw_syscall(SYS_process_vm_readv, pid, reinterpret_cast<int64_t>(&loc), 1,
 			       reinterpret_cast<int64_t>(&rem), 1) == static_cast<int64_t>(len);
 	}
 
@@ -318,7 +312,7 @@ class software_perf_event_sampler {
 			std::memcpy(hdr, reinterpret_cast<const void *>(base), sizeof(hdr));
 			if (hdr[0] != base || hdr[2] != base)
 				return -1;
-			const int self_tid = static_cast<int>(raw_sys(SYS_gettid));
+			const int self_tid = static_cast<int>(raw_syscall(SYS_gettid));
 			auto eq = [&](int off) {
 				return load_unaligned<int>(reinterpret_cast<const void *>(base + off)) == self_tid;
 			};
@@ -493,10 +487,10 @@ class software_perf_event_sampler {
 	void close_entry(perf_tid_entry &e) noexcept
 	{
 		if (e.mmap_base != MAP_FAILED && e.mmap_base != nullptr)
-			(void)raw_sys(SYS_munmap, reinterpret_cast<int64_t>(e.mmap_base),
+			(void)raw_syscall(SYS_munmap, reinterpret_cast<int64_t>(e.mmap_base),
 				      static_cast<int64_t>(e.mmap_len));
 		if (e.fd >= 0)
-			(void)raw_sys(SYS_close, e.fd);
+			(void)raw_syscall(SYS_close, e.fd);
 	}
 
 	void close_all() noexcept
@@ -633,12 +627,12 @@ class software_perf_event_sampler {
 			pe.use_clockid = 1;
 			pe.clockid = CLOCK_MONOTONIC;
 
-			int64_t fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
+			int64_t fd = raw_syscall(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
 			if (fd == -EINVAL) {
 				pe.use_clockid = 0;
 				pe.clockid = 0;
-				fd = raw_sys(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
+				fd = raw_syscall(SYS_perf_event_open, reinterpret_cast<int64_t>(&pe),
 					     c.tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
 			}
 			if (fd < 0) {
@@ -658,13 +652,13 @@ class software_perf_event_sampler {
 			size_t cur_pages = data_pages;
 			size_t data_size = cur_pages * page_size;
 			size_t mmap_len = page_size + data_size;
-			int64_t map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
+			int64_t map_ret = raw_syscall(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
 						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 			while (map_ret == -EPERM && cur_pages > min_pages) {
 				cur_pages >>= 1;
 				data_size = cur_pages * page_size;
 				mmap_len = page_size + data_size;
-				map_ret = raw_sys(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
+				map_ret = raw_syscall(SYS_mmap, 0, static_cast<int64_t>(mmap_len),
 						  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 			}
 			if (map_ret < 0 && map_ret > -4096) {
@@ -673,7 +667,7 @@ class software_perf_event_sampler {
 					SPDLOG_WARN("software_perf_event_sampler: perf ring mmap failed for tid={} len={} (errno={}, page_size={})",
 						    c.tid, mmap_len, static_cast<int>(-map_ret), page_size);
 				}
-				(void)raw_sys(SYS_close, fd);
+				(void)raw_syscall(SYS_close, fd);
 				if (map_ret == -EPERM)
 					break;
 				continue;
@@ -921,4 +915,4 @@ inline software_perf_event_sampler &get_software_perf_sampler()
 
 } // namespace bpftime
 
-#endif // BPFTIME_SYSCALL_SERVER_PERF_EVENT_SAMPLER_HPP
+#endif // BPFTIME_PERF_EVENT_SAMPLER_HPP

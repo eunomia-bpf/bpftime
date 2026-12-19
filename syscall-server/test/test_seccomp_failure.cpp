@@ -51,14 +51,11 @@ dispatch_syscall(long, long, long, long, long, long, long) noexcept
 }
 
 namespace bpftime {
-namespace seccomp {
 int64_t
-raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-	    int64_t)
+raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) noexcept
 {
 	return -ENOSYS;
 }
-} // namespace seccomp
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
 // in this harness. Failure paths do not redirect; the dedicated tracefs
 // path below exercises write-intent forwarding through the seam.

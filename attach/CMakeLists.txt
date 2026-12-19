@@ -10,6 +10,7 @@ if(UNIX AND NOT APPLE AND BPFTIME_ENABLE_TRAP_UPROBE)
   add_subdirectory(trap_uprobe_attach_impl)
 endif()
 add_subdirectory(simple_attach_impl)
+add_subdirectory(perf_event_attach_impl)
 if(UNIX AND NOT APPLE)
   add_subdirectory(syscall_trace_attach_impl)
   # seccomp USER_NOTIF capture moved into syscall-server; the rootless
@@ -34,6 +35,7 @@ if(NOT MSVC)
       bpftime_frida_uprobe_attach_impl
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
+      bpftime_perf_event_attach_impl
       bpftime_syscall_trace_attach_impl
       bpftime_text_segment_transformer
       bpftime_nv_attach_impl
