@@ -1,6 +1,6 @@
 // Rootless seccomp USER_NOTIF failure-path tests, ported from the deleted
 // attach/seccomp_attach_impl/test/test_seccomp_failure.cpp after the notifier
-// moved into the self-contained runtime/syscall-server.
+// moved into the self-contained syscall-server.
 //
 // Adaptation: the cross-component get_call_hook() seam was removed and the
 // object-local dispatch_syscall() is noexcept, so a dispatch failure now

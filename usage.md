@@ -124,7 +124,7 @@ The command line tool is a wrapper of `LD_PRELOAD` and can work with `ptrace` to
 Run the eBPF tool with libbpf:
 
 ```sh
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
 Start the target program to trace:

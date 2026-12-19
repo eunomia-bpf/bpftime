@@ -19,7 +19,7 @@ CLIENT_LOG="$RESULTS_DIR/cuda-api-client.log"
 : >"$SERVER_LOG"
 : >"$CLIENT_LOG"
 
-LD_PRELOAD="$ROOT_DIR/build/runtime/syscall-server/libbpftime-syscall-server.so" \
+LD_PRELOAD="$ROOT_DIR/build/syscall-server/libbpftime-syscall-server.so" \
     "$ROOT_DIR/example/gpu/cuda_api_trace/cuda_api_trace" >"$SERVER_LOG" 2>&1 &
 server_pid=$!
 client_pid=""

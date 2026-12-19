@@ -16,6 +16,24 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: move `syscall-server/` out of `runtime/` to a top-level directory inside the same repository, with no new flags** (#1357).
+
+  > 你觉得 bpftime 核心注入所有进程的 agent 是不是 c 写更好？另外，能不能把 syscall server 移动出来？
+  >
+  > 不需要拆分不同仓库
+  >
+  > 对, 都去做, gpu 放进 归入 attach/nv_attach_impl/ + attach/rocm_attach_impl/
+  >
+  > 你这个立刻开 PR, 之后可以 rebase
+  >
+  > 文档里面没开 PR 都立刻开
+  >
+  > 不需要新增 flag
+
+  - **Single-repository top-level move**: `runtime/syscall-server/` moves to top-level `syscall-server/` (full `git mv` rename history) inside the same repository; no separate repository is created. The build target name `bpftime-syscall-server`, the output `libbpftime-syscall-server.so`, and the install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/syscall-server/` to `build/syscall-server/`.
+  - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(syscall-server)` under the existing unconditional build flow (the previous `runtime/CMakeLists.txt` inclusion had no platform/option gate), and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added, per "不需要新增 flag". Relative include paths and the existing architecture guard are adjusted for the new directory depth only.
+  - **Boundary preserved, zero hot-path change**: the fake kernel still links the `runtime` target in one direction only; `runtime/src/`, `runtime/include/`, and `runtime/agent/` gain no back-references into `syscall-server/`, and no runtime/agent source or hot-path code changes — only build wiring, build-tree path strings (CLI, workflows, scripts, examples), and documentation paths.
+
 - **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
 
   > 为啥不是放在 example 里面? 我没允许不要创新的 CI 文件. 内核相关的兼容测试也必须都在一个 CI 里面

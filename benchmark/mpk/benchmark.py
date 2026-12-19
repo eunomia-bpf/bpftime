@@ -128,7 +128,7 @@ async def run_mpk_test(num_runs=10):
     
     # Add environment variable for MPK server
     env = {
-        "LD_PRELOAD": str(PROJECT_ROOT / "build-mpk/runtime/syscall-server/libbpftime-syscall-server.so"),
+        "LD_PRELOAD": str(PROJECT_ROOT / "build-mpk/syscall-server/libbpftime-syscall-server.so"),
         "SPDLOG_LEVEL": "debug"  # Enable more detailed debug output
     }
     
@@ -213,7 +213,7 @@ async def run_standard_test(num_runs=10):
     
     # Add environment variable for standard server
     env = {
-        "LD_PRELOAD": str(PROJECT_ROOT / "build/runtime/syscall-server/libbpftime-syscall-server.so"),
+        "LD_PRELOAD": str(PROJECT_ROOT / "build/syscall-server/libbpftime-syscall-server.so"),
         "SPDLOG_LEVEL": "debug"  # Enable more detailed debug output
     }
     

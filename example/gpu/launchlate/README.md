@@ -81,7 +81,7 @@ You need to start two processes:
 ### 1. Launch the eBPF Program (Server)
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so  example/gpu/launchlate/launchlate example/gpu/launchlate/vec_add
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so  example/gpu/launchlate/launchlate example/gpu/launchlate/vec_add
 ```
 
 This process loads the eBPF program and waits for CUDA events. It reads the

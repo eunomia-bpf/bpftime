@@ -3,7 +3,7 @@
 ## Run the probe
 
 ```sh
-sudo LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/tracing/sslsniff/sslsniff
+sudo LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/tracing/sslsniff/sslsniff
 ```
 
 ## run the example

@@ -9,7 +9,7 @@ The default behavior is to run with userspace eBPF. Using userspace eBPF means u
 server
 
 ```sh
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
 client
@@ -29,7 +29,7 @@ BPFTIME_RUN_WITH_KERNEL=true
 example start tracing:
 
 ```sh
-SPDLOG_LEVEL=Debug BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+SPDLOG_LEVEL=Debug BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
 example run target program:

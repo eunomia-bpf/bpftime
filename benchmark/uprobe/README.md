@@ -87,7 +87,7 @@ int BPF_UPROBE(__benchmark_test_function, const char *a, int b, uint64_t c)
 run the uprobe:
 
 ```sh
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so benchmark/uprobe/uprobe
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so benchmark/uprobe/uprobe
 ```
 
 in another terminal, run the benchmark:

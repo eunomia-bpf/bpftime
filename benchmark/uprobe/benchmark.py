@@ -108,7 +108,7 @@ async def run_userspace_uprobe_test(num_runs=10):
     log_message(f"Launching uprobe server: {UPROBE_DIR / 'uprobe'}")
     # Add environment variable to enable detailed logging
     env = {
-        "LD_PRELOAD": str(PROJECT_ROOT / "build/runtime/syscall-server/libbpftime-syscall-server.so"),
+        "LD_PRELOAD": str(PROJECT_ROOT / "build/syscall-server/libbpftime-syscall-server.so"),
         "SPDLOG_LEVEL": "debug"  # Enable more detailed debug output
     }
     

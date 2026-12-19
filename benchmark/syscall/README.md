@@ -15,7 +15,7 @@ You can see the results in the `results.md` file and the json file. An example r
 ```sh
 sudo ~/.bpftime/bpftime load benchmark/syscall/syscall
 # or
-sudo LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so benchmark/syscall/syscall
+sudo LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so benchmark/syscall/syscall
 ```
 
 in another shell, run the target program with eBPF inside:

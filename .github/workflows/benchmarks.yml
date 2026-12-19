@@ -145,7 +145,7 @@ jobs:
             cmake --build "$src/build" -j "$(nproc)"
           sudo python3 benchmark/bpf_performance/run.py --kernel \
             --bin-dir "$src/build/bin" \
-            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
             --output "$RUNNER_TEMP/bpf_performance.csv" \
             --markdown benchmark/bpf_performance/results.md
 

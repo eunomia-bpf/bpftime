@@ -24,7 +24,7 @@ make uprobe_queue target
 
 # Manual execution (requires two terminals):
 # Terminal 1: Start queue monitor (bpftime Server)
-LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./uprobe_queue
+LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_queue
 
 # Terminal 2: Start target program (bpftime Agent/Client)
 LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target

@@ -48,7 +48,7 @@ You need two terminals:
 ### Terminal 1: Launch the eBPF Program (Server)
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   example/gpu/threadscheduling/threadscheduling
 ```
 

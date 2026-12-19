@@ -3,7 +3,7 @@
   "global_env": {},
   "probe_env": {
     "BPFTIME_LOG_OUTPUT": "console",
-    "LD_PRELOAD": "build/runtime/syscall-server/libbpftime-syscall-server.so"
+    "LD_PRELOAD": "build/syscall-server/libbpftime-syscall-server.so"
   },
   "agent_env": {
     "BPFTIME_LOG_OUTPUT": "console",

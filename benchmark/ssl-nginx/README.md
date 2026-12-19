@@ -82,7 +82,7 @@ in one console, start userspace sslsniff
 
 ```sh
 ~/.bpftime/bpftime load example/sslsniff/sslsniff
-# or LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/sslsniff/sslsniff
+# or LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/sslsniff/sslsniff
 ```
 
 in another console, restart nginx

@@ -31,13 +31,13 @@ mutually exclusive (selected at runtime):
   process entry path (Frida). It must run before the agent and therefore stays
   a standalone injected shared object. It contains no seccomp code.
 - The **seccomp user-notification tracer** lives in
-  `runtime/syscall-server/` (see `seccomp_notifier.cpp` and
+  `syscall-server/` (see `seccomp_notifier.cpp` and
   `seccomp_tracer.hpp`). Gated by `BPFTIME_GO_SECCOMP`, it installs a kernel
   seccomp user-notification filter that also catches runtimes (e.g. Go) which
   issue raw syscall instructions and bypass libc, using its own
   frida-independent raw syscall helper.
 
-The syscall server (`runtime/syscall-server/`) owns this seccomp hook and uses
+The syscall server (`syscall-server/`) owns this seccomp hook and uses
 the same tracer for its no-agent rootless path.
 
 ## Base Interface
@@ -218,12 +218,12 @@ The attach system integrates with the bpftime runtime through:
 ## Rootless dependency boundary (mandatory)
 
 The rootless seccomp USER_NOTIF capture does NOT live here anymore. It moved
-into `runtime/syscall-server`, which is fully independent of this directory.
+into `syscall-server`, which is fully independent of this directory.
 This `attach/` tree keeps the in-process uprobe text-segment backend
 (frida/capstone) and the syscall-trace attach implementation. Components here
 may include neutral contract headers from `runtime/include/` (downward
-dependency only); they must not be referenced by `runtime/syscall-server`.
+dependency only); they must not be referenced by `syscall-server`.
 Do not add a new shared object under `attach/` without explicit user approval.
 
 See the rootless dependency boundary section of
-`runtime/syscall-server/README.md` for the full rule and gates.
+`syscall-server/README.md` for the full rule and gates.

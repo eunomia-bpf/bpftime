@@ -11,7 +11,7 @@ This example traces the state switch of goroutines, and prints the corresponding
 Run the tracing prorgam:
 
 ```console
-example/goroutine# LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so ./goroutine
+example/goroutine# LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./goroutine
 TIME     EVENT COMM             PID     PPID    FILENAME/EXIT CODE
 ```
 

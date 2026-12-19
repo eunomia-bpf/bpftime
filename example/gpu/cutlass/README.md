@@ -40,7 +40,7 @@ Run the counter (server) and workload from two terminals:
 
 ```bash
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
    example/gpu/cutlass/counter/cutlass_launch_counter
 ```
 
