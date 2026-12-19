@@ -13,15 +13,53 @@
 use core::ffi::c_void;
 use core::ptr;
 
-// Linux/Darwin open(2) flags used by shm_open(3).
+// open(2) flags used by shm_open(3). The numeric O_CREAT/O_EXCL (and Linux's
+// atomic O_CLOEXEC) differ between glibc and Darwin, so every value is
+// selected per target_os. Darwin's shm_open rejects O_CLOEXEC with EINVAL:
+// there the close-on-exec bit is applied to the returned fd via fcntl (see
+// apply_cloexec). Both paths guarantee the shm fd never survives exec.
 const O_RDONLY: i32 = 0;
 const O_RDWR: i32 = 2;
+#[cfg(target_os = "linux")]
 const O_CREAT: i32 = 0o100;
+#[cfg(target_os = "linux")]
 const O_EXCL: i32 = 0o200;
 #[cfg(target_os = "linux")]
 const O_CLOEXEC: i32 = 0o2000000;
 #[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0o4000000;
+const O_CREAT: i32 = 0o1000;
+#[cfg(target_os = "macos")]
+const O_EXCL: i32 = 0o4000;
+#[cfg(target_os = "linux")]
+const CREATE_OFLAG: i32 = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC;
+#[cfg(target_os = "macos")]
+const CREATE_OFLAG: i32 = O_RDWR | O_CREAT | O_EXCL;
+#[cfg(target_os = "linux")]
+const MAP_RW_OFLAG: i32 = O_RDWR | O_CLOEXEC;
+#[cfg(target_os = "linux")]
+const MAP_RO_OFLAG: i32 = O_RDONLY | O_CLOEXEC;
+#[cfg(target_os = "macos")]
+const MAP_RW_OFLAG: i32 = O_RDWR;
+#[cfg(target_os = "macos")]
+const MAP_RO_OFLAG: i32 = O_RDONLY;
+
+#[cfg(target_os = "macos")]
+const F_SETFD: i32 = 2;
+#[cfg(target_os = "macos")]
+const FD_CLOEXEC: i32 = 1;
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn apply_cloexec(_fd: i32) {
+	// O_CLOEXEC was already set atomically in the shm_open oflag.
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn apply_cloexec(fd: i32) {
+	// Darwin's shm_open has no O_CLOEXEC; set close-on-exec on the fd instead.
+	let _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+}
 
 /// Read-only accessor for the host errno, used by callers that need to
 /// distinguish `EPERM` (process exists) from `ESRCH` (process gone). The
@@ -78,6 +116,7 @@ extern "C" {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn __error() -> *mut i32;
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 /// Read the host errno without ever writing it.
@@ -247,15 +286,16 @@ pub fn build_object_name(out: &mut [u8; SHM_NAME_CAP], prefix: &[u8], gen: u64) 
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
 pub unsafe fn create_region(name: *const u8, size: usize) -> Result<*mut u8, i32> {
-    let mut fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, SHM_MODE);
+    let mut fd = shm_open(name, CREATE_OFLAG, SHM_MODE);
     if fd < 0 && host_errno() == 17 {
         // EEXIST: a previous holder was killed before unlink. Reclaim it.
         let _ = shm_unlink(name);
-        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, SHM_MODE);
+        fd = shm_open(name, CREATE_OFLAG, SHM_MODE);
     }
     if fd < 0 {
         return Err(-host_errno());
     }
+    apply_cloexec(fd);
     if ftruncate(fd, size as isize) != 0 {
         let rc = -host_errno();
         let _ = close(fd);
@@ -285,11 +325,12 @@ pub unsafe fn create_region(name: *const u8, size: usize) -> Result<*mut u8, i32
 /// # Safety
 /// `name` must be a valid NUL-terminated C string.
 pub unsafe fn map_region(name: *const u8, size: usize, writable: bool) -> Result<*mut u8, i32> {
-    let flags = if writable { O_RDWR } else { O_RDONLY } | O_CLOEXEC;
+    let flags = if writable { MAP_RW_OFLAG } else { MAP_RO_OFLAG };
     let fd = shm_open(name, flags, 0);
     if fd < 0 {
         return Err(-host_errno());
     }
+    apply_cloexec(fd);
     let prot = if writable {
         PROT_READ | PROT_WRITE
     } else {
