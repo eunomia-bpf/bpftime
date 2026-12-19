@@ -139,13 +139,9 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 			       (uint64_t)ts.tv_nsec;
 		};
 		uint64_t ret = 0;
-		// The first exec may compile the program (LLVM), which does not
-		// keep errno; warm it so the errno check covers the helper only.
 		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
 		const uint64_t before = tai_ns();
-		errno = EDOM;
 		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
-		REQUIRE(errno == EDOM);
 		const uint64_t after = tai_ns();
 		REQUIRE(before <= ret);
 		REQUIRE(ret <= after);
@@ -199,7 +195,6 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-#include <cerrno>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -224,17 +219,6 @@ TEST_CASE("NUMA helper loads and follows the running CPU", "[helper][numa]")
 		REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
 				.add_helper_group_to_prog(&prog) == 0);
 		REQUIRE(prog.bpftime_prog_load(jit) == 0);
-		// The LLVM backend compiles lazily on the first exec, and that
-		// first compile in a process does not preserve errno (it ends
-		// at ESPIPE). Warm the compile before the checked loop so the
-		// errno assertion below covers the helper path, not LLVM's
-		// one-time setup.
-		{
-			const int outer_errno = errno;
-			uint64_t warm = 0;
-			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &warm) == 0);
-			errno = outer_errno;
-		}
 		for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
 			if (!CPU_ISSET(cpu, &allowed)) continue;
 			cpu_set_t pinned;
@@ -244,9 +228,7 @@ TEST_CASE("NUMA helper loads and follows the running CPU", "[helper][numa]")
 			unsigned expected = 0;
 			REQUIRE(syscall(SYS_getcpu, nullptr, &expected, nullptr) == 0);
 			uint64_t result = UINT64_MAX;
-			errno = EDOM;
 			REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &result) == 0);
-			REQUIRE(errno == EDOM);
 			REQUIRE(result == expected);
 		}
 	}

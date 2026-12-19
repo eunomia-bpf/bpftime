@@ -16,16 +16,21 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
-- **2026-12-18: all BPF print helpers publish into the lock-free shared-memory trace pipe ring buffer; host stdio is never touched, even without a reader** (#253, fixes #157).
+- **2026-12-18: all BPF print helpers publish into a ring buffer; host input and output is never polluted** (#253, fixes #157; supersedes the 2024 request in this pull request to keep `bpf_trace_printk` printing to stdout).
 
   > 所有可能存在的 print 都必须走 ring buffer, 禁止污染宿主输入输出
   >
   > 这一条如果没记住也必须记住, 也是红线
 
-  - **Single output channel for every print path**: `bpf_trace_printk`, `bpf_trace_vprintk`, and the GPU helper `puts` forwarding path (`runtime/src/attach/bpf_attach_ctx_cuda.cpp`) format once on the caller stack and publish into the preallocated `bpftime_trace_pipe` ring inside the global shared-memory segment. No `printf`/`puts`/`fwrite`/`SPDLOG_INFO` fallback to host `stdout`/`stderr` is allowed, including when no `bpftime trace` reader is attached; when the ring or segment is unavailable the message is dropped silently.
-  - **Lock-free crash-safe ring**: 64 fixed slots of 512 bytes each (matches the kernel `bpf_trace_printk` 512-byte limit), monotonic atomic tickets, seqlock-style seq verification, a slot left at `seq == 0` by a killed publisher retried then skipped, and slow readers fast-forwarded to the newest 64 messages so writers are never blocked. The structure is flat, trivially destructible, pointer-free, lock-free, and constructed once at shared-memory creation; zero heap allocation and zero syscalls on the publish path.
-  - **Reader ownership**: `bpftime trace` with no command opens the existing segment and prints buffered plus live ring messages on the reader process's own stdout, exiting cleanly on SIGINT/SIGTERM. The CI example harness starts this reader because `bpf_printk` no longer appears on the traced process stdout.
-  - **A FIFO/file-based trace pipe is rejected**: the earlier revision of #253 used a named FIFO with `open()`/`write()`/`stat()`/SIGPIPE handling, heap buffers, and a host-stdio fallback. That violates the runtime "Four Zeros" and this redline and was removed together with the unrelated diffs in the same revision.
+  - Every BPF print helper publishes through a ring buffer and never touches the host process standard streams. The ring's design stays in the code and the pull request description.
+
+- **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
+
+  > 为啥不是放在 example 里面? 我没允许不要创新的 CI 文件. 内核相关的兼容测试也必须都在一个 CI 里面
+
+  - **No new `.github/workflows/*.yml` files without maintainer approval.**
+  - **Example verification lives in `.github/workflows/test-examples.yml`**: the `example/otel-ebpf-profiler` pinned-release verification runs as one job in this workflow.
+  - **One workflow for kernel compatibility tests**: kernel compatibility tests run in one workflow.
 
 - **2026-12-18: forbid saving and restoring host `errno` across `runtime/` and `attach/`** (#1355; supersedes the host-`errno` preservation bullet of the earlier 2026-12-18 `errno` entry below).
 
@@ -35,6 +40,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - **Zero host `errno` save/restore wrappers**: Do not add or keep `saved_errno`, `errno_guard`, `host_errno_guard`, or RAII wrappers that save `errno` on entry and write `errno = saved` on exit in `runtime/` or `attach/` (including `agent/`, `bpf_helper.cpp`, `syscall-server/`, and attach trampolines). Existing save/restore guards and tests asserting host `errno` preservation are removed rather than maintained.
   - **Existing `errno` write rules unchanged**: Internal implementations in `runtime/src/` and `attach/` still must not write `errno = ...` (return explicit negative error codes directly); only the outermost `runtime/syscall-server/` POSIX emulation edge converts internal negative return codes to `errno = -rc; return -1`, without adding `saved_errno` save/restore guards. `runtime/include/robust_shm_mutex.hpp` retains its separate explicit-approval gate (#1274).
+
+- **2026-12-18: pin `example/otel-ebpf-profiler` to official release tag `v0.0.202632` instead of tracking rolling upstream `main`** (#1326; CI workflow split into #1334).
+
+  > 能不能指定 release 版本，不要追
+  >
+  > 嗯，example。去锁定，并且example 里面要加入 ci 确保能 work，example 的文档也要按照对外标准写好
+
+  - `example/otel-ebpf-profiler` pins upstream `open-telemetry/opentelemetry-ebpf-profiler` to official release tag `v0.0.202632` (`af6a487f9f0f`), avoiding rolling `main` ABI and config churn.
+  - `example/otel-ebpf-profiler/scripts/run.sh --mode all` runs the unmodified pinned collector end-to-end as an unprivileged user across both uprobe mode (`probe_links`) and default out-of-process On-CPU sampling (C and Python targets without `LD_PRELOAD` on the targets); the GitHub Actions gate (`.github/workflows/test-examples.yml`) is added in #1334. Upgrades move deliberately between official release tags.
+
 
 - **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 

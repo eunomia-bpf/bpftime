@@ -145,9 +145,7 @@ int bpftime_epoll_create()
 	if (fd < 0)
 		return fd;
 	if (bpftime_epoll_create_at(fd) < 0) {
-		int saved = errno;
 		close(fd);
-		errno = saved;
 		return -1;
 	}
 	return fd;

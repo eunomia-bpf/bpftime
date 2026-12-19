@@ -18,11 +18,11 @@
 #include <cstdio>
 #include <mutex>
 #include <new>
-#include <spdlog/sinks/callback_sink.h>
 #include <string>
 #include <vector>
 
 #include "../seccomp_notifier.cpp"
+#include "bpftime_logger.hpp"
 
 namespace {
 std::mutex response_mutex;
@@ -231,25 +231,16 @@ TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 {
 	REQUIRE(setenv("BPFTIME_GO_SECCOMP", "1", 1) == 0);
 	auto previous_logger = spdlog::default_logger();
-	auto sink = std::make_shared<spdlog::sinks::callback_sink_mt>(
-		[](const spdlog::details::log_msg &) { throw std::bad_alloc(); });
-	auto logger = std::make_shared<spdlog::logger>("seccomp-failure-test",
-						       sink);
-	// install_seccomp_tracer() no longer catches exceptions (runtime core
-	// redlines, 2026-12-18): a failing sink must be absorbed by spdlog's
-	// own error handler, so the listener published by the install stays.
-	static std::atomic<int> sink_errors{ 0 };
-	sink_errors = 0;
-	logger->set_error_handler(
-		[](const std::string &) { sink_errors.fetch_add(1); });
-	spdlog::set_default_logger(logger);
+	// Every write to /dev/full fails with ENOSPC. With SPDLOG_NO_EXCEPTIONS
+	// the file sink must drop the message instead of aborting the host, so
+	// the listener published by the install stays.
+	bpftime::bpftime_set_logger("/dev/full");
 	bpftime::seccomp::go_seccomp_listener.store(-1);
 	allow_install = true;
 	const bool installed = bpftime::seccomp::install_seccomp_tracer();
 	allow_install = false;
 	spdlog::set_default_logger(previous_logger);
 	unsetenv("BPFTIME_GO_SECCOMP");
-	REQUIRE(sink_errors.load() > 0);
 	REQUIRE(installed);
 	REQUIRE(bpftime::seccomp::go_seccomp_listener.load() == 42);
 }

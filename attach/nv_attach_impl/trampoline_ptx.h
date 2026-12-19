@@ -373,16 +373,15 @@ $L__BB4_3:
 	bra.uni 	$L__BB4_4;
 $L__BB4_13:                             //   in Loop: Header=BB4_4 Depth=1
 	mov.u32 	%r61, 1;
-	st.u32 	[%rd103+12], %r61;
-	st.u64 	[%rd103+16], %rd33;
-	mov.u32 	%r60, 42;
+	st.volatile.u32 	[%rd103+12], %r61;
+	st.volatile.u64 	[%rd103+16], %rd33;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd103], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r60, [%rd104];          
+	ld.volatile.global.u32 %r60, [%rd104];          
 	setp.eq.u32 p0, %r60, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd104], 0;           
@@ -868,16 +867,15 @@ $L__BB5_14:
 $L__BB5_31:                             //   in Loop: Header=BB5_15 Depth=1
 	st.u64 	[%rd192+2097176], %rd99;
 	mov.u32 	%r106, 2;
-	st.u32 	[%rd192+12], %r106;
-	st.u64 	[%rd192+16], %rd96;
-	mov.u32 	%r105, 42;
+	st.volatile.u32 	[%rd192+12], %r106;
+	st.volatile.u64 	[%rd192+16], %rd96;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd192], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r105, [%rd193];          
+	ld.volatile.global.u32 %r105, [%rd193];          
 	setp.eq.u32 p0, %r105, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd193], 0;           
@@ -1051,16 +1049,15 @@ $L__BB5_60:
 	bra.uni 	$L__BB6_1;
 $L__BB6_10:                             //   in Loop: Header=BB6_1 Depth=1
 	mov.u32 	%r21, 3;
-	st.u32 	[%rd31+12], %r21;
-	st.u64 	[%rd31+16], %rd20;
-	mov.u32 	%r20, 42;
+	st.volatile.u32 	[%rd31+12], %r21;
+	st.volatile.u64 	[%rd31+16], %rd20;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd31], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r20, [%rd32];          
+	ld.volatile.global.u32 %r20, [%rd32];          
 	setp.eq.u32 p0, %r20, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd32], 0;           
@@ -1180,23 +1177,22 @@ $L__BB6_12:
 	mov.u64 	%rd27, 0;
 	setp.eq.s64 	%p6, %rd10, 0;
 	mov.u32 	%r13, 6;
-	mov.u32 	%r12, 42;
 	bra.uni 	$L__BB7_1;
 $L__BB7_6:                              //   in Loop: Header=BB7_1 Depth=1
 	st.u32 	[%rd20+1024], %r2;
 	st.u64 	[%rd20+1032], %rd11;
 	st.u64 	[%rd20+1040], %rd12;
 	st.u64 	[%rd20+1048], %rd13;
-	st.u32 	[%rd20+12], %r13;
+	st.volatile.u32 	[%rd20+12], %r13;
 	mov.u64 	%rd22, 0;
-	st.u64 	[%rd20+16], %rd22;
+	st.volatile.u64 	[%rd20+16], %rd22;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd20], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r12, [%rd21];          
+	ld.volatile.global.u32 %r12, [%rd21];          
 	setp.eq.u32 p0, %r12, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd21], 0;           
@@ -1273,7 +1269,6 @@ $L__BB7_8:
 	mov.u64 	%rd6, 0;
 	mov.u64 	%rd7, __bpftime_comm_lock;
 	mov.u32 	%r12, 14;
-	mov.u32 	%r11, 42;
 	mov.u64 	%rd13, %rd6;
 	bra.uni 	$L__BB8_1;
 $L__BB8_4:                              //   in Loop: Header=BB8_1 Depth=1
@@ -1300,15 +1295,15 @@ $L__BB8_2:                              //   Parent Loop BB8_1 Depth=1
 	setp.eq.s32 	%p5, %r10, 1;
 	@%p5 bra 	$L__BB8_2;
 // %bb.3:                               //   in Loop: Header=BB8_1 Depth=1
-	st.u32 	[%rd8+12], %r12;
-	st.u64 	[%rd8+16], %rd6;
+	st.volatile.u32 	[%rd8+12], %r12;
+	st.volatile.u64 	[%rd8+16], %rd6;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd8], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r11, [%rd9];          
+	ld.volatile.global.u32 %r11, [%rd9];          
 	setp.eq.u32 p0, %r11, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd9], 0;           
@@ -1517,20 +1512,19 @@ $L__BB9_13:
 	mov.u64 	%rd27, 0;
 	mov.u16 	%rs4, 0;
 	mov.u32 	%r12, 501;
-	mov.u32 	%r11, 42;
 	bra.uni 	$L__BB10_1;
 $L__BB10_6:                             //   in Loop: Header=BB10_1 Depth=1
 	add.s64 	%rd20, %rd2, %rd26;
 	st.u8 	[%rd20], %rs4;
-	st.u32 	[%rd18+12], %r12;
-	st.u64 	[%rd18+16], %rd14;
+	st.volatile.u32 	[%rd18+12], %r12;
+	st.volatile.u64 	[%rd18+16], %rd14;
 	// begin inline asm
 	.reg .pred p0;                   
 	membar.sys;                      
 	st.global.u32 [%rd18], 1;           
 	spin_wait:                       
 	membar.sys;                      
-	ld.global.u32 %r11, [%rd19];          
+	ld.volatile.global.u32 %r11, [%rd19];          
 	setp.eq.u32 p0, %r11, 0;           
 	@p0 bra spin_wait;               
 	st.global.u32 [%rd19], 0;           

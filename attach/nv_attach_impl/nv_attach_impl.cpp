@@ -902,6 +902,7 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			auto current_ptx = original_ptx;
 			SPDLOG_INFO("Patching PTX: {}", file_name);
 			bool should_add_trampoline = false;
+			std::vector<std::string> modified_kernels;
 			for (const auto &[_, hook_entry] : this->hook_entries) {
 				const auto &kernels = hook_entry.kernels;
 				for (const auto &kernel : kernels) {
@@ -1035,6 +1036,9 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 					should_add_trampoline =
 						should_add_trampoline ||
 						resp.modified;
+					if (resp.modified)
+						modified_kernels.push_back(
+							kernel);
 				}
 			}
 			if (!should_add_trampoline)
@@ -1044,6 +1048,9 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			std::lock_guard<std::mutex> _guard(map_mutex);
 			ptx_out["patched." + file_name] = std::make_tuple(
 				current_ptx, should_add_trampoline);
+			this->patched_probe_kernels.insert(
+				modified_kernels.begin(),
+				modified_kernels.end());
 	});
 	if (spdlog::should_log(spdlog::level::debug)) {
 		char tmp_dir[] = "/tmp/bpftime-fatbin-work.XXXXXX";
@@ -1540,6 +1547,7 @@ void nv_attach_impl::clear_patched_state_for_next_session()
 		current_fatbin = nullptr;
 		symbol_address_to_fatbin.clear();
 		patch_cache.clear();
+		patched_probe_kernels.clear();
 		{
 			std::lock_guard<std::mutex> g(cuda_symbol_map_mutex);
 			patched_kernel_by_name.clear();
@@ -1570,6 +1578,21 @@ void nv_attach_impl::clear_patched_state_for_next_session()
 bool nv_attach_impl::is_enabled() const noexcept
 {
 	return enabled.load(std::memory_order_acquire);
+}
+
+std::vector<std::pair<std::string, std::string>>
+find_unpatched_probe_kernels(const std::map<int, nv_attach_entry> &entries,
+			     const std::set<std::string> &patched_kernels)
+{
+	std::vector<std::pair<std::string, std::string>> result;
+	for (const auto &[_, entry] : entries) {
+		for (const auto &kernel : entry.kernels) {
+			if (!patched_kernels.contains(kernel))
+				result.emplace_back(entry.program_name,
+						    kernel);
+		}
+	}
+	return result;
 }
 
 std::vector<std::string> nv_attach_impl::collect_all_kernels_to_patch() const
@@ -1907,6 +1930,17 @@ bool nv_attach_impl::bootstrap_existing_fatbins()
 		"nv_attach_impl: late attach bootstrap ingested {} fatbin(s)",
 		ingested);
 	prefill_patched_kernel_functions_from_loaded_fatbins();
+	if (ingested == 0)
+		return all_loaded;
+	// A probe that no pass instrumented in the modules loaded so far does
+	// not fire for them. Kernels loaded through cuModuleLoadData,
+	// cuModuleLoadDataEx or cuLibraryLoadData are never seen here (#1117).
+	for (const auto &[program, kernel] : find_unpatched_probe_kernels(
+		     hook_entries, patched_probe_kernels)) {
+		SPDLOG_WARN(
+			"nv_attach_impl: no PTX pass instrumented kernel {} (program {}) in the CUDA modules loaded so far (kernel not present, or the pass failed; see errors above); kernels loaded with cuModuleLoadData/cuModuleLoadDataEx/cuLibraryLoadData are not instrumented",
+			kernel, program);
+	}
 	return all_loaded;
 }
 

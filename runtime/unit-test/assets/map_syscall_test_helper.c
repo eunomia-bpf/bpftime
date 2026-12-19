@@ -253,6 +253,108 @@ static int check_map_held_by_prog(void)
 	return 0;
 }
 
+/* An inner map that a program reaches only through an outer map entry stays
+ * alive after the loader closes every fd it holds: the program keeps the
+ * outer map, and the outer map keeps its inner map, as in the kernel. The
+ * program looks up outer[0], then inner[0], and returns the stored value. */
+static int check_inner_map_held_by_prog(void)
+{
+	unsigned int key = 0;
+	unsigned long long stored = 42;
+	int inner_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
+				  sizeof(unsigned long long), 1, 0);
+	int outer_fd = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS,
+				  sizeof(unsigned int), sizeof(unsigned int), 1,
+				  0);
+	if (inner_fd < 0 || outer_fd < 0) {
+		printf("create_ok=0 create_errno=%d\n", errno);
+		return 0;
+	}
+	printf("inner_update_ret=%d\n",
+	       map_update(inner_fd, &key, &stored, BPF_ANY));
+	printf("outer_update_ret=%d\n",
+	       map_update(outer_fd, &key, &inner_fd, BPF_ANY));
+	struct bpf_insn insns[16];
+	memset(insns, 0, sizeof(insns));
+	/* r1 = outer map */
+	insns[0].code = BPF_LD | BPF_DW | BPF_IMM;
+	insns[0].dst_reg = BPF_REG_1;
+	insns[0].src_reg = BPF_PSEUDO_MAP_FD;
+	insns[0].imm = outer_fd;
+	/* *(u32 *)(r10 - 4) = 0; r2 = r10 - 4 */
+	insns[2].code = BPF_ST | BPF_MEM | BPF_W;
+	insns[2].dst_reg = BPF_REG_10;
+	insns[2].off = -4;
+	insns[3].code = BPF_ALU64 | BPF_MOV | BPF_X;
+	insns[3].dst_reg = BPF_REG_2;
+	insns[3].src_reg = BPF_REG_10;
+	insns[4].code = BPF_ALU64 | BPF_ADD | BPF_K;
+	insns[4].dst_reg = BPF_REG_2;
+	insns[4].imm = -4;
+	/* r0 = inner map, or goto miss */
+	insns[5].code = BPF_JMP | BPF_CALL;
+	insns[5].imm = BPF_FUNC_map_lookup_elem;
+	insns[6].code = BPF_JMP | BPF_JEQ | BPF_K;
+	insns[6].dst_reg = BPF_REG_0;
+	insns[6].off = 7;
+	/* r0 = &inner[0], or goto miss */
+	insns[7].code = BPF_ALU64 | BPF_MOV | BPF_X;
+	insns[7].dst_reg = BPF_REG_1;
+	insns[7].src_reg = BPF_REG_0;
+	insns[8].code = BPF_ALU64 | BPF_MOV | BPF_X;
+	insns[8].dst_reg = BPF_REG_2;
+	insns[8].src_reg = BPF_REG_10;
+	insns[9].code = BPF_ALU64 | BPF_ADD | BPF_K;
+	insns[9].dst_reg = BPF_REG_2;
+	insns[9].imm = -4;
+	insns[10].code = BPF_JMP | BPF_CALL;
+	insns[10].imm = BPF_FUNC_map_lookup_elem;
+	insns[11].code = BPF_JMP | BPF_JEQ | BPF_K;
+	insns[11].dst_reg = BPF_REG_0;
+	insns[11].off = 2;
+	/* return inner[0] */
+	insns[12].code = BPF_LDX | BPF_MEM | BPF_DW;
+	insns[12].dst_reg = BPF_REG_0;
+	insns[12].src_reg = BPF_REG_0;
+	insns[13].code = BPF_JMP | BPF_EXIT;
+	/* miss: return 0xffff */
+	insns[14].code = BPF_ALU64 | BPF_MOV | BPF_K;
+	insns[14].dst_reg = BPF_REG_0;
+	insns[14].imm = 0xffff;
+	insns[15].code = BPF_JMP | BPF_EXIT;
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.prog_type = BPF_PROG_TYPE_KPROBE;
+	attr.insns = (unsigned long long)(unsigned long)insns;
+	attr.insn_cnt = 16;
+	attr.license = (unsigned long long)(unsigned long)"GPL";
+	int prog_fd = bpf_call(BPF_PROG_LOAD, &attr);
+	if (prog_fd < 0) {
+		printf("load_ok=0 load_errno=%d\n", errno);
+		return 0;
+	}
+	printf("close_inner_ret=%d\n", close(inner_fd));
+	printf("close_outer_ret=%d\n", close(outer_fd));
+	/* A new map may take the inner map's closed fd number, but not the
+	 * outer map that the program still holds; the program must still find
+	 * the original inner map through the outer map's own reference. */
+	unsigned long long other_value = 7;
+	int other_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
+				  sizeof(unsigned long long), 1, 0);
+	printf("reused_outer=%d\n", other_fd == outer_fd);
+	printf("other_update_ret=%d\n",
+	       map_update(other_fd, &key, &other_value, BPF_ANY));
+	unsigned long long ctx[16];
+	memset(ctx, 0, sizeof(ctx));
+	memset(&attr, 0, sizeof(attr));
+	attr.test.prog_fd = prog_fd;
+	attr.test.ctx_in = (unsigned long long)(unsigned long)ctx;
+	attr.test.ctx_size_in = sizeof(ctx);
+	printf("run_ret=%d\n", bpf_call(BPF_PROG_TEST_RUN, &attr));
+	printf("run_retval=%u\n", attr.test.retval);
+	return 0;
+}
+
 /* The batch calls cilium/ebpf relies on: BPF_MAP_UPDATE_BATCH (also its
  * probe for batch support) and BPF_MAP_LOOKUP_AND_DELETE_BATCH draining a hash
  * map in two rounds. count reports the processed elements, and the round that
@@ -629,6 +731,9 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "map-held-by-prog") == 0) {
 		return check_map_held_by_prog();
+	}
+	if (strcmp(argv[1], "inner-map-held-by-prog") == 0) {
+		return check_inner_map_held_by_prog();
 	}
 	if (strcmp(argv[1], "batch") == 0) {
 		return check_batch();

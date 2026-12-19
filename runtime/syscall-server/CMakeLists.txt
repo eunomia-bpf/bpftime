@@ -180,7 +180,3 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
   endforeach()
 endif()
-
-if(NOT MSVC)
-  set_property(SOURCE seccomp_raw_syscall.cpp APPEND PROPERTY COMPILE_OPTIONS "-fno-exceptions")
-endif()

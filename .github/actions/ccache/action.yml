@@ -18,21 +18,35 @@ runs:
           ccache --version | head -1
           exit 0
         fi
+        # Package mirrors intermittently stall or reset a connection mid
+        # transaction. Retry the bounded command a few times instead of
+        # turning one bad mirror into a red job; the timeout still caps
+        # every single attempt.
+        retry() {
+          local attempt=1 rc=0
+          until "$@"; do
+            rc=$?
+            [ "$attempt" -ge 3 ] && return "$rc"
+            echo "package command failed (attempt $attempt/3); retrying" >&2
+            attempt=$((attempt + 1))
+            sleep 5
+          done
+        }
         if command -v apt-get >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
           # A stalled apt mirror otherwise hangs this step until the job's
-          # 6 h limit; fail within minutes so the job can be rerun.
-          timeout 300 $SUDO apt-get update -y
-          timeout 300 $SUDO apt-get install -y --no-install-recommends ccache
+          # 6 h limit; fail within minutes so the next retry can start.
+          retry timeout 300 $SUDO apt-get -o Acquire::Retries=3 update -y
+          retry timeout 300 $SUDO apt-get -o Acquire::Retries=3 install -y --no-install-recommends ccache
         elif command -v dnf >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-          $SUDO dnf install -y ccache
+          retry $SUDO dnf install -y ccache
         elif command -v yum >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-          $SUDO yum install -y ccache
+          retry $SUDO yum install -y ccache
         elif command -v apk >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-          $SUDO apk add --no-cache ccache
+          retry $SUDO apk add --no-cache ccache
         else
           echo "No supported package manager (apt/dnf/yum/apk) found to install ccache" >&2
           exit 1

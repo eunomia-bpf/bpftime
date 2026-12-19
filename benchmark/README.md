@@ -10,6 +10,8 @@ The benchmark is also tested for each commit in the CI: [https://github.com/euno
 
 The result will be published in [https://eunomia-bpf.github.io/bpftime/benchmark/uprobe/results.html](https://eunomia-bpf.github.io/bpftime/benchmark/uprobe/results.html)
 
+The same workflow runs [microsoft/bpf_performance](bpf_performance/README.md) on the kernel and on bpftime and publishes the table in [https://eunomia-bpf.github.io/bpftime/benchmark/bpf_performance/results.html](https://eunomia-bpf.github.io/bpftime/benchmark/bpf_performance/results.html)
+
 On pull requests, [ci_summary.py](ci_summary.py) collects the uprobe, syscall and MPK micro-benchmark averages into a table, compares them with the `benchmark-summary` artifact of the latest successful `Benchmarks` run on `master`, and the workflow posts the table as a single pull-request comment that is updated on every push (and in the job summary). Alongside the raw nanosecond delta, each paired benchmark is shown as a ratio against a reference measured in the same run (userspace uprobe vs kernel uprobe, MPK vs its standard build, userspace syscall vs kernel tracepoint/native), together with a ratio delta against the baseline, so cross-runner VM jitter cancels out; non-finite values such as the embedded-VM `inf` render as `n/a`. The uprobe and syscall scripts need root (the workflow runs them with `sudo`); a suite that could not run is listed as skipped or missing below the table rather than silently dropped. The table names the baseline run, its commit and creation time, and the pull request's commit, so an aged baseline is visible.
 
 You can check our OSDI paper [Extending Applications Safely and Efficiently](https://www.usenix.org/conference/osdi25/presentation/zheng-yusheng) for more benchmark detail.

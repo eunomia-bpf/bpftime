@@ -1,0 +1,111 @@
+name: Kernel selftests and benchmarks on bpftime
+
+# Builds unmodified Linux v6.6 LTS tools/testing/selftests/bpf targets
+# (test_progs with test_loader, test_maps, and bench) via the native kernel
+# Makefile and runs them on bpftime using explicit per-item manifests.
+# Pull requests run --fast (all pass entries, zero regression); schedule and
+# workflow_dispatch run full discovery and host kernel benchmark comparison.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: ["master"]
+    paths:
+      - "runtime/src/**"
+      - "runtime/syscall-server/**"
+      - "runtime/agent/**"
+      - "vm/**"
+      - ".github/workflows/test-kernel-selftests.yml"
+      - ".github/script/run_kernel_selftests.py"
+      - "!**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  pick-runner:
+    uses: ./.github/workflows/pick-runner.yml
+    permissions:
+      actions: read
+    with:
+      hosted: ubuntu-24.04
+      jobs: 1
+
+  kernel-selftests:
+    needs: pick-runner
+    if: github.event_name != 'schedule' || github.repository == 'eunomia-bpf/bpftime'
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
+    timeout-minutes: 60
+    env:
+      KERNEL_TAG: v6.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - uses: ./.github/actions/ccache
+        with:
+          variant: kernel-selftests
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake make python3 binutils-dev \
+            libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
+            clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync
+      - name: Build bpftime syscall-server and agent
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
+          cmake --build build --target bpftime-syscall-server bpftime-agent
+      - name: Record runner kernel release
+        id: host-kernel
+        run: echo "rel=$(uname -r)" >> "$GITHUB_OUTPUT"
+      - name: Cache Linux v6.6 kernel selftests build
+        id: linux-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/linux
+          key: linux-selftests-${{ env.KERNEL_TAG }}-${{ steps.host-kernel.outputs.rel }}-v1
+      - name: Fetch and build Linux v6.6 test_progs, test_maps, and bench
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
+            https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
+            '/Makefile' '/tools/' '/include/uapi/' '/scripts/' '/kernel/bpf/'
+          KS="$RUNNER_TEMP/linux/tools/testing/selftests/bpf"
+          mkdir -p "$KS/tools/build/bpftool" "$KS/tools/sbin"
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          make -C "$RUNNER_TEMP/linux/tools/bpf/bpftool" \
+            OUTPUT="$KS/tools/build/bpftool/" bootstrap -j"$JOBS"
+          ln -sf ../build/bpftool/bootstrap/bpftool "$KS/tools/sbin/bpftool"
+          touch "$KS/bpf_testmod.ko"
+          # uprobe_multi.c defines 50k functions; build it serially without -g to avoid cc1 OOM.
+          # Overriding CFLAGS drops the Makefile's -I$(CURDIR); keep it for the in-tree sdt.h.
+          make -C "$KS" "$KS/uprobe_multi" CFLAGS="-O0 -Wall -I$KS" -j1
+          MAKE_ARGS=(-o "$KS/bpf_testmod.ko" -o "$KS/tools/sbin/bpftool"
+            CLANG=clang LLC=llc LLVM_STRIP=llvm-strip
+            VMLINUX_BTF=/sys/kernel/btf/vmlinux -j"$JOBS")
+          make -C "$KS" test_progs "${MAKE_ARGS[@]}"
+          make -C "$KS" test_maps "${MAKE_ARGS[@]}"
+          make -C "$KS" bench CC="gcc -fpatchable-function-entry=5" "${MAKE_ARGS[@]}"
+      - name: Run kernel test_progs, test_maps, and bench on bpftime
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
+          python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
+            --kernel-src "$RUNNER_TEMP/linux" \
+            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --agent build/runtime/agent/libbpftime-agent.so \
+            --output "$RUNNER_TEMP/kernel-selftests.json"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-selftests
+          path: ${{ runner.temp }}/kernel-selftests.json
+          if-no-files-found: ignore
