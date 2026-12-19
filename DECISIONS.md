@@ -14,6 +14,14 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-19: make `runtime/` itself the pure-Rust crate hosting the flat POSIX shared-memory control state, with no separate core path** (#1280).
+
+  > 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+  >
+  > 干嘛还是 core rs，没必要这个路径
+
+  - **`runtime/` is the crate, not a nested directory**: `runtime/Cargo.toml` + `runtime/src/*.rs` build the zero-dependency, `--offline` `no_std` staticlib `libbpftime_runtime_rs.a`; the C ABI lives in `runtime/include/bpftime_runtime_rs.h`. There is no separate core subdirectory or extra `.so`.
+  - **Flat POSIX shared-memory state, no new lock**: handler metadata moves to a fixed `<prefix>_ctrl` segment mapped `PROT_READ` in agent processes, runtime bookkeeping (alive PIDs, monotonic region generation, session epoch) to `<prefix>_state`, and each object to an exact-size pre-mapped `<prefix>_m_<gen>` segment via direct `shm_open`/`mmap` FFI. The existing process-shared mutex in `runtime/include/robust_shm_mutex.hpp` is reused untouched inside a reserved `_state` area; no new cross-process lock primitive or wrapper is introduced.
 
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 

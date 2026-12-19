@@ -62,6 +62,9 @@ jobs:
         with:
           variant: gpu
 
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
       - name: Check and install required tools
         run: |
           # GPU runners are shared hosts running several jobs per machine:

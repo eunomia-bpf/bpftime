@@ -53,6 +53,9 @@ jobs:
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
 
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
       - name: Install dependencies
         run: |
           sudo apt-get update

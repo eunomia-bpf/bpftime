@@ -53,6 +53,9 @@ jobs:
       - uses: ./.github/actions/ccache
         with:
           variant: kernel-selftests
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
       - name: Install dependencies
         run: |
           sudo apt-get update -y

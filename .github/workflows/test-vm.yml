@@ -59,6 +59,8 @@ jobs:
     steps:
 
     - uses: actions/checkout@v4
+    - name: Install Rust toolchain
+      uses: ./.github/actions/setup-rust
     - name: Initialize required submodules
       run: |
         git config --global --add safe.directory "$GITHUB_WORKSPACE"

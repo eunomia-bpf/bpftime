@@ -56,6 +56,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
 
       - name: Initialize required submodules
         run: |

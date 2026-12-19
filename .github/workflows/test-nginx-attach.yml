@@ -75,6 +75,9 @@ jobs:
         uses: ./.github/actions/ccache
         with:
           variant: debian12
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
       - name: Build
         run: |
           cmake -DCMAKE_BUILD_TYPE:STRING=Release -DBUILD_ATTACH_IMPL_EXAMPLE=YES -DBPFTIME_LLVM_JIT=YES -DLLVM_DIR=/usr/lib/llvm-15/cmake -B build -S .
