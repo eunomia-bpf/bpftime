@@ -258,7 +258,8 @@ TEST_CASE("find_kernel_body locates kernel boundaries", "[ptxpass_core]")
 static int run_pass_in_child(const char *path, const std::string &ptx,
 			     const char *kernel,
 			     const std::vector<uint64_t> &words,
-			     const char *out_path = nullptr)
+			     const char *out_path = nullptr,
+			     const char *sites = nullptr)
 {
 	pid_t pid = fork();
 	if (pid != 0) {
@@ -268,6 +269,8 @@ static int run_pass_in_child(const char *path, const std::string &ptx,
 		return status;
 	}
 
+	if (sites && setenv("BPFTIME_MEMCAPTURE_SITES", sites, 1))
+		_exit(6);
 #if defined(__GLIBC__)
 	void *handle = dlmopen(LM_ID_NEWLM, path, RTLD_NOW | RTLD_LOCAL);
 #else
@@ -589,19 +592,25 @@ TEST_CASE("ebpf_reads_register_before_write follows eBPF data flow",
 }
 
 #if defined(__linux__)
-// Runs the memcapture pass on one ld.global line and returns the output PTX.
-static std::string run_memcapture_pass(const std::vector<uint64_t> &words)
+static std::string run_memcapture_pass(const std::vector<uint64_t> &words,
+				       const char *sites = "")
 {
 	static const std::string ptx = R"(.version 7.0
-.target sm_60
+.target sm_80
 .address_size 64
 
 .visible .entry k(.param .u64 k_param_0)
 {
-	.reg .b32 	%r<2>;
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<5>;
+	.shared .align 16 .b8 s[16];
 	.reg .b64 	%rd<2>;
 	ld.param.u64 	%rd1, [k_param_0];
 	ld.global.u32 	%r1, [%rd1];
+	setp.ne.u64 %p1, %rd1, 0;
+	@!%p1 ld.global.nc.v4.u32 {%r1, %r2, %r3, %r4}, [%rd1];
+	cp.async.cg.shared.global [s], [%rd1], 16;
+	st.global.v2.b32 [%rd1], {%r1, %r2};
 	ret;
 }
 )";
@@ -610,7 +619,7 @@ static std::string run_memcapture_pass(const std::vector<uint64_t> &words)
 	REQUIRE(fd >= 0);
 	close(fd);
 	int status = run_pass_in_child(BPFTIME_KPROBE_MEMCAPTURE_PASS, ptx, "k",
-				       words, path);
+				       words, path, sites);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 1);
 	std::ifstream ifs(path);
@@ -637,5 +646,21 @@ TEST_CASE(
 		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
 		REQUIRE(out.find("st.u64") != std::string::npos);
 	}
+}
+
+TEST_CASE("memcapture can select guarded and asynchronous global accesses",
+	  "[ptxpass][memcapture]")
+{
+	const std::vector<uint64_t> words = { 0xb7, 0x95 };
+	auto scalar = run_memcapture_pass(words);
+	REQUIRE(scalar.find("[k_param_0];\ncall __memcapture__1;") !=
+		std::string::npos);
+	REQUIRE(scalar.find("__memcapture__3") == std::string::npos);
+
+	auto out = run_memcapture_pass(words, "global");
+	REQUIRE(out.find("[k_param_0];\ncall") == std::string::npos);
+	REQUIRE(out.find("@!%p1 call __memcapture__2;") != std::string::npos);
+	REQUIRE(out.find("16;\ncall __memcapture__3;") != std::string::npos);
+	REQUIRE(out.find("%r2};\ncall __memcapture__4;") != std::string::npos);
 }
 #endif
