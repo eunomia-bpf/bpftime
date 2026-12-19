@@ -7,6 +7,8 @@
 #include "bpftime_config.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
+#include "syscall_trace_attach_impl.hpp"
+#include "syscall_trace_attach_private_data.hpp"
 #include <algorithm>
 #include "catch2/catch_test_macros.hpp"
 #include "spdlog/spdlog.h"
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <atomic>
@@ -65,6 +68,43 @@ TEST_CASE("Test bpftime_probe_read") // test for bpftime_probe_read
 	REQUIRE(ret == -EFAULT);
 #endif
 }
+
+#ifdef ENABLE_PROBE_READ_CHECK
+static int64_t successful_syscall(int64_t, int64_t, int64_t, int64_t, int64_t,
+				  int64_t, int64_t, int64_t, int64_t, int64_t)
+{
+	return 0; // the host syscall succeeds, so libc never rewrites errno
+}
+
+// A faulting probe read inside a syscall-trace callback goes through libc's
+// syscall(SYS_process_vm_readv) wrapper, which sets errno (#1407).
+TEST_CASE("Faulting probe read in a syscall trace callback keeps host errno")
+{
+	bpftime::attach::syscall_trace_attach_impl attacher;
+	attacher.set_original_syscall_function(successful_syscall);
+	int64_t read_ret = 0;
+	for (bool is_enter : { true, false }) {
+		bpftime::attach::syscall_trace_attach_private_data data;
+		data.sys_nr = SYS_getpid;
+		data.is_enter = is_enter;
+		REQUIRE(attacher.create_attach_with_ebpf_callback(
+				[&](const void *, size_t, uint64_t *) -> int {
+					uint64_t dst = 0;
+					read_ret = bpftime_probe_read(
+						(uint64_t)&dst, sizeof(dst), 1,
+						0, 0);
+					return 0;
+				},
+				data, bpftime::attach::ATTACH_SYSCALL_TRACE) >=
+			0);
+	}
+	errno = 12345;
+	REQUIRE(attacher.dispatch_syscall(SYS_getpid, 0, 0, 0, 0, 0, 0) == 0);
+	const int host_errno = errno;
+	REQUIRE(read_ret == -EFAULT);
+	REQUIRE(host_errno == 12345);
+}
+#endif
 
 TEST_CASE("Test repeated valid probe memory access")
 {

@@ -134,6 +134,12 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 #endif
 	SPDLOG_DEBUG("Syscall callback {} {} {} {} {} {} {}", sys_nr, arg1,
 		     arg2, arg3, arg4, arg5, arg6);
+	// The single host-errno edge (#1407): BPF helpers reach libc wrappers
+	// such as syscall(SYS_process_vm_readv) that write errno, and a
+	// successful host syscall never rewrites it. Restore it on every return
+	// below; nothing inside the callbacks saves or restores errno.
+	int *const host_errno_slot = &errno;
+	const int host_errno = *host_errno_slot;
 	// Store the override callback as a trivial (fn, ctx) pair: a syscall can
 	// run while libc holds its malloc lock, so neither constructing the
 	// callback nor touching the TLS slot may allocate or call __cxa_thread_atexit.
@@ -292,6 +298,7 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 		run_enter_callbacks(global_enter_callbacks);
 		curr_thread_override_return_callback.reset();
 		if (override_state.is_overrided) {
+			*host_errno_slot = host_errno;
 			return override_state.user_ret;
 		}
 	}
@@ -313,9 +320,11 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 		run_exit_callbacks(global_exit_callbacks, ret);
 		curr_thread_override_return_callback.reset();
 		if (override_state.is_overrided) {
+			*host_errno_slot = host_errno;
 			return override_state.user_ret;
 		}
 	}
+	*host_errno_slot = host_errno;
 	return ret;
 }
 
