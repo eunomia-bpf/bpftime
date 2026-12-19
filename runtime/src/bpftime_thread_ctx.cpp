@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <utility>
@@ -266,6 +267,13 @@ constexpr current_task_btf_layout k_synthetic_fallback{
 current_task_btf_layout g_btf_layout = k_synthetic_fallback;
 // 0=uninit, 1=resolving (also the re-entrancy gate), 2=ready
 std::atomic<uint8_t> g_btf_layout_state{ 0 };
+// Set only on the single thread that owns the in-flight resolution. The
+// resolver's interposed malloc/openat/mmap can re-enter this function on the
+// same thread; those nested calls take the immutable synthetic fallback
+// instead of waiting on a publication they are themselves blocking. It stays
+// false on every other thread, so concurrent callers wait for one shared
+// layout rather than observing a transient per-thread synthetic offset.
+thread_local bool g_btf_layout_in_resolve = false;
 
 current_task_btf_layout resolve_btf_layout(const char *host_btf_path) noexcept
 {
@@ -373,22 +381,41 @@ current_task_btf_layout resolve_btf_layout(const char *host_btf_path) noexcept
 const current_task_btf_layout &
 bpftime_resolve_current_task_btf_layout(const char *host_btf_path) noexcept
 {
-	const uint8_t state =
-		g_btf_layout_state.load(std::memory_order_acquire);
+	uint8_t state = g_btf_layout_state.load(std::memory_order_acquire);
 	if (state == 2)
 		return g_btf_layout;
-	// While a resolution is in flight, every re-entrant call from an
-	// interposed malloc/mmap/open gets the immutable synthetic fallback
-	// instead of recursing through the redirect path.
-	if (state == 1)
+	// Same-thread re-entrancy: this thread owns the in-flight resolution and
+	// an interposed malloc/openat/mmap it triggered nested back into here.
+	// Hand back the immutable synthetic fallback so a nested call never waits
+	// on a ready transition that cannot happen until this very call returns.
+	if (g_btf_layout_in_resolve)
 		return k_synthetic_fallback;
-	uint8_t expected = 0;
-	if (!g_btf_layout_state.compare_exchange_strong(
-		    expected, 1, std::memory_order_acq_rel,
-		    std::memory_order_acquire))
-		return k_synthetic_fallback; // another thread is resolving
-	g_btf_layout = resolve_btf_layout(host_btf_path);
-	g_btf_layout_state.store(2, std::memory_order_release);
+	if (state == 0) {
+		uint8_t expected = 0;
+		if (g_btf_layout_state.compare_exchange_strong(
+			    expected, 1, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			g_btf_layout_in_resolve = true;
+			g_btf_layout = resolve_btf_layout(host_btf_path);
+			g_btf_layout_in_resolve = false;
+			g_btf_layout_state.store(2,
+						 std::memory_order_release);
+			return g_btf_layout;
+		}
+		// Lost the race: another thread now owns the resolution.
+		state = g_btf_layout_state.load(std::memory_order_acquire);
+	}
+	// A different thread is publishing the single process-wide layout while
+	// state == 1. Wait for its ready release so every thread observes the
+	// identical offsets instead of a transient synthetic offset that a BTF
+	// consumer, a CO-RE relocation, or the system_analysis instruction could
+	// bake in and then disagree with later steady-state task writes. This is
+	// the cold one-time path; after publication the state == 2 check at the
+	// top returns without yielding, so the hot path takes no extra syscall.
+	while (state != 2) {
+		sched_yield();
+		state = g_btf_layout_state.load(std::memory_order_acquire);
+	}
 	return g_btf_layout;
 }
 #endif

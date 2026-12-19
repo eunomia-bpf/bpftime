@@ -11,6 +11,9 @@
 #include "bpftime_thread_ctx.hpp"
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 #endif
 #include "syscall_context.hpp"
 #include "syscall_server_utils.hpp"
@@ -373,6 +376,69 @@ TEST_CASE("vmlinux BTF passes through when readable, synthetic only when absent"
 					       BTF_KIND_STRUCT) > 0);
 		btf__free(btf);
 	}
+}
+
+TEST_CASE("Concurrent BTF layout child", "[.][btf_layout_race_child]")
+{
+	if (getenv("BPFTIME_TEST_BTF_LAYOUT_RACE_CHILD") == nullptr)
+		return;
+	// This runs in a fresh execve'd image, so the process-wide layout is
+	// still uninitialized and every parked thread enters the first
+	// resolution simultaneously. One thread publishes the layout while the
+	// rest observe the in-flight state; every thread must read the identical
+	// offsets instead of a transient synthetic layout that later task writes
+	// would disagree with.
+	constexpr int thread_count = 32;
+	struct observed_layout {
+		bool use_host_btf;
+		uint32_t pid_off, tgid_off, tpbase_off;
+	};
+	std::vector<observed_layout> observed(thread_count);
+	std::atomic<int> parked{ 0 };
+	std::atomic<bool> start{ false };
+	std::vector<std::thread> workers;
+	workers.reserve(thread_count);
+	for (int i = 0; i < thread_count; i++) {
+		workers.emplace_back([&, i]() {
+			parked.fetch_add(1, std::memory_order_release);
+			while (!start.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			const auto &layout =
+				bpftime::bpftime_resolve_current_task_btf_layout();
+			observed[i] = { layout.use_host_btf, layout.pid_off,
+					layout.tgid_off, layout.tpbase_off };
+		});
+	}
+	while (parked.load(std::memory_order_acquire) != thread_count)
+		std::this_thread::yield();
+	start.store(true, std::memory_order_release);
+	for (auto &worker : workers)
+		worker.join();
+	const auto &stable =
+		bpftime::bpftime_resolve_current_task_btf_layout();
+	for (const auto &layout : observed) {
+		REQUIRE(layout.use_host_btf == stable.use_host_btf);
+		REQUIRE(layout.pid_off == stable.pid_off);
+		REQUIRE(layout.tgid_off == stable.tgid_off);
+		REQUIRE(layout.tpbase_off == stable.tpbase_off);
+	}
+}
+
+TEST_CASE("Concurrent first callers share one current-task BTF layout",
+	  "[syscall-server][mock-file][synthetic-fs]")
+{
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		setenv("BPFTIME_TEST_BTF_LAYOUT_RACE_CHILD", "1", 1);
+		execl("/proc/self/exe", "bpftime_runtime_tests",
+		      "[btf_layout_race_child]", (char *)nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
 }
 #endif
 
