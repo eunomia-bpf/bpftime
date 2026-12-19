@@ -169,11 +169,7 @@ void bpf_attach_ctx::record_pending_uprobe(
 		return;
 	const std::size_t recorded =
 		pending_uprobe_count.load(std::memory_order_acquire);
-	for (std::size_t i = 0; i < recorded; i++)
-		if (pending_uprobes[i].link_id == id)
-			return;
-	// Append without interning; a full table/pool or an overlong path
-	// fails open. At most 128 paths fit the 16 KiB pool.
+	// Append without interning; a full table/pool or overlong path fails open.
 	const char *src = u->_module_name.c_str();
 	const std::size_t len = std::strlen(src);
 	if (recorded >= max_pending_uprobes ||
@@ -631,12 +627,11 @@ int bpf_attach_ctx::instantiate_uprobe_perf_event(
 	// Stack-built "module:offset": no heap allocation on dlopen().
 	char arg_str[pending_module_name_max + 32];
 	const int arg_len = std::snprintf(arg_str, sizeof(arg_str), "%s:%llu",
-					  module_name ? module_name : "",
+					  module_name,
 					  (unsigned long long)offset);
-	if (arg_len < 0)
-		return -EINVAL;
-	if (static_cast<std::size_t>(arg_len) >= sizeof(arg_str))
-		return -ENAMETOOLONG;
+	if (arg_len < 0 ||
+	    static_cast<std::size_t>(arg_len) >= sizeof(arg_str))
+		return arg_len < 0 ? -EINVAL : -ENAMETOOLONG;
 	int err = 0;
 	auto priv_data = itr->second.second(std::string_view(arg_str), err);
 	if (err < 0) {
