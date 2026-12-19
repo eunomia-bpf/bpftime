@@ -1,0 +1,86 @@
+name: Kernel verifier selftests on bpftime
+
+# Builds the unmodified Linux v6.6 LTS test_progs runner with the kernel's
+# native tools/testing/selftests/bpf/Makefile and runs the verifier_* suites
+# through the runner's own -t selector under bpftime's syscall server. Pull
+# requests run --fast (all manifest pass suites, zero regression); manual
+# dispatch runs the full pass+xfail discovery.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ["master"]
+    paths:
+      - "vm/**"
+      - "runtime/src/bpf_helper*"
+      - "runtime/syscall-server/**"
+      - ".github/workflows/test-kernel-verifier-selftests.yml"
+      - ".github/script/run_kernel_verifier_tests.py"
+      - "!**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  verifier-selftests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      KERNEL_TAG: v6.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
+        with:
+          variant: kernel-verifier-selftests
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y binutils-dev libboost1.74-all-dev libelf-dev \
+            zlib1g-dev ninja-build libyaml-cpp-dev clang-15 llvm-15 libc6-dev-i386
+      - name: Build the syscall server
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
+          cmake --build build --target bpftime-syscall-server
+      - name: Cache kernel selftests source
+        id: linux-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/linux
+          key: linux-selftests-bpf-${{ env.KERNEL_TAG }}-v2
+      - name: Fetch the kernel selftests
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
+            https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
+            '/Makefile' '/tools/testing/selftests/bpf/*' \
+            '/tools/testing/selftests/lib.mk' '/tools/testing/selftests/kselftest*.h' \
+            '/tools/include/' '/tools/arch/x86/include/' '/tools/lib/' \
+            '/tools/bpf/bpftool/' '/tools/bpf/resolve_btfids/' \
+            '/tools/build/' '/tools/scripts/' '/scripts/' \
+            '/include/uapi/' '/arch/x86/include/uapi/' '/kernel/bpf/'
+      - name: Run the verifier selftests on bpftime
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then fast=(--fast); else fast=(); fi
+          python3 .github/script/run_kernel_verifier_tests.py "${fast[@]}" \
+            --kernel-src "$RUNNER_TEMP/linux" \
+            --clang clang-15 --llc llc-15 --llvm-strip llvm-strip-15 \
+            --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
+            --workdir "$RUNNER_TEMP/kernel-verifier-build" \
+            --output "$RUNNER_TEMP/kernel-verifier-tests.json"
+      - name: Upload the per-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-verifier-tests
+          path: ${{ runner.temp }}/kernel-verifier-tests.json
+          if-no-files-found: ignore
