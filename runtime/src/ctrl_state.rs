@@ -31,7 +31,11 @@ pub const MAX_HANDLER_SLOTS: usize = 6144;
 pub const AGENT_PID_CAP: usize = 4096;
 pub const SERVER_PID_CAP: usize = 64;
 /// Reserved raw area for the C++-owned process-shared robust vCPU mutexes.
-pub const VCPU_LOCKS_RESERVED: usize = 65536;
+/// Sized for the largest supported platform layout: 1024 mutexes. Darwin's
+/// `pthread_mutex_t` is 64 bytes (vs 40 on glibc), so `bpftime_vcpu_locks`
+/// is 65544 bytes there; 128 KiB holds it with headroom and stays a fixed
+/// compile-time `#[repr(C)]` buffer with no allocator.
+pub const VCPU_LOCKS_RESERVED: usize = 131072;
 
 // Handler slot kinds.
 pub const KIND_UNUSED: u32 = 0;
