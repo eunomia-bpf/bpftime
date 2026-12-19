@@ -15,6 +15,7 @@ on:
     paths:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
+      - "syscall-server/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
@@ -27,6 +28,7 @@ on:
     paths:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
+      - "syscall-server/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
