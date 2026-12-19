@@ -364,22 +364,12 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
-// Layers that reserve handler-table indices without installing a handler
-// (the local epoll table and the fd-free handle registry in
-// syscall-server/local_epoll.cpp) install these predicates so standalone
-// slot allocation never returns one of their indices and every standalone
-// slot is tracked for its whole lifetime. The hooks stay null when no such
-// layer is linked into the process (plain libruntime users).
+// Hooks wiring standalone slot allocation to the fd-free handle registry;
+// null in plain libruntime processes.
 using external_slot_occupancy_hook = bool (*)(int fd);
 void set_external_slot_occupancy_hook(external_slot_occupancy_hook hook);
-
-// Invoked with the slot number right after standalone allocation picked
-// it, so the outer layer can record the fd-free handle.
 using external_slot_claim_hook = void (*)(int fd);
 void set_external_slot_claim_hook(external_slot_claim_hook hook);
-
-// Invoked when a handler slot is released, so the outer layer drops its
-// fd-free ownership record for that number.
 using external_slot_release_hook = void (*)(int fd);
 void set_external_slot_release_hook(external_slot_release_hook hook);
 
@@ -553,18 +543,6 @@ private:
 	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
 	int report_shm_exhaustion(int fd);
 
-	// Allocate a free shared-memory handler slot without touching the OS
-	// fd table. Slots are handed out from the high end of the table
-	// downward; slots 0..2 mirror stdin/stdout/stderr and are never
-	// returned. Scanning from the high end does not by itself keep OS
-	// descriptors apart from these numbers (a host dup with a high min
-	// can land anywhere), so the external occupancy hook additionally
-	// rejects numbers naming a live OS descriptor or an outer-layer
-	// object, and the claim hook records the picked slot as an fd-free
-	// handle. Returns a negative errno (-ENOSPC) when the handler pool
-	// is full.
-	int allocate_unused_slot();
-
 	// Calls f() to set a handler. Handler construction and map_init()
 	// allocate in the segment, so exhaustion surfaces here as
 	// boost::interprocess::bad_alloc; translate it to -ENOMEM instead
@@ -579,31 +557,18 @@ private:
 		}
 	}
 
-	// Installs a brand-new handler built by make(slot).
-	//
-	// fd >= 0: the syscall server already reserved that concrete OS
-	// descriptor, so the slot is used verbatim and an -EEXIST result is a
-	// real conflict handed back to the caller.
-	//
-	// fd < 0: standalone libruntime mode with no OS descriptor; a free
-	// slot is picked by allocate_unused_slot(). Standalone handle
-	// creation is single-threaded by contract. The handler slot table is
-	// plain shared memory and handler_manager::set_handler() does not
-	// synchronize concurrent writers, so retrying an -EEXIST cannot make
-	// concurrent creators safe; the syscall-server path is the
-	// multi-threaded entry point and always supplies a unique OS-reserved
-	// fd instead.
+	// fd >= 0 uses the reserved slot; fd < 0 allocates one. Standalone
+	// creation is single-threaded, so -EEXIST is never retried.
 	template <typename Make> int install_new_handler(int fd, Make &&make)
 	{
-		if (fd < 0) {
-			fd = allocate_unused_slot();
-			if (fd < 0)
-				return fd; // handler pool full (-ENOSPC)
-		}
+		if (fd < 0 && (fd = allocate_unused_slot()) < 0)
+			return fd;
 		return set_handler_or_enomem(fd, [&] { return make(fd); });
 	}
 
 public:
+	// Free slot without an OS descriptor; high end downward, never 0..2.
+	int allocate_unused_slot();
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
 
@@ -690,19 +655,10 @@ public:
 	int add_uprobe_override(int fd, int pid, const char *name,
 				uint64_t offset, bool is_replace);
 
-	// check and attach a perf event to a bpf program
-	int attach_perf_to_bpf(int perf_fd, int bpf_fd,
-			       std::optional<uint64_t> cookie);
-
-	// Same as attach_perf_to_bpf(), but place the link handler at the
-	// caller-provided slot (a real OS fd reserved by the syscall server)
-	// instead of allocating a shared-memory slot internally.
-	int attach_perf_to_bpf_at(int fd, int perf_fd, int bpf_fd,
-				  std::optional<uint64_t> cookie);
-
-	// add a attach target to a bpf program without checking the perf event
-	int add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
-				       std::optional<uint64_t> cookie);
+	// Attach a link to perf_fd. fd < 0 allocates a standalone slot;
+	// fd >= 0 installs at the caller-reserved slot (syscall server).
+	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
+			       std::optional<uint64_t> cookie = {});
 
 	// enable a perf event
 	int perf_event_enable(int fd) const;

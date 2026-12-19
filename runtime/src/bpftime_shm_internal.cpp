@@ -425,53 +425,23 @@ int bpftime_shm::configure_software_perf_event(int fd,
 	return 0;
 }
 
-int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
+int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
 	if (!is_perf_fd(perf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
-	return add_bpf_prog_attach_target(perf_fd, bpf_fd, cookie);
-}
-
-int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
-					    std::optional<uint64_t> cookie)
-{
-	SPDLOG_DEBUG("Try attaching prog fd {} to perf fd {}, with cookie = {}",
-		     bpf_fd, perf_fd, cookie.has_value());
-	if (cookie) {
-		SPDLOG_DEBUG("With cookie: {}", *cookie);
-	}
-
 	if (!is_prog_fd(bpf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a prog fd", bpf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
-	return install_new_handler(-1, [&](int slot) {
+	SPDLOG_DEBUG("Attaching prog fd {} to perf fd {}, cookie={}",
+		     bpf_fd, perf_fd, cookie.has_value());
+	return install_new_handler(fd, [&](int slot) {
 		return manager->set_handler(slot,
 					    bpf_link_handler(bpf_fd, perf_fd,
 							     cookie),
-					    segment);
-	});
-}
-
-int bpftime_shm::attach_perf_to_bpf_at(int fd, int perf_fd, int bpf_fd,
-				       std::optional<uint64_t> cookie)
-{
-	if (!is_perf_fd(perf_fd)) {
-		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
-		return -ENOENT;
-	}
-	if (!is_prog_fd(bpf_fd)) {
-		SPDLOG_ERROR("Fd {} is not a prog fd", bpf_fd);
-		return -ENOENT;
-	}
-	return set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd, bpf_link_handler(bpf_fd, perf_fd,
-								cookie),
 					    segment);
 	});
 }
@@ -627,14 +597,8 @@ int bpftime_shm::allocate_unused_slot()
 {
 	if (!manager)
 		return -1;
-	// Hand slots out from the high end of the table downward. This only
-	// reserves a shared-memory slot and never opens an OS fd. The
-	// occupancy hook additionally rejects numbers that name a live OS
-	// descriptor (fcntl(F_GETFD)) or an outer-layer object (local epoll,
-	// fd-free handle registry): a high slot is not inherently safe, since
-	// fcntl(F_DUPFD_CLOEXEC, min) can place a host descriptor on any free
-	// number >= min, including the top of the table. Slots 0..2 mirror
-	// stdin/stdout/stderr and are never handed out as handle ids.
+	// High end downward, never 0..2; the hooks reject occupied numbers
+	// and mark the picked slot as an fd-free handle.
 	for (std::size_t i = manager->size(); i-- > 3;) {
 		int slot = static_cast<int>(i);
 		if (!manager->is_allocated(slot) &&
@@ -1069,48 +1033,38 @@ int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
 int bpftime_shm::add_bpf_map(int fd, const char *name,
 			     bpftime::bpf_map_attr attr)
 {
-	if (fd < 0) {
-		// Negative fd means "pick a free shared-memory handle slot".
-		// This reserves no OS descriptor; the syscall server is the
-		// only layer that backs a handle with a real fd.
-		fd = allocate_unused_slot();
-		if (fd < 0)
-			return fd;
-	}
-	if (!manager) {
+	if (!manager)
 		return -1;
-	}
+	return install_new_handler(fd, [&](int slot) {
 #ifdef ENABLE_BPFTIME_VERIFIER
-	auto helpers = verifier::get_map_descriptors();
-	helpers[fd] = verifier::BpftimeMapDescriptor{
-		.original_fd = fd,
-		.type = static_cast<uint32_t>(attr.type),
-		.key_size = attr.key_size,
-		.value_size = attr.value_size,
-		.max_entries = attr.max_ents,
-		.inner_map_fd = static_cast<unsigned int>(-1)
-	};
-	verifier::set_map_descriptors(helpers);
+		auto helpers = verifier::get_map_descriptors();
+		helpers[slot] = verifier::BpftimeMapDescriptor{
+			.original_fd = slot,
+			.type = static_cast<uint32_t>(attr.type),
+			.key_size = attr.key_size,
+			.value_size = attr.value_size,
+			.max_entries = attr.max_ents,
+			.inner_map_fd = static_cast<unsigned int>(-1)
+		};
+		verifier::set_map_descriptors(helpers);
 #endif
-	int rc = set_handler_or_enomem(fd, [&]() {
-		if (!std::holds_alternative<unused_handler>(manager->get_handler(fd))) {
+		if (!std::holds_alternative<unused_handler>(
+			    manager->get_handler(slot))) {
 			SPDLOG_DEBUG(
 				"Creating map handler at {}, which must destroy the existing handler");
-			manager->clear_id_at(fd, segment);
+			manager->clear_id_at(slot, segment);
 		}
 		return manager->set_handler(
-			fd, bpftime::bpf_map_handler(fd, name, segment, attr), segment);
+			slot, bpftime::bpf_map_handler(slot, name, segment,
+						       attr),
+			segment);
 	});
-	return rc;
 }
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
-	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)). Without this
-	// guard the source slot would be treated as the slot to replace,
-	// freeing the live map through map_free() and then rebuilding a
-	// handler from the just-cleared state. Negative newfd means "allocate
-	// a fresh slot" and never collides.
+	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)); a
+	// negative newfd allocates a fresh slot and never collides.
 	if (newfd >= 0 && oldfd == newfd) {
 		errno = EINVAL;
 		return -1;
@@ -1120,12 +1074,8 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 		errno = EBADF;
 		return -1;
 	}
-	if (newfd < 0) {
-		// Negative fd means "pick a free shared-memory handle slot".
-		newfd = allocate_unused_slot();
-		if (newfd < 0)
-			return newfd;
-	}
+	if (newfd < 0 && (newfd = allocate_unused_slot()) < 0)
+		return newfd;
 	if (!manager) {
 		return -1;
 	}

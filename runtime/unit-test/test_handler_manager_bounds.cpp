@@ -102,8 +102,7 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 	} remove_guard{ seg_name };
 	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
 
-	// Negative-fd creation only reserves shared-memory slots, so filling
-	// the pool must neither open nor leak any OS descriptors.
+	// Filling the pool with slots must not open any OS descriptors.
 	bpf_map_attr attr {
 		.type = static_cast<int>(bpf_map_type::BPF_MAP_TYPE_ARRAY),
 		.key_size = sizeof(uint32_t),
@@ -116,11 +115,9 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 		int fd = shm.add_bpf_map(-1, "bounds_map", attr);
 		REQUIRE(fd == expected--);
 	}
-	// Slots 3..127 were handed out from the high end downward.
 	REQUIRE(expected == 2);
 
-	// The pool is full: allocation fails with -ENOSPC instead of
-	// returning an index outside the handler table.
+	// Full pool: -ENOSPC, never an index outside the table.
 	int overflow_fd = shm.add_bpf_map(-1, "bounds_overflow", attr);
 	REQUIRE(overflow_fd == -ENOSPC);
 
