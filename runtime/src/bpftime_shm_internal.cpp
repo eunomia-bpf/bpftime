@@ -899,6 +899,11 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
 					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
 				  .first;
+		if (manager && !manager->abi_valid()) {
+			SPDLOG_ERROR("incompatible shm layout, failing open");
+			manager = nullptr;
+			return;
+		}
 		runtime_config =
 			seg_mgr->find_no_lock<struct runtime_config>(
 				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
