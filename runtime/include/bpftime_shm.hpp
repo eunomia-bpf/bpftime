@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <functional>
 #if __linux__
-#include <sys/epoll.h>
+#include <linux/types.h>
 #elif __APPLE__
 #include "bpftime_epoll.h"
 #endif
@@ -139,6 +139,7 @@ enum class shm_open_type {
 	SHM_OPEN_ONLY,
 	SHM_NO_CREATE,
 	SHM_CREATE_OR_OPEN,
+	SHM_CREATE_ONLY,
 };
 
 enum class bpf_prog_type {
@@ -227,13 +228,24 @@ void bpftime_initialize_global_shm(bpftime::shm_open_type type);
 void bpftime_destroy_global_shm();
 // remove the global shared memory from system
 void bpftime_remove_global_shm();
+// true while the global SHM segment is constructed/mapped; backed by an
+// ordinary .bss flag, so it stays readable during process teardown after the
+// segment itself has been unmapped. Used to make atexit cleanup teardown-safe.
+bool bpftime_global_shm_is_initialized();
 
-// enable memory protect, e.g. mpk
-void bpftime_protect_enable();
-// disable memory protect
-void bpftime_protect_disable();
+// Cached byte offset of the thread-pointer slot in the synthetic
+// task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
+long bpftime_get_current_task_tpbase_offset() noexcept;
 
-// import the global shared memory from json file
+// Open the per-thread MPK write window; nested windows keep the outer open.
+// No-ops without MPK or before the global shm exists.
+int bpftime_protect_open_write_window();
+void bpftime_protect_restore(int saved);
+
+// JSON import/load restore definitions, not map values or live queue state.
+// The caller must quiesce the registry (no concurrent readers or writers).
+// Occupied descriptors are rejected. On an operation error, the preexisting
+// registry is unchanged; this is not crash recovery. Returns 0 or -1 (errno).
 int bpftime_import_global_shm_from_json(const char *filename);
 // export the global shared memory to json file
 int bpftime_export_global_shm_to_json(const char *filename);
@@ -328,6 +340,9 @@ int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 // get the map value size from the global shared memory by fd
 uint32_t bpftime_map_value_size_from_syscall(int fd);
 
+// Map element shims below return 0 on success or a negative -errno code on
+// failure without mutating host errno (only legacy unmigrated backends such as
+// stack_trace and GPU maps still report -1 + errno).
 // use from bpf syscall to get the next key
 int bpftime_map_get_next_key(int fd, const void *key, void *next_key);
 // use from bpf syscall to lookup the elem
@@ -337,10 +352,22 @@ long bpftime_map_update_elem(int fd, const void *key, const void *value,
 			     uint64_t flags);
 // use from bpf syscall to delete the elem
 long bpftime_map_delete_elem(int fd, const void *key);
+// Explicit-access-origin variants of the map element shims. from_syscall
+// must be true for an intercepted bpf() syscall (subject to the
+// BPF_F_RDONLY/BPF_F_WRONLY fd-mode checks) and false for a BPF program
+// helper request, including GPU program requests relayed through
+// cuda_shared_mem, which are not restricted by those fd flags.
+const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
+						bool from_syscall);
+long bpftime_map_update_elem_with_origin(int fd, const void *key,
+					 const void *value, uint64_t flags,
+					 bool from_syscall);
+long bpftime_map_delete_elem_with_origin(int fd, const void *key,
+					 bool from_syscall);
 
-// use from bpf syscall to lookup and delete the elem (equivalent to pop for
-// queue/stack maps)
-long bpftime_map_lookup_and_delete_elem(int fd, void *value);
+// use from bpf syscall to look up and delete the elem: keyed for the hash
+// map types, keyless (a pop) for queue/stack maps
+long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value);
 
 // Queue/stack map helper functions for push/pop/peek operations
 long bpftime_map_push_elem(int fd, const void *value, uint64_t flags);
@@ -355,6 +382,10 @@ long bpftime_map_peek_elem(int fd, void *value);
 // function will allocate a new perf event fd.
 int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
 			  bool retprobe, size_t ref_ctr_off);
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+// Create a rocm attach probe entry
+int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe);
+#endif
 // create kprobe in the global shared memory
 //
 // @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
@@ -381,13 +412,6 @@ int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
 int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 					   uint64_t cookie);
 
-int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
-				    epoll_data_t extra_data);
-
-int bpftime_add_software_perf_event_fd_to_epoll(int swpe_fd, int epoll_fd,
-						epoll_data_t extra_data);
-
-int bpftime_epoll_create();
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd);
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd);
 
@@ -396,10 +420,10 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 
 int bpftime_is_ringbuf_map(int fd);
 int bpftime_is_array_map(int fd);
-int bpftime_is_epoll_handler(int fd);
 int bpftime_is_perf_event_fd(int fd);
 int bpftime_is_prog_fd(int fd);
 int bpftime_is_map_fd(int fd);
+int bpftime_is_map_referenced_by_prog(int fd);
 int bpftime_is_prog_array(int fd);
 
 void *bpftime_get_array_map_raw_data(int fd);
@@ -408,13 +432,19 @@ void bpftime_close(int fd);
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size);
 void bpftime_ringbuf_submit(int fd, void *data, int discard);
-int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
-		       int timeout);
+uint64_t bpftime_ringbuf_query(int fd, uint64_t flags);
 
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
 				    int64_t config);
+int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
+				       int64_t config);
+int bpftime_configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled);
 int bpftime_is_software_perf_event(int fd);
-void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size);
+void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
+						 int *err_out = nullptr);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);
@@ -429,9 +459,22 @@ int bpftime_add_custom_perf_event(int type, const char *attach_argument);
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*)(const void *, uint64_t, void *));
 #endif
-int bpftime_add_memfd_handler(const char *name, int flags);
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty);
 
 }
+
+namespace bpftime {
+class bpftime_shm;
+class shm_write_window_guard {
+	int saved_rights = -1;
+	const bpftime_shm *instance = nullptr;
+    public:
+	shm_write_window_guard();
+	explicit shm_write_window_guard(const bpftime_shm &shm);
+	~shm_write_window_guard();
+	shm_write_window_guard(const shm_write_window_guard &) = delete;
+	shm_write_window_guard &operator=(const shm_write_window_guard &) = delete;
+};
+} // namespace bpftime
 
 #endif // BPFTIME_SHM_CPP_H

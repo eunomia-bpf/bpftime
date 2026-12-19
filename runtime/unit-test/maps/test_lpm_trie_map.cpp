@@ -8,6 +8,8 @@
 #include "catch2/catch_message.hpp"
 
 #include "bpf_map/userspace/lpm_trie_map.hpp"
+#include "bpftime_handler.hpp"
+#include "bpftime_shm.hpp"
 #include "../common_def.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cstring>
@@ -227,7 +229,7 @@ TEST_CASE("TLPM Order Independence", "[lpm_trie][kernel_style][tlpm]")
 TEST_CASE("LPM Trie Map vs TLPM Comparison",
 	  "[lpm_trie][kernel_style][comparison]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieComparisonTestShm_v2";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieComparisonTestShm_v2");
 	const size_t SHARED_MEMORY_SIZE = 1024 * 1024; // 1MB for large tests
 	const int keysize = 4; // 4 bytes for IPv4-like testing
 
@@ -364,7 +366,7 @@ TEST_CASE("LPM Trie Map vs TLPM Comparison",
 // Test real-world IPv4/IPv6 addresses
 TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieIPTestShm";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieIPTestShm");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -484,23 +486,25 @@ TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 	REQUIRE(*(uint64_t *)result == 0xdeadbeef);
 
 	// Test some lookups that should not match any entry
-	errno = 0;
+	int err = 0;
+	errno = EDOM;
 	inet_pton(AF_INET, "10.0.0.1", key_ipv4->data);
-	result = trie_ipv4->elem_lookup(key_ipv4);
+	result = trie_ipv4->elem_lookup(key_ipv4, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
-	errno = 0;
+	err = 0;
 	inet_pton(AF_INET, "11.11.11.11", key_ipv4->data);
-	result = trie_ipv4->elem_lookup(key_ipv4);
+	result = trie_ipv4->elem_lookup(key_ipv4, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
-	errno = 0;
+	err = 0;
 	inet_pton(AF_INET6, "2a00:ffff::", key_ipv6->data);
-	result = trie_ipv6->elem_lookup(key_ipv6);
+	result = trie_ipv6->elem_lookup(key_ipv6, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
+	REQUIRE(errno == EDOM);
 
 	// Cleanup
 	if (trie_ipv4) {
@@ -514,7 +518,7 @@ TEST_CASE("LPM Trie IP Address Operations", "[lpm_trie][kernel_style][ipaddr]")
 // Test complex deletion scenarios
 TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieDeleteTestShm";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieDeleteTestShm");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -573,24 +577,20 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 	REQUIRE(trie->elem_update(key, &value, 0) == 0);
 
 	// remove non-existent node
+	int err = 0;
 	key->prefixlen = 32;
 	inet_pton(AF_INET, "10.0.0.1", key->data);
-	errno = 0;
-	void *result = trie->elem_lookup(key);
+	void *result = trie->elem_lookup(key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	key->prefixlen = 30; // unused prefix so far
 	inet_pton(AF_INET, "192.255.0.0", key->data);
-	errno = 0;
-	REQUIRE(trie->elem_delete(key) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(trie->elem_delete(key) == -ENOENT);
 
 	key->prefixlen = 16; // same prefix as the root node
 	inet_pton(AF_INET, "192.255.0.0", key->data);
-	errno = 0;
-	REQUIRE(trie->elem_delete(key) == -1);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(trie->elem_delete(key) == -ENOENT);
 
 	// assert initial lookup
 	key->prefixlen = 32;
@@ -645,10 +645,10 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 
 	key->prefixlen = 32;
 	inet_pton(AF_INET, "192.168.128.1", key->data);
-	errno = 0;
-	result = trie->elem_lookup(key);
+	err = 0;
+	result = trie->elem_lookup(key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	// Cleanup
 	if (trie) {
@@ -659,7 +659,7 @@ TEST_CASE("LPM Trie Deletion Operations", "[lpm_trie][kernel_style][deletion]")
 // Test update flags (BPF_EXIST, BPF_NOEXIST, BPF_ANY)
 TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieUpdateFlagsTestShm";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieUpdateFlagsTestShm");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -685,7 +685,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	key.prefixlen = 32;
 	key.data = 0;
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle BPF_EXIST differently for empty tries
 	int update_result = trie->elem_update(&key, &value, BPF_EXIST);
 	if (update_result == 0) {
@@ -694,8 +693,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result == -ENOENT);
 	}
 
 	// add a new node
@@ -708,9 +707,7 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	REQUIRE(*(uint32_t *)lookup_result2 == value);
 
 	// add the same node as new node (Error)
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -1);
-	REQUIRE(errno == EEXIST);
+	REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
 
 	// overwrite the existed node
 	value = 4;
@@ -731,7 +728,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 	key.prefixlen = 8;
 	key.data = 0;
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle BPF_EXIST differently for LPM tries
 	// Let's check if this is actually supported
 	int update_result2 = trie->elem_update(&key, &value, BPF_EXIST);
@@ -742,8 +738,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result3 != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result3 == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result2 == -ENOENT);
 	}
 
 	// add a new node which is the prefix of the first node
@@ -775,7 +771,6 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 
 	// overwrite the intermediate node (Error)
 	value = 2;
-	errno = 0;
 	// Note: bpftime might handle intermediate nodes differently
 	int update_result3 = trie->elem_update(&key, &value, BPF_EXIST);
 	if (update_result3 == 0) {
@@ -784,8 +779,8 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 		REQUIRE(lookup_result4 != nullptr);
 		REQUIRE(*(uint32_t *)lookup_result4 == value);
 	} else {
-		// If it fails, it should be ENOENT
-		REQUIRE(errno == ENOENT);
+		// If it fails, it should be -ENOENT
+		REQUIRE(update_result3 == -ENOENT);
 	}
 
 	// Cleanup
@@ -797,7 +792,7 @@ TEST_CASE("LPM Trie Update Flags", "[lpm_trie][kernel_style][update_flags]")
 // Test full map capacity
 TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieFullMapTestShm";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieFullMapTestShm");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -850,10 +845,8 @@ TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 	key.prefixlen = 32;
 	key.data = 0;
 	value = 3;
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, BPF_ANY) == -1);
-	// bpftime uses ENOSPC instead of E2BIG for capacity exceeded
-	REQUIRE(errno == ENOSPC);
+	// bpftime uses -ENOSPC instead of -E2BIG for capacity exceeded
+	REQUIRE(trie->elem_update(&key, &value, BPF_ANY) == -ENOSPC);
 
 	// update the value of an existed node with BPF_EXIST
 	key.prefixlen = 16;
@@ -884,7 +877,8 @@ TEST_CASE("LPM Trie Full Map", "[lpm_trie][kernel_style][full_map]")
 struct lpm_mt_test_info {
 	int cmd; // 0: update, 1: delete, 2: lookup
 	int iter;
-	bpftime::lpm_trie_map_impl *trie;
+	const bpftime::bpf_map_handler *map;
+	bool ok;
 	struct {
 		uint32_t prefixlen;
 		uint32_t data;
@@ -899,7 +893,8 @@ static void *lpm_test_command(void *arg)
 
 	key_size = sizeof(*key_p) + sizeof(uint32_t);
 	key_p = (test_bpf_lpm_trie_key_u8 *)alloca(key_size);
-	for (iter = 0; iter < info->iter; iter++)
+	info->ok = true;
+	for (iter = 0; iter < info->iter && info->ok; iter++)
 		for (i = 0; i < MAX_TEST_KEYS; i++) {
 			// first half of iterations in forward order,
 			// and second half in backward order.
@@ -910,16 +905,28 @@ static void *lpm_test_command(void *arg)
 			       sizeof(uint32_t));
 			if (info->cmd == 0) {
 				uint32_t value = j;
-				// update must succeed
-				REQUIRE(info->trie->elem_update(key_p, &value,
-								0) == 0);
+				ret = info->map->map_update_elem(key_p, &value,
+								 0, false);
+				if (ret != 0 && ret != -EBUSY) {
+					info->ok = false;
+					break;
+				}
 			} else if (info->cmd == 1) {
-				ret = info->trie->elem_delete(key_p);
-				REQUIRE((ret == 0 || errno == ENOENT));
+				ret = info->map->map_delete_elem(key_p, false);
+				if (ret != 0 && ret != -EBUSY &&
+				    ret != -ENOENT) {
+					info->ok = false;
+					break;
+				}
 			} else if (info->cmd == 2) {
-				void *result = info->trie->elem_lookup(key_p);
-				// Should succeed or return ENOENT
-				REQUIRE((result != nullptr || errno == ENOENT));
+				int err = 0;
+				const void *result = info->map->map_lookup_elem(
+					key_p, false, &err);
+				if (result == nullptr && err != -ENOENT &&
+				    err != -EBUSY) {
+					info->ok = false;
+					break;
+				}
 			}
 		}
 
@@ -928,10 +935,11 @@ static void *lpm_test_command(void *arg)
 }
 
 static void setup_lpm_mt_test_info(struct lpm_mt_test_info *info,
-				   bpftime::lpm_trie_map_impl *trie)
+				   const bpftime::bpf_map_handler *map)
 {
 	info->iter = 2000;
-	info->trie = trie;
+	info->map = map;
+	info->ok = false;
 	info->key[0].prefixlen = 16;
 	inet_pton(AF_INET, "192.168.0.0", &info->key[0].data);
 	info->key[1].prefixlen = 24;
@@ -942,11 +950,12 @@ static void setup_lpm_mt_test_info(struct lpm_mt_test_info *info,
 	inet_pton(AF_INET, "192.168.1.0", &info->key[3].data);
 }
 
-// Multi-threaded test
+// Multi-threaded test: concurrent update, delete and lock-free lookup through
+// bpf_map_handler
 TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieMultiThreadTestShm";
-	const size_t SHARED_MEMORY_SIZE = 1024 * 1024;
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieMultiThreadTestShm");
+	const size_t SHARED_MEMORY_SIZE = 4 * 1024 * 1024;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
@@ -960,22 +969,27 @@ TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 	int i;
 	void *ret;
 
-	// create a trie
 	value_size = sizeof(uint32_t);
 	key_size = sizeof(struct test_bpf_lpm_trie_key_hdr) + value_size;
 
-	bpftime::lpm_trie_map_impl *trie = nullptr;
-	try {
-		trie = shm.construct<bpftime::lpm_trie_map_impl>(
-			"LPMTrieMultiThreadInstance")(shm, key_size, value_size,
-						      100);
-		REQUIRE(trie != nullptr);
-	} catch (const std::exception &ex) {
-		FAIL("Failed to construct LPM Trie: " << ex.what());
-	}
+	constexpr int MAP_FD = 1;
+	auto *mgr = shm.construct<bpftime::handler_manager>(
+		"LPMTrieMultiThreadManager")(shm, MIN_MAX_FD_COUNT);
+	REQUIRE(mgr != nullptr);
+	REQUIRE(mgr->set_handler(
+			MAP_FD,
+			bpftime::bpf_map_handler(
+				MAP_FD,
+				(int)bpftime::bpf_map_type::BPF_MAP_TYPE_LPM_TRIE,
+				key_size, value_size, 100, BPF_F_NO_PREALLOC,
+				"lpm_mt_map", shm),
+			shm) == MAP_FD);
+	auto *map_handler = const_cast<bpftime::bpf_map_handler *>(
+		&std::get<bpftime::bpf_map_handler>((*mgr)[MAP_FD]));
+	REQUIRE(map_handler->map_init(shm) == 0);
 
 	// create 3 threads to test update, delete, lookup
-	setup_lpm_mt_test_info(&info[0], trie);
+	setup_lpm_mt_test_info(&info[0], map_handler);
 	for (i = 0; i < 3; i++) {
 		if (i != 0)
 			memcpy(&info[i], &info[0], sizeof(info[i]));
@@ -987,19 +1001,18 @@ TEST_CASE("LPM Trie Multi-thread", "[lpm_trie][kernel_style][multithread]")
 	for (i = 0; i < 3; i++) {
 		REQUIRE(pthread_join(thread_id[i], &ret) == 0);
 		REQUIRE(ret == (void *)&info[i]);
+		REQUIRE(info[i].ok);
 	}
 
-	// Cleanup
-	if (trie) {
-		shm.destroy_ptr(trie);
-	}
+	mgr->clear_all(shm);
+	shm.destroy_ptr(mgr);
 }
 
 // Test string iteration functionality
 TEST_CASE("LPM Trie String Iteration",
 	  "[lpm_trie][kernel_style][string_iteration]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieStringIterTestShm";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieStringIterTestShm");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1045,9 +1058,8 @@ TEST_CASE("LPM Trie String Iteration",
 		REQUIRE(*(uint32_t *)result == value);
 
 		// re-add i-th element (Error)
-		errno = 0;
-		REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) == -1);
-		REQUIRE(errno == EEXIST);
+		REQUIRE(trie->elem_update(&key, &value, BPF_NOEXIST) ==
+			-EEXIST);
 
 		// Overwrite i-th element
 		flags = i % 2 ? 0 : BPF_EXIST;
@@ -1070,9 +1082,7 @@ TEST_CASE("LPM Trie String Iteration",
 	key.prefixlen = sizeof(key.data) * 8;
 	memset(key.data, 0, sizeof(key.data));
 	value = 0;
-	errno = 0;
-	REQUIRE(trie->elem_update(&key, &value, 0) == -1);
-	REQUIRE(errno == ENOSPC);
+	REQUIRE(trie->elem_update(&key, &value, 0) == -ENOSPC);
 
 	// Cleanup
 	if (trie) {
@@ -1092,8 +1102,8 @@ struct ipv4_lpm_key {
 
 TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieConstructorTestShm_v2";
-	const size_t SHARED_MEMORY_SIZE = 1024;
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieConstructorTestShm_v2");
+	const size_t SHARED_MEMORY_SIZE = 4096;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
 
@@ -1101,25 +1111,35 @@ TEST_CASE("LPM Trie Map Constructor Validation", "[lpm_trie_map][constructor]")
 		boost::interprocess::create_only, SHARED_MEMORY_NAME,
 		SHARED_MEMORY_SIZE);
 
+	// map_init rejects invalid attributes with -EINVAL.
+	auto try_init = [&](uint32_t key_size, uint32_t value_size,
+			    uint32_t max_entries) {
+		bpftime::bpf_map_handler map(
+			0, (int)bpftime::bpf_map_type::BPF_MAP_TYPE_LPM_TRIE,
+			key_size, value_size, max_entries, 0, "lpm_ctor",
+			shm);
+		int rc = map.map_init(shm);
+		if (rc == 0)
+			map.map_free(shm);
+		return rc;
+	};
+
 	// Test invalid key_size (too small)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 3, 4, 10),
-			  std::invalid_argument);
+	REQUIRE(try_init(3, 4, 10) == -EINVAL);
 
 	// Test invalid value_size (0)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 8, 0, 10),
-			  std::invalid_argument);
+	REQUIRE(try_init(8, 0, 10) == -EINVAL);
 
 	// Test invalid max_entries (0)
-	REQUIRE_THROWS_AS(bpftime::lpm_trie_map_impl(shm, 8, 4, 0),
-			  std::invalid_argument);
+	REQUIRE(try_init(8, 4, 0) == -EINVAL);
 
 	// Test valid construction
-	REQUIRE_NOTHROW(bpftime::lpm_trie_map_impl(shm, 8, 4, 10));
+	REQUIRE(try_init(8, 4, 10) == 0);
 }
 
 TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieIPv4TestShm_v2";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieIPv4TestShm_v2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1206,10 +1226,10 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 		REQUIRE(trie->get_current_entries() == 0);
 
 		// Verify deletion
-		errno = 0;
-		result = trie->elem_lookup(&key);
+		int err = 0;
+		result = trie->elem_lookup(&key, &err);
 		REQUIRE(result == nullptr);
-		REQUIRE(errno == ENOENT);
+		REQUIRE(err == -ENOENT);
 	}
 
 	SECTION("Invalid Operations")
@@ -1218,40 +1238,32 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 		key.prefixlen = 40; // Invalid prefix length (> 32 for IPv4)
 		key.data = htonl(0xC0A80000);
 		uint32_t value = 1;
+		int err = 0;
+		errno = EDOM;
 
 		// Invalid prefix length
-		errno = 0;
-		REQUIRE(trie->elem_update(&key, &value, 0) == -1);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_update(&key, &value, 0) == -EINVAL);
 
 		// Null key
-		errno = 0;
-		REQUIRE(trie->elem_lookup(nullptr) == nullptr);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_lookup(nullptr, &err) == nullptr);
+		REQUIRE(err == -EINVAL);
 
 		// Null value
-		errno = 0;
 		key.prefixlen = 16;
-		REQUIRE(trie->elem_update(&key, nullptr, 0) == -1);
-		REQUIRE(errno == EINVAL);
+		REQUIRE(trie->elem_update(&key, nullptr, 0) == -EINVAL);
+		REQUIRE(errno == EDOM);
 	}
 
 	SECTION("Unsupported Operations")
 	{
 		uint32_t value = 1;
+		errno = EDOM;
 
 		// Push/Pop/Peek operations should not be supported
-		errno = 0;
-		REQUIRE(trie->map_push_elem(&value, 0) == -1);
-		REQUIRE(errno == ENOTSUP);
-
-		errno = 0;
-		REQUIRE(trie->map_pop_elem(&value) == -1);
-		REQUIRE(errno == ENOTSUP);
-
-		errno = 0;
-		REQUIRE(trie->map_peek_elem(&value) == -1);
-		REQUIRE(errno == ENOTSUP);
+		REQUIRE(trie->map_push_elem(&value, 0) == -ENOTSUP);
+		REQUIRE(trie->map_pop_elem(&value) == -ENOTSUP);
+		REQUIRE(trie->map_peek_elem(&value) == -ENOTSUP);
+		REQUIRE(errno == EDOM);
 	}
 
 	// Cleanup
@@ -1262,7 +1274,7 @@ TEST_CASE("LPM Trie Map IPv4 Operations", "[lpm_trie_map][ipv4]")
 
 TEST_CASE("LPM Trie Map Longest Prefix Match", "[lpm_trie_map][lpm]")
 {
-	const char *SHARED_MEMORY_NAME = "LPMTrieLPMTestShm_v2";
+	const test_shm_name SHARED_MEMORY_NAME("LPMTrieLPMTestShm_v2");
 	const size_t SHARED_MEMORY_SIZE = 65536;
 
 	shm_remove remover((std::string(SHARED_MEMORY_NAME)));
@@ -1343,10 +1355,10 @@ TEST_CASE("LPM Trie Map Longest Prefix Match", "[lpm_trie_map][lpm]")
 
 	// Test 192.168.1.1 -> should not match anything
 	lookup_key.data = htonl(0xC0A80101); // 192.168.1.1
-	errno = 0;
-	result = trie->elem_lookup(&lookup_key);
+	int err = 0;
+	result = trie->elem_lookup(&lookup_key, &err);
 	REQUIRE(result == nullptr);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(err == -ENOENT);
 
 	// Cleanup
 	if (trie) {

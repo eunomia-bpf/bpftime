@@ -4,14 +4,15 @@
  * All rights reserved.
  */
 
-#include "bpf_map/userspace/lru_var_hash_map.hpp"
 #include "bpf_map/userspace/per_cpu_array_map.hpp"
 #include "bpf_map/userspace/per_cpu_hash_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "linux/bpf.h"
 #include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 #include "cuda.h"
 #include "bpf_map/gpu/nv_gpu_per_thread_array_map.hpp"
@@ -29,10 +30,10 @@
 #include <bpf_map/userspace/bloom_filter.hpp>
 #include "spdlog/spdlog.h"
 #include <cassert>
+#include <cerrno>
 #include <handler/map_handler.hpp>
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
-#include <bpf_map/userspace/var_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf_map/shared/array_map_kernel_user.hpp>
@@ -44,18 +45,135 @@
 #include <bpf_map/userspace/map_in_maps.hpp>
 #include <unistd.h>
 
-using boost::interprocess::interprocess_sharable_mutex;
-using boost::interprocess::scoped_lock;
-using boost::interprocess::sharable_lock;
-
 namespace bpftime
 {
 
-#ifdef BPFTIME_USE_VAR_HASH_MAP
-using hash_map_impl = var_size_hash_map_impl;
+namespace {
+#if defined(__GNUC__) || defined(__clang__)
+#define BPFTIME_ALWAYS_INLINE __attribute__((always_inline))
 #else
-using hash_map_impl = fix_size_hash_map_impl;
+#define BPFTIME_ALWAYS_INLINE
 #endif
+
+// Kernel bpf() ABI: BPF_F_RDONLY / BPF_F_WRONLY set the map fd's file mode
+// (FMODE_CAN_READ / FMODE_CAN_WRITE) and restrict fd-based syscall access only.
+// BPF-program helper calls pass from_syscall == false and are governed
+// separately by BPF_F_RDONLY_PROG / BPF_F_WRONLY_PROG (currently unrestricted).
+static inline bool syscall_denied_by_flags(const uint64_t &map_flags,
+					   bool from_syscall,
+					   uint64_t forbidden_flags) noexcept
+{
+	if (!from_syscall) [[likely]]
+		return false;
+	return (map_flags & forbidden_flags) != 0;
+}
+
+// Stable per-thread slot for the syscall map-in-map inner fd. The 4-byte value
+// is copied here while map_lock is held, so the caller's subsequent memcpy
+// cannot read a hash node freed by a concurrent delete.
+thread_local int tl_map_in_map_fd_snapshot;
+
+// Per-cpu impls expose separate *_userspace entry points for fd-based
+// syscall access; map-in-map impls carry the inner-fd snapshot semantics.
+template <typename T>
+constexpr bool is_percpu_map_v =
+	std::is_same_v<T, per_cpu_array_map_impl> ||
+	std::is_same_v<T, per_cpu_hash_map_impl> ||
+	std::is_same_v<T, lru_per_cpu_hash_map_impl>;
+
+template <typename T>
+constexpr bool is_fixed_hash_v =
+	std::is_same_v<T, hash_map_impl> ||
+	std::is_same_v<T, lru_hash_map_impl>;
+
+template <typename T>
+constexpr bool is_map_in_map_v =
+	std::is_same_v<T, array_map_of_maps_impl> ||
+	std::is_same_v<T, hash_map_of_maps_impl>;
+
+template <typename T>
+constexpr bool is_queue_or_stack_v =
+	std::is_same_v<T, queue_map_impl> ||
+	std::is_same_v<T, stack_map_impl>;
+
+// Compile-time dispatch over the builtin map implementations. Each known
+// type resolves the shared-memory pointer inside its case and invokes fn
+// with it. The preprocessor guards match map_init exactly, so types absent
+// from the current configuration take on_default; unknown types and types
+// registered through global_map_ops_table use the same fallback.
+template <typename GetPtr, typename Fn, typename Fallback>
+BPFTIME_ALWAYS_INLINE inline decltype(auto)
+visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
+	       Fallback &&on_default)
+{
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_HASH:
+		return fn(static_cast<hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY: [[likely]]
+		return fn(static_cast<array_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_RINGBUF:
+		return fn(static_cast<ringbuf_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
+		return fn(static_cast<perf_event_array_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
+		return fn(static_cast<per_cpu_array_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+		return fn(static_cast<per_cpu_hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return fn(static_cast<lru_per_cpu_hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		return fn(static_cast<stack_trace_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+		return fn(static_cast<queue_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_STACK:
+		return fn(static_cast<stack_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
+		return fn(static_cast<bloom_filter_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
+		return fn(static_cast<lru_hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
+		return fn(static_cast<lpm_trie_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
+		return fn(static_cast<array_map_of_maps_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
+		return fn(static_cast<hash_map_of_maps_impl *>(get_ptr()));
+#ifdef BPFTIME_BUILD_WITH_LIBBPF
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
+		return fn(static_cast<array_map_kernel_user_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
+		return fn(static_cast<hash_map_kernel_user_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
+		return fn(static_cast<percpu_array_map_kernel_user_impl *>(
+			get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
+		return fn(static_cast<perf_event_array_kernel_user_impl *>(
+			get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
+		return fn(static_cast<prog_array_map_impl *>(get_ptr()));
+#endif
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
+	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
+		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
+		return fn(static_cast<nv_gpu_per_thread_array_map_impl *>(
+			get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
+		return fn(static_cast<nv_gpu_shared_array_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
+		return fn(static_cast<nv_gpu_ringbuf_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+		return fn(static_cast<array_map_kernel_gpu_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
+		return fn(static_cast<nv_gpu_array_host_map_impl *>(get_ptr()));
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+		return fn(static_cast<nv_gpu_shared_array_host_map_impl *>(
+			get_ptr()));
+#endif
+	default:
+		return on_default();
+	}
+}
+} // namespace
 
 bpftime_map_ops global_map_ops_table[(int)bpf_map_type::BPF_MAP_TYPE_MAX] = {
 	{ 0 }
@@ -69,10 +187,19 @@ uint32_t bpf_map_handler::get_value_size() const
 uint32_t bpf_map_handler::get_userspace_value_size() const
 {
 	auto result = value_size;
-	if ((type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY) ||
-	    (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)) {
-		result *= sysconf(_SC_NPROCESSORS_ONLN);
-	}
+	// The bpf syscall layout: each CPU's value rounded up to 8 bytes.
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<per_cpu_hash_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
+	if (type == bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH)
+		result = ((value_size + 7U) & ~7U) *
+			 static_cast<lru_per_cpu_hash_map_impl *>(map_impl_ptr.get())
+				 ->getncpu();
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
 		result *= this->attr.gpu_thread_count;
@@ -106,657 +233,267 @@ bpf_map_handler::try_get_nv_gpu_ringbuf_map_impl() const
 	return static_cast<nv_gpu_ringbuf_map_impl *>(map_impl_ptr.get());
 }
 #endif
-const void *bpf_map_handler::map_lookup_elem(const void *key,
-					     bool from_syscall) const
+const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
+					     int *err_out) const
 {
-	const auto do_lookup = [&](auto *impl) -> const void * {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_lookup(key);
-		} else {
-			return impl->elem_lookup(key);
-		}
-	};
-	const auto do_lookup_userspace = [&](auto *impl) -> const void * {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_lookup_userspace(key);
-		} else {
-			return impl->elem_lookup_userspace(key);
-		}
-	};
-
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH: {
-		auto impl = static_cast<hash_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY)) {
+		if (err_out)
+			*err_out = -EPERM;
+		return nullptr;
 	}
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
-		auto impl = static_cast<array_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
-		auto impl = static_cast<ringbuf_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
-		auto impl = static_cast<per_cpu_array_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_lookup_userspace(impl) :
-				      do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
-		auto impl = static_cast<per_cpu_hash_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_lookup_userspace(impl) :
-				      do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
-		auto impl =
-			static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		auto impl = static_cast<lru_var_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
-		auto impl =
-			static_cast<lpm_trie_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY: {
-		auto impl = static_cast<array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
-		auto impl = static_cast<hash_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
-		auto impl = static_cast<percpu_array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
-		auto impl =
-			static_cast<prog_array_map_impl *>(map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
-		auto impl = static_cast<array_map_of_maps_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP: {
-		auto impl = static_cast<nv_gpu_shared_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_per_thread_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		auto impl = static_cast<nv_gpu_ringbuf_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		auto impl = static_cast<array_map_kernel_gpu_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_lookup(impl);
-	}
-#endif
-	default:
-		auto func_ptr = global_map_ops_table[(int)type].elem_lookup;
-		if (func_ptr) {
-			return func_ptr(id, key, from_syscall);
-		} else {
+	shm_write_window_guard shm_window;
+	return visit_map_impl(
+		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
+		[&](auto *impl) -> const void * {
+			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (is_percpu_map_v<impl_t>) {
+				return with_robust_shm_lock(
+					impl->should_lock, from_syscall, map_lock,
+					[&]() -> const void * {
+						if (from_syscall)
+							return impl->elem_lookup_userspace(
+								key);
+						return impl->elem_lookup(
+							key, err_out);
+					});
+			} else if constexpr (is_map_in_map_v<impl_t>) {
+				if (!from_syscall)
+					return with_robust_shm_lock(
+						impl->should_lock, from_syscall, map_lock,
+						[&]() -> const void * {
+							return impl->elem_lookup(
+								key);
+						});
+				// Syscall path copies the 4-byte inner fd to
+				// thread-local storage without map_lock: array
+				// slots are never freed, and the hash variant
+				// returns an id copied under its slot
+				// generation check.
+				const int *stored = static_cast<const int *>(
+					impl->elem_lookup_userspace(key));
+				if (stored == nullptr)
+					return nullptr;
+				tl_map_in_map_fd_snapshot =
+					__atomic_load_n(stored, __ATOMIC_RELAXED);
+				return &tl_map_in_map_fd_snapshot;
+			}
+			return with_robust_shm_lock(
+				impl->should_lock, from_syscall, map_lock,
+				[&]() -> const void * {
+					if constexpr (is_queue_or_stack_v<impl_t>)
+						return impl->elem_lookup(
+							key, from_syscall);
+					else if constexpr (requires {
+								   impl->elem_lookup(
+									   key,
+									   err_out);
+							   })
+						return impl->elem_lookup(
+							key, err_out);
+					return impl->elem_lookup(key);
+				});
+		},
+		[&]() -> const void * {
+			auto func_ptr =
+				global_map_ops_table[(int)type].elem_lookup;
+			if (func_ptr)
+				return func_ptr(id, key, from_syscall);
 			SPDLOG_ERROR("[elem_lookup] Unsupported map type: {}",
 				     (int)type);
+			if (err_out)
+				*err_out = -EOPNOTSUPP;
 			return nullptr;
-		}
+		});
+}
+
+const void *bpf_map_handler::map_lookup_percpu_elem(const void *key,
+						    uint32_t cpu) const
+{
+	// Per-CPU maps take no map_lock on lookup (should_lock is false).
+	shm_write_window_guard shm_window;
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
+		return static_cast<per_cpu_array_map_impl *>(map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+		return static_cast<per_cpu_hash_map_impl *>(map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return static_cast<lru_per_cpu_hash_map_impl *>(
+			       map_impl_ptr.get())
+			->elem_lookup_on_cpu(key, cpu);
+	default:
+		return nullptr;
 	}
-	return 0;
 }
 
 long bpf_map_handler::map_update_elem(const void *key, const void *value,
 				      uint64_t flags, bool from_syscall) const
 {
-	const auto do_update = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_update(key, value, flags);
-		} else {
-			return impl->elem_update(key, value, flags);
-		}
-	};
-
-	const auto do_update_userspace = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_update_userspace(key, value, flags);
-		} else {
-			return impl->elem_update_userspace(key, value, flags);
-		}
-	};
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH: {
-		auto impl = static_cast<hash_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
-		auto impl = static_cast<array_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
-		auto impl = static_cast<ringbuf_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
-		auto impl = static_cast<per_cpu_array_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_update_userspace(impl) :
-				      do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
-		auto impl = static_cast<per_cpu_hash_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_update_userspace(impl) :
-				      do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
-		auto impl =
-			static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY: {
-		auto impl = static_cast<array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
-		auto impl = static_cast<hash_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
-		auto impl = static_cast<percpu_array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
-		auto impl =
-			static_cast<prog_array_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
-		if (!from_syscall) {
-			// Map in maps only support update from syscall
-			return -EINVAL;
-		}
-		auto impl = static_cast<array_map_of_maps_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		auto impl = static_cast<lru_var_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP: {
-		auto impl = static_cast<nv_gpu_shared_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_per_thread_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		auto impl = static_cast<nv_gpu_ringbuf_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		auto impl = static_cast<array_map_kernel_gpu_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_update(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
-		auto impl =
-			static_cast<lpm_trie_map_impl *>(map_impl_ptr.get());
-		return do_update(impl);
-	}
-	default:
-		auto func_ptr = global_map_ops_table[(int)type].elem_update;
-		if (func_ptr) {
-			return func_ptr(id, key, value, flags, from_syscall);
-		} else {
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
+		return -EPERM;
+	shm_write_window_guard shm_window;
+	return visit_map_impl(
+		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
+		[&](auto *impl) -> long {
+			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (is_map_in_map_v<impl_t>) {
+				// Map in maps only support update from syscall
+				if (!from_syscall)
+					return -EINVAL;
+			}
+			return with_robust_shm_lock(
+				impl->should_lock, from_syscall, map_lock,
+				[&]() -> long {
+					// Fixed-slot hashes (HASH, LRU_HASH),
+					// LPM_TRIE, and QUEUE/STACK lock
+					// internally: try_lock on helper paths.
+					if constexpr (is_fixed_hash_v<impl_t> ||
+						      std::is_same_v<
+							      impl_t,
+							      lpm_trie_map_impl> ||
+						      is_queue_or_stack_v<
+							      impl_t>)
+						return impl->elem_update(
+							key, value, flags,
+							from_syscall);
+					else if constexpr (
+						is_percpu_map_v<impl_t>) {
+						if (from_syscall)
+							return impl->elem_update_userspace(
+								key, value,
+								flags);
+						return impl->elem_update(
+							key, value, flags);
+					}
+					return impl->elem_update(
+						key, value, flags);
+				});
+		},
+		[&]() -> long {
+			auto func_ptr =
+				global_map_ops_table[(int)type].elem_update;
+			if (func_ptr)
+				return func_ptr(id, key, value, flags,
+						from_syscall);
 			SPDLOG_ERROR(
 				"[map_update_elem] Unsupported map type: {}",
 				(int)type);
-			return -1;
-		}
-	}
-	return 0;
+			return -EOPNOTSUPP;
+		});
 }
 
 int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 					  bool from_syscall) const
 {
-	const auto do_get_next_key = [&](auto *impl) -> int {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->map_get_next_key(key, next_key);
-		} else {
-			return impl->map_get_next_key(key, next_key);
-		}
-	};
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH: {
-		auto impl = static_cast<hash_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
-		auto impl = static_cast<array_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
-		auto impl = static_cast<ringbuf_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
-		auto impl = static_cast<per_cpu_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
-		auto impl = static_cast<per_cpu_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
-		auto impl =
-			static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-#if __linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY: {
-		auto impl = static_cast<array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
-		auto impl = static_cast<hash_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
-		auto impl = static_cast<percpu_array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
-		auto impl =
-			static_cast<prog_array_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
-		auto impl = static_cast<array_map_of_maps_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		auto impl = static_cast<lru_var_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP: {
-		auto impl = static_cast<nv_gpu_shared_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_per_thread_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		auto impl = static_cast<nv_gpu_ringbuf_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		auto impl = static_cast<array_map_kernel_gpu_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
-		auto impl =
-			static_cast<lpm_trie_map_impl *>(map_impl_ptr.get());
-		return do_get_next_key(impl);
-	}
-	default:
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
+		return -EPERM;
+	shm_write_window_guard shm_window;
+#if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
+	// This operation historically guarded the kernel-user and prog-array
+	// cases with __linux__, unlike the other map operations. On non-Linux
+	// builds keep that eligibility: these types take the extension-table/
+	// default path instead of dispatching to their impl.
+	if (type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY ||
+	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH ||
+	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY ||
+	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY ||
+	    type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) {
 		auto func_ptr =
 			global_map_ops_table[(int)type].map_get_next_key;
-		if (func_ptr) {
+		if (func_ptr)
 			return func_ptr(id, key, next_key, from_syscall);
-		} else {
+		SPDLOG_ERROR(
+			"[bpf_map_get_next_key] Unsupported map type: {}",
+			(int)type);
+		return -EOPNOTSUPP;
+	}
+#endif
+	return visit_map_impl(
+		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
+		[&](auto *impl) -> int {
+			return with_robust_shm_lock(
+				impl->should_lock, from_syscall, map_lock,
+				[&]() -> int {
+					return impl->map_get_next_key(
+						key, next_key);
+				});
+		},
+		[&]() -> int {
+			auto func_ptr =
+				global_map_ops_table[(int)type]
+					.map_get_next_key;
+			if (func_ptr)
+				return func_ptr(id, key, next_key,
+						from_syscall);
 			SPDLOG_ERROR(
 				"[bpf_map_get_next_key] Unsupported map type: {}",
 				(int)type);
-			return -1;
-		}
-	}
-	return 0;
+			return -EOPNOTSUPP;
+		});
 }
 
 long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 {
-	const auto do_delete = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_delete(key);
-		} else {
-			return impl->elem_delete(key);
-		}
-	};
-	const auto do_delete_userspace = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->elem_delete_userspace(key);
-		} else {
-			return impl->elem_delete_userspace(key);
-		}
-	};
-
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH: {
-		auto impl = static_cast<hash_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
-		auto impl = static_cast<array_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
-		auto impl = static_cast<ringbuf_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
-		auto impl = static_cast<per_cpu_array_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_delete_userspace(impl) :
-				      do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
-		auto impl = static_cast<per_cpu_hash_map_impl *>(
-			map_impl_ptr.get());
-		return from_syscall ? do_delete_userspace(impl) :
-				      do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
-		auto impl =
-			static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY: {
-		auto impl = static_cast<array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
-		auto impl = static_cast<hash_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
-		auto impl = static_cast<percpu_array_map_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
-		auto impl = static_cast<perf_event_array_kernel_user_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
-		auto impl =
-			static_cast<prog_array_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
-		if (!from_syscall) {
-			// Map in maps only support update from syscall
-			return -EINVAL;
-		}
-		auto impl = static_cast<array_map_of_maps_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		auto impl = static_cast<lru_var_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP: {
-		auto impl = static_cast<nv_gpu_shared_hash_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_per_thread_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		auto impl = static_cast<nv_gpu_ringbuf_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		auto impl = static_cast<array_map_kernel_gpu_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
-		auto impl = static_cast<nv_gpu_shared_array_host_map_impl *>(
-			map_impl_ptr.get());
-		return do_delete(impl);
-	}
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
-		auto impl =
-			static_cast<lpm_trie_map_impl *>(map_impl_ptr.get());
-		return do_delete(impl);
-	}
-	default:
-		auto func_ptr = global_map_ops_table[(int)type].elem_delete;
-		if (func_ptr) {
-			return func_ptr(id, key, from_syscall);
-		} else {
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
+		return -EPERM;
+	// Queue and stack maps have no plain delete operation in the kernel:
+	// elements leave only through pop (BPF_MAP_LOOKUP_AND_DELETE_ELEM and
+	// the bpf_map_pop_elem helper), so BPF_MAP_DELETE_ELEM fails with
+	// EINVAL instead of dequeuing.
+	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
+		return -EINVAL;
+	shm_write_window_guard shm_window;
+	return visit_map_impl(
+		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
+		[&](auto *impl) -> long {
+			using impl_t = std::remove_cvref_t<decltype(*impl)>;
+			if constexpr (is_map_in_map_v<impl_t>) {
+				// Map in maps only support mutation from
+				// syscall
+				if (!from_syscall)
+					return -EINVAL;
+			}
+			return with_robust_shm_lock(
+				impl->should_lock, from_syscall, map_lock,
+				[&]() -> long {
+					// Fixed-slot hashes (HASH, LRU_HASH)
+					// and LPM_TRIE lock internally:
+					// try_lock on helper paths.
+					if constexpr (is_fixed_hash_v<impl_t> ||
+						      std::is_same_v<
+							      impl_t,
+							      lpm_trie_map_impl>) {
+						return impl->elem_delete(
+							key, from_syscall);
+					} else if constexpr (
+						is_percpu_map_v<impl_t>) {
+						if (from_syscall)
+							return impl->elem_delete_userspace(
+								key);
+						return impl->elem_delete(key);
+					}
+					return impl->elem_delete(key);
+				});
+		},
+		[&]() -> long {
+			auto func_ptr =
+				global_map_ops_table[(int)type].elem_delete;
+			if (func_ptr)
+				return func_ptr(id, key, from_syscall);
 			SPDLOG_ERROR(
 				"[bpf_map_delete_elem] Unsupported map type: {}",
 				(int)type);
-			return -1;
-		}
-	}
-	return 0;
+			return -EOPNOTSUPP;
+		});
 }
 
 static uint64_t get_thread_count(const bpf_map_attr &attr)
 {
-	auto gpu_thread_count_env = std::getenv("BPFTIME_MAP_GPU_THREAD_COUNT");
-	uint64_t thread_count;
-	if (gpu_thread_count_env) {
-		thread_count = std::stoull(gpu_thread_count_env);
-	} else {
-		thread_count = attr.gpu_thread_count;
-	}
-	return thread_count;
+	const auto &config = bpftime_get_runtime_config();
+	return config.has_map_gpu_thread_count ? config.map_gpu_thread_count :
+						 attr.gpu_thread_count;
 }
 
 int bpf_map_handler::map_init(managed_shared_memory &memory)
@@ -772,306 +509,243 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 
 	const auto init_refcnt = [&]() {
 		if (map_refcnt_ptr.get() == nullptr) {
-			map_refcnt_ptr =
-				memory.construct<map_refcount_t>(
-					boost::interprocess::anonymous_instance)(
-					1);
+			map_refcnt_ptr = shm_construct<map_refcount_t>(
+				memory, boost::interprocess::anonymous_instance,
+				1);
 		} else {
 			map_refcnt_ptr->store(1, std::memory_order_relaxed);
 		}
 	};
 
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH: {
-#ifdef BPFTIME_USE_VAR_HASH_MAP
-		map_impl_ptr = memory.construct<hash_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, key_size, value_size, max_entries,
-			static_cast<uint32_t>(flags));
+	const auto make_impl = [&]<typename T>(auto &&...args) {
+		map_impl_ptr = shm_construct<T>(
+			memory, boost::interprocess::anonymous_instance,
+			std::forward<decltype(args)>(args)...);
+		init_refcnt();
+		return 0;
+	};
+
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
+	const auto ensure_cuda_ctx = [&]() {
+		shm_holder.global_shared_memory.set_enable_mock(false);
+		if (!device) {
+			cuDeviceGet(&device, 0);
+#if CUDA_VERSION >= 13000
+			// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
+			cuCtxCreate(&context, nullptr, 0, device);
 #else
-		map_impl_ptr = memory.construct<hash_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, max_entries, key_size, value_size);
+			// CUDA 12.x and earlier use 3-parameter cuCtxCreate
+			cuCtxCreate(&context, 0, device);
 #endif
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY: {
-		map_impl_ptr = memory.construct<array_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
-		auto max_ent = max_entries;
-		int pop_cnt = 0;
-		while (max_ent) {
-			pop_cnt += (max_ent & 1);
-			max_ent >>= 1;
+			SPDLOG_INFO(
+				"CUDA context for thread {} has been set to {:x}",
+				gettid(), (uintptr_t)context);
 		}
-		if (pop_cnt != 1) {
+	};
+	const auto make_gpu_impl = [&]<typename T>(auto &&...args) {
+		int rc = make_impl.template operator()<T>(
+			std::forward<decltype(args)>(args)...);
+		if constexpr (requires(T *p) { p->get_gpu_mem_buffer(); }) {
+			if (rc == 0 && static_cast<T *>(map_impl_ptr.get())
+					       ->get_gpu_mem_buffer() == 0) {
+				map_free(memory);
+				rc = -ENOMEM;
+			}
+		}
+		shm_holder.global_shared_memory.set_enable_mock(true);
+		return rc;
+	};
+#endif
+
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_HASH:
+		return make_impl.template operator()<hash_map_impl>(
+			memory, max_entries, key_size, value_size);
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
+		return make_impl.template operator()<array_map_impl>(
+			memory, value_size, max_entries);
+	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
+		if (max_entries == 0 || (max_entries & (max_entries - 1)) != 0) {
 			SPDLOG_ERROR(
 				"Failed to create ringbuf map, max_entries must be a power of 2, current: {}",
 				max_entries);
-			return -1;
+			return -EINVAL;
 		}
-		map_impl_ptr = memory.construct<ringbuf_map_impl>(
-			boost::interprocess::anonymous_instance)(max_entries,
-								 memory);
-		init_refcnt();
-		return 0;
+		return make_impl.template operator()<ringbuf_map_impl>(
+			max_entries, memory);
 	}
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY: {
-		map_impl_ptr = memory.construct<perf_event_array_map_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
+		if (key_size != 4 || value_size != 4)
+			return -EINVAL;
+		return make_impl.template operator()<perf_event_array_map_impl>(
 			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY: {
-		map_impl_ptr = memory.construct<per_cpu_array_map_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
+		return make_impl.template operator()<per_cpu_array_map_impl>(
 			memory, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH: {
-		map_impl_ptr = memory.construct<per_cpu_hash_map_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+		return make_impl.template operator()<per_cpu_hash_map_impl>(
 			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
+		const uint64_t allowed = BPF_F_NO_PREALLOC | BPF_F_NO_COMMON_LRU |
+			BPF_F_NUMA_NODE | BPF_F_ZERO_SEED | BPF_F_RDONLY | BPF_F_WRONLY |
+			BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG;
+		if ((flags & ~allowed) ||
+		    (flags & (BPF_F_RDONLY | BPF_F_WRONLY)) ==
+			(BPF_F_RDONLY | BPF_F_WRONLY) ||
+		    (flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) ==
+			(BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG))
+			return -EINVAL;
+		// hashtab.c returns the kernel-internal ENOTSUPP value (524).
+		if (flags & BPF_F_NO_PREALLOC)
+			return -524;
+		if (flags & BPF_F_NO_COMMON_LRU)
+			return -ENOTSUP;
+		if (key_size == 0 || value_size == 0 || max_entries == 0 ||
+		    (flags & BPF_F_NUMA_NODE))
+			return -EINVAL;
+		const uint64_t stride = (uint64_t(value_size) + 7) & ~7ULL;
+		const uint64_t page = getpagesize();
+		const uint64_t percpu_limit = ((32768 + page - 1) / page) * page;
+		const uint64_t all_cpus = stride * std::max(1, bpftime_possible_cpus());
+		if (stride > percpu_limit || all_cpus > UINT32_MAX ||
+		    max_entries > (1ULL << 31))
+			return -E2BIG;
+		const uint64_t entry = 8 + ((uint64_t(key_size) + 7) & ~7ULL) + all_cpus;
+		const uint64_t overhead = bpftime_hasher::next_pow2(max_entries) * 8ULL +
+			(uint64_t(max_entries) + 1) * 8;
+		if (overhead > SIZE_MAX || entry > (SIZE_MAX - overhead) / max_entries)
+			return -E2BIG;
+		return make_impl.template operator()<lru_per_cpu_hash_map_impl>(
+			memory, key_size, value_size, max_entries);
 	}
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		map_impl_ptr = memory.construct<queue_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		map_impl_ptr = memory.construct<stack_map_impl>(
-			boost::interprocess::anonymous_instance)(
+		// Mirrors the kernel's queue_stack_map_alloc_check(): queue
+		// and stack maps are keyless and accept only the NUMA-node and
+		// access flags, so a nonzero key size, an empty value or map,
+		// BPF_F_NO_PREALLOC and every other creation flag fail with
+		// EINVAL before shared memory is touched.
+		const uint64_t allowed = BPF_F_NUMA_NODE | BPF_F_RDONLY |
+			BPF_F_WRONLY | BPF_F_RDONLY_PROG |
+			BPF_F_WRONLY_PROG;
+		if (key_size != 0 || value_size == 0 || max_entries == 0 ||
+		    (flags & ~allowed) ||
+		    (flags & (BPF_F_RDONLY | BPF_F_WRONLY)) ==
+			(BPF_F_RDONLY | BPF_F_WRONLY) ||
+		    (flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) ==
+			(BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG))
+			return -EINVAL;
+		if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE)
+			return make_impl.template operator()<queue_map_impl>(
+				memory, value_size, max_entries);
+		return make_impl.template operator()<stack_map_impl>(
 			memory, value_size, max_entries);
-		init_refcnt();
-		return 0;
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		// For bloom filters, key_size must be 0
-		if (key_size != 0) {
-			SPDLOG_ERROR("Bloom filter key_size must be 0, got {}",
-				     key_size);
-			return -1;
-		}
-		// Extract nr_hashes from map_extra (lower 4 bits)
+		// nr_hashes is the low nibble of map_extra (0 defaults to 5);
+		// stray high bits and zero-sized maps are kernel-invalid.
+		if (key_size != 0 || value_size == 0 || max_entries == 0 ||
+		    (attr.map_extra & ~0xFULL) != 0)
+			return -EINVAL;
 		unsigned int nr_hashes =
 			static_cast<unsigned int>(attr.map_extra & 0xF);
-		if (nr_hashes == 0) {
-			nr_hashes = 5; // Default value
-		}
-
-		// Use JHASH by default (Linux kernel compatible)
-		// Could be made configurable via map_extra upper bits in the
-		// future
-		BloomHashAlgorithm hash_algo = BloomHashAlgorithm::JHASH;
-
-		map_impl_ptr = memory.construct<bloom_filter_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, value_size, max_entries, nr_hashes, hash_algo);
-		init_refcnt();
-		return 0;
+		if (nr_hashes == 0)
+			nr_hashes = 5;
+		return make_impl.template operator()<bloom_filter_map_impl>(
+			memory, value_size, max_entries, nr_hashes,
+			BloomHashAlgorithm::JHASH);
 	}
-
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY: {
-		map_impl_ptr = memory.construct<array_map_kernel_user_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, attr.kernel_bpf_map_id, value_size,
-			max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH: {
-		map_impl_ptr = memory.construct<hash_map_kernel_user_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
+		return make_impl.template operator()<array_map_kernel_user_impl>(
+			memory, attr.kernel_bpf_map_id, value_size, max_entries);
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
+		return make_impl.template operator()<hash_map_kernel_user_impl>(
 			memory, attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY: {
-		map_impl_ptr =
-			memory.construct<percpu_array_map_kernel_user_impl>(
-				boost::interprocess::anonymous_instance)(
-				memory, attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY: {
-		map_impl_ptr =
-			memory.construct<perf_event_array_kernel_user_impl>(
-				boost::interprocess::anonymous_instance)(
-				memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
-				attr.kernel_bpf_map_id);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY: {
-		map_impl_ptr = memory.construct<prog_array_map_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
+		return make_impl.template operator()<percpu_array_map_kernel_user_impl>(
+			memory, attr.kernel_bpf_map_id);
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
+		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
+			memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
+			attr.kernel_bpf_map_id);
+	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
+		if (key_size != 4 || value_size != 4)
+			return -EINVAL;
+		return make_impl.template operator()<prog_array_map_impl>(
 			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
-		map_impl_ptr = memory.construct<stack_trace_map_impl>(
-			boost::interprocess::anonymous_instance)(
+	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
 #endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS: {
-		map_impl_ptr = memory.construct<array_map_of_maps_impl>(
-			boost::interprocess::anonymous_instance)(memory,
-								 max_entries);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH: {
-		map_impl_ptr = memory.construct<lru_var_hash_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
-
-	// TODO: Move these CUDA sentences to a more appropriate position
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
+		// inner fd is stored as a uint32; reject mismatched value_size so
+		// the syscall memcpy path can never over-read/truncate (M13 follow-up).
+		if (value_size != sizeof(uint32_t))
+			return -EINVAL;
+		return make_impl.template operator()<array_map_of_maps_impl>(
+			memory, max_entries);
+	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
+		if (value_size != sizeof(uint32_t))
+			return -EINVAL;
+		return make_impl.template operator()<hash_map_of_maps_impl>(
+			memory, key_size, max_entries,
+			static_cast<uint32_t>(flags));
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
+		return make_impl.template operator()<lru_hash_map_impl>(
+			memory, max_entries, key_size, value_size);
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP: {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		if (!device) {
-			cuDeviceGet(&device, 0);
-#if CUDA_VERSION >= 13000
-			// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
-			cuCtxCreate(&context, nullptr, 0, device);
-#else
-			// CUDA 12.x and earlier use 3-parameter cuCtxCreate
-			cuCtxCreate(&context, 0, device);
-#endif
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-		}
+	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
+		ensure_cuda_ctx();
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_shared_hash_map_impl) shared hashmap",
 			name.c_str());
-		map_impl_ptr = memory.construct<nv_gpu_shared_hash_map_impl>(
-			boost::interprocess::anonymous_instance)(
+		return make_gpu_impl.template operator()<nv_gpu_shared_hash_map_impl>(
 			memory, max_entries, key_size, value_size);
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
-	}
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		if (!device) {
-			cuDeviceGet(&device, 0);
-#if CUDA_VERSION >= 13000
-			// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
-			cuCtxCreate(&context, nullptr, 0, device);
-#else
-			// CUDA 12.x and earlier use 3-parameter cuCtxCreate
-			cuCtxCreate(&context, 0, device);
-#endif
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-		}
-		// Allow configuring thread count by environment variables
+		ensure_cuda_ctx();
 		auto thread_count = get_thread_count(attr);
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_per_thread_array_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
-		map_impl_ptr =
-			memory.construct<nv_gpu_per_thread_array_map_impl>(
-				boost::interprocess::anonymous_instance)(
-				memory, value_size, max_entries, thread_count);
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
+		return make_gpu_impl.template operator()<nv_gpu_per_thread_array_map_impl>(
+			memory, value_size, max_entries, thread_count);
 	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		if (!device) {
-			cuDeviceGet(&device, 0);
-			cuCtxCreate(&context, 0, device);
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-		}
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
+		ensure_cuda_ctx();
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_shared_array_map_impl) shared array",
 			name.c_str());
-		map_impl_ptr = memory.construct<nv_gpu_shared_array_map_impl>(
-			boost::interprocess::anonymous_instance)(
+		return make_gpu_impl.template operator()<nv_gpu_shared_array_map_impl>(
 			memory, value_size, max_entries);
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		if (!device) {
-			cuDeviceGet(&device, 0);
-			cuCtxCreate(&context, 0, device);
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-		}
+	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+		ensure_cuda_ctx();
 		SPDLOG_INFO("Map {} (array_map_kernel_gpu_impl) shared array",
 			    name.c_str());
-		map_impl_ptr = memory.construct<array_map_kernel_gpu_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, attr.kernel_bpf_map_id, value_size,
-			max_entries);
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
-	}
+		return make_gpu_impl.template operator()<array_map_kernel_gpu_impl>(
+			memory, attr.kernel_bpf_map_id, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		if (!device) {
-			cuDeviceGet(&device, 0);
-#if CUDA_VERSION >= 13000
-			// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
-			cuCtxCreate(&context, nullptr, 0, device);
-#else
-			// CUDA 12.x and earlier use 3-parameter cuCtxCreate
-			cuCtxCreate(&context, 0, device);
-#endif
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-		}
+		ensure_cuda_ctx();
 		auto thread_count = get_thread_count(attr);
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
 			name.c_str(), thread_count);
 		const uint64_t requested_thread_count = thread_count;
-		while (thread_count > 0) {
+		for (;;) {
 			try {
-				map_impl_ptr = memory.construct<
-					nv_gpu_ringbuf_map_impl>(
-					boost::interprocess::anonymous_instance)(
-					memory, value_size, max_entries,
-					thread_count);
+				map_impl_ptr =
+					shm_construct<nv_gpu_ringbuf_map_impl>(
+						memory,
+						boost::interprocess::
+							anonymous_instance,
+						memory, value_size, max_entries,
+						thread_count);
 				break;
 			} catch (const boost::interprocess::bad_alloc &) {
 				if (thread_count <= 1) {
 					shm_holder.global_shared_memory
 						.set_enable_mock(true);
-					throw;
+					return -ENOMEM;
 				}
 				thread_count = std::max<uint64_t>(
 					1, thread_count / 2);
@@ -1086,36 +760,27 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		shm_holder.global_shared_memory.set_enable_mock(true);
 		return 0;
 	}
-	// HOST versions: use boost::interprocess + cudaHostRegister (for Tegra)
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP: {
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_array_host_map_impl) has space for thread count {}",
 			name.c_str(), attr.gpu_thread_count);
-		map_impl_ptr = memory.construct<nv_gpu_array_host_map_impl>(
-			boost::interprocess::anonymous_instance)(
+		return make_impl.template operator()<nv_gpu_array_host_map_impl>(
 			memory, value_size, max_entries, attr.gpu_thread_count);
-		init_refcnt();
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP: {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_shared_array_host_map_impl) shared array",
 			name.c_str());
-		map_impl_ptr =
-			memory.construct<nv_gpu_shared_array_host_map_impl>(
-				boost::interprocess::anonymous_instance)(
-				memory, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
+		return make_impl.template operator()<nv_gpu_shared_array_host_map_impl>(
+			memory, value_size, max_entries);
 #endif
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
-		map_impl_ptr = memory.construct<lpm_trie_map_impl>(
-			boost::interprocess::anonymous_instance)(
-			memory, key_size, value_size, max_entries);
-		init_refcnt();
-		return 0;
-	}
+	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
+		if (key_size < lpm_trie_map_impl::LPM_KEY_SIZE_MIN ||
+		    key_size > lpm_trie_map_impl::LPM_KEY_SIZE_MAX ||
+		    value_size == 0 || max_entries == 0 ||
+		    max_entries > lpm_trie_map_impl::MAX_ENTRIES_LIMIT)
+			return -EINVAL;
+		return make_impl.template operator()<lpm_trie_map_impl>(
+			shm_init_ctx(memory), key_size, value_size, max_entries);
 	default:
 		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
 			SPDLOG_INFO("non-builtin map type: {}", (int)type);
@@ -1126,13 +791,46 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 				return func_ptr(id, name.c_str(), attr);
 			}
 			return 0;
-		} else {
-			SPDLOG_ERROR("[map_init] Unsupported map type: {}",
-				     (int)type);
-			return -1;
 		}
+		SPDLOG_ERROR("[map_init] Unsupported map type: {}", (int)type);
+		return -EOPNOTSUPP;
 	}
-	return 0;
+}
+
+std::shared_ptr<array_map_impl>
+bpf_map_handler::retain_array_map(managed_shared_memory &memory) const
+{
+	auto array = try_get_array_map_impl();
+	return retain_impl(memory, array.value_or(nullptr));
+}
+
+std::shared_ptr<basic_hash_map_impl<false>>
+bpf_map_handler::retain_hash_map(managed_shared_memory &memory) const
+{
+	if (type != bpf_map_type::BPF_MAP_TYPE_HASH)
+		return {};
+	return retain_impl(memory, static_cast<hash_map_impl *>(map_impl_ptr.get()));
+}
+
+template <typename T>
+std::shared_ptr<T> bpf_map_handler::retain_impl(managed_shared_memory &memory,
+						T *ptr) const
+{
+	if (!ptr || !map_refcnt_ptr)
+		return {};
+	auto *refs = map_refcnt_ptr.get();
+	refs->fetch_add(1, std::memory_order_relaxed);
+	return { ptr, [refs, &memory](T *ptr) {
+			// Teardown may already have unmapped the process's SHM
+			// view.
+			if (!bpftime_global_shm_is_initialized())
+				return;
+			if (refs->fetch_sub(1, std::memory_order_acq_rel) ==
+			    1) {
+				memory.destroy_ptr(ptr);
+				memory.destroy_ptr(refs);
+			}
+		} };
 }
 
 void bpf_map_handler::map_free(managed_shared_memory &memory) const
@@ -1154,111 +852,31 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 		map_refcnt_ptr = nullptr;
 	}
 
-	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_HASH:
-		memory.destroy_ptr(static_cast<hash_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
-		memory.destroy_ptr(static_cast<array_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF:
-		memory.destroy_ptr(static_cast<ringbuf_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
-		memory.destroy_ptr(
-			static_cast<perf_event_array_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
-		memory.destroy_ptr(static_cast<per_cpu_array_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
-		memory.destroy_ptr(static_cast<per_cpu_hash_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		memory.destroy_ptr(static_cast<queue_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_STACK:
-		memory.destroy_ptr(static_cast<stack_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
-		memory.destroy_ptr(static_cast<bloom_filter_map_impl *>(impl));
-		break;
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
-		memory.destroy_ptr(static_cast<stack_trace_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-		memory.destroy_ptr(
-			static_cast<array_map_kernel_user_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-		memory.destroy_ptr(
-			static_cast<hash_map_kernel_user_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		memory.destroy_ptr(
-			static_cast<percpu_array_map_kernel_user_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
-		memory.destroy_ptr(
-			static_cast<perf_event_array_kernel_user_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
-		memory.destroy_ptr(static_cast<prog_array_map_impl *>(impl));
-		break;
-#endif
-	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
-		memory.destroy_ptr(static_cast<array_map_of_maps_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
-		memory.destroy_ptr(static_cast<lru_var_hash_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
-		memory.destroy_ptr(static_cast<lpm_trie_map_impl *>(impl));
-		break;
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_shared_hash_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_per_thread_array_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_shared_array_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_ringbuf_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP: {
-		memory.destroy_ptr(
-			static_cast<array_map_kernel_gpu_impl *>(impl));
-		break;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_array_host_map_impl *>(impl));
-		break;
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		memory.destroy_ptr(
-			static_cast<nv_gpu_shared_array_host_map_impl *>(impl));
-		break;
-#endif
-	default:
+	auto run_default_free = [&]() {
 		auto func_ptr = global_map_ops_table[(int)type].map_free;
-		if (func_ptr) {
+		if (func_ptr)
 			func_ptr(id);
-		} else {
+		else
 			SPDLOG_ERROR("[map_free] Unsupported map type: {}",
 				     (int)type);
-		}
+	};
+#if !defined(BPFTIME_BUILD_WITH_LIBBPF)
+	// The STACK_TRACE destroy case was historically compiled only with
+	// libbpf support. Without it, keep that eligibility and run the
+	// extension-table/default path instead of destroying the impl here.
+	if (type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE) {
+		run_default_free();
+		map_impl_ptr = nullptr;
+		map_refcnt_ptr = nullptr;
+		return;
 	}
+#endif
+	visit_map_impl(
+		type, [&]() BPFTIME_ALWAYS_INLINE { return impl; },
+		[&](auto *map_impl) { memory.destroy_ptr(map_impl); },
+		run_default_free);
 	map_impl_ptr = nullptr;
 	map_refcnt_ptr = nullptr;
-	return;
 }
 std::optional<stack_trace_map_impl *>
 bpf_map_handler::try_get_stack_trace_map_impl() const
@@ -1277,93 +895,75 @@ bpf_map_handler::try_get_shared_perf_event_array_map_impl() const
 }
 uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
 {
-#if !defined(BPFTIME_ENABLE_CUDA_ATTACH) && !defined(BPFTIME_ENABLE_ROCM_ATTACH)
-	return 0;
-#endif
-
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
+	switch (this->type) {
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
 		return static_cast<nv_gpu_per_thread_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_max_thread_count();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP ||
-	    this->type == bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+#ifdef BPFTIME_BUILD_WITH_LIBBPF
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
+#endif
 		return 1;
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
 		return static_cast<nv_gpu_ringbuf_map_impl *>(
 			       map_impl_ptr.get())
 			->get_max_thread_count();
-	}
-
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY) {
-		return 1;
-	}
-#endif
-
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		return static_cast<nv_gpu_array_host_map_impl *>(
 			       map_impl_ptr.get())
 			->get_max_thread_count();
+	default:
+		break;
 	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP) {
-		return 1;
-	}
-#endif
-
 	SPDLOG_DEBUG("Not a GPU map!");
+#endif
 	return 0;
 }
+
 void *bpf_map_handler::get_gpu_map_extra_buffer() const
 {
-#if !defined(BPFTIME_ENABLE_CUDA_ATTACH) && !defined(BPFTIME_ENABLE_ROCM_ATTACH)
-	return nullptr;
-#endif
-
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP) {
+	switch (this->type) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 		return (void *)static_cast<nv_gpu_shared_hash_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
 		return (void *)static_cast<nv_gpu_per_thread_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
 		return (void *)static_cast<nv_gpu_shared_array_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
 		return (void *)static_cast<nv_gpu_ringbuf_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
-	}
-	if (this->type ==
-	    bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
 		return (void *)static_cast<array_map_kernel_gpu_impl *>(
 			       map_impl_ptr.get())
 			->try_initialize_for_agent_and_get_mapped_address();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		return (void *)static_cast<nv_gpu_array_host_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
-	}
-	if (this->type == bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
 		return (void *)static_cast<nv_gpu_shared_array_host_map_impl *>(
 			       map_impl_ptr.get())
 			->get_gpu_mem_buffer();
+	default:
+		break;
 	}
-#endif
-
 	SPDLOG_WARN("Not a GPU map!");
+#endif
 	return nullptr;
 }
+
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 {
 	if (map_type < 0 || map_type >= (int)bpf_map_type::BPF_MAP_TYPE_MAX) {
@@ -1374,33 +974,34 @@ int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 	return 0;
 }
 
-// Queue/stack map helper functions implementation
+namespace {
+template <typename T, typename Fn>
+BPFTIME_ALWAYS_INLINE inline long
+run_locked_map_op(void *ptr, bool from_syscall,
+		  robust_shm_mutex &lock, Fn &&fn)
+{
+	auto *impl = static_cast<T *>(ptr);
+	return with_robust_shm_lock(impl->should_lock, from_syscall, lock,
+				    [&] { return fn(impl); });
+}
+} // namespace
+
 long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 				    bool from_syscall) const
 {
-	const auto do_push = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->map_push_elem(value, flags);
-		} else {
-			return impl->map_push_elem(value, flags);
-		}
-	};
-
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
+		return -EPERM;
+	shm_write_window_guard shm_window;
 	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_push(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_push(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_push(impl);
-	}
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_STACK:
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
+		return static_cast<bloom_filter_map_impl *>(map_impl_ptr.get())
+			->map_push_elem(value, flags);
 	default:
 		SPDLOG_ERROR("map_push_elem not supported for map type: {}",
 			     (int)type);
@@ -1410,24 +1011,17 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 
 long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 {
-	const auto do_pop = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->map_pop_elem(value);
-		} else {
-			return impl->map_pop_elem(value);
-		}
-	};
-
+	if (syscall_denied_by_flags(this->flags, from_syscall,
+				    BPF_F_RDONLY | BPF_F_WRONLY))
+		return -EPERM;
+	shm_write_window_guard shm_window;
 	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_pop(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_pop(impl);
-	}
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_pop_elem(value, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_STACK:
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_pop_elem(value, from_syscall);
 	default:
 		SPDLOG_ERROR("map_pop_elem not supported for map type: {}",
 			     (int)type);
@@ -1435,36 +1029,77 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 	}
 }
 
+long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
+						 bool from_syscall) const
+{
+	if (syscall_denied_by_flags(this->flags, from_syscall,
+				    BPF_F_RDONLY | BPF_F_WRONLY))
+		return -EPERM;
+	shm_write_window_guard shm_window;
+	// The kernel dispatches by map type: queue/stack take the keyless pop
+	// path, the hash variants (HASH, PERCPU_HASH, LRU_HASH,
+	// LRU_PERCPU_HASH, STACK_TRACE) take a keyed lookup-then-delete. See
+	// map_lookup_and_delete_elem() in kernel/bpf/syscall.c.
+	auto call_ld = [&](auto *impl) {
+		return impl->lookup_and_delete(key, value, from_syscall);
+	};
+	auto call_ld_u = [&](auto *impl) {
+		return impl->lookup_and_delete_userspace(key, value,
+							 from_syscall);
+	};
+	auto call_pop = [&](auto *impl) {
+		return impl->map_pop_elem(value, from_syscall);
+	};
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_HASH:
+		return run_locked_map_op<hash_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_ld);
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+		return run_locked_map_op<per_cpu_hash_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_ld_u);
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return run_locked_map_op<lru_per_cpu_hash_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_ld_u);
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
+		return run_locked_map_op<lru_hash_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_ld);
+	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		return run_locked_map_op<stack_trace_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_ld);
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+		return run_locked_map_op<queue_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_pop);
+	case bpf_map_type::BPF_MAP_TYPE_STACK:
+		return run_locked_map_op<stack_map_impl>(
+			map_impl_ptr.get(), from_syscall, map_lock, call_pop);
+	default:
+		SPDLOG_ERROR(
+			"map_lookup_and_delete_elem not supported for map type: {}",
+			(int)type);
+		return -ENOTSUP;
+	}
+}
+
 long bpf_map_handler::map_peek_elem(void *value, bool from_syscall) const
 {
-	const auto do_peek = [&](auto *impl) -> long {
-		if (impl->should_lock) {
-			bpftime_lock_guard guard(map_lock);
-			return impl->map_peek_elem(value);
-		} else {
-			return impl->map_peek_elem(value);
-		}
-	};
-
+	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
+		return -EPERM;
 	switch (type) {
-	case bpf_map_type::BPF_MAP_TYPE_QUEUE: {
-		auto impl = static_cast<queue_map_impl *>(map_impl_ptr.get());
-		return do_peek(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_STACK: {
-		auto impl = static_cast<stack_map_impl *>(map_impl_ptr.get());
-		return do_peek(impl);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
-		auto impl = static_cast<bloom_filter_map_impl *>(
-			map_impl_ptr.get());
-		return do_peek(impl);
-	}
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+		return static_cast<queue_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_STACK:
+		return static_cast<stack_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
+		return static_cast<bloom_filter_map_impl *>(map_impl_ptr.get())
+			->map_peek_elem(value);
 	default:
 		SPDLOG_ERROR("map_peek_elem not supported for map type: {}",
 			     (int)type);
 		return -ENOTSUP;
 	}
 }
-
 } // namespace bpftime
+
+#undef BPFTIME_ALWAYS_INLINE

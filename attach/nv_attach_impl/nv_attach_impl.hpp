@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include "nv_attach_fatbin_record.hpp"
+#include "nv_elf_introspect.hpp"
 #include <tuple>
 #include <variant>
 #include <vector>
@@ -42,15 +43,7 @@ std::string filter_compiled_ptx_for_ebpf_program(std::string input,
 
 constexpr int ATTACH_CUDA_PROBE = 8;
 constexpr int ATTACH_CUDA_RETPROBE = 9;
-struct MapBasicInfo {
-	bool enabled;
-	int key_size;
-	int value_size;
-	int max_entries;
-	int map_type;
-	void *extra_buffer;
-	uint64_t max_thread_count;
-};
+
 struct nv_hooker_func_t {
 	void *func;
 };
@@ -60,8 +53,6 @@ enum class AttachedToFunction {
 	RegisterFunction,
 	RegisterVariable,
 	RegisterFatbinEnd,
-	CudaMalloc,
-	CudaMallocManaged,
 	CudaMemcpyToSymbol,
 	CudaMemcpyToSymbolAsync
 };
@@ -79,8 +70,6 @@ struct nv_attach_entry {
 	// pass-based execution fields
 	std::map<std::string, std::string> parameters; // arbitrary parameters
 						       // for pass
-	// Extra serialized parameters (JSON string) reserved for future use
-	std::optional<std::string> extras;
 	struct pass_cfg_with_exec_path *config;
 };
 
@@ -148,10 +137,6 @@ class nv_attach_impl final : public base_attach_impl {
 	int create_attach_with_ebpf_callback(
 		ebpf_run_callback &&cb, const attach_private_data &private_data,
 		int attach_type) override;
-	// Register CUDA-specific ext helpers required by LLVM-JIT to resolve
-	// symbols like _bpf_helper_ext_0502/_0503 when compiling programs
-	void register_custom_helpers(
-		ebpf_helper_register_callback register_callback) override;
 	nv_attach_impl(const nv_attach_impl &) = delete;
 	nv_attach_impl &operator=(const nv_attach_impl &) = delete;
 	nv_attach_impl();
@@ -164,10 +149,6 @@ class nv_attach_impl final : public base_attach_impl {
 					  size_t count, size_t offset,
 					  cudaMemcpyKind kind,
 					  cudaStream_t stream, bool async);
-	void mirror_cuda_memcpy_from_symbol(void *dst, const void *symbol,
-					    size_t count, size_t offset,
-					    cudaMemcpyKind kind,
-					    cudaStream_t stream, bool async);
 
 	int find_attach_entry_by_program_name(const char *name) const;
 	int run_attach_entry_on_gpu(int attach_id, int run_count = 1,
@@ -233,7 +214,7 @@ class nv_attach_impl final : public base_attach_impl {
 		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
 		void clear_patched_state_for_next_session();
 
-		void bootstrap_existing_fatbins();
+		bool bootstrap_existing_fatbins();
 		void reset_late_bootstrap_state_for_next_attach();
 		void build_host_symbol_cache_once();
 		void prefill_patched_kernel_functions_from_loaded_fatbins();
@@ -254,23 +235,15 @@ class nv_attach_impl final : public base_attach_impl {
 	std::unordered_map<CUfunction, std::string> kernel_name_by_cufunction;
 
 			std::atomic<bool> enabled{ true };
-			// Late bootstrap needs to be repeatable across trace sessions.
-			// Using a heap-allocated once_flag allows resetting it after detach.
-			std::unique_ptr<std::once_flag> late_bootstrap_once =
-				std::make_unique<std::once_flag>();
+			// Late bootstrap is repeatable across trace sessions:
+			// late_bootstrap_mutex and late_bootstrap_done guard re-runs.
 			std::atomic<bool> late_bootstrap_started{ false };
 			std::atomic<bool> late_bootstrap_done{ false };
 			std::mutex late_bootstrap_mutex;
 			std::once_flag host_symbol_cache_once;
-			mutable std::mutex host_symbol_cache_mutex;
 	// Absolute address sorted list of host function symbols across loaded
 	// modules (best-effort).
-	struct host_symbol_range {
-		std::uintptr_t start = 0;
-		std::uintptr_t end = 0;
-		std::string name;
-	};
-	std::vector<host_symbol_range> host_symbol_ranges;
+	std::vector<elf_introspect::symbol_range> host_symbol_ranges;
 
 		mutable std::mutex patched_global_cache_mutex;
 		std::unordered_map<std::string, std::pair<CUdeviceptr, size_t>>

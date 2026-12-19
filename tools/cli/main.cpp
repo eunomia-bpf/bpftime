@@ -1,6 +1,9 @@
 #include "bpftime_shm.hpp"
+#include "bpftime_agent_ipc.hpp"
+#include <bpftime_logger.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -8,17 +11,12 @@
 #include <frida-core.h>
 #include <argparse/argparse.hpp>
 #include <filesystem>
-#include <fcntl.h>
-#include <iostream>
-#include <stdexcept>
-#include <string_view>
 #include <unistd.h>
 #include <vector>
 #include <string>
 #include <utility>
 #include <tuple>
 #include <algorithm>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/cfg/env.h>
@@ -28,13 +26,12 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if __linux__
 #include <grp.h>
 #include <spawn.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/uio.h>
+#include <sys/stat.h>
 #endif
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -58,10 +55,14 @@ const char *strchrnul(const char *s, int c)
 	}
 	return s;
 }
-int execvpe(const char *file, char *const argv[], char *const envp[])
+static int exec_command_env(const char *file, char *const argv[],
+			    char *const envp[])
 {
-	for (const char *path = getenv("PATH"); path && *path;
-	     path = strchr(path, ':') + 1) {
+	if (strchr(file, '/') != nullptr) {
+		execve(file, argv, envp);
+		return errno;
+	}
+	for (const char *path = getenv("PATH"); path && *path;) {
 		char buf[PATH_MAX];
 		const char *end = strchrnul(path, ':');
 		size_t len = end - path;
@@ -70,10 +71,10 @@ int execvpe(const char *file, char *const argv[], char *const envp[])
 		strcpy(buf + len + 1, file);
 		execve(buf, argv, envp);
 		if (errno != ENOENT)
-			return -1;
+			return errno;
+		path = *end ? end + 1 : nullptr;
 	}
-	errno = ENOENT;
-	return -1;
+	return ENOENT;
 }
 #elif __linux__
 extern char **environ;
@@ -81,14 +82,17 @@ constexpr const char *AGENT_LIBRARY = "libbpftime-agent.so";
 constexpr const char *SYSCALL_SERVER_LIBRARY = "libbpftime-syscall-server.so";
 constexpr const char *AGENT_TRANSFORMER_LIBRARY =
 	"libbpftime-agent-transformer.so";
+static int exec_command_env(const char *file, char *const argv[],
+			    char *const envp[])
+{
+	execvpe(file, argv, envp);
+	return errno;
+}
 #else
 #error "Unsupported Platform"
 #endif
 
-static volatile sig_atomic_t stop_requested = 0;
-static volatile sig_atomic_t subprocess_pid = 0;
-constexpr const char *TRACE_PIPE_ENV = "TRACEPIPE_PATH";
-constexpr const char *TRACE_PIPE_FILENAME = "tracepipe";
+static int subprocess_pid = 0;
 
 static std::atomic<bool> g_trace_interrupted{ false };
 static std::atomic<pid_t> g_trace_target_pid{ -1 };
@@ -110,7 +114,8 @@ static bool str_starts_with(const char *main, const char *pat)
 
 static int run_command(const char *path, const std::vector<std::string> &argv,
 		       const char *ld_preload, const char *agent_so,
-		       const std::vector<std::string> &env_args)
+		       const std::vector<std::string> &env_args,
+		       bool enable_agent_ipc = false)
 {
 	int pid = fork();
 	if (pid < 0) {
@@ -118,9 +123,14 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		return 1;
 	}
 	if (pid == 0) {
+#ifdef __linux__
+		if (enable_agent_ipc && setenv("BPFTIME_ENABLE_AGENT_IPC", "1", 0) != 0)
+			_exit(1);
+#endif
 		std::string ld_preload_str("LD_PRELOAD=");
 		std::string agent_so_str("AGENT_SO=");
-		ld_preload_str += ld_preload;
+		if (ld_preload)
+			ld_preload_str += ld_preload;
 
 		if (agent_so) {
 			agent_so_str += agent_so;
@@ -137,17 +147,17 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		}
 		bool ld_preload_set = false, agent_so_set = false;
 		for (auto &s : env_arr) {
-			if (str_starts_with(s, "LD_PRELOAD=")) {
+			if (ld_preload && str_starts_with(s, "LD_PRELOAD=")) {
 				s = ld_preload_str.c_str();
 				ld_preload_set = true;
-			} else if (str_starts_with(s, "AGENT_SO=")) {
+			} else if (ld_preload && str_starts_with(s, "AGENT_SO=")) {
 				s = agent_so_str.c_str();
 				agent_so_set = true;
 			}
 		}
-		if (!ld_preload_set)
+		if (ld_preload && !ld_preload_set)
 			env_arr.push_back(ld_preload_str.c_str());
-		if (!agent_so_set)
+		if (ld_preload && !agent_so_set)
 			env_arr.push_back(agent_so_str.c_str());
 		for (const auto &env_arg : env_args) {
 			auto key_end = env_arg.find('=');
@@ -170,26 +180,21 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		for (const auto &str : argv)
 			argv_arr.push_back(str.c_str());
 		argv_arr.push_back(nullptr);
-		execvpe(path, (char *const *)argv_arr.data(),
-			(char *const *)env_arr.data());
+		const int exec_error =
+			exec_command_env(path, (char *const *)argv_arr.data(),
+					 (char *const *)env_arr.data());
 		spdlog::error("execvpe failed for {}: {}", path,
-			      strerror(errno));
-		_exit(errno == ENOENT ? 127 : 126);
+			      strerror(exec_error));
+		_exit(exec_error == ENOENT ? 127 : 126);
 	} else {
 		subprocess_pid = pid;
 		int status;
-		while (true) {
-			int cid = waitpid(pid, &status, 0);
-			if (cid == -1 && errno == EINTR) {
-				continue;
-			}
-			if (cid == -1) {
-				subprocess_pid = 0;
-				spdlog::error("waitpid({}) failed: {}", pid,
-					      strerror(errno));
-				return 1;
-			}
-			subprocess_pid = 0;
+		pid_t cid;
+		do {
+			cid = waitpid(pid, &status, 0);
+		} while (cid < 0 && errno == EINTR);
+		subprocess_pid = 0;
+		if (cid > 0) {
 			if (WIFEXITED(status)) {
 				int exit_code = WEXITSTATUS(status);
 				if (exit_code != 0) {
@@ -206,7 +211,6 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 					      signal_code);
 				return 128 + signal_code;
 			}
-			break;
 		}
 	}
 	return 1;
@@ -222,8 +226,9 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 		if (drop_to && geteuid() == 0) {
 			auto [uid, gid] = *drop_to;
 			if (setgroups(0, nullptr) != 0) {
-				spdlog::error("trace: setgroups() failed: {}",
-					      strerror(errno));
+				spdlog::error(
+					"trace: setgroups() failed: {}",
+					strerror(errno));
 				_exit(1);
 			}
 			if (setgid(gid) != 0) {
@@ -280,13 +285,28 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 		for (const auto &str : argv)
 			argv_arr.push_back(str.c_str());
 		argv_arr.push_back(nullptr);
-		execvpe(path, (char *const *)argv_arr.data(),
-			(char *const *)env_arr.data());
+		exec_command_env(path, (char *const *)argv_arr.data(),
+				 (char *const *)env_arr.data());
 		_exit(127);
 	}
 	subprocess_pid = pid;
 	return pid;
 }
+
+#ifdef __linux__
+extern "C" const unsigned char bpftime_frida_bootstrap_start[],
+	bpftime_frida_bootstrap_end[];
+__asm__(".pushsection .rodata\n"
+	".balign 16\n"
+	".globl bpftime_frida_bootstrap_start\n"
+	".hidden bpftime_frida_bootstrap_start\n"
+	"bpftime_frida_bootstrap_start:\n"
+	".incbin \"" BPFTIME_FRIDA_BOOTSTRAP "\"\n"
+	".globl bpftime_frida_bootstrap_end\n"
+	".hidden bpftime_frida_bootstrap_end\n"
+	"bpftime_frida_bootstrap_end:\n"
+	".popsection\n");
+#endif
 
 static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 {
@@ -294,10 +314,24 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 	frida_init();
 	auto injector = frida_injector_new();
 	GError *err = nullptr;
+#ifdef __linux__
+	// Frida 17 maps the injected library itself; frida_bootstrap.c loads
+	// the agent with the target's dlopen instead.
+	std::string request = std::to_string(strlen(inject_path)) + ":" +
+			      inject_path + arg;
+	GBytes *bootstrap = g_bytes_new_static(
+		bpftime_frida_bootstrap_start,
+		bpftime_frida_bootstrap_end - bpftime_frida_bootstrap_start);
+	auto id = frida_injector_inject_library_blob_sync(
+		injector, pid, bootstrap, "bpftime_frida_bootstrap",
+		request.c_str(), nullptr, &err);
+	g_bytes_unref(bootstrap);
+#else
 	auto id = frida_injector_inject_library_file_sync(injector, pid,
 							  inject_path,
 							  "bpftime_agent_main",
 							  arg, nullptr, &err);
+#endif
 	if (err) {
 		spdlog::error("Failed to inject: {}", err->message);
 		g_error_free(err);
@@ -312,168 +346,10 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 	return 0;
 }
 
-static std::filesystem::path
-get_trace_pipe_path(const std::filesystem::path &install_path)
-{
-	return install_path / TRACE_PIPE_FILENAME;
-}
-
-static bool ensure_trace_pipe_fifo(const std::filesystem::path &trace_pipe_path)
-{
-	struct stat st = {};
-	if (lstat(trace_pipe_path.c_str(), &st) == 0) {
-		if (!S_ISFIFO(st.st_mode)) {
-			spdlog::error(
-				"Trace pipe path {} exists but is not a FIFO",
-				trace_pipe_path.string());
-			return false;
-		}
-		return true;
-	}
-
-	if (errno != ENOENT) {
-		spdlog::error("Failed to inspect trace pipe {}: {}",
-			      trace_pipe_path.string(), strerror(errno));
-		return false;
-	}
-
-	if (mkfifo(trace_pipe_path.c_str(), 0666) == 0) {
-		return true;
-	}
-
-	if (errno != EEXIST) {
-		spdlog::error("Failed to create trace pipe {}: {}",
-			      trace_pipe_path.string(), strerror(errno));
-		return false;
-	}
-
-	if (lstat(trace_pipe_path.c_str(), &st) == 0) {
-		if (S_ISFIFO(st.st_mode)) {
-			return true;
-		}
-		spdlog::error(
-			"Trace pipe path {} was replaced with a non-FIFO entry",
-			trace_pipe_path.string());
-		return false;
-	}
-
-	spdlog::error("Failed to inspect trace pipe {} after EEXIST: {}",
-		      trace_pipe_path.string(), strerror(errno));
-	return false;
-}
-
-static int read_trace_pipe(const std::filesystem::path &trace_pipe_path)
-{
-	if (!ensure_trace_pipe_fifo(trace_pipe_path)) {
-		return 1;
-	}
-
-	// Keep the FIFO as a stable rendezvous point. Writers may continue to
-	// reuse the same path after the current reader exits.
-	while (!stop_requested) {
-		int fd = open(trace_pipe_path.c_str(), O_RDONLY);
-		if (fd == -1) {
-			if (errno == EINTR) {
-				if (stop_requested) {
-					return 0;
-				}
-				continue;
-			}
-			spdlog::error("Failed to open trace pipe {}: {}",
-				      trace_pipe_path.string(),
-				      strerror(errno));
-			return 1;
-		}
-
-		while (!stop_requested) {
-			char data[4096];
-			ssize_t ret = read(fd, data, sizeof(data));
-			if (ret > 0) {
-				std::cout.write(data, ret);
-				std::cout.flush();
-				continue;
-			}
-			if (ret == 0) {
-				break;
-			}
-			if (errno == EINTR) {
-				if (stop_requested) {
-					close(fd);
-					return 0;
-				}
-				continue;
-			}
-			spdlog::error("Failed to read trace pipe {}: {}",
-				      trace_pipe_path.string(),
-				      strerror(errno));
-			close(fd);
-			return 1;
-		}
-
-		close(fd);
-	}
-
-	return 0;
-}
-
 #if __linux__
-static bool make_agent_ipc_addr(int pid, sockaddr_un &addr, socklen_t &len)
-{
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	std::string name = "bpftime-agent-" + std::to_string(pid);
-	if (name.size() + 1 > sizeof(addr.sun_path))
-		return false;
-	addr.sun_path[0] = '\0'; // abstract namespace
-	memcpy(addr.sun_path + 1, name.data(), name.size());
-	len = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + name.size());
-	return true;
-}
-
-static bool try_send_agent_ipc(int pid, const std::string &request,
-			       std::string *response_out = nullptr)
-{
-	int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return false;
-	sockaddr_un addr{};
-	socklen_t len = 0;
-	if (!make_agent_ipc_addr(pid, addr, len)) {
-		::close(fd);
-		return false;
-	}
-	if (::connect(fd, (sockaddr *)&addr, len) != 0) {
-		::close(fd);
-		return false;
-	}
-	// Best-effort write full request.
-	const char *buf = request.data();
-	size_t left = request.size();
-	while (left > 0) {
-		ssize_t n = ::send(fd, buf, left, MSG_NOSIGNAL);
-		if (n < 0) {
-			::close(fd);
-			return false;
-		}
-		buf += (size_t)n;
-		left -= (size_t)n;
-	}
-	(void)::shutdown(fd, SHUT_WR);
-	if (response_out) {
-		std::string resp;
-		char rbuf[4096];
-		for (;;) {
-			ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
-			if (n <= 0)
-				break;
-			resp.append(rbuf, rbuf + n);
-		}
-		*response_out = std::move(resp);
-	}
-	::close(fd);
-	return true;
-}
-
+// Detach joins the auto-refresh worker and may wait up to 2 s for patched
+// CUDA kernels, so it legitimately outlasts the 1 s default IPC timeout.
+constexpr int agent_detach_timeout_ms = 10000;
 static bool ipc_response_is_ok(const std::string &resp)
 {
 	return resp.rfind("ok", 0) == 0;
@@ -502,11 +378,11 @@ static std::vector<int> find_pids_by_comm(const std::string &comm_name)
 		if (!is_all_digits(leaf))
 			continue;
 		int pid = 0;
-		try {
-			pid = std::stoi(leaf);
-		} catch (...) {
+		auto res = std::from_chars(
+			leaf.data(), leaf.data() + leaf.size(), pid);
+		if (res.ec != std::errc{} ||
+		    res.ptr != leaf.data() + leaf.size())
 			continue;
-		}
 		std::ifstream ifs(entry.path() / "comm");
 		if (!ifs.is_open())
 			continue;
@@ -567,15 +443,13 @@ static const char *get_global_shm_name_for_cli()
 static void try_relax_global_shm_permissions_for_target(uid_t target_uid,
 							gid_t target_gid)
 {
-	// When running `bpftime trace` under sudo, an existing shm segment may
-	// have been created by root with restrictive permissions. The loader is
-	// usually spawned as the target uid/gid, so avoid removing/recreating
-	// the shm (which would break already-injected agents); instead,
-	// best-effort relax perms. /dev/shm is the default backing store for
-	// POSIX shm on Linux. Best-effort: do not fail trace if this can't be
-	// adjusted.
-	std::string path =
-		std::string("/dev/shm/") + get_global_shm_name_for_cli();
+	// When running `bpftime trace` under sudo, an existing shm segment may have
+	// been created by root with restrictive permissions. The loader is usually
+	// spawned as the target uid/gid, so avoid removing/recreating the shm (which
+	// would break already-injected agents); instead, best-effort relax perms.
+	// /dev/shm is the default backing store for POSIX shm on Linux.
+	// Best-effort: do not fail trace if this can't be adjusted.
+	std::string path = std::string("/dev/shm/") + get_global_shm_name_for_cli();
 	struct stat st {};
 	if (::stat(path.c_str(), &st) != 0) {
 		if (errno != ENOENT) {
@@ -616,7 +490,7 @@ static void try_relax_global_shm_permissions_for_target(uid_t target_uid,
 static std::optional<std::filesystem::path> current_exe_path()
 {
 #if __linux__
-	std::array<char, 4096> buf{};
+	std::array<char, 4096> buf {};
 	ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size() - 1);
 	if (n <= 0)
 		return std::nullopt;
@@ -642,8 +516,9 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 		auto agent = candidate / "runtime" / "agent" / AGENT_LIBRARY;
 		auto server = candidate / "runtime" / "syscall-server" /
 			      SYSCALL_SERVER_LIBRARY;
-		if (std::filesystem::exists(agent) &&
-		    std::filesystem::exists(server)) {
+		std::error_code ec;
+		if (std::filesystem::exists(agent, ec) &&
+		    std::filesystem::exists(server, ec)) {
 			return candidate;
 		}
 	}
@@ -653,7 +528,7 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 static std::optional<std::filesystem::path> readlink_path(const std::string &p)
 {
 #if __linux__
-	std::array<char, 4096> buf{};
+	std::array<char, 4096> buf {};
 	ssize_t n = readlink(p.c_str(), buf.data(), buf.size() - 1);
 	if (n <= 0)
 		return std::nullopt;
@@ -672,8 +547,7 @@ static std::string resolve_cuobjdump_path()
 		return std::filesystem::exists(p, ec);
 	};
 
-	// Allow overriding with either an absolute path or a PATH-resolved tool
-	// name.
+	// Allow overriding with either an absolute path or a PATH-resolved tool name.
 	if (const char *p = getenv("BPFTIME_CUOBJDUMP"); p && p[0] != '\0') {
 		std::string s(p);
 		if (s.find('/') == std::string::npos)
@@ -682,26 +556,24 @@ static std::string resolve_cuobjdump_path()
 			return s;
 	}
 
-	const auto try_root =
-		[&](const char *env) -> std::optional<std::string> {
+	const auto try_root = [&](const char *env) -> std::optional<std::string> {
 		if (const char *p = getenv(env); p && p[0] != '\0') {
-			auto cand =
-				std::filesystem::path(p) / "bin" / "cuobjdump";
+			auto cand = std::filesystem::path(p) / "bin" / "cuobjdump";
 			if (exists(cand))
 				return cand.string();
 		}
 		return std::nullopt;
 	};
 
-	for (const char *env : { "BPFTIME_CUDA_ROOT", "CUDA_HOME", "CUDA_PATH",
-				 "LLVMBPF_CUDA_PATH", "CUDAToolkit_ROOT" }) {
+	for (const char *env : {"BPFTIME_CUDA_ROOT", "CUDA_HOME", "CUDA_PATH",
+				"LLVMBPF_CUDA_PATH", "CUDAToolkit_ROOT"}) {
 		if (auto p = try_root(env))
 			return *p;
 	}
 
 #if __linux__
-	// If CUDA is installed under /usr/local/cuda-* (common on dev
-	// machines), auto-detect it without hardcoding a specific version.
+	// If CUDA is installed under /usr/local/cuda-* (common on dev machines),
+	// auto-detect it without hardcoding a specific version.
 	{
 		std::error_code ec;
 		const std::filesystem::path usr_local("/usr/local");
@@ -724,9 +596,8 @@ static std::string resolve_cuobjdump_path()
 	return "cuobjdump";
 }
 
-static std::optional<std::filesystem::path>
-prepare_cuda_late_ptx_dir(int pid,
-			  std::optional<std::pair<uid_t, gid_t>> target_uid_gid)
+static std::optional<std::filesystem::path> prepare_cuda_late_ptx_dir(
+	int pid, std::optional<std::pair<uid_t, gid_t>> target_uid_gid)
 {
 #if __linux__
 	auto exe = readlink_path("/proc/" + std::to_string(pid) + "/exe");
@@ -789,8 +660,7 @@ prepare_cuda_late_ptx_dir(int pid,
 	}
 
 	const auto cuobjdump = resolve_cuobjdump_path();
-	auto run_extract =
-		[&](const std::filesystem::path &target_exe) -> bool {
+	auto run_extract = [&](const std::filesystem::path &target_exe) -> bool {
 		std::vector<std::string> env_strs;
 		for (char **p = ::environ; p && *p; ++p) {
 			if (strncmp(*p, "LD_PRELOAD=", 11) == 0)
@@ -861,8 +731,9 @@ prepare_cuda_late_ptx_dir(int pid,
 				ptx_count++;
 		}
 		if (ptx_count > 0) {
-			spdlog::info("trace: extracted {} PTX file(s) to {}",
-				     ptx_count, dir.string());
+			spdlog::info(
+				"trace: extracted {} PTX file(s) to {}",
+				ptx_count, dir.string());
 			return dir;
 		}
 	}
@@ -879,80 +750,73 @@ prepare_cuda_late_ptx_dir(int pid,
 #endif
 }
 
-static std::filesystem::path
-resolve_library_path_or_exit(const std::filesystem::path &install_path,
-			     const std::filesystem::path &install_relative,
-			     const std::filesystem::path &build_relative,
-			     const char *what)
+static std::filesystem::path resolve_library_path_or_exit(
+	const std::filesystem::path &install_path,
+	const std::filesystem::path &install_relative,
+	const std::filesystem::path &build_relative, const char *what)
 {
+	std::error_code ec;
 	if (auto build_root = find_build_root_from_exe(); build_root) {
 		auto b = *build_root / build_relative;
-		if (std::filesystem::exists(b)) {
+		if (std::filesystem::exists(b, ec)) {
 			spdlog::info("Using {} from build tree: {}", what,
 				     b.c_str());
 			return b;
 		}
 	}
 	auto p = install_path / install_relative;
-	if (std::filesystem::exists(p))
+	if (std::filesystem::exists(p, ec))
 		return p;
 	spdlog::error("Library not found for {}: {}", what, p.c_str());
 	std::exit(1);
 }
 
-static std::tuple<std::string, std::vector<std::string>,
-		  std::vector<std::string>>
+static std::tuple<std::string, std::vector<std::string>, std::vector<std::string>>
 extract_path_and_args(const argparse::ArgumentParser &parser,
 		      bool include_runtime_env_options,
 		      bool include_kernel_loader_options)
 {
-	std::vector<std::string> items;
-	std::vector<std::string> env_args;
-	try {
-		items = parser.get<std::vector<std::string>>("COMMAND");
-		if (include_runtime_env_options) {
-			if (parser.get<bool>("--no-jit")) {
-				env_args.emplace_back(
-					"BPFTIME_DISABLE_JIT=true");
-			}
-			if (include_kernel_loader_options &&
-			    parser.get<bool>("--run-with-kernel-verifier")) {
-				env_args.emplace_back(
-					"BPFTIME_RUN_WITH_KERNEL=true");
-			}
-			if (include_kernel_loader_options &&
-			    parser.is_used("--bpftime-not-load-pattern")) {
-				env_args.emplace_back(
-					"BPFTIME_NOT_LOAD_PATTERN=" +
-					parser.get<std::string>(
-						"--bpftime-not-load-pattern"));
-			}
-			if (parser.is_used("--spdlog-level")) {
-				env_args.emplace_back(
-					"SPDLOG_LEVEL=" +
-					parser.get<std::string>(
-						"--spdlog-level"));
-			}
-			if (parser.is_used("--bpftime-log-output")) {
-				env_args.emplace_back(
-					"BPFTIME_LOG_OUTPUT=" +
-					parser.get<std::string>(
-						"--bpftime-log-output"));
-			}
-			if (parser.get<bool>("--allow-external-maps")) {
-				env_args.emplace_back(
-					"BPFTIME_ALLOW_EXTERNAL_MAPS=true");
-			}
-			if (parser.is_used("--memory-size")) {
-				env_args.emplace_back(
-					"BPFTIME_SHM_MEMORY_MB=" +
-					std::to_string(parser.get<int>(
-						"--memory-size")));
-			}
-		}
-	} catch (std::logic_error &err) {
+	auto maybe_items = parser.present<std::vector<std::string>>("COMMAND");
+	if (!maybe_items || maybe_items->empty()) {
 		std::cerr << parser;
 		exit(1);
+	}
+	std::vector<std::string> items = std::move(*maybe_items);
+	std::vector<std::string> env_args;
+	if (include_runtime_env_options) {
+		if (parser.get<bool>("--no-jit")) {
+			env_args.emplace_back("BPFTIME_DISABLE_JIT=true");
+		}
+		if (include_kernel_loader_options &&
+		    parser.get<bool>("--run-with-kernel-verifier")) {
+			env_args.emplace_back("BPFTIME_RUN_WITH_KERNEL=true");
+		}
+		if (include_kernel_loader_options) {
+			if (auto pat = parser.present<std::string>(
+				    "--bpftime-not-load-pattern")) {
+				env_args.emplace_back(
+					"BPFTIME_NOT_LOAD_PATTERN=" + *pat);
+			}
+		}
+		if (auto level = parser.present<std::string>("--spdlog-level")) {
+			env_args.emplace_back("SPDLOG_LEVEL=" + *level);
+		}
+		if (auto out = parser.present<std::string>(
+			    "--bpftime-log-output")) {
+			env_args.emplace_back("BPFTIME_LOG_OUTPUT=" + *out);
+		}
+		if (parser.get<bool>("--allow-external-maps")) {
+			env_args.emplace_back(
+				"BPFTIME_ALLOW_EXTERNAL_MAPS=true");
+		}
+		if (parser.get<bool>("--fuzzy-backtracer")) {
+			env_args.emplace_back(
+				"BPFTIME_FRIDA_FUZZY_BACKTRACER=true");
+		}
+		if (auto mem_mb = parser.present<int>("--memory-size")) {
+			env_args.emplace_back("BPFTIME_SHM_MEMORY_MB=" +
+					      std::to_string(*mem_mb));
+		}
 	}
 	std::string executable = items[0];
 	items.erase(items.begin());
@@ -972,6 +836,9 @@ add_common_runtime_env_cli_options(argparse::ArgumentParser &command)
 	command.add_argument("--allow-external-maps")
 		.help("Same as BPFTIME_ALLOW_EXTERNAL_MAPS, allow loading unsupported external maps with the bpftime syscall-server library.")
 		.flag();
+	command.add_argument("--fuzzy-backtracer")
+		.help("Use Frida's fuzzy backtracer for user stack collection; accurate unwinding remains the default.")
+		.flag();
 	command.add_argument("--memory-size")
 		.help("Same as BPFTIME_SHM_MEMORY_MB, set the shared memory size for bpftime maps in MB.")
 		.nargs(1)
@@ -989,37 +856,27 @@ static void add_kernel_loader_cli_options(argparse::ArgumentParser &command)
 
 static void signal_handler(int sig)
 {
-	stop_requested = 1;
 	if (subprocess_pid) {
-		kill(static_cast<pid_t>(subprocess_pid), sig);
+		kill(subprocess_pid, sig);
+	} else if (sig == SIGTERM) {
+		signal(SIGTERM, SIG_DFL);
+		raise(SIGTERM);
 	}
-}
-
-static bool install_signal_handler(int sig)
-{
-	struct sigaction sa = {};
-	sa.sa_handler = signal_handler;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = 0;
-	if (sigaction(sig, &sa, nullptr) == -1) {
-		spdlog::error("Failed to install signal handler for {}: {}",
-			      sig, strerror(errno));
-		return false;
-	}
-	return true;
 }
 
 int main(int argc, const char **argv)
 {
+	// Resolve the log destination before anything else logs: until this
+	// runs, SPDLOG_* goes to spdlog's default logger, which writes to
+	// stdout regardless of BPFTIME_LOG_OUTPUT.
+	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
+	bpftime::bpftime_set_logger(logger_target == nullptr ?
+					    DEFAULT_LOGGER_OUTPUT_PATH :
+					    logger_target);
 	spdlog::cfg::load_env_levels();
-	const auto runtime_config =
-		bpftime::construct_runtime_config_from_env();
-	(void)runtime_config;
-	if (!install_signal_handler(SIGINT) ||
-	    !install_signal_handler(SIGTERM) ||
-	    !install_signal_handler(SIGTSTP)) {
-		return 1;
-	}
+	signal(SIGINT, signal_handler);
+	signal(SIGTERM, signal_handler);
+	signal(SIGTSTP, signal_handler);
 	argparse::ArgumentParser program(argv[0]);
 
 	if (auto home_env = getenv("HOME"); home_env) {
@@ -1038,10 +895,6 @@ int main(int argc, const char **argv)
 			.required()
 			.nargs(1);
 	}
-
-	program.add_argument("-d", "--dry-run")
-		.help("Run without commiting any modifications")
-		.flag();
 
 	argparse::ArgumentParser load_command("load");
 
@@ -1067,8 +920,8 @@ int main(int argc, const char **argv)
 	start_command.add_argument("-s", "--enable-syscall-trace")
 		.help("Whether to enable syscall trace")
 		.flag();
-	start_command.add_argument("-p", "--print-to-trace-pipe")
-		.help("Same as TRACEPIPE_PATH, send bpf_printk output to the bpftime trace pipe.")
+	start_command.add_argument("--rocm")
+		.help("Load bpftime-agent as a ROCprofiler SDK tool for ROCm kernel interception")
 		.flag();
 	start_command.add_argument("COMMAND")
 		.nargs(argparse::nargs_pattern::at_least_one)
@@ -1092,7 +945,7 @@ int main(int argc, const char **argv)
 
 	argparse::ArgumentParser trace_command("trace");
 	trace_command.add_description(
-		"With no arguments, read bpf_printk output from the bpftime trace pipe. With a target and command, run a loader with bpftime-server injected, then attach bpftime-agent to a running process");
+		"Run a loader with bpftime-server injected, then attach bpftime-agent to a running process");
 	trace_command.add_argument("--pid")
 		.help("Target PID to attach bpftime-agent")
 		.default_value(-1)
@@ -1100,12 +953,8 @@ int main(int argc, const char **argv)
 	trace_command.add_argument("--pidof")
 		.help("Resolve PID by /proc/<pid>/comm name (Linux only); must match exactly and be unique")
 		.default_value(std::string());
-	trace_command.add_argument("--auto-refresh-ms")
-		.help("Agent-side auto refresh interval (ms) for discovering late-loaded links")
-		.default_value(500)
-		.scan<'i', int>();
 	trace_command.add_argument("COMMAND")
-		.nargs(argparse::nargs_pattern::any)
+		.nargs(argparse::nargs_pattern::at_least_one)
 		.remaining()
 		.help("Loader command to run (will be injected with bpftime-server)");
 
@@ -1137,6 +986,17 @@ int main(int argc, const char **argv)
 		return run_command(executable_path.c_str(), extra_args,
 				   so_path.c_str(), nullptr, env_args);
 	} else if (program.is_subcommand_used("start")) {
+		const bool rocm = start_command.get<bool>("rocm");
+		if (rocm && start_command.get<bool>("enable-syscall-trace")) {
+			std::cerr << "--rocm and --enable-syscall-trace cannot be combined\n";
+			return 1;
+		}
+#ifndef BPFTIME_ENABLE_ROCM_ATTACH
+		if (rocm) {
+			std::cerr << "--rocm requires a build with BPFTIME_ENABLE_ROCM_ATTACH=ON\n";
+			return 1;
+		}
+#endif
 		auto agent_path = resolve_library_path_or_exit(
 			install_path, AGENT_LIBRARY,
 			std::filesystem::path("runtime") / "agent" /
@@ -1144,10 +1004,31 @@ int main(int argc, const char **argv)
 			"agent");
 		auto [executable_path, extra_args, env_args] =
 			extract_path_and_args(start_command, false, false);
-		if (start_command.get<bool>("print-to-trace-pipe")) {
-			env_args.emplace_back(
-				std::string(TRACE_PIPE_ENV) + "=" +
-				get_trace_pipe_path(install_path).string());
+		if (rocm) {
+			// ROCprofiler-register loads the SDK and its tools on the
+			// application's first ROCm call; no rocprofv3 subprocess is needed.
+			std::string libraries;
+			if (const char *existing = getenv("ROCP_TOOL_LIBRARIES"))
+				libraries = existing;
+			const auto agent = std::filesystem::absolute(agent_path).string();
+			if (agent.find(':') != std::string::npos) {
+				std::cerr << "ROCm agent path cannot contain ':'\n";
+				return 1;
+			}
+			bool present = false;
+			std::istringstream entries(libraries);
+			for (std::string entry; std::getline(entries, entry, ':');)
+				present = present || entry == agent;
+			if (!libraries.empty() && libraries.back() != ':')
+				libraries += ':';
+			if (!present)
+				libraries += agent + ':';
+			// Retain a trailing separator for SDK versions whose parser
+			// otherwise drops the last entry in a multi-tool list.
+			env_args.emplace_back("ROCP_TOOL_LIBRARIES=" + libraries);
+			env_args.emplace_back("BPFTIME_ROCM_ATTACH=1");
+			return run_command(executable_path.c_str(), extra_args,
+					   nullptr, nullptr, env_args);
 		}
 		if (start_command.get<bool>("enable-syscall-trace")) {
 			auto transformer_path = resolve_library_path_or_exit(
@@ -1159,12 +1040,12 @@ int main(int argc, const char **argv)
 			// transformer_path += ":/usr/lib/libclient.so";
 			return run_command(executable_path.c_str(), extra_args,
 					   transformer_path.c_str(),
-					   agent_path.c_str(), env_args);
+					   agent_path.c_str(), env_args, true);
 		} else {
 			// agent_path += ":/usr/lib/libclient.so";
 			return run_command(executable_path.c_str(), extra_args,
 					   agent_path.c_str(), nullptr,
-					   env_args);
+					   env_args, true);
 		}
 	} else if (program.is_subcommand_used("attach")) {
 		auto agent_path = resolve_library_path_or_exit(
@@ -1188,20 +1069,6 @@ int main(int argc, const char **argv)
 	} else if (program.is_subcommand_used("trace")) {
 		auto pid = trace_command.get<int>("pid");
 		auto pidof_name = trace_command.get<std::string>("pidof");
-		auto trace_command_items =
-			trace_command
-				.present<std::vector<std::string>>("COMMAND")
-				.value_or(std::vector<std::string>{});
-		if (trace_command_items.empty() && pid <= 0 &&
-		    pidof_name.empty()) {
-			return read_trace_pipe(
-				get_trace_pipe_path(install_path));
-		}
-		if (trace_command_items.empty()) {
-			spdlog::error(
-				"trace: loader command is required when --pid or --pidof is specified");
-			return 1;
-		}
 		if (pid > 0 && !pidof_name.empty()) {
 			spdlog::error(
 				"trace: --pid and --pidof are mutually exclusive");
@@ -1251,7 +1118,6 @@ int main(int argc, const char **argv)
 		}
 #endif
 
-		auto refresh_ms = trace_command.get<int>("auto-refresh-ms");
 		auto late_ptx_dir = prepare_cuda_late_ptx_dir(pid, drop_to);
 		struct late_ptx_dir_guard {
 			std::optional<std::filesystem::path> dir;
@@ -1281,9 +1147,9 @@ int main(int argc, const char **argv)
 		auto [executable_path, extra_args, env_args] =
 			extract_path_and_args(trace_command, false, false);
 		(void)env_args;
-		int child_pid =
-			spawn_command(executable_path.c_str(), extra_args,
-				      server_path.c_str(), nullptr, drop_to);
+		int child_pid = spawn_command(executable_path.c_str(), extra_args,
+					      server_path.c_str(), nullptr,
+					      drop_to);
 		if (child_pid <= 0) {
 			spdlog::error("Failed to spawn loader process");
 			return 1;
@@ -1291,9 +1157,9 @@ int main(int argc, const char **argv)
 		spdlog::info("trace: loader pid={}", child_pid);
 
 #if __linux__
-		// Ensure Ctrl+C triggers an orderly shutdown: detach agent
-		// first, then stop the loader to avoid CUDA IPC allocations
-		// being torn down while the target still uses them.
+		// Ensure Ctrl+C triggers an orderly shutdown: detach agent first, then
+		// stop the loader to avoid CUDA IPC allocations being torn down while
+		// the target still uses them.
 		g_trace_target_pid.store(pid, std::memory_order_release);
 		g_trace_loader_pid.store(child_pid, std::memory_order_release);
 		g_trace_interrupted.store(false, std::memory_order_release);
@@ -1307,16 +1173,9 @@ int main(int argc, const char **argv)
 		(void)sigaction(SIGTERM, &sa, &old_term);
 #endif
 
-		std::string agent_arg =
-			"loader_pid=" + std::to_string(child_pid);
-		agent_arg += ";force_reinit=1";
-		if (refresh_ms > 0) {
-			agent_arg += ";auto_refresh_ms=" +
-				     std::to_string(refresh_ms);
-		}
+		std::string agent_arg = "force_reinit=1";
 		if (late_ptx_dir) {
-			agent_arg +=
-				";cuda_late_ptx_dir=" + late_ptx_dir->string();
+			agent_arg += ";cuda_late_ptx_dir=" + late_ptx_dir->string();
 		} else {
 			agent_arg += ";cuda_disable_cuobjdump=1";
 		}
@@ -1324,11 +1183,24 @@ int main(int argc, const char **argv)
 		int rc = 0;
 		bool agent_attached = false;
 #if __linux__
-		// Prefer IPC refresh if an agent is already present in the
-		// target process; fall back to Frida injection otherwise.
+		// Wait for loader SHM; the preload agent itself never blocks.
+		const auto shm_file =
+			std::string("/dev/shm/") + bpftime::get_global_shm_name();
+		for (int i = 0, ws = 0;
+		     i < 60 && waitpid(child_pid, &ws, WNOHANG) == 0; i++) {
+			if (access(shm_file.c_str(), F_OK) == 0 &&
+			    bpftime::shm_lifecycle_lock(
+				    bpftime::get_global_shm_name(), true)
+				    .owns_lock())
+				break;
+			usleep(50000);
+		}
+		// Prefer IPC refresh if an agent is already present in the target
+		// process; fall back to Frida injection otherwise.
 		std::string req = "refresh " + agent_arg;
 		std::string refresh_resp;
-		if (try_send_agent_ipc(pid, req, &refresh_resp) &&
+		if (bpftime::try_send_agent_ipc(pid, req, &refresh_resp,
+						agent_detach_timeout_ms) &&
 		    ipc_response_is_ok(refresh_resp)) {
 			spdlog::info("trace: refreshed existing agent via IPC");
 			agent_attached = true;
@@ -1350,34 +1222,26 @@ int main(int argc, const char **argv)
 			if (w < 0 && errno == EINTR) {
 				if (g_trace_interrupted.load(
 					    std::memory_order_acquire)) {
-					// Orderly Ctrl+C: detach the agent
-					// first so the target stops using
-					// loader-owned CUDA IPC buffers, then
-					// stop the loader.
+					// Orderly Ctrl+C: detach the agent first so
+					// the target stops using loader-owned CUDA
+					// IPC buffers, then stop the loader.
 					if (!stop_requested) {
 						stop_requested = true;
 						if (agent_attached) {
 							std::string detach_resp;
 							bool detached =
-								try_send_agent_ipc(
+								bpftime::try_send_agent_ipc(
 									pid,
 									"detach",
-									&detach_resp) &&
+									&detach_resp,
+									agent_detach_timeout_ms) &&
 								ipc_response_is_ok(
 									detach_resp);
-							if (!detached &&
-							    !detach_resp
-								     .empty()) {
+							if (!detached) {
+								rc = 1;
 								spdlog::warn(
 									"trace: agent IPC detach failed: {}",
 									detach_resp);
-							}
-							if (!detached) {
-								(void)kill(
-									pid,
-									SIGUSR1);
-								usleep(200 *
-								       1000);
 							}
 						}
 						(void)kill(child_pid, SIGINT);
@@ -1389,23 +1253,20 @@ int main(int argc, const char **argv)
 			break;
 		}
 
-		// Whether trace exited normally or via Ctrl+C, request agent
-		// detach so the target stops using CUDA IPC resources.
+		// Whether trace exited normally or via Ctrl+C, request agent detach
+		// so the target stops using CUDA IPC resources.
 		if (agent_attached) {
 			std::string detach_resp;
-			bool detached = try_send_agent_ipc(pid, "detach",
-							   &detach_resp) &&
-					ipc_response_is_ok(detach_resp);
-			if (!detached && !detach_resp.empty()) {
+			bool detached =
+				bpftime::try_send_agent_ipc(pid, "detach",
+							     &detach_resp,
+							     agent_detach_timeout_ms) &&
+				ipc_response_is_ok(detach_resp);
+			if (!detached) {
+				rc = 1;
 				spdlog::warn(
 					"trace: agent IPC detach failed: {}",
 					detach_resp);
-			}
-			if (!detached) {
-				(void)kill(pid, SIGUSR1);
-				// Give detach a moment to run before we drop
-				// the loader.
-				usleep(200 * 1000);
 			}
 		}
 		(void)sigaction(SIGINT, &old_int, nullptr);
@@ -1419,29 +1280,36 @@ int main(int argc, const char **argv)
 		try {
 			bpftime_initialize_global_shm(
 				bpftime::shm_open_type::SHM_OPEN_ONLY);
-		} catch (std::exception &ex) {
+		} catch (const boost::interprocess::interprocess_exception &) {
 			SPDLOG_WARN(
 				"Shared memory not created, seems syscall server is not running");
 			return 0;
 		}
-		bool sent = false;
-		bpftime::shm_holder.global_shared_memory
-			.iterate_all_pids_in_alive_agent_set([&](int pid) {
-#if __linux__
-				(void)try_send_agent_ipc(pid, "detach");
-#endif
-				SPDLOG_INFO("Delivering SIGUSR1 to {}", pid);
-				int err = kill(pid, SIGUSR1);
-				if (err < 0) {
-					SPDLOG_WARN(
-						"Unable to signal process {}: {}",
-						pid, strerror(errno));
-				}
-				sent = true;
-			});
-		if (!sent) {
-			SPDLOG_INFO("No process was signaled.");
+#ifdef __linux__
+		std::vector<int> pids;
+		if (!bpftime::shm_holder.global_shared_memory
+			     .iterate_all_pids_in_alive_agent_set(
+				     [&](int pid) { pids.push_back(pid); }))
+			return 1;
+		bool failed = false;
+		for (int pid : pids) {
+			std::string response;
+			if (!bpftime::try_send_agent_ipc(pid, "detach",
+							 &response,
+							 agent_detach_timeout_ms) ||
+			    !ipc_response_is_ok(response)) {
+				SPDLOG_WARN("Unable to detach process {} via IPC: {}",
+					    pid, response);
+				failed = true;
+			}
 		}
+		if (pids.empty())
+			SPDLOG_INFO("No attached process found.");
+		return failed ? 1 : 0;
+#else
+		SPDLOG_WARN("Agent IPC detach is supported on Linux only.");
+		return 1;
+#endif
 	}
 	return 0;
 }

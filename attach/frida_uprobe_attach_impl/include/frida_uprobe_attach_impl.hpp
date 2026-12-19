@@ -45,9 +45,6 @@ using uretprobe_callback = std::function<void(const pt_regs &regs)>;
 using uprobe_override_callback = std::function<void(const pt_regs &regs)>;
 using callback_variant = std::variant<uprobe_callback, uretprobe_callback,
 				      uprobe_override_callback>;
-// Callback type used for iterating over all attaches
-using attach_iterate_callback =
-	std::function<void(int id, const void *addr, int ty)>;
 
 struct ebpf_callback_args {
 	ebpf_run_callback ebpf_cb;
@@ -60,11 +57,14 @@ struct ebpf_callback_args {
 using frida_attach_entry_callback =
 	std::variant<callback_variant, ebpf_callback_args>;
 
+#if defined(__linux__) && !defined(__CUDACC__)
+__attribute__((tls_model("initial-exec")))
+#endif
 extern thread_local std::optional<void *> current_thread_gum_cpu_context;
 // The frida uprobe attach implementation
 class frida_attach_impl final : public base_attach_impl {
     public:
-	frida_attach_impl();
+	explicit frida_attach_impl(bool use_fuzzy_backtracer = false);
 	~frida_attach_impl();
 	// Create a uprobe attach entry at the specified address
 	int create_uprobe_at(void *func_addr, uprobe_callback &&cb);
@@ -76,14 +76,14 @@ class frida_attach_impl final : public base_attach_impl {
 	// Attach at a certain function, with a ebpf function as callback
 	int attach_at_with_ebpf_callback(void *func_addr,
 					 ebpf_callback_args &&cb);
-	// Iterate over all attaches managed by this attach impl instance
-	void iterate_attaches(attach_iterate_callback cb);
 	// Detach all attach entry at a specified function address
 	int detach_by_func_addr(const void *func);
 
 	// Virtual functions
 	int detach_by_id(int id) override;
-	// Create an attach entry with ebpf callback
+	// Create an attach entry with ebpf callback. Frida runtime attach
+	// failures return a negative errno so other runtime links stay active.
+	// Direct native-callback creation APIs retain their exception contract.
 	int create_attach_with_ebpf_callback(
 		ebpf_run_callback &&cb, const attach_private_data &private_data,
 		int attach_type) override;
@@ -93,14 +93,17 @@ class frida_attach_impl final : public base_attach_impl {
 		ebpf_helper_register_callback register_callback) override;
 	void *call_attach_specific_function(const std::string& name,
 					    void *data) override;
+	bool is_module_mapped(const char *module_name) const override;
 
     private:
 	void *interceptor;
+	void *backtracer = nullptr;
 	std::unordered_map<int, std::unique_ptr<class frida_attach_entry> >
 		attaches;
 	std::unordered_map<void *,
 			   std::unique_ptr<class frida_internal_attach_entry> >
 		internal_attaches;
+	bool use_fuzzy_backtracer;
 
 	friend class frida_internal_attach_entry;
 	int attach_at(void *func_addr, frida_attach_entry_callback &&cb);

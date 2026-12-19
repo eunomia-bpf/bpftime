@@ -1,43 +1,57 @@
 #include "attach_private_data.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm_internal.hpp"
+#if BPFTIME_HAVE_FRIDA_ATTACH
 #include "frida_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
+#endif
+#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
+#include "trap_attach_private_data.hpp"
+#include "trap_uprobe_attach_impl.hpp"
+#endif
+#include "process_filter.hpp"
 
 #include "spdlog/common.h"
+#include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
-#include <chrono>
-#include <csignal>
-#include <cstdio>
-#include <cstdlib>
-#include <exception>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
-#include <random>
 #include <string_view>
-#include <thread>
 #include <unistd.h>
+#if BPFTIME_HAVE_FRIDA_ATTACH
 #include <frida-gum.h>
+#else
+typedef char gchar;
+typedef int gboolean;
+#define TRUE 1
+#define FALSE 0
+#endif
 #include <cstdint>
 #include <dlfcn.h>
 #include <link.h>
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/types.h>
+#include "bpftime_agent_ipc.hpp"
 #endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
-#include <spdlog/cfg/env.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "nv_attach_private_data.hpp"
 #include "nv_attach_impl.hpp"
+#endif
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+#include "rocm_attach_impl.hpp"
+#include "rocm_attach_private_data.hpp"
+#include "rocm_profiler.hpp"
 #endif
 
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
@@ -51,7 +65,21 @@ using main_func_t = int (*)(int, char **, char **);
 
 static main_func_t orig_main_func = nullptr;
 
-static int initialized = 0;
+enum agent_init_state {
+	AGENT_UNINITIALIZED = 0,
+	AGENT_INITIALIZING = 1,
+	AGENT_READY = 2,
+	AGENT_EXITING = 3,
+};
+static int initialized = AGENT_UNINITIALIZED;
+static std::atomic<pid_t> agent_init_pid{ 0 };
+static bool agent_session_attached = false;
+__attribute__((tls_model("initial-exec"))) static thread_local int
+	agent_loader_reentry_depth = 0;
+struct agent_loader_scope {
+	agent_loader_scope() noexcept { ++agent_loader_reentry_depth; }
+	~agent_loader_scope() noexcept { --agent_loader_reentry_depth; }
+};
 
 using agent_control_fn_t = void (*)(const gchar *);
 
@@ -61,20 +89,12 @@ using agent_control_fn_t = void (*)(const gchar *);
 // by text-transformer
 bool injected_with_frida = true;
 
-static std::atomic<uint64_t> auto_refresh_epoch{ 0 };
-static std::mutex auto_refresh_thread_mutex;
-static std::thread auto_refresh_thread;
-static std::atomic<pid_t> auto_refresh_loader_pid{ -1 };
-
-static std::once_flag agent_ipc_once;
+static std::atomic<bool> agent_ipc_started{ false };
 static std::atomic<bool> agent_ipc_stop{ false };
 #ifdef __linux__
 static int agent_ipc_fd = -1;
-static std::thread agent_ipc_thread;
 #endif
 
-static int detach_pipe_fds[2] = { -1, -1 };
-static std::atomic<bool> detach_thread_started{ false };
 static std::mutex detach_mutex;
 static std::atomic<bool> global_ctx_constructed{ false };
 
@@ -97,21 +117,52 @@ union bpf_attach_ctx_holder {
 };
 static bpf_attach_ctx_holder ctx_holder;
 
-bpf_attach_ctx &get_global_attach_ctx()
+bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
-	return ctx_holder.ctx;
+	return &ctx_holder.ctx;
 }
 
 static void apply_injected_kv_overrides(const gchar *data);
 static int refresh_attach_session(const gchar *data);
 static int perform_detach();
 
+static void install_agent_bootstrap_logger() noexcept
+{
+	if (__atomic_load_n(&initialized, __ATOMIC_SEQ_CST) !=
+	    AGENT_UNINITIALIZED)
+		return;
+	const char *logger_target =
+		get_agent_bootstrap_config().has_log_output ?
+			get_agent_bootstrap_config().log_output :
+			nullptr;
+	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
+						     logger_target);
+}
+
+static void reset_syscall_trace_global() noexcept
+{
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+	// Clear the instance first and keep the original syscall entry
+	// published: the text-segment trampoline can still dispatch a
+	// syscall after this, and must run the original one then
+	// rather than throw or dereference the freed instance.
+	bpftime::attach::global_syscall_trace_attach_impl.store(
+		nullptr, std::memory_order_release);
+#endif
+}
+
 extern "C" __attribute__((visibility("default"))) void
 bpftime_agent_control(const gchar *data)
 {
+	injected_with_frida = true;
 	// External control entrypoint used to avoid loading multiple agent copies
 	// into the same target process (Frida typically loads via /proc/self/fd/*).
-	(void)refresh_attach_session(data);
+	install_agent_bootstrap_logger();
+	// Temporary outer boundary until refresh_attach_session() callees stop throwing.
+	try {
+		(void)refresh_attach_session(data);
+	} catch (...) {
+	}
 }
 
 static void start_agent_ipc_server_once();
@@ -160,78 +211,148 @@ static agent_control_fn_t find_other_loaded_agent_control()
 }
 
 #ifdef __linux__
-static bool make_agent_ipc_addr(pid_t pid, sockaddr_un &addr, socklen_t &len)
-{
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	std::string name = "bpftime-agent-" + std::to_string((int)pid);
-	if (name.size() + 1 > sizeof(addr.sun_path))
-		return false;
-	addr.sun_path[0] = '\0'; // abstract namespace
-	memcpy(addr.sun_path + 1, name.data(), name.size());
-	len = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + name.size());
-	return true;
-}
-
-static bool try_send_agent_ipc(pid_t pid, const std::string &request,
-			       std::string *response_out = nullptr)
-{
-	int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return false;
-	sockaddr_un addr {};
-	socklen_t len = 0;
-	if (!make_agent_ipc_addr(pid, addr, len)) {
-		::close(fd);
-		return false;
-	}
-	if (::connect(fd, (sockaddr *)&addr, len) != 0) {
-		::close(fd);
-		return false;
-	}
-	const char *buf = request.data();
-	size_t left = request.size();
-	while (left > 0) {
-		ssize_t n = ::send(fd, buf, left, MSG_NOSIGNAL);
-		if (n < 0) {
-			::close(fd);
-			return false;
-		}
-		buf += (size_t)n;
-		left -= (size_t)n;
-	}
-	(void)::shutdown(fd, SHUT_WR);
-	if (response_out) {
-		std::string resp;
-		char rbuf[4096];
-		for (;;) {
-			ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
-			if (n <= 0)
-				break;
-			resp.append(rbuf, rbuf + n);
-		}
-		*response_out = std::move(resp);
-	}
-	::close(fd);
-	return true;
-}
+static constexpr size_t kAgentIpcMaxRequestBytes = 16384;
 
 static bool try_forward_to_existing_agent(const gchar *data)
 {
-	std::string req("refresh ");
-	if (data != nullptr)
-		req += data;
-	return try_send_agent_ipc(getpid(), req);
+	constexpr std::string_view prefix = "refresh ";
+	const size_t data_len = data != nullptr ? std::strlen(data) : 0;
+	if (data_len > kAgentIpcMaxRequestBytes - prefix.size()) {
+		SPDLOG_WARN(
+			"agent ipc: rejecting oversized refresh payload ({} bytes > {} byte limit)",
+			prefix.size() + data_len, kAgentIpcMaxRequestBytes);
+		return false;
+	}
+	std::array<char, kAgentIpcMaxRequestBytes> req_buf{};
+	std::memcpy(req_buf.data(), prefix.data(), prefix.size());
+	if (data_len > 0)
+		std::memcpy(req_buf.data() + prefix.size(), data, data_len);
+	return bpftime::try_send_agent_ipc(
+		getpid(),
+		std::string_view(req_buf.data(), prefix.size() + data_len));
+}
+
+static void *agent_ipc_worker(void *)
+{
+	for (;;) {
+		if (agent_ipc_stop.load(std::memory_order_acquire))
+			return nullptr;
+		int cfd = ::accept4(agent_ipc_fd, nullptr, nullptr,
+				    SOCK_CLOEXEC);
+		if (cfd < 0) {
+			if (errno == EINTR)
+				continue;
+			if (agent_ipc_stop.load(std::memory_order_acquire))
+				return nullptr;
+			usleep(10 * 1000);
+			continue;
+		}
+		// Basic auth: allow same uid or root.
+		struct ucred cred {};
+		socklen_t clen = sizeof(cred);
+		if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) !=
+			    0 ||
+		    (cred.uid != 0 && (uid_t)cred.uid != geteuid())) {
+			::close(cfd);
+			continue;
+		}
+		bpftime::set_ipc_socket_timeout(cfd, 1000);
+		std::array<char, kAgentIpcMaxRequestBytes + 2> req_buf{};
+		size_t req_len = 0;
+		while (req_len <= kAgentIpcMaxRequestBytes) {
+			ssize_t n = ::recv(cfd, req_buf.data() + req_len,
+					   kAgentIpcMaxRequestBytes + 1 -
+						   req_len,
+					   0);
+			if (n > 0) {
+				req_len += static_cast<size_t>(n);
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		if (req_len > kAgentIpcMaxRequestBytes) {
+			SPDLOG_WARN(
+				"agent ipc: rejecting oversized request (> {} bytes)",
+				kAgentIpcMaxRequestBytes);
+			(void)::send(cfd, "err too_large\n", 14, MSG_NOSIGNAL);
+			(void)::shutdown(cfd, SHUT_WR);
+			for (int i = 0;
+			     i < 16 &&
+			     ::recv(cfd, req_buf.data(), req_buf.size(),
+				    MSG_DONTWAIT) > 0;
+			     ++i) {
+			}
+			::close(cfd);
+			continue;
+		}
+		while (req_len > 0 &&
+		       (req_buf[req_len - 1] == '\n' ||
+			req_buf[req_len - 1] == '\r' ||
+			req_buf[req_len - 1] == '\0'))
+			--req_len;
+		req_buf[req_len] = '\0';
+		std::string_view req(req_buf.data(), req_len);
+		// Parse: "refresh <k=v;...>" or "detach" or "status".
+		std::array<char, 64> resp{};
+		int resp_len = 0;
+		auto format_rc = [&](const char *op, int rc) {
+			return rc == 0 ?
+				std::snprintf(resp.data(), resp.size(), "ok\n") :
+				std::snprintf(resp.data(), resp.size(),
+					      "err %s %d\n", op, rc);
+		};
+		try {
+			if (req.starts_with("refresh ")) {
+				resp_len = format_rc(
+					"refresh",
+					refresh_attach_session(
+						req_buf.data() +
+						std::strlen("refresh ")));
+			} else if (req == "detach") {
+				resp_len = format_rc("detach", perform_detach());
+			} else if (req == "status") {
+				uint64_t epoch = shm_holder.global_shared_memory
+							 .read_epoch_seq();
+				resp_len = epoch == BPFTIME_EPOCH_SEQ_MISSING ?
+					std::snprintf(resp.data(), resp.size(),
+						      "epoch_seq=missing\n") :
+					std::snprintf(
+						resp.data(), resp.size(),
+						"epoch_seq=%llu\n",
+						static_cast<unsigned long long>(
+							epoch));
+			} else {
+				resp_len = std::snprintf(
+					resp.data(), resp.size(), "unknown\n");
+			}
+		} catch (...) {
+			// Temporary guard until detach/refresh callees stop throwing.
+			resp_len = std::snprintf(resp.data(), resp.size(),
+						 "err exception\n");
+		}
+		if (resp_len > 0) {
+			const size_t send_len = std::min<size_t>(
+				static_cast<size_t>(resp_len), resp.size() - 1);
+			(void)::send(cfd, resp.data(), send_len, MSG_NOSIGNAL);
+		}
+		::close(cfd);
+	}
 }
 #endif
 
 static void start_agent_ipc_server_once()
 {
 #ifdef __linux__
-	std::call_once(agent_ipc_once, []() {
+	if (!injected_with_frida &&
+	    !get_agent_bootstrap_config().enable_agent_ipc)
+		return;
+	if (agent_ipc_started.exchange(true, std::memory_order_acq_rel))
+		return;
 		sockaddr_un addr {};
 		socklen_t len = 0;
-		if (!make_agent_ipc_addr(getpid(), addr, len)) {
+		if (!bpftime::make_agent_ipc_addr(getpid(), addr, len)) {
 			SPDLOG_WARN("agent ipc: unable to build socket address");
 			return;
 		}
@@ -252,111 +373,24 @@ static void start_agent_ipc_server_once()
 		}
 		agent_ipc_fd = fd;
 		agent_ipc_stop.store(false, std::memory_order_release);
-		agent_ipc_thread = std::thread([]() {
-			for (;;) {
-				if (agent_ipc_stop.load(std::memory_order_acquire))
-					return;
-				int cfd = ::accept4(agent_ipc_fd, nullptr, nullptr,
-						    SOCK_CLOEXEC);
-				if (cfd < 0) {
-					if (errno == EINTR)
-						continue;
-					usleep(10 * 1000);
-					continue;
-				}
-				// Basic auth: allow same uid or root.
-				struct ucred cred {};
-				socklen_t clen = sizeof(cred);
-				if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred,
-					       &clen) != 0) {
-					::close(cfd);
-					continue;
-				}
-				if (cred.uid != 0 && (uid_t)cred.uid != geteuid()) {
-					::close(cfd);
-					continue;
-				}
-				std::string req;
-				char buf[4096];
-				for (;;) {
-					ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-					if (n <= 0)
-						break;
-					req.append(buf, buf + n);
-					if (req.size() > (1 << 20))
-						break;
-				}
-				// Parse: "refresh <k=v;...>" or "detach" or "status".
-				auto trim = [](std::string &s) {
-					while (!s.empty() &&
-					       (s.back() == '\n' || s.back() == '\r' ||
-						s.back() == '\0'))
-						s.pop_back();
-				};
-				trim(req);
-				if (req.rfind("refresh ", 0) == 0) {
-					std::string arg = req.substr(strlen("refresh "));
-					int rc = refresh_attach_session(arg.c_str());
-					if (rc == 0) {
-						(void)::send(cfd, "ok\n", 3,
-							     MSG_NOSIGNAL);
-					} else {
-						std::string out =
-							"err refresh " +
-							std::to_string(rc) +
-							"\n";
-						(void)::send(cfd, out.data(),
-							     out.size(),
-							     MSG_NOSIGNAL);
-					}
-				} else if (req == "detach") {
-					int rc = perform_detach();
-					if (rc == 0) {
-						(void)::send(cfd, "ok\n", 3,
-							     MSG_NOSIGNAL);
-					} else {
-						std::string out =
-							"err detach " +
-							std::to_string(rc) +
-							"\n";
-						(void)::send(cfd, out.data(),
-							     out.size(),
-							     MSG_NOSIGNAL);
-					}
-				} else if (req == "status") {
-					uint64_t epoch =
-						shm_holder.global_shared_memory
-							.read_stable_epoch_seq();
-					std::string out;
-					if (epoch == BPFTIME_EPOCH_SEQ_MISSING) {
-						out = "epoch_seq=missing\n";
-					} else if (epoch ==
-						   BPFTIME_EPOCH_SEQ_UNSTABLE) {
-						out = "epoch_seq=unstable\n";
-					} else {
-						out = "epoch_seq=" +
-						      std::to_string(epoch) +
-						      "\n";
-					}
-					(void)::send(cfd, out.data(), out.size(),
-						     MSG_NOSIGNAL);
-				} else {
-					(void)::send(cfd, "unknown\n", 8, MSG_NOSIGNAL);
-				}
-				::close(cfd);
-			}
-		});
+		pthread_t tid{};
+		if (pthread_create(&tid, nullptr, agent_ipc_worker, nullptr) !=
+		    0) {
+			agent_ipc_stop.store(true, std::memory_order_release);
+			::close(fd);
+			agent_ipc_fd = -1;
+			return;
+		}
+		pthread_detach(tid);
 		std::atexit([]() {
 			agent_ipc_stop.store(true, std::memory_order_release);
 			if (agent_ipc_fd >= 0) {
 				::close(agent_ipc_fd);
 				agent_ipc_fd = -1;
 			}
-			if (agent_ipc_thread.joinable())
-				agent_ipc_thread.detach();
 		});
-		SPDLOG_INFO("agent ipc: listening (abstract) for pid {}", (int)getpid());
-	});
+		SPDLOG_INFO("agent ipc: listening (abstract) for pid {}",
+			    (int)getpid());
 #else
 	(void)0;
 #endif
@@ -365,19 +399,15 @@ static void start_agent_ipc_server_once()
 static int perform_detach()
 {
 	std::lock_guard<std::mutex> detach_guard(detach_mutex);
+	agent_session_attached = false;
+	agent_init_pid.store(0, std::memory_order_release);
+	attach_callback_suppression_scope suppress_callbacks;
 	if (!global_ctx_constructed.load(std::memory_order_acquire)) {
-		__atomic_store_n(&initialized, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&initialized, AGENT_UNINITIALIZED,
+				 __ATOMIC_SEQ_CST);
 		return 0;
 	}
 	SPDLOG_INFO("Detaching..");
-
-	// Stop auto-refresh first to avoid racing re-instantiation with teardown.
-	auto_refresh_epoch.fetch_add(1, std::memory_order_acq_rel);
-	{
-		std::lock_guard<std::mutex> guard(auto_refresh_thread_mutex);
-		if (auto_refresh_thread.joinable())
-			auto_refresh_thread.join();
-	}
 
 	// Detach all instantiated links so GPU code stops using loader-owned
 	// resources (CUDA IPC buffers) before the loader exits.
@@ -389,69 +419,72 @@ static int perform_detach()
 	// destroying the whole attach context (which may block inside driver
 	// teardown while kernels are still running).
 	ctx_holder.ctx.reset_instantiated_state();
+	if (detach_err >= 0) {
+		shm_holder.global_shared_memory.remove_pid_from_alive_agent_set(
+			getpid());
+	}
 	SPDLOG_DEBUG("Detaching done");
 	bpftime_logger_flush();
 	return detach_err < 0 ? detach_err : 0;
 }
 
-static void stop_auto_refresh_at_exit()
+static void stop_syscall_dispatch_at_exit() noexcept
 {
-	auto_refresh_epoch.fetch_add(1, std::memory_order_acq_rel);
-	std::lock_guard<std::mutex> guard(auto_refresh_thread_mutex);
-	if (auto_refresh_thread.joinable())
-		auto_refresh_thread.join();
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+	// dispatch_process_exit() is noexcept (callbacks catch internally).
+	auto *impl =
+		bpftime::attach::global_syscall_trace_attach_impl.load(
+			std::memory_order_acquire);
+	if (impl != nullptr)
+		impl->dispatch_process_exit();
+#endif
+	// libc and DSO teardown may issue mmap/munmap after the runtime shared
+	// memory has been destroyed. Stop dispatching BPF programs before those
+	// destructors run so their map helpers cannot access an unmapped manager.
+	reset_syscall_trace_global();
 }
 
-static void ensure_detach_worker_started()
+static void quiesce_agent_for_process_exit() noexcept
 {
-	bool expected = false;
-	if (!detach_thread_started.compare_exchange_strong(
-		    expected, true, std::memory_order_acq_rel,
-		    std::memory_order_acquire)) {
+	const int saved_errno = errno;
+	static std::atomic<bool> exit_quiesced{ false };
+	if (exit_quiesced.exchange(true, std::memory_order_acq_rel)) {
+		errno = saved_errno;
 		return;
 	}
-	int fds[2];
-#ifdef __linux__
-	if (pipe2(fds, O_CLOEXEC) != 0) {
-		SPDLOG_WARN("pipe2 failed, detach by SIGUSR1 will be disabled");
-		detach_thread_started.store(false, std::memory_order_release);
-		return;
+	bpftime::attach::process_attach_callbacks_suppressed.store(
+		true, std::memory_order_release);
+	stop_syscall_dispatch_at_exit();
+	if (global_ctx_constructed.load(std::memory_order_acquire) &&
+	    bpftime_global_shm_is_initialized()) {
+		shm_holder.global_shared_memory
+			.remove_pid_from_alive_agent_set(getpid());
 	}
-#else
-	if (pipe(fds) != 0) {
-		SPDLOG_WARN("pipe failed, detach by SIGUSR1 will be disabled");
-		detach_thread_started.store(false, std::memory_order_release);
-		return;
-	}
-#endif
-	detach_pipe_fds[0] = fds[0];
-	detach_pipe_fds[1] = fds[1];
-	std::thread([]() {
-		for (;;) {
-			uint8_t buf[16];
-			ssize_t n = read(detach_pipe_fds[0], buf, sizeof(buf));
-			if (n <= 0) {
-				return;
-			}
-			if (__atomic_load_n(&initialized, __ATOMIC_SEQ_CST) != 1) {
-				continue;
-			}
-			perform_detach();
-		}
-	}).detach();
+	__atomic_store_n(&initialized, AGENT_EXITING, __ATOMIC_SEQ_CST);
+	errno = saved_errno;
 }
 
 syscall_hooker_func_t orig_hooker;
 
+static void bpftime_agent_main_impl(const gchar *data,
+				    gboolean *stay_resident);
 extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident);
 
-extern "C" int bpftime_hooked_main(int argc, char **argv, char **envp)
+static void initialize_preloaded_agent()
 {
 	int stay_resident = 0;
 	injected_with_frida = false;
-	bpftime_agent_main("", &stay_resident);
-	int ret = orig_main_func(argc, argv, envp);
-	return ret;
+	bpftime_agent_main_impl("", &stay_resident);
+	if (std::atexit(quiesce_agent_for_process_exit) != 0)
+		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
+}
+
+extern "C" int bpftime_hooked_main(int argc, char **argv, char **envp)
+{
+	initialize_preloaded_agent();
+	int rc = orig_main_func(argc, argv, envp);
+	quiesce_agent_for_process_exit();
+	return rc;
 }
 
 extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
@@ -463,212 +496,22 @@ extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
 	orig_main_func = main;
 	using this_func_t = decltype(&__libc_start_main);
 	this_func_t orig = (this_func_t)dlsym(RTLD_NEXT, "__libc_start_main");
-
+	// musl sets its program-name symbol only in the libc entry below; use argv[0].
+	const char *argv0 = (argc > 0 && argv != nullptr) ? argv[0] : nullptr;
+	if (argv0 != nullptr) {
+		const char *slash = strrchr(argv0, '/');
+		argv0 = slash != nullptr ? slash + 1 : argv0;
+	}
+	if (agent::should_skip_agent_process(argv0))
+		return orig(main, argc, argv, init, fini, rtld_fini, stack_end);
 	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
 		    stack_end);
 }
-static void sig_handler_sigusr1_detach(int sig)
-{
-	(void)sig;
-	// Async-signal-safe: do not call spdlog / malloc / locks here.
-	auto_refresh_epoch.fetch_add(1, std::memory_order_acq_rel);
-	int fd = detach_pipe_fds[1];
-	if (fd >= 0) {
-		uint8_t one = 1;
-		ssize_t ignored = write(fd, &one, 1);
-		(void)ignored;
-	}
-}
-
-static int parse_auto_refresh_ms(const gchar *data)
-{
-	if (data == nullptr || data[0] == '\0')
-		return 0;
-	std::string_view sv(data);
-	// Simple "k=v" pairs separated by ';' or whitespace.
-	for (size_t pos = 0; pos < sv.size();) {
-		while (pos < sv.size() &&
-		       (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == ';'))
-			pos++;
-		if (pos >= sv.size())
-			break;
-		size_t end = pos;
-		while (end < sv.size() && sv[end] != ';' && sv[end] != ' ' &&
-		       sv[end] != '\t')
-			end++;
-		auto item = sv.substr(pos, end - pos);
-		pos = end;
-		auto eq = item.find('=');
-		if (eq == std::string_view::npos)
-			continue;
-		auto key = item.substr(0, eq);
-		auto val = item.substr(eq + 1);
-		if (key != "auto_refresh_ms")
-			continue;
-		int out = 0;
-		try {
-			out = std::stoi(std::string(val));
-		} catch (...) {
-			return 0;
-		}
-		if (out < 0)
-			return 0;
-		return out;
-	}
-	return 0;
-}
-
-static pid_t parse_loader_pid(const gchar *data)
-{
-	if (data == nullptr || data[0] == '\0')
-		return -1;
-	std::string_view sv(data);
-	// Simple "k=v" pairs separated by ';' or whitespace.
-	for (size_t pos = 0; pos < sv.size();) {
-		while (pos < sv.size() &&
-		       (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == ';'))
-			pos++;
-		if (pos >= sv.size())
-			break;
-		size_t end = pos;
-		while (end < sv.size() && sv[end] != ';' && sv[end] != ' ' &&
-		       sv[end] != '\t')
-			end++;
-		auto item = sv.substr(pos, end - pos);
-		pos = end;
-		auto eq = item.find('=');
-		if (eq == std::string_view::npos)
-			continue;
-		auto key = item.substr(0, eq);
-		auto val = item.substr(eq + 1);
-		if (key != "loader_pid")
-			continue;
-		try {
-			long long out = std::stoll(std::string(val));
-			if (out <= 0)
-				return -1;
-			if (out > std::numeric_limits<pid_t>::max())
-				return -1;
-			return (pid_t)out;
-		} catch (...) {
-			return -1;
-		}
-	}
-	return -1;
-}
-
-static bool parse_force_reinit(const gchar *data)
-{
-	if (data == nullptr || data[0] == '\0')
-		return false;
-	std::string_view sv(data);
-	for (size_t pos = 0; pos < sv.size();) {
-		while (pos < sv.size() &&
-		       (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == ';'))
-			pos++;
-		if (pos >= sv.size())
-			break;
-		size_t end = pos;
-		while (end < sv.size() && sv[end] != ';' && sv[end] != ' ' &&
-		       sv[end] != '\t')
-			end++;
-		auto item = sv.substr(pos, end - pos);
-		pos = end;
-		auto eq = item.find('=');
-		if (eq == std::string_view::npos)
-			continue;
-		auto key = item.substr(0, eq);
-		auto val = item.substr(eq + 1);
-		if (key != "force_reinit")
-			continue;
-		return val == "1" || val == "true" || val == "yes";
-	}
-	return false;
-}
-
-static int refresh_attach_session(const gchar *data)
-{
-	if (__atomic_load_n(&initialized, __ATOMIC_SEQ_CST) != 1) {
-		SPDLOG_WARN("agent_control: agent not initialized");
-		return -EINVAL;
-	}
-	if (!global_ctx_constructed.load(std::memory_order_acquire)) {
-		SPDLOG_WARN("agent_control: global ctx not constructed");
-		return -EINVAL;
-	}
-
-	std::lock_guard<std::mutex> guard(detach_mutex);
-	apply_injected_kv_overrides(data);
-	auto_refresh_epoch.fetch_add(1, std::memory_order_acq_rel);
-	{
-		std::lock_guard<std::mutex> tguard(auto_refresh_thread_mutex);
-		if (auto_refresh_thread.joinable())
-			auto_refresh_thread.join();
-	}
-	(void)ctx_holder.ctx.destroy_all_attach_links();
-	ctx_holder.ctx.reset_instantiated_state();
-
-	int res =
-		ctx_holder.ctx.init_attach_ctx_from_handlers(bpftime_get_runtime_config());
-	if (res != 0) {
-		SPDLOG_ERROR(
-			"agent_control: init_attach_ctx_from_handlers failed: {}",
-			res);
-		return res < 0 ? res : -EINVAL;
-	}
-
-	int auto_refresh_ms = parse_auto_refresh_ms(data);
-	pid_t loader_pid = parse_loader_pid(data);
-	if (auto_refresh_ms > 0) {
-		auto_refresh_loader_pid.store(loader_pid,
-					      std::memory_order_release);
-		SPDLOG_INFO("Starting auto-refresh thread ({} ms, loader_pid={})",
-			    auto_refresh_ms, (int)loader_pid);
-		uint64_t epoch =
-			auto_refresh_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-		std::lock_guard<std::mutex> tguard(auto_refresh_thread_mutex);
-		if (auto_refresh_thread.joinable())
-			auto_refresh_thread.join();
-		auto_refresh_thread = std::thread([auto_refresh_ms, epoch]() {
-			for (;;) {
-				if (auto_refresh_epoch.load(
-					    std::memory_order_acquire) != epoch) {
-					return;
-				}
-#if __linux__
-				pid_t lp = auto_refresh_loader_pid.load(
-					std::memory_order_acquire);
-				if (lp > 0) {
-					if (::kill(lp, 0) != 0 &&
-					    errno == ESRCH) {
-						SPDLOG_INFO(
-							"Auto-refresh: loader pid {} is gone; stopping",
-							(int)lp);
-						return;
-					}
-				}
-#endif
-				std::this_thread::sleep_for(
-					std::chrono::milliseconds(auto_refresh_ms));
-				try {
-					ctx_holder.ctx.init_attach_ctx_from_handlers(
-						bpftime_get_runtime_config());
-				} catch (const std::exception &ex) {
-					SPDLOG_DEBUG(
-						"Auto-refresh: init_attach_ctx_from_handlers failed: {}",
-						ex.what());
-				}
-			}
-		});
-		std::atexit(stop_auto_refresh_at_exit);
-	}
-
-	SPDLOG_INFO("Attach successfully");
-	start_agent_ipc_server_once();
-	return 0;
-}
-
-static void apply_injected_kv_overrides(const gchar *data)
+// Simple "k=v" pairs separated by ';', space or tab. Each pair is split at
+// the first '=' and passed to the callback in original order; a callback
+// returning false stops the iteration.
+template <typename Fn>
+static void for_each_kv(const gchar *data, Fn &&fn)
 {
 	if (data == nullptr || data[0] == '\0')
 		return;
@@ -688,21 +531,105 @@ static void apply_injected_kv_overrides(const gchar *data)
 		auto eq = item.find('=');
 		if (eq == std::string_view::npos)
 			continue;
-		auto key = item.substr(0, eq);
-		auto val = item.substr(eq + 1);
-		if (key == "cuda_late_ptx_dir") {
-			std::string v(val);
-			setenv("BPFTIME_CUDA_LATE_PTX_DIR", v.c_str(), 1);
-			SPDLOG_INFO("bpftime-agent: BPFTIME_CUDA_LATE_PTX_DIR={}",
-				    v);
-		} else if (key == "cuda_disable_cuobjdump") {
-			std::string v(val);
-			setenv("BPFTIME_CUDA_DISABLE_CUOBJDUMP", v.c_str(), 1);
-			SPDLOG_INFO(
-				"bpftime-agent: BPFTIME_CUDA_DISABLE_CUOBJDUMP={}",
-				v);
-		}
+		if (!fn(item.substr(0, eq), item.substr(eq + 1)))
+			return;
 	}
+}
+
+static bool parse_force_reinit(const gchar *data)
+{
+	bool result = false;
+	for_each_kv(data, [&](std::string_view key,
+			      std::string_view val) -> bool {
+		if (key != "force_reinit")
+			return true;
+		result = val == "1" || val == "true" || val == "yes";
+		return false;
+	});
+	return result;
+}
+
+static int refresh_attach_session(const gchar *data)
+{
+	if (__atomic_load_n(&initialized, __ATOMIC_SEQ_CST) != AGENT_READY) {
+		SPDLOG_WARN("agent_control: agent not initialized");
+		return -EINVAL;
+	}
+	if (!global_ctx_constructed.load(std::memory_order_acquire)) {
+		SPDLOG_WARN("agent_control: global ctx not constructed");
+		return -EINVAL;
+	}
+
+	std::lock_guard<std::mutex> guard(detach_mutex);
+	shm_lifecycle_lock shm_lock(get_global_shm_name(), true);
+	if (!shm_lock.owns_lock()) {
+		SPDLOG_WARN("agent_control: SHM lifecycle lock busy");
+		return -EAGAIN;
+	}
+	agent_loader_scope loader_scope;
+	agent_session_attached = false;
+	agent_init_pid.store(0, std::memory_order_release);
+	attach_callback_suppression_scope suppress_callbacks;
+	apply_injected_kv_overrides(data);
+	(void)ctx_holder.ctx.destroy_all_attach_links();
+	ctx_holder.ctx.reset_instantiated_state();
+
+	bpftime_set_probe_read_window_config(bpftime_get_runtime_config());
+	int failed_handlers = 0;
+	int res = ctx_holder.ctx.init_attach_ctx_from_handlers(
+		bpftime_get_runtime_config(), &failed_handlers);
+	if (res != 0) {
+		SPDLOG_ERROR(
+			"agent_control: init_attach_ctx_from_handlers failed: {}",
+			res);
+		return res < 0 ? res : -EINVAL;
+	}
+	if (!shm_holder.global_shared_memory.add_pid_into_alive_agent_set(
+		    getpid())) {
+		SPDLOG_ERROR("agent_control: unable to record alive agent pid");
+		(void)ctx_holder.ctx.destroy_all_attach_links();
+		ctx_holder.ctx.reset_instantiated_state();
+		return -EAGAIN;
+	}
+
+	agent_session_attached = true;
+	agent_init_pid.store(getpid(), std::memory_order_release);
+
+	if (failed_handlers > 0) {
+		SPDLOG_WARN(
+			"Attach finished with {} handler(s) not instantiated",
+			failed_handlers);
+	} else {
+		SPDLOG_INFO("Attach successfully");
+	}
+	start_agent_ipc_server_once();
+	return 0;
+}
+
+static void apply_injected_kv_overrides(const gchar *data)
+{
+	for_each_kv(data, [](std::string_view key,
+			     std::string_view val) -> bool {
+		const char *env_name = nullptr;
+		if (key == "cuda_late_ptx_dir")
+			env_name = "BPFTIME_CUDA_LATE_PTX_DIR";
+		else if (key == "cuda_disable_cuobjdump")
+			env_name = "BPFTIME_CUDA_DISABLE_CUOBJDUMP";
+		if (env_name == nullptr)
+			return true;
+		constexpr size_t kMaxOverrideValueBytes = 4096;
+		if (val.size() >= kMaxOverrideValueBytes) {
+			SPDLOG_WARN(
+				"bpftime-agent: ignoring oversized override for {} ({} bytes >= {})",
+				env_name, val.size(), kMaxOverrideValueBytes);
+			return true;
+		}
+		std::array<char, kMaxOverrideValueBytes> buf{};
+		std::memcpy(buf.data(), val.data(), val.size());
+		setenv(env_name, buf.data(), 1);
+		SPDLOG_INFO("bpftime-agent: {}={}", env_name, buf.data());
+		return true;
+	});
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -717,314 +644,364 @@ void **(*original___cudaRegisterFatBinary)(void *) = nullptr;
 
 extern "C" void **__cudaRegisterFatBinary(void *fatbin)
 {
-	try {
-		auto orig = try_get_original_func("__cudaRegisterFatBinary",
-						 original___cudaRegisterFatBinary);
-		// We have to register llvmbpf manually, since this function
-		// (__cudaRegisterFatBinary) might be called before llvm is registered
-		bpftime::vm::compat::llvm::register_llvm_vm_factory();
-		return orig(fatbin);
-	} catch (const std::exception &ex) {
-		fprintf(stderr,
-			"bpftime-agent: __cudaRegisterFatBinary wrapper failed: %s\n",
-			ex.what());
-	} catch (...) {
-		fprintf(stderr,
-			"bpftime-agent: __cudaRegisterFatBinary wrapper failed: unknown error\n");
-	}
-	return nullptr;
+	auto orig = try_get_original_func("__cudaRegisterFatBinary",
+					  original___cudaRegisterFatBinary);
+	if (orig == nullptr)
+		return nullptr;
+	// We have to register llvmbpf manually, since this function
+	// (__cudaRegisterFatBinary) might be called before llvm is registered
+	bpftime::vm::compat::llvm::register_llvm_vm_factory();
+	return orig(fatbin);
 }
 #endif
-extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
+template <typename PrivData>
+static std::unique_ptr<attach_private_data>
+make_attach_private_data(const std::string_view &sv, int &err)
 {
+	std::unique_ptr<attach_private_data> priv_data =
+		std::make_unique<PrivData>();
+	if (int e = priv_data->initialize_from_string(sv); e < 0) {
+		err = e;
+		return {};
+	}
+	return priv_data;
+}
+
+static void bpftime_agent_main_impl(const gchar *data,
+				    gboolean *stay_resident)
+{
+	const pid_t current_init_pid =
+		agent_init_pid.load(std::memory_order_acquire);
+	if (current_init_pid != 0 && getpid() != current_init_pid) {
+		*stay_resident = FALSE;
+		return;
+	}
+	if (agent::should_skip_agent_process()) {
+		*stay_resident = FALSE;
+		return;
+	}
+	agent_init_pid.store(getpid(), std::memory_order_release);
+	agent_loader_scope loader_scope;
+	install_agent_bootstrap_logger();
+	bool force_reinit = false;
+	bool recorded_alive_pid = false;
+	bool ctx_constructed = false;
+	bool claimed_initialization = false;
+	auto init_fail = [&]() noexcept {
+		if (!claimed_initialization)
+			return;
+		reset_syscall_trace_global();
+		if (ctx_constructed) {
+			// ~bpf_attach_ctx() is noexcept (watcher handled internally).
+			ctx_holder.destroy();
+			ctx_constructed = false;
+		}
+		global_ctx_constructed.store(false, std::memory_order_release);
+		agent_init_pid.store(0, std::memory_order_release);
+		if (recorded_alive_pid) {
+			shm_holder.global_shared_memory
+				.remove_pid_from_alive_agent_set(getpid());
+			recorded_alive_pid = false;
+		}
+		__atomic_store_n(&initialized, AGENT_UNINITIALIZED,
+				 __ATOMIC_SEQ_CST);
+	};
+	// Temporary outer boundary until SHM open and attach backends stop throwing.
 	try {
 #ifdef __linux__
-			// If an agent IPC server is already present in this process,
-			// refresh it instead of initializing a new copy.
-			if (try_forward_to_existing_agent(data)) {
-				*stay_resident = FALSE;
-				return;
-			}
+		// If an agent IPC server is already present in this process,
+		// refresh it instead of initializing a new copy.
+		if (try_forward_to_existing_agent(data)) {
+			*stay_resident = FALSE;
+			return;
+		}
 #endif
-			// If another copy of the agent is already present in this
-			// process (Frida commonly loads via anonymous fd paths), delegate
-			// to it instead of initializing a new copy.
-			if (auto existing = find_other_loaded_agent_control();
-			    existing) {
-				existing(data);
-				*stay_resident = FALSE;
-				return;
-			}
+		// If another copy of the agent is already present in this
+		// process (Frida commonly loads via anonymous fd paths), delegate
+		// to it instead of initializing a new copy.
+		if (auto existing = find_other_loaded_agent_control();
+		    existing) {
+			existing(data);
+			*stay_resident = FALSE;
+			return;
+		}
 
-			bool force_reinit = parse_force_reinit(data);
-			bool recorded_alive_pid = false;
-			bool ctx_constructed = false;
-			auto init_fail = [&]() {
-				if (ctx_constructed) {
-					ctx_holder.destroy();
-					ctx_constructed = false;
-				}
-				global_ctx_constructed.store(false,
-							     std::memory_order_release);
-				if (recorded_alive_pid) {
-					shm_holder.global_shared_memory
-						.remove_pid_from_alive_agent_set(
-							getpid());
-					recorded_alive_pid = false;
-				}
-				__atomic_store_n(&initialized, 0,
-						 __ATOMIC_SEQ_CST);
-			};
-			{
-				int expected = 0;
-				if (!__atomic_compare_exchange_n(
-					    &initialized, &expected, 1, false,
-					    __ATOMIC_SEQ_CST,
-					    __ATOMIC_SEQ_CST)) {
-					if (!force_reinit) {
-						SPDLOG_INFO(
-							"Agent already initialized, skipping re-initializing..");
-						start_agent_ipc_server_once();
-						return;
-					}
-					SPDLOG_INFO(
-						"Agent already initialized; force_reinit=1, refreshing attach session..");
-					(void)refresh_attach_session(data);
-					*stay_resident = TRUE;
+		force_reinit = parse_force_reinit(data);
+		{
+			int expected = AGENT_UNINITIALIZED;
+			if (!__atomic_compare_exchange_n(
+				    &initialized, &expected, AGENT_INITIALIZING,
+				    false, __ATOMIC_SEQ_CST,
+				    __ATOMIC_SEQ_CST)) {
+				if (expected != AGENT_READY) {
+					*stay_resident = FALSE;
 					return;
 				}
-			}
-
-			SPDLOG_DEBUG("Entered bpftime_agent_main");
-			SPDLOG_DEBUG("Registering signal handler");
-
-			srand(std::random_device()());
-			// We use SIGUSR1 to indicate the detaching.
-			ensure_detach_worker_started();
-			signal(SIGUSR1, sig_handler_sigusr1_detach);
-
-			// SHM can race with the loader process; retry a bit to avoid
-			// flakiness in "spawn loader then inject agent" workflows.
-			std::string last_err;
-			bool shm_ok = false;
-			for (int attempt = 0; attempt < 60; attempt++) {
-				try {
-					bpftime_initialize_global_shm(
-						shm_open_type::SHM_OPEN_ONLY);
-					shm_ok = true;
-					break;
-				} catch (const std::exception &ex) {
-					last_err = ex.what();
-					std::this_thread::sleep_for(
-						std::chrono::milliseconds(
-							50));
+				if (!force_reinit) {
+					SPDLOG_INFO(
+						"Agent already initialized, skipping re-initializing..");
+					start_agent_ipc_server_once();
+					return;
 				}
-			}
-			if (!shm_ok) {
-				SPDLOG_ERROR(
-					"Unable to initialize shared memory: {}",
-					last_err);
-				init_fail();
+				SPDLOG_INFO(
+					"Agent already initialized; force_reinit=1, refreshing attach session..");
+				(void)refresh_attach_session(data);
+				*stay_resident = TRUE;
 				return;
 			}
-			auto &runtime_config = bpftime_get_runtime_config();
-			bpftime_set_logger(std::string(
-				runtime_config.get_logger_output_path()));
-			apply_injected_kv_overrides(data);
-			// Only agents injected through frida could be detached.
-			if (injected_with_frida) {
-				// Record the pid
-				shm_holder.global_shared_memory
-					.add_pid_into_alive_agent_set(getpid());
-				recorded_alive_pid = true;
-			}
-			ctx_holder.init();
-			ctx_constructed = true;
-			global_ctx_constructed.store(
-				true, std::memory_order_release);
+			claimed_initialization = true;
+		}
+
+		SPDLOG_DEBUG("Entered bpftime_agent_main");
+
+		// Never block in preload init: fail open on unavailable SHM.
+		std::optional<shm_lifecycle_lock> shm_lock(
+			std::in_place, get_global_shm_name(), true);
+		if (!shm_lock->owns_lock())
+			return init_fail();
+		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+		auto &runtime_config = bpftime_get_runtime_config();
+		bpftime_set_probe_read_window_config(runtime_config);
+		const char *shm_logger =
+			runtime_config.get_logger_output_path();
+		const char *env_logger =
+			get_agent_bootstrap_config().has_log_output ?
+				get_agent_bootstrap_config().log_output :
+				nullptr;
+		if (strcmp(shm_logger, "console") != 0 || injected_with_frida ||
+		    (env_logger != nullptr &&
+		     strcmp(env_logger, "console") == 0)) {
+			bpftime_set_logger(shm_logger);
+		}
+		apply_injected_kv_overrides(data);
+		ctx_holder.init();
+		ctx_constructed = true;
+		global_ctx_constructed.store(true, std::memory_order_release);
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
-			// Register syscall trace impl
-			auto syscall_trace_impl =
-				std::make_unique<syscall_trace_attach_impl>();
-			syscall_trace_impl->set_original_syscall_function(
-				orig_hooker);
-			syscall_trace_impl->set_to_global();
-			ctx_holder.ctx.register_attach_impl(
-				{ ATTACH_SYSCALL_TRACE },
-				std::move(syscall_trace_impl),
-				[](const std::string_view &sv, int &err) {
-					std::unique_ptr<attach_private_data>
-						priv_data =
-							std::make_unique<
-								syscall_trace_attach_private_data>();
-					if (int e =
-						    priv_data->initialize_from_string(
-							    sv);
-					    e < 0) {
-						err = e;
-						return std::unique_ptr<
-							attach_private_data>();
-					}
-					return priv_data;
-				});
+		// Register syscall trace impl
+		auto syscall_trace_impl =
+			std::make_unique<syscall_trace_attach_impl>();
+		syscall_trace_impl->set_original_syscall_function(orig_hooker);
+		auto *syscall_trace_impl_ptr = syscall_trace_impl.get();
+		ctx_holder.ctx.register_attach_impl(
+			{ ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
+			  ATTACH_SYSCALL_KRETPROBE },
+			std::move(syscall_trace_impl),
+			make_attach_private_data<
+				syscall_trace_attach_private_data>);
 #endif
-			// Register uprobe attach impl
-			ctx_holder.ctx.register_attach_impl(
-				{ ATTACH_UPROBE, ATTACH_URETPROBE,
-				  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
-				std::make_unique<attach::frida_attach_impl>(),
-				[](const std::string_view &sv, int &err) {
-					std::unique_ptr<attach_private_data>
-						priv_data =
-							std::make_unique<
-								frida_attach_private_data>();
-					if (int e =
-						    priv_data->initialize_from_string(
-							    sv);
-					    e < 0) {
-						err = e;
-						return std::unique_ptr<
-							attach_private_data>();
-					}
-					return priv_data;
-				});
+		// Register uprobe attach impl
+#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
+		SPDLOG_INFO("Using the trap (breakpoint) uprobe backend");
+		ctx_holder.ctx.register_attach_impl(
+			{ trap::ATTACH_UPROBE, trap::ATTACH_URETPROBE,
+			  trap::ATTACH_UPROBE_OVERRIDE, trap::ATTACH_UREPLACE },
+			std::make_unique<trap::trap_attach_impl>(),
+			make_attach_private_data<
+				trap::trap_attach_private_data>);
+#elif BPFTIME_HAVE_FRIDA_ATTACH
+		ctx_holder.ctx.register_attach_impl(
+			{ ATTACH_UPROBE, ATTACH_URETPROBE,
+			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
+			std::make_unique<attach::frida_attach_impl>(
+				runtime_config.enable_frida_fuzzy_backtracer),
+			make_attach_private_data<frida_attach_private_data>);
+#else
+		SPDLOG_WARN("No uprobe attach backend available");
+#endif
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-			// Register cuda attach impl
-			ctx_holder.ctx.register_attach_impl(
-				{ ATTACH_CUDA_PROBE, ATTACH_CUDA_RETPROBE },
-				std::make_unique<attach::nv_attach_impl>(),
-				[](const std::string_view &sv, int &err) {
-					std::unique_ptr<attach_private_data>
-						priv_data =
-							std::make_unique<
-								nv_attach_private_data>();
-					if (int e =
-						    priv_data->initialize_from_string(
-							    sv);
-					    e < 0) {
-						err = e;
-						return std::unique_ptr<
-							attach_private_data>();
-					}
-					return priv_data;
-				});
+		// Register cuda attach impl
+		ctx_holder.ctx.register_attach_impl(
+			{ ATTACH_CUDA_PROBE, ATTACH_CUDA_RETPROBE },
+			std::make_unique<attach::nv_attach_impl>(),
+			make_attach_private_data<nv_attach_private_data>);
 #endif
-			SPDLOG_INFO("Initializing agent..");
-			/* We don't want our library to be unloaded after we return. */
-			*stay_resident = TRUE;
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+		ctx_holder.ctx.register_attach_impl(
+			{ ATTACH_ROCM_PROBE_AND_RETPROBE },
+			std::make_unique<attach::rocm_attach_impl>(),
+			make_attach_private_data<rocm_attach_private_data>);
+#endif
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+		syscall_trace_impl_ptr->set_to_global();
+#endif
+		SPDLOG_INFO("Initializing agent..");
 
-			setenv("BPFTIME_USED", "1", 0);
-			SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
-			try {
-				int res = ctx_holder.ctx
-						  .init_attach_ctx_from_handlers(
-							  runtime_config);
-				if (res != 0) {
-					SPDLOG_INFO(
-						"Failed to initialize attach context, exiting..");
-					init_fail();
-					return;
-				}
-			} catch (const std::exception &ex) {
-				SPDLOG_ERROR(
-					"Unable to instantiate handlers: {}",
-					ex.what());
+		int failed_handlers = 0;
+		{
+			attach_callback_suppression_scope suppress_callbacks;
+			int res = ctx_holder.ctx.init_attach_ctx_from_handlers(
+				runtime_config, &failed_handlers);
+			if (res != 0) {
+				SPDLOG_INFO(
+					"Failed to initialize attach context, exiting..");
 				init_fail();
 				return;
 			}
-
-			// Start IPC control plane for repeat attach/refresh (used by
-			// `bpftime trace`).
-			start_agent_ipc_server_once();
-
-			int auto_refresh_ms = parse_auto_refresh_ms(data);
-			pid_t loader_pid = parse_loader_pid(data);
-			if (auto_refresh_ms > 0) {
-				auto_refresh_loader_pid.store(
-					loader_pid,
-					std::memory_order_release);
-				SPDLOG_INFO(
-					"Starting auto-refresh thread ({} ms, loader_pid={})",
-					auto_refresh_ms, (int)loader_pid);
-				uint64_t epoch =
-					auto_refresh_epoch.fetch_add(
-						1, std::memory_order_acq_rel) +
-					1;
-				std::lock_guard<std::mutex> guard(
-					auto_refresh_thread_mutex);
-				if (auto_refresh_thread.joinable())
-					auto_refresh_thread.join();
-				auto_refresh_thread = std::thread(
-					[auto_refresh_ms, epoch]() {
-						for (;;) {
-							if (auto_refresh_epoch.load(
-								    std::memory_order_acquire) !=
-							    epoch) {
-								return;
-							}
-#if __linux__
-							pid_t lp =
-								auto_refresh_loader_pid.load(
-									std::memory_order_acquire);
-							if (lp > 0) {
-								if (::kill(lp, 0) != 0 &&
-								    errno == ESRCH) {
-									SPDLOG_INFO(
-										"Auto-refresh: loader pid {} is gone; stopping",
-										(int)lp);
-									return;
-								}
-							}
-#endif
-							std::this_thread::sleep_for(
-								std::chrono::milliseconds(
-									auto_refresh_ms));
-							try {
-								ctx_holder.ctx
-									.init_attach_ctx_from_handlers(
-										bpftime_get_runtime_config());
-							} catch (const std::exception &ex) {
-								SPDLOG_DEBUG(
-									"Auto-refresh: init_attach_ctx_from_handlers failed: {}",
-									ex.what());
-							}
-						}
-					});
-				std::atexit(stop_auto_refresh_at_exit);
-			}
-
-			SPDLOG_INFO("Attach successfully");
-		} catch (const std::exception &ex) {
-			fprintf(stderr,
-				"bpftime-agent: bpftime_agent_main failed: %s\n",
-				ex.what());
-			__atomic_store_n(&initialized, 0, __ATOMIC_SEQ_CST);
-	} catch (...) {
-			fprintf(stderr,
-				"bpftime-agent: bpftime_agent_main failed: unknown error\n");
-			__atomic_store_n(&initialized, 0, __ATOMIC_SEQ_CST);
 		}
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+		syscall_trace_impl_ptr->dispatch_process_exec();
+#endif
+
+		if (!shm_holder.global_shared_memory
+			     .add_pid_into_alive_agent_set(getpid())) {
+			SPDLOG_ERROR("Unable to record alive agent pid");
+			init_fail();
+			return;
+		}
+		recorded_alive_pid = true;
+		shm_lock.reset();
+		start_agent_ipc_server_once();
+		std::atexit(quiesce_agent_for_process_exit);
+		/* We don't want our library to be unloaded after we return. */
+		*stay_resident = TRUE;
+		setenv("BPFTIME_USED", "1", 0);
+		{
+			std::lock_guard<std::mutex> guard(detach_mutex);
+			agent_session_attached = true;
+			agent_init_pid.store(getpid(),
+					     std::memory_order_release);
+		}
+		__atomic_store_n(&initialized, AGENT_READY, __ATOMIC_SEQ_CST);
+		SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
+		if (failed_handlers > 0) {
+			SPDLOG_WARN(
+				"Attach finished with {} handler(s) not instantiated",
+				failed_handlers);
+		} else {
+			SPDLOG_INFO("Attach successfully");
+		}
+	} catch (...) {
+		init_fail();
+	}
 }
+
+extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
+{
+	injected_with_frida = true;
+	bpftime_agent_main_impl(data, stay_resident);
+}
+
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+static bool initialize_rocm_agent() noexcept
+{
+	injected_with_frida = false;
+	// This path shares normal agent initialization, but must not initialize
+	// HIP/HSA or replace host signal handlers during SDK registration.
+	if (__atomic_load_n(&initialized, __ATOMIC_SEQ_CST) == AGENT_UNINITIALIZED) {
+		gboolean resident = FALSE;
+		bpftime_agent_main_impl("", &resident);
+	}
+	return __atomic_load_n(&initialized, __ATOMIC_SEQ_CST) == AGENT_READY;
+}
+
+static void finalize_rocm_agent() noexcept
+{
+	// perform_detach() still allocates while collecting links; this finalizer
+	// is noexcept, so swallow the failure instead of terminating the host.
+	try {
+		(void)perform_detach();
+	} catch (...) {
+	}
+}
+
+extern "C" __attribute__((visibility("default")))
+rocprofiler_tool_configure_result_t *
+rocprofiler_configure(uint32_t version, const char *, uint32_t,
+		      rocprofiler_client_id_t *client)
+{
+	// Exporting the entry point must not turn ordinary LD_PRELOAD starts
+	// into profiler sessions. The CLI sets this only for start --rocm.
+	const char *enabled = getenv("BPFTIME_ROCM_ATTACH");
+	if (!enabled || strcmp(enabled, "1") != 0)
+		return nullptr;
+	install_agent_bootstrap_logger();
+	return configure_rocm_profiler(version, client, initialize_rocm_agent,
+				       finalize_rocm_agent);
+}
+#endif
+
+#ifdef __linux__
+extern "C" __attribute__((visibility("default"))) void *
+dlopen(const char *filename, int flags)
+{
+	using dlopen_fn_t = void *(*)(const char *, int);
+	static std::atomic<dlopen_fn_t> real_dlopen_cache{ nullptr };
+	dlopen_fn_t real_dlopen =
+		real_dlopen_cache.load(std::memory_order_acquire);
+	if (!real_dlopen) {
+		real_dlopen = reinterpret_cast<dlopen_fn_t>(
+			dlsym(RTLD_NEXT, "dlopen"));
+		if (!real_dlopen)
+			return nullptr;
+		real_dlopen_cache.store(real_dlopen, std::memory_order_release);
+	}
+	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
+	if (init_pid == 0 || getpid() != init_pid)
+		return real_dlopen(filename, flags);
+	const int depth_before = agent_loader_reentry_depth;
+	agent_loader_scope loader_scope;
+	void *handle = real_dlopen(filename, flags);
+	const int saved_errno = errno;
+	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
+	    getpid() == init_pid &&
+	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
+	    global_ctx_constructed.load(std::memory_order_acquire)) {
+		try {
+			std::unique_lock<std::mutex> lock(detach_mutex,
+							  std::try_to_lock);
+			if (lock.owns_lock() && agent_session_attached) {
+				attach_callback_suppression_scope suppress;
+				(void)ctx_holder.ctx
+					.attach_uninstantiated_handlers(
+						bpftime_get_runtime_config());
+			}
+		} catch (...) {
+		}
+	}
+	errno = saved_errno;
+	return handle;
+}
+#endif
 
 // using definition for libbpf for syscall issues
 // maybe should separate libbpf and kernel features separately
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 extern "C" int64_t syscall_callback(int64_t sys_nr, int64_t arg1, int64_t arg2,
 				    int64_t arg3, int64_t arg4, int64_t arg5,
-				    int64_t arg6)
+				    int64_t arg6, int64_t user_ip,
+				    int64_t user_sp, int64_t user_bp)
 {
-	return bpftime::attach::global_syscall_trace_attach_impl.value()
-		->dispatch_syscall(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6);
+	// dispatch_syscall() is noexcept (per-callback internal catch, atomics only).
+	auto *impl =
+		bpftime::attach::global_syscall_trace_attach_impl.load(
+			std::memory_order_acquire);
+	if (impl != nullptr) {
+		return impl->dispatch_syscall(
+			sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
+			user_ip, user_sp, user_bp);
+	}
+	if (orig_hooker != nullptr)
+		return orig_hooker(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
+				   user_ip, user_sp, user_bp);
+	return -ENOSYS;
 }
 
 extern "C" void
 _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *hooker)
 {
+	if (hooker == nullptr)
+		return;
+	// Text-transformer entrypoint: a rejected process keeps its original
+	// hook and must not log either, since the bootstrap logger never ran.
+	if (agent::should_skip_agent_process())
+		return;
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;
-	gboolean val;
-	bpftime_agent_main("", &val);
+	gboolean val = FALSE;
+	// bpftime_agent_main_impl() fails open internally and never throws.
+	bpftime_agent_main_impl("", &val);
 	SPDLOG_INFO("Agent syscall trace setup exiting..");
 }
 #endif

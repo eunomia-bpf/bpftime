@@ -3,85 +3,38 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include <boost/interprocess/interprocess_fwd.hpp>
-#include <boost/interprocess/smart_ptr/shared_ptr.hpp>
-#include <boost/interprocess/sync/interprocess_mutex.hpp>
-#include <boost/interprocess/sync/interprocess_sharable_mutex.hpp>
-#include <boost/interprocess/sync/scoped_lock.hpp>
-#include <boost/interprocess/sync/sharable_lock.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
-#include <pthread.h>
+#include <cerrno>
+#include <cstdint>
 #include <spdlog/spdlog.h>
-#include <stdexcept>
+#include <unistd.h>
 #if __APPLE__
 #include "bpftime_epoll.h"
 #endif
 
-enum {
-	BPF_RINGBUF_BUSY_BIT = 2147483648,
-	BPF_RINGBUF_DISCARD_BIT = 1073741824,
+enum : uint32_t {
+	BPF_RINGBUF_BUSY_BIT = 1U << 31,
+	BPF_RINGBUF_DISCARD_BIT = 1U << 30,
 	BPF_RINGBUF_HDR_SZ = 8,
 };
 
-static inline int roundup_len(__u32 len)
+static inline uint32_t roundup_len(uint32_t len) noexcept
 {
 	len <<= 2;
 	len >>= 2;
 	len += BPF_RINGBUF_HDR_SZ;
-	return (len + 7) / 8 * 8;
+	return (len + 7) & ~7U;
 }
 
-#define READ_ONCE_UL(x) (*(volatile unsigned long *)&x)
-#define WRITE_ONCE_UL(x, v) (*(volatile unsigned long *)&x) = (v)
-#define READ_ONCE_I(x) (*(volatile int *)&x)
-#define WRITE_ONCE_I(x, v) (*(volatile int *)&x) = (v)
+template <typename T> static inline T smp_load_acquire(const T *p) noexcept
+{
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
 
-#if defined(__x86_64__)
-#define barrier() asm volatile("" ::: "memory")
-#define smp_store_release_ul(p, v)                                             \
-	do {                                                                   \
-		barrier();                                                     \
-		WRITE_ONCE_UL(*p, v);                                          \
-	} while (0)
-
-#define smp_load_acquire_ul(p)                                                 \
-	({                                                                     \
-		unsigned long ___p = READ_ONCE_UL(*p);                         \
-		barrier();                                                     \
-		___p;                                                          \
-	})
-
-#define smp_load_acquire_i(p)                                                  \
-	({                                                                     \
-		int ___p = READ_ONCE_I(*p);                                    \
-		barrier();                                                     \
-		___p;                                                          \
-	})
-
-#elif defined(__aarch64__)
-// https://github.com/torvalds/linux/blob/master/tools/arch/arm64/include/asm/barrier.h
-#define smp_store_release_ul(p, v)                                             \
-	do {                                                                   \
-		asm volatile("stlr %1, %0" : "=Q"(*p) : "r"(v) : "memory");    \
-	} while (0)
-#define smp_load_acquire_ul(p)                                                 \
-	({                                                                     \
-		unsigned long ___p;                                            \
-		asm volatile("ldar %0, %1" : "=r"(___p) : "Q"(*p) : "memory"); \
-		___p;                                                          \
-	})
-#define smp_load_acquire_i(p)                                                  \
-	({                                                                     \
-		int ___p;                                                      \
-		asm volatile("ldar %w0, %1"                                    \
-			     : "=r"(___p)                                      \
-			     : "Q"(*p)                                         \
-			     : "memory");                                      \
-		___p;                                                          \
-	})
-#else
-#error Only supports x86_64 and aarch64
-#endif
+template <typename T> static inline void smp_store_release(T *p, T v) noexcept
+{
+	__atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
 
 namespace bpftime
 {
@@ -119,120 +72,63 @@ int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 	return -1;
 }
 
-ringbuf_map_impl::ringbuf_map_impl(
-	uint32_t max_ent, boost::interprocess::managed_shared_memory &memory)
-	: ringbuf_impl(boost::interprocess::make_managed_shared_ptr(
-		  memory.construct<ringbuf>(
-			  boost::interprocess::anonymous_instance)(max_ent,
-								   memory),
-		  memory))
-{
-}
-ringbuf_weak_ptr ringbuf_map_impl::create_impl_weak_ptr()
-{
-	return ringbuf_weak_ptr(ringbuf_impl);
-}
-ringbuf_shared_ptr ringbuf_map_impl::create_impl_shared_ptr()
-{
-	return ringbuf_impl;
-}
-void *ringbuf_map_impl::get_consumer_page() const
-{
-	return ringbuf_impl->consumer_pos.get();
-}
-void *ringbuf_map_impl::get_producer_page() const
-{
-	return ringbuf_impl->producer_pos.get();
-}
-
-void *ringbuf_map_impl::reserve(size_t size, int self_fd)
-{
-	return ringbuf_impl->reserve(size, self_fd);
-}
-void ringbuf_map_impl::submit(const void *sample, bool discard)
-{
-	return ringbuf_impl->submit(sample, discard);
-}
-
 ringbuf::ringbuf(uint32_t max_ent,
 		 boost::interprocess::managed_shared_memory &memory)
 	: max_ent(max_ent),
-	  raw_buffer(boost::interprocess::make_managed_unique_ptr(
-		  memory.construct<buf_vec>(
-			  boost::interprocess::anonymous_instance)(
-			  getpagesize() * 2 + max_ent * 2,
-			  vec_allocator(memory.get_segment_manager())),
-		  memory))
+	  raw_buffer(static_cast<size_t>(getpagesize()) * 2 +
+			     static_cast<size_t>(max_ent) * 2,
+		     vec_allocator(memory.get_segment_manager()))
 {
-	const auto page_size = getpagesize();
-
-	if ((size_t)page_size < sizeof(unsigned long)) {
-		throw std::runtime_error(
-			"Page size is expected to be greater than sizeof(unsigned long)");
-	}
-	consumer_pos = (unsigned long *)(uintptr_t)(&((*raw_buffer)[0]));
+	const auto page_size = static_cast<size_t>(getpagesize());
+	consumer_pos = reinterpret_cast<unsigned long *>(&raw_buffer[0]);
 	producer_pos =
-		(unsigned long *)(uintptr_t)(&((*raw_buffer)[page_size]));
-	data = (uint8_t *)(uintptr_t)(&((*raw_buffer)[page_size * 2]));
-	pthread_spin_init(&this->reserve_spin_lock, 1);
+		reinterpret_cast<unsigned long *>(&raw_buffer[page_size]);
+	data = reinterpret_cast<uint8_t *>(&raw_buffer[page_size * 2]);
 }
 
 int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
 {
-	int *len_ptr, len, err;
-	/* 64-bit to avoid overflow in case of extreme application behavior */
 	int64_t cnt = 0;
-	unsigned long cons_pos, prod_pos;
+	unsigned long cons_pos = smp_load_acquire(consumer_pos.get());
 	bool got_new_data;
-	void *sample;
-
-	cons_pos = smp_load_acquire_ul(consumer_pos.get());
 	do {
 		got_new_data = false;
-		prod_pos = smp_load_acquire_ul(producer_pos.get());
+		const unsigned long prod_pos =
+			smp_load_acquire(producer_pos.get());
 		while (cons_pos < prod_pos) {
-			auto len_ptr =
-				(int32_t *)(uintptr_t)(data.get() +
-						       (cons_pos & mask()));
-			len = smp_load_acquire_i(len_ptr);
-
-			/* sample not committed yet, bail out for now */
+			auto *len_ptr = reinterpret_cast<uint32_t *>(
+				data.get() + (cons_pos & mask()));
+			const uint32_t len = smp_load_acquire(len_ptr);
 			if (len & BPF_RINGBUF_BUSY_BIT)
-				goto done;
-
+				return static_cast<int>(cnt);
 			got_new_data = true;
 			cons_pos += roundup_len(len);
-
 			if ((len & BPF_RINGBUF_DISCARD_BIT) == 0) {
-				sample = (void *)(((uintptr_t)len_ptr) +
-						  BPF_RINGBUF_HDR_SZ);
-				err = cb(ctx, sample, len);
+				void *sample = reinterpret_cast<uint8_t *>(
+						       len_ptr) +
+					       BPF_RINGBUF_HDR_SZ;
+				int err = cb(ctx, sample, len);
 				if (err < 0) {
-					/* update consumer pos and bail out */
-					smp_store_release_ul(consumer_pos.get(),
-							     cons_pos);
+					smp_store_release(consumer_pos.get(),
+							  cons_pos);
 					return err;
 				}
-				cnt++;
+				++cnt;
 			}
-
-			smp_store_release_ul(consumer_pos.get(), cons_pos);
+			smp_store_release(consumer_pos.get(), cons_pos);
 		}
 	} while (got_new_data);
-done:
-	return cnt;
+	return static_cast<int>(cnt);
 }
+
 bool ringbuf::has_data() const
 {
-	auto cons_pos = smp_load_acquire_ul(consumer_pos.get());
-	auto prod_pos = smp_load_acquire_ul(producer_pos.get());
+	const auto cons_pos = smp_load_acquire(consumer_pos.get());
+	const auto prod_pos = smp_load_acquire(producer_pos.get());
 	if (cons_pos < prod_pos) {
-		auto len_ptr = (int32_t *)(uintptr_t)(data.get() +
-						      (cons_pos & mask()));
-		auto len = smp_load_acquire_i(len_ptr);
-		if ((len & BPF_RINGBUF_BUSY_BIT) == 0) {
-			return true;
-		}
+		auto *len_ptr = reinterpret_cast<const uint32_t *>(
+			data.get() + (cons_pos & mask()));
+		return (smp_load_acquire(len_ptr) & BPF_RINGBUF_BUSY_BIT) == 0;
 	}
 	return false;
 }
@@ -240,23 +136,6 @@ bool ringbuf::has_data() const
 struct ringbuf_hdr {
 	uint32_t len;
 	int32_t fd;
-};
-
-struct spin_lock_guard {
-	pthread_spinlock_t &lock;
-	spin_lock_guard(pthread_spinlock_t &lock) : lock(lock)
-	{
-		int ret = pthread_spin_lock(&lock);
-		if (ret != 0) {
-			throw std::runtime_error(
-				"Failed to acquire spin lock: pthread_spin_lock returned " +
-				std::to_string(ret));
-		}
-	}
-	~spin_lock_guard()
-	{
-		pthread_spin_unlock(&lock);
-	}
 };
 
 void *ringbuf::reserve(size_t size, int self_fd)
@@ -268,25 +147,51 @@ void *ringbuf::reserve(size_t size, int self_fd)
 			size, self_fd);
 		return nullptr;
 	}
-	spin_lock_guard guard(reserve_spin_lock);
-	auto cons_pos = smp_load_acquire_ul(consumer_pos.get());
-	auto prod_pos = smp_load_acquire_ul(producer_pos.get());
-	auto avail_size = max_ent - (prod_pos - cons_pos);
-	auto total_size = (size + BPF_RINGBUF_HDR_SZ + 7) / 8 * 8;
+	const unsigned long total_size =
+		(size + BPF_RINGBUF_HDR_SZ + 7) / 8 * 8;
 	if (total_size > max_ent) {
 		errno = E2BIG;
 		return nullptr;
 	}
-	if (avail_size < total_size) {
+
+	// Publish BUSY_BIT headers before advancing producer_pos so a holder
+	// killed mid-reserve leaves a valid ring for the next recovered owner.
+	robust_shm_lock_guard guard(reserve_lock, "ringbuf reserve");
+	if (!guard.owns_lock()) {
+		errno = EBUSY;
+		return nullptr;
+	}
+
+	const unsigned long cons_pos = smp_load_acquire(consumer_pos.get());
+	const unsigned long prod_pos = smp_load_acquire(producer_pos.get());
+	const unsigned long off = prod_pos & mask();
+	const bool need_padding = off + total_size > max_ent;
+	const unsigned long record_pos =
+		need_padding ? (prod_pos - off + max_ent) : prod_pos;
+	if ((record_pos - cons_pos) + total_size > max_ent) {
 		errno = ENOSPC;
 		return nullptr;
 	}
+
+	uint32_t header_off = (uint32_t)off;
+	if (need_padding) {
+		auto pad = (ringbuf_hdr *)(uintptr_t)(data.get() + off);
+		const uint32_t pad_len =
+			(uint32_t)(max_ent - off - BPF_RINGBUF_HDR_SZ);
+		pad->fd = self_fd;
+		__atomic_store_n(&pad->len,
+				 pad_len | BPF_RINGBUF_DISCARD_BIT,
+				 __ATOMIC_RELEASE);
+		header_off = 0;
+	}
 	auto header =
-		(ringbuf_hdr *)((uintptr_t)data.get() + (prod_pos & mask()));
-	header->len = size | BPF_RINGBUF_BUSY_BIT;
+		(ringbuf_hdr *)(uintptr_t)(data.get() + header_off);
 	header->fd = self_fd;
-	smp_store_release_ul(producer_pos.get(), prod_pos + total_size);
-	auto ptr = data.get() + ((prod_pos + BPF_RINGBUF_HDR_SZ) & mask());
+	__atomic_store_n(&header->len, (uint32_t)size | BPF_RINGBUF_BUSY_BIT,
+			 __ATOMIC_RELEASE);
+	smp_store_release(producer_pos.get(), record_pos + total_size);
+
+	auto ptr = data.get() + header_off + BPF_RINGBUF_HDR_SZ;
 	SPDLOG_TRACE("ringbuf: reserved {} bytes at {}, fd {}", size,
 		     (void *)ptr, self_fd);
 	return ptr;
@@ -304,8 +209,27 @@ void ringbuf::submit(const void *sample, bool discard)
 		new_len |= BPF_RINGBUF_DISCARD_BIT;
 	__atomic_exchange_n(&hdr->len, new_len, __ATOMIC_ACQ_REL);
 }
-ringbuf::~ringbuf()
+
+// bpf_ringbuf_query(): lock-free reads of the positions, in the kernel's
+// order; unknown flags return 0 as in the kernel. The flag values are
+// uapi linux/bpf.h's, which this file cannot include: it redefines the
+// BPF_RINGBUF_* header bits above.
+uint64_t ringbuf::query(uint64_t flags) const
 {
-	pthread_spin_destroy(&this->reserve_spin_lock);
+	switch (flags) {
+	case 0: /* BPF_RB_AVAIL_DATA */ {
+		unsigned long cons = smp_load_acquire(consumer_pos.get());
+		unsigned long prod = smp_load_acquire(producer_pos.get());
+		return prod - cons;
+	}
+	case 1: /* BPF_RB_RING_SIZE */
+		return (uint64_t)mask() + 1;
+	case 2: /* BPF_RB_CONS_POS */
+		return smp_load_acquire(consumer_pos.get());
+	case 3: /* BPF_RB_PROD_POS */
+		return smp_load_acquire(producer_pos.get());
+	default:
+		return 0;
+	}
 }
 } // namespace bpftime

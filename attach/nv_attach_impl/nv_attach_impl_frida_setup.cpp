@@ -6,9 +6,11 @@
 #include "vector_types.h"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <frida-gum.h>
 #include <iterator>
@@ -16,17 +18,9 @@
 #include <optional>
 #include <vector>
 #include "nv_attach_impl.hpp"
-#include <stdexcept>
+#include "nv_attach_utils.hpp"
 using namespace bpftime;
 using namespace attach;
-
-#define CUDA_DRIVER_CHECK_EXCEPTION(expr, message)                             \
-	do {                                                                   \
-		if (auto err = expr; err != CUDA_SUCCESS) {                    \
-			SPDLOG_ERROR("{}: {}", message, (int)err);             \
-			throw std::runtime_error(message);                     \
-		}                                                              \
-	} while (false)
 
 extern "C" {
 
@@ -77,12 +71,6 @@ using cu_launch_kernel_fn_t = CUresult (*)(CUfunction, unsigned int,
 					   unsigned int, unsigned int, CUstream,
 					   void **, void **);
 
-static bool defer_ptx_extraction_enabled()
-{
-	const char *value = getenv("BPFTIME_CUDA_DEFER_PTX_EXTRACTION");
-	return value != nullptr && value[0] == '1';
-}
-
 static bool cuda_graph_stream_is_capturing(cudaStream_t stream)
 {
 	cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -126,13 +114,11 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 			int dev_index = 0;
 			if (const char *p = getenv("BPFTIME_CUDA_DEVICE");
 			    p && p[0] != '\0') {
-				try {
-					dev_index = std::stoi(std::string(p));
-					if (dev_index < 0)
-						dev_index = 0;
-				} catch (...) {
-					dev_index = 0;
-				}
+				int parsed = 0;
+				const auto [end, ec] = std::from_chars(
+					p, p + std::strlen(p), parsed);
+				if (ec == std::errc{} && parsed >= 0)
+					dev_index = parsed;
 			}
 			CUdevice dev = 0;
 			if (cuDeviceGet(&dev, dev_index) == CUDA_SUCCESS) {
@@ -171,8 +157,13 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 	if (auto itr1 = impl->symbol_address_to_fatbin.find((void *)func);
 	    itr1 != impl->symbol_address_to_fatbin.end()) {
 		const auto &fatbin = *itr1->second;
-		const auto &handle =
-			fatbin.function_addr_to_symbol.at((void *)func);
+		auto handle_itr =
+			fatbin.function_addr_to_symbol.find((void *)func);
+		if (handle_itr == fatbin.function_addr_to_symbol.end()) {
+			return original(func, grid_dim, block_dim, args,
+					shared_mem, stream);
+		}
+		const auto &handle = handle_itr->second;
 		SPDLOG_DEBUG("Launching kernel..");
 		if (auto err = cuLaunchKernel(
 			    handle.func, grid_dim.x, grid_dim.y, grid_dim.z,
@@ -251,73 +242,61 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 	return original(func, grid_dim, block_dim, args, shared_mem, stream);
 }
 
-static void example_listener_on_enter(GumInvocationListener *listener,
-				      GumInvocationContext *ic)
+static void example_listener_on_enter_impl(GumInvocationContext *ic)
 {
 	auto gum_ctx = gum_interceptor_get_current_invocation();
 	auto context =
 		GUM_IC_GET_FUNC_DATA(ic, CUDARuntimeFunctionHookerContext *);
+	if (context == nullptr || context->impl == nullptr ||
+	    !context->impl->is_enabled())
+		return;
 	if (context->to_function == AttachedToFunction::RegisterFatbin) {
 		SPDLOG_DEBUG("Entering __cudaRegisterFatBinary..");
+		context->impl->current_fatbin = nullptr;
 
-		std::map<std::string, std::string> extracted_ptx;
-		if (defer_ptx_extraction_enabled()) {
-			// Late bootstrap scans the already-loaded CUDA module once. Do
-			// not run cuobjdump again for every CUDA fatbin registration.
-			SPDLOG_DEBUG(
-				"Deferring registered fatbin PTX extraction to late bootstrap");
-		} else {
-			auto header = (__fatBinC_Wrapper_t *)
-				gum_invocation_context_get_nth_argument(gum_ctx, 0);
-			auto data = (const char *)header->data;
-			fat_elf_header_t *curr_header =
-				(fat_elf_header_t *)data;
-			const char *tail = (const char *)curr_header;
-			while (true) {
-				// #define FATBIN_TEXT_MAGIC 0xBA55ED50
-				if (curr_header->magic == 0xBA55ED50) {
-					SPDLOG_DEBUG(
-						"Got CUBIN section header size = {}, size = {}",
-						static_cast<int>(
-							curr_header->header_size),
-						static_cast<int>(
-							curr_header->size));
-					tail = ((const char *)curr_header) +
-					       curr_header->header_size +
-					       curr_header->size;
-					curr_header = (fat_elf_header_t *)tail;
-				} else {
-					break;
-				}
+		auto header = (__fatBinC_Wrapper_t *)
+			gum_invocation_context_get_nth_argument(gum_ctx, 0);
+		auto data = (const char *)header->data;
+		fat_elf_header_t *curr_header = (fat_elf_header_t *)data;
+		const char *tail = (const char *)curr_header;
+		while (true) {
+			// #define FATBIN_TEXT_MAGIC 0xBA55ED50
+			if (curr_header->magic == 0xBA55ED50) {
+				SPDLOG_DEBUG(
+					"Got CUBIN section header size = {}, size = {}",
+					static_cast<int>(
+						curr_header->header_size),
+					static_cast<int>(curr_header->size));
+				tail = ((const char *)curr_header) +
+				       curr_header->header_size +
+				       curr_header->size;
+				curr_header = (fat_elf_header_t *)tail;
+			} else {
+				break;
 			}
-			std::vector<uint8_t> data_vec((uint8_t *)data,
-						      (uint8_t *)tail);
-			SPDLOG_INFO("Finally size = {}", data_vec.size());
-			extracted_ptx = context->impl->extract_ptxs(
-				std::move(data_vec));
-			SPDLOG_INFO("Patching PTXs");
-		}
+		};
+		std::vector<uint8_t> data_vec((uint8_t *)data, (uint8_t *)tail);
+		SPDLOG_INFO("Finally size = {}", data_vec.size());
+		auto extracted_ptx =
+			context->impl->extract_ptxs(std::move(data_vec));
+		SPDLOG_INFO("Patching PTXs");
 		auto fatbin_record = std::make_unique<struct fatbin_record>();
 		fatbin_record->original_ptx = extracted_ptx;
 		fatbin_record->module_pool = context->impl->module_pool;
 		fatbin_record->ptx_pool = context->impl->ptx_pool;
 
-		context->impl->current_fatbin = fatbin_record.get();
 		context->impl->fatbin_records.emplace_back(
 			std::move(fatbin_record));
+		context->impl->current_fatbin =
+			context->impl->fatbin_records.back().get();
 
 	} else if (context->to_function ==
 		   AttachedToFunction::RegisterFunction) {
 		SPDLOG_DEBUG("Entering __cudaRegisterFunction..");
 		auto &impl = *context->impl;
 		auto current_fatbin = context->impl->current_fatbin;
-		if (current_fatbin == nullptr ||
-		    (defer_ptx_extraction_enabled() &&
-		     current_fatbin->original_ptx.empty())) {
-			SPDLOG_DEBUG(
-				"Deferring registered CUDA function lookup to late bootstrap");
+		if (current_fatbin == nullptr)
 			return;
-		}
 		current_fatbin->try_loading_ptxs(*context->impl);
 
 		auto func_addr =
@@ -350,13 +329,8 @@ static void example_listener_on_enter(GumInvocationListener *listener,
 		   AttachedToFunction::RegisterVariable) {
 		SPDLOG_DEBUG("Entering __cudaRegisterVar");
 		auto current_fatbin = context->impl->current_fatbin;
-		if (current_fatbin == nullptr ||
-		    (defer_ptx_extraction_enabled() &&
-		     current_fatbin->original_ptx.empty())) {
-			SPDLOG_DEBUG(
-				"Deferring registered CUDA variable lookup to late bootstrap");
+		if (current_fatbin == nullptr)
 			return;
-		}
 		current_fatbin->try_loading_ptxs(*context->impl);
 		auto fatbin_handle =
 			gum_invocation_context_get_nth_argument(gum_ctx, 0);
@@ -386,8 +360,6 @@ static void example_listener_on_enter(GumInvocationListener *listener,
 		auto &current_fatbin = context->impl->current_fatbin;
 
 		current_fatbin = nullptr;
-	} else if (context->to_function == AttachedToFunction::CudaMalloc) {
-		SPDLOG_DEBUG("Entering cudaMalloc..");
 	} else if (context->to_function ==
 			   AttachedToFunction::CudaMemcpyToSymbol ||
 		   context->to_function ==
@@ -419,12 +391,25 @@ static void example_listener_on_enter(GumInvocationListener *listener,
 	}
 }
 
-static void example_listener_on_leave(GumInvocationListener *listener,
+// Frida-Gum invokes these listeners through a C frame. The CUDA attach path
+// uses explicit error returns instead of C++ exceptions so instrumentation
+// failures never unwind through Frida-Gum or abort the host runtime call.
+static void example_listener_on_enter(GumInvocationListener *listener,
 				      GumInvocationContext *ic)
+{
+	(void)listener;
+	if (ic != nullptr)
+		example_listener_on_enter_impl(ic);
+}
+
+static void example_listener_on_leave_impl(GumInvocationContext *ic)
 {
 	auto gum_ctx = gum_interceptor_get_current_invocation();
 	auto context =
 		GUM_IC_GET_FUNC_DATA(ic, CUDARuntimeFunctionHookerContext *);
+	if (context == nullptr || context->impl == nullptr ||
+	    !context->impl->is_enabled())
+		return;
 	if (context->to_function == AttachedToFunction::RegisterFatbin) {
 		SPDLOG_DEBUG("Leaving RegisterFatbin");
 	} else if (context->to_function ==
@@ -437,6 +422,14 @@ static void example_listener_on_leave(GumInvocationListener *listener,
 		   AttachedToFunction::RegisterFatbinEnd) {
 		SPDLOG_DEBUG("Leaving __cudaRegisterFatBinaryEnd..");
 	}
+}
+
+static void example_listener_on_leave(GumInvocationListener *listener,
+				      GumInvocationContext *ic)
+{
+	(void)listener;
+	if (ic != nullptr)
+		example_listener_on_leave_impl(ic);
 }
 
 static void
@@ -820,6 +813,11 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 		if (auto name =
 			    impl->resolve_host_function_symbol((void *)symbol);
 		    name) {
+			// Host stubs are name-mangled; also probe the demangled name.
+			std::string demangled =
+				demangle_symbol(name->c_str());
+			if (demangled.empty() || demangled == *name)
+				demangled.clear();
 			for (const auto &rec_uptr : impl->fatbin_records) {
 				auto *rec = rec_uptr.get();
 				if (rec == nullptr)
@@ -830,6 +828,12 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 					auto err = cuModuleGetGlobal(
 						&dptr, &sz, ptx->module_ptr,
 						name->c_str());
+					if (err != CUDA_SUCCESS && !demangled.empty()) {
+						err = cuModuleGetGlobal(
+							&dptr, &sz,
+							ptx->module_ptr,
+							demangled.c_str());
+					}
 					if (err != CUDA_SUCCESS)
 						continue;
 					if (offset >= sz) {

@@ -30,7 +30,7 @@ using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
 static const char *HANDLER_NAME = "my_handler";
-static const char *SHM_NAME = "my_shm_attach_test";
+static const test_shm_name SHM_NAME("my_shm_attach_test");
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function
@@ -108,7 +108,7 @@ static int attach_uprobe(bpftime::handler_manager &manager_ref,
 	// attach uprobe
 	bpf_perf_event_handler hd(false, offset, -1, "", 0, segment);
 	hd.enable();
-	manager_ref.set_handler(4, hd, segment);
+	manager_ref.set_handler(4, std::move(hd), segment);
 	auto &prog_handler = std::get<bpf_prog_handler>(manager_ref[0]);
 	// the attach fd is 3
 	return manager_ref.set_handler_at_empty_slot(bpf_link_handler(0, 4),
@@ -152,7 +152,6 @@ static void handle_sub_process()
 	// test for no attach
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello aaa", 'c');
 	SPDLOG_INFO("origin func return: {}", res);
-	// REQUIRE(res == 35);
 	assert(res == 35);
 	managed_shared_memory segment(open_only, SHM_NAME);
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
@@ -202,7 +201,7 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	bpftime::shm_remove remover(SHM_NAME);
 
 	// The side that creates the mapping
-	managed_shared_memory segment(create_only, SHM_NAME, 1 << 20);
+	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
 	// Use default max_fd_count for tests
 	const size_t test_max_fd_count = DEFAULT_MAX_FD_COUNT;
 	auto manager =

@@ -6,6 +6,8 @@ import argparse
 
 WRK_PATH = "../../assets/wrk"
 DEEPFLOW = "../../assets/rust_sample"
+# Historical paper benchmark: build bpftime_daemon from archived commit f6b464f
+# (https://github.com/eunomia-bpf/bpftime/tree/f6b464f/daemon).
 BPFTIME_DAEMON = "../../assets/bpftime_daemon"
 BPFTIME_CLI = "../../assets/bpftime"
 
@@ -82,7 +84,7 @@ async def run_server(executable: str, data_size: int) -> asyncio.subprocess.Proc
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         cwd=wd,
-        env={"BPFTIME_USE_JIT": "1", "GOMAXPROCS": "20"},
+        env={"GOMAXPROCS": "20"},
     )
     return server
 

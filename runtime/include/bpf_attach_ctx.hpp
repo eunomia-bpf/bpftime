@@ -8,8 +8,8 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -19,6 +19,7 @@
 #include <set>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,13 +27,11 @@
 #include "cuda.h"
 #include "nv_attach_impl.hpp"
 #endif
-typedef struct _GumInterceptor GumInterceptor;
-typedef struct _GumInvocationListener GumInvocationListener;
 
 namespace bpftime
 {
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 namespace cuda
 {
 	// The old 1<<30 value makes the shared segment too large for Boost IPC.
@@ -84,7 +83,9 @@ union HelperCallResponse {
 		int result;
 	} map_update, map_delete, trace_printk, puts;
 	struct {
-		const void *value;
+		// Device-side address returned to the GPU helper, stored as an
+		// integer rather than a host pointer inside cross-process SHM.
+		uintptr_t value;
 	} map_lookup;
 	struct {
 		uint64_t result;
@@ -100,20 +101,55 @@ struct CommSharedMem {
 	HelperCallResponse resp;
 	uint64_t time_sum[8];
 };
+} // namespace cuda
+#endif
+
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+namespace cuda
+{
+// The device-side twin of this struct lives in
+// attach/nv_attach_impl/trampoline/default_trampoline.cu, and the two must
+// describe the same bytes: the host allocates and zeroes this one, the device
+// reads and writes those bytes through the offsets it compiled from its own
+// copy. `trampoline_ptx.h` is generated from the device copy, so a change to
+// either size means regenerating it (make -C attach/nv_attach_impl/trampoline).
+// The shipped `trampoline_ptx.h` bakes in the offsets of the fields it touches:
+// `1048600` is `req.map_update.value` and `2097184` is `resp`. Pinning them
+// here turns a silent layout skew into a build error on the host, which is
+// where it can be fixed.
+static_assert(offsetof(CommSharedMem, req) +
+			      offsetof(HelperCallRequest, map_update) +
+			      GPU_HELPER_MAX_BUF ==
+		      1048600,
+	      "CommSharedMem/req layout changed: regenerate trampoline_ptx.h");
+static_assert(offsetof(CommSharedMem, resp) == 2097184,
+	      "CommSharedMem/resp offset changed: regenerate trampoline_ptx.h");
 struct CUDAContext {
 	// Indicate whether cuda watcher thread should stop
 	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
 		std::make_shared<std::atomic<bool>>(false);
 
-	// Shared memory region for CUDA
+	// Per-process mailbox in pinned host memory. Every agent owns its own
+	// copy, so concurrent agents cannot steal or overwrite each other's
+	// helper requests.
 	cuda::CommSharedMem *cuda_shared_mem;
-	// Mapped device pointer
+	// Device-visible pointer of the private mailbox
 	uintptr_t cuda_shared_mem_device_pointer;
+	// Base address and size of the shm segment in this process. Values
+	// returned by host-side map lookups live inside this segment, so device
+	// pointers must be derived from the segment base.
+	uintptr_t shm_host_base;
+	std::size_t shm_size;
+	// Device-visible base address of the registered shm segment
+	uintptr_t shm_device_base;
 
-	CUDAContext(cuda::CommSharedMem *mem);
+	CUDAContext();
 
-	CUDAContext(CUDAContext &&) = default;
-	CUDAContext &operator=(CUDAContext &&) = default;
+	// Owns a cudaFreeHost-managed raw pointer, so a defaulted move would
+	// copy it and free the mailbox twice. Instances are only held behind
+	// std::unique_ptr and are never moved.
+	CUDAContext(CUDAContext &&) = delete;
+	CUDAContext &operator=(CUDAContext &&) = delete;
 	CUDAContext(const CUDAContext &) = delete;
 	CUDAContext &operator=(const CUDAContext &) = delete;
 
@@ -143,26 +179,63 @@ inline uintptr_t get_cuda_shared_mem_device_pointer() noexcept
 } // namespace cuda
 #endif
 
-class base_attach_manager;
+
 
 class handler_manager;
 class bpftime_prog;
 
+struct perf_sample_override {
+	int pid = 0;
+	int tid = 0;
+	uint64_t fsbase = 0;
+	uint64_t stack_rsp = 0;
+	const uint8_t *stack_data = nullptr;
+	size_t stack_len = 0;
+	const char *comm = nullptr;
+	uint64_t ktime_ns = 0;
+	bool has_cookie = false;
+	uint64_t attach_cookie = 0;
+	uint64_t func_ip = 0;
+};
+
+extern thread_local const perf_sample_override *current_perf_sample_override;
+
 using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg2, int64_t arg3,
 					  int64_t arg4, int64_t arg5,
-					  int64_t arg6);
+					  int64_t arg6, int64_t user_ip,
+					  int64_t user_sp, int64_t user_bp);
 
 class bpf_attach_ctx {
 public:
 	bpf_attach_ctx();
 	~bpf_attach_ctx();
 
-	// create bpf_attach_ctx from handler_manager in shared memory
+	// Create a bpf_attach_ctx from a handler manager, instantiating every
+	// handler in it. Returns 0 once the scanned handlers are confirmed
+	// stable, or -EAGAIN when the shm epoch kept moving. A handler that
+	// fails to instantiate does not abort the other handlers: when the
+	// scan is confirmed stable, the failures are reported as one
+	// SPDLOG_WARN and the number of distinct handlers that still are not
+	// instantiated at the end of the stable scan is written to
+	// failed_count (when non-null). failed_count is set to zero on entry
+	// and stays zero on a non-zero return, so it is meaningful only when
+	// the call returns 0. The added parameter has a default argument, so
+	// existing callers stay source-compatible and the class layout is
+	// unchanged.
 	int init_attach_ctx_from_handlers(const handler_manager *manager,
-					  const runtime_config &config);
-	// create bpf_attach_ctx from handler_manager in global_shared_memory
-	int init_attach_ctx_from_handlers(const runtime_config &config);
+					  const runtime_config &config,
+					  int *failed_count = nullptr);
+	// Same, using the handler manager of the global shared memory.
+	int init_attach_ctx_from_handlers(const runtime_config &config,
+					  int *failed_count = nullptr);
+	// Attach link handlers that are not yet instantiated without resetting
+	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
+	int attach_uninstantiated_handlers(const runtime_config &config);
+	// Instantiate only bpf_prog_handler entries from global SHM without
+	// attaching any uprobes or tracepoints (used by out-of-process perf
+	// event sampling in the collector).
+	int instantiate_progs_from_handlers(const runtime_config &config);
 	// Register an attach implementation. Attach manager will take its
 	// ownership. The third argument is a function that initializes a
 	// corresponding attach private data with the given string.
@@ -190,14 +263,20 @@ public:
 			return {};
 		}
 	}
+	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	std::optional<attach::nv_attach_impl *> find_nv_attach_impl() const;
+	// The per-process CUDA mailbox owned by this context (used by tests)
+	cuda::CommSharedMem *get_cuda_comm_shared_mem_ptr() const
+	{
+		return cuda_ctx ? cuda_ctx->cuda_shared_mem : nullptr;
+	}
 #endif
 
 private:
 	mutable std::mutex ctx_mutex;
-	// Stable shm epoch_seq last seen (even). Used to detect session switch and
+	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
 	int destroy_instantiated_attach_link_unlocked(int link_id);
@@ -211,9 +290,6 @@ private:
 	std::unique_ptr<cuda::CUDAContext> cuda_ctx;
 	std::thread cuda_watcher_thread;
 #endif
-
-	constexpr static int CURRENT_ID_OFFSET = 65536;
-	volatile int current_id = CURRENT_ID_OFFSET;
 
 	// Helpers provided by attach impls
 	std::map<int, bpftime_helper_info> helpers;
@@ -251,10 +327,29 @@ private:
 	int instantiate_perf_event_handler_at(
 		int id, const bpf_perf_event_handler &perf_handler);
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 	std::vector<attach::MapBasicInfo>
 	create_map_basic_info(int filled_size);
 #endif
+};
+
+int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
+
+// Call-scoped cache of JIT-compiled tail-call targets for BPF_PROG_TEST_RUN.
+// Owned on the stack of BPF_PROG_TEST_RUN so targets are compiled once per
+// test-run call and discarded on return (no stale fd reuse, no cross-thread
+// state, and untouched on the agent hot path).
+class scoped_test_run_prog_cache {
+    public:
+	scoped_test_run_prog_cache();
+	~scoped_test_run_prog_cache();
+	scoped_test_run_prog_cache(const scoped_test_run_prog_cache &) = delete;
+	scoped_test_run_prog_cache &
+	operator=(const scoped_test_run_prog_cache &) = delete;
+
+    private:
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> progs;
+	std::unordered_map<int, std::unique_ptr<bpftime_prog>> *prev = nullptr;
 };
 
 } // namespace bpftime

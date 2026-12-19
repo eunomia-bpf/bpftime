@@ -1,169 +1,190 @@
-/* SPDX-License-Identifier: MIT
- *
- * Copyright (c) 2024, Your Name/Org Here (Adapt as needed)
- * All rights reserved.
- *
- * Implementation for BPF_MAP_TYPE_QUEUE mapping both standard syscalls and new
- * helper functions:
- * - BPF_MAP_UPDATE_ELEM -> Push (with flags)
- * - BPF_MAP_LOOKUP_ELEM -> Peek (returns internal pointer, requires caller
- * copy)
- * - BPF_MAP_LOOKUP_AND_DELETE_ELEM -> Pop (delete part only, requires caller
- * copy before delete)
- * - bpf_map_push_elem -> Push (with flags)
- * - bpf_map_pop_elem -> Pop (copies value and removes)
- * - bpf_map_peek_elem -> Peek (copies value without removing)
- */
+/* SPDX-License-Identifier: MIT */
 #ifndef BPFTIME_QUEUE_MAP_HPP
 #define BPFTIME_QUEUE_MAP_HPP
 
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
-
-// Forward declaration
-namespace bpftime
-{
-class queue_map_impl;
-}
+#include <bpf_map/map_common_def.hpp>
+#include <robust_shm_mutex.hpp>
+#include "linux/bpf.h"
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
 
 namespace bpftime
 {
 
-class queue_map_impl {
-    private:
-	// Configuration
+// Preallocated crash-safe circular buffer backing BPF_MAP_TYPE_QUEUE
+// (IsStack=false, FIFO) and BPF_MAP_TYPE_STACK (IsStack=true, LIFO).
+// Guarded internally by a self-healing robust_shm_recovering_mutex so dup()ed
+// descriptors share one lock and SIGKILL never poisons the map. head and count
+// share one word, so every push, pop and overwrite publishes with a single
+// store and a writer killed mid-operation leaves the old or the new ring.
+template <bool IsStack> class queue_stack_map_impl {
 	unsigned int _value_size;
 	unsigned int _max_entries;
+	bytes_vec data;
+	uint64_t state = 0; // head in the low 32 bits, count in the high 32
+	mutable robust_shm_recovering_mutex lock;
 
-	// Vector type and allocator for storing queue elements
-	using byte_allocator = boost::interprocess::allocator<
-		uint8_t,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using byte_vector =
-		boost::interprocess::vector<uint8_t, byte_allocator>;
+	uint8_t *slot_ptr(unsigned int idx) noexcept
+	{
+		return data.data() + size_t(idx) * _value_size;
+	}
+	unsigned int next_index(unsigned int idx) const noexcept
+	{
+		return (idx + 1 == _max_entries) ? 0 : idx + 1;
+	}
+	static unsigned int head_of(uint64_t s) noexcept
+	{
+		return (unsigned int)s;
+	}
+	static unsigned int count_of(uint64_t s) noexcept
+	{
+		return (unsigned int)(s >> 32);
+	}
+	uint64_t load_state() const noexcept
+	{
+		return __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+	}
+	void publish(unsigned int head, unsigned int count) noexcept
+	{
+		__atomic_store_n(&state, (uint64_t(count) << 32) | head,
+				 __ATOMIC_RELEASE);
+	}
+	unsigned int read_index(unsigned int head,
+				unsigned int count) const noexcept
+	{
+		if constexpr (!IsStack)
+			return head;
+		const unsigned int off = count - 1;
+		const unsigned int rem = _max_entries - head;
+		return off < rem ? head + off : off - rem;
+	}
+	unsigned int tail_index(unsigned int head,
+				unsigned int count) const noexcept
+	{
+		const unsigned int rem = _max_entries - head;
+		return count < rem ? head + count : count - rem;
+	}
 
-	// Circular queue implementation
-	byte_vector data;
-	unsigned int head; // Index of the first element
-	unsigned int tail; // Index where next element will be inserted
-	unsigned int count; // Current number of elements
-
-	// Internal helpers
-	bool is_full() const;
-	bool is_empty() const;
-	unsigned int next_index(unsigned int index) const;
+	long read_elem(void *value, bool pop, bool blocking)
+	{
+		return with_robust_shm_lock(
+			true, blocking, lock, [&]() -> long {
+				const uint64_t s = load_state();
+				const unsigned int head = head_of(s),
+						   count = count_of(s);
+				if (_value_size == 0 || _max_entries == 0 ||
+				    count == 0)
+					return -ENOENT;
+				if (value != nullptr)
+					std::memcpy(value,
+						    slot_ptr(read_index(head,
+									count)),
+						    _value_size);
+				if (pop)
+					publish(IsStack ? head :
+							  next_index(head),
+						count - 1);
+				return 0;
+			},
+			"queue_stack_map");
+	}
 
     public:
-	// Map handler should lock externally
-	const static bool should_lock = true;
+	static constexpr bool should_lock = false;
 
-	/**
-	 * @brief Construct a new queue map impl object.
-	 * @param memory Managed shared memory segment.
-	 * @param value_size Size of each element. Must be > 0.
-	 * @param max_entries Maximum number of elements. Must be > 0.
-	 */
-	queue_map_impl(boost::interprocess::managed_shared_memory &memory,
-		       unsigned int value_size, unsigned int max_entries);
+	queue_stack_map_impl(boost::interprocess::managed_shared_memory &memory,
+			     unsigned int value_size, unsigned int max_entries)
+		: _value_size(value_size), _max_entries(max_entries),
+		  data(size_t(value_size) * max_entries, 0,
+		       memory.get_segment_manager())
+	{
+	}
+	~queue_stack_map_impl() = default;
+	queue_stack_map_impl(const queue_stack_map_impl &) = delete;
+	queue_stack_map_impl &operator=(const queue_stack_map_impl &) = delete;
 
-	/**
-	 * @brief Destroy the queue map impl object.
-	 */
-	~queue_map_impl() = default;
+	void *elem_lookup(const void *, bool blocking = true)
+	{
+		return with_robust_shm_lock(
+			true, blocking, lock, [&]() -> void * {
+				const uint64_t s = load_state();
+				if (_value_size == 0 || _max_entries == 0 ||
+				    count_of(s) == 0)
+					return nullptr;
+				return slot_ptr(
+					read_index(head_of(s), count_of(s)));
+			},
+			"queue_stack_map");
+	}
 
-	// Disable copy/assignment
-	queue_map_impl(const queue_map_impl &) = delete;
-	queue_map_impl &operator=(const queue_map_impl &) = delete;
+	long elem_update(const void *, const void *value, uint64_t flags,
+			 bool blocking = true)
+	{
+		return map_push_elem(value, flags, blocking);
+	}
 
-	// --- Methods mapping to standard BPF syscall commands (within
-	// signature limits) ---
+	long elem_delete(const void *, bool blocking = true)
+	{
+		return read_elem(nullptr, true, blocking);
+	}
 
-	/**
-	 * @brief Implements BPF_MAP_LOOKUP_ELEM for Queue (Peek - Pointer
-	 * Return). Returns a pointer to the element at the front of the queue
-	 * without removing it. NOTE: Does NOT copy the value out. The caller
-	 * (bpftime handler) is responsible for copying the data from the
-	 * returned pointer to the user's buffer.
-	 * @param key Ignored (must be NULL conceptually for queue).
-	 * @return Pointer to the element data in shared memory, or nullptr if
-	 * the queue is empty. The pointer is valid until the element is
-	 * dequeued (via elem_delete).
-	 */
-	void *elem_lookup(const void *key);
+	int map_get_next_key(const void *, void *) const noexcept
+	{
+		return -EINVAL;
+	}
 
-	/**
-	 * @brief Implements BPF_MAP_UPDATE_ELEM for Queue (Push operation with
-	 * flags). Adds an element to the back of the queue according to flags.
-	 * @param key Ignored (must be NULL conceptually for queue).
-	 * @param value Pointer to the value data to enqueue. Must not be NULL.
-	 * @param flags BPF_ANY (push only if not full) or BPF_EXIST (overwrite
-	 * oldest if full). Other flags result in -EINVAL.
-	 * @return 0 on success. Negative error code on failure (-EBUSY if full
-	 * and BPF_ANY, -EINVAL for bad flags/value).
-	 */
-	long elem_update(const void *key, const void *value, uint64_t flags);
+	long map_push_elem(const void *value, uint64_t flags,
+			   bool blocking = true)
+	{
+		if (value == nullptr || _value_size == 0 || _max_entries == 0 ||
+		    (flags != BPF_ANY && flags != BPF_EXIST))
+			return -EINVAL;
+		return with_robust_shm_lock(
+			true, blocking, lock, [&]() -> long {
+				const uint64_t s = load_state();
+				const unsigned int head = head_of(s),
+						   count = count_of(s);
+				if (count >= _max_entries) {
+					if (flags != BPF_EXIST)
+						return -E2BIG;
+					std::memcpy(slot_ptr(head), value,
+						    _value_size);
+					publish(next_index(head), count);
+					return 0;
+				}
+				std::memcpy(slot_ptr(tail_index(head, count)),
+					    value, _value_size);
+				publish(head, count + 1);
+				return 0;
+			},
+			"queue_stack_map");
+	}
 
-	/**
-	 * @brief Implements the delete part of BPF_MAP_LOOKUP_AND_DELETE_ELEM
-	 * for Queue (Dequeue). Removes the element from the front of the queue.
-	 * Does NOT return the element's value. NOTE: To implement the full Pop
-	 * semantic, the caller (bpftime handler) must first call elem_lookup,
-	 * copy the data, and then call this elem_delete function. Atomicity
-	 * relies on the caller potentially re-acquiring the lock or careful
-	 * coordination if lock is external (which contradicts
-	 * should_lock=false). This function only performs the dequeue step.
-	 * @param key Ignored (must be NULL conceptually for queue).
-	 * @return 0 on success. Negative error code on failure (-ENOENT if
-	 * empty).
-	 */
-	long elem_delete(const void *key);
+	long map_pop_elem(void *value, bool blocking = true)
+	{
+		if (value == nullptr)
+			return -EINVAL;
+		return read_elem(value, true, blocking);
+	}
 
-	/**
-	 * @brief Get next key. Not applicable for Queues.
-	 * @param key Ignored.
-	 * @param next_key Ignored.
-	 * @return Always returns -EINVAL.
-	 */
-	int map_get_next_key(const void *key, void *next_key);
+	long map_peek_elem(void *value, bool blocking = true)
+	{
+		if (value == nullptr)
+			return -EINVAL;
+		return read_elem(value, false, blocking);
+	}
 
-	// --- New methods mapping to bpf_map helper functions from Linux kernel
-	// patch ---
-
-	/**
-	 * @brief Implements bpf_map_push_elem helper function.
-	 * Adds an element to the back of the queue according to flags.
-	 * @param value Pointer to the value data to enqueue. Must not be NULL.
-	 * @param flags BPF_EXIST: if full, remove oldest element and add new
-	 * one. 0 or BPF_ANY: fail if full.
-	 * @return 0 on success. Negative error code on failure.
-	 */
-	long map_push_elem(const void *value, uint64_t flags);
-
-	/**
-	 * @brief Implements bpf_map_pop_elem helper function.
-	 * Removes an element from the front of the queue and copies its value.
-	 * @param value Pointer to buffer where the popped value will be copied.
-	 * @return 0 on success. Negative error code on failure (-ENOENT if
-	 * empty).
-	 */
-	long map_pop_elem(void *value);
-
-	/**
-	 * @brief Implements bpf_map_peek_elem helper function.
-	 * Gets an element from the front of the queue without removing it.
-	 * @param value Pointer to buffer where the peeked value will be copied.
-	 * @return 0 on success. Negative error code on failure (-ENOENT if
-	 * empty).
-	 */
-	long map_peek_elem(void *value);
-
-	// --- Helper methods ---
-	unsigned int get_value_size() const;
-	unsigned int get_max_entries() const;
-	size_t get_current_size() const; // Returns current number of elements
+	unsigned int get_value_size() const noexcept { return _value_size; }
+	unsigned int get_max_entries() const noexcept { return _max_entries; }
+	size_t get_current_size() const noexcept
+	{
+		return count_of(load_state());
+	}
 };
+
+using queue_map_impl = queue_stack_map_impl<false>;
 
 } // namespace bpftime
 
-#endif // BPFTIME_QUEUE_MAP_HPP
+#endif

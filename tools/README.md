@@ -52,6 +52,8 @@ bpftime start [OPTIONS] <COMMAND> [ARGS...]
 
 **Options**:
 - `-s, --enable-syscall-trace`: Enable syscall tracing functionality
+- `--rocm`: Load the agent through ROCprofiler SDK. Requires
+  `BPFTIME_ENABLE_ROCM_ATTACH=ON`; cannot be combined with `-s`.
 
 **Examples**:
 ```bash
@@ -60,7 +62,34 @@ bpftime start ./target_application
 
 # With syscall tracing enabled
 bpftime start -s ./target_application
+
+# ROCm kernel dispatch interception
+bpftime start --rocm ./hip_application
 ```
+
+**Known limitation: a program that traces its own syscalls.** Syscall
+tracepoints (`tracepoint/syscalls/*`) fire only in a process started with
+`-s` (or attached with `attach -s`), which loads the syscall-rewriting
+transformer; preloading `libbpftime-agent.so` alone does not rewrite syscalls.
+The agent also
+instantiates links once, when it starts. A program that loads, attaches and
+then triggers its own syscall tracepoint from `main()` creates its link after
+that point, so in-process self-tracing sees no events. Load the BPF program in
+one process (`bpftime load`) and run the traced program in another
+(`bpftime start -s`), as in the examples above. See
+[#165](https://github.com/eunomia-bpf/bpftime/issues/165).
+
+`--rocm` sets `BPFTIME_ROCM_ATTACH=1` and adds the agent's absolute path to
+`ROCP_TOOL_LIBRARIES`, preserving existing profiler tools and `LD_PRELOAD`.
+The ROCm runtime loads the SDK and agent on its first runtime call; `rocprofv3`
+is not required. Child arguments and exit status are preserved.
+
+The agent currently observes and forwards kernel dispatches. Device eBPF
+payloads and GPU helpers/maps are not connected yet; ROCm eBPF attach requests
+return an unsupported-operation error. To inspect dispatches, explicitly set
+`BPFTIME_LOG_OUTPUT=/tmp/bpftime-rocm.log SPDLOG_LEVEL=debug` before launching.
+Without an active shared-memory session the application still runs and the
+profiler can observe dispatches; bpftime cannot attach loaded BPF programs.
 
 #### `attach` - Inject bpftime agent to running process
 Dynamically attaches the bpftime agent to an already running process using Frida injection.
@@ -82,7 +111,7 @@ bpftime attach -s 1234
 ```
 
 #### `detach` - Detach all attached agents
-Sends SIGUSR1 signal to all processes with attached bpftime agents to trigger detachment.
+Requests synchronous detachment over the Linux agent IPC socket. `bpftime start` and Frida injection enable IPC automatically. Bare `LD_PRELOAD` starts without control threads; set `BPFTIME_ENABLE_AGENT_IPC=1` to enable IPC, or `0` to keep it disabled for `bpftime start`. Host signal dispositions are preserved.
 
 ```bash
 bpftime detach
@@ -90,7 +119,6 @@ bpftime detach
 
 **Global Options**:
 - `-i, --install-location <PATH>`: Specify bpftime installation directory (default: `~/.bpftime`)
-- `-d, --dry-run`: Run without committing any modifications
 
 ### 2. bpftime Tool (`bpftimetool`)
 

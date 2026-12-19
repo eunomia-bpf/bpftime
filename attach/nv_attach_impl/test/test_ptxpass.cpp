@@ -9,6 +9,13 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <link.h>
+#include "ptxpass_test_paths.hpp"
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace ptxpass;
 
@@ -108,12 +115,13 @@ TEST_CASE("parse_runtime_request parses full request with ebpf_instructions",
   "ebpf_instructions": [{"upper_32bit":0,"lower_32bit":100}, {"upper_32bit":0,"lower_32bit":200}, {"upper_32bit":0,"lower_32bit":300}]
 		})";
 		auto request = pass_runtime_request_from_string(json_request);
-		REQUIRE(request.input.full_ptx == ".version 7.0\n");
-		REQUIRE(request.input.to_patch_kernel == "foo");
-		REQUIRE(request.ebpf_instructions.size() == 3);
-		REQUIRE(request.ebpf_instructions[0].to_uint64() == 100);
-		REQUIRE(request.ebpf_instructions[1].to_uint64() == 200);
-		REQUIRE(request.ebpf_instructions[2].to_uint64() == 300);
+		REQUIRE(request.has_value());
+		REQUIRE(request->input.full_ptx == ".version 7.0\n");
+		REQUIRE(request->input.to_patch_kernel == "foo");
+		REQUIRE(request->ebpf_instructions.size() == 3);
+		REQUIRE(request->ebpf_instructions[0].to_uint64() == 100);
+		REQUIRE(request->ebpf_instructions[1].to_uint64() == 200);
+		REQUIRE(request->ebpf_instructions[2].to_uint64() == 300);
 	}
 }
 
@@ -235,6 +243,58 @@ TEST_CASE("find_kernel_body locates kernel boundaries", "[ptxpass_core]")
 	REQUIRE(not_found_end == std::string::npos);
 }
 
+#if defined(__linux__)
+static int run_missing_kernel_pass(const char *path)
+{
+	pid_t pid = fork();
+	if (pid != 0) {
+		int status = 0;
+		if (pid < 0 || waitpid(pid, &status, 0) != pid)
+			return -1;
+		return status;
+	}
+
+#if defined(__GLIBC__)
+	void *handle = dlmopen(LM_ID_NEWLM, path, RTLD_NOW | RTLD_LOCAL);
+#else
+	void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+	if (handle == nullptr)
+		_exit(2);
+	using process_input_fn = int (*)(const char *, int, char *);
+	auto process_input = reinterpret_cast<process_input_fn>(
+		dlsym(handle, "process_input"));
+	if (process_input == nullptr)
+		_exit(3);
+
+	ptxpass::runtime_request::RuntimeRequest request;
+	request.input.full_ptx = MINIMAL_PTX;
+	request.input.to_patch_kernel = "missing_kernel";
+	request.set_ebpf_instructions({ UINT64_MAX });
+	nlohmann::json input = request;
+	char output[4096] = {};
+	const int output_size = static_cast<int>(sizeof(output));
+	if (process_input(input.dump().c_str(), output_size, output) !=
+	    ptxpass::ExitCode::Success)
+		_exit(4);
+	auto response =
+		nlohmann::json::parse(output)
+			.get<ptxpass::runtime_response::RuntimeResponse>();
+	_exit(response.modified || response.output_ptx != MINIMAL_PTX);
+}
+
+TEST_CASE("PTX passes skip eBPF compilation for missing kernels", "[ptxpass]")
+{
+	for (const char *path :
+	     { BPFTIME_KPROBE_ENTRY_PASS, BPFTIME_KRETPROBE_PASS }) {
+		CAPTURE(path);
+		int status = run_missing_kernel_pass(path);
+		REQUIRE(WIFEXITED(status));
+		REQUIRE(WEXITSTATUS(status) == 0);
+	}
+}
+#endif
+
 TEST_CASE("AttachPointMatcher matches attach points", "[ptxpass_core]")
 {
 	attach_points::AttachPoints points;
@@ -271,12 +331,12 @@ TEST_CASE("JsonConfigLoader loads config from file", "[ptxpass_core]")
 })";
 	ofs.close();
 
-	pass_config::PassConfig cfg =
-		load_pass_config_from_file(temp_config_path);
-	REQUIRE(cfg.attach_points.includes.size() == 1);
-	REQUIRE(cfg.attach_points.includes[0] == "kprobe/.*");
-	REQUIRE(cfg.attach_points.excludes.empty());
-	REQUIRE(cfg.validation["require_entry"].get<bool>());
+	auto cfg = load_pass_config_from_file(temp_config_path);
+	REQUIRE(cfg.has_value());
+	REQUIRE(cfg->attach_points.includes.size() == 1);
+	REQUIRE(cfg->attach_points.includes[0] == "kprobe/.*");
+	REQUIRE(cfg->attach_points.excludes.empty());
+	REQUIRE(cfg->validation["require_entry"].get<bool>());
 
 	std::remove(temp_config_path.c_str());
 }
@@ -368,10 +428,11 @@ TEST_CASE("End-to-end JSON workflow with empty eBPF",
 	SECTION("parse_runtime_request handles minimal JSON")
 	{
 		auto request = pass_runtime_request_from_string(json_input);
-		REQUIRE(request.input.full_ptx.find(".version 7.0") !=
+		REQUIRE(request.has_value());
+		REQUIRE(request->input.full_ptx.find(".version 7.0") !=
 			std::string::npos);
-		REQUIRE(request.input.to_patch_kernel == "test");
-		REQUIRE(request.ebpf_instructions.empty());
+		REQUIRE(request->input.to_patch_kernel == "test");
+		REQUIRE(request->ebpf_instructions.empty());
 	}
 
 	SECTION("validation passes for minimal valid PTX")
@@ -411,4 +472,59 @@ TEST_CASE("compile_ebpf_to_ptx_from_words handles exit instruction",
 		pos += 7;
 	}
 	REQUIRE(target_count <= 1);
+}
+
+// The fixture the removed test_register_guard.cpp only printed: SP/SPL and
+// vector register declarations, one body.
+static const char *REGISTER_GUARD_FIXTURE = R"(
+.func __memcapture__15
+{
+	.local .align 8 .b8 	__local_depot0[16464];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .b16 	%rs<3>;
+	.reg .b64 	%rd<4>;
+	mov.u64 	%SPL, __local_depot0;
+	cvta.local.u64 	%SP, %SPL;
+	ret;
+})";
+
+TEST_CASE("register guard saves and restores every declared register",
+	  "[ptxpass_core][register_guard]")
+{
+	auto out = bpftime::attach::add_register_guard_for_ebpf_ptx_func(
+		REGISTER_GUARD_FIXTURE);
+	// %rs<3> gets three 8-byte slots, %rd<4> four: 7 * 8 = 56.
+	REQUIRE(out.find("__ptx_register_save_area[56]") != std::string::npos);
+	for (const char *reg : { "%rs0", "%rs1", "%rs2", "%rd0", "%rd1",
+				 "%rd2", "%rd3" }) {
+		REQUIRE(out.find(std::string("], ") + reg + ";") !=
+			std::string::npos);
+	}
+	// %SP and %SPL address the current frame; restoring them inside the
+	// callee would hand the caller a stale local depot.
+	REQUIRE(out.find("], %SP;") == std::string::npos);
+	REQUIRE(out.find("], %SPL;") == std::string::npos);
+}
+
+TEST_CASE("register guard instruments a function whose signature has parameters",
+	  "[ptxpass_core][register_guard]")
+{
+	static const char *with_params = R"(
+.visible .func guarded(
+	.param .b64 guarded_param_0,
+	.param .b64 guarded_param_1
+)
+{
+	.reg .b64 	%rd<2>;
+	mov.u64 	%rd1, 7;
+	ret;
+})";
+	auto out = bpftime::attach::add_register_guard_for_ebpf_ptx_func(
+		with_params);
+	REQUIRE(out.find("__ptx_register_save_area[16]") != std::string::npos);
+	REQUIRE(out.find("st.local.u64 [%rd_ptx_instr_addr], %rd0;") !=
+		std::string::npos);
+	REQUIRE(out.find("ld.local.u64 %rd1, [%rd_ptx_instr_addr];") !=
+		std::string::npos);
 }

@@ -9,18 +9,18 @@
 #include <boost/interprocess/creation_tags.hpp>
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include "bpf_map/userspace/var_hash_map.hpp"
+#include "bpf_map/userspace/fix_hash_map.hpp"
 #include <cstddef>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
-#include <pthread.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
-static const char *SHM_NAME = "_HASH_MAP_TEST";
+static const test_shm_name SHM_NAME("_HASH_MAP_TEST");
 
 using namespace boost::interprocess;
 using namespace bpftime;
@@ -52,7 +52,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	auto &mem = *shm.mem;
 
 	long long key, next_key, first_key, value;
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), 2, 0);
+	hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
 	key = 1;
 	value = 1234;
 	/* Insert key=1 element. */
@@ -60,12 +60,11 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 
 	value = 0;
 	/* BPF_NOEXIST means add new element if it doesn't exist. */
-	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) < 0);
-	REQUIRE(/* key=1 already exists. */ errno == EEXIST);
+	REQUIRE(/* key=1 already exists. */
+		map.elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
 
 	/* -1 is an invalid flag. */
-	REQUIRE(map.elem_update(&key, &value, -1) < 0);
-	REQUIRE(errno == EINVAL);
+	REQUIRE(map.elem_update(&key, &value, -1) == -EINVAL);
 
 	/* Check that key=1 can be found. */
 	{
@@ -85,13 +84,10 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 
 	/* Check that key=2 is not found. */
 	REQUIRE(map.elem_lookup(&key) == nullptr);
-	REQUIRE(errno == ENOENT);
 
 	/* BPF_EXIST means update existing element. */
-	REQUIRE(map.elem_update(&key, &value, BPF_EXIST) < 0);
-
 	REQUIRE(/* key=2 is not there. */
-		errno == ENOENT);
+		map.elem_update(&key, &value, BPF_EXIST) == -ENOENT);
 
 	/* Insert key=2 element. */
 	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == 0);
@@ -100,8 +96,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	 * inserted due to max_entries limit.
 	 */
 	key = 0;
-	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) < 0);
-	REQUIRE(errno == E2BIG);
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -E2BIG);
 
 	/* Update existing element, though the map is full. */
 	key = 1;
@@ -109,13 +104,11 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	key = 2;
 	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
 	key = 3;
-	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) < 0);
-	REQUIRE(errno == E2BIG);
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -E2BIG);
 
 	/* Check that key = 0 doesn't exist. */
 	key = 0;
-	REQUIRE(map.elem_delete(&key) < 0);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.elem_delete(&key) == -ENOENT);
 	/* Iterate over two elements. */
 	REQUIRE(map.map_get_next_key(NULL, &first_key) == 0);
 	REQUIRE((first_key == 1 || first_key == 2));
@@ -123,23 +116,19 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	REQUIRE((next_key == first_key));
 	REQUIRE(map.map_get_next_key(&next_key, &next_key) == 0);
 	REQUIRE(((next_key == 1 || next_key == 2) && (next_key != first_key)));
-	REQUIRE(map.map_get_next_key(&next_key, &next_key) < 0);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.map_get_next_key(&next_key, &next_key) == -ENOENT);
 
 	/* Delete both elements. */
 	key = 1;
 	REQUIRE(map.elem_delete(&key) == 0);
 	key = 2;
 	REQUIRE(map.elem_delete(&key) == 0);
-	REQUIRE(map.elem_delete(&key) < 0);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.elem_delete(&key) == -ENOENT);
 
 	key = 0;
 	/* Check that map is empty. */
-	REQUIRE(map.map_get_next_key(NULL, &next_key) < 0);
-	REQUIRE(errno == ENOENT);
-	REQUIRE(map.map_get_next_key(&key, &next_key) < 0);
-	REQUIRE(errno == ENOENT);
+	REQUIRE(map.map_get_next_key(NULL, &next_key) == -ENOENT);
+	REQUIRE(map.map_get_next_key(&key, &next_key) == -ENOENT);
 }
 TEST_CASE("test_hashmap (kernel)", "[kernel]")
 {
@@ -154,7 +143,7 @@ static void test_hashmap_sizes(std::string memory_name = SHM_NAME,
 
 	for (i = 1; i <= 512; i <<= 1)
 		for (j = 1; j <= 1 << 18; j <<= 1) {
-			var_size_hash_map_impl map(mem, i, j, 2, 0);
+			hash_map_impl map(mem, 2, i, j);
 			usleep(10);
 		}
 }
@@ -184,7 +173,7 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 	int expected_key_mask = 0;
 	int i;
 	per_cpu_hash_map_impl map(mem, sizeof(key),
-				  sizeof(bpf_percpu(value, 0)), 2);
+				  sizeof(bpf_percpu(value, 0)), 2, nr_cpus);
 
 	for (i = 0; i < (int)nr_cpus; i++)
 		bpf_percpu(value, i) = i + 100;
@@ -206,17 +195,16 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 	expected_key_mask |= key;
 
 	/* BPF_NOEXIST means add new element if it doesn't exist. */
-	REQUIRE((map.elem_update_userspace(&key, value, BPF_NOEXIST) < 0 &&
-		 /* key=1 already exists. */
-		 errno == EEXIST));
+	REQUIRE(/* key=1 already exists. */
+		map.elem_update_userspace(&key, value, BPF_NOEXIST) == -EEXIST);
 
 	/* -1 is an invalid flag. */
-	REQUIRE((map.elem_update(&key, value, -1) < 0 && errno == EINVAL));
+	REQUIRE(map.elem_update(&key, value, -1) == -EINVAL);
 
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup_userspace(key);
 		if (!returned_value)
-			return -1;
+			return -ENOENT;
 		memcpy(value, returned_value,
 		       map.get_value_size() * map.getncpu());
 		return 0;
@@ -231,12 +219,11 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 
 	key = 2;
 	/* Check that key=2 is not found. */
-	REQUIRE((lookup_helper(&key, value) < 0 && errno == ENOENT));
+	REQUIRE(lookup_helper(&key, value) == -ENOENT);
 
 	/* BPF_EXIST means update existing element. */
-	REQUIRE((map.elem_update_userspace(&key, value, BPF_EXIST) < 0 &&
-		 /* key=2 is not there. */
-		 errno == ENOENT));
+	REQUIRE(/* key=2 is not there. */
+		map.elem_update_userspace(&key, value, BPF_EXIST) == -ENOENT);
 
 	/* Insert key=2 element. */
 	REQUIRE(!(expected_key_mask & key));
@@ -247,16 +234,16 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 	 * inserted due to max_entries limit.
 	 */
 	key = 0;
-	REQUIRE((map.elem_update_userspace(&key, value, BPF_NOEXIST) < 0 &&
-		 errno == E2BIG));
+	REQUIRE(map.elem_update_userspace(&key, value, BPF_NOEXIST) == -E2BIG);
 
 	/* Check that key = 0 doesn't exist. */
-	REQUIRE((map.elem_delete_userspace(&key) < 0 && errno == ENOENT));
+	REQUIRE(map.elem_delete_userspace(&key) == -ENOENT);
 
 	/* Iterate over two elements. */
 	REQUIRE((map.map_get_next_key(NULL, &first_key) == 0 &&
 		 ((expected_key_mask & first_key) == first_key)));
-	while (!map.map_get_next_key(&key, &next_key)) {
+	int next_rc = 0;
+	while ((next_rc = map.map_get_next_key(&key, &next_key)) == 0) {
 		if (first_key) {
 			REQUIRE(next_key == first_key);
 			first_key = 0;
@@ -271,7 +258,7 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 
 		key = next_key;
 	}
-	REQUIRE(errno == ENOENT);
+	REQUIRE(next_rc == -ENOENT);
 
 	/* Update with BPF_EXIST. */
 	key = 1;
@@ -282,12 +269,12 @@ static void test_hashmap_percpu(std::string memory_name = SHM_NAME,
 	REQUIRE(map.elem_delete_userspace(&key) == 0);
 	key = 2;
 	REQUIRE(map.elem_delete_userspace(&key) == 0);
-	REQUIRE((map.elem_delete_userspace(&key) < 0 && errno == ENOENT));
+	REQUIRE(map.elem_delete_userspace(&key) == -ENOENT);
 
 	key = 0;
 	/* Check that map is empty. */
-	REQUIRE((map.map_get_next_key(NULL, &next_key) < 0 && errno == ENOENT));
-	REQUIRE((map.map_get_next_key(&key, &next_key) < 0 && errno == ENOENT));
+	REQUIRE(map.map_get_next_key(NULL, &next_key) == -ENOENT);
+	REQUIRE(map.map_get_next_key(&key, &next_key) == -ENOENT);
 }
 
 TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
@@ -296,14 +283,10 @@ TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
 }
 
 #define VALUE_SIZE 3
-static inline var_size_hash_map_impl
-helper_fill_hashmap(int max_entries, managed_shared_memory &mem)
+static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 {
 	int i, ret;
 	long long key, value[VALUE_SIZE] = {};
-
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), max_entries,
-				   0);
 
 	for (i = 0; i < max_entries; i++) {
 		key = i;
@@ -311,8 +294,6 @@ helper_fill_hashmap(int max_entries, managed_shared_memory &mem)
 		ret = map.elem_update(&key, value, BPF_NOEXIST);
 		REQUIRE((ret == 0 && "Unable to update hash map"));
 	}
-
-	return map;
 }
 
 static void test_hashmap_walk(std::string memory_name = SHM_NAME,
@@ -324,13 +305,14 @@ static void test_hashmap_walk(std::string memory_name = SHM_NAME,
 	long long key, value[VALUE_SIZE], next_key;
 	bool next_key_valid = true;
 
-	auto map = helper_fill_hashmap(max_entries, mem);
+	hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
+	fill_hashmap(map, max_entries);
 
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
 			return -1;
-		memcpy(value, returned_value, map.get_value_size());
+		memcpy(value, returned_value, sizeof(long long) * VALUE_SIZE);
 		return 0;
 	};
 
@@ -380,7 +362,7 @@ static void test_arraymap(std::string memory_name = SHM_NAME,
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
-			return -1;
+			return -ENOENT;
 		memcpy(value, returned_value, sizeof(value_size));
 		return 0;
 	};
@@ -391,8 +373,7 @@ static void test_arraymap(std::string memory_name = SHM_NAME,
 	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
 
 	value = 0;
-	REQUIRE((map.elem_update(&key, &value, BPF_NOEXIST) < 0 &&
-		 errno == EEXIST));
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
 
 	/* Check that key=1 can be found. */
 	REQUIRE((lookup_helper(&key, &value) == 0 && value == 1234));
@@ -405,23 +386,21 @@ static void test_arraymap(std::string memory_name = SHM_NAME,
 	 * due to max_entries limit.
 	 */
 	key = 2;
-	REQUIRE((map.elem_update(&key, &value, BPF_EXIST) < 0 &&
-		 errno == E2BIG));
+	REQUIRE(map.elem_update(&key, &value, BPF_EXIST) == -E2BIG);
 
 	/* Check that key = 2 doesn't exist. */
-	REQUIRE((lookup_helper(&key, &value) < 0 && errno == ENOENT));
+	REQUIRE(lookup_helper(&key, &value) == -ENOENT);
 
 	/* Iterate over two elements. */
 	REQUIRE((map.map_get_next_key(NULL, &next_key) == 0 && next_key == 0));
 	REQUIRE((map.map_get_next_key(&key, &next_key) == 0 && next_key == 0));
 	REQUIRE((map.map_get_next_key(&next_key, &next_key) == 0 &&
 		 next_key == 1));
-	REQUIRE((map.map_get_next_key(&next_key, &next_key) < 0 &&
-		 errno == ENOENT));
+	REQUIRE(map.map_get_next_key(&next_key, &next_key) == -ENOENT);
 
 	/* Delete shouldn't succeed. */
 	key = 1;
-	REQUIRE((map.elem_delete(&key) < 0 && errno == EINVAL));
+	REQUIRE(map.elem_delete(&key) == -EINVAL);
 }
 
 TEST_CASE("test_arraymap (kernel)", "[kernel]")
@@ -436,11 +415,12 @@ static void test_arraymap_percpu(std::string memory_name = SHM_NAME,
 	unsigned int nr_cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	BPF_DECLARE_PERCPU(long, values);
 	int key, next_key, i;
-	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), 2);
+	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), 2,
+				   nr_cpus);
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup_userspace(key);
 		if (!returned_value)
-			return -1;
+			return -ENOENT;
 		memcpy(value, returned_value, sizeof(values));
 		return 0;
 	};
@@ -453,8 +433,8 @@ static void test_arraymap_percpu(std::string memory_name = SHM_NAME,
 	REQUIRE(map.elem_update_userspace(&key, values, BPF_ANY) == 0);
 
 	bpf_percpu(values, 0) = 0;
-	REQUIRE((map.elem_update_userspace(&key, values, BPF_NOEXIST) < 0 &&
-		 errno == EEXIST));
+	REQUIRE(map.elem_update_userspace(&key, values, BPF_NOEXIST) ==
+		-EEXIST);
 
 	/* Check that key=1 can be found. */
 	REQUIRE((lookup_helper(&key, values) == 0 &&
@@ -468,23 +448,21 @@ static void test_arraymap_percpu(std::string memory_name = SHM_NAME,
 
 	/* Check that key=2 cannot be inserted due to max_entries limit. */
 	key = 2;
-	REQUIRE((map.elem_update_userspace(&key, values, BPF_EXIST) < 0 &&
-		 errno == E2BIG));
+	REQUIRE(map.elem_update_userspace(&key, values, BPF_EXIST) == -E2BIG);
 
 	/* Check that key = 2 doesn't exist. */
-	REQUIRE((lookup_helper(&key, values) < 0 && errno == ENOENT));
+	REQUIRE(lookup_helper(&key, values) == -ENOENT);
 
 	/* Iterate over two elements. */
 	REQUIRE((map.map_get_next_key(NULL, &next_key) == 0 && next_key == 0));
 	REQUIRE((map.map_get_next_key(&key, &next_key) == 0 && next_key == 0));
 	REQUIRE((map.map_get_next_key(&next_key, &next_key) == 0 &&
 		 next_key == 1));
-	REQUIRE((map.map_get_next_key(&next_key, &next_key) < 0 &&
-		 errno == ENOENT));
+	REQUIRE(map.map_get_next_key(&next_key, &next_key) == -ENOENT);
 
 	/* Delete shouldn't succeed. */
 	key = 1;
-	REQUIRE((map.elem_delete_userspace(&key) < 0 && errno == EINVAL));
+	REQUIRE(map.elem_delete_userspace(&key) == -EINVAL);
 }
 TEST_CASE("test_arraymap_percpu (kernel)", "[kernel]")
 {
@@ -502,7 +480,8 @@ TEST_CASE("test_arraymap_percpu_many_keys (kernel)", "[kernel]")
 	unsigned int nr_keys = 2000;
 	int key, i;
 
-	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), nr_keys);
+	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), nr_keys,
+				   nr_cpus);
 
 	for (i = 0; i < (int)nr_cpus; i++)
 		bpf_percpu(values, i) = i + 10;
@@ -533,13 +512,12 @@ TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 	} key;
 	int i, value;
 
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
-				   0);
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
-			return -1;
-		memcpy(value, returned_value, map.get_value_size());
+			return -ENOENT;
+		memcpy(value, returned_value, sizeof(int));
 		return 0;
 	};
 
@@ -551,20 +529,19 @@ TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 	}
 
 	key.c = -1;
-	REQUIRE((map.elem_update(&key, &value, BPF_NOEXIST) < 0 &&
-		 errno == E2BIG));
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -E2BIG);
 
 	/* Iterate through all elements. */
 	REQUIRE(map.map_get_next_key(NULL, &key) == 0);
 	key.c = -1;
 	for (i = 0; i < MAP_SIZE; i++)
 		REQUIRE(map.map_get_next_key(&key, &key) == 0);
-	REQUIRE((map.map_get_next_key(&key, &key) < 0 && errno == ENOENT));
+	REQUIRE(map.map_get_next_key(&key, &key) == -ENOENT);
 
 	key.c = 0;
 	REQUIRE((lookup_helper(&key, &value) == 0 && value == 0));
 	key.a = 1;
-	REQUIRE((lookup_helper(&key, &value) < 0 && errno == ENOENT));
+	REQUIRE(lookup_helper(&key, &value) == -ENOENT);
 }
 
 static void
@@ -582,7 +559,8 @@ run_parallel(int tasks, std::function<void(int idx)> fn,
 TEST_CASE("test_map_stress (kernel)", "[kernel]")
 {
 	const auto start_and_run_task = [&](void (*fn)(std::string, bool),
-					    const char *shm_name) {
+					    const char *shm_name,
+					    size_t shm_size = 20 << 20) {
 		run_parallel(
 			100,
 			[=](int idx) {
@@ -591,14 +569,15 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 					shm_name, idx);
 				fn(shm_name, false);
 			},
-			std::make_unique<shm_initializer>(shm_name, true));
+			std::make_unique<shm_initializer>(shm_name, true,
+							  shm_size));
 	};
 
 	start_and_run_task(test_hashmap, "_SHM__PARALLEL_TEST_HASHMAP");
 	start_and_run_task(test_hashmap_percpu,
 			   "_SHM__PARALLEL_TEST_HASHMAP_PERCPU");
 	start_and_run_task(test_hashmap_sizes,
-			   "_SHM__PARALLEL_TEST_HASHMAP_SIZES");
+			   "_SHM__PARALLEL_TEST_HASHMAP_SIZES", 128 << 20);
 
 	start_and_run_task(test_arraymap, "_SHM__PARALLEL_TEST_ARRAYMAP");
 	start_and_run_task(test_arraymap_percpu,
@@ -611,32 +590,22 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 #define DO_UPDATE 1
 #define DO_DELETE 0
 
-struct pthread_spinlock_guard {
-	pthread_spinlock_t &lock;
-	pthread_spinlock_guard(pthread_spinlock_t &lock) : lock(lock)
-	{
-		pthread_spin_lock(&lock);
-	}
-	~pthread_spinlock_guard()
-	{
-		pthread_spin_unlock(&lock);
-	}
-};
-
-static int map_update_retriable(var_size_hash_map_impl &map, const void *key,
+static int map_update_retriable(hash_map_impl &map, const void *key,
 				const void *value, int flags, int attempts,
-				pthread_spinlock_t &lock)
+				std::mutex &lock)
 {
 	int delay = rand() % MIN_DELAY_RANGE_US;
 
 	while (true) {
+		long rc;
 		{
-			pthread_spinlock_guard guard(lock);
-			if (map.elem_update(key, value, flags) == 0)
+			std::lock_guard<std::mutex> guard(lock);
+			rc = map.elem_update(key, value, flags);
+			if (rc == 0)
 				break;
 		}
-		if (!attempts || (errno != EAGAIN && errno != EBUSY))
-			return -errno;
+		if (!attempts || (rc != -EAGAIN && rc != -EBUSY))
+			return static_cast<int>(rc);
 
 		if (delay <= MAX_DELAY_US / 2)
 			delay *= 2;
@@ -648,19 +617,21 @@ static int map_update_retriable(var_size_hash_map_impl &map, const void *key,
 	return 0;
 }
 
-static int map_delete_retriable(var_size_hash_map_impl &map, const void *key,
-				int attempts, pthread_spinlock_t &lock)
+static int map_delete_retriable(hash_map_impl &map, const void *key,
+				int attempts, std::mutex &lock)
 {
 	int delay = rand() % MIN_DELAY_RANGE_US;
 
 	while (true) {
+		long rc;
 		{
-			pthread_spinlock_guard guard(lock);
-			if (map.elem_delete(key) == 0)
+			std::lock_guard<std::mutex> guard(lock);
+			rc = map.elem_delete(key);
+			if (rc == 0)
 				break;
 		}
-		if (!attempts || (errno != EAGAIN && errno != EBUSY))
-			return -errno;
+		if (!attempts || (rc != -EAGAIN && rc != -EBUSY))
+			return static_cast<int>(rc);
 
 		if (delay <= MAX_DELAY_US / 2)
 			delay *= 2;
@@ -673,8 +644,8 @@ static int map_delete_retriable(var_size_hash_map_impl &map, const void *key,
 }
 
 static void test_update_delete(unsigned int fn, int do_update,
-			       var_size_hash_map_impl &map,
-			       const char *shm_name, pthread_spinlock_t &lock)
+			       hash_map_impl &map,
+			       const char *shm_name, std::mutex &lock)
 {
 	int i, key, value, err;
 
@@ -712,33 +683,27 @@ TEST_CASE("test_map_parallel (kernel)", "[kernel][large_memory]")
 
 	int i, key = 0, value = 0, j = 0;
 
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
-				   0);
-	pthread_spinlock_t lock;
-	pthread_spin_init(&lock, 0);
+	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	std::mutex lock;
 again:
 	/* Use the same fd in children to add elements to this map:
 	 * child_0 adds key=0, key=1024, key=2048, ...
 	 * child_1 adds key=1, key=1025, key=2049, ...
 	 * child_1023 adds key=1023, ...
 	 */
-	// data[0] = fd;
-	// data[1] = DO_UPDATE;
-	// run_parallel(TASKS, test_update_delete, data);
 	run_parallel(TASKS, [&](int idx) {
 		test_update_delete(idx, DO_UPDATE, map, SHM_NAME, lock);
 	});
 	SPDLOG_DEBUG("parallel update done");
 	/* Check that key=0 is already there. */
-	REQUIRE((map.elem_update(&key, &value, BPF_NOEXIST) < 0 &&
-		 errno == EEXIST));
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
 
 	/* Check that all elements were inserted. */
 	REQUIRE(map.map_get_next_key(NULL, &key) == 0);
 	key = -1;
 	for (i = 0; i < MAP_SIZE; i++)
 		REQUIRE(map.map_get_next_key(&key, &key) == 0);
-	REQUIRE((map.map_get_next_key(&key, &key) < 0 && errno == ENOENT));
+	REQUIRE(map.map_get_next_key(&key, &key) == -ENOENT);
 
 	/* Another check for all elements */
 	for (i = 0; i < MAP_SIZE; i++) {
@@ -758,48 +723,69 @@ again:
 	SPDLOG_DEBUG("parallel delete done");
 	/* Nothing should be left. */
 	key = -1;
-	REQUIRE((map.map_get_next_key(NULL, &key) < 0 && errno == ENOENT));
-	REQUIRE((map.map_get_next_key(&key, &key) < 0 && errno == ENOENT));
+	REQUIRE(map.map_get_next_key(NULL, &key) == -ENOENT);
+	REQUIRE(map.map_get_next_key(&key, &key) == -ENOENT);
 
 	key = 0;
 	map.elem_delete(&key);
 	if (j++ < 5)
 		goto again;
-	pthread_spin_destroy(&lock);
 }
 
-TEST_CASE("test_map_rdonly (kernel)", "[kernel]")
+// Creation-flag enforcement (BPF_F_RDONLY/BPF_F_WRONLY) lives in
+// bpf_map_handler and is covered by test_map_flags_enforcement.cpp. This
+// case exercises the preallocated LRU backend directly over real SHM.
+TEST_CASE("test_lru_hashmap (kernel)", "[kernel]")
 {
 	shm_initializer shm(SHM_NAME, true);
 	auto &mem = *shm.mem;
-	int key = 0, value = 0;
+	long long key, next_key, value, out;
+	lru_hash_map_impl map(mem, 4, sizeof(key), sizeof(value));
 
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
-				   BPF_F_RDONLY);
+	for (key = 1; key <= 4; key++) {
+		value = key * 10;
+		REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == 0);
+	}
+
+	// BPF_NOEXIST on an existing key and BPF_EXIST on an absent key.
 	key = 1;
-	value = 1234;
-	/* Try to insert key=1 element. */
-	REQUIRE((map.elem_update(&key, &value, BPF_ANY) < 0 && errno == EPERM));
+	value = 999;
+	REQUIRE(map.elem_update(&key, &value, BPF_NOEXIST) == -EEXIST);
+	long long absent = 42;
+	REQUIRE(map.elem_update(&absent, &value, BPF_EXIST) == -ENOENT);
 
-	/* Check that key=1 is not found. */
-	REQUIRE((map.elem_lookup(&key) == nullptr && errno == ENOENT));
-	REQUIRE((map.map_get_next_key(&key, &value) < 0 && errno == ENOENT));
-}
+	// Touch oldest key 1 plus keys 3..4 so key 2 is the true LRU entry.
+	for (long long k : { 1LL, 3LL, 4LL }) {
+		key = k;
+		REQUIRE(map.elem_lookup(&key) != nullptr);
+	}
 
-TEST_CASE("test_map_wronly (kernel)", "[kernel]")
-{
-	shm_initializer shm(SHM_NAME, true);
-	auto &mem = *shm.mem;
-	int key = 0, value = 0;
-
-	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
-				   BPF_F_WRONLY);
-	key = 1;
-	value = 1234;
-	/* Insert key=1 element. */
+	// A fifth key evicts untouched key 2 while refreshed key 1 survives.
+	key = 5;
+	value = 50;
 	REQUIRE(map.elem_update(&key, &value, BPF_ANY) == 0);
+	key = 1;
+	auto *kept = static_cast<long long *>(map.elem_lookup(&key));
+	REQUIRE(kept != nullptr);
+	REQUIRE(*kept == 10);
+	key = 2;
+	REQUIRE(map.elem_lookup(&key) == nullptr);
 
-	/* Check that reading elements and keys from the map is not allowed. */
-	REQUIRE((map.elem_lookup(&key) == nullptr && errno == EPERM));
-	REQUIRE((map.map_get_next_key(&key, &value) < 0 && errno == EPERM));
+	// lookup_and_delete returns the value and drops the entry.
+	key = 3;
+	REQUIRE(map.lookup_and_delete(&key, &out) == 0);
+	REQUIRE(out == 30);
+	REQUIRE(map.elem_lookup(&key) == nullptr);
+
+	// Iteration visits every surviving key exactly once.
+	size_t count = 0;
+	key = 0;
+	REQUIRE(map.map_get_next_key(nullptr, &next_key) == 0);
+	int next_rc = 0;
+	do {
+		++count;
+		key = next_key;
+	} while ((next_rc = map.map_get_next_key(&key, &next_key)) == 0);
+	REQUIRE(next_rc == -ENOENT);
+	REQUIRE(count == 3);
 }

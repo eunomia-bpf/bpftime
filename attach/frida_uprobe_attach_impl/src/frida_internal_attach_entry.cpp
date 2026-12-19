@@ -2,14 +2,19 @@
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida_attach_entry.hpp"
 #include <dlfcn.h>
+#include <cerrno>
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <frida_register_conversion.hpp>
 using namespace bpftime::attach;
-GType uprobe_listener_get_type();
 
 extern "C" uint64_t __bpftime_frida_attach_manager__replace_handler();
 extern "C" void *__bpftime_frida_attach_manager__override_handler();
+
+static void uprobe_listener_on_enter(GumInvocationContext *context,
+				     gpointer user_data);
+static void uprobe_listener_on_leave(GumInvocationContext *context,
+				     gpointer user_data);
 
 namespace
 {
@@ -106,79 +111,123 @@ std::string build_frida_attach_failure_message(const char *operation,
 		describe_attach_target(function), format_target_bytes(function));
 }
 
+// Saves the per-thread override-return callback on entry and restores the
+// previous value on every exit path (override early-return and exceptions
+// included), so one hook never leaves its callback installed for later hooks.
+struct override_return_scope_guard {
+	override_return_set_callback saved;
+	explicit override_return_scope_guard(
+		override_return_set_callback next) noexcept
+		: saved(curr_thread_override_return_callback)
+	{
+		curr_thread_override_return_callback = next;
+	}
+	~override_return_scope_guard() noexcept
+	{
+		curr_thread_override_return_callback = saved;
+	}
+};
+
 } // namespace
 
-frida_internal_attach_entry::frida_internal_attach_entry(
-	void *function, int basic_attach_type, GumInterceptor *interceptor)
-	: function(function)
+int frida_internal_attach_entry::ensure_listener(int attach_type)
 {
-	struct interceptor_transaction {
-		GumInterceptor *interceptor;
-		interceptor_transaction(GumInterceptor *interceptor)
-			: interceptor(interceptor)
-		{
-			gum_interceptor_begin_transaction(interceptor);
-		}
-		~interceptor_transaction()
-		{
-			gum_interceptor_end_transaction(interceptor);
-		}
-	} _transaction(interceptor);
-	override_return_callback = nullptr;
-	if (basic_attach_type == ATTACH_UPROBE ||
-	    basic_attach_type == ATTACH_URETPROBE) {
-		frida_gum_invocation_listener =
-			(GumInvocationListener *)g_object_new(
-				uprobe_listener_get_type(), NULL);
-
-		if (int err = gum_interceptor_attach(
-			    interceptor, function,
-			    frida_gum_invocation_listener, this);
-		    err < 0) {
-			auto message = build_frida_attach_failure_message(
-				"gum_interceptor_attach", function,
-				basic_attach_type, err);
-			SPDLOG_ERROR("{}", message);
-			throw std::runtime_error(message);
-		}
-	} else if (basic_attach_type == ATTACH_UPROBE_OVERRIDE) {
-		if (int err = gum_interceptor_replace(
-			    interceptor, function,
-			    (void *)__bpftime_frida_attach_manager__override_handler,
-			    this, nullptr);
-		    err < 0) {
-			auto message = build_frida_attach_failure_message(
-				"gum_interceptor_replace", function,
-				basic_attach_type, err);
-			SPDLOG_ERROR("{}", message);
-			throw std::runtime_error(message);
-		}
-		override_return_callback = override_return_set_callback(
-			[&](uint64_t ctx, uint64_t v) {
-				SPDLOG_DEBUG(
-					"Frida attach manager: received override return, value {}, context {:x}",
-					v, ctx);
-				is_overrided = true;
-				user_ret = v;
-				user_ret_ctx = ctx;
-			});
+	if (attach_type != ATTACH_UPROBE && attach_type != ATTACH_URETPROBE)
+		return 0;
+	auto **slot = attach_type == ATTACH_UPROBE ? &uprobe_listener :
+						     &uretprobe_listener;
+	if (*slot != nullptr)
+		return 0;
+	*slot = attach_type == ATTACH_UPROBE ?
+			gum_make_probe_listener(uprobe_listener_on_enter, this,
+						nullptr) :
+			gum_make_call_listener(nullptr, uprobe_listener_on_leave,
+					       this, nullptr);
+	if (*slot == nullptr) {
+		SPDLOG_ERROR(
+			"Unable to create Frida listener for attach_type={} at function 0x{:x}",
+			attach_type_to_string(attach_type),
+			(uintptr_t)function);
+		return -ENOMEM;
 	}
-	this->interceptor = gum_object_ref(interceptor);
+	gum_interceptor_begin_transaction(interceptor);
+	if (int err = gum_interceptor_attach(interceptor, function, *slot,
+					     nullptr);
+	    err < 0) {
+		auto message = build_frida_attach_failure_message(
+			"gum_interceptor_attach", function, attach_type, err);
+		g_object_unref(*slot);
+		*slot = nullptr;
+		gum_interceptor_end_transaction(interceptor);
+		SPDLOG_ERROR("{}", message);
+		return -EINVAL;
+	}
+	gum_interceptor_end_transaction(interceptor);
+	return 0;
+}
+
+frida_internal_attach_entry::frida_internal_attach_entry(
+	void *function, GumInterceptor *interceptor)
+	: function(function),
+	  interceptor((GumInterceptor *)g_object_ref(interceptor))
+{
+}
+
+int frida_internal_attach_entry::init(int basic_attach_type)
+{
+	if (basic_attach_type == ATTACH_UPROBE ||
+	    basic_attach_type == ATTACH_URETPROBE)
+		return ensure_listener(basic_attach_type);
+	if (basic_attach_type != ATTACH_UPROBE_OVERRIDE)
+		return 0;
+	gum_interceptor_begin_transaction(interceptor);
+	GumReplaceOptions options = {};
+	options.replacement_data = this;
+	int err = gum_interceptor_replace(
+		interceptor, function,
+		(void *)__bpftime_frida_attach_manager__override_handler,
+		nullptr, &options);
+	if (err < 0) {
+		auto message = build_frida_attach_failure_message(
+			"gum_interceptor_replace", function, basic_attach_type,
+			err);
+		gum_interceptor_end_transaction(interceptor);
+		SPDLOG_ERROR("{}", message);
+		return -EINVAL;
+	}
+	gum_interceptor_end_transaction(interceptor);
+	is_replaced = true;
+	override_return_callback = {
+		[](void *raw, uint64_t ctx, uint64_t v) noexcept {
+			auto *self =
+				static_cast<frida_internal_attach_entry *>(raw);
+			SPDLOG_DEBUG(
+				"Frida attach manager: received override return, value {}, context {:x}",
+				v, ctx);
+			self->is_overrided = true;
+			self->user_ret = v;
+		},
+		this,
+	};
+	return 0;
 }
 
 frida_internal_attach_entry::~frida_internal_attach_entry()
 {
 	SPDLOG_DEBUG("Destroy internal attach at {:x}", (uintptr_t)function);
-	if (frida_gum_invocation_listener) {
-		gum_interceptor_detach(interceptor,
-				       frida_gum_invocation_listener);
-		g_object_unref(frida_gum_invocation_listener);
-		SPDLOG_DEBUG("Detached listener");
-	} else {
+	if (interceptor == nullptr)
+		return;
+	for (auto *listener : { uprobe_listener, uretprobe_listener }) {
+		if (listener != nullptr) {
+			gum_interceptor_detach(interceptor, listener);
+			g_object_unref(listener);
+		}
+	}
+	if (is_replaced) {
 		gum_interceptor_revert(interceptor, function);
 		SPDLOG_DEBUG("Reverted function replace");
 	}
-	gum_object_unref(interceptor);
+	g_object_unref(interceptor);
 	SPDLOG_DEBUG("Destructor of frida_internal_attach_entry exiting..");
 }
 
@@ -192,19 +241,12 @@ bool frida_internal_attach_entry::has_override() const
 	return false;
 }
 
-bool frida_internal_attach_entry::has_uprobe_or_uretprobe() const
-{
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE ||
-		    v->get_type() == ATTACH_URETPROBE) {
-			return true;
-		}
-	}
-	return false;
-}
-
 void frida_internal_attach_entry::run_filter_callback(const pt_regs &regs) const
 {
+	attach_callback_scope callback_scope;
+	if (!callback_scope.entered())
+		return;
+
 	for (auto v : user_attaches) {
 		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
 			v->run_callback<ATTACH_UPROBE_OVERRIDE_INDEX>(regs);
@@ -215,12 +257,15 @@ void frida_internal_attach_entry::run_filter_callback(const pt_regs &regs) const
 	SPDLOG_ERROR(
 		"Filter attach not found at function {:x}, but try to get filter callback",
 		(uintptr_t)function);
-	throw std::runtime_error("Unable to find filter callback");
 }
 
 void frida_internal_attach_entry::iterate_uprobe_callbacks(
 	const pt_regs &regs) const
 {
+	attach_callback_scope callback_scope;
+	if (!callback_scope.entered())
+		return;
+
 	for (auto v : user_attaches) {
 		if (v->get_type() == ATTACH_UPROBE) {
 			v->run_callback<ATTACH_UPROBE_INDEX>(regs);
@@ -231,6 +276,10 @@ void frida_internal_attach_entry::iterate_uprobe_callbacks(
 void frida_internal_attach_entry::iterate_uretprobe_callbacks(
 	const pt_regs &regs) const
 {
+	attach_callback_scope callback_scope;
+	if (!callback_scope.entered())
+		return;
+
 	for (auto v : user_attaches) {
 		if (v->get_type() == ATTACH_URETPROBE) {
 			v->run_callback<ATTACH_URETPROBE_INDEX>(regs);
@@ -246,99 +295,69 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	bpftime::pt_regs regs;
 
 	ctx = gum_interceptor_get_current_invocation();
-	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
-	auto hook_entry = (frida_internal_attach_entry *)
-		gum_invocation_context_get_replacement_data(ctx);
-	hook_entry->is_overrided = false;
-	curr_thread_override_return_callback =
-		hook_entry->override_return_callback;
-
 	auto arg0 = gum_invocation_context_get_nth_argument(ctx, 0);
 	auto arg1 = gum_invocation_context_get_nth_argument(ctx, 1);
 	auto arg2 = gum_invocation_context_get_nth_argument(ctx, 2);
 	auto arg3 = gum_invocation_context_get_nth_argument(ctx, 3);
 	auto arg4 = gum_invocation_context_get_nth_argument(ctx, 4);
 	ufunc_func func = (ufunc_func)ctx->function;
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return func((void *)arg0, (void *)arg1, (void *)arg2,
+			    (void *)arg3, (void *)arg4);
 
+	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+	auto hook_entry = (frida_internal_attach_entry *)
+		gum_invocation_context_get_replacement_data(ctx);
+	hook_entry->is_overrided = false;
+	override_return_scope_guard override_guard(
+		hook_entry->override_return_callback);
+
+	const int saved_errno = errno;
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
 
 	hook_entry->run_filter_callback(regs);
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
+	errno = saved_errno;
 	if (hook_entry->is_overrided) {
 		auto value = (uintptr_t)hook_entry->user_ret;
 		SPDLOG_DEBUG("Using override return value: {}", value);
 		return (void *)value;
-	} else {
-		return func((void *)arg0, (void *)arg1, (void *)arg2,
-			    (void *)arg3, (void *)arg4);
 	}
+	return func((void *)arg0, (void *)arg1, (void *)arg2, (void *)arg3,
+		    (void *)arg4);
 }
 
-static void uprobe_listener_iface_init(gpointer g_iface, gpointer iface_data);
-
-typedef struct _UprobeListener UprobeListener;
-
-struct _UprobeListener {
-	GObject parent;
-};
-
-#define EXAMPLE_TYPE_LISTENER (uprobe_listener_get_type())
-G_DECLARE_FINAL_TYPE(UprobeListener, uprobe_listener, EXAMPLE, LISTENER,
-		     GObject)
-G_DEFINE_TYPE_EXTENDED(UprobeListener, uprobe_listener, G_TYPE_OBJECT, 0,
-		       G_IMPLEMENT_INTERFACE(GUM_TYPE_INVOCATION_LISTENER,
-					     uprobe_listener_iface_init))
-
-static void uprobe_listener_on_enter(GumInvocationListener *listener,
-				     GumInvocationContext *ic)
+static void uprobe_listener_on_enter(GumInvocationContext *ctx,
+				     gpointer user_data)
 {
-	UprobeListener *self = EXAMPLE_LISTENER(listener);
-	auto *hook_entry = (frida_internal_attach_entry *)
-		gum_invocation_context_get_listener_function_data(ic);
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return;
+	const int saved_errno = errno;
+	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uprobe at uprobe_listener_on_enter");
-	GumInvocationContext *ctx;
 	bpftime::pt_regs regs;
-	ctx = gum_interceptor_get_current_invocation();
 	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
 
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
-
 	hook_entry->iterate_uprobe_callbacks(regs);
-
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
+	errno = saved_errno;
 }
 
-static void uprobe_listener_on_leave(GumInvocationListener *listener,
-				     GumInvocationContext *ic)
+static void uprobe_listener_on_leave(GumInvocationContext *ctx,
+				     gpointer user_data)
 {
-	auto *hook_entry = (frida_internal_attach_entry *)
-		gum_invocation_context_get_listener_function_data(ic);
+	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
+		return;
+	const int saved_errno = errno;
+	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uretprobe at uprobe_listener_on_leave");
 	bpftime::pt_regs regs;
-	GumInvocationContext *ctx;
-	ctx = gum_interceptor_get_current_invocation();
 	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
 	hook_entry->iterate_uretprobe_callbacks(regs);
-}
-
-static void uprobe_listener_class_init(UprobeListenerClass *klass)
-{
-	(void)EXAMPLE_IS_LISTENER;
-}
-
-static void uprobe_listener_iface_init(gpointer g_iface, gpointer iface_data)
-{
-	GumInvocationListenerInterface *iface =
-		(GumInvocationListenerInterface *)g_iface;
-
-	iface->on_enter = uprobe_listener_on_enter;
-	iface->on_leave = uprobe_listener_on_leave;
-}
-
-static void uprobe_listener_init(UprobeListener *self)
-{
+	errno = saved_errno;
 }

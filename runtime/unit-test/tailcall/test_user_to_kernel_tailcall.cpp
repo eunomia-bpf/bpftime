@@ -11,10 +11,13 @@
 #include <bpf/bpf.h>
 #include <bpf_map/userspace/prog_array.hpp>
 #include <unit-test/common_def.hpp>
+#include <cerrno>
+#include <unistd.h>
 #include "bpftime_shm_internal.hpp"
 using namespace bpftime;
 
-static const char *SHM_NAME = "BPFTIME_PROG_ARRAY_AND_TAIL_CALL_TEST_SHM";
+static const test_shm_name SHM_NAME(
+	"BPFTIME_PROG_ARRAY_AND_TAIL_CALL_TEST_SHM");
 static const int PROG_ARRAY_MAP_FD = 1001;
 TEST_CASE("Test tail calling from userspace to kernel")
 {
@@ -23,7 +26,13 @@ TEST_CASE("Test tail calling from userspace to kernel")
 	LIBBPF_OPTS(bpf_map_create_opts, map_create_opts);
 	int map_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "simple_map", 4, 4, 1024,
 				    &map_create_opts);
-	SPDLOG_INFO("Map create err = {}", errno);
+	int map_errno = errno;
+	SPDLOG_INFO("Map create err = {}", map_errno);
+	// Without CAP_BPF (or with kernel BPF unavailable) this case cannot
+	// run; skip instead of failing so unprivileged runners stay green.
+	if (map_fd < 0 && (map_errno == EPERM || map_errno == EACCES ||
+			   map_errno == ENOSYS))
+		SKIP("kernel BPF unavailable: bpf_map_create errno " << map_errno);
 	REQUIRE(map_fd >= 0);
 	SPDLOG_INFO("Created kernel map fd {}", map_fd);
 	char log_buf[1 << 16];
@@ -61,7 +70,13 @@ TEST_CASE("Test tail calling from userspace to kernel")
 	int prog_fd = bpf_prog_load(BPF_PROG_TYPE_RAW_TRACEPOINT, "test_prog",
 				    "GPL", insns, std::size(insns), &load_opts);
 	if (prog_fd < 0) {
+		int load_errno = errno;
 		SPDLOG_ERROR("Unable to load: \n{}", log_buf);
+		if (load_errno == EPERM) {
+			close(map_fd);
+			SKIP("kernel BPF program load not permitted: errno "
+			     << load_errno);
+		}
 	}
 	REQUIRE(prog_fd >= 0);
 	SPDLOG_INFO("Kernel program fd: {}", prog_fd);
@@ -105,10 +120,8 @@ TEST_CASE("Test tail calling from userspace to kernel")
 		// call 0x0c
 		BPF_EMIT_CALL(0x0c), BPF_EXIT_INSN()
 	};
-	bpftime::runtime_config config;
-	config.set_vm_name("llvm");
 	bpftime_prog prog((const ebpf_inst *)user_insn, std::size(user_insn),
-			  "user_prog",std::move(config));
+			  "user_prog");
 	REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
 			.add_helper_group_to_prog(&prog) == 0);
 	REQUIRE(prog.bpftime_prog_load(false) == 0);

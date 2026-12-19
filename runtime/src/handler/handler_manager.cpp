@@ -7,13 +7,11 @@
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
 #include "spdlog/spdlog.h"
+#include <boost/interprocess/exceptions.hpp>
 #include <cerrno>
 #include <handler/handler_manager.hpp>
 #include <variant>
 #include <algorithm>
-#if __APPLE__
-#include "spinlock_wrapper.hpp"
-#endif
 namespace bpftime
 {
 handler_manager::handler_manager(managed_shared_memory &mem,
@@ -34,11 +32,15 @@ handler_manager::~handler_manager()
 
 const handler_variant &handler_manager::get_handler(int fd) const
 {
+	static const handler_variant oob_handler = unused_handler{};
+	if (fd < 0 || (std::size_t)fd >= handlers.size()) return oob_handler;
 	return handlers[fd];
 }
 
 const handler_variant &handler_manager::operator[](int idx) const
 {
+	static const handler_variant oob_handler = unused_handler{};
+	if (idx < 0 || (std::size_t)idx >= handlers.size()) return oob_handler;
 	return handlers[idx];
 }
 std::size_t handler_manager::size() const
@@ -59,6 +61,11 @@ int handler_manager::set_handler_at_empty_slot(handler_variant &&handler,
 int handler_manager::set_handler(int fd, handler_variant &&handler,
 				 managed_shared_memory &memory)
 {
+	shm_write_window_guard shm_window;
+	if (fd < 0 || (std::size_t)fd >= handlers.size()) {
+		SPDLOG_ERROR("set_handler: fd {} out of range [0, {})", fd, handlers.size());
+		return -ENOSPC;
+	}
 	if (is_allocated(fd)) {
 		SPDLOG_ERROR("set_handler failed for fd {} aleady exists", fd);
 		return -EEXIST;
@@ -70,10 +77,26 @@ int handler_manager::set_handler(int fd, handler_variant &&handler,
 	}
 	SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 	handlers[fd] = std::move(handler);
-	if (std::holds_alternative<bpf_map_handler>(handlers[fd])) {
-		auto &map_handler = std::get<bpf_map_handler>(handlers[fd]);
-		if (!map_handler.has_map_impl()) {
-			map_handler.map_init(memory);
+	if (auto *map_handler =
+		    std::get_if<bpf_map_handler>(&handlers[fd])) {
+		if (!map_handler->has_map_impl()) {
+			int init_rc;
+			try {
+				init_rc = map_handler->map_init(memory);
+			} catch (const boost::interprocess::bad_alloc &) {
+				clear_id_at(fd, memory);
+				throw;
+			}
+			if (init_rc != 0) {
+				// map_init rejected the configuration (e.g. bad
+				// map-in-map value_size). Roll back the slot so the
+				// failed fd is not left as an empty handler that later
+				// lookups would dereference.
+				SPDLOG_ERROR("map_init failed for fd {}: {}", fd,
+					     init_rc);
+				clear_id_at(fd, memory);
+				return init_rc;
+			}
 		}
 	}
 	return fd;
@@ -84,29 +107,30 @@ bool handler_manager::is_allocated(int fd) const
 	if (fd < 0 || (std::size_t)fd >= handlers.size()) {
 		return false;
 	}
-	return !std::holds_alternative<unused_handler>(handlers.at(fd));
+	return !std::holds_alternative<unused_handler>(handlers[fd]);
 }
 
 void handler_manager::clear_id_at(int fd, managed_shared_memory &memory)
 {
+	shm_write_window_guard shm_window;
 	if (fd < 0 || (std::size_t)fd >= handlers.size()) {
 		return;
 	}
-	if (std::holds_alternative<bpf_map_handler>(handlers[fd])) {
-		std::get<bpf_map_handler>(handlers[fd]).map_free(memory);
+	if (auto *map_handler =
+		    std::get_if<bpf_map_handler>(&handlers[fd])) {
+		map_handler->map_free(memory);
 	} else if (std::holds_alternative<bpf_perf_event_handler>(
 			   handlers[fd])) {
 		// Clean attached programs..
 		SPDLOG_DEBUG("Destroying perf event handler {}", fd);
 		for (size_t i = 0; i < handlers.size(); i++) {
 			auto &handler = handlers[i];
-			if (std::holds_alternative<bpf_link_handler>(handler)) {
-				auto &link_handler =
-					std::get<bpf_link_handler>(handler);
-				if (link_handler.attach_target_id == fd) {
+			if (auto *link_handler =
+				    std::get_if<bpf_link_handler>(&handler)) {
+				if (link_handler->attach_target_id == fd) {
 					SPDLOG_DEBUG(
 						"Remove link handler with id {}, prog id {}, due to the removal of perf event {}",
-						i, link_handler.prog_id, fd);
+						i, link_handler->prog_id, fd);
 					clear_id_at(i, memory);
 				}
 			}
@@ -115,19 +139,25 @@ void handler_manager::clear_id_at(int fd, managed_shared_memory &memory)
 		SPDLOG_DEBUG("Destroying prog ehandler {}", fd);
 		for (size_t i = 0; i < handlers.size(); i++) {
 			auto &handler = handlers[i];
-			if (std::holds_alternative<bpf_link_handler>(handler)) {
-				auto &link_handler =
-					std::get<bpf_link_handler>(handler);
-				if (link_handler.prog_id == fd) {
+			if (auto *link_handler =
+				    std::get_if<bpf_link_handler>(&handler)) {
+				if (link_handler->prog_id == fd) {
 					SPDLOG_DEBUG(
 						"Remove link handler with id {}, perf event id {}, due to the removal of perf event {}",
 						i,
-						link_handler.attach_target_id,
+						link_handler->attach_target_id,
 						fd);
 					clear_id_at(i, memory);
 				}
 			}
 		}
+	} else if (auto *link_handler =
+			   std::get_if<bpf_link_handler>(&handlers[fd])) {
+		auto target_fd = link_handler->attach_target_id;
+		handlers[fd] = unused_handler();
+		SPDLOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target_fd);
+		clear_id_at(target_fd, memory);
+		return;
 	}
 	handlers[fd] = unused_handler();
 }
@@ -144,6 +174,7 @@ int handler_manager::find_minimal_unused_idx() const
 
 void handler_manager::clear_all(managed_shared_memory &memory)
 {
+	shm_write_window_guard shm_window;
 	for (std::size_t i = 0; i < handlers.size(); i++) {
 		if (is_allocated(i)) {
 			clear_id_at(i, memory);

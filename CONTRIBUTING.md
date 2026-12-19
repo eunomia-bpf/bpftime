@@ -14,6 +14,10 @@ and checkout the [examples of good first issues](https://github.com/eunomia-bpf/
 
 ## Reporting issues and suggesting new features
 
+For code or documentation changes, open a pull request directly. An issue is not
+a prerequisite. Use the pull request description for the problem, design,
+validation and any open design questions; link existing discussions when useful.
+
 If you find that the project is not working properly, please file a report using
 the [Bug Report template](https://github.com/eunomia-bpf/bpftime/issues/new?assignees=&labels=bug&template=bug_report.md&title=[BUG]).
 Should the template provided not suit your needs, feel free to make a
@@ -48,19 +52,30 @@ guidelines:
 
 ### DOs
 
-* **DO** create one pull request per Issue, and ensure that the Issue is linked
-in the pull request. You can follow the Pull Request Template
-for this.
+* **DO** keep each pull request focused on one root cause or cohesive capability
+(splitting broad changes into separate atomic pull requests when needed). Use the
+Pull Request Template; link a related issue or discussion if one exists.
 
 * **DO** follow our [Coding and Style](#style-guidelines) guidelines, and keep code
 changes as small as possible.
 
+* **DO** read [DECISIONS.md](DECISIONS.md) before starting a change. It records
+the design questions the maintainers have settled; a pull request that reverses
+one of them needs a new maintainer decision first.
+
+* **DO** put new files and directories under an existing top-level
+directory. Do not add files or directories at the top level of the
+repository, and do not change the top-level `README.md`.
+
 * **DO** include corresponding tests whenever possible.
+
+* **DO** include a benchmark and a performance impact analysis in every pull
+request: master vs. your change on the same machine, plus which hot paths the
+change touches and what it adds or removes there. The Pull Request Template has
+a section for it.
 
 * **DO** check for additional occurrences of the same problem in other parts of the
 codebase before submitting your PR.
-
-* **DO** link the issue you are addressing in the pull request.
 
 * **DO** write a good description for your pull request. More detail is better.
 Describe *why* the change is being made and *why* you have chosen a particular solution.
@@ -68,9 +83,9 @@ Describe any manual testing you performed to validate your change.
 
 ### DO NOTs
 
-* **DO NOT** merge multiple changes into one PR unless they have the same root cause.
+* **DO NOT** bundle orthogonal changes into one PR (**one PR, one thing**). Keep a change together with its own tests and documentation, and never combine unrelated changes with `and` (such as distinct bug fixes, refactors, dependency updates, or unrelated CI changes); split independent work into separate atomic PRs against `master`.
 
-> Submitting a pull request for an approved Issue is not a guarantee it will be approved.
+> Submitting a pull request is not a guarantee it will be approved.
 > The change must meet our high bar for code quality, architecture and performance.
 
 ## Making changes to the code
@@ -138,19 +153,3 @@ will ultimately approve the request.
 Often, multiple iterations or discussions will be needed to responding to feedback
 from reviewers. Try looking at [past pull requests](https://github.com/eunomia-bpf/bpftime/pulls?q=is%3Apr+is%3Aclosed)
 to see what the experience might be like.
-
-## Contributor License Agreement
-
-Before we can review and accept a pull request from you, you'll need to sign a
-Contributor License Agreement (CLA). The CLA ensures that the community is free
-to use your contributions. Signing the CLA is a manual process, and you need to
-do it for each pull request made. This is done by checking the boxes in the
-Pull Request Readiness Checklist of a Pull Request.
-
-### IMPORTANT
-
-***Checking the aforementioned boxes means that you agree to provide your change
-and/or code FREE TO USE and SUBJECT TO CHANGES for the entire community!***
-
-You don't need to sign a CLA until you're ready to create a pull request. When your
-pull request is created, it is reviewed by a team member.

@@ -6,6 +6,7 @@ on:
     branches: ["master"]
     paths:
       - ".github/workflows/test-ptxpass.yml"
+      - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "vm/**"
@@ -17,6 +18,7 @@ on:
     branches: ["master"]
     paths:
       - ".github/workflows/test-ptxpass.yml"
+      - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "vm/**"
@@ -24,6 +26,11 @@ on:
       - "third_party/**"
       - "CMakeLists.txt"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -31,12 +38,13 @@ concurrency:
 
 jobs:
   test-ptxpass:
-    runs-on: [self-hosted, Linux, X64, gpu]
+    # GPU runners in eunomia-bpf carry self-hosted, linux, x64, gpu, nvidia and
+    # a label naming the card model (rtx5090 on the lab runners).
+    runs-on: [self-hosted, linux, x64, gpu]
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-          fetch-depth: 0
 
       - name: Initialize bpftool submodules (libbpf)
         run: |
@@ -47,13 +55,22 @@ jobs:
         run: |
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
+        with:
+          variant: gpu
 
       - name: Check and install required tools
         run: |
+          # GPU runners are shared hosts running several jobs per machine:
+          # wait out a concurrent dpkg run instead of failing on the lock,
+          # keep debconf non-interactive, and retry transient fetch errors.
+          export DEBIAN_FRONTEND=noninteractive
+          APT_OPTS=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=3)
           echo "Checking installed tools..."
           
-          sudo apt-get update
-          sudo apt-get install -y build-essential llvm-dev llvm-18-dev cmake libboost-all-dev libzstd-dev pkg-config ninja-build
+          sudo -E apt-get "${APT_OPTS[@]}" update
+          sudo -E apt-get "${APT_OPTS[@]}" install -y build-essential llvm-dev llvm-18-dev cmake libboost-all-dev libzstd-dev pkg-config ninja-build
 
           # Check CUDA
           nvcc --version || echo "nvcc not found (CUDA compiler)"
@@ -66,7 +83,7 @@ jobs:
               -DBPFTIME_LLVM_JIT=YES \
               -DBPFTIME_ENABLE_UNIT_TESTING=YES \
               -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-              -DBPFTIME_CUDA_ROOT="/usr/local/cuda-12.6" \
+              -DBPFTIME_CUDA_ROOT="${BPFTIME_CUDA_ROOT:-/usr/local/cuda}" \
               -DLLVM_DIR="/usr/lib/llvm-18/lib/cmake/llvm/" \
               -G Ninja
           
@@ -79,3 +96,15 @@ jobs:
         shell: bash
         run: |
           ./build/attach/nv_attach_impl/test/bpftime_nv_attach_tests
+
+      - name: Build runtime unit tests with CUDA attach enabled
+        run: |
+          cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
+
+      - name: Run CUDA watcher regression
+        shell: bash
+        run: |
+          # The binary also builds a CUDA context at static initialization
+          # (runtime/unit-test/test_get_stack.cpp), before any global shm.
+          ./build/runtime/unit-test/bpftime_runtime_tests \
+            "CUDA watcher stops before shared-memory teardown"

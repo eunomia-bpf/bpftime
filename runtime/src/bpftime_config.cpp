@@ -1,57 +1,125 @@
 #include "bpftime_config.hpp"
 #include "spdlog/spdlog.h"
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <optional>
 #include <limits>
 #include <type_traits>
+#include <algorithm>
 
 using namespace bpftime;
 
-// Helper function to parse and validate numeric environment variables
-template<typename T>
-static std::optional<T> parse_numeric_env(const char* env_name, 
-                                          T min_value = std::numeric_limits<T>::min(),
-                                          T max_value = std::numeric_limits<T>::max())
+alignas(std::atomic_ref<uint32_t>::required_alignment)
+uint32_t bpftime::probe_read_window_config_snapshot;
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+void bpftime::bpftime_set_probe_read_window_config(const runtime_config &config) noexcept
 {
-	const char* env_str = std::getenv(env_name);
-	if (env_str == nullptr) {
-		return std::nullopt;
-	}
+	const auto bytes = std::min(config.probe_read_window_bytes, 512u);
+	const auto pre = std::min(config.probe_read_lookbehind_bytes, bytes);
+	std::atomic_ref(probe_read_window_config_snapshot)
+		.store((bytes + 1) | (pre << 13), std::memory_order_relaxed);
+}
 
-	try {
-		// Parse based on type
-		T value;
-		if constexpr (std::is_same_v<T, int>) {
-			value = std::stoi(env_str);
-		} else if constexpr (std::is_same_v<T, long>) {
-			value = std::stol(env_str);
-		} else if constexpr (std::is_same_v<T, size_t> || std::is_same_v<T, unsigned long>) {
-			value = std::stoul(env_str);
-		} else {
-			// Fallback for other types
-			value = static_cast<T>(std::stoll(env_str));
+template <size_t N>
+static bool copy_env(char (&out)[N], const char *name,
+		     const char *fallback = "") noexcept
+{
+	const char *value = std::getenv(name);
+	if (!value)
+		value = fallback;
+	const size_t len = strlen(value);
+	if (len >= N) {
+		out[0] = '\0';
+		return false;
+	}
+	memcpy(out, value, len + 1);
+	return true;
+}
+
+namespace bpftime
+{
+static agent_bootstrap_config bootstrap_config{};
+static bool bootstrap_initialized = false;
+
+void reload_agent_bootstrap_config_from_env() noexcept
+{
+	const int saved_errno = errno;
+	bootstrap_config = {};
+	copy_env(bootstrap_config.global_shm_name, "BPFTIME_GLOBAL_SHM_NAME",
+		 "bpftime_maps_shm");
+	bootstrap_config.invalid_process_filter = !copy_env(
+		bootstrap_config.allow_process, "BPFTIME_AGENT_ALLOW_PROCESS");
+	bootstrap_config.invalid_process_filter |= !copy_env(
+		bootstrap_config.deny_process, "BPFTIME_AGENT_DENY_PROCESS");
+	copy_env(bootstrap_config.log_output, "BPFTIME_LOG_OUTPUT");
+	bootstrap_config.has_log_output =
+		getenv("BPFTIME_LOG_OUTPUT") != nullptr;
+	copy_env(bootstrap_config.host_procfs, "BPFTIME_HOST_PROCFS");
+	if (const char *tpbase = getenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
+	    tpbase != nullptr && *tpbase != '\0') {
+		char *end = nullptr;
+		errno = 0;
+		unsigned long long value = strtoull(tpbase, &end, 0);
+		if (errno == 0 && end != tpbase && *end == '\0') {
+			bootstrap_config.system_analysis_tpbase_offset = value;
+			bootstrap_config.has_system_analysis_tpbase_offset =
+				true;
 		}
-		
-		if (value < min_value) {
-			SPDLOG_WARN("{} value {} is below minimum {}, using minimum",
-			           env_name, value, min_value);
-			return min_value;
-		}
-		
-		if (value > max_value) {
-			SPDLOG_WARN("{} value {} exceeds maximum {}, using maximum",
-			           env_name, value, max_value);
-			return max_value;
-		}
-		
-		SPDLOG_INFO("Setting {} to: {}", env_name, value);
-		return value;
-	} catch (...) {
+	}
+	const char *ipc = getenv("BPFTIME_ENABLE_AGENT_IPC");
+	bootstrap_config.enable_agent_ipc =
+		ipc && *ipc && strcmp(ipc, "0") != 0;
+	bootstrap_config.go_seccomp = getenv("BPFTIME_GO_SECCOMP") != nullptr;
+	bootstrap_initialized = true;
+	errno = saved_errno;
+}
+
+const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
+{
+	if (!bootstrap_initialized)
+		reload_agent_bootstrap_config_from_env();
+	return bootstrap_config;
+}
+} // namespace bpftime
+// Numeric env parsing without exceptions or errno writes. Leading ASCII
+// whitespace is skipped; std::from_chars consumes the longest decimal prefix
+// (matching std::sto*) and reports std::errc::result_out_of_range on overflow.
+template <typename T>
+static std::optional<T> parse_numeric_env(const char *env_name,
+					  T min_value = std::numeric_limits<T>::min(),
+					  T max_value = std::numeric_limits<T>::max()) noexcept
+{
+	const char *env_str = std::getenv(env_name);
+	if (env_str == nullptr)
+		return std::nullopt;
+	const char *p = env_str;
+	while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)))
+		++p;
+	using Wide = std::conditional_t<std::is_unsigned_v<T>, unsigned long long, long long>;
+	Wide value = 0;
+	const char *end = p + std::strlen(p);
+	auto [ptr, ec] = std::from_chars(p, end, value, 10);
+	if (ptr == p || ec != std::errc{}) {
 		SPDLOG_ERROR("Invalid value for {}: {}", env_name, env_str);
 		return std::nullopt;
 	}
+	if (value < static_cast<Wide>(min_value)) {
+		SPDLOG_WARN("{} value {} is below minimum {}, using minimum",
+			    env_name, value, min_value);
+		return min_value;
+	}
+	if (value > static_cast<Wide>(max_value)) {
+		SPDLOG_WARN("{} value {} exceeds maximum {}, using maximum",
+			    env_name, value, max_value);
+		return max_value;
+	}
+	SPDLOG_INFO("Setting {} to: {}", env_name, value);
+	return static_cast<T>(value);
 }
-
 static void process_token(const std::string_view &token, runtime_config &config)
 {
 	if (token == "ufunc") {
@@ -88,6 +156,7 @@ static void process_helper_sv(const std::string_view &str, const char delimiter,
 
 runtime_config bpftime::construct_runtime_config_from_env() noexcept
 {
+	const int saved_errno = errno;
 	bpftime::runtime_config runtime_config;
 	if (const char *custom_helpers = getenv("BPFTIME_HELPER_GROUPS");
 	    custom_helpers != nullptr) {
@@ -111,6 +180,18 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		runtime_config.allow_non_buildin_map_types = true;
 	}
 
+	if (getenv("BPFTIME_FRIDA_FUZZY_BACKTRACER") != nullptr) {
+		runtime_config.enable_frida_fuzzy_backtracer = true;
+	}
+
+	if (auto bytes = parse_numeric_env<int>("BPFTIME_PROBE_READ_WINDOW_BYTES", 0, 512))
+		runtime_config.probe_read_window_bytes = *bytes;
+	if (auto pre = parse_numeric_env<int>("BPFTIME_PROBE_READ_LOOKBEHIND_BYTES", 0, 512))
+		runtime_config.probe_read_lookbehind_bytes = *pre;
+	runtime_config.probe_read_lookbehind_bytes =
+		std::min(runtime_config.probe_read_lookbehind_bytes,
+			 runtime_config.probe_read_window_bytes);
+
 	// Parse shared memory size with validation (1MB min, 10GB max)
 	if (auto shm_size = parse_numeric_env<int>("BPFTIME_SHM_MEMORY_MB", 1, 10240)) {
 		runtime_config.shm_memory_size = *shm_size;
@@ -127,7 +208,7 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 
 	if (vm_name != nullptr) {
 		SPDLOG_INFO("Using VM: {}", vm_name);
-		runtime_config.set_vm_name(vm_name);
+		copy_env(runtime_config.vm_name, "BPFTIME_VM_NAME");
 	}
 
 	const char *verifier_level = std::getenv("BPFTIME_VERIFIER_LEVEL");
@@ -151,9 +232,10 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		}
 	}
 
-	const char *logger_target = std::getenv("BPFTIME_LOG_OUTPUT");
-	if (logger_target != nullptr) {
-		runtime_config.set_logger_output_path(logger_target);
+	if (std::getenv("BPFTIME_LOG_OUTPUT") != nullptr) {
+		copy_env(runtime_config.logger_output_path, "BPFTIME_LOG_OUTPUT");
+	} else if (get_agent_bootstrap_config().go_seccomp) {
+		runtime_config.set_logger_output_path("console");
 	}
 
 	// Optional GDRCopy knobs for GPU map host-side lookup.
@@ -168,5 +250,30 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		runtime_config.gpu_gdrcopy_max_per_key_bytes =
 			static_cast<uint64_t>(*max_bytes);
 	}
+	if (auto v = parse_numeric_env<uint64_t>("BPFTIME_MAP_GPU_THREAD_COUNT")) {
+		runtime_config.map_gpu_thread_count = *v;
+		runtime_config.has_map_gpu_thread_count = true;
+	}
+	if (const char *rules = std::getenv("BPFTIME_ASYNC_EXEC");
+	    rules != nullptr && *rules != '\0') {
+		if (!copy_env(runtime_config.async_tail_call_rules,
+			      "BPFTIME_ASYNC_EXEC")) {
+			SPDLOG_WARN(
+				"BPFTIME_ASYNC_EXEC exceeds {} bytes; ignoring",
+				sizeof(runtime_config.async_tail_call_rules) - 1);
+		}
+	}
+	if (auto q = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_EXEC_QUEUE_SIZE", 16u, 512u)) {
+		uint32_t p2 = 16;
+		while (p2 < *q && p2 < 512u)
+			p2 <<= 1;
+		runtime_config.async_tail_call_queue_size = p2;
+	}
+	if (auto s = parse_numeric_env<uint32_t>(
+		    "BPFTIME_ASYNC_EXEC_STACK_SIZE", 0u, 65536u)) {
+		runtime_config.async_tail_call_stack_size = *s;
+	}
+	errno = saved_errno;
 	return runtime_config;
 }

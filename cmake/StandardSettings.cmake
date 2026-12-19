@@ -2,8 +2,6 @@
 # Project settings
 #
 
-option(BPFTIME_BUILD_EXECUTABLE "Build the project as an executable, rather than a library." OFF)
-
 #
 # library options
 #
@@ -24,6 +22,17 @@ option(BPFTIME_WARNINGS_AS_ERRORS "Treat compiler warnings as errors." OFF)
 option(BPFTIME_CUDA_ROOT "Root for CUDA installation" "")
 option(BPFTIME_ENABLE_CUDA_ATTACH "Whether to enable CUDA attach" OFF)
 
+
+#
+#
+# ROCm options
+#
+
+set(BPFTIME_ROCM_ROOT "" CACHE PATH "Root for ROCm installation")
+option(BPFTIME_ENABLE_ROCM_ATTACH "Whether to enable ROCM attach" OFF)
+option(BPFTIME_BUILD_LUTHIER_EXAMPLES "Build the ROCm Luthier verification executable" OFF)
+
+
 #
 # Unit testing
 #
@@ -31,16 +40,12 @@ option(BPFTIME_ENABLE_CUDA_ATTACH "Whether to enable CUDA attach" OFF)
 
 option(BPFTIME_ENABLE_UNIT_TESTING "Enable unit tests for the projects (from the `test` subfolder)." OFF)
 
-option(BPFTIME_USE_CATCH2 "Use the Catch2 project for creating unit tests." OFF)
-
 #
 # Miscelanious options
 #
 
 # Generate compile_commands.json for clang based tools
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-option(BPFTIME_VERBOSE_OUTPUT "Enable verbose output, allowing for a better understanding of each step taken." ON)
 
 # Export all symbols when building a shared library
 if(BUILD_SHARED_LIBS)
@@ -60,7 +65,6 @@ if(BPFTIME_ENABLE_LTO)
   endif()
 endif()
 
-option(BPFTIME_ENABLE_CCACHE "Enable the usage of Ccache, in order to speed up rebuild times." OFF)
 find_program(CCACHE_FOUND ccache)
 if(CCACHE_FOUND)
   set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE ccache)
@@ -73,24 +77,32 @@ if(BPFTIME_ENABLE_ASAN)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+# libFuzzer targets under runtime/fuzz. Coverage instrumentation needs clang.
+option(BPFTIME_ENABLE_FUZZING "Build the libFuzzer targets (requires clang)." OFF)
+if(BPFTIME_ENABLE_FUZZING)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "BPFTIME_ENABLE_FUZZING requires clang (-fsanitize=fuzzer)")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link,address,undefined)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    set(BPFTIME_ENABLE_TRAP_UPROBE ON CACHE BOOL "Build the trap (breakpoint + SIGTRAP) uprobe backend" FORCE)
+    set(BPFTIME_ENABLE_FRIDA OFF CACHE BOOL "Build the frida-gum based uprobe backend" FORCE)
+else()
+    set(BPFTIME_ENABLE_TRAP_UPROBE OFF CACHE BOOL "Build the trap (breakpoint + SIGTRAP) uprobe backend" FORCE)
+    option(BPFTIME_ENABLE_FRIDA "Build the frida-gum based uprobe backend" ON)
+endif()
+
 option(BPFTIME_ENABLE_MPK "Enable Memory Protection Keys for the share memory." OFF)
 if(BPFTIME_ENABLE_MPK)
     add_definitions(-DBPFTIME_ENABLE_MPK)
 endif()
 
-option(BPFTIME_ENABLE_IOURING_EXT "Enable iouring helpers extensions." OFF)
-if(BPFTIME_ENABLE_IOURING_EXT)
-    add_definitions(-DBPFTIME_ENABLE_IOURING_EXT)
-endif()
-
 # whether to enable eBPF verifier in userspace
 option(ENABLE_EBPF_VERIFIER "Whether to enable ebpf verifier" OFF)
 
-# whether to build with bpftime daemon
-option(BUILD_BPFTIME_DAEMON "Whether to build the bpftime daemon" ON)
-
-# whether to build with shared bpf_map
-option(BPFTIME_BUILD_KERNEL_BPF "Whether to build with bpf share maps" ON)
 
 # whether to build single static library
 option(BPFTIME_BUILD_STATIC_LIB "Whether to build a single static library for different archive files" OFF)

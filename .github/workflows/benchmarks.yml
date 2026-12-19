@@ -2,10 +2,17 @@ name: Benchmarks
 
 on:
   workflow_dispatch:
+    inputs:
+      probe_check:
+        description: "1 = build with the default bpf_probe_read/write checks (ENABLE_PROBE_*_CHECK=ON); 0 = the unchecked benchmark build"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
   push:
     branches: ["master"]
     paths:
       - ".github/workflows/benchmarks.yml"
+      - ".github/actions/ccache/**"
       - "benchmark/**"
       - "attach/**"
       - "example/attach_implementation/**"
@@ -21,6 +28,7 @@ on:
     branches: ["master"]
     paths:
       - ".github/workflows/benchmarks.yml"
+      - ".github/actions/ccache/**"
       - "benchmark/**"
       - "attach/**"
       - "example/attach_implementation/**"
@@ -32,12 +40,17 @@ on:
       - "CMakeLists.txt"
       - "Makefile"
       - ".gitmodules"
+      # Documentation-only changes do not start this workflow.
+      - "!**.md"
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages,
+# reading the master baseline artifact and commenting results on PRs
 permissions:
   contents: read
   pages: write
   id-token: write
+  actions: read
+  pull-requests: write
 
 # Allow only one concurrent deployment for the pages part
 concurrency:
@@ -46,12 +59,21 @@ concurrency:
 
 jobs:
   build-and-run:
-    runs-on: ubuntu-latest
+    # LLVM 17 apt packages are unavailable on Ubuntu 26.04 (resolute).
+    # Ubuntu 22.04 (jammy) provides llvm-toolchain-jammy-17.
+    runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
         with:
-          submodules: "recursive"
+          variant: benchmarks
 
       - name: install deps
         run: |
@@ -59,7 +81,7 @@ jobs:
           wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 17
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            libelf1 libelf-dev zlib1g-dev make cmake git libboost-all-dev \
+            libelf1 libelf-dev zlib1g-dev libssl-dev make cmake git libboost-all-dev \
             binutils-dev libyaml-cpp-dev ca-certificates clang llvm pkg-config llvm-dev
 
       - name: install additional dependencies for experiments
@@ -74,11 +96,13 @@ jobs:
       - name: verify llvm-17 installation
         run: llvm-config-17 --version
 
-      - name: clear cmake cache
-        run: rm -rf build
+      # No build tree to clear: every run starts from a fresh checkout, and
+      # deleting build trees defeats the ccache/object reuse policy.
 
       - name: build benchmarks
-        run: make benchmark
+        env:
+          PROBE_CHECK: ${{ inputs.probe_check || '0' }}
+        run: make benchmark BENCHMARK_PROBE_CHECK="$PROBE_CHECK"
 
       - name: run micro-benchmarks
         run: |
@@ -86,18 +110,99 @@ jobs:
           python3 benchmark/uprobe/benchmark.py --iter 3
           # run remove to avoid conflict with the previous run
           sudo build/tools/bpftimetool/bpftimetool remove
-          python3 benchmark/syscall/benchmark.py
+          # syscall/benchmark.py exits early unless it runs as root
+          sudo python3 benchmark/syscall/benchmark.py
           sudo build/tools/bpftimetool/bpftimetool remove
           python3 benchmark/mpk/benchmark.py --iter 3
 
+      # The run id, commit and creation time are passed to the summary so an
+      # aged baseline artifact is visible in the table.
+      - name: fetch master baseline
+        id: baseline
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow benchmarks.yml --branch master --event push \
+            --status success --limit 1 \
+            --json databaseId,headSha,createdAt \
+            --jq '.[0] | select(.) | "\(.databaseId) \(.headSha) \(.createdAt)"')
+          if [ -n "$run" ]; then
+            read -r run_id run_sha run_created <<< "$run"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              -n benchmark-summary -D "$RUNNER_TEMP/baseline"
+            {
+              echo "run_id=$run_id"
+              echo "sha=$run_sha"
+              echo "created=$run_created"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: summarize benchmark results
+        env:
+          BASELINE_RUN: ${{ steps.baseline.outputs.run_id }}
+          BASELINE_SHA: ${{ steps.baseline.outputs.sha }}
+          BASELINE_CREATED: ${{ steps.baseline.outputs.created }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/summary"
+          python3 benchmark/ci_summary.py \
+            --baseline "$RUNNER_TEMP/baseline/benchmark-summary.json" \
+            --baseline-run "$BASELINE_RUN" \
+            --baseline-sha "$BASELINE_SHA" \
+            --baseline-created "$BASELINE_CREATED" \
+            --commit "$COMMIT_SHA" \
+            --output-json "$RUNNER_TEMP/summary/benchmark-summary.json" \
+            --output-md "$RUNNER_TEMP/summary/benchmark-summary.md"
+          cat "$RUNNER_TEMP/summary/benchmark-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload benchmark summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-summary
+          path: ${{ runner.temp }}/summary/benchmark-summary.json
+
+      # Fork pull requests get a read-only token, so only comment on
+      # same-repository pull requests. The comment is keyed on a hidden
+      # marker and edited in place on every push instead of duplicated.
+      - name: comment benchmark summary on pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          body="$RUNNER_TEMP/summary/benchmark-summary.md"
+          marker='<!-- bpftime-benchmark-summary -->'
+          comment_id=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\"))) | .id" \
+            | head -n1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" \
+              -F body=@"$body"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F body=@"$body"
+          fi
+
+      # Only the deploy job publishes the Pages site, and it runs on master
+      # alone; building the artifact on a pull request spends a Pages API
+      # call per run (which can fail on its installation rate limit) for
+      # output nothing consumes.
       - name: Setup Pages
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/configure-pages@v5
       - name: Build with Jekyll
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/jekyll-build-pages@v1
         with:
           source: ./
           destination: ./_site
       - name: Upload artifact
+        if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
         uses: actions/upload-pages-artifact@v3
 
   # Deployment job
@@ -107,7 +212,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build-and-run
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' && inputs.probe_check != '1'
     steps:
       - name: Deploy to GitHub Pages
         id: deployment

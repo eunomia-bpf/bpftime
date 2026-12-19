@@ -4,6 +4,7 @@
 #include <map>
 #include <cinttypes>
 #include <vector>
+#include "base_attach_impl.hpp"
 #include "bpftime_prog.hpp"
 
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -15,8 +16,11 @@ namespace bpftime
 struct bpftime_helper_info {
 	unsigned int index;
 	std::string name;
-	void *fn;
+	bpftime_helper_fn fn;
 };
+
+// Checks the concrete implementation as well as the BPF helper number.
+bool helper_is_async_signal_safe(unsigned index, void *fn);
 
 class bpftime_helper_group {
     public:
@@ -30,9 +34,6 @@ class bpftime_helper_group {
 
 	// Register a helper
 	int register_helper(const bpftime_helper_info &info);
-
-	// Append another group to the current one
-	int append(const bpftime_helper_group &another_group);
 
 	// Utility function to get the UFUNC helper group
 	static const bpftime_helper_group &get_ufunc_helper_group();

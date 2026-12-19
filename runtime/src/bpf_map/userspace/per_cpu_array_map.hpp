@@ -20,11 +20,14 @@ class per_cpu_array_map_impl {
 	bytes_vec data;
 
 	int ncpu;
+	int slot_count;
 	uint32_t value_size;
 	uint32_t max_ent;
+	// Per-CPU values are 8-byte aligned, the layout the bpf syscall uses.
+	uint32_t stride() const { return (value_size + 7U) & ~7U; }
 	uint8_t *data_at(size_t idx, size_t cpu)
 	{
-		return data.data() + idx * value_size * ncpu + cpu * value_size;
+		return data.data() + (idx * slot_count + cpu) * stride();
 	}
 
     public:
@@ -32,12 +35,16 @@ class per_cpu_array_map_impl {
 
 	per_cpu_array_map_impl(
 		boost::interprocess::managed_shared_memory &memory,
-		uint32_t value_size, uint32_t max_entries, uint32_t ncpu);
+		uint32_t value_size, uint32_t max_entries, uint32_t ncpu,
+		uint32_t slot_count = 0);
 	per_cpu_array_map_impl(
 		boost::interprocess::managed_shared_memory &memory,
 		uint32_t value_size, uint32_t max_entries);
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
+
+	// bpf_map_lookup_percpu_elem: the value of key on a given CPU.
+	void *elem_lookup_on_cpu(const void *key, uint32_t cpu);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);
 
@@ -51,6 +58,10 @@ class per_cpu_array_map_impl {
 				   uint64_t flags);
 
 	long elem_delete_userspace(const void *key);
+	int getncpu() const
+	{
+		return ncpu;
+	}
 };
 } // namespace bpftime
 

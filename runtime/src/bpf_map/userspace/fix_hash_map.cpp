@@ -5,82 +5,68 @@
  */
 #include "spdlog/spdlog.h"
 #include <bpf_map/userspace/fix_hash_map.hpp>
-#include <algorithm>
-#include <functional>
-#include <unistd.h>
-#include <unordered_map>
+#include <cerrno>
+#include <linux/bpf.h>
+
+static bool is_good_update_flag(uint64_t flags)
+{
+	return flags == BPF_ANY || flags == BPF_EXIST || flags == BPF_NOEXIST;
+}
 
 namespace bpftime
 {
 
-fix_size_hash_map_impl::fix_size_hash_map_impl(managed_shared_memory &memory,
+template <bool Lru>
+basic_hash_map_impl<Lru>::basic_hash_map_impl(managed_shared_memory &memory,
 					       size_t num_buckets,
 					       size_t key_size,
 					       size_t value_size)
 	: map_impl(memory, num_buckets, key_size, value_size),
-	  _key_size(key_size), _value_size(value_size),
-	  _num_buckets(num_buckets)
+	  _value_size(value_size)
 {
 }
 
-void *fix_size_hash_map_impl::elem_lookup(const void *key)
+template <bool Lru>
+void *basic_hash_map_impl<Lru>::elem_lookup(const void *key)
 {
-	SPDLOG_TRACE("Peform elem lookup of hash map");
-	// Since we use lock here, we don't need to allocate key_vec and
-	// value_vec
-	return map_impl.elem_lookup(key);
+	return map_impl.elem_lookup(key, Lru);
 }
 
-long fix_size_hash_map_impl::elem_update(const void *key, const void *value,
-					 uint64_t flags)
+template <bool Lru>
+long basic_hash_map_impl<Lru>::elem_update(const void *key,
+					   const void *value,
+					   uint64_t flags, bool from_syscall)
 {
-	map_impl.elem_update(key, value);
-	return 0;
+	if (!is_good_update_flag(flags))
+		return -EINVAL;
+	return map_impl.upsert(key, value, flags, from_syscall, 0,
+				_value_size);
 }
 
-long fix_size_hash_map_impl::elem_delete(const void *key)
+template <bool Lru>
+long basic_hash_map_impl<Lru>::elem_delete(const void *key, bool from_syscall)
 {
-	map_impl.elem_delete(key);
-	return 0;
+	return map_impl.erase(key, nullptr, from_syscall);
 }
 
-int fix_size_hash_map_impl::map_get_next_key(const void *key, void *next_key)
+template <bool Lru>
+int basic_hash_map_impl<Lru>::lookup_and_delete(const void *key,
+						void *value_out,
+						bool from_syscall)
 {
-	SPDLOG_TRACE("Peform map get next key of hash map");
-	if (next_key == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (key == nullptr) {
-		// get the first key
-		for (size_t i = 0; i < _num_buckets; i++) {
-			if (map_impl.is_empty(i)) {
-				continue;
-			}
-			memcpy(next_key, map_impl.get_key(i), _key_size);
-			return 0;
-		}
-		errno = ENOENT;
-		// no key found
-		return -1;
-	}
-	// get the next key
-	void *value_ptr = elem_lookup(key);
-	if (value_ptr == nullptr) {
-		return map_get_next_key(nullptr, next_key);
-	}
-	// get_next_key
-	size_t index = map_impl.get_index_of_value(value_ptr);
-	for (size_t i = index + 1; i < _num_buckets; i++) {
-		if (map_impl.is_empty(i)) {
-			continue;
-		}
-		memcpy(next_key, map_impl.get_key(i), _key_size);
-		return 0;
-	}
-	// if this is the last key
-	errno = ENOENT;
-	return -1;
+	if (value_out == nullptr)
+		return -EINVAL;
+	return (int)map_impl.erase(key, value_out, from_syscall);
 }
+
+template <bool Lru>
+int basic_hash_map_impl<Lru>::map_get_next_key(const void *key,
+						void *next_key)
+{
+	return map_impl.map_get_next_key(key, next_key);
+}
+
+template class basic_hash_map_impl<false>;
+template class basic_hash_map_impl<true>;
 
 } // namespace bpftime

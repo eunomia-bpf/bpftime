@@ -9,22 +9,24 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <stdexcept>
 #include <unistd.h>
 
 using namespace bpftime;
 CUdeviceptr
 nv_gpu_per_thread_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() ==
+	if (server_gpu_shared_mem == 0)
+		return 0;
+	if (shm_holder.global_shared_memory.get_open_type() !=
 	    shm_open_type::SHM_OPEN_ONLY) {
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr == agent_gpu_shared_mem.end()) {
+		return server_gpu_shared_mem;
+	}
+	return static_cast<CUdeviceptr>(
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
 			SPDLOG_INFO(
 				"Initializing nv_gpu_array_map_impl at pid {}",
-				pid);
-			CUdeviceptr ptr;
+				getpid());
+			CUdeviceptr ptr = 0;
 			if (auto err = cuIpcOpenMemHandle(
 				    &ptr, gpu_mem_handle,
 				    CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
@@ -32,26 +34,21 @@ nv_gpu_per_thread_array_map_impl::try_initialize_for_agent_and_get_mapped_addres
 				SPDLOG_ERROR(
 					"Unable to map CUDA IPC memory, error={}",
 					(int)err);
-				throw std::runtime_error(
-					"Unable to map CUDA IPC memory!");
+				return (CUdeviceptr)0;
 			}
 			SPDLOG_INFO("Mapped GPU memory for gpu array map: {}",
 				    ptr);
-			agent_gpu_shared_mem[pid] = ptr;
-		}
-		return agent_gpu_shared_mem[pid];
-	} else {
-		return server_gpu_shared_mem;
-	}
+			return ptr;
+		}));
 }
 nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, uint64_t thread_count)
-	: agent_gpu_shared_mem(memory.get_segment_manager()),
-	  value_size(value_size), max_entries(max_entries),
-	  thread_count(thread_count), value_buffer(memory.get_segment_manager())
+	: gpu_mem_handle{}, server_gpu_shared_mem(0), value_size(value_size),
+	  max_entries(max_entries), thread_count(thread_count),
+	  entry_size(thread_count * value_size),
+	  value_buffer(memory.get_segment_manager())
 {
-	entry_size = thread_count * value_size;
 	value_buffer.resize(entry_size);
 	auto total_buffer_size =
 		(uint64_t)value_size * max_entries * thread_count;
@@ -63,8 +60,8 @@ nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to allocate GPU buffer for nv_gpu_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to allocate GPU buffer for nv_gpu_array_map_impl");
+		server_gpu_shared_mem = 0;
+		return;
 	}
 	if (auto err = cuMemsetD8(server_gpu_shared_mem, 0, total_buffer_size);
 	    err != CUDA_SUCCESS) {
@@ -77,20 +74,27 @@ nv_gpu_per_thread_array_map_impl::nv_gpu_per_thread_array_map_impl(
 		SPDLOG_ERROR(
 			"Unable to open CUDA IPC handle for nv_gpu_array_map_impl: {}",
 			(int)err);
-		throw std::runtime_error(
-			"Unable to open CUDA IPC handle for nv_gpu_array_map_impl");
+		cuMemFree(server_gpu_shared_mem);
+		server_gpu_shared_mem = 0;
+		return;
 	}
 }
 
-void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key)
+void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key,
+						    int *err_out)
 {
 	auto key_val = *(uint32_t *)key;
 	if (key_val >= max_entries) {
-		errno = ENOENT;
+		if (err_out)
+			*err_out = -ENOENT;
 		return nullptr;
 	}
-	auto base =
-		try_initialize_for_agent_and_get_mapped_address();
+	auto base = try_initialize_for_agent_and_get_mapped_address();
+	if (base == 0) {
+		if (err_out)
+			*err_out = server_gpu_shared_mem ? -EINVAL : -ENOMEM;
+		return nullptr;
+	}
 	auto total_buffer_size =
 		(uint64_t)entry_size * max_entries;
 	auto copy_offset_bytes = (uint64_t)key_val * entry_size;
@@ -108,6 +112,8 @@ void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key)
 	    err != CUDA_SUCCESS) {
 		SPDLOG_ERROR("Unable to copy bytes from GPU to host: {}",
 			     (int)err);
+		if (err_out)
+			*err_out = -EINVAL;
 		return nullptr;
 	}
 	// Memory barrier: ensure GPU data is visible to CPU
@@ -117,39 +123,35 @@ void *nv_gpu_per_thread_array_map_impl::elem_lookup(const void *key)
 	return value_buffer.data();
 }
 
-long nv_gpu_per_thread_array_map_impl::elem_update(const void *key, const void *value,
-					uint64_t flags)
+long nv_gpu_per_thread_array_map_impl::elem_update(const void *key,
+						   const void *value,
+						   uint64_t flags)
 {
 	if (unlikely(!check_update_flags(flags)))
-		return -1;
+		return -EINVAL;
 	auto key_val = *(uint32_t *)key;
-	if (unlikely(key_val < max_entries && flags == BPF_NOEXIST)) {
-		errno = EEXIST;
-		return -1;
-	}
-
-	if (unlikely(key_val >= max_entries)) {
-		errno = E2BIG;
-		return -1;
-	}
+	if (unlikely(key_val < max_entries && flags == BPF_NOEXIST))
+		return -EEXIST;
+	if (unlikely(key_val >= max_entries))
+		return -E2BIG;
+	if (server_gpu_shared_mem == 0)
+		return -ENOMEM;
 	if (auto err = cuMemcpyHtoD((CUdeviceptr)server_gpu_shared_mem +
 					    key_val * entry_size,
 				    value, entry_size);
 	    err != CUDA_SUCCESS) {
 		SPDLOG_ERROR("Unable to copy {} bytes from host to GPU: {}",
 			     entry_size, (int)err);
-		errno = EINVAL;
-		return -1;
+		return -EINVAL;
 	}
 	// Memory barrier: ensure CPU data is visible to GPU
 	std::atomic_thread_fence(std::memory_order_release);
 	return 0;
 }
 
-long nv_gpu_per_thread_array_map_impl::elem_delete(const void *key)
+long nv_gpu_per_thread_array_map_impl::elem_delete(const void *)
 {
-	errno = EINVAL;
-	return -1;
+	return -EINVAL;
 }
 
 int nv_gpu_per_thread_array_map_impl::map_get_next_key(const void *key, void *next_key)
@@ -165,10 +167,8 @@ int nv_gpu_per_thread_array_map_impl::map_get_next_key(const void *key, void *ne
 			next_key = 0;
 			return 0;
 		}
-		if (key_val + 1 == max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val + 1 == max_entries)
+			return -ENOENT;
 		next_key_val = key_val + 1;
 		return 0;
 	}
@@ -180,8 +180,9 @@ nv_gpu_per_thread_array_map_impl::~nv_gpu_per_thread_array_map_impl()
 		(uint64_t)entry_size * max_entries;
 	bpftime::gpu::gdrcopy::destroy_gdrcopy_mapping_for_owner(
 		this, "BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP", total_buffer_size);
-	if (shm_holder.global_shared_memory.get_open_type() ==
-	    shm_open_type::SHM_REMOVE_AND_CREATE) {
+	if (server_gpu_shared_mem != 0 &&
+	    shm_holder.global_shared_memory.get_open_type() ==
+		    shm_open_type::SHM_REMOVE_AND_CREATE) {
 		if (auto err = cuMemFree(server_gpu_shared_mem);
 		    err != CUDA_SUCCESS) {
 			SPDLOG_WARN(

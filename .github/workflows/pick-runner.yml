@@ -1,0 +1,108 @@
+name: Pick runner
+
+# Picks where a workflow's Linux jobs run: the organization's runners (by
+# default the x64 VM runners, [self-hosted, linux, x64, vm]) or GitHub's.
+# For the x64 VM runners the cluster reports its free slots (arc-slots), and
+# one free slot is enough to pick them: a workflow with more jobs than free
+# slots runs some of them as slots free up, instead of queueing behind
+# GitHub's hosted-runner limit; no free slot picks GitHub. When the cluster
+# does not answer, and for other runner labels, the organization's runners
+# are picked only when they have room for all of this workflow's jobs now.
+# Room is the runners' slots minus the jobs already running or waiting for
+# them in the newest runs, so a down cluster, whose jobs keep waiting, sends
+# later runs to GitHub. A fork or any API error also picks GitHub. The
+# repository or organization variables BPFTIME_LINUX_RUNNER (a JSON list of
+# runner labels) and BPFTIME_LINUX_RUNNER_SLOTS (slot count) override the
+# choice and capacity for the x64 jobs without editing workflow files.
+
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        description: GitHub-hosted runner label used when GitHub is picked
+        type: string
+        required: true
+      jobs:
+        description: Number of jobs this workflow sends to the picked runners
+        type: number
+        required: true
+      local:
+        description: JSON list of the organization runners' labels
+        type: string
+        default: '["self-hosted","linux","x64","vm"]'
+      local-slots:
+        description: Jobs the organization's runners with those labels run at once
+        type: number
+        # The x64 VM runners are three scale sets sharing these labels, up to
+        # 20 runners total (8 + 8 + 4) when arc-slots.yunwei37.com is unreachable.
+        default: 20
+    outputs:
+      runner:
+        description: JSON value for runs-on
+        value: ${{ jobs.pick.outputs.runner }}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOSTED: ${{ inputs.hosted }}
+          JOBS: ${{ inputs.jobs }}
+          # The overrides apply to the x64 VM runners' jobs only.
+          FORCED: ${{ inputs.local == '["self-hosted","linux","x64","vm"]' && vars.BPFTIME_LINUX_RUNNER || '' }}
+          SLOTS_OVERRIDE: ${{ inputs.local == '["self-hosted","linux","x64","vm"]' && vars.BPFTIME_LINUX_RUNNER_SLOTS || '' }}
+          LOCAL: ${{ inputs.local }}
+          SLOTS: ${{ inputs.local-slots }}
+        run: |
+          set -u
+          hosted=$(jq -cn --arg l "$HOSTED" '$l')
+          local_labels=$(jq -c . <<<"$LOCAL")
+          pick() { echo "runner=$1" >> "$GITHUB_OUTPUT"; echo "::notice title=Runner::$2"; exit 0; }
+          [ -n "$FORCED" ] && pick "$FORCED" "BPFTIME_LINUX_RUNNER picks $FORCED"
+          [ "$GITHUB_REPOSITORY" = eunomia-bpf/bpftime ] || pick "$hosted" "GitHub: the organization runners serve eunomia-bpf/bpftime only"
+          SLOTS=${SLOTS_OVERRIDE:-$SLOTS}
+          # The cluster that runs the VM runners reports their free slots
+          # (arc-slots) in one request. Counting the queued jobs below takes one
+          # API call per run and exceeds the token's hourly limit during a large
+          # queue; it is used only when the cluster does not answer.
+          if [ "$local_labels" = '["self-hosted","linux","x64","vm"]' ] &&
+            free=$(curl -fsS --max-time 5 https://arc-slots.yunwei37.com/ | jq -er .free); then
+            [ "$free" -gt 0 ] && pick "$local_labels" "Organization runners: $free VM slots free; this workflow $JOBS jobs"
+            pick "$hosted" "GitHub: $free VM slots free; this workflow $JOBS jobs"
+          fi
+          case "$SLOTS" in ''|*[!0-9]*) pick "$hosted" "GitHub: invalid BPFTIME_LINUX_RUNNER_SLOTS=$SLOTS" ;; esac
+          # A job waiting for the organization runners belongs to a run that
+          # has not completed, and that run's own status is often still
+          # "queued": its picker job finished while its other jobs wait. Both
+          # statuses must be listed, or those waiting jobs are invisible and a
+          # full set of runners looks idle. Newest runs first, stopping as
+          # soon as the runners are known to be full.
+          limit=$((SLOTS - JOBS + 1))
+          busy=0
+          for status in in_progress queued; do
+            for page in 1 2 3; do
+              runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100&page=$page" \
+                --jq '.workflow_runs[].id') ||
+                pick "$hosted" "GitHub: the Actions API did not answer"
+              [ -n "$runs" ] || break
+              for id in $runs; do
+                # A job is the organization runners' when it carries all their labels.
+                n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" --jq '
+                  [.jobs[] | select(.status != "completed") |
+                   select(.labels as $l | '"$local_labels"' | all(. as $x | $l | index($x)))] | length') ||
+                  pick "$hosted" "GitHub: the Actions API did not answer"
+                busy=$((busy + n))
+                [ "$busy" -lt "$limit" ] || break 3
+              done
+            done
+          done
+          load="organization runners $busy of $SLOTS slots running or waiting; this workflow $JOBS jobs"
+          [ $((busy + JOBS)) -le "$SLOTS" ] && pick "$local_labels" "Organization runners: $load"
+          pick "$hosted" "GitHub: $load"

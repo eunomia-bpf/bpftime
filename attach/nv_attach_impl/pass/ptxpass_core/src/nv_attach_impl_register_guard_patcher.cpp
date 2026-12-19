@@ -3,8 +3,8 @@
 #include <regex>
 #include <sstream>
 #include <algorithm> // Required for std::find, std::find_if
+#include <charconv>
 #include <iostream> // For potential debugging, can be removed
-#include <stdexcept> // Required for std::invalid_argument, std::out_of_range
 
 namespace bpftime::attach
 {
@@ -63,6 +63,10 @@ std::string add_register_guard_for_ebpf_ptx_func(const std::string &ptxCode)
 	std::regex regDeclRegex(
 		R"(^\s*\.reg\s+(\.\w+)\s+([%a-zA-Z_][a-zA-Z0-9_@$.]*)(?:<(\d+)>)?\s*;)");
 	std::regex localDeclRegex(R"(^\s*\.local\s+)");
+	// A function signature may carry a parameter list between the name and
+	// the opening brace: `.param` entries plus the closing `)`.
+	std::regex paramDeclRegex(R"(^\s*\.param\s+)");
+	std::regex paramListEndRegex(R"(^\s*\)\s*;?\s*$)");
 	std::regex commentOrEmptyRegex(R"(^\s*(//.*|\s*$))");
 	std::regex openingBraceRegex(R"(^\s*\{\s*$)");
 	std::regex closingBraceRegex(R"(^\s*\}\s*$)");
@@ -127,7 +131,13 @@ std::string add_register_guard_for_ebpf_ptx_func(const std::string &ptxCode)
 						    regDeclRegex) &&
 					    !std::regex_search(
 						    currentFunctionLines[i],
-						    localDeclRegex)) {
+						    localDeclRegex) &&
+					    !std::regex_search(
+						    currentFunctionLines[i],
+						    paramDeclRegex) &&
+					    !std::regex_search(
+						    currentFunctionLines[i],
+						    paramListEndRegex)) {
 						// If we hit a
 						// non-declaration/non-comment
 						// line before the brace,
@@ -269,38 +279,32 @@ std::string add_register_guard_for_ebpf_ptx_func(const std::string &ptxCode)
 						// number N if <N> was present
 						if (regMatch[3].matched &&
 						    !regMatch[3].str().empty()) {
-							try {
-								regInfo.count = std::stoi(
-									regMatch[3]
-										.str());
+							const std::string countStr =
+								regMatch[3].str();
+							int parsedCount = 0;
+							const auto [ptr, ec] =
+								std::from_chars(
+									countStr.data(),
+									countStr.data() +
+										countStr.size(),
+									parsedCount);
+							if (ec == std::errc{} &&
+							    ptr == countStr.data() +
+									   countStr.size() &&
+							    parsedCount > 0) {
+								regInfo.count =
+									parsedCount;
 								for (int k = 0;
 								     k <
 								     regInfo.count;
 								     ++k) {
-									// regInfo.baseName
-									// is
-									// already
-									// the
-									// clean
-									// base
-									// (e.g.,
-									// "%rd")
 									regInfo.names
 										.push_back(
 											regInfo.baseName +
 											std::to_string(
 												k));
 								}
-							} catch (
-								const std::invalid_argument
-									&ia) { // Should not happen if regex \d+ matches
-								regInfo.count =
-									1;
-								regInfo.names.push_back(
-									regInfo.baseName); // Fallback to use baseName as is
-							} catch (
-								const std::out_of_range
-									&oor) { // Should not happen
+							} else {
 								regInfo.count =
 									1;
 								regInfo.names.push_back(

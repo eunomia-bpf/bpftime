@@ -8,7 +8,6 @@
 #include <optional>
 #include <string>
 #include <map>
-#include <iostream>
 
 #ifndef EBPF_STACK_SIZE
 // Compatible to C headers
@@ -77,6 +76,28 @@ class bpftime_vm_impl {
 	{
 		SPDLOG_CRITICAL(
 			"Not implemented yet: register_external_function");
+		return -1;
+	}
+
+	/**
+	 * @brief Register a host memory bounds-check callback.
+	 *
+	 * Backends with a runtime memory safety checker (uBPF) call this before
+	 * accepting a direct load/store against a host-owned region (BPF map
+	 * shared memory, entry context). The callback must return true when the
+	 * [addr, addr+size) range is known-safe. Backends that emit native code
+	 * without runtime bounds checking (LLVM) leave the default no-op.
+	 *
+	 * @param fn Bounds predicate; context is passed back unchanged.
+	 * @param context Opaque pointer supplied to every predicate invocation.
+	 * @return 0 on success, non-zero if the backend cannot register it.
+	 */
+	virtual int register_data_bounds_check(
+		bool (*fn)(void *context, uint64_t addr, uint64_t size),
+		void *context)
+	{
+		(void)fn;
+		(void)context;
 		return -1;
 	}
 
@@ -189,12 +210,6 @@ class bpftime_vm_impl {
 		SPDLOG_CRITICAL("Not implemented yet: load_aot_object");
 		return {};
 	}
-
-	virtual std::optional<std::string> generate_ptx(const char *target_cpu)
-	{
-		SPDLOG_CRITICAL("Not implemented yet: generate_ptx");
-		return {};
-	}
 };
 
 using create_vm_instance_func = std::unique_ptr<bpftime_vm_impl> (*)();
@@ -203,25 +218,14 @@ namespace detail
 {
 inline std::map<std::string, create_vm_instance_func> &get_vm_factory_map()
 {
-	union vm_map_holder {
-		std::map<std::string, create_vm_instance_func> map;
-		vm_map_holder()
-		{
-		}
-		~vm_map_holder()
-		{
-		}
-	};
-	static vm_map_holder factory_map;
-	static int initialized = 0;
-	int expected = 0;
-	if (__atomic_compare_exchange_n(&initialized, &expected, 1, false,
-					__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-		new (&factory_map.map)
-			std::map<std::string, create_vm_instance_func>;
-	}
-
-	return factory_map.map;
+	// C++11 guarantees thread-safe one-time initialization of this
+	// function-local static, so no manual CAS/placement-new is needed.
+	// It is allocated on the heap and intentionally never destructed so
+	// that accesses during process teardown cannot hit a destroyed
+	// registry (static destruction order fiasco).
+	static auto *factory_map =
+		new std::map<std::string, create_vm_instance_func>();
+	return *factory_map;
 }
 } // namespace detail
 
@@ -230,15 +234,14 @@ create_vm_instance(const std::string &vm_name_str)
 {
 	if (vm_name_str.empty()) {
 		SPDLOG_ERROR("VM name string is empty");
-		throw std::runtime_error("VM name cannot be empty");
+		return nullptr;
 	}
-	std::string vm_name = vm_name_str;
 	auto &vm_factory_map = detail::get_vm_factory_map();
-	auto it = vm_factory_map.find(vm_name);
+	auto it = vm_factory_map.find(vm_name_str);
 	if (it == vm_factory_map.end()) {
-		SPDLOG_ERROR("No VM factory registered for name: {}", vm_name);
-		throw std::runtime_error("Unknown VM type requested: " +
-					 vm_name);
+		SPDLOG_ERROR("No VM factory registered for name: {}",
+			     vm_name_str);
+		return nullptr;
 	}
 	return it->second(); // use callback function to config vm
 }
@@ -248,7 +251,7 @@ inline void register_vm_factory(const std::string &vm_name,
 {
 	auto &vm_factory_map = detail::get_vm_factory_map();
 	if (vm_factory_map.count(vm_name)) {
-		SPDLOG_DEBUG(
+		SPDLOG_WARN(
 			"VM factory for name: {} already registered, overwriting",
 			vm_name);
 	}

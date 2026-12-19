@@ -27,7 +27,7 @@ ebpf_resovle_ufunc_func(struct bpftime_ufunc_ctx *ufunc_ctx, uint64_t func_id)
 }
 
 // find the ufunc id from the function name
-extern "C" int64_t __ebpf_call_find_ufunc_id(const char *func_name)
+extern "C" int64_t __ebpf_call_find_ufunc_id(const char *func_name) noexcept
 {
 	struct bpftime_ufunc_ctx *ufunc_ctx = &global_ufunc_ctx;
 	if (!func_name || !ufunc_ctx) {
@@ -71,7 +71,8 @@ int bpftime_ufunc_resolve_from_info(ebpf_ufunc_func_info func_info,
 	return 0;
 }
 
-extern "C" uint64_t __ebpf_call_ufunc_dispatcher(uint64_t id, uint64_t arg_list)
+extern "C" uint64_t __ebpf_call_ufunc_dispatcher(uint64_t id,
+						 uint64_t arg_list) noexcept
 {
 	if (id >= MAX_UFUNC_FUNCS) {
 		SPDLOG_ERROR("ufunc id {} is too large, max {}", id,

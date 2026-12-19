@@ -38,19 +38,18 @@ static size_t bpf_map_mmap_sz(unsigned int value_sz, unsigned int max_entries)
 	return map_sz;
 }
 
-bool array_map_kernel_gpu_impl::init_map_fd()
+int array_map_kernel_gpu_impl::init_map_fd()
 {
-	if (!has_kernel_map) {
-		return false;
-	}
-	if (map_fd >= 0) {
-		return true;
-	}
+	if (!has_kernel_map)
+		return -ENOENT;
+	if (map_fd >= 0)
+		return 0;
 	map_fd = bpf_map_get_fd_by_id(kernel_map_id);
 	if (map_fd < 0) {
+		int err = map_fd == -1 && errno > 0 ? -errno : map_fd;
 		SPDLOG_ERROR("Failed to get fd for kernel map id {}",
 			     kernel_map_id);
-		return false;
+		return err;
 	}
 	bpf_map_info info = {};
 	unsigned int info_len = sizeof(info);
@@ -58,7 +57,7 @@ bool array_map_kernel_gpu_impl::init_map_fd()
 	if (res < 0) {
 		SPDLOG_ERROR("Failed to get info for kernel map id {}",
 			     kernel_map_id);
-		return true;
+		return 0;
 	}
 	_value_size = info.value_size;
 	_max_entries = info.max_entries;
@@ -77,7 +76,7 @@ bool array_map_kernel_gpu_impl::init_map_fd()
 		SPDLOG_ERROR("Failed to mmap for kernel map id {}, err={}",
 			     kernel_map_id, errno);
 		mmap_ptr = nullptr;
-		return true;
+		return 0;
 	}
 	// What does this piece of code do?
 	int prot;
@@ -93,10 +92,10 @@ bool array_map_kernel_gpu_impl::init_map_fd()
 			kernel_map_id, errno, prot);
 		munmap(mmap_ptr, mmap_sz);
 		mmap_ptr = nullptr;
-		return true;
+		return 0;
 	}
 	mmap_ptr = mmaped;
-	return true;
+	return 0;
 }
 
 array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
@@ -108,11 +107,6 @@ array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
 	  kernel_map_id(km_id),
 	  has_kernel_map(km_id > 0),
 	  mmap_ptr(nullptr)
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	  ,
-	  agent_gpu_shared_mem(memory.get_segment_manager())
-#endif
-
 {
 	if (!has_kernel_map) {
 		value_data.resize(static_cast<size_t>(_value_size) *
@@ -120,18 +114,22 @@ array_map_kernel_gpu_impl::array_map_kernel_gpu_impl(
 	}
 }
 
-void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
+void *array_map_kernel_gpu_impl::elem_lookup(const void *key, int *err_out)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
 		if (key_val >= _max_entries) {
-			errno = ENOENT;
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		return &value_data[key_val * _value_size];
 	}
-	if (!init_map_fd())
+	if (int rc = init_map_fd(); rc < 0) {
+		if (err_out)
+			*err_out = rc;
 		return nullptr;
+	}
 	SPDLOG_DEBUG("Run lookup of shared array map, key={:x}",
 		     (uintptr_t)key);
 	if (mmap_ptr != nullptr) {
@@ -139,8 +137,9 @@ void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
 
 		SPDLOG_DEBUG("mmap handled, key={}", key_val);
 		if (key_val >= _max_entries) {
-			errno = ENOENT;
 			SPDLOG_DEBUG("Returned ENOENT");
+			if (err_out)
+				*err_out = -ENOENT;
 			return nullptr;
 		}
 		auto result = &((uint8_t *)mmap_ptr)[key_val * _value_size];
@@ -150,6 +149,8 @@ void *array_map_kernel_gpu_impl::elem_lookup(const void *key)
 	// fallback to read kernel maps
 	int res = bpf_map_lookup_elem(map_fd, key, value_data.data());
 	if (res < 0) {
+		if (err_out)
+			*err_out = res == -1 && errno > 0 ? -errno : res;
 		return nullptr;
 	}
 	return (void *)value_data.data();
@@ -160,22 +161,18 @@ long array_map_kernel_gpu_impl::elem_update(const void *key, const void *value,
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &value_data[key_val * _value_size]);
 		return 0;
 	}
-	if (!init_map_fd())
-		return -1;
+	if (int rc = init_map_fd(); rc < 0)
+		return rc;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		std::copy((uint8_t *)value, (uint8_t *)value + _value_size,
 			  &((uint8_t *)mmap_ptr)[key_val * _value_size]);
 		return 0;
@@ -188,21 +185,17 @@ long array_map_kernel_gpu_impl::elem_delete(const void *key)
 {
 	if (!has_kernel_map) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&value_data[key_val * _value_size], 0, _value_size);
 		return 0;
 	}
-	if (!init_map_fd())
-		return -1;
+	if (int rc = init_map_fd(); rc < 0)
+		return rc;
 	if (mmap_ptr != nullptr) {
 		auto key_val = *(uint32_t *)key;
-		if (key_val >= _max_entries) {
-			errno = ENOENT;
-			return -1;
-		}
+		if (key_val >= _max_entries)
+			return -ENOENT;
 		memset(&((uint8_t *)mmap_ptr)[key_val * _value_size], 0,
 		       _value_size);
 		return 0;
@@ -220,10 +213,8 @@ int array_map_kernel_gpu_impl::map_get_next_key(const void *key, void *next_key)
 	}
 	uint32_t deref_key = *(uint32_t *)key;
 	// Last element
-	if (deref_key == _max_entries - 1) {
-		errno = ENOENT;
-		return -1;
-	}
+	if (deref_key == _max_entries - 1)
+		return -ENOENT;
 	auto key_val = *(uint32_t *)key;
 	*(uint32_t *)next_key = key_val + 1;
 	return 0;
@@ -249,70 +240,65 @@ CUdeviceptr
 array_map_kernel_gpu_impl::try_initialize_for_agent_and_get_mapped_address()
 {
 	if (!has_kernel_map) {
-		int pid = getpid();
-		if (auto itr = agent_gpu_shared_mem.find(pid);
-		    itr != agent_gpu_shared_mem.end()) {
-			return itr->second;
-		}
-		const auto comm_host_base = reinterpret_cast<uintptr_t>(
-			shm_holder.global_shared_memory.get_cuda_comm_shared_mem());
-		const auto comm_device_base =
-			bpftime::cuda::get_cuda_shared_mem_device_pointer();
-		if (comm_host_base == 0 || comm_device_base == 0) {
-			throw std::runtime_error(
+		const auto seg_host_base =
+			shm_holder.global_shared_memory.get_segment_base();
+		const auto seg_device_base =
+			shm_holder.global_shared_memory
+				.get_cuda_segment_device_base();
+		if (seg_host_base == 0 || seg_device_base == 0) {
+			SPDLOG_ERROR(
 				"CUDA shared memory device pointer not initialized");
+			return 0;
 		}
 		const auto host_ptr =
 			reinterpret_cast<uintptr_t>(value_data.data());
+		const auto seg_size =
+			shm_holder.global_shared_memory.get_segment_size();
+		if (host_ptr < seg_host_base ||
+		    host_ptr >= seg_host_base + seg_size) {
+			SPDLOG_ERROR(
+				"map value buffer is outside the shared memory segment");
+			return 0;
+		}
 		const auto offset = static_cast<intptr_t>(host_ptr) -
-				    static_cast<intptr_t>(comm_host_base);
-		CUdeviceptr dev_ptr = static_cast<CUdeviceptr>(
-			static_cast<uintptr_t>(
-				static_cast<intptr_t>(comm_device_base) + offset));
-		agent_gpu_shared_mem[pid] = dev_ptr;
-		return dev_ptr;
+				    static_cast<intptr_t>(seg_host_base);
+		return static_cast<CUdeviceptr>(static_cast<uintptr_t>(
+			static_cast<intptr_t>(seg_device_base) + offset));
 	}
-	if (!init_map_fd() || mmap_ptr == nullptr) {
-		throw std::runtime_error(
+	if (init_map_fd() < 0 || mmap_ptr == nullptr) {
+		SPDLOG_ERROR(
 			"Kernel map is not mmap-able (required for kernel-gpu-shared map)");
+		return 0;
 	}
-	int pid = getpid();
-	if (auto itr = agent_gpu_shared_mem.find(pid);
-	    itr == agent_gpu_shared_mem.end()) {
-		auto size = bpf_map_mmap_sz(_value_size, _max_entries);
-
-		SPDLOG_INFO(
-			"Initializing array_map_kernel_gpu_impl at pid {}, mmap_ptr = 0x{:x}, mmap_sz = {}",
-			pid, (uintptr_t)mmap_ptr, size);
-		registered_host_memory = mmap_ptr;
-		if (auto err = cuMemHostRegister(
-			    mmap_ptr, size,
-			    CU_MEMHOSTREGISTER_PORTABLE |
-				    CU_MEMHOSTREGISTER_DEVICEMAP);
-		    err != CUDA_SUCCESS) {
-			SPDLOG_ERROR(
-				"Unable to register host memory for kernel-gpu-shared map: {}",
-				(int)err);
-
-			throw std::runtime_error(
-				"Unable to register host memory");
-		}
-		CUdeviceptr dev_ptr = 0;
-		if (auto err =
-			    cuMemHostGetDevicePointer(&dev_ptr, mmap_ptr, 0);
-		    err != CUDA_SUCCESS) {
-			SPDLOG_ERROR(
-				"cuMemHostGetDevicePointer failed for kernel-gpu-shared map host_ptr={:x}: {}",
-				(uintptr_t)mmap_ptr, (int)err);
-			throw std::runtime_error(
-				"Unable to get device pointer for kernel-gpu-shared map");
-		}
-		agent_gpu_shared_mem[pid] = dev_ptr;
-		atexit(atexit_fn);
-		return dev_ptr;
-	} else {
-		return itr->second;
-	}
+	return static_cast<CUdeviceptr>(
+		g_local_gpu_devptr_cache.get_or_init(cache_token, [&]() {
+			auto size = bpf_map_mmap_sz(_value_size, _max_entries);
+			SPDLOG_INFO(
+				"Initializing array_map_kernel_gpu_impl at pid {}, mmap_ptr = 0x{:x}, mmap_sz = {}",
+				getpid(), (uintptr_t)mmap_ptr, size);
+			registered_host_memory = mmap_ptr;
+			if (auto err = cuMemHostRegister(
+				    mmap_ptr, size,
+				    CU_MEMHOSTREGISTER_PORTABLE |
+					    CU_MEMHOSTREGISTER_DEVICEMAP);
+			    err != CUDA_SUCCESS) {
+				SPDLOG_ERROR(
+					"Unable to register host memory for kernel-gpu-shared map: {}",
+					(int)err);
+				return (CUdeviceptr)0;
+			}
+			CUdeviceptr dev_ptr = 0;
+			if (auto err =
+				    cuMemHostGetDevicePointer(&dev_ptr, mmap_ptr, 0);
+			    err != CUDA_SUCCESS) {
+				SPDLOG_ERROR(
+					"cuMemHostGetDevicePointer failed for kernel-gpu-shared map host_ptr={:x}: {}",
+					(uintptr_t)mmap_ptr, (int)err);
+				return (CUdeviceptr)0;
+			}
+			atexit(atexit_fn);
+			return dev_ptr;
+		}));
 }
 
 } // namespace bpftime

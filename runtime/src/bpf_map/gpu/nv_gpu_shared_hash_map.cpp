@@ -7,7 +7,6 @@
 #include "spdlog/spdlog.h"
 #include <cerrno>
 #include <cstdint>
-#include <stdexcept>
 #include <unistd.h>
 
 using namespace bpftime;
@@ -20,7 +19,6 @@ nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
 	  key_buffer(memory.get_segment_manager())
 {
 	key_buffer.resize((key_size + 4) * _num_buckets);
-	pthread_spin_init(&map_lock, 0);
 	SPDLOG_INFO(
 		"Initializing map type of BPF_MAP_TYPE_GPU_HASH_MAP (device), key_size={}, value_size={}, max_entries={}, num_buckets={}",
 		key_size, value_size, max_entries, _num_buckets);
@@ -48,7 +46,6 @@ void *nv_gpu_shared_hash_map_impl::elem_lookup(const void *key)
 {
 	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
 	size_t start_index = index;
-	bpftime_lock_guard guard(map_lock);
 
 	do {
 		if (is_empty(index)) {
@@ -66,21 +63,17 @@ long nv_gpu_shared_hash_map_impl::elem_update(const void *key,
 					      const void *value, uint64_t flags)
 {
 	if (!bpftime::check_update_flags(flags))
-		return -1;
+		return -EINVAL;
 	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
 	size_t start_index = index;
-	bpftime_lock_guard guard(map_lock);
 
 	// Iterate over the hash map using linear probing
 	do {
 		if (is_empty(index)) {
 			// If the current bucket is empty, insert the
 			// new element
-			if (_count >= _num_buckets) {
-				// Reject if the hash map is full
-				errno = ENOSPC;
-				return -1;
-			}
+			if (_count >= _num_buckets)
+				return -ENOSPC;
 			// Insert the new element
 			std::memcpy(get_key(index), key, _key_size);
 			long ret = array_map.elem_update((const void *)&index,
@@ -104,21 +97,17 @@ long nv_gpu_shared_hash_map_impl::elem_update(const void *key,
 		index = (index + 1) % _num_buckets;
 	} while (index != start_index);
 
-	errno = ENOSPC;
-	return -1;
+	return -ENOSPC;
 }
 
 long nv_gpu_shared_hash_map_impl::elem_delete(const void *key)
 {
 	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
 	size_t start_index = index;
-	bpftime_lock_guard guard(map_lock);
 
 	do {
-		if (is_empty(index)) {
-			errno = ENOENT;
-			return -1; // Key not found
-		}
+		if (is_empty(index))
+			return -ENOENT; // Key not found
 		if (std::memcmp(get_key(index), key, _key_size) == 0) {
 			set_empty(index);
 			// Decrease count if deleting an element
@@ -127,19 +116,15 @@ long nv_gpu_shared_hash_map_impl::elem_delete(const void *key)
 		}
 		index = (index + 1) % _num_buckets;
 	} while (index != start_index);
-	errno = ENOENT;
-	return -1; // Key not found
+	return -ENOENT; // Key not found
 }
 
 int nv_gpu_shared_hash_map_impl::map_get_next_key(const void *key,
 						  void *next_key)
 {
 	SPDLOG_TRACE("Perform map get next key of shared gpu hash map");
-	if (next_key == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
-	bpftime_lock_guard guard(map_lock);
+	if (next_key == nullptr)
+		return -EINVAL;
 
 	if (key == nullptr) {
 		// get the first key
@@ -150,9 +135,8 @@ int nv_gpu_shared_hash_map_impl::map_get_next_key(const void *key,
 			memcpy(next_key, get_key(i), _key_size);
 			return 0;
 		}
-		errno = ENOENT;
 		// no key found
-		return -1;
+		return -ENOENT;
 	}
 	// get the next key
 	void *key_ptr = key_lookup(key);
@@ -169,14 +153,10 @@ int nv_gpu_shared_hash_map_impl::map_get_next_key(const void *key,
 		return 0;
 	}
 	// if this is the last key
-	errno = ENOENT;
-	return -1;
+	return -ENOENT;
 }
 
-nv_gpu_shared_hash_map_impl::~nv_gpu_shared_hash_map_impl()
-{
-	pthread_spin_destroy(&map_lock);
-}
+nv_gpu_shared_hash_map_impl::~nv_gpu_shared_hash_map_impl() = default;
 
 CUdeviceptr
 nv_gpu_shared_hash_map_impl::try_initialize_for_agent_and_get_mapped_address()

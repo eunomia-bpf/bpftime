@@ -9,14 +9,6 @@
 namespace bpftime
 {
 
-using pid_devptr_map_value_ty = std::pair<const int, CUdeviceptr>;
-using pid_devptr_map_allocator =
-	allocator<pid_devptr_map_value_ty,
-		  managed_shared_memory::segment_manager>;
-using pid_devptr_map =
-	boost::unordered_map<int, CUdeviceptr, int_hasher, std::equal_to<int>,
-			     pid_devptr_map_allocator>;
-
 // GPU shared array map using boost::interprocess + cudaHostRegister
 // This is for platforms that don't support CUDA IPC (e.g., Tegra)
 class nv_gpu_shared_array_host_map_impl {
@@ -24,11 +16,9 @@ class nv_gpu_shared_array_host_map_impl {
 	// Layout: char BUF[MAX_ENTRIES][VALUE_SIZE]
 	bytes_vec data_buffer;
 
-	// Cache for agent-side GPU device pointers (after cudaHostRegister)
-	pid_devptr_map agent_gpu_shared_mem;
-
 	uint64_t value_size;
 	uint64_t max_entries;
+	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
     public:
 	const static bool should_lock = true;
@@ -37,7 +27,7 @@ class nv_gpu_shared_array_host_map_impl {
 		boost::interprocess::managed_shared_memory &memory,
 		uint64_t value_size, uint64_t max_entries);
 
-	void *elem_lookup(const void *key);
+	void *elem_lookup(const void *key, int *err_out = nullptr);
 
 	long elem_update(const void *key, const void *value, uint64_t flags);
 
@@ -53,7 +43,7 @@ class nv_gpu_shared_array_host_map_impl {
 	{
 		return 1;
 	}
-	virtual ~nv_gpu_shared_array_host_map_impl();
+	~nv_gpu_shared_array_host_map_impl();
 
 	CUdeviceptr try_initialize_for_agent_and_get_mapped_address();
 };
