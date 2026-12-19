@@ -9,7 +9,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-using bpftime::agent::process_filter_skips; using bpftime::agent::process_name_in_list;
+using bpftime::agent::process_filter_skips;
+using bpftime::agent::process_name_in_list;
 TEST_CASE("process filter defaults to allowing every process",
 	  "[agent][process_filter]")
 {
@@ -44,33 +45,38 @@ TEST_CASE("list tokens trim whitespace and empty tokens are ignored",
 TEST_CASE("invoked name or resolved exe name can match (symlinked exe)",
 	  "[agent][process_filter]")
 {
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3",
-					   "python3", "python3.11"));
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3.11",
-					   "python3", "python3.11"));
-	REQUIRE(process_filter_skips(nullptr, "python3.10",
-				    "python3", "python3.11"));
-	REQUIRE(process_filter_skips("python3.11", "python3",
-				    "python3", "python3.11"));
+	REQUIRE_FALSE(process_filter_skips(nullptr, "python3", "python3",
+					   "python3.11"));
+	REQUIRE_FALSE(process_filter_skips(nullptr, "python3.11", "python3",
+					   "python3.11"));
+	REQUIRE(process_filter_skips(nullptr, "python3.10", "python3",
+				     "python3.11"));
+	REQUIRE(process_filter_skips("python3.11", "python3", "python3",
+				     "python3.11"));
 }
 TEST_CASE("deleted executable marker is stripped before basename matching",
 	  "[agent][process_filter]")
 {
 	using bpftime::agent::strip_deleted_marker;
-	char deleted[] = "/usr/bin/python3.11 (deleted)";
-	strip_deleted_marker(deleted);
-	REQUIRE(strcmp(strrchr(deleted, '/') + 1, "python3.11") == 0);
-	char plain[] = "/usr/bin/python3.11";
-	strip_deleted_marker(plain);
-	REQUIRE(strcmp(strrchr(plain, '/') + 1, "python3.11") == 0);
+	for (const char *path :
+	     { "/usr/bin/python3.11 (deleted)", "/usr/bin/python3.11" }) {
+		char buf[64];
+		strcpy(buf, path);
+		strip_deleted_marker(buf);
+		REQUIRE(strcmp(strrchr(buf, '/') + 1, "python3.11") == 0);
+	}
 }
 #if defined(__linux__)
 // Snapshot/restore so a failure mid-case cannot leak admission env into the
-// rest of the single-process test runner.
+// runner.
 struct filter_env_guard {
-	const char *name; bool had; std::string old;
+	const char *name;
+	bool had;
+	std::string old;
 	explicit filter_env_guard(const char *n)
-		: name(n), had(getenv(n) != nullptr), old(had ? getenv(n) : "") {}
+		: name(n), had(getenv(n) != nullptr), old(had ? getenv(n) : "")
+	{
+	}
 	~filter_env_guard()
 	{
 		had ? setenv(name, old.c_str(), 1) : unsetenv(name);
@@ -80,8 +86,8 @@ struct filter_env_guard {
 TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 {
 	using bpftime::agent::should_skip_agent_process;
-	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS");
-	filter_env_guard allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
+	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS"),
+		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
 	setenv("BPFTIME_AGENT_DENY_PROCESS", "sh", 1);
 	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "", 1);
 	bpftime::reload_agent_bootstrap_config_from_env();
@@ -93,16 +99,13 @@ TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 	REQUIRE_FALSE(should_skip_agent_process("python3"));
 	REQUIRE(should_skip_agent_process("sed"));
 }
-// The bootstrap logger opens its file sink eagerly, so the log file's
-// existence is an init observable independent of SPDLOG_ACTIVE_LEVEL:
-// a skipped process never installs the logger and never creates the file.
 TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	  "[agent][process_filter]")
 {
-	const std::string shm = "bpftime-process-filter-test-" +
-				std::to_string(getpid());
-	auto run_shell = [&](const char *filter_var, const char *filter_value,
-			     const std::string &log_path) {
+	const std::string shm =
+		"bpftime-process-filter-test-" + std::to_string(getpid());
+	auto run_shell = [&](const char *var, const char *val,
+			     const std::string &log) {
 		int pipefd[2];
 		REQUIRE(pipe(pipefd) == 0);
 		pid_t pid = fork();
@@ -114,12 +117,12 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 			close(pipefd[1]);
 			setenv("HOME", "/proc/bpftime-unwritable-home", 1);
 			setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
-			setenv("BPFTIME_LOG_OUTPUT", log_path.c_str(), 1);
+			setenv("BPFTIME_LOG_OUTPUT", log.c_str(), 1);
 			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
 			unsetenv("BPFTIME_AGENT_DENY_PROCESS");
 			unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
-			if (filter_var)
-				setenv(filter_var, filter_value, 1);
+			if (var)
+				setenv(var, val, 1);
 			execl("/bin/sh", "sh", "-c",
 			      "echo process-filter-e2e-ok", nullptr);
 			_exit(127);
@@ -129,44 +132,48 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 		char buf[4096];
 		for (;;) {
 			ssize_t n = read(pipefd[0], buf, sizeof(buf));
-			if (n > 0) { output.append(buf, static_cast<size_t>(n)); continue; }
-			if (n < 0 && errno == EINTR) continue;
-			break;
+			if (n > 0)
+				output.append(buf, n);
+			else if (n < 0 && errno == EINTR)
+				continue;
+			else
+				break;
 		}
 		close(pipefd[0]);
 		int status = 0;
 		waitpid(pid, &status, 0);
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
-		REQUIRE(output.find("process-filter-e2e-ok") != std::string::npos);
-		bool logger_installed = access(log_path.c_str(), F_OK) == 0;
-		unlink(log_path.c_str());
-		return logger_installed;
+		REQUIRE(output.find("process-filter-e2e-ok") !=
+			std::string::npos);
+		bool installed = access(log.c_str(), F_OK) == 0;
+		unlink(log.c_str());
+		return installed;
 	};
-	const std::string base = "/tmp/bpftime-process-filter-" +
-				 std::to_string(getpid());
-	// Negative control: without a filter the agent installs its logger.
-	REQUIRE(run_shell(nullptr, nullptr, base + "-control.log"));
-	// Filtered runs bypass logger/SHM entirely while still running sh.
+	const std::string base =
+		"/tmp/bpftime-process-filter-" + std::to_string(getpid());
+	REQUIRE(run_shell(nullptr, nullptr,
+			  base + "-control.log")); // Negative control: logger
+						   // installs.
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_DENY_PROCESS", "sh",
 				base + "-deny.log"));
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_ALLOW_PROCESS",
 				"definitely-not-a-shell", base + "-allow.log"));
 }
-// The text-transformer entrypoint must honor admission before swapping the
-// syscall hook (and before any logging, since the bootstrap logger never ran).
 TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	  "[agent][process_filter]")
 {
-	using hooker_fn = int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS");
-	filter_env_guard allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
+	using hooker_fn =
+		int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t,
+			    int64_t, int64_t, int64_t, int64_t, int64_t);
+	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS"),
+		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
 	char exe_buf[4096];
 	ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
 	REQUIRE(n > 0);
 	exe_buf[n] = '\0';
 	const char *slash = strrchr(exe_buf, '/');
-	std::string self_name = slash != nullptr ? slash + 1 : exe_buf;
+	std::string self_name = slash ? slash + 1 : exe_buf;
 	setenv("BPFTIME_AGENT_DENY_PROCESS", self_name.c_str(), 1);
 	unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
 	bpftime::reload_agent_bootstrap_config_from_env();
