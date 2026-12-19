@@ -77,7 +77,6 @@ set(sources
   src/bpf_map/userspace/stack_trace_map.cpp
 
   src/bpf_map/userspace/lpm_trie_map.cpp
-  extension/extension_helper.cpp
 )
 
 if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)

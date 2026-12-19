@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: move the experimental userspace XDP extension out of `runtime/` into `example/xdp-counter/`**
+
+  > 实验性质的 XDP 扩展放进 example.
+
+  - **Pure directory move, no new flags**: `runtime/extension/extension_helper.cpp` and `runtime/extension/userspace_xdp.h` move to `example/xdp-counter/` with full `git mv` rename history; `runtime/CMakeLists.txt` no longer compiles the extension translation unit, and no CMake option, environment variable, or configuration flag is added.
+  - **Behavior preserved**: the two userspace function helpers (IDs 1000 and 1001) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The userspace `xdp_md` layout becomes a file-local struct next to the existing `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` helpers, byte-identical to `example/xdp-counter/userspace_xdp.h`.
+  - **Example ownership**: both moved files sit next to the userspace XDP example that documents the context layout; `extension_helper.cpp` stays an unbuilt reference copy, matching the earlier io_uring extension move (#1209). After the move `runtime/` contains no reference to an `extension/` directory.
 
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 

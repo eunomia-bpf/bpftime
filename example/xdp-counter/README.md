@@ -21,7 +21,7 @@ Attach the netdev:
 LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/xdp-counter/xdp-counter example/xdp-counter/.output/xdp-counter.bpf.o veth1 example/xdp-counter/base.btf
 ```
 
-- The `example/xdp-counter/base.btf` is for relocation on userspace xdp. See [runtime/extension/userspace_xdp.h](../../runtime/extension/userspace_xdp.h) for how the userspace `xdp_md` looks like.
+- The `example/xdp-counter/base.btf` is for relocation on userspace xdp. See [userspace_xdp.h](./userspace_xdp.h) for how the userspace `xdp_md` looks like.
 
 ## Run XDP program in userspace
 
