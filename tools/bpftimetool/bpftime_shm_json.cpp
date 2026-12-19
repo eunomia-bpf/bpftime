@@ -645,9 +645,10 @@ public:
 	explicit shm_json_import(bpftime_shm &shm) : shm(shm) {}
 	~shm_json_import()
 	{
-		auto &handlers = shm.manager->handlers;
+		// published_count is nonzero only after apply() found a manager.
 		if (!committed)
 			for (size_t i = 0; i < published_count; ++i) {
+				auto &handlers = shm.manager->handlers;
 				int fd = staged[i].first;
 				if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
 					continue;
