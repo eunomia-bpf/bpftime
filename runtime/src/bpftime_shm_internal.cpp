@@ -85,6 +85,18 @@ extern "C" bool bpftime_global_shm_is_initialized()
 	return global_shm_initialized.load(std::memory_order_acquire);
 }
 
+extern "C" uint64_t bpftime_trace_pipe_publish(const char *msg, uint64_t len)
+{
+	using namespace bpftime;
+	if (!global_shm_initialized)
+		return 0;
+	bpftime_trace_pipe *pipe =
+		shm_holder.global_shared_memory.get_trace_pipe();
+	if (pipe == nullptr)
+		return 0;
+	return pipe->write(msg, static_cast<size_t>(len));
+}
+
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
@@ -908,6 +920,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
 				       "bpftime_async_tail_call_ring")
 				.first;
+		trace_pipe = seg_mgr->find_no_lock<bpftime_trace_pipe>(
+					     "bpftime_trace_pipe")
+				     .first;
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
 		   type == shm_open_type::SHM_CREATE_ONLY) {
@@ -943,6 +958,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 				segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		trace_pipe = shm_find_or_construct<bpftime_trace_pipe>(
+			segment, "bpftime_trace_pipe");
 		init_async_tail_call(true);
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
@@ -979,6 +996,8 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment, "bpftime_global_epoch_state");
 		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
 			segment, "bpftime_vcpu_locks");
+		trace_pipe = shm_construct<bpftime_trace_pipe>(
+			segment, "bpftime_trace_pipe");
 		init_async_tail_call(false);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {

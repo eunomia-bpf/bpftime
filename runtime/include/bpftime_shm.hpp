@@ -233,6 +233,12 @@ void bpftime_remove_global_shm();
 // segment itself has been unmapped. Used to make atexit cleanup teardown-safe.
 bool bpftime_global_shm_is_initialized();
 
+// Publish a formatted BPF print message (bpf_trace_printk, bpf_puts, ...)
+// into the lock-free shared-memory trace pipe. Returns the bytes stored;
+// returns 0 when no trace pipe exists (the message is dropped silently).
+// The host process stdio is never touched.
+uint64_t bpftime_trace_pipe_publish(const char *msg, uint64_t len);
+
 // Cached byte offset of the thread-pointer slot in the synthetic
 // task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
 long bpftime_get_current_task_tpbase_offset() noexcept;

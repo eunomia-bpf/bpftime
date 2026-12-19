@@ -356,7 +356,8 @@ else
       fi
       ;;
     *)
-      if grep -Fq "$EXPECTED" server.log client.log; then
+      if grep -Fq "$EXPECTED" server.log client.log ||
+         { [ -f tracepipe.log ] && grep -Fq "$EXPECTED" tracepipe.log; }; then
         FOUND=0
       fi
       ;;

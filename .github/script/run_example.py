@@ -107,6 +107,8 @@ async def main():
     agent = None
     server_out = None
     agent_out = None
+    trace_reader = None
+    trace_reader_out = None
     early_errors: typing.List[str] = []
     tty_master = None
     try:
@@ -136,6 +138,22 @@ async def main():
         await asyncio.wait_for(server_started_signal.wait(), SERVER_TIMEOUT)
         await asyncio.sleep(10)
         print("Server started!")
+
+        # bpf_printk no longer writes to the traced process stdout: every
+        # print helper publishes to the shared-memory trace pipe, so start a
+        # `bpftime trace` reader to surface bpf_printk output (e.g. the
+        # usdt_minimal "bpf:" expectation).
+        trace_reader = await asyncio.subprocess.create_subprocess_exec(
+            *bpftime_cli.split(), "trace",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        trace_reader_out = asyncio.create_task(
+            handle_stdout(
+                trace_reader.stdout, should_exit, "TRACE",
+                [(expected_str_signal, expected_str)],
+            )
+        )
 
         # Start the agent
         agent_env = dict(os.environ)
@@ -185,7 +203,11 @@ async def main():
             # ignores the SIGINT used below.
             os.close(tty_master)
         try:
-            out_tasks = [task for task in (server_out, agent_out) if task is not None]
+            out_tasks = [
+                task
+                for task in (server_out, agent_out, trace_reader_out)
+                if task is not None
+            ]
             # The gather below is the only place the children are reaped, so it
             # is also the first point where their status can be read: until it
             # completes, asyncio leaves returncode at None.
@@ -202,7 +224,11 @@ async def main():
             # `returncode` when it reaps. Wait a bounded moment for that, in
             # parallel so a healthy run pays the grace once, then treat a
             # still-running child as the normal long-lived victim.
-            names = (("SERVER", server), ("AGENT", agent))
+            names = (
+                ("SERVER", server),
+                ("AGENT", agent),
+                ("TRACE", trace_reader),
+            )
             for (name, _), code in zip(
                 names, await asyncio.gather(*(exited_early(p, EXIT_GRACE) for _, p in names))
             ):
@@ -212,6 +238,7 @@ async def main():
                     print(f"{name}: exited with {code}")
             await terminate_process(agent, "AGENT")
             await terminate_process(server, "SERVER")
+            await terminate_process(trace_reader, "TRACE")
         except Exception as ex:
             if failed is None:
                 failed = repr(ex)

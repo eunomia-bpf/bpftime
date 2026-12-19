@@ -165,9 +165,12 @@ the tracking entry and the regression coverage in the same pull request.
    behavior (or skip the affected probe) instead of failing the host call.
 3. **Leave host standard streams untouched.** Do not write to, close,
    redirect, or flush the host's stdin, stdout, or stderr unless the user
-   explicitly selected console output (`BPFTIME_LOG_OUTPUT=console`). Route
-   diagnostics and `bpf_trace_printk` through the configured bpftime sink;
-   a sink setup failure falls back to a silent sink. A residual
+   explicitly selected console output (`BPFTIME_LOG_OUTPUT=console`). Every
+   BPF print helper publishes through the shared-memory trace pipe ring
+   buffer instead of the host standard streams, even when no reader is
+   attached; a message with no ring available is dropped silently. Route
+   diagnostics through the configured bpftime sink, whose setup failure
+   falls back to a silent sink. A residual
    initialization-logging path is tracked under issue #692. When stdout is
    redirected and CI ends the process with an uncatchable `SIGKILL` timeout,
    fully-buffered output printed only after the run loop is lost; examples

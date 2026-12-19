@@ -44,6 +44,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
+- **2026-12-18: all BPF print helpers publish into a ring buffer; host input and output is never polluted** (#253, fixes #157; supersedes the 2024 request in this pull request to keep `bpf_trace_printk` printing to stdout).
+
+  > 所有可能存在的 print 都必须走 ring buffer, 禁止污染宿主输入输出
+  >
+  > 这一条如果没记住也必须记住, 也是红线
+
+  - Every BPF print helper publishes through a ring buffer and never touches the host process standard streams. The ring's design stays in the code and the pull request description.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
