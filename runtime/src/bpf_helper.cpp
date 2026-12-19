@@ -11,9 +11,7 @@
 #include "handler/map_handler.hpp"
 #include "linux/bpf.h"
 #include <algorithm>
-#include <system_error>
 #if __APPLE__
-#include <cstdint>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -24,7 +22,6 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
-#include <sys/stat.h>
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
@@ -52,16 +49,13 @@
 #include <unistd.h>
 #include <ctime>
 #include <sys/stat.h>
-#include <filesystem>
 #include "bpftime.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_internal.h"
-#include <spdlog/spdlog.h>
 #include <vector>
 #include <utility>
 #include <bpftime_shm_internal.hpp>
 #include <chrono>
-#include <thread>
 
 #define PATH_MAX 4096
 
@@ -186,9 +180,6 @@ static const int probe_access_atfork_status = pthread_atfork(
 #endif
 	});
 #endif
-
-uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept;
-uint64_t bpftime_set_retval(uint64_t retval) noexcept;
 
 uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 			      uint64_t p2, uint64_t p3) noexcept
@@ -1481,32 +1472,29 @@ uint64_t bpf_ringbuf_reserve(uint64_t rb, uint64_t size, uint64_t flags,
 	return (uint64_t)(uintptr_t)bpftime_ringbuf_reserve(fd, size);
 }
 
+// Both helpers commit the reserved record regardless of flags: as in the
+// kernel, BPF_RB_NO_WAKEUP / BPF_RB_FORCE_WAKEUP only steer the consumer
+// wakeup, which the polling consumer performs anyway. discard releases the
+// slot instead of publishing it.
+static inline uint64_t ringbuf_commit(uint64_t data, uint64_t flags,
+				      bool discard) noexcept
+{
+	int32_t *ptr = (int32_t *)(uintptr_t)data;
+	(void)flags;
+	bpftime_ringbuf_submit(ptr[-1], (void *)(uintptr_t)data, discard);
+	return 0;
+}
+
 uint64_t bpf_ringbuf_submit(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 			    uint64_t) noexcept
 {
-	int32_t *ptr = (int32_t *)(uintptr_t)data;
-	int fd = ptr[-1];
-	// As in the kernel, the record is committed whatever the flags say.
-	// BPF_RB_NO_WAKEUP and BPF_RB_FORCE_WAKEUP only steer the consumer
-	// wakeup, which the polling consumer does without. A log line here
-	// would write on every submit of programs that pass them.
-	(void)flags;
-	bpftime_ringbuf_submit(fd, (void *)(uintptr_t)data, false);
-	return 0;
+	return ringbuf_commit(data, flags, false);
 }
 
 uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
 			     uint64_t) noexcept
 {
-	int32_t *ptr = (int32_t *)(uintptr_t)data;
-	int fd = ptr[-1];
-	// As in the kernel, the record is committed whatever the flags say.
-	// BPF_RB_NO_WAKEUP and BPF_RB_FORCE_WAKEUP only steer the consumer
-	// wakeup, which the polling consumer does without. A log line here
-	// would write on every submit of programs that pass them.
-	(void)flags;
-	bpftime_ringbuf_submit(fd, (void *)(uintptr_t)data, true);
-	return 0;
+	return ringbuf_commit(data, flags, true);
 }
 
 uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
@@ -2011,10 +1999,9 @@ uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
 	if (bpftime_get_current_thread_cookie(&cookie)) {
 		SPDLOG_DEBUG("Get cookie: {}", cookie);
 		return cookie;
-	} else {
-		SPDLOG_DEBUG("Cookie doesn't exist");
-		return 0;
 	}
+	SPDLOG_DEBUG("Cookie doesn't exist");
+	return 0;
 }
 
 uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -2162,17 +2149,6 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
 	return 0;
 }
 
-long bpftime_xdp_load_bytes(struct xdp_md_userspace *xdp_md, __u32 offset,
-			    void *buf, __u32 len) noexcept
-{
-	// We don't support fragmented packets
-	uint64_t data = xdp_md->data + offset;
-	if (data + len > xdp_md->data_end) {
-		return -EINVAL;
-	}
-	memcpy(buf, reinterpret_cast<void *>(data), len);
-	return 0;
-}
 using namespace bpftime;
 
 int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
@@ -2330,6 +2306,9 @@ bool helper_is_async_signal_safe(unsigned index, void *fn)
 }
 
 // copied from kernel/include/uapi/linux/bpf.h
+// Maintainer decision (see DECISIONS.md, #1238 / #1244 / #1404): DO NOT delete or trim entries
+// from this table. Keep the complete Linux UAPI bpf_func_id enum intact so
+// helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
 enum bpf_func_id {
 	BPF_FUNC_unspec = 0,
 	BPF_FUNC_map_lookup_elem = 1,
