@@ -1,4 +1,4 @@
-add_library(bpftime-verifier STATIC src/bpftime-verifier.cpp src/platform-impl.cpp)
+add_library(bpftime-verifier STATIC src/bpftime-verifier.cpp src/platform-impl.cpp src/gpu/gpu_verifier.cpp)
 add_subdirectory(ebpf-verifier)
 
 set_property(TARGET bpftime-verifier PROPERTY CXX_STANDARD 20)
@@ -19,6 +19,7 @@ set(TEST_SOURCES
     test/simple.cpp
     test/map.cpp
     test/non_kernel_helper.cpp
+    test/gpu_verifier_test.cpp
 )
 
 if(NOT TARGET Catch2)

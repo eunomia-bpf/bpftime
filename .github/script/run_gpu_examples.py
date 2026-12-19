@@ -16,27 +16,38 @@ import subprocess
 import sys
 import time
 
+# verifier="WARNING" examples intentionally trip a conservative SIMT rule;
+# why= names the rule, and the rejection is logged while attach continues.
+# Every other example runs at the default STRICT level.
 EXAMPLES = [
     dict(name="atomizer", path="atomizer", executable="./atomizer", victim="./vec_add", expected="Exited _Z9vectorAdd", mode="two-process"),
-    dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="total events:", mode="two-process"),
+    dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="total events:", mode="two-process", verifier="WARNING",
+         why="leader filter branches on the lane-varying thread index (Warp-Uniform Branch Conditions)"),
     dict(name="gpu_shared_map", path="gpu_shared_map", executable="./gpu_shared_map", victim="./vec_add", expected="counter[0]=", mode="two-process"),
-    dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process"),
-    # Two concurrent agents on one server: regression test for the per-process
-    # CUDA helper mailbox (concurrent agents used to share CommSharedMem).
-    dict(name="threadscheduling_two_agents", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-agents"),
-    dict(name="threadscheduling_dynamic_hook", path="threadscheduling_dynamic_hook", executable="./threadscheduling", victim="./vec_add 4 64", expected="mapping probe started", mode="dynamic-attach"),
-    dict(name="cudagraph", path="cudagraph", executable="./cuda_probe", victim="./vec_add_graph", expected="calls:", mode="two-process"),
-    dict(name="cudagraph-streams", path="cudagraph", executable="./cuda_probe", victim="./vec_add_streams 4 50", expected="calls: 200", mode="two-process"),
+    dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process", verifier="WARNING",
+         why="hash-map keys are built from lane-varying thread/sm/lane ids (Map Helper Key Uniformity)"),
+    # Two concurrent agents on one server: regression for the per-process CUDA helper mailbox.
+    dict(name="threadscheduling_two_agents", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-agents", verifier="WARNING",
+         why="same threadscheduling probe: lane-varying hash-map keys (Map Helper Key Uniformity)"),
+    dict(name="threadscheduling_dynamic_hook", path="threadscheduling_dynamic_hook", executable="./threadscheduling", victim="./vec_add 4 64", expected="mapping probe started", mode="dynamic-attach", verifier="WARNING",
+         why="same threadscheduling probe: lane-varying hash-map keys (Map Helper Key Uniformity)"),
+    dict(name="cudagraph", path="cudagraph", executable="./cuda_probe", victim="./vec_add_graph", expected="calls:", mode="two-process", verifier="WARNING",
+         why="leader filter branches on the lane-varying thread index (Warp-Uniform Branch Conditions)"),
+    dict(name="cudagraph-streams", path="cudagraph", executable="./cuda_probe", victim="./vec_add_streams 4 50", expected="calls: 200", mode="two-process", verifier="WARNING",
+         why="same cudagraph probe: leader filter on the lane-varying thread index (Warp-Uniform Branch Conditions)"),
     dict(name="threadhist-gpu-kernel-shared-map", path="threadhist-gpu-kernel-shared-map", executable="./threadhist", victim="./vec_add", expected="value(0)=", mode="two-process"),
-    dict(name="directly_run_on_gpu", path="directly_run_on_gpu", executable="./directly_run", victim="", expected="GEMM C[0]=", mode="direct-run"),
+    dict(name="directly_run_on_gpu", path="directly_run_on_gpu", executable="./directly_run", victim="", expected="GEMM C[0]=", mode="direct-run", verifier="WARNING",
+         why="array-map keys are lane-varying indices and GEMM branches on lane-varying coords (Map Helper Key Uniformity)"),
     dict(name="kernelretsnoop", path="kernelretsnoop", executable="./kernelretsnoop", victim="./vec_add", expected="Thread (", mode="two-process"),
     dict(name="threadhist", path="threadhist", executable="./threadhist", victim="./vec_add", expected="Thread ", mode="two-process"),
     dict(name="cuda-counter", path="cuda-counter", executable="./cuda_probe", victim="./vec_add", expected="calls:", mode="two-process"),
     dict(name="launchlate", path="launchlate", executable="./launchlate", victim="./vec_add", expected="Monitoring CUDA kernel launch latency", mode="two-process"),
     dict(name="launchlate-kernel-gpu-shared-map", path="launchlate-kernel-gpu-shared-map", executable="./launchlate", victim="./vec_add", expected="Monitoring CUDA kernel launch latency", mode="two-process"),
     dict(name="mem_trace", path="mem_trace", executable="./mem_trace", victim="./vec_add", expected="counter[0]=", mode="two-process"),
-    dict(name="host_map_test", path="host_map_test", executable="./host_map_test", victim="./vec_add", expected="(call_count)", mode="two-process"),
-    dict(name="cutlass", path="cutlass", executable="./counter/cutlass_launch_counter", victim="./gemm/cutlass_gemm --shape 1024x1024x1024 --launches 4 --warmup 1 --verify", expected="CUTLASS launches:", mode="two-process"),
+    dict(name="host_map_test", path="host_map_test", executable="./host_map_test", victim="./vec_add", expected="(call_count)", mode="two-process", verifier="WARNING",
+         why="shared host-map key is the lane-varying thread index and printk payload varies (Map Helper Key Uniformity)"),
+    dict(name="cutlass", path="cutlass", executable="./counter/cutlass_launch_counter", victim="./gemm/cutlass_gemm --shape 1024x1024x1024 --launches 4 --warmup 1 --verify", expected="CUTLASS launches:", mode="two-process", verifier="WARNING",
+         why="leader filter branches on the lane-varying thread index (Warp-Uniform Branch Conditions)"),
 ]
 
 
@@ -70,7 +81,8 @@ def main() -> int:
                            GPU_EXAMPLE_EXECUTABLE=ex["executable"],
                            GPU_EXAMPLE_VICTIM=ex["victim"],
                            GPU_EXAMPLE_EXPECTED=ex["expected"],
-                           GPU_EXAMPLE_MODE=ex["mode"])
+                           GPU_EXAMPLE_MODE=ex["mode"],
+                           GPU_EXAMPLE_VERIFIER_LEVEL=ex.get("verifier", "STRICT"))
             ok = subprocess.run(
                 ["bash", os.path.join(root, ".github/script/run_gpu_example.sh")],
                 env=run_env).returncode == 0
