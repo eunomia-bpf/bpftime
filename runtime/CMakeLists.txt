@@ -113,6 +113,16 @@ add_library(
   ${sources}
 )
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
+
+# Per-TU compiler gates (#1315): boost exception headers block a target-wide flag.
+if(NOT MSVC)
+  set(_noexcept_sources src/bpftime_config.cpp)
+  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
+      COMPILE_OPTIONS -Werror=exit-time-destructors)
+  endif()
+endif()
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()

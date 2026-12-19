@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <optional>
 #include <syscall_id_list.h>
 static const char *SYSCALL_TRACEPOINT_ROOT =
 	"/sys/kernel/tracing/events/syscalls";
@@ -50,15 +49,19 @@ namespace attach
 {
 const syscall_id_pair &get_global_syscall_id_table()
 {
-	static const syscall_id_pair value = generate_syscall_id_table();
-	return value;
+	// Intentionally leaked: a function-local static registers an
+	// __cxa_atexit exit-time destructor, while this table is
+	// process-lifetime.
+	static const syscall_id_pair *value =
+		new syscall_id_pair(generate_syscall_id_table());
+	return *value;
 }
 
 const syscall_tracepoint_table &get_global_syscall_tracepoint_name_table()
 {
-	static std::optional<syscall_tracepoint_table> value;
-	if (!value)
-		value = create_syscall_tracepoint_id_table();
+	static const syscall_tracepoint_table *value =
+		new syscall_tracepoint_table(
+			create_syscall_tracepoint_id_table());
 	return *value;
 }
 

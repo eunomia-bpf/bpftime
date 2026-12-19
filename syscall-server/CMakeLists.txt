@@ -18,6 +18,17 @@ add_library(bpftime-syscall-server SHARED
     rootless_agent_entry.cpp
 )
 
+# Per-TU compiler gates (#1315): other sources still pull boost exception headers.
+if(NOT MSVC)
+  set(_noexcept_sources rootless_agent_entry.cpp rootless_map_files.cpp
+      seccomp_notifier.cpp seccomp_raw_syscall.cpp)
+  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
+        COMPILE_OPTIONS -Werror=exit-time-destructors)
+  endif()
+endif()
+
 # Force link VM compat libraries so constructor-based factory registration is retained
 # Ensure VM compat libraries are linked (once) via the runtime library instead of duplicating at server
 if(${BPFTIME_UBPF_JIT})
