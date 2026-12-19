@@ -101,6 +101,8 @@ The codebase is organized into distinct components that interact through well-de
    - Wraps PREVAIL verifier for userspace
    - Optional kernel verifier integration
 
+6. **`tools/fuzz/`** - libFuzzer harnesses (e.g. `bpftime_map_ops_fuzzer`); built only with `-DBPFTIME_ENABLE_FUZZING=ON` and replayed through the runtime unit tests
+
 ### Key Architectural Patterns
 
 1. **Shared Memory Architecture**: Currently uses `boost::interprocess` for zero-copy IPC between processes; per the 2026-12-18 runtime redlines (#1280) this is the legacy substrate under active replacement with preallocated flat shared-memory mappings, so no new dynamic Boost containers or runtime shared-memory allocations may be added.
