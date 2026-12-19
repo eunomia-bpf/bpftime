@@ -33,9 +33,7 @@
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
-#include <bpf_map/shared/array_map_kernel_user.hpp>
-#include <bpf_map/shared/hash_map_kernel_user.hpp>
-#include <bpf_map/shared/percpu_array_map_kernel_user.hpp>
+#include <bpf_map/shared/kernel_user_map.hpp>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
 #endif
 #include <bpf_map/userspace/prog_array.hpp>
@@ -136,12 +134,9 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 		return fn(static_cast<hash_map_of_maps_impl *>(get_ptr()));
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-		return fn(static_cast<array_map_kernel_user_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-		return fn(static_cast<hash_map_kernel_user_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return fn(static_cast<percpu_array_map_kernel_user_impl *>(
-			get_ptr()));
+		return fn(static_cast<kernel_user_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
 		return fn(static_cast<perf_event_array_kernel_user_impl *>(
 			get_ptr()));
@@ -646,17 +641,12 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	}
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-		return make_impl.template operator()<array_map_kernel_user_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id),
-			attr.kernel_bpf_map_id, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-		return make_impl.template operator()<hash_map_kernel_user_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id),
-			attr.kernel_bpf_map_id);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return make_impl.template operator()<percpu_array_map_kernel_user_impl>(
+		return make_impl.template operator()<kernel_user_map_impl>(
 			shm_init_ctx(memory), static_cast<shm_map_slot>(id),
-			attr.kernel_bpf_map_id);
+			type, attr.kernel_bpf_map_id, value_size,
+			max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
 		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
 			shm_init_ctx(memory), static_cast<shm_map_slot>(id), 4, 4,

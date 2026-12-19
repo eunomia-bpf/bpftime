@@ -24,6 +24,18 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Link boundary only, no new mechanism**: `runtime` no longer links `libfrida-gum.a` or `bpftime_trap_uprobe_attach_impl`. The one trap integration point moves behind `base_attach_impl::runs_in_signal_context()`, and the signal-safe helper check reads the fixed trap helper ids, so the core names no concrete attach backend and sets no backend-availability macro.
   - **VM backends are chosen by assembly targets**: vm-core (`bpftime_vm`) links only the backend-agnostic `bpftime_vm_compat`; the agent, runtime tests and examples link the uBPF/LLVM archive they actually run.
 
+- **2026-12-19: keep one generic kernel-user shared map implementation in `runtime/src/bpf_map/shared/` instead of per-variant classes** (#1437).
+
+  > 是不是现在 runtime 里面一个数据结构好多套实现。
+  >
+  > 大幅度削减代码
+  >
+  > 所有都必须大砍，核心保持一套通用的。
+
+  - **One generic implementation per core data structure family**: the three duplicated forwarding classes `array_map_kernel_user_impl`, `percpu_array_map_kernel_user_impl`, and `hash_map_kernel_user_impl` (six `.hpp`/`.cpp` files) fold into one `kernel_user_map_impl` in `runtime/src/bpf_map/shared/kernel_user_map.{hpp,cpp}`, selected at construction by `bpf_map_type`. Every core data structure family in `runtime/` keeps ONE generic implementation; no parallel duplicate per-variant map classes are added back.
+  - **Behavior preserved, including the mmap fast path**: the exact `BPF_F_MMAPABLE` array stride `roundup(value_size, 8)` element addressing, mmap/fd `.bss` slot-table handling, per-cpu stride and possible-CPU sizing, and syscall forwarding for hash/per-cpu maps are unchanged. The lock-free user ring-buffer registry and transporter program in `perf_event_array_kernel_user.{hpp,cpp}` stay intact; both files are unchanged from `master` and carry no edits in this PR. Userspace maps, GPU maps and `ringbuf_map` are out of scope.
+  - **Process-local handles stay out of shared memory**: the generic class keeps the same `process_local_slot_table` machinery (`kernel_user_map_local.hpp`); no OS fd or mmap pointer enters shared memory, and no host `errno` save/restore guard is introduced.
+
 - **2026-12-18: remove `runtime/extension/`; the userspace XDP context header moves to `example/xdp-counter/`** (#1402).
 
   > 实验性质的 XDP 扩展放进 example.

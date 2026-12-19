@@ -3,11 +3,9 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.hpp"
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-#include "bpf_map/shared/array_map_kernel_user.hpp"
-#include "bpf_map/shared/hash_map_kernel_user.hpp"
-#include "bpf_map/shared/percpu_array_map_kernel_user.hpp"
+#include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
 #endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
@@ -63,9 +61,7 @@ struct nested_stl_bad {
 static_assert(shm_safe_type<int>);
 static_assert(shm_safe_type<shm_map_slot>);
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-static_assert(shm_safe_type<array_map_kernel_user_impl>);
-static_assert(shm_safe_type<hash_map_kernel_user_impl>);
-static_assert(shm_safe_type<percpu_array_map_kernel_user_impl>);
+static_assert(shm_safe_type<kernel_user_map_impl>);
 static_assert(shm_safe_type<perf_event_array_kernel_user_impl>);
 #endif
 static_assert(shm_safe_type<pod_shm_entry>);
@@ -270,21 +266,26 @@ TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 	uint64_t v = 0xdeadbeefcafebabeULL;
 	{
 		managed_shared_memory creator(create_only, name.c_str(), 1 << 20);
-		auto *arr = shm_construct<array_map_kernel_user_impl>(
+		auto *arr = shm_construct<kernel_user_map_impl>(
 			creator, "arr", shm_init_ctx(creator), shm_map_slot{ 1 },
-			-1, 8u, 4u);
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY, -1, 8u,
+			4u);
 		REQUIRE(arr->elem_update(&k, &v, 0) == 0);
-		shm_construct<array_map_kernel_user_impl>(
+		shm_construct<kernel_user_map_impl>(
 			creator, "arr_bad", shm_init_ctx(creator),
-			shm_map_slot{ 2 }, 0x7fffffff, 8u, 4u);
-		shm_construct<hash_map_kernel_user_impl>(
+			shm_map_slot{ 2 },
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY,
+			0x7fffffff, 8u, 4u);
+		shm_construct<kernel_user_map_impl>(
 			creator, "hash_bad", shm_init_ctx(creator),
-			shm_map_slot{ 3 }, 0x7fffffff);
+			shm_map_slot{ 3 },
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH,
+			0x7fffffff, 0u, 0u);
 	}
 	managed_shared_memory peer(open_only, name.c_str());
-	auto *arr = peer.find<array_map_kernel_user_impl>("arr").first;
-	auto *bad_arr = peer.find<array_map_kernel_user_impl>("arr_bad").first;
-	auto *bad_hash = peer.find<hash_map_kernel_user_impl>("hash_bad").first;
+	auto *arr = peer.find<kernel_user_map_impl>("arr").first;
+	auto *bad_arr = peer.find<kernel_user_map_impl>("arr_bad").first;
+	auto *bad_hash = peer.find<kernel_user_map_impl>("hash_bad").first;
 	REQUIRE((arr && *static_cast<uint64_t *>(arr->elem_lookup(&k)) == v));
 	REQUIRE(bad_arr->elem_lookup(&k) == nullptr);
 	const long rc = bad_hash->elem_delete(&k);
