@@ -29,7 +29,7 @@ Open two terminals.
 
 ```bash
 BPFTIME_LOG_OUTPUT=console BPFTIME_GLOBAL_SHM_NAME=bpftime_maps_shm_graph \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   example/gpu/cudagraph/cuda_probe
 ```
 

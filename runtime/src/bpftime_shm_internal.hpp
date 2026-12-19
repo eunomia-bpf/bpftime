@@ -399,13 +399,6 @@ class bpftime_shm {
 	std::optional<uintptr_t> cuda_segment_device_base;
 #endif
 
-
-#if BPFTIME_ENABLE_MPK
-	// mpk key for protect shm
-	bool is_mpk_init = false;
-	int pkey = 0;
-#endif
-
     public:
 	std::pair<void *, size_t> mapped_region() const
 	{
@@ -663,11 +656,6 @@ public:
 	bool is_exist_fake_fd(int fd) const;
 
 	int translate_shared_map_type_to_kernel_map_type(int type);
-
-#if BPFTIME_ENABLE_MPK
-	int open_mpk_write_window() const;
-	void restore_mpk_rights(int saved) const;
-#endif
 
 	// initialize the shared memory globally
 	bpftime_shm(bpftime::shm_open_type type);

@@ -55,16 +55,16 @@ add_dependencies(bpftime-syscall-server spdlog::spdlog)
 
 target_include_directories(bpftime-syscall-server
     PUBLIC
-    "../include"
+    "../runtime/include"
     ${CMAKE_CURRENT_SOURCE_DIR}
-    "../../vm"
-    "../../third_party/libbpf/include/uapi"
+    "../vm"
+    "../third_party/libbpf/include/uapi"
     ${SPDLOG_INCLUDE}
 )
 
 if(${BPFTIME_BUILD_WITH_LIBBPF})
 target_include_directories(bpftime-syscall-server PUBLIC
-    "../../third_party/libbpf/include"
+    "../third_party/libbpf/include"
 )
 endif()
 
@@ -78,7 +78,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
       test/test_seccomp_failure.cpp rootless_map_files.cpp)
   target_include_directories(bpftime_seccomp_failure_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    "../include"
+    "../runtime/include"
     ${SPDLOG_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
@@ -98,7 +98,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       seccomp_raw_syscall.cpp)
   target_include_directories(bpftime_rootless_map_files_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
-    "../include"
+    "../runtime/include"
     ${SPDLOG_INCLUDE}
   )
   target_link_libraries(bpftime_rootless_map_files_tests PRIVATE

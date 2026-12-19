@@ -1,7 +1,7 @@
 # add eBPF program target and controller executable target
 add_executable(attach_impl_example_controller
     ./controller.cpp
-    ${CMAKE_SOURCE_DIR}/runtime/syscall-server/local_epoll.cpp
+    ${CMAKE_SOURCE_DIR}/syscall-server/local_epoll.cpp
 )
 add_ebpf_program_target(
     attach_impl_example_ebpf_program
@@ -20,4 +20,4 @@ target_link_libraries(attach_impl_example_controller PRIVATE runtime spdlog::spd
 if(UNIX AND NOT APPLE)
   target_link_options(attach_impl_example_controller PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_llvm_vm>" "-Wl,--no-whole-archive")
 endif()
-target_include_directories(attach_impl_example_controller PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${CMAKE_SOURCE_DIR}/runtime/syscall-server ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})
+target_include_directories(attach_impl_example_controller PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${CMAKE_SOURCE_DIR}/syscall-server ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})

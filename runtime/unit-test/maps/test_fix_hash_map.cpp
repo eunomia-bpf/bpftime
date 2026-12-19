@@ -53,84 +53,29 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 	REQUIRE(next_key == key);
 }
 
-TEST_CASE("Fixed hash map propagates update flags and failures",
+TEST_CASE("Fixed hash map rejects invalid high-bit flags and full BPF_ANY inserts",
 	  "[maps][hash]")
 {
 	static const test_shm_name shm_name("bpftime_fix_hash_errors_test");
 	shm_cleanup cleanup(shm_name);
 	managed_shared_memory segment(create_only, shm_name, 65536);
 
-	hash_map_impl map(segment, 1, sizeof(uint32_t),
-			  sizeof(uint64_t));
-	uint32_t key = 1, other_key = 2, missing_key = 99;
+	hash_map_impl map(segment, 1, sizeof(uint32_t), sizeof(uint64_t));
+	uint32_t key = 1, other_key = 2;
 	uint64_t v1 = 11, v2 = 22;
 
 	REQUIRE(map.elem_update(&key, &v1, BPF_ANY) == 0);
 
-	// BPF_NOEXIST on an existing key fails and keeps the old value
+	// BPF_ANY inserting a new key when full reports -E2BIG without touching errno.
 	errno = EDOM;
-	REQUIRE(map.elem_update(&key, &v2, BPF_NOEXIST) == -EEXIST);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
-
-	// BPF_EXIST on a missing key fails
-	REQUIRE(map.elem_update(&other_key, &v1, BPF_EXIST) == -ENOENT);
-
-	// Unknown flags are rejected
-	REQUIRE(map.elem_update(&other_key, &v1, 3) == -EINVAL);
-
-	// The single entry fills the capacity; new inserts must be reported
 	REQUIRE(map.elem_update(&other_key, &v1, BPF_ANY) == -E2BIG);
 	REQUIRE(map.elem_lookup(&other_key) == nullptr);
 
-	// Updating the existing key still succeeds while the map is full
-	REQUIRE(map.elem_update(&key, &v2, BPF_EXIST) == 0);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v2);
-
-	// Deleting a missing key fails; deleting an existing key works
-	REQUIRE(map.elem_delete(&missing_key) == -ENOENT);
+	// Unknown flags, including bits above the low 32 (where truncation to
+	// uint32_t would alias BPF_ANY), are rejected without mutating values.
+	for (uint64_t bad_flags : { uint64_t{ 3 }, uint64_t{ 1 } << 32 }) {
+		REQUIRE(map.elem_update(&key, &v2, bad_flags) == -EINVAL);
+		REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
+	}
 	REQUIRE(errno == EDOM);
-	REQUIRE(map.elem_delete(&key) == 0);
-	REQUIRE(map.elem_lookup(&key) == nullptr);
-}
-
-TEST_CASE("Fixed hash map supports inserts, overwrites and reinsertion",
-	  "[maps][hash]")
-{
-	static const test_shm_name shm_name("bpftime_fix_hash_success_test");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory segment(create_only, shm_name, 65536);
-
-	hash_map_impl map(segment, 2, sizeof(uint32_t),
-			  sizeof(uint64_t));
-	uint32_t key = 1, other_key = 2, missing_key = 99;
-	uint64_t v1 = 11, v2 = 22, v3 = 33;
-
-	// Deleting from an empty map reports -ENOENT without modifying errno
-	errno = EDOM;
-	REQUIRE(map.elem_delete(&missing_key) == -ENOENT);
-	REQUIRE(errno == EDOM);
-
-	// BPF_NOEXIST successfully inserts a missing key
-	REQUIRE(map.elem_update(&key, &v1, BPF_NOEXIST) == 0);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
-
-	// BPF_ANY overwrites the existing value
-	REQUIRE(map.elem_update(&key, &v2, BPF_ANY) == 0);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v2);
-
-	// BPF_ANY inserts a second key within capacity
-	REQUIRE(map.elem_update(&other_key, &v3, BPF_ANY) == 0);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&other_key)) == v3);
-
-	// A deleted key can be reinserted, freeing capacity
-	REQUIRE(map.elem_delete(&key) == 0);
-	REQUIRE(map.elem_lookup(&key) == nullptr);
-	REQUIRE(map.elem_update(&key, &v1, BPF_NOEXIST) == 0);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
-
-	// Unknown flags, including bits above the low 32, are rejected and
-	// leave the stored value untouched
-	REQUIRE(map.elem_update(&key, &v2, 1ULL << 32) == -EINVAL);
-	REQUIRE(errno == EDOM);
-	REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
 }

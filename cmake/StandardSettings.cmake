@@ -95,11 +95,6 @@ else()
     option(BPFTIME_ENABLE_FRIDA "Build the frida-gum based uprobe backend" ON)
 endif()
 
-option(BPFTIME_ENABLE_MPK "Enable Memory Protection Keys for the share memory." OFF)
-if(BPFTIME_ENABLE_MPK)
-    add_definitions(-DBPFTIME_ENABLE_MPK)
-endif()
-
 # whether to enable eBPF verifier in userspace
 option(ENABLE_EBPF_VERIFIER "Whether to enable ebpf verifier" OFF)
 

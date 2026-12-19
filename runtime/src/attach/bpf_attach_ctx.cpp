@@ -114,31 +114,12 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 		}
 		failures.emplace_back(id, err);
 	};
-	for (int i = 0; i < (int)manager->size(); i++) {
-		if (manager->is_allocated(i)) {
-			std::set<int> stk;
+	auto run_pass = [&](bool handle_gpu_links) {
+		for (int i = 0; i < (int)manager->size(); i++) {
+			if (!manager->is_allocated(i))
+				continue;
 			if (int err = instantiate_handler_at(
-				    manager, i, stk, config, false);
-			    err < 0) {
-				SPDLOG_DEBUG(
-					"Failed to instantiate handler {}: {}",
-					i, err);
-				// Unable to instantiate handler may not be an
-				// error. We can continue trying to instantiate
-				// other handlers.
-				record_failure(i, err);
-			}
-		}
-	}
-	SPDLOG_DEBUG(
-		"Main initializing for handlers done; initializing CUDA link handles");
-	/// Initialize nvda links at the last time, because they require
-	/// map_basic_info
-	for (int i = 0; i < (int)manager->size(); i++) {
-		if (manager->is_allocated(i)) {
-			std::set<int> stk;
-			if (int err = instantiate_handler_at(
-				    manager, i, stk, config, true);
+				    manager, i, 0, config, handle_gpu_links);
 			    err < 0) {
 				SPDLOG_DEBUG(
 					"Failed to instantiate handler {}: {}",
@@ -146,7 +127,12 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 				record_failure(i, err);
 			}
 		}
-	}
+	};
+	run_pass(false);
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
+	// Initialize GPU links last because they need map_basic_info from pass 1.
+	run_pass(true);
+#endif
 	// A handler that failed one pass but succeeded the other is
 	// instantiated by the end of the scan, so drop it from the final
 	// failure set.
@@ -154,7 +140,7 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 		std::string detail;
 		int failed_total = 0;
 		for (const auto &[id, err] : failures) {
-			if (instantiated_handlers.contains(id))
+			if (is_handler_instantiated(id))
 				continue;
 			if (failed_total > 0)
 				detail += ", ";
@@ -198,7 +184,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 	std::optional<std::string_view> last_missed;
 	for (int i = 0; i < (int)manager->size(); i++) {
 		if (!manager->is_allocated(i) ||
-		    instantiated_handlers.contains(i))
+		    is_handler_instantiated(i))
 			continue;
 		const auto *link_handler =
 			std::get_if<bpf_link_handler>(&manager->get_handler(i));
@@ -214,7 +200,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 			nullptr;
 		if (!uprobe_data)
 			continue;
-		if (!instantiated_handlers.contains(
+		if (!is_handler_instantiated(
 		    link_handler->attach_target_id)) {
 			auto impl_it = attach_impls.find(
 				(int)perf_handler->type);
@@ -232,8 +218,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 			if (!shm_lock->owns_lock() || !epoch_ok())
 				return 0;
 		}
-		std::set<int> stk;
-		(void)instantiate_handler_at(manager, i, stk, config, false);
+		(void)instantiate_handler_at(manager, i, 0, config, false);
 	}
 	return 0;
 }
@@ -271,21 +256,20 @@ bpftime_prog *bpf_attach_ctx::find_instantiated_prog(int handler_id) const
 }
 
 int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
-					   int id, std::set<int> &stk,
+					   int id, int depth,
 					   const runtime_config &config,
 					   bool handle_nv_attach_impl)
 {
 	SPDLOG_DEBUG("Instantiating handler at {}", id);
-	if (instantiated_handlers.contains(id)) {
+	if (is_handler_instantiated(id)) {
 		SPDLOG_DEBUG("Handler {} already instantiated", id);
 		return 0;
 	}
-	if (stk.contains(id)) {
+	if (depth >= 16) {
 		SPDLOG_CRITICAL("Loop detected when instantiating handler {}",
 				id);
 		return -1;
 	}
-	stk.insert(id);
 	auto &handler = manager->get_handler(id);
 	if (const auto *prog_handler =
 		    std::get_if<bpf_prog_handler>(&handler)) {
@@ -311,7 +295,7 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 	} else if (const auto *link_handler =
 			   std::get_if<bpf_link_handler>(&handler)) {
 		if (int err = instantiate_handler_at(
-			    manager, link_handler->prog_id, stk, config,
+			    manager, link_handler->prog_id, depth + 1, config,
 			    handle_nv_attach_impl);
 		    err < 0) {
 			SPDLOG_ERROR(
@@ -320,7 +304,7 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 			return err;
 		}
 		if (int err = instantiate_handler_at(
-			    manager, link_handler->attach_target_id, stk,
+			    manager, link_handler->attach_target_id, depth + 1,
 			    config, handle_nv_attach_impl);
 		    err < 0) {
 			if (err != -ENOENT)
@@ -341,7 +325,6 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 	} else {
 		SPDLOG_DEBUG("Instantiating type {}", handler.index());
 	}
-	stk.erase(id);
 
 	SPDLOG_DEBUG("Instantiating done: {}", id);
 	return 0;
@@ -379,9 +362,7 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	const ebpf_inst *insns = handler.insns.data();
 	size_t cnt = handler.insns.size();
 	const char *name = handler.name.c_str();
-	instantiated_progs[id] =
-		std::make_unique<bpftime_prog>(insns, cnt, name);
-	bpftime_prog *prog = instantiated_progs[id].get();
+	auto prog = std::make_unique<bpftime_prog>(insns, cnt, name);
 	prog->set_prog_fd(id);
 	// Attach-impl-defined helpers (e.g. the CUDA/GPU helper group) must be
 	// registered into the prog before it is loaded:
@@ -390,13 +371,13 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	for (const auto &item : helpers) {
 		prog->bpftime_prog_register_raw_helper(item.second);
 	}
-	if (int err = load_prog_and_helpers(prog, config); err < 0) {
+	if (int err = load_prog_and_helpers(prog.get(), config); err < 0) {
 		SPDLOG_ERROR(
 			"Failed to load program helpers for prog handler {}: {}",
 			id, err);
 		return err;
 	}
-	instantiated_handlers.insert(id);
+	instantiated_progs[id] = std::move(prog);
 	return 0;
 }
 int bpf_attach_ctx::instantiate_bpf_link_handler_at(
@@ -406,8 +387,13 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		"Instantiating link handler: prog {} -> perf event {}, cookie {}",
 		handler.prog_id, handler.attach_target_id,
 		handler.attach_cookie.value_or(0));
-	auto &[priv_data, attach_type] =
-		instantiated_perf_events[handler.attach_target_id];
+	auto perf_itr = instantiated_perf_events.find(handler.attach_target_id);
+	if (perf_itr == instantiated_perf_events.end()) {
+		SPDLOG_ERROR("Perf event handler {} is not instantiated",
+			     handler.attach_target_id);
+		return -ENOENT;
+	}
+	auto &[priv_data, attach_type] = perf_itr->second;
 	attach::base_attach_impl *attach_impl;
 	// Find what kind of attach type it is
 	if (auto itr = attach_impls.find(attach_type);
@@ -595,7 +581,6 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		return attach_id;
 	}
 	instantiated_attach_links[id] = std::make_pair(attach_id, attach_impl);
-	instantiated_handlers.insert(id);
 	return 0;
 }
 int bpf_attach_ctx::instantiate_perf_event_handler_at(
@@ -657,7 +642,6 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 		return err;
 	}
 	SPDLOG_DEBUG("Instantiated perf event handler {}", id);
-	instantiated_handlers.insert(id);
 	instantiated_perf_events[id] =
 		std::make_pair(std::move(priv_data), (int)perf_handler.type);
 
@@ -702,18 +686,19 @@ int bpf_attach_ctx::destroy_all_attach_links()
 
 int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 {
-	// Avoid modifying along with iterating..
-	std::vector<int> to_detach;
-	for (const auto &[k, _] : instantiated_attach_links)
-		to_detach.push_back(k);
-	for (auto k : to_detach) {
-		SPDLOG_DEBUG("Destroying attach link {}", k);
-		if (int err = destroy_instantiated_attach_link_unlocked(k);
-		    err < 0) {
-			SPDLOG_ERROR("Unable to destroy attach link {}: {}", k,
-				     err);
+	for (auto it = instantiated_attach_links.begin();
+	     it != instantiated_attach_links.end();) {
+		auto [attach_id, impl] = it->second;
+		if (!impl) {
+			++it;
+			continue;
+		}
+		if (int err = impl->detach_by_id(attach_id); err < 0) {
+			SPDLOG_ERROR("Unable to destroy attach link {}: {}",
+				     it->first, err);
 			return err;
 		}
+		it = instantiated_attach_links.erase(it);
 	}
 	return 0;
 }
@@ -729,7 +714,6 @@ void bpf_attach_ctx::reset_instantiated_state_unlocked()
 	instantiated_progs.clear();
 	instantiated_attach_links.clear();
 	instantiated_perf_events.clear();
-	instantiated_handlers.clear();
 }
 
 int bpf_attach_ctx::instantiate_progs_from_handlers(
@@ -741,7 +725,7 @@ int bpf_attach_ctx::instantiate_progs_from_handlers(
 		return -1;
 	for (int i = 0; i < (int)manager->size(); i++) {
 		if (!manager->is_allocated(i) ||
-		    instantiated_handlers.contains(i))
+		    is_handler_instantiated(i))
 			continue;
 		const auto *prog_handler = std::get_if<bpf_prog_handler>(
 			&manager->get_handler(i));

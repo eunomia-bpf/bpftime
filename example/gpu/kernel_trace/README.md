@@ -27,7 +27,7 @@ The demo needs the syscall server (for map polling) and the agent (to intercept 
 BPFTIME_MAP_GPU_THREAD_COUNT=8192 \
 BPFTIME_SHM_MEMORY_MB=256 \
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
 example/gpu/kernel_trace/kernel_trace 
 ```
 

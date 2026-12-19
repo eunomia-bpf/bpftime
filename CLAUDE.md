@@ -66,7 +66,6 @@ sudo cmake --install build
 
 # Build with specific features
 cmake -Bbuild -DBPFTIME_LLVM_JIT=1           # LLVM JIT backend
-cmake -Bbuild -DBPFTIME_ENABLE_MPK=1         # Memory Protection Keys
 ```
 
 ## Architecture & Code Structure
@@ -84,16 +83,19 @@ The codebase is organized into distinct components that interact through well-de
    - `include/`: Public APIs and interfaces
    - `src/handler/`: Handler pattern for managing eBPF objects (programs, maps, links)
    - `src/bpf_map/`: Map implementations (hash, array, ringbuf, etc.)
-   - `syscall-server/`: Intercepts eBPF syscalls for compatibility
    - `agent/`: Library injected into target processes
 
-3. **`attach/`** - Event attachment mechanisms
+3. **`syscall-server/`** - Top-level fake kernel (`bpftime-syscall-server`)
+   - Intercepts eBPF syscalls for compatibility via `LD_PRELOAD`
+   - Owns the only fd/mmap resource ledger and emulated syscall state; links the `runtime` target but stays outside `runtime/`
+
+4. **`attach/`** - Event attachment mechanisms
    - `base_attach_impl/`: Abstract interface for all attach types
    - `frida_uprobe_attach_impl/`: Dynamic instrumentation via Frida
    - `syscall_trace_attach_impl/`: Syscall interception
    - `nv_attach_impl/`: CUDA/GPU event attachment
 
-4. **`bpftime-verifier/`** - Safety verification
+5. **`bpftime-verifier/`** - Safety verification
    - Wraps PREVAIL verifier for userspace
    - Optional kernel verifier integration
 
@@ -122,7 +124,7 @@ The codebase is organized into distinct components that interact through well-de
 - `runtime/include/bpftime_shm.hpp`: Shared memory management
 - `vm/vm-core/include/ebpf-vm.h`: VM interface
 - `attach/base_attach_impl/base_attach_impl.hpp`: Attach interface
-- `runtime/src/handler/handler_manager.hpp`: Central object registry
+- `syscall-server/syscall_server_main.cpp`: Top-level syscall emulation entry
 
 ### Development Workflow
 
@@ -230,7 +232,7 @@ same pull request.
    unrelated child utilities.
 2. **Hot-path "Four Zeros", zero exceptions (`-fno-exceptions`), `runtime/` `std::` allowlist (zero heap containers), zero lock poisoning, zero internal `errno` mutation, minimal code.** Across `runtime/` and `attach/`: (a) zero C++ exceptions (`throw`, `<stdexcept>`, `try/catch` for error handling — return explicit error codes, use `std::get_if` instead of bare `std::get`, #1281, to be enforced via `-fno-exceptions` in #1315); (b) flat preallocated storage mapped once at setup — zero runtime dynamic allocation/deallocation, zero `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, or `static` heap containers with `__cxa_atexit` destructors) in `runtime/`, and zero dynamic Boost `segment_manager` allocations (actively replace `boost::interprocess`, #1280); non-allocating, trivially destructible `std::` value/view primitives (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial `std::optional`/`std::variant`, `<charconv>`) are allowed and preferred over raw C arrays and raw `(ptr, len)` pointers, using explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if` (avoid `.at()`, `.value()`, and throwing `std::get`, tracking #1315); (c) prefer lock-free atomics and process/thread-local tables (#1282), zero non-robust cross-process locks, zero ad-hoc `std::mutex` in `runtime/`, and zero lock poisoning; (d) **zero unapproved active syscalls** (`write`,
    `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`,
-   `eventfd`, etc.), **zero internal `errno` writes**, and **zero host `errno` save/restore wrappers** (`saved_errno`, `errno_guard`, `host_errno_guard`) across `runtime/` and `attach/` — return negative error codes directly instead of mutating `errno`, do not save and restore host `errno` at injection/helper/trampoline/syscall-server paths, and convert `-rc` to `errno = -rc; return -1` solely at the outermost `runtime/syscall-server/` POSIX emulation edge (both to avoid latency/blocking
+   `eventfd`, etc.), **zero internal `errno` writes**, and **zero host `errno` save/restore wrappers** (`saved_errno`, `errno_guard`, `host_errno_guard`) across `runtime/` and `attach/` — return negative error codes directly instead of mutating `errno`, do not save and restore host `errno` at injection/helper/trampoline/syscall-server paths, and convert `-rc` to `errno = -rc; return -1` solely at the outermost `syscall-server/` POSIX emulation edge (both to avoid latency/blocking
    and to prevent `syscall_trace`/seccomp recursion or sandbox traps). Keep `runtime/` code as small as possible. Only
    maintainer-approved exemptions recorded in `DECISIONS.md` are permitted
    (contended/`EOWNERDEAD` `PTHREAD_MUTEX_ROBUST` `futex`; `process_vm_readv`
@@ -329,7 +331,7 @@ top-level directory. Do not commit pull-request review artifacts.
 Syscall interception has three independent layers. Keep them physically
 separate; do not merge mechanisms that intercept at different points.
 
-1. **`runtime/syscall-server/` - the fake kernel.** It owns the only
+1. **`syscall-server/` - the fake kernel.** It owns the only
    fd/mmap resource ledger and emulated syscall state. Anything it does not
    emulate must fall through to the real syscall (`call_original()`). It does
    not include any `attach/` header and must stay buildable without the agent.
@@ -409,7 +411,7 @@ may cross the syscall-server / attach boundary.
   the module**, and **forbid unnecessary mock tests**. When modifying existing
   production code, fold new test cases into the existing test file covering
   that module (for example
-  `tools/aot/test_run.py`, `runtime/unit-test/maps/test_*.cpp`, or
+  `tools/cli/test_cli.cpp`, `runtime/unit-test/maps/test_*.cpp`, or
   `bpftime-verifier/test/simple.cpp`) rather than creating new standalone
   Python scripts or single-case `.cpp` test files; only create a new test file
   when strictly required or when introducing a new production code file. Add

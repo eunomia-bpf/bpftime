@@ -913,7 +913,6 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 			return 0;
 		};
 		auto emit = [&](uint64_t seq) {
-			bpftime::shm_write_window_guard w;
 			void *p = bpftime_ringbuf_reserve(rb, sizeof(seq));
 			REQUIRE(p != nullptr);
 			std::memcpy(p, &seq, sizeof(seq));

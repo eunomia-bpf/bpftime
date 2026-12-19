@@ -73,10 +73,7 @@ class software_perf_event_sampler {
 			return 0;
 		if (busy_.test_and_set(std::memory_order_acquire))
 			return 0;
-		struct clear_guard {
-			std::atomic_flag &f;
-			~clear_guard() { f.clear(std::memory_order_release); }
-		} guard{ busy_ };
+		busy_clear_guard guard{ busy_ };
 		return drain_async_tail_calls_locked();
 	}
 
@@ -86,10 +83,7 @@ class software_perf_event_sampler {
 	{
 		if (busy_.test_and_set(std::memory_order_acquire))
 			return;
-		struct clear_guard {
-			std::atomic_flag &f;
-			~clear_guard() { f.clear(std::memory_order_release); }
-		} guard{ busy_ };
+		busy_clear_guard guard{ busy_ };
 
 		(void)drain_async_tail_calls_locked();
 		if (!entries_.empty())
@@ -236,21 +230,13 @@ class software_perf_event_sampler {
     private:
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
 
-	struct tid_key {
-		int prog_id;
-		int64_t config;
-		int tid;
-		bool operator==(const tid_key &) const noexcept = default;
-	};
-	struct tid_key_hash {
-		size_t operator()(const tid_key &k) const noexcept
-		{
-			return (static_cast<size_t>(k.prog_id) << 32) ^
-			       (static_cast<size_t>(k.config) << 16) ^ static_cast<size_t>(k.tid);
-		}
+	struct busy_clear_guard {
+		std::atomic_flag &flag;
+		~busy_clear_guard() { flag.clear(std::memory_order_release); }
 	};
 	struct perf_tid_entry {
 		int fd = -1, pid = 0, tid = 0, prog_id = -1;
+		int64_t config = 0;
 		uint64_t sample_period = 0, tail = 0;
 		void *mmap_base = MAP_FAILED;
 		size_t mmap_len = 0, data_size = 0;
@@ -258,7 +244,7 @@ class software_perf_event_sampler {
 		char comm[16]{};
 	};
 	struct tid_activity {
-		uint64_t ticks = 0;
+		uint64_t ticks = 0, delta = 0, gen = 0;
 		uint32_t idle = 0;
 	};
 
@@ -352,6 +338,13 @@ class software_perf_event_sampler {
 	static uint64_t make_tls_key(int pid, int tid) noexcept
 	{
 		return (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 32) |
+		       static_cast<uint32_t>(tid);
+	}
+
+	static uint64_t make_entry_key(int prog_id, int64_t config, int tid) noexcept
+	{
+		return (static_cast<uint64_t>(static_cast<uint32_t>(prog_id)) << 23) |
+		       (static_cast<uint64_t>(config) << 22) |
 		       static_cast<uint32_t>(tid);
 	}
 
@@ -508,7 +501,7 @@ class software_perf_event_sampler {
 
 	void close_all() noexcept
 	{
-		for (auto &[_, e] : entries_)
+		for (auto &e : entries_)
 			close_entry(e);
 		entries_.clear();
 		tid_activity_.clear();
@@ -532,7 +525,7 @@ class software_perf_event_sampler {
 			int pid, tid;
 			uint64_t delta_ticks;
 		};
-		std::unordered_set<tid_key, tid_key_hash> live_keys;
+		std::unordered_set<uint64_t> live_keys;
 		std::unordered_set<int> live_tids, live_pids;
 		std::vector<candidate> candidates;
 		std::vector<std::pair<int, int>> pid_tids;
@@ -554,29 +547,32 @@ class software_perf_event_sampler {
 				}
 			}
 			for (const auto &[pid, tid] : pid_tids) {
-				live_keys.insert({ spec.prog_id, spec.config, tid });
+				live_keys.insert(make_entry_key(spec.prog_id, spec.config, tid));
 				live_tids.insert(tid);
 				candidates.push_back({ si, pid, tid, 0 });
 			}
 		}
 
 		const bool filter_idle = candidates.size() > 64;
-		std::unordered_map<int, uint64_t> tid_delta;
-		for (const auto &c : candidates) {
-			if (tid_delta.count(c.tid))
-				continue;
-			char path[64], buf[512];
-			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", c.pid, c.tid);
-			uint64_t ticks = 0, delta = 0;
-			auto [it, inserted] = tid_activity_.emplace(c.tid, tid_activity{});
-			if (read_proc_file(path, buf, sizeof(buf)) &&
-			    parse_proc_stat_cpu_ticks(buf, ticks)) {
-				delta = inserted ? (ticks > 0 ? 1 : 0) :
-						   (ticks >= it->second.ticks ? ticks - it->second.ticks : 0);
-				it->second.ticks = ticks;
+		const uint64_t gen = ++reconcile_gen_;
+		for (auto &c : candidates) {
+			auto &act = tid_activity_[c.tid];
+			if (act.gen != gen) {
+				const bool first = (act.gen == 0);
+				act.gen = gen;
+				act.delta = 0;
+				char path[64], buf[512];
+				std::snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", c.pid, c.tid);
+				uint64_t ticks = 0;
+				if (read_proc_file(path, buf, sizeof(buf)) &&
+				    parse_proc_stat_cpu_ticks(buf, ticks)) {
+					act.delta = first ? (ticks > 0 ? 1 : 0) :
+							    (ticks >= act.ticks ? ticks - act.ticks : 0);
+					act.ticks = ticks;
+				}
+				act.idle = act.delta > 0 ? 0 : (act.idle + 1);
 			}
-			tid_delta.emplace(c.tid, delta);
-			it->second.idle = delta > 0 ? 0 : (it->second.idle + 1);
+			c.delta_ticks = act.delta;
 		}
 
 		std::erase_if(tid_activity_, [&](const auto &kv) { return !live_tids.count(kv.first); });
@@ -593,30 +589,33 @@ class software_perf_event_sampler {
 		});
 
 		for (auto it = entries_.begin(); it != entries_.end();) {
-			auto ait = tid_activity_.find(it->first.tid);
-			const bool evict = !live_keys.count(it->first) ||
-					   (filter_idle && ait != tid_activity_.end() && ait->second.idle >= 6);
+			auto ait = tid_activity_.find(it->tid);
+			const bool evict =
+				!live_keys.count(make_entry_key(it->prog_id, it->config, it->tid)) ||
+				(filter_idle && ait != tid_activity_.end() && ait->second.idle >= 6);
 			if (evict) {
-				close_entry(it->second);
+				close_entry(*it);
 				it = entries_.erase(it);
 			} else {
 				++it;
 			}
 		}
 
-		for (auto &c : candidates)
-			c.delta_ticks = tid_delta[c.tid];
 		std::sort(candidates.begin(), candidates.end(),
 			  [](const candidate &a, const candidate &b) { return a.delta_ticks > b.delta_ticks; });
 
+		// Reuse live_keys as the set of keys that already have an open entry.
+		live_keys.clear();
+		for (const auto &e : entries_)
+			live_keys.insert(make_entry_key(e.prog_id, e.config, e.tid));
 		const uint32_t stack_sample_bytes = configured_stack_sample_bytes();
 		const size_t data_pages = configured_ring_data_pages(stack_sample_bytes, page_size);
 		for (const auto &c : candidates) {
 			if ((filter_idle && c.delta_ticks == 0) || entries_.size() >= max_fds)
 				break;
 			const auto &spec = specs[c.spec_idx];
-			tid_key key{ spec.prog_id, spec.config, c.tid };
-			if (entries_.count(key))
+			const uint64_t key = make_entry_key(spec.prog_id, spec.config, c.tid);
+			if (live_keys.count(key))
 				continue;
 
 			struct perf_event_attr pe {};
@@ -675,9 +674,11 @@ class software_perf_event_sampler {
 						    c.tid, mmap_len, static_cast<int>(-map_ret), page_size);
 				}
 				(void)raw_sys(SYS_close, fd);
-				break;
+				if (map_ret == -EPERM)
+					break;
+				continue;
 			}
-			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id,
+			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id, spec.config,
 					  spec.is_freq ? 0 : pe.sample_period, 0,
 					  reinterpret_cast<void *>(map_ret), mmap_len, data_size,
 					  pe.use_clockid != 0, {} };
@@ -685,7 +686,8 @@ class software_perf_event_sampler {
 			std::snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", c.pid, c.tid);
 			if (size_t n = read_proc_file(cpath, e.comm, sizeof(e.comm)); n > 0 && e.comm[n - 1] == '\n')
 				e.comm[n - 1] = '\0';
-			entries_.emplace(key, e);
+			entries_.push_back(e);
+			live_keys.insert(key);
 		}
 	}
 
@@ -856,14 +858,8 @@ class software_perf_event_sampler {
 		const size_t start = drain_cursor_ % n_entries;
 		drain_cursor_ = (start + 1) % n_entries;
 		size_t processed = 0;
-		std::vector<uint8_t> scratch;
-		auto it = entries_.begin();
-		std::advance(it, static_cast<std::ptrdiff_t>(start));
 		for (size_t seen = 0; seen < n_entries && processed < MAX_SAMPLES_PER_POLL; ++seen) {
-			if (it == entries_.end())
-				it = entries_.begin();
-			auto &e = it->second;
-			++it;
+			auto &e = entries_[(start + seen) % n_entries];
 			auto *hdr = reinterpret_cast<perf_event_mmap_page *>(e.mmap_base);
 			const uint8_t *ring = reinterpret_cast<const uint8_t *>(e.mmap_base) + page_size;
 			const uint64_t head = __atomic_load_n(&hdr->data_head, __ATOMIC_ACQUIRE);
@@ -878,10 +874,10 @@ class software_perf_event_sampler {
 					break;
 				}
 				if (rh.type == PERF_RECORD_SAMPLE) {
-					if (scratch.size() < rh.size)
-						scratch.resize(rh.size);
-					copy_from_ring(ring, e.data_size, tail, scratch.data(), rh.size);
-					handle_sample(e, scratch.data(), rh.size);
+					if (scratch_.size() < rh.size)
+						scratch_.resize(rh.size);
+					copy_from_ring(ring, e.data_size, tail, scratch_.data(), rh.size);
+					handle_sample(e, scratch_.data(), rh.size);
 					++processed;
 					++entry_done;
 				}
@@ -896,12 +892,14 @@ class software_perf_event_sampler {
 
 	std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
 	bpf_attach_ctx ctx_;
-	std::unordered_map<tid_key, perf_tid_entry, tid_key_hash> entries_;
+	std::vector<perf_tid_entry> entries_;
+	std::vector<uint8_t> scratch_;
 	std::unordered_map<int, tid_activity> tid_activity_;
 	std::unordered_set<int> missing_tls_logged_pids_;
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
 	size_t drain_cursor_ = 0;
+	uint64_t reconcile_gen_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
 	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
 	uint32_t atc_cursor_ = 0;

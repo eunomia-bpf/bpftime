@@ -168,7 +168,7 @@ TEST_CASE("Trap BPF admission rejects unaudited helper implementations")
 	}
 }
 
-#if defined(__x86_64__) && BPFTIME_UBPF_JIT && !BPFTIME_ENABLE_MPK
+#if defined(__x86_64__) && BPFTIME_UBPF_JIT
 TEST_CASE("uBPF x86 r0 fetch atomic falls back and cannot enter a trap JIT")
 {
 	const ebpf_inst code[] = {

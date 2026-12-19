@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -928,10 +929,55 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 #endif
 
 #ifdef __linux__
+namespace
+{
+using dlopen_fn_t = void *(*)(const char *, int);
+
+// glibc resolves a bare name via the caller's RUNPATH/RPATH ($ORIGIN expanded).
+// From this wrapper glibc sees the agent instead, so search the caller's dirs
+// first with stack buffers; leave ld.so.cache and system directories to glibc.
+void *dlopen_as_caller(dlopen_fn_t real_dlopen, const char *filename,
+		       int flags, const void *caller) noexcept
+{
+	if (!filename || strchr(filename, '/') || (flags & RTLD_NOLOAD))
+		return real_dlopen(filename, flags);
+	Dl_info info;
+	struct link_map *map = nullptr;
+	Dl_serinfo size;
+	constexpr size_t kSerinfoCap = 4096;
+	if (dladdr1(caller, &info, reinterpret_cast<void **>(&map),
+		    RTLD_DL_LINKMAP) == 0 ||
+	    !map || dlinfo(map, RTLD_DI_SERINFOSIZE, &size) != 0 ||
+	    size.dls_size < sizeof(Dl_serinfo) || size.dls_size > kSerinfoCap)
+		return real_dlopen(filename, flags);
+	if (void *handle = real_dlopen(filename, flags | RTLD_NOLOAD))
+		return handle;
+	(void)dlerror();
+	alignas(Dl_serinfo) std::array<char, kSerinfoCap> storage{};
+	auto *paths = reinterpret_cast<Dl_serinfo *>(storage.data());
+	if (dlinfo(map, RTLD_DI_SERINFOSIZE, paths) != 0 ||
+	    paths->dls_size > storage.size() ||
+	    dlinfo(map, RTLD_DI_SERINFO, paths) != 0)
+		return real_dlopen(filename, flags);
+	std::array<char, PATH_MAX> path_buf{};
+	for (unsigned i = 0; i < paths->dls_cnt; i++) {
+		const auto &entry = paths->dls_serpath[i];
+		if ((entry.dls_flags & LA_SER_DEFAULT) || !entry.dls_name)
+			continue;
+		const int n = std::snprintf(path_buf.data(), path_buf.size(),
+					    "%s/%s", entry.dls_name, filename);
+		if (n > 0 && static_cast<size_t>(n) < path_buf.size() &&
+		    access(path_buf.data(), F_OK) == 0)
+			return real_dlopen(path_buf.data(), flags);
+	}
+	return real_dlopen(filename, flags);
+}
+} // namespace
+
 extern "C" __attribute__((visibility("default"))) void *
 dlopen(const char *filename, int flags)
 {
-	using dlopen_fn_t = void *(*)(const char *, int);
+	const void *caller = __builtin_return_address(0);
 	static std::atomic<dlopen_fn_t> real_dlopen_cache{ nullptr };
 	dlopen_fn_t real_dlopen =
 		real_dlopen_cache.load(std::memory_order_acquire);
@@ -944,10 +990,10 @@ dlopen(const char *filename, int flags)
 	}
 	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
 	if (init_pid == 0 || getpid() != init_pid)
-		return real_dlopen(filename, flags);
+		return dlopen_as_caller(real_dlopen, filename, flags, caller);
 	const int depth_before = agent_loader_reentry_depth;
 	agent_loader_scope loader_scope;
-	void *handle = real_dlopen(filename, flags);
+	void *handle = dlopen_as_caller(real_dlopen, filename, flags, caller);
 	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
 	    getpid() == init_pid &&
 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&

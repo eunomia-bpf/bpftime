@@ -75,7 +75,7 @@ set(TEST_SOURCES
     test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_epoll.cpp
-    ../syscall-server/local_epoll.cpp
+    ../../syscall-server/local_epoll.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp
     test_synthetic_kallsyms.cpp
@@ -123,11 +123,11 @@ endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
-        ../syscall-server/syscall_server_utils.cpp
-        ../syscall-server/syscall_context.cpp
-        ../syscall-server/rootless_map_files.cpp
-        ../syscall-server/seccomp_raw_syscall.cpp)
-    target_include_directories(bpftime_runtime_tests PRIVATE ../syscall-server)
+        ../../syscall-server/syscall_server_utils.cpp
+        ../../syscall-server/syscall_context.cpp
+        ../../syscall-server/rootless_map_files.cpp
+        ../../syscall-server/seccomp_raw_syscall.cpp)
+    target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
@@ -167,6 +167,8 @@ if(UNIX AND NOT APPLE)
     add_executable(bpftime-agent-dlopen-helper
         assets/agent_dlopen_helper.c)
     target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
+    # Finds the target library next to it by bare name, as many plugins do.
+    set_target_properties(bpftime-agent-dlopen-helper PROPERTIES BUILD_RPATH "$ORIGIN")
     add_library(bpftime-agent-dlopen-target SHARED
         assets/agent_dlopen_target.c)
     set_property(TARGET bpftime-agent-dlopen-target PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -285,7 +287,7 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server")
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
 # Keep allocator/linker interposition out of the general runtime executable.

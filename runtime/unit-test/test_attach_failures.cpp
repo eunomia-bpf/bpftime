@@ -135,3 +135,42 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	manager->clear_all(segment);
 	segment.destroy_ptr(manager);
 }
+
+// A program whose load fails (here: it calls a helper that was never
+// registered) must not stay in the instantiated program table, so
+// find_instantiated_prog() never hands out an unloaded program.
+TEST_CASE("Failed program load leaves no instantiated program")
+{
+	const std::string name =
+		"bpftime_attach_failed_load_" + std::to_string(getpid());
+	::shm_remove remover{ std::string(name) };
+	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+	auto *manager = segment.construct<handler_manager>("manager")(segment, 4);
+	REQUIRE(manager != nullptr);
+
+	const ebpf_inst code[] = {
+		{ .code = 0x85, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 99999 },
+		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+	};
+	REQUIRE(manager->set_handler(0,
+				     bpf_prog_handler(segment, code, 2, "bad", 0),
+				     segment) == 0);
+
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	runtime_config global_config;
+	global_config.set_vm_name(DEFAULT_VM_NAME);
+	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+		std::move(global_config));
+
+	bpf_attach_ctx ctx;
+	int failed = -1;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
+						  &failed) == 0);
+	REQUIRE(failed == 1);
+	REQUIRE(ctx.find_instantiated_prog(0) == nullptr);
+
+	ctx.reset_instantiated_state();
+	manager->clear_all(segment);
+	segment.destroy_ptr(manager);
+}

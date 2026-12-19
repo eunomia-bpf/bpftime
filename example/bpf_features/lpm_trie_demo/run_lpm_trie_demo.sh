@@ -39,7 +39,7 @@ check_dependencies() {
     print_step "Checking dependencies..."
 
     # Check bpftime build
-    if [ ! -f "../../build/runtime/syscall-server/libbpftime-syscall-server.so" ]; then
+    if [ ! -f "../../build/syscall-server/libbpftime-syscall-server.so" ]; then
         print_error "bpftime syscall-server not found, please build bpftime first"
         print_info "Run: cd ../../ && make build"
         exit 1
@@ -98,7 +98,7 @@ start_monitor() {
     print_info "Using bpftime syscall-server mode"
 
     # Start monitor program (as bpftime server)
-    LD_PRELOAD=../../build/runtime/syscall-server/libbpftime-syscall-server.so \
+    LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so \
         ./file_access_monitor "$TARGET_PATH" &
 
     MONITOR_PID=$!

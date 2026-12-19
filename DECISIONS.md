@@ -16,6 +16,38 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
+
+  > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
+
+  Maintainer confirmed removal (typo for `确认移除`) after reviewing the threat model and cross-process crash-isolation boundaries. `BPFTIME_ENABLE_MPK` was x86_64-only, only guarded accidental in-process writes outside the write window rather than cross-process corruption, and paid out-of-line call overhead on every map/program call in default builds. Cross-process crash safety is pursued instead through pointer-free flat shared memory and OS page-table isolation.
+
+- **2026-12-18: move `syscall-server/` out of `runtime/` to a top-level directory inside the same repository, with no new flags** (#1357).
+
+  > 你觉得 bpftime 核心注入所有进程的 agent 是不是 c 写更好？另外，能不能把 syscall server 移动出来？
+  >
+  > 不需要拆分不同仓库
+  >
+  > 对, 都去做, gpu 放进 归入 attach/nv_attach_impl/ + attach/rocm_attach_impl/
+  >
+  > 你这个立刻开 PR, 之后可以 rebase
+  >
+  > 文档里面没开 PR 都立刻开
+  >
+  > 不需要新增 flag
+
+  - **Single-repository top-level move**: `runtime/syscall-server/` moves to top-level `syscall-server/` (full `git mv` rename history) inside the same repository; no separate repository is created. The build target name `bpftime-syscall-server`, the output `libbpftime-syscall-server.so`, and the install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/syscall-server/` to `build/syscall-server/`.
+  - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(syscall-server)` under the existing unconditional build flow (the previous `runtime/CMakeLists.txt` inclusion had no platform/option gate), and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added, per "不需要新增 flag". Relative include paths and the existing architecture guard are adjusted for the new directory depth only.
+  - **Boundary preserved, zero hot-path change**: the fake kernel still links the `runtime` target in one direction only; `runtime/src/`, `runtime/include/`, and `runtime/agent/` gain no back-references into `syscall-server/`, and no runtime/agent source or hot-path code changes — only build wiring, build-tree path strings (CLI, workflows, scripts, examples), and documentation paths.
+
+- **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
+
+  > 为啥不是放在 example 里面? 我没允许不要创新的 CI 文件. 内核相关的兼容测试也必须都在一个 CI 里面
+
+  - **No new `.github/workflows/*.yml` files without maintainer approval.**
+  - **Example verification lives in `.github/workflows/test-examples.yml`**: the `example/otel-ebpf-profiler` pinned-release verification runs as one job in this workflow.
+  - **One workflow for kernel compatibility tests**: kernel compatibility tests run in one workflow.
+
 - **2026-12-18: forbid saving and restoring host `errno` across `runtime/` and `attach/`** (#1355; supersedes the host-`errno` preservation bullet of the earlier 2026-12-18 `errno` entry below).
 
   > 保存恢复宿主 errno 也不允许搞
@@ -24,6 +56,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - **Zero host `errno` save/restore wrappers**: Do not add or keep `saved_errno`, `errno_guard`, `host_errno_guard`, or RAII wrappers that save `errno` on entry and write `errno = saved` on exit in `runtime/` or `attach/` (including `agent/`, `bpf_helper.cpp`, `syscall-server/`, and attach trampolines). Existing save/restore guards and tests asserting host `errno` preservation are removed rather than maintained.
   - **Existing `errno` write rules unchanged**: Internal implementations in `runtime/src/` and `attach/` still must not write `errno = ...` (return explicit negative error codes directly); only the outermost `runtime/syscall-server/` POSIX emulation edge converts internal negative return codes to `errno = -rc; return -1`, without adding `saved_errno` save/restore guards. `runtime/include/robust_shm_mutex.hpp` retains its separate explicit-approval gate (#1274).
+
+- **2026-12-18: pin `example/otel-ebpf-profiler` to official release tag `v0.0.202632` instead of tracking rolling upstream `main`** (#1326; CI workflow split into #1334).
+
+  > 能不能指定 release 版本，不要追
+  >
+  > 嗯，example。去锁定，并且example 里面要加入 ci 确保能 work，example 的文档也要按照对外标准写好
+
+  - `example/otel-ebpf-profiler` pins upstream `open-telemetry/opentelemetry-ebpf-profiler` to official release tag `v0.0.202632` (`af6a487f9f0f`), avoiding rolling `main` ABI and config churn.
+  - `example/otel-ebpf-profiler/scripts/run.sh --mode all` runs the unmodified pinned collector end-to-end as an unprivileged user across both uprobe mode (`probe_links`) and default out-of-process On-CPU sampling (C and Python targets without `LD_PRELOAD` on the targets); the GitHub Actions gate (`.github/workflows/test-examples.yml`) is added in #1334. Upgrades move deliberately between official release tags.
+
 
 - **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 

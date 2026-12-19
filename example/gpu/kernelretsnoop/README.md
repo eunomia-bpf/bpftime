@@ -88,7 +88,7 @@ Requirements:
 
 ### Terminal 1: Start the tracer
 ```bash
-BPFTIME_SHM_MEMORY_MB=1000 BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+BPFTIME_SHM_MEMORY_MB=1000 BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   example/gpu/kernelretsnoop/kernelretsnoop
 ```
 

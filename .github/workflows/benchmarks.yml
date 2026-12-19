@@ -17,6 +17,7 @@ on:
       - "attach/**"
       - "example/attach_implementation/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -33,6 +34,7 @@ on:
       - "attach/**"
       - "example/attach_implementation/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -113,7 +115,40 @@ jobs:
           # syscall/benchmark.py exits early unless it runs as root
           sudo python3 benchmark/syscall/benchmark.py
           sudo build/tools/bpftimetool/bpftimetool remove
-          python3 benchmark/mpk/benchmark.py --iter 3
+
+      # microsoft/bpf_performance times map and helper programs through
+      # BPF_PROG_TEST_RUN. Its Linux suite runs once on the kernel and once
+      # under the bpftime syscall server; a test either side cannot run is
+      # listed as skipped. The table goes to the job summary and, on master,
+      # to benchmark/bpf_performance/results.md on the Pages site.
+      - name: run bpf_performance
+        continue-on-error: true
+        env:
+          BPF_PERFORMANCE_COMMIT: 291c982fb3219c7266b8bb1d06e998cc6af8da4f
+        run: |
+          sudo apt-get install -y --no-install-recommends libc6-dev-i386 python3-yaml
+          src="$RUNNER_TEMP/bpf_performance"
+          git clone --filter=blob:none https://github.com/microsoft/bpf_performance "$src"
+          git -C "$src" checkout --detach "$BPF_PERFORMANCE_COMMIT"
+          # Build the runner against the libbpf that bpftime builds.
+          inc="$RUNNER_TEMP/libbpf-include"
+          mkdir -p "$inc" "$RUNNER_TEMP/pkgconfig"
+          ln -sfn "$PWD/build/libbpf/bpf" "$inc/bpf"
+          printf '%s\n' "libdir=$PWD/build/libbpf" "includedir=$inc" \
+            'Name: libbpf' 'Description: BPF library' 'Version: 1.7.0' \
+            'Libs: -L${libdir} -lbpf' 'Cflags: -I${includedir}' \
+            > "$RUNNER_TEMP/pkgconfig/libbpf.pc"
+          PKG_CONFIG_PATH="$RUNNER_TEMP/pkgconfig" cmake -S "$src" -B "$src/build" \
+            -DCMAKE_BUILD_TYPE=Release
+          # clang -target bpf needs the multiarch asm/ headers and, through
+          # gnu/stubs.h, the 32-bit stubs from libc6-dev-i386.
+          C_INCLUDE_PATH="/usr/include/$(uname -m)-linux-gnu" \
+            cmake --build "$src/build" -j "$(nproc)"
+          sudo python3 benchmark/bpf_performance/run.py --kernel \
+            --bin-dir "$src/build/bin" \
+            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
+            --output "$RUNNER_TEMP/bpf_performance.csv" \
+            --markdown benchmark/bpf_performance/results.md
 
       # The run id, commit and creation time are passed to the summary so an
       # aged baseline artifact is visible in the table.

@@ -12,6 +12,7 @@ on:
       - "attach/**"
       - "example/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -28,6 +29,7 @@ on:
       - "attach/**"
       - "example/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -347,3 +349,99 @@ jobs:
           flags: coverage-example-${{matrix.container.name}}-${{matrix.enable_jit}}-all-${{matrix.privilege_options.enable}}
           token: ${{ secrets.CODECOV_TOKEN }} # required
           verbose: true # optional (default = false)
+
+  # Pinned upstream OpenTelemetry eBPF profiler run against
+  # example/otel-ebpf-profiler. It reuses the no-JIT runtime that build-runtime
+  # already compiles and uploads, so this job never initializes submodules, sets
+  # up ccache, installs C++ build dependencies, or builds bpftime itself.
+  otel-ebpf-profiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # build-runtime (which itself waits for pick-runner) publishes the ubuntu
+    # no-JIT runtime package this job downloads; the job stays on a fixed hosted
+    # runner, so it does not consume a pick-runner self-hosted slot.
+    needs: [pick-runner, build-runtime]
+    env:
+      # The reused runtime is built without the LLVM JIT, so override the
+      # workflow-level BPFTIME_VM_NAME=llvm with the uBPF VM.
+      BPFTIME_VM_NAME: ubpf
+      OTEL_PROFILER_TAG: v0.0.202632
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the prebuilt no-JIT runtime built by build-runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-package-no-jit-ubuntu
+          path: ~/.bpftime
+      - name: Mirror the build-tree layout expected by the example script
+        run: |
+          set -euo pipefail
+          # build-runtime installs every bpftime library flat into ~/.bpftime;
+          # run.sh locates them under $BUILD_DIR/syscall-server, .../runtime/... and .../attach/...
+          mkdir -p build/syscall-server build/runtime/agent \
+            build/attach/text_segment_transformer
+          ln -s "$HOME/.bpftime/libbpftime-syscall-server.so" build/syscall-server/
+          ln -s "$HOME/.bpftime/libbpftime-agent.so" build/runtime/agent/
+          ln -s "$HOME/.bpftime/libbpftime-agent-transformer.so" build/attach/text_segment_transformer/
+          chmod +x "$HOME"/.bpftime/*.so
+          # Fail fast with a clear message if the reused artifact layout ever changes.
+          ls -lL build/syscall-server/libbpftime-syscall-server.so \
+            build/runtime/agent/libbpftime-agent.so \
+            build/attach/text_segment_transformer/libbpftime-agent-transformer.so
+      - name: Install the runtime library needed to execute the prebuilt bpftime libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libelf1
+      - name: Cache pinned dynamic collector binary
+        id: otel-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/otel-bin
+          key: otel-ebpf-profiler-${{ env.OTEL_PROFILER_TAG }}-${{ runner.os }}-${{ runner.arch }}-go1.25-v1
+      - name: Set up Go (collector cache miss only)
+        if: steps.otel-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Install the pinned collector BPF toolchain (cache miss only)
+        if: steps.otel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends clang-17 llvm-17 lld-17
+      - name: Build pinned upstream collector (dynamic ELF, cache miss only)
+        if: steps.otel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/otel-bin"
+          git clone --depth 1 --branch "$OTEL_PROFILER_TAG" \
+            https://github.com/open-telemetry/opentelemetry-ebpf-profiler.git \
+            "$RUNNER_TEMP/otel-src"
+          make -C "$RUNNER_TEMP/otel-src" ebpf generate-collector
+          cd "$RUNNER_TEMP/otel-src/cmd/otelcol-ebpf-profiler"
+          CGO_ENABLED=1 go build -tags "osusergo,netgo" \
+            -ldflags "-linkmode=external" \
+            -o "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn"
+          readelf -l "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn" | grep -q INTERP
+      - name: Allow unprivileged perf events and sibling process memory reads
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Run rootless OpenTelemetry eBPF profiler
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn"
+          OTEL_COLLECTOR_BIN="$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn" \
+          BUILD_DIR="$PWD/build" \
+          LOG_DIR="$PWD/example/otel-ebpf-profiler/.run-logs/ci" \
+            ./example/otel-ebpf-profiler/scripts/run.sh --mode all
+      - name: Upload example logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: otel-ebpf-profiler-logs
+          path: example/otel-ebpf-profiler/.run-logs/ci
+          if-no-files-found: ignore
