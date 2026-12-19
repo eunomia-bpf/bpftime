@@ -315,6 +315,12 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 	REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
 				     sizeof(attr)) == -1);
 	REQUIRE(errno == EBADF);
+	auto require_open_error = [&](int expected) {
+		errno = 0;
+		REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
+					     sizeof(attr)) == -1);
+		REQUIRE(errno == expected);
+	};
 	for (int i = 0; i < 2; ++i) {
 		maps[i] = bpftime_maps_create(-1, "raw_observed", map_attr);
 		REQUIRE(maps[i] >= 0);
@@ -331,6 +337,18 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 			.prog_fd = (uint32_t)prog,
 			.cookie = i ? 0 : raw_link_cookie,
 		};
+		if (i == 0) {
+			// A map descriptor is a valid fd but not a raw
+			// tracepoint program, and an unmapped name pointer
+			// must fail with EFAULT instead of being dereferenced.
+			attr.raw_tracepoint.prog_fd = (uint32_t)maps[i];
+			require_open_error(EINVAL);
+			attr.raw_tracepoint.prog_fd = (uint32_t)prog;
+			attr.raw_tracepoint.name = 1;
+			require_open_error(EFAULT);
+			attr.raw_tracepoint.name =
+				reinterpret_cast<uint64_t>("sys_enter");
+		}
 		links[i] = server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN,
 						&attr, sizeof(attr));
 		REQUIRE(links[i] >= 0);

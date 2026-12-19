@@ -56,6 +56,7 @@
 #include "synthetic_kallsyms.hpp"
 #include <optional>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <string>
 #include <unistd.h>
 #include <regex>
@@ -1515,8 +1516,22 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		    prog->type != bpftime::bpf_prog_type::
 				   BPF_PROG_TYPE_RAW_TRACEPOINT)
 			return errno = EINVAL, -1;
-		const char *name = reinterpret_cast<const char *>(
-			(uintptr_t)attr->raw_tracepoint.name);
+		// Copy the event name out of caller memory so an unmapped
+		// pointer fails with EFAULT like strncpy_from_user instead
+		// of dereferencing unchecked host memory.
+		char name[128] {};
+		iovec local{ name, sizeof(name) - 1 };
+		iovec remote{
+			reinterpret_cast<void *>(attr->raw_tracepoint.name),
+			sizeof(name) - 1
+		};
+		long copied = orig_syscall_fn(
+			__NR_process_vm_readv, getpid(), (long)&local, 1,
+			(long)&remote, 1, 0);
+		if (copied <= 0 ||
+		    (copied < (long)(sizeof(name) - 1) &&
+		     !memchr(name, 0, (size_t)copied)))
+			return errno = EFAULT, -1;
 		if (strcmp(name, "sys_enter") && strcmp(name, "sys_exit"))
 			return forward_bpf_to_kernel(cmd, attr, size);
 #if !defined(__x86_64__) && !defined(__aarch64__)
