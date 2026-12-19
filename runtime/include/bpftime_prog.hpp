@@ -8,14 +8,18 @@
 
 #include "bpftime_config.hpp"
 #include <ebpf-vm.h>
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
-#include <vector>
-#include <string>
-#include <array>
+#include <span>
+#include <string_view>
 namespace bpftime
 {
+
+// The per-program name lives in a fixed buffer instead of a heap string.
+constexpr std::size_t BPFTIME_PROG_NAME_MAX = 256;
 
 extern thread_local std::optional<uint64_t> current_thread_bpf_cookie;
 extern thread_local std::optional<uint64_t> current_thread_tail_call_ret;
@@ -36,7 +40,7 @@ class bpftime_prog {
     public:
 	const char *prog_name() const
 	{
-		return name.c_str();
+		return name;
 	}
 	void set_prog_fd(int fd) noexcept { prog_fd = fd; }
 	int get_prog_fd() const noexcept { return prog_fd; }
@@ -67,19 +71,19 @@ class bpftime_prog {
 			      uint64_t *return_val) const;
 
 	int bpftime_prog_register_raw_helper(struct bpftime_helper_info info);
-	const std::vector<ebpf_inst> &get_insns() const
+	std::span<const struct ebpf_inst> get_insns() const
 	{
-		return insns;
+		return { insns.get(), insn_cnt };
 	}
 	const struct ebpf_vm *get_vm() const
 	{
 		return vm;
 	}
-	int load_aot_object(const std::vector<uint8_t> &buf);
+	int load_aot_object(const uint8_t *buf, std::size_t size);
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool is_cuda() const
 	{
-		return name.starts_with("cuda__");
+		return std::string_view(name).starts_with("cuda__");
 	}
 #else
 	bool is_cuda() const
@@ -90,18 +94,17 @@ class bpftime_prog {
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 	bool is_rocm() const
 	{
-		return name.ends_with("__rocm");
+		return std::string_view(name).ends_with("__rocm");
 	}
 #else
 	bool is_rocm() const
 	{
 		return false;
 	}
-
 #endif
+
     private:
-	int bpftime_prog_set_insn(struct ebpf_inst *insn, size_t insn_cnt);
-	std::string name;
+	char name[BPFTIME_PROG_NAME_MAX] = {};
 	// vm at the first element
 	struct ebpf_vm *vm;
 
@@ -118,7 +121,10 @@ class bpftime_prog {
 
 	// used in jit
 	ebpf_jit_fn fn = nullptr;
-	std::vector<struct ebpf_inst> insns;
+	// Sized once at construction (a cold path like the owning new of the
+	// object itself), so a small probe never pays the VM ceiling per prog.
+	std::unique_ptr<struct ebpf_inst[]> insns;
+	std::size_t insn_cnt = 0;
 
 	char *errmsg = nullptr;
 

@@ -25,7 +25,7 @@ extern "C" TRAP_TEST_TARGET uint64_t __trap_bt_caller(uint64_t a)
 TEST_CASE("Trap backend: allocating stack collection is unavailable")
 {
 	trap_attach_impl man;
-	const std::string feature = "generate_stack";
+	const char *feature = "generate_stack";
 	bool entry_rejected = false, return_rejected = false;
 	REQUIRE(man.create_uprobe_at((void *)&__trap_bt_leaf,
 		[&](const pt_regs &) {

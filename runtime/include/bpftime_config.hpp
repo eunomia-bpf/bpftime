@@ -27,7 +27,9 @@
 // Default and limits for file descriptor count
 constexpr size_t DEFAULT_MAX_FD_COUNT = 1024 * 6;
 constexpr size_t MIN_MAX_FD_COUNT = 128;
-constexpr size_t MAX_MAX_FD_COUNT = 1024 * 1024; // 1M max
+// Larger values are clamped: the process-local attach context tables
+// (BPFTIME_MAX_INSTANTIATED_HANDLERS) hold this many handler ids.
+constexpr size_t MAX_MAX_FD_COUNT = DEFAULT_MAX_FD_COUNT;
 constexpr uint64_t DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES = 4096;
 
 namespace bpftime

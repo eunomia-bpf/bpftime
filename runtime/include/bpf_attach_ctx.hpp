@@ -8,19 +8,15 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <initializer_list>
-#include <map>
 #include <memory>
-#include <optional>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string_view>
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "cuda.h"
@@ -126,9 +122,9 @@ static_assert(offsetof(CommSharedMem, req) +
 static_assert(offsetof(CommSharedMem, resp) == 2097184,
 	      "CommSharedMem/resp offset changed: regenerate trampoline_ptx.h");
 struct CUDAContext {
-	// Indicate whether cuda watcher thread should stop
-	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
-		std::make_shared<std::atomic<bool>>(false);
+	// Signals the watcher thread to stop. CUDAContext joins the thread in
+	// its destructor, so the pointed-to atomic always outlives the thread.
+	std::atomic<bool> cuda_watcher_should_stop{ false };
 
 	// Per-process mailbox in pinned host memory. Every agent owns its own
 	// copy, so concurrent agents cannot steal or overwrite each other's
@@ -207,6 +203,16 @@ using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg6, int64_t user_ip,
 					  int64_t user_sp, int64_t user_bp);
 
+// Factory building one attach impl's private data from a spec string.
+using attach_private_data_creator =
+	attach::attach_private_data *(*)(const std::string_view &spec,
+					int &err);
+
+// Bounds for the process-local attach context tables (match SHM handler ceiling).
+constexpr std::size_t BPFTIME_MAX_ATTACH_IMPL_TYPES = 32;
+constexpr std::size_t BPFTIME_MAX_HELPER_IDS = 1024;
+constexpr std::size_t BPFTIME_MAX_INSTANTIATED_HANDLERS = MAX_MAX_FD_COUNT;
+constexpr std::size_t BPFTIME_MAX_TEST_RUN_CACHE_ENTRIES = 64;
 class bpf_attach_ctx {
 public:
 	bpf_attach_ctx();
@@ -238,14 +244,11 @@ public:
 	// event sampling in the collector).
 	int instantiate_progs_from_handlers(const runtime_config &config);
 	// Register an attach implementation. Attach manager will take its
-	// ownership. The third argument is a function that initializes a
-	// corresponding attach private data with the given string.
-	void register_attach_impl(
-		std::initializer_list<int> &&attach_types,
-		std::unique_ptr<attach::base_attach_impl> &&impl,
-		std::function<std::unique_ptr<attach::attach_private_data>(
-			const std::string_view &, int &)>
-			private_data_creator);
+	void register_attach_impl(const int *attach_types,
+				  std::size_t attach_type_count,
+				  std::unique_ptr<attach::base_attach_impl>
+					  impl,
+				  attach_private_data_creator private_data_creator);
 	// Destroy a specific attach link
 	int destroy_instantiated_attach_link(int link_id);
 	// Destroy all instantiated attach links
@@ -257,12 +260,9 @@ public:
 	std::optional<attach::base_attach_impl *>
 	get_attach_impl_by_attach_type(int attach_type)
 	{
-		if (auto itr = attach_impls.find(attach_type);
-		    itr != attach_impls.end()) {
-			return itr->second.first;
-		} else {
-			return {};
-		}
+		if (const auto *slot = find_attach_impl_slot(attach_type))
+			return slot->impl;
+		return {};
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
@@ -291,33 +291,55 @@ private:
 	std::unique_ptr<cuda::CUDAContext> cuda_ctx;
 	std::thread cuda_watcher_thread;
 #endif
+	// Helpers provided by attach impls, indexed by helper id; fn==null is free.
+	std::array<bpftime_helper_info, BPFTIME_MAX_HELPER_IDS> helper_table{};
 
-	// Helpers provided by attach impls
-	std::map<int, bpftime_helper_info> helpers;
-
-	// handler_id -> instantiated programs
-	std::map<int, std::unique_ptr<bpftime_prog>> instantiated_progs;
-	// handler_id -> (instantiated attaches id, attach_impl*)
-	std::map<int, std::pair<int, attach::base_attach_impl *>>
-		instantiated_attach_links;
+	// handler_id (SHM slot) -> instantiated program
+	std::array<std::unique_ptr<bpftime_prog>,
+		   BPFTIME_MAX_INSTANTIATED_HANDLERS>
+		prog_slots{};
+	// handler_id -> (instantiated attach id, attach impl)
+	struct attach_link_slot {
+		int attach_id = -1;
+		attach::base_attach_impl *impl = nullptr;
+	};
+	std::array<attach_link_slot, BPFTIME_MAX_INSTANTIATED_HANDLERS>
+		attach_link_slots{};
 	// handler_id -> instantiated attach private data & attach type
-	std::map<int,
-		 std::pair<std::unique_ptr<attach::attach_private_data>, int>>
-		instantiated_perf_events;
-	// attach_type -> attach impl
-	std::map<int, std::pair<attach::base_attach_impl *,
-				std::function<std::unique_ptr<
-					attach::attach_private_data>(
-					const std::string_view &, int &)>>>
-		attach_impls;
+	struct perf_event_slot {
+		std::unique_ptr<attach::attach_private_data> priv_data;
+		int attach_type = -1;
+	};
+	std::array<perf_event_slot, BPFTIME_MAX_INSTANTIATED_HANDLERS>
+		perf_event_slots{};
+	// attach_type -> attach impl and its private-data factory
+	struct attach_impl_slot {
+		int attach_type = -1;
+		attach::base_attach_impl *impl = nullptr;
+		attach_private_data_creator creator = nullptr;
+	};
+	std::array<attach_impl_slot, BPFTIME_MAX_ATTACH_IMPL_TYPES>
+		attach_impl_table{};
 	// Holds the ownership of all attach impls
-	std::vector<std::unique_ptr<attach::base_attach_impl>>
-		attach_impl_holders;
+	std::array<std::unique_ptr<attach::base_attach_impl>,
+		   BPFTIME_MAX_ATTACH_IMPL_TYPES>
+		attach_impl_holders{};
+	std::size_t attach_impl_holder_count = 0;
 	bool is_handler_instantiated(int id) const noexcept
 	{
-		return instantiated_progs.contains(id) ||
-		       instantiated_attach_links.contains(id) ||
-		       instantiated_perf_events.contains(id);
+		if ((std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+			return false;
+		return prog_slots[id] != nullptr ||
+		       attach_link_slots[id].impl != nullptr ||
+		       (bool)perf_event_slots[id].priv_data;
+	}
+	const attach_impl_slot *find_attach_impl_slot(int attach_type) const noexcept
+	{
+		for (const auto &slot : attach_impl_table) {
+			if (slot.impl && slot.attach_type == attach_type)
+				return &slot;
+		}
+		return nullptr;
 	}
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
@@ -333,8 +355,8 @@ private:
 		const handler_manager *manager);
 
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
-	std::vector<attach::MapBasicInfo>
-	create_map_basic_info(int filled_size);
+	void create_map_basic_info(
+		std::span<attach::MapBasicInfo> basic_info);
 #endif
 };
 
@@ -352,11 +374,18 @@ class scoped_test_run_prog_cache {
 	scoped_test_run_prog_cache &
 	operator=(const scoped_test_run_prog_cache &) = delete;
 
-    private:
-	std::unordered_map<int, std::unique_ptr<bpftime_prog>> progs;
-	std::unordered_map<int, std::unique_ptr<bpftime_prog>> *prev = nullptr;
-};
+	bpftime_prog *find(int handler_id) const noexcept;
+	bpftime_prog *emplace(int handler_id,
+			      std::unique_ptr<bpftime_prog> prog);
 
+    private:
+	struct entry {
+		int handler_id = -1;
+		std::unique_ptr<bpftime_prog> prog;
+	};
+	std::array<entry, BPFTIME_MAX_TEST_RUN_CACHE_ENTRIES> entries{};
+	scoped_test_run_prog_cache *prev = nullptr;
+};
 } // namespace bpftime
 
 #endif

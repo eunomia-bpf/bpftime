@@ -31,6 +31,9 @@ using namespace bpftime;
 using namespace bpftime::attach;
 static const char *HANDLER_NAME = "my_handler";
 static const test_shm_name SHM_NAME("my_shm_attach_test");
+static const int frida_attach_types[] = { ATTACH_UPROBE, ATTACH_URETPROBE,
+					  ATTACH_UPROBE_OVERRIDE,
+					  ATTACH_UREPLACE };
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function
@@ -159,19 +162,9 @@ static void handle_sub_process()
 	// init the attach ctx
 	bpf_attach_ctx ctx;
 	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
+		frida_attach_types, 4,
 		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
+		make_attach_private_data<uprobe_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	runtime_config config;
 	config.enable_ufunc_helper_group = true;
@@ -204,8 +197,8 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
 	// Use default max_fd_count for tests
 	const size_t test_max_fd_count = DEFAULT_MAX_FD_COUNT;
-	auto manager =
-		segment.construct<handler_manager>(HANDLER_NAME)(segment, test_max_fd_count);
+	auto manager = segment.construct<handler_manager>(
+		HANDLER_NAME)(segment, test_max_fd_count);
 	auto &manager_ref = *manager;
 
 	// open the object file
@@ -216,19 +209,9 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	// init the attach ctx
 	bpf_attach_ctx ctx;
 	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
+		frida_attach_types, 4,
 		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
+		make_attach_private_data<uprobe_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	int replace_link_id = attach_replace(manager_ref, segment, prog, ctx);
 	int uprobe_link_id = attach_uprobe(manager_ref, segment, prog, ctx);

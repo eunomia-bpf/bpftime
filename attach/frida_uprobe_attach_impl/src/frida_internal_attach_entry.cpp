@@ -262,10 +262,10 @@ frida_internal_attach_entry::~frida_internal_attach_entry()
 
 bool frida_internal_attach_entry::has_override() const
 {
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		if (user_attaches[i]->get_type() ==
+		    ATTACH_UPROBE_OVERRIDE)
 			return true;
-		}
 	}
 	return false;
 }
@@ -276,7 +276,8 @@ void frida_internal_attach_entry::run_filter_callback(const pt_regs &regs) const
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
 		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
 			v->run_callback<ATTACH_UPROBE_OVERRIDE_INDEX>(regs);
 			// There should be at most one filter attach..
@@ -295,10 +296,10 @@ void frida_internal_attach_entry::iterate_uprobe_callbacks(
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
+		if (v->get_type() == ATTACH_UPROBE)
 			v->run_callback<ATTACH_UPROBE_INDEX>(regs);
-		}
 	}
 }
 
@@ -309,10 +310,10 @@ void frida_internal_attach_entry::iterate_uretprobe_callbacks(
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_URETPROBE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
+		if (v->get_type() == ATTACH_URETPROBE)
 			v->run_callback<ATTACH_URETPROBE_INDEX>(regs);
-		}
 	}
 }
 

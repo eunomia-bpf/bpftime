@@ -6,6 +6,7 @@
 #include <cstring>
 #if defined(__linux__)
 #include <cstdio>
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <dlfcn.h>

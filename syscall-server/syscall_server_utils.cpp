@@ -385,15 +385,23 @@ static bool pid_is_alive(int pid)
 static bool has_other_alive_syscall_server(pid_t skip_pid) noexcept
 {
 	bool has_alive = false;
+	struct alive_ctx {
+		bool *has_alive;
+		pid_t skip_pid;
+	};
+	alive_ctx ctx{ &has_alive, skip_pid };
 	const bool snapshot_ok =
 		shm_holder.global_shared_memory
 			.iterate_all_pids_in_alive_syscall_server_set(
-				[&](int pid) {
-					if (!has_alive && pid != skip_pid &&
+				[](int pid, void *raw) {
+					auto *c = static_cast<alive_ctx *>(raw);
+					if (!*c->has_alive &&
+					    pid != c->skip_pid &&
 					    pid_is_alive(pid)) {
-						has_alive = true;
+						*c->has_alive = true;
 					}
-				});
+				},
+				&ctx);
 	return !snapshot_ok || has_alive;
 }
 
@@ -430,16 +438,23 @@ static void remove_syscall_server_global_shm() noexcept
 	}
 
 	bool has_alive_agent = false;
+	struct agent_alive_ctx {
+		bool *has_alive_agent;
+	};
+	agent_alive_ctx agent_ctx{ &has_alive_agent };
 	bool agent_snapshot_ok =
 		shm_holder.global_shared_memory
-			.iterate_all_pids_in_alive_agent_set([&](int pid) {
-				if (has_alive_agent) {
-					return;
-				}
-				if (pid_is_alive(pid)) {
-					has_alive_agent = true;
-				}
-			});
+			.iterate_all_pids_in_alive_agent_set(
+				[](int pid, void *raw) {
+					auto *c =
+						static_cast<agent_alive_ctx *>(
+							raw);
+					if (!*c->has_alive_agent &&
+					    pid_is_alive(pid)) {
+						*c->has_alive_agent = true;
+					}
+				},
+				&agent_ctx);
 	if (!agent_snapshot_ok || has_alive_agent) {
 		return;
 	}

@@ -19,9 +19,10 @@ TEST_CASE("Unsupported empty markers leave host text unchanged",
 		__bpftime_test_empty_marker_target);
 	std::array<unsigned char, 8> original;
 	std::memcpy(original.data(), target, original.size());
+	auto noop = [](const bpftime::pt_regs &) {};
 	REQUIRE(impl.create_uprobe_at(
 			(void *)__bpftime_test_empty_marker_target,
-			[](const bpftime::pt_regs &) {}) == -EINVAL);
+			frida_callback(noop)) == -EINVAL);
 	REQUIRE(std::memcmp(original.data(), target, original.size()) == 0);
 	__bpftime_test_empty_marker_target();
 }

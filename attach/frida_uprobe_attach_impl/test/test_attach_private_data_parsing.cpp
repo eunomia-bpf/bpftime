@@ -3,9 +3,11 @@
 #include <uprobe_attach_private_data.hpp>
 #if defined(__linux__)
 #include <frida_uprobe_attach_impl.hpp>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
-#include <filesystem>
-#include <fstream>
 #endif
 using namespace bpftime;
 using namespace bpftime::attach;
@@ -33,12 +35,20 @@ TEST_CASE("Test illegal parsing")
 }
 
 #if defined(__linux__)
-static std::string read_self_maps()
+static bool self_maps_contain(const char *needle)
 {
-	std::ifstream maps("/proc/self/maps");
-	REQUIRE(maps.is_open());
-	return { std::istreambuf_iterator<char>(maps),
-		 std::istreambuf_iterator<char>() };
+	FILE *maps = std::fopen("/proc/self/maps", "re");
+	REQUIRE(maps != nullptr);
+	char line[4096];
+	bool found = false;
+	while (std::fgets(line, sizeof(line), maps) != nullptr) {
+		if (std::strstr(line, needle) != nullptr) {
+			found = true;
+			break;
+		}
+	}
+	std::fclose(maps);
+	return found;
 }
 
 TEST_CASE(
@@ -48,13 +58,15 @@ TEST_CASE(
 	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(
 			"/bpftime-nonexistent-unmapped-module.so:16") == -ENOENT);
-	const std::string candidate = std::filesystem::canonical(
-		BPFTIME_FRIDA_UNMAPPED_DUMMY_PATH).string();
-	const std::string spec = candidate + ":16";
-	REQUIRE(read_self_maps().find(candidate) == std::string::npos);
+	char candidate[PATH_MAX];
+	REQUIRE(realpath(BPFTIME_FRIDA_UNMAPPED_DUMMY_PATH, candidate) !=
+		nullptr);
+	char spec[PATH_MAX + 16];
+	std::snprintf(spec, sizeof(spec), "%s:16", candidate);
+	REQUIRE_FALSE(self_maps_contain(candidate));
 	REQUIRE(priv.initialize_from_string(spec) == -ENOENT);
-	REQUIRE(read_self_maps().find(candidate) == std::string::npos);
-	void *handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+	REQUIRE_FALSE(self_maps_contain(candidate));
+	void *handle = dlopen(candidate, RTLD_NOW | RTLD_LOCAL);
 	REQUIRE(handle != nullptr);
 	REQUIRE(priv.initialize_from_string(spec) == 0);
 	REQUIRE(dlclose(handle) == 0);

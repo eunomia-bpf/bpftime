@@ -4,7 +4,6 @@
 #include "bpf_map/map_common_def.hpp"
 #include "cuda.h"
 #include <cstddef>
-#include <functional>
 #include <utility>
 #include <boost/interprocess/managed_shared_memory.hpp>
 namespace bpftime
@@ -49,8 +48,8 @@ class nv_gpu_ringbuf_map_impl {
 
 	int map_get_next_key(const void *key, void *next_key);
 	// Only to be called at syscall server side
-	int
-	drain_data(const std::function<void(const void *, uint64_t size)> &fn);
+	int drain_data(void (*fn)(const void *, uint64_t, void *),
+		       void *fn_ctx);
 
 	CUdeviceptr get_gpu_mem_buffer()
 	{

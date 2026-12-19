@@ -18,6 +18,7 @@
 #endif
 #include <cerrno>
 #include <cctype>
+#include <climits>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
@@ -290,21 +291,20 @@ int bpftime_shm::reserve_long_name(const char *name, std::size_t inline_cap)
 int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 				 bool retprobe)
 {
-	std::string attach_string =
-		std::string("rocm:") + (retprobe ? "exit:" : "entry:") +
-		func_name;
-	int long_name_idx =
-		reserve_long_name(attach_string.c_str(),
-				  BPFTIME_ATTACH_ARG_LEN);
-	if (long_name_idx < -1)
-		return long_name_idx;
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
 	SPDLOG_INFO(
 		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
 		new_fd, func_name, retprobe);
+	char attach_string[BPFTIME_LONG_NAME_LEN + 16];
+	std::snprintf(attach_string, sizeof(attach_string), "rocm:%s%s",
+		      retprobe ? "exit:" : "entry:", func_name);
+	int long_name_idx =
+		reserve_long_name(attach_string, BPFTIME_ATTACH_ARG_LEN);
+	if (long_name_idx < -1)
+		return long_name_idx;
 	int rc = manager->set_handler(
 		new_fd,
-		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
+		bpftime::bpf_perf_event_handler(1018, attach_string,
 						segment, long_name_idx),
 		segment);
 	if (rc < 0)
@@ -1177,9 +1177,12 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	// A dup(2)'d fd references the same underlying map and keeps the source
 	// name on the sharing path. A "dup_" prefix that would overflow the
 	// inline buffer falls back to that name instead of being rejected.
-	std::string fallback_name = std::string("dup_") + handler.name;
-	if (shm_name_length(fallback_name.c_str()) >= BPFTIME_HANDLER_NAME_LEN)
-		fallback_name = handler.name;
+	char fallback_name[PATH_MAX + 8];
+	std::snprintf(fallback_name, sizeof(fallback_name), "dup_%s",
+		      handler.name);
+	if (shm_name_length(fallback_name) >= BPFTIME_HANDLER_NAME_LEN)
+		std::snprintf(fallback_name, sizeof(fallback_name), "%s",
+			      handler.name);
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {
@@ -1204,7 +1207,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	return set_handler_or_enomem(newfd, [&]() {
 		return manager->set_handler(
 			newfd,
-			bpftime::bpf_map_handler(newfd, fallback_name.c_str(),
+			bpftime::bpf_map_handler(newfd, fallback_name,
 						 segment, handler.attr),
 			segment);
 	});
@@ -1455,12 +1458,13 @@ bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 	return true;
 }
 bool bpftime_shm::iterate_all_pids_in_alive_agent_set(
-	std::function<void(int)> &&cb)
+	pid_iterate_callback cb, void *ctx)
 {
 	if (injected_pids == nullptr) {
 		return true;
 	}
-	injected_pids->iterate(cb);
+	injected_pids->iterate(
+		[cb, ctx](int pid) { cb(pid, ctx); });
 	return true;
 }
 
@@ -1482,12 +1486,13 @@ bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)
 }
 
 bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
-	std::function<void(int)> &&cb)
+	pid_iterate_callback cb, void *ctx)
 {
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
-	alive_syscall_server_pids->iterate(cb);
+	alive_syscall_server_pids->iterate(
+		[cb, ctx](int pid) { cb(pid, ctx); });
 	return true;
 }
 
@@ -1501,8 +1506,9 @@ void bpftime_shm::reset_server_state()
 	manager->clear_all(segment);
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-int bpftime_shm::poll_gpu_ringbuf_map(
-	int mapfd, const std::function<void(const void *, uint64_t)> &fn)
+int bpftime_shm::poll_gpu_ringbuf_map(int mapfd,
+					      gpu_ringbuf_drain_callback fn,
+					      void *fn_ctx)
 {
 	if (!is_map_fd(mapfd)) {
 		SPDLOG_ERROR("Expected {} to be a mapfd", mapfd);
@@ -1510,8 +1516,9 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 	}
 	auto *map_handler =
 		std::get_if<bpf_map_handler>(&manager->get_handler(mapfd));
-	auto impl_opt = map_handler ? map_handler->try_get_nv_gpu_ringbuf_map_impl() :
-				      std::nullopt;
+	auto impl_opt = map_handler ?
+			       map_handler->try_get_nv_gpu_ringbuf_map_impl() :
+			       std::nullopt;
 	if (!impl_opt) {
 		SPDLOG_ERROR(
 			"Failed to get nv_gpu_ringbuf_map_impl for mapfd {}",
@@ -1519,7 +1526,8 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 		return -1;
 	}
 	auto &impl = *impl_opt;
-	return impl->drain_data(fn);
+	return impl->drain_data(fn, fn_ctx);
 }
+
 #endif
 } // namespace bpftime

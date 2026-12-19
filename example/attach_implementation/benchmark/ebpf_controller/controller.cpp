@@ -58,7 +58,8 @@ int main(int argc, const char **argv)
 		return 1;
 	}
 
-	auto insns = prog->get_insns();
+	std::vector<ebpf_inst> insns(prog->get_insns().begin(),
+				     prog->get_insns().end());
 	for (auto &insn : insns) {
 		if (insn.code == 0x18 && insn.src_reg == 0) {
 			insn.src_reg = 1;

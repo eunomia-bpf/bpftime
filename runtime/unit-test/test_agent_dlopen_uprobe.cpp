@@ -445,17 +445,11 @@ TEST_CASE(
 	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_main_prog") >= 0);
 
 	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = data->initialize_from_string(sv); e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return data;
-		});
+	static const int frida_attach_types[] = { ATTACH_UPROBE };
+	ctx.register_attach_impl(frida_attach_types, 1,
+				std::make_unique<frida_attach_impl>(),
+				make_attach_private_data<
+					uprobe_attach_private_data>);
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
 	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);

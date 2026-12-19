@@ -4,11 +4,10 @@
 
 namespace bpftime
 {
-std::vector<attach::MapBasicInfo>
-bpf_attach_ctx::create_map_basic_info(int filled_size)
+void bpf_attach_ctx::create_map_basic_info(
+	std::span<attach::MapBasicInfo> basic_info)
 {
-	std::vector<attach::MapBasicInfo> local_basic_info(filled_size);
-	for (auto &entry : local_basic_info) {
+	for (auto &entry : basic_info) {
 		entry.enabled = false;
 		entry.key_size = 0;
 		entry.value_size = 0;
@@ -20,17 +19,17 @@ bpf_attach_ctx::create_map_basic_info(int filled_size)
 	const auto &handler_manager =
 		*shm_holder.global_shared_memory.get_manager();
 	for (size_t i = 0; i < handler_manager.size(); i++) {
+		if (i >= basic_info.size()) {
+			SPDLOG_ERROR(
+				"Too large map fd: {}, max to be {}", i,
+				basic_info.size());
+			return;
+		}
 		const auto *map = std::get_if<bpf_map_handler>(
 			&handler_manager.get_handler(i));
 		if (!map)
 			continue;
-		if (i >= local_basic_info.size()) {
-			SPDLOG_ERROR(
-				"Too large map fd: {}, max to be {}", i,
-				local_basic_info.size());
-			return {};
-		}
-		auto &local = local_basic_info[i];
+		auto &local = basic_info[i];
 		void *gpu_buffer = nullptr;
 		bool is_gpu_map = false;
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -72,8 +71,6 @@ bpf_attach_ctx::create_map_basic_info(int filled_size)
 			map->get_gpu_map_max_thread_count();
 #endif
 	}
-
-	return local_basic_info;
 }
 
 } // namespace bpftime

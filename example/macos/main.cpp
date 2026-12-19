@@ -232,21 +232,14 @@ int main(int argc, char **argv)
 			"bpftime_link_create failed");
 
 		s.ctx.emplace();
-		s.ctx->register_attach_impl(
-			{ ATTACH_UPROBE, ATTACH_URETPROBE,
-			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
-			std::make_unique<frida_attach_impl>(false),
-			[](const std::string_view &spec, int &err)
-				-> std::unique_ptr<attach_private_data> {
-				auto priv =
-					std::make_unique<uprobe_attach_private_data>();
-				if (int e = priv->initialize_from_string(spec);
-				    e < 0) {
-					err = e;
-					return nullptr;
-				}
-				return priv;
-			});
+	static constexpr int macos_attach_types[] = {
+		ATTACH_UPROBE, ATTACH_URETPROBE,
+		ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE
+	};
+	s.ctx->register_attach_impl(
+		macos_attach_types, std::size(macos_attach_types),
+		std::make_unique<frida_attach_impl>(false),
+		make_attach_private_data<uprobe_attach_private_data>);
 		require(s.ctx->init_attach_ctx_from_handlers(config) == 0,
 			"init_attach_ctx_from_handlers failed");
 

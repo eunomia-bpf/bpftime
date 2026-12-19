@@ -9,6 +9,7 @@
 #include <frida_uprobe.hpp>
 #include <bpftime_shm_internal.hpp>
 using namespace bpftime;
+using bpftime::attach::frida_callback;
 
 extern "C" int
 __bpftime_test_uprobe_with_ebpf__my_function(int parm1, const char *str, char c)
@@ -25,10 +26,10 @@ TEST_CASE("Test probing internal functions")
 	config.set_vm_name("llvm");
 	REQUIRE(__bpftime_test_uprobe_with_ebpf__my_function(1, "hello aaa",
 							     'c') == 35);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(std::move(config));
+	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+		std::move(config));
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
-		bpftime_object_open(ebpf_prog_path),
-		bpftime_object_close);
+		bpftime_object_open(ebpf_prog_path), bpftime_object_close);
 	REQUIRE(obj.get() != nullptr);
 	SECTION("Test probing internal functions")
 	{
@@ -53,22 +54,23 @@ TEST_CASE("Test probing internal functions")
 		};
 		int id1 = man.create_uprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf__my_function,
-			uprobe_hook_func);
+			frida_callback(uprobe_hook_func));
 		REQUIRE(id1 >= 0);
 		int id2 = man.create_uprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf__my_function,
-			uprobe_hook_func);
+			frida_callback(uprobe_hook_func));
 		REQUIRE(id2 >= 0);
 
+		auto uretprobe_hook_func = [=](const pt_regs &regs) {
+			uint64_t ret;
+			REQUIRE(uretprobe_prog->bpftime_prog_exec((void *)&regs,
+								  sizeof(regs),
+								  &ret) >= 0);
+			REQUIRE(ret == expected_func_ip);
+		};
 		int id3 = man.create_uretprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf__my_function,
-			[=](const pt_regs &regs) {
-				uint64_t ret;
-				REQUIRE(uretprobe_prog->bpftime_prog_exec(
-						(void *)&regs, sizeof(regs),
-						&ret) >= 0);
-				REQUIRE(ret == expected_func_ip);
-			});
+			frida_callback(uretprobe_hook_func));
 		REQUIRE(id3 >= 0);
 		REQUIRE(__bpftime_test_uprobe_with_ebpf__my_function(
 				1, "hello aaa", 'c') == 35);
@@ -88,23 +90,25 @@ TEST_CASE("Test probing internal functions")
 		REQUIRE(strdup_addr != nullptr);
 		auto uprobe_prog =
 			create_bpftime_prog("strdup_uprobe", obj.get());
-		int id1 = man.create_uprobe_at(
-			strdup_addr, [=](const pt_regs &regs) {
-				uint64_t ret;
-				REQUIRE(uprobe_prog->bpftime_prog_exec(
-						(void *)&regs, sizeof(regs),
-						&ret) >= 0);
-			});
+		auto strdup_enter_cb = [=](const pt_regs &regs) {
+			uint64_t ret;
+			REQUIRE(uprobe_prog->bpftime_prog_exec((void *)&regs,
+							       sizeof(regs),
+							       &ret) >= 0);
+		};
+		int id1 = man.create_uprobe_at(strdup_addr,
+					       frida_callback(strdup_enter_cb));
 		REQUIRE(id1 >= 0);
 		auto uretprobe_prog =
 			create_bpftime_prog("strdup_uretprobe", obj.get());
+		auto strdup_leave_cb = [=](const pt_regs &regs) {
+			uint64_t ret;
+			REQUIRE(uretprobe_prog->bpftime_prog_exec((void *)&regs,
+								  sizeof(regs),
+								  &ret) >= 0);
+		};
 		int id2 = man.create_uretprobe_at(
-			strdup_addr, [=](const pt_regs &regs) {
-				uint64_t ret;
-				REQUIRE(uretprobe_prog->bpftime_prog_exec(
-						(void *)&regs, sizeof(regs),
-						&ret) >= 0);
-			});
+			strdup_addr, frida_callback(strdup_leave_cb));
 		REQUIRE(id2 >= 0);
 		char *duped_str = strdup("aabbccdd");
 		REQUIRE(std::string(duped_str) == "aabbccdd");

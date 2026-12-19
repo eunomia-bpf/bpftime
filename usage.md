@@ -219,7 +219,7 @@ Sometimes larger maps may need more memory, you can set the memory size for shar
 BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
-The shared memory also contains the handler table. Its capacity can be set with `BPFTIME_MAX_FD_COUNT` (the default is 6144), and larger values require more shared memory before any maps or perf buffers are allocated. If startup reports insufficient shared memory, increase `BPFTIME_SHM_MEMORY_MB` or reduce `BPFTIME_MAX_FD_COUNT`. Allocation failures while creating a perf buffer are reported to the caller as `ENOMEM`.
+The shared memory also contains the handler table. Its capacity can be set with `BPFTIME_MAX_FD_COUNT` (128–6144, default 6144; 6144 is the number of handler ids each process's attach context can hold, so larger values are clamped to it with a warning), and a larger table requires more shared memory before any maps or perf buffers are allocated. If startup reports insufficient shared memory, increase `BPFTIME_SHM_MEMORY_MB` or reduce `BPFTIME_MAX_FD_COUNT`. Allocation failures while creating a perf buffer are reported to the caller as `ENOMEM`.
 
 Handler names use fixed inline shared-memory buffers instead of heap-backed
 strings: map and program names hold up to 39 bytes, uprobe module paths up to
@@ -255,7 +255,7 @@ General runtime:
 | --- | --- | --- |
 | `BPFTIME_GLOBAL_SHM_NAME` | `bpftime_config.cpp` | Name of the shared-memory segment. Default `bpftime_maps_shm`. |
 | `BPFTIME_SHM_MEMORY_MB` | `bpftime_config.cpp` | Size of the segment in MB, clamped to 1–10240. Default 50. |
-| `BPFTIME_MAX_FD_COUNT` | `bpftime_config.cpp` | Size of the handler (fd) table, clamped to 128–1048576. Default 6144. |
+| `BPFTIME_MAX_FD_COUNT` | `bpftime_config.cpp` | Size of the handler (fd) table, clamped to 128–6144 (the attach-context capacity). Default 6144. |
 | `BPFTIME_LOG_OUTPUT` | `bpftime_config.cpp`, `agent-transformer.cpp` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
 | `BPFTIME_DISABLE_JIT` | `bpftime_config.cpp` | Set (any value) to run programs in the interpreter. |
 | `BPFTIME_VM_NAME` | `bpftime_config.cpp` | VM backend, `llvm` or `ubpf`. Default `llvm` when built with the LLVM JIT, otherwise `ubpf`. |

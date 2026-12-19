@@ -30,13 +30,31 @@ constexpr int ATTACH_UPROBE_INDEX = 0;
 constexpr int ATTACH_URETPROBE_INDEX = 1;
 constexpr int ATTACH_UPROBE_OVERRIDE_INDEX = 2;
 
+// Allocation-free native callback: a function pointer plus an opaque caller
+// context. The caller keeps the referenced state alive for the attach's
+// lifetime, so hot-path uprobe dispatch needs no heap allocation or RTTI.
+using direct_attach_fn = void (*)(const pt_regs &regs, void *ctx);
+struct direct_attach_callback {
+	direct_attach_fn fn = nullptr;
+	void *ctx = nullptr;
+};
 // The argument `regs` is the register state at the function entry (or exit
 // for uretprobe callbacks).
-using uprobe_callback = std::function<void(const pt_regs &regs)>;
-using uretprobe_callback = std::function<void(const pt_regs &regs)>;
-using uprobe_override_callback = std::function<void(const pt_regs &regs)>;
-using callback_variant = std::variant<uprobe_callback, uretprobe_callback,
-				      uprobe_override_callback>;
+using uprobe_callback = direct_attach_callback;
+using uretprobe_callback = direct_attach_callback;
+using uprobe_override_callback = direct_attach_callback;
+using callback_variant =
+	std::variant<direct_attach_callback, direct_attach_callback,
+		     direct_attach_callback>;
+// Wrap a named callable into a direct callback. Only lvalues are accepted so
+// the context pointer can never dangle on a destroyed temporary.
+template <class F> direct_attach_callback frida_callback(F &cb) noexcept
+{
+	return { +[](const pt_regs &regs, void *ctx) {
+			(*static_cast<F *>(ctx))(regs);
+		},
+		 &cb };
+}
 
 struct ebpf_callback_args {
 	ebpf_run_callback ebpf_cb;

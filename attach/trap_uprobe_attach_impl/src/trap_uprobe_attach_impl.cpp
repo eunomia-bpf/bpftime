@@ -70,8 +70,10 @@ struct attach_entry {
 			 callback_index == ATTACH_URETPROBE_INDEX) ? function : 0;
 		if (const auto *variant =
 			    std::get_if<callback_variant>(&callback)) {
-			if (auto *fn = std::get_if<callback_index>(variant))
-				(*fn)(regs);
+			if (auto *direct =
+				    std::get_if<callback_index>(variant);
+			    direct && direct->fn)
+				direct->fn(regs, direct->ctx);
 		} else if (const auto *args =
 				   std::get_if<ebpf_callback_args>(&callback)) {
 			uint64_t ret = 0;
@@ -1128,7 +1130,7 @@ int trap_attach_impl::attach_at(void *func_addr, uprobe_attach_entry_callback &&
 	const auto *variant = std::get_if<callback_variant>(&cb);
 	const auto *args = std::get_if<ebpf_callback_args>(&cb);
 	const bool callable = variant ?
-		std::visit([](const auto &fn) { return bool(fn); },
+		std::visit([](const auto &fn) { return bool(fn.fn); },
 			   *variant) :
 		(args && bool(args->ebpf_cb));
 	if (!callable)
@@ -1252,7 +1254,7 @@ void trap_attach_impl::register_custom_helpers(
 			  bpftime_trap_get_retval);
 }
 
-void *trap_attach_impl::call_attach_specific_function(const std::string &, void *)
+void *trap_attach_impl::call_attach_specific_function(const char *, void *)
 {
 	// Dynamic unwinding and heap-owned vectors are not signal-safe.
 	return nullptr;

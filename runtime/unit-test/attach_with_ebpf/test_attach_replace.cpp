@@ -18,6 +18,7 @@
 extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 
 using namespace bpftime;
+using bpftime::attach::frida_callback;
 
 extern "C" int _bpftime_test_attach_replace__add_func(int a, int b)
 {
@@ -94,14 +95,15 @@ __attribute__((optnone)) TEST_CASE("Test attach replace with ebpf")
 	REQUIRE(res == 0);
 	attach::frida_attach_impl man;
 	// attach
+	auto replace_cb = [=](const pt_regs &regs) {
+		uint64_t ret;
+		prog->bpftime_prog_exec((void *)&regs, sizeof(regs),
+					&ret);
+		bpftime_set_retval(ret);
+	};
 	int fd = man.create_uprobe_override_at(
 		(void *)_bpftime_test_attach_replace__my_function,
-		[=](const pt_regs &regs) {
-			uint64_t ret;
-			prog->bpftime_prog_exec((void *)&regs, sizeof(regs),
-						&ret);
-			bpftime_set_retval(ret);
-		});
+		frida_callback(replace_cb));
 	REQUIRE(fd >= 0);
 
 	// test for attach

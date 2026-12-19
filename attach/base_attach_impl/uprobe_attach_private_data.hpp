@@ -17,7 +17,6 @@
 #include <spdlog/spdlog.h>
 #include <string>
 #include <string_view>
-#include <typeinfo>
 #include <utility>
 
 namespace bpftime
@@ -25,6 +24,13 @@ namespace bpftime
 namespace attach
 {
 struct uprobe_attach_private_data final : public attach_private_data {
+	// RTTI-free identity tag consumed by check_uprobe_private_data(), so the
+	// frida backend can validate the type while building with -fno-rtti.
+	static constexpr int PRIVATE_DATA_KIND = 1;
+	int private_data_kind() const override
+	{
+		return PRIVATE_DATA_KIND;
+	}
 	// The address to hook
 	uint64_t addr = 0;
 	// Saved module name; empty for a plain decimal address.
@@ -104,15 +110,15 @@ struct uprobe_attach_private_data final : public attach_private_data {
 inline const uprobe_attach_private_data *
 check_uprobe_private_data(const attach_private_data &private_data, int *err)
 {
-	const auto *sub =
-		dynamic_cast<const uprobe_attach_private_data *>(&private_data);
-	if (!sub) {
+	if (private_data.private_data_kind() !=
+	    uprobe_attach_private_data::PRIVATE_DATA_KIND) {
 		SPDLOG_ERROR(
-			"Expected a private data of type uprobe_attach_private_data, got {}",
-			typeid(private_data).name());
+			"Expected a private data of type uprobe_attach_private_data");
 		*err = -EINVAL;
 		return nullptr;
 	}
+	const auto *sub =
+		static_cast<const uprobe_attach_private_data *>(&private_data);
 	if (!sub->module_name.empty() &&
 	    !is_module_mapped(sub->module_name.c_str())) {
 		SPDLOG_INFO(
