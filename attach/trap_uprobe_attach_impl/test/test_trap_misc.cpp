@@ -1,7 +1,7 @@
 // Private data parsing, function address resolution, and SIGTRAP chaining.
 #include "trap_test_common.hpp"
-#include "trap_attach_private_data.hpp"
-#include "trap_attach_utils.hpp"
+#include "uprobe_attach_private_data.hpp"
+#include "uprobe_attach_utils.hpp"
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <climits>
@@ -14,6 +14,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using namespace bpftime::attach;
 
 extern "C" TRAP_TEST_TARGET int __trap_private_data_target(int x)
 {
@@ -58,7 +59,7 @@ static std::string self_exe()
 
 TEST_CASE("Trap backend: private data from a plain address")
 {
-	trap_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string("123456") == 0);
 	REQUIRE(priv.addr == 123456);
 	REQUIRE(priv.module_name.empty());
@@ -73,7 +74,7 @@ TEST_CASE("Trap backend: private data from module and offset")
 	REQUIRE(get_module_base_addr(exe.c_str()) == base);
 	uintptr_t offset = (uintptr_t)&__trap_private_data_target -
 			   (uintptr_t)base;
-	trap_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(exe + ":" +
 					    std::to_string(offset)) == 0);
 	REQUIRE(priv.addr == (uintptr_t)&__trap_private_data_target);
@@ -82,7 +83,7 @@ TEST_CASE("Trap backend: private data from module and offset")
 
 TEST_CASE("Trap backend: private data rejects malformed input")
 {
-	trap_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string("/bin/ls:") == -EINVAL);
 	REQUIRE(priv.initialize_from_string("not-a-number") == -EINVAL);
 	REQUIRE(priv.initialize_from_string("/proc/1/map_files/0-0:1") ==

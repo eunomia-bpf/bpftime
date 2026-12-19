@@ -159,7 +159,7 @@ struct attach_private_data {
 ```
 
 Examples:
-- `frida_attach_private_data`: Function address, offset, module info
+- `uprobe_attach_private_data`: Function address, offset, module info (shared by all uprobe backends)
 - `syscall_trace_private_data`: Syscall number, entry/exit flag
 - `nv_attach_private_data`: Kernel name, attach type
 

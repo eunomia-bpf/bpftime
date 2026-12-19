@@ -2,11 +2,11 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm_internal.hpp"
 #if BPFTIME_HAVE_FRIDA_ATTACH
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #endif
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
-#include "trap_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "trap_uprobe_attach_impl.hpp"
 #endif
 #include "process_filter.hpp"
@@ -823,18 +823,18 @@ static void bpftime_agent_main_impl(const gchar *data,
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 		SPDLOG_INFO("Using the trap (breakpoint) uprobe backend");
 		ctx_holder.ctx.register_attach_impl(
-			{ trap::ATTACH_UPROBE, trap::ATTACH_URETPROBE,
-			  trap::ATTACH_UPROBE_OVERRIDE, trap::ATTACH_UREPLACE },
+			{ ATTACH_UPROBE, ATTACH_URETPROBE,
+			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
 			std::make_unique<trap::trap_attach_impl>(),
 			make_attach_private_data<
-				trap::trap_attach_private_data>);
+				uprobe_attach_private_data>);
 #elif BPFTIME_HAVE_FRIDA_ATTACH
 		ctx_holder.ctx.register_attach_impl(
 			{ ATTACH_UPROBE, ATTACH_URETPROBE,
 			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
 			std::make_unique<attach::frida_attach_impl>(
 				runtime_config.enable_frida_fuzzy_backtracer),
-			make_attach_private_data<frida_attach_private_data>);
+			make_attach_private_data<uprobe_attach_private_data>);
 #else
 		SPDLOG_WARN("No uprobe attach backend available");
 #endif

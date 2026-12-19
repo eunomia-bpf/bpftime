@@ -4,9 +4,9 @@
  * All rights reserved.
  */
 #include "trap_uprobe_attach_impl.hpp"
-#include "trap_attach_private_data.hpp"
-#include "trap_attach_utils.hpp"
 #include "trap_arch.hpp"
+#include <uprobe_attach_private_data.hpp>
+#include <uprobe_attach_utils.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -22,7 +22,6 @@
 #include <spdlog/spdlog.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <typeinfo>
 #include <unistd.h>
 #include <vector>
 
@@ -50,7 +49,7 @@ struct attach_entry {
 	int type;
 	uintptr_t function;
 	trap_attach_impl *owner;
-	attach_entry_callback callback;
+	uprobe_attach_entry_callback callback;
 	std::atomic<bool> enabled{ true };
 	mutable std::atomic<unsigned> active_callbacks{ 0 };
 
@@ -293,7 +292,7 @@ class trap_engine {
 	}
 
 	int attach(trap_attach_impl *owner, int id, uintptr_t function,
-		   attach_entry_callback &&cb, int type);
+		   uprobe_attach_entry_callback &&cb, int type);
 	int detach(int id, trap_attach_impl *owner, bool &detached);
 	int detach_all_at(uintptr_t function, trap_attach_impl *owner,
 			  std::vector<int> &removed_ids);
@@ -665,7 +664,7 @@ void trap_engine::wait_for_quiescence(std::span<attach_entry *const> removed)
 // written *after* publishing so that a concurrent hit always finds its
 // site in the table.
 int trap_engine::attach(trap_attach_impl *owner, int id, uintptr_t function,
-			attach_entry_callback &&cb, int type)
+			uprobe_attach_entry_callback &&cb, int type)
 {
 	std::lock_guard<std::mutex> guard(mu);
 	if (!ensure_installed()) {
@@ -1076,22 +1075,6 @@ void trap_engine::on_sigtrap(int sig, siginfo_t *info, void *ctx)
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-
-int bpftime::attach::trap::from_cb_idx_to_attach_type(int idx)
-{
-	switch (idx) {
-	case ATTACH_UPROBE_INDEX:
-		return ATTACH_UPROBE;
-	case ATTACH_URETPROBE_INDEX:
-		return ATTACH_URETPROBE;
-	case ATTACH_UPROBE_OVERRIDE_INDEX:
-		return ATTACH_UPROBE_OVERRIDE;
-	default:
-		SPDLOG_ERROR("Unreachable branch reached!");
-		return -1;
-	}
-}
-
 uint64_t bpftime::attach::trap::split_write_count()
 {
 	return split_writes.load(std::memory_order_relaxed);
@@ -1138,7 +1121,7 @@ trap_attach_impl::~trap_attach_impl()
 	attaches.clear();
 }
 
-int trap_attach_impl::attach_at(void *func_addr, attach_entry_callback &&cb)
+int trap_attach_impl::attach_at(void *func_addr, uprobe_attach_entry_callback &&cb)
 {
 	if (current_signal_callback)
 		return -EOPNOTSUPP;
@@ -1198,7 +1181,7 @@ int trap_attach_impl::create_uprobe_override_at(void *func_addr,
 int trap_attach_impl::attach_at_with_ebpf_callback(void *func_addr,
 						   ebpf_callback_args &&cb)
 {
-	return attach_at(func_addr, attach_entry_callback(std::move(cb)));
+	return attach_at(func_addr, uprobe_attach_entry_callback(std::move(cb)));
 }
 
 void trap_attach_impl::iterate_attaches(attach_iterate_callback cb)
@@ -1234,8 +1217,6 @@ int trap_attach_impl::detach_by_id(int id)
 	return res;
 }
 
-extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
-
 int trap_attach_impl::create_attach_with_ebpf_callback(
 	ebpf_run_callback &&cb, const attach_private_data &private_data,
 	int attach_type)
@@ -1244,58 +1225,22 @@ int trap_attach_impl::create_attach_with_ebpf_callback(
 		return -EOPNOTSUPP;
 	if (!cb)
 		return -EINVAL;
-	SPDLOG_DEBUG("Attaching with private_data type {}",
-		     typeid(private_data).name());
-	const auto *sub =
-		dynamic_cast<const trap_attach_private_data *>(&private_data);
-	if (!sub) {
-		SPDLOG_ERROR(
-			"Trap attach impl expected a private data of type trap_attach_private_data");
-		return -EINVAL;
-	}
+	int err = 0;
+	const auto *sub = check_uprobe_private_data(private_data, &err);
+	if (!sub)
+		return err;
 	SPDLOG_DEBUG(
 		"Attaching with ebpf callback, private data addr={:x}, module name={}",
 		sub->addr, sub->module_name);
-	if (!sub->module_name.empty() &&
-	    get_module_base_addr(sub->module_name.c_str()) == nullptr) {
-		SPDLOG_INFO(
-			"Unable to attach: module {} is not loaded in this process",
-			sub->module_name);
-		return -EINVAL;
-	}
-	void *func = (void *)(uintptr_t)sub->addr;
-	if (attach_type == ATTACH_UPROBE || attach_type == ATTACH_URETPROBE ||
-	    attach_type == ATTACH_UPROBE_OVERRIDE) {
-		return attach_at_with_ebpf_callback(
-			func, ebpf_callback_args{ .ebpf_cb = std::move(cb),
-						  .attach_type = attach_type });
-	} else if (attach_type == ATTACH_UREPLACE) {
-		return attach_at_with_ebpf_callback(
-			func,
-			ebpf_callback_args{
-				.ebpf_cb =
-					[cb = std::move(cb)](
-						void *memory, size_t memory_size,
-						uint64_t *return_value) -> int {
-					int err = cb(memory, memory_size,
-						     return_value);
-					if (err < 0) {
-						return err;
-					}
-					bpftime_set_retval(*return_value);
-					return err;
-				},
-				.attach_type = ATTACH_UPROBE_OVERRIDE });
-	}
-	SPDLOG_ERROR("Unsupported attach type by trap attach impl: {}",
-		     attach_type);
-	return -ENOTSUP;
+	return dispatch_uprobe_attach(
+		[this](void *addr, ebpf_callback_args &&args) {
+			return attach_at_with_ebpf_callback(
+				addr, std::move(args));
+		},
+		(void *)(uintptr_t)sub->addr, std::move(cb), attach_type);
 }
 
-static constexpr int BPF_FUNC_get_func_arg = 183;
-static constexpr int BPF_FUNC_get_func_ret = 184;
-static constexpr int BPF_FUNC_get_retval = 186;
-
+// Helper ids are shared in uprobe_attach_types.hpp.
 void trap_attach_impl::register_custom_helpers(
 	ebpf_helper_register_callback register_callback)
 {
