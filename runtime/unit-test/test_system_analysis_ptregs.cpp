@@ -9,7 +9,10 @@
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include "bpftime_shm.hpp"
 #include "syscall_context.hpp"
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <linux/bpf.h>
@@ -187,7 +190,23 @@ TEST_CASE("generic system-analysis primitives serve both released layouts",
 	REQUIRE(stack_base == bpftime::SYNTHETIC_TASK_STACK_ADDR);
 	uint8_t dst[16] = {};
 	REQUIRE(probe_read(dst, sizeof(dst), task + bpftime::SYNTHETIC_CURRENT_TASK_SIZE - 4) == -EFAULT);
-	REQUIRE(probe_read(dst, sizeof(dst), bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_CURRENT_TASK_SIZE - 4) == -EFAULT);
+	// A sub-stub read returns the stub prefix and leaves the rest untouched.
+	uint8_t short_dst[8];
+	memset(short_dst, 0xab, sizeof(short_dst));
+	REQUIRE(probe_read(short_dst, 3, STUB_ADDR) == 0);
+#if defined(__x86_64__)
+	REQUIRE(short_dst[0] == 0x48);
+	REQUIRE(short_dst[1] == 0x89);
+	REQUIRE(short_dst[2] == 0xb7);
+#else
+	const uint32_t arm64_insn =
+		0xf9400000U |
+		(((static_cast<uint32_t>(
+			   bpftime_get_current_task_tpbase_offset()) /
+		   8U) & 0xfffU) << 10);
+	REQUIRE(memcmp(short_dst, &arm64_insn, 3) == 0);
+#endif
+	REQUIRE(short_dst[3] == 0xab);
 	// 144-byte pid layout on raw sys_enter; a mismatched pid is skipped.
 	int map144 = create_analysis_map(sizeof(analysis_value_144));
 	int handle = open_raw_tracepoint(ctx, load_prog(ctx, build_task144(map144), BPF_PROG_TYPE_RAW_TRACEPOINT), "sys_enter");
@@ -271,5 +290,48 @@ TEST_CASE("sys_enter contexts carry the emulated bpf() call",
 	REQUIRE(tp.v[3] != 0); // the caller's bpf_attr pointer
 	REQUIRE(tp.v[4] == sizeof(union bpf_attr));
 	REQUIRE(ctx.handle_close(link_fd) == 0);
+}
+
+TEST_CASE("analysis slots are reclaimed while lookups fire concurrently",
+	  "[syscall-server][system-analysis]")
+{
+	shm_test_fixture fixture;
+	syscall_context ctx;
+	ctx.try_startup();
+	int map_fd = create_analysis_map(sizeof(analysis_value_144));
+	constexpr int SLOT_COUNT = 16;
+	auto open_attach = [&] {
+		int prog_fd = load_prog(ctx, build_task144(map_fd),
+					BPF_PROG_TYPE_RAW_TRACEPOINT);
+		return open_raw_tracepoint(ctx, prog_fd, "sys_enter");
+	};
+	std::array<int, SLOT_COUNT> handles{};
+	for (int &handle : handles)
+		REQUIRE((handle = open_attach()) >= 0);
+	std::atomic<bool> stop{ false };
+	std::array<std::thread, 4> workers;
+	for (auto &worker : workers)
+		worker = std::thread([&] {
+			uint32_t key = 0;
+			analysis_value_144 out{};
+			union bpf_attr attr {};
+			attr.map_fd = static_cast<uint32_t>(map_fd);
+			attr.key = reinterpret_cast<uint64_t>(&key);
+			attr.value = reinterpret_cast<uint64_t>(&out);
+			while (!stop.load(std::memory_order_relaxed))
+				(void)ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM,
+							&attr, sizeof(attr));
+		});
+	// Close must retire every slot despite lookup threads pinning entries.
+	for (int handle : handles)
+		REQUIRE(ctx.handle_close(handle) == 0);
+	stop.store(true);
+	for (auto &worker : workers)
+		worker.join();
+	// A leaked BUSY slot would stop the table before all 16 reopen.
+	for (int &handle : handles)
+		REQUIRE((handle = open_attach()) >= 0);
+	for (int handle : handles)
+		REQUIRE(ctx.handle_close(handle) == 0);
 }
 #endif

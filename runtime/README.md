@@ -268,10 +268,12 @@ shared libraries to `getcpu@GLIBC_2.29` and returns zero on failure.
 
 ## Synthetic task helpers
 
-`bpf_get_current_task` and `bpf_get_current_task_btf` return one fixed
-unmappable canonical address, `SYNTHETIC_CURRENT_TASK_ADDR`, never a host
-pointer; programs read the backing bytes only through `bpf_probe_read_kernel()`.
-It serves the per-thread synthetic `task_struct` window (host-BTF sized or
+`bpf_get_current_task` returns one fixed unmappable canonical address,
+`SYNTHETIC_CURRENT_TASK_ADDR`, never a host pointer; programs read its backing
+bytes through `bpf_probe_read_kernel()`. `bpf_get_current_task_btf` instead
+returns the host-mapped base of that same per-thread window, because the
+`PTR_TO_BTF_ID` result is dereferenced with direct loads rather than probe
+reads. The window holds the synthetic `task_struct` bytes (host-BTF sized or
 64 KiB, with live `pid`/`tgid` and the thread/entry-stack pointers at their
 BTF slots), a zero-filled entry stack whose entry `pt_regs` sits at
 `SYNTHETIC_PTREGS_OFFSET`, and read-only tpbase instruction stubs; reads

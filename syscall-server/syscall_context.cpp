@@ -31,6 +31,7 @@
 #include <asm/unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <pthread.h>
 #include <sys/resource.h>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
@@ -305,7 +306,7 @@ enum class analysis_event_kind : uint8_t {
 // owns its program, JIT-compiled once at attach. Lookups pin an entry
 // through `users` before running it; the closer retires the handle first,
 // then frees the program once no lookup holds it. BPF programs terminate,
-// so that wait is bounded by one program run (capped at 100 ms).
+// so that wait is bounded by one program run.
 constexpr int ANALYSIS_SLOT_FREE = -1;
 constexpr int ANALYSIS_SLOT_BUSY = -2;
 struct analysis_attach_entry {
@@ -318,6 +319,14 @@ struct analysis_attach_entry {
 };
 analysis_attach_entry analysis_attaches[16];
 
+// Only the forking thread survives in the child, so pins inherited from
+// threads that died in fork must not make a later close wait forever.
+[[maybe_unused]] static const int analysis_atfork_status = pthread_atfork(
+	nullptr, nullptr, [] {
+		for (auto &entry : analysis_attaches)
+			entry.users.store(0, std::memory_order_relaxed);
+	});
+
 void forget_analysis_attach(int handle_fd) noexcept
 {
 	if (handle_fd < 0)
@@ -328,20 +337,26 @@ void forget_analysis_attach(int handle_fd) noexcept
 		    !entry.handle_fd.compare_exchange_strong(
 			    expected, ANALYSIS_SLOT_BUSY))
 			continue;
-		const auto deadline = std::chrono::steady_clock::now() +
-				      std::chrono::milliseconds(100);
-		while (entry.users.load() != 0) {
-			// A pin that outlives the budget (e.g. inherited from a
-			// thread that did not survive fork) leaks the program
-			// and keeps the slot BUSY instead of freeing it in use.
-			if (std::chrono::steady_clock::now() > deadline)
-				return;
+		// A pin is held only across one terminating BPF program run,
+		// and the atfork child handler clears pins of dead threads.
+		// Close therefore always reclaims the slot and the program.
+		while (entry.users.load(std::memory_order_acquire) != 0)
 			sched_yield();
-		}
 		delete entry.prog;
 		entry.prog = nullptr;
-		entry.handle_fd.store(ANALYSIS_SLOT_FREE);
+		entry.handle_fd.store(ANALYSIS_SLOT_FREE,
+				      std::memory_order_release);
 	}
+}
+
+// Lets an ioctl fail with -ENOSPC before it installs any attachment.
+bool has_free_analysis_slot() noexcept
+{
+	for (const auto &entry : analysis_attaches)
+		if (entry.handle_fd.load(std::memory_order_relaxed) ==
+		    ANALYSIS_SLOT_FREE)
+			return true;
+	return false;
 }
 
 // Compiles the program once and registers it under the handle the client
@@ -1959,6 +1974,13 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 			SPDLOG_DEBUG(
 				"Calling original ioctl at PERF_EVENT_IOC_SET_BPF");
 			return orig_ioctl_fn(fd, req, data);
+		}
+		// Reserve a table slot first so a full-table failure installs
+		// nothing, matching the kernel ioctl's all-or-nothing attach.
+		if (is_sys_enter_bpf_perf_event(fd) &&
+		    !has_free_analysis_slot()) {
+			errno = ENOSPC;
+			return -1;
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0) {

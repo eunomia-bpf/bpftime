@@ -374,15 +374,25 @@ synthetic_kernel_probe_read(void *dst, uintptr_t addr, size_t size) noexcept
 #if defined(__x86_64__)
 		constexpr size_t stub_len = 7; // mov %rsi, offset(%rdi)
 		if (size >= stub_len) {
-			out[0] = 0x48; out[1] = 0x89; out[2] = 0xb7;
+			out[0] = 0x48;
+			out[1] = 0x89;
+			out[2] = 0xb7;
 			memcpy(out + 3, &off, sizeof(off));
+		} else {
+			// A sub-stub read returns just the requested prefix.
+			const uint8_t stub[stub_len] = {
+				0x48, 0x89, 0xb7,
+				static_cast<uint8_t>(off),
+				static_cast<uint8_t>(off >> 8),
+				static_cast<uint8_t>(off >> 16),
+				static_cast<uint8_t>(off >> 24)
+			};
+			memcpy(out, stub, size);
 		}
 #else
 		constexpr size_t stub_len = 4; // ldr x0, [x0, #offset]
-		if (size >= stub_len) {
-			const uint32_t insn = 0xf9400000U | (((off / 8U) & 0xfffU) << 10);
-			memcpy(out, &insn, sizeof(insn));
-		}
+		const uint32_t insn = 0xf9400000U | (((off / 8U) & 0xfffU) << 10);
+		memcpy(out, &insn, size < stub_len ? size : stub_len);
 #endif
 		if (size > stub_len)
 			memset(out + stub_len, 0, size - stub_len);
