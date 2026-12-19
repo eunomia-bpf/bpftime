@@ -14,29 +14,16 @@ namespace bpftime
 
 struct bpftime_ufunc_ctx global_ufunc_ctx;
 
-static struct ebpf_ufunc_func_info *
-ebpf_resovle_ufunc_func(struct bpftime_ufunc_ctx *ufunc_ctx, uint64_t func_id)
-{
-	struct ebpf_ufunc_func_info *func_list = ufunc_ctx->ufunc_funcs;
-	const size_t N_FUNC = sizeof(ufunc_ctx->ufunc_funcs) /
-			      sizeof(struct ebpf_ufunc_func_info);
-	if (func_id < N_FUNC) {
-		return &func_list[func_id];
-	}
-	return NULL;
-}
-
 // find the ufunc id from the function name
 extern "C" int64_t __ebpf_call_find_ufunc_id(const char *func_name) noexcept
 {
-	struct bpftime_ufunc_ctx *ufunc_ctx = &global_ufunc_ctx;
-	if (!func_name || !ufunc_ctx) {
-		SPDLOG_ERROR("Invalid func_name or ufunc_ctx");
+	if (!func_name) {
+		SPDLOG_ERROR("Invalid func_name");
 		return -1;
 	}
-	struct ebpf_ufunc_func_info *func_list = ufunc_ctx->ufunc_funcs;
-	for (size_t i = 0; i < ufunc_ctx->ufunc_func_cnt; i++) {
-		if (strcmp(func_list[i].name, func_name) == 0) {
+	for (size_t i = 0; i < global_ufunc_ctx.ufunc_func_cnt; i++) {
+		if (strcmp(global_ufunc_ctx.ufunc_funcs[i].name, func_name) ==
+		    0) {
 			SPDLOG_INFO("Find func {} at {}", func_name, i);
 			return i;
 		}
@@ -46,6 +33,11 @@ extern "C" int64_t __ebpf_call_find_ufunc_id(const char *func_name) noexcept
 
 void bpftime_ufunc_register_ufunc(uint64_t id, ebpf_ufunc_func_info func_info)
 {
+	if (id >= MAX_UFUNC_FUNCS) {
+		SPDLOG_ERROR("ufunc id {} is too large, max {}", id,
+			     MAX_UFUNC_FUNCS);
+		return;
+	}
 	global_ufunc_ctx.ufunc_funcs[id] = func_info;
 }
 
@@ -80,10 +72,9 @@ extern "C" uint64_t __ebpf_call_ufunc_dispatcher(uint64_t id,
 		return -1;
 	}
 	struct ebpf_ufunc_func_info *func_info =
-		ebpf_resovle_ufunc_func(&global_ufunc_ctx, id);
-	if (!func_info || !func_info->func) {
-		SPDLOG_ERROR("func_info: {:x} for id {} not found",
-			     (uintptr_t)func_info, id);
+		&global_ufunc_ctx.ufunc_funcs[id];
+	if (!func_info->func) {
+		SPDLOG_ERROR("func_info for id {} not found", id);
 		return 0;
 	}
 	if (func_info->is_attached) {
@@ -115,9 +106,7 @@ extern "C" uint64_t __ebpf_call_ufunc_dispatcher(uint64_t id,
 
 union arg_val to_arg_val(enum ufunc_types type, uint64_t val)
 {
-	union arg_val arg {
-		.uint64 = 0
-	};
+	union arg_val arg = {};
 	switch (type) {
 	case UFUNC_TYPE_INT8:
 	case UFUNC_TYPE_INT16:
@@ -125,27 +114,22 @@ union arg_val to_arg_val(enum ufunc_types type, uint64_t val)
 	case UFUNC_TYPE_INT64:
 		arg.int64 = val;
 		break;
-	case UFUNC_TYPE_UINT64:
 	case UFUNC_TYPE_UINT8:
 	case UFUNC_TYPE_UINT16:
 	case UFUNC_TYPE_UINT32:
+	case UFUNC_TYPE_UINT64:
 		arg.uint64 = val;
 		break;
 	case UFUNC_TYPE_DOUBLE:
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstrict-aliasing"
-		arg.double_val = *(double *)(uintptr_t)&val;
-#pragma GCC diagnostic pop
+		std::memcpy(&arg.double_val, &val, sizeof(double));
 		break;
 	case UFUNC_TYPE_POINTER:
 		arg.ptr = (void *)val;
 		break;
 	case UFUNC_TYPE_VOID:
-		// No need to handle
 		break;
 	default:
 		SPDLOG_ERROR("Unknown type: {}", (int)type);
-		// Handle other types
 		break;
 	}
 	return arg;
@@ -153,33 +137,33 @@ union arg_val to_arg_val(enum ufunc_types type, uint64_t val)
 
 uint64_t from_arg_val(enum ufunc_types type, union arg_val val)
 {
+	uint64_t result = 0;
 	switch (type) {
 	case UFUNC_TYPE_INT8:
 	case UFUNC_TYPE_INT16:
 	case UFUNC_TYPE_INT32:
 	case UFUNC_TYPE_INT64:
-		return val.int64;
+		result = val.int64;
+		break;
 	case UFUNC_TYPE_UINT8:
 	case UFUNC_TYPE_UINT16:
 	case UFUNC_TYPE_UINT32:
 	case UFUNC_TYPE_UINT64:
-		return val.uint64;
+		result = val.uint64;
+		break;
 	case UFUNC_TYPE_DOUBLE:
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstrict-aliasing"
-		return *(uint64_t *)(uintptr_t)&val.double_val;
-#pragma GCC diagnostic pop
+		std::memcpy(&result, &val.double_val, sizeof(double));
+		break;
 	case UFUNC_TYPE_POINTER:
-		return (uint64_t)val.ptr;
+		result = (uint64_t)val.ptr;
+		break;
 	case UFUNC_TYPE_VOID:
-		// No need to handle
 		break;
 	default:
 		SPDLOG_ERROR("Unknown type: {}", (int)type);
-		// Handle other types
 		break;
 	}
-	return 0;
+	return result;
 }
 
 } // namespace bpftime
