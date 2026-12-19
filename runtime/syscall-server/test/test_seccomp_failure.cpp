@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../seccomp_notifier.cpp"
+#include "bpftime_logger.hpp"
 
 namespace {
 std::mutex response_mutex;
@@ -224,6 +225,24 @@ __wrap_syscall(long number, ...)
 	}
 	errno = ENOSYS;
 	return -1;
+}
+
+TEST_CASE("Post-install logging failure preserves the live seccomp listener")
+{
+	REQUIRE(setenv("BPFTIME_GO_SECCOMP", "1", 1) == 0);
+	auto previous_logger = spdlog::default_logger();
+	// Every write to /dev/full fails with ENOSPC. With SPDLOG_NO_EXCEPTIONS
+	// the file sink must drop the message instead of aborting the host, so
+	// the listener published by the install stays.
+	bpftime::bpftime_set_logger("/dev/full");
+	bpftime::seccomp::go_seccomp_listener.store(-1);
+	allow_install = true;
+	const bool installed = bpftime::seccomp::install_seccomp_tracer();
+	allow_install = false;
+	spdlog::set_default_logger(previous_logger);
+	unsetenv("BPFTIME_GO_SECCOMP");
+	REQUIRE(installed);
+	REQUIRE(bpftime::seccomp::go_seccomp_listener.load() == 42);
 }
 
 TEST_CASE("Foreign-ABI syscalls fail open instead of killing the process")
