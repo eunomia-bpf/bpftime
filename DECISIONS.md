@@ -16,6 +16,15 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: forbid saving and restoring host `errno` across `runtime/` and `attach/`** (#1355; supersedes the host-`errno` preservation bullet of the earlier 2026-12-18 `errno` entry below).
+
+  > 保存恢复宿主 errno 也不允许搞
+  >
+  > 立刻做
+
+  - **Zero host `errno` save/restore wrappers**: Do not add or keep `saved_errno`, `errno_guard`, `host_errno_guard`, or RAII wrappers that save `errno` on entry and write `errno = saved` on exit in `runtime/` or `attach/` (including `agent/`, `bpf_helper.cpp`, `syscall-server/`, and attach trampolines). Existing save/restore guards and tests asserting host `errno` preservation are removed rather than maintained.
+  - **Existing `errno` write rules unchanged**: Internal implementations in `runtime/src/` and `attach/` still must not write `errno = ...` (return explicit negative error codes directly); only the outermost `runtime/syscall-server/` POSIX emulation edge converts internal negative return codes to `errno = -rc; return -1`, without adding `saved_errno` save/restore guards. `runtime/include/robust_shm_mutex.hpp` retains its separate explicit-approval gate (#1274).
+
 - **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 
   > 标准库是不是可以白名单啥的？
@@ -50,7 +59,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Context: removes `epoll_handler` and `memfd_handler` from `handler_variant` and deletes all `epoll` state, declarations, and implementation from `bpftime_shm` and `libruntime` (`libbpftime-agent.so` links zero `epoll` code or `.bss`). Emulated `epoll` descriptors live strictly in `runtime/syscall-server/local_epoll.{hpp,cpp}` as a trivially destructible flat fixed-size `.bss` table (`64` instances / `1024` entries, `~24 KiB` zero-init `.bss`, zero `std::` containers, zero runtime heap allocation/deallocation, zero new locks, zero exceptions). Returns the native kernel `memfd` directly on Linux (`ENOSYS` on non-Linux), inlines `ringbuf` inside `ringbuf_map_impl`, and replaces `software_perf_event_shared_ptr` with `managed_unique_ptr`, changing `handler_variant` / `ringbuf_map_impl` SHM layout (requires matching server and agent builds) while cutting net LOC.
 
 
-- **2026-12-18: forbid mutating `errno` inside `runtime/src/` and `attach/` internals; preserve host `errno` at injection boundaries and set `errno` only at the outermost `syscall-server` POSIX emulation boundary** (extends the 2026-12-18 runtime redlines `#1281`).
+- **2026-12-18: forbid mutating `errno` inside `runtime/src/` and `attach/` internals; preserve host `errno` at injection boundaries and set `errno` only at the outermost `syscall-server` POSIX emulation boundary** (extends the 2026-12-18 runtime redlines `#1281`) (DEPRECATED in part — superseded by the 2026-12-18 host-`errno` save/restore ban (#1355) above: saving and restoring host `errno` at injection boundaries is now forbidden; zero internal `errno` writes, the outermost `syscall-server` boundary rule, and the `robust_shm_mutex.hpp` gate remain in force).
 
   > 能不能也禁止更改 errno？
   >

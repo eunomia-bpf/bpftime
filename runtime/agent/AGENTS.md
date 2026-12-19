@@ -8,7 +8,7 @@ are the binding contract for this directory.
   touching shared memory, the logger, or Frida: every short-lived child
   utility (`sh`, `sed`, `gcc`, `nvcc`, ...) inherits the preload.
 - Never clobber host signal handlers or spawn unsolicited background threads
-  in `LD_PRELOAD` mode; preserve `errno` and avoid reentrant `malloc`.
+  in `LD_PRELOAD` mode; avoid reentrant `malloc`.
 - Stay fork/exec-safe: `O_CLOEXEC`/`SOCK_CLOEXEC` on all internal fds, and no
   lock deadlock in the child after a multi-threaded `fork()`.
 - Never sleep/poll (`sleep`/`usleep`/`nanosleep`/`sleep_for`) or take an
