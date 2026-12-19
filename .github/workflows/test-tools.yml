@@ -77,13 +77,14 @@ jobs:
         run: |
           cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
             -DBPFTIME_LLVM_JIT=1 \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF
+            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
+            -DBPFTIME_ENABLE_UNIT_TESTING=ON
       - name: Build tool targets
         run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
-      - name: Test attach
+          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
+      - name: Test CLI
         run: |
-          python3 tools/cli/test_attach.py build/tools/cli/bpftime build/runtime/agent/libbpftime-agent.so
+          ./build/tools/cli/bpftime_cli_tool_tests
       - name: Test AOT runner
         run: |
           python3 tools/aot/test_run.py build/tools/aot/bpftime-aot cc

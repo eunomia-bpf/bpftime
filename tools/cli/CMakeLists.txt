@@ -13,6 +13,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
     BPFTIME_CLI_BINARY="$<TARGET_FILE:bpftime-cli-cpp>"
     BPFTIME_SYSCALL_SERVER_LIBRARY="$<TARGET_FILE:bpftime-syscall-server>")
   add_dependencies(bpftime_cli_tool_tests bpftime-cli-cpp bpftime-syscall-server)
+  if(TARGET bpftime-agent)
+    target_compile_definitions(bpftime_cli_tool_tests PRIVATE
+      BPFTIME_AGENT_LIBRARY="$<TARGET_FILE:bpftime-agent>")
+    add_dependencies(bpftime_cli_tool_tests bpftime-agent)
+  endif()
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
 endif()
 

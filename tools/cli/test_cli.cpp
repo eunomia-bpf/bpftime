@@ -286,3 +286,32 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 		CHECK(output.find("Library not found") != std::string::npos);
 	}
 }
+
+#if defined(BPFTIME_AGENT_LIBRARY)
+TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
+{
+	const fs::path log = fs::temp_directory_path() / (unique_name("bpftime-cli-attach") + ".log");
+	const std::string shm = unique_name("bpftime-cli-attach");
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+		unsetenv("LD_PRELOAD");
+		setenv("BPFTIME_LOG_OUTPUT", "console", 1);
+		setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
+		execl("/bin/sh", "/bin/sh", "-c", "sleep 3 & p=$!; \"$0\" -i \"$1\" attach \"$p\"; rc=$?; wait \"$p\"; exit \"$rc\"",
+		      BPFTIME_CLI_BINARY, fs::path(BPFTIME_AGENT_LIBRARY).parent_path().c_str(), (char *)nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	const std::string output = read_file(log);
+	remove_shm(shm);
+	std::error_code ec; fs::remove(log, ec);
+	INFO(output);
+	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+	CHECK(output.find("Successfully injected") != std::string::npos);
+	CHECK(output.find("Using VM:") != std::string::npos);
+}
+#endif
