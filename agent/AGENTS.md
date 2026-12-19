@@ -1,4 +1,4 @@
-# `runtime/agent/` guidance
+# `agent/` guidance
 
 The agent shared object injected into host processes through `LD_PRELOAD`.
 Read the root `AGENTS.md` first; its `LD_PRELOAD` Production Safety Redlines

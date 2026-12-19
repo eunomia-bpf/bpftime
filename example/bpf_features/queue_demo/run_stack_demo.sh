@@ -50,7 +50,7 @@ check_dependencies() {
         exit 1
     fi
 
-    if [[ ! -f "../../build/runtime/agent/libbpftime-agent.so" ]]; then
+    if [[ ! -f "../../build/agent/libbpftime-agent.so" ]]; then
         print_warning "bpftime agent library file not found"
         print_info "Please run 'make build' in bpftime root directory first"
         exit 1
@@ -113,7 +113,7 @@ run_stack_demo_server_client() {
 
     # Start client side
     print_info "Starting Client (target program)..."
-    LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target &
+    LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target &
     CLIENT_PID=$!
 
     # Wait for client to start
@@ -174,7 +174,7 @@ run_stack_demo_manual() {
     echo
     print_info "Terminal 2 - Start Client (target program):"
     echo "  cd $(pwd)"
-    echo "  LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target"
+    echo "  LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target"
     echo
     print_warning "Note: Please run Server first, then Client"
     print_info "Stack is LIFO (Last In, First Out), events are processed in reverse chronological order"

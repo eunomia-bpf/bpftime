@@ -83,19 +83,21 @@ The codebase is organized into distinct components that interact through well-de
    - `include/`: Public APIs and interfaces
    - `src/handler/`: Handler pattern for managing eBPF objects (programs, maps, links)
    - `src/bpf_map/`: Map implementations (hash, array, ringbuf, etc.)
-   - `agent/`: Library injected into target processes
 
 3. **`syscall-server/`** - Top-level fake kernel (`bpftime-syscall-server`)
    - Intercepts eBPF syscalls for compatibility via `LD_PRELOAD`
    - Owns the only fd/mmap resource ledger and emulated syscall state; links the `runtime` target but stays outside `runtime/`
 
-4. **`attach/`** - Event attachment mechanisms
+4. **`agent/`** - Top-level library injected into target processes (`bpftime-agent`)
+   - Injected via `LD_PRELOAD`; links the `attach/` implementations and the `runtime` target but stays outside `runtime/`
+
+5. **`attach/`** - Event attachment mechanisms
    - `base_attach_impl/`: Abstract interface for all attach types
    - `frida_uprobe_attach_impl/`: Dynamic instrumentation via Frida
    - `syscall_trace_attach_impl/`: Syscall interception
    - `nv_attach_impl/`: CUDA/GPU event attachment
 
-5. **`bpftime-verifier/`** - Safety verification
+6. **`bpftime-verifier/`** - Safety verification
    - Wraps PREVAIL verifier for userspace
    - Optional kernel verifier integration
 
@@ -339,7 +341,7 @@ separate; do not merge mechanisms that intercept at different points.
    hook inside this directory; it must not reach into an attach implementation.
 2. **`attach/` - BPF event sources.** Each attach mechanism is a module under
    `attach/` that is linked into `bpftime-agent` (see
-   `runtime/agent/CMakeLists.txt`); attach implementations are not standalone
+   `agent/CMakeLists.txt`); attach implementations are not standalone
    shared objects. A seccomp-based attach mechanism lives in its own
    `attach/seccomp_attach_impl/` module and is linked into the agent like every
    other attach impl. It produces events for BPF programs and reaches the fake

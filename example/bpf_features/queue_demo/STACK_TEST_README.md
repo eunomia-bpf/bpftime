@@ -27,7 +27,7 @@ make uprobe_stack target
 LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_stack
 
 # Terminal 2: Start target program (bpftime Agent/Client)
-LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target
+LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target
 ```
 
 ## LIFO Behavior Verification

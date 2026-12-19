@@ -64,7 +64,7 @@ BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-se
 #### Terminal 2: Run the CUDA Application (Client, preloaded agent)
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/threadscheduling_dynamic_hook/vec_add [num_blocks] [threads_per_block]
 ```
 
@@ -75,7 +75,7 @@ Optional arguments:
 Example with custom configuration:
 ```bash
 # Run with 8 blocks and 128 threads per block
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/threadscheduling_dynamic_hook/vec_add 8 128
 ```
 

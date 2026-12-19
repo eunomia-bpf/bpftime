@@ -10,7 +10,7 @@
   },
   "agent_env": {
     "BPFTIME_LOG_OUTPUT": "console",
-    "LD_PRELOAD": "build/runtime/agent/libbpftime-agent.so"
+    "LD_PRELOAD": "build/agent/libbpftime-agent.so"
   },
   "workload_presets": {
     "tiny": "benchmark/gpu/workload/vec_add 32 10000 32 1",

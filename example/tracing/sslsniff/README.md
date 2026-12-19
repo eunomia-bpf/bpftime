@@ -9,7 +9,7 @@ sudo LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/tracin
 ## run the example
 
 ```sh
-sudo LD_PRELOAD=build/runtime/agent/libbpftime-agent.so wget https://www.google.com
+sudo LD_PRELOAD=build/agent/libbpftime-agent.so wget https://www.google.com
 ```
 
 ## Output

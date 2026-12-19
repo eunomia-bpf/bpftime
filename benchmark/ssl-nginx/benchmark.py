@@ -18,7 +18,7 @@ NGINX_CMD = ["nginx", "-c", "nginx.conf", "-p", "benchmark/ssl-nginx"]
 TEST_URL = "https://127.0.0.1:4043/index.html"
 SSLSNIFF_PATH = "example/sslsniff/sslsniff"
 KERNEL_SSLSNIFF_PATH = "example/sslsniff/sslsniff"
-AGENT_PATH = "build/runtime/agent/libbpftime-agent.so"
+AGENT_PATH = "build/agent/libbpftime-agent.so"
 SYSCALL_SERVER_PATH = "build/syscall-server/libbpftime-syscall-server.so"
 
 # Result storage

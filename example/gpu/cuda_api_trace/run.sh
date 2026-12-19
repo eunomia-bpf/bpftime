@@ -40,7 +40,7 @@ if ! kill -0 "$server_pid" 2>/dev/null; then
     exit 1
 fi
 
-timeout -s SIGKILL 30s env LD_PRELOAD="$ROOT_DIR/build/runtime/agent/libbpftime-agent.so" \
+timeout -s SIGKILL 30s env LD_PRELOAD="$ROOT_DIR/build/agent/libbpftime-agent.so" \
     "$ROOT_DIR/example/gpu/cuda_api_trace/vec_add_once" >"$CLIENT_LOG" 2>&1 &
 client_pid=$!
 wait "$client_pid"

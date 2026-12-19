@@ -23,7 +23,7 @@ in another shell, run the target program with eBPF inside:
 ```sh
 sudo ~/.bpftime/bpftime start -s benchmark/syscall/victim
 # or
-sudo AGENT_SO=build/runtime/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so benchmark/syscall/victim
+sudo AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so benchmark/syscall/victim
 ```
 
 ## results (2023)

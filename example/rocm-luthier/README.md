@@ -149,7 +149,7 @@ This avoids the current Luthier `PacketMonitorTrait` fatal-error paths.
 ./build/rocm-agent/tools/cli/bpftime start --rocm ./hip_application
 # Equivalent direct launch:
 BPFTIME_ROCM_ATTACH=1 \
-ROCP_TOOL_LIBRARIES="$PWD/build/rocm-agent/runtime/agent/libbpftime-agent.so" \
+ROCP_TOOL_LIBRARIES="$PWD/build/rocm-agent/agent/libbpftime-agent.so" \
   ./hip_application
 ```
 

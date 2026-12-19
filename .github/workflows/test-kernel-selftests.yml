@@ -14,7 +14,7 @@ on:
     paths:
       - "runtime/src/**"
       - "syscall-server/**"
-      - "runtime/agent/**"
+      - "agent/**"
       - "vm/**"
       - ".github/workflows/test-kernel-selftests.yml"
       - ".github/script/run_kernel_selftests.py"
@@ -134,7 +134,7 @@ jobs:
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
             --syscall-server build/syscall-server/libbpftime-syscall-server.so \
-            --agent build/runtime/agent/libbpftime-agent.so \
+            --agent build/agent/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()
         uses: actions/upload-artifact@v4

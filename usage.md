@@ -131,7 +131,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/mall
 Start the target program to trace:
 
 ```sh
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so example/malloc/victim
+LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
 ```
 
 ## Configurations for runtime

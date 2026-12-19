@@ -153,7 +153,7 @@ async def run_userspace_uprobe_test(num_runs=10):
             cwd=PROJECT_ROOT,
             env={
                 "LD_PRELOAD": str(
-                    PROJECT_ROOT / "build/runtime/agent/libbpftime-agent.so"
+                    PROJECT_ROOT / "build/agent/libbpftime-agent.so"
                 ),
                 "BPFTIME_LOG_OUTPUT": "console"
             },

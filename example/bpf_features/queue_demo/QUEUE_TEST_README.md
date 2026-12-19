@@ -27,7 +27,7 @@ make uprobe_queue target
 LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_queue
 
 # Terminal 2: Start target program (bpftime Agent/Client)
-LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target
+LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target
 ```
 
 ## FIFO Behavior Verification

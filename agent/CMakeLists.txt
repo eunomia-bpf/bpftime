@@ -66,8 +66,8 @@ endif()
 # Include directories
 target_include_directories(bpftime-agent
   PRIVATE
-  ../include
-  ../../third_party/
+  ../runtime/include
+  ../third_party/
   ${SPDLOG_INCLUDE}
 )
 if(BPFTIME_ENABLE_FRIDA)

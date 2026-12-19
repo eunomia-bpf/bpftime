@@ -93,7 +93,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so benchmark/uprobe/up
 in another terminal, run the benchmark:
 
 ```sh
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so benchmark/test
+LD_PRELOAD=build/agent/libbpftime-agent.so benchmark/test
 ```
 
 If errors like:

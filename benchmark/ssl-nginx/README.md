@@ -89,7 +89,7 @@ in another console, restart nginx
 
 ```sh
 ~/.bpftime/bpftime start nginx -- -c nginx.conf -p benchmark/ssl-nginx
-# or LD_PRELOAD=build/runtime/agent/libbpftime-agent.so nginx -c nginx.conf -p benchmark/ssl-nginx
+# or LD_PRELOAD=build/agent/libbpftime-agent.so nginx -c nginx.conf -p benchmark/ssl-nginx
 ```
 
 in another console, run wrk

@@ -480,7 +480,7 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 		return std::nullopt;
 	auto candidate = exe->parent_path();
 	for (int i = 0; i < 6 && !candidate.empty(); i++) {
-		auto agent = candidate / "runtime" / "agent" / AGENT_LIBRARY;
+		auto agent = candidate / "agent" / AGENT_LIBRARY;
 		auto server =
 			candidate / "syscall-server" / SYSCALL_SERVER_LIBRARY;
 		std::error_code ec;
@@ -894,8 +894,7 @@ int main(int argc, const char **argv)
 	auto resolve_agent = [&]() {
 		return resolve_library_path_or_exit(
 			install_path, AGENT_LIBRARY,
-			std::filesystem::path("runtime") / "agent" /
-				AGENT_LIBRARY,
+			std::filesystem::path("agent") / AGENT_LIBRARY,
 			"agent");
 	};
 	auto resolve_server = [&]() {

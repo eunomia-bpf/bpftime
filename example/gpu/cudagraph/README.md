@@ -37,7 +37,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
 
 ```bash
 BPFTIME_LOG_OUTPUT=console BPFTIME_GLOBAL_SHM_NAME=bpftime_maps_shm_graph \
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/cudagraph/vec_add_graph
 ```
 This will print the eBPF output from `cuda_probe` confirming the graph-launched kernel is being traced.

@@ -105,7 +105,7 @@ Optional argument `thread_count` specifies how many GPU threads to monitor (defa
 
 ```bash
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/host_map_test/vec_add [threads_per_block] [num_blocks] [sleep_ms]
 ```
 
@@ -124,7 +124,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
 
 # Terminal 2: Run with 10 threads/block, 2 blocks = 20 total threads
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/host_map_test/vec_add 10 2 500
 ```
 

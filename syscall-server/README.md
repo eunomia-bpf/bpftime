@@ -15,7 +15,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/mall
 client
 
 ```sh
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so example/malloc/victim
+LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
 ```
 
 ## run with kernel
@@ -35,7 +35,7 @@ SPDLOG_LEVEL=Debug BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD=build/syscall-server/
 example run target program:
 
 ```sh
-SPDLOG_LEVEL=Debug LD_PRELOAD=build/runtime/agent/libbpftime-agent.so example/malloc/victim
+SPDLOG_LEVEL=Debug LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
 ```
 
 ## skip verification for some programs

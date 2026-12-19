@@ -27,7 +27,7 @@ make uprobe_bloom_filter target
 BPFTIME_VM_NAME=ubpf LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-server.so ./uprobe_bloom_filter
 
 # Terminal 2: Start target program (bpftime Agent/Client)
-BPFTIME_VM_NAME=ubpf LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target
+BPFTIME_VM_NAME=ubpf LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target
 ```
 
 **Note**: This demo requires `BPFTIME_VM_NAME=ubpf` environment variable to use the ubpf VM instead of the default llvm VM for compatibility.

@@ -31,7 +31,7 @@ This generates:
 ```
 2) Start the agent's target program (loads CUDA attach, triggers BPF):
 ```bash
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   BPFTIME_LOG_OUTPUT=console SPDLOG_LEVEL=debug example/gpu/gpu_shared_map/vec_add
 ```
 3) Expected Output:
