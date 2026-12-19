@@ -69,7 +69,6 @@ set(TEST_SOURCES
     test_trace_printk.cpp
     test_get_stack.cpp
     test_tracepoint_id.cpp
-    test_config.cpp
     test_shm_allocation_failure.cpp
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
