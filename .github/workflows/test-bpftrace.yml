@@ -92,7 +92,7 @@ jobs:
             fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          . "$HOME/.cargo/env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo --version
       - name: Initialize required submodules
         run: |
@@ -215,7 +215,7 @@ jobs:
             fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          . "$HOME/.cargo/env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo --version
 
       - name: System setup and kernel headers
@@ -497,7 +497,7 @@ jobs:
             fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          . "$HOME/.cargo/env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo --version
 
       - name: System setup and kernel headers
@@ -814,7 +814,7 @@ jobs:
             fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          . "$HOME/.cargo/env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           cargo --version
 
       - name: System setup and kernel headers

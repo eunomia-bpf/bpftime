@@ -75,7 +75,7 @@ jobs:
             fi
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          . "$HOME/.cargo/env"
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
           if command -v rustup >/dev/null 2>&1; then rustup target add aarch64-unknown-linux-gnu; fi
           cargo --version
       - name: Initialize required submodules
