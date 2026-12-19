@@ -87,7 +87,8 @@ jobs:
           ln -sf ../build/bpftool/bootstrap/bpftool "$KS/tools/sbin/bpftool"
           touch "$KS/bpf_testmod.ko"
           # uprobe_multi.c defines 50k functions; build it serially without -g to avoid cc1 OOM.
-          make -C "$KS" "$KS/uprobe_multi" CFLAGS="-O0 -Wall" -j1
+          # Overriding CFLAGS drops the Makefile's -I$(CURDIR); keep it for the in-tree sdt.h.
+          make -C "$KS" "$KS/uprobe_multi" CFLAGS="-O0 -Wall -I$KS" -j1
           MAKE_ARGS=(-o "$KS/bpf_testmod.ko" -o "$KS/tools/sbin/bpftool"
             CLANG=clang LLC=llc LLVM_STRIP=llvm-strip
             VMLINUX_BTF=/sys/kernel/btf/vmlinux -j"$JOBS")
