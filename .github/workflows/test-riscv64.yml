@@ -128,7 +128,8 @@ jobs:
         run: |
           export PKG_CONFIG_SYSROOT_DIR="$RUNNER_TEMP/riscv64-sysroot"
           export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/riscv64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
-          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j$(nproc)
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
 
       - name: Run trap backend tests under qemu-user
         run: |

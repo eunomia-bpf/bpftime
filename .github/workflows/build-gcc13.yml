@@ -85,7 +85,9 @@ jobs:
             -DENABLE_EBPF_VERIFIER=OFF
 
       - name: Build
-        run: cmake --build build -j$(nproc)
+        run: |
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build -j"$JOBS"
 
       - name: Build without libbpf
         env:
@@ -96,7 +98,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF
-          cmake --build build-no-libbpf --target install -j$(nproc)
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build-no-libbpf --target install -j"$JOBS"
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
           readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory

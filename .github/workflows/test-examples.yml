@@ -131,7 +131,8 @@ jobs:
             -DTEST_LCOV=YES \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          cmake --build build --config RelWithDebInfo --target install -j
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build --config RelWithDebInfo --target install -j"$JOBS"
       - name: Build and install runtime (without llvm-jit)
         if: ${{!matrix.enable_jit}}
         run: |
@@ -147,13 +148,15 @@ jobs:
           # Single authoritative install. The earlier tolerated warm-up build
           # (and the now-removed sed workarounds below it) dated from #400 and
           # masked real build failures; this build now succeeds on its own.
-          cmake --build build --config RelWithDebInfo --target install -j
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
+          cmake --build build --config RelWithDebInfo --target install -j"$JOBS"
       - name: Build basic examples
         run: |
+          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
           # Ensure libbpf is built and create symlink if needed
           echo "Building libbpf and bpftool first..."
-          cmake --build build --target libbpf -j || true
-          cmake --build build --target bpftool -j || true
+          cmake --build build --target libbpf -j"$JOBS" || true
+          cmake --build build --target bpftool -j"$JOBS" || true
 
           # Fix clang BPF compilation issues for examples that use unsupported flags
           echo "Fixing clang BPF compilation flags..."
@@ -175,7 +178,7 @@ jobs:
           for example_name in $GLOBAL_LIBBPF_EXAMPLES; do
             if [ -d "example/$example_name" ] && [ -f "example/$example_name/Makefile" ]; then
               echo "Building $example_name (uses global libbpf)..."
-              if ! make -C "example/$example_name" -j; then
+              if ! make -C "example/$example_name" -j"$JOBS"; then
                 echo "Warning: Failed to build $example_name, continuing..."
               fi
             fi
@@ -185,7 +188,7 @@ jobs:
           for example_name in $LOCAL_LIBBPF_EXAMPLES; do
             if [ -d "example/$example_name" ] && [ -f "example/$example_name/Makefile" ]; then
               echo "Building $example_name (builds local libbpf)..."
-              if ! make -C "example/$example_name" -j; then
+              if ! make -C "example/$example_name" -j"$JOBS"; then
                 echo "Warning: Failed to build $example_name, continuing..."
               fi
             fi
@@ -198,7 +201,7 @@ jobs:
               # Skip if already built above
               if [[ ! " $GLOBAL_LIBBPF_EXAMPLES $LOCAL_LIBBPF_EXAMPLES " =~ " $example_name " ]]; then
                 echo "Building $example_name (other)..."
-                if ! make -C "$example_dir" -j; then
+                if ! make -C "$example_dir" -j"$JOBS"; then
                   echo "Warning: Failed to build $example_name, continuing..."
                 fi
               fi
