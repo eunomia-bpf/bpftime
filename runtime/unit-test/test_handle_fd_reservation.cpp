@@ -439,6 +439,31 @@ TEST_CASE("fd-free handles and host OS fds cannot clobber each other",
 		REQUIRE(fcntl(probe, F_GETFD) == -1);
 		REQUIRE(close(dup) == 0);
 	}
+
+	SECTION("a failed standalone creation releases its slot")
+	{
+		// map_init rejects this value_size after the slot is picked.
+		bpftime::bpf_map_attr bad_attr{
+			.type = BPF_MAP_TYPE_ARRAY_OF_MAPS,
+			.key_size = sizeof(uint32_t),
+			.value_size = sizeof(uint64_t),
+			.max_ents = 1
+		};
+		const int epfd = bpftime_epoll_create();
+		REQUIRE(epfd >= 3);
+		REQUIRE(ctx.handle_close(epfd) == 0);
+		REQUIRE(bpftime_maps_create(-1, "bad_outer", bad_attr) < 0);
+		// The number is not left marked as a live fd-free handle:
+		// dup3 onto it behaves like the kernel and the next
+		// allocation reuses it.
+		REQUIRE_FALSE(bpftime_handle_slot_is_fd_free(epfd));
+		REQUIRE(ctx.handle_dup3(STDERR_FILENO, epfd, O_CLOEXEC) ==
+			epfd);
+		REQUIRE(close(epfd) == 0);
+		const int again = bpftime_epoll_create();
+		REQUIRE(again == epfd);
+		REQUIRE(ctx.handle_close(again) == 0);
+	}
 	(void)setrlimit(RLIMIT_NOFILE, &old_limit);
 }
 #endif

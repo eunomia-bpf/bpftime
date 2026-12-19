@@ -561,14 +561,22 @@ private:
 	// creation is single-threaded, so -EEXIST is never retried.
 	template <typename Make> int install_new_handler(int fd, Make &&make)
 	{
-		if (fd < 0 && (fd = allocate_unused_slot()) < 0)
+		const bool allocated = fd < 0;
+		if (allocated && (fd = allocate_unused_slot()) < 0)
 			return fd;
-		return set_handler_or_enomem(fd, [&] { return make(fd); });
+		const int rc =
+			set_handler_or_enomem(fd, [&] { return make(fd); });
+		if (rc < 0 && allocated)
+			release_unused_slot(fd);
+		return rc;
 	}
 
 public:
 	// Free slot without an OS descriptor; high end downward, never 0..2.
 	int allocate_unused_slot();
+	// Drop the claim on a slot from allocate_unused_slot() that never
+	// received a handler, so the number does not stay marked as owned.
+	void release_unused_slot(int fd);
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
 

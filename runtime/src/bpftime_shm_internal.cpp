@@ -613,6 +613,12 @@ int bpftime_shm::allocate_unused_slot()
 	return -ENOSPC;
 }
 
+void bpftime_shm::release_unused_slot(int fd)
+{
+	if (external_slot_release != nullptr)
+		external_slot_release(fd);
+}
+
 // handle bpf commands to load a bpf program
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
@@ -1074,8 +1080,15 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 		errno = EBADF;
 		return -1;
 	}
-	if (newfd < 0 && (newfd = allocate_unused_slot()) < 0)
-		return newfd;
+	if (newfd < 0) {
+		// Release the fresh slot's claim if the dup fails below.
+		if ((newfd = allocate_unused_slot()) < 0)
+			return newfd;
+		const int rc = dup_bpf_map(oldfd, newfd);
+		if (rc < 0)
+			release_unused_slot(newfd);
+		return rc;
+	}
 	if (!manager) {
 		return -1;
 	}
