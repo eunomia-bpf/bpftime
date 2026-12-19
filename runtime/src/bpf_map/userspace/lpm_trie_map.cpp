@@ -17,10 +17,6 @@ namespace
 constexpr uint64_t BPF_ANY_FLAG = 0, BPF_NOEXIST_FLAG = 1, BPF_EXIST_FLAG = 2;
 constexpr int LOOKUP_ATTEMPTS = 8;
 
-constexpr size_t align8(size_t n) noexcept
-{
-	return (n + 7U) & ~size_t(7U);
-}
 uint32_t load(const uint32_t *p) noexcept
 {
 	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -32,18 +28,12 @@ void store(uint32_t *p, uint32_t v) noexcept
 
 static_assert(sizeof(unsigned int) == sizeof(uint32_t));
 
-inline uint64_t to_be64(uint64_t v) noexcept
+template <class T> inline T to_be(T v) noexcept
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-	return __builtin_bswap64(v);
-#else
-	return v;
-#endif
-}
-inline uint32_t to_be32(uint32_t v) noexcept
-{
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-	return __builtin_bswap32(v);
+	if constexpr (sizeof(T) == 8)
+		return T(__builtin_bswap64(uint64_t(v)));
+	return T(__builtin_bswap32(uint32_t(v)));
 #else
 	return v;
 #endif
@@ -51,7 +41,7 @@ inline uint32_t to_be32(uint32_t v) noexcept
 
 // Use matching 64/32/8-bit relaxed atomic strides across writers and readers so
 // lock-free lookups never mix access widths with concurrent node recycling.
-void copy_to_node_atomic(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
+void copy_to_node(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
 {
 	uint32_t off = 0;
 	for (; off + 8 <= n; off += 8) {
@@ -69,7 +59,7 @@ void copy_to_node_atomic(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
 		__atomic_store_n(&dst[off], src[off], __ATOMIC_RELAXED);
 }
 
-void copy_from_node_atomic(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
+void copy_from_node(uint8_t *dst, const uint8_t *src, uint32_t n) noexcept
 {
 	uint32_t off = 0;
 	for (; off + 8 <= n; off += 8) {
@@ -98,19 +88,10 @@ lpm_trie_map_impl::lpm_trie_map_impl(const shm_init_ctx &ctx,
 	_max_prefixlen = _data_size * 8; // Maximum prefix length in bits
 	// At most max_entries leaves and max_entries - 1 intermediate nodes.
 	_pool_size = 2 * max_entries;
-	_val_off = align8(sizeof(node_hdr) + _data_size);
-	_stride = align8(_val_off + _value_size);
+	_val_off = (sizeof(node_hdr) + _data_size + 7U) & ~size_t(7U);
+	_stride = (_val_off + _value_size + 7U) & ~size_t(7U);
 	_ring_off = size_t(_pool_size) * _stride;
 	_pool.resize(_ring_off + size_t(_pool_size) * sizeof(uint32_t));
-
-	SPDLOG_DEBUG(
-		"LPM Trie constructed: key_size={}, value_size={}, max_entries={}, data_size={}, max_prefixlen={}, pool_bytes={}",
-		_key_size, _value_size, _max_entries, _data_size,
-		_max_prefixlen, _pool.size());
-}
-
-lpm_trie_map_impl::~lpm_trie_map_impl()
-{
 }
 
 int lpm_trie_map_impl::extract_bit(const uint8_t *data, size_t index) const
@@ -124,7 +105,6 @@ int lpm_trie_map_impl::extract_bit(const uint8_t *data, size_t index) const
 size_t lpm_trie_map_impl::longest_prefix_match(uint32_t idx, uint32_t prefixlen,
 					       const bpf_lpm_trie_key *key) const
 {
-	static_assert(sizeof(node_hdr) % 8 == 0);
 	const uint32_t limit = std::min({ prefixlen, key->prefixlen, _max_prefixlen });
 	if (limit == 0)
 		return 0;
@@ -136,7 +116,7 @@ size_t lpm_trie_map_impl::longest_prefix_match(uint32_t idx, uint32_t prefixlen,
 			reinterpret_cast<const uint64_t *>(node_bits + off), __ATOMIC_RELAXED);
 		uint64_t b;
 		std::memcpy(&b, key->data + off, sizeof(b));
-		if (const uint64_t diff = to_be64(a ^ b); diff != 0)
+		if (const uint64_t diff = to_be<uint64_t>(a ^ b); diff != 0)
 			return std::min<size_t>(limit, matched + static_cast<size_t>(__builtin_clzll(diff)));
 	}
 	if (matched < limit && off + 4 <= _data_size) {
@@ -144,7 +124,7 @@ size_t lpm_trie_map_impl::longest_prefix_match(uint32_t idx, uint32_t prefixlen,
 			reinterpret_cast<const uint32_t *>(node_bits + off), __ATOMIC_RELAXED);
 		uint32_t b;
 		std::memcpy(&b, key->data + off, sizeof(b));
-		if (const uint32_t diff = to_be32(a ^ b); diff != 0)
+		if (const uint32_t diff = to_be<uint32_t>(a ^ b); diff != 0)
 			return std::min<size_t>(limit, matched + static_cast<size_t>(__builtin_clz(diff)));
 		off += 4;
 		matched += 32;
@@ -214,7 +194,7 @@ uint32_t lpm_trie_map_impl::new_node(const bpf_lpm_trie_key *key,
 	__atomic_store_n(&n->child[1], NIL, __ATOMIC_RELAXED);
 	__atomic_store_n(&n->prefixlen, prefixlen, __ATOMIC_RELAXED);
 	__atomic_store_n(&n->flags, value ? 0 : FLAG_IM, __ATOMIC_RELAXED);
-	copy_to_node_atomic(node_data(idx), key->data, _data_size);
+	copy_to_node(node_data(idx), key->data, _data_size);
 	if (value)
 		std::memcpy(node_value(idx), value, _value_size);
 	return idx;
@@ -440,7 +420,7 @@ int lpm_trie_map_impl::map_get_next_key(const void *key, void *next_key)
 		}
 		if (found != NIL) {
 			next_lpm_key->prefixlen = load(&node(found)->prefixlen);
-			copy_from_node_atomic(next_lpm_key->data, node_data(found), _data_size);
+			copy_from_node(next_lpm_key->data, node_data(found), _data_size);
 		}
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (_ring_head.load(std::memory_order_relaxed) > tail)
@@ -450,22 +430,6 @@ int lpm_trie_map_impl::map_get_next_key(const void *key, void *next_key)
 		return 0;
 	}
 	return -EBUSY;
-}
-
-// These operations are not applicable to LPM Trie
-long lpm_trie_map_impl::map_push_elem(const void *value, uint64_t flags)
-{
-	return -ENOTSUP;
-}
-
-long lpm_trie_map_impl::map_pop_elem(void *value)
-{
-	return -ENOTSUP;
-}
-
-long lpm_trie_map_impl::map_peek_elem(void *value)
-{
-	return -ENOTSUP;
 }
 
 } // namespace bpftime

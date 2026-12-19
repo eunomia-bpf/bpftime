@@ -48,6 +48,7 @@ class lpm_trie_map_impl {
 		uint32_t prefixlen;
 		uint32_t flags;
 	};
+	static_assert(sizeof(node_hdr) % 8 == 0);
 	static constexpr uint32_t NIL = UINT32_MAX, FLAG_IM = 1;
 
 	unsigned int _key_size;
@@ -109,18 +110,25 @@ class lpm_trie_map_impl {
 
 	lpm_trie_map_impl(const shm_init_ctx &ctx, unsigned int key_size,
 			  unsigned int value_size, unsigned int max_entries);
-	~lpm_trie_map_impl();
-
 	void *elem_lookup(const void *key, int *err_out = nullptr);
 	long elem_update(const void *key, const void *value, uint64_t flags,
 			 bool from_syscall = true);
 	long elem_delete(const void *key, bool from_syscall = true);
 	int map_get_next_key(const void *key, void *next_key);
 
-	// LPM Trie specific operations (not used but required by interface)
-	long map_push_elem(const void *value, uint64_t flags);
-	long map_pop_elem(void *value);
-	long map_peek_elem(void *value);
+	// Not applicable to an LPM trie.
+	long map_push_elem(const void *, uint64_t)
+	{
+		return -ENOTSUP;
+	}
+	long map_pop_elem(void *)
+	{
+		return -ENOTSUP;
+	}
+	long map_peek_elem(void *)
+	{
+		return -ENOTSUP;
+	}
 
 	unsigned int get_key_size() const
 	{
