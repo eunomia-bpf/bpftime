@@ -864,17 +864,6 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 			SPDLOG_ERROR("[map_free] Unsupported map type: {}",
 				     (int)type);
 	};
-#if !defined(BPFTIME_BUILD_WITH_LIBBPF)
-	// The STACK_TRACE destroy case was historically compiled only with
-	// libbpf support. Without it, keep that eligibility and run the
-	// extension-table/default path instead of destroying the impl here.
-	if (type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE) {
-		run_default_free();
-		map_impl_ptr = nullptr;
-		map_refcnt_ptr = nullptr;
-		return;
-	}
-#endif
 	visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return impl; },
 		[&](auto *map_impl) { memory.destroy_ptr(map_impl); },
