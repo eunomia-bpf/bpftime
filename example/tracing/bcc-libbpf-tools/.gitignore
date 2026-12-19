@@ -1,0 +1,6 @@
+.output/
+bashreadline
+gethostlatency
+memleak
+opensnoop
+sigsnoop

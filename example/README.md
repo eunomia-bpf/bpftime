@@ -59,7 +59,7 @@ For GPU dynamic attach, `bpftime trace` may extract PTX from the target executab
 Attach uprobe, uretprobe or all syscall tracepoints(currently x86 only) eBPF programs to a process or a group of processes
 
 - [`malloc`](https://github.com/eunomia-bpf/bpftime/tree/master/example/malloc): count the malloc calls in libc by pid. demonstrate how to use the userspace `uprobe` with basic `hashmap`.
-- [`bashreadline`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bashreadline): Print entered bash commands from running shells.
+- [`bcc-libbpf-tools`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bcc-libbpf-tools): Fetch and run unmodified upstream BCC `libbpf-tools` (`bashreadline`, `gethostlatency`, `memleak`, `opensnoop`, `sigsnoop`) directly from the pinned `v0.33.0` release tarball.
 - [`sslsniff`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/sslsniff): Trace and print all SSL/TLS connections and raw traffic data.
 - [`funclatency`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/funclatency): Measure function latency distribution.
 - [`goroutine`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/goroutine): Trace Go runtime goroutine operations.
@@ -67,12 +67,10 @@ Attach uprobe, uretprobe or all syscall tracepoints(currently x86 only) eBPF pro
 
 ### tracing all syscalls with tracepoints
 
-- [`opensnoop`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/opensnoop): trace file open or close syscalls in a process. demonstrate how to use the userspace `syscall tracepoint` with `ring buffer` output.
-- [`opensnoop_ring_buf`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/opensnoop_ring_buf): Alternative implementation using ring buffer for output.
+- [`bcc-libbpf-tools`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bcc-libbpf-tools) (`opensnoop`, `sigsnoop -k`): Unmodified upstream BCC `libbpf-tools` fetched from pinned release `v0.33.0`.
 - [`statsnoop`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/statsnoop): Trace stat() syscalls system-wide.
 - [`syscount`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/syscount): Count system calls by type and process.
 - [`mountsnoop`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/mountsnoop): Trace mount and umount system calls.
-- [`sigsnoop`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/sigsnoop): Trace signals sent to processes.
 
 More bcc/libbpf-tools style examples can be found in [example/tracing](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing).
 

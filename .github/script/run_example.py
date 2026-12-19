@@ -92,13 +92,17 @@ async def terminate_process(proc: asyncio.subprocess.Process, name: str):
 
 
 async def main():
+    argv = sys.argv[1:]
+    server_only = bool(argv) and argv[0] == "--server-only"
+    if server_only:
+        argv = argv[1:]
     (
         executable,
         victim,
         expected_str,
         bpftime_cli,
         syscall_trace,
-    ) = sys.argv[1:]
+    ) = argv
     server = None
     agent = None
     server_out = None
@@ -154,11 +158,11 @@ async def main():
         if agent_stdin is not None:
             os.close(agent_stdin)
         # bash echoes the typed line on its own output, so for bashreadline
-        # only the probe's report on the server side counts.
+        # (and --server-only callers) only the probe's report on the server side counts.
         agent_out = asyncio.create_task(
             handle_stdout(
                 agent.stdout, should_exit, "AGENT",
-                [] if bashreadline else [(expected_str_signal, expected_str)],
+                [] if (bashreadline or server_only) else [(expected_str_signal, expected_str)],
                 True, early_errors,
             )
         )
