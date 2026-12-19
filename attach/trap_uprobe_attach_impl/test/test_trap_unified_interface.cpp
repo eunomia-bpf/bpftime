@@ -22,8 +22,9 @@ TEST_CASE("Trap backend: unified base_attach_impl interface")
 	std::unique_ptr<base_attach_impl> man =
 		std::make_unique<trap_attach_impl>();
 	trap_attach_private_data priv;
-	REQUIRE(priv.initialize_from_string(std::to_string(
-			(uint64_t)(uintptr_t)&__trap_test_unified_func)) == 0);
+	REQUIRE(priv.initialize_from_string(
+			std::to_string((uint64_t)(uintptr_t)
+					       &__trap_test_unified_func)) == 0);
 	REQUIRE(priv.addr == (uintptr_t)&__trap_test_unified_func);
 	int id = -1;
 	bool invoked = false;
@@ -79,15 +80,16 @@ TEST_CASE("Trap backend: rejects foreign private data and bad attach types")
 	trap_attach_impl man;
 	struct other_private_data : public attach_private_data {
 	} other;
-	REQUIRE(man.create_attach_with_ebpf_callback(
-			[](void *, size_t, uint64_t *) { return 0; }, other,
-			ATTACH_UPROBE) == -EINVAL);
+	auto unused_cb = [](void *, size_t, uint64_t *) { return 0; };
+	REQUIRE(man.create_attach_with_ebpf_callback(unused_cb, other,
+						     ATTACH_UPROBE) == -EINVAL);
 	trap_attach_private_data priv;
-	REQUIRE(priv.initialize_from_string(std::to_string(
-			(uint64_t)(uintptr_t)&__trap_test_unified_func)) == 0);
-	REQUIRE(man.create_attach_with_ebpf_callback(
-			[](void *, size_t, uint64_t *) { return 0; }, priv,
-			12345) == -ENOTSUP);
-	REQUIRE(man.create_uprobe_at(nullptr, [](const bpftime::pt_regs &) {}) ==
+	REQUIRE(priv.initialize_from_string(
+			std::to_string((uint64_t)(uintptr_t)
+					       &__trap_test_unified_func)) == 0);
+	REQUIRE(man.create_attach_with_ebpf_callback(unused_cb, priv, 12345) ==
+		-ENOTSUP);
+	REQUIRE(man.create_uprobe_at(nullptr,
+				     [](const bpftime::pt_regs &) {}) ==
 		-EINVAL);
 }

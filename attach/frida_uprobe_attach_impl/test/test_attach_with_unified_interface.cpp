@@ -21,9 +21,8 @@ TEST_CASE("Test with unified interface")
 	std::unique_ptr<base_attach_impl> man =
 		std::make_unique<frida_attach_impl>();
 	frida_attach_private_data priv;
-	REQUIRE(priv.initialize_from_string(std::to_string((
-			uint64_t)(uintptr_t)(&__bpftime_test_attach_with_unified_interface_func))) ==
-		0);
+	REQUIRE(priv.initialize_from_string(std::to_string(
+			(uint64_t)(uintptr_t)&__bpftime_test_attach_with_unified_interface_func)) == 0);
 	REQUIRE(priv.addr ==
 		(uintptr_t)&__bpftime_test_attach_with_unified_interface_func);
 	int id;
@@ -32,7 +31,7 @@ TEST_CASE("Test with unified interface")
 	{
 		id = man->create_attach_with_ebpf_callback(
 			[&](const void *v, size_t, uint64_t *) {
-				bpftime::pt_regs *mem = (bpftime::pt_regs *)v;
+				auto *mem = (bpftime::pt_regs *)v;
 				REQUIRE(PT_REGS_PARM1(mem) == 1);
 				REQUIRE(PT_REGS_PARM2(mem) == 2);
 				invoked = true;
@@ -44,7 +43,7 @@ TEST_CASE("Test with unified interface")
 	{
 		id = man->create_attach_with_ebpf_callback(
 			[&](const void *v, size_t, uint64_t *) {
-				bpftime::pt_regs *mem = (bpftime::pt_regs *)v;
+				auto *mem = (bpftime::pt_regs *)v;
 				REQUIRE(PT_REGS_RC(mem) == 3);
 				invoked = true;
 				return 0;
@@ -52,12 +51,10 @@ TEST_CASE("Test with unified interface")
 			priv, ATTACH_URETPROBE);
 	}
 	REQUIRE(id >= 0);
-	REQUIRE(__bpftime_test_attach_with_unified_interface_func(1, 2) ==
-		1 + 2);
+	REQUIRE(__bpftime_test_attach_with_unified_interface_func(1, 2) == 3);
 	REQUIRE(invoked == true);
 	REQUIRE(man->detach_by_id(id) >= 0);
 	invoked = false;
-	REQUIRE(__bpftime_test_attach_with_unified_interface_func(1, 2) ==
-		1 + 2);
+	REQUIRE(__bpftime_test_attach_with_unified_interface_func(1, 2) == 3);
 	REQUIRE(invoked == false);
 }
