@@ -47,6 +47,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
 
       - name: Initialize bpftool submodules (libbpf)
         run: |
