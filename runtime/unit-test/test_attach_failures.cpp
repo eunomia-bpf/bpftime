@@ -229,7 +229,8 @@ TEST_CASE("GPU verifier rejection skips only the rejected handler")
 		segment.construct<handler_manager>("manager")(segment, 16);
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(config);
+	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+		std::move(config));
 	const ebpf_inst code[] = { { 0xb7, 0, 0, 0, 0 },
 				   { 0x95, 0, 0, 0, 0 } };
 	// (event, link, program, marker): the first link is rejected.
