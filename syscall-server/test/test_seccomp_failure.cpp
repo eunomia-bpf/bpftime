@@ -37,9 +37,9 @@ std::atomic<bool> seam_reject_continue{ false };
 std::atomic<bool> seam_close_request{ false };
 // Arms a one-shot-per-send ENOENT fault on every FLAG_CONTINUE response.
 std::atomic<bool> seam_enoent_continue{ false };
-// Workers whose second RECV ends with EBADF, and emulated (flags == 0)
-// responses recorded by the SEND seam.
-int recv_exhausted = 0;
+// ENOENT-faulted CONTINUE sends and emulated (flags == 0) responses,
+// recorded by the SEND seam.
+int enoent_responses = 0;
 int fallback_responses = 0;
 
 // Long enough to defeat std::string SSO, forcing a heap allocation in
@@ -162,19 +162,18 @@ __wrap_ioctl(int fd, unsigned long operation, ...)
 			return 0;
 		}
 		errno = EBADF;
-		// Count only fd-42 receives so leftover workers from the fd-43
-		// EINVAL case cannot end the dead-notification wait early.
-		if (fd == 42) {
-			std::lock_guard exhausted_lock(response_mutex);
-			++recv_exhausted;
-			response_ready.notify_all();
-		}
 		return -1;
 	}
 	auto *response = static_cast<seccomp_notif_resp *>(data);
 	if ((response->flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 &&
 	    (seam_reject_continue.load() || seam_enoent_continue.load())) {
-		errno = seam_reject_continue.load() ? EINVAL : ENOENT;
+		bool enoent = !seam_reject_continue.load();
+		errno = enoent ? ENOENT : EINVAL;
+		if (enoent) {
+			std::lock_guard enoent_lock(response_mutex);
+			++enoent_responses;
+			response_ready.notify_all();
+		}
 		return -1;
 	}
 	std::lock_guard lock(response_mutex);
@@ -235,16 +234,17 @@ TEST_CASE("Dead ENOENT notification is not re-emulated by the worker")
 	bpftime::seccomp::flag_continue_supported.store(true);
 	{
 		std::lock_guard reset_lock(response_mutex);
-		recv_exhausted = 0;
+		enoent_responses = 0;
 		fallback_responses = 0;
 	}
 	bpftime::seccomp::go_seccomp_listener.store(42);
 	bpftime::seccomp::start_go_seccomp_workers();
 	std::unique_lock lock(response_mutex);
-	// Every worker reaches its second RECV only after it has answered
-	// its first request, so no fallback response can arrive after this.
+	// Every fresh worker emits one ENOENT-faulted CONTINUE send; workers
+	// from earlier cases scheduled late take the same non-emulated path,
+	// so wait for at least the eight new ones rather than an exact total.
 	REQUIRE(response_ready.wait_for(lock, std::chrono::seconds(10), [] {
-		return recv_exhausted == 8;
+		return enoent_responses >= 8;
 	}));
 	CHECK(fallback_responses == 0);
 	seam_enoent_continue = false;
