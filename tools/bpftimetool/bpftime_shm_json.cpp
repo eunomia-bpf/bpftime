@@ -64,7 +64,7 @@ bool is_uprobe_type(bpf_event_type t)
 	       t == bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
 }
 
-// Shared by export and import so the data_type discriminator is defined once.
+// The data_type an imported perf event of type t must carry.
 const char *perf_data_type(bpf_event_type t)
 {
 	if (is_uprobe_type(t))
@@ -88,19 +88,20 @@ json bpf_map_attr_to_json(const bpf_map_attr &attr)
 
 json bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
 {
+	// data_type names the stored variant, not handler.type: a uprobe-replace
+	// handler (BPF_TYPE_UREPLACE) also holds uprobe_perf_event_data.
 	json j{ { "type", handler.type } };
-	const auto dt = perf_data_type(static_cast<bpf_event_type>(handler.type));
 	if (const auto *d = std::get_if<uprobe_perf_event_data>(&handler.data)) {
-		j.update({ { "data_type", dt },
+		j.update({ { "data_type", "uprobe_perf_event_data" },
 			   { "offset", d->offset }, { "pid", d->pid },
 			   { "ref_ctr_off", d->ref_ctr_off },
 			   { "_module_name", d->_module_name } });
 	} else if (const auto *d =
 			   std::get_if<tracepoint_perf_event_data>(&handler.data)) {
-		j.update({ { "data_type", dt },
+		j.update({ { "data_type", "tracepoint_perf_event_data" },
 			   { "pid", d->pid }, { "tracepoint_id", d->tracepoint_id } });
 	} else if (auto *d = handler.try_get_software_perf_data()) {
-		j.update({ { "data_type", dt },
+		j.update({ { "data_type", "software_perf_event_shared_ptr" },
 			   { "cpu", d->cpu }, { "config", d->config },
 			   { "sample_type", d->sample_type } });
 	}
