@@ -15,7 +15,7 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (PR PENDING).
+- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (#1459).
 
   > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
 
