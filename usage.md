@@ -85,10 +85,11 @@ $ sudo example/malloc/malloc
 
 ## Syscall tracing
 
-An example can be found at [example/tracing/opensnoop](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/opensnoop)
+An example can be found at [example/tracing/bcc-libbpf-tools](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bcc-libbpf-tools)
 
 ```console
-$ sudo ~/.bpftime/bpftime load ./example/tracing/opensnoop/opensnoop
+$ make -C example/tracing/bcc-libbpf-tools
+$ sudo ~/.bpftime/bpftime load ./example/tracing/bcc-libbpf-tools/opensnoop
 [2023-10-09 04:36:33.891] [info] manager constructed
 [2023-10-09 04:36:33.892] [info] global_shm_open_type 0 for bpftime_maps_shm
 [2023-10-09 04:36:33][info][23999] Enabling helper groups ffi, kernel, shm_map by default
@@ -102,7 +103,7 @@ PID    COMM              FD ERR PATH
 In another terminal, run the victim program:
 
 ```console
-$ sudo ~/.bpftime/bpftime start -s example/tracing/opensnoop/victim
+$ sudo ~/.bpftime/bpftime start -s cat /etc/hostname
 [2023-10-09 04:38:16.196] [info] Entering new main..
 [2023-10-09 04:38:16.197] [info] Using agent /root/.bpftime/libbpftime-agent.so
 [2023-10-09 04:38:16.198] [info] Page zero setted up..
