@@ -46,6 +46,9 @@ typedef int gboolean;
 #include "bpftime_agent_ipc.hpp"
 #endif
 #include "bpftime_shm.hpp"
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#include "bpftime_kernel_support.hpp"
+#endif
 #include <spdlog/spdlog.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "nv_attach_private_data.hpp"
@@ -789,6 +792,11 @@ static void bpftime_agent_main_impl(const gchar *data,
 		}
 #endif
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+		// Register the kernel-user maps and libbpf support hooks
+		// explicitly; the core runtime links no libbpf.
+		bpftime_kernel_user_map_initialize();
+#endif
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
 		const char *shm_logger =

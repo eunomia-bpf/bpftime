@@ -132,6 +132,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ../../syscall-server/seccomp_raw_syscall.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
+    # Kernel-user shared maps and the libbpf support hooks now live in their
+    # own attach library; tests register them explicitly via its entry point.
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)
+    target_include_directories(bpftime_runtime_tests PRIVATE ${KERNEL_USER_MAP_IMPL_INCLUDE})
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE
