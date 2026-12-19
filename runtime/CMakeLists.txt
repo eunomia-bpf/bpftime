@@ -247,7 +247,8 @@ message(DEBUG "Successfully added all dependencies and linked against them.")
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_subdirectory(agent)
+# The agent now builds from the top-level agent/ directory and fuzzing from
+# tools/fuzz; neither subdirectory remains under runtime/.
 
 #
 # Unit testing setup
