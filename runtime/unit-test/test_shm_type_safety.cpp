@@ -13,6 +13,9 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#include "bpf_attach_ctx.hpp"
+#endif
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
