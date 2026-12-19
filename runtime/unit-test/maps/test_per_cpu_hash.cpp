@@ -2,7 +2,7 @@
 #include <boost/interprocess/creation_tags.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <bpf_map/userspace/array_map.hpp>
-#include <bpf_map/userspace/per_cpu_hash_map.hpp>
+#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <cstdint>

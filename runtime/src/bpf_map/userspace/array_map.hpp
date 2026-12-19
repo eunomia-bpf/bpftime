@@ -6,7 +6,7 @@
 #ifndef _ARRAY_MAP_HPP
 #define _ARRAY_MAP_HPP
 #include <bpf_map/map_common_def.hpp>
-#include <bpf_map/bpftime_hash_map.hpp>
+#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpftime_runtime_rs.h>
 #include <cerrno>
 #include <cstdint>
