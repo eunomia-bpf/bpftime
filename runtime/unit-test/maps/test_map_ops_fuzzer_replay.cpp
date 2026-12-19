@@ -4,7 +4,7 @@
  * All rights reserved.
  *
  * Replays structured inputs through the map-operation libFuzzer target in
- * runtime/fuzz, so the harness is built and exercised by every unit-test
+ * tools/fuzz/, so the harness is built and exercised by every unit-test
  * run even without a libFuzzer toolchain.
  */
 #include "platform_utils.hpp"
@@ -20,7 +20,7 @@ size_t bpftime_map_ops_fuzzer_last_value_buffer_size();
 namespace
 {
 
-// Must match the input layout decoded by runtime/fuzz/map_ops_fuzzer.cpp.
+// Must match the input layout decoded by tools/fuzz/map_ops_fuzzer.cpp.
 enum shape_index : uint8_t {
 	shape_hash,
 	shape_array,

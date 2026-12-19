@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
+
+  > 合并去重为单个 runtime/core_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+
+  - **Move, not rewrite**: `git mv runtime/fuzz tools/fuzz` relocates `CMakeLists.txt`, `README.md`, and `map_ops_fuzzer.cpp` with rename history; the harness source, sanitizer flags, and the `[fuzz]` replay test in `runtime/unit-test/` are unchanged. The unit-test source reference becomes `../../tools/fuzz/map_ops_fuzzer.cpp`.
+  - **CMake boundary**: `tools/CMakeLists.txt` descends into `tools/fuzz/` only under `BPFTIME_ENABLE_FUZZING`; the root and `runtime/CMakeLists.txt` no longer reference a fuzz subdirectory. Because `BPFTIME_RUNTIME_INCLUDE` is scoped to `runtime/CMakeLists.txt`, the moved target includes `${CMAKE_SOURCE_DIR}/runtime/include` and `${CMAKE_SOURCE_DIR}/runtime/src` directly.
+  - **Existing directory, no layout exception**: the harness moves into the existing `tools/` tree instead of creating a top-level `fuzz/` directory, staying within #1233; the top-level `README.md` is untouched. Builds without `BPFTIME_ENABLE_FUZZING` never configure the directory, so default build behavior is unchanged.
+
 - **2026-12-19: replace shared-memory Boost handler strings with fixed inline `char[N]` plus one bounded long-name spill pool** (#1403).
 
   > 按这个看看要不要重做或者新的 PR? 总之替换掉 boost, 不要复杂的数据结构
