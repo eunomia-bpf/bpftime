@@ -467,8 +467,8 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 		reset.sa_handler = SIG_DFL;
 		sigaction(SIGINT, &reset, nullptr);
 		if (epfd >= 0) {
+			// The release hook closes the real kernel epoll fd.
 			bpftime_close(epfd);
-			close(epfd);
 		}
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
