@@ -160,7 +160,9 @@ __wrap_ioctl(int fd, unsigned long operation, ...)
 			return 0;
 		}
 		errno = EBADF;
-		{
+		// Count only fd-42 receives so leftover workers from the fd-43
+		// EINVAL case cannot end the dead-notification wait early.
+		if (fd == 42) {
 			std::lock_guard exhausted_lock(response_mutex);
 			++recv_exhausted;
 			response_ready.notify_all();
