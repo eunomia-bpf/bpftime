@@ -135,6 +135,7 @@ TEST_CASE("Module membership rejects an address in a VMA gap")
 
 TEST_CASE("File offset resolves through executable VMA when p_vaddr != p_offset")
 {
+	frida_attach_impl man;
 	temp_mapping_file file("/tmp/bpftime-separate-code-XXXXXX");
 	const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 	// Mirror an ELF linked with -z separate-code: an r--p mapping covers
