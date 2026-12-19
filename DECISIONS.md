@@ -16,6 +16,14 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: move the `runtime/object/` ELF object loader to a top-level `object/` directory with no new flags**.
+
+  > runtime/object/ ELF 对象加载器（3 文件，285 行）... 这个也拆出去
+
+  - **Single-responsibility directory split**: the three ELF loader files (`CMakeLists.txt`, `bpf_object.cpp`, `bpftime_object.hpp`) move with `git mv` from `runtime/object/` to top-level `object/`, retaining full rename history. The CMake target name `bpftime-object` and its public include directory stay identical, so every consumer (`bpftimetool`, the CLI, the AOT tool, the attach examples, and the runtime unit tests) links and includes the loader exactly as before.
+  - **The runtime stays free of ELF parsing**: the root `CMakeLists.txt` adds `object/` under the existing `BPFTIME_BUILD_WITH_LIBBPF` gate before `runtime/`, while `runtime/CMakeLists.txt` no longer includes it. The `runtime` and `bpftime-agent` targets gain no dependency on `bpftime-object`, libelf, or libbpf; ELF parsing is pulled only by targets that explicitly link `bpftime-object`.
+  - **No new flags or knobs**: no CMake option, environment variable, or configuration flag is added. The change is limited to build wiring, relative include paths adjusted for the new directory depth, one workflow path filter, and resolving libbpf headers through the project-wide libbpf include directory in `bpftimetool`.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
