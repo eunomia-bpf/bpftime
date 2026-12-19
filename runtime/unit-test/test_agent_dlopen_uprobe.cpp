@@ -173,7 +173,7 @@ struct dlopen_child {
 	int input = -1;
 	int output = -1;
 
-	dlopen_child(const char *lib_path)
+	dlopen_child(const char *lib_path, bool clear_ld_library_path = false)
 	{
 		int ctrl_pipe[2], out_pipe[2];
 		REQUIRE(pipe(ctrl_pipe) == 0);
@@ -186,6 +186,8 @@ struct dlopen_child {
 			dup2(out_pipe[1], STDOUT_FILENO);
 			close(out_pipe[1]);
 			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+			if (clear_ld_library_path)
+				unsetenv("LD_LIBRARY_PATH");
 			unsetenv("BPFTIME_ENABLE_AGENT_IPC");
 			unsetenv("BPFTIME_AGENT_DENY_PROCESS");
 			unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
@@ -471,5 +473,27 @@ TEST_CASE(
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();
+}
+
+TEST_CASE("Preloaded agent dlopen finds a bare name through the caller's RUNPATH",
+	  "[agent][dlopen]")
+{
+	shm_fixture shm;
+	const auto late_sym = dso_symbol_offset(
+		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
+	REQUIRE(create_array_map(MAP_B_FD, "dlopen_map_b") >= 0);
+	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_prog_b") >= 0);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+
+	dlopen_child child(late_sym.path.c_str(), true);
+	REQUIRE(read_line(child.output) == "ready");
+	// The helper loads the library by bare name; only its RUNPATH ($ORIGIN)
+	// finds it, and the uprobe attaches on that dlopen.
+	// A second bare-name load exercises the RTLD_NOLOAD already-loaded path.
+	child.command('n');
+	CHECK(read_map_value(MAP_B_FD) == 1);
+	child.command('n');
+	CHECK(read_map_value(MAP_B_FD) == 2);
+	REQUIRE(child.wait_exit() == 0);
 }
 #endif
