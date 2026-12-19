@@ -1887,7 +1887,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 				return nullptr;
 			auto target = std::make_unique<bpftime::bpftime_prog>(
 				handler->insns.data(), handler->insns.size(),
-				handler->name.c_str());
+				handler->name);
 			target->set_prog_fd(to_call_fd);
 			if (bpftime::load_prog_and_helpers(
 				    target.get(),
