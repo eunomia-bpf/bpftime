@@ -31,44 +31,46 @@ struct tool_arguments {
 	tool_arguments(const tool_arguments &) = delete;
 	tool_arguments &operator=(const tool_arguments &) = delete;
 
-	static bool parse_nonneg_int(std::string_view value, int minimum,
-				     int &out)
+	static bool parse_nonneg_int(std::string_view value, int minimum, int &out)
 	{
-		const char *p = value.data(), *end = p + value.size();
+		// Retain decimal +N/leading whitespace compatibility with strtol.
+		const char *p = value.data();
+		const char *end = p + value.size();
 		while (p < end && std::isspace(static_cast<unsigned char>(*p)))
 			++p;
 		if (p < end && *p == '+')
 			++p;
-		int n = 0;
 		if (p >= end || *p < '0' || *p > '9')
 			return false;
-		auto [ptr, ec] = std::from_chars(p, end, n, 10);
-		if (ec != std::errc{} || ptr != end || n < minimum)
+		int number = 0;
+		auto res = std::from_chars(p, end, number, 10);
+		if (res.ec != std::errc{} || res.ptr != end || number < minimum)
 			return false;
-		out = n;
+		out = number;
 		return true;
 	}
 
 	auto integer(const std::string &name, int minimum)
 	{
 		return [this, name, minimum](const std::string &value) -> int {
-			int n = 0;
-			if (parse_nonneg_int(value, minimum, n))
-				return n;
-			if (error.empty())
-				error = "invalid " + name + " '" + value +
-					"'; expected an integer from " +
-					std::to_string(minimum) + " to " +
-					std::to_string(INT_MAX);
-			return 0;
+			int number = 0;
+			if (!parse_nonneg_int(value, minimum, number)) {
+				if (error.empty()) {
+					error = "invalid " + name + " '" + value +
+						"'; expected an integer from " +
+						std::to_string(minimum) + " to " +
+						std::to_string(INT_MAX);
+				}
+				return 0;
+			}
+			return number;
 		};
 	}
 
 	explicit tool_arguments(const char *name, bool enable_cuda = false)
 		: program(make_parser(name))
 	{
-		program.add_description(
-			"Inspect and manage userspace eBPF objects");
+		program.add_description("Inspect and manage userspace eBPF objects");
 		load.add_argument("fd").action(integer("fd", 0));
 		load.add_argument("JSON");
 		export_cmd.add_argument("filename");
@@ -78,19 +80,17 @@ struct tool_arguments {
 			.help("remove only this program and its links");
 		run.add_argument("id").action(integer("id", 0));
 		run.add_argument("data_file");
-		// Apply defaults only after parsing; this argparse accepts missing values when default_value() is set.
+		// This argparse version accepts a missing option value if it has
+		// default_value(). Apply defaults only after successful parsing.
 		run.add_argument("--repeat").action(integer("repeat", 1));
 		run.add_argument("--type").choices("JIT", "AOT", "INTERPRET");
-		run.add_epilog(
-			"Legacy syntax: run <id> <data_file> [repeat N] [type RUN_TYPE]");
+		run.add_epilog("Legacy syntax: run <id> <data_file> [repeat N] [type RUN_TYPE]");
 		for (auto *sub : { &load, &export_cmd, &import_cmd, &remove, &run })
 			program.add_subparser(*sub);
 		if (enable_cuda) {
 			cuda.add_argument("program");
-			cuda.add_argument("count").nargs(0, 1).action(
-				integer("count", 1));
-			cuda.add_argument("dimensions")
-				.nargs(0, 6)
+			cuda.add_argument("count").nargs(0, 1).action(integer("count", 1));
+			cuda.add_argument("dimensions").nargs(0, 6)
 				.action(integer("dimension", 1))
 				.help("gridX gridY gridZ blockX blockY blockZ (all six required)");
 			program.add_subparser(cuda);
@@ -103,14 +103,18 @@ struct tool_arguments {
 		err_out.clear();
 		std::vector<std::string> args(argv, argv + argc);
 		if (argc > 1 && args[1] == "run") {
-			for (size_t i = 2, pos = 0; i < args.size(); ++i) {
+			size_t positionals = 0;
+			for (size_t i = 2; i < args.size(); ++i) {
 				auto &arg = args[i];
-				if (pos >= 2 && (arg == "repeat" || arg == "type"))
+				// Canonical options may precede the positionals. Skip
+				// their values so filenames "type"/"repeat" stay literal.
+				if (positionals >= 2 && (arg == "repeat" || arg == "type"))
 					arg = "--" + arg;
-				if (arg == "--repeat" || arg == "--type")
+				if (arg == "--repeat" || arg == "--type") {
 					++i;
-				else if (arg.rfind("--", 0) != 0)
-					++pos;
+				} else if (arg.rfind("--", 0) != 0) {
+					++positionals;
+				}
 			}
 		}
 		try {
