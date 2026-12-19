@@ -163,15 +163,17 @@ def test_env_forwarding(cli, install):
     # base_env seeds BPFTIME_SHM_MEMORY_MB=8; the flag must override it and
     # --no-jit must reach the child environment.
     shm = unique("cli-env")
-    result = subprocess.run(
-        [cli, "-i", install, "load", "--no-jit", "--memory-size", "64",
-         "/usr/bin/env"],
-        env=base_env(shm, True), capture_output=True, text=True, timeout=30)
-    remove_shm(shm)
-    out = result.stdout + result.stderr
-    check(result.returncode == 0, f"env: exit {result.returncode}\n{out}")
-    check("BPFTIME_DISABLE_JIT=true" in out, "env: BPFTIME_DISABLE_JIT missing")
-    check("BPFTIME_SHM_MEMORY_MB=64" in out, "env: memory-size override missing")
+    try:
+        result = subprocess.run(
+            [cli, "-i", install, "load", "--no-jit", "--memory-size", "64",
+             "/usr/bin/env"],
+            env=base_env(shm, True), capture_output=True, text=True, timeout=30)
+        out = result.stdout + result.stderr
+        check(result.returncode == 0, f"env: exit {result.returncode}\n{out}")
+        check("BPFTIME_DISABLE_JIT=true" in out, "env: BPFTIME_DISABLE_JIT missing")
+        check("BPFTIME_SHM_MEMORY_MB=64" in out, "env: memory-size override missing")
+    finally:
+        remove_shm(shm)
 
 
 def test_library_discovery(cli, install):
@@ -196,7 +198,10 @@ def test_library_discovery(cli, install):
             stdout=handle, stderr=subprocess.STDOUT,
             env=base_env(root.name, True), start_new_session=True,
             preexec_fn=partial(_enter_leaf_and_lock, leaf, hidden, is_root))
-        check(wait_within(proc, 30), "library-discovery: launcher hung")
+        if not wait_within(proc, 30):
+            check(False, "library-discovery: launcher hung")
+            kill_group(proc)
+            proc.wait()
         handle.close()
         hidden.chmod(0o700)
         out = read(log)
@@ -239,19 +244,27 @@ def test_attach_malloc(cli):
     root = Path(tempfile.mkdtemp(prefix="attach-860-"))
     shutil.copy2(cli, root / "bpftime")
     (root / "libbpftime-agent.so").write_bytes(b"")
+    ready = root / "ready"
     (root / "target.py").write_text(
-        "import ctypes, threading, time\n"
+        "import ctypes, sys, threading, time\n"
         "libc = ctypes.CDLL(None)\n"
         "libc.prctl(0x59616D61, -1, 0, 0, 0)  # PR_SET_PTRACER, PR_SET_PTRACER_ANY\n"
         "threading.Thread(target=time.sleep, args=(60,), daemon=True).start()\n"
+        "open(sys.argv[1], 'w').write('ready')  # worker exists now\n"
         "while True:\n"
         "    ptr = ctypes.cast(libc.malloc(64), ctypes.c_void_p)\n"
         "    libc.free(ptr)\n")
-    target = subprocess.Popen([sys.executable, str(root / "target.py")],
-                              start_new_session=True)
+    target = subprocess.Popen([sys.executable, str(root / "target.py"),
+                               str(ready)], start_new_session=True)
     cli_proc = None
     try:
-        time.sleep(0.2)
+        # Wait for the sleeping worker to exist instead of racing a fixed sleep.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not ready.exists():
+            if target.poll() is not None:
+                break
+            time.sleep(0.02)
+        check(ready.exists(), "attach #860: target never became ready")
         cli_proc = subprocess.Popen(
             [str(root / "bpftime"), "-i", str(root), "attach",
              str(target.pid)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
