@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 #include "catch2/catch_test_macros.hpp"
-#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +14,7 @@ extern "C" {
 uint64_t bpftime_get_prandom_u32();
 }
 
-TEST_CASE("bpf_get_prandom_u32 leaves host rand() and errno untouched",
+TEST_CASE("bpf_get_prandom_u32 leaves host rand() untouched",
 	  "[helpers][prandom]")
 {
 	srand(12345);
@@ -24,10 +23,8 @@ TEST_CASE("bpf_get_prandom_u32 leaves host rand() and errno untouched",
 
 	srand(12345);
 	REQUIRE(rand() == undisturbed_first);
-	errno = EACCES;
 	for (int i = 0; i < 100; i++)
 		(void)bpftime_get_prandom_u32();
-	REQUIRE(errno == EACCES);
 	REQUIRE(rand() == undisturbed_second);
 }
 

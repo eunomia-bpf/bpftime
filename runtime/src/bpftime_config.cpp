@@ -47,7 +47,6 @@ static bool bootstrap_initialized = false;
 
 void reload_agent_bootstrap_config_from_env() noexcept
 {
-	const int saved_errno = errno;
 	bootstrap_config = {};
 	copy_env(bootstrap_config.global_shm_name, "BPFTIME_GLOBAL_SHM_NAME",
 		 "bpftime_maps_shm");
@@ -75,7 +74,6 @@ void reload_agent_bootstrap_config_from_env() noexcept
 		ipc && *ipc && strcmp(ipc, "0") != 0;
 	bootstrap_config.go_seccomp = getenv("BPFTIME_GO_SECCOMP") != nullptr;
 	bootstrap_initialized = true;
-	errno = saved_errno;
 }
 
 const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
@@ -156,7 +154,6 @@ static void process_helper_sv(const std::string_view &str, const char delimiter,
 
 runtime_config bpftime::construct_runtime_config_from_env() noexcept
 {
-	const int saved_errno = errno;
 	bpftime::runtime_config runtime_config;
 	if (const char *custom_helpers = getenv("BPFTIME_HELPER_GROUPS");
 	    custom_helpers != nullptr) {
@@ -274,6 +271,5 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		    "BPFTIME_ASYNC_EXEC_STACK_SIZE", 0u, 65536u)) {
 		runtime_config.async_tail_call_stack_size = *s;
 	}
-	errno = saved_errno;
 	return runtime_config;
 }

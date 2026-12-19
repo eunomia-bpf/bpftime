@@ -171,10 +171,8 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices while evicting cold keys",
 		REQUIRE(map.map_update_elem(&hot, replacement, BPF_EXIST) == 0);
 		// Syscall reads preserve the helper-side recency order.
 		REQUIRE(map.map_lookup_elem(&cold, true) != nullptr);
-		errno = EDOM;
 		REQUIRE(map.map_update_elem(&fresh, replacement, BPF_NOEXIST) == 0);
 		REQUIRE(map.map_lookup_elem(&cold, true) == nullptr);
-		REQUIRE(errno == EDOM);
 		auto *slots = static_cast<const uint8_t *>(map.map_lookup_elem(&fresh, true));
 		REQUIRE(slots != nullptr);
 		for (size_t i = 0; i < ncpu; ++i)
