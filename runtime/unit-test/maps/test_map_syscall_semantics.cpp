@@ -284,6 +284,30 @@ TEST_CASE("a program reaches an inner map after the loader closes every fd",
 	REQUIRE(field(result.fields, "run_ret") == 0);
 	REQUIRE(field(result.fields, "run_retval") == 42);
 }
+
+TEST_CASE("map-in-map entries survive closing the original outer fd",
+	  "[map_syscall]")
+{
+	const std::string shm_name = shm_name_for("map-in-map-dup-close");
+	for (bool seccomp : { false, true }) {
+		remove(("/dev/shm/" + shm_name).c_str());
+		auto result = run_map_helper("map-in-map-dup-close",
+					     shm_name.c_str(), "/dev/null",
+					     seccomp);
+		remove(("/dev/shm/" + shm_name).c_str());
+
+		REQUIRE(result.status == 0);
+		REQUIRE(field(result.fields, "alias_lookup_ret") == 0);
+		// The dup()ed outer fd still holds the inner map inserted
+		// through the closed original fd.
+		REQUIRE(field(result.fields, "inner_lookup_ret") == 0);
+		REQUIRE(ufield(result.fields, "inner_value") == 42);
+		// Closing the last outer fd releases the inner map without
+		// deadlocking under seccomp.
+		REQUIRE(field(result.fields, "last_close_ret") == 0);
+		REQUIRE(field(result.fields, "after_last_close_ret") == -1);
+	}
+}
 TEST_CASE("intercepted map batch update and lookup-and-delete",
 	  "[map_syscall]")
 {

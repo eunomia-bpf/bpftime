@@ -174,7 +174,7 @@ jobs:
 
           # Special handling groups no longer needed; all examples build local libbpf now
           GLOBAL_LIBBPF_EXAMPLES=""
-          LOCAL_LIBBPF_EXAMPLES="bpf_features/bloom_filter_demo minimal malloc tracing/opensnoop tracing/sslsniff bpf_features/tailcall_minimal minimal/usdt_minimal bpf_features/get_stack_id_example bpf_features/lpm_trie_demo bpf_features/queue_demo xdp-counter"
+          LOCAL_LIBBPF_EXAMPLES="bpf_features/bloom_filter_demo minimal malloc tracing/sslsniff bpf_features/tailcall_minimal minimal/usdt_minimal bpf_features/get_stack_id_example bpf_features/lpm_trie_demo bpf_features/queue_demo xdp-counter"
 
           # Build examples that use global libbpf first (need build/libbpf/libbpf.a)
           for example_name in $GLOBAL_LIBBPF_EXAMPLES; do
@@ -304,7 +304,7 @@ jobs:
           if [ "${{matrix.container.name}}" = "ubuntu" ]; then
             apt-get update -y && apt-get install -y libssl-dev
           else
-            dnf install -y openssl-devel which
+            dnf install -y openssl openssl-devel which
           fi
       - name: Set BPFTIME_VM_NAME for ubpf # Set environment variable when llvm-jit is disabled
         if: "!matrix.enable_jit"

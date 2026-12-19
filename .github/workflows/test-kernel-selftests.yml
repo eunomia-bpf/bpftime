@@ -72,13 +72,35 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/linux
-          key: linux-selftests-${{ env.KERNEL_TAG }}-${{ steps.host-kernel.outputs.rel }}-v1
+          key: linux-selftests-${{ env.KERNEL_TAG }}-${{ steps.host-kernel.outputs.rel }}-v2
       - name: Fetch and build Linux v6.6 test_progs, test_maps, and bench
         if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none \
             https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
           KS="$RUNNER_TEMP/linux/tools/testing/selftests/bpf"
+          # v6.6 pyperf180 crashes clang 18's BPF backend ("Branch target out of
+          # insn range"). Backport the upstream stable fix (torvalds/linux
+          # 100888fb6d8a, shipped in linux-6.6.y): cap the loop unroll count for
+          # BPF cpu versions below v4, whose 16-bit branch offsets are the limit.
+          python3 - "$KS/progs/pyperf180.c" <<'PY'
+          import pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text()
+          if "UNROLL_COUNT" not in text:
+              guard = (
+                  "#ifdef __BPF_CPU_VERSION__\n"
+                  "#if __BPF_CPU_VERSION__ < 4\n"
+                  "#define UNROLL_COUNT 90\n"
+                  "#endif\n"
+                  "#elif __clang_major__ == 18\n"
+                  "#define UNROLL_COUNT 90\n"
+                  "#endif\n\n"
+              )
+              path.write_text(
+                  text.replace('#include "pyperf.h"',
+                               guard + '#include "pyperf.h"', 1))
+          PY
           KB="$RUNNER_TEMP/linux-build"
           mkdir -p "$KS/tools/build/bpftool" "$KS/tools/sbin"
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4

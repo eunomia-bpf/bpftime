@@ -15,6 +15,34 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-18: remove `runtime/extension/`; the userspace XDP context header moves to `example/xdp-counter/`** (#1402).
+
+  > 实验性质的 XDP 扩展放进 example.
+
+  - **Directory removal, no new flags**: `runtime/extension/userspace_xdp.h` moves to `example/xdp-counter/userspace_xdp.h` with `git mv` rename history, and `runtime/extension/extension_helper.cpp` is deleted; `runtime/CMakeLists.txt` no longer compiles the extension translation unit, and no CMake option, environment variable, or configuration flag is added.
+  - **Behavior preserved, XDP helpers stay in the runtime**: the two generic userspace function (ufunc) helpers (IDs 1000 and 1001, used by `example/hotpatch/redis`) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The XDP helpers `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` stay in `runtime/src/bpf_helper.cpp`, and the userspace `xdp_md` layout becomes a file-local struct next to them, byte-identical to `example/xdp-counter/userspace_xdp.h`.
+  - **Example ownership**: only the context header sits next to the userspace XDP example that documents the layout. No unbuilt copy of the ufunc helper group is kept, because the runtime still registers it (unlike the io_uring helpers moved in #1209, which the runtime no longer registers). After the change `runtime/` contains no `extension/` directory.
+
+- **2026-12-19: move the `runtime/object/` ELF loader out of `runtime/`, not into a new top-level directory** (#1405).
+
+  > runtime/object/ ELF 对象加载器（3 文件，285 行）... 这个也拆出去
+  >
+  > 这个不要 top level，你看看放在哪里合适。
+
+  - **Extraction without a new top-level directory**: the three ELF loader files (`CMakeLists.txt`, `bpf_object.cpp`, `bpftime_object.hpp`) leave `runtime/` per the "拆出去" instruction, while the 2026-12-15 rule forbidding new top-level files and directories and the "这个不要 top level" instruction rule out a top-level destination. The precise parent was left to the implementer ("你看看放在哪里合适"); this PR places the loader at `tools/object/`, an existing top-level directory that already holds its userspace consumers (`bpftimetool`, the CLI, and the AOT tool).
+  - **Wiring moves with it, no new flags**: `tools/CMakeLists.txt` adds `object/` under the existing `BPFTIME_BUILD_WITH_LIBBPF` gate before its other subdirectories and `runtime/CMakeLists.txt` no longer includes it; the relative build-interface include paths gain one depth level and resolve to the same absolute directories. The `bpftime-object` target name, its public include directory, and every consumer link line are unchanged, and no CMake option, environment variable, or flag is added.
+
+- **2026-12-19: never delete or trim the full `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp`** (#1238, #1244, #1404).
+
+  > 不需要删掉 helper id 表格。你可以开一个 issue 追踪哪些值得实现，哪些无意义。
+  >
+  > — #1238, 2026-12-16 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1238#issuecomment-7764915647))
+
+  > 我是不是说过禁止删掉这个表格，comment 和 decisiton 都记录进去。
+  >
+  > — #1404, 2026-12-19 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1404#issuecomment-7861685515))
+
+  Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
 - **2026-12-18: all BPF print helpers publish into a ring buffer; host input and output is never polluted** (#253, fixes #157; supersedes the 2024 request in this pull request to keep `bpf_trace_printk` printing to stdout).
 

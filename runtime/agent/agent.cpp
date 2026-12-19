@@ -38,9 +38,9 @@ typedef int gboolean;
 #include <cstdint>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <link.h>
 #include <sys/mman.h>
 #ifdef __linux__
+#include <link.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "bpftime_agent_ipc.hpp"
@@ -177,11 +177,11 @@ static agent_control_fn_t find_other_loaded_agent_control()
 		return sym;
 	}
 
+#ifdef __linux__
 	Dl_info self_info {};
 	const char *self_name = nullptr;
-	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0) {
+	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0)
 		self_name = self_info.dli_fname;
-	}
 	struct FindCtx {
 		const char *self_name;
 		agent_control_fn_t found;
@@ -211,6 +211,10 @@ static agent_control_fn_t find_other_loaded_agent_control()
 		&ctx);
 
 	return ctx.found;
+#else
+	// Darwin has no dl_iterate_phdr; the RTLD_NEXT dlsym probe above suffices.
+	return nullptr;
+#endif
 }
 
 #ifdef __linux__
@@ -469,6 +473,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 				    gboolean *stay_resident);
 extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident);
 
+#ifdef __linux__
 static void initialize_preloaded_agent()
 {
 	int stay_resident = 0;
@@ -506,6 +511,7 @@ extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
 	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
 		    stack_end);
 }
+#endif
 // Simple "k=v" pairs separated by ';', space or tab. Each pair is split at
 // the first '=' and passed to the callback in original order; a callback
 // returning false stops the iteration.
@@ -666,6 +672,10 @@ make_attach_private_data(const std::string_view &sv, int &err)
 	return priv_data;
 }
 
+#ifdef __APPLE__
+static bool darwin_shm_ready() noexcept;
+#endif
+
 static void bpftime_agent_main_impl(const gchar *data,
 				    gboolean *stay_resident)
 {
@@ -760,6 +770,15 @@ static void bpftime_agent_main_impl(const gchar *data,
 			return init_fail();
 		// Report a missing session instead of failing silently in the
 		// open_only constructor.
+#ifdef __APPLE__
+		// Boost.Interprocess keeps the Darwin session under
+		// /tmp/boost_interprocess, not in POSIX shared memory.
+		if (!darwin_shm_ready()) {
+			SPDLOG_ERROR("Unable to initialize shared memory {}",
+				     get_global_shm_name());
+			return init_fail();
+		}
+#else
 		if (int probe_fd = shm_open(get_global_shm_name(), O_RDONLY, 0);
 		    probe_fd >= 0) {
 			close(probe_fd);
@@ -768,6 +787,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 				     get_global_shm_name(), errno);
 			return init_fail();
 		}
+#endif
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
@@ -928,6 +948,37 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 	install_agent_bootstrap_logger();
 	return configure_rocm_profiler(version, client, initialize_rocm_agent,
 				       finalize_rocm_agent);
+}
+#endif
+
+#ifdef __APPLE__
+// Darwin has no __libc_start_main; dyld runs this constructor. It stays inert
+// without a SHM session: one stack-only, access() of the
+// Boost.Interprocess path, no heap, thread or lock.
+static bool darwin_shm_ready() noexcept
+{
+	char path[320];
+	const char *name = get_global_shm_name();
+	bool ready = false;
+	if (name != nullptr && name[0] != '\0') {
+		int n = snprintf(path, sizeof(path),
+				 "/tmp/boost_interprocess/%s", name);
+		ready = n > 0 && static_cast<size_t>(n) < sizeof(path) &&
+			access(path, F_OK) == 0;
+	}
+	return ready;
+}
+
+__attribute__((constructor)) static void
+bpftime_darwin_agent_entry() noexcept
+{
+	if (agent::should_skip_agent_process() || !darwin_shm_ready())
+		return;
+	int stay_resident = 0;
+	injected_with_frida = false;
+	// On success bpftime_agent_main_impl() registers the single
+	// quiesce_agent_for_process_exit() atexit callback.
+	bpftime_agent_main_impl("", &stay_resident);
 }
 #endif
 

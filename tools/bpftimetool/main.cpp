@@ -1,31 +1,24 @@
 #include "arguments.hpp"
-#include <cstdlib>
-#include <iostream>
-#include <cstdio>
-#include <memory>
-#include <bpftime_shm.hpp>
-#include <ostream>
-#include <stdlib.h>
-#include <signal.h>
 #include <cerrno>
-#include <string>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
-#include <spdlog/spdlog.h>
-#include <spdlog/cfg/env.h>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <signal.h>
+#include <string>
 #include <variant>
 #include <vector>
+#include <spdlog/spdlog.h>
+#include <spdlog/cfg/env.h>
+#include <bpftime_logger.hpp>
+#include <bpftime_shm.hpp>
+#include <bpftime_shm_internal.hpp>
+#include <boost/interprocess/exceptions.hpp>
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
-#include "bpftime_shm.hpp"
 #include "bpf_attach_ctx.hpp"
-#include <bpftime_shm_internal.hpp>
-#include <fstream>
-#include <time.h>
-#include <iostream>
-#include <chrono>
-#include <thread>
-#include <bpftime_logger.hpp>
-#include <boost/interprocess/exceptions.hpp>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <nv_attach_impl.hpp>
 #include <nv_attach_private_data.hpp>
@@ -66,42 +59,32 @@ static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 	}
 }
 
-static int run_ebpf_and_measure(bpftime_prog &prog,
-				std::vector<uint8_t> &data_in, int repeat_N)
+// Load the whole input file, keeping the original per-step diagnostics.
+static bool read_input_file(const std::string &path,
+			    std::vector<uint8_t> &data)
 {
-	if (repeat_N <= 0) {
-		std::cerr << "Invalid repeat count " << repeat_N << std::endl;
-		return 1;
+	std::error_code ec;
+	if (std::filesystem::is_directory(path, ec)) {
+		cerr << "Data in file is a directory" << endl;
+		return false;
 	}
-	// Test the program
-	uint64_t return_val = 0;
-	void *memory = data_in.data();
-	size_t memory_size = data_in.size();
-
-	// Start timer
-	auto start = std::chrono::steady_clock::now();
-
-	// Run the program
-	for (int i = 0; i < repeat_N; i++) {
-		if (prog.bpftime_prog_exec(memory, memory_size, &return_val) < 0) {
-			std::cerr << "Failed to execute eBPF program" << std::endl;
-			return 1;
-		}
+	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs.is_open()) {
+		cerr << "Unable to open data in file" << endl;
+		return false;
 	}
-
-	// End timer
-	auto end = std::chrono::steady_clock::now();
-
-	// Calculate average time in ns
-	auto time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-			       end - start)
-			       .count() /
-		       repeat_N;
-
-	std::cout << "Time taken: " << time_ns << " ns" << std::endl;
-	std::cout << "Return value: " << return_val << std::endl;
-
-	return 0;
+	std::streamsize size = ifs.tellg();
+	if (size < 0) {
+		cerr << "Unable to determine size of data in file" << endl;
+		return false;
+	}
+	ifs.seekg(0, std::ios::beg);
+	data.resize(size);
+	if (size > 0 && !ifs.read((char *)data.data(), size)) {
+		cerr << "Unable to read data in file" << endl;
+		return false;
+	}
+	return true;
 }
 
 int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
@@ -112,28 +95,8 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 	cout << "Repeat N: " << repeat_N << " with run type " << run_type
 	     << endl;
 	std::vector<uint8_t> data_in;
-	std::error_code ec;
-	if (std::filesystem::is_directory(data_in_file, ec)) {
-		cerr << "Data in file is a directory" << endl;
+	if (!read_input_file(data_in_file, data_in)) {
 		return 1;
-	}
-	std::ifstream ifs(data_in_file, std::ios::binary | std::ios::ate);
-	if (!ifs.is_open()) {
-		cerr << "Unable to open data in file" << endl;
-		return 1;
-	}
-	std::streamsize size = ifs.tellg();
-	if (size < 0) {
-		cerr << "Unable to determine size of data in file" << endl;
-		return 1;
-	}
-	ifs.seekg(0, std::ios::beg);
-	if (size > 0) {
-		data_in.resize(size);
-		if (!ifs.read((char *)data_in.data(), size)) {
-			cerr << "Unable to read data in file" << endl;
-			return 1;
-		}
 	}
 	if (!open_existing_global_shm()) {
 		return 1;
@@ -180,7 +143,26 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 			     << " mode" << endl;
 			return 1;
 		}
-		return run_ebpf_and_measure(new_prog, data_in, repeat_N);
+		if (repeat_N <= 0) {
+			std::cerr << "Invalid repeat count " << repeat_N << std::endl;
+			return 1;
+		}
+		uint64_t return_val = 0;
+		auto start = std::chrono::steady_clock::now();
+		for (int i = 0; i < repeat_N; i++) {
+			if (new_prog.bpftime_prog_exec(data_in.data(), data_in.size(),
+						       &return_val) < 0) {
+				std::cerr << "Failed to execute eBPF program" << std::endl;
+				return 1;
+			}
+		}
+		auto time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				       std::chrono::steady_clock::now() - start)
+				       .count() /
+			       repeat_N;
+		std::cout << "Time taken: " << time_ns << " ns" << std::endl;
+		std::cout << "Return value: " << return_val << std::endl;
+		return 0;
 	}
 	cerr << "Invalid id " << id << " not a bpf program" << endl;
 	return 1;

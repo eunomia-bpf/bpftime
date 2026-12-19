@@ -13,13 +13,19 @@
 // command schema independent of the runtime also permits CUDA argument tests
 // on machines without CUDA.
 struct tool_arguments {
+	static argparse::ArgumentParser make_parser(const char *name)
+	{
+		return argparse::ArgumentParser(
+			name, "", argparse::default_arguments::help);
+	}
+
 	argparse::ArgumentParser program;
-	argparse::ArgumentParser load{"load", "", argparse::default_arguments::help};
-	argparse::ArgumentParser export_cmd{"export", "", argparse::default_arguments::help};
-	argparse::ArgumentParser import_cmd{"import", "", argparse::default_arguments::help};
-	argparse::ArgumentParser remove{"remove", "", argparse::default_arguments::help};
-	argparse::ArgumentParser run{"run", "", argparse::default_arguments::help};
-	argparse::ArgumentParser cuda{"run-on-cuda", "", argparse::default_arguments::help};
+	argparse::ArgumentParser load = make_parser("load");
+	argparse::ArgumentParser export_cmd = make_parser("export");
+	argparse::ArgumentParser import_cmd = make_parser("import");
+	argparse::ArgumentParser remove = make_parser("remove");
+	argparse::ArgumentParser run = make_parser("run");
+	argparse::ArgumentParser cuda = make_parser("run-on-cuda");
 	std::string error;
 
 	tool_arguments(const tool_arguments &) = delete;
@@ -62,7 +68,7 @@ struct tool_arguments {
 	}
 
 	explicit tool_arguments(const char *name, bool enable_cuda = false)
-		: program(name, "", argparse::default_arguments::help)
+		: program(make_parser(name))
 	{
 		program.add_description("Inspect and manage userspace eBPF objects");
 		load.add_argument("fd").action(integer("fd", 0));
@@ -79,11 +85,8 @@ struct tool_arguments {
 		run.add_argument("--repeat").action(integer("repeat", 1));
 		run.add_argument("--type").choices("JIT", "AOT", "INTERPRET");
 		run.add_epilog("Legacy syntax: run <id> <data_file> [repeat N] [type RUN_TYPE]");
-		program.add_subparser(load);
-		program.add_subparser(export_cmd);
-		program.add_subparser(import_cmd);
-		program.add_subparser(remove);
-		program.add_subparser(run);
+		for (auto *sub : { &load, &export_cmd, &import_cmd, &remove, &run })
+			program.add_subparser(*sub);
 		if (enable_cuda) {
 			cuda.add_argument("program");
 			cuda.add_argument("count").nargs(0, 1).action(integer("count", 1));

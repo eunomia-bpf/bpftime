@@ -148,9 +148,9 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
 		return fn(static_cast<perf_event_array_kernel_user_impl *>(
 			get_ptr()));
+#endif
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		return fn(static_cast<prog_array_map_impl *>(get_ptr()));
-#endif
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
@@ -202,7 +202,7 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 				 ->getncpu();
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		result *= this->attr.gpu_thread_count;
+		result *= get_gpu_map_max_thread_count();
 		SPDLOG_DEBUG(
 			"Value size of BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP/HOST is {}",
 			result);
@@ -668,6 +668,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			shm_init_ctx(memory), static_cast<shm_map_slot>(id), 4, 4,
 			sysconf(_SC_NPROCESSORS_ONLN),
 			attr.kernel_bpf_map_id);
+#endif
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		if (key_size != 4 || value_size != 4)
 			return -EINVAL;
@@ -679,7 +680,6 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			return -EINVAL;
 		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
-#endif
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
 		// inner fd is stored as a uint32; reject mismatched value_size so
 		// the syscall memcpy path can never over-read/truncate (M13 follow-up).
@@ -862,17 +862,6 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 			SPDLOG_ERROR("[map_free] Unsupported map type: {}",
 				     (int)type);
 	};
-#if !defined(BPFTIME_BUILD_WITH_LIBBPF)
-	// The STACK_TRACE destroy case was historically compiled only with
-	// libbpf support. Without it, keep that eligibility and run the
-	// extension-table/default path instead of destroying the impl here.
-	if (type == bpf_map_type::BPF_MAP_TYPE_STACK_TRACE) {
-		run_default_free();
-		map_impl_ptr = nullptr;
-		map_refcnt_ptr = nullptr;
-		return;
-	}
-#endif
 	visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return impl; },
 		[&](auto *map_impl) { memory.destroy_ptr(map_impl); },

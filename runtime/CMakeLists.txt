@@ -77,7 +77,6 @@ set(sources
   src/bpf_map/userspace/stack_trace_map.cpp
 
   src/bpf_map/userspace/lpm_trie_map.cpp
-  extension/extension_helper.cpp
 )
 
 if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
@@ -291,10 +290,6 @@ endif()
 message(DEBUG "Successfully added all dependencies and linked against them.")
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-
-if(BPFTIME_BUILD_WITH_LIBBPF)
-  add_subdirectory(object)
-endif()
 
 add_subdirectory(agent)
 

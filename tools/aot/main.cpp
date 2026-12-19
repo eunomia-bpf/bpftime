@@ -9,18 +9,13 @@
 #include <argparse/argparse.hpp>
 #include <cstdarg>
 #include <cstdint>
-#include <cassert>
 #include <cstdio>
-#include <fcntl.h>
 #include <filesystem>
-#include <iostream>
-#include <libelf.h>
-#include <string>
-#include <unistd.h>
-#include <bpf/libbpf.h>
 #include <fstream>
+#include <iostream>
+#include <string>
+#include <bpf/libbpf.h>
 #include <bpftime_shm_internal.hpp>
-#include <cassert>
 #include <cstddef>
 #include <variant>
 #include <vector>
@@ -39,9 +34,7 @@ extern "C" int _libbpf_print(libbpf_print_level level, const char *fmt,
 		out.pop_back();
 	if (level == LIBBPF_WARN) {
 		SPDLOG_WARN("{}", out);
-	} else if (level == LIBBPF_INFO) {
-		SPDLOG_INFO("{}", out);
-	} else if (level == LIBBPF_DEBUG) {
+	} else if (level == LIBBPF_INFO || level == LIBBPF_DEBUG) {
 		SPDLOG_INFO("{}", out);
 	}
 	return ret;
@@ -63,6 +56,53 @@ static void register_all_empty_helpers(bpftime::bpftime_prog &prog)
 	}
 }
 
+// Read a whole file, returning false (after logging) on any open/read error.
+static bool read_file_bytes(const std::filesystem::path &path,
+			    const char *what, std::vector<uint8_t> &out)
+{
+	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs.is_open()) {
+		SPDLOG_ERROR("Unable to open {}", what);
+		return false;
+	}
+	std::streamsize size = ifs.tellg();
+	ifs.seekg(0, std::ios::beg);
+	out.resize(size);
+	if (!ifs.read((char *)out.data(), size)) {
+		SPDLOG_ERROR("Unable to read {}", what);
+		return false;
+	}
+	return true;
+}
+
+// Attach the standard helper groups, load the program and run the AOT compile.
+// Returns an empty vector on failure; the caller turns that into exit code 1.
+static std::vector<uint8_t> compile_aot(bpftime::bpftime_prog &prog,
+					const char *name)
+{
+	register_all_empty_helpers(prog);
+	prog.bpftime_prog_load(true);
+	auto vm = prog.get_vm();
+	if (!vm || !vm->vm_instance) {
+		SPDLOG_ERROR("Failed to create VM instance for {}", name);
+		return {};
+	}
+	auto result = vm->vm_instance->do_aot_compile(emit_llvm_ir);
+	if (result.empty())
+		SPDLOG_ERROR("Failed to AOT compile program {}", name);
+	return result;
+}
+
+static void write_aot_object(const std::filesystem::path &output,
+			     const std::string &name,
+			     const std::vector<uint8_t> &result)
+{
+	auto out_path = output / (name + ".o");
+	std::ofstream ofs(out_path, std::ios::binary);
+	ofs.write((const char *)result.data(), result.size());
+	SPDLOG_INFO("Program {} written to {}", name, out_path.c_str());
+}
+
 static int build_ebpf_program(const std::string &ebpf_elf,
 			      const std::filesystem::path &output)
 {
@@ -76,27 +116,15 @@ static int build_ebpf_program(const std::string &ebpf_elf,
 	bpf_program *prog;
 	bpf_object__for_each_program(prog, elf.get())
 	{
-		auto name = bpf_program__name(prog);
+		const char *name = bpf_program__name(prog);
 		SPDLOG_INFO("Processing program {}", name);
 		bpftime::bpftime_prog bpftime_prog(
 			(const ebpf_inst *)bpf_program__insns(prog),
 			bpf_program__insn_cnt(prog), name);
-		register_all_empty_helpers(bpftime_prog);
-		bpftime_prog.bpftime_prog_load(true);
-		auto vm = bpftime_prog.get_vm();
-		if (!vm || !vm->vm_instance) {
-			SPDLOG_ERROR("Failed to create VM instance for {}", name);
+		auto result = compile_aot(bpftime_prog, name);
+		if (result.empty())
 			return 1;
-		}
-		auto result = vm->vm_instance->do_aot_compile(emit_llvm_ir);
-		if (result.empty()) {
-			SPDLOG_ERROR("Failed to AOT compile program {}", name);
-			return 1;
-		}
-		auto out_path = output / (std::string(name) + ".o");
-		std::ofstream ofs(out_path, std::ios::binary);
-		ofs.write((const char *)result.data(), result.size());
-		SPDLOG_INFO("Program {} written to {}", name, out_path.c_str());
+		write_aot_object(output, name, result);
 	}
 	return 0;
 }
@@ -114,25 +142,10 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 			auto new_prog = bpftime_prog(prog.insns.data(),
 						     prog.insns.size(),
 						     prog.name.c_str());
-			register_all_empty_helpers(new_prog);
-			new_prog.bpftime_prog_load(true);
-			auto vm = new_prog.get_vm();
-			if (!vm || !vm->vm_instance) {
-				SPDLOG_ERROR("Failed to create VM instance for {}",
-					     prog.name.c_str());
+			auto result = compile_aot(new_prog, prog.name.c_str());
+			if (result.empty())
 				return 1;
-			}
-			auto result =
-				vm->vm_instance->do_aot_compile(emit_llvm_ir);
-			if (result.empty()) {
-				SPDLOG_ERROR("Failed to AOT compile program {}",
-					     prog.name.c_str());
-				return 1;
-			}
-			auto out_path = output /
-					(std::string(prog.name.c_str()) + ".o");
-			std::ofstream ofs(out_path, std::ios::binary);
-			ofs.write((const char *)result.data(), result.size());
+			write_aot_object(output, prog.name.c_str(), result);
 			// update the aot_insns in share memory
 			prog.aot_insns.resize(result.size());
 			std::copy(result.begin(), result.end(),
@@ -146,19 +159,9 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 static int load_ebpf_program(const std::filesystem::path &elf, int id)
 {
 	using namespace bpftime;
-	// read the file
-	std::ifstream ifs(elf, std::ios::binary | std::ios::ate);
-	if (!ifs.is_open()) {
-		SPDLOG_ERROR("Unable to open ELF file");
+	std::vector<uint8_t> file_buf;
+	if (!read_file_bytes(elf, "ELF file", file_buf))
 		return 1;
-	}
-	std::streamsize size = ifs.tellg();
-	ifs.seekg(0, std::ios::beg);
-	std::vector<uint8_t> file_buf(size);
-	if (!ifs.read((char *)file_buf.data(), size)) {
-		SPDLOG_ERROR("Unable to read ELF");
-		return 1;
-	}
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
@@ -175,44 +178,23 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 		std::copy(file_buf.begin(), file_buf.end(),
 			  prog.aot_insns.begin());
 		return 0;
-	} else {
-		SPDLOG_ERROR("Invalid id {} not a bpf program", id);
-		return 1;
 	}
+	SPDLOG_ERROR("Invalid id {} not a bpf program", id);
+	return 1;
 }
 
 static int run_ebpf_program(const std::filesystem::path &elf,
 			    std::optional<std::string> memory)
 {
-	// read the file
-	std::ifstream ifs(elf, std::ios::binary | std::ios::ate);
-	if (!ifs.is_open()) {
-		SPDLOG_ERROR("Unable to open ELF file");
+	std::vector<uint8_t> file_buf;
+	if (!read_file_bytes(elf, "ELF file", file_buf))
 		return 1;
-	}
-	std::streamsize size = ifs.tellg();
-	ifs.seekg(0, std::ios::beg);
-	std::vector<uint8_t> file_buf(size);
-	if (!ifs.read((char *)file_buf.data(), size)) {
-		SPDLOG_ERROR("Unable to read ELF");
-		return 1;
-	}
 	std::vector<uint8_t> mem;
-	if (memory.has_value()) {
-		std::ifstream ifs(*memory, std::ios::binary | std::ios::ate);
-		if (!ifs.is_open()) {
-			SPDLOG_ERROR("Unable to open memory file");
-			return 1;
-		}
-		std::streamsize size = ifs.tellg();
-		ifs.seekg(0, std::ios::beg);
-		mem.resize(size);
-		if (!ifs.read((char *)mem.data(), size)) {
-			SPDLOG_ERROR("Unable to read memory");
-			return 1;
-		}
-		SPDLOG_INFO("Memory size: {}", size);
-	}
+	if (memory.has_value() &&
+	    !read_file_bytes(*memory, "memory file", mem))
+		return 1;
+	if (memory.has_value())
+		SPDLOG_INFO("Memory size: {}", mem.size());
 
 	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);
 	bpftime_set_runtime_config(bpftime::construct_runtime_config_from_env());
@@ -237,6 +219,18 @@ static int run_ebpf_program(const std::filesystem::path &elf,
 	return 0;
 }
 
+// Shared -o/--output and -e/--emit_llvm options for the build/compile commands.
+static void add_output_and_emit_args(argparse::ArgumentParser &command)
+{
+	command.add_argument("-o", "--output")
+		.default_value(".")
+		.help("Output directory (There might be multiple output files for a single input)");
+	command.add_argument("-e", "--emit_llvm")
+		.default_value(false)
+		.implicit_value(true)
+		.help("Emit LLVM IR for the eBPF program");
+}
+
 int main(int argc, const char **argv)
 {
 	// Resolve the log destination before anything else logs: until this
@@ -254,15 +248,9 @@ int main(int argc, const char **argv)
 	build_command.add_description(
 		"Build native ELF(s) from eBPF ELF Object."
 		"Each program in the eBPF ELF object will be built into a single native ELF");
-	build_command.add_argument("-o", "--output")
-		.default_value(".")
-		.help("Output directory (There might be multiple output files for a single input)");
 	build_command.add_argument("EBPF_ELF")
 		.help("Path to an eBPF ELF executable");
-	build_command.add_argument("-e", "--emit_llvm")
-		.default_value(false)
-		.implicit_value(true)
-		.help("Emit LLVM IR for the eBPF program");
+	add_output_and_emit_args(build_command);
 
 	argparse::ArgumentParser run_command("run");
 	run_command.add_description("Run an native eBPF program");
@@ -274,13 +262,7 @@ int main(int argc, const char **argv)
 	argparse::ArgumentParser compile_command("compile");
 	compile_command.add_description(
 		"Compile the eBPF program loaded in shared memory");
-	compile_command.add_argument("-o", "--output")
-		.default_value(".")
-		.help("Output directory (There might be multiple output files for a single input)");
-	compile_command.add_argument("-e", "--emit_llvm")
-		.default_value(false)
-		.implicit_value(true)
-		.help("Emit LLVM IR for the eBPF program");
+	add_output_and_emit_args(compile_command);
 
 	argparse::ArgumentParser load_command("load");
 	load_command.add_description(
@@ -312,14 +294,11 @@ int main(int argc, const char **argv)
 			build_command.get<std::string>("EBPF_ELF"),
 			build_command.get<std::string>("output"));
 	} else if (program.is_subcommand_used(run_command)) {
-		if (run_command.is_used("MEMORY")) {
-			return run_ebpf_program(
-				run_command.get<std::string>("PATH"),
-				run_command.get<std::string>("MEMORY"));
-		} else {
-			return run_ebpf_program(
-				run_command.get<std::string>("PATH"), {});
-		}
+		auto memory = run_command.is_used("MEMORY") ?
+				      std::make_optional(run_command.get<std::string>("MEMORY")) :
+				      std::nullopt;
+		return run_ebpf_program(run_command.get<std::string>("PATH"),
+					std::move(memory));
 	} else if (program.is_subcommand_used(compile_command)) {
 		emit_llvm_ir = compile_command.get<bool>("emit_llvm");
 		return compile_ebpf_program(

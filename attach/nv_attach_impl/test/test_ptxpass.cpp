@@ -1,6 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "ptxpass/core.hpp"
 #include <memory>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <spdlog/logger.h>
@@ -19,12 +20,15 @@
 
 using namespace ptxpass;
 
-static inline runtime_input::RuntimeInput
+static inline std::optional<runtime_input::RuntimeInput>
 pass_runtime_input_from_string(const std::string &str)
 {
 	using namespace runtime_input;
+	auto input_json =
+		nlohmann::json::parse(str.begin(), str.end(), nullptr, false);
+	if (input_json.is_discarded() || !input_json.is_object())
+		return std::nullopt;
 	RuntimeInput runtime_input;
-	auto input_json = nlohmann::json::parse(str);
 	from_json(input_json, runtime_input);
 	return runtime_input;
 }
@@ -91,14 +95,18 @@ TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
   "to_patch_kernel": "test_kernel"
 })";
 		auto input = pass_runtime_input_from_string(json_input);
-		REQUIRE(input.full_ptx == ".version 7.0\n.target sm_60\n");
-		REQUIRE(input.to_patch_kernel == "test_kernel");
+		REQUIRE(input.has_value());
+		REQUIRE(input->full_ptx == ".version 7.0\n.target sm_60\n");
+		REQUIRE(input->to_patch_kernel == "test_kernel");
 	}
 
 	SECTION("Invalid JSON returns false")
 	{
 		std::string invalid_json = "not json at all";
-		REQUIRE_THROWS(pass_runtime_input_from_string(invalid_json));
+		REQUIRE_FALSE(
+			pass_runtime_input_from_string(invalid_json).has_value());
+		REQUIRE_FALSE(
+			pass_runtime_request_from_string(invalid_json).has_value());
 	}
 }
 
@@ -244,7 +252,13 @@ TEST_CASE("find_kernel_body locates kernel boundaries", "[ptxpass_core]")
 }
 
 #if defined(__linux__)
-static int run_missing_kernel_pass(const char *path)
+// Runs one pass on ptx in a child process and returns the wait status. The
+// child exits 0 when the pass leaves the PTX unchanged and 1 when it changes
+// it; when out_path is given it also writes the output PTX there.
+static int run_pass_in_child(const char *path, const std::string &ptx,
+			     const char *kernel,
+			     const std::vector<uint64_t> &words,
+			     const char *out_path = nullptr)
 {
 	pid_t pid = fork();
 	if (pid != 0) {
@@ -268,19 +282,22 @@ static int run_missing_kernel_pass(const char *path)
 		_exit(3);
 
 	ptxpass::runtime_request::RuntimeRequest request;
-	request.input.full_ptx = MINIMAL_PTX;
-	request.input.to_patch_kernel = "missing_kernel";
-	request.set_ebpf_instructions({ UINT64_MAX });
+	request.input.full_ptx = ptx;
+	request.input.to_patch_kernel = kernel;
+	request.set_ebpf_instructions(words);
 	nlohmann::json input = request;
-	char output[4096] = {};
-	const int output_size = static_cast<int>(sizeof(output));
-	if (process_input(input.dump().c_str(), output_size, output) !=
-	    ptxpass::ExitCode::Success)
+	std::vector<char> output(1 << 20);
+	if (process_input(input.dump().c_str(), static_cast<int>(output.size()),
+			  output.data()) != ptxpass::ExitCode::Success)
 		_exit(4);
+	auto response_json = nlohmann::json::parse(output, nullptr, false);
+	if (response_json.is_discarded() || !response_json.is_object())
+		_exit(5);
 	auto response =
-		nlohmann::json::parse(output)
-			.get<ptxpass::runtime_response::RuntimeResponse>();
-	_exit(response.modified || response.output_ptx != MINIMAL_PTX);
+		response_json.get<ptxpass::runtime_response::RuntimeResponse>();
+	if (out_path != nullptr)
+		std::ofstream(out_path) << response.output_ptx;
+	_exit(response.modified || response.output_ptx != ptx);
 }
 
 TEST_CASE("PTX passes skip eBPF compilation for missing kernels", "[ptxpass]")
@@ -288,7 +305,8 @@ TEST_CASE("PTX passes skip eBPF compilation for missing kernels", "[ptxpass]")
 	for (const char *path :
 	     { BPFTIME_KPROBE_ENTRY_PASS, BPFTIME_KRETPROBE_PASS }) {
 		CAPTURE(path);
-		int status = run_missing_kernel_pass(path);
+		int status = run_pass_in_child(
+			path, MINIMAL_PTX, "missing_kernel", { UINT64_MAX });
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}
@@ -528,3 +546,96 @@ TEST_CASE("register guard instruments a function whose signature has parameters"
 	REQUIRE(out.find("ld.local.u64 %rd1, [%rd_ptx_instr_addr];") !=
 		std::string::npos);
 }
+
+TEST_CASE("ebpf_reads_register_before_write follows eBPF data flow",
+	  "[ptxpass_core]")
+{
+	// r0 = 0; exit
+	REQUIRE_FALSE(ebpf_reads_register_before_write(
+		{ 0x00000000000000b7ULL, 0x0000000000000095ULL }, 1));
+	// r0 = *(u8 *)(r1 + 0); exit
+	REQUIRE(ebpf_reads_register_before_write(
+		{ 0x0000000000001071ULL, 0x0000000000000095ULL }, 1));
+	// r1 = 7; r0 = r1; exit: r1 is written before it is read
+	REQUIRE_FALSE(ebpf_reads_register_before_write(
+		{ 0x00000007000001b7ULL, 0x00000000000010bfULL,
+		  0x0000000000000095ULL },
+		1));
+	// if r2 == 0 goto +1; r1 = 7; r0 = r1; exit: the jump skips the write
+	REQUIRE(ebpf_reads_register_before_write(
+		{ 0x0000000000010215ULL, 0x00000007000001b7ULL,
+		  0x00000000000010bfULL, 0x0000000000000095ULL },
+		1));
+	// call 1 reads r1..r5 as arguments
+	REQUIRE(ebpf_reads_register_before_write(
+		{ 0x0000000100000085ULL, 0x0000000000000095ULL }, 1));
+	// r1 = 0 (lddw, two slots); call 1; r0 = r1: the call clobbers r1
+	REQUIRE_FALSE(ebpf_reads_register_before_write(
+		{ 0x0000000000000118ULL, 0x0000000000000000ULL,
+		  0x0000000100000085ULL, 0x00000000000010bfULL,
+		  0x0000000000000095ULL },
+		1));
+	// gotol +1; exit; r0 = r1; exit: JMP32 ja takes its target from imm,
+	// so the walk must reach the read at pc 2
+	REQUIRE(ebpf_reads_register_before_write(
+		{ 0x0000000100000006ULL, 0x0000000000000095ULL,
+		  0x00000000000010bfULL, 0x0000000000000095ULL },
+		1));
+	// r0 = cmpxchg32(r1 + 0, r0, r2); r0 = 0; exit: 32-bit cmpxchg reads r0
+	REQUIRE(ebpf_reads_register_before_write({ 0x000000f1000021c3ULL,
+						   0x00000000000000b7ULL,
+						   0x0000000000000095ULL },
+						 0));
+}
+
+#if defined(__linux__)
+// Runs the memcapture pass on one ld.global line and returns the output PTX.
+static std::string run_memcapture_pass(const std::vector<uint64_t> &words)
+{
+	static const std::string ptx = R"(.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry k(.param .u64 k_param_0)
+{
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<2>;
+	ld.param.u64 	%rd1, [k_param_0];
+	ld.global.u32 	%r1, [%rd1];
+	ret;
+}
+)";
+	char path[] = "/tmp/ptxpass-memcapture-XXXXXX";
+	int fd = mkstemp(path);
+	REQUIRE(fd >= 0);
+	close(fd);
+	int status = run_pass_in_child(BPFTIME_KPROBE_MEMCAPTURE_PASS, ptx, "k",
+				       words, path);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 1);
+	std::ifstream ifs(path);
+	std::string out((std::istreambuf_iterator<char>(ifs)), {});
+	std::remove(path);
+	return out;
+}
+
+TEST_CASE(
+	"memcapture pushes the instruction text only for programs that read it",
+	"[ptxpass][memcapture]")
+{
+	SECTION("a program that never reads r1 gets no text stores")
+	{
+		auto out = run_memcapture_pass(
+			{ 0x00000000000000b7ULL, 0x0000000000000095ULL });
+		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
+		REQUIRE(out.find("st.u64") == std::string::npos);
+	}
+	SECTION("a program that reads r1 still sees the instruction text")
+	{
+		auto out = run_memcapture_pass(
+			{ 0x0000000000001071ULL, 0x0000000000000095ULL });
+		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
+		REQUIRE(out.find("st.u64") != std::string::npos);
+	}
+}
+#endif
