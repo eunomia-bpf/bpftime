@@ -44,7 +44,12 @@ patch_memcapture(const std::string &ptx,
 {
 	static std::regex ld_st_pattern(
 		R"(^\s*(ld|st)\.(const|global|local|param)?\.(((s|u|b)(8|16|32|64))|b128|(f(16|16x2|32|64))) +(.+), *(.+);\s*$)");
-	// no local ebpf_inst dependency here; we will pack words when needed
+	// Capture the access predicate so inactive lanes also skip the probe.
+	std::optional<std::regex> global_pattern;
+	if (ptxpass::get_env("BPFTIME_MEMCAPTURE_SITES") == "global")
+		global_pattern.emplace(
+			R"(^\s*(@!?[%\w$]+\s+)?(ld\.global|st\.global|cp\.async\.(ca|cg)\.shared(::cta)?\.global)[\w.:]*\s+.+;\s*$)");
+	std::smatch site;
 
 	std::istringstream iss(ptx);
 	std::ostringstream out_body;
@@ -59,7 +64,9 @@ patch_memcapture(const std::string &ptx,
 		ptxpass::ebpf_reads_register_before_write(ebpf_words, 1);
 	while (std::getline(iss, line)) {
 		out_body << line << '\n';
-		if (std::regex_match(line, ld_st_pattern)) {
+		if (global_pattern ?
+			    std::regex_match(line, site, *global_pattern) :
+			    std::regex_match(line, ld_st_pattern)) {
 			count++;
 			const ebpf_inst *base_insts =
 				reinterpret_cast<const ebpf_inst *>(
@@ -154,6 +161,8 @@ patch_memcapture(const std::string &ptx,
 			auto func_name = std::string("__memcapture__") +
 					 std::to_string(count);
 			out_funcs << func_ptx << "\n";
+			if (global_pattern)
+				out_body << site[1];
 			out_body << "call " << func_name << ";\n";
 		}
 	}

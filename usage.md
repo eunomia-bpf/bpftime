@@ -302,6 +302,7 @@ GPU:
 | `BPFTIME_CUDA_LATE_PTX_DIR` | `nv_attach_impl` | Directory of PTX extracted beforehand, used instead of running `cuobjdump` in the target. |
 | `BPFTIME_CUDA_DISABLE_CUOBJDUMP` | `nv_attach_impl` | `1`: never run `cuobjdump` for PTX extraction. |
 | `BPFTIME_PTXPASS_LIBRARIES` | `nv_attach_impl` | PTX pass libraries to load instead of the built-in default. |
+| `BPFTIME_MEMCAPTURE_SITES` | `ptxpass_kprobe_memcapture` | Set `global` before startup to probe only `ld.global`, `st.global` and `cp.async` global-to-shared copies, preserving their predicates. The default probes scalar loads and stores, including parameter accesses. |
 | `BPFTIME_PTX_COMPILER_LIB` | `nv_attach_impl` | Path of the PTX compiler library. |
 | `BPFTIME_SM_ARCH` | `nv_attach_utils.cpp` | GPU SM architecture (for example `sm_80`) instead of the detected one. |
 | `BPFTIME_GPU_ARRAY_GDRCOPY` | `bpftime_config.cpp` | `1`: use GDRCopy for host-side lookups in GPU array maps. |
