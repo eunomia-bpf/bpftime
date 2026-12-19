@@ -5,7 +5,7 @@
  */
 
 #include "bpf_map/userspace/per_cpu_array_map.hpp"
-#include "bpf_map/userspace/per_cpu_hash_map.hpp"
+#include "bpf_map/userspace/fix_hash_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "linux/bpf.h"
@@ -30,7 +30,6 @@
 #include <cerrno>
 #include <handler/map_handler.hpp>
 #include <bpf_map/userspace/array_map.hpp>
-#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf_map/shared/array_map_kernel_user.hpp>

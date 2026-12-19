@@ -1,6 +1,5 @@
 #include "bpf_map/userspace/array_map.hpp"
 #include "bpf_map/userspace/per_cpu_array_map.hpp"
-#include "bpf_map/userspace/per_cpu_hash_map.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "linux/bpf.h"
 #include "spdlog/spdlog.h"

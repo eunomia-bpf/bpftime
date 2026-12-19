@@ -2,7 +2,7 @@
 #define _NV_GPU_SHARED_HASH_MAP_HPP
 
 #include "bpf_map/map_common_def.hpp"
-#include "bpf_map/bpftime_hash_map.hpp"
+#include "bpf_map/userspace/fix_hash_map.hpp"
 #include "bpf_map/gpu/nv_gpu_array_map.hpp"
 #include "cuda.h"
 #include "handler/handler_manager.hpp"

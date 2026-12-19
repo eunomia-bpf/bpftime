@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Provision the pinned Rust toolchain used to build the dependency-free
+# #![no_std] runtime crate (runtime/Cargo.toml -> libbpftime_runtime_rs.a).
+#
+# Idempotent: GitHub-hosted Ubuntu/macOS runners already ship rustup, while the
+# Linux CI containers do not, so bootstrap rustup only when it is missing. The
+# minimal profile keeps the download small; the crate has zero dependencies and
+# always builds with `cargo --offline`.
+set -euo pipefail
+
+BPFTIME_RUST_VERSION="${BPFTIME_RUST_VERSION:-1.85.0}"
+
+if ! command -v rustup >/dev/null 2>&1; then
+	echo "rustup not found; bootstrapping via https://sh.rustup.rs"
+	if command -v curl >/dev/null 2>&1; then
+		curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+	else
+		wget -qO /tmp/rustup-init.sh https://sh.rustup.rs
+	fi
+	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+	rm -f /tmp/rustup-init.sh
+fi
+
+# Make the cargo bin dir available to later CI steps even when this script runs
+# in a fresh shell that has not sourced $HOME/.cargo/env.
+export PATH="$HOME/.cargo/bin:$PATH"
+
+rustup toolchain install "$BPFTIME_RUST_VERSION" --profile minimal
+rustup override set "$BPFTIME_RUST_VERSION"
+
+if [ -n "${GITHUB_PATH:-}" ]; then
+	echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+fi
+
+rustc --version
+cargo --version
