@@ -57,6 +57,7 @@
 #include "synthetic_kallsyms.hpp"
 #include <optional>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <string>
 #include <unistd.h>
 #include <regex>
@@ -86,6 +87,25 @@ namespace fmt_lib = spdlog::fmt_lib;
 
 namespace {
 thread_local unsigned int mock_disable_depth = 0;
+
+// True while a loaded program or raw tracepoint link still holds the
+// descriptor.
+bool is_deferred_ref(int fd)
+{
+	if (bpftime_is_map_referenced_by_prog(fd))
+		return true;
+	auto *manager = shm_holder.global_shared_memory.get_manager();
+	if (!manager || !bpftime_is_prog_fd(fd))
+		return false;
+	for (size_t i = 0; i < manager->size(); ++i)
+		if (auto *link = std::get_if<bpf_link_handler>(
+			    &manager->get_handler((int)i));
+		    link && link->prog_id == fd &&
+		    link->args.attach_type ==
+			    BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+			return true;
+	return false;
+}
 
 std::string resolve_uprobe_map_file(const char *name)
 {
@@ -629,22 +649,29 @@ int syscall_context::handle_close(int fd)
 		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
 		if (w.load(std::memory_order_acquire) & bit)
 			return errno = EBADF, -1;
-		if (bpftime_is_map_referenced_by_prog(fd)) {
+		if (is_deferred_ref(fd)) {
 			bpftime_local_epoll_on_fd_close(fd);
 			if (w.fetch_or(bit) & bit)
 				return errno = EBADF, -1;
 			std::atomic_thread_fence(std::memory_order_seq_cst);
-			if (bpftime_is_map_referenced_by_prog(fd) ||
-			    !(w.fetch_and(~bit) & bit))
+			if (is_deferred_ref(fd) || !(w.fetch_and(~bit) & bit))
 				return 0;
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+	int raw_target = -1;
+	if (auto *link = std::get_if<bpf_link_handler>(
+		    &shm_holder.global_shared_memory.get_handler(fd));
+	    link && link->args.attach_type ==
+			    BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+		raw_target = link->attach_target_id;
 	release_map_in_map_refs(fd);
 	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
-	if (!closing_prog)
+	if (raw_target >= 0)
+		orig_close_fn(raw_target);
+	if (!closing_prog && raw_target < 0)
 		return result;
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	for (size_t i = 0; i < deferred_map_closes.size(); ++i)
@@ -653,7 +680,7 @@ int syscall_context::handle_close(int fd)
 		     b; b &= b - 1) {
 			const int m = int((i << 6) | std::countr_zero(b));
 			const uint64_t bit = uint64_t{ 1 } << (m & 63);
-			if (!bpftime_is_map_referenced_by_prog(m) &&
+			if (!is_deferred_ref(m) &&
 			    (deferred_map_closes[i].fetch_and(~bit) & bit)) {
 				release_map_in_map_refs(m);
 				release_owned_map_fd(m);
@@ -1397,36 +1424,82 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		return id;
 	}
 	case BPF_RAW_TRACEPOINT_OPEN: {
-		// Kernel mode keeps using the kernel's raw tracepoint
-		// implementation; the emulation only serves userspace mode.
-		if (run_with_kernel)
+		// Kernel mode keeps the kernel implementation; userspace is
+		// emulated.
+		if (run_with_kernel ||
+		    resolve_system_analysis_ptregs_offset(getenv(
+			    "BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET")) == 0)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
-		const unsigned long ptregs_offset =
-			resolve_system_analysis_ptregs_offset(getenv(
-				"BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET"));
-		// An explicit "0" disables the emulation; an unset variable
-		// selects the default pt_regs offset.
-		if (ptregs_offset == 0)
+		// Copy the event name out of caller memory so an unmapped
+		// pointer fails with EFAULT like strncpy_from_user instead
+		// of dereferencing unchecked host memory. Whether the event
+		// belongs to the emulator is decided from this name before
+		// any program-fd validation, so a kernel-owned fd for any
+		// other event still reaches the native syscall unchanged.
+		char name[128] {};
+		iovec local{ name, sizeof(name) - 1 };
+		iovec remote{
+			reinterpret_cast<void *>(attr->raw_tracepoint.name),
+			sizeof(name) - 1
+		};
+		long copied = orig_syscall_fn(
+			__NR_process_vm_readv, getpid(), (long)&local, 1,
+			(long)&remote, 1, 0);
+		if (copied <= 0 ||
+		    (copied < (long)(sizeof(name) - 1) &&
+		     !memchr(name, 0, (size_t)copied)))
+			return errno = EFAULT, -1;
+		if (strcmp(name, "sys_enter") && strcmp(name, "sys_exit"))
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
-		const char *name = reinterpret_cast<const char *>(
-			(uintptr_t)attr->raw_tracepoint.name);
-		if (name == nullptr || strcmp(name, "sys_enter") != 0)
-			return orig_syscall_fn(__NR_bpf, (long)cmd,
-					       (long)(uintptr_t)attr,
-					       (long)size);
-		// Keep a regular-file backing: fstat() on the emulated handle
-		// must report S_ISREG so callers can tell it apart from a
-		// kernel anonymous-inode bpf fd (see
-		// test_system_analysis_ptregs.cpp).
-		int fd = create_unlinked_mock_fd(true);
-		SPDLOG_DEBUG(
-			"Created system-analysis raw tracepoint handle {} with pt_regs offset {}",
-			fd, ptregs_offset);
-		return fd;
+		const int prog_fd = (int)attr->raw_tracepoint.prog_fd;
+		if (!bpftime_is_prog_fd(prog_fd)) {
+			errno = orig_syscall_fn(__NR_fcntl, prog_fd,
+						F_GETFD) >= 0 ?
+					EINVAL :
+					EBADF;
+			return -1;
+		}
+		if (deferred_map_closes[(size_t)prog_fd >> 6].load(
+			    std::memory_order_acquire) &
+		    (uint64_t{ 1 } << (prog_fd & 63)))
+			return errno = EBADF, -1;
+		const auto *prog = std::get_if<bpf_prog_handler>(
+			&shm_holder.global_shared_memory.get_handler(prog_fd));
+		if (prog == nullptr ||
+		    prog->type != bpftime::bpf_prog_type::
+				   BPF_PROG_TYPE_RAW_TRACEPOINT)
+			return errno = EINVAL, -1;
+#if !defined(__x86_64__) && !defined(__aarch64__)
+		return errno = EOPNOTSUPP, -1;
+#endif
+		int fd = reserve_handle_fd(true);
+		if (fd < 0)
+			return -1;
+		int target = bpftime_add_custom_perf_event(
+			(int)bpf_event_type::BPF_TYPE_RAW_TRACEPOINT, name);
+		if (target < 0) {
+			orig_close_fn(fd);
+			return errno = -target, -1;
+		}
+		bpf_link_create_args args {
+			.prog_fd = (uint32_t)prog_fd,
+			.target_fd = (uint32_t)target,
+			.attach_type = BPF_TRACE_RAW_TP,
+			.tracing = { .cookie =
+					     attr->raw_tracepoint.cookie },
+		};
+		int result = bpftime_link_create(fd, &args);
+		if (result < 0) {
+			bpftime_close(target);
+			orig_close_fn(target);
+			orig_close_fn(fd);
+			return errno = -result, -1;
+		}
+		return result;
 	}
 	case BPF_MAP_FREEZE: {
 		if (run_with_kernel) {

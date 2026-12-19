@@ -29,6 +29,9 @@ struct bpf_link_handler {
 		// field.
 		if (args.attach_type == BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE)
 			attach_cookie = args.perf_event.bpf_cookie;
+		else if (args.attach_type ==
+			 BPFTIME_BPF_RAW_TRACEPOINT_ATTACH_TYPE)
+			attach_cookie = args.tracing.cookie;
 	}
 	bpf_link_handler(int prog_id, int attach_target_id)
 		: prog_id(prog_id), attach_target_id(attach_target_id)
