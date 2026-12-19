@@ -4,7 +4,6 @@
 #include "seccomp_bpf_compat.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
-#include <array>
 #include <barrier>
 #include <cerrno>
 #include <cstddef>
@@ -15,7 +14,20 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
+static ebpf_inst cgroup_insns[] = { { .code = 0x85, .imm = 80 },
+				    { .code = 0x95 } };
+static ino_t cgroup_v2_inode()
+{
+	std::ifstream cg("/proc/self/cgroup");
+	std::string line, path;
+	while (std::getline(cg, line))
+		if (line.starts_with("0::/"))
+			path = "/sys/fs/cgroup" + line.substr(3);
+	struct stat st;
+	return !path.empty() && stat(path.c_str(), &st) == 0 ? st.st_ino : 0;
+}
+// Denies the syscalls behind cgroup path resolution, so a warm cache that never
+// touches the filesystem is distinguishable from a cold lookup.
 static bool deny_cgroup_lookup()
 {
 	sock_filter filter[] = {
@@ -28,101 +40,72 @@ static bool deny_cgroup_lookup()
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_newfstatat, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
 #endif
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 	};
-	sock_fprog program{ static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter };
+	sock_fprog program{ static_cast<unsigned short>(sizeof(filter) /
+							sizeof(filter[0])),
+			    filter };
 	return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
 	       prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
 }
-
-// Run [cgroup-cold] alone in a fresh process to exercise first publication.
-TEST_CASE("Concurrent cold cgroup lookups publish the native ID", "[cgroup][cgroup-cold]")
+TEST_CASE("Concurrent cold cgroup lookups publish the native ID",
+	  "[cgroup][cgroup-cold]")
 {
-	std::ifstream cgroups("/proc/self/cgroup");
-	std::string line, path;
-	while (std::getline(cgroups, line))
-		if (line.starts_with("0::/"))
-			path = "/sys/fs/cgroup" + line.substr(3);
-	if (path.empty())
+	const ino_t inode = cgroup_v2_inode();
+	if (inode == 0)
 		SKIP("Concurrent positive-ID proof requires cgroup v2");
-	struct stat st {};
-	REQUIRE(stat(path.c_str(), &st) == 0);
-	REQUIRE(st.st_ino != 0);
-	ebpf_inst insns[] = { { .code = 0x85, .imm = 80 }, { .code = 0x95 } };
-	bpftime::runtime_config config;
-	bpftime::bpftime_prog prog(insns, 2, "cold_cgroup", config);
+	bpftime::bpftime_prog prog(cgroup_insns, 2, "cold_cgroup", {});
 	REQUIRE(bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
-		.add_helper_group_to_prog(&prog) == 0);
+			.add_helper_group_to_prog(&prog) == 0);
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
-	std::array<std::thread, 16> threads;
-	std::array<bool, 16> results {};
-	std::barrier start(static_cast<ptrdiff_t>(threads.size()));
-	for (size_t i = 0; i < threads.size(); ++i) {
+	std::thread threads[16];
+	bool results[16]{};
+	std::barrier start(16);
+	for (size_t i = 0; i < 16; ++i)
 		threads[i] = std::thread([&, i] {
 			start.arrive_and_wait();
 			uint64_t id = 0;
-			results[i] = prog.bpftime_prog_exec(nullptr, 0, &id) == 0 &&
-				     id == st.st_ino;
+			results[i] =
+				prog.bpftime_prog_exec(nullptr, 0, &id) == 0 &&
+				id == inode;
 		});
+	for (auto &t : threads) {
+		t.join();
+		CHECK(results[&t - threads]);
 	}
-	for (auto &thread : threads)
-		thread.join();
-	for (bool ok : results)
-		CHECK(ok);
 }
-
-TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]")
+TEST_CASE("Cgroup helper caches the process ID and resets after fork",
+	  "[cgroup]")
 {
 	const bool worker = GENERATE(false, true);
-	ebpf_inst insns[] = { { .code = 0x85, .imm = 80 }, { .code = 0x95 } };
-	bpftime::runtime_config config;
-	bpftime::bpftime_prog prog(insns, 2, "current_cgroup", config);
+	bpftime::bpftime_prog prog(cgroup_insns, 2, "current_cgroup", {});
 	REQUIRE(bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
-		.add_helper_group_to_prog(&prog) == 0);
+			.add_helper_group_to_prog(&prog) == 0);
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
-
-	std::ifstream cgroups("/proc/self/cgroup");
-	std::string line, path;
-	while (std::getline(cgroups, line))
-		if (line.starts_with("0::/"))
-			path = "/sys/fs/cgroup" + line.substr(3);
-	struct stat st {};
-	// No cgroup-v2 unified line (a v1 or hybrid host, as the arm64 runner
-	// is) has no v2 id to report: the helper fails open with a cached 0,
-	// so the test asserts that contract instead of comparing inodes.
-	const bool v2 = !path.empty();
-	if (v2)
-		REQUIRE(stat(path.c_str(), &st) == 0);
-	INFO("cgroup v2: " << (v2 ? path : std::string("unavailable")));
+	const ino_t inode = cgroup_v2_inode();
 	uint64_t id = 0;
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &id) == 0);
-	if (v2) {
-		CHECK(id == st.st_ino);
+	if (inode) {
+		CHECK(id == inode);
 		CHECK(id != 0);
-	} else {
+	} else
 		CHECK(id == 0);
-	}
 	uint64_t warm = 0;
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &warm) == 0);
-	CHECK(warm == id);
-	if (!v2) {
+	REQUIRE(warm == id);
+	if (!inode)
 		SKIP("Zero fallback checked; positive cgroup-v2 cache/fork proof is unavailable on this host");
-	}
-
 	if (worker) {
-		// The cache was published by the main thread's cold call above,
-		// so this thread's denied openat/read/stat proves the warm path
-		// never touches the filesystem.
 		bool ok = false;
-		std::thread thread([&] {
+		std::thread([&] {
 			ok = deny_cgroup_lookup();
 			for (int i = 0; ok && i < 100; ++i) {
-				uint64_t value = 0;
-				ok = prog.bpftime_prog_exec(nullptr, 0, &value) == 0 &&
-				     value == id;
+				uint64_t v = 0;
+				ok = prog.bpftime_prog_exec(nullptr, 0, &v) ==
+					     0 &&
+				     v == id;
 			}
-		});
-		thread.join();
+		}).join();
 		CHECK(ok); // Another thread must use the process-wide cache.
 	} else {
 		pid_t child = fork();
@@ -131,17 +114,18 @@ TEST_CASE("Cgroup helper caches the process ID and resets after fork", "[cgroup]
 			if (!deny_cgroup_lookup())
 				_exit(2);
 			uint64_t value = UINT64_MAX;
-			const bool ok = prog.bpftime_prog_exec(nullptr, 0, &value) == 0 &&
-					value == 0; // Child must not retain parent's ID.
-			_exit(ok ? 0 : 1);
+			_exit(prog.bpftime_prog_exec(nullptr, 0, &value) == 0 &&
+					      value == 0 ?
+				      0 :
+				      1);
 		}
-		int status = 0;
+		int status;
 		REQUIRE(waitpid(child, &status, 0) == child);
 		REQUIRE(WIFEXITED(status));
-		CHECK(WEXITSTATUS(status) == 0);
-		uint64_t parent = 0;
+		REQUIRE(WEXITSTATUS(status) == 0);
+		uint64_t parent;
 		REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &parent) == 0);
-		CHECK(parent == id);
+		REQUIRE(parent == id);
 	}
 }
 #endif
