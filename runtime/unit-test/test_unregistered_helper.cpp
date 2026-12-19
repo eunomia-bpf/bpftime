@@ -194,6 +194,82 @@ TEST_CASE("Reject programs calling unregistered helpers at load time",
 #endif
 }
 
+// libbpf and cilium/ebpf emit a poisoned helper call (0xbad2310) in the
+// unreachable branch of a CO-RE bpf_core_field_exists() relocation. The
+// constructor neutralizes that single instruction once, so every backend and
+// audit sees an exit instead of an unregistered helper.
+TEST_CASE("CO-RE dead-branch poison is neutralized once at construction",
+	  "[helper][load]")
+{
+	// r1 = 0; if r1 == 0 goto +1; call poison; r0 = 42; exit
+	const std::vector<ebpf_inst> poisoned = {
+		{ .code = 0xb7, .dst_reg = 1, .imm = 0 },
+		{ .code = EBPF_OP_JEQ_IMM, .dst_reg = 1, .off = 1, .imm = 0 },
+		{ .code = 0x85, .src_reg = 0, .imm = 0xbad2310 },
+		{ .code = 0xb7, .dst_reg = 0, .imm = 42 },
+		{ .code = EBPF_OP_EXIT },
+	};
+
+	SECTION("Poisoned program loads and the reachable path returns 42") {
+		const char *backends[] = { "ubpf"
+#if defined(BPFTIME_LLVM_JIT)
+					   , "llvm"
+#endif
+		};
+		for (const char *vm_name : backends) {
+			for (bool jit : { false, true }) {
+				CAPTURE(vm_name);
+				CAPTURE(jit);
+				runtime_config config;
+				config.set_vm_name(vm_name);
+				bpftime_prog prog(poisoned.data(),
+						  poisoned.size(),
+						  "t_core_poison", config);
+				REQUIRE(prog.get_insns()[2].code ==
+					EBPF_OP_EXIT);
+				REQUIRE(prog.bpftime_prog_load(jit) == 0);
+				uint64_t ret = 0;
+				REQUIRE(prog.bpftime_prog_exec(nullptr, 0,
+							       &ret) == 0);
+				REQUIRE(ret == 42);
+			}
+		}
+	}
+
+#if defined(BPFTIME_UBPF_JIT) || defined(BPFTIME_LLVM_JIT)
+	SECTION("Neutralized program passes trap-attach admission") {
+		runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		bpftime_prog prog(poisoned.data(), poisoned.size(),
+				  "t_core_poison_trap", config);
+		REQUIRE(prog.bpftime_prog_load(true) == 0);
+		REQUIRE(prog.prepare_for_signal_execution() == 0);
+	}
+#endif
+
+	SECTION("Poison immediate on a non-helper call is not rewritten") {
+		runtime_config config;
+		config.set_vm_name("ubpf");
+		// A LDDW pair in front of the src_reg != 0 call also proves
+		// the scanner skips the data slot instead of rewriting it.
+		const std::vector<ebpf_inst> local_like = {
+			{ .code = EBPF_OP_LDDW, .dst_reg = 2,
+			  .imm = (int32_t)0xcafebabe },
+			{ .imm = (int32_t)0xdeadbeef },
+			{ .code = EBPF_OP_CALL, .src_reg = 2,
+			  .imm = 0xbad2310 },
+			{ .code = EBPF_OP_EXIT },
+		};
+		bpftime_prog prog(local_like.data(), local_like.size(),
+				  "t_core_poison_src2", config);
+		REQUIRE(prog.get_insns()[0].code == EBPF_OP_LDDW);
+		REQUIRE(prog.get_insns()[1].imm == (int32_t)0xdeadbeef);
+		REQUIRE(prog.get_insns()[2].code == EBPF_OP_CALL);
+		REQUIRE(prog.get_insns()[2].src_reg == 2);
+		REQUIRE(prog.get_insns()[2].imm == 0xbad2310);
+	}
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 #include <sched.h>
 #include <sys/syscall.h>
