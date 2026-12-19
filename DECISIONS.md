@@ -16,6 +16,14 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
+
+  > 为啥不是放在 example 里面? 我没允许不要创新的 CI 文件. 内核相关的兼容测试也必须都在一个 CI 里面
+
+  - **No new `.github/workflows/*.yml` files without maintainer approval.**
+  - **Example verification lives in `.github/workflows/test-examples.yml`**: the `example/otel-ebpf-profiler` pinned-release verification runs as one job in this workflow.
+  - **One workflow for kernel compatibility tests**: kernel compatibility tests run in one workflow.
+
 - **2026-12-18: forbid saving and restoring host `errno` across `runtime/` and `attach/`** (#1355; supersedes the host-`errno` preservation bullet of the earlier 2026-12-18 `errno` entry below).
 
   > 保存恢复宿主 errno 也不允许搞
