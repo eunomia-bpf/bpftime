@@ -83,6 +83,20 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 {
 	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
 	insns.assign(insn, insn + insn_cnt);
+	// libbpf and cilium/ebpf emit a poisoned helper call (0xbad2310) in
+	// the unreachable branch of a CO-RE relocation. The kernel verifier
+	// removes the branch, so neutralize it exactly once at construction
+	// before any VM backend or audit ever sees the instruction stream.
+	constexpr int32_t BPF_CORE_POISON_INSN_IMM = 0xbad2310;
+	for (size_t i = 0; i < insns.size(); ++i) {
+		if (insns[i].code == 0x18) { // LDDW: next slot is data, not code
+			++i;
+			continue;
+		}
+		if (insns[i].code == 0x85 && insns[i].src_reg == 0 &&
+		    insns[i].imm == BPF_CORE_POISON_INSN_IMM)
+			insns[i] = ebpf_inst{ 0x95, 0, 0, 0, 0 }; // EBPF_OP_EXIT
+	}
 	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
 	std::string vm_name_str = (std::string)vm_name;
 
