@@ -379,7 +379,11 @@ jobs:
             ./coverage-runtime-mpk.info
 
       - uses: codecov/codecov-action@v4
-        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        # Only the Ubuntu and Fedora legs generate coverage-runtime.info
+        # (TEST_LCOV=ON plus an lcov capture step); the openEuler leg builds
+        # with TEST_LCOV=OFF and produces no report, so skip the upload
+        # there instead of failing the push run with a missing-report error.
+        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master' && hashFiles('./coverage-runtime.info') != ''
         with:
           fail_ci_if_error: true # optional (default = false)
           files: ./coverage-runtime.info
