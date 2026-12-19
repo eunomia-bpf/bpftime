@@ -13,6 +13,7 @@
 #include "platform_utils.hpp"
 #include "ebpf-vm.h"
 #include <cstring>
+#include "bpftime_runtime_rs.h"
 #include <cstdlib>
 #include <cstdint>
 #include <cstddef>
@@ -94,6 +95,18 @@ bpftime_ubpf_shm_bounds_check(void *context, uint64_t addr, uint64_t size)
 	return shm_holder.global_shared_memory.is_within_shm_segment(
 		addr, size);
 }
+
+// Program name for the CO-RE poison warning; the Rust scan reports each
+// rewritten PC through a plain C callback, so the name rides in TLS.
+thread_local const char *core_poison_prog_name = nullptr;
+static void
+bpftime_core_poison_rewrite_warn(size_t pc) noexcept
+{
+	SPDLOG_WARN(
+		"Program {} rewrites a CO-RE poison call to exit at PC {}; a reachable poison means a failed relocation and the program returns early with an unspecified r0",
+		core_poison_prog_name ? core_poison_prog_name : "<unknown>",
+		pc);
+}
 } // namespace
 
 thread_local std::optional<uint64_t> current_thread_bpf_cookie;
@@ -111,24 +124,22 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// bpf_core_field_exists() branch the poison is unreachable and the
 	// kernel verifier never validates it; when it is reachable, the
 	// kernel rejects the program instead. Neither loader here does
-	// reachability analysis, so rewrite the poison to an exit once at
-	// construction, before any VM backend or audit sees the stream. A
-	// reachable poison then returns early with an unspecified r0, and
-	// the warning below keeps that failed relocation visible.
-	constexpr int32_t BPF_CORE_POISON_INSN_IMM = 0xbad2310;
-	for (size_t i = 0; i < insns.size(); ++i) {
-		if (insns[i].code == 0x18) { // LDDW: next slot is data, not code
-			++i;
-			continue;
-		}
-		if (insns[i].code == 0x85 && insns[i].src_reg == 0 &&
-		    insns[i].imm == BPF_CORE_POISON_INSN_IMM) {
-			SPDLOG_WARN(
-				"Program {} rewrites a CO-RE poison call to exit at PC {}; a reachable poison means a failed relocation and the program returns early with an unspecified r0",
-				name, i);
-			insns[i] = ebpf_inst{ 0x95, 0, 0, 0, 0 }; // EBPF_OP_EXIT
-		}
-	}
+	// reachability analysis, so the panic-free Rust core rewrites the
+	// poison to an exit once at construction, before any VM backend or
+	// audit sees the stream. A reachable poison then returns early with
+	// an unspecified r0, and the warning callback keeps that failed
+	// relocation visible. The two structures share the 8-byte packed
+	// instruction ABI (the C bitfields pack dst in the low nibble, src
+	// in the high nibble of the second byte).
+	static_assert(sizeof(struct ebpf_inst) ==
+			      sizeof(struct bpftime_rs_ebpf_inst) &&
+		      sizeof(struct ebpf_inst) == 8,
+		      "ebpf_inst ABI mismatch with bpftime_rs_ebpf_inst");
+	core_poison_prog_name = name;
+	bpftime_rs_neutralize_core_poison(
+		reinterpret_cast<struct bpftime_rs_ebpf_inst *>(insns.data()),
+		insns.size(), bpftime_core_poison_rewrite_warn);
+	core_poison_prog_name = nullptr;
 	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
 	std::string vm_name_str = (std::string)vm_name;
 

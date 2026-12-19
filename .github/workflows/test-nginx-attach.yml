@@ -75,6 +75,20 @@ jobs:
         uses: ./.github/actions/ccache
         with:
           variant: debian12
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
+              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            fi
+          fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Build
         run: |
           cmake -DCMAKE_BUILD_TYPE:STRING=Release -DBUILD_ATTACH_IMPL_EXAMPLE=YES -DBPFTIME_LLVM_JIT=YES -DLLVM_DIR=/usr/lib/llvm-15/cmake -B build -S .
