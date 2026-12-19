@@ -5,6 +5,8 @@
 #include "catch2/catch_test_macros.hpp"
 #include <bpftime_prog.hpp>
 #include <chrono>
+#include <cstdlib>
+#include <cuda.h>
 #include <iterator>
 #include <thread>
 using namespace bpftime;
@@ -88,4 +90,33 @@ TEST_CASE("CUDA watcher stops before shared-memory teardown")
 
 	bpftime_destroy_global_shm();
 	std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
+TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
+{
+	const std::string shm_name =
+		"bpftime_cuda_ctx_ut_" + std::to_string(getpid());
+	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
+	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
+	REQUIRE(cuInit(0) == CUDA_SUCCESS);
+	bpf_map_attr attr;
+	attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+	attr.key_size = 4;
+	attr.value_size = 8;
+	attr.max_ents = 16;
+	// The first GPU map creates bpftime's context; later maps must reuse it.
+	REQUIRE(bpftime_maps_create(-1, "gpu_ctx_0", attr) >= 0);
+	size_t free_before = 0, free_after = 0, total = 0;
+	REQUIRE(cuMemGetInfo(&free_before, &total) == CUDA_SUCCESS);
+	for (int i = 1; i <= 4; i++)
+		REQUIRE(bpftime_maps_create(
+				-1, ("gpu_ctx_" + std::to_string(i)).c_str(),
+				attr) >= 0);
+	REQUIRE(cuMemGetInfo(&free_after, &total) == CUDA_SUCCESS);
+	bpftime_destroy_global_shm();
+	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	// A CUDA context costs on the order of 100 MiB of device memory; four
+	// tiny maps allocate a few MiB at most.
+	CHECK((long long)free_before - (long long)free_after < 32LL << 20);
 }
