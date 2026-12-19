@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: `runtime/` itself is the pure-Rust crate; no nested Rust crate directory** (#1460).
+
+  > 干嘛还是 core rs，没必要这个路径
+
+  - **Crate layout, no new mechanism**: `runtime/Cargo.toml` + `runtime/src/*.rs` is the crate (`bpftime_runtime`, static archive `libbpftime_runtime_rs.a`), and the C ABI header lives at `runtime/include/bpftime_runtime_rs.h`; no nested crate directory exists anywhere under `runtime/`. The zero-dependency `#![no_std]` crate builds fully `--offline` and is wired into `runtime/CMakeLists.txt` with a link-time zero-panic handler and an `nm -u` symbol gate rejecting panic/heap/exception/unwind symbols.
+  - **First module, behavior preserved**: the userspace BPF ring buffer and software perf-event ring protocols move out of hand-rolled C++ into `runtime/src/ringbuf.rs`; the C++ translation units shrink to thin `extern "C"` adapters, `robust_shm_mutex.hpp` and the public C++ API are untouched, and the existing ringbuf/perf/syscall-server test suites pass unchanged.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定

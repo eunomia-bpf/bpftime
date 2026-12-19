@@ -3,8 +3,21 @@ WORKDIR /bpftime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libelf1 libelf-dev libssl-dev zlib1g-dev make cmake git libboost1.74-all-dev \
-        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates \
+        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates curl \
         clang-16 llvm-16 llvm-16-dev
+
+# no_std Rust runtime crate (runtime/Cargo.toml) builds fully offline at CMake time
+# Retry: the dist CDN occasionally refuses the first connection during the
+# image build; rustup itself never needs to modify PATH (the ENV below does).
+RUN if ! command -v cargo >/dev/null 2>&1; then \
+        for attempt in 1 2 3; do \
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+                sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable && break; \
+            echo "rustup install attempt ${attempt} failed; retrying" 1>&2; sleep 10; \
+        done; \
+        test -x /root/.cargo/bin/cargo; \
+    fi
+ENV PATH="/root/.cargo/bin:${PATH}"
 
 COPY . .
 
