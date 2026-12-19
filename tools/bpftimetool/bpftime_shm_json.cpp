@@ -554,7 +554,7 @@ bool export_handler(size_t i, const handler_variant &handler, json &out)
 {
 	if (const auto *p = std::get_if<bpf_prog_handler>(&handler)) {
 		out = { { "type", "bpf_prog_handler" },
-			{ "name", p->name.c_str() },
+			{ "name", p->name },
 			{ "attr", { { "type", p->type },
 				    { "insns", buffer_to_hex_string(
 					      reinterpret_cast<const unsigned char *>(p->insns.data()),
@@ -564,14 +564,14 @@ bool export_handler(size_t i, const handler_variant &handler, json &out)
 		return true;
 	}
 	if (const auto *m = std::get_if<bpf_map_handler>(&handler)) {
-		SPDLOG_INFO("bpf_map_handler name={} found at {}", m->name.c_str(), i);
+		SPDLOG_INFO("bpf_map_handler name={} found at {}", m->name, i);
 		json attr;
 		visit_map_attr(m->attr, [&](const char *k, const auto &v, bool) {
 			attr[k] = v;
 			return true;
 		});
 		out = { { "type", "bpf_map_handler" },
-			{ "name", m->name.c_str() }, { "attr", std::move(attr) } };
+			{ "name", m->name }, { "attr", std::move(attr) } };
 		return true;
 	}
 	if (const auto *pe = std::get_if<bpf_perf_event_handler>(&handler)) {
@@ -657,11 +657,17 @@ public:
 		if (!decode_document(document, *shm.manager, plan, err))
 			return false;
 		staged.reserve(plan.size());
+		auto name_too_long = [&](const std::string &n, std::size_t cap) {
+			return shm_name_length(n.c_str()) >= cap;
+		};
 #ifdef ENABLE_BPFTIME_VERIFIER
 		std::optional<std::map<int, verifier::BpftimeMapDescriptor>> descriptors;
 #endif
 		for (const auto &[fd, value] : plan) {
 			if (const auto *d = std::get_if<map_definition>(&value)) {
+				if (name_too_long(d->name, BPFTIME_HANDLER_NAME_LEN))
+					return r.fail("map name too long for inline buffer",
+						      ENAMETOOLONG);
 				staged.emplace_back(fd, bpf_map_handler(fd, d->name.c_str(), shm.segment, d->attr));
 				// Register ownership before map_init so partial allocation rolls back on throw.
 				auto *m = std::get_if<bpf_map_handler>(&staged.back().second);
@@ -680,14 +686,20 @@ public:
 				};
 #endif
 			} else if (const auto *d = std::get_if<program_definition>(&value)) {
+				if (name_too_long(d->name, BPFTIME_HANDLER_NAME_LEN))
+					return r.fail("program name too long for inline buffer",
+						      ENAMETOOLONG);
 				staged.emplace_back(fd, bpf_prog_handler(shm.segment, d->insns.data(),
 									 d->insns.size(), d->name.c_str(), d->type));
 			} else if (const auto *d = std::get_if<perf_definition>(&value)) {
 				const auto t = static_cast<bpf_event_type>(d->type);
-				if (is_uprobe_type(t))
+				if (is_uprobe_type(t)) {
+					if (name_too_long(d->name, BPFTIME_MODULE_NAME_LEN))
+						return r.fail("uprobe module name too long for inline buffer",
+							      ENAMETOOLONG);
 					staged.emplace_back(fd, bpf_perf_event_handler(t, d->offset, d->pid,
-										       d->name.c_str(), shm.segment, d->enabled));
-				else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
+								       d->name.c_str(), shm.segment, d->enabled));
+				} else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
 					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
 				else if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
 					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
