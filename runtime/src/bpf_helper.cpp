@@ -90,40 +90,18 @@ try_get_global_attach_ctx() noexcept
 }
 
 #if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
-// Event-scoped read-ahead for fault-safe probe reads.
-//
-// A user-stack walk issues hundreds of small (8/16 byte) probe reads per
-// event; with ENABLE_PROBE_READ_CHECK each one costs a process_vm_readv
-// syscall. Frame-pointer chains and CFA slots land on nearby, frequently
-// overlapping addresses. This window keeps the bytes fetched by the most
-// recent widened read so overlapping and adjacent reads are served by memcpy
-// without another syscall.
-//
-// The window is consulted only while an attach callback runs
-// (current_thread_attach_callback_depth is raised by attach_callback_scope
-// around frida/syscall callbacks; nested tail-call executions stay inside the
-// same event). Outside an event every read keeps its original single-syscall
-// path and timing, so standalone helper calls are unchanged. The window holds
-// a snapshot of userspace bytes for the lifetime of one event; a same-thread
-// probe_write_user invalidates it, and fork resets it. No signal handler, BPF
-// instruction, caller-facing API or persistent state is introduced.
-//
-// Coherence contract (M3): reads inside one event observe a single coherent
-// snapshot instead of each read independently fetching current memory. A
-// store that does not go through bpf_probe_write_user (another thread, or a
-// direct BPF map-pointer write) is therefore only visible from the next event.
-// This matches the probe model where the callback runs synchronously on the
-// hooked thread and the profiled target code is not running concurrently.
-//
-// Destination contract (M2): source-address fault isolation is unchanged - a
-// bad source still returns -EFAULT via the kernel. A fill lands the requested
-// bytes in the destination through the same process_vm_readv, so a bad
-// destination returns -EFAULT there too. A window hit writes the destination
-// with memcpy: it relies on the BPF verifier's guarantee that the destination
-// is a valid, large-enough stack/map buffer. The out-of-event exact-read path
-// keeps a fully fault-safe destination. The trap/SIGTRAP
-// signal path never opens an attach scope, so this window never activates there
-// (bpf_probe_read is also not in the async-signal-safe helper set).
+// Event-scoped read-ahead for fault-safe probe reads. A user-stack walk
+// issues hundreds of small process_vm_readv reads per event; nearby frame
+// addresses overlap, so this TLS window serves adjacent reads by memcpy.
+// It is consulted only inside an attach callback
+// (current_thread_attach_callback_depth); out-of-event reads keep their
+// single-syscall path. It holds a one-event coherent snapshot (M3): a store
+// not routed through bpf_probe_write_user appears only at the next event,
+// matching the synchronous callback model. Source fault isolation is
+// unchanged (bad source still returns -EFAULT); a window hit writes by memcpy
+// under the verifier's valid-buffer guarantee, while the exact out-of-event
+// path stays destination fault-safe (M2). A same-thread probe_write_user
+// invalidates the window and fork resets it.
 namespace
 {
 constexpr size_t PROBE_READ_AHEAD_CAP = 512;
@@ -136,31 +114,17 @@ struct probe_read_ahead_window {
 	char storage[PROBE_READ_AHEAD_CAP];
 };
 
-// The window lives in static TLS (this runtime is built with
-// -ftls-model=initial-exec), so a probe read never allocates: a heap buffer
-// would be allocated inside a helper that can run while the host holds its
-// malloc lock. A late dlopen() of the agent must fit its TLS into glibc's
-// small static-TLS surplus, which is why the window is capped at 512 bytes
-// (maintainer decision, DECISIONS.md 2026-11-27).
+// Static TLS (-ftls-model=initial-exec) keeps the window heap-free: the
+// helper can run while the host holds its malloc lock. The 512-byte cap also
+// fits glibc's small static-TLS surplus for a late dlopen() (DECISIONS.md).
 thread_local probe_read_ahead_window tls_probe_read_ahead;
-
-static inline probe_read_ahead_window *get_probe_read_ahead_window() noexcept
-{
-	return &tls_probe_read_ahead;
-}
-
-inline bool probe_read_ahead_active()
-{
-	return bpftime::attach::current_thread_attach_callback_depth > 0;
-}
 
 inline void probe_read_ahead_invalidate()
 {
-	if (auto *window = get_probe_read_ahead_window()) {
-		window->base = nullptr;
-		window->len = 0;
-		window->generation = 0;
-	}
+	auto &window = tls_probe_read_ahead;
+	window.base = nullptr;
+	window.len = 0;
+	window.generation = 0;
 }
 } // namespace
 #endif
@@ -178,6 +142,45 @@ static const int probe_access_atfork_status = pthread_atfork(
 	});
 #endif
 
+#if __APPLE__ && (defined(ENABLE_PROBE_READ_CHECK) ||                          \
+		  defined(ENABLE_PROBE_WRITE_CHECK))
+static bool mach_read_overwrite(void *dst, const void *src,
+				size_t size) noexcept
+{
+	mach_vm_size_t copied = 0;
+	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
+				      (mach_vm_size_t)size,
+				      (mach_vm_address_t)dst,
+				      &copied) == KERN_SUCCESS &&
+	       copied == size;
+}
+#endif
+
+#if __linux__
+// Shared process_vm_readv/process_vm_writev transport: a read lands remote
+// src into local dst, a write sends local src to remote dst, so the two
+// iovecs only swap order with the syscall number. It stays outside the
+// ENABLE_PROBE_*_CHECK guards because the unchecked build still reaches it
+// through probe_read_perf_override().
+static bool vm_rwvec(pid_t pid, void *dst, const void *src, size_t size,
+		     bool write) noexcept
+{
+	struct iovec local = { write ? const_cast<void *>(src) : dst, size };
+	struct iovec remote = { write ? dst : const_cast<void *>(src), size };
+	return syscall(write ? SYS_process_vm_writev : SYS_process_vm_readv,
+		       static_cast<long>(pid), &local, 1L, &remote, 1L,
+		       0L) == static_cast<ssize_t>(size);
+}
+#endif
+
+#if __linux__ && (defined(ENABLE_PROBE_READ_CHECK) ||                          \
+		  defined(ENABLE_PROBE_WRITE_CHECK))
+static pid_t probe_access_target_pid() noexcept
+{
+	return probe_access_atfork_status == 0 ? probe_access_pid : getpid();
+}
+#endif
+
 uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 			      uint64_t p2, uint64_t p3) noexcept
 {
@@ -191,19 +194,41 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 	return 0;
 }
 
-// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
-// more than three arguments. As in the kernel, data holds data_len / 8 u64
-// arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
-// fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
-// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
-// never reads past the twelve values passed below. Returns the bytes printed.
+// Validate a printf argument blob before the format is inspected: data_len
+// is a whole number of u64 slots, at most 12 (MAX_BPRINTF_VARARGS), and a
+// non-empty blob needs a real pointer. Callers copy the arguments only after
+// the format checks pass, matching the kernel validation order.
+static bool bpf_printf_args_valid(uint64_t data, uint64_t data_len) noexcept
+{
+	return data_len % 8 == 0 && data_len <= 12 * sizeof(uint64_t) &&
+	       (data_len == 0 || data != 0);
+}
+
+// Match one conversion with p pointing just past '%': optional [0+- ] flags
+// and decimal width, then s/c/p or [l[l]]diuxX, the kernel bprintk/snprintf
+// conversion set. Returns the conversion character position, or nullptr.
+static const char *bpf_printf_match_conversion(const char *p) noexcept
+{
+	p += strspn(p, "0+- ");
+	p += strspn(p, "0123456789");
+	if (*p == 's' || *p == 'c' || *p == 'p')
+		return p;
+	p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
+	if (!*p || !strchr("diuxX", *p))
+		return nullptr;
+	return p;
+}
+
+// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it past
+// three arguments. The format must end within fmt_size and every conversion
+// match the kernel bprintk set, so printf never reads past the 12 values.
 uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 			       uint64_t data_len) noexcept
 {
 	const char *f = (const char *)fmt;
 	uint64_t a[12] = {};
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || !memchr(f, 0, fmt_size))
+	if (!bpf_printf_args_valid(data, data_len) || !f ||
+	    !memchr(f, 0, fmt_size))
 		return -EINVAL;
 	if (data_len)
 		memcpy(a, (const void *)data, data_len);
@@ -218,13 +243,7 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 			continue;
 		if (num_spec++ >= data_len / 8)
 			return -EINVAL;
-		p += strspn(p, "0+- ");
-		if (*p >= '1' && *p <= '9')
-			p += strspn(p, "0123456789");
-		if (*p == 's' || *p == 'c' || *p == 'p')
-			continue;
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
+		if (!(p = bpf_printf_match_conversion(p)))
 			return -EINVAL;
 	}
 #pragma GCC diagnostic push
@@ -257,40 +276,31 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 		memcpy(dst, ov->stack_data + (addr - ov->stack_rsp), size);
 		return true;
 	}
-	struct iovec local = { dst, size };
-	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, static_cast<long>(ov->pid), &local,
-		       1L, &remote, 1L, 0L) == static_cast<ssize_t>(size);
+	return vm_rwvec(ov->pid, dst, src, size, false);
 }
 #endif
 
 #ifdef ENABLE_PROBE_READ_CHECK
-static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
 	if (size == 0)
 		return true;
 #if __APPLE__
-	mach_vm_size_t copied = 0;
-	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
-				      (mach_vm_size_t)size,
-				      (mach_vm_address_t)dst,
-				      &copied) == KERN_SUCCESS &&
-	       copied == size;
+	return mach_read_overwrite(dst, src, size);
 #elif __linux__
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov != nullptr && ov->pid > 0) {
 		return probe_read_perf_override(ov, dst, src, size);
 	}
-	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
-							  getpid();
+	pid_t pid = probe_access_target_pid();
 	const auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot)
 				    .load(std::memory_order_relaxed);
 	const size_t bytes = std::min<size_t>(
 		config ? (config & 8191u) - 1 : 512, PROBE_READ_AHEAD_CAP);
 	const size_t pre = config ? config >> 13 : 64;
-	if (auto *window = get_probe_read_ahead_window();
-	    probe_read_ahead_active() && bytes > 0 && window != nullptr) {
+	if (probe_read_ahead_window *window = &tls_probe_read_ahead;
+	    bpftime::attach::current_thread_attach_callback_depth > 0 &&
+	    bytes > 0) {
 		uintptr_t addr = reinterpret_cast<uintptr_t>(src);
 		uintptr_t base = reinterpret_cast<uintptr_t>(window->base);
 		const auto generation = bpftime::attach::current_thread_attach_event_generation;
@@ -306,20 +316,17 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 			memcpy(dst, window->storage + (addr - base), size);
 			return true;
 		}
-		// Only reads no larger than the configured window (capped at
-		// PROBE_READ_AHEAD_CAP = 512 bytes) are widened, and the widened
-		// fetch is clamped to the current 4 KiB page; larger reads take the
-		// exact path below.
+		// Only window-sized reads (cap 512 B) clamped to the 4 KiB page
+		// are widened; larger reads take the exact path below.
 		const size_t offset = addr & 4095u;
 		if (size <= bytes && size <= 4096 - offset) {
 			const size_t behind = std::min({ backward ? bytes - pre : pre,
 						       offset, bytes - size });
 			const uintptr_t start = addr - behind;
 			const size_t fetch = std::min(bytes, 4096 - (offset - behind));
-			// The kernel lands the requested bytes in dst itself, so
-			// an invalid dst makes the read short (-EFAULT) instead of
-			// faulting in a memcpy; they are then copied into the
-			// window so it stays complete.
+			// The kernel lands requested bytes in dst, so a bad dst
+			// shorts (-EFAULT) instead of faulting in memcpy; the
+			// same bytes are then copied into the window.
 			struct iovec wide_local[3] = {
 				{ window->storage, behind },
 				{ dst, size },
@@ -344,10 +351,7 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 			window->base = nullptr;
 		}
 	}
-	struct iovec local = { dst, size };
-	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, static_cast<long>(pid), &local, 1L,
-		       &remote, 1L, 0L) == (ssize_t)size;
+	return vm_rwvec(pid, dst, src, size, false);
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
@@ -414,20 +418,9 @@ static bool probe_write_memory(void *dst, const void *src, size_t size)
 	// Read-window invalidation is owned by bpftime_probe_write_user() so it
 	// applies to both the fault-safe and raw-memcpy write branches.
 #if __APPLE__
-	mach_vm_size_t copied = 0;
-	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
-				      (mach_vm_size_t)size,
-				      (mach_vm_address_t)dst,
-				      &copied) == KERN_SUCCESS &&
-	       copied == size;
+	return mach_read_overwrite(dst, src, size);
 #elif __linux__
-	struct iovec local = { const_cast<void *>(src), size };
-	struct iovec remote = { dst, size };
-	return syscall(SYS_process_vm_writev,
-		       static_cast<long>(probe_access_atfork_status == 0 ?
-						 probe_access_pid :
-						 getpid()),
-		       &local, 1L, &remote, 1L, 0L) == (ssize_t)size;
+	return vm_rwvec(probe_access_target_pid(), dst, src, size, true);
 #else
 #error "Probe memory checks are unsupported on this platform"
 #endif
@@ -445,9 +438,8 @@ int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 		return -EFAULT;
 	}
 #if defined(ENABLE_PROBE_READ_CHECK) && __linux__
-	// A same-thread write can change bytes the read-ahead window holds.
-	// Do this before the write-check branch so a raw memcpy write (write
-	// checking disabled) still cannot make a later read return stale data.
+	// Invalidate before the write branch so a raw memcpy write (write
+	// check disabled) cannot make a later read return stale window data.
 	probe_read_ahead_invalidate();
 #endif
 #ifdef ENABLE_PROBE_WRITE_CHECK
@@ -477,9 +469,15 @@ static inline uint64_t bpftime_splitmix64(uint64_t z) noexcept
 	return z ^ (z >> 31);
 }
 
-// Pure userspace seeding (zero active syscalls):
-// combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
-// addresses, and a monotonic per-seed sequence counter through SplitMix64.
+static uint64_t timespec_to_ns(const struct timespec &spec) noexcept
+{
+	return static_cast<uint64_t>(spec.tv_sec) * 1000000000ULL +
+	       static_cast<uint64_t>(spec.tv_nsec);
+}
+
+// Pure userspace seeding (zero syscalls beyond the approved vDSO clock):
+// monotonic clock, hardware counter, TLS/stack ASLR and a per-seed sequence
+// are mixed through SplitMix64.
 static uint64_t bpftime_prng_seed_userspace() noexcept
 {
 	struct timespec ts {};
@@ -493,8 +491,7 @@ static uint64_t bpftime_prng_seed_userspace() noexcept
 #elif defined(__aarch64__)
 	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(hw));
 #endif
-	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
-		     static_cast<uint64_t>(ts.tv_nsec);
+	uint64_t z = timespec_to_ns(ts);
 	z ^= bpftime_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
 	z ^= bpftime_splitmix64(
 		reinterpret_cast<uintptr_t>(&ts) ^
@@ -522,15 +519,14 @@ uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 	timespec spec{};
 #ifdef CLOCK_BOOTTIME
 	if (clock_gettime(CLOCK_BOOTTIME, &spec) == 0)
-		return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+		return timespec_to_ns(spec);
 #endif
 	clock_gettime(CLOCK_MONOTONIC, &spec);
-	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+	return timespec_to_ns(spec);
 }
 
-// bpf_ktime_get_tai_ns (208): the kernel reads CLOCK_TAI. Linux's vDSO serves
-// CLOCK_TAI, so the call stays in userspace; CLOCK_REALTIME stands in on
-// systems without CLOCK_TAI (TAI differs from it only by a constant offset).
+// bpf_ktime_get_tai_ns (208): vDSO serves CLOCK_TAI; CLOCK_REALTIME stands
+// in where CLOCK_TAI is unavailable (a constant offset apart).
 uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
@@ -540,11 +536,12 @@ uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 #else
 	clock_gettime(CLOCK_REALTIME, &spec);
 #endif
-	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+	return timespec_to_ns(spec);
 }
 
 #if __linux__
-// Keep the optional procfs pathname off the default identity path's stack.
+// noinline keeps the PATH_MAX pathname off the default identity hot stack;
+// only get_host_nspid() enters here, and only with a non-empty procfs.
 static __attribute__((noinline)) int
 read_host_nspid(const char *procfs, const char *entry, int fallback)
 {
@@ -576,7 +573,12 @@ read_host_nspid(const char *procfs, const char *entry, int fallback)
 	fclose(file);
 	return result;
 }
-static int get_host_nspid(const char *procfs, const char *entry, int fallback)
+
+// Tiny inline guard: the default no-procfs path must never enter the noinline
+// reader above, whose PATH_MAX frame does not fit a guarded small helper
+// stack. An empty/absent procfs returns the fallback without that call.
+static inline int get_host_nspid(const char *procfs, const char *entry,
+				 int fallback)
 {
 	if (procfs == nullptr || procfs[0] == '\0')
 		return fallback;
@@ -585,10 +587,8 @@ static int get_host_nspid(const char *procfs, const char *entry, int fallback)
 static thread_local uint64_t bpftime_cached_host_identity = 0;
 #endif
 
-// bpf_get_current_pid_tgid caches the identity so it does not pay a syscall on
-// every call. The cache cannot be function-local: a forked child inherits the
-// parent's cached values, and would report the parent's pid and tid. These live
-// at file scope so the fork handler can refresh them in the child.
+// File-scope (not function-local) identity cache so the fork handler below can
+// refresh values a forked child would otherwise inherit from its parent.
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
 static thread_local int bpftime_cached_tid = -1;
@@ -602,9 +602,8 @@ static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 
 #if __linux__
 constexpr uint64_t BPFTIME_PIDNS_INO_UNAVAILABLE = UINT64_MAX;
-// This process's PID namespace as stat(2) reports /proc/self/ns/pid, filled by
-// the first bpf_get_ns_current_pid_tgid call (or BPFTIME_PIDNS_INO_UNAVAILABLE
-// if /proc/self/ns/pid is unavailable, so failed lookups are not retried).
+// /proc/self/ns/pid identity, filled on the first call; UNAVAILABLE means the
+// lookup failed once and must not be retried.
 static std::atomic<uint64_t> bpftime_cached_pidns_dev{ 0 };
 static std::atomic<uint64_t> bpftime_cached_pidns_ino{ 0 };
 #endif
@@ -714,17 +713,17 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 			<< 32) |
 		       static_cast<uint32_t>(ov->tid);
 	}
-	// If registering the fork handler failed, the cache is still the
-	// parent's after a fork, so read the identity directly. The probe
-	// access cache above falls back the same way. This exceptional path
-	// also recomputes procfs translation on each call.
+	// If the fork handler failed to register, a forked child keeps the
+	// parent's cache: read the identity directly, recomputing procfs
+	// translation per call like the probe access cache does.
 	if (bpftime_identity_atfork_status != 0) {
 #if __linux__
 		const char *procfs =
 			bpftime::get_agent_bootstrap_config().host_procfs;
-		return (uint64_t(get_host_nspid(procfs, "self", getpid())) << 32) |
+		return (uint64_t(get_host_nspid(procfs, "self", getpid()))
+			<< 32) |
 		       uint32_t(get_host_nspid(procfs, "thread-self",
-					      syscall(SYS_gettid)));
+					       syscall(SYS_gettid)));
 #elif __APPLE__
 		uint64_t tid = 0;
 		pthread_threadid_np(NULL, &tid);
@@ -737,8 +736,11 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 		const char *procfs =
 			bpftime::get_agent_bootstrap_config().host_procfs;
 		bpftime_cached_host_identity =
-			(uint64_t(get_host_nspid(procfs, "self", bpftime_cached_tgid)) << 32) |
-			uint32_t(get_host_nspid(procfs, "thread-self", bpftime_cached_tid));
+			(uint64_t(get_host_nspid(procfs, "self",
+						 bpftime_cached_tgid))
+			 << 32) |
+			uint32_t(get_host_nspid(procfs, "thread-self",
+						bpftime_cached_tid));
 	}
 #elif __APPLE__
 	if (bpftime_cached_tid == UINT64_MAX) {
@@ -752,11 +754,9 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 }
 
-// bpf_get_ns_current_pid_tgid(dev, ino, nsdata, size) reports the calling pid
-// and tgid as seen in the PID namespace identified by (dev, ino). bpftime runs
-// inside the traced process, so it answers for that process's own namespace;
-// any other (dev, ino) fails with -EINVAL and zeroes nsdata, as the kernel does
-// on a namespace mismatch. The namespace is read once per process.
+// bpf_get_ns_current_pid_tgid: bpftime runs inside the traced process, so it
+// answers for that process's own PID namespace; another (dev, ino) zeroes
+// nsdata and fails with -EINVAL like the kernel. The namespace is read once.
 uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 					 uint64_t nsdata, uint64_t size,
 					 uint64_t) noexcept
@@ -793,9 +793,9 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 		memset(info, 0, sizeof(*info));
 		return (uint64_t)(int64_t)-EINVAL;
 	}
-	// The namespace-local ids are the cached getpid()/gettid() values (the
-	// BPFTIME_HOST_PROCFS translation belongs to bpf_get_current_pid_tgid);
-	// this call fills the thread's cache.
+	// Namespace-local ids are the cached getpid()/gettid() values; host
+	// procfs translation belongs to bpf_get_current_pid_tgid. Fill the
+	// cache.
 	(void)bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
 	if (bpftime_identity_atfork_status != 0) {
 		info->tgid = (uint32_t)getpid();
@@ -813,13 +813,11 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
 	defined(BPFTIME_BUILD_WITH_LIBBPF)
-// Byte offset of member `name` in struct/union `type_id`, looking through
-// anonymous members. On success *member_type is the member's resolved type.
-// Read the BTF UAPI fields directly instead of libbpf's static inline
-// accessors in bpf/btf.h: those calls make GCC record the ExternalProject
-// build-tree header (build/libbpf/bpf/btf.h) in this TU's gcno, while the
-// integrated-test jobs only receive the gcno/gcda artifacts; lcov 2.x then
-// aborts coverage capture because the header is absent there.
+// Byte offset of member `name`, looking through anonymous members; on success
+// *member_type is the resolved type. BTF UAPI fields are read directly instead
+// of libbpf's static inline accessors, which would make GCC record the
+// ExternalProject build-tree btf.h in this TU's gcno and break lcov coverage
+// collection in the integrated-test jobs (that header is absent there).
 static long btf_member_offset(const struct btf *btf, int type_id,
 			      const char *name, int *member_type)
 {
@@ -862,8 +860,8 @@ struct task_struct_layout {
 	long pid = -1;
 	long tgid = -1;
 };
-// Kernel BTF may hold several task_struct structs (empty forwards on 5.4
-// kernels), so scan every non-empty candidate instead of a name lookup.
+// Several task_struct BTF types can be empty forwards on 5.4 kernels, so
+// scan every non-empty candidate instead of doing a name lookup.
 static const task_struct_layout &resolve_task_layout()
 {
 	static const task_struct_layout layout = []() {
@@ -951,14 +949,10 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	// Keep the per-thread task storage on the heap through a pthread key
-	// instead of a thread_local buffer. This library can be linked into a
-	// dlopen'ed module that carries initial-exec TLS; a multi-KB thread_local
-	// would land in its static TLS block and exhaust the limited static TLS
-	// surplus ("cannot allocate memory in static TLS block").
-	// Size and thread-pointer slot of the synthetic task_struct, from kernel
-	// BTF when available so programs that read the TLS base through
-	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
+	// Heap storage behind a pthread key, not a multi-KB thread_local: this
+	// library may be dlopen'ed with initial-exec TLS and must not exhaust
+	// glibc's static-TLS surplus. Layout comes from kernel BTF when present
+	// so task_struct TLS-base reads see the real value.
 	static const auto &task_layout = resolve_task_layout();
 	static const size_t task_storage_size = task_layout.size;
 	static pthread_key_t task_key;
@@ -991,9 +985,8 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 			       (size_t)resolved :
 			       SIZE_MAX;
 	}();
-	// Kernel task fields and helper 14 describe the same cached host
-	// identity. Refresh copied fields after fork as well as on ordinary
-	// helper calls.
+	// Kernel task fields mirror the helper-14 identity; refresh them on
+	// every call so a forked child gets updated values.
 	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
 		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
 		uint32_t pid = identity, tgid = identity >> 32;
@@ -1038,10 +1031,8 @@ uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 	return ns.time_since_epoch().count();
 }
 
-// Copy a task name into the caller buffer with bpf_get_current_comm
-// semantics. strncpy alone leaves the destination without a terminator
-// when the name fills the whole buffer, so the last byte is forced to
-// NUL. A zero-sized buffer must not be touched at all.
+// bpf_get_current_comm semantics: force the last byte to NUL when the name
+// fills the buffer (strncpy would leave no terminator); size 0 is untouched.
 void bpftime_copy_comm(char *buf, size_t size, const char *comm)
 {
 	if (size == 0)
@@ -1050,32 +1041,26 @@ void bpftime_copy_comm(char *buf, size_t size, const char *comm)
 	buf[size - 1] = '\0';
 }
 
+static const char *path_basename(const char *path, size_t len) noexcept
+{
+	const char *filename = path;
+	for (size_t i = 0; i < len; ++i)
+		if (path[i] == '/')
+			filename = path + i + 1;
+	return filename;
+}
+
 #if __linux__
-// Process-wide cache of the executable basename reported by
-// bpf_get_current_comm. It deliberately stays in BSS with pthread_once
-// publication so every failure mode of the previous std::string cache
-// (removed by #723) is absent:
-//  - no heap allocation on any call, so an uprobe on malloc/mmap/brk cannot
-//    re-enter a held allocator lock (the first call stays allocation-free,
-//    covered by the [reentry] unit test);
-//  - pthread_once orders the first publication, so concurrent first calls
-//    cannot race on the buffer;
-//  - execve replaces the whole address space and rebuilds this BSS state, so
-//    the new image always resolves its own name; fork inherits an equally
-//    valid name because /proc/self/exe does not change across fork.
-// The init routine performs only a raw readlink syscall and string scans, so
-// a thread blocked in pthread_once cannot wait on an allocator lock.
-//
-// pthread_once is not async-signal-safe: the cache relies on being called from
-// ordinary thread context (the frida backend). Trap-backend BPF links run in
-// SIGTRAP context and admit only an audited async-signal-safe helper set
-// (see attach/trap_uprobe_attach_impl/README.md), so this helper must be
-// re-audited before ever being admitted there.
-//
-// A fork concurrent with another thread running the once routine would let
-// the child inherit an in-progress control word with no thread to finish it.
-// The atfork child handler resets the cache, mirroring the pid/tgid cache
-// handling from #812.
+// Process-wide executable basename cache, kept in BSS with pthread_once
+// publication so the std::string failure modes removed by #723 stay absent:
+// no heap on any call (an uprobe on malloc cannot re-enter the allocator
+// lock), no first-call race, and readlink plus string scans are the only work
+// done under pthread_once. execve rebuilds the whole address space; a forked
+// child inherits a valid name because /proc/self/exe is unchanged, and the
+// atfork handler re-arms pthread_once in case it was mid-flight at fork
+// (mirroring the pid/tgid handling of #812). pthread_once is not
+// async-signal-safe, so this helper stays out of the trap/SIGTRAP helper set
+// until re-audited (see attach/trap_uprobe_attach_impl/README.md).
 namespace
 {
 struct current_comm_cache {
@@ -1101,19 +1086,14 @@ void initialize_current_comm_cache()
 	if (len == -1)
 		return;
 	path[len] = '\0';
-	const char *filename = path;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (path[index] == '/')
-			filename = path + index + 1;
-	}
+	const char *filename = path_basename(path, (size_t)len);
 	memmove(cache.basename, filename, len - (filename - path) + 1);
 	cache.valid = true;
 }
 
 void reset_current_comm_cache_in_child()
 {
-	// The child has a single thread, so re-arming the once control word
-	// cannot race with a waiter.
+	// Single-threaded child: re-arming once cannot race a waiter.
 	auto &cache = get_current_comm_cache();
 	cache.once = PTHREAD_ONCE_INIT;
 	cache.valid = false;
@@ -1127,21 +1107,14 @@ const int current_comm_atfork_status =
 static __attribute__((noinline)) uint64_t
 read_current_comm_fallback(uint64_t buf, uint64_t size)
 {
-	// This helper can run from an allocation callback (for example an
-	// uprobe on malloc/mmap) while libc already holds an allocator lock.
-	// A lazily initialized std::string takes the heap on its first long
-	// value, which re-enters the allocator and can self-deadlock. The
-	// fallback path resolves the name into a stack buffer without heap.
+	// Heap-free resolution: the helper may run from an allocation callback
+	// while libc already holds its allocator lock (uprobe on malloc/mmap).
 	char strbuf[PATH_MAX];
 	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
 	if (len == -1)
 		return 1;
 	strbuf[len] = 0;
-	const char *filename = strbuf;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (strbuf[index] == '/')
-			filename = strbuf + index + 1;
-	}
+	const char *filename = path_basename(strbuf, (size_t)len);
 	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
 	return 0;
 }
@@ -1156,9 +1129,8 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 		return 0;
 	}
 #if __linux__
-	// If the fork handler could not be registered, a forked child might keep
-	// an in-progress once word, so bypass the cache and resolve every call
-	// directly, exactly as #723 did.
+	// Without the fork handler a child might keep an in-progress once word:
+	// bypass the cache and resolve per call, exactly as #723 did.
 	if (current_comm_atfork_status == 0) {
 		auto &cache = get_current_comm_cache();
 		pthread_once(&cache.once, initialize_current_comm_cache);
@@ -1168,17 +1140,14 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 			return 0;
 		}
 	}
-	// First resolution failed (for example /proc unavailable), or the atfork
-	// handler registration failed: keep the historical per-call retry and
-	// its return code.
+	// First resolution failed or atfork registration failed: keep the
+	// historical per-call retry and its return code.
 #endif
 	return read_current_comm_fallback(buf, size);
 }
-// Converted userspace map backends return negative kernel errno values
-// directly (-EEXIST/-ENOENT/-E2BIG/-ENOTSUP) without touching errno.
-// Pass those straight through to BPF programs; only legacy backends that still
-// return -1 with errno set (stack_trace_map, GPU maps, and blocking-lock
-// fallbacks) hit the errno fallback below, which disappears once they migrate.
+// Converted map backends return negative kernel errno values directly; pass
+// them through. Only legacy backends returning -1 with errno set hit the
+// fallback below, which disappears once they migrate too.
 static uint64_t kernel_map_helper_result(long result)
 {
 	if (result >= 0)
@@ -1188,10 +1157,8 @@ static uint64_t kernel_map_helper_result(long result)
 	return (uint64_t)-(errno != 0 ? errno : EINVAL);
 }
 
-// A map helper's first argument is a map fd. The kernel verifier rejects any
-// other scalar there; here a value above INT_MAX would be truncated by (int)
-// to some unrelated fd (0x100000005 -> 5), so map it to -1, which no map
-// handler has, and the helper fails like any other non-map fd.
+// A map fd above INT_MAX would truncate under (int) to an unrelated fd, so
+// map it to -1 that no map handler owns, matching a non-map fd failure.
 static inline int map_helper_fd(uint64_t map)
 {
 	return map > (uint64_t)INT_MAX ? -1 : (int)map;
@@ -1319,18 +1286,11 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 		return static_cast<int64_t>(bufsz);
 	}
 #endif
-	for (size_t i = 0; i < (size_t)bufsz; i++) {
-		if (src[i] == '\0') {
-			dst[i] = '\0';
-			return (int64_t)i + 1;
-		}
-		if (i == (size_t)bufsz - 1) {
-			dst[i] = '\0';
-			return (int64_t)bufsz;
-		}
+	size_t i = 0;
+	for (; i + 1 < (size_t)bufsz && src[i] != '\0'; i++)
 		dst[i] = src[i];
-	}
-	return (int64_t)bufsz;
+	dst[i] = '\0';
+	return (int64_t)i + 1;
 #else
 	char scratch[256];
 	size_t copied = 0;
@@ -1363,14 +1323,11 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
-// bpf_snprintf (helper 165) formats into str as the kernel helper does. data
-// holds data_len / 8 u64 arguments, at most 12 (MAX_BPRINTF_VARARGS); each
-// conversion is %[0+- ][width] followed by s, c, p or [l[l]]d/i/u/x/X with
-// one argument, and anything else returns -EINVAL. A %s string is copied
-// with bpf_probe_read_str into a 512-byte scratch buffer shared by all %s
-// arguments (-ENOSPC once it is full); an unreadable one prints as an empty
-// string, as in the kernel. Returns the length of the whole formatted string
-// including its NUL, also when str_size truncated it.
+// bpf_snprintf (helper 165): at most 12 u64 arguments (MAX_BPRINTF_VARARGS);
+// each conversion is %[flags][width]s/c/p or [l[l]]diuxX, else -EINVAL. %s
+// strings are probe-read into a shared 512-byte scratch (-ENOSPC when full);
+// an unreadable one prints empty, as in the kernel. Returns the formatted
+// length including NUL, even when str_size truncates the output.
 uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 			  uint64_t data, uint64_t data_len) noexcept
 {
@@ -1378,8 +1335,7 @@ uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 	uint64_t a[12] = {};
 	char strings[512];
 	size_t used = 0;
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || (str_size && !str))
+	if (!bpf_printf_args_valid(data, data_len) || !f || (str_size && !str))
 		return -EINVAL;
 	if (data_len)
 		memcpy(a, (const void *)data, data_len);
@@ -1394,9 +1350,10 @@ uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 			continue;
 		if (n >= data_len / 8)
 			return -EINVAL;
-		p += strspn(p, "0+- ");
-		p += strspn(p, "0123456789");
-		if (*p == 's') {
+		const char *conv = bpf_printf_match_conversion(p);
+		if (conv == nullptr)
+			return -EINVAL;
+		if (*conv == 's') {
 			if (used == sizeof(strings))
 				return -ENOSPC;
 			int64_t got = bpf_probe_read_str(
@@ -1408,15 +1365,16 @@ uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 			}
 			a[n++] = (uint64_t)(strings + used);
 			used += (size_t)got;
+			// The loop's p++ steps past the conversion below.
+			p = conv;
 			continue;
 		}
-		if (*p == 'c' || (*p == 'p' && !isalnum((unsigned char)p[1]))) {
-			n++;
-			continue;
-		}
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
+		// A %p suffix (e.g. %pK) is a kernel extended format this
+		// helper set does not implement, so reject it like the kernel.
+		if (*conv == 'p' && isalnum((unsigned char)conv[1]))
 			return -EINVAL;
+		// c, plain p and the numeric conversions each take one arg.
+		p = conv;
 		n++;
 	}
 #pragma GCC diagnostic push
@@ -1439,7 +1397,7 @@ uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 #else
 	clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
 #endif
-	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	return timespec_to_ns(ts);
 }
 
 uint64_t bpf_ringbuf_output(uint64_t rb, uint64_t data, uint64_t size,
@@ -1469,29 +1427,25 @@ uint64_t bpf_ringbuf_reserve(uint64_t rb, uint64_t size, uint64_t flags,
 	return (uint64_t)(uintptr_t)bpftime_ringbuf_reserve(fd, size);
 }
 
-// Both helpers commit the reserved record regardless of flags: as in the
-// kernel, BPF_RB_NO_WAKEUP / BPF_RB_FORCE_WAKEUP only steer the consumer
-// wakeup, which the polling consumer performs anyway. discard releases the
-// slot instead of publishing it.
-static inline uint64_t ringbuf_commit(uint64_t data, uint64_t flags,
-				      bool discard) noexcept
+// Flags only steer the consumer wakeup, which the polling consumer performs
+// anyway, so both helpers always commit; discard releases the slot unpublish.
+static inline uint64_t ringbuf_commit(uint64_t data, bool discard) noexcept
 {
 	int32_t *ptr = (int32_t *)(uintptr_t)data;
-	(void)flags;
 	bpftime_ringbuf_submit(ptr[-1], (void *)(uintptr_t)data, discard);
 	return 0;
 }
 
-uint64_t bpf_ringbuf_submit(uint64_t data, uint64_t flags, uint64_t, uint64_t,
+uint64_t bpf_ringbuf_submit(uint64_t data, uint64_t, uint64_t, uint64_t,
 			    uint64_t) noexcept
 {
-	return ringbuf_commit(data, flags, false);
+	return ringbuf_commit(data, false);
 }
 
-uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t flags, uint64_t, uint64_t,
+uint64_t bpf_ringbuf_discard(uint64_t data, uint64_t, uint64_t, uint64_t,
 			     uint64_t) noexcept
 {
-	return ringbuf_commit(data, flags, true);
+	return ringbuf_commit(data, true);
 }
 
 uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t, uint64_t,
@@ -1511,18 +1465,13 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			"Unable to get current cpu when running perf event output");
 		return (uint64_t)-1;
 	}
-	// Software perf events write directly into their consumer ring under a
+	// Software perf events write the consumer ring directly under a
 	// non-blocking robust mutex and the consumer polls every slot, so no
-	// per-cpu invariant has to be emulated in userspace.
-	// Pinning the thread to the current cpu around each output cost three
-	// scheduler syscalls (getaffinity + two setaffinity) and forced two
-	// migrations per event for no correctness benefit. The cpu index comes
-	// from the vDSO via my_sched_getcpu(); a thread migrating between calls
-	// only selects a different array slot, which the consumer already
-	// enumerates.
+	// per-cpu invariant is emulated. The cpu comes from the vDSO: pinning
+	// around each output cost three scheduler syscalls and two migrations
+	// per event for no correctness gain, and a migrated thread merely
+	// picks another slot the consumer already enumerates.
 	int fd = (int)map;
-	// Check map type. userspace perf event array, or shared perf event
-	// array?
 	bpftime::bpf_map_type map_ty;
 	if (int err = bpftime_map_get_info(fd, nullptr, nullptr, &map_ty);
 	    err < 0) {
@@ -1559,20 +1508,13 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 	}
 }
 
-// Tail-call targets always receive a 64-byte context buffer.
-//
-// The helper's ctx may be either host-owned memory from the region passed
-// to bpftime_prog::bpftime_prog_exec (whose pointer and size are published
-// per thread), or a replacement context the running BPF program built on
-// its own BPF stack and passed as r1. The BPF ABI carries no size for the
-// latter, so only pointers contained in the host entry region are bounded;
-// replacement contexts keep the historical full 64-byte copy.
-//
-// Safety of a replacement context (the pointer actually lands on the
-// program's BPF stack and 64 bytes are readable there) is a verifier/ABI
-// precondition this helper cannot enforce without BPF-stack metadata; a
-// malformed program pointing r1 outside its stack frame is tracked under
-// the verifier-bypass work (issue #699).
+// Tail-call targets always get a 64-byte context. The helper's ctx is either
+// host-owned memory from the per-thread bpftime_prog_exec region (bounded to
+// the region end for interior aliases) or a program-built replacement context
+// on the BPF stack, whose size the ABI does not carry, so it keeps the
+// historical full 64-byte copy. Replacement-context safety is a verifier/ABI
+// precondition; a malformed program is tracked under the verifier-bypass work
+// (issue #699).
 static void bpftime_prepare_tail_call_context(char (&context)[64],
 					      uint64_t ctx)
 {
@@ -1589,19 +1531,17 @@ static void bpftime_prepare_tail_call_context(char (&context)[64],
 			reinterpret_cast<uintptr_t>(entry.ptr);
 		const uintptr_t entry_end = entry_begin + entry.size;
 		if (ctx_addr >= entry_begin && ctx_addr < entry_end) {
-			// Inside the host entry region (exact base or an
-			// interior alias such as entry + 4): only the bytes
-			// from the alias to the region end are known valid.
+			// Interior alias (e.g. entry + 4): copy only the
+			// bytes known valid up to the region end.
 			copy_size = std::min(
 				static_cast<size_t>(entry_end - ctx_addr),
 				tail_call_context_size);
 		}
-		// Fully outside the region: a program-owned replacement
-		// context; copy all 64 bytes as the ABI historically does.
+		// Outside the region: a program-owned replacement context,
+		// copied in full as the ABI historically does.
 	} else {
-		// Helper reached without any published exec context: the
-		// real size is unknown, so keep the historical 64-byte copy
-		// (still capped to the destination buffer) and warn once.
+		// No published exec context: size is unknown, keep the
+		// historical 64-byte copy and warn once.
 		static std::atomic<bool> tail_call_ctx_info_warned{ false };
 		if (!tail_call_ctx_info_warned.exchange(
 			    true, std::memory_order_relaxed))
@@ -1855,9 +1795,9 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 	SPDLOG_DEBUG("tail call helper: calling prog fd {}", to_call_fd);
 
 	if (bpftime_is_prog_fd(to_call_fd)) {
-		// Keep the kernel-compatible 32-call cap on foreground workload
-		// threads, and allow 128 tail calls on out-of-process collector
-		// threads (software perf sampling / async tail-call drain).
+		// Kernel-compatible 32-call cap on foreground threads; 128 on
+		// out-of-process collector threads (perf sampling / async
+		// drain).
 		const uint32_t max_tail_call_cnt =
 			bpftime::current_perf_sample_override ? 128u : 32u;
 		if (current_tail_call_depth >= max_tail_call_cnt) {
@@ -1926,9 +1866,8 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		char context[64];
 		void *next_context = context;
 		size_t next_size = sizeof(context);
-		// Preserve complete register contexts and their writes across
-		// userspace tail calls. The exec metadata bounds interior aliases;
-		// short and program-built contexts keep the existing padded copy.
+		// Exec metadata bounds interior aliases; short/program-built
+		// contexts keep the existing padded 64-byte copy.
 		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
 			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
 			if (ctx >= begin && ctx - begin < entry->size) {
@@ -1962,10 +1901,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 	char context[64];
 	bpftime_prepare_tail_call_context(context, ctx);
 	LIBBPF_OPTS(bpf_test_run_opts, run_opts, .ctx_in = context,
-		    // .ctx_out = context_out,
-		    .ctx_size_in = sizeof(context),
-		    // .ctx_size_out = sizeof(context_out)
-	);
+		    .ctx_size_in = sizeof(context));
 	int err = bpf_prog_test_run_opts(to_call_fd, &run_opts);
 	if (err < 0) {
 		close(to_call_fd);
@@ -2060,33 +1996,23 @@ uint64_t bpftime_get_smp_processor_id() noexcept
 int64_t bpftime_csum_diff(const void *from, int from_size, const void *to,
 			  int to_size, int seed) noexcept
 {
-	int csum_diff = -EINVAL;
+	// Both buffer sizes must be a multiple of 4.
+	if (from_size % 4 != 0 || to_size % 4 != 0)
+		return -EINVAL;
 
-	if ((from_size % 4 != 0) || (to_size % 4 != 0)) {
-		// size of buffers should be a multiple of 4.
-		goto Exit;
-	}
-
-	csum_diff = seed;
+	int csum_diff = seed;
 	if (to != NULL) {
-		for (int i = 0; i < to_size / 2; i++) {
+		for (int i = 0; i < to_size / 2; i++)
 			csum_diff += (uint16_t)(*((uint16_t *)to + i));
-		}
 	}
 	if (from != NULL) {
-		for (int i = 0; i < from_size / 2; i++) {
+		for (int i = 0; i < from_size / 2; i++)
 			csum_diff += (uint16_t)(~*((uint16_t *)from + i));
-		}
 	}
-
-	// Adding 16-bit unsigned integers or their one's complement will
-	// produce a positive 32-bit integer, unless the length of the buffers
-	// is so long, that the signed 32 bit output overflows and produces a
-	// negative result.
-	if (csum_diff < 0) {
+	// 16-bit sums stay within positive int32 unless a very long buffer
+	// overflows it into a negative result.
+	if (csum_diff < 0)
 		csum_diff = -EINVAL;
-	}
-Exit:
 	return csum_diff;
 }
 
@@ -2113,13 +2039,10 @@ long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset) noexcept
 	if (unlikely(data > xdp->data_end - ETH_HLEN) || data > xdp->buffer_end)
 		return -EINVAL;
 	if (data < xdp->buffer_start) {
-		// The requested head is before the buffer, so the head can only
-		// move as far as buffer_start. Move the packet there so that the
-		// bytes xdp->data is about to point at are the packet, and so the
-		// move stays inside [buffer_start, buffer_end): the old form
-		// computed the destination as
-		// buffer_start + (buffer_start - data), which both lands past the
-		// requested head and can run beyond buffer_end.
+		// Clamp the move to buffer_start: the old destination formula
+		// buffer_start + (buffer_start - data) could run past
+		// buffer_end; shifting the packet inside [buffer_start,
+		// buffer_end) keeps every accessed byte inside the buffer.
 		uint64_t len = xdp->data_end - xdp->data;
 		if (len > xdp->buffer_end - xdp->buffer_start)
 			return -EINVAL;
@@ -2148,18 +2071,12 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
 
 using namespace bpftime;
 
-int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
-			    uint64_t, uint64_t) noexcept
+// User-stack helpers share one unwinder: resolve the uprobe attach impl and
+// run generate_stack. A missing context/impl fails with -ENOTSUP; zero frames
+// (a synthesized pt_regs outside a hook) is a normal empty stack, not an error.
+static constexpr int ATTACH_UPROBE = 6;
+static int64_t unwind_user_stack(attach::stack_walk_data &walk) noexcept
 {
-	(void)ctx_raw;
-	if (!(flags & BPF_F_USER_STACK)) {
-		SPDLOG_ERROR(
-			"bpftime_get_stackid only supports collect user stack!");
-		return -ENOTSUP;
-	}
-
-	const int ATTACH_UPROBE = 6;
-
 	auto *attach_ctx = ::try_get_global_attach_ctx();
 	if (attach_ctx == nullptr)
 		return -ENOTSUP;
@@ -2170,23 +2087,32 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 			"Unable to get stack id: frida_uprobe_attach_impl not registered");
 		return -ENOTSUP;
 	}
+	(*attach_impl)->call_attach_specific_function("generate_stack", &walk);
+	return 0;
+}
+
+int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
+			    uint64_t, uint64_t) noexcept
+{
+	(void)ctx_raw;
+	if (!(flags & BPF_F_USER_STACK)) {
+		SPDLOG_ERROR(
+			"bpftime_get_stackid only supports collect user stack!");
+		return -ENOTSUP;
+	}
 	attach::stack_walk_data walk;
-	(void)(*attach_impl)
-		->call_attach_specific_function("generate_stack", &walk);
-	// No frames is normal when the probe has no unwinding context, such as a
-	// syscall-trace or tracepoint program whose pt_regs was synthesized:
-	// treat it as an empty stack without allocating on the host heap (which
-	// can deadlock if the syscall fired while libc malloc held its arena lock).
+	if (int64_t err = unwind_user_stack(walk); err < 0)
+		return err;
 	const uint64_t *frames = walk.frames;
 	size_t frame_count = walk.count;
-
-	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
+	auto frames_to_skip =
+		static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
 	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip >= frame_count) {
-		frame_count = 0;
-	} else {
+	if (frames_to_skip < frame_count) {
 		frames += frames_to_skip;
 		frame_count -= frames_to_skip;
+	} else {
+		frame_count = 0;
 	}
 	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
 	int real_map_fd = (int)map_raw;
@@ -2199,10 +2125,7 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	int ret = (*impl)->fill_stack_trace(frames, frame_count,
 					    flags & BPF_F_REUSE_STACKID,
 					    flags & BPF_F_FAST_STACK_CMP);
-
 	SPDLOG_DEBUG("Got stackid {}", ret);
-	// Keep negative errno values (e.g. -EEXIST on a collision) intact;
-	// valid stack ids are non-negative and unchanged by the conversion.
 	return ret;
 }
 
@@ -2227,53 +2150,34 @@ int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
 			memset(buffer, 0, size);
 		return -EINVAL;
 	}
-	const int ATTACH_UPROBE = 6;
-
-	auto *attach_ctx = ::try_get_global_attach_ctx();
-	if (attach_ctx == nullptr)
-		return -ENOTSUP;
-	auto attach_impl =
-		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
-	if (!attach_impl.has_value()) {
-		SPDLOG_ERROR(
-			"Unable to get stack id: frida_uprobe_attach_impl not registered");
-		return -ENOTSUP;
-	}
 	attach::stack_walk_data walk;
-	auto raw_ptr = (*attach_impl)
-			       ->call_attach_specific_function("generate_stack",
-							       &walk);
-	if (raw_ptr == nullptr || walk.count == 0) {
-		// No frames: the probe ran where no userspace stack can be
-		// unwound, such as a syscall-trace or tracepoint program
-		// whose pt_regs was synthesized. The kernel reports that as
-		// an empty stack, so copy nothing and report zero bytes
-		// instead of an error the program would have to special-case.
+	if (int64_t err = unwind_user_stack(walk); err < 0)
+		return err;
+	auto frames_to_skip =
+		static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
+	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
+	// Empty stack (synthesized pt_regs outside a hook) precedes the skip
+	// check: the kernel reports zero bytes, not an error to special-case.
+	if (walk.count == 0) {
 		SPDLOG_DEBUG("No stack frames available");
 		if (size > 0)
 			memset(buffer, 0, size);
 		return 0;
 	}
-	const uint64_t *frames = walk.frames;
-	size_t frame_count = walk.count;
-
-	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
-	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip > frame_count) {
+	if (frames_to_skip > walk.count) {
 		if (size > 0)
 			memset(buffer, 0, size);
 		return -EFAULT;
 	}
-
-	// Both operands must be the same type: on arm64 Darwin uint64_t is
-	// unsigned long long while size_t is unsigned long, which libc++ rejects.
+	// Matching size_t casts: on arm64 Darwin uint64_t is unsigned long
+	// long.
 	auto frames_to_copy =
-		std::min(static_cast<size_t>(frame_count - frames_to_skip),
+		std::min(static_cast<size_t>(walk.count - frames_to_skip),
 			 static_cast<size_t>(size / sizeof(uint64_t)));
 	auto size_to_copy = frames_to_copy * sizeof(uint64_t);
 	SPDLOG_DEBUG("Copied {} bytes of stack", size_to_copy);
 	if (size_to_copy > 0)
-		memcpy(buffer, frames + frames_to_skip, size_to_copy);
+		memcpy(buffer, walk.frames + frames_to_skip, size_to_copy);
 	if (size > size_to_copy)
 		memset(static_cast<char *>(buffer) + size_to_copy, 0,
 		       size - size_to_copy);
@@ -2574,53 +2478,72 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 	}();
 	(void)vdso_getcpu_ready;
 #endif
+	// Compact data-driven registry. HK/HB map BPF_FUNC_x / "bpf_x" to a
+	// bpftime_/bpf_ implementation, HA spells out an aliased id/name/fn
+	// triple; exact helper ids, names and registration order are preserved.
+#define HK(x)                                                                  \
+	{                                                                      \
+		BPF_FUNC_##x, "bpf_" #x, bpftime_##x                           \
+	}
+#define HB(x)                                                                  \
+	{                                                                      \
+		BPF_FUNC_##x, "bpf_" #x, bpf_##x                               \
+	}
+#define HA(id, name, fn)                                                       \
+	{                                                                      \
+		BPF_FUNC_##id, name, fn                                        \
+	}
 	static const bpftime_helper_info kernel_helpers[] = {
-		{ BPF_FUNC_probe_read, "bpf_probe_read", bpftime_probe_read },
+		HK(probe_read),
 #if defined(__linux__) && defined(__x86_64__)
-		{ BPF_FUNC_get_numa_node_id, "bpf_get_numa_node_id", bpftime_get_numa_node_id },
+		HK(get_numa_node_id),
 #endif
-		{ BPF_FUNC_get_smp_processor_id, "bpf_get_smp_processor_id", bpftime_get_smp_processor_id },
-		{ BPF_FUNC_csum_diff, "bpf_csum_diff", bpftime_csum_diff },
-		{ BPF_FUNC_xdp_adjust_head, "bpf_xdp_adjust_head", bpftime_xdp_adjust_head },
-		{ BPF_FUNC_xdp_adjust_tail, "bpf_xdp_adjust_tail", bpftime_xdp_adjust_tail },
-		{ BPF_FUNC_probe_read_kernel, "bpf_probe_read_kernel", bpftime_probe_read },
-		{ BPF_FUNC_probe_read_user, "bpf_probe_read_user", bpftime_probe_read },
-		{ BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns },
-		{ BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns },
-		{ BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns },
-		{ BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write },
-		{ BPF_FUNC_snprintf, "bpf_snprintf", bpftime_snprintf },
-		{ BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk },
-		{ BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk },
-		{ BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32 },
-		{ BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid },
+		HK(get_smp_processor_id),
+		HK(csum_diff),
+		HK(xdp_adjust_head),
+		HK(xdp_adjust_tail),
+		HA(probe_read_kernel, "bpf_probe_read_kernel",
+		   bpftime_probe_read),
+		HA(probe_read_user, "bpf_probe_read_user", bpftime_probe_read),
+		HK(ktime_get_ns),
+		HK(ktime_get_boot_ns),
+		HK(ktime_get_tai_ns),
+		HK(seq_write),
+		HK(snprintf),
+		HK(trace_printk),
+		HK(trace_vprintk),
+		HK(get_prandom_u32),
+		HK(get_current_pid_tgid),
 #if __linux__
-		{ BPF_FUNC_get_current_cgroup_id, "bpf_get_current_cgroup_id", bpftime_get_current_cgroup_id },
+		HK(get_current_cgroup_id),
 #endif
-		{ BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid },
-		{ BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid },
-		{ BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task },
-		{ BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task },
-		{ BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm },
-		{ BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return },
-		{ BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp },
-		{ BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user },
-		{ BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval },
-		{ BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str },
-		{ BPF_FUNC_probe_read_kernel_str, "bpf_probe_read_kernel_str", bpf_probe_read_str },
-		{ BPF_FUNC_probe_read_str, "bpf_probe_str", bpf_probe_read_str },
-		{ BPF_FUNC_get_stack, "bpf_get_stack", bpftime_get_stack },
-		{ BPF_FUNC_get_stackid, "bpf_get_stackid", bpftime_get_stackid },
-		{ BPF_FUNC_ktime_get_coarse_ns, "bpf_ktime_get_coarse_ns", bpf_ktime_get_coarse_ns },
-		{ BPF_FUNC_ringbuf_reserve, "bpf_ringbuf_reserve", bpf_ringbuf_reserve },
-		{ BPF_FUNC_ringbuf_submit, "bpf_ringbuf_submit", bpf_ringbuf_submit },
-		{ BPF_FUNC_ringbuf_discard, "bpf_ringbuf_discard", bpf_ringbuf_discard },
-		{ BPF_FUNC_perf_event_output, "bpf_perf_event_output", bpf_perf_event_output },
-		{ BPF_FUNC_ringbuf_output, "bpf_ringbuf_output", bpf_ringbuf_output },
-		{ BPF_FUNC_ringbuf_query, "bpf_ringbuf_query", bpf_ringbuf_query },
-		{ BPF_FUNC_tail_call, "bpf_tail_call", bpftime_tail_call },
-		{ BPF_FUNC_get_attach_cookie, "bpf_get_attach_cookie", bpftime_get_attach_cookie },
-		{ BPF_FUNC_get_func_ip, "bpf_get_func_ip", bpftime_get_func_ip },
+		HK(get_ns_current_pid_tgid),
+		HB(get_current_uid_gid),
+		HK(get_current_task),
+		HA(get_current_task_btf, "bpf_get_current_task_btf",
+		   bpftime_get_current_task),
+		HK(get_current_comm),
+		HK(override_return),
+		HK(strncmp),
+		HK(probe_write_user),
+		HK(set_retval),
+		HA(probe_read_user_str, "bpf_probe_read_str",
+		   bpf_probe_read_str),
+		HA(probe_read_kernel_str, "bpf_probe_read_kernel_str",
+		   bpf_probe_read_str),
+		HA(probe_read_str, "bpf_probe_str", bpf_probe_read_str),
+		HK(get_stack),
+		HK(get_stackid),
+		HB(ktime_get_coarse_ns),
+		HB(ringbuf_reserve),
+		HB(ringbuf_submit),
+		HB(ringbuf_discard),
+		HB(perf_event_output),
+		HB(ringbuf_output),
+		HB(ringbuf_query),
+		HK(tail_call),
+		HK(get_attach_cookie),
+		HK(get_func_ip),
 	};
 	static const bpftime_helper_group kernel_helper_group(kernel_helpers);
 	return kernel_helper_group;
@@ -2628,15 +2551,19 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 
 const bpftime_helper_group &bpftime_helper_group::get_shm_maps_helper_group()
 {
+#define HM(x)                                                                  \
+	{                                                                      \
+		BPF_FUNC_map_##x, "bpf_map_" #x, bpftime_map_##x##_helper      \
+	}
 	static const bpftime_helper_info shm_maps_helpers[] = {
-		{ BPF_FUNC_map_lookup_elem, "bpf_map_lookup_elem", bpftime_map_lookup_elem_helper },
-		{ BPF_FUNC_map_update_elem, "bpf_map_update_elem", bpftime_map_update_elem_helper },
-		{ BPF_FUNC_map_delete_elem, "bpf_map_delete_elem", bpftime_map_delete_elem_helper },
-		{ BPF_FUNC_map_push_elem, "bpf_map_push_elem", bpftime_map_push_elem_helper },
-		{ BPF_FUNC_map_pop_elem, "bpf_map_pop_elem", bpftime_map_pop_elem_helper },
-		{ BPF_FUNC_map_peek_elem, "bpf_map_peek_elem", bpftime_map_peek_elem_helper },
-		{ BPF_FUNC_map_lookup_percpu_elem, "bpf_map_lookup_percpu_elem", bpftime_map_lookup_percpu_elem_helper },
+		HM(lookup_elem),	HM(update_elem), HM(delete_elem),
+		HM(push_elem),		HM(pop_elem),	 HM(peek_elem),
+		HM(lookup_percpu_elem),
 	};
+#undef HM
+#undef HA
+#undef HB
+#undef HK
 	static const bpftime_helper_group shm_maps_group(shm_maps_helpers);
 	return shm_maps_group;
 }
@@ -2645,28 +2572,29 @@ const bpftime_helper_group &bpftime_helper_group::get_shm_maps_helper_group()
 std::map<int32_t, verifier::BpftimeHelperProrotype> get_ufunc_helper_protos()
 {
 	using namespace verifier;
-	std::map<int32_t, BpftimeHelperProrotype> result;
-	result[UFUNC_HELPER_ID_FIND_ID] = BpftimeHelperProrotype{
-		.name = "__ebpf_call_find_ufunc_id",
-		.return_type = EBPF_RETURN_TYPE_INTEGER,
-		.argument_type = { EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM_OR_NULL,
-				   EBPF_ARGUMENT_TYPE_DONTCARE,
-				   EBPF_ARGUMENT_TYPE_DONTCARE,
-				   EBPF_ARGUMENT_TYPE_DONTCARE,
-				   EBPF_ARGUMENT_TYPE_DONTCARE }
+	// Both ufunc helpers return an integer and take five arguments, the
+	// trailing three DONTCARE; only the first two types differ.
+	auto make = [](const char *name, bpftime_argument_type_t first,
+		       bpftime_argument_type_t second) {
+		return BpftimeHelperProrotype{
+			.name = name,
+			.return_type = EBPF_RETURN_TYPE_INTEGER,
+			.argument_type = { first, second,
+					   EBPF_ARGUMENT_TYPE_DONTCARE,
+					   EBPF_ARGUMENT_TYPE_DONTCARE,
+					   EBPF_ARGUMENT_TYPE_DONTCARE }
+		};
 	};
-
-	result[UFUNC_HELPER_ID_DISPATCHER] = BpftimeHelperProrotype{
-		.name = "__ebpf_call_ufunc_dispatcher",
-		.return_type = EBPF_RETURN_TYPE_INTEGER,
-		.argument_type = { EBPF_ARGUMENT_TYPE_ANYTHING,
-				   EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM_OR_NULL,
-				   EBPF_ARGUMENT_TYPE_DONTCARE,
-				   EBPF_ARGUMENT_TYPE_DONTCARE,
-				   EBPF_ARGUMENT_TYPE_DONTCARE }
+	return {
+		{ UFUNC_HELPER_ID_FIND_ID,
+		  make("__ebpf_call_find_ufunc_id",
+		       EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM_OR_NULL,
+		       EBPF_ARGUMENT_TYPE_DONTCARE) },
+		{ UFUNC_HELPER_ID_DISPATCHER,
+		  make("__ebpf_call_ufunc_dispatcher",
+		       EBPF_ARGUMENT_TYPE_ANYTHING,
+		       EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM_OR_NULL) },
 	};
-
-	return result;
 }
 #endif
 
