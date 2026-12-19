@@ -88,6 +88,9 @@ extern "C" bool bpftime_global_shm_is_initialized()
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
+	// Unlink every per-object flat segment of this session as well, so a
+	// removed or recreated tracing session leaves no stale /dev/shm files.
+	shm_region_sweep_base(get_global_shm_name());
 	if (boost::interprocess::shared_memory_object::remove(
 		    get_global_shm_name()) != false) {
 		SPDLOG_INFO("Global shm removed");
@@ -390,10 +393,12 @@ int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
 	return set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd,
-					    bpftime::bpf_perf_event_handler(
-						    cpu, sample_type, config, segment),
-					    segment);
+		return manager->set_handler(
+			fd,
+			bpftime::bpf_perf_event_handler(
+				static_cast<uint32_t>(fd), cpu, sample_type,
+				config, get_global_shm_name(), segment),
+			segment);
 	});
 }
 
@@ -949,7 +954,9 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_DEBUG(
 			"start: bpftime_shm for server setup for memory size {}",
 			memory_size);
-		boost::interprocess::shared_memory_object::remove(shm_name);
+	// Also drop per-object segments a crashed session left behind.
+	shm_region_sweep_base(shm_name);
+	boost::interprocess::shared_memory_object::remove(shm_name);
 		// create the shm
 		SPDLOG_DEBUG(
 			"done: bpftime_shm for server setup: remove installed segment");

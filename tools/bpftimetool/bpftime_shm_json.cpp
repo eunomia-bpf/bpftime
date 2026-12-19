@@ -690,7 +690,7 @@ public:
 				else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
 					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
 				else if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
-					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
+					staged.emplace_back(fd, bpf_perf_event_handler(static_cast<uint32_t>(fd), d->cpu, d->sample_type, d->config, get_global_shm_name(), shm.segment));
 				else
 					return r.fail("unsupported perf event type");
 				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second)) {

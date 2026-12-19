@@ -3,9 +3,10 @@
 // Reservation lock semantics for the userspace ring buffer: multi-lap
 // wraparound under concurrent in-process and forked producers, waiting on a
 // live holder, and SIGKILL holder recovery via the robust process-shared
-// mutex. Records drain through ringbuf::fetch_data(), which follows the
-// same acquire-load / BUSY_BIT / roundup_len protocol as libbpf's
-// ringbuf_process_ring().
+// mutex. Records drain through ringbuf_map_impl::fetch_data(), which follows
+// the same acquire-load / BUSY_BIT / roundup_len protocol as libbpf's
+// ringbuf_process_ring(). The ring data itself lives in a per-object flat
+// POSIX segment; the managed shm only stores the object and its robust mutex.
 #include "catch2/catch_test_macros.hpp"
 #include "../common_def.hpp"
 #include <bpf_map/userspace/ringbuf_map.hpp>
@@ -36,7 +37,7 @@ struct record_header {
 	uint64_t seq;
 };
 
-void produce(bpftime::ringbuf &rb, uint64_t producer, uint64_t seq)
+void produce(bpftime::ringbuf_map_impl &rb, uint64_t producer, uint64_t seq)
 {
 	size_t size =
 		payload_sizes[(producer + seq) % std::size(payload_sizes)];
@@ -68,23 +69,34 @@ template <typename Pred> void wait_until(Pred pred)
 		sched_yield();
 	}
 }
-} // namespace
 
+// Fresh managed segment plus its attached per-object ring, with teardown.
+struct ring_test_fixture {
+	std::string name;
+	shm_remove remover;
+	boost::interprocess::managed_shared_memory shm;
+	bpftime::ringbuf_map_impl *rb;
+	ring_test_fixture(const char *tag, const char *map_name)
+		: name(std::string(tag) + std::to_string(getpid())),
+		  remover(name.c_str()),
+		  shm(boost::interprocess::create_only, name.c_str(), 1 << 20)
+	{
+		auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(
+			map_name)(RING_SIZE, name.c_str(), 0);
+		REQUIRE(map_ptr->attach_region() == 0);
+		rb = map_ptr->get_ringbuf();
+	}
+};
+} // namespace
 // Variable-size records cross many full ring laps while in-process threads
 // (and, on Linux, forked processes sharing the segment) reserve
 // concurrently; every record arrives exactly once with an intact sequence.
 TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveWrapShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	const char *MAP_NAME = "ringbuf_reserve_mp_map";
-	auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(MAP_NAME)(
-		RING_SIZE, shm);
-	auto *rb = map_ptr->get_ringbuf();
+	constexpr const char *MAP_NAME = "ringbuf_reserve_mp_map";
+	ring_test_fixture fx("RingbufReserveWrapShm-", MAP_NAME);
+	auto *rb = fx.rb;
 	constexpr size_t nr_threads = 4;
 	constexpr uint64_t per_thread = 1200;
 #if defined(__linux__)
@@ -107,6 +119,10 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 		if (found.first == nullptr || found.second != 1)
 			return 10;
 		auto *child_rb = found.first->get_ringbuf();
+		// Cold setup in this process: map the flat segment before any
+		// reserve can run.
+		if (child_rb->attach_region() != 0)
+			return 11;
 		for (uint64_t i = 0; i < per_child; ++i)
 			produce(*child_rb, producer, i);
 		return 0;
@@ -116,7 +132,7 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 		pid_t pid = fork();
 		REQUIRE(pid >= 0);
 		if (pid == 0)
-			_exit(child_run(nr_threads + c, shm_name.c_str(),
+			_exit(child_run(nr_threads + c, fx.name.c_str(),
 					MAP_NAME));
 		children.push_back(pid);
 	}
@@ -162,13 +178,8 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 TEST_CASE("Ringbuf reserve waits for a live lock holder",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveLiveHolderShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	ring_test_fixture fx("RingbufReserveLiveHolderShm-", "ringbuf_live");
+	auto *rb = fx.rb;
 	std::atomic<bool> holder_started{ false };
 	std::thread holder([&] {
 		rb->lock_for_testing();
@@ -195,13 +206,8 @@ TEST_CASE("Ringbuf reserve waits for a live lock holder",
 TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveDeadHolderShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	ring_test_fixture fx("RingbufReserveDeadHolderShm-", "ringbuf_dead");
+	auto *rb = fx.rb;
 	int pipefd[2];
 	REQUIRE(pipe(pipefd) == 0);
 	pid_t child = fork();
@@ -243,13 +249,8 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
 	  "[ringbuf_map][conformance]")
 {
-	const std::string name =
-		"RingbufDiscardBusy-" + std::to_string(getpid());
-	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	ring_test_fixture fx("RingbufDiscardBusy-", "ringbuf_discard");
+	auto *rb = fx.rb;
 	struct item {
 		uint64_t tag;
 		size_t len;

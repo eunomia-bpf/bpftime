@@ -2047,7 +2047,13 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 
 static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
 {
-	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
+	if (addr == nullptr || size == 0)
+		return false;
+	// Ringbuf and software perf mocked mmaps return addresses inside
+	// per-object flat segments rather than the global managed segment.
+	if (bpftime::shm_region_contains(addr, size))
+		return true;
+	if (!bpftime_global_shm_is_initialized())
 		return false;
 	const auto &shm = bpftime::shm_holder.global_shared_memory;
 	// SHM_NO_CREATE leaves the segment default-constructed: it has no

@@ -28,7 +28,7 @@ int collect(void *ctx, void *data, size_t len)
 	return 0;
 }
 
-void produce(bpftime::ringbuf &rb, size_t size, uint8_t fill)
+void produce(bpftime::ringbuf_map_impl &rb, size_t size, uint8_t fill)
 {
 	void *sample = rb.reserve(size, MAP_FD);
 	REQUIRE(sample != nullptr);
@@ -44,14 +44,16 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 	  "delivered",
 	  "[ringbuf_map]")
 {
-	const test_shm_name SHM_NAME("RingbufMapWrapTestShmCatch2");
-	shm_remove remover((std::string(SHM_NAME)));
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHM_NAME, 1 << 20);
+	const test_shm_name shm_name("RingbufMapWrapTestShmCatch2");
+	shm_remove remover{ std::string(shm_name) };
+	boost::interprocess::managed_shared_memory seg(
+		boost::interprocess::create_only, shm_name, 1 << 20);
 
 	const uint32_t max_ent = getpagesize();
-	bpftime::ringbuf_map_impl map(max_ent, shm);
-	auto *rb = map.get_ringbuf();
+	auto *map_ptr = seg.construct<bpftime::ringbuf_map_impl>(
+		"ringbuf")(max_ent, shm_name, 0);
+	REQUIRE(map_ptr->attach_region() == 0);
+	auto *rb = map_ptr->get_ringbuf();
 
 	// 48 byte payloads take 56 bytes on the ring, and 56 divides
 	// max_ent - 8 for 4 KiB pages: after filling the ring up to that point

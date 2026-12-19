@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -205,6 +206,28 @@ static int check_perf_dummy_passthrough(void)
 	close(out_fd);
 	return ok ? 0 : 23;
 }
+/* Per-object perf segments are tmpfs-backed and unbounded by the global
+ * segment; cap RLIMIT_AS so the multi-MB mapping fails with ENOMEM. */
+static int cap_address_space_for_big_mmap(void)
+{
+	FILE *f = fopen("/proc/self/status", "r");
+	if (f == NULL)
+		return -1;
+	unsigned long vm_kb = 0;
+	char line[256];
+	while (fgets(line, sizeof(line), f) != NULL)
+		if (sscanf(line, "VmSize: %lu kB", &vm_kb) == 1)
+			break;
+	fclose(f);
+	if (vm_kb == 0)
+		return -1;
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_AS, &rl) != 0)
+		return -1;
+	rl.rlim_cur = (rlim_t)(vm_kb + 256) * 1024UL;
+	return setrlimit(RLIMIT_AS, &rl);
+}
+
 static int trigger_perf_mmap(void)
 {
 	struct perf_event_attr attr;
@@ -219,6 +242,8 @@ static int trigger_perf_mmap(void)
 		return 2;
 	}
 	size_t length = (size_t)getpagesize() + 8 * 1024 * 1024;
+	if (cap_address_space_for_big_mmap() != 0)
+		return 24;
 	/* The interposer must not leak the caller's stale errno on failure. */
 	errno = E2BIG;
 	void *buffer =

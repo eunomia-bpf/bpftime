@@ -938,11 +938,8 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		REQUIRE(st.bad == 0);
 
 		guard.cleanup();
-		try {
-			boost::interprocess::shared_memory_object::remove(
-				shm.c_str());
-		} catch (...) {
-		}
+		// Production teardown also sweeps the per-object flat segments.
+		bpftime_remove_global_shm();
 	}
 
 	SECTION("Crashed server: SIGKILL-stale shm is reclaimed and reset")
@@ -1009,11 +1006,8 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		REQUIRE(WEXITSTATUS(st) == 0);
 		for (const auto *p : { ra.c_str(), xa.c_str(), rb.c_str(), xb.c_str() })
 			unlink(p);
-		try {
-			boost::interprocess::shared_memory_object::remove(
-				shm.c_str());
-		} catch (...) {
-		}
+		// Production teardown also sweeps the per-object flat segments.
+		bpftime_remove_global_shm();
 	}
 }
 #endif

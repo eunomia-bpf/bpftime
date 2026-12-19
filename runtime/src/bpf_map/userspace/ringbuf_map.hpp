@@ -5,89 +5,74 @@
  */
 #ifndef _RINGBUF_MAP_HPP
 #define _RINGBUF_MAP_HPP
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
+#include <bpftime_shm_region.hpp>
 #include <cstddef>
 #include <cstdint>
 #include "robust_shm_mutex.hpp"
 
 namespace bpftime
 {
-class ringbuf {
-	using vec_allocator = boost::interprocess::allocator<
-		char,
-		boost::interprocess::managed_shared_memory::segment_manager>;
-	using buf_vec = boost::interprocess::vector<char, vec_allocator>;
-	uint32_t max_ent;
-	uint32_t mask() const noexcept { return max_ent - 1; }
-	boost::interprocess::offset_ptr<unsigned long> consumer_pos;
-	boost::interprocess::offset_ptr<unsigned long> producer_pos;
-	boost::interprocess::offset_ptr<uint8_t> data;
+// Userspace BPF ring buffer backed by one per-object flat POSIX segment:
+// [consumer page][producer page][2 * max_entries data mirror]. The object
+// stores POD metadata only; the segment is mapped on the cold setup path and
+// event callbacks resolve it through shm_region_lookup() with no syscall.
+class ringbuf_map_impl
+{
+	uint32_t max_ent = 0;
+	char region_name[SHM_REGION_NAME_CAP] = {};
+	// Inode of the segment attach_region() created; a process-local
+	// mapping is reused only for this exact creation.
+	uint64_t region_stamp = 0;
 	// Self-healing robust mutex: a producer killed mid-reserve recovers via
 	// EOWNERDEAD without poisoning the ring.
 	mutable robust_shm_recovering_mutex reserve_lock;
-	buf_vec raw_buffer;
+
+	struct ring_view {
+		unsigned long *consumer_pos;
+		unsigned long *producer_pos;
+		uint8_t *data;
+	};
+	ring_view ring_layout() const noexcept;
 
     public:
+	static constexpr bool should_lock = false;
+
+	// Records the deterministic segment name; the flat segment is created
+	// explicitly via attach_region() once the handler slot is committed.
+	ringbuf_map_impl(uint32_t max_ent, const char *base_name, uint32_t id);
+	~ringbuf_map_impl();
+
+	static size_t required_bytes(uint32_t max_ent) noexcept
+	{
+		return static_cast<size_t>(getpagesize()) * 2 +
+		       static_cast<size_t>(max_ent) * 2;
+	}
+	// Cold setup path: create (server) or open (agent scan) the segment.
+	int attach_region() noexcept;
+
 	bool has_data() const;
 	void *reserve(size_t size, int self_fd);
 	void submit(const void *sample, bool discard);
 	uint64_t query(uint64_t flags) const;
 	int fetch_data(int (*)(void *ctx, void *data, size_t len), void *ctx);
-	ringbuf(uint32_t max_ent,
-		boost::interprocess::managed_shared_memory &memory);
-	~ringbuf() = default;
-	friend class ringbuf_map_impl;
-
-	void lock_for_testing() const { (void)reserve_lock.lock(); }
-	void unlock_for_testing() const { reserve_lock.unlock(); }
-};
-
-class ringbuf_map_impl {
-	ringbuf ringbuf_impl;
-
-    public:
-	static constexpr bool should_lock = false;
-
-	ringbuf_map_impl(uint32_t max_ent,
-			 boost::interprocess::managed_shared_memory &memory)
-		: ringbuf_impl(max_ent, memory)
-	{
-	}
 
 	void *elem_lookup(const void *key);
 	long elem_update(const void *key, const void *value, uint64_t flags);
 	long elem_delete(const void *key);
 	int map_get_next_key(const void *key, void *next_key);
 
-	ringbuf *get_ringbuf() noexcept { return &ringbuf_impl; }
-	bool has_data() const { return ringbuf_impl.has_data(); }
-	int fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
-	{
-		return ringbuf_impl.fetch_data(cb, ctx);
-	}
+	ringbuf_map_impl *get_ringbuf() noexcept { return this; }
 	void *get_consumer_page() const noexcept
 	{
-		return ringbuf_impl.consumer_pos.get();
+		return ring_layout().consumer_pos;
 	}
 	void *get_producer_page() const noexcept
 	{
-		return ringbuf_impl.producer_pos.get();
+		return ring_layout().producer_pos;
 	}
-	void *reserve(size_t size, int self_fd)
-	{
-		return ringbuf_impl.reserve(size, self_fd);
-	}
-	void submit(const void *sample, bool discard)
-	{
-		ringbuf_impl.submit(sample, discard);
-	}
-	uint64_t query(uint64_t flags) const
-	{
-		return ringbuf_impl.query(flags);
-	}
+
+	void lock_for_testing() const { (void)reserve_lock.lock(); }
+	void unlock_for_testing() const { reserve_lock.unlock(); }
 };
 
 } // namespace bpftime

@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_region.hpp"
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
 #include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
@@ -13,6 +14,7 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
+#include <boost/scope_exit.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
@@ -293,5 +295,55 @@ TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 	peer.destroy_ptr(bad_hash);
 	peer.destroy_ptr(bad_arr);
 	peer.destroy_ptr(arr);
+}
+#endif
+
+#if defined(__linux__)
+// Two owners 16 KiB apart share one home bucket, so the second entry sits
+// on the first entry's open-addressing probe chain.
+TEST_CASE("shm_region table probes past a closed slot to a colliding live entry",
+	  "[shm_safe]")
+{
+	alignas(16384) static char owner_storage[32768];
+	const void *owner_a = &owner_storage[0];
+	const void *owner_b = &owner_storage[16384];
+	constexpr size_t mask = SHM_REGION_TABLE_SLOTS - 1;
+	REQUIRE(((reinterpret_cast<uintptr_t>(owner_a) >> 4) & mask) ==
+		((reinterpret_cast<uintptr_t>(owner_b) >> 4) & mask));
+	const std::string na =
+		"/bpft_test_probe_a_" + std::to_string(getpid());
+	const std::string nb =
+		"/bpft_test_probe_b_" + std::to_string(getpid());
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		shm_unlink(na.c_str());
+		shm_unlink(nb.c_str());
+	};
+	uint64_t sa = 0, sb = 0, sa2 = 0;
+	int err = 0;
+	void *ba = shm_region_attach(owner_a, na.c_str(), 4096, true, &sa,
+				     &err);
+	void *bb = shm_region_attach(owner_b, nb.c_str(), 4096, true, &sb,
+				     &err);
+	REQUIRE(ba != nullptr);
+	REQUIRE(bb != nullptr);
+	REQUIRE(shm_region_lookup(owner_a, sa) == ba);
+	REQUIRE(shm_region_lookup(owner_b, sb) == bb);
+	// Close the first chain entry: its tombstone must not hide the live
+	// colliding second entry, while the closed owner misses.
+	shm_region_close(owner_a, na.c_str());
+	REQUIRE(shm_region_lookup(owner_a, sa) == nullptr);
+	REQUIRE(shm_region_lookup(owner_b, sb) == bb);
+	// Recreate the first owner: the tombstone is recycled without a
+	// duplicate key, and both owners still resolve to their own mappings.
+	void *ba2 = shm_region_attach(owner_a, na.c_str(), 4096, true,
+				      &sa2, &err);
+	REQUIRE(ba2 != nullptr);
+	REQUIRE(shm_region_lookup(owner_a, sa2) == ba2);
+	REQUIRE(shm_region_lookup(owner_b, sb) == bb);
+	shm_region_close(owner_a, na.c_str());
+	shm_region_close(owner_b, nb.c_str());
+	REQUIRE(access(("/dev/shm" + na).c_str(), F_OK) != 0);
+	REQUIRE(access(("/dev/shm" + nb).c_str(), F_OK) != 0);
 }
 #endif

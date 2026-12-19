@@ -15,6 +15,23 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: back the userspace ring buffer and software perf buffers with NCCL-style per-object flat POSIX segments, mapped only on cold setup paths so host event callbacks stay lookup-only** (#1436; executes the #1280 flat-layout redline, alternative #1308 closed as superseded).
+
+  > 共享内存是不是说参考 NCCL？之前还让人 review 了
+  >
+  > 已审查通过的 #1280 核心布局（零自定义分配器、零 offset_ptr、目标代码净减少）就按照这做，不符合的关闭
+  >
+  > 全部都要显著减少.
+  >
+  > 最好都是净减少, 立刻并行, 记住, 以后这些问题禁止问我, 寄到很多地方
+
+  - **One flat POSIX segment per object**: every ring buffer and software perf event buffer gets its own named segment created with `shm_open(O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, mode 0600)` + `ftruncate` + `mmap(MAP_SHARED, ..., 0)`, the same per-channel flat-segment pattern as NCCL's `shm.cc`. Ring layout stays `[consumer page][producer page][2 * max_entries data mirror]`; perf layout stays `[perf_event_mmap_page header page][power-of-two data ring]`. Deterministic FNV-1a names (`/bpft_<hash>_rb_<id>` / `..._pf_<id>`, within Darwin's 31-byte `PSHMNAMLEN`) let every process open the same segment without a handshake.
+  - **Zero `offset_ptr`, zero custom allocator, zero Boost in the new segments**: the five `boost::interprocess::offset_ptr` fields (three on the ring buffer, two on the perf buffer) and the Boost `vector` / aligned segment-manager allocations are deleted; the SHM-resident objects keep only POD metadata (`max_entries`, page size, fixed region name, creation inode stamp) plus the existing self-healing robust mutexes. `runtime/include/bpftime_shm_region.hpp` is pure POSIX, `noexcept`, heap-free and exception-free, and returns negative error codes without assigning `errno`.
+  - **Mapping happens only on cold paths; the event path is lookup-only**: every `shm_open`/`fstat`/`mmap` runs either in server setup (`bpf_map_handler::map_init` ring creation, `software_perf_event_buffer::ensure_mmap_buffer` perf sizing) or in the agent's cold attach/refresh scan (`bpf_attach_ctx::init_attach_ctx_from_handlers` / `attach_uninstantiated_handlers`, which call one `attach_region()` per ring/perf handler while the context lock and the shm lifecycle lock are held). `bpf_ringbuf_reserve`/`submit` and `bpf_perf_event_output` then only read the fixed process-local mapping table (`shm_region_lookup`, one acquire-load probe sequence); a miss drops the event and never issues a syscall. This supersedes the earlier lazy first-touch mapping design of this PR, which put `shm_open`+`mmap` inside the host event callback.
+  - **No seqlock/CAS cache**: because table writes are confined to the serialized cold paths (a slot is empty, tombstoned on close so colliding probe chains stay intact, or filled once with `owner` stored last under release semantics; readers probe past tombstones and stop only at an empty slot), the process-local table is a plain fixed 1024-slot zero-heap open-addressed array; the per-slot seqlock/CAS machinery of the earlier revision is deleted rather than documented as an exception. A recreated object at a reused owner address replaces its stale entry in place, and opens verify the segment inode (`region_stamp`) and minimum size, so a reused fd or address never aliases an unlinked segment.
+  - **Crash safety and teardown**: `ftruncate` zero-fills each segment, so a `SIGKILL`ed holder leaves no dangling allocation; the retained robust mutexes still recover via `EOWNERDEAD`. Destructors unlink their own object, and `bpftime_remove_global_shm()`, `shm_remove` and the syscall-server teardown additionally sweep every `/bpft_<hash>_*` segment of the session, leaving zero stale `/dev/shm` files. The syscall-server interior-`munmap` check recognizes the per-object mappings, keeping the emulated `mmap`/`munmap` contract identical for real libbpf consumers.
+  - **Scope discipline**: no new CMake flag, environment variable, CI workflow or lock primitive (`robust_shm_mutex.hpp` is untouched), no C++ exceptions and no internal `errno` writes in the new code; the change is limited to the ring buffer, software perf event buffer and their mmap teardown path, and the diff is net smaller than the revision it replaces.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
