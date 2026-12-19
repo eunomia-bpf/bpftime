@@ -456,13 +456,6 @@ static void quiesce_agent_for_process_exit() noexcept
 	static std::atomic<bool> exit_quiesced{ false };
 	if (exit_quiesced.exchange(true, std::memory_order_acq_rel))
 		return;
-	// atexit handlers survive fork(); a forked child that inherited the
-	// registration must not quiesce the parent's agent session. When no
-	// init pid is recorded the agent never initialized, so quiescing is a
-	// no-op guarded by the state checks below.
-	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
-	if (init_pid != 0 && getpid() != init_pid)
-		return;
 	bpftime::attach::process_attach_callbacks_suppressed.store(
 		true, std::memory_order_release);
 	stop_syscall_dispatch_at_exit();
@@ -984,8 +977,7 @@ bpftime_darwin_agent_entry() noexcept
 	int stay_resident = 0;
 	injected_with_frida = false;
 	// On success bpftime_agent_main_impl() registers the single
-	// quiesce_agent_for_process_exit() atexit callback, whose pid check
-	// skips forked children.
+	// quiesce_agent_for_process_exit() atexit callback.
 	bpftime_agent_main_impl("", &stay_resident);
 }
 #endif
