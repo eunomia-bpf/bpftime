@@ -51,7 +51,7 @@ This will build:
 1. To run the benchmark with BPF probes attached:
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   benchmark/gpu/micro/cuda_probe
 # in another terminal
 BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \

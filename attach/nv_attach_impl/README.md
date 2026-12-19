@@ -221,6 +221,6 @@ BPFTIME_MAP_GPU_THREAD_COUNT=8192 \
 BPFTIME_SM_ARCH=sm_80 \
 BPFTIME_GPU_ARRAY_GDRCOPY=1 \
 BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES=8192 \
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   ./my_cuda_probe
 ```

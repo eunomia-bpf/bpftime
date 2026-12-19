@@ -29,7 +29,7 @@ sudo benchmark/fuse/filebench getdents64 benchmark/fuse/test_mount
 run server:
 
 ```console
-sudo BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so benchmark/fuse/bpf/fs-cache
+sudo BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so benchmark/fuse/bpf/fs-cache
 ```
 
 run agent

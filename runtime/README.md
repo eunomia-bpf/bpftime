@@ -130,7 +130,7 @@ The runtime supports various eBPF program attachment types:
 - Intercepts eBPF-related system calls
 - Redirects to userspace runtime or kernel as configured
 
-#### Syscall Server (`syscall-server/`)
+#### Syscall Server (top-level `syscall-server/`, moved out of `runtime/`)
 - Standalone process managing eBPF operations
 - Handles syscall redirection from agents
 - Provides compatibility layer for existing eBPF tools
@@ -400,7 +400,7 @@ toolchain configuration.
 
 ## Rootless dependency boundary (mandatory)
 
-`runtime/syscall-server` owns the rootless seccomp USER_NOTIF capture and the
+`syscall-server` owns the rootless seccomp USER_NOTIF capture and the
 fake-kernel syscall emulation in one self-contained shared object. It MUST NOT
 include, link, or reach through a function slot into anything under `attach/`
 (frida, capstone, text-segment transformer, attach implementations). The only

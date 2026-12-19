@@ -63,7 +63,7 @@ def run_bpftime_test(test, data_dir):
     
     # Start the syscall server for bpftime
     server_process = subprocess.Popen(
-        "LD_PRELOAD=/root/zys/bpftime/build/runtime/syscall-server/libbpftime-syscall-server.so "
+        "LD_PRELOAD=/root/zys/bpftime/build/syscall-server/libbpftime-syscall-server.so "
         "./fs-filter-cache/fs-cache",
         shell=True,
         stdout=subprocess.PIPE,

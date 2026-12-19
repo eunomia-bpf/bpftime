@@ -60,7 +60,7 @@ The purpose of this BPF program is to track and count the number of `malloc` cal
 server
 
 ```sh
-LD_PRELOAD=build/runtime/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
 ```
 
 client

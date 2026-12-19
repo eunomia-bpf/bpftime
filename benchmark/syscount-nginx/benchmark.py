@@ -21,7 +21,7 @@ NGINX_CMD = ["nginx", "-c", "nginx.conf", "-p", "benchmark/syscount-nginx"]
 TEST_URL = "http://127.0.0.1:801/index.html"
 SYSCOUNT_PATH = "example/libbpf-tools/syscount/syscount"
 AGENT_PATH = "build/runtime/agent/libbpftime-agent.so"
-SYSCALL_SERVER_PATH = "build/runtime/syscall-server/libbpftime-syscall-server.so"
+SYSCALL_SERVER_PATH = "build/syscall-server/libbpftime-syscall-server.so"
 
 # Result storage
 results = {

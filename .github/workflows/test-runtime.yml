@@ -248,7 +248,7 @@ jobs:
           ROOT=$(pwd)
           LLVM_LIBDIR=$(llvm-config --libdir 2>/dev/null || true)
           export LD_LIBRARY_PATH="${LLVM_LIBDIR:+$LLVM_LIBDIR:}${LD_LIBRARY_PATH:-}"
-          SERVER_LIB="$ROOT/build/runtime/syscall-server/libbpftime-syscall-server.so"
+          SERVER_LIB="$ROOT/build/syscall-server/libbpftime-syscall-server.so"
           AGENT_LIB="$ROOT/build/runtime/agent/libbpftime-agent.so"
           test -f "$SERVER_LIB" && test -f "$AGENT_LIB"
           LOG="$ROOT/openeuler_runtime_malloc.log"
@@ -325,7 +325,7 @@ jobs:
           BPFTIME_LOG_OUTPUT: console
         run: |
           set -eu
-          SERVER="$PWD/build/runtime/syscall-server/libbpftime-syscall-server.so"
+          SERVER="$PWD/build/syscall-server/libbpftime-syscall-server.so"
           HELPER="$PWD/build/runtime/unit-test/bpftime-runtime-options-test-helper"
 
           if BPFTIME_RUN_WITH_KERNEL=true \

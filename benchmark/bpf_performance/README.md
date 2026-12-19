@@ -17,7 +17,7 @@ table at
 
 ## Run it locally
 
-Build bpftime (`build/runtime/syscall-server/libbpftime-syscall-server.so` and
+Build bpftime (`build/syscall-server/libbpftime-syscall-server.so` and
 `build/libbpf`), then build bpf_performance against bpftime's libbpf as the
 `run bpf_performance` step of
 [benchmarks.yml](../../.github/workflows/benchmarks.yml) does, and run:
@@ -25,7 +25,7 @@ Build bpftime (`build/runtime/syscall-server/libbpftime-syscall-server.so` and
 ```sh
 sudo python3 benchmark/bpf_performance/run.py --kernel \
     --bin-dir /path/to/bpf_performance/build/bin \
-    --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so
+    --syscall-server build/syscall-server/libbpftime-syscall-server.so
 ```
 
 Without `--kernel` (or without root) only the bpftime column is filled.

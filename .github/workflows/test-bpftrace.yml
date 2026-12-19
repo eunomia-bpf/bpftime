@@ -137,10 +137,10 @@ jobs:
           for d in $BUILD_DIRS; do
             echo "== $d =="
             ls -la "$d"/runtime/agent/
-            ls -la "$d"/runtime/syscall-server/
+            ls -la "$d"/syscall-server/
             ls -la "$d"/attach/text_segment_transformer/ || echo "Text segment transformer directory not found"
             test -f "$d/runtime/agent/libbpftime-agent.so"
-            test -f "$d/runtime/syscall-server/libbpftime-syscall-server.so"
+            test -f "$d/syscall-server/libbpftime-syscall-server.so"
           done
 
       - name: Upload INFO build
@@ -210,7 +210,7 @@ jobs:
         run: |
           set -euo pipefail
           AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
-          SERVER_LIB="build/runtime/syscall-server/libbpftime-syscall-server.so"
+          SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
           [ -f "$TRANSFORMER_LIB" ] || TRANSFORMER_LIB=""
@@ -478,7 +478,7 @@ jobs:
           test -f example/malloc/malloc && test -f example/malloc/victim
           chmod +x example/malloc/malloc example/malloc/victim
           AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
-          SERVER_LIB="build/runtime/syscall-server/libbpftime-syscall-server.so"
+          SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
           [ -f "$TRANSFORMER_LIB" ] || TRANSFORMER_LIB=""
@@ -783,7 +783,7 @@ jobs:
         run: |
           set -euo pipefail
           AGENT_LIB="$BUILD_DIR/runtime/agent/libbpftime-agent.so"
-          SERVER_LIB="$BUILD_DIR/runtime/syscall-server/libbpftime-syscall-server.so"
+          SERVER_LIB="$BUILD_DIR/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="$BUILD_DIR/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
           [ -f "$TRANSFORMER_LIB" ] || TRANSFORMER_LIB=""

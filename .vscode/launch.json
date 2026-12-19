@@ -19,7 +19,7 @@
                 },
                 // {
                 //     "name": "LD_PRELOAD",
-                //     "value": "/home/yunwei/bpftime/build/runtime/syscall-server/libbpftime-syscall-server.so"
+                //     "value": "/home/yunwei/bpftime/build/syscall-server/libbpftime-syscall-server.so"
                 // }
             ],
             "externalConsole": false,
@@ -52,7 +52,7 @@
                 },
                 // {
                 //     "name": "LD_PRELOAD",
-                //     "value": "/home/yunwei/bpftime/build/runtime/syscall-server/libbpftime-syscall-server.so"
+                //     "value": "/home/yunwei/bpftime/build/syscall-server/libbpftime-syscall-server.so"
                 // }
             ],
             "externalConsole": false,
