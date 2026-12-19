@@ -11,14 +11,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#ifdef __linux__
-#include <link.h>
-#include <sys/stat.h>
-#endif
 #if __APPLE__
 #include <mach-o/dyld.h>
+#else
+#include <link.h>
+#include <sys/stat.h>
 #endif
 #include <memory>
 #include <string>
@@ -369,42 +369,63 @@ void *frida_attach_impl::call_attach_specific_function(const std::string& name,
 	}
 }
 
+#if !__APPLE__
+namespace {
+// In-memory module lookup through one dl_iterate_phdr walk: no
+// /proc/self/maps reads or GLib allocations. Matches basename first,
+// then (st_dev, st_ino) so a DSO loaded through a symlink is still found.
+struct module_match_ctx {
+	const char *base_name;
+	bool have_stat;
+	dev_t dev;
+	ino_t ino;
+	bool found;
+};
+int match_loaded_module(struct dl_phdr_info *info, size_t, void *data)
+{
+	auto *c = static_cast<module_match_ctx *>(data);
+	const char *name = info->dlpi_name;
+	if (!name || name[0] == '\0')
+		return 0;
+	const char *slash = std::strrchr(name, '/');
+	const char *base = slash ? slash + 1 : name;
+	if (std::strcmp(base, c->base_name) == 0) {
+		c->found = true;
+		return 1;
+	}
+	if (c->have_stat) {
+		struct stat sb;
+		if (stat(name, &sb) == 0 && sb.st_dev == c->dev &&
+		    sb.st_ino == c->ino) {
+			c->found = true;
+			return 1;
+		}
+	}
+	return 0;
+}
+} // namespace
+#endif
+
 bool frida_attach_impl::is_module_mapped(const char *module_name) const
 {
 #if __APPLE__
 	(void)module_name;
 	return true;
 #else
-	if (get_module_base_addr(module_name) != nullptr)
+	if (!module_name || module_name[0] == '\0')
 		return true;
-	if (!module_name || !*module_name)
-		return false;
-	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
-	// loaded through a symlink, match the requested path by (st_dev, st_ino).
-	bool found = false;
-	struct stat target;
-	if (stat(module_name, &target) == 0) {
-		struct match_ctx {
-			dev_t dev;
-			ino_t ino;
-			bool found;
-		} ctx{ target.st_dev, target.st_ino, false };
-		dl_iterate_phdr(
-			[](struct dl_phdr_info *info, size_t, void *data) {
-				auto *match = static_cast<match_ctx *>(data);
-				struct stat sb;
-				if (info->dlpi_name && *info->dlpi_name &&
-				    stat(info->dlpi_name, &sb) == 0 &&
-				    sb.st_dev == match->dev &&
-				    sb.st_ino == match->ino) {
-					match->found = true;
-					return 1;
-				}
-				return 0;
-			},
-			&ctx);
-		found = ctx.found;
+	const char *slash = std::strrchr(module_name, '/');
+	const char *base = slash ? slash + 1 : module_name;
+	if (base[0] == '\0')
+		return true;
+	module_match_ctx c{ base, false, 0, 0, false };
+	struct stat target_stat;
+	if (stat(module_name, &target_stat) == 0) {
+		c.have_stat = true;
+		c.dev = target_stat.st_dev;
+		c.ino = target_stat.st_ino;
 	}
-	return found;
+	dl_iterate_phdr(match_loaded_module, &c);
+	return c.found;
 #endif
 }
