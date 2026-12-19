@@ -20,10 +20,15 @@ runs:
         fi
         if command -v apt-get >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-          # A stalled apt mirror otherwise hangs this step until the job's
-          # 6 h limit; fail within minutes so the job can be rerun.
-          timeout 300 $SUDO apt-get update -y
-          timeout 300 $SUDO apt-get install -y --no-install-recommends ccache
+          # ccache is only an optional build accelerator: bound apt network
+          # waits, and if a stalled mirror still defeats the install, warn and
+          # continue without ccache instead of failing the whole CI job.
+          APT_OPTS=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2)
+          if ! timeout 300 $SUDO apt-get "${APT_OPTS[@]}" update -y \
+            || ! timeout 300 $SUDO apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ccache; then
+            echo "::warning::ccache installation failed or timed out; continuing without ccache"
+            exit 0
+          fi
         elif command -v dnf >/dev/null 2>&1; then
           if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
           $SUDO dnf install -y ccache
@@ -54,6 +59,10 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        if ! command -v ccache >/dev/null 2>&1; then
+          echo "ccache not installed; skipping compiler launcher setup"
+          exit 0
+        fi
         # Keep the cache inside the workspace so container jobs (which may not
         # grant writes to $HOME) can use it and actions/cache can persist it.
         export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"

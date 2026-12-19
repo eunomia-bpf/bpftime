@@ -84,8 +84,20 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF \
             -DENABLE_EBPF_VERIFIER=OFF
 
+      - name: Cap parallel build jobs by available RAM
+        run: |
+          # A g++-13 compile job peaks above 1 GiB; allow ~2 GiB per job and
+          # cap at 4 so memory-constrained runners are not OOM-killed.
+          mem_gib=$(awk '/MemTotal/{print int($2/1024/1024)}' /proc/meminfo)
+          jobs=$((mem_gib / 2))
+          [ "$jobs" -lt 1 ] && jobs=1
+          n=$(nproc)
+          [ "$jobs" -gt "$n" ] && jobs=$n
+          [ "$jobs" -gt 4 ] && jobs=4
+          echo "BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+
       - name: Build
-        run: cmake --build build -j$(nproc)
+        run: cmake --build build -j"${BUILD_JOBS}"
 
       - name: Build without libbpf
         env:
@@ -96,7 +108,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF
-          cmake --build build-no-libbpf --target install -j$(nproc)
+          cmake --build build-no-libbpf --target install -j"${BUILD_JOBS}"
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
           readelf -Ws build-no-libbpf/runtime/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory

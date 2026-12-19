@@ -128,7 +128,15 @@ jobs:
         run: |
           export PKG_CONFIG_SYSROOT_DIR="$RUNNER_TEMP/riscv64-sysroot"
           export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/riscv64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
-          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j$(nproc)
+          # Cap cross-g++ parallelism by RAM (~2 GiB/job, max 4): cc1plus was
+          # OOM-killed on vm/llvm-jit in run 50419582712 / job 155566550132.
+          mem_gib=$(awk '/MemTotal/{print int($2/1024/1024)}' /proc/meminfo)
+          jobs=$((mem_gib / 2))
+          [ "$jobs" -lt 1 ] && jobs=1
+          n=$(nproc)
+          [ "$jobs" -gt "$n" ] && jobs=$n
+          [ "$jobs" -gt 4 ] && jobs=4
+          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j"$jobs"
 
       - name: Run trap backend tests under qemu-user
         run: |
