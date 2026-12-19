@@ -2292,8 +2292,10 @@ bool helper_is_async_signal_safe(unsigned index, void *fn)
 	    (index == 58 && fn == (void *)bpftime_override_return) ||
 	    (index == 187 && fn == (void *)bpftime_set_retval))
 		return true;
-	// Trap-uprobe signal-context helpers use fixed UAPI ids 183/184/186,
-	// registered by no other backend, so the core needs no backend header.
+	// Trap-uprobe signal-context helpers use fixed UAPI ids 183/184/186.
+	// The frida backend registers its own, not signal-safe, functions at the
+	// same ids, so this id-only check relies on the agent registering one
+	// uprobe backend per context (trap or frida, never both).
 	if (index == 183 || index == 184 || index == 186)
 		return true;
 	return false;
