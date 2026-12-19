@@ -1,5 +1,8 @@
 #include "catch2/catch_test_macros.hpp"
 #include "nv_attach_impl.hpp"
+#ifdef ENABLE_EBPF_VERIFIER
+#include "nv_attach_private_data.hpp"
+#endif
 
 using namespace bpftime;
 using namespace attach;
@@ -109,3 +112,31 @@ TEST_CASE("Probe kernels that no PTX pass modified are reported")
 	REQUIRE(find_unpatched_probe_kernels(entries, patched).empty());
 	REQUIRE(find_unpatched_probe_kernels(entries, {}).size() == 3);
 }
+
+#ifdef ENABLE_BPFTIME_VERIFIER
+TEST_CASE("GPU verifier mode controls attach rejection",
+	  "[gpu][verifier]")
+{
+	nv_attach_impl impl;
+	nv_attach_private_data data;
+	data.code_addr_or_func_name = "verifier_mode_test";
+	data.program_name = "cuda__verifier_mode_test";
+	int shared_mem_marker = 0;
+	data.comm_shared_mem =
+		reinterpret_cast<uintptr_t>(&shared_mem_marker);
+	data.instructions = { { EBPF_OP_CALL, 0, 0, 0, 7 },
+			      { EBPF_OP_EXIT, 0, 0, 0, 0 } };
+	auto attach = [&](bpftime_verifier_mode mode) {
+		data.verifier_mode = mode;
+		return impl.create_attach_with_ebpf_callback(
+			ebpf_run_callback{}, data, ATTACH_CUDA_PROBE);
+	};
+	REQUIRE(attach(BPFTIME_VERIFIER_STRICT) == GPU_VERIFIER_REJECTED);
+	for (auto mode :
+	     { BPFTIME_VERIFIER_WARNING, BPFTIME_NO_VERIFY }) {
+		const int id = attach(mode);
+		REQUIRE(id > 0);
+		REQUIRE(impl.detach_by_id(id) == 0);
+	}
+}
+#endif
