@@ -1819,7 +1819,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 				SPDLOG_DEBUG(
 					"Mapping consumer page {} to ringbuf fd {}",
 					ptr, fd);
-				mocked_mmap_values.insert((uintptr_t)ptr);
 				return ptr;
 			}
 		} else if (prot == (PROT_READ)) {
@@ -1829,7 +1828,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 					"Mapping producer page {} to ringbuf fd {}",
 					ptr, fd);
 
-				mocked_mmap_values.insert((uintptr_t)ptr);
 				return ptr;
 			}
 		}
@@ -1837,7 +1835,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 		SPDLOG_DEBUG("Entering mmap64 which handled array map");
 		if (auto val = bpftime_get_array_map_raw_data(fd);
 		    val != nullptr) {
-			mocked_mmap_values.insert((uintptr_t)val);
 			return val;
 		}
 	} else if (fd != -1 && bpftime_is_software_perf_event(fd)) {
@@ -1847,7 +1844,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 		if (auto ptr = bpftime_get_software_perf_event_raw_buffer(
 			    fd, length, &err);
 		    ptr != nullptr) {
-			mocked_mmap_values.insert((uintptr_t)ptr);
 			return ptr;
 		}
 		errno = err != 0 ? -err : ENOMEM;
@@ -2072,29 +2068,35 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 }
 
+static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
+{
+	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
+		return false;
+	const auto &shm = bpftime::shm_holder.global_shared_memory;
+	// SHM_NO_CREATE leaves the segment default-constructed: it has no
+	// header, so mapped_region() would dereference a null pointer.
+	if (shm.get_open_type() == bpftime::shm_open_type::SHM_NO_CREATE)
+		return false;
+	const auto [base_ptr, seg_size] = shm.mapped_region();
+	if (base_ptr == nullptr || seg_size == 0)
+		return false;
+	const auto a = reinterpret_cast<uintptr_t>(addr);
+	const auto base = reinterpret_cast<uintptr_t>(base_ptr);
+	// Every mocked mmap (ringbuf consumer/producer pages, array map data,
+	// software perf event buffer) returns an interior address inside the
+	// shared-memory segment. The segment's own destructor unmaps starting
+	// at base itself, which must pass through to orig_munmap_fn.
+	return a > base && (a - base) < seg_size;
+}
+
 int syscall_context::handle_munmap(void *addr, size_t size)
 {
-	auto handle_mocked_munmap = [&]() {
-		if (auto itr = mocked_mmap_values.find((uintptr_t)addr);
-		    itr != mocked_mmap_values.end()) {
-			SPDLOG_DEBUG(
-				"Handling munmap of mocked addr: {:x}, size {}",
-				(uintptr_t)addr, size);
-			mocked_mmap_values.erase(itr);
-			return true;
-		}
-		return false;
-	};
-	if (handle_mocked_munmap())
+	if (is_interior_shm_mapping(addr, size)) {
+		SPDLOG_DEBUG(
+			"Handling munmap of mocked shm addr: {:x}, size {}",
+			(uintptr_t)addr, size);
 		return 0;
-	if (!mock_enabled_for_current_thread() || run_with_kernel ||
-	    initializing_cuda.load(std::memory_order_acquire) ||
-	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
-		return orig_munmap_fn(addr, size);
-	if (!try_startup())
-		return orig_munmap_fn(addr, size);
-	if (handle_mocked_munmap())
-		return 0;
+	}
 	return orig_munmap_fn(addr, size);
 }
 

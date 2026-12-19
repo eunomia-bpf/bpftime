@@ -10,7 +10,8 @@
 #include <linux/bpf.h>
 #include <linux/memfd.h>
 #include <cerrno>
-#include <string>
+#include <atomic>
+#include <thread>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -182,5 +183,121 @@ TEST_CASE("mocked memfd_create preserves MFD_CLOEXEC",
 	REQUIRE(flags >= 0);
 	REQUIRE((flags & FD_CLOEXEC) != 0);
 	REQUIRE(ctx.handle_close(fd) == 0);
+}
+
+static void verify_kernel_munmap(syscall_context &ctx, size_t page)
+{
+	void *anon = mmap(nullptr, page, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(anon != MAP_FAILED);
+	REQUIRE(ctx.handle_munmap(anon, page) == 0);
+	errno = 0;
+	REQUIRE(msync(anon, page, MS_ASYNC) == -1);
+	REQUIRE(errno == ENOMEM);
+}
+
+TEST_CASE("mocked munmap stays emulated across repeated, >256, and concurrent mappings",
+	  "[syscall-server][mmap]")
+{
+	shm_fixture fixture;
+	syscall_context ctx;
+	ctx.try_startup();
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	const bpftime::bpf_map_attr array_attr{
+		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint64_t), .max_ents = 4
+	};
+
+	auto map_rw = [&](int f, size_t sz) {
+		return ctx.handle_mmap64(nullptr, sz, PROT_READ | PROT_WRITE,
+					 MAP_SHARED, f, 0);
+	};
+	// Repeated mmap/munmap on an array map; zero-length munmap still hits kernel.
+	int fd = bpftime_maps_create(-1, "mmap_twice_map", array_attr);
+	REQUIRE(fd >= 0);
+	void *raw = bpftime_get_array_map_raw_data(fd);
+	REQUIRE(raw != nullptr);
+	REQUIRE((map_rw(fd, page) == raw && map_rw(fd, page) == raw));
+	REQUIRE((ctx.handle_munmap(raw, page) == 0 && ctx.handle_munmap(raw, page) == 0));
+	errno = 0;
+	REQUIRE((ctx.handle_munmap(raw, 0) == -1 && errno == EINVAL));
+	uint32_t key = 1;
+	uint64_t value = 0x55aa55aa55aa55aaULL;
+	REQUIRE(bpftime_map_update_elem(fd, &key, &value, 0) == 0);
+	REQUIRE(static_cast<const uint64_t *>(raw)[1] == value);
+	REQUIRE(ctx.handle_close(fd) == 0);
+
+	// Ringbuf pages and software perf event buffers stay emulated on munmap.
+	int rb_fd = bpftime_maps_create(
+		-1, "mmap_ringbuf_map",
+		{ .type = BPF_MAP_TYPE_RINGBUF, .key_size = 0, .value_size = 0,
+		  .max_ents = static_cast<uint32_t>(page) });
+	REQUIRE(rb_fd >= 0);
+	void *cons = map_rw(rb_fd, page);
+	void *prod = ctx.handle_mmap64(nullptr, page * 3, PROT_READ, MAP_SHARED,
+				       rb_fd, static_cast<off64_t>(page));
+	REQUIRE((cons == bpftime_get_ringbuf_consumer_page(rb_fd) &&
+		 prod == bpftime_get_ringbuf_producer_page(rb_fd)));
+	REQUIRE((ctx.handle_munmap(cons, page) == 0 &&
+		 ctx.handle_munmap(prod, page * 3) == 0));
+	REQUIRE(ctx.handle_close(rb_fd) == 0);
+
+	int swpe_fd = bpftime_add_software_perf_event(0, 0, 0);
+	REQUIRE(swpe_fd >= 0);
+	void *swpe = map_rw(swpe_fd, page * 2);
+	REQUIRE((swpe != nullptr && swpe != MAP_FAILED));
+	REQUIRE((ctx.handle_munmap(swpe, page * 2) == 0 &&
+		 ctx.handle_close(swpe_fd) == 0));
+
+	// >256 distinct live mocked addresses plus 8-thread concurrent mmap/munmap.
+	constexpr int kMany = 300;
+	int fds[kMany];
+	void *addrs[kMany];
+	for (int i = 0; i < kMany; ++i) {
+		char name[32];
+		snprintf(name, sizeof(name), "mmap_many_%d", i);
+		fds[i] = bpftime_maps_create(-1, name, array_attr);
+		REQUIRE(fds[i] >= 0);
+		addrs[i] = map_rw(fds[i], page);
+		REQUIRE(addrs[i] == bpftime_get_array_map_raw_data(fds[i]));
+	}
+	std::atomic<bool> go{ false };
+	std::atomic<int> errors{ 0 };
+	std::thread workers[8];
+	for (auto &w : workers) {
+		w = std::thread([&] {
+			while (!go.load(std::memory_order_acquire))
+				;
+			for (int r = 0; r < 200; ++r)
+				for (int i = 0; i < 32; ++i)
+					if (ctx.handle_mmap64(nullptr, page,
+							      PROT_READ, MAP_SHARED,
+							      fds[i], 0) != addrs[i] ||
+					    ctx.handle_munmap(addrs[i], page) != 0)
+						errors.fetch_add(1, std::memory_order_relaxed);
+		});
+	}
+	go.store(true, std::memory_order_release);
+	for (auto &w : workers)
+		w.join();
+	REQUIRE(errors.load(std::memory_order_acquire) == 0);
+	for (int i = 0; i < kMany; ++i)
+		REQUIRE(ctx.handle_munmap(addrs[i], page) == 0);
+	REQUIRE(static_cast<const uint64_t *>(addrs[kMany - 1])[0] == 0);
+	for (int mfd : fds)
+		REQUIRE(ctx.handle_close(mfd) == 0);
+
+	verify_kernel_munmap(ctx, page);
+}
+
+TEST_CASE("munmap passes through when the global shm has no segment",
+	  "[syscall-server][mmap]")
+{
+	{
+		shm_fixture fixture;
+	}
+	REQUIRE(bpftime_global_shm_is_initialized());
+	syscall_context ctx;
+	verify_kernel_munmap(ctx, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
 }
 #endif

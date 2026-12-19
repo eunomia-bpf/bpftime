@@ -18,7 +18,6 @@
 #include <dlfcn.h>
 #include <sys/types.h>
 #include <spdlog/spdlog.h>
-#include <unordered_set>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -59,7 +58,6 @@ class syscall_context {
 	mmap_fn orig_mmap_fn = nullptr;
 	fopen_fn orig_fopen_fn = nullptr;
 
-	std::unordered_set<uintptr_t> mocked_mmap_values;
 	std::mutex map_in_map_refs_mutex;
 	std::unordered_map<int, std::unordered_map<std::string, int>>
 		map_in_map_refs;
