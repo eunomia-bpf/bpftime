@@ -56,7 +56,6 @@
 #include "bpftime.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_internal.h"
-#include "extension/userspace_xdp.h"
 #include <spdlog/spdlog.h>
 #include <vector>
 #include <utility>
@@ -2109,6 +2108,20 @@ Exit:
 
 #define ETH_HLEN 14 /* Total octets in header.	 */
 
+/* Userspace XDP context for the userspace XDP example. The canonical layout
+ * lives in example/xdp-counter/userspace_xdp.h; keep these fields identical. */
+struct xdp_md_userspace {
+	uint64_t data;
+	uint64_t data_end;
+	uint32_t data_meta;
+	uint32_t ingress_ifindex;
+	uint32_t rx_queue_index;
+	uint32_t egress_ifindex;
+	// additional fields
+	uint64_t buffer_start; // record the start of the available buffer
+	uint64_t buffer_end; // record the end of the available buffer
+};
+
 long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset) noexcept
 {
 	// We don't use xdp meta data
@@ -2566,8 +2579,14 @@ std::vector<int32_t> bpftime_helper_group::get_helper_ids() const
 
 const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 {
-	const bpftime_helper_group &get_extension_helper_group();
-	return get_extension_helper_group();
+	static const bpftime_helper_info ufunc_helpers[] = {
+		{ UFUNC_HELPER_ID_FIND_ID, "__ebpf_call_find_ufunc_id",
+		  __ebpf_call_find_ufunc_id },
+		{ UFUNC_HELPER_ID_DISPATCHER, "__ebpf_call_ufunc_dispatcher",
+		  __ebpf_call_ufunc_dispatcher },
+	};
+	static const bpftime_helper_group ufunc_group(ufunc_helpers);
+	return ufunc_group;
 }
 
 const bpftime_helper_group &
