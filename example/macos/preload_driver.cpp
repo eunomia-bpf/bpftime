@@ -46,7 +46,7 @@ int main(int argc, char **argv)
 	runtime_config config{};
 	config.jit_enabled = false;
 	config.enable_kernel_helper_group = false;
-	bpftime_set_runtime_config(config);
+	bpftime_set_runtime_config(std::move(config));
 	bpf_map_attr attr{ .type = static_cast<uint32_t>(
 				  bpf_map_type::BPF_MAP_TYPE_ARRAY),
 			   .key_size = sizeof(uint32_t),
