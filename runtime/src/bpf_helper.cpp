@@ -2629,9 +2629,18 @@ const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
+#if defined(__linux__) && defined(__x86_64__)
+	static const bool vdso_getcpu_ready = [] {
+		bpftime_init_vdso_getcpu();
+		return true;
+	}();
+	(void)vdso_getcpu_ready;
+#endif
 	static const bpftime_helper_info kernel_helpers[] = {
 		{ BPF_FUNC_probe_read, "bpf_probe_read", bpftime_probe_read },
+#if defined(__linux__) && defined(__x86_64__)
 		{ BPF_FUNC_get_numa_node_id, "bpf_get_numa_node_id", bpftime_get_numa_node_id },
+#endif
 		{ BPF_FUNC_get_smp_processor_id, "bpf_get_smp_processor_id", bpftime_get_smp_processor_id },
 		{ BPF_FUNC_csum_diff, "bpf_csum_diff", bpftime_csum_diff },
 		{ BPF_FUNC_xdp_adjust_head, "bpf_xdp_adjust_head", bpftime_xdp_adjust_head },
@@ -2647,7 +2656,9 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		{ BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk },
 		{ BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32 },
 		{ BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid },
+#if __linux__
 		{ BPF_FUNC_get_current_cgroup_id, "bpf_get_current_cgroup_id", bpftime_get_current_cgroup_id },
+#endif
 		{ BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid },
 		{ BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid },
 		{ BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task },
