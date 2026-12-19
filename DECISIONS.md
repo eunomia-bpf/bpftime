@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
+
+  > rust 重写也不应该膨胀吧
+  >
+  > runtime/check_symbols.py？？？？不应该用编译 flag？删掉类似的脚本。
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - **Strict net-negative slice**: the five fixed-slot userspace array maps (`ARRAY`, `PERCPU_ARRAY`, `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `ARRAY_OF_MAPS`) collapse onto one `#![no_std]`, no-`alloc` Rust module behind the existing unified `array_map_impl`; the standalone `flat_array_table.hpp` is deleted and the C++ facade only keeps kind dispatch, prog-fd encoding and the kernel syscall path, so total changed lines are strictly net-negative with every safety and UAPI-errno comment retained.
+  - **Header generated at build time, never checked in**: `runtime/build.rs` scans the `#[no_mangle] pub extern "C" fn` signatures with offline `std` only and writes `bpftime_runtime_rs.h` into the CMake build directory (`$BPFTIME_RS_HEADER_OUT`), so the ABI header is always in sync with the Rust signatures and adds zero hand-written header files to git.
+  - **Compiler flags replace symbol scripts**: `#![no_std]`, no `extern crate alloc`, `panic = "abort"` in both Cargo profiles and the crate `#[panic_handler]` natively forbid panics, unwinding and heap allocation; no Python symbol-checking script is added, and later Rust slices follow the same compiler-native gate.
+
 - **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
 
   > 合并去重为单个 runtime/core_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate

@@ -62,6 +62,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -107,6 +108,7 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - uses: ./.github/actions/setup-rust
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
