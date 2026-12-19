@@ -1,5 +1,10 @@
 #include "bpftime_internal.h"
 #include "ebpf_inst.h"
+#if defined(__linux__) && BPFTIME_UBPF_JIT
+#include <catch2/catch_test_macros.hpp>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 #include "trap_uprobe_attach_impl.hpp"
 #include "trap_attach_utils.hpp"
@@ -11,8 +16,8 @@
 #include "trap_attach_private_data.hpp"
 #include "handler/handler_manager.hpp"
 #include <cstring>
-#include <memory>
 #include <cstdlib>
+#include <memory>
 #include <bpftime_shm_internal.hpp>
 using namespace bpftime;
 
@@ -295,5 +300,56 @@ TEST_CASE("Trap BPF execution cannot lazily compile an unprepared program")
 	REQUIRE(hits == 1);
 	REQUIRE(error == -ENOTSUP);
 	REQUIRE(man.detach_by_id(id) == 0);
+}
+#endif
+#if defined(__linux__) && BPFTIME_UBPF_JIT
+
+static void
+check_backward_jump_stays_bounded(const ebpf_inst *code, size_t cnt,
+				  const char *name)
+{
+	// ubpf_set_instruction_limit() has no effect on JIT'd programs, so
+	// the default load path must keep a backward-jump program on the
+	// bounded interpreter instead of emitting a native endless loop.
+	bpftime::runtime_config config;
+	config.set_vm_name("ubpf");
+	bpftime::bpftime_prog prog(code, cnt, name, config);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
+	// A trap callback must run as JIT-compiled native code; an unbounded
+	// backward jump cannot be admitted there.
+	REQUIRE(prog.prepare_for_signal_execution() == -ENOTSUP);
+	// Run exec in a child so a regressed JIT hang cannot stall the
+	// suite: the child alarms and dies, while the bounded interpreter
+	// returns an error first.
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		alarm(30);
+		uint64_t ret = 0;
+		int rc = prog.bpftime_prog_exec(nullptr, 0, &ret);
+		_exit(rc != 0 ? 0 : 1);
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("uBPF backward-jump loops stay bounded through the default JIT path")
+{
+	// JA (BPF_JMP) reads its target from off; JA32/gotol (BPF_JMP32)
+	// reads it from imm, so both encodings must be recognized.
+	const ebpf_inst ja_loop[] = {
+		{ .code = EBPF_OP_ADD64_IMM, .dst_reg = 0, .imm = 1 },
+		{ .code = EBPF_OP_JA, .off = -2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	check_backward_jump_stays_bounded(ja_loop, 3, "backward_ja_loop");
+	const ebpf_inst ja32_loop[] = {
+		{ .code = EBPF_OP_ADD64_IMM, .dst_reg = 0, .imm = 1 },
+		{ .code = EBPF_OP_JA32, .imm = -2 },
+		{ .code = EBPF_OP_EXIT },
+	};
+	check_backward_jump_stays_bounded(ja32_loop, 3, "backward_ja32_loop");
 }
 #endif

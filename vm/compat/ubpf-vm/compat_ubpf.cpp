@@ -25,13 +25,30 @@ std::unique_ptr<bpftime_vm_impl> create_ubpf_vm_instance()
 
 using namespace bpftime::vm::ubpf;
 
+// uBPF defaults its fault sink to fprintf(stderr, ...). Inside an
+// LD_PRELOADed agent that would leak runtime faults into the host
+// process's stderr, so swallow them by default. Callers can still
+// override the sink through register_error_print_callback().
+static int silent_ubpf_error_print(FILE *, const char *, ...) noexcept
+{
+	return 0;
+}
+
 bpftime_ubpf_vm::bpftime_ubpf_vm()
 {
 	ubpf_vm = ubpf_create();
 	if (!ubpf_vm) {
 		error_string = "Unable to create ubpf virtual machine";
 		SPDLOG_ERROR("{}", error_string);
+		return;
 	}
+	// Keep every uBPF fault site away from the host's stderr.
+	ubpf_set_error_print(ubpf_vm, silent_ubpf_error_print);
+	// uBPF's loader only rejects the exact offset == -1 self-jump, so
+	// any other backward jump would loop forever in the interpreter.
+	// Bound the executed instruction count; 1,000,000 matches the
+	// Linux kernel's BPF_COMPLEXITY_LIMIT_INSNS complexity limit.
+	ubpf_set_instruction_limit(ubpf_vm, 1000000, nullptr);
 }
 
 bpftime_ubpf_vm::~bpftime_ubpf_vm()
