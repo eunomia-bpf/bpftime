@@ -107,9 +107,6 @@ if(BPFTIME_ENABLE_FRIDA)
     )
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    list(APPEND TEST_SOURCES cuda/test_cuda_compile.cpp)
-endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
 # Keep constructor-based VM registration, as the injected agent does. Merely
@@ -270,19 +267,13 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
     target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    include(../../cmake/cuda.cmake)
-    find_cuda()
-    target_include_directories(bpftime_runtime_tests PRIVATE ${CUDA_INCLUDE_PATH})
-    target_link_directories(bpftime_runtime_tests PRIVATE ${CUDA_LIBRARY_PATH})
-
-endif()
-
+# CUDA include paths and libraries arrive transitively through the runtime's
+# link to bpftime_nv_attach_impl.
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov)
 else()
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
 endif()
 
 if(${ENABLE_EBPF_VERIFIER})

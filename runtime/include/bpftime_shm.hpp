@@ -208,6 +208,8 @@ struct bpftime_map_ops {
 	// get the next key
 	int (*map_get_next_key)(int id, const void *key, void *next_key,
 				bool from_syscall);
+	// actual per-key thread count of a constructed map, 0 if not applicable
+	uint64_t (*get_map_thread_count)(int id);
 };
 
 // register new map ops

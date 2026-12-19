@@ -2,6 +2,7 @@
 #define _NV_GPU_ARRAY_MAP_HPP
 
 #include "bpf_map/map_common_def.hpp"
+#include "bpf_map/local_gpu_devptr_cache.hpp"
 #include "cuda.h"
 #include "handler/handler_manager.hpp"
 #include <cstdint>

@@ -20,6 +20,19 @@ list(APPEND PTX_COMPILER_SHARED_LIB $<TARGET_FILE:nv_attach_impl_ptx_compiler>)
 
 message("PTX_COMPILER_SHARED_LIB=${PTX_COMPILER_SHARED_LIB}")
 
+# Moved GPU translation units. Boost.Interprocess 1.74 inline
+# interprocess_exception constructors contain try/catch that cannot compile
+# under the target-wide -fno-exceptions, so these TUs keep -fexceptions.
+set(NV_GPU_TUS
+    bpf_attach_ctx_cuda.cpp
+    gpu_map_ops.cpp
+    bpf_map/nv_gpu_gdrcopy.cpp
+    bpf_map/nv_gpu_array_map.cpp
+    bpf_map/nv_gpu_ringbuf_map.cpp
+    bpf_map/nv_gpu_shared_hash_map.cpp
+    gpu_kernel_shared/array_map_kernel_gpu.cpp
+)
+
 add_library(
     bpftime_nv_attach_impl STATIC
     nv_attach_impl.cpp
@@ -29,7 +42,10 @@ add_library(
     nv_attach_utils.cpp
     nv_attach_fatbin_record.cpp
     nv_elf_introspect.cpp
+    ${NV_GPU_TUS}
 )
+set_source_files_properties(${NV_GPU_TUS} PROPERTIES COMPILE_OPTIONS
+	$<$<COMPILE_LANGUAGE:CXX>:-fexceptions>)
 
 add_dependencies(
     bpftime_nv_attach_impl
@@ -47,11 +63,19 @@ add_dependencies(
 set(NV_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} )
 find_cuda()
 
-target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR}/third_party PUBLIC ${CMAKE_SOURCE_DIR}/runtime/ ${BASE_ATTACH_IMPL_INCLUDE} ${NV_ATTACH_IMPL_INCLUDE} ${CUDA_INCLUDE_PATH} ${FRIDA_GUM_INSTALL_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/llvm-jit/include ${CMAKE_CURRENT_SOURCE_DIR}/pass/ptxpass_core/include)
+target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR}/third_party PUBLIC ${CMAKE_SOURCE_DIR}/runtime/ ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src ${CMAKE_SOURCE_DIR}/vm/vm-core/include ${BASE_ATTACH_IMPL_INCLUDE} ${NV_ATTACH_IMPL_INCLUDE} ${CUDA_INCLUDE_PATH} ${FRIDA_GUM_INSTALL_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/llvm-jit/include ${CMAKE_CURRENT_SOURCE_DIR}/pass/ptxpass_core/include)
 
 target_link_directories(bpftime_nv_attach_impl PUBLIC ${CUDA_LIBRARY_PATH} )
 
 target_link_libraries(bpftime_nv_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC llvmbpf_vm bpftime_vm_compat ptxpass_core)
+
+# GPU map TUs include "linux/bpf.h" and <bpf/libbpf.h>; inside the runtime
+# target those resolved through its public libbpf include dirs and library.
+if(BPFTIME_BUILD_WITH_LIBBPF)
+  target_include_directories(bpftime_nv_attach_impl PRIVATE ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
+  target_link_libraries(bpftime_nv_attach_impl PRIVATE ${LIBBPF_LIBRARIES} -lelf -lz)
+  add_dependencies(bpftime_nv_attach_impl libbpf copy_headers)
+endif()
 
 set_property(TARGET bpftime_nv_attach_impl PROPERTY CXX_STANDARD 20)
 
@@ -65,6 +89,10 @@ get_target_property(LLVMBPF_VM_INCLUDES llvmbpf_vm INCLUDE_DIRECTORIES)
 if(LLVMBPF_VM_INCLUDES)
   target_include_directories(bpftime_nv_attach_impl PRIVATE ${LLVMBPF_VM_INCLUDES})
 endif()
+
+# Put vm/compat/include first: its ebpf_inst.h shim has no BPF_REG_* enum,
+# avoiding the clash with libbpf's uapi linux/bpf.h.
+target_include_directories(bpftime_nv_attach_impl BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/vm/compat/include)
 
 # Create a build-time header file with the PTX pass paths
 # This avoids shell escaping issues with colons and quotes

@@ -1,7 +1,8 @@
-
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpftime_shm_safe.hpp"
+#include "cuda_helper_abi.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include <bpftime_prog.hpp>
 #include <chrono>
@@ -9,6 +10,10 @@
 #include <cuda.h>
 #include <iterator>
 #include <thread>
+
+static_assert(bpftime::shm_safe_type<bpftime::cuda::HelperCallRequest>);
+static_assert(bpftime::shm_safe_type<bpftime::cuda::HelperCallResponse>);
+static_assert(bpftime::shm_safe_type<bpftime::cuda::CommSharedMem>);
 using namespace bpftime;
 
 /*
@@ -79,7 +84,8 @@ TEST_CASE("CUDA watcher stops before shared-memory teardown")
 {
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 	bpf_attach_ctx ctx;
-	auto *comm = ctx.get_cuda_comm_shared_mem_ptr();
+	auto *comm = static_cast<cuda::CommSharedMem *>(
+		ctx.get_gpu_comm_shared_mem_ptr());
 	REQUIRE(comm != nullptr);
 	comm->request_id = -1;
 	comm->flag2 = 0;

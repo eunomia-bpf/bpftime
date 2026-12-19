@@ -13,6 +13,7 @@
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
+#include <bpftime_gpu_hooks.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif
@@ -27,16 +28,6 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include <cuda_runtime.h>
-#include <cuda_runtime_api.h>
-#include <cuda.h>
-#include <bpf_attach_ctx.hpp>
-namespace bpftime
-{
-void stop_cuda_watcher_before_shm_unmap();
-} // namespace bpftime
-#endif
 #endif
 #include <unistd.h>
 #include <variant>
@@ -62,9 +53,9 @@ extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
 	if (global_shm_initialized.load(std::memory_order_acquire)) {
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		stop_cuda_watcher_before_shm_unmap();
-#endif
+		if (const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+		    gpu_hooks.before_shm_unmap)
+			gpu_hooks.before_shm_unmap();
 		// SPDLOG_INFO("Global shm destructed");
 		shm_holder.global_shared_memory.~bpftime_shm();
 		// Make this idempotent: clear the flag so a later explicit call
@@ -990,15 +981,16 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	shm_generation =
 		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	bpftime_set_probe_read_window_config(get_runtime_config());
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
 		// Register the whole shm segment for device mapping: map values
 		// returned by host-side lookups live in this segment and need a
-		// device-visible alias. The helper mailbox is per-process pinned
-		// memory owned by CUDAContext, not part of the segment.
-		register_cuda_host_memory();
+		// device-visible alias. The GPU attach backend owns the actual
+		// CUDA registration; CPU-only builds leave the hook null.
+		if (const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+		    gpu_hooks.register_host_memory)
+			gpu_hooks.register_host_memory(segment.get_address(),
+						      segment.get_size());
 	}
-#endif
 
 }
 
@@ -1279,79 +1271,6 @@ int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 	}
 	return fd;
 }
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-bool bpftime_shm::register_cuda_host_memory()
-{
-	if (open_type != shm_open_type::SHM_OPEN_ONLY) {
-		SPDLOG_WARN("Only agent side can register cuda host memory");
-		return false;
-	}
-
-	const auto prefault_range = [](void *addr, std::size_t size) {
-		constexpr std::size_t kPageSize = 4096;
-		volatile unsigned char sink = 0;
-		auto *p = static_cast<volatile unsigned char *>(addr);
-		for (std::size_t i = 0; i < size; i += kPageSize) {
-			sink ^= p[i];
-		}
-	};
-
-	// Ensure we can map host memory into device address space
-	cudaError_t flag_err = cudaSetDeviceFlags(cudaDeviceMapHost);
-	if (flag_err != cudaSuccess &&
-	    flag_err != cudaErrorSetOnActiveProcess) {
-		SPDLOG_WARN("cudaSetDeviceFlags(cudaDeviceMapHost) failed: {}",
-			    cudaGetErrorString(flag_err));
-	}
-	if (flag_err == cudaErrorSetOnActiveProcess) {
-		// Clear the sticky error
-		cudaGetLastError();
-	}
-
-	// 1. Get the base address and size of the Boost.Interprocess segment
-	void *base_addr = segment.get_address(); // Starting address
-	std::size_t seg_size = segment.get_size(); // Total bytes in segment
-	prefault_range(base_addr, seg_size);
-
-	// 2. Register with CUDA
-	cudaError_t err = cudaHostRegister(
-		base_addr, seg_size,
-		cudaHostRegisterMapped | cudaHostRegisterPortable);
-	if (err != cudaSuccess) {
-		SPDLOG_ERROR("cudaHostRegister() failed: {}",
-			     cudaGetErrorString(err));
-		return false;
-	}
-
-	SPDLOG_INFO("Registered shared memory with CUDA: addr={} size={}",
-		    base_addr, seg_size);
-	cuda_host_memory_registered = true;
-	return true;
-}
-
-uintptr_t bpftime_shm::get_cuda_segment_device_base()
-{
-	if (cuda_segment_device_base.has_value())
-		return *cuda_segment_device_base;
-
-	uintptr_t result = 0;
-	if (cuda_host_memory_registered && segment.get_address() != nullptr) {
-		void *device_ptr = nullptr;
-		cudaError_t err = cudaHostGetDevicePointer(
-			&device_ptr, segment.get_address(), 0);
-		if (err == cudaSuccess) {
-			result = reinterpret_cast<uintptr_t>(device_ptr);
-		} else {
-			cudaGetLastError();
-			SPDLOG_WARN(
-				"cudaHostGetDevicePointer() for shm segment failed: {}",
-				cudaGetErrorString(err));
-		}
-	}
-	cuda_segment_device_base = result;
-	return result;
-}
-#endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
 	// Late host closes (including logger files) use native syscalls after
@@ -1373,27 +1292,9 @@ bpftime::bpftime_shm::~bpftime_shm()
 	}
 
 	void *base_addr = segment.get_address();
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (!cuda_host_memory_registered) {
-		return;
-	}
-	cuda_host_memory_registered = false;
-	cudaError_t err = cudaHostUnregister(base_addr);
-	// Use fprintf here to avoid spdlog de-initialized issues
-	if (err != cudaSuccess) {
-		// Suppress noisy teardown errors which are benign during
-		// shutdown
-		if (err == cudaErrorCudartUnloading ||
-		    err == cudaErrorInvalidValue ||
-		    err == cudaErrorInsufficientDriver) {
-			return;
-		}
-		fprintf(stderr, "cudaHostUnregister() failed: %s\n",
-			cudaGetErrorString(err));
-		return;
-	}
-	fprintf(stderr, "bpftime_shm: Unregistered host memory from CUDA\n");
-#endif
+	if (const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	    gpu_hooks.unregister_host_memory)
+		gpu_hooks.unregister_host_memory(base_addr);
 }
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
@@ -1457,26 +1358,4 @@ void bpftime_shm::reset_server_state()
 	}
 	manager->clear_all(segment);
 }
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-int bpftime_shm::poll_gpu_ringbuf_map(
-	int mapfd, const std::function<void(const void *, uint64_t)> &fn)
-{
-	if (!is_map_fd(mapfd)) {
-		SPDLOG_ERROR("Expected {} to be a mapfd", mapfd);
-		return -1;
-	}
-	auto *map_handler =
-		std::get_if<bpf_map_handler>(&manager->get_handler(mapfd));
-	auto impl_opt = map_handler ? map_handler->try_get_nv_gpu_ringbuf_map_impl() :
-				      std::nullopt;
-	if (!impl_opt) {
-		SPDLOG_ERROR(
-			"Failed to get nv_gpu_ringbuf_map_impl for mapfd {}",
-			mapfd);
-		return -1;
-	}
-	auto &impl = *impl_opt;
-	return impl->drain_data(fn);
-}
-#endif
 } // namespace bpftime
