@@ -44,6 +44,47 @@ endif()
 #
 find_package(Boost REQUIRED)
 
+# ---------------------------------------------------------------------------
+# no_std Rust runtime crate (runtime/Cargo.toml): zero-dependency static
+# archive built fully offline, with a link-time zero-panic/zero-heap gate.
+# ---------------------------------------------------------------------------
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+set(RUNTIME_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUNTIME_RS_TARGET_ARGS "")
+set(RUNTIME_RS_TARGET_TRIPLE "")
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUNTIME_RS_TARGET_TRIPLE "aarch64-unknown-linux-gnu")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+    set(RUNTIME_RS_TARGET_TRIPLE "riscv64gc-unknown-linux-gnu")
+  endif()
+  if(RUNTIME_RS_TARGET_TRIPLE)
+    set(RUNTIME_RS_TARGET_ARGS --target ${RUNTIME_RS_TARGET_TRIPLE})
+  endif()
+endif()
+if(RUNTIME_RS_TARGET_TRIPLE)
+  set(RUNTIME_RS_LIB
+    ${CMAKE_CURRENT_BINARY_DIR}/rust-target/${RUNTIME_RS_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUNTIME_RS_LIB
+    ${CMAKE_CURRENT_BINARY_DIR}/rust-target/release/libbpftime_runtime_rs.a)
+endif()
+file(GLOB RUNTIME_RS_SOURCES CONFIGURE_DEPENDS
+  ${RUNTIME_RS_DIR}/Cargo.toml ${RUNTIME_RS_DIR}/src/*.rs)
+add_custom_command(
+  OUTPUT ${RUNTIME_RS_LIB}
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline
+          --manifest-path ${RUNTIME_RS_DIR}/Cargo.toml
+          --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust-target
+          ${RUNTIME_RS_TARGET_ARGS}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/check_symbols.py ${RUNTIME_RS_LIB}
+  DEPENDS ${RUNTIME_RS_SOURCES}
+  COMMENT "Building no_std bpftime_runtime_rs static library (offline)"
+  VERBATIM
+)
+add_custom_target(bpftime_runtime_rs DEPENDS ${RUNTIME_RS_LIB})
+
 # Find all headers and implementation files
 if(NOT DEFINED ARCH)
   set(ARCH ${CMAKE_SYSTEM_PROCESSOR})
@@ -152,6 +193,12 @@ target_link_libraries(${PROJECT_NAME}
   spdlog::spdlog
   bpftime_base_attach_impl
 )
+
+# no_std Rust ring-buffer runtime: direct symbol references pull the archive
+# members in; bpftime_runtime_rs.h lives in runtime/include, already on the
+# target's public include path above.
+target_link_libraries(${PROJECT_NAME} PRIVATE ${RUNTIME_RS_LIB})
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
