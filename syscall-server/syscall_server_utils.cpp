@@ -30,6 +30,7 @@
 #include <mutex>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <spdlog/spdlog.h>
 #include <bpftime_shm.hpp>
 #include <string>
@@ -239,6 +240,56 @@ struct real_libc_fs {
 	}
 };
 
+// Process-lifetime rewritten real /proc/kallsyms; fallback until built.
+constinit std::string_view g_rewritten_real_kallsyms =
+	synthetic_kallsyms_fallback();
+
+// try_startup()'s mock-disabled window routes these calls to the real libc; the
+// map grows with mremap, then addresses are rewritten in place.
+void load_rewritten_real_kallsyms() noexcept
+{
+#if __linux__
+	if (!real_kallsyms_hides_addresses())
+		return;
+	int fd = ::openat(AT_FDCWD, "/proc/kallsyms", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	char *map = nullptr;
+	size_t cap = 0, len = 0;
+	auto cleanup = [&]() noexcept {
+		::close(fd);
+		if (map)
+			::munmap(map, cap);
+	};
+	for (;;) {
+		if (len == cap) {
+			size_t grow = cap ? cap << 1 : (1u << 20);
+			void *p = map ?
+				mremap(map, cap, grow, MREMAP_MAYMOVE) :
+				::mmap(nullptr, grow, PROT_READ | PROT_WRITE,
+				       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (p == MAP_FAILED)
+				return cleanup();
+			map = static_cast<char *>(p);
+			cap = grow;
+		}
+		ssize_t n = ::read(fd, map + len, cap - len);
+		if (n > 0)
+			len += static_cast<size_t>(n);
+		else if (n == 0)
+			break;
+		else if (errno != EINTR)
+			return cleanup();
+	}
+	if (len == 0)
+		return cleanup();
+	uint64_t next = bpftime::SYNTHETIC_KALLSYMS_FIRST_ADDR;
+	bpftime::rewrite_hidden_kallsyms(map, len, next);
+	::close(fd);
+	g_rewritten_real_kallsyms = {map, len};
+#endif
+}
+
 bool is_tracefs_probe_event_list(std::string_view path)
 {
 	return path == "/sys/kernel/tracing/kprobe_events" ||
@@ -323,7 +374,7 @@ std::string flatten_virtual_path(const std::string &virtual_path)
 // the interposed open path. Caller holds synthetic_fs().lock.
 std::optional<std::string>
 materialize_synthetic_file_locked(const std::string &virtual_path,
-				  const std::string &content)
+				  std::string_view content)
 {
 	const auto &fs = real_libc_fs::instance();
 	if (fs.openat == nullptr || fs.write == nullptr ||
@@ -572,6 +623,7 @@ int start_up(syscall_context &ctx)
 		// controlled by bpftime
 		setenv("BPFTIME_USED", "1", 0);
 		SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
+		load_rewritten_real_kallsyms();
 		SPDLOG_INFO("bpftime-syscall-server started");
 	});
 	return startup_state().startup_result;
@@ -675,17 +727,6 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		(path_text.starts_with(debug_tracepoint_root) ||
 		 path_text.starts_with(tracepoint_root)) &&
 		path_text.ends_with("/id");
-	// Rootless containers expose an all-zero /proc/kallsyms. Serve a
-	// built-in synthetic table so an unmodified profiler can initialize
-	// without an external System.map, but only while the real file hides
-	// its addresses: a privileged kernel reports real ones, and its
-	// addresses must survive. An explicit BPFTIME_KALLSYMS_PATH redirect
-	// takes precedence in resolve_redirected_path() and never reaches here.
-	if (is_synthetic_kallsyms_path(path_text) &&
-	    real_kallsyms_hides_addresses()) {
-		SPDLOG_DEBUG("serving built-in synthetic /proc/kallsyms");
-		return synthetic_kallsyms_content();
-	}
 	if (is_tracepoint_id) {
 		// When tracefs is accessible, the real id file carries a valid
 		// kernel tracepoint id. Returning no content lets the normal
@@ -752,9 +793,15 @@ resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 	    btf_override[0] != '\0')
 		return std::string(btf_override);
 	// Everything else is only redirected when generated content exists.
-	auto content = get_synthetic_file_content(full_path);
-	if (!content)
+	std::optional<std::string> owned;
+	std::string_view content = g_rewritten_real_kallsyms;
+	if (is_synthetic_kallsyms_path(virtual_path)) {
+		if (!real_kallsyms_hides_addresses())
+			return {};
+	} else if (!(owned = get_synthetic_file_content(full_path)))
 		return {};
+	else
+		content = *owned;
 	auto &state = synthetic_fs();
 	std::lock_guard guard(state.lock);
 	// Fork safety: a child inherits the parent's directory path but must not
@@ -776,7 +823,7 @@ resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 		state.cached_files.erase(cached);
 	}
 	auto real_path =
-		materialize_synthetic_file_locked(virtual_path, *content);
+		materialize_synthetic_file_locked(virtual_path, content);
 	if (!real_path)
 		return {};
 	state.cached_files.emplace(virtual_path, *real_path);
