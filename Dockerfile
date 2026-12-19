@@ -7,8 +7,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         clang-16 llvm-16 llvm-16-dev
 
 # no_std Rust runtime crate (runtime/Cargo.toml) builds fully offline at CMake time
+# Retry: the dist CDN occasionally refuses the first connection during the
+# image build; rustup itself never needs to modify PATH (the ENV below does).
 RUN if ! command -v cargo >/dev/null 2>&1; then \
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; \
+        for attempt in 1 2 3; do \
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+                sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable && break; \
+            echo "rustup install attempt ${attempt} failed; retrying" 1>&2; sleep 10; \
+        done; \
+        test -x /root/.cargo/bin/cargo; \
     fi
 ENV PATH="/root/.cargo/bin:${PATH}"
 
