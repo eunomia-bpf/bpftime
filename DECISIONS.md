@@ -14,6 +14,22 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-19: consolidate every no_std Rust runtime module into the single pure-Rust `runtime/` crate and move the peripherals out** (consolidates #1464, #1460, #1461, #1465, #1456, #1463, #1462 with the peripheral moves in #1409, #1429, #1457, #1459).
+
+  > 我觉得这样，迁移走的部分先迁移走，剩下要压缩的 runtimr core 直接用 non std rust 开始逐步局部重写，并且确保功能和性能保持一致，修复潜在的bug 确保符合设计，咋样？
+  >
+  > 对，通知所有人就这样搞，目标就是不需要我手动合并也可以明早起来开好缩减到 5000 多行 rust 并且功能不变的部分。
+  >
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+  >
+  > 合并去重为单个 runtime/core\_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+  >
+  > 干嘛还是 core rs，没必要这个路径
+
+  - **One crate at `runtime/`, no nested core path**: the seven independently verified `#![no_std]` modules merge into the single `bpftime_runtime` Cargo crate (`runtime/Cargo.toml`, `runtime/src/lib.rs`) producing one pruned, symbol-gated `libbpftime_runtime_rs.a`; the seven duplicated `shm_atomic.rs` copies and shared arithmetic/byte helpers deduplicate into one module. There is no nested core directory and `[dependencies]` stays empty, so every build is `cargo --offline` with no `alloc`, `std`, or external crate.
+  - **Peripherals leave `runtime/` first**: fuzzing moves to `tools/fuzz`, the agent to top-level `agent/`, GPU maps and the CUDA context to `attach/nv_attach_impl/`, and the libbpf-calling kernel-user shared maps to a dedicated `attach/kernel_user_map_impl/` library. The core `runtime` target links no libbpf, CUDA, agent, or fuzz code.
+  - **Behavior and performance preserved, thin C ABI facades only**: each replaced C++ map/ring/shm/helper implementation becomes a header-only facade forwarding flat-buffer operations over the unified C ABI in `runtime/include/bpftime_runtime_rs.h`; the shared-memory layouts, robust mutex usage, errno return conventions, and lock-free read paths are unchanged. No host `errno` save/restore guard, internal `errno` write, C++ exception, or new cross-process lock is introduced, and `runtime/include/robust_shm_mutex.hpp` is untouched.
+
 - **2026-12-19: make `runtime/` itself the pure-Rust crate hosting the flat POSIX shared-memory control state, with no separate core path** (#1280).
 
   > 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
@@ -25,7 +41,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
 - **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
 
-  > 合并去重为单个 runtime/core_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+  > 合并去重为单个 runtime/core\_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
 
   - **Move, not rewrite**: `git mv runtime/fuzz tools/fuzz` relocates `CMakeLists.txt`, `README.md`, and `map_ops_fuzzer.cpp` with rename history; the harness source, sanitizer flags, and the `[fuzz]` replay test in `runtime/unit-test/` are unchanged. The unit-test source reference becomes `../../tools/fuzz/map_ops_fuzzer.cpp`.
   - **CMake boundary**: `tools/CMakeLists.txt` descends into `tools/fuzz/` only under `BPFTIME_ENABLE_FUZZING`; the root and `runtime/CMakeLists.txt` no longer reference a fuzz subdirectory. Because `BPFTIME_RUNTIME_INCLUDE` is scoped to `runtime/CMakeLists.txt`, the moved target includes `${CMAKE_SOURCE_DIR}/runtime/include` and `${CMAKE_SOURCE_DIR}/runtime/src` directly.

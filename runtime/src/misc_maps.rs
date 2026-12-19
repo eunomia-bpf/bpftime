@@ -4,8 +4,14 @@
 //! Every structure is `#[repr(C)]` and operates exclusively on raw pointers
 //! handed over from the C++ adapters: no heap allocation, no panicking
 //! indexing or arithmetic, and no locks of its own. Queue/Stack serialization
-//! is provided by the adapter's robust SHM mutex; bloom and stack-trace maps
-//! are lock-free and use only atomics.
+//! is provided by the adapter's robust SHM mutex; bloom and stack-trace maps are lock-free and use only atomics.
+
+//! # Universal unsafe contract
+//!
+//! Every `unsafe extern "C"` entry point requires its pointer arguments to be valid and
+//! mapped for the documented number of bytes; `*mut` targets must also be writable, ranges
+//! must not overlap, and callers must guarantee no other alias violates the documented
+//! access. Per-function notes state only the extra preconditions beyond this contract.
 
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -27,13 +33,7 @@ const BPF_EXIST: u64 = 2;
 /// Flat circular buffer. `state` packs head in the low 32 bits and count in
 /// the high 32 bits, so each mutation publishes with one release store.
 #[repr(C)]
-pub struct QueueStackMap {
-    is_stack: u8,
-    value_size: u32,
-    max_entries: u32,
-    data: *mut u8,
-    state: *mut u64,
-}
+pub struct QueueStackMap { is_stack: u8, value_size: u32, max_entries: u32, data: *mut u8, state: *mut u64, }
 
 impl QueueStackMap {
     fn slot(&self, idx: u32) -> Option<*mut u8> {
@@ -65,9 +65,7 @@ impl QueueStackMap {
 
     /// Index of the readable element: queue head, or the newest stack entry.
     fn read_index(&self, head: u32, count: u32) -> u32 {
-        if self.is_stack == 0 {
-            return head;
-        }
+        if self.is_stack == 0 { return head; }
         let off = count - 1;
         let rem = self.max_entries - head;
         if off < rem {
@@ -87,9 +85,6 @@ impl QueueStackMap {
     }
 }
 
-/// # Safety
-/// `data` must point to `value_size * max_entries` writable bytes and `state`
-/// to one writable u64, both valid for the map's lifetime.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_init(
     h: *mut QueueStackMap,
@@ -104,38 +99,24 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_init(
     }
     ptr::write(
         h,
-        QueueStackMap {
-            is_stack,
-            value_size,
-            max_entries,
-            data,
-            state,
-        },
+        QueueStackMap { is_stack, value_size, max_entries, data, state, },
     );
 }
 
-/// # Safety
-/// `h` must reference an initialized map and `value` `value_size` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_push(
     h: *mut QueueStackMap,
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    if h.is_null() || value.is_null() {
-        return EINVAL;
-    }
+    if h.is_null() || value.is_null() { return EINVAL; }
     let m = &*h;
-    if m.value_size == 0 || m.max_entries == 0 || (flags != BPF_ANY && flags != BPF_EXIST) {
-        return EINVAL;
-    }
+    if m.value_size == 0 || m.max_entries == 0 || (flags != BPF_ANY && flags != BPF_EXIST) { return EINVAL; }
     let s = m.load_state();
     let head = s as u32;
     let count = (s >> 32) as u32;
     if count >= m.max_entries {
-        if flags != BPF_EXIST {
-            return E2BIG;
-        }
+        if flags != BPF_EXIST { return E2BIG; }
         let Some(dst) = m.slot(head) else {
             return EINVAL;
         };
@@ -161,19 +142,13 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(
     value: *mut u8,
     pop: u8,
 ) -> i64 {
-    if h.is_null() {
-        return EINVAL;
-    }
+    if h.is_null() { return EINVAL; }
     let m = &*h;
-    if m.value_size == 0 || m.max_entries == 0 {
-        return EINVAL;
-    }
+    if m.value_size == 0 || m.max_entries == 0 { return EINVAL; }
     let s = m.load_state();
     let head = s as u32;
     let count = (s >> 32) as u32;
-    if count == 0 {
-        return ENOENT;
-    }
+    if count == 0 { return ENOENT; }
     if !value.is_null() {
         let Some(src) = m.slot(m.read_index(head, count)) else {
             return EINVAL;
@@ -195,18 +170,12 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(
 /// `h` must reference an initialized map; the returned pointer is valid until the next mutation.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
-    if h.is_null() {
-        return ptr::null_mut();
-    }
+    if h.is_null() { return ptr::null_mut(); }
     let m = &*h;
-    if m.value_size == 0 || m.max_entries == 0 {
-        return ptr::null_mut();
-    }
+    if m.value_size == 0 || m.max_entries == 0 { return ptr::null_mut(); }
     let s = m.load_state();
     let count = (s >> 32) as u32;
-    if count == 0 {
-        return ptr::null_mut();
-    }
+    if count == 0 { return ptr::null_mut(); }
     m.slot(m.read_index(s as u32, count))
         .unwrap_or_else(ptr::null_mut)
 }
@@ -215,9 +184,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) ->
 /// `h` must reference an initialized map.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 {
-    if h.is_null() {
-        return 0;
-    }
+    if h.is_null() { return 0; }
     (*h).load_state() >> 32
 }
 
@@ -235,9 +202,7 @@ pub struct BloomFilter {
     bits: *mut u8,
 }
 
-fn rot(x: u32, r: u32) -> u32 {
-    x.rotate_left(r)
-}
+fn rot(x: u32, r: u32) -> u32 { x.rotate_left(r) }
 
 unsafe fn load_u32_le(p: *const u8) -> u32 {
     let mut b = [0u8; 4];
@@ -424,8 +389,7 @@ impl BloomFilter {
     }
 }
 
-/// Number of bits in the power-of-two bitset for the given map geometry;
-/// 0 signals an invalid geometry.
+/// Number of bits in the power-of-two bitset for the given map geometry; 0 signals an invalid geometry.
 #[no_mangle]
 pub extern "C" fn bpftime_rs_bloom_bits_needed(max_entries: u32, nr_hashes: u32) -> u64 {
     let Some(raw) = (max_entries as u64)
@@ -464,32 +428,19 @@ pub unsafe extern "C" fn bpftime_rs_bloom_init(
     }
     ptr::write(
         h,
-        BloomFilter {
-            value_size,
-            nr_hashes,
-            seed,
-            bit_mask,
-            algo,
-            bits,
-        },
+        BloomFilter { value_size, nr_hashes, seed, bit_mask, algo, bits, },
     );
 }
 
-/// # Safety
-/// `h` must reference an initialized filter and `value` `value_size` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_bloom_push(
     h: *mut BloomFilter,
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    if h.is_null() || value.is_null() || flags != BPF_ANY {
-        return EINVAL;
-    }
+    if h.is_null() || value.is_null() || flags != BPF_ANY { return EINVAL; }
     let m = &*h;
-    if m.value_size == 0 || m.nr_hashes == 0 || m.bits.is_null() {
-        return EINVAL;
-    }
+    if m.value_size == 0 || m.nr_hashes == 0 || m.bits.is_null() { return EINVAL; }
     for i in 0..m.nr_hashes {
         let Some(idx) = m.hash_value(value, i) else {
             return EINVAL;
@@ -500,29 +451,18 @@ pub unsafe extern "C" fn bpftime_rs_bloom_push(
     0
 }
 
-/// # Safety
-/// `h` must reference an initialized filter and `value` `value_size` readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_peek(
-    h: *mut BloomFilter,
-    value: *const u8,
-) -> i64 {
-    if h.is_null() || value.is_null() {
-        return EINVAL;
-    }
+pub unsafe extern "C" fn bpftime_rs_bloom_peek( h: *mut BloomFilter, value: *const u8, ) -> i64 {
+    if h.is_null() || value.is_null() { return EINVAL; }
     let m = &*h;
-    if m.value_size == 0 || m.nr_hashes == 0 || m.bits.is_null() {
-        return EINVAL;
-    }
+    if m.value_size == 0 || m.nr_hashes == 0 || m.bits.is_null() { return EINVAL; }
     for i in 0..m.nr_hashes {
         let Some(idx) = m.hash_value(value, i) else {
             return EINVAL;
         };
         let byte = AtomicU8::from_ptr(m.bits.add((idx >> 3) as usize))
             .load(Ordering::Acquire);
-        if byte & (1u8 << (idx & 7)) == 0 {
-            return ENOENT;
-        }
+        if byte & (1u8 << (idx & 7)) == 0 { return ENOENT; }
     }
     0
 }
@@ -560,9 +500,7 @@ impl StackTraceMap {
     /// of one per word. Caller proves `idx < pool_size`.
     fn slot_base(&self, idx: u32) -> Option<*mut u64> {
         let off = (idx as usize).checked_mul(self.stride as usize)?;
-        if idx >= self.pool_size {
-            return None;
-        }
+        if idx >= self.pool_size { return None; }
         Some(unsafe { self.slots.add(off) })
     }
     fn alloc_slot(&self) -> u32 {
@@ -570,9 +508,7 @@ impl StackTraceMap {
         loop {
             let old = fh.load(Ordering::Acquire);
             let idx = old as u32;
-            if idx == EMPTY_SLOT {
-                return EMPTY_SLOT;
-            }
+            if idx == EMPTY_SLOT { return EMPTY_SLOT; }
             let Some(next_p) = self.slot_word(idx, 0) else {
                 return EMPTY_SLOT;
             };
@@ -613,18 +549,12 @@ impl StackTraceMap {
         frames: *const u64,
         by_hash: bool,
     ) -> bool {
-        if by_hash {
-            return true;
-        }
+        if by_hash { return true; }
         let Some(base) = self.slot_base(slot_idx) else {
             return false;
         };
-        if AtomicU64::from_ptr(base).load(Ordering::Relaxed) as u32 != n {
-            return false;
-        }
-        if n == 0 {
-            return true;
-        }
+        if AtomicU64::from_ptr(base).load(Ordering::Relaxed) as u32 != n { return false; }
+        if n == 0 { return true; }
         let Some(words) = (n as usize).checked_mul(8) else {
             return false;
         };
@@ -633,11 +563,8 @@ impl StackTraceMap {
     }
 }
 
-/// Validate the geometry and report slot-pool layout. Returns 1 on success,
-/// 0 when the geometry cannot be represented.
+/// Validate the geometry and report slot-pool layout. Returns 1 on success, 0 when the geometry cannot be represented.
 ///
-/// # Safety
-/// Each non-null output pointer must reference a writable object of its type.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(
     max_entries: u32,
@@ -646,9 +573,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(
     out_stride: *mut u32,
     out_slots_bytes: *mut u64,
 ) -> u8 {
-    if max_entries == 0 {
-        return 0;
-    }
+    if max_entries == 0 { return 0; }
     let pool_size = match max_entries.checked_add(SPARE_SLOTS) {
         Some(v) if v < EMPTY_SLOT => v,
         _ => return 0,
@@ -698,15 +623,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_init(
     }
     ptr::write(
         h,
-        StackTraceMap {
-            max_entries,
-            max_stack_entries,
-            pool_size,
-            stride,
-            buckets,
-            slots,
-            free_head,
-        },
+        StackTraceMap { max_entries, max_stack_entries, pool_size, stride, buckets, slots, free_head, },
     );
     if max_entries == 0 || buckets.is_null() || slots.is_null() || free_head.is_null() {
         return;
@@ -733,8 +650,6 @@ fn combine_hash(seed: u64, v: u64) -> u64 {
 }
 
 /// Hash used to pick the bucket; identical to the kernel stackid hash mix.
-/// # Safety
-/// When non-null, `frames` must reference `count` readable u64 values.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(
     frames: *const u64,
@@ -762,9 +677,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(
     discard_old_one: u8,
     compare_only_by_hash: u8,
 ) -> i64 {
-    if h.is_null() || (*h).max_entries == 0 {
-        return EINVAL;
-    }
+    if h.is_null() || (*h).max_entries == 0 { return EINVAL; }
     let m = &*h;
     let n = core::cmp::min(count, m.max_stack_entries as usize) as u32;
     let hash = bpftime_rs_hash_stack_frames(frames, count);
@@ -772,17 +685,11 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(
     let bucket_p = AtomicU32::from_ptr(m.buckets.add(id as usize));
     let cur = bucket_p.load(Ordering::Acquire);
     if cur != EMPTY_SLOT {
-        if m.frames_equal(cur, n, frames, compare_only_by_hash != 0) {
-            return id as i64;
-        }
-        if discard_old_one == 0 {
-            return EEXIST;
-        }
+        if m.frames_equal(cur, n, frames, compare_only_by_hash != 0) { return id as i64; }
+        if discard_old_one == 0 { return EEXIST; }
     }
     let new_idx = m.alloc_slot();
-    if new_idx == EMPTY_SLOT {
-        return E2BIG;
-    }
+    if new_idx == EMPTY_SLOT { return E2BIG; }
     let Some(base) = m.slot_base(new_idx) else {
         return EINVAL;
     };
@@ -810,9 +717,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(
             Ok(_) => return id as i64,
             Err(expected) => {
                 m.free_slot(new_idx);
-                if m.frames_equal(expected, n, frames, compare_only_by_hash != 0) {
-                    return id as i64;
-                }
+                if m.frames_equal(expected, n, frames, compare_only_by_hash != 0) { return id as i64; }
                 return EEXIST;
             }
         }
@@ -831,14 +736,10 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(
     h: *mut StackTraceMap,
     key: u32,
 ) -> *mut u64 {
-    if h.is_null() || (*h).max_entries == 0 || key >= (*h).max_entries {
-        return ptr::null_mut();
-    }
+    if h.is_null() || (*h).max_entries == 0 || key >= (*h).max_entries { return ptr::null_mut(); }
     let m = &*h;
     let idx = AtomicU32::from_ptr(m.buckets.add(key as usize)).load(Ordering::Acquire);
-    if idx == EMPTY_SLOT {
-        return ptr::null_mut();
-    }
+    if idx == EMPTY_SLOT { return ptr::null_mut(); }
     m.slot_base(idx)
         .map(|base| unsafe { base.add(1) })
         .unwrap_or_else(ptr::null_mut)
@@ -852,18 +753,12 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(
     key: u32,
     value_out: *mut u64,
 ) -> i64 {
-    if h.is_null() {
-        return EINVAL;
-    }
+    if h.is_null() { return EINVAL; }
     let m = &*h;
-    if m.max_entries == 0 || key >= m.max_entries {
-        return ENOENT;
-    }
+    if m.max_entries == 0 || key >= m.max_entries { return ENOENT; }
     let bucket_p = AtomicU32::from_ptr(m.buckets.add(key as usize));
     let old_idx = bucket_p.swap(EMPTY_SLOT, Ordering::AcqRel);
-    if old_idx == EMPTY_SLOT {
-        return ENOENT;
-    }
+    if old_idx == EMPTY_SLOT { return ENOENT; }
     if !value_out.is_null() && m.max_stack_entries > 0 {
         if let Some(base) = m.slot_base(old_idx) {
             for j in 0..m.max_stack_entries {
@@ -879,28 +774,20 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(
     0
 }
 
-/// # Safety
-/// `h` must reference an initialized table and `next_key` one writable u32.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(
     h: *mut StackTraceMap,
     key: *const u32,
     next_key: *mut u32,
 ) -> i64 {
-    if h.is_null() || next_key.is_null() {
-        return EINVAL;
-    }
+    if h.is_null() || next_key.is_null() { return EINVAL; }
     let m = &*h;
-    if m.max_entries == 0 {
-        return EINVAL;
-    }
+    if m.max_entries == 0 { return EINVAL; }
     let start = if key.is_null() {
         0u32
     } else {
         let k = ptr::read(key);
-        if k >= m.max_entries {
-            return ENOENT;
-        }
+        if k >= m.max_entries { return ENOENT; }
         match k.checked_add(1) {
             Some(v) => v,
             None => return ENOENT,

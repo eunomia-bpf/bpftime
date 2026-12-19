@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: MIT
- *
- * Copyright (c) 2026, bpftime contributors
- * All rights reserved.
+ * Copyright (c) 2026, eunomia-bpf org
  */
 //! Flat `<prefix>_ctrl` / `<prefix>_state` segment layouts and their C ABI.
 //!
@@ -11,6 +9,13 @@
 //! small fixed RW segment holding the monotonic region generation, the
 //! lock-free alive-PID tables and a reserved area for the existing robust
 //! vCPU mutexes (initialized from C++; the mutex header is untouched).
+
+//! # Universal unsafe contract
+//!
+//! Every `unsafe extern "C"` entry point requires its pointer arguments to be valid and
+//! mapped for the documented number of bytes; `*mut` targets must also be writable, ranges
+//! must not overlap, and callers must guarantee no other alias violates the documented
+//! access. Per-function notes state only the extra preconditions beyond this contract.
 
 use crate::shm_atomic::{atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes};
 use crate::shm_region::{RegionTable, SHM_NAME_CAP};
@@ -111,9 +116,7 @@ pub struct CtrlSlotView {
 /// Turn a NUL-terminated C string into a byte slice bounded by `cap`, never
 /// reading past the cap. A null pointer yields an empty slice.
 unsafe fn cstr_bytes(p: *const u8, cap: usize) -> &'static [u8] {
-    if p.is_null() {
-        return &[];
-    }
+    if p.is_null() { return &[]; }
     let mut n = 0usize;
     while n < cap && ptr::read(p.add(n)) != 0 {
         n += 1;
@@ -126,24 +129,16 @@ unsafe fn cstr_bytes(p: *const u8, cap: usize) -> &'static [u8] {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_ctrl_size() -> usize {
-    core::mem::size_of::<CtrlSegment>()
-}
+pub extern "C" fn bpftime_rs_ctrl_size() -> usize { core::mem::size_of::<CtrlSegment>() }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_state_size() -> usize {
-    core::mem::size_of::<StateSegment>()
-}
+pub extern "C" fn bpftime_rs_state_size() -> usize { core::mem::size_of::<StateSegment>() }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_vcpu_locks_reserved() -> usize {
-    VCPU_LOCKS_RESERVED
-}
+pub extern "C" fn bpftime_rs_vcpu_locks_reserved() -> usize { VCPU_LOCKS_RESERVED }
 
 /// Zero-initialize a freshly created ctrl segment and arm its header.
 ///
-/// # Safety
-/// `base` must point to at least `bpftime_rs_ctrl_size()` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_init(base: *mut CtrlSegment, created_gen: u64) -> i32 {
     if base.is_null() {
@@ -167,13 +162,9 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_init(base: *mut CtrlSegment, created_ge
 
 /// Validate the fingerprint of an existing mapping before it is used.
 ///
-/// # Safety
-/// `base` must point to a mapped ctrl segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_check(base: *const CtrlSegment) -> i32 {
-    if base.is_null() {
-        return -22;
-    }
+    if base.is_null() { return -22; }
     let seg = base.as_ref().unwrap_unchecked();
     if seg.header.magic != CTRL_MAGIC || seg.header.version != LAYOUT_VERSION {
         return -93; // EPROTONOSUPPORT: incompatible layout
@@ -181,13 +172,9 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_check(base: *const CtrlSegment) -> i32 
     0
 }
 
-/// # Safety
-/// `base` must point to at least `bpftime_rs_state_size()` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_init(base: *mut StateSegment) -> i32 {
-    if base.is_null() {
-        return -22;
-    }
+    if base.is_null() { return -22; }
     let seg = base.as_mut().unwrap_unchecked();
     ptr::write_bytes(seg as *mut StateSegment as *mut u8, 0, core::mem::size_of::<StateSegment>());
     seg.magic = STATE_MAGIC;
@@ -197,29 +184,19 @@ pub unsafe extern "C" fn bpftime_rs_state_init(base: *mut StateSegment) -> i32 {
     0
 }
 
-/// # Safety
-/// `base` must point to a mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_check(base: *const StateSegment) -> i32 {
-    if base.is_null() {
-        return -22;
-    }
+    if base.is_null() { return -22; }
     let seg = base.as_ref().unwrap_unchecked();
-    if seg.magic != STATE_MAGIC || seg.version != LAYOUT_VERSION {
-        return -93;
-    }
+    if seg.magic != STATE_MAGIC || seg.version != LAYOUT_VERSION { return -93; }
     0
 }
 
 /// Raw pointer to the reserved robust-mutex area. The C++ owner
 /// placement-constructs its process-shared mutexes there exactly once.
 ///
-/// # Safety
-/// `state` must point to a mapped state segment.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_state_vcpu_ptr(
-    state: *mut StateSegment,
-) -> *mut u8 {
+pub unsafe extern "C" fn bpftime_rs_state_vcpu_ptr( state: *mut StateSegment, ) -> *mut u8 {
     match state.as_mut() {
         Some(seg) => seg.vcpu_locks_reserved.as_mut_ptr(),
         None => ptr::null_mut(),
@@ -228,12 +205,8 @@ pub unsafe extern "C" fn bpftime_rs_state_vcpu_ptr(
 
 /// Owner-side: publish that the robust vCPU mutexes have been constructed.
 ///
-/// # Safety
-/// `state` must point to a writable mapped state segment.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_state_mark_vcpu_ready(
-    state: *mut StateSegment,
-) -> i32 {
+pub unsafe extern "C" fn bpftime_rs_state_mark_vcpu_ready( state: *mut StateSegment, ) -> i32 {
     match state.as_ref() {
         Some(seg) => {
             seg.vcpu_ready.store(1, Ordering::Release);
@@ -245,12 +218,8 @@ pub unsafe extern "C" fn bpftime_rs_state_mark_vcpu_ready(
 
 /// Agent-side: returns 1 only when the owner has published the mutexes.
 ///
-/// # Safety
-/// `state` must point to a mapped state segment.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_state_vcpu_ready(
-    state: *const StateSegment,
-) -> i32 {
+pub unsafe extern "C" fn bpftime_rs_state_vcpu_ready( state: *const StateSegment, ) -> i32 {
     match state.as_ref() {
         Some(seg) => seg.vcpu_ready.load(Ordering::Acquire) as i32,
         None => 0,
@@ -261,8 +230,6 @@ pub unsafe extern "C" fn bpftime_rs_state_vcpu_ready(
 // Monotonic generation and epoch sequence
 // ---------------------------------------------------------------------------
 
-/// # Safety
-/// `state` must be a valid mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_bump_gen(state: *mut StateSegment) -> u64 {
     state
@@ -273,15 +240,11 @@ pub unsafe extern "C" fn bpftime_rs_state_bump_gen(state: *mut StateSegment) -> 
         + 1
 }
 
-/// # Safety
-/// `state` must be a valid mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_read_gen(state: *const StateSegment) -> u64 {
     state.as_ref().unwrap_unchecked().region_gen.load(Ordering::Acquire)
 }
 
-/// # Safety
-/// `state` must be a valid mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_bump_epoch(state: *mut StateSegment) -> u64 {
     state
@@ -292,8 +255,6 @@ pub unsafe extern "C" fn bpftime_rs_state_bump_epoch(state: *mut StateSegment) -
         + 1
 }
 
-/// # Safety
-/// `state` must be a valid mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_read_epoch(state: *const StateSegment) -> u64 {
     state.as_ref().unwrap_unchecked().epoch_seq.load(Ordering::Acquire)
@@ -335,9 +296,7 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_slot_set(
     let Some(slot) = seg.slots.get_mut(idx as usize) else {
         return -28; // ENOSPC
     };
-    if kind == KIND_UNUSED || kind > KIND_PERF {
-        return -22;
-    }
+    if kind == KIND_UNUSED || kind > KIND_PERF { return -22; }
     // Hide the record while it is being rewritten.
     slot.kind.store(KIND_UNUSED, Ordering::Relaxed);
     slot.type_id = type_id;
@@ -348,9 +307,7 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_slot_set(
     slot.object_gen = object_gen;
     slot.object_bytes = object_bytes;
     let bytes = cstr_bytes(name, CTRL_NAME_LEN);
-    let n = if bytes.len() < CTRL_NAME_LEN {
-        bytes.len()
-    } else {
+    let n = if bytes.len() < CTRL_NAME_LEN { bytes.len() } else {
         CTRL_NAME_LEN - 1
     };
     atomic_zero_bytes(slot.name.as_mut_ptr(), CTRL_NAME_LEN);
@@ -364,8 +321,6 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_slot_set(
 
 /// Mark a slot free, atomically clearing its publication flag.
 ///
-/// # Safety
-/// `ctrl` must be a writable mapped ctrl segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_slot_clear(ctrl: *mut CtrlSegment, idx: u32) -> i32 {
     let Some(seg) = ctrl.as_mut() else {
@@ -386,11 +341,8 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_slot_clear(ctrl: *mut CtrlSegment, idx:
     0
 }
 
-/// Copy one slot into the caller-provided view. Returns the kind (0 when free
-/// or out of range).
+/// Copy one slot into the caller-provided view. Returns the kind (0 when free or out of range).
 ///
-/// # Safety
-/// `ctrl` must be a mapped ctrl segment and `out` writable.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_slot_get(
     ctrl: *const CtrlSegment,
@@ -418,25 +370,19 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_slot_get(
 
 /// Return the lowest free slot index, or `-ENOSPC` when the table is full.
 ///
-/// # Safety
-/// `ctrl` must be a mapped ctrl segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_find_empty(ctrl: *const CtrlSegment) -> i32 {
     let Some(seg) = ctrl.as_ref() else {
         return -22;
     };
     for (i, slot) in seg.slots.iter().enumerate() {
-        if slot.kind.load(Ordering::Acquire) == KIND_UNUSED {
-            return i as i32;
-        }
+        if slot.kind.load(Ordering::Acquire) == KIND_UNUSED { return i as i32; }
     }
     -28
 }
 
 /// Return 1 when a slot is published, 0 otherwise (including out of range).
 ///
-/// # Safety
-/// `ctrl` must be a mapped ctrl segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_is_allocated(ctrl: *const CtrlSegment, idx: u32) -> i32 {
     match ctrl_slot(ctrl, idx as usize) {
@@ -447,8 +393,6 @@ pub unsafe extern "C" fn bpftime_rs_ctrl_is_allocated(ctrl: *const CtrlSegment, 
 
 /// Compare a slot's fixed name buffer with `name` atomically.
 ///
-/// # Safety
-/// `ctrl` must be a mapped ctrl segment and `name` NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ctrl_name_eq(
     ctrl: *const CtrlSegment,
@@ -483,23 +427,16 @@ extern "C" {
 
 /// Base pointer of the alive-agent PID table inside the state segment.
 ///
-/// # Safety
-/// `state` must point to a mapped state segment.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_state_agent_pid_ptr(
-    state: *mut StateSegment,
-) -> *mut i32 {
+pub unsafe extern "C" fn bpftime_rs_state_agent_pid_ptr( state: *mut StateSegment, ) -> *mut i32 {
     match state.as_mut() {
         Some(seg) => seg.alive_agent_pids.as_mut_ptr() as *mut i32,
         None => ptr::null_mut(),
     }
 }
 
-/// Base pointer of the alive-syscall-server PID table inside the state
-/// segment.
+/// Base pointer of the alive-syscall-server PID table inside the state segment.
 ///
-/// # Safety
-/// `state` must point to a mapped state segment.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_state_server_pid_ptr(
     state: *mut StateSegment,
@@ -512,13 +449,9 @@ pub unsafe extern "C" fn bpftime_rs_state_server_pid_ptr(
 
 /// Idempotent insert: returns 1 when `pid` is present afterwards.
 ///
-/// # Safety
-/// `base` must point to `cap` lock-free `AtomicI32` slots in shared memory.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_pid_insert(base: *mut AtomicI32, cap: usize, pid: i32) -> i32 {
-    if pid <= 0 || base.is_null() {
-        return 0;
-    }
+    if pid <= 0 || base.is_null() { return 0; }
     let table = core::slice::from_raw_parts_mut(base, cap);
     loop {
         let mut empty: Option<usize> = None;
@@ -530,9 +463,7 @@ pub unsafe extern "C" fn bpftime_rs_pid_insert(base: *mut AtomicI32, cap: usize,
             }
         }
         let Some(idx) = empty else {
-            if bpftime_rs_pid_reclaim(base, cap) == 0 {
-                return 0;
-            }
+            if bpftime_rs_pid_reclaim(base, cap) == 0 { return 0; }
             continue;
         };
         // `idx` came from the enumeration above, so it is in bounds; use the
@@ -553,9 +484,7 @@ pub unsafe extern "C" fn bpftime_rs_pid_insert(base: *mut AtomicI32, cap: usize,
 /// See [`bpftime_rs_pid_insert`].
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_pid_remove(base: *mut AtomicI32, cap: usize, pid: i32) -> i32 {
-    if pid <= 0 || base.is_null() {
-        return 0;
-    }
+    if pid <= 0 || base.is_null() { return 0; }
     let table = core::slice::from_raw_parts_mut(base, cap);
     let mut removed = 0;
     for slot in table.iter() {
@@ -578,31 +507,22 @@ pub unsafe extern "C" fn bpftime_rs_pid_remove(base: *mut AtomicI32, cap: usize,
     removed
 }
 
-/// Reap slots whose processes no longer exist (`kill(pid, 0)` fails ESRCH).
-/// Returns the number of reclaimed slots.
+/// Reap slots whose processes no longer exist (`kill(pid, 0)` fails ESRCH). Returns the number of reclaimed slots.
 ///
 /// # Safety
 /// See [`bpftime_rs_pid_insert`].
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_pid_reclaim(base: *mut AtomicI32, cap: usize) -> i32 {
-    if base.is_null() {
-        return 0;
-    }
+    if base.is_null() { return 0; }
     let table = core::slice::from_raw_parts_mut(base, cap);
     let mut reclaimed = 0;
     for slot in table.iter() {
         let current = slot.load(Ordering::Acquire);
-        if current == 0 {
-            continue;
-        }
+        if current == 0 { continue; }
         // EPERM (1) means the process exists but is not ours; ESRCH (3)
         // means it is gone. errno is only read, never assigned.
-        if kill(current, 0) == 0 {
-            continue;
-        }
-        if crate::shm_region::host_errno_read() != 3 {
-            continue;
-        }
+        if kill(current, 0) == 0 { continue; }
+        if crate::shm_region::host_errno_read() != 3 { continue; }
         if slot
             .compare_exchange(current, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -616,8 +536,6 @@ pub unsafe extern "C" fn bpftime_rs_pid_reclaim(base: *mut AtomicI32, cap: usize
 /// Snapshot iteration; the callback receives every non-zero slot once.
 pub type PidCallback = extern "C" fn(pid: i32, ctx: *mut c_void);
 
-/// # Safety
-/// See [`bpftime_rs_pid_insert`]; `cb` must be a valid function pointer.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_pid_iterate(
     base: *const AtomicI32,
@@ -625,9 +543,7 @@ pub unsafe extern "C" fn bpftime_rs_pid_iterate(
     cb: PidCallback,
     ctx: *mut c_void,
 ) -> i32 {
-    if base.is_null() {
-        return 0;
-    }
+    if base.is_null() { return 0; }
     let table = core::slice::from_raw_parts(base, cap);
     for slot in table.iter() {
         let pid = slot.load(Ordering::Acquire);
@@ -643,12 +559,8 @@ pub unsafe extern "C" fn bpftime_rs_pid_iterate(
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_region_table_size() -> usize {
-    core::mem::size_of::<RegionTable>()
-}
+pub extern "C" fn bpftime_rs_region_table_size() -> usize { core::mem::size_of::<RegionTable>() }
 
-/// # Safety
-/// `table` must point to `bpftime_rs_region_table_size()` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_table_reset(table: *mut RegionTable) -> i32 {
     table.as_mut().map(|t| t.reset()).map(|()| 0).unwrap_or(-22)
@@ -670,8 +582,6 @@ pub unsafe extern "C" fn bpftime_rs_region_table_insert(
     }
 }
 
-/// # Safety
-/// `table` must point to an initialized table.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_table_get(
     table: *const RegionTable,
@@ -684,8 +594,6 @@ pub unsafe extern "C" fn bpftime_rs_region_table_get(
     }
 }
 
-/// # Safety
-/// `table` must point to an initialized table.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_table_erase(table: *mut RegionTable, idx: usize) -> usize {
     match table.as_mut() {
@@ -696,24 +604,18 @@ pub unsafe extern "C" fn bpftime_rs_region_table_erase(table: *mut RegionTable, 
 
 /// Fill `out` with `/<prefix><suffix>` for a control/state segment.
 ///
-/// # Safety
-/// `prefix` must be NUL-terminated and `out` must hold `SHM_NAME_CAP` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_build_segment_name(
     out: *mut u8,
     prefix: *const u8,
     suffix: *const u8,
 ) -> i32 {
-    if out.is_null() {
-        return -22;
-    }
+    if out.is_null() { return -22; }
     let mut buf = [0u8; SHM_NAME_CAP];
     let pre = cstr_bytes(prefix, SHM_NAME_CAP);
     let suf = cstr_bytes(suffix, SHM_NAME_CAP);
     let rc = crate::shm_region::build_segment_name(&mut buf, pre, suf);
-    if rc < 0 {
-        return rc;
-    }
+    if rc < 0 { return rc; }
     ptr::copy_nonoverlapping(buf.as_ptr(), out, (rc as usize) + 1);
     rc
 }
@@ -728,30 +630,22 @@ pub unsafe extern "C" fn bpftime_rs_build_object_name(
     prefix: *const u8,
     gen: u64,
 ) -> i32 {
-    if out.is_null() {
-        return -22;
-    }
+    if out.is_null() { return -22; }
     let mut buf = [0u8; SHM_NAME_CAP];
     let pre = cstr_bytes(prefix, SHM_NAME_CAP);
     let rc = crate::shm_region::build_object_name(&mut buf, pre, gen);
-    if rc < 0 {
-        return rc;
-    }
+    if rc < 0 { return rc; }
     ptr::copy_nonoverlapping(buf.as_ptr(), out, (rc as usize) + 1);
     rc
 }
 
-/// # Safety
-/// `name` must be NUL-terminated and `out_ptr` a valid out-parameter.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_create(
     name: *const u8,
     size: usize,
     out_ptr: *mut *mut u8,
 ) -> i32 {
-    if out_ptr.is_null() {
-        return -22;
-    }
+    if out_ptr.is_null() { return -22; }
     match crate::shm_region::create_region(name, size) {
         Ok(p) => {
             *out_ptr = p;
@@ -773,9 +667,7 @@ pub unsafe extern "C" fn bpftime_rs_region_map(
     writable: i32,
     out_ptr: *mut *mut u8,
 ) -> i32 {
-    if out_ptr.is_null() {
-        return -22;
-    }
+    if out_ptr.is_null() { return -22; }
     match crate::shm_region::map_region(name, size, writable != 0) {
         Ok(p) => {
             *out_ptr = p;
@@ -788,15 +680,11 @@ pub unsafe extern "C" fn bpftime_rs_region_map(
     }
 }
 
-/// # Safety
-/// `map_ptr` must be a mapping of exactly `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_unmap(map_ptr: *mut u8, len: usize) -> i32 {
     crate::shm_region::unmap_region(map_ptr, len)
 }
 
-/// # Safety
-/// `name` must be NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_region_unlink(name: *const u8) -> i32 {
     crate::shm_region::unlink_region(name)

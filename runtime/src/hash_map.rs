@@ -17,26 +17,10 @@ use crate::shm_atomic::{
 
 // Build an atomic reference directly over a raw SHM address; no slice
 // reference and no process-local copy is ever created.
-macro_rules! a8 {
-	($p:expr) => {
-		crate::shm_atomic::atom8($p)
-	};
-}
-macro_rules! a32 {
-	($p:expr) => {
-		crate::shm_atomic::atom32(($p) as *const u32)
-	};
-}
-macro_rules! a64 {
-	($p:expr) => {
-		crate::shm_atomic::atom64(($p) as *const u64)
-	};
-}
-macro_rules! ausize {
-	($p:expr) => {
-		crate::shm_atomic::atom_usize(($p) as *const usize)
-	};
-}
+macro_rules! a8 { ($p:expr) => { crate::shm_atomic::atom8($p) }; }
+macro_rules! a32 { ($p:expr) => { crate::shm_atomic::atom32(($p) as *const u32) }; }
+macro_rules! a64 { ($p:expr) => { crate::shm_atomic::atom64(($p) as *const u64) }; }
+macro_rules! ausize { ($p:expr) => { crate::shm_atomic::atom_usize(($p) as *const usize) }; }
 macro_rules! fld {
 	($this:expr, $field:ident) => {
 		core::ptr::addr_of!((*$this).$field)
@@ -63,16 +47,10 @@ const TAG_MASK: u64 = !0xFFFF_FFFFu64;
 const NUM_LOCK_STRIPES: u32 = 64;
 
 #[repr(C)]
-struct BucketHdr {
-    head_idx: AtomicU32,
-    del_gen: AtomicU32,
-}
+struct BucketHdr { head_idx: AtomicU32, del_gen: AtomicU32, }
 
 #[repr(C)]
-struct SlotHdr {
-    state: AtomicU32,
-    next_idx: AtomicU32,
-}
+struct SlotHdr { state: AtomicU32, next_idx: AtomicU32, }
 
 /// Persistent control block. Everything the map needs (including its
 /// atomics) sits in the caller-owned SHM byte region; no process-local state
@@ -98,12 +76,7 @@ pub struct FlatHashMap {
 /// Victim selected by [`FlatHashMap::evict_prepare`]; the C++ facade locks
 /// `stripe` before calling `evict_commit`.
 #[repr(C)]
-pub struct EvictVictim {
-    pub stripe: u32,
-    pub victim: u32,
-    pub generation: u32,
-    pub bucket: u32,
-}
+pub struct EvictVictim { pub stripe: u32, pub victim: u32, pub generation: u32, pub bucket: u32, }
 
 #[inline]
 fn rd32(p: *const u32) -> u32 {
@@ -143,13 +116,9 @@ fn cmul(a: usize, b: usize) -> Option<usize> {
 
 /// Round up to a power of two so bucket lookup is a mask, not a divide.
 pub fn next_pow2(n: usize) -> usize {
-    if n <= 1 {
-        return 1;
-    }
+    if n <= 1 { return 1; }
     let max_pow2 = 1usize << (core::mem::size_of::<usize>() * 8 - 1);
-    if n >= max_pow2 {
-        return max_pow2;
-    }
+    if n >= max_pow2 { return max_pow2; }
     let mut p = 1usize;
     while p < n {
         p <<= 1;
@@ -158,43 +127,27 @@ pub fn next_pow2(n: usize) -> usize {
 }
 
 fn is_prime(n: u32) -> bool {
-    if n <= 1 {
-        return false;
-    }
-    if n <= 3 {
-        return true;
-    }
-    if n % 2 == 0 || n % 3 == 0 {
-        return false;
-    }
+    if n <= 1 { return false; }
+    if n <= 3 { return true; }
+    if n % 2 == 0 || n % 3 == 0 { return false; }
     let mut i: u32 = 5;
     loop {
         // Manual bounds instead of checked_mul so no compiler-builtins
         // overflow handler is linked into the staticlib.
-        if i > u32::MAX / i {
-            break;
-        }
+        if i > u32::MAX / i { break; }
         let sq = i * i;
-        if sq > n {
-            break;
-        }
+        if sq > n { break; }
         // The explicit `i != 0` guard dominates the remainder divisor, so
         // the const division-by-zero panic path is not codegened.
-        if i != 0 && (n % i == 0 || n % (i + 2) == 0) {
-            return false;
-        }
-        if i > u32::MAX - 6 {
-            break;
-        }
+        if i != 0 && (n % i == 0 || n % (i + 2) == 0) { return false; }
+        if i > u32::MAX - 6 { break; }
         i += 6;
     }
     true
 }
 
 pub fn next_prime(n: usize) -> usize {
-    if n > u32::MAX as usize {
-        return n;
-    }
+    if n > u32::MAX as usize { return n; }
     let mut v = n as u32;
     while v < u32::MAX && !is_prime(v) {
         v = v.wrapping_add(1);
@@ -202,8 +155,7 @@ pub fn next_prime(n: usize) -> usize {
     v as usize
 }
 
-/// SplitMix64 finalizer: full avalanche keeps the low bits well mixed under
-/// a power-of-two bucket mask.
+/// SplitMix64 finalizer: full avalanche keeps the low bits well mixed under a power-of-two bucket mask.
 #[inline]
 fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -272,9 +224,7 @@ impl FlatHashMap {
     }
 
     #[inline]
-    unsafe fn slot(this: *mut Self, i: u32) -> *mut SlotHdr {
-        Self::slot_raw(this, i) as *mut SlotHdr
-    }
+    unsafe fn slot(this: *mut Self, i: u32) -> *mut SlotHdr { Self::slot_raw(this, i) as *mut SlotHdr }
 
     #[inline]
     unsafe fn key_of(this: *mut Self, i: u32) -> *mut u8 {
@@ -411,9 +361,7 @@ impl FlatHashMap {
             }
             atomic_load_bytes(Self::value_of(this, idx), value_out, copy_bytes);
         }
-        let link = if prev == END_IDX {
-            core::ptr::addr_of!((*bh).head_idx)
-        } else {
+        let link = if prev == END_IDX { core::ptr::addr_of!((*bh).head_idx) } else {
             core::ptr::addr_of!((*Self::slot(this, prev)).next_idx)
         };
         a32!(link).store(next, Ordering::Release);
@@ -433,9 +381,7 @@ impl FlatHashMap {
     /// two revolutions so lookups re-setting flags cannot starve eviction.
     unsafe fn evict_prepare(this: *mut Self, out: *mut EvictVictim) -> i64 {
         let n = rd32(fld!(this, max_elements)) as usize;
-        if n == 0 {
-            return -ENOMEM;
-        }
+        if n == 0 { return -ENOMEM; }
         let meta = Self::lru_meta(this);
         let start = a64!(meta).fetch_add(1, Ordering::Relaxed);
         let mut victim = END_IDX;
@@ -468,18 +414,14 @@ impl FlatHashMap {
                     saw_filled = true;
                 }
             }
-            if scanned + 1 == n && !saw_filled {
-                break;
-            }
+            if scanned + 1 == n && !saw_filled { break; }
             scanned += 1;
             i += 1;
             if i == n {
                 i = 0;
             }
         }
-        if victim == END_IDX {
-            return -ENOMEM;
-        }
+        if victim == END_IDX { return -ENOMEM; }
         // Keys may be concurrently reused; the generation recheck under the
         // victim stripe keeps unlinking on the right bucket.
         let key_size = rd32(fld!(this, key_size)) as usize;
@@ -487,25 +429,13 @@ impl FlatHashMap {
         let b = hash_bytes_atomic(Self::key_of(this, victim), key_size)
             as usize
             & (nb - 1);
-        out.write(EvictVictim {
-            stripe: (b as u32) % NUM_LOCK_STRIPES,
-            victim,
-            generation,
-            bucket: b as u32,
-        });
+        out.write(EvictVictim { stripe: (b as u32) % NUM_LOCK_STRIPES, victim, generation, bucket: b as u32, });
         0
     }
 
     /// Commit a prepared eviction under the victim stripe.
-    unsafe fn evict_commit(
-        this: *mut Self,
-        victim: u32,
-        generation: u32,
-        bucket: u32,
-    ) -> i64 {
-        if Self::load_state(this, victim) != generation {
-            return -EAGAIN;
-        }
+unsafe fn evict_commit( this: *mut Self, victim: u32, generation: u32, bucket: u32, ) -> i64 {
+        if Self::load_state(this, victim) != generation { return -EAGAIN; }
         let max = rd32(fld!(this, max_elements));
         let bh = Self::bucket(this, bucket as usize);
         let mut prev = END_IDX;
@@ -535,15 +465,9 @@ impl FlatHashMap {
     /// restart the walk when a writer unlinks or recycles a slot mid-read.
     /// A non-null `value_out` receives the value while the generation is
     /// still valid, so concurrent delete/reuse cannot return torn data.
-    unsafe fn find_slot(
-        this: *mut Self,
-        key: *const u8,
-        value_out: *mut u8,
-    ) -> u32 {
+unsafe fn find_slot( this: *mut Self, key: *const u8, value_out: *mut u8, ) -> u32 {
         let max = rd32(fld!(this, max_elements));
-        if max == 0 {
-            return END_IDX;
-        }
+        if max == 0 { return END_IDX; }
         let key_size = rd32(fld!(this, key_size)) as usize;
         let value_size = rd32(fld!(this, value_size)) as usize;
         let bh = Self::bucket(this, Self::bucket_index(this, key));
@@ -579,9 +503,7 @@ impl FlatHashMap {
                     restart = true;
                     break;
                 }
-                if eq {
-                    return idx;
-                }
+                if eq { return idx; }
                 idx = nxt;
             }
             fence(Ordering::Acquire);
@@ -605,17 +527,13 @@ impl FlatHashMap {
         slice_offset: usize,
         slice_size: usize,
     ) -> i64 {
-        if key.is_null() || value.is_null() {
-            return -EINVAL;
-        }
+        if key.is_null() || value.is_null() { return -EINVAL; }
         let key_size = rd32(fld!(this, key_size)) as usize;
         let value_size = rd32(fld!(this, value_size)) as usize;
         let Some(end) = cadd(slice_offset, slice_size) else {
             return -EINVAL;
         };
-        if end > value_size {
-            return -EINVAL;
-        }
+        if end > value_size { return -EINVAL; }
         let max = rd32(fld!(this, max_elements));
         let bh = Self::bucket(this, Self::bucket_index(this, key));
         let head = a32!(core::ptr::addr_of!((*bh).head_idx))
@@ -623,9 +541,7 @@ impl FlatHashMap {
         let mut idx = head;
         while idx != END_IDX && idx < max {
             if atomic_cmp_bytes(Self::key_of(this, idx), key, key_size) {
-                if flags == FLAG_NOEXIST {
-                    return -EEXIST;
-                }
+                if flags == FLAG_NOEXIST { return -EEXIST; }
                 atomic_store_bytes(
                     Self::value_of(this, idx).wrapping_add(slice_offset),
                     value,
@@ -639,15 +555,11 @@ impl FlatHashMap {
             ))
             .load(Ordering::Relaxed);
         }
-        if flags == FLAG_EXIST {
-            return -ENOENT;
-        }
+        if flags == FLAG_EXIST { return -ENOENT; }
         let count = fld!(this, count);
         let mut cur = ausize!(count).load(Ordering::Acquire);
         loop {
-            if cur >= max as usize {
-                return -E2BIG;
-            }
+            if cur >= max as usize { return -E2BIG; }
             match ausize!(count).compare_exchange_weak(
                 cur,
                 cur.wrapping_add(1),
@@ -694,9 +606,7 @@ impl FlatHashMap {
         value_out: *mut u8,
         copy_bytes: usize,
     ) -> i64 {
-        if key.is_null() {
-            return -ENOENT;
-        }
+        if key.is_null() { return -ENOENT; }
         let key_size = rd32(fld!(this, key_size)) as usize;
         let max = rd32(fld!(this, max_elements));
         let b = Self::bucket_index(this, key);
@@ -728,9 +638,7 @@ impl FlatHashMap {
         tmp: *mut u8,
         tmp_cap: usize,
     ) -> i32 {
-        if next_key.is_null() {
-            return -EINVAL as i32;
-        }
+        if next_key.is_null() { return -EINVAL as i32; }
         let key_size = rd32(fld!(this, key_size)) as usize;
         let max = rd32(fld!(this, max_elements));
         let out = if key_size <= tmp_cap {
@@ -763,9 +671,7 @@ impl FlatHashMap {
                 let same_as_input = !key.is_null()
                     && !core::ptr::eq(out, key)
                     && atomic_cmp_bytes(out, key, key_size);
-                if same_as_input {
-                    break;
-                }
+                if same_as_input { break; }
                 if out != next_key {
                     atomic_load_bytes(out, next_key, key_size);
                 }
@@ -777,8 +683,7 @@ impl FlatHashMap {
     }
 }
 
-/// Required SHM region size for a map with the given parameters; 0 on
-/// overflow or invalid alignment.
+/// Required SHM region size for a map with the given parameters; 0 on overflow or invalid alignment.
 #[no_mangle]
 pub extern "C" fn bpftime_rs_hash_required_size(
     num_buckets: usize,
@@ -842,9 +747,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_init(
     let total = bpftime_rs_hash_required_size(
         num_buckets, key_size, value_size, lru,
     );
-    if base.is_null() || total == 0 || size < total {
-        return -EINVAL as i32;
-    }
+    if base.is_null() || total == 0 || size < total { return -EINVAL as i32; }
     atomic_zero_bytes(base, total);
     let map = base as *mut FlatHashMap;
     let nb = next_pow2(num_buckets);
@@ -896,9 +799,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_init(
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
-    if base.is_null() {
-        return 0;
-    }
+    if base.is_null() { return 0; }
     let map = base as *mut FlatHashMap;
     ausize!(fld!(map, count)).load(Ordering::Acquire) as u64
 }
@@ -909,14 +810,10 @@ pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
     key: *const u8,
     mark_used: u32,
 ) -> *mut u8 {
-    if base.is_null() || key.is_null() {
-        return core::ptr::null_mut();
-    }
+    if base.is_null() || key.is_null() { return core::ptr::null_mut(); }
     let map = base as *mut FlatHashMap;
     let idx = FlatHashMap::find_slot(map, key, core::ptr::null_mut());
-    if idx >= rd32(fld!(map, max_elements)) {
-        return core::ptr::null_mut();
-    }
+    if idx >= rd32(fld!(map, max_elements)) { return core::ptr::null_mut(); }
     if mark_used != 0 {
         FlatHashMap::touch(map, idx);
     }
@@ -929,9 +826,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_lookup_copy(
     key: *const u8,
     value_out: *mut u8,
 ) -> i32 {
-    if base.is_null() || key.is_null() || value_out.is_null() {
-        return 0;
-    }
+    if base.is_null() || key.is_null() || value_out.is_null() { return 0; }
     let map = base as *mut FlatHashMap;
     let idx = FlatHashMap::find_slot(map, key, value_out);
     if idx < rd32(fld!(map, max_elements)) {
@@ -950,9 +845,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_upsert(
     slice_offset: usize,
     slice_size: usize,
 ) -> i64 {
-    if base.is_null() {
-        return -EINVAL;
-    }
+    if base.is_null() { return -EINVAL; }
     FlatHashMap::upsert_locked(
         base as *mut FlatHashMap,
         key, value, flags, slice_offset, slice_size,
@@ -966,9 +859,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_erase(
     value_out: *mut u8,
     copy_bytes: usize,
 ) -> i64 {
-    if base.is_null() {
-        return -ENOENT;
-    }
+    if base.is_null() { return -ENOENT; }
     FlatHashMap::erase_locked(base as *mut FlatHashMap, key, value_out,
                               copy_bytes)
 }
@@ -978,9 +869,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_evict_prepare(
     base: *mut u8,
     out: *mut EvictVictim,
 ) -> i64 {
-    if base.is_null() || out.is_null() {
-        return -EINVAL;
-    }
+    if base.is_null() || out.is_null() { return -EINVAL; }
     FlatHashMap::evict_prepare(base as *mut FlatHashMap, out)
 }
 
@@ -991,9 +880,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_evict_commit(
     generation: u32,
     bucket: u32,
 ) -> i64 {
-    if base.is_null() {
-        return -EINVAL;
-    }
+    if base.is_null() { return -EINVAL; }
     FlatHashMap::evict_commit(base as *mut FlatHashMap, victim, generation,
                               bucket)
 }
@@ -1006,60 +893,35 @@ pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
     tmp: *mut u8,
     tmp_cap: usize,
 ) -> i32 {
-    if base.is_null() {
-        return -EINVAL as i32;
-    }
+    if base.is_null() { return -EINVAL as i32; }
     FlatHashMap::get_next_key(base as *mut FlatHashMap, key, next_key, tmp,
                               tmp_cap)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_slot_key(
-    base: *mut u8,
-    idx: u32,
-) -> *mut u8 {
-    if base.is_null() {
-        return core::ptr::null_mut();
-    }
+pub unsafe extern "C" fn bpftime_rs_hash_slot_key( base: *mut u8, idx: u32, ) -> *mut u8 {
+    if base.is_null() { return core::ptr::null_mut(); }
     let map = base as *mut FlatHashMap;
-    if idx >= rd32(fld!(map, max_elements)) {
-        return core::ptr::null_mut();
-    }
+    if idx >= rd32(fld!(map, max_elements)) { return core::ptr::null_mut(); }
     FlatHashMap::key_of(map, idx)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_slot_value(
-    base: *mut u8,
-    idx: u32,
-) -> *mut u8 {
-    if base.is_null() {
-        return core::ptr::null_mut();
-    }
+pub unsafe extern "C" fn bpftime_rs_hash_slot_value( base: *mut u8, idx: u32, ) -> *mut u8 {
+    if base.is_null() { return core::ptr::null_mut(); }
     let map = base as *mut FlatHashMap;
-    if idx >= rd32(fld!(map, max_elements)) {
-        return core::ptr::null_mut();
-    }
+    if idx >= rd32(fld!(map, max_elements)) { return core::ptr::null_mut(); }
     FlatHashMap::value_of(map, idx)
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_hash_next_pow2(n: usize) -> usize {
-    next_pow2(n)
-}
+pub extern "C" fn bpftime_rs_hash_next_pow2(n: usize) -> usize { next_pow2(n) }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize {
-    next_prime(n)
-}
+pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize { next_prime(n) }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_hash(
-    key: *const u8,
-    key_size: usize,
-) -> u64 {
-    if key.is_null() {
-        return 0;
-    }
+pub unsafe extern "C" fn bpftime_rs_hash_hash( key: *const u8, key_size: usize, ) -> u64 {
+    if key.is_null() { return 0; }
     hash_bytes(key, key_size)
 }

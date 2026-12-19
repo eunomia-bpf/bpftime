@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: MIT
- *
  * Copyright (c) 2026, eunomia-bpf org
- * All rights reserved.
  */
 
 //! Panic-free, dependency-free `no_std` core of the bpftime runtime.

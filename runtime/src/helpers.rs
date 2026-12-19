@@ -1,19 +1,5 @@
 /* SPDX-License-Identifier: MIT
- *
- * Copyright (c) 2026, bpftime contributors
- * All rights reserved.
- *
- * Panic-free, bounds-checked `no_std` implementations of the pure,
- * security-critical BPF helper logic. Every entry point is a C ABI function
- * prefixed `bpftime_rs_`; the C++ side keeps the OS/VM-specific wiring
- * (shared-memory ring buffers, fault-safe probe reads, stdout I/O, TLS) and
- * delegates the parsing, arithmetic and byte-copy logic to this module.
- *
- * Hard rules observed here:
- * - no Rust references over foreign memory, only raw-pointer reads/writes;
- * - no slice/array indexing, every cursor is checked before dereferencing;
- * - no panicking arithmetic (`saturating_*` / `checked_*` / `wrapping_*`);
- * - malformed user input always becomes a negative errno, never UB.
+ * Copyright (c) 2026, eunomia-bpf org
  */
 
 /* ---- negative errno values (mirror of <asm-generic/errno-base.h>) ------- */
@@ -21,8 +7,7 @@ const EINVAL: i64 = -22;
 const ERANGE: i64 = -34;
 const EFAULT: i64 = -14;
 
-/// Maximum number of varargs accepted by the bprintf-family helpers
-/// (`MAX_BPRINTF_VARARGS` in the kernel).
+/// Maximum number of varargs accepted by the bprintf-family helpers (`MAX_BPRINTF_VARARGS` in the kernel).
 const MAX_ARGS: usize = 12;
 /// Shared scratch space for `%s` arguments of `bpf_snprintf`.
 const SCRATCH_SIZE: usize = 512;
@@ -52,8 +37,7 @@ pub struct PrandomStep {
 }
 
 /// One `bpf_get_prandom_u32` draw: xorshift64* advance plus the output
-/// multiply. A zero state is reseeded by the caller; this function never
-/// returns a zero state to the TLS slot.
+/// multiply. A zero state is reseeded by the caller; this function never returns a zero state to the TLS slot.
 #[no_mangle]
 pub extern "C" fn bpftime_rs_prandom_u32(state: u64) -> PrandomStep {
     let mut s = state;
@@ -61,15 +45,10 @@ pub extern "C" fn bpftime_rs_prandom_u32(state: u64) -> PrandomStep {
     s ^= s << 25;
     s ^= s >> 27;
     let value = s.wrapping_mul(0x2545_F491_4F6C_DD1D) as u32;
-    PrandomStep {
-        next_state: s,
-        value,
-    }
+    PrandomStep { next_state: s, value, }
 }
 
-// ===========================================================================
 // bpf_csum_diff (helper 28)
-// ===========================================================================
 
 /// One's-complement checksum difference.
 ///
@@ -89,9 +68,7 @@ pub unsafe extern "C" fn bpftime_rs_csum_diff(
     to_size: i32,
     seed: i32,
 ) -> i32 {
-    if from_size < 0 || to_size < 0 || from_size % 4 != 0 || to_size % 4 != 0 {
-        return EINVAL as i32;
-    }
+    if from_size < 0 || to_size < 0 || from_size % 4 != 0 || to_size % 4 != 0 { return EINVAL as i32; }
     let mut acc: i32 = seed;
     if !to.is_null() {
         let words = (to_size as usize) / 2;
@@ -116,17 +93,14 @@ pub unsafe extern "C" fn bpftime_rs_csum_diff(
     }
 }
 
-// ===========================================================================
 // bpf_strncmp (helper 153)
-// ===========================================================================
 
 /// Bounded, NUL-terminated string comparison with libc `strncmp` semantics:
 /// at most `s1_sz` bytes participate, a NUL in either string ends the
 /// comparison, and the result only carries the sign of the first difference.
 ///
 /// # Safety
-/// When non-null, `s1` must be readable for `s1_sz` bytes and `s2` for at
-/// least the same number of bytes up to its NUL.
+/// When non-null, `s1` must be readable for `s1_sz` bytes and `s2` for at least the same number of bytes up to its NUL.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_strncmp(
     s1: *const u8,
@@ -144,12 +118,8 @@ pub unsafe extern "C" fn bpftime_rs_strncmp(
     for i in 0..s1_sz {
         let a = s1.add(i).read();
         let b = s2.add(i).read();
-        if a != b {
-            return (a as i32) - (b as i32);
-        }
-        if a == 0 {
-            return 0;
-        }
+        if a != b { return (a as i32) - (b as i32); }
+        if a == 0 { return 0; }
     }
     0
 }
@@ -166,21 +136,14 @@ pub unsafe extern "C" fn bpftime_rs_strncmp(
 /// is returned (kernel helper contract). `dstsz == 0` returns 0. A null
 /// pointer fails with `-EFAULT` instead of dereferencing null.
 ///
-/// # Safety
-/// `dst` must be writable for `dstsz` bytes and, when non-null, `src`
-/// readable for up to `dstsz` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_probe_read_str(
     dst: *mut u8,
     dstsz: usize,
     src: *const u8,
 ) -> i64 {
-    if dstsz == 0 {
-        return 0;
-    }
-    if dst.is_null() || src.is_null() {
-        return EFAULT;
-    }
+    if dstsz == 0 { return 0; }
+    if dst.is_null() || src.is_null() { return EFAULT; }
     let last = dstsz - 1;
     for i in 0..dstsz {
         // Write first, then test: a NUL is copied as the terminator and a
@@ -188,26 +151,18 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(
         // contract with a single branch per byte.
         let byte = src.add(i).read();
         dst.add(i).write(byte);
-        if byte == 0 {
-            return i as i64 + 1;
-        }
+        if byte == 0 { return i as i64 + 1; }
     }
     dst.add(last).write(0);
     dstsz as i64
 }
 
-// ===========================================================================
 // bpf_trace_vprintk (177) and bpf_snprintf (165): shared format engine.
-// ===========================================================================
 
 /// Bounded output cursor. Bytes at or beyond `cap` are counted in `len` but
 /// never written, so truncation cannot overflow the caller buffer and a
 /// zero-capacity cursor never dereferences its (possibly null) pointer.
-struct OutBuf {
-    ptr: *mut u8,
-    cap: usize,
-    len: usize,
-}
+struct OutBuf { ptr: *mut u8, cap: usize, len: usize, }
 
 impl OutBuf {
     fn new(ptr: *mut u8, cap: usize) -> Self {
@@ -234,48 +189,29 @@ enum Kind {
     Str,
     Char,
     Ptr,
-    Int {
-        signed: bool,
-        wide: bool,
-        base: u8,
-        upper: bool,
-    },
+    Int { signed: bool, wide: bool, base: u8, upper: bool, },
 }
 
 #[derive(Clone, Copy)]
-struct Spec {
-    zero: bool,
-    left: bool,
-    plus: bool,
-    space: bool,
-    width: usize,
-    kind: Kind,
-}
+struct Spec { zero: bool, left: bool, plus: bool, space: bool, width: usize, kind: Kind, }
 
 /// Callback used by `bpf_snprintf` to fetch a `%s` argument through the
-/// fault-safe C++ `bpf_probe_read_str` path. Returns bytes copied including
-/// NUL, or a negative errno.
+/// fault-safe C++ `bpf_probe_read_str` path. Returns bytes copied including NUL, or a negative errno.
 pub type StrReader = extern "C" fn(dst: *mut u8, dst_size: usize, src: u64) -> i64;
 
 /// Returns the index of the first NUL within `[fmt, fmt + fmt_size)`, or
 /// `None` when the format is not terminated inside its declared size.
 unsafe fn find_nul(fmt: *const u8, fmt_size: usize) -> Option<usize> {
-    if fmt.is_null() {
-        return None;
-    }
+    if fmt.is_null() { return None; }
     for i in 0..fmt_size {
-        if fmt.add(i).read() == 0 {
-            return Some(i);
-        }
+        if fmt.add(i).read() == 0 { return Some(i); }
     }
     None
 }
 
 /// Reject the control bytes the kernel rejects: everything below 0x20 apart
 /// from TAB/LF/VT/FF/CR (0x09..=0x0d), plus DEL (0x7f).
-fn is_rejected_control(c: u8) -> bool {
-    (c < 0x20 && (c < b'\t' || c > b'\r')) || c == 0x7f
-}
+fn is_rejected_control(c: u8) -> bool { (c < 0x20 && (c < b'\t' || c > b'\r')) || c == 0x7f }
 
 /// Render an unsigned magnitude into a fixed 21-byte local buffer using raw
 /// pointer writes only. The divisor is always a compile-time constant so no
@@ -301,9 +237,7 @@ fn render_digits(mut value: u64, base: u8, upper: bool, buf: *mut u8) -> usize {
         pos = pos.wrapping_sub(1);
         unsafe { buf.add(pos).write(byte) };
         value = if base == 16 { value >> 4 } else { value / 10 };
-        if value == 0 {
-            break;
-        }
+        if value == 0 { break; }
     }
     CAP.wrapping_sub(pos)
 }
@@ -359,12 +293,7 @@ unsafe fn emit_numeric(out: &mut OutBuf, spec: Spec, arg: u64) {
                 true,
             );
         }
-        Kind::Int {
-            signed,
-            wide,
-            base,
-            upper,
-        } => {
+        Kind::Int { signed, wide, base, upper, } => {
             let magnitude;
             if signed {
                 let sv = if wide {
@@ -416,10 +345,7 @@ fn emit_string(out: &mut OutBuf, spec: Spec, bytes: *const u8, len: usize) {
 
 /// Which bprintf entry point is being served; only `%p` rejection differs.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Vprintk,
-    Snprintf,
-}
+enum Mode { Vprintk, Snprintf, }
 
 /// Validate and render one format string into `out`.
 ///
@@ -442,9 +368,7 @@ unsafe fn format_inner(
     let mut i = 0usize;
     while i < flen {
         let c = fmt.add(i).read();
-        if is_rejected_control(c) {
-            return EINVAL;
-        }
+        if is_rejected_control(c) { return EINVAL; }
         if c != b'%' {
             out.put(c);
             i += 1;
@@ -452,17 +376,13 @@ unsafe fn format_inner(
         }
         // Literal percent.
         i += 1;
-        if i >= flen {
-            return EINVAL;
-        }
+        if i >= flen { return EINVAL; }
         if fmt.add(i).read() == b'%' {
             out.put(b'%');
             i += 1;
             continue;
         }
-        if arg_idx >= nargs {
-            return EINVAL;
-        }
+        if arg_idx >= nargs { return EINVAL; }
         // Flags: any run of "0+- ".
         let mut spec = Spec {
             zero: false,
@@ -470,12 +390,7 @@ unsafe fn format_inner(
             plus: false,
             space: false,
             width: 0,
-            kind: Kind::Int {
-                signed: false,
-                wide: false,
-                base: 10,
-                upper: false,
-            },
+            kind: Kind::Int { signed: false, wide: false, base: 10, upper: false, },
         };
         loop {
             match fmt.add(i).read() {
@@ -486,9 +401,7 @@ unsafe fn format_inner(
                 _ => break,
             }
             i += 1;
-            if i >= flen {
-                return EINVAL;
-            }
+            if i >= flen { return EINVAL; }
         }
         // Minimum field width.
         while i < flen && fmt.add(i).read().is_ascii_digit() {
@@ -496,9 +409,7 @@ unsafe fn format_inner(
             spec.width = spec.width.saturating_mul(10).saturating_add(d);
             i += 1;
         }
-        if i >= flen {
-            return EINVAL;
-        }
+        if i >= flen { return EINVAL; }
         let conv = fmt.add(i).read();
         if conv == b's' {
             spec.kind = Kind::Str;
@@ -513,9 +424,7 @@ unsafe fn format_inner(
                 } else {
                     0
                 };
-                if next.is_ascii_alphanumeric() {
-                    return EINVAL;
-                }
+                if next.is_ascii_alphanumeric() { return EINVAL; }
             }
             spec.kind = Kind::Ptr;
         } else {
@@ -524,41 +433,17 @@ unsafe fn format_inner(
             if conv == b'l' {
                 wide = true;
                 i += 1;
-                if i >= flen {
-                    return EINVAL;
-                }
+                if i >= flen { return EINVAL; }
                 if fmt.add(i).read() == b'l' {
                     i += 1;
-                    if i >= flen {
-                        return EINVAL;
-                    }
+                    if i >= flen { return EINVAL; }
                 }
             }
             spec.kind = match fmt.add(i).read() {
-                b'd' | b'i' => Kind::Int {
-                    signed: true,
-                    wide,
-                    base: 10,
-                    upper: false,
-                },
-                b'u' => Kind::Int {
-                    signed: false,
-                    wide,
-                    base: 10,
-                    upper: false,
-                },
-                b'x' => Kind::Int {
-                    signed: false,
-                    wide,
-                    base: 16,
-                    upper: false,
-                },
-                b'X' => Kind::Int {
-                    signed: false,
-                    wide,
-                    base: 16,
-                    upper: true,
-                },
+                b'd' | b'i' => Kind::Int { signed: true, wide, base: 10, upper: false, },
+                b'u' => Kind::Int { signed: false, wide, base: 10, upper: false, },
+                b'x' => Kind::Int { signed: false, wide, base: 16, upper: false, },
+                b'X' => Kind::Int { signed: false, wide, base: 16, upper: true, },
                 _ => return EINVAL,
             };
         }
@@ -617,13 +502,9 @@ unsafe fn format_inner(
 /// NUL-length scan bounded by `cap`; a string without NUL inside the bound is
 /// treated as `cap` bytes long so the formatter never reads past it.
 unsafe fn slice_strlen(ptr: *const u8, cap: usize) -> usize {
-    if ptr.is_null() {
-        return 0;
-    }
+    if ptr.is_null() { return 0; }
     for i in 0..cap {
-        if ptr.add(i).read() == 0 {
-            return i;
-        }
+        if ptr.add(i).read() == 0 { return i; }
     }
     cap
 }
@@ -637,20 +518,14 @@ fn validate_args(data: *const u64, data_len: usize, fmt: *const u8) -> Result<us
         return Err(EINVAL);
     }
     let nargs = data_len / 8;
-    if nargs > MAX_ARGS {
-        return Err(EINVAL);
-    }
+    if nargs > MAX_ARGS { return Err(EINVAL); }
     Ok(nargs)
 }
 
 /// `bpf_trace_vprintk` core: validate and render the whole line into the
 /// caller-provided output buffer. Returns the number of bytes that would be
-/// printed (NUL excluded), or a negative errno. The C++ side writes the
-/// result to stdout; this module performs no I/O.
+/// printed (NUL excluded), or a negative errno. The C++ side writes the result to stdout; this module performs no I/O.
 ///
-/// # Safety
-/// `fmt` must be readable for `fmt_size` bytes and, when non-null, `args` for
-/// `data_len` bytes. `out` must be writable for `out_cap` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_vprintk_format(
     out: *mut u8,
@@ -691,8 +566,7 @@ pub unsafe extern "C" fn bpftime_rs_vprintk_format(
 
 /// `bpf_snprintf` core: render into `out_size` with snprintf truncation
 /// semantics. Returns the full formatted length including the terminating
-/// NUL (also when truncated), or a negative errno. A null `out` is legal only
-/// when `out_size == 0`.
+/// NUL (also when truncated), or a negative errno. A null `out` is legal only when `out_size == 0`.
 ///
 /// # Safety
 /// `fmt` must be readable for `fmt_size` bytes, `args` for `data_len` bytes,
@@ -707,9 +581,7 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
     data_len: usize,
     reader: StrReader,
 ) -> i64 {
-    if out_size != 0 && out.is_null() {
-        return EINVAL;
-    }
+    if out_size != 0 && out.is_null() { return EINVAL; }
     let nargs = match validate_args(args, data_len, fmt) {
         Ok(n) => n,
         Err(e) => return e,
@@ -738,9 +610,7 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
         scratch.as_mut_ptr(),
         scratch.len(),
     );
-    if full < 0 {
-        return full;
-    }
+    if full < 0 { return full; }
     if out_size != 0 {
         let nul = if (full as usize) < out_size {
             full as usize
@@ -752,24 +622,19 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
     full.saturating_add(1)
 }
 
-// ===========================================================================
 // bpf_strtol (105) / bpf_strtoul (106): kernel kstrtox-style parsing.
-// ===========================================================================
 
 const F_STRTOX_SKIP_LEADING_SPACE: u64 = 1 << 2;
 
 /// Parse the NUL-terminated buffer into a u64 magnitude with base-0
 /// auto-detection (0x -> 16, leading 0 -> 8, otherwise 10). The whole buffer
-/// up to its NUL must be consumed; trailing garbage yields `-EINVAL`,
-/// overflow `-ERANGE`.
+/// up to its NUL must be consumed; trailing garbage yields `-EINVAL`, overflow `-ERANGE`.
 unsafe fn parse_magnitude(
     buf: *const u8,
     size: usize,
     skip_space: bool,
 ) -> Result<(u64, bool), i32> {
-    if buf.is_null() || size == 0 {
-        return Err(EINVAL as i32);
-    }
+    if buf.is_null() || size == 0 { return Err(EINVAL as i32); }
     let flen = match find_nul(buf, size) {
         Some(n) => n,
         None => return Err(EINVAL as i32),
@@ -812,9 +677,7 @@ unsafe fn parse_magnitude(
             b'A'..=b'F' => c - b'A' + 10,
             _ => return Err(EINVAL as i32),
         };
-        if digit >= base {
-            return Err(EINVAL as i32);
-        }
+        if digit >= base { return Err(EINVAL as i32); }
         magnitude = match magnitude
             .checked_mul(base as u64)
             .and_then(|v| v.checked_add(digit as u64))
@@ -824,17 +687,13 @@ unsafe fn parse_magnitude(
         };
         i += 1;
     }
-    if i == start {
-        return Err(EINVAL as i32);
-    }
+    if i == start { return Err(EINVAL as i32); }
     Ok((magnitude, negative))
 }
 
 /// `bpf_strtol`: flags must be zero; the parsed value is returned as a signed
 /// long via `out`.
 ///
-/// # Safety
-/// `buf` must be readable for `size` bytes and `out` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_strtol(
     buf: *const u8,
@@ -842,22 +701,16 @@ pub unsafe extern "C" fn bpftime_rs_strtol(
     flags: u64,
     out: *mut i64,
 ) -> i32 {
-    if flags != 0 || out.is_null() {
-        return EINVAL as i32;
-    }
+    if flags != 0 || out.is_null() { return EINVAL as i32; }
     let (magnitude, negative) = match parse_magnitude(buf, size, false) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let value = if negative {
-        if magnitude > (i64::MAX as u64).saturating_add(1) {
-            return ERANGE as i32;
-        }
+        if magnitude > (i64::MAX as u64).saturating_add(1) { return ERANGE as i32; }
         0i64.wrapping_sub(magnitude as i64)
     } else {
-        if magnitude > i64::MAX as u64 {
-            return ERANGE as i32;
-        }
+        if magnitude > i64::MAX as u64 { return ERANGE as i32; }
         magnitude as i64
     };
     out.write(value);
@@ -866,8 +719,6 @@ pub unsafe extern "C" fn bpftime_rs_strtol(
 
 /// `bpf_strtoul`: only `BPF_F_STRTOX_SKIP_LEADING_SPACE` is allowed in flags.
 ///
-/// # Safety
-/// `buf` must be readable for `size` bytes and `out` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_strtoul(
     buf: *const u8,
@@ -875,9 +726,7 @@ pub unsafe extern "C" fn bpftime_rs_strtoul(
     flags: u64,
     out: *mut u64,
 ) -> i32 {
-    if flags & !F_STRTOX_SKIP_LEADING_SPACE != 0 || out.is_null() {
-        return EINVAL as i32;
-    }
+    if flags & !F_STRTOX_SKIP_LEADING_SPACE != 0 || out.is_null() { return EINVAL as i32; }
     let (magnitude, negative) =
         match parse_magnitude(buf, size, flags & F_STRTOX_SKIP_LEADING_SPACE != 0) {
             Ok(v) => v,
@@ -903,26 +752,18 @@ pub unsafe extern "C" fn bpftime_rs_strtoul(
 /// `bpf_ringbuf_output` accepts exactly BPF_RB_NO_WAKEUP (1) and
 /// BPF_RB_FORCE_WAKEUP (2), and never both at once in practice.
 #[no_mangle]
-pub extern "C" fn bpftime_rs_ringbuf_output_flags_ok(flags: u64) -> bool {
-    flags & !(1 | 2) == 0
-}
+pub extern "C" fn bpftime_rs_ringbuf_output_flags_ok(flags: u64) -> bool { flags & !(1 | 2) == 0 }
 
 /// Recover the ring-buffer map fd stored in the 32-bit header word
 /// immediately before a reserved record. Returns `-EINVAL` on a null record.
 ///
-/// # Safety
-/// `data` must point to a record returned by the ring-buffer reserve path.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ringbuf_record_fd(data: *const u8) -> i64 {
-    if data.is_null() {
-        return EINVAL;
-    }
+    if data.is_null() { return EINVAL; }
     (data as *const i32).sub(1).read() as i64
 }
 
-// ===========================================================================
 // CO-RE dead-branch poison neutralization (bpftime_prog construction pass).
-// ===========================================================================
 
 /// ABI-compatible mirror of `struct ebpf_inst` (8 bytes: opcode, the two
 /// 4-bit register fields packed into one byte, offset, immediate).
@@ -949,20 +790,15 @@ pub type PoisonNotify = extern "C" fn(pc: usize);
 /// (`call imm=0xbad2310` with src_reg 0) into an exit, once, before any VM
 /// backend or audit sees the stream. LDDW (0x18) pairs are skipped as a unit.
 /// Returns the number of instructions rewritten. A null stream or zero
-/// count is a no-op returning 0; a null `on_rewrite` simply suppresses the
-/// per-instruction notification.
+/// count is a no-op returning 0; a null `on_rewrite` simply suppresses the per-instruction notification.
 ///
-/// # Safety
-/// `insns` must point to `cnt` consecutive, writable `ebpf_inst` values.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
     insns: *mut RsEbpfInst,
     cnt: usize,
     on_rewrite: Option<PoisonNotify>,
 ) -> usize {
-    if insns.is_null() || cnt == 0 {
-        return 0;
-    }
+    if insns.is_null() || cnt == 0 { return 0; }
     let mut rewritten = 0usize;
     let mut i = 0usize;
     while i < cnt {
@@ -975,12 +811,7 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
         } else if cur.read().code == EBPF_CALL {
             let inst = cur.read();
             if (inst.regs >> 4) == 0 && inst.imm == BPF_CORE_POISON_IMM {
-                cur.write(RsEbpfInst {
-                    code: EBPF_EXIT,
-                    regs: 0,
-                    off: 0,
-                    imm: 0,
-                });
+                cur.write(RsEbpfInst { code: EBPF_EXIT, regs: 0, off: 0, imm: 0, });
                 if let Some(notify) = on_rewrite {
                     notify(i);
                 }

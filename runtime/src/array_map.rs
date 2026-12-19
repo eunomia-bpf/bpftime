@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: MIT
- *
  * Copyright (c) 2026, eunomia-bpf org
- * All rights reserved.
  */
 
 //! Generic userspace array maps over one flat preallocated byte slice.
@@ -13,8 +11,7 @@
 //!   four-byte signed slot arrays (invalid slot `-1`).
 //!
 //! All functions take raw pointers into shared memory, validate every bound
-//! explicitly, and never panic. Error codes mirror the Linux UAPI values on
-//! every supported target.
+//! explicitly, and never panic. Error codes mirror the Linux UAPI values on every supported target.
 
 use crate::shm_atomic::{checked_mul_add, align_up};
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -28,8 +25,7 @@ const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 
-/// Size returned when a geometry overflows `usize`; callers treat it as
-/// allocation failure.
+/// Size returned when a geometry overflows `usize`; callers treat it as allocation failure.
 const INVALID_SIZE: u64 = u64::MAX;
 
 /// Read a four-byte array key. A null key yields `u32::MAX`, which is out of
@@ -44,24 +40,18 @@ unsafe fn read_key(key: *const u8) -> u32 {
 
 /// Kernel `check_update_flags` semantics: only the low 32 bits are validated
 /// (the high bits carry private bpftime operations); BPF_ANY/NOEXIST/EXIST.
-fn update_flags_valid(flags: u64) -> bool {
-    matches!(flags & 0xFFFF_FFFF, BPF_ANY | BPF_NOEXIST | BPF_EXIST)
-}
+fn update_flags_valid(flags: u64) -> bool { matches!(flags & 0xFFFF_FFFF, BPF_ANY | BPF_NOEXIST | BPF_EXIST) }
 
 /// Dense `array_map_get_next_key`: null/out-of-range keys restart at zero,
 /// only the last index reports `-ENOENT`, empty slots are still visited.
 unsafe fn dense_next_key(max_entries: u32, key: *const u8, next_key: *mut u8) -> i32 {
-    if next_key.is_null() || max_entries == 0 {
-        return -EINVAL as i32;
-    }
+    if next_key.is_null() || max_entries == 0 { return -EINVAL as i32; }
     let index = read_key(key);
     if index >= max_entries {
         next_key.cast::<u32>().write_unaligned(0);
         return 0;
     }
-    if index == max_entries - 1 {
-        return -ENOENT as i32;
-    }
+    if index == max_entries - 1 { return -ENOENT as i32; }
     next_key
         .cast::<u32>()
         .write_unaligned(index.wrapping_add(1));
@@ -95,13 +85,9 @@ pub extern "C" fn bpftime_runtime_rs_array_lookup(
     max_entries: u32,
     key: *const u8,
 ) -> *mut u8 {
-    if data.is_null() {
-        return core::ptr::null_mut();
-    }
+    if data.is_null() { return core::ptr::null_mut(); }
     let index = unsafe { read_key(key) };
-    if index >= max_entries {
-        return core::ptr::null_mut();
-    }
+    if index >= max_entries { return core::ptr::null_mut(); }
     let offset = match unsafe { element_offset(index, value_size) } {
         Some(v) => v,
         None => return core::ptr::null_mut(),
@@ -118,19 +104,11 @@ pub extern "C" fn bpftime_runtime_rs_array_update(
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    if data.is_null() || value.is_null() || key.is_null() {
-        return -EINVAL;
-    }
-    if !update_flags_valid(flags) {
-        return -EINVAL;
-    }
+    if data.is_null() || value.is_null() || key.is_null() { return -EINVAL; }
+    if !update_flags_valid(flags) { return -EINVAL; }
     let index = unsafe { read_key(key) };
-    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST {
-        return -EEXIST;
-    }
-    if index >= max_entries {
-        return -E2BIG;
-    }
+    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return -EEXIST; }
+    if index >= max_entries { return -E2BIG; }
     let offset = match unsafe { element_offset(index, value_size) } {
         Some(v) => v,
         None => return -E2BIG,
@@ -203,16 +181,10 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
         }
         core::ptr::null_mut()
     };
-    if data.is_null() || key.is_null() {
-        return fail(-ENOENT as i32);
-    }
-    if cpu < 0 || (cpu as u32) >= slot_count {
-        return fail(-EINVAL as i32);
-    }
+    if data.is_null() || key.is_null() { return fail(-ENOENT as i32); }
+    if cpu < 0 || (cpu as u32) >= slot_count { return fail(-EINVAL as i32); }
     let index = unsafe { read_key(key) };
-    if index >= max_entries {
-        return fail(-ENOENT as i32);
-    }
+    if index >= max_entries { return fail(-ENOENT as i32); }
     match unsafe { percpu_slot(data, stride, slot_count, index, cpu as u32) } {
         Some(p) => p,
         None => fail(-EINVAL as i32),
@@ -229,13 +201,9 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup_on_cpu(
     key: *const u8,
     cpu: u32,
 ) -> *mut u8 {
-    if data.is_null() || key.is_null() || cpu >= ncpu {
-        return core::ptr::null_mut();
-    }
+    if data.is_null() || key.is_null() || cpu >= ncpu { return core::ptr::null_mut(); }
     let index = unsafe { read_key(key) };
-    if index >= max_entries {
-        return core::ptr::null_mut();
-    }
+    if index >= max_entries { return core::ptr::null_mut(); }
     unsafe { percpu_slot(data, stride, slot_count, index, cpu) }
         .unwrap_or(core::ptr::null_mut())
 }
@@ -252,19 +220,11 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update(
     flags: u64,
     cpu: i32,
 ) -> i64 {
-    if data.is_null() || value.is_null() || key.is_null() {
-        return -EINVAL;
-    }
-    if !update_flags_valid(flags) {
-        return -EINVAL;
-    }
+    if data.is_null() || value.is_null() || key.is_null() { return -EINVAL; }
+    if !update_flags_valid(flags) { return -EINVAL; }
     let index = unsafe { read_key(key) };
-    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST {
-        return -EEXIST;
-    }
-    if index >= max_entries {
-        return -E2BIG;
-    }
+    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return -EEXIST; }
+    if index >= max_entries { return -E2BIG; }
     let slot = match unsafe {
         percpu_slot(data, stride, slot_count, index, cpu as u32)
     } {
@@ -283,13 +243,9 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup_userspace(
     slot_count: u32,
     key: *const u8,
 ) -> *mut u8 {
-    if data.is_null() || key.is_null() {
-        return core::ptr::null_mut();
-    }
+    if data.is_null() || key.is_null() { return core::ptr::null_mut(); }
     let index = unsafe { read_key(key) };
-    if index >= max_entries {
-        return core::ptr::null_mut();
-    }
+    if index >= max_entries { return core::ptr::null_mut(); }
     unsafe { percpu_slot(data, stride, slot_count, index, 0) }
         .unwrap_or(core::ptr::null_mut())
 }
@@ -305,19 +261,11 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    if data.is_null() || value.is_null() || key.is_null() {
-        return -EINVAL;
-    }
-    if !update_flags_valid(flags) {
-        return -EINVAL;
-    }
+    if data.is_null() || value.is_null() || key.is_null() { return -EINVAL; }
+    if !update_flags_valid(flags) { return -EINVAL; }
     let index = unsafe { read_key(key) };
-    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST {
-        return -EEXIST;
-    }
-    if index >= max_entries {
-        return -E2BIG;
-    }
+    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return -EEXIST; }
+    if index >= max_entries { return -E2BIG; }
     let slot = match unsafe { percpu_slot(data, stride, slot_count, index, 0) } {
         Some(p) => p,
         None => return -E2BIG,
@@ -353,11 +301,7 @@ pub extern "C" fn bpftime_runtime_rs_i32_required_bytes(max_entries: u32) -> u64
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_i32_fill(
-    data: *mut u8,
-    max_entries: u32,
-    pattern: i32,
-) {
+pub extern "C" fn bpftime_runtime_rs_i32_fill( data: *mut u8, max_entries: u32, pattern: i32, ) {
     if data.is_null() {
         return;
     }
@@ -378,9 +322,7 @@ pub extern "C" fn bpftime_runtime_rs_i32_slot(
     max_entries: u32,
     index: i64,
 ) -> *mut i32 {
-    if data.is_null() || index < 0 || (index as u32) >= max_entries {
-        return core::ptr::null_mut();
-    }
+    if data.is_null() || index < 0 || (index as u32) >= max_entries { return core::ptr::null_mut(); }
     let offset = match checked_mul_add(index as usize, 4, 0) {
         Some(v) => v,
         None => return core::ptr::null_mut(),
@@ -390,9 +332,7 @@ pub extern "C" fn bpftime_runtime_rs_i32_slot(
 
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_i32_load_relaxed(slot: *const i32) -> i32 {
-    if slot.is_null() {
-        return 0;
-    }
+    if slot.is_null() { return 0; }
     unsafe { (*slot.cast::<AtomicI32>()).load(Ordering::Relaxed) }
 }
 

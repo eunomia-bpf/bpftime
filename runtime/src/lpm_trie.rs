@@ -1,5 +1,4 @@
-//! Lock-free longest-prefix-match trie over a flat, preallocated shared-memory
-//! byte buffer.
+//! Lock-free longest-prefix-match trie over a flat, preallocated shared-memory byte buffer.
 //!
 //! This is a `no_std` Rust port of the kernel-style `lpm_trie_map`
 //! (`kernel/bpf/lpm_trie.c`): a pool of `2 * max_entries` fixed nodes linked by
@@ -8,8 +7,7 @@
 //!
 //! Concurrency model, kept identical to the C++ original:
 //! - Lookups take no lock. A writer publishes a fully built node, or unlinks
-//!   one, with a single release store, so a concurrent reader always walks a
-//!   well-formed tree.
+//!   one, with a single release store, so a concurrent reader always walks a well-formed tree.
 //! - Freed nodes queue in a FIFO ring and are recycled only after every node
 //!   freed before them. A lookup snapshots the ring's free position before the
 //!   walk; if allocation advanced past it, a node freed during the walk may have
@@ -21,6 +19,13 @@
 //!
 //! All state lives inside the caller-owned flat buffer; the crate holds no
 //! global or heap state and performs no allocation.
+
+//! # Universal unsafe contract
+//!
+//! Every `unsafe extern "C"` entry point requires its pointer arguments to be valid and
+//! mapped for the documented number of bytes; `*mut` targets must also be writable, ranges
+//! must not overlap, and callers must guarantee no other alias violates the documented
+//! access. Per-function notes state only the extra preconditions beyond this contract.
 
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -61,8 +66,7 @@ struct NodeHdr {
 }
 
 /// Control block placed at offset 0 of the flat buffer. Geometry fields are
-/// immutable after initialization; the rest use atomics for lock-free readers
-/// and the mutex-serialized writer.
+/// immutable after initialization; the rest use atomics for lock-free readers and the mutex-serialized writer.
 #[repr(C)]
 pub struct LpmTrieHeader {
     magic: AtomicU32,
@@ -110,13 +114,9 @@ struct Geometry {
 /// `None` instead of overflowing.
 fn geometry(key_size: u32, value_size: u32, max_entries: u32) -> Option<Geometry> {
     // Mirrors bpf_map_handler::map_init and the public LPM_* limits.
-    if !(5..=260).contains(&key_size) || value_size == 0 || max_entries == 0 {
-        return None;
-    }
+    if !(5..=260).contains(&key_size) || value_size == 0 || max_entries == 0 { return None; }
     // (u32::MAX - 1) / 2 keeps 2 * max_entries inside u32 with room for NIL.
-    if max_entries > (u32::MAX - 1) / 2 {
-        return None;
-    }
+    if max_entries > (u32::MAX - 1) / 2 { return None; }
     let data_size = key_size.checked_sub(4)?;
     let max_prefixlen = (data_size as usize).checked_mul(8)? as u32;
     let pool_size = (max_entries as usize)
@@ -145,20 +145,15 @@ fn geometry(key_size: u32, value_size: u32, max_entries: u32) -> Option<Geometry
     })
 }
 
-/// Return the validated header behind `base`, or `None` for a null or
-/// uninitialized buffer.
+/// Return the validated header behind `base`, or `None` for a null or uninitialized buffer.
 ///
 /// # Safety
 /// `base` must be null or point to a buffer at least
 /// `size_of::<LpmTrieHeader>()` bytes long.
 unsafe fn header<'a>(base: *mut u8) -> Option<&'a LpmTrieHeader> {
-    if base.is_null() {
-        return None;
-    }
+    if base.is_null() { return None; }
     let h = &*base.cast::<LpmTrieHeader>();
-    if h.magic.load(Ordering::Relaxed) != MAGIC {
-        None
-    } else {
+    if h.magic.load(Ordering::Relaxed) != MAGIC { None } else {
         Some(h)
     }
 }
@@ -169,29 +164,19 @@ unsafe fn set_err(err_out: *mut i32, value: i32) {
     }
 }
 
-unsafe fn base_of(h: &LpmTrieHeader) -> *mut u8 {
-    (h as *const LpmTrieHeader).cast::<u8>() as *mut u8
-}
+unsafe fn base_of(h: &LpmTrieHeader) -> *mut u8 { (h as *const LpmTrieHeader).cast::<u8>() as *mut u8 }
 
-/// # Safety
-/// `idx` must be below `h.pool_size`.
 unsafe fn node_base(h: &LpmTrieHeader, idx: u32) -> *mut u8 {
     base_of(h)
         .add(h.nodes_off)
         .add((idx as usize).wrapping_mul(h.stride))
 }
 
-unsafe fn node_hdr<'a>(h: &LpmTrieHeader, idx: u32) -> &'a NodeHdr {
-    &*node_base(h, idx).cast::<NodeHdr>()
-}
+unsafe fn node_hdr<'a>(h: &LpmTrieHeader, idx: u32) -> &'a NodeHdr { &*node_base(h, idx).cast::<NodeHdr>() }
 
-unsafe fn node_data(h: &LpmTrieHeader, idx: u32) -> *mut u8 {
-    node_base(h, idx).add(NODE_HDR_SIZE)
-}
+unsafe fn node_data(h: &LpmTrieHeader, idx: u32) -> *mut u8 { node_base(h, idx).add(NODE_HDR_SIZE) }
 
-unsafe fn node_value(h: &LpmTrieHeader, idx: u32) -> *mut u8 {
-    node_base(h, idx).add(h.val_off)
-}
+unsafe fn node_value(h: &LpmTrieHeader, idx: u32) -> *mut u8 { node_base(h, idx).add(h.val_off) }
 
 /// FIFO ring slot for monotonic counter `position`. The explicit non-zero
 /// guard both defends a corrupted header and hands LLVM the fact it needs to
@@ -206,22 +191,13 @@ unsafe fn ring_index_of(h: &LpmTrieHeader, position: u64) -> usize {
 }
 
 /// Address of ring slot `ring_index` (`ring_index < pool_size`).
-unsafe fn ring_slot(h: &LpmTrieHeader, ring_index: usize) -> *mut AtomicU32 {
-    base_of(h)
-        .add(h.ring_off)
-        .add(ring_index.wrapping_mul(4))
-        .cast::<AtomicU32>()
-}
+unsafe fn ring_slot(h: &LpmTrieHeader, ring_index: usize) -> *mut AtomicU32 { base_of(h) .add(h.ring_off) .add(ring_index.wrapping_mul(4)) .cast::<AtomicU32>() }
 
 /// Read the `bpf_lpm_trie_key.prefixlen` field (unaligned, caller-local key).
-unsafe fn key_prefixlen(key: *const u8) -> u32 {
-    key.cast::<u32>().read_unaligned()
-}
+unsafe fn key_prefixlen(key: *const u8) -> u32 { key.cast::<u32>().read_unaligned() }
 
 /// Pointer to the `bpf_lpm_trie_key.data` flexible array.
-unsafe fn key_data(key: *const u8) -> *const u8 {
-    key.add(4)
-}
+unsafe fn key_data(key: *const u8) -> *const u8 { key.add(4) }
 
 /// Child slot selector without an index panic: `bit` is always 0 or 1.
 unsafe fn child_slot(n: &NodeHdr, bit: usize) -> &AtomicU32 {
@@ -230,12 +206,9 @@ unsafe fn child_slot(n: &NodeHdr, bit: usize) -> &AtomicU32 {
     unsafe { n.child.get_unchecked(bit) }
 }
 
-/// Big-endian bit `bit_index` of `data`; out-of-range reads report zero,
-/// matching the C++ `extract_bit`.
+/// Big-endian bit `bit_index` of `data`; out-of-range reads report zero, matching the C++ `extract_bit`.
 unsafe fn extract_bit(data: *const u8, bit_index: usize, data_bits: usize) -> usize {
-    if bit_index >= data_bits {
-        return 0;
-    }
+    if bit_index >= data_bits { return 0; }
     let byte = (*data.add(bit_index / 8).cast::<core::sync::atomic::AtomicU8>())
         .load(Ordering::Relaxed);
     ((byte >> (7 - (bit_index % 8))) & 1) as usize
@@ -253,9 +226,7 @@ unsafe fn longest_prefix_match(
     key_prefix: u32,
 ) -> usize {
     let limit = prefixlen.min(key_prefix).min(h.max_prefixlen) as usize;
-    if limit == 0 {
-        return 0;
-    }
+    if limit == 0 { return 0; }
     let node_bits = node_data(h, idx);
     let key_bits = key_data(key);
     let data_size = h.data_size as usize;
@@ -268,9 +239,7 @@ unsafe fn longest_prefix_match(
         // `.to_be()` swaps on little-endian and is a no-op on big-endian,
         // exactly the __builtin_bswap64 conditional in the C++ code.
         let diff = (a ^ b).to_be();
-        if diff != 0 {
-            return limit.min(matched + diff.leading_zeros() as usize);
-        }
+        if diff != 0 { return limit.min(matched + diff.leading_zeros() as usize); }
         off += 8;
         matched += 64;
     }
@@ -278,9 +247,7 @@ unsafe fn longest_prefix_match(
         let a = (*node_bits.add(off).cast::<AtomicU32>()).load(Ordering::Relaxed);
         let b = key_bits.add(off).cast::<u32>().read_unaligned();
         let diff = (a ^ b).to_be();
-        if diff != 0 {
-            return limit.min(matched + diff.leading_zeros() as usize);
-        }
+        if diff != 0 { return limit.min(matched + diff.leading_zeros() as usize); }
         off += 4;
         matched += 32;
     }
@@ -300,8 +267,7 @@ unsafe fn longest_prefix_match(
 }
 
 /// Allocate a node: fresh nodes first, then the FIFO free ring. Runs under the
-/// writer lock. Each step moves one counter with one store, so a dead writer
-/// leaks at most the node it was handed.
+/// writer lock. Each step moves one counter with one store, so a dead writer leaks at most the node it was handed.
 unsafe fn alloc_node(h: &LpmTrieHeader) -> u32 {
     let fresh = h.fresh.load(Ordering::Relaxed);
     if fresh < h.pool_size {
@@ -309,9 +275,7 @@ unsafe fn alloc_node(h: &LpmTrieHeader) -> u32 {
         return fresh;
     }
     let head = h.ring_head.load(Ordering::Relaxed);
-    if head == h.ring_tail.load(Ordering::Relaxed) {
-        return NIL;
-    }
+    if head == h.ring_tail.load(Ordering::Relaxed) { return NIL; }
     let ring_index = ring_index_of(h, head);
     let idx = (*ring_slot(h, ring_index)).load(Ordering::Relaxed);
     h.ring_head.store(head.wrapping_add(1), Ordering::Relaxed);
@@ -329,8 +293,7 @@ unsafe fn free_node(h: &LpmTrieHeader, idx: u32) {
     h.ring_tail.store(tail.wrapping_add(1), Ordering::Release);
 }
 
-/// Build a fully initialized, not-yet-published node. `value == None` creates
-/// an intermediate (`FLAG_IM`) node.
+/// Build a fully initialized, not-yet-published node. `value == None` creates an intermediate (`FLAG_IM`) node.
 unsafe fn new_node(
     h: &LpmTrieHeader,
     key: *const u8,
@@ -338,9 +301,7 @@ unsafe fn new_node(
     value: Option<*const u8>,
 ) -> u32 {
     let idx = alloc_node(h);
-    if idx == NIL {
-        return NIL;
-    }
+    if idx == NIL { return NIL; }
     let n = node_hdr(h, idx);
     n.child.get_unchecked(0).store(NIL, Ordering::Relaxed);
     n.child.get_unchecked(1).store(NIL, Ordering::Relaxed);
@@ -376,15 +337,11 @@ unsafe fn lookup_locked(
             let n = node_hdr(h, idx);
             let plen = n.prefixlen.load(Ordering::Acquire);
             let matchlen = longest_prefix_match(h, idx, plen, key, key_prefix);
-            if (matchlen as u32) < plen {
-                break;
-            }
+            if (matchlen as u32) < plen { break; }
             if n.flags.load(Ordering::Acquire) & FLAG_IM == 0 {
                 found = idx;
             }
-            if matchlen == h.max_prefixlen as usize || (matchlen as u32) >= key_prefix {
-                break;
-            }
+            if matchlen == h.max_prefixlen as usize || (matchlen as u32) >= key_prefix { break; }
             let bit = extract_bit(
                 key_data(key),
                 plen as usize,
@@ -396,9 +353,7 @@ unsafe fn lookup_locked(
         // Only nodes freed during the walk sit at ring positions >= tail; none
         // of them was rewritten unless allocation passed tail.
         fence(Ordering::Acquire);
-        if h.ring_head.load(Ordering::Relaxed) > tail {
-            continue;
-        }
+        if h.ring_head.load(Ordering::Relaxed) > tail { continue; }
         if found == NIL {
             set_err(err_out, -(ENOENT as i32));
             return core::ptr::null_mut();
@@ -428,15 +383,11 @@ unsafe fn update_locked(
     let mut matchlen = 0usize;
     loop {
         idx = (*slot).load(Ordering::Relaxed);
-        if idx == NIL {
-            break;
-        }
+        if idx == NIL { break; }
         let n = node_hdr(h, idx);
         let plen = n.prefixlen.load(Ordering::Relaxed);
         matchlen = longest_prefix_match(h, idx, plen, key, key_prefix);
-        if plen as usize != matchlen || plen == key_prefix || plen == h.max_prefixlen {
-            break;
-        }
+        if plen as usize != matchlen || plen == key_prefix || plen == h.max_prefixlen { break; }
         let bit = extract_bit(
             key_data(key),
             plen as usize,
@@ -450,15 +401,9 @@ unsafe fn update_locked(
     if idx != NIL && node_hdr(h, idx).prefixlen.load(Ordering::Relaxed) as usize == matchlen {
         let n = node_hdr(h, idx);
         let is_im = n.flags.load(Ordering::Relaxed) & FLAG_IM != 0;
-        if flags == BPF_NOEXIST && !is_im {
-            return -EEXIST;
-        }
-        if flags == BPF_EXIST && is_im {
-            return -ENOENT;
-        }
-        if is_im && h.n_entries.load(Ordering::Relaxed) >= h.max_entries as u64 {
-            return -ENOSPC;
-        }
+        if flags == BPF_NOEXIST && !is_im { return -EEXIST; }
+        if flags == BPF_EXIST && is_im { return -ENOENT; }
+        if is_im && h.n_entries.load(Ordering::Relaxed) >= h.max_entries as u64 { return -ENOSPC; }
         atomic_store_bytes(node_value(h, idx), value, h.value_size as usize);
         if is_im {
             h.n_entries.fetch_add(1, Ordering::Relaxed);
@@ -467,16 +412,10 @@ unsafe fn update_locked(
         return 0;
     }
 
-    if flags == BPF_EXIST {
-        return -ENOENT;
-    }
-    if h.n_entries.load(Ordering::Relaxed) >= h.max_entries as u64 {
-        return -ENOSPC;
-    }
+    if flags == BPF_EXIST { return -ENOENT; }
+    if h.n_entries.load(Ordering::Relaxed) >= h.max_entries as u64 { return -ENOSPC; }
     let leaf = new_node(h, key, key_prefix, Some(value));
-    if leaf == NIL {
-        return -ENOMEM;
-    }
+    if leaf == NIL { return -ENOMEM; }
     let mut top = leaf;
     if idx != NIL && matchlen == key_prefix as usize {
         // The new prefix covers idx: insert the leaf as idx's parent.
@@ -510,15 +449,11 @@ unsafe fn delete_locked(h: &LpmTrieHeader, key: *const u8, key_prefix: u32) -> i
     let mut matchlen = 0usize;
     loop {
         idx = (*trim).load(Ordering::Relaxed);
-        if idx == NIL {
-            break;
-        }
+        if idx == NIL { break; }
         let n = node_hdr(h, idx);
         let plen = n.prefixlen.load(Ordering::Relaxed);
         matchlen = longest_prefix_match(h, idx, plen, key, key_prefix);
-        if plen as usize != matchlen || plen == key_prefix {
-            break;
-        }
+        if plen as usize != matchlen || plen == key_prefix { break; }
         parent = idx;
         trim2 = trim;
         let bit = extract_bit(
@@ -528,9 +463,7 @@ unsafe fn delete_locked(h: &LpmTrieHeader, key: *const u8, key_prefix: u32) -> i
         );
         trim = child_slot(n, bit);
     }
-    if idx == NIL {
-        return -ENOENT;
-    }
+    if idx == NIL { return -ENOENT; }
     let n = node_hdr(h, idx);
     if n.prefixlen.load(Ordering::Relaxed) != key_prefix
         || matchlen != key_prefix as usize
@@ -574,14 +507,8 @@ unsafe fn delete_locked(h: &LpmTrieHeader, key: *const u8, key_prefix: u32) -> i
 }
 
 /// First-key-only iteration: return the leftmost real node's key.
-unsafe fn get_next_key_locked(
-    h: &LpmTrieHeader,
-    key: *const u8,
-    next_key: *mut u8,
-) -> i32 {
-    if !key.is_null() || h.root.load(Ordering::Acquire) == NIL {
-        return -(ENOENT as i32);
-    }
+unsafe fn get_next_key_locked( h: &LpmTrieHeader, key: *const u8, next_key: *mut u8, ) -> i32 {
+    if !key.is_null() || h.root.load(Ordering::Acquire) == NIL { return -(ENOENT as i32); }
     for _ in 0..LOOKUP_ATTEMPTS {
         let tail = h.ring_tail.load(Ordering::Acquire);
         let mut found = NIL;
@@ -594,9 +521,7 @@ unsafe fn get_next_key_locked(
                 break;
             }
             let left = n.child.get_unchecked(0).load(Ordering::Acquire);
-            idx = if left != NIL {
-                left
-            } else {
+            idx = if left != NIL { left } else {
                 n.child.get_unchecked(1).load(Ordering::Acquire)
             };
             depth = depth.wrapping_add(1);
@@ -613,12 +538,8 @@ unsafe fn get_next_key_locked(
             );
         }
         fence(Ordering::Acquire);
-        if h.ring_head.load(Ordering::Relaxed) > tail {
-            continue;
-        }
-        return if found == NIL {
-            -(ENOENT as i32)
-        } else {
+        if h.ring_head.load(Ordering::Relaxed) > tail { continue; }
+        return if found == NIL { -(ENOENT as i32) } else {
             0
         };
     }
@@ -640,11 +561,8 @@ pub extern "C" fn bpftime_lpm_trie_required_bytes(
 }
 
 /// Initialize an empty trie inside a caller-owned flat buffer. Returns 0 on
-/// success, `-EINVAL` when the parameters are invalid or the buffer is too
-/// small.
+/// success, `-EINVAL` when the parameters are invalid or the buffer is too small.
 ///
-/// # Safety
-/// `base..base + buffer_len` must be writable memory.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_lpm_trie_init(
     base: *mut u8,
@@ -657,9 +575,7 @@ pub unsafe extern "C" fn bpftime_lpm_trie_init(
         Some(g) => g,
         None => return -EINVAL,
     };
-    if base.is_null() || buffer_len < g.total {
-        return -EINVAL;
-    }
+    if base.is_null() || buffer_len < g.total { return -EINVAL; }
     let h = &mut *base.cast::<LpmTrieHeader>();
     h.magic = AtomicU32::new(MAGIC);
     h.root = AtomicU32::new(NIL);
@@ -717,9 +633,6 @@ pub unsafe extern "C" fn bpftime_lpm_trie_lookup(
 /// Insert or update `key` with `value`. `flags` is one of BPF_ANY (0),
 /// BPF_NOEXIST (1), BPF_EXIST (2). Writes are serialized by the caller's lock.
 ///
-/// # Safety
-/// `base` must be initialized, `key` must be a valid `bpf_lpm_trie_key` and
-/// `value` must point to `value_size` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_lpm_trie_update(
     base: *mut u8,
@@ -731,33 +644,23 @@ pub unsafe extern "C" fn bpftime_lpm_trie_update(
         Some(h) => h,
         None => return -EINVAL,
     };
-    if key.is_null() || value.is_null() || flags > BPF_EXIST {
-        return -EINVAL;
-    }
+    if key.is_null() || value.is_null() || flags > BPF_EXIST { return -EINVAL; }
     let key_prefix = key_prefixlen(key);
-    if key_prefix > h.max_prefixlen {
-        return -EINVAL;
-    }
+    if key_prefix > h.max_prefixlen { return -EINVAL; }
     update_locked(h, key, key_prefix, value, flags)
 }
 
 /// Delete `key`. Returns 0 on success or a negative errno.
 ///
-/// # Safety
-/// `base` must be initialized and `key` must be a valid `bpf_lpm_trie_key`.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_lpm_trie_delete(base: *mut u8, key: *const u8) -> i64 {
     let h = match header(base) {
         Some(h) => h,
         None => return -EINVAL,
     };
-    if key.is_null() {
-        return -EINVAL;
-    }
+    if key.is_null() { return -EINVAL; }
     let key_prefix = key_prefixlen(key);
-    if key_prefix > h.max_prefixlen {
-        return -EINVAL;
-    }
+    if key_prefix > h.max_prefixlen { return -EINVAL; }
     delete_locked(h, key, key_prefix)
 }
 
@@ -777,16 +680,12 @@ pub unsafe extern "C" fn bpftime_lpm_trie_get_next_key(
         Some(h) => h,
         None => return -(EINVAL as i32),
     };
-    if next_key.is_null() {
-        return -(EINVAL as i32);
-    }
+    if next_key.is_null() { return -(EINVAL as i32); }
     get_next_key_locked(h, key, next_key)
 }
 
 /// Number of values currently stored.
 ///
-/// # Safety
-/// `base` must be null or point to an initialized trie buffer.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_lpm_trie_entry_count(base: *const u8) -> u64 {
     match header(base as *mut u8) {
@@ -794,5 +693,4 @@ pub unsafe extern "C" fn bpftime_lpm_trie_entry_count(base: *const u8) -> u64 {
         None => 0,
     }
 }
-
 

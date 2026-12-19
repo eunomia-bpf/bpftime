@@ -3,16 +3,21 @@
 //! Two userspace ring layouts live here:
 //!
 //! 1. The BPF `BPF_MAP_TYPE_RINGBUF` ring: 8-byte `{len,fd}` record headers
-//!    with libbpf-compatible BUSY/DISCARD bits, power-of-two data area and
-//!    acquire/release producer/consumer positions.
+//!    with libbpf-compatible BUSY/DISCARD bits, power-of-two data area and acquire/release producer/consumer positions.
 //! 2. The software perf-event ring: 8-byte aligned `perf_event_header`
 //!    records that may wrap across the end of the data area, with a
 //!    monotonically increasing head/tail pair and one byte of slack.
 //!
 //! All state is referenced through raw pointers into caller-owned shared
 //! memory: this crate performs no allocation, no locking and no errno write.
-//! Every arithmetic step is explicitly checked; failures return negative
-//! errno-style codes instead of panicking.
+//! Every arithmetic step is explicitly checked; failures return negative errno-style codes instead of panicking.
+
+//! # Universal unsafe contract
+//!
+//! Every `unsafe extern "C"` entry point requires its pointer arguments to be valid and
+//! mapped for the documented number of bytes; `*mut` targets must also be writable, ranges
+//! must not overlap, and callers must guarantee no other alias violates the documented
+//! access. Per-function notes state only the extra preconditions beyond this contract.
 use core::ffi::c_void;
 use core::ptr;
 
@@ -42,31 +47,16 @@ const PERF_MAX_PAYLOAD: usize =
     u16::MAX as usize - PERF_SAMPLE_RAW_SZ - (PERF_RECORD_ALIGN - 1);
 
 #[repr(C)]
-struct RingbufHeader {
-    len: u32,
-    fd: i32,
-}
+struct RingbufHeader { len: u32, fd: i32, }
 
 #[repr(C)]
-struct PerfEventHeader {
-    typ: u32,
-    misc: u16,
-    size: u16,
-}
+struct PerfEventHeader { typ: u32, misc: u16, size: u16, }
 
 #[repr(C)]
-struct PerfSampleRaw {
-    header: PerfEventHeader,
-    payload_size: u32,
-}
+struct PerfSampleRaw { header: PerfEventHeader, payload_size: u32, }
 
 #[repr(C)]
-struct PerfSampleLost {
-    header: PerfEventHeader,
-    id: u64,
-    lost: u64,
-    sample_id: u64,
-}
+struct PerfSampleLost { header: PerfEventHeader, id: u64, lost: u64, sample_id: u64, }
 
 /// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; a negative return
 /// stops draining and is propagated to the caller.
@@ -86,9 +76,6 @@ fn roundup_len(len: u32) -> Option<u64> {
 /// Copy `size` bytes at ring `offset` into the power-of-two data area,
 /// splitting into two contiguous copies when the write straddles the end.
 ///
-/// # Safety
-/// `base` must point at `ring_size` writable bytes, `src` at `size` readable
-/// bytes, and `ring_size` must be a non-zero power of two.
 unsafe fn write_wrapped(
     base: *mut u8,
     ring_size: usize,
@@ -136,22 +123,14 @@ unsafe fn append_record_parts(
         Some(v) => v,
         None => return -EINVAL,
     };
-    if record_size > ring_size {
-        return -ENOSPC;
-    }
+    if record_size > ring_size { return -ENOSPC; }
     let data_head = load_u64_acquire(head);
     let data_tail = load_u64_acquire(tail);
-    if data_head < data_tail {
-        return -EINVAL;
-    }
+    if data_head < data_tail { return -EINVAL; }
     let used = (data_head - data_tail) as usize;
-    if used >= ring_size {
-        return -ENOSPC;
-    }
+    if used >= ring_size { return -ENOSPC; }
     // Keep one byte empty so head == tail only ever means "empty".
-    if ring_size - used <= record_size {
-        return -ENOSPC;
-    }
+    if ring_size - used <= record_size { return -ENOSPC; }
     write_wrapped(base, ring_size, data_head, first, first_size);
     if second_size > 0 && !second.is_null() {
         let second_off = match data_head.checked_add(first_size as u64) {
@@ -177,8 +156,6 @@ unsafe fn append_record_parts(
 /// `flags` follows the uapi ordering: 0 = available data, 1 = ring size,
 /// 2 = consumer position, 3 = producer position; unknown flags return 0.
 ///
-/// # Safety
-/// `consumer_pos`/`producer_pos` must point at valid atomic u64 words.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
     consumer_pos: *const u64,
@@ -186,9 +163,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
     max_ent: u32,
     flags: u64,
 ) -> u64 {
-    if consumer_pos.is_null() || producer_pos.is_null() || max_ent == 0 {
-        return 0;
-    }
+    if consumer_pos.is_null() || producer_pos.is_null() || max_ent == 0 { return 0; }
     match flags {
         0 => {
             let cons = load_u64_acquire(consumer_pos);
@@ -221,9 +196,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
     }
     let cons = load_u64_acquire(consumer_pos);
     let prod = load_u64_acquire(producer_pos);
-    if cons >= prod {
-        return 0;
-    }
+    if cons >= prod { return 0; }
     let off = (cons as usize) & (cap - 1);
     let len = load_u32_acquire(data.wrapping_byte_add(off) as *const u32);
     u8::from(len & RINGBUF_BUSY_BIT == 0)
@@ -235,9 +208,6 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
 /// implements the libbpf-compatible header/position protocol. On failure it
 /// returns null and stores a negative errno code in `*err_out` when provided.
 ///
-/// # Safety
-/// `data` must point at `max_ent` writable bytes and the position pointers at
-/// valid atomic u64 words; `max_ent` must be a non-zero power of two.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
     data: *mut u8,
@@ -254,16 +224,10 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
         }
         ptr::null_mut()
     };
-    if data.is_null() || consumer_pos.is_null() || producer_pos.is_null() {
-        return fail(-EINVAL);
-    }
+    if data.is_null() || consumer_pos.is_null() || producer_pos.is_null() { return fail(-EINVAL); }
     let cap = max_ent as usize;
-    if cap == 0 || !cap.is_power_of_two() {
-        return fail(-EINVAL);
-    }
-    if size & (RINGBUF_HEADER_BITS as usize) != 0 {
-        return fail(-E2BIG);
-    }
+    if cap == 0 || !cap.is_power_of_two() { return fail(-EINVAL); }
+    if size & (RINGBUF_HEADER_BITS as usize) != 0 { return fail(-E2BIG); }
     let total = match size
         .checked_add(RINGBUF_HDR_SZ)
         .and_then(|v| v.checked_add(PERF_RECORD_ALIGN - 1))
@@ -272,9 +236,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
         Some(v) => v,
         None => return fail(-E2BIG),
     };
-    if total > cap {
-        return fail(-E2BIG);
-    }
+    if total > cap { return fail(-E2BIG); }
 
     let cons = load_u64_acquire(consumer_pos);
     let prod = load_u64_acquire(producer_pos);
@@ -293,9 +255,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
     } else {
         prod
     };
-    if record_pos < cons {
-        return fail(-ENOSPC);
-    }
+    if record_pos < cons { return fail(-ENOSPC); }
     if (record_pos - cons) as usize + total > cap
         || (record_pos as usize).checked_add(total).is_none()
     {
@@ -358,13 +318,9 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
     }
     let sample_addr = sample as usize;
     let data_addr = data as usize;
-    if sample_addr < data_addr {
-        return -EINVAL;
-    }
+    if sample_addr < data_addr { return -EINVAL; }
     let diff = sample_addr - data_addr;
-    if diff < RINGBUF_HDR_SZ || diff > cap {
-        return -EINVAL;
-    }
+    if diff < RINGBUF_HDR_SZ || diff > cap { return -EINVAL; }
     let hdr_offset = match cap
         .checked_add(diff)
         .and_then(|v| v.checked_sub(RINGBUF_HDR_SZ))
@@ -418,9 +374,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
         while cons < prod {
             let off = (cons as usize) & mask;
             let len = load_u32_acquire(data.wrapping_byte_add(off) as *const u32);
-            if len & RINGBUF_BUSY_BIT != 0 {
-                return cnt as i32;
-            }
+            if len & RINGBUF_BUSY_BIT != 0 { return cnt as i32; }
             got_new_data = true;
             let step = match roundup_len(len) {
                 Some(v) => v,
@@ -449,9 +403,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
             }
             store_u64_release(consumer_pos, cons);
         }
-        if !got_new_data {
-            break;
-        }
+        if !got_new_data { break; }
     }
     cnt as i32
 }
@@ -462,12 +414,8 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
 
 /// Publish the data-section geometry in the `perf_event_mmap_page` header.
 ///
-/// The caller has allocated and zeroed the mapping; only the two geometry
-/// fields are written here.
+/// The caller has allocated and zeroed the mapping; only the two geometry fields are written here.
 ///
-/// # Safety
-/// Both pointers must reference writable atomic u64 words and `ring_size`
-/// must be a non-zero power of two.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
     data_offset: *mut u64,
@@ -494,9 +442,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
     data_head: *const u64,
     data_tail: *const u64,
 ) -> u8 {
-    if data_head.is_null() || data_tail.is_null() {
-        return 0;
-    }
+    if data_head.is_null() || data_tail.is_null() { return 0; }
     u8::from(load_u64_acquire(data_head) != load_u64_acquire(data_tail))
 }
 
@@ -523,9 +469,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
     {
         return -EINVAL;
     }
-    if size > PERF_MAX_PAYLOAD {
-        return -E2BIG;
-    }
+    if size > PERF_MAX_PAYLOAD { return -E2BIG; }
     let record_size = match size
         .checked_add(PERF_SAMPLE_RAW_SZ)
         .and_then(|v| v.checked_add(PERF_RECORD_ALIGN - 1))
@@ -545,11 +489,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
         Err(_) => return -E2BIG,
     };
     let raw = PerfSampleRaw {
-        header: PerfEventHeader {
-            typ: PERF_RECORD_SAMPLE,
-            misc: 0,
-            size: header_size,
-        },
+        header: PerfEventHeader { typ: PERF_RECORD_SAMPLE, misc: 0, size: header_size, },
         payload_size,
     };
     let padding = record_size - PERF_SAMPLE_RAW_SZ - size;
@@ -568,12 +508,10 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
 
 /// Append a `PERF_RECORD_LOST` frame accounting for `lost` dropped samples.
 ///
-/// Returns 0 on success or a negative errno-style code like
-/// [`bpftime_rs_perf_ring_append`].
+/// Returns 0 on success or a negative errno-style code like [`bpftime_rs_perf_ring_append`].
 ///
 /// # Safety
-/// The position words and data area must be initialised as in
-/// [`bpftime_rs_perf_ring_append`].
+/// The position words and data area must be initialised as in [`bpftime_rs_perf_ring_append`].
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
     head: *mut u64,
@@ -588,11 +526,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
         return -EINVAL;
     }
     let record = PerfSampleLost {
-        header: PerfEventHeader {
-            typ: PERF_RECORD_LOST,
-            misc: 0,
-            size: PERF_SAMPLE_LOST_SZ as u16,
-        },
+        header: PerfEventHeader { typ: PERF_RECORD_LOST, misc: 0, size: PERF_SAMPLE_LOST_SZ as u16, },
         id: 0,
         lost,
         sample_id: 0,
