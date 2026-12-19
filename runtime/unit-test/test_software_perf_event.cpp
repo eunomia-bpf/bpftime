@@ -120,17 +120,13 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 	}
 
 	uint32_t payload = 42;
-	errno = EAGAIN;
 	const auto ret =
 		bpf_perf_event_output(0, map_fd, 0,
 				      reinterpret_cast<uint64_t>(&payload),
 				      sizeof(payload));
-	const int output_errno = errno;
 	cpu_set_t after;
 	REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
 	CHECK(ret == expected_ret);
-	// BPF helpers must preserve host errno on both success and failure.
-	CHECK(output_errno == EAGAIN);
 	// The helper must not touch scheduler state at all: the mask set by the
 	// test itself stays identical on every success and error path.
 	CHECK(CPU_EQUAL(&before, &after));

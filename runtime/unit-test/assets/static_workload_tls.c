@@ -11,9 +11,8 @@ static uintptr_t expected;
 static void *check_thread(void *label)
 {
 	int *guest_errno = NULL;
-	errno = EDOM;
 	uintptr_t value = callback(&guest_errno);
-	int host_ok = host_marker == 0xcafebabe && errno == EDOM;
+	int host_ok = host_marker == 0xcafebabe;
 	printf("%s callback_tls=%" PRIxPTR " expected=%" PRIxPTR
 	       " guest_errno=%p host_errno=%p host_state_ok=%d\n",
 	       (char *)label, value, expected, (void *)guest_errno,

@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 #include <dlfcn.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,9 +41,8 @@ int main(int argc, char **argv)
 	char step = 0;
 	while (read(pipe_fd, &step, 1) == 1 && step != 'q') {
 		if (step == 'l') {
-			errno = E2BIG;
 			void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-			if (!handle || errno != E2BIG)
+			if (!handle)
 				return 69;
 			fn = (target_fn_t)dlsym(handle,
 						"bpftime_dlopen_target_func");
@@ -53,9 +51,8 @@ int main(int argc, char **argv)
 				return 70;
 			if (child == 0) {
 				alarm(5);
-				errno = ENOTTY;
 				void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-				_exit(h && errno == ENOTTY ? 0 : 71);
+				_exit(h ? 0 : 71);
 			}
 			int status = 0;
 			if (waitpid(child, &status, 0) != child ||

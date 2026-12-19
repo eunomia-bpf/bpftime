@@ -27,11 +27,11 @@ The diagnostic library writes its callback address, constructor TLS value and
 errno address into that report. Its existing server-entry-shaped function only
 sets resident policy; it starts no server, worker or seccomp filter. The workload
 calls the diagnostic callback on its main thread and one new pthread. It checks
-the library's TLS value and preserves its own marker and errno. The addresses
-are diagnostic output; distinct libc errno addresses alone do not fail the test.
+the library's TLS value and its own marker. The addresses are diagnostic
+output; distinct libc errno addresses alone do not fail the test.
 
-Exit 0 means both callbacks observed the constructor's TLS value and preserved
-the workload state. Exit 1 records a TLS/state mismatch; exit 3 means setup was
+Exit 0 means both callbacks observed the constructor's TLS value and the
+workload marker stayed intact. Exit 1 records a TLS/state mismatch; exit 3 means setup was
 incomplete. Failures of `pthread_create` or `pthread_join` also return 3; that
 status alone cannot identify injected TLS as their cause.
 A signal is a real fixture failure. A successful dynamic control
@@ -40,7 +40,7 @@ reproducer, not full agent, BPF-helper, signal, reentrancy or GC coverage.
 
 Observed with CLI `5e05643f`: the dynamic workload exits 0; the static workload
 exits 1. Its constructor reads `0x12345678`, while main-thread and pthread
-callbacks both read 0. The workload's own marker and errno remain intact.
+callbacks both read 0. The workload's own marker remains intact.
 
 The targets are excluded from the default build because the static glibc
 libraries are optional development dependencies. This diagnostic deliberately

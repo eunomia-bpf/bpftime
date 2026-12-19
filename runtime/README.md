@@ -29,8 +29,8 @@ The runtime implements a sophisticated shared memory architecture using Boost.In
 
 `bpftime_config.hpp` defines process-local `agent_bootstrap_config` in `.bss`
 for pre-SHM admission, SHM naming, explicit log output, rootless seccomp, host
-procfs, and task TLS offset, preserving `errno` without retaining `getenv`
-pointers. Shared settings continue to use `runtime_config` through
+procfs, and task TLS offset, without retaining `getenv` pointers. Shared
+settings continue to use `runtime_config` through
 `bpftime_get_runtime_config()` (`bpftime_runtime_config_v2` in SHM) without an
 extra local copy.
 
@@ -266,8 +266,7 @@ On Linux x86-64, helper 42 (`bpf_get_numa_node_id`) queries the running CPU's
 physical NUMA node by resolving `__vdso_getcpu` from `linux-vdso.so.1` once
 during helper group registration (falling back to `syscall(SYS_getcpu, ...)` if
 the vDSO symbol is unavailable). This uses the native vDSO without binding the
-shared libraries to `getcpu@GLIBC_2.29`, preserves `errno`, and returns zero on
-failure.
+shared libraries to `getcpu@GLIBC_2.29` and returns zero on failure.
 
 ## Synthetic task helpers
 
@@ -345,7 +344,7 @@ window by `memcpy`. It is active only while an attach callback is running
 (`current_thread_attach_callback_depth > 0`) and is bound to an event
 generation, so it can never satisfy a read from a previous event. It installs
 no signal handler, no BPF instruction, and no caller-facing API, and the
-out-of-event exact-read path keeps one syscall and preserves host `errno`.
+out-of-event exact-read path keeps one syscall.
 
 `BPFTIME_PROBE_READ_WINDOW_BYTES` sets 0–512 bytes (default 512; 0 disables caching).
 The window lives in static TLS, so 512 bytes is also its upper bound.
@@ -492,7 +491,7 @@ one of its threads to another cgroup after publication leaves the parent using i
 executable resolves again. Concurrent cold lookups may race, with the first publication
 winning. Unavailable/truncated procfs, an inaccessible cgroup directory or
 unavailable fork reset returns zero; failed lookup is cached for that process image and reset in a fork child.
-Warm calls preserve errno and perform no filesystem lookup, allocation or lock.
+Warm calls perform no filesystem lookup, allocation or lock.
 
 ### Current-task identity fields
 

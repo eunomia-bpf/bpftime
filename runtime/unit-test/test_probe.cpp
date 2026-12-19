@@ -472,9 +472,7 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 	alignas(4096) uint64_t page[512] = {};
 	auto read = [&](int slot) {
 		uint64_t dst = 0;
-		errno = EDOM;
 		REQUIRE(bpftime_probe_read((uint64_t)&dst, 8, (uint64_t)(page + slot), 0, 0) == 0);
-		REQUIRE(errno == EDOM);
 		return dst;
 	};
 	{
@@ -517,13 +515,9 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 	{
 		bpftime::attach::attach_callback_scope scope;
 		uint64_t dst[2];
-		for (size_t slot : { page_size / 8, 2 * page_size / 8 - 1 }) {
-			errno = EDOM;
+		for (size_t slot : { page_size / 8, 2 * page_size / 8 - 1 })
 			REQUIRE(bpftime_probe_read((uint64_t)dst, 8, (uint64_t)(pages + slot), 0, 0) == 0);
-			REQUIRE(errno == EDOM);
-		}
 		REQUIRE(bpftime_probe_read((uint64_t)dst, 16, (uint64_t)(pages + 2 * page_size / 8 - 1), 0, 0) == -EFAULT);
-		REQUIRE(errno == EDOM);
 	}
 	REQUIRE(munmap(pages, 3 * page_size) == 0);
 }

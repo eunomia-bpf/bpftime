@@ -286,14 +286,11 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	};
 
 	if (run_enter) {
-		int *const errp = &errno;
-		const int saved_errno = *errp;
 		curr_thread_override_return_callback = { set_override_return,
 							 &override_state };
 		run_enter_callbacks(sys_enter_callbacks[sys_nr]);
 		run_enter_callbacks(global_enter_callbacks);
 		curr_thread_override_return_callback.reset();
-		*errp = saved_errno;
 		if (override_state.is_overrided) {
 			return override_state.user_ret;
 		}
@@ -302,25 +299,19 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	int64_t ret = orig_syscall(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
 				   user_ip, user_sp, user_bp);
 	if (run_process_fork && ret > 0) {
-		int *const errp = &errno;
-		const int saved_errno = *errp;
 #ifdef __linux__
 		int parent_pid = static_cast<int>(::syscall(SYS_gettid));
 #else
 		int parent_pid = static_cast<int>(getpid());
 #endif
 		run_process_fork_callbacks(parent_pid, static_cast<int>(ret));
-		*errp = saved_errno;
 	}
 	if (run_exit) {
-		int *const errp = &errno;
-		const int saved_errno = *errp;
 		curr_thread_override_return_callback = { set_override_return,
 							 &override_state };
 		run_exit_callbacks(sys_exit_callbacks[sys_nr], ret);
 		run_exit_callbacks(global_exit_callbacks, ret);
 		curr_thread_override_return_callback.reset();
-		*errp = saved_errno;
 		if (override_state.is_overrided) {
 			return override_state.user_ret;
 		}

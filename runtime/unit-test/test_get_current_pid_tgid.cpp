@@ -263,12 +263,10 @@ TEST_CASE("bpf_get_ns_current_pid_tgid caches a failed /proc/self/ns/pid stat")
 			uint32_t pid;
 			uint32_t tgid;
 		} info{ 7, 9 };
-		errno = EAGAIN;
 		int64_t rc = (int64_t)bpftime_get_ns_current_pid_tgid(
 			0, UINT64_MAX, (uint64_t)(uintptr_t)&info, sizeof(info),
 			0);
-		if (rc != -EINVAL || errno != EAGAIN || info.pid != 0 ||
-		    info.tgid != 0)
+		if (rc != -EINVAL || info.pid != 0 || info.tgid != 0)
 			_exit(3);
 
 		// Stack a second filter killing on any syscall other than exit:

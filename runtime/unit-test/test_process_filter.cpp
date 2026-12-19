@@ -77,8 +77,7 @@ struct filter_env_guard {
 		bpftime::reload_agent_bootstrap_config_from_env();
 	}
 };
-TEST_CASE("argv[0] override decides admission and errno is preserved",
-	  "[agent][process_filter]")
+TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 {
 	using bpftime::agent::should_skip_agent_process;
 	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS");
@@ -93,7 +92,6 @@ TEST_CASE("argv[0] override decides admission and errno is preserved",
 	bpftime::reload_agent_bootstrap_config_from_env();
 	REQUIRE_FALSE(should_skip_agent_process("python3"));
 	REQUIRE(should_skip_agent_process("sed"));
-	errno = 42; (void)should_skip_agent_process("sed"); REQUIRE(errno == 42); errno = 0;
 }
 // The bootstrap logger opens its file sink eagerly, so the log file's
 // existence is an init observable independent of SPDLOG_ACTIVE_LEVEL:

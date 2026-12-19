@@ -312,14 +312,12 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	override_return_scope_guard override_guard(
 		hook_entry->override_return_callback);
 
-	const int saved_errno = errno;
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
 
 	hook_entry->run_filter_callback(regs);
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
-	errno = saved_errno;
 	if (hook_entry->is_overrided) {
 		auto value = (uintptr_t)hook_entry->user_ret;
 		SPDLOG_DEBUG("Using override return value: {}", value);
@@ -334,7 +332,6 @@ static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 {
 	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
 		return;
-	const int saved_errno = errno;
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uprobe at uprobe_listener_on_enter");
 	bpftime::pt_regs regs;
@@ -345,7 +342,6 @@ static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 	hook_entry->iterate_uprobe_callbacks(regs);
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
-	errno = saved_errno;
 }
 
 static void uprobe_listener_on_leave(GumInvocationContext *ctx,
@@ -353,11 +349,9 @@ static void uprobe_listener_on_leave(GumInvocationContext *ctx,
 {
 	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
 		return;
-	const int saved_errno = errno;
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uretprobe at uprobe_listener_on_leave");
 	bpftime::pt_regs regs;
 	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
 	hook_entry->iterate_uretprobe_callbacks(regs);
-	errno = saved_errno;
 }

@@ -446,12 +446,9 @@ static void stop_syscall_dispatch_at_exit() noexcept
 
 static void quiesce_agent_for_process_exit() noexcept
 {
-	const int saved_errno = errno;
 	static std::atomic<bool> exit_quiesced{ false };
-	if (exit_quiesced.exchange(true, std::memory_order_acq_rel)) {
-		errno = saved_errno;
+	if (exit_quiesced.exchange(true, std::memory_order_acq_rel))
 		return;
-	}
 	bpftime::attach::process_attach_callbacks_suppressed.store(
 		true, std::memory_order_release);
 	stop_syscall_dispatch_at_exit();
@@ -461,7 +458,6 @@ static void quiesce_agent_for_process_exit() noexcept
 			.remove_pid_from_alive_agent_set(getpid());
 	}
 	__atomic_store_n(&initialized, AGENT_EXITING, __ATOMIC_SEQ_CST);
-	errno = saved_errno;
 }
 
 syscall_hooker_func_t orig_hooker;
@@ -943,7 +939,6 @@ dlopen(const char *filename, int flags)
 	const int depth_before = agent_loader_reentry_depth;
 	agent_loader_scope loader_scope;
 	void *handle = real_dlopen(filename, flags);
-	const int saved_errno = errno;
 	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
 	    getpid() == init_pid &&
 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
@@ -960,7 +955,6 @@ dlopen(const char *filename, int flags)
 		} catch (...) {
 		}
 	}
-	errno = saved_errno;
 	return handle;
 }
 #endif
