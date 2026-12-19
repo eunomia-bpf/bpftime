@@ -155,6 +155,29 @@ BPFTIME_ALWAYS_INLINE inline long unsupported_map_op(bpf_map_type type,
 	SPDLOG_ERROR("{} not supported for map type: {}", operation, (int)type);
 	return -ENOTSUP;
 }
+
+// First-class map types whose implementation lives in an attach backend
+// instead of the runtime. The NVIDIA backend self-registers their ops
+// (attach/nv_attach_impl/gpu_map_ops.cpp), so map_init may dispatch to that
+// allocator while BPFTIME_ALLOW_EXTERNAL_MAPS stays at its default-off. Every
+// other registered type is a third-party extension and remains opt-in. Keep
+// the cases identical to the backend registration; the relocated kernel-user
+// built-ins extend this same predicate from their own attach library.
+static inline bool is_relocated_builtin_map_type(bpf_map_type type) noexcept
+{
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
+	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+		return true;
+	default:
+		return false;
+	}
+}
 } // namespace
 
 bpftime_map_ops global_map_ops_table[(int)bpf_map_type::BPF_MAP_TYPE_MAX] = {
@@ -639,23 +662,29 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			return -EINVAL;
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
-	default:
-		// External backends (the GPU maps in attach/) register an
-		// allocator at startup; it stays authoritative so GPU maps
-		// keep working without BPFTIME_ALLOW_EXTERNAL_MAPS.
+	default: {
+		// Relocated built-in GPU maps self-register their allocator
+		// from the NVIDIA attach backend and stay usable with the
+		// external-map opt-in left at its default-off. Any other
+		// registered type is a third-party extension and requires
+		// BPFTIME_ALLOW_EXTERNAL_MAPS before its allocator runs.
+		const bool allow_external =
+			bpftime_get_runtime_config().allow_non_buildin_map_types;
 		if (auto func_ptr = global_map_ops_table[(int)type].alloc_map;
-		    func_ptr) {
-			SPDLOG_INFO("registered external map type: {}", (int)type);
+		    func_ptr &&
+		    (is_relocated_builtin_map_type(type) || allow_external)) {
+			SPDLOG_INFO("registered map type: {}", (int)type);
 			map_impl_ptr = nullptr;
 			return func_ptr(id, name.c_str(), attr);
 		}
-		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
+		if (allow_external) {
 			SPDLOG_INFO("non-builtin map type: {}", (int)type);
 			map_impl_ptr = nullptr;
 			return 0;
 		}
 		SPDLOG_ERROR("[map_init] Unsupported map type: {}", (int)type);
 		return -EOPNOTSUPP;
+	}
 	}
 }
 

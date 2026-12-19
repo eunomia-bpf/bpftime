@@ -7,6 +7,7 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_handler.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <sched.h>
@@ -169,4 +170,80 @@ TEST_CASE(
 	const auto &host_map = std::get<bpf_map_handler>(manager_ref[2]);
 	REQUIRE(host_map.get_userspace_value_size() ==
 		value_size * attr_thread_count);
+}
+
+static bool external_alloc_was_called = false;
+static int record_external_alloc(int, const char *, bpf_map_attr)
+{
+	external_alloc_was_called = true;
+	return 0;
+}
+
+static bool gpu_builtin_alloc_was_called = false;
+static int record_gpu_builtin_alloc(int, const char *, bpf_map_attr)
+{
+	gpu_builtin_alloc_was_called = true;
+	return 0;
+}
+
+TEST_CASE(
+	"External map types stay opt-in while relocated GPU built-ins are allowed",
+	"[maps]")
+{
+	// BPFTIME_ALLOW_EXTERNAL_MAPS is deliberately unset. A registered
+	// third-party allocator must not run and its map has to be rejected,
+	// whereas a relocated GPU built-in keeps dispatching to the ops its
+	// attach backend self-registered.
+	unsetenv("BPFTIME_ALLOW_EXTERNAL_MAPS");
+	bpftime::runtime_config config;
+	REQUIRE(config.allow_non_buildin_map_types == false);
+	bpftime_set_runtime_config(std::move(config));
+
+	constexpr int third_party_map_type = 1999;
+	external_alloc_was_called = false;
+	gpu_builtin_alloc_was_called = false;
+
+	bpftime_map_ops external_ops{
+		.alloc_map = record_external_alloc,
+	};
+	bpftime_map_ops gpu_ops{
+		.alloc_map = record_gpu_builtin_alloc,
+	};
+	REQUIRE(bpftime_register_map_ops(third_party_map_type, &external_ops) ==
+		0);
+	REQUIRE(bpftime_register_map_ops(
+			(int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP,
+			&gpu_ops) == 0);
+
+	struct bpftime::shm_remove remover(SHM_NAME);
+	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
+	auto manager = segment.construct<handler_manager>(
+		HANDLER_NAME)(segment, DEFAULT_MAX_FD_COUNT);
+	auto &manager_ref = *manager;
+
+	// (a) A registered third-party type is rejected before its allocator
+	// runs while the opt-in is off.
+	bpf_map_attr external_attr{};
+	external_attr.type = third_party_map_type;
+	external_attr.key_size = 4;
+	external_attr.value_size = 8;
+	external_attr.max_ents = 1024;
+	REQUIRE(manager_ref.set_handler(1,
+					bpf_map_handler(1, "third_party_map",
+							segment, external_attr),
+					segment) == -EOPNOTSUPP);
+	REQUIRE(external_alloc_was_called == false);
+
+	// (b) A relocated GPU built-in is created without the opt-in, and its
+	// backend-registered allocator actually runs.
+	bpf_map_attr gpu_attr{};
+	gpu_attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+	gpu_attr.key_size = 4;
+	gpu_attr.value_size = 8;
+	gpu_attr.max_ents = 1024;
+	REQUIRE(manager_ref.set_handler(2,
+					bpf_map_handler(2, "gpu_array_map",
+							segment, gpu_attr),
+					segment) == 2);
+	REQUIRE(gpu_builtin_alloc_was_called == true);
 }
