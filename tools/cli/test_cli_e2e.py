@@ -136,6 +136,7 @@ def test_load_attach_detach(cli, install):
                 if proc.joinpath("stat").read_text().split()[3] == str(loader.pid):
                     return int(proc.name)
             except (OSError, IndexError):
+                # The process exited mid-scan or its stat line is short; skip it.
                 pass
         return None
 
