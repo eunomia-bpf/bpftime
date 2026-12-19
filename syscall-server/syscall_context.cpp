@@ -13,6 +13,7 @@
 #include <boost/interprocess/exceptions.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
+#include <gpu_abi.hpp>
 #endif
 #include <cstdint>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -186,6 +187,38 @@ bool reject_unsupported_program_helpers(const union bpf_attr *attr)
 	}
 	return false;
 }
+
+#ifdef ENABLE_BPFTIME_VERIFIER
+// libbpf loads cuda__* as kprobe; GPU helper ids and map types
+// (gpu_abi.hpp) are unknown to the CPU verifier, so detect them from the
+// instructions and let the SIMT verifier check them at CUDA attach.
+bool is_gpu_kprobe_program(const union bpf_attr *attr)
+{
+	const auto *insns =
+		reinterpret_cast<const ebpf_inst *>((uintptr_t)attr->insns);
+	for (uint32_t i = 0; i < attr->insn_cnt; ++i) {
+		const auto &in = insns[i];
+		// src_reg 0 names a helper; a pseudo/kfunc call does not.
+		if (in.code == EBPF_OP_CALL && in.src_reg == 0 &&
+		    verifier::gpu::is_gpu_helper_id(in.imm))
+			return true;
+		if (in.code == EBPF_OP_LDDW &&
+		    in.src_reg == BPF_PSEUDO_MAP_FD) {
+			bpftime::bpf_map_attr map_attr;
+			const char *map_name = nullptr;
+			bpftime::bpf_map_type map_type;
+			if (bpftime_map_get_info(in.imm, &map_attr,
+						 &map_name, &map_type) == 0 &&
+			    verifier::gpu::is_gpu_map_type(
+				    static_cast<uint32_t>(map_type)))
+				return true;
+		}
+	}
+	return false;
+}
+static_assert(verifier::gpu::GPU_MAP_TYPE_BEGIN ==
+	      static_cast<uint32_t>(bpftime::GPU_MAP_OFFSET));
+#endif
 
 int get_bpf_obj_info_by_fd(int fd, void *info, uint32_t *info_len,
 			   long (*syscall_fn)(long, ...))
@@ -1373,9 +1406,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 #ifdef ENABLE_BPFTIME_VERIFIER
 			auto verifier_mode =
 				bpftime_get_runtime_config().verifier_mode;
-			// Only do verification for tracepoint/kprobe/uprobe
+			// Only do verification for tracepoint/kprobe/uprobe.
+			// GPU kprobes defer to the SIMT verifier at CUDA attach.
+			const bool skip_cpu_verifier =
+				attr->prog_type == BPF_PROG_TYPE_KPROBE &&
+				is_gpu_kprobe_program(attr);
 			if (simple_section_name.has_value() &&
-			    verifier_mode != BPFTIME_NO_VERIFY) {
+			    verifier_mode != BPFTIME_NO_VERIFY &&
+			    !skip_cpu_verifier) {
 				SPDLOG_DEBUG("Verifying program {}",
 					     attr->prog_name);
 				auto result = verifier::verify_ebpf_program(

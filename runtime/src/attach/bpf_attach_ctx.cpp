@@ -315,7 +315,7 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 			return err;
 		}
 		if (int err = instantiate_bpf_link_handler_at(
-			    id, *link_handler, handle_nv_attach_impl);
+			    id, *link_handler, config, handle_nv_attach_impl);
 		    err < 0) {
 			SPDLOG_DEBUG(
 				"Unable to instantiate bpf link handler {}: {}",
@@ -381,7 +381,8 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	return 0;
 }
 int bpf_attach_ctx::instantiate_bpf_link_handler_at(
-	int id, const bpf_link_handler &handler, bool handle_nv_attach_impl)
+	int id, const bpf_link_handler &handler, const runtime_config &config,
+	bool handle_nv_attach_impl)
 {
 	SPDLOG_DEBUG(
 		"Instantiating link handler: prog {} -> perf event {}, cookie {}",
@@ -523,7 +524,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		int rc = bpftime_gpu_instantiate_link(
 			gpu_attach_state, priv_data.get(), attach_impl,
 			insns.data(), insns.size(), prog->prog_name(),
-			attach_type, &new_attach_id);
+			config.verifier_mode, attach_type, &new_attach_id);
 		if (rc < 0)
 			return rc;
 		attach_id = new_attach_id;
