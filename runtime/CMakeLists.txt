@@ -195,6 +195,12 @@ target_link_libraries(${PROJECT_NAME}
 # other maps) emits calls into the Rust archive; the C ABI header already
 # lives in runtime/include, which is on the public include path above.
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_RS_LIB})
+# Explicit target dependency: linking the archive by path alone does not carry
+# the custom command's build rule into a targeted GNU-Make build of a downstream
+# consumer (e.g. the nginx attach example), which otherwise fails with
+# "No rule to make target '.../libbpftime_runtime_rs.a'". This makes every link
+# of `runtime` depend on the archive in both Make and Ninja, full and targeted.
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
