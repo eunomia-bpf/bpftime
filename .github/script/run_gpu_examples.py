@@ -17,7 +17,7 @@ import sys
 import time
 
 EXAMPLES = [
-    dict(name="atomizer", path="atomizer", executable="./atomizer", victim="./vec_add", expected="Exited _Z9vectorAdd", mode="two-process"),
+    dict(name="atomizer", path="atomizer", executable="./atomizer", victim="./vec_add", expected="Exited _Z9vectorAdd", mode="two-process", read_trace_pipe=True),
     dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="total events:", mode="two-process"),
     dict(name="gpu_shared_map", path="gpu_shared_map", executable="./gpu_shared_map", victim="./vec_add", expected="counter[0]=", mode="two-process"),
     dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process"),
@@ -71,12 +71,46 @@ def main() -> int:
                            GPU_EXAMPLE_VICTIM=ex["victim"],
                            GPU_EXAMPLE_EXPECTED=ex["expected"],
                            GPU_EXAMPLE_MODE=ex["mode"])
-            ok = subprocess.run(
+            shell_proc = subprocess.Popen(
                 ["bash", os.path.join(root, ".github/script/run_gpu_example.sh")],
-                env=run_env).returncode == 0
+                env=run_env)
+            trace_reader, trace_log = None, None
+            if ex.get("read_trace_pipe"):
+                # bpf_printk (including the CUDA PUTS helper) publishes to the
+                # lock-free shared-memory trace pipe instead of the traced
+                # process stdio. Once the syscall server has initialized the
+                # segment, consume the pipe with the built bpftime CLI.
+                server_log = os.path.join(root, "server.log")
+                for _ in range(60):
+                    try:
+                        with open(server_log, "rb") as f:
+                            ready = b"bpftime-syscall-server started" in f.read()
+                    except FileNotFoundError:
+                        ready = False
+                    if ready:
+                        break
+                    time.sleep(0.5)
+                trace_log = open(os.path.join(root, "tracepipe.log"), "wb")
+                trace_reader = subprocess.Popen(
+                    [os.path.join(root, "build", "tools", "cli", "bpftime"), "trace"],
+                    env=dict(env, BPFTIME_GLOBAL_SHM_NAME=f"bpftime_maps_shm_{name}"),
+                    stdout=trace_log, stderr=subprocess.STDOUT)
+            ok = shell_proc.wait() == 0
+            if trace_reader is not None:
+                trace_reader.terminate()
+                try:
+                    trace_reader.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    trace_reader.kill()
+                    trace_reader.wait()
+                trace_log.close()
+                trace_ok = ex["expected"].encode() in open(
+                    os.path.join(root, "tracepipe.log"), "rb").read()
+                print(f"tracepipe: {'found' if trace_ok else 'missing'} {ex['expected']}", flush=True)
+                ok = ok and trace_ok
         out = os.path.join(logs, name)
         os.makedirs(out, exist_ok=True)
-        for log in ("server.log", "client.log", "client2.log", "tool.log"):
+        for log in ("server.log", "client.log", "client2.log", "tool.log", "tracepipe.log"):
             if os.path.exists(log):
                 shutil.copy(log, out)
         elapsed = time.monotonic() - start
