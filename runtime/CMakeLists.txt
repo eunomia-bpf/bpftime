@@ -67,13 +67,9 @@ set(sources
   src/bpf_helper.cpp
   src/platform_utils.cpp
 
-  src/bpf_map/userspace/array_map.cpp
   src/bpf_map/userspace/fix_hash_map.cpp
   src/bpf_map/userspace/ringbuf_map.cpp
-  src/bpf_map/userspace/perf_event_array_map.cpp
-  src/bpf_map/userspace/per_cpu_array_map.cpp
   src/bpf_map/userspace/per_cpu_hash_map.cpp
-  src/bpf_map/userspace/prog_array.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
 
   src/bpf_map/userspace/lpm_trie_map.cpp
@@ -131,6 +127,47 @@ add_custom_target(
   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
 )
 
+# --- Panic-free no_std Rust runtime: zero external crates, 100% offline ---
+# runtime/ itself is the Rust crate (Cargo.toml + src/*.rs); cargo emits the
+# static archive into the build dir so the source tree stays free of build
+# artifacts. The nm -u gate in check_symbols.py fails the build on any panic,
+# heap-allocator, or C++ exception symbol pulled into the archive.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+set(RUST_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUST_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUST_RS_TARGET_TRIPLE "")
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUST_RS_TARGET_TRIPLE "aarch64-unknown-linux-gnu")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|riscv64gc)")
+    set(RUST_RS_TARGET_TRIPLE "riscv64gc-unknown-linux-gnu")
+  endif()
+endif()
+if(RUST_RS_TARGET_TRIPLE)
+  set(RUST_RS_TARGET_FLAG --target ${RUST_RS_TARGET_TRIPLE})
+  set(RUST_RS_ARCHIVE
+    ${RUST_RS_TARGET_DIR}/${RUST_RS_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUST_RS_TARGET_FLAG "")
+  set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+set(RUST_RS_SOURCES
+  ${RUST_RS_DIR}/Cargo.toml
+  ${RUST_RS_DIR}/src/lib.rs
+  ${RUST_RS_DIR}/src/shm_atomic.rs
+  ${RUST_RS_DIR}/src/array_map.rs)
+add_custom_command(
+  OUTPUT ${RUST_RS_ARCHIVE}
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
+          --manifest-path ${RUST_RS_DIR}/Cargo.toml
+          --target-dir ${RUST_RS_TARGET_DIR}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUST_RS_DIR}/check_symbols.py ${RUST_RS_ARCHIVE}
+  DEPENDS ${RUST_RS_SOURCES}
+  COMMENT "Building no_std Rust runtime offline and gating undefined symbols"
+  VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE})
+
 message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
 
 
@@ -152,6 +189,13 @@ target_link_libraries(${PROJECT_NAME}
   spdlog::spdlog
   bpftime_base_attach_impl
 )
+
+# The C++ map facades call the Rust runtime through its extern "C" ABI
+# directly, so the static archive travels on the runtime link line.
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
+target_include_directories(${PROJECT_NAME}
+  PUBLIC ${RUST_RS_DIR}/include)
+target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.

@@ -11,7 +11,11 @@
 namespace bpftime
 {
 
-using namespace boost::interprocess;
+// A precise alias instead of a using-directive: pulling every
+// boost::interprocess name (notably its mode_t enum) into namespace bpftime
+// makes unqualified references ambiguous in TUs with `using namespace
+// bpftime` once this header is reached through the public map facade.
+using managed_shared_memory = boost::interprocess::managed_shared_memory;
 
 class bpftime_hasher {
     private:

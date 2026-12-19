@@ -401,6 +401,11 @@ int bpftime_is_prog_array(int fd)
 	return shm_holder.global_shared_memory.is_prog_array_map_fd(fd);
 }
 
+void bpftime_bump_prog_array_gen()
+{
+	shm_holder.global_shared_memory.bump_async_prog_array_gen();
+}
+
 const uint64_t INVALID_MAP_PTR = ((uint64_t)0 - 1);
 
 extern "C" uint64_t map_ptr_by_fd(uint32_t fd)
