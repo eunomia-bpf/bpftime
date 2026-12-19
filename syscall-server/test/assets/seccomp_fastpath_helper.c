@@ -26,8 +26,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -189,6 +193,57 @@ report_seccomp_mode(void)
 	}
 	fclose(status);
 	report("seccomp_mode", mode == 2, mode < 0 ? ENODATA : mode);
+}
+
+static int
+spawn_threads(pthread_t *th, int n, void *(*fn)(void *), void *arg)
+{
+	int i;
+	for (i = 0; i < n && pthread_create(&th[i], NULL, fn, arg) == 0; i++)
+		;
+	return i;
+}
+
+static int
+join_threads(pthread_t *th, int n)
+{
+	void *rv;
+	for (int i = 0; i < n; i++)
+		if (pthread_join(th[i], &rv) != 0 || rv != NULL)
+			return 0;
+	return 1;
+}
+
+static void *
+passthrough_worker(void *arg)
+{
+	(void)arg;
+	for (int i = 0; i < 40; i++) {
+		char path[96];
+		snprintf(path, sizeof(path), "/tmp/bpftime_fp_%ld_%lu_%d",
+			 (long)getpid(), (unsigned long)pthread_self(), i);
+		int fd = (int)raw_syscall(__NR_openat, AT_FDCWD, (long)path,
+					  O_CREAT | O_RDWR | O_EXCL, 0600, 0, 0);
+		if (fd < 0 || raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0) ||
+		    raw_syscall(__NR_unlinkat, AT_FDCWD, (long)path, 0, 0, 0,
+				0))
+			return (void *)1;
+	}
+	return NULL;
+}
+
+static int indefinite_wait_epfd;
+static volatile int indefinite_wait_stop;
+
+static void *
+indefinite_waiter(void *arg)
+{
+	(void)arg;
+	struct epoll_event ev[2];
+	while (!indefinite_wait_stop)
+		raw_syscall(__NR_epoll_pwait, indefinite_wait_epfd, (long)ev,
+			    2, -1, 0, 0);
+	return NULL;
 }
 
 int
@@ -461,9 +516,11 @@ main(int argc, char **argv)
 				__NR_mmap, 0, ring_size,
 				PROT_READ | PROT_WRITE, MAP_SHARED, rb_fd, 0);
 			if (page != MAP_FAILED) {
-				mmap_ok = 1;
-				raw_syscall(__NR_munmap, (long)page,
-					    ring_size, 0, 0, 0, 0);
+				/* Emulated munmap swallows the SHM sub-pointer,
+				 * so this page stays mapped and readable. */
+				mmap_ok = raw_syscall(__NR_munmap, (long)page,
+						      ring_size, 0, 0, 0, 0) == 0;
+				(void)*(volatile unsigned long *)page;
 			}
 			close(rb_fd);
 		}
@@ -494,6 +551,58 @@ main(int argc, char **argv)
 			close(perf_fd);
 		}
 		report("ioctl_perf_event_enable", ok, errno);
+	}
+
+	/* Eight indefinite waits pin all workers. Sliced waits must yield so a
+	 * ninth notification and concurrent native file syscalls complete. */
+	{
+		enum { WAITER_COUNT = 8, FP_THREADS = 4 };
+		pthread_t waiters[WAITER_COUNT], fp[FP_THREADS];
+		indefinite_wait_epfd =
+			(int)raw_syscall(__NR_epoll_create1, 0, 0, 0, 0, 0, 0);
+		int wakefd = eventfd(0, EFD_CLOEXEC);
+		int yield_ok =
+			indefinite_wait_epfd >= 0 && wakefd >= 0 &&
+			!epoll_ctl(indefinite_wait_epfd, EPOLL_CTL_ADD, wakefd,
+				   &(struct epoll_event){
+					   .events = EPOLLIN,
+					   .data.fd = wakefd,
+				   });
+		int nwait = yield_ok ? spawn_threads(waiters, WAITER_COUNT,
+						    indefinite_waiter, NULL)
+				     : 0;
+		int nfp = nwait == WAITER_COUNT
+				 ? spawn_threads(fp, FP_THREADS,
+						 passthrough_worker, NULL)
+				 : 0;
+		int fp_ok = nfp == FP_THREADS && join_threads(fp, nfp);
+		if (nwait == WAITER_COUNT) {
+			usleep(300 * 1000); /* let every waiter pin a worker */
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			int ninth_fd = bpf_map_create(BPF_MAP_TYPE_HASH,
+						     sizeof(uint32_t),
+						     sizeof(uint64_t), 4);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+					  (t1.tv_nsec - t0.tv_nsec) / 1000000;
+			yield_ok = ninth_fd >= 0 && elapsed_ms < 10000;
+			if (ninth_fd >= 0)
+				close(ninth_fd);
+		} else {
+			yield_ok = 0;
+		}
+		indefinite_wait_stop = 1;
+		if (wakefd >= 0) {
+			(void)write(wakefd, &(uint64_t){ 1 }, sizeof(uint64_t));
+			close(wakefd);
+		}
+		if (indefinite_wait_epfd >= 0)
+			raw_syscall(__NR_close, indefinite_wait_epfd, 0, 0, 0,
+				    0, 0);
+		yield_ok = join_threads(waiters, nwait) && yield_ok;
+		report("epoll_waiter_yield", yield_ok, errno);
+		report("native_passthrough_workers", fp_ok, errno);
 	}
 
 	close(pipefds[0]);

@@ -234,6 +234,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       test/assets/seccomp_fastpath_helper.c)
     set_property(TARGET bpftime-seccomp-fastpath-test-helper
                  PROPERTY C_STANDARD 11)
+    target_link_libraries(bpftime-seccomp-fastpath-test-helper PRIVATE pthread)
     set(_rootless_custom_helper_expr "$<TARGET_FILE:bpftime-rootless-custom-start-helper>")
     set(_rootless_normal_helper_expr "$<TARGET_FILE:bpftime-rootless-normal-start-helper>")
     set(_seccomp_fastpath_helper_expr "$<TARGET_FILE:bpftime-seccomp-fastpath-test-helper>")
