@@ -6,7 +6,7 @@
 #ifndef _FIX_HASHMAP_HPP
 #define _FIX_HASHMAP_HPP
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <bpf_map/bpftime_hash_map.hpp>
+#include <bpf_map/userspace/hash_table.hpp>
 #include <bpf_map/map_common_def.hpp>
 
 namespace bpftime
@@ -20,7 +20,7 @@ struct per_cpu_hash_tag {
 // Lru=true the LRU variants; per-cpu instances store an 8-byte slice per
 // CPU. Lookups are lock-free; writes take striped recovering mutexes.
 template <bool Lru> class basic_hash_map_impl {
-	basic_bpftime_hash_map<Lru> map_impl;
+	basic_hash_table<Lru> map_impl;
 	uint32_t _value_size;
 	// Zero for plain hashes; also the per-cpu mode flag.
 	uint32_t ncpu = 0;
@@ -80,9 +80,9 @@ using hash_map_impl = basic_hash_map_impl<false>;
 using lru_hash_map_impl = basic_hash_map_impl<true>;
 
 // BPF_MAP_TYPE_HASH_OF_MAPS: 4-byte inner map ids in a preallocated
-// bpftime_hash_map (lock-free lookups, no Boost node allocation).
+// hash_table (lock-free lookups, no Boost node allocation).
 class hash_map_of_maps_impl {
-	bpftime_hash_map map_impl;
+	hash_table map_impl;
 
     public:
 	static constexpr bool should_lock = false;

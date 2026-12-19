@@ -99,58 +99,15 @@ namespace bpftime
 // initial-exec TLS avoids __tls_get_addr under libc allocator locks.
 static thread_local int32_t current_thread_lookup_val = 0;
 
-array_map_impl::array_map_impl(
-	boost::interprocess::managed_shared_memory &memory,
-	uint32_t value_size, uint32_t max_entries)
-	: data(size_t(value_size) * max_entries,
-	       memory.get_segment_manager()),
-	  _value_size(value_size), _max_entries(max_entries),
-	  kind(array_map_kind::PLAIN)
-{
-}
-
-array_map_impl::array_map_impl(
-	boost::interprocess::managed_shared_memory &memory,
-	uint32_t value_size, uint32_t max_entries, uint32_t cpus,
-	uint32_t slots)
-	: data(memory.get_segment_manager()), _value_size(value_size),
-	  _max_entries(max_entries), ncpu(cpus),
-	  slot_count(slots > cpus ? slots : cpus),
-	  kind(array_map_kind::PER_CPU)
-{
-	data.resize(size_t(_max_entries) * slot_count * stride());
-}
-
-array_map_impl::array_map_impl(
-	array_map_kind k, boost::interprocess::managed_shared_memory &memory,
-	uint32_t max_entries)
-	: data(size_t(max_entries) * sizeof(int32_t),
-	       memory.get_segment_manager()),
-	  _value_size(sizeof(int32_t)), _max_entries(max_entries), kind(k)
-{
-	// Map-of-maps relies on 0 meaning empty; fd arrays prefill with -1.
-	if (k == array_map_kind::PERF_EVENT ||
-	    k == array_map_kind::PROG_ARRAY)
-		std::fill(reinterpret_cast<int32_t *>(data.data()),
-			  reinterpret_cast<int32_t *>(data.data() +
-						       data.size()),
-			  INVALID_ENTRY);
-}
-
-void *array_map_impl::get_raw_data() const
-{
-	return (void *)data.data();
-}
-
 void *array_map_impl::elem_lookup(const void *key, int *err_out)
 {
 	// Fast path: BPF_MAP_TYPE_ARRAY is the common case. The fd-backed and
 	// per-cpu kinds below take their own slower dispatch.
-	if (kind == array_map_kind::PLAIN) {
+	if (kind == array_map_kind::PLAIN) [[likely]] {
 		uint32_t key_val = *(const uint32_t *)key;
-		if (key_val >= _max_entries)
+		if (key_val >= table.max_entries())
 			return nullptr;
-		return slot(key_val);
+		return table.slot(key_val);
 	}
 	return elem_lookup_slow(key, err_out);
 }
@@ -165,30 +122,30 @@ array_map_impl::elem_lookup_slow(const void *key, int *err_out)
 				*err_out = -ENOENT;
 			return nullptr;
 		}
-		if (cpu < 0 || cpu >= (int)slot_count) {
+		if (cpu < 0 || cpu >= (int)table.slot_count()) {
 			if (err_out)
 				*err_out = -EINVAL;
 			return nullptr;
 		}
 		uint32_t key_val = *(const uint32_t *)key;
-		if (key_val >= _max_entries) {
+		if (key_val >= table.max_entries()) {
 			if (err_out)
 				*err_out = -ENOENT;
 			return nullptr;
 		}
-		return per_cpu_slot(key_val, cpu);
+		return table.per_cpu_slot(key_val, cpu);
 	}
 	int32_t k = *(const int32_t *)key;
 	if (kind == array_map_kind::PERF_EVENT ||
 	    kind == array_map_kind::PROG_ARRAY) {
-		if (k < 0 || (size_t)k >= _max_entries) {
+		if (k < 0 || (size_t)k >= table.max_entries()) {
 			if (err_out)
 				*err_out = -EINVAL;
 			return nullptr;
 		}
 		if (kind == array_map_kind::PERF_EVENT)
-			return slot(k);
-		int32_t value = *(int32_t *)slot(k);
+			return table.slot(k);
+		int32_t value = table.read_id(k);
 		if (value == INVALID_ENTRY) {
 			if (err_out)
 				*err_out = -ENOENT;
@@ -225,18 +182,17 @@ array_map_impl::elem_lookup_slow(const void *key, int *err_out)
 	// Only MAP_OF_MAPS reaches this tail: PLAIN is the caller's fast path
 	// and the per-cpu/fd kinds already returned.
 	uint32_t key_val = *(const uint32_t *)key;
-	if (key_val >= _max_entries)
+	if (key_val >= table.max_entries())
 		return nullptr;
-	return (void *)((uint64_t) *
-			reinterpret_cast<int *>(slot(key_val)));
+	return (void *)((uint64_t)table.read_id(key_val));
 }
 
 void *array_map_impl::elem_lookup_on_cpu(const void *key, uint32_t cpu)
 {
-	if (key == nullptr || *(const uint32_t *)key >= _max_entries ||
-	    cpu >= ncpu)
+	if (key == nullptr || *(const uint32_t *)key >= table.max_entries() ||
+	    cpu >= table.ncpu())
 		return nullptr;
-	return per_cpu_slot(*(const uint32_t *)key, cpu);
+	return table.per_cpu_slot(*(const uint32_t *)key, cpu);
 }
 
 void *array_map_impl::elem_lookup_userspace(const void *key)
@@ -244,18 +200,18 @@ void *array_map_impl::elem_lookup_userspace(const void *key)
 	if (key == nullptr)
 		return nullptr;
 	uint32_t key_val = *(const uint32_t *)key;
-	if (key_val >= _max_entries)
+	if (key_val >= table.max_entries())
 		return nullptr;
 	if (kind == array_map_kind::MAP_OF_MAPS) {
 		// Inner map fds never resolve to 0/1/2, so 0 means empty.
-		int *stored = reinterpret_cast<int *>(slot(key_val));
+		int *stored = reinterpret_cast<int *>(table.slot(key_val));
 		if (*stored == 0)
 			return nullptr;
 		return stored;
 	}
 	if (kind != array_map_kind::PER_CPU)
-		return slot(key_val);
-	return per_cpu_slot(key_val, 0);
+		return table.slot(key_val);
+	return table.per_cpu_slot(key_val, 0);
 }
 
 long array_map_impl::elem_update(const void *key, const void *value,
@@ -265,11 +221,11 @@ long array_map_impl::elem_update(const void *key, const void *value,
 	if (kind == array_map_kind::PERF_EVENT ||
 	    kind == array_map_kind::PROG_ARRAY) {
 		k = *(const int32_t *)key;
-		if (k < 0 || (size_t)k >= _max_entries)
+		if (k < 0 || (size_t)k >= table.max_entries())
 			return -EINVAL;
 	}
 	if (kind == array_map_kind::PERF_EVENT) {
-		__atomic_store_n(reinterpret_cast<int32_t *>(slot(k)),
+		__atomic_store_n(reinterpret_cast<int32_t *>(table.slot(k)),
 				 *(const int32_t *)value,
 				 __ATOMIC_RELEASE);
 		return 0;
@@ -277,7 +233,7 @@ long array_map_impl::elem_update(const void *key, const void *value,
 	if (kind == array_map_kind::PROG_ARRAY) {
 		int32_t v = *(const int32_t *)value;
 		if (bpftime_is_prog_fd(v)) {
-			*(int32_t *)slot(k) = encode_userspace_prog_fd(v);
+			table.write_id(k, encode_userspace_prog_fd(v));
 			shm_holder.global_shared_memory
 				.bump_async_prog_array_gen();
 			SPDLOG_DEBUG(
@@ -295,7 +251,7 @@ long array_map_impl::elem_update(const void *key, const void *value,
 				v, err);
 			return err;
 		}
-		*(int32_t *)slot(k) = info.id;
+		table.write_id(k, info.id);
 		shm_holder.global_shared_memory.bump_async_prog_array_gen();
 		SPDLOG_DEBUG(
 			"prog array: update slot {} to prog fd {}, id {}", k, v,
@@ -311,17 +267,17 @@ long array_map_impl::elem_update(const void *key, const void *value,
 		int cpu = my_sched_getcpu();
 		if (key == nullptr)
 			return -ENOENT;
-		if (cpu < 0 || cpu >= (int)slot_count)
+		if (cpu < 0 || cpu >= (int)table.slot_count())
 			return -EINVAL;
 		uint32_t key_val = *(const uint32_t *)key;
-		if (key_val < _max_entries &&
+		if (key_val < table.max_entries() &&
 		    (flags & 0xFFFFFFFFULL) == BPF_NOEXIST)
 			return -EEXIST;
-		if (key_val >= _max_entries)
+		if (key_val >= table.max_entries())
 			return -E2BIG;
 		std::copy((const uint8_t *)value,
-			  (const uint8_t *)value + _value_size,
-			  per_cpu_slot(key_val, cpu));
+			  (const uint8_t *)value + table.value_size(),
+			  table.per_cpu_slot(key_val, cpu));
 		return 0;
 	}
 	// Kernel bpf_fd_array_map_update_elem accepts BPF_ANY only.
@@ -330,13 +286,14 @@ long array_map_impl::elem_update(const void *key, const void *value,
 	if (unlikely(!check_update_flags(flags)))
 		return -EINVAL;
 	uint32_t key_val = *(const uint32_t *)key;
-	if (unlikely(key_val < _max_entries &&
+	if (unlikely(key_val < table.max_entries() &&
 		     (flags & 0xFFFFFFFFULL) == BPF_NOEXIST))
 		return -EEXIST;
-	if (unlikely(key_val >= _max_entries))
+	if (unlikely(key_val >= table.max_entries()))
 		return -E2BIG;
 	std::copy((const uint8_t *)value,
-		  (const uint8_t *)value + _value_size, slot(key_val));
+		  (const uint8_t *)value + table.value_size(),
+		  table.slot(key_val));
 	return 0;
 }
 
@@ -349,29 +306,30 @@ long array_map_impl::elem_update_userspace(const void *key,
 	if (key == nullptr)
 		return -ENOENT;
 	uint32_t key_val = *(const uint32_t *)key;
-	if (key_val < _max_entries &&
+	if (key_val < table.max_entries() &&
 	    (flags & 0xFFFFFFFFULL) == BPF_NOEXIST)
 		return -EEXIST;
-	if (key_val >= _max_entries)
+	if (key_val >= table.max_entries())
 		return -E2BIG;
 	std::copy((const uint8_t *)value,
-		  (const uint8_t *)value + size_t(ncpu) * stride(),
-		  per_cpu_slot(key_val, 0));
+		  (const uint8_t *)value +
+			  size_t(table.ncpu()) * table.stride(),
+		  table.per_cpu_slot(key_val, 0));
 	return 0;
 }
 
 long array_map_impl::elem_delete(const void *key)
 {
 	int32_t k = *(const int32_t *)key;
-	if (k < 0 || (size_t)k >= _max_entries)
+	if (k < 0 || (size_t)k >= table.max_entries())
 		return -EINVAL;
 	if (kind == array_map_kind::PERF_EVENT) {
-		__atomic_store_n(reinterpret_cast<int32_t *>(slot(k)),
+		__atomic_store_n(reinterpret_cast<int32_t *>(table.slot(k)),
 				 INVALID_ENTRY, __ATOMIC_RELEASE);
 		return 0;
 	}
 	if (kind == array_map_kind::PROG_ARRAY) {
-		*(int32_t *)slot(k) = INVALID_ENTRY;
+		table.write_id(k, INVALID_ENTRY);
 		shm_holder.global_shared_memory.bump_async_prog_array_gen();
 		return 0;
 	}
@@ -385,11 +343,11 @@ int array_map_impl::map_get_next_key(const void *key, void *next_key)
 	uint32_t index = key != nullptr ? *(const uint32_t *)key :
 					  UINT32_MAX;
 	uint32_t *out = (uint32_t *)next_key;
-	if (index >= _max_entries) {
+	if (index >= table.max_entries()) {
 		*out = 0;
 		return 0;
 	}
-	if (index == _max_entries - 1)
+	if (index == table.max_entries() - 1)
 		return -ENOENT;
 	*out = index + 1;
 	return 0;

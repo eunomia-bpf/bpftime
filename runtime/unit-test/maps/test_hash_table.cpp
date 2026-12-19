@@ -17,21 +17,21 @@
 #include <algorithm>
 #include <random>
 #include <map>
-#include <bpf_map/bpftime_hash_map.hpp>
+#include <bpf_map/userspace/hash_table.hpp>
 
 using namespace boost::interprocess;
 using namespace bpftime;
 
-TEST_CASE("bpftime_hash_map basic operations", "[bpftime_hash_map]")
+TEST_CASE("hash_table basic operations", "[hash_table]")
 {
-	const test_shm_name shm_name("bpftime_hash_map_test");
+	const test_shm_name shm_name("hash_table_test");
 	managed_shared_memory segment(open_or_create, shm_name, 65536);
 
 	size_t num_buckets = 10;
 	size_t key_size = 4; // Example key size
 	size_t value_size = 8; // Example value size
 
-	bpftime_hash_map map(segment, num_buckets, key_size, value_size);
+	hash_table map(segment, num_buckets, key_size, value_size);
 
 	SECTION("Delete preserves a colliding probe chain")
 	{
@@ -103,8 +103,8 @@ TEST_CASE("bpftime_hash_map basic operations", "[bpftime_hash_map]")
 #if defined(__linux__)
 #include <sys/wait.h>
 
-TEST_CASE("bpftime_hash_map recovers stripe after child dies mid-upsert or mid-erase",
-	  "[bpftime_hash_map][dead_owner]")
+TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
+	  "[hash_table][dead_owner]")
 {
 	const std::string shm_name =
 		"bpftime_hmap_recover_" + std::to_string(getpid());
@@ -113,7 +113,7 @@ TEST_CASE("bpftime_hash_map recovers stripe after child dies mid-upsert or mid-e
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
-	auto *map = segment.construct<bpftime_hash_map>("hmap")(
+	auto *map = segment.construct<hash_table>("hmap")(
 		segment, 4, sizeof(uint32_t), val_sz);
 	REQUIRE(map != nullptr);
 
