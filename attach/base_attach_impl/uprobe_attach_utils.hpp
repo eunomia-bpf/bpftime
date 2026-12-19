@@ -81,9 +81,9 @@ namespace bpftime
 {
 namespace attach
 {
-namespace
+namespace detail
 {
-bool same_file(const std::string &a, const std::string &b)
+inline bool same_file(const std::string &a, const std::string &b)
 {
 	if (a == b)
 		return true;
@@ -92,7 +92,7 @@ bool same_file(const std::string &a, const std::string &b)
 	return !ec && eq;
 }
 
-std::string basename_of(const std::string &path)
+inline std::string basename_of(const std::string &path)
 {
 	auto pos = path.find_last_of('/');
 	return pos == std::string::npos ? path : path.substr(pos + 1);
@@ -100,7 +100,8 @@ std::string basename_of(const std::string &path)
 
 // Whether a mapped path is the wanted module or, when the spec gives a bare
 // file name, the same base name (e.g. "libc.so.6").
-bool module_path_matches(const std::string &mapped, const std::string &wanted)
+inline bool module_path_matches(const std::string &mapped,
+				const std::string &wanted)
 {
 	if (same_file(mapped, wanted))
 		return true;
@@ -119,7 +120,7 @@ struct loaded_module {
 // Walk every loaded ELF object. dlpi_addr is the load bias (link-time vaddr
 // subtracted from the runtime address); base is the runtime address
 // corresponding to file offset 0, derived from PT_LOAD headers.
-std::vector<loaded_module> enumerate_modules()
+inline std::vector<loaded_module> enumerate_modules()
 {
 	std::vector<loaded_module> result;
 	dl_iterate_phdr(
@@ -154,7 +155,7 @@ std::vector<loaded_module> enumerate_modules()
 	return result;
 }
 
-bool module_matches(const loaded_module &m, const std::string &wanted)
+inline bool module_matches(const loaded_module &m, const std::string &wanted)
 {
 	if (wanted.empty())
 		return false;
@@ -164,7 +165,7 @@ bool module_matches(const loaded_module &m, const std::string &wanted)
 // Scan SHT_SYMTAB and SHT_DYNSYM of the ELF file backing `m` for a function
 // symbol called `name`. Returns the runtime address (load_bias + st_value)
 // or nullptr.
-void *lookup_symbol_in_file(const loaded_module &m, const char *name)
+inline void *lookup_symbol_in_file(const loaded_module &m, const char *name)
 {
 	int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
@@ -228,7 +229,7 @@ void *lookup_symbol_in_file(const loaded_module &m, const char *name)
 }
 
 // Normalize an empty spec to the main executable path.
-std::string target_module_path(std::string_view module_name)
+inline std::string target_module_path(std::string_view module_name)
 {
 	return module_name.empty() ? proc_maps::get_executable_path() :
 				     std::string(module_name);
@@ -261,18 +262,18 @@ void visit_module_ranges(const std::string &wanted, F &&visit)
 	free(line);
 	fclose(maps);
 }
-} // namespace
+} // namespace detail
 
 inline void *get_module_base_addr(const char *module_name)
 {
 	std::string wanted = module_name ? module_name : "";
-	auto modules = enumerate_modules();
+	auto modules = detail::enumerate_modules();
 	if (modules.empty())
 		return nullptr;
-	if (wanted.empty() || same_file(wanted, modules[0].path))
+	if (wanted.empty() || detail::same_file(wanted, modules[0].path))
 		return (void *)modules[0].base;
 	for (const auto &m : modules) {
-		if (module_matches(m, wanted))
+		if (detail::module_matches(m, wanted))
 			return (void *)m.base;
 	}
 	return nullptr;
@@ -323,10 +324,10 @@ inline void *find_function_addr_by_name(const char *name)
 		return nullptr;
 	if (void *p = dlsym(RTLD_DEFAULT, name); p)
 		return p;
-	for (const auto &m : enumerate_modules()) {
+	for (const auto &m : detail::enumerate_modules()) {
 		if (m.path.empty())
 			continue;
-		if (void *p = lookup_symbol_in_file(m, name); p)
+		if (void *p = detail::lookup_symbol_in_file(m, name); p)
 			return p;
 	}
 	return nullptr;
@@ -349,10 +350,10 @@ inline void *find_module_export_by_name(const char *module_name,
 
 inline uintptr_t module_mapped_extent(std::string_view module_name)
 {
-	const std::string wanted = target_module_path(module_name);
+	const std::string wanted = detail::target_module_path(module_name);
 	uintptr_t begin = UINTPTR_MAX;
 	uintptr_t end = 0;
-	visit_module_ranges(wanted, [&](uintptr_t lo, uintptr_t hi) {
+	detail::visit_module_ranges(wanted, [&](uintptr_t lo, uintptr_t hi) {
 		begin = std::min(begin, lo);
 		end = std::max(end, hi);
 	});
@@ -362,9 +363,9 @@ inline uintptr_t module_mapped_extent(std::string_view module_name)
 inline bool module_contains_address(std::string_view module_name,
 				    uintptr_t address)
 {
-	const std::string wanted = target_module_path(module_name);
+	const std::string wanted = detail::target_module_path(module_name);
 	bool found = false;
-	visit_module_ranges(wanted, [&](uintptr_t lo, uintptr_t hi) {
+	detail::visit_module_ranges(wanted, [&](uintptr_t lo, uintptr_t hi) {
 		if (address >= lo && address < hi)
 			found = true;
 	});
