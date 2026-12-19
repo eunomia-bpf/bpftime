@@ -128,10 +128,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../../syscall-server/syscall_server_utils.cpp
         ../../syscall-server/syscall_context.cpp
-        ../../syscall-server/rootless_map_files.cpp
-        ../../syscall-server/seccomp_raw_syscall.cpp)
+        ../../syscall-server/rootless_map_files.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl ${CMAKE_DL_LIBS})
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE

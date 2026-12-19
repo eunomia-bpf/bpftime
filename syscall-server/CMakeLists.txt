@@ -6,15 +6,14 @@ project(
 
 # Rootless seccomp USER_NOTIF capture is built into this existing shared object.
 # The notifier and the rootless __libc_start_main entry are frida/capstone-free
-# and call only the local dispatch_syscall; the attach library is linked solely
-# for the #815 tracefs id synthesis path, not for seccomp capture.
+# and call only the local dispatch_syscall. The only attach/ dependency is the
+# Frida/Capstone-free perf_event_attach_impl (perf sampling + raw syscalls).
 add_library(bpftime-syscall-server SHARED
     local_epoll.cpp
     syscall_context.cpp
     syscall_server_main.cpp
     syscall_server_utils.cpp
     seccomp_notifier.cpp
-    seccomp_raw_syscall.cpp
     rootless_map_files.cpp
     rootless_agent_entry.cpp
 )
@@ -35,16 +34,15 @@ endif()
 
 target_link_libraries(bpftime-syscall-server PUBLIC
     runtime
+    bpftime_perf_event_attach_impl
     -lpthread
     -lm
     -ldl
     spdlog::spdlog)
 
-# ARCHITECTURE INVARIANT (enforced below): bpftime-syscall-server must never
-# link or include any attach/ library (which may pull frida/capstone) and must
-# never reference frida/capstone itself. Rootless tracepoint id synthesis is
-# implemented locally in syscall_server_utils.cpp using only the runtime-level
-# generated syscall name->number table (the syscall_id_table target).
+# ARCHITECTURE INVARIANT (enforced below): never link/include a
+# Frida/Capstone-bearing attach/ library or reference frida/capstone. The one
+# allowed attach dependency is bpftime_perf_event_attach_impl (bare-name include).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_dependencies(bpftime-syscall-server syscall_id_table)
     target_include_directories(bpftime-syscall-server PRIVATE
@@ -80,6 +78,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     ${CMAKE_CURRENT_SOURCE_DIR}
     "../runtime/include"
     ${SPDLOG_INCLUDE}
+    ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
     Catch2::Catch2WithMain spdlog::spdlog)
@@ -88,21 +87,20 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
 endif()
 
-# Rootless map_files resolution: pure fallback/validation logic plus a live
+# Rootless map_files resolution: fallback/validation logic plus a live
 # /proc/<pid>/map_files range exercised without CAP_SYS_ADMIN. Links the real
-# raw-syscall implementation instead of the --wrap seams used above.
+# raw-syscall archive instead of the --wrap seams used above.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(bpftime_rootless_map_files_tests
       test/test_rootless_map_files.cpp
-      rootless_map_files.cpp
-      seccomp_raw_syscall.cpp)
+      rootless_map_files.cpp)
   target_include_directories(bpftime_rootless_map_files_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     "../runtime/include"
     ${SPDLOG_INCLUDE}
   )
   target_link_libraries(bpftime_rootless_map_files_tests PRIVATE
-      Catch2::Catch2WithMain spdlog::spdlog)
+      bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
   add_test(NAME bpftime_rootless_map_files_tests
            COMMAND bpftime_rootless_map_files_tests)
 endif()
@@ -130,12 +128,11 @@ if(${BPFTIME_ENABLE_ROCM_ATTACH})
 endif()
 
 # ---------------------------------------------------------------------------
-# Architecture guard: fail the build at configure time if the self-contained
-# syscall server ever grows an attach/ or frida/capstone dependency again.
-# This is a hard assertion, not a convention: it greps the actual sources and
-# the link line of this target, so re-introducing the coupling cannot silently
-# pass CI. The seccomp failure test (test/) is excluded: it intentionally
-# #includes seccomp_notifier.cpp standalone with --wrap seams.
+# Architecture guard: fail configure if the syscall server regains a
+# Frida/Capstone-bearing attach/ dependency. It greps the actual sources.
+# bpftime_perf_event_attach_impl is the one allowed target and its headers are
+# bare-name includes, so any attach target name or attach/ include path in a
+# source is a violation. The seccomp failure test (test/) is excluded.
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   file(GLOB _syscall_server_sources
@@ -147,9 +144,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # are real code dependencies (include directives, CMake target names and
   # C symbols); documentation comments that only mention the words are fine.
   # seccomp_tracer.hpp lives in this same syscall-server/ directory and is a
-  # legitimate local include, so it is NOT forbidden. Only cross-directory
-  # includes into attach/, attach CMake targets and frida/capstone C symbols
-  # are violations.
+  # legitimate local include, so it is NOT forbidden. Cross-directory
+  # includes into attach/, Frida/Capstone-bearing attach CMake targets and
+  # frida/capstone C symbols are violations.
   set(_forbidden_substrings
       "bpftime_syscall_trace_attach_impl"
       "bpftime_frida_uprobe_attach_impl"
