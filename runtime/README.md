@@ -268,15 +268,34 @@ shared libraries to `getcpu@GLIBC_2.29` and returns zero on failure.
 
 ## Synthetic task helpers
 
-`bpf_get_current_task` and `bpf_get_current_task_btf` return a zero-filled,
-per-thread userspace allocation, not a kernel task snapshot. The first call
-reads the host BTF at `/sys/kernel/btf/vmlinux` to size it for `task_struct`;
-without usable BTF, it reserves 64 KiB per calling thread, several times the
-size of current kernel task structures. This one-time BTF read and allocation
-can add latency to the first helper call. Storage is released at thread exit.
-`BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` optionally writes the userspace thread
-pointer at a byte offset, provided the whole pointer fits in that storage.
-`bpf_seq_write` is registered but returns `-EOPNOTSUPP` in userspace.
+`bpf_get_current_task` and `bpf_get_current_task_btf` return a pointer to a
+fixed per-thread task region inside the calling thread's `bpftime_thread_ctx`
+slot, with the no-BTF layout defined by the 128-byte `bpftime_task_struct` in
+`runtime/include/bpftime_thread_ctx.hpp`. Each thread owns one slot of a
+pre-zeroed 4,096-slot demand-paged `.bss` pool; the task region is 64 KiB per
+slot (the same envelope the previous heap allocation used), so the deepest
+host `task_struct` field we write still fits
+(`runtime/src/bpftime_thread_ctx.cpp`). The pool is zero on disk and lazily
+paged, and free
+of `mmap`, heap allocation, and hot-path locks. The first call binds through
+one `pthread_key`; a lock-free ABA-tagged freelist returns the slot zeroed on
+thread exit, and exhaustion fails open with a `0` return. An independent
+static-TLS reentrancy guard stays outside the pool.
+
+The BTF decision is one shared function,
+`bpftime_resolve_current_task_btf_layout()`, used by both the syscall server
+and the runtime. It reads `/sys/kernel/btf/vmlinux` through raw syscalls and
+parses it in memory, selecting the host layout only when the file is readable,
+parses, and every written offset fits inside the 64 KiB slot. The syscall
+server passes the host BTF through when that decision selects it and otherwise
+serves a synthetic BTF whose `task_struct` matches `bpftime_task_struct`
+byte-for-byte; the runtime writes `pid`/`tgid` and the thread pointer
+(`thread.fsbase` on x86-64, `thread.uw.tp_value` on arm64) at that same
+decision's offsets inside the fixed slot, so the advertised BTF always matches
+the bytes a BPF consumer reads. `BPFTIME_BTF_PATH` keeps its existing explicit
+override, and `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` may relocate only the
+thread-pointer slot without changing which BTF is served. `bpf_seq_write` is
+registered but returns `-EOPNOTSUPP` in userspace.
 
 ## Host memory access safety (probe read/write backends)
 

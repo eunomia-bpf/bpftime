@@ -22,7 +22,6 @@
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
-#include "bpf/btf.h"
 #include "bpf/libbpf.h"
 #include "bpf/libbpf_common.h"
 #endif
@@ -48,6 +47,7 @@
 #include <sys/stat.h>
 #include "bpftime.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_thread_ctx.hpp"
 #include "bpftime_internal.h"
 #include <vector>
 #include <utility>
@@ -355,19 +355,16 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 #endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-static __thread const void *bpftime_current_synthetic_task_base
-	__attribute__((tls_model("initial-exec"))) = nullptr;
-static __thread size_t bpftime_current_synthetic_task_size
-	__attribute__((tls_model("initial-exec"))) = 0;
-
+// True while [addr, addr + size) is inside this thread's fixed task region.
 static inline bool is_current_synthetic_task_range(uintptr_t addr,
 						   size_t size) noexcept
 {
-	const auto base = reinterpret_cast<uintptr_t>(
-		bpftime_current_synthetic_task_base);
-	const size_t len = bpftime_current_synthetic_task_size;
-	return base != 0 && addr >= base && size <= len &&
-	       (addr - base) <= (len - size);
+	const auto *ctx = bpftime::current_thread_ctx_if_present();
+	if (ctx == nullptr)
+		return false;
+	const auto base = reinterpret_cast<uintptr_t>(ctx->task.task_bytes);
+	return size <= bpftime::kTaskStorageSize && addr >= base &&
+	       (addr - base) <= (bpftime::kTaskStorageSize - size);
 }
 #endif
 
@@ -811,139 +808,14 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 #endif
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
-	defined(BPFTIME_BUILD_WITH_LIBBPF)
-// Byte offset of member `name` in struct/union `type_id`, looking through
-// anonymous members. On success *member_type is the member's resolved type.
-// Read the BTF UAPI fields directly instead of libbpf's static inline
-// accessors in bpf/btf.h: those calls make GCC record the ExternalProject
-// build-tree header (build/libbpf/bpf/btf.h) in this TU's gcno, while the
-// integrated-test jobs only receive the gcno/gcda artifacts; lcov 2.x then
-// aborts coverage capture because the header is absent there.
-static long btf_member_offset(const struct btf *btf, int type_id,
-			      const char *name, int *member_type)
-{
-	const struct btf_type *type = btf__type_by_id(btf, type_id);
-	if (type == nullptr ||
-	    (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT &&
-	     BTF_INFO_KIND(type->info) != BTF_KIND_UNION))
-		return -1;
-	const struct btf_member *member =
-		(const struct btf_member *)(type + 1);
-	const uint32_t member_count = BTF_INFO_VLEN(type->info);
-	for (uint32_t i = 0; i < member_count; i++, member++) {
-		const uint32_t bit_offset =
-			BTF_INFO_KFLAG(type->info) ?
-				BTF_MEMBER_BIT_OFFSET(member->offset) :
-				member->offset;
-		const long offset = (long)(bit_offset / 8);
-		const int resolved = btf__resolve_type(btf, member->type);
-		const char *member_name =
-			btf__name_by_offset(btf, member->name_off);
-		if (member_name != nullptr && member_name[0] != '\0') {
-			if (strcmp(member_name, name) != 0)
-				continue;
-			*member_type = resolved;
-			return offset;
-		}
-		const long inner =
-			btf_member_offset(btf, resolved, name, member_type);
-		if (inner >= 0)
-			return offset + inner;
-	}
-	return -1;
-}
-#endif
-
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-struct task_struct_layout {
-	size_t size = 64 * 1024;
-	long tpbase = -1;
-	long pid = -1;
-	long tgid = -1;
-};
-// Kernel BTF may hold several task_struct structs (empty forwards on 5.4
-// kernels), so scan every non-empty candidate instead of a name lookup.
-static const task_struct_layout &resolve_task_layout()
-{
-	static const task_struct_layout layout = []() {
-		task_struct_layout result;
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-		struct btf *btf = btf__parse_raw("/sys/kernel/btf/vmlinux");
-		if (btf != nullptr && libbpf_get_error(btf) == 0) {
-#if defined(__x86_64__)
-			const char *path[] = { "thread", "fsbase" };
-#else
-			const char *path[] = { "thread", "uw", "tp_value" };
-#endif
-			for (__u32 id = 1; id < btf__type_cnt(btf); id++) {
-				const struct btf_type *type =
-					btf__type_by_id(btf, id);
-				if (type == nullptr ||
-				    BTF_INFO_KIND(type->info) !=
-					    BTF_KIND_STRUCT ||
-				    BTF_INFO_VLEN(type->info) == 0)
-					continue;
-				const char *name =
-					btf__name_by_offset(btf, type->name_off);
-				if (name == nullptr ||
-				    strcmp(name, "task_struct") != 0)
-					continue;
-				int64_t size = btf__resolve_size(btf, (int)id);
-				if (size >= (int64_t)sizeof(void *))
-					result.size = (size_t)size;
-				result.pid = result.tgid = -1;
-				for (auto field :
-				     { std::pair{ "pid", &result.pid },
-				       std::pair{ "tgid", &result.tgid } }) {
-					int member_type = 0;
-					long offset =
-						btf_member_offset(btf, id,
-								  field.first,
-								  &member_type);
-					if (offset >= 0 &&
-					    size_t(offset) <=
-						    result.size -
-							    sizeof(uint32_t) &&
-					    btf__resolve_size(btf,
-							      member_type) ==
-						    sizeof(uint32_t))
-						*field.second = offset;
-				}
-				long offset = 0;
-				int type_id = (int)id;
-				for (const char *member : path) {
-					long m = btf_member_offset(
-						btf, type_id, member,
-						&type_id);
-					if (m < 0) {
-						offset = -1;
-						break;
-					}
-					offset += m;
-				}
-				result.tpbase = offset;
-				if (offset >= 0)
-					break;
-			}
-			btf__free(btf);
-		}
-#endif
-		return result;
-	}();
-	return layout;
-}
-
+// One layout decision shared with the syscall server through
+// bpftime_resolve_current_task_btf_layout(): the offsets the BTF served for
+// /sys/kernel/btf/vmlinux advertises are exactly the offsets
+// bpftime_get_current_task() writes below.
 long bpftime_get_current_task_tpbase_offset() noexcept
 {
-	long offset = resolve_task_layout().tpbase;
-	if (offset >= 0)
-		return offset;
-#if defined(__x86_64__)
-	return 0x14d0;
-#else
-	return 0x8c0;
-#endif
+	return bpftime::bpftime_resolve_current_task_btf_layout().tpbase_off;
 }
 #endif
 
@@ -951,69 +823,29 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	// Keep the per-thread task storage on the heap through a pthread key
-	// instead of a thread_local buffer. This library can be linked into a
-	// dlopen'ed module that carries initial-exec TLS; a multi-KB thread_local
-	// would land in its static TLS block and exhaust the limited static TLS
-	// surplus ("cannot allocate memory in static TLS block").
-	// Size and thread-pointer slot of the synthetic task_struct, from kernel
-	// BTF when available so programs that read the TLS base through
-	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
-	static const auto &task_layout = resolve_task_layout();
-	static const size_t task_storage_size = task_layout.size;
-	static pthread_key_t task_key;
-	static const int task_key_status = pthread_key_create(&task_key, free);
-	if (task_key_status != 0)
-		return 0;
-	uint8_t *task = static_cast<uint8_t *>(pthread_getspecific(task_key));
-	if (task == nullptr) {
-		void *raw = nullptr;
-		if (posix_memalign(&raw, 64, task_storage_size) != 0)
-			return 0;
-		task = static_cast<uint8_t *>(raw);
-		memset(task, 0, task_storage_size);
-		if (pthread_setspecific(task_key, task) != 0) {
-			free(task);
-			return 0;
-		}
-		bpftime_current_synthetic_task_base = task;
-		bpftime_current_synthetic_task_size = task_storage_size;
+	auto *ctx = bpftime::current_thread_ctx_if_present();
+	if (ctx == nullptr)
+		ctx = bpftime::get_thread_ctx(); // cold bind or fail open
+	if (ctx == nullptr)
+		return 0; // fixed .bss slot pool exhausted: fail open
+	static const auto &layout =
+		bpftime::bpftime_resolve_current_task_btf_layout();
+	uint8_t *task = ctx->task.task_bytes;
+	// Refresh identity on every call so it stays correct after fork().
+	const uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	uint32_t pid = static_cast<uint32_t>(identity);
+	uint32_t tgid = static_cast<uint32_t>(identity >> 32);
+	memcpy(task + layout.pid_off, &pid, sizeof(pid));
+	memcpy(task + layout.tgid_off, &tgid, sizeof(tgid));
+	void *thread_pointer = __builtin_thread_pointer();
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr) {
+		thread_pointer = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(ov->fsbase));
 	}
-	static const size_t tpbase_offset = [] {
-		const auto &config = bpftime::get_agent_bootstrap_config();
-		if (config.has_system_analysis_tpbase_offset &&
-		    config.system_analysis_tpbase_offset <=
-			    task_storage_size - sizeof(void *))
-			return (size_t)config.system_analysis_tpbase_offset;
-		long resolved = bpftime_get_current_task_tpbase_offset();
-		return (size_t)resolved <=
-				       task_storage_size - sizeof(void *) ?
-			       (size_t)resolved :
-			       SIZE_MAX;
-	}();
-	// Kernel task fields and helper 14 describe the same cached host
-	// identity. Refresh copied fields after fork as well as on ordinary
-	// helper calls.
-	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
-		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-		uint32_t pid = identity, tgid = identity >> 32;
-		if (task_layout.pid >= 0)
-			memcpy(task + task_layout.pid, &pid, sizeof(pid));
-		if (task_layout.tgid >= 0)
-			memcpy(task + task_layout.tgid, &tgid, sizeof(tgid));
-	}
-	if (tpbase_offset != SIZE_MAX) {
-		void *thread_pointer = __builtin_thread_pointer();
-		if (const auto *ov = bpftime::current_perf_sample_override;
-		    ov != nullptr) {
-			thread_pointer =
-				reinterpret_cast<void *>(static_cast<uintptr_t>(
-					ov->fsbase));
-		}
-		memcpy(task + tpbase_offset, &thread_pointer,
-		       sizeof(thread_pointer));
-	}
-	return (uint64_t)(uintptr_t)task;
+	memcpy(task + layout.tpbase_off, &thread_pointer,
+	       sizeof(thread_pointer));
+	return reinterpret_cast<uint64_t>(task);
 #else
 	return 0;
 #endif

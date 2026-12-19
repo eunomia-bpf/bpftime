@@ -266,9 +266,18 @@ same pull request.
    sockets) set `O_CLOEXEC`/`SOCK_CLOEXEC`; process-local locks
    (`ctx_mutex`, `detach_mutex`, logger) must not deadlock the child after a
    multi-threaded `fork()`.
-5. **Static TLS reentrancy guard.** Uprobe/hook entrypoints use static
-   (`initial-exec`) TLS recursion guards — no dynamic TLS allocation — to
-   block hook->libc->hook recursion and signal-handler reentrancy.
+5. **Fixed `.bss` per-thread context and static TLS budget.** Add no
+   per-thread `mmap`/`malloc` or multi-KiB `thread_local` buffer in
+   `runtime/`/`attach/`. Per-thread state is one fixed `bpftime_thread_ctx`
+   slot (a 128-byte header plus a 64 KiB task region) from a single
+   pre-zeroed 4,096-slot demand-paged `.bss` pool
+   (`bpftime_thread_ctx.{hpp,cpp}`): no `mmap`, heap allocation, or hot-path
+   lock, reached through one `initial-exec` TLS pointer and recycled by one
+   `pthread_key` destructor, with an independent static-TLS recursion guard.
+   Exhaustion fails open to a null context. The synthetic 128-byte
+   `task_struct` is served as BTF only when the host `/sys/kernel/btf/vmlinux`
+   is unreadable; a readable host BTF passes through and task fields use the
+   resolved host offsets.
 6. **Strict glibc baseline and hidden visibility.** Keep injected `.so`
    binaries on a low glibc baseline (e.g. 2.17) and hide internal
    C++/Boost/spdlog/Frida symbols (`-fvisibility=hidden`) so they never

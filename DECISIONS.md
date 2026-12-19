@@ -15,6 +15,19 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: per-thread state uses a fixed-layout `.bss` `bpftime_thread_ctx` slot pool, and the synthetic BTF is only a fallback when host `/sys/kernel/btf/vmlinux` is unreadable** (#1133).
+
+  > 64k 是啥？我们有没有定义一个 thread ctx？我觉得要定义，所有数据结构布局都要预先确定？
+  > synthetic_task 需要 64k？
+  > 我们自己的合成 btf。能不能和我们自己的真实 task struct 对齐。
+  > 4096 真实生产环境够吗，一个进程可能多少个？
+  > bss 吧
+  > 策略a，立刻去做。不要太复杂。mmap 这个要不要合并了迁移过去？
+
+  - **Fixed layouts, one demand-paged `.bss` pool, zero `mmap`/malloc/lock**: the 128-byte `bpftime_task_struct` anchors the no-BTF layout with `static_assert` size/`offsetof` checks, and each thread owns one fixed `bpftime_thread_ctx` slot (a 128-byte header plus a 64 KiB task region, the same envelope the previous heap allocation used) drawn from one non-header `g_slots[4096]` array in ordinary demand-paged `.bss` (a ~256 MiB virtual reservation, zero disk footprint, only touched pages resident). The 64 KiB region reaches the deepest host `task_struct` field we write (`thread.fsbase` / `thread.uw.tp_value`) on ordinary kernels. Slots recycle through a lock-free ABA-tagged 1-based freelist and one `pthread_key` destructor; pool exhaustion fails open to a null context, and an independent static-TLS guard keeps hook -> libc -> hook reentrancy protection under fail open.
+  - **One layout decision shared by the server and the runtime**: `bpftime_resolve_current_task_btf_layout()` (in `runtime/`) is the single source of truth. It reads `/sys/kernel/btf/vmlinux` through raw syscalls (the syscall server interposes `open`/`mmap`, so a libc or libbpf file open would re-enter the redirect logic), parses it with libbpf's in-memory `btf__new()`, and returns `{use_host_btf, pid_off, tgid_off, tpbase_off}`. Host BTF is selected only when it is readable, parses, and every written offset (`pid`, `tgid`, `thread.fsbase` / arm64 `thread.uw.tp_value`) fits inside the 64 KiB slot; otherwise the result is the compile-time `bpftime_task_struct` offsets that match the synthetic BTF byte-for-byte. The syscall server passes the host BTF through or serves the synthetic blob from this exact `use_host_btf` value, and the runtime writes the task fields at this exact function's offsets, so the BTF advertised to a BPF client can never diverge from the bytes `bpftime_get_current_task()` writes. An explicit `BPFTIME_BTF_PATH` still redirects exactly as before; no new environment variable and no BTF rewriter are introduced.
+  - **Offsets resolve once, never on the hot path**: the layout is cached in a function-local static on first use (host BTF parse, else the fixed synthetic offsets, then any in-bounds `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` startup override, which relocates only the thread-pointer slot and never changes which BTF is served). `bpftime_get_current_task` only reads that cached layout; it does not call `get_agent_bootstrap_config()` per invocation, so the hot path keeps one initial-exec TLS load plus the slot writes. The unit tests parse the BTF actually served through `resolve_redirected_path()` (host pass-through and a user/mount-namespace-masked synthetic fallback) and assert that reading `pid`/`tgid` at those advertised offsets yields the live `gettid()`/`getpid()` the runtime wrote, rather than comparing the runtime against its own offsets.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
