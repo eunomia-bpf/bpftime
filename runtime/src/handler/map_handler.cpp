@@ -477,6 +477,22 @@ static uint64_t get_thread_count(const bpf_map_attr &attr)
 						 attr.gpu_thread_count;
 }
 
+// Built-in map families that moved to attach-side libraries keep their
+// built-in eligibility after the move: they are reachable without the
+// BPFTIME_ALLOW_EXTERNAL_MAPS opt-in, unlike genuine third-party map types.
+static bool is_relocated_builtin_map_type(bpf_map_type type) noexcept
+{
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
+		return true;
+	default:
+		return false;
+	}
+}
+
 int bpf_map_handler::map_init(managed_shared_memory &memory)
 {
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -764,16 +780,19 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
 	default:
-		// External backends (the kernel-user maps in
-		// attach/kernel_user_map_impl) register an allocator at
-		// startup; it stays authoritative so they keep working
-		// without BPFTIME_ALLOW_EXTERNAL_MAPS.
-		if (auto func_ptr = global_map_ops_table[(int)type].alloc_map;
-		    func_ptr) {
-			SPDLOG_INFO("registered external map type: {}",
-				    (int)type);
-			map_impl_ptr = nullptr;
-			return func_ptr(id, name.c_str(), attr);
+		// Built-in map families relocated to attach-side libraries
+		// register through the same ops table as third-party maps,
+		// but stay usable without the BPFTIME_ALLOW_EXTERNAL_MAPS
+		// opt-in. Every other external map type keeps requiring
+		// that explicit opt-in.
+		if (is_relocated_builtin_map_type(type)) {
+			if (auto func_ptr =
+				    global_map_ops_table[(int)type].alloc_map;
+			    func_ptr) {
+				map_impl_ptr = nullptr;
+				return func_ptr(id, name.c_str(), attr);
+			}
+			return -EOPNOTSUPP;
 		}
 		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
 			SPDLOG_INFO("non-builtin map type: {}", (int)type);
