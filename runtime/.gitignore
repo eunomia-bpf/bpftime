@@ -1,3 +1,5 @@
 .direnv
 /build
 *.o
+/target
+Cargo.lock

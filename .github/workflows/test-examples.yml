@@ -60,6 +60,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -99,6 +103,10 @@ jobs:
       options: --privileged
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -267,6 +275,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
