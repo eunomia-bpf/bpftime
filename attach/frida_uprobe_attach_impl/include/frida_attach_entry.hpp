@@ -13,7 +13,7 @@ namespace attach
 // id, and holds a callback provided by the user
 class frida_attach_entry {
 	int self_id;
-	frida_attach_entry_callback callback;
+	uprobe_attach_entry_callback callback;
 
 	void *function;
 
@@ -68,7 +68,7 @@ class frida_attach_entry {
 	frida_attach_entry &operator=(const frida_attach_entry &) = delete;
 	// Create this attach entry with its id, callback function, and function
 	// address to hook
-	frida_attach_entry(int id, frida_attach_entry_callback &&cb, void *function)
+	frida_attach_entry(int id, uprobe_attach_entry_callback &&cb, void *function)
 		: self_id(id), callback(cb), function(function)
 	{
 	}

@@ -1,11 +1,12 @@
 #include "trap_test_common.hpp"
-#include "trap_attach_utils.hpp"
+#include "uprobe_attach_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <trap_uprobe_attach_impl.hpp>
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using namespace bpftime::attach;
 
 extern "C" uint64_t bpftime_set_retval(uint64_t retval) noexcept;
 

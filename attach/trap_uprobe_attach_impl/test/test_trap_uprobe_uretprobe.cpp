@@ -1,5 +1,5 @@
 #include "trap_test_common.hpp"
-#include "trap_attach_utils.hpp"
+#include "uprobe_attach_utils.hpp"
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -10,6 +10,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using namespace bpftime::attach;
 
 extern "C" TRAP_TEST_TARGET uint64_t
 __trap_test_simple_add(uint64_t a, uint64_t b)

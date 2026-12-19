@@ -12,7 +12,7 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "bpf_attach_ctx.hpp"
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "frida_attach_utils.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <linux/bpf.h>
@@ -449,7 +449,7 @@ TEST_CASE(
 		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
 		[](const std::string_view &sv, int &err) {
 			std::unique_ptr<attach_private_data> data =
-				std::make_unique<frida_attach_private_data>();
+				std::make_unique<uprobe_attach_private_data>();
 			if (int e = data->initialize_from_string(sv); e < 0) {
 				err = e;
 				return std::unique_ptr<attach_private_data>();

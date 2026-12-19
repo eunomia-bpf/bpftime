@@ -15,6 +15,7 @@ extern "C" TRAP_TEST_TARGET int __trap_throw_target(int x)
 }
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using namespace bpftime::attach;
 
 // Wraps malloc so the probe sits on our symbol, not libc's.
 extern "C" TRAP_TEST_TARGET void *__trap_ss_alloc(size_t n)

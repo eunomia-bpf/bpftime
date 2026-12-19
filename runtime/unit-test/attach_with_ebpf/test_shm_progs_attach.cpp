@@ -6,7 +6,7 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_ufunc.hpp"
 #include "bpftime_shm.hpp"
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "frida_attach_utils.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "handler/handler_manager.hpp"
@@ -164,7 +164,7 @@ static void handle_sub_process()
 		std::make_unique<attach::frida_attach_impl>(),
 		[](const std::string_view &sv, int &err) {
 			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<frida_attach_private_data>();
+				std::make_unique<uprobe_attach_private_data>();
 			if (int e = priv_data->initialize_from_string(sv);
 			    e < 0) {
 				err = e;
@@ -221,7 +221,7 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 		std::make_unique<attach::frida_attach_impl>(),
 		[](const std::string_view &sv, int &err) {
 			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<frida_attach_private_data>();
+				std::make_unique<uprobe_attach_private_data>();
 			if (int e = priv_data->initialize_from_string(sv);
 			    e < 0) {
 				err = e;

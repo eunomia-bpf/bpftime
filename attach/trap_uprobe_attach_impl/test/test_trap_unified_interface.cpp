@@ -1,6 +1,6 @@
 #include "trap_test_common.hpp"
 #include "base_attach_impl.hpp"
-#include "trap_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "trap_uprobe_attach_impl.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
@@ -21,7 +21,7 @@ TEST_CASE("Trap backend: unified base_attach_impl interface")
 {
 	std::unique_ptr<base_attach_impl> man =
 		std::make_unique<trap_attach_impl>();
-	trap_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(
 			std::to_string((uint64_t)(uintptr_t)
 					       &__trap_test_unified_func)) == 0);
@@ -83,7 +83,7 @@ TEST_CASE("Trap backend: rejects foreign private data and bad attach types")
 	auto unused_cb = [](void *, size_t, uint64_t *) { return 0; };
 	REQUIRE(man.create_attach_with_ebpf_callback(unused_cb, other,
 						     ATTACH_UPROBE) == -EINVAL);
-	trap_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(
 			std::to_string((uint64_t)(uintptr_t)
 					       &__trap_test_unified_func)) == 0);

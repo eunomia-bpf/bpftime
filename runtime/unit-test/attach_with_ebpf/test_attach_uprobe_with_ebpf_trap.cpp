@@ -7,13 +7,13 @@
 #endif
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 #include "trap_uprobe_attach_impl.hpp"
-#include "trap_attach_utils.hpp"
+#include "uprobe_attach_utils.hpp"
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "helper.hpp"
 #include "bpf_attach_ctx.hpp"
-#include "trap_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "handler/handler_manager.hpp"
 #include <cstring>
 #include <cstdlib>
@@ -105,7 +105,7 @@ TEST_CASE("Test probing internal functions with the trap backend")
 	SECTION("Test probing libc functions")
 	{
 		attach::trap::trap_attach_impl man;
-		auto strdup_addr = attach::trap::find_function_addr_by_name("strdup");
+		auto strdup_addr = attach::find_function_addr_by_name("strdup");
 		REQUIRE(strdup_addr != nullptr);
 		auto uprobe_prog =
 			create_bpftime_prog("strdup_uprobe", obj.get());
@@ -246,11 +246,11 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 			bpf_attach_ctx ctx;
 			auto impl = std::make_unique<attach::trap::trap_attach_impl>();
 			auto *trap = impl.get();
-			ctx.register_attach_impl({ attach::trap::ATTACH_UPROBE }, std::move(impl),
+			ctx.register_attach_impl({ attach::ATTACH_UPROBE }, std::move(impl),
 				[target](const std::string_view &, int &err)
 					-> std::unique_ptr<attach::attach_private_data> {
 					err = 0;
-					auto data = std::make_unique<attach::trap::trap_attach_private_data>();
+					auto data = std::make_unique<attach::uprobe_attach_private_data>();
 					data->addr = (uintptr_t)target;
 					return data;
 				});
