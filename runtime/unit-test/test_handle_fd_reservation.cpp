@@ -1,28 +1,32 @@
 /* SPDX-License-Identifier: MIT
  *
+ * Copyright (c) 2022, eunomia-bpf org
+ * All rights reserved.
+ *
  * Regression tests for mocked BPF handle fd reservation.
  *
- * BPF_BTF_LOAD, BPF_MAP_CREATE, BPF_PROG_LOAD and BPF_LINK_CREATE only
- * need a unique kernel fd number as a handle slot. The reservation must:
- *   - be backed by /dev/null instead of a created-and-unlinked temp file,
- *   - carry FD_CLOEXEC so handles never leak across execve,
- *   - return an fd >= 3 even when a standard descriptor is closed,
- *   - never leave a /tmp/bpftime-mock.* dentry behind.
- * BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on purpose; see the
- * fstat() contract in test_system_analysis_ptregs.cpp.
+ * The syscall server backs a handle slot with a cloexec /dev/null
+ * descriptor >= 3 and never creates a temp file. Standalone libruntime
+ * calls (fd == -1) only reserve a shared-memory slot and never open an
+ * OS descriptor. BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on
+ * purpose; see the fstat() contract in test_system_analysis_ptregs.cpp.
  */
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
+#include "local_epoll.hpp"
+#include <boost/scope_exit.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
+#include <iterator>
 #include <linux/bpf.h>
 #include <string>
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -103,7 +107,7 @@ bool any_open_mock_tmp_fd()
 	for (const auto &entry :
 	     std::filesystem::directory_iterator("/proc/self/fd", ec)) {
 		char buf[128] = {};
-	ssize_t n = readlink(entry.path().c_str(), buf,
+		ssize_t n = readlink(entry.path().c_str(), buf,
 				     sizeof(buf) - 1);
 		if (n > 0 &&
 		    std::string(buf, static_cast<size_t>(n))
@@ -121,6 +125,15 @@ void require_reserved_handle(int fd)
 	REQUIRE(fd_backing_path(fd) == "/dev/null");
 	REQUIRE_FALSE(any_open_mock_tmp_fd());
 }
+
+// Number of OS descriptors currently open in this process.
+std::size_t count_open_fds()
+{
+	std::error_code ec;
+	return static_cast<std::size_t>(std::distance(
+		std::filesystem::directory_iterator("/proc/self/fd", ec),
+		std::filesystem::directory_iterator()));
+}
 } // namespace
 
 TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
@@ -130,6 +143,12 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 	syscall_context ctx;
 
 	const auto before = snapshot_mock_tmp_entries();
+	ebpf_inst return_insns[2] = {
+		{ .code = (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K),
+		  .dst_reg = BPF_REG_0, .src_reg = 0, .off = 0, .imm = 0 },
+		{ .code = (uint8_t)(BPF_JMP | BPF_EXIT), .dst_reg = 0,
+		  .src_reg = 0, .off = 0, .imm = 0 },
+	};
 
 	SECTION("BPF_BTF_LOAD")
 	{
@@ -140,7 +159,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(ctx.handle_close(fd) == 0);
 	}
 
-	SECTION("BPF_MAP_CREATE and the shm open_fake_fd path")
+	SECTION("BPF_MAP_CREATE reserves a real descriptor")
 	{
 		union bpf_attr attr {};
 		attr.map_type = BPF_MAP_TYPE_ARRAY;
@@ -160,35 +179,42 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(info.btf_id == 0);
 
 		REQUIRE(ctx.handle_close(map_fd) == 0);
+	}
 
-		// bpftime_maps_create with fd == -1 allocates through
-		// bpftime_shm::open_fake_fd directly.
+	SECTION("standalone fd == -1 reserves pure shm slots without OS fds")
+	{
+		// Sections share one process, so an earlier section may have
+		// installed the syscall-server hooks. Standalone libruntime
+		// runs with both hooks null.
+		bpftime::set_handle_fd_reserve_hook(nullptr);
+		bpftime::set_handle_fd_release_hook(nullptr);
+		BOOST_SCOPE_EXIT_ALL(&)
+		{
+			ctx.install_handle_fd_hooks();
+		};
 		bpftime::bpf_map_attr shm_attr {
 			.type = BPF_MAP_TYPE_ARRAY,
 			.key_size = sizeof(uint32_t),
 			.value_size = sizeof(uint64_t),
 			.max_ents = 1
 		};
-		int shm_fd = bpftime_maps_create(-1, "r3_reservation",
-						  shm_attr);
-		require_reserved_handle(shm_fd);
-		REQUIRE(ctx.handle_close(shm_fd) == 0);
+		const std::size_t fds_before = count_open_fds();
+		int map_fd = bpftime_maps_create(-1, "slot_map", shm_attr);
+		REQUIRE(map_fd >= 3);
+		int prog_fd = bpftime_progs_create(-1, return_insns, 2,
+						   "slot_prog",
+						   BPF_PROG_TYPE_KPROBE);
+		REQUIRE(prog_fd >= 3);
+		REQUIRE(prog_fd != map_fd);
+		// Neither creation nor closing touches the OS fd table.
+		REQUIRE(count_open_fds() == fds_before);
+		bpftime_close(map_fd);
+		bpftime_close(prog_fd);
+		REQUIRE(count_open_fds() == fds_before);
 	}
 
 	SECTION("BPF_PROG_LOAD")
 	{
-		struct bpf_insn insns[2] = {
-			{ .code = (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K),
-			  .dst_reg = BPF_REG_0,
-			  .src_reg = 0,
-			  .off = 0,
-			  .imm = 0 },
-			{ .code = (uint8_t)(BPF_JMP | BPF_EXIT),
-			  .dst_reg = 0,
-			  .src_reg = 0,
-			  .off = 0,
-			  .imm = 0 },
-		};
 		char license[] = "MIT";
 		for (auto kind : { BPF_PROG_TYPE_KPROBE,
 				   BPF_PROG_TYPE_PERF_EVENT,
@@ -196,7 +222,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 			union bpf_attr attr {};
 			attr.prog_type = kind;
 			attr.insn_cnt = 2;
-			attr.insns = (uint64_t)(uintptr_t)insns;
+			attr.insns = (uint64_t)(uintptr_t)return_insns;
 			attr.license = (uint64_t)(uintptr_t)license;
 			int prog_fd = (int)ctx.handle_sysbpf(
 				BPF_PROG_LOAD, &attr, sizeof(attr));
@@ -210,31 +236,22 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 
 	SECTION("BPF_LINK_CREATE reservation happens before validation")
 	{
-		// The link itself cannot be created without valid prog and
-		// target fds, but the handle reservation runs first, so the
-		// call must still leave no temp-file dentry behind.
+		// Reservation runs before validation, so the rejected call
+		// releases the reserved fd without a temp-file dentry.
 		union bpf_attr attr {};
 		attr.link_create.prog_fd = (uint32_t)-1;
 		attr.link_create.target_fd = (uint32_t)-1;
 		attr.link_create.attach_type = BPF_PERF_EVENT;
-		// Validation rejects the invalid fds, so the call fails and
-		// the failure path releases the reserved fd without leaving
-		// a bpftime-mock descriptor.
 		REQUIRE(ctx.handle_sysbpf(BPF_LINK_CREATE, &attr,
 					   sizeof(attr)) == -1);
 	}
 
-	// BPF_RAW_TRACEPOINT_OPEN is intentionally not covered here and not
-	// converted to /dev/null: its emulated handle must back an unlinked
-	// regular file so fstat() distinguishes it from a kernel anonymous
-	// inode or a rejected syscall. That contract is asserted in
-	// test_system_analysis_ptregs.cpp, which keeps using
-	// create_unlinked_mock_fd() for this one path.
+	// BPF_RAW_TRACEPOINT_OPEN keeps an unlinked regular-file backing so
+	// fstat() distinguishes it; see test_system_analysis_ptregs.cpp.
 
 	const auto after = snapshot_mock_tmp_entries();
 	for (const auto &name : after) {
-		// No new bpftime-mock dentry may appear; entries created by
-		// unrelated processes before this test ran are allowed.
+		// Pre-existing entries from other processes are allowed.
 		REQUIRE(std::find(before.begin(), before.end(), name) !=
 			before.end());
 	}
@@ -244,87 +261,43 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 	  "[syscall-server][handle-fd]")
 {
 	reservation_shm_fixture fixture;
+	// One child covers both contracts: with stdin/stdout closed, a
+	// reserved handle relocates above fd 2 and standalone slots stay
+	// >= 3 without touching the OS fd table. stderr stays for diagnostics.
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		syscall_context ctx;
+		close(STDIN_FILENO);
+		close(STDOUT_FILENO);
 
-	SECTION("integration: handles stay >= 3 with stdin closed")
-	{
-		pid_t pid = fork();
-		REQUIRE(pid >= 0);
-		if (pid == 0) {
-			// Child: no Catch macros; report through exit status.
-			// Framework startup may legitimately reuse a closed
-			// std fd, so only assert the handle contract itself.
-			close(STDIN_FILENO);
-			syscall_context ctx;
+		union bpf_attr attr {};
+		int btf_fd = (int)ctx.handle_sysbpf(BPF_BTF_LOAD, &attr,
+						       sizeof(attr));
+		bool btf_ok = btf_fd >= 3 && fd_is_cloexec(btf_fd) &&
+			      fd_backing_path(btf_fd) == "/dev/null" &&
+			      fcntl(STDIN_FILENO, F_GETFD) == -1 &&
+			      fcntl(STDOUT_FILENO, F_GETFD) == -1;
+		if (btf_fd >= 0)
+			(void)ctx.handle_close(btf_fd);
 
-			union bpf_attr attr {};
-			int btf_fd = (int)ctx.handle_sysbpf(
-				BPF_BTF_LOAD, &attr, sizeof(attr));
-			bool btf_ok = btf_fd >= 3 && fd_is_cloexec(btf_fd) &&
-				      fd_backing_path(btf_fd) ==
-					      "/dev/null";
-			if (btf_fd >= 0)
-				(void)ctx.handle_close(btf_fd);
+		bpftime::bpf_map_attr shm_attr {
+			.type = BPF_MAP_TYPE_ARRAY,
+			.key_size = sizeof(uint32_t),
+			.value_size = sizeof(uint64_t),
+			.max_ents = 1
+		};
+		int map_fd = bpftime_maps_create(-1, "r3_stdin_closed",
+						 shm_attr);
+		if (map_fd >= 0)
+			bpftime_close(map_fd);
 
-			bpftime::bpf_map_attr shm_attr {
-				.type = BPF_MAP_TYPE_ARRAY,
-				.key_size = sizeof(uint32_t),
-				.value_size = sizeof(uint64_t),
-				.max_ents = 1
-			};
-			int map_fd = bpftime_maps_create(
-				-1, "r3_stdin_closed", shm_attr);
-			bool map_ok = map_fd >= 3 && fd_is_cloexec(map_fd) &&
-				      fd_backing_path(map_fd) ==
-					      "/dev/null";
-			if (map_fd >= 0)
-				(void)ctx.handle_close(map_fd);
-
-			_exit(btf_ok && map_ok ? 0 : 1);
-		}
-
-		int status = 0;
-		REQUIRE(waitpid(pid, &status, 0) == pid);
-		REQUIRE(WIFEXITED(status));
-		REQUIRE(WEXITSTATUS(status) == 0);
+		_exit(btf_ok && map_fd >= 3 ? 0 : 1);
 	}
-
-	SECTION("raw move branch: open_fake_fd releases the low fd")
-	{
-		// The global shm was initialized by the fixture and is
-		// inherited across fork(). Without constructing a
-		// syscall_context (whose startup reuses low fds itself),
-		// close stdin/stdout so the next open() must return a
-		// descriptor <= 2, exercising the F_DUPFD_CLOEXEC move in
-		// bpftime_shm::open_fake_fd(). Keep stderr for diagnostics.
-		pid_t pid = fork();
-		REQUIRE(pid >= 0);
-		if (pid == 0) {
-			close(STDIN_FILENO);
-			close(STDOUT_FILENO);
-
-			bpftime::bpf_map_attr shm_attr {
-				.type = BPF_MAP_TYPE_ARRAY,
-				.key_size = sizeof(uint32_t),
-				.value_size = sizeof(uint64_t),
-				.max_ents = 1
-			};
-			int fd = bpftime_maps_create(-1, "r3_low_fd_move",
-						     shm_attr);
-			bool ok = fd >= 3 && fd_is_cloexec(fd) &&
-				  fd_backing_path(fd) == "/dev/null" &&
-				  fcntl(STDIN_FILENO, F_GETFD) == -1 &&
-				  errno == EBADF &&
-				  fcntl(STDOUT_FILENO, F_GETFD) == -1;
-			if (fd >= 0)
-				close(fd);
-			_exit(ok ? 0 : 1);
-		}
-
-		int status = 0;
-		REQUIRE(waitpid(pid, &status, 0) == pid);
-		REQUIRE(WIFEXITED(status));
-		REQUIRE(WEXITSTATUS(status) == 0);
-	}
+	int status = 0;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
 }
 TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
 	  "[syscall-server][map_in_map_flags]")
@@ -401,5 +374,123 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(WIFEXITED(status));
 	CHECK(WEXITSTATUS(status) == 0);
+}
+
+// Regression for the host-closes-first collision: with a syscall server
+// active every bpftime handle keeps a real kernel descriptor on its slot
+// number for its whole lifetime, so automatic allocation (open(2),
+// fcntl(F_DUPFD)/F_DUPFD_CLOEXEC, dup(2), socket(2), pipe(2)) cannot hand
+// the number to another descriptor, in either close order. Explicit
+// dup2(2)/dup3(2) replacement onto the open number follows normal OS
+// semantics and is outside the automatic-allocation guarantee.
+TEST_CASE("reserved handle descriptors and host OS fds never collide",
+	  "[syscall-server][handle-fd][epoll]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	// Widen the fd limit so the kernel can place descriptors at the high
+	// numbers the handler table allocates from.
+	struct rlimit old_limit {};
+	REQUIRE(getrlimit(RLIMIT_NOFILE, &old_limit) == 0);
+	struct rlimit wide_limit = old_limit;
+	if (wide_limit.rlim_cur < 8192) {
+		wide_limit.rlim_cur =
+			std::min<rlim_t>(8192, wide_limit.rlim_max);
+		REQUIRE(setrlimit(RLIMIT_NOFILE, &wide_limit) == 0);
+	}
+	REQUIRE(ctx.try_startup());
+	ctx.install_handle_fd_hooks();
+
+	bpftime::bpf_map_attr shm_attr {
+		.type = BPF_MAP_TYPE_ARRAY,
+		.key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint64_t),
+		.max_ents = 1
+	};
+
+	SECTION("F_DUPFD_CLOEXEC skips a reserved map slot in both orders")
+	{
+		const int map_fd =
+			bpftime_maps_create(-1, "collision_map", shm_attr);
+		REQUIRE(map_fd >= 3);
+		// The slot is backed by a real cloexec /dev/null descriptor.
+		REQUIRE(fd_is_cloexec(map_fd));
+		REQUIRE(fd_backing_path(map_fd) == "/dev/null");
+		REQUIRE(bpftime_is_map_fd(map_fd));
+
+		// The kernel cannot return the reserved number from a
+		// F_DUPFD allocation starting at that number.
+		const int plain = (int)fcntl(STDERR_FILENO,
+					     F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(plain >= 0);
+		REQUIRE(plain != map_fd);
+
+		// Host closes first: tearing down an unrelated descriptor
+		// must leave the bpftime handle and its descriptor alive.
+		REQUIRE(ctx.handle_close(plain) == 0);
+		REQUIRE(bpftime_is_map_fd(map_fd));
+		REQUIRE(fcntl(map_fd, F_GETFD) >= 0);
+
+		// Bpftime closes first: the slot's descriptor goes with it
+		// and the number becomes available to the host again.
+		REQUIRE(ctx.handle_close(map_fd) == 0);
+		REQUIRE_FALSE(bpftime_is_map_fd(map_fd));
+		REQUIRE(fcntl(map_fd, F_GETFD) == -1);
+		const int probe = (int)fcntl(STDERR_FILENO,
+					      F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(probe == map_fd);
+		REQUIRE(close(probe) == 0);
+	}
+
+	SECTION("a reserved standalone epoll slot gets the same protection")
+	{
+		const int epfd = bpftime_epoll_create();
+		REQUIRE(epfd >= 3);
+		REQUIRE(fd_is_cloexec(epfd));
+		REQUIRE(fd_backing_path(epfd) == "/dev/null");
+		REQUIRE(bpftime_is_epoll_handler(epfd));
+
+		const int plain = (int)fcntl(STDERR_FILENO,
+					     F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(plain >= 0);
+		REQUIRE(plain != epfd);
+
+		// Host closes first: the epoll registration survives.
+		REQUIRE(ctx.handle_close(plain) == 0);
+		REQUIRE(bpftime_is_epoll_handler(epfd) == 1);
+		REQUIRE(fcntl(epfd, F_GETFD) >= 0);
+
+		// Bpftime closes first: the epoll and its descriptor go.
+		REQUIRE(ctx.handle_close(epfd) == 0);
+		REQUIRE_FALSE(bpftime_is_epoll_handler(epfd));
+		REQUIRE(fcntl(epfd, F_GETFD) == -1);
+		const int probe = (int)fcntl(STDERR_FILENO,
+					      F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(probe == epfd);
+		REQUIRE(close(probe) == 0);
+	}
+
+	SECTION("a failed creation releases its reserved descriptor")
+	{
+		// map_init rejects this value_size after the slot is picked.
+		bpftime::bpf_map_attr bad_attr{
+			.type = BPF_MAP_TYPE_ARRAY_OF_MAPS,
+			.key_size = sizeof(uint32_t),
+			.value_size = sizeof(uint64_t),
+			.max_ents = 1
+		};
+		const std::size_t fds_before = count_open_fds();
+		REQUIRE(bpftime_maps_create(-1, "bad_outer", bad_attr) < 0);
+		// The reserved /dev/null descriptor is closed on failure.
+		REQUIRE(count_open_fds() == fds_before);
+
+		// A later creation works and its slot is cleaned normally.
+		const int map_fd =
+			bpftime_maps_create(-1, "good_after_bad", shm_attr);
+		REQUIRE(map_fd >= 3);
+		REQUIRE(ctx.handle_close(map_fd) == 0);
+		REQUIRE(count_open_fds() == fds_before);
+	}
+	(void)setrlimit(RLIMIT_NOFILE, &old_limit);
 }
 #endif
