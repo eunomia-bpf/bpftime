@@ -39,7 +39,8 @@ using json = nlohmann::json;
 namespace
 {
 // Single-source schema for bpf_map_attr JSON export and import. The last
-// argument marks the four fields legacy exports may omit (defaulted to zero).
+// argument is true for the four required fields; legacy exports may omit the
+// fields marked false, which default to zero.
 template <typename Attr, typename Fn>
 bool visit_map_attr(Attr &&a, Fn &&fn)
 {
@@ -202,7 +203,9 @@ struct json_reader {
 			return fail("handler key must be a canonical nonnegative decimal fd");
 		int fd = -1;
 		auto [ptr, ec] = std::from_chars(key.data(), key.data() + key.size(), fd);
-		if (ec != std::errc{} || ptr != key.data() + key.size())
+		if (ptr != key.data() + key.size())
+			return fail("handler key must be a canonical nonnegative decimal fd");
+		if (ec != std::errc{})
 			return fail("handler fd is out of range");
 		if (fd <= STDERR_FILENO)
 			return fail("handler fd is reserved for standard streams: " + key);
@@ -332,13 +335,17 @@ bool validate_import_map(const bpf_map_attr &attr, json_reader &r)
 		spec->key == key_rule::lpm_trie ? (attr.key_size > sizeof(uint32_t) && attr.key_size <= sizeof(uint32_t) + 256) :
 		attr.key_size != 0;
 	if (!key_ok)
-		return r.fail("invalid map key_size");
+		return r.fail(spec->key == key_rule::zero ? "map key_size must be zero" :
+			      spec->key == key_rule::u32 ? "map key_size must be 4 bytes" :
+			      spec->key == key_rule::lpm_trie ? "LPM trie key_size must be a 4-byte prefix length plus 1..256 data bytes" :
+			      "map key_size must be positive");
 	const bool val_ok =
 		spec->val == val_rule::u32 ? attr.value_size == sizeof(uint32_t) :
 		spec->val == val_rule::u64_stride ? (attr.value_size % sizeof(uint64_t) == 0) :
 		true;
 	if (!val_ok)
-		return r.fail("invalid map value_size");
+		return r.fail(spec->val == val_rule::u32 ? "map value_size must be 4 bytes" :
+			      "map value_size must be a multiple of 8 bytes");
 	auto checked_product = [&](uint64_t count, uint64_t stride, uint64_t limit) {
 		return (stride > limit || count > limit / stride) ?
 			       r.fail("map dimensions overflow implementation size arithmetic") :
