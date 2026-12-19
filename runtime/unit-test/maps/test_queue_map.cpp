@@ -37,6 +37,52 @@ TEST_CASE("Queue Map Constructor Validation", "[queue_map][constructor]")
 	REQUIRE(errno == EDOM);
 }
 
+TEST_CASE("Queue Map Core Operations", "[queue_map][core]")
+{
+	queue_test_shm env("core");
+
+	SECTION("Empty Peek and Non-Full Ring Wraparound")
+	{
+		queue_map_impl q(env.shm, sizeof(int), 3);
+		int v1 = 10, v2 = 20, v3 = 30, v4 = 40, out = 0;
+
+		errno = EDOM;
+		REQUIRE(q.map_peek_elem(&out) == -ENOENT);
+		REQUIRE(errno == EDOM);
+
+		REQUIRE(q.map_push_elem(&v1, BPF_ANY) == 0);
+		REQUIRE(q.map_push_elem(&v2, BPF_ANY) == 0);
+		REQUIRE(q.map_push_elem(&v3, BPF_ANY) == 0);
+		REQUIRE(q.map_pop_elem(&out) == 0);
+		REQUIRE(out == v1);
+		// Non-full push with head > 0 wraps tail_index past capacity.
+		REQUIRE(q.map_push_elem(&v4, BPF_ANY) == 0);
+		for (int expected : { v2, v3, v4 }) {
+			REQUIRE(q.map_pop_elem(&out) == 0);
+			REQUIRE(out == expected);
+		}
+	}
+
+	SECTION("Invalid Flags and Standard Map Interface")
+	{
+		queue_map_impl q(env.shm, sizeof(int), 3);
+		int key = 0, val = 100;
+
+		errno = EDOM;
+		for (uint64_t bad : { uint64_t{ BPF_NOEXIST }, uint64_t{ 4 } })
+			REQUIRE(q.map_push_elem(&val, bad) == -EINVAL);
+
+		REQUIRE(q.elem_lookup(&key) == nullptr);
+		REQUIRE(q.elem_update(&key, &val, BPF_ANY) == 0);
+		auto *p = static_cast<int *>(q.elem_lookup(&key));
+		REQUIRE(p != nullptr);
+		REQUIRE(*p == val);
+		REQUIRE(q.elem_delete(&key) == 0);
+		REQUIRE(q.elem_delete(&key) == -ENOENT);
+		REQUIRE(errno == EDOM);
+	}
+}
+
 TEST_CASE("Queue Map Concurrency Test", "[queue_map][concurrency]")
 {
 	queue_test_shm env("conc");
