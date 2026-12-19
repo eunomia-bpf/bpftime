@@ -96,7 +96,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-22.04"') }}
     container:
       image: "manjusakalza/bpftime-base-image:${{matrix.container.image}}"
-      options: --privileged
+      # Docker's default 64 MiB /dev/shm cannot back the larger segment memleak needs.
+      options: --privileged --shm-size=1g
     steps:
       - uses: actions/checkout@v4
       - name: Initialize required submodules
