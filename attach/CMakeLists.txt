@@ -30,7 +30,9 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(NOT MSVC)
-  # Enable -fno-exceptions target-wide across every attach production library.
+  # Target-wide -fno-exceptions; Clang also bans exit-time destructors on verified targets.
+  set(_exit_dtor_targets bpftime_frida_uprobe_attach_impl bpftime_simple_attach_impl
+      bpftime_syscall_trace_attach_impl bpftime_text_segment_transformer)
   foreach(_target IN ITEMS
       bpftime_frida_uprobe_attach_impl
       bpftime_trap_uprobe_attach_impl
@@ -42,6 +44,9 @@ if(NOT MSVC)
       bpftime_rocm_attach_impl)
     if(TARGET ${_target})
       target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND _target IN_LIST _exit_dtor_targets)
+        target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror=exit-time-destructors>)
+      endif()
     endif()
   endforeach()
 endif()
