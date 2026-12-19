@@ -202,7 +202,7 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 				 ->getncpu();
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		result *= this->attr.gpu_thread_count;
+		result *= get_gpu_map_max_thread_count();
 		SPDLOG_DEBUG(
 			"Value size of BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP/HOST is {}",
 			result);
