@@ -15,6 +15,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <functional>
+#include <cstring>
+#include <type_traits>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
 #endif
@@ -48,6 +50,105 @@ static constexpr std::uint64_t BPFTIME_EPOCH_SEQ_MISSING = UINT64_MAX - 1;
 struct bpftime_global_epoch_state {
 	std::uint64_t epoch_seq = 0;
 };
+
+// Lock-free trace pipe. Every BPF print helper (bpf_trace_printk,
+// bpf_trace_vprintk and the GPU helper puts forwarding path) publishes
+// formatted messages here instead of touching the host process stdio; a
+// separate `bpftime trace` reader process consumes them from the same
+// segment. Flat fixed layout, no pointers, no locks, no heap allocation.
+//
+// Publishers reserve a monotonic ticket, mark the slot unpublished
+// (seq == 0), copy at most TRACE_PIPE_MSG_MAX bytes, then publish the
+// ticket. Readers verify seq before and after copying, so a torn copy or a
+// publisher killed between the two stores costs one skipped slot instead of
+// blocking the ring. Backlog is bounded: a slow reader is fast-forwarded to
+// the newest TRACE_PIPE_SLOTS messages and never blocks writers.
+struct bpftime_trace_pipe {
+	static constexpr uint32_t TRACE_PIPE_SLOTS = 64;
+	static constexpr uint32_t TRACE_PIPE_MSG_MAX = 512;
+
+	struct slot {
+		std::atomic<uint64_t> seq{ 0 };
+		uint32_t len = 0;
+		char data[TRACE_PIPE_MSG_MAX]{};
+	};
+
+	std::atomic<uint64_t> write_seq{ 0 };
+	slot slots[TRACE_PIPE_SLOTS];
+
+	// Stores at most TRACE_PIPE_MSG_MAX bytes and returns the number of
+	// bytes stored. Safe to call from any process mapped onto the segment.
+	uint64_t write(const char *msg, size_t len) noexcept
+	{
+		if (msg == nullptr || len == 0)
+			return 0;
+		const uint64_t ticket =
+			write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+		slot &s = slots[ticket & (TRACE_PIPE_SLOTS - 1)];
+		s.seq.store(0, std::memory_order_release);
+		const size_t n = len > TRACE_PIPE_MSG_MAX ?
+					 TRACE_PIPE_MSG_MAX :
+					 len;
+		memcpy(s.data, msg, n);
+		s.len = static_cast<uint32_t>(n);
+		s.seq.store(ticket, std::memory_order_release);
+		return static_cast<uint64_t>(n);
+	}
+
+	// Copies the next message at or after *next_seq into out (capacity
+	// cap), advances *next_seq past it, and returns the full message
+	// length (which may exceed cap when the caller buffer was smaller).
+	// Returns 0 when no published message is available. A slot left with
+	// seq == 0 by a dead publisher is retried briefly, then skipped.
+	size_t read(uint64_t &next_seq, char *out, size_t cap) const noexcept
+	{
+		const uint64_t head =
+			write_seq.load(std::memory_order_acquire);
+		if (next_seq == 0)
+			next_seq = 1;
+		if (head < next_seq)
+			return 0;
+		if (head - next_seq >= TRACE_PIPE_SLOTS)
+			next_seq = head - TRACE_PIPE_SLOTS + 1;
+		while (next_seq <= head) {
+			const slot &s = slots[next_seq & (TRACE_PIPE_SLOTS - 1)];
+			uint64_t seq = s.seq.load(std::memory_order_acquire);
+			if (seq == 0) {
+				for (int spin = 0;
+				     spin < 64 && seq == 0; ++spin)
+					seq = s.seq.load(
+						std::memory_order_acquire);
+				if (seq == 0) {
+					++next_seq;
+					continue;
+				}
+			}
+			if (seq != next_seq) {
+				next_seq = head - TRACE_PIPE_SLOTS + 1;
+				if (seq > next_seq)
+					next_seq = seq;
+				continue;
+			}
+			const uint32_t stored_len = s.len;
+			const size_t n =
+				stored_len > TRACE_PIPE_MSG_MAX ?
+					TRACE_PIPE_MSG_MAX :
+					stored_len;
+			char tmp[TRACE_PIPE_MSG_MAX];
+			memcpy(tmp, s.data, n);
+			if (s.seq.load(std::memory_order_acquire) != seq)
+				continue;
+			if (out != nullptr && cap != 0) {
+				const size_t copy = n < cap ? n : cap;
+				memcpy(out, tmp, copy);
+			}
+			++next_seq;
+			return n;
+		}
+		return 0;
+	}
+};
+static_assert(std::is_trivially_destructible_v<bpftime_trace_pipe>);
 
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
@@ -388,6 +489,7 @@ class bpftime_shm {
 	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
 	bpftime_async_tail_call_ring *async_tail_call_ring = nullptr;
+	bpftime_trace_pipe *trace_pipe = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
@@ -688,6 +790,18 @@ public:
 	bpftime::shm_open_type get_open_type() const
 	{
 		return open_type;
+	}
+
+	// Lock-free ring backing bpf_trace_printk / bpf_puts output. Null in
+	// segments opened from an incompatible older layout; print helpers
+	// then drop messages instead of writing to the host stdio.
+	bpftime_trace_pipe *get_trace_pipe() noexcept
+	{
+		return trace_pipe;
+	}
+	const bpftime_trace_pipe *get_trace_pipe() const noexcept
+	{
+		return trace_pipe;
 	}
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	bool register_cuda_host_memory();

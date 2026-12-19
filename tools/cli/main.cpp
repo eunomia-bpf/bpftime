@@ -864,6 +864,55 @@ static void signal_handler(int sig)
 	}
 }
 
+static volatile sig_atomic_t trace_pipe_stop = 0;
+
+static void trace_pipe_signal_handler(int)
+{
+	trace_pipe_stop = 1;
+}
+
+// `bpftime trace` with no loader command: consume bpf_printk output from the
+// lock-free shared-memory trace pipe and print it on this reader's own
+// stdout. The traced processes never write to their host stdio themselves.
+static int run_trace_pipe_reader()
+{
+	try {
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_OPEN_ONLY);
+	} catch (const boost::interprocess::interprocess_exception &) {
+		std::cerr << "trace: shared memory not found; start a bpftime "
+			     "process first\n";
+		return 1;
+	}
+	const bpftime::bpftime_trace_pipe *pipe =
+		bpftime::shm_holder.global_shared_memory.get_trace_pipe();
+	if (pipe == nullptr) {
+		std::cerr << "trace: trace pipe missing from the shared-memory "
+			     "segment\n";
+		return 1;
+	}
+	struct sigaction sa = {};
+	sa.sa_handler = trace_pipe_signal_handler;
+	sigemptyset(&sa.sa_mask);
+	struct sigaction old_int, old_term;
+	sigaction(SIGINT, &sa, &old_int);
+	sigaction(SIGTERM, &sa, &old_term);
+	uint64_t next_seq = 0;
+	char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX];
+	while (!trace_pipe_stop) {
+		size_t n = pipe->read(next_seq, buf, sizeof(buf));
+		if (n != 0) {
+			fwrite(buf, 1, n, stdout);
+			fflush(stdout);
+			continue;
+		}
+		usleep(20 * 1000);
+	}
+	sigaction(SIGINT, &old_int, nullptr);
+	sigaction(SIGTERM, &old_term, nullptr);
+	return 0;
+}
+
 int main(int argc, const char **argv)
 {
 	// Resolve the log destination before anything else logs: until this
@@ -945,7 +994,7 @@ int main(int argc, const char **argv)
 
 	argparse::ArgumentParser trace_command("trace");
 	trace_command.add_description(
-		"Run a loader with bpftime-server injected, then attach bpftime-agent to a running process");
+		"With no command, read bpf_printk output from the shared-memory trace pipe. With a target and command, run a loader with bpftime-server injected, then attach bpftime-agent to a running process");
 	trace_command.add_argument("--pid")
 		.help("Target PID to attach bpftime-agent")
 		.default_value(-1)
@@ -954,9 +1003,9 @@ int main(int argc, const char **argv)
 		.help("Resolve PID by /proc/<pid>/comm name (Linux only); must match exactly and be unique")
 		.default_value(std::string());
 	trace_command.add_argument("COMMAND")
-		.nargs(argparse::nargs_pattern::at_least_one)
+		.nargs(argparse::nargs_pattern::any)
 		.remaining()
-		.help("Loader command to run (will be injected with bpftime-server)");
+		.help("Loader command to run (will be injected with bpftime-server); omit to read the trace pipe");
 
 	program.add_subparser(load_command);
 	program.add_subparser(start_command);
@@ -1067,6 +1116,8 @@ int main(int argc, const char **argv)
 			return inject_by_frida(pid, agent_path.c_str(), "");
 		}
 	} else if (program.is_subcommand_used("trace")) {
+		if (!trace_command.is_used("COMMAND"))
+			return run_trace_pipe_reader();
 		auto pid = trace_command.get<int>("pid");
 		auto pidof_name = trace_command.get<std::string>("pidof");
 		if (pid > 0 && !pidof_name.empty()) {

@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <spdlog/spdlog.h>
 #include "cuda.h"
@@ -231,8 +232,14 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 						ctx->cuda_shared_mem->req.puts;
 					auto &resp =
 						ctx->cuda_shared_mem->resp.puts;
-					SPDLOG_INFO("eBPF: {}", req.data);
-					resp.result = 0;
+					// GPU helper puts joins the same
+					// lock-free trace pipe as every other
+					// BPF print path; host stdio stays
+					// untouched.
+					resp.result = static_cast<int>(
+						bpftime_trace_pipe_publish(
+							req.data,
+							std::strlen(req.data)));
 				}
 
 				else {

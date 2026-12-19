@@ -196,20 +196,29 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 {
 	(void)fmt_size;
 	const char *fmt_str = (const char *)fmt;
+	// One extra byte lets snprintf distinguish a full 512-byte message
+	// from a truncated one; the ring itself stores at most 512 bytes.
+	char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX + 1];
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	long ret = printf(fmt_str, p1, p2, p3);
+	int n = snprintf(buf, sizeof(buf), fmt_str, p1, p2, p3);
 #pragma GCC diagnostic pop
-	(void)ret;
-	return 0;
+	if (n < 0)
+		return -EIO;
+	size_t len = (size_t)n > bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX ?
+			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX :
+			     (size_t)n;
+	return bpftime_trace_pipe_publish(buf, len);
 }
 
 // bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
 // more than three arguments. As in the kernel, data holds data_len / 8 u64
 // arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
 // fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
-// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
-// never reads past the twelve values passed below. Returns the bytes printed.
+// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so the
+// formatter never reads past the twelve values passed below. The formatted
+// message is published to the shared-memory trace pipe and never reaches
+// host stdio.
 uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 			       uint64_t data_len) noexcept
 {
@@ -240,12 +249,20 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 		if (!*p || !strchr("diuxX", *p))
 			return -EINVAL;
 	}
+	char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX + 1];
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = printf(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-			 a[8], a[9], a[10], a[11]);
+	int ret = snprintf(buf, sizeof(buf), f, a[0], a[1], a[2], a[3],
+			   a[4], a[5], a[6], a[7], a[8], a[9], a[10],
+			   a[11]);
 #pragma GCC diagnostic pop
-	return ret < 0 ? -EIO : ret;
+	if (ret < 0)
+		return -EIO;
+	size_t len = (size_t)ret >
+			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX ?
+			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX :
+			     (size_t)ret;
+	return bpftime_trace_pipe_publish(buf, len);
 }
 
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept

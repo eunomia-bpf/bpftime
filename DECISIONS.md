@@ -16,6 +16,17 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: all BPF print helpers publish into the lock-free shared-memory trace pipe ring buffer; host stdio is never touched, even without a reader** (#253, fixes #157).
+
+  > 所有可能存在的 print 都必须走 ring buffer, 禁止污染宿主输入输出
+  >
+  > 这一条如果没记住也必须记住, 也是红线
+
+  - **Single output channel for every print path**: `bpf_trace_printk`, `bpf_trace_vprintk`, and the GPU helper `puts` forwarding path (`runtime/src/attach/bpf_attach_ctx_cuda.cpp`) format once on the caller stack and publish into the preallocated `bpftime_trace_pipe` ring inside the global shared-memory segment. No `printf`/`puts`/`fwrite`/`SPDLOG_INFO` fallback to host `stdout`/`stderr` is allowed, including when no `bpftime trace` reader is attached; when the ring or segment is unavailable the message is dropped silently.
+  - **Lock-free crash-safe ring**: 64 fixed slots of 512 bytes each (matches the kernel `bpf_trace_printk` 512-byte limit), monotonic atomic tickets, seqlock-style seq verification, a slot left at `seq == 0` by a killed publisher retried then skipped, and slow readers fast-forwarded to the newest 64 messages so writers are never blocked. The structure is flat, trivially destructible, pointer-free, lock-free, and constructed once at shared-memory creation; zero heap allocation and zero syscalls on the publish path.
+  - **Reader ownership**: `bpftime trace` with no command opens the existing segment and prints buffered plus live ring messages on the reader process's own stdout, exiting cleanly on SIGINT/SIGTERM. The CI example harness starts this reader because `bpf_printk` no longer appears on the traced process stdout.
+  - **A FIFO/file-based trace pipe is rejected**: the earlier revision of #253 used a named FIFO with `open()`/`write()`/`stat()`/SIGPIPE handling, heap buffers, and a host-stdio fallback. That violates the runtime "Four Zeros" and this redline and was removed together with the unrelated diffs in the same revision.
+
 - **2026-12-18: forbid saving and restoring host `errno` across `runtime/` and `attach/`** (#1355; supersedes the host-`errno` preservation bullet of the earlier 2026-12-18 `errno` entry below).
 
   > 保存恢复宿主 errno 也不允许搞
