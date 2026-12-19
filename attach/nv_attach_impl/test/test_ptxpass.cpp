@@ -1,6 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "ptxpass/core.hpp"
 #include <memory>
+#include <optional>
 #include <fstream>
 #include <iostream>
 #include <spdlog/logger.h>
@@ -19,12 +20,15 @@
 
 using namespace ptxpass;
 
-static inline runtime_input::RuntimeInput
+static inline std::optional<runtime_input::RuntimeInput>
 pass_runtime_input_from_string(const std::string &str)
 {
 	using namespace runtime_input;
+	auto input_json =
+		nlohmann::json::parse(str.begin(), str.end(), nullptr, false);
+	if (input_json.is_discarded() || !input_json.is_object())
+		return std::nullopt;
 	RuntimeInput runtime_input;
-	auto input_json = nlohmann::json::parse(str);
 	from_json(input_json, runtime_input);
 	return runtime_input;
 }
@@ -91,14 +95,18 @@ TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
   "to_patch_kernel": "test_kernel"
 })";
 		auto input = pass_runtime_input_from_string(json_input);
-		REQUIRE(input.full_ptx == ".version 7.0\n.target sm_60\n");
-		REQUIRE(input.to_patch_kernel == "test_kernel");
+		REQUIRE(input.has_value());
+		REQUIRE(input->full_ptx == ".version 7.0\n.target sm_60\n");
+		REQUIRE(input->to_patch_kernel == "test_kernel");
 	}
 
 	SECTION("Invalid JSON returns false")
 	{
 		std::string invalid_json = "not json at all";
-		REQUIRE_THROWS(pass_runtime_input_from_string(invalid_json));
+		REQUIRE_FALSE(
+			pass_runtime_input_from_string(invalid_json).has_value());
+		REQUIRE_FALSE(
+			pass_runtime_request_from_string(invalid_json).has_value());
 	}
 }
 
@@ -282,9 +290,11 @@ static int run_pass_in_child(const char *path, const std::string &ptx,
 	if (process_input(input.dump().c_str(), static_cast<int>(output.size()),
 			  output.data()) != ptxpass::ExitCode::Success)
 		_exit(4);
+	auto response_json = nlohmann::json::parse(output, nullptr, false);
+	if (response_json.is_discarded() || !response_json.is_object())
+		_exit(5);
 	auto response =
-		nlohmann::json::parse(output.data())
-			.get<ptxpass::runtime_response::RuntimeResponse>();
+		response_json.get<ptxpass::runtime_response::RuntimeResponse>();
 	if (out_path != nullptr)
 		std::ofstream(out_path) << response.output_ptx;
 	_exit(response.modified || response.output_ptx != ptx);
