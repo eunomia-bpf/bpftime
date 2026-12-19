@@ -3,7 +3,7 @@
 
 #include "bpf_map/map_common_def.hpp"
 #include "bpf_map/bpftime_hash_map.hpp"
-#include "bpf_map/gpu/nv_gpu_shared_array_map.hpp"
+#include "bpf_map/gpu/nv_gpu_array_map.hpp"
 #include "cuda.h"
 #include "handler/handler_manager.hpp"
 #include <cstdint>
@@ -15,7 +15,7 @@ namespace bpftime
 // For simplicity, we store the key and value separately.
 class nv_gpu_shared_hash_map_impl {
 	// the underlying array map to store the value
-	nv_gpu_shared_array_map_impl array_map;
+	nv_gpu_device_array_map_impl array_map;
 	uint64_t _key_size;
 	uint64_t _num_buckets;
 	size_t _count; // Current number of elements
