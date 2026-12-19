@@ -113,3 +113,23 @@ and every `PERF_TYPE_SOFTWARE` config other than these two and
 - The process must be allowed to open perf events on its targets
   (`kernel.perf_event_paranoid` <= 2 for user-only sampling of same-UID
   processes).
+
+## Analysis attachment lifetime
+
+Synthetic `sys_enter_bpf` / raw `sys_enter` attachments live in one flat
+fixed-size 16-slot table (static `.bss` storage, no heap, no lock, no
+environment variable). Each slot owns its JIT-compiled program, as a kernel
+link owns its prog: closing the program fd does not stop the attachment.
+
+- A lookup pins the slot (atomic `users` count) and rechecks the handle
+  before running one terminating program, then releases the pin.
+- `close()` first retires the handle, then drains pins before freeing the
+  program and returning the slot to FREE. The drain has no timeout, matching
+  the synchronous callback drain of kernel `bpf_link_release()`; a timeout
+  could only free a running program (use-after-free) or leak the slot.
+- The wait is bounded in fact by one terminating program run: the uBPF
+  interpreter has a fixed instruction limit, the uBPF JIT accepts only
+  forward-only programs (backward jumps use the bounded interpreter) and the
+  LLVM JIT runs verifier-accepted programs.
+- The only pins that can outlive a run belong to threads that do not survive
+  `fork()`; a `pthread_atfork` child handler clears them.

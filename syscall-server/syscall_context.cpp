@@ -305,8 +305,19 @@ enum class analysis_event_kind : uint8_t {
 // filled or torn down) or the live handle the client closes. A live entry
 // owns its program, JIT-compiled once at attach. Lookups pin an entry
 // through `users` before running it; the closer retires the handle first,
-// then frees the program once no lookup holds it. BPF programs terminate,
-// so that wait is bounded by one program run.
+// then frees the program once no lookup holds it.
+//
+// Close lifetime contract: the pin drain has no timeout, the same way
+// bpf_link_release() synchronously waits for running callbacks. A cap could
+// only free the program while a lookup runs (use-after-free) or leave the
+// slot BUSY forever (table exhaustion), both rejected earlier. The wait is
+// nevertheless bounded in fact: a pin is held only across one program run on
+// the pinning thread, and every accepted program terminates - the uBPF
+// interpreter enforces a fixed instruction limit, uBPF JIT admits only
+// forward-only programs (backward jumps fall back to the bounded interpreter)
+// and the LLVM JIT runs verifier-accepted programs. Thread death across
+// fork() is the one way a pin can outlive its run; the atfork child handler
+// below clears those inherited pins.
 constexpr int ANALYSIS_SLOT_FREE = -1;
 constexpr int ANALYSIS_SLOT_BUSY = -2;
 struct analysis_attach_entry {
@@ -337,9 +348,11 @@ void forget_analysis_attach(int handle_fd) noexcept
 		    !entry.handle_fd.compare_exchange_strong(
 			    expected, ANALYSIS_SLOT_BUSY))
 			continue;
-		// A pin is held only across one terminating BPF program run,
-		// and the atfork child handler clears pins of dead threads.
-		// Close therefore always reclaims the slot and the program.
+		// Drain per the close lifetime contract above: every pin is
+		// released by the same thread that ran the now-terminating
+		// program, and pins of threads lost in fork() are cleared by
+		// the atfork child handler. Close therefore always reclaims
+		// the slot and the program with bounded progress.
 		while (entry.users.load(std::memory_order_acquire) != 0)
 			sched_yield();
 		delete entry.prog;

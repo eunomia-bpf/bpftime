@@ -11,6 +11,7 @@
 #include "syscall_context.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <thread>
 #include <cstdlib>
@@ -322,9 +323,14 @@ TEST_CASE("analysis slots are reclaimed while lookups fire concurrently",
 				(void)ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM,
 							&attr, sizeof(attr));
 		});
-	// Close must retire every slot despite lookup threads pinning entries.
+	// Close must retire every slot despite lookup threads pinning entries,
+	// and make bounded progress: a pin lasts one terminating program run,
+	// so draining all 16 slots under continuous fire cannot hang.
+	auto close_start = std::chrono::steady_clock::now();
 	for (int handle : handles)
 		REQUIRE(ctx.handle_close(handle) == 0);
+	REQUIRE(std::chrono::steady_clock::now() - close_start <
+		std::chrono::seconds(30));
 	stop.store(true);
 	for (auto &worker : workers)
 		worker.join();
