@@ -300,6 +300,9 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 		unsetenv("LD_PRELOAD");
 		setenv("BPFTIME_LOG_OUTPUT", "console", 1);
 		setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
+		// The injected agent echoes the VM name while building its runtime
+		// config inside the target, before the expected fail-open SHM miss.
+		setenv("BPFTIME_VM_NAME", "llvm", 1);
 		execl("/bin/sh", "/bin/sh", "-c", "sleep 3 & p=$!; \"$0\" -i \"$1\" attach \"$p\"; rc=$?; wait \"$p\"; exit \"$rc\"",
 		      BPFTIME_CLI_BINARY, fs::path(BPFTIME_AGENT_LIBRARY).parent_path().c_str(), (char *)nullptr);
 		_exit(127);
@@ -312,6 +315,8 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 	INFO(output);
 	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
 	CHECK(output.find("Successfully injected") != std::string::npos);
-	CHECK(output.find("Using VM:") != std::string::npos);
+	// No syscall server created the session: the agent entry runs in the
+	// target, logs the VM line, then fail-opens when the SHM segment is absent.
+	CHECK(output.find("Using VM: llvm") != std::string::npos);
 }
 #endif
