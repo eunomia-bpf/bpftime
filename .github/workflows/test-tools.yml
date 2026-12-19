@@ -83,10 +83,10 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=ON
       - name: Build tool targets
         run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
-      - name: Test CLI
+          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime-aot-cli bpftimetool bpftime-agent bpftime-syscall-server -j$(nproc)
+      - name: Test CLI E2E
         run: |
-          ./build/tools/cli/bpftime_cli_tool_tests
+          python3 tools/cli/test_cli_e2e.py build/tools/cli/bpftime build/syscall-server/libbpftime-syscall-server.so build/runtime/agent/libbpftime-agent.so
       - name: Test AOT runner
         run: |
           python3 tools/aot/test_run.py build/tools/aot/bpftime-aot cc

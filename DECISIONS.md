@@ -16,6 +16,13 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: consolidate `bpftime` CLI testing into standard end-to-end tests and drop CLI unit tests** (#1376).
+
+  > https://github.com/eunomia-bpf/bpftime/pull/1376 cli 应该统一放在一个地方测试, 或者用于标准的 e2e 测试里面, 不要单元测试. 这个我正常合并, 去补充一个;或者看看怎么整理一下 现在的 e2e
+
+  - `bpftime` CLI behavior — `load`/`start` signal forwarding and exit-code propagation, library discovery, and the `attach`/`detach` injection round trip — is verified strictly through one real end-to-end runner, `tools/cli/test_cli_e2e.py`, wired into `test-tools.yml` alongside the example suite driven by `run_examples.py` in `test-examples.yml`.
+  - The Catch2 CLI unit test `tools/cli/test_cli.cpp` and the Python `tools/cli/test_attach.py` are removed; the CLI is exercised only through its compiled binary with the real `libbpftime-syscall-server.so` and `libbpftime-agent.so`, with no mocks or unit-test stubs.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
