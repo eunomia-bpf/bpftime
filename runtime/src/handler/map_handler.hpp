@@ -7,7 +7,6 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
@@ -19,10 +18,7 @@
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-#include "bpf_map/gpu/nv_gpu_ringbuf_map.hpp"
-#endif
+ 
 
 namespace bpftime
 {
@@ -203,8 +199,14 @@ class bpf_map_handler {
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
-	std::optional<perf_event_array_kernel_user_impl *>
-	try_get_shared_perf_event_array_map_impl() const;
+	// Raw SHM-allocated implementation for attach-side external map ops.
+	void *get_map_impl_raw() const noexcept
+	{
+		return map_impl_ptr.get();
+	}
+	void install_external_map_impl(
+		void *raw,
+		boost::interprocess::managed_shared_memory &memory) const;
 
 	std::optional<stack_trace_map_impl *>
 	try_get_stack_trace_map_impl() const;
@@ -253,10 +255,6 @@ class bpf_map_handler {
 
 	long map_peek_elem(void *value, bool from_syscall = false) const;
 
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	std::optional<nv_gpu_ringbuf_map_impl *>
-	try_get_nv_gpu_ringbuf_map_impl() const;
-#endif
     private:
 	int id = 0;
 	mutable robust_shm_mutex map_lock;
@@ -280,9 +278,6 @@ class bpf_map_handler {
 	{
 		return max_entries;
 	}
-
-	void *get_gpu_map_extra_buffer() const;
-	uint64_t get_gpu_map_max_thread_count() const;
 	const prog_array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)

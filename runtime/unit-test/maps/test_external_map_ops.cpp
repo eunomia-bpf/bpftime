@@ -2,12 +2,13 @@
 #include "../common_def.hpp"
 #include <boost/interprocess/creation_tags.hpp>
 #include <boost/interprocess/interprocess_fwd.hpp>
-#include <bpf_map/userspace/per_cpu_hash_map.hpp>
+#include <bpf_map/userspace/fix_hash_map.hpp>
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_handler.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <cstdlib>
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -43,6 +44,13 @@ static long elem_update_static(int id, const void *key, const void *value,
 	auto v = *(uint32_t *)value;
 	cpp_map[k] = v;
 	return 0;
+}
+
+static uint64_t fake_resolved_thread_count = 0;
+
+static uint64_t get_fake_map_thread_count(int)
+{
+	return fake_resolved_thread_count;
 }
 
 TEST_CASE("Test basic operations of external hash map ops")
@@ -91,4 +99,74 @@ TEST_CASE("Test basic operations of external hash map ops")
 		REQUIRE(val == i);
 		spdlog::debug("val for {} = {:x}", i, val);
 	}
+}
+
+TEST_CASE(
+	"Per-GPU-thread array userspace size uses the resolved map thread count",
+	"[maps]")
+{
+	// The NV attach backend resolves the build count from
+	// BPFTIME_MAP_GPU_THREAD_COUNT and reports it through the map ops'
+	// get_map_thread_count, mirroring the implementation's
+	// get_max_thread_count(). Stand in for that backend here and prove the
+	// runtime sizes userspace values from the resolved count rather than
+	// the map attribute.
+	constexpr uint32_t value_size = 8;
+	constexpr uint64_t attr_thread_count = 3;
+	constexpr uint64_t resolved_thread_count = 7;
+
+	REQUIRE(setenv("BPFTIME_MAP_GPU_THREAD_COUNT", "7", 1) == 0);
+	bpftime::runtime_config config = construct_runtime_config_from_env();
+	unsetenv("BPFTIME_MAP_GPU_THREAD_COUNT");
+	REQUIRE(config.has_map_gpu_thread_count);
+	REQUIRE(config.map_gpu_thread_count == resolved_thread_count);
+	config.allow_non_buildin_map_types = true;
+	bpftime_set_runtime_config(std::move(config));
+	fake_resolved_thread_count = resolved_thread_count;
+
+	struct bpftime::shm_remove remover(SHM_NAME);
+	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
+	auto manager = segment.construct<handler_manager>(
+		HANDLER_NAME)(segment, DEFAULT_MAX_FD_COUNT);
+	auto &manager_ref = *manager;
+
+	bpftime_map_ops gpu_ops{
+		.get_map_thread_count = get_fake_map_thread_count,
+	};
+	REQUIRE(bpftime_register_map_ops(
+			(int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP,
+			&gpu_ops) == 0);
+
+	bpf_map_attr device_attr{};
+	device_attr.type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
+	device_attr.key_size = 4;
+	device_attr.value_size = value_size;
+	device_attr.max_ents = 1024;
+	// Deliberately disagree with the resolved count to prove the attribute
+	// is no longer trusted for the userspace value size.
+	device_attr.gpu_thread_count = attr_thread_count;
+	REQUIRE(manager_ref.set_handler(1,
+					bpf_map_handler(1, "pergputd_array",
+							segment, device_attr),
+					segment) == 1);
+	const auto &device_map = std::get<bpf_map_handler>(manager_ref[1]);
+	REQUIRE(device_map.get_userspace_value_size() ==
+		value_size * resolved_thread_count);
+
+	// No GPU backend registers the host type, so the runtime keeps the
+	// attribute as its fallback instead of calling a null ops slot.
+	bpf_map_attr host_attr{};
+	host_attr.type =
+		(int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP;
+	host_attr.key_size = 4;
+	host_attr.value_size = value_size;
+	host_attr.max_ents = 1024;
+	host_attr.gpu_thread_count = attr_thread_count;
+	REQUIRE(manager_ref.set_handler(2,
+					bpf_map_handler(2, "pergputd_host",
+							segment, host_attr),
+					segment) == 2);
+	const auto &host_map = std::get<bpf_map_handler>(manager_ref[2]);
+	REQUIRE(host_map.get_userspace_value_size() ==
+		value_size * attr_thread_count);
 }

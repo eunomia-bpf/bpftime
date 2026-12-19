@@ -13,7 +13,23 @@
 #include <bpftime_shm_internal.hpp>
 #include <variant>
 
+#include <bpftime_gpu_hooks.hpp>
 using namespace bpftime;
+namespace bpftime
+{
+static bpftime_gpu_attach_hooks g_gpu_attach_hooks;
+
+const bpftime_gpu_attach_hooks &bpftime_get_gpu_attach_hooks()
+{
+	return g_gpu_attach_hooks;
+}
+
+void bpftime_set_gpu_attach_hooks(const bpftime_gpu_attach_hooks *hooks)
+{
+	if (hooks)
+		g_gpu_attach_hooks = *hooks;
+}
+} // namespace bpftime
 
 int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
@@ -363,7 +379,6 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 	return -1;
 }
 
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 {
 	SPDLOG_DEBUG("Output data into shared perf event array fd {}", map_fd);
@@ -378,27 +393,32 @@ int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 		std::get_if<bpf_map_handler>(&shm.get_handler(map_fd));
 	if (map_handler == nullptr)
 		return -1;
-	if (auto p = map_handler->try_get_shared_perf_event_array_map_impl();
-	    p.has_value()) {
-		int err = (*p)->output_data_into_kernel(buf, sz);
-		if (err < 0) {
-			errno = -err;
-			return -1;
-		}
-		return 0;
-	} else {
+	// The concrete kernel-user map lives in attach/kernel_user_map_impl;
+	// reach it only through the registered ops, never by naming its type.
+	auto fn = bpftime_get_map_ops((int)map_handler->type).perf_output;
+	if (fn == nullptr) {
 		SPDLOG_ERROR(
-			"Expected map {} to be a shared perf event array map",
+			"Expected map {} to have a shared perf event array backend",
 			map_fd);
 		errno = EINVAL;
 		return -1;
 	}
+	long err = fn(map_fd, buf, sz);
+	if (err < 0) {
+		errno = -err;
+		return -1;
+	}
+	return 0;
 }
-#endif
 
 int bpftime_is_prog_array(int fd)
 {
 	return shm_holder.global_shared_memory.is_prog_array_map_fd(fd);
+}
+
+void bpftime_bump_prog_array_gen()
+{
+	shm_holder.global_shared_memory.bump_async_prog_array_gen();
 }
 
 const uint64_t INVALID_MAP_PTR = ((uint64_t)0 - 1);
@@ -461,10 +481,9 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*fn)(const void *, uint64_t, void *))
 {
-	auto &shm = shm_holder.global_shared_memory;
-	shm.poll_gpu_ringbuf_map(mapfd, [=](const void *buf, uint64_t size) {
-		fn(buf, size, ctx);
-	});
-	return 0;
+	const auto &gpu_hooks = bpftime_get_gpu_attach_hooks();
+	if (!gpu_hooks.poll_gpu_ringbuf)
+		return -ENOTSUP;
+	return gpu_hooks.poll_gpu_ringbuf(mapfd, ctx, fn);
 }
 #endif

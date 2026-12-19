@@ -29,7 +29,7 @@ endif()
 message(STATUS "Started CMake for ${PROJECT_NAME} v${PROJECT_VERSION}...\n")
 
 if(UNIX)
-  add_compile_options("$<$<CONFIG:DEBUG>:-D_DEBUG>") # this will allow to use same _DEBUG macro available in both Linux as well as Windows - MSCV environment. Easy to put Debug specific code.
+  add_compile_options("$<$<CONFIG:DEBUG>:-D_DEBUG>") # this will allow to use same _DEBUG macro available in both Linux as well as Windows - MSCV environment. Easy to put Debug specific to both.
 endif(UNIX)
 
 #
@@ -66,39 +66,13 @@ set(sources
   src/ufunc.cpp
   src/bpf_helper.cpp
   src/platform_utils.cpp
+  src/kernel_support.cpp
 
-  src/bpf_map/userspace/array_map.cpp
-  src/bpf_map/userspace/fix_hash_map.cpp
   src/bpf_map/userspace/ringbuf_map.cpp
-  src/bpf_map/userspace/perf_event_array_map.cpp
-  src/bpf_map/userspace/per_cpu_array_map.cpp
-  src/bpf_map/userspace/per_cpu_hash_map.cpp
-  src/bpf_map/userspace/prog_array.cpp
-  src/bpf_map/userspace/stack_trace_map.cpp
-
-  src/bpf_map/userspace/lpm_trie_map.cpp
 )
 
-if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
-  list(APPEND sources src/attach/bpf_attach_ctx_gpu.cpp)
-endif()
-
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  list(APPEND sources src/attach/bpf_attach_ctx_cuda.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_gdrcopy.cpp)
-  # Device (cuMemAlloc + CUDA IPC) and host (cudaHostRegister) GPU arrays
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_array_map.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_ringbuf_map.cpp)
-  list(APPEND sources src/bpf_map/gpu_kernel_shared/array_map_kernel_gpu.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_hash_map.cpp)
-endif()
-
-if(UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF)
-  list(APPEND sources
-    src/bpf_map/shared/kernel_user_map.cpp
-    src/bpf_map/shared/perf_event_array_kernel_user.cpp
-  )
-endif()
+# GPU maps live in attach/nv_attach_impl and kernel-user shared maps in
+# attach/kernel_user_map_impl; the core runtime compiles neither family.
 
 set(headers
   include/
@@ -106,12 +80,92 @@ set(headers
 message(INFO " Headers: ${headers}")
 message(INFO " Found the following sources: ${sources}")
 
+# ---------------------------------------------------------------------------
+# Panic-free no_std Rust runtime crate.
+#
+# runtime/ itself is the Cargo crate (Cargo.toml + src/*.rs): a zero
+# dependency, 100% --offline staticlib (libbpftime_runtime_rs.a). Every map,
+# ring buffer, flat-shm and helper implementation lives behind the C ABI in
+# include/bpftime_runtime_rs.h; the C++ sources below are thin facades.
+#
+# After cargo builds the raw archive, prune_staticlib.py repacks it keeping
+# only objects reachable from the crate itself (unused compiler_builtins
+# members and their libc/abort undefined symbols never reach the link), and
+# check_symbols.py runs the `nm -u` gate: zero panic, heap allocator,
+# exception, unwinding or abort symbols. Cross builds select the matching
+# rustc target triple.
+# ---------------------------------------------------------------------------
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(NOT CARGO_EXECUTABLE)
+  message(FATAL_ERROR
+    "cargo not found; install the Rust toolchain (.github/script/setup-rust.sh)")
+endif()
+find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+find_program(NM_EXECUTABLE NAMES nm llvm-nm REQUIRED)
+
+set(RUNTIME_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUNTIME_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUNTIME_RS_TRIPLE "")
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUNTIME_RS_TRIPLE aarch64-unknown-linux-gnu)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|riscv64gc)")
+    set(RUNTIME_RS_TRIPLE riscv64gc-unknown-linux-gnu)
+  endif()
+endif()
+if(RUNTIME_RS_TRIPLE)
+  set(RUNTIME_RS_CARGO_TARGET_ARGS --target ${RUNTIME_RS_TRIPLE})
+  set(RUNTIME_RS_RAW_LIB
+    ${RUNTIME_RS_TARGET_DIR}/${RUNTIME_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUNTIME_RS_CARGO_TARGET_ARGS "")
+  set(RUNTIME_RS_RAW_LIB
+    ${RUNTIME_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+# The pruned, symbol-gated archive is what the runtime and the top-level
+# static-library packaging actually link.
+set(RUST_RUNTIME_ARCHIVE
+  ${CMAKE_CURRENT_BINARY_DIR}/libbpftime_runtime_rs.a)
+set(RUST_RUNTIME_ARCHIVE ${RUST_RUNTIME_ARCHIVE} PARENT_SCOPE)
+
+file(GLOB RUNTIME_RS_SOURCES CONFIGURE_DEPENDS
+  ${RUNTIME_RS_DIR}/src/*.rs)
+
+add_custom_command(
+  OUTPUT ${RUST_RUNTIME_ARCHIVE}
+  DEPENDS
+    ${RUNTIME_RS_SOURCES}
+    ${RUNTIME_RS_DIR}/Cargo.toml
+    ${RUNTIME_RS_DIR}/prune_staticlib.py
+    ${RUNTIME_RS_DIR}/check_symbols.py
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline
+          --manifest-path ${RUNTIME_RS_DIR}/Cargo.toml
+          --target-dir ${RUNTIME_RS_TARGET_DIR}
+          ${RUNTIME_RS_CARGO_TARGET_ARGS}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/prune_staticlib.py
+          ${RUNTIME_RS_RAW_LIB} ${RUST_RUNTIME_ARCHIVE} bpftime_runtime_rs
+  COMMAND ${CMAKE_COMMAND} -E env NM=${NM_EXECUTABLE}
+          ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/check_symbols.py
+          ${RUST_RUNTIME_ARCHIVE}
+  WORKING_DIRECTORY ${RUNTIME_RS_DIR}
+  COMMENT "Building panic-free no_std Rust runtime (offline), pruning and gating symbols"
+  VERBATIM
+  USES_TERMINAL
+)
+add_custom_target(bpftime_runtime_rs_build ALL DEPENDS ${RUST_RUNTIME_ARCHIVE})
+
+add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
+set_target_properties(bpftime_runtime_rs PROPERTIES
+  IMPORTED_LOCATION ${RUST_RUNTIME_ARCHIVE})
+add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
+
 # Keep constructor-based self-registration; do not add centralized registry
 
 add_library(
   ${PROJECT_NAME}
   ${sources}
 )
+
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
@@ -151,8 +205,8 @@ target_link_libraries(${PROJECT_NAME}
   bpftime_vm
   spdlog::spdlog
   bpftime_base_attach_impl
+  bpftime_runtime_rs
 )
-
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
 
@@ -164,16 +218,14 @@ if(UNIX AND NOT APPLE)
 endif()
 
 
+# The GPU map and CUDA attach sources live under attach/nv_attach_impl.
+# Linking that backend pulls in its CUDA includes/libraries transitively and
+# registers the GPU map ops and attach hooks via whole-archive constructors.
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  include(../cmake/cuda.cmake)
-  find_cuda()
-  message(STATUS "runtime CUDA libs= ${CUDA_LIBS}")
-  target_include_directories(${PROJECT_NAME} PUBLIC ${CUDA_INCLUDE_PATH} ${NV_ATTACH_IMPL_INCLUDE})
-  target_link_directories(${PROJECT_NAME} PUBLIC ${CUDA_LIBRARY_PATH})
-  target_link_libraries(${PROJECT_NAME} PUBLIC ${CUDA_LIBS} bpftime_nv_attach_impl cuda)
+  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_nv_attach_impl)
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_ENABLE_CUDA_ATTACH=1)
   add_dependencies(${PROJECT_NAME} bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
+  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm)
   target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
 endif()
 if(${BPFTIME_ENABLE_ROCM_ATTACH})
@@ -190,13 +242,6 @@ if(${BPFTIME_ENABLE_ROCM_ATTACH})
 endif()
 
 set(RUNTIME_DEPS bpftime_vm spdlog::spdlog bpftime_base_attach_impl)
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  # copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS},
-  # which the sources below include as "linux/perf_event.h". Depending only on
-  # `libbpf` (the download step) leaves the copies racing the compile, so a
-  # partially written header surfaces as "unterminated #ifndef".
-  list(APPEND RUNTIME_DEPS libbpf copy_headers)
-endif()
 add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
 
 if(${ENABLE_EBPF_VERIFIER})
@@ -230,10 +275,10 @@ if(APPLE)
   find_library(COCOA_LIBRARY Cocoa)
   find_library(FOUNDATION_LIBRARY Foundation)
   find_library(APPKIT_LIBRARY AppKit)
-  find_library(COREF_LIBRARY CoreFoundation)
+  find_library(CORE_FRAMEWORK CoreFoundation)
   find_library(RESOLV_LIBRARY resolv)
-  mark_as_advanced(COCOA_LIBRARY FOUNDATION_LIBRARY APPKIT_LIBRARY COREF_LIBRARY RESOLV_LIBRARY)
-  set(EXTRA_LIBS ${COCOA_LIBRARY} ${FOUNDATION_LIBRARY} ${APPKIT_LIBRARY} ${COREF_LIBRARY} ${RESOLV_LIBRARY})
+  mark_as_advanced(COCOA_LIBRARY FOUNDATION_LIBRARY APPKIT_LIBRARY CORE_FRAMEWORK RESOLV_LIBRARY)
+  set(EXTRA_LIBS ${COCOA_LIBRARY} ${FOUNDATION_LIBRARY} ${APPKIT_LIBRARY} ${CORE_FRAMEWORK} ${RESOLV_LIBRARY})
   # Linux uapi constants (enum bpf_map_type, map/stack flags) have no native
   # Darwin header. Provide them via the cross-platform compat shim; placed first
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
@@ -254,12 +299,9 @@ set(RUNTIME_INCLUDE_DIRS
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  list(APPEND RUNTIME_LINK_LIBS ${LIBBPF_LIBRARIES} -lelf -lz)
-  list(APPEND RUNTIME_INCLUDE_DIRS ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
-else()
-  list(APPEND RUNTIME_LINK_LIBS -lz)
-endif()
+# The core runtime links no libbpf; the kernel-user map library in
+# attach/kernel_user_map_impl is the only component that does.
+list(APPEND RUNTIME_LINK_LIBS -lz)
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_LINK_LIBS})
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})
 
@@ -276,11 +318,8 @@ message(DEBUG "Successfully added all dependencies and linked against them.")
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_subdirectory(agent)
-
-if(BPFTIME_ENABLE_FUZZING)
-  add_subdirectory(fuzz)
-endif()
+# The agent now builds from the top-level agent/ directory and fuzzing from
+# tools/fuzz; neither subdirectory remains under runtime/.
 
 #
 # Unit testing setup

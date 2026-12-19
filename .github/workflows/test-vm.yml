@@ -58,13 +58,27 @@ jobs:
       options: --privileged
     steps:
 
+    - name: Install Rust toolchain
+      run: |
+        if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
     - uses: actions/checkout@v4
+    - name: Set up Rust toolchain
+      run: |
+        if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
     - name: Initialize required submodules
       run: |
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
         git submodule update --init --depth 1 third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf vm/llvm-jit
         git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
         git -C third_party/ubpf/external/bpf_conformance submodule update --init --depth 1 external/elfio
+    - name: Set up Rust toolchain
+      run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
     - name: Enable ccache
       uses: ./.github/actions/ccache
       with:

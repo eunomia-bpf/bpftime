@@ -50,7 +50,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
 
 ```bash
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
    example/gpu/cutlass/gemm/cutlass_gemm --shape 4096x4096x4096 --launches 24 --warmup 2
 ```
 

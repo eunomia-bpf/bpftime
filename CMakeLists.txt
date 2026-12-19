@@ -216,6 +216,9 @@ add_subdirectory(runtime)
 # self-contained and the fake kernel can be reasoned about independently.
 add_subdirectory(syscall-server)
 
+# The injected agent is a top-level component, symmetric with syscall-server/.
+add_subdirectory(agent)
+
 option(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE "Build the direct runtime-library example" OFF)
 if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
   add_subdirectory(example/runtime_library)
@@ -274,6 +277,10 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   endif()
 
   bpftime_add_static_lib_component_command(runtime)
+  if(RUST_RUNTIME_ARCHIVE)
+    bpftime_add_libs_component_command(${RUST_RUNTIME_ARCHIVE})
+    list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs_build)
+  endif()
   bpftime_add_static_lib_component_command(spdlog)
   add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
   set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)

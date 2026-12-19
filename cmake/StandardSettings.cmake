@@ -77,7 +77,7 @@ if(BPFTIME_ENABLE_ASAN)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
-# libFuzzer targets under runtime/fuzz. Coverage instrumentation needs clang.
+# libFuzzer targets under tools/fuzz/. Coverage instrumentation needs clang.
 option(BPFTIME_ENABLE_FUZZING "Build the libFuzzer targets (requires clang)." OFF)
 if(BPFTIME_ENABLE_FUZZING)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")

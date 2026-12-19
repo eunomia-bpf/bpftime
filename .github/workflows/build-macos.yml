@@ -16,6 +16,7 @@ on:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
@@ -29,6 +30,7 @@ on:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
@@ -52,16 +54,32 @@ jobs:
   build:
     runs-on: macos-15
     steps:
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Initialize required submodules
         run: |
           git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Set up Rust toolchain
+        run: |
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install build dependencies
         run: brew install cmake ninja boost
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
 
       - name: Configure (Darwin, uBPF JIT + Frida, no libbpf/LLVM/CUDA/verifier)
         run: |

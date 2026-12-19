@@ -1,4 +1,4 @@
-#include "bpf_map/userspace/per_cpu_array_map.hpp"
+#include <bpf_map/userspace/array_map.hpp>
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"

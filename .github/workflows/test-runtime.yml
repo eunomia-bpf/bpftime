@@ -12,6 +12,7 @@ on:
       - "example/malloc/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -27,6 +28,7 @@ on:
       - "example/malloc/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -95,13 +97,27 @@ jobs:
             -e '/^metalink=/d' -e '/^mirrorlist=/d' /etc/yum.repos.d/*.repo
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Set up Rust toolchain
+        run: |
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -251,7 +267,7 @@ jobs:
           LLVM_LIBDIR=$(llvm-config --libdir 2>/dev/null || true)
           export LD_LIBRARY_PATH="${LLVM_LIBDIR:+$LLVM_LIBDIR:}${LD_LIBRARY_PATH:-}"
           SERVER_LIB="$ROOT/build/syscall-server/libbpftime-syscall-server.so"
-          AGENT_LIB="$ROOT/build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="$ROOT/build/agent/libbpftime-agent.so"
           test -f "$SERVER_LIB" && test -f "$AGENT_LIB"
           LOG="$ROOT/openeuler_runtime_malloc.log"
           :> "$LOG"

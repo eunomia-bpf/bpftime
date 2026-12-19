@@ -5,7 +5,6 @@
  */
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/catch_message.hpp"
-#include <bpf_map/bpftime_hash_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include "../common_def.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>

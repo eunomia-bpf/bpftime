@@ -35,7 +35,7 @@ sudo BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=build/syscall-server/libbpftime-sysca
 run agent
 
 ```console
-# sudo AGENT_SO=build/runtime/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so  benchmark/fuse/filebench getdents64 benchmark/fuse/test_mount
+# sudo AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so  benchmark/fuse/filebench getdents64 benchmark/fuse/test_mount
 ```
 
 ## Old benchmark result (2023)
@@ -60,7 +60,7 @@ benchmark/fuse/filebench getdents64 benchmark/fuse/test_mount
 use cache for getdents64 syscall
 
 ```console
-# AGENT_SO=build/runtime/agent/libbpftime-agent.so LD_PRELOAD=build/runtime/agent-transformer/libbpftime-agent-transformer.so  /home/yunwei/bpftime/example/fs-filter-cache/bench getdents64  /home/yunwei/bpftime-evaluation/fuse/data/virt
+# AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/runtime/agent-transformer/libbpftime-agent-transformer.so  /home/yunwei/bpftime/example/fs-filter-cache/bench getdents64  /home/yunwei/bpftime-evaluation/fuse/data/virt
 ....
 inode=4294967295 offset=32 reclen=24 type=0 name=.
 inode=4294967295 offset=64 reclen=24 type=0 name=..
@@ -98,7 +98,7 @@ Average time usage 74006.800000 ns, iter 100 times
 cache:
 
 ```console
-root@yunwei37server:/home/yunwei/bpftime# AGENT_SO=build/runtime/agent/libbpftime-agent.so LD_PRELOAD=build/runtime/agent-transformer/libbpftime-agent-transformer.so  /home/yunwei/bpftime/example/fs-filter-cache/bench getdents64 /home/yunwei/bpftime/daemon
+root@yunwei37server:/home/yunwei/bpftime# AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/runtime/agent-transformer/libbpftime-agent-transformer.so  /home/yunwei/bpftime/example/fs-filter-cache/bench getdents64 /home/yunwei/bpftime/daemon
 ...
 inode=1710896 offset=40 reclen=32 type=8 name=README.md
 inode=1761315 offset=72 reclen=24 type=4 name=user
@@ -145,9 +145,9 @@ Average time usage 169593.214670 ns, iter 100000 times
 Test if we filter early in bpftime
 
 ```console
-root@yunwei37server:/home/yunwei/bpftime-evaluation# AGENT_SO=../bpftime/build/runtime/agent/libbpftime-agent.so LD_PRELOAD=../bpftime/build/runtime/agent-transformer/libbpftime-agent-transformer.so /home/yunwei/bpftime-evaluation/fuse/fs-filter-cache/bench open fuse/data/arch/alpha
+root@yunwei37server:/home/yunwei/bpftime-evaluation# AGENT_SO=../bpftime/build/agent/libbpftime-agent.so LD_PRELOAD=../bpftime/build/runtime/agent-transformer/libbpftime-agent-transformer.so /home/yunwei/bpftime-evaluation/fuse/fs-filter-cache/bench open fuse/data/arch/alpha
 [2023-11-24 02:03:25.486] [info] [agent-transformer.cpp:33] Entering bpftime syscal transformer agent
-[2023-11-24 02:03:25.486] [info] [agent-transformer.cpp:61] Using agent ../bpftime/build/runtime/agent/libbpftime-agent.so
+[2023-11-24 02:03:25.486] [info] [agent-transformer.cpp:61] Using agent ../bpftime/build/agent/libbpftime-agent.so
 [2023-11-24 02:03:25.486] [info] [text_segment_transformer.cpp:239] Page zero setted up..
 [2023-11-24 02:03:25.486] [info] [text_segment_transformer.cpp:267] Rewriting executable segments..
 [2023-11-24 02:03:26.046] [info] [bpftime_shm_internal.cpp:597] Global shm constructed. shm_open_type 1 for bpftime_maps_shm

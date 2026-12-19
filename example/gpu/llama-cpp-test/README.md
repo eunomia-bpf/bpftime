@@ -102,12 +102,12 @@ BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-se
 
 ### Terminal 2: Run your CUDA application
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so  example/gpu/threadhist/vec_add
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so  example/gpu/threadhist/vec_add
 ```
 
 Or trace any CUDA application:
 ```bash
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
   ./your_cuda_app
 ```
 

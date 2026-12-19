@@ -1,8 +1,8 @@
 # `runtime/` guidance
 
 Core userspace eBPF runtime: the shared-memory object registry, BPF maps and
-ringbufs, syscall emulation (`syscall-server/`), and the injected agent
-(`agent/`). Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
+ringbufs, helpers and handlers shared by the top-level `agent/` and
+`syscall-server/`. Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
 Safety Redlines and Host-process safety invariants are binding here.
 
 - **Runtime five redlines (`DECISIONS.md` 2026-12-18)**:
@@ -61,3 +61,5 @@ Safety Redlines and Host-process safety invariants are binding here.
 - Init and IPC paths never sleep/poll or take unbounded `flock(LOCK_EX)` or
   untimed socket waits (`SO_SNDTIMEO`/`SO_RCVTIMEO` + `MSG_NOSIGNAL` required):
   use non-blocking acquisition and leave startup ordering to the CLI.
+
+- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `runtime/unit-test/` still compiles and replays the harness entry point (`../../tools/fuzz/map_ops_fuzzer.cpp`) with fixed inputs in every normal test run.
