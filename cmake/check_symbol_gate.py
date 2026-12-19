@@ -32,7 +32,9 @@ def main() -> int:
             if base not in missing:
                 continue
             missing.discard(base)
-            if open(obj, "rb").read(4) != ELF_MAGIC:  # verify format before invoking nm
+            with open(obj, "rb") as fp:  # verify format before invoking nm
+                magic = fp.read(4)
+            if magic != ELF_MAGIC:
                 errors.append(f"not an ELF object: {obj}")
                 continue
             try:  # missing tool or nonzero scanner exit both fail the gate
