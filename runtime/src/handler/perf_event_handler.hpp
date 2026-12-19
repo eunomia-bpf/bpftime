@@ -8,7 +8,7 @@
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/string.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
+#include <bpftime_shm_region.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -68,18 +68,23 @@ at the head, if the remaining buffer space at the tail is not enough
 */
 
 struct software_perf_event_buffer {
-	using segment_manager =
-		boost::interprocess::managed_shared_memory::segment_manager;
 	int pagesize;
-	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
-	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
 	size_t buf_size = 0;
+	// Deterministic name of the per-object flat POSIX segment.
+	char region_name[SHM_REGION_NAME_CAP] = {};
+	// Inode of the segment ensure_mmap_buffer() created; a process-local
+	// mapping is reused only for this exact creation.
+	uint64_t region_stamp = 0;
 
-	software_perf_event_buffer(int pagesize, segment_manager *manager);
+	software_perf_event_buffer(int pagesize, const char *base_name,
+				  uint32_t id);
 	~software_perf_event_buffer();
 	software_perf_event_buffer(const software_perf_event_buffer &) = delete;
 	software_perf_event_buffer &
 	operator=(const software_perf_event_buffer &) = delete;
+	// Cold setup path: open the segment the server created. A buffer that
+	// has never been sized has no segment yet and is a no-op.
+	int attach_region() noexcept;
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;
@@ -89,10 +94,13 @@ struct software_perf_event_buffer {
 	bool has_data() const;
 
     private:
+	// Hot path: pure process-local table lookup, never a syscall.
+	uint8_t *local_base() const noexcept;
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
-	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	void write_wrapped(uint8_t *base, uint64_t offset, const void *src,
+			   size_t size);
 };
 
 struct software_perf_event_data {
@@ -115,10 +123,14 @@ struct software_perf_event_data {
 	// Self-healing lock serializing first-time ring allocation and
 	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
-	software_perf_event_data(
-		int cpu, int64_t config, int32_t sample_type,
-		boost::interprocess::managed_shared_memory &memory);
+	software_perf_event_data(int cpu, int64_t config, int32_t sample_type,
+				 const char *base_name, uint32_t id);
 	~software_perf_event_data();
+	// Cold setup path: map this buffer's segment in the current process.
+	int attach_region() noexcept
+	{
+		return consumer_buffer.attach_region();
+	}
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;
@@ -212,7 +224,8 @@ struct bpf_perf_event_handler {
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
 			       boost::interprocess::managed_shared_memory &mem);
 	// create software perf event
-	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
+	bpf_perf_event_handler(uint32_t id, int cpu, int32_t sample_type,
+			       int64_t config, const char *base_name,
 			       boost::interprocess::managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,

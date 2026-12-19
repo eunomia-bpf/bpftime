@@ -12,6 +12,7 @@
 #endif
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <unistd.h>
+#include <bpftime_shm_region.hpp>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -108,16 +109,22 @@ static inline std::vector<int> allowed_test_cpus()
 #endif
 struct shm_remove {
 	std::string filename;
+	static void remove_named(const std::string &name)
+	{
+		// Also unlink the per-object flat POSIX segments derived from
+		// this test segment so no stale files survive.
+		bpftime::shm_region_sweep_base(name.c_str());
+		boost::interprocess::shared_memory_object::remove(
+			name.c_str());
+	}
 	shm_remove(const std::string &filename) : filename(filename)
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		remove_named(filename);
 	}
 
 	~shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		remove_named(filename);
 	}
 };
 

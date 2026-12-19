@@ -181,8 +181,23 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 		if (!manager->is_allocated(i) ||
 		    is_handler_instantiated(i))
 			continue;
-		const auto *link_handler =
-			std::get_if<bpf_link_handler>(&manager->get_handler(i));
+		const auto &handler = manager->get_handler(i);
+		// Map flat segments of ring/perf handlers added since the last
+		// full scan (e.g. maps created at runtime); attach is idempotent.
+		if (const auto *map = std::get_if<bpf_map_handler>(&handler)) {
+			if (auto ring = map->try_get_ringbuf_map_impl();
+			    ring.has_value())
+				(void)(*ring)->attach_region();
+			continue;
+		}
+		if (const auto *perf =
+			    std::get_if<bpf_perf_event_handler>(&handler);
+		    perf &&
+		    perf->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
+			if (auto *sw = perf->try_get_software_perf_data())
+				(void)sw->attach_region();
+		}
+		const auto *link_handler = std::get_if<bpf_link_handler>(&handler);
 		if (!link_handler || link_handler->attach_target_id < 0 ||
 		    (std::size_t)link_handler->attach_target_id >=
 			    manager->size() ||
@@ -277,7 +292,15 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 			return err;
 		}
 	} else if (const auto *perf_ev_handler =
-			   std::get_if<bpf_perf_event_handler>(&handler)) {
+		   std::get_if<bpf_perf_event_handler>(&handler)) {
+		// Cold setup: map the software perf flat segment before any
+		// event callback can run, so the hot path stays lookup-only.
+		if (perf_ev_handler->type ==
+		    (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
+			if (auto *sw =
+				    perf_ev_handler->try_get_software_perf_data())
+				(void)sw->attach_region();
+		}
 		if (int err = instantiate_perf_event_handler_at(
 			    id, *perf_ev_handler);
 		    err < 0) {
@@ -317,6 +340,12 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 				id, err);
 			return err;
 		}
+	} else if (const auto *map_handler =
+		   std::get_if<bpf_map_handler>(&handler)) {
+		// Cold setup: map the ringbuf flat segment in this process.
+		if (auto ring = map_handler->try_get_ringbuf_map_impl();
+		    ring.has_value())
+			(void)(*ring)->attach_region();
 	} else {
 		SPDLOG_DEBUG("Instantiating type {}", handler.index());
 	}
