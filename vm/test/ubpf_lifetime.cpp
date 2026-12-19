@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <unistd.h>
 
 static_assert(!std::is_copy_constructible_v<bpftime::vm::ubpf::bpftime_ubpf_vm>);
 static_assert(!std::is_copy_assignable_v<bpftime::vm::ubpf::bpftime_ubpf_vm>);
@@ -79,5 +80,34 @@ int main()
 		ebpf_destroy(vm);
 		check(destroyed == created,
 		      "Backend must be destroyed exactly once per VM");
+	}
+	// #1414: a runaway backward-jump loop must terminate at the
+	// instruction limit without any host stderr output.
+	{
+		int fds[2];
+		check(pipe(fds) == 0, "pipe failed");
+		const int saved = dup(STDERR_FILENO);
+		check(saved >= 0 && dup2(fds[1], STDERR_FILENO) >= 0,
+		      "stderr redirect failed");
+		auto *loop_vm = ebpf_create("ubpf");
+		const ebpf_inst loop_code[] = {
+			{ EBPF_OP_ADD64_IMM, 0, 0, 0, 1 },
+			{ EBPF_OP_JA, 0, 0, -2, 0 },
+			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+		};
+		check(ebpf_load(loop_vm, loop_code, sizeof(loop_code),
+				nullptr) == 0,
+		      "backward-jump loop should load");
+		uint64_t loop_result = 0;
+		check(ebpf_exec(loop_vm, nullptr, 0, &loop_result) != 0,
+		      "instruction limit must terminate the runaway loop");
+		ebpf_destroy(loop_vm);
+		check(dup2(saved, STDERR_FILENO) >= 0, "stderr restore failed");
+		close(fds[1]);
+		char buf[64] = {};
+		const ssize_t captured = read(fds[0], buf, sizeof(buf));
+		close(fds[0]);
+		close(saved);
+		check(captured == 0, "uBPF faults must not reach host stderr");
 	}
 }
