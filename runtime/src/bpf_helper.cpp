@@ -2544,57 +2544,41 @@ enum bpf_func_id {
 
 int bpftime_helper_group::register_helper(const bpftime_helper_info &info)
 {
-	if (info.index > 999) {
-		SPDLOG_ERROR("Helper id should be 0-999, found {}", info.index);
-		return -1;
-	}
-	if (helper_map.find(info.index) == helper_map.end()) {
-		helper_map[info.index] = info;
-	} else {
-		// found the same helper id
-		if (helper_map[info.index].fn != info.fn) {
-			SPDLOG_ERROR("Helper id already exists for {}",
-				     info.name);
-			return -1;
-		}
-		// else, ignore the same helper
-	}
+	if (static_entries != nullptr)
+		return -EROFS;
+	for (size_t i = 0; i < entry_count; ++i)
+		if (inline_entries[i].index == info.index)
+			return -EEXIST;
+	if (entry_count >= MAX_DYNAMIC_HELPERS)
+		return -ENOSPC;
+	inline_entries[entry_count++] = info;
 	return 0;
 }
 
 int bpftime_helper_group::add_helper_group_to_prog(bpftime_prog *prog) const
 {
-	for (auto it : helper_map) {
-		prog->bpftime_prog_register_raw_helper(it.second);
-	}
+	const bpftime_helper_info *items = entries();
+	for (size_t i = 0; i < entry_count; ++i)
+		prog->bpftime_prog_register_raw_helper(items[i]);
 	return 0;
 }
 
 std::vector<int32_t> bpftime_helper_group::get_helper_ids() const
 {
 	std::vector<int32_t> result;
-	for (const auto &[k, _] : this->helper_map) {
-		result.push_back(k);
-	}
+	result.reserve(entry_count);
+	const bpftime_helper_info *items = entries();
+	for (size_t i = 0; i < entry_count; ++i)
+		result.push_back(static_cast<int32_t>(items[i].index));
 	return result;
 }
 
-// Utility function to get the UFUNC helper group
 const bpftime_helper_group &bpftime_helper_group::get_ufunc_helper_group()
 {
 	const bpftime_helper_group &get_extension_helper_group();
-
 	return get_extension_helper_group();
 }
 
-template <typename Fn>
-static std::pair<const unsigned int, bpftime_helper_info>
-helper_entry(unsigned int id, const char *name, Fn fn)
-{
-	return { id, bpftime_helper_info{ id, name, fn } };
-}
-
-// Utility function to get the kernel utilities helper group
 const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
@@ -2605,70 +2589,70 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 	}();
 	(void)vdso_getcpu_ready;
 #endif
-	static const bpftime_helper_group kernel_helper_group = {
-		{ helper_entry(BPF_FUNC_probe_read, "bpf_probe_read", bpftime_probe_read),
+	static const bpftime_helper_info kernel_helpers[] = {
+		{ BPF_FUNC_probe_read, "bpf_probe_read", bpftime_probe_read },
 #if defined(__linux__) && defined(__x86_64__)
-		  helper_entry(BPF_FUNC_get_numa_node_id, "bpf_get_numa_node_id", bpftime_get_numa_node_id),
+		{ BPF_FUNC_get_numa_node_id, "bpf_get_numa_node_id", bpftime_get_numa_node_id },
 #endif
-		  helper_entry(BPF_FUNC_get_smp_processor_id, "bpf_get_smp_processor_id", bpftime_get_smp_processor_id),
-		  helper_entry(BPF_FUNC_csum_diff, "bpf_csum_diff", bpftime_csum_diff),
-		  helper_entry(BPF_FUNC_xdp_adjust_head, "bpf_xdp_adjust_head", bpftime_xdp_adjust_head),
-		  helper_entry(BPF_FUNC_xdp_adjust_tail, "bpf_xdp_adjust_tail", bpftime_xdp_adjust_tail),
-		  helper_entry(BPF_FUNC_probe_read_kernel, "bpf_probe_read_kernel", bpftime_probe_read),
-		  helper_entry(BPF_FUNC_probe_read_user, "bpf_probe_read_user", bpftime_probe_read),
-		  helper_entry(BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns),
-		  helper_entry(BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns),
-		  helper_entry(BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns),
-		  helper_entry(BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write),
-		  helper_entry(BPF_FUNC_snprintf, "bpf_snprintf", bpftime_snprintf),
-		  helper_entry(BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk),
-		  helper_entry(BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk),
-		  helper_entry(BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32),
-		  helper_entry(BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid),
+		{ BPF_FUNC_get_smp_processor_id, "bpf_get_smp_processor_id", bpftime_get_smp_processor_id },
+		{ BPF_FUNC_csum_diff, "bpf_csum_diff", bpftime_csum_diff },
+		{ BPF_FUNC_xdp_adjust_head, "bpf_xdp_adjust_head", bpftime_xdp_adjust_head },
+		{ BPF_FUNC_xdp_adjust_tail, "bpf_xdp_adjust_tail", bpftime_xdp_adjust_tail },
+		{ BPF_FUNC_probe_read_kernel, "bpf_probe_read_kernel", bpftime_probe_read },
+		{ BPF_FUNC_probe_read_user, "bpf_probe_read_user", bpftime_probe_read },
+		{ BPF_FUNC_ktime_get_ns, "bpf_ktime_get_ns", bpftime_ktime_get_ns },
+		{ BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns },
+		{ BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns },
+		{ BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write },
+		{ BPF_FUNC_snprintf, "bpf_snprintf", bpftime_snprintf },
+		{ BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk },
+		{ BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk },
+		{ BPF_FUNC_get_prandom_u32, "bpf_get_prandom_u32", bpftime_get_prandom_u32 },
+		{ BPF_FUNC_get_current_pid_tgid, "bpf_get_current_pid_tgid", bpftime_get_current_pid_tgid },
 #if __linux__
-		  helper_entry(BPF_FUNC_get_current_cgroup_id, "bpf_get_current_cgroup_id", bpftime_get_current_cgroup_id),
+		{ BPF_FUNC_get_current_cgroup_id, "bpf_get_current_cgroup_id", bpftime_get_current_cgroup_id },
 #endif
-		  helper_entry(BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid),
-		  helper_entry(BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid),
-		  helper_entry(BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task),
-		  helper_entry(BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task),
-		  helper_entry(BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm),
-		  helper_entry(BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return),
-		  helper_entry(BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp),
-		  helper_entry(BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user),
-		  helper_entry(BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval),
-		  helper_entry(BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str),
-		  helper_entry(BPF_FUNC_probe_read_kernel_str, "bpf_probe_read_kernel_str", bpf_probe_read_str),
-		  helper_entry(BPF_FUNC_probe_read_str, "bpf_probe_str", bpf_probe_read_str),
-		  helper_entry(BPF_FUNC_get_stack, "bpf_get_stack", bpftime_get_stack),
-		  helper_entry(BPF_FUNC_get_stackid, "bpf_get_stackid", bpftime_get_stackid),
-		  helper_entry(BPF_FUNC_ktime_get_coarse_ns, "bpf_ktime_get_coarse_ns", bpf_ktime_get_coarse_ns),
-		  helper_entry(BPF_FUNC_ringbuf_reserve, "bpf_ringbuf_reserve", bpf_ringbuf_reserve),
-		  helper_entry(BPF_FUNC_ringbuf_submit, "bpf_ringbuf_submit", bpf_ringbuf_submit),
-		  helper_entry(BPF_FUNC_ringbuf_discard, "bpf_ringbuf_discard", bpf_ringbuf_discard),
-		  helper_entry(BPF_FUNC_perf_event_output, "bpf_perf_event_output", bpf_perf_event_output),
-		  helper_entry(BPF_FUNC_ringbuf_output, "bpf_ringbuf_output", bpf_ringbuf_output),
-		  helper_entry(BPF_FUNC_ringbuf_query, "bpf_ringbuf_query", bpf_ringbuf_query),
-		  helper_entry(BPF_FUNC_tail_call, "bpf_tail_call", bpftime_tail_call),
-		  helper_entry(BPF_FUNC_get_attach_cookie, "bpf_get_attach_cookie", bpftime_get_attach_cookie),
-		  helper_entry(BPF_FUNC_get_func_ip, "bpf_get_func_ip", bpftime_get_func_ip) }
-
+		{ BPF_FUNC_get_ns_current_pid_tgid, "bpf_get_ns_current_pid_tgid", bpftime_get_ns_current_pid_tgid },
+		{ BPF_FUNC_get_current_uid_gid, "bpf_get_current_uid_gid", bpf_get_current_uid_gid },
+		{ BPF_FUNC_get_current_task, "bpf_get_current_task", bpftime_get_current_task },
+		{ BPF_FUNC_get_current_task_btf, "bpf_get_current_task_btf", bpftime_get_current_task },
+		{ BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm },
+		{ BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return },
+		{ BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp },
+		{ BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user },
+		{ BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval },
+		{ BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str },
+		{ BPF_FUNC_probe_read_kernel_str, "bpf_probe_read_kernel_str", bpf_probe_read_str },
+		{ BPF_FUNC_probe_read_str, "bpf_probe_str", bpf_probe_read_str },
+		{ BPF_FUNC_get_stack, "bpf_get_stack", bpftime_get_stack },
+		{ BPF_FUNC_get_stackid, "bpf_get_stackid", bpftime_get_stackid },
+		{ BPF_FUNC_ktime_get_coarse_ns, "bpf_ktime_get_coarse_ns", bpf_ktime_get_coarse_ns },
+		{ BPF_FUNC_ringbuf_reserve, "bpf_ringbuf_reserve", bpf_ringbuf_reserve },
+		{ BPF_FUNC_ringbuf_submit, "bpf_ringbuf_submit", bpf_ringbuf_submit },
+		{ BPF_FUNC_ringbuf_discard, "bpf_ringbuf_discard", bpf_ringbuf_discard },
+		{ BPF_FUNC_perf_event_output, "bpf_perf_event_output", bpf_perf_event_output },
+		{ BPF_FUNC_ringbuf_output, "bpf_ringbuf_output", bpf_ringbuf_output },
+		{ BPF_FUNC_ringbuf_query, "bpf_ringbuf_query", bpf_ringbuf_query },
+		{ BPF_FUNC_tail_call, "bpf_tail_call", bpftime_tail_call },
+		{ BPF_FUNC_get_attach_cookie, "bpf_get_attach_cookie", bpftime_get_attach_cookie },
+		{ BPF_FUNC_get_func_ip, "bpf_get_func_ip", bpftime_get_func_ip },
 	};
-
+	static const bpftime_helper_group kernel_helper_group(kernel_helpers);
 	return kernel_helper_group;
 }
+
 const bpftime_helper_group &bpftime_helper_group::get_shm_maps_helper_group()
 {
-	static const bpftime_helper_group shm_maps_group = { {
-		helper_entry(BPF_FUNC_map_lookup_elem, "bpf_map_lookup_elem", bpftime_map_lookup_elem_helper),
-		helper_entry(BPF_FUNC_map_update_elem, "bpf_map_update_elem", bpftime_map_update_elem_helper),
-		helper_entry(BPF_FUNC_map_delete_elem, "bpf_map_delete_elem", bpftime_map_delete_elem_helper),
-		helper_entry(BPF_FUNC_map_push_elem, "bpf_map_push_elem", bpftime_map_push_elem_helper),
-		helper_entry(BPF_FUNC_map_pop_elem, "bpf_map_pop_elem", bpftime_map_pop_elem_helper),
-		helper_entry(BPF_FUNC_map_peek_elem, "bpf_map_peek_elem", bpftime_map_peek_elem_helper),
-		helper_entry(BPF_FUNC_map_lookup_percpu_elem, "bpf_map_lookup_percpu_elem", bpftime_map_lookup_percpu_elem_helper),
-	} };
-
+	static const bpftime_helper_info shm_maps_helpers[] = {
+		{ BPF_FUNC_map_lookup_elem, "bpf_map_lookup_elem", bpftime_map_lookup_elem_helper },
+		{ BPF_FUNC_map_update_elem, "bpf_map_update_elem", bpftime_map_update_elem_helper },
+		{ BPF_FUNC_map_delete_elem, "bpf_map_delete_elem", bpftime_map_delete_elem_helper },
+		{ BPF_FUNC_map_push_elem, "bpf_map_push_elem", bpftime_map_push_elem_helper },
+		{ BPF_FUNC_map_pop_elem, "bpf_map_pop_elem", bpftime_map_pop_elem_helper },
+		{ BPF_FUNC_map_peek_elem, "bpf_map_peek_elem", bpftime_map_peek_elem_helper },
+		{ BPF_FUNC_map_lookup_percpu_elem, "bpf_map_lookup_percpu_elem", bpftime_map_lookup_percpu_elem_helper },
+	};
+	static const bpftime_helper_group shm_maps_group(shm_maps_helpers);
 	return shm_maps_group;
 }
 
