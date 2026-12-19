@@ -29,14 +29,16 @@ EXAMPLES = [
     dict(name="statsnoop", path="tracing/statsnoop", executable="./statsnoop", victim="./victim", syscall_trace=True, expected="victim               0    0    /sys"),
     dict(name="malloc", path="malloc", executable="./malloc", victim="./victim", syscall_trace=False, expected="malloc calls: ", privileged=True),
     dict(name="minimal", path="minimal", executable="./uprobe", victim="./victim", syscall_trace=False, expected=""),
-    dict(name="opensnoop", path="tracing/opensnoop", executable="./opensnoop", victim="./victim", syscall_trace=True, expected="   0 test.txt"),
+    dict(name="opensnoop", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./opensnoop", victim="cat /etc/hostname", syscall_trace=True, expected="/etc/hostname", server_only=True),
     # sslsniff's victim is pointed at a localhost HTTPS server in main().
     dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="", syscall_trace=False, expected="----- DATA -----"),
-    dict(name="bashreadline", path="tracing/bashreadline", executable="./readline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected="bpftime-readline-test"),
+    dict(name="bashreadline", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./bashreadline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected=": bpftime-readline-test", server_only=True),
+    dict(name="gethostlatency", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./gethostlatency", victim="getent ahosts localhost", syscall_trace=False, expected="localhost", server_only=True),
+    dict(name="memleak", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./memleak -p 1 1", victim="getent ahosts localhost", syscall_trace=False, expected="allocations from stack", server_only=True),
     dict(name="syscount", path="tracing/syscount", executable="./syscount", victim="/bin/bash", syscall_trace=False, expected="info"),
     dict(name="funclatency", path="tracing/funclatency", executable="./funclatency -i 1 ./victim:plus", victim="./victim", syscall_trace=False, expected="|*"),
     dict(name="mountsnoop", path="tracing/mountsnoop", executable="./mountsnoop", victim="./victim", syscall_trace=True, expected="mount("),
-    dict(name="sigsnoop", path="tracing/sigsnoop", executable="./sigsnoop", victim="./victim", syscall_trace=True, expected="victim           0         -1      0"),
+    dict(name="sigsnoop", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./sigsnoop -k", victim="python3 -c __import__('os').kill(__import__('os').getpid(),0)", syscall_trace=True, expected="python3", server_only=True),
     dict(name="usm_file_deny", path="usm-file-deny", executable="./usm_file_deny", victim="./victim", syscall_trace=True, expected="/etc/passwd: EPERM, /proc/self/stat: ok"),
     dict(name="tailcall_minimal", path="bpf_features/tailcall_minimal", executable="./tailcall_minimal", victim="./victim", syscall_trace=False, expected="See /sys/kernel/debug/tracing/trace_pipe for output (5)", privileged=True),
     dict(name="usdt_minimal", path="minimal/usdt_minimal", executable="./usdt_minimal", victim="./victim", syscall_trace=False, expected="bpf:"),
@@ -113,7 +115,7 @@ def main() -> int:
                     text = f.read()
                 with open(makefile, "w") as f:
                     f.write(text.replace("-mllvm -bpf-stack-size=8192", ""))
-            ok = subprocess.run(["make", "-C", f"example/{path}", "-j"],
+            ok = subprocess.run(["make", "-C", f"example/{path}", f"-j{min(os.cpu_count() or 1, 4)}"],
                                 env=env).returncode == 0
             if ok:
                 built.add(path)
@@ -132,13 +134,19 @@ def main() -> int:
                 ex["victim"] = (
                     "/bin/wget --no-proxy --no-check-certificate -q -O /dev/null "
                     f"https://127.0.0.1:{tls_server.server_port}/")
+            cmd = [
+                "timeout", "-k", "30s", "10m", "python3",
+                os.path.join(root, ".github/script/run_example.py"),
+            ]
+            if ex.get("server_only"):
+                cmd.append("--server-only")
+            cmd += [
+                ex["executable"], ex["victim"], ex["expected"], cli,
+                "1" if ex["syscall_trace"] else "0",
+            ]
             try:
                 ok = subprocess.run(
-                    ["timeout", "-k", "30s", "10m", "python3",
-                     os.path.join(root, ".github/script/run_example.py"),
-                     ex["executable"], ex["victim"], ex["expected"], cli,
-                     "1" if ex["syscall_trace"] else "0"],
-                    cwd=os.path.join(root, "example", path), env=env).returncode == 0
+                    cmd, cwd=os.path.join(root, "example", path), env=env).returncode == 0
             finally:
                 if tls_server is not None:
                     tls_server.shutdown()
