@@ -29,7 +29,7 @@ endif()
 message(STATUS "Started CMake for ${PROJECT_NAME} v${PROJECT_VERSION}...\n")
 
 if(UNIX)
-  add_compile_options("$<$<CONFIG:DEBUG>:-D_DEBUG>") # this will allow to use same _DEBUG macro available in both Linux as well as Windows - MSCV environment. Easy to put Debug specific code.
+  add_compile_options("$<$<CONFIG:DEBUG>:-D_DEBUG>") # this will allow to use same _DEBUG macro available in both Linux as well as Windows - MSCV environment. Easy to put Debug specific to both.
 endif(UNIX)
 
 #
@@ -80,6 +80,85 @@ set(headers
 message(INFO " Headers: ${headers}")
 message(INFO " Found the following sources: ${sources}")
 
+# ---------------------------------------------------------------------------
+# Panic-free no_std Rust runtime crate.
+#
+# runtime/ itself is the Cargo crate (Cargo.toml + src/*.rs): a zero
+# dependency, 100% --offline staticlib (libbpftime_runtime_rs.a). Every map,
+# ring buffer, flat-shm and helper implementation lives behind the C ABI in
+# include/bpftime_runtime_rs.h; the C++ sources below are thin facades.
+#
+# After cargo builds the raw archive, prune_staticlib.py repacks it keeping
+# only objects reachable from the crate itself (unused compiler_builtins
+# members and their libc/abort undefined symbols never reach the link), and
+# check_symbols.py runs the `nm -u` gate: zero panic, heap allocator,
+# exception, unwinding or abort symbols. Cross builds select the matching
+# rustc target triple.
+# ---------------------------------------------------------------------------
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(NOT CARGO_EXECUTABLE)
+  message(FATAL_ERROR
+    "cargo not found; install the Rust toolchain (.github/script/setup-rust.sh)")
+endif()
+find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+find_program(NM_EXECUTABLE NAMES nm llvm-nm REQUIRED)
+
+set(RUNTIME_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUNTIME_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUNTIME_RS_TRIPLE "")
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUNTIME_RS_TRIPLE aarch64-unknown-linux-gnu)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|riscv64gc)")
+    set(RUNTIME_RS_TRIPLE riscv64gc-unknown-linux-gnu)
+  endif()
+endif()
+if(RUNTIME_RS_TRIPLE)
+  set(RUNTIME_RS_CARGO_TARGET_ARGS --target ${RUNTIME_RS_TRIPLE})
+  set(RUNTIME_RS_RAW_LIB
+    ${RUNTIME_RS_TARGET_DIR}/${RUNTIME_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUNTIME_RS_CARGO_TARGET_ARGS "")
+  set(RUNTIME_RS_RAW_LIB
+    ${RUNTIME_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+# The pruned, symbol-gated archive is what the runtime and the top-level
+# static-library packaging actually link.
+set(RUST_RUNTIME_ARCHIVE
+  ${CMAKE_CURRENT_BINARY_DIR}/libbpftime_runtime_rs.a)
+set(RUST_RUNTIME_ARCHIVE ${RUST_RUNTIME_ARCHIVE} PARENT_SCOPE)
+
+file(GLOB RUNTIME_RS_SOURCES CONFIGURE_DEPENDS
+  ${RUNTIME_RS_DIR}/src/*.rs)
+
+add_custom_command(
+  OUTPUT ${RUST_RUNTIME_ARCHIVE}
+  DEPENDS
+    ${RUNTIME_RS_SOURCES}
+    ${RUNTIME_RS_DIR}/Cargo.toml
+    ${RUNTIME_RS_DIR}/prune_staticlib.py
+    ${RUNTIME_RS_DIR}/check_symbols.py
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline
+          --manifest-path ${RUNTIME_RS_DIR}/Cargo.toml
+          --target-dir ${RUNTIME_RS_TARGET_DIR}
+          ${RUNTIME_RS_CARGO_TARGET_ARGS}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/prune_staticlib.py
+          ${RUNTIME_RS_RAW_LIB} ${RUST_RUNTIME_ARCHIVE} bpftime_runtime_rs
+  COMMAND ${CMAKE_COMMAND} -E env NM=${NM_EXECUTABLE}
+          ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/check_symbols.py
+          ${RUST_RUNTIME_ARCHIVE}
+  WORKING_DIRECTORY ${RUNTIME_RS_DIR}
+  COMMENT "Building panic-free no_std Rust runtime (offline), pruning and gating symbols"
+  VERBATIM
+  USES_TERMINAL
+)
+add_custom_target(bpftime_runtime_rs_build ALL DEPENDS ${RUST_RUNTIME_ARCHIVE})
+
+add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
+set_target_properties(bpftime_runtime_rs PROPERTIES
+  IMPORTED_LOCATION ${RUST_RUNTIME_ARCHIVE})
+add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
+
 # Keep constructor-based self-registration; do not add centralized registry
 
 add_library(
@@ -87,48 +166,6 @@ add_library(
   ${sources}
 )
 
-# no_std Rust runtime: runtime/ itself is the crate, producing a
-# panic/heap/exception-free static archive fully offline (zero external
-# crates). A link-time nm gate fails the build if any panic, allocator or
-# unwinding symbol becomes reachable.
-find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-find_program(PYTHON3_EXECUTABLE NAMES python3 python REQUIRED)
-find_program(NM_EXECUTABLE NAMES nm llvm-nm REQUIRED)
-set(RUST_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-  set(RUST_RS_TRIPLE aarch64-unknown-linux-gnu)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
-  set(RUST_RS_TRIPLE riscv64gc-unknown-linux-gnu)
-endif()
-if(DEFINED RUST_RS_TRIPLE)
-  set(RUST_RS_LIB ${RUST_RS_TARGET_DIR}/${RUST_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
-  set(RUST_RS_CARGO_ARGS --target ${RUST_RS_TRIPLE})
-else()
-  set(RUST_RS_LIB ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
-  set(RUST_RS_CARGO_ARGS "")
-endif()
-add_custom_command(
-  OUTPUT ${RUST_RS_LIB}
-  COMMAND ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_CARGO_ARGS}
-          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
-          --target-dir ${RUST_RS_TARGET_DIR}
-  COMMAND ${CMAKE_COMMAND} -DAR=${CMAKE_AR} -DLIB=${RUST_RS_LIB}
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/strip_overflow_intrinsics.cmake
-  COMMAND ${CMAKE_COMMAND} -E env NM=${NM_EXECUTABLE} ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py ${RUST_RS_LIB}
-  DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/shm_atomic.rs
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/misc_maps.rs
-    ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py
-    ${CMAKE_CURRENT_SOURCE_DIR}/strip_overflow_intrinsics.cmake
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  COMMENT "Building no_std Rust runtime (offline) and running the symbol gate"
-  VERBATIM
-)
-add_custom_target(bpftime_runtime_rs ALL DEPENDS ${RUST_RS_LIB})
-target_link_libraries(${PROJECT_NAME} PRIVATE ${RUST_RS_LIB})
-add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
@@ -147,47 +184,6 @@ add_custom_target(
   syscall_id_table
   DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
 )
-
-# --- Panic-free no_std Rust runtime: zero external crates, 100% offline ---
-# runtime/ itself is the Rust crate (Cargo.toml + src/*.rs); cargo emits the
-# static archive into the build dir so the source tree stays free of build
-# artifacts. The nm -u gate in check_symbols.py fails the build on any panic,
-# heap-allocator, or C++ exception symbol pulled into the archive.
-find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
-set(RUST_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
-set(RUST_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
-set(RUST_RS_TARGET_TRIPLE "")
-if(CMAKE_CROSSCOMPILING)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-    set(RUST_RS_TARGET_TRIPLE "aarch64-unknown-linux-gnu")
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|riscv64gc)")
-    set(RUST_RS_TARGET_TRIPLE "riscv64gc-unknown-linux-gnu")
-  endif()
-endif()
-if(RUST_RS_TARGET_TRIPLE)
-  set(RUST_RS_TARGET_FLAG --target ${RUST_RS_TARGET_TRIPLE})
-  set(RUST_RS_ARCHIVE
-    ${RUST_RS_TARGET_DIR}/${RUST_RS_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
-else()
-  set(RUST_RS_TARGET_FLAG "")
-  set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
-endif()
-set(RUST_RS_SOURCES
-  ${RUST_RS_DIR}/Cargo.toml
-  ${RUST_RS_DIR}/src/lib.rs
-  ${RUST_RS_DIR}/src/shm_atomic.rs
-  ${RUST_RS_DIR}/src/array_map.rs)
-add_custom_command(
-  OUTPUT ${RUST_RS_ARCHIVE}
-  COMMAND ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
-          --manifest-path ${RUST_RS_DIR}/Cargo.toml
-          --target-dir ${RUST_RS_TARGET_DIR}
-  COMMAND ${PYTHON_EXECUTABLE} ${RUST_RS_DIR}/check_symbols.py ${RUST_RS_ARCHIVE}
-  DEPENDS ${RUST_RS_SOURCES}
-  COMMENT "Building no_std Rust runtime offline and gating undefined symbols"
-  VERBATIM USES_TERMINAL)
-add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE})
 
 message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
 
@@ -209,58 +205,8 @@ target_link_libraries(${PROJECT_NAME}
   bpftime_vm
   spdlog::spdlog
   bpftime_base_attach_impl
+  bpftime_runtime_rs
 )
-
-# ---------------------------------------------------------------------------
-# Panic-free no_std Rust runtime crate (Cargo.toml at this directory's
-# root). Zero external crates, so the build is fully offline. A link-time
-# gate (check_symbols.py) fails the build if the archive ever pulls in
-# panics, the allocator, exceptions, unwinding or abort. Cross-compilation
-# selects the matching rustc target triple.
-find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-
-set(RUST_RUNTIME_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
-set(RUST_RUNTIME_CARGO_TARGET_ARGS "")
-if(CMAKE_CROSSCOMPILING)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-    set(RUST_RUNTIME_TARGET_TRIPLE aarch64-unknown-linux-gnu)
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
-    set(RUST_RUNTIME_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
-  endif()
-  if(DEFINED RUST_RUNTIME_TARGET_TRIPLE)
-    set(RUST_RUNTIME_CARGO_TARGET_ARGS --target ${RUST_RUNTIME_TARGET_TRIPLE})
-    set(RUST_RUNTIME_ARCHIVE
-      ${RUST_RUNTIME_TARGET_DIR}/${RUST_RUNTIME_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
-  endif()
-endif()
-if(NOT DEFINED RUST_RUNTIME_ARCHIVE)
-  set(RUST_RUNTIME_ARCHIVE ${RUST_RUNTIME_TARGET_DIR}/release/libbpftime_runtime_rs.a)
-endif()
-
-file(GLOB RUST_RUNTIME_SOURCES CONFIGURE_DEPENDS
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.rs)
-
-add_custom_command(
-  OUTPUT ${RUST_RUNTIME_ARCHIVE}
-  COMMAND ${CARGO_EXECUTABLE} build --release --offline
-          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
-          --target-dir ${RUST_RUNTIME_TARGET_DIR}
-          ${RUST_RUNTIME_CARGO_TARGET_ARGS}
-  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py ${RUST_RUNTIME_ARCHIVE}
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml ${RUST_RUNTIME_SOURCES}
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  COMMENT "Building panic-free no_std Rust runtime (libbpftime_runtime_rs.a)"
-  VERBATIM
-  USES_TERMINAL
-)
-add_custom_target(bpftime_runtime_rs_build DEPENDS ${RUST_RUNTIME_ARCHIVE})
-
-add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
-set_target_properties(bpftime_runtime_rs PROPERTIES
-  IMPORTED_LOCATION ${RUST_RUNTIME_ARCHIVE})
-add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
-
-target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_runtime_rs)
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
 
@@ -329,10 +275,10 @@ if(APPLE)
   find_library(COCOA_LIBRARY Cocoa)
   find_library(FOUNDATION_LIBRARY Foundation)
   find_library(APPKIT_LIBRARY AppKit)
-  find_library(COREF_LIBRARY CoreFoundation)
+  find_library(CORE_FRAMEWORK CoreFoundation)
   find_library(RESOLV_LIBRARY resolv)
-  mark_as_advanced(COCOA_LIBRARY FOUNDATION_LIBRARY APPKIT_LIBRARY COREF_LIBRARY RESOLV_LIBRARY)
-  set(EXTRA_LIBS ${COCOA_LIBRARY} ${FOUNDATION_LIBRARY} ${APPKIT_LIBRARY} ${COREF_LIBRARY} ${RESOLV_LIBRARY})
+  mark_as_advanced(COCOA_LIBRARY FOUNDATION_LIBRARY APPKIT_LIBRARY CORE_FRAMEWORK RESOLV_LIBRARY)
+  set(EXTRA_LIBS ${COCOA_LIBRARY} ${FOUNDATION_LIBRARY} ${APPKIT_LIBRARY} ${CORE_FRAMEWORK} ${RESOLV_LIBRARY})
   # Linux uapi constants (enum bpf_map_type, map/stack flags) have no native
   # Darwin header. Provide them via the cross-platform compat shim; placed first
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
@@ -340,67 +286,6 @@ if(APPLE)
   target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
 			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
 endif()
-
-# ---------------------------------------------------------------------------
-# Panic-free no_std Rust runtime crate (Cargo.toml at this directory's
-# root). Zero external crates, so the build is fully offline. A link-time
-# gate (check_symbols.py) fails the build if the archive ever pulls in
-# panics, the allocator, exceptions, unwinding or abort. Cross-compilation
-# selects the matching rustc target triple. The target directory stays under
-# the CMake build tree, so the source tree never grows a runtime/target/
-# directory; the generated Cargo.lock is ignored in .gitignore.
-find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
-if(NOT CARGO_EXECUTABLE)
-  message(FATAL_ERROR
-    "cargo not found; install the Rust toolchain (.github/script/setup-rust.sh)")
-endif()
-
-set(RUST_RUNTIME_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
-set(RUST_RUNTIME_CARGO_TARGET_ARGS "")
-if(CMAKE_CROSSCOMPILING)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-    set(RUST_RUNTIME_TARGET_TRIPLE aarch64-unknown-linux-gnu)
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
-    set(RUST_RUNTIME_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
-  endif()
-  if(DEFINED RUST_RUNTIME_TARGET_TRIPLE)
-    set(RUST_RUNTIME_CARGO_TARGET_ARGS --target ${RUST_RUNTIME_TARGET_TRIPLE})
-    set(RUST_RUNTIME_ARCHIVE
-      ${RUST_RUNTIME_TARGET_DIR}/${RUST_RUNTIME_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
-  endif()
-endif()
-if(NOT DEFINED RUST_RUNTIME_ARCHIVE)
-  set(RUST_RUNTIME_ARCHIVE
-    ${RUST_RUNTIME_TARGET_DIR}/release/libbpftime_runtime_rs.a)
-endif()
-# Expose the archive path to the top-level libbpftime.a packaging step.
-set(RUST_RUNTIME_ARCHIVE ${RUST_RUNTIME_ARCHIVE} PARENT_SCOPE)
-
-file(GLOB RUST_RUNTIME_SOURCES CONFIGURE_DEPENDS
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.rs)
-
-add_custom_command(
-  OUTPUT ${RUST_RUNTIME_ARCHIVE}
-  COMMAND ${CARGO_EXECUTABLE} build --release --offline
-          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
-          --target-dir ${RUST_RUNTIME_TARGET_DIR}
-          ${RUST_RUNTIME_CARGO_TARGET_ARGS}
-  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py
-          ${RUST_RUNTIME_ARCHIVE}
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml ${RUST_RUNTIME_SOURCES}
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  COMMENT "Building panic-free no_std Rust runtime (libbpftime_runtime_rs.a)"
-  VERBATIM
-  USES_TERMINAL
-)
-add_custom_target(bpftime_runtime_rs_build DEPENDS ${RUST_RUNTIME_ARCHIVE})
-
-add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
-set_target_properties(bpftime_runtime_rs PROPERTIES
-  IMPORTED_LOCATION ${RUST_RUNTIME_ARCHIVE})
-add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
-
-target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_runtime_rs)
 
 set(RUNTIME_LINK_LIBS
   -lpthread -lm -ldl
