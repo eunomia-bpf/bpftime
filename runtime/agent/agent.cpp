@@ -36,7 +36,9 @@ typedef int gboolean;
 #endif
 #include <cstdint>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
+#include <sys/mman.h>
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -755,6 +757,16 @@ static void bpftime_agent_main_impl(const gchar *data,
 			std::in_place, get_global_shm_name(), true);
 		if (!shm_lock->owns_lock())
 			return init_fail();
+		// Report a missing session instead of failing silently in the
+		// open_only constructor.
+		if (int probe_fd = shm_open(get_global_shm_name(), O_RDONLY, 0);
+		    probe_fd >= 0) {
+			close(probe_fd);
+		} else {
+			SPDLOG_ERROR("Unable to initialize shared memory {}: errno {}",
+				     get_global_shm_name(), errno);
+			return init_fail();
+		}
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
