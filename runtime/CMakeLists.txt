@@ -278,10 +278,6 @@ set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_
 
 add_subdirectory(agent)
 
-if(BPFTIME_ENABLE_FUZZING)
-  add_subdirectory(fuzz)
-endif()
-
 #
 # Unit testing setup
 #
