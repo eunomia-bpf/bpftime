@@ -21,7 +21,7 @@ add_library(bpftime-syscall-server SHARED
 # Per-TU compiler gates (#1315): other sources still pull boost exception headers.
 if(NOT MSVC)
   set(_noexcept_sources rootless_agent_entry.cpp rootless_map_files.cpp
-      seccomp_notifier.cpp seccomp_raw_syscall.cpp)
+      seccomp_notifier.cpp)
   set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
