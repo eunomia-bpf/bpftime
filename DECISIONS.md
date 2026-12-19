@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (#1459).
+
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+
+  - **Link boundary, no new CMake option**: the generic kernel-user map and the shared perf event array (plus the local fd-table helper) and the `bpf_prog_test_run`/BTF libbpf calls leave `runtime/` for a standalone `attach/kernel_user_map_impl/` static library that has zero Frida/Capstone dependency and is the only component linking `libbpf`/`elf`/`z`. `runtime/CMakeLists.txt` no longer links `bpf`/`libbpf` or adds libbpf include directories, and no build option, flag or environment variable is introduced; the library is added only under the existing `UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF` gate. This builds on the #1437 unification rather than reversing it: the single generic `kernel_user_map_impl` moves as-is.
+  - **Explicit ops registration, no constructors**: the library exposes one C entry point, `bpftime_kernel_user_map_initialize()`, which registers the four `BPF_MAP_TYPE_KERNEL_USER_*` types through the pre-existing `bpftime_register_map_ops` table and fills a plain function-pointer `kernel_support_hooks` table (kernel `BPF_PROG_TEST_RUN` and BTF task-layout resolution). The syscall server, the agent, and the libbpf-enabled unit tests call it explicitly; there is no `__attribute__((constructor))`, no named Boost object, and no hidden global hot-path indirection. A registered `alloc_map` stays authoritative in `map_init()`, so the maps keep working without `BPFTIME_ALLOW_EXTERNAL_MAPS`.
+  - **Behavior preserved**: shared-memory storage, the process-local fd/ringbuf slot tables, `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the perf-event transporter program move unchanged. The runtime reaches the perf-event backend only via the new `bpftime_map_ops::perf_output` slot and the shared-perf-output accessor, never by naming the concrete type. With `BPFTIME_BUILD_WITH_LIBBPF=OFF` every hook slot is null and the callers return their existing `-ENOTSUP`/error behavior.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定

@@ -5,6 +5,9 @@
  */
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#include "bpftime_kernel_support.hpp"
+#endif
 #include "bpftime_shm_internal.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "platform_utils.hpp"
@@ -409,6 +412,11 @@ syscall_context::syscall_context()
 	SPDLOG_DEBUG("Resolved original libc function pointers");
 	// FIXME: merge this into the runtime config
 	load_config_from_env();
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+	// Register the kernel-user maps and libbpf support hooks explicitly;
+	// the core runtime links no libbpf.
+	bpftime_kernel_user_map_initialize();
+#endif
 	auto runtime_config = bpftime::construct_runtime_config_from_env();
 	SPDLOG_INFO("Init bpftime syscall mocking..");
 	SPDLOG_INFO("The log will be written to: {}",

@@ -66,6 +66,7 @@ set(sources
   src/ufunc.cpp
   src/bpf_helper.cpp
   src/platform_utils.cpp
+  src/kernel_support.cpp
 
   src/bpf_map/userspace/array_map.cpp
   src/bpf_map/userspace/fix_hash_map.cpp
@@ -93,12 +94,6 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
   list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_hash_map.cpp)
 endif()
 
-if(UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF)
-  list(APPEND sources
-    src/bpf_map/shared/kernel_user_map.cpp
-    src/bpf_map/shared/perf_event_array_kernel_user.cpp
-  )
-endif()
 
 set(headers
   include/
@@ -190,13 +185,6 @@ if(${BPFTIME_ENABLE_ROCM_ATTACH})
 endif()
 
 set(RUNTIME_DEPS bpftime_vm spdlog::spdlog bpftime_base_attach_impl)
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  # copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS},
-  # which the sources below include as "linux/perf_event.h". Depending only on
-  # `libbpf` (the download step) leaves the copies racing the compile, so a
-  # partially written header surfaces as "unterminated #ifndef".
-  list(APPEND RUNTIME_DEPS libbpf copy_headers)
-endif()
 add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
 
 if(${ENABLE_EBPF_VERIFIER})
@@ -254,12 +242,9 @@ set(RUNTIME_INCLUDE_DIRS
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  list(APPEND RUNTIME_LINK_LIBS ${LIBBPF_LIBRARIES} -lelf -lz)
-  list(APPEND RUNTIME_INCLUDE_DIRS ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
-else()
-  list(APPEND RUNTIME_LINK_LIBS -lz)
-endif()
+# The core runtime links no libbpf; the kernel-user map library in
+# attach/kernel_user_map_impl is the only component that does.
+list(APPEND RUNTIME_LINK_LIBS -lz)
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_LINK_LIBS})
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})
 

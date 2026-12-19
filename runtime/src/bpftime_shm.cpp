@@ -363,7 +363,6 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 	return -1;
 }
 
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 {
 	SPDLOG_DEBUG("Output data into shared perf event array fd {}", map_fd);
@@ -378,23 +377,23 @@ int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 		std::get_if<bpf_map_handler>(&shm.get_handler(map_fd));
 	if (map_handler == nullptr)
 		return -1;
-	if (auto p = map_handler->try_get_shared_perf_event_array_map_impl();
-	    p.has_value()) {
-		int err = (*p)->output_data_into_kernel(buf, sz);
-		if (err < 0) {
-			errno = -err;
-			return -1;
-		}
-		return 0;
-	} else {
+	// The concrete kernel-user map lives in attach/kernel_user_map_impl;
+	// reach it only through the registered ops, never by naming its type.
+	auto fn = bpftime_get_map_ops((int)map_handler->type).perf_output;
+	if (fn == nullptr) {
 		SPDLOG_ERROR(
-			"Expected map {} to be a shared perf event array map",
+			"Expected map {} to have a shared perf event array backend",
 			map_fd);
 		errno = EINVAL;
 		return -1;
 	}
+	long err = fn(map_fd, buf, sz);
+	if (err < 0) {
+		errno = -err;
+		return -1;
+	}
+	return 0;
 }
-#endif
 
 int bpftime_is_prog_array(int fd)
 {

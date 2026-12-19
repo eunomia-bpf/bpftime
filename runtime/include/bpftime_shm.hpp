@@ -208,6 +208,8 @@ struct bpftime_map_ops {
 	// get the next key
 	int (*map_get_next_key)(int id, const void *key, void *next_key,
 				bool from_syscall);
+	// push a perf event through a kernel-shared perf event array
+	long (*perf_output)(int id, const void *buf, unsigned long sz);
 };
 
 // register new map ops
@@ -215,6 +217,9 @@ struct bpftime_map_ops {
 // External map ops needs the syscall-server is running with the map ops
 // enabled.
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
+
+// Ops registered for a map type, or a null-filled entry when absent.
+const bpftime_map_ops &bpftime_get_map_ops(int map_type) noexcept;
 
 } // namespace bpftime
 
@@ -437,9 +442,7 @@ int bpftime_is_software_perf_event(int fd);
 void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 						 int *err_out = nullptr);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);
-#endif
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace);
 
