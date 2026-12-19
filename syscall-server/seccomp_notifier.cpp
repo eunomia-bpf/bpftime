@@ -11,6 +11,7 @@
  * and attach/README.md. Linux x86_64 and aarch64 (seccomp user-notif gate).
  */
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "local_epoll.hpp"
 #include "seccomp_raw_syscall.hpp"
 #include "seccomp_tracer.hpp"
 #include "seccomp_bpf_compat.hpp"
@@ -19,6 +20,7 @@
 #include "rootless_map_files.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -33,8 +35,10 @@
 #include <sched.h>
 #include <spdlog/spdlog.h>
 #include <string>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/poll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -56,6 +60,12 @@
 #define F_DUPFD_CLOEXEC 1030
 #endif
 
+extern "C" {
+bool bpftime_global_shm_is_initialized();
+int bpftime_is_ringbuf_map(int), bpftime_is_array_map(int),
+	bpftime_is_software_perf_event(int), bpftime_is_exist_fake_fd(int);
+}
+
 namespace bpftime
 {
 namespace seccomp
@@ -64,6 +74,7 @@ namespace seccomp
 // state; epoll waits run uncontended because they never mutate that state.
 static std::mutex dispatch_mutex;
 static std::atomic<int> go_seccomp_listener{ -1 };
+static std::atomic<bool> flag_continue_supported{ true };
 
 
 static bool is_mapped_file_syscall(const int64_t *args)
@@ -146,7 +157,8 @@ dispatch_redirected_path_syscall(const int64_t *args)
 				    redirected[6]);
 }
 
-static int64_t dispatch_seccomp_syscall(const int64_t *args)
+static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
+					uint64_t req_id)
 {
 	// BPF_TOKEN_CREATE is newer than bpftime's bundled UAPI. Reject it before
 	// syscall-server startup so userspace loaders fall back to ordinary FDs.
@@ -171,14 +183,40 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args)
 	// no attach/ component are involved.
 	errno = 0;
 	int64_t result;
+	// 1 ms slices notice dead notifications and SHM teardown; indefinite
+	// waits yield to queued notifications so waiters cannot exhaust workers.
 #ifdef __NR_epoll_wait
 	if (args[0] == __NR_epoll_wait || args[0] == __NR_epoll_pwait) {
 #else
 	if (args[0] == __NR_epoll_pwait) {
 #endif
-		result = dispatch_syscall(
-			args[0], args[1], args[2], args[3], args[4],
-			args[5], args[6]);
+		using namespace std::chrono;
+		const int timeout = (int)args[4];
+		const auto start = steady_clock::now();
+		for (bool first = true;; first = false) {
+			if (!bpftime_global_shm_is_initialized())
+				return -EINTR;
+			uint64_t id = req_id;
+			if (!first &&
+			    ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) <
+				    0 &&
+			    errno == ENOENT)
+				return -EINTR;
+			result = dispatch_syscall(args[0], args[1], args[2],
+						  args[3], 0, args[5], args[6]);
+			const long waited =
+				duration_cast<milliseconds>(
+					steady_clock::now() - start)
+					.count();
+			if (result || timeout == 0 ||
+			    (timeout > 0 && waited >= timeout))
+				break;
+			struct pollfd pending = { listener, POLLIN, 0 };
+			if (timeout < 0 && poll(&pending, 1, 0) > 0 &&
+			    (pending.revents & POLLIN))
+				return -EINTR;
+			usleep(1000);
+		}
 	} else {
 		std::lock_guard lock(dispatch_mutex);
 		result = dispatch_syscall(
@@ -190,28 +228,118 @@ static int64_t dispatch_seccomp_syscall(const int64_t *args)
 	return result;
 }
 
-static void send_seccomp_response(int listener,
-				  struct seccomp_notif_resp &response)
+// Send a response; kernels < 5.5 reject FLAG_CONTINUE with EINVAL, so latch
+// it off and let callers fall back to in-process emulation.
+static int send_notif_response(int listener, struct seccomp_notif_resp &resp)
 {
-	while (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &response) < 0) {
+	while (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &resp) < 0) {
 		if (errno == EINTR)
 			continue;
-		// Kernels < 5.5 lack SECCOMP_USER_NOTIF_FLAG_CONTINUE and
-		// reject it with EINVAL; fail with ENOSYS rather than faking
-		// success or leaving the target thread blocked forever.
 		if (errno == EINVAL &&
-		    (response.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0) {
-			response.flags = 0;
-			response.error = -ENOSYS;
-			response.val = 0;
-			continue;
+		    (resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE)) {
+			flag_continue_supported.store(false,
+						      std::memory_order_relaxed);
+			return EINVAL;
 		}
-		if (errno != ENOENT) {
-			SPDLOG_ERROR(
-				"seccomp response SEND failed for request {}: {}",
-				response.id, errno);
+		if (errno != ENOENT)
+			SPDLOG_ERROR("seccomp response SEND failed for request {}: {}",
+				     resp.id, errno);
+		return errno;
+	}
+	return 0;
+}
+
+static bool try_send_continue(int listener, uint64_t id)
+{
+	if (!flag_continue_supported.load(std::memory_order_relaxed))
+		return false;
+	struct seccomp_notif_resp resp = {};
+	resp.id = id;
+	resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+	// Only the < 5.5 EINVAL latch falls back to emulation. A dead
+	// notification (ENOENT, e.g. a Go SIGURG preemption) is restarted
+	// and notified again by the kernel, so it must not be re-emulated.
+	return send_notif_response(listener, resp) != EINVAL;
+}
+
+// Redirectable virtual paths, mirroring resolve_redirected_path(); raw
+// string_view match needs no heap or throw. Unlisted paths run natively.
+static bool is_redirected_synthetic_path(const char *raw_path, bool writable)
+{
+	const std::string_view path(raw_path);
+	if (path == "/sys/kernel/btf/vmlinux") {
+		const char *btf = getenv("BPFTIME_BTF_PATH");
+		return btf != nullptr && btf[0] != '\0';
+	}
+	// w=true redirects even write callers; w=false reads only.
+	static constexpr struct synthetic_path {
+		std::string_view path;
+		bool w;
+	} catalogue[] = {
+		{ "/proc/kallsyms", true },
+		{ "/sys/kernel/tracing/kprobe_events", false },
+		{ "/sys/kernel/tracing/uprobe_events", false },
+		{ "/sys/kernel/debug/tracing/kprobe_events", false },
+		{ "/sys/kernel/debug/tracing/uprobe_events", false },
+		{ "/sys/bus/event_source/devices/uprobe/type", true },
+		{ "/sys/bus/event_source/devices/uprobe/format/retprobe", true },
+		{ "/sys/bus/event_source/devices/kprobe/type", true },
+		{ "/sys/bus/event_source/devices/kprobe/format/retprobe", true },
+	};
+	for (const auto &entry : catalogue)
+		if (path == entry.path)
+			return entry.w || !writable;
+	return path.starts_with("/sys/kernel/tracing/events/") ||
+	       path.starts_with("/sys/kernel/debug/tracing/events/");
+}
+
+// Best-effort, not a security boundary: the seccomp_unotify(2) TOCTOU window.
+static bool seccomp_syscall_runs_native(const int64_t *a)
+{
+	switch ((int)a[0]) {
+	case __NR_mmap: {
+		const int fd = (int)a[5];
+		return !bpftime_is_ringbuf_map(fd) &&
+		       !bpftime_is_array_map(fd) &&
+		       !bpftime_is_software_perf_event(fd);
+	}
+	// Emulated epoll fds live in the local table, not the shm table.
+	case __NR_dup3:
+		if (bpftime_is_epoll_handler((int)a[2]))
+			return false;
+		[[fallthrough]];
+	case __NR_close:
+	case __NR_fcntl:
+		return !bpftime_is_exist_fake_fd((int)a[1]) &&
+		       !bpftime_is_epoll_handler((int)a[1]);
+	case __NR_statfs:
+		return a[2] == 0 ||
+		       !is_tracefs_mount_path(reinterpret_cast<const char *>(a[1]));
+	case __NR_readlinkat:
+		return !is_mapped_file_syscall(a);
+	case __NR_openat:
+	case __NR_newfstatat:
+	case __NR_statx:
+	case __NR_faccessat:
+#ifdef __NR_faccessat2
+	case __NR_faccessat2:
+#endif
+		// Redirect targets are absolute; relative paths stay emulated.
+		if (is_mapped_file_syscall(a))
+			return false;
+		{
+			const char *p = reinterpret_cast<const char *>(a[2]);
+			if (p == nullptr)
+				return true;
+			if (p[0] != '/')
+				return false;
+			const bool write =
+				(int)a[0] == __NR_openat &&
+				((int)a[3] & (O_ACCMODE | O_TRUNC | O_CREAT));
+			return !is_redirected_synthetic_path(p, write);
 		}
-		break;
+	default:
+		return false;
 	}
 }
 
@@ -243,24 +371,30 @@ static void *go_seccomp_worker(void *arg)
 		if (raw_syscall(SYS_tgkill, owner_tgid,
 				static_cast<pid_t>(request.pid), 0, 0, 0,
 				0) != 0) {
-			response.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-		} else {
-			int64_t args[] = {
-				(int64_t)request.data.nr,
-				(int64_t)request.data.args[0],
-				(int64_t)request.data.args[1],
-				(int64_t)request.data.args[2],
-				(int64_t)request.data.args[3],
-				(int64_t)request.data.args[4],
-				(int64_t)request.data.args[5],
-			};
-			int64_t result = dispatch_seccomp_syscall(args);
-			if (result < 0 && result >= -4095)
-				response.error = (int32_t)result;
-			else
-				response.val = result;
+			if (!try_send_continue(listener, request.id)) {
+				response.error = -ENOSYS;
+				send_notif_response(listener, response);
+			}
+			continue;
 		}
-		send_seccomp_response(listener, response);
+		int64_t args[7] = { (int64_t)request.data.nr };
+		for (int i = 0; i < 6; i++)
+			args[i + 1] = (int64_t)request.data.args[i];
+		bool native = !bpftime_global_shm_is_initialized();
+		if (!native &&
+		    flag_continue_supported.load(std::memory_order_relaxed)) {
+			std::lock_guard lock(dispatch_mutex);
+			native = seccomp_syscall_runs_native(args);
+		}
+		if (native && try_send_continue(listener, request.id))
+			continue;
+		int64_t result = dispatch_seccomp_syscall(args, listener,
+							 request.id);
+		if (result < 0 && result >= -4095)
+			response.error = (int32_t)result;
+		else
+			response.val = result;
+		send_notif_response(listener, response);
 	}
 }
 
@@ -268,7 +402,7 @@ static bool start_go_seccomp_workers()
 {
 	const auto owner_arg =
 		reinterpret_cast<void *>(static_cast<intptr_t>(getpid()));
-	constexpr size_t worker_count = 4;
+	constexpr size_t worker_count = 8;
 	for (size_t i = 0; i < worker_count; i++) {
 		pthread_t tid;
 		if (pthread_create(&tid, nullptr, go_seccomp_worker,
