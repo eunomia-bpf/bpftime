@@ -162,8 +162,13 @@ class handler_manager {
 	handler_manager &operator=(const handler_manager &) = delete;
 	handler_manager &operator=(handler_manager &&) noexcept = default;
 
+	static constexpr uint64_t shm_abi_version =
+		0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
+		sizeof(long_name_slot) ^ sizeof(handler_variant_vector);
+	bool abi_valid() const noexcept { return abi_version == shm_abi_version; }
     private:
 	friend class shm_json_import;
+	uint64_t abi_version = shm_abi_version;
 	handler_variant_vector handlers;
 	long_name_slot long_name_slots[BPFTIME_LONG_NAME_SLOTS] = {};
 };
