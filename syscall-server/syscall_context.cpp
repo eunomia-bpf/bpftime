@@ -56,7 +56,6 @@
 #include "perf_event_sampler.hpp"
 #include "synthetic_kallsyms.hpp"
 #include <optional>
-#include <sys/mman.h>
 #include <string>
 #include <unistd.h>
 #include <regex>
@@ -273,118 +272,111 @@ void syscall_context::load_config_from_env()
 	}
 }
 
+#if __linux__
 namespace {
-struct system_analysis_compat_value {
-	uint64_t address;
-	uint32_t pid;
-	int32_t error;
-	uint8_t code[128];
+// Rootless synthetic id of syscalls/sys_enter_bpf (rootless_synthetic_id_for_event).
+constexpr int32_t SYS_ENTER_BPF_SYNTHETIC_ID =
+	0x40000000 + 2 * (__NR_bpf + 1);
+
+// Kernel contexts: tracepoint sys_enter_bpf and raw sys_enter (args[0] = pt_regs).
+struct tracepoint_sys_enter_context {
+	unsigned short common_type;
+	unsigned char common_flags;
+	unsigned char common_preempt_count;
+	int common_pid;
+	long syscall_id;
+	unsigned long args[6];
+};
+struct raw_tracepoint_context {
+	uint64_t args[2];
 };
 
-// Default struct pt_regs stack offset used when emulating a sys_enter
-// raw tracepoint without an explicit override.
-constexpr unsigned long DEFAULT_SYSTEM_ANALYSIS_PTREGS_OFFSET = 4096;
+enum class analysis_event_kind : uint8_t {
+	sys_enter_bpf_tracepoint,
+	sys_enter_raw_tracepoint,
+};
 
-// Resolve the effective pt_regs offset for userspace sys_enter emulation.
-// An unset variable selects the default, an explicit "0" disables the
-// emulation, and malformed input falls back to the default instead of
-// silently breaking the lookup.
-unsigned long resolve_system_analysis_ptregs_offset(const char *offset_text)
+// Flat fixed-size .bss table; no heap container or lock; free slots have handle_fd < 0.
+struct analysis_attach_entry {
+	int handle_fd = -1;
+	int prog_fd = -1;
+	uint64_t cookie = 0;
+	analysis_event_kind kind =
+		analysis_event_kind::sys_enter_bpf_tracepoint;
+};
+analysis_attach_entry analysis_attaches[16];
+
+void forget_analysis_attach(int handle_fd) noexcept
 {
-	if (offset_text == nullptr)
-		return DEFAULT_SYSTEM_ANALYSIS_PTREGS_OFFSET;
-	char *end = nullptr;
-	errno = 0;
-	unsigned long offset = strtoul(offset_text, &end, 0);
-	if (errno != 0 || end == offset_text || *end != '\0')
-		return DEFAULT_SYSTEM_ANALYSIS_PTREGS_OFFSET;
-	return offset;
+	for (auto &entry : analysis_attaches)
+		if (entry.handle_fd == handle_fd)
+			entry.handle_fd = -1;
 }
 
-void maybe_complete_system_analysis(int map_fd, void *value)
+// Registers under the handle the client closes; false when the table is full.
+bool register_analysis_attach(int handle_fd, int prog_fd, uint64_t cookie,
+			      analysis_event_kind kind) noexcept
 {
-	// Kernel mode runs the real BPF program and reads kernel memory itself.
-	if (getenv("BPFTIME_RUN_WITH_KERNEL") != nullptr)
-		return;
-	bpftime::bpf_map_attr map_attr;
-	const char *map_name = nullptr;
-	bpftime::bpf_map_type map_type;
-	if (bpftime_map_get_info(map_fd, &map_attr, &map_name, &map_type) < 0 ||
-	    map_name == nullptr || strcmp(map_name, "system_analysis") != 0 ||
-	    map_attr.value_size < sizeof(system_analysis_compat_value))
-		return;
-	auto *analysis = static_cast<system_analysis_compat_value *>(value);
-	if (analysis->pid == 0)
-		return;
-	const auto complete_tpbase = [&](uint32_t tpbase_offset) {
-		memset(analysis->code, 0, sizeof(analysis->code));
-#if defined(__x86_64__)
-		// mov %rsi, offset(%rdi), decoded from x86_fsbase_write_task.
-		analysis->code[0] = 0x48;
-		analysis->code[1] = 0x89;
-		analysis->code[2] = 0xb7;
-		memcpy(&analysis->code[3], &tpbase_offset,
-		       sizeof(tpbase_offset));
-#elif defined(__aarch64__)
-		// ldr x0, [x0, #offset], decoded from tls_set.
-		uint32_t insn =
-			0xf9400000U | (((tpbase_offset / 8U) & 0xfffU) << 10);
-		memcpy(analysis->code, &insn, sizeof(insn));
-#endif
-		analysis->address = 0;
-		analysis->error = 0;
-		analysis->pid = 0;
-	};
-#if defined(__x86_64__)
-	const char *tpbase_address_text =
-		getenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS");
-	const char *tpbase_offset_text =
-		getenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-	if (tpbase_address_text != nullptr && tpbase_offset_text != nullptr) {
-		char *address_end = nullptr;
-		char *offset_end = nullptr;
-		errno = 0;
-		unsigned long long address =
-			strtoull(tpbase_address_text, &address_end, 0);
-		unsigned long offset =
-			strtoul(tpbase_offset_text, &offset_end, 0);
-		if (errno == 0 && address_end != tpbase_address_text &&
-		    *address_end == '\0' &&
-		    offset_end != tpbase_offset_text &&
-		    *offset_end == '\0' && offset <= UINT32_MAX &&
-		    analysis->address == address) {
-			complete_tpbase((uint32_t)offset);
-			return;
-		}
+	for (auto &entry : analysis_attaches) {
+		if (entry.handle_fd >= 0)
+			continue;
+		entry = { handle_fd, prog_fd, cookie, kind };
+		return true;
 	}
-	if (analysis->address ==
-	    bpftime::SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR) {
-		complete_tpbase(
-			(uint32_t)bpftime_get_current_task_tpbase_offset());
+	return false;
+}
+
+bool is_sys_enter_bpf_perf_event(int perf_fd) noexcept
+{
+	const auto *handler = std::get_if<bpftime::bpf_perf_event_handler>(
+		&bpftime::shm_holder.global_shared_memory.get_handler(perf_fd));
+	const auto *tp = handler == nullptr ? nullptr :
+		std::get_if<bpftime::tracepoint_perf_event_data>(
+			&handler->data);
+	return tp != nullptr &&
+	       tp->tracepoint_id == SYS_ENTER_BPF_SYNTHETIC_ID;
+}
+
+// Runs one attached analysis program with the kernel tracepoint context.
+void run_analysis_program(const analysis_attach_entry &entry) noexcept
+{
+	const auto *handler = std::get_if<bpftime::bpf_prog_handler>(
+		&bpftime::shm_holder.global_shared_memory.get_handler(
+			entry.prog_fd));
+	if (handler == nullptr)
 		return;
+	bpftime::bpftime_prog prog(handler->insns.data(),
+				   handler->insns.size(),
+				   handler->name.c_str());
+	prog.set_prog_fd(entry.prog_fd);
+	if (bpftime::load_prog_and_helpers(
+		    &prog, bpftime::bpftime_get_runtime_config()) < 0)
+		return;
+	bpftime::current_thread_bpf_cookie = entry.cookie;
+	uint64_t retval = 0;
+	if (entry.kind == analysis_event_kind::sys_enter_bpf_tracepoint) {
+		tracepoint_sys_enter_context tp{};
+		tp.syscall_id = __NR_bpf;
+		(void)prog.bpftime_prog_exec(&tp, sizeof(tp), &retval);
+	} else {
+		raw_tracepoint_context raw{ {
+			bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_PTREGS_OFFSET, 0 } };
+		(void)prog.bpftime_prog_exec(&raw, sizeof(raw), &retval);
 	}
-#elif defined(__aarch64__)
-	if (analysis->address == bpftime::SYNTHETIC_ARM64_TLS_SET_ADDR) {
-		complete_tpbase(
-			(uint32_t)bpftime_get_current_task_tpbase_offset());
-		return;
-	}
-#endif
-	const unsigned long ptregs_offset =
-		resolve_system_analysis_ptregs_offset(
-			getenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET"));
-	if (ptregs_offset == 0 || ptregs_offset > UINT32_MAX ||
-	    analysis->address >= 4096)
-		return;
-	const unsigned long offset = ptregs_offset;
-	constexpr uint64_t stack_base = 1ULL << 20;
-	memcpy(analysis->code, &stack_base, sizeof(stack_base));
-	analysis->address = stack_base + offset;
-	analysis->error = 0;
-	analysis->pid = 0;
+	bpftime::current_thread_bpf_cookie.reset();
+}
+
+void fire_analysis_tracepoints() noexcept
+{
+	for (const auto &entry : analysis_attaches)
+		if (entry.handle_fd >= 0)
+			run_analysis_program(entry);
 }
 } // namespace
-
+#else
+static inline void fire_analysis_tracepoints() noexcept {}
+static inline void forget_analysis_attach(int) noexcept {}
+#endif
 bool syscall_context::mock_enabled_for_current_thread() const noexcept
 {
 	return mock_disable_depth == 0 &&
@@ -619,9 +611,9 @@ bool syscall_context::try_startup()
 
 int syscall_context::handle_close(int fd)
 {
+	forget_analysis_attach(fd);
 	if (!mock_active_for_current_thread())
 		return orig_close_fn(fd);
-	SPDLOG_DEBUG("Calling mocked close");
 	if (!try_startup())
 		return orig_close_fn(fd);
 	if (fd >= 0 && static_cast<size_t>(fd) < MAX_MAX_FD_COUNT) {
@@ -1031,10 +1023,10 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			attr->map_fd, (const void *)(uintptr_t)attr->key);
 		if (value_ptr == nullptr)
 			return -1;
+		// Fire attached analysis bytecode before copying the value out.
+		fire_analysis_tracepoints();
 		memcpy((void *)(uintptr_t)attr->value, value_ptr,
 		       bpftime_map_value_size_from_syscall(attr->map_fd));
-		maybe_complete_system_analysis(
-			attr->map_fd, (void *)(uintptr_t)attr->value);
 		return 0;
 	}
 	case BPF_MAP_UPDATE_ELEM: {
@@ -1394,6 +1386,13 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		} else if (id < 0) {
 			orig_close_fn(reserved_fd);
 		}
+		if (id >= 0 && is_sys_enter_bpf_perf_event(target_fd) &&
+		    !register_analysis_attach(
+			    reserved_fd, prog_fd,
+			    attr->link_create.perf_event.bpf_cookie,
+			    analysis_event_kind::sys_enter_bpf_tracepoint)) {
+			handle_close(reserved_fd); errno = ENOSPC; return -1;
+		}
 		return id;
 	}
 	case BPF_RAW_TRACEPOINT_OPEN: {
@@ -1403,29 +1402,23 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
-		const unsigned long ptregs_offset =
-			resolve_system_analysis_ptregs_offset(getenv(
-				"BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET"));
-		// An explicit "0" disables the emulation; an unset variable
-		// selects the default pt_regs offset.
-		if (ptregs_offset == 0)
+		const int prog_fd = static_cast<int>(attr->raw_tracepoint.prog_fd);
+		if (!bpftime_is_prog_fd(prog_fd)) { errno = EBADF; return -1; }
+		const char *name = reinterpret_cast<const char *>(attr->raw_tracepoint.name);
+		if (attr->raw_tracepoint.name < 4096) { errno = EFAULT; return -1; }
+		if (strcmp(name, "sys_enter") != 0)
 			return orig_syscall_fn(__NR_bpf, (long)cmd,
 					       (long)(uintptr_t)attr,
 					       (long)size);
-		const char *name = reinterpret_cast<const char *>(
-			(uintptr_t)attr->raw_tracepoint.name);
-		if (name == nullptr || strcmp(name, "sys_enter") != 0)
-			return orig_syscall_fn(__NR_bpf, (long)cmd,
-					       (long)(uintptr_t)attr,
-					       (long)size);
-		// Keep a regular-file backing: fstat() on the emulated handle
-		// must report S_ISREG so callers can tell it apart from a
-		// kernel anonymous-inode bpf fd (see
-		// test_system_analysis_ptregs.cpp).
+		// Regular-file backing: fstat() reports S_ISREG, unlike a kernel bpf fd.
 		int fd = create_unlinked_mock_fd(true);
-		SPDLOG_DEBUG(
-			"Created system-analysis raw tracepoint handle {} with pt_regs offset {}",
-			fd, ptregs_offset);
+		if (fd < 0)
+			return -1;
+		if (!register_analysis_attach(
+			    fd, prog_fd, attr->raw_tracepoint.cookie,
+			    analysis_event_kind::sys_enter_raw_tracepoint)) {
+			orig_close_fn(fd); errno = ENOSPC; return -1;
+		}
 		return fd;
 	}
 	case BPF_MAP_FREEZE: {
@@ -1897,8 +1890,16 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 			return orig_ioctl_fn(fd, req, data);
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
-		if (res >= 0)
+		if (res >= 0) {
+			if (is_sys_enter_bpf_perf_event(fd) &&
+			    !register_analysis_attach(
+				    fd, static_cast<int>(data), 0,
+				    analysis_event_kind::
+					    sys_enter_bpf_tracepoint)) {
+				errno = ENOSPC; return -1;
+			}
 			return bpftime_is_software_perf_event(fd) ? 0 : res;
+		}
 		SPDLOG_WARN(
 			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
 			res);

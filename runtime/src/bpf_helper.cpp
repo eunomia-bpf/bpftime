@@ -355,19 +355,64 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 #endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// Per-thread backing of the synthetic task_struct window; served via probe read.
 static __thread const void *bpftime_current_synthetic_task_base
 	__attribute__((tls_model("initial-exec"))) = nullptr;
 static __thread size_t bpftime_current_synthetic_task_size
 	__attribute__((tls_model("initial-exec"))) = 0;
 
-static inline bool is_current_synthetic_task_range(uintptr_t addr,
-						   size_t size) noexcept
+// Serves synthetic kernel reads: 0 served, -EFAULT boundary cross, 1 host path.
+static int64_t
+synthetic_kernel_probe_read(void *dst, uintptr_t addr, size_t size) noexcept
 {
-	const auto base = reinterpret_cast<uintptr_t>(
-		bpftime_current_synthetic_task_base);
-	const size_t len = bpftime_current_synthetic_task_size;
-	return base != 0 && addr >= base && size <= len &&
-	       (addr - base) <= (len - size);
+	if (addr == bpftime::SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR ||
+	    addr == bpftime::SYNTHETIC_ARM64_TLS_SET_ADDR) {
+		if (size > 128)
+			return -EFAULT;
+		auto *out = static_cast<uint8_t *>(dst);
+		const uint32_t off = static_cast<uint32_t>(bpftime_get_current_task_tpbase_offset());
+#if defined(__x86_64__)
+		constexpr size_t stub_len = 7; // mov %rsi, offset(%rdi)
+		if (size >= stub_len) {
+			out[0] = 0x48; out[1] = 0x89; out[2] = 0xb7;
+			memcpy(out + 3, &off, sizeof(off));
+		}
+#else
+		constexpr size_t stub_len = 4; // ldr x0, [x0, #offset]
+		if (size >= stub_len) {
+			const uint32_t insn = 0xf9400000U | (((off / 8U) & 0xfffU) << 10);
+			memcpy(out, &insn, sizeof(insn));
+		}
+#endif
+		if (size > stub_len)
+			memset(out + stub_len, 0, size - stub_len);
+		return 0;
+	}
+	const uintptr_t task = bpftime::SYNTHETIC_CURRENT_TASK_ADDR;
+	const uintptr_t stack_end = bpftime::SYNTHETIC_TASK_STACK_ADDR +
+				    bpftime::SYNTHETIC_CURRENT_TASK_SIZE;
+	if (addr < task || addr >= stack_end)
+		return 1;
+	if (addr < bpftime::SYNTHETIC_TASK_STACK_ADDR) {
+		const size_t off = addr - task;
+		if (bpftime_current_synthetic_task_base == nullptr ||
+		    size > bpftime_current_synthetic_task_size ||
+		    off > bpftime_current_synthetic_task_size - size)
+			return -EFAULT;
+		memcpy(dst,
+		       static_cast<const uint8_t *>(
+			       bpftime_current_synthetic_task_base) +
+			       off,
+		       size);
+	} else {
+		const size_t off =
+			addr - bpftime::SYNTHETIC_TASK_STACK_ADDR;
+		if (size >
+		    bpftime::SYNTHETIC_CURRENT_TASK_SIZE - off)
+			return -EFAULT;
+		memset(dst, 0, size);
+	}
+	return 0;
 }
 #endif
 
@@ -379,12 +424,12 @@ int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
 		return -EFAULT;
 	}
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	if (unlikely(bpftime::current_perf_sample_override != nullptr) &&
-	    is_current_synthetic_task_range(static_cast<uintptr_t>(ptr),
-					    static_cast<size_t>(size))) {
-		memcpy((void *)dst, (const void *)(uintptr_t)ptr, (size_t)size);
-		return 0;
-	}
+	// Synthetic canonical addresses are never host-mapped; serve first.
+	if (int64_t served = synthetic_kernel_probe_read(
+		    (void *)dst, static_cast<uintptr_t>(ptr),
+		    static_cast<size_t>(size));
+	    served != 1)
+		return served;
 #endif
 #ifdef ENABLE_PROBE_READ_CHECK
 	return probe_read_memory((void *)dst, (void *)ptr, (size_t)size) ?
@@ -859,6 +904,7 @@ static long btf_member_offset(const struct btf *btf, int type_id,
 struct task_struct_layout {
 	size_t size = 64 * 1024;
 	long tpbase = -1;
+	long stack = -1;
 	long pid = -1;
 	long tgid = -1;
 };
@@ -910,6 +956,17 @@ static const task_struct_layout &resolve_task_layout()
 						    sizeof(uint32_t))
 						*field.second = offset;
 				}
+				// task_struct.stack: entry-stack base pointer.
+				int stack_type = 0;
+				const long stack_offset =
+					btf_member_offset(btf, id, "stack",
+							  &stack_type);
+				if (stack_offset >= 0 &&
+				    size_t(stack_offset) <=
+					    result.size - sizeof(void *) &&
+				    btf__resolve_size(btf, stack_type) ==
+					    (int64_t)sizeof(void *))
+					result.stack = stack_offset;
 				long offset = 0;
 				int type_id = (int)id;
 				for (const char *member : path) {
@@ -944,6 +1001,13 @@ long bpftime_get_current_task_tpbase_offset() noexcept
 #else
 	return 0x8c0;
 #endif
+}
+
+// Fallback entry-stack slot, clear of the no-BTF thread-pointer slots.
+long bpftime_get_current_task_stack_offset() noexcept
+{
+	const long offset = resolve_task_layout().stack;
+	return offset >= 0 ? offset : 0x1000;
 }
 #endif
 
@@ -1013,7 +1077,12 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 		memcpy(task + tpbase_offset, &thread_pointer,
 		       sizeof(thread_pointer));
 	}
-	return (uint64_t)(uintptr_t)task;
+	const long stack_slot = bpftime_get_current_task_stack_offset();
+	if (static_cast<size_t>(stack_slot) <= task_storage_size - sizeof(void *)) {
+		const uint64_t stack_base = bpftime::SYNTHETIC_TASK_STACK_ADDR;
+		memcpy(task + stack_slot, &stack_base, sizeof(stack_base));
+	}
+	return bpftime::SYNTHETIC_CURRENT_TASK_ADDR;
 #else
 	return 0;
 #endif

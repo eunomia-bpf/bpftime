@@ -216,6 +216,14 @@ struct bpftime_map_ops {
 // enabled.
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
 
+// Fixed unmappable synthetic kernel addresses served by get_current_task()/
+// probe_read_kernel(): task window, zero-filled entry stack and tpbase stubs.
+constexpr uint64_t SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR = 0xffffffff81200700ULL;
+constexpr uint64_t SYNTHETIC_ARM64_TLS_SET_ADDR = 0xffffffff81200800ULL;
+constexpr uint64_t SYNTHETIC_CURRENT_TASK_ADDR = 0xffffc0de00000000ULL;
+constexpr uint64_t SYNTHETIC_CURRENT_TASK_SIZE = 64ULL * 1024ULL;
+constexpr uint64_t SYNTHETIC_TASK_STACK_ADDR = 0xffffc0de00010000ULL;
+constexpr uint64_t SYNTHETIC_PTREGS_OFFSET = 4096ULL;
 } // namespace bpftime
 
 extern "C" {
@@ -236,6 +244,10 @@ bool bpftime_global_shm_is_initialized();
 // Cached byte offset of the thread-pointer slot in the synthetic
 // task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
 long bpftime_get_current_task_tpbase_offset() noexcept;
+
+// Entry-stack pointer slot in the synthetic task_struct; BTF-resolved, with
+// a fixed fallback when kernel BTF is unusable.
+long bpftime_get_current_task_stack_offset() noexcept;
 
 // JSON import/load restore definitions, not map values or live queue state.
 // The caller must quiesce the registry (no concurrent readers or writers).

@@ -282,8 +282,6 @@ Syscall server (loader):
 | `BPFTIME_BTF_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/sys/kernel/btf/vmlinux`. |
 | `BPFTIME_PERF_STACK_BYTES` | `perf_event_sampler.hpp` | User stack bytes per software perf-event sample, 1024–65528. Default 8192. |
 | `BPFTIME_PERF_RING_PAGES` | `perf_event_sampler.hpp` | Data pages per thread of the software perf-event ring, up to 1024. Default 16. |
-| `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` | `syscall_context.cpp` | With `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET`, the address that system-analysis requests read as the thread base (x86_64). |
-| `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` | `syscall_context.cpp` | `pt_regs` offset for userspace `sys_enter` emulation; `0` disables the emulation. |
 
 Text-segment transformer (`attach/text_segment_transformer/agent-transformer.cpp`):
 

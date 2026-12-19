@@ -97,6 +97,21 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(syscall-server)` under the existing unconditional build flow (the previous `runtime/CMakeLists.txt` inclusion had no platform/option gate), and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added, per "不需要新增 flag". Relative include paths and the existing architecture guard are adjusted for the new directory depth only.
   - **Boundary preserved, zero hot-path change**: the fake kernel still links the `runtime` target in one direction only; `runtime/src/`, `runtime/include/`, and `runtime/agent/` gain no back-references into `syscall-server/`, and no runtime/agent source or hot-path code changes — only build wiring, build-tree path strings (CLI, workflows, scripts, examples), and documentation paths.
 
+- **2026-12-18: replace the hardcoded 144-byte `system_analysis` fallback with generic `bpf_get_current_task` / `bpf_probe_read_kernel` primitives and native tracepoint execution**.
+
+  > 按写死的 144 字节结构体填回退数据 我觉得不对吧? 你想想这个长期怎么解决?
+  >
+  > 这些都做掉.
+  >
+  > 全部都要显著减少.
+  >
+  > 最好都是净减少, 立刻并行, 记住, 以后这些问题禁止问我, 寄到很多地方
+
+  - **No struct-coupled map completion**: `maybe_complete_system_analysis()`, the hardcoded `system_analysis_compat_value` and every `"system_analysis"` map-name special case are removed from `syscall_context.cpp`. Map values are only ever written by the attached eBPF bytecode itself, so 144-byte, 152-byte and any future `SystemAnalysis` layout run unchanged.
+  - **Generic synthetic kernel address space**: `bpf_get_current_task()` returns one fixed unmappable canonical address (`SYNTHETIC_CURRENT_TASK_ADDR`, declared with the other synthetic addresses in `runtime/include/bpftime_shm.hpp`); `bpf_probe_read_kernel()` serves the per-thread synthetic `task_struct`, a zero-filled synthetic entry stack with a fixed entry `pt_regs`, and read-only thread-pointer instruction stubs at the synthetic `x86_fsbase_write_task` / `tls_set` addresses. Reads crossing a synthetic window return `-EFAULT`.
+  - **Generic tracepoint invocation in the syscall server**: unmodified `tracepoint/syscalls/sys_enter_bpf` (`BPF_LINK_CREATE` on a rootless tracepoint perf event, including the `PERF_EVENT_IOC_SET_BPF` ioctl path) and `raw_tracepoint/sys_enter` (`BPF_RAW_TRACEPOINT_OPEN`) attachments are recorded in a flat fixed-size table and fired on the next emulated `bpf()` syscall, with the context each kernel tracepoint would provide. State is `.bss` only: no heap container, no lock, no new environment variable.
+  - **Removed environment variables**: `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` and `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` no longer exist; `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` remains as the optional `task_struct` thread-pointer slot override.
+
 - **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
 
   > 为啥不是放在 example 里面? 我没允许不要创新的 CI 文件. 内核相关的兼容测试也必须都在一个 CI 里面

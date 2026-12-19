@@ -55,12 +55,7 @@ struct shm_fixture {
 	}
 };
 #if defined(__x86_64__) || defined(__aarch64__)
-struct analysis_value {
-	uint64_t address;
-	uint32_t pid;
-	int32_t error;
-	uint8_t code[128];
-};
+extern "C" int64_t bpftime_probe_read(uint64_t, int64_t, uint64_t, uint64_t, uint64_t);
 #endif
 
 constexpr const char *UPROBE_TYPE_VIRTUAL_PATH =
@@ -69,7 +64,7 @@ constexpr const char *KPROBE_TYPE_VIRTUAL_PATH =
 	"/sys/bus/event_source/devices/kprobe/type";
 } // namespace
 
-TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
+TEST_CASE("cached real-file synthetic files and synthetic tpbase stub",
 	  "[syscall-server][mock-file][system-analysis]")
 {
 	shm_fixture fixture;
@@ -92,43 +87,27 @@ TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 	REQUIRE(ctx.handle_close(fd) == 0);
 #if defined(__x86_64__) || defined(__aarch64__)
 	ctx.try_startup();
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS");
 	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET");
-	unsetenv("BPFTIME_RUN_WITH_KERNEL");
-	bpftime::bpf_map_attr attr{
-		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
-		.value_size = sizeof(analysis_value), .max_ents = 1
-	};
-	int map_fd = bpftime_maps_create(-1, "system_analysis", attr);
-	REQUIRE(map_fd >= 0);
+	// probe_read_kernel serves the read-only tpbase stub via the synthetic
+	// kallsyms address, with no map-name coupling or hardcoded value layout.
 #if defined(__x86_64__)
 	constexpr uint64_t addr =
 		bpftime::SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR;
 #elif defined(__aarch64__)
 	constexpr uint64_t addr = bpftime::SYNTHETIC_ARM64_TLS_SET_ADDR;
 #endif
-	analysis_value value{ .address = addr, .pid = 4321 };
-	uint32_t key = 0;
-	REQUIRE(bpftime_map_update_elem(map_fd, &key, &value, 0) == 0);
-	analysis_value result{};
-	union bpf_attr lookup{
-		.map_fd = (uint32_t)map_fd, .key = (uint64_t)&key,
-		.value = (uint64_t)&result
-	};
-	REQUIRE(ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &lookup,
-				  sizeof(lookup)) == 0);
-	REQUIRE(result.pid == 0);
-	REQUIRE(result.address == 0);
+	uint8_t code[128] = {};
+	REQUIRE(bpftime_probe_read(reinterpret_cast<uint64_t>(code),
+				   sizeof(code), addr, 0, 0) == 0);
 	uint32_t off = 0;
 #if defined(__x86_64__)
-	REQUIRE(result.code[0] == 0x48);
-	REQUIRE(result.code[1] == 0x89);
-	REQUIRE(result.code[2] == 0xb7);
-	memcpy(&off, &result.code[3], sizeof(off));
+	REQUIRE(code[0] == 0x48);
+	REQUIRE(code[1] == 0x89);
+	REQUIRE(code[2] == 0xb7);
+	memcpy(&off, &code[3], sizeof(off));
 #elif defined(__aarch64__)
 	uint32_t insn = 0;
-	memcpy(&insn, result.code, sizeof(insn));
+	memcpy(&insn, code, sizeof(insn));
 	REQUIRE(insn == (0xf9400000U |
 			 (((bpftime_get_current_task_tpbase_offset() / 8U) &
 			   0xfffU)
