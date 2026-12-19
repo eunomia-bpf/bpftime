@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/select.h>
 #include <type_traits>
@@ -64,8 +64,9 @@ struct local_epoll_table {
 	size_t entry_count;
 };
 static_assert(std::is_trivially_destructible_v<local_epoll_table>);
-
 local_epoll_table g_local_epoll{};
+
+
 
 void sync_session(const bpftime_shm &shm) noexcept
 {
@@ -141,11 +142,20 @@ int bpftime_epoll_create_at(int fd)
 
 int bpftime_epoll_create()
 {
-	int fd = shm_holder.global_shared_memory.open_fake_fd();
-	if (fd < 0)
-		return fd;
+	auto &shm = shm_holder.global_shared_memory;
+	sync_session(shm);
+	// Syscall-server mode: allocate_unused_slot() reserves a real
+	// /dev/null descriptor through the handle fd hooks. Standalone: a
+	// pure high-end shared-memory index; the allocator skips live epoll
+	// numbers through its optional epoll predicate.
+	int fd = shm.allocate_unused_slot();
+	if (fd < 0) {
+		errno = fd == -ENOSPC ? ENOSPC : EINVAL;
+		return -1;
+	}
 	if (bpftime_epoll_create_at(fd) < 0) {
-		close(fd);
+		shm.release_unused_slot(fd);
+		errno = ENOSPC;
 		return -1;
 	}
 	return fd;
@@ -162,6 +172,7 @@ int bpftime_is_epoll_handler(int fd)
 	const auto *mgr = shm.get_manager();
 	return (mgr != nullptr && mgr->is_allocated(fd)) ? 0 : 1;
 }
+
 
 int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 				    epoll_data_t extra_data)
