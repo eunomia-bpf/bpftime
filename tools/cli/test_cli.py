@@ -25,6 +25,12 @@ FAILURES = []
 READY_TIMEOUT = 20
 EXIT_TIMEOUT = 10
 
+# Some kernels fail the loader's register-restore read-back after a successful
+# injection; the launcher then emits this hard-error diagnostic even though the
+# static workload still runs and returns its own code. It is independent of the
+# BPFTIME_LOG_OUTPUT silence contract exercised below.
+RESTORE_DIAG = "bpftime: could not restore static startup state"
+
 
 def unique(prefix):
     return f"{prefix}-{os.getpid()}-{time.monotonic_ns()}"
@@ -321,12 +327,10 @@ def test_static_loader(launcher, install, fault_dir, static_client):
                     check(diag in out, f"{name}: diag {diag!r} missing\n{out}")
                 if not console:
                     # Without BPFTIME_LOG_OUTPUT the only output is the
-                    # workload marker. The loader's unconditional "bpftime:"
-                    # hard-error diagnostics (e.g. a kernel register-restore
-                    # read-back difference) are outside that logging contract.
-                    silent = "".join(line for line in out.splitlines(keepends=True)
-                                     if not line.startswith("bpftime:"))
-                    check(silent == f"{marker}\n",
+                    # workload marker; the sole tolerated extra line is the
+                    # kernel-specific restore diagnostic documented above.
+                    extra = [line for line in out.splitlines() if line != marker]
+                    check(all(line == RESTORE_DIAG for line in extra),
                           f"{name}: expected silent output, got {out!r}")
             finally:
                 close(proc)
