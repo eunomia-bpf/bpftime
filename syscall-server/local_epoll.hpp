@@ -23,12 +23,5 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		       int timeout);
 void bpftime_local_epoll_on_fd_close(int fd);
 
-// Numbers naming bpftime objects with no reserved OS descriptor. A set
-// bit never reaches close(2) and allocation/dup paths never let a host
-// descriptor take the number.
-bool bpftime_handle_slot_is_fd_free(int fd);
-
-// Idempotent occupancy/claim/release hooks for standalone slot allocation.
-void bpftime_install_handle_slot_hooks();
 
 #endif // BPFTIME_LOCAL_EPOLL_HPP

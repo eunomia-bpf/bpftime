@@ -364,14 +364,17 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
-// Hooks wiring standalone slot allocation to the fd-free handle registry;
-// null in plain libruntime processes.
-using external_slot_occupancy_hook = bool (*)(int fd);
-void set_external_slot_occupancy_hook(external_slot_occupancy_hook hook);
-using external_slot_claim_hook = void (*)(int fd);
-void set_external_slot_claim_hook(external_slot_claim_hook hook);
-using external_slot_release_hook = void (*)(int fd);
-void set_external_slot_release_hook(external_slot_release_hook hook);
+// Syscall-server handle descriptor hooks. When a syscall server is active it
+// installs both hooks: every handle slot is then backed by a real kernel
+// descriptor (a cloexec /dev/null fd) reserved for the slot's whole lifetime,
+// so the kernel can never hand the slot number to another descriptor. The
+// reserve hook returns a descriptor at a number >= its argument, or -1; the
+// release hook closes one. Both stay null in standalone libruntime processes,
+// where handles occupy shared-memory slots without touching OS descriptors.
+using handle_fd_reserve_hook = int (*)(int min_fd);
+void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook);
+using handle_fd_release_hook = void (*)(int fd);
+void set_handle_fd_release_hook(handle_fd_release_hook hook);
 
 // global bpftime share memory
 class bpftime_shm {
@@ -572,10 +575,12 @@ private:
 	}
 
 public:
-	// Free slot without an OS descriptor; high end downward, never 0..2.
+	// Pick a free handler slot. With the syscall-server hooks installed
+	// the slot comes backed by a reserved kernel descriptor; standalone
+	// it is a pure shared-memory index, high end downward, never 0..2.
 	int allocate_unused_slot();
-	// Drop the claim on a slot from allocate_unused_slot() that never
-	// received a handler, so the number does not stay marked as owned.
+	// Release a slot that never received a handler: close its reserved
+	// descriptor in syscall-server mode, otherwise a no-op.
 	void release_unused_slot(int fd);
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;

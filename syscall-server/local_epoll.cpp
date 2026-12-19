@@ -64,51 +64,9 @@ struct local_epoll_table {
 	size_t entry_count;
 };
 static_assert(std::is_trivially_destructible_v<local_epoll_table>);
-
 local_epoll_table g_local_epoll{};
 
-// Bitset of fd-free bpftime numbers (no OS descriptor); a set bit never
-// reaches close(2). Reset with the epoll session on generation change.
-struct fd_free_handle_registry {
-	std::atomic<uint64_t> word[MAX_MAX_FD_COUNT / 64]{};
 
-	bool in_range(int fd) const noexcept
-	{
-		return fd >= 3 &&
-		       static_cast<size_t>(fd) < MAX_MAX_FD_COUNT;
-	}
-
-	bool claim(int fd) noexcept
-	{
-		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
-		return in_range(fd) &&
-		       !(word[fd >> 6].fetch_or(bit,
-					       std::memory_order_acq_rel) &
-			 bit);
-	}
-
-	void release(int fd) noexcept
-	{
-		if (in_range(fd))
-			word[fd >> 6].fetch_and(
-				~(uint64_t{ 1 } << (fd & 63)),
-				std::memory_order_acq_rel);
-	}
-
-	bool test(int fd) const noexcept
-	{
-		return in_range(fd) &&
-		       (word[fd >> 6].load(std::memory_order_acquire) &
-			(uint64_t{ 1 } << (fd & 63)));
-	}
-
-	void reset() noexcept
-	{
-		for (auto &w : word)
-			w.store(0, std::memory_order_release);
-	}
-};
-fd_free_handle_registry g_fd_free_handles;
 
 void sync_session(const bpftime_shm &shm) noexcept
 {
@@ -117,7 +75,6 @@ void sync_session(const bpftime_shm &shm) noexcept
 		g_local_epoll.epfd_count = 0;
 		g_local_epoll.entry_count = 0;
 		g_local_epoll.bound_gen = gen;
-		g_fd_free_handles.reset();
 	}
 }
 
@@ -187,15 +144,17 @@ int bpftime_epoll_create()
 {
 	auto &shm = shm_holder.global_shared_memory;
 	sync_session(shm);
-	bpftime_install_handle_slot_hooks();
-	// allocate_unused_slot() applies the occupancy/claim hooks below.
+	// Syscall-server mode: allocate_unused_slot() reserves a real
+	// /dev/null descriptor through the handle fd hooks. Standalone: a
+	// pure high-end shared-memory index; the allocator skips live epoll
+	// numbers through its optional epoll predicate.
 	int fd = shm.allocate_unused_slot();
 	if (fd < 0) {
 		errno = fd == -ENOSPC ? ENOSPC : EINVAL;
 		return -1;
 	}
 	if (bpftime_epoll_create_at(fd) < 0) {
-		g_fd_free_handles.release(fd);
+		shm.release_unused_slot(fd);
 		errno = ENOSPC;
 		return -1;
 	}
@@ -214,23 +173,6 @@ int bpftime_is_epoll_handler(int fd)
 	return (mgr != nullptr && mgr->is_allocated(fd)) ? 0 : 1;
 }
 
-bool bpftime_handle_slot_is_fd_free(int fd)
-{
-	return g_fd_free_handles.test(fd);
-}
-
-
-void bpftime_install_handle_slot_hooks()
-{
-	bpftime::set_external_slot_occupancy_hook([](int fd) {
-		return find_epfd(fd) >= 0 || g_fd_free_handles.test(fd) ||
-		       ::fcntl(fd, F_GETFD) >= 0;
-	});
-	bpftime::set_external_slot_claim_hook(
-		[](int fd) { (void)g_fd_free_handles.claim(fd); });
-	bpftime::set_external_slot_release_hook(
-		[](int fd) { g_fd_free_handles.release(fd); });
-}
 
 int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 				    epoll_data_t extra_data)
@@ -260,8 +202,6 @@ void bpftime_local_epoll_on_fd_close(int fd)
 		return;
 	auto &shm = shm_holder.global_shared_memory;
 	sync_session(shm);
-	// Kernel epolls registered through _at() were never claimed.
-	g_fd_free_handles.release(fd);
 	if (g_local_epoll.epfd_count == 0)
 		return;
 	if (ssize_t idx = find_epfd(fd); idx >= 0) {

@@ -122,29 +122,33 @@ static __attribute__((destructor(101))) void __destruct_shm()
 
 	bpftime_destroy_global_shm();
 }
+// Optional companion predicate implemented by the local epoll code at global
+// scope. The weak reference keeps standalone libruntime free of any link
+// dependency on the syscall-server: the symbol is null when local_epoll is
+// not linked, and standalone slot allocation is then a plain handler-table
+// scan. When present, standalone allocation skips live epoll numbers so a
+// handler slot is never handed out on top of a local epoll.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) int bpftime_is_epoll_handler(int fd);
+#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
+#endif
 
 namespace bpftime
 {
 
 bpftime_shm_holder shm_holder;
 
-static external_slot_occupancy_hook external_slot_occupancy = nullptr;
-static external_slot_claim_hook external_slot_claim = nullptr;
-static external_slot_release_hook external_slot_release = nullptr;
+static handle_fd_reserve_hook handle_fd_reserve = nullptr;
+static handle_fd_release_hook handle_fd_release = nullptr;
 
-void set_external_slot_occupancy_hook(external_slot_occupancy_hook hook)
+void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook)
 {
-	external_slot_occupancy = hook;
+	handle_fd_reserve = hook;
 }
 
-void set_external_slot_claim_hook(external_slot_claim_hook hook)
+void set_handle_fd_release_hook(handle_fd_release_hook hook)
 {
-	external_slot_claim = hook;
-}
-
-void set_external_slot_release_hook(external_slot_release_hook hook)
-{
-	external_slot_release = hook;
+	handle_fd_release = hook;
 }
 
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
@@ -597,17 +601,42 @@ int bpftime_shm::allocate_unused_slot()
 {
 	if (!manager)
 		return -1;
-	// High end downward, never 0..2; the hooks reject occupied numbers
-	// and mark the picked slot as an fd-free handle.
+	// Syscall-server mode: the kernel chooses the number while reserving
+	// a real descriptor, so it can never collide with another host fd.
+	// A slot another process still occupies in the shared table is
+	// skipped by raising the reservation floor and trying again.
+	if (handle_fd_reserve != nullptr) {
+		int min_fd = 3;
+		for (;;) {
+			int fd = handle_fd_reserve(min_fd);
+			if (fd < 0)
+				return -1;
+			if (static_cast<std::size_t>(fd) >= manager->size()) {
+				handle_fd_release(fd);
+				SPDLOG_ERROR(
+					"No free handler slot in shared memory");
+				return -ENOSPC;
+			}
+			if (!manager->is_allocated(fd))
+				return fd;
+			handle_fd_release(fd);
+			min_fd = fd + 1;
+		}
+	}
+	// Standalone mode: a pure shared-memory index, high end downward and
+	// never 0..2, without touching the OS descriptor table. A local epoll
+	// occupies no handler-table slot, so skip its numbers through the
+	// optional weak predicate when the epoll companion is linked.
 	for (std::size_t i = manager->size(); i-- > 3;) {
 		int slot = static_cast<int>(i);
-		if (!manager->is_allocated(slot) &&
-		    (external_slot_occupancy == nullptr ||
-		     !external_slot_occupancy(slot))) {
-			if (external_slot_claim != nullptr)
-				external_slot_claim(slot);
-			return slot;
-		}
+		if (manager->is_allocated(slot))
+			continue;
+#ifdef BPFTIME_HAS_WEAK_EPOLL_PREDICATE
+		if (bpftime_is_epoll_handler != nullptr &&
+		    bpftime_is_epoll_handler(slot))
+			continue;
+#endif
+		return slot;
 	}
 	SPDLOG_ERROR("No free handler slot in shared memory");
 	return -ENOSPC;
@@ -615,8 +644,8 @@ int bpftime_shm::allocate_unused_slot()
 
 void bpftime_shm::release_unused_slot(int fd)
 {
-	if (external_slot_release != nullptr)
-		external_slot_release(fd);
+	if (handle_fd_release != nullptr)
+		handle_fd_release(fd);
 }
 
 // handle bpf commands to load a bpf program
@@ -679,11 +708,12 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 
 void bpftime_shm::close_fd(int fd)
 {
-	if (manager) {
+	if (manager)
 		manager->clear_id_at(fd, segment);
-	}
-	if (external_slot_release != nullptr)
-		external_slot_release(fd);
+	// In syscall-server mode this closes the real descriptor backing
+	// the slot; standalone it is a no-op.
+	if (handle_fd_release != nullptr)
+		handle_fd_release(fd);
 }
 
 bool bpftime_shm::is_exist_fake_fd(int fd) const

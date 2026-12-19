@@ -17,6 +17,7 @@
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
 #include "local_epoll.hpp"
+#include <boost/scope_exit.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -182,6 +183,15 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 
 	SECTION("standalone fd == -1 reserves pure shm slots without OS fds")
 	{
+		// Sections share one process, so an earlier section may have
+		// installed the syscall-server hooks. Standalone libruntime
+		// runs with both hooks null.
+		bpftime::set_handle_fd_reserve_hook(nullptr);
+		bpftime::set_handle_fd_release_hook(nullptr);
+		BOOST_SCOPE_EXIT_ALL(&)
+		{
+			ctx.install_handle_fd_hooks();
+		};
 		bpftime::bpf_map_attr shm_attr {
 			.type = BPF_MAP_TYPE_ARRAY,
 			.key_size = sizeof(uint32_t),
@@ -366,16 +376,17 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 	CHECK(WEXITSTATUS(status) == 0);
 }
 
-// Regression: fd-free numbers look free to the kernel, so F_DUPFD_CLOEXEC
-// could hand one out; the emulation must keep both number spaces apart and
-// never close(2) an fd-free handle's number.
-TEST_CASE("fd-free handles and host OS fds cannot clobber each other",
+// Regression for the host-closes-first collision: with a syscall server
+// active every bpftime handle keeps a real kernel descriptor on its slot
+// number for its whole lifetime, so open(2)/fcntl(F_DUPFD)/dup cannot hand
+// the number to another descriptor, in either close order.
+TEST_CASE("reserved handle descriptors and host OS fds never collide",
 	  "[syscall-server][handle-fd][epoll]")
 {
 	reservation_shm_fixture fixture;
 	syscall_context ctx;
-	// Standalone slots sit near the top of the handler table; widen the
-	// fd limit so the kernel can place a descriptor at those numbers.
+	// Widen the fd limit so the kernel can place descriptors at the high
+	// numbers the handler table allocates from.
 	struct rlimit old_limit {};
 	REQUIRE(getrlimit(RLIMIT_NOFILE, &old_limit) == 0);
 	struct rlimit wide_limit = old_limit;
@@ -384,63 +395,79 @@ TEST_CASE("fd-free handles and host OS fds cannot clobber each other",
 			std::min<rlim_t>(8192, wide_limit.rlim_max);
 		REQUIRE(setrlimit(RLIMIT_NOFILE, &wide_limit) == 0);
 	}
-	bpftime_install_handle_slot_hooks();
 	REQUIRE(ctx.try_startup());
+	ctx.install_handle_fd_hooks();
 
-	SECTION("F_DUPFD_CLOEXEC skips a standalone epoll top slot")
+	bpftime::bpf_map_attr shm_attr {
+		.type = BPF_MAP_TYPE_ARRAY,
+		.key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint64_t),
+		.max_ents = 1
+	};
+
+	SECTION("F_DUPFD_CLOEXEC skips a reserved map slot in both orders")
 	{
-		const int epfd = bpftime_epoll_create();
-		REQUIRE(epfd >= 3);
-		REQUIRE(fcntl(epfd, F_GETFD) == -1);
-		REQUIRE(bpftime_is_epoll_handler(epfd));
+		const int map_fd =
+			bpftime_maps_create(-1, "collision_map", shm_attr);
+		REQUIRE(map_fd >= 3);
+		// The slot is backed by a real cloexec /dev/null descriptor.
+		REQUIRE(fd_is_cloexec(map_fd));
+		REQUIRE(fd_backing_path(map_fd) == "/dev/null");
+		REQUIRE(bpftime_is_map_fd(map_fd));
 
-		errno = 0;
-		const int dup = (int)ctx.handle_fcntl(
-			STDERR_FILENO, F_DUPFD_CLOEXEC, epfd);
-		REQUIRE(dup > epfd);
-		REQUIRE(ctx.handle_close(dup) == 0);
-		REQUIRE(bpftime_is_epoll_handler(epfd));
+		// The kernel cannot return the reserved number from a
+		// F_DUPFD allocation starting at that number.
+		const int plain = (int)fcntl(STDERR_FILENO,
+					     F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(plain >= 0);
+		REQUIRE(plain != map_fd);
 
-		// A host descriptor on the same number survives the
-		// fd-free epoll's close.
-		const int probe =
-			(int)fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, epfd);
-		REQUIRE(probe == epfd);
-		REQUIRE(ctx.handle_close(epfd) == 0);
-		REQUIRE_FALSE(bpftime_is_epoll_handler(epfd));
-		REQUIRE(fcntl(probe, F_GETFD) >= 0);
+		// Host closes first: tearing down an unrelated descriptor
+		// must leave the bpftime handle and its descriptor alive.
+		REQUIRE(ctx.handle_close(plain) == 0);
+		REQUIRE(bpftime_is_map_fd(map_fd));
+		REQUIRE(fcntl(map_fd, F_GETFD) >= 0);
+
+		// Bpftime closes first: the slot's descriptor goes with it
+		// and the number becomes available to the host again.
+		REQUIRE(ctx.handle_close(map_fd) == 0);
+		REQUIRE_FALSE(bpftime_is_map_fd(map_fd));
+		REQUIRE(fcntl(map_fd, F_GETFD) == -1);
+		const int probe = (int)fcntl(STDERR_FILENO,
+					      F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(probe == map_fd);
 		REQUIRE(close(probe) == 0);
 	}
 
-	SECTION("standalone shm slots get the same ownership protection")
+	SECTION("a reserved standalone epoll slot gets the same protection")
 	{
-		bpftime::bpf_map_attr shm_attr {
-			.type = BPF_MAP_TYPE_ARRAY,
-			.key_size = sizeof(uint32_t),
-			.value_size = sizeof(uint64_t),
-			.max_ents = 1
-		};
-		const int map_fd =
-			bpftime_maps_create(-1, "slot_collision_map", shm_attr);
-		REQUIRE(bpftime_handle_slot_is_fd_free(map_fd));
+		const int epfd = bpftime_epoll_create();
+		REQUIRE(epfd >= 3);
+		REQUIRE(fd_is_cloexec(epfd));
+		REQUIRE(fd_backing_path(epfd) == "/dev/null");
+		REQUIRE(bpftime_is_epoll_handler(epfd));
 
-		const int dup = (int)ctx.handle_fcntl(
-			STDERR_FILENO, F_DUPFD_CLOEXEC, map_fd);
-		REQUIRE(dup > map_fd);
-		REQUIRE(ctx.handle_close(map_fd) == 0);
-		REQUIRE_FALSE(bpftime_handle_slot_is_fd_free(map_fd));
-		REQUIRE(fcntl(dup, F_GETFD) >= 0);
+		const int plain = (int)fcntl(STDERR_FILENO,
+					     F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(plain >= 0);
+		REQUIRE(plain != epfd);
 
-		// Once released, a host descriptor on the number reaches
-		// the real close(2).
-		const int probe = (int)fcntl(dup, F_DUPFD_CLOEXEC, map_fd);
-		REQUIRE(probe == map_fd);
-		REQUIRE(ctx.handle_close(probe) == 0);
-		REQUIRE(fcntl(probe, F_GETFD) == -1);
-		REQUIRE(close(dup) == 0);
+		// Host closes first: the epoll registration survives.
+		REQUIRE(ctx.handle_close(plain) == 0);
+		REQUIRE(bpftime_is_epoll_handler(epfd) == 1);
+		REQUIRE(fcntl(epfd, F_GETFD) >= 0);
+
+		// Bpftime closes first: the epoll and its descriptor go.
+		REQUIRE(ctx.handle_close(epfd) == 0);
+		REQUIRE_FALSE(bpftime_is_epoll_handler(epfd));
+		REQUIRE(fcntl(epfd, F_GETFD) == -1);
+		const int probe = (int)fcntl(STDERR_FILENO,
+					      F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(probe == epfd);
+		REQUIRE(close(probe) == 0);
 	}
 
-	SECTION("a failed standalone creation releases its slot")
+	SECTION("a failed creation releases its reserved descriptor")
 	{
 		// map_init rejects this value_size after the slot is picked.
 		bpftime::bpf_map_attr bad_attr{
@@ -449,20 +476,17 @@ TEST_CASE("fd-free handles and host OS fds cannot clobber each other",
 			.value_size = sizeof(uint64_t),
 			.max_ents = 1
 		};
-		const int epfd = bpftime_epoll_create();
-		REQUIRE(epfd >= 3);
-		REQUIRE(ctx.handle_close(epfd) == 0);
+		const std::size_t fds_before = count_open_fds();
 		REQUIRE(bpftime_maps_create(-1, "bad_outer", bad_attr) < 0);
-		// The number is not left marked as a live fd-free handle:
-		// dup3 onto it behaves like the kernel and the next
-		// allocation reuses it.
-		REQUIRE_FALSE(bpftime_handle_slot_is_fd_free(epfd));
-		REQUIRE(ctx.handle_dup3(STDERR_FILENO, epfd, O_CLOEXEC) ==
-			epfd);
-		REQUIRE(close(epfd) == 0);
-		const int again = bpftime_epoll_create();
-		REQUIRE(again == epfd);
-		REQUIRE(ctx.handle_close(again) == 0);
+		// The reserved /dev/null descriptor is closed on failure.
+		REQUIRE(count_open_fds() == fds_before);
+
+		// A later creation works and its slot is cleaned normally.
+		const int map_fd =
+			bpftime_maps_create(-1, "good_after_bad", shm_attr);
+		REQUIRE(map_fd >= 3);
+		REQUIRE(ctx.handle_close(map_fd) == 0);
+		REQUIRE(count_open_fds() == fds_before);
 	}
 	(void)setrlimit(RLIMIT_NOFILE, &old_limit);
 }

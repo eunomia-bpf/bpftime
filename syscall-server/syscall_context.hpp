@@ -110,14 +110,26 @@ class syscall_context {
 	int create_kernel_bpf_map(int fd, int bpftime_map_type);
 	int create_kernel_bpf_prog_in_userspace(int cmd, union bpf_attr *attr,
 						size_t size);
+public:
 	// Reserve a kernel fd backing a mocked BPF handle. The result is
-	// always >= 3 and fits the handler pool; failures return -1.
-	int reserve_handle_fd(bool close_on_exec);
+	// always >= min_fd (default 3) and fits the handler pool; failures
+	// return -1.
+	int reserve_handle_fd(int min_fd = 3);
+	// Close a descriptor reserved through the handle fd hooks.
+	void release_handle_fd(int fd)
+	{
+		orig_close_fn(fd);
+	}
+	// Install the runtime handle fd hooks so every handle created in
+	// this process reserves a real kernel descriptor for its lifetime.
+	void install_handle_fd_hooks();
+
+private:
 	// Reserve a handle fd, run create(fd), and close the reservation if
 	// creation fails so every error path releases the OS descriptor.
 	template <typename Fn> int with_reserved_fd(Fn &&create)
 	{
-		int fd = reserve_handle_fd(true);
+		int fd = reserve_handle_fd();
 		if (fd < 0)
 			return -1;
 		int id = create(fd);

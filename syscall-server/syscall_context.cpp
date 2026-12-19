@@ -227,31 +227,37 @@ std::string format_verifier_program_dump(const uint64_t *instructions,
 }
 } // namespace
 
-int syscall_context::reserve_handle_fd(bool close_on_exec)
+int syscall_context::reserve_handle_fd(int min_fd)
 {
 #if defined(__linux__)
 	// A mocked BPF handle only needs a unique kernel fd number, so a
-	// /dev/null descriptor is sufficient and avoids creating and
-	// unlinking a temp file for every BTF/map/prog/link handle.
-	int open_flags = O_RDONLY | (close_on_exec ? O_CLOEXEC : 0);
-	int fd = orig_openat_fn(AT_FDCWD, "/dev/null", open_flags, 0);
+	// cloexec /dev/null descriptor is sufficient and avoids creating
+	// and unlinking a temp file for every BTF/map/prog/link handle.
+	int fd = orig_openat_fn(AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
 	if (fd < 0)
 		return -1;
-	if (fd <= 2) {
-		// Standard descriptors must never become mocked handles,
-		// even when the process closed one of them. Move the
-		// descriptor above fd 2 atomically and release the low one.
-		int dup_cmd = close_on_exec ? F_DUPFD_CLOEXEC : F_DUPFD;
-		int duped = (int)orig_syscall_fn(__NR_fcntl, fd, dup_cmd, 3);
+	if (fd < min_fd) {
+		// Raise the descriptor to the reservation floor atomically.
+		// The runtime retries with min_fd = fd + 1 when the shared
+		// handler table still occupies the returned slot number.
+		int duped = (int)orig_syscall_fn(
+			__NR_fcntl, fd, F_DUPFD_CLOEXEC, min_fd);
 		orig_close_fn(fd);
 		if (duped < 0)
 			return -1;
 		fd = duped;
 	}
 #else
-	int fd = create_unlinked_mock_fd(close_on_exec);
+	int fd = create_unlinked_mock_fd(true);
 	if (fd < 0)
 		return -1;
+	if (fd < min_fd) {
+		int duped = fcntl(fd, F_DUPFD_CLOEXEC, min_fd);
+		orig_close_fn(fd);
+		if (duped < 0)
+			return -1;
+		fd = duped;
+	}
 #endif
 	// The fd doubles as the handler index; close it on pool overflow.
 	const auto *mgr =
@@ -266,6 +272,30 @@ int syscall_context::reserve_handle_fd(bool close_on_exec)
 		return -1;
 	}
 	return fd;
+}
+
+namespace
+{
+// One syscall context lives per process; the runtime only stores plain
+// function pointers, so the hooks reach the context through this pointer.
+syscall_context *handle_fd_hook_context = nullptr;
+
+int reserve_handle_fd_trampoline(int min_fd)
+{
+	return handle_fd_hook_context->reserve_handle_fd(min_fd);
+}
+
+void release_handle_fd_trampoline(int fd)
+{
+	handle_fd_hook_context->release_handle_fd(fd);
+}
+} // namespace
+
+void syscall_context::install_handle_fd_hooks()
+{
+	handle_fd_hook_context = this;
+	bpftime::set_handle_fd_reserve_hook(reserve_handle_fd_trampoline);
+	bpftime::set_handle_fd_release_hook(release_handle_fd_trampoline);
 }
 
 void syscall_context::load_config_from_env()
@@ -428,15 +458,28 @@ syscall_context::syscall_context()
 	SPDLOG_INFO("The log will be written to: {}",
 		    runtime_config.get_logger_output_path());
 	enable_mock.store(true, std::memory_order_relaxed);
+	// Every handle created while this context is alive reserves a real
+	// kernel descriptor through the two handle fd hooks.
+	install_handle_fd_hooks();
 }
 
-syscall_context::~syscall_context() = default;
+syscall_context::~syscall_context()
+{
+	// Detach so a later standalone libruntime user never calls through a
+	// destroyed context; a new context re-installs in its constructor.
+	if (handle_fd_hook_context == this) {
+		handle_fd_hook_context = nullptr;
+		bpftime::set_handle_fd_reserve_hook(nullptr);
+		bpftime::set_handle_fd_release_hook(nullptr);
+	}
+}
 
 void syscall_context::release_owned_map_fd(int fd)
 {
 	bpftime_local_epoll_on_fd_close(fd);
+	// bpftime_close() closes the backing descriptor via the release
+	// hook, so the slot must never reach close(2) a second time.
 	bpftime_close(fd);
-	(void)orig_close_fn(fd);
 }
 
 static bool is_map_in_map_type(bpftime::bpf_map_type type)
@@ -655,25 +698,22 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
-	// An fd-free handle never reserved an OS descriptor; a host
-	// descriptor can legitimately occupy the same number.
-	const bool fd_free_owned = bpftime_handle_slot_is_fd_free(fd);
-	// Record ownership before bpftime_close() clears the slot.
+	// Every bpftime handle keeps a real kernel descriptor on its slot
+	// number for its whole lifetime, so a host descriptor can never
+	// occupy the same number while the handle is alive, in either close
+	// order.
 	const bool bpftime_owned =
-		fd_free_owned ||
 		bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd) ||
 		bpftime_is_epoll_handler(fd);
+	int result = 0;
 	if (bpftime_owned) {
 		release_map_in_map_refs(fd);
 		bpftime_local_epoll_on_fd_close(fd);
+		// Clears the handler slot and closes the backing kernel
+		// descriptor through the release hook.
 		bpftime_close(fd);
-	}
-	int result = 0;
-	if (!fd_free_owned) {
+	} else {
 		result = orig_close_fn(fd);
-		// Tolerate a missing host descriptor on an owned slot.
-		if (result < 0 && errno == EBADF && bpftime_owned)
-			result = 0;
 	}
 	if (!closing_prog)
 		return result;
@@ -934,7 +974,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		errno = EINVAL;
 		return -1;
 	case BPF_BTF_LOAD: {
-		int fd = reserve_handle_fd(true);
+		int fd = reserve_handle_fd();
 		SPDLOG_DEBUG("Created BTF handle {}", fd);
 		return fd;
 	}
@@ -988,7 +1028,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				orig_close_fn(fd);
 		};
 		for (;;) {
-			int reserved_fd = reserve_handle_fd(true);
+			int reserved_fd = reserve_handle_fd();
 			if (reserved_fd < 0) {
 				close_occupied_fds();
 				return -1;
@@ -2158,15 +2198,6 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 			bpftime_local_epoll_on_fd_close(newfd);
 		return bpftime_maps_dup(oldfd, newfd);
 	}
-	// dup3 targets an exact number: refuse to overwrite an fd-free
-	// bpftime object, which holds no OS descriptor of its own.
-	// Descriptor-backed handlers stay on the map branch above and keep
-	// their existing reconciliation semantics.
-	if (newfd >= 0 && oldfd != newfd &&
-	    bpftime_handle_slot_is_fd_free(newfd)) {
-		errno = EBUSY;
-		return -1;
-	}
 	int rc = orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				 (long)flags);
 	if (rc >= 0 && newfd >= 0 && oldfd != newfd)
@@ -2179,31 +2210,18 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 	if (!mock_enabled_for_current_thread() ||
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed) ||
-	    (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC)) {
+	    (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC) ||
+	    !bpftime_is_map_fd(fd)) {
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 	}
 	if (!try_startup())
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
-	const bool map_dup = bpftime_is_map_fd(fd);
+	// Every handle slot keeps a real open descriptor, so the kernel can
+	// never return one from F_DUPFD; only the emulated map dup needs
+	// registering in the handler table.
 	for (;;) {
 		int newfd = (int)orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 		if (newfd < 0)
-			return newfd;
-		// Skip fd-free numbers the kernel considers free. Real
-		// handler slots keep an open OS descriptor and are never
-		// returned here; under seccomp user notification this
-		// handler re-enters with a freshly installed map that the
-		// bpftime_maps_dup() path below must reconcile.
-		if (bpftime_handle_slot_is_fd_free(newfd)) {
-			orig_close_fn(newfd);
-			if (newfd == INT_MAX) {
-				errno = EINVAL;
-				return -1;
-			}
-			arg = static_cast<unsigned long>(newfd + 1);
-			continue;
-		}
-		if (!map_dup)
 			return newfd;
 		if (bpftime_maps_dup(fd, newfd) >= 0)
 			return newfd;
