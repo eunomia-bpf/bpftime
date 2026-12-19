@@ -1,0 +1,20 @@
+[package]
+name = "bpftime_runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "bpftime_runtime_rs"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
