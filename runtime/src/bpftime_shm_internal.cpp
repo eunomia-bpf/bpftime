@@ -873,6 +873,11 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
 					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
 				  .first;
+		if (manager == nullptr) {
+			SPDLOG_ERROR(
+				"handler manager missing from shared memory; the segment uses an incompatible layout, failing open");
+			return;
+		}
 		runtime_config =
 			seg_mgr->find_no_lock<struct runtime_config>(
 				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
@@ -922,6 +927,19 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment = boost::interprocess::managed_shared_memory(
 				boost::interprocess::open_or_create, shm_name,
 				memory_size << 20);
+			// Foreign named objects without a manager of our
+			// layout mean an incompatible segment: refuse it
+			// instead of stamping a manager into foreign memory.
+			auto *seg_mgr = segment.get_segment_manager();
+			if (seg_mgr->get_num_named_objects() != 0 &&
+			    seg_mgr->find_no_lock<bpftime::handler_manager>(
+					    bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
+				    .first == nullptr) {
+				SPDLOG_ERROR(
+					"segment {} has an incompatible layout",
+					shm_name);
+				return;
+			}
 		}
 
 		manager = shm_find_or_construct<bpftime::handler_manager>(

@@ -475,6 +475,10 @@ static int initialize_global_shm_with_ownership()
 				 shm_open_type::SHM_CREATE_OR_OPEN }) {
 		try {
 			bpftime_initialize_global_shm(mode);
+			// Null manager: incompatible layout, already logged.
+			if (shm_holder.global_shared_memory.get_manager() ==
+			    nullptr)
+				return -EIO;
 			return mode == shm_open_type::SHM_CREATE_ONLY ? 1 : 0;
 		} catch (const boost::interprocess::interprocess_exception
 				 &error) {
