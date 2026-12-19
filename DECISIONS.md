@@ -15,6 +15,15 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
+
+  > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?
+  >
+  > 立刻解耦
+
+  - **Link boundary only, no new mechanism**: `runtime` no longer links `libfrida-gum.a` or `bpftime_trap_uprobe_attach_impl`. The one trap integration point moves behind `base_attach_impl::runs_in_signal_context()`, and the signal-safe helper check reads the fixed trap helper ids, so the core names no concrete attach backend and sets no backend-availability macro.
+  - **VM backends are chosen by assembly targets**: vm-core (`bpftime_vm`) links only the backend-agnostic `bpftime_vm_compat`; the agent, runtime tests and examples link the uBPF/LLVM archive they actually run. libbpf stays a guarded `runtime` dependency for the four kernel-user maps (already compiled only under `BPFTIME_BUILD_WITH_LIBBPF`); extracting it would add a second storage/registration scheme, so no constructor, named object or map-ops indirection is introduced.
+
 - **2026-12-18: remove `runtime/extension/`; the userspace XDP context header moves to `example/xdp-counter/`** (#1402).
 
   > 实验性质的 XDP 扩展放进 example.
