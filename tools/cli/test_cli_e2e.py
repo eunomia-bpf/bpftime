@@ -117,7 +117,6 @@ def agent_socket_present(pid):
 
 def test_load_attach_detach(cli, install):
     shm = f"bpftime-attach-{os.getpid()}-{time.monotonic_ns()}"
-    work = Path(tempfile.mkdtemp(prefix="bpftime-attach-"))
     target_pid, env = None, make_env(BPFTIME_GLOBAL_SHM_NAME=shm)
     remove_shm(shm)
     # A plain sleep makes no interposed libc call, so the preloaded syscall
@@ -157,7 +156,9 @@ def test_load_attach_detach(cli, install):
                                 capture_output=True, text=True, timeout=30)
         out = first.stdout + first.stderr + second.stdout + second.stderr
         assert first.returncode == 0 and second.returncode == 0, out
-        # The first detach removes the registered agent, emptying the set.
+        # The first detach finds and removes the registered agent, emptying
+        # the set.
+        assert "No attached process found." not in first.stdout + first.stderr, out
         assert "No attached process found." in second.stdout + second.stderr, out
         os.kill(target_pid, 0)  # detach leaves the target running
     finally:
@@ -169,7 +170,6 @@ def test_load_attach_detach(cli, install):
         except subprocess.TimeoutExpired:
             loader.kill()
             loader.wait()
-        shutil.rmtree(work, ignore_errors=True)
         remove_shm(shm)
 
 
