@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: replace the agent's blocking in-process control mutexes with one non-blocking `atomic_try_guard` in `runtime/include/robust_shm_mutex.hpp`** (#1387).
+
+  > 并且整个 agent 禁止任何锁
+  >
+  > 不是说和 agent 相关的所有锁都必须用 robost 那个文件里面的吗
+  >
+  > 快棋, 必须净减少, 你来
+
+  - Three blocking process-local `std::mutex` instances (agent `detach_mutex`, `bpf_attach_ctx::ctx_mutex`, trap-engine `mu`) become `std::atomic<bool>` flags guarded by one reusable `bpftime::atomic_try_guard`, defined only in the approval-gated `robust_shm_mutex.hpp` (no separate header, no futex, `errno` write, or allocation). Setup and lazy-scan paths (agent init, `init_attach_ctx_from_handlers`, the `dlopen()` scan, the SIGTRAP handler) try once and fail open with `-EAGAIN`, so the injected host thread is never blocked.
+  - **Teardown waits only long enough to stay correct.** `perform_detach`, `refresh_attach_session`, `destroy_*_attach_link*`, `reset_instantiated_state`, and trap attach/detach take the guard's `wait_t` mode, which `sched_yield()`s until the holder's short critical section ends; none runs in signal context or preload init. A try-once skip here leaves armed trap sites calling into a destroyed attach implementation (the use-after-free shown in [#1387 comment](https://github.com/eunomia-bpf/bpftime/pull/1387#issuecomment-7868145576)). `wait_t` is the non-futex translation of `master`'s blocking `std::mutex` on these teardown and IPC control paths, while agent init, the host `dlopen()` scan and the SIGTRAP path stay strictly try-once and never block; the contended-teardown measurements and rationale are recorded in [#1387](https://github.com/eunomia-bpf/bpftime/pull/1387), and this wait-on-teardown design remains open for the maintainer's review and selection.
+  - Cross-process locks are unchanged: `ringbuf::reserve_lock` stays because libbpf mmaps the ring pages and only observes `BPF_RINGBUF_BUSY_BIT`, and the non-blocking `shm_lifecycle_lock` (`LOCK_SH | LOCK_NB`) stays in agent init/refresh and the `dlopen()` scan because `find_no_lock` reads the Boost named index without the segment-manager mutex. Readiness (`agent_session_attached`, `agent_init_pid`, `AGENT_READY`) is published before `start_agent_ipc_server_once()`, closing the init/detach race without a guard on the single-threaded init path. This supersedes the L3 agent control-mutex part of the 2026-11-26 inventory entry below and the 2026-11-27 #970 `dlopen()` lock note.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
@@ -827,7 +839,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   O(1) direct-indexed `.bss` slot table; (c) GPU/CUDA maps and
   `bpf_attach_ctx_cuda` separated for GPU CI.
 
-- **2026-11-26: single-file SHM lock gateway (`runtime/include/robust_shm_mutex.hpp`), no global lock on per-CPU or primary hash/array/bloom maps, explicit L0–L3 lock inventory, and mandatory approval for any lock change** (#958, #988, #990) (DEPRECATED in part — superseded by the 2026-12-18 concurrency redlines #1282/#1283: the L2 poison-on-death layer and the L3 ad-hoc process-local `std::mutex` layer are retired, while the single-file gateway, no-global-`map_lock` rule, L0 lock-free inventory, and approval gate remain in force).
+- **2026-11-26: single-file SHM lock gateway (`runtime/include/robust_shm_mutex.hpp`), no global lock on per-CPU or primary hash/array/bloom maps, explicit L0–L3 lock inventory, and mandatory approval for any lock change** (#958, #988, #990) (DEPRECATED in part — superseded by the 2026-12-18 concurrency redlines #1282/#1283: the L2 poison-on-death layer and the L3 ad-hoc process-local `std::mutex` layer are retired, while the single-file gateway, no-global-`map_lock` rule, L0 lock-free inventory, and approval gate remain in force) (L3 agent control mutexes `ctx_mutex`, agent `detach_mutex`, trap-engine `mu` move to the non-blocking `atomic_try_guard` via #1387, 2026-12-19; gateway and approval gate unchanged).
 
   > 我们要确保仓库里面加任何锁都需要有明确的原因记录和批准流程, 不然一直出错?
   >

@@ -5,6 +5,7 @@
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
+#include "robust_shm_mutex.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
@@ -16,7 +17,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -229,7 +229,7 @@ public:
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
 	// Attach link handlers that are not yet instantiated without resetting
-	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
+	// active links. Non-blocking; skips when ctx_busy or SHM epoch is busy.
 	int attach_uninstantiated_handlers(const runtime_config &config);
 	// Instantiate only bpf_prog_handler entries from global SHM without
 	// attaching any uprobes or tracepoints (used by out-of-process perf
@@ -274,11 +274,10 @@ public:
 #endif
 
 private:
-	mutable std::mutex ctx_mutex;
+	mutable std::atomic<bool> ctx_busy{ false };
 	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
-	int destroy_instantiated_attach_link_unlocked(int link_id);
 	int destroy_all_attach_links_unlocked();
 	void reset_instantiated_state_unlocked();
 

@@ -10,7 +10,7 @@ add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_base_attach_impl spdlog
 set(TRAP_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of trap uprobe impl")
 
 target_include_directories(bpftime_trap_uprobe_attach_impl
-    PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include
     PUBLIC ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE})
 
 target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog dl pthread)

@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <pthread.h>
+#include <sched.h>
 #include <type_traits>
 
 namespace bpftime
@@ -266,6 +267,34 @@ with_robust_shm_lock(bool should_lock, bool blocking, robust_shm_mutex &lock,
 	}
 	return fn();
 }
+
+// Process-local non-blocking guard over one std::atomic<bool>: try once by
+// default (check owns_lock()), or wait_t on teardown/control paths, which
+// sched_yield()s until the holder's short section ends. No futex, errno write,
+// or allocation; wait_t is never taken in signal context or preload init.
+struct atomic_try_guard {
+	std::atomic<bool> &flag;
+	bool owned;
+	explicit atomic_try_guard(std::atomic<bool> &f) noexcept
+		: flag(f), owned(!f.exchange(true, std::memory_order_acq_rel))
+	{
+	}
+	struct wait_t {};
+	atomic_try_guard(std::atomic<bool> &f, wait_t) noexcept
+		: flag(f), owned(true)
+	{
+		while (f.exchange(true, std::memory_order_acq_rel))
+			sched_yield();
+	}
+	~atomic_try_guard()
+	{
+		if (owned)
+			flag.store(false, std::memory_order_release);
+	}
+	bool owns_lock() const noexcept { return owned; }
+	atomic_try_guard(const atomic_try_guard &) = delete;
+	atomic_try_guard &operator=(const atomic_try_guard &) = delete;
+};
 
 } // namespace bpftime
 
