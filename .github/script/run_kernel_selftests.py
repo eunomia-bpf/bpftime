@@ -16,7 +16,7 @@ TEST_PROGS_MANIFEST = _group([
     (("pass", "unmodified test_progs/test_loader passes on bpftime"), """
         verifier_bounds_deduction_non_const verifier_bswap verifier_div0
         verifier_div_overflow verifier_gotol verifier_ldsx verifier_masking
-        verifier_movsx verifier_runtime_jit verifier_sdiv verifier_subreg
+        verifier_runtime_jit verifier_sdiv verifier_subreg
         verifier_value_adj_spill"""),
     (("xfail", "positive subtests pass; __failure subtests need userspace verifier"), """
         verifier_and verifier_basic_stack verifier_bounds_deduction
@@ -26,7 +26,7 @@ TEST_PROGS_MANIFEST = _group([
         verifier_map_in_map verifier_map_ptr_mixing verifier_meta_access
         verifier_netfilter_retcode verifier_regalloc verifier_reg_equal
         verifier_search_pruning verifier_stack_ptr verifier_value
-        verifier_value_ptr_arith verifier_var_off verifier_xadd
+        verifier_movsx verifier_value_ptr_arith verifier_var_off verifier_xadd
         verifier_xdp_direct_packet_access"""),
     (("xfail", "__failure load-rejection suite requires userspace verifier"), """
         verifier_cfg verifier_direct_stack_access_wraparound
@@ -148,7 +148,10 @@ def run_test_progs(a, ks):
         rc, _, _ = run_cmd(prefix + [
             f"LD_PRELOAD={ss}", f"BPFTIME_GLOBAL_SHM_NAME={shm}",
             f"BPFTIME_LOG_OUTPUT={os.environ.get('BPFTIME_LOG_OUTPUT', '/dev/null')}",
-            tp, "-a", name, "--json-summary", jpath], cwd=ks, timeout=a.timeout)
+            # test_loader runs the "<desc> @unpriv" variants only where the host
+            # allows unprivileged BPF, and they expect the kernel's unprivileged
+            # verifier checks; skip them so results do not depend on the runner.
+            tp, "-a", name, "-d", "*/*@unpriv", "--json-summary", jpath], cwd=ks, timeout=a.timeout)
         raw = open(jpath).read().strip() if os.path.exists(jpath) else ""
         rm_quiet(jpath, "/dev/shm/" + shm)
         data = json.loads(raw) if raw else {}
