@@ -319,18 +319,6 @@ bpftime-aot load output/program.o 0
 
 ## Development and Testing Tools
 
-### ARM64 Build Testing
-Test bpftime compilation on ARM64 architecture using Docker:
-
-```bash
-./tools/test_arm_build.sh
-```
-
-This script:
-1. Builds Docker image for ARM64
-2. Tests release build compilation
-3. Verifies example programs build correctly
-
 ### Docker Support
 Multiple Dockerfiles for different environments:
 
