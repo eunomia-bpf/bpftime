@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise bpftime-aot run with native objects and real input files."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,26 @@ def main():
             failures += 1
     with tempfile.TemporaryDirectory(prefix="bpftime-aot-run-") as directory:
         work = Path(directory)
+        tool = Path(cli).parents[1] / "bpftimetool" / "bpftimetool"
+        isolated = dict(env, BPFTIME_GLOBAL_SHM_NAME=work.name)
+        state = work / "program.json"
+        state.write_text(json.dumps({"7": {
+            "type": "bpf_prog_handler", "name": "sample",
+            "attr": {"type": 1, "cnt": 2, "attach_fds": [],
+                     "insns": "b7000000000000009500000000000000"},
+        }}))
+        try:
+            subprocess.run([tool, "import", state], env=isolated, check=True)
+            (work / "sample.o").symlink_to("/dev/full")
+            for dest in (work / "missing", work):
+                result = subprocess.run([cli, "compile", "-o", dest],
+                                        env=isolated, timeout=30)
+                if result.returncode != 1:
+                    print(f"FAIL: expected write failure in {dest}", file=sys.stderr)
+                    failures += 1
+        finally:
+            subprocess.run([tool, "remove"], env=isolated, check=True)
+
         source = work / "fixture.c"
         source.write_text(FIXTURE)
         for name, flags in (
