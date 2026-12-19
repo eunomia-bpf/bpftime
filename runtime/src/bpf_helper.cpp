@@ -194,16 +194,14 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 	return 0;
 }
 
-// Load at most 12 u64 printf arguments after the alignment/presence checks
-// shared by bpf_trace_vprintk and bpf_snprintf; -EINVAL on a malformed blob.
-static int64_t load_bpf_printf_args(uint64_t data, uint64_t data_len,
-				    uint64_t (&args)[12]) noexcept
+// Validate a printf argument blob before the format is inspected: data_len
+// is a whole number of u64 slots, at most 12 (MAX_BPRINTF_VARARGS), and a
+// non-empty blob needs a real pointer. Callers copy the arguments only after
+// the format checks pass, matching the kernel validation order.
+static bool bpf_printf_args_valid(uint64_t data, uint64_t data_len) noexcept
 {
-	if (data_len % 8 || data_len > sizeof(args) || (data_len && !data))
-		return -EINVAL;
-	if (data_len)
-		memcpy(args, (const void *)data, data_len);
-	return 0;
+	return data_len % 8 == 0 && data_len <= 12 * sizeof(uint64_t) &&
+	       (data_len == 0 || data != 0);
 }
 
 // Match one conversion with p pointing just past '%': optional [0+- ] flags
@@ -229,9 +227,11 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 {
 	const char *f = (const char *)fmt;
 	uint64_t a[12] = {};
-	if (!f || !memchr(f, 0, fmt_size) ||
-	    load_bpf_printf_args(data, data_len, a) < 0)
+	if (!bpf_printf_args_valid(data, data_len) || !f ||
+	    !memchr(f, 0, fmt_size))
 		return -EINVAL;
+	if (data_len)
+		memcpy(a, (const void *)data, data_len);
 	uint64_t num_spec = 0;
 	for (const char *p = f; *p; p++) {
 		unsigned char c = *p;
@@ -1335,9 +1335,10 @@ uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 	uint64_t a[12] = {};
 	char strings[512];
 	size_t used = 0;
-	if (!f || (str_size && !str) ||
-	    load_bpf_printf_args(data, data_len, a) < 0)
+	if (!bpf_printf_args_valid(data, data_len) || !f || (str_size && !str))
 		return -EINVAL;
+	if (data_len)
+		memcpy(a, (const void *)data, data_len);
 	uint64_t n = 0;
 	for (const char *p = f; *p; p++) {
 		unsigned char c = *p;
