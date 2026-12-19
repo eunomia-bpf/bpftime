@@ -82,6 +82,43 @@ TEST_CASE("Trap backend: concurrent arm/disarm does not crash")
 	REQUIRE(__trap_cp_target(99) == 100);
 }
 
+extern "C" TRAP_TEST_TARGET uint64_t __trap_cp_busy_target(uint64_t a)
+{
+	asm("");
+	return a + 2;
+}
+
+// Destroying an impl while another thread keeps the engine busy with its own
+// attach/detach must still disarm the impl's sites before it is freed.
+TEST_CASE("Trap backend: destroy disarms while the engine is busy")
+{
+	std::atomic<bool> stop{ false };
+	auto busy = trap_spawn_workers(1, [&](int) {
+		trap_hit_counter other;
+		while (!stop.load(std::memory_order_relaxed)) {
+			trap_attach_impl man;
+			(void)man.create_uprobe_at(
+				(void *)&__trap_cp_busy_target, std::ref(other));
+		}
+	});
+	trap_hit_counter hits;
+	bool leaked = false;
+	for (int i = 0; i < 200 && !leaked; i++) {
+		{
+			trap_attach_impl man;
+			REQUIRE(man.create_uprobe_at((void *)&__trap_cp_target,
+						     std::ref(hits)) >= 0);
+		}
+		const auto before = hits.n.load();
+		REQUIRE(__trap_cp_target(1) == 2);
+		leaked = hits.n.load() != before;
+	}
+	stop.store(true, std::memory_order_relaxed);
+	for (auto &t : busy)
+		t.join();
+	REQUIRE_FALSE(leaked);
+}
+
 #if defined(__riscv) && __riscv_xlen == 64
 TEST_CASE("Trap backend: concurrent three-phase patch (4-byte insn at "
 	   "addr % 4 == 2)")

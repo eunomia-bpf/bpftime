@@ -23,7 +23,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <pthread.h>
 #include <string_view>
 #include <unistd.h>
@@ -98,7 +97,7 @@ static std::atomic<bool> agent_ipc_stop{ false };
 static int agent_ipc_fd = -1;
 #endif
 
-static std::mutex detach_mutex;
+static std::atomic<bool> detach_busy{ false };
 static std::atomic<bool> global_ctx_constructed{ false };
 
 union bpf_attach_ctx_holder {
@@ -405,7 +404,8 @@ static void start_agent_ipc_server_once()
 
 static int perform_detach()
 {
-	std::lock_guard<std::mutex> detach_guard(detach_mutex);
+	bpftime::atomic_try_guard detach_guard(
+		detach_busy, bpftime::atomic_try_guard::wait_t{});
 	agent_session_attached = false;
 	agent_init_pid.store(0, std::memory_order_release);
 	attach_callback_suppression_scope suppress_callbacks;
@@ -565,7 +565,8 @@ static int refresh_attach_session(const gchar *data)
 		return -EINVAL;
 	}
 
-	std::lock_guard<std::mutex> guard(detach_mutex);
+	bpftime::atomic_try_guard guard(detach_busy,
+				       bpftime::atomic_try_guard::wait_t{});
 	shm_lifecycle_lock shm_lock(get_global_shm_name(), true);
 	if (!shm_lock.owns_lock()) {
 		SPDLOG_WARN("agent_control: SHM lifecycle lock busy");
@@ -763,7 +764,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 
 		SPDLOG_DEBUG("Entered bpftime_agent_main");
 
-		// Never block in preload init: fail open on unavailable SHM.
+		// Non-blocking flock: fail open rather than race a SHM session reset.
 		std::optional<shm_lifecycle_lock> shm_lock(
 			std::in_place, get_global_shm_name(), true);
 		if (!shm_lock->owns_lock())
@@ -881,18 +882,15 @@ static void bpftime_agent_main_impl(const gchar *data,
 		}
 		recorded_alive_pid = true;
 		shm_lock.reset();
+		// Publish readiness before the IPC worker can serve a racing detach.
+		agent_session_attached = true;
+		agent_init_pid.store(getpid(), std::memory_order_release);
+		__atomic_store_n(&initialized, AGENT_READY, __ATOMIC_SEQ_CST);
 		start_agent_ipc_server_once();
 		std::atexit(quiesce_agent_for_process_exit);
 		/* We don't want our library to be unloaded after we return. */
 		*stay_resident = TRUE;
 		setenv("BPFTIME_USED", "1", 0);
-		{
-			std::lock_guard<std::mutex> guard(detach_mutex);
-			agent_session_attached = true;
-			agent_init_pid.store(getpid(),
-					     std::memory_order_release);
-		}
-		__atomic_store_n(&initialized, AGENT_READY, __ATOMIC_SEQ_CST);
 		SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
 		if (failed_handlers > 0) {
 			SPDLOG_WARN(
@@ -1053,8 +1051,7 @@ dlopen(const char *filename, int flags)
 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
 	    global_ctx_constructed.load(std::memory_order_acquire)) {
 		try {
-			std::unique_lock<std::mutex> lock(detach_mutex,
-							  std::try_to_lock);
+			bpftime::atomic_try_guard lock(detach_busy);
 			if (lock.owns_lock() && agent_session_attached) {
 				attach_callback_suppression_scope suppress;
 				(void)ctx_holder.ctx
