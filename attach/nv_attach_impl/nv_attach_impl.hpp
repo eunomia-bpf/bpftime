@@ -78,16 +78,19 @@ struct pass_cfg_with_exec_path {
 	ptxpass::pass_config::PassConfig pass_config;
 	print_config_fn print_config;
 	process_input_fn process_input;
+	ptxpass::process_input_v2_fn process_input_v2;
 
 	void *handle;
 
 	pass_cfg_with_exec_path(std::filesystem::path path,
 				ptxpass::pass_config::PassConfig config,
 				print_config_fn print_config,
-				process_input_fn process_input, void *handle)
+				process_input_fn process_input,
+				ptxpass::process_input_v2_fn process_input_v2,
+				void *handle)
 		: executable_path(path), pass_config(config),
 		  print_config(print_config), process_input(process_input),
-		  handle(handle)
+		  process_input_v2(process_input_v2), handle(handle)
 	{
 	}
 

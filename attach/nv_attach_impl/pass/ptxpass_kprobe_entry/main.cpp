@@ -147,3 +147,34 @@ extern "C" int process_input(const char *input, int length, char *output)
 		 emit_runtime_response_and_return(out, modified).c_str());
 	return ExitCode::Success;
 }
+
+extern "C" int process_input_v2(const char *ptx, size_t ptx_len,
+				const char *meta_json, size_t meta_len,
+				char *out, size_t out_len, size_t *out_written)
+{
+	using namespace ptxpass;
+	auto cfg = get_default_config();
+	auto params = get_default_params();
+	const std::string stub_name = params.stub_name.empty() ?
+					      "__bpftime_cuda__kernel_trace" :
+					      params.stub_name;
+	const bool add_register_guard = params.save_strategy == "full";
+	return run_process_input_v2(
+		ptx, ptx_len, meta_json, meta_len, out, out_len, out_written,
+		cfg,
+		[&](std::string_view ptx_view,
+		    const runtime_request::RuntimeRequest &req) {
+			return req.ebpf_instructions.empty() ||
+			       (ptx_view.find(stub_name) ==
+					std::string_view::npos &&
+				ptx_view.find(req.input.to_patch_kernel) ==
+					std::string_view::npos);
+		},
+		[&](const std::string &ptx_text,
+		    const runtime_request::RuntimeRequest &req) {
+			return patch_entry(
+				ptx_text, req.input.to_patch_kernel,
+				req.get_uint64_ebpf_instructions(), stub_name,
+				add_register_guard);
+		});
+}
