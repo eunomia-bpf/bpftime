@@ -141,14 +141,29 @@ int bpftime_epoll_create_at(int fd)
 
 int bpftime_epoll_create()
 {
-	int fd = shm_holder.global_shared_memory.open_fake_fd();
-	if (fd < 0)
-		return fd;
-	if (bpftime_epoll_create_at(fd) < 0) {
-		close(fd);
+	auto &shm = shm_holder.global_shared_memory;
+	sync_session(shm);
+	const auto *mgr = shm.get_manager();
+	if (mgr == nullptr) {
+		errno = EINVAL;
 		return -1;
 	}
-	return fd;
+	// Teach standalone shm slot allocation about epoll-reserved indices
+	// so a later bpftime_*_create(-1, ...) cannot pick the same number.
+	// Before the first epoll exists every lookup misses anyway.
+	bpftime::set_external_slot_occupancy_hook([](int fd) {
+		return find_epfd(fd) >= 0;
+	});
+	// A local epoll only needs a unique shared-memory index; it never
+	// opens an OS fd. Slots 0..2 and indices already used by handlers
+	// or other epoll instances are skipped.
+	for (size_t i = 3; i < mgr->size(); ++i) {
+		int fd = static_cast<int>(i);
+		if (!mgr->is_allocated(fd) && find_epfd(fd) < 0)
+			return bpftime_epoll_create_at(fd);
+	}
+	errno = ENOSPC;
+	return -1;
 }
 
 int bpftime_is_epoll_handler(int fd)

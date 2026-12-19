@@ -3,11 +3,13 @@
  * Regression tests for mocked BPF handle fd reservation.
  *
  * BPF_BTF_LOAD, BPF_MAP_CREATE, BPF_PROG_LOAD and BPF_LINK_CREATE only
- * need a unique kernel fd number as a handle slot. The reservation must:
- *   - be backed by /dev/null instead of a created-and-unlinked temp file,
- *   - carry FD_CLOEXEC so handles never leak across execve,
- *   - return an fd >= 3 even when a standard descriptor is closed,
- *   - never leave a /tmp/bpftime-mock.* dentry behind.
+ * need a unique kernel fd number as a handle slot. The syscall server
+ * reserves that slot with a real /dev/null descriptor which:
+ *   - carries FD_CLOEXEC so handles never leak across execve,
+ *   - returns an fd >= 3 even when a standard descriptor is closed,
+ *   - never leaves a /tmp/bpftime-mock.* dentry behind.
+ * Standalone libruntime calls (fd == -1) only reserve a shared-memory
+ * slot and never open an OS descriptor.
  * BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on purpose; see the
  * fstat() contract in test_system_analysis_ptregs.cpp.
  */
@@ -121,6 +123,26 @@ void require_reserved_handle(int fd)
 	REQUIRE(fd_backing_path(fd) == "/dev/null");
 	REQUIRE_FALSE(any_open_mock_tmp_fd());
 }
+
+// Number of OS descriptors currently open in this process.
+std::size_t count_open_fds()
+{
+	std::error_code ec;
+	std::size_t count = 0;
+	for (auto it = std::filesystem::directory_iterator("/proc/self/fd", ec);
+	     !ec && it != std::filesystem::directory_iterator(); ++it)
+		++count;
+	return count;
+}
+
+// A standalone shm slot is only a shared-memory index; handle ids stay
+// above the standard descriptors. Whether the same number names an
+// unrelated OS fd is irrelevant, so the no-leak contract is checked via
+// count_open_fds() at the call sites.
+void require_pure_shm_slot(int fd)
+{
+	REQUIRE(fd >= 3);
+}
 } // namespace
 
 TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
@@ -140,7 +162,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(ctx.handle_close(fd) == 0);
 	}
 
-	SECTION("BPF_MAP_CREATE and the shm open_fake_fd path")
+	SECTION("BPF_MAP_CREATE reserves a real descriptor")
 	{
 		union bpf_attr attr {};
 		attr.map_type = BPF_MAP_TYPE_ARRAY;
@@ -160,24 +182,50 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(info.btf_id == 0);
 
 		REQUIRE(ctx.handle_close(map_fd) == 0);
+	}
 
-		// bpftime_maps_create with fd == -1 allocates through
-		// bpftime_shm::open_fake_fd directly.
+	SECTION("standalone fd == -1 reserves pure shm slots without OS fds")
+	{
 		bpftime::bpf_map_attr shm_attr {
 			.type = BPF_MAP_TYPE_ARRAY,
 			.key_size = sizeof(uint32_t),
 			.value_size = sizeof(uint64_t),
 			.max_ents = 1
 		};
-		int shm_fd = bpftime_maps_create(-1, "r3_reservation",
-						  shm_attr);
-		require_reserved_handle(shm_fd);
-		REQUIRE(ctx.handle_close(shm_fd) == 0);
+		ebpf_inst insns[2] = {
+			{ .code = (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K),
+			  .dst_reg = BPF_REG_0,
+			  .src_reg = 0,
+			  .off = 0,
+			  .imm = 0 },
+			{ .code = (uint8_t)(BPF_JMP | BPF_EXIT),
+			  .dst_reg = 0,
+			  .src_reg = 0,
+			  .off = 0,
+			  .imm = 0 },
+		};
+
+		const std::size_t fds_before = count_open_fds();
+		int map_fd = bpftime_maps_create(-1, "slot_map", shm_attr);
+		require_pure_shm_slot(map_fd);
+		int prog_fd = bpftime_progs_create(-1, insns, 2,
+						   "slot_prog",
+						   BPF_PROG_TYPE_KPROBE);
+		require_pure_shm_slot(prog_fd);
+		REQUIRE(prog_fd != map_fd);
+		// Neither creation opened an OS descriptor.
+		REQUIRE(count_open_fds() == fds_before);
+
+		// Closing only clears the shared-memory slot; the OS fd
+		// table stays untouched.
+		bpftime_close(map_fd);
+		bpftime_close(prog_fd);
+		REQUIRE(count_open_fds() == fds_before);
 	}
 
 	SECTION("BPF_PROG_LOAD")
 	{
-		struct bpf_insn insns[2] = {
+		ebpf_inst insns[2] = {
 			{ .code = (uint8_t)(BPF_ALU64 | BPF_MOV | BPF_K),
 			  .dst_reg = BPF_REG_0,
 			  .src_reg = 0,
@@ -273,11 +321,11 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 			};
 			int map_fd = bpftime_maps_create(
 				-1, "r3_stdin_closed", shm_attr);
-			bool map_ok = map_fd >= 3 && fd_is_cloexec(map_fd) &&
-				      fd_backing_path(map_fd) ==
-					      "/dev/null";
+			// A standalone slot stays >= 3; it reserves no OS
+			// descriptor regardless of which host fds are open.
+			bool map_ok = map_fd >= 3;
 			if (map_fd >= 0)
-				(void)ctx.handle_close(map_fd);
+				bpftime_close(map_fd);
 
 			_exit(btf_ok && map_ok ? 0 : 1);
 		}
@@ -288,35 +336,31 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 		REQUIRE(WEXITSTATUS(status) == 0);
 	}
 
-	SECTION("raw move branch: open_fake_fd releases the low fd")
+	SECTION("BPF_BTF_LOAD relocates a low fd above fd 2")
 	{
-		// The global shm was initialized by the fixture and is
-		// inherited across fork(). Without constructing a
-		// syscall_context (whose startup reuses low fds itself),
-		// close stdin/stdout so the next open() must return a
-		// descriptor <= 2, exercising the F_DUPFD_CLOEXEC move in
-		// bpftime_shm::open_fake_fd(). Keep stderr for diagnostics.
+		// Construct the context first so its startup fds cannot
+		// interfere, then close stdin/stdout so the raw openat()
+		// inside the handle reservation must return a descriptor
+		// <= 2. The public bpf path relocates it above fd 2
+		// atomically and releases the low descriptor. Keep stderr
+		// for diagnostics.
 		pid_t pid = fork();
 		REQUIRE(pid >= 0);
 		if (pid == 0) {
+			syscall_context ctx;
 			close(STDIN_FILENO);
 			close(STDOUT_FILENO);
 
-			bpftime::bpf_map_attr shm_attr {
-				.type = BPF_MAP_TYPE_ARRAY,
-				.key_size = sizeof(uint32_t),
-				.value_size = sizeof(uint64_t),
-				.max_ents = 1
-			};
-			int fd = bpftime_maps_create(-1, "r3_low_fd_move",
-						     shm_attr);
+			union bpf_attr attr {};
+			int fd = (int)ctx.handle_sysbpf(BPF_BTF_LOAD, &attr,
+						       sizeof(attr));
 			bool ok = fd >= 3 && fd_is_cloexec(fd) &&
 				  fd_backing_path(fd) == "/dev/null" &&
 				  fcntl(STDIN_FILENO, F_GETFD) == -1 &&
-				  errno == EBADF &&
 				  fcntl(STDOUT_FILENO, F_GETFD) == -1;
 			if (fd >= 0)
-				close(fd);
+				(void)ctx.handle_close(fd);
+
 			_exit(ok ? 0 : 1);
 		}
 

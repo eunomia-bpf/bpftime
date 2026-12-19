@@ -248,10 +248,26 @@ int syscall_context::reserve_handle_fd(bool close_on_exec)
 			return -1;
 		fd = duped;
 	}
-	return fd;
 #else
-	return create_unlinked_mock_fd(close_on_exec);
+	int fd = create_unlinked_mock_fd(close_on_exec);
+	if (fd < 0)
+		return -1;
 #endif
+	// The fd doubles as the shared-memory handler index, so it must fit
+	// the handler pool. Close the reserved descriptor on overflow so a
+	// failed reservation never leaks an OS fd.
+	const auto *mgr =
+		bpftime::shm_holder.global_shared_memory.get_manager();
+	if (mgr == nullptr ||
+	    static_cast<std::size_t>(fd) >= mgr->size()) {
+		SPDLOG_ERROR(
+			"reserve_handle_fd: fd {} exceeds handler pool size {}",
+			fd, mgr == nullptr ? 0 : mgr->size());
+		orig_close_fn(fd);
+		errno = ENOSPC;
+		return -1;
+	}
+	return fd;
 }
 
 void syscall_context::load_config_from_env()
@@ -528,9 +544,14 @@ long syscall_context::handle_map_update(int fd, const void *key,
 		errno = EBADF;
 		return -1;
 	}
-	const int owned_fd = bpftime_maps_dup(inner_fd, -1);
-	if (owned_fd < 0)
+	int reserved_fd = reserve_handle_fd(true);
+	if (reserved_fd < 0)
 		return -1;
+	const int owned_fd = bpftime_maps_dup(inner_fd, reserved_fd);
+	if (owned_fd < 0) {
+		orig_close_fn(reserved_fd);
+		return -1;
+	}
 	int replaced_fd = -1;
 	long result;
 	{
@@ -1385,12 +1406,19 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		if (id < 0 && bpftime_is_prog_fd(prog_fd) &&
 		    bpftime_is_perf_event_fd(target_fd) &&
 		    attach_type == BPF_PERF_EVENT) {
-			orig_close_fn(reserved_fd);
 			auto cookie = attr->link_create.perf_event.bpf_cookie;
 			SPDLOG_DEBUG(
 				"Attaching perf event {} to prog {}, with bpf cookie {:x}",
 				target_fd, prog_fd, cookie);
-				id = bpftime_attach_perf_to_bpf_with_cookie(target_fd, prog_fd, cookie);
+			// Reuse the descriptor reserved above for the fallback
+			// link handler instead of letting the shm pick another
+			// slot.
+			id = bpftime::shm_holder.global_shared_memory
+				     .attach_perf_to_bpf_at(
+					     reserved_fd, target_fd, prog_fd,
+					     cookie);
+			if (id < 0)
+				orig_close_fn(reserved_fd);
 		} else if (id < 0) {
 			orig_close_fn(reserved_fd);
 		}
@@ -1597,7 +1625,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
-		int id = bpftime_attach_perf_to_bpf(target_fd, prog_fd);
+		int reserved_fd = reserve_handle_fd(true);
+		if (reserved_fd < 0)
+			return -1;
+		int id = bpftime::shm_holder.global_shared_memory
+			 .attach_perf_to_bpf_at(reserved_fd, target_fd,
+						prog_fd, {});
+		if (id < 0)
+			orig_close_fn(reserved_fd);
 		SPDLOG_DEBUG("Created attach {}", id);
 		return id;
 	}
@@ -1641,10 +1676,13 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 		SPDLOG_DEBUG(
 			"Creating uprobe name {} offset {} retprobe {} ref_ctr_off {} attr->config={:x}",
 			name, offset, retprobe, ref_ctr_off, attr->config);
-		int id = bpftime_uprobe_create(
-			-1 /* let the shm alloc fd for us */, pid, name.c_str(), offset,
-			retprobe, ref_ctr_off);
-		// std::cout << "Created uprobe " << id << std::endl;
+		int reserved_fd = reserve_handle_fd(true);
+		if (reserved_fd < 0)
+			return -1;
+		int id = bpftime_uprobe_create(reserved_fd, pid, name.c_str(),
+					       offset, retprobe, ref_ctr_off);
+		if (id < 0)
+			orig_close_fn(reserved_fd);
 		SPDLOG_DEBUG("Created uprobe {}", id);
 		return id;
 	} else if ((int)attr->type == determine_kprobe_perf_type()) {
@@ -1657,8 +1695,14 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 		if (name.starts_with("rocm__")) {
 			auto new_name = name.substr(6);
-			return bpftime_rocm_attach_create(-1, new_name.c_str(),
-							  is_ret_probe);
+			int reserved_fd = reserve_handle_fd(true);
+			if (reserved_fd < 0)
+				return -1;
+			int id = bpftime_rocm_attach_create(
+				reserved_fd, new_name.c_str(), is_ret_probe);
+			if (id < 0)
+				orig_close_fn(reserved_fd);
+			return id;
 		}
 #endif
 		SPDLOG_DEBUG(
@@ -1697,8 +1741,17 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 					       (uint64_t)group_fd,
 					       (uint64_t)flags);
 		}
+		bool reserved_here = false;
+		if (new_fd < 0) {
+			new_fd = reserve_handle_fd(true);
+			if (new_fd < 0)
+				return -1;
+			reserved_here = true;
+		}
 		int id = bpftime_kprobe_create(new_fd, new_probe_name.c_str(),
 					       addr, is_ret_probe, ref_ctr_off);
+		if (id < 0 && reserved_here)
+			orig_close_fn(new_fd);
 		SPDLOG_DEBUG("Created kprobe {}", id);
 		return id;
 	} else if ((int)attr->type ==
@@ -1711,9 +1764,13 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 					       (uint64_t)flags);
 		}
 		SPDLOG_DEBUG("Detected tracepoint perf event creation");
-		int fd = bpftime_tracepoint_create(
-			-1 /* let the shm alloc fd for us */, pid,
-			(int32_t)attr->config);
+		int reserved_fd = reserve_handle_fd(true);
+		if (reserved_fd < 0)
+			return -1;
+		int fd = bpftime_tracepoint_create(reserved_fd, pid,
+						   (int32_t)attr->config);
+		if (fd < 0)
+			orig_close_fn(reserved_fd);
 		SPDLOG_DEBUG("Created tracepoint perf event with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE &&
@@ -1747,9 +1804,13 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 		SPDLOG_DEBUG("Detected BPF_TYPE_UREPLACE");
 		const char *name = (const char *)(uintptr_t)attr->config1;
 		uint64_t offset = attr->config2;
+		int reserved_fd = reserve_handle_fd(true);
+		if (reserved_fd < 0)
+			return -1;
 		int fd = bpftime_add_ureplace_or_override(
-			-1 /* let the shm alloc fd for us */, pid, name, offset,
-			true);
+			reserved_fd, pid, name, offset, true);
+		if (fd < 0)
+			orig_close_fn(reserved_fd);
 		SPDLOG_DEBUG("Created ureplace with fd {}", fd);
 		return fd;
 	} else if ((int)attr->type ==
@@ -1757,9 +1818,13 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 		SPDLOG_DEBUG("Detected BPF_TYPE_UPROBE_OVERRIDE");
 		const char *name = (const char *)(uintptr_t)attr->config1;
 		uint64_t offset = attr->config2;
+		int reserved_fd = reserve_handle_fd(true);
+		if (reserved_fd < 0)
+			return -1;
 		int fd = bpftime_add_ureplace_or_override(
-			-1 /* let the shm alloc fd for us */, pid, name, offset,
-			false);
+			reserved_fd, pid, name, offset, false);
+		if (fd < 0)
+			orig_close_fn(reserved_fd);
 		SPDLOG_DEBUG("Created ufilter with fd {}", fd);
 		return fd;
 	}
@@ -1896,7 +1961,18 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 				"Calling original ioctl at PERF_EVENT_IOC_SET_BPF");
 			return orig_ioctl_fn(fd, req, data);
 		}
-		res = bpftime_attach_perf_to_bpf(fd, data);
+		// The link is not returned to user space, but it still needs a
+		// real descriptor backing its slot so the kernel cannot reuse
+		// the number for a later handle reservation. The descriptor
+		// lives as long as the link handler; only a failed attach
+		// closes it immediately.
+		int link_fd = reserve_handle_fd(true);
+		if (link_fd < 0)
+			return -1;
+		res = bpftime::shm_holder.global_shared_memory
+			.attach_perf_to_bpf_at(link_fd, fd, data, {});
+		if (res < 0)
+			orig_close_fn(link_fd);
 		if (res >= 0)
 			return bpftime_is_software_perf_event(fd) ? 0 : res;
 		SPDLOG_WARN(

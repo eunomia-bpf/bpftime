@@ -73,6 +73,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
+- **2026-12-18: move `/dev/null` handle fd reservation out of `runtime/` into `syscall-server/`** (#1391).
+
+  > 要不要合并并且移动到 syscall server
+  >
+  > 立刻做
+
+  - **Clean layer boundary**: `runtime/` no longer opens any OS descriptor for BPF handles. Standalone `libruntime` calls with `fd == -1` only reserve a pure shared-memory handler slot index via `bpftime_shm::allocate_unused_slot()`, which starts at index 3 so stdin/stdout/stderr numbers are never handed out and no `/dev/null` fd can leak.
+  - **Single reservation entry point**: every real OS descriptor backing a mocked handle is reserved by `syscall_context::reserve_handle_fd()` through raw un-interposed syscalls (`orig_openat_fn` on `/dev/null`, `orig_syscall_fn`, `orig_close_fn`), including the map-in-map dup, BPF_PROG_ATTACH/`PERF_EVENT_IOC_SET_BPF` link and all `perf_event_open` emulation paths; failures close the reserved descriptor immediately.
+  - **Local epoll stays fd-free**: `bpftime_epoll_create()` picks an unused shared-memory index not taken by handlers or other epoll instances without opening an OS fd, since a local epoll handle never needs a kernel descriptor.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
