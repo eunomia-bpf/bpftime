@@ -317,6 +317,59 @@ void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
 	}
 }
 
+void software_perf_event_buffer::read_wrapped(uint64_t offset, void *dst,
+					      size_t size) const
+{
+	const size_t ring_size = mmap_size();
+	const auto *base = (const uint8_t *)buf_ptr.get() + pagesize;
+	const auto *src = base + (offset & (ring_size - 1));
+	const size_t tail = static_cast<size_t>(base + ring_size - src);
+	if (size <= tail) {
+		memcpy(dst, src, size);
+		return;
+	}
+	memcpy(dst, src, tail);
+	memcpy((uint8_t *)dst + tail, base, size - tail);
+}
+
+int software_perf_event_buffer::drain_next(void *dst, size_t cap, size_t *len)
+{
+	if (len)
+		*len = 0;
+	if (!dst && cap > 0)
+		return -EINVAL;
+	const size_t ring_size = mmap_size();
+	if (ring_size == 0)
+		return 0;
+	auto &header = get_header_ref();
+	const uint64_t tail = smp_load_acquire_u64(&header.data_tail);
+	const uint64_t head = smp_load_acquire_u64(&header.data_head);
+	if (tail == head)
+		return 0;
+	if (head < tail || head - tail > ring_size) {
+		smp_store_release_u64(&header.data_tail, head);
+		return -EIO;
+	}
+	const uint64_t avail = head - tail;
+	if (avail < sizeof(perf_event_header))
+		return 0;
+	perf_event_header rec;
+	read_wrapped(tail, &rec, sizeof(rec));
+	if (rec.size < sizeof(rec) || rec.size > ring_size) {
+		smp_store_release_u64(&header.data_tail, head);
+		return -EIO;
+	}
+	if (rec.size > avail)
+		return 0;
+	if (len)
+		*len = rec.size;
+	if (cap < rec.size)
+		return -ENOSPC;
+	read_wrapped(tail, dst, rec.size);
+	smp_store_release_u64(&header.data_tail, tail + rec.size);
+	return 1;
+}
+
 software_perf_event_data::software_perf_event_data(
 	int cpu, int64_t config, int32_t sample_type,
 	boost::interprocess::managed_shared_memory &memory)
@@ -334,6 +387,19 @@ bool software_perf_event_data::has_data() const
 {
 	return buffer_ready.load(std::memory_order_acquire) &&
 	       consumer_buffer.has_data();
+}
+
+int software_perf_event_data::drain_next(void *dst, size_t cap, size_t *len)
+{
+	if (len)
+		*len = 0;
+	if (!dst && cap > 0)
+		return -EINVAL;
+	// Once published the ring never relocates (growth fails with -EINVAL),
+	// so draining is lock-free like has_data()/mmap_size().
+	if (!buffer_ready.load(std::memory_order_acquire))
+		return 0;
+	return consumer_buffer.drain_next(dst, cap, len);
 }
 
 const perf_event_mmap_page &

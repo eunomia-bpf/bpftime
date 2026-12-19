@@ -87,12 +87,17 @@ struct software_perf_event_buffer {
 	bool append_lost_record(uint64_t lost);
 	size_t mmap_size() const;
 	bool has_data() const;
+	// Copy one record into caller-owned buffer and advance data_tail.
+	// Returns 1 on drain, 0 when empty, -ENOSPC (*len = needed size,
+	// without advancing data_tail), or negative errno on error.
+	int drain_next(void *dst, size_t cap, size_t *len);
 
     private:
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
 	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	void read_wrapped(uint64_t offset, void *dst, size_t size) const;
 };
 
 struct software_perf_event_data {
@@ -125,6 +130,7 @@ struct software_perf_event_data {
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data() const;
+	int drain_next(void *dst, size_t cap, size_t *len);
 	uint64_t pending_lost_records() const noexcept
 	{
 		return lost_records.load(std::memory_order_relaxed);
