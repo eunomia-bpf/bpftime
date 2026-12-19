@@ -79,6 +79,8 @@ jobs:
           set -euo pipefail
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/setup-rust
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

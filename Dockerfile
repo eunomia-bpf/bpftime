@@ -3,9 +3,15 @@ WORKDIR /bpftime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libelf1 libelf-dev libssl-dev zlib1g-dev make cmake git libboost1.74-all-dev \
-        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates \
+        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates curl \
         clang-16 llvm-16 llvm-16-dev
 
+# no_std Rust runtime crate (runtime/Cargo.toml): zero-dependency offline staticlib
+RUN if ! command -v cargo >/dev/null 2>&1; then \
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable; \
+    fi
+ENV PATH="/root/.cargo/bin:${PATH}"
 COPY . .
 
 RUN git submodule update --init --recursive
