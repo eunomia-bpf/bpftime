@@ -443,7 +443,8 @@ int bpftime_configure_software_perf_event(int fd,
 					  bool is_freq, int target_pid,
 					  bool initially_enabled);
 int bpftime_is_software_perf_event(int fd);
-void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size);
+void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
+						 int *err_out = nullptr);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);

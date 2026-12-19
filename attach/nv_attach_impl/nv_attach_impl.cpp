@@ -12,16 +12,6 @@
 // #include "spdlog/common.h"
 #include "spdlog/spdlog.h"
 #include <asm/unistd.h> // For architecture-specific syscall numbers
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/post.hpp>
-#include <boost/asio/thread_pool.hpp>
-#include <boost/process.hpp>
-#include <boost/process/detail/child_decl.hpp>
-#include <boost/process/env.hpp>
-#include <boost/process/io.hpp>
-#include <boost/process/pipe.hpp>
-#include <boost/core/demangle.hpp>
-#include <boost/process/start_dir.hpp>
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
@@ -47,9 +37,7 @@
 #include <sys/wait.h>
 #include <sys/user.h>
 #include <sys/uio.h>
-#if __linux__
 #include <spawn.h>
-#endif
 #include <link.h>
 #include <tuple>
 #include <unistd.h>
@@ -61,9 +49,7 @@
 #include "ptxpass/core.hpp"
 #include "ptx_pass_config.h"
 
-#if __linux__
 extern "C" char **environ;
-#endif
 
 using namespace bpftime;
 using namespace attach;
@@ -804,9 +790,7 @@ nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
 	SPDLOG_INFO("Calling cuobjdump: {} --extract-ptx all {}",
 		    cuobjdump.c_str(), fatbin_path.c_str());
 
-#if __linux__
-	// Avoid fork() after CUDA initialization. Use posix_spawn instead of
-	// boost::process (fork), otherwise the injected process may crash.
+	// Avoid fork() after CUDA initialization: use posix_spawnp directly.
 	{
 		const auto sh_quote = [](const std::string &s) -> std::string {
 			// Wrap in single quotes and escape embedded single
@@ -876,31 +860,6 @@ nv_attach_impl::extract_ptxs(std::vector<uint8_t> &&data_vec)
 			return all_ptx;
 		}
 	}
-#else
-	{
-		boost::process::ipstream stream;
-		boost::process::environment env =
-			boost::this_process::environment();
-		env["LD_PRELOAD"] = "";
-
-		auto cuobjdump_cmd_line = cuobjdump + " --extract-ptx all " +
-					  fatbin_path.string();
-		SPDLOG_INFO("Calling cuobjdump: {}", cuobjdump_cmd_line);
-
-		// Execute through shell to properly use PATH
-		boost::process::child child(
-			"/bin/sh",
-			boost::process::args({ "-c", cuobjdump_cmd_line }),
-			boost::process::std_out > stream,
-			boost::process::env(env),
-			boost::process::start_dir = tmp_dir);
-
-		std::string line;
-		while (std::getline(stream, line)) {
-			SPDLOG_DEBUG("cuobjdump output: {}", line);
-		}
-	}
-#endif
 
 	std::error_code dir_ec;
 	for (const auto &entry :
@@ -931,12 +890,15 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 	/**
 	Here we can patch the PTX.
 	*/
-	boost::asio::thread_pool pool(std::thread::hardware_concurrency());
 	std::map<std::string, std::tuple<std::string, bool>> ptx_out;
 	std::mutex map_mutex;
 	std::mutex cache_mutex;
-	for (auto &[file_name, original_ptx] : all_ptx) {
-		boost::asio::post(pool, [this, original_ptx, file_name, &map_mutex, &ptx_out, &cache_mutex]() -> void {
+	std::vector<const std::pair<const std::string, std::string> *> items;
+	items.reserve(all_ptx.size());
+	for (const auto &kv : all_ptx)
+		items.push_back(&kv);
+	run_parallel_indexed(items.size(), [&](size_t idx) {
+		const auto &[file_name, original_ptx] = *items[idx];
 			auto current_ptx = original_ptx;
 			SPDLOG_INFO("Patching PTX: {}", file_name);
 			bool should_add_trampoline = false;
@@ -1082,9 +1044,7 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			std::lock_guard<std::mutex> _guard(map_mutex);
 			ptx_out["patched." + file_name] = std::make_tuple(
 				current_ptx, should_add_trampoline);
-		});
-	}
-	pool.join();
+	});
 	if (spdlog::should_log(spdlog::level::debug)) {
 		char tmp_dir[] = "/tmp/bpftime-fatbin-work.XXXXXX";
 		if (mkdtemp(tmp_dir) == nullptr) {
@@ -1342,8 +1302,7 @@ void nv_attach_impl::mirror_cuda_memcpy_to_symbol(
 			return;
 		std::vector<std::string> candidates{ *name };
 		{
-			std::string demangled =
-				boost::core::demangle(name->c_str());
+			std::string demangled = demangle_symbol(name->c_str());
 			if (!demangled.empty() && demangled != *name)
 				candidates.push_back(std::move(demangled));
 		}

@@ -351,7 +351,8 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 int bpftime_prog::bpftime_prog_register_raw_helper(
 	struct bpftime_helper_info info)
 {
-	int result = ebpf_register(vm, info.index, info.name.c_str(), info.fn);
+	int result = ebpf_register(vm, info.index, info.name ? info.name : "",
+				   info.fn);
 	if (result == 0) {
 		signal_ready = false;
 		signal_safe_helpers[info.index] = helper_is_async_signal_safe(info.index, info.fn);

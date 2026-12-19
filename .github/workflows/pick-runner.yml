@@ -2,18 +2,16 @@ name: Pick runner
 
 # Picks where a workflow's Linux jobs run: the organization's runners (by
 # default the x64 VM runners, [self-hosted, linux, x64, vm]) or GitHub's.
-# For the x64 VM runners the cluster reports its free slots (arc-slots), and
-# one free slot is enough to pick them: a workflow with more jobs than free
-# slots runs some of them as slots free up, instead of queueing behind
-# GitHub's hosted-runner limit; no free slot picks GitHub. When the cluster
-# does not answer, and for other runner labels, the organization's runners
-# are picked only when they have room for all of this workflow's jobs now.
-# Room is the runners' slots minus the jobs already running or waiting for
-# them in the newest runs, so a down cluster, whose jobs keep waiting, sends
-# later runs to GitHub. A fork or any API error also picks GitHub. The
-# repository or organization variables BPFTIME_LINUX_RUNNER (a JSON list of
-# runner labels) and BPFTIME_LINUX_RUNNER_SLOTS (slot count) override the
-# choice and capacity for the x64 jobs without editing workflow files.
+# On eunomia-bpf/bpftime the pick job itself runs on [self-hosted, linux, x64,
+# vm] so a saturated GitHub-hosted queue never starves free local runners
+# waiting on a 2-second picker step. Trade-off: while the self-hosted VM pool
+# is down or completely full, pick waits in the self-hosted queue rather than
+# overflowing those runs to GitHub. Once pick starts, arc-slots with >= 1 free
+# slot picks local runners and 0 free slots picks GitHub; if arc-slots is
+# unreachable (or for other labels), local runners are picked only when room
+# covers all jobs in this workflow. Forks run pick on ubuntu-latest and pick
+# GitHub; any API error also picks GitHub. BPFTIME_LINUX_RUNNER (JSON list)
+# and BPFTIME_LINUX_RUNNER_SLOTS override choice and capacity.
 
 on:
   workflow_call:
@@ -43,7 +41,10 @@ on:
 
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # Run the picker on the self-hosted pool for eunomia-bpf/bpftime so a full
+    # GitHub-hosted 20-runner queue (shared across the org) never starves free
+    # local runners waiting on a 2-second pick job; forks stay on ubuntu-latest.
+    runs-on: ${{ github.repository == 'eunomia-bpf/bpftime' && fromJSON('["self-hosted","linux","x64","vm"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read

@@ -1,6 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
 #include <bpftime_config.hpp>
-#include <cerrno>
 #include "bpftime_shm_internal.hpp"
 #include "./common_def.hpp"
 #include <boost/interprocess/interprocess_fwd.hpp>
@@ -122,19 +121,15 @@ TEST_CASE("Startup POD snapshots survive environment changes", "[config]")
 	REQUIRE(setenv(admission.name, "victim", 1) == 0);
 	REQUIRE(setenv(threads.name, "8", 1) == 0);
 	REQUIRE(setenv(procfs.name, "/collector-procfs", 1) == 0);
-	errno = EBUSY;
 	reload_agent_bootstrap_config_from_env();
-	REQUIRE(errno == EBUSY);
 	::shm_remove remover(SHM_NAME);
 	bpftime_shm owner(SHM_NAME, shm_open_type::SHM_REMOVE_AND_CREATE);
 	REQUIRE(setenv(admission.name, "changed", 1) == 0);
 	REQUIRE(setenv(threads.name, "16", 1) == 0);
-	errno = EDOM;
 	REQUIRE(std::string(get_agent_bootstrap_config().allow_process) ==
 		"victim");
 	REQUIRE(owner.get_runtime_config().map_gpu_thread_count == 8);
 	REQUIRE(owner.get_runtime_config().has_map_gpu_thread_count);
-	REQUIRE(errno == EDOM);
 	REQUIRE(setenv(procfs.name, "/target-procfs", 1) == 0);
 	reload_agent_bootstrap_config_from_env();
 	bpftime_shm reader(SHM_NAME, shm_open_type::SHM_OPEN_ONLY);

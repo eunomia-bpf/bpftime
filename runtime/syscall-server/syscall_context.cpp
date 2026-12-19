@@ -243,12 +243,9 @@ int syscall_context::reserve_handle_fd(bool close_on_exec)
 		// descriptor above fd 2 atomically and release the low one.
 		int dup_cmd = close_on_exec ? F_DUPFD_CLOEXEC : F_DUPFD;
 		int duped = (int)orig_syscall_fn(__NR_fcntl, fd, dup_cmd, 3);
-		int saved_errno = errno;
 		orig_close_fn(fd);
-		if (duped < 0) {
-			errno = saved_errno;
+		if (duped < 0)
 			return -1;
-		}
 		fd = duped;
 	}
 	return fd;
@@ -312,18 +309,13 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 	bpftime::bpf_map_attr map_attr;
 	const char *map_name = nullptr;
 	bpftime::bpf_map_type map_type;
-	int saved_errno = errno;
 	if (bpftime_map_get_info(map_fd, &map_attr, &map_name, &map_type) < 0 ||
 	    map_name == nullptr || strcmp(map_name, "system_analysis") != 0 ||
-	    map_attr.value_size < sizeof(system_analysis_compat_value)) {
-		errno = saved_errno;
+	    map_attr.value_size < sizeof(system_analysis_compat_value))
 		return;
-	}
 	auto *analysis = static_cast<system_analysis_compat_value *>(value);
-	if (analysis->pid == 0) {
-		errno = saved_errno;
+	if (analysis->pid == 0)
 		return;
-	}
 	const auto complete_tpbase = [&](uint32_t tpbase_offset) {
 		memset(analysis->code, 0, sizeof(analysis->code));
 #if defined(__x86_64__)
@@ -342,7 +334,6 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 		analysis->address = 0;
 		analysis->error = 0;
 		analysis->pid = 0;
-		errno = saved_errno;
 	};
 #if defined(__x86_64__)
 	const char *tpbase_address_text =
@@ -383,17 +374,14 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 		resolve_system_analysis_ptregs_offset(
 			getenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET"));
 	if (ptregs_offset == 0 || ptregs_offset > UINT32_MAX ||
-	    analysis->address >= 4096) {
-		errno = saved_errno;
+	    analysis->address >= 4096)
 		return;
-	}
 	const unsigned long offset = ptregs_offset;
 	constexpr uint64_t stack_base = 1ULL << 20;
 	memcpy(analysis->code, &stack_base, sizeof(stack_base));
 	analysis->address = stack_base + offset;
 	analysis->error = 0;
 	analysis->pid = 0;
-	errno = saved_errno;
 }
 } // namespace
 
@@ -539,11 +527,8 @@ long syscall_context::handle_map_update(int fd, const void *key,
 		errno = 0;
 		long result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 		if (result < 0) {
-			long rc = finish_map_syscall(result);
-			int saved_errno = errno;
 			release_owned_map_fd(owned_fd);
-			errno = saved_errno;
-			return rc;
+			return finish_map_syscall(result);
 		}
 		auto &refs = map_in_map_refs[fd];
 		if (auto it = refs.find(owned_key); it != refs.end())
@@ -871,7 +856,6 @@ long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
 				     const void *new_limit,
 				     void *old_limit) noexcept
 {
-	const int saved_errno = errno;
 	long result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
 				     (long)new_limit, (long)old_limit, 0L, 0L);
 	if (result != -1 || errno != EPERM || resource != RLIMIT_MEMLOCK ||
@@ -882,11 +866,8 @@ long syscall_context::handle_prlimit64(pid_t pid, unsigned int resource,
 	// Userspace BPF maps consume SHM, not kernel locked memory. A denied
 	// setup raise can succeed logically without changing the host limit.
 	// Let the kernel validate/copy old_limit, including EFAULT and aliasing.
-	result = orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
-				0L, (long)old_limit, 0L, 0L);
-	if (result == 0)
-		errno = saved_errno;
-	return result;
+	return orig_syscall_fn(__NR_prlimit64, (long)pid, (long)resource,
+			       0L, (long)old_limit, 0L, 0L);
 }
 #endif
 
@@ -976,9 +957,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		for (;;) {
 			int reserved_fd = reserve_handle_fd(true);
 			if (reserved_fd < 0) {
-				int saved_errno = errno;
 				close_occupied_fds();
-				errno = saved_errno;
 				return -1;
 			}
 			int id = bpftime_maps_create(
@@ -1818,7 +1797,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 				SPDLOG_DEBUG(
 					"Mapping consumer page {} to ringbuf fd {}",
 					ptr, fd);
-				mocked_mmap_values.insert((uintptr_t)ptr);
 				return ptr;
 			}
 		} else if (prot == (PROT_READ)) {
@@ -1828,7 +1806,6 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 					"Mapping producer page {} to ringbuf fd {}",
 					ptr, fd);
 
-				mocked_mmap_values.insert((uintptr_t)ptr);
 				return ptr;
 			}
 		}
@@ -1836,22 +1813,18 @@ void *syscall_context::handle_mmap64(void *addr, size_t length, int prot,
 		SPDLOG_DEBUG("Entering mmap64 which handled array map");
 		if (auto val = bpftime_get_array_map_raw_data(fd);
 		    val != nullptr) {
-			mocked_mmap_values.insert((uintptr_t)val);
 			return val;
 		}
 	} else if (fd != -1 && bpftime_is_software_perf_event(fd)) {
 		SPDLOG_DEBUG(
 			"Entering mocked mmap64: software perf event handler");
-		errno = 0;
+		int err = 0;
 		if (auto ptr = bpftime_get_software_perf_event_raw_buffer(
-			    fd, length);
+			    fd, length, &err);
 		    ptr != nullptr) {
-			mocked_mmap_values.insert((uintptr_t)ptr);
 			return ptr;
 		}
-		if (errno == 0) {
-			errno = ENOMEM;
-		}
+		errno = err != 0 ? -err : ENOMEM;
 		return MAP_FAILED;
 	}
 	SPDLOG_DEBUG(
@@ -1951,9 +1924,7 @@ int syscall_context::handle_epoll_create1(int flags)
 	if (fd < 0)
 		return fd;
 	if (bpftime_epoll_create_at(fd) < 0) {
-		int saved_errno = errno;
 		orig_close_fn(fd);
-		errno = saved_errno;
 		return -1;
 	}
 	return fd;
@@ -2024,9 +1995,7 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 			{
 				if (!active)
 					return;
-				int saved_errno = errno;
 				pthread_sigmask(SIG_SETMASK, &host_mask, nullptr);
-				errno = saved_errno;
 			}
 		} block_stop_signals(timeout != 0);
 		using namespace std::chrono;
@@ -2073,29 +2042,35 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 }
 
+static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
+{
+	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
+		return false;
+	const auto &shm = bpftime::shm_holder.global_shared_memory;
+	// SHM_NO_CREATE leaves the segment default-constructed: it has no
+	// header, so mapped_region() would dereference a null pointer.
+	if (shm.get_open_type() == bpftime::shm_open_type::SHM_NO_CREATE)
+		return false;
+	const auto [base_ptr, seg_size] = shm.mapped_region();
+	if (base_ptr == nullptr || seg_size == 0)
+		return false;
+	const auto a = reinterpret_cast<uintptr_t>(addr);
+	const auto base = reinterpret_cast<uintptr_t>(base_ptr);
+	// Every mocked mmap (ringbuf consumer/producer pages, array map data,
+	// software perf event buffer) returns an interior address inside the
+	// shared-memory segment. The segment's own destructor unmaps starting
+	// at base itself, which must pass through to orig_munmap_fn.
+	return a > base && (a - base) < seg_size;
+}
+
 int syscall_context::handle_munmap(void *addr, size_t size)
 {
-	auto handle_mocked_munmap = [&]() {
-		if (auto itr = mocked_mmap_values.find((uintptr_t)addr);
-		    itr != mocked_mmap_values.end()) {
-			SPDLOG_DEBUG(
-				"Handling munmap of mocked addr: {:x}, size {}",
-				(uintptr_t)addr, size);
-			mocked_mmap_values.erase(itr);
-			return true;
-		}
-		return false;
-	};
-	if (handle_mocked_munmap())
+	if (is_interior_shm_mapping(addr, size)) {
+		SPDLOG_DEBUG(
+			"Handling munmap of mocked shm addr: {:x}, size {}",
+			(uintptr_t)addr, size);
 		return 0;
-	if (!mock_enabled_for_current_thread() || run_with_kernel ||
-	    initializing_cuda.load(std::memory_order_acquire) ||
-	    !enable_mock_after_initialized.load(std::memory_order_relaxed))
-		return orig_munmap_fn(addr, size);
-	if (!try_startup())
-		return orig_munmap_fn(addr, size);
-	if (handle_mocked_munmap())
-		return 0;
+	}
 	return orig_munmap_fn(addr, size);
 }
 
@@ -2160,12 +2135,10 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 			return newfd;
 		if (bpftime_maps_dup(fd, newfd) >= 0)
 			return newfd;
-		int saved_errno = errno;
+		bool retry = (errno == EEXIST && newfd != INT_MAX);
 		orig_close_fn(newfd);
-		if (saved_errno != EEXIST || newfd == INT_MAX) {
-			errno = saved_errno;
+		if (!retry)
 			return -1;
-		}
 		arg = static_cast<unsigned long>(newfd + 1);
 	}
 }
@@ -2194,12 +2167,9 @@ int syscall_context::handle_memfd_create(const char *name, int flags)
 		int moved = (int)orig_syscall_fn(
 			__NR_fcntl, fd,
 			(flags & MFD_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 3);
-		int saved_errno = errno;
 		orig_close_fn(fd);
-		if (moved < 0) {
-			errno = saved_errno;
+		if (moved < 0)
 			return moved;
-		}
 		fd = moved;
 	}
 	return fd;

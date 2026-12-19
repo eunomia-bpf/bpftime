@@ -1048,7 +1048,6 @@ void trap_engine::chain_previous(int sig, siginfo_t *info, void *ctx)
 //   4. none of the above     → forward to previous handler
 void trap_engine::on_sigtrap(int sig, siginfo_t *info, void *ctx)
 {
-	int saved_errno = errno;
 	++signal_handler_depth;
 	auto *uc = (ucontext_t *)ctx;
 	trap_engine &engine = trap_engine::get();
@@ -1070,7 +1069,6 @@ void trap_engine::on_sigtrap(int sig, siginfo_t *info, void *ctx)
 	}
 	release_idle_slot();
 	--signal_handler_depth;
-	errno = saved_errno;
 }
 
 } // namespace
