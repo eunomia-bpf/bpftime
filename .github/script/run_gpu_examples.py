@@ -18,8 +18,8 @@ import time
 
 EXAMPLES = [
     dict(name="atomizer", path="atomizer", executable="./atomizer", victim="./vec_add", expected="Exited _Z9vectorAdd", mode="two-process"),
-    dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="total events:", mode="two-process"),
-    dict(name="gpu_shared_map", path="gpu_shared_map", executable="./gpu_shared_map", victim="./vec_add", expected="counter[0]=", mode="two-process"),
+    dict(name="kernel_trace", path="kernel_trace", executable="./kernel_trace", victim="./vec_add", expected="oversize_ret=-7", mode="two-process"),
+    dict(name="gpu_shared_map", path="gpu_shared_map", executable="./gpu_shared_map", victim="./vec_add", expected="array bound check: ok", mode="two-process"),
     dict(name="threadscheduling", path="threadscheduling", executable="./threadscheduling", victim="./vec_add", expected="SM Utilization Histogram", mode="two-process"),
     # Two concurrent agents on one server: regression test for the per-process
     # CUDA helper mailbox (concurrent agents used to share CommSharedMem).
