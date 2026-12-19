@@ -1,12 +1,11 @@
 name: Kernel map selftests on bpftime
 
-# Runs unmodified Linux v6.6 LTS test_maps on bpftime using an explicit
-# per-subtest manifest (pass / xfail / not_applicable). Pull requests run
-# --fast (all pass entries, zero regression); schedule/dispatch run full
-# discovery across all 43 entries.
+# Builds the unmodified Linux v6.6 LTS test_maps with the kernel's native
+# tools/testing/selftests/bpf Makefile and runs each (subtest, map_flags) row
+# on bpftime through a thin dispatcher over the Makefile-built objects. Pull
+# requests run --fast (all manifest pass rows, zero regression); manual
+# dispatch runs the full annotated discovery.
 on:
-  schedule:
-    - cron: "23 3 * * *"
   workflow_dispatch:
   pull_request:
     branches: ["master"]
@@ -28,7 +27,6 @@ concurrency:
 
 jobs:
   map-selftests:
-    if: github.event_name != 'schedule' || github.repository == 'eunomia-bpf/bpftime'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -58,21 +56,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/linux
-          key: linux-selftests-maps-${{ env.KERNEL_TAG }}-v1
+          key: linux-selftests-maps-${{ env.KERNEL_TAG }}-v2
       - name: Fetch the kernel selftests
         if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none --sparse \
             https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
           git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
-            '/tools/testing/selftests/bpf/*' '/tools/include/' \
-            '/tools/arch/x86/include/uapi/' '/tools/lib/' '/kernel/bpf/'
+            '/Makefile' '/tools/testing/selftests/bpf/*' \
+            '/tools/testing/selftests/lib.mk' '/tools/testing/selftests/kselftest*.h' \
+            '/tools/include/' '/tools/arch/x86/include/' '/tools/lib/' \
+            '/tools/bpf/bpftool/' '/tools/bpf/resolve_btfids/' \
+            '/tools/build/' '/tools/scripts/' '/scripts/' \
+            '/include/uapi/' '/arch/x86/include/uapi/' '/kernel/bpf/'
       - name: Run test_maps on bpftime
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then fast=(--fast); else fast=(); fi
           python3 .github/script/run_kernel_map_tests.py "${fast[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
-            --clang clang-15 --libbpf build/libbpf \
+            --clang clang-15 --llc llc-15 --llvm-strip llvm-strip-15 \
             --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
             --workdir "$RUNNER_TEMP/kernel-map-tests" \
             --output "$RUNNER_TEMP/kernel-map-tests.json"

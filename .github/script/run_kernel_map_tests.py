@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Build Linux v6.6 LTS unmodified test_maps and run it on bpftime.
+"""Build Linux v6.6 test_maps with the kernel Makefile and run it on bpftime.
 
-test_maps.c has no per-subtest CLI flag and aborts on the first failed assert
-(such as kernel-only test_devmap), so this script generates the same
-map_tests/tests.h header as the kernel Makefile plus a minimal per-subtest
-dispatcher and runs each subtest in its own process under the syscall server.
-Every (subtest, map_flags) row must appear in MANIFEST with an explicit status:
-  - pass:           must pass (PR gate with --fast, zero regression)
-  - xfail:          fixable userspace gap (flagged for promotion if it passes)
-  - not_applicable: kernel-only networking map type (skipped in --fast)
+All kernel artifacts (libbpf, bpftool, BPF objects, map_tests trunner
+objects and the generated map_tests/tests.h) come from the native
+tools/testing/selftests/bpf Makefile via `make O=... test_maps`. The
+unmodified test_maps binary has no per-subtest flag and aborts on its first
+failed assert (the kernel-only test_devmap), so a tiny dispatcher links the
+Makefile-built objects together with unmodified test_maps.c and runs one
+(subtest, map_flags) row per process under the syscall server. Every row is
+classified in MANIFEST as pass, xfail (fixable userspace gap) or
+not_applicable (kernel-only map type). The --fast PR gate runs only pass rows
+and fails on any regression.
 """
 import argparse, contextlib, json, os, signal, subprocess, sys
 
-# (subtest, takes (task, data) arguments) matching Linux v6.6 test_maps.c
+# (static subtest in test_maps.c, takes (task, data) arguments)
 STATIC_TESTS = [("test_hashmap", 1), ("test_hashmap_percpu", 1),
     ("test_hashmap_walk", 1), ("test_hashmap_zero_seed", 0),
     ("test_arraymap", 1), ("test_arraymap_percpu", 1),
@@ -21,11 +23,10 @@ STATIC_TESTS = [("test_hashmap", 1), ("test_hashmap_percpu", 1),
     ("test_map_parallel", 0), ("test_map_stress", 0), ("test_map_rdonly", 0),
     ("test_map_wronly", 0), ("test_reuseport_array", 0),
     ("test_queuemap", 1), ("test_stackmap", 1), ("test_map_in_map", 0)]
-# Non-skeleton map_tests in Linux v6.6 (sk_storage/task_storage/percpu_stats
-# require kernel-only program skeletons).
-TRUNNER_FILES = ["array_map_batch_ops", "htab_map_batch_ops",
-    "lpm_trie_map_batch_ops", "map_in_map_batch_ops"]
-BPF_PROGS = ["test_map_in_map", "test_map_in_map_invalid"]
+# BPF programs required by the test_maps trunner objects; passed straight to
+# the kernel Makefile's TRUNNER_BPF_SRCS instead of being compiled by hand.
+BPF_SRCS = ["test_map_in_map.c", "test_map_in_map_invalid.c",
+    "read_bpf_task_storage_busy.c", "map_percpu_stats.c"]
 SKIP_EXIT_CODE = 77
 VALID_STATUSES = {"pass", "xfail", "not_applicable"}
 
@@ -35,7 +36,9 @@ def _manifest(spec):
             for n, (flags, st, reason) in spec.items() for f in flags}
 
 
-# Complete per-subtest annotation for all 43 Linux v6.6 test_maps rows.
+# Complete per-subtest annotation for every Linux v6.6 test_maps row: the 19
+# static subtests run with map_flags 0 and BPF_F_NO_PREALLOC (1), plus the
+# trunner rows emitted by the Makefile-generated map_tests/tests.h.
 MANIFEST = _manifest({
     # pass (24 rows): enabled in --fast PR gate; any failure fails CI.
     "test_hashmap":                   ("01", "pass", "userspace hash map contract"),
@@ -59,30 +62,53 @@ MANIFEST = _manifest({
     "test_lpm_trie_map_batch_ops":    ("0",  "xfail", "LPM_TRIE BPF_MAP_LOOKUP_BATCH returns partial batch"),
     "test_map_in_map_batch_ops_array":("0",  "xfail", "bpf_map_get_fd_by_id on inner array map returns EPERM"),
     "test_map_in_map_batch_ops_hash": ("0",  "xfail", "bpf_map_get_fd_by_id on inner hash map returns EPERM"),
-    # not_applicable (8 rows): kernel networking maps outside userspace bpftime.
+    # not_applicable (11 rows): kernel-only networking/storage map types.
     "test_devmap":                    ("01", "not_applicable", "kernel XDP BPF_MAP_TYPE_DEVMAP"),
     "test_devmap_hash":               ("01", "not_applicable", "kernel XDP BPF_MAP_TYPE_DEVMAP_HASH"),
     "test_sockmap":                   ("01", "not_applicable", "kernel socket BPF_MAP_TYPE_SOCKMAP (skips rc 77)"),
     "test_reuseport_array":           ("01", "not_applicable", "kernel BPF_MAP_TYPE_REUSEPORT_SOCKARRAY"),
+    "test_map_percpu_stats":          ("0",  "not_applicable", "kernel per-CPU stats program load"),
+    "test_sk_storage_map":            ("0",  "not_applicable", "kernel BPF_MAP_TYPE_SK_STORAGE socket storage"),
+    "test_task_storage_map_stress_lookup": ("0", "not_applicable", "kernel BPF_MAP_TYPE_TASK_STORAGE task storage"),
 })
 EXPECTED_PASS = {k for k, (st, _) in MANIFEST.items() if st == "pass"}
 STATUS_BY_RC = {0: "pass", SKIP_EXIT_CODE: "skip", -1: "timeout"}
 
 
+def run(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode:
+        sys.exit("command failed: %s\n%s" % (" ".join(cmd), proc.stderr[-2000:]))
+    return proc
+
+
+def read_trunner_rows(kernel_dir):
+    """Rows from the Makefile-generated map_tests/tests.h (DEFINE_TEST(n))."""
+    tests_h = os.path.join(kernel_dir, "map_tests", "tests.h")
+    rows = []
+    with open(tests_h) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("DEFINE_TEST("):
+                rows.append(("test_" + line[len("DEFINE_TEST("):-1], "0"))
+    if not rows:
+        sys.exit("no DEFINE_TEST rows in %s" % tests_h)
+    return rows
+
+
 def validate_manifest(known):
-    known_set = set(known)
     bad_status = {k: st for k, (st, _) in MANIFEST.items() if st not in VALID_STATUSES}
     if bad_status:
         sys.exit("invalid manifest status: %s" % bad_status)
-    if unannotated := sorted(known_set - set(MANIFEST)):
+    if unannotated := sorted(set(known) - set(MANIFEST)):
         sys.exit("unannotated kernel subtests (add to MANIFEST): %s" % unannotated)
-    if stale := sorted(set(MANIFEST) - known_set):
+    if stale := sorted(set(MANIFEST) - set(known)):
         sys.exit("stale MANIFEST entries missing from kernel suite: %s" % stale)
 
 
-def runner_c():
+def runner_c(static_tests):
     dispatch = "".join("\tC%d(%s)\n" % (2 if takes else 0, n)
-                       for n, takes in STATIC_TESTS)
+                       for n, takes in static_tests)
     return """/* Generated by run_kernel_map_tests.py; do not edit. */
 #define main bpftime_unused_test_maps_main
 #include "test_maps.c"
@@ -107,77 +133,66 @@ int main(int argc, char **argv)
 """ % (SKIP_EXIT_CODE, SKIP_EXIT_CODE, dispatch)
 
 
-def run(cmd):
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode:
-        sys.exit("command failed: %s\n%s" % (" ".join(cmd), proc.stderr[-2000:]))
-    return proc
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    for arg in ("--kernel-src", "--libbpf", "--syscall-server", "--workdir"):
+    for arg in ("--kernel-src", "--syscall-server", "--workdir"):
         p.add_argument(arg, required=True)
     p.add_argument("--clang", default="clang")
+    p.add_argument("--llc", default="llc")
+    p.add_argument("--llvm-strip", default="llvm-strip")
+    p.add_argument("--vmlinux-btf", default="/sys/kernel/btf/vmlinux")
     p.add_argument("--fast", action="store_true", help="run only MANIFEST pass rows as the PR gate")
+    p.add_argument("--jobs", default=str(os.cpu_count() or 4))
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--output", default="kernel-map-tests.json")
     a = p.parse_args()
 
-    ks = os.path.join(a.kernel_src, "tools/testing/selftests/bpf")
+    ks = os.path.join(a.kernel_src, "tools", "testing", "selftests", "bpf")
     tools = os.path.join(a.kernel_src, "tools")
     wd = os.path.abspath(a.workdir)
-    os.makedirs(os.path.join(wd, "map_tests"), exist_ok=True)
-    inc = ["-I", ks, "-I", os.path.join(tools, "lib"),
-           "-I", os.path.join(tools, "include"), "-I",
-           os.path.join(tools, "include/uapi"), "-I", a.libbpf,
-           "-I", os.path.join(a.libbpf, "uapi"), "-I", wd]
-    cflags = ["-g", "-O2", "-Wall"] + inc
-    bpfflags = ["-g", "-O2", "--target=bpf", "-mcpu=v3", "-D__TARGET_ARCH_x86",
-                "-I", os.path.join(tools, "include/uapi"), "-I",
-                os.path.join(a.libbpf, "uapi"), "-I", a.libbpf]
+    out = os.path.join(wd, "ksft")
+    os.makedirs(out, exist_ok=True)
 
-    # Generate map_tests/tests.h with the kernel Makefile's own sed rule.
-    srcs = [os.path.join(ks, "map_tests", f + ".c") for f in TRUNNER_FILES]
-    out = run(["sed", "-n", "-E",
-               r"s/^void (serial_)?test_([a-zA-Z0-9_]+)\((void)?\).*/DEFINE_TEST(\2)/p"]
-              + srcs).stdout
-    with open(os.path.join(wd, "map_tests/tests.h"), "w") as f:
-        f.write("/* Generated header, do not edit */\n" + "".join(sorted(out.splitlines(True))))
-    trunner = sorted(l[len("DEFINE_TEST("):-1] for l in out.split())
+    # Native kernel Makefile build: libbpf, bpftool, BPF objects and all
+    # map_tests trunner objects. The slim TRUNNER_BPF_SRCS / empty skeleton
+    # lists only prune unused kernel-only programs, without touching sources.
+    run(["make", "-C", ks, "O=%s" % out, "test_maps",
+         "TRUNNER_BPF_SRCS=" + " ".join(BPF_SRCS),
+         "LSKELS=", "LSKELS_EXTRA=", "LINKED_SKELS=",
+         "CLANG=" + a.clang, "LLC=" + a.llc, "LLVM_STRIP=" + a.llvm_strip,
+         "VMLINUX_BTF=" + a.vmlinux_btf, "-j" + a.jobs])
 
-    all_rows = [(n, f) for n, _ in STATIC_TESTS for f in ("0", "1")] + \
-               [("test_" + n, "0") for n in trunner]
+    all_rows = [(n, f) for n, _ in STATIC_TESTS for f in ("0", "1")] \
+        + read_trunner_rows(ks)
     validate_manifest(all_rows)
 
-    objs = []
-    def cc(src, obj, flags=cflags):
-        run([a.clang] + flags + ["-c", src, "-o", obj]); objs.append(obj)
-    cc(os.path.join(ks, "testing_helpers.c"), os.path.join(wd, "testing_helpers.o"))
-    for name in TRUNNER_FILES:
-        cc(os.path.join(ks, "map_tests", name + ".c"), os.path.join(wd, name + ".test.o"))
-    for prog in BPF_PROGS:
-        run([a.clang] + bpfflags + ["-c", os.path.join(ks, "progs", prog + ".c"),
-                                    "-o", os.path.join(wd, prog + ".bpf.o")])
+    # One small dispatcher over unmodified test_maps.c; every object it links
+    # is produced by the kernel Makefile above.
     runner = os.path.join(wd, "runner.c")
     with open(runner, "w") as f:
-        f.write(runner_c())
-    cc(runner, os.path.join(wd, "runner.o"))
+        f.write(runner_c(STATIC_TESTS))
+    inc = ["-I", ks, "-I", out, "-I", os.path.join(out, "tools", "include"),
+           "-I", os.path.join(tools, "lib"), "-I", os.path.join(tools, "include"),
+           "-I", os.path.join(tools, "include", "uapi")]
+    run([a.clang, "-g", "-O0", "-Wall"] + inc + ["-c", runner,
+        "-o", os.path.join(wd, "runner.o")])
+    trunner_objs = sorted(f for f in os.listdir(out) if f.endswith(".test.o"))
+    objs = [os.path.join(out, f) for f in trunner_objs] + [
+        os.path.join(out, "testing_helpers.o"),
+        os.path.join(out, "tools", "build", "libbpf", "libbpf.a")]
     binary = os.path.join(wd, "test_maps_runner")
-    run([a.clang] + objs + [os.path.join(a.libbpf, "libbpf.a"),
-        "-lelf", "-lz", "-lrt", "-lpthread", "-lm", "-o", binary])
+    run([a.clang, os.path.join(wd, "runner.o")] + objs +
+        ["-lelf", "-lz", "-lrt", "-lpthread", "-lm", "-o", binary])
 
-    rows = sorted(EXPECTED_PASS) if a.fast else all_rows
+    rows = sorted(EXPECTED_PASS) if a.fast else sorted(all_rows)
     results = []
     for name, flags in rows:
         expected, reason = MANIFEST[(name, flags)]
-        if expected == "not_applicable" and a.fast:
-            continue
         shm = "bpftime_kernel_maps_%d_%d" % (os.getpid(), len(results))
         env = dict(os.environ, LD_PRELOAD=os.path.abspath(a.syscall_server),
                    BPFTIME_GLOBAL_SHM_NAME=shm, BPFTIME_LOG_OUTPUT=os.environ.get(
                        "BPFTIME_LOG_OUTPUT", "/dev/null"))
-        proc = subprocess.Popen([binary, name, flags], cwd=wd, env=env,
+        proc = subprocess.Popen([binary, name, flags], cwd=out, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
             out_s, err_s = proc.communicate(timeout=a.timeout)
