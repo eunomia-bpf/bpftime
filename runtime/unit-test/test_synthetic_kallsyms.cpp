@@ -7,10 +7,11 @@
 #if __linux__
 #include "synthetic_kallsyms.hpp"
 #include <string>
+#include <set>
 
 TEST_CASE("synthetic /proc/kallsyms table is parseable", "[syscall][kallsyms]")
 {
-	const std::string &content = bpftime::synthetic_kallsyms_content();
+	const std::string_view content = bpftime::synthetic_kallsyms_fallback();
 	REQUIRE_FALSE(content.empty());
 	bool has_nonzero_text_symbol = false;
 	bool has_stext = false;
@@ -18,9 +19,9 @@ TEST_CASE("synthetic /proc/kallsyms table is parseable", "[syscall][kallsyms]")
 	size_t pos = 0;
 	while (pos < content.size()) {
 		size_t end = content.find('\n', pos);
-		if (end == std::string::npos)
+		if (end == std::string_view::npos)
 			end = content.size();
-		std::string line = content.substr(pos, end - pos);
+		std::string_view line = content.substr(pos, end - pos);
 		if (!line.empty()) {
 			lines++;
 			// "<hex address> <type> <name>"
@@ -44,12 +45,39 @@ TEST_CASE("synthetic /proc/kallsyms table is parseable", "[syscall][kallsyms]")
 TEST_CASE("synthetic table exposes symbols a generic tracer looks up",
 	  "[syscall][kallsyms]")
 {
-	const std::string &content = bpftime::synthetic_kallsyms_content();
+	const std::string_view content = bpftime::synthetic_kallsyms_fallback();
 	for (const char *sym :
 	     {"_stext", "_etext", "copy_from_user_nofault", "nmi_uaccess_okay",
 	      "finish_task_switch"}) {
-		REQUIRE(content.find(sym) != std::string::npos);
+		REQUIRE(content.find(sym) != std::string_view::npos);
 	}
+}
+
+TEST_CASE("hidden kallsyms rewrite keeps names and distinct addresses",
+	  "[syscall][kallsyms]")
+{
+	// 8000 ordinary symbols run the counter across both reserved slots.
+	std::string table =
+		"0000000000000000 T __sys_connect\n"
+		"0000000000000000 T x86_fsbase_write_task\n"
+		"0000000000000000 T tls_set\n";
+	for (int i = 0; i < 8000; ++i)
+		table += "0000000000000000 T symbol_" + std::to_string(i) + "\n";
+	uint64_t next = bpftime::SYNTHETIC_KALLSYMS_FIRST_ADDR;
+	bpftime::rewrite_hidden_kallsyms(table.data(), table.size(), next);
+	for (const char *sym :
+	     {"__sys_connect", "ffffffff81200700 T x86_fsbase_write_task",
+	      "ffffffff81200800 T tls_set"})
+		REQUIRE(table.find(sym) != std::string::npos);
+	std::set<std::string> addresses;
+	for (size_t pos = 0; pos < table.size();) {
+		size_t end = table.find('\n', pos);
+		REQUIRE(end != std::string::npos);
+		REQUIRE(table.compare(pos, 16, "0000000000000000") != 0);
+		REQUIRE(addresses.insert(table.substr(pos, 16)).second);
+		pos = end + 1;
+	}
+	REQUIRE(addresses.size() == 8003);
 }
 
 TEST_CASE("only /proc/kallsyms routes to the synthetic table",
