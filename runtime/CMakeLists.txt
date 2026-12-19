@@ -76,7 +76,6 @@ set(sources
   src/bpf_map/userspace/prog_array.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
 
-  src/bpf_map/userspace/lpm_trie_map.cpp
 )
 
 if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
@@ -104,7 +103,46 @@ set(headers
   include/
 )
 message(INFO " Headers: ${headers}")
-message(INFO " Found the following sources: ${sources}")
+
+# --- no_std Rust runtime crate (runtime/Cargo.toml) -------------------------
+# Zero-dependency staticlib, built fully offline. Cross builds pass the
+# matching Rust target triple; the post-build nm gate rejects any libc heap,
+# unwinding, panic, or abort symbol leaking into the archive.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+set(RUNTIME_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUNTIME_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(RUNTIME_RS_TRIPLE aarch64-unknown-linux-gnu)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
+  set(RUNTIME_RS_TRIPLE riscv64gc-unknown-linux-gnu)
+endif()
+if(DEFINED RUNTIME_RS_TRIPLE)
+  set(RUNTIME_RS_CARGO_LIB ${RUNTIME_RS_TARGET_DIR}/${RUNTIME_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
+  set(RUNTIME_RS_CARGO_TARGET_ARGS --target ${RUNTIME_RS_TRIPLE})
+else()
+  set(RUNTIME_RS_CARGO_LIB ${RUNTIME_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+  set(RUNTIME_RS_CARGO_TARGET_ARGS "")
+endif()
+# The pruned archive keeps only objects reachable from the crate itself, so
+# unused compiler_builtins members (and their libc/abort undefined symbols)
+# cannot reach the link line or the nm gate.
+set(RUNTIME_RS_LIB ${CMAKE_CURRENT_BINARY_DIR}/libbpftime_runtime_rs.a)
+file(GLOB RUNTIME_RS_SOURCES CONFIGURE_DEPENDS "${RUNTIME_RS_DIR}/src/*.rs")
+add_custom_command(
+  OUTPUT ${RUNTIME_RS_LIB}
+  DEPENDS ${RUNTIME_RS_SOURCES} ${RUNTIME_RS_DIR}/Cargo.toml
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline
+          --manifest-path ${RUNTIME_RS_DIR}/Cargo.toml
+          --target-dir ${RUNTIME_RS_TARGET_DIR}
+          ${RUNTIME_RS_CARGO_TARGET_ARGS}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/prune_staticlib.py
+          ${RUNTIME_RS_CARGO_LIB} ${RUNTIME_RS_LIB} bpftime_runtime_rs
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/check_symbols.py ${RUNTIME_RS_LIB}
+  WORKING_DIRECTORY ${RUNTIME_RS_DIR}
+  VERBATIM)
+add_custom_target(bpftime_runtime_rs ALL DEPENDS ${RUNTIME_RS_LIB})
 
 # Keep constructor-based self-registration; do not add centralized registry
 
@@ -152,6 +190,17 @@ target_link_libraries(${PROJECT_NAME}
   spdlog::spdlog
   bpftime_base_attach_impl
 )
+
+# PUBLIC because lpm_trie_map.hpp (included directly by the unit tests and
+# other maps) emits calls into the Rust archive; the C ABI header already
+# lives in runtime/include, which is on the public include path above.
+target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_RS_LIB})
+# Explicit target dependency: linking the archive by path alone does not carry
+# the custom command's build rule into a targeted GNU-Make build of a downstream
+# consumer (e.g. the nginx attach example), which otherwise fails with
+# "No rule to make target '.../libbpftime_runtime_rs.a'". This makes every link
+# of `runtime` depend on the archive in both Make and Ninja, full and targeted.
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.

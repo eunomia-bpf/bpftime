@@ -1,0 +1,48 @@
+name: Set up Rust toolchain
+description: Install a minimal stable Rust toolchain for the no_std runtime core (no-op when cargo is already available)
+inputs:
+  targets:
+    description: Extra rustup target triples to install, space-separated (e.g. aarch64-unknown-linux-gnu)
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Install stable Rust toolchain
+      shell: bash
+      run: |
+        if ! command -v cargo >/dev/null 2>&1; then
+          # --no-modify-path skips rustup's shell-profile/rcfile edits. Some CI
+          # runners ship a non-writable ~/.config/powershell, and rustup's
+          # add_to_path() aborts with EACCES while creating that rcfile dir.
+          # Minimal external containers (bare debian:12, the maintained
+          # bpftime-base-image) ship neither curl nor wget; in that case fetch
+          # the rustup-init binary directly with stdlib python3, which the
+          # runtime CMake build requires anyway. The toolchain installs
+          # normally; PATH is set below via $GITHUB_PATH, so no shell profile
+          # modification is needed here.
+          rustup_args="-y --profile minimal --default-toolchain stable --no-modify-path"
+          if command -v curl >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- $rustup_args
+          elif command -v wget >/dev/null 2>&1; then
+            wget -qO- https://sh.rustup.rs | sh -s -- $rustup_args
+          elif command -v python3 >/dev/null 2>&1; then
+            # No curl/wget: download the rustup-init binary directly with
+            # stdlib python3 (the rustup.sh wrapper itself needs curl/wget).
+            rustup_init="$(mktemp -d)/rustup-init"
+            python3 -c 'import platform,sys,urllib.request as u; t={"x86_64":"x86_64-unknown-linux-gnu","amd64":"x86_64-unknown-linux-gnu","aarch64":"aarch64-unknown-linux-gnu","arm64":"aarch64-unknown-linux-gnu","riscv64":"riscv64gc-unknown-linux-gnu"}; m=platform.machine(); sys.exit("unsupported arch: "+m) if m not in t else None; u.urlretrieve("https://static.rust-lang.org/rustup/dist/"+t[m]+"/rustup-init", sys.argv[1])' "$rustup_init"
+            chmod +x "$rustup_init"
+            "$rustup_init" $rustup_args
+          else
+            echo "setup-rust: need curl, wget, or python3 to fetch rustup" >&2
+            exit 1
+          fi
+        fi
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if [ -n "${{ inputs.targets }}" ]; then
+          rustup target add ${{ inputs.targets }}
+        fi
+        rustc --version
+        cargo --version

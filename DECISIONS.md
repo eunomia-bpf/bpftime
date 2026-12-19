@@ -15,6 +15,16 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: rewrite the remaining runtime piece by piece in `no_std` Rust, with `runtime/` itself as the Rust crate (no nested sub-crate), starting with the LPM trie map**.
+
+  > 觉得这样，迁移走的部分先迁移走，剩下要压缩的 runtimr core 直接用 non std rust 开始逐步局部重写，并且确保功能和性能保持一致，修复潜在的bug 确保符合设计
+  >
+  > 对，通知所有人就这样搞，目标就是不需要我手动合并也可以明早起来开好缩减到 5000 多行 rust 并且功能不变的部分。
+
+  - **Shared crate contract, no heap and no panics**: every module PR builds the same zero-dependency `runtime/` staticlib `libbpftime_runtime_rs.a` (`#![no_std]`, no `alloc`, no external crates, fully `--offline`). A link-time panic handler calls the intentionally undefined `__bpftime_nostd_panic_forbidden`, and `check_symbols.py` rejects panic, unwinding, abort, and libc heap symbols in the archive; `prune_staticlib.py` first drops the unused `compiler_builtins` members that would otherwise carry those references.
+  - **LPM trie is the first module**: `lpm_trie_map.cpp` is replaced by a thin inline C++ facade in `lpm_trie_map.hpp` that owns the same shared-memory byte pool, keeps the robust recovering write mutex untouched, and forwards over a flat byte-slice C ABI. The Rust port preserves the lock-free lookup, FIFO recycle ring, single-store publish/unlink, `-EBUSY` retry accounting, inline values, and key/value validation, and adds checked geometry arithmetic plus explicit non-zero guards so no bounds or divide-by-zero panic path is codegenned.
+  - **Behavior and performance stay identical**: all existing Catch2 suites and callers keep their C++ API, and a same-machine A/B benchmark of the master C++ trie against the Rust trie is required in the PR.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
