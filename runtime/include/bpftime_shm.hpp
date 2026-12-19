@@ -208,6 +208,10 @@ struct bpftime_map_ops {
 	// get the next key
 	int (*map_get_next_key)(int id, const void *key, void *next_key,
 				bool from_syscall);
+	// actual per-key thread count of a constructed map, 0 if not applicable
+	uint64_t (*get_map_thread_count)(int id);
+	// push a perf event through a kernel-shared perf event array
+	long (*perf_output)(int id, const void *buf, unsigned long sz);
 };
 
 // register new map ops
@@ -249,6 +253,9 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 	std::memcpy(dst, src, len + 1);
 	return 0;
 }
+
+// Ops registered for a map type, or a null-filled entry when absent.
+const bpftime_map_ops &bpftime_get_map_ops(int map_type) noexcept;
 
 } // namespace bpftime
 
@@ -451,6 +458,10 @@ int bpftime_is_map_fd(int fd);
 int bpftime_is_map_referenced_by_prog(int fd);
 int bpftime_is_prog_array(int fd);
 
+// Bump the async tail-call generation after a prog-array slot mutation; a no-op
+// until an async tail-call ring exists. Used by the userspace prog-array core.
+void bpftime_bump_prog_array_gen(void);
+
 void *bpftime_get_array_map_raw_data(int fd);
 
 void bpftime_close(int fd);
@@ -471,9 +482,7 @@ int bpftime_is_software_perf_event(int fd);
 void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 						 int *err_out = nullptr);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);
-#endif
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace);
 

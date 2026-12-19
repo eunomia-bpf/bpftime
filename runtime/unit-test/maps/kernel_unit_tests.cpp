@@ -1,4 +1,6 @@
 #include "bpf_map/userspace/array_map.hpp"
+#include <bpf_map/userspace/array_map.hpp>
+#include "bpf_map/userspace/fix_hash_map.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "linux/bpf.h"
 #include "spdlog/spdlog.h"
@@ -166,8 +168,8 @@ static void test_hashmap_percpu(std::string memory_name,
 	long long key, next_key, first_key;
 	int expected_key_mask = 0;
 	int i;
-	hash_map_impl map(mem, per_cpu_hash_tag{}, sizeof(key),
-			  sizeof(bpf_percpu(value, 0)), 2, nr_cpus);
+	per_cpu_hash_map_impl map(mem, sizeof(key),
+				  sizeof(bpf_percpu(value, 0)), 2, nr_cpus);
 
 	for (i = 0; i < (int)nr_cpus; i++)
 		bpf_percpu(value, i) = i + 100;
@@ -393,7 +395,8 @@ static void test_arraymap_percpu(std::string memory_name,
 	unsigned int nr_cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	BPF_DECLARE_PERCPU(long, values);
 	int key, next_key, i;
-	array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), 2, nr_cpus);
+	per_cpu_array_map_impl map(mem, sizeof(bpf_percpu(values, 0)), 2,
+				   nr_cpus);
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup_userspace(key);
 		if (!returned_value)
@@ -439,7 +442,7 @@ static void test_arraymap_percpu(std::string memory_name,
 
 	/* Delete shouldn't succeed. */
 	key = 1;
-	REQUIRE(map.elem_delete(&key) == -EINVAL);
+	REQUIRE(map.elem_delete_userspace(&key) == -EINVAL);
 }
 
 #define MAP_SIZE (32 * 1024)

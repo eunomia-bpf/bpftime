@@ -9,6 +9,7 @@
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_flat_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
@@ -43,11 +44,8 @@ class shm_lifecycle_lock {
 
 static constexpr std::uint64_t BPFTIME_EPOCH_SEQ_MISSING = UINT64_MAX - 1;
 
-// Shared-memory global tracing session counter.
-// Monotonically incremented by begin_new_session() under shm_lifecycle_lock.
-struct bpftime_global_epoch_state {
-	std::uint64_t epoch_seq = 0;
-};
+// The tracing session epoch now lives in the flat Rust-owned
+// <prefix>_state segment (bpftime_rs_state_* epoch ABI).
 
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
@@ -261,108 +259,9 @@ struct bpftime_async_tail_call_ring {
 	}
 };
 
-// Fixed-capacity, lock-free PID table stored directly in shared memory.
-// Slot value 0 means empty. Every operation is atomic: no heap/SHM
-// allocation and no interprocess lock, so a process killed mid-operation
-// can never block the other processes attached to the same segment.
-template <std::size_t Capacity> struct atomic_pid_set {
-	static_assert(std::atomic<std::int32_t>::is_always_lock_free,
-		      "PID slots need lock-free atomics in shared memory");
-	std::atomic<std::int32_t> slots[Capacity]{};
-
-	// Idempotent: returns true when pid is present after the call.
-	// A concurrent insert racing a remove of the same pid can occupy two
-	// slots transiently; remove() reclaims all matching slots, and the
-	// bookkeeping callers treat repeated iteration of one pid as harmless.
-	bool insert(int pid) noexcept
-	{
-		if (pid <= 0)
-			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		for (;;) {
-			std::size_t empty = Capacity;
-			for (std::size_t i = 0; i < Capacity; ++i) {
-				auto current = slots[i].load(
-					std::memory_order_acquire);
-				if (current == value)
-					return true;
-				if (empty == Capacity && current == 0)
-					empty = i;
-			}
-			if (empty == Capacity && !reclaim_dead_slots())
-				return false;
-			if (empty == Capacity)
-				continue; // rescan for a reclaimed slot
-			auto expected = std::int32_t(0);
-			if (slots[empty].compare_exchange_strong(
-				    expected, value, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				return true;
-			// Lost the race for this slot; rescan for the
-			// duplicate and another empty slot.
-		}
-	}
-
-	// Runs only when no empty slot remains. Clears slots whose processes
-	// have exited, so admission cannot fail on stale entries left by
-	// processes that never ran their deregistration (e.g. SIGKILL).
-	// Mirrors the runtime pid_is_alive() convention: kill(pid, 0)
-	// succeeds or fails EPERM for live processes, ESRCH means gone.
-	// Zombies stay visible until reaped, as their parent can still
-	// observe them.
-	bool reclaim_dead_slots() noexcept
-	{
-		bool reclaimed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			if (current == 0)
-				continue;
-#if defined(__unix__) || defined(__APPLE__)
-			if (::kill(current, 0) == 0 || errno == EPERM)
-				continue;
-			if (slot.compare_exchange_strong(
-				    current, 0, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				reclaimed = true;
-#endif
-		}
-		return reclaimed;
-	}
-
-	// Clears every slot holding pid; returns true if one was cleared.
-	bool remove(int pid) noexcept
-	{
-		if (pid <= 0)
-			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		bool removed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			while (current == value) {
-				if (slot.compare_exchange_weak(
-					    current, 0,
-					    std::memory_order_acq_rel,
-					    std::memory_order_acquire)) {
-					removed = true;
-					break;
-				}
-			}
-		}
-		return removed;
-	}
-
-	template <typename Callback> void iterate(Callback &&callback) const
-	{
-		for (auto &slot : slots) {
-			auto pid = slot.load(std::memory_order_acquire);
-			if (pid != 0)
-				callback(static_cast<int>(pid));
-		}
-	}
-};
-
-using alive_agent_pids = atomic_pid_set<4096>;
-using alive_syscall_server_pid_set = atomic_pid_set<64>;
+// The fixed-capacity lock-free PID tables now live in the flat Rust-owned
+// <prefix>_state segment (bpftime_rs_pid_* / bpftime_rs_state_*_pid_ptr ABI),
+// replacing the in-Segment atomic_pid_set template and its Boost allocations.
 
 // global bpftime share memory
 class bpftime_shm {
@@ -379,29 +278,39 @@ class bpftime_shm {
 	// Configuration for the agent. e.g, which helpers are enabled
 	struct bpftime::runtime_config *runtime_config = nullptr;
 
-	// Record which pids are injected by agent
-	alive_agent_pids *injected_pids = nullptr;
+	// Flat POSIX ctrl/state segments and the process-local pre-map table.
+	// PID bookkeeping, the session epoch and per-object generations are
+	// owned by the no_std Rust core behind this member.
+	flat_shm_layout flat;
 
-	// Record which pids own or use the syscall-server side of this shm.
-	alive_syscall_server_pid_set *alive_syscall_server_pids = nullptr;
-
-	bpftime_global_epoch_state *epoch_state = nullptr;
+	// Robust vCPU mutexes placement-constructed inside flat state memory;
+	// null until the owner publishes them (agents fail open when absent).
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
 	bpftime_async_tail_call_ring *async_tail_call_ring = nullptr;
 
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
 	uint64_t shm_generation = 0;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool cuda_host_memory_registered = false;
-	// Cached device-visible base address of the shm segment in this process.
-	std::optional<uintptr_t> cuda_segment_device_base;
-#endif
 
     public:
 	std::pair<void *, size_t> mapped_region() const
 	{
 		return { segment.get_address(), segment.get_size() };
+	}
+	// Flat Rust-owned ctrl/state layout (PID tables, session epoch, flat
+	// handler metadata, per-object region table).
+	flat_shm_layout &flat_layout() noexcept { return flat; }
+	const flat_shm_layout &flat_layout() const noexcept { return flat; }
+	// Agent-safe read of a flat ctrl slot; returns false when no slot is
+	// published at that index. Agents map ctrl PROT_READ, so this read can
+	// never fault another process.
+	bool read_flat_handler_slot(int fd,
+				    bpftime_rs_ctrl_slot_view &out) const
+	{
+		if (fd < 0 || !flat.ready())
+			return false;
+		return flat.read_slot(static_cast<uint32_t>(fd), &out) !=
+		       BPFTIME_RS_KIND_UNUSED;
 	}
 	std::shared_ptr<array_map_impl> retain_array_map(int fd)
 	{
@@ -506,6 +415,8 @@ class bpftime_shm {
 					 static_cast<int>(vcpu_locks->ncpu),
 					 vcpu);
 	}
+	// Placement-construct the robust vCPU mutexes inside flat state.
+	void init_flat_vcpu_locks();
 
 	const handler_variant &get_handler(int fd) const;
 	uint64_t local_generation() const noexcept
@@ -549,6 +460,12 @@ private:
 	}
 
 public:
+	// Shared-memory segment backing handler/map storage, for attach-side
+	// external map ops that construct and destroy map implementations.
+	boost::interprocess::managed_shared_memory &get_managed_segment()
+	{
+		return segment;
+	}
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
 
@@ -677,8 +594,6 @@ public:
 	{
 		return open_type;
 	}
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool register_cuda_host_memory();
 	// Host base address and size of the shm segment. Map values returned by
 	// host-side lookups live inside this segment, so device-visible pointers
 	// must be derived from the segment base, not from a mailbox object.
@@ -690,12 +605,6 @@ public:
 	{
 		return segment.get_size();
 	}
-	// Device-visible base address of the registered shm segment in this
-	// process. Returns 0 when the segment was not registered for the device.
-	uintptr_t get_cuda_segment_device_base();
-	int poll_gpu_ringbuf_map(
-		int mapfd, const std::function<void(const void *, uint64_t)> &);
-#endif
 	~bpftime_shm();
 };
 

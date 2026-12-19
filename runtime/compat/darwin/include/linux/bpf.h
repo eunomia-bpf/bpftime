@@ -26,10 +26,16 @@
 
 #include <cstdint>
 
-/* Map update operations (include/uapi/linux/bpf.h BPF_MAP_*). */
-#define BPF_ANY 0
-#define BPF_NOEXIST 1
-#define BPF_EXIST 2
+/* Map update operations (include/uapi/linux/bpf.h BPF_MAP_*). Declared as an
+ * unscoped enum rather than macros so the tokens are not preprocessor-substituted
+ * inside bpftime's own `bpf_map_flags::BPF_ANY/...` namespace (a #define would
+ * turn that qualified name into `...::0` and fail to compile). Bare uses still
+ * resolve to these integer constants, matching the kernel uapi values. */
+enum bpf_map_update_op_compat {
+	BPF_ANY = 0,
+	BPF_NOEXIST = 1,
+	BPF_EXIST = 2,
+};
 #define BPF_F_LOCK 4
 
 /* Map creation flags. */

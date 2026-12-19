@@ -1,3 +1,7 @@
 .direnv
 /build
 *.o
+
+# Cargo build output emitted by direct (non-CMake) crate builds
+/target
+/Cargo.lock

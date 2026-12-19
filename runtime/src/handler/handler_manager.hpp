@@ -26,6 +26,10 @@
 #include <handler/map_handler.hpp>
 #include <handler/perf_event_handler.hpp>
 
+#include "bpftime_flat_shm.hpp"
+
+// Opaque flat ctrl mapping owned by the no_std Rust core (bpftime_runtime_rs.h).
+
 namespace bpftime
 {
 using managed_shared_memory = boost::interprocess::managed_shared_memory;
@@ -38,14 +42,15 @@ using boost::interprocess::vector;
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
 constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
-// The "_v2" suffix marks the lock-free atomic slot layout. A segment left
-// behind by the previous boost::interprocess::set build stores different
-// objects under the old names, so the v2 names resolve to null and PID
-// bookkeeping fails open instead of interpreting foreign memory as slots.
-constexpr const char *DEFAULT_ALIVE_AGENT_PIDS_NAME =
-	"bpftime_alive_agent_pids_v2";
-constexpr const char *DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME =
-	"bpftime_alive_syscall_server_pids_v2";
+// Alive-PID bookkeeping moved to the flat Rust-owned <prefix>_state segment.
+
+// The handler_manager itself lives in Boost shared memory, whose allocator
+// rejects raw pointers, so the writable flat ctrl mapping of this process is
+// bound through these process-local entry points by bpftime_shm. The opaque
+// struct lives in the global namespace (bpftime_runtime_rs.h), hence the ::
+// qualifier.
+void bind_process_flat_ctrl(::bpftime_rs_ctrl_segment *ctrl) noexcept;
+void clear_process_flat_ctrl() noexcept;
 inline const char *get_global_shm_name()
 {
 	return get_agent_bootstrap_config().global_shm_name;
@@ -56,16 +61,19 @@ struct shm_remove {
 	{
 		boost::interprocess::shared_memory_object::remove(
 			get_global_shm_name());
+		flat_shm_layout::unlink_prefix(get_global_shm_name());
 	}
 	shm_remove(const char *name)
 	{
 		boost::interprocess::shared_memory_object::remove(name);
+		flat_shm_layout::unlink_prefix(name);
 	}
 	~shm_remove()
 	{
 		SPDLOG_INFO("Destroy shm {}", get_global_shm_name());
 		boost::interprocess::shared_memory_object::remove(
 			get_global_shm_name());
+		flat_shm_layout::unlink_prefix(get_global_shm_name());
 	}
 };
 

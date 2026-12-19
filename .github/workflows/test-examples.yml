@@ -71,6 +71,8 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
       - name: Build direct runtime-library example
         run: |
           cmake -S . -B build-library -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -107,6 +109,8 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -274,6 +278,8 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/bpftool
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

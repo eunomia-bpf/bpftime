@@ -5,7 +5,6 @@
  */
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/catch_message.hpp"
-#include <bpf_map/userspace/hash_table.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include "../common_def.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -134,7 +133,7 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 		managed_shared_memory shm(create_only, shm_name, 2 << 20);
 		const long page = sysconf(_SC_PAGESIZE);
 		const size_t val_sz = (size_t)page * 2;
-		auto *m = shm.construct<basic_hash_table<true>>(
+		auto *m = shm.construct<basic_bpftime_hash_map<true>>(
 			"lru")(shm, cap, sizeof(uint32_t), val_sz);
 		void *buf = mmap(nullptr, val_sz, PROT_READ | PROT_WRITE,
 				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

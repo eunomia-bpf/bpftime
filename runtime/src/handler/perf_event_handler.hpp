@@ -39,28 +39,16 @@ struct perf_sample_lost {
 };
 
 /*
-Implementation on the perf event ring buffer
-
-There are two pointers, data_head and data_tail. Where data_head indicates the
-position the next output should be laid at, and data_tail points to the position
-the next input should read
-
-	    data_tail               data_head
-	    ^                       ^
-	    |                       |
-+-------+-------+-------+-------+--------+
-| empty | data1 | data2 | data3 | unused |
-+-------+-------+-------+-------+--------+
-0                                        buf_len
-When the emitter (the side that produce data) wants to output something:
-- check if data_head meets data_tail under the modular of buffer length
-- If not reached, put an instance of perf_sample_raw at data_head, fill it with
-corresponding data, then fill the data to output. Note that the data may be cut
-into two pieces, one of which will be laid at the tail, and another will be laid
-at the head, if the remaining buffer space at the tail is not enough
-- Add data_head with the corresponding size. modular with buf_len
-*/
-
+ * Software perf event ring buffer.
+ *
+ * The class owns the Boost-allocated mapping and its geometry; the actual
+ * head/tail record protocol (wrapped writes, alignment, overflow checks)
+ * runs in the no_std Rust runtime crate (runtime/src/ringbuf.rs, see bpftime_runtime_rs.h).
+ *
+ * data_head marks where the next output is laid and data_tail the next
+ * record the consumer reads. Records may straddle the end of the data
+ * area, in which case their tail wraps back to its start.
+ */
 struct software_perf_event_buffer {
 	using segment_manager =
 		boost::interprocess::managed_shared_memory::segment_manager;
@@ -81,12 +69,6 @@ struct software_perf_event_buffer {
 	bool append_lost_record(uint64_t lost);
 	size_t mmap_size() const;
 	bool has_data() const;
-
-    private:
-	bool append_record_parts(const void *first, size_t first_size,
-				 const void *second, size_t second_size,
-				 size_t padding_size = 0);
-	void write_wrapped(uint64_t offset, const void *src, size_t size);
 };
 
 struct software_perf_event_data {

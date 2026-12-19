@@ -14,6 +14,45 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-19: define the `btf__parse_raw` test wrapper on every Linux architecture so the RISC-V link resolves** (#1459).
+
+  > The current RISC-V job reaches link and then fails: the moved kernel-user map object references `__wrap_btf__parse_raw`, but that program does not provide the test wrapper. Keep test seam linkage confined to the binaries that define it and verify a normal link with the moved backend.
+
+  - **One linker option, one matching wrapper definition on every Linux arch**: `runtime/unit-test/CMakeLists.txt` passes `-Wl,--wrap=btf__parse_raw` to `bpftime_runtime_tests` on all Linux architectures because the moved `kernel_user_map_impl` object calls `btf__parse_raw` on every arch. The wrapper in `test_probe.cpp` was compiled only under `__x86_64__`/`__aarch64__`, so on riscv64 the wrap reference had no definition and the final link failed. The fix widens the wrapper guard from the x86/arm arch list to `defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF`, keeping the seam definition in the same binary the all-Linux seam option is applied to, with no CMake link-flag change and no new option.
+  - **Test-only seam, production untouched**: the wrapper still just delegates to `__real_btf__parse_raw` unless a test sets `task_test_no_btf`; that flag is set only by the x86_64/aarch64 task-layout tests, which stay under their original arch guard. On riscv64 the wrapper is a pure pass-through, so runtime behavior is unchanged while the symbol resolves. The libbpf headers move onto the same Linux+libbpf guard; `malloc.h` stays x86/arm-only because only those tests call `malloc_usable_size`.
+  - **Verified with the real cross toolchain, not inferred**: a riscv64 cross compile of the actual `test_probe.cpp` emits a RISC-V object with a defined `T __wrap_btf__parse_raw`, and a minimal `ld --wrap` link reproduces the exact `undefined reference to '__wrap_btf__parse_raw'` without the wrapper and links cleanly with it. The native libbpf-ON `bpftime_runtime_tests` and the libbpf-OFF `runtime` build both stay green.
+- **2026-12-19: consolidate every no_std Rust runtime module into the single pure-Rust `runtime/` crate and move the peripherals out** (consolidates #1464, #1460, #1461, #1465, #1456, #1463, #1462 with the peripheral moves in #1409, #1429, #1457, #1459).
+
+  > 我觉得这样，迁移走的部分先迁移走，剩下要压缩的 runtimr core 直接用 non std rust 开始逐步局部重写，并且确保功能和性能保持一致，修复潜在的bug 确保符合设计，咋样？
+  >
+  > 对，通知所有人就这样搞，目标就是不需要我手动合并也可以明早起来开好缩减到 5000 多行 rust 并且功能不变的部分。
+  >
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+  >
+  > 合并去重为单个 runtime/core\_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+  >
+  > 干嘛还是 core rs，没必要这个路径
+
+  - **One crate at `runtime/`, no nested core path**: the seven independently verified `#![no_std]` modules merge into the single `bpftime_runtime` Cargo crate (`runtime/Cargo.toml`, `runtime/src/lib.rs`) producing one pruned, symbol-gated `libbpftime_runtime_rs.a`; the seven duplicated `shm_atomic.rs` copies and shared arithmetic/byte helpers deduplicate into one module. There is no nested core directory and `[dependencies]` stays empty, so every build is `cargo --offline` with no `alloc`, `std`, or external crate.
+  - **Peripherals leave `runtime/` first**: fuzzing moves to `tools/fuzz`, the agent to top-level `agent/`, GPU maps and the CUDA context to `attach/nv_attach_impl/`, and the libbpf-calling kernel-user shared maps to a dedicated `attach/kernel_user_map_impl/` library. The core `runtime` target links no libbpf, CUDA, agent, or fuzz code.
+  - **Behavior and performance preserved, thin C ABI facades only**: each replaced C++ map/ring/shm/helper implementation becomes a header-only facade forwarding flat-buffer operations over the unified C ABI in `runtime/include/bpftime_runtime_rs.h`; the shared-memory layouts, robust mutex usage, errno return conventions, and lock-free read paths are unchanged. No host `errno` save/restore guard, internal `errno` write, C++ exception, or new cross-process lock is introduced, and `runtime/include/robust_shm_mutex.hpp` is untouched.
+
+- **2026-12-19: make `runtime/` itself the pure-Rust crate hosting the flat POSIX shared-memory control state, with no separate core path** (#1280).
+
+  > 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+  >
+  > 干嘛还是 core rs，没必要这个路径
+
+  - **`runtime/` is the crate, not a nested directory**: `runtime/Cargo.toml` + `runtime/src/*.rs` build the zero-dependency, `--offline` `no_std` staticlib `libbpftime_runtime_rs.a`; the C ABI lives in `runtime/include/bpftime_runtime_rs.h`. There is no separate core subdirectory or extra `.so`.
+  - **Flat POSIX shared-memory state, no new lock**: handler metadata moves to a fixed `<prefix>_ctrl` segment mapped `PROT_READ` in agent processes, runtime bookkeeping (alive PIDs, monotonic region generation, session epoch) to `<prefix>_state`, and each object to an exact-size pre-mapped `<prefix>_m_<gen>` segment via direct `shm_open`/`mmap` FFI. The existing process-shared mutex in `runtime/include/robust_shm_mutex.hpp` is reused untouched inside a reserved `_state` area; no new cross-process lock primitive or wrapper is introduced.
+
+- **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
+
+  > 合并去重为单个 runtime/core\_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+
+  - **Move, not rewrite**: `git mv runtime/fuzz tools/fuzz` relocates `CMakeLists.txt`, `README.md`, and `map_ops_fuzzer.cpp` with rename history; the harness source, sanitizer flags, and the `[fuzz]` replay test in `runtime/unit-test/` are unchanged. The unit-test source reference becomes `../../tools/fuzz/map_ops_fuzzer.cpp`.
+  - **CMake boundary**: `tools/CMakeLists.txt` descends into `tools/fuzz/` only under `BPFTIME_ENABLE_FUZZING`; the root and `runtime/CMakeLists.txt` no longer reference a fuzz subdirectory. Because `BPFTIME_RUNTIME_INCLUDE` is scoped to `runtime/CMakeLists.txt`, the moved target includes `${CMAKE_SOURCE_DIR}/runtime/include` and `${CMAKE_SOURCE_DIR}/runtime/src` directly.
+  - **Existing directory, no layout exception**: the harness moves into the existing `tools/` tree instead of creating a top-level `fuzz/` directory, staying within #1233; the top-level `README.md` is untouched. Builds without `BPFTIME_ENABLE_FUZZING` never configure the directory, so default build behavior is unchanged.
 
 - **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
 
@@ -37,6 +76,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Maintainer's choice**: selected the option "Restore once at the edge (Recommended)" when asked how to fix syscall trace leaking `errno` from BPF helpers into the host after #1363.
   - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
   - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
+- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (#1459).
+
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+
+  - **Link boundary, no new CMake option**: the four kernel-user maps (array, percpu array, hash, perf event array) and the `bpf_prog_test_run`/BTF libbpf calls leave `runtime/` for a standalone `attach/kernel_user_map_impl/` static library that has zero Frida/Capstone dependency and is the only component linking `libbpf`/`elf`/`z`. `runtime/CMakeLists.txt` no longer links `bpf`/`libbpf` or adds libbpf include directories, and no build option, flag or environment variable is introduced; the library is added only under the existing `UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF` gate.
+  - **Explicit ops registration, no constructors**: the library exposes one C entry point, `bpftime_kernel_user_map_initialize()`, which registers the four map types through the pre-existing `bpftime_register_map_ops` table and fills a plain function-pointer `kernel_support_hooks` table (kernel `BPF_PROG_TEST_RUN` and BTF task-layout resolution). The syscall server, the agent, and the libbpf-enabled unit tests call it explicitly; there is no `__attribute__((constructor))`, no named Boost object, and no hidden global hot-path indirection. A registered `alloc_map` stays authoritative in `map_init()`, so the maps keep working without `BPFTIME_ALLOW_EXTERNAL_MAPS`.
+  - **Behavior preserved**: shared-memory storage, the process-local fd/ringbuf slot tables, `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the perf-event transporter program are moved unchanged. The runtime reaches the perf-event backend only via the new `bpftime_map_ops::perf_output` slot and the shared-perf-output accessor, never by naming the concrete type. With `BPFTIME_BUILD_WITH_LIBBPF=OFF` every hook slot is null and the callers return their existing `-ENOTSUP`/error behavior.
 
 - **2026-12-19: move the software perf-event sampler out of `syscall-server/` into the Frida/Capstone-free `attach/perf_event_attach_impl/` backend** (#1396).
 
@@ -108,6 +154,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > — #1404, 2026-12-19 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1404#issuecomment-7861685515))
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
+
+- **2026-12-19: move GPU-only maps and the CUDA attach context out of the runtime into the NVIDIA attach backend** (follow-up to #1357).
+
+  > GPU 专属代码（最该拆，19 文件、约 3,000 行）... 立刻拆分, 之前不是说了怎么拆分吗? 放进 atatch 对应的
+
+  - **Single-repository directory move, no new option**: the GPU-only translation units move by full `git mv` from `runtime/src/attach`, `runtime/src/bpf_map/gpu`, `runtime/src/bpf_map/gpu_kernel_shared`, and `runtime/unit-test/cuda` into `attach/nv_attach_impl/` (plus its `bpf_map/`, `gpu_kernel_shared/`, and `test/` subdirectories). After #1432 the four legacy GPU array map pairs land as the unified `nv_gpu_array_map.{hpp,cpp}`. No CMake option, environment variable, or configuration flag is added; `runtime` links `bpftime_nv_attach_impl` only under the pre-existing `BPFTIME_ENABLE_CUDA_ATTACH` gate, and CPU-only builds compile zero CUDA or GPU-map source.
+  - **Minimal neutral boundary keeps the runtime GPU-free**: the runtime no longer names any CUDA type. The seven GPU map types register through the pre-existing `bpftime_register_map_ops` external ops table, and one plain function-pointer table, `bpftime_gpu_attach_hooks`, carries only the slots the runtime actually consumes (every slot null in CPU-only builds, filled once by a backend library constructor; a constructor is the only self-registration point available once the sources leave the runtime). The per-process mailbox, watcher thread, and shared-memory device registration stay in the backend behind opaque `void *` state. A registered `alloc_map` is authoritative in `map_init()` so GPU maps keep working without `BPFTIME_ALLOW_EXTERNAL_MAPS`, matching the built-in behavior before the move; the per-thread value size is read back from the constructed implementation through a `get_map_thread_count` ops slot instead of trusting the attribute.
+  - **ROCm path unchanged**: the ROCm attach backend is self-contained and never called the moved CUDA-only `create_map_basic_info`; it keeps populating its own CPU ARRAY/HASH `rocm_map_binding`, so the ROCm build loses no symbol.
+  - **Behavior preserved, build wiring moved with the sources**: map implementations, shared-memory storage, the `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the GPU ringbuf thread-count clamp retry (still catching `boost::interprocess::bad_alloc`) are preserved. Under the #1303/#1315 `-fno-exceptions` rollout (tracked in #1315), exactly the seven Boost.Interprocess-dependent moved translation units listed in `NV_GPU_TUS` keep a per-source `-fexceptions` option because Boost 1.74 inline `interprocess_exception` constructors contain `try/catch` (eleven TUs carried the option before the #1432 array-map unification collapsed the four legacy array pairs into `nv_gpu_array_map.{hpp,cpp}`); the target-wide flag is unchanged and every other TU stays `-fno-exceptions`. The moved target keeps the same libbpf uapi include directories and `libbpf`/`elf`/`z` link libraries, and puts `vm/compat/include` first so its `ebpf_inst.h` shim (no `BPF_REG_*` enum) wins over `vm/llvm-jit/src/ebpf_inst.h`, matching the runtime include order.
 
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 

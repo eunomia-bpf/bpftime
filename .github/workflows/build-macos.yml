@@ -64,6 +64,8 @@ jobs:
 
       - name: Install build dependencies
         run: brew install cmake ninja boost
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
 
       - name: Configure (Darwin, uBPF JIT + Frida, no libbpf/LLVM/CUDA/verifier)
         run: |

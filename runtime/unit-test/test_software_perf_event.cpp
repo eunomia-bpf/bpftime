@@ -2,6 +2,9 @@
 
 #include "handler/perf_event_handler.hpp"
 #include "bpftime_shm.hpp"
+#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#include "bpftime_kernel_support.hpp"
+#endif
 #include "bpf_attach_ctx.hpp"
 #include "common_def.hpp"
 #if defined(__linux__)
@@ -136,6 +139,9 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	  "[perf_event][kernel_user]")
 {
+	// Explicitly register the kernel-user map ops (the runtime links no
+	// libbpf) before creating the shared perf event array.
+	bpftime_kernel_user_map_initialize();
 	// With BPF privileges the map is backed by a real kernel perf event
 	// array; without them it is created without a user ringbuf. The size
 	// check fails before either is used.

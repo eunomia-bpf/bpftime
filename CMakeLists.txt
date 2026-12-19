@@ -217,6 +217,8 @@ add_subdirectory(runtime)
 add_subdirectory(syscall-server)
 
 # The injected agent is a top-level component, symmetric with syscall-server/.
+# It must be defined before the symbol gate below, which attaches a dependency
+# to the bpftime-agent target.
 add_subdirectory(agent)
 
 # Build-time `nm -u` symbol gate (#1315): core objects stay exception/allocator-free.
@@ -248,6 +250,7 @@ if(Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")  # ELF-only: nm spellin
   add_custom_target(bpftime_symbol_gate DEPENDS ${_gate_stamp})
   add_dependencies(bpftime-agent bpftime_symbol_gate)
 endif()
+
 
 option(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE "Build the direct runtime-library example" OFF)
 if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
@@ -307,6 +310,10 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   endif()
 
   bpftime_add_static_lib_component_command(runtime)
+  if(RUST_RUNTIME_ARCHIVE)
+    bpftime_add_libs_component_command(${RUST_RUNTIME_ARCHIVE})
+    list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs_build)
+  endif()
   bpftime_add_static_lib_component_command(spdlog)
   add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
   set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)

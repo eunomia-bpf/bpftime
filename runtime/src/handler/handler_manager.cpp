@@ -3,7 +3,9 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "bpftime_runtime_rs.h"
 #include "handler/link_handler.hpp"
+#include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
 #include "spdlog/spdlog.h"
@@ -14,6 +16,62 @@
 #include <algorithm>
 namespace bpftime
 {
+namespace {
+// Process-local writable mapping of <prefix>_ctrl. The handler_manager itself
+// lives in Boost SHM and cannot carry a raw pointer, so publication goes
+// through this fixed BSS slot; null means "no flat ctrl bound" (unit tests
+// that construct a bare manager), in which case publication is skipped.
+::bpftime_rs_ctrl_segment *g_process_flat_ctrl = nullptr;
+
+void publish_flat_slot(int fd, const handler_variant &handler) noexcept
+{
+	if (g_process_flat_ctrl == nullptr || fd < 0)
+		return;
+	const auto idx = static_cast<uint32_t>(fd);
+	if (const auto *h = std::get_if<bpf_map_handler>(&handler)) {
+		(void)bpftime_rs_ctrl_slot_set(
+			g_process_flat_ctrl, idx, BPFTIME_RS_KIND_MAP,
+			static_cast<int32_t>(h->attr.type),
+			static_cast<uint32_t>(h->attr.flags), h->attr.key_size,
+			h->attr.value_size, h->attr.max_ents, 0, 0,
+			h->name);
+	} else if (const auto *h =
+			   std::get_if<bpf_prog_handler>(&handler)) {
+		(void)bpftime_rs_ctrl_slot_set(
+			g_process_flat_ctrl, idx, BPFTIME_RS_KIND_PROG,
+			static_cast<int32_t>(h->type), 0, 0, 0, 0, 0, 0,
+			h->name);
+	} else if (const auto *h =
+			   std::get_if<bpf_link_handler>(&handler)) {
+		(void)bpftime_rs_ctrl_slot_set(
+			g_process_flat_ctrl, idx, BPFTIME_RS_KIND_LINK,
+			static_cast<int32_t>(h->args.attach_type), 0, 0, 0, 0,
+			0, 0, "");
+	} else if (const auto *h =
+			   std::get_if<bpf_perf_event_handler>(&handler)) {
+		(void)bpftime_rs_ctrl_slot_set(
+			g_process_flat_ctrl, idx, BPFTIME_RS_KIND_PERF,
+			static_cast<int32_t>(h->type), 0, 0, 0, 0, 0, 0, "");
+	}
+}
+
+void clear_flat_slot(int fd) noexcept
+{
+	if (g_process_flat_ctrl != nullptr && fd >= 0)
+		(void)bpftime_rs_ctrl_slot_clear(g_process_flat_ctrl,
+						 static_cast<uint32_t>(fd));
+}
+} // namespace
+
+void bind_process_flat_ctrl(::bpftime_rs_ctrl_segment *ctrl) noexcept
+{
+	g_process_flat_ctrl = ctrl;
+}
+
+void clear_process_flat_ctrl() noexcept
+{
+	g_process_flat_ctrl = nullptr;
+}
 handler_manager::handler_manager(managed_shared_memory &mem,
 				 size_t max_fd_count)
 	: handlers(max_fd_count,
@@ -98,6 +156,9 @@ int handler_manager::set_handler(int fd, handler_variant &&handler,
 			}
 		}
 	}
+	// Publish the immutable flat metadata copy into <prefix>_ctrl so
+	// PROT_READ agent mappings can read it without touching Boost SHM.
+	publish_flat_slot(fd, handlers[fd]);
 	return fd;
 }
 
@@ -158,11 +219,13 @@ void handler_manager::clear_id_at(int fd, managed_shared_memory &memory)
 			   std::get_if<bpf_link_handler>(&handlers[fd])) {
 		auto target_fd = link_handler->attach_target_id;
 		handlers[fd] = unused_handler();
+		clear_flat_slot(fd);
 		SPDLOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target_fd);
 		clear_id_at(target_fd, memory);
 		return;
 	}
 	handlers[fd] = unused_handler();
+	clear_flat_slot(fd);
 }
 
 int handler_manager::find_minimal_unused_idx() const

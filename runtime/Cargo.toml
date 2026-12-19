@@ -1,0 +1,26 @@
+[package]
+name = "bpftime_runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "bpftime_runtime_rs"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+# The no_std runtime core links zero external crates; every build runs with
+# `cargo --offline`. Keep this table empty on purpose.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+codegen-units = 1
+overflow-checks = false
+
+[profile.dev]
+opt-level = 2
+panic = "abort"
+overflow-checks = false

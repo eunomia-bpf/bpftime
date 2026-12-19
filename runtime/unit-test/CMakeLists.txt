@@ -33,9 +33,7 @@ set(TEST_SOURCES
     maps/test_per_cpu_hash.cpp
     maps/test_shm_hash_maps.cpp
     maps/test_external_map_ops.cpp
-    maps/test_hash_table.cpp
     maps/test_fix_hash_map.cpp
-    maps/test_hash_table_concurrent.cpp
     maps/test_map_in_map_bounds.cpp
     maps/kernel_unit_tests.cpp
     maps/test_stack_trace_map.cpp
@@ -60,6 +58,7 @@ set(TEST_SOURCES
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
+    test_rust_helpers.cpp
     test_process_filter.cpp
     test_agent_dlopen_uprobe.cpp
     test_cpu_execution.cpp
@@ -107,9 +106,6 @@ if(BPFTIME_ENABLE_FRIDA)
     )
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    list(APPEND TEST_SOURCES cuda/test_cuda_compile.cpp)
-endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
 # Keep constructor-based VM registration, as the injected agent does. Merely
@@ -131,6 +127,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ../../syscall-server/rootless_map_files.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl ${CMAKE_DL_LIBS})
+    # Kernel-user shared maps and the libbpf support hooks now live in their
+    # own attach library; tests register them explicitly via its entry point.
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)
+    target_include_directories(bpftime_runtime_tests PRIVATE ${KERNEL_USER_MAP_IMPL_INCLUDE})
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE
@@ -269,19 +269,13 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
     target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    include(../../cmake/cuda.cmake)
-    find_cuda()
-    target_include_directories(bpftime_runtime_tests PRIVATE ${CUDA_INCLUDE_PATH})
-    target_link_directories(bpftime_runtime_tests PRIVATE ${CUDA_LIBRARY_PATH})
-
-endif()
-
+# CUDA include paths and libraries arrive transitively through the runtime's
+# link to bpftime_nv_attach_impl.
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov)
 else()
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
 endif()
 
 if(${ENABLE_EBPF_VERIFIER})
