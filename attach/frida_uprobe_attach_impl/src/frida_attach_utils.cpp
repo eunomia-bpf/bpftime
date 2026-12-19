@@ -112,7 +112,7 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 	return lookup.found;
 }
 
-uintptr_t module_mapped_extent(const std::string_view &module_name)
+uintptr_t module_mapped_extent(std::string_view module_name)
 {
 	GumModule *module = find_module_for_range_enumuration(module_name);
 	if (!module)
@@ -127,7 +127,7 @@ uintptr_t module_mapped_extent(const std::string_view &module_name)
 }
 
 void *
-resolve_function_addr_by_module_offset(const std::string_view &module_name,
+resolve_function_addr_by_module_offset(std::string_view module_name,
 				       uintptr_t func_offset)
 {
 	auto exec_path = proc_maps::get_executable_path();
