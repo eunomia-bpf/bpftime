@@ -11,11 +11,9 @@
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
 #include "handler/map_handler.hpp"
-#include "platform_utils.hpp"
 #include "robust_shm_mutex.hpp"
 #include <bpf_map/shared/kernel_user_map.hpp>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#include "spdlog/spdlog.h"
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
@@ -141,7 +139,7 @@ long prog_test_run(int prog_fd, const void *ctx_in, unsigned long ctx_size,
 {
 	LIBBPF_OPTS(bpf_test_run_opts, run_opts,
 		    .ctx_in = const_cast<void *>(ctx_in),
-		    .ctx_size_in = ctx_size);
+		    .ctx_size_in = static_cast<__u32>(ctx_size));
 	if (int err = bpf_prog_test_run_opts(prog_fd, &run_opts); err < 0)
 		return -errno;
 	*retval = run_opts.retval;
