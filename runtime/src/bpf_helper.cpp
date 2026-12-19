@@ -2307,8 +2307,8 @@ bool helper_is_async_signal_safe(unsigned index, void *fn)
 
 // copied from kernel/include/uapi/linux/bpf.h
 // Maintainer decision (see DECISIONS.md, #1238 / #1244 / #1404): DO NOT delete or trim entries
-// from this table. Keep the complete Linux UAPI bpf_func_id enum intact so
-// helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
+// from this table; keep the complete Linux UAPI bpf_func_id enum intact.
+// Rationale: helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
 enum bpf_func_id {
 	BPF_FUNC_unspec = 0,
 	BPF_FUNC_map_lookup_elem = 1,

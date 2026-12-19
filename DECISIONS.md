@@ -36,7 +36,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 不需要删掉 helper id 表格。你可以开一个 issue 追踪哪些值得实现，哪些无意义。
   >
+  > — #1238, 2026-12-16 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1238#issuecomment-7764915647))
+
   > 我是不是说过禁止删掉这个表格，comment 和 decisiton 都记录进去。
+  >
+  > — #1404, 2026-12-19 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1404#issuecomment-7861685515))
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
