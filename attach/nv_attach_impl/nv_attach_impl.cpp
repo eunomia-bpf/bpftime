@@ -11,24 +11,24 @@
 #include "nv_elf_introspect.hpp"
 // #include "spdlog/common.h"
 #include "spdlog/spdlog.h"
+#include <algorithm>
 #include <asm/unistd.h> // For architecture-specific syscall numbers
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <cassert>
 #include <cstdint>
+#include <cerrno>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <fatbinary_section.h>
 #include <dlfcn.h>
 #include <filesystem>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <fcntl.h>
@@ -45,6 +45,7 @@
 #include <vector>
 #include <atomic>
 #include <optional>
+#include <regex>
 #include <thread>
 #include "ptxpass/core.hpp"
 #include "ptx_pass_config.h"
@@ -104,6 +105,23 @@ static std::vector<std::filesystem::path> split_by_colon(const std::string &str)
 	return result;
 }
 
+static std::vector<std::string>
+collect_ptx_entry_functions(const std::map<std::string, std::string> &all_ptx)
+{
+	static const std::regex kernel_entry(
+		R"((?:\.visible\s+)?\.entry\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*\()");
+	std::set<std::string> entries;
+	for (const auto &[_, ptx] : all_ptx) {
+		for (std::sregex_iterator
+			     it(ptx.begin(), ptx.end(), kernel_entry),
+		     end;
+		     it != end; ++it) {
+			entries.insert((*it)[1].str());
+		}
+	}
+	return std::vector<std::string>(entries.begin(), entries.end());
+}
+
 #define CUDA_DRIVER_CHECK_NO_EXCEPTION(expr, message)                          \
 	do {                                                                   \
 		if (auto err = expr; err != CUDA_SUCCESS) {                    \
@@ -115,16 +133,22 @@ extern GType cuda_runtime_function_hooker_get_type();
 
 int nv_attach_impl::detach_by_id(int id)
 {
-	auto itr = hook_entries.find(id);
-	if (itr == hook_entries.end()) {
-		SPDLOG_WARN("nv_attach_impl: detach unknown id {}", id);
-		return -ENOENT;
+	exclusive_patched_state_lock state_guard(*this);
+	bool last_entry = false;
+	{
+		std::lock_guard<std::mutex> guard(hook_entries_mutex);
+		auto itr = hook_entries.find(id);
+		if (itr == hook_entries.end()) {
+			SPDLOG_WARN("nv_attach_impl: detach unknown id {}", id);
+			return -ENOENT;
+		}
+		hook_entries.erase(itr);
+		last_entry = hook_entries.empty();
 	}
-	hook_entries.erase(itr);
-	if (hook_entries.empty()) {
+	if (last_entry) {
+		enabled.store(false, std::memory_order_release);
 		SPDLOG_INFO(
 			"nv_attach_impl: last entry detached; disabling CUDA launch replacement");
-		enabled.store(false, std::memory_order_release);
 		// Wait for in-flight patched kernels to complete before the
 		// loader exits and tears down CUDA IPC buffers.
 		wait_for_patched_launch_events(std::chrono::seconds(2));
@@ -184,7 +208,7 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 		}
 	}
 	if (matched) {
-		enabled.store(true, std::memory_order_release);
+		exclusive_patched_state_lock state_guard(*this);
 		auto id = this->allocate_id();
 		nv_attach_entry entry;
 		entry.instuctions = data->instructions;
@@ -192,7 +216,11 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 		entry.program_name = data->program_name;
 		entry.config = matched;
 
-		hook_entries[id] = std::move(entry);
+		{
+			std::lock_guard<std::mutex> guard(hook_entries_mutex);
+			hook_entries[id] = std::move(entry);
+			enabled.store(true, std::memory_order_release);
+		}
 		// Late bootstrap may have already patched/loaded modules for earlier
 		// hooks (e.g. kprobe). If a new hook is added afterwards (e.g.
 		// kretprobe), we must rerun bootstrap so the new pass is applied to
@@ -276,8 +304,6 @@ nv_attach_impl::nv_attach_impl()
 				     dlerror());
 		}
 	}
-	this->module_pool = std::make_shared<
-		std::map<std::string, std::shared_ptr<ptx_in_module>>>();
 	this->ptx_pool =
 		std::make_shared<std::map<std::string, std::vector<uint8_t>>>();
 
@@ -309,6 +335,11 @@ nv_attach_impl::nv_attach_impl()
 	bool transaction_open = false;
 	auto cleanup_on_failure = [&]() {
 		enabled.store(false, std::memory_order_release);
+		if (ptx_pass_worker) {
+			ptx_pass_worker.reset();
+		}
+		if (nv_attach_get_active_impl() == this)
+			nv_attach_set_active_impl(nullptr);
 		if (transaction_open) {
 			gum_interceptor_end_transaction(interceptor);
 			transaction_open = false;
@@ -448,40 +479,6 @@ nv_attach_impl::nv_attach_impl()
 	gum_interceptor_end_transaction(interceptor);
 	transaction_open = false;
 
-	this->original_cuda_launch_kernel =
-		hook_state.orig_cuda_launch_kernel.load(
-			std::memory_order_acquire);
-	this->original_cuda_launch_kernel_ptsz =
-		hook_state.orig_cuda_launch_kernel_ptsz.load(
-			std::memory_order_acquire);
-	this->original_cu_launch_kernel =
-		hook_state.orig_cu_launch_kernel.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_add_kernel_node_v1 =
-		hook_state.orig_cu_graph_add_kernel_node_v1.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_add_kernel_node_v2 =
-		hook_state.orig_cu_graph_add_kernel_node_v2.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_exec_kernel_node_set_params_v1 =
-		hook_state.orig_cu_graph_exec_kernel_node_set_params_v1.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_exec_kernel_node_set_params_v2 =
-		hook_state.orig_cu_graph_exec_kernel_node_set_params_v2.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_kernel_node_set_params_v1 =
-		hook_state.orig_cu_graph_kernel_node_set_params_v1.load(
-			std::memory_order_acquire);
-	this->original_cu_graph_kernel_node_set_params_v2 =
-		hook_state.orig_cu_graph_kernel_node_set_params_v2.load(
-			std::memory_order_acquire);
-	this->original_cuda_memcpy_from_symbol =
-		hook_state.orig_cuda_memcpy_from_symbol.load(
-			std::memory_order_acquire);
-	this->original_cuda_memcpy_from_symbol_async =
-		hook_state.orig_cuda_memcpy_from_symbol_async.load(
-			std::memory_order_acquire);
-
 	hook_state.replacements_installed.store(true,
 						std::memory_order_release);
 
@@ -500,53 +497,62 @@ nv_attach_impl::nv_attach_impl()
 				    ptx_pass_libraries);
 		}
 	}
+	// Create the worker before any dlmopen so every plugin entry runs on
+	// this one stable thread for the namespace's whole lifetime.
+	ptx_pass_worker = std::make_unique<ptx_worker_thread>();
 	auto paths = split_by_colon(ptx_pass_libraries);
-	for (const auto &path : paths) {
-		SPDLOG_INFO("Found path: {}, executing..", path.c_str());
-		void *handle = dlmopen(LM_ID_NEWLM, path.c_str(),
-				       RTLD_NOW | RTLD_LOCAL);
-		if (!handle) {
-			SPDLOG_ERROR(
-				"Unable to load dynamic library of pass {}: {}",
-				path.c_str(), dlerror());
-			continue;
-		}
-		auto print_config =
-			(print_config_fn)dlsym(handle, "print_config");
-		if (!print_config) {
-			SPDLOG_ERROR("Symbol print_config not found in {}",
-				     path.c_str());
-			dlclose(handle);
-			continue;
-		}
-		auto process_input =
-			(process_input_fn)dlsym(handle, "process_input");
-		if (!process_input) {
-			SPDLOG_ERROR("Symbol process_input not found in {}",
-				     path.c_str());
-			dlclose(handle);
-			continue;
-		}
-		std::vector<char> buf(10 << 20);
-		buf[0] = '\0';
-		print_config(buf.size(), buf.data());
+	ptx_pass_worker->submit([this, paths]() {
+		for (const auto &path : paths) {
+			SPDLOG_INFO("Found path: {}, executing..",
+				    path.c_str());
+			void *handle = dlmopen(LM_ID_NEWLM, path.c_str(),
+					       RTLD_NOW | RTLD_LOCAL);
+			if (!handle) {
+				SPDLOG_ERROR(
+					"Unable to load dynamic library of pass {}: {}",
+					path.c_str(), dlerror());
+				continue;
+			}
+			auto print_config =
+				(print_config_fn)dlsym(handle, "print_config");
+			if (!print_config) {
+				SPDLOG_ERROR(
+					"Symbol print_config not found in {}",
+					path.c_str());
+				dlclose(handle);
+				continue;
+			}
+			auto process_input = (process_input_fn)dlsym(
+				handle, "process_input");
+			if (!process_input) {
+				SPDLOG_ERROR(
+					"Symbol process_input not found in {}",
+					path.c_str());
+				dlclose(handle);
+				continue;
+			}
+			std::vector<char> buf(10 << 20);
+			buf[0] = '\0';
+			print_config(buf.size(), buf.data());
 
-		nlohmann::json json;
-		auto parsed_cfg = ptxpass::parse_pass_config_from_string(
-			buf.data(), &json);
-		if (!parsed_cfg) {
-			SPDLOG_ERROR("Invalid pass config JSON from {}",
-				     path.c_str());
-			dlclose(handle);
-			continue;
+			nlohmann::json json;
+			auto parsed_cfg =
+				ptxpass::parse_pass_config_from_string(
+					buf.data(), &json);
+			if (!parsed_cfg) {
+				SPDLOG_ERROR("Invalid pass config JSON from {}",
+					     path.c_str());
+				dlclose(handle);
+				continue;
+			}
+			SPDLOG_INFO("Retrived config of {}", path.c_str());
+			SPDLOG_DEBUG("Config {}", json.dump(4));
+			this->pass_configurations.emplace_back(
+				std::make_unique<pass_cfg_with_exec_path>(
+					path, *parsed_cfg, print_config,
+					process_input, handle));
 		}
-		SPDLOG_INFO("Retrived config of {}", path.c_str());
-		SPDLOG_DEBUG("Config {}", json.dump(4));
-		this->pass_configurations.emplace_back(
-			std::make_unique<pass_cfg_with_exec_path>(
-				path, *parsed_cfg, print_config, process_input,
-				handle));
-	}
+	});
 	{
 		const char *provided_compiler_lib =
 			getenv("BPFTIME_PTX_COMPILER_LIB");
@@ -576,6 +582,10 @@ nv_attach_impl::nv_attach_impl()
 
 nv_attach_impl::~nv_attach_impl()
 {
+	// Join the worker before pass_configurations dlcloses the plugin
+	// handles; the lifecycle lock blocks hack_fatbin during teardown.
+	std::lock_guard<std::mutex> lifecycle_lock(worker_lifecycle_mutex);
+	ptx_pass_worker.reset();
 	if (nv_attach_get_active_impl() == this)
 		nv_attach_set_active_impl(nullptr);
 
@@ -606,26 +616,111 @@ void nv_attach_impl::record_patched_kernel_function(
 {
 	if (kernel_name.empty() || function == nullptr)
 		return;
-	std::lock_guard<std::mutex> guard(cuda_symbol_map_mutex);
-	auto itr = patched_kernel_by_name.find(kernel_name);
-	if (itr == patched_kernel_by_name.end()) {
-		patched_kernel_by_name.emplace(kernel_name, function);
+	CUcontext context = nullptr;
+	if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr)
 		return;
-	}
-	if (itr->second != function)
-		itr->second = function;
+	std::lock_guard<std::mutex> guard(cuda_symbol_map_mutex);
+	patched_kernel_by_context[context][kernel_name] = function;
 }
 
-std::optional<CUfunction> nv_attach_impl::find_patched_kernel_function(
-	const std::string &kernel_name) const
+template <typename T, typename LookupFn>
+std::optional<T> nv_attach_impl::resolve_unique_active_symbol(
+	const std::string &name, const char *desc, LookupFn &&lookup)
+{
+	std::lock_guard<std::mutex> records_guard(late_bootstrap_mutex);
+	std::optional<T> resolved;
+	for (auto *record : active_fatbin_records()) {
+		auto info = lookup(*record);
+		if (!info)
+			continue;
+		if (resolved) {
+			SPDLOG_WARN("Ambiguous late-attach {} {}", desc, name);
+			return std::nullopt;
+		}
+		resolved = std::move(info);
+	}
+	return resolved;
+}
+
+std::optional<CUfunction>
+nv_attach_impl::find_patched_kernel_function(const std::string &kernel_name)
 {
 	if (kernel_name.empty())
 		return std::nullopt;
-	std::lock_guard<std::mutex> guard(cuda_symbol_map_mutex);
-	auto itr = patched_kernel_by_name.find(kernel_name);
-	if (itr == patched_kernel_by_name.end())
+	CUcontext context = nullptr;
+	if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr)
 		return std::nullopt;
-	return itr->second;
+	{
+		std::lock_guard<std::mutex> guard(cuda_symbol_map_mutex);
+		auto cit = patched_kernel_by_context.find(context);
+		if (cit != patched_kernel_by_context.end()) {
+			auto fit = cit->second.find(kernel_name);
+			if (fit != cit->second.end())
+				return fit->second;
+		}
+	}
+	auto resolved = resolve_unique_active_symbol<CUfunction>(
+		kernel_name, "kernel", [&](fatbin_record &rec) {
+			return rec.find_function_info(*this, kernel_name);
+		});
+	if (!resolved)
+		return std::nullopt;
+	record_patched_kernel_function(kernel_name, *resolved);
+	record_original_cufunction_name(*resolved, kernel_name);
+	return resolved;
+}
+
+std::optional<variable_info>
+nv_attach_impl::find_patched_global(const std::string &symbol_name)
+{
+	CUcontext context = nullptr;
+	if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr)
+		return std::nullopt;
+	{
+		std::lock_guard<std::mutex> guard(patched_global_cache_mutex);
+		auto cit = patched_global_by_context.find(context);
+		if (cit != patched_global_by_context.end()) {
+			if (auto it = cit->second.find(symbol_name);
+			    it != cit->second.end()) {
+				return variable_info{ symbol_name,
+						      it->second.first,
+						      it->second.second };
+			}
+		}
+	}
+	auto resolved = resolve_unique_active_symbol<variable_info>(
+		symbol_name, "global", [&](fatbin_record &rec) {
+			return rec.find_variable_info(*this, symbol_name);
+		});
+	if (resolved) {
+		std::lock_guard<std::mutex> guard(patched_global_cache_mutex);
+		patched_global_by_context[context][symbol_name] = {
+			resolved->ptr, resolved->size
+		};
+	}
+	return resolved;
+}
+
+std::optional<variable_info>
+nv_attach_impl::resolve_patched_global_symbol(const void *symbol)
+{
+	bootstrap_existing_fatbins_once();
+	if (auto record_itr = symbol_address_to_fatbin.find((void *)symbol);
+	    record_itr != symbol_address_to_fatbin.end()) {
+		if (auto info = record_itr->second->find_variable_info(
+			    *this, (void *)symbol);
+		    info)
+			return info;
+	}
+	auto name = resolve_host_function_symbol((void *)symbol);
+	if (!name)
+		return std::nullopt;
+	if (auto info = find_patched_global(*name); info)
+		return info;
+	std::string demangled = demangle_symbol(name->c_str());
+	if (!demangled.empty() && demangled != *name)
+		return find_patched_global(demangled);
+	return std::nullopt;
 }
 
 void nv_attach_impl::record_original_cufunction_name(
@@ -885,33 +980,35 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 	/**
 	Here we can patch the PTX.
 	*/
+	std::lock_guard<std::mutex> lifecycle_lock(worker_lifecycle_mutex);
+	if (!ptx_pass_worker) {
+		SPDLOG_ERROR("PTX pass worker is not available");
+		return std::nullopt;
+	}
 	std::map<std::string, std::tuple<std::string, bool>> ptx_out;
-	std::mutex map_mutex;
-	std::mutex cache_mutex;
-	std::vector<const std::pair<const std::string, std::string> *> items;
-	items.reserve(all_ptx.size());
-	for (const auto &kv : all_ptx)
-		items.push_back(&kv);
-	run_parallel_indexed(items.size(), [&](size_t idx) {
-		const auto &[file_name, original_ptx] = *items[idx];
+	std::vector<nv_attach_entry> entries;
+	{
+		std::lock_guard<std::mutex> guard(hook_entries_mutex);
+		for (const auto &[_, entry] : hook_entries)
+			entries.push_back(entry);
+	}
+	int status = -EIO;
+	ptx_pass_worker->submit([&]() {
+		for (const auto &[file_name, original_ptx] : all_ptx) {
 			auto current_ptx = original_ptx;
 			SPDLOG_INFO("Patching PTX: {}", file_name);
 			bool should_add_trampoline = false;
-			std::vector<std::string> modified_kernels;
-			for (const auto &[_, hook_entry] : this->hook_entries) {
-				const auto &kernels = hook_entry.kernels;
-				for (const auto &kernel : kernels) {
-					std::vector<uint64_t> ebpf_inst_words;
-					ebpf_inst_words.assign(
+			bool file_failed = false;
+			for (const auto &hook_entry : entries) {
+				for (const auto &kernel : hook_entry.kernels) {
+					std::vector<uint64_t> ebpf_inst_words(
 						(uint64_t *)(uintptr_t)hook_entry
 							.instuctions.data(),
 						(uint64_t *)(uintptr_t)hook_entry
 								.instuctions
 								.data() +
 							hook_entry.instuctions
-								.size()
-
-					);
+								.size());
 					ptxpass::runtime_request::RuntimeRequest
 						req;
 					auto &ri = req.input;
@@ -921,13 +1018,15 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 						"map_info";
 					ri.ebpf_communication_data_symbol =
 						"constData";
-
 					req.set_ebpf_instructions(
 						ebpf_inst_words);
 					nlohmann::json in;
 					ptxpass::runtime_request::to_json(in,
 									  req);
-					auto input_json = in.dump();
+					auto input_json = in.dump(
+						-1, ' ', false,
+						nlohmann::json::error_handler_t::
+							replace);
 					SPDLOG_DEBUG("Input: {}", input_json);
 					auto sha256_string =
 						sha256(input_json.data(),
@@ -935,27 +1034,31 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 
 					ptxpass::runtime_response::RuntimeResponse
 						resp;
-
-					cache_mutex.lock();
-					if (auto itr = this->patch_cache.find(
-						    sha256_string);
-					    itr != this->patch_cache.end()) {
+					bool cache_hit = false;
+					{
+						std::lock_guard<std::mutex>
+							guard(patch_cache_mutex);
+						if (auto itr = patch_cache.find(
+							    sha256_string);
+						    itr != patch_cache.end()) {
+							resp = itr->second;
+							cache_hit = true;
+						}
+					}
+					if (cache_hit) {
 						SPDLOG_INFO(
 							"Patching request {} found in cache",
 							sha256_string);
-						resp = itr->second;
-						cache_mutex.unlock();
 					} else {
-						cache_mutex.unlock();
 						SPDLOG_INFO(
 							"Patching request {} not found in cache, patching..",
 							sha256_string);
 						bool parsed = false;
 						std::string last_parse_error;
 						constexpr size_t kMinBufBytes =
-							1U << 20; // 1 MiB
+							1U << 20;
 						constexpr size_t kMaxBufBytes =
-							64U << 20; // 64 MiB
+							64U << 20;
 						for (size_t buf_bytes =
 							     kMinBufBytes;
 						     buf_bytes <= kMaxBufBytes;
@@ -965,14 +1068,7 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 							buf[0] = '\0';
 							buf.back() = '\0';
 							const int len =
-								(buf_bytes >
-								 (size_t)std::numeric_limits<
-									 int>::
-									 max()) ?
-									std::numeric_limits<
-										int>::
-										max() :
-									(int)buf_bytes;
+								(int)buf_bytes;
 							int err =
 								hook_entry
 									.config
@@ -988,7 +1084,9 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 									"Unable to run pass on kernel {}: {}",
 									kernel,
 									(int)err);
-								return;
+								file_failed =
+									true;
+								break;
 							}
 
 							auto json = nlohmann::json::parse(
@@ -1019,11 +1117,11 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 								(kMaxBufBytes >>
 								 20),
 								last_parse_error);
-							return;
+							file_failed = true;
+							break;
 						}
 						std::lock_guard<std::mutex>
-							_cache_guard(
-								cache_mutex);
+							guard(patch_cache_mutex);
 						patch_cache[sha256_string] =
 							resp;
 					}
@@ -1031,22 +1129,25 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 					should_add_trampoline =
 						should_add_trampoline ||
 						resp.modified;
-					if (resp.modified)
-						modified_kernels.push_back(
-							kernel);
 				}
+				if (file_failed)
+					break;
 			}
+			if (file_failed)
+				continue;
 			if (!should_add_trampoline)
-				return;
+				continue;
 			current_ptx = ptxpass::filter_out_version_headers_ptx(
 				wrap_ptx_with_trampoline(current_ptx));
-			std::lock_guard<std::mutex> _guard(map_mutex);
 			ptx_out["patched." + file_name] = std::make_tuple(
 				current_ptx, should_add_trampoline);
-			this->patched_probe_kernels.insert(
-				modified_kernels.begin(),
-				modified_kernels.end());
+		}
+		status = 0;
 	});
+	if (status != 0) {
+		SPDLOG_ERROR("PTX pass task failed: {}", status);
+		return std::nullopt;
+	}
 	if (spdlog::should_log(spdlog::level::debug)) {
 		char tmp_dir[] = "/tmp/bpftime-fatbin-work.XXXXXX";
 		if (mkdtemp(tmp_dir) == nullptr) {
@@ -1073,6 +1174,7 @@ namespace bpftime::attach
 
 int nv_attach_impl::find_attach_entry_by_program_name(const char *name) const
 {
+	std::lock_guard<std::mutex> guard(hook_entries_mutex);
 	for (const auto &entry : this->hook_entries) {
 		if (entry.second.program_name == name)
 			return entry.first;
@@ -1115,14 +1217,16 @@ int nv_attach_impl::run_attach_entry_on_gpu(int attach_id, int run_count,
 		return -1;
 	}
 	std::vector<ebpf_inst> insts;
-	if (auto itr = hook_entries.find(attach_id);
-	    itr != hook_entries.end()) {
+	{
+		std::lock_guard<std::mutex> guard(hook_entries_mutex);
+		auto itr = hook_entries.find(attach_id);
+		if (itr == hook_entries.end()) {
+			SPDLOG_ERROR("Invalid attach id {}", attach_id);
+			return -1;
+		}
 		// In new flow, directly_run is not supported and should be
 		// represented by a dedicated pass
 		insts = itr->second.instuctions;
-	} else {
-		SPDLOG_ERROR("Invalid attach id {}", attach_id);
-		return -1;
 	}
 	SPDLOG_INFO("Running program on GPU");
 
@@ -1279,87 +1383,11 @@ void nv_attach_impl::mirror_cuda_memcpy_to_symbol(
 {
 	if (!is_enabled())
 		return;
-	bootstrap_existing_fatbins_once();
-
-	std::optional<variable_info> resolved_var;
-
-	if (auto record_itr = symbol_address_to_fatbin.find((void *)symbol);
-	    record_itr != symbol_address_to_fatbin.end()) {
-		auto &record = *record_itr->second;
-		auto var_itr =
-			record.variable_addr_to_symbol.find((void *)symbol);
-		if (var_itr != record.variable_addr_to_symbol.end()) {
-			resolved_var = var_itr->second;
-		}
-	}
-
-	if (!resolved_var) {
-		// Late attach fallback: resolve host symbol name and mirror to
-		// any patched module that exports the same global. CUDA host
-		// stubs for __constant__ / __device__ globals are Itanium
-		// name-mangled (e.g. _ZL3d_N), while the device module exports
-		// the plain symbol (e.g. d_N); try both.
-		auto name = resolve_host_function_symbol((void *)symbol);
-		if (!name)
-			return;
-		std::vector<std::string> candidates{ *name };
-		{
-			std::string demangled = demangle_symbol(name->c_str());
-			if (!demangled.empty() && demangled != *name)
-				candidates.push_back(std::move(demangled));
-		}
-		for (const auto &cand : candidates) {
-			{
-				std::lock_guard<std::mutex> guard(
-					patched_global_cache_mutex);
-				auto it = patched_global_by_name.find(cand);
-				if (it != patched_global_by_name.end()) {
-					resolved_var = variable_info{
-						.symbol_name = cand,
-						.ptr = it->second.first,
-						.size = it->second.second,
-						.ptx = nullptr,
-					};
-					break;
-				}
-			}
-			for (const auto &rec_uptr : fatbin_records) {
-				auto *rec = rec_uptr.get();
-				if (rec == nullptr)
-					continue;
-				for (const auto &ptx : rec->ptxs) {
-					CUdeviceptr dptr;
-					size_t sz;
-					auto err = cuModuleGetGlobal(
-						&dptr, &sz, ptx->module_ptr,
-						cand.c_str());
-					if (err == CUDA_SUCCESS) {
-						{
-							std::lock_guard<
-								std::mutex>
-								guard(patched_global_cache_mutex);
-							patched_global_by_name[cand] =
-								std::make_pair(
-									dptr,
-									sz);
-						}
-						resolved_var = variable_info{
-							.symbol_name = cand,
-							.ptr = dptr,
-							.size = sz,
-							.ptx = nullptr,
-						};
-						break;
-					}
-				}
-				if (resolved_var)
-					break;
-			}
-			if (resolved_var)
-				break;
-		}
-	}
-
+	// Blocking lock: skipping on contention drops a host-to-symbol write.
+	std::shared_lock<std::shared_mutex> state_guard(patched_state_mutex);
+	if (!is_enabled())
+		return;
+	auto resolved_var = resolve_patched_global_symbol(symbol);
 	if (!resolved_var)
 		return;
 
@@ -1414,13 +1442,23 @@ void nv_attach_impl::mirror_cuda_memcpy_to_symbol(
 	}
 }
 
+namespace
+{
+void destroy_cuda_event(CUcontext context, CUevent event)
+{
+	if (event == nullptr)
+		return;
+	scoped_cuda_context guard(context);
+	if (guard)
+		cuEventDestroy(event);
+}
+} // namespace
+
 void nv_attach_impl::record_patched_launch(cudaStream_t stream)
 {
-	record_patched_launch_event(reinterpret_cast<CUstream>(stream));
-}
-
-void nv_attach_impl::record_patched_launch_event(CUstream stream)
-{
+	CUcontext context = nullptr;
+	if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr)
+		return;
 	CUevent ev = nullptr;
 	if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS ||
 	    ev == nullptr) {
@@ -1432,13 +1470,14 @@ void nv_attach_impl::record_patched_launch_event(CUstream stream)
 	}
 	{
 		std::lock_guard<std::mutex> guard(launch_event_mutex);
-		auto it = pending_launch_events_by_stream.find(stream);
-		if (it != pending_launch_events_by_stream.end()) {
+		auto key = std::make_pair(context, stream);
+		auto it = pending_launch_events.find(key);
+		if (it != pending_launch_events.end()) {
 			if (it->second)
 				cuEventDestroy(it->second);
 			it->second = ev;
 		} else {
-			pending_launch_events_by_stream.emplace(stream, ev);
+			pending_launch_events.emplace(key, ev);
 		}
 	}
 }
@@ -1446,44 +1485,48 @@ void nv_attach_impl::record_patched_launch_event(CUstream stream)
 void nv_attach_impl::wait_for_patched_launch_events(
 	std::chrono::milliseconds timeout)
 {
-	// Best-effort ensure a context is current for driver event APIs.
-	{
-		CUcontext current = nullptr;
-		if (cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
-		    current == nullptr) {
-			cuInit(0);
-			CUdevice dev = 0;
-			if (cuDeviceGet(&dev, 0) == CUDA_SUCCESS) {
-				cuDevicePrimaryCtxRetain(&current, dev);
-				if (current)
-					cuCtxSetCurrent(current);
-			}
-		}
-	}
-	auto deadline = std::chrono::steady_clock::now() + timeout;
-	for (;;) {
-		std::vector<std::pair<CUstream, CUevent>> batch;
+	using event_entry = std::pair<std::pair<CUcontext, CUstream>, CUevent>;
+	auto requeue = [this](const std::vector<event_entry> &events) {
+		std::vector<event_entry> superseded;
 		{
 			std::lock_guard<std::mutex> guard(launch_event_mutex);
-			batch.reserve(pending_launch_events_by_stream.size());
-			for (auto &kv : pending_launch_events_by_stream)
-				batch.emplace_back(kv.first, kv.second);
-			pending_launch_events_by_stream.clear();
+			for (const auto &entry : events) {
+				if (!pending_launch_events.emplace(entry).second)
+					superseded.push_back(entry);
+			}
+		}
+		for (const auto &entry : superseded)
+			destroy_cuda_event(entry.first.first, entry.second);
+	};
+	auto deadline = std::chrono::steady_clock::now() + timeout;
+	for (;;) {
+		std::vector<event_entry> batch;
+		{
+			std::lock_guard<std::mutex> guard(launch_event_mutex);
+			batch.reserve(pending_launch_events.size());
+			for (auto &entry : pending_launch_events)
+				batch.emplace_back(entry.first, entry.second);
+			pending_launch_events.clear();
 		}
 		if (batch.empty())
 			return;
-		std::vector<std::pair<CUstream, CUevent>> not_ready;
+		std::vector<event_entry> not_ready;
 		not_ready.reserve(batch.size());
-		for (auto &kv : batch) {
-			CUstream stream = kv.first;
-			CUevent ev = kv.second;
+		for (const auto &entry : batch) {
+			CUcontext context = entry.first.first;
+			CUevent ev = entry.second;
 			if (ev == nullptr)
 				continue;
+			scoped_cuda_context guard(context);
+			if (!guard) {
+				not_ready.push_back(entry);
+				continue;
+			}
 			CUresult st = cuEventQuery(ev);
 			if (st == CUDA_SUCCESS) {
 				cuEventDestroy(ev);
 			} else if (st == CUDA_ERROR_NOT_READY) {
-				not_ready.emplace_back(stream, ev);
+				not_ready.push_back(entry);
 			} else {
 				cuEventDestroy(ev);
 			}
@@ -1491,81 +1534,57 @@ void nv_attach_impl::wait_for_patched_launch_events(
 		if (not_ready.empty())
 			return;
 		if (std::chrono::steady_clock::now() >= deadline) {
-			std::lock_guard<std::mutex> guard(launch_event_mutex);
-			for (auto &kv : not_ready) {
-				// Keep the most recent event per stream.
-				auto it = pending_launch_events_by_stream.find(
-					kv.first);
-				if (it !=
-				    pending_launch_events_by_stream.end()) {
-					if (it->second)
-						cuEventDestroy(it->second);
-					it->second = kv.second;
-				} else {
-					pending_launch_events_by_stream.emplace(
-						kv.first, kv.second);
-				}
-			}
+			requeue(not_ready);
 			SPDLOG_WARN(
 				"nv_attach_impl: detach timeout waiting for {} patched kernel event(s)",
 				not_ready.size());
 			return;
 		}
-		{
-			std::lock_guard<std::mutex> guard(launch_event_mutex);
-			for (auto &kv : not_ready) {
-				auto it = pending_launch_events_by_stream.find(
-					kv.first);
-				if (it !=
-				    pending_launch_events_by_stream.end()) {
-					if (it->second)
-						cuEventDestroy(it->second);
-					it->second = kv.second;
-				} else {
-					pending_launch_events_by_stream.emplace(
-						kv.first, kv.second);
-				}
-			}
-		}
+		requeue(not_ready);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
 }
 
 void nv_attach_impl::clear_patched_state_for_next_session()
 {
-	// Clear session-scoped state so a new trace session can bind to a new
-	// shm/maps layout without stale GPU pointers.
 	std::vector<std::unique_ptr<fatbin_record>> old_records;
+	std::vector<std::pair<std::pair<CUcontext, CUstream>, CUevent>>
+		old_launch_events;
 	{
 		std::lock_guard<std::mutex> guard(late_bootstrap_mutex);
 		old_records.swap(fatbin_records);
+		late_bootstrap_generation = 0;
 		current_fatbin = nullptr;
 		symbol_address_to_fatbin.clear();
-		patch_cache.clear();
-		patched_probe_kernels.clear();
+		{
+			std::lock_guard<std::mutex> g(patch_cache_mutex);
+			patch_cache.clear();
+		}
 		{
 			std::lock_guard<std::mutex> g(cuda_symbol_map_mutex);
-			patched_kernel_by_name.clear();
+			patched_kernel_by_context.clear();
 			kernel_name_by_cufunction.clear();
 		}
 		{
 			std::lock_guard<std::mutex> g(
 				patched_global_cache_mutex);
-			patched_global_by_name.clear();
+			patched_global_by_context.clear();
 		}
-		if (module_pool)
-			module_pool->clear();
-		if (ptx_pool)
-			ptx_pool->clear();
+		{
+			std::lock_guard<std::mutex> g(ptx_cache_mutex);
+			if (ptx_pool)
+				ptx_pool->clear();
+		}
 		{
 			std::lock_guard<std::mutex> g(launch_event_mutex);
-			for (auto &kv : pending_launch_events_by_stream) {
-				if (kv.second)
-					cuEventDestroy(kv.second);
-			}
-			pending_launch_events_by_stream.clear();
+			for (const auto &entry : pending_launch_events)
+				old_launch_events.emplace_back(entry.first,
+							       entry.second);
+			pending_launch_events.clear();
 		}
 	}
+	for (const auto &entry : old_launch_events)
+		destroy_cuda_event(entry.first.first, entry.second);
 	// Let old_records destruct (cuModuleUnload) outside locks.
 	old_records.clear();
 }
@@ -1573,52 +1592,6 @@ void nv_attach_impl::clear_patched_state_for_next_session()
 bool nv_attach_impl::is_enabled() const noexcept
 {
 	return enabled.load(std::memory_order_acquire);
-}
-
-std::vector<std::pair<std::string, std::string>>
-find_unpatched_probe_kernels(const std::map<int, nv_attach_entry> &entries,
-			     const std::set<std::string> &patched_kernels)
-{
-	std::vector<std::pair<std::string, std::string>> result;
-	for (const auto &[_, entry] : entries) {
-		for (const auto &kernel : entry.kernels) {
-			if (!patched_kernels.contains(kernel))
-				result.emplace_back(entry.program_name,
-						    kernel);
-		}
-	}
-	return result;
-}
-
-std::vector<std::string> nv_attach_impl::collect_all_kernels_to_patch() const
-{
-	std::vector<std::string> kernels;
-	for (const auto &[_, entry] : hook_entries) {
-		for (const auto &k : entry.kernels) {
-			kernels.push_back(k);
-		}
-	}
-	std::sort(kernels.begin(), kernels.end());
-	kernels.erase(std::unique(kernels.begin(), kernels.end()),
-		      kernels.end());
-	return kernels;
-}
-
-static std::vector<std::string>
-collect_ptx_entry_functions(const std::map<std::string, std::string> &all_ptx)
-{
-	static const std::regex kernel_entry(
-		R"((?:\.visible\s+)?\.entry\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*\()");
-	std::set<std::string> entries;
-	for (const auto &[_, ptx] : all_ptx) {
-		for (std::sregex_iterator it(ptx.begin(), ptx.end(),
-					     kernel_entry),
-		     end;
-		     it != end; ++it) {
-			entries.insert((*it)[1].str());
-		}
-	}
-	return std::vector<std::string>(entries.begin(), entries.end());
 }
 
 void nv_attach_impl::build_host_symbol_cache_once()
@@ -1661,6 +1634,20 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 			if (!s.empty() && s[0] != '_')
 				s.insert(s.begin(), '_');
 		}
+		// nvcc registers file-local device variables by their source
+		// name, while ELF exposes the host placeholder as
+		// `_ZL<len><name>`.
+		if (s.rfind("_ZL", 0) == 0) {
+			size_t pos = 3;
+			size_t name_length = 0;
+			while (pos < s.size() && s[pos] >= '0' &&
+			       s[pos] <= '9') {
+				name_length = name_length * 10 + (s[pos] - '0');
+				pos++;
+			}
+			if (name_length != 0 && pos + name_length == s.size())
+				return s.substr(pos, name_length);
+		}
 		return s;
 	};
 
@@ -1682,39 +1669,6 @@ nv_attach_impl::resolve_host_function_symbol(void *addr)
 		    host_symbol_ranges, (std::uintptr_t)addr))
 		return normalize_cuda_stub(sym->name);
 	return std::nullopt;
-}
-
-void nv_attach_impl::prefill_patched_kernel_functions_from_loaded_fatbins()
-{
-	if (fatbin_records.empty())
-		return;
-
-	for (const auto &rec_uptr : fatbin_records) {
-		auto *rec = rec_uptr.get();
-		if (rec == nullptr)
-			continue;
-		auto kernels = collect_ptx_entry_functions(rec->original_ptx);
-		if (kernels.empty())
-			kernels = collect_all_kernels_to_patch();
-		if (kernels.empty())
-			continue;
-		for (const auto &ptx : rec->ptxs) {
-			for (const auto &kernel : kernels) {
-				CUfunction func = nullptr;
-				auto err = cuModuleGetFunction(
-					&func, ptx->module_ptr, kernel.c_str());
-				if (err == CUDA_SUCCESS && func != nullptr) {
-					record_patched_kernel_function(kernel,
-								       func);
-					record_original_cufunction_name(func,
-									kernel);
-					SPDLOG_DEBUG(
-						"Prefilled patched CUDA kernel {}",
-						kernel);
-				}
-			}
-		}
-	}
 }
 
 namespace
@@ -1817,126 +1771,157 @@ read_fatbin_bytes_from_wrapper(const __fatBinC_Wrapper_t &wrapper)
 {
 	return read_fatbin_bytes_from_ptr(wrapper.data);
 }
+
+static std::string
+fingerprint_ptx_set(const std::map<std::string, std::string> &ptxs)
+{
+	std::vector<std::string> digests;
+	digests.reserve(ptxs.size());
+	for (const auto &[file_name, ptx] : ptxs) {
+		(void)file_name;
+		digests.emplace_back(sha256(ptx.data(), ptx.size()));
+	}
+	std::sort(digests.begin(), digests.end());
+	std::string combined;
+	combined.reserve(digests.size() * 64);
+	for (const auto &digest : digests)
+		combined += digest;
+	return sha256(combined.data(), combined.size());
+}
 } // namespace
+
+std::vector<fatbin_record *> nv_attach_impl::active_fatbin_records()
+{
+	std::map<std::string, std::size_t> bootstrap_fingerprints;
+	if (late_bootstrap_generation != 0) {
+		for (const auto &record : fatbin_records) {
+			if (record->late_bootstrap_generation ==
+			    late_bootstrap_generation) {
+				bootstrap_fingerprints[fingerprint_ptx_set(
+					record->original_ptx)]++;
+			}
+		}
+	}
+
+	std::vector<fatbin_record *> active;
+	active.reserve(fatbin_records.size());
+	for (const auto &record : fatbin_records) {
+		if (record->late_bootstrap_generation != 0 &&
+		    record->late_bootstrap_generation !=
+			    late_bootstrap_generation) {
+			continue;
+		}
+		if (record->late_bootstrap_generation == 0) {
+			auto fingerprint =
+				fingerprint_ptx_set(record->original_ptx);
+			if (auto it = bootstrap_fingerprints.find(fingerprint);
+			    it != bootstrap_fingerprints.end() &&
+			    it->second != 0) {
+				it->second--;
+				continue;
+			}
+		}
+		active.emplace_back(record.get());
+	}
+	return active;
+}
 
 bool nv_attach_impl::bootstrap_existing_fatbins()
 {
 	SPDLOG_INFO("nv_attach_impl: late attach bootstrap scanning fatbins..");
 	auto modules = elf_introspect::list_loaded_modules();
-	std::size_t ingested = 0;
-	bool all_loaded = true;
+	const std::size_t generation = late_bootstrap_generation + 1;
+	std::vector<std::unique_ptr<fatbin_record>> new_records;
+	std::set<std::string> staged_entry_kernels;
+	auto stage_record = [&](std::map<std::string, std::string> &&ptxs) {
+		if (ptxs.empty())
+			return false;
+		for (const auto &name : collect_ptx_entry_functions(ptxs))
+			staged_entry_kernels.insert(name);
+		auto rec = std::make_unique<fatbin_record>();
+		rec->late_bootstrap_generation = generation;
+		rec->original_ptx = std::move(ptxs);
+		rec->ptx_pool = ptx_pool;
+		new_records.emplace_back(std::move(rec));
+		return true;
+	};
 
 	for (const auto &mod : modules) {
-		// CUDA binaries may expose fatbin bytes either directly in
-		// `.nv_fatbin` (raw fatbin header 0xBA55ED50...) or as a list
-		// of wrappers inside `.nvFatBinSegment` (magic 'FbC1').
-		if (auto sec = elf_introspect::find_section_in_memory(
-			    mod, ".nv_fatbin");
-		    sec) {
-			auto [sec_addr, sec_size] = *sec;
-			(void)sec_size;
-			if (auto bytes = read_fatbin_bytes_from_ptr(sec_addr);
-			    bytes) {
-				auto extracted_ptx =
-					extract_ptxs(std::move(*bytes));
-				if (!extracted_ptx.empty()) {
-					auto rec =
-						std::make_unique<fatbin_record>();
-					rec->original_ptx =
-						std::move(extracted_ptx);
-					rec->module_pool = module_pool;
-					rec->ptx_pool = ptx_pool;
-					rec->try_loading_ptxs(*this);
-					if (rec->ptx_loaded) {
-						fatbin_records.emplace_back(
-							std::move(rec));
-						ingested++;
-						SPDLOG_INFO(
-							"nv_attach_impl: ingested fatbin from .nv_fatbin in {}",
-							mod.path.c_str());
-					} else {
-						all_loaded = false;
-					}
-				}
-			}
-		}
-
+		std::vector<const __fatBinC_Wrapper_t *> wrappers;
 		if (auto sec = elf_introspect::find_section_in_memory(
 			    mod, ".nvFatBinSegment");
 		    sec) {
-			auto [sec_addr, sec_size] = *sec;
-			auto wrappers = elf_introspect::scan_fatbin_wrappers(
-				sec_addr, sec_size);
+			wrappers = elf_introspect::scan_fatbin_wrappers(
+				sec->first, sec->second);
 			if (!wrappers.empty()) {
 				SPDLOG_INFO(
 					"nv_attach_impl: found {} fatbin wrapper(s) in {}",
 					wrappers.size(), mod.path.c_str());
 			}
-			for (const auto *w : wrappers) {
-				if (w == nullptr)
-					continue;
-				auto bytes = read_fatbin_bytes_from_wrapper(*w);
-				if (!bytes)
-					continue;
-				auto extracted_ptx =
-					extract_ptxs(std::move(*bytes));
-				if (extracted_ptx.empty())
-					continue;
-
-				auto rec = std::make_unique<fatbin_record>();
-				rec->original_ptx = std::move(extracted_ptx);
-				rec->module_pool = module_pool;
-				rec->ptx_pool = ptx_pool;
-				rec->try_loading_ptxs(*this);
-				if (rec->ptx_loaded) {
-					fatbin_records.emplace_back(
-						std::move(rec));
-					ingested++;
-				} else {
-					all_loaded = false;
+		}
+		bool has_regular_wrapper = false;
+		for (const auto *w : wrappers) {
+			if (w == nullptr || w->version != FATBINC_VERSION)
+				continue;
+			has_regular_wrapper = true;
+			if (auto bytes = read_fatbin_bytes_from_wrapper(*w);
+			    bytes)
+				stage_record(extract_ptxs(std::move(*bytes)));
+		}
+		if (!has_regular_wrapper) {
+			if (auto sec = elf_introspect::find_section_in_memory(
+				    mod, ".nv_fatbin");
+			    sec) {
+				if (auto bytes = read_fatbin_bytes_from_ptr(
+					    sec->first);
+				    bytes && stage_record(extract_ptxs(
+						     std::move(*bytes)))) {
+					SPDLOG_INFO(
+						"nv_attach_impl: ingested fatbin from .nv_fatbin in {}",
+						mod.path.c_str());
 				}
 			}
 		}
 	}
 
-	// If ELF scanning didn't find any fatbin section but the user provided
-	// an external PTX directory (dynamic attach), still allow patching to
-	// proceed based solely on those PTX files.
-	if (ingested == 0) {
-		auto extracted_ptx = extract_ptxs({});
-		if (!extracted_ptx.empty()) {
-			auto rec = std::make_unique<fatbin_record>();
-			rec->original_ptx = std::move(extracted_ptx);
-			rec->module_pool = module_pool;
-			rec->ptx_pool = ptx_pool;
-			rec->try_loading_ptxs(*this);
-			if (rec->ptx_loaded) {
-				fatbin_records.emplace_back(std::move(rec));
-				ingested++;
-				SPDLOG_INFO(
-					"nv_attach_impl: ingested fatbin via external PTX directory fallback");
-			} else {
-				all_loaded = false;
-			}
+	if (new_records.empty() && stage_record(extract_ptxs({}))) {
+		SPDLOG_INFO(
+			"nv_attach_impl: ingested fatbin via external PTX directory fallback");
+	}
+	if (!new_records.empty()) {
+		fatbin_records.reserve(fatbin_records.size() +
+				       new_records.size());
+		for (auto &record : new_records)
+			fatbin_records.emplace_back(std::move(record));
+		{
+			std::lock_guard<std::mutex> guard(
+				cuda_symbol_map_mutex);
+			patched_kernel_by_context.clear();
+		}
+		{
+			std::lock_guard<std::mutex> guard(
+				patched_global_cache_mutex);
+			patched_global_by_context.clear();
+		}
+		late_bootstrap_generation = generation;
+		std::map<int, nv_attach_entry> entries_snapshot;
+		{
+			std::lock_guard<std::mutex> guard(hook_entries_mutex);
+			entries_snapshot = hook_entries;
+		}
+		for (const auto &[program, kernel] :
+		     find_unpatched_probe_kernels(entries_snapshot,
+						  staged_entry_kernels)) {
+			SPDLOG_WARN(
+				"nv_attach_impl: no PTX pass instrumented kernel {} (program {}) in the CUDA modules loaded so far (kernel not present, or the pass failed; see errors above); kernels loaded with cuModuleLoadData/cuModuleLoadDataEx/cuLibraryLoadData are not instrumented",
+				kernel, program);
 		}
 	}
 
 	SPDLOG_INFO(
 		"nv_attach_impl: late attach bootstrap ingested {} fatbin(s)",
-		ingested);
-	prefill_patched_kernel_functions_from_loaded_fatbins();
-	if (ingested == 0)
-		return all_loaded;
-	// A probe that no pass instrumented in the modules loaded so far does
-	// not fire for them. Kernels loaded through cuModuleLoadData,
-	// cuModuleLoadDataEx or cuLibraryLoadData are never seen here (#1117).
-	for (const auto &[program, kernel] : find_unpatched_probe_kernels(
-		     hook_entries, patched_probe_kernels)) {
-		SPDLOG_WARN(
-			"nv_attach_impl: no PTX pass instrumented kernel {} (program {}) in the CUDA modules loaded so far (kernel not present, or the pass failed; see errors above); kernels loaded with cuModuleLoadData/cuModuleLoadDataEx/cuLibraryLoadData are not instrumented",
-			kernel, program);
-	}
-	return all_loaded;
+		new_records.size());
+	return true;
 }
 
 void nv_attach_impl::bootstrap_existing_fatbins_once()
@@ -1947,16 +1932,20 @@ void nv_attach_impl::bootstrap_existing_fatbins_once()
 		return;
 	if (!map_basic_info.has_value() || map_basic_info->empty())
 		return;
-	if (hook_entries.empty())
-		return;
-
+	{
+		std::lock_guard<std::mutex> guard(hook_entries_mutex);
+		if (hook_entries.empty())
+			return;
+	}
 	std::lock_guard<std::mutex> guard(late_bootstrap_mutex);
 	if (late_bootstrap_done.load(std::memory_order_acquire))
 		return;
 	ensure_cuda_context_for_current_thread();
 	build_host_symbol_cache_once();
-	// Leave late_bootstrap_done clear when any candidate fatbin failed to
-	// load so a subsequent CUDA call or refresh retries bootstrap.
+	// bootstrap_existing_fatbins() stages every discoverable fatbin and
+	// returns true once the scan completes; per-context module loading
+	// happens lazily in hack_fatbin(), so mark bootstrap done after the
+	// scan finishes.
 	if (bootstrap_existing_fatbins())
 		late_bootstrap_done.store(true, std::memory_order_release);
 }
@@ -1985,6 +1974,20 @@ void nv_attach_impl::start_late_bootstrap_async()
 		this->late_bootstrap_started.store(false,
 						   std::memory_order_release);
 	}
+}
+
+std::vector<std::pair<std::string, std::string>>
+find_unpatched_probe_kernels(const std::map<int, nv_attach_entry> &entries,
+			     const std::set<std::string> &patched_kernels)
+{
+	std::vector<std::pair<std::string, std::string>> result;
+	for (const auto &[_, entry] : entries) {
+		for (const auto &kernel : entry.kernels) {
+			if (!patched_kernels.contains(kernel))
+				result.emplace_back(entry.program_name, kernel);
+		}
+	}
+	return result;
 }
 
 } // namespace bpftime::attach
