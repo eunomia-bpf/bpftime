@@ -7,7 +7,6 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
@@ -275,11 +274,11 @@ class bpf_map_handler {
 
 	void *get_gpu_map_extra_buffer() const;
 	uint64_t get_gpu_map_max_thread_count() const;
-	const prog_array_map_impl *try_get_prog_array_impl() const noexcept
+	const array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)
 			return nullptr;
-		return static_cast<const prog_array_map_impl *>(
+		return static_cast<const array_map_impl *>(
 			map_impl_ptr.get());
 	}
 };

@@ -1,5 +1,6 @@
 #include "unit-test/common_def.hpp"
-#include <bpf_map/userspace/map_in_maps.hpp>
+#include <bpf_map/userspace/array_map.hpp>
+#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -36,7 +37,7 @@ TEST_CASE("Map-in-map syscall lookup rejects empty slots and zero inner fd",
 	shm_cleanup cleanup(shm_name.c_str());
 	managed_shared_memory segment(create_only, shm_name.c_str(), 128 * 1024);
 
-	array_map_of_maps_impl arr(segment, 2);
+	array_map_impl arr(array_map_kind::MAP_OF_MAPS, segment, 2);
 	uint32_t key = 0, invalid_key = 2;
 	int inner_fd = 17, replacement = 23;
 	REQUIRE(arr.elem_lookup_userspace(&key) == nullptr);
