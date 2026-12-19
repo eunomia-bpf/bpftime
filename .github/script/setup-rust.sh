@@ -37,7 +37,9 @@ if ! command -v rustup >/dev/null 2>&1; then
 	else
 		wget -qO /tmp/rustup-init.sh https://sh.rustup.rs
 	fi
-	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+	# --no-modify-path keeps rustup from editing shell rc files (some runners
+	# make ~/.config/powershell read-only); PATH is exported below instead.
+	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none --no-modify-path
 	rm -f /tmp/rustup-init.sh
 fi
 
