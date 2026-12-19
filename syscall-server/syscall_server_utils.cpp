@@ -65,13 +65,13 @@ static syscall_server_startup_state &startup_state()
 }
 using namespace bpftime;
 namespace {
-// Probe a tracefs event id file through the next (non-interposed) libc
-// symbols. This translation unit belongs to the LD_PRELOADed syscall server,
-// whose open/openat/fopen handlers call resolve_redirected_path().
-// Opening the file with std::ifstream here re-enters those interposed handlers
-// and recurses until the stack is exhausted, so the real syscalls must be
-// resolved with RTLD_NEXT.
-bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
+// Probe a file through the next (non-interposed) libc symbols. This
+// translation unit belongs to the LD_PRELOADed syscall server, whose
+// open/openat/fopen handlers call resolve_redirected_path(). Opening a file
+// with std::ifstream here re-enters those interposed handlers and recurses
+// until the stack is exhausted, so the real syscalls must be resolved with
+// RTLD_NEXT. Returns the bytes read (never exceeding capacity), 0 on failure.
+size_t read_real_file_once(const char *path, char *buffer, size_t capacity)
 {
 	using openat_fn = int (*)(int, const char *, int, ...);
 	using read_fn = ssize_t (*)(int, void *, size_t);
@@ -82,16 +82,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	static close_fn next_close = (close_fn)dlsym(RTLD_NEXT, "close");
 	if (next_openat == nullptr || next_read == nullptr ||
 	    next_close == nullptr)
-		return false;
-	int fd = next_openat(AT_FDCWD, path_text.c_str(),
-			     O_RDONLY | O_CLOEXEC);
+		return 0;
+	int fd = next_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return false;
-	char buffer[32];
+		return 0;
 	size_t filled = 0;
-	while (filled < sizeof(buffer) - 1) {
+	while (filled < capacity) {
 		ssize_t n = next_read(fd, buffer + filled,
-				      sizeof(buffer) - 1 - filled);
+				      capacity - filled);
 		if (n > 0) {
 			filled += static_cast<size_t>(n);
 			continue;
@@ -102,6 +100,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 			break;
 	}
 	next_close(fd);
+	return filled;
+}
+
+bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
+{
+	char buffer[32];
+	size_t filled = read_real_file_once(path_text.c_str(), buffer,
+						 sizeof(buffer) - 1);
 	if (filled == 0)
 		return false;
 	buffer[filled] = '\0';
@@ -113,40 +119,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	return true;
 }
 
-// Whether the real /proc/kallsyms hides its addresses, read through
-// RTLD_NEXT for the same reason as read_real_tracepoint_id above. Only a
-// small sample is needed: one nonzero address means kptr_restrict does not
-// apply here, and the real file must then be served unchanged.
+// Whether the real /proc/kallsyms hides its addresses. Only a small sample is
+// needed: one nonzero address means kptr_restrict does not apply here, and the
+// real file must then be served unchanged.
 bool real_kallsyms_hides_addresses()
 {
-	using openat_fn = int (*)(int, const char *, int, ...);
-	using read_fn = ssize_t (*)(int, void *, size_t);
-	using close_fn = int (*)(int);
-	static openat_fn next_openat =
-		(openat_fn)dlsym(RTLD_NEXT, "openat");
-	static read_fn next_read = (read_fn)dlsym(RTLD_NEXT, "read");
-	static close_fn next_close = (close_fn)dlsym(RTLD_NEXT, "close");
-	if (next_openat == nullptr || next_read == nullptr ||
-	    next_close == nullptr)
-		return false;
-	int fd = next_openat(AT_FDCWD, "/proc/kallsyms", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return false;
 	char buffer[1024];
-	size_t filled = 0;
-	while (filled < sizeof(buffer)) {
-		ssize_t n = next_read(fd, buffer + filled,
-				      sizeof(buffer) - filled);
-		if (n > 0) {
-			filled += static_cast<size_t>(n);
-			continue;
-		}
-		if (n == 0)
-			break;
-		if (errno != EINTR)
-			break;
-	}
-	next_close(fd);
+	size_t filled = read_real_file_once("/proc/kallsyms", buffer,
+						 sizeof(buffer));
 	if (filled == 0)
 		return false;
 	return kallsyms_addresses_hidden(std::string_view(buffer, filled));
@@ -607,48 +587,44 @@ static int parse_uint_from_file(const char *file, const char *fmt)
 	return ret;
 }
 
-int determine_uprobe_perf_type()
+// Read a PMU type/format file when tracefs exposes it; rootless
+// environments without the file get the matching mocked fallback.
+static int determine_pmu_file_value(const std::string &file, int fallback,
+					    const char *scanf_fmt)
 {
 	std::error_code ec;
-	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uporbe type value {} for file {}",
-			     MOCKED_UPROBE_TYPE_VALUE, UPROBE_TYPE_FILE_NAME);
-		return MOCKED_UPROBE_TYPE_VALUE;
+	if (!std::filesystem::exists(file, ec) || ec) {
+		SPDLOG_DEBUG("Using mocked value {} for file {}", fallback,
+			     file);
+		return fallback;
 	}
-	return parse_uint_from_file(UPROBE_TYPE_FILE_NAME.c_str(), "%d\n");
+	return parse_uint_from_file(file.c_str(), scanf_fmt);
+}
+
+int determine_uprobe_perf_type()
+{
+	return determine_pmu_file_value(UPROBE_TYPE_FILE_NAME,
+					 MOCKED_UPROBE_TYPE_VALUE, "%d\n");
 }
 
 int determine_uprobe_retprobe_bit()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
-			     MOCKED_URETPROBE_BIT, URETPROBE_BIT_FILE_NAME);
-		return MOCKED_URETPROBE_BIT;
-	}
-	return parse_uint_from_file(URETPROBE_BIT_FILE_NAME.c_str(),
-				    "config:%d\n");
+	return determine_pmu_file_value(URETPROBE_BIT_FILE_NAME,
+					 MOCKED_URETPROBE_BIT,
+					 "config:%d\n");
 }
+
 int determine_kprobe_perf_type()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked kprobe type value {} for file {}",
-			     MOCKED_KPROBE_TYPE_VALUE, KPROBE_TYPE_FILE_NAME);
-		return MOCKED_KPROBE_TYPE_VALUE;
-	}
-	return parse_uint_from_file(KPROBE_TYPE_FILE_NAME.c_str(), "%d\n");
+	return determine_pmu_file_value(KPROBE_TYPE_FILE_NAME,
+					 MOCKED_KPROBE_TYPE_VALUE, "%d\n");
 }
+
 int determine_kprobe_retprobe_bit()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
-			     MOCKED_KRETPROBE_BIT, KRETPROBE_BIT_FILE_NAME);
-		return MOCKED_KRETPROBE_BIT;
-	}
-	return parse_uint_from_file(KRETPROBE_BIT_FILE_NAME.c_str(),
-				    "config:%d\n");
+	return determine_pmu_file_value(KRETPROBE_BIT_FILE_NAME,
+					 MOCKED_KRETPROBE_BIT,
+					 "config:%d\n");
 }
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path)
