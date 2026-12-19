@@ -144,7 +144,7 @@ perf_event_mmap_page &software_perf_event_buffer::get_header_ref()
 
 bool software_perf_event_buffer::has_data() const
 {
-	if (buf_ptr == nullptr || mmap_size() == 0)
+	if (!buf_ptr || mmap_size() == 0)
 		return false;
 	auto &ref = get_header_ref_const();
 	return smp_load_acquire_u64(&ref.data_tail) !=
@@ -155,7 +155,7 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 						     int *err_out)
 {
 	const size_t page_size = static_cast<size_t>(pagesize);
-	if (buf_ptr != nullptr && buf_size > page_size) {
+	if (buf_ptr && buf_size > page_size) {
 		if (buffer_size <= buf_size)
 			return buf_ptr.get();
 		// Never relocate a live mapped ring; doing so would invalidate
@@ -410,7 +410,7 @@ software_perf_event_data *
 bpf_perf_event_handler::try_get_software_perf_data() const
 {
 	const auto *ptr = std::get_if<software_perf_event_unique_ptr>(&data);
-	return ptr ? ptr->get().get() : nullptr;
+	return ptr ? ptr->get() : nullptr;
 }
 
 std::optional<void *>
