@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Provision the pinned Rust toolchain used to build the dependency-free
 # #![no_std] runtime crate (runtime/Cargo.toml -> libbpftime_runtime_rs.a).
 #
@@ -6,11 +6,12 @@
 # Linux CI containers do not, so bootstrap rustup only when it is missing. The
 # minimal profile keeps the download small; the crate has zero dependencies and
 # always builds with `cargo --offline`.
-#
+# Written for POSIX /bin/sh (the CI containers run steps with dash, which has no
+# `pipefail`); avoid bash-only syntax so `sh setup-rust.sh` works everywhere.
+set -eu
 # Cross-compilation jobs export BPFTIME_RUST_TARGETS (space-separated rustc
 # target triples, e.g. "riscv64gc-unknown-linux-gnu") so the matching std is
 # installed; the host target is always available from the toolchain itself.
-set -euo pipefail
 
 BPFTIME_RUST_VERSION="${BPFTIME_RUST_VERSION:-1.85.0}"
 
