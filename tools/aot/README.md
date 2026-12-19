@@ -82,7 +82,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/mall
 bpftime-aot compile
 ```
 
-Output: `do_count.o` (native ELF object)
+Each program produces a native ELF object such as `do_count.o`. Unnamed programs use `prog-<slot>.o`. If a name is already in use in this run, the compiler appends `-<slot>` before the extension until the name is unique.
 
 **Key advantage:** When compiling from shared memory, maps, global variables, and helper functions are already relocated, making the compiled code ready for integration.
 
