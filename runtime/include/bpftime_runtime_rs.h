@@ -20,10 +20,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
-#endif
 /* ==== LPM trie maps (runtime/src/lpm_trie.rs) ==== */
 #endif
 
@@ -60,7 +60,6 @@ int32_t bpftime_lpm_trie_get_next_key(void *base, const void *key,
 uint64_t bpftime_lpm_trie_entry_count(const void *base);
 
 /* ==== BPF ring buffer and software perf-event rings (runtime/src/ringbuf.rs) ==== */
-#endif
 
 /* BPF ring buffer (BPF_MAP_TYPE_RINGBUF) */
 
@@ -107,7 +106,6 @@ int32_t bpftime_rs_perf_ring_append_lost(uint64_t *data_head,
 					 uint64_t lost);
 
 /* ==== Array, per-CPU array and prog (i32) array maps (runtime/src/array_map.rs) ==== */
-#endif
 
 /* BPF_MAP_TYPE_ARRAY / BPF_MAP_TYPE_ARRAY_OF_MAPS flat byte array. */
 uint64_t bpftime_runtime_rs_array_required_bytes(uint32_t value_size,
@@ -160,7 +158,6 @@ int32_t bpftime_runtime_rs_i32_next_key(uint32_t max_entries, const void *key,
 				     void *next_key);
 
 /* ==== Lock-free hash, LRU and per-CPU hash maps (runtime/src/hash_map.rs) ==== */
-#endif
 
 struct bpftime_rs_evict_victim {
 	uint32_t stripe;
@@ -198,7 +195,6 @@ size_t bpftime_rs_hash_next_prime(size_t n);
 uint64_t bpftime_rs_hash_hash(const void *key, size_t key_size);
 
 /* ==== Queue, stack, bloom filter and stack-trace maps (runtime/src/misc_maps.rs) ==== */
-#endif
 
 /* BPF_MAP_TYPE_QUEUE (is_stack=0) and BPF_MAP_TYPE_STACK (is_stack=1) */
 typedef struct bpftime_rs_queue_stack_map {
@@ -276,7 +272,6 @@ int64_t bpftime_rs_stacktrace_next_key(bpftime_rs_stack_trace_map *h,
 				       uint32_t *next_key);
 
 /* ==== Flat shared-memory regions and control state (runtime/src/shm_region.rs, ctrl_state.rs) ==== */
-#endif
 
 /* Fixed on-the-wire constants; keep in sync with ctrl_state.rs. */
 #define BPFTIME_RS_CTRL_NAME_LEN 64
@@ -396,7 +391,6 @@ int bpftime_rs_region_unmap(uint8_t *map_ptr, size_t len);
 int bpftime_rs_region_unlink(const char *name);
 
 /* ==== Pure BPF program helper core (runtime/src/helpers.rs) ==== */
-#endif
 
 /* ---- shared-memory raw-pointer atomics (src/shm_atomic.rs) ------------- */
 void bpftime_rs_atomic_load_bytes(const uint8_t *src, uint8_t *dst,

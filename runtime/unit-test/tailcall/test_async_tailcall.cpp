@@ -97,7 +97,7 @@ struct shm_fixture {
 	}
 };
 
-static int make_map(bpf_map_type t, uint32_t ks, uint32_t vs, uint32_t me, const char *nm)
+static int make_map(bpftime::bpf_map_type t, uint32_t ks, uint32_t vs, uint32_t me, const char *nm)
 {
 	return bpftime_maps_create(-1, nm, bpf_map_attr{ .type = (int)t, .key_size = ks, .value_size = vs, .max_ents = me });
 }
@@ -105,7 +105,7 @@ static int make_map(bpf_map_type t, uint32_t ks, uint32_t vs, uint32_t me, const
 static int add_prog(const std::vector<ebpf_inst> &ins, const char *nm)
 {
 	return bpftime_progs_create(-1, ins.data(), ins.size(), nm,
-				    (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+				    (int)bpftime::bpf_prog_type::BPF_PROG_TYPE_KPROBE);
 }
 
 static void put_pa(int pa_fd, uint32_t idx, int32_t pfd)
@@ -220,9 +220,9 @@ TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
 
 	// nth=2: hop 1 stays sync, hop 2 offloads; transitive PROG_ARRAY invalidation restores sync.
 	shm_fixture fx2("*:2");
-	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
-	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
-	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+	int pc = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int out = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
+	int pa = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
 	std::vector<ebpf_inst> h1i;
 	emit_tail_call(h1i, pa, 2);
 	int fd0 = add_prog(mk_stage0_prog(pc, pa, 1), "s0");
@@ -258,11 +258,11 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
 	REQUIRE(ring != nullptr);
 
-	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
-	int sync_pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "sync_pc");
-	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "out");
-	int meta = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "meta");
-	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+	int pc = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int sync_pc = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "sync_pc");
+	int out = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "out");
+	int meta = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "meta");
+	int pa = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
 
 	std::vector<ebpf_inst> s0_meta;
 	emit_tail_call(s0_meta, pa, 1);
@@ -353,8 +353,8 @@ TEST_CASE("async tail_call keeps unmatched tail-call PERCPU_ARRAY visible to use
 	  "[async_tailcall][tailcall]")
 {
 	shm_fixture fx("stage1:1", "16", "4096");
-	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_unm");
-	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 4, "pa_unm");
+	int pc = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_unm");
+	int pa = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 4, "pa_unm");
 	std::vector<ebpf_inst> s0 = { insn(0xbf, 6, 1, 0, 0) };
 	emit_lookup(s0, pc, 0);
 	s0.insert(s0.end(), { insn(0x15, 0, 0, 2, 0), insn(0x79, 3, 0, 0, 0),
@@ -384,10 +384,10 @@ TEST_CASE("async exec :0 entry offload, auto 0B stack skip, PERCPU visibility, a
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
 	REQUIRE(ring != nullptr);
 
-	int meta = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "m_ent");
-	int cnt = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 2, "c_ent");
-	int pc_async = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_async");
-	int pc_sync = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_sync");
+	int meta = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "m_ent");
+	int cnt = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 2, "c_ent");
+	int pc_async = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_async");
+	int pc_sync = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc_sync");
 
 	std::vector<ebpf_inst> cprog;
 	emit_lookup(cprog, cnt, 0);
@@ -455,9 +455,9 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
 	REQUIRE(ring != nullptr);
 
-	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
-	int out = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
-	int pa = make_map(bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
+	int pc = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
+	int out = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 4, "out");
+	int pa = make_map(bpftime::bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 8, "pa");
 	int fd0 = add_prog(mk_stage0_prog(pc, pa, 0), "s0");
 	int fd1 = add_prog(mk_stage1_prog(pc, out), "s1");
 	put_pa(pa, 0, fd1);

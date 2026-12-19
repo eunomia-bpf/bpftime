@@ -36,7 +36,7 @@ struct lru_map_fixture {
 				MAP_FD,
 				bpf_map_handler(
 					MAP_FD,
-					(int)bpf_map_type::BPF_MAP_TYPE_LRU_HASH,
+					(int)bpftime::bpf_map_type::BPF_MAP_TYPE_LRU_HASH,
 					sizeof(uint32_t), sizeof(uint64_t), 16,
 					0, "robust_lru", segment),
 				segment) == MAP_FD);
@@ -89,14 +89,14 @@ TEST_CASE("LRU_HASH helper and syscall ops avoid the global map_lock like HASH",
 	release.store(true, std::memory_order_release);
 	holder.join();
 
-	bpf_map_handler hmap(2, (int)bpf_map_type::BPF_MAP_TYPE_HASH, 4, 8, 64,
+	bpf_map_handler hmap(2, (int)bpftime::bpf_map_type::BPF_MAP_TYPE_HASH, 4, 8, 64,
 			     0, "hmap", fx.segment);
-	bpf_map_handler pcpu(3, (int)bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH, 4,
+	bpf_map_handler pcpu(3, (int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH, 4,
 			     8, 64, 0, "pcpu", fx.segment);
-	bpf_map_handler perf(4, (int)bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+	bpf_map_handler perf(4, (int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY,
 			     4, 4, 8, 0, "perf", fx.segment);
 	bpf_map_attr ba{};
-	ba.type = (int)bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER;
+	ba.type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER;
 	ba.value_size = 8;
 	ba.max_ents = 32;
 	ba.map_extra = 3;
@@ -144,7 +144,7 @@ TEST_CASE("LRU_HASH helper and syscall ops avoid the global map_lock like HASH",
 	auto *qmgr = qseg.construct<handler_manager>("queue_lock_manager")(
 		qseg, MIN_MAX_FD_COUNT);
 	constexpr int qfd = 6, dupfd = 7;
-	bpf_map_attr qattr{ .type = (int)bpf_map_type::BPF_MAP_TYPE_QUEUE,
+	bpf_map_attr qattr{ .type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_QUEUE,
 			    .value_size = sizeof(uint64_t),
 			    .max_ents = 64 };
 	REQUIRE(qmgr->set_handler(qfd, bpf_map_handler(qfd, "rq", qseg, qattr),

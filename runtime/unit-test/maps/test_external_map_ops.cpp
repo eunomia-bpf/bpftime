@@ -134,11 +134,11 @@ TEST_CASE(
 		.get_map_thread_count = get_fake_map_thread_count,
 	};
 	REQUIRE(bpftime_register_map_ops(
-			(int)bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP,
+			(int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP,
 			&gpu_ops) == 0);
 
 	bpf_map_attr device_attr{};
-	device_attr.type = (int)bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
+	device_attr.type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
 	device_attr.key_size = 4;
 	device_attr.value_size = value_size;
 	device_attr.max_ents = 1024;
@@ -157,7 +157,7 @@ TEST_CASE(
 	// attribute as its fallback instead of calling a null ops slot.
 	bpf_map_attr host_attr{};
 	host_attr.type =
-		(int)bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP;
+		(int)bpftime::bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP;
 	host_attr.key_size = 4;
 	host_attr.value_size = value_size;
 	host_attr.max_ents = 1024;

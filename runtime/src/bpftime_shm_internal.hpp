@@ -602,12 +602,6 @@ public:
 	{
 		return segment.get_size();
 	}
-	// Segment used by attach-side map backends (e.g. the GPU maps under
-	// attach/nv_attach_impl) to construct their shared-memory objects.
-	boost::interprocess::managed_shared_memory &get_managed_segment()
-	{
-		return segment;
-	}
 	~bpftime_shm();
 };
 

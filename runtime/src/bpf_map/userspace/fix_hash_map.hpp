@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <linux/bpf.h>
 
 namespace bpftime
 {
@@ -195,7 +194,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 
 	bool elem_update(const void *k, const void *v)
 	{
-		return upsert(k, v, BPF_ANY, true, 0, _value_size) == 0;
+		return upsert(k, v, bpf_map_flags::BPF_ANY, true, 0, _value_size) == 0;
 	}
 	bool elem_delete(const void *k)
 	{
@@ -234,8 +233,8 @@ template <bool Lru> class basic_hash_map_impl {
 	long elem_update(const void *key, const void *value, uint64_t flags,
 			 bool from_syscall = true)
 	{
-		if (flags != BPF_ANY && flags != BPF_EXIST &&
-		    flags != BPF_NOEXIST)
+		if (flags != bpf_map_flags::BPF_ANY && flags != bpf_map_flags::BPF_EXIST &&
+		    flags != bpf_map_flags::BPF_NOEXIST)
 			return -EINVAL;
 		return map_impl.upsert(key, value, flags, from_syscall, 0,
 				       _value_size);

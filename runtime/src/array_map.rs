@@ -181,7 +181,11 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
         }
         core::ptr::null_mut()
     };
-    if data.is_null() || key.is_null() { return fail(-ENOENT as i32); }
+    // Match the C++ facade ordering exactly: a null key is -ENOENT, while a
+    // cpu outside the slot table (including a zero-slot map, whose backing
+    // vector is empty) is -EINVAL. The data pointer is only dereferenced
+    // afterwards via percpu_slot, which itself reports -EINVAL when absent.
+    if key.is_null() { return fail(-ENOENT as i32); }
     if cpu < 0 || (cpu as u32) >= slot_count { return fail(-EINVAL as i32); }
     let index = unsafe { read_key(key) };
     if index >= max_entries { return fail(-ENOENT as i32); }

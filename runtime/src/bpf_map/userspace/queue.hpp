@@ -5,7 +5,6 @@
 #include <bpf_map/map_common_def.hpp>
 #include <bpftime_runtime_rs.h>
 #include <robust_shm_mutex.hpp>
-#include "linux/bpf.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -95,7 +94,7 @@ template <bool IsStack> class queue_stack_map_impl {
 			   bool blocking = true)
 	{
 		if (value == nullptr || _value_size == 0 || _max_entries == 0 ||
-		    (flags != BPF_ANY && flags != BPF_EXIST))
+		    (flags != bpf_map_flags::BPF_ANY && flags != bpf_map_flags::BPF_EXIST))
 			return -EINVAL;
 		return with_robust_shm_lock(
 			true, blocking, lock, [&]() -> long {

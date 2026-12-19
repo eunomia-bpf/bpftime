@@ -704,8 +704,6 @@ bpf_map_handler::try_get_stack_trace_map_impl() const
 		return {};
 	return static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
 }
- 
-}
 
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 {

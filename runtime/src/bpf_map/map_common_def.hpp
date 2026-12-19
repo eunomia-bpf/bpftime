@@ -23,6 +23,16 @@ using uint64_vec_allocator = boost::interprocess::allocator<
 	uint64_t, boost::interprocess::managed_shared_memory::segment_manager>;
 using uint64_vec = boost::interprocess::vector<uint64_t, uint64_vec_allocator>;
 
+// BPF map update flags (UAPI values from linux/bpf.h). Kept in a nested
+// namespace so the userspace map facades need not include <linux/bpf.h>
+// (whose global C `enum bpf_map_type` collides with bpftime's scoped enum in
+// `using namespace` translation units) and so these names never collide with
+// the kernel header's global BPF_* enumerators either.
+namespace bpf_map_flags {
+constexpr uint64_t BPF_ANY = 0;
+constexpr uint64_t BPF_NOEXIST = 1;
+constexpr uint64_t BPF_EXIST = 2;
+} // namespace bpf_map_flags
 template <class T, class F>
 static inline T ensure_on_current_cpu(F &&func)
 {
