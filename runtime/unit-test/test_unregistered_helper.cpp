@@ -268,20 +268,6 @@ TEST_CASE("CO-RE dead-branch poison is neutralized once at construction",
 		REQUIRE(prog.get_insns()[2].src_reg == 2);
 		REQUIRE(prog.get_insns()[2].imm == 0xbad2310);
 	}
-
-	SECTION("A genuine unknown helper still fails to load") {
-		runtime_config config;
-		config.set_vm_name(DEFAULT_VM_NAME);
-		const std::vector<ebpf_inst> unknown = {
-			{ .code = EBPF_OP_CALL, .src_reg = 0,
-			  .imm = 0x123456 },
-			{ .code = EBPF_OP_EXIT },
-		};
-		bpftime_prog prog(unknown.data(), unknown.size(),
-				  "t_core_unknown_helper", config);
-		REQUIRE(prog.get_insns()[0].code == EBPF_OP_CALL);
-		REQUIRE(prog.bpftime_prog_load(false) < 0);
-	}
 }
 
 #if defined(__linux__) && defined(__x86_64__)

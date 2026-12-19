@@ -83,10 +83,15 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 {
 	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
 	insns.assign(insn, insn + insn_cnt);
-	// libbpf and cilium/ebpf emit a poisoned helper call (0xbad2310) in
-	// the unreachable branch of a CO-RE relocation. The kernel verifier
-	// removes the branch, so neutralize it exactly once at construction
-	// before any VM backend or audit ever sees the instruction stream.
+	// libbpf and cilium/ebpf emit a poisoned helper call (0xbad2310) at
+	// every instruction whose CO-RE relocation failed. In a guarded
+	// bpf_core_field_exists() branch the poison is unreachable and the
+	// kernel verifier never validates it; when it is reachable, the
+	// kernel rejects the program instead. Neither loader here does
+	// reachability analysis, so rewrite the poison to an exit once at
+	// construction, before any VM backend or audit sees the stream. A
+	// reachable poison then returns early with an unspecified r0, and
+	// the warning below keeps that failed relocation visible.
 	constexpr int32_t BPF_CORE_POISON_INSN_IMM = 0xbad2310;
 	for (size_t i = 0; i < insns.size(); ++i) {
 		if (insns[i].code == 0x18) { // LDDW: next slot is data, not code
@@ -94,8 +99,12 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			continue;
 		}
 		if (insns[i].code == 0x85 && insns[i].src_reg == 0 &&
-		    insns[i].imm == BPF_CORE_POISON_INSN_IMM)
+		    insns[i].imm == BPF_CORE_POISON_INSN_IMM) {
+			SPDLOG_WARN(
+				"Program {} rewrites a CO-RE poison call to exit at PC {}; a reachable poison means a failed relocation and the program returns early with an unspecified r0",
+				name, i);
 			insns[i] = ebpf_inst{ 0x95, 0, 0, 0, 0 }; // EBPF_OP_EXIT
+		}
 	}
 	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
 	std::string vm_name_str = (std::string)vm_name;
