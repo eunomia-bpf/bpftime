@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -49,6 +50,7 @@ pid_t wait_child(pid_t pid, int *status, int flags = 0) noexcept
 struct ElfInfo {
 	dev_t dev = 0;
 	ino_t ino = 0;
+	std::string path;
 	uint64_t entry = 0, first_page = UINT64_MAX, sym = 0;
 	bool has_interp = false;
 	std::vector<GElf_Phdr> loads;
@@ -69,7 +71,15 @@ const char *load_elf(const char *path, const char *sym_name, ElfInfo &out)
 	    (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
 	    elf_getphdrnum(elf, &phnum) != 0)
 		return done("unsupported ELF");
-	out = { st.st_dev, st.st_ino, eh.e_entry, UINT64_MAX };
+	out.dev = st.st_dev;
+	out.ino = st.st_ino;
+	out.entry = eh.e_entry;
+	// Keep the canonical path so mappings can be matched by name when an
+	// overlay filesystem reports a different device in stat and maps.
+	if (char *real = realpath(path, nullptr)) {
+		out.path = real;
+		free(real);
+	}
 	const uint64_t fsz = st.st_size, pg = getpagesize();
 	for (size_t i = 0; i < phnum; ++i) {
 		GElf_Phdr ph{};
@@ -114,6 +124,7 @@ struct Region {
 	unsigned long long start, end, off, ino;
 	dev_t dev;
 	char perm[5];
+	std::string path;
 	bool has(uint64_t a, size_t n) const { return a >= start && a < end && n <= end - a; }
 };
 
@@ -130,6 +141,8 @@ bool read_maps(pid_t pid, std::vector<Region> &out)
 		    r.start >= r.end)
 			return false;
 		r.dev = makedev(maj, min);
+		if (size_t p = line.find('/'); p != std::string::npos)
+			r.path = line.substr(p);
 		out.push_back(r);
 	}
 	return true;
@@ -141,7 +154,15 @@ uint64_t resolve(const std::vector<Region> &maps, const ElfInfo &img,
 		 uint64_t val, size_t sz, size_t perm)
 {
 	const uint64_t pg = getpagesize();
-	auto same = [&](const Region &r) { return r.ino == img.ino && r.dev == img.dev; };
+	auto same = [&](const Region &r) {
+		if (r.ino != img.ino)
+			return false;
+		// An overlay filesystem can expose the upper device in stat and
+		// the lower device in /proc/pid/maps; match by canonical path
+		// and inode in that case.
+		return r.dev == img.dev ||
+		       (!r.path.empty() && r.path == img.path);
+	};
 	for (const auto &base : maps) {
 		if (base.off || !same(base) || base.start < img.first_page) continue;
 		const uint64_t bias = base.start - img.first_page;
@@ -202,8 +223,12 @@ struct Launch {
 		if (orig_valid) {
 			user_regs_struct r{};
 			ok &= pt(PTRACE_SETREGS, pid, 0, &orig) == 0 &&
-			      pt(PTRACE_GETREGS, pid, 0, &r) == 0 &&
-			      memcmp(&r, &orig, sizeof(orig)) == 0;
+			      pt(PTRACE_GETREGS, pid, 0, &r) == 0;
+			// EFLAGS bit 1 is hardwired to 1 and the kernel sets
+			// it on PTRACE_SETREGS, so it does not round-trip.
+			constexpr unsigned long fixed = 1UL << 1;
+			r.eflags = (r.eflags & ~fixed) | (orig.eflags & fixed);
+			ok &= memcmp(&r, &orig, sizeof(orig)) == 0;
 		}
 		ok &= pt(PTRACE_DETACH, pid, 0, (void *)(intptr_t)pending_sig) == 0;
 		stopped = false;
