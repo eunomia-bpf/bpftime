@@ -50,6 +50,28 @@ ubpf_x86_jit_unsafe_fetch_into_r0(const struct ebpf_inst *insn, size_t cnt)
 }
 #endif
 
+// ubpf_set_instruction_limit() only bounds ubpf_exec(); both pinned uBPF
+// JIT backends emit each jump without any limit check, so a backward jump
+// runs forever in native code. The interpreter is always bounded, so such
+// programs must be steered away from the JIT. CALL, EXIT and the indirect
+// CALLX do not use the jump offset.
+static bool
+ebpf_program_has_backward_jump(const struct ebpf_inst *insn, size_t cnt)
+{
+	for (size_t i = 0; i < cnt; i++) {
+		const struct ebpf_inst &in = insn[i];
+		const uint8_t cls = in.code & EBPF_CLS_MASK;
+		if (cls != EBPF_CLS_JMP && cls != EBPF_CLS_JMP32)
+			continue;
+		const uint8_t op = in.code & EBPF_JMP_OP_MASK;
+		if (op == EBPF_MODE_CALL || op == EBPF_MODE_EXIT)
+			continue;
+		if (in.off < 0)
+			return true;
+	}
+	return false;
+}
+
 #include <spdlog/spdlog.h>
 #include <cstdio>
 
@@ -221,12 +243,21 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// GPU programs never reach the jitted fn (execute returns -EINVAL,
 	// signal exec returns -ENOTSUP); keep the guard to avoid compiling them.
 	if (jit && !is_cuda() && !is_rocm()) {
-#if defined(__x86_64__)
-		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
-		// handles r0 atomics correctly, so do not change its path.
 		const char *cur_vm_name =
 			bpftime::bpftime_get_runtime_config()
 				.get_vm_name();
+		if (std::string(cur_vm_name) == "ubpf" &&
+		    ebpf_program_has_backward_jump(insns.data(),
+						    insns.size())) {
+			// The uBPF JIT ignores ubpf_set_instruction_limit(),
+			// so native code containing a backward jump never
+			// terminates. Keep the bounded interpreter instead.
+			SPDLOG_WARN("uBPF JIT has no instruction limit; running backward-jump program in the bounded interpreter instead");
+			jitted = false;
+		} else
+#if defined(__x86_64__)
+		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
+		// handles r0 atomics correctly, so do not change its path.
 		if (std::string(cur_vm_name) == "ubpf" &&
 		    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(),
 							      insns.size())) {
@@ -398,6 +429,15 @@ int bpftime_prog::prepare_for_signal_execution()
 				     name, inst.imm);
 			return -ENOTSUP;
 		}
+	}
+	// A trap callback must run as native code through the uBPF JIT, which
+	// has no instruction limit. Reject programs containing a backward
+	// jump rather than emitting an endless native loop in the signal
+	// admission path. Applies to both uBPF JIT architectures.
+	if (strcmp(backend, "ubpf") == 0 &&
+	    ebpf_program_has_backward_jump(insns.data(), insns.size())) {
+		SPDLOG_WARN("Rejecting trap attach: uBPF JIT has no instruction limit for a backward jump");
+		return -ENOTSUP;
 	}
 #if defined(__x86_64__)
 	// The uBPF x86 JIT corrupts RAX when a fetch-ALU atomic uses r0 as
