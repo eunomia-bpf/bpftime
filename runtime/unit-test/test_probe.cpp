@@ -9,6 +9,7 @@
 #include "bpftime_config.hpp"
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
+#include "bpftime_shm.hpp"
 #include <algorithm>
 #include "catch2/catch_test_macros.hpp"
 #include "spdlog/spdlog.h"
@@ -353,30 +354,31 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		const std::string text = std::to_string(offset);
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
 		bpftime::reload_agent_bootstrap_config_from_env();
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr || malloc_usable_size(task) < expected ||
-		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
+		const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
+		if (task != bpftime::SYNTHETIC_CURRENT_TASK_ADDR)
 			_exit(1);
 		void *observed = nullptr;
-		memcpy(&observed, task + offset, sizeof(observed));
-		if (observed != __builtin_thread_pointer())
+		if (bpftime_probe_read(reinterpret_cast<uint64_t>(&observed), sizeof(observed), task + offset, 0, 0) != 0)
 			_exit(2);
-		// Check a late byte before the thread-pointer slot, beyond the old
-		// 4 KiB buffer, while earlier identity fields carry live values.
-		if (task[offset - 1] != 0)
+		if (observed != __builtin_thread_pointer())
 			_exit(3);
-		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
+		uint8_t earlier = 1;
+		if (bpftime_probe_read(reinterpret_cast<uint64_t>(&earlier), sizeof(earlier), task + offset - 1, 0, 0) != 0 ||
+		    earlier != 0)
 			_exit(4);
+		if (bpftime_get_current_task(0, 0, 0, 0, 0) != task)
+			_exit(5);
 		bool separate = false;
 		std::thread worker([&] {
-			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
 			void *tp = nullptr;
-			if (other && malloc_usable_size(other) >= expected)
-				memcpy(&tp, other + offset, sizeof(tp));
-			separate = other != task && tp == __builtin_thread_pointer();
+			const uint64_t other = bpftime_get_current_task(0, 0, 0, 0, 0);
+			if (other != task ||
+			    bpftime_probe_read(reinterpret_cast<uint64_t>(&tp), sizeof(tp), other + offset, 0, 0) != 0)
+				return;
+			separate = tp == __builtin_thread_pointer();
 		});
 		worker.join();
-		_exit(separate ? 0 : 5);
+		_exit(separate ? 0 : 6);
 	}
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
@@ -394,17 +396,18 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	if (child == 0) {
 		task_test_no_btf = no_btf;
 		unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr)
+		const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
+		if (task != bpftime::SYNTHETIC_CURRENT_TASK_ADDR)
 			_exit(1);
-		const size_t size = malloc_usable_size(task);
 		void *const tp = __builtin_thread_pointer();
 		int slots = 0;
 		size_t slot_offset = SIZE_MAX;
-		for (size_t i = 0; i + sizeof(tp) <= size;
+		// Scan the served window via probe read; backing may end before 64 KiB.
+		for (size_t i = 0; i + sizeof(tp) <= bpftime::SYNTHETIC_CURRENT_TASK_SIZE;
 		     i += sizeof(tp)) {
 			void *value = nullptr;
-			memcpy(&value, task + i, sizeof(value));
+			if (bpftime_probe_read(reinterpret_cast<uint64_t>(&value), sizeof(value), task + i, 0, 0) != 0)
+				break;
 			if (value == tp) {
 				slots++;
 				slot_offset = i;
@@ -423,6 +426,29 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+extern "C" uint64_t bpftime_get_current_task_btf(uint64_t, uint64_t, uint64_t,
+	uint64_t, uint64_t);
+
+TEST_CASE("Synthetic task window serves string reads and BTF task loads")
+{
+	const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
+	REQUIRE(task == bpftime::SYNTHETIC_CURRENT_TASK_ADDR);
+	const uint64_t slot = task + bpftime_get_current_task_tpbase_offset();
+	char raw[8] = {}, str[8];
+	REQUIRE(bpftime_probe_read(reinterpret_cast<uint64_t>(raw), sizeof(raw), slot, 0, 0) == 0);
+	const size_t len = strnlen(raw, sizeof(raw) - 1);
+	memset(str, 'x', sizeof(str));
+	REQUIRE(bpf_probe_read_str(reinterpret_cast<uint64_t>(str), sizeof(str), slot, 0, 0) == (int64_t)len + 1);
+	REQUIRE((memcmp(str, raw, len) == 0 && str[len] == '\0'));
+	// Zero-filled entry stack is an empty string.
+	REQUIRE(bpf_probe_read_str(reinterpret_cast<uint64_t>(str), sizeof(str), bpftime::SYNTHETIC_TASK_STACK_ADDR, 0, 0) == 1);
+	REQUIRE(str[0] == '\0');
+	// BTF task pointers are loaded directly, so they must be host-mapped.
+	const auto *btf_task = reinterpret_cast<const char *>(bpftime_get_current_task_btf(0, 0, 0, 0, 0));
+	REQUIRE(btf_task != nullptr);
+	REQUIRE(memcmp(btf_task + (slot - task), raw, sizeof(raw)) == 0);
 }
 
 TEST_CASE("Task identity fields match the cached helper across threads and fork", "[task-identity]")
@@ -458,12 +484,11 @@ TEST_CASE("Task identity fields match the cached helper across threads and fork"
 		return bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
 	};
 	auto from_task = [&] {
-		auto *task = reinterpret_cast<const uint8_t *>(
-			bpftime_get_current_task(0, 0, 0, 0, 0));
+		const uint64_t task = bpftime_get_current_task(0, 0, 0, 0, 0);
 		uint32_t tid = 0, tgid = 0;
-		if (task) {
-			memcpy(&tid, task + offsets[0], sizeof(tid));
-			memcpy(&tgid, task + offsets[1], sizeof(tgid));
+		if (task == bpftime::SYNTHETIC_CURRENT_TASK_ADDR) {
+			bpftime_probe_read(reinterpret_cast<uint64_t>(&tid), sizeof(tid), task + offsets[0], 0, 0);
+			bpftime_probe_read(reinterpret_cast<uint64_t>(&tgid), sizeof(tgid), task + offsets[1], 0, 0);
 		}
 		return (uint64_t(tgid) << 32) | tid;
 	};

@@ -268,14 +268,19 @@ shared libraries to `getcpu@GLIBC_2.29` and returns zero on failure.
 
 ## Synthetic task helpers
 
-`bpf_get_current_task` and `bpf_get_current_task_btf` return a zero-filled,
-per-thread userspace allocation, not a kernel task snapshot. The first call
-reads the host BTF at `/sys/kernel/btf/vmlinux` to size it for `task_struct`;
-without usable BTF, it reserves 64 KiB per calling thread, several times the
-size of current kernel task structures. This one-time BTF read and allocation
-can add latency to the first helper call. Storage is released at thread exit.
-`BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` optionally writes the userspace thread
-pointer at a byte offset, provided the whole pointer fits in that storage.
+`bpf_get_current_task` returns one fixed unmappable canonical address,
+`SYNTHETIC_CURRENT_TASK_ADDR`, never a host pointer; programs read its backing
+bytes through `bpf_probe_read_kernel()`. `bpf_get_current_task_btf` instead
+returns the host-mapped base of that same per-thread window, because the
+`PTR_TO_BTF_ID` result is dereferenced with direct loads rather than probe
+reads. The window holds the synthetic `task_struct` bytes (host-BTF sized or
+64 KiB, with live `pid`/`tgid` and the thread/entry-stack pointers at their
+BTF slots), a zero-filled entry stack whose entry `pt_regs` sits at
+`SYNTHETIC_PTREGS_OFFSET`, and read-only tpbase instruction stubs; reads
+crossing a window boundary return `-EFAULT`. The first call reads host BTF
+and allocates the per-thread storage, released at thread exit.
+`BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` optionally overrides the
+thread-pointer byte offset, provided the whole pointer fits in the storage.
 `bpf_seq_write` is registered but returns `-EOPNOTSUPP` in userspace.
 
 ## Host memory access safety (probe read/write backends)

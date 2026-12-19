@@ -6,33 +6,26 @@
  * /proc/kallsyms reports every address as zero, which makes strict parsers
  * (e.g. the OpenTelemetry eBPF profiler's NewSymbolizer) fail with an
  * ErrSymbolPermissions-style error before any eBPF program is loaded.
- *
  * The real kernel addresses are never dereferenced under bpftime:
- *  - bpf_get_current_task() returns a synthetic per-thread task buffer,
- *  - system-analysis programs are completed from map values instead of
- *    reading kernel memory, and
- *  - bpf_probe_read_kernel() on an unreachable address fails with -EFAULT
- *    rather than leaking kernel memory.
+ *  - bpf_get_current_task() returns the fixed canonical SYNTHETIC_CURRENT_TASK_ADDR,
+ *    served by bpf_probe_read_kernel() from a per-thread synthetic task_struct,
+ *  - probe reads also serve tpbase instruction stubs and a zero-filled entry stack,
+ *  - every other unreachable address fails with -EFAULT rather than leaking memory.
  *
- * Providing a stable, well-formed table therefore lets an unmodified
- * userspace profiler initialize without a real System.map, while keeping
- * every address inside a non-canonical/high range that userspace cannot
- * map, so an accidental direct access faults safely.
+ * A stable, well-formed table lets an unmodified userspace profiler initialize
+ * without a real System.map, while every address stays in the high kernel-half
+ * range userspace cannot map, so an accidental direct access faults safely.
  */
 #ifndef BPFTIME_SYNTHETIC_KALLSYMS_H
 #define BPFTIME_SYNTHETIC_KALLSYMS_H
 
+#include "bpftime_shm.hpp"
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace bpftime
 {
-
-// Synthetic addresses of the binary-analysis thread-pointer functions;
-// never dereferenced, only answered by system_analysis completion.
-constexpr uint64_t SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR =
-	0xffffffff81200700ULL;
-constexpr uint64_t SYNTHETIC_ARM64_TLS_SET_ADDR = 0xffffffff81200800ULL;
 
 // Returns the synthetic /proc/kallsyms body. Entries follow the kernel
 // format: "<hex address> <type> <name>\n". All addresses are nonzero text

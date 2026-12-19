@@ -22,6 +22,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Maintainer's choice**: selected the option "Restore once at the edge (Recommended)" when asked how to fix syscall trace leaking `errno` from BPF helpers into the host after #1363.
   - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
   - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
+- **2026-12-19: JIT system-analysis programs once at attach** (#1415).
+
+  > 我就是maintainer，你可以直接让我决定
+
+  - **Maintainer's choice**: selected the option "JIT once at attach (Recommended)" when asked whether to stop re-JITting every attached analysis program on each `BPF_MAP_LOOKUP_ELEM`.
+  - **Measured cost**: before, `fire_analysis_tracepoints()` built a new `bpftime_prog` and ran `load_prog_and_helpers()` per attached program on every map lookup, from any thread and for any map: 4984 us per lookup with one attached program (Debug, LLVM JIT). After: 2.0-2.1 us. That measured cost satisfies the anti-ratchet gate for keeping the compiled program across calls.
+  - **Lifetime rule**: `register_analysis_attach()` compiles the program once and fails the attach with `EINVAL` if it cannot be loaded (the kernel rejects such a program before any attach succeeds). The entry in the fixed 16-slot `.bss` table owns the program, as a kernel link holds its prog, so lookups keep firing after the prog fd is closed. Lookups pin an entry with an atomic `users` count and recheck the handle; `forget_analysis_attach()` (close) first retires the handle, then yields until `users` is zero, frees the program and always returns the slot to FREE, so the close contract has no timeout or leaked slot. A `pthread_atfork` child handler clears pins inherited from threads that do not survive fork; apart from that, a BPF program always terminates, so the close wait is bounded by one program run. No mutex; syscall-server only.
 
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
@@ -96,6 +103,21 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Single-repository top-level move**: `runtime/syscall-server/` moves to top-level `syscall-server/` (full `git mv` rename history) inside the same repository; no separate repository is created. The build target name `bpftime-syscall-server`, the output `libbpftime-syscall-server.so`, and the install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/syscall-server/` to `build/syscall-server/`.
   - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(syscall-server)` under the existing unconditional build flow (the previous `runtime/CMakeLists.txt` inclusion had no platform/option gate), and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added, per "不需要新增 flag". Relative include paths and the existing architecture guard are adjusted for the new directory depth only.
   - **Boundary preserved, zero hot-path change**: the fake kernel still links the `runtime` target in one direction only; `runtime/src/`, `runtime/include/`, and `runtime/agent/` gain no back-references into `syscall-server/`, and no runtime/agent source or hot-path code changes — only build wiring, build-tree path strings (CLI, workflows, scripts, examples), and documentation paths.
+
+- **2026-12-18: replace the hardcoded 144-byte `system_analysis` fallback with generic `bpf_get_current_task` / `bpf_probe_read_kernel` primitives and native tracepoint execution**.
+
+  > 按写死的 144 字节结构体填回退数据 我觉得不对吧? 你想想这个长期怎么解决?
+  >
+  > 这些都做掉.
+  >
+  > 全部都要显著减少.
+  >
+  > 最好都是净减少, 立刻并行, 记住, 以后这些问题禁止问我, 寄到很多地方
+
+  - **No struct-coupled map completion**: `maybe_complete_system_analysis()`, the hardcoded `system_analysis_compat_value` and every `"system_analysis"` map-name special case are removed from `syscall_context.cpp`. Map values are only ever written by the attached eBPF bytecode itself, so 144-byte, 152-byte and any future `SystemAnalysis` layout run unchanged.
+  - **Generic synthetic kernel address space**: `bpf_get_current_task()` returns one fixed unmappable canonical address (`SYNTHETIC_CURRENT_TASK_ADDR`, declared with the other synthetic addresses in `runtime/include/bpftime_shm.hpp`); `bpf_probe_read_kernel()` serves the per-thread synthetic `task_struct`, a zero-filled synthetic entry stack with a fixed entry `pt_regs`, and read-only thread-pointer instruction stubs at the synthetic `x86_fsbase_write_task` / `tls_set` addresses. Reads crossing a synthetic window return `-EFAULT`.
+  - **Generic tracepoint invocation in the syscall server**: unmodified `tracepoint/syscalls/sys_enter_bpf` (`BPF_LINK_CREATE` on a rootless tracepoint perf event, including the `PERF_EVENT_IOC_SET_BPF` ioctl path) and `raw_tracepoint/sys_enter` (`BPF_RAW_TRACEPOINT_OPEN`) attachments are recorded in a flat fixed-size table and fired on the next emulated `bpf()` syscall, with the context each kernel tracepoint would provide. State is `.bss` only: no heap container, no lock, no new environment variable.
+  - **Removed environment variables**: `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` and `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` no longer exist; `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` remains as the optional `task_struct` thread-pointer slot override.
 
 - **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
 
