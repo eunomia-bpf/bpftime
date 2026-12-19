@@ -253,6 +253,10 @@ int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 // non-Linux targets.
 constexpr __u32 BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
 
+// Kernel BPF_TRACE_ITER attach type of SEC("iter/<name>") programs for
+// BPF_LINK_CREATE/BPF_ITER_CREATE; same cross-platform rule as the constant
+// above.
+constexpr __u32 BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE = 28;
 /* struct used by BPF_LINK_CREATE command */
 struct bpf_link_create_args {
 	union {

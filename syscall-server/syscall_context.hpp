@@ -20,6 +20,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <cstdint>
 // #include "pos/include/common.h"
 // #include "pos/include/utils/command_caller.h"
 // #include "pos/cli/cli.h"
@@ -63,6 +64,30 @@ class syscall_context {
 	// program is closed, matching the kernel's program-held map reference.
 	std::array<std::atomic<uint64_t>, MAX_MAX_FD_COUNT / 64>
 		deferred_map_closes{};
+	// Per-fd bitmap of progs loaded for the bpf_iter_task BTF target; only
+	// their links take the BPF_ITER_CREATE emulation. Process-local state.
+	std::array<std::atomic<uint64_t>, MAX_MAX_FD_COUNT / 64>
+		iter_task_progs{};
+	// SEC("iter/task") link target resolved at BPF_LINK_CREATE; pid/tid
+	// zero/zero selects the default whole-task sweep.
+	struct iter_task_link_target {
+		uint32_t pid = 0;
+		uint32_t tid = 0;
+	};
+	// Process-local, lock-free flat .bss storage of those targets, indexed
+	// directly by link fd: an occupancy bitmap publishes a slot and each
+	// target is one naturally-aligned 64-bit atomic packing pid/tid. Links
+	// on distinct fds never contend and a racing close only clears the
+	// slot, so no mutex and no heap container are needed while the
+	// kernel-shaped bpf_link_create_args union in shared memory stays
+	// byte-for-byte unchanged. Link fds are bounded by the configured
+	// handler capacity (DEFAULT_MAX_FD_COUNT, enforced in
+	// handler_manager::set_handler); a link fd at or beyond the capacity is
+	// not recorded and BPF_ITER_CREATE keeps the kernel fallback.
+	std::array<std::atomic<uint64_t>, DEFAULT_MAX_FD_COUNT / 64>
+		iter_task_link_fds{};
+	std::array<std::atomic<uint64_t>, DEFAULT_MAX_FD_COUNT>
+		iter_task_link_targets{};
 	bool original_functions_resolved_ = false;
 	bool init_original_functions() noexcept
 	{

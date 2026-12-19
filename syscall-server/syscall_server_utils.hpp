@@ -33,6 +33,8 @@ get_synthetic_file_content(const std::filesystem::path &path);
 std::optional<std::string>
 resolve_redirected_path(const std::filesystem::path &full_path,
 			bool writable = false);
+// $BPFTIME_BTF_PATH when non-empty, else nullptr for libbpf's standard search.
+const char *get_vmlinux_btf_path();
 std::optional<std::filesystem::path>
 resolve_filename_and_fd_to_full_path(int fd, const char *file);
 constexpr uint64_t PERF_UPROBE_REF_CTR_OFFSET_SHIFT = 32;

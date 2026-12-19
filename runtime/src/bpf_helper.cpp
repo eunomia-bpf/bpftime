@@ -65,6 +65,7 @@ namespace
 thread_local std::unordered_map<int, std::unique_ptr<bpftime_prog>>
 	*current_test_run_prog_cache = nullptr;
 } // namespace
+thread_local bpftime_iter_task_ctx *current_iter_task_ctx = nullptr;
 
 scoped_test_run_prog_cache::scoped_test_run_prog_cache()
 	: prev(current_test_run_prog_cache)
@@ -235,10 +236,65 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 	return ret < 0 ? -EIO : ret;
 }
 
-uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
+uint64_t bpftime_seq_write(uint64_t seq, uint64_t data, uint64_t len) noexcept
 {
-	return -EOPNOTSUPP;
+	auto *ctx = bpftime::current_iter_task_ctx;
+	if (ctx == nullptr || ctx->out.empty())
+		return -EOPNOTSUPP;
+	// The program forwards bpf_iter_meta.seq, which the iterator sweep
+	// sets to this context's token, so a mismatched value is rejected.
+	if (seq != ctx->seq_token)
+		return -EINVAL;
+	if (len == 0)
+		return 0;
+	if (data == 0)
+		return -EINVAL;
+	// Kernel seq_write(): all or nothing, -EOVERFLOW when it does not fit.
+	if (len > ctx->out.size() - ctx->out_len)
+		return -EOVERFLOW;
+	memcpy(ctx->out.data() + ctx->out_len,
+	       reinterpret_cast<const void *>(data), len);
+	ctx->out_len += len;
+	return 0;
 }
+
+#if __linux__
+// bpf_copy_from_user_task (helper 191): `task` must be the current sweep's
+// task buffer, whose BTF pid offset gives the remote pid. process_vm_readv is
+// fault-safe; a short or failed read zero-fills and returns -EFAULT like the
+// kernel.
+uint64_t bpftime_copy_from_user_task(uint64_t dst, uint64_t size,
+				     uint64_t unsafe_ptr, uint64_t task_arg,
+				     uint64_t flags) noexcept
+{
+	if (flags != 0)
+		return -EINVAL;
+	if (size == 0)
+		return 0;
+	const auto *ctx = bpftime::current_iter_task_ctx;
+	if (ctx == nullptr)
+		return -EOPNOTSUPP;
+	const auto *task = reinterpret_cast<const uint8_t *>(task_arg);
+	if (task == nullptr ||
+	    task != static_cast<const uint8_t *>(ctx->task_buf) ||
+	    ctx->pid_off < 0)
+		return -EINVAL;
+	int32_t pid = 0;
+	memcpy(&pid, task + ctx->pid_off, sizeof(pid));
+	if (pid <= 0)
+		return -EINVAL;
+	struct iovec local = { reinterpret_cast<void *>(dst), (size_t)size };
+	struct iovec remote = { reinterpret_cast<void *>(unsafe_ptr),
+			       (size_t)size };
+	ssize_t got = syscall(SYS_process_vm_readv, (long)pid, &local, 1L,
+			      &remote, 1L, 0L);
+	if (got != (ssize_t)size) {
+		memset((void *)dst, 0, (size_t)size);
+		return -EFAULT;
+	}
+	return 0;
+}
+#endif
 
 long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2) noexcept
 {
@@ -2589,6 +2645,9 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		{ BPF_FUNC_ktime_get_boot_ns, "bpf_ktime_get_boot_ns", bpftime_ktime_get_boot_ns },
 		{ BPF_FUNC_ktime_get_tai_ns, "bpf_ktime_get_tai_ns", bpftime_ktime_get_tai_ns },
 		{ BPF_FUNC_seq_write, "bpf_seq_write", bpftime_seq_write },
+#if __linux__
+		{ BPF_FUNC_copy_from_user_task, "bpf_copy_from_user_task", bpftime_copy_from_user_task },
+#endif
 		{ BPF_FUNC_snprintf, "bpf_snprintf", bpftime_snprintf },
 		{ BPF_FUNC_trace_printk, "bpf_trace_printk", bpftime_trace_printk },
 		{ BPF_FUNC_trace_vprintk, "bpf_trace_vprintk", bpftime_trace_vprintk },

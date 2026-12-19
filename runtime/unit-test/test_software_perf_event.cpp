@@ -29,8 +29,11 @@
 #include <sys/prctl.h>
 #if BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #endif
-
+#include "syscall_context.hpp"
+#include "bpf_iter_task.hpp"
+#include <sys/mman.h>
 extern "C" uint64_t bpf_perf_event_output(uint64_t, uint64_t, uint64_t,
 					  uint64_t, uint64_t);
 
@@ -1316,4 +1319,287 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	perf->write_lock.unlock();
 }
 
+// SEC("iter/task"): BPF_LINK_CREATE then BPF_ITER_CREATE sweeps a real child.
+namespace
+{
+#ifndef BPF_ITER_CREATE
+#define BPF_ITER_CREATE 33
+#endif
+#ifndef BPF_FUNC_copy_from_user_task
+#define BPF_FUNC_copy_from_user_task 191
+#endif
+constexpr uint64_t ITER_EOF_MARKER = 0x454f4600ULL;
+constexpr uint64_t ITER_MAGIC = 0xdeadbeefcafebabeULL;
+
+struct iter_shm_fixture {
+	iter_shm_fixture()
+	{
+		setenv("BPFTIME_GLOBAL_SHM_NAME",
+		       ("bpftime_iter_task_" + std::to_string(getpid()))
+			       .c_str(),
+		       1);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	}
+	~iter_shm_fixture()
+	{
+		bpftime_destroy_global_shm();
+		bpftime_remove_global_shm();
+		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
+	}
+};
+
+// Sleeping child publishing one magic word in an anonymous page.
+struct iter_child {
+	pid_t pid = -1;
+	uint64_t magic_addr = 0;
+	explicit iter_child(uint64_t magic)
+	{
+		int pipefd[2];
+		REQUIRE(pipe(pipefd) == 0);
+		pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			close(pipefd[0]);
+			auto *page = static_cast<volatile uint64_t *>(mmap(
+				nullptr, 4096, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+			if (page == MAP_FAILED)
+				_exit(2);
+			page[0] = magic;
+			magic_addr = reinterpret_cast<uint64_t>(
+				const_cast<uint64_t *>(page));
+			(void)write(pipefd[1], &magic_addr,
+				    sizeof(magic_addr));
+			close(pipefd[1]);
+			for (;;)
+				pause();
+		}
+		close(pipefd[1]);
+		REQUIRE(read(pipefd[0], &magic_addr, sizeof(magic_addr)) ==
+			sizeof(magic_addr));
+		close(pipefd[0]);
+		usleep(20000);
+	}
+	~iter_child()
+	{
+		if (pid > 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, nullptr, 0);
+		}
+	}
+};
+
+auto iter_mk = [](uint8_t code, uint8_t dst, uint8_t src, int16_t off,
+		  int32_t imm) {
+	return ebpf_inst{ code, dst, src, off, imm };
+};
+
+// bpf_seq_write(seq_reg, r10 + stack_off, len): five instructions.
+std::vector<ebpf_inst> iter_seq_write(uint8_t seq_reg, int16_t stack_off,
+				      uint32_t len)
+{
+	return { iter_mk(BPF_ALU64 | BPF_MOV | BPF_X, 1, seq_reg, 0, 0),
+		 iter_mk(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+		 iter_mk(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, stack_off),
+		 iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0,
+				 static_cast<int32_t>(len)),
+		 iter_mk(BPF_JMP | BPF_CALL, 0, 0, 0,
+				 BPF_FUNC_seq_write) };
+}
+
+struct iter_session {
+	int prog_fd, link_fd, iter_fd;
+};
+// Load, link and BPF_ITER_CREATE an iter program; iter_fd is its raw result.
+iter_session iter_run(syscall_context &ctx,
+		      const std::vector<ebpf_inst> &insns, pid_t pid,
+		      uint32_t attach_btf_id =
+			      bpftime::iter_task::layout().iter_task_func_id)
+{
+	char license[] = "GPL";
+	union bpf_attr load {};
+	load.prog_type = BPF_PROG_TYPE_TRACING;
+	load.expected_attach_type = BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE;
+	load.attach_btf_id = attach_btf_id;
+	load.insn_cnt = static_cast<uint32_t>(insns.size());
+	load.insns = reinterpret_cast<uint64_t>(insns.data());
+	load.license = reinterpret_cast<uint64_t>(license);
+	iter_session s{};
+	s.prog_fd = static_cast<int>(
+		ctx.handle_sysbpf(BPF_PROG_LOAD, &load, sizeof(load)));
+	REQUIRE(s.prog_fd >= 0);
+	uint32_t task_info[3] = { 0, static_cast<uint32_t>(pid), 0 };
+	union bpf_attr attr {};
+	attr.link_create.prog_fd = static_cast<uint32_t>(s.prog_fd);
+	attr.link_create.attach_type = BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE;
+	attr.link_create.iter_info = reinterpret_cast<uint64_t>(task_info);
+	attr.link_create.iter_info_len = sizeof(task_info);
+	s.link_fd = static_cast<int>(
+		ctx.handle_sysbpf(BPF_LINK_CREATE, &attr, sizeof(attr)));
+	REQUIRE(s.link_fd >= 0);
+	attr.iter_create.link_fd = static_cast<uint32_t>(s.link_fd);
+	s.iter_fd = static_cast<int>(
+		ctx.handle_sysbpf(BPF_ITER_CREATE, &attr, sizeof(attr)));
+	return s;
+}
+void iter_close(syscall_context &ctx, const iter_session &s)
+{
+	if (s.iter_fd >= 0)
+		REQUIRE(ctx.handle_close(s.iter_fd) == 0);
+	REQUIRE(ctx.handle_close(s.link_fd) == 0);
+	REQUIRE(ctx.handle_close(s.prog_fd) == 0);
+}
+} // namespace
+
+TEST_CASE("iter/task link create, sweep, task fields and EOF pass",
+	  "[syscall-server][iter-task]")
+{
+	iter_shm_fixture fixture;
+	syscall_context ctx;
+	iter_child child(ITER_MAGIC);
+	const auto &layout = bpftime::iter_task::layout();
+	// r6 = ctx->task, r7 = ctx->meta->seq; task == NULL jumps to EOF.
+	std::vector<ebpf_inst> insns = {
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 8, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 7, 1, 0, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 7, 7, 0, 0),
+		iter_mk(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 0, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_W, 8, 6,
+			static_cast<int16_t>(layout.pid), 0),
+		iter_mk(BPF_STX | BPF_MEM | BPF_W, 10, 8, -8, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_W, 9, 6,
+			static_cast<int16_t>(layout.tgid), 0),
+		iter_mk(BPF_STX | BPF_MEM | BPF_W, 10, 9, -4, 0),
+	};
+	auto seq8 = iter_seq_write(7, -8, 8);
+	insns.insert(insns.end(), seq8.begin(), seq8.end());
+	insns.push_back(iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+	insns.push_back(iter_mk(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+	// EOF pass: emit the 8-byte marker with ctx->task == NULL.
+	insns[3].off = static_cast<int16_t>(insns.size() - 4);
+	insns.push_back(iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 8, 0, 0,
+				static_cast<int32_t>(ITER_EOF_MARKER)));
+	insns.push_back(iter_mk(BPF_STX | BPF_MEM | BPF_DW, 10, 8, -8, 0));
+	insns.insert(insns.end(), seq8.begin(), seq8.end());
+	insns.push_back(iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+	insns.push_back(iter_mk(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+	auto s = iter_run(ctx, insns, child.pid);
+	REQUIRE(s.iter_fd >= 0);
+	uint32_t ids[2] = {};
+	uint64_t eof_marker = 0;
+	REQUIRE(read(s.iter_fd, ids, sizeof(ids)) == sizeof(ids));
+	REQUIRE(read(s.iter_fd, &eof_marker, sizeof(eof_marker)) ==
+		sizeof(eof_marker));
+	REQUIRE(read(s.iter_fd, &eof_marker, 1) == 0);
+	CHECK(ids[0] == static_cast<uint32_t>(child.pid));
+	CHECK(ids[1] == static_cast<uint32_t>(child.pid));
+	CHECK(eof_marker == ITER_EOF_MARKER);
+	iter_close(ctx, s);
+}
+
+TEST_CASE("iter/task bpf_copy_from_user_task reads child memory",
+	  "[syscall-server][iter-task]")
+{
+	iter_shm_fixture fixture;
+	syscall_context ctx;
+	iter_child child(ITER_MAGIC);
+	// r9 = ctx, r6 = ctx->task; task == NULL jumps to the EOF exit.
+	std::vector<ebpf_inst> insns = {
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 8, 0),
+		iter_mk(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, 0, 0),
+		// copy_from_user_task(r10-8, 8, magic, task, 0)
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0),
+		iter_mk(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -8),
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 8),
+		iter_mk(BPF_LD | BPF_IMM | BPF_DW, 3, 0, 0,
+			static_cast<int32_t>(child.magic_addr)),
+		iter_mk(0, 0, 0, 0,
+			static_cast<int32_t>(child.magic_addr >> 32)),
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_X, 4, 6, 0, 0),
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 5, 0, 0, 0),
+		iter_mk(BPF_JMP | BPF_CALL, 0, 0, 0,
+			BPF_FUNC_copy_from_user_task),
+		// seq_write(meta->seq, r10-16, 16): {status, magic}
+		iter_mk(BPF_STX | BPF_MEM | BPF_DW, 10, 0, -16, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 7, 9, 0, 0),
+		iter_mk(BPF_LDX | BPF_MEM | BPF_DW, 7, 7, 0, 0),
+	};
+	auto seq16 = iter_seq_write(7, -16, 16);
+	insns.insert(insns.end(), seq16.begin(), seq16.end());
+	insns.push_back(iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+	insns.push_back(iter_mk(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+	// EOF pass: nothing to copy, return 0.
+	insns[2].off = static_cast<int16_t>(insns.size() - 3);
+	insns.push_back(iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+	insns.push_back(iter_mk(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+	auto s = iter_run(ctx, insns, child.pid);
+	REQUIRE(s.iter_fd >= 0);
+	uint64_t out[2] = {};
+	REQUIRE(read(s.iter_fd, out, sizeof(out)) == sizeof(out));
+	CHECK(out[0] == 0); // helper status
+	CHECK(out[1] == ITER_MAGIC); // value read from the child
+	iter_close(ctx, s);
+}
+
+#if BPFTIME_BUILD_WITH_LIBBPF
+TEST_CASE("iter/task emulation skips other iterator targets",
+	  "[syscall-server][iter-task]")
+{
+	iter_shm_fixture fixture;
+	syscall_context ctx;
+	// BTF via $BPFTIME_BTF_PATH when set, else the host vmlinux BTF.
+	const char *btf_path = getenv("BPFTIME_BTF_PATH");
+	struct btf *btf = (btf_path && *btf_path) ?
+				      btf__parse(btf_path, nullptr) :
+				      btf__load_vmlinux_btf();
+	REQUIRE(btf != nullptr);
+	const int map_iter_id =
+		btf__find_by_name_kind(btf, "bpf_iter_bpf_map", BTF_KIND_FUNC);
+	btf__free(btf);
+	REQUIRE(map_iter_id > 0);
+	// Non-task iterators fall through to the kernel, which rejects the link.
+	const std::vector<ebpf_inst> insns = {
+		iter_mk(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+		iter_mk(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+	};
+	auto s = iter_run(ctx, insns, getpid(), (uint32_t)map_iter_id);
+	CHECK(s.iter_fd < 0);
+	iter_close(ctx, s);
+}
+#endif
+
+TEST_CASE("iter/task procfs parsing", "[syscall-server][iter-task]")
+{
+	using bpftime::iter_task::read_status_field;
+	using bpftime::iter_task::state_from_char;
+	// task_struct::__state values, not the /proc report indexes.
+	CHECK(state_from_char('S') == 0x1);
+	CHECK(state_from_char('T') == 0x104);
+	CHECK(state_from_char('P') == 0x40);
+	CHECK(state_from_char('I') == 0x402);
+	CHECK(state_from_char('?') == 0);
+	char path[] = "/tmp/bpftime_iter_status_XXXXXX";
+	const int fd = mkstemp(path);
+	REQUIRE(fd >= 0);
+	const auto put = [&](const std::string &text) {
+		REQUIRE(ftruncate(fd, 0) == 0);
+		REQUIRE(pwrite(fd, text.data(), text.size(), 0) ==
+			(ssize_t)text.size());
+	};
+	// A final line without a newline must not crash the scan.
+	put("Name:\tx\nTgid:\t7");
+	CHECK(read_status_field(path, "Uid:") == 0);
+	// A key past the first 4 KiB is read whole, never truncated.
+	put(std::string(4070, 'x') +
+	    "\nvoluntary_ctxt_switches:\t123456789\n");
+	CHECK(read_status_field(path, "voluntary_ctxt_switches:") ==
+	      123456789);
+	close(fd);
+	unlink(path);
+}
 #endif

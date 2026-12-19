@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -199,6 +200,24 @@ struct perf_sample_override {
 
 extern thread_local const perf_sample_override *current_perf_sample_override;
 
+// bpftime userspace upper bound on the bytes one BPF_ITER_CREATE sweep may
+// emit. Not a kernel constant: the kernel seq-file buffer is PAGE_SIZE << 3.
+constexpr size_t BPFTIME_ITER_TASK_OUTPUT_CAP = 8u * 1024u * 1024u;
+
+// On-demand SEC("iter/task") context for the syscall-server thread; the
+// thread-local stays null on every agent hot path. `out` is a non-owning
+// view of the server's fixed buffer: bpf_seq_write appends at out_len and
+// returns -EOVERFLOW (all or nothing) when full. task_buf/pid_off back
+// bpf_copy_from_user_task; seq_token is the meta.seq the helper must match.
+struct bpftime_iter_task_ctx {
+	uint64_t seq_token = 0;
+	const void *task_buf = nullptr;
+	long pid_off = -1;
+	std::span<uint8_t> out{};
+	size_t out_len = 0;
+};
+
+extern thread_local bpftime_iter_task_ctx *current_iter_task_ctx;
 using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg2, int64_t arg3,
 					  int64_t arg4, int64_t arg5,
