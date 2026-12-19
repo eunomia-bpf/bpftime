@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -337,3 +338,38 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 	CHECK(ran);
 }
 #endif
+
+// #860: attach picks a sleeping worker instead of deadlocking on malloc().
+TEST_CASE("attach completes while main thread churns malloc", "[cli][attach]")
+{
+	const auto root = fs::temp_directory_path() / unique_name("attach-860");
+	fs::create_directories(root);
+	fs::copy_file(BPFTIME_CLI_BINARY, root / "bpftime");
+	std::ofstream(root / "libbpftime-agent.so").close();
+	pid_t target = -1, cli = -1;
+	REQUIRE((target = fork()) >= 0);
+	if (target == 0) {
+		prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+		std::thread([] { sleep(30); }).detach();
+		for (;;) {
+			void *volatile p = std::malloc(64);
+			std::free(p);
+		}
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	REQUIRE((cli = fork()) >= 0);
+	if (cli == 0) {
+		alarm(kExitTimeoutSeconds);
+		execl((root / "bpftime").c_str(), "bpftime", "-i", root.c_str(),
+		      "attach", std::to_string(target).c_str(), (char *)nullptr);
+		_exit(127);
+	}
+	int st = 0;
+	REQUIRE(waitpid(cli, &st, 0) == cli);
+	bool alive = kill(target, SIGKILL) == 0;
+	waitpid(target, nullptr, 0);
+	std::error_code ec;
+	fs::remove_all(root, ec);
+	CHECK(WIFEXITED(st));
+	CHECK(alive);
+}
