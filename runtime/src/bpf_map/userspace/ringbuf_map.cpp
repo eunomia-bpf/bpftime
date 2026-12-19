@@ -62,14 +62,20 @@ ringbuf::ringbuf(uint32_t max_ent,
 
 int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
 {
-	return bpftime_rs_ringbuf_fetch(data.get(), producer_pos.get(),
-					consumer_pos.get(), max_ent, cb, ctx);
+	// Darwin's uint64_t is "unsigned long long", distinct from the
+	// offset_ptr element type "unsigned long"; both are 64-bit, so an
+	// explicit cast keeps the C ABI call portable across ABIs.
+	return bpftime_rs_ringbuf_fetch(
+		data.get(), reinterpret_cast<const uint64_t *>(producer_pos.get()),
+		reinterpret_cast<uint64_t *>(consumer_pos.get()), max_ent, cb,
+		ctx);
 }
 
 bool ringbuf::has_data() const
 {
-	return bpftime_rs_ringbuf_has_data(data.get(), consumer_pos.get(),
-					   producer_pos.get(), max_ent);
+	return bpftime_rs_ringbuf_has_data(
+		data.get(), reinterpret_cast<const uint64_t *>(consumer_pos.get()),
+		reinterpret_cast<const uint64_t *>(producer_pos.get()), max_ent);
 }
 
 void *ringbuf::reserve(size_t size, int self_fd)
@@ -81,8 +87,9 @@ void *ringbuf::reserve(size_t size, int self_fd)
 	}
 	int rs_err = 0;
 	void *sample = bpftime_rs_ringbuf_reserve(
-		data.get(), consumer_pos.get(), producer_pos.get(), max_ent,
-		size, self_fd, &rs_err);
+		data.get(), reinterpret_cast<const uint64_t *>(consumer_pos.get()),
+		reinterpret_cast<uint64_t *>(producer_pos.get()), max_ent, size,
+		self_fd, &rs_err);
 	if (sample == nullptr && rs_err != 0)
 		errno = -rs_err;
 	return sample;
@@ -96,8 +103,10 @@ void ringbuf::submit(const void *sample, bool discard)
 
 uint64_t ringbuf::query(uint64_t flags) const
 {
-	return bpftime_rs_ringbuf_query(consumer_pos.get(),
-					producer_pos.get(), max_ent, flags);
+	return bpftime_rs_ringbuf_query(
+		reinterpret_cast<const uint64_t *>(consumer_pos.get()),
+		reinterpret_cast<const uint64_t *>(producer_pos.get()), max_ent,
+		flags);
 }
 
 } // namespace bpftime
