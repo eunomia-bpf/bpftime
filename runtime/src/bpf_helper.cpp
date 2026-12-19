@@ -2206,14 +2206,6 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	int real_map_fd = (int)map_raw;
 	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
 		return -EINVAL;
-	auto *map_handler = std::get_if<bpf_map_handler>(
-		&shm_holder.global_shared_memory.get_handler(real_map_fd));
-	if (map_handler == nullptr)
-		return -EINVAL;
-
-	robust_shm_trylock_guard guard(map_handler->get_map_lock());
-	if (!guard.owns_lock())
-		return -EBUSY;
 	auto impl = shm_holder.global_shared_memory.try_get_stack_trace_impl(
 		real_map_fd);
 	if (!impl.has_value() || *impl == nullptr)

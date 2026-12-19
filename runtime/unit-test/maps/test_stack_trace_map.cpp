@@ -2,11 +2,13 @@
 #include "catch2/catch_test_macros.hpp"
 #include "unit-test/common_def.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <random>
+#include <thread>
 #include <vector>
 
 static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
@@ -66,7 +68,8 @@ TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 	REQUIRE(got != nullptr);
 	REQUIRE(std::equal(basic.begin(), basic.end(), got));
 	REQUIRE(impl.elem_delete(&id) == 0);
-	REQUIRE((impl.elem_lookup(&id) == nullptr && errno == ENOENT));
+	REQUIRE(impl.elem_lookup(&id) == nullptr);
+	REQUIRE(impl.elem_delete(&id) == -ENOENT);
 
 	// Equal-size and different-size hash collisions: -EEXIST without reuse,
 	// replacement with BPF_F_REUSE_STACKID, dedup on identical stack, and
@@ -94,4 +97,51 @@ TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 			id1);
 		REQUIRE(impl.elem_delete(&id1) == 0);
 	}
+}
+
+TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
+	  "[maps][stack_trace]")
+{
+	constexpr uint32_t N = 128, T = 8, ROUNDS = 64;
+	shm_remove remover(SHM_NAME);
+	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
+	stack_trace_map_impl impl(mem, 4, 64, N);
+	uint64_t stacks[T][3], seed = 1;
+	uint32_t ids[T]{};
+	for (uint32_t t = 0; t < T; ++t) {
+		do {
+			stacks[t][0] = seed++;
+			stacks[t][1] = 0x1000 + t;
+			stacks[t][2] = 0x2000 + t;
+			ids[t] = stack_trace_map::hash_stack_frames(stacks[t], 3) % N;
+		} while (std::find(ids, ids + t, ids[t]) != ids + t);
+	}
+	// 8 x 64 = 512 alloc/free cycles, more than twice the N + 64 slot
+	// pool: one leaked slot or free-list node per cycle would exhaust it.
+	// Catch2 assertions are not thread-safe; count failures, check after join.
+	std::atomic<int> bad{ 0 };
+	std::thread ths[T];
+	for (uint32_t t = 0; t < T; ++t) {
+		ths[t] = std::thread([&, t] {
+			uint64_t out[8];
+			for (uint32_t i = 0; i < ROUNDS; ++i) {
+				if (impl.fill_stack_trace(stacks[t], 3, true,
+							  false) != (int)ids[t])
+					bad++;
+				auto *p = (uint64_t *)impl.elem_lookup(&ids[t]);
+				if (!(p && std::equal(stacks[t], stacks[t] + 3, p)))
+					bad++;
+				if (impl.lookup_and_delete(&ids[t], out, false) != 0)
+					bad++;
+				if (!(std::equal(stacks[t], stacks[t] + 3, out) &&
+				      out[3] == 0))
+					bad++;
+			}
+		});
+	}
+	for (auto &th : ths)
+		th.join();
+	REQUIRE(bad.load() == 0);
+	for (uint32_t id = 0; id < N; ++id)
+		REQUIRE(impl.elem_lookup(&id) == nullptr);
 }
