@@ -228,6 +228,27 @@ TEST_CASE("the launcher forwards SIGTERM and returns the child's result",
 	CHECK(WEXITSTATUS(run.wait_status) == expected);
 }
 
+TEST_CASE("load forwards runtime options into child env", "[cli][env]")
+{
+	const std::string name = unique_name("cli-env");
+	const fs::path log = fs::temp_directory_path() / name;
+	// base_env() seeds BPFTIME_SHM_MEMORY_MB=8; the flag overrides it.
+	auto env = base_env(name, true);
+	const auto dir = fs::path(BPFTIME_SYSCALL_SERVER_LIBRARY).parent_path();
+	const pid_t pid = spawn_captured(
+		{ BPFTIME_CLI_BINARY, "-i", dir.string(), "load", "--no-jit",
+		  "--memory-size", "64", "/usr/bin/env" },
+		env, log, false);
+	int status = 0;
+	REQUIRE(wait_within(pid, status, std::chrono::seconds(30)));
+	const std::string output = read_file(log);
+	remove_shm(name); std::error_code ec;
+	fs::remove(log, ec);
+	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+	CHECK(output.find("BPFTIME_DISABLE_JIT=true") != std::string::npos);
+	CHECK(output.find("BPFTIME_SHM_MEMORY_MB=64") != std::string::npos);
+}
+
 // Library discovery after a privilege drop that leaves an ancestor of the CLI
 // untraversable, so std::filesystem::exists reports EACCES. Automatic
 // discovery must skip those candidates and run the command; an inaccessible
