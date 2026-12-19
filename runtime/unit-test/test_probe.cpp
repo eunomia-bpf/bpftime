@@ -1,18 +1,20 @@
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#include <bpf/btf.h>
-#include <bpf/libbpf.h>
-#include <malloc.h>
-#endif
 #include "bpftime_helper_group.hpp"
 #include "bpftime_config.hpp"
+#include "bpftime_thread_ctx.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "syscall_server_utils.hpp"
+#include <bpf/btf.h>
+#include <bpf/libbpf.h>
+#include <limits.h>
+#endif
 #include "base_attach_impl.hpp"
-#include "bpftime_config.hpp"
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
 #include <algorithm>
-#include "catch2/catch_test_macros.hpp"
-#include "spdlog/spdlog.h"
+#include <catch2/catch_test_macros.hpp>
+#include <spdlog/spdlog.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -306,189 +308,288 @@ TEST_CASE("Test default SIGSEGV handler is preserved")
 }
 
 extern "C" uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t,
-	uint64_t, uint64_t);
+					     uint64_t, uint64_t);
 extern "C" long bpftime_get_current_task_tpbase_offset() noexcept;
-extern "C" uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t,
-	uint64_t, uint64_t);
 extern "C" uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t);
 
 TEST_CASE("Task and seq_write helpers are registered")
 {
-	auto ids = bpftime::bpftime_helper_group::get_kernel_utils_helper_group().get_helper_ids();
+	auto ids =
+		bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
+			.get_helper_ids();
 	for (int id : { 35, 127, 158 })
 		REQUIRE(std::find(ids.begin(), ids.end(), id) != ids.end());
-	REQUIRE(static_cast<int64_t>(bpftime_seq_write(0, 0, 0)) == -EOPNOTSUPP);
+	REQUIRE(static_cast<int64_t>(bpftime_seq_write(0, 0, 0)) ==
+		-EOPNOTSUPP);
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-
-static bool task_test_no_btf = false;
-extern "C" struct btf *__real_btf__parse_raw(const char *);
-extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
+namespace
 {
-	return task_test_no_btf ? nullptr : __real_btf__parse_raw(path);
-}
-
-TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
+// Parse the pid/tgid byte offsets of task_struct from the BTF a BPF client
+// actually loads: the host vmlinux when it is passed through, or the
+// syscall server's materialized synthetic fallback. It reads only the
+// advertised BTF bytes, never the runtime's resolved offsets.
+bool parse_task_offsets(const struct btf *btf, long &pid_off,
+				long &tgid_off) noexcept
 {
-	bool no_btf = false;
-	SECTION("host BTF") {}
-	SECTION("no BTF") { no_btf = true; }
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		size_t expected = 64 * 1024;
-		if (!no_btf) {
-			struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
-			if (btf != nullptr && libbpf_get_error(btf) == 0) {
-				int id = btf__find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
-				int64_t size = id > 0 ? btf__resolve_size(btf, id) : -1;
-				if (size > 0)
-					expected = size;
-				btf__free(btf);
-			}
-		}
-		task_test_no_btf = no_btf;
-		const size_t offset = expected - sizeof(void *);
-		const std::string text = std::to_string(offset);
-		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
-		bpftime::reload_agent_bootstrap_config_from_env();
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr || malloc_usable_size(task) < expected ||
-		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
-			_exit(1);
-		void *observed = nullptr;
-		memcpy(&observed, task + offset, sizeof(observed));
-		if (observed != __builtin_thread_pointer())
-			_exit(2);
-		// Check a late byte before the thread-pointer slot, beyond the old
-		// 4 KiB buffer, while earlier identity fields carry live values.
-		if (task[offset - 1] != 0)
-			_exit(3);
-		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
-			_exit(4);
-		bool separate = false;
-		std::thread worker([&] {
-			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-			void *tp = nullptr;
-			if (other && malloc_usable_size(other) >= expected)
-				memcpy(&tp, other + offset, sizeof(tp));
-			separate = other != task && tp == __builtin_thread_pointer();
-		});
-		worker.join();
-		_exit(separate ? 0 : 5);
-	}
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
-}
-
-TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
-{
-	bool no_btf = false;
-	SECTION("host BTF") {}
-	SECTION("no BTF") { no_btf = true; }
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		task_test_no_btf = no_btf;
-		unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr)
-			_exit(1);
-		const size_t size = malloc_usable_size(task);
-		void *const tp = __builtin_thread_pointer();
-		int slots = 0;
-		size_t slot_offset = SIZE_MAX;
-		for (size_t i = 0; i + sizeof(tp) <= size;
-		     i += sizeof(tp)) {
-			void *value = nullptr;
-			memcpy(&value, task + i, sizeof(value));
-			if (value == tp) {
-				slots++;
-				slot_offset = i;
-			}
-		}
-		// BTF resolves the real task_struct slot; without BTF the
-		// fixed fallback slot holds the thread pointer, always at the
-		// exported offset.
-		_exit(slots == 1 &&
-			      slot_offset == (size_t)
-					      bpftime_get_current_task_tpbase_offset()
-		      ? 0
-		      : 2);
-	}
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
-}
-
-TEST_CASE("Task identity fields match the cached helper across threads and fork", "[task-identity]")
-{
-	struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
-	if (!btf || libbpf_get_error(btf))
-		SKIP("Host BTF is required for task field offsets");
-	long offsets[2] = { -1, -1 };
-	const char *names[] = { "pid", "tgid" };
-	for (uint32_t id = 1; id < btf__type_cnt(btf); ++id) {
-		const auto *type = btf__type_by_id(btf, id);
-		if (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
-		    strcmp(btf__name_by_offset(btf, type->name_off),
-			   "task_struct"))
+	bool ok = false;
+	for (__u32 id = 1; id < btf__type_cnt(btf); id++) {
+		const struct btf_type *type = btf__type_by_id(btf, id);
+		if (type == nullptr ||
+		    BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
+		    BTF_INFO_VLEN(type->info) == 0)
 			continue;
-		const auto *members =
-			reinterpret_cast<const btf_member *>(type + 1);
-		for (uint32_t i = 0; i < BTF_INFO_VLEN(type->info); ++i)
-			for (int n = 0; n < 2; ++n)
-				if (!strcmp(btf__name_by_offset(
-						    btf, members[i].name_off),
-					    names[n]) &&
-				    btf__resolve_size(btf, members[i].type) ==
-					    4)
-					offsets[n] = members[i].offset / 8;
-		if (offsets[0] >= 0 && offsets[1] >= 0)
-			break;
-	}
-	btf__free(btf);
-	REQUIRE(offsets[0] >= 0);
-	REQUIRE(offsets[1] >= 0);
-	auto identity = [] {
-		return bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-	};
-	auto from_task = [&] {
-		auto *task = reinterpret_cast<const uint8_t *>(
-			bpftime_get_current_task(0, 0, 0, 0, 0));
-		uint32_t tid = 0, tgid = 0;
-		if (task) {
-			memcpy(&tid, task + offsets[0], sizeof(tid));
-			memcpy(&tgid, task + offsets[1], sizeof(tgid));
+		const char *name = btf__name_by_offset(btf, type->name_off);
+		if (name == nullptr || strcmp(name, "task_struct") != 0)
+			continue;
+		const auto *member =
+			reinterpret_cast<const struct btf_member *>(type + 1);
+		for (uint32_t i = 0; i < BTF_INFO_VLEN(type->info); i++) {
+			const char *mname =
+				btf__name_by_offset(btf, member[i].name_off);
+			if (mname == nullptr)
+				continue;
+			const long off =
+				BTF_MEMBER_BIT_OFFSET(member[i].offset) / 8;
+			if (strcmp(mname, "pid") == 0)
+				pid_off = off;
+			else if (strcmp(mname, "tgid") == 0)
+				tgid_off = off;
 		}
-		return (uint64_t(tgid) << 32) | tid;
-	};
-	const uint64_t parent = identity();
-	REQUIRE(from_task() == parent);
-	uint64_t worker_task = 0, worker_identity = 0;
+		ok = pid_off >= 0 && tgid_off >= 0;
+		break;
+	}
+	return ok;
+}
+
+// Parse pid/tgid offsets from a BTF blob a BPF client actually loads: the
+// host vmlinux when it is passed through, or the materialized synthetic
+// fallback. It reads only the advertised BTF bytes, never the runtime's
+// resolved offsets.
+bool parse_served_task_offsets(const char *btf_path, long &pid_off,
+			       long &tgid_off) noexcept
+{
+	struct btf *btf = btf__parse_raw(btf_path);
+	if (btf == nullptr || libbpf_get_error(btf) != 0)
+		return false;
+	bool ok = parse_task_offsets(btf, pid_off, tgid_off);
+	btf__free(btf);
+	return ok;
+}
+
+// Read the identity bytes bpftime_get_current_task() wrote through the
+// advertised offsets and compare them with the live gettid()/getpid(),
+// exactly as an external BPF consumer would.
+bool task_bytes_match_offsets(long pid_off, long tgid_off) noexcept
+{
+	auto *task = reinterpret_cast<const uint8_t *>(
+		bpftime_get_current_task(0, 0, 0, 0, 0));
+	if (task == nullptr)
+		return false;
+	uint32_t pid = 0, tgid = 0;
+	memcpy(&pid, task + pid_off, sizeof(pid));
+	memcpy(&tgid, task + tgid_off, sizeof(tgid));
+	return pid == static_cast<uint32_t>(syscall(SYS_gettid)) &&
+	       tgid == static_cast<uint32_t>(getpid());
+}
+
+bool task_bytes_match_served_btf(const char *btf_path) noexcept
+{
+	long pid_off = -1, tgid_off = -1;
+	if (!parse_served_task_offsets(btf_path, pid_off, tgid_off))
+		return false;
+	return task_bytes_match_offsets(pid_off, tgid_off);
+}
+} // namespace
+
+TEST_CASE("Fixed task slot serves the thread pointer at the exported offset")
+{
+	auto *task = reinterpret_cast<uint8_t *>(
+		bpftime_get_current_task(0, 0, 0, 0, 0));
+	REQUIRE(task != nullptr);
+	REQUIRE(reinterpret_cast<uintptr_t>(task) % 64 == 0);
+	REQUIRE(task == reinterpret_cast<uint8_t *>(
+				bpftime_get_current_task(0, 0, 0, 0, 0)));
+	void *const thread_pointer = __builtin_thread_pointer();
+	void *observed = nullptr;
+	memcpy(&observed, task + bpftime_get_current_task_tpbase_offset(),
+	       sizeof(observed));
+	REQUIRE(observed == thread_pointer);
+	REQUIRE((size_t)bpftime_get_current_task_tpbase_offset() +
+			sizeof(void *) <=
+		bpftime::kTaskStorageSize);
+	// A startup override relocates the thread-pointer slot. The layout is
+	// resolved once on first use and survives fork(), so validate it in a
+	// fresh exec'd process whose first call happens with the override set.
+	const char *override_case = "Startup tpbase env override places the "
+				    "thread pointer at offset 64";
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", "64", 1);
+		execl("/proc/self/exe", "bpftime_runtime_tests", override_case,
+		      (char *)nullptr);
+		_exit(127); // exec() failed
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Startup tpbase env override places the thread pointer at offset 64")
+{
+	// Runs in the fresh process spawned by the fixed-slot test above. In a
+	// normal suite run the override env is unset, so the case skips there.
+	const char *env = getenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
+	if (env == nullptr || strcmp(env, "64") != 0)
+		SKIP("requires a fresh process with the tpbase override set");
+	auto *task = reinterpret_cast<uint8_t *>(
+		bpftime_get_current_task(0, 0, 0, 0, 0));
+	REQUIRE(task != nullptr);
+	REQUIRE(bpftime_get_current_task_tpbase_offset() == 64);
+	void *observed = nullptr;
+	memcpy(&observed, task + 64, sizeof(observed));
+	REQUIRE(observed == __builtin_thread_pointer());
+}
+
+TEST_CASE("Served host BTF offsets match the runtime-written task bytes",
+	  "[task-identity]")
+{
+	// A readable host /sys/kernel/btf/vmlinux is passed through untouched,
+	// so the BTF a client loads is that exact file. Parse pid/tgid from it
+	// as a BPF consumer would, then confirm the runtime wrote the live
+	// gettid()/getpid() at those same advertised offsets.
+	if (access("/sys/kernel/btf/vmlinux", R_OK) != 0)
+		SKIP("host vmlinux BTF is not readable in this sandbox");
+	const auto &layout =
+		bpftime::bpftime_resolve_current_task_btf_layout();
+	REQUIRE(layout.use_host_btf);
+	auto redirected =
+		bpftime::resolve_redirected_path("/sys/kernel/btf/vmlinux");
+	REQUIRE_FALSE(redirected.has_value());
+	REQUIRE(task_bytes_match_served_btf("/sys/kernel/btf/vmlinux"));
+	// The same advertised offsets stay correct on a worker thread and
+	// after fork(): each context reads its own gettid()/getpid() through
+	// the BTF a consumer loads, with no runtime-internal offset access.
 	std::thread worker([&] {
-		worker_task = from_task();
-		worker_identity = identity();
+		CHECK(task_bytes_match_served_btf("/sys/kernel/btf/vmlinux"));
 	});
 	worker.join();
-	REQUIRE(worker_task == worker_identity);
-	REQUIRE(uint32_t(worker_task) != uint32_t(parent));
-	REQUIRE((worker_task >> 32) == (parent >> 32));
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (!child)
-		_exit(from_task() == identity() &&
-				      (from_task() >> 32) != (parent >> 32) ?
+		_exit(task_bytes_match_served_btf("/sys/kernel/btf/vmlinux") ?
 			      0 :
 			      1);
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Missing host BTF serves synthetic offsets matching runtime bytes",
+	  "[task-identity]")
+{
+	// The layout decision is cached on first use, so the fallback branch
+	// runs in a fresh exec'd process whose first resolver call points at
+	// a guaranteed-missing path. This needs no user namespaces, mounts or
+	// id-map writes and works on every runner, including sandboxed ones.
+	char exe_path[PATH_MAX];
+	const ssize_t path_len =
+		readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+	REQUIRE(path_len > 0);
+	exe_path[path_len] = '\0';
+	const char *fallback_case = "Synthetic BTF for a missing host path "
+				    "matches the task bytes";
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		setenv("BPFTIME_TEST_MISSING_BTF", "1", 1);
+		execl(exe_path, "bpftime_runtime_tests", fallback_case,
+		      (char *)nullptr);
+		_exit(127); // exec() failed
+	}
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Synthetic BTF for a missing host path matches the task bytes",
+	  "[task-identity]")
+{
+	if (getenv("BPFTIME_TEST_MISSING_BTF") == nullptr)
+		SKIP("runs only in the exec'd fallback-test child");
+	// A guaranteed-missing path is the same unreadable-host condition the
+	// resolver sees when the kernel exposes no vmlinux BTF.
+	const auto &layout = bpftime::bpftime_resolve_current_task_btf_layout(
+		"/nonexistent-bpftime/vmlinux.btf");
+	REQUIRE_FALSE(layout.use_host_btf);
+	REQUIRE(layout.pid_off == offsetof(bpftime::bpftime_task_struct, pid));
+	REQUIRE(layout.tgid_off ==
+		offsetof(bpftime::bpftime_task_struct, tgid));
+	// Parse the exact blob the syscall server serves, straight from
+	// memory, exactly as a BPF loader would via btf__new().
+	std::string blob = bpftime::emit_synthetic_vmlinux_btf();
+	struct btf *served =
+		btf__new(blob.data(), static_cast<__u32>(blob.size()));
+	REQUIRE(served != nullptr);
+	REQUIRE(libbpf_get_error(served) == 0);
+	long pid_off = -1, tgid_off = -1;
+	REQUIRE(parse_task_offsets(served, pid_off, tgid_off));
+	btf__free(served);
+	REQUIRE(static_cast<uint32_t>(pid_off) == layout.pid_off);
+	REQUIRE(static_cast<uint32_t>(tgid_off) == layout.tgid_off);
+	// The runtime writes the live gettid()/getpid() at the offsets the
+	// served BTF advertises, on the main thread and a worker thread.
+	REQUIRE(task_bytes_match_offsets(pid_off, tgid_off));
+	std::thread worker([&] {
+		CHECK(task_bytes_match_offsets(pid_off, tgid_off));
+	});
+	worker.join();
+}
+
+TEST_CASE("Threads bind separate fixed slots and exited slots recycle zeroed",
+	  "[task-identity]")
+{
+	constexpr size_t marker = offsetof(bpftime::bpftime_task_struct, comm);
+	uintptr_t parent = reinterpret_cast<uintptr_t>(
+		bpftime_get_current_task(0, 0, 0, 0, 0));
+	uintptr_t a = 0, b = 0, recycled = 0;
+	// Both workers hold their slot at the same time, so the freelist cannot
+	// hand one worker a slot the other already released.
+	std::atomic<int> bound{ 0 };
+	auto hold_slot = [&](uintptr_t &slot) {
+		auto *t = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		slot = reinterpret_cast<uintptr_t>(t);
+		memset(t + marker, 0xAB, sizeof(uint64_t));
+		bound.fetch_add(1, std::memory_order_acq_rel);
+		while (bound.load(std::memory_order_acquire) < 2)
+			;
+	};
+	std::thread first([&] { hold_slot(a); });
+	std::thread second([&] { hold_slot(b); });
+	first.join();
+	second.join();
+	REQUIRE(a != 0);
+	REQUIRE(b != 0);
+	REQUIRE(a != b);
+	REQUIRE(a != parent);
+	REQUIRE(b != parent);
+	uint8_t comm[8] = {};
+	std::thread([&] {
+		auto *t = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		recycled = reinterpret_cast<uintptr_t>(t);
+		memcpy(comm, t + marker, sizeof(comm));
+	}).join();
+	const bool reused = (recycled == a || recycled == b);
+	REQUIRE(reused);
+	for (uint8_t c : comm)
+		REQUIRE(c == 0);
 }
 
 #if defined(__linux__) && defined(ENABLE_PROBE_READ_CHECK)

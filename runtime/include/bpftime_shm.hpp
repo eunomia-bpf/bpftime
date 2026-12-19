@@ -267,8 +267,10 @@ void bpftime_remove_global_shm();
 // segment itself has been unmapped. Used to make atexit cleanup teardown-safe.
 bool bpftime_global_shm_is_initialized();
 
-// Cached byte offset of the thread-pointer slot in the synthetic
-// task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
+// Byte offset of the thread-pointer slot in the per-thread task region.
+// It comes from the single bpftime_resolve_current_task_btf_layout()
+// decision that also selects the BTF the syscall server serves, so it always
+// matches the thread.fsbase / thread.uw.tp_value offset in that served BTF.
 long bpftime_get_current_task_tpbase_offset() noexcept;
 
 // JSON import/load restore definitions, not map values or live queue state.

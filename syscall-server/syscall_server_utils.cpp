@@ -6,6 +6,9 @@
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "bpftime_thread_ctx.hpp"
+#endif
 #include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -626,6 +629,129 @@ int determine_kprobe_retprobe_bit()
 					 MOCKED_KRETPROBE_BIT,
 					 "config:%d\n");
 }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+// Self-contained BTF emitter, no libbpf: built from sizeof/offsetof so the
+// blob matches bpftime_task_struct byte-for-byte. x86_64/arm64 are LE.
+constexpr uint32_t BTF_KIND_INT = 1, BTF_KIND_PTR = 2, BTF_KIND_ARRAY = 3,
+		   BTF_KIND_STRUCT = 4, BTF_KIND_FUNC = 12,
+		   BTF_KIND_FUNC_PROTO = 13;
+struct btf_writer {
+	uint8_t types[1600];
+	char strings[512] = {};
+	size_t tlen = 0, slen = 1; // strings[0] is the empty NUL string
+	uint32_t id = 0;
+	static void le32(uint8_t *p, uint32_t v)
+	{
+		memcpy(p, &v, sizeof(v));
+	}
+	void u32(uint32_t v)
+	{
+		le32(types + tlen, v);
+		tlen += 4;
+	}
+	uint32_t str(const char *s)
+	{
+		uint32_t off = static_cast<uint32_t>(slen);
+		size_t n = strlen(s) + 1;
+		memcpy(strings + slen, s, n);
+		slen += n;
+		return off;
+	}
+	// 12-byte type header (name, kind/vlen, size/type); returns new id.
+	uint32_t type(const char *name, uint32_t kind, uint32_t vlen,
+		      uint32_t size_or_type)
+	{
+		u32(name[0] ? str(name) : 0);
+		u32((kind << 24) | (vlen & 0xff));
+		u32(size_or_type);
+		return ++id;
+	}
+	void member(const char *name, uint32_t mtype, uint32_t byte_off)
+	{
+		u32(str(name));
+		u32(mtype);
+		u32(byte_off * 8);
+	}
+	std::string finalize() const
+	{
+		std::string out(24 + tlen + slen, '\0');
+		auto *p = reinterpret_cast<uint8_t *>(out.data());
+		static const uint8_t magic[8] = {
+			0x9f, 0xeb, 1, 0, 24, 0, 0, 0
+		};
+		memcpy(p, magic, sizeof(magic));
+		le32(p + 8, 0);
+		le32(p + 12, static_cast<uint32_t>(tlen));
+		le32(p + 16, static_cast<uint32_t>(tlen));
+		le32(p + 20, static_cast<uint32_t>(slen));
+		memcpy(p + 24, types, tlen);
+		memcpy(p + 24 + tlen, strings, slen);
+		return out;
+	}
+};
+} // namespace
+
+// Build the fallback vmlinux BTF. Kept outside the anonymous namespace so its
+// fixed-layout blob can be validated directly by the unit tests; the
+// generator serves it only while no readable host BTF exists.
+std::string emit_synthetic_vmlinux_btf()
+{
+	btf_writer w;
+	using task = bpftime::bpftime_task_struct;
+	const uint32_t u64 = w.type("u64", BTF_KIND_INT, 0, 8);
+	w.u32(64);
+	const uint32_t u32 = w.type("u32", BTF_KIND_INT, 0, 4);
+	w.u32(32);
+	const uint32_t ch = w.type("char", BTF_KIND_INT, 0, 1);
+	w.u32(0x01000008); // signed, 8 bits
+	const uint32_t comm_arr = w.type("", BTF_KIND_ARRAY, 0, 0);
+	w.u32(ch);
+	w.u32(u32);
+	w.u32(sizeof(task::comm));
+	const uint32_t sched = w.type("sched_entity", BTF_KIND_STRUCT, 1, 8);
+	w.member("sum_exec_runtime", u64, 0);
+#if defined(__aarch64__)
+	const uint32_t uw = w.type("", BTF_KIND_STRUCT, 1, 8);
+	w.member("tp_value", u64, 0);
+#endif
+	const uint32_t thread = w.type("thread_struct", BTF_KIND_STRUCT, 1, 8);
+#if defined(__x86_64__)
+	w.member("fsbase", u64, 0);
+#else
+	w.member("uw", uw, 0);
+#endif
+	const uint32_t task_id =
+		w.type("task_struct", BTF_KIND_STRUCT, 9, sizeof(task));
+	w.member("pid", u32, offsetof(task, pid));
+	w.member("tgid", u32, offsetof(task, tgid));
+	w.member("__state", u32, offsetof(task, state));
+	w.member("flags", u32, offsetof(task, flags));
+	w.member("nvcsw", u64, offsetof(task, nvcsw));
+	w.member("nivcsw", u64, offsetof(task, nivcsw));
+	w.member("se", sched, offsetof(task, sum_exec_runtime));
+	w.member("thread", thread, offsetof(task, tpbase));
+	w.member("comm", comm_arr, offsetof(task, comm));
+	const uint32_t void_ptr = w.type("", BTF_KIND_PTR, 0, 0);
+	const uint32_t meta = w.type("bpf_iter_meta", BTF_KIND_STRUCT, 3, 24);
+	w.member("seq", void_ptr, 0);
+	w.member("session_id", u64, 8);
+	w.member("seq_num", u64, 16);
+	// PTR types must be emitted before the struct/member referencing them.
+	const uint32_t meta_ptr = w.type("", BTF_KIND_PTR, 0, meta);
+	const uint32_t task_ptr = w.type("", BTF_KIND_PTR, 0, task_id);
+	const uint32_t iter = w.type("bpf_iter__task", BTF_KIND_STRUCT, 2, 16);
+	w.member("meta", meta_ptr, 0);
+	w.member("task", task_ptr, 8);
+	const uint32_t iter_ptr = w.type("", BTF_KIND_PTR, 0, iter);
+	const uint32_t proto = w.type("", BTF_KIND_FUNC_PROTO, 1, 0);
+	w.u32(w.str("ctx"));
+	w.u32(iter_ptr);
+	w.type("bpf_iter_task", BTF_KIND_FUNC, 1, proto);
+	return w.finalize();
+}
+#endif
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path)
 {
@@ -634,6 +760,18 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		"/sys/kernel/debug/tracing/events/";
 	constexpr std::string_view tracepoint_root =
 		"/sys/kernel/tracing/events/";
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	// Serve the aligned synthetic BTF only when the shared layout decision
+	// rejects the host BTF (unreadable, unparseable, or an offset outside
+	// the fixed task slot). The runtime writes its current-task fields at
+	// that same decision's offsets, so the served BTF always matches the
+	// bytes a consumer reads. An explicit BPFTIME_BTF_PATH override is
+	// returned directly in resolve_redirected_path() and never reaches
+	// this generator.
+	if (path_text == "/sys/kernel/btf/vmlinux" &&
+	    !bpftime::bpftime_resolve_current_task_btf_layout().use_host_btf)
+		return emit_synthetic_vmlinux_btf();
+#endif
 	if (is_tracefs_probe_event_list(path_text)) {
 		const auto &fs = real_libc_fs::instance();
 		if (fs.openat == nullptr || fs.close == nullptr)
