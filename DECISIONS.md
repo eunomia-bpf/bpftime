@@ -330,6 +330,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
 
+- **2026-12-13: opt-in out-of-process wall-clock sampling for blocked threads via `BPFTIME_PERF_WALL_CLOCK`** ([#1128 maintainer confirmation](https://github.com/eunomia-bpf/bpftime/pull/1128#issuecomment-7682630376); implemented in #1356 after #1128 was closed as its duplicate).
+
+  > 零 LD_PRELOAD 升级路线：先实测验证 tcbhead_t 双自指针 + /proc/<tid>/syscall Off-CPU 墙钟，把 #1126 里的 pthread_create 拦截和 128 KiB SHM 表彻底删掉，变成真·零 LD_PRELOAD 版本。试试。能和内存一起 work？
+  >
+  > b
+
+  - **Accepted boundary — default off and collector only**: `BPFTIME_PERF_WALL_CLOCK` is read once at sampler construction; when it is unset the on-CPU `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK` path is unchanged (one cached-bool branch per poll, zero wall-clock work).
+  - When enabled, the collector samples blocked target threads out of process from the user `sp`/`pc` in `/proc/<pid>/task/<tid>/syscall` plus a bounded `process_vm_readv` stack snapshot: zero `LD_PRELOAD`, zero target signals, no new lock, thread, or shared-memory layout. Targets live in a fixed preallocated `std::array` table (no runtime heap container), each target keeps its own next-due time so mixed-rate specs keep their configured cadence, and main threads are visited before background workers.
+
 - **2026-12-18: `STACK_TRACE` is fully lock-free with a preallocated slot pool, atomic bucket indices, and a tagged lock-free free list (zero mutexes)** ([#1135](https://github.com/eunomia-bpf/bpftime/pull/1135); supersedes the 2026-12-13 64-stripe `robust_shm_recovering_mutex` design for this map and moves `STACK_TRACE` into the L0 lock-free layer of the lock inventory below).
 
   > 为啥还有锁? 这个本质上是啥
