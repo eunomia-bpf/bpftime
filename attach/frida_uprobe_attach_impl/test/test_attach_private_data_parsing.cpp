@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
-#include <frida_attach_private_data.hpp>
+#include <uprobe_attach_private_data.hpp>
 #if defined(__linux__)
 #include <frida_uprobe_attach_impl.hpp>
 #include <dlfcn.h>
@@ -12,7 +12,7 @@ using namespace bpftime::attach;
 
 TEST_CASE("Test illegal parsing")
 {
-	frida_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	SECTION("Test bad strings")
 	{
 		REQUIRE(priv.initialize_from_string("aaa:") == -EINVAL);
@@ -45,7 +45,7 @@ TEST_CASE(
 	"Unmapped module resolution fails without force-loading the shared object")
 {
 	frida_attach_impl ctx;
-	frida_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(
 			"/bpftime-nonexistent-unmapped-module.so:16") == -ENOENT);
 	const std::string candidate = std::filesystem::canonical(

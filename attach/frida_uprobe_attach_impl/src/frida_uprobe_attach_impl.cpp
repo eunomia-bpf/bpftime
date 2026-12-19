@@ -5,26 +5,15 @@
  */
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida-gum.h"
-#include "frida_attach_private_data.hpp"
 #include "frida_attach_utils.hpp"
 #include "spdlog/spdlog.h"
+#include <uprobe_attach_private_data.hpp>
 #include <algorithm>
 #include <cerrno>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
-#ifdef __linux__
-#include <link.h>
-#include <sys/stat.h>
-#endif
-#if __APPLE__
-#include <mach-o/dyld.h>
-#endif
 #include <memory>
 #include <string>
 #include <typeinfo>
 #include <utility>
-#include <unistd.h>
 #include "frida_internal_attach_entry.hpp"
 #include "frida_attach_entry.hpp"
 #include <variant>
@@ -60,7 +49,7 @@ int frida_attach_impl::attach_at_with_ebpf_callback(void *func_addr,
 	return attach_at(func_addr, cb);
 }
 int frida_attach_impl::attach_at(void *func_addr,
-				 frida_attach_entry_callback &&cb)
+				 uprobe_attach_entry_callback &&cb)
 {
 	if (func_addr == nullptr) {
 		SPDLOG_ERROR("Unable to attach uprobes to address 0");
@@ -182,136 +171,25 @@ int frida_attach_impl::detach_by_func_addr(const void *func)
 	}
 }
 
-extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 int frida_attach_impl::create_attach_with_ebpf_callback(
 	ebpf_run_callback &&cb, const attach_private_data &private_data,
 	int attach_type)
 {
-	SPDLOG_DEBUG("Attaching with private_data type {}",
-		     typeid(private_data).name());
-	const auto *sub =
-		dynamic_cast<const frida_attach_private_data *>(&private_data);
-	if (sub == nullptr) {
-		SPDLOG_ERROR(
-			"Frida attach manager expected a private data of type frida_attach_private_data, got {}",
-			typeid(private_data).name());
-		return -EINVAL;
-	}
+	int err = 0;
+	const auto *sub = check_uprobe_private_data(private_data, &err);
+	if (!sub)
+		return err;
 	SPDLOG_DEBUG(
 		"Attaching with ebpf callback, private data offset={:x}, module name={}",
 		sub->addr, sub->module_name);
-	// Check if module path exists in the current process's map
-	// Only check if the module_name is not empty. If it's empty, it
-	// means we won't rely on module_name
-	if (!sub->module_name.empty()) {
-		bool ok = false;
-#if __APPLE__
-		// Darwin has no /proc/self/maps; dyld owns the loaded
-		// image list. Match by exact path or same filesystem
-		// object (symlinks such as /tmp -> /private/tmp).
-		const uint32_t img_cnt = _dyld_image_count();
-		for (uint32_t i = 0; i < img_cnt; ++i) {
-			const char *img = _dyld_get_image_name(i);
-			if (!img)
-				continue;
-			std::error_code ec;
-			if (sub->module_name == img ||
-			    (std::filesystem::exists(img, ec) &&
-			     std::filesystem::equivalent(
-				     sub->module_name, img, ec))) {
-				ok = true;
-				break;
-			}
-		}
-#else
-		std::ifstream ifs("/proc/self/maps");
-		std::string line;
-		while (ifs) {
-			std::getline(ifs, line);
-			SPDLOG_DEBUG("Checking map line {}", line);
-			char *module_path;
-			if (sscanf(line.c_str(), "%*s%*s%*s%*s%*s%ms",
-				   &module_path) == 1) {
-				std::string curr_module(module_path);
-				free(module_path);
-				SPDLOG_DEBUG("Checking {}",
-					     curr_module);
-				std::error_code ec;
-				if (std::filesystem::exists(curr_module, ec) &&
-				    !ec) {
-					bool matched =
-						std::filesystem::equivalent(
-							sub->module_name,
-							curr_module, ec) &&
-						!ec;
-					SPDLOG_DEBUG(
-						"Checked {}, matched={}",
-						curr_module, matched);
-					if (matched) {
-						ok = true;
-						break;
-					}
-				} else {
-					SPDLOG_DEBUG(
-						"{} doesn't exist, skipped",
-						curr_module);
-				}
-			}
-		}
-#endif
-		if (!ok) {
-			SPDLOG_INFO(
-				"Unable to attach: module name {} doesn't exist in current process's memory maps",
-				sub->module_name);
-			return -EINVAL;
-		}
-	}
-	ebpf_callback_args args{ .ebpf_cb = cb,
-				 .attach_type = attach_type };
-	if (attach_type == ATTACH_UPROBE ||
-	    attach_type == ATTACH_URETPROBE ||
-	    attach_type == ATTACH_UPROBE_OVERRIDE) {
-		return attach_at_with_ebpf_callback(
-			(void *)(uintptr_t)sub->addr, std::move(args));
-	} else if (attach_type == ATTACH_UREPLACE) {
-		return attach_at_with_ebpf_callback(
-			(void *)(uintptr_t)sub->addr,
-			ebpf_callback_args{
-				.ebpf_cb = [=](void *memory,
-					       size_t memory_size,
-					       uint64_t *return_value)
-					-> int {
-					if (int err = cb(memory,
-							 memory_size,
-							 return_value);
-					    err < 0) {
-						SPDLOG_ERROR(
-							"Failed to run ebpf callback at frida attach manager for attach type {}, err={}",
-							attach_type,
-							err);
-						return err;
-					} else {
-						SPDLOG_DEBUG(
-							"Override return value in ureplace: {}",
-							*return_value);
-						bpftime_set_retval(
-							*return_value);
-						return err;
-					}
-				},
-				.attach_type =
-					ATTACH_UPROBE_OVERRIDE });
-
-	} else {
-		SPDLOG_ERROR(
-			"Unsupported attach type by frida attach manager: {}",
-			attach_type);
-		return -ENOTSUP;
-	}
+	return dispatch_uprobe_attach(
+		[this](void *addr, ebpf_callback_args &&args) {
+			return attach_at_with_ebpf_callback(
+				addr, std::move(args));
+		},
+		(void *)(uintptr_t)sub->addr, std::move(cb), attach_type);
 }
-static constexpr int BPF_FUNC_get_func_arg = 183;
-static constexpr int BPF_FUNC_get_func_ret = 184;
-static constexpr int BPF_FUNC_get_retval = 186;
+// Helper ids are shared in uprobe_attach_types.hpp.
 void frida_attach_impl::register_custom_helpers(
 	ebpf_helper_register_callback register_callback)
 {
@@ -371,40 +249,7 @@ void *frida_attach_impl::call_attach_specific_function(const std::string& name,
 
 bool frida_attach_impl::is_module_mapped(const char *module_name) const
 {
-#if __APPLE__
-	(void)module_name;
-	return true;
-#else
-	if (get_module_base_addr(module_name) != nullptr)
-		return true;
-	if (!module_name || !*module_name)
-		return false;
-	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
-	// loaded through a symlink, match the requested path by (st_dev, st_ino).
-	bool found = false;
-	struct stat target;
-	if (stat(module_name, &target) == 0) {
-		struct match_ctx {
-			dev_t dev;
-			ino_t ino;
-			bool found;
-		} ctx{ target.st_dev, target.st_ino, false };
-		dl_iterate_phdr(
-			[](struct dl_phdr_info *info, size_t, void *data) {
-				auto *match = static_cast<match_ctx *>(data);
-				struct stat sb;
-				if (info->dlpi_name && *info->dlpi_name &&
-				    stat(info->dlpi_name, &sb) == 0 &&
-				    sb.st_dev == match->dev &&
-				    sb.st_ino == match->ino) {
-					match->found = true;
-					return 1;
-				}
-				return 0;
-			},
-			&ctx);
-		found = ctx.found;
-	}
-	return found;
-#endif
+	// Linux uses the Frida-free dl_iterate_phdr()/maps lookup, Darwin the
+	// gum/dyld definition from frida_attach_utils.cpp.
+	return bpftime::attach::is_module_mapped(module_name);
 }
