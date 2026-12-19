@@ -93,14 +93,20 @@ static std::vector<uint8_t> compile_aot(bpftime::bpftime_prog &prog,
 	return result;
 }
 
-static void write_aot_object(const std::filesystem::path &output,
+static bool write_aot_object(const std::filesystem::path &output,
 			     const std::string &name,
 			     const std::vector<uint8_t> &result)
 {
 	auto out_path = output / (name + ".o");
 	std::ofstream ofs(out_path, std::ios::binary);
 	ofs.write((const char *)result.data(), result.size());
+	ofs.close();
+	if (!ofs) {
+		SPDLOG_ERROR("Failed to write {}", out_path.c_str());
+		return false;
+	}
 	SPDLOG_INFO("Program {} written to {}", name, out_path.c_str());
+	return true;
 }
 
 static int build_ebpf_program(const std::string &ebpf_elf,
@@ -122,9 +128,9 @@ static int build_ebpf_program(const std::string &ebpf_elf,
 			(const ebpf_inst *)bpf_program__insns(prog),
 			bpf_program__insn_cnt(prog), name);
 		auto result = compile_aot(bpftime_prog, name);
-		if (result.empty())
+		if (result.empty() ||
+		    !write_aot_object(output, name, result))
 			return 1;
-		write_aot_object(output, name, result);
 	}
 	return 0;
 }
@@ -143,9 +149,9 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 						     prog.insns.size(),
 						     prog.name.c_str());
 			auto result = compile_aot(new_prog, prog.name.c_str());
-			if (result.empty())
+			if (result.empty() ||
+			    !write_aot_object(output, prog.name.c_str(), result))
 				return 1;
-			write_aot_object(output, prog.name.c_str(), result);
 			// update the aot_insns in share memory
 			prog.aot_insns.resize(result.size());
 			std::copy(result.begin(), result.end(),
