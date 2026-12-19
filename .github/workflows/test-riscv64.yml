@@ -89,6 +89,22 @@ jobs:
         with:
           variant: riscv64
 
+      - name: Install Rust toolchain and riscv64 target
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
+              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
+            fi
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            else
+              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            fi
+          fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          "$HOME/.cargo/bin/rustup" target add riscv64gc-unknown-linux-gnu
+
       - name: Install cross toolchain and qemu-user
         run: |
           sudo apt-get update

@@ -60,6 +60,7 @@ set(TEST_SOURCES
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
+    test_rust_helpers.cpp
     test_process_filter.cpp
     test_agent_dlopen_uprobe.cpp
     test_cpu_execution.cpp

@@ -67,3 +67,7 @@ target
 
 # Runtime BPF build output
 /runtime/test/bpf/.output/
+
+# Rust runtime crate: generated lockfile and local build artifacts
+/runtime/Cargo.lock
+/runtime/target/

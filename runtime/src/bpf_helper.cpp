@@ -52,7 +52,7 @@
 #include <vector>
 #include <utility>
 #include <bpftime_shm_internal.hpp>
-#include <chrono>
+#include "bpftime_runtime_rs.h"
 
 #define PATH_MAX 4096
 
@@ -191,48 +191,28 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 	return 0;
 }
 
-// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
-// more than three arguments. As in the kernel, data holds data_len / 8 u64
-// arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
-// fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
-// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
-// never reads past the twelve values passed below. Returns the bytes printed.
+// bpf_trace_vprintk (helper 177): the format grammar, argument accounting,
+// control-byte rejection and bounded rendering all live in the panic-free
+// no_std Rust core, which writes into a local stack buffer. This C++ side
+// only performs the stdout write, so no variadic printf ever parses a
+// user-controlled format string here.
 uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 			       uint64_t data_len) noexcept
 {
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || !memchr(f, 0, fmt_size))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t num_spec = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (num_spec++ >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		if (*p >= '1' && *p <= '9')
-			p += strspn(p, "0123456789");
-		if (*p == 's' || *p == 'c' || *p == 'p')
-			continue;
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = printf(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-			 a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EIO : ret;
+	char line[1024];
+	int64_t rendered = bpftime_rs_vprintk_format(
+		reinterpret_cast<uint8_t *>(line), sizeof(line),
+		reinterpret_cast<const uint8_t *>(fmt),
+		static_cast<size_t>(fmt_size),
+		reinterpret_cast<const uint64_t *>(data),
+		static_cast<size_t>(data_len));
+	if (rendered < 0)
+		return static_cast<uint64_t>(rendered);
+	size_t out_len = static_cast<size_t>(rendered);
+	if (out_len > sizeof(line))
+		out_len = sizeof(line);
+	size_t written = fwrite(line, 1, out_len, stdout);
+	return static_cast<uint64_t>(written);
 }
 
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
@@ -242,7 +222,31 @@ uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 
 long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2) noexcept
 {
-	return strncmp(s1, s2, s1_sz);
+	// Bounded NUL-aware comparison; the panic-free Rust core owns the
+	// byte loop so the logic is shared with the verifier's expectations.
+	return bpftime_rs_strncmp(reinterpret_cast<const uint8_t *>(s1),
+				  static_cast<size_t>(s1_sz),
+				  reinterpret_cast<const uint8_t *>(s2));
+}
+
+// bpf_strtol (105) / bpf_strtoul (106): kstrtox-style parsing lives in the
+// no_std Rust core; flags and errno translation stay identical to the UAPI.
+long bpftime_strtol(const char *buf, uint32_t size, uint64_t flags) noexcept
+{
+	int64_t value = 0;
+	int rc = bpftime_rs_strtol(reinterpret_cast<const uint8_t *>(buf),
+				   static_cast<size_t>(size), flags, &value);
+	return rc == 0 ? static_cast<long>(value) : rc;
+}
+
+unsigned long bpftime_strtoul(const char *buf, uint32_t size,
+			      uint64_t flags) noexcept
+{
+	uint64_t value = 0;
+	int rc = bpftime_rs_strtoul(reinterpret_cast<const uint8_t *>(buf),
+				    static_cast<size_t>(size), flags, &value);
+	return rc == 0 ? static_cast<unsigned long>(value)
+		       : static_cast<unsigned long>(static_cast<long>(rc));
 }
 
 #if __linux__
@@ -470,12 +474,8 @@ static thread_local uint64_t bpftime_prng_state = 0;
 #endif
 static std::atomic<uint64_t> bpftime_prng_seed_seq{ 1 };
 
-static inline uint64_t bpftime_splitmix64(uint64_t z) noexcept
-{
-	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-	return z ^ (z >> 31);
-}
+// SplitMix64 mixing is provided by the no_std Rust core
+// (bpftime_rs_splitmix64) so the seeding math has one definition.
 
 // Pure userspace seeding (zero active syscalls):
 // combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
@@ -495,12 +495,13 @@ static uint64_t bpftime_prng_seed_userspace() noexcept
 #endif
 	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
 		     static_cast<uint64_t>(ts.tv_nsec);
-	z ^= bpftime_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
-	z ^= bpftime_splitmix64(
+	z ^= bpftime_rs_splitmix64(
+		hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
+	z ^= bpftime_rs_splitmix64(
 		reinterpret_cast<uintptr_t>(&ts) ^
 		bpftime_prng_seed_seq.fetch_add(0x9E3779B97F4A7C15ULL,
 						std::memory_order_relaxed));
-	z = bpftime_splitmix64(z);
+	z = bpftime_rs_splitmix64(z);
 	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
 }
 
@@ -509,11 +510,11 @@ uint64_t bpftime_get_prandom_u32() noexcept
 	uint64_t s = bpftime_prng_state;
 	if (__builtin_expect(s == 0, 0))
 		s = bpftime_prng_seed_userspace();
-	s ^= s >> 12;
-	s ^= s << 25;
-	s ^= s >> 27;
-	bpftime_prng_state = s;
-	return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL);
+	// xorshift64* advance and output multiply live in the Rust core;
+	// the per-thread state and its reseeding stay in initial-exec TLS.
+	struct bpftime_rs_prandom_step step = bpftime_rs_prandom_u32(s);
+	bpftime_prng_state = step.next_state;
+	return step.value;
 }
 
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -1319,18 +1320,11 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 		return static_cast<int64_t>(bufsz);
 	}
 #endif
-	for (size_t i = 0; i < (size_t)bufsz; i++) {
-		if (src[i] == '\0') {
-			dst[i] = '\0';
-			return (int64_t)i + 1;
-		}
-		if (i == (size_t)bufsz - 1) {
-			dst[i] = '\0';
-			return (int64_t)bufsz;
-		}
-		dst[i] = src[i];
-	}
-	return (int64_t)bufsz;
+	// Direct, fault-trusting path: the bounded NUL-aware copy is owned by
+	// the panic-free Rust core (null pointers fail with -EFAULT).
+	return bpftime_rs_probe_read_str(reinterpret_cast<uint8_t *>(dst),
+					 static_cast<size_t>(bufsz),
+					 reinterpret_cast<const uint8_t *>(src));
 #else
 	char scratch[256];
 	size_t copied = 0;
@@ -1363,68 +1357,33 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
-// bpf_snprintf (helper 165) formats into str as the kernel helper does. data
-// holds data_len / 8 u64 arguments, at most 12 (MAX_BPRINTF_VARARGS); each
-// conversion is %[0+- ][width] followed by s, c, p or [l[l]]d/i/u/x/X with
-// one argument, and anything else returns -EINVAL. A %s string is copied
-// with bpf_probe_read_str into a 512-byte scratch buffer shared by all %s
-// arguments (-ENOSPC once it is full); an unreadable one prints as an empty
-// string, as in the kernel. Returns the length of the whole formatted string
-// including its NUL, also when str_size truncated it.
+// bpf_snprintf (helper 165): the grammar validation, 512-byte shared %s
+// scratch, truncation accounting and %pK rejection live in the panic-free
+// Rust core. String arguments still flow through the fault-safe
+// bpf_probe_read_str path via this C-linkage reader adapter.
+extern "C" {
+static int64_t bpftime_snprintf_str_reader(uint8_t *dst, size_t dst_size,
+					   uint64_t src) noexcept
+{
+	return bpf_probe_read_str(reinterpret_cast<uint64_t>(dst),
+				  static_cast<uint64_t>(dst_size), src, 0, 0);
+}
+} // extern "C"
+
+// The UAPI gives no format length, so bound the NUL scan to a page.
+static constexpr size_t BPFTIME_SNPRINTF_FMT_CAP = 4096;
+
 uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
 			  uint64_t data, uint64_t data_len) noexcept
 {
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	char strings[512];
-	size_t used = 0;
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || (str_size && !str))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t n = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (n >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		p += strspn(p, "0123456789");
-		if (*p == 's') {
-			if (used == sizeof(strings))
-				return -ENOSPC;
-			int64_t got = bpf_probe_read_str(
-				(uint64_t)(strings + used),
-				sizeof(strings) - used, a[n], 0, 0);
-			if (got <= 0) {
-				strings[used] = '\0';
-				got = 1;
-			}
-			a[n++] = (uint64_t)(strings + used);
-			used += (size_t)got;
-			continue;
-		}
-		if (*p == 'c' || (*p == 'p' && !isalnum((unsigned char)p[1]))) {
-			n++;
-			continue;
-		}
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-		n++;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = snprintf((char *)str, str_size, f, a[0], a[1], a[2], a[3],
-			   a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EINVAL : (uint64_t)ret + 1;
+	return static_cast<uint64_t>(bpftime_rs_snprintf(
+		reinterpret_cast<uint8_t *>(str),
+		static_cast<size_t>(str_size),
+		reinterpret_cast<const uint8_t *>(fmt),
+		BPFTIME_SNPRINTF_FMT_CAP,
+		reinterpret_cast<const uint64_t *>(data),
+		static_cast<size_t>(data_len),
+		bpftime_snprintf_str_reader));
 }
 
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -1446,7 +1405,9 @@ uint64_t bpf_ringbuf_output(uint64_t rb, uint64_t data, uint64_t size,
 			    uint64_t flags, uint64_t) noexcept
 {
 	int fd = (int)rb;
-	if (flags & ~(BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP))
+	// Flag validation is the pure part; the shared-memory reserve/copy/
+	// submit sequence below stays on the C++ SHM layer.
+	if (!bpftime_rs_ringbuf_output_flags_ok(flags))
 		return (uint64_t)-EINVAL;
 	auto buf = bpftime_ringbuf_reserve(fd, size);
 	if (!buf) {
@@ -1476,9 +1437,18 @@ uint64_t bpf_ringbuf_reserve(uint64_t rb, uint64_t size, uint64_t flags,
 static inline uint64_t ringbuf_commit(uint64_t data, uint64_t flags,
 				      bool discard) noexcept
 {
-	int32_t *ptr = (int32_t *)(uintptr_t)data;
 	(void)flags;
-	bpftime_ringbuf_submit(ptr[-1], (void *)(uintptr_t)data, discard);
+	// The map fd lives in the 32-bit header word immediately before the
+	// record; the bounds-checked Rust core performs the header read.
+	int64_t fd = bpftime_rs_ringbuf_record_fd(
+		reinterpret_cast<const uint8_t *>(
+			static_cast<uintptr_t>(data)));
+	if (fd < 0)
+		return (uint64_t)-EINVAL;
+	bpftime_ringbuf_submit(static_cast<int>(fd),
+			       reinterpret_cast<void *>(
+				       static_cast<uintptr_t>(data)),
+			       discard);
 	return 0;
 }
 
@@ -2056,38 +2026,17 @@ uint64_t bpftime_get_smp_processor_id() noexcept
 	return (uint64_t)cpu;
 }
 
-// From https://github.com/microsoft/ebpf-for-windows
+// bpf_csum_diff (helper 28): the one's-complement accumulation, including
+// the historical multiple-of-four requirement and negative-result guard,
+// is owned by the panic-free Rust core with unaligned 16-bit loads.
 int64_t bpftime_csum_diff(const void *from, int from_size, const void *to,
 			  int to_size, int seed) noexcept
 {
-	int csum_diff = -EINVAL;
-
-	if ((from_size % 4 != 0) || (to_size % 4 != 0)) {
-		// size of buffers should be a multiple of 4.
-		goto Exit;
-	}
-
-	csum_diff = seed;
-	if (to != NULL) {
-		for (int i = 0; i < to_size / 2; i++) {
-			csum_diff += (uint16_t)(*((uint16_t *)to + i));
-		}
-	}
-	if (from != NULL) {
-		for (int i = 0; i < from_size / 2; i++) {
-			csum_diff += (uint16_t)(~*((uint16_t *)from + i));
-		}
-	}
-
-	// Adding 16-bit unsigned integers or their one's complement will
-	// produce a positive 32-bit integer, unless the length of the buffers
-	// is so long, that the signed 32 bit output overflows and produces a
-	// negative result.
-	if (csum_diff < 0) {
-		csum_diff = -EINVAL;
-	}
-Exit:
-	return csum_diff;
+	return bpftime_rs_csum_diff(
+		static_cast<const uint8_t *>(from),
+		static_cast<int32_t>(from_size),
+		static_cast<const uint8_t *>(to),
+		static_cast<int32_t>(to_size), static_cast<int32_t>(seed));
 }
 
 #define ETH_HLEN 14 /* Total octets in header.	 */
@@ -2604,6 +2553,8 @@ bpftime_helper_group::get_kernel_utils_helper_group()
 		{ BPF_FUNC_get_current_comm, "bpf_get_current_comm", bpftime_get_current_comm },
 		{ BPF_FUNC_override_return, "bpf_override_return", bpftime_override_return },
 		{ BPF_FUNC_strncmp, "bpf_strncmp", bpftime_strncmp },
+		{ BPF_FUNC_strtol, "bpf_strtol", bpftime_strtol },
+		{ BPF_FUNC_strtoul, "bpf_strtoul", bpftime_strtoul },
 		{ BPF_FUNC_probe_write_user, "bpf_probe_write_user", bpftime_probe_write_user },
 		{ BPF_FUNC_set_retval, "bpf_set_retval", bpftime_set_retval },
 		{ BPF_FUNC_probe_read_user_str, "bpf_probe_read_str", bpf_probe_read_str },
