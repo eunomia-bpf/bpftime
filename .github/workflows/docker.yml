@@ -12,6 +12,7 @@ on:
       - "benchmark/**"
       - "cmake/**"
       - "runtime/**"
+      - "syscall-server/**"
       - "tools/**"
       - "vm/**"
       - "third_party/**"
