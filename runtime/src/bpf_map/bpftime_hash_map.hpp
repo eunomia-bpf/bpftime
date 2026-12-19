@@ -14,28 +14,21 @@ namespace bpftime
 using namespace boost::interprocess;
 
 class bpftime_hasher {
-    private:
-	static inline bool is_prime(size_t n)
-	{
-		if (n <= 1)
-			return false;
-		if (n <= 3)
-			return true;
-		if (n % 2 == 0 || n % 3 == 0)
-			return false;
-		for (size_t i = 5; i * i <= n; i += 6) {
-			if (n % i == 0 || n % (i + 2) == 0)
-				return false;
-		}
-		return true;
-	}
-
     public:
-	static inline size_t next_prime(size_t n)
+	static inline size_t next_prime(size_t n) noexcept
 	{
-		while (!is_prime(n))
-			++n;
-		return n;
+		for (;; ++n) {
+			if (n <= 3)
+				return n < 2 ? 2 : n;
+			if (n % 2 == 0 || n % 3 == 0)
+				continue;
+			size_t i = 5;
+			for (; i * i <= n; i += 6)
+				if (n % i == 0 || n % (i + 2) == 0)
+					break;
+			if (i * i > n)
+				return n;
+		}
 	}
 
 	// Bucket counts round up to a power of two so bucket lookup is a mask
@@ -227,6 +220,23 @@ template <bool Lru> class basic_bpftime_hash_map {
 		}
 		for (size_t i = 0; i < len; ++i)
 			d[i] = __atomic_load_n(&s[i], __ATOMIC_RELAXED);
+	}
+
+	// Locked write-side bucket probe; writes the predecessor via prev_out.
+	uint32_t find_in_bucket(uint32_t head, const void *key,
+				uint32_t *prev_out) const noexcept
+	{
+		uint32_t prev = END_IDX;
+		for (uint32_t idx = head;
+		     idx != END_IDX && idx < _max_element_count;
+		     prev = idx, idx = __atomic_load_n(&slot(idx)->next_idx,
+						       __ATOMIC_RELAXED))
+			if (bytes_equal_atomic(get_key(idx), key, _key_size)) {
+				if (prev_out)
+					*prev_out = prev;
+				return idx;
+			}
+		return END_IDX;
 	}
 
 	uint32_t alloc_slot(uint32_t &gen) noexcept
@@ -464,13 +474,9 @@ template <bool Lru> class basic_bpftime_hash_map {
 				auto *bh = bucket(b);
 				const uint32_t head = __atomic_load_n(
 					&bh->head_idx, __ATOMIC_RELAXED);
-				for (uint32_t idx = head;
-				     idx != END_IDX && idx < _max_element_count;
-				     idx = __atomic_load_n(&slot(idx)->next_idx,
-							   __ATOMIC_RELAXED)) {
-					if (!bytes_equal_atomic(get_key(idx),
-								key, _key_size))
-						continue;
+				const uint32_t idx =
+					find_in_bucket(head, key, nullptr);
+				if (idx != END_IDX) {
 					if (flags == FLAG_NOEXIST)
 						return -EEXIST;
 					bytes_write_atomic(
@@ -556,23 +562,15 @@ template <bool Lru> class basic_bpftime_hash_map {
 		return with_robust_shm_lock(
 			true, blocking, _stripes[b % NUM_LOCK_STRIPES],
 			[&]() -> long {
-				auto *bh = bucket(b);
 				uint32_t prev = END_IDX;
-				for (uint32_t idx = __atomic_load_n(
-					     &bh->head_idx, __ATOMIC_RELAXED);
-				     idx != END_IDX && idx < _max_element_count;
-				     prev = idx,
-					      idx = __atomic_load_n(
-						      &slot(idx)->next_idx,
-						      __ATOMIC_RELAXED)) {
-					if (!bytes_equal_atomic(get_key(idx),
-								key, _key_size))
-						continue;
-					return unlink_slot(b, prev, idx,
-							   value_out,
-							   copy_bytes);
-				}
-				return -ENOENT;
+				const uint32_t idx = find_in_bucket(
+					__atomic_load_n(&bucket(b)->head_idx,
+							__ATOMIC_RELAXED),
+					key, &prev);
+				if (idx == END_IDX)
+					return -ENOENT;
+				return unlink_slot(b, prev, idx, value_out,
+						   copy_bytes);
 			},
 			"bpftime_hash_map");
 	}
