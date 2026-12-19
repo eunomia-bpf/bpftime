@@ -96,8 +96,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-22.04"') }}
     container:
       image: "manjusakalza/bpftime-base-image:${{matrix.container.image}}"
-      # Docker's default 64 MiB /dev/shm cannot back the larger segment memleak needs.
-      options: --privileged --shm-size=1g
+      options: --privileged
     steps:
       - uses: actions/checkout@v4
       - name: Initialize required submodules
@@ -254,11 +253,13 @@ jobs:
       fail-fast: false
       matrix:
         privilege_options:
-          - options: "--privileged -v /sys/kernel/debug/:/sys/kernel/debug:rw -v /sys/kernel/tracing:/sys/kernel/tracing:rw"
+          # The examples run in this job: Docker's default 64 MiB /dev/shm cannot
+          # back the 256 MiB segment memleak requests via BPFTIME_SHM_MEMORY_MB.
+          - options: "--privileged --shm-size=1g -v /sys/kernel/debug/:/sys/kernel/debug:rw -v /sys/kernel/tracing:/sys/kernel/tracing:rw"
             enable: true
           # GitHub Actions rejects empty `container.options` after matrix expansion.
           # Use a harmless non-empty default for the unprivileged case.
-          - options: "--init"
+          - options: "--init --shm-size=1g"
             enable: false
         container: ${{ fromJSON(github.event_name == 'pull_request' && '[{"image":"ubuntu-2204","name":"ubuntu"}]' || '[{"image":"ubuntu-2204","name":"ubuntu"},{"image":"fedora-39","name":"fedora"}]') }}
         enable_jit:
