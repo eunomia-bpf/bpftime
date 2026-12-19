@@ -35,6 +35,12 @@ thread_local bool fail_worker_next_alloc = false;
 std::atomic<int> worker_allocations_before_failure{ -1 };
 std::atomic<bool> seam_reject_continue{ false };
 std::atomic<bool> seam_close_request{ false };
+// Arms a one-shot-per-send ENOENT fault on every FLAG_CONTINUE response.
+std::atomic<bool> seam_enoent_continue{ false };
+// Workers whose second RECV ends with EBADF, and emulated (flags == 0)
+// responses recorded by the SEND seam.
+int recv_exhausted = 0;
+int fallback_responses = 0;
 
 // Long enough to defeat std::string SSO, forcing a heap allocation in
 // rootless::resolve_map_files_path() when building the /proc/<pid>/maps path.
@@ -156,15 +162,22 @@ __wrap_ioctl(int fd, unsigned long operation, ...)
 			return 0;
 		}
 		errno = EBADF;
+		{
+			std::lock_guard exhausted_lock(response_mutex);
+			++recv_exhausted;
+			response_ready.notify_all();
+		}
 		return -1;
 	}
 	auto *response = static_cast<seccomp_notif_resp *>(data);
-	if (seam_reject_continue.load() &&
-	    (response->flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0) {
-		errno = EINVAL;
+	if ((response->flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 &&
+	    (seam_reject_continue.load() || seam_enoent_continue.load())) {
+		errno = seam_reject_continue.load() ? EINVAL : ENOENT;
 		return -1;
 	}
 	std::lock_guard lock(response_mutex);
+	if (response->flags == 0)
+		++fallback_responses;
 	response_flags = response->flags;
 	response_id = response->id;
 	fail_worker_next_alloc = false;
@@ -209,6 +222,30 @@ TEST_CASE("Kernel < 5.5 EINVAL on FLAG_CONTINUE falls back to emulation")
 	}));
 	seam_reject_continue = seam_close_request = false;
 	bpftime::seccomp::flag_continue_supported.store(true);
+}
+
+TEST_CASE("Dead ENOENT notification is not re-emulated by the worker")
+{
+	// ENOENT from NOTIF_SEND means the kernel dropped the notification
+	// (the target thread took a signal); it restarts the syscall and
+	// notifies again. The worker must move on instead of running it twice.
+	seam_enoent_continue = true;
+	bpftime::seccomp::flag_continue_supported.store(true);
+	{
+		std::lock_guard reset_lock(response_mutex);
+		recv_exhausted = 0;
+		fallback_responses = 0;
+	}
+	bpftime::seccomp::go_seccomp_listener.store(42);
+	bpftime::seccomp::start_go_seccomp_workers();
+	std::unique_lock lock(response_mutex);
+	// Every worker reaches its second RECV only after it has answered
+	// its first request, so no fallback response can arrive after this.
+	REQUIRE(response_ready.wait_for(lock, std::chrono::seconds(10), [] {
+		return recv_exhausted == 8;
+	}));
+	CHECK(fallback_responses == 0);
+	seam_enoent_continue = false;
 }
 
 extern "C" int

@@ -256,7 +256,10 @@ static bool try_send_continue(int listener, uint64_t id)
 	struct seccomp_notif_resp resp = {};
 	resp.id = id;
 	resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-	return send_notif_response(listener, resp) == 0;
+	// Only the < 5.5 EINVAL latch falls back to emulation. A dead
+	// notification (ENOENT, e.g. a Go SIGURG preemption) is restarted
+	// and notified again by the kernel, so it must not be re-emulated.
+	return send_notif_response(listener, resp) != EINVAL;
 }
 
 // Redirectable virtual paths, mirroring resolve_redirected_path(); raw
