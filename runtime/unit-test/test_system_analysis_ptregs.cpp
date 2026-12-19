@@ -244,8 +244,12 @@ TEST_CASE("sys_enter contexts carry the emulated bpf() call",
 	struct slots { uint64_t v[18]; } request{};
 	// raw_tracepoint/sys_enter: args[0] = pt_regs, args[1] = syscall nr.
 	int raw_map = create_analysis_map(sizeof(slots));
-	int handle = open_raw_tracepoint(ctx, load_prog(ctx, build_ctx_copy(raw_map, { 0, 8 }), BPF_PROG_TYPE_RAW_TRACEPOINT), "sys_enter");
+	int raw_prog = load_prog(ctx, build_ctx_copy(raw_map, { 0, 8 }), BPF_PROG_TYPE_RAW_TRACEPOINT);
+	int handle = open_raw_tracepoint(ctx, raw_prog, "sys_enter");
 	REQUIRE(handle >= 0);
+	// The attach holds its own compiled program, as a kernel link holds
+	// the prog: lookups keep firing after the prog fd is closed.
+	REQUIRE(ctx.handle_close(raw_prog) == 0);
 	slots raw = run_analysis(ctx, raw_map, request);
 	REQUIRE(raw.v[0] == bpftime::SYNTHETIC_TASK_STACK_ADDR + bpftime::SYNTHETIC_PTREGS_OFFSET);
 	REQUIRE(raw.v[1] == (uint64_t)__NR_bpf);

@@ -48,6 +48,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
+#include <new>
+#include <sched.h>
 #include <vector>
 #include "syscall_server_utils.hpp"
 #include "local_epoll.hpp"
@@ -298,10 +300,18 @@ enum class analysis_event_kind : uint8_t {
 	sys_enter_raw_tracepoint,
 };
 
-// Flat fixed-size .bss table; no heap container or lock; free slots have handle_fd < 0.
+// Flat fixed-size .bss table, no lock. handle_fd is FREE, BUSY (being
+// filled or torn down) or the live handle the client closes. A live entry
+// owns its program, JIT-compiled once at attach. Lookups pin an entry
+// through `users` before running it; the closer retires the handle first,
+// then frees the program once no lookup holds it. BPF programs terminate,
+// so that wait is bounded by one program run (capped at 100 ms).
+constexpr int ANALYSIS_SLOT_FREE = -1;
+constexpr int ANALYSIS_SLOT_BUSY = -2;
 struct analysis_attach_entry {
-	int handle_fd = -1;
-	int prog_fd = -1;
+	std::atomic<int> handle_fd{ ANALYSIS_SLOT_FREE };
+	std::atomic<uint32_t> users{ 0 };
+	bpftime::bpftime_prog *prog = nullptr;
 	uint64_t cookie = 0;
 	analysis_event_kind kind =
 		analysis_event_kind::sys_enter_bpf_tracepoint;
@@ -310,22 +320,65 @@ analysis_attach_entry analysis_attaches[16];
 
 void forget_analysis_attach(int handle_fd) noexcept
 {
-	for (auto &entry : analysis_attaches)
-		if (entry.handle_fd == handle_fd)
-			entry.handle_fd = -1;
+	if (handle_fd < 0)
+		return;
+	for (auto &entry : analysis_attaches) {
+		int expected = handle_fd;
+		if (entry.handle_fd.load(std::memory_order_relaxed) != handle_fd ||
+		    !entry.handle_fd.compare_exchange_strong(
+			    expected, ANALYSIS_SLOT_BUSY))
+			continue;
+		const auto deadline = std::chrono::steady_clock::now() +
+				      std::chrono::milliseconds(100);
+		while (entry.users.load() != 0) {
+			// A pin that outlives the budget (e.g. inherited from a
+			// thread that did not survive fork) leaks the program
+			// and keeps the slot BUSY instead of freeing it in use.
+			if (std::chrono::steady_clock::now() > deadline)
+				return;
+			sched_yield();
+		}
+		delete entry.prog;
+		entry.prog = nullptr;
+		entry.handle_fd.store(ANALYSIS_SLOT_FREE);
+	}
 }
 
-// Registers under the handle the client closes; false when the table is full.
-bool register_analysis_attach(int handle_fd, int prog_fd, uint64_t cookie,
-			      analysis_event_kind kind) noexcept
+// Compiles the program once and registers it under the handle the client
+// closes. Returns 0 or a negative errno: -EINVAL when the program cannot
+// be loaded (the kernel rejects such a program before attach), -ENOSPC
+// when the table is full.
+int register_analysis_attach(int handle_fd, int prog_fd, uint64_t cookie,
+			     analysis_event_kind kind) noexcept
 {
-	for (auto &entry : analysis_attaches) {
-		if (entry.handle_fd >= 0)
-			continue;
-		entry = { handle_fd, prog_fd, cookie, kind };
-		return true;
+	const auto *handler = std::get_if<bpftime::bpf_prog_handler>(
+		&bpftime::shm_holder.global_shared_memory.get_handler(prog_fd));
+	if (handler == nullptr)
+		return -EBADF;
+	auto *prog = new (std::nothrow) bpftime::bpftime_prog(
+		handler->insns.data(), handler->insns.size(),
+		handler->name.c_str());
+	if (prog == nullptr)
+		return -ENOMEM;
+	prog->set_prog_fd(prog_fd);
+	if (bpftime::load_prog_and_helpers(
+		    prog, bpftime::bpftime_get_runtime_config()) < 0) {
+		delete prog;
+		return -EINVAL;
 	}
-	return false;
+	for (auto &entry : analysis_attaches) {
+		int expected = ANALYSIS_SLOT_FREE;
+		if (!entry.handle_fd.compare_exchange_strong(
+			    expected, ANALYSIS_SLOT_BUSY))
+			continue;
+		entry.prog = prog;
+		entry.cookie = cookie;
+		entry.kind = kind;
+		entry.handle_fd.store(handle_fd);
+		return 0;
+	}
+	delete prog;
+	return -ENOSPC;
 }
 
 bool is_sys_enter_bpf_perf_event(int perf_fd) noexcept
@@ -344,18 +397,7 @@ bool is_sys_enter_bpf_perf_event(int perf_fd) noexcept
 void run_analysis_program(const analysis_attach_entry &entry, int cmd,
 			  const union bpf_attr *attr, size_t size) noexcept
 {
-	const auto *handler = std::get_if<bpftime::bpf_prog_handler>(
-		&bpftime::shm_holder.global_shared_memory.get_handler(
-			entry.prog_fd));
-	if (handler == nullptr)
-		return;
-	bpftime::bpftime_prog prog(handler->insns.data(),
-				   handler->insns.size(),
-				   handler->name.c_str());
-	prog.set_prog_fd(entry.prog_fd);
-	if (bpftime::load_prog_and_helpers(
-		    &prog, bpftime::bpftime_get_runtime_config()) < 0)
-		return;
+	const bpftime::bpftime_prog &prog = *entry.prog;
 	bpftime::current_thread_bpf_cookie = entry.cookie;
 	uint64_t retval = 0;
 	if (entry.kind == analysis_event_kind::sys_enter_bpf_tracepoint) {
@@ -379,9 +421,16 @@ void run_analysis_program(const analysis_attach_entry &entry, int cmd,
 void fire_analysis_tracepoints(int cmd, const union bpf_attr *attr,
 			       size_t size) noexcept
 {
-	for (const auto &entry : analysis_attaches)
-		if (entry.handle_fd >= 0)
+	for (auto &entry : analysis_attaches) {
+		if (entry.handle_fd.load(std::memory_order_relaxed) < 0)
+			continue;
+		// Pin, then recheck: a closer that retired the handle either
+		// sees this pin and waits, or this load sees the retirement.
+		entry.users.fetch_add(1);
+		if (entry.handle_fd.load() >= 0)
 			run_analysis_program(entry, cmd, attr, size);
+		entry.users.fetch_sub(1);
+	}
 }
 } // namespace
 #else
@@ -1405,12 +1454,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		// Register under the fd returned to the caller: the fallback
 		// path closed reserved_fd and created the link under a new id.
-		if (id >= 0 && is_sys_enter_bpf_perf_event(target_fd) &&
-		    !register_analysis_attach(
-			    id, prog_fd,
-			    attr->link_create.perf_event.bpf_cookie,
-			    analysis_event_kind::sys_enter_bpf_tracepoint)) {
-			handle_close(id); errno = ENOSPC; return -1;
+		if (id >= 0 && is_sys_enter_bpf_perf_event(target_fd)) {
+			int err = register_analysis_attach(
+				id, prog_fd,
+				attr->link_create.perf_event.bpf_cookie,
+				analysis_event_kind::sys_enter_bpf_tracepoint);
+			if (err < 0) {
+				handle_close(id); errno = -err; return -1;
+			}
 		}
 		return id;
 	}
@@ -1433,10 +1484,11 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		int fd = create_unlinked_mock_fd(true);
 		if (fd < 0)
 			return -1;
-		if (!register_analysis_attach(
+		if (int err = register_analysis_attach(
 			    fd, prog_fd, attr->raw_tracepoint.cookie,
-			    analysis_event_kind::sys_enter_raw_tracepoint)) {
-			orig_close_fn(fd); errno = ENOSPC; return -1;
+			    analysis_event_kind::sys_enter_raw_tracepoint);
+		    err < 0) {
+			orig_close_fn(fd); errno = -err; return -1;
 		}
 		return fd;
 	}
@@ -1910,12 +1962,14 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		}
 		res = bpftime_attach_perf_to_bpf(fd, data);
 		if (res >= 0) {
-			if (is_sys_enter_bpf_perf_event(fd) &&
-			    !register_analysis_attach(
-				    fd, static_cast<int>(data), 0,
-				    analysis_event_kind::
-					    sys_enter_bpf_tracepoint)) {
-				errno = ENOSPC; return -1;
+			int err = is_sys_enter_bpf_perf_event(fd) ?
+					  register_analysis_attach(
+						  fd, static_cast<int>(data), 0,
+						  analysis_event_kind::
+							  sys_enter_bpf_tracepoint) :
+					  0;
+			if (err < 0) {
+				errno = -err; return -1;
 			}
 			return bpftime_is_software_perf_event(fd) ? 0 : res;
 		}
