@@ -282,8 +282,8 @@ def run_test_maps(a, ks):
                           for f in os.listdir(os.path.join(ks, "map_tests")) if f.endswith(".c"))
         rc, _, err = run_cmd([
             "gcc", "-O2", "-Wno-unused-function",
-            f"-I{ks}", f"-I{ks}/tools/include", f"-I{linux}/tools/include/uapi",
-            f"-I{linux}/tools/include", f"-I{linux}/tools/lib", f"-I{linux}/tools/testing/selftests",
+            f"-I{ks}", f"-I{ks}/tools/include", f"-I{linux}/tools/lib",
+            f"-I{linux}/tools/include", f"-I{linux}/tools/include/uapi", f"-I{linux}/tools/testing/selftests",
             c_path, os.path.join(ks, "testing_helpers.o"), *map_objs,
             os.path.join(ks, "tools", "build", "libbpf", "libbpf.a"),
             "-lelf", "-lz", "-lrt", "-lpthread", "-lm", "-o", bin_path], cwd=ks, timeout=60)
