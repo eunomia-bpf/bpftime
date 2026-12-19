@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: clamp `BPFTIME_MAX_FD_COUNT` to the attach-context capacity (6144)** (#1431).
+
+  > 我就是maintainer，你可以直接让我决定
+
+  - **Maintainer's choice**: selected the option "Clamp the config to 6144 (Recommended)" when asked how to handle handlers above the 6144-entry attach-context tables while `BPFTIME_MAX_FD_COUNT` allowed up to 1M.
+  - `MAX_MAX_FD_COUNT` (`runtime/include/bpftime_config.hpp`) is now `DEFAULT_MAX_FD_COUNT` (6144) and `BPFTIME_MAX_INSTANTIATED_HANDLERS` is defined from it, so the shared handler table, every process's attach-context tables and the syscall server's deferred-close bitmap share one bound. The config parser clamps a larger value with one warning through the bpftime logger; the loader stores the clamped config in shared memory and creates the handler table, so agents and the syscall server agree. `init_attach_ctx_from_handlers` keeps a bounded scan but no longer counts over-capacity ids, which can no longer occur.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?

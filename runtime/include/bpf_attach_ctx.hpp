@@ -209,8 +209,7 @@ using attach_private_data_creator =
 // Bounds for the process-local attach context tables (match SHM handler ceiling).
 constexpr std::size_t BPFTIME_MAX_ATTACH_IMPL_TYPES = 32;
 constexpr std::size_t BPFTIME_MAX_HELPER_IDS = 1024;
-constexpr std::size_t BPFTIME_MAX_INSTANTIATED_HANDLERS =
-	DEFAULT_MAX_FD_COUNT;
+constexpr std::size_t BPFTIME_MAX_INSTANTIATED_HANDLERS = MAX_MAX_FD_COUNT;
 constexpr std::size_t BPFTIME_MAX_TEST_RUN_CACHE_ENTRIES = 64;
 class bpf_attach_ctx {
 public:
