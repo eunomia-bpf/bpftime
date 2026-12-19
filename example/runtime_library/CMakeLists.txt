@@ -9,7 +9,7 @@ endif()
 add_executable(runtime_library main.cpp
   $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
 target_link_libraries(runtime_library PRIVATE
-  runtime bpftime_simple_attach_impl)
+  runtime bpftime_ubpf_vm bpftime_simple_attach_impl)
 target_include_directories(runtime_library PRIVATE ${SIMPLE_ATTACH_IMPL_INCLUDE})
 # The object above retains constructor-based uBPF factory registration,
 # which an ordinary static archive link may discard.

@@ -60,7 +60,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
     add_executable(bpftime_ubpf_lifetime_test
       test/ubpf_lifetime.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_lifetime_test PRIVATE bpftime_vm)
+    target_link_libraries(bpftime_ubpf_lifetime_test PRIVATE bpftime_vm bpftime_ubpf_vm)
     target_include_directories(bpftime_ubpf_lifetime_test PRIVATE
       compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_lifetime_test PRIVATE cxx_std_17)
@@ -71,7 +71,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
     add_executable(bpftime_ubpf_jit_buffer_test
       test/ubpf_jit_buffer.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_jit_buffer_test PRIVATE bpftime_vm)
+    target_link_libraries(bpftime_ubpf_jit_buffer_test PRIVATE bpftime_vm bpftime_ubpf_vm)
     target_include_directories(bpftime_ubpf_jit_buffer_test PRIVATE
       compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_jit_buffer_test PRIVATE cxx_std_17)
@@ -80,7 +80,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
     add_executable(bpftime_ubpf_local_calls_test
       test/ubpf_local_calls.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_local_calls_test PRIVATE bpftime_vm)
+    target_link_libraries(bpftime_ubpf_local_calls_test PRIVATE bpftime_vm bpftime_ubpf_vm)
     target_include_directories(bpftime_ubpf_local_calls_test PRIVATE
       compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_local_calls_test PRIVATE cxx_std_17)

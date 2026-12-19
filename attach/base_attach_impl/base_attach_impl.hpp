@@ -190,6 +190,12 @@ class base_attach_impl {
 	{
 	}
 
+	// True when this backend runs links inside a signal-handler frame.
+	virtual bool runs_in_signal_context() const
+	{
+		return false;
+	}
+
 	/// Call some features provide by specified attach implementation.
 	virtual void *call_attach_specific_function(const std::string &name,
 						    void *data)

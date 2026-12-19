@@ -106,6 +106,10 @@ class trap_attach_impl final : public base_attach_impl {
 		ebpf_helper_register_callback register_callback) override;
 	void *call_attach_specific_function(const std::string &name,
 					    void *data) override;
+	bool runs_in_signal_context() const override
+	{
+		return true;
+	}
 
     private:
 	int attach_at(void *func_addr, attach_entry_callback &&cb);

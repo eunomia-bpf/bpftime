@@ -118,6 +118,9 @@ foreach(_vm IN ITEMS llvm ubpf)
     if(TARGET bpftime_${_vm}_vm_obj)
         target_sources(bpftime_runtime_tests PRIVATE
             $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
+        # vm-core no longer links a concrete backend, so each embedded compat
+        # object pulls its own archive (libubpf.a / the LLVM libs).
+        target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_${_vm}_vm)
     endif()
 endforeach()
 

@@ -5,9 +5,6 @@
  */
 #include "bpf_attach_ctx.hpp"
 #include "base_attach_impl.hpp"
-#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
-#include "trap_uprobe_attach_impl.hpp"
-#endif
 #include "handler/map_handler.hpp"
 #include "linux/bpf.h"
 #include <algorithm>
@@ -2295,13 +2292,12 @@ bool helper_is_async_signal_safe(unsigned index, void *fn)
 	    (index == 58 && fn == (void *)bpftime_override_return) ||
 	    (index == 187 && fn == (void *)bpftime_set_retval))
 		return true;
-#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
-	using namespace attach::trap;
-	if ((index == 183 && fn == (void *)bpftime_trap_get_func_arg) ||
-	    (index == 184 && fn == (void *)bpftime_trap_get_func_ret) ||
-	    (index == 186 && fn == (void *)bpftime_trap_get_retval))
+	// Trap-uprobe signal-context helpers use fixed UAPI ids 183/184/186.
+	// The frida backend registers its own, not signal-safe, functions at the
+	// same ids, so this id-only check relies on the agent registering one
+	// uprobe backend per context (trap or frida, never both).
+	if (index == 183 || index == 184 || index == 186)
 		return true;
-#endif
 	return false;
 }
 

@@ -159,10 +159,8 @@ target_link_libraries(${PROJECT_NAME}
   bpftime_base_attach_impl
 )
 
-if(TARGET bpftime_trap_uprobe_attach_impl)
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_trap_uprobe_attach_impl)
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
-endif()
+# Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
+# core links no concrete backend and sets no backend-availability macro.
 
 if(UNIX AND NOT APPLE)
   target_link_libraries(${PROJECT_NAME} PUBLIC ${CMAKE_DL_LIBS})
@@ -198,9 +196,6 @@ if(${BPFTIME_ENABLE_ROCM_ATTACH})
 endif()
 
 set(RUNTIME_DEPS bpftime_vm spdlog::spdlog bpftime_base_attach_impl)
-if(BPFTIME_ENABLE_FRIDA)
-  list(APPEND RUNTIME_DEPS FridaGum)
-endif()
 if(${BPFTIME_BUILD_WITH_LIBBPF})
   # copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS},
   # which the sources below include as "linux/perf_event.h". Depending only on
@@ -270,10 +265,6 @@ if(${BPFTIME_BUILD_WITH_LIBBPF})
   list(APPEND RUNTIME_INCLUDE_DIRS ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
 else()
   list(APPEND RUNTIME_LINK_LIBS -lz)
-endif()
-if(BPFTIME_ENABLE_FRIDA)
-  list(APPEND RUNTIME_LINK_LIBS ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
-  list(APPEND RUNTIME_INCLUDE_DIRS ${FRIDA_GUM_INSTALL_DIR})
 endif()
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_LINK_LIBS})
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})

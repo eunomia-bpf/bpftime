@@ -5,9 +5,6 @@
  */
 #include "attach_private_data.hpp"
 #include "base_attach_impl.hpp"
-#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
-#include "trap_uprobe_attach_impl.hpp"
-#endif
 #include "bpftime_shm.hpp"
 
 #include "handler/link_handler.hpp"
@@ -553,12 +550,11 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		}
 #endif
 		auto cookie = handler.attach_cookie;
-#if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
-		if (dynamic_cast<attach::trap::trap_attach_impl *>(attach_impl)) {
-			if (int err = prog->prepare_for_signal_execution(); err < 0)
+		if (attach_impl->runs_in_signal_context()) {
+			if (int err = prog->prepare_for_signal_execution();
+			    err < 0)
 				return err;
 		}
-#endif
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
 				if (auto *ctx = attach::current_signal_callback)
