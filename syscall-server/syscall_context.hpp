@@ -128,6 +128,16 @@ class syscall_context {
 	// initialized, and post-initialization mocking is still on. Handlers
 	// must call this instead of re-reading the three conditions separately.
 	bool mock_active_for_current_thread() const noexcept;
+	// True when the shared mock-active gate (including run_with_kernel)
+	// forces a handler to pass the syscall through to the host unchanged.
+	bool mocking_gate_blocks() const noexcept;
+	// Forward an emulated bpf()/perf_event_open() request to the real
+	// kernel syscall with the exact kernel-ABI argument packing.
+	inline long forward_bpf_to_kernel(int cmd, union bpf_attr *attr,
+					  size_t size) noexcept;
+	inline int forward_perf_event_open(perf_event_attr *attr, pid_t pid,
+					   int cpu, int group_fd,
+					   unsigned long flags);
 
 	// enable userspace eBPF runing with kernel eBPF.
 	bool run_with_kernel = false;
