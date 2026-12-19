@@ -859,6 +859,13 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
 	bpftime_set_probe_read_window_config(config);
+	// Matching Git commits share the exact handler name, so rebuilds are
+	// reproducible and ccache-safe; different commits miss the lookup and fail open cleanly.
+	// Without Git, the compile time of this file names the build.
+#ifndef BPFTIME_SHM_HANDLER_NAME
+#define BPFTIME_SHM_HANDLER_NAME "bpftime_handler_" __DATE__ "_" __TIME__
+#endif
+	static constexpr char handler_name[] = BPFTIME_SHM_HANDLER_NAME;
 	if (type == shm_open_type::SHM_OPEN_ONLY) {
 		SPDLOG_DEBUG("start: bpftime_shm for client setup");
 		// open the shm
@@ -871,8 +878,13 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		// segment_manager mutex.
 		auto *seg_mgr = segment.get_segment_manager();
 		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
-					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
+					 handler_name)
 				  .first;
+		if (manager == nullptr) {
+			SPDLOG_ERROR(
+				"handler manager missing from shared memory; the segment uses an incompatible layout, failing open");
+			return;
+		}
 		runtime_config =
 			seg_mgr->find_no_lock<struct runtime_config>(
 				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
@@ -922,10 +934,23 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			segment = boost::interprocess::managed_shared_memory(
 				boost::interprocess::open_or_create, shm_name,
 				memory_size << 20);
+			// Foreign named objects without a manager of our
+			// layout mean an incompatible segment: refuse it
+			// instead of stamping a manager into foreign memory.
+			auto *seg_mgr = segment.get_segment_manager();
+			if (seg_mgr->get_num_named_objects() != 0 &&
+			    seg_mgr->find_no_lock<bpftime::handler_manager>(
+					    handler_name)
+				    .first == nullptr) {
+				SPDLOG_ERROR(
+					"segment {} has an incompatible layout",
+					shm_name);
+				return;
+			}
 		}
 
 		manager = shm_find_or_construct<bpftime::handler_manager>(
-			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
+			segment, handler_name, segment,
 			max_fd_count);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 
@@ -960,7 +985,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: segment");
 
 		manager = shm_construct<bpftime::handler_manager>(
-			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
+			segment, handler_name, segment,
 			max_fd_count);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
 

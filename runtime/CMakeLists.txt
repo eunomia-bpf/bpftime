@@ -121,6 +121,58 @@ endif()
 if(${BPFTIME_UBPF_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UBPF_JIT=1)
 endif()
+
+# Version the shared-memory handler name with the Git commit so processes
+# built from the same commit share one segment while mismatched builds fail
+# the handler lookup and fail open. A fixed value per commit keeps rebuilds
+# reproducible and ccache-friendly. Without Git the source falls back to its
+# compile time.
+execute_process(
+  COMMAND git rev-parse --short=12 HEAD
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE BPFTIME_SHM_COMMIT
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(BPFTIME_SHM_COMMIT)
+  # Reconfigure when HEAD or its branch moves, so an existing build directory
+  # does not keep an older commit's name.
+  execute_process(
+    COMMAND git rev-parse --git-path HEAD --git-path packed-refs
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE BPFTIME_SHM_GIT_FILES
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  execute_process(
+    COMMAND git symbolic-ref -q HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE BPFTIME_SHM_GIT_REF
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if(BPFTIME_SHM_GIT_REF)
+    execute_process(
+      COMMAND git rev-parse --git-path ${BPFTIME_SHM_GIT_REF}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      OUTPUT_VARIABLE BPFTIME_SHM_GIT_REF_FILE
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    string(APPEND BPFTIME_SHM_GIT_FILES "\n${BPFTIME_SHM_GIT_REF_FILE}")
+  endif()
+  string(REPLACE "\n" ";" BPFTIME_SHM_GIT_FILES "${BPFTIME_SHM_GIT_FILES}")
+  foreach(git_file IN LISTS BPFTIME_SHM_GIT_FILES)
+    get_filename_component(git_file "${git_file}" ABSOLUTE
+                           BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+    if(EXISTS "${git_file}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${git_file}")
+    endif()
+  endforeach()
+  target_compile_definitions(runtime PRIVATE
+    BPFTIME_SHM_HANDLER_NAME="bpftime_handler_${BPFTIME_SHM_COMMIT}"
+  )
+endif()
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
   COMMAND /bin/bash ${CMAKE_CURRENT_SOURCE_DIR}/generate_syscall_id_table.sh "${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h"

@@ -295,3 +295,22 @@ TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 	peer.destroy_ptr(arr);
 }
 #endif
+
+#if defined(__linux__)
+#include "bpftime_shm_internal.hpp"
+TEST_CASE("a foreign-layout segment fails open without gaining a manager",
+	  "[shm_safe]")
+{
+	const std::string name =
+		"bpftime_test_abi_legacy_" + std::to_string(getpid());
+	shm_segment_cleaner cleaner{ name };
+	managed_shared_memory seg(create_only, name.c_str(), 4 << 20);
+	seg.construct<handler_manager>("bpftime_handler")(seg, 128);
+	bpftime_shm client(name.c_str(), shm_open_type::SHM_OPEN_ONLY);
+	REQUIRE(client.get_manager() == nullptr);
+	bpftime_shm server(name.c_str(),
+			   shm_open_type::SHM_CREATE_OR_OPEN);
+	REQUIRE(server.get_manager() == nullptr);
+	REQUIRE(seg.get_num_named_objects() == 1);
+}
+#endif
