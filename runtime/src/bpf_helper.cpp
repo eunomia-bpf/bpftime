@@ -156,11 +156,12 @@ static bool mach_read_overwrite(void *dst, const void *src,
 }
 #endif
 
-#if __linux__ && (defined(ENABLE_PROBE_READ_CHECK) ||                          \
-		  defined(ENABLE_PROBE_WRITE_CHECK))
+#if __linux__
 // Shared process_vm_readv/process_vm_writev transport: a read lands remote
 // src into local dst, a write sends local src to remote dst, so the two
-// iovecs only swap order with the syscall number.
+// iovecs only swap order with the syscall number. It stays outside the
+// ENABLE_PROBE_*_CHECK guards because the unchecked build still reaches it
+// through probe_read_perf_override().
 static bool vm_rwvec(pid_t pid, void *dst, const void *src, size_t size,
 		     bool write) noexcept
 {
@@ -170,7 +171,10 @@ static bool vm_rwvec(pid_t pid, void *dst, const void *src, size_t size,
 		       static_cast<long>(pid), &local, 1L, &remote, 1L,
 		       0L) == static_cast<ssize_t>(size);
 }
+#endif
 
+#if __linux__ && (defined(ENABLE_PROBE_READ_CHECK) ||                          \
+		  defined(ENABLE_PROBE_WRITE_CHECK))
 static pid_t probe_access_target_pid() noexcept
 {
 	return probe_access_atfork_status == 0 ? probe_access_pid : getpid();
