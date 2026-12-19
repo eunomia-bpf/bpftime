@@ -159,15 +159,15 @@ int bpftime_perf_event_disable(int fd)
 
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd)
 {
-	return shm_holder.global_shared_memory.attach_perf_to_bpf(perf_fd,
-								  bpf_fd, {});
+	return shm_holder.global_shared_memory.attach_perf_to_bpf(
+		-1, perf_fd, bpf_fd, {});
 }
 
 int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 					   uint64_t cookie)
 {
 	return shm_holder.global_shared_memory.attach_perf_to_bpf(
-		perf_fd, bpf_fd, cookie);
+		-1, perf_fd, bpf_fd, cookie);
 }
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
