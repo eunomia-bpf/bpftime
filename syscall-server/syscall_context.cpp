@@ -55,6 +55,7 @@
 #include "seccomp_raw_syscall.hpp"
 #include "perf_event_sampler.hpp"
 #include "synthetic_kallsyms.hpp"
+#include "bpf_iter_task.hpp"
 #include <optional>
 #include <sys/mman.h>
 #include <string>
@@ -78,6 +79,11 @@
 			    .src_reg = 0,                                      \
 			    .off = 0,                                          \
 			    .imm = IMM })
+#endif
+
+// Older distro UAPI headers predate the iterator command.
+#ifndef BPF_ITER_CREATE
+#define BPF_ITER_CREATE 33
 #endif
 
 using namespace bpftime;
@@ -640,6 +646,15 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+	if (closing_prog && static_cast<size_t>(fd) < MAX_MAX_FD_COUNT)
+		iter_task_progs[fd >> 6].fetch_and(~(1ULL << (fd & 63)));
+	if (fd >= 0 &&
+	    static_cast<size_t>(fd) < iter_task_link_targets.size()) {
+		iter_task_link_fds[fd >> 6].fetch_and(
+			~(1ULL << (fd & 63)), std::memory_order_acq_rel);
+		iter_task_link_targets[fd].store(0,
+						  std::memory_order_relaxed);
+	}
 	release_map_in_map_refs(fd);
 	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
@@ -1357,8 +1372,28 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				attr->prog_type);
 			SPDLOG_DEBUG("Loaded program `{}` id={}",
 				     attr->prog_name, id);
-			if (id < 0)
+			if (id < 0) {
 				orig_close_fn(reserved_fd);
+				return id;
+			}
+#if __linux__
+			// Mark task-iterator programs; only their links are emulated.
+			if ((size_t)id < MAX_MAX_FD_COUNT) {
+				const bool task_iter =
+					attr->expected_attach_type ==
+						BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE &&
+					attr->attach_btf_obj_fd == 0 &&
+					attr->attach_btf_id ==
+						iter_task::layout()
+							.iter_task_func_id &&
+					attr->attach_btf_id != 0;
+				auto &w = iter_task_progs[id >> 6];
+				if (task_iter)
+					w.fetch_or(1ULL << (id & 63));
+				else
+					w.fetch_and(~(1ULL << (id & 63)));
+			}
+#endif
 			return id;
 		}
 	case BPF_LINK_CREATE: {
@@ -1375,12 +1410,62 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 					       (long)(uintptr_t)attr,
 					       (long)size);
 		}
+		// Copy only the caller's `size` bytes into a zeroed local;
+		// the shared-memory args struct is exactly the kernel union.
+		bpf_link_create_args link_args{};
+		memcpy(static_cast<void *>(&link_args), &attr->link_create,
+		       std::min(size, sizeof(link_args)));
+		// SEC("iter/task"): only links of task-iterator progs are emulated.
+		const bool task_iter =
+			attach_type == BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE &&
+			prog_fd < MAX_MAX_FD_COUNT &&
+			bpftime_is_prog_fd(prog_fd) &&
+			(iter_task_progs[prog_fd >> 6].load() &
+			 (1ULL << (prog_fd & 63)));
+		iter_task_link_target target{};
+		if (task_iter && link_args.iter_info != 0 &&
+		    link_args.iter_info_len >= sizeof(__u32)) {
+			// Kernel bpf_iter_link_info.task: { tid, pid, pid_fd }.
+			__u32 task[3] = {};
+			memcpy(task,
+			       (const void *)(uintptr_t)link_args.iter_info,
+			       std::min<size_t>(link_args.iter_info_len,
+						sizeof(task)));
+			target.tid = task[0];
+			target.pid = task[1];
+			// No pid: resolve a pidfd's leader via its fdinfo.
+			if (target.pid == 0 && task[2] > 0) {
+				char fdinfo_path[64];
+				snprintf(fdinfo_path, sizeof(fdinfo_path),
+					 "/proc/self/fdinfo/%u", task[2]);
+				int info_fd = orig_openat_fn(
+					AT_FDCWD, fdinfo_path,
+					O_RDONLY | O_CLOEXEC, 0);
+				if (info_fd >= 0) {
+					char info_buf[256];
+					long n = orig_syscall_fn(
+						__NR_read, info_fd,
+						(long)info_buf,
+						sizeof(info_buf) - 1, 0, 0, 0);
+					orig_close_fn(info_fd);
+					if (n > 0) {
+						info_buf[n] = '\0';
+						const char *pid_line =
+							strstr(info_buf, "Pid:");
+						unsigned int resolved = 0;
+						if (pid_line &&
+						    sscanf(pid_line,
+							   "Pid:\t%u",
+							   &resolved) == 1)
+							target.pid = resolved;
+					}
+				}
+			}
+		}
 		int reserved_fd = reserve_handle_fd(true);
 		if (reserved_fd < 0)
 			return -1;
-		int id = bpftime_link_create(
-			reserved_fd,
-			(bpf_link_create_args *)&attr->link_create);
+		int id = bpftime_link_create(reserved_fd, &link_args);
 		SPDLOG_DEBUG("Created link {}", id);
 		if (id < 0 && bpftime_is_prog_fd(prog_fd) &&
 		    bpftime_is_perf_event_fd(target_fd) &&
@@ -1390,12 +1475,101 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			SPDLOG_DEBUG(
 				"Attaching perf event {} to prog {}, with bpf cookie {:x}",
 				target_fd, prog_fd, cookie);
-				id = bpftime_attach_perf_to_bpf_with_cookie(target_fd, prog_fd, cookie);
+			id = bpftime_attach_perf_to_bpf_with_cookie(
+				target_fd, prog_fd, cookie);
 		} else if (id < 0) {
 			orig_close_fn(reserved_fd);
+		} else if (task_iter &&
+			   static_cast<size_t>(id) <
+				   iter_task_link_targets.size()) {
+			// Publish the resolved target lock-free in the
+			// process-local flat slot indexed by the link fd
+			// (target before occupancy).
+			const uint64_t packed =
+				(static_cast<uint64_t>(target.pid) << 32) |
+				static_cast<uint32_t>(target.tid);
+			iter_task_link_targets[id].store(
+				packed, std::memory_order_relaxed);
+			iter_task_link_fds[id >> 6].fetch_or(
+				1ULL << (id & 63),
+				std::memory_order_release);
 		}
 		return id;
 	}
+#if __linux__
+	case BPF_ITER_CREATE: {
+		const int link_fd = (int)attr->iter_create.link_fd;
+		const auto *link = std::get_if<bpftime::bpf_link_handler>(
+			&bpftime::shm_holder.global_shared_memory
+				 .get_handler(link_fd));
+		// Task-iterator links are recorded process-locally at link
+		// create in a lock-free flat slot; everything else keeps the
+		// real syscall.
+		iter_task_link_target target{};
+		bool task_link = false;
+		if (!run_with_kernel && link != nullptr &&
+		    link->args.attach_type ==
+			    BPFTIME_BPF_TRACE_ITER_ATTACH_TYPE &&
+		    link_fd >= 0 &&
+		    static_cast<size_t>(link_fd) <
+			    iter_task_link_targets.size()) {
+			const size_t idx = static_cast<size_t>(link_fd);
+			if (iter_task_link_fds[idx >> 6].load(
+				    std::memory_order_acquire) &
+			    (1ULL << (idx & 63))) {
+				const uint64_t packed =
+					iter_task_link_targets[idx].load(
+						std::memory_order_acquire);
+				target.pid =
+					static_cast<uint32_t>(packed >> 32);
+				target.tid = static_cast<uint32_t>(packed);
+				task_link = true;
+			}
+		}
+		if (run_with_kernel || !task_link) {
+			return orig_syscall_fn(__NR_bpf, (long)cmd,
+					       (long)(uintptr_t)attr,
+					       (long)size);
+		}
+		// Only written pages are backed until the sweep fills them.
+		std::unique_ptr<uint8_t[]> buf(
+			new (std::nothrow)
+				uint8_t[BPFTIME_ITER_TASK_OUTPUT_CAP]);
+		if (!buf) {
+			errno = ENOMEM;
+			return -1;
+		}
+		size_t out_len = 0;
+		const int rc = bpftime::iter_task::run_sweep(
+			*link, target.pid, target.tid,
+			{ buf.get(), BPFTIME_ITER_TASK_OUTPUT_CAP }, out_len);
+		if (rc < 0) {
+			errno = -rc;
+			return -1;
+		}
+		// Unlinked regular fd consumed by plain read(2).
+		const int iter_fd = create_unlinked_mock_fd(true);
+		if (iter_fd < 0)
+			return -1;
+		for (size_t off = 0; off < out_len;) {
+			ssize_t w = orig_syscall_fn(
+				__NR_write, iter_fd, (long)(buf.get() + off),
+				(long)(out_len - off), 0L, 0L, 0L);
+			if (w <= 0) {
+				orig_close_fn(iter_fd);
+				errno = EIO;
+				return -1;
+			}
+			off += (size_t)w;
+		}
+		if (orig_syscall_fn(__NR_lseek, iter_fd, 0L, SEEK_SET, 0L,
+				    0L, 0L) < 0) {
+			orig_close_fn(iter_fd);
+			return -1;
+		}
+		return iter_fd;
+	}
+#endif
 	case BPF_RAW_TRACEPOINT_OPEN: {
 		// Kernel mode keeps using the kernel's raw tracepoint
 		// implementation; the emulation only serves userspace mode.

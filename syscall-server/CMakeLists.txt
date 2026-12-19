@@ -35,16 +35,17 @@ endif()
 
 target_link_libraries(bpftime-syscall-server PUBLIC
     runtime
+    bpftime_bpf_iter_attach_impl
     -lpthread
     -lm
     -ldl
     spdlog::spdlog)
 
-# ARCHITECTURE INVARIANT (enforced below): bpftime-syscall-server must never
-# link or include any attach/ library (which may pull frida/capstone) and must
-# never reference frida/capstone itself. Rootless tracepoint id synthesis is
-# implemented locally in syscall_server_utils.cpp using only the runtime-level
-# generated syscall name->number table (the syscall_id_table target).
+# ARCHITECTURE INVARIANT (enforced below): bpftime-syscall-server never links
+# an attach/ library that pulls frida/capstone. The sole exception is the
+# frida/capstone-free header-only bpftime_bpf_iter_attach_impl INTERFACE,
+# reached via a bare #include (never an "attach/" path). Rootless tracepoint
+# id synthesis stays local and uses only the syscall_id_table.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_dependencies(bpftime-syscall-server syscall_id_table)
     target_include_directories(bpftime-syscall-server PRIVATE

@@ -734,6 +734,12 @@ get_synthetic_file_content(const std::filesystem::path &path)
 	return {};
 }
 
+const char *get_vmlinux_btf_path()
+{
+	const char *path = getenv("BPFTIME_BTF_PATH");
+	return (path != nullptr && path[0] != '\0') ? path : nullptr;
+}
+
 std::optional<std::string>
 resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 {
@@ -747,10 +753,11 @@ resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 	if (is_synthetic_kallsyms_path(virtual_path) &&
 	    kallsyms_override != nullptr && kallsyms_override[0] != '\0')
 		return std::string(kallsyms_override);
-	const char *btf_override = getenv("BPFTIME_BTF_PATH");
-	if (virtual_path == "/sys/kernel/btf/vmlinux" && btf_override != nullptr &&
-	    btf_override[0] != '\0')
-		return std::string(btf_override);
+	if (virtual_path == "/sys/kernel/btf/vmlinux") {
+		const char *btf_override = get_vmlinux_btf_path();
+		if (btf_override != nullptr)
+			return std::string(btf_override);
+	}
 	// Everything else is only redirected when generated content exists.
 	auto content = get_synthetic_file_content(full_path);
 	if (!content)

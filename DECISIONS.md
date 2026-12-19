@@ -15,6 +15,15 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: place the userspace SEC("iter/task") emulation in a standalone attach component with no shared-memory layout change** (#1396).
+
+  > 1396 是不是放在 attach 里面，包括 perf event 是不是也要在 attch 你们单独一个文件夹但是链接到 syscall server
+
+  - **Placement**: the emulation lives in `attach/bpf_iter_attach_impl/`, a header-only CMake `INTERFACE` target with no build option, frida-free and capstone-free; `bpftime-syscall-server` links it through a bare `#include` and keeps zero frida/capstone dynamic symbols and no frida/capstone `NEEDED` entry.
+  - **Shared-link layout contract**: `bpf_link_create_args` stays byte-for-byte the kernel union with no bpftime-only field appended, so the cross-process shared-memory handler layout is unchanged and no matching-build/segment rollout is required. The task-iterator marker is the process-local per-fd program bitmap, and the resolved `{pid, tid}` target is a syscall-server process-local, lock-free flat `.bss` table indexed directly by link fd (an occupancy atomic bitmap plus one naturally-aligned 64-bit atomic per slot packing pid/tid): it adds no mutex and no heap container, follows the per-process `.bss`-table rule (#1280/#1285), and is invisible to another process attached to the segment. The slot is published at `BPF_LINK_CREATE` (target store before occupancy set) and cleared on link-fd close (occupancy clear before target reset); links on distinct fds never contend and a racing close only empties the slot, after which `BPF_ITER_CREATE` keeps the kernel fallback. Link fds are bounded by the configured handler capacity (`DEFAULT_MAX_FD_COUNT`). `BPF_LINK_CREATE` copies only `min(caller size, sizeof(bpf_link_create_args))` bytes from the caller attr into a zeroed local and never writes back into the caller attr.
+  - **Runtime output contract**: the runtime side is a POD `bpftime_iter_task_ctx` holding a non-owning `std::span<uint8_t>` over the syscall-server's fixed 8 MiB buffer, a cursor, a token, and the current task buffer with its BTF pid offset. `bpf_seq_write` only appends after an explicit remaining-capacity check and returns `-EOVERFLOW`, writing nothing, when full; the runtime allocates nothing and holds no heap container.
+  - **BTF contract**: task field offsets come exclusively from a fully resolved vmlinux `task_struct` BTF, and the nested `se.sum_exec_runtime` inner offset is validated before it is added to the outer offset. If any required field cannot resolve, `resolve_layout()` returns an empty layout and the sweep fails `-EOPNOTSUPP`, so a CO-RE object is never handed guessed offsets.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定

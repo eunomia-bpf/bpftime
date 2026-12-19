@@ -12,6 +12,7 @@ endif()
 add_subdirectory(simple_attach_impl)
 if(UNIX AND NOT APPLE)
   add_subdirectory(syscall_trace_attach_impl)
+  add_subdirectory(bpf_iter_attach_impl)
   # seccomp USER_NOTIF capture moved into syscall-server; the rootless
   # path must not pull in this attach tree (frida/capstone). See
   # runtime/README.md and attach/README.md for the dependency boundary.
