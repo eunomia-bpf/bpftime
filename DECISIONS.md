@@ -16,6 +16,13 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-19: place the moved ELF object loader under the existing `tools/` directory, not a new top-level `object/`** (#1405).
+
+  > 这个不要 top level，你看看放在哪里合适。
+
+  - **No new top-level directory**: the 2026-12-15 rule forbidding new top-level files and directories stays in force. The ELF loader still leaves `runtime/` per the 2026-12-18 "拆出去" decision, but its destination is `tools/object/`, an existing top-level directory that already holds the loader's userspace consumers (`bpftimetool`, the CLI, and the AOT tool).
+  - **Wiring moves with it**: `tools/CMakeLists.txt` adds `object/` under the existing `BPFTIME_BUILD_WITH_LIBBPF` gate before its other subdirectories, the root `CMakeLists.txt` no longer adds it, and the relative build-interface include paths gain one depth level. The `bpftime-object` target name, public include directory, and every consumer link line are unchanged, and no CMake option, environment variable, or flag is added.
+
 - **2026-12-18: move the `runtime/object/` ELF object loader to a top-level `object/` directory with no new flags**.
 
   > runtime/object/ ELF 对象加载器（3 文件，285 行）... 这个也拆出去
