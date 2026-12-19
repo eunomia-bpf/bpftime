@@ -25,10 +25,7 @@
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-#include <bpf_map/shared/kernel_user_map.hpp>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#endif
+ 
 #include <bpf_map/userspace/prog_array.hpp>
 #include <bpf_map/userspace/map_in_maps.hpp>
 #include <unistd.h>
@@ -132,15 +129,7 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 		return fn(static_cast<array_map_of_maps_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
 		return fn(static_cast<hash_map_of_maps_impl *>(get_ptr()));
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return fn(static_cast<kernel_user_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
-		return fn(static_cast<perf_event_array_kernel_user_impl *>(
-			get_ptr()));
-#endif
+ 
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		return fn(static_cast<prog_array_map_impl *>(get_ptr()));
 	default:
@@ -369,15 +358,11 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
 		return -EPERM;
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
-	// This operation historically guarded the kernel-user and prog-array
-	// cases with __linux__, unlike the other map operations. On non-Linux
-	// builds keep that eligibility: these types take the extension-table/
-	// default path instead of dispatching to their impl.
-	if (type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) {
+	// On non-Linux builds the prog-array case historically took the
+	// extension-table/default path instead of dispatching to its impl.
+	// Kernel-user maps are a Linux-only attach library now, so they are
+	// never registered off Linux and reach the ordinary fallback below.
+	if (type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) {
 		auto func_ptr =
 			global_map_ops_table[(int)type].map_get_next_key;
 		if (func_ptr)
@@ -590,20 +575,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, value_size, max_entries, nr_hashes,
 			BloomHashAlgorithm::JHASH);
 	}
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return make_impl.template operator()<kernel_user_map_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id),
-			type, attr.kernel_bpf_map_id, value_size,
-			max_entries);
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
-		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id), 4, 4,
-			sysconf(_SC_NPROCESSORS_ONLN),
-			attr.kernel_bpf_map_id);
-#endif
+ 
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		if (key_size != 4 || value_size != 4)
 			return -EINVAL;
@@ -640,12 +612,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
 	default:
-		// External backends (the GPU maps in attach/) register an
-		// allocator at startup; it stays authoritative so GPU maps
+// External backends (the GPU maps and kernel-user maps in attach/)
+		// register an allocator at startup; it stays authoritative so they
 		// keep working without BPFTIME_ALLOW_EXTERNAL_MAPS.
 		if (auto func_ptr = global_map_ops_table[(int)type].alloc_map;
 		    func_ptr) {
-			SPDLOG_INFO("registered external map type: {}", (int)type);
+			SPDLOG_INFO("registered external map type: {}",
+				    (int)type);
 			map_impl_ptr = nullptr;
 			return func_ptr(id, name.c_str(), attr);
 		}
@@ -736,13 +709,7 @@ bpf_map_handler::try_get_stack_trace_map_impl() const
 		return {};
 	return static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
 }
-std::optional<perf_event_array_kernel_user_impl *>
-bpf_map_handler::try_get_shared_perf_event_array_map_impl() const
-{
-	if (type != bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY)
-		return {};
-	return static_cast<perf_event_array_kernel_user_impl *>(
-		map_impl_ptr.get());
+ 
 }
 
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
@@ -753,6 +720,14 @@ int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 	}
 	global_map_ops_table[map_type] = *ops;
 	return 0;
+}
+
+const bpftime_map_ops &bpftime_get_map_ops(int map_type) noexcept
+{
+	static constexpr bpftime_map_ops empty{};
+	if (map_type < 0 || map_type >= (int)bpf_map_type::BPF_MAP_TYPE_MAX)
+		return empty;
+	return global_map_ops_table[map_type];
 }
 
 void bpf_map_handler::install_external_map_impl(

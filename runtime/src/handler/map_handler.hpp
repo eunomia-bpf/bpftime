@@ -19,7 +19,7 @@
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
+ 
 
 namespace bpftime
 {
@@ -200,8 +200,14 @@ class bpf_map_handler {
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
-	std::optional<perf_event_array_kernel_user_impl *>
-	try_get_shared_perf_event_array_map_impl() const;
+	// Raw SHM-allocated implementation for attach-side external map ops.
+	void *get_map_impl_raw() const noexcept
+	{
+		return map_impl_ptr.get();
+	}
+	void install_external_map_impl(
+		void *raw,
+		boost::interprocess::managed_shared_memory &memory) const;
 
 	std::optional<stack_trace_map_impl *>
 	try_get_stack_trace_map_impl() const;

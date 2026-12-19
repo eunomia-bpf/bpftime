@@ -40,6 +40,12 @@ target_link_libraries(bpftime-syscall-server PUBLIC
     -ldl
     spdlog::spdlog)
 
+if(${BPFTIME_BUILD_WITH_LIBBPF})
+  # Explicit registration of the kernel-user shared maps and libbpf support
+  # hooks; the runtime itself links no libbpf.
+  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_kernel_user_map_impl)
+endif()
+
 # ARCHITECTURE INVARIANT (enforced below): bpftime-syscall-server must never
 # link or include any attach/ library (which may pull frida/capstone) and must
 # never reference frida/capstone itself. Rootless tracepoint id synthesis is
