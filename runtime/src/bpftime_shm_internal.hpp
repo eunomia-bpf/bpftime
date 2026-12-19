@@ -57,27 +57,46 @@ struct bpftime_global_epoch_state {
 // separate `bpftime trace` reader process consumes them from the same
 // segment. Flat fixed layout, no pointers, no locks, no heap allocation.
 //
-// Publishers reserve a monotonic ticket, mark the slot unpublished
-// (seq == 0), copy at most TRACE_PIPE_MSG_MAX bytes, then publish the
-// ticket. Readers verify seq before and after copying, so a torn copy or a
-// publisher killed between the two stores costs one skipped slot instead of
-// blocking the ring. Backlog is bounded: a slow reader is fast-forwarded to
-// the newest TRACE_PIPE_SLOTS messages and never blocks writers.
+// Publishers reserve a monotonic ticket and claim the matching slot with a
+// compare-and-swap: a high "busy" bit marks an in-flight write, so a
+// publisher one ring turn late loses the claim, counts a drop, and never
+// overwrites a newer generation. The payload is made of lock-free atomics and
+// the publish sequence is a seqlock, so readers either take a complete
+// snapshot or retry the same slot. A read cursor only moves forward: a slow
+// reader is fast-forwarded to the newest TRACE_PIPE_SLOTS messages and never
+// blocks writers.
 struct bpftime_trace_pipe {
 	static constexpr uint32_t TRACE_PIPE_SLOTS = 64;
 	static constexpr uint32_t TRACE_PIPE_MSG_MAX = 512;
+	static constexpr uint32_t TRACE_PIPE_WORDS =
+		TRACE_PIPE_MSG_MAX / sizeof(uint64_t);
+	// High bit of a slot's sequence value: a publisher currently owns the
+	// slot. Published tickets start at 1 and never reach this bit.
+	static constexpr uint64_t SEQ_BUSY = 1ULL << 63;
 
 	struct slot {
 		std::atomic<uint64_t> seq{ 0 };
-		uint32_t len = 0;
-		char data[TRACE_PIPE_MSG_MAX]{};
+		std::atomic<uint32_t> len{ 0 };
+		std::atomic<uint64_t> words[TRACE_PIPE_WORDS]{};
 	};
+	static_assert(std::atomic<uint64_t>::is_always_lock_free);
+	static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 	std::atomic<uint64_t> write_seq{ 0 };
+	std::atomic<uint64_t> dropped{ 0 };
 	slot slots[TRACE_PIPE_SLOTS];
 
+	static uint64_t load_word(const char *p) noexcept
+	{
+		uint64_t w = 0;
+		memcpy(&w, p, sizeof(w));
+		return w;
+	}
+
 	// Stores at most TRACE_PIPE_MSG_MAX bytes and returns the number of
-	// bytes stored. Safe to call from any process mapped onto the segment.
+	// bytes stored. Returns 0 for an empty message or when the slot is
+	// already held by an in-flight publisher from a newer generation; each
+	// lost message increments dropped. Safe from any mapped process.
 	uint64_t write(const char *msg, size_t len) noexcept
 	{
 		if (msg == nullptr || len == 0)
@@ -85,22 +104,44 @@ struct bpftime_trace_pipe {
 		const uint64_t ticket =
 			write_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 		slot &s = slots[ticket & (TRACE_PIPE_SLOTS - 1)];
-		s.seq.store(0, std::memory_order_release);
+		uint64_t claimed = s.seq.load(std::memory_order_relaxed);
+		if ((claimed & SEQ_BUSY) != 0 ||
+		    !s.seq.compare_exchange_strong(
+			    claimed, claimed | SEQ_BUSY,
+			    std::memory_order_acquire,
+			    std::memory_order_relaxed)) {
+			dropped.fetch_add(1, std::memory_order_relaxed);
+			return 0;
+		}
 		const size_t n = len > TRACE_PIPE_MSG_MAX ?
 					 TRACE_PIPE_MSG_MAX :
 					 len;
-		memcpy(s.data, msg, n);
-		s.len = static_cast<uint32_t>(n);
+		s.len.store(static_cast<uint32_t>(n),
+			    std::memory_order_relaxed);
+		size_t off = 0;
+		for (; off + sizeof(uint64_t) <= n;
+		     off += sizeof(uint64_t))
+			s.words[off / sizeof(uint64_t)].store(
+				load_word(msg + off),
+				std::memory_order_relaxed);
+		if (off < n) {
+			uint64_t tail = 0;
+			memcpy(&tail, msg + off, n - off);
+			s.words[off / sizeof(uint64_t)].store(
+				tail, std::memory_order_relaxed);
+		}
+		std::atomic_thread_fence(std::memory_order_release);
 		s.seq.store(ticket, std::memory_order_release);
 		return static_cast<uint64_t>(n);
 	}
 
-	// Copies the next message at or after *next_seq into out (capacity
-	// cap), advances *next_seq past it, and returns the full message
-	// length (which may exceed cap when the caller buffer was smaller).
-	// Returns 0 when no published message is available. A slot left with
-	// seq == 0 by a dead publisher is retried briefly, then skipped.
-	size_t read(uint64_t &next_seq, char *out, size_t cap) const noexcept
+	// Copies the next message at or after *next_seq into out, a caller
+	// buffer of at least TRACE_PIPE_MSG_MAX bytes, advances *next_seq past
+	// it, and returns the message length. Returns 0 when no published
+	// message is available. The cursor only moves forward: a slot left
+	// busy by a dead publisher or holding a newer generation is skipped or
+	// jumped to, never replayed.
+	size_t read(uint64_t &next_seq, char *out) const noexcept
 	{
 		const uint64_t head =
 			write_seq.load(std::memory_order_acquire);
@@ -111,41 +152,57 @@ struct bpftime_trace_pipe {
 		if (head - next_seq >= TRACE_PIPE_SLOTS)
 			next_seq = head - TRACE_PIPE_SLOTS + 1;
 		while (next_seq <= head) {
-			const slot &s = slots[next_seq & (TRACE_PIPE_SLOTS - 1)];
-			uint64_t seq = s.seq.load(std::memory_order_acquire);
-			if (seq == 0) {
-				for (int spin = 0;
-				     spin < 64 && seq == 0; ++spin)
-					seq = s.seq.load(
+			const slot &s =
+				slots[next_seq & (TRACE_PIPE_SLOTS - 1)];
+			const uint64_t seq1 =
+				s.seq.load(std::memory_order_acquire);
+			if (seq1 == 0 || (seq1 & SEQ_BUSY) != 0 ||
+			    seq1 != next_seq) {
+				uint64_t cur = seq1;
+				for (int spin = 0; spin < 64; ++spin) {
+					cur = s.seq.load(
 						std::memory_order_acquire);
-				if (seq == 0) {
-					++next_seq;
-					continue;
+					if (cur != 0 && (cur & SEQ_BUSY) == 0)
+						break;
 				}
-			}
-			if (seq != next_seq) {
-				next_seq = head - TRACE_PIPE_SLOTS + 1;
-				if (seq > next_seq)
-					next_seq = seq;
+				if (cur == next_seq)
+					continue;
+				if ((cur & SEQ_BUSY) == 0 && cur > next_seq)
+					next_seq = cur;
+				else
+					++next_seq;
 				continue;
 			}
-			const uint32_t stored_len = s.len;
-			const size_t n =
-				stored_len > TRACE_PIPE_MSG_MAX ?
-					TRACE_PIPE_MSG_MAX :
-					stored_len;
-			char tmp[TRACE_PIPE_MSG_MAX];
-			memcpy(tmp, s.data, n);
-			if (s.seq.load(std::memory_order_acquire) != seq)
-				continue;
-			if (out != nullptr && cap != 0) {
-				const size_t copy = n < cap ? n : cap;
-				memcpy(out, tmp, copy);
+			const size_t n = static_cast<size_t>(
+				s.len.load(std::memory_order_relaxed));
+			size_t off = 0;
+			for (; off + sizeof(uint64_t) <= n;
+			     off += sizeof(uint64_t)) {
+				const uint64_t w =
+					s.words[off / sizeof(uint64_t)].load(
+						std::memory_order_relaxed);
+				memcpy(out + off, &w, sizeof(w));
 			}
+			if (off < n) {
+				const uint64_t w =
+					s.words[off / sizeof(uint64_t)].load(
+						std::memory_order_relaxed);
+				memcpy(out + off, &w, n - off);
+			}
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const uint64_t seq2 =
+				s.seq.load(std::memory_order_relaxed);
+			if (seq2 != seq1 || (seq2 & SEQ_BUSY) != 0)
+				continue;
 			++next_seq;
 			return n;
 		}
 		return 0;
+	}
+
+	uint64_t dropped_count() const noexcept
+	{
+		return dropped.load(std::memory_order_acquire);
 	}
 };
 static_assert(std::is_trivially_destructible_v<bpftime_trace_pipe>);
@@ -793,10 +850,6 @@ public:
 	// segments opened from an incompatible older layout; print helpers
 	// then drop messages instead of writing to the host stdio.
 	bpftime_trace_pipe *get_trace_pipe() noexcept
-	{
-		return trace_pipe;
-	}
-	const bpftime_trace_pipe *get_trace_pipe() const noexcept
 	{
 		return trace_pipe;
 	}

@@ -16,9 +16,8 @@ are the binding contract for this directory.
   lifecycle lock non-blockingly and fail open — startup ordering lives in the
   CLI.
 - Keep the target's stdout/stderr silent unless console output was explicitly
-  selected. All BPF print helpers (`bpf_trace_printk`, `bpf_trace_vprintk`,
-  GPU helper `puts`) publish into the lock-free shared-memory trace pipe ring
-  buffer and never write to the host streams, even when no `bpftime trace`
-  reader is attached.
+  selected. BPF print helpers publish through the shared-memory trace pipe
+  ring buffer and never write to the host streams, even when no reader is
+  attached.
 - Build to a low glibc baseline (e.g. 2.17) with `-fvisibility=hidden`, so
   internal C++/Boost/spdlog/Frida symbols never collide with host symbols.

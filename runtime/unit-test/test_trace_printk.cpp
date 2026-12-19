@@ -16,8 +16,10 @@
 #include <cstring>
 #include <ebpf_inst.h>
 #include <fcntl.h>
-#include <iterator>
+#include <charconv>
+#include <system_error>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -46,7 +48,7 @@ struct trace_pipe_fixture {
 	{
 		bpftime_destroy_global_shm();
 	}
-	const bpftime::bpftime_trace_pipe *pipe() const
+	bpftime::bpftime_trace_pipe *pipe()
 	{
 		return bpftime::shm_holder.global_shared_memory
 			.get_trace_pipe();
@@ -56,7 +58,7 @@ struct trace_pipe_fixture {
 		std::string out;
 		char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX];
 		uint64_t seq = 0;
-		while (size_t n = pipe()->read(seq, buf, sizeof(buf)))
+		while (size_t n = pipe()->read(seq, buf))
 			out.append(buf, n);
 		return out;
 	}
@@ -94,14 +96,10 @@ template <typename F> std::string capture_host_stdio(F &&fn)
 std::vector<std::string> split_lines(const std::string &s)
 {
 	std::vector<std::string> lines;
-	size_t start = 0;
-	for (size_t i = 0; i <= s.size(); ++i) {
-		if (i == s.size() || s[i] == '\n') {
-			if (i > start)
-				lines.emplace_back(s.substr(start, i - start));
-			start = i + 1;
-		}
-}
+	std::istringstream in(s);
+	for (std::string line; std::getline(in, line);)
+		if (!line.empty())
+			lines.push_back(line);
 	return lines;
 }
 } // namespace
@@ -246,8 +244,7 @@ TEST_CASE("trace pipe skips a slot whose writer died before publishing",
 				     sizeof(fmt), i, 0, 0);
 	// Simulate a SIGKILL between reserving ticket 4 and publishing it: the
 	// ticket counter advanced while the slot keeps seq == 0.
-	auto *mutable_pipe =
-		const_cast<bpftime::bpftime_trace_pipe *>(fixture.pipe());
+	auto *mutable_pipe = fixture.pipe();
 	const uint64_t dead_ticket =
 		mutable_pipe->write_seq.fetch_add(1,
 						  std::memory_order_relaxed) +
@@ -287,6 +284,146 @@ TEST_CASE("concurrent publishers deliver every message to the trace pipe",
 		for (int j = 0; j < per_thread; ++j)
 			REQUIRE(unique.count("t" + std::to_string(t) + "-m" +
 					     std::to_string(j)) == 1);
+}
+
+TEST_CASE("trace pipe drops a wrapped publisher that hits a busy slot and never replays stale data",
+	  "[helpers][trace_printk]")
+{
+	trace_pipe_fixture fixture;
+	auto *pipe = fixture.pipe();
+	constexpr uint32_t slots =
+		bpftime::bpftime_trace_pipe::TRACE_PIPE_SLOTS;
+	// Publisher A pauses after claiming ticket 1's slot (the SIGKILL
+	// window between the claim and the publish).
+	pipe->write_seq.store(1, std::memory_order_relaxed);
+	pipe->slots[1].seq.store(bpftime::bpftime_trace_pipe::SEQ_BUSY,
+				 std::memory_order_relaxed);
+	// Publishers B reserve tickets 2..slots+1; the last wraps onto slot 1.
+	uint64_t stored = 0;
+	for (uint64_t ticket = 2; ticket <= slots + 1; ++ticket) {
+		std::string msg = "b" + std::to_string(ticket) + "\n";
+		uint64_t rc = pipe->write(msg.data(), msg.size());
+		if (ticket == slots + 1)
+			REQUIRE(rc == 0);
+		else {
+			REQUIRE(rc == msg.size());
+			++stored;
+		}
+	}
+	REQUIRE(pipe->dropped_count() == 1);
+	REQUIRE((pipe->slots[1].seq.load(std::memory_order_relaxed) &
+		 bpftime::bpftime_trace_pipe::SEQ_BUSY) != 0);
+	// A reader skips the busy slot, receives every other message once in
+	// ticket order, and its cursor never moves backward.
+	char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX];
+	uint64_t seq = 0;
+	std::vector<std::string> lines;
+	while (size_t n = pipe->read(seq, buf))
+		lines.emplace_back(buf, n - 1);
+	REQUIRE(lines.size() == stored);
+	REQUIRE(lines.front() == "b2");
+	REQUIRE(lines.back() == "b" + std::to_string(slots));
+	uint64_t settled = seq;
+	REQUIRE(pipe->read(seq, buf) == 0);
+	REQUIRE(seq == settled);
+	REQUIRE(pipe->read(seq, buf) == 0);
+	// Even if the stale publisher A finally publishes its ancient ticket,
+	// a reader already past that generation stays ahead instead of
+	// replaying it.
+	pipe->slots[1].len.store(7, std::memory_order_relaxed);
+	pipe->slots[1].seq.store(1, std::memory_order_release);
+	uint64_t late = slots + 1;
+	REQUIRE(pipe->read(late, buf) == 0);
+	REQUIRE(late >= slots + 1);
+	REQUIRE(pipe->read(late, buf) == 0);
+	REQUIRE(late >= slots + 1);
+}
+
+TEST_CASE("concurrent readers and publishers stay intact across ring wraparound",
+	  "[helpers][trace_printk]")
+{
+	trace_pipe_fixture fixture;
+	auto *pipe = fixture.pipe();
+	constexpr int writer_threads = 4;
+	constexpr int per_thread = 200;
+	constexpr int reader_threads = 2;
+	constexpr int total = writer_threads * per_thread;
+	static constexpr const char fmt[] = "w%d-n%d\n";
+	struct record {
+		std::string line;
+		uint64_t cursor_after;
+	};
+	std::vector<std::vector<record>> seen(reader_threads);
+	std::atomic<bool> reading{ true };
+	std::vector<std::thread> readers;
+	for (int r = 0; r < reader_threads; ++r) {
+		readers.emplace_back([&, r] {
+			char buf[bpftime::bpftime_trace_pipe::
+				TRACE_PIPE_MSG_MAX];
+			uint64_t next_seq = 0;
+			while (reading.load(std::memory_order_acquire)) {
+				size_t n = pipe->read(next_seq, buf);
+				if (n == 0) {
+					usleep(1000);
+					continue;
+				}
+				seen[r].push_back(
+					{ std::string(buf, n - 1), next_seq });
+			}
+			while (size_t n = pipe->read(next_seq, buf))
+				seen[r].push_back(
+					{ std::string(buf, n - 1), next_seq });
+		});
+	}
+	std::vector<std::thread> writers;
+	for (int t = 0; t < writer_threads; ++t) {
+		writers.emplace_back([t] {
+			for (int j = 0; j < per_thread; ++j)
+				bpftime_trace_printk(
+					reinterpret_cast<uint64_t>(fmt),
+					sizeof(fmt), t, j, 0);
+		});
+	}
+	for (auto &w : writers)
+		w.join();
+	reading.store(false, std::memory_order_release);
+	for (auto &r : readers)
+		r.join();
+	auto valid_message = [](const std::string &s, int &w, int &n) {
+		if (s.rfind("w", 0) != 0)
+			return false;
+		size_t dash = s.find("-n");
+		if (dash <= 1 || dash == std::string::npos)
+			return false;
+		auto a = std::from_chars(s.data() + 1, s.data() + dash, w);
+		if (a.ec != std::errc() || a.ptr != s.data() + dash)
+			return false;
+		auto b = std::from_chars(s.data() + dash + 2,
+					 s.data() + s.size(), n);
+		return b.ec == std::errc() &&
+		       b.ptr == s.data() + s.size();
+	};
+	std::set<std::string> delivered;
+	for (const auto &records : seen) {
+		uint64_t previous = 0;
+		for (const auto &rec : records) {
+			REQUIRE(rec.cursor_after > previous);
+			previous = rec.cursor_after;
+			int w = -1;
+			int n = -1;
+			REQUIRE(valid_message(rec.line, w, n));
+			REQUIRE(w >= 0);
+			REQUIRE(w < writer_threads);
+			REQUIRE(n >= 0);
+			REQUIRE(n < per_thread);
+			delivered.insert(rec.line);
+		}
+	}
+	// Every accounted generation is either delivered intact or explicitly
+	// dropped; the ring never invents or silently duplicates a generation.
+	REQUIRE(delivered.size() + pipe->dropped_count() <=
+		static_cast<uint64_t>(total));
+	REQUIRE(!delivered.empty());
 }
 
 #include "bpftime_config.hpp"

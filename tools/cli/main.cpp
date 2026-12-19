@@ -884,7 +884,7 @@ static int run_trace_pipe_reader()
 			     "process first\n";
 		return 1;
 	}
-	const bpftime::bpftime_trace_pipe *pipe =
+	bpftime::bpftime_trace_pipe *pipe =
 		bpftime::shm_holder.global_shared_memory.get_trace_pipe();
 	if (pipe == nullptr) {
 		std::cerr << "trace: trace pipe missing from the shared-memory "
@@ -900,7 +900,7 @@ static int run_trace_pipe_reader()
 	uint64_t next_seq = 0;
 	char buf[bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX];
 	while (!trace_pipe_stop) {
-		size_t n = pipe->read(next_seq, buf, sizeof(buf));
+		size_t n = pipe->read(next_seq, buf);
 		if (n != 0) {
 			fwrite(buf, 1, n, stdout);
 			fflush(stdout);

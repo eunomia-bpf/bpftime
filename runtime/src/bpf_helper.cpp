@@ -205,10 +205,9 @@ uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
 #pragma GCC diagnostic pop
 	if (n < 0)
 		return -EIO;
-	size_t len = (size_t)n > bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX ?
-			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX :
-			     (size_t)n;
-	return bpftime_trace_pipe_publish(buf, len);
+	// The ring stores at most 512 bytes per message and clamps itself;
+	// the 513-byte stack buffer keeps snprintf's truncation well-defined.
+	return bpftime_trace_pipe_publish(buf, static_cast<uint64_t>(n));
 }
 
 // bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
@@ -258,11 +257,7 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 #pragma GCC diagnostic pop
 	if (ret < 0)
 		return -EIO;
-	size_t len = (size_t)ret >
-			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX ?
-			     bpftime::bpftime_trace_pipe::TRACE_PIPE_MSG_MAX :
-			     (size_t)ret;
-	return bpftime_trace_pipe_publish(buf, len);
+	return bpftime_trace_pipe_publish(buf, static_cast<uint64_t>(ret));
 }
 
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept

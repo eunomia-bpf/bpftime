@@ -164,14 +164,11 @@ the tracking entry and the regression coverage in the same pull request.
 3. **Leave host standard streams untouched.** Do not write to, close,
    redirect, or flush the host's stdin, stdout, or stderr unless the user
    explicitly selected console output (`BPFTIME_LOG_OUTPUT=console`). Every
-   BPF print helper (`bpf_trace_printk`, `bpf_trace_vprintk`, and the GPU
-   helper `puts` path) MUST format on the caller stack and publish into the
-   lock-free shared-memory trace pipe ring buffer; a `bpftime trace` reader
-   process is the only place that prints those messages, on its own stdout.
-   Host `stdout`/`stderr` fallback is forbidden even when no reader is
-   attached — drop the message silently when the ring or segment is
-   unavailable. Route diagnostics through the configured bpftime sink, whose
-   setup failure falls back to a silent sink. A residual
+   BPF print helper publishes through the shared-memory trace pipe ring
+   buffer instead of the host standard streams, even when no reader is
+   attached; a message with no ring available is dropped silently. Route
+   diagnostics through the configured bpftime sink, whose setup failure
+   falls back to a silent sink. A residual
    initialization-logging path is tracked under issue #692. When stdout is
    redirected and CI ends the process with an uncatchable `SIGKILL` timeout,
    fully-buffered output printed only after the run loop is lost; examples
