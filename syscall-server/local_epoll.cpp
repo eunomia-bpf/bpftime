@@ -155,9 +155,11 @@ int bpftime_epoll_create()
 		return find_epfd(fd) >= 0;
 	});
 	// A local epoll only needs a unique shared-memory index; it never
-	// opens an OS fd. Slots 0..2 and indices already used by handlers
-	// or other epoll instances are skipped.
-	for (size_t i = 3; i < mgr->size(); ++i) {
+	// opens an OS fd. Scan from the high end downward so the index
+	// cannot collide with a kernel-allocated descriptor (the kernel
+	// hands out low fds), and skip slots 0..2, installed handlers and
+	// indices already taken by other epoll instances.
+	for (size_t i = mgr->size(); i-- > 3;) {
 		int fd = static_cast<int>(i);
 		if (!mgr->is_allocated(fd) && find_epfd(fd) < 0)
 			return bpftime_epoll_create_at(fd);

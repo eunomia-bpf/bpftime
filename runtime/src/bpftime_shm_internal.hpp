@@ -542,9 +542,13 @@ private:
 	int report_shm_exhaustion(int fd);
 
 	// Allocate a free shared-memory handler slot without touching the OS
-	// fd table. Slots 0..2 mirror stdin/stdout/stderr and are never
-	// handed out, so handle ids stay >= 3. Returns a negative errno
-	// (-ENOSPC) when the handler pool is full.
+	// fd table. Slots are handed out from the high end of the table
+	// downward; slots 0..2 mirror stdin/stdout/stderr and are never
+	// returned. The kernel allocates process descriptors from the low
+	// end, so fd-free standalone slots and real OS fds stay in separate
+	// number ranges until a process holds nearly a full table of OS
+	// descriptors. Returns a negative errno (-ENOSPC) when the handler
+	// pool is full.
 	int allocate_unused_slot();
 
 	// Calls f() to set a handler. Handler construction and map_init()
@@ -563,32 +567,26 @@ private:
 
 	// Installs a brand-new handler built by make(slot).
 	//
-	// fd >= 0: the syscall server already reserved that concrete
+	// fd >= 0: the syscall server already reserved that concrete OS
 	// descriptor, so the slot is used verbatim and an -EEXIST result is a
 	// real conflict handed back to the caller.
 	//
-	// fd < 0: standalone libruntime mode with no OS descriptor; a free slot
-	// is picked by allocate_unused_slot(). Two standalone creators can
-	// observe the same free slot before either installs its handler, so the
-	// losing set_handler() returns -EEXIST. Re-pick another free slot a
-	// bounded number of times instead of failing the caller. No lock is
-	// added: the shared handler table stays the single occupancy authority.
-	template <typename Make>
-	int install_new_handler(int fd, Make &&make)
+	// fd < 0: standalone libruntime mode with no OS descriptor; a free
+	// slot is picked by allocate_unused_slot(). Standalone handle
+	// creation is single-threaded by contract. The handler slot table is
+	// plain shared memory and handler_manager::set_handler() does not
+	// synchronize concurrent writers, so retrying an -EEXIST cannot make
+	// concurrent creators safe; the syscall-server path is the
+	// multi-threaded entry point and always supplies a unique OS-reserved
+	// fd instead.
+	template <typename Make> int install_new_handler(int fd, Make &&make)
 	{
-		const bool auto_slot = fd < 0;
-		for (int attempt = 0; attempt < 8; ++attempt) {
-			if (auto_slot) {
-				fd = allocate_unused_slot();
-				if (fd < 0)
-					return fd; // handler pool full (-ENOSPC)
-			}
-			int rc = set_handler_or_enomem(fd,
-						       [&] { return make(fd); });
-			if (!auto_slot || rc != -EEXIST)
-				return rc;
+		if (fd < 0) {
+			fd = allocate_unused_slot();
+			if (fd < 0)
+				return fd; // handler pool full (-ENOSPC)
 		}
-		return -EEXIST;
+		return set_handler_or_enomem(fd, [&] { return make(fd); });
 	}
 
 public:

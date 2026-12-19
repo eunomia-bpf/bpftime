@@ -96,7 +96,9 @@ TEST_CASE("dup3 onto a different fd still shares the map implementation",
 	attr.max_ents = 4;
 	const int fd = bpftime_maps_create(-1, "dup3_other_map", attr);
 	REQUIRE(fd >= 0);
-	const int other = fd + 1;
+	// Standalone slots are allocated from the high end downward, so the
+	// next free slot is the lower neighbour.
+	const int other = fd - 1;
 
 	uint32_t key = 0;
 	uint64_t value = 42;

@@ -110,11 +110,14 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 		.value_size = sizeof(uint32_t),
 		.max_ents = 1
 	};
-	for (int expected = 3; expected < static_cast<int>(TEST_FD_COUNT);
-	     ++expected) {
+	int expected = static_cast<int>(TEST_FD_COUNT) - 1;
+	for (int allocated = 3; allocated < static_cast<int>(TEST_FD_COUNT);
+	     ++allocated) {
 		int fd = shm.add_bpf_map(-1, "bounds_map", attr);
-		REQUIRE(fd == expected);
+		REQUIRE(fd == expected--);
 	}
+	// Slots 3..127 were handed out from the high end downward.
+	REQUIRE(expected == 2);
 
 	// The pool is full: allocation fails with -ENOSPC instead of
 	// returning an index outside the handler table.

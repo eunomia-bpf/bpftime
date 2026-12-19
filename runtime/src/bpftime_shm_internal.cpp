@@ -614,10 +614,13 @@ int bpftime_shm::allocate_unused_slot()
 {
 	if (!manager)
 		return -1;
-	// Slots 0..2 mirror stdin/stdout/stderr and are never handed out as
-	// handle ids, so every handle returned to callers stays >= 3. This
-	// only reserves a shared-memory slot and never opens an OS fd.
-	for (std::size_t i = 3; i < manager->size(); ++i) {
+	// Hand slots out from the high end of the table downward. This only
+	// reserves a shared-memory slot and never opens an OS fd; the kernel
+	// hands process descriptors out from the low end, so the two number
+	// spaces cannot overlap until the process holds nearly a full table
+	// of OS descriptors. Slots 0..2 mirror stdin/stdout/stderr and are
+	// never handed out as handle ids.
+	for (std::size_t i = manager->size(); i-- > 3;) {
 		int slot = static_cast<int>(i);
 		if (!manager->is_allocated(slot) &&
 		    (external_slot_occupancy == nullptr ||

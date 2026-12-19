@@ -661,10 +661,20 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
+	// A standalone libruntime handle owns only a shared-memory slot with
+	// no OS descriptor behind it. Record ownership before bpftime_close()
+	// clears the slot; epoll indices live outside the handler table.
+	const bool bpftime_owned =
+		bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd) ||
+		bpftime_is_epoll_handler(fd);
 	release_map_in_map_refs(fd);
 	bpftime_local_epoll_on_fd_close(fd);
 	bpftime_close(fd);
 	int result = orig_close_fn(fd);
+	// Releasing the shared-memory slot above completed the close for an
+	// fd-free handle, so a missing host descriptor is expected there.
+	if (result < 0 && errno == EBADF && bpftime_owned)
+		result = 0;
 	if (!closing_prog)
 		return result;
 	std::atomic_thread_fence(std::memory_order_seq_cst);
