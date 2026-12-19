@@ -228,9 +228,14 @@ public:
 	// Same, using the handler manager of the global shared memory.
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
-	// Attach link handlers that are not yet instantiated without resetting
-	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
-	int attach_uninstantiated_handlers(const runtime_config &config);
+	// True while startup-recorded unmapped uprobes wait for a dlopen().
+	bool has_pending_uprobes() const noexcept
+	{
+		return pending_uprobe_count.load(std::memory_order_acquire);
+	}
+	// Attach pending uprobes whose DSO is now mapped. Process-local:
+	// never reads SHM or shm_lifecycle_lock; skips when ctx_mutex is busy.
+	int attach_pending_uprobes();
 	// Instantiate only bpf_prog_handler entries from global SHM without
 	// attaching any uprobes or tracepoints (used by out-of-process perf
 	// event sampling in the collector).
@@ -317,6 +322,32 @@ private:
 		       instantiated_attach_links.contains(id) ||
 		       instantiated_perf_events.contains(id);
 	}
+	// Startup-pending unmapped uprobes: flat preallocated storage, no
+	// heap or runtime allocation. The separate path pool keeps strings
+	// stationary while the entry array compacts in place.
+	static constexpr std::size_t max_pending_uprobes = 128;
+	static constexpr std::size_t pending_module_name_max = 4096;
+	static constexpr std::size_t pending_module_paths_capacity = 16384;
+	struct pending_uprobe_link {
+		int link_id;
+		int target_id;
+		int prog_id;
+		int attach_type;
+		uint32_t module_name_off;
+		bool has_attach_cookie;
+		uint64_t attach_cookie;
+		uint64_t offset;
+	};
+	// Only [0, pending_uprobe_count) entries and [0, path_len) bytes are valid.
+	pending_uprobe_link pending_uprobes[max_pending_uprobes];
+	char pending_module_paths[pending_module_paths_capacity];
+	std::size_t pending_module_paths_len = 0;
+	std::atomic<std::size_t> pending_uprobe_count{ 0 };
+
+	// Record an -ENOENT uprobe link encountered by the startup scan.
+	void record_pending_uprobe(int id, int target_id,
+				   const bpf_link_handler &link,
+				   const handler_manager *manager);
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
 				   int depth, const runtime_config &config,
@@ -326,6 +357,9 @@ private:
 	int instantiate_bpf_link_handler_at(int id,
 					    const bpf_link_handler &handler,
 					    bool handle_nv_attach_impl);
+	int instantiate_uprobe_perf_event(int id, int attach_type,
+					  const char *module_name,
+					  uint64_t offset);
 	int instantiate_perf_event_handler_at(
 		int id, const bpf_perf_event_handler &perf_handler);
 

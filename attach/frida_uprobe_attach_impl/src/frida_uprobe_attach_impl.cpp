@@ -11,14 +11,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#ifdef __linux__
-#include <link.h>
-#include <sys/stat.h>
-#endif
 #if __APPLE__
 #include <mach-o/dyld.h>
+#else
+#include <link.h>
+#include <sys/stat.h>
 #endif
 #include <memory>
 #include <string>
@@ -375,36 +375,48 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 	(void)module_name;
 	return true;
 #else
-	if (get_module_base_addr(module_name) != nullptr)
-		return true;
 	if (!module_name || !*module_name)
-		return false;
-	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
-	// loaded through a symlink, match the requested path by (st_dev, st_ino).
-	bool found = false;
+		return true;
+	const char *slash = std::strrchr(module_name, '/');
+	const char *base = slash ? slash + 1 : module_name;
+	if (!*base)
+		return true;
+	// One in-memory dl_iterate_phdr walk: basename first, then a
+	// stateless (st_dev, st_ino) match so symlink dlopens still resolve.
 	struct stat target;
-	if (stat(module_name, &target) == 0) {
-		struct match_ctx {
-			dev_t dev;
-			ino_t ino;
-			bool found;
-		} ctx{ target.st_dev, target.st_ino, false };
-		dl_iterate_phdr(
-			[](struct dl_phdr_info *info, size_t, void *data) {
-				auto *match = static_cast<match_ctx *>(data);
+	const bool have_stat = stat(module_name, &target) == 0;
+	struct match_ctx {
+		const char *base;
+		bool have_stat;
+		dev_t dev;
+		ino_t ino;
+		bool found;
+	} ctx{ base, have_stat, have_stat ? target.st_dev : 0,
+	       have_stat ? target.st_ino : 0, false };
+	dl_iterate_phdr(
+		[](struct dl_phdr_info *info, size_t, void *data) {
+			auto *c = static_cast<match_ctx *>(data);
+			const char *name = info->dlpi_name;
+			if (!name || !*name)
+				return 0;
+			const char *s = std::strrchr(name, '/');
+			const char *b = s ? s + 1 : name;
+			if (std::strcmp(b, c->base) == 0) {
+				c->found = true;
+				return 1;
+			}
+			if (c->have_stat) {
 				struct stat sb;
-				if (info->dlpi_name && *info->dlpi_name &&
-				    stat(info->dlpi_name, &sb) == 0 &&
-				    sb.st_dev == match->dev &&
-				    sb.st_ino == match->ino) {
-					match->found = true;
+				if (stat(name, &sb) == 0 &&
+				    sb.st_dev == c->dev &&
+				    sb.st_ino == c->ino) {
+					c->found = true;
 					return 1;
 				}
-				return 0;
-			},
-			&ctx);
-		found = ctx.found;
-	}
-	return found;
+			}
+			return 0;
+		},
+		&ctx);
+	return ctx.found;
 #endif
 }
