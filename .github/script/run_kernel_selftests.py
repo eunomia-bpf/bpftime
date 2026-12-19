@@ -115,7 +115,8 @@ def run_cmd(cmd, cwd=None, env=None, timeout=30):
 
 def rm_quiet(*paths):
     for p in paths:
-        with contextlib.suppress(FileNotFoundError):
+        # Files created under sudo -n belong to root; ignore PermissionError too.
+        with contextlib.suppress(OSError):
             os.remove(p)
 
 
@@ -186,6 +187,9 @@ def refresh_agent(pid, deadline):
             try:
                 s.connect(f"\0bpftime-agent-{pid}")
                 s.sendall(b"refresh \n")
+                # The agent reads the request until EOF; without SHUT_WR it waits
+                # for its 1 s receive timeout before attaching.
+                s.shutdown(socket.SHUT_WR)
                 if s.recv(128).decode(errors="replace").strip().startswith("ok"):
                     return True
             except OSError:
