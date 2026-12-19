@@ -6,6 +6,7 @@
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "local_epoll.hpp"
 #include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -573,6 +574,9 @@ int start_up(syscall_context &ctx)
 		setenv("BPFTIME_USED", "1", 0);
 		SPDLOG_DEBUG("Set environment variable BPFTIME_USED");
 		SPDLOG_INFO("bpftime-syscall-server started");
+		// Track fd-free standalone handles and keep their numbers away
+		// from host OS descriptors (see local_epoll.cpp).
+		bpftime_install_handle_slot_hooks();
 	});
 	return startup_state().startup_result;
 }

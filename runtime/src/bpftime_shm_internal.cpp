@@ -129,11 +129,24 @@ namespace bpftime
 bpftime_shm_holder shm_holder;
 
 static external_slot_occupancy_hook external_slot_occupancy = nullptr;
+static external_slot_claim_hook external_slot_claim = nullptr;
+static external_slot_release_hook external_slot_release = nullptr;
 
 void set_external_slot_occupancy_hook(external_slot_occupancy_hook hook)
 {
 	external_slot_occupancy = hook;
 }
+
+void set_external_slot_claim_hook(external_slot_claim_hook hook)
+{
+	external_slot_claim = hook;
+}
+
+void set_external_slot_release_hook(external_slot_release_hook hook)
+{
+	external_slot_release = hook;
+}
+
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
 {
@@ -615,17 +628,22 @@ int bpftime_shm::allocate_unused_slot()
 	if (!manager)
 		return -1;
 	// Hand slots out from the high end of the table downward. This only
-	// reserves a shared-memory slot and never opens an OS fd; the kernel
-	// hands process descriptors out from the low end, so the two number
-	// spaces cannot overlap until the process holds nearly a full table
-	// of OS descriptors. Slots 0..2 mirror stdin/stdout/stderr and are
-	// never handed out as handle ids.
+	// reserves a shared-memory slot and never opens an OS fd. The
+	// occupancy hook additionally rejects numbers that name a live OS
+	// descriptor (fcntl(F_GETFD)) or an outer-layer object (local epoll,
+	// fd-free handle registry): a high slot is not inherently safe, since
+	// fcntl(F_DUPFD_CLOEXEC, min) can place a host descriptor on any free
+	// number >= min, including the top of the table. Slots 0..2 mirror
+	// stdin/stdout/stderr and are never handed out as handle ids.
 	for (std::size_t i = manager->size(); i-- > 3;) {
 		int slot = static_cast<int>(i);
 		if (!manager->is_allocated(slot) &&
 		    (external_slot_occupancy == nullptr ||
-		     !external_slot_occupancy(slot)))
+		     !external_slot_occupancy(slot))) {
+			if (external_slot_claim != nullptr)
+				external_slot_claim(slot);
 			return slot;
+		}
 	}
 	SPDLOG_ERROR("No free handler slot in shared memory");
 	return -ENOSPC;
@@ -694,6 +712,8 @@ void bpftime_shm::close_fd(int fd)
 	if (manager) {
 		manager->clear_id_at(fd, segment);
 	}
+	if (external_slot_release != nullptr)
+		external_slot_release(fd);
 }
 
 bool bpftime_shm::is_exist_fake_fd(int fd) const

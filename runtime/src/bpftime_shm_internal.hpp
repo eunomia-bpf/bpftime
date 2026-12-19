@@ -365,11 +365,23 @@ using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
 // Layers that reserve handler-table indices without installing a handler
-// (the local epoll table) install this predicate so standalone slot
-// allocation never returns one of their indices. It stays null when no
-// such layer is linked into the process.
+// (the local epoll table and the fd-free handle registry in
+// syscall-server/local_epoll.cpp) install these predicates so standalone
+// slot allocation never returns one of their indices and every standalone
+// slot is tracked for its whole lifetime. The hooks stay null when no such
+// layer is linked into the process (plain libruntime users).
 using external_slot_occupancy_hook = bool (*)(int fd);
 void set_external_slot_occupancy_hook(external_slot_occupancy_hook hook);
+
+// Invoked with the slot number right after standalone allocation picked
+// it, so the outer layer can record the fd-free handle.
+using external_slot_claim_hook = void (*)(int fd);
+void set_external_slot_claim_hook(external_slot_claim_hook hook);
+
+// Invoked when a handler slot is released, so the outer layer drops its
+// fd-free ownership record for that number.
+using external_slot_release_hook = void (*)(int fd);
+void set_external_slot_release_hook(external_slot_release_hook hook);
 
 // global bpftime share memory
 class bpftime_shm {
@@ -544,11 +556,13 @@ private:
 	// Allocate a free shared-memory handler slot without touching the OS
 	// fd table. Slots are handed out from the high end of the table
 	// downward; slots 0..2 mirror stdin/stdout/stderr and are never
-	// returned. The kernel allocates process descriptors from the low
-	// end, so fd-free standalone slots and real OS fds stay in separate
-	// number ranges until a process holds nearly a full table of OS
-	// descriptors. Returns a negative errno (-ENOSPC) when the handler
-	// pool is full.
+	// returned. Scanning from the high end does not by itself keep OS
+	// descriptors apart from these numbers (a host dup with a high min
+	// can land anywhere), so the external occupancy hook additionally
+	// rejects numbers naming a live OS descriptor or an outer-layer
+	// object, and the claim hook records the picked slot as an fd-free
+	// handle. Returns a negative errno (-ENOSPC) when the handler pool
+	// is full.
 	int allocate_unused_slot();
 
 	// Calls f() to set a handler. Handler construction and map_init()

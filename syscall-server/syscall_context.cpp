@@ -661,20 +661,35 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
-	// A standalone libruntime handle owns only a shared-memory slot with
-	// no OS descriptor behind it. Record ownership before bpftime_close()
-	// clears the slot; epoll indices live outside the handler table.
+	// An fd-free handle (standalone libruntime slot or local epoll index)
+	// never reserved an OS descriptor, so its number must never reach
+	// orig_close_fn(): a host descriptor can legitimately occupy the
+	// same number outside bpftime's tables.
+	const bool fd_free_owned = bpftime_handle_slot_is_fd_free(fd);
+	// Record ownership before bpftime_close() clears the slot; epoll
+	// indices live outside the handler table.
 	const bool bpftime_owned =
+		fd_free_owned ||
 		bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd) ||
 		bpftime_is_epoll_handler(fd);
-	release_map_in_map_refs(fd);
-	bpftime_local_epoll_on_fd_close(fd);
-	bpftime_close(fd);
-	int result = orig_close_fn(fd);
-	// Releasing the shared-memory slot above completed the close for an
-	// fd-free handle, so a missing host descriptor is expected there.
-	if (result < 0 && errno == EBADF && bpftime_owned)
+	if (bpftime_owned) {
+		release_map_in_map_refs(fd);
+		bpftime_local_epoll_on_fd_close(fd);
+		bpftime_close(fd);
+	}
+	int result;
+	if (fd_free_owned) {
+		// The shared-memory/epoll teardown above completed the
+		// close; closing the number itself would destroy an
+		// unrelated host descriptor.
 		result = 0;
+	} else {
+		result = orig_close_fn(fd);
+		// A missing host descriptor is expected for an fd-free
+		// object if an older path reached here without claiming it.
+		if (result < 0 && errno == EBADF && bpftime_owned)
+			result = 0;
+	}
 	if (!closing_prog)
 		return result;
 	std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2206,6 +2221,18 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 			bpftime_local_epoll_on_fd_close(newfd);
 		return bpftime_maps_dup(oldfd, newfd);
 	}
+	// dup3 requests an exact target number; unlike F_DUPFD there is no
+	// higher slot to retry into. Refuse to overwrite an fd-free bpftime
+	// object with an unrelated OS descriptor, otherwise closing the dup
+	// would tear down a standalone handle (or local epoll index) that
+	// holds no OS descriptor of its own. Real, descriptor-backed handlers
+	// are not guarded here: only the map branch above targets those, and
+	// it must keep its existing reconciliation semantics.
+	if (newfd >= 0 && oldfd != newfd &&
+	    bpftime_handle_slot_is_fd_free(newfd)) {
+		errno = EBUSY;
+		return -1;
+	}
 	int rc = orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				 (long)flags);
 	if (rc >= 0 && newfd >= 0 && oldfd != newfd)
@@ -2218,15 +2245,36 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 	if (!mock_enabled_for_current_thread() ||
 	    initializing_cuda.load(std::memory_order_acquire) ||
 	    !enable_mock_after_initialized.load(std::memory_order_relaxed) ||
-	    (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC) ||
-	    !bpftime_is_map_fd(fd)) {
+	    (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC)) {
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 	}
 	if (!try_startup())
 		return orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
+	const bool map_dup = bpftime_is_map_fd(fd);
 	for (;;) {
 		int newfd = (int)orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 		if (newfd < 0)
+			return newfd;
+		// The kernel picks the lowest free OS number >= arg, which
+		// can land on an fd-free bpftime object (a standalone slot
+		// or local epoll index holds no OS descriptor and therefore
+		// looks free). Never let the duplicate take that number:
+		// drop it and ask again above it. Real handler slots always
+		// keep an open OS descriptor and are never returned by the
+		// kernel, so they are intentionally not skipped here — under
+		// seccomp user notification this handler re-enters with the
+		// inner dispatch's freshly installed map, which the
+		// bpftime_maps_dup() path below must reconcile as before.
+		if (bpftime_handle_slot_is_fd_free(newfd)) {
+			orig_close_fn(newfd);
+			if (newfd == INT_MAX) {
+				errno = EINVAL;
+				return -1;
+			}
+			arg = static_cast<unsigned long>(newfd + 1);
+			continue;
+		}
+		if (!map_dup)
 			return newfd;
 		if (bpftime_maps_dup(fd, newfd) >= 0)
 			return newfd;

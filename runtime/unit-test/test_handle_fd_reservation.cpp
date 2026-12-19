@@ -18,6 +18,7 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
+#include "local_epoll.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <linux/bpf.h>
 #include <string>
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -445,5 +447,111 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(WIFEXITED(status));
 	CHECK(WEXITSTATUS(status) == 0);
+}
+
+// Regression for the top-slot collision: fd-free standalone handles and
+// local epoll indices hold no OS descriptor, so the kernel considers their
+// numbers free and fcntl(F_DUPFD_CLOEXEC, min) can hand one of them out.
+// The emulation must keep the two number spaces apart and must never
+// close(2) an fd-free handle's number.
+TEST_CASE("fd-free handles and host OS fds cannot clobber each other",
+	  "[syscall-server][handle-fd][epoll]")
+{
+	reservation_shm_fixture fixture;
+	syscall_context ctx;
+	// Standalone slots sit near the top of the 6144-entry handler table;
+	// widen the process fd limit so the kernel can actually place a
+	// descriptor at those numbers (the default soft limit may be 1024).
+	struct rlimit old_limit {};
+	REQUIRE(getrlimit(RLIMIT_NOFILE, &old_limit) == 0);
+	struct rlimit wide_limit = old_limit;
+	if (wide_limit.rlim_cur < 8192) {
+		wide_limit.rlim_cur =
+			std::min<rlim_t>(8192, wide_limit.rlim_max);
+		REQUIRE(setrlimit(RLIMIT_NOFILE, &wide_limit) == 0);
+	}
+	// Raw runtime allocation in this process only talks to the registry
+	// through these hooks; the syscall server installs the same hooks in
+	// start_up().
+	bpftime_install_handle_slot_hooks();
+	// Production ordering: syscall-server startup (and its session
+	// generation, which resets per-session epoll/registry state) happens
+	// before any handle is created. Force the same ordering here instead
+	// of letting the first mocked call start a session that wipes the
+	// objects created below.
+	REQUIRE(ctx.try_startup());
+
+	SECTION("F_DUPFD_CLOEXEC skips a standalone epoll top slot")
+	{
+		const int epfd = bpftime_epoll_create();
+		REQUIRE(epfd >= 3);
+		// A local epoll reserves no OS descriptor.
+		REQUIRE(fcntl(epfd, F_GETFD) == -1);
+		REQUIRE(bpftime_is_epoll_handler(epfd));
+
+		// The kernel would otherwise return epfd itself (the lowest
+		// free number >= epfd); the emulation must skip the owned
+		// slot and keep looking above it.
+		errno = 0;
+		const int dup = (int)ctx.handle_fcntl(
+			STDERR_FILENO, F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(dup >= 0);
+		REQUIRE(dup > epfd);
+		REQUIRE(bpftime_is_epoll_handler(epfd));
+
+		// Closing the ordinary host descriptor leaves the epoll
+		// handle intact.
+		REQUIRE(ctx.handle_close(dup) == 0);
+		REQUIRE(bpftime_is_epoll_handler(epfd));
+		REQUIRE(fcntl(epfd, F_GETFD) == -1);
+
+		// Now place a real host descriptor on the epoll's number and
+		// close the fd-free epoll: the host descriptor must survive
+		// because the close path never calls close(2) for an
+		// fd-free handle.
+		const int probe = (int)fcntl(STDERR_FILENO,
+					     F_DUPFD_CLOEXEC, epfd);
+		REQUIRE(probe == epfd);
+		REQUIRE(ctx.handle_close(epfd) == 0);
+		REQUIRE_FALSE(bpftime_is_epoll_handler(epfd));
+		REQUIRE(fcntl(probe, F_GETFD) >= 0);
+		REQUIRE(close(probe) == 0);
+	}
+
+	SECTION("standalone shm slots get the same ownership protection")
+	{
+		bpftime::bpf_map_attr shm_attr {
+			.type = BPF_MAP_TYPE_ARRAY,
+			.key_size = sizeof(uint32_t),
+			.value_size = sizeof(uint64_t),
+			.max_ents = 1
+		};
+		const int map_fd =
+			bpftime_maps_create(-1, "slot_collision_map", shm_attr);
+		REQUIRE(map_fd >= 3);
+		REQUIRE(fcntl(map_fd, F_GETFD) == -1);
+		REQUIRE(bpftime_handle_slot_is_fd_free(map_fd));
+
+		errno = 0;
+		const int dup = (int)ctx.handle_fcntl(
+			STDERR_FILENO, F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(dup >= 0);
+		REQUIRE(dup > map_fd);
+
+		// Closing the standalone map releases only the shared-memory
+		// slot; the unrelated host dup at another number stays open.
+		REQUIRE(ctx.handle_close(map_fd) == 0);
+		REQUIRE_FALSE(bpftime_handle_slot_is_fd_free(map_fd));
+		REQUIRE(fcntl(dup, F_GETFD) >= 0);
+
+		// Once released, the number is an ordinary host descriptor
+		// again and a mocked close reaches the real close(2).
+		const int probe = (int)fcntl(dup, F_DUPFD_CLOEXEC, map_fd);
+		REQUIRE(probe == map_fd);
+		REQUIRE(ctx.handle_close(probe) == 0);
+		REQUIRE(fcntl(probe, F_GETFD) == -1);
+		REQUIRE(close(dup) == 0);
+	}
+	(void)setrlimit(RLIMIT_NOFILE, &old_limit);
 }
 #endif

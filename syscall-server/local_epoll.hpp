@@ -23,4 +23,16 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		       int timeout);
 void bpftime_local_epoll_on_fd_close(int fd);
 
+// Process-local registry of numbers that name bpftime objects without a
+// bpftime-reserved OS descriptor behind them (standalone libruntime
+// handles and local epoll indices). A set bit must never reach close(2)
+// and allocation/dup paths must never let a host descriptor take the
+// number.
+bool bpftime_handle_slot_is_fd_free(int fd);
+
+// Install the occupancy/claim/release hooks that wire standalone slot
+// allocation in libruntime to this registry. Idempotent; safe to call from
+// syscall-server startup and from bpftime_epoll_create().
+void bpftime_install_handle_slot_hooks();
+
 #endif // BPFTIME_LOCAL_EPOLL_HPP

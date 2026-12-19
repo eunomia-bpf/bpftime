@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/select.h>
 #include <type_traits>
@@ -67,6 +67,51 @@ static_assert(std::is_trivially_destructible_v<local_epoll_table>);
 
 local_epoll_table g_local_epoll{};
 
+// Numbers that name bpftime objects which never reserved an OS
+// descriptor: standalone libruntime handler slots (claimed through the
+// runtime hooks) and local epoll indices created by bpftime_epoll_create().
+// A set bit must never be passed to close(2), and allocation/dup paths
+// must never let a host descriptor take the same number. Process-local
+// .bss state; reset together with the epoll session on an shm generation
+// change.
+struct fd_free_handle_registry {
+	std::atomic<uint64_t> word[MAX_MAX_FD_COUNT / 64]{};
+
+	bool claim(int fd) noexcept
+	{
+		if (fd < 3 || static_cast<size_t>(fd) >= MAX_MAX_FD_COUNT)
+			return false;
+		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
+		return (word[fd >> 6].fetch_or(bit,
+					       std::memory_order_acq_rel) &
+			bit) == 0;
+	}
+
+	void release(int fd) noexcept
+	{
+		if (fd < 0 || static_cast<size_t>(fd) >= MAX_MAX_FD_COUNT)
+			return;
+		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
+		word[fd >> 6].fetch_and(~bit, std::memory_order_acq_rel);
+	}
+
+	bool test(int fd) const noexcept
+	{
+		if (fd < 0 || static_cast<size_t>(fd) >= MAX_MAX_FD_COUNT)
+			return false;
+		const uint64_t bit = uint64_t{ 1 } << (fd & 63);
+		return (word[fd >> 6].load(std::memory_order_acquire) &
+			bit) != 0;
+	}
+
+	void reset() noexcept
+	{
+		for (auto &w : word)
+			w.store(0, std::memory_order_release);
+	}
+};
+fd_free_handle_registry g_fd_free_handles;
+
 void sync_session(const bpftime_shm &shm) noexcept
 {
 	const uint64_t gen = shm.local_generation();
@@ -74,6 +119,7 @@ void sync_session(const bpftime_shm &shm) noexcept
 		g_local_epoll.epfd_count = 0;
 		g_local_epoll.entry_count = 0;
 		g_local_epoll.bound_gen = gen;
+		g_fd_free_handles.reset();
 	}
 }
 
@@ -148,21 +194,26 @@ int bpftime_epoll_create()
 		errno = EINVAL;
 		return -1;
 	}
-	// Teach standalone shm slot allocation about epoll-reserved indices
-	// so a later bpftime_*_create(-1, ...) cannot pick the same number.
-	// Before the first epoll exists every lookup misses anyway.
-	bpftime::set_external_slot_occupancy_hook([](int fd) {
-		return find_epfd(fd) >= 0;
-	});
+	// Wire standalone shm slot allocation to the fd-free registry so a
+	// later bpftime_*_create(-1, ...) cannot pick an epoll index, an
+	// existing fd-free handle or a number naming a live OS descriptor.
+	bpftime_install_handle_slot_hooks();
 	// A local epoll only needs a unique shared-memory index; it never
-	// opens an OS fd. Scan from the high end downward so the index
-	// cannot collide with a kernel-allocated descriptor (the kernel
-	// hands out low fds), and skip slots 0..2, installed handlers and
-	// indices already taken by other epoll instances.
+	// opens an OS fd. Scan from the high end downward over slots that
+	// are free in the handler table, unused by another epoll, free in
+	// the OS fd table (fcntl(F_GETFD) fails on a number with no
+	// descriptor) and unclaimed by the fd-free registry. A high slot is
+	// not inherently safe: fcntl(F_DUPFD_CLOEXEC, min) can place a host
+	// descriptor on any free number >= min, including the top slot.
 	for (size_t i = mgr->size(); i-- > 3;) {
 		int fd = static_cast<int>(i);
-		if (!mgr->is_allocated(fd) && find_epfd(fd) < 0)
-			return bpftime_epoll_create_at(fd);
+		if (mgr->is_allocated(fd) || find_epfd(fd) >= 0 ||
+		    ::fcntl(fd, F_GETFD) >= 0 ||
+		    !g_fd_free_handles.claim(fd))
+			continue;
+		if (bpftime_epoll_create_at(fd) >= 0)
+			return fd;
+		g_fd_free_handles.release(fd);
 	}
 	errno = ENOSPC;
 	return -1;
@@ -178,6 +229,27 @@ int bpftime_is_epoll_handler(int fd)
 		return 0;
 	const auto *mgr = shm.get_manager();
 	return (mgr != nullptr && mgr->is_allocated(fd)) ? 0 : 1;
+}
+
+bool bpftime_handle_slot_is_fd_free(int fd)
+{
+	return g_fd_free_handles.test(fd);
+}
+
+void bpftime_install_handle_slot_hooks()
+{
+	// Occupancy: standalone allocation rejects epoll indices, registered
+	// fd-free handles and numbers that currently name a live OS
+	// descriptor, so an fd-free handle can never share a number with an
+	// open host descriptor.
+	bpftime::set_external_slot_occupancy_hook([](int fd) {
+		return find_epfd(fd) >= 0 || g_fd_free_handles.test(fd) ||
+		       ::fcntl(fd, F_GETFD) >= 0;
+	});
+	bpftime::set_external_slot_claim_hook(
+		[](int fd) { (void)g_fd_free_handles.claim(fd); });
+	bpftime::set_external_slot_release_hook(
+		[](int fd) { g_fd_free_handles.release(fd); });
 }
 
 int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
@@ -208,6 +280,10 @@ void bpftime_local_epoll_on_fd_close(int fd)
 		return;
 	auto &shm = shm_holder.global_shared_memory;
 	sync_session(shm);
+	// A standalone epoll index (bpftime_epoll_create) is an fd-free
+	// handle; a kernel epoll registered through bpftime_epoll_create_at
+	// was never claimed, so this is a no-op for it.
+	g_fd_free_handles.release(fd);
 	if (g_local_epoll.epfd_count == 0)
 		return;
 	if (ssize_t idx = find_epfd(fd); idx >= 0) {
