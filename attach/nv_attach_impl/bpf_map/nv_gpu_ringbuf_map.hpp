@@ -2,6 +2,7 @@
 #define _NV_GPU_RINGBUF_MAP_HPP
 
 #include "bpf_map/map_common_def.hpp"
+#include "bpf_map/local_gpu_devptr_cache.hpp"
 #include "cuda.h"
 #include <cstddef>
 #include <functional>

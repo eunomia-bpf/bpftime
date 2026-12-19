@@ -13,13 +13,6 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-#include "cuda.h"
-#include "bpf_map/gpu/nv_gpu_array_map.hpp"
-#include "bpf_map/gpu/nv_gpu_ringbuf_map.hpp"
-#include "bpf_map/gpu_kernel_shared/array_map_kernel_gpu.hpp"
-#include "bpf_map/gpu/nv_gpu_shared_hash_map.hpp"
-#endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include <bpf_map/userspace/perf_event_array_map.hpp>
 #include <bpf_map/userspace/queue.hpp>
@@ -150,21 +143,6 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 #endif
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		return fn(static_cast<prog_array_map_impl *>(get_ptr()));
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
-		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		return fn(static_cast<nv_gpu_device_array_map_impl *>(
-			get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
-		return fn(static_cast<nv_gpu_ringbuf_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-		return fn(static_cast<array_map_kernel_gpu_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return fn(static_cast<nv_gpu_host_array_map_impl *>(get_ptr()));
-#endif
 	default:
 		return on_default();
 	}
@@ -193,7 +171,18 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 	uint32_t result = value_size;
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		result *= get_gpu_map_max_thread_count();
+		// The GPU backend sizes each key from the thread count resolved
+		// via BPFTIME_MAP_GPU_THREAD_COUNT, which the raw map attribute
+		// does not carry, so read the built count back through the
+		// registered map ops. The slot is null only in a CPU-only build
+		// where these maps cannot exist; use the attribute there so a
+		// null slot never multiplies by zero.
+		if (auto fn =
+			    global_map_ops_table[(int)type].get_map_thread_count;
+		    fn)
+			result *= fn(id);
+		else
+			result *= attr.gpu_thread_count;
 		SPDLOG_DEBUG(
 			"Value size of BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP/HOST is {}",
 			result);
@@ -229,15 +218,6 @@ std::optional<array_map_impl *> bpf_map_handler::try_get_array_map_impl() const
 		return {};
 	return static_cast<array_map_impl *>(map_impl_ptr.get());
 }
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-std::optional<nv_gpu_ringbuf_map_impl *>
-bpf_map_handler::try_get_nv_gpu_ringbuf_map_impl() const
-{
-	if (type != bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP)
-		return {};
-	return static_cast<nv_gpu_ringbuf_map_impl *>(map_impl_ptr.get());
-}
-#endif
 const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 					     int *err_out) const
 {
@@ -487,19 +467,8 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 		});
 }
 
-static uint64_t get_thread_count(const bpf_map_attr &attr)
-{
-	const auto &config = bpftime_get_runtime_config();
-	return config.has_map_gpu_thread_count ? config.map_gpu_thread_count :
-						 attr.gpu_thread_count;
-}
-
 int bpf_map_handler::map_init(managed_shared_memory &memory)
 {
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	static CUcontext context;
-	static CUdevice device;
-#endif
 
 	if (map_impl_ptr.get() != nullptr) {
 		return 0;
@@ -522,47 +491,6 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		init_refcnt();
 		return 0;
 	};
-
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	const auto ensure_cuda_ctx = [&]() {
-		shm_holder.global_shared_memory.set_enable_mock(false);
-		// Guard on the context, not the device ordinal: GPU 0 is
-		// device 0, so `!device` created (and leaked) a context per map.
-		if (!context) {
-			cuDeviceGet(&device, 0);
-#if CUDA_VERSION >= 13000
-			// CUDA 13.0+ uses 4-parameter cuCtxCreate_v4
-			cuCtxCreate(&context, nullptr, 0, device);
-#else
-			// CUDA 12.x and earlier use 3-parameter cuCtxCreate
-			cuCtxCreate(&context, 0, device);
-#endif
-			SPDLOG_INFO(
-				"CUDA context for thread {} has been set to {:x}",
-				gettid(), (uintptr_t)context);
-			return;
-		}
-		// cuCtxCreate made the context current on the creating thread;
-		// make it current here too when another thread creates a map.
-		CUcontext current = nullptr;
-		if (cuCtxGetCurrent(&current) == CUDA_SUCCESS &&
-		    current != context)
-			cuCtxPushCurrent(context);
-	};
-	const auto make_gpu_impl = [&]<typename T>(auto &&...args) {
-		int rc = make_impl.template operator()<T>(
-			std::forward<decltype(args)>(args)...);
-		if constexpr (requires(T *p) { p->get_gpu_mem_buffer(); }) {
-			if (rc == 0 && static_cast<T *>(map_impl_ptr.get())
-					       ->get_gpu_mem_buffer() == 0) {
-				map_free(memory);
-				rc = -ENOMEM;
-			}
-		}
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return rc;
-	};
-#endif
 
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_HASH:
@@ -703,89 +631,6 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
 		return make_impl.template operator()<lru_hash_map_impl>(
 			memory, max_entries, key_size, value_size);
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
-		ensure_cuda_ctx();
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_shared_hash_map_impl) shared hashmap",
-			name.c_str());
-		return make_gpu_impl.template operator()<nv_gpu_shared_hash_map_impl>(
-			memory, max_entries, key_size, value_size);
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
-		ensure_cuda_ctx();
-		auto thread_count = get_thread_count(attr);
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_device_array_map_impl) has space for thread count {}",
-			name.c_str(), thread_count);
-		return make_gpu_impl.template operator()<
-			nv_gpu_device_array_map_impl>(
-			memory, value_size, max_entries,
-			nv_gpu_array_mode::per_thread, thread_count);
-	}
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		ensure_cuda_ctx();
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_device_array_map_impl) shared array",
-			name.c_str());
-		return make_gpu_impl.template operator()<
-			nv_gpu_device_array_map_impl>(
-			memory, value_size, max_entries,
-			nv_gpu_array_mode::shared);
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-		ensure_cuda_ctx();
-		SPDLOG_INFO("Map {} (array_map_kernel_gpu_impl) shared array",
-			    name.c_str());
-		return make_gpu_impl.template operator()<array_map_kernel_gpu_impl>(
-			memory, attr.kernel_bpf_map_id, value_size, max_entries);
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		ensure_cuda_ctx();
-		auto thread_count = get_thread_count(attr);
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
-			name.c_str(), thread_count);
-		const uint64_t requested_thread_count = thread_count;
-		for (;;) {
-			try {
-				map_impl_ptr =
-					shm_construct<nv_gpu_ringbuf_map_impl>(
-						memory,
-						boost::interprocess::
-							anonymous_instance,
-						memory, value_size, max_entries,
-						thread_count);
-				break;
-			} catch (const boost::interprocess::bad_alloc &) {
-				if (thread_count <= 1) {
-					shm_holder.global_shared_memory
-						.set_enable_mock(true);
-					return -ENOMEM;
-				}
-				thread_count = std::max<uint64_t>(
-					1, thread_count / 2);
-			}
-		}
-		if (thread_count != requested_thread_count) {
-			SPDLOG_WARN(
-				"Clamped GPU ringbuf thread count from {} to {} due to shared memory pressure; override via BPFTIME_MAP_GPU_THREAD_COUNT",
-				requested_thread_count, thread_count);
-		}
-		init_refcnt();
-		shm_holder.global_shared_memory.set_enable_mock(true);
-		return 0;
-	}
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_host_array_map_impl) has space for thread count {}",
-			name.c_str(), attr.gpu_thread_count);
-		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
-			memory, value_size, max_entries, attr.gpu_thread_count);
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		SPDLOG_INFO(
-			"Map {} (nv_gpu_host_array_map_impl) shared array",
-			name.c_str());
-		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
-			memory, value_size, max_entries);
-#endif
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
 		if (key_size < lpm_trie_map_impl::LPM_KEY_SIZE_MIN ||
 		    key_size > lpm_trie_map_impl::LPM_KEY_SIZE_MAX ||
@@ -795,14 +640,18 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
 	default:
+		// External backends (the GPU maps in attach/) register an
+		// allocator at startup; it stays authoritative so GPU maps
+		// keep working without BPFTIME_ALLOW_EXTERNAL_MAPS.
+		if (auto func_ptr = global_map_ops_table[(int)type].alloc_map;
+		    func_ptr) {
+			SPDLOG_INFO("registered external map type: {}", (int)type);
+			map_impl_ptr = nullptr;
+			return func_ptr(id, name.c_str(), attr);
+		}
 		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
 			SPDLOG_INFO("non-builtin map type: {}", (int)type);
 			map_impl_ptr = nullptr;
-			auto func_ptr =
-				global_map_ops_table[(int)type].alloc_map;
-			if (func_ptr) {
-				return func_ptr(id, name.c_str(), attr);
-			}
 			return 0;
 		}
 		SPDLOG_ERROR("[map_init] Unsupported map type: {}", (int)type);
@@ -895,70 +744,6 @@ bpf_map_handler::try_get_shared_perf_event_array_map_impl() const
 	return static_cast<perf_event_array_kernel_user_impl *>(
 		map_impl_ptr.get());
 }
-uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
-{
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	switch (this->type) {
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-		return static_cast<nv_gpu_device_array_map_impl *>(
-			       map_impl_ptr.get())
-			->get_max_thread_count();
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-#endif
-		return 1;
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
-		return static_cast<nv_gpu_ringbuf_map_impl *>(
-			       map_impl_ptr.get())
-			->get_max_thread_count();
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		return static_cast<nv_gpu_host_array_map_impl *>(
-			       map_impl_ptr.get())
-			->get_max_thread_count();
-	default:
-		break;
-	}
-	SPDLOG_DEBUG("Not a GPU map!");
-#endif
-	return 0;
-}
-
-void *bpf_map_handler::get_gpu_map_extra_buffer() const
-{
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	switch (this->type) {
-	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
-		return (void *)static_cast<nv_gpu_shared_hash_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		return (void *)static_cast<nv_gpu_device_array_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
-	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
-		return (void *)static_cast<nv_gpu_ringbuf_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
-	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-		return (void *)static_cast<array_map_kernel_gpu_impl *>(
-			       map_impl_ptr.get())
-			->try_initialize_for_agent_and_get_mapped_address();
-	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return (void *)static_cast<nv_gpu_host_array_map_impl *>(
-			       map_impl_ptr.get())
-			->get_gpu_mem_buffer();
-	default:
-		break;
-	}
-	SPDLOG_WARN("Not a GPU map!");
-#endif
-	return nullptr;
-}
 
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 {
@@ -970,6 +755,17 @@ int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 	return 0;
 }
 
+void bpf_map_handler::install_external_map_impl(
+	void *raw, boost::interprocess::managed_shared_memory &memory) const
+{
+	map_impl_ptr = raw;
+	if (map_refcnt_ptr.get() == nullptr) {
+		map_refcnt_ptr = shm_construct<map_refcount_t>(
+			memory, boost::interprocess::anonymous_instance, 1);
+	} else {
+		map_refcnt_ptr->store(1, std::memory_order_relaxed);
+	}
+}
 long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 				    bool from_syscall) const
 {
