@@ -672,6 +672,10 @@ make_attach_private_data(const std::string_view &sv, int &err)
 	return priv_data;
 }
 
+#ifdef __APPLE__
+static bool darwin_shm_ready() noexcept;
+#endif
+
 static void bpftime_agent_main_impl(const gchar *data,
 				    gboolean *stay_resident)
 {
@@ -766,6 +770,15 @@ static void bpftime_agent_main_impl(const gchar *data,
 			return init_fail();
 		// Report a missing session instead of failing silently in the
 		// open_only constructor.
+#ifdef __APPLE__
+		// Boost.Interprocess keeps the Darwin session under
+		// /tmp/boost_interprocess, not in POSIX shared memory.
+		if (!darwin_shm_ready()) {
+			SPDLOG_ERROR("Unable to initialize shared memory {}",
+				     get_global_shm_name());
+			return init_fail();
+		}
+#else
 		if (int probe_fd = shm_open(get_global_shm_name(), O_RDONLY, 0);
 		    probe_fd >= 0) {
 			close(probe_fd);
@@ -774,6 +787,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 				     get_global_shm_name(), errno);
 			return init_fail();
 		}
+#endif
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
