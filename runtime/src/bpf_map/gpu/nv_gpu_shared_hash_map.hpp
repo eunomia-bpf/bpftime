@@ -2,7 +2,7 @@
 #define _NV_GPU_SHARED_HASH_MAP_HPP
 
 #include "bpf_map/map_common_def.hpp"
-#include "bpf_map/bpftime_hash_map.hpp"
+#include "bpf_map/userspace/hash_table.hpp"
 #include "bpf_map/gpu/nv_gpu_array_map.hpp"
 #include "cuda.h"
 #include "handler/handler_manager.hpp"
@@ -11,7 +11,7 @@
 namespace bpftime
 {
 
-// Similar to the `bpftime_hash_map` with open addressing and linear probing,
+// Similar to the standalone `hash_table` with open addressing and linear probing,
 // For simplicity, we store the key and value separately.
 class nv_gpu_shared_hash_map_impl {
 	// the underlying array map to store the value

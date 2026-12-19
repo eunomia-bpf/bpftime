@@ -23,6 +23,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
   - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
 
+- **2026-12-19: unify the duplicated userspace array/hash map classes onto one generic implementation per family** (#1450).
+
+  > 是不是现在 runtime 里面一个数据结构好多套实现。
+  >
+  > 所有都必须大砍，核心保持一套通用的。
+
+  - **One generic implementation per userspace map family**: the nine per-variant files (`per_cpu_array_map`, `per_cpu_hash_map`, `perf_event_array_map`, `prog_array`, `map_in_maps`) fold into the existing `array_map_impl`, selected by an `array_map_kind` tag (plain / per-CPU / perf-event / prog-array / map-of-maps), and `basic_hash_map_impl<Lru>`, which gains a per-CPU constructor alongside its plain one. This continues the 2026-12-19 #1437 rule that every core data-structure family keeps one generic implementation and no parallel per-variant classes come back.
+  - **Shared-memory ABI contract — matching server/agent builds and a fresh segment**: the per-map data buffers keep their exact byte layout — the same preallocated `bytes_vec` sizing, the same 8-byte-rounded per-CPU stride and vCPU slot count, and the same preallocated `hash_table` slot pool — so map contents are interpreted identically. What changes is the C++ wrapper object the segment manager allocates around each buffer, because the unified classes carry the kind / ncpu / slot-count fields, so a segment must be created and opened by matching syscall-server and agent builds; a process never reinterprets a segment written by an older build. On startup the syscall server removes a stale segment that has no alive agent (`SHM_REMOVE_AND_CREATE` removes it unconditionally), so an upgraded pair starts from a fresh segment. This is the same matching-build / fresh-segment boundary accepted for the #1272 layout change; no cross-version open-old-segment behavior is promised or added.
+  - **No new mechanism**: no lock, lock callsite, heap container, SHM allocation class, CMake option, environment variable or syscall is added; `robust_shm_mutex.hpp` is untouched and every unified map keeps `should_lock = false` lock-free lookups. The plain `BPF_MAP_TYPE_ARRAY` lookup keeps its frame-free leaf fast path, and the rare fd-backed/per-CPU kinds move to a `noinline` slow path.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?

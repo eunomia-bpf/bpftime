@@ -801,14 +801,15 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 					nullptr;
 			if (!pa)
 				continue;
-			const auto &ents = pa->entries();
-			for (size_t idx = 0; idx < ents.size(); ++idx) {
-				const int32_t e = ents[idx];
-				if (e == prog_array_map_impl::INVALID_ENTRY)
+			for (size_t idx = 0; idx < pa->prog_entry_count();
+			     ++idx) {
+				const int32_t e = pa->prog_entry_at(idx);
+				if (e == array_map_impl::INVALID_ENTRY)
 					continue;
 				const int pfd =
-					prog_array_map_impl::is_userspace_prog_fd_entry(e) ?
-						prog_array_map_impl::decode_userspace_prog_fd(e) : -1;
+					array_map_impl::is_userspace_prog_fd_entry(e) ?
+						array_map_impl::decode_userspace_prog_fd(e) :
+						-1;
 				if (pfd < 0 || static_cast<size_t>(pfd) >= n ||
 				    !manager->is_allocated(pfd)) {
 					chain_ok = false;

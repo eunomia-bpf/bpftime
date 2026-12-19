@@ -1,8 +1,8 @@
-#ifndef BPFTIME_HASH_MAP_HPP
-#define BPFTIME_HASH_MAP_HPP
+#ifndef BPFTIME_HASH_TABLE_HPP
+#define BPFTIME_HASH_TABLE_HPP
 
-#include "map_common_def.hpp"
-#include "robust_shm_mutex.hpp"
+#include <bpf_map/map_common_def.hpp>
+#include <robust_shm_mutex.hpp>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -106,7 +106,7 @@ class bpftime_hasher {
 // Preallocated hash policies for HASH, PERCPU_HASH and common LRU (modeled
 // on kernel/bpf/hashtab.c): O(1) slot free-list reuse with zero tombstones,
 // lock-free lookup/iteration, and 64-way striped robust_shm_mutex writes.
-template <bool Lru> class basic_bpftime_hash_map {
+template <bool Lru> class basic_hash_table {
     public:
 	static constexpr size_t NUM_LOCK_STRIPES = 64;
 
@@ -360,7 +360,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 						return unlink_slot(b, prev, i, nullptr);
 				}
 				return -EAGAIN;
-			}, "bpftime_hash_map_lru");
+			}, "hash_table_lru");
 	}
 
 	// value_out, when set, receives the value read before the slot state is
@@ -413,7 +413,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 	}
 
     public:
-	basic_bpftime_hash_map(managed_shared_memory &memory, size_t num_buckets,
+	basic_hash_table(managed_shared_memory &memory, size_t num_buckets,
 			 size_t key_size, size_t value_size)
 		: _key_size(key_size), _value_size(value_size),
 		  _slots_offset(bpftime_hasher::next_pow2(num_buckets) *
@@ -523,7 +523,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 						 __ATOMIC_RELEASE);
 				return 0L;
 			},
-			"bpftime_hash_map");
+			"hash_table");
 	}
 
     public:
@@ -574,7 +574,7 @@ template <bool Lru> class basic_bpftime_hash_map {
 				}
 				return -ENOENT;
 			},
-			"bpftime_hash_map");
+			"hash_table");
 	}
 
 	int map_get_next_key(const void *key, void *next_key) const noexcept
@@ -616,8 +616,8 @@ template <bool Lru> class basic_bpftime_hash_map {
 	}
 };
 
-using bpftime_hash_map = basic_bpftime_hash_map<false>;
+using hash_table = basic_hash_table<false>;
 
 } // namespace bpftime
 
-#endif // BPFTIME_HASH_MAP_HPP
+#endif // BPFTIME_HASH_TABLE_HPP
