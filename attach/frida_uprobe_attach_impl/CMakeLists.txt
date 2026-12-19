@@ -10,6 +10,12 @@ add_library(
 )
 add_dependencies(bpftime_frida_uprobe_attach_impl bpftime_base_attach_impl FridaGum spdlog::spdlog)
 
+# The frida backend is exception-free and uses the RTTI-free private_data_kind
+# identity tag instead of dynamic_cast/typeid, so it builds without EH/RTTI.
+# This keeps its object files free of libstdc++ exception/typeinfo machinery.
+target_compile_options(bpftime_frida_uprobe_attach_impl PRIVATE
+    -fno-rtti -fno-exceptions)
+
 set(FRIDA_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of frida uprobe impl")
 
 target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} PUBLIC ${FRIDA_GUM_INSTALL_DIR} ${BASE_ATTACH_IMPL_INCLUDE})

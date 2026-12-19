@@ -1307,7 +1307,7 @@ void trap_attach_impl::register_custom_helpers(
 			  bpftime_trap_get_retval);
 }
 
-void *trap_attach_impl::call_attach_specific_function(const std::string &, void *)
+void *trap_attach_impl::call_attach_specific_function(const char *, void *)
 {
 	// Dynamic unwinding and heap-owned vectors are not signal-safe.
 	return nullptr;

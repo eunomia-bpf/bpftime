@@ -29,6 +29,7 @@
 using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
+
 static const char *HANDLER_NAME = "my_handler";
 static const test_shm_name SHM_NAME("my_shm_attach_test");
 
@@ -158,20 +159,13 @@ static void handle_sub_process()
 
 	// init the attach ctx
 	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
-		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<frida_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
+	static const int frida_attach_types[] = {
+		ATTACH_UPROBE, ATTACH_URETPROBE,
+		ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE
+	};
+	ctx.register_attach_impl(frida_attach_types, 4,
+				std::make_unique<attach::frida_attach_impl>(),
+				make_attach_private_data<frida_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	runtime_config config;
 	config.enable_ufunc_helper_group = true;
@@ -215,20 +209,13 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	REQUIRE(prog != nullptr);
 	// init the attach ctx
 	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
-		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<frida_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
+	static const int frida_attach_types[] = {
+		ATTACH_UPROBE, ATTACH_URETPROBE,
+		ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE
+	};
+	ctx.register_attach_impl(frida_attach_types, 4,
+				std::make_unique<attach::frida_attach_impl>(),
+				make_attach_private_data<frida_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	int replace_link_id = attach_replace(manager_ref, segment, prog, ctx);
 	int uprobe_link_id = attach_uprobe(manager_ref, segment, prog, ctx);

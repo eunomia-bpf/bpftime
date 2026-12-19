@@ -47,7 +47,7 @@ nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 }
 
 int nv_gpu_ringbuf_map_impl::drain_data(
-	const std::function<void(const void *, uint64_t)> &fn)
+	void (*fn)(const void *, uint64_t, void *), void *fn_ctx)
 {
 	// Memory barrier: ensure we see latest GPU writes before reading header
 	std::atomic_thread_fence(std::memory_order_acquire);
@@ -66,7 +66,7 @@ int nv_gpu_ringbuf_map_impl::drain_data(
 				((char *)header) + sizeof(ringbuf_header) +
 				real_head * (value_size + sizeof(uint64_t));
 			fn(buffer_start + sizeof(uint64_t),
-			   *(uint64_t *)(uintptr_t)buffer_start);
+			   *(uint64_t *)(uintptr_t)buffer_start, fn_ctx);
 		}
 	}
 

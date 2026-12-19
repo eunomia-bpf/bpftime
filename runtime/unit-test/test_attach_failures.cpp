@@ -16,6 +16,7 @@
 #include <spdlog/spdlog.h>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cstdlib>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -174,4 +175,58 @@ TEST_CASE("Failed program load leaves no instantiated program")
 	ctx.reset_instantiated_state();
 	manager->clear_all(segment);
 	segment.destroy_ptr(manager);
+}
+
+// The attach context tables hold BPFTIME_MAX_INSTANTIATED_HANDLERS ids per
+// process. A larger BPFTIME_MAX_FD_COUNT is clamped to that capacity with a
+// warning, so every handler id the shared table can hand out can attach.
+TEST_CASE("BPFTIME_MAX_FD_COUNT is clamped to the attach context capacity")
+{
+	const std::string name =
+		"bpftime_attach_fd_clamp_" + std::to_string(getpid());
+	const char *old_env = getenv("BPFTIME_MAX_FD_COUNT");
+	const std::string saved = old_env ? old_env : "";
+	struct env_restore {
+		bool had;
+		const std::string &value;
+		~env_restore()
+		{
+			if (had)
+				setenv("BPFTIME_MAX_FD_COUNT", value.c_str(), 1);
+			else
+				unsetenv("BPFTIME_MAX_FD_COUNT");
+		}
+	} restore_env{ old_env != nullptr, saved };
+	REQUIRE(setenv("BPFTIME_MAX_FD_COUNT", "10000", 1) == 0);
+	std::ostringstream logs;
+	logger_restore_guard restore_logger(spdlog::default_logger());
+	auto logger = std::make_shared<spdlog::logger>(
+		"attach_fd_clamp",
+		std::make_shared<spdlog::sinks::ostream_sink_mt>(logs));
+	logger->set_pattern("%v");
+	spdlog::set_default_logger(logger);
+	::shm_remove remover{ std::string(name) };
+	bpftime_shm shm(name.c_str(), shm_open_type::SHM_REMOVE_AND_CREATE);
+	REQUIRE(logs.str().find("BPFTIME_MAX_FD_COUNT value 10000 exceeds maximum " +
+				std::to_string(BPFTIME_MAX_INSTANTIATED_HANDLERS)) !=
+		std::string::npos);
+	const handler_manager *manager = shm.get_manager();
+	REQUIRE(manager->size() == BPFTIME_MAX_INSTANTIATED_HANDLERS);
+
+	const int last = (int)BPFTIME_MAX_INSTANTIATED_HANDLERS - 1;
+	const ebpf_inst code[] = {
+		{ .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+	};
+	REQUIRE(shm.add_bpf_prog(last + 1, code, 2, "prog", 0) < 0);
+	REQUIRE(shm.add_bpf_prog(last, code, 2, "prog", 0) == last);
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	bpf_attach_ctx ctx;
+	int failed = 0;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
+						  &failed) == 0);
+	REQUIRE(failed == 0);
+	REQUIRE(ctx.find_instantiated_prog(last) != nullptr);
+	ctx.reset_instantiated_state();
 }

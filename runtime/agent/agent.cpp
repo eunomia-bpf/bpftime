@@ -659,18 +659,6 @@ extern "C" void **__cudaRegisterFatBinary(void *fatbin)
 	return orig(fatbin);
 }
 #endif
-template <typename PrivData>
-static std::unique_ptr<attach_private_data>
-make_attach_private_data(const std::string_view &sv, int &err)
-{
-	std::unique_ptr<attach_private_data> priv_data =
-		std::make_unique<PrivData>();
-	if (int e = priv_data->initialize_from_string(sv); e < 0) {
-		err = e;
-		return {};
-	}
-	return priv_data;
-}
 
 #ifdef __APPLE__
 static bool darwin_shm_ready() noexcept;
@@ -812,45 +800,62 @@ static void bpftime_agent_main_impl(const gchar *data,
 			std::make_unique<syscall_trace_attach_impl>();
 		syscall_trace_impl->set_original_syscall_function(orig_hooker);
 		auto *syscall_trace_impl_ptr = syscall_trace_impl.get();
+		static constexpr int syscall_attach_types[] = {
+			ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
+			ATTACH_SYSCALL_KRETPROBE
+		};
 		ctx_holder.ctx.register_attach_impl(
-			{ ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
-			  ATTACH_SYSCALL_KRETPROBE },
+			syscall_attach_types,
+			std::size(syscall_attach_types),
 			std::move(syscall_trace_impl),
-			make_attach_private_data<
+			attach::make_attach_private_data<
 				syscall_trace_attach_private_data>);
 #endif
 		// Register uprobe attach impl
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 		SPDLOG_INFO("Using the trap (breakpoint) uprobe backend");
+		static constexpr int trap_attach_types[] = {
+			trap::ATTACH_UPROBE, trap::ATTACH_URETPROBE,
+			trap::ATTACH_UPROBE_OVERRIDE, trap::ATTACH_UREPLACE
+		};
 		ctx_holder.ctx.register_attach_impl(
-			{ trap::ATTACH_UPROBE, trap::ATTACH_URETPROBE,
-			  trap::ATTACH_UPROBE_OVERRIDE, trap::ATTACH_UREPLACE },
+			trap_attach_types, std::size(trap_attach_types),
 			std::make_unique<trap::trap_attach_impl>(),
-			make_attach_private_data<
+			attach::make_attach_private_data<
 				trap::trap_attach_private_data>);
+
 #elif BPFTIME_HAVE_FRIDA_ATTACH
+		static constexpr int frida_attach_types[] = {
+			ATTACH_UPROBE, ATTACH_URETPROBE,
+			ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE
+		};
 		ctx_holder.ctx.register_attach_impl(
-			{ ATTACH_UPROBE, ATTACH_URETPROBE,
-			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
+			frida_attach_types, std::size(frida_attach_types),
 			std::make_unique<attach::frida_attach_impl>(
 				runtime_config.enable_frida_fuzzy_backtracer),
-			make_attach_private_data<frida_attach_private_data>);
+			attach::make_attach_private_data<frida_attach_private_data>);
 #else
 		SPDLOG_WARN("No uprobe attach backend available");
 #endif
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 		// Register cuda attach impl
+		static constexpr int cuda_attach_types[] = {
+			ATTACH_CUDA_PROBE, ATTACH_CUDA_RETPROBE
+		};
 		ctx_holder.ctx.register_attach_impl(
-			{ ATTACH_CUDA_PROBE, ATTACH_CUDA_RETPROBE },
+			cuda_attach_types, std::size(cuda_attach_types),
 			std::make_unique<attach::nv_attach_impl>(),
-			make_attach_private_data<nv_attach_private_data>);
+			attach::make_attach_private_data<nv_attach_private_data>);
 #endif
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
+		static constexpr int rocm_attach_types[] = {
+			ATTACH_ROCM_PROBE_AND_RETPROBE
+		};
 		ctx_holder.ctx.register_attach_impl(
-			{ ATTACH_ROCM_PROBE_AND_RETPROBE },
+			rocm_attach_types, std::size(rocm_attach_types),
 			std::make_unique<attach::rocm_attach_impl>(),
-			make_attach_private_data<rocm_attach_private_data>);
+			attach::make_attach_private_data<rocm_attach_private_data>);
 #endif
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 		syscall_trace_impl_ptr->set_to_global();

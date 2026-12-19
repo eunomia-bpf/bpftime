@@ -6,6 +6,7 @@
 #include <unit-test/common_def.hpp>
 #include <frida_uprobe_attach_impl.hpp>
 using namespace bpftime;
+using bpftime::attach::frida_callback;
 
 // This is the original function to hook.
 extern "C" __attribute__((__noinline__)) int
@@ -60,14 +61,15 @@ TEST_CASE("Test attaching filter program with ebpf, and reverting")
 	};
 	REQUIRE(prog->bpftime_prog_register_raw_helper(info) >= 0);
 	REQUIRE(prog->bpftime_prog_load(false) >= 0);
+	auto filter_cb = [=](const pt_regs &regs) {
+		uint64_t ret;
+		REQUIRE(prog->bpftime_prog_exec((void *)&regs,
+						sizeof(regs),
+						&ret) >= 0);
+	};
 	int id = man.create_uprobe_override_at(
 		(void *)__bpftime_attach_filter_with_ebpf__my_function,
-		[=](const pt_regs &regs) {
-			uint64_t ret;
-			REQUIRE(prog->bpftime_prog_exec((void *)&regs,
-							sizeof(regs),
-							&ret) >= 0);
-		});
+		frida_callback(filter_cb));
 	REQUIRE(id >= 0);
 	g_filter_helper_param_ok = false;
 	REQUIRE(__bpftime_attach_filter_with_ebpf__my_function("hello aaa", 'c',

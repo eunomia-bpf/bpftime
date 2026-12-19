@@ -1192,7 +1192,12 @@ int main(int argc, const char **argv)
 		std::vector<int> pids;
 		if (!bpftime::shm_holder.global_shared_memory
 			     .iterate_all_pids_in_alive_agent_set(
-				     [&](int pid) { pids.push_back(pid); }))
+				     [](int pid, void *raw) {
+					     static_cast<std::vector<int> *>(
+						     raw)
+						     ->push_back(pid);
+				     },
+				     &pids))
 			return 1;
 		bool failed = false;
 		for (int pid : pids) {

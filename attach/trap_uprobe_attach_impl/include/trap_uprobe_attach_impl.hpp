@@ -104,7 +104,7 @@ class trap_attach_impl final : public base_attach_impl {
 		int attach_type) override;
 	void register_custom_helpers(
 		ebpf_helper_register_callback register_callback) override;
-	void *call_attach_specific_function(const std::string &name,
+	void *call_attach_specific_function(const char *name,
 					    void *data) override;
 	bool runs_in_signal_context() const override
 	{

@@ -137,10 +137,10 @@ static void process_token(const std::string_view &token, runtime_config &config)
 static void process_helper_sv(const std::string_view &str, const char delimiter,
 			      runtime_config &config)
 {
-	std::string::size_type start = 0;
-	std::string::size_type end = str.find(delimiter);
+	std::size_t start = 0;
+	std::size_t end = str.find(delimiter);
 
-	while (end != std::string::npos) {
+	while (end != std::string_view::npos) {
 		process_token(str.substr(start, end - start), config);
 		start = end + 1;
 		end = str.find(delimiter, start);

@@ -72,16 +72,18 @@ TEST_CASE("Process-wide callback suppression quiesces active Frida hooks")
 	frida_attach_impl impl;
 	std::atomic<uint64_t> uprobe_hits{ 0 };
 	std::atomic<uint64_t> uretprobe_hits{ 0 };
+	auto enter_cb = [&](const pt_regs &) {
+		uprobe_hits.fetch_add(1, std::memory_order_relaxed);
+	};
+	auto leave_cb = [&](const pt_regs &) {
+		uretprobe_hits.fetch_add(1, std::memory_order_relaxed);
+	};
 	int id_enter = impl.create_uprobe_at(
 		(void *)&bpftime_test_exit_quiesce_target,
-		[&](const pt_regs &) {
-			uprobe_hits.fetch_add(1, std::memory_order_relaxed);
-		});
+		frida_callback(enter_cb));
 	int id_leave = impl.create_uretprobe_at(
 		(void *)&bpftime_test_exit_quiesce_target,
-		[&](const pt_regs &) {
-			uretprobe_hits.fetch_add(1, std::memory_order_relaxed);
-		});
+		frida_callback(leave_cb));
 	REQUIRE(id_enter >= 0);
 	REQUIRE(id_leave >= 0);
 	REQUIRE(bpftime_test_exit_quiesce_target(5) == 12);
@@ -115,9 +117,11 @@ TEST_CASE("Detached background threads calling hooked target survive std::exit")
 			hits.fetch_add(1, std::memory_order_relaxed);
 		};
 		impl->create_uprobe_at(
-			(void *)&bpftime_test_exit_quiesce_target, probe);
+			(void *)&bpftime_test_exit_quiesce_target,
+			frida_callback(probe));
 		impl->create_uretprobe_at(
-			(void *)&bpftime_test_exit_quiesce_target, probe);
+			(void *)&bpftime_test_exit_quiesce_target,
+			frida_callback(probe));
 		REQUIRE(std::atexit([]() {
 			process_attach_callbacks_suppressed.store(
 				true, std::memory_order_release);

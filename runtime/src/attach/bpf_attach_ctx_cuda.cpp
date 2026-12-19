@@ -52,9 +52,9 @@ std::optional<attach::nv_attach_impl *>
 bpf_attach_ctx::find_nv_attach_impl() const
 {
 	for (const auto &entry : this->attach_impl_holders) {
-		if (auto p =
-			    dynamic_cast<attach::nv_attach_impl *>(entry.get());
-		    p)
+		if (auto *p = dynamic_cast<attach::nv_attach_impl *>(
+			    entry.get());
+		    p != nullptr)
 			return p;
 	}
 	return {};
@@ -65,7 +65,7 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 		return;
 	if (cuda_watcher_thread.joinable())
 		return;
-	auto flag = cuda_ctx->cuda_watcher_should_stop;
+	auto *flag = &cuda_ctx->cuda_watcher_should_stop;
 	g_cuda_watcher_stop.store(false, std::memory_order_release);
 	cuda_watcher_thread = std::thread([flag, this]() {
 		auto *ctx = cuda_ctx.get();
@@ -265,9 +265,8 @@ void bpf_attach_ctx::stop_cuda_watcher_thread()
 {
 	if (!cuda_ctx)
 		return;
-	auto flag = cuda_ctx->cuda_watcher_should_stop;
-	if (flag)
-		flag->store(true, std::memory_order_release);
+	auto *flag = &cuda_ctx->cuda_watcher_should_stop;
+	flag->store(true, std::memory_order_release);
 	std::thread *expected = &cuda_watcher_thread;
 	g_cuda_watcher_thread.compare_exchange_strong(
 		expected, nullptr, std::memory_order_acq_rel);

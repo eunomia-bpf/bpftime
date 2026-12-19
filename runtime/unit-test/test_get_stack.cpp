@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -14,6 +16,7 @@
 #include <vector>
 namespace
 {
+
 std::vector<uint64_t> mock_stack;
 // Set while a test plays a probe with no unwinding context: the attach
 // implementation has no Gum invocation and therefore no frames to return.
@@ -30,7 +33,8 @@ class mock_stack_attach_impl : public bpftime::attach::base_attach_impl {
 	{
 		return 0;
 	}
-	void *call_attach_specific_function(const std::string &name,
+
+	void *call_attach_specific_function(const char *name,
 					    void *data) override
 	{
 		auto *out =
@@ -38,7 +42,7 @@ class mock_stack_attach_impl : public bpftime::attach::base_attach_impl {
 		if (out == nullptr)
 			return nullptr;
 		out->count = 0;
-		if (name != "generate_stack" || mock_outside_hook)
+		if (std::strcmp(name, "generate_stack") != 0 || mock_outside_hook)
 			return nullptr;
 		out->count =
 			std::min(mock_stack.size(),
@@ -52,12 +56,11 @@ bpftime::bpf_attach_ctx mock_attach_ctx;
 bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	static const bool initialized = [] {
+		static const int mock_attach_types[] = { 6 };
 		mock_attach_ctx.register_attach_impl(
-			{ 6 }, std::make_unique<mock_stack_attach_impl>(),
-			[](const std::string_view &, int &) {
-				return std::unique_ptr<
-					bpftime::attach::attach_private_data>();
-			});
+			mock_attach_types, 1,
+			std::make_unique<mock_stack_attach_impl>(),
+			bpftime::attach::null_attach_private_data);
 		return true;
 	}();
 	(void)initialized;

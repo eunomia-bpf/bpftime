@@ -42,6 +42,7 @@
 #include <vector>
 
 using namespace bpftime;
+using bpftime::attach::frida_callback;
 
 // ---- host heap allocation counting -------------------------------------
 static std::atomic<unsigned long> g_new_calls{ 0 };
@@ -90,11 +91,9 @@ bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 		// backtracer-agnostic, so either one exercises the same path.
 		auto impl = std::make_unique<attach::frida_attach_impl>(true);
 		g_frida = impl.get();
-		ctx.register_attach_impl(
-			{ attach::ATTACH_UPROBE }, std::move(impl),
-			[](const std::string_view &, int &) {
-				return std::unique_ptr<attach::attach_private_data>();
-			});
+		static const int attach_types[] = { attach::ATTACH_UPROBE };
+		ctx.register_attach_impl(attach_types, 1, std::move(impl),
+					attach::null_attach_private_data);
 		return true;
 	}();
 	(void)initialized;
@@ -263,7 +262,9 @@ int main()
 	}
 
 	(void)try_get_global_attach_ctx();
-	if (g_frida->create_uprobe_at((void *)&bench_leaf, on_leaf) < 0) {
+	auto on_leaf_cb = [](const pt_regs &regs) { on_leaf(regs); };
+	if (g_frida->create_uprobe_at((void *)&bench_leaf,
+				      frida_callback(on_leaf_cb)) < 0) {
 		std::fprintf(stderr, "create_uprobe_at failed\n");
 		return 1;
 	}

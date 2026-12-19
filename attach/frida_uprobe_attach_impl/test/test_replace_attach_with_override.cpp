@@ -32,12 +32,13 @@ TEST_CASE("Test attaching replace programs and revert")
 	const uint64_t expected_result = (a << 32) | b;
 	REQUIRE(__bpftime_func_to_replace(a, b) == expected_result);
 	int invoke_times = 0;
-	int id = man.create_uprobe_override_at(
-		func_addr, [&](const bpftime::pt_regs &regs) {
-			invoke_times++;
-			bpftime_set_retval(PT_REGS_PARM1(&regs) +
-					   PT_REGS_PARM2(&regs));
-		});
+	auto replace_cb = [&](const bpftime::pt_regs &regs) {
+		invoke_times++;
+		bpftime_set_retval(PT_REGS_PARM1(&regs) +
+				   PT_REGS_PARM2(&regs));
+	};
+	int id = man.create_uprobe_override_at(func_addr,
+					       frida_callback(replace_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(call_replace_func(a, b) == a + b);
 	REQUIRE(invoke_times == 1);
@@ -61,11 +62,12 @@ TEST_CASE("Override handler restores the thread return callback on exit")
 		find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
 	curr_thread_override_return_callback.reset();
-	int id = man.create_uprobe_override_at(
-		func_addr, [&](const bpftime::pt_regs &regs) {
-			bpftime_set_retval(PT_REGS_PARM1(&regs) +
-					   PT_REGS_PARM2(&regs));
-		});
+	auto restore_cb = [&](const bpftime::pt_regs &regs) {
+		bpftime_set_retval(PT_REGS_PARM1(&regs) +
+				   PT_REGS_PARM2(&regs));
+	};
+	int id = man.create_uprobe_override_at(func_addr,
+					       frida_callback(restore_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(call_replace_func(0xabce, 0x1234) == 0xabce + 0x1234);
 	// A retained per-thread callback would leak the hook into later calls.
@@ -80,11 +82,12 @@ TEST_CASE("Override return stays per-thread under concurrent hooks")
 	auto func_addr =
 		find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
-	REQUIRE(man.create_uprobe_override_at(
-			func_addr, [](const bpftime::pt_regs &regs) {
-				bpftime_set_retval(PT_REGS_PARM1(&regs) +
-						   PT_REGS_PARM2(&regs));
-			}) >= 0);
+	auto override_cb = [](const bpftime::pt_regs &regs) {
+		bpftime_set_retval(PT_REGS_PARM1(&regs) +
+				   PT_REGS_PARM2(&regs));
+	};
+	REQUIRE(man.create_uprobe_override_at(func_addr,
+					       frida_callback(override_cb)) >= 0);
 	constexpr int THREADS = 4, CALLS = 500;
 	std::thread workers[THREADS];
 	int mismatches[THREADS] = {};

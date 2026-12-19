@@ -30,6 +30,17 @@ __bpftime_test_uprobe_with_ebpf_trap__my_function(int parm1, const char *str, ch
 
 static const char *ebpf_prog_path = TOSTRING(EBPF_PROGRAM_PATH_UPROBE_TRAP);
 
+// Plain function-pointer factory required by register_attach_impl.
+static attach::attach_private_data *
+make_trap_attach_private_data(const std::string_view &, int &err)
+{
+	err = 0;
+	auto *data = new attach::trap::trap_attach_private_data();
+	data->addr =
+		(uintptr_t)__bpftime_test_uprobe_with_ebpf_trap__my_function;
+	return data;
+}
+
 TEST_CASE("Test probing internal functions with the trap backend")
 {
 	bpftime::runtime_config config;
@@ -246,14 +257,12 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 			bpf_attach_ctx ctx;
 			auto impl = std::make_unique<attach::trap::trap_attach_impl>();
 			auto *trap = impl.get();
-			ctx.register_attach_impl({ attach::trap::ATTACH_UPROBE }, std::move(impl),
-				[target](const std::string_view &, int &err)
-					-> std::unique_ptr<attach::attach_private_data> {
-					err = 0;
-					auto data = std::make_unique<attach::trap::trap_attach_private_data>();
-					data->addr = (uintptr_t)target;
-					return data;
-				});
+			static const int trap_attach_types[] = {
+				attach::trap::ATTACH_UPROBE
+			};
+			ctx.register_attach_impl(trap_attach_types, 1,
+						std::move(impl),
+						make_trap_attach_private_data);
 			runtime_config config;
 			config.set_vm_name(DEFAULT_VM_NAME);
 			config.jit_enabled = false;

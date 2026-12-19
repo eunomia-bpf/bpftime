@@ -1,6 +1,10 @@
 #include "frida_attach_utils.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "proc_maps_utils.hpp"
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <spdlog/spdlog.h>
@@ -9,32 +13,60 @@ namespace bpftime
 {
 namespace attach
 {
-std::optional<std::string>
-resolve_mapped_module_path(const std::string_view &module_name)
+namespace
 {
-	return proc_maps::resolve_mapped_module_path(module_name);
+// Copy the executable path into a fixed caller buffer.
+int read_executable_path(char *out, std::size_t out_size) noexcept
+{
+	auto path = proc_maps::get_executable_path();
+	if (path.size() + 1 > out_size)
+		return -ENAMETOOLONG;
+	std::memcpy(out, path.c_str(), path.size() + 1);
+	return 0;
+}
+} // namespace
+
+int resolve_mapped_module_path(const std::string_view &module_name, char *out,
+			       std::size_t out_size)
+{
+	auto resolved = proc_maps::resolve_mapped_module_path(module_name);
+	if (!resolved)
+		return -ENOENT;
+	if (resolved->size() + 1 > out_size)
+		return -ENAMETOOLONG;
+	std::memcpy(out, resolved->c_str(), resolved->size() + 1);
+	return 0;
 }
 
 void *
 resolve_function_addr_by_module_offset(const std::string_view &module_name,
 				       uintptr_t func_offset)
 {
-	auto exec_path = proc_maps::get_executable_path();
+	char exec_path[FRIDA_MAX_MODULE_PATH];
+	if (read_executable_path(exec_path, sizeof(exec_path)) != 0)
+		return nullptr;
 	std::error_code ec;
 	// Resolve the executable alias the same way for the base and its VMAs.
-	const std::string resolved_name =
-		(module_name.empty() ||
-		 std::filesystem::equivalent(module_name, exec_path, ec))
-			? "" : std::string(module_name);
+	const bool is_main_exec =
+		module_name.empty() ||
+		std::filesystem::equivalent(module_name, exec_path, ec);
+	char module_storage[FRIDA_MAX_MODULE_PATH];
+	const char *target_path = exec_path;
+	if (!is_main_exec) {
+		if (module_name.size() + 1 > sizeof(module_storage))
+			return nullptr;
+		std::memcpy(module_storage, module_name.data(),
+			    module_name.size());
+		module_storage[module_name.size()] = '\0';
+		target_path = module_storage;
+	}
 #if __linux__
-	const std::string &target_path =
-		resolved_name.empty() ? exec_path : resolved_name;
 	if (void *vma_addr = proc_maps::resolve_exec_vma_by_file_offset(
 		    target_path, func_offset)) {
 		return vma_addr;
 	}
 #endif
-	void *module_base_addr = get_module_base_addr(resolved_name.c_str());
+	void *module_base_addr = get_module_base_addr(target_path);
 	if (!module_base_addr) {
 		// It's not a bug, it might be attach to a unrelated process
 		// when using the LD_PRELOAD
@@ -47,7 +79,7 @@ resolve_function_addr_by_module_offset(const std::string_view &module_name,
 	// closed: an unchecked address must never reach Frida's trampoline writer.
 	const auto base = reinterpret_cast<uintptr_t>(module_base_addr);
 	if (func_offset > UINTPTR_MAX - base ||
-	    !module_contains_address(resolved_name, base + func_offset)) {
+	    !module_contains_address(target_path, base + func_offset)) {
 		SPDLOG_ERROR("Module offset 0x{:x} is not mapped in {}",
 			     func_offset, module_name);
 		return nullptr;
@@ -68,13 +100,15 @@ void *find_function_addr_by_name(const char *name)
 
 void *get_module_base_addr(const char *module_name)
 {
+	char exec_storage[FRIDA_MAX_MODULE_PATH];
 	// Frida 17's gum_process_find_module_by_name() has no empty-string
 	// alias for the main program on either Linux or Darwin, so resolve it
 	// explicitly.
-	std::string exec_storage;
 	if (!module_name || module_name[0] == '\0') {
-		exec_storage = proc_maps::get_executable_path();
-		module_name = exec_storage.c_str();
+		if (read_executable_path(exec_storage, sizeof(exec_storage)) !=
+		    0)
+			return nullptr;
+		module_name = exec_storage;
 	}
 #if __APPLE__
 	GumModule *module = gum_module_load(module_name, nullptr);
@@ -94,7 +128,8 @@ void *get_module_base_addr(const char *module_name)
 	return base;
 }
 
-namespace {
+namespace
+{
 struct ExtentAccumulator {
 	uintptr_t begin = UINTPTR_MAX;
 	uintptr_t end = 0;
@@ -138,18 +173,24 @@ gboolean find_mapped_address(const GumRangeDetails *details, gpointer user_data)
 static GumModule *
 find_module_for_range_enumeration(std::string_view module_name)
 {
+	char name[FRIDA_MAX_MODULE_PATH];
 	// Frida 17's gum_process_find_module_by_name() has no empty-string
 	// alias for the main program on either Linux or Darwin, so resolve it
 	// explicitly.
-	const std::string name = module_name.empty()
-					 ? proc_maps::get_executable_path()
-					 : std::string(module_name);
-	GumModule *module = gum_process_find_module_by_name(name.c_str());
+	if (module_name.empty()) {
+		if (read_executable_path(name, sizeof(name)) != 0)
+			return nullptr;
+	} else {
+		if (module_name.size() + 1 > sizeof(name))
+			return nullptr;
+		std::memcpy(name, module_name.data(), module_name.size());
+		name[module_name.size()] = '\0';
+	}
+	GumModule *module = gum_process_find_module_by_name(name);
 	if (!module) {
-		const auto slash = name.find_last_of('/');
-		if (slash != std::string::npos && slash + 1 < name.size()) {
-			module = gum_process_find_module_by_name(
-				name.c_str() + slash + 1);
+		if (const char *slash = std::strrchr(name, '/');
+		    slash != nullptr && slash[1] != '\0') {
+			module = gum_process_find_module_by_name(slash + 1);
 		}
 	}
 	return module;

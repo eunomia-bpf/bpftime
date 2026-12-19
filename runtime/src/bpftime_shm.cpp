@@ -462,9 +462,7 @@ int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*fn)(const void *, uint64_t, void *))
 {
 	auto &shm = shm_holder.global_shared_memory;
-	shm.poll_gpu_ringbuf_map(mapfd, [=](const void *buf, uint64_t size) {
-		fn(buf, size, ctx);
-	});
+	shm.poll_gpu_ringbuf_map(mapfd, fn, ctx);
 	return 0;
 }
 #endif

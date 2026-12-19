@@ -18,6 +18,7 @@
 #endif
 #include <cerrno>
 #include <cctype>
+#include <climits>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
@@ -288,15 +289,12 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
 		new_fd, func_name, retprobe);
 
-	std::string attach_string = "rocm:";
-	if (retprobe)
-		attach_string += "exit:";
-	else
-		attach_string += "entry:";
-	attach_string += func_name;
+	char attach_string[256];
+	std::snprintf(attach_string, sizeof(attach_string), "rocm:%s%s",
+		      retprobe ? "exit:" : "entry:", func_name);
 	return manager->set_handler(
 		new_fd,
-		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
+		bpftime::bpf_perf_event_handler(1018, attach_string,
 						segment),
 		segment);
 }
@@ -1143,8 +1141,9 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	auto &handler = *handler_ptr;
 	// A dup(2)'d fd should reference the same underlying map. Keep the same
 	// map name when possible so we can share the same container in shm.
-	std::string shared_name = handler.name.c_str();
-	std::string fallback_name = std::string("dup_") + handler.name.c_str();
+	char fallback_name[PATH_MAX + 8];
+	std::snprintf(fallback_name, sizeof(fallback_name), "dup_%s",
+		      handler.name.c_str());
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {
@@ -1154,7 +1153,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	}
 
 	if (handler.can_share_map_impl()) {
-		bpftime::bpf_map_handler dup_handler(newfd, shared_name.c_str(),
+		bpftime::bpf_map_handler dup_handler(newfd, handler.name.c_str(),
 						     segment, handler.attr);
 		dup_handler.share_map_impl_from(handler);
 		handler.inc_map_refcount();
@@ -1169,7 +1168,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	return set_handler_or_enomem(newfd, [&]() {
 		return manager->set_handler(
 			newfd,
-			bpftime::bpf_map_handler(newfd, fallback_name.c_str(),
+			bpftime::bpf_map_handler(newfd, fallback_name,
 						 segment, handler.attr),
 			segment);
 	});
@@ -1412,12 +1411,13 @@ bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 	return true;
 }
 bool bpftime_shm::iterate_all_pids_in_alive_agent_set(
-	std::function<void(int)> &&cb)
+	pid_iterate_callback cb, void *ctx)
 {
 	if (injected_pids == nullptr) {
 		return true;
 	}
-	injected_pids->iterate(cb);
+	injected_pids->iterate(
+		[cb, ctx](int pid) { cb(pid, ctx); });
 	return true;
 }
 
@@ -1439,12 +1439,13 @@ bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)
 }
 
 bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
-	std::function<void(int)> &&cb)
+	pid_iterate_callback cb, void *ctx)
 {
 	if (alive_syscall_server_pids == nullptr) {
 		return true;
 	}
-	alive_syscall_server_pids->iterate(cb);
+	alive_syscall_server_pids->iterate(
+		[cb, ctx](int pid) { cb(pid, ctx); });
 	return true;
 }
 
@@ -1458,8 +1459,9 @@ void bpftime_shm::reset_server_state()
 	manager->clear_all(segment);
 }
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-int bpftime_shm::poll_gpu_ringbuf_map(
-	int mapfd, const std::function<void(const void *, uint64_t)> &fn)
+int bpftime_shm::poll_gpu_ringbuf_map(int mapfd,
+					      gpu_ringbuf_drain_callback fn,
+					      void *fn_ctx)
 {
 	if (!is_map_fd(mapfd)) {
 		SPDLOG_ERROR("Expected {} to be a mapfd", mapfd);
@@ -1467,8 +1469,9 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 	}
 	auto *map_handler =
 		std::get_if<bpf_map_handler>(&manager->get_handler(mapfd));
-	auto impl_opt = map_handler ? map_handler->try_get_nv_gpu_ringbuf_map_impl() :
-				      std::nullopt;
+	auto impl_opt = map_handler ?
+			       map_handler->try_get_nv_gpu_ringbuf_map_impl() :
+			       std::nullopt;
 	if (!impl_opt) {
 		SPDLOG_ERROR(
 			"Failed to get nv_gpu_ringbuf_map_impl for mapfd {}",
@@ -1476,7 +1479,8 @@ int bpftime_shm::poll_gpu_ringbuf_map(
 		return -1;
 	}
 	auto &impl = *impl_opt;
-	return impl->drain_data(fn);
+	return impl->drain_data(fn, fn_ctx);
 }
+
 #endif
 } // namespace bpftime

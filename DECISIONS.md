@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: clamp `BPFTIME_MAX_FD_COUNT` to the attach-context capacity (6144)** (#1431).
+
+  > 我就是maintainer，你可以直接让我决定
+
+  - **Maintainer's choice**: selected the option "Clamp the config to 6144 (Recommended)" when asked how to handle handlers above the 6144-entry attach-context tables while `BPFTIME_MAX_FD_COUNT` allowed up to 1M.
+  - `MAX_MAX_FD_COUNT` (`runtime/include/bpftime_config.hpp`) is now `DEFAULT_MAX_FD_COUNT` (6144) and `BPFTIME_MAX_INSTANTIATED_HANDLERS` is defined from it, so the shared handler table, every process's attach-context tables and the syscall server's deferred-close bitmap share one bound. The config parser clamps a larger value with one warning through the bpftime logger; the loader stores the clamped config in shared memory and creates the handler table, so agents and the syscall server agree. `init_attach_ctx_from_handlers` keeps a bounded scan but no longer counts over-capacity ids, which can no longer occur.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?
@@ -64,6 +71,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > — #1404, 2026-12-19 ([comment](https://github.com/eunomia-bpf/bpftime/pull/1404#issuecomment-7861685515))
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
+
+- **2026-12-18: replace the remaining dynamic `std::` containers in frida attach and agent core with fixed flat tables, and mechanically gate `libbpftime-agent.so` to zero `libstdc++.so` dependency in pure uBPF mode** (#1357).
+
+  > 清掉 frida（25 处）和 runtime/src（45 处）里剩的动态 std:: 容器，换成定长扁平表 / 纯 C 结构。给纯 ubpf 模式的 libbpftime-agent.so 加上 -fno-exceptions -fno-rtti -nostdlib++ 及 readelf -d 门禁，在持续集成里机械保证 libbpftime-agent.so 彻底零 libstdc++.so 依赖。现在就做
+
+  - **Fixed flat tables instead of heap containers**: the frida attach registry (`std::unordered_map` of attaches and internal entries, per-function `std::vector` of user attaches, `std::function` callbacks, `std::string` module names) becomes fixed-capacity arrays of raw pointers plus plain function-pointer callbacks with an opaque context, and fixed `char` buffers with `snprintf`/`strcmp` diagnostics. The agent attach context maps (`std::map`/`std::vector` for helpers, programs, links, perf events, attach impls) and the per-program instruction/name storage become fixed `std::array` tables indexed by handler id; capacity matches the existing shared-memory handler ceiling, so every request the VM accepts still fits.
+  - **Allocation-free control paths, unchanged behavior**: attach/detach and handler instantiation are cold control paths that now fail with explicit negative error codes (`-ENOSPC`/`-ENOMEM`) when a fixed table is full, instead of growing a heap container. Hot callback paths gain no new allocations, locks, or syscalls; the Four Zeros redlines and the host-`errno` no-save/no-write rule (#1355) stay intact, and `runtime/include/robust_shm_mutex.hpp` is untouched.
+  - **RTTI-free frida identity check**: `dynamic_cast`/`typeid` in the frida private-data path is replaced by a virtual `private_data_kind()` identity tag, so the frida attach target compiles cleanly under `-fno-rtti`; other backends keep the default zero tag and their existing contract.
+  - **Mechanical dependency gate, no new workflow file or build option**: the frida attach library now compiles with `-fno-rtti -fno-exceptions` directly in its own `CMakeLists.txt` (it is exception-free and uses the `private_data_kind()` identity tag), verified to emit zero typeinfo/exception symbols from its own object files. A dedicated step inside the existing `.github/workflows/test-runtime.yml` configures a pure-uBPF agent (`BPFTIME_LLVM_JIT=OFF`, CUDA/ROCm/libbpf off) with clang and `-nostdlib++` linker flags, builds `libbpftime-agent.so`, and fails the job when `readelf -d` records `NEEDED libstdc++.so`. A second ratchet fails if the remaining undefined C++ ABI symbol count in `nm -u` grows past the current 93 (master: 94), and the step prints that inventory grouped by source: 20 `boost::interprocess` RTTI/typeinfo/vtable (#1308), 17 exception-runtime and std exception types from the temporary `catch (...)` bad-alloc guards (#1281), 5 TLS guard/atexit symbols, 15 iostream/locale symbols from spdlog file sinks (#1411), 9 thread/condition-variable/chrono symbols, and 22 filesystem/tree/hash/other symbols. Because those symbols stay undefined rather than linked, a pure-C `dlopen` without a co-loaded C++ runtime still fails until the three upstream removals land; the gate makes that remaining distance explicit and prevents regressions. No new CMake option or workflow file is introduced, and LLVM/CUDA builds keep their standard library linkage.
 
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 

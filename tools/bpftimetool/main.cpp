@@ -26,6 +26,7 @@
 using namespace std;
 using namespace bpftime;
 
+
 static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 {
 	try {
@@ -130,8 +131,8 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 				return 1;
 			}
 			load_result = new_prog.load_aot_object(
-				std::vector<uint8_t>(prog->aot_insns.begin(),
-						     prog->aot_insns.end()));
+				prog->aot_insns.data(),
+				prog->aot_insns.size());
 		} else if (run_type == "INTERPRET") {
 			load_result = new_prog.bpftime_prog_load(false);
 		} else {
@@ -178,10 +179,12 @@ static int remove_program(int id)
 	}
 	bool loader_alive = false;
 	shm_holder.global_shared_memory
-		.iterate_all_pids_in_alive_syscall_server_set([&](int pid) {
-			if (kill(pid, 0) == 0 || errno == EPERM)
-				loader_alive = true;
-		});
+		.iterate_all_pids_in_alive_syscall_server_set(
+			[](int pid, void *raw) {
+				if (kill(pid, 0) == 0 || errno == EPERM)
+					*static_cast<bool *>(raw) = true;
+			},
+			&loader_alive);
 	if (loader_alive) {
 		cerr << "Error: a bpftime loader is still running; program ids are its file descriptors, so stop it first"
 		     << endl;
@@ -273,26 +276,14 @@ int main(int argc, char *argv[])
 		bpftime_set_logger(
 			std::string(runtime_config.get_logger_output_path()));
 		bpf_attach_ctx ctx;
-		ctx.register_attach_impl(
-			{ bpftime::attach::ATTACH_CUDA_PROBE,
-			  bpftime::attach::ATTACH_CUDA_RETPROBE },
-			std::make_unique<attach::nv_attach_impl>(),
-			[](const std::string_view &sv, int &err) {
-				std::unique_ptr<
-					bpftime::attach::attach_private_data>
-					priv_data = std::make_unique<
-						bpftime::attach::
-							nv_attach_private_data>();
-				if (int e = priv_data->initialize_from_string(
-					    sv);
-				    e < 0) {
-					err = e;
-					return std::unique_ptr<
-						bpftime::attach::
-							attach_private_data>();
-				}
-				return priv_data;
-			});
+		static const int cuda_attach_types[] = {
+			bpftime::attach::ATTACH_CUDA_PROBE,
+			bpftime::attach::ATTACH_CUDA_RETPROBE
+		};
+		ctx.register_attach_impl(cuda_attach_types, 2,
+					 std::make_unique<attach::nv_attach_impl>(),
+					 attach::make_attach_private_data<
+						 attach::nv_attach_private_data>);
 		ctx.init_attach_ctx_from_handlers(runtime_config);
 		if (auto impl = ctx.find_nv_attach_impl(); impl) {
 			const int id = (*impl)->find_attach_entry_by_program_name(

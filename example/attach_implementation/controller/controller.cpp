@@ -61,7 +61,8 @@ int main(int argc, const char **argv)
 		bpf_map_attr{ .type = (int)bpf_map_type::BPF_MAP_TYPE_RINGBUF,
 			      .max_ents = 1024 * 256 });
 	SPDLOG_INFO("Ringbuf map fd is {}", rb_map_fd);
-	auto insns = prog->get_insns();
+	std::vector<ebpf_inst> insns(prog->get_insns().begin(),
+				     prog->get_insns().end());
 	for (auto &insn : insns) {
 		if (insn.code == 0x18 && insn.src_reg == 0) {
 			insn.src_reg = 1;

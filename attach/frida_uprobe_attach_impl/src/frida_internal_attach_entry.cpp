@@ -3,8 +3,8 @@
 #include "frida_attach_entry.hpp"
 #include <dlfcn.h>
 #include <cerrno>
-#include <spdlog/fmt/fmt.h>
-#include <spdlog/spdlog.h>
+#include <cstdio>
+#include <cstring>
 #include <frida_register_conversion.hpp>
 using namespace bpftime::attach;
 
@@ -18,8 +18,6 @@ static void uprobe_listener_on_leave(GumInvocationContext *context,
 
 namespace
 {
-
-namespace fmt_lib = spdlog::fmt_lib;
 
 const char *attach_type_to_string(int attach_type)
 {
@@ -53,62 +51,65 @@ const char *gum_attach_return_to_string(int err)
 	}
 }
 
-std::string describe_attach_target(void *function)
+// Render the dladdr identity of the hook target into the fixed diagnostic
+// buffer. Returns the number of bytes that would be written.
+static int describe_attach_target(void *function, char *out, size_t out_size)
 {
 	Dl_info info {};
 	if (dladdr(function, &info) == 0) {
-		return "symbol=<unresolved>";
+		return std::snprintf(out, out_size, "symbol=<unresolved>");
 	}
-
-	std::string rendered;
-	if (info.dli_fname != nullptr) {
-		rendered = fmt_lib::format("module={}", info.dli_fname);
+	const char *module = info.dli_fname != nullptr ? info.dli_fname : "";
+	if (info.dli_sname == nullptr) {
+		if (info.dli_fname != nullptr)
+			return std::snprintf(out, out_size, "module=%s",
+					    module);
+		return std::snprintf(out, out_size, "symbol=<unresolved>");
 	}
-	if (info.dli_sname != nullptr) {
-		auto symbol = fmt_lib::format("symbol={}", info.dli_sname);
-		if (info.dli_saddr != nullptr) {
-			auto offset = (uintptr_t)function - (uintptr_t)info.dli_saddr;
-			symbol = fmt_lib::format("{}+0x{:x}", symbol, offset);
-		}
-		if (!rendered.empty()) {
-			rendered = fmt_lib::format("{}, {}", rendered, symbol);
-		} else {
-			rendered = symbol;
-		}
+	if (info.dli_saddr != nullptr) {
+		const auto offset =
+			(uintptr_t)function - (uintptr_t)info.dli_saddr;
+		return std::snprintf(out, out_size,
+				     "module=%s, symbol=%s+0x%lx", module,
+				     info.dli_sname, (unsigned long)offset);
 	}
-	if (rendered.empty()) {
-		return "symbol=<unresolved>";
-	}
-	return rendered;
+	return std::snprintf(out, out_size, "module=%s, symbol=%s", module,
+			     info.dli_sname);
 }
 
-std::string format_target_bytes(void *function, size_t byte_count = 8)
+static int format_target_bytes(void *function, char *out, size_t out_size,
+			       size_t byte_count = 8)
 {
 	auto *bytes = reinterpret_cast<const uint8_t *>(function);
-	std::string rendered;
-	rendered.reserve(byte_count * 3);
-	for (size_t i = 0; i < byte_count; i++) {
-		if (i != 0) {
-			rendered += ' ';
-		}
-		rendered += fmt_lib::format(
-			"{:02x}", static_cast<unsigned int>(bytes[i]));
+	size_t used = 0;
+	for (size_t i = 0; i < byte_count && used < out_size; i++) {
+		int written = std::snprintf(
+			out + used, out_size - used, i == 0 ? "%02x" : " %02x",
+			(unsigned int)bytes[i]);
+		if (written < 0)
+			return written;
+		used += (size_t)written;
 	}
-	return rendered;
+	return (int)used;
 }
 
-std::string build_frida_attach_failure_message(const char *operation,
-					       void *function, int attach_type,
-					       int err)
+static int build_frida_attach_failure_message(
+	const char *operation, void *function, int attach_type, int err,
+	char *out, size_t out_size)
 {
-	return fmt_lib::format(
-		"{} failed for attach_type={} at function 0x{:x} (err={}, {}, {}, first_bytes={}). "
+	char target[FRIDA_MAX_DIAGNOSTIC];
+	char first_bytes[8 * 3 + 1];
+	describe_attach_target(function, target, sizeof(target));
+	format_target_bytes(function, first_bytes, sizeof(first_bytes));
+	return std::snprintf(
+		out, out_size,
+		"%s failed for attach_type=%s at function 0x%lx (err=%d, %s, %s, first_bytes=%s). "
 		"Frida may reject very short functions or unsupported signatures; "
 		"try compiling the target with -O0, adding __attribute__((noinline)), "
 		"or attaching to a larger wrapper.",
 		operation, attach_type_to_string(attach_type),
-		(uintptr_t)function, err, gum_attach_return_to_string(err),
-		describe_attach_target(function), format_target_bytes(function));
+		(unsigned long)function, err,
+		gum_attach_return_to_string(err), target, first_bytes);
 }
 
 // Per-thread override scratch. The old per-function fields raced when
@@ -195,8 +196,10 @@ int frida_internal_attach_entry::ensure_listener(int attach_type)
 	if (int err = gum_interceptor_attach(interceptor, function, *slot,
 					     nullptr);
 	    err < 0) {
-		auto message = build_frida_attach_failure_message(
-			"gum_interceptor_attach", function, attach_type, err);
+		char message[FRIDA_MAX_DIAGNOSTIC];
+		build_frida_attach_failure_message(
+			"gum_interceptor_attach", function, attach_type, err,
+			message, sizeof(message));
 		g_object_unref(*slot);
 		*slot = nullptr;
 		gum_interceptor_end_transaction(interceptor);
@@ -229,9 +232,10 @@ int frida_internal_attach_entry::init(int basic_attach_type)
 		(void *)__bpftime_frida_attach_manager__override_handler,
 		nullptr, &options);
 	if (err < 0) {
-		auto message = build_frida_attach_failure_message(
+		char message[FRIDA_MAX_DIAGNOSTIC];
+		build_frida_attach_failure_message(
 			"gum_interceptor_replace", function, basic_attach_type,
-			err);
+			err, message, sizeof(message));
 		gum_interceptor_end_transaction(interceptor);
 		SPDLOG_ERROR("{}", message);
 		return -EINVAL;
@@ -262,10 +266,9 @@ frida_internal_attach_entry::~frida_internal_attach_entry()
 
 bool frida_internal_attach_entry::has_override() const
 {
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		if (user_attaches[i]->get_type() == ATTACH_UPROBE_OVERRIDE)
 			return true;
-		}
 	}
 	return false;
 }
@@ -276,7 +279,8 @@ void frida_internal_attach_entry::run_filter_callback(const pt_regs &regs) const
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
 		if (v->get_type() == ATTACH_UPROBE_OVERRIDE) {
 			v->run_callback<ATTACH_UPROBE_OVERRIDE_INDEX>(regs);
 			// There should be at most one filter attach..
@@ -295,10 +299,10 @@ void frida_internal_attach_entry::iterate_uprobe_callbacks(
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_UPROBE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
+		if (v->get_type() == ATTACH_UPROBE)
 			v->run_callback<ATTACH_UPROBE_INDEX>(regs);
-		}
 	}
 }
 
@@ -309,10 +313,10 @@ void frida_internal_attach_entry::iterate_uretprobe_callbacks(
 	if (!callback_scope.entered())
 		return;
 
-	for (auto v : user_attaches) {
-		if (v->get_type() == ATTACH_URETPROBE) {
+	for (std::size_t i = 0; i < user_attach_count; i++) {
+		auto *v = user_attaches[i];
+		if (v->get_type() == ATTACH_URETPROBE)
 			v->run_callback<ATTACH_URETPROBE_INDEX>(regs);
-		}
 	}
 }
 
