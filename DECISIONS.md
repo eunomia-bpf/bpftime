@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
+
+  > 我就是maintainer，你可以直接让我决定
+
+  - **Maintainer's choice**: selected the option "Restore once at the edge (Recommended)" when asked how to fix syscall trace leaking `errno` from BPF helpers into the host after #1363.
+  - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
+  - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?
