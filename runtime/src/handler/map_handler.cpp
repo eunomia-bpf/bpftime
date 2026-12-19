@@ -171,16 +171,18 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 	uint32_t result = value_size;
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		// The backend builds the map with the resolved thread count,
-		// so read it back from the implementation instead of trusting
-		// the attribute, which ignores BPFTIME_MAP_GPU_THREAD_COUNT.
-		uint64_t thread_count = attr.gpu_thread_count;
-		if (auto fn = global_map_ops_table[(int)type]
-				 .get_map_thread_count;
+		// The GPU backend sizes each key from the thread count resolved
+		// via BPFTIME_MAP_GPU_THREAD_COUNT, which the raw map attribute
+		// does not carry, so read the built count back through the
+		// registered map ops. The slot is null only in a CPU-only build
+		// where these maps cannot exist; use the attribute there so a
+		// null slot never multiplies by zero.
+		if (auto fn =
+			    global_map_ops_table[(int)type].get_map_thread_count;
 		    fn)
-			if (uint64_t actual = fn(id); actual != 0)
-				thread_count = actual;
-		result *= thread_count;
+			result *= fn(id);
+		else
+			result *= attr.gpu_thread_count;
 		SPDLOG_DEBUG(
 			"Value size of BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP/HOST is {}",
 			result);
