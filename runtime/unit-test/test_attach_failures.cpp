@@ -175,3 +175,45 @@ TEST_CASE("Failed program load leaves no instantiated program")
 	manager->clear_all(segment);
 	segment.destroy_ptr(manager);
 }
+
+// BPFTIME_MAX_FD_COUNT may exceed the attach context tables. A handler id
+// past them must be counted as failed, not read past the per-id table.
+TEST_CASE("Handler ids past the attach context capacity are reported")
+{
+	const std::string name =
+		"bpftime_attach_over_cap_" + std::to_string(getpid());
+	::shm_remove remover{ std::string(name) };
+	managed_shared_memory segment(create_only, name.c_str(), 1 << 24);
+	const int id = (int)BPFTIME_MAX_INSTANTIATED_HANDLERS;
+	auto *manager =
+		segment.construct<handler_manager>("manager")(segment, id + 1);
+	REQUIRE(manager != nullptr);
+	const ebpf_inst code[] = {
+		{ .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
+	};
+	REQUIRE(manager->set_handler(id,
+				     bpf_prog_handler(segment, code, 2, "prog", 0),
+				     segment) == id);
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	std::ostringstream logs;
+	logger_restore_guard restore_logger(spdlog::default_logger());
+	auto logger = std::make_shared<spdlog::logger>(
+		"attach_over_cap",
+		std::make_shared<spdlog::sinks::ostream_sink_mt>(logs));
+	logger->set_pattern("%v");
+	spdlog::set_default_logger(logger);
+	bpf_attach_ctx ctx;
+	int failed = -1;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
+						  &failed) == 0);
+	REQUIRE(failed == 1);
+	REQUIRE(ctx.find_instantiated_prog(id) == nullptr);
+	REQUIRE(logs.str().find("1 handler(s) at ids >= " +
+				std::to_string(id) +
+				" exceed the attach context capacity") !=
+		std::string::npos);
+	manager->clear_all(segment);
+	segment.destroy_ptr(manager);
+}

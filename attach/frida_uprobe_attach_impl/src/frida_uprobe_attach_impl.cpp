@@ -36,9 +36,11 @@ thread_local std::optional<void *>
 
 frida_attach_impl::~frida_attach_impl()
 {
-	for (auto *entry : attach_slots)
-		delete entry;
+	// Internal entries detach the Gum hooks that call into user entries, so
+	// they must go first.
 	for (auto *entry : internal_slots)
+		delete entry;
+	for (auto *entry : attach_slots)
 		delete entry;
 	if (backtracer != nullptr)
 		g_object_unref(backtracer);

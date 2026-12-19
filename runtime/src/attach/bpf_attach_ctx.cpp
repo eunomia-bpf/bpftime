@@ -10,6 +10,7 @@
 #include "handler/link_handler.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/prog_handler.hpp"
+#include <algorithm>
 #include <climits>
 #include <cerrno>
 #include <cstdio>
@@ -100,12 +101,18 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 	// Indexed directly by handler id, so failures across both passes
 	// overwrite each other without any dedup state.
 	int failure_err[BPFTIME_MAX_INSTANTIATED_HANDLERS] = {};
+	// Ids past the context tables fail with -ENOSPC and have no
+	// failure_err slot; count them per pass instead.
+	int over_cap = 0, pass_over_cap = 0;
 	auto record_failure = [&](int id, int err) {
 		if (id >= 0 && (std::size_t)id <
 				       BPFTIME_MAX_INSTANTIATED_HANDLERS)
 			failure_err[id] = err;
+		else
+			++pass_over_cap;
 	};
 	auto run_pass = [&](bool handle_gpu_links) {
+		pass_over_cap = 0;
 		for (int i = 0; i < (int)manager->size(); i++) {
 			if (!manager->is_allocated(i))
 				continue;
@@ -118,6 +125,7 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 				record_failure(i, err);
 			}
 		}
+		over_cap = std::max(over_cap, pass_over_cap);
 	};
 	run_pass(false);
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
@@ -130,7 +138,13 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 	char detail[4096];
 	std::size_t detail_used = 0;
 	int failed_total = 0;
-	for (int id = 0; id < (int)manager->size(); id++) {
+	if (over_cap > 0)
+		SPDLOG_WARN(
+			"bpftime: {} handler(s) at ids >= {} exceed the attach context capacity (-ENOSPC)",
+			over_cap, BPFTIME_MAX_INSTANTIATED_HANDLERS);
+	const int tracked = (int)std::min(manager->size(),
+					  BPFTIME_MAX_INSTANTIATED_HANDLERS);
+	for (int id = 0; id < tracked; id++) {
 		if (failure_err[id] == 0 || is_handler_instantiated(id))
 			continue;
 		int written = std::snprintf(
@@ -143,13 +157,12 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 		detail_used += (std::size_t)written;
 		++failed_total;
 	}
-	if (failed_total > 0) {
+	if (failed_total > 0)
 		SPDLOG_WARN(
 			"bpftime: {} handler(s) could not be instantiated: {}",
 			failed_total, detail);
-		if (failed_count)
-			*failed_count = failed_total;
-	}
+	if (failed_count)
+		*failed_count = failed_total + over_cap;
 	return 0;
 }
 

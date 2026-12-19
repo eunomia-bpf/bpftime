@@ -13,6 +13,7 @@
 #include "platform_utils.hpp"
 #include "ebpf-vm.h"
 #include <cstring>
+#include <new>
 #include <cstdlib>
 #include <cstdint>
 #include <memory>
@@ -104,16 +105,19 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name)
 {
 	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
+	// Storage is sized to the program, so no cap here: the VM's own load
+	// limit rejects oversized programs with an error code. nothrow keeps an
+	// allocation failure (e.g. a huge insn_cnt) from aborting the host under
+	// -fno-exceptions; the program then stays empty and load() rejects it.
 	if (insn != nullptr && insn_cnt > 0) {
-		if (insn_cnt > EBPF_MAX_INSTS) {
-			SPDLOG_ERROR("Program {} has {} instructions, cap is {}",
-				     name ? name : "", insn_cnt,
-				     EBPF_MAX_INSTS);
-		} else {
-			insns = std::make_unique<struct ebpf_inst[]>(insn_cnt);
+		insns.reset(new (std::nothrow) struct ebpf_inst[insn_cnt]);
+		if (insns) {
 			std::memcpy(insns.get(), insn,
 				    insn_cnt * sizeof(struct ebpf_inst));
 			this->insn_cnt = insn_cnt;
+		} else {
+			SPDLOG_ERROR("Program {} has {} instructions: allocation failed",
+				     name ? name : "", insn_cnt);
 		}
 	}
 	if (name != nullptr) {
@@ -235,6 +239,10 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insn_cnt);
+	// Like the kernel, an empty program (including one whose instruction
+	// storage could not be allocated) is rejected.
+	if (insn_cnt == 0 || !insns)
+		return -EINVAL;
 	res = ebpf_load(vm, insns.get(),
 			insn_cnt * sizeof(struct ebpf_inst), &errmsg);
 	if (res < 0) {

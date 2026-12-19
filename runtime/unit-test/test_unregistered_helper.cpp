@@ -143,6 +143,16 @@ SECTION("CUDA program calling device-side helper must still load")
 	REQUIRE(prog.bpftime_prog_load(false) == 0);
 }
 #endif
+	SECTION("Program above the VM ceiling keeps its code and fails load") {
+		bpftime::runtime_config config;
+		config.set_vm_name("ubpf");
+		std::vector<struct ebpf_inst> insns(EBPF_MAX_INSTS + 1, mov_r0);
+		insns.back() = exit_insn;
+		bpftime_prog prog(insns.data(), insns.size(), "t_over_cap",
+				  std::move(config));
+		REQUIRE(prog.get_insns().size() == insns.size());
+		REQUIRE(prog.bpftime_prog_load(false) < 0);
+	}
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 SECTION("ROCm program calling device-side helper must still load")
 {
