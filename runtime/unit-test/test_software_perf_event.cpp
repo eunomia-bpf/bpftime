@@ -1166,6 +1166,259 @@ TEST_CASE("Software perf_event sampler honors configurable stack and ring sizes"
 	REQUIRE(drained_within_window);
 	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
 }
+TEST_CASE("Out-of-process wall-clock mode samples blocked sleeping threads",
+	  "[perf_event][software_perf_event]")
+{
+	scoped_perf_shm env("SoftwarePerfWallClockShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_wall");
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 50, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	struct env_guard {
+		~env_guard() { unsetenv("BPFTIME_PERF_WALL_CLOCK"); }
+	} eg;
+	uint32_t k0 = 0;
+	auto read_cnt = [&]() -> uint64_t {
+		auto *p = static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(map_fd, &k0));
+		return p ? *p : 0;
+	};
+
+	// The switch is cached once at sampler setup. With the env var unset,
+	// the sleeping child produces zero samples in default on-CPU mode.
+	unsetenv("BPFTIME_PERF_WALL_CLOCK");
+	{
+		bpftime::software_perf_event_sampler sampler;
+		for (int i = 0; i < 6; ++i) {
+			sampler.poll();
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(15));
+		}
+		REQUIRE(read_cnt() == 0);
+	}
+
+	// Construct after setenv so the new sampler caches the enabled switch
+	// and wall-clock samples the blocked sleeping child continuously.
+	setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1);
+	{
+		bpftime::software_perf_event_sampler sampler;
+		const auto end = std::chrono::steady_clock::now() +
+				 std::chrono::milliseconds(350);
+		while (std::chrono::steady_clock::now() < end) {
+			sampler.poll();
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(10));
+		}
+		REQUIRE(read_cnt() >= 5);
+	}
+}
+
+TEST_CASE("Wall-clock sampling prioritizes the main thread over workers",
+	  "[perf_event][software_perf_event]")
+{
+	// 511 sleeping workers plus the main thread give twice as many
+	// targets as the per-tick sample cap. Every target shares one 100 Hz
+	// spec (10 ms period) while polling every 15 ms, so all 512 targets
+	// are due on every tick and the 256/tick cap binds on every poll.
+	constexpr int kWorkers = 511;
+	scoped_perf_shm env("SoftwarePerfWallMainShm");
+	int ready[2];
+	REQUIRE(pipe(ready) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		close(ready[0]);
+		std::atomic<int> started{ 0 };
+		std::vector<std::thread> workers;
+		workers.reserve(kWorkers);
+		for (int i = 0; i < kWorkers; ++i) {
+			workers.emplace_back([&] {
+				started.fetch_add(1,
+						  std::memory_order_release);
+				for (;;)
+					pause();
+			});
+		}
+		while (started.load(std::memory_order_acquire) < kWorkers)
+			usleep(1000);
+		char ok = 1;
+		(void)write(ready[1], &ok, 1);
+		close(ready[1]);
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	close(ready[1]);
+	env.child = child;
+	char ok = 0;
+	REQUIRE(read(ready[0], &ok, 1) == 1);
+	close(ready[0]);
+
+	// Slot 0 counts every sample; slot 2 counts samples whose tid equals
+	// its pid, i.e. samples of the process main thread.
+	const int map_fd = bpftime_maps_create(
+		-1, "test_sw_wall_main",
+		{ .type = BPF_MAP_TYPE_ARRAY, .key_size = 4,
+		  .value_size = 8, .max_ents = 4 });
+	REQUIRE(map_fd >= 0);
+	auto mk = [](uint8_t c, uint8_t d, uint8_t s, int16_t o, int32_t i) {
+		return ebpf_inst{ c, d, s, o, i };
+	};
+	const std::vector<ebpf_inst> prog = {
+		mk(0x85, 0, 0, 0, 14),  mk(0xbf, 6, 0, 0, 0),
+		mk(0x62, 10, 0, -4, 0), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
+		mk(0xbc, 4, 6, 0, 0),   mk(0xbf, 3, 6, 0, 0),
+		mk(0x77, 3, 0, 0, 32),  mk(0x5d, 4, 3, 10, 0),
+		mk(0x62, 10, 0, -4, 2), mk(0x18, 1, 1, 0, map_fd),
+		mk(0x00, 0, 0, 0, 0),   mk(0xbf, 2, 10, 0, 0),
+		mk(0x07, 2, 0, 0, -4),  mk(0x85, 0, 0, 0, 1),
+		mk(0x15, 0, 0, 3, 0),   mk(0x79, 3, 0, 0, 0),
+		mk(0x07, 3, 0, 0, 1),   mk(0x7b, 0, 3, 0, 0),
+		mk(0xb7, 0, 0, 0, 0),   mk(0x95, 0, 0, 0, 0),
+	};
+	const int prog_fd = bpftime_progs_create(
+		-1, prog.data(), prog.size(), "test_sw_wall_main",
+		BPF_PROG_TYPE_PERF_EVENT);
+	REQUIRE(prog_fd >= 0);
+
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 100, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	struct env_guard {
+		~env_guard() { unsetenv("BPFTIME_PERF_WALL_CLOCK"); }
+	} eg;
+	setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1);
+	uint32_t k_total = 0, k_main = 2;
+	auto read_slot = [&](uint32_t k) -> uint64_t {
+		auto *p = static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(map_fd, &k));
+		return p ? *p : 0;
+	};
+	{
+		bpftime::software_perf_event_sampler sampler;
+		const auto end = std::chrono::steady_clock::now() +
+				 std::chrono::milliseconds(700);
+		while (std::chrono::steady_clock::now() < end) {
+			sampler.poll();
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(15));
+		}
+	}
+	const uint64_t total = read_slot(k_total);
+	const uint64_t main_samples = read_slot(k_main);
+	REQUIRE(total >= 1280);
+	// Each capped tick emits at most 256 samples. With main-thread
+	// priority, the main thread is sampled on every tick (total / main
+	// <= 256), whereas flat round-robin across 512 targets reaches it only
+	// once every ~2 ticks (total / main ~ 512).
+	REQUIRE(main_samples >= 10);
+	REQUIRE(main_samples * 320 >= total);
+}
+
+TEST_CASE("Wall-clock per-target rates avoid oversampling the slow target",
+	  "[perf_event][software_perf_event]")
+{
+	// Two single-threaded children, both blocked in pause(): a 1 Hz spec
+	// and a 20 Hz spec. The slow target must keep its own 1 s cadence
+	// instead of being sampled at the fast target's 20 Hz rate.
+	scoped_perf_shm env("SoftwarePerfWallMixedRateShm");
+	pid_t slow_pid = fork();
+	REQUIRE(slow_pid >= 0);
+	if (slow_pid == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	pid_t fast_pid = fork();
+	REQUIRE(fast_pid >= 0);
+	if (fast_pid == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	struct child_guard {
+		pid_t a, b;
+		~child_guard()
+		{
+			if (a > 0) {
+				kill(a, SIGKILL);
+				waitpid(a, nullptr, 0);
+			}
+			if (b > 0) {
+				kill(b, SIGKILL);
+				waitpid(b, nullptr, 0);
+			}
+		}
+	} cg{ slow_pid, fast_pid };
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [slow_map, slow_prog] =
+		create_counting_perf_prog("test_wall_slow");
+	auto [fast_map, fast_prog] =
+		create_counting_perf_prog("test_wall_fast");
+	auto attach_rate = [&](int rate, pid_t pid, int prog_fd) {
+		int efd = bpftime_add_software_perf_event(
+			0, 0, PERF_COUNT_SW_CPU_CLOCK);
+		REQUIRE(efd >= 0);
+		REQUIRE(bpftime_configure_software_perf_event(
+				efd, rate, true, pid, true) == 0);
+		REQUIRE(bpftime_attach_perf_to_bpf(efd, prog_fd) >= 0);
+	};
+	attach_rate(1, slow_pid, slow_prog);	// 1 Hz, 1 s period
+	attach_rate(20, fast_pid, fast_prog);	// 20 Hz, 50 ms period
+
+	struct env_guard {
+		~env_guard() { unsetenv("BPFTIME_PERF_WALL_CLOCK"); }
+	} eg;
+	setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1);
+	uint32_t k0 = 0;
+	auto read_cnt = [&](int map) -> uint64_t {
+		auto *p = static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(map, &k0));
+		return p ? *p : 0;
+	};
+	{
+		bpftime::software_perf_event_sampler sampler;
+		const auto end = std::chrono::steady_clock::now() +
+				 std::chrono::milliseconds(2100);
+		while (std::chrono::steady_clock::now() < end) {
+			sampler.poll();
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(10));
+		}
+	}
+	const uint64_t slow_cnt = read_cnt(slow_map);
+	const uint64_t fast_cnt = read_cnt(fast_map);
+	// The 1 Hz target is still profiled, but capped at a handful of
+	// samples;
+	// an oversampled target would show tens of samples like the 20 Hz one.
+	REQUIRE(slow_cnt >= 1);
+	REQUIRE(slow_cnt <= 4);
+	REQUIRE(fast_cnt >= 12);
+	REQUIRE(fast_cnt >= 4 * slow_cnt);
+}
 #endif
 
 #if defined(__linux__)
