@@ -290,33 +290,50 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 #if defined(BPFTIME_AGENT_LIBRARY)
 TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 {
-	const fs::path log = fs::temp_directory_path() / (unique_name("bpftime-cli-attach") + ".log");
+	const fs::path log = fs::temp_directory_path() /
+			     (unique_name("bpftime-cli-attach") + ".log");
 	const std::string shm = unique_name("bpftime-cli-attach");
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {
+		setpgid(0, 0);
 		int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+		if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0)
+			_exit(125);
 		unsetenv("LD_PRELOAD");
 		setenv("BPFTIME_LOG_OUTPUT", "console", 1);
 		setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
-		// The injected agent echoes the VM name while building its runtime
-		// config inside the target, before the expected fail-open SHM miss.
-		setenv("BPFTIME_VM_NAME", "llvm", 1);
-		execl("/bin/sh", "/bin/sh", "-c", "sleep 3 & p=$!; \"$0\" -i \"$1\" attach \"$p\"; rc=$?; wait \"$p\"; exit \"$rc\"",
-		      BPFTIME_CLI_BINARY, fs::path(BPFTIME_AGENT_LIBRARY).parent_path().c_str(), (char *)nullptr);
+		// The target is a child of the attaching CLI, which ptrace_scope 1
+		// allows without CAP_SYS_PTRACE.
+		execl("/bin/sh", "/bin/sh", "-c",
+		      "sleep 3 & exec \"$0\" -i \"$1\" attach \"$!\"",
+		      BPFTIME_CLI_BINARY,
+		      fs::path(BPFTIME_AGENT_LIBRARY).parent_path().c_str(),
+		      (char *)nullptr);
 		_exit(127);
 	}
-	int status = 0;
-	REQUIRE(waitpid(pid, &status, 0) == pid);
+	// No syscall server created the session, so an agent whose entry ran
+	// in the target reports the missing shared memory.
+	const bool ran = wait_for_marker(log, "Unable to initialize shared memory",
+					 std::chrono::seconds(60));
+	int status = -1;
+	pid_t done = 0;
+	for (int i = 0; done == 0 && i < kExitTimeoutSeconds * 50; i++) {
+		done = waitpid(pid, &status, WNOHANG);
+		if (done == 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	kill(-pid, SIGKILL); // a stalled CLI and the target
+	if (done != pid)
+		waitpid(pid, &status, 0);
 	const std::string output = read_file(log);
 	remove_shm(shm);
-	std::error_code ec; fs::remove(log, ec);
-	INFO(output);
+	std::error_code ec;
+	fs::remove(log, ec);
+	INFO("wait status " << status << "\n" << output);
+	REQUIRE(done == pid);
 	REQUIRE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
 	CHECK(output.find("Successfully injected") != std::string::npos);
-	// No syscall server created the session: the agent entry runs in the
-	// target, logs the VM line, then fail-opens when the SHM segment is absent.
-	CHECK(output.find("Using VM: llvm") != std::string::npos);
+	CHECK(ran);
 }
 #endif
