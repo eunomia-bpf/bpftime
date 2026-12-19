@@ -119,6 +119,41 @@ if(NOT MSVC)
       COMPILE_OPTIONS -Werror=exit-time-destructors)
   endif()
 endif()
+
+# --- Panic-free no_std Rust runtime core: zero external crates, offline ---
+# runtime/ is itself the Rust crate (Cargo.toml + src/*.rs); cargo emits the
+# static archive into the build dir and build.rs generates the C ABI header
+# next to it, so the source tree carries no hand-written header or symbol
+# script. no_std, no alloc and panic = "abort" in Cargo.toml plus the crate
+# panic handler enforce the panic/allocator restrictions natively.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(RUST_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUST_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUST_RS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+  set(RUST_RS_TARGET_TRIPLE aarch64-unknown-linux-gnu)
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  set(RUST_RS_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
+endif()
+if(RUST_RS_TARGET_TRIPLE)
+  set(RUST_RS_TARGET_FLAG --target ${RUST_RS_TARGET_TRIPLE})
+  set(RUST_RS_ARCHIVE
+    ${RUST_RS_TARGET_DIR}/${RUST_RS_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
+add_custom_command(
+  OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
+  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+          ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
+          --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
+  DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
+          ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/array_map.rs
+  COMMENT "Building panic-free no_std Rust runtime core (offline)"
+  VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()
@@ -158,6 +193,13 @@ target_link_libraries(${PROJECT_NAME}
   spdlog::spdlog
   bpftime_base_attach_impl
 )
+
+# The C++ map facades call the Rust runtime through its generated extern "C"
+# ABI header, so the build-dir include path and static archive travel on the
+# runtime target's public link line.
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
+target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
+target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
