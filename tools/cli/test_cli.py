@@ -91,10 +91,10 @@ def _enter_leaf_and_lock(leaf, hidden, is_root):
         hidden.chmod(0o000)
 
 
-def spawn(args, env, log, cwd=None, drop=False):
+def spawn(args, env, log, drop=False):
     handle = open(log, "w")
     proc = subprocess.Popen(
-        args, stdout=handle, stderr=subprocess.STDOUT, env=env, cwd=cwd,
+        args, stdout=handle, stderr=subprocess.STDOUT, env=env,
         preexec_fn=drop_privileges if drop else None, start_new_session=True)
     proc._log_handle = handle
     return proc
