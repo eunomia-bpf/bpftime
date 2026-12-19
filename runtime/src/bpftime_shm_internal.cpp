@@ -42,7 +42,7 @@ void stop_cuda_watcher_before_shm_unmap();
 #include <variant>
 #include <sys/mman.h>
 
-static bool global_shm_initialized = false;
+static std::atomic<bool> global_shm_initialized{ false };
 static std::atomic<uint64_t> next_shm_generation{ 0 };
 static std::optional<bpftime::runtime_config> uninitialized_shm_config;
 
@@ -54,14 +54,14 @@ extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 	// Use placement new, which will not allocate memory, but just
 	// call the constructor
 	new (&shm_holder.global_shared_memory) bpftime_shm(type);
-	global_shm_initialized = true;
+	global_shm_initialized.store(true, std::memory_order_release);
 	SPDLOG_INFO("Global shm initialized");
 }
 
 extern "C" int bpftime_protect_open_write_window()
 {
 #if BPFTIME_ENABLE_MPK
-	if (global_shm_initialized)
+	if (global_shm_initialized.load(std::memory_order_acquire))
 		return bpftime::shm_holder.global_shared_memory
 			.open_mpk_write_window();
 #endif
@@ -70,7 +70,7 @@ extern "C" int bpftime_protect_open_write_window()
 extern "C" void bpftime_protect_restore(int saved)
 {
 #if BPFTIME_ENABLE_MPK
-	if (global_shm_initialized)
+	if (global_shm_initialized.load(std::memory_order_acquire))
 		bpftime::shm_holder.global_shared_memory.restore_mpk_rights(
 			saved);
 #else
@@ -81,7 +81,7 @@ extern "C" void bpftime_protect_restore(int saved)
 extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
-	if (global_shm_initialized) {
+	if (global_shm_initialized.load(std::memory_order_acquire)) {
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 		stop_cuda_watcher_before_shm_unmap();
 #endif
@@ -90,7 +90,7 @@ extern "C" void bpftime_destroy_global_shm()
 		// Make this idempotent: clear the flag so a later explicit call
 		// or the __destruct_shm static destructor does not destroy the
 		// already-destroyed object a second time.
-		global_shm_initialized = false;
+		global_shm_initialized.store(false, std::memory_order_release);
 		// Why not spdlog? because global variables that spdlog used
 		// were already destroyed..
 #ifdef DEBUG
@@ -102,7 +102,7 @@ extern "C" void bpftime_destroy_global_shm()
 
 extern "C" bool bpftime_global_shm_is_initialized()
 {
-	return global_shm_initialized;
+	return global_shm_initialized.load(std::memory_order_acquire);
 }
 
 extern "C" uint64_t bpftime_trace_pipe_publish(const char *msg, uint64_t len)
@@ -136,7 +136,7 @@ static __attribute__((destructor(101))) void __destruct_shm()
 	// path), the object is uninitialized — touching it (get_open_type /
 	// remove_pid_from_alive_agent_set) would read garbage and can crash on
 	// exit. Bail out before any access.
-	if (!global_shm_initialized)
+	if (!global_shm_initialized.load(std::memory_order_acquire))
 		return;
 	// This usually indicates that the living shared memory object is used
 	// by an agent instance
@@ -1356,7 +1356,7 @@ const struct runtime_config &bpftime_shm::get_runtime_config()
 
 const bpftime::runtime_config &bpftime_get_runtime_config()
 {
-	if (!global_shm_initialized) {
+	if (!global_shm_initialized.load(std::memory_order_acquire)) {
 		if (!uninitialized_shm_config.has_value())
 			uninitialized_shm_config.emplace(
 				bpftime::construct_runtime_config_from_env());
@@ -1367,7 +1367,7 @@ const bpftime::runtime_config &bpftime_get_runtime_config()
 
 void bpftime_set_runtime_config(bpftime::runtime_config &&cfg)
 {
-	if (!global_shm_initialized) {
+	if (!global_shm_initialized.load(std::memory_order_acquire)) {
 		uninitialized_shm_config.emplace(std::move(cfg));
 		return;
 	}
