@@ -7,7 +7,6 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm.hpp"
