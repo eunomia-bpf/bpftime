@@ -111,6 +111,47 @@ std::string build_frida_attach_failure_message(const char *operation,
 		describe_attach_target(function), format_target_bytes(function));
 }
 
+// Per-thread override scratch. The old per-function fields raced when
+// concurrent invocations reset, wrote and read them (#1412). Trivially
+// destructible, so the first touch needs no heap allocation or TLS dtor.
+struct frida_override_invocation_state {
+	bool is_overrided = false;
+	uint64_t user_ret = 0;
+};
+static_assert(
+	std::is_trivially_destructible_v<frida_override_invocation_state>);
+
+#if defined(__linux__) && !defined(__CUDACC__)
+__attribute__((tls_model("initial-exec")))
+#endif
+constinit thread_local frida_override_invocation_state
+	current_thread_override_state{};
+
+void set_current_thread_override_return(void *, uint64_t ctx,
+					uint64_t value) noexcept
+{
+	SPDLOG_DEBUG(
+		"Frida attach manager: received override return, value {}, context {:x}",
+		value, ctx);
+	current_thread_override_state.is_overrided = true;
+	current_thread_override_state.user_ret = value;
+}
+
+// Saves the outer frame's override state on the stack so nested hooks on the
+// same thread restore it exactly as they found it.
+struct override_invocation_guard {
+	frida_override_invocation_state saved;
+	override_invocation_guard() noexcept
+		: saved(current_thread_override_state)
+	{
+		current_thread_override_state = {};
+	}
+	~override_invocation_guard() noexcept
+	{
+		current_thread_override_state = saved;
+	}
+};
+
 // Saves the per-thread override-return callback on entry and restores the
 // previous value on every exit path (override early-return and exceptions
 // included), so one hook never leaves its callback installed for later hooks.
@@ -197,18 +238,6 @@ int frida_internal_attach_entry::init(int basic_attach_type)
 	}
 	gum_interceptor_end_transaction(interceptor);
 	is_replaced = true;
-	override_return_callback = {
-		[](void *raw, uint64_t ctx, uint64_t v) noexcept {
-			auto *self =
-				static_cast<frida_internal_attach_entry *>(raw);
-			SPDLOG_DEBUG(
-				"Frida attach manager: received override return, value {}, context {:x}",
-				v, ctx);
-			self->is_overrided = true;
-			self->user_ret = v;
-		},
-		this,
-	};
 	return 0;
 }
 
@@ -308,9 +337,9 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
 	auto hook_entry = (frida_internal_attach_entry *)
 		gum_invocation_context_get_replacement_data(ctx);
-	hook_entry->is_overrided = false;
+	override_invocation_guard invocation_guard;
 	override_return_scope_guard override_guard(
-		hook_entry->override_return_callback);
+		{ set_current_thread_override_return, nullptr });
 
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
@@ -318,8 +347,9 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	hook_entry->run_filter_callback(regs);
 	SPDLOG_DEBUG("Resetting current thread gum cpu context");
 	current_thread_gum_cpu_context.reset();
-	if (hook_entry->is_overrided) {
-		auto value = (uintptr_t)hook_entry->user_ret;
+	if (current_thread_override_state.is_overrided) {
+		auto value =
+			(uintptr_t)current_thread_override_state.user_ret;
 		SPDLOG_DEBUG("Using override return value: {}", value);
 		return (void *)value;
 	}
