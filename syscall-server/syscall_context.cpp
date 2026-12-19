@@ -52,7 +52,6 @@
 #include "syscall_server_utils.hpp"
 #include "local_epoll.hpp"
 #include "rootless_map_files.hpp"
-#include "seccomp_raw_syscall.hpp"
 #include "perf_event_sampler.hpp"
 #include "synthetic_kallsyms.hpp"
 #include <optional>
@@ -103,7 +102,7 @@ std::string resolve_uprobe_map_file(const char *name)
 	// Raw readlinkat bypasses the interposed syscall/open symbols and keeps
 	// the exact kernel errno so a permission denial can be retried below.
 	char buffer[PATH_MAX];
-	int64_t rc = seccomp::raw_syscall(
+	int64_t rc = raw_syscall(
 		__NR_readlinkat, AT_FDCWD, (intptr_t)name, (intptr_t)buffer,
 		sizeof(buffer) - 1, 0, 0);
 	if (rc > 0) {

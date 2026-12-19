@@ -486,9 +486,9 @@ int64_t probe_unprivileged_perf_open()
 	probe.sample_regs_user = (1ULL << 31) | (1ULL << 32);
 #endif
 	probe.sample_stack_user = 4096;
-	int64_t fd = bpftime::seccomp::raw_syscall(
+	int64_t fd = bpftime::raw_syscall(
 		SYS_perf_event_open, reinterpret_cast<int64_t>(&probe), 0, -1,
-		-1, PERF_FLAG_FD_CLOEXEC, 0);
+		-1, PERF_FLAG_FD_CLOEXEC);
 	if (fd >= 0)
 		close(static_cast<int>(fd));
 	return fd;

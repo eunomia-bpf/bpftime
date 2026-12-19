@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "rootless_map_files.hpp"
-#include "seccomp_raw_syscall.hpp"
+#include "raw_syscall.hpp"
 #include <cerrno>
 #include <cstring>
 
@@ -21,15 +21,14 @@ namespace
 
 int raw_openat(const char *path, int flags, mode_t mode)
 {
-	return (int)seccomp::raw_syscall(__NR_openat, AT_FDCWD,
-					 (intptr_t)path, flags, (intptr_t)mode,
-					 0, 0);
+	return (int)raw_syscall(__NR_openat, AT_FDCWD, (intptr_t)path, flags,
+				(intptr_t)mode, 0, 0);
 }
 
 int raw_fstatat(const char *path, struct stat *st)
 {
-	return (int)seccomp::raw_syscall(__NR_newfstatat, AT_FDCWD,
-					 (intptr_t)path, (intptr_t)st, 0, 0, 0);
+	return (int)raw_syscall(__NR_newfstatat, AT_FDCWD, (intptr_t)path,
+				(intptr_t)st, 0, 0, 0);
 }
 
 bool unescape_proc_path(std::string_view path, fixed_path &out) noexcept
@@ -132,7 +131,7 @@ resolve_map_files_path(const char *path)
 			} else if (end && pos)
 				memmove(buf.data(), buf.data() + pos, end);
 			pos = 0;
-			int64_t n = seccomp::raw_syscall(
+			int64_t n = raw_syscall(
 				__NR_read, maps_fd,
 				(intptr_t)(buf.data() + end),
 				(intptr_t)(buf.size() - 1 - end), 0, 0, 0);
@@ -165,7 +164,7 @@ resolve_map_files_path(const char *path)
 			break;
 		}
 	}
-	seccomp::raw_syscall(__NR_close, maps_fd, 0, 0, 0, 0, 0);
+	raw_syscall(__NR_close, maps_fd, 0, 0, 0, 0, 0);
 	while (!matched.empty() && matched.back() == '\r')
 		matched.remove_suffix(1);
 	if (matched.empty())
@@ -234,7 +233,7 @@ FILE *fopen_map_files(const char *path, const char *flags)
 		return nullptr;
 	FILE *fp = fdopen(fd, flags);
 	if (fp == nullptr)
-		seccomp::raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+		raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
 	return fp;
 }
 

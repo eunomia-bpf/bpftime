@@ -23,6 +23,17 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
   - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
 
+- **2026-12-19: move the software perf-event sampler out of `syscall-server/` into the Frida/Capstone-free `attach/perf_event_attach_impl/` backend** (#1396).
+
+  > 1396 是不是放在 attach 里面，包括 perf event 是不是也要在 attch 你们单独一个文件夹但是链接到 syscall server
+  >
+  > 我们要是讨论过的架构你还没做的得做掉，不允许排队或者拖延，通知所有人，现在就来 pr
+  >
+  > 代码量也要继续压缩
+
+  - **Directory move, no new option or flag**: `syscall-server/perf_event_sampler.hpp` moves to `attach/perf_event_attach_impl/include/` as a header-only backend depending only on `runtime` / `base_attach_impl` plus POSIX/Linux headers, with no new CMake option and no Frida/Capstone link. `syscall-server` reaches it only through the `bpftime_perf_event_attach_impl` link target with bare-name includes, so the configure-time architecture guard stays green.
+  - **Raw syscall primitive moves with it**: `seccomp_raw_syscall.{hpp,cpp}` becomes `raw_syscall.{hpp,cpp}` in the same backend as `bpftime::raw_syscall` (the `seccomp` nesting is dropped); the notifier, map_files resolver and runtime tests share the single definition, and standalone test harnesses keep their local seam. All sampling bounds, checks and behavior are preserved while boilerplate and comments are trimmed.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?
