@@ -12,15 +12,19 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # --no-modify-path keeps rustup from writing shell/PowerShell profile
+        # files (some runner images ship a non-writable ~/.config); PATH is
+        # exported explicitly through $GITHUB_PATH below instead.
+        RUSTUP_ARGS="-y --no-modify-path --profile minimal --default-toolchain stable"
         if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
           echo "Rust toolchain already present: $(rustc --version)"
         else
           if command -v curl >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-              sh -s -- -y --profile minimal --default-toolchain stable
+              sh -s -- $RUSTUP_ARGS
           elif command -v wget >/dev/null 2>&1; then
             wget -qO- https://sh.rustup.rs | \
-              sh -s -- -y --profile minimal --default-toolchain stable
+              sh -s -- $RUSTUP_ARGS
           else
             SUDO=""
             if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -29,7 +33,7 @@ runs:
             $SUDO apt-get update -y
             $SUDO apt-get install -y --no-install-recommends curl ca-certificates
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-              sh -s -- -y --profile minimal --default-toolchain stable
+              sh -s -- $RUSTUP_ARGS
           fi
         fi
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
