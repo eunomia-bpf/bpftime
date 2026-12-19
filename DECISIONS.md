@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: define the `btf__parse_raw` test wrapper on every Linux architecture so the RISC-V link resolves** (#1459).
+
+  > The current RISC-V job reaches link and then fails: the moved kernel-user map object references `__wrap_btf__parse_raw`, but that program does not provide the test wrapper. Keep test seam linkage confined to the binaries that define it and verify a normal link with the moved backend.
+
+  - **One linker option, one matching wrapper definition on every Linux arch**: `runtime/unit-test/CMakeLists.txt` passes `-Wl,--wrap=btf__parse_raw` to `bpftime_runtime_tests` on all Linux architectures because the moved `kernel_user_map_impl` object calls `btf__parse_raw` on every arch. The wrapper in `test_probe.cpp` was compiled only under `__x86_64__`/`__aarch64__`, so on riscv64 the wrap reference had no definition and the final link failed. The fix widens the wrapper guard from the x86/arm arch list to `defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF`, keeping the seam definition in the same binary the all-Linux seam option is applied to, with no CMake link-flag change and no new option.
+  - **Test-only seam, production untouched**: the wrapper still just delegates to `__real_btf__parse_raw` unless a test sets `task_test_no_btf`; that flag is set only by the x86_64/aarch64 task-layout tests, which stay under their original arch guard. On riscv64 the wrapper is a pure pass-through, so runtime behavior is unchanged while the symbol resolves. The libbpf headers move onto the same Linux+libbpf guard; `malloc.h` stays x86/arm-only because only those tests call `malloc_usable_size`.
+  - **Verified with the real cross toolchain, not inferred**: a riscv64 cross compile of the actual `test_probe.cpp` emits a RISC-V object with a defined `T __wrap_btf__parse_raw`, and a minimal `ld --wrap` link reproduces the exact `undefined reference to '__wrap_btf__parse_raw'` without the wrapper and links cleanly with it. The native libbpf-ON `bpftime_runtime_tests` and the libbpf-OFF `runtime` build both stay green.
+
 - **2026-12-19: keep the registered `alloc_map` callback on the opted-in external-map path in `map_init()`** (#1459).
 
   > the enabled third-party branch now returns success without calling the registered `alloc_map` callback; the diff deletes that call from the opt-in branch. Keep the public extension behavior intact in both configurations: relocated built-ins work without opt-in, and registered extensions initialize when opted in.
