@@ -411,7 +411,7 @@ may cross the syscall-server / attach boundary.
   the module**, and **forbid unnecessary mock tests**. When modifying existing
   production code, fold new test cases into the existing test file covering
   that module (for example
-  `tools/cli/test_cli.cpp`, `runtime/unit-test/maps/test_*.cpp`, or
+  `tools/cli/test_cli.py`, `runtime/unit-test/maps/test_*.cpp`, or
   `bpftime-verifier/test/simple.cpp`) rather than creating new standalone
   Python scripts or single-case `.cpp` test files; only create a new test file
   when strictly required or when introducing a new production code file. Add
