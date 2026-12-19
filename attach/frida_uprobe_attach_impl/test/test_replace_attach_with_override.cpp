@@ -82,11 +82,12 @@ TEST_CASE("Override return stays per-thread under concurrent hooks")
 	auto func_addr =
 		find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
-	REQUIRE(man.create_uprobe_override_at(
-			func_addr, [](const bpftime::pt_regs &regs) {
-				bpftime_set_retval(PT_REGS_PARM1(&regs) +
-						   PT_REGS_PARM2(&regs));
-			}) >= 0);
+	auto override_cb = [](const bpftime::pt_regs &regs) {
+		bpftime_set_retval(PT_REGS_PARM1(&regs) +
+				   PT_REGS_PARM2(&regs));
+	};
+	REQUIRE(man.create_uprobe_override_at(func_addr,
+					       frida_callback(override_cb)) >= 0);
 	constexpr int THREADS = 4, CALLS = 500;
 	std::thread workers[THREADS];
 	int mismatches[THREADS] = {};
