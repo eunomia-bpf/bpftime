@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <frida_uprobe_attach_impl.hpp>
 #include <spdlog/spdlog.h>
+#include <thread>
 #if !defined(__x86_64__) && defined(_M_X64)
 #error Only supports x86_64
 #endif
@@ -71,4 +72,33 @@ TEST_CASE("Override handler restores the thread return callback on exit")
 	REQUIRE_FALSE(curr_thread_override_return_callback.has_value());
 	REQUIRE(man.detach_by_id(id) >= 0);
 	REQUIRE_FALSE(curr_thread_override_return_callback.has_value());
+}
+
+TEST_CASE("Override return stays per-thread under concurrent hooks")
+{
+	frida_attach_impl man;
+	auto func_addr =
+		find_function_addr_by_name("__bpftime_func_to_replace");
+	REQUIRE(func_addr != nullptr);
+	REQUIRE(man.create_uprobe_override_at(
+			func_addr, [](const bpftime::pt_regs &regs) {
+				bpftime_set_retval(PT_REGS_PARM1(&regs) +
+						   PT_REGS_PARM2(&regs));
+			}) >= 0);
+	constexpr int THREADS = 4, CALLS = 500;
+	std::thread workers[THREADS];
+	int mismatches[THREADS] = {};
+	for (int t = 0; t < THREADS; ++t) {
+		workers[t] = std::thread([t, &mismatches] {
+			for (int i = 0; i < CALLS; ++i) {
+				uint64_t a = 1000u * t + i, b = 7;
+				if (call_replace_func(a, b) != a + b)
+					++mismatches[t];
+			}
+		});
+	}
+	for (auto &w : workers)
+		w.join();
+	for (int mismatches_on_thread : mismatches)
+		REQUIRE(mismatches_on_thread == 0);
 }
