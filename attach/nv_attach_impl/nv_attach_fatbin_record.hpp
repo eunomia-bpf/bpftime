@@ -4,7 +4,9 @@
 #include "cuda.h"
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 namespace bpftime
 {
@@ -39,14 +41,16 @@ struct fatbin_record {
 	std::map<std::string, std::string> original_ptx;
 	bool all_ptx_not_modified = true;
 	bool ptx_loaded = false;
-	void try_loading_ptxs(class nv_attach_impl &);
+	int try_loading_ptxs(class nv_attach_impl &, bool synchronous = false);
 	virtual ~fatbin_record();
 	bool find_and_fill_variable_info(void *ptr, const char *symbol_name);
 	bool find_and_fill_function_info(void *ptr, const char *symbol_name);
 
     private:
-	std::map<std::string, std::vector<uint8_t>>
-	compile_ptxs(class nv_attach_impl &impl,std::map<std::string, std::tuple<std::string, bool>>);
+	std::optional<std::map<std::string, std::vector<uint8_t>>>
+	compile_ptxs(class nv_attach_impl &impl,
+		     std::map<std::string, std::tuple<std::string, bool>>,
+		     bool synchronous = false);
 };
 
 } // namespace attach
