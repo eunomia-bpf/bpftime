@@ -32,6 +32,7 @@
 #include <grp.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -306,6 +307,33 @@ __asm__(".pushsection .rodata\n"
 	".hidden bpftime_frida_bootstrap_end\n"
 	"bpftime_frida_bootstrap_end:\n"
 	".popsection\n");
+
+// Pick a thread parked in an external-wait syscall (#860); fallback to pid.
+static pid_t find_safe_wait_tid(pid_t pid)
+{
+	static const long waits[] = {
+		SYS_ppoll, SYS_pselect6, SYS_nanosleep, SYS_clock_nanosleep,
+		SYS_epoll_pwait, SYS_accept4, SYS_wait4, SYS_rt_sigsuspend,
+#ifdef SYS_epoll_pwait2
+		SYS_epoll_pwait2,
+#endif
+#ifdef SYS_poll
+		SYS_poll, SYS_select, SYS_pause, SYS_epoll_wait, SYS_accept,
+#endif
+	};
+	std::error_code ec;
+	for (const auto &e : std::filesystem::directory_iterator(
+		     "/proc/" + std::to_string(pid) + "/task", ec)) {
+		long nr = -1;
+		std::ifstream(e.path() / "syscall") >> nr;
+		if (std::find(std::begin(waits), std::end(waits), nr) !=
+		    std::end(waits))
+			if (int tid = std::atoi(e.path().filename().c_str());
+			    tid > 0)
+				return tid;
+	}
+	return pid;
+}
 #endif
 
 static int inject_by_frida(int pid, const char *inject_path, const char *arg)
@@ -322,9 +350,17 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 	GBytes *bootstrap = g_bytes_new_static(
 		bpftime_frida_bootstrap_start,
 		bpftime_frida_bootstrap_end - bpftime_frida_bootstrap_start);
-	auto id = frida_injector_inject_library_blob_sync(
-		injector, pid, bootstrap, "bpftime_frida_bootstrap",
-		request.c_str(), nullptr, &err);
+	auto inject = [&](pid_t tid) {
+		return frida_injector_inject_library_blob_sync(
+			injector, tid, bootstrap, "bpftime_frida_bootstrap",
+			request.c_str(), nullptr, &err);
+	};
+	pid_t tid = find_safe_wait_tid(pid);
+	auto id = inject(tid);
+	if (err && tid != pid && kill(pid, 0) == 0) {
+		g_clear_error(&err);
+		id = inject(pid);
+	}
 	g_bytes_unref(bootstrap);
 #else
 	auto id = frida_injector_inject_library_file_sync(injector, pid,
