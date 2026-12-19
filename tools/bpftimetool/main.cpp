@@ -23,29 +23,9 @@
 #include <nv_attach_impl.hpp>
 #include <nv_attach_private_data.hpp>
 #endif
-#include <new>
 using namespace std;
 using namespace bpftime;
 
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-// Plain function-pointer factory required by register_attach_impl.
-static attach::attach_private_data *
-make_nv_attach_private_data(const std::string_view &sv, int &err)
-{
-	auto *priv_data = new (std::nothrow) attach::nv_attach_private_data();
-	if (priv_data == nullptr) {
-		err = -ENOMEM;
-		return nullptr;
-	}
-	if (int e = priv_data->initialize_from_string(sv); e < 0) {
-		err = e;
-		delete priv_data;
-		return nullptr;
-	}
-	err = 0;
-	return priv_data;
-}
-#endif
 
 static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 {
@@ -302,7 +282,8 @@ int main(int argc, char *argv[])
 		};
 		ctx.register_attach_impl(cuda_attach_types, 2,
 					 std::make_unique<attach::nv_attach_impl>(),
-					 make_nv_attach_private_data);
+					 attach::make_attach_private_data<
+						 attach::nv_attach_private_data>);
 		ctx.init_attach_ctx_from_handlers(runtime_config);
 		if (auto impl = ctx.find_nv_attach_impl(); impl) {
 			const int id = (*impl)->find_attach_entry_by_program_name(

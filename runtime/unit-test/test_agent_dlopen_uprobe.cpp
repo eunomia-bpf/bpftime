@@ -30,7 +30,6 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
-#include <new>
 #include <string>
 #include <utility>
 
@@ -39,24 +38,6 @@ namespace
 
 constexpr int MAP_A_FD = 1200;
 
-// Plain function-pointer factory required by register_attach_impl.
-bpftime::attach::attach_private_data *
-make_frida_private_data(const std::string_view &sv, int &err)
-{
-	auto *data = new (std::nothrow)
-		bpftime::attach::frida_attach_private_data();
-	if (data == nullptr) {
-		err = -ENOMEM;
-		return nullptr;
-	}
-	if (int e = data->initialize_from_string(sv); e < 0) {
-		err = e;
-		delete data;
-		return nullptr;
-	}
-	err = 0;
-	return data;
-}
 constexpr int PROG_A_FD = 1201;
 constexpr int MAP_B_FD = 1202;
 constexpr int PROG_B_FD = 1203;
@@ -469,7 +450,7 @@ TEST_CASE(
 	static const int frida_attach_types[] = { ATTACH_UPROBE };
 	ctx.register_attach_impl(frida_attach_types, 1,
 				std::make_unique<frida_attach_impl>(),
-				make_frida_private_data);
+				make_attach_private_data<frida_attach_private_data>);
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
 	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);

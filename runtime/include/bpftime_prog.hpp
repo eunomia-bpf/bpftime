@@ -11,16 +11,15 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
 namespace bpftime
 {
 
-// Fixed bounds for the per-program flat tables. The instruction cap matches
-// the VM ceiling, so every program the VM can accept fits without resize.
+// The per-program name lives in a fixed buffer instead of a heap string.
 constexpr std::size_t BPFTIME_PROG_NAME_MAX = 256;
-constexpr std::size_t BPFTIME_MAX_PROG_INSNS = EBPF_MAX_INSTS;
 
 extern thread_local std::optional<uint64_t> current_thread_bpf_cookie;
 extern thread_local std::optional<uint64_t> current_thread_tail_call_ret;
@@ -74,7 +73,7 @@ class bpftime_prog {
 	int bpftime_prog_register_raw_helper(struct bpftime_helper_info info);
 	std::span<const struct ebpf_inst> get_insns() const
 	{
-		return { insns.data(), insn_cnt };
+		return { insns.get(), insn_cnt };
 	}
 	const struct ebpf_vm *get_vm() const
 	{
@@ -103,8 +102,8 @@ class bpftime_prog {
 		return false;
 	}
 #endif
+
     private:
-	int bpftime_prog_set_insn(struct ebpf_inst *insn, size_t insn_cnt);
 	char name[BPFTIME_PROG_NAME_MAX] = {};
 	// vm at the first element
 	struct ebpf_vm *vm;
@@ -122,7 +121,9 @@ class bpftime_prog {
 
 	// used in jit
 	ebpf_jit_fn fn = nullptr;
-	std::array<struct ebpf_inst, BPFTIME_MAX_PROG_INSNS> insns{};
+	// Sized once at construction (a cold path like the owning new of the
+	// object itself), so a small probe never pays the VM ceiling per prog.
+	std::unique_ptr<struct ebpf_inst[]> insns;
 	std::size_t insn_cnt = 0;
 
 	char *errmsg = nullptr;

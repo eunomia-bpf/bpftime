@@ -201,15 +201,12 @@ using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t arg6, int64_t user_ip,
 					  int64_t user_sp, int64_t user_bp);
 
-// Factory creating the attach-private data for one attach type. The returned
-// object is owned by the attach context; nullptr with an error code means the
-// spec could not be parsed.
+// Factory building one attach impl's private data from a spec string.
 using attach_private_data_creator =
 	attach::attach_private_data *(*)(const std::string_view &spec,
 					int &err);
 
-// Fixed bounds for the process-local attach context tables. Handler-indexed
-// tables use the same slot ceiling as the shared-memory handler manager.
+// Bounds for the process-local attach context tables (match SHM handler ceiling).
 constexpr std::size_t BPFTIME_MAX_ATTACH_IMPL_TYPES = 32;
 constexpr std::size_t BPFTIME_MAX_HELPER_IDS = 1024;
 constexpr std::size_t BPFTIME_MAX_INSTANTIATED_HANDLERS =
@@ -263,7 +260,7 @@ public:
 	get_attach_impl_by_attach_type(int attach_type)
 	{
 		for (const auto &slot : attach_impl_table) {
-			if (slot.used && slot.attach_type == attach_type)
+			if (slot.impl && slot.attach_type == attach_type)
 				return slot.impl;
 		}
 		return {};
@@ -295,12 +292,8 @@ private:
 	std::unique_ptr<cuda::CUDAContext> cuda_ctx;
 	std::thread cuda_watcher_thread;
 #endif
-	// Helpers provided by attach impls, indexed by helper id.
-	struct helper_slot {
-		bpftime_helper_info info{};
-		bool used = false;
-	};
-	std::array<helper_slot, BPFTIME_MAX_HELPER_IDS> helper_table{};
+	// Helpers provided by attach impls, indexed by helper id; fn==null is free.
+	std::array<bpftime_helper_info, BPFTIME_MAX_HELPER_IDS> helper_table{};
 
 	// handler_id (SHM slot) -> instantiated program
 	std::array<std::unique_ptr<bpftime_prog>,
@@ -310,7 +303,6 @@ private:
 	struct attach_link_slot {
 		int attach_id = -1;
 		attach::base_attach_impl *impl = nullptr;
-		bool used = false;
 	};
 	std::array<attach_link_slot, BPFTIME_MAX_INSTANTIATED_HANDLERS>
 		attach_link_slots{};
@@ -318,7 +310,6 @@ private:
 	struct perf_event_slot {
 		std::unique_ptr<attach::attach_private_data> priv_data;
 		int attach_type = -1;
-		bool used = false;
 	};
 	std::array<perf_event_slot, BPFTIME_MAX_INSTANTIATED_HANDLERS>
 		perf_event_slots{};
@@ -327,7 +318,6 @@ private:
 		int attach_type = -1;
 		attach::base_attach_impl *impl = nullptr;
 		attach_private_data_creator creator = nullptr;
-		bool used = false;
 	};
 	std::array<attach_impl_slot, BPFTIME_MAX_ATTACH_IMPL_TYPES>
 		attach_impl_table{};
@@ -338,12 +328,11 @@ private:
 	std::size_t attach_impl_holder_count = 0;
 	bool is_handler_instantiated(int id) const noexcept
 	{
-		if (id < 0 ||
-		    (std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+		if ((std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
 			return false;
 		return prog_slots[id] != nullptr ||
-		       attach_link_slots[id].used ||
-		       perf_event_slots[id].used;
+		       attach_link_slots[id].impl != nullptr ||
+		       (bool)perf_event_slots[id].priv_data;
 	}
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
@@ -385,7 +374,6 @@ class scoped_test_run_prog_cache {
 	struct entry {
 		int handler_id = -1;
 		std::unique_ptr<bpftime_prog> prog;
-		bool used = false;
 	};
 	std::array<entry, BPFTIME_MAX_TEST_RUN_CACHE_ENTRIES> entries{};
 	scoped_test_run_prog_cache *prev = nullptr;

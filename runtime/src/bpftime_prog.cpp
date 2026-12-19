@@ -104,15 +104,17 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name)
 {
 	SPDLOG_DEBUG("Creating bpftime_prog with name {}", name);
-	if (insn_cnt <= BPFTIME_MAX_PROG_INSNS && insn != nullptr &&
-	    insn_cnt > 0) {
-		std::memcpy(insns.data(), insn,
-			    insn_cnt * sizeof(struct ebpf_inst));
-		this->insn_cnt = insn_cnt;
-	} else if (insn_cnt > BPFTIME_MAX_PROG_INSNS) {
-		SPDLOG_ERROR("Program {} has {} instructions, cap is {}",
-			     name ? name : "", insn_cnt,
-			     BPFTIME_MAX_PROG_INSNS);
+	if (insn != nullptr && insn_cnt > 0) {
+		if (insn_cnt > EBPF_MAX_INSTS) {
+			SPDLOG_ERROR("Program {} has {} instructions, cap is {}",
+				     name ? name : "", insn_cnt,
+				     EBPF_MAX_INSTS);
+		} else {
+			insns = std::make_unique<struct ebpf_inst[]>(insn_cnt);
+			std::memcpy(insns.get(), insn,
+				    insn_cnt * sizeof(struct ebpf_inst));
+			this->insn_cnt = insn_cnt;
+		}
 	}
 	if (name != nullptr) {
 		std::strncpy(this->name, name, BPFTIME_PROG_NAME_MAX - 1);
@@ -233,7 +235,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	int res = -1;
 
 	SPDLOG_DEBUG("Load insn cnt {}", insn_cnt);
-	res = ebpf_load(vm, insns.data(),
+	res = ebpf_load(vm, insns.get(),
 			insn_cnt * sizeof(struct ebpf_inst), &errmsg);
 	if (res < 0) {
 		SPDLOG_ERROR("Failed to load insn: {}", errmsg);
@@ -255,7 +257,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	// supported helpers, so the host-side audit does not apply.
 	if (!is_cuda() && !is_rocm()) {
 		async_audit_bits =
-			bpftime_audit_async_insns(insns.data(), insn_cnt);
+			bpftime_audit_async_insns(insns.get(), insn_cnt);
 		for (size_t i = 0; i < insn_cnt; ++i) {
 			const struct ebpf_inst &inst = insns[i];
 			if (inst.code == 0x18) {
@@ -283,7 +285,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 			bpftime::bpftime_get_runtime_config()
 				.get_vm_name();
 		if (std::string_view(cur_vm_name) == "ubpf" &&
-		    ebpf_program_has_backward_jump(insns.data(),
+		    ebpf_program_has_backward_jump(insns.get(),
 						   insn_cnt)) {
 			// The uBPF JIT ignores ubpf_set_instruction_limit(),
 			// so native code containing a backward jump never
@@ -295,7 +297,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 		// The defect is in the uBPF x86_64 JIT only; the LLVM backend
 		// handles r0 atomics correctly, so do not change its path.
 		if (std::string_view(cur_vm_name) == "ubpf" &&
-		    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(),
+		    ubpf_x86_jit_unsafe_fetch_into_r0(insns.get(),
 							      insn_cnt)) {
 			SPDLOG_WARN("uBPF x86_64 JIT cannot safely compile a fetch-atomic targeting r0; using the interpreter instead");
 			jitted = false;
@@ -471,7 +473,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	// jump rather than emitting an endless native loop in the signal
 	// admission path. Applies to both uBPF JIT architectures.
 	if (strcmp(backend, "ubpf") == 0 &&
-	    ebpf_program_has_backward_jump(insns.data(), insns.size())) {
+	    ebpf_program_has_backward_jump(insns.get(), insn_cnt)) {
 		SPDLOG_WARN("Rejecting trap attach: uBPF JIT has no instruction limit for a backward jump");
 		return -ENOTSUP;
 	}
@@ -481,7 +483,7 @@ int bpftime_prog::prepare_for_signal_execution()
 	// but a trap callback must be JIT-compiled. Reject this attach rather
 	// than compiling host-crashing code in the signal-admission path.
 	if (strcmp(backend, "ubpf") == 0 &&
-	    ubpf_x86_jit_unsafe_fetch_into_r0(insns.data(), insn_cnt)) {
+	    ubpf_x86_jit_unsafe_fetch_into_r0(insns.get(), insn_cnt)) {
 		SPDLOG_WARN("Rejecting trap attach: uBPF x86 JIT cannot safely compile a fetch-atomic targeting r0");
 		return -ENOTSUP;
 	}

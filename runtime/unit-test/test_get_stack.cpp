@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -14,15 +16,6 @@
 #include <vector>
 namespace
 {
-
-// The mock backend never instantiates private data; the plain factory keeps
-// register_attach_impl free of capturing callbacks.
-bpftime::attach::attach_private_data *
-null_mock_private_data(const std::string_view &, int &err)
-{
-	err = 0;
-	return nullptr;
-}
 
 std::vector<uint64_t> mock_stack;
 // Set while a test plays a probe with no unwinding context: the attach
@@ -49,7 +42,7 @@ class mock_stack_attach_impl : public bpftime::attach::base_attach_impl {
 		if (out == nullptr)
 			return nullptr;
 		out->count = 0;
-		if (name != "generate_stack" || mock_outside_hook)
+		if (std::strcmp(name, "generate_stack") != 0 || mock_outside_hook)
 			return nullptr;
 		out->count =
 			std::min(mock_stack.size(),
@@ -67,7 +60,7 @@ bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 		mock_attach_ctx.register_attach_impl(
 			mock_attach_types, 1,
 			std::make_unique<mock_stack_attach_impl>(),
-			null_mock_private_data);
+			bpftime::attach::null_attach_private_data);
 		return true;
 	}();
 	(void)initialized;

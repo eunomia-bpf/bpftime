@@ -96,28 +96,14 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 		reset_instantiated_state_unlocked();
 		last_epoch_seq_seen = seq;
 	}
-	// Failed handler ids recorded during this scan. Bounded by the handler
-	// table capacity; zero-initialized, so a successful scan only touches
-	// stack memory and performs no heap allocation.
-	struct scan_failure {
-		int id;
-		int err;
-		bool used;
-	};
-	scan_failure failures[BPFTIME_MAX_INSTANTIATED_HANDLERS] = {};
+	// First error per handler id, zero when the handler instantiated fine.
+	// Indexed directly by handler id, so failures across both passes
+	// overwrite each other without any dedup state.
+	int failure_err[BPFTIME_MAX_INSTANTIATED_HANDLERS] = {};
 	auto record_failure = [&](int id, int err) {
-		for (auto &seen : failures) {
-			if (!seen.used)
-				break;
-			if (seen.id == id)
-				return;
-		}
-		for (auto &seen : failures) {
-			if (!seen.used) {
-				seen = { .id = id, .err = err, .used = true };
-				return;
-			}
-		}
+		if (id >= 0 && (std::size_t)id <
+				       BPFTIME_MAX_INSTANTIATED_HANDLERS)
+			failure_err[id] = err;
 	};
 	auto run_pass = [&](bool handle_gpu_links) {
 		for (int i = 0; i < (int)manager->size(); i++) {
@@ -144,15 +130,13 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 	char detail[4096];
 	std::size_t detail_used = 0;
 	int failed_total = 0;
-	for (const auto &seen : failures) {
-		if (!seen.used)
-			break;
-		if (is_handler_instantiated(seen.id))
+	for (int id = 0; id < (int)manager->size(); id++) {
+		if (failure_err[id] == 0 || is_handler_instantiated(id))
 			continue;
 		int written = std::snprintf(
 			detail + detail_used, sizeof(detail) - detail_used,
-			"%s%d (%d)", failed_total > 0 ? ", " : "", seen.id,
-			seen.err);
+			"%s%d (%d)", failed_total > 0 ? ", " : "", id,
+			failure_err[id]);
 		if (written < 0 ||
 		    (std::size_t)written >= sizeof(detail) - detail_used)
 			break;
@@ -212,7 +196,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 			continue;
 		const attach_impl_slot *impl_slot = nullptr;
 		for (const auto &slot : attach_impl_table) {
-			if (slot.used &&
+			if (slot.impl &&
 			    slot.attach_type == (int)perf_handler->type) {
 				impl_slot = &slot;
 				break;
@@ -262,8 +246,7 @@ bpf_attach_ctx::bpf_attach_ctx()
 
 bpftime_prog *bpf_attach_ctx::find_instantiated_prog(int handler_id) const
 {
-	if (handler_id < 0 ||
-	    (std::size_t)handler_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+	if ((std::size_t)handler_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
 		return nullptr;
 	return prog_slots[handler_id].get();
 }
@@ -354,12 +337,8 @@ void bpf_attach_ctx::register_attach_impl(
 			    name, idx);
 		if (idx >= BPFTIME_MAX_HELPER_IDS)
 			return -ENOSPC;
-		helper_table[idx] = {
-			.info = bpftime_helper_info{ .index = idx,
-						    .name = name,
-						    .fn = func },
-			.used = true,
-		};
+		helper_table[idx] = { .index = idx, .name = name,
+				      .fn = func };
 		return 0;
 	});
 	if (attach_impl_holder_count >= BPFTIME_MAX_ATTACH_IMPL_TYPES) {
@@ -374,11 +353,9 @@ void bpf_attach_ctx::register_attach_impl(
 			     ty);
 		bool stored = false;
 		for (auto &slot : attach_impl_table) {
-			if (!slot.used) {
-				slot = { .attach_type = ty,
-					 .impl = impl_ptr,
-					 .creator = private_data_creator,
-					 .used = true };
+			if (!slot.impl) {
+				slot = { .attach_type = ty, .impl = impl_ptr,
+					 .creator = private_data_creator };
 				stored = true;
 				break;
 			}
@@ -392,8 +369,7 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 						const bpf_prog_handler &handler,
 						const runtime_config &config)
 {
-	if (id < 0 ||
-	    (std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+	if ((std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
 		return -ENOSPC;
 	const ebpf_inst *insns = handler.insns.data();
 	size_t cnt = handler.insns.size();
@@ -404,9 +380,9 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 	// registered into the prog before it is loaded:
 	// bpftime_prog_load now rejects programs calling helpers that the VM
 	// has not seen, so the load must see the full helper set.
-	for (const auto &slot : helper_table) {
-		if (slot.used)
-			prog->bpftime_prog_register_raw_helper(slot.info);
+	for (const auto &info : helper_table) {
+		if (info.fn)
+			prog->bpftime_prog_register_raw_helper(info);
 	}
 	if (int err = load_prog_and_helpers(prog.get(), config); err < 0) {
 		SPDLOG_ERROR(
@@ -420,17 +396,15 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 	int id, const bpf_link_handler &handler, bool handle_nv_attach_impl)
 {
-	if (id < 0 ||
-	    (std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+	if ((std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
 		return -ENOSPC;
 	SPDLOG_DEBUG(
 		"Instantiating link handler: prog {} -> perf event {}, cookie {}",
 		handler.prog_id, handler.attach_target_id,
 		handler.attach_cookie.value_or(0));
 	const int target_id = handler.attach_target_id;
-	if (target_id < 0 ||
-	    (std::size_t)target_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
-	    !perf_event_slots[target_id].used) {
+	if ((std::size_t)target_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
+	    !(bool)perf_event_slots[target_id].priv_data) {
 		SPDLOG_ERROR("Perf event handler {} is not instantiated",
 			     target_id);
 		return -ENOENT;
@@ -439,7 +413,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 	attach::base_attach_impl *attach_impl = nullptr;
 	// Find what kind of attach type it is
 	for (const auto &slot : attach_impl_table) {
-		if (slot.used && slot.attach_type == perf_slot.attach_type) {
+		if (slot.impl && slot.attach_type == perf_slot.attach_type) {
 			attach_impl = slot.impl;
 			break;
 		}
@@ -450,8 +424,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		return -ENOTSUP;
 	}
 	const int prog_id = handler.prog_id;
-	if (prog_id < 0 ||
-	    (std::size_t)prog_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
+	if ((std::size_t)prog_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
 	    prog_slots[prog_id] == nullptr) {
 		SPDLOG_ERROR("Program handler {} is not instantiated", prog_id);
 		return -ENOENT;
@@ -632,8 +605,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		return attach_id;
 	}
 	attach_link_slots[id] = { .attach_id = attach_id,
-				  .impl = attach_impl,
-				  .used = true };
+				  .impl = attach_impl };
 	return 0;
 }
 int bpf_attach_ctx::instantiate_perf_event_handler_at(
@@ -649,7 +621,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 	}
 	const attach_impl_slot *impl_slot = nullptr;
 	for (const auto &slot : attach_impl_table) {
-		if (slot.used &&
+		if (slot.impl &&
 		    slot.attach_type == (int)perf_handler.type) {
 			impl_slot = &slot;
 			break;
@@ -661,8 +633,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 			(int)perf_handler.type);
 		return -ENOENT;
 	}
-	if (id < 0 ||
-	    (std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
+	if ((std::size_t)id >= BPFTIME_MAX_INSTANTIATED_HANDLERS)
 		return -ENOSPC;
 	std::unique_ptr<attach::attach_private_data> priv_data;
 	auto private_data_gen = impl_slot->creator;
@@ -716,8 +687,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 	}
 	SPDLOG_DEBUG("Instantiated perf event handler {}", id);
 	perf_event_slots[id] = { .priv_data = std::move(priv_data),
-				 .attach_type = (int)perf_handler.type,
-				 .used = true };
+				 .attach_type = (int)perf_handler.type };
 
 	return 0;
 }
@@ -729,20 +699,13 @@ int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 int bpf_attach_ctx::destroy_instantiated_attach_link_unlocked(int link_id)
 {
 	SPDLOG_DEBUG("Destroy attach link {}", link_id);
-	if (link_id < 0 ||
-	    (std::size_t)link_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
-	    !attach_link_slots[link_id].used) {
+	if ((std::size_t)link_id >= BPFTIME_MAX_INSTANTIATED_HANDLERS ||
+	    !attach_link_slots[link_id].impl) {
 		SPDLOG_ERROR("Unable to find instantiated attach link id {}",
 			     link_id);
 		return -ENOENT;
 	}
 	auto &slot = attach_link_slots[link_id];
-	if (slot.impl == nullptr) {
-		SPDLOG_INFO("Detach: Ignore attach with empty impl: {}",
-			    link_id);
-		slot.used = false;
-		return 0;
-	}
 	if (int err = slot.impl->detach_by_id(slot.attach_id); err < 0) {
 		SPDLOG_ERROR(
 			"Failed to detach attach link id {}, attach-specified id {}: {}",
@@ -761,7 +724,7 @@ int bpf_attach_ctx::destroy_all_attach_links()
 int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 {
 	for (auto &slot : attach_link_slots) {
-		if (!slot.used || !slot.impl)
+		if (!slot.impl)
 			continue;
 		if (int err = slot.impl->detach_by_id(slot.attach_id);
 		    err < 0) {

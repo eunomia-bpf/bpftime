@@ -659,22 +659,6 @@ extern "C" void **__cudaRegisterFatBinary(void *fatbin)
 	return orig(fatbin);
 }
 #endif
-template <typename PrivData>
-static attach_private_data *
-make_attach_private_data(const std::string_view &sv, int &err)
-{
-	auto *priv_data = new (std::nothrow) PrivData();
-	if (priv_data == nullptr) {
-		err = -ENOMEM;
-		return nullptr;
-	}
-	if (int e = priv_data->initialize_from_string(sv); e < 0) {
-		err = e;
-		delete priv_data;
-		return nullptr;
-	}
-	return priv_data;
-}
 
 #ifdef __APPLE__
 static bool darwin_shm_ready() noexcept;
@@ -824,7 +808,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 			syscall_attach_types,
 			std::size(syscall_attach_types),
 			std::move(syscall_trace_impl),
-			make_attach_private_data<
+			attach::make_attach_private_data<
 				syscall_trace_attach_private_data>);
 #endif
 		// Register uprobe attach impl
@@ -837,7 +821,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 		ctx_holder.ctx.register_attach_impl(
 			trap_attach_types, std::size(trap_attach_types),
 			std::make_unique<trap::trap_attach_impl>(),
-			make_attach_private_data<
+			attach::make_attach_private_data<
 				trap::trap_attach_private_data>);
 
 #elif BPFTIME_HAVE_FRIDA_ATTACH
@@ -849,7 +833,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 			frida_attach_types, std::size(frida_attach_types),
 			std::make_unique<attach::frida_attach_impl>(
 				runtime_config.enable_frida_fuzzy_backtracer),
-			make_attach_private_data<frida_attach_private_data>);
+			attach::make_attach_private_data<frida_attach_private_data>);
 #else
 		SPDLOG_WARN("No uprobe attach backend available");
 #endif
@@ -862,7 +846,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 		ctx_holder.ctx.register_attach_impl(
 			cuda_attach_types, std::size(cuda_attach_types),
 			std::make_unique<attach::nv_attach_impl>(),
-			make_attach_private_data<nv_attach_private_data>);
+			attach::make_attach_private_data<nv_attach_private_data>);
 #endif
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 		static constexpr int rocm_attach_types[] = {
@@ -871,7 +855,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 		ctx_holder.ctx.register_attach_impl(
 			rocm_attach_types, std::size(rocm_attach_types),
 			std::make_unique<attach::rocm_attach_impl>(),
-			make_attach_private_data<rocm_attach_private_data>);
+			attach::make_attach_private_data<rocm_attach_private_data>);
 #endif
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 		syscall_trace_impl_ptr->set_to_global();

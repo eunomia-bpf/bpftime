@@ -9,12 +9,10 @@
 #include "frida_register_def.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <chrono>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <dlfcn.h>
 #include <filesystem>
 #include <iostream>
@@ -65,23 +63,6 @@ static bool shm_residue_exists(const std::string &name)
 #endif
 }
 
-// Plain function-pointer factory required by register_attach_impl.
-static attach_private_data *
-make_frida_attach_private_data(const std::string_view &spec, int &err)
-{
-	auto *priv = new (std::nothrow) frida_attach_private_data();
-	if (priv == nullptr) {
-		err = -ENOMEM;
-		return nullptr;
-	}
-	if (int e = priv->initialize_from_string(spec); e < 0) {
-		err = e;
-		delete priv;
-		return nullptr;
-	}
-	err = 0;
-	return priv;
-}
 // Owns the whole runtime session; close() is idempotent and also runs from the
 // destructor, so error paths release handlers, descriptors and shared memory.
 struct session {
@@ -258,7 +239,7 @@ int main(int argc, char **argv)
 		s.ctx->register_attach_impl(
 			frida_attach_types, 4,
 			std::make_unique<frida_attach_impl>(false),
-			make_frida_attach_private_data);
+			make_attach_private_data<frida_attach_private_data>);
 		require(s.ctx->init_attach_ctx_from_handlers(config) == 0,
 			"init_attach_ctx_from_handlers failed");
 

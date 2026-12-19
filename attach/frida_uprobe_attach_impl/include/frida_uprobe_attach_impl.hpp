@@ -34,35 +34,21 @@ constexpr int ATTACH_UPROBE_INDEX = 0;
 constexpr int ATTACH_URETPROBE_INDEX = 1;
 constexpr int ATTACH_UPROBE_OVERRIDE_INDEX = 2;
 
-// Direct, allocation-free callback: a plain function pointer plus an opaque
-// context pointer. The implementation never owns the pointed-to state; a
-// caller that captures variables keeps them alive for the lifetime of the
-// attach, matching the previous owning-callback capture contract.
+// Allocation-free callback: a function pointer plus an opaque caller context.
+// The caller keeps the referenced state alive for the attach's lifetime.
 using frida_direct_fn = void (*)(const pt_regs &regs, void *ctx);
 struct frida_direct_callback {
 	frida_direct_fn fn = nullptr;
 	void *ctx = nullptr;
-
-	constexpr explicit operator bool() const noexcept
-	{
-		return fn != nullptr;
-	}
 };
-// Direct callback type for the uprobe attach entries. The argument `regs` will
-// be the register state when the function entries
 using uprobe_callback = frida_direct_callback;
-// Direct callback type for the uretprobe attach entries. The argument `regs`
-// will be the register state when the function exits
 using uretprobe_callback = frida_direct_callback;
-// Direct callback type for the uprobe override attach entries. The argument
-// `regs` will be the register state when the function entries. When this was
 using uprobe_override_callback = frida_direct_callback;
 using callback_variant = std::variant<frida_direct_callback,
 				      frida_direct_callback,
 				      frida_direct_callback>;
-// Wrap a named callable (lambda or functor whose lifetime spans the attach)
-// into a direct callback. Temporary callables are intentionally rejected:
-// storing a context pointer to a destroyed temporary would dangle.
+// Wrap a named callable into a direct callback. Only lvalues are accepted so
+// the context pointer can never dangle on a destroyed temporary.
 template <class F>
 frida_direct_callback frida_callback(F &cb) noexcept
 {
@@ -123,8 +109,8 @@ class frida_attach_impl final : public base_attach_impl {
     private:
 	void *interceptor;
 	void *backtracer = nullptr;
-	// Flat fixed-capacity registry. A null slot is free; the attach id is
-	// the slot index plus one, so ids stay bounded by concurrent attaches.
+	// Flat fixed-capacity registry; a null slot is free and the attach id
+	// is its slot index plus one.
 	std::array<class frida_attach_entry *, FRIDA_MAX_ATTACH_ENTRIES>
 		attach_slots{};
 	std::array<class frida_internal_attach_entry *,
@@ -137,6 +123,8 @@ class frida_attach_impl final : public base_attach_impl {
 	int alloc_attach_slot();
 	class frida_internal_attach_entry *
 	find_internal_attach(void *func_addr) const noexcept;
+	void release_internal_slot(
+		class frida_internal_attach_entry *entry) noexcept;
 };
 } // namespace attach
 } // namespace bpftime

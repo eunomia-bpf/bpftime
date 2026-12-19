@@ -81,13 +81,6 @@ void operator delete[](void *p, std::size_t) noexcept
 // ---- real Frida attach context, overriding the weak mock in bpf_helper ---
 static attach::frida_attach_impl *g_frida = nullptr;
 
-static attach::attach_private_data *
-null_attach_private_data(const std::string_view &, int &err)
-{
-	err = 0;
-	return nullptr;
-}
-
 bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	static bpf_attach_ctx ctx;
@@ -100,7 +93,7 @@ bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 		g_frida = impl.get();
 		static const int attach_types[] = { attach::ATTACH_UPROBE };
 		ctx.register_attach_impl(attach_types, 1, std::move(impl),
-					null_attach_private_data);
+					attach::null_attach_private_data);
 		return true;
 	}();
 	(void)initialized;

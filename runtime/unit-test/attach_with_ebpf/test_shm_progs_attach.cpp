@@ -13,9 +13,7 @@
 #include "bpftime_config.hpp"
 #include "handler/link_handler.hpp"
 #include "spdlog/spdlog.h"
-#include <cerrno>
 #include <cstdlib>
-#include <new>
 #include "bpftime_object.hpp"
 #include <boost/interprocess/creation_tags.hpp>
 #include <cassert>
@@ -31,24 +29,6 @@
 using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
-
-// Plain function-pointer factory required by register_attach_impl.
-static attach_private_data *
-make_frida_private_data(const std::string_view &sv, int &err)
-{
-	auto *priv_data = new (std::nothrow) frida_attach_private_data();
-	if (priv_data == nullptr) {
-		err = -ENOMEM;
-		return nullptr;
-	}
-	if (int e = priv_data->initialize_from_string(sv); e < 0) {
-		err = e;
-		delete priv_data;
-		return nullptr;
-	}
-	err = 0;
-	return priv_data;
-}
 
 static const char *HANDLER_NAME = "my_handler";
 static const test_shm_name SHM_NAME("my_shm_attach_test");
@@ -185,7 +165,7 @@ static void handle_sub_process()
 	};
 	ctx.register_attach_impl(frida_attach_types, 4,
 				std::make_unique<attach::frida_attach_impl>(),
-				make_frida_private_data);
+				make_attach_private_data<frida_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	runtime_config config;
 	config.enable_ufunc_helper_group = true;
@@ -235,7 +215,7 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	};
 	ctx.register_attach_impl(frida_attach_types, 4,
 				std::make_unique<attach::frida_attach_impl>(),
-				make_frida_private_data);
+				make_attach_private_data<frida_attach_private_data>);
 	register_ufunc_for_print_and_add(&ctx);
 	int replace_link_id = attach_replace(manager_ref, segment, prog, ctx);
 	int uprobe_link_id = attach_uprobe(manager_ref, segment, prog, ctx);

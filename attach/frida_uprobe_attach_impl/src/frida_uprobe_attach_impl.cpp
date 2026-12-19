@@ -74,6 +74,17 @@ frida_attach_impl::find_internal_attach(void *func_addr) const noexcept
 	return nullptr;
 }
 
+void frida_attach_impl::release_internal_slot(
+	frida_internal_attach_entry *entry) noexcept
+{
+	for (std::size_t i = 0; i < FRIDA_MAX_ATTACH_ENTRIES; i++) {
+		if (internal_slots[i] == entry) {
+			internal_slots[i] = nullptr;
+			break;
+		}
+	}
+}
+
 int frida_attach_impl::attach_at_with_ebpf_callback(void *func_addr,
 						    ebpf_callback_args &&cb)
 {
@@ -139,13 +150,7 @@ int frida_attach_impl::attach_at(void *func_addr,
 		SPDLOG_ERROR("Frida attach registry is full ({} entries)",
 			     FRIDA_MAX_ATTACH_ENTRIES);
 		if (created_internal) {
-			for (std::size_t i = 0; i < FRIDA_MAX_ATTACH_ENTRIES;
-			     i++) {
-				if (internal_slots[i] == inner_attach) {
-					internal_slots[i] = nullptr;
-					break;
-				}
-			}
+			release_internal_slot(inner_attach);
 			delete inner_attach;
 		}
 		return -ENOSPC;
@@ -155,13 +160,7 @@ int frida_attach_impl::attach_at(void *func_addr,
 		frida_attach_entry(used_id, std::move(cb), func_addr);
 	if (entry == nullptr) {
 		if (created_internal) {
-			for (std::size_t i = 0; i < FRIDA_MAX_ATTACH_ENTRIES;
-			     i++) {
-				if (internal_slots[i] == inner_attach) {
-					internal_slots[i] = nullptr;
-					break;
-				}
-			}
+			release_internal_slot(inner_attach);
 			delete inner_attach;
 		}
 		return -ENOMEM;
@@ -221,12 +220,7 @@ int frida_attach_impl::detach_by_id(int id)
 	delete entry;
 	attach_slots[slot] = nullptr;
 	if (inner->user_attach_count == 0) {
-		for (std::size_t i = 0; i < FRIDA_MAX_ATTACH_ENTRIES; i++) {
-			if (internal_slots[i] == inner) {
-				internal_slots[i] = nullptr;
-				break;
-			}
-		}
+		release_internal_slot(inner);
 		delete inner;
 	}
 	return 0;

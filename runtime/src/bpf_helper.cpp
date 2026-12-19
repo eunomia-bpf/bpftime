@@ -80,7 +80,7 @@ scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
 bpftime_prog *scoped_test_run_prog_cache::find(int handler_id) const noexcept
 {
 	for (const auto &entry : entries) {
-		if (entry.used && entry.handler_id == handler_id)
+		if (entry.prog && entry.handler_id == handler_id)
 			return entry.prog.get();
 	}
 	return nullptr;
@@ -91,10 +91,9 @@ scoped_test_run_prog_cache::emplace(int handler_id,
 				    std::unique_ptr<bpftime_prog> prog)
 {
 	for (auto &entry : entries) {
-		if (!entry.used) {
+		if (!entry.prog) {
 			entry = { .handler_id = handler_id,
-				  .prog = std::move(prog),
-				  .used = true };
+				  .prog = std::move(prog) };
 			return entry.prog.get();
 		}
 	}
