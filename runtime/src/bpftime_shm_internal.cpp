@@ -602,9 +602,11 @@ int bpftime_shm::allocate_unused_slot()
 	if (!manager)
 		return -1;
 	// Syscall-server mode: the kernel chooses the number while reserving
-	// a real descriptor, so it can never collide with another host fd.
-	// A slot another process still occupies in the shared table is
-	// skipped by raising the reservation floor and trying again.
+	// a real descriptor, so automatic allocation can never hand it to
+	// another host fd. Explicit dup2/dup3 replacement and syscalls that
+	// bypass the server follow normal OS fd replacement semantics. A slot
+	// another process still occupies in the shared table is skipped by
+	// raising the reservation floor and trying again.
 	if (handle_fd_reserve != nullptr) {
 		int min_fd = 3;
 		for (;;) {

@@ -378,8 +378,11 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 
 // Regression for the host-closes-first collision: with a syscall server
 // active every bpftime handle keeps a real kernel descriptor on its slot
-// number for its whole lifetime, so open(2)/fcntl(F_DUPFD)/dup cannot hand
-// the number to another descriptor, in either close order.
+// number for its whole lifetime, so automatic allocation (open(2),
+// fcntl(F_DUPFD)/F_DUPFD_CLOEXEC, dup(2), socket(2), pipe(2)) cannot hand
+// the number to another descriptor, in either close order. Explicit
+// dup2(2)/dup3(2) replacement onto the open number follows normal OS
+// semantics and is outside the automatic-allocation guarantee.
 TEST_CASE("reserved handle descriptors and host OS fds never collide",
 	  "[syscall-server][handle-fd][epoll]")
 {

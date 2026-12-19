@@ -366,11 +366,16 @@ using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
 // Syscall-server handle descriptor hooks. When a syscall server is active it
 // installs both hooks: every handle slot is then backed by a real kernel
-// descriptor (a cloexec /dev/null fd) reserved for the slot's whole lifetime,
-// so the kernel can never hand the slot number to another descriptor. The
-// reserve hook returns a descriptor at a number >= its argument, or -1; the
-// release hook closes one. Both stay null in standalone libruntime processes,
-// where handles occupy shared-memory slots without touching OS descriptors.
+// descriptor (a cloexec /dev/null fd) held for the slot's whole lifetime, so
+// the kernel cannot return that number from automatic descriptor allocation
+// (open(2)/openat(2), socket(2), pipe(2), dup(2), fcntl(F_DUPFD)/
+// F_DUPFD_CLOEXEC), matching normal Linux BPF fd behavior. An explicit
+// dup2(2)/dup3(2) replacement onto an already-open number, or a raw syscall
+// bypassing the syscall server, follows the OS's normal fd replacement
+// semantics rather than an extra fd-tracking state machine. The reserve hook
+// returns a descriptor at a number >= its argument, or -1; the release hook
+// closes one. Both stay null in standalone libruntime processes, where
+// handles occupy shared-memory slots without touching OS descriptors.
 using handle_fd_reserve_hook = int (*)(int min_fd);
 void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook);
 using handle_fd_release_hook = void (*)(int fd);

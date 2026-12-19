@@ -699,9 +699,10 @@ int syscall_context::handle_close(int fd)
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 	// Every bpftime handle keeps a real kernel descriptor on its slot
-	// number for its whole lifetime, so a host descriptor can never
-	// occupy the same number while the handle is alive, in either close
-	// order.
+	// number for its whole lifetime, so automatic host allocation can
+	// never occupy the same number while the handle is alive, in either
+	// close order. An explicit dup2/dup3 replacement, or a raw syscall
+	// bypassing the server, follows normal OS fd replacement semantics.
 	const bool bpftime_owned =
 		bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd) ||
 		bpftime_is_epoll_handler(fd);
