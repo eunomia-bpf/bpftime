@@ -11,6 +11,8 @@
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <cstring>
 #include <functional>
 #include <sched.h>
 #include <variant>
@@ -18,7 +20,6 @@
 #include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
 #include <handler/prog_handler.hpp>
@@ -28,11 +29,6 @@
 namespace bpftime
 {
 using managed_shared_memory = boost::interprocess::managed_shared_memory;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 struct unused_handler {};
 
@@ -77,12 +73,26 @@ using handler_variant =
 	std::variant<unused_handler, bpf_map_handler, bpf_link_handler,
 		     bpf_prog_handler, bpf_perf_event_handler>;
 static_assert(shm_safe_type<handler_variant>);
+// Architecture-neutral footprint guard: the default 6144-slot handler table
+// must fit the smallest 2 MiB test segment with headroom on every arch. The
+// exact per-slot size differs by target alignment (216 on x86_64), so the
+// budget, not a per-arch byte count, is pinned.
+static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <=
+	      2u * 1024 * 1024);
 
 using handler_variant_allocator =
 	allocator<handler_variant, managed_shared_memory::segment_manager>;
 
 using handler_variant_vector =
 	boost::interprocess::vector<handler_variant, handler_variant_allocator>;
+
+// One spill cell. State under atomic_ref: 0 free, 1 claimed (writer may have
+// died while filling), 2 ready to read. A killed writer leaks one cell, never
+// serves stale contents; no pointer or heap state enters shared memory.
+struct long_name_slot {
+	uint32_t state = 0;
+	char data[BPFTIME_LONG_NAME_LEN] = {};
+};
 
 // handler manager for keep bpf maps and progs fds
 // This struct will be put on shared memory
@@ -111,6 +121,42 @@ class handler_manager {
 
 	void clear_all(managed_shared_memory &memory);
 
+	// Long-name spill pool; release returns a cell when its handler dies.
+	int store_long_name(const char *src) noexcept
+	{
+		const std::size_t len = shm_name_length(src);
+		if (len >= BPFTIME_LONG_NAME_LEN)
+			return -ENAMETOOLONG;
+		for (auto &slot : long_name_slots) {
+			std::atomic_ref<uint32_t> guard(slot.state);
+			uint32_t expected = 0;
+			if (!guard.compare_exchange_strong(
+				    expected, 1, std::memory_order_relaxed))
+				continue;
+			std::memcpy(slot.data, src, len + 1);
+			guard.store(2, std::memory_order_release);
+			return static_cast<int>(&slot - long_name_slots);
+		}
+		return -ENOSPC;
+	}
+	void release_long_name(int idx) noexcept
+	{
+		if (idx >= 0) // -1 is the inline-name no-op case.
+			std::atomic_ref<uint32_t>(long_name_slots[idx].state)
+				.store(0, std::memory_order_release);
+	}
+	// Builtin load (not atomic_ref<const T>) so the const read also builds
+	// with libc++; the acquire order matches store_long_name's release.
+	const char *get_long_name(int idx) const noexcept
+	{
+		if (idx < 0 || static_cast<std::size_t>(idx) >=
+					BPFTIME_LONG_NAME_SLOTS ||
+		    __atomic_load_n(&long_name_slots[idx].state,
+				    __ATOMIC_ACQUIRE) != 2)
+			return nullptr;
+		return long_name_slots[idx].data;
+	}
+
 	handler_manager(const handler_manager &) = delete;
 	handler_manager(handler_manager &&) noexcept = default;
 	handler_manager &operator=(const handler_manager &) = delete;
@@ -119,6 +165,7 @@ class handler_manager {
     private:
 	friend class shm_json_import;
 	handler_variant_vector handlers;
+	long_name_slot long_name_slots[BPFTIME_LONG_NAME_SLOTS] = {};
 };
 static_assert(shm_safe_type<handler_manager>);
 

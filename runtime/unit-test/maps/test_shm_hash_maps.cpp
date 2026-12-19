@@ -186,7 +186,7 @@ TEST_CASE("Hash maps with colliding public names remain independent",
 			named_objects_before_maps);
 
 		auto &map = std::get<bpf_map_handler>((*manager)[fd]);
-		REQUIRE(std::string(map.name.c_str()) == names[i]);
+		REQUIRE(std::string(map.name) == names[i]);
 		expected_values[i] = 100 + i;
 		REQUIRE(map.map_update_elem(&key, &expected_values[i],
 					    BPF_ANY) == 0);
@@ -204,7 +204,7 @@ TEST_CASE("Hash maps with colliding public names remain independent",
 	constexpr int source_fd = 1;
 	constexpr int duplicate_fd = 7;
 	auto &source = std::get<bpf_map_handler>((*manager)[source_fd]);
-	bpf_map_handler duplicate(duplicate_fd, source.name.c_str(), segment,
+	bpf_map_handler duplicate(duplicate_fd, source.name, segment,
 				  source.attr);
 	duplicate.share_map_impl_from(source);
 	source.inc_map_refcount();

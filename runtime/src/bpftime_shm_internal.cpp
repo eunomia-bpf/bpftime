@@ -279,47 +279,68 @@ int bpftime_shm::bpf_map_get_next_key(int fd, const void *key, void *next_key,
 		       -1;
 }
 
+// -1 when the name fits inline; otherwise a pool slot or negative errno.
+int bpftime_shm::reserve_long_name(const char *name, std::size_t inline_cap)
+{
+	return shm_name_length(name) < inline_cap ? -1 :
+		manager->store_long_name(name);
+}
+
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 				 bool retprobe)
 {
+	std::string attach_string =
+		std::string("rocm:") + (retprobe ? "exit:" : "entry:") +
+		func_name;
+	int long_name_idx =
+		reserve_long_name(attach_string.c_str(),
+				  BPFTIME_ATTACH_ARG_LEN);
+	if (long_name_idx < -1)
+		return long_name_idx;
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
 	SPDLOG_INFO(
 		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
 		new_fd, func_name, retprobe);
-
-	std::string attach_string = "rocm:";
-	if (retprobe)
-		attach_string += "exit:";
-	else
-		attach_string += "entry:";
-	attach_string += func_name;
-	return manager->set_handler(
+	int rc = manager->set_handler(
 		new_fd,
 		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
-						segment),
+						segment, long_name_idx),
 		segment);
+	if (rc < 0)
+		manager->release_long_name(long_name_idx);
+	return rc;
 }
 #endif
 int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 			    uint64_t addr, bool retprobe, size_t ref_ctr_off)
 {
+	int long_name_idx =
+		reserve_long_name(func_name, BPFTIME_FUNC_NAME_LEN);
+	if (long_name_idx < -1)
+		return long_name_idx;
 	int new_fd = fd.has_value() ? *fd : open_fake_fd();
 	SPDLOG_DEBUG(
 		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
 		new_fd, func_name, addr, retprobe, ref_ctr_off);
 
-	return set_handler_or_enomem(new_fd, [&]() {
+	int rc = set_handler_or_enomem(new_fd, [&]() {
 		return manager->set_handler(
 			new_fd,
 			bpftime::bpf_perf_event_handler(retprobe, addr, func_name,
-							ref_ctr_off, segment),
+							ref_ctr_off, segment,
+							long_name_idx),
 			segment);
 	});
+	if (rc < 0)
+		manager->release_long_name(long_name_idx);
+	return rc;
 }
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
 {
+	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
+		return -ENAMETOOLONG;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -338,6 +359,8 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
+	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
+		return -ENAMETOOLONG;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -637,6 +660,8 @@ int bpftime_shm::open_fake_fd()
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
+	if (shm_name_length(prog_name) >= BPFTIME_HANDLER_NAME_LEN)
+		return -ENAMETOOLONG;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
 		fd = open_fake_fd();
@@ -827,7 +852,7 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 					break;
 				}
 				if (async_tail_call_ring->match_rule_mask(
-					    ph->name.c_str(), static_cast<int32_t>(idx)) != 0)
+					    ph->name, static_cast<int32_t>(idx)) != 0)
 					has_tc_match = true;
 				if (eb & ASYNC_AUDIT_TAIL_CALL)
 					scan_insns(ph->insns.data(), ph->insns.size());
@@ -1058,6 +1083,8 @@ int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
 int bpftime_shm::add_bpf_map(int fd, const char *name,
 			     bpftime::bpf_map_attr attr)
 {
+	if (shm_name_length(name) >= BPFTIME_HANDLER_NAME_LEN)
+		return -ENAMETOOLONG;
 	bool fd_self_allocated = false;
 	if (fd < 0) {
 		// if fd is negative, we need to create a new fd for allocating
@@ -1141,10 +1168,12 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	if (!handler_ptr)
 		return -1;
 	auto &handler = *handler_ptr;
-	// A dup(2)'d fd should reference the same underlying map. Keep the same
-	// map name when possible so we can share the same container in shm.
-	std::string shared_name = handler.name.c_str();
-	std::string fallback_name = std::string("dup_") + handler.name.c_str();
+	// A dup(2)'d fd references the same underlying map and keeps the source
+	// name on the sharing path. A "dup_" prefix that would overflow the
+	// inline buffer falls back to that name instead of being rejected.
+	std::string fallback_name = std::string("dup_") + handler.name;
+	if (shm_name_length(fallback_name.c_str()) >= BPFTIME_HANDLER_NAME_LEN)
+		fallback_name = handler.name;
 	// Destroy old handler
 	auto &old_handler = manager->get_handler(newfd);
 	if (!std::holds_alternative<unused_handler>(old_handler)) {
@@ -1154,7 +1183,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	}
 
 	if (handler.can_share_map_impl()) {
-		bpftime::bpf_map_handler dup_handler(newfd, shared_name.c_str(),
+		bpftime::bpf_map_handler dup_handler(newfd, handler.name,
 						     segment, handler.attr);
 		dup_handler.share_map_impl_from(handler);
 		handler.inc_map_refcount();
@@ -1262,18 +1291,26 @@ bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
+	int long_name_idx =
+		reserve_long_name(attach_argument, BPFTIME_ATTACH_ARG_LEN);
+	if (long_name_idx < -1)
+		return long_name_idx;
 	int fd = open_fake_fd();
 	if (fd < 0) {
 		SPDLOG_ERROR("Unable to allocate id for custom perf event: {}",
 			     errno);
+		manager->release_long_name(long_name_idx);
 		return fd;
 	}
 	int rc = set_handler_or_enomem(fd, [&]() {
 		return manager->set_handler(
-			fd, bpf_perf_event_handler(type, attach_argument, segment),
+			fd,
+			bpf_perf_event_handler(type, attach_argument, segment,
+					       long_name_idx),
 			segment);
 	});
 	if (rc < 0) {
+		manager->release_long_name(long_name_idx);
 		close(fd);
 		return rc;
 	}

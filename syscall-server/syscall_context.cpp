@@ -1518,7 +1518,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		}
 		bpftime::bpftime_prog prog(handler->insns.data(),
 					   handler->insns.size(),
-					   handler->name.c_str());
+					   handler->name);
 		prog.set_prog_fd(prog_fd);
 		if (bpftime::load_prog_and_helpers(
 			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {

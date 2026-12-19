@@ -2,7 +2,6 @@
 #define _PROG_HANDLER_HPP
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <ebpf-vm.h>
 #include "bpftime_shm.hpp"
 #include <utility>
@@ -12,11 +11,6 @@ namespace bpftime
 {
 
 using managed_shared_memory = boost::interprocess::managed_shared_memory;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 using cookie_fd_pair = std::pair<int, std::optional<uint64_t> >;
 
@@ -59,7 +53,7 @@ class bpf_prog_handler {
 	inst_vector insns;
 	aot_inst_vector aot_insns;
 
-	boost_shm_string name;
+	char name[BPFTIME_HANDLER_NAME_LEN] = {};
 };
 
 } // namespace bpftime
