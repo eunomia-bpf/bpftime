@@ -45,6 +45,8 @@ jobs:
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
           git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
+      - name: Setup Rust toolchain
+        run: sh .github/script/setup-rust.sh
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Setup conda

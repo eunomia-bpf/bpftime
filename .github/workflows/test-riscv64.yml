@@ -99,6 +99,10 @@ jobs:
 
       - name: Extract target LLVM and runtime dependencies
         run: bash .github/script/setup-riscv64-sysroot.sh "$RUNNER_TEMP/riscv64-sysroot"
+      - name: Setup Rust toolchain
+        env:
+          BPFTIME_RUST_TARGETS: riscv64gc-unknown-linux-gnu
+        run: sh .github/script/setup-rust.sh
 
       - name: Configure for riscv64 (${{ matrix.build_type }})
         run: |

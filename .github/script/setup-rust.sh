@@ -6,6 +6,10 @@
 # Linux CI containers do not, so bootstrap rustup only when it is missing. The
 # minimal profile keeps the download small; the crate has zero dependencies and
 # always builds with `cargo --offline`.
+#
+# Cross-compilation jobs export BPFTIME_RUST_TARGETS (space-separated rustc
+# target triples, e.g. "riscv64gc-unknown-linux-gnu") so the matching std is
+# installed; the host target is always available from the toolchain itself.
 set -euo pipefail
 
 BPFTIME_RUST_VERSION="${BPFTIME_RUST_VERSION:-1.85.0}"
@@ -26,7 +30,13 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 
 rustup toolchain install "$BPFTIME_RUST_VERSION" --profile minimal
-rustup override set "$BPFTIME_RUST_VERSION"
+# Set the runner-wide default so the choice holds regardless of the working
+# directory CMake invokes cargo from (the runtime/ subdirectory).
+rustup default "$BPFTIME_RUST_VERSION"
+
+for target in ${BPFTIME_RUST_TARGETS:-}; do
+	rustup target add "$target"
+done
 
 if [ -n "${GITHUB_PATH:-}" ]; then
 	echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
@@ -34,3 +44,4 @@ fi
 
 rustc --version
 cargo --version
+rustup target list --installed
