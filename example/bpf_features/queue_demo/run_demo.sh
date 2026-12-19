@@ -50,7 +50,7 @@ check_dependencies() {
         exit 1
     fi
 
-    if [[ ! -f "../../build/runtime/agent/libbpftime-agent.so" ]]; then
+    if [[ ! -f "../../build/agent/libbpftime-agent.so" ]]; then
         print_warning "bpftime agent library file not found"
         print_info "Please run 'make build' in bpftime root directory first"
         exit 1
@@ -99,7 +99,7 @@ run_comprehensive_test() {
 
     # Start target program
     print_info "Starting target program..."
-    LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so ./target &
+    LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target &
     TARGET_PID=$!
     print_success "Target program started (PID: $TARGET_PID)"
 

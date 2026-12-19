@@ -339,7 +339,7 @@ separate; do not merge mechanisms that intercept at different points.
    hook inside this directory; it must not reach into an attach implementation.
 2. **`attach/` - BPF event sources.** Each attach mechanism is a module under
    `attach/` that is linked into `bpftime-agent` (see
-   `runtime/agent/CMakeLists.txt`); attach implementations are not standalone
+   `agent/CMakeLists.txt`); attach implementations are not standalone
    shared objects. A seccomp-based attach mechanism lives in its own
    `attach/seccomp_attach_impl/` module and is linked into the agent like every
    other attach impl. It produces events for BPF programs and reaches the fake
