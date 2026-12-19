@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: replace shared-memory Boost handler strings with fixed inline `char[N]` plus one bounded long-name spill pool** (#1403).
+
+  > 按这个看看要不要重做或者新的 PR? 总之替换掉 boost, 不要复杂的数据结构
+
+  - **Flat fixed layout, no custom container**: every handler name is an inline fixed `char[N]` in the existing shared-memory structs (map/program 40, uprobe module 160, kprobe function and attach argument 128 bytes). No `std::string`, Boost string, pointer, or allocator remains in a name field. The per-slot size follows target alignment (216 bytes on x86_64, 224 on arm64); an architecture-neutral `static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <= 2 MiB)` keeps the default 6144-slot table inside the smallest 2 MiB segment on every target.
+  - **Bounded spill pool and lock-free reuse contract**: names from 128 to 2047 bytes use one preallocated flat array of 32 cells of 2048 bytes in the handler manager, referenced only by an integer `long_name_idx`; no pointer, heap container, lock, or syscall. Each cell has one `uint32_t` state accessed only through atomic operations (`std::atomic_ref` for the mutable claim/release/store, the `__atomic` acquire builtin for the const cross-process read so it also builds with libc++): `0` free, `1` claimed, `2` ready. A writer claims a free cell with a relaxed compare-and-swap, fills it, then publishes `2` with release; readers acquire-load and accept only `2`, so a partial write is never observed. A writer killed while filling leaves the cell at `1`, costing one cell rather than serving stale contents. The owning handler returns the cell to `0` on destruction and the cell is claimable again; each successful store pairs with exactly one release. A name past its inline capacity or the 2048-byte cell returns `-ENAMETOOLONG` at the handler creation path instead of being truncated, with no partial handler or claimed cell left behind.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
