@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <bpf/libbpf.h>
 #include <bpftime_shm_internal.hpp>
@@ -135,6 +136,7 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
+	std::set<std::string> names;
 	for (size_t i = 0; i < manager->size(); i++) {
 		if (const auto *prog_ptr = std::get_if<bpf_prog_handler>(
 			    &manager->get_handler(i))) {
@@ -145,12 +147,16 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 			auto result = compile_aot(new_prog, prog.name.c_str());
 			if (result.empty())
 				return 1;
-			write_aot_object(output, prog.name.c_str(), result);
+			std::string name = prog.name.c_str();
+			if (name.empty())
+				name = "prog-" + std::to_string(i);
+			while (!names.insert(name).second)
+				name += "-" + std::to_string(i);
+			write_aot_object(output, name, result);
 			// update the aot_insns in share memory
 			prog.aot_insns.resize(result.size());
 			std::copy(result.begin(), result.end(),
 				  prog.aot_insns.begin());
-			return 0;
 		}
 	}
 	return 0;
