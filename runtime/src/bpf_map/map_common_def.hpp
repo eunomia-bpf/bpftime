@@ -29,12 +29,6 @@ using uint64_vec_allocator = boost::interprocess::allocator<
 	uint64_t, boost::interprocess::managed_shared_memory::segment_manager>;
 using uint64_vec = boost::interprocess::vector<uint64_t, uint64_vec_allocator>;
 
-template <class T, class F>
-static inline T ensure_on_current_cpu(F &&func)
-{
-	return func(my_sched_getcpu());
-}
-
 template <class T>
 static inline T ensure_on_certain_cpu(int cpu, std::function<T()> func)
 {
@@ -65,13 +59,6 @@ inline void ensure_on_certain_cpu(int cpu, std::function<void()> func)
 	func();
 	sched_setaffinity(0, sizeof(orig), &orig);
 }
-
-struct uint32_hasher {
-	size_t operator()(uint32_t const &data) const
-	{
-		return data;
-	}
-};
 
 static inline bool check_update_flags(uint64_t flags)
 {

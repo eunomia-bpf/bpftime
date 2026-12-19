@@ -1,7 +1,7 @@
-// Concurrent invariant regression for the striped bpftime_hash_map.
+// Concurrent invariant regression for the striped hash_table.
 //
 // The map pairs 64-way striped robust-mutex writes with lock-free readers
-// (see bpftime_hash_map.hpp). Single-threaded CRUD and SIGKILL recovery are
+// (see hash_table.hpp). Single-threaded CRUD and SIGKILL recovery are
 // covered elsewhere; this case pins the steady-state concurrency contract:
 //   - no lost inserts: after all writers finish, every owned key is present
 //     and get_elem_count() equals the number of distinct keys;
@@ -20,7 +20,7 @@
 // Pure SHM-backed, no privileged BPF or kernel map required.
 
 #include "../common_def.hpp"
-#include <bpf_map/bpftime_hash_map.hpp>
+#include <bpf_map/userspace/hash_table.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <cstdint>
@@ -59,7 +59,7 @@ inline bool value_matches_key(uint64_t value, uint32_t key)
 
 TEST_CASE("striped hash map keeps count and value invariants under "
 	  "concurrent writers and lock-free readers",
-	  "[bpftime_hash_map][concurrent]")
+	  "[hash_table][concurrent]")
 {
 	const std::string name =
 		"bpftime_hmap_concurrent_" + std::to_string(getpid());
@@ -69,7 +69,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	constexpr uint32_t num_buckets = 64;
 	constexpr uint32_t key_size = sizeof(uint32_t);
 	constexpr uint32_t value_size = sizeof(uint64_t);
-	auto *map = segment.construct<bpftime_hash_map>(
+	auto *map = segment.construct<hash_table>(
 		"hmap")(segment, num_buckets, key_size, value_size);
 
 	constexpr int nr_writers = 4;
@@ -195,13 +195,13 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 }
 
 TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
-	  "[bpftime_hash_map][concurrent]")
+	  "[hash_table][concurrent]")
 {
 	const std::string name =
 		"bpftime_hmap_nonblock_" + std::to_string(getpid());
 	shm_remove remover(name.c_str());
 	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
-	auto *map = segment.construct<bpftime_hash_map>(
+	auto *map = segment.construct<hash_table>(
 		"hmap")(segment, 4, sizeof(uint64_t), sizeof(uint64_t));
 
 	// Two threads avoid oversubscribing 2-vCPU CI runners while contending

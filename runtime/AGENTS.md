@@ -15,11 +15,11 @@ Safety Redlines and Host-process safety invariants are binding here.
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and
   `LRU_HASH` must never take a global `bpf_map_handler::map_lock`
   (`should_lock = false`; `HASH`, `LRU_HASH` and `PERCPU_HASH` share the
-  preallocated `bpftime_hash_map` with lock-free `lookup` and sharded write
+  preallocated `hash_table` with lock-free `lookup` and sharded write
   stripes). `LPM_TRIE` also keeps
   `should_lock = false`: a preallocated node pool with lock-free `lookup` and
   one recover-and-continue write lock. `HASH_OF_MAPS` stores its 4-byte inner
-  map ids in `bpftime_hash_map` and also keeps `should_lock = false`.
+  map ids in `hash_table` and also keeps `should_lock = false`.
   `STACK_TRACE` is fully lock-free (L0): preallocated atomic buckets, a
   fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes. All host
   blocking-vs-`trylock` dispatch live
