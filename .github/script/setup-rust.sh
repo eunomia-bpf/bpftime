@@ -17,6 +17,21 @@ BPFTIME_RUST_VERSION="${BPFTIME_RUST_VERSION:-1.85.0}"
 
 if ! command -v rustup >/dev/null 2>&1; then
 	echo "rustup not found; bootstrapping via https://sh.rustup.rs"
+	# Bare CI images (e.g. debian:12) ship neither rustup nor a downloader,
+	# so install curl through the distro package manager when both are absent.
+	if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+		if command -v apt-get >/dev/null 2>&1; then
+			apt-get update
+			apt-get install -y --no-install-recommends ca-certificates curl
+		elif command -v dnf >/dev/null 2>&1; then
+			dnf install -y curl
+		elif command -v yum >/dev/null 2>&1; then
+			yum install -y curl
+		else
+				echo "setup-rust: curl or wget is required to install rustup" >&2
+				exit 1
+		fi
+	fi
 	if command -v curl >/dev/null 2>&1; then
 		curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
 	else
