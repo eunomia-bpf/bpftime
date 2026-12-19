@@ -604,6 +604,10 @@ class software_perf_event_sampler {
 		std::sort(candidates.begin(), candidates.end(),
 			  [](const candidate &a, const candidate &b) { return a.delta_ticks > b.delta_ticks; });
 
+		// Reuse live_keys as the set of keys that already have an open entry.
+		live_keys.clear();
+		for (const auto &e : entries_)
+			live_keys.insert(make_entry_key(e.prog_id, e.config, e.tid));
 		const uint32_t stack_sample_bytes = configured_stack_sample_bytes();
 		const size_t data_pages = configured_ring_data_pages(stack_sample_bytes, page_size);
 		for (const auto &c : candidates) {
@@ -611,9 +615,7 @@ class software_perf_event_sampler {
 				break;
 			const auto &spec = specs[c.spec_idx];
 			const uint64_t key = make_entry_key(spec.prog_id, spec.config, c.tid);
-			if (std::any_of(entries_.begin(), entries_.end(), [&](const perf_tid_entry &e) {
-				    return make_entry_key(e.prog_id, e.config, e.tid) == key;
-			    }))
+			if (live_keys.count(key))
 				continue;
 
 			struct perf_event_attr pe {};
@@ -685,6 +687,7 @@ class software_perf_event_sampler {
 			if (size_t n = read_proc_file(cpath, e.comm, sizeof(e.comm)); n > 0 && e.comm[n - 1] == '\n')
 				e.comm[n - 1] = '\0';
 			entries_.push_back(e);
+			live_keys.insert(key);
 		}
 	}
 
