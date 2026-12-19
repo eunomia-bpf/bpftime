@@ -69,9 +69,6 @@ set(sources
   src/kernel_support.cpp
 
   src/bpf_map/userspace/ringbuf_map.cpp
-  src/bpf_map/userspace/stack_trace_map.cpp
-
-  src/bpf_map/userspace/lpm_trie_map.cpp
 )
 
 # GPU maps live in attach/nv_attach_impl and kernel-user shared maps in
@@ -89,6 +86,49 @@ add_library(
   ${PROJECT_NAME}
   ${sources}
 )
+
+# no_std Rust runtime: runtime/ itself is the crate, producing a
+# panic/heap/exception-free static archive fully offline (zero external
+# crates). A link-time nm gate fails the build if any panic, allocator or
+# unwinding symbol becomes reachable.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(PYTHON3_EXECUTABLE NAMES python3 python REQUIRED)
+find_program(NM_EXECUTABLE NAMES nm llvm-nm REQUIRED)
+set(RUST_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+  set(RUST_RS_TRIPLE aarch64-unknown-linux-gnu)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+  set(RUST_RS_TRIPLE riscv64gc-unknown-linux-gnu)
+endif()
+if(DEFINED RUST_RS_TRIPLE)
+  set(RUST_RS_LIB ${RUST_RS_TARGET_DIR}/${RUST_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
+  set(RUST_RS_CARGO_ARGS --target ${RUST_RS_TRIPLE})
+else()
+  set(RUST_RS_LIB ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+  set(RUST_RS_CARGO_ARGS "")
+endif()
+add_custom_command(
+  OUTPUT ${RUST_RS_LIB}
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_CARGO_ARGS}
+          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
+          --target-dir ${RUST_RS_TARGET_DIR}
+  COMMAND ${CMAKE_COMMAND} -DAR=${CMAKE_AR} -DLIB=${RUST_RS_LIB}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/strip_overflow_intrinsics.cmake
+  COMMAND ${CMAKE_COMMAND} -E env NM=${NM_EXECUTABLE} ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py ${RUST_RS_LIB}
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shm_atomic.rs
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/misc_maps.rs
+    ${CMAKE_CURRENT_SOURCE_DIR}/check_symbols.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/strip_overflow_intrinsics.cmake
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  COMMENT "Building no_std Rust runtime (offline) and running the symbol gate"
+  VERBATIM
+)
+add_custom_target(bpftime_runtime_rs ALL DEPENDS ${RUST_RS_LIB})
+target_link_libraries(${PROJECT_NAME} PRIVATE ${RUST_RS_LIB})
+add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
