@@ -7,7 +7,6 @@
 #define _PERF_EVENT_HANDLER
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
@@ -25,11 +24,6 @@
 namespace bpftime
 {
 
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 struct perf_sample_raw {
 	struct perf_event_header header;
@@ -139,13 +133,15 @@ struct uprobe_perf_event_data {
 	uint64_t offset;
 	int pid;
 	size_t ref_ctr_off;
-	boost_shm_string _module_name;
+	char _module_name[BPFTIME_MODULE_NAME_LEN];
 };
 
 struct kprobe_perf_event_data {
-	boost_shm_string func_name;
+	// -1: inline func_name; otherwise a long-name pool slot.
+	char func_name[BPFTIME_FUNC_NAME_LEN] = {};
 	uint64_t addr;
 	size_t ref_ctr_off;
+	int32_t long_name_idx = -1;
 };
 struct tracepoint_perf_event_data {
 	int pid;
@@ -155,7 +151,9 @@ struct tracepoint_perf_event_data {
 };
 
 struct custom_perf_event_data {
-	boost_shm_string attach_argument;
+	// Same inline/pool split as kprobe_perf_event_data.
+	char attach_argument[BPFTIME_ATTACH_ARG_LEN] = {};
+	int32_t long_name_idx = -1;
 };
 
 using perf_event_data_variant =
@@ -207,7 +205,8 @@ struct bpf_perf_event_handler {
 	// create kprobe/kretprobe
 	bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
 			       const char *func_name, size_t ref_ctr_off,
-			       boost::interprocess::managed_shared_memory &mem);
+			       boost::interprocess::managed_shared_memory &mem,
+			       int long_name_idx = -1);
 	// create tracepoint
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
 			       boost::interprocess::managed_shared_memory &mem);
@@ -216,7 +215,8 @@ struct bpf_perf_event_handler {
 			       boost::interprocess::managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,
-			       boost::interprocess::managed_shared_memory &mem);
+			       boost::interprocess::managed_shared_memory &mem,
+			       int long_name_idx = -1);
 };
 
 } // namespace bpftime

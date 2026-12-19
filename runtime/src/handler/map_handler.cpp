@@ -708,7 +708,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		ensure_cuda_ctx();
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_shared_hash_map_impl) shared hashmap",
-			name.c_str());
+			name);
 		return make_gpu_impl.template operator()<nv_gpu_shared_hash_map_impl>(
 			memory, max_entries, key_size, value_size);
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP: {
@@ -716,7 +716,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		auto thread_count = get_thread_count(attr);
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_device_array_map_impl) has space for thread count {}",
-			name.c_str(), thread_count);
+			name, thread_count);
 		return make_gpu_impl.template operator()<
 			nv_gpu_device_array_map_impl>(
 			memory, value_size, max_entries,
@@ -726,7 +726,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		ensure_cuda_ctx();
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_device_array_map_impl) shared array",
-			name.c_str());
+			name);
 		return make_gpu_impl.template operator()<
 			nv_gpu_device_array_map_impl>(
 			memory, value_size, max_entries,
@@ -734,7 +734,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	case bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
 		ensure_cuda_ctx();
 		SPDLOG_INFO("Map {} (array_map_kernel_gpu_impl) shared array",
-			    name.c_str());
+			    name);
 		return make_gpu_impl.template operator()<array_map_kernel_gpu_impl>(
 			memory, attr.kernel_bpf_map_id, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
@@ -742,7 +742,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		auto thread_count = get_thread_count(attr);
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_ringbuf_map_impl) has space for thread count {}",
-			name.c_str(), thread_count);
+			name, thread_count);
 		const uint64_t requested_thread_count = thread_count;
 		for (;;) {
 			try {
@@ -776,13 +776,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	case bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_host_array_map_impl) has space for thread count {}",
-			name.c_str(), attr.gpu_thread_count);
+			name, attr.gpu_thread_count);
 		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
 			memory, value_size, max_entries, attr.gpu_thread_count);
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
 		SPDLOG_INFO(
 			"Map {} (nv_gpu_host_array_map_impl) shared array",
-			name.c_str());
+			name);
 		return make_impl.template operator()<nv_gpu_host_array_map_impl>(
 			memory, value_size, max_entries);
 #endif
@@ -801,7 +801,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			auto func_ptr =
 				global_map_ops_table[(int)type].alloc_map;
 			if (func_ptr) {
-				return func_ptr(id, name.c_str(), attr);
+				return func_ptr(id, name, attr);
 			}
 			return 0;
 		}

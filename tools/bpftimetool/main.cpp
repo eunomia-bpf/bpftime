@@ -116,7 +116,7 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 		    std::get_if<bpf_prog_handler>(&manager->get_handler(id))) {
 		auto new_prog = bpftime_prog(prog->insns.data(),
 					     prog->insns.size(),
-					     prog->name.c_str());
+					     prog->name);
 		bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
 			.add_helper_group_to_prog(&new_prog);
 		bpftime::bpftime_helper_group::get_shm_maps_helper_group()

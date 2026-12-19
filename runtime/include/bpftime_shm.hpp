@@ -8,9 +8,9 @@
 #include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
-#include <boost/interprocess/containers/string.hpp>
+#include <cerrno>
 #include <cstdint>
-#include <functional>
+#include <cstring>
 #if __linux__
 #include <linux/types.h>
 #elif __APPLE__
@@ -215,6 +215,40 @@ struct bpftime_map_ops {
 // External map ops needs the syscall-server is running with the map ops
 // enabled.
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
+
+// Fixed inline name capacities keep every handler relocatable and hold the
+// 6144-slot table at its base 216-byte/slot footprint. Longer kprobe/attach
+// names spill into the handler manager pool; past a hard limit the call
+// returns -ENAMETOOLONG instead of truncating.
+constexpr std::size_t BPFTIME_HANDLER_NAME_LEN = 40;
+constexpr std::size_t BPFTIME_MODULE_NAME_LEN = 160;
+constexpr std::size_t BPFTIME_FUNC_NAME_LEN = 128;
+constexpr std::size_t BPFTIME_ATTACH_ARG_LEN = 128;
+// Preallocated spill pool for rare long kprobe/attach names (mangled C++
+// symbols): 32 cells of 2048 bytes, independent of the handler slots.
+constexpr std::size_t BPFTIME_LONG_NAME_LEN = 2048;
+constexpr std::size_t BPFTIME_LONG_NAME_SLOTS = 32;
+
+// NUL-terminated length; nullptr is empty.
+constexpr std::size_t shm_name_length(const char *src) noexcept
+{
+	std::size_t len = 0;
+	if (src)
+		while (src[len])
+			++len;
+	return len;
+}
+
+// Bounded NUL-terminated copy; -ENAMETOOLONG leaves the destination untouched.
+template <std::size_t N>
+constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
+{
+	const std::size_t len = shm_name_length(src);
+	if (len >= N)
+		return -ENAMETOOLONG;
+	std::memcpy(dst, src, len + 1);
+	return 0;
+}
 
 } // namespace bpftime
 

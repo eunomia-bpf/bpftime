@@ -30,6 +30,8 @@
 namespace bpftime
 {
 
+class handler_manager;
+
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 namespace cuda
 {
@@ -327,7 +329,8 @@ private:
 					    const bpf_link_handler &handler,
 					    bool handle_nv_attach_impl);
 	int instantiate_perf_event_handler_at(
-		int id, const bpf_perf_event_handler &perf_handler);
+		int id, const bpf_perf_event_handler &perf_handler,
+		const handler_manager *manager);
 
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 	std::vector<attach::MapBasicInfo>

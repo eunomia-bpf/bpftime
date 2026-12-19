@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <variant>
+#include <string>
 #include <vector>
 
 using namespace boost::interprocess;
@@ -135,4 +136,46 @@ TEST_CASE("open_fake_fd refuses and closes fds beyond the handler table")
 	for (int fd : held_fds) {
 		close(fd);
 	}
+}
+
+TEST_CASE("handler name limits and long-name spill pool")
+{
+	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
+	const char *seg_name = "bpftime_name_length_test_shm";
+	shm_name_guard.set(seg_name);
+	shm_remove remove_guard{ seg_name };
+	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
+	auto *manager = shm.get_manager();
+
+	// Hard inline limits reject and leave no partial handler behind.
+	REQUIRE(shm.add_bpf_map(10,
+				std::string(BPFTIME_HANDLER_NAME_LEN, 'm')
+					.c_str(),
+				bpf_map_attr{}) == -ENAMETOOLONG);
+	REQUIRE(shm.add_uprobe(11, getpid(),
+			       std::string(BPFTIME_MODULE_NAME_LEN, 'x')
+				       .c_str(),
+			       0, false, 0) == -ENAMETOOLONG);
+	REQUIRE(std::holds_alternative<unused_handler>(
+		manager->get_handler(10)));
+	REQUIRE(std::holds_alternative<unused_handler>(
+		manager->get_handler(11)));
+
+	// The 1456-byte mangled CUTLASS kernel symbol spills and reads back.
+	const std::string long_func(1456, 'k');
+	REQUIRE(shm.add_kprobe(12, long_func.c_str(), 0, false, 0) == 12);
+	const auto &kp = std::get<kprobe_perf_event_data>(
+		std::get<bpf_perf_event_handler>(manager->get_handler(12))
+			.data);
+	REQUIRE(kp.long_name_idx >= 0);
+	REQUIRE(std::string(manager->get_long_name(kp.long_name_idx)) ==
+		long_func);
+
+	// Beyond the pool cell is rejected; closing the handler reuses the slot.
+	REQUIRE(shm.add_kprobe(14,
+			       std::string(BPFTIME_LONG_NAME_LEN, 'h')
+				       .c_str(),
+			       0, false, 0) == -ENAMETOOLONG);
+	shm.close_fd(12);
+	REQUIRE(shm.add_kprobe(12, long_func.c_str(), 0, false, 0) == 12);
 }

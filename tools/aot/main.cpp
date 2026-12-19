@@ -147,10 +147,10 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 			auto &prog = const_cast<bpf_prog_handler &>(*prog_ptr);
 			auto new_prog = bpftime_prog(prog.insns.data(),
 						     prog.insns.size(),
-						     prog.name.c_str());
-			auto result = compile_aot(new_prog, prog.name.c_str());
+						     prog.name);
+			auto result = compile_aot(new_prog, prog.name);
 			if (result.empty() ||
-			    !write_aot_object(output, prog.name.c_str(), result))
+			    !write_aot_object(output, prog.name, result))
 				return 1;
 			// update the aot_insns in share memory
 			prog.aot_insns.resize(result.size());

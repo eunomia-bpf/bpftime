@@ -15,7 +15,6 @@
 #include "spdlog/spdlog.h"
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
@@ -27,12 +26,6 @@
 namespace bpftime
 {
 template <bool Lru> class basic_hash_map_impl;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
-
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
 
 // bpf map handler
 // all map data will be put on shared memory, so it can be accessed by
@@ -44,7 +37,8 @@ class bpf_map_handler {
 	using map_refcount_t = std::atomic_uint32_t;
 	using map_refcount_ptr = boost::interprocess::offset_ptr<map_refcount_t>;
 	bpf_map_type type;
-	boost_shm_string name;
+	// Default-zeroed so a rejected over-long copy never leaves garbage.
+	char name[BPFTIME_HANDLER_NAME_LEN] = {};
 	bpf_map_handler(int id, const char *name,
 			boost::interprocess::managed_shared_memory &mem,
 			bpf_map_attr attr)
@@ -58,25 +52,23 @@ class bpf_map_handler {
 			uint32_t value_size, uint32_t max_ents, uint64_t flags,
 			const char *name,
 			boost::interprocess::managed_shared_memory &mem)
-		: type((bpf_map_type)type),
-		  name(char_allocator(mem.get_segment_manager())),
-		  map_impl_ptr(nullptr), max_entries(max_ents), flags(flags),
-		  key_size(key_size), value_size(value_size)
-
+		: type((bpf_map_type)type), map_impl_ptr(nullptr),
+		  max_entries(max_ents), flags(flags), key_size(key_size),
+		  value_size(value_size)
 	{
 		SPDLOG_DEBUG("Create map with type {}", type);
 		this->id = id;
-		this->name = name;
+		shm_copy_name(this->name, name);
 	}
 	bpf_map_handler(const bpf_map_handler &) = delete;
 	bpf_map_handler(bpf_map_handler &&other) noexcept
-		: attr(other.attr), type(other.type),
-		  name(std::move(other.name)), id(other.id),
+		: attr(other.attr), type(other.type), name{}, id(other.id),
 		  map_impl_ptr(other.map_impl_ptr),
 		  map_refcnt_ptr(other.map_refcnt_ptr),
 		  max_entries(other.max_entries), flags(other.flags),
 		  key_size(other.key_size), value_size(other.value_size)
 	{
+		shm_copy_name(name, other.name);
 		other.map_impl_ptr = nullptr;
 		other.map_refcnt_ptr = nullptr;
 	}
@@ -87,7 +79,7 @@ class bpf_map_handler {
 			return *this;
 		attr = other.attr;
 		type = other.type;
-		name = std::move(other.name);
+		shm_copy_name(name, other.name);
 		id = other.id;
 		map_impl_ptr = other.map_impl_ptr;
 		map_refcnt_ptr = other.map_refcnt_ptr;

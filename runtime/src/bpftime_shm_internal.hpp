@@ -610,6 +610,9 @@ public:
 	int bpf_map_get_next_key(int fd, const void *key, void *next_key,
 				 bool from_syscall) const;
 
+	// -1 when the name fits inline; otherwise a pool slot or negative errno.
+	int reserve_long_name(const char *name, std::size_t inline_cap);
+
 	// create an uprobe fd
 	int add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 		       bool retprobe, size_t ref_ctr_off);

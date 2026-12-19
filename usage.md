@@ -221,6 +221,14 @@ BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so ex
 
 The shared memory also contains the handler table. Its capacity can be set with `BPFTIME_MAX_FD_COUNT` (the default is 6144), and larger values require more shared memory before any maps or perf buffers are allocated. If startup reports insufficient shared memory, increase `BPFTIME_SHM_MEMORY_MB` or reduce `BPFTIME_MAX_FD_COUNT`. Allocation failures while creating a perf buffer are reported to the caller as `ENOMEM`.
 
+Handler names use fixed inline shared-memory buffers instead of heap-backed
+strings: map and program names hold up to 39 bytes, uprobe module paths up to
+159 bytes, and kprobe function names and custom attach arguments up to 127
+bytes. A longer kprobe name or attach argument, such as a mangled C++ kernel
+symbol, spills into a preallocated shared pool of 32 slots of 2047 bytes each,
+so long symbols keep attaching across processes. Names past their hard limit
+return `ENAMETOOLONG` rather than being truncated.
+
 ### Use fuzzy stack unwinding
 
 User stack collection uses Frida's accurate backtracer by default. For stripped

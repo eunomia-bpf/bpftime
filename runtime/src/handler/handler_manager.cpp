@@ -117,8 +117,13 @@ void handler_manager::clear_id_at(int fd, managed_shared_memory &memory)
 	if (auto *map_handler =
 		    std::get_if<bpf_map_handler>(&handlers[fd])) {
 		map_handler->map_free(memory);
-	} else if (std::holds_alternative<bpf_perf_event_handler>(
-			   handlers[fd])) {
+	} else if (auto *perf =
+		   std::get_if<bpf_perf_event_handler>(&handlers[fd])) {
+		if (auto *kp = std::get_if<kprobe_perf_event_data>(&perf->data))
+			release_long_name(kp->long_name_idx);
+		else if (auto *cd = std::get_if<custom_perf_event_data>(
+				 &perf->data))
+			release_long_name(cd->long_name_idx);
 		// Clean attached programs..
 		SPDLOG_DEBUG("Destroying perf event handler {}", fd);
 		for (size_t i = 0; i < handlers.size(); i++) {

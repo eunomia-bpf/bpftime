@@ -203,7 +203,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 			    impl_it->second.first != nullptr &&
 			    (last_missed == uprobe_data->_module_name ||
 			     !impl_it->second.first->is_module_mapped(
-				     uprobe_data->_module_name.c_str()))) {
+				     uprobe_data->_module_name))) {
 				last_missed = uprobe_data->_module_name;
 				continue;
 			}
@@ -279,7 +279,7 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 	} else if (const auto *perf_ev_handler =
 			   std::get_if<bpf_perf_event_handler>(&handler)) {
 		if (int err = instantiate_perf_event_handler_at(
-			    id, *perf_ev_handler);
+			    id, *perf_ev_handler, manager);
 		    err < 0) {
 			if (err != -ENOENT)
 				SPDLOG_ERROR(
@@ -356,7 +356,7 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 {
 	const ebpf_inst *insns = handler.insns.data();
 	size_t cnt = handler.insns.size();
-	const char *name = handler.name.c_str();
+	const char *name = handler.name;
 	auto prog = std::make_unique<bpftime_prog>(insns, cnt, name);
 	prog->set_prog_fd(id);
 	// Attach-impl-defined helpers (e.g. the CUDA/GPU helper group) must be
@@ -578,7 +578,8 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 	return 0;
 }
 int bpf_attach_ctx::instantiate_perf_event_handler_at(
-	int id, const bpf_perf_event_handler &perf_handler)
+	int id, const bpf_perf_event_handler &perf_handler,
+	const handler_manager *manager)
 {
 	SPDLOG_DEBUG("Instantiating perf event handler at {}, type {}", id,
 		     (int)perf_handler.type);
@@ -598,6 +599,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 		return -ENOENT;
 	}
 	auto &[attach_impl, private_data_gen] = itr->second;
+	// Inline names live in the handler; long names resolve via the pool.
 	int err = 0;
 	if (perf_handler.type ==
 		    (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
@@ -622,12 +624,22 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 		const auto *kp = std::get_if<kprobe_perf_event_data>(&perf_handler.data);
 		if (!kp)
 			return -EINVAL;
-		priv_data = private_data_gen(kp->func_name.c_str(), err);
+		const char *func_name = kp->long_name_idx >= 0 ?
+			manager->get_long_name(kp->long_name_idx) :
+			kp->func_name;
+		if (!func_name)
+			return -ENOENT;
+		priv_data = private_data_gen(func_name, err);
 	} else {
 		const auto *cd = std::get_if<custom_perf_event_data>(&perf_handler.data);
 		if (!cd)
 			return -EINVAL;
-		priv_data = private_data_gen(std::string(cd->attach_argument), err);
+		const char *attach_arg = cd->long_name_idx >= 0 ?
+			manager->get_long_name(cd->long_name_idx) :
+			cd->attach_argument;
+		if (!attach_arg)
+			return -ENOENT;
+		priv_data = private_data_gen(attach_arg, err);
 	}
 	if (err < 0) {
 		if (err != -ENOENT)

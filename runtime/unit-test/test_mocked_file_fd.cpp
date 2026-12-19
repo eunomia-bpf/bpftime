@@ -348,7 +348,7 @@ TEST_CASE("uprobe proc fd paths retain their backing file after close",
 	const auto &perf = std::get<bpftime::bpf_perf_event_handler>(
 		manager->get_handler(id));
 	const auto &uprobe = std::get<bpftime::uprobe_perf_event_data>(perf.data);
-	REQUIRE(std::string(uprobe._module_name.c_str()) == backing);
+	REQUIRE(std::string(uprobe._module_name) == backing);
 	REQUIRE(uprobe.pid == getpid());
 	REQUIRE(uprobe.offset == attr.config2);
 }
@@ -423,7 +423,7 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 			const auto &uprobe =
 				std::get<bpftime::uprobe_perf_event_data>(
 					perf.data);
-			const char *mod = uprobe._module_name.c_str();
+			const char *mod = uprobe._module_name;
 			(void)write(pipefd[1], mod, strlen(mod));
 		}
 		close(pipefd[1]);

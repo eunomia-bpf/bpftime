@@ -203,7 +203,7 @@ int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 	if (out_attr)
 		*out_attr = handler->attr;
 	if (out_name)
-		*out_name = handler->name.c_str();
+		*out_name = handler->name;
 	if (type)
 		*type = handler->type;
 	return 0;

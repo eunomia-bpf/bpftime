@@ -38,16 +38,16 @@ static inline void smp_store_release_u64(T *p, uint64_t v) noexcept
 
 bpf_perf_event_handler::bpf_perf_event_handler(
 	int type, const char *attach_arg,
-	boost::interprocess::managed_shared_memory &mem)
-	: type(type),
-	  data(custom_perf_event_data{
-		  .attach_argument = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+	boost::interprocess::managed_shared_memory &mem, int long_name_idx)
+	: type(type), data(custom_perf_event_data{})
 {
 	SPDLOG_DEBUG(
 		"Creating custom perf event handler: type={}, attach_arg={}",
 		type, attach_arg);
-	std::get<custom_perf_event_data>(data).attach_argument = attach_arg;
+	auto &cd = std::get<custom_perf_event_data>(data);
+	cd.long_name_idx = long_name_idx;
+	if (long_name_idx < 0)
+		shm_copy_name(cd.attach_argument, attach_arg);
 }
 
 // attach to replace or filter self define types
@@ -55,32 +55,26 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	bpf_event_type type, uint64_t offset, int pid, const char *module_name,
 	boost::interprocess::managed_shared_memory &mem, bool default_enabled)
 	: type((int)type), enabled(default_enabled),
-	  data(uprobe_perf_event_data{
-		  .offset = offset,
-		  .pid = pid,
-		  ._module_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+	  data(uprobe_perf_event_data{ .offset = offset, .pid = pid })
 {
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
+	shm_copy_name(std::get<uprobe_perf_event_data>(data)._module_name,
+		      module_name);
 }
 
 // create uprobe/uretprobe with new perf event attr
 bpf_perf_event_handler::bpf_perf_event_handler(
 	bool is_retprobe, uint64_t offset, int pid, const char *module_name,
 	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
-	: data(uprobe_perf_event_data{
-		  .offset = offset,
-		  .pid = pid,
-		  .ref_ctr_off = ref_ctr_off,
-		  ._module_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())) })
+	: data(uprobe_perf_event_data{ .offset = offset, .pid = pid,
+				      .ref_ctr_off = ref_ctr_off })
 {
 	if (is_retprobe) {
 		type = (int)bpf_event_type::BPF_TYPE_URETPROBE;
 	} else {
 		type = (int)bpf_event_type::BPF_TYPE_UPROBE;
 	}
-	std::get<uprobe_perf_event_data>(data)._module_name = module_name;
+	shm_copy_name(std::get<uprobe_perf_event_data>(data)._module_name,
+		      module_name);
 	SPDLOG_INFO(
 		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
 		module_name, offset);
@@ -88,14 +82,15 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 
 bpf_perf_event_handler::bpf_perf_event_handler(
 	bool is_retprobe, uint64_t addr, const char *func_name,
-	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
-	: data(kprobe_perf_event_data{
-		  .func_name = boost_shm_string(
-			  char_allocator(mem.get_segment_manager())),
-		  .addr = addr,
-		  .ref_ctr_off = ref_ctr_off })
+	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem,
+	int long_name_idx)
+	: data(kprobe_perf_event_data{ .addr = addr,
+				       .ref_ctr_off = ref_ctr_off })
 {
-	std::get<kprobe_perf_event_data>(data).func_name = func_name;
+	auto &kp = std::get<kprobe_perf_event_data>(data);
+	kp.long_name_idx = long_name_idx;
+	if (long_name_idx < 0)
+		shm_copy_name(kp.func_name, func_name);
 	if (is_retprobe) {
 		type = (int)bpf_event_type::BPF_TYPE_KRETPROBE;
 	} else {
