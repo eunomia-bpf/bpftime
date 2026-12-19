@@ -96,6 +96,8 @@ jobs:
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

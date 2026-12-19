@@ -3,8 +3,12 @@ WORKDIR /bpftime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libelf1 libelf-dev libssl-dev zlib1g-dev make cmake git libboost1.74-all-dev \
-        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates \
-        clang-16 llvm-16 llvm-16-dev
+        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates curl
+
+# no_std Rust runtime (runtime/ itself is the Rust crate): an offline static
+# archive with zero external crates, so the toolchain alone is sufficient.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH="${PATH}:/root/.cargo/bin"
 
 COPY . .
 

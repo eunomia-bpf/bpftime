@@ -1,0 +1,44 @@
+name: Rust toolchain
+description: Install a minimal stable Rust toolchain when cargo is missing
+
+inputs:
+  targets:
+    description: Extra rustup targets to install, space separated
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v cargo >/dev/null 2>&1; then
+          echo "cargo already available: $(command -v cargo)"
+          exit 0
+        fi
+        # Minimal container images (e.g. the bpftime base image) ship neither
+        # curl nor wget, so the rustup installer has no downloader. Add curl
+        # with the image's own package manager first.
+        if ! command -v curl >/dev/null 2>&1; then
+          SUDO=""
+          [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          if command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get update -y
+            $SUDO apt-get install -y --no-install-recommends curl ca-certificates
+          elif command -v dnf >/dev/null 2>&1; then
+            $SUDO dnf install -y curl
+          elif command -v yum >/dev/null 2>&1; then
+            $SUDO yum install -y curl
+          else
+            echo "No curl and no apt/dnf/yum package manager available" >&2
+            exit 1
+          fi
+        fi
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        if [ -n "${{ inputs.targets }}" ]; then
+          # shellcheck disable=SC2086
+          "$HOME/.cargo/bin/rustup" target add ${{ inputs.targets }}
+        fi

@@ -46,6 +46,8 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
 
       - name: Initialize required submodules
         run: |

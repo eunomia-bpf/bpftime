@@ -6,11 +6,8 @@
 #ifndef BPFTIME_BLOOM_FILTER_MAP_HPP
 #define BPFTIME_BLOOM_FILTER_MAP_HPP
 
-#include <algorithm>
-#include <bit>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include <bpf_map/map_common_def.hpp>
+#include <bpftime_runtime_rs.h>
 #include <cerrno>
 #include <cstdint>
 #include <ctime>
@@ -28,8 +25,10 @@ enum class BloomHashAlgorithm {
 	JHASH,
 };
 
-// Lock-free BPF_MAP_TYPE_BLOOM_FILTER using preallocated power-of-two bitset
-// and atomic release/acquire bit ops (matches kernel bloom_filter.c).
+// Lock-free BPF_MAP_TYPE_BLOOM_FILTER over a preallocated power-of-two bit
+// array. Hashing and the atomic bit operations live in the no_std Rust core;
+// this adapter keeps only the flat SHM allocation, the per-instance random
+// seed and the per-call descriptor.
 class bloom_filter_map_impl {
 	using byte_allocator = boost::interprocess::allocator<
 		uint8_t,
@@ -65,78 +64,14 @@ class bloom_filter_map_impl {
 		return 0x9e3779b9u;
 	}
 
-	static uint32_t jhash(const void *key, uint32_t len,
-			      uint32_t initval) noexcept
+	bpftime_rs_bloom_filter descriptor() const noexcept
 	{
-		const auto *k = static_cast<const uint8_t *>(key);
-		uint32_t a = 0xdeadbeefu + len + initval;
-		uint32_t b = a;
-		uint32_t c = a;
-		auto rot = [](uint32_t x, unsigned r) noexcept {
-			return (x << r) | (x >> (32 - r));
+		return bpftime_rs_bloom_filter{
+			_value_size, _nr_hashes, _hash_seed, _bit_array_mask,
+			static_cast<uint8_t>(_hash_algorithm ==
+					    BloomHashAlgorithm::JHASH),
+			const_cast<uint8_t *>(bit_array.data())
 		};
-		auto u32 = [](const uint8_t *p) noexcept -> uint32_t {
-			return static_cast<uint32_t>(p[0]) |
-			       (static_cast<uint32_t>(p[1]) << 8) |
-			       (static_cast<uint32_t>(p[2]) << 16) |
-			       (static_cast<uint32_t>(p[3]) << 24);
-		};
-		while (len > 12) {
-			a += u32(k);
-			b += u32(k + 4);
-			c += u32(k + 8);
-			a -= c; a ^= rot(c, 4);  c += b;
-			b -= a; b ^= rot(a, 6);  a += c;
-			c -= b; c ^= rot(b, 8);  b += a;
-			a -= c; a ^= rot(c, 16); c += b;
-			b -= a; b ^= rot(a, 19); a += c;
-			c -= b; c ^= rot(b, 4);  b += a;
-			len -= 12;
-			k += 12;
-		}
-		switch (len) {
-		case 12: c += static_cast<uint32_t>(k[11]) << 24; [[fallthrough]];
-		case 11: c += static_cast<uint32_t>(k[10]) << 16; [[fallthrough]];
-		case 10: c += static_cast<uint32_t>(k[9]) << 8;   [[fallthrough]];
-		case 9:  c += k[8];                               [[fallthrough]];
-		case 8:  b += static_cast<uint32_t>(k[7]) << 24;  [[fallthrough]];
-		case 7:  b += static_cast<uint32_t>(k[6]) << 16;  [[fallthrough]];
-		case 6:  b += static_cast<uint32_t>(k[5]) << 8;   [[fallthrough]];
-		case 5:  b += k[4];                               [[fallthrough]];
-		case 4:  a += static_cast<uint32_t>(k[3]) << 24;  [[fallthrough]];
-		case 3:  a += static_cast<uint32_t>(k[2]) << 16;  [[fallthrough]];
-		case 2:  a += static_cast<uint32_t>(k[1]) << 8;   [[fallthrough]];
-		case 1:  a += k[0]; break;
-		case 0:  return c;
-		}
-		c ^= b; c -= rot(b, 14);
-		a ^= c; a -= rot(c, 11);
-		b ^= a; b -= rot(a, 25);
-		c ^= b; c -= rot(b, 16);
-		a ^= c; a -= rot(c, 4);
-		b ^= a; b -= rot(a, 14);
-		c ^= b; c -= rot(b, 24);
-		return c;
-	}
-
-	uint32_t hash_value(const void *value, uint32_t hash_index) const noexcept
-	{
-		uint32_t hash;
-		if (_hash_algorithm == BloomHashAlgorithm::JHASH) {
-			hash = jhash(value, _value_size,
-				     _hash_seed + hash_index);
-		} else {
-			hash = _hash_seed + hash_index * 0x9e3779b9u;
-			const auto *data = static_cast<const uint8_t *>(value);
-			for (unsigned int i = 0; i < _value_size; ++i)
-				hash = ((hash << 5) + hash) + data[i];
-			hash ^= hash >> 16;
-			hash *= 0x85ebca6bu;
-			hash ^= hash >> 13;
-			hash *= 0xc2b2ae35u;
-			hash ^= hash >> 16;
-		}
-		return hash & _bit_array_mask;
 	}
 
     public:
@@ -152,12 +87,17 @@ class bloom_filter_map_impl {
 		  _hash_seed(generate_random_seed()),
 		  bit_array(byte_allocator(memory.get_segment_manager()))
 	{
-		size_t bits = std::clamp<size_t>(
-			(static_cast<size_t>(max_entries) * _nr_hashes * 7) / 5,
-			64, size_t{ 1 } << 31);
-		bits = std::bit_ceil(bits);
+		uint64_t bits =
+			bpftime_rs_bloom_bits_needed(max_entries, nr_hashes);
 		_bit_array_mask = static_cast<uint32_t>(bits - 1);
-		bit_array.resize((bits + 7) / 8, 0);
+		bit_array.resize(static_cast<size_t>((bits + 7) / 8), 0);
+		auto h = descriptor();
+		bpftime_rs_bloom_init(
+			&h, value_size, nr_hashes, _hash_seed,
+			_bit_array_mask,
+			static_cast<uint8_t>(
+				hash_algorithm == BloomHashAlgorithm::JHASH),
+			bit_array.data());
 	}
 
 	~bloom_filter_map_impl() = default;
@@ -183,28 +123,18 @@ class bloom_filter_map_impl {
 	{
 		if (value == nullptr || flags != 0 /* BPF_ANY */)
 			return -EINVAL;
-		for (unsigned int i = 0; i < _nr_hashes; ++i) {
-			const uint32_t idx = hash_value(value, i);
-			__atomic_fetch_or(
-				&bit_array[idx >> 3],
-				static_cast<uint8_t>(1U << (idx & 7)),
-				__ATOMIC_RELEASE);
-		}
-		return 0;
+		auto h = descriptor();
+		return long(bpftime_rs_bloom_push(
+			&h, static_cast<const uint8_t *>(value), flags));
 	}
 
 	long map_peek_elem(void *value) const
 	{
 		if (value == nullptr)
 			return -EINVAL;
-		for (unsigned int i = 0; i < _nr_hashes; ++i) {
-			const uint32_t idx = hash_value(value, i);
-			const uint8_t byte = __atomic_load_n(
-				&bit_array[idx >> 3], __ATOMIC_ACQUIRE);
-			if ((byte & static_cast<uint8_t>(1U << (idx & 7))) == 0)
-				return -ENOENT;
-		}
-		return 0;
+		auto h = descriptor();
+		return long(bpftime_rs_bloom_peek(
+			&h, static_cast<const uint8_t *>(value)));
 	}
 
 	unsigned int get_value_size() const noexcept { return _value_size; }

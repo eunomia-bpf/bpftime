@@ -60,6 +60,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -99,6 +101,8 @@ jobs:
       options: --privileged
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -267,6 +271,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust-toolchain
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
