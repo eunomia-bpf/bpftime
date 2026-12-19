@@ -144,7 +144,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         syscall_server/test_prog_test_run.cpp)
     target_link_options(bpftime_runtime_tests PRIVATE
         # Runtime unit tests require BPFTIME_BUILD_WITH_LIBBPF.
-        -Wl,--wrap=btf__parse_raw
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
 endif()
 

@@ -8,6 +8,9 @@
 #include "handler/handler_manager.hpp"
 #if defined(__x86_64__) || defined(__aarch64__)
 #include "synthetic_kallsyms.hpp"
+#include "bpftime_thread_ctx.hpp"
+#include <bpf/btf.h>
+#include <bpf/libbpf.h>
 #endif
 #include "syscall_context.hpp"
 #include "syscall_server_utils.hpp"
@@ -256,10 +259,17 @@ TEST_CASE("explicit BTF and kallsyms overrides redirect without copies",
 		"/sys/kernel/btf/vmlinux");
 	REQUIRE(btf.has_value());
 	REQUIRE(*btf == btf_template);
-	// An empty value means "unset": no redirect, no generated copy.
+	// An empty value means "unset". Without an override the path is only
+	// redirected when the host BTF is unreadable, where the generator
+	// serves the aligned synthetic fallback; a readable host file passes
+	// through untouched.
 	setenv("BPFTIME_BTF_PATH", "", 1);
-	REQUIRE_FALSE(bpftime::resolve_redirected_path(
-		"/sys/kernel/btf/vmlinux").has_value());
+	auto fallback =
+		bpftime::resolve_redirected_path("/sys/kernel/btf/vmlinux");
+	if (access("/sys/kernel/btf/vmlinux", R_OK) == 0)
+		REQUIRE_FALSE(fallback.has_value());
+	else
+		REQUIRE(fallback.has_value());
 
 	char kallsyms_template[] = "/tmp/bpftime-kallsyms-override-XXXXXX";
 	int kallsyms_fd = mkstemp(kallsyms_template);
@@ -278,6 +288,93 @@ TEST_CASE("explicit BTF and kallsyms overrides redirect without copies",
 	if (without_override)
 		REQUIRE(*without_override != kallsyms_template);
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("Synthetic vmlinux BTF matches the fixed task struct layout",
+	  "[syscall-server][mock-file][synthetic-fs]")
+{
+	std::string blob = bpftime::emit_synthetic_vmlinux_btf();
+	char synth_path[] = "/tmp/bpftime-synth-btf-XXXXXX";
+	int fd = mkstemp(synth_path);
+	REQUIRE(fd >= 0);
+	BOOST_SCOPE_EXIT_ALL(&)
+	{
+		unlink(synth_path);
+	};
+	REQUIRE(write(fd, blob.data(), blob.size()) ==
+		static_cast<ssize_t>(blob.size()));
+	REQUIRE(close(fd) == 0);
+	struct btf *btf = btf__parse_raw(synth_path);
+	REQUIRE(libbpf_get_error(btf) == 0);
+	using task = bpftime::bpftime_task_struct;
+	const int tid =
+		btf__find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
+	REQUIRE(tid > 0);
+	REQUIRE(btf__resolve_size(btf, tid) == (int)sizeof(task));
+	auto member = [&](int id, const char *name, int *to = nullptr) -> long {
+		const auto *t = btf__type_by_id(btf, id);
+		const auto *m = reinterpret_cast<const btf_member *>(t + 1);
+		for (uint32_t i = 0; i < BTF_INFO_VLEN(t->info); ++i)
+			if (!strcmp(btf__name_by_offset(btf, m[i].name_off),
+				    name)) {
+				if (to != nullptr)
+					*to = btf__resolve_type(btf, m[i].type);
+				return m[i].offset / 8;
+			}
+		return -1;
+	};
+	const struct {
+		const char *name;
+		long off;
+	} flat[] = { { "pid", offsetof(task, pid) },
+		     { "tgid", offsetof(task, tgid) },
+		     { "__state", offsetof(task, state) },
+		     { "nvcsw", offsetof(task, nvcsw) },
+		     { "nivcsw", offsetof(task, nivcsw) },
+		     { "comm", offsetof(task, comm) } };
+	for (const auto &f : flat)
+		REQUIRE(member(tid, f.name) == f.off);
+	int ct = 0, st = 0, tt = 0;
+	(void)member(tid, "comm", &ct);
+	REQUIRE(btf__resolve_size(btf, ct) == (int)sizeof(task::comm));
+	REQUIRE(member(tid, "se", &st) == offsetof(task, sum_exec_runtime));
+	REQUIRE(member(st, "sum_exec_runtime") == 0);
+	REQUIRE(member(tid, "thread", &tt) == offsetof(task, tpbase));
+#if defined(__x86_64__)
+	REQUIRE(member(tt, "fsbase") == 0);
+#else
+	REQUIRE(member(tt, "uw", &ct) == 0);
+	REQUIRE(member(ct, "tp_value") == 0);
+#endif
+	REQUIRE(btf__find_by_name_kind(btf, "bpf_iter__task", BTF_KIND_STRUCT) >
+		0);
+	btf__free(btf);
+}
+
+TEST_CASE("vmlinux BTF passes through when readable, synthetic only when absent",
+	  "[syscall-server][mock-file][synthetic-fs]")
+{
+	unsetenv("BPFTIME_BTF_PATH");
+	// The server's pass-through-vs-synthetic choice is the exact same
+	// resolved decision the runtime writes its task bytes against.
+	const bool use_host =
+		bpftime::bpftime_resolve_current_task_btf_layout().use_host_btf;
+	auto resolved =
+		bpftime::resolve_redirected_path("/sys/kernel/btf/vmlinux");
+	if (access("/sys/kernel/btf/vmlinux", R_OK) == 0) {
+		REQUIRE(use_host);
+		REQUIRE_FALSE(resolved.has_value());
+	} else {
+		REQUIRE_FALSE(use_host);
+		REQUIRE(resolved.has_value());
+		struct btf *btf = btf__parse_raw(resolved->c_str());
+		REQUIRE(libbpf_get_error(btf) == 0);
+		REQUIRE(btf__find_by_name_kind(btf, "task_struct",
+					       BTF_KIND_STRUCT) > 0);
+		btf__free(btf);
+	}
+}
+#endif
 
 TEST_CASE("synthetic fs private directory is removed at normal exit",
 	  "[syscall-server][mock-file][synthetic-fs]")

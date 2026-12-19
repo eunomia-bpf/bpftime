@@ -65,6 +65,7 @@ set(sources
   src/bpftime_config.cpp
   src/ufunc.cpp
   src/bpf_helper.cpp
+  src/bpftime_thread_ctx.cpp
   src/platform_utils.cpp
 
   src/bpf_map/userspace/array_map.cpp

@@ -25,6 +25,11 @@ int start_up(syscall_context &ctx);
 // Returns nullopt when the virtual path must be served by the real file.
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// Fallback vmlinux BTF whose task_struct matches bpftime_task_struct. Served
+// for /sys/kernel/btf/vmlinux only while the host exposes no readable BTF.
+std::string emit_synthetic_vmlinux_btf();
+#endif
 // Resolve a virtual synthetic path to a real host file path the caller can
 // open/stat directly. Explicit BPFTIME_KALLSYMS_PATH/BPFTIME_BTF_PATH
 // overrides are returned as-is; generated files are materialized once into a
