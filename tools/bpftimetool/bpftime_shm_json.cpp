@@ -77,38 +77,6 @@ const char *perf_data_type(bpf_event_type t)
 	return nullptr;
 }
 
-json bpf_map_attr_to_json(const bpf_map_attr &attr)
-{
-	json j;
-	visit_map_attr(attr, [&](const char *k, const auto &v, bool) {
-		j[k] = v;
-		return true;
-	});
-	return j;
-}
-
-json bpf_perf_event_handler_attr_to_json(const bpf_perf_event_handler &handler)
-{
-	// data_type names the stored variant, not handler.type: a uprobe-replace
-	// handler (BPF_TYPE_UREPLACE) also holds uprobe_perf_event_data.
-	json j{ { "type", handler.type } };
-	if (const auto *d = std::get_if<uprobe_perf_event_data>(&handler.data)) {
-		j.update({ { "data_type", "uprobe_perf_event_data" },
-			   { "offset", d->offset }, { "pid", d->pid },
-			   { "ref_ctr_off", d->ref_ctr_off },
-			   { "_module_name", d->_module_name } });
-	} else if (const auto *d =
-			   std::get_if<tracepoint_perf_event_data>(&handler.data)) {
-		j.update({ { "data_type", "tracepoint_perf_event_data" },
-			   { "pid", d->pid }, { "tracepoint_id", d->tracepoint_id } });
-	} else if (auto *d = handler.try_get_software_perf_data()) {
-		j.update({ { "data_type", "software_perf_event_shared_ptr" },
-			   { "cpu", d->cpu }, { "config", d->config },
-			   { "sample_type", d->sample_type } });
-	}
-	return j;
-}
-
 // JSON is a portable definition graph, not a live-memory checkpoint; callers
 // must quiesce the registry until the import completes.
 struct parse_error {
@@ -597,15 +565,35 @@ bool export_handler(size_t i, const handler_variant &handler, json &out)
 	}
 	if (const auto *m = std::get_if<bpf_map_handler>(&handler)) {
 		SPDLOG_INFO("bpf_map_handler name={} found at {}", m->name.c_str(), i);
+		json attr;
+		visit_map_attr(m->attr, [&](const char *k, const auto &v, bool) {
+			attr[k] = v;
+			return true;
+		});
 		out = { { "type", "bpf_map_handler" },
-			{ "name", m->name.c_str() },
-			{ "attr", bpf_map_attr_to_json(m->attr) } };
+			{ "name", m->name.c_str() }, { "attr", std::move(attr) } };
 		return true;
 	}
 	if (const auto *pe = std::get_if<bpf_perf_event_handler>(&handler)) {
+		// data_type names the stored variant, not handler.type: a uprobe-replace
+		// handler (BPF_TYPE_UREPLACE) also holds uprobe_perf_event_data.
+		json attr{ { "type", pe->type } };
+		if (const auto *d = std::get_if<uprobe_perf_event_data>(&pe->data)) {
+			attr.update({ { "data_type", "uprobe_perf_event_data" },
+				      { "offset", d->offset }, { "pid", d->pid },
+				      { "ref_ctr_off", d->ref_ctr_off },
+				      { "_module_name", d->_module_name } });
+		} else if (const auto *d =
+				   std::get_if<tracepoint_perf_event_data>(&pe->data)) {
+			attr.update({ { "data_type", "tracepoint_perf_event_data" },
+				      { "pid", d->pid }, { "tracepoint_id", d->tracepoint_id } });
+		} else if (const auto *d = pe->try_get_software_perf_data()) {
+			attr.update({ { "data_type", "software_perf_event_shared_ptr" },
+				      { "cpu", d->cpu }, { "config", d->config },
+				      { "sample_type", d->sample_type } });
+		}
 		out = { { "type", "bpf_perf_event_handler" },
-			{ "attr", bpf_perf_event_handler_attr_to_json(*pe) },
-			{ "enabled", pe->enabled } };
+			{ "attr", std::move(attr) }, { "enabled", pe->enabled } };
 		SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
 		return true;
 	}
