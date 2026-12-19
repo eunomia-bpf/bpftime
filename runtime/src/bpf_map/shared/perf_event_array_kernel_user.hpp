@@ -5,7 +5,7 @@
  */
 #ifndef _BPFTIME_PERF_EVENT_ARRAY_KERNEL_USER
 #define _BPFTIME_PERF_EVENT_ARRAY_KERNEL_USER
-#include "bpftime_flat_shm.hpp"
+#include "bpftime_shm_safe.hpp"
 #if __linux__
 #include <linux/perf_event.h>
 #endif
@@ -92,14 +92,16 @@ class perf_event_array_kernel_user_impl {
 	uint32_t max_ent;
 	int kernel_perf_id;
 	int user_rb_id = -1;
-	int pfd = -1;
-	int transporter_prog_fd = -1;
+	shm_map_slot local_slot_;
+
     public:
 	const static bool should_lock = false;
-	perf_event_array_kernel_user_impl(
-		managed_shared_memory &memory,
-		uint32_t key_size, uint32_t value_size, uint32_t max_entries,
-		int kernel_perf_id);
+	perf_event_array_kernel_user_impl(const shm_init_ctx &ctx,
+					  shm_map_slot local_slot,
+					  uint32_t key_size,
+					  uint32_t value_size,
+					  uint32_t max_entries,
+					  int kernel_perf_id);
 	~perf_event_array_kernel_user_impl();
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);

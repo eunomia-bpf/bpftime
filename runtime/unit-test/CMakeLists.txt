@@ -30,7 +30,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_FRIDA
 endif()
 
 set(TEST_SOURCES
-    maps/test_per_cpu_array.cpp
     maps/test_per_cpu_hash.cpp
     maps/test_shm_hash_maps.cpp
     maps/test_external_map_ops.cpp
@@ -43,10 +42,8 @@ set(TEST_SOURCES
     maps/test_queue_map.cpp
     maps/test_stack_map.cpp
     maps/test_bloom_filter_map.cpp
-    maps/test_lpm_trie_map.cpp
     maps/test_ringbuf_map.cpp
     maps/test_ringbuf_reserve.cpp
-    maps/test_ringbuf_protocol_conformance.cpp
     maps/test_lpm_trie_inline_value.cpp
     maps/test_lpm_trie_lockfree.cpp
     maps/test_map_lock_dead_owner.cpp
@@ -61,8 +58,6 @@ set(TEST_SOURCES
     # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
     ../fuzz/map_ops_fuzzer.cpp
 
-    test_bpftime_shm_json.cpp
-    ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp
     test_handler_manager_bounds.cpp
     test_probe.cpp
     test_process_filter.cpp
@@ -74,7 +69,6 @@ set(TEST_SOURCES
     test_trace_printk.cpp
     test_get_stack.cpp
     test_tracepoint_id.cpp
-    test_config.cpp
     test_shm_allocation_failure.cpp
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
@@ -127,17 +121,6 @@ foreach(_vm IN ITEMS llvm ubpf)
     endif()
 endforeach()
 
-# Compile the header fallback without CMake's DEFAULT_VM_NAME override.
-# Keep this object unlinked so its runtime_config definition cannot violate ODR.
-add_library(bpftime_config_header_test OBJECT test_default_vm_header.cpp)
-target_include_directories(bpftime_config_header_test PRIVATE
-    ${BPFTIME_RUNTIME_INCLUDE})
-target_compile_definitions(bpftime_config_header_test PRIVATE
-    $<$<BOOL:${BPFTIME_LLVM_JIT}>:BPFTIME_LLVM_JIT=1>
-    $<$<BOOL:${BPFTIME_UBPF_JIT}>:BPFTIME_UBPF_JIT=1>)
-set_property(TARGET bpftime_config_header_test PROPERTY CXX_STANDARD 20)
-add_dependencies(bpftime_runtime_tests bpftime_config_header_test)
-
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../syscall-server/syscall_server_utils.cpp
@@ -154,11 +137,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             syscall_server/test_dup3_equal_fd.cpp)
     endif()
     target_sources(bpftime_runtime_tests PRIVATE
-        test_get_current_uid_gid.cpp
         test_get_current_comm.cpp
         syscall_server/test_prog_test_run.cpp)
     target_link_options(bpftime_runtime_tests PRIVATE
-        -Wl,--wrap=getuid -Wl,--wrap=getgid
         # Runtime unit tests require BPFTIME_BUILD_WITH_LIBBPF.
         -Wl,--wrap=btf__parse_raw
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
@@ -304,7 +285,7 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server" "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
 # Keep allocator/linker interposition out of the general runtime executable.

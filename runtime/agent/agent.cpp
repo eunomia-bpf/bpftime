@@ -36,7 +36,9 @@ typedef int gboolean;
 #endif
 #include <cstdint>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
+#include <sys/mman.h>
 #ifdef __linux__
 #include <sys/socket.h>
 #include <sys/un.h>

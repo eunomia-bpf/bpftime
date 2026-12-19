@@ -239,3 +239,50 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	REQUIRE(seqs.back() == 19);
 }
 #endif
+
+TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
+	  "[ringbuf_map][conformance]")
+{
+	const std::string name =
+		"RingbufDiscardBusy-" + std::to_string(getpid());
+	shm_remove remover(name.c_str());
+	bpftime::managed_shared_memory shm(
+		bpftime::create_only, name.c_str(), 1 << 20);
+	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
+	auto *rb = map.get_ringbuf();
+	struct item {
+		uint64_t tag;
+		size_t len;
+	};
+	auto fetch_cb = +[](void *ctx, void *data, size_t len) -> int {
+		uint64_t tag = 0;
+		if (len >= sizeof(tag))
+			std::memcpy(&tag, data, sizeof(tag));
+		static_cast<std::vector<item> *>(ctx)->push_back({ tag, len });
+		return 0;
+	};
+
+	void *a = rb->reserve(16, MAP_FD);
+	void *discarded = rb->reserve(24, MAP_FD);
+	void *pending = rb->reserve(16, MAP_FD);
+	void *behind = rb->reserve(12, MAP_FD);
+	REQUIRE((a && discarded && pending && behind));
+	uint64_t t1 = 0x11, t2 = 0x22, t3 = 0x33;
+	std::memcpy(a, &t1, sizeof(t1));
+	std::memcpy(behind, &t3, sizeof(t3));
+	rb->submit(a, false);
+	rb->submit(discarded, true); // discarded
+	rb->submit(behind, false);   // committed behind BUSY pending
+
+	std::vector<item> got;
+	REQUIRE(rb->fetch_data(fetch_cb, &got) == 1);
+	REQUIRE((got.size() == 1 && got[0].tag == 0x11 && got[0].len == 16));
+	// Consumer must not cross BUSY pending to reach behind.
+	REQUIRE(rb->fetch_data(fetch_cb, &got) == 0);
+	std::memcpy(pending, &t2, sizeof(t2));
+	rb->submit(pending, false);
+	REQUIRE(rb->fetch_data(fetch_cb, &got) == 2);
+	REQUIRE((got.size() == 3 && got[1].tag == 0x22 && got[2].tag == 0x33 &&
+		 got[2].len == 12));
+	REQUIRE_FALSE(rb->has_data());
+}

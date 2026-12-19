@@ -7,7 +7,12 @@
 #define _BPFTIME_SHM_SAFE_HPP
 
 #include "bpftime_flat_shm.hpp"
+#include "bpftime_config.hpp"
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -232,6 +237,116 @@ class shm_init_ctx {
 
     private:
 	segment_manager_t *sm_;
+};
+
+// Index of a shared-memory handler/map slot (bpf_map_handler::id). It is the
+// direct, process-independent key for per-process OS handle tables: the same
+// map occupies the same handler slot in every process that maps the segment.
+using shm_map_slot = uint32_t;
+
+// Process-local, trivially destructible .bss slot table holding the OS handles
+// (map_fd, pfd, transporter_prog_fd, mmap_ptr) that must not live in shared
+// memory. The array is indexed directly by the handler slot, so every
+// operation is one O(1) indexed access: no hashing, no open addressing, no
+// linear probe, no duplicate scan, no lock, no heap allocation, no exception,
+// and no host errno write.
+//
+// Each ready slot records the identity (the map's kernel_map_id) of the map
+// that populated it. Handler slots are recycled after a map is destroyed, and
+// eviction only runs in the destroying process, so another process may still
+// hold a ready slot for a recycled index. A ready hit whose identity differs
+// from the expected map therefore fails open with -ESTALE instead of silently
+// using the previous occupant's fd or mmap. BUSY only exists while one thread
+// runs the initializer; a process forked in that window inherits BUSY and
+// fails open with -EBUSY instead of blocking.
+template <typename Payload, std::size_t Capacity = DEFAULT_MAX_FD_COUNT>
+class process_local_slot_table {
+	static_assert(std::is_trivially_destructible_v<Payload>);
+
+	struct slot {
+		std::atomic<uint32_t> state{ kEmpty };
+		uint32_t ident = 0;
+		Payload payload{};
+	};
+	std::array<slot, Capacity> slots_{};
+
+	static constexpr uint32_t kEmpty = 0;
+	static constexpr uint32_t kBusy = 1;
+	static constexpr uint32_t kReady = 2;
+
+    public:
+	constexpr process_local_slot_table() noexcept = default;
+
+	// Returns the cached payload for a ready slot whose identity matches
+	// expected_ident; a recycled (stale) or not-yet-ready slot yields
+	// nullptr so the caller fails open.
+	Payload *find(shm_map_slot idx, uint32_t expected_ident) noexcept
+	{
+		if (idx >= Capacity) [[unlikely]]
+			return nullptr;
+		slot &s = slots_[idx];
+		if (s.state.load(std::memory_order_acquire) != kReady ||
+		    s.ident != expected_ident)
+			return nullptr;
+		return &s.payload;
+	}
+
+	template <typename InitFn>
+	Payload *get_or_init(shm_map_slot idx, uint32_t expected_ident,
+			     InitFn &&init_fn, int *err_out = nullptr) noexcept
+	{
+		static_assert(std::is_nothrow_invocable_r_v<int, InitFn,
+							     Payload &>);
+		auto fail = [err_out](int rc) noexcept -> Payload * {
+			if (err_out)
+				*err_out = rc;
+			return nullptr;
+		};
+		if (idx >= Capacity) [[unlikely]]
+			return fail(-ENOSPC);
+		slot &s = slots_[idx];
+		const uint32_t state =
+			s.state.load(std::memory_order_acquire);
+		if (state == kReady) [[likely]]
+			return s.ident == expected_ident ? &s.payload :
+							   fail(-ESTALE);
+		if (state == kBusy) [[unlikely]]
+			return fail(-EBUSY);
+		uint32_t expected = kEmpty;
+		if (!s.state.compare_exchange_strong(
+			    expected, kBusy, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			if (expected == kReady)
+				return s.ident == expected_ident ?
+					       &s.payload :
+					       fail(-ESTALE);
+			return fail(-EBUSY);
+		}
+		Payload tmp{};
+		if (const int rc = init_fn(tmp); rc != 0) {
+			s.state.store(kEmpty, std::memory_order_release);
+			return fail(rc < 0 ? rc : -ENOMEM);
+		}
+		s.payload = tmp;
+		s.ident = expected_ident;
+		s.state.store(kReady, std::memory_order_release);
+		return &s.payload;
+	}
+
+	template <typename CleanupFn>
+	void evict(shm_map_slot idx, CleanupFn &&cleanup_fn) noexcept
+	{
+		static_assert(std::is_nothrow_invocable_v<CleanupFn,
+							   Payload &>);
+		if (idx >= Capacity)
+			return;
+		slot &s = slots_[idx];
+		if (s.state.exchange(kEmpty, std::memory_order_acq_rel) ==
+		    kReady)
+			cleanup_fn(s.payload);
+		s.ident = 0;
+		s.payload = Payload{};
+	}
 };
 
 } // namespace bpftime
