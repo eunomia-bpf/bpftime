@@ -939,11 +939,10 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 
 #ifdef __APPLE__
 // Darwin has no __libc_start_main; dyld runs this constructor. It stays inert
-// without a SHM session: one stack-only, errno-preserving access() of the
+// without a SHM session: one stack-only, access() of the
 // Boost.Interprocess path, no heap, thread or lock.
 static bool darwin_shm_ready() noexcept
 {
-	const int saved_errno = errno;
 	char path[320];
 	const char *name = get_global_shm_name();
 	bool ready = false;
@@ -953,7 +952,6 @@ static bool darwin_shm_ready() noexcept
 		ready = n > 0 && static_cast<size_t>(n) < sizeof(path) &&
 			access(path, F_OK) == 0;
 	}
-	errno = saved_errno;
 	return ready;
 }
 
