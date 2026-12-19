@@ -1,6 +1,7 @@
 #include "spdlog/spdlog.h"
 #include "syscall_trace_attach_private_data.hpp"
 #include <cerrno>
+#include <array>
 #include <iterator>
 #include <optional>
 #include <syscall_trace_attach_impl.hpp>
@@ -123,9 +124,51 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	if (!callback_scope.entered())
 		return orig_syscall(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
 				    user_ip, user_sp, user_bp);
+	// Raw tracepoint callback: builds a stack-local pt_regs snapshot and
+	// passes the raw ABI (pt_regs pointer, entry nr or exit value).
+	auto run_raw = [&](syscall_trace_attach_entry *prog, int64_t value,
+			   bool exiting) noexcept {
+#if defined(__x86_64__) || defined(__aarch64__)
+		pt_regs regs = {};
+#if defined(__x86_64__)
+		regs.di = arg1;
+		regs.si = arg2;
+		regs.dx = arg3;
+		regs.r10 = arg4;
+		regs.r8 = arg5;
+		regs.r9 = arg6;
+		regs.orig_ax = sys_nr;
+		regs.ax = exiting ? value : -ENOSYS;
+		regs.ip = user_ip;
+		regs.sp = user_sp;
+		regs.bp = user_bp;
+		regs.cs = 0x33;
+		regs.ss = 0x2b;
+#else
+		regs.regs[0] = exiting ? value : arg1;
+		regs.regs[1] = arg2;
+		regs.regs[2] = arg3;
+		regs.regs[3] = arg4;
+		regs.regs[4] = arg5;
+		regs.regs[5] = arg6;
+		regs.regs[29] = user_bp;
+		regs.sp = user_sp;
+		regs.pc = user_ip;
+#endif
+		std::array<uint64_t, 2> args{
+			reinterpret_cast<uintptr_t>(&regs), (uint64_t)value
+		};
+		uint64_t result = 0;
+		prog->cb(args.data(), sizeof(args), &result);
+#endif
+	};
 // Exit syscall may cause bugs since it's not return to userspace
 #ifdef __linux__
 	if (sys_nr == __NR_exit_group || sys_nr == __NR_exit) {
+		for (auto *prog : global_enter_callbacks)
+			if (prog->attach_type ==
+			    ATTACH_SYSCALL_RAW_TRACEPOINT)
+				run_raw(prog, sys_nr, false);
 		if (run_process_exit)
 			run_process_callbacks(process_exit_callbacks);
 		return orig_syscall(sys_nr, arg1, arg2, arg3, arg4, arg5, arg6,
@@ -164,7 +207,10 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	};
 	auto run_enter_callbacks = [&](const auto &callbacks) noexcept {
 		for (auto prog : callbacks) {
-			if (prog->attach_type == ATTACH_SYSCALL_TRACE) {
+			if (prog->attach_type ==
+			    ATTACH_SYSCALL_RAW_TRACEPOINT) {
+				run_raw(prog, sys_nr, false);
+			} else if (prog->attach_type == ATTACH_SYSCALL_TRACE) {
 				trace_event_raw_sys_enter ctx = {};
 				ctx.id = sys_nr;
 				ctx.args[0] = arg1;
@@ -261,7 +307,10 @@ int64_t syscall_trace_attach_impl::dispatch_syscall(int64_t sys_nr,
 	auto run_exit_callbacks = [&](const auto &callbacks,
 				      int64_t ret) noexcept {
 		for (auto prog : callbacks) {
-			if (prog->attach_type == ATTACH_SYSCALL_TRACE) {
+			if (prog->attach_type ==
+			    ATTACH_SYSCALL_RAW_TRACEPOINT) {
+				run_raw(prog, ret, true);
+			} else if (prog->attach_type == ATTACH_SYSCALL_TRACE) {
 				trace_event_raw_sys_exit ctx = {};
 				ctx.id = sys_nr;
 				ctx.ret = ret;
@@ -370,7 +419,8 @@ int syscall_trace_attach_impl::create_attach_with_ebpf_callback(
 {
 	if (attach_type != ATTACH_SYSCALL_TRACE &&
 	    attach_type != ATTACH_SYSCALL_KPROBE &&
-	    attach_type != ATTACH_SYSCALL_KRETPROBE) {
+	    attach_type != ATTACH_SYSCALL_KRETPROBE &&
+	    attach_type != ATTACH_SYSCALL_RAW_TRACEPOINT) {
 		SPDLOG_ERROR(
 			"Unsupported attach type {} by syscall trace attach impl",
 			attach_type);
@@ -394,7 +444,7 @@ int syscall_trace_attach_impl::create_attach_with_ebpf_callback(
 	    attach_type != ATTACH_SYSCALL_TRACE)
 		return -ENOTSUP;
 	bool is_enter = attach_type == ATTACH_SYSCALL_KPROBE ||
-			(attach_type == ATTACH_SYSCALL_TRACE &&
+			(attach_type != ATTACH_SYSCALL_KRETPROBE &&
 			 priv_data->is_enter);
 	auto ent_ptr = std::make_unique<syscall_trace_attach_entry>(
 		syscall_trace_attach_entry{

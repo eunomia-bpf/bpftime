@@ -56,4 +56,14 @@ attacher.detach_by_id(attach_id);
 
 This implementation is designed to work with the Text Segment Transformer, which modifies the executable code of a process to intercept syscalls at runtime.
 
-The syscall tracing implementation receives syscall events from the transformer and dispatches them to the registered eBPF programs. 
+The syscall tracing implementation receives syscall events from the transformer and dispatches them to the registered eBPF programs.
+
+## Raw syscall tracepoints
+
+In userspace mode `BPF_RAW_TRACEPOINT_OPEN` attaches a raw-tracepoint
+program to `sys_enter`/`sys_exit` on x86-64 and AArch64. The callback
+receives the raw ABI: `args[0]` is a stack-local `pt_regs`, `args[1]`
+the entry syscall number or the exit return value. Other names and
+`BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET=0` pass through to the kernel.
+A program fd closed while its link is live stays reserved until the
+link closes, which also releases its internal event descriptor.

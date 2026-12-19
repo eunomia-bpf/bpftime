@@ -50,6 +50,7 @@ struct trace_event_raw_sched_process_fork {
 constexpr size_t ATTACH_SYSCALL_TRACE = 2;
 constexpr size_t ATTACH_SYSCALL_KPROBE = 8;
 constexpr size_t ATTACH_SYSCALL_KRETPROBE = 9;
+constexpr size_t ATTACH_SYSCALL_RAW_TRACEPOINT = 10;
 
 // An attach entry of syscall trace
 struct syscall_trace_attach_entry {

@@ -58,9 +58,9 @@ class syscall_context {
 	fopen_fn orig_fopen_fn = nullptr;
 
 	std::mutex map_in_map_mutex;
-	// Map fds the caller closed while a loaded program still references
-	// them. Their slot and fd number stay reserved until the last such
-	// program is closed, matching the kernel's program-held map reference.
+	// Fds the caller closed while a loaded program or raw tracepoint link
+	// still references them. Their slot and fd number stay reserved until
+	// the last reference closes, matching the kernel's held reference.
 	std::array<std::atomic<uint64_t>, MAX_MAX_FD_COUNT / 64>
 		deferred_map_closes{};
 	bool original_functions_resolved_ = false;
