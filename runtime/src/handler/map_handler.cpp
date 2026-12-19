@@ -674,6 +674,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<prog_array_map_impl>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
+		if (key_size != sizeof(uint32_t) ||
+		    value_size % sizeof(uint64_t) != 0 || max_entries == 0)
+			return -EINVAL;
 		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
 #endif

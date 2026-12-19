@@ -19,8 +19,9 @@ Safety Redlines and Host-process safety invariants are binding here.
   stripes). `LPM_TRIE` also keeps
   `should_lock = false`: a preallocated node pool with lock-free `lookup` and
   one recover-and-continue write lock. `HASH_OF_MAPS` stores its 4-byte inner
-  map ids in `bpftime_hash_map` and also keeps `should_lock = false`. All host
-  cross-process shared-memory lock primitives, RAII guards, and
+  map ids in `bpftime_hash_map` and also keeps `should_lock = false`.
+  `STACK_TRACE` is fully lock-free (L0): preallocated atomic buckets, a
+  fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes. All host
   blocking-vs-`trylock` dispatch live
   **exclusively** in `runtime/include/robust_shm_mutex.hpp`
   (`bpftime::robust_shm_mutex`, `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST`;
@@ -29,8 +30,8 @@ Safety Redlines and Host-process safety invariants are binding here.
   `pthread_spinlock_t`, `boost::interprocess::interprocess_*mutex`, custom
   spinlocks, or bespoke lock wrappers outside
   `runtime/include/robust_shm_mutex.hpp`, and never nest
-  private inner locks inside legacy container maps (`QUEUE`, `STACK`,
-  `STACK_TRACE`, where `should_lock = true` delegates locking solely to
+  private inner locks inside legacy container maps (`QUEUE`, `STACK`, where
+  `should_lock = true` delegates locking solely to
   `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
   lock, new lock callsite, or lock
   policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires
