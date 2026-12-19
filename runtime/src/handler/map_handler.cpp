@@ -779,28 +779,34 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			return -EINVAL;
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
-	default:
+	default: {
 		// Built-in map families relocated to attach-side libraries
 		// register through the same ops table as third-party maps,
 		// but stay usable without the BPFTIME_ALLOW_EXTERNAL_MAPS
 		// opt-in. Every other external map type keeps requiring
-		// that explicit opt-in.
-		if (is_relocated_builtin_map_type(type)) {
-			if (auto func_ptr =
-				    global_map_ops_table[(int)type].alloc_map;
-			    func_ptr) {
-				map_impl_ptr = nullptr;
-				return func_ptr(id, name.c_str(), attr);
-			}
+		// that explicit opt-in. Once admitted, both kinds reach the
+		// registered alloc_map initializer through this one path.
+		const bool relocated_builtin =
+			is_relocated_builtin_map_type(type);
+		if (!relocated_builtin &&
+		    !bpftime_get_runtime_config().allow_non_buildin_map_types) {
+			SPDLOG_ERROR("[map_init] Unsupported map type: {}",
+				     (int)type);
 			return -EOPNOTSUPP;
 		}
-		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
-			SPDLOG_INFO("non-builtin map type: {}", (int)type);
+		if (auto func_ptr = global_map_ops_table[(int)type].alloc_map;
+		    func_ptr) {
 			map_impl_ptr = nullptr;
-			return 0;
+			return func_ptr(id, name.c_str(), attr);
 		}
-		SPDLOG_ERROR("[map_init] Unsupported map type: {}", (int)type);
-		return -EOPNOTSUPP;
+		// A relocated built-in has no implementation until its
+		// attach library registers one. Third-party maps may opt in
+		// without an alloc_map and register their elem ops lazily.
+		if (relocated_builtin)
+			return -EOPNOTSUPP;
+		SPDLOG_INFO("non-builtin map type: {}", (int)type);
+		return 0;
+	}
 	}
 }
 

@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: keep the registered `alloc_map` callback on the opted-in external-map path in `map_init()`** (#1459).
+
+  > the enabled third-party branch now returns success without calling the registered `alloc_map` callback; the diff deletes that call from the opt-in branch. Keep the public extension behavior intact in both configurations: relocated built-ins work without opt-in, and registered extensions initialize when opted in.
+
+  - **One shared dispatch, no new branch or option**: `map_init()` admits a default-case type either because it is one of the four relocated `BPF_MAP_TYPE_KERNEL_USER_*` built-ins (explicit allowlist, no opt-in needed) or because `BPFTIME_ALLOW_EXTERNAL_MAPS` is set. Every admitted type then reaches the single registered `global_map_ops_table[...].alloc_map` call through one path, restoring the indirect initializer that the previous head had dropped from the opted-in third-party branch. No environment variable, build flag, persistent state, or extra abstraction is introduced.
+  - **Rejection and lazy-registration semantics kept**: a genuine third-party type (>= 1000, not in the built-in allowlist) still returns `-EOPNOTSUPP` when the opt-in is off, and an opted-in type without an `alloc_map` still returns success so its elem ops can be registered lazily; a relocated built-in with no registered implementation still returns `-EOPNOTSUPP`.
+  - **Cold path only**: the change is confined to the map-creation default branch in `map_init()`. Per-event map operations (lookup/update/delete, ringbuf and perf-event paths) and every built-in switch case are untouched, so the injected hot path is unchanged.
+
 - **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (#1459).
 
   > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
