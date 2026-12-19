@@ -216,6 +216,9 @@ add_subdirectory(runtime)
 # self-contained and the fake kernel can be reasoned about independently.
 add_subdirectory(syscall-server)
 
+# The injected agent is a top-level component, symmetric with syscall-server/.
+add_subdirectory(agent)
+
 # Build-time `nm -u` symbol gate (#1315): core objects stay exception/allocator-free.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")  # ELF-only: nm spellings do not apply to Mach-O

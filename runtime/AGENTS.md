@@ -1,8 +1,8 @@
 # `runtime/` guidance
 
 Core userspace eBPF runtime: the shared-memory object registry, BPF maps and
-ringbufs, syscall emulation (`syscall-server/`), and the injected agent
-(`agent/`). Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
+ringbufs, helpers and handlers shared by the top-level `agent/` and
+`syscall-server/`. Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
 Safety Redlines and Host-process safety invariants are binding here.
 
 - **Runtime five redlines (`DECISIONS.md` 2026-12-18)**:

@@ -35,7 +35,7 @@ example/gpu/kernel_trace/kernel_trace
 
 ```bash
 BPFTIME_LOG_OUTPUT=console \
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+LD_PRELOAD=build/agent/libbpftime-agent.so \
 example/gpu/kernel_trace/vec_add
 ```
 

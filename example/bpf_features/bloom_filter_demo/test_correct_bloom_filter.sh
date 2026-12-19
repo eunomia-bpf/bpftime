@@ -30,7 +30,7 @@ fi
 UPROBE_PROGRAM="$SCRIPT_DIR/uprobe_bloom_filter"
 TARGET_PROGRAM="$SCRIPT_DIR/target"
 SYSCALL_SERVER_LIB="$SCRIPT_DIR/../../build/syscall-server/libbpftime-syscall-server.so"
-AGENT_LIB="$SCRIPT_DIR/../../build/runtime/agent/libbpftime-agent.so"
+AGENT_LIB="$SCRIPT_DIR/../../build/agent/libbpftime-agent.so"
 
 if [ ! -f "$SYSCALL_SERVER_LIB" ] || [ ! -f "$AGENT_LIB" ]; then
     echo "[Error] bpftime library files not found, please build bpftime first"
