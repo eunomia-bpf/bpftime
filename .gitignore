@@ -67,3 +67,7 @@ target
 
 # Runtime BPF build output
 /runtime/test/bpf/.output/
+
+# no_std Rust runtime crate cargo output (flat runtime/ crate)
+/runtime/target/
+/runtime/Cargo.lock

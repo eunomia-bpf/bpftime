@@ -1,0 +1,318 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026, bpftime contributors
+ * All rights reserved.
+ */
+//! NCCL-style flat POSIX shared-memory regions over direct libc FFI.
+//!
+//! One named, exact-size segment per object: `shm_open` + `ftruncate` +
+//! `mmap`, no allocator, no offset pointer, no `std`, no `alloc`. The host
+//! `errno` variable is read through `__errno_location()` for explicit
+//! negative error codes but is never assigned by this module.
+
+use core::ffi::c_void;
+use core::ptr;
+
+// Linux/Darwin open(2) flags used by shm_open(3).
+const O_RDONLY: i32 = 0;
+const O_RDWR: i32 = 2;
+const O_CREAT: i32 = 0o100;
+const O_EXCL: i32 = 0o200;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0o4000000;
+
+/// Read-only accessor for the host errno, used by callers that need to
+/// distinguish `EPERM` (process exists) from `ESRCH` (process gone). The
+/// value is only ever read, never assigned.
+pub(crate) fn host_errno_read() -> i32 {
+    host_errno()
+}
+
+// mmap(2) protection and flag constants (identical on Linux and Darwin).
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+
+// Segment access mode: owner only, matching the requirement 0600.
+const SHM_MODE: u32 = 0o600;
+
+// Longest shm object name including the leading '/' and NUL.
+pub const SHM_NAME_CAP: usize = 96;
+
+// Fixed per-process pre-map table size. Handler slots are direct indexes, so
+// the hot path is one indexed load: no syscall, no hash, no allocation.
+pub const REGION_TABLE_SLOTS: usize = 6144;
+
+// The C ABI hard-codes the same 24-byte slot / direct-index table layout;
+// fail the build rather than silently diverge.
+const _: () = assert!(
+    core::mem::size_of::<RegionSlot>() == 24
+        && core::mem::size_of::<RegionTable>() == REGION_TABLE_SLOTS * 24
+);
+
+extern "C" {
+    fn shm_open(name: *const u8, oflag: i32, mode: u32) -> i32;
+    fn shm_unlink(name: *const u8) -> i32;
+    fn ftruncate(fd: i32, length: isize) -> i32;
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn close(fd: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+
+/// Read the host errno without ever writing it.
+#[inline]
+fn host_errno() -> i32 {
+    // SAFETY: libc always provides a valid thread-local errno slot.
+    unsafe { ptr::read(__errno_location()) }
+}
+
+#[inline]
+fn mmap_failed(p: *mut c_void) -> bool {
+    p as isize == -1
+}
+
+/// One pre-mapped per-object region. `gen == 0` means the slot is empty. A
+/// stale entry (generation recycled by another session) is detected by the
+/// caller against the monotonic region generation in the state segment.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RegionSlot {
+    pub gen: u64,
+    pub ptr: *mut u8,
+    pub len: usize,
+}
+
+impl RegionSlot {
+    const EMPTY: RegionSlot = RegionSlot {
+        gen: 0,
+        ptr: ptr::null_mut(),
+        len: 0,
+    };
+}
+
+/// Process-local, zero-heap, trivially-destructible table of pre-mapped
+/// object regions, direct-indexed by handler slot.
+#[repr(C)]
+pub struct RegionTable {
+    slots: [RegionSlot; REGION_TABLE_SLOTS],
+}
+
+impl RegionTable {
+    /// Zero the table. `MaybeUninit`-free: every slot gets a fixed value.
+    pub fn reset(&mut self) {
+        for slot in self.slots.iter_mut() {
+            *slot = RegionSlot::EMPTY;
+        }
+    }
+
+    /// Record a mapping at direct index `idx`. Returns `-ENOSPC` when the
+    /// index is outside the fixed table.
+    pub fn insert(&mut self, idx: usize, gen: u64, map_ptr: *mut u8, len: usize) -> i32 {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return -28; // ENOSPC
+        };
+        *slot = RegionSlot {
+            gen,
+            ptr: map_ptr,
+            len,
+        };
+        0
+    }
+
+    /// Fetch the pre-mapped pointer for `idx` when its generation matches.
+    /// Returns null for empty, out-of-range or stale slots.
+    pub fn get(&self, idx: usize, gen: u64) -> *mut u8 {
+        match self.slots.get(idx) {
+            Some(slot) if slot.gen == gen && !slot.ptr.is_null() => slot.ptr,
+            _ => ptr::null_mut(),
+        }
+    }
+
+    /// Drop one entry. The caller is responsible for the matching `munmap`.
+    pub fn erase(&mut self, idx: usize) -> RegionSlot {
+        match self.slots.get_mut(idx) {
+            Some(slot) => {
+                let old = *slot;
+                *slot = RegionSlot::EMPTY;
+                old
+            }
+            None => RegionSlot::EMPTY,
+        }
+    }
+}
+
+/// Write a NUL-terminated shm name built from `prefix` and `suffix` into the
+/// fixed `out` buffer. `prefix` must not contain a leading '/'. Returns the
+/// byte count excluding NUL, or `-ENAMETOOLONG` when the buffer is too small.
+pub fn build_segment_name(out: &mut [u8; SHM_NAME_CAP], prefix: &[u8], suffix: &[u8]) -> i32 {
+    let total = 1usize + prefix.len() + suffix.len() + 1;
+    if total > out.len() {
+        return -36; // ENAMETOOLONG
+    }
+    let base = out.as_mut_ptr();
+    let cur;
+    unsafe {
+        base.write(b'/');
+        let mut pos = 1usize;
+        ptr::copy_nonoverlapping(prefix.as_ptr(), base.add(pos), prefix.len());
+        pos += prefix.len();
+        ptr::copy_nonoverlapping(suffix.as_ptr(), base.add(pos), suffix.len());
+        pos += suffix.len();
+        base.add(pos).write(0);
+        cur = pos;
+    }
+    cur as i32
+}
+
+/// Build the per-object name `/<prefix>_m_<gen>` into `out` using fixed-size
+/// integer formatting (no heap). Returns the same codes as
+/// [`build_segment_name`].
+pub fn build_object_name(out: &mut [u8; SHM_NAME_CAP], prefix: &[u8], gen: u64) -> i32 {
+    let mut digits = [0u8; 20]; // u64::MAX is 20 digits
+    let mut n = 0usize;
+    let mut value = gen;
+    if value == 0 {
+        unsafe { digits.as_mut_ptr().write(b'0') };
+        n = 1;
+    } else {
+        while value != 0 {
+            // A u64 has at most 20 decimal digits; `digits` is 20 bytes.
+            unsafe {
+                digits.as_mut_ptr().add(n).write(b'0' + (value % 10) as u8)
+            };
+            value /= 10;
+            n += 1;
+        }
+    }
+    let total = 1usize + prefix.len() + 3 + n + 1; // "/" prefix "_m_" digits NUL
+    if total > out.len() {
+        return -36;
+    }
+    let base = out.as_mut_ptr();
+    let cur;
+    unsafe {
+        base.write(b'/');
+        let mut pos = 1usize;
+        ptr::copy_nonoverlapping(prefix.as_ptr(), base.add(pos), prefix.len());
+        pos += prefix.len();
+        base.add(pos).write(b'_');
+        base.add(pos + 1).write(b'm');
+        base.add(pos + 2).write(b'_');
+        pos += 3;
+        for i in 0..n {
+            base.add(pos)
+                .write(ptr::read(digits.as_ptr().add(n - 1 - i)));
+            pos += 1;
+        }
+        base.add(pos).write(0);
+        cur = pos;
+    }
+    cur as i32
+}
+
+/// Create a zero-filled, exact-size segment, or recreate it when a crashed
+/// holder left a stale object of the same name. The returned mapping is
+/// read-write; the fd is closed before return, so no fd is leaked.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+pub unsafe fn create_region(name: *const u8, size: usize) -> Result<*mut u8, i32> {
+    let mut fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, SHM_MODE);
+    if fd < 0 && host_errno() == 17 {
+        // EEXIST: a previous holder was killed before unlink. Reclaim it.
+        let _ = shm_unlink(name);
+        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, SHM_MODE);
+    }
+    if fd < 0 {
+        return Err(-host_errno());
+    }
+    if ftruncate(fd, size as isize) != 0 {
+        let rc = -host_errno();
+        let _ = close(fd);
+        let _ = shm_unlink(name);
+        return Err(rc);
+    }
+    let mapped = mmap(
+        ptr::null_mut(),
+        size,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        fd,
+        0,
+    );
+    let _ = close(fd);
+    if mmap_failed(mapped) {
+        let rc = -host_errno();
+        let _ = shm_unlink(name);
+        return Err(rc);
+    }
+    Ok(mapped as *mut u8)
+}
+
+/// Map an existing segment. `writable` selects `PROT_READ|PROT_WRITE` vs the
+/// agent-side `PROT_READ`-only mapping that makes corruption faults local.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+pub unsafe fn map_region(name: *const u8, size: usize, writable: bool) -> Result<*mut u8, i32> {
+    let flags = if writable { O_RDWR } else { O_RDONLY } | O_CLOEXEC;
+    let fd = shm_open(name, flags, 0);
+    if fd < 0 {
+        return Err(-host_errno());
+    }
+    let prot = if writable {
+        PROT_READ | PROT_WRITE
+    } else {
+        PROT_READ
+    };
+    let mapped = mmap(
+        ptr::null_mut(),
+        size,
+        prot,
+        MAP_SHARED,
+        fd,
+        0,
+    );
+    let _ = close(fd);
+    if mmap_failed(mapped) {
+        return Err(-host_errno());
+    }
+    Ok(mapped as *mut u8)
+}
+
+/// Unmap a region. Returns the negative host error on failure.
+///
+/// # Safety
+/// `map_ptr` must be a mapping of exactly `len` bytes returned by this module.
+pub unsafe fn unmap_region(map_ptr: *mut u8, len: usize) -> i32 {
+    if munmap(map_ptr as *mut c_void, len) != 0 {
+        return -host_errno();
+    }
+    0
+}
+
+/// Remove a segment name from the filesystem. `ENOENT` is treated as success.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+pub unsafe fn unlink_region(name: *const u8) -> i32 {
+    if shm_unlink(name) != 0 {
+        let rc = host_errno();
+        if rc == 2 {
+            // ENOENT: nothing to remove, which is the desired end state.
+            return 0;
+        }
+        return -rc;
+    }
+    0
+}

@@ -108,6 +108,52 @@ set(headers
 message(INFO " Headers: ${headers}")
 message(INFO " Found the following sources: ${sources}")
 
+# --- no_std Rust flat shared-memory runtime crate (100% offline, zero
+# external crates). runtime/ itself is the Cargo crate; the staticlib is
+# built by cargo into the CMake build tree, gated by check_symbols.py (zero
+# panic / heap / exception undefined symbols) and linked into runtime. ---
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(PYTHON_EXECUTABLE python3 REQUIRED)
+set(RUNTIME_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(RUNTIME_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(RUNTIME_RS_CARGO_ARGS
+  --release --offline
+  --manifest-path ${RUNTIME_RS_DIR}/Cargo.toml
+  --target-dir ${RUNTIME_RS_TARGET_DIR})
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+    set(RUNTIME_RS_TRIPLE aarch64-unknown-linux-gnu)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+    set(RUNTIME_RS_TRIPLE riscv64gc-unknown-linux-gnu)
+  endif()
+endif()
+if(RUNTIME_RS_TRIPLE)
+  list(APPEND RUNTIME_RS_CARGO_ARGS --target ${RUNTIME_RS_TRIPLE})
+  set(RUNTIME_RS_LIB
+    ${RUNTIME_RS_TARGET_DIR}/${RUNTIME_RS_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUNTIME_RS_LIB
+    ${RUNTIME_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+set(RUNTIME_RS_SOURCES
+  ${RUNTIME_RS_DIR}/Cargo.toml
+  ${RUNTIME_RS_DIR}/src/lib.rs
+  ${RUNTIME_RS_DIR}/src/shm_atomic.rs
+  ${RUNTIME_RS_DIR}/src/shm_region.rs
+  ${RUNTIME_RS_DIR}/src/ctrl_state.rs)
+add_custom_command(
+  OUTPUT ${RUNTIME_RS_LIB}
+  COMMAND ${CARGO_EXECUTABLE} build ${RUNTIME_RS_CARGO_ARGS}
+  COMMAND ${PYTHON_EXECUTABLE} ${RUNTIME_RS_DIR}/check_symbols.py ${RUNTIME_RS_LIB}
+  DEPENDS ${RUNTIME_RS_SOURCES}
+  COMMENT "Building no_std Rust runtime crate (offline) and gating its symbols"
+  USES_TERMINAL
+  VERBATIM)
+add_custom_target(bpftime_runtime_rs DEPENDS ${RUNTIME_RS_LIB})
+add_library(bpftime_runtime_rs_static STATIC IMPORTED)
+set_target_properties(bpftime_runtime_rs_static PROPERTIES
+  IMPORTED_LOCATION ${RUNTIME_RS_LIB})
+add_dependencies(bpftime_runtime_rs_static bpftime_runtime_rs)
 # Keep constructor-based self-registration; do not add centralized registry
 
 add_library(
@@ -153,6 +199,8 @@ target_link_libraries(${PROJECT_NAME}
   bpftime_vm
   spdlog::spdlog
   bpftime_base_attach_impl
+  PRIVATE
+  bpftime_runtime_rs_static
 )
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the

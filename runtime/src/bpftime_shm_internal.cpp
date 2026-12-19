@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #if __linux__
 #include <fcntl.h>
@@ -92,6 +94,7 @@ extern "C" void bpftime_remove_global_shm()
 		    get_global_shm_name()) != false) {
 		SPDLOG_INFO("Global shm removed");
 	}
+	flat_shm_layout::unlink_prefix(get_global_shm_name());
 }
 
 // Run after default-priority C++ destructors and their atexit callbacks, which
@@ -846,6 +849,25 @@ uint8_t bpftime_shm::compute_prog_async_flags(
 	return flags;
 }
 
+void bpftime_shm::init_flat_vcpu_locks()
+{
+	// The robust mutexes live in the flat Rust-owned state segment. They
+	// are placement-constructed exactly once: an owner attaching to an
+	// already-live session must only adopt the existing mutexes, never
+	// reinitialize pthread state another process may hold. A SIGKILLed
+	// owner before mark_vcpu_ready() leaves the flag at 0, so the next
+	// owner safely reconstructs. robust_shm_mutex.hpp itself is untouched.
+	static_assert(sizeof(bpftime_vcpu_locks) <=
+			      BPFTIME_RS_VCPU_LOCKS_RESERVED,
+		      "bpftime_vcpu_locks exceeds the flat state reservation");
+	void *storage = flat.vcpu_storage();
+	vcpu_locks = reinterpret_cast<bpftime_vcpu_locks *>(storage);
+	if (!flat.vcpu_ready()) {
+		new (storage) bpftime_vcpu_locks();
+		flat.mark_vcpu_ready();
+	}
+}
+
 bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	: open_type(type)
 {
@@ -861,14 +883,10 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	bpftime_set_probe_read_window_config(config);
 	if (type == shm_open_type::SHM_OPEN_ONLY) {
 		SPDLOG_DEBUG("start: bpftime_shm for client setup");
-		// open the shm
+		// The Boost segment now only holds the handler variants,
+		// runtime config and the optional async tail-call ring.
 		segment = boost::interprocess::managed_shared_memory(
 			boost::interprocess::open_only, shm_name);
-		// The syscall server constructs these named objects once under
-		// exclusive shm_lifecycle_lock, and the agent opens the segment
-		// only under LOCK_SH | LOCK_NB, so for the agent the named index
-		// is static. find_no_lock reads it without Boost's non-robust
-		// segment_manager mutex.
 		auto *seg_mgr = segment.get_segment_manager();
 		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
 					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
@@ -877,37 +895,28 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			seg_mgr->find_no_lock<struct runtime_config>(
 				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
 				.first;
-		injected_pids =
-			seg_mgr->find_no_lock<alive_agent_pids>(
-				       bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)
-				.first;
-		alive_syscall_server_pids =
-			seg_mgr->find_no_lock<alive_syscall_server_pid_set>(
-				       bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)
-				.first;
-		if (injected_pids == nullptr ||
-		    alive_syscall_server_pids == nullptr) {
-			SPDLOG_WARN(
-				"PID bookkeeping objects missing from shared memory; "
-				"the segment likely uses an incompatible older layout, "
-				"so alive-PID tracking is disabled for this process");
-		}
-		epoch_state = seg_mgr->find_no_lock<bpftime_global_epoch_state>(
-					     "bpftime_global_epoch_state")
-				      .first;
-		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
-					    "bpftime_vcpu_locks")
-				     .first;
-		if (vcpu_locks == nullptr) {
-			SPDLOG_WARN(
-				"vCPU slots missing from shared memory; the segment "
-				"likely uses an older layout, so BPF programs see "
-				"the real CPU");
-		}
 		async_tail_call_ring =
 			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
 				       "bpftime_async_tail_call_ring")
 				.first;
+		// Flat Rust-owned segments: ctrl is mapped PROT_READ so a
+		// corrupted agent faults locally instead of corrupting shared
+		// handler metadata. Failures are non-fatal for agents.
+		int rc = flat.open_agent(shm_name);
+		if (rc != 0) {
+			SPDLOG_WARN(
+				"flat ctrl/state open failed ({}); alive-PID "
+				"tracking and flat metadata reads are disabled "
+				"for this process",
+				rc);
+		} else if (flat.vcpu_ready()) {
+			vcpu_locks = reinterpret_cast<bpftime_vcpu_locks *>(
+				flat.vcpu_storage());
+		} else {
+			SPDLOG_WARN(
+				"vCPU slots missing from flat state; BPF "
+				"programs see the real CPU");
+		}
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
 		   type == shm_open_type::SHM_CREATE_ONLY) {
@@ -932,17 +941,14 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		runtime_config = shm_find_or_construct<struct runtime_config>(
 			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
 
-		injected_pids = shm_find_or_construct<alive_agent_pids>(
-			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
-		alive_syscall_server_pids =
-			shm_find_or_construct<alive_syscall_server_pid_set>(
-				segment,
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
-		epoch_state =
-			shm_find_or_construct<bpftime_global_epoch_state>(
-				segment, "bpftime_global_epoch_state");
-		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
-			segment, "bpftime_vcpu_locks");
+		int rc = type == shm_open_type::SHM_CREATE_ONLY ?
+				 flat.create_fresh(shm_name) :
+				 flat.open_or_create(shm_name);
+		if (rc != 0)
+			throw std::runtime_error(
+				"flat ctrl/state segment creation failed");
+		bind_process_flat_ctrl(flat.ctrl_base());
+		init_flat_vcpu_locks();
 		init_async_tail_call(true);
 		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
 	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
@@ -950,7 +956,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			"start: bpftime_shm for server setup for memory size {}",
 			memory_size);
 		boost::interprocess::shared_memory_object::remove(shm_name);
-		// create the shm
+		flat_shm_layout::unlink_prefix(shm_name);
 		SPDLOG_DEBUG(
 			"done: bpftime_shm for server setup: remove installed segment");
 		segment = boost::interprocess::managed_shared_memory(
@@ -969,16 +975,12 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		SPDLOG_DEBUG(
 			"done: bpftime_shm for server setup: runtime_config");
 
-		injected_pids = shm_construct<alive_agent_pids>(
-			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
-		alive_syscall_server_pids =
-			shm_construct<alive_syscall_server_pid_set>(
-				segment,
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
-		epoch_state = shm_construct<bpftime_global_epoch_state>(
-			segment, "bpftime_global_epoch_state");
-		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
-			segment, "bpftime_vcpu_locks");
+		int rc = flat.create_fresh(shm_name);
+		if (rc != 0)
+			throw std::runtime_error(
+				"flat ctrl/state segment creation failed");
+		bind_process_flat_ctrl(flat.ctrl_base());
+		init_flat_vcpu_locks();
 		init_async_tail_call(false);
 		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
 	} else if (type == shm_open_type::SHM_NO_CREATE) {
@@ -1019,23 +1021,22 @@ int bpftime_shm::report_shm_exhaustion(int fd)
 
 std::uint64_t bpftime_shm::read_epoch_seq() const noexcept
 {
-	if (!epoch_state)
+	if (!flat.ready())
 		return BPFTIME_EPOCH_SEQ_MISSING;
-	return __atomic_load_n(&epoch_state->epoch_seq, __ATOMIC_ACQUIRE);
+	return flat.read_epoch();
 }
 
 std::uint64_t bpftime_shm::begin_new_session()
 {
-	if (!epoch_state) {
-		SPDLOG_WARN("begin_new_session: epoch_state missing");
+	if (!flat.ready()) {
+		SPDLOG_WARN("begin_new_session: flat state missing");
 		reset_server_state();
 		return 0;
 	}
 	// Advance session counter before clearing handlers so lock-free readers
-	// (such as dlopen attach pre-checks) immediately observe a session change;
-	// shm_lifecycle_lock serializes full initialization and handler attach.
-	std::uint64_t seq =
-		__atomic_add_fetch(&epoch_state->epoch_seq, 1, __ATOMIC_ACQ_REL);
+	// (such as dlopen attach pre-checks) immediately observe a session
+	// change; shm_lifecycle_lock serializes initialization and attach.
+	std::uint64_t seq = flat.bump_epoch();
 	reset_server_state();
 	return seq;
 }
@@ -1363,14 +1364,15 @@ bpftime::bpftime_shm::~bpftime_shm()
 	shm_generation = 0;
 	manager = nullptr;
 	runtime_config = nullptr;
-	injected_pids = nullptr;
-	alive_syscall_server_pids = nullptr;
-	epoch_state = nullptr;
 	vcpu_locks = nullptr;
 	async_tail_call_ring = nullptr;
+	clear_process_flat_ctrl();
 	if (open_type == shm_open_type::SHM_NO_CREATE) {
 		return; // Nothing to do
 	}
+	// Release the flat ctrl/state mappings and pre-mapped object regions.
+	// Names are removed separately by bpftime_remove_global_shm().
+	flat.close_mappings();
 
 	void *base_addr = segment.get_address();
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -1398,53 +1400,47 @@ bpftime::bpftime_shm::~bpftime_shm()
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
 {
-	if (injected_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	return injected_pids->insert(pid);
+	return flat.agent_pid_insert(pid);
 }
 bool bpftime_shm::remove_pid_from_alive_agent_set(int pid)
 {
-	if (injected_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	injected_pids->remove(pid);
+	flat.agent_pid_remove(pid);
 	return true;
 }
 bool bpftime_shm::iterate_all_pids_in_alive_agent_set(
 	std::function<void(int)> &&cb)
 {
-	if (injected_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	injected_pids->iterate(cb);
+	flat.agent_pid_iterate(std::move(cb));
 	return true;
 }
 
 bool bpftime_shm::add_pid_into_alive_syscall_server_set(int pid)
 {
-	if (alive_syscall_server_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	return alive_syscall_server_pids->insert(pid);
+	return flat.server_pid_insert(pid);
 }
 
 bool bpftime_shm::remove_pid_from_alive_syscall_server_set(int pid)
 {
-	if (alive_syscall_server_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	alive_syscall_server_pids->remove(pid);
+	flat.server_pid_remove(pid);
 	return true;
 }
 
 bool bpftime_shm::iterate_all_pids_in_alive_syscall_server_set(
 	std::function<void(int)> &&cb)
 {
-	if (alive_syscall_server_pids == nullptr) {
+	if (!flat.ready())
 		return true;
-	}
-	alive_syscall_server_pids->iterate(cb);
+	flat.server_pid_iterate(std::move(cb));
 	return true;
 }
 
