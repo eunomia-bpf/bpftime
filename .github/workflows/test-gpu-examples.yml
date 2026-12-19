@@ -84,6 +84,9 @@ jobs:
         with:
           variant: gpu
 
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
       - name: Detect CUDA root and export env
         shell: bash
         run: |

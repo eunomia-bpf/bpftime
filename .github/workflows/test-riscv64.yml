@@ -89,6 +89,11 @@ jobs:
         with:
           variant: riscv64
 
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+
       - name: Install cross toolchain and qemu-user
         run: |
           sudo apt-get update
