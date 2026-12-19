@@ -3,7 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include <bpf_map/shared/kernel_user_map_local.hpp>
+#include "kernel_user_map_local.hpp"
 #include <bpf_map/shared/percpu_array_map_kernel_user.hpp>
 #include "platform_utils.hpp"
 #include <bpf/bpf.h>

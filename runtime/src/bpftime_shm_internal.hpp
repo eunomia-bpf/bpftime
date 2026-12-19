@@ -549,6 +549,12 @@ private:
 	}
 
 public:
+	// Shared-memory segment backing handler/map storage, for attach-side
+	// external map ops that construct and destroy map implementations.
+	boost::interprocess::managed_shared_memory &get_managed_segment()
+	{
+		return segment;
+	}
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
 

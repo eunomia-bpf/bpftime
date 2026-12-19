@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (PR PENDING).
+
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+
+  - **Link boundary, no new CMake option**: the four kernel-user maps (array, percpu array, hash, perf event array) and the `bpf_prog_test_run`/BTF libbpf calls leave `runtime/` for a standalone `attach/kernel_user_map_impl/` static library that has zero Frida/Capstone dependency and is the only component linking `libbpf`/`elf`/`z`. `runtime/CMakeLists.txt` no longer links `bpf`/`libbpf` or adds libbpf include directories, and no build option, flag or environment variable is introduced; the library is added only under the existing `UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF` gate.
+  - **Explicit ops registration, no constructors**: the library exposes one C entry point, `bpftime_kernel_user_map_initialize()`, which registers the four map types through the pre-existing `bpftime_register_map_ops` table and fills a plain function-pointer `kernel_support_hooks` table (kernel `BPF_PROG_TEST_RUN` and BTF task-layout resolution). The syscall server, the agent, and the libbpf-enabled unit tests call it explicitly; there is no `__attribute__((constructor))`, no named Boost object, and no hidden global hot-path indirection. A registered `alloc_map` stays authoritative in `map_init()`, so the maps keep working without `BPFTIME_ALLOW_EXTERNAL_MAPS`.
+  - **Behavior preserved**: shared-memory storage, the process-local fd/ringbuf slot tables, `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the perf-event transporter program are moved unchanged. The runtime reaches the perf-event backend only via the new `bpftime_map_ops::perf_output` slot and the shared-perf-output accessor, never by naming the concrete type. With `BPFTIME_BUILD_WITH_LIBBPF=OFF` every hook slot is null and the callers return their existing `-ENOTSUP`/error behavior.
+
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
   > frida libbpf、ubpf、LLVM、CUDA 是不是都要从 runtime 解耦?

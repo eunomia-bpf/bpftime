@@ -5,7 +5,7 @@
  */
 #include "spdlog/spdlog.h"
 #include <bpf_map/shared/array_map_kernel_user.hpp>
-#include <bpf_map/shared/kernel_user_map_local.hpp>
+#include "kernel_user_map_local.hpp"
 #include <cerrno>
 #include <cstring>
 #include <bpf/bpf.h>

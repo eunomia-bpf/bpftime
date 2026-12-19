@@ -5,6 +5,9 @@
 #endif
 #include "bpftime_helper_group.hpp"
 #include "bpftime_config.hpp"
+#if defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF
+#include "bpftime_kernel_support.hpp"
+#endif
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
 #include <algorithm>
@@ -291,6 +294,9 @@ extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
 
 TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 {
+	// Install the libbpf-backed BTF resolver before forking; children
+	// inherit the registered hooks.
+	bpftime_kernel_user_map_initialize();
 	bool no_btf = false;
 	SECTION("host BTF") {}
 	SECTION("no BTF") { no_btf = true; }
