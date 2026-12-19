@@ -56,7 +56,7 @@ set(TEST_SOURCES
     maps/test_array_map_lifetime.cpp
     maps/test_map_ops_fuzzer_replay.cpp
     # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
-    ../fuzz/map_ops_fuzzer.cpp
+    ../../tools/fuzz/map_ops_fuzzer.cpp
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
