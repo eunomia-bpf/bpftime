@@ -547,7 +547,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		}
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
 			[](void *, size_t, uint64_t *) -> int { return 0; },
-			*priv_data, attach_type);
+			*priv_data, perf_slot.attach_type);
 	} else
 #endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -586,7 +586,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 				attach_impl->create_attach_with_ebpf_callback(
 					[=](void *mem, size_t mem_size,
 					    uint64_t *ret) -> int { return 0; },
-					*priv_data, attach_type);
+					*priv_data, perf_slot.attach_type);
 		} else {
 			SPDLOG_INFO(
 				"Skipping nv attach handler {} since we are not handling nv handles",

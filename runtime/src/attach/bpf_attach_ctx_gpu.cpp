@@ -56,7 +56,7 @@ void bpf_attach_ctx::create_map_basic_info(
 		}
 		SPDLOG_INFO(
 			"Copying map fd {} to device, key size={}, value size={}, max ent={}, map_type = {}, gpu_buffer = {:x}",
-			map->get_key_size(), map->get_value_size(),
+			i, map->get_key_size(), map->get_value_size(),
 			map->get_max_entries(), (int)map->type,
 			(uintptr_t)gpu_buffer);
 

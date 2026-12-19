@@ -294,7 +294,7 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 		      retprobe ? "exit:" : "entry:", func_name);
 	return manager->set_handler(
 		new_fd,
-		bpftime::bpf_perf_event_handler(1018, attach_string.c_str(),
+		bpftime::bpf_perf_event_handler(1018, attach_string,
 						segment),
 		segment);
 }
