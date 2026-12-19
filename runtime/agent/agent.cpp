@@ -21,10 +21,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <string_view>
+#include <sys/mman.h>
 #include <unistd.h>
 #if BPFTIME_HAVE_FRIDA_ATTACH
 #include <frida-gum.h>
@@ -759,6 +761,17 @@ static void bpftime_agent_main_impl(const gchar *data,
 			std::in_place, get_global_shm_name(), true);
 		if (!shm_lock->owns_lock())
 			return init_fail();
+		// No server created the session: say so here, because the
+		// open_only below throws and the outer catch logs nothing.
+		const int shm_fd = shm_open(get_global_shm_name(), O_RDONLY, 0);
+		if (shm_fd < 0) {
+			SPDLOG_ERROR(
+				"Unable to initialize shared memory: cannot open {}; "
+				"start the bpftime syscall server first",
+				get_global_shm_name());
+			return init_fail();
+		}
+		close(shm_fd);
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
