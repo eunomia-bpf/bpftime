@@ -8,6 +8,9 @@
 #include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
 #endif
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#include "bpf_attach_ctx.hpp"
+#endif
 #include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_helper_group.hpp"
