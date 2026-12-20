@@ -576,9 +576,7 @@ pub(crate) mod procfs {
     use super::*;
     use helpers::identity;
     extern "C" {
-        fn open(path: *const c_char, flags: i32, ...) -> i32;
-        fn read(fd: i32, data: *mut u8, size: usize) -> isize;
-        fn close(fd: i32) -> i32;
+        fn syscall(n: isize, ...) -> isize;
         fn __errno_location() -> *const i32;
         pub(super) fn bpftime_host_local_identity() -> u64;
         fn bpftime_host_inode(path: *const c_char, dev: *mut u64) -> u64;
@@ -600,13 +598,17 @@ pub(crate) mod procfs {
     }
 
     pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
-        struct File(i32);
+        // Avoid libc cancellation points while holding an async slot.
+        const X86: bool = cfg!(target_arch = "x86_64");
+        const CLOSE: isize = if X86 { 3 } else { 57 };
+        let (openat, read) = if X86 { (257, 0) } else { (56, 63) };
+        struct File(isize);
         impl Drop for File {
             fn drop(&mut self) {
-                unsafe { close(self.0) };
+                unsafe { syscall(CLOSE, self.0) };
             }
         }
-        let fd = unsafe { open(path.as_ptr(), 0o2004000) }; // O_CLOEXEC | O_NONBLOCK
+        let fd = unsafe { syscall(openat, -100isize, path.as_ptr(), 0o2004000, 0) }; // O_CLOEXEC | O_NONBLOCK
         if fd < 0 {
             return None;
         }
@@ -616,7 +618,7 @@ pub(crate) mod procfs {
         Some(core::iter::from_fn(move || {
             let File(fd) = &file; // Capture the owner, not just its descriptor.
             while pos == end {
-                end = match unsafe { read(*fd, buf.as_mut_ptr(), buf.len()) } {
+                end = match unsafe { syscall(read, *fd, buf.as_mut_ptr(), N) } {
                     n if n > 0 => n as usize,
                     -1 if unsafe { *__errno_location() } == 4 => continue, // EINTR
                     _ => return None,
