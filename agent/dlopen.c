@@ -5,8 +5,10 @@
 #include "process_filter.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef void (*control_fn)(const char *);
@@ -17,6 +19,7 @@ bool injected_with_frida = true;
 enum agent_state { UNINITIALIZED, INITIALIZING, READY, UPDATING, EXITING };
 static _Atomic enum agent_state state;
 static _Atomic pid_t agent_pid;
+static _Atomic pthread_t updating_tid;
 static pid_t session_pid;
 static _Thread_local unsigned loader_depth
 	__attribute__((tls_model("initial-exec")));
@@ -49,13 +52,23 @@ void configure_logger(const char *sink)
 
 void quiesce_agent_for_process_exit(void)
 {
+	// A host lock held by this thread (e.g. stderr) can block detach.
+	// Give an in-flight update at most one second to finish.
+	struct timespec deadline, now;
+	bool timed = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+	if (timed)
+		++deadline.tv_sec;
 	enum agent_state current = state;
 	for (;;) {
 		if (current == EXITING)
 			return;
-		// Never wait on our own update or a thread lost across fork.
-		if (current == UPDATING && !loader_depth &&
-		    session_pid == getpid()) {
+		// Only the updater itself or a fork child can skip the wait.
+		if (current == UPDATING && session_pid == getpid() &&
+		    updating_tid != pthread_self() && timed &&
+		    clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+		    (now.tv_sec < deadline.tv_sec ||
+		     (now.tv_sec == deadline.tv_sec &&
+		      now.tv_nsec < deadline.tv_nsec))) {
 			sched_yield();
 			current = state;
 			continue;
@@ -74,6 +87,7 @@ int update_session(enum session_op op, const char *data)
 	if (!atomic_compare_exchange_strong(&state, &expected, UPDATING))
 		return expected == UPDATING ? SESSION_BUSY : -EINVAL;
 
+	updating_tid = pthread_self();
 	++loader_depth;
 	int rc = 0;
 	// Recheck after dlopen in case of detach or fork.
@@ -81,6 +95,7 @@ int update_session(enum session_op op, const char *data)
 	    atomic_load_explicit(&agent_pid, memory_order_acquire) == getpid())
 		rc = apply_session_update(op, data);
 	--loader_depth;
+	updating_tid = 0;
 	expected = UPDATING;
 	atomic_compare_exchange_strong(&state, &expected, READY);
 	return rc;
@@ -182,8 +197,8 @@ static const char *expand_origin(struct link_map *map, const char *name,
 	return path;
 }
 
-// Check the failed candidate without consuming an unrelated dlerror or
-// depending on its locale. Only an incompatible class permits a retry.
+// Skip only a confirmed class mismatch before loading. After a failure
+// the pathname may already refer to a different file. Preserve dlerror().
 static bool wrong_class(const char *path)
 {
 	unsigned char ident[EI_NIDENT];
@@ -212,12 +227,9 @@ static void *search_dirs(dlopen_fn open_dso, const char *name, int flags,
 		memcpy(path, entry->dls_name, n);
 		path[n] = '/';
 		memcpy(path + n + 1, name, len + 1);
-		if (access(path, F_OK))
+		if (access(path, F_OK) || wrong_class(path))
 			continue;
-		void *handle = open_dso(path, flags);
-		if (handle || !wrong_class(path))
-			return handle;
-		(void)dlerror();
+		return open_dso(path, flags);
 	}
 	return open_dso(name, flags);
 }
