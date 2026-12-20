@@ -18,9 +18,6 @@
 #include <optional>
 #include <unistd.h>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-#include "bpf_map/gpu/nv_gpu_ringbuf_map.hpp"
-#endif
 
 namespace bpftime
 {
@@ -244,10 +241,6 @@ class bpf_map_handler {
 
 	long map_peek_elem(void *value, bool from_syscall = false) const;
 
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	std::optional<nv_gpu_ringbuf_map_impl *>
-	try_get_nv_gpu_ringbuf_map_impl() const;
-#endif
     private:
 	int id = 0;
 	mutable robust_shm_mutex map_lock;
@@ -272,8 +265,17 @@ class bpf_map_handler {
 		return max_entries;
 	}
 
-	void *get_gpu_map_extra_buffer() const;
-	uint64_t get_gpu_map_max_thread_count() const;
+	// Raw SHM-allocated implementation; the GPU attach backend downcasts
+	// it to the concrete map type across the weak-hook boundary.
+	void *get_map_impl_raw() const noexcept
+	{
+		return map_impl_ptr.get();
+	}
+	// Attach the SHM-allocated GPU implementation built by the attach
+	// backend, giving it the same refcount as a built-in map.
+	void install_external_map_impl(
+		void *raw,
+		boost::interprocess::managed_shared_memory &memory) const;
 	const array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)

@@ -22,166 +22,9 @@
 #include <utility>
 #include <vector>
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include "cuda.h"
-#include "nv_attach_impl.hpp"
-#endif
 
 namespace bpftime
 {
-
-class handler_manager;
-
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
-namespace cuda
-{
-	// The old 1<<30 value makes the shared segment too large for Boost IPC.
-#ifndef BPFTIME_GPU_HELPER_MAX_BUF
-	// Upper bound for key/value staging buffers used by the GPU->host helper
-	// bridge. This is a layout-affecting constant: if you change it, you must
-	// also regenerate `attach/nv_attach_impl/trampoline_ptx.h`.
-#define BPFTIME_GPU_HELPER_MAX_BUF (1 << 20)
-#endif
-static constexpr std::size_t GPU_HELPER_MAX_BUF = BPFTIME_GPU_HELPER_MAX_BUF;
-
-enum class HelperOperation {
-	MAP_LOOKUP = 1,
-	MAP_UPDATE = 2,
-	MAP_DELETE = 3,
-	MAP_GET_NEXT_KEY = 4,
-	TRACE_PRINTK = 6,
-	GET_CURRENT_PID_TGID = 14,
-	PUTS = 501
-};
-
-union HelperCallRequest {
-	struct {
-		char key[GPU_HELPER_MAX_BUF];
-	} map_lookup;
-	struct {
-		char key[GPU_HELPER_MAX_BUF];
-		char value[GPU_HELPER_MAX_BUF];
-		uint64_t flags;
-	} map_update;
-	struct {
-		char key[GPU_HELPER_MAX_BUF];
-	} map_delete;
-
-	struct {
-		char fmt[1000];
-		int fmt_size;
-		unsigned long arg1, arg2, arg3;
-	} trace_printk;
-	struct {
-		char data[10000];
-	} puts;
-	struct {
-	} get_tid_pgid;
-};
-
-union HelperCallResponse {
-	struct {
-		int result;
-	} map_update, map_delete, trace_printk, puts;
-	struct {
-		// Device-side address returned to the GPU helper, stored as an
-		// integer rather than a host pointer inside cross-process SHM.
-		uintptr_t value;
-	} map_lookup;
-	struct {
-		uint64_t result;
-	} get_tid_pgid;
-};
-struct CommSharedMem {
-	volatile int flag1;
-	volatile int flag2;
-	int occupy_flag;
-	volatile int request_id;
-	volatile long map_id;
-	HelperCallRequest req;
-	HelperCallResponse resp;
-	uint64_t time_sum[8];
-};
-} // namespace cuda
-#endif
-
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-namespace cuda
-{
-// The device-side twin of this struct lives in
-// attach/nv_attach_impl/trampoline/default_trampoline.cu, and the two must
-// describe the same bytes: the host allocates and zeroes this one, the device
-// reads and writes those bytes through the offsets it compiled from its own
-// copy. `trampoline_ptx.h` is generated from the device copy, so a change to
-// either size means regenerating it (make -C attach/nv_attach_impl/trampoline).
-// The shipped `trampoline_ptx.h` bakes in the offsets of the fields it touches:
-// `1048600` is `req.map_update.value` and `2097184` is `resp`. Pinning them
-// here turns a silent layout skew into a build error on the host, which is
-// where it can be fixed.
-static_assert(offsetof(CommSharedMem, req) +
-			      offsetof(HelperCallRequest, map_update) +
-			      GPU_HELPER_MAX_BUF ==
-		      1048600,
-	      "CommSharedMem/req layout changed: regenerate trampoline_ptx.h");
-static_assert(offsetof(CommSharedMem, resp) == 2097184,
-	      "CommSharedMem/resp offset changed: regenerate trampoline_ptx.h");
-struct CUDAContext {
-	// Indicate whether cuda watcher thread should stop
-	std::shared_ptr<std::atomic<bool>> cuda_watcher_should_stop =
-		std::make_shared<std::atomic<bool>>(false);
-
-	// Per-process mailbox in pinned host memory. Every agent owns its own
-	// copy, so concurrent agents cannot steal or overwrite each other's
-	// helper requests.
-	cuda::CommSharedMem *cuda_shared_mem;
-	// Device-visible pointer of the private mailbox
-	uintptr_t cuda_shared_mem_device_pointer;
-	// Base address and size of the shm segment in this process. Values
-	// returned by host-side map lookups live inside this segment, so device
-	// pointers must be derived from the segment base.
-	uintptr_t shm_host_base;
-	std::size_t shm_size;
-	// Device-visible base address of the registered shm segment
-	uintptr_t shm_device_base;
-
-	CUDAContext();
-
-	// Owns a cudaFreeHost-managed raw pointer, so a defaulted move would
-	// copy it and free the mailbox twice. Instances are only held behind
-	// std::unique_ptr and are never moved.
-	CUDAContext(CUDAContext &&) = delete;
-	CUDAContext &operator=(CUDAContext &&) = delete;
-	CUDAContext(const CUDAContext &) = delete;
-	CUDAContext &operator=(const CUDAContext &) = delete;
-
-	virtual ~CUDAContext();
-};
-
-std::optional<std::unique_ptr<cuda::CUDAContext>> create_cuda_context();
-
-inline std::atomic<uintptr_t> &cuda_shared_mem_device_pointer_storage() noexcept
-{
-	static std::atomic<uintptr_t> value{ 0 };
-	return value;
-}
-
-inline void set_cuda_shared_mem_device_pointer(uintptr_t ptr) noexcept
-{
-	cuda_shared_mem_device_pointer_storage().store(ptr,
-						      std::memory_order_release);
-}
-
-inline uintptr_t get_cuda_shared_mem_device_pointer() noexcept
-{
-	return cuda_shared_mem_device_pointer_storage().load(
-		std::memory_order_acquire);
-}
-
-} // namespace cuda
-#endif
-
-
-
 class handler_manager;
 class bpftime_prog;
 
@@ -266,14 +109,8 @@ public:
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	std::optional<attach::nv_attach_impl *> find_nv_attach_impl() const;
-	// The per-process CUDA mailbox owned by this context (used by tests)
-	cuda::CommSharedMem *get_cuda_comm_shared_mem_ptr() const
-	{
-		return cuda_ctx ? cuda_ctx->cuda_shared_mem : nullptr;
-	}
-#endif
+	// The GPU helper mailbox of this context (used by tests), or null.
+	void *get_gpu_comm_shared_mem_ptr() const;
 
 private:
 	mutable std::mutex ctx_mutex;
@@ -284,13 +121,9 @@ private:
 	int destroy_all_attach_links_unlocked();
 	void reset_instantiated_state_unlocked();
 
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	// Start host thread for handling map requests from CUDA
-	void start_cuda_watcher_thread();
-	void stop_cuda_watcher_thread();
-	std::unique_ptr<cuda::CUDAContext> cuda_ctx;
-	std::thread cuda_watcher_thread;
-#endif
+	// Opaque per-process GPU attach state (mailbox and watcher thread)
+	// owned by the GPU attach backend under attach/nv_attach_impl.
+	void *gpu_attach_state = nullptr;
 
 	// Helpers provided by attach impls
 	std::map<int, bpftime_helper_info> helpers;
@@ -332,10 +165,6 @@ private:
 		int id, const bpf_perf_event_handler &perf_handler,
 		const handler_manager *manager);
 
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
-	std::vector<attach::MapBasicInfo>
-	create_map_basic_info(int filled_size);
-#endif
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);

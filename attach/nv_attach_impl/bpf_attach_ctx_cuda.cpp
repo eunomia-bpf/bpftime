@@ -1,14 +1,28 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (c) 2022, eunomia-bpf org
+// All rights reserved.
+//
+// CUDA attach backend: per-process helper mailbox, watcher thread, shm
+// segment device registration and the glue filling nv_attach_private_data.
+// It supplies the strong definitions of the weak hooks declared in
+// bpftime_gpu_hooks.hpp, so runtime/ stays free of CUDA source.
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "cuda_helper_abi.hpp"
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
 #include "nv_attach_impl.hpp"
+#include "nv_attach_private_data.hpp"
 #include <bpf_attach_ctx.hpp>
+#include <bpftime_gpu_hooks.hpp>
+#include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <optional>
-#include <cstdlib>
-#include <thread>
 #include <spdlog/spdlog.h>
+#include <thread>
+#include <unistd.h>
 #include "cuda.h"
 
 extern "C" {
@@ -16,63 +30,51 @@ extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size,
 				     uint64_t p1, uint64_t p2, uint64_t p3);
 }
 
-#define NV_SAFE_CALL_NO_THROW(x, error_message)                                \
-	do {                                                                   \
-		CUresult result = x;                                           \
-		if (result != CUDA_SUCCESS) {                                  \
-			SPDLOG_ERROR("error: {} failed with error code {}",    \
-				     #x, (int)result);                         \
-		}                                                              \
-	} while (0)
-
 namespace bpftime
 {
+
+// Device descriptor builder for the CUDA link, defined in gpu_map_ops.cpp.
+void nv_create_map_basic_info(
+	int filled_size, std::vector<attach::MapBasicInfo> *out);
+
 namespace
 {
+// One attach context exists per process, so a single watcher thread and a
+// single registered segment base are sufficient.
 std::atomic<bool> g_cuda_watcher_atexit_registered{ false };
 std::atomic<bool> g_cuda_watcher_stop{ false };
-std::atomic<std::thread *> g_cuda_watcher_thread{ nullptr };
+std::thread g_cuda_watcher_thread;
+std::atomic<uintptr_t> g_shm_device_base{ 0 };
 
 void stop_cuda_watcher_thread_at_exit()
 {
 	g_cuda_watcher_stop.store(true, std::memory_order_release);
-	if (auto *t = g_cuda_watcher_thread.exchange(
-		    nullptr, std::memory_order_acq_rel);
-	    t != nullptr && t->joinable())
-		t->join();
+	if (g_cuda_watcher_thread.joinable()) {
+		if (g_cuda_watcher_thread.get_id() ==
+		    std::this_thread::get_id())
+			g_cuda_watcher_thread.detach();
+		else
+			g_cuda_watcher_thread.join();
+	}
 }
 } // namespace
 
-void stop_cuda_watcher_before_shm_unmap()
-{
-	stop_cuda_watcher_thread_at_exit();
-}
+// The remaining entry points are the strong definitions of the runtime's weak
+// GPU hooks; they are the implementations themselves, not forwarding wrappers.
+extern "C" {
 
-std::optional<attach::nv_attach_impl *>
-bpf_attach_ctx::find_nv_attach_impl() const
+void bpftime_gpu_start_watcher(void *state)
 {
-	for (const auto &entry : this->attach_impl_holders) {
-		if (auto p =
-			    dynamic_cast<attach::nv_attach_impl *>(entry.get());
-		    p)
-			return p;
-	}
-	return {};
-}
-void bpf_attach_ctx::start_cuda_watcher_thread()
-{
-	if (!cuda_ctx)
+	auto *ctx = static_cast<cuda::CUDAContext *>(state);
+	if (g_cuda_watcher_thread.joinable())
 		return;
-	if (cuda_watcher_thread.joinable())
-		return;
-	auto flag = cuda_ctx->cuda_watcher_should_stop;
+	auto flag = ctx->cuda_watcher_should_stop;
 	g_cuda_watcher_stop.store(false, std::memory_order_release);
-	cuda_watcher_thread = std::thread([flag, this]() {
-		auto *ctx = cuda_ctx.get();
-
+	g_cuda_watcher_thread = std::thread([flag, ctx]() {
 		while (!flag->load(std::memory_order_acquire) &&
 		       !g_cuda_watcher_stop.load(std::memory_order_acquire)) {
-			if (ctx != nullptr && ctx->cuda_shared_mem->flag1 == 1) {
+			if (ctx != nullptr &&
+			    ctx->cuda_shared_mem->flag1 == 1) {
 				std::atomic_thread_fence(
 					std::memory_order_acquire);
 				ctx->cuda_shared_mem->flag1 = 0;
@@ -83,8 +85,6 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 				SPDLOG_DEBUG(
 					"CUDA Received call request id {}, map_ptr = {}, map_fd = {}",
 					req_id, map_ptr, map_fd);
-				auto start_time =
-					std::chrono::high_resolution_clock::now();
 				if (req_id ==
 				    (int)cuda::HelperOperation::MAP_LOOKUP) {
 					const auto &req =
@@ -149,8 +149,8 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 							} else {
 								// A host pointer outside the registered
 								// segment cannot be dereferenced by the
-								// device; fail explicitly instead of handing
-								// a bogus address to the kernel.
+								// device; fail explicitly instead of
+								// handing a bogus address to the kernel.
 								SPDLOG_WARN(
 									"CUDA: map lookup returned pointer {:x} outside the shm segment",
 									host_ptr);
@@ -243,7 +243,8 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 				}
 
 				// Make sure response writes are visible before signaling completion.
-				std::atomic_thread_fence(std::memory_order_seq_cst);
+				std::atomic_thread_fence(
+					std::memory_order_seq_cst);
 				ctx->cuda_shared_mem->flag2 = 1;
 				std::atomic_thread_fence(
 					std::memory_order_seq_cst);
@@ -257,54 +258,168 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 	if (!g_cuda_watcher_atexit_registered.exchange(
 		    true, std::memory_order_acq_rel))
 		std::atexit(stop_cuda_watcher_thread_at_exit);
-	g_cuda_watcher_thread.store(&cuda_watcher_thread,
-				    std::memory_order_release);
 }
 
-void bpf_attach_ctx::stop_cuda_watcher_thread()
+void *bpftime_gpu_create_attach_state()
 {
-	if (!cuda_ctx)
-		return;
-	auto flag = cuda_ctx->cuda_watcher_should_stop;
-	if (flag)
-		flag->store(true, std::memory_order_release);
-	std::thread *expected = &cuda_watcher_thread;
-	g_cuda_watcher_thread.compare_exchange_strong(
-		expected, nullptr, std::memory_order_acq_rel);
-	if (cuda_watcher_thread.joinable()) {
-		// The watcher cannot join itself; detach so ~std::thread does
-		// not terminate the process.
-		if (cuda_watcher_thread.get_id() == std::this_thread::get_id())
-			cuda_watcher_thread.detach();
-		else
-			cuda_watcher_thread.join();
+	SPDLOG_INFO("Initializing per-process CUDA communication memory");
+	auto cuda_ctx = cuda::create_cuda_context();
+	if (!cuda_ctx || (*cuda_ctx)->cuda_shared_mem == nullptr)
+		return nullptr;
+	SPDLOG_INFO("CUDA context created");
+	return cuda_ctx->release();
+}
+
+void bpftime_gpu_destroy_attach_state(void *state)
+{
+	delete static_cast<cuda::CUDAContext *>(state);
+}
+
+bool bpftime_gpu_register_host_memory(void *base, size_t size)
+{
+	const auto prefault_range = [](void *addr, std::size_t range_size) {
+		constexpr std::size_t kPageSize = 4096;
+		volatile unsigned char sink = 0;
+		auto *p = static_cast<volatile unsigned char *>(addr);
+		for (std::size_t i = 0; i < range_size; i += kPageSize) {
+			sink = static_cast<unsigned char>(sink ^ p[i]);
+		}
+	};
+
+	// Ensure we can map host memory into device address space
+	cudaError_t flag_err = cudaSetDeviceFlags(cudaDeviceMapHost);
+	if (flag_err != cudaSuccess &&
+	    flag_err != cudaErrorSetOnActiveProcess) {
+		SPDLOG_WARN("cudaSetDeviceFlags(cudaDeviceMapHost) failed: {}",
+			    cudaGetErrorString(flag_err));
 	}
+	if (flag_err == cudaErrorSetOnActiveProcess) {
+		// Clear the sticky error
+		cudaGetLastError();
+	}
+
+	prefault_range(base, size);
+
+	cudaError_t err = cudaHostRegister(
+		base, size,
+		cudaHostRegisterMapped | cudaHostRegisterPortable);
+	if (err != cudaSuccess) {
+		SPDLOG_ERROR("cudaHostRegister() failed: {}",
+			     cudaGetErrorString(err));
+		return false;
+	}
+
+	void *device_ptr = nullptr;
+	err = cudaHostGetDevicePointer(&device_ptr, base, 0);
+	if (err != cudaSuccess) {
+		cudaGetLastError();
+		SPDLOG_WARN(
+			"cudaHostGetDevicePointer() for shm segment failed: {}",
+			cudaGetErrorString(err));
+	} else {
+		g_shm_device_base.store(reinterpret_cast<uintptr_t>(device_ptr),
+					std::memory_order_release);
+	}
+
+	SPDLOG_INFO("Registered shared memory with CUDA: addr={} size={}", base,
+		    size);
+	return true;
+}
+
+void bpftime_gpu_unregister_host_memory(void *base)
+{
+	if (g_shm_device_base.exchange(0, std::memory_order_acq_rel) == 0)
+		return;
+	cudaError_t err = cudaHostUnregister(base);
+	if (err != cudaSuccess) {
+		// Suppress noisy teardown errors which are benign during
+		// shutdown.
+		if (err == cudaErrorCudartUnloading ||
+		    err == cudaErrorInvalidValue ||
+		    err == cudaErrorInsufficientDriver) {
+			return;
+		}
+		SPDLOG_WARN("cudaHostUnregister() failed: {}",
+			    cudaGetErrorString(err));
+		return;
+	}
+	SPDLOG_INFO("bpftime: Unregistered host memory from CUDA");
+}
+
+bool bpftime_gpu_is_nv_attach_private_data(void *data)
+{
+	return dynamic_cast<attach::nv_attach_private_data *>(
+		       static_cast<attach::attach_private_data *>(data)) !=
+	       nullptr;
+}
+int bpftime_gpu_instantiate_link(void *state, void *data, void *impl,
+				 const void *insns, size_t insn_cnt,
+				 const char *prog_name, int attach_type,
+				 int *attach_id_out)
+{
+	auto *ctx = static_cast<cuda::CUDAContext *>(state);
+	auto *nv_data = dynamic_cast<attach::nv_attach_private_data *>(
+		static_cast<attach::attach_private_data *>(data));
+	if (!nv_data)
+		return -EINVAL;
+	nv_data->program_name = prog_name;
+	nv_data->comm_shared_mem = ctx->cuda_shared_mem_device_pointer;
+	nv_data->instructions.assign(
+		static_cast<const ebpf_inst *>(insns),
+		static_cast<const ebpf_inst *>(insns) + insn_cnt);
+	SPDLOG_INFO(
+		"Loaded {} instructions (original) for cuda ebpf program",
+		insn_cnt);
+	nv_create_map_basic_info(1024, &nv_data->map_basic_info);
+	*attach_id_out =
+		static_cast<attach::base_attach_impl *>(impl)
+			->create_attach_with_ebpf_callback(
+				[](void *, size_t, uint64_t *) -> int {
+					return 0;
+				},
+				*nv_data, attach_type);
+	return 0;
+}
+
+} // extern "C"
+
+// Hooks with no standalone implementation function: the stop/teardown entry
+// points and the mailbox accessor over the opaque per-process state.
+extern "C" {
+void bpftime_gpu_stop_watcher(void *state)
+{
+	auto *ctx = static_cast<cuda::CUDAContext *>(state);
+	if (ctx && ctx->cuda_watcher_should_stop)
+		ctx->cuda_watcher_should_stop->store(true,
+						      std::memory_order_release);
+	stop_cuda_watcher_thread_at_exit();
+}
+void *bpftime_gpu_comm_shared_mem(void *state)
+{
+	return static_cast<cuda::CUDAContext *>(state)->cuda_shared_mem;
+}
+void bpftime_gpu_before_shm_unmap(void)
+{
+	stop_cuda_watcher_thread_at_exit();
+}
+} // extern "C"
+
+uintptr_t nv_get_shm_device_base() noexcept
+{
+	return g_shm_device_base.load(std::memory_order_acquire);
 }
 
 namespace cuda
 {
-
-void cuda_context_destroyer(CUcontext ptr)
-{
-	NV_SAFE_CALL_NO_THROW(cuCtxDestroy(ptr), "destroy cuda context");
-}
-void cuda_module_destroyer(CUmodule ptr)
-{
-	NV_SAFE_CALL_NO_THROW(cuModuleUnload(ptr), "Unload CUDA module");
-}
-
 std::optional<std::unique_ptr<cuda::CUDAContext>> create_cuda_context()
 {
-	SPDLOG_INFO("Initializing per-process CUDA communication memory");
 	auto cuda_ctx = std::make_optional(
 		std::make_unique<cuda::CUDAContext>());
-	if ((*cuda_ctx)->cuda_shared_mem == nullptr) {
+	if ((*cuda_ctx)->cuda_shared_mem == nullptr)
 		return std::nullopt;
-	}
-
-	SPDLOG_INFO("CUDA context created");
 	return cuda_ctx;
 }
+
 CUDAContext::~CUDAContext()
 {
 	SPDLOG_INFO("Destructing CUDAContext");
@@ -345,18 +460,17 @@ CUDAContext::CUDAContext()
 	}
 	cuda_shared_mem_device_pointer =
 		reinterpret_cast<uintptr_t>(device_ptr);
-	set_cuda_shared_mem_device_pointer(cuda_shared_mem_device_pointer);
-
 	// Record this process's view of the shm segment. Host pointers returned
 	// by map lookups live inside it and must be rebased on shm_device_base.
-	// A context can exist before the global segment does (the get_stack
-	// unit tests keep one at namespace scope). There is no segment to
-	// record then, and reading it would dereference its null header.
+	// A context can exist before the global segment does (unit tests keep
+	// one at namespace scope). There is no segment to record then, and
+	// reading it would dereference its null header.
 	if (bpftime_global_shm_is_initialized()) {
 		auto &shm = shm_holder.global_shared_memory;
 		shm_host_base = shm.get_segment_base();
 		shm_size = shm.get_segment_size();
-		shm_device_base = shm.get_cuda_segment_device_base();
+		shm_device_base =
+			g_shm_device_base.load(std::memory_order_acquire);
 	}
 	if (shm_device_base == 0) {
 		SPDLOG_WARN(
