@@ -50,9 +50,45 @@ pub unsafe fn atomic_store_bytes(dst: *mut u8, src: *const u8, len: usize) {
 pub unsafe fn atomic_zero_bytes(dst: *mut u8, len: usize) {
     atomic_store_bytes(dst, core::ptr::null(), len);
 }
+// Use the same chunk widths as stores: overlapping atomic accesses of
+// different sizes during slot reuse are undefined in Rust.
+macro_rules! compare {
+    ($src:ident, $other:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
+        $loop $len - $i >= $n && ($src.add($i) as usize) % $n == 0 {
+            let value = (&*$src.add($i).cast::<$a>()).load(Ordering::Relaxed);
+            if value != $other.add($i).cast::<$t>().read_unaligned() {
+                return false;
+            }
+            $i += $n;
+        }
+    };
+}
 pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
-    (0..len).all(|i| {
-        (&*a.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed)
-            == (&*b.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed)
-    })
+    let mut i = 0;
+    chunks!(compare, a, b, len, i);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compare_matches_store_widths_and_checks_every_tail_byte() {
+        let mut shared = [0u64; 4];
+        let mut local = [0u8; 33];
+        for offset in 0..8 {
+            for len in 0..=24 {
+                unsafe {
+                    let dst = shared.as_mut_ptr().cast::<u8>().add(offset);
+                    let src = local.as_mut_ptr().add(1);
+                    super::atomic_store_bytes(dst, src, len);
+                    assert!(super::atomic_cmp_bytes(dst, src, len));
+                    for i in 0..len {
+                        src.add(i).write(1);
+                        assert!(!super::atomic_cmp_bytes(dst, src, len));
+                        src.add(i).write(0);
+                    }
+                }
+            }
+        }
+    }
 }
