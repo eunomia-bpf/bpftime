@@ -20,16 +20,11 @@
 //! All state is caller-owned; no heap, globals or allocation. Checked offsets
 //! and indices keep every path panic-free.
 
-use crate::shm::atomic::{align_up, atomic_load_bytes, atomic_store_bytes};
-use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-
-// Linux UAPI errno values returned through the C ABI.
-const EINVAL: i64 = 22;
-const ENOENT: i64 = 2;
-const EEXIST: i64 = 17;
-const ENOMEM: i64 = 12;
-const ENOSPC: i64 = 28;
-const EBUSY: i64 = 16;
+use crate::sys::{
+    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, read_key,
+    EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
+};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 const NIL: u32 = u32::MAX;
 const FLAG_IM: u32 = 1; // Intermediate node: no value.
 const LOOKUP_ATTEMPTS: u32 = 8;
@@ -68,6 +63,7 @@ struct Header {
 const _: () = assert!(core::mem::size_of::<NodeHdr>() == NODE_HDR_SIZE);
 const _: () = assert!(NODE_HDR_SIZE.is_multiple_of(8));
 
+#[forbid(unsafe_code)]
 impl Header {
     /// Checked geometry and total size; malformed parameters return `None`.
     fn layout(key_size: u32, value_size: u32, max_entries: u32) -> Option<(Self, usize)> {
@@ -106,53 +102,46 @@ impl Header {
         };
         Some((h, total))
     }
+    fn node_base(&self, idx: u32) -> *mut u8 {
+        offset(self, self.nodes_off + idx as usize * self.stride)
+    }
+    fn data(&self, idx: u32) -> *mut u8 {
+        self.node_base(idx).wrapping_add(NODE_HDR_SIZE)
+    }
+    fn value(&self, idx: u32) -> *mut u8 {
+        self.node_base(idx).wrapping_add(self.val_off)
+    }
+}
+
+impl Header {
     /// # Safety: `base` is null or a mapped `Header` region.
-    unsafe fn at(base: *mut u8) -> Option<&'static Self> {
-        if base.is_null() {
-            return None;
-        }
-        let h = &*base.cast::<Self>();
-        (h.magic.load(Ordering::Relaxed) == MAGIC).then_some(h)
-    }
-    unsafe fn base(&self) -> *mut u8 {
-        (self as *const Self).cast::<u8>().cast_mut()
-    }
-    unsafe fn node_base(&self, idx: u32) -> *mut u8 {
-        self.base()
-            .add(self.nodes_off)
-            .add(idx as usize * self.stride)
+    unsafe fn at<'a>(base: *mut u8) -> Option<&'a Self> {
+        base.cast::<Self>()
+            .as_ref()
+            .filter(|h| h.magic.load(Ordering::Relaxed) == MAGIC)
     }
     unsafe fn hdr(&self, idx: u32) -> &NodeHdr {
-        &*self.node_base(idx).cast::<NodeHdr>()
-    }
-    unsafe fn data(&self, idx: u32) -> *mut u8 {
-        self.node_base(idx).add(NODE_HDR_SIZE)
-    }
-    unsafe fn value(&self, idx: u32) -> *mut u8 {
-        self.node_base(idx).add(self.val_off)
+        &*self.node_base(idx).cast()
     }
     /// FIFO slot for a monotonic counter; zero pool size has a safe fallback.
     unsafe fn ring_slot(&self, position: u64) -> &AtomicU32 {
         let pool = self.pool_size as u64;
         let index = if pool == 0 { 0 } else { position % pool };
-        &*self
-            .base()
-            .add(self.ring_off)
-            .add(index as usize * 4)
+        &*offset(self, self.ring_off)
             .cast::<AtomicU32>()
+            .add(index as usize)
     }
     /// Big-endian bit `index`; out-of-range reads report zero like C++.
     unsafe fn bit(&self, data: *const u8, index: usize) -> usize {
         if index >= self.max_prefixlen as usize {
             return 0;
         }
-        let byte = (*data.add(index / 8).cast::<AtomicU8>()).load(Ordering::Relaxed);
+        let byte = atom8(data.add(index / 8)).load(Ordering::Relaxed);
         ((byte >> (7 - index % 8)) & 1) as usize
     }
-    /// Only extracted bits 0/1 reach `get_unchecked`, removing the bounds-check
-    /// panic branch without weakening that invariant.
+    /// Only extracted bits 0/1 reach the child array. Mask for panic-free indexing.
     unsafe fn child_at(&self, idx: u32, bit: usize) -> &AtomicU32 {
-        self.hdr(idx).child.get_unchecked(bit)
+        &self.hdr(idx).child[bit & 1]
     }
     unsafe fn child(&self, idx: u32, key: *const u8, plen: u32) -> &AtomicU32 {
         self.child_at(idx, self.bit(key.add(4), plen as usize))
@@ -167,32 +156,7 @@ impl Header {
         key_prefix: u32,
     ) -> usize {
         let limit = prefixlen.min(key_prefix).min(self.max_prefixlen) as usize;
-        if limit == 0 {
-            return 0;
-        }
-        let node_bits = self.data(idx);
-        let key_bits = key.add(4);
-        let data_size = self.data_size as usize;
-        let (mut off, mut matched) = (0usize, 0usize);
-        macro_rules! words {
-            ($a:ty, $u:ty, $w:ty, $bits:expr, $bytes:expr, $lz_sub:expr, $loop:tt) => {
-                $loop matched < limit && off + $bytes <= data_size {
-                    let diff = ((*node_bits.add(off).cast::<$a>()).load(Ordering::Relaxed) as $w
-                        ^ key_bits.add(off).cast::<$u>().read_unaligned() as $w).to_be();
-                    if diff != 0 {
-                        return limit.min(matched + diff.leading_zeros() as usize - $lz_sub);
-                    }
-                    off += $bytes;
-                    matched += $bits;
-                }
-            };
-        }
-        words!(AtomicU64, u64, u64, 64, 8, 0, while);
-        // Match the shared copier's 4/2-byte tail widths to avoid mixed-width atomics.
-        words!(AtomicU32, u32, u64, 32, 4, 0, if);
-        words!(AtomicU16, u16, u16, 16, 2, 0, if);
-        words!(AtomicU8, u8, u8, 8, 1, 0, while);
-        limit
+        atomic_prefix(self.data(idx), key.add(4), self.data_size as usize, limit)
     }
 
     /// Fresh nodes first, then the FIFO ring. Under the writer lock, one
@@ -269,14 +233,12 @@ impl Header {
                 continue;
             }
             if found == NIL {
-                set_err(err_out, -ENOENT);
-                return core::ptr::null_mut();
+                return fail(err_out, -ENOENT);
             }
             // The FIFO ring keeps the inline value readable after deletion.
             return self.value(found);
         }
-        set_err(err_out, -EBUSY); // Contended trylock skip.
-        core::ptr::null_mut()
+        fail(err_out, -EBUSY) // Contended trylock skip.
     }
 
     /// First-key iteration follows the leftmost child to the first real node.
@@ -462,18 +424,13 @@ impl Header {
     }
 }
 
-unsafe fn set_err(err_out: *mut i32, value: i64) {
-    if !err_out.is_null() {
-        err_out.write(value as i32);
-    }
-}
 /// Validate an initialized buffer and its map-sized LPM key.
-unsafe fn checked_key(base: *mut u8, key: *const u8) -> Option<(&'static Header, u32)> {
+unsafe fn checked_key<'a>(base: *mut u8, key: *const u8) -> Option<(&'a Header, u32)> {
     let h = Header::at(base)?;
     if key.is_null() {
         return None;
     }
-    let prefix = key.cast::<u32>().read_unaligned();
+    let prefix = read_key(key);
     (prefix <= h.max_prefixlen).then_some((h, prefix))
 }
 
@@ -511,8 +468,7 @@ pub(crate) unsafe fn bpftime_runtime_rs_lpm_lookup(
     err_out: *mut i32,
 ) -> *mut u8 {
     let Some((h, prefix)) = checked_key(base, key) else {
-        set_err(err_out, -EINVAL);
-        return core::ptr::null_mut();
+        return fail(err_out, -EINVAL);
     };
     h.lookup(key, prefix, err_out)
 }

@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Foreign buffers must be valid for their supplied lengths. All arithmetic
 // and indexing below is bounded; OS access and PRNG seeding stay in C++.
+use crate::sys::{EINVAL, ENOSPC};
 use core::ffi::{c_char, c_int};
 extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
 }
+#[forbid(unsafe_code)]
 pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^ (z >> 31)
 }
 pub(crate) unsafe fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
+    if state.is_null() {
+        return 0;
+    }
     let mut s = state.read();
     s ^= s >> 12;
     s ^= s << 25;
@@ -27,7 +32,7 @@ pub(crate) unsafe fn bpftime_csum_diff(
     seed: i32,
 ) -> i64 {
     if from_size % 4 != 0 || to_size % 4 != 0 {
-        return -22;
+        return -EINVAL;
     }
     let mut sum = seed;
     for (ptr, size, invert) in [(from, from_size, true), (to, to_size, false)] {
@@ -40,12 +45,15 @@ pub(crate) unsafe fn bpftime_csum_diff(
         }
     }
     if sum < 0 {
-        -22
+        -EINVAL
     } else {
         sum as i64
     }
 }
 pub(crate) unsafe fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
+    if a.is_null() || b.is_null() {
+        return -EINVAL;
+    }
     for i in 0..size as usize {
         let (x, y) = (a.add(i).read(), b.add(i).read());
         if x != y || x == 0 {
@@ -55,6 +63,9 @@ pub(crate) unsafe fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i
     0
 }
 pub(crate) unsafe fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
+    if dst.is_null() || src.is_null() {
+        return -EINVAL;
+    }
     for i in 0..size as usize {
         let c = src.add(i).read();
         dst.add(i).write(if i == size as usize - 1 { 0 } else { c });
@@ -75,17 +86,17 @@ unsafe fn prepare(
     len: u64,
     args: *mut u64,
     scratch: *mut u8,
-    read: Option<ProbeRead>,
+    read: ProbeRead,
 ) -> i64 {
     if fmt.is_null() || len % 8 != 0 || len > 96 || (len != 0 && data == 0) {
-        return -22;
+        return -EINVAL;
     }
     let mut end = 0;
     while end < limit && fmt.add(end).read() != 0 {
         end += 1;
     }
     if end == limit {
-        return -22;
+        return -EINVAL;
     }
     if len != 0 {
         core::ptr::copy_nonoverlapping(data as *const u8, args as *mut u8, len as usize);
@@ -95,7 +106,7 @@ unsafe fn prepare(
         let c = fmt.add(i).read();
         i += 1;
         if (c < 0x20 && !(9..=13).contains(&c)) || c == 0x7f {
-            return -22;
+            return -EINVAL;
         }
         if c != b'%' {
             continue;
@@ -105,7 +116,7 @@ unsafe fn prepare(
             continue;
         }
         if n >= len as usize / 8 {
-            return -22;
+            return -EINVAL;
         }
         while i < end && matches!(fmt.add(i).read(), b'0' | b'+' | b'-' | b' ') {
             i += 1;
@@ -114,15 +125,15 @@ unsafe fn prepare(
             i += 1;
         }
         if i == end {
-            return -22;
+            return -EINVAL;
         }
         let c = fmt.add(i).read();
         if c == b's' && !scratch.is_null() {
             if used == 512 {
-                return -28;
+                return -ENOSPC;
             }
             let Some(read) = read else {
-                return -22;
+                return -EINVAL;
             };
             let got = read(
                 scratch.add(used) as u64,
@@ -149,7 +160,7 @@ unsafe fn prepare(
                 }
             }
             if i == end || !matches!(fmt.add(i).read(), b'd' | b'i' | b'u' | b'x' | b'X') {
-                return -22;
+                return -EINVAL;
             }
         }
         n += 1;
@@ -167,6 +178,9 @@ macro_rules! render {
     }};
 }
 pub(crate) unsafe fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
+    if fmt == 0 {
+        return -EINVAL as u64;
+    }
     printf(fmt as *const c_char, a, b, c);
     0
 }
@@ -200,7 +214,7 @@ pub(crate) unsafe fn bpftime_rs_snprintf(
     read: ProbeRead,
 ) -> u64 {
     if size != 0 && dst == 0 {
-        return (-22i64) as u64;
+        return (-EINVAL) as u64;
     }
     let mut a = [0u64; 12];
     let mut scratch = [0u8; 512];
@@ -211,7 +225,7 @@ pub(crate) unsafe fn bpftime_rs_snprintf(
         len,
         a.as_mut_ptr(),
         scratch.as_mut_ptr(),
-        Some(read),
+        read,
     );
     if rc < 0 {
         return rc as u64;
@@ -224,7 +238,7 @@ pub(crate) unsafe fn bpftime_rs_snprintf(
         fmt as *const c_char
     );
     if ret < 0 {
-        (-22i64) as u64
+        (-EINVAL) as u64
     } else {
         ret as u64 + 1
     }
@@ -235,6 +249,12 @@ pub(crate) unsafe fn bpftime_rs_neutralize_core_poison(
     context: *const u8,
     notify: PoisonNotify,
 ) {
+    let Some(notify) = notify else {
+        return;
+    };
+    if insns.is_null() {
+        return;
+    }
     let mut i = 0;
     while i < count {
         let p = insns.add(i * 8);
@@ -251,5 +271,5 @@ pub(crate) unsafe fn bpftime_rs_neutralize_core_poison(
         i += 1;
     }
 }
-pub(crate) type PoisonNotify = extern "C" fn(usize, *const u8);
-pub(crate) type ProbeRead = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64;
+pub(crate) type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
+pub(crate) type ProbeRead = Option<unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64>;

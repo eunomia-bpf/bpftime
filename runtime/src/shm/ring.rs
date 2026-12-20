@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Byte positions in a power-of-two ring. Callers publish only after writing.
-use super::atomic::align_up;
-use core::ptr;
-
-pub(crate) const E2BIG: i32 = 7;
-pub(crate) const EINVAL: i32 = 22;
-pub(crate) const ENOSPC: i32 = 28;
+#![forbid(unsafe_code)]
+use crate::sys::{align_up, E2BIG, EINVAL, ENOSPC};
 
 pub(crate) struct Ring(usize);
 
@@ -23,7 +19,6 @@ pub(crate) struct Reservation {
     pub end: u64,
 }
 
-#[forbid(unsafe_code)]
 impl Ring {
     pub fn new(data: *const u8, tail: *const u64, head: *const u64, cap: usize) -> Option<Self> {
         (!data.is_null() && !tail.is_null() && !head.is_null() && cap.is_power_of_two())
@@ -38,7 +33,7 @@ impl Ring {
         pos as usize & (self.0 - 1)
     }
 
-    fn span(&self, pos: u64) -> (usize, usize) {
+    pub fn span(&self, pos: u64) -> (usize, usize) {
         let offset = self.offset(pos);
         (offset, self.0 - offset)
     }
@@ -49,7 +44,7 @@ impl Ring {
         tail: u64,
         size: usize,
         wrap: Wrap,
-    ) -> Result<Reservation, i32> {
+    ) -> Result<Reservation, i64> {
         let (offset, remaining) = self.span(head);
         let (padding, limit, invalid) = match wrap {
             Wrap::Pad if size > self.0 => return Err(-E2BIG),
@@ -72,25 +67,5 @@ impl Ring {
             padding,
             end,
         })
-    }
-}
-
-impl Ring {
-    /// Copy one part of a reserved split record from non-overlapping storage.
-    #[inline]
-    pub unsafe fn write(&self, base: *mut u8, pos: u64, src: *const u8, len: usize) {
-        let (off, first) = self.span(pos);
-        if len <= first {
-            ptr::copy_nonoverlapping(src, base.add(off), len);
-        } else {
-            Self::write_split(base, off, src, len, first);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn write_split(base: *mut u8, off: usize, src: *const u8, len: usize, first: usize) {
-        ptr::copy_nonoverlapping(src, base.add(off), first);
-        ptr::copy_nonoverlapping(src.add(first), base, len - first);
     }
 }
