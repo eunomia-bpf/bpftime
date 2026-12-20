@@ -2,9 +2,9 @@ all: benchmark test
 test: test.c
 	gcc test.c -g -O3 -lpthread -o test
 
-# test with the files in bpf-loader. bpf_performance has no Makefile: the
-# Benchmarks workflow clones and builds it separately, so skip it here.
-TEST_CASES_DIRS=$(filter-out $(SKIP_TESTS) bpf_performance,$(shell ls -l $(./) | grep ^d | awk '{print $$9}'))
+# CMake-only benchmarks are built by the top-level build. Recurse only into
+# directories with their own Makefile.
+TEST_CASES_DIRS=$(filter-out $(SKIP_TESTS),$(patsubst %/Makefile,%,$(wildcard */Makefile)))
 benchmark: $(TEST_CASES_DIRS)
 
 .PHONY:$(TEST_CASES_DIRS)
