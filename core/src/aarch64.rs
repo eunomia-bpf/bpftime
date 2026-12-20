@@ -36,10 +36,10 @@ pub fn target(i: u32, pc: u64) -> Option<u64> {
         let page = i & 0x80000000 != 0;
         Some(
             (if page { pc & !4095 } else { pc })
-                .wrapping_add_signed(signed(imm, 21) << if page { 12 } else { 0 }),
+                .wrapping_add((signed(imm, 21) << if page { 12 } else { 0 }) as u64),
         )
     } else {
-        class(i).map(|(m, s, b, a)| pc.wrapping_add_signed(signed((i & m) >> s, b) << a))
+        class(i).map(|(m, s, b, a)| pc.wrapping_add((signed((i & m) >> s, b) << a) as u64))
     }
 }
 pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {

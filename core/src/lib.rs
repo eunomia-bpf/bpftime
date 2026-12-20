@@ -5,13 +5,13 @@ pub mod aarch64;
 pub mod return_stack;
 pub mod x86;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i32)]
+#[repr(u32)]
 pub enum Error {
-    Invalid = -22,
-    Unsupported = -95,
-    Range = -34,
-    Capacity = -28,
-    Validation = -74,
+    Invalid = (-22i32) as u32,
+    Unsupported = (-95i32) as u32,
+    Range = (-34i32) as u32,
+    Capacity = (-28i32) as u32,
+    Validation = (-74i32) as u32,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 pub fn delta(target: u64, next: u64, bits: u32) -> Result<i64> {
@@ -36,7 +36,9 @@ pub fn window(b: &[u8], start: usize, len: usize) -> Result<&[u8]> {
 }
 pub fn write(b: &mut [u8], start: usize, v: &[u8]) -> Result<()> {
     let end = start.checked_add(v.len()).ok_or(Error::Range)?;
-    let dst = b.get_mut(start..end).ok_or(Error::Capacity)?;
+    let Some(dst) = b.get_mut(start..end) else {
+        return Err(Error::Capacity);
+    };
     dst.copy_from_slice(v);
     Ok(())
 }

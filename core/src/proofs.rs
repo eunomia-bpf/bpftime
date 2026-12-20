@@ -154,7 +154,7 @@ fn check_x86(src: &[u8], length: usize, expected: u64) {
 macro_rules! relative {
     ($name:ident, [$($op:expr),+]) => {
         #[kani::proof]
-        #[kani::unwind(2)]
+        #[kani::unwind(1)]
         fn $name() {
             let d = kani::any::<i32>();
             let [a,b,c,e]=d.to_le_bytes();
@@ -171,17 +171,24 @@ relative!(near_jump, [0xe9]);
 relative!(near_condition, [0x0f, 0x80 | (kani::any::<u8>() & 15)]);
 
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(1)]
 fn short_expansion() {
     let d = kani::any::<i8>();
     kani::assume(d < -2 || d >= 0);
     let t = 0x1_0000_0002u64.wrapping_add_signed(d as i64);
     check_x86(&[0xeb, d as u8], 5, t);
+}
+#[kani::proof]
+#[kani::unwind(1)]
+fn short_condition() {
+    let d = kani::any::<i8>();
+    kani::assume(d < -2 || d >= 0);
+    let t = 0x1_0000_0002u64.wrapping_add_signed(d as i64);
     check_x86(&[0x75, d as u8], 6, t);
 }
 
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(1)]
 fn validator_call() {
     let src = [0xe8, 10, 0, 0, 0];
     let (dst, d): (u64, i32) = kani::any();

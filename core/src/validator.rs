@@ -12,7 +12,7 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
         return Err(Error::Range);
     }
     let (mut s, mut d) = (0, 0);
-    while s < b.consumed {
+    loop {
         let a = x86::decode(src.get(s..).ok_or(Error::Invalid)?)?;
         let z = x86::decode(b.bytes.get(d..b.len).ok_or(Error::Validation)?)?;
         if a.relative != z.relative
@@ -21,21 +21,7 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
         {
             return Err(Error::Validation);
         }
-        if a.width == z.width && a.len == z.len {
-            let left = window(src, s, a.len)?;
-            let right = window(&b.bytes, d, z.len)?;
-            let end = a.displacement + a.width;
-            if left.get(..a.displacement) != right.get(..a.displacement)
-                || left.get(end..) != right.get(end..)
-            {
-                return Err(Error::Validation);
-            }
-        } else if !matches!(
-            (a.relative, a.width, z.width),
-            (Relative::Jump | Relative::Cond(_), 1, 4)
-        ) {
-            return Err(Error::Validation);
-        }
+        compare(src, b, s, d, a, z)?;
         if a.relative != Relative::None {
             let old = x86::target(
                 src.get(s..).ok_or(Error::Validation)?,
@@ -48,26 +34,61 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
                 z,
             )?;
             let expected = if old >= pc && old < pc.wrapping_add(b.consumed as u64) {
-                let (mut x, mut y) = (0, 0);
-                while pc.wrapping_add(x as u64) < old {
-                    x += x86::decode(src.get(x..).ok_or(Error::Validation)?)?.len;
-                    y += x86::decode(b.bytes.get(y..b.len).ok_or(Error::Validation)?)?.len;
-                }
-                if pc.wrapping_add(x as u64) != old || a.relative == Relative::Rip {
-                    return Err(Error::Validation);
-                }
-                dst.wrapping_add(y as u64)
+                remap(src, b, pc, dst, old, a.relative == Relative::Rip)?
             } else {
                 old
             };
-            if new != expected || crate::delta(expected, dst + (d + z.len) as u64, 32).is_err() {
-                return Err(Error::Validation);
-            }
+            check_target(new, expected, dst + (d + z.len) as u64)?;
         }
         s += a.len;
         d += z.len;
+        if s >= b.consumed {
+            break;
+        }
     }
     if s != b.consumed || d != b.len {
+        return Err(Error::Validation);
+    }
+    Ok(())
+}
+fn remap(src: &[u8], b: &Block, pc: u64, dst: u64, old: u64, rip: bool) -> Result<u64> {
+    let (mut x, mut y) = (0, 0);
+    while pc.wrapping_add(x as u64) < old {
+        x += x86::decode(src.get(x..).ok_or(Error::Validation)?)?.len;
+        y += x86::decode(b.bytes.get(y..b.len).ok_or(Error::Validation)?)?.len;
+    }
+    if pc.wrapping_add(x as u64) != old || rip {
+        return Err(Error::Validation);
+    }
+    Ok(dst.wrapping_add(y as u64))
+}
+fn check_target(new: u64, expected: u64, next: u64) -> Result<()> {
+    if new != expected || crate::delta(expected, next, 32).is_err() {
+        return Err(Error::Validation);
+    }
+    Ok(())
+}
+fn compare(
+    src: &[u8],
+    b: &Block,
+    s: usize,
+    d: usize,
+    a: x86::Instruction,
+    z: x86::Instruction,
+) -> Result<()> {
+    if a.width == z.width && a.len == z.len {
+        let left = window(src, s, a.len)?;
+        let right = window(&b.bytes, d, z.len)?;
+        let end = a.displacement + a.width;
+        if left.get(..a.displacement) != right.get(..a.displacement)
+            || left.get(end..) != right.get(end..)
+        {
+            return Err(Error::Validation);
+        }
+    } else if a.width != 1
+        || z.width != 4
+        || !matches!(a.relative, Relative::Jump | Relative::Cond(_))
+    {
         return Err(Error::Validation);
     }
     Ok(())
