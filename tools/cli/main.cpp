@@ -1,5 +1,5 @@
 #include "bpftime_shm.hpp"
-#include "bpftime_agent_ipc.hpp"
+#include "bpftime_agent_ipc.h"
 #include <bpftime_logger.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <cerrno>
@@ -333,12 +333,21 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 }
 
 #if __linux__
-// Detach joins the auto-refresh worker and may wait up to 2 s for patched
-// CUDA kernels, so it legitimately outlasts the 1 s default IPC timeout.
-constexpr int agent_detach_timeout_ms = 10000;
-static bool ipc_response_is_ok(const std::string &resp)
+// Detaching patched CUDA kernels can take several seconds.
+static bool agent_ipc_ok(pid_t pid, const char *request,
+			 char (&reply)[AGENT_IPC_REPLY_SIZE])
 {
-	return resp.rfind("ok", 0) == 0;
+	int fd = agent_ipc_connect(pid, 10000);
+	if (fd < 0)
+		return false;
+	ssize_t n = -1;
+	if (agent_ipc_send(fd, request, strlen(request)) &&
+	    !shutdown(fd, SHUT_WR))
+		n = agent_ipc_recv(fd, reply, sizeof(reply));
+	close(fd);
+	if (n < 0 || n == sizeof(reply))
+		reply[0] = 0;
+	return strncmp(reply, "ok", 2) == 0;
 }
 #endif
 
@@ -1110,10 +1119,8 @@ int main(int argc, const char **argv)
 		// Prefer IPC refresh if an agent is already present in the
 		// target process; fall back to Frida injection otherwise.
 		std::string req = "refresh " + agent_arg;
-		std::string refresh_resp;
-		if (bpftime::try_send_agent_ipc(pid, req, &refresh_resp,
-						agent_detach_timeout_ms) &&
-		    ipc_response_is_ok(refresh_resp)) {
+		char refresh_resp[AGENT_IPC_REPLY_SIZE] = {};
+		if (agent_ipc_ok(pid, req.c_str(), refresh_resp)) {
 			spdlog::info("trace: refreshed existing agent via IPC");
 			agent_attached = true;
 		} else
@@ -1127,11 +1134,9 @@ int main(int argc, const char **argv)
 		int status = 0;
 #if __linux__
 		auto detach_agent = [&]() {
-			std::string detach_resp;
-			bool detached = bpftime::try_send_agent_ipc(
-						pid, "detach", &detach_resp,
-						agent_detach_timeout_ms) &&
-					ipc_response_is_ok(detach_resp);
+			char detach_resp[AGENT_IPC_REPLY_SIZE] = {};
+			bool detached =
+				agent_ipc_ok(pid, "detach", detach_resp);
 			if (!detached) {
 				rc = 1;
 				spdlog::warn(
@@ -1193,11 +1198,8 @@ int main(int argc, const char **argv)
 			return 1;
 		bool failed = false;
 		for (int pid : pids) {
-			std::string response;
-			if (!bpftime::try_send_agent_ipc(
-				    pid, "detach", &response,
-				    agent_detach_timeout_ms) ||
-			    !ipc_response_is_ok(response)) {
+			char response[AGENT_IPC_REPLY_SIZE] = {};
+			if (!agent_ipc_ok(pid, "detach", response)) {
 				SPDLOG_WARN(
 					"Unable to detach process {} via IPC: {}",
 					pid, response);
