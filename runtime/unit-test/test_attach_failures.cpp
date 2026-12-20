@@ -115,6 +115,14 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.find_instantiated_prog(0) != nullptr);
 	REQUIRE(count_aggregate_warnings() == 1);
 
+	// A stable re-scan preserves the good program and failure count.
+	auto *good = ctx.find_instantiated_prog(0);
+	failed = -1;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config, &failed) == 0);
+	REQUIRE(failed == 2);
+	REQUIRE(ctx.find_instantiated_prog(0) == good);
+	REQUIRE(count_aggregate_warnings() == 2);
+
 	// 2) After the failing handlers are removed and the context is
 	// reset, a fresh scan reports zero failures and emits no new
 	// aggregate warning.
@@ -125,11 +133,11 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
 						  &failed) == 0);
 	REQUIRE(failed == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 2);
 
 	// 3) The default nullptr output argument keeps the call working.
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 2);
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();
@@ -175,107 +183,3 @@ TEST_CASE("Failed program load leaves no instantiated program")
 	manager->clear_all(segment);
 	segment.destroy_ptr(manager);
 }
-
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-#include <nv_attach_private_data.hpp>
-namespace {
-constexpr int TEST_GPU_ATTACH_TYPE = 9101;
-struct gpu_stub_private_data final : attach::attach_private_data {
-	std::string marker;
-	int initialize_from_string(const std::string_view &sv) override
-	{
-		marker = sv;
-		return 0;
-	}
-	std::string to_string() const override { return marker; }
-};
-class gpu_reject_stub final : public attach::base_attach_impl {
-      public:
-	int successful_attaches = 0, detach_calls = 0;
-	int detach_by_id(int) override
-	{
-		++detach_calls;
-		return 0;
-	}
-	int create_attach_with_ebpf_callback(
-		attach::ebpf_run_callback &&,
-		const attach::attach_private_data &pd, int) override
-	{
-		if (pd.to_string() == "reject")
-			return attach::GPU_VERIFIER_REJECTED;
-		++successful_attaches;
-		return allocate_id();
-	}
-};
-// CUDA attach builds a CUDAContext from the global shm.
-struct global_shm_guard {
-	global_shm_guard()
-	{
-		bpftime_initialize_global_shm(
-			shm_open_type::SHM_REMOVE_AND_CREATE);
-	}
-	~global_shm_guard() { bpftime_destroy_global_shm(); }
-};
-} // namespace
-
-TEST_CASE("GPU verifier rejection skips only the rejected handler")
-{
-	global_shm_guard global_shm;
-	const std::string name =
-		"bpftime_attach_gpu_reject_" + std::to_string(getpid());
-	::shm_remove remover{ name };
-	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
-	auto *manager =
-		segment.construct<handler_manager>("manager")(segment, 16);
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(
-		std::move(config));
-	const ebpf_inst code[] = { { 0xb7, 0, 0, 0, 0 },
-				   { 0x95, 0, 0, 0, 0 } };
-	// (event, link, program, marker): the first link is rejected.
-	const struct {
-		int ev, link, prog;
-		const char *marker;
-	} links[] = { { 1, 2, 0, "reject" }, { 4, 5, 3, "ok" } };
-	for (const auto &l : links) {
-		REQUIRE(manager->set_handler(
-				l.prog,
-				bpf_prog_handler(segment, code, 2, "prog", 0),
-				segment) == l.prog);
-		bpf_perf_event_handler h(TEST_GPU_ATTACH_TYPE, l.marker, segment);
-		h.enable();
-		REQUIRE(manager->set_handler(l.ev, std::move(h), segment) ==
-			l.ev);
-		REQUIRE(manager->set_handler(
-				l.link, bpf_link_handler(l.prog, l.ev),
-				segment) == l.link);
-	}
-	auto stub = std::make_unique<gpu_reject_stub>();
-	auto *stub_ptr = stub.get();
-	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ TEST_GPU_ATTACH_TYPE }, std::move(stub),
-		[](const std::string_view &sv, int &err)
-			-> std::unique_ptr<attach::attach_private_data> {
-			auto d = std::make_unique<gpu_stub_private_data>();
-			err = d->initialize_from_string(sv);
-			return d;
-		});
-	// A stable re-scan keeps the good link without detach/re-attach.
-	for (int pass = 0; pass < 2; ++pass) {
-		int failed = -1;
-		REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
-							  &failed) == 0);
-		REQUIRE(failed == 1);
-		REQUIRE(ctx.find_instantiated_prog(0) != nullptr);
-		REQUIRE(ctx.find_instantiated_prog(3) != nullptr);
-		REQUIRE(stub_ptr->successful_attaches == 1);
-		REQUIRE(stub_ptr->detach_calls == 0);
-	}
-	ctx.destroy_all_attach_links();
-	ctx.reset_instantiated_state();
-	manager->clear_all(segment);
-	segment.destroy_ptr(manager);
-}
-#endif // BPFTIME_ENABLE_CUDA_ATTACH

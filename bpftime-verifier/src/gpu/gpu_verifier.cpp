@@ -33,7 +33,6 @@ namespace
 {
 enum class Uniformity { UNKNOWN, UNIFORM, VARYING };
 enum class PtrRegion { NONE, UNKNOWN, STACK, MAP_VALUE };
-enum class HelperUniformity { UNIFORM, VARYING };
 enum class ArgSemantics { NONE, PTR_TO_U64_OUT };
 enum class EffectClass { NONE, PROHIBITED };
 enum class Behavior { GENERIC, MAP_LOOKUP, MAP_UPDATE, MAP_DELETE };
@@ -59,7 +58,7 @@ struct GpuHelper {
 	const char *name;
 	ebpf_return_type_t return_type;
 	std::array<ebpf_argument_type_t, 5> args{};
-	HelperUniformity return_uniformity = HelperUniformity::UNIFORM;
+	Uniformity return_uniformity = Uniformity::UNIFORM;
 	std::array<ArgSemantics, 5> out_args{};
 	EffectClass effect = EffectClass::NONE;
 	Behavior behavior = Behavior::GENERIC;
@@ -77,8 +76,8 @@ constexpr auto A_ANY = ::EBPF_ARGUMENT_TYPE_ANYTHING;
 constexpr auto A_RMEM = ::EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM;
 constexpr auto A_CSIZE = ::EBPF_ARGUMENT_TYPE_CONST_SIZE;
 constexpr auto A_CSZ0 = ::EBPF_ARGUMENT_TYPE_CONST_SIZE_OR_ZERO;
-constexpr auto U_UNIFORM = HelperUniformity::UNIFORM;
-constexpr auto U_VARYING = HelperUniformity::VARYING;
+constexpr auto U_UNIFORM = Uniformity::UNIFORM;
+constexpr auto U_VARYING = Uniformity::VARYING;
 constexpr auto E_PROHIBITED = EffectClass::PROHIBITED;
 constexpr auto B_LOOKUP = Behavior::MAP_LOOKUP;
 constexpr auto B_UPDATE = Behavior::MAP_UPDATE;
@@ -546,10 +545,7 @@ UniformityState transfer(const ebpf_inst *insns, size_t count, size_t pc,
 			h->behavior == Behavior::MAP_LOOKUP ?
 				query_map_arg_uniformity(in, maps,
 							 in.map_fds[1], 2) :
-				(h->return_uniformity ==
-						 HelperUniformity::VARYING ?
-					 Uniformity::VARYING :
-					 Uniformity::UNIFORM);
+				h->return_uniformity;
 		for (uint8_t r = 0; r <= 5; ++r)
 			clear_reg(out, r);
 		out.regs[0] = ret_u;
@@ -580,10 +576,7 @@ UniformityState transfer(const ebpf_inst *insns, size_t count, size_t pc,
 			else
 				write_stack_slot(
 					out, *p.constant_offset, 8,
-					h->return_uniformity ==
-							HelperUniformity::VARYING ?
-						Uniformity::VARYING :
-						Uniformity::UNIFORM);
+					h->return_uniformity);
 		}
 	}
 	return out;
@@ -702,7 +695,7 @@ std::string check_simt_safety(const ebpf_inst *insns, size_t count,
 		for (size_t i = 0; i < h->out_args.size(); ++i)
 			if (h->out_args[i] == ArgSemantics::PTR_TO_U64_OUT &&
 			    st.pointers[i + 1].may_target_shared_map &&
-			    h->return_uniformity == HelperUniformity::VARYING)
+			    h->return_uniformity == Uniformity::VARYING)
 				fail(pc, MAP_VALUE,
 				     "shared map helper output is lane-varying");
 		if (h->effect == EffectClass::PROHIBITED)
@@ -773,10 +766,8 @@ void model_prevail_outparams(InstructionSeq &instructions)
 					  Reg{ 0 }, false });
 	}
 }
-// PREVAIL's atomic model (a no-op LockAdd) does not fit a GPU stack slot, so
-// every atomic is lowered to same-width ordinary memory ops whose address and
-// width still exercise its generic checks. The uniformity analysis runs on the
-// original insns, so no SIMT rule is weakened.
+// Expand helper output widths while preserving branch targets. Atomics are
+// rejected until PREVAIL can model their memory and result values soundly.
 std::vector<ebpf_inst> build_prevail_shadow_program(const ebpf_inst *insns,
 						    size_t count)
 {
@@ -786,13 +777,10 @@ std::vector<ebpf_inst> build_prevail_shadow_program(const ebpf_inst *insns,
 		const ebpf_inst &i = insns[pc];
 		const bool out_call =
 			i.opcode == INST_OP_CALL && has_outparams(i.imm);
-		const bool expand_atomic =
-			is_atomic(i) &&
-			((i.imm & ATOMIC_FETCH) || i.imm == ATOMIC_CMPXCHG);
-		// A no-fetch atomic is rewritten one-for-one, so an unchanged
-		// instruction count does not mean the stream passes through.
-		changed |= out_call || is_atomic(i);
-		entry[pc + 1] = entry[pc] + 1 + (out_call || expand_atomic);
+		if (is_atomic(i))
+			throw std::runtime_error("Unsupported atomic instruction");
+		changed |= out_call;
+		entry[pc + 1] = entry[pc] + 1 + out_call;
 	}
 	if (!changed)
 		return std::vector<ebpf_inst>(insns, insns + count);
@@ -806,29 +794,6 @@ std::vector<ebpf_inst> build_prevail_shadow_program(const ebpf_inst *insns,
 			shadow.push_back({ INST_CLS_ALU64 | INST_SRC_IMM |
 						   INST_ALU_OP_MOV,
 					   0, 0, 0, sizeof(uint64_t) });
-		if (is_atomic(orig)) {
-			const uint8_t width = orig.opcode & INST_SIZE_MASK;
-			const auto stx = (uint8_t)(INST_CLS_STX | width |
-						   (INST_MEM << 5));
-			const auto ldx = (uint8_t)(INST_CLS_LDX | width |
-						   (INST_MEM << 5));
-			if (orig.imm == ATOMIC_CMPXCHG) {
-				// R0 takes the old value, then Rsrc is stored.
-				shadow.push_back(
-					{ ldx, 0, orig.dst, orig.offset, 0 });
-				shadow.push_back({ stx, orig.dst, orig.src,
-						   orig.offset, 0 });
-			} else {
-				shadow.push_back({ stx, orig.dst, orig.src,
-						   orig.offset, 0 });
-				// A fetch returns the old value in Rsrc.
-				if (orig.imm & ATOMIC_FETCH)
-					shadow.push_back({ ldx, orig.src,
-							   orig.dst,
-							   orig.offset, 0 });
-			}
-			continue;
-		}
 		ebpf_inst insn = orig;
 		if (insn.opcode == INST_OP_JA || is_conditional_jump(insn)) {
 			const int64_t target =

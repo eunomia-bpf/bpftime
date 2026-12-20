@@ -115,10 +115,10 @@ jobs:
         run: |
           cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
 
-      - name: Run GPU verifier partial-failure regression
+      - name: Run attach partial-failure regression
         shell: bash
         run: |
-          # CUDA-gated case in runtime/unit-test/test_attach_failures.cpp:
-          # a STRICT-mode GPU rejection must skip only the rejected handler.
+          # Generic failure collection and stable re-scan; the NVIDIA attach
+          # suite above exercises real STRICT-mode GPU rejection.
           ./build/runtime/unit-test/bpftime_runtime_tests \
-            "GPU verifier rejection skips only the rejected handler"
+            "Failed handler instantiation is reported, not swallowed"

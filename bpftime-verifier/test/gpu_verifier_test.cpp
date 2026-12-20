@@ -110,20 +110,18 @@ TEST_CASE(
 		     out3({ I(INST_OP_JA, 0, 0, 1), call(503), call(503),
 			    exit_op() }) })
 		check(ok, true);
-	// Atomics on an initialized uniform stack slot cover lock-add,
-	// fetch-add, a no-fetch bitwise op and cmpxchg; PREVAIL only models
-	// lock-add, so the shadow builder lowers the other three without
-	// weakening a SIMT rule.
-	for (const Prog &a : std::vector<Prog>{
-		     { stdw(10, -8, 0), movi(1, 7), atomic(10, 1, 0),
-		       movi(0, 0), exit_op() },
-		     { stdw(10, -8, 0), movi(1, 7), atomic(10, 1, 1),
-		       movi(0, 0), exit_op() },
-		     { stdw(10, -8, 0), movi(1, 7), atomic(10, 1, 0x50),
-		       movi(0, 0), exit_op() },
-		     { stdw(10, -8, 0), movi(0, 1), movi(1, 7),
-		       atomic(10, 1, 0xf1), movi(0, 0), exit_op() } })
-		check(a, true);
+	// No atomic form may be approximated by an ordinary store/load: neither
+	// memory updates nor fetch results have equivalent semantics.
+	for (int32_t op : { 0, 1, 0x40, 0x41, 0x50, 0x51, 0xa0, 0xa1,
+			    0xe1, 0xf1, 0xff }) {
+		for (uint8_t width : { INST_SIZE_W, INST_SIZE_DW }) {
+			auto insn = atomic(10, 1, op);
+			insn.opcode = (insn.opcode & ~INST_SIZE_MASK) | width;
+			check({ stdw(10, -8, 0), movi(0, 1), movi(1, 7),
+				insn, exit_op() }, false,
+			      "Unsupported atomic instruction");
+		}
+	}
 	// A fetch through a per-thread map value cannot pass: the dereferenced
 	// map-value address is lane-varying on the SIMT/atomic rules.
 	check(map_lookup(2, { movi(1, 7), atomic(0, 1, 1, 0), movi(0, 0),
