@@ -63,7 +63,6 @@ class managed_shared_memory {
 	segment_header *header = nullptr;
 	size_t length = 0;
 	bool readonly = false, owner = false;
-	void writable() const;
 	template <class T> struct builder {
 		managed_shared_memory &mem;
 		const char *name;
@@ -80,8 +79,7 @@ class managed_shared_memory {
 				if (auto p = mem.find<T>(name).first)
 					return p;
 			}
-			mem.writable();
-			auto *p = mem.header->make<T>(
+			auto *p = mem.get_segment_manager()->make<T>(
 				n, name, std::forward<Args>(args)...);
 			if (!p && reuse)
 				p = mem.find<T>(name).first;
@@ -109,11 +107,7 @@ class managed_shared_memory {
 	~managed_shared_memory();
 	static bool remove(const char *name);
 	static bool exists(const char *name) noexcept;
-	segment_header *get_segment_manager() const
-	{
-		writable();
-		return header;
-	}
+	segment_header *get_segment_manager() const;
 	void *get_address() const
 	{
 		return header;
@@ -137,13 +131,11 @@ class managed_shared_memory {
 	}
 	void *allocate_aligned(size_t bytes, size_t alignment)
 	{
-		writable();
-		return header->allocate(bytes, alignment);
+		return get_segment_manager()->allocate(bytes, alignment);
 	}
 	void deallocate(void *p)
 	{
-		writable();
-		header->deallocate(p);
+		get_segment_manager()->deallocate(p);
 	}
 	template <class T> builder<T> construct(const char *name)
 	{
@@ -176,8 +168,7 @@ class managed_shared_memory {
 	}
 	template <class T> void destroy_ptr(T *p)
 	{
-		writable();
-		header->destroy_ptr(p);
+		get_segment_manager()->destroy_ptr(p);
 	}
 	template <class T> bool destroy(const char *name)
 	{
