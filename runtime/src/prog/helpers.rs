@@ -3,7 +3,14 @@
 use crate::sys::{EINVAL, ENOSPC};
 
 pub(crate) mod algorithms {
+    use crate::ffi::bpftime_rs_clock as clock;
     use core::sync::atomic::{AtomicU64, Ordering};
+
+    pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
+
+    pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
+        sec.wrapping_mul(1_000_000_000).wrapping_add(ns)
+    }
 
     fn mix(mut z: u64) -> u64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -11,7 +18,8 @@ pub(crate) mod algorithms {
         z ^ (z >> 31)
     }
 
-    pub fn seed(ns: u64, counter: u64, stack: u64) -> u64 {
+    pub fn seed(counter: u64, stack: u64) -> u64 {
+        let ns = clock(MONOTONIC);
         static SEQ: AtomicU64 = AtomicU64::new(1);
         const STEP: u64 = 0x9E3779B97F4A7C15;
         match mix(ns ^ mix(counter) ^ mix(stack ^ SEQ.fetch_add(STEP, Ordering::Relaxed))) {

@@ -682,16 +682,61 @@ pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
     -(if unsupported { 102 } else { sys::EINVAL }) as u64
 }
 
+extern "C" {
+    fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
+    fn readlink(name: *const c_char, dst: *mut c_char, size: usize) -> isize;
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+}
+
 #[no_mangle]
-pub extern "C" fn bpftime_rs_prng_seed(ns: u64, counter: u64, stack: u64) -> u64 {
-    algorithms::seed(ns, counter, stack)
+pub extern "C" fn bpftime_rs_clock(id: i32) -> u64 {
+    let mut ts = [0; 2];
+    unsafe { clock_gettime(id, &mut ts) };
+    algorithms::nanos(ts)
 }
 #[no_mangle]
+pub extern "C" fn bpftime_ktime_get_boot_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    // CLOCK_BOOTTIME can be unavailable even on Linux.
+    let mut ts = core::mem::MaybeUninit::uninit();
+    if cfg!(target_os = "linux") && unsafe { clock_gettime(7, ts.as_mut_ptr()) } == 0 {
+        return algorithms::nanos(unsafe { ts.assume_init() });
+    }
+    bpftime_rs_clock(algorithms::MONOTONIC)
+}
+#[no_mangle]
+pub extern "C" fn bpf_get_current_uid_gid(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    // Credentials can change after startup.
+    unsafe { (u64::from(getgid()) << 32) | u64::from(getuid()) }
+}
+#[no_mangle]
+pub extern "C" fn bpftime_get_smp_processor_id() -> u64 {
+    platform::my_sched_getcpu().max(0) as u64
+}
+
+#[cold]
+unsafe fn prng_seed(state: *mut u64) -> u64 {
+    // Mix vDSO time, hardware counter, TLS and stack ASLR with the seed sequence.
+    #[cfg(target_arch = "x86_64")]
+    let hw = core::arch::x86_64::_rdtsc();
+    #[cfg(target_arch = "aarch64")]
+    let hw: u64;
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("mrs {}, cntvct_el0", out(reg) hw);
+    #[cfg(target_arch = "riscv64")]
+    let hw = 0u64;
+    algorithms::seed(hw ^ state as u64, &hw as *const _ as u64)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_prandom_u32(state: *mut u64) -> u64 {
-    if state.is_null() {
+    if !valid_buffer(state as u64, 8) {
         return 0;
     }
-    let (next, value) = algorithms::prandom(state.read_unaligned());
+    let (next, value) = algorithms::prandom(match state.read_unaligned() {
+        0 => prng_seed(state),
+        s => s,
+    });
     state.write_unaligned(next);
     value as u64
 }
@@ -873,12 +918,17 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
     }
     algorithms::read_str(size as usize, |i| *src.add(i), |i, b| dst.add(i).write(b))
 }
+// Only the caller initializing the BSS slot or a private buffer can write here.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_basename(path: *const c_char, len: usize) -> *const c_char {
-    if path.is_null() {
-        return path;
+pub unsafe extern "C" fn bpftime_rs_read_comm(path: *mut c_char, size: usize) -> *const c_char {
+    if size > 1 && valid_buffer(path as u64, size as u64) {
+        let n = readlink(c"/proc/self/exe".as_ptr(), path, size - 1) as usize;
+        if n < size {
+            *path.add(n) = 0;
+            return path.add(algorithms::basename((0..n).map(|i| *path.add(i) as u8)));
+        }
     }
-    path.add(algorithms::basename((0..len).map(|i| *path.add(i) as u8)))
+    core::ptr::null()
 }
 // BPF supplies readable format/argument storage and a writable destination.
 // Never borrow potentially shared, unaligned argument words as a Rust slice.

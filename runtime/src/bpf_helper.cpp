@@ -8,15 +8,16 @@
 #include "handler/map_handler.hpp"
 #include "linux/bpf.h"
 #include <algorithm>
+#include <pthread.h>
+#include <time.h>
 #if __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <pthread.h>
+constexpr auto steady_id = CLOCK_MONOTONIC_RAW, coarse_id = CLOCK_MONOTONIC;
 #elif __linux__
 #include <dlfcn.h>
-#include <pthread.h>
-#include <sched.h>
 #include <sys/syscall.h>
+constexpr auto steady_id = CLOCK_MONOTONIC, coarse_id = CLOCK_MONOTONIC_COARSE;
 #endif
 #include "bpftime_helper_group.hpp"
 #include <atomic>
@@ -29,7 +30,6 @@
 #include "spdlog/spdlog.h"
 #include <cstring>
 #include <cstdlib>
-#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "bpftime_shm.hpp"
@@ -37,10 +37,7 @@
 #include <vector>
 #include <utility>
 #include <bpftime_shm_internal.hpp>
-#include <chrono>
 #include "bpftime_runtime_rs.h"
-
-#define PATH_MAX 4096
 
 namespace bpftime
 {
@@ -95,10 +92,8 @@ uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 static thread_local ProbeWindow probe_window{};
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
-static __thread const void *bpftime_current_synthetic_task_base
-	__attribute__((tls_model("initial-exec"))) = nullptr;
-static __thread size_t bpftime_current_synthetic_task_size
-	__attribute__((tls_model("initial-exec"))) = 0;
+static thread_local void *task_base;
+static thread_local size_t task_size;
 #endif
 #elif __APPLE__
 int64_t bpftime_host_mach_copy(uint64_t dst, uint64_t src, size_t size) noexcept
@@ -119,8 +114,8 @@ int64_t bpftime_host_probe_read(uint64_t dst, int64_t size, uint64_t src,
 #if __linux__
 	if (const auto *ov = bpftime::current_perf_sample_override; unlikely(ov)) {
 #if defined(__x86_64__) || defined(__aarch64__)
-		auto base = (uintptr_t)bpftime_current_synthetic_task_base;
-		auto len = bpftime_current_synthetic_task_size;
+		auto base = (uintptr_t)task_base;
+		auto len = task_size;
 		if (task && base && src >= base && (size_t)size <= len &&
 		    src - base <= len - size) {
 			memcpy((void *)dst, (const void *)src, size);
@@ -183,50 +178,27 @@ int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 #endif
 }
 
-#if defined(__linux__)
-// Isolated per-thread PRNG state in initial-exec TLS: never touches __tls_get_addr,
-// takes no lock, allocates no heap memory, and leaves host rand() untouched.
-static __thread uint64_t bpftime_prng_state
-	__attribute__((tls_model("initial-exec"))) = 0;
-#else
-static thread_local uint64_t bpftime_prng_state = 0;
-#endif
-
-// Pure userspace seeding (zero active syscalls):
-// combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
-// addresses, and a monotonic per-seed sequence counter through SplitMix64.
-static __attribute__((cold, noinline)) uint64_t prng_seed() noexcept
-{
-	timespec ts{};
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	uint64_t hw = 0;
-#if defined(__x86_64__)
-	hw = __builtin_ia32_rdtsc();
-#elif defined(__aarch64__)
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(hw));
-#endif
-	return bpftime_rs_prng_seed(
-		ts.tv_sec * 1000000000ULL + ts.tv_nsec,
-		hw ^ uintptr_t(&bpftime_prng_state), uintptr_t(&ts));
-}
+// Initial-exec TLS on Linux. Never seed or advance the host's rand().
+static thread_local uint64_t prng_state;
+static std::atomic<const char *> comm_name;
 
 uint64_t bpftime_get_prandom_u32() noexcept
 {
-	if (unlikely(!bpftime_prng_state))
-		bpftime_prng_state = prng_seed();
-	return bpftime_rs_prandom_u32(&bpftime_prng_state);
+	return bpftime_rs_prandom_u32(&prng_state);
 }
 
-uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-				   uint64_t) noexcept
+uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t,
+			      uint64_t) noexcept
 {
-	timespec spec{};
-#ifdef CLOCK_BOOTTIME
-	if (clock_gettime(CLOCK_BOOTTIME, &spec) == 0)
-		return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
-#endif
-	clock_gettime(CLOCK_MONOTONIC, &spec);
-	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
+	auto *ov = bpftime::current_perf_sample_override;
+	return ov && ov->ktime_ns ? ov->ktime_ns : bpftime_rs_clock(steady_id);
+}
+
+uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
+				 uint64_t) noexcept
+{
+	auto *ov = bpftime::current_perf_sample_override;
+	return ov && ov->ktime_ns ? ov->ktime_ns : bpftime_rs_clock(coarse_id);
 }
 
 // bpf_ktime_get_tai_ns (208): the kernel reads CLOCK_TAI. Linux's vDSO serves
@@ -257,7 +229,8 @@ pid_t bpftime_cached_tgid = getpid();
 extern const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, [] {
 		bpftime_cached_tgid = getpid();
-		local_identity = host_identity = bpftime_prng_state = 0;
+		comm_name.store(nullptr, std::memory_order_relaxed);
+		local_identity = host_identity = prng_state = 0;
 #if __linux__
 		bpftime_rs_reset_identity();
 		async_stack = {};
@@ -319,39 +292,50 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-struct task_struct_layout {
-	size_t size = 64 * 1024;
-	long tpbase = -1;
-	long pid = -1;
-	long tgid = -1;
-};
-// Layout comes from kernel BTF, parsed by the libbpf-backed attach library
-// through the weak resolver below. When the library is absent (a libbpf-free
-// or macOS build) the resolver returns false and the conservative defaults
-// stay in place, so the caller falls back to its architecture constants.
-static const task_struct_layout &resolve_task_layout()
+// The weak attach resolver leaves the 64 KiB fallback on hosts without BTF.
+static const auto &task_layout()
 {
-	static const task_struct_layout layout = []() {
-		task_struct_layout result;
-		unsigned long task_size = result.size;
-		bpftime::bpftime_resolve_kernel_task_layout(
-			&task_size, &result.tpbase, &result.pid, &result.tgid);
-		result.size = task_size;
-		return result;
+	static const auto result = [] {
+		struct {
+			unsigned long size = 64 * 1024;
+			long tp = -1, pid = -1, tgid = -1;
+		} t;
+		bpftime::bpftime_resolve_kernel_task_layout(&t.size, &t.tp,
+							    &t.pid, &t.tgid);
+		return t;
 	}();
-	return layout;
+	return result;
 }
 
 long bpftime_get_current_task_tpbase_offset() noexcept
 {
-	long offset = resolve_task_layout().tpbase;
-	if (offset >= 0)
-		return offset;
+	auto tp = task_layout().tp;
 #if defined(__x86_64__)
-	return 0x14d0;
+	return tp < 0 ? 0x14d0 : tp;
 #else
-	return 0x8c0;
+	return tp < 0 ? 0x8c0 : tp;
 #endif
+}
+
+// Only the pointer and extent fit in late-dlopen static TLS. The pthread
+// key owns the aligned task until thread exit, including across fork.
+static bool init_task(size_t size)
+{
+	static pthread_key_t key;
+	static const int err = pthread_key_create(&key, [](void *p) {
+		task_base = nullptr;
+		free(p);
+	});
+	void *p = nullptr;
+	if (err || size < 8 || posix_memalign(&p, 64, size))
+		return false;
+	if (pthread_setspecific(key, p)) {
+		free(p);
+		return false;
+	}
+	task_size = size;
+	task_base = memset(p, 0, size);
+	return true;
 }
 #endif
 
@@ -359,180 +343,74 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	// Keep the per-thread task storage on the heap through a pthread key
-	// instead of a thread_local buffer. This library can be linked into a
-	// dlopen'ed module that carries initial-exec TLS; a multi-KB thread_local
-	// would land in its static TLS block and exhaust the limited static TLS
-	// surplus ("cannot allocate memory in static TLS block").
-	// Size and thread-pointer slot of the synthetic task_struct, from kernel
-	// BTF when available so programs that read the TLS base through
-	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
-	static const auto &task_layout = resolve_task_layout();
-	static const size_t task_storage_size = task_layout.size;
-	static pthread_key_t task_key;
-	static const int task_key_status = pthread_key_create(&task_key, free);
-	if (task_key_status != 0)
+	const auto &t = task_layout();
+	if (!task_base && !init_task(t.size))
 		return 0;
-	uint8_t *task = static_cast<uint8_t *>(pthread_getspecific(task_key));
-	if (task == nullptr) {
-		void *raw = nullptr;
-		if (posix_memalign(&raw, 64, task_storage_size) != 0)
-			return 0;
-		task = static_cast<uint8_t *>(raw);
-		memset(task, 0, task_storage_size);
-		if (pthread_setspecific(task_key, task) != 0) {
-			free(task);
-			return 0;
-		}
-		bpftime_current_synthetic_task_base = task;
-		bpftime_current_synthetic_task_size = task_storage_size;
-	}
-	static const size_t tpbase_offset = [] {
-		const auto &config = bpftime::get_agent_bootstrap_config();
-		if (config.has_system_analysis_tpbase_offset &&
-		    config.system_analysis_tpbase_offset <=
-			    task_storage_size - sizeof(void *))
-			return (size_t)config.system_analysis_tpbase_offset;
-		long resolved = bpftime_get_current_task_tpbase_offset();
-		return (size_t)resolved <=
-				       task_storage_size - sizeof(void *) ?
-			       (size_t)resolved :
-			       SIZE_MAX;
+	static const auto offset = [&] {
+		const auto &c = bpftime::get_agent_bootstrap_config();
+		auto off = c.system_analysis_tpbase_offset;
+		if (c.has_system_analysis_tpbase_offset && off <= t.size - 8)
+			return off;
+		return uint64_t(bpftime_get_current_task_tpbase_offset());
 	}();
-	// Kernel task fields and helper 14 describe the same cached host
-	// identity. Refresh copied fields after fork as well as on ordinary
-	// helper calls.
-	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
-		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-		uint32_t pid = identity, tgid = identity >> 32;
-		if (task_layout.pid >= 0)
-			memcpy(task + task_layout.pid, &pid, sizeof(pid));
-		if (task_layout.tgid >= 0)
-			memcpy(task + task_layout.tgid, &tgid, sizeof(tgid));
+	auto put = [&](size_t pos, auto value) {
+		if (pos <= t.size - sizeof(value))
+			memcpy(static_cast<char *>(task_base) + pos, &value,
+			       sizeof(value));
+	};
+	// Refresh helper 14's identity after fork, and use the sampled
+	// thread.fsbase or thread.uw.tp_value during profiler replay.
+	if (t.pid >= 0 || t.tgid >= 0) {
+		auto id = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+		put(t.pid, uint32_t(id));
+		put(t.tgid, uint32_t(id >> 32));
 	}
-	if (tpbase_offset != SIZE_MAX) {
-		void *thread_pointer = __builtin_thread_pointer();
-		if (const auto *ov = bpftime::current_perf_sample_override;
-		    ov != nullptr) {
-			thread_pointer =
-				reinterpret_cast<void *>(static_cast<uintptr_t>(
-					ov->fsbase));
-		}
-		memcpy(task + tpbase_offset, &thread_pointer,
-		       sizeof(thread_pointer));
-	}
-	return (uint64_t)(uintptr_t)task;
+	const auto *ov = bpftime::current_perf_sample_override;
+	put(offset, ov ? ov->fsbase : uintptr_t(__builtin_thread_pointer()));
+	return uintptr_t(task_base);
 #else
 	return 0;
 #endif
 }
 
-uint64_t bpf_get_current_uid_gid(uint64_t, uint64_t, uint64_t, uint64_t,
-				 uint64_t) noexcept
-{
-	// Credentials can change after startup, so query them on every call.
-	return (static_cast<uint64_t>(getgid()) << 32) |
-	       static_cast<uint32_t>(getuid());
-}
+// Keep the executable name in BSS even on the first allocator callback.
+// No heap, TLS buffer or atexit destructor. The winner publishes the name
+// once per image. comm_path itself marks publication in progress. Concurrent
+// callers resolve privately without waiting. This is not a SIGTRAP helper.
+static char comm_path[4096];
 
-uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-			      uint64_t) noexcept
+static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 {
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->ktime_ns != 0)
-		return ov->ktime_ns;
-	auto now = std::chrono::steady_clock::now();
-	auto ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
-	return ns.time_since_epoch().count();
-}
-
-// Copy a task name into the caller buffer with bpf_get_current_comm
-// semantics. strncpy alone leaves the destination without a terminator
-// when the name fills the whole buffer, so the last byte is forced to
-// NUL. A zero-sized buffer must not be touched at all.
-static uint64_t copy_comm(uint64_t buf, size_t size, const char *comm)
-{
-	if (!comm || (size && !buf))
+	if (!name || (size && !buf))
 		return 1;
 	if (size)
-		strncpy(reinterpret_cast<char *>(buf), comm, size)[size - 1] = 0;
+		strncpy((char *)buf, name, size)[size - 1] = 0;
 	return 0;
 }
 
-static const char *read_comm(char (&path)[PATH_MAX])
+static __attribute__((noinline)) uint64_t comm_fallback(uint64_t buf,
+							size_t size)
 {
-	auto len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-	if (len < 0)
-		return nullptr;
-	path[len] = 0;
-	return bpftime_rs_basename(path, len);
-}
-
-#if __linux__
-// Process-wide cache of the executable basename reported by
-// bpf_get_current_comm. It deliberately stays in BSS with pthread_once
-// publication so every failure mode of the previous std::string cache
-// (removed by #723) is absent:
-//  - no heap allocation on any call, so an uprobe on malloc/mmap/brk cannot
-//    re-enter a held allocator lock (the first call stays allocation-free,
-//    covered by the [reentry] unit test);
-//  - pthread_once orders the first publication, so concurrent first calls
-//    cannot race on the buffer;
-//  - execve replaces the whole address space and rebuilds this BSS state, so
-//    the new image always resolves its own name; fork inherits an equally
-//    valid name because /proc/self/exe does not change across fork.
-// The init routine performs only a raw readlink syscall and string scans, so
-// a thread blocked in pthread_once cannot wait on an allocator lock.
-//
-// pthread_once is not async-signal-safe: the cache relies on being called from
-// ordinary thread context (the frida backend). Trap-backend BPF links run in
-// SIGTRAP context and admit only an audited async-signal-safe helper set
-// (see attach/trap_uprobe_attach_impl/README.md), so this helper must be
-// re-audited before ever being admitted there.
-//
-// A fork concurrent with another thread running the once routine would let
-// the child inherit an in-progress control word with no thread to finish it.
-// The atfork child handler resets the cache, mirroring the pid/tgid cache
-// handling from #812.
-// No guard variable or atexit registration. pthread_once owns the buffer
-// until publication and only the single surviving thread resets it at fork.
-static constinit pthread_once_t comm_once = PTHREAD_ONCE_INIT;
-static char comm_path[PATH_MAX];
-static const char *comm_name;
-static const int current_comm_atfork_status = pthread_atfork(nullptr, nullptr, [] {
-	comm_once = PTHREAD_ONCE_INIT;
-	comm_name = nullptr;
-});
-#endif
-
-static __attribute__((noinline)) uint64_t
-read_current_comm_fallback(uint64_t buf, uint64_t size)
-{
-	// This helper can run from an allocation callback (for example an
-	// uprobe on malloc/mmap) while libc already holds an allocator lock.
-	// A lazily initialized std::string takes the heap on its first long
-	// value, which re-enters the allocator and can self-deadlock. The
-	// fallback path resolves the name into a stack buffer without heap.
-	char path[PATH_MAX];
-	return copy_comm(buf, size, read_comm(path));
+	decltype(comm_path) path;
+	return copy_comm(buf, size, bpftime_rs_read_comm(path, sizeof(path)));
 }
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t) noexcept
 {
-	if (const auto *ov = bpftime::current_perf_sample_override; ov && ov->comm)
+	auto *ov = bpftime::current_perf_sample_override;
+	if (ov && ov->comm)
 		return copy_comm(buf, size, ov->comm);
-#if __linux__
-	// Bypass a possibly inherited in-progress once word if atfork failed.
-	if (current_comm_atfork_status == 0) {
-		pthread_once(&comm_once, [] { comm_name = read_comm(comm_path); });
-		if (comm_name)
-			return copy_comm(buf, size, comm_name);
+	const char *name = comm_name.load(std::memory_order_acquire);
+	if (!name && comm_name.compare_exchange_strong(name, comm_path)) {
+		name = bpftime_rs_read_comm(comm_path, sizeof(comm_path));
+		comm_name.store(name, std::memory_order_release);
 	}
-#endif
-	// Retry per call if the first resolution failed (e.g. /proc unavailable).
-	return read_current_comm_fallback(buf, size);
+	if (!name || name == comm_path)
+		return comm_fallback(buf, size);
+	return copy_comm(buf, size, name);
 }
+
 // Converted userspace map backends return negative kernel errno values
 // directly (-EEXIST/-ENOENT/-E2BIG/-ENOTSUP) without touching errno.
 // Pass those straight through to BPF programs; only legacy backends that still
@@ -655,21 +533,6 @@ int bpftime_host_render(uint64_t dst, uint64_t size, uint64_t fmt,
 				      format, args[I]...);
 	}
 	(std::make_index_sequence<12>{});
-}
-
-uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
-				 uint64_t) noexcept
-{
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->ktime_ns != 0)
-		return ov->ktime_ns;
-	struct timespec ts;
-#if __APPLE__
-	clock_gettime(CLOCK_MONOTONIC, &ts); // or CLOCK_MONOTONIC_RAW
-#else
-	clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-#endif
-	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 // Consumers poll every slot, so migration after the CPU lookup is harmless.
@@ -908,22 +771,14 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 	return 0;
 }
 
-uint64_t bpftime_get_attach_cookie(uint64_t ctx, uint64_t, uint64_t, uint64_t,
+uint64_t bpftime_get_attach_cookie(uint64_t, uint64_t, uint64_t, uint64_t,
 				   uint64_t) noexcept
 {
-	(void)ctx;
-	if (auto *signal_ctx = bpftime::attach::current_signal_callback)
-		return signal_ctx->cookie.value_or(0);
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->has_cookie)
+	if (auto *ctx = bpftime::attach::current_signal_callback)
+		return ctx->cookie.value_or(0);
+	if (auto *ov = current_perf_sample_override; ov && ov->has_cookie)
 		return ov->attach_cookie;
-	uint64_t cookie;
-	if (bpftime_get_current_thread_cookie(&cookie)) {
-		SPDLOG_DEBUG("Get cookie: {}", cookie);
-		return cookie;
-	}
-	SPDLOG_DEBUG("Cookie doesn't exist");
-	return 0;
+	return current_thread_bpf_cookie.value_or(0);
 }
 
 uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -931,54 +786,9 @@ uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t,
 {
 	if (auto *ctx = bpftime::attach::current_signal_callback)
 		return ctx->function_ip;
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->func_ip != 0)
-		return ov->func_ip;
-	return bpftime::attach::current_thread_attach_func_ip;
-}
-
-#if defined(__linux__) && defined(__x86_64__)
-using vdso_getcpu_fn = int (*)(unsigned *, unsigned *, void *);
-static std::atomic<vdso_getcpu_fn> bpftime_vdso_getcpu{ nullptr };
-
-static void bpftime_init_vdso_getcpu()
-{
-	// Resolve Linux x86-64 __vdso_getcpu once at helper registration time so
-	// the runtime uses the kernel vDSO without binding to getcpu@GLIBC_2.29.
-	if (void *vdso = dlopen("linux-vdso.so.1",
-				RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD)) {
-		void *sym = dlsym(vdso, "__vdso_getcpu");
-		bpftime_vdso_getcpu.store(
-			reinterpret_cast<vdso_getcpu_fn>(sym),
-			std::memory_order_release);
-		dlclose(vdso);
-	}
-}
-
-static uint64_t bpftime_get_numa_node_id(uint64_t, uint64_t, uint64_t,
-					 uint64_t, uint64_t) noexcept
-{
-	unsigned node = 0;
-	int rc = -1;
-	if (auto fn = bpftime_vdso_getcpu.load(std::memory_order_acquire)) {
-		rc = fn(nullptr, &node, nullptr);
-	} else {
-		rc = static_cast<int>(syscall(SYS_getcpu, nullptr, &node, nullptr));
-	}
-	if (rc != 0)
-		node = 0;
-	return node;
-}
-#endif
-
-uint64_t bpftime_get_smp_processor_id() noexcept
-{
-	int cpu = my_sched_getcpu();
-	if (cpu == -1) {
-		SPDLOG_DEBUG("sched_getcpu error");
-		return 0; // unlikely
-	}
-	return (uint64_t)cpu;
+	auto *ov = current_perf_sample_override;
+	return ov && ov->func_ip ? ov->func_ip :
+				   attach::current_thread_attach_func_ip;
 }
 
 #define ETH_HLEN 14 /* Total octets in header.	 */
@@ -1379,11 +1189,23 @@ const bpftime_helper_group &
 bpftime_helper_group::get_kernel_utils_helper_group()
 {
 #if defined(__linux__) && defined(__x86_64__)
-	static const bool vdso_getcpu_ready = [] {
-		bpftime_init_vdso_getcpu();
-		return true;
+	// Resolve the vDSO at registration, without binding getcpu@GLIBC_2.29.
+	using getcpu_fn = int (*)(unsigned *, unsigned *, void *);
+	static const auto getcpu = []() -> getcpu_fn {
+		auto *h = dlopen("linux-vdso.so.1", RTLD_LAZY | RTLD_NOLOAD);
+		if (!h)
+			return nullptr;
+		auto fn =
+			reinterpret_cast<getcpu_fn>(dlsym(h, "__vdso_getcpu"));
+		dlclose(h);
+		return fn;
 	}();
-	(void)vdso_getcpu_ready;
+	constexpr auto bpftime_get_numa_node_id = +[]() noexcept -> uint64_t {
+		unsigned node = 0;
+		auto rc = getcpu ? getcpu(nullptr, &node, nullptr) :
+				   syscall(SYS_getcpu, nullptr, &node, nullptr);
+		return rc ? 0 : node;
+	};
 #endif
 #define ENTRY(id, fn)                                                          \
 	{                                                                      \
