@@ -26,11 +26,12 @@ set_option maxRecDepth 2048
 namespace inline_hook_core
 
 /-- [inline_hook_core::Error]
-    Source: 'core/src/lib.rs', lines 9:0-15:1
+    Source: 'core/src/lib.rs', lines 9:0-16:1
     Visibility: public -/
-@[discriminant u32 [4294967274,4294967201,4294967262,4294967268,4294967222]]
+@[discriminant u32 [4294967274,4294967279,4294967201,4294967262,4294967268,4294967222]]
 inductive Error where
 | Invalid : Error
+| Duplicate : Error
 | Unsupported : Error
 | Range : Error
 | Capacity : Error
@@ -76,12 +77,12 @@ def elf.u32at.closure := Unit
 def elf.segment.closure := Unit
 
 /-- [inline_hook_core::elf::headers::{closure#1}]
-    Source: 'core/src/elf.rs', lines 138:56-138:72 -/
+    Source: 'core/src/elf.rs', lines 127:56-127:72 -/
 @[reducible]
 def elf.headers.closure_1 := Unit
 
 /-- [inline_hook_core::elf::headers::{closure}]
-    Source: 'core/src/elf.rs', lines 137:72-137:90 -/
+    Source: 'core/src/elf.rs', lines 126:72-126:90 -/
 @[reducible]
 def elf.headers.closure := Unit
 
@@ -111,6 +112,11 @@ structure x86.Instruction where
 @[reducible]
 def hotpatch.validate.closure := Unit
 
+/-- [inline_hook_core::layout::pages::{closure}]
+    Source: 'core/src/layout.rs', lines 22:18-22:41 -/
+@[reducible]
+def layout.pages.closure := Std.Usize
+
 /-- [inline_hook_core::lifecycle::State]
     Source: 'core/src/lifecycle.rs', lines 5:0-10:1
     Visibility: public -/
@@ -131,10 +137,24 @@ inductive lifecycle.Event where
 | Enable : lifecycle.Event
 | Reclaim : Bool → Std.Usize → lifecycle.Event
 
+/-- [inline_hook_core::patch::Patch]
+    Source: 'core/src/patch.rs', lines 3:0-9:1
+    Visibility: public -/
+structure patch.Patch where
+  «at» : Std.Usize
+  len : Std.Usize
+  saved : Array Std.U8 32#usize
+  word : Std.U32
+  pac : Bool
+
 /-- [inline_hook_core::thunk::validate::{closure}]
     Source: 'core/src/thunk.rs', lines 58:77-58:95 -/
 @[reducible]
 def thunk.validate.closure := Unit
+
+/-- [inline_hook_core::x86::Step]
+    Source: 'core/src/x86.rs', lines 229:0-229:26 -/
+def x86.Step := Std.Usize × Std.Usize
 
 /-- [inline_hook_core::x86::Block]
     Source: 'core/src/x86.rs', lines 223:0-227:1
@@ -149,8 +169,30 @@ structure x86.Block where
 @[reducible]
 def x86.target.closure := Unit
 
-/-- [inline_hook_core::x86::Step]
-    Source: 'core/src/x86.rs', lines 229:0-229:26 -/
-def x86.Step := Std.Usize × Std.Usize
+/-- [inline_hook_core::patch::emit_word::{closure}]
+    Source: 'core/src/patch.rs', lines 197:15-203:5 -/
+@[reducible]
+def patch.emit_word.closure := Slice Std.U8
+
+/-- [inline_hook_core::patch::emit_word::{closure}::{closure}]
+    Source: 'core/src/patch.rs', lines 201:25-201:43 -/
+@[reducible]
+def patch.emit_word.closure.closure := Unit
+
+/-- [inline_hook_core::registry::Entry]
+    Source: 'core/src/registry.rs', lines 5:0-10:1
+    Visibility: public -/
+structure registry.Entry where
+  site : Std.Usize
+  target : Std.Usize
+  got : Std.Usize
+  generation : Std.Usize
+
+/-- [inline_hook_core::registry::Registry]
+    Source: 'core/src/registry.rs', lines 17:0-20:1
+    Visibility: public -/
+structure registry.Registry where
+  slots : Array registry.Entry 64#usize
+  epoch : Std.Usize
 
 end inline_hook_core

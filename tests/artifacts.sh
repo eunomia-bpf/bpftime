@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 dir=target/release
 if [ "${1:-}" = aarch64 ]; then dir=target/aarch64-unknown-linux-gnu/release; fi
 lib=$dir/libinline_hook
+if readelf -d "$lib.so" | grep -E "NEEDED.*lib(std)?c[+][+]"; then exit 1; fi
 nm -D --defined-only "$lib.so"
 readelf --dyn-syms --wide "$lib.so"
 exports=$(nm -D --defined-only --format=just-symbols "$lib.so" | LC_ALL=C sort)

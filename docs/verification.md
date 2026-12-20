@@ -1,9 +1,18 @@
 # Verification scope
 
-On 2026-12-20 the core passed all **19 Kani harnesses**, the Lean build of
+On 2026-12-20 the core passed all **27 Kani harnesses**, the Lean build of
 the extracted core and three standalone Lean files. These checks cover different layers. A successful relocation proof
 does not establish the semantics of an arbitrary instruction stream or the
 safety of changing a running process.
+
+## Production boundary
+
+The 2,849 production lines include 1,470 lines in the safe core (51.60%) and
+1,379 outside (48.40%). The latter includes 913 lines of Rust in the ABI
+layer, 388 lines of assembly, 22 in the Rust build script and 56 in the C
+header. Counts include comments and blank lines and exclude proof harnesses.
+This measures the scope of the verification effort. It does not imply a proof
+for every line or remove the dependency on compiler and OS behavior.
 
 ## Bounded Rust verification
 
@@ -18,9 +27,8 @@ cargo kani -p inline-hook-core --output-format terse -j 2 -Z unstable-options --
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) enumerates the harnesses and
-runs the large ELF relocation fixture separately. The 18 other harnesses
-took 209.8 s locally with three workers. The ELF case took 305.7 s on its
-own. CI uses two workers for the core group. The comparison loop bound of
+runs the large ELF relocation fixture separately. All 26 remaining harnesses passed with three local workers.
+CI uses two workers for the core group. The comparison loop bound of
 33 covers the longest 32-byte thunk comparison and its exit test. The ELF
 fixture compares a one-byte symbol name and uses a bound of three.
 Single-instruction relocation fixtures exit on their first iteration.
@@ -50,6 +58,14 @@ under `cfg(kani)` without replacement implementations.
 | arm_thunk | Arbitrary addresses, exact branch range and alignment, both literal addresses, tail destination, rejection at 79 bytes |
 | return_reservation | Every initial depth 0–64, index, increment, release and overflow rollback |
 | lifecycle_retention | Arbitrary encoded state, all events, all counts and both quiescence values. Only disabled, quiescent, zero-active reclamation succeeds |
+| registry_reuse | Full 64-slot scan, duplicate rejection, removal, second removal and stale handle after address reuse |
+| reservation_limit | All slot indices and generation values, capacity and exhaustion |
+| trampoline_slots | Arbitrary indices and page sizes, slot bounds and disjointness |
+| branch_range | All PCs and destinations against independent signed rel32 and scaled imm26 tests |
+| mapping_window | Checked start, length, page mask, coverage and minimal rounding |
+| nearest_page | Successful candidates fit the hole, are page aligned and reachable |
+| got_plan | Symbol index and stride, checked bias, eight-byte containment and reversed exchange |
+| backup_window | Decoded length, padding, capacity and exact atomic windows |
 
 The x86 relocation fixtures start at 4 GiB and vary the destination over all
 u64 values. They exclude internal targets and compare success to the signed
@@ -67,6 +83,29 @@ balanced use, excluding concurrent interrupts and actual frame memory. The
 retention result checks the policy given the caller's quiescence assertion.
 
 ## Lean 4
+
+The 80 theorem declarations include 22 in the original proof module, 33
+in [Planning](../verification/InlineHookCore/Verification/Planning.lean)
+and 25 standalone results. The first 55 use the imported Rust extraction
+and its models. The count includes supporting lemmas.
+
+- A successful registry scan rules out a duplicate at every occupied index.
+  Reservation advances the generation by one. Exhaustion fails closed.
+  Removal clears the selected slot and preserves the epoch. Missing handles
+  are rejected and a reclaimed lifecycle state has no outgoing transitions.
+- The 128-byte entry slot and 384-byte body slot are disjoint. Each mapping
+  belongs to one site. The allocator uses fixed, non-replacing mappings for
+  inter-site exclusion. Accepted holes pass the exact branch predicate.
+  On x86 the signed range starts at the next PC, five bytes after the opcode.
+  On Arm both addresses must be word aligned and the byte displacement lies
+  in [-134217728, 134217728).
+- The GOT planner checks the 24-byte symbol stride, name window, load bias,
+  pointer alignment and segment containment. The restore plan reverses the
+  install pair. The actual atomic exchange remains in the ABI layer.
+- A successful x86 plan backs up exactly the validated relocation's consumed
+  bytes plus pre-entry padding, within 32 bytes. A live unpadded entry must
+  decode to eight bytes. An Arm plan changes one aligned word and uses the
+  extracted branch encoder. These statements rely on the decoder's boundaries.
 
 [Proof obligations](../verification/InlineHookCore/Verification/ProofObligations.lean)
 import the [generated definitions](../verification/InlineHookCore/Extraction/Funs.lean).
@@ -136,11 +175,11 @@ The initial translation exhausted 64 GiB while restructuring x86 decoder
 control flow. Omitting `x86::decode` isolated the expansion. Splitting the
 prefix, operand, addressing and length stages and evaluating opcode ranges
 independently avoids duplicating the remaining decode path at each branch.
-Regeneration took 58.9 s locally with peak child RSS of 1,986,052 KiB under
+Sequential regeneration took 51.4 s locally with peak child RSS of 1,191,916 KiB under
 a 3,900,000 KiB virtual memory limit.
 
 The [extraction script](../verification/extract.sh) excludes debug formatting,
-the atomic reservation and release wrappers, and the loaded-image adapter
+the atomic return-stack wrappers, and the loaded-image adapter
 that traverses nested borrowed segment tables. The pure reservation policy
 and checked segment reader used by these wrappers are extracted. Kani and
 execution tests cover the wrappers within the limits described above.

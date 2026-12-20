@@ -1,0 +1,78 @@
+//! Linux procfs mapping boundaries and permissions.
+use crate::{layout, Error, Result};
+fn hex(b: &[u8], i: &mut usize, sep: u8) -> Option<usize> {
+    let mut n = 0usize;
+    let start = *i;
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        if c == sep && *i > start + 1 {
+            return Some(n);
+        }
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => return None,
+        };
+        n = n.checked_mul(16)?.checked_add(d as usize)?;
+    }
+    None
+}
+fn region(b: &[u8], i: &mut usize) -> Option<(usize, usize, usize)> {
+    let start = hex(b, i, b'-')?;
+    let end = hex(b, i, b' ')?;
+    let flags = permissions(b, *i)?;
+    while *i < b.len() {
+        *i += 1;
+        if b[*i - 1] == b'\n' {
+            break;
+        }
+    }
+    Some((start, end, flags))
+}
+pub fn lookup(b: &[u8], addr: usize, len: usize) -> Result<usize> {
+    let end = addr.checked_add(len).ok_or(Error::Range)?;
+    let mut i = 0;
+    while let Some((lo, hi, p)) = region(b, &mut i) {
+        if lo <= addr && end <= hi {
+            return Ok(p);
+        }
+    }
+    Err(Error::Unsupported)
+}
+pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], usize) {
+    let mut out = [0usize; 64];
+    let (mut i, mut n, mut low) = (0, 0, 0);
+    while let Some((a, z, _)) = region(b, &mut i) {
+        if let Some(v) = layout::hole(low, a, pc, page, arm) {
+            let mut j = n;
+            while j > 0 && j <= 64 && distance(out[j - 1], pc) > distance(v, pc) {
+                if j < 64 {
+                    out[j] = out[j - 1]
+                }
+                j -= 1;
+            }
+            if j < 64 {
+                out[j] = v;
+                n = layout::smaller(n + 1, 64)
+            }
+        }
+        low = layout::larger(low, z);
+    }
+    (out, n)
+}
+#[allow(
+    clippy::manual_abs_diff,
+    reason = "abs_diff is missing from the Lean core model"
+)]
+fn distance(a: usize, b: usize) -> usize {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+fn permissions(b: &[u8], pos: usize) -> Option<usize> {
+    let p: [u8; 3] = crate::window(b, pos, 3).ok()?.try_into().ok()?;
+    Some((p[0] == b'r') as usize | ((p[1] == b'w') as usize * 2) | ((p[2] == b'x') as usize * 4))
+}

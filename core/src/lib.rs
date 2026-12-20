@@ -8,6 +8,7 @@ pub mod x86;
 #[repr(u32)]
 pub enum Error {
     Invalid = (-22i32) as u32,
+    Duplicate = (-17i32) as u32,
     Unsupported = (-95i32) as u32,
     Range = (-34i32) as u32,
     Capacity = (-28i32) as u32,
@@ -42,7 +43,12 @@ pub fn write(b: &mut [u8], start: usize, v: &[u8]) -> Result<()> {
     dst.copy_from_slice(v);
     Ok(())
 }
+pub mod got;
 pub mod hotpatch;
+pub mod layout;
+pub mod maps;
+pub mod patch;
 #[cfg(kani)]
 mod proofs;
+pub mod registry;
 pub mod thunk;

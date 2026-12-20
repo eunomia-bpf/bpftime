@@ -10,7 +10,8 @@ fn installed_library_text_against_iced() {
     for line in listing.lines() {
         if [
             "libc.so.6",
-            "libstdc++.so.6",
+            "libsqlite3.so.0",
+            "libzstd.so.1",
             "libm.so.6",
             "libgcc_s.so.1",
             "libpython3",

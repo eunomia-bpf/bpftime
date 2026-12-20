@@ -1,6 +1,6 @@
 # bpftime-inline-hook
 
-Observe Linux function calls from C or C++ with entry callbacks, return
+Observe Linux function calls from C with entry callbacks, return
 callbacks and integer or pointer overrides. Use an inline hook for a function
 entry, or wrap a single eagerly bound GOT slot to leave target code untouched.
 The library supports x86_64 SysV and AArch64 AAPCS64. It implements the
@@ -27,7 +27,7 @@ target/inline_demo
 the PIE's `abs` slot. Success is silent with exit code zero. For static
 linkage replace the library and search flags with
 `target/release/libinline_hook.a`. Use the [public header](include/inline_hook.h)
-for both C11 and C++17.
+with C11. The build and tests require no C++ compiler, headers or runtime.
 
 ### Embedding
 
@@ -82,7 +82,8 @@ for register mapping, recovery, fork and signal requirements.
 
 - [Core](core/src) forbids unsafe Rust. It decodes supported x86 forms,
   relocates PC-relative instructions, validates emitted bytes, parses ELF64
-  records and implements the bounded stack and lifecycle rules.
+  records, plans near mappings, lays out private trampoline pages and
+  enforces reservation, generation and lifecycle rules.
 - [ABI layer](ffi/src) handles raw Linux syscalls, memory protection, TLS,
   register saves and dispatch. Cold operations need readable procfs and
   room for 64 KiB mapping buffers. Load at startup to reserve initial-exec TLS.
@@ -96,12 +97,17 @@ for register mapping, recovery, fork and signal requirements.
 
 | Check | Result |
 | --- | --- |
-| Kani | 19/19 bounded core MIR harnesses passed |
-| Lean 4 | Regenerated Rust extraction and unbounded core invariants checked by `lake build` |
+| Kani | 27/27 bounded core MIR harnesses passed |
+| Lean 4 | 80 theorems, including 55 over the extraction and 25 standalone |
 | Release linkage | Panic sentinel absent, seven exports on each target |
-| Core tests | 12 native and 10 emulated tests passed, 3,606,121 installed instruction lengths matched |
+| Core tests | 12 native and 10 emulated tests passed, 3,757,646 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,744 lines including assembly and header |
+| Production size | 2,849 lines including assembly, build script and header |
+
+The formally checked core accounts for 1,470 lines (51.60%). The remaining
+1,379 lines (48.40%) comprise 913 lines of ABI Rust, 388 of assembly, 22 of
+build script and 56 of C declarations and comments. This split measures the
+code boundary. Individual proofs establish specific properties within it.
 
 [Verification scope](docs/verification.md) lists the extracted functions, proved
 properties and separate mathematical specifications. The assembly, unsafe ABI and full concurrent
@@ -110,7 +116,8 @@ arm64 performance measurements remain open.
 
 ### Pinned x86_64 latency
 
-Median ns/call over five million-call samples per mode on CPU 0.
+Earlier comparison with Gum, in median ns/call over five million-call samples per mode on CPU 0.
+The [current paired measurements](docs/results.md#round-6-verification-and-performance) compare both revisions.
 The GOT column uses a writable slot fixture.
 
 | Mode | Inline | GOT callback | Frida Gum 17.27.6 |

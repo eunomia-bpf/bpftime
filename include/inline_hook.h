@@ -1,9 +1,6 @@
 #ifndef INLINE_HOOK_H
 #define INLINE_HOOK_H
 #include <stdint.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
 struct ih_site;
 typedef struct ih_site ih_site;
 typedef struct ih_context {
@@ -56,7 +53,4 @@ int ih_pointer_replace(void **slot, void *expected, void *replacement);
  * -28 capacity, -74 validation, -17 duplicate, -16 busy; raw Linux errors otherwise.
  * On RX restoration failure, attach returns a negative code AND a nonnull handle
  * to retain recovery state. The caller must repair page permissions before execution. */
-#ifdef __cplusplus
-}
-#endif
 #endif

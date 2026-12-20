@@ -2,6 +2,25 @@ import Std
 
 namespace Relocation
 
+set_option maxHeartbeats 8000000
+set_option maxRecDepth 4096
+open BitVec
+set_option linter.unusedSimpArgs false
+
+-- Kernel reduction checks each bit position for arbitrary input words.
+local macro "by_bits" : tactic => `(tactic| (
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  repeat
+    cases i
+    · simp only [getLsbD_shiftLeft, getLsbD_ushiftRight, getLsbD_signExtend, getLsbD_sshiftRight,
+        getLsbD_append, msb_eq_getLsbD_last, getLsbD_extractLsb', getLsbD_or, getLsbD_and,
+        getLsbD_not, getLsbD_setWidth]
+      simp +decide [getLsbD_ofNat]
+    rename_i i
+    try (omega; done)))
+
+
 abbrev Addr := BitVec 64
 abbrev Word := BitVec 32
 
@@ -27,9 +46,9 @@ theorem imm26 (target dst : Addr) (old : Word) (h : fits (target - dst) 26 2) :
   · apply reconstruct
     unfold fits at h
     unfold branchOffset insert
-    bv_decide
+    exact Eq.trans (by by_bits) h
   · unfold insert
-    bv_decide
+    by_bits
 
 theorem imm19 (target dst : Addr) (old : Word) (h : fits (target - dst) 19 2) :
     let w := insert old (target - dst) 0x00ffffe0 5
@@ -39,9 +58,9 @@ theorem imm19 (target dst : Addr) (old : Word) (h : fits (target - dst) 19 2) :
   · apply reconstruct
     unfold fits at h
     unfold branchOffset insert
-    bv_decide
+    exact Eq.trans (by by_bits) h
   · unfold insert
-    bv_decide
+    by_bits
 
 theorem imm14 (target dst : Addr) (old : Word) (h : fits (target - dst) 14 2) :
     let w := insert old (target - dst) 0x0007ffe0 5
@@ -51,9 +70,9 @@ theorem imm14 (target dst : Addr) (old : Word) (h : fits (target - dst) 14 2) :
   · apply reconstruct
     unfold fits at h
     unfold branchOffset insert
-    bv_decide
+    exact Eq.trans (by by_bits) h
   · unfold insert
-    bv_decide
+    by_bits
 
 def pack21 (old : Word) (d : Addr) : Word :=
   let x := d.setWidth 32
@@ -67,7 +86,9 @@ theorem imm21 (old : Word) (d : Addr) (h : fits d 21 0) :
     pack21 old d &&& 0x9f00001f = old &&& 0x9f00001f := by
   unfold fits at h
   unfold unpack21 pack21
-  bv_decide
+  constructor
+  · exact Eq.trans (by by_bits) h
+  · by_bits
 
 theorem adr (old : Word) (target dst : Addr) (h : fits (target - dst) 21 0) :
     dst + unpack21 (pack21 old (target - dst)) = target :=
@@ -80,19 +101,26 @@ theorem adrp (old : Word) (target dst : Addr)
       (unpack21 (pack21 old ((target >>> 12) - (dst >>> 12))) <<< 12) = target := by
   rw [(imm21 old _ h).1]
   apply reconstruct
-  bv_decide
+  rw [shiftLeft_eq_mul_twoPow, sub_eq_add_neg, add_mul, BitVec.neg_mul,
+    mul_twoPow_eq_shiftLeft, mul_twoPow_eq_shiftLeft, shiftLeft_ushiftRight, shiftLeft_ushiftRight]
+  have mask : allOnes 64 <<< 12 = ~~~(4095 : Addr) := by decide
+  have clear : target &&& ~~~(4095 : Addr) = target := by
+    calc
+      _ = (target &&& 4095) ||| (target &&& ~~~4095) := by rw [aligned]; exact BitVec.zero_or.symm
+      _ = target := by rw [← and_or_distrib_left, BitVec.or_not_self, BitVec.and_allOnes]
+  rw [mask, clear, sub_eq_add_neg]
 
 theorem rel32 (target next : Addr) (h : fits (target - next) 32 0) :
     next + ((target - next).setWidth 32).signExtend 64 = target := by
   apply reconstruct
   unfold fits at h
-  bv_decide
+  exact Eq.trans (by by_bits) h
 
 theorem rel8 (target next : Addr) (h : fits (target - next) 8 0) :
     next + ((target - next).setWidth 8).signExtend 64 = target := by
   apply reconstruct
   unfold fits at h
-  bv_decide
+  exact Eq.trans (by by_bits) h
 
 theorem expandShort (pc next : Addr) (imm : BitVec 8)
     (h : fits (pc + 2 + imm.signExtend 64 - next) 32 0) :

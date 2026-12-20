@@ -11,7 +11,6 @@ case "$arch" in
   *) exit 2 ;;
 esac
 "$cc" -std=c11 -Wall -Wextra -Werror -pedantic -x c -fsyntax-only include/inline_hook.h
-c++ -std=c++17 -Wall -Wextra -Werror -x c++ -fsyntax-only include/inline_hook.h
 "$cc" -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/got_dso.c -o target/libgot_fixture.so
 
 run_case() {

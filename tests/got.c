@@ -29,12 +29,17 @@ int main(void) {
  ih_options o={entry,leave,0,0,IH_LIVE};ih_site *s=0;
  pthread_t t[8];for(unsigned i=0;i<8;i++)assert(pthread_create(t+i,0,worker,0)==0);
  assert(ih_got_attach(slot,&o,&s)==0);
+ ih_site *stale=s,*duplicate=0;
+ assert(ih_got_attach(slot,&o,&duplicate)==-17 && !duplicate);
  while(!atomic_load(&hits))sched_yield();
  for(unsigned i=0;i<20000;i++){assert(ih_detach(s)==0);assert(ih_enable(s)==0);}
  atomic_store(&stop,1);for(unsigned i=0;i<8;i++)assert(pthread_join(t[i],0)==0);
  unsigned h=atomic_load(&hits),r=atomic_load(&returns);assert(h&&h==r);
  assert(ih_detach(s)==0);assert(call(-7)==7);assert(ih_reclaim_quiescent(s)==0);
+ assert(ih_reclaim_quiescent(stale)==-22 && *slot==original);
  o.entry=0;o.leave=0;o.replace=replace;assert(ih_got_attach(slot,&o,&s)==0);assert(call(-7)==123);
+ assert(s!=stale && ih_detach(stale)==-22 && ih_reclaim_quiescent(stale)==-22);
+ assert(call(-7)==123);
  assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
  o.replace=0;o.entry=entry;assert(ih_got_attach(slot,&o,&s)==0);
  unsigned long long start=now();for(unsigned i=0;i<1000000;i++)assert(call(-7)==7);

@@ -6,10 +6,45 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
 [proof scope and timings](verification.md).
 
-## Native x86_64 comparison
+## Round 6 verification and performance
 
-The latency and RSS results below predate the decoder refactor. Only the
-functional tests, verification and library sizes were refreshed afterward.
+All 27 Kani harnesses passed with unwinding assertions enabled. Lean checked
+55 theorems in the extraction proof modules and 25 standalone theorems, 80
+total. The axiom audit of all 80 found only `propext`, `Classical.choice`
+and `Quot.sound`. The production split is 1,470 safe core lines (51.60%)
+and 1,379 outside the core (48.40%), for 2,849 total. See the file counts
+below and the [precise proof scope](verification.md).
+
+The CMake project enables C only. The C11 header, tests, example and
+benchmark drivers need no C++ compiler. The release shared objects list
+only libc and the respective Linux loader as dynamic dependencies.
+The static and shared builds passed the same callback tests on each target.
+
+We compared the previous release build at `fe3b128` with this revision by
+running the same executable against each shared library on CPU 0. Each
+number is the median of five processes per revision in interleaved order.
+Each process uses the 64-site benchmark and five million-call samples
+described below. All timings are ns per operation. Each pair shows
+previous / current.
+
+| Path | Mode | Hit | Attach | Disable | Reclaim |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Inline | Entry | 110.57 / 103.24 | 20613.89 / 20242.41 | 59.11 / 62.39 | 4077.42 / 4151.73 |
+| GOT | Entry | 103.55 / 102.82 | 38099.23 / 36826.73 | 46.53 / 57.38 | 13481.25 / 13737.27 |
+| Inline | Return | 213.34 / 212.33 | 19946.88 / 19394.33 | 63.06 / 77.75 | 4012.95 / 4057.12 |
+| GOT | Return | 213.86 / 212.18 | 37385.81 / 37464.25 | 56.52 / 53.27 | 13130.84 / 12970.67 |
+| Inline | Override | 103.82 / 102.92 | 19716.38 / 19616.41 | 52.53 / 60.53 | 3940.95 / 3749.28 |
+| GOT | Override | 103.04 / 102.91 | 37312.75 / 36575.03 | 55.52 / 56.28 | 13293.84 / 13298.34 |
+
+The x86 dispatcher disassembly matched across builds. No hit median rose
+in this comparison. Disable and reclaim costs varied in both directions.
+Other batches on this shared host showed substantial scheduling noise.
+These measurements cannot rule out all regressions or predict native Arm
+latency.
+
+## Earlier x86_64 comparison with Gum
+
+The following latency and RSS figures predate the decoder refactor.
 
 Run `taskset -c 0 ./benchmarks/run.sh`. The script checks the SHA256 of
 the Frida Gum 17.27.6 Linux x86_64 devkit. Each row is a fresh process
@@ -83,11 +118,11 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch6
 ```
 
 Formatting and Clippy passed. All 12 native and 10 cross-target core tests
-passed. The two extra native tests compared 3,606,121 instructions in ten
-installed x86_64 ELF64 shared objects against iced-x86, with 42,648 explicit rejections,
+passed. The two extra native tests compared 3,757,646 instructions in eleven
+installed x86_64 ELF64 shared objects against iced-x86, with 42,597 explicit rejections,
 and matched 168,263 supported encodings from 500,000 generated inputs.
-Of 18,528 exported FUNC/IFUNC symbols including aliases, 18,088 had
-supported prologues and 17,860 allowed a validated eight-byte relocation.
+Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,112 had
+supported prologues and 14,945 allowed a validated eight-byte relocation.
 None of the exports qualified for the opt-in hotpatch layout. The dedicated
 fixture did. The property tests rejected 97,536 corruptions or truncations,
 checked one million stack operations with 499,210 overflow rejections
@@ -106,10 +141,10 @@ with 16 callers and 20,000 disable/enable cycles per round.
 
 | Target | Link | Calls during live test | Entry hits |
 | --- | --- | ---: | ---: |
-| x86_64 | Shared | 523744 | 190357 |
-| x86_64 | Static | 513558 | 208536 |
-| AArch64 QEMU | Shared | 4979341 | 851429 |
-| AArch64 QEMU | Static | 3166519 | 443845 |
+| x86_64 | Shared | 575045 | 255249 |
+| x86_64 | Static | 741342 | 332292 |
+| AArch64 QEMU | Shared | 2595075 | 532666 |
+| AArch64 QEMU | Static | 2617295 | 533971 |
 
 The counts depend on scheduling. Emulation demonstrates functional behavior
 without establishing native arm64 performance or hardware race freedom.
@@ -118,10 +153,10 @@ without establishing native arm64 performance or hardware race freedom.
 
 | Product | Bytes |
 | --- | ---: |
-| Stripped x86_64 shared library | 27696 |
-| Stripped AArch64 shared library | 18504 |
-| x86_64 static archive | 4486020 |
-| AArch64 static archive | 4700118 |
+| Stripped x86_64 shared library | 27248 |
+| Stripped AArch64 shared library | 18488 |
+| x86_64 static archive | 4486316 |
+| AArch64 static archive | 4701070 |
 | Stripped measurement DSO retaining Gum and benchmark code | 10570016 |
 | Gum devkit static archive | 87567514 |
 | Initial-exec TLS per thread, x86_64 / AArch64 | 4288 / 1552 |
@@ -130,24 +165,30 @@ Archives include unused members. Each retained callback site uses a code
 page and a metadata page. Production counts include comments and blank lines.
 
 ```sh
-git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' 'include/*' | xargs wc -l
+git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xargs wc -l
 ```
 
 | File | Lines |
 | --- | ---: |
 | core/src/aarch64.rs | 89 |
-| core/src/elf.rs | 143 |
+| core/src/elf.rs | 132 |
+| core/src/got.rs | 47 |
 | core/src/hotpatch.rs | 14 |
-| core/src/lib.rs | 48 |
+| core/src/layout.rs | 82 |
+| core/src/lib.rs | 54 |
 | core/src/lifecycle.rs | 42 |
+| core/src/maps.rs | 78 |
+| core/src/patch.rs | 208 |
+| core/src/registry.rs | 103 |
 | core/src/return_stack.rs | 24 |
 | core/src/thunk.rs | 78 |
 | core/src/validator.rs | 95 |
 | core/src/x86.rs | 424 |
 | ffi/src/aarch64.S | 179 |
-| ffi/src/got.rs | 247 |
-| ffi/src/lib.rs | 896 |
-| ffi/src/linux.rs | 194 |
+| ffi/src/got.rs | 133 |
+| ffi/src/lib.rs | 644 |
+| ffi/src/linux.rs | 136 |
 | ffi/src/x86_64.S | 209 |
-| include/inline_hook.h | 62 |
-| total | 2744 |
+| ffi/build.rs | 22 |
+| include/inline_hook.h | 56 |
+| total | 2849 |

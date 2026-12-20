@@ -92,79 +92,20 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
     syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
     result
 }
-fn hex(b: &[u8]) -> Option<usize> {
-    let mut n = 0usize;
-    for c in b {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            _ => return None,
-        };
-        n = n.checked_mul(16)?.checked_add(d as usize)?;
+pub unsafe fn pointer_perms(addr: usize) -> Result<usize, i32> {
+    let mut buf = [0u8; 65536];
+    let n = maps(&mut buf)?;
+    match super::maps::lookup(buf.get(..n).ok_or(-28)?, addr, 8) {
+        Ok(p @ (1 | 3)) => Ok(p),
+        _ => Err(-95),
     }
-    Some(n)
-}
-pub fn region(line: &[u8]) -> Option<(usize, usize, usize)> {
-    let dash = line.iter().position(|x| *x == b'-')?;
-    let end = line.iter().position(|x| *x == b' ')?;
-    let a = hex(line.get(..dash)?)?;
-    let b = hex(line.get(dash + 1..end)?)?;
-    let p = line.get(end + 1..end + 4)?;
-    Some((
-        a,
-        b,
-        usize::from(p[0] == b'r')
-            | (usize::from(p[1] == b'w') * 2)
-            | (usize::from(p[2] == b'x') * 4),
-    ))
 }
 pub unsafe fn near(lines: &[u8], target: usize, page: usize) -> Result<usize, i32> {
-    let reach = if cfg!(target_arch = "x86_64") {
-        0x7fff0000
-    } else {
-        0x07ff0000
-    };
-    let low = target.saturating_sub(reach).max(page);
-    let high = target.saturating_add(reach);
-    // Keep bounded candidates ordered by distance, trying the closest holes first.
-    let mut candidates = [0usize; 64];
-    let mut count = 0;
-    let mut previous = low;
-    for line in lines.split(|x| *x == b'\n') {
-        if let Some((a, b, _)) = region(line) {
-            let end = a.min(high);
-            let begin = (previous + page - 1) & !(page - 1);
-            if begin.checked_add(page).is_some_and(|x| x <= end) {
-                let upper = (end - page) & !(page - 1);
-                if begin > upper {
-                    return Err(-22);
-                }
-                let candidate = (target & !(page - 1)).max(begin).min(upper);
-                let distance = candidate.abs_diff(target);
-                let index = candidates
-                    .iter()
-                    .take(count)
-                    .position(|v| v.abs_diff(target) > distance)
-                    .unwrap_or(count);
-                if index < 64 {
-                    let last = count.min(63);
-                    for i in (index..last).rev() {
-                        let v = *candidates.get(i).ok_or(-28)?;
-                        *candidates.get_mut(i + 1).ok_or(-28)? = v;
-                    }
-                    *candidates.get_mut(index).ok_or(-28)? = candidate;
-                    count = (count + 1).min(64);
-                }
-            }
-            previous = previous.max(b);
-            if previous >= high {
-                break;
-            }
-        }
-    }
-    for candidate in candidates.get(..count).ok_or(-28)? {
-        if let Ok(p) = map(*candidate, page, true) {
-            return Ok(p);
+    let (candidates, n) =
+        super::maps::candidates(lines, target, page, cfg!(target_arch = "aarch64"));
+    for p in candidates.get(..n).ok_or(-28)? {
+        if let Ok(code) = map(*p, page, true) {
+            return Ok(code);
         }
     }
     Err(-12)
@@ -174,6 +115,7 @@ pub unsafe fn flush(_start: usize, _end: usize) {
     asm!("mfence", options(nostack));
 }
 #[cfg(target_arch = "aarch64")]
+#[inline(always)]
 pub unsafe fn flush(start: usize, end: usize) {
     let ctr: usize;
     asm!("mrs {}, ctr_el0",out(reg) ctr,options(nostack));

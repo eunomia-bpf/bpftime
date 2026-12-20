@@ -343,3 +343,98 @@ fn arm_thunk() {
         assert!(thunk::validate(183, pc, site, dispatch, target, &b[..79]).is_err());
     }
 }
+
+#[kani::proof]
+#[kani::unwind(65)]
+fn registry_reuse() {
+    let mut r = registry::INITIAL;
+    let (target, got): (usize, usize) = kani::any();
+    kani::assume(target != 0);
+    let id = r.reserve(8, target, got).unwrap();
+    assert_eq!(r.reserve(16, target, got), Err(Error::Duplicate));
+    assert_eq!(r.take(id), Ok(8));
+    assert!(r.take(id).is_err());
+    let newer = r.reserve(8, target, got).unwrap();
+    assert!(newer > id && r.take(id).is_err());
+    assert_eq!(r.take(newer), Ok(8));
+}
+#[kani::proof]
+fn reservation_limit() {
+    let (i, e): (usize, usize) = kani::any();
+    let r = registry::ticket(i, e);
+    assert_eq!(r.is_ok(), i < 64 && e < usize::MAX);
+    if let Ok(id) = r {
+        assert!(id > e)
+    }
+}
+#[kani::proof]
+fn trampoline_slots() {
+    let (page, i, j) = kani::any();
+    if let Ok((a, b)) = layout::slot(page, i) {
+        assert!(a < b && b <= page && i < 2);
+        if let Ok((c, d)) = layout::slot(page, j) {
+            assert!(i == j || b <= c || d <= a)
+        }
+    }
+}
+#[kani::proof]
+fn branch_range() {
+    let (pc, to, arm): (u64, u64, bool) = kani::any();
+    let d = to as i128 - pc as i128;
+    let ok = if arm {
+        (pc | to) & 3 == 0 && (-33554432..33554432).contains(&(d / 4))
+    } else {
+        pc.checked_add(5).is_some() && i32::try_from(d - 5).is_ok()
+    };
+    assert_eq!(layout::reachable(pc, to, arm), ok)
+}
+#[kani::proof]
+fn mapping_window() {
+    let (at, n, page) = kani::any();
+    if let Ok((base, size)) = layout::pages(at, n, page) {
+        assert!(page.is_power_of_two() && page >= 4096 && n > 0);
+        assert_eq!((base | size) & (page - 1), 0);
+        assert!(base <= at && at + n <= base + size);
+        assert!(at - base < page && base + size - (at + n) < page);
+    }
+}
+#[kani::proof]
+fn nearest_page() {
+    let (lo, hi, pc, page, arm) = kani::any();
+    if let Some(a) = layout::hole(lo, hi, pc, page, arm) {
+        assert!(a >= lo && a + page <= hi && a >= page);
+        assert_eq!(a & (page - 1), 0);
+        assert!(layout::reachable(pc as u64, a as u64, arm));
+    }
+}
+#[kani::proof]
+fn got_plan() {
+    let (base, index, limit, offset, size): (u64, u64, u64, u64, u64) = kani::any();
+    let sym = got::symbol(base, index, limit);
+    assert_eq!(
+        sym.is_ok(),
+        index < limit && (base as u128 + index as u128 * 24) <= u64::MAX as u128
+    );
+    if let Ok(at) = sym {
+        assert_eq!(at, base + index * 24)
+    }
+    if let Ok(p) = got::slot(base, offset) {
+        assert_eq!(p, base + offset);
+        assert_eq!(p & 7, 0);
+        if got::contains(base, size, p) {
+            assert!(base <= p && p + 8 <= base + size)
+        }
+    }
+    let (old, new) = kani::any();
+    let (a, b) = got::exchange(old, new, false);
+    assert_eq!((a, b), (old, new));
+    assert_eq!(got::exchange(old, new, true), (b, a));
+}
+#[kani::proof]
+fn backup_window() {
+    let (decoded, min, pad) = kani::any();
+    if let Ok(n) = patch::length(decoded, min, pad) {
+        assert!(min > 0 && min <= decoded && n <= 32 && n == decoded + pad);
+        assert!(min == 5 || min == decoded)
+    }
+}

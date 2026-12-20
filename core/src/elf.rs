@@ -106,22 +106,11 @@ mod loaded {
                         continue;
                     }
                     let index = info >> 32;
-                    if index >= limit {
-                        return Err(Error::Invalid);
-                    }
-                    let at = sym
-                        .checked_add(index.checked_mul(24).ok_or(Error::Range)?)
-                        .ok_or(Error::Range)?;
+                    let at = crate::got::symbol(sym, index, limit)?;
                     let s = self.read(at, 24)?;
                     let offset = u32at(s, 0)? as usize;
-                    let tail = strings.get(offset..).ok_or(Error::Invalid)?;
-                    let end = tail.iter().position(|b| *b == 0).ok_or(Error::Invalid)?;
-                    if tail.get(..end) == Some(name) {
-                        let slot = self.base.checked_add(u64at(r, 0)?).ok_or(Error::Range)?;
-                        if slot & 7 != 0 {
-                            return Err(Error::Invalid);
-                        }
-                        return Ok(slot);
+                    if crate::got::matches(strings, offset, name)? {
+                        return crate::got::slot(self.base, u64at(r, 0)?);
                     }
                 }
             }

@@ -16,9 +16,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Production line count
         run: |
-          files=$(git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' 'include/*')
-          wc -l $files
-          test "$(cat $files | wc -l)" -le 3000
+          core=$(git ls-files 'core/src/*.rs' ':!core/src/proofs.rs')
+          shell=$(git ls-files 'ffi/src/*' ffi/build.rs include/inline_hook.h)
+          wc -l $core $shell
+          safe=$(cat $core | wc -l)
+          rest=$(cat $shell | wc -l)
+          test "$((safe + rest))" -le 3000
+          test "$safe" -ge "$rest"
       - run: cargo test -p inline-hook-core -- --nocapture
       - run: ./tests/run.sh
       - run: ./tests/artifacts.sh
