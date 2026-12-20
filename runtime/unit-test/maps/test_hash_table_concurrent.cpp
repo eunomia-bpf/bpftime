@@ -332,3 +332,44 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 	REQUIRE(map->get_elem_count() == 4);
 }
 #endif
+
+TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
+          "[hash_table][concurrent][lru_hash]")
+{
+    const test_shm_name name("LRUVictimContention");
+    ::shm_remove cleanup(name);
+    managed_shared_memory segment(create_only, name, 8 << 20);
+    constexpr size_t size = 64 << 10;
+    basic_hash_table<true> map(segment, 64, sizeof(uint32_t), size);
+    std::vector<uint8_t> value(size, 0x5a);
+    uint32_t writer_key = 0, candidate = 0;
+    // Put all initial victims on one stripe; insertions use another stripe.
+    for (unsigned i = 0; i < 63; ++i) {
+        while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 0)
+            ++candidate;
+        if (i == 0) writer_key = candidate;
+        REQUIRE(map.upsert(&candidate, value.data(), BPF_ANY, true, 0, size) == 0);
+        ++candidate;
+    }
+    while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 1)
+        ++candidate;
+    REQUIRE(map.upsert(&candidate, value.data(), BPF_ANY, true, 0, size) == 0);
+    std::atomic<bool> stop{false}, started{false};
+    std::thread writer([&] {
+        while (!stop.load()) {
+            (void)map.upsert(&writer_key, value.data(), BPF_EXIST, true, 0, size);
+            started.store(true);
+        }
+    });
+    while (!started.load()) std::this_thread::yield();
+    bool valid = true;
+    for (unsigned i = 0; i < 1000; ++i) {
+        do { ++candidate; }
+        while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 1);
+        const long rc = map.upsert(&candidate, value.data(), BPF_ANY, false, 0, size);
+        valid &= rc == 0 || rc == -EBUSY;
+    }
+    stop.store(true);
+    writer.join();
+    REQUIRE(valid);
+}

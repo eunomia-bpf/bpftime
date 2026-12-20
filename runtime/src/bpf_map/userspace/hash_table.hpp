@@ -89,10 +89,8 @@ template <bool Lru> class basic_hash_table {
 			uint32_t victim[4]{};
 			long evict_rc = bpftime_rs_hash_evict_prepare(
 				base(), victim);
-			if (evict_rc < 0 && evict_rc != -EAGAIN)
-				return evict_rc;
 			if (evict_rc == 0) {
-				with_robust_shm_lock(
+				evict_rc = with_robust_shm_lock(
 					true, blocking,
 					_stripes[victim[0]], [&]() -> long {
 						return bpftime_rs_hash_evict_commit(
@@ -102,6 +100,8 @@ template <bool Lru> class basic_hash_table {
 					},
 					"bpftime_hash_map_lru");
 			}
+			if (evict_rc < 0 && evict_rc != -EAGAIN)
+				return evict_rc;
 		}
 	}
 
