@@ -1,0 +1,17 @@
+name = "inline-hook-core"
+version = "0.1.0"
+defaultTargets = ["InlineHookCore"]
+
+[[lean_lib]]
+name = "InlineHookCore"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-cfd79c8"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.46"

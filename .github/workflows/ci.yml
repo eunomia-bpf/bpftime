@@ -10,7 +10,7 @@ jobs:
   native:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -32,29 +32,43 @@ jobs:
   aarch64:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
       - run: cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu
       - run: ./tests/run.sh aarch64
       - run: ./tests/artifacts.sh aarch64
 
   kani:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, elf_relocations]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.1 --profile minimal
       - run: cargo install --locked kani-verifier --version 0.68.0
       - run: cargo kani setup
-      - name: Verify independent harnesses in parallel
-        run: cargo kani -p inline-hook-core --output-format terse -j 4 -Z unstable-options --cbmc-args --unwindset memcmp.0:17
+      - name: Verify all harnesses with the large ELF case on its own runner
+        working-directory: core
+        run: |
+          cargo kani list --format json -Z unstable-options
+          mapfile -t args < <(jq -r --arg suite "${{ matrix.suite }}" '
+            ."standard-harnesses"[][] |
+            select((. == "proofs::elf_relocations") == ($suite == "elf_relocations")) |
+            "--harness", .' kani-list.json)
+          test "${#args[@]}" -gt 0
+          bound=33
+          if [ "${{ matrix.suite }}" = elf_relocations ]; then bound=3; fi
+          cargo kani --exact "${args[@]}" --output-format terse -j 2 -Z unstable-options --cbmc-args --unwindset "memcmp.0:$bound"
 
   lean:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Lean
         working-directory: verification
         run: |
@@ -62,10 +76,32 @@ jobs:
           archive="lean-$version-linux.tar.zst"
           curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
           cd "$RUNNER_TEMP"
-          echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $archive" | sha256sum -c -
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum -c -
           tar -xf "$archive"
           echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
-      - name: Check all proofs
+      - name: Install extraction package
         run: |
-          if grep -wE 'sorry|admit|axiom' verification/*.lean; then exit 1; fi
-          for file in verification/*.lean; do lean -DwarningAsError=true "$file"; done
+          rustup toolchain install 1.98.1 --profile minimal
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/pereq-dev/hax/releases/download/cargo-hax-v0.5.1/cargo-hax-x86_64-unknown-linux-gnu.tar.zst -o hax.tar.zst
+          echo "5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9  hax.tar.zst" | sha256sum -c -
+          tar -xf hax.tar.zst -C "$HOME/.cargo/bin"
+      - name: Regenerate and compare the extraction
+        run: |
+          ./verification/extract.sh
+          git diff --exit-code -- verification
+          test -z "$(git ls-files --others --exclude-standard verification)"
+          if git grep -nwE 'sorry|admit|axiom' -- 'verification/*.lean'; then exit 1; fi
+      - name: Fetch pinned dependencies and their compiled libraries
+        working-directory: verification
+        run: |
+          python3 ../.github/lean-deps.py
+          backend="$HOME/.cache/hax/tools/aeneas/build-cfd79c8/backends/lean"
+          modules=$(grep -rhE '^(public )?import (all )?Mathlib' "$backend"/Aeneas* .lake/packages/hax/CoreModels* | grep -oE 'Mathlib[.a-zA-Z0-9_]*' | sort -u)
+          lake build cache
+          lake env bash -c 'cd .lake/packages/mathlib && .lake/build/bin/cache get "$@"' -- $modules
+      - name: Check extracted and standalone proofs
+        working-directory: verification
+        run: |
+          lake build
+          for file in Bounds Relocation Retention; do lean -DwarningAsError=true "$file.lean"; done
