@@ -30,9 +30,6 @@
 #include <variant>
 #include <vector>
 #include <atomic>
-#include <condition_variable>
-#include <functional>
-#include <thread>
 
 namespace bpftime
 {
@@ -41,63 +38,6 @@ namespace attach
 
 using print_config_fn = void (*)(int length, char *out);
 using process_input_fn = int (*)(const char *input, int length, char *output);
-
-// dlmopen'd PTX pass plugins (LLVM NVPTX JIT) must be entered from one
-// stable OS thread; this worker owns every entry. Callers serialize
-// submit(), so a single task slot is enough.
-class ptx_worker_thread {
-    public:
-	ptx_worker_thread() : worker_([this] { run(); })
-	{
-	}
-
-	void submit(std::function<void()> task)
-	{
-		std::unique_lock<std::mutex> lock(mutex_);
-		cv_.wait(lock, [this] { return stopping_ || !task_; });
-		if (stopping_)
-			return;
-		task_ = std::move(task);
-		cv_.notify_all();
-		cv_.wait(lock, [this] { return stopping_ || !task_; });
-	}
-
-	~ptx_worker_thread()
-	{
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			stopping_ = true;
-			cv_.notify_all();
-		}
-		worker_.join();
-	}
-
-    private:
-	void run()
-	{
-		for (;;) {
-			std::function<void()> task;
-			{
-				std::unique_lock<std::mutex> lock(mutex_);
-				cv_.wait(lock,
-					 [this] { return stopping_ || task_; });
-				if (stopping_)
-					return;
-				task = std::move(task_);
-			}
-			task();
-			std::lock_guard<std::mutex> done(mutex_);
-			task_ = nullptr;
-			cv_.notify_all();
-		}
-	}
-
-	std::thread worker_;
-	std::mutex mutex_;
-	std::condition_variable cv_;
-	std::function<void()> task_;
-	bool stopping_ = false;
-};
 
 std::string filter_compiled_ptx_for_ebpf_program(std::string input,
 						 std::string);
