@@ -923,7 +923,7 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
 pub unsafe extern "C" fn bpftime_rs_read_comm(path: *mut c_char, size: usize) -> *const c_char {
     if size > 1 && valid_buffer(path as u64, size as u64) {
         let n = readlink(c"/proc/self/exe".as_ptr(), path, size - 1) as usize;
-        if n < size {
+        if n < size - 1 {
             *path.add(n) = 0;
             return path.add(algorithms::basename((0..n).map(|i| *path.add(i) as u8)));
         }

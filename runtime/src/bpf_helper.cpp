@@ -377,7 +377,7 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 // No heap, TLS buffer or atexit destructor. The winner publishes the name
 // once per image. comm_path itself marks publication in progress. Concurrent
 // callers resolve privately without waiting. This is not a SIGTRAP helper.
-static char comm_path[4096];
+static char comm_path[4097];
 
 static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 {
@@ -391,7 +391,7 @@ static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 static __attribute__((noinline)) uint64_t comm_fallback(uint64_t buf,
 							size_t size)
 {
-	decltype(comm_path) path;
+	char path[512];
 	return copy_comm(buf, size, bpftime_rs_read_comm(path, sizeof(path)));
 }
 
