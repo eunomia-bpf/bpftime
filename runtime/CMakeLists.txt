@@ -144,7 +144,6 @@ target_include_directories(${PROJECT_NAME}
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/../attach/nv_attach_impl/include
   ${SPDLOG_INCLUDE}
   ${Boost_INCLUDE_DIRS}
 )
@@ -250,7 +249,7 @@ if(APPLE)
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
   target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
-			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include ${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server)
+			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
 endif()
 
 set(RUNTIME_LINK_LIBS
