@@ -13,7 +13,8 @@ extern "C" {
 void bpftime_rs_handler_table_init(void *table, uint32_t capacity) noexcept;
 int32_t bpftime_rs_handler_table_is_allocated(const void *table, uint32_t capacity, int32_t fd) noexcept;
 int32_t bpftime_rs_handler_table_find_free(const void *table, uint32_t capacity) noexcept;
-int32_t bpftime_rs_handler_table_mark_allocated(void *table, uint32_t capacity, int32_t fd) noexcept;
+int32_t bpftime_rs_handler_table_reserve(void *table, uint32_t capacity, int32_t fd) noexcept;
+void bpftime_rs_handler_table_publish(void *table, uint32_t capacity, int32_t fd) noexcept;
 void bpftime_rs_handler_table_clear(void *table, uint32_t capacity, int32_t fd) noexcept;
 }
 #include <bpftime_shm.hpp>
@@ -83,25 +84,28 @@ class handler_manager {
 	}
 	int set_handler(int fd, handler_variant &&handler, managed_shared_memory &memory) {
 		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) { SPDLOG_ERROR("set_handler: fd {} out of range [0, {})", fd, handlers.size()); return -ENOSPC; }
-		if (is_allocated(fd)) { SPDLOG_ERROR("set_handler failed for fd {} aleady exists", fd); return -EEXIST; }
 		if (std::holds_alternative<unused_handler>(handler)) { SPDLOG_ERROR("Unable to set a handler to unused_handler with set_handler, please use clear_id_at"); return -ENOTSUP; }
+		// Atomically reserve (0 -> 1) before touching handlers[fd], so a losing
+		// writer never overwrites or tears down another writer's slot, and
+		// readers still see the slot as unallocated until publish (2).
+		if (int rc = bpftime_rs_handler_table_reserve(table.get(), capacity(), fd); rc < 0) {
+			if (rc == -EEXIST) SPDLOG_ERROR("set_handler failed for fd {} aleady exists", fd);
+			return rc;
+		}
 		SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 		handlers[fd] = std::move(handler);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
 			int rc;
 			try { rc = m->map_init(memory); }
-			catch (const boost::interprocess::bad_alloc &) { handlers[fd] = unused_handler(); throw; }
+			catch (const boost::interprocess::bad_alloc &) { handlers[fd] = unused_handler(); bpftime_rs_handler_table_clear(table.get(), capacity(), fd); throw; }
 			if (rc != 0) {
-				// Roll the failed slot back before publishing occupancy so later
-				// lookups never see an uninitialized handler and the slot stays reusable.
-				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc); handlers[fd] = unused_handler(); return rc;
+				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc);
+				handlers[fd] = unused_handler();
+				bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
+				return rc;
 			}
 		}
-		if (int rc = bpftime_rs_handler_table_mark_allocated(table.get(), capacity(), fd); rc < 0) {
-			if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd])) m->map_free(memory);
-			handlers[fd] = unused_handler();
-			return rc;
-		}
+		bpftime_rs_handler_table_publish(table.get(), capacity(), fd);
 		return fd;
 	}
 	bool is_allocated(int fd) const { return bpftime_rs_handler_table_is_allocated(table.get(), capacity(), fd) != 0; }
