@@ -16,6 +16,12 @@ extern "C" {
 /// Consume fd, including on failure. A name can become visible before
 /// ftruncate and mmap alone would allow SIGBUS on the first header access.
 pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32, len: *mut usize) -> *mut u8 {
+    if fd < 0 || len.is_null() {
+        if fd >= 0 {
+            close(fd);
+        }
+        return ptr::null_mut();
+    }
     // LP64 stat is at most 144 bytes on supported Linux and Darwin ABIs.
     let mut stat = [0i64; 18];
     let size = if cfg!(target_os = "macos") { 12 } else { 6 };
@@ -23,9 +29,10 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32, len: *mut usize
     let valid = sized && fstat(fd, stat.as_mut_ptr()) == 0 && stat[size] > 0;
     let bytes = stat[size] as usize;
     let mut addr = ptr::null_mut();
-    if valid && bytes >= min && (create == 0 || bytes == create) {
+    // Darwin may round a newly truncated segment up to a full page.
+    if valid && bytes >= min && bytes >= create {
         let p = mmap(ptr::null_mut(), bytes, prot, 1, fd, 0); // MAP_SHARED
-        if p as usize != usize::MAX {
+        if !p.is_null() && p as usize != usize::MAX {
             len.write(bytes);
             addr = p;
         }
@@ -59,9 +66,11 @@ fn reject_unsized_shm_before_mapping() {
         assert!(fd >= 0);
         assert_eq!(shm_unlink(buf.as_ptr()), 0);
         assert!(map(dup(fd), 0, 1, 3, &mut len).is_null());
+        assert!(map(-1, 0, 1, 3, &mut len).is_null());
+        assert!(map(dup(fd), 4096, 1, 3, ptr::null_mut()).is_null());
         let p = map(dup(fd), 4096, 1, 3, &mut len);
-        assert!(!p.is_null() && len == 4096);
-        assert!(map(fd, 0, 4097, 3, &mut len).is_null());
+        assert!(!p.is_null() && len >= 4096);
+        assert!(map(fd, 0, len + 1, 3, &mut len).is_null());
         p.add(4095).write_volatile(1);
         assert_eq!(p.add(4095).read_volatile(), 1);
         munmap(p, len);
