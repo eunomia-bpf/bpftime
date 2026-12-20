@@ -5,6 +5,7 @@
  */
 #ifndef _PERF_EVENT_HANDLER
 #define _PERF_EVENT_HANDLER
+#include <bpftime_runtime_rs.h>
 #include "bpftime_shm_safe.hpp"
 #include <atomic>
 #include <cstddef>
@@ -82,7 +83,12 @@ struct software_perf_event_data {
 				 managed_shared_memory &memory);
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	int output_data(const void *buf, size_t size);
-	size_t mmap_size() const;
+	size_t mmap_size() const
+	{
+		return buffer_ready.load(std::memory_order_acquire) ?
+			       consumer_buffer.mmap_size() :
+			       0;
+	}
 	bool has_data() const;
 	uint64_t pending_lost_records() const noexcept
 	{
@@ -130,20 +136,11 @@ struct bpf_perf_event_handler {
 	mutable bool enabled = false;
 	bool is_enabled() const noexcept
 	{
-		return std::atomic_ref<bool>(enabled).load(
-			std::memory_order_acquire);
+		return std::atomic_ref(enabled).load(std::memory_order_acquire);
 	}
-	int enable() const
+	int enable(bool value = true) const noexcept
 	{
-		std::atomic_ref<bool>(enabled).store(true,
-						     std::memory_order_release);
-		return 0;
-	}
-	int disable() const
-	{
-		std::atomic_ref<bool>(enabled).store(false,
-						     std::memory_order_release);
-		return 0;
+		return bpftime_rs_perf_set_enabled(&enabled, value);
 	}
 
 	perf_event_data_variant data;
@@ -153,7 +150,8 @@ struct bpf_perf_event_handler {
 	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,
 			       const char *module_name,
 			       managed_shared_memory &mem,
-			       bool default_enabled = false);
+			       bool default_enabled = false,
+			       size_t ref_ctr_off = 0);
 
 	// create uprobe/uretprobe  with new perf event attr
 	bpf_perf_event_handler(bool is_retprobe, uint64_t offset, int pid,
@@ -163,17 +161,15 @@ struct bpf_perf_event_handler {
 	// create kprobe/kretprobe
 	bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
 			       const char *func_name, size_t ref_ctr_off,
-			       managed_shared_memory &mem,
 			       int long_name_idx = -1);
 	// create tracepoint
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
-			       managed_shared_memory &mem);
+			       managed_shared_memory &);
 	// create software perf event
 	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
 			       managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,
-			       managed_shared_memory &mem,
 			       int long_name_idx = -1);
 };
 

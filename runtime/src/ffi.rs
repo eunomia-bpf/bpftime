@@ -5,7 +5,7 @@ use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
-use crate::shm::{handler_manager, pid_set};
+use crate::shm::{self, handler_manager, pid_set};
 use crate::sys::{self, platform, BpfSyscall};
 use crate::{
     map::{
@@ -1056,6 +1056,20 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
     ringbuf::bpftime_rs_ringbuf_fetch(data, producer_pos, consumer_pos, max_ent, cb, ctx)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_perf_set_enabled(enabled: *mut bool, value: bool) -> i32 {
+    let Some(flag) = enabled.cast::<core::sync::atomic::AtomicBool>().as_ref() else {
+        return -sys::EINVAL as i32;
+    };
+    shm::perf::set_enabled(flag, value);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn bpftime_rs_perf_sample_valid(size: usize) -> bool {
+    shm::perf::record_size::<perf::PerfSampleRaw>(size).is_some()
+}
+
 // The caller owns the producer lock and provides disjoint storage for
 // the payload and ring. Ring::new checks all three ring pointers.
 #[inline(always)]
@@ -1076,18 +1090,15 @@ unsafe fn perf_append<T>(
     if size > 0 && buf.is_null() {
         return -sys::EINVAL as i32;
     }
-    let Some(len) = Ring::record_size(size_of::<T>(), size) else {
-        return -sys::E2BIG as i32;
-    };
-    let Ok(header_size) = u16::try_from(len) else {
+    let Some(len) = shm::perf::record_size::<T>(size) else {
         return -sys::E2BIG as i32;
     };
     let pos = sys::load64(head);
-    let slot = match ring.reserve(pos, sys::load64(tail), len, Wrap::Split) {
+    let slot = match ring.reserve(pos, sys::load64(tail), len.into(), Wrap::Split) {
         Ok(slot) => slot,
         Err(e) => return e as i32,
     };
-    let header = make_header(header_size);
+    let header = make_header(len);
     ring.write(base, pos, ptr::from_ref(&header).cast(), size_of::<T>());
     if size > 0 {
         ring.write(base, pos + size_of::<T>() as u64, buf, size);
@@ -1145,15 +1156,8 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
     ring_size: usize,
     lost: u64,
 ) -> i32 {
-    perf_append(
-        head,
-        tail,
-        base,
-        ring_size,
-        |len| perf::lost(len, lost),
-        core::ptr::null(),
-        0,
-    )
+    let header = |len| perf::lost(len, lost);
+    perf_append(head, tail, base, ring_size, header, core::ptr::null(), 0)
 }
 
 #[no_mangle]
@@ -1175,6 +1179,20 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_output(
     });
     let rc = perf_append(head, tail, base, capacity, perf::sample, buf, size);
     perf::sample_result(lost, rc)
+}
+
+#[test]
+fn perf_event_admission() {
+    let mut enabled = false;
+    let set = bpftime_rs_perf_set_enabled;
+    unsafe {
+        assert_eq!(set(core::ptr::null_mut(), true), -sys::EINVAL as i32);
+        for value in [true, false] {
+            assert_eq!(set(&mut enabled, value), 0);
+            assert_eq!(enabled, value);
+        }
+    }
+    assert!(!bpftime_rs_perf_sample_valid(usize::MAX));
 }
 
 #[test]
