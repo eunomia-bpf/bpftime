@@ -251,7 +251,7 @@ array_map_impl::array_map_impl(managed_shared_memory &mem, array_map_kind k,
 		k == array_map_kind::PER_CPU ?
 			size_t(slots) * ((size_t(size) + 7) & ~size_t(7)) :
 			size;
-	if (__builtin_mul_overflow(width, size_t(entries), &bytes))
+	if (__builtin_mul_overflow(width, size_t(entries), &bytes) || !bytes)
 		return;
 	data = static_cast<uint8_t *>(owner->allocate(bytes));
 	const bool fd = k == array_map_kind::PERF_EVENT ||
@@ -377,7 +377,7 @@ long hash_map_impl::elem_update(const void *key, const void *value,
 							      offset, bytes);
 			},
 			"bpftime_hash_map");
-		if (!lru || rc != -E2BIG)
+		if (rc != -E2BIG || !lru)
 			return rc;
 		if (!from_syscall && attempt == 3)
 			return -ENOMEM;
@@ -835,7 +835,9 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			std::forward<decltype(args)>(args)...);
 		if constexpr (std::is_same_v<T, hash_map_impl> ||
 			      std::is_same_v<T, array_map_impl>) {
-			if (!impl->data) {
+			// Empty arrays have always exposed a null backing pointer.
+			if (!impl->data && (std::is_same_v<T, hash_map_impl> ||
+					    (max_entries && value_size))) {
 				memory.destroy_ptr(impl);
 				return -E2BIG;
 			}
