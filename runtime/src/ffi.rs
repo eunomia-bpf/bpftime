@@ -316,14 +316,21 @@ pub unsafe extern "C" fn bpftime_rs_percpu_hash_lookup(
     if key.is_null() || data.is_null() {
         return sys::fail(err, -sys::ENOENT);
     }
-    if cpu >= limit {
+    let stride = array::stride(size);
+    let Some(offset) = stride.checked_mul(cpu as usize) else {
+        return sys::fail(err, -sys::EINVAL);
+    };
+    let Some(end) = offset.checked_add(stride) else {
+        return sys::fail(err, -sys::EINVAL);
+    };
+    if cpu >= limit || end > hash::bpftime_rs_hash_value_size(data) {
         return sys::fail(err, -sys::EINVAL);
     }
     let base = hash::bpftime_rs_hash_lookup_ptr(data, key, null_mut(), 1);
     if base.is_null() {
         return sys::fail(err, -sys::ENOENT);
     }
-    base.wrapping_add(array::stride(size) * cpu as usize)
+    base.wrapping_add(offset)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
