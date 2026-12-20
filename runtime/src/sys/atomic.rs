@@ -71,7 +71,7 @@ macro_rules! chunks {
 }
 macro_rules! load {
     ($src:ident, $dst:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
-        $loop $len - $i >= $n && ($src.add($i) as usize) % $n == 0 {
+        $loop $len - $i >= $n && ($src.add($i) as usize).is_multiple_of($n) {
             let value = (&*$src.add($i).cast::<$a>()).load(Ordering::Relaxed);
             $dst.add($i).cast::<$t>().write_unaligned(value);
             $i += $n;
@@ -80,7 +80,7 @@ macro_rules! load {
 }
 macro_rules! store {
     ($dst:ident, $src:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
-        $loop $len - $i >= $n && ($dst.add($i) as usize) % $n == 0 {
+        $loop $len - $i >= $n && ($dst.add($i) as usize).is_multiple_of($n) {
             let value = if $src.is_null() { 0 } else { $src.add($i).cast::<$t>().read_unaligned() };
             (&*$dst.add($i).cast::<$a>()).store(value, Ordering::Relaxed);
             $i += $n;
@@ -104,7 +104,7 @@ pub unsafe fn atomic_zero_bytes(dst: *mut u8, len: usize) {
 // different sizes during slot reuse are undefined in Rust.
 macro_rules! compare {
     ($src:ident, $other:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
-        $loop $len - $i >= $n && ($src.add($i) as usize) % $n == 0 {
+        $loop $len - $i >= $n && ($src.add($i) as usize).is_multiple_of($n) {
             let value = (&*$src.add($i).cast::<$a>()).load(Ordering::Relaxed);
             if value != $other.add($i).cast::<$t>().read_unaligned() {
                 return false;
@@ -127,7 +127,7 @@ pub unsafe fn atomic_prefix(node: *const u8, key: *const u8, len: usize, limit: 
     let mut off = 0;
     macro_rules! prefix {
         ($src:ident, $other:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
-            $loop $i * 8 < limit && $i + $n <= $len {
+            $loop $i * 8 < limit && $len - $i >= $n {
                 let word = (*$src.add($i).cast::<$a>()).load(Ordering::Relaxed);
                 let diff = (word ^ $other.add($i).cast::<$t>().read_unaligned()).to_be();
                 if diff != 0 {

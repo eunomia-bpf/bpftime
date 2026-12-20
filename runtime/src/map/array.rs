@@ -142,9 +142,7 @@ pub(crate) unsafe fn percpu_lookup(
 }
 pub(crate) unsafe fn percpu_update(
     data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
+    (stride, max_entries, slot_count): (usize, u32, u32),
     key: *const u8,
     value: *const u8,
     value_size: usize,
@@ -212,8 +210,7 @@ pub(crate) unsafe fn fd_lookup(
     key: *const u8,
     fd_scratch: *mut i32,
     err_out: *mut i32,
-    is_prog_fd: ProgFdValidate,
-    syscall: Option<BpfSyscall>,
+    (is_prog_fd, syscall): (ProgFdValidate, Option<BpfSyscall>),
 ) -> *mut u8 {
     // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
     if kind == 4 {
@@ -221,7 +218,7 @@ pub(crate) unsafe fn fd_lookup(
         if slot.is_null() {
             return null_mut();
         }
-        let v = if (slot as usize) % 4 == 0 {
+        let v = if slot.is_aligned() {
             crate::sys::load32(slot.cast()) as i32
         } else {
             slot.read_unaligned()
@@ -273,9 +270,7 @@ pub(crate) unsafe fn fd_update(
     max_entries: u32,
     key: *const u8,
     value: *const u8,
-    is_prog_fd: ProgFdValidate,
-    notify: ProgArrayNotify,
-    syscall: Option<BpfSyscall>,
+    (is_prog_fd, notify, syscall): (ProgFdValidate, ProgArrayNotify, Option<BpfSyscall>),
 ) -> i64 {
     let k = read_key(key) as i32;
     let slot = i32_slot(data, max_entries, k as i64);

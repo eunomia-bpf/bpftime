@@ -565,7 +565,7 @@ pub(crate) fn bpftime_rs_hash_next_prime(mut n: usize) -> usize {
     n = n.max(2);
     loop {
         let mut d = 2;
-        while d <= n / d && n % d != 0 {
+        while d <= n / d && !n.is_multiple_of(d) {
             d += 1;
         }
         if d > n / d {

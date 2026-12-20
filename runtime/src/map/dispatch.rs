@@ -109,7 +109,7 @@ pub(crate) fn plan(
             BLOOM_FILTER
         }
         RINGBUF if !n.is_power_of_two() => invalid,
-        STACK_TRACE if key != 4 || size % 8 != 0 || n == 0 => invalid,
+        STACK_TRACE if key != 4 || !size.is_multiple_of(8) || n == 0 => invalid,
         LPM_TRIE if lpm_trie::bpftime_runtime_rs_lpm_required_bytes(key, size, n) == 0 => invalid,
         1001 | 1002 | 1004 | 1006 => KERNEL_USER_ARRAY,
         1501..=1504 | 1512 | 1513 | 1527 => GPU_HASH,
@@ -141,14 +141,14 @@ pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out
         }
         3 if backend != STACK_TRACE => -ENOTSUP as i32,
         5 | 6 if backend == BLOOM_FILTER => 0,
-        5 | 6 | 7 if backend == QUEUE => {
+        5..=7 if backend == QUEUE => {
             if op == 5 || out {
                 0
             } else {
                 -EINVAL as i32
             }
         }
-        5 | 6 | 7 => -ENOTSUP as i32,
+        5..=7 => -ENOTSUP as i32,
         _ => 0,
     }
 }
