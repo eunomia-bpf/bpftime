@@ -366,30 +366,29 @@ long hash_map_impl::elem_update(const void *key, const void *value,
 			offset = size_t(cpu) * stride();
 		}
 	}
-	auto *base = data.get();
 	auto &lock = locks[bpftime_rs_hash_hash(key, key_size) & stripe_mask];
 	for (unsigned attempt = 0;; ++attempt) {
 		long rc = with_robust_shm_lock(
 			true, from_syscall, lock,
 			[&]() -> long {
-				return bpftime_rs_hash_upsert(base, key,
+				return bpftime_rs_hash_upsert(data.get(), key,
 							      value, flags,
 							      offset, bytes);
 			},
 			"bpftime_hash_map");
-		if (rc != -E2BIG || !lru)
+		if (rc != -E2BIG || !lru) [[likely]]
 			return rc;
 		if (!from_syscall && attempt == 3)
 			return -ENOMEM;
 		// Release the insertion stripe before taking the victim stripe.
 		uint32_t victim[4]{};
-		rc = bpftime_rs_hash_evict_prepare(base, victim);
+		rc = bpftime_rs_hash_evict_prepare(data.get(), victim);
 		if (!rc)
 			rc = with_robust_shm_lock(
 				true, from_syscall, locks[victim[0]],
 				[&]() -> long {
 					return bpftime_rs_hash_evict_commit(
-						base, victim[1],
+						data.get(), victim[1],
 						victim[2], victim[3]);
 				},
 				"bpftime_hash_map_lru");
