@@ -14,8 +14,22 @@
 #include <bpftime_runtime_rs.h>
 #include <variant>
 
+#if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
+#include <asm/unistd.h>
+#include <unistd.h>
+#endif
+
 #include <bpftime_gpu_hooks.hpp>
 using namespace bpftime;
+
+#if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
+extern "C" long bpftime_raw_bpf_syscall(long cmd, void *attr,
+					unsigned long size)
+{
+	long ret = ::syscall(__NR_bpf, cmd, attr, size);
+	return ret < 0 ? -(errno ? errno : EIO) : ret;
+}
+#endif
 
 // Weak fallbacks for a CPU-only build without the NVIDIA GPU attach backend;
 // the backend's strong definitions override these when it is linked.
@@ -280,6 +294,11 @@ int bpftime_is_map_referenced_by_prog(int fd)
 int bpftime_is_prog_fd(int fd)
 {
 	return shm_holder.global_shared_memory.is_prog_fd(fd);
+}
+
+void bpftime_bump_async_prog_array_gen(void)
+{
+	shm_holder.global_shared_memory.bump_async_prog_array_gen();
 }
 
 int bpftime_is_array_map(int fd)
