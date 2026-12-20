@@ -4,4 +4,3 @@ benchmark-output.json
 syscount/read-sendmsg
 matplotlib
 bpf_performance/results.md
-seccomp/epoll_indefinite_wait_bench
