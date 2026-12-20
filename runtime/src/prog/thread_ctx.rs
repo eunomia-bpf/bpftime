@@ -257,6 +257,8 @@ fn seed(aslr: usize) -> u64 {
     let cycles: u64;
     #[cfg(target_arch = "aarch64")]
     let cycles: u64;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let cycles: u64 = 0;
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let (lo, hi): (u32, u32);
