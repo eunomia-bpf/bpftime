@@ -17,7 +17,7 @@ type Str = *const c_char;
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
     fn bpftime_file_id(path: Str, id: &mut Id) -> bool;
-    fn bpftime_module(i: usize, p: &mut Path, base: &mut usize, bias: &mut usize) -> i32;
+    fn bpftime_modules(i: usize, p: &mut Path, addrs: &mut [usize; 128], symbols: bool) -> usize;
     fn bpftime_map_elf(path: Str, size: &mut usize) -> *mut u8;
     fn munmap(p: *mut u8, size: usize) -> i32;
     fn readlink(path: Str, buf: &mut Path, len: usize) -> isize;
@@ -31,17 +31,13 @@ fn id(path: &CStr) -> Option<Id> {
     unsafe { bpftime_file_id(path.as_ptr(), &mut id) }.then_some(id)
 }
 
-fn exe(buf: &mut Path) -> &CStr {
-    unsafe { readlink(c"/proc/self/exe".as_ptr(), buf, 4095) };
-    CStr::from_bytes_until_nul(buf).unwrap_or(c"")
-}
-
+#[inline(never)]
 fn lines(mut visit: impl FnMut(&mut [u8]) -> bool) {
     let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
     if fd < 0 {
         return;
     }
-    let mut buf = [0; 8192];
+    let mut buf = [0; 4608];
     let mut used = 0;
     'scan: while let Some(rest) = buf.get_mut(used..) {
         let n = unsafe { read(fd, rest.as_mut_ptr(), rest.len()) };
@@ -65,46 +61,50 @@ fn lines(mut visit: impl FnMut(&mut [u8]) -> bool) {
     unsafe { close(fd) };
 }
 
-fn lookup(module: &CStr, symbol: Option<&CStr>) -> usize {
+fn lookup(name: &CStr, symbol: bool) -> usize {
     let mut path = [0; 4096];
-    let (mut base, mut bias) = (0, 0);
-    for i in 0..usize::MAX {
-        match unsafe { bpftime_module(i, &mut path, &mut base, &mut bias) } {
-            0 => break,
-            1 => (),
-            _ => continue,
+    if !symbol && !name.is_empty() {
+        unsafe { readlink(c"/proc/self/exe".as_ptr(), &mut path, 4095) };
+    }
+    let mut addrs = [0; 128];
+    let mut skip = 0;
+    loop {
+        let n = unsafe { bpftime_modules(skip, &mut path, &mut addrs, symbol) };
+        if n == 0 {
+            return 0;
         }
-        if i == 0 && path.first() == Some(&0) {
-            exe(&mut path);
-        }
-        let p = CStr::from_bytes_until_nul(&path).unwrap_or(c"");
-        if let Some(name) = symbol {
-            let mut size = 0;
-            let ptr = unsafe { bpftime_map_elf(p.as_ptr(), &mut size) };
-            if !ptr.is_null() {
+        skip += n;
+        let names = path.split_inclusive(|&b| b == 0);
+        for (&base, bytes) in addrs.iter().take(n).zip(names) {
+            let p = CStr::from_bytes_with_nul(bytes).unwrap_or(c"");
+            if symbol {
+                let mut size = 0;
+                let ptr = unsafe { bpftime_map_elf(p.as_ptr(), &mut size) };
+                if ptr.is_null() {
+                    continue;
+                }
                 let data = unsafe { core::slice::from_raw_parts(ptr, size) };
                 let value = elf::symbol(data, name.to_bytes_with_nul());
                 unsafe { munmap(ptr, size) };
-                if let Some(addr) = value.and_then(|v| bias.checked_add(v)) {
+                if let Some(addr) = value.and_then(|v| base.checked_add(v)) {
                     return addr;
                 }
+            } else if name.is_empty() || maps::matches(p, name) {
+                return base;
             }
-        } else if module.is_empty() || maps::matches(p, module) {
-            return base;
         }
     }
-    0
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    lookup(c"", Some(CStr::from_ptr(name))) as Addr
+    lookup(CStr::from_ptr(name), true) as Addr
 }
 
 #[no_mangle]
 unsafe extern "C" fn get_module_base_addr(name: Str) -> Addr {
     let name = if name.is_null() { c"".as_ptr() } else { name };
-    lookup(CStr::from_ptr(name), None) as Addr
+    lookup(CStr::from_ptr(name), false) as Addr
 }
 
 #[no_mangle]

@@ -23,49 +23,50 @@ bool bpftime_file_id(const char *path, uint64_t *id)
 	return true;
 }
 
-struct module {
-	size_t skip;
-	uintptr_t bias, base;
+struct batch {
+	size_t skip, count, left;
 	char *path;
+	uintptr_t *addr;
+	bool symbols;
 };
 
-// Copy one loader entry. Never stat or scan files under the loader lock.
+// Snapshot names with their load biases or bases. No file I/O under the lock.
 static int capture(struct dl_phdr_info *m, size_t size, void *data)
 {
-	struct module *out = data;
-	if (out->skip--)
+	struct batch *b = data;
+	if (b->skip) {
+		b->skip--;
 		return 0;
-	const char *name = m->dlpi_name ? m->dlpi_name : "";
-	size_t len = strnlen(name, PATH_MAX);
-	if (len == PATH_MAX)
-		return -1;
-	memcpy(out->path, name, len + 1);
-	out->bias = m->dlpi_addr;
-	uintptr_t base = UINTPTR_MAX;
-	for (int i = 0; i < m->dlpi_phnum; i++) {
-		const ElfW(Phdr) *p = &m->dlpi_phdr[i];
-		if (p->p_type == PT_LOAD) {
-			uintptr_t start = out->bias + p->p_vaddr - p->p_offset;
-			if (start < base)
-				base = start;
-		}
 	}
-	out->base = base == UINTPTR_MAX ? out->bias : base;
-	return 1;
+	const char *name = m->dlpi_name && *m->dlpi_name ? m->dlpi_name : b->path;
+	size_t len = strnlen(name, b->left);
+	if (len == b->left || b->count == 128)
+		return 1;
+	if (name != b->path)
+		memcpy(b->path, name, len + 1);
+	b->path += len + 1;
+	b->left -= len + 1;
+	uintptr_t base = UINTPTR_MAX;
+	for (int i = 0; !b->symbols && i < m->dlpi_phnum; i++) {
+		const ElfW(Phdr) *p = &m->dlpi_phdr[i];
+		uintptr_t start = m->dlpi_addr + p->p_vaddr - p->p_offset;
+		if (p->p_type == PT_LOAD && start < base)
+			base = start;
+	}
+	b->addr[b->count++] = base == UINTPTR_MAX ? m->dlpi_addr : base;
+	return 0;
 }
 
-int bpftime_module(size_t index, char *path, uintptr_t *base, uintptr_t *bias)
+size_t bpftime_modules(size_t skip, char *path, uintptr_t *addr, bool symbols)
 {
-	struct module m = { .skip = index, .path = path };
-	int rc = dl_iterate_phdr(capture, &m);
-	*base = m.base;
-	*bias = m.bias;
-	return rc;
+	struct batch b = { skip, 0, PATH_MAX, path, addr, symbols };
+	dl_iterate_phdr(capture, &b);
+	return b.count;
 }
 
 const void *bpftime_map_elf(const char *path, size_t *size)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = open(*path ? path : "/proc/self/exe", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return NULL;
 	struct stat st;
