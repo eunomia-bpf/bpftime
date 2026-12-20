@@ -3,6 +3,7 @@
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
 use crate::map::array::{BpfSyscall, ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
+use crate::prog::ufunc;
 use crate::{
     map::{
         array, bloom_filter, hash, lpm_trie, perf, queue,
@@ -11,7 +12,7 @@ use crate::{
     },
     prog::helpers::{self, PoisonNotify, ProbeRead},
 };
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 
 #[repr(C)]
 pub struct QueueStackMap {
@@ -828,4 +829,54 @@ pub extern "C" fn bpftime_vcpu_override_enter(
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
     crate::prog::platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased)
+}
+
+// By-value ebpf_ufunc_func_info with integer type tags.
+#[repr(C)]
+pub(crate) struct Ufunc {
+    pub name: [u8; 64],
+    pub func: Ptr,
+    pub ret: u32,
+    pub args: [u32; 6],
+    pub count: i32,
+    pub id: i32,
+    pub attached: bool,
+}
+type Resolver = Option<unsafe extern "C" fn(*const c_char) -> Ptr>;
+pub(crate) type Ptr = *mut c_void;
+type Callback = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
+
+#[no_mangle]
+pub extern "C" fn bpftime_ufunc_value(tag: u32, bits: u64) -> u64 {
+    ufunc::value(tag, bits)
+}
+#[no_mangle]
+pub extern "C" fn bpftime_ufunc_register_ufunc(id: u64, info: Ufunc) {
+    ufunc::register(id, info)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_ufunc_resolve_from_info(mut f: Ufunc, resolve: Resolver) -> i32 {
+    let Some(resolve) = resolve else { return -1 };
+    if !f.name.contains(&0) {
+        return -1;
+    }
+    f.func = resolve(f.name.as_ptr().cast());
+    ufunc::append(f)
+}
+#[no_mangle]
+pub unsafe extern "C" fn __ebpf_call_find_ufunc_id(name: *const c_char) -> i64 {
+    if name.is_null() {
+        return -1;
+    }
+    ufunc::find(|i| *name.add(i) as u8)
+}
+#[no_mangle]
+pub unsafe extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, args: u64) -> u64 {
+    // Trusted BPF argument words and the registered five-register C ABI.
+    ufunc::dispatch(
+        id,
+        args != 0,
+        |i| (args as *const u64).add(i).read_unaligned(),
+        |p, [a, b, c, d, e]| core::mem::transmute::<Ptr, Callback>(p)(a, b, c, d, e) as u64,
+    )
 }
