@@ -1,10 +1,8 @@
 #ifndef _BPFTIME_FRIDA_ATTACH_ENTRY_HPP
 #define _BPFTIME_FRIDA_ATTACH_ENTRY_HPP
 
-#include "base_attach_impl.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "spdlog/spdlog.h"
-#include <variant>
+#include <utility>
 namespace bpftime
 {
 namespace attach
@@ -38,38 +36,42 @@ class frida_attach_entry {
 		else
 			current_thread_attach_func_ip = 0;
 
-		if (const auto *direct_cb =
+		if (const auto *direct =
 			    std::get_if<callback_variant>(&callback)) {
-			SPDLOG_DEBUG(
-				"Run filter callback with original callback");
 			if (const auto *fn =
-				    std::get_if<callback_index>(direct_cb))
+				    std::get_if<callback_index>(direct))
 				(*fn)(regs);
-		} else if (const auto *ebpf_call_args =
-			   std::get_if<ebpf_callback_args>(&callback)) {
-			SPDLOG_DEBUG(
-				"Run filter callback with ebpf callback function, type {}",
-				ebpf_call_args->attach_type);
+		} else if (const auto *args =
+				   std::get_if<ebpf_callback_args>(&callback)) {
 			uint64_t ret = 0;
-			int err = ebpf_call_args->ebpf_cb((void *)&regs,
-							  sizeof(regs), &ret);
-			if (err < 0) {
+			int err = args->ebpf_cb((void *)&regs, sizeof(regs),
+						&ret);
+			if (err < 0)
 				SPDLOG_ERROR("Unable to run ebpf callback: {}",
 					     err);
-			}
 		}
 	}
 
     public:
 	// Get the specific attach type of this attach entry
 	// Could be ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE
-	int get_type() const;
+	int get_type() const
+	{
+		if (const auto *direct =
+			    std::get_if<callback_variant>(&callback))
+			return from_cb_idx_to_attach_type(direct->index());
+		if (const auto *args =
+			    std::get_if<ebpf_callback_args>(&callback))
+			return args->attach_type;
+		return -EINVAL;
+	}
 	frida_attach_entry(const frida_attach_entry &) = delete;
 	frida_attach_entry &operator=(const frida_attach_entry &) = delete;
 	// Create this attach entry with its id, callback function, and function
 	// address to hook
-	frida_attach_entry(int id, uprobe_attach_entry_callback &&cb, void *function)
-		: self_id(id), callback(cb), function(function)
+	frida_attach_entry(int id, uprobe_attach_entry_callback &&cb,
+			   void *function)
+		: self_id(id), callback(std::move(cb)), function(function)
 	{
 	}
 	frida_attach_entry(frida_attach_entry &&) = default;

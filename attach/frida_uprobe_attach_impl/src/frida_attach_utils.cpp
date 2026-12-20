@@ -1,27 +1,17 @@
 #include "frida_attach_utils.hpp"
-#include <cerrno>
+#ifdef __APPLE__
 #include <filesystem>
 #include <frida-gum.h>
-#include <optional>
 #include <spdlog/spdlog.h>
-#if __APPLE__
 #include <mach-o/dyld.h>
-#endif
 
-namespace bpftime
+namespace bpftime::attach
 {
-namespace attach
-{
-#if __APPLE__
 void *find_function_addr_by_name(const char *name)
 {
 	if (auto ptr = gum_find_function(name); ptr)
 		return ptr;
-	if (auto ptr = (void *)(uintptr_t)gum_module_find_global_export_by_name(
-		    name);
-	    ptr)
-		return ptr;
-	return nullptr;
+	return (void *)(uintptr_t)gum_module_find_global_export_by_name(name);
 }
 
 void *get_module_base_addr(const char *module_name)
@@ -84,7 +74,7 @@ gboolean find_mapped_address(const GumRangeDetails *details, gpointer user_data)
 // enumeration, only the executable name (the basename) is matched; a full path
 // yields zero ranges. Try the given name and then the basename so a path from
 // an attach spec still resolves.
-GumModule *find_module_for_range_enumuration(std::string_view module_name)
+GumModule *find_module_for_ranges(std::string_view module_name)
 {
 	const std::string name = module_name.empty() ?
 					 proc_maps::get_executable_path() :
@@ -93,8 +83,8 @@ GumModule *find_module_for_range_enumuration(std::string_view module_name)
 	if (!module) {
 		const auto slash = name.find_last_of('/');
 		if (slash != std::string::npos && slash + 1 < name.size())
-			module = gum_process_find_module_by_name(
-				name.c_str() + slash + 1);
+			module = gum_process_find_module_by_name(name.c_str() +
+								 slash + 1);
 	}
 	return module;
 }
@@ -103,7 +93,7 @@ GumModule *find_module_for_range_enumuration(std::string_view module_name)
 bool module_contains_address(std::string_view module_name, uintptr_t address)
 {
 	AddressLookup lookup{ address };
-	GumModule *module = find_module_for_range_enumuration(module_name);
+	GumModule *module = find_module_for_ranges(module_name);
 	if (!module)
 		return false;
 	gum_module_enumerate_ranges(module, GUM_PAGE_READ, find_mapped_address,
@@ -114,7 +104,7 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 
 uintptr_t module_mapped_extent(std::string_view module_name)
 {
-	GumModule *module = find_module_for_range_enumuration(module_name);
+	GumModule *module = find_module_for_ranges(module_name);
 	if (!module)
 		return 0;
 	ExtentAccumulator acc;
@@ -126,9 +116,8 @@ uintptr_t module_mapped_extent(std::string_view module_name)
 	return acc.end - acc.begin;
 }
 
-void *
-resolve_function_addr_by_module_offset(std::string_view module_name,
-				       uintptr_t func_offset)
+void *resolve_function_addr_by_module_offset(std::string_view module_name,
+					     uintptr_t func_offset)
 {
 	auto exec_path = proc_maps::get_executable_path();
 	std::error_code ec;
@@ -137,8 +126,7 @@ resolve_function_addr_by_module_offset(std::string_view module_name,
 		 std::filesystem::equivalent(module_name, exec_path, ec)) ?
 			"" :
 			std::string(module_name);
-	void *module_base_addr =
-		get_module_base_addr(resolved_name.c_str());
+	void *module_base_addr = get_module_base_addr(resolved_name.c_str());
 	if (!module_base_addr) {
 		SPDLOG_INFO("Failed to find module base address for {}",
 			    module_name);
@@ -171,46 +159,5 @@ bool is_module_mapped(const char *module_name)
 	}
 	return false;
 }
-#endif // __APPLE__
-} // namespace attach
-} // namespace bpftime
-
-extern "C" uint64_t bpftime_get_func_ret(uint64_t ctx, uint64_t *value,
-					 uint64_t, uint64_t,
-					 uint64_t) noexcept
-{
-	GumInvocationContext *gum_ctx =
-		gum_interceptor_get_current_invocation();
-	if (gum_ctx == NULL) {
-		return -EOPNOTSUPP;
-	}
-	// ignore ctx;
-	*value = (uint64_t)gum_invocation_context_get_return_value(gum_ctx);
-	return 0;
-}
-
-extern "C" uint64_t bpftime_get_func_arg(uint64_t ctx, uint32_t n,
-					 uint64_t *value, uint64_t,
-					 uint64_t) noexcept
-{
-	GumInvocationContext *gum_ctx =
-		gum_interceptor_get_current_invocation();
-	if (gum_ctx == NULL) {
-		return -EINVAL;
-	}
-	// ignore ctx;
-	*value = (uint64_t)gum_cpu_context_get_nth_argument(
-		gum_ctx->cpu_context, n);
-	return 0;
-}
-
-extern "C" uint64_t bpftime_get_retval(uint64_t, uint64_t, uint64_t, uint64_t,
-				       uint64_t) noexcept
-{
-	GumInvocationContext *gum_ctx =
-		gum_interceptor_get_current_invocation();
-	if (gum_ctx == NULL) {
-		return -EOPNOTSUPP;
-	}
-	return (uintptr_t)gum_invocation_context_get_return_value(gum_ctx);
-}
+} // namespace bpftime::attach
+#endif
