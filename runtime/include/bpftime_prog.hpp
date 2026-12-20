@@ -14,7 +14,6 @@
 namespace bpftime
 {
 
-inline thread_local std::optional<uint64_t> current_thread_bpf_cookie;
 class bpftime_prog {
     public:
 	const char *prog_name() const
@@ -108,6 +107,9 @@ class bpftime_prog {
 	}
 
     private:
+	friend class bpf_attach_ctx;
+	int exec_with_link(void *ctx, size_t len, uint64_t *result,
+			   const void *link) const noexcept;
 	std::string name;
 	std::vector<ebpf_inst> insns;
 	mutable ProgState state{};

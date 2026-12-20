@@ -607,8 +607,9 @@ bool bpftime_host_offload(const bpftime_prog *prog, const void *ctx,
 	slot.comm[0] = 0;
 	bpftime_get_current_comm(uintptr_t(slot.comm), sizeof(slot.comm), 0, 0,
 				 0);
-	slot.has_cookie = current_thread_bpf_cookie.has_value();
-	slot.attach_cookie = current_thread_bpf_cookie.value_or(0);
+	auto cookie = bpf_attach_ctx::current_cookie();
+	slot.has_cookie = cookie.has_value();
+	slot.attach_cookie = cookie.value_or(0);
 	slot.func_ip = attach::current_thread_attach_func_ip;
 	slot.fsbase = uintptr_t(__builtin_thread_pointer());
 #if defined(__x86_64__)
@@ -740,7 +741,7 @@ uint64_t bpftime_get_attach_cookie(uint64_t, uint64_t, uint64_t, uint64_t,
 		return ctx->cookie.value_or(0);
 	if (auto *ov = current_perf_sample_override; ov && ov->has_cookie)
 		return ov->attach_cookie;
-	return current_thread_bpf_cookie.value_or(0);
+	return bpf_attach_ctx::current_cookie().value_or(0);
 }
 
 uint64_t bpftime_get_func_ip(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -813,7 +814,8 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
 
 int bpf_attach_ctx::generate_stack(attach::stack_walk_data &walk) noexcept
 {
-	auto *source = current_backend;
+	auto *link = current_link();
+	auto *source = link ? link->backend : nullptr;
 	if (!source || !source->ops.generate_stack) {
 		auto *ctx = ::try_get_global_attach_ctx();
 		source = ctx ? ctx->backend_for(static_cast<int>(
@@ -902,8 +904,14 @@ namespace bpftime
 
 int bpftime_prog::bpftime_prog_exec(void *ctx, size_t len, uint64_t *out) const
 {
+	return exec_with_link(ctx, len, out, nullptr);
+}
+
+int bpftime_prog::exec_with_link(void *ctx, size_t len, uint64_t *out,
+				 const void *link) const noexcept
+{
 	return bpftime_rs_exec(&state, ctx, len, out,
-			       attach::current_signal_callback);
+			       attach::current_signal_callback, link);
 }
 
 int bpftime_prog::bpftime_prog_register_raw_helper(bpftime_helper_info h)

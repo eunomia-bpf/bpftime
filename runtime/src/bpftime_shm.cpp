@@ -3,6 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
+#include "bpf_attach_ctx.hpp"
 #include "bpftime_prog.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
@@ -208,8 +209,8 @@ int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd)
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
 {
-	if (current_thread_bpf_cookie.has_value()) {
-		*out = *current_thread_bpf_cookie;
+	if (auto cookie = bpf_attach_ctx::current_cookie()) {
+		*out = *cookie;
 		return 1;
 	}
 	return 0;

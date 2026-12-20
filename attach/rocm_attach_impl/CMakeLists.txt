@@ -60,7 +60,7 @@ target_compile_definitions(bpftime_rocm_attach_impl PRIVATE
     BPFTIME_ROCM_HELPER_ARCH="${BPFTIME_LUTHIER_ARCH}")
 
 add_dependencies(bpftime_rocm_attach_impl bpftime_base_attach_impl spdlog::spdlog llvmbpf_vm bpftime_vm_compat)
-set(ROCM_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} )
+set(ROCM_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_rocm()
 
 target_include_directories(bpftime_rocm_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR}

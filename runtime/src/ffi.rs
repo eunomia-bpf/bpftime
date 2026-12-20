@@ -602,7 +602,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> 
 
 #[no_mangle]
 pub extern "C" fn bpftime_rs_tail_context(ctx: u64, user: bool) -> usize {
-    let (base, len) = tls().entry.get();
+    let (base, len, _) = tls().entry.get();
     algorithms::tail_context(ctx, base, len, user)
 }
 #[no_mangle]
@@ -1578,12 +1578,17 @@ pub unsafe extern "C" fn bpftime_rs_async_flags(p: *const ProgState, gen: u64) -
     (*p).flags(gen, || bpftime_host_flags((*p).owner))
 }
 #[no_mangle]
+pub extern "C" fn bpftime_rs_current_link() -> *const c_void {
+    tls().entry.get().2
+}
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_exec(
     p: *const ProgState,
     ctx: Ptr,
     len: usize,
     out: *mut u64,
     signal: bool,
+    link: *const c_void,
 ) -> i32 {
     if signal {
         if let (true, Some(f)) = ((*p).signal_ready && !out.is_null(), (*p).native) {
@@ -1599,8 +1604,14 @@ pub unsafe extern "C" fn bpftime_rs_exec(
         0 => 0,
         g => bpftime_rs_async_flags(p, g),
     };
+    // Tail calls inherit the link borrowed by the enclosing callback.
+    let link = if link.is_null() {
+        bpftime_rs_current_link()
+    } else {
+        link
+    };
     crate::prog::execute(
-        (ctx as u64, len),
+        (ctx as u64, len, link),
         flags,
         || bpftime_host_offload((*p).owner, ctx, len, 0, flags),
         |val| match (*p).native {

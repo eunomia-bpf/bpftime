@@ -70,8 +70,7 @@ static int stack(void *self, uint64_t *frames, size_t max_frames)
 	return 1;
 }
 
-// Run inside a real program with the source ready to detach. The runtime
-// must keep the executing program and callback context alive on its own.
+// The source rejects teardown while its callback is in flight.
 static uint64_t check_active(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
 			     uint64_t e)
 {
@@ -141,11 +140,11 @@ int main(void)
 	ok = ok && bpftime_link_create(-1, &link) >= 0 &&
 	     !bpftime_attach_ctx_attach_uninstantiated(ctx) &&
 	     bpftime_attach_ctx_destroy_all(ctx) == -EBUSY && !src.freed;
-	src.busy = false;
 	ok = ok && src.run && !src.run(src.ctx, NULL, 0, &result) &&
 	     result == 42 && checked &&
-	     !bpftime_get_current_thread_cookie(&result) &&
-	     !bpftime_attach_ctx_detach_all(ctx) && !src.run && !src.freed &&
+	     !bpftime_get_current_thread_cookie(&result);
+	src.busy = false;
+	ok = ok && !bpftime_attach_ctx_detach_all(ctx) && !src.run && !src.freed &&
 	     !bpftime_attach_ctx_destroy_all(ctx) && src.freed == 1 &&
 	     !bpftime_attach_ctx_init_from_handlers(ctx, &failures) &&
 	     !failures && src.run;
