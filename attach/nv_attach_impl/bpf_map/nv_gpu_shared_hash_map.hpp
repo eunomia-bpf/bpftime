@@ -10,54 +10,26 @@
 namespace bpftime
 {
 
-// Similar to the standalone `hash_table` with open addressing and linear probing,
-// For simplicity, we store the key and value separately.
+// Similar to the standalone `hash_table` with open addressing and linear
+// probing, For simplicity, we store the key and value separately.
 class nv_gpu_shared_hash_map_impl {
 	// the underlying array map to store the value
 	nv_gpu_device_array_map_impl array_map;
 	uint64_t _key_size;
 	uint64_t _num_buckets;
-	size_t _count; // Current number of elements
 
-	// Host-side buffer for all of keys
+	// One byte publishes the key after its device value is installed.
 	bytes_vec key_buffer;
-
-	inline size_t get_elem_offset(size_t index) const
+	uint8_t *bucket(size_t i)
 	{
-		return index * (4 + _key_size);
+		return key_buffer.data() + i * (_key_size + 1);
 	}
-
-	inline bool is_empty(size_t index) const
+	bool occupied(size_t i)
 	{
-		return *(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(
-			       index)] == 0;
+		return i < _num_buckets &&
+		       __atomic_load_n(bucket(i), __ATOMIC_ACQUIRE);
 	}
-
-	inline void set_empty(size_t index)
-	{
-		*(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(index)] = 0;
-	}
-
-	inline void set_filled(size_t index)
-	{
-		*(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(index)] = 1;
-	}
-
-	inline void *get_key(size_t index)
-	{
-		return &key_buffer[get_elem_offset(index) + 4];
-	}
-
-	inline size_t get_index_of_key(const void *key)
-	{
-		if (key == nullptr || key < &key_buffer[0] ||
-		    key >= key_buffer.data() + key_buffer.size()) {
-			return -1;
-		}
-		return (((uint8_t *)key) - &key_buffer[0]) / (4 + _key_size);
-	}
-
-	void *key_lookup(const void *key);
+	size_t probe(const void *key);
 
     public:
 	// Delegated to bpf_map_handler::map_lock like all container maps.

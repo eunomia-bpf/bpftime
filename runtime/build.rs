@@ -31,6 +31,7 @@ fn ctype(t: &str) -> String {
     match t {
         "MapPlan" | "ShmMapping" => t,
         "SegmentInit" => "void (*)(void *)",
+        "ShmLock" => "bpftime_shm_lock_t",
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
         | "ProgState" | "ProbeWindow" | "StackBounds" => t,
         "c_void" => "void",
@@ -101,10 +102,25 @@ struct ebpf_ufunc_func_info;\n@UFUNCS@\n\
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");
+    // LP64 pthread_mutex_t, in 8-byte words. The C++ consumer checks its libc.
+    let words = match (
+        env::var("CARGO_CFG_TARGET_OS").unwrap().as_str(),
+        env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str(),
+    ) {
+        ("macos", "aarch64" | "x86_64") => 8,
+        ("linux", "aarch64") if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu" => 6,
+        ("linux", "aarch64" | "x86_64" | "riscv64") => 5,
+        _ => panic!("unsupported pthread ABI"),
+    };
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mutex.rs");
+    fs::write(path, format!("type Mutex = [u64; {words}];")).unwrap();
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
         return;
     };
-    let mut structs = String::from("typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n");
+    let mut structs = format!(
+        "typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n\
+         typedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n"
+    );
     let src = fs::read_to_string("src/ffi.rs").unwrap();
     for block in src.split("#[repr(C)]").skip(1) {
         let Some((_, definition)) = block.split_once("pub struct ") else {
