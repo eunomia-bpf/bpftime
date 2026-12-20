@@ -324,7 +324,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 每一个 PR 都是必须净减少
 
-  - The hand-written Catch2 reimplementations of generic map contracts are deleted because the unmodified Linux v6.6 `test_maps`/`test_progs` suites already run on bpftime in CI: `kernel_unit_tests.cpp` (the local copy of kernel `test_hashmap` plus `test_map_large`/`test_map_stress`/`test_map_parallel`), `test_queue_map.cpp`/`test_stack_map.cpp` (`test_queuemap`/`test_stackmap`), `test_bloom_filter_map.cpp` (prog_tests `bloom_filter_map`), and the single-threaded hash-table CRUD portion of `test_hash_table.cpp` (`test_hashmap`).
+  - Generic queue, stack, and hash CRUD duplicates are deleted in favor of the gating Linux v6.6 `test_maps` checks. `bloom_filter_map` and the hash large/stress/parallel cases are currently xfail in the upstream manifest, so retain compact local Bloom contract/distribution checks, large-key hash capacity and churn, and concurrent insert/read/delete coverage until their upstream replacements are gating.
   - Coverage that the kernel cannot reach is retained, not deleted: the hash-table dead-owner/SIGKILL stripe-recovery case moves verbatim into `test_hash_table_concurrent.cpp`, alongside the existing lock-free concurrency and all other bpftime-specific userspace tests (shared-memory layout and recovery, helper-vs-syscall origin, fork/cache reset, zero-allocation, errno preservation, ring buffer, and attach mechanics).
 
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**

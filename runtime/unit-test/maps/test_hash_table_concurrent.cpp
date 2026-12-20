@@ -179,10 +179,18 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 		REQUIRE(value == encode_value(key, final_phase));
 	}
 
-	// Erasing every key once must drive the count back to zero with no
-	// double-free or stale slot, after which lookups all miss.
-	for (uint32_t key = 0; key < total_keys; ++key)
-		REQUIRE(map->erase(&key, nullptr, true) == 0);
+	// Parallel erases must leave no stale slot or incorrect count.
+	std::atomic<int> erase_failures{ 0 };
+	writers.clear();
+	for (int w = 0; w < nr_writers; ++w)
+		writers.emplace_back([&, w] {
+			for (uint32_t key = w; key < total_keys; key += nr_writers)
+				if (map->erase(&key, nullptr, true) != 0)
+					erase_failures.fetch_add(1, std::memory_order_relaxed);
+		});
+	for (auto &t : writers)
+		t.join();
+	REQUIRE(erase_failures.load(std::memory_order_relaxed) == 0);
 	REQUIRE(map->get_elem_count() == 0);
 	for (uint32_t key = 0; key < total_keys; ++key)
 		REQUIRE(map->elem_lookup(&key) == nullptr);
