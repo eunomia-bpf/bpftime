@@ -13,7 +13,6 @@
 #endif
 #include <array>
 #include <atomic>
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -241,14 +240,8 @@ void copy_from_perf_ring(uint8_t *base, size_t ring_size, uint64_t offset,
 TEST_CASE("Software perf event direct buffer serializes concurrent producers non-blockingly",
 	  "[perf_event][software_perf_event]")
 {
-	const std::string shared_memory_name =
-		"SoftwarePerfEventShardTestShm-" + std::to_string(getpid());
-	const size_t shared_memory_size = 16 * 1024 * 1024;
-	shm_remove remover{ std::string(shared_memory_name) };
-
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
-		shared_memory_size);
+	test_managed_shm fixture("SoftwarePerfEventShardTestShm", 16 * 1024 * 1024);
+	auto &shm = fixture.shm;
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
 		"perf")(0, 0, 0, shm);
@@ -384,14 +377,8 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
 	  "[perf_event][software_perf_event]")
 {
-	const std::string shared_memory_name =
-		"SoftwarePerfEventResizeTestShm-" + std::to_string(getpid());
-	const size_t shared_memory_size = 16 * 1024 * 1024;
-	shm_remove remover{ std::string(shared_memory_name) };
-
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
-		shared_memory_size);
+	test_managed_shm fixture("SoftwarePerfEventResizeTestShm", 16 * 1024 * 1024);
+	auto &shm = fixture.shm;
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
 		"perf")(0, 0, 0, shm);
@@ -441,15 +428,8 @@ TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
 TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 	  "[perf_event][software_perf_event]")
 {
-	const std::string shared_memory_name =
-		"SoftwarePerfEventExhaustionTestShm-" +
-		std::to_string(getpid());
-	const size_t shared_memory_size = 1024 * 1024;
-	shm_remove remover{ std::string(shared_memory_name) };
-
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shared_memory_name.c_str(),
-		shared_memory_size);
+	test_managed_shm fixture("SoftwarePerfEventExhaustionTestShm", 1024 * 1024);
+	auto &shm = fixture.shm;
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
 		"perf")(0, 0, 0, shm);
@@ -1406,9 +1386,8 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 			"[perf_event][mmap]")
 {
 	using namespace boost::interprocess;
-	const std::string name = "PerfNativeMapping-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	managed_shared_memory memory(create_only, name.c_str(), 256 * 1024);
+	test_managed_shm fixture("PerfNativeMapping", 256 * 1024);
+	auto &memory = fixture.shm;
 	const size_t page = getpagesize();
 	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
 	REQUIRE(buffer.mmap_size() == 0);
@@ -1416,7 +1395,7 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	REQUIRE(data != nullptr);
 	REQUIRE(reinterpret_cast<uintptr_t>(data) % page == 0);
 	const auto offset = data - static_cast<uint8_t *>(memory.get_address());
-	shared_memory_object object(open_only, name.c_str(), read_write);
+	shared_memory_object object(open_only, fixture.name.c_str(), read_write);
 	mapped_region alias(object, read_write, offset, 3 * page);
 	auto &header = *static_cast<perf_event_mmap_page *>(alias.get_address());
 	buffer.get_header_ref().data_head = 99;
@@ -1440,12 +1419,8 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 TEST_CASE("Software perf event skips held lock, writes across fork, and recovers EOWNERDEAD",
 	  "[perf_event][software_perf_event]")
 {
-	const std::string name =
-		"PerfDirectLockTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(),
-		4 * 1024 * 1024);
+	test_managed_shm fixture("PerfDirectLockTestShm", 4 * 1024 * 1024);
+	auto &shm = fixture.shm;
 	auto *perf = shm.construct<bpftime::software_perf_event_data>("perf")(
 		0, 0, 0, shm);
 	REQUIRE(perf != nullptr);

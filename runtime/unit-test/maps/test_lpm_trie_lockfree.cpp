@@ -12,7 +12,6 @@
 #include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 #include "linux/bpf.h"
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -55,10 +54,8 @@ bool one_of(const void *v, const std::vector<uint32_t> &allowed)
 TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 	  "[lpm_trie][lockfree]")
 {
-	const std::string name = "LPMLockFreeChurn-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 4 << 20);
+	test_managed_shm fixture("LPMLockFreeChurn", 4 << 20);
+	auto &shm = fixture.shm;
 	// 1024 entries: the 2048-node pool keeps about 2000 freed nodes queued,
 	// so a node is recycled at least about 1000 writes after its free.
 	auto *trie = shm.construct<bpftime::lpm_trie_storage>("lpm")(
@@ -151,10 +148,8 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 	  "[lpm_trie][lockfree][dead_owner]")
 {
-	const std::string name = "LPMLockFreeDeadWriter-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	test_managed_shm fixture("LPMLockFreeDeadWriter", 1 << 20);
+	auto &shm = fixture.shm;
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
@@ -218,10 +213,8 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 TEST_CASE("LPM trie helper lookups from many threads of one process never skip",
 	  "[lpm_trie][lockfree]")
 {
-	const std::string name = "LPMLockFreeSamePid-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 4 << 20);
+	test_managed_shm fixture("LPMLockFreeSamePid", 4 << 20);
+	auto &shm = fixture.shm;
 	constexpr int MAP_FD = 1;
 	auto *mgr = shm.construct<bpftime::handler_manager>("LPMSamePidMgr")(
 		shm, MIN_MAX_FD_COUNT);
@@ -275,10 +268,8 @@ TEST_CASE("LPM trie helper lookups from many threads of one process never skip",
 TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 	  "[lpm_trie][wordwise]")
 {
-	const std::string name = "LPMWordwise-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 8 << 20);
+	test_managed_shm fixture("LPMWordwise", 8 << 20);
+	auto &shm = fixture.shm;
 
 	// Exercise pure-byte (1, 3), 32-bit (4), 32-bit+tail (5, 7),
 	// 64-bit (8), 64-bit+tail (9), 64+32 (12), 64+32+tail (13),
@@ -369,11 +360,8 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 	  "[lpm_trie][lockfree][wordwise]")
 {
-	const std::string name =
-		"LPMWordwiseChurn12B-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 8 << 20);
+	test_managed_shm fixture("LPMWordwiseChurn12B", 8 << 20);
+	auto &shm = fixture.shm;
 
 	struct key12 {
 		uint32_t prefixlen;
