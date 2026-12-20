@@ -17,7 +17,7 @@ const DEFAULT_LOGGER_OUTPUT_PATH: &[u8] = b"~/.bpftime/runtime.log";
 const DEFAULT_VM_NAME: Option<&str> = option_env!("BPFTIME_RS_DEFAULT_VM");
 
 #[repr(C)]
-pub struct AgentBootstrapConfig {
+pub(crate) struct AgentBootstrapConfig {
     pub global_shm_name: [u8; 256],
     pub allow_process: [u8; 1024],
     pub deny_process: [u8; 1024],
@@ -31,7 +31,7 @@ pub struct AgentBootstrapConfig {
     pub invalid_process_filter: bool,
 }
 #[repr(C)]
-pub struct RuntimeConfig {
+pub(crate) struct RuntimeConfig {
     pub probe_read_window_bytes: u32, pub probe_read_lookbehind_bytes: u32,
     pub debug: bool, pub jit_enabled: bool,
     pub enable_kernel_helper_group: bool, pub enable_ufunc_helper_group: bool,
@@ -76,9 +76,7 @@ impl RuntimeConfig {
 }
 static mut BOOTSTRAP: AgentBootstrapConfig = unsafe { core::mem::zeroed() };
 static mut BOOTSTRAP_READY: bool = false;
-// Low 13 bits hold window size+1; helpers read it via atomic_ref, so 4-byte aligned.
-#[no_mangle]
-pub static mut probe_read_window_config_snapshot: u32 = 0;
+use crate::ffi::probe_read_window_config_snapshot;
 extern "C" { fn getenv(name: *const u8) -> *const u8; }
 unsafe fn env(name: &[u8]) -> Option<&[u8]> {
     let p = getenv(name.as_ptr()) as *const c_char;
@@ -200,24 +198,20 @@ unsafe fn config_from_env() -> RuntimeConfig {
     num_field!(c.async_tail_call_stack_size, b"BPFTIME_ASYNC_EXEC_STACK_SIZE\0", 0, 65536);
     c
 }
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_config_from_env(out: *mut u8) {
+pub(crate) fn bpftime_runtime_rs_config_from_env(out: *mut u8) {
     unsafe {
         if !BOOTSTRAP_READY { reload_bootstrap(); }
         out.cast::<RuntimeConfig>().write(config_from_env());
     }
 }
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_bootstrap_reload() { unsafe { reload_bootstrap() } }
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_bootstrap_get() -> *const u8 {
+pub(crate) fn bpftime_runtime_rs_bootstrap_reload() { unsafe { reload_bootstrap() } }
+pub(crate) fn bpftime_runtime_rs_bootstrap_get() -> *const u8 {
     unsafe {
         if !BOOTSTRAP_READY { reload_bootstrap(); }
         core::ptr::addr_of!(BOOTSTRAP) as *const u8
     }
 }
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_probe_window_set(config: *const u8) {
+pub(crate) fn bpftime_runtime_rs_probe_window_set(config: *const u8) {
     let c = unsafe { &*config.cast::<RuntimeConfig>() };
     let bytes = c.probe_read_window_bytes.min(512);
     let lookbehind = c.probe_read_lookbehind_bytes.min(bytes);

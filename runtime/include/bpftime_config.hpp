@@ -29,7 +29,7 @@ constexpr size_t MIN_MAX_FD_COUNT = 128;
 constexpr size_t MAX_MAX_FD_COUNT = 1024 * 1024; // 1M max
 constexpr uint64_t DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES = 4096;
 
-// Rust-owned snapshot storage (the `#[no_mangle] u32` in config.rs) and C ABI
+// Rust-owned snapshot storage (the `#[no_mangle] u32` in ffi.rs) and C ABI
 // entry points (checked against build-generated bpftime_runtime_rs.h in runtime).
 extern "C" {
 extern uint32_t probe_read_window_config_snapshot;

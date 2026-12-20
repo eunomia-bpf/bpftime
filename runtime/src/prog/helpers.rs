@@ -6,21 +6,18 @@ extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
 }
-#[no_mangle]
-pub extern "C" fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
+pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^ (z >> 31)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
+pub(crate) unsafe fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
     let mut s = state.read();
     s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
     state.write(s);
     s.wrapping_mul(0x2545F4914F6CDD1D) as u32
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_csum_diff(from: *const u8, from_size: i32, to: *const u8, to_size: i32, seed: i32) -> i64 {
+pub(crate) unsafe fn bpftime_csum_diff(from: *const u8, from_size: i32, to: *const u8, to_size: i32, seed: i32) -> i64 {
     if from_size % 4 != 0 || to_size % 4 != 0 { return -22; }
     let mut sum = seed;
     for (ptr, size, invert) in [(from, from_size, true), (to, to_size, false)] {
@@ -32,16 +29,14 @@ pub unsafe extern "C" fn bpftime_csum_diff(from: *const u8, from_size: i32, to: 
     }
     if sum < 0 { -22 } else { sum as i64 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
+pub(crate) unsafe fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
     for i in 0..size as usize {
         let (x, y) = (a.add(i).read(), b.add(i).read());
         if x != y || x == 0 { return x as i64 - y as i64; }
     }
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
+pub(crate) unsafe fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
     for i in 0..size as usize {
         let c = src.add(i).read();
         dst.add(i).write(if i == size as usize - 1 { 0 } else { c });
@@ -97,20 +92,17 @@ macro_rules! render {
            p.add(8).read(), p.add(9).read(), p.add(10).read(), p.add(11).read())
     }};
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
+pub(crate) unsafe fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
     printf(fmt as *const c_char, a, b, c); 0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
+pub(crate) unsafe fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
     let mut a = [0u64; 12];
     let rc = prepare(fmt as *const u8, size as usize, data, len, a.as_mut_ptr(), core::ptr::null_mut(), None);
     if rc < 0 { return rc as u64; }
     let ret = render!(printf, a, fmt as *const c_char);
     if ret < 0 { (-5i64) as u64 } else { ret as u64 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64, read: ProbeRead) -> u64 {
+pub(crate) unsafe fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64, read: ProbeRead) -> u64 {
     if size != 0 && dst == 0 { return (-22i64) as u64; }
     let mut a = [0u64; 12]; let mut scratch = [0u8; 512];
     let rc = prepare(fmt as *const u8, isize::MAX as usize, data, len, a.as_mut_ptr(), scratch.as_mut_ptr(), Some(read));
@@ -118,8 +110,7 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data
     let ret = render!(snprintf, a, dst as *mut c_char, size as usize, fmt as *const c_char);
     if ret < 0 { (-22i64) as u64 } else { ret as u64 + 1 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(insns: *mut u8, count: usize, context: *const u8, notify: PoisonNotify) {
+pub(crate) unsafe fn bpftime_rs_neutralize_core_poison(insns: *mut u8, count: usize, context: *const u8, notify: PoisonNotify) {
     let mut i = 0;
     while i < count {
         let p = insns.add(i * 8);
@@ -130,5 +121,5 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(insns: *mut u8, count
         i += 1;
     }
 }
-pub type PoisonNotify = extern "C" fn(usize, *const u8);
-pub type ProbeRead = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64;
+pub(crate) type PoisonNotify = extern "C" fn(usize, *const u8);
+pub(crate) type ProbeRead = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64;

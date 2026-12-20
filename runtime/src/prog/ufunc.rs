@@ -6,22 +6,22 @@
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::ops::RangeInclusive;
 
-pub const MAX_FUNC_NAME_LEN: usize = 64;
-pub const MAX_ARGS_COUNT: usize = 6;
-pub const MAX_UFUNC_FUNCS: usize = 8192 * 4;
+pub(crate) const MAX_FUNC_NAME_LEN: usize = 64;
+pub(crate) const MAX_ARGS_COUNT: usize = 6;
+pub(crate) const MAX_UFUNC_FUNCS: usize = 8192 * 4;
 const INT_TYPES: RangeInclusive<c_int> = 2..=9; // INT8..UINT64
 const TYPE_DOUBLE: c_int = 11;
 const TYPE_POINTER: c_int = 12;
 const SIGNED_TYPES: &[c_int] = &[2, 4, 6, 8]; // INT8,INT16,INT32,INT64
 
 /// Five raw pointer arguments, matching the C++ `ufunc_func` signature.
-pub type UfuncFunc = Option<
+pub(crate) type UfuncFunc = Option<
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void)
         -> *mut c_void,
 >;
 /// Byte-identical to the C++ `ebpf_ufunc_func_info` (field order matters).
 #[repr(C)]
-pub struct EbpfUfuncFuncInfo {
+pub(crate) struct EbpfUfuncFuncInfo {
     pub name: [u8; MAX_FUNC_NAME_LEN],
     pub func: UfuncFunc,
     pub ret_type: c_int,
@@ -60,8 +60,7 @@ fn from_arg_val(ty: c_int, val: ArgVal) -> u64 {
     }
 }
 /// Find the ufunc id from the function name; -1 when absent or name is null.
-#[no_mangle]
-pub extern "C" fn __ebpf_call_find_ufunc_id(func_name: *const u8) -> i64 {
+pub(crate) fn __ebpf_call_find_ufunc_id(func_name: *const u8) -> i64 {
     if func_name.is_null() { return -1; }
     let wanted = unsafe { CStr::from_ptr(func_name as *const c_char) }.to_bytes();
     unsafe {
@@ -74,14 +73,12 @@ pub extern "C" fn __ebpf_call_find_ufunc_id(func_name: *const u8) -> i64 {
     }
     -1
 }
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_ufunc_register(id: u64, info: *const u8) {
+pub(crate) fn bpftime_runtime_rs_ufunc_register(id: u64, info: *const u8) {
     if id as usize >= MAX_UFUNC_FUNCS || info.is_null() { return; }
     unsafe { table().add(id as usize).write(core::ptr::read(info.cast::<EbpfUfuncFuncInfo>())); }
 }
 /// Resolve the address through `resolver` and append; -1 on missing/full.
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_ufunc_resolve(info: *const u8, resolver: *const u8) -> i32 {
+pub(crate) fn bpftime_runtime_rs_ufunc_resolve(info: *const u8, resolver: *const u8) -> i32 {
     if info.is_null() || resolver.is_null() { return -1; }
     let src = unsafe { &*info.cast::<EbpfUfuncFuncInfo>() };
     let resolver = unsafe {
@@ -103,8 +100,7 @@ pub extern "C" fn bpftime_runtime_rs_ufunc_resolve(info: *const u8, resolver: *c
     0
 }
 /// Invoke the ufunc at `id`. id overflow/too many args -> -1, missing/attached -> 0.
-#[no_mangle]
-pub extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, arg_list: u64) -> u64 {
+pub(crate) fn __ebpf_call_ufunc_dispatcher(id: u64, arg_list: u64) -> u64 {
     if id as usize >= MAX_UFUNC_FUNCS { return u64::MAX; }
     let info = unsafe { &*table().add(id as usize) };
     let Some(func) = info.func else { return 0; };
