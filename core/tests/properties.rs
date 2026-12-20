@@ -77,7 +77,7 @@ fn return_stack_generated_sequences() {
     eprintln!("return stack: 1000000 generated push/pop operations, {dropped} bounded overflow rejections");
 }
 // Exhaust every interleaving of two callers' six execution stages and one
-// detach operation. Models the implemented retention policy, not automatic
+// detach operation. Exercise retention without automatic
 // reclamation. Stage 1 is before increment; stage 5 is after decrement.
 #[test]
 fn bounded_retention_schedules() {
@@ -112,7 +112,7 @@ fn bounded_retention_schedules() {
     explore([0, 0], false, &mut counts);
     assert!(counts[1] > 0);
     eprintln!(
-        "retention model: {} schedules, {} detached states, {} zero-count unsafe-to-free states",
+        "retention: {} schedules, {} detached states, {} zero-count unsafe-to-free states",
         counts[2], counts[0], counts[1]
     );
 }

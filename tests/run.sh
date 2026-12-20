@@ -18,7 +18,7 @@ run_case() {
   name=$1
   shift
   "$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -Wl,-z,now,-z,relro "$@" \
-    "$dir/libinline_hook.$link" -Wl,-rpath,"$PWD/$dir" -pthread -ldl -o "target/$name"
+    "-L$dir" "-l:libinline_hook.$link" -Wl,-rpath,"$PWD/$dir" -pthread -ldl -o "target/$name"
   if [ "$arch" = aarch64 ]; then
     qemu-aarch64 -L /usr/aarch64-linux-gnu "target/$name"
   else
