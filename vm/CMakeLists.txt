@@ -35,7 +35,7 @@ if(${BPFTIME_BUILD_STANDALONE_VM})
 endif()
 
 if(NOT BPFTIME_LLVM_JIT AND NOT BPFTIME_UBPF_JIT)
-  message(WARNING "No built-in VMs has been enabled.")
+  message(FATAL_ERROR "Enable at least one of BPFTIME_LLVM_JIT or BPFTIME_UBPF_JIT.")
 endif()
 
 add_subdirectory(compat)

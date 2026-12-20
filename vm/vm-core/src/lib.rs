@@ -7,6 +7,15 @@
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::{null, null_mut};
 
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    extern "C" {
+        fn __bpftime_nostd_panic_forbidden() -> !;
+    }
+    unsafe { __bpftime_nostd_panic_forbidden() }
+}
+
 #[cfg(feature = "ubpf")]
 mod patch;
 #[cfg(feature = "ubpf")]
