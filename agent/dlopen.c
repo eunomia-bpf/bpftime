@@ -1,0 +1,66 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
+#include <limits.h>
+#include <link.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef void *(*dlopen_fn)(const char *, int);
+
+// glibc sees the interposer as the caller. Search the original caller's
+// expanded RUNPATH for bare names and leave system paths to the loader.
+static void *open_by_name(dlopen_fn open_dso, const char *name, int flags,
+			  const void *caller)
+{
+	Dl_info info;
+	void *map = NULL;
+	union {
+		Dl_serinfo paths;
+		char storage[4096];
+	} dirs;
+	if (!dladdr1(caller, &info, &map, RTLD_DL_LINKMAP) || !map ||
+	    dlinfo(map, RTLD_DI_SERINFOSIZE, &dirs.paths) ||
+	    dirs.paths.dls_size < sizeof(Dl_serinfo) ||
+	    dirs.paths.dls_size > sizeof(dirs))
+		return open_dso(name, flags);
+	void *handle = open_dso(name, flags | RTLD_NOLOAD);
+	if (handle)
+		return handle;
+	(void)dlerror();
+	if (dlinfo(map, RTLD_DI_SERINFO, &dirs.paths))
+		return open_dso(name, flags);
+
+	char path[PATH_MAX];
+	size_t len = strlen(name);
+	const Dl_serpath *entry = dirs.paths.dls_serpath;
+	for (unsigned i = 0; i < dirs.paths.dls_cnt; ++i, ++entry) {
+		if (!entry->dls_name || (entry->dls_flags & LA_SER_DEFAULT))
+			continue;
+		size_t n = strlen(entry->dls_name);
+		if (n + len + 2 > sizeof(path))
+			continue;
+		memcpy(path, entry->dls_name, n);
+		path[n] = '/';
+		memcpy(path + n + 1, name, len + 1);
+		if (!access(path, F_OK))
+			return open_dso(path, flags);
+	}
+	return open_dso(name, flags);
+}
+
+void *dlopen_as_caller(const char *name, int flags, const void *caller)
+{
+	static dlopen_fn cached;
+	dlopen_fn open_dso = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (!open_dso) {
+		open_dso = (dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+		if (!open_dso)
+			return NULL;
+		__atomic_store_n(&cached, open_dso, __ATOMIC_RELEASE);
+	}
+	if (!name || strchr(name, '/') || (flags & RTLD_NOLOAD))
+		return open_dso(name, flags);
+	return open_by_name(open_dso, name, flags, caller);
+}
