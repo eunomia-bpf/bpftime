@@ -67,7 +67,6 @@ set(sources
   src/kernel_user_map_fallbacks.cpp
   src/platform_utils.cpp
 
-  src/bpf_map/userspace/array_map.cpp
 )
 
 

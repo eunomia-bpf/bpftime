@@ -33,3 +33,26 @@ TEST_CASE("Array backing survives fd close and reuse", "[array_lifetime]")
 	}
 	bpftime_destroy_global_shm();
 }
+
+TEST_CASE("Array port preserves validation results", "[array_lifetime][percpu]")
+{
+	alignas(8) uint8_t data[16] = {};
+	uint32_t key = 2, value = 1;
+	int err = 123;
+	REQUIRE(bpftime_runtime_rs_array_elem_lookup(data, 4, 4, 2, 0, 0,
+		&key, 0, nullptr, &err, bpftime_is_prog_fd, nullptr) == nullptr);
+	REQUIRE(err == 123);
+	REQUIRE(bpftime_runtime_rs_array_elem_update(data, 1, 4, 2, 1, 1,
+		nullptr, &value, 0, 0, bpftime_is_prog_fd, bpftime_bump_async_prog_array_gen, nullptr) == -ENOENT);
+	REQUIRE(bpftime_runtime_rs_array_elem_update(data, 1, 4, 2, 1, 1,
+		nullptr, &value, 3, 0, bpftime_is_prog_fd, bpftime_bump_async_prog_array_gen, nullptr) == -EINVAL);
+	key = 0;
+	for (uint32_t kind : { 3U, 4U }) {
+		REQUIRE(bpftime_runtime_rs_array_elem_lookup(nullptr, kind, 4, 2, 0, 0,
+			&key, 0, nullptr, &err, bpftime_is_prog_fd, nullptr) == nullptr);
+		REQUIRE(bpftime_runtime_rs_array_elem_lookup_userspace(nullptr, kind, 4,
+			2, 0, 0, &key) == nullptr);
+	}
+	REQUIRE(bpftime_runtime_rs_array_elem_lookup_userspace(data, 1, 4,
+		2, 0, 0, &key) == nullptr);
+}
