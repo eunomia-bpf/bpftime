@@ -8,6 +8,8 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -19,6 +21,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -60,11 +63,6 @@ class bpf_attach_ctx {
 		// Present only for legacy C++ registrations.
 		std::unique_ptr<Impl> impl;
 		private_data_factory factory;
-		~Backend()
-		{
-			if (ops.destroy)
-				ops.destroy(self);
-		}
 	};
 	struct Event {
 		std::unique_ptr<void, void (*)(void *)> data;
@@ -72,10 +70,12 @@ class bpf_attach_ctx {
 		int type;
 	};
 	struct Link {
-		int id;
-		Backend *backend;
-		bpftime_prog *prog;
+		int id = 0;
+		Backend *backend = nullptr;
+		bpftime_prog *prog = nullptr;
 		std::optional<uint64_t> cookie;
+		static constexpr unsigned closing = 1U << 31;
+		std::atomic<unsigned> active{ 0 };
 		static int run(void *, void *, size_t, uint64_t *);
 	};
 	using Links = std::map<int, Link>;
@@ -102,9 +102,9 @@ class bpf_attach_ctx {
 	// event sampling in the collector).
 	int instantiate_progs_from_handlers(const runtime_config &config);
 	// Take ownership of the backend and its private data factory.
-	void register_attach_impl(std::initializer_list<int> &&attach_types,
-				  std::unique_ptr<Impl> &&impl,
-				  private_data_factory private_data_creator);
+	int register_attach_impl(std::initializer_list<int> &&attach_types,
+				 std::unique_ptr<Impl> &&impl,
+				 private_data_factory private_data_creator);
 	int destroy_instantiated_attach_link(int link_id);
 	int destroy_all_attach_links();
 	// Clear all instantiated state (programs/perf events/link bookkeeping).
@@ -116,7 +116,8 @@ class bpf_attach_ctx {
 	}
 	std::optional<Impl *> get_attach_impl_by_attach_type(int type);
 	int register_ops(std::span<const int> types,
-			 const bpftime_attach_ops &ops, void *self);
+			 const bpftime_attach_ops &ops, void *self) noexcept;
+	static int generate_stack(attach::stack_walk_data &walk) noexcept;
 	int destroy_all();
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
@@ -136,17 +137,21 @@ class bpf_attach_ctx {
 	// owned by the GPU attach backend under attach/nv_attach_impl.
 	void *gpu_attach_state = nullptr;
 
-	std::map<int, bpftime_helper_info> helpers;
-	// Indexed by handler id. Links retain the backend-specific attach id.
+	AttachRegistry registry{};
+	std::array<Backend, std::extent_v<decltype(AttachRegistry::types)>>
+		backends;
+	size_t backend_count = 0;
+	int add_backend(std::span<const int> types, Backend backend) noexcept;
+	Backend *backend_for(int type);
+#if defined(__linux__) && !defined(__CUDACC__)
+	__attribute__((tls_model("initial-exec")))
+#endif
+	inline static thread_local Backend *current_backend = nullptr;
+
+	// Link addresses remain stable until the source revokes callback entry.
 	std::map<int, std::unique_ptr<bpftime_prog>> programs;
-	// Registrations outlive parsed events. Each event keeps its original
-	// backend even if a type is subsequently registered again.
-	std::vector<std::unique_ptr<Backend>> attach_impl_holders;
-	std::map<int, Backend *> attach_impls;
 	std::map<int, Event> events;
 	Links links;
-	Backend &add_backend(std::span<const int> types);
-	Backend *backend_for(int type) const;
 
 	bool instantiated(int id) const noexcept
 	{

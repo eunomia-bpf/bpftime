@@ -5,19 +5,37 @@
 
 namespace bpftime
 {
-bpf_attach_ctx::Backend &bpf_attach_ctx::add_backend(std::span<const int> types)
+int bpf_attach_ctx::add_backend(std::span<const int> types,
+				Backend backend) noexcept
 {
-	auto &backend =
-		*attach_impl_holders.emplace_back(std::make_unique<Backend>());
-	for (int type : types)
-		attach_impls[type] = &backend;
-	return backend;
+	std::lock_guard lock(ctx_mutex);
+	for (size_t i = 0; i < backend_count; ++i)
+		if (backend.self && backends[i].self == backend.self)
+			return -EEXIST;
+	if (backend_count == backends.size()) {
+		for (int type : types)
+			if (backend_for(type))
+				return -EEXIST;
+		return -ENOMEM;
+	}
+	auto &slot = backends[backend_count];
+	slot = std::move(backend);
+	if (slot.impl)
+		slot.self = &slot;
+	int err = bpftime_rs_attach_publish(&registry, types.data(),
+					    types.size(), backend_count);
+	if (err < 0) {
+		slot = {};
+		return err;
+	}
+	++backend_count;
+	return 0;
 }
 
-bpf_attach_ctx::Backend *bpf_attach_ctx::backend_for(int type) const
+bpf_attach_ctx::Backend *bpf_attach_ctx::backend_for(int type)
 {
-	auto it = attach_impls.find(type);
-	return it == attach_impls.end() ? nullptr : it->second;
+	int slot = bpftime_rs_attach_lookup(&registry, type);
+	return slot < 0 ? nullptr : &backends[slot];
 }
 
 std::optional<bpf_attach_ctx::Impl *>
@@ -30,31 +48,25 @@ bpf_attach_ctx::get_attach_impl_by_attach_type(int type)
 }
 
 int bpf_attach_ctx::register_ops(std::span<const int> types,
-				 const bpftime_attach_ops &ops, void *self)
+				 const bpftime_attach_ops &ops,
+				 void *self) noexcept
 {
 	if (types.empty() || !ops.create_attach_with_ebpf_callback ||
 	    !ops.detach_by_id || !ops.parse_private_data ||
 	    !ops.free_private_data)
 		return -EINVAL;
-	auto &backend = add_backend(types);
-	backend.ops = ops;
-	backend.self = self;
-	return 0;
+	if (ops.runs_in_signal_context)
+		return -ENOTSUP;
+	return add_backend(types, Backend{ ops, self, {}, {} });
 }
 
-void bpf_attach_ctx::register_attach_impl(std::initializer_list<int> &&types,
-					  std::unique_ptr<Impl> &&impl,
-					  private_data_factory factory)
+int bpf_attach_ctx::register_attach_impl(std::initializer_list<int> &&types,
+					 std::unique_ptr<Impl> &&impl,
+					 private_data_factory factory)
 {
-	impl->register_custom_helpers([&](unsigned idx, const char *name,
-					  bpftime_helper_fn func) {
-		helpers[idx] = { .index = idx, .name = name, .fn = func };
-		return 0;
-	});
-	auto &backend = add_backend(types);
-	backend.impl = std::move(impl);
-	backend.factory = std::move(factory);
-	backend.self = &backend;
+	if (!impl || !types.size() || !factory)
+		return -EINVAL;
+	Backend backend{ {}, nullptr, std::move(impl), std::move(factory) };
 	auto &ops = backend.ops;
 	using Data = attach::attach_private_data;
 	ops.create_attach_with_ebpf_callback = [](void *self,
@@ -87,16 +99,31 @@ void bpf_attach_ctx::register_attach_impl(std::initializer_list<int> &&types,
 			module);
 	};
 	ops.runs_in_signal_context = backend.impl->runs_in_signal_context();
+	return add_backend(types, std::move(backend));
 }
 
 int bpf_attach_ctx::Link::run(void *ctx, void *mem, size_t size, uint64_t *ret)
 {
-	const auto &link = *static_cast<Link *>(ctx);
-	if (auto *signal = attach::current_signal_callback)
-		signal->cookie = link.cookie;
-	else
-		current_thread_bpf_cookie = link.cookie;
-	return link.prog->bpftime_prog_exec(mem, size, ret);
+	auto &link = *static_cast<Link *>(ctx);
+	auto count = link.active.load(std::memory_order_relaxed);
+	do {
+		if (count & closing)
+			return -EBUSY;
+	} while (!link.active.compare_exchange_weak(count, count + 1,
+						    std::memory_order_acquire,
+						    std::memory_order_relaxed));
+
+	auto *signal = attach::current_signal_callback;
+	auto &cookie = signal ? signal->cookie : current_thread_bpf_cookie;
+	auto saved = std::exchange(cookie, link.cookie);
+	auto *previous = std::exchange(current_backend, link.backend);
+	int rc = link.prog->bpftime_prog_exec(mem, size, ret);
+	current_backend = previous;
+	cookie = saved;
+	if (link.active.fetch_sub(1, std::memory_order_release) ==
+	    (closing | 1))
+		link.active.notify_all();
+	return rc;
 }
 } // namespace bpftime
 
@@ -117,11 +144,13 @@ int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx)
 
 int bpftime_attach_ctx_register_ops(bpftime_attach_ctx *ctx, const int *types,
 				    size_t count, const bpftime_attach_ops *ops,
-				    void *self)
+				    void *self) noexcept
 {
-	return ctx && types && ops ?
-		       ctx->register_ops({ types, count }, *ops, self) :
-		       -EINVAL;
+	if (!ctx || !types || !ops)
+		return -EINVAL;
+	if (count > std::extent_v<decltype(AttachRegistry::types)>)
+		return -ENOMEM;
+	return ctx->register_ops({ types, count }, *ops, self);
 }
 
 int bpftime_attach_ctx_init_from_handlers(bpftime_attach_ctx *ctx,
