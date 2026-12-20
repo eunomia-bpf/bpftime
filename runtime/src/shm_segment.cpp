@@ -36,22 +36,20 @@ managed_shared_memory::managed_shared_memory(segment_mode mode,
 {
 	name_buffer buf;
 	name = posix_name(name, buf);
-	if (!name)
-		throw std::invalid_argument("invalid shared memory name");
 	bool create = mode == create_only || mode == open_or_create;
 	int fd = -1;
-	if (create) {
+	if (name && create) {
 		fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
 			      0600);
 		if (fd < 0 && mode == open_or_create && errno == EEXIST)
 			create = false;
 	}
-	if (!create)
+	if (name && !create)
 		fd = shm_open(name, (readonly ? O_RDONLY : O_RDWR) | O_CLOEXEC,
 			      0);
 	if (fd < 0)
-		throw std::system_error(errno, std::generic_category(),
-					"shm_open");
+		throw std::system_error(name ? errno : EINVAL,
+					std::generic_category(), "shm_open");
 	constexpr size_t min = sizeof(segment_header) + sizeof(span_word);
 	header = static_cast<segment_header *>(bpftime_rs_shm_map(
 		fd, create ? bytes : 0, min,
@@ -101,6 +99,10 @@ segment_header *managed_shared_memory::get_segment_manager() const
 	if (!header || readonly)
 		throw std::runtime_error("no writable segment");
 	return header;
+}
+void segment_header::duplicate()
+{
+	throw std::runtime_error("duplicate segment object");
 }
 void segment_header::exhausted()
 {

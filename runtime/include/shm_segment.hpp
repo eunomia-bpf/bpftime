@@ -4,7 +4,6 @@
 #include <bit>
 #include <cstring>
 #include <memory>
-#include <stdexcept>
 #include <utility>
 
 namespace bpftime
@@ -36,6 +35,7 @@ struct segment_header {
 	void deallocate(void *p) noexcept;
 	bool publish(const char *name, void *p);
 	[[noreturn]] static void exhausted();
+	[[noreturn]] static void duplicate();
 	template <class T> void destroy_ptr(T *p)
 	{
 		if (p) {
@@ -79,13 +79,12 @@ class managed_shared_memory {
 				if (auto p = mem.find<T>(name).first)
 					return p;
 			}
-			auto *p = mem.get_segment_manager()->make<T>(
+			auto *p = mem.get_segment_manager()->template make<T>(
 				n, name, std::forward<Args>(args)...);
 			if (!p && reuse)
 				p = mem.find<T>(name).first;
 			if (!p)
-				throw std::runtime_error(
-					"duplicate segment object");
+				segment_header::duplicate();
 			return p;
 		}
 	};
