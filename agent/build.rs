@@ -19,6 +19,7 @@ fn main() {
     for name in ["lib.rs", "filter.rs", "ipc.rs"] { println!("cargo:rerun-if-changed=src/{name}"); }
     println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else { return; };
+    println!("cargo:rerun-if-changed={out}");
     let mut protos = Vec::new();
     for name in ["lib.rs", "filter.rs", "ipc.rs"] {
         let src = fs::read_to_string(format!("src/{name}")).unwrap();

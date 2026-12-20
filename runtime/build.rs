@@ -81,6 +81,7 @@ fn main() {
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
         return;
     };
+    println!("cargo:rerun-if-changed={out}");
     let mut structs = String::new();
     let src = fs::read_to_string("src/ffi.rs").unwrap();
     for block in src.split("#[repr(C)]").skip(1) {
