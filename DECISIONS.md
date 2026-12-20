@@ -15,6 +15,16 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: move host SHM lock policy to safe Rust and recover dead owners in #1589**
+
+  > lock 也要完整优先改成 safe rust
+  >
+  > libc 可以也是必要的，但是 alloc 等等不安全的 feature 关掉？包括 lock 是不是也是 robost 的
+
+  - This approval covers the change to `runtime/include/robust_shm_mutex.hpp` in #1589. It supersedes the 2026-11-26 single-header rule for host locks. The #1274 approval requirement remains in force for future changes.
+  - `runtime/src/sys/lock.rs` owns the pthread boundary and the thread-bound guard. Linux uses `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST`. On `EOWNERDEAD`, both lock and trylock call `pthread_mutex_consistent` before returning ownership. This replaces `lock_and_recover` and applies to `map_lock` too, with zero poisoning. Failed recovery skips the operation. Recovery cannot undo a partial data write. Darwin supports process sharing only.
+  - `runtime/src/shm/lock.rs` enforces `#![forbid(unsafe_code)]` and handles blocking dispatch, bounded retries and skip accounting. Nonblocking helpers make at most 16 trylock attempts. Perf producers retain 128. `runtime/src/map/hash.rs` selects one of 64 writer stripes. The header is a thin RAII facade over the generated C ABI. The offline `#![no_std]` runtime uses the existing pthread bindings without `std` or `alloc`.
+
 - **2026-12-20: make kernel-user maps opt-in for the preload library (#1574)**.
 
   > 正常来说我们的 agent so 只做 uprobe 也不需要链接 libbpf
