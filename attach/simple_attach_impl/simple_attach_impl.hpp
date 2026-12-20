@@ -106,11 +106,7 @@ add_simple_attach_impl_to_attach_ctx(int attach_type, callback_type &&callback,
 	auto simple_attach_impl = std::make_unique<class simple_attach_impl>(
 		std::move(callback), attach_type);
 	auto impl_ptr = simple_attach_impl.get();
-	auto result = [=](const std::string &s) -> int {
-		return impl_ptr->trigger(s);
-	};
-
-	attach_ctx.register_attach_impl(
+	int rc = attach_ctx.register_attach_impl(
 		{ attach_type }, std::move(simple_attach_impl),
 		[](const std::string_view &sv, int &err) {
 			std::unique_ptr<attach::attach_private_data> priv_data =
@@ -119,7 +115,9 @@ add_simple_attach_impl_to_attach_ctx(int attach_type, callback_type &&callback,
 			err = 0;
 			return priv_data;
 		});
-	return result;
+	if (rc < 0)
+		return [rc](const std::string &) { return rc; };
+	return [impl_ptr](const std::string &s) { return impl_ptr->trigger(s); };
 }
 
 } // namespace simple_attach
