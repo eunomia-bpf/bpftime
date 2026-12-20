@@ -14,7 +14,6 @@ use crate::{
     },
     prog::helpers::{self, PoisonNotify, ProbeRead},
 };
-use core::ffi::{c_char, c_void};
 use core::ffi::{c_char, c_void, CStr};
 
 #[repr(C)]
