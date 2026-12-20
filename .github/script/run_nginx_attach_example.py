@@ -46,6 +46,9 @@ async def main():
     attach_implementation_dir = pathlib.Path(
         attach_implementation_dir).absolute()
     print("Starting controller at", controller)
+    children = []
+    handlers = []
+    should_exit = asyncio.Event()
     try:
         controller = await asyncio.subprocess.create_subprocess_exec(
             controller,
@@ -53,8 +56,8 @@ async def main():
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+        children.append(controller)
         print("Waiting for controller to start..")
-        should_exit = asyncio.Event()
         controller_started_signal = asyncio.Event()
         controller_handler = asyncio.create_task(
             handle_stdout(
@@ -66,6 +69,7 @@ async def main():
                 ]
             )
         )
+        handlers.append(controller_handler)
         await asyncio.wait_for(controller_started_signal.wait(), CONTROLLER_TIMEOUT)
         await asyncio.sleep(3)
         print("Controller started!")
@@ -80,6 +84,7 @@ async def main():
             stderr=asyncio.subprocess.STDOUT,
             cwd=attach_implementation_dir
         )
+        children.append(nginx)
         nginx_started_signal = asyncio.Event()
         nginx_handler = asyncio.create_task(
             handle_stdout(
@@ -87,6 +92,7 @@ async def main():
                     (nginx_started_signal, "Module init (0 is success): 0")]
             )
         )
+        handlers.append(nginx_handler)
         await asyncio.wait_for(nginx_started_signal.wait(), NGINX_TIMEOUT)
         await asyncio.sleep(3)
         print("nginx started!")
@@ -107,14 +113,12 @@ async def main():
 
     finally:
         should_exit.set()
-        try:
-            controller.send_signal(signal.SIGINT)
-            nginx.send_signal(signal.SIGINT)
-            await asyncio.gather(controller_handler, nginx_handler)
-            # for task in asyncio.all_tasks():
-            #     task.cancel()
-            await asyncio.gather(controller.communicate(), nginx.communicate())
-        except Exception as ex:
-            print(ex)
+        for child in children:
+            try:
+                child.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass  # The child may have already exited.
+        await asyncio.gather(*handlers)
+        await asyncio.gather(*(child.communicate() for child in children))
 if __name__ == "__main__":
     asyncio.get_event_loop().run_until_complete(main())
