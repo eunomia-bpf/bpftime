@@ -3,7 +3,9 @@
  * Copyright (c) 2026, bpftime contributors
  * All rights reserved.
  */
-#include "bpf_map/userspace/lpm_trie_map.hpp"
+#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
+#include "robust_shm_mutex.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <algorithm>
 #include <atomic>
@@ -17,7 +19,7 @@
 #include <unistd.h>
 #include <vector>
 
-using bpftime::lpm_trie_map_impl;
+using bpftime::lpm_trie_storage;
 
 namespace
 {
@@ -69,6 +71,35 @@ static inline void put_be64(uint8_t *dst, uint64_t v)
 	put_be32(dst, static_cast<uint32_t>(v >> 32));
 	put_be32(dst + 4, static_cast<uint32_t>(v & 0xffffffffu));
 }
+// Benchmark forwards: writers take the recovering lock, lookups run lock-free
+// straight through the Rust C ABI.
+long bench_lpm_update(lpm_trie_storage *trie, const void *key,
+		      const void *value, uint64_t flags)
+{
+	return bpftime::with_robust_shm_lock(
+		true, true, trie->write_lock,
+		[&]() -> long {
+			return bpftime_runtime_rs_lpm_update(
+				trie->pool.data(), key, value, flags);
+		},
+		"lpm_trie");
+}
+
+long bench_lpm_delete(lpm_trie_storage *trie, const void *key)
+{
+	return bpftime::with_robust_shm_lock(
+		true, true, trie->write_lock,
+		[&]() -> long {
+			return bpftime_runtime_rs_lpm_delete(trie->pool.data(),
+							     key);
+		},
+		"lpm_trie");
+}
+
+void *bench_lpm_lookup(lpm_trie_storage *trie, const void *key)
+{
+	return bpftime_runtime_rs_lpm_lookup(trie->pool.data(), key, nullptr);
+}
 
 template <size_t DataBytes>
 void populate_and_bench(const char *label, uint32_t num_prefixes,
@@ -88,7 +119,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 		boost::interprocess::create_only, shm_name.c_str(), shm_bytes);
 
 	constexpr uint32_t VAL_SIZE = 16;
-	auto *trie = shm.construct<lpm_trie_map_impl>("trie")(
+	auto *trie = shm.construct<lpm_trie_storage>("trie")(
 		bpftime::shm_init_ctx(shm),
 		static_cast<unsigned int>(sizeof(fixed_key<DataBytes>)),
 		VAL_SIZE, max_entries);
@@ -124,7 +155,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			put_be64(k.data + 8, lo);
 			k.prefixlen = 64 + (i % 49);
 		}
-		if (trie->elem_update(&k, val, 0, true) != 0) {
+		if (bench_lpm_update(trie, &k, val, 0) != 0) {
 			std::fprintf(stderr, "insert failed at %u\n", i);
 			std::exit(1);
 		}
@@ -137,7 +168,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	// Warmup
 	uint64_t warmup_sink = 0;
 	for (uint32_t i = 0; i < 10000; ++i) {
-		const void *res = trie->elem_lookup(&probes[i % num_prefixes]);
+		const void *res = bench_lpm_lookup(trie, &probes[i % num_prefixes]);
 		if (res) {
 			uint32_t v = 0;
 			std::memcpy(&v, res, sizeof(v));
@@ -170,8 +201,8 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 						k.prefixlen = 80;
 					}
 					std::memcpy(val, &seq, sizeof(seq));
-					trie->elem_update(&k, val, 0, true);
-					trie->elem_delete(&k, true);
+					bench_lpm_update(trie, &k, val, 0);
+					bench_lpm_delete(trie, &k);
 					++seq;
 				}
 			});
@@ -182,8 +213,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			uint64_t local_sum = 0;
 			uint64_t local_miss = 0;
 			for (uint32_t i = 0; i < lookups_per_thread; ++i) {
-				const void *res = trie->elem_lookup(
-					&probes[i % num_prefixes]);
+				const void *res = bench_lpm_lookup(trie, &probes[i % num_prefixes]);
 				if (res) {
 					uint32_t v = 0;
 					std::memcpy(&v, res, sizeof(v));
@@ -206,8 +236,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 					for (uint32_t i = 0;
 					     i < lookups_per_thread; ++i) {
 						const void *res =
-							trie->elem_lookup(
-								&probes[idx]);
+							bench_lpm_lookup(trie, &probes[idx]);
 						if (res) {
 							uint32_t v = 0;
 							std::memcpy(&v, res,

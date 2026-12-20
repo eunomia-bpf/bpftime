@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
-#include "bpf_map/userspace/lpm_trie_map.hpp"
+#include <bpftime_runtime_rs.h>
 #include <bpf_map/userspace/queue.hpp>
 #include <bpf_map/userspace/stack.hpp>
 #include <bpf_map/userspace/bloom_filter.hpp>
@@ -131,8 +131,6 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 		return fn(static_cast<bloom_filter_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
 		return fn(static_cast<lru_hash_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
-		return fn(static_cast<lpm_trie_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
 		return fn(static_cast<hash_map_of_maps_impl *>(get_ptr()));
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
@@ -155,6 +153,13 @@ BPFTIME_ALWAYS_INLINE inline long unsupported_map_op(bpf_map_type type,
 {
 	SPDLOG_ERROR("{} not supported for map type: {}", operation, (int)type);
 	return -ENOTSUP;
+}
+
+// LPM trie dispatch goes straight to the Rust C ABI over the flat buffer;
+// the storage struct only adds the recovering lock that serializes writers.
+BPFTIME_ALWAYS_INLINE inline lpm_trie_storage *lpm_storage(void *impl)
+{
+	return static_cast<lpm_trie_storage *>(impl);
 }
 
 // The seven GPU map types whose implementation lives in the NVIDIA attach
@@ -273,6 +278,18 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			*err_out = -EPERM;
 		return nullptr;
 	}
+	// LPM lookups stay lock-free; account a Rust-side retry exhaustion as
+	// a trylock skip, exactly like the previous implementation.
+	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
+		int err = 0;
+		void *value = bpftime_runtime_rs_lpm_lookup(
+			lpm_storage(map_impl_ptr.get())->pool.data(), key, &err);
+		if (value == nullptr && err == -EBUSY)
+			shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
+		if (err_out)
+			*err_out = err;
+		return value;
+	}
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> const void * {
@@ -370,6 +387,18 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -EPERM;
+	// LPM writers serialize on the storage's recovering robust lock; a
+	// dead writer is recovered instead of poisoning future operations.
+	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
+		auto *storage = lpm_storage(map_impl_ptr.get());
+		return with_robust_shm_lock(
+			true, from_syscall, storage->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_update(
+					storage->pool.data(), key, value, flags);
+			},
+			"lpm_trie");
+	}
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -403,11 +432,7 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 								key, value, flags,
 								from_syscall);
 					}
-					if constexpr (std::is_same_v<
-							      impl_t,
-							      lpm_trie_map_impl> ||
-						      is_queue_or_stack_v<
-							      impl_t>)
+					if constexpr (is_queue_or_stack_v<impl_t>)
 						return impl->elem_update(
 							key, value, flags,
 							from_syscall);
@@ -457,6 +482,11 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 		return -EOPNOTSUPP;
 	}
 #endif
+	// LPM iteration is a lock-free first-key read straight from Rust.
+	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE)
+		return bpftime_runtime_rs_lpm_next_key(
+			lpm_storage(map_impl_ptr.get())->pool.data(), key,
+			next_key);
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> int {
@@ -495,6 +525,17 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
 	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
 		return -EINVAL;
+	// LPM deletes take the same recovering writer lock.
+	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
+		auto *storage = lpm_storage(map_impl_ptr.get());
+		return with_robust_shm_lock(
+			true, from_syscall, storage->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_delete(
+					storage->pool.data(), key);
+			},
+			"lpm_trie");
+	}
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -515,11 +556,6 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 						return impl->elem_delete(
 							key, from_syscall);
 					}
-					if constexpr (std::is_same_v<
-							      impl_t,
-							      lpm_trie_map_impl>)
-						return impl->elem_delete(
-							key, from_syscall);
 					return impl->elem_delete(key);
 				});
 		},
@@ -708,12 +744,12 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<lru_hash_map_impl>(
 			memory, max_entries, key_size, value_size);
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
-		if (key_size < lpm_trie_map_impl::LPM_KEY_SIZE_MIN ||
-		    key_size > lpm_trie_map_impl::LPM_KEY_SIZE_MAX ||
-		    value_size == 0 || max_entries == 0 ||
-		    max_entries > lpm_trie_map_impl::MAX_ENTRIES_LIMIT)
+		// The Rust geometry routine is the single source of creation
+		// limits: a zero required size means invalid parameters.
+		if (bpftime_runtime_rs_lpm_required_bytes(
+			    key_size, value_size, max_entries) == 0)
 			return -EINVAL;
-		return make_impl.template operator()<lpm_trie_map_impl>(
+		return make_impl.template operator()<lpm_trie_storage>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
 default: {
 	// GPU maps cross to their attach-backend implementation through the
@@ -808,6 +844,13 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 			SPDLOG_ERROR("[map_free] Unsupported map type: {}",
 				     (int)type);
 	};
+	// LPM storage is a plain SHM state struct, not a visitor map type.
+	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
+		memory.destroy_ptr(lpm_storage(impl));
+		map_impl_ptr = nullptr;
+		map_refcnt_ptr = nullptr;
+		return;
+	}
 	visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return impl; },
 		[&](auto *map_impl) { memory.destroy_ptr(map_impl); },

@@ -5,7 +5,10 @@
  */
 #include "catch2/catch_test_macros.hpp"
 
-#include "bpf_map/userspace/lpm_trie_map.hpp"
+#include "bpftime_shm_safe.hpp"
+#include "robust_shm_mutex.hpp"
+#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -19,13 +22,18 @@
 
 namespace
 {
-using bpftime::bpf_lpm_trie_key;
+// LPM trie key layout, matching the kernel's bpf_lpm_trie_key.
+struct bpf_lpm_trie_key {
+	uint32_t prefixlen;
+	uint8_t data[];
+};
+
 
 struct lpm_fixture {
 	const std::string shm_name;
 	shm_remove remover;
 	boost::interprocess::managed_shared_memory shm;
-	bpftime::lpm_trie_map_impl *trie = nullptr;
+	bpftime::lpm_trie_storage *trie = nullptr;
 
 	lpm_fixture(size_t value_size)
 		: shm_name("LPMInlineValueTestShm-" + std::to_string(getpid()) +
@@ -34,9 +42,10 @@ struct lpm_fixture {
 		  shm(boost::interprocess::create_only, shm_name.c_str(),
 		      4 * 1024 * 1024)
 	{
-		trie = shm.construct<bpftime::lpm_trie_map_impl>(
-			"LPMInlineValueInstance")(shm, sizeof(bpf_lpm_trie_key) + 4,
-						  value_size, 64);
+		trie = shm.construct<bpftime::lpm_trie_storage>(
+			"LPMInlineValueInstance")(
+			bpftime::shm_init_ctx(shm), sizeof(bpf_lpm_trie_key) + 4,
+			value_size, 64);
 		REQUIRE(trie != nullptr);
 	}
 
@@ -73,16 +82,20 @@ TEST_CASE("LPM trie lookups of different keys stay distinct",
 		auto key2 = fixture.make_key(10, 0, 0, 2);
 		auto value1 = pattern(value_size, 7);
 		auto value2 = pattern(value_size, 99);
-		REQUIRE(fixture.trie->elem_update(
+		REQUIRE(lpm_update(
+				fixture.trie,
 				reinterpret_cast<bpf_lpm_trie_key *>(key1.data()),
 				value1.data(), 0) == 0);
-		REQUIRE(fixture.trie->elem_update(
+		REQUIRE(lpm_update(
+				fixture.trie,
 				reinterpret_cast<bpf_lpm_trie_key *>(key2.data()),
 				value2.data(), 0) == 0);
 
-		void *first = fixture.trie->elem_lookup(
+		void *first = lpm_lookup(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key1.data()));
-		void *second = fixture.trie->elem_lookup(
+		void *second = lpm_lookup(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key2.data()));
 		REQUIRE(first != nullptr);
 		REQUIRE(second != nullptr);
@@ -102,13 +115,16 @@ TEST_CASE("LPM trie repeats a lookup at the same address",
 		lpm_fixture fixture(value_size);
 		auto key = fixture.make_key(10, 0, 0, 1);
 		auto value = pattern(value_size, 31);
-		REQUIRE(fixture.trie->elem_update(
+		REQUIRE(lpm_update(
+				fixture.trie,
 				reinterpret_cast<bpf_lpm_trie_key *>(key.data()),
 				value.data(), 0) == 0);
 
-		void *first = fixture.trie->elem_lookup(
+		void *first = lpm_lookup(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key.data()));
-		void *second = fixture.trie->elem_lookup(
+		void *second = lpm_lookup(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key.data()));
 		REQUIRE(first != nullptr);
 		REQUIRE(second != nullptr);
@@ -119,7 +135,8 @@ TEST_CASE("LPM trie repeats a lookup at the same address",
 		// does in the kernel.
 		void *held = first;
 		auto updated = pattern(value_size, 55);
-		REQUIRE(fixture.trie->elem_update(
+		REQUIRE(lpm_update(
+				fixture.trie,
 				reinterpret_cast<bpf_lpm_trie_key *>(key.data()),
 				updated.data(), 0) == 0);
 		REQUIRE(std::memcmp(held, updated.data(), value_size) == 0);
@@ -133,16 +150,19 @@ TEST_CASE("LPM trie value pointers agree across threads",
 	lpm_fixture fixture(value_size);
 	auto key = fixture.make_key(172, 16, 0, 1);
 	auto value = pattern(value_size, 42);
-	REQUIRE(fixture.trie->elem_update(
+	REQUIRE(lpm_update(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key.data()),
 			value.data(), 0) == 0);
 
 	void *worker_pointer = nullptr;
 	std::thread worker([&]() {
-		worker_pointer = fixture.trie->elem_lookup(
+		worker_pointer = lpm_lookup(
+			fixture.trie,
 			reinterpret_cast<bpf_lpm_trie_key *>(key.data()));
 	});
-	void *main_pointer = fixture.trie->elem_lookup(
+	void *main_pointer = lpm_lookup(
+		fixture.trie,
 		reinterpret_cast<bpf_lpm_trie_key *>(key.data()));
 	worker.join();
 
@@ -166,9 +186,10 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 		boost::interprocess::managed_shared_memory creator(
 			boost::interprocess::create_only, shm_name.c_str(),
 			4 * 1024 * 1024);
-		auto *trie = creator.construct<bpftime::lpm_trie_map_impl>(
+		auto *trie = creator.construct<bpftime::lpm_trie_storage>(
 			"LPMCrossHandleInstance")(
-			creator, sizeof(bpf_lpm_trie_key) + 4, 32, 64);
+			bpftime::shm_init_ctx(creator),
+			sizeof(bpf_lpm_trie_key) + 4, 32, 64);
 		REQUIRE(trie != nullptr);
 	}
 	// Clobber stack memory before re-opening in a child process.
@@ -181,8 +202,9 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 		alarm(2);
 		boost::interprocess::managed_shared_memory attached(
 			boost::interprocess::open_only, shm_name.c_str());
-		auto [trie, count] = attached.find<bpftime::lpm_trie_map_impl>(
-			"LPMCrossHandleInstance");
+		auto [trie, count] =
+			attached.find<bpftime::lpm_trie_storage>(
+				"LPMCrossHandleInstance");
 		if (!trie || count != 1)
 			_exit(2);
 		std::vector<uint8_t> key_buf(sizeof(bpf_lpm_trie_key) + 4, 0);
@@ -193,9 +215,10 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 		key->data[1] = 168;
 		key->data[2] = 1;
 		auto val = pattern(32, 17);
-		if (trie->elem_update(key, val.data(), 0) != 0)
+		if (lpm_update(trie, key, val.data(), 0) != 0)
 			_exit(3);
-		void *found = trie->elem_lookup(key);
+		void *found = bpftime_runtime_rs_lpm_lookup(trie->pool.data(),
+							    key, nullptr);
 		if (!found || std::memcmp(found, val.data(), 32) != 0)
 			_exit(4);
 		_exit(0);
