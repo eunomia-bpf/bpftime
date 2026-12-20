@@ -14,15 +14,12 @@
 #include "handler/prog_handler.hpp"
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace {
 // Restores the process-wide default logger even when a REQUIRE aborts the
@@ -49,12 +46,11 @@ struct logger_restore_guard {
 // argument and warns once, with the ids, only when the scan is stable.
 TEST_CASE("Failed handler instantiation is reported, not swallowed")
 {
-	const std::string name =
-		"bpftime_attach_failures_" + std::to_string(getpid());
-	::shm_remove remover{ std::string(name) };
-	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+	test_managed_shm fixture("bpftime_attach_failures", 1 << 20);
+	auto &segment = fixture.shm;
 	REQUIRE(segment.get_segment_manager() != nullptr);
-	auto *manager = segment.construct<handler_manager>("manager")(segment, 8);
+	auto *manager =
+		shm_construct<handler_manager>(segment, "manager", segment, 8);
 	REQUIRE(manager != nullptr);
 
 	const ebpf_inst code[] = {
@@ -142,11 +138,10 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 // find_instantiated_prog() never hands out an unloaded program.
 TEST_CASE("Failed program load leaves no instantiated program")
 {
-	const std::string name =
-		"bpftime_attach_failed_load_" + std::to_string(getpid());
-	::shm_remove remover{ std::string(name) };
-	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
-	auto *manager = segment.construct<handler_manager>("manager")(segment, 4);
+	test_managed_shm fixture("bpftime_attach_failed_load", 1 << 20);
+	auto &segment = fixture.shm;
+	auto *manager =
+		shm_construct<handler_manager>(segment, "manager", segment, 4);
 	REQUIRE(manager != nullptr);
 
 	const ebpf_inst code[] = {

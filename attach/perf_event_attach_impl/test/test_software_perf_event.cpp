@@ -6,6 +6,9 @@
 #include "common_def.hpp"
 #if defined(__linux__)
 #include <csignal>
+#include <fcntl.h>
+#include <memory>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #endif
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -1385,8 +1388,7 @@ TEST_CASE("Wall-clock per-target rates avoid oversampling the slow target",
 TEST_CASE("Software perf buffers support native shared-memory mmap",
 			"[perf_event][mmap]")
 {
-	using namespace boost::interprocess;
-	test_managed_shm fixture("PerfNativeMapping", 256 * 1024);
+	test_managed_shm fixture("/PerfNativeMapping", 256 * 1024);
 	auto &memory = fixture.shm;
 	const size_t page = getpagesize();
 	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
@@ -1395,12 +1397,18 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	REQUIRE(data != nullptr);
 	REQUIRE(reinterpret_cast<uintptr_t>(data) % page == 0);
 	const auto offset = data - static_cast<uint8_t *>(memory.get_address());
-	shared_memory_object object(open_only, fixture.name.c_str(), read_write);
-	mapped_region alias(object, read_write, offset, 3 * page);
-	auto &header = *static_cast<perf_event_mmap_page *>(alias.get_address());
+	const int fd = shm_open(fixture.name, O_RDWR | O_CLOEXEC, 0);
+	REQUIRE(fd >= 0);
+	void *alias = mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE,
+			   MAP_SHARED, fd, offset);
+	close(fd);
+	REQUIRE(alias != MAP_FAILED);
+	auto unmap = [page](void *p) { munmap(p, 3 * page); };
+	std::unique_ptr<perf_event_mmap_page, decltype(unmap)> header(
+		static_cast<perf_event_mmap_page *>(alias), unmap);
 	buffer.get_header_ref().data_head = 99;
-	REQUIRE(header.data_head == 99);
-	header.data_tail = 77;
+	REQUIRE(header->data_head == 99);
+	header->data_tail = 77;
 	REQUIRE(buffer.get_header_ref().data_tail == 77);
 	data[page] = 0x35;
 	// Once mapped, refusing to grow preserves the live consumer mapping.

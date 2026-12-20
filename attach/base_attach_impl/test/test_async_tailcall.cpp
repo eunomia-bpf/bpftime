@@ -12,13 +12,13 @@
 #include "perf_event_sampler.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <pthread.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -74,14 +74,13 @@ struct shm_fixture {
 		    const char *ssize = "4096")
 	{
 		static std::atomic<uint32_t> seq{ 0 };
-		name = "AsyncTcTest-" + std::to_string(::getpid()) + "-" +
+		name = "/AsyncTcTest-" + std::to_string(::getpid()) + "-" +
 		       std::to_string(seq.fetch_add(1));
-		set_env("BPFTIME_GLOBAL_SHM_NAME", name.c_str());
+		set_env("BPFTIME_GLOBAL_SHM_NAME", name.c_str() + 1);
 		set_env("BPFTIME_ASYNC_EXEC", rules);
 		set_env("BPFTIME_ASYNC_EXEC_QUEUE_SIZE", qsize);
 		set_env("BPFTIME_ASYNC_EXEC_STACK_SIZE", ssize);
 		bpftime_destroy_global_shm();
-		boost::interprocess::shared_memory_object::remove(name.c_str());
 		bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 		runtime_config cfg = construct_runtime_config_from_env();
 		cfg.set_vm_name(DEFAULT_VM_NAME);
@@ -90,7 +89,7 @@ struct shm_fixture {
 	~shm_fixture()
 	{
 		bpftime_destroy_global_shm();
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		shm_unlink(name.c_str());
 		for (auto it = saved.rbegin(); it != saved.rend(); ++it)
 			it->second.first ? ::setenv(it->first.c_str(), it->second.second.c_str(), 1) :
 					   ::unsetenv(it->first.c_str());
