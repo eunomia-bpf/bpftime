@@ -9,7 +9,7 @@
 #include "bpftime_config.hpp"
 #include <array>
 #include <atomic>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include "shm_segment.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +31,6 @@
 namespace bpftime
 {
 
-using boost::interprocess::managed_shared_memory;
 class shm_init_ctx;
 
 namespace detail
@@ -244,9 +243,8 @@ template <shm_safe_type T> class shm_array {
 	shm_array(size_t n, manager *m, Args &&...args) : owner(m), count(n)
 	{
 		if (n)
-			ptr = m->construct<T>(
-				boost::interprocess::anonymous_instance)[n](
-				std::forward<Args>(args)...);
+			ptr = m->make<T>(n, anonymous_instance,
+					 std::forward<Args>(args)...);
 	}
 	shm_array(shm_array &&a) noexcept
 		: owner(a.owner), ptr(std::exchange(a.ptr, nullptr)),

@@ -3,7 +3,6 @@
 #include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 #include <linux/bpf.h>
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -12,7 +11,6 @@
 #include <unistd.h>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace {
 

@@ -6,7 +6,6 @@
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
-#include <boost/interprocess/exceptions.hpp>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 #include "cuda.h"
 #endif
@@ -546,28 +545,18 @@ static void remove_syscall_server_global_shm() noexcept
 }
 
 // 1 = created the segment, 0 = attached to an existing one, negative = error.
-// Narrow Boost-only boundary until boost::interprocess is replaced.
 static int initialize_global_shm_with_ownership()
 {
-	for (const auto mode : { shm_open_type::SHM_CREATE_ONLY,
-				 shm_open_type::SHM_CREATE_OR_OPEN }) {
-		try {
-			bpftime_initialize_global_shm(mode);
-			return mode == shm_open_type::SHM_CREATE_ONLY ? 1 : 0;
-		} catch (const boost::interprocess::interprocess_exception
-				 &error) {
-			if (mode == shm_open_type::SHM_CREATE_ONLY &&
-			    error.get_error_code() ==
-				    boost::interprocess::already_exists_error)
-				continue;
-			SPDLOG_ERROR("Failed to initialize shared memory: {}",
-				     error.what());
-			if (mode == shm_open_type::SHM_CREATE_ONLY)
-				startup_state().unlink_shm();
-			return -EIO;
-		}
+	try {
+		bpftime_initialize_global_shm(
+			shm_open_type::SHM_CREATE_OR_OPEN);
+		return shm_holder.global_shared_memory.get_managed_segment()
+			.created();
+	} catch (const std::exception &error) {
+		SPDLOG_ERROR("Failed to initialize shared memory: {}",
+			     error.what());
+		return -EIO;
 	}
-	return -EIO;
 }
 
 int start_up(syscall_context &ctx)

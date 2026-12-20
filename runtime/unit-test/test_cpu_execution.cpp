@@ -1,3 +1,4 @@
+#include "unit-test/common_def.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
@@ -7,8 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <chrono>
@@ -47,21 +46,7 @@ uint64_t overlap_helper(uint64_t, uint64_t, uint64_t, uint64_t,
 TEST_CASE("BPF executions on one CPU do not block or serialize each other",
 	  "[percpu][execution]")
 {
-	const std::string shm_name =
-		"bpftime_cpu_exec_test_" + std::to_string(getpid());
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	struct cleanup {
-		const std::string &name;
-		~cleanup()
-		{
-			bpftime_destroy_global_shm();
-			boost::interprocess::shared_memory_object::remove(
-				name.c_str());
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ shm_name };
+	test_global_shm session("bpftime_cpu_exec_test");
 
 	const ebpf_inst insns[] = {
 		{ EBPF_OP_CALL, 0, 0, 0, 500 },
@@ -224,15 +209,10 @@ TEST_CASE("Without vCPU slots BPF programs see the real CPU",
 {
 	// A destroyed segment leaves no slots behind, like a process that never
 	// created one or a segment from an older version.
-	const std::string shm_name =
-		"bpftime_no_vcpu_test_" + std::to_string(getpid());
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	REQUIRE(shm_holder.global_shared_memory.has_vcpu_locks());
-	bpftime_destroy_global_shm();
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
+	{
+		test_global_shm session("bpftime_no_vcpu_test");
+		REQUIRE(shm_holder.global_shared_memory.has_vcpu_locks());
+	}
 	REQUIRE_FALSE(shm_holder.global_shared_memory.has_vcpu_locks());
 	REQUIRE(bpftime_enter_bpf_exec());
 	const int cpu = my_sched_getcpu();
@@ -247,19 +227,8 @@ TEST_CASE("Without vCPU slots BPF programs see the real CPU",
 TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
 	  "[percpu][execution]")
 {
-	const std::string shm_name =
-		"bpftime_percpu_bounds_" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	struct cleanup_shm {
-		const std::string &name;
-		~cleanup_shm()
-		{
-			boost::interprocess::shared_memory_object::remove(
-				name.c_str());
-		}
-	} cleanup_shm{ shm_name };
-	boost::interprocess::managed_shared_memory mem(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	test_managed_shm fixture("bpftime_percpu_bounds", 1 << 20);
+	auto &mem = fixture.shm;
 	array_map_impl map(mem, array_map_kind::PER_CPU, sizeof(uint64_t), 4,
 			   0);
 	uint32_t key = 0;
@@ -306,35 +275,19 @@ TEST_CASE("Preempted threads on one physical CPU get distinct slots without scra
 {
 	const int ncpu = std::max<int>(1, sysconf(_SC_NPROCESSORS_ONLN));
 	const int workers = std::min<int>(4, ncpu);
-	const std::string shm_name =
-		"bpftime_vcpu_scratch_" + std::to_string(getpid());
-	const std::string map_shm_name = shm_name + "_map";
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
 	// All workers share one CPU, so all but one borrow other CPUs' slots.
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	boost::interprocess::shared_memory_object::remove(map_shm_name.c_str());
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	struct cleanup {
-		const std::string &name;
-		const std::string &map_name;
-		~cleanup()
-		{
-			g_scratch_map = nullptr;
-			bpftime_destroy_global_shm();
-			boost::interprocess::shared_memory_object::remove(
-				map_name.c_str());
-			boost::interprocess::shared_memory_object::remove(
-				name.c_str());
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ shm_name, map_shm_name };
-
-	boost::interprocess::managed_shared_memory map_mem(
-		boost::interprocess::create_only, map_shm_name.c_str(),
-		2 << 20);
+	test_global_shm session("bpftime_vcpu_scratch");
+	test_managed_shm scratch("bpftime_vcpu_scratch_map", 2 << 20);
+	auto &map_mem = scratch.shm;
 	array_map_impl map(map_mem, array_map_kind::PER_CPU,
 			   64 * sizeof(uint64_t), 1, bpftime_possible_cpus());
 	g_scratch_map = &map;
+	struct reset {
+		~reset()
+		{
+			g_scratch_map = nullptr;
+		}
+	} reset;
 	g_scratch_corruptions = 0;
 	g_scratch_completed = 0;
 
@@ -394,21 +347,7 @@ TEST_CASE("Preempted threads on one physical CPU get distinct slots without scra
 TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	  "[percpu][execution]")
 {
-	const std::string shm_name =
-		"bpftime_vcpu_dead_owner_" + std::to_string(getpid());
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	struct cleanup {
-		const std::string &name;
-		~cleanup()
-		{
-			bpftime_destroy_global_shm();
-			boost::interprocess::shared_memory_object::remove(
-				name.c_str());
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		}
-	} cleanup{ shm_name };
+	test_global_shm session("bpftime_vcpu_dead_owner");
 
 	auto &shm = shm_holder.global_shared_memory;
 	pid_t pid = fork();

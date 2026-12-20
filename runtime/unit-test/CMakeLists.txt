@@ -1,5 +1,3 @@
-find_package(Boost REQUIRED)
-
 # Manual diagnostic: keep optional static-glibc dependencies out of normal CI.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_FRIDA
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
@@ -143,6 +141,6 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 

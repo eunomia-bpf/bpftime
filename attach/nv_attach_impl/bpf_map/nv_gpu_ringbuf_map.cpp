@@ -8,11 +8,10 @@
 using namespace bpftime;
 
 nv_gpu_ringbuf_map_impl::nv_gpu_ringbuf_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
+	bpftime::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, uint64_t thread_count)
-	: data_buffer(memory.get_segment_manager()),
-	  value_size(value_size), max_entries(max_entries),
-	  thread_count(thread_count)
+	: data_buffer(memory.get_segment_manager()), value_size(value_size),
+	  max_entries(max_entries), thread_count(thread_count)
 {
 	entry_size = (value_size + sizeof(uint64_t)) * max_entries +
 		     sizeof(ringbuf_header);

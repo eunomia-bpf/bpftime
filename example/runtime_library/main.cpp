@@ -2,7 +2,6 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
 #include "simple_attach_impl.hpp"
-#include <boost/interprocess/exceptions.hpp>
 #include <cstdlib>
 #include <charconv>
 #include <chrono>
@@ -64,14 +63,8 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 {
 	session s;
 	// Never open or remove an existing session, even on a name collision.
-	s.owns_shm = true; // Also clean up if registry allocation throws.
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	} catch (const boost::interprocess::interprocess_exception &error) {
-		if (error.get_error_code() == boost::interprocess::already_exists_error)
-			s.owns_shm = false; // An existing segment belongs to someone else.
-		throw;
-	}
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	s.owns_shm = true;
 	runtime_config config;
 	config.set_vm_name("ubpf");
 	config.jit_enabled = jit;

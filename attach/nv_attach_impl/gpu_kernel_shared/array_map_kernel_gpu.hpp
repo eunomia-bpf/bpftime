@@ -6,7 +6,6 @@
 #ifndef _BPFTIME_KERNEL_GPU_MAP_HPP
 #define _BPFTIME_KERNEL_GPU_MAP_HPP
 #include <bpf_map/map_common_def.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
 #include "cuda.h"
 
 namespace bpftime
@@ -28,9 +27,9 @@ class array_map_kernel_gpu_impl {
 
     public:
 	const static bool should_lock = false;
-	array_map_kernel_gpu_impl(
-		boost::interprocess::managed_shared_memory &memory, int km_id,
-		uint32_t value_size, uint32_t max_entries);
+	array_map_kernel_gpu_impl(bpftime::managed_shared_memory &memory,
+				  int km_id, uint32_t value_size,
+				  uint32_t max_entries);
 	~array_map_kernel_gpu_impl();
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);

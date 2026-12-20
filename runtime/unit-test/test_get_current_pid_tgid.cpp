@@ -87,7 +87,7 @@ TEST_CASE("bpf_get_current_pid_tgid reports the calling process after fork")
 }
 
 #if __linux__
-#include <boost/scope_exit.hpp>
+#include <memory>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -103,7 +103,8 @@ TEST_CASE("PID namespace identity translates on cache fill and refreshes on fork
 	char dir[] = "/tmp/bpftime-nspid-XXXXXX";
 	REQUIRE(mkdtemp(dir) != nullptr);
 	const std::filesystem::path root(dir);
-	BOOST_SCOPE_EXIT_ALL(=) { std::filesystem::remove_all(root); };
+	auto remove = [](char *path) { std::filesystem::remove_all(path); };
+	std::unique_ptr<char, decltype(remove)> cleanup(dir);
 	std::filesystem::create_directory(root / "self");
 	std::filesystem::create_directory(root / "thread-self");
 	{

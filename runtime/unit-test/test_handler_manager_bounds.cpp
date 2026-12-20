@@ -3,59 +3,27 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#include "unit-test/common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
 
 #include "bpftime_shm_internal.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/handler_manager.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <variant>
 #include <string>
 #include <vector>
-
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace
 {
 constexpr size_t TEST_FD_COUNT = 128;
 
-struct env_var_guard {
-	const char *name;
-	std::string old_value;
-	bool had_value;
-
-	explicit env_var_guard(const char *env_name)
-		: name(env_name), old_value(), had_value(getenv(env_name) !=
-							   nullptr)
-	{
-		if (had_value) {
-			old_value = getenv(env_name);
-		}
-	}
-
-	void set(const std::string &value)
-	{
-		setenv(name, value.c_str(), 1);
-	}
-
-	~env_var_guard()
-	{
-		if (had_value) {
-			setenv(name, old_value.c_str(), 1);
-		} else {
-			unsetenv(name);
-		}
-	}
-};
 } // namespace
 
 TEST_CASE("handler_manager rejects out-of-range fds without corrupting shm")
 {
-	const char *seg_name = "bpftime_handler_bounds_test_shm";
-	shared_memory_object::remove(seg_name);
-	managed_shared_memory segment(create_only, seg_name, 1 << 20);
+	test_managed_shm fixture("bpftime_handler_bounds_test_shm", 1 << 20);
+	auto &segment = fixture.shm;
 	handler_manager manager(segment, TEST_FD_COUNT);
 
 	REQUIRE(manager.set_handler(0, bpf_link_handler(0, 0), segment) == 0);
@@ -83,8 +51,6 @@ TEST_CASE("handler_manager rejects out-of-range fds without corrupting shm")
 	REQUIRE(std::holds_alternative<unused_handler>(
 		manager[static_cast<int>(TEST_FD_COUNT)]));
 	REQUIRE(std::holds_alternative<unused_handler>(manager[-1]));
-
-	shared_memory_object::remove(seg_name);
 }
 
 TEST_CASE("standalone handle allocation stops at the handler table bound")
@@ -95,13 +61,7 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 	shm_name_guard.set(seg_name);
 	max_fd_guard.set(std::to_string(TEST_FD_COUNT));
 
-	struct shm_remove_guard {
-		const char *name;
-		~shm_remove_guard()
-		{
-			shared_memory_object::remove(name);
-		}
-	} remove_guard{ seg_name };
+	shm_remove remove_guard{ seg_name };
 	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	// Filling the pool with slots must not open any OS descriptors.

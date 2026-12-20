@@ -43,8 +43,7 @@ if(NOT MSVC)
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
       bpftime_perf_event_attach_impl
-      # bpftime_kernel_user_map_impl keeps exceptions: its moved Boost
-      # interprocess map storage was built that way inside runtime/.
+      # Kernel-user map construction catches allocation failures.
       bpftime_syscall_trace_attach_impl
       bpftime_text_segment_transformer
       bpftime_nv_attach_impl

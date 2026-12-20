@@ -22,17 +22,15 @@ constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
 constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler_v2";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
 // The "_v2" suffix marks the lock-free atomic slot layout. A segment left
-// behind by the previous boost::interprocess::set build stores different
+// behind by the previous tree-based build stores different
 // objects under the old names, so the v2 names resolve to null and PID
 // bookkeeping fails open instead of interpreting foreign memory as slots.
 constexpr const char *DEFAULT_ALIVE_AGENT_PIDS_NAME = "bpftime_alive_agent_pids_v2";
 constexpr const char *DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME = "bpftime_alive_syscall_server_pids_v2";
-inline const char *get_global_shm_name() { return get_agent_bootstrap_config().global_shm_name; }
-struct shm_remove {
-	shm_remove() : shm_remove(get_global_shm_name()) {}
-	explicit shm_remove(const char *name) { boost::interprocess::shared_memory_object::remove(name); }
-	~shm_remove() { SPDLOG_INFO("Destroy shm {}", get_global_shm_name()); boost::interprocess::shared_memory_object::remove(get_global_shm_name()); }
-};
+inline const char *get_global_shm_name()
+{
+	return get_agent_bootstrap_config().global_shm_name;
+}
 using handler_variant = std::variant<unused_handler, bpf_map_handler, bpf_link_handler,
 				     bpf_prog_handler, bpf_perf_event_handler>;
 static_assert(shm_safe_type<handler_variant>);
@@ -83,8 +81,17 @@ class handler_manager {
 		handlers[fd] = std::move(handler);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
 			int rc;
-			try { rc = m->map_init(memory); }
-			catch (const boost::interprocess::bad_alloc &) { handlers[fd] = unused_handler(); bpftime_rs_handler_table_clear(table.get(), capacity(), fd); throw; }
+			try {
+				rc = m->map_init(memory);
+			} catch (const std::bad_alloc &) {
+				// The payload may have succeeded before its
+				// refcount failed.
+				m->map_free(memory);
+				handlers[fd] = unused_handler();
+				bpftime_rs_handler_table_clear(table.get(),
+							       capacity(), fd);
+				throw;
+			}
 			if (rc != 0) {
 				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc);
 				handlers[fd] = unused_handler();

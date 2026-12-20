@@ -15,9 +15,9 @@
 namespace bpftime
 {
 
-bpf_perf_event_handler::bpf_perf_event_handler(
-	int type, const char *attach_arg,
-	boost::interprocess::managed_shared_memory &mem, int long_name_idx)
+bpf_perf_event_handler::bpf_perf_event_handler(int type, const char *attach_arg,
+					       managed_shared_memory &mem,
+					       int long_name_idx)
 	: type(type),
 	  data(custom_perf_event_data{ .long_name_idx = long_name_idx })
 {
@@ -31,9 +31,11 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 }
 
 // attach to replace or filter self define types
-bpf_perf_event_handler::bpf_perf_event_handler(
-	bpf_event_type type, uint64_t offset, int pid, const char *module_name,
-	boost::interprocess::managed_shared_memory &mem, bool default_enabled)
+bpf_perf_event_handler::bpf_perf_event_handler(bpf_event_type type,
+					       uint64_t offset, int pid,
+					       const char *module_name,
+					       managed_shared_memory &mem,
+					       bool default_enabled)
 	: type((int)type), enabled(default_enabled),
 	  data(uprobe_perf_event_data{ .offset = offset, .pid = pid })
 {
@@ -42,9 +44,11 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 }
 
 // create uprobe/uretprobe with new perf event attr
-bpf_perf_event_handler::bpf_perf_event_handler(
-	bool is_retprobe, uint64_t offset, int pid, const char *module_name,
-	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem)
+bpf_perf_event_handler::bpf_perf_event_handler(bool is_retprobe,
+					       uint64_t offset, int pid,
+					       const char *module_name,
+					       size_t ref_ctr_off,
+					       managed_shared_memory &mem)
 	: bpf_perf_event_handler(is_retprobe ?
 					 bpf_event_type::BPF_TYPE_URETPROBE :
 					 bpf_event_type::BPF_TYPE_UPROBE,
@@ -56,10 +60,11 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 		module_name, offset);
 }
 
-bpf_perf_event_handler::bpf_perf_event_handler(
-	bool is_retprobe, uint64_t addr, const char *func_name,
-	size_t ref_ctr_off, boost::interprocess::managed_shared_memory &mem,
-	int long_name_idx)
+bpf_perf_event_handler::bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
+					       const char *func_name,
+					       size_t ref_ctr_off,
+					       managed_shared_memory &mem,
+					       int long_name_idx)
 	: type((int)(is_retprobe ? bpf_event_type::BPF_TYPE_KRETPROBE :
 				   bpf_event_type::BPF_TYPE_KPROBE)),
 	  data(kprobe_perf_event_data{ .addr = addr,
@@ -75,18 +80,17 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 		func_name, addr);
 }
 // create tracepoint
-bpf_perf_event_handler::bpf_perf_event_handler(
-	int pid, int32_t tracepoint_id,
-	boost::interprocess::managed_shared_memory &mem)
+bpf_perf_event_handler::bpf_perf_event_handler(int pid, int32_t tracepoint_id,
+					       managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_TRACEPOINT),
 	  data(tracepoint_perf_event_data{ .pid = pid,
 					   .tracepoint_id = tracepoint_id })
 {
 }
 
-bpf_perf_event_handler::bpf_perf_event_handler(
-	int cpu, int32_t sample_type, int64_t config,
-	boost::interprocess::managed_shared_memory &mem)
+bpf_perf_event_handler::bpf_perf_event_handler(int cpu, int32_t sample_type,
+					       int64_t config,
+					       managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_SOFTWARE),
 	  data(std::in_place_type<shm_array<software_perf_event_data>>, 1,
 	       mem.get_segment_manager(), cpu, config, sample_type, mem)
@@ -146,9 +150,9 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 	return raw;
 }
 
-software_perf_event_data::software_perf_event_data(
-	int cpu, int64_t config, int32_t sample_type,
-	boost::interprocess::managed_shared_memory &memory)
+software_perf_event_data::software_perf_event_data(int cpu, int64_t config,
+						   int32_t sample_type,
+						   managed_shared_memory &memory)
 	: cpu(cpu), config(config), sample_type(sample_type),
 	  pagesize(getpagesize()),
 	  consumer_buffer(pagesize, memory.get_segment_manager())

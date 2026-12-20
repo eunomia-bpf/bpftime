@@ -18,7 +18,7 @@ namespace bpftime
 {
 namespace cuda
 {
-// The old 1<<30 value makes the shared segment too large for Boost IPC.
+// The old 1<<30 value makes the shared segment too large for shared memory.
 #ifndef BPFTIME_GPU_HELPER_MAX_BUF
 // Upper bound for key/value staging buffers used by the GPU->host helper
 // bridge. This is a layout-affecting constant: if you change it, you must
