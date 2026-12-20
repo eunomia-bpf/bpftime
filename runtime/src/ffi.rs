@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
-use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::helpers::{self, PoisonNotify, ProbeRead}};
+use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::{self, helpers::{self, PoisonNotify, ProbeRead}}};
 use core::ffi::c_void;
 
 #[repr(C)]
