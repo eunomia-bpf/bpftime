@@ -237,7 +237,6 @@ class bpf_map_handler {
 	void map_free(managed_shared_memory &memory) const;
 	int map_init(managed_shared_memory &memory);
 	uint32_t get_userspace_value_size() const;
-	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
 	std::shared_ptr<hash_map_impl>
 	retain_hash_map(managed_shared_memory &memory) const;

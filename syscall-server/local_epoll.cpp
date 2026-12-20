@@ -109,9 +109,8 @@ int find_ringbuf_alias(const bpftime_shm &shm, int exclude_fd,
 	const size_t n = mgr ? mgr->size() : 0;
 	for (size_t j = 0; j < n; ++j) {
 		const int cand = static_cast<int>(j);
-		if (cand != exclude_fd && shm.is_ringbuf_map_fd(cand) &&
-		    shm.try_get_ringbuf_map_impl(cand).value_or(nullptr) ==
-			    impl)
+		if (cand != exclude_fd &&
+		    shm.try_get_ringbuf_map_impl(cand) == impl)
 			return cand;
 	}
 	return -1;
@@ -178,7 +177,7 @@ int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 				    epoll_data_t extra_data)
 {
 	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.try_get_ringbuf_map_impl(ringbuf_fd).value_or(nullptr)) {
+	if (!shm.try_get_ringbuf_map_impl(ringbuf_fd)) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -220,14 +219,13 @@ void bpftime_local_epoll_on_fd_close(int fd)
 	}
 	if (g_local_epoll.entry_count == 0)
 		return;
-	const bool is_rb = shm.is_ringbuf_map_fd(fd);
-	if (!is_rb && !shm.is_software_perf_event_handler_fd(fd))
+	const bool is_rb = bpftime_is_ringbuf_map(fd);
+	if (!is_rb && !bpftime_is_software_perf_event(fd))
 		return;
 	int alias = -1;
 	bool searched = false;
 	ringbuf_map_impl *impl =
-		is_rb ? shm.try_get_ringbuf_map_impl(fd).value_or(nullptr) :
-			nullptr;
+		is_rb ? shm.try_get_ringbuf_map_impl(fd) : nullptr;
 	for (size_t i = 0; i < g_local_epoll.entry_count;) {
 		auto &e = g_local_epoll.entries[i];
 		if (e.fd != fd) {
@@ -305,10 +303,8 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 				continue;
 			bool ready = false;
 			if (p.is_ringbuf) {
-				if (auto impl = shm.try_get_ringbuf_map_impl(
-					    p.fd);
-				    impl.value_or(nullptr) != nullptr) {
-					auto *r = impl.value();
+				if (auto *r = shm.try_get_ringbuf_map_impl(
+					    p.fd)) {
 					ready = bpftime_rs_ringbuf_has_data(
 							r->data.get(),
 							r->consumer_pos.get(),

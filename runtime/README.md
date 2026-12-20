@@ -27,6 +27,13 @@ reinterpret an incompatible segment.
 
 ### Module layout and C ABI
 
+Use `runtime/include/bpftime_shm.h` from C11 for SHM lifecycle, map, program,
+link and probe operations. Initialize `bpftime_map_attr` with designated
+fields and set `gpu_thread_count` to 1024 to match the C++ GPU default.
+Register external map callbacks in each process with `bpftime_register_map_ops`.
+The C++ compatibility header `bpftime_shm.hpp` also exposes backend hooks and
+raw buffer access for existing callers.
+
 Paths below are relative to the repository root.
 
 | Path | Responsibility |

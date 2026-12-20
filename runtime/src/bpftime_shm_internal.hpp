@@ -441,11 +441,9 @@ class bpftime_shm {
 				static_cast<int>(async_tail_call_ring->capacity) : 0);
 	}
 	bool has_async_tail_call_ring() const noexcept { return async_tail_call_ring != nullptr; }
-	bpftime_async_tail_call_ring *get_async_tail_call_ring() noexcept { return async_tail_call_ring; }
-	void bump_async_prog_array_gen() noexcept
+	bpftime_async_tail_call_ring *get_async_tail_call_ring() noexcept
 	{
-		if (async_tail_call_ring)
-			async_tail_call_ring->prog_array_gen.fetch_add(1, std::memory_order_release);
+		return async_tail_call_ring;
 	}
 	uint8_t compute_prog_async_flags(const bpftime_prog &prog) const noexcept;
 	// The CPU's own slot first; if a preempted holder still has it, the
@@ -479,20 +477,30 @@ class bpftime_shm {
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 
+	const bpf_map_handler *find_map_handler(int fd,
+						bpf_map_type type) const;
+	const bpf_perf_event_handler *software_event(int fd) const;
+	int set_perf_event_enabled(int fd, bool enabled) const;
+
     private:
 	template <typename T> const T *find_handler(int fd) const;
 	template <typename T> const T *live_handler(int fd) const;
 	void clear_map_slot(int slot);
-	const bpf_perf_event_handler *software_event(int fd) const;
-	int set_perf_event_enabled(int fd, bool enabled) const;
 	template <typename T> int install(int fd, auto &&...args);
 	int install_named_event(int fd, const char *name, size_t inline_cap,
 				auto... args);
-
-	// Returns the map handler when `fd` holds a map of `type`, otherwise
-	// nullptr. Backs the typed is_*_map_fd and try_get_*_impl accessors.
-	const bpf_map_handler *find_map_handler(int fd,
-						 bpf_map_type type) const;
+	friend int ::bpftime_link_create(int, bpf_link_create_args *);
+	friend int ::bpftime_maps_dup(int, int);
+	friend int ::bpftime_is_map_referenced_by_prog(int);
+	friend int ::bpftime_tracepoint_create(int, int, int32_t);
+	friend int ::bpftime_add_software_perf_event_at(int, int, int32_t,
+							int64_t);
+	friend int ::bpftime_add_ureplace_or_override(int, int, const char *,
+						      uint64_t, bool);
+	friend int ::bpftime_add_custom_perf_event(int, const char *);
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+	friend int ::bpftime_rocm_attach_create(int, const char *, bool);
+#endif
 	void init_async_tail_call();
 
 	// Roll back a partially installed handler slot after a segment
@@ -532,36 +540,16 @@ public:
 	// Release a slot that never received a handler: close its reserved
 	// descriptor in syscall-server mode, otherwise a no-op.
 	void release_unused_slot(int fd);
-	bool is_ringbuf_map_fd(int fd) const;
-	bool is_array_map_fd(int fd) const;
-
-	bool is_shared_perf_event_array_map_fd(int fd) const;
 	bool is_perf_event_handler_fd(int fd) const;
-	bool is_software_perf_event_handler_fd(int fd) const
-	{
-		return software_event(fd) != nullptr;
-	}
-
-	std::optional<ringbuf_map_impl *>
-	try_get_ringbuf_map_impl(int fd) const;
-
-	std::optional<array_map_impl *> try_get_array_map_impl(int fd) const;
+	ringbuf_map_impl *try_get_ringbuf_map_impl(int fd) const;
 	bool is_prog_fd(int fd) const;
-	// Whether a loaded program references map `fd` through an LDDW map
-	// pseudo instruction (BPF_PSEUDO_MAP_FD or BPF_PSEUDO_MAP_VALUE).
-	bool is_map_referenced_by_prog(int fd) const;
-	bool is_prog_array_map_fd(int fd) const;
 
 	// handle bpf commands to load a bpf program
 	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			 const char *prog_name, int prog_type);
 
-	// add a bpf link fd
-	int add_bpf_link(int fd, struct bpf_link_create_args *args);
-
 	// create a bpf map fd
 	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
-	int dup_bpf_map(int oldfd, int newfd);
 
 	const void *bpf_map_lookup_elem(int fd, const void *key,
 					bool from_syscall) const;
@@ -587,29 +575,11 @@ public:
 	// Create an kprobe
 	int add_kprobe(int fd, const char *func_name, uint64_t addr,
 		       bool retprobe, size_t ref_ctr_off);
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-	int add_rocm_attach(int fd, const char *func_name, bool retprobe);
-#endif
-	// create a tracepoint fd
-	int add_tracepoint(int fd, int pid, int32_t tracepoint_id);
-	int add_software_perf_event(int fd, int cpu, int32_t sample_type,
-				    int64_t config);
-	int configure_software_perf_event(int fd,
-					  uint64_t sample_period_or_freq,
-					  bool is_freq, int target_pid,
-					  bool initially_enabled);
-
-	// add replace function fd
-	int add_uprobe_override(int fd, int pid, const char *name,
-				uint64_t offset, bool is_replace);
-
 	// Attach a link to perf_fd. fd < 0 allocates a standalone slot;
 	// fd >= 0 installs at the caller-reserved slot (syscall server).
 	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 			       std::optional<uint64_t> cookie = {});
 
-	int perf_event_enable(int fd) const { return set_perf_event_enabled(fd, true); }
-	int perf_event_disable(int fd) const { return set_perf_event_enabled(fd, false); }
 	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.
 	// The fake fd should be closed by the caller.
@@ -623,11 +593,6 @@ public:
 
 	const handler_manager *get_manager() const { return manager; }
 
-	std::optional<void *>
-	get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
-					   int *err_out = nullptr) const;
-
-	int add_custom_perf_event(int type, const char *attach_argument);
 	bpftime::shm_open_type get_open_type() const
 	{
 		return open_type;

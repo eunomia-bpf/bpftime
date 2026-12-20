@@ -393,14 +393,6 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 	return result;
 }
 
-std::optional<ringbuf_map_impl *>
-bpf_map_handler::try_get_ringbuf_map_impl() const
-{
-	if (type != BPF_MAP_TYPE_RINGBUF)
-		return {};
-	return static_cast<ringbuf_map_impl *>(map_impl_ptr.get());
-}
-
 std::optional<array_map_impl *> bpf_map_handler::try_get_array_map_impl() const
 {
 	if (type != BPF_MAP_TYPE_ARRAY)
@@ -870,8 +862,8 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 {
-	if (map_type < 0 || map_type >= (int)BPF_MAP_TYPE_MAX) {
-		SPDLOG_ERROR("Invalid map type: {}", map_type);
+	if (!ops || map_type < 0 || map_type >= (int)BPF_MAP_TYPE_MAX) {
+		SPDLOG_ERROR("Invalid map registration for type {}", map_type);
 		return -1;
 	}
 	global_map_ops_table[map_type] = *ops;
@@ -946,3 +938,9 @@ long bpf_map_handler::read_elem(void *value, bool pop, bool from_syscall) const
 		"queue_stack_map");
 }
 } // namespace bpftime
+
+// Keep the original C++ registration symbol for existing clients.
+extern "C" int bpftime_register_map_ops(int type, bpftime::bpftime_map_ops *ops)
+{
+	return bpftime::bpftime_register_map_ops(type, ops);
+}

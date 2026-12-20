@@ -56,7 +56,7 @@ template <class... T> constexpr bool shm_unsafe<std::weak_ptr<T...>> = true;
 template <> inline constexpr bool shm_unsafe<std::mutex> = true;
 template <> inline constexpr bool shm_unsafe<std::recursive_mutex> = true;
 
-template <typename T> struct is_shm_safe_impl;
+template <class T> constexpr bool shm_safe();
 
 struct shm_any_field {
 	template <typename U> operator U() const noexcept;
@@ -64,32 +64,16 @@ struct shm_any_field {
 
 struct shm_safe_field {
 	template <typename U>
-	requires(is_shm_safe_impl<U>::value)
-	operator U() const noexcept;
+	requires(shm_safe<U>()) operator U() const noexcept;
 };
 
-template <typename T, std::size_t... I>
-constexpr bool can_brace_any(std::index_sequence<I...>) noexcept
+template <class T, class Field, std::size_t... I>
+constexpr bool can_brace(std::index_sequence<I...>) noexcept
 {
-	return requires { T{ (static_cast<void>(I), shm_any_field{})... }; };
-}
-
-template <typename T, std::size_t... I>
-constexpr bool can_brace_safe(std::index_sequence<I...>) noexcept
-{
-	return requires { T{ (static_cast<void>(I), shm_safe_field{})... }; };
-}
-
-template <typename T, std::size_t N = 8>
-constexpr bool small_aggregate_shm_safe() noexcept
-{
-	if constexpr (N == 0) {
-		return true;
-	} else if constexpr (can_brace_any<T>(std::make_index_sequence<N>{})) {
-		return can_brace_safe<T>(std::make_index_sequence<N>{});
-	} else {
-		return small_aggregate_shm_safe<T, N - 1>();
-	}
+	return requires
+	{
+		T{ (static_cast<void>(I), Field{})... };
+	};
 }
 
 // Inspects small plain aggregates (up to 8 flattened fields) and rejects any
@@ -97,55 +81,43 @@ constexpr bool small_aggregate_shm_safe() noexcept
 // Non-aggregate classes with private members cannot be reflected in C++20;
 // they are covered by the top-level polymorphism/pointer/STL checks and the
 // non-copyable shm_init_ctx constructor discipline.
-template <typename T> constexpr bool aggregate_shm_safe() noexcept
+template <class T, std::size_t N = 9>
+constexpr bool aggregate_shm_safe() noexcept
 {
 	if constexpr (!std::is_aggregate_v<T> || std::is_union_v<T> ||
-		      !std::is_copy_constructible_v<T>) {
+		      !std::is_copy_constructible_v<T>)
 		return true;
-	} else if constexpr (!std::is_default_constructible_v<T>) {
+	else if constexpr (!std::is_default_constructible_v<T>)
 		return false;
-	} else if constexpr (can_brace_any<T>(std::make_index_sequence<9>{})) {
+	else if constexpr (N == 0)
 		return true;
-	} else {
-		return small_aggregate_shm_safe<T>();
-	}
+	else if constexpr (can_brace<T, shm_any_field>(
+				   std::make_index_sequence<N>{}))
+		return N == 9 || can_brace<T, shm_safe_field>(
+					 std::make_index_sequence<N>{});
+	else
+		return aggregate_shm_safe<T, N - 1>();
 }
 
-template <typename T> struct is_shm_safe_compound : std::true_type {};
+template <class T> constexpr bool shm_fields_safe = aggregate_shm_safe<T>();
+template <class T>
+constexpr bool shm_fields_safe<std::optional<T>> = shm_safe<T>();
+template <class A, class B>
+constexpr bool
+	shm_fields_safe<std::pair<A, B>> = shm_safe<A>() && shm_safe<B>();
+template <class... T>
+constexpr bool shm_fields_safe<std::tuple<T...>> = (shm_safe<T>() && ...);
+template <class... T>
+constexpr bool shm_fields_safe<std::variant<T...>> = (shm_safe<T>() && ...);
 
-template <typename E>
-struct is_shm_safe_compound<std::optional<E>> : is_shm_safe_impl<E> {};
-
-template <typename A, typename B>
-struct is_shm_safe_compound<std::pair<A, B>>
-	: std::bool_constant<is_shm_safe_impl<A>::value &&
-			     is_shm_safe_impl<B>::value> {};
-
-template <typename... Es>
-struct is_shm_safe_compound<std::tuple<Es...>>
-	: std::bool_constant<(is_shm_safe_impl<Es>::value && ...)> {};
-
-template <typename... Es>
-struct is_shm_safe_compound<std::variant<Es...>>
-	: std::bool_constant<(is_shm_safe_impl<Es>::value && ...)> {};
-
-template <typename T> struct is_shm_safe_unqualified {
-	static constexpr bool value =
-		!std::is_pointer_v<T> && !std::is_member_pointer_v<T> &&
-		!std::is_reference_v<T> && !std::is_polymorphic_v<T> &&
-		!std::is_same_v<T, shm_init_ctx> && !shm_unsafe<T> &&
-		is_shm_safe_compound<T>::value && aggregate_shm_safe<T>();
-};
-
-template <typename E, std::size_t N> struct is_shm_safe_unqualified<E[N]> {
-	static constexpr bool value = is_shm_safe_impl<E>::value;
-};
-
-template <typename T> struct is_shm_safe_impl {
-	static constexpr bool value =
-		!std::is_pointer_v<T> && !std::is_reference_v<T> &&
-		is_shm_safe_unqualified<std::remove_cv_t<T>>::value;
-};
+template <class T> constexpr bool shm_safe()
+{
+	using U = std::remove_cv_t<std::remove_all_extents_t<T>>;
+	return !std::is_pointer_v<U> && !std::is_member_pointer_v<U> &&
+	       !std::is_reference_v<U> && !std::is_polymorphic_v<U> &&
+	       !std::is_same_v<U, shm_init_ctx> && !shm_unsafe<U> &&
+	       shm_fields_safe<U>;
+}
 
 } // namespace detail
 
@@ -153,21 +125,20 @@ template <typename T> struct is_shm_safe_impl {
 // rejects virtual tables (vptr), raw/member pointers, references, shm_init_ctx,
 // and process-local STL heap containers or std::mutex instances.
 template <typename T>
-concept shm_safe_type = detail::is_shm_safe_impl<T>::value;
+concept shm_safe_type = detail::shm_safe<T>();
 
-template <shm_safe_type T, typename Memory, typename NameOrTag,
-	  typename... Args>
-T *shm_construct(Memory &memory, const NameOrTag &name_or_tag, Args &&...args)
+template <shm_safe_type T, class... Args>
+T *shm_construct(managed_shared_memory &memory, const char *name,
+		 Args &&...args)
 {
-	return memory.template construct<T>(name_or_tag)(
-		std::forward<Args>(args)...);
+	return memory.construct<T>(name)(std::forward<Args>(args)...);
 }
 
-template <shm_safe_type T, typename Memory, typename... Args>
-T *shm_find_or_construct(Memory &memory, const char *name, Args &&...args)
+template <shm_safe_type T, class... Args>
+T *shm_find_or_construct(managed_shared_memory &memory, const char *name,
+			 Args &&...args)
 {
-	return memory.template find_or_construct<T>(name)(
-		std::forward<Args>(args)...);
+	return memory.find_or_construct<T>(name)(std::forward<Args>(args)...);
 }
 
 // Non-copyable, non-storable construction context passed to SHM object
@@ -350,8 +321,8 @@ class process_local_slot_table {
 	Payload *get_or_init(shm_map_slot idx, uint32_t expected_ident,
 			     InitFn &&init_fn, int *err_out = nullptr) noexcept
 	{
-		static_assert(std::is_nothrow_invocable_r_v<int, InitFn,
-							     Payload &>);
+		static_assert(
+			std::is_nothrow_invocable_r_v<int, InitFn, Payload &>);
 		auto fail = [err_out](int rc) noexcept -> Payload * {
 			if (err_out)
 				*err_out = rc;
@@ -360,22 +331,16 @@ class process_local_slot_table {
 		if (idx >= Capacity) [[unlikely]]
 			return fail(-ENOSPC);
 		slot &s = slots_[idx];
-		const uint32_t state =
-			s.state.load(std::memory_order_acquire);
-		if (state == kReady) [[likely]]
+		auto state = s.state.load(std::memory_order_acquire);
+		// On failure the exchange refreshes state with the winner.
+		if (state != kEmpty ||
+		    !s.state.compare_exchange_strong(
+			    state, kBusy, std::memory_order_acq_rel,
+			    std::memory_order_acquire)) {
+			if (state != kReady)
+				return fail(-EBUSY);
 			return s.ident == expected_ident ? &s.payload :
 							   fail(-ESTALE);
-		if (state == kBusy) [[unlikely]]
-			return fail(-EBUSY);
-		uint32_t expected = kEmpty;
-		if (!s.state.compare_exchange_strong(
-			    expected, kBusy, std::memory_order_acq_rel,
-			    std::memory_order_acquire)) {
-			if (expected == kReady)
-				return s.ident == expected_ident ?
-					       &s.payload :
-					       fail(-ESTALE);
-			return fail(-EBUSY);
 		}
 		Payload tmp{};
 		if (const int rc = init_fn(tmp); rc != 0) {
@@ -391,8 +356,8 @@ class process_local_slot_table {
 	template <typename CleanupFn>
 	void evict(shm_map_slot idx, CleanupFn &&cleanup_fn) noexcept
 	{
-		static_assert(std::is_nothrow_invocable_v<CleanupFn,
-							   Payload &>);
+		static_assert(
+			std::is_nothrow_invocable_v<CleanupFn, Payload &>);
 		if (idx >= Capacity)
 			return;
 		slot &s = slots_[idx];

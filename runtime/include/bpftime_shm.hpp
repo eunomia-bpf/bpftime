@@ -5,39 +5,18 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
+#include "bpftime_shm.h"
 #if __linux__
 #include <linux/types.h>
 #elif __APPLE__
 #include "bpftime_epoll.h"
 #endif
 
-struct ebpf_inst;
-
 namespace bpftime
 {
 
 class managed_shared_memory;
-struct bpf_map_attr {
-	int type = 0;
-	uint32_t key_size = 0;
-	uint32_t value_size = 0;
-	uint32_t max_ents = 0;
-	uint64_t flags = 0;
-	uint32_t ifindex = 0;
-	uint32_t btf_vmlinux_value_type_id = 0;
-	uint32_t btf_id = 0;
-	uint32_t btf_key_type_id = 0;
-	uint32_t btf_value_type_id = 0;
-	uint64_t map_extra = 0;
-
-	// additional fields for bpftime only
-	uint32_t kernel_bpf_map_id = 0;
-	// Default maximum GPU "thread" count used when sizing GPU maps.
-	// A smaller default keeps shared memory usage reasonable; users can
-	// override via BPFTIME_MAP_GPU_THREAD_COUNT when needed.
-	uint64_t gpu_thread_count = 1024;
-};
-
 enum class bpf_event_type {
 	PERF_TYPE_SOFTWARE = 1,
 	PERF_TYPE_TRACEPOINT = 2,
@@ -103,14 +82,6 @@ enum class bpf_map_type {
 	BPF_MAP_TYPE_MAX = 2048,
 };
 
-enum class shm_open_type {
-	SHM_REMOVE_AND_CREATE,
-	SHM_OPEN_ONLY,
-	SHM_NO_CREATE,
-	SHM_CREATE_OR_OPEN,
-	SHM_CREATE_ONLY,
-};
-
 // Only program types named by the runtime and its callers. Program creation
 // accepts the full kernel type ID as an int.
 enum class bpf_prog_type {
@@ -124,34 +95,6 @@ struct runtime_config;
 // Read the server's configuration after shared memory initialization.
 const runtime_config &bpftime_get_runtime_config();
 void bpftime_set_runtime_config(runtime_config &&cfg);
-
-// Map ops for register external map types and operations
-//
-// The map ops will be store in each process, it's not in global shared memory
-// Once the map operates on non-builtin map type, it will find the map ops
-// in the map ops table and call the corresponding functions.
-struct bpftime_map_ops {
-	// initialize the map
-	int (*alloc_map)(int id, const char *name, bpf_map_attr attr);
-	// free the map
-	void (*map_free)(int id);
-	// lookup the elem
-	void *(*elem_lookup)(int id, const void *key, bool from_syscall);
-	// update the elem
-	long (*elem_update)(int id, const void *key, const void *value,
-			    uint64_t flags, bool from_syscall);
-	// delete the elem
-	long (*elem_delete)(int id, const void *key, bool from_syscall);
-	// get the next key
-	int (*map_get_next_key)(int id, const void *key, void *next_key,
-				bool from_syscall);
-};
-
-// register new map ops
-//
-// External map ops needs the syscall-server is running with the map ops
-// enabled.
-int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
 
 // Fixed inline name capacities keep every handler relocatable and hold the
 // 6144-slot table at its base 216-byte/slot footprint. Longer kprobe/attach
@@ -169,11 +112,7 @@ constexpr std::size_t BPFTIME_LONG_NAME_SLOTS = 32;
 // NUL-terminated length; nullptr is empty.
 constexpr std::size_t shm_name_length(const char *src) noexcept
 {
-	std::size_t len = 0;
-	if (src)
-		while (src[len])
-			++len;
-	return len;
+	return src ? std::string_view(src).size() : 0;
 }
 
 // Bounded NUL-terminated copy; -ENAMETOOLONG leaves the destination untouched.
@@ -183,7 +122,7 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 	const std::size_t len = shm_name_length(src);
 	if (len >= N)
 		return -ENAMETOOLONG;
-	std::memcpy(dst, src, len + 1);
+	std::memcpy(dst, src ? src : "", len + 1);
 	return 0;
 }
 
@@ -227,20 +166,6 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 } // namespace bpftime
 
 extern "C" {
-// initialize the global shared memory for store bpf progs and maps
-void bpftime_initialize_global_shm(bpftime::shm_open_type type);
-// destroy the global shared memory data structure
-//
-// Note: this will NO remove the global shared memory from system
-// 	 use bpftime_remove_global_shm() to remove the global shared memory
-void bpftime_destroy_global_shm();
-// remove the global shared memory from system
-void bpftime_remove_global_shm();
-// true while the global SHM segment is constructed/mapped; backed by an
-// ordinary .bss flag, so it stays readable during process teardown after the
-// segment itself has been unmapped. Used to make atexit cleanup teardown-safe.
-bool bpftime_global_shm_is_initialized();
-
 // Cached byte offset of the thread-pointer slot in the synthetic
 // task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
 long bpftime_get_current_task_tpbase_offset() noexcept;
@@ -255,87 +180,6 @@ int bpftime_export_global_shm_to_json(const char *filename);
 // import a hander to global shared memory from json string
 int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 
-// Mirrors the kernel's `enum bpf_attach_type` value for BPF_PERF_EVENT.
-// Defined here (rather than pulling in <linux/bpf.h>) so the value has a single
-// source usable from the cross-platform shm/handler code, which also builds on
-// non-Linux targets.
-constexpr __u32 BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
-
-/* struct used by BPF_LINK_CREATE command */
-struct bpf_link_create_args {
-	union {
-		__u32 prog_fd; /* eBPF program to attach */
-		__u32 map_fd; /* struct_ops to attach */
-	};
-	union {
-		__u32 target_fd; /* object to attach to */
-		__u32 target_ifindex; /* target ifindex */
-	};
-	__u32 attach_type; /* attach type */
-	__u32 flags; /* extra flags */
-	union {
-		__u32 target_btf_id; /* btf_id of target to attach to */
-		struct {
-			__aligned_u64 iter_info; /* extra bpf_iter_link_info */
-			__u32 iter_info_len; /* iter_info length */
-		};
-		struct {
-			/* black box user-provided value passed through
-			 * to BPF program at the execution time and
-			 * accessible through bpf_get_attach_cookie() BPF helper
-			 */
-			__u64 bpf_cookie;
-		} perf_event;
-		struct {
-			__u32 flags;
-			__u32 cnt;
-			__aligned_u64 syms;
-			__aligned_u64 addrs;
-			__aligned_u64 cookies;
-		} kprobe_multi;
-		struct {
-			/* this is overlaid with the target_btf_id above. */
-			__u32 target_btf_id;
-			/* black box user-provided value passed through
-			 * to BPF program at the execution time and
-			 * accessible through bpf_get_attach_cookie() BPF helper
-			 */
-			__u64 cookie;
-		} tracing;
-		struct {
-			__u32 pf;
-			__u32 hooknum;
-			__s32 priority;
-			__u32 flags;
-		} netfilter;
-	};
-};
-
-// Creation calls accept a caller-supplied fd or -1 to allocate a new slot.
-int bpftime_link_create(int fd, struct bpf_link_create_args *args);
-int bpftime_progs_create(int fd, const ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
-int bpftime_maps_create(int fd, const char *name, bpftime::bpf_map_attr attr);
-// Duplicate oldfd and return the new map fd.
-int bpftime_maps_dup(int oldfd, int newfd);
-int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
-			 const char **out_name, bpftime::bpf_map_type *type);
-
-// get the map value size from the global shared memory by fd
-uint32_t bpftime_map_value_size_from_syscall(int fd);
-
-// Map element shims below return 0 on success or a negative -errno code on
-// failure without mutating host errno (only legacy unmigrated backends such as
-// stack_trace and GPU maps still report -1 + errno).
-// use from bpf syscall to get the next key
-int bpftime_map_get_next_key(int fd, const void *key, void *next_key);
-// use from bpf syscall to lookup the elem
-const void *bpftime_map_lookup_elem(int fd, const void *key);
-// use from bpf syscall to update the elem
-long bpftime_map_update_elem(int fd, const void *key, const void *value,
-			     uint64_t flags);
-// use from bpf syscall to delete the elem
-long bpftime_map_delete_elem(int fd, const void *key);
 // Explicit-access-origin variants of the map element shims. from_syscall
 // must be true for an intercepted bpf() syscall (subject to the
 // BPF_F_RDONLY/BPF_F_WRONLY fd-mode checks) and false for a BPF program
@@ -348,29 +192,6 @@ long bpftime_map_update_elem_with_origin(int fd, const void *key,
 					 bool from_syscall);
 long bpftime_map_delete_elem_with_origin(int fd, const void *key,
 					 bool from_syscall);
-
-// use from bpf syscall to look up and delete the elem: keyed for the hash
-// map types, keyless (a pop) for queue/stack maps
-long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value);
-
-// Probe and tracepoint creation also accept -1 to allocate a new fd.
-int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
-			  bool retprobe, size_t ref_ctr_off);
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-// Create a rocm attach probe entry
-int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe);
-#endif
-int bpftime_kprobe_create(int fd, const char *func_name, uint64_t addr,
-			  bool retprobe, size_t ref_ctr_off);
-int bpftime_tracepoint_create(int fd, int pid, int32_t tp_id);
-
-// enable the perf event
-int bpftime_perf_event_enable(int fd);
-
-// disable the perf event
-int bpftime_perf_event_disable(int fd);
-
-int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
 
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd);
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd);
@@ -390,8 +211,6 @@ int bpftime_is_map_referenced_by_prog(int fd);
 int bpftime_is_prog_array(int fd);
 
 void *bpftime_get_array_map_raw_data(int fd);
-
-void bpftime_close(int fd);
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size);
 void bpftime_ringbuf_submit(int fd, void *data, int discard);
@@ -415,7 +234,6 @@ int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 
 int bpftime_get_current_thread_cookie(uint64_t *out);
 
-int bpftime_add_custom_perf_event(int type, const char *attach_argument);
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*)(const void *, uint64_t, void *));
