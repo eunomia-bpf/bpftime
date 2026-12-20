@@ -35,6 +35,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 pub mod array_map;
 pub mod lpm_trie;
+pub mod helpers;
 
 pub mod hash_map;
 pub mod shm_atomic;

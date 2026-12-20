@@ -59,6 +59,7 @@ jobs:
     steps:
 
     - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
     - name: Initialize required submodules
       run: |
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
