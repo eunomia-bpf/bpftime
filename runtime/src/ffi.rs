@@ -175,18 +175,3 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
-
-// The trace sink is installed only after explicit logger setup; default is silent.
-pub(crate) type TraceOutput = extern "C" fn(*const u8, usize);
-static TRACE_OUTPUT: core::sync::atomic::AtomicPtr<()> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-#[no_mangle]
-pub extern "C" fn bpftime_rs_set_trace_output(output: Option<TraceOutput>) {
-    TRACE_OUTPUT.store(output.map_or(core::ptr::null_mut(), |f| f as *mut ()), core::sync::atomic::Ordering::Release);
-}
-pub(crate) fn trace_output(text: &[u8]) {
-    let p = TRACE_OUTPUT.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        let f: TraceOutput = unsafe { core::mem::transmute(p) };
-        f(text.as_ptr(), text.len());
-    }
-}

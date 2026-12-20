@@ -1,6 +1,5 @@
 #include <string>
 #include "spdlog/spdlog.h"
-#include <bpftime_runtime_rs.h>
 #include "spdlog/cfg/env.h"
 #include "spdlog/details/os.h"
 #include "spdlog/sinks/base_sink.h"
@@ -80,7 +79,6 @@ inline std::string expand_user_path(const std::string &input_path)
 
 inline void bpftime_set_logger(const std::string &target) noexcept
 {
-	bpftime_rs_set_trace_output(nullptr);
 	auto silence_logger = []() noexcept {
 		auto logger = std::make_shared<spdlog::logger>(
 			"bpftime_quiet", std::make_shared<spdlog::sinks::null_sink_mt>());
@@ -109,9 +107,6 @@ inline void bpftime_set_logger(const std::string &target) noexcept
 	logger->flush_on(spdlog::level::info);
 	spdlog::set_default_logger(std::move(logger));
 	spdlog::cfg::load_env_levels();
-	bpftime_rs_set_trace_output(+[](const void *text, size_t len) {
-		spdlog::info("{}", spdlog::string_view_t(static_cast<const char *>(text), len));
-	});
 }
 
 inline void bpftime_logger_flush() noexcept

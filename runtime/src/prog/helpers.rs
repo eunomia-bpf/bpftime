@@ -3,6 +3,7 @@
 // and indexing below is bounded; OS access and PRNG seeding stay in C++.
 use core::ffi::{c_char, c_int};
 extern "C" {
+    fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
 }
 pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
@@ -91,19 +92,15 @@ macro_rules! render {
            p.add(8).read(), p.add(9).read(), p.add(10).read(), p.add(11).read())
     }};
 }
-pub(crate) unsafe fn bpftime_trace_printk(fmt: u64, size: u64, a: u64, b: u64, c: u64) -> u64 {
-    let args = [a, b, c];
-    let rc = bpftime_trace_vprintk(fmt, size, args.as_ptr() as u64, 24) as i64;
-    if rc < 0 { rc as u64 } else { 0 }
+pub(crate) unsafe fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
+    printf(fmt as *const c_char, a, b, c); 0
 }
 pub(crate) unsafe fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    let mut a = [0u64; 12]; let mut out = [0u8; 512];
-    let rc = prepare(fmt as *const u8, (size as usize).min(512), data, len, a.as_mut_ptr(), core::ptr::null_mut(), None);
+    let mut a = [0u64; 12];
+    let rc = prepare(fmt as *const u8, size as usize, data, len, a.as_mut_ptr(), core::ptr::null_mut(), None);
     if rc < 0 { return rc as u64; }
-    let ret = render!(snprintf, a, out.as_mut_ptr().cast(), out.len(), fmt as *const c_char);
-    if ret < 0 { return (-5i64) as u64; }
-    crate::ffi::trace_output(out.get(..(ret as usize).min(511)).unwrap_or(&[]));
-    ret as u64
+    let ret = render!(printf, a, fmt as *const c_char);
+    if ret < 0 { (-5i64) as u64 } else { ret as u64 }
 }
 pub(crate) unsafe fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64, read: ProbeRead) -> u64 {
     if size != 0 && dst == 0 { return (-22i64) as u64; }
