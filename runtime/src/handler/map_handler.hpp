@@ -191,7 +191,8 @@ class bpf_map_handler {
 			uint32_t value_size, uint32_t max_ents, uint64_t flags,
 			const char *name, managed_shared_memory &mem)
 		: bpf_map_handler(id, name, mem,
-				  { type, key_size, value_size, max_ents, flags })
+				  { type, key_size, value_size, max_ents,
+				    flags })
 	{
 	}
 	bpf_map_handler(bpf_map_handler &&other) noexcept
@@ -295,13 +296,23 @@ class bpf_map_handler {
 	mutable shm_offset_ptr<map_refcount_t> map_refcnt_ptr;
 	// Rust selects storage. The public type keeps its kernel ID.
 	bpf_map_type backend = bpf_map_type::BPF_MAP_TYPE_UNSPEC;
-	long remove_elem(const void *key, void *out, bool take, bool syscall) const;
+	long remove_elem(const void *key, void *out, bool take,
+			 bool syscall) const;
 	long read_elem(void *value, bool pop, bool syscall) const;
 
     public:
-	uint32_t get_key_size() const { return attr.key_size; }
-	uint32_t get_value_size() const { return attr.value_size; }
-	uint32_t get_max_entries() const { return attr.max_ents; }
+	uint32_t get_key_size() const
+	{
+		return attr.key_size;
+	}
+	uint32_t get_value_size() const
+	{
+		return attr.value_size;
+	}
+	uint32_t get_max_entries() const
+	{
+		return attr.max_ents;
+	}
 
 	// Raw SHM implementation for the GPU and kernel-user attach backends.
 	void *get_map_impl_raw() const noexcept
