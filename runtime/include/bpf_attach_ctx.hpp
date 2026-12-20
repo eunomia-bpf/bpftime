@@ -48,26 +48,19 @@ using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t user_sp, int64_t user_bp);
 
 class bpf_attach_ctx {
+	using Impl = attach::base_attach_impl;
+	using PrivateData = std::unique_ptr<attach::attach_private_data>;
 	using private_data_factory =
-		std::function<std::unique_ptr<attach::attach_private_data>(
-			const std::string_view &, int &)>;
+		std::function<PrivateData(const std::string_view &, int &)>;
+	using Links = std::map<int, std::pair<int, Impl *>>;
 
     public:
 	bpf_attach_ctx();
 	~bpf_attach_ctx();
 
-	// Create a bpf_attach_ctx from a handler manager, instantiating every
-	// handler in it. Returns 0 once the scanned handlers are confirmed
-	// stable, or -EAGAIN when the shm epoch kept moving. A handler that
-	// fails to instantiate does not abort the other handlers: when the
-	// scan is confirmed stable, the failures are reported as one
-	// SPDLOG_WARN and the number of distinct handlers that still are not
-	// instantiated at the end of the stable scan is written to
-	// failed_count (when non-null). failed_count is set to zero on entry
-	// and stays zero on a non-zero return, so it is meaningful only when
-	// the call returns 0. The added parameter has a default argument, so
-	// existing callers stay source-compatible and the class layout is
-	// unchanged.
+	// Try every live handler. A failed handler does not abort the scan.
+	// Warn once and report distinct unresolved failures after all passes.
+	// On a missing manager return -1 and leave failed_count at zero.
 	int init_attach_ctx_from_handlers(const handler_manager *manager,
 					  const runtime_config &config,
 					  int *failed_count = nullptr);
@@ -82,23 +75,17 @@ class bpf_attach_ctx {
 	// attaching any uprobes or tracepoints (used by out-of-process perf
 	// event sampling in the collector).
 	int instantiate_progs_from_handlers(const runtime_config &config);
-	// Register an attach implementation. Attach manager will take its
-	// ownership. The third argument is a function that initializes a
-	// corresponding attach private data with the given string.
-	void
-	register_attach_impl(std::initializer_list<int> &&attach_types,
-			     std::unique_ptr<attach::base_attach_impl> &&impl,
-			     private_data_factory private_data_creator);
-	// Destroy a specific attach link
+	// Take ownership of the backend and its private data factory.
+	void register_attach_impl(std::initializer_list<int> &&attach_types,
+				  std::unique_ptr<Impl> &&impl,
+				  private_data_factory private_data_creator);
 	int destroy_instantiated_attach_link(int link_id);
-	// Destroy all instantiated attach links
 	int destroy_all_attach_links();
 	// Clear all instantiated state (programs/perf events/link bookkeeping).
 	// Attach implementations stay registered, so the context can be reused
 	// for a new tracing session without destroying the whole object.
 	void reset_instantiated_state();
-	std::optional<attach::base_attach_impl *>
-	get_attach_impl_by_attach_type(int attach_type)
+	std::optional<Impl *> get_attach_impl_by_attach_type(int attach_type)
 	{
 		auto it = attach_impls.find(attach_type);
 		if (it == attach_impls.end())
@@ -111,10 +98,11 @@ class bpf_attach_ctx {
 	void *get_gpu_comm_shared_mem_ptr() const;
 
     private:
-	mutable std::mutex ctx_mutex;
+	std::mutex ctx_mutex;
 	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
+	int detach(Links::iterator link);
 	int destroy_all_attach_links_unlocked();
 	void reset_instantiated_state_unlocked();
 
@@ -122,43 +110,28 @@ class bpf_attach_ctx {
 	// owned by the GPU attach backend under attach/nv_attach_impl.
 	void *gpu_attach_state = nullptr;
 
-	// Helpers provided by attach impls
 	std::map<int, bpftime_helper_info> helpers;
+	// Indexed by handler id. Links retain the backend-specific attach id.
+	std::map<int, std::unique_ptr<bpftime_prog>> programs;
+	Links links;
+	std::map<int, std::pair<PrivateData, int>> events;
+	// Several attach types can share a backend.
+	std::map<int, std::pair<Impl *, private_data_factory>> attach_impls;
+	std::vector<std::unique_ptr<Impl>> attach_impl_holders;
 
-	// handler_id -> instantiated programs
-	std::map<int, std::unique_ptr<bpftime_prog>> instantiated_progs;
-	// handler_id -> (instantiated attaches id, attach_impl*)
-	std::map<int, std::pair<int, attach::base_attach_impl *>>
-		instantiated_attach_links;
-	// handler_id -> instantiated attach private data & attach type
-	std::map<int,
-		 std::pair<std::unique_ptr<attach::attach_private_data>, int>>
-		instantiated_perf_events;
-	// attach_type -> attach impl
-	std::map<int,
-		 std::pair<attach::base_attach_impl *, private_data_factory>>
-		attach_impls;
-	// Holds the ownership of all attach impls
-	std::vector<std::unique_ptr<attach::base_attach_impl>>
-		attach_impl_holders;
-	bool is_handler_instantiated(int id) const noexcept
+	bool instantiated(int id) const noexcept
 	{
-		return instantiated_progs.contains(id) ||
-		       instantiated_attach_links.contains(id) ||
-		       instantiated_perf_events.contains(id);
+		return programs.contains(id) || links.contains(id) ||
+		       events.contains(id);
 	}
 
-	int instantiate_handler_at(const handler_manager *manager, int id,
-				   int depth, const runtime_config &config,
-				   bool handle_nv_attach_impl);
-	int instantiate_prog_handler_at(int id, const bpf_prog_handler &handler,
-					const runtime_config &config);
-	int instantiate_bpf_link_handler_at(int id,
-					    const bpf_link_handler &handler,
-					    bool handle_nv_attach_impl);
-	int instantiate_perf_event_handler_at(
-		int id, const bpf_perf_event_handler &perf_handler,
-		const handler_manager *manager);
+	int instantiate(const handler_manager *manager, int id, int depth,
+			const runtime_config &config, bool gpu_pass);
+	int load_program(int id, const bpf_prog_handler &handler,
+			 const runtime_config &config);
+	int attach_link(int id, const bpf_link_handler &handler, bool gpu_pass);
+	int prepare_event(int id, const bpf_perf_event_handler &event,
+			  const handler_manager *manager);
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
