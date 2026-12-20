@@ -15,6 +15,33 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: safe Rust boundaries, bounded logging and compiler-native preload safety**.
+
+  > ci 要确保通过并且修复
+  >
+  > 要确保符合设计红线
+  >
+  > runtime 里面的 cpp 要清零，尽可能都是安全 rust加上最小的生成的 c api。attach 里面uprobe 的部分和 agent 也要考虑
+  >
+  > print 也是
+  >
+  > logger 也不允许随意输出导致污染宿主或者chenbao磁盘。你想想咋设计，以及想想还有啥坑
+  >
+  > 这些都要记录进，最好通过编译器原生机制解决，保证 safet rust，也不要额外用啥扫描。
+
+  - **Safe Rust boundary**: drive C++ in `runtime/` to zero; use safe `#![no_std]` Rust with a minimal generated C API owned by `runtime/src/ffi.rs`. Extend this direction to `agent/` and `attach/` uprobe components; the inline-hook replacement remains outside `bpftime`. Existing net-reduction and C ABI decisions still apply.
+  - **Bounded diagnostics (`logger`, `print` / `bpf_trace_printk`)**: preloaded `agent`/`runtime` hot paths default to zero `stdout`/`stderr` writes, zero `printf`/`snprintf`/`spdlog` calls and zero disk files. The default sink is a fixed-size lock-free SHM ring shared across forked processes, overwriting oldest records with an atomic `dropped_count`. Explicit file output has a fixed rotating size cap (e.g. two files with a hard total cap), repeated-error rate limiting/deduplication and silent fail-open on `ENOSPC` or other errors; file I/O stays outside injected hot paths.
+  - **`LD_PRELOAD` safety redlines (seven pitfalls)**:
+    1. **Fork safety**: no unbounded spinlocks or user-space mutexes on in-process hot paths; unavoidable cross-process locks use `EOWNERDEAD`-recovering robust mutexes with bounded non-blocking acquisition. Detect PID changes across `fork()`.
+    2. **Async-signal safety and TLS**: static `initial-exec` TLS nested reentrancy/suppression guards; never a process-wide temporary suppression flag, dynamic TLS or hot-path heap allocation.
+    3. **Host `errno`**: zero hot-path clobbering; any already-approved syscall uses a raw syscall rather than a libc wrapper mutating TLS `errno`. Existing syscall exemptions and the ban on host-`errno` save/restore wrappers remain unchanged.
+    4. **FD hygiene**: `O_CLOEXEC`, close the SHM fd immediately after `mmap`, avoid low FDs and fail open if the host closes descriptors.
+    5. **Exit safety**: atomic quiescing; no `atexit` heap teardown or unmapping active trampolines/SHM.
+    6. **SHM bounds**: bounded `/dev/shm` footprint with safe orphan cleanup; no dynamic SHM growth on hot paths.
+    7. **Stack, symbols and ABI**: small hot-path stack frames (below 1–2 KiB), hidden visibility plus a version script, `MSG_NOSIGNAL`, and red-zone/ABI register preservation.
+  - **Compiler-native enforcement, no extra custom scanners**: `#![no_std]` without `alloc` or allocator FFI keeps heap allocation unavailable; `#![forbid(unsafe_code)]` on algorithm/business modules enforces safe Rust, isolating unavoidable FFI/SHM view primitives in minimal modules. Retain the existing `#[panic_handler]` undefined link sentinel to reject reachable panic/abort paths. Omit `extern "C"` declarations for `printf`/`malloc`/`atexit` so accidental undeclared calls fail compilation. Use native `-fvisibility=hidden` / `--version-script`, static `initial-exec` TLS and compiler stack-frame warning flags where applicable.
+  - **Merge gate**: CI must genuinely pass; fix failures rather than bypassing them. Independent review / patrol must sign off on the exact HEAD with zero blockers, and every design redline must hold.
+
 - **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
 
   > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小
