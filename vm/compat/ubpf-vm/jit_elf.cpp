@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <cstdlib>
 
 namespace bpftime::vm::ubpf {
@@ -81,10 +82,25 @@ int publish_jit_elf(const void *code, size_t size, const jit_cfi_row *rows,
  // Respect the host file-size limit before a write can raise SIGXFSZ.
  struct rlimit limit{};
  if(getrlimit(RLIMIT_FSIZE,&limit)) return -errno;
- if(sections_offset+sizeof(sections)>limit.rlim_cur) return -EFBIG;
- char path[]="/tmp/bpftime-jit-XXXXXX";
- int fd=mkostemp(path,O_CLOEXEC);
- if(fd<0) return -errno;
+ const size_t file_size=sections_offset+sizeof(sections);
+ if(file_size>limit.rlim_cur || file_size>4*1024*1024) return -EFBIG;
+ const char *directory=std::getenv("BPFTIME_JIT_ELF_DIR");
+ if(!directory || !*directory) return -ENOTSUP;
+ int dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(dir<0) return -errno;
+ struct stat info{};
+ if(fstat(dir,&info) || info.st_uid!=geteuid() || (info.st_mode&0777)!=0700) {
+  close(dir);return -EACCES;
+ }
+ // Exclusive fixed names bound the entire session, including concurrent VMs.
+ char name[]="jit-00.elf";
+ int fd=-1;
+ for(unsigned slot=0;slot<64;slot++) {
+  name[4]='0'+slot/10;name[5]='0'+slot%10;
+  fd=openat(dir,name,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
+  if(fd>=0 || errno!=EEXIST) break;
+ }
+ if(fd<0) { close(dir);return -ENOSPC; }
  int rc=0;
  if(ftruncate(fd,sections_offset+sizeof(sections))) rc=-errno;
  if(!rc) rc=put(fd,&h,sizeof(h),0);
@@ -101,7 +117,8 @@ int publish_jit_elf(const void *code, size_t size, const jit_cfi_row *rows,
  }
  if(!rc) *published=image;
  close(fd);
- if(rc) unlink(path);
+ if(rc) unlinkat(dir,name,0);
+ close(dir);
  return rc;
 }
 }
@@ -115,6 +132,8 @@ int publish_jit_elf(const void *, size_t, const jit_cfi_row *, size_t, void **) 
 extern "C" __attribute__((visibility("hidden"))) void *bpftime_publish_jit_elf(const void *code, size_t size)
 {
  using namespace bpftime::vm::ubpf;
+ const char *directory=std::getenv("BPFTIME_JIT_ELF_DIR");
+ if(!directory || !*directory) return nullptr;
  if(size<8) return nullptr;
  const auto *bytes=static_cast<const uint8_t *>(code);
  uint32_t count=0,magic=0;

@@ -112,14 +112,21 @@ int main(int argc, char **argv)
 		{ EBPF_OP_ADD64_IMM, 0, 0, 0, 2 },
 		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
 	};
+#if defined(__linux__) && defined(__x86_64__)
     if(argc==3 && std::strcmp(argv[1],"--benchmark")==0) {
+        char bench_directory[]="/tmp/bpftime-elf-bench-XXXXXX";
+        check(mkdtemp(bench_directory)!=nullptr,"benchmark directory creation failed");
+        check(setenv("BPFTIME_JIT_ELF_DIR",bench_directory,1)==0,"benchmark session selection failed");
+    }
+#endif
+    if(argc==3 && (std::strcmp(argv[1],"--benchmark")==0 || std::strcmp(argv[1],"--benchmark-default")==0)) {
         unsigned threads=std::strtoul(argv[2],nullptr,10);
         check(threads==1 || threads==4,"benchmark uses one or four threads");
         using clock=std::chrono::steady_clock;
         auto start=clock::now();
         std::vector<std::thread> workers;
         for(unsigned t=0;t<threads;t++) workers.emplace_back([&] {
-            for(unsigned i=0;i<100;i++) {
+            for(unsigned i=0;i<8;i++) {
                 bpftime_ubpf_vm vm;
                 check(vm.load_code(local,sizeof(local))==0,"benchmark load failed");
                 auto fn=vm.compile();check(fn && (*fn)(nullptr,0)==42,"benchmark compile failed");
@@ -136,9 +143,14 @@ int main(int argc, char **argv)
         for(auto &worker:workers) worker.join();
         auto warm=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-start).count();
         std::printf("threads=%u cold_ns=%lld cold_ops=%u warm_ns=%lld warm_ops=%u\n",
-                    threads,(long long)cold,100*threads,(long long)warm,1000000*threads);
+                    threads,(long long)cold,8*threads,(long long)warm,1000000*threads);
         return 0;
     }
+#if defined(__linux__) && defined(__x86_64__)
+    char directory[]="/tmp/bpftime-elf-test-XXXXXX";
+    check(mkdtemp(directory)!=nullptr,"session directory creation failed");
+    check(setenv("BPFTIME_JIT_ELF_DIR",directory,1)==0,"session selection failed");
+#endif
 	for (bool register_helper : { false, true }) {
 		bpftime_ubpf_vm vm;
 		if (register_helper)
@@ -166,10 +178,11 @@ int main(int argc, char **argv)
         if(child==0) {
             rlimit limit{0,0};check(setrlimit(RLIMIT_FSIZE,&limit)==0,"file limit setup failed");
             bpftime_ubpf_vm vm;check(vm.load_code(local,sizeof(local))==0,"failure-path load failed");
-            _exit(vm.compile().has_value()?1:0);
+            auto fn=vm.compile();
+            _exit(fn && (*fn)(nullptr,0)==42 ? 0 : 1);
         }
         int status=0;check(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0,
-                            "ELF publication failure must return a compile error and preserve the host");
+                            "ELF publication failure must retain ordinary JIT execution");
     }
     {
         bpftime_ubpf_vm vm;
@@ -192,6 +205,19 @@ int main(int argc, char **argv)
         std::printf("caller-chain jit_pc=%zx jit_fp=%zx caller_pc=%zx caller_fp=%zx\n",
                     s.jit_pc,s.jit_fp,s.saved_pc,s.saved_fp);
     }
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+    for(unsigned i=0;i<65;i++) {
+        bpftime_ubpf_vm vm;check(vm.load_code(local,sizeof(local))==0,"capacity load failed");
+        auto fn=vm.compile();check(fn && (*fn)(nullptr,0)==42,"full session must retain JIT execution");
+    }
+    for(unsigned i=0;i<64;i++) {
+        char file[128];std::snprintf(file,sizeof(file),"%s/jit-%02u.elf",directory,i);
+        std::ifstream image(file,std::ios::binary);char magic[4]{};image.read(magic,4);
+        check(image.good() && std::memcmp(magic,ELFMAG,4)==0,"bounded session image must survive VM teardown");
+    }
+    char excess[128];std::snprintf(excess,sizeof(excess),"%s/jit-64.elf",directory);
+    check(access(excess,F_OK)!=0,"session must retain at most 64 artifacts");
 #endif
 	for (int src : { 0, 1, 2 }) {
 		bpftime_ubpf_vm vm;

@@ -1,27 +1,24 @@
 diff --git a/vm/ubpf_jit.c b/vm/ubpf_jit.c
-index ea0ed82f..ab09dbed 100644
+index ea0ed82f..b246cf24 100644
 --- a/vm/ubpf_jit.c
 +++ b/vm/ubpf_jit.c
-@@ -152,6 +152,14 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
+@@ -152,6 +152,11 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
          goto out;
      }
 
 +#if defined(__linux__) && defined(__x86_64__)
 +    extern void* bpftime_publish_jit_elf(const void*, size_t);
 +    jitted = bpftime_publish_jit_elf(buffer, jitted_size);
++#endif
 +    if (jitted == NULL) {
-+        *errmsg = ubpf_error("Unable to publish uBPF ELF unwind image");
-+        goto out;
-+    }
-+#else
      jitted = mmap(0, jitted_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
      if (jitted == MAP_FAILED) {
          *errmsg = ubpf_error("internal uBPF error: mmap failed: %s\n", strerror(errno));
-@@ -165,6 +173,8 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
+@@ -165,6 +170,8 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
          goto out;
      }
 
-+#endif
++    }
 +
      vm->jitted = jitted;
      vm->jitted_size = jitted_size;
