@@ -218,6 +218,99 @@ jobs:
           cmake --build build --config Debug --target \
             bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests \
             bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
+      - name: Audit Rust runtime archive for host allocation imports (GNU ELF)
+        if: matrix.container == 'ubuntu-2204'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          archive=build/runtime/rust-target/release/libbpftime_runtime_rs.a
+          test -s "$archive"
+          symbols="malloc calloc realloc reallocarray aligned_alloc posix_memalign memalign valloc pvalloc free __rust_alloc __rust_alloc_zeroed __rust_realloc __rust_dealloc"
+          wrap=()
+          for symbol in $symbols; do
+            wrap+=("--wrap=$symbol")
+            printf 'PROVIDE(__wrap_%s = 0); ASSERT(!DEFINED(__wrap_%s) && !DEFINED(%s), "runtime heap symbol: %s");\n' \
+              "$symbol" "$symbol" "$symbol" "$symbol"
+          done > "$work/no-heap.ld"
+          cat >> "$work/no-heap.ld" <<'EOF'
+          SECTIONS {
+            .bpftime.rust_allocator : {
+              *(.text.*__rust_alloc* .text.*__rust_realloc* .text.*__rust_dealloc*
+                .text.*__rdl_alloc* .text.*__rdl_realloc* .text.*__rdl_dealloc*
+                .text.*__rg_alloc* .text.*__rg_realloc* .text.*__rg_dealloc*)
+            }
+          }
+          ASSERT(SIZEOF(.bpftime.rust_allocator) == 0, "runtime Rust allocator code");
+          EOF
+          check() {
+            ld.bfd -r -T "$work/no-heap.ld" "${wrap[@]}" --whole-archive "$1" \
+              --no-whole-archive -o "$work/check.o"
+          }
+          cat > "$work/canary.rs" <<'EOF'
+          #![no_std]
+          #[panic_handler]
+          fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+          
+          extern "C" {
+              fn bpftime_expected_host_import() -> usize;
+              #[cfg(heap)]
+              fn malloc(size: usize) -> *mut u8;
+          }
+          
+          #[no_mangle]
+          pub unsafe extern "C" fn canary() -> usize { bpftime_expected_host_import() }
+          
+          #[cfg(heap)]
+          #[no_mangle]
+          pub unsafe extern "C" fn canary_heap(n: usize) -> *mut u8 { malloc(n) }
+          
+          #[cfg(rust_heap)]
+          extern crate alloc;
+          
+          #[cfg(rust_heap)]
+          struct Allocator;
+          #[cfg(rust_heap)]
+          unsafe impl core::alloc::GlobalAlloc for Allocator {
+              unsafe fn alloc(&self, _layout: core::alloc::Layout) -> *mut u8 {
+                  bpftime_expected_host_import() as *mut u8
+              }
+              unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
+          }
+          #[cfg(rust_heap)]
+          #[global_allocator]
+          static ALLOCATOR: Allocator = Allocator;
+          
+          #[cfg(rust_heap)]
+          #[no_mangle]
+          pub unsafe extern "C" fn canary_rust_heap() -> *mut u8 {
+              alloc::alloc::alloc(core::alloc::Layout::new::<u64>())
+          }
+          EOF
+          build_canary() {
+            rustc --crate-name heap_canary --crate-type staticlib -C panic=abort \
+              -C opt-level=3 -C lto=thin -C codegen-units=1 "$work/canary.rs" \
+              -o "$work/canary.a" "$@"
+          }
+          build_canary
+          check "$work/canary.a"
+          build_canary --cfg heap
+          if check "$work/canary.a" > "$work/negative.log" 2>&1; then
+            echo "Rust malloc canary unexpectedly linked" >&2
+            exit 1
+          fi
+          cat "$work/negative.log"
+          grep -F 'runtime heap symbol: malloc' "$work/negative.log"
+          build_canary --cfg rust_heap
+          if check "$work/canary.a" > "$work/negative.log" 2>&1; then
+            echo "Rust allocator canary unexpectedly linked" >&2
+            exit 1
+          fi
+          cat "$work/negative.log"
+          grep -E 'runtime (Rust allocator code|heap symbol: __rust_alloc)' "$work/negative.log"
+          check "$archive"
       - name: Test Runtime (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
