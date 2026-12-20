@@ -17,12 +17,19 @@ type Str = *const c_char;
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
     fn bpftime_file_id(path: Str, id: &mut Id) -> bool;
-    fn bpftime_modules(i: usize, p: &mut Path, addrs: &mut [usize; 128], symbols: bool) -> usize;
+    fn bpftime_modules(
+        i: usize,
+        p: *mut u8,
+        len: usize,
+        addrs: *mut usize,
+        count: usize,
+        symbols: bool,
+    ) -> usize;
     fn bpftime_map_elf(path: Str, size: &mut usize) -> *mut u8;
     fn munmap(p: *mut u8, size: usize) -> i32;
-    fn readlink(path: Str, buf: &mut Path, len: usize) -> isize;
+    fn mmap(p: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
     fn open(path: Str, flags: i32, ...) -> i32;
-    fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
+    fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
     fn close(fd: i32) -> i32;
 }
 
@@ -31,49 +38,97 @@ fn id(path: &CStr) -> Option<Id> {
     unsafe { bpftime_file_id(path.as_ptr(), &mut id) }.then_some(id)
 }
 
+// Compact only a partial line, so the complete fixed-width maps header
+// always fits in the first chunk, even after a short read.
 #[inline(never)]
-fn lines(mut visit: impl FnMut(&mut [u8]) -> bool) {
-    let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
-    if fd < 0 {
-        return;
-    }
-    let mut buf = [0; 4608];
+fn lines(mut fill: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&mut [u8]) -> bool) {
+    let mut buf = [0; 512];
     let mut used = 0;
-    'scan: while let Some(rest) = buf.get_mut(used..) {
-        let n = unsafe { read(fd, rest.as_mut_ptr(), rest.len()) };
-        if n <= 0 {
+    while let Some(rest) = buf.get_mut(used..) {
+        let n = fill(rest);
+        if n == 0 || n > rest.len() {
             break;
         }
-        let end = used + n as usize;
+        let end = used + n;
         let mut start = 0;
         for i in used..end {
             if buf.get(i) == Some(&b'\n') {
                 if buf.get_mut(start..=i).is_some_and(&mut visit) {
-                    break 'scan;
+                    return;
                 }
                 start = i + 1;
             }
         }
-        used = end - start;
-        // The unread suffix may overlap its destination.
-        unsafe { core::ptr::copy(buf.as_ptr().add(start), buf.as_mut_ptr(), used) };
+        if start == 0 && end == buf.len() {
+            if visit(&mut buf) {
+                return;
+            }
+            used = 0;
+        } else if start <= end && end <= buf.len() {
+            used = end - start;
+            buf.copy_within(start..end, 0);
+        }
     }
-    unsafe { close(fd) };
+}
+
+fn read_maps(visit: impl FnMut(&mut [u8]) -> bool) {
+    let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
+    if fd >= 0 {
+        lines(
+            |buf| unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()).max(0) as usize },
+            visit,
+        );
+        unsafe { close(fd) };
+    }
+}
+
+// Retry an unusually long module name outside the loader lock. Most
+// batches fit on the stack and need no mapping.
+struct LongPath(*mut u8);
+impl LongPath {
+    fn get(&mut self) -> Option<&mut Path> {
+        if self.0.is_null() {
+            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
+            let p = unsafe { mmap(core::ptr::null_mut(), 4096, 3, 0x22, -1, 0) };
+            if p as isize == -1 {
+                return None;
+            }
+            self.0 = p;
+        }
+        unsafe { self.0.cast::<Path>().as_mut() }
+    }
+}
+impl Drop for LongPath {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { munmap(self.0, 4096) };
+        }
+    }
 }
 
 fn lookup(name: &CStr, symbol: bool) -> usize {
-    let mut path = [0; 4096];
-    if symbol || !name.is_empty() {
-        unsafe { readlink(c"/proc/self/exe".as_ptr(), &mut path, 4095) };
-    }
-    let mut addrs = [0; 128];
+    let mut small = [0; 512];
+    let mut path = &mut small[..];
+    let mut large = LongPath(core::ptr::null_mut());
+    let mut addrs = [0; 16];
     let mut skip = 0;
     loop {
-        if skip > 0 {
-            path[0] = 0;
+        let n = unsafe {
+            bpftime_modules(
+                skip,
+                path.as_mut_ptr(),
+                path.len(),
+                addrs.as_mut_ptr(),
+                addrs.len(),
+                symbol,
+            )
+        };
+        if n == usize::MAX && path.len() < 4096 {
+            let Some(buf) = large.get() else { return 0 };
+            path = buf;
+            continue;
         }
-        let n = unsafe { bpftime_modules(skip, &mut path, &mut addrs, symbol) };
-        if n == 0 {
+        if n == 0 || n > addrs.len() {
             return 0;
         }
         skip += n;
@@ -109,9 +164,11 @@ unsafe fn cstr<'a>(name: Str) -> &'a CStr {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    (!name.is_null())
-        .then(|| lookup(CStr::from_ptr(name), true))
-        .unwrap_or(0) as Addr
+    if name.is_null() {
+        core::ptr::null_mut()
+    } else {
+        lookup(CStr::from_ptr(name), true) as Addr
+    }
 }
 
 #[no_mangle]
@@ -137,4 +194,29 @@ unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
 #[no_mangle]
 unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
     maps::ranges(cstr(name), Some(addr)) != 0
+}
+
+#[test]
+fn maps_window_handles_short_reads_and_long_paths() {
+    let mut input = [b'x'; 1610];
+    for i in [4, 1545, 1609] {
+        input[i] = b'\n';
+    }
+    let mut remaining = &input[..];
+    let mut lengths = [0; 3];
+    let mut line = 0;
+    lines(
+        |dst| {
+            let n = dst.len().min(remaining.len()).min(123);
+            dst[..n].copy_from_slice(&remaining[..n]);
+            remaining = &remaining[n..];
+            n
+        },
+        |part| {
+            lengths[line] += part.len();
+            line += usize::from(part.last() == Some(&b'\n'));
+            false
+        },
+    );
+    assert_eq!(lengths, [5, 1541, 64]);
 }

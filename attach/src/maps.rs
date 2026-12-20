@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{id, lines, lookup, CStr, Id, Path};
+use super::{id, lookup, read_maps, CStr, Id, LongPath, Path};
 
 const EXE: &CStr = c"/proc/self/exe";
 
@@ -10,20 +10,19 @@ pub fn matches(path: &CStr, name: &CStr) -> bool {
         || id(name).is_some_and(|wanted| id(path) == Some(wanted))
 }
 
-struct Vma<'a> {
+struct Vma {
     lo: u64,
     hi: u64,
     offset: u64,
-    perms: &'a [u8],
+    perms: [u8; 4],
     id: Id,
-    path: &'a mut [u8],
 }
 
 fn number(s: &[u8], radix: u32) -> Option<u64> {
     u64::from_str_radix(core::str::from_utf8(s).ok()?, radix).ok()
 }
 
-fn parse(line: &mut [u8]) -> Option<Vma<'_>> {
+fn parse(line: &mut [u8]) -> Option<(Vma, &mut [u8])> {
     let mut cols = line.splitn_mut(6, |&b| b == b' ');
     let mut range = cols.next()?.split(|&b| b == b'-');
     let lo = number(range.next()?, 16)?;
@@ -34,14 +33,16 @@ fn parse(line: &mut [u8]) -> Option<Vma<'_>> {
     let inode = number(cols.next()?, 10)?;
     let tail = cols.next()?;
     let pos = tail.iter().position(|&b| b != b' ')?;
-    Some(Vma {
-        lo,
-        hi,
-        offset,
-        perms,
-        id: [inode, number(dev.next()?, 16)?, number(dev.next()?, 16)?],
-        path: tail.get_mut(pos..)?,
-    })
+    Some((
+        Vma {
+            lo,
+            hi,
+            offset,
+            perms: perms.try_into().ok()?,
+            id: [inode, number(dev.next()?, 16)?, number(dev.next()?, 16)?],
+        },
+        tail.get_mut(pos..)?,
+    ))
 }
 
 fn decode(path: &mut [u8]) -> Option<&CStr> {
@@ -63,22 +64,51 @@ fn decode(path: &mut [u8]) -> Option<&CStr> {
     (s.to_bytes().starts_with(b"/") && !s.to_bytes().ends_with(b" (deleted)")).then_some(s)
 }
 
-fn scan(mut visit: impl FnMut(Vma) -> bool) {
-    lines(|line| parse(line).is_some_and(&mut visit))
+// A full window can end in the pathname. Keep the parsed header and
+// stream the remaining chunks into the caller's buffer. Range and offset
+// queries only need extra space for a line larger than the window.
+fn scan(mut out: Option<&mut Path>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bool) {
+    let mut large = LongPath(core::ptr::null_mut());
+    let mut pending = None;
+    let mut used = 0;
+    read_maps(|chunk| {
+        let complete = chunk.last() == Some(&b'\n');
+        let (v, bytes) = if let Some(v) = pending.take() {
+            (v, chunk)
+        } else {
+            used = 0;
+            let Some((v, path)) = parse(chunk) else {
+                return false;
+            };
+            if complete && out.is_none() {
+                return visit(&v, path);
+            }
+            (v, path)
+        };
+        let Some(buf) = out.as_deref_mut().or_else(|| large.get()) else {
+            return true;
+        };
+        let end = used + bytes.len();
+        if let Some(dst) = buf.get_mut(used..end) {
+            dst.copy_from_slice(bytes);
+        }
+        used = end;
+        if !complete {
+            pending = Some(v);
+            return false;
+        }
+        buf.get_mut(..used).is_some_and(|path| visit(&v, path))
+    })
 }
 
 pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
     let mut found = false;
-    scan(|v| {
+    scan(Some(out), |v, path| {
         if v.hi <= lo || v.lo >= hi {
             return false;
         }
-        if let Some(path) = decode(v.path) {
-            let bytes = path.to_bytes_with_nul();
-            if let (Some([ino, major, minor]), Some(dst)) = (id(path), out.get_mut(..bytes.len())) {
-                found = v.id == [ino, major, minor] || v.id == [0, major, minor];
-                dst.copy_from_slice(bytes);
-            }
+        if let Some([ino, major, minor]) = decode(path).and_then(id) {
+            found = v.id == [ino, major, minor] || v.id == [0, major, minor];
         }
         true
     });
@@ -88,18 +118,18 @@ pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
 pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
     let target = if name.is_empty() { EXE } else { name };
     let (mut start, mut end) = (u64::MAX, 0);
-    scan(|v| {
+    scan(None, |v, path| {
         if !v.perms.starts_with(b"r")
-            || !v.path.starts_with(b"/")
+            || !path.starts_with(b"/")
             || addr.is_some_and(|a| !(v.lo..v.hi).contains(&(a as u64)))
         {
             return false;
         }
         // Range lookup historically consumes only the first pathname token.
-        if let Some(end) = v.path.iter_mut().find(|b| b.is_ascii_whitespace()) {
+        if let Some(end) = path.iter_mut().find(|b| b.is_ascii_whitespace()) {
             *end = 0;
         }
-        if CStr::from_bytes_until_nul(v.path).is_ok_and(|p| matches(p, target)) {
+        if CStr::from_bytes_until_nul(path).is_ok_and(|p| matches(p, target)) {
             start = start.min(v.lo);
             end = end.max(v.hi);
             return addr.is_some();
@@ -113,14 +143,14 @@ pub fn offset(name: &CStr, off: usize) -> Option<usize> {
     let target = if name.is_empty() { EXE } else { name };
     let wanted = id(target);
     let mut result = None;
-    scan(|v| {
+    scan(None, |v, path| {
         let Some(delta) = (off as u64).checked_sub(v.offset) else {
             return false;
         };
         if v.perms.get(2) != Some(&b'x') || delta >= v.hi.saturating_sub(v.lo) {
             return false;
         }
-        if let Some(p) = decode(v.path) {
+        if let Some(p) = decode(path) {
             if p == target || wanted.is_some_and(|i| i == v.id || Some(i) == id(p)) {
                 result = Some((v.lo + delta) as usize);
                 return true;
@@ -140,7 +170,7 @@ pub fn offset(name: &CStr, off: usize) -> Option<usize> {
 fn text_vma() {
     let pc = text_vma as *const () as u64;
     let mut found = false;
-    scan(|v| {
+    scan(None, |v, _| {
         found = (v.lo..v.hi).contains(&pc) && v.perms.get(2) == Some(&b'x');
         found
     });

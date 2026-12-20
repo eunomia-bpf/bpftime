@@ -12,3 +12,5 @@ panic = "abort"
 lto = true
 codegen-units = 1
 
+[profile.dev]
+panic = "abort"
