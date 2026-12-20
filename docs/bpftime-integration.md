@@ -13,8 +13,8 @@ callback bundle per resolved function address. Continue resolving ELF file offse
 symbols and modules in bpftime; this library accepts process virtual addresses.
 Link the Rust static archive into the attach target, or load the shared library
 before creating threads. Include `include/inline_hook.h`. The only system ABI
-requirements are Linux and glibc-compatible TLS/`__errno_location`, plus compiler
-memory routines supplied by the host C library. There are no Cargo runtime
+requirements are Linux with glibc-compatible initial-exec TLS, loader metadata and C memory
+routines. The backend does not call an errno accessor. There are no Cargo runtime
 package dependencies and neither shipped crate links Rust std.
 
 | bpftime operation | Backend operation |
@@ -29,8 +29,9 @@ package dependencies and neither shipped crate links Rust std.
 The ABI has one immutable callback per phase. If several BPF links share a
 function, bpftime must implement their listener collection and its lifetime
 protocol. Do not mutate a vector that callbacks are traversing. Re-enable the
-same bundle with `ih_enable`; changing the bundle requires quiescent reclamation
-and a new attach. Serialize cold attach/reclaim operations in the manager.
+same bundle with `ih_enable`. Changing the bundle requires quiescent reclamation
+and a new attach. Serialize cold attach/reclaim operations in the manager and exclude all
+other uses of a handle during reclamation. A reclaimed handle is invalid.
 `ih_enable` and `ih_detach` can race with callers; they do not wait for callbacks.
 
 Convert the callback snapshot into bpftime's existing `pt_regs` rather than
@@ -39,7 +40,7 @@ is `ax,bx,cx,dx,si,di,bp,sp,r8,r9,r10,r11,r12,r13,r14,r15`; `flags` and `ip`
 are separate. Initialize `pt_regs` to zero and synthesize x86 user selectors
 `cs=0x33`, `ss=0x2b`, matching the current upstream conversion. On arm64 it is `x0..x30,sp`; `flags` contains NZCV; clear the low four PSTATE mode bits for EL0t. `args` exposes
 six x86 or eight arm64 integer argument registers, and `retval` is RAX or X0.
-On return, `sp` identifies the original entry stack; other registers are the exit
+On return, the separate `sp` field identifies the original entry stack; other registers are the exit
 snapshot. No argument count is inferred, so x86 `args[6..8]` are zero. For stack
 arguments, use the saved entry stack according to the target's calling convention.
 FP/vector arguments continue through the assembly unchanged; their values are
@@ -99,9 +100,14 @@ There is no cold-plane mutex to inherit across fork. Hook execution, enable and
 detach work in a fork child with the calling thread's inherited TLS. Fork must
 not overlap an initial page rewrite or final reclaim; the same cold quiescence
 contract applies. Callback code and its external state must independently be
-fork-safe and async-signal-safe. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. Trivial initial-exec TLS uses 1,552
-bytes per thread, without lazy allocation, pthread keys or destructors; late
+fork-safe and async-signal-safe. A fork may strand counts from vanished
+threads. The child can disable the site and retain it until process exit.
+The backend has no PID cache or shared-memory owner to reset. It makes no
+PID query on a hit. Keep the host descriptor table stable during cold
+operations. A procfs open that obtains a descriptor below three closes it
+immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
+or change threads/stacks from a callback. Initial-exec TLS uses 4,288 bytes per x86 thread (including
+extended vector state) or 1,552 per arm64 thread, without lazy allocation, pthread keys or destructors; late
 `dlopen` may fail if the loader's static TLS surplus is exhausted.
 
 Failures return negative Linux-style errors. Decoder/relocator/validator errors
@@ -116,23 +122,40 @@ only; no SVE/SME or AMX callback ABI; no exception/longjmp unwinding through pen
 return probes; no automatic frame recovery after nonlocal returns; no arbitrary
 mid-function hooks, incoming branches into overwritten bytes, or call/pop PC
 materialization. x86 return hooks are rejected when kernel shadow-stack status
-is active. IBT landing pads are retained and return dispatch uses a notrack
-branch. ARM BTI and PACIASP are retained; signed return-stub pointers use the
-original SP and PACA availability from auxv. PACIBSP is not a supported landing
-pad. Unknown encodings and out-of-range relocations are rejected. A leading
-short function without enough relocatable bytes is rejected rather than using
-pre-entry hotpatch padding.
+is active. IBT landing pads are retained. Entry continuations restore SP after
+the final indirect jump. Return dispatch resumes through the saved
+address with a stack adjustment. ARM BTI and PACIASP are retained; signed return-stub pointers use the
+original SP and PACA availability from auxv. The entry selector skips up to
+two pads and rejects PACIBSP and repeated PACIASP within the inspected prefix.
+Out-of-range relocations and ordinary short entries without enough
+relocatable bytes fail closed.
 
-Formal ISA equivalence, a model-checked reclamation protocol, a complete unwind
-bridge, bpftime workload A/B runs, automatic final reclamation and Frida
-optionalization remain follow-up work. The tests here are functional evidence, not a
-formal verification claim.
+## Pre-entry padding and GOT callbacks
+
+On x86, `IH_LIVE | IH_HOTPATCH` requires an aligned two-byte 66 90 entry
+and five preceding NOP or INT3 bytes. The caller must own the padding and
+exclude all execution of it before attachment. The long branch goes in
+the padding first. The aligned EB F9 store redirects the entry to it.
+Reclamation restores all seven bytes.
+
+For a stable glibc loader list, `ih_got_find` accepts an exact loaded name
+or the empty string for the main PIE. It skips zero load biases. Build
+with eager binding and keep loader state stable during lookup, attach
+and restoration. Only ELF64 little-endian RELA JUMP_SLOT and GLOB_DAT
+entries are searched. The first matching name wins without symbol version
+selection. `ih_got_attach` accepts `IH_LIVE` and installs the same callback
+bundle through a caller-owned slot. Other call paths are unaffected.
+The 64-site registry is shared with inline hooks. Before reclaiming a thunk, exclude
+all readers that could still use a previously loaded slot pointer. A non-null error handle must be retained.
+
+The [verification notes](verification.md) describe the precise scope of
+the arithmetic proofs and the remaining execution assumptions.
 
 The optional `ih_pointer_replace(void **slot, void *expected, void *replacement)`
 performs an atomic pointer compare/exchange after validating an aligned, readable,
 non-executable slot. It temporarily makes RELRO data writable, then restores its
-original permissions. The embedding application resolves the actual GOT slot;
-this library does not search dynamic symbol tables or intercept loader rebinding.
+original permissions. Pass a slot from the embedding application or from `ih_got_find`. The
+library does not intercept loader rebinding.
 A mismatch returns `-17`. Reverse expected/replacement to restore the pointer.
 The supplied replacement has the target's native ABI; this API does not synthesize
 entry/return callbacks. Keep both function modules alive until callers finish.

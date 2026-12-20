@@ -1,118 +1,127 @@
 # bpftime-inline-hook
 
-A small Rust inline function-hook backend for Linux x86_64 and aarch64, implementing
-the scoped architecture in [bpftime#1419](https://github.com/eunomia-bpf/bpftime/issues/1419).
-It supports entry callbacks, return callbacks and integer/pointer overrides.
-Both shipped crates are `#![no_std]`, with zero runtime Cargo dependencies.
-The C ABI builds as a static archive and shared library; the host supplies its
-usual C ABI memory routines and glibc-compatible errno TLS.
+Observe Linux function calls from C or C++ with entry callbacks, return
+callbacks and integer or pointer overrides. Use an inline hook for a function
+entry, or wrap a single eagerly bound GOT slot to leave target code untouched.
+The library supports x86_64 SysV and AArch64 AAPCS64. It implements the
+[scoped bpftime backend](https://github.com/eunomia-bpf/bpftime/issues/1419)
+and builds as both a shared library and a static archive.
 
-`core/` contains a conservative x86 length decoder, x86 and aarch64 PC-relative
-relocators and validators. `ffi/` adds raw Linux syscalls, near allocation from
-`/proc/self/maps`, W^X code generation, assembly dispatch and a fixed 64-frame
-initial-exec TLS return stack. Hook hits do not allocate, lock, read procfs,
-issue syscalls, register TLS destructors or change host errno/stdio. Callbacks
-must follow the same constraints. Registers, flags and FP state are restored;
-x86 preserves the red zone and enabled AVX/AVX-512 vector state, arm64 preserves
-all Q registers and FPCR/FPSR. AMX and scalable vector callback ABIs are excluded.
+The hit path uses no heap allocation, locks, worker threads, syscalls or
+logging. Callbacks must follow the same contract and preserve host errno.
+Both Rust crates use `no_std` and have no external runtime Cargo dependencies.
 
-Build with a current stable Rust toolchain and a C compiler:
+## Quickstart
+
+Use Linux with glibc, a GNU C compiler and Rust 1.98.1. Run from the checkout.
 
 ```sh
 cargo build --release -p inline-hook
-# target/release/libinline_hook.a and libinline_hook.so
+cc -std=c11 -O2 -fPIE -pie -fno-builtin-abs -Wl,-z,now,-z,relro \
+  -Iinclude examples/hooks.c -Ltarget/release -linline_hook \
+  -Wl,-rpath,"$PWD/target/release" -o target/inline_demo
+target/inline_demo
 ```
 
-Include [include/inline_hook.h](include/inline_hook.h). For example:
+[The example](examples/hooks.c) counts one inline call and one call through
+the PIE's `abs` slot. Success is silent with exit code zero. For static
+linkage replace the library and search flags with
+`target/release/libinline_hook.a`. Use the [public header](include/inline_hook.h)
+for both C11 and C++17.
 
-```c
-static void on_entry(ih_context *ctx, void *user) {
-    /* Read ctx->args, ctx->gpr, ctx->ip without allocating or doing stdio. */
-}
-ih_options options = { .entry = on_entry, .flags = IH_QUIESCENT };
-ih_site *site = 0;
-int error = ih_attach(function_address, &options, &site);
-/* Handle errors, retaining any non-null recovery handle. */
+### Embedding
+
+With this checkout under `third_party/bpftime-inline-hook`, link the static
+target or select `inline_hook::shared` for dynamic linkage.
+
+```cmake
+add_subdirectory(third_party/bpftime-inline-hook)
+target_link_libraries(my_app PRIVATE inline_hook::static)
 ```
 
-`IH_QUIESCENT` asserts that the caller has excluded execution of the target
-page(s) during the first patch. `IH_LIVE` instead supports concurrent first
-attachment: x86 requires an aligned eight-byte first instruction at the patch
-address; aarch64 requires a NOP or direct B instruction. Unsupported windows
-return `-95` unchanged. Live mode temporarily uses RWX target pages to keep
-callers executable, and fails if policy denies that permission. Generated code
-always transitions RW to RX. There is no general multi-instruction live patcher.
-
-`ih_detach` atomically disables callbacks and
-restores original behavior while retaining code. `ih_enable` enables the same
-callback bundle again and is safe during concurrent calls. After excluding all
-possible executions and pending returns, `ih_reclaim_quiescent` restores original
-bytes and unmaps code. A zero in-flight count alone is insufficient. Cold
-attach/reclaim calls must be serialized; no stop-the-world mechanism is used.
-
-The ABI returns explicit negative errors: `-22` invalid, `-95` unsupported,
-`-34` displacement overflow, `-28` capacity, `-74` validation, `-17` duplicate,
-`-16` busy, or a raw Linux error. Full callback semantics, lifetime requirements,
-failure recovery, register mapping and integration with `base_attach_impl` are
-in [docs/bpftime-integration.md](docs/bpftime-integration.md).
-
-Run tests:
+To build the example and install the libraries, header and pkg-config entry
+under a local prefix, run the following.
 
 ```sh
-cargo test -p inline-hook-core -- --nocapture
-./tests/run.sh
-rustup target add aarch64-unknown-linux-gnu
-sudo apt-get install gcc-aarch64-linux-gnu qemu-user
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -L /usr/aarch64-linux-gnu' \
-  cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu
-./tests/run.sh aarch64
+cmake -S . -B target/cmake -DINLINE_HOOK_EXAMPLE=ON \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build target/cmake
+target/cmake/inline_demo
+cmake --install target/cmake
+PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" pkg-config --cflags --libs inline_hook
 ```
 
-The differential test compares all decodable text instructions from installed
-libc, libstdc++, libm, libpthread, libssl, libcrypto, libgcc_s, libpython and libz
-against test-only iced-x86. It also enumerates every exported FUNC/IFUNC and
-checks up to 16 bytes of its prologue, including aliases.
-It includes function prologues and removes duplicate library symlinks. A separate
-deterministic corpus exercises legacy/REX/VEX/EVEX prefix combinations. Unknown
-instructions are counted as explicit rejections, not successful comparisons.
-The C suite covers argument and return observation, override, errno, FP/vector
-forwarding, red-zone/flags preservation, eight-thread detach/enable churn, signal
-reentry, multithreaded fork, return-stack overflow, a parked return across detach,
-real libc hooks, relocation and final byte restoration. ARM additionally tests
-BTI/PACIASP return probes and overrides under qemu-user.
+For an AArch64 cross build, set the CMake C compiler to
+`aarch64-linux-gnu-gcc` and `INLINE_HOOK_RUST_TARGET` to
+`aarch64-unknown-linux-gnu`. See [test prerequisites](docs/results.md#tests).
 
-Current status: functional prototype on both architectures. The decoder deliberately
-rejects unsupported forms, short unrelocatable entries and displacement overflow.
-Return probes do not support nonlocal unwinding or CET shadow stacks. Automatic
-final reclamation without external quiescence, ISA equivalence
-proofs, general live multi-instruction patching, a full unwind bridge and upstream
-bpftime workload integration remain. Detach retains code; the bounded retention
-model demonstrates why the active counter cannot authorize final unmapping.
-No bpftime source is modified here.
+## Choosing a hook
 
-The optional `ih_pointer_replace` API atomically substitutes an embedding-resolved
-GOT/data pointer with a supplied ABI-compatible replacement, including read-only
-RELRO slots. It adds no inline hit-path work. The embedding application resolves
-slots and owns function lifetimes; it can reverse the swap through the same API.
+| API | Use when | Important constraint |
+| --- | --- | --- |
+| `ih_attach` with `IH_QUIESCENT` | You can exclude execution of the affected pages | Target pages briefly lose execute permission |
+| `ih_attach` with `IH_LIVE` | Other threads may be calling the target | Restricted atomic window and temporary RWX target pages |
+| `ih_got_find` and `ih_got_attach` | Only one module's calls should be observed | Stable loader list, eager binding and `IH_LIVE` |
+| `ih_pointer_replace` | You have an ABI-compatible direct replacement | No generic callbacks, caller owns restoration |
 
-Native A/B results against Frida Gum **17.27.6**, pinned to CPU 0, median of five
-million-call samples per mode:
+On x86, live attachment requires one aligned eight-byte instruction after
+ENDBR, or explicitly owned pre-entry padding with `IH_HOTPATCH`. Arm64 live
+attachment accepts NOP or a direct B after supported landing pads. Generated
+code changes from RW to RX. Unsupported windows and out-of-range relocations
+return negative errors. Keep any non-null handle returned with an error.
 
-| Hit mode | This backend | Frida Gum |
-| --- | ---: | ---: |
-| Entry | 110.43 ns | 108.83 ns |
-| Return | 214.13 ns | 178.86 ns |
-| Integer override | 106.75 ns | 260.09 ns |
+**Detach disables callbacks and retains the mapping.** Use `ih_enable` to
+reactivate the same bundle. Before `ih_reclaim_quiescent`, disable the site,
+exclude new calls and drain all executions, including pending returns and
+cached slot pointers. A zero counter cannot establish that exclusion.
+Serialize cold operations and keep modules and callback data alive until
+release. See the [bpftime integration guide](docs/bpftime-integration.md)
+for register mapping, recovery, fork and signal requirements.
 
-The stripped shared library is **17,592 bytes on x86_64** and **67,312 bytes on
-aarch64**. Native differential tests match **3,606,104** installed-library
-instructions and **168,263** generated encodings. Eight concurrent first-attach
-rounds pass with 16 callers on native x86 and under aarch64 qemu. Property tests
-cover 97,536 validator corruptions and one million return-stack operations.
+## Architecture and limits
 
-Run `taskset -c 0 ./benchmarks/run.sh` for the comparison (choose an available
-CPU). Its downloaded devkit stays in `benchmarks/vendor`, outside all Cargo
-build dependencies. Attach/detach, 64-hook RSS, sizes, exported corpus counts,
-commands and limitations are in [docs/results.md](docs/results.md). **Automatic
-final reclamation requested in round 2 is still open.**
+- [Core](core/src) forbids unsafe Rust. It decodes supported x86 forms,
+  relocates PC-relative instructions, validates emitted bytes, parses ELF64
+  records and implements the bounded stack and lifecycle rules.
+- [ABI layer](ffi/src) handles raw Linux syscalls, memory protection, TLS,
+  register saves and dispatch. Cold operations need readable procfs and
+  room for 64 KiB mapping buffers. Load at startup to reserve initial-exec TLS.
+- Capacity is 64 retained sites and 64 pending returns per thread. Additional
+  return probes are skipped. Callback-induced reentry runs the original code.
+  Nonlocal unwinding, x86 shadow-stack return probes, AMX and SVE/SME callback
+  ABIs are outside the contract. There is no automatic reclamation or general
+  multi-instruction live patcher.
+
+## Evidence
+
+| Check | Result |
+| --- | --- |
+| Kani | 18/18 bounded core MIR harnesses passed |
+| Lean 4 | Three handwritten proof files passed without placeholders or added axioms |
+| Release linkage | Panic sentinel absent, seven exports on each target |
+| Core tests | 12 native and 10 emulated tests passed, 3,606,104 installed instruction lengths matched |
+| C integration | Shared and static on native x86_64 and AArch64 QEMU |
+| Production size | 2,646 lines including assembly and header |
+
+[Verification scope](docs/verification.md) separates the Rust checks from
+the mathematical specifications. The assembly, unsafe ABI and full concurrent
+execution remain outside the proofs. Upstream workload validation and native
+arm64 performance measurements remain open.
+
+### Pinned x86_64 latency
+
+Median ns/call over five million-call samples per mode on CPU 0.
+The GOT column uses a writable slot fixture.
+
+| Mode | Inline | GOT callback | Frida Gum 17.27.6 |
+| --- | ---: | ---: | ---: |
+| Entry | 103.41 | 103.49 | 108.83 |
+| Return | 212.10 | 211.88 | 177.24 |
+| Integer override | 103.56 | 102.61 | 258.06 |
+
+Direct pointer override measured 2.08 ns without callback dispatch. Run
+`taskset -c 0 ./benchmarks/run.sh` on a host with CPU 0 available. See
+[measurements and commands](docs/results.md) for baselines, 64-site attach
+costs, RSS, stripped sizes and limitations.
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
