@@ -19,9 +19,13 @@
 using namespace bpftime::attach::trap;
 using namespace bpftime::attach;
 
+static void noop_cb(const bpftime::pt_regs &, void *)
+{
+}
+
 static uprobe_callback make_noop()
 {
-	return [](const bpftime::pt_regs &) {};
+	return { &noop_cb, nullptr };
 }
 
 // -----------------------------------------------------------------

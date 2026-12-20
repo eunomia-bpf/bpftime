@@ -7,6 +7,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using bpftime::attach::frida_callback;
 
 extern "C" uint64_t g_trap_global;
 extern "C" uint64_t *__trap_rv_auipc_first();
@@ -140,7 +141,7 @@ TEST_CASE("Trap backend (riscv64): emulated first instructions")
 	int hits = 0;
 	auto cb = [&](const pt_regs &) { hits++; };
 	auto arm = [&](void *fn) {
-		REQUIRE(man.create_uprobe_at(fn, cb) >= 0);
+		REQUIRE(man.create_uprobe_at(fn, frida_callback(cb)) >= 0);
 	};
 	// Each row arms the entry probe, runs its call(s), and gives the
 	// cumulative hit count afterwards (a probed function called twice hits
@@ -185,12 +186,13 @@ TEST_CASE("Trap backend (riscv64): emulated first instructions")
 	}
 	// Register tail call: the uretprobe still fires on the hijacked return.
 	arm((void *)&__trap_rv_cjr_first);
+	auto tail_return_cb = [&](const pt_regs &regs) {
+		REQUIRE(PT_REGS_RC(&regs) == 1005);
+		hits++;
+	};
 	REQUIRE(man.create_uretprobe_at(
 			(void *)&__trap_rv_cjr_first,
-			[&](const pt_regs &regs) {
-				REQUIRE(PT_REGS_RC(&regs) == 1005);
-				hits++;
-			}) >= 0);
+			frida_callback(tail_return_cb)) >= 0);
 	REQUIRE(__trap_rv_cjr_first(5, __trap_call_helper) == 1005);
 	REQUIRE(hits == 12);
 	arm((void *)&__trap_rv_jalr_first);
@@ -217,8 +219,9 @@ TEST_CASE("Trap backend (riscv64): three-phase patch on 4-byte insn at "
 	const auto before = split_write_count();
 	trap_attach_impl man;
 	int hits = 0;
+	auto misaligned_cb = [&](const pt_regs &) { hits++; };
 	const int id =
-		man.create_uprobe_at(probe, [&](const pt_regs &) { hits++; });
+		man.create_uprobe_at(probe, frida_callback(misaligned_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(split_write_count() == before + 1);
 	REQUIRE(__trap_rv_misaligned4(0) == 2);

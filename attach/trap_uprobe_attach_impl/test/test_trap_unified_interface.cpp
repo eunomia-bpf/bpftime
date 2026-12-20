@@ -9,6 +9,7 @@
 
 using namespace bpftime::attach;
 using namespace bpftime::attach::trap;
+using bpftime::attach::frida_callback;
 
 extern "C" TRAP_TEST_TARGET uint64_t
 __trap_test_unified_func(uint64_t a, uint64_t b)
@@ -89,7 +90,7 @@ TEST_CASE("Trap backend: rejects foreign private data and bad attach types")
 					       &__trap_test_unified_func)) == 0);
 	REQUIRE(man.create_attach_with_ebpf_callback(unused_cb, priv, 12345) ==
 		-ENOTSUP);
-	REQUIRE(man.create_uprobe_at(nullptr,
-				     [](const bpftime::pt_regs &) {}) ==
+	auto null_cb = [](const bpftime::pt_regs &) {};
+	REQUIRE(man.create_uprobe_at(nullptr, frida_callback(null_cb)) ==
 		-EINVAL);
 }

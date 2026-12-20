@@ -9,6 +9,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using bpftime::attach::frida_callback;
 
 extern "C" TRAP_TEST_TARGET uint64_t __trap_cp_target(uint64_t a)
 {
@@ -74,10 +75,10 @@ TEST_CASE("Trap backend: concurrent arm/disarm does not crash")
 		[](trap_attach_impl &man, trap_hit_counter &hits) {
 			REQUIRE(man.create_uprobe_at(
 				(void *)&__trap_cp_target,
-				std::ref(hits)) >= 0);
+				frida_callback(hits)) >= 0);
 			REQUIRE(man.create_uretprobe_at(
 				(void *)&__trap_cp_target,
-				std::ref(hits)) >= 0);
+				frida_callback(hits)) >= 0);
 		});
 	REQUIRE(__trap_cp_target(99) == 100);
 }
@@ -113,24 +114,25 @@ TEST_CASE("Trap backend: concurrent three-phase patch (4-byte insn at "
 	while (ready.load() != N_THREADS)
 		sched_yield();
 	trap_hit_counter hits;
+	auto probe_cb = [&](const pt_regs &) {
+		uint64_t argument = 0;
+		if (bpftime_trap_get_func_arg(
+			    0, 0, &argument, 0, 0) ==
+			    0 &&
+		    argument >= 42 &&
+		    argument < 42 + N_THREADS)
+			worker_hits[argument - 42].fetch_add(
+				1, std::memory_order_relaxed);
+		else
+			bad_result.store(true,
+					 std::memory_order_relaxed);
+		hits(argument);
+	};
 	for (int i = 0; i < N_CYCLES; i++) {
 		trap_attach_impl man;
 		REQUIRE(man.create_uprobe_at(
 				(void *)probe_addr,
-				[&](const pt_regs &) {
-					uint64_t argument = 0;
-					if (bpftime_trap_get_func_arg(
-						    0, 0, &argument, 0, 0) ==
-						    0 &&
-					    argument >= 42 &&
-					    argument < 42 + N_THREADS)
-						worker_hits[argument - 42].fetch_add(
-							1, std::memory_order_relaxed);
-					else
-						bad_result.store(true,
-								 std::memory_order_relaxed);
-					hits(argument);
-				}) >= 0);
+				frida_callback(probe_cb)) >= 0);
 		for (int spin = 0; spin < 200; spin++)
 			sched_yield();
 	}

@@ -8,6 +8,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using bpftime::attach::frida_callback;
 
 namespace {
 uintptr_t watched_begin = 0, watched_end = 0;
@@ -86,7 +87,7 @@ struct target_code {
 	}
 };
 
-const auto noop_cb = [](const pt_regs &) {};
+auto noop_cb = [](const pt_regs &) {};
 } // namespace
 
 extern "C" int __real_mprotect(void *, size_t, int);
@@ -113,8 +114,9 @@ TEST_CASE("Trap backend: failed RX restoration rolls back without writing RX")
 	trap_attach_impl man;
 	int hits = 0;
 	deny_restore = 1; // retry succeeds; rollback must reacquire WRITE
+	auto fault_cb = [&](const pt_regs &) { ++hits; };
 	REQUIRE(man.create_uprobe_at(code.entry,
-				     [&](const pt_regs &) { ++hits; }) == -EIO);
+				     frida_callback(fault_cb)) == -EIO);
 	REQUIRE(code.restored());
 	REQUIRE(page_prot(code.entry) == (PROT_READ | PROT_EXEC));
 	REQUIRE(code.call() == 42);
@@ -127,7 +129,7 @@ TEST_CASE("Trap backend: W^X rejection never removes EXEC from host code")
 	target_code code;
 	trap_attach_impl man;
 	deny_rwx = true;
-	REQUIRE(man.create_uprobe_at(code.entry, noop_cb) == -EIO);
+	REQUIRE(man.create_uprobe_at(code.entry, frida_callback(noop_cb)) == -EIO);
 	REQUIRE(code.restored());
 	REQUIRE(page_prot(code.entry) == (PROT_READ | PROT_EXEC));
 	REQUIRE(code.call() == 42);
@@ -139,12 +141,12 @@ TEST_CASE("Trap backend: persistent RX failure is reported and retry repairs per
 	target_code code;
 	trap_attach_impl man;
 	deny_restore = -1;
-	REQUIRE(man.create_uprobe_at(code.entry, noop_cb) == -EIO);
+	REQUIRE(man.create_uprobe_at(code.entry, frida_callback(noop_cb)) == -EIO);
 	REQUIRE(code.restored());
 	REQUIRE(code.call() == 42);
 	REQUIRE(page_prot(code.entry) == (PROT_READ | PROT_WRITE | PROT_EXEC));
 	deny_restore = 0;
-	const int id = man.create_uprobe_at(code.entry, noop_cb);
+	const int id = man.create_uprobe_at(code.entry, frida_callback(noop_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(page_prot(code.entry) == (PROT_READ | PROT_EXEC));
 	REQUIRE(man.detach_by_id(id) == 0);
@@ -159,12 +161,12 @@ TEST_CASE("Trap backend: failed rollback leaves a callback-free executable site"
 	auto count_cb = [&](const pt_regs &) { ++hits; };
 	deny_restore = 1;
 	deny_rollback = true;
-	REQUIRE(man.create_uprobe_at(code.entry, count_cb) == -EIO);
+	REQUIRE(man.create_uprobe_at(code.entry, frida_callback(count_cb)) == -EIO);
 	REQUIRE(code.call() == 42);
 	REQUIRE(hits == 0);
 	deny_write = 0;
 	deny_rollback = false;
-	const int id = man.create_uprobe_at(code.entry, count_cb);
+	const int id = man.create_uprobe_at(code.entry, frida_callback(count_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(code.call() == 42);
 	REQUIRE(hits == 1);
@@ -178,8 +180,9 @@ TEST_CASE("Trap backend: failed disarm remains retryable")
 	target_code code;
 	trap_attach_impl man;
 	int hits = 0;
+	auto disarm_cb = [&](const pt_regs &) { ++hits; };
 	const int id =
-		man.create_uprobe_at(code.entry, [&](const pt_regs &) { ++hits; });
+		man.create_uprobe_at(code.entry, frida_callback(disarm_cb));
 	REQUIRE(id >= 0);
 	deny_write = -1;
 	REQUIRE(man.detach_by_id(id) == -EIO);
@@ -201,7 +204,7 @@ TEST_CASE("Trap backend: cross-page patch preserves each page's permissions")
 	REQUIRE(mprotect(code.mapping + code.page, code.page,
 		PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
 	trap_attach_impl man;
-	const int id = man.create_uprobe_at(code.entry, noop_cb);
+	const int id = man.create_uprobe_at(code.entry, frida_callback(noop_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(code.call() == 42);
 	REQUIRE(man.detach_by_id(id) == 0);

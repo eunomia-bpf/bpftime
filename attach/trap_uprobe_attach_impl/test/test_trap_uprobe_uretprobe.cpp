@@ -46,13 +46,13 @@ TEST_CASE("Trap backend: uprobe attach and revert")
 	trap_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr == (void *)&__trap_test_simple_add);
-	int id1 = man.create_uprobe_at(func_addr, std::ref(cap1));
+	int id1 = man.create_uprobe_at(func_addr, frida_callback(cap1));
 	REQUIRE(id1 >= 0);
 	REQUIRE(__trap_test_simple_add(2333, 6666) == 2333 * 2 + 6666);
 	REQUIRE(cap1.hits == 1);
 	REQUIRE(cap1.a == 2333);
 	REQUIRE(cap1.b == 6666);
-	int id2 = man.create_uprobe_at(func_addr, std::ref(cap2));
+	int id2 = man.create_uprobe_at(func_addr, frida_callback(cap2));
 	REQUIRE(id2 >= 0);
 	REQUIRE(id2 != id1);
 	REQUIRE(__trap_test_simple_add(2333, 6666) == 2333 * 2 + 6666);
@@ -82,12 +82,12 @@ TEST_CASE("Trap backend: uretprobe attach and revert")
 	trap_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr != nullptr);
-	int id1 = man.create_uretprobe_at(func_addr, std::ref(cap1));
+	int id1 = man.create_uretprobe_at(func_addr, frida_callback(cap1));
 	REQUIRE(id1 >= 0);
 	REQUIRE(__trap_test_simple_add(2333, 6666) == 2333 * 2 + 6666);
 	REQUIRE(cap1.hits == 1);
 	REQUIRE(cap1.rc == 2333 * 2 + 6666);
-	int id2 = man.create_uretprobe_at(func_addr, std::ref(cap2));
+	int id2 = man.create_uretprobe_at(func_addr, frida_callback(cap2));
 	REQUIRE(id2 >= 0);
 	REQUIRE(__trap_test_simple_add(2333, 6666) == 2333 * 2 + 6666);
 	REQUIRE(cap1.hits == 2);
@@ -114,8 +114,8 @@ TEST_CASE("Trap backend: mixed uprobe and uretprobe")
 	trap_attach_impl man;
 	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr != nullptr);
-	int id1 = man.create_uprobe_at(func_addr, std::ref(entry));
-	int id2 = man.create_uretprobe_at(func_addr, std::ref(exit_cb));
+	int id1 = man.create_uprobe_at(func_addr, frida_callback(entry));
+	int id2 = man.create_uretprobe_at(func_addr, frida_callback(exit_cb));
 	REQUIRE(id1 >= 0);
 	REQUIRE(id2 >= 0);
 	uint64_t i = GENERATE(take(10, random(0, 1000)));
@@ -156,11 +156,13 @@ TEST_CASE("Trap backend: uretprobe on a recursive function")
 	trap_attach_impl man;
 	uint64_t last_ret = 0;
 	auto addr = (void *)&__trap_test_recursive;
-	REQUIRE(man.create_uprobe_at(addr, std::ref(entries)) >= 0);
-	REQUIRE(man.create_uretprobe_at(addr, [&](const pt_regs &regs) {
+	auto recursive_exit_cb = [&](const pt_regs &regs) {
 		exits(regs);
 		last_ret = PT_REGS_RC(&regs);
-	}) >= 0);
+	};
+	REQUIRE(man.create_uprobe_at(addr, frida_callback(entries)) >= 0);
+	REQUIRE(man.create_uretprobe_at(addr,
+					 frida_callback(recursive_exit_cb)) >= 0);
 	REQUIRE(__trap_test_recursive(20) == 210);
 	REQUIRE(entries.n.load() == 21);
 	REQUIRE(exits.n.load() == 21);
@@ -172,10 +174,10 @@ TEST_CASE("Trap backend: instances are independent")
 	trap_hit_counter count_a, count_b;
 	auto addr = (void *)&__trap_test_simple_add;
 	trap_attach_impl a;
-	REQUIRE(a.create_uprobe_at(addr, std::ref(count_a)) >= 0);
+	REQUIRE(a.create_uprobe_at(addr, frida_callback(count_a)) >= 0);
 	{
 		trap_attach_impl b;
-		REQUIRE(b.create_uprobe_at(addr, std::ref(count_b)) >= 0);
+		REQUIRE(b.create_uprobe_at(addr, frida_callback(count_b)) >= 0);
 		__trap_test_simple_add(1, 2);
 		REQUIRE(count_a.n.load() == 1);
 		REQUIRE(count_b.n.load() == 1);

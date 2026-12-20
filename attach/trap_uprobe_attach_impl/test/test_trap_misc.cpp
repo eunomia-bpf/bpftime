@@ -38,11 +38,13 @@ TEST_CASE("Trap backend: callback cannot enter the detach control path")
 {
 	trap_attach_impl man;
 	int callback_error = 0;
-	int id = man.create_uprobe_at(
+	int id = 0;
+	auto detach_guard_cb = [&](const pt_regs &) {
+		callback_error = man.detach_by_id(id);
+	};
+	id = man.create_uprobe_at(
 		(void *)&__trap_private_data_target,
-		[&](const pt_regs &) {
-			callback_error = man.detach_by_id(id);
-		});
+		frida_callback(detach_guard_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(__trap_private_data_target(41) == 42);
 	REQUIRE(callback_error == -EOPNOTSUPP);
@@ -163,9 +165,10 @@ TEST_CASE("Trap backend: chains to a pre-existing SIGTRAP handler")
 	int probe_hits = 0;
 	{
 		trap_attach_impl man;
+		auto chain_cb = [&](const pt_regs &) { ++probe_hits; };
 		REQUIRE(man.create_uprobe_at(
 				(void *)&__trap_chain_target,
-				[&](const pt_regs &) { ++probe_hits; }) >= 0);
+				frida_callback(chain_cb)) >= 0);
 		REQUIRE(__trap_chain_target(1) == 101);
 		REQUIRE(probe_hits == 1);
 		REQUIRE(host_handler_hits == 0);

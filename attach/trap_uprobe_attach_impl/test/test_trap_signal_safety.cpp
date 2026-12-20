@@ -16,6 +16,7 @@ extern "C" TRAP_TEST_TARGET int __trap_throw_target(int x)
 using namespace bpftime;
 using namespace bpftime::attach::trap;
 using namespace bpftime::attach;
+using bpftime::attach::frida_callback;
 
 // Wraps malloc so the probe sits on our symbol, not libc's.
 extern "C" TRAP_TEST_TARGET void *__trap_ss_alloc(size_t n)
@@ -33,9 +34,9 @@ static void attach_alloc_probes(trap_attach_impl &man,
 				trap_hit_counter &exit_cb)
 {
 	REQUIRE(man.create_uprobe_at((void *)&__trap_ss_alloc,
-				     std::ref(entry)) >= 0);
+				     frida_callback(entry)) >= 0);
 	REQUIRE(man.create_uretprobe_at((void *)&__trap_ss_alloc,
-				       std::ref(exit_cb)) >= 0);
+				       frida_callback(exit_cb)) >= 0);
 }
 
 TEST_CASE("Trap backend: handler signal-safety under allocator stress")
@@ -107,7 +108,7 @@ TEST_CASE("Trap backend: a normal probe callback does not count an exception")
 	const uint64_t before = trap_callback_exception_count();
 	trap_hit_counter hits;
 	REQUIRE(man.create_uprobe_at((void *)&__trap_throw_target,
-				     std::ref(hits)) >= 0);
+				     frida_callback(hits)) >= 0);
 	REQUIRE(__trap_throw_target(7) == 8);
 	REQUIRE(hits.n.load() == 1);
 	REQUIRE(trap_callback_exception_count() == before);

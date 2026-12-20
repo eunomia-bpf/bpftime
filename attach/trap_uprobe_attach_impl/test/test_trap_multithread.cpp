@@ -9,6 +9,7 @@
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
+using bpftime::attach::frida_callback;
 
 extern "C" TRAP_TEST_TARGET uint64_t
 __trap_mt_target(uint64_t a, uint64_t b)
@@ -25,16 +26,18 @@ TEST_CASE("Trap backend: no lost events under contention")
 		sum_rets{ 0 }, expected_args{ 0 }, expected_rets{ 0 };
 	trap_attach_impl man;
 	auto addr = (void *)&__trap_mt_target;
-	REQUIRE(man.create_uprobe_at(addr, [&](const pt_regs &regs) {
+	auto entry_cb = [&](const pt_regs &regs) {
 		entries.fetch_add(1, std::memory_order_relaxed);
 		sum_args.fetch_add(PT_REGS_PARM1(&regs),
 				   std::memory_order_relaxed);
-	}) >= 0);
-	REQUIRE(man.create_uretprobe_at(addr, [&](const pt_regs &regs) {
+	};
+	REQUIRE(man.create_uprobe_at(addr, frida_callback(entry_cb)) >= 0);
+	auto exit_cb = [&](const pt_regs &regs) {
 		exits.fetch_add(1, std::memory_order_relaxed);
 		sum_rets.fetch_add(PT_REGS_RC(&regs),
 				   std::memory_order_relaxed);
-	}) >= 0);
+	};
+	REQUIRE(man.create_uretprobe_at(addr, frida_callback(exit_cb)) >= 0);
 	auto threads = trap_spawn_workers(THREADS, [&](int t) {
 		uint64_t local_args = 0, local_rets = 0;
 		for (int i = 0; i < ITERATIONS; i++) {
@@ -73,12 +76,12 @@ TEST_CASE("Trap backend: attach/detach while the function is hot")
 	bool attach_ok = true, detach_ok = true, every_round_hit = true;
 	for (int round = 0; round < 50; round++) {
 		trap_hit_counter hits;
-		int id = man.create_uprobe_at(addr, std::ref(hits));
+		int id = man.create_uprobe_at(addr, frida_callback(hits));
 		if (id < 0) {
 			attach_ok = false;
 			break;
 		}
-		int rid = man.create_uretprobe_at(addr, std::ref(hits));
+		int rid = man.create_uretprobe_at(addr, frida_callback(hits));
 		if (rid < 0) {
 			attach_ok = false;
 			man.detach_by_id(id);

@@ -76,7 +76,7 @@ extern "C" int install_probes(void *target, std::atomic<unsigned> *hits)
 		return -EIO;
 	spdlog::set_level(spdlog::level::trace);
 	manager = new trap_attach_impl;
-	entry_id = manager->create_uprobe_at(target, [hits](const pt_regs &) {
+	auto entry_cb = [hits](const pt_regs &) {
 		uint64_t value = 0, worker = 4;
 		if (bpftime_trap_get_func_arg(0, 1, &worker, 0, 0) == 0 &&
 		    worker < 4)
@@ -87,18 +87,21 @@ extern "C" int install_probes(void *target, std::atomic<unsigned> *hits)
 			    (uint64_t)-EINVAL &&
 		    bpftime_set_retval(1) == (uint64_t)-EINVAL)
 			hits[0].fetch_add(1, std::memory_order_relaxed);
-	});
+	};
+	entry_id = manager->create_uprobe_at(
+		target, frida_callback(entry_cb));
 	if (entry_id < 0)
 		return entry_id;
+	auto return_cb = [hits](const pt_regs &) {
+		uint64_t value = 0;
+		if (bpftime_trap_get_func_ret(0, &value, 0, 0, 0) ==
+			    0 &&
+		    value == 42)
+			hits[0].fetch_add(1,
+					  std::memory_order_relaxed);
+	};
 	return_id = manager->create_uretprobe_at(
-		target, [hits](const pt_regs &) {
-			uint64_t value = 0;
-			if (bpftime_trap_get_func_ret(0, &value, 0, 0, 0) ==
-				    0 &&
-			    value == 42)
-				hits[0].fetch_add(1,
-						  std::memory_order_relaxed);
-		});
+		target, frida_callback(return_cb));
 	return return_id < 0 ? return_id : 0;
 }
 

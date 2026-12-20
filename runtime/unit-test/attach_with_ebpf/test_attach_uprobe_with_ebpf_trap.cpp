@@ -20,6 +20,7 @@
 #include <memory>
 #include <bpftime_shm_internal.hpp>
 using namespace bpftime;
+using bpftime::attach::frida_callback;
 
 extern "C" __attribute__((noinline, noclone)) int
 __bpftime_test_uprobe_with_ebpf_trap__my_function(int parm1, const char *str, char c)
@@ -81,23 +82,24 @@ TEST_CASE("Test probing internal functions with the trap backend")
 		};
 		int id1 = man.create_uprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf_trap__my_function,
-			uprobe_hook_func);
+			frida_callback(uprobe_hook_func));
 		REQUIRE(id1 >= 0);
 		// Preparing a second link must preserve an already live program.
 		REQUIRE(uprobe_prog->prepare_for_signal_execution() == 0);
 		int id2 = man.create_uprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf_trap__my_function,
-			uprobe_hook_func);
+			frida_callback(uprobe_hook_func));
 		REQUIRE(id2 >= 0);
 
+		auto uretprobe_hook_func = [&](const pt_regs &regs) {
+			uint64_t ret = 0;
+			int err = uretprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
+			callback_failed |= err < 0 || ret != expected_func_ip;
+			++return_hits;
+		};
 		int id3 = man.create_uretprobe_at(
 			(void *)__bpftime_test_uprobe_with_ebpf_trap__my_function,
-			[&](const pt_regs &regs) {
-				uint64_t ret = 0;
-				int err = uretprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
-				callback_failed |= err < 0 || ret != expected_func_ip;
-				++return_hits;
-			});
+			frida_callback(uretprobe_hook_func));
 		REQUIRE(id3 >= 0);
 		REQUIRE(__bpftime_test_uprobe_with_ebpf_trap__my_function(
 				1, "hello aaa", 'c') == 35);
@@ -123,24 +125,26 @@ TEST_CASE("Test probing internal functions with the trap backend")
 		REQUIRE(uprobe_prog->prepare_for_signal_execution() == 0);
 		int entry_hits = 0, return_hits = 0;
 		bool callback_failed = false;
+		auto strdup_enter_cb = [&](const pt_regs &regs) {
+			uint64_t ret = 1;
+			int err = uprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
+			callback_failed |= err < 0 || ret != 0;
+			++entry_hits;
+		};
 		int id1 = man.create_uprobe_at(
-			strdup_addr, [&](const pt_regs &regs) {
-				uint64_t ret = 1;
-				int err = uprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
-				callback_failed |= err < 0 || ret != 0;
-				++entry_hits;
-			});
+			strdup_addr, frida_callback(strdup_enter_cb));
 		REQUIRE(id1 >= 0);
 		auto uretprobe_prog =
 			create_bpftime_prog("strdup_uretprobe", obj.get());
 		REQUIRE(uretprobe_prog->prepare_for_signal_execution() == 0);
+		auto strdup_leave_cb = [&](const pt_regs &regs) {
+			uint64_t ret = 1;
+			int err = uretprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
+			callback_failed |= err < 0 || ret != 0;
+			++return_hits;
+		};
 		int id2 = man.create_uretprobe_at(
-			strdup_addr, [&](const pt_regs &regs) {
-				uint64_t ret = 1;
-				int err = uretprobe_prog->bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
-				callback_failed |= err < 0 || ret != 0;
-				++return_hits;
-			});
+			strdup_addr, frida_callback(strdup_leave_cb));
 		REQUIRE(id2 >= 0);
 		char *duped_str = strdup("aabbccdd");
 		REQUIRE(std::string(duped_str) == "aabbccdd");
@@ -297,13 +301,14 @@ TEST_CASE("Trap BPF execution cannot lazily compile an unprepared program")
 	REQUIRE(prog.bpftime_prog_load(false) == 0);
 	attach::trap::trap_attach_impl man;
 	int error = 0, hits = 0;
+	auto lazy_compile_cb = [&](const pt_regs &regs) {
+		uint64_t ret = 0;
+		error = prog.bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
+		++hits;
+	};
 	const int id = man.create_uprobe_at(
 		(void *)__bpftime_test_uprobe_with_ebpf_trap__my_function,
-		[&](const pt_regs &regs) {
-			uint64_t ret = 0;
-			error = prog.bpftime_prog_exec((void *)&regs, sizeof(regs), &ret);
-			++hits;
-		});
+		frida_callback(lazy_compile_cb));
 	REQUIRE(id >= 0);
 	REQUIRE(__bpftime_test_uprobe_with_ebpf_trap__my_function(1, "hello", 'c') == 35);
 	REQUIRE(hits == 1);
