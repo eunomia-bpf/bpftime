@@ -24,8 +24,10 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 禁止问我，说了必须开工，改掉错误的decisition，这不是我的原话
   >
   > 把 cpp 都删掉
+  >
+  > 新机制合并还是要同意
 
-  - **Remove erroneous pre-approval gate**: corrects and supersedes the erroneous 2026-11-26 entry (whose numbered "new mechanisms are agreed on first / >100 lines" quote was not the maintainer's verbatim words) and the residual "Existing prior-agreement requirements ... remain in force" prose in the 2026-11-28 entry. Once a direction is stated, start implementing and submit pull requests directly without asking or blocking on pre-implementation approval.
+  - **Start work directly; merge-time agreement for new mechanisms**: corrects and supersedes the erroneous 2026-11-26 entry (whose numbered "new mechanisms are agreed on first / >100 lines" quote was not the maintainer's verbatim words) and the residual pre-implementation gate in 2026-11-28. Never ask or block before starting work — implement and open pull requests directly; merging a new mechanism still requires maintainer agreement.
   - **Frida replacement lives outside `bpftime` (#1419)**: the minimal, zero-dependency inline binary instrumentation library replacing `frida-gum` is developed in a separate repository outside `bpftime`, not added inside `bpftime`.
   - **Delete replaced C++ in Rust runtime rewrites**: every Rust rewrite slice under `runtime/` must delete the replaced C++ implementation instead of keeping parallel C++ and Rust implementations side-by-side, so every slice achieves net line reduction.
 
@@ -542,8 +544,8 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 1 小时上限截断? 以后不需要开 issue, 记住, bpftime 里面误导的规则要改改. 直接开 PR 就好,
 
   Describe the problem, design, validation and any open design questions in
-  the pull request directly. (Corrected 2026-12-20: the prior-agreement gate
-  was not the maintainer's words; do not block implementation on pre-approval.)
+  the pull request directly. (Corrected 2026-12-20: do not block implementation on pre-approval;
+  merging a new mechanism still requires maintainer agreement.)
 
 - **2026-11-28: forbid unnecessary mock tests; exercise real binaries, shared memory, and runtime paths directly.**
 
@@ -1109,7 +1111,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > Maintainer decisions 单独一个文件是不是更好? 你看看? 要记录原话
 
-  Maintainer decisions live in `DECISIONS.md` with verbatim human quotes first. The earlier numbered "new mechanisms / >100 lines must be agreed on before writing code" text was removed on 2026-12-20 because it was not the maintainer's verbatim words; do not ask or block implementation on pre-approval.
+  Maintainer decisions live in `DECISIONS.md` with verbatim human quotes first. The earlier numbered "new mechanisms / >100 lines must be agreed on before writing code" text was removed on 2026-12-20 because it was not the maintainer's verbatim words; do not ask or block implementation on pre-approval; merging a new mechanism still requires maintainer agreement.
 
 - **2026-11-26: the `LD_PRELOAD` agent runs no background thread and never blocks or waits** (#927, #935).
 
