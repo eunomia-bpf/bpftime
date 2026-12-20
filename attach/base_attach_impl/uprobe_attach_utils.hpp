@@ -13,13 +13,19 @@ namespace bpftime::attach
 {
 #include "uprobe.h"
 
-inline std::optional<std::string> resolve_mapped_module_path(std::string_view name)
+inline std::optional<std::string>
+resolve_mapped_module_path(std::string_view name)
 {
 	std::string input(name);
 #ifdef __linux__
-	char path[PATH_MAX] = {};
-	const char *p = bpftime_uprobe_path(input.c_str(), path);
-	return p ? std::optional<std::string>(p) : std::nullopt;
+	if (!name.starts_with("/proc/") || name.size() >= PATH_MAX)
+		return input;
+	// Parsing finishes before the resolver writes the mapped pathname.
+	input.resize(PATH_MAX);
+	if (!bpftime_uprobe_path(input.c_str(), input.data()))
+		return std::nullopt;
+	input.resize(std::char_traits<char>::length(input.c_str()));
+	return input;
 #else
 	return input;
 #endif

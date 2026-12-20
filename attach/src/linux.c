@@ -24,7 +24,7 @@ bool bpftime_file_id(const char *path, uint64_t *id)
 }
 
 struct batch {
-	size_t index, skip, count, left;
+	size_t index, skip, count, left, capacity;
 	char *path;
 	uintptr_t *addr;
 	bool symbols;
@@ -39,10 +39,15 @@ static int capture(struct dl_phdr_info *m, size_t size, void *data)
 		b->skip--;
 		return 0;
 	}
-	const char *name = m->dlpi_name && *m->dlpi_name ? m->dlpi_name : (idx == 0 ? b->path : "");
+	const char *name = m->dlpi_name && *m->dlpi_name ?
+				   m->dlpi_name :
+				   (idx == 0 ? b->path : "");
 	size_t len = strnlen(name, b->left);
-	if (len == b->left || b->count == 128)
+	if (len == b->left || b->count == b->capacity) {
+		if (!b->count)
+			b->count = SIZE_MAX;
 		return 1;
+	}
 	if (name != b->path)
 		memcpy(b->path, name, len + 1);
 	b->path += len + 1;
@@ -58,9 +63,16 @@ static int capture(struct dl_phdr_info *m, size_t size, void *data)
 	return 0;
 }
 
-size_t bpftime_modules(size_t skip, char *path, uintptr_t *addr, bool symbols)
+size_t bpftime_modules(size_t skip, char *path, size_t len, uintptr_t *addr,
+		       size_t capacity, bool symbols)
 {
-	struct batch b = { 0, skip, 0, PATH_MAX, path, addr, symbols };
+	if (!skip) {
+		ssize_t n = readlink("/proc/self/exe", path, len);
+		if (n == (ssize_t)len)
+			return SIZE_MAX;
+		path[n < 0 ? 0 : n] = 0;
+	}
+	struct batch b = { 0, skip, 0, len, capacity, path, addr, symbols };
 	dl_iterate_phdr(capture, &b);
 	return b.count;
 }
@@ -103,8 +115,11 @@ const char *bpftime_uprobe_path(const char *name, char *buf)
 	unsigned pid;
 	unsigned long long lo, hi;
 	int n;
-	if (sscanf(name, "/proc/%u/map_files/%llx-%llx%n", &pid, &lo, &hi, &n) != 3 ||
+	if (sscanf(name, "/proc/%u/map_files/%llx-%llx%n", &pid, &lo, &hi,
+		   &n) != 3 ||
 	    name[n])
 		return name;
-	return (pid_t)pid == getpid() && bpftime_mapped_path(lo, hi, buf) ? buf : NULL;
+	return (pid_t)pid == getpid() && bpftime_mapped_path(lo, hi, buf) ?
+		       buf :
+		       NULL;
 }
