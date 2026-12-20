@@ -2,6 +2,7 @@
 
 #include "handler/perf_event_handler.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "common_def.hpp"
 #if defined(__linux__)
@@ -100,6 +101,17 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 								&perf_fd,
 								0) == 0);
 		}
+		std::array<uint8_t, UINT16_MAX> oversized{};
+		auto data = reinterpret_cast<uint64_t>(oversized.data());
+		CHECK(bpf_perf_event_output(0, map_fd, 0, data,
+					    oversized.size()) == UINT64_MAX);
+		auto *perf = bpftime::shm_holder.global_shared_memory
+				     .try_get_software_perf_data(perf_fd);
+		REQUIRE(perf);
+		REQUIRE(perf->write_lock.lock("test-hold"));
+		auto busy = bpf_perf_event_output(0, map_fd, 0, data, 1);
+		perf->write_lock.unlock();
+		CHECK(busy == UINT64_MAX);
 		expected_ret = 0;
 	}
 
@@ -117,7 +129,7 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 }
 
 #if BPFTIME_BUILD_WITH_LIBBPF
-TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
+TEST_CASE("Shared perf output returns errors without changing host errno",
 	  "[perf_event][kernel_user]")
 {
 	// With BPF privileges the map is backed by a real kernel perf event
@@ -155,20 +167,26 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 
 	// A record is limited to 448 bytes.
 	std::array<uint8_t, 449> payload{};
-	errno = 0;
+	errno = EDOM;
+	CHECK(bpftime_shared_perf_event_output(-1, payload.data(), 16) ==
+	      -EINVAL);
+	CHECK(errno == EDOM);
 	CHECK(bpftime_shared_perf_event_output(cleanup.map_fd, payload.data(),
-					       payload.size()) == -1);
-	CHECK(errno == E2BIG);
-	// A map whose kernel side cannot be resolved (map id 0 never exists)
-	// reports -1/EPERM on output instead of throwing, with or without
-	// privileges.
+					       payload.size()) == -E2BIG);
+	CHECK(errno == EDOM);
+	CHECK(bpf_perf_event_output(0, cleanup.map_fd, 0,
+				    reinterpret_cast<uint64_t>(payload.data()),
+				    payload.size()) == UINT64_MAX);
+	CHECK(errno == EDOM);
+
+	// Map id 0 cannot resolve to a kernel ring.
 	attr.kernel_bpf_map_id = 0;
 	const int broken_fd = bpftime_maps_create(-1, "errno_perf_bad", attr);
 	REQUIRE(broken_fd >= 0);
-	errno = 0;
+	errno = EDOM;
 	CHECK(bpftime_shared_perf_event_output(broken_fd, payload.data(), 16) ==
-	      -1);
-	CHECK(errno == EPERM);
+	      -EPERM);
+	CHECK(errno == EDOM);
 	bpftime_close(broken_fd);
 	close(broken_fd);
 }
