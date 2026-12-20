@@ -181,3 +181,6 @@ endif()
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
+
+target_include_directories(bpftime_runtime_tests PRIVATE ${CMAKE_BINARY_DIR}/agent/generated)
+add_dependencies(bpftime_runtime_tests bpftime_agent_rs)

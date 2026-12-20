@@ -8,23 +8,56 @@ static FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-    fn bind(fd: i32, addr: *const SockaddrUn, len: u32) -> i32;
-    fn connect(fd: i32, addr: *const SockaddrUn, len: u32) -> i32;
-    fn listen(fd: i32, backlog: i32) -> i32;
-    fn accept4(fd: i32, addr: *mut c_void, len: *mut u32, flags: i32) -> i32;
-    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
-    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
-    fn shutdown(fd: i32, how: i32) -> i32; fn close(fd: i32) -> i32;
-    fn getsockopt(fd: i32, level: i32, name: i32, value: *mut Ucred, len: *mut u32) -> i32;
-    fn setsockopt(fd: i32, level: i32, name: i32, value: *const Timeval, len: u32) -> i32;
     fn pthread_create(thread: *mut usize, attr: *const c_void, f: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> i32;
-    fn pthread_detach(thread: usize) -> i32; fn usleep(usec: u32) -> i32;
-    fn __errno_location() -> *mut i32;
+    fn pthread_detach(thread: usize) -> i32;
     fn dl_iterate_phdr(f: unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> i32, data: *mut c_void) -> i32;
     fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
 }
-#[cfg(target_os = "macos")] extern "C" { fn close(fd: i32) -> i32; }
+// Linux returns -errno directly; libc's syscall/socket wrappers write host TLS.
+#[cfg(target_os = "linux")]
+unsafe fn raw(nr: usize, args: &[usize]) -> isize {
+    let mut a = [0usize; 6];
+    for (dst, src) in a.iter_mut().zip(args) { *dst = *src; }
+    let result: isize;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("syscall", inlateout("rax") nr => result,
+        in("rdi") a[0], in("rsi") a[1], in("rdx") a[2], in("r10") a[3],
+        in("r8") a[4], in("r9") a[5], lateout("rcx") _, lateout("r11") _, options(nostack));
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("svc 0", in("x8") nr, inlateout("x0") a[0] => result,
+        in("x1") a[1], in("x2") a[2], in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
+    #[cfg(target_arch = "riscv64")]
+    core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a[0] => result,
+        in("a1") a[1], in("a2") a[2], in("a3") a[3], in("a4") a[4], in("a5") a[5], options(nostack));
+    result
+}
+#[cfg(target_os = "linux")]
+macro_rules! syscall {
+    ($x86:expr, $generic:expr, $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        pub(super) unsafe fn $name($($arg: $ty),*) -> $ret {
+            #[cfg(target_arch = "x86_64")] let nr = $x86;
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))] let nr = $generic;
+            raw(nr, &[$($arg as usize),*]) as $ret
+        }
+    };
+}
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    syscall!(41, 198, socket(domain: i32, kind: i32, protocol: i32) -> i32);
+    syscall!(49, 200, bind(fd: i32, addr: *const SockaddrUn, len: u32) -> i32);
+    syscall!(42, 203, connect(fd: i32, addr: *const SockaddrUn, len: u32) -> i32);
+    syscall!(50, 201, listen(fd: i32, backlog: i32) -> i32);
+    syscall!(288, 242, accept4(fd: i32, addr: *mut c_void, len: *mut u32, flags: i32) -> i32);
+    syscall!(45, 207, recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: usize, alen: usize) -> isize);
+    syscall!(44, 206, sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: usize, alen: usize) -> isize);
+    syscall!(48, 210, shutdown(fd: i32, how: i32) -> i32);
+    syscall!(3, 57, close(fd: i32) -> i32);
+    syscall!(55, 209, getsockopt(fd: i32, level: i32, name: i32, value: *mut Ucred, len: *mut u32) -> i32);
+    syscall!(54, 208, setsockopt(fd: i32, level: i32, name: i32, value: *const Timeval, len: u32) -> i32);
+    syscall!(35, 101, nanosleep(req: *const Timeval, rem: usize) -> i32);
+}
+#[cfg(target_os = "linux")] use linux::*;
 #[repr(C)] struct Timeval { sec: i64, usec: i64 }
 #[repr(C)] struct Ucred { pid: u32, uid: u32, gid: u32 }
 #[repr(C)] struct SockaddrUn { family: u16, path: [u8; 108] }
@@ -68,9 +101,9 @@ fn decimal(buf: &mut [u8], pos: &mut usize, mut value: u64) {
         let mut ok = unsafe { connect(fd, &addr, addr_len) == 0 };
         let (total, mut off) = (8 + len, 0);
         while ok && off < total {
-            let n = unsafe { send(fd, req.as_ptr().add(off), total - off, 0x4000) };
+            let n = unsafe { sendto(fd, req.as_ptr().add(off), total - off, 0x4000, 0, 0) };
             if n > 0 { off += n as usize; }
-            else if n < 0 && unsafe { *__errno_location() } == 4 { continue; }
+            else if n == -4 { continue; }
             else { ok = false; }
         }
         if ok { unsafe { shutdown(fd, 1); } }
@@ -129,22 +162,6 @@ pub fn for_each_kv(data: *const c_char, mut f: impl FnMut(&[u8], &[u8]) -> bool)
     });
     result
 }
-#[no_mangle] pub extern "C" fn bpftime_agent_apply_kv_overrides(data: *const c_char) {
-    for_each_kv(data, |key, value| {
-        let name: &[u8] = if key == b"cuda_late_ptx_dir" { b"BPFTIME_CUDA_LATE_PTX_DIR\0" }
-        else if key == b"cuda_disable_cuobjdump" { b"BPFTIME_CUDA_DISABLE_CUOBJDUMP\0" }
-        else { return true; };
-        if value.len() >= 4096 {
-            unsafe { bpftime_agent_backend_log(0, b"bpftime-agent: ignoring oversized CUDA override\0".as_ptr()) };
-            return true;
-        }
-        let mut buf = [0u8; 4096];
-        let mut at = 0; put_bytes(&mut buf, &mut at, value);
-        unsafe { setenv(name.as_ptr().cast(), buf.as_ptr().cast(), 1); }
-        true
-    });
-}
-
 #[cfg(target_os = "linux")]
 fn response(buf: &mut [u8], rc: i32, op: &[u8]) -> usize {
     let mut n = 0;
@@ -163,9 +180,9 @@ extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         if STOP.load(Ordering::Acquire) { return core::ptr::null_mut(); }
         let cfd = unsafe { accept4(FD.load(Ordering::Acquire), core::ptr::null_mut(), core::ptr::null_mut(), 0o2000000) };
         if cfd < 0 {
-            if unsafe { *__errno_location() } == 4 { continue; }
+            if cfd == -4 { continue; }
             if STOP.load(Ordering::Acquire) { return core::ptr::null_mut(); }
-            unsafe { usleep(10_000); } continue;
+            unsafe { nanosleep(&Timeval { sec: 0, usec: 10_000_000 }, 0); } continue;
         }
         let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
         let mut clen = core::mem::size_of::<Ucred>() as u32;
@@ -175,15 +192,15 @@ extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         set_timeout(cfd);
         let mut len = 0usize;
         while len <= MAX_REQUEST {
-            let n = unsafe { recv(cfd, req.as_mut_ptr().add(len), MAX_REQUEST + 1 - len, 0) };
+            let n = unsafe { recvfrom(cfd, req.as_mut_ptr().add(len), MAX_REQUEST + 1 - len, 0, 0, 0) };
             if n > 0 { len += n as usize; continue; }
-            if n < 0 && unsafe { *__errno_location() } == 4 { continue; }
+            if n == -4 { continue; }
             break;
         }
         if len > MAX_REQUEST {
             unsafe {
-                send(cfd, b"err too_large\n".as_ptr(), 14, 0x4000); shutdown(cfd, 1);
-                for _ in 0..16 { if recv(cfd, req.as_mut_ptr(), req.len(), 0x40) <= 0 { break; } }
+                sendto(cfd, b"err too_large\n".as_ptr(), 14, 0x4000, 0, 0); shutdown(cfd, 1);
+                for _ in 0..16 { if recvfrom(cfd, req.as_mut_ptr(), req.len(), 0x40, 0, 0) <= 0 { break; } }
                 close(cfd);
             }
             continue;
@@ -204,10 +221,10 @@ extern "C" fn worker(_: *mut c_void) -> *mut c_void {
                 decimal(&mut resp, &mut n, epoch); put(&mut resp, &mut n, b'\n'); n
             }
         } else { let mut n = 0; put_bytes(&mut resp, &mut n, b"unknown\n"); n };
-        unsafe { send(cfd, resp.as_ptr(), out_len, 0x4000); close(cfd); }
+        unsafe { sendto(cfd, resp.as_ptr(), out_len, 0x4000, 0, 0); close(cfd); }
     }
 }
-#[cfg(target_os = "linux")] extern "C" fn stop_server() {
+#[cfg(target_os = "linux")] pub(crate) fn stop_server() {
     STOP.store(true, Ordering::Release);
     let fd = FD.swap(-1, Ordering::AcqRel);
     if fd >= 0 { unsafe { close(fd); } }
@@ -218,15 +235,30 @@ extern "C" fn worker(_: *mut c_void) -> *mut c_void {
         if !injected && !enabled || STARTED.swap(true, Ordering::AcqRel) { return; }
         let (addr, len) = address(unsafe { getpid() });
         let fd = unsafe { socket(1, 1 | 0o2000000, 0) };
-        if fd < 0 { unsafe { bpftime_agent_backend_ipc_error(0); } return; }
-        if unsafe { bind(fd, &addr, len) } != 0 { unsafe { bpftime_agent_backend_ipc_error(1); close(fd); } return; }
-        if unsafe { listen(fd, 8) } != 0 { unsafe { bpftime_agent_backend_ipc_error(2); close(fd); } return; }
+        if fd < 0 { unsafe { bpftime_agent_backend_ipc_error(0, -fd); } return; }
+        let rc = unsafe { bind(fd, &addr, len) };
+        if rc != 0 { unsafe { bpftime_agent_backend_ipc_error(1, -rc); close(fd); } return; }
+        let rc = unsafe { listen(fd, 8) };
+        if rc != 0 { unsafe { bpftime_agent_backend_ipc_error(2, -rc); close(fd); } return; }
         FD.store(fd, Ordering::Release); STOP.store(false, Ordering::Release);
         let mut tid = 0usize;
         if unsafe { pthread_create(&mut tid, core::ptr::null(), worker, core::ptr::null_mut()) } != 0 {
             STOP.store(true, Ordering::Release); FD.store(-1, Ordering::Release);
             unsafe { close(fd); } return;
         }
-        unsafe { pthread_detach(tid); atexit(stop_server); }
+        unsafe { pthread_detach(tid); }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn absent_listener_preserves_errno() {
+        extern "C" { fn __errno_location() -> *mut i32; }
+        unsafe { *__errno_location() = 123; }
+        let forwarded = super::bpftime_agent_try_forward(core::ptr::null());
+        let error = unsafe { *__errno_location() };
+        assert!(!forwarded);
+        assert_eq!(error, 123);
     }
 }

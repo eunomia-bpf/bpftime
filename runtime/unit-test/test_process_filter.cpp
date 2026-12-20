@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
-#include "../agent/process_filter.hpp"
+#include "bpftime_agent_rs.h"
+#include "bpftime_config.hpp"
 #include <cstring>
 #include <string>
 #if defined(__linux__)
@@ -9,60 +10,57 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-using bpftime::agent::process_filter_skips;
-using bpftime::agent::process_name_in_list;
 TEST_CASE("process filter defaults to allowing every process",
 	  "[agent][process_filter]")
 {
-	REQUIRE_FALSE(process_filter_skips(nullptr, nullptr, "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips("", "", "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips(nullptr, "", nullptr, nullptr));
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips(nullptr, nullptr, "sh", "dash"));
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips("", "", "sh", "dash"));
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips(nullptr, "", nullptr, nullptr));
 }
 TEST_CASE("deny list matches a basename and wins over allow",
 	  "[agent][process_filter]")
 {
-	REQUIRE(process_filter_skips("sh,bash", nullptr, "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips("sh,bash", nullptr, "cat", "cat"));
-	REQUIRE(process_filter_skips("bash", "bash", "bash", "bash"));
+	REQUIRE(bpftime_agent_process_filter_skips("sh,bash", nullptr, "sh", "dash"));
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips("sh,bash", nullptr, "cat", "cat"));
+	REQUIRE(bpftime_agent_process_filter_skips("bash", "bash", "bash", "bash"));
 }
 TEST_CASE("non-empty allow list requires a basename match",
 	  "[agent][process_filter]")
 {
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3,python3.11",
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips(nullptr, "python3,python3.11",
 					   "python3", "python3.11"));
-	REQUIRE(process_filter_skips(nullptr, "python3", "sed", "sed"));
+	REQUIRE(bpftime_agent_process_filter_skips(nullptr, "python3", "sed", "sed"));
 }
 TEST_CASE("list tokens trim whitespace and empty tokens are ignored",
 	  "[agent][process_filter]")
 {
 	const char *list = " python3 ,\tpython3.11, ,";
-	REQUIRE(process_name_in_list("python3", list));
-	REQUIRE(process_name_in_list("python3.11", list));
-	REQUIRE_FALSE(process_name_in_list("python", list));
-	REQUIRE_FALSE(process_name_in_list("python3", ""));
-	REQUIRE_FALSE(process_name_in_list(nullptr, list));
+	REQUIRE(bpftime_agent_process_name_in_list("python3", list));
+	REQUIRE(bpftime_agent_process_name_in_list("python3.11", list));
+	REQUIRE_FALSE(bpftime_agent_process_name_in_list("python", list));
+	REQUIRE_FALSE(bpftime_agent_process_name_in_list("python3", ""));
+	REQUIRE_FALSE(bpftime_agent_process_name_in_list(nullptr, list));
 }
 TEST_CASE("invoked name or resolved exe name can match (symlinked exe)",
 	  "[agent][process_filter]")
 {
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3", "python3",
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips(nullptr, "python3", "python3",
 					   "python3.11"));
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3.11", "python3",
+	REQUIRE_FALSE(bpftime_agent_process_filter_skips(nullptr, "python3.11", "python3",
 					   "python3.11"));
-	REQUIRE(process_filter_skips(nullptr, "python3.10", "python3",
+	REQUIRE(bpftime_agent_process_filter_skips(nullptr, "python3.10", "python3",
 				     "python3.11"));
-	REQUIRE(process_filter_skips("python3.11", "python3", "python3",
+	REQUIRE(bpftime_agent_process_filter_skips("python3.11", "python3", "python3",
 				     "python3.11"));
 }
 TEST_CASE("deleted executable marker is stripped before basename matching",
 	  "[agent][process_filter]")
 {
-	using bpftime::agent::strip_deleted_marker;
 	for (const char *path :
 	     { "/usr/bin/python3.11 (deleted)", "/usr/bin/python3.11" }) {
 		char buf[64];
 		strcpy(buf, path);
-		strip_deleted_marker(buf);
+		bpftime_agent_strip_deleted_marker(buf);
 		REQUIRE(strcmp(strrchr(buf, '/') + 1, "python3.11") == 0);
 	}
 }
@@ -85,19 +83,19 @@ struct filter_env_guard {
 };
 TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 {
-	using bpftime::agent::should_skip_agent_process;
+	const auto &c = bpftime::get_agent_bootstrap_config();
 	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS"),
 		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
 	setenv("BPFTIME_AGENT_DENY_PROCESS", "sh", 1);
 	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "", 1);
 	bpftime::reload_agent_bootstrap_config_from_env();
-	REQUIRE(should_skip_agent_process("sh"));
-	REQUIRE_FALSE(should_skip_agent_process("python3"));
+	REQUIRE(bpftime_agent_should_skip_process(c.invalid_process_filter, c.deny_process, c.allow_process, "sh"));
+	REQUIRE_FALSE(bpftime_agent_should_skip_process(c.invalid_process_filter, c.deny_process, c.allow_process, "python3"));
 	setenv("BPFTIME_AGENT_DENY_PROCESS", "", 1);
 	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "python3", 1);
 	bpftime::reload_agent_bootstrap_config_from_env();
-	REQUIRE_FALSE(should_skip_agent_process("python3"));
-	REQUIRE(should_skip_agent_process("sed"));
+	REQUIRE_FALSE(bpftime_agent_should_skip_process(c.invalid_process_filter, c.deny_process, c.allow_process, "python3"));
+	REQUIRE(bpftime_agent_should_skip_process(c.invalid_process_filter, c.deny_process, c.allow_process, "sed"));
 }
 TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	  "[agent][process_filter]")

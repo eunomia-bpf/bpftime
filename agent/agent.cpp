@@ -2,7 +2,6 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "bpftime_agent_rs.h"
-#include "process_filter.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
 #include <array>
@@ -89,7 +88,13 @@ static void reset_syscall_global() noexcept
 #endif
 }
 
-extern "C" bool bpftime_agent_backend_should_skip(const char *argv0) { return agent::should_skip_agent_process(argv0); }
+extern "C" bool bpftime_agent_backend_should_skip(const char *argv0)
+{
+    const auto &c = get_agent_bootstrap_config();
+    return bpftime_agent_should_skip_process(c.invalid_process_filter, c.deny_process, c.allow_process, argv0);
+}
+// Runs before the runtime's priority-101 SHM teardown, without exit registration.
+__attribute__((destructor)) static void quiesce_before_unload() { bpftime_agent_quiesce(); }
 extern "C" bool bpftime_agent_backend_ipc_enabled() { return get_agent_bootstrap_config().enable_agent_ipc; }
 extern "C" void bpftime_agent_backend_install_logger()
 {
@@ -106,9 +111,8 @@ extern "C" void bpftime_agent_backend_log(int level, const void *message)
 	else SPDLOG_ERROR("{}", text);
 }
 #if __linux__
-extern "C" void bpftime_agent_backend_ipc_error(int step)
+extern "C" void bpftime_agent_backend_ipc_error(int step, int error)
 {
-	int error = errno;
 	if (step == 0) SPDLOG_WARN("agent ipc: socket() failed: {}", strerror(error));
 	else if (step == 1) SPDLOG_WARN("agent ipc: bind() failed: {}", strerror(error));
 	else SPDLOG_WARN("agent ipc: listen() failed: {}", strerror(error));
@@ -154,8 +158,29 @@ extern "C" int bpftime_agent_backend_shm_open(bool frida_injected)
 	} catch (...) { return -EIO; }
 }
 
-extern "C" int bpftime_agent_backend_construct()
+// Environment updates belong to the legacy backend, which already allocates.
+static void apply_kv_overrides(const char *data)
 {
+    std::string_view rest(data ? data : "");
+    while (!rest.empty()) {
+        auto end = rest.find_first_of("; \t");
+        auto item = rest.substr(0, end);
+        rest = end == rest.npos ? std::string_view{} : rest.substr(end + 1);
+        auto eq = item.find('=');
+        if (eq == item.npos) continue;
+        auto key = item.substr(0, eq), value = item.substr(eq + 1);
+        const char *name = key == "cuda_late_ptx_dir" ? "BPFTIME_CUDA_LATE_PTX_DIR" :
+            key == "cuda_disable_cuobjdump" ? "BPFTIME_CUDA_DISABLE_CUOBJDUMP" : nullptr;
+        if (!name) continue;
+        if (value.size() >= 4096) { SPDLOG_WARN("Ignoring oversized CUDA override"); continue; }
+        std::array<char, 4096> buf{};
+        memcpy(buf.data(), value.data(), value.size());
+        setenv(name, buf.data(), 1);
+    }
+}
+extern "C" int bpftime_agent_backend_construct(const char *data)
+{
+    apply_kv_overrides(data);
 	bool constructed = false;
 	try {
 		ctx_holder.init();
@@ -207,8 +232,9 @@ extern "C" int bpftime_agent_backend_init_handlers(int *failed)
 	try { return ctx_holder.ctx.init_attach_ctx_from_handlers(bpftime_get_runtime_config(), failed); }
 	catch (...) { return -EIO; }
 }
-extern "C" int bpftime_agent_backend_refresh_handlers(int *failed)
+extern "C" int bpftime_agent_backend_refresh_handlers(const char *data, int *failed)
 {
+    apply_kv_overrides(data);
 	attach_callback_suppression_scope suppression;
 	try {
 		(void)ctx_holder.ctx.destroy_all_attach_links();
@@ -242,6 +268,7 @@ extern "C" int bpftime_agent_backend_detach()
 }
 extern "C" void bpftime_agent_backend_attach_result(int failed)
 {
+    setenv("BPFTIME_USED", "1", 0);
 	if (failed > 0) SPDLOG_WARN("Attach finished with {} handler(s) not instantiated", failed);
 	else SPDLOG_INFO("Attach successfully");
 }
@@ -338,7 +365,7 @@ extern "C" void _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *ho
 {
 	if (!hooker) return;
 	// A rejected transformer process keeps its original hook and logger.
-	if (agent::should_skip_agent_process()) return;
+	if (bpftime_agent_backend_should_skip(nullptr)) return;
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;
 	int resident = 0;

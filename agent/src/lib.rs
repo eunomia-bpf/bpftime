@@ -6,7 +6,9 @@ mod filter;
 #[cfg(not(feature = "filter-only"))] mod ffi; #[cfg(not(feature = "filter-only"))] mod ipc;
 #[cfg(not(feature = "filter-only"))]
 mod core {
-use core::ffi::{c_char, c_void, CStr};
+use core::ffi::c_char;
+#[cfg(not(test))] use core::ffi::c_void;
+#[cfg(any(not(test), target_os = "macos"))] use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use crate::ffi::*;
 use crate::ipc;
@@ -63,9 +65,8 @@ pub(crate) fn refresh_session(data: *const c_char) -> i32 {
     let mut rc = unsafe { bpftime_agent_backend_shm_lock() };
     if rc != 0 { control_unlock(); return rc; }
     SESSION_ATTACHED.store(false, Ordering::Release); INIT_PID.store(0, Ordering::Release);
-    ipc::bpftime_agent_apply_kv_overrides(data);
     let mut failed = 0;
-    rc = unsafe { bpftime_agent_backend_refresh_handlers(&mut failed) };
+    rc = unsafe { bpftime_agent_backend_refresh_handlers(data, &mut failed) };
     if rc == 0 && !unsafe { bpftime_agent_backend_alive_add() } { unsafe { let _ = bpftime_agent_backend_detach(); } rc = -11; }
     if rc == 0 {
         SESSION_ATTACHED.store(true, Ordering::Release); INIT_PID.store(unsafe { getpid() }, Ordering::Release);
@@ -75,7 +76,7 @@ pub(crate) fn refresh_session(data: *const c_char) -> i32 {
     unsafe { bpftime_agent_backend_shm_unlock(); }
     control_unlock(); rc
 }
-extern "C" fn quiesce() {
+#[no_mangle] pub extern "C" fn bpftime_agent_quiesce() {
     if EXIT_QUIESCED.swap(true, Ordering::AcqRel) { return; }
     // Stop BPF dispatch before libc/DSO teardown unmaps runtime SHM. The
     // syscall global is cleared while its original entry stays published.
@@ -83,6 +84,7 @@ extern "C" fn quiesce() {
         bpftime_agent_backend_set_suppressed(true); bpftime_agent_backend_stop_syscall();
         if CTX_CONSTRUCTED.load(Ordering::Acquire) && bpftime_agent_backend_shm_initialized() { bpftime_agent_backend_alive_remove(); }
     }
+    #[cfg(target_os = "linux")] ipc::stop_server();
     STATE.store(EXITING, Ordering::SeqCst);
 }
 fn main_impl(data: *const c_char, stay: *mut i32) {
@@ -121,8 +123,7 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
     let mut rc = unsafe { bpftime_agent_backend_shm_lock() };
     if rc == 0 { rc = unsafe { bpftime_agent_backend_shm_open(injected_with_frida) }; }
     if rc != 0 { fail(false); return; }
-    ipc::bpftime_agent_apply_kv_overrides(data);
-    rc = unsafe { bpftime_agent_backend_construct() };
+    rc = unsafe { bpftime_agent_backend_construct(data) };
     if rc != 0 { fail(false); return; }
     CTX_CONSTRUCTED.store(true, Ordering::Release);
     let mut failed = 0;
@@ -132,7 +133,7 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
     if !unsafe { bpftime_agent_backend_alive_add() } { fail(false); return; }
     unsafe { bpftime_agent_backend_shm_unlock(); }
     ipc::bpftime_agent_start_ipc(unsafe { injected_with_frida }, unsafe { bpftime_agent_backend_ipc_enabled() });
-    unsafe { atexit(quiesce); *stay = 1; setenv(b"BPFTIME_USED\0".as_ptr().cast(), b"1\0".as_ptr().cast(), 0); }
+    unsafe { *stay = 1; }
     SESSION_ATTACHED.store(true, Ordering::Release); INIT_PID.store(pid, Ordering::Release);
     control_unlock(); STATE.store(READY, Ordering::SeqCst);
     unsafe { bpftime_agent_backend_attach_result(failed); }
@@ -147,20 +148,22 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
     let _ = refresh_session(data);
 }
 type MainFn = extern "C" fn(i32, *mut *mut c_char, *mut *mut c_char) -> i32;
+#[cfg(not(test))]
 type LibcStart = extern "C" fn(MainFn, i32, *mut *mut c_char, Option<MainFn>, Option<extern "C" fn()>, Option<extern "C" fn()>, *mut c_void) -> i32;
 #[cfg(target_os = "linux")]
 extern "C" fn hooked_main(argc: i32, argv: *mut *mut c_char, envp: *mut *mut c_char) -> i32 {
     unsafe {
         injected_with_frida = false;
-        let mut resident = 0; main_impl(b"\0".as_ptr().cast(), &mut resident); atexit(quiesce);
+        let mut resident = 0; main_impl(b"\0".as_ptr().cast(), &mut resident);
         let main: MainFn = core::mem::transmute(ORIG_MAIN.load(Ordering::Acquire));
         let rc = main(argc, argv, envp);
-        quiesce(); rc
+        bpftime_agent_quiesce(); rc
     }
 }
 #[cfg(target_os = "linux")]
 #[no_mangle] pub extern "C" fn bpftime_hooked_main(argc: i32, argv: *mut *mut c_char, envp: *mut *mut c_char) -> i32 { hooked_main(argc, argv, envp) }
 #[cfg(target_os = "linux")]
+#[cfg(not(test))]
 #[no_mangle] pub extern "C" fn __libc_start_main(
     main: MainFn, argc: i32, argv: *mut *mut c_char, init: Option<MainFn>, fini: Option<extern "C" fn()>,
     rtld_fini: Option<extern "C" fn()>, stack_end: *mut c_void,
@@ -204,6 +207,7 @@ static DARWIN_AGENT_ENTRY: extern "C" fn() = darwin_entry;
 }
 // runtime's static archive supplies the sole rust_eh_personality for the
 // combined C++/Rust link; a second strong definition here would collide.
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &::core::panic::PanicInfo) -> ! {
     extern "C" { fn __bpftime_nostd_panic_forbidden() -> !; }
