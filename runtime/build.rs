@@ -81,34 +81,23 @@ fn main() {
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
         return;
     };
-    let mut protos = Vec::new();
     let mut structs = String::new();
-    for path in ["src/ffi.rs", "src/map/misc.rs"] {
-        let src = fs::read_to_string(path).unwrap();
-        for block in src.split("#[repr(C)]").skip(1) {
-            let Some((_, definition)) = block.split_once("pub struct ") else { continue; };
-            let (name, fields) = definition.split_once('{').unwrap();
-            let name = name.trim();
-            if !matches!(name, "QueueStackMap" | "BloomFilter" | "StackTraceMap") { continue; }
-            structs.push_str(&format!("typedef struct {name} {{\n"));
-            for field in fields.split('}').next().unwrap().split(',').map(str::trim).filter(|f| !f.is_empty()) {
-                let (key, ty) = field.split_once(':').unwrap();
-                structs.push_str(&format!("    {} {};\n", ctype(ty), key.trim()));
-            }
-            structs.push_str(&format!("}} {name};\n"));
+    let src = fs::read_to_string("src/ffi.rs").unwrap();
+    for block in src.split("#[repr(C)]").skip(1) {
+        let Some((_, definition)) = block.split_once("pub struct ") else { continue; };
+        let (name, fields) = definition.split_once('{').unwrap();
+        let name = name.trim();
+        structs.push_str(&format!("typedef struct {name} {{\n"));
+        for field in fields.split('}').next().unwrap().split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            let (key, ty) = field.split_once(':').unwrap();
+            structs.push_str(&format!("    {} {};\n", ctype(ty), key.trim().trim_start_matches("pub(crate) ")));
         }
-        let mut pos = 0;
-        while let Some(rel) = src[pos..].find("#[no_mangle]") {
-            protos.extend(proto(&src, pos + rel));
-            pos += rel + "#[no_mangle]".len();
-        }
+        structs.push_str(&format!("}} {name};\n"));
     }
+    let mut protos: Vec<_> = src.match_indices("#[no_mangle]")
+        .filter_map(|(at, _)| proto(&src, at)).collect();
     protos.sort();
     let path = PathBuf::from(out);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(
-        &path,
-        TEMPLATE.replace("@PROTOS@", &(structs + &protos.join("\n"))),
-    )
-    .unwrap();
+    fs::write(&path, TEMPLATE.replace("@PROTOS@", &(structs + &protos.join("\n")))).unwrap();
 }

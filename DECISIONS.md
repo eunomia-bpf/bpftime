@@ -37,8 +37,8 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 对的。
 
-  - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `misc`, `ringbuf_perf`), and `prog/`; new structures go in their family module.
-  - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `build.rs` reads its prototypes and the three descriptor layouts in `map/misc.rs`.
+  - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `queue`, `bloom_filter`, `stack_trace`, `ringbuf`, `perf`), and `prog/`; new structures go in their family module.
+  - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
   - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
 
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).

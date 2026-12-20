@@ -130,7 +130,9 @@ add_custom_command(
           ${RUST_RS_DIR}/src/shm/handler_manager.rs
           ${RUST_RS_DIR}/src/map/mod.rs ${RUST_RS_DIR}/src/map/array.rs
           ${RUST_RS_DIR}/src/map/hash.rs ${RUST_RS_DIR}/src/map/lpm_trie.rs
-          ${RUST_RS_DIR}/src/map/misc.rs ${RUST_RS_DIR}/src/map/ringbuf_perf.rs
+          ${RUST_RS_DIR}/src/map/queue.rs ${RUST_RS_DIR}/src/map/bloom_filter.rs
+          ${RUST_RS_DIR}/src/map/stack_trace.rs ${RUST_RS_DIR}/src/map/ringbuf.rs
+          ${RUST_RS_DIR}/src/map/perf.rs
           ${RUST_RS_DIR}/src/prog/mod.rs ${RUST_RS_DIR}/src/prog/helpers.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)

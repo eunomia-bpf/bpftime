@@ -1,9 +1,37 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
-use crate::{map::{array, hash, lpm_trie, misc::{self, BloomFilter, QueueStackMap, StackTraceMap}, ringbuf_perf::{self, RingbufFetchCb}}, prog::helpers};
+use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::helpers};
 use core::ffi::c_void;
 use helpers::{PoisonNotify, ProbeRead};
+
+#[repr(C)]
+pub struct QueueStackMap {
+    pub(crate) is_stack: u8,
+    pub(crate) value_size: u32,
+    pub(crate) max_entries: u32,
+    pub(crate) data: *mut u8,
+    pub(crate) state: *mut u64,
+}
+#[repr(C)]
+pub struct BloomFilter {
+    pub(crate) value_size: u32,
+    pub(crate) nr_hashes: u32,
+    pub(crate) seed: u32,
+    pub(crate) bit_mask: u32,
+    pub(crate) algo: u8,
+    pub(crate) bits: *mut u8,
+}
+#[repr(C)]
+pub struct StackTraceMap {
+    pub(crate) max_entries: u32,
+    pub(crate) max_stack_entries: u32,
+    pub(crate) pool_size: u32,
+    pub(crate) stride: u32,
+    pub(crate) buckets: *mut u64,
+    pub(crate) slots: *mut u64,
+    pub(crate) free_head: *mut u64,
+}
 
 // compiler_builtins in the staticlib keeps a weak DW.ref to the EH
 // personality routine. The crate is built with panic = "abort", so unwinding
@@ -89,52 +117,52 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(insns: *mut u8, count: usize, context: *const u8, notify: PoisonNotify) { helpers::bpftime_rs_neutralize_core_poison(insns, count, context, notify) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 { misc::bpftime_rs_queue_stack_push(h, value, flags) }
+pub unsafe extern "C" fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 { queue::bpftime_rs_queue_stack_push(h, value, flags) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 { misc::bpftime_rs_queue_stack_read(h, value, pop) }
+pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 { queue::bpftime_rs_queue_stack_read(h, value, pop) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 { misc::bpftime_rs_queue_stack_lookup(h) }
+pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 { queue::bpftime_rs_queue_stack_lookup(h) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 { misc::bpftime_rs_queue_stack_current_size(h) }
+pub unsafe extern "C" fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 { queue::bpftime_rs_queue_stack_current_size(h) }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 { misc::bpftime_rs_bloom_bits_needed(entries, hashes) }
+pub extern "C" fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 { bloom_filter::bpftime_rs_bloom_bits_needed(entries, hashes) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 { misc::bpftime_rs_bloom_push(h, value, flags) }
+pub unsafe extern "C" fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 { bloom_filter::bpftime_rs_bloom_push(h, value, flags) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 { misc::bpftime_rs_bloom_peek(h, value) }
+pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 { bloom_filter::bpftime_rs_bloom_peek(h, value) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(entries: u32, depth: u32, pool: *mut u32, stride: *mut u32, bytes: *mut u64) -> u8 { misc::bpftime_rs_stacktrace_layout(entries, depth, pool, stride, bytes) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(entries: u32, depth: u32, pool: *mut u32, stride: *mut u32, bytes: *mut u64) -> u8 { stack_trace::bpftime_rs_stacktrace_layout(entries, depth, pool, stride, bytes) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) { misc::bpftime_rs_stacktrace_init(h) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) { stack_trace::bpftime_rs_stacktrace_init(h) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 { misc::bpftime_rs_hash_stack_frames(frames, count) }
+pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 { stack_trace::bpftime_rs_hash_stack_frames(frames, count) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64, count: usize, reuse: u8, fast: u8) -> i64 { misc::bpftime_rs_stacktrace_fill(h, frames, count, reuse, fast) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64, count: usize, reuse: u8, fast: u8) -> i64 { stack_trace::bpftime_rs_stacktrace_fill(h, frames, count, reuse, fast) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 { misc::bpftime_rs_stacktrace_lookup(h, key) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 { stack_trace::bpftime_rs_stacktrace_lookup(h, key) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 { misc::bpftime_rs_stacktrace_remove(h, key, out) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 { stack_trace::bpftime_rs_stacktrace_remove(h, key, out) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 { misc::bpftime_rs_stacktrace_next_key(h, key, next) }
+pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 { stack_trace::bpftime_rs_stacktrace_next_key(h, key, next) }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_query(consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32, flags: u64) -> u64 { ringbuf_perf::bpftime_rs_ringbuf_query(consumer_pos, producer_pos, max_ent, flags) }
+pub unsafe extern "C" fn bpftime_rs_ringbuf_query(consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32, flags: u64) -> u64 { ringbuf::bpftime_rs_ringbuf_query(consumer_pos, producer_pos, max_ent, flags) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(data: *const u8, consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32) -> u8 { ringbuf_perf::bpftime_rs_ringbuf_has_data(data, consumer_pos, producer_pos, max_ent) }
+pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(data: *const u8, consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32) -> u8 { ringbuf::bpftime_rs_ringbuf_has_data(data, consumer_pos, producer_pos, max_ent) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(data: *mut u8, consumer_pos: *const u64, producer_pos: *mut u64, max_ent: u32, size: usize, fd: i32, err_out: *mut i32) -> *mut u8 { ringbuf_perf::bpftime_rs_ringbuf_reserve(data, consumer_pos, producer_pos, max_ent, size, fd, err_out) }
+pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(data: *mut u8, consumer_pos: *const u64, producer_pos: *mut u64, max_ent: u32, size: usize, fd: i32, err_out: *mut i32) -> *mut u8 { ringbuf::bpftime_rs_ringbuf_reserve(data, consumer_pos, producer_pos, max_ent, size, fd, err_out) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(data: *mut u8, max_ent: u32, sample: *const u8, discard: u8) -> i32 { ringbuf_perf::bpftime_rs_ringbuf_submit(data, max_ent, sample, discard) }
+pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(data: *mut u8, max_ent: u32, sample: *const u8, discard: u8) -> i32 { ringbuf::bpftime_rs_ringbuf_submit(data, max_ent, sample, discard) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(data: *const u8, producer_pos: *const u64, consumer_pos: *mut u64, max_ent: u32, cb: Option<RingbufFetchCb>, ctx: *mut c_void) -> i32 { ringbuf_perf::bpftime_rs_ringbuf_fetch(data, producer_pos, consumer_pos, max_ent, cb, ctx) }
+pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(data: *const u8, producer_pos: *const u64, consumer_pos: *mut u64, max_ent: u32, cb: Option<RingbufFetchCb>, ctx: *mut c_void) -> i32 { ringbuf::bpftime_rs_ringbuf_fetch(data, producer_pos, consumer_pos, max_ent, cb, ctx) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_init(data_offset: *mut u64, data_size: *mut u64, page_size: u64, ring_size: u64) -> i32 { ringbuf_perf::bpftime_rs_perf_ring_init(data_offset, data_size, page_size, ring_size) }
+pub unsafe extern "C" fn bpftime_rs_perf_ring_init(data_offset: *mut u64, data_size: *mut u64, page_size: u64, ring_size: u64) -> i32 { perf::bpftime_rs_perf_ring_init(data_offset, data_size, page_size, ring_size) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(data_head: *const u64, data_tail: *const u64) -> u8 { ringbuf_perf::bpftime_rs_perf_ring_has_data(data_head, data_tail) }
+pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(data_head: *const u64, data_tail: *const u64) -> u8 { perf::bpftime_rs_perf_ring_has_data(data_head, data_tail) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, buf: *const u8, size: usize) -> i32 { ringbuf_perf::bpftime_rs_perf_ring_append(head, tail, base, ring_size, buf, size) }
+pub unsafe extern "C" fn bpftime_rs_perf_ring_append(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, buf: *const u8, size: usize) -> i32 { perf::bpftime_rs_perf_ring_append(head, tail, base, ring_size, buf, size) }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, lost: u64) -> i32 { ringbuf_perf::bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size, lost) }
+pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, lost: u64) -> i32 { perf::bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size, lost) }
 
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) { crate::shm::handler_manager::bpftime_rs_handler_table_init(table, capacity) }
