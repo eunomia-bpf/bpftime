@@ -29,11 +29,15 @@ pub fn write(fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
         return log::disable(fd);
     }
     if end as usize + header.len() + msg.len() < CAP {
-        return log::put(fd, header, msg, end);
+        return log::put(fd, header, msg);
     }
     log::disable(fd);
     if !log::rotate(paths) {
         return -1;
     }
-    log::put(log::create(&mut paths[0]), header, msg, 0)
+    let next = log::create(&mut paths[0]);
+    if next < 0 {
+        return -1;
+    }
+    log::put(next, header, msg)
 }
