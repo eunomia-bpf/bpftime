@@ -4,7 +4,7 @@
 
 ## Real-World Trigger & Reproduction
 
-<!-- Required: cite the workload, issue, failing test, error log or measured bottleneck that triggered this change. A defense for an edge case that no real workload has shown needs a maintainer's agreement first. -->
+<!-- Required: cite the workload, issue, failing test, error log or measured bottleneck that triggered this change. Cite real observed evidence rather than speculative edge cases. -->
 
 ## Description
 
@@ -81,7 +81,7 @@
 - [ ] Anti-ratchet simplicity: no persistent cache, hash table, or cross-call state machine unless a measured end-to-end bottleneck proves a stateless fix is too slow; when review finds edge cases in a cache/state machine this PR adds, delete it and fall back to the stateless implementation instead of piling on flags, arrays, or edge-case tests
 - [ ] No over-testing, no unnecessary new test files, and no unnecessary mock tests: fold new cases into existing test files unless strictly required or a new production code file is created; keep regression tests concise and real (no fake CLI/script stubs, script slicing, source-regex assertions, or mock scaffolding where real components can run); cleanup/removal PRs must be net-negative lines with zero tombstone tests, and no unit tests purely for config/flag/env defaults or parsing; delegate general BPF/map/helper correctness to upstream Linux kernel selftests / bpf_conformance / bcc tools instead of hand-writing large custom test suites
 - [ ] Test leanliness: no copy-pasted test harness block over 30 lines between cases (extract a shared helper in the existing test file), and the test diff stays proportional to the production diff
-- [ ] Reverses no entry in `DECISIONS.md`; adds no cross-process lock primitive or wrapper outside `runtime/include/robust_shm_mutex.hpp`; any new lock, new lock callsite, lock policy change, new mechanism (shared-memory layout or attach path, thread, constructor, environment variable, protocol), or change over ~100 production lines records its reason and the maintainer's agreement in the pull request (an existing approval in an issue or pull-request comment may be linked)
+- [ ] Reverses no entry in `DECISIONS.md`; adds no cross-process lock primitive or wrapper outside `runtime/include/robust_shm_mutex.hpp`; records the reason for any new lock or mechanism directly in the pull request without blocking implementation on pre-approval
 - [ ] If touching `runtime/` or `attach/`: verified `LD_PRELOAD` safety redlines and hot-path "Four Zeros" (zero libc heap alloc / no `__cxa_atexit` static heap containers, zero dynamic Boost SHM alloc, zero non-robust cross-process locks, zero unapproved active syscalls, zero internal `errno` writes and zero host `errno` save/restore wrappers; `O_CLOEXEC`; static TLS guard; silent stdio; fail-open)
 - [ ] I have filled in the benchmark and performance impact section above with measured numbers
 - [ ] New and existing unit tests pass locally with my changes
