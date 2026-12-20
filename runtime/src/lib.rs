@@ -28,6 +28,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 mod config;
 mod ffi;
+mod handler;
 mod logger;
 pub(crate) mod map;
 pub(crate) mod prog;

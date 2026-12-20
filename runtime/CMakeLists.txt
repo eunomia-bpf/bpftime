@@ -53,8 +53,6 @@ message(STATUS "Building for architecture: ${ARCH}")
 set(sources
   src/attach/bpf_attach_ctx.cpp
 
-  src/handler/map_handler.cpp
-
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
   src/bpf_helper.cpp

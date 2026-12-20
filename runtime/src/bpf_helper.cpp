@@ -845,9 +845,7 @@ int64_t bpftime_get_stackid(uint64_t, uint64_t map_raw, uint64_t flags,
 	    !map->has_map_impl())
 		return -EINVAL;
 	auto *impl = static_cast<stack_trace_map_data *>(map->get_map_impl_raw());
-	StackTraceMap h{ impl->max_entries, impl->max_stack_entries, impl->pool_size,
-			 impl->max_stack_entries + 1, impl->buckets.data(),
-			 impl->slots.data(), &impl->free_head };
+	auto h = impl->view();
 	// Preserve negative errors such as -EEXIST on a collision.
 	return bpftime_rs_stacktrace_fill(&h, walk.frames + skip, walk.count - skip,
 					  (flags & BPF_F_REUSE_STACKID) != 0,
