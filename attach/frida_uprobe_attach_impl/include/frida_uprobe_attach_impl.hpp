@@ -6,24 +6,21 @@
 #ifndef _BPFTIME_FRIDA_ATTACH_MANAGER_HPP
 #define _BPFTIME_FRIDA_ATTACH_MANAGER_HPP
 
-#include <functional>
-#include <optional>
 #include <variant>
+#include <optional>
 #include <memory>
 #include <unordered_map>
-#include <base_attach_impl.hpp>
 #include <uprobe_attach_types.hpp>
 namespace bpftime
 {
 namespace attach
 {
-// Attach type ids, callback signatures and variant tags are shared with the
-// other uprobe backends in uprobe_attach_types.hpp.
-
 #if defined(__linux__) && !defined(__CUDACC__)
 __attribute__((tls_model("initial-exec")))
 #endif
-extern thread_local std::optional<void *> current_thread_gum_cpu_context;
+extern thread_local std::optional<void *>
+	current_thread_gum_cpu_context;
+
 // The frida uprobe attach implementation
 class frida_attach_impl final : public base_attach_impl {
     public:
@@ -46,7 +43,6 @@ class frida_attach_impl final : public base_attach_impl {
 	int detach_by_id(int id) override;
 	// Create an attach entry with ebpf callback. Frida runtime attach
 	// failures return a negative errno so other runtime links stay active.
-	// Direct native-callback creation APIs retain their exception contract.
 	int create_attach_with_ebpf_callback(
 		ebpf_run_callback &&cb, const attach_private_data &private_data,
 		int attach_type) override;
@@ -54,22 +50,25 @@ class frida_attach_impl final : public base_attach_impl {
 	frida_attach_impl &operator=(const frida_attach_impl &) = delete;
 	void register_custom_helpers(
 		ebpf_helper_register_callback register_callback) override;
-	void *call_attach_specific_function(const std::string& name,
+	void *call_attach_specific_function(const std::string &name,
 					    void *data) override;
 	bool is_module_mapped(const char *module_name) const override;
 
     private:
-	void *interceptor;
-	void *backtracer = nullptr;
-	std::unordered_map<int, std::unique_ptr<class frida_attach_entry> >
-		attaches;
-	std::unordered_map<void *,
-			   std::unique_ptr<class frida_internal_attach_entry> >
-		internal_attaches;
-	bool use_fuzzy_backtracer;
+	struct target;
+	using callback = std::variant<uprobe_callback, ebpf_run_callback>;
+	struct attachment {
+		int id, type;
+		target *owner;
+		callback fn;
+	};
 
-	friend class frida_internal_attach_entry;
-	int attach_at(void *func_addr, uprobe_attach_entry_callback &&cb);
+	void *interceptor;
+	void *backtracer;
+	std::unordered_map<int, attachment> attaches;
+	std::unordered_map<void *, std::unique_ptr<target>> targets;
+
+	int attach_at(void *func_addr, int type, callback &&cb);
 };
 } // namespace attach
 } // namespace bpftime
