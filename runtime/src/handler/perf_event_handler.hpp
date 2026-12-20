@@ -77,7 +77,7 @@ struct software_perf_event_data {
 	// post-init ensure_mmap_buffer() are completely lock-free.
 	std::atomic<bool> buffer_ready{ false };
 	// Contending producers increment this shared AtomicU64 lock-free.
-	alignas(std::atomic<uint64_t>) uint64_t lost_records = 0;
+	alignas(std::atomic<uint64_t>) mutable uint64_t lost_records = 0;
 	// Self-healing lock serializing first-time ring allocation and
 	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
