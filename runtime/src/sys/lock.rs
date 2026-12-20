@@ -20,7 +20,11 @@ extern "C" {
     fn pthread_mutexattr_destroy(a: *mut u64) -> i32;
     fn pthread_mutex_init(m: *mut Mutex, a: *const u64) -> i32;
     fn pthread_mutex_destroy(m: *mut Mutex) -> i32;
-    fn pthread_mutex_lock(m: *mut Mutex) -> i32;
+    fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pthread_mutex_timedlock(m: *mut Mutex, deadline: *const [u64; 2]) -> i32;
+    #[cfg(target_os = "macos")]
+    fn sched_yield() -> i32;
     fn pthread_mutex_trylock(m: *mut Mutex) -> i32;
     fn pthread_mutex_unlock(m: *mut Mutex) -> i32;
     #[cfg(target_os = "linux")]
@@ -28,6 +32,43 @@ extern "C" {
     #[cfg(target_os = "linux")]
     fn pthread_mutex_consistent(m: *mut Mutex) -> i32;
 }
+
+// LP64 timespec. pthread_mutex_timedlock takes an absolute CLOCK_REALTIME
+// deadline. Darwin has only trylock, so measure elapsed monotonic time.
+unsafe fn timed_lock(m: *mut Mutex) -> i32 {
+    const WAIT_NS: u64 = 100_000_000;
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = [0; 2];
+        if clock_gettime(0, &mut ts) != 0 {
+            return -1;
+        }
+        let ns = ts[1].wrapping_add(WAIT_NS);
+        ts[0] = ts[0].wrapping_add(ns / 1_000_000_000);
+        ts[1] = ns % 1_000_000_000;
+        pthread_mutex_timedlock(m, &ts)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::prog::helpers::algorithms::{nanos, MONOTONIC};
+        let mut ts = [0; 2];
+        if clock_gettime(MONOTONIC, &mut ts) != 0 {
+            return -1;
+        }
+        let start = nanos(ts);
+        loop {
+            let rc = pthread_mutex_trylock(m);
+            if rc != super::EBUSY as i32 {
+                return rc;
+            }
+            sched_yield();
+            if clock_gettime(MONOTONIC, &mut ts) != 0 || nanos(ts).wrapping_sub(start) >= WAIT_NS {
+                return rc;
+            }
+        }
+    }
+}
+
 impl RawLock {
     pub fn ready(&self) -> bool {
         self.state.load(Acquire) == 1
@@ -64,7 +105,7 @@ impl RawLock {
         let m = self.mutex.get();
         let rc = unsafe {
             if blocking {
-                pthread_mutex_lock(m)
+                timed_lock(m)
             } else {
                 pthread_mutex_trylock(m)
             }

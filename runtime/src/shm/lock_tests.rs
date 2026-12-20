@@ -59,3 +59,32 @@ fn serialized_updates() {
     assert_eq!(count.load(Relaxed), 4000);
     unsafe { lock.destroy() }
 }
+
+#[test]
+fn blocking_timeout_and_reacquire() {
+    extern crate std;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let lock = ShmLock::default();
+    assert!(unsafe { lock.init() });
+    std::thread::scope(|scope| {
+        let before = bpftime_shm_lock_trylock_skips();
+        let held = lock.acquire(true);
+        assert!(held.is_ok());
+        let (tx, rx) = mpsc::channel();
+        let lock = &lock;
+        scope.spawn(move || {
+            let start = Instant::now();
+            let missed = lock.acquire(true).is_err();
+            let _ = tx.send((missed, start.elapsed()));
+        });
+        // Release even if a regression leaves the waiter blocked.
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        assert!(bpftime_shm_lock_trylock_skips() > before);
+        assert!(matches!(result, Ok((true, elapsed)) if elapsed >= Duration::from_millis(90)));
+    });
+    assert!(lock.acquire(true).is_ok());
+    unsafe { lock.destroy() }
+}
