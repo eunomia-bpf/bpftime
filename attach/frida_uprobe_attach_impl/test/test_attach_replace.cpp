@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include "bpf_attach_ctx.hpp"
 #include "bpftime_ufunc.hpp"
 #include <unit-test/common_def.hpp>
 #include <catch2/catch_test_macros.hpp>
