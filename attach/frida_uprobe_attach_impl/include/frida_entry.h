@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <bpftime_pt_regs.h>
-#include <frida-gum.h>
+#include <stddef.h>
 #include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
+typedef struct _GumBacktracer GumBacktracer;
+typedef struct _GumInvocationListener GumInvocationListener;
+typedef struct _GumInterceptor GumInterceptor;
+#else
+#include <frida-gum.h>
 #endif
 
 struct frida_callback {
@@ -27,6 +32,7 @@ struct frida_entry {
 size_t frida_backtrace(GumBacktracer *tracer, uint64_t *frames, size_t limit);
 int frida_listen(struct frida_entry *entry, bool leave);
 int frida_replace(struct frida_entry *entry);
+void frida_skip_callback(struct frida_callback *cb);
 void frida_detach(struct frida_entry *entry);
 
 #ifdef __cplusplus

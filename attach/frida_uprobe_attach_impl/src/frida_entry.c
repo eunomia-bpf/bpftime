@@ -5,6 +5,14 @@
 #include <errno.h>
 
 static BPFTIME_ATTACH_TLS_IE __thread GumCpuContext *cpu_context;
+static BPFTIME_ATTACH_TLS_IE __thread struct frida_callback *next_callback;
+
+// A callback can detach itself or a later link during this thread's dispatch.
+void frida_skip_callback(struct frida_callback *cb)
+{
+	if (next_callback == cb)
+		next_callback = cb->next;
+}
 
 size_t frida_backtrace(GumBacktracer *tracer, uint64_t *frames, size_t limit)
 {
@@ -28,12 +36,14 @@ static void dispatch(GumInvocationContext *ctx, struct frida_callback *cb,
 	if (!leave)
 		cpu_context = ctx->cpu_context;
 	uintptr_t previous = current_thread_attach_func_ip;
-	for (; cb; cb = cb->next) {
+	for (; cb; cb = next_callback) {
+		next_callback = cb->next;
 		current_thread_attach_func_ip = (uintptr_t)function;
 		cb->invoke(cb->data, &regs);
 	}
 	current_thread_attach_func_ip = previous;
-	cpu_context = NULL;
+	if (!leave)
+		cpu_context = NULL;
 }
 
 static void on_probe(GumInvocationContext *ctx, gpointer data)
