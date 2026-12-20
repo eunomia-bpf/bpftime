@@ -715,6 +715,52 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
 ) -> i32 {
     ringbuf::bpftime_rs_ringbuf_fetch(data, producer_pos, consumer_pos, max_ent, cb, ctx)
 }
+
+// The caller owns the producer lock and provides disjoint storage for
+// the payload and ring. Ring::new checks all three ring pointers.
+#[inline(always)]
+unsafe fn perf_append<T>(
+    head: *mut u64,
+    tail: *const u64,
+    base: *mut u8,
+    capacity: usize,
+    make_header: impl FnOnce(u16) -> T,
+    buf: *const u8,
+    size: usize,
+) -> i32 {
+    use crate::shm::atomic::{load64, store64};
+    use crate::shm::ring::{Ring, Wrap, E2BIG, EINVAL};
+    use core::{mem::size_of, ptr};
+    let Some(ring) = Ring::new(base, tail, head, capacity) else {
+        return -EINVAL;
+    };
+    if size > 0 && buf.is_null() {
+        return -EINVAL;
+    }
+    let Some(len) = Ring::record_size(size_of::<T>(), size) else {
+        return -E2BIG;
+    };
+    let Ok(header_size) = u16::try_from(len) else {
+        return -E2BIG;
+    };
+    let pos = load64(head);
+    let slot = match ring.reserve(pos, load64(tail), len, Wrap::Split) {
+        Ok(slot) => slot,
+        Err(e) => return e,
+    };
+    let header = make_header(header_size);
+    ring.write(base, pos, ptr::from_ref(&header).cast(), size_of::<T>());
+    if size > 0 {
+        ring.write(base, pos + size_of::<T>() as u64, buf, size);
+    }
+    store64(head, slot.end);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn bpftime_rs_perf_ring_valid(page: usize, requested: usize, mapped: usize) -> bool {
+    perf::valid_mapping(page, requested, mapped)
+}
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
     data_offset: *mut u64,
@@ -722,14 +768,21 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
     page_size: u64,
     ring_size: u64,
 ) -> i32 {
-    perf::bpftime_rs_perf_ring_init(data_offset, data_size, page_size, ring_size)
+    use crate::shm::atomic::store64;
+    if data_offset.is_null() || data_size.is_null() || !ring_size.is_power_of_two() {
+        return -crate::shm::ring::EINVAL;
+    }
+    store64(data_offset, page_size);
+    store64(data_size, ring_size);
+    0
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
     data_head: *const u64,
     data_tail: *const u64,
 ) -> u8 {
-    perf::bpftime_rs_perf_ring_has_data(data_head, data_tail)
+    use crate::shm::atomic::load64;
+    u8::from(!data_head.is_null() && !data_tail.is_null() && load64(data_head) != load64(data_tail))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
@@ -740,8 +793,9 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
     buf: *const u8,
     size: usize,
 ) -> i32 {
-    perf::bpftime_rs_perf_ring_append(head, tail, base, ring_size, buf, size)
+    perf_append(head, tail, base, ring_size, perf::sample, buf, size)
 }
+#[cold]
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
     head: *mut u64,
@@ -750,7 +804,59 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
     ring_size: usize,
     lost: u64,
 ) -> i32 {
-    perf::bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size, lost)
+    perf_append(
+        head,
+        tail,
+        base,
+        ring_size,
+        |len| perf::lost(len, lost),
+        core::ptr::null(),
+        0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_perf_ring_output(
+    head: *mut u64,
+    tail: *const u64,
+    base: *mut u8,
+    capacity: usize,
+    lost: *mut u64,
+    buf: *const u8,
+    size: usize,
+) -> i32 {
+    if lost.is_null() {
+        return -crate::shm::ring::EINVAL;
+    }
+    let lost = crate::shm::atomic::atom64(lost);
+    perf::flush_lost(lost, |n| {
+        bpftime_rs_perf_ring_append_lost(head, tail, base, capacity, n)
+    });
+    let rc = perf_append(head, tail, base, capacity, perf::sample, buf, size);
+    perf::sample_result(lost, rc)
+}
+
+#[test]
+fn split_sample_preserves_slack_and_wraps_the_raw_size() {
+    let mut data = [0u8; 32];
+    let (mut head, tail) = (24, 24);
+    let buf = [1, 2, 3, 4];
+    let base = data.as_mut_ptr();
+    let mut append =
+        || unsafe { bpftime_rs_perf_ring_append(&mut head, &tail, base, 32, buf.as_ptr(), 4) };
+    assert_eq!(append(), 0);
+    assert_eq!(append(), -crate::shm::ring::ENOSPC);
+    assert_eq!(head, 40);
+    assert_eq!(data[24..28], perf::PERF_RECORD_SAMPLE.to_ne_bytes());
+    assert_eq!(data[..4], 4u32.to_ne_bytes());
+    assert_eq!(data[4..8], buf);
+
+    // A full ring keeps both the pending loss and the new drop.
+    let mut lost = 1;
+    let rc = unsafe {
+        bpftime_rs_perf_ring_output(&mut head, &tail, base, 32, &mut lost, buf.as_ptr(), 4)
+    };
+    assert_eq!((rc, lost, head), (0, 2, 40));
 }
 
 #[no_mangle]
