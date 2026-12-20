@@ -15,6 +15,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+template <typename F> struct scope_exit {
+	F fn;
+	explicit scope_exit(F f) : fn(f)
+	{
+	}
+	scope_exit(const scope_exit &) = delete;
+	~scope_exit()
+	{
+		fn();
+	}
+};
+
 // Recreates the global test shared memory under a process-unique name and
 // restores the default (no-create) state on teardown. An externally provided
 // BPFTIME_GLOBAL_SHM_NAME (parallel test lanes isolate themselves this way)

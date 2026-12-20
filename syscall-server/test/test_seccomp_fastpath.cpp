@@ -20,7 +20,7 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "shm_allocation_test_paths.hpp"
 #include "test_fixtures.hpp"
-#include <boost/interprocess/shared_memory_object.hpp>
+#include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <cstdio>
 #include <cstdlib>
@@ -47,17 +47,17 @@ struct helper_outcome {
 helper_outcome
 run_helper(const char *mode = nullptr)
 {
-	const std::string shm_name =
-		"SeccompFastpathTestShm-" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	const std::string shm_path =
+		"/SeccompFastpathTestShm-" + std::to_string(getpid());
+	shm_unlink(shm_path.c_str());
 
 	const captured_child child = fork_with_captured_output();
 	const pid_t pid = child.pid;
 	if (pid == 0) {
 		if ((mode == nullptr ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
-		     unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
-		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
-			    0 ||
+				       unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
+		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_path.c_str() + 1,
+			   1) != 0 ||
 		    setenv("BPFTIME_SHM_MEMORY_MB", "2", 1) != 0 ||
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
@@ -79,7 +79,7 @@ run_helper(const char *mode = nullptr)
 	int status = 0;
 	while (waitpid(pid, &status, 0) == -1)
 		REQUIRE(errno == EINTR);
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	shm_unlink(shm_path.c_str());
 
 	helper_outcome result;
 	result.exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;

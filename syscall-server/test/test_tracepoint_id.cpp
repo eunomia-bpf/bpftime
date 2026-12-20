@@ -5,7 +5,7 @@
 #include "syscall_trace_attach_impl.hpp"
 #include "platform_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include <boost/scope_exit.hpp>
+#include "test_fixtures.hpp"
 #include <dlfcn.h>
 #include <sys/epoll.h>
 #include <fcntl.h>
@@ -23,6 +23,11 @@
 // reads/closes a genuine descriptor. All other symbol lookups use libc.
 static bool test_tracepoint_probe = false;
 static int test_tracepoint_fd = -1;
+static void reset_tracepoint_probe()
+{
+	test_tracepoint_probe = false;
+	test_tracepoint_fd = -1;
+}
 extern "C" void *__real_dlsym(void *, const char *) noexcept;
 static int tracepoint_test_openat(int dirfd, const char *path, int flags, ...)
 {
@@ -55,7 +60,7 @@ extern "C" void *__wrap_dlsym(void *handle, const char *name) noexcept
 TEST_CASE("Tracepoint id provider preserves real IDs and resolves rootless aliases")
 {
 	test_tracepoint_probe = true;
-	BOOST_SCOPE_EXIT_ALL(&) { test_tracepoint_probe = false; test_tracepoint_fd = -1; };
+	scope_exit reset(reset_tracepoint_probe);
 	constexpr int32_t expected = 0x40000000 + 2 * (SYS_read + 1);
 	for (const char *root : { "/sys/kernel/tracing/events/", "/sys/kernel/debug/tracing/events/" }) {
 		auto content = bpftime::get_synthetic_file_content(
@@ -77,7 +82,7 @@ TEST_CASE("Tracepoint id provider preserves real IDs and resolves rootless alias
 	}
 	FILE *real_id = tmpfile();
 	REQUIRE(real_id != nullptr);
-	BOOST_SCOPE_EXIT_ALL(=) { fclose(real_id); };
+	scope_exit close_id([=] { fclose(real_id); });
 	REQUIRE(fputs("123\n", real_id) >= 0);
 	REQUIRE(fflush(real_id) == 0);
 	test_tracepoint_fd = fileno(real_id);
@@ -145,10 +150,7 @@ TEST_CASE("Rootless mocks sched and raw_syscalls tracepoint ids")
 	// fail, reproducing an unreadable rootless tracefs without depending on
 	// the host kernel.
 	test_tracepoint_probe = true;
-	BOOST_SCOPE_EXIT_ALL(&) {
-		test_tracepoint_probe = false;
-		test_tracepoint_fd = -1;
-	};
+	scope_exit reset(reset_tracepoint_probe);
 	using bpftime::rootless::synthetic_tracepoint_id;
 	using bpftime::attach::syscall_trace_attach_private_data;
 	constexpr int32_t base =
