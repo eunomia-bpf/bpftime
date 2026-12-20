@@ -112,9 +112,10 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
     data: *const u8, consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32) -> u8 {
     let cap = max_ent as usize;
     if data.is_null() || consumer_pos.is_null() || producer_pos.is_null()
-        || cap == 0 || !cap.is_power_of_two()
-        || load64(consumer_pos) >= load64(producer_pos) { return 0; }
-    let off = (load64(consumer_pos) as usize) & (cap - 1);
+        || cap == 0 || !cap.is_power_of_two() { return 0; }
+    let cons = load64(consumer_pos);
+    if cons >= load64(producer_pos) { return 0; }
+    let off = (cons as usize) & (cap - 1);
     u8::from(load32(data.add(off) as *const u32) & BUSY_BIT == 0)
 }
 
