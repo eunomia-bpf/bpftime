@@ -10,12 +10,12 @@ struct frida_entry {
 	frida_entry *next;
 	void *function;
 	GumInvocationListener *listeners[2];
-	frida_callback *callbacks[3];
+	frida_link *heads[3];
 	bool replaced;
 };
 
 static BPFTIME_ATTACH_TLS_IE __thread GumCpuContext *cpu_context;
-static BPFTIME_ATTACH_TLS_IE __thread frida_callback *next_callback;
+static BPFTIME_ATTACH_TLS_IE __thread frida_link *next_callback;
 
 size_t frida_backtrace(GumBacktracer *tracer, uint64_t *frames, size_t limit)
 {
@@ -43,8 +43,7 @@ static inline void dispatch(GumInvocationContext *ctx, frida_entry *entry,
 	if (!leave)
 		cpu_context = ctx->cpu_context;
 	uintptr_t previous = current_thread_attach_func_ip;
-	for (frida_callback *cb = entry->callbacks[kind]; cb;
-	     cb = next_callback) {
+	for (frida_link *cb = entry->heads[kind]; cb; cb = next_callback) {
 		next_callback = cb->next;
 		current_thread_attach_func_ip = ip;
 		cb->invoke(cb, &regs);
@@ -137,24 +136,22 @@ static frida_entry **target(frida_manager *m, const void *addr)
 	return p;
 }
 
-static frida_callback **link_by_id(frida_manager *m, int id)
+static frida_link **link_by_id(frida_manager *m, int id)
 {
-	frida_callback **p = &m->links[id % G_N_ELEMENTS(m->links)];
+	frida_link **p = &m->links[id % G_N_ELEMENTS(m->links)];
 	while (*p && (*p)->id != id)
 		p = &(*p)->by_id;
 	return p;
 }
 
-int frida_prepare(frida_manager *m, void *addr, frida_callback *cb)
+int frida_prepare(frida_manager *m, void *addr, frida_link *cb)
 {
 	frida_entry **slot = target(m, addr);
 	unsigned kind = cb->kind;
-	if (kind > FRIDA_OVERRIDE)
-		return -ENOTSUP;
 	frida_entry *e = *slot ? *slot : g_try_new0(frida_entry, 1);
 	if (!e)
 		return -ENOMEM;
-	if (e->callbacks[FRIDA_OVERRIDE])
+	if (e->heads[FRIDA_OVERRIDE])
 		return -EEXIST;
 	cb->owner = e;
 	if (*slot && (kind == FRIDA_OVERRIDE || e->listeners[kind]))
@@ -188,21 +185,21 @@ int frida_prepare(frida_manager *m, void *addr, frida_callback *cb)
 	return err;
 }
 
-int frida_bind(frida_manager *m, frida_callback *cb, int id)
+int frida_bind(frida_manager *m, frida_link *cb, int id)
 {
 	cb->id = id;
 	*link_by_id(m, id) = cb;
-	// Preserve registration order without checking callback types on hits.
-	frida_callback **p = &cb->owner->callbacks[cb->kind];
+	// Keep dispatch ordered and free of type checks.
+	frida_link **p = &cb->owner->heads[cb->kind];
 	while (*p)
 		p = &(*p)->next;
 	*p = cb;
 	return id;
 }
 
-static void release(frida_callback **slot)
+static void release(frida_link **slot)
 {
-	frida_callback *cb = *slot;
+	frida_link *cb = *slot;
 	*slot = cb->by_id;
 	// A callback can detach itself or a later link during dispatch.
 	if (next_callback == cb)
@@ -210,12 +207,11 @@ static void release(frida_callback **slot)
 	cb->destroy(cb);
 }
 
-int frida_detach_address(frida_manager *m, const void *addr)
+static frida_entry *disarm(frida_manager *m, frida_entry **slot)
 {
-	frida_entry **slot = target(m, addr);
 	frida_entry *e = *slot;
 	if (!e)
-		return -ENOENT;
+		return NULL;
 	*slot = e->next;
 	for (unsigned i = 0; i < G_N_ELEMENTS(e->listeners); ++i) {
 		if (e->listeners[i]) {
@@ -226,31 +222,37 @@ int frida_detach_address(frida_manager *m, const void *addr)
 	// Failed replacements must never revert another owner's hook.
 	if (e->replaced)
 		gum_interceptor_revert(m->gum, e->function);
-	for (unsigned i = 0; i < G_N_ELEMENTS(e->callbacks); ++i) {
-		while (e->callbacks[i]) {
-			frida_callback *cb = e->callbacks[i];
-			e->callbacks[i] = cb->next;
+	return e;
+}
+
+int frida_detach_address(frida_manager *m, const void *addr)
+{
+	frida_entry *e = disarm(m, target(m, addr));
+	if (!e)
+		return -ENOENT;
+	for (unsigned i = 0; i < G_N_ELEMENTS(e->heads); ++i)
+		for (frida_link *cb = e->heads[i], *next; cb; cb = next) {
+			next = cb->next;
 			release(link_by_id(m, cb->id));
 		}
-	}
 	g_free(e);
 	return 0;
 }
 
 int frida_detach_id(frida_manager *m, int id)
 {
-	frida_callback **slot = link_by_id(m, id);
-	frida_callback *cb = *slot;
+	frida_link **slot = link_by_id(m, id);
+	frida_link *cb = *slot;
 	if (!cb)
 		return -ENOENT;
 	frida_entry *e = cb->owner;
-	frida_callback **p = &e->callbacks[cb->kind];
+	frida_link **p = &e->heads[cb->kind];
 	while (*p != cb)
 		p = &(*p)->next;
 	*p = cb->next;
-	if (!e->callbacks[FRIDA_ENTER] && !e->callbacks[FRIDA_LEAVE] &&
-	    !e->callbacks[FRIDA_OVERRIDE])
-		frida_detach_address(m, e->function);
+	if (!e->heads[FRIDA_ENTER] && !e->heads[FRIDA_LEAVE] &&
+	    !e->heads[FRIDA_OVERRIDE])
+		g_free(disarm(m, target(m, e->function)));
 	release(slot);
 	return 0;
 }
@@ -259,7 +261,10 @@ void frida_destroy(frida_manager *m)
 {
 	for (size_t i = 0; i < G_N_ELEMENTS(m->targets); ++i)
 		while (m->targets[i])
-			frida_detach_address(m, m->targets[i]->function);
+			g_free(disarm(m, &m->targets[i]));
 	g_clear_object(&m->tracer);
 	g_object_unref(m->gum);
+	for (size_t i = 0; i < G_N_ELEMENTS(m->links); ++i)
+		while (m->links[i])
+			release(&m->links[i]);
 }

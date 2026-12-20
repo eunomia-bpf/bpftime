@@ -68,17 +68,15 @@ int frida_attach_impl::attach_at(void *addr, int type, F &&cb)
 	unsigned kind = type == ATTACH_UPROBE	 ? FRIDA_ENTER :
 			type == ATTACH_URETPROBE ? FRIDA_LEAVE :
 						   FRIDA_OVERRIDE;
-	struct link : frida_callback {
+	struct link : frida_link {
 		F fn;
 	};
 	auto *node = new (std::nothrow) link{ {}, std::move(cb) };
 	if (!node)
 		return -ENOMEM;
 	node->kind = kind;
-	node->destroy = [](frida_callback *p) {
-		delete static_cast<link *>(p);
-	};
-	node->invoke = [](frida_callback *p, bpftime_pt_regs *regs) {
+	node->destroy = [](frida_link *p) { delete static_cast<link *>(p); };
+	node->invoke = [](frida_link *p, bpftime_pt_regs *regs) {
 		auto &fn = static_cast<link *>(p)->fn;
 		if constexpr (std::is_same_v<F, uprobe_callback>)
 			fn(*regs);
@@ -114,14 +112,6 @@ int frida_attach_impl::create_uprobe_override_at(void *addr,
 						 uprobe_override_callback &&cb)
 {
 	return attach_at(addr, ATTACH_UPROBE_OVERRIDE, std::move(cb));
-}
-
-int frida_attach_impl::detach_by_id(int id)
-{
-	int err = frida_detach_id(&manager, id);
-	if (err)
-		SPDLOG_ERROR("Unable to find attach id {}", id);
-	return err;
 }
 
 int frida_attach_impl::create_attach_with_ebpf_callback(
