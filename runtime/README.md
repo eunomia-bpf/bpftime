@@ -98,23 +98,32 @@ permits. Never use unbounded in-process spinlocks: after a multithreaded
 
 ## Silent logging and `print` (`bpf_trace_printk`)
 
-The design requires zero default stdout/stderr output, zero default disk
+**Required outcomes:** zero default stdout/stderr output, zero default disk
 files, and no `printf`/`snprintf`/`spdlog` in the completed runtime core.
-Diagnostics and BPF `print` records belong in a fixed-size, lock-free SHM ring
-shared across forked processes: overwrite the oldest record on overflow and
-increment an atomic `dropped_count`. This logging ring is distinct from BPF
-ringbuf/perf map semantics.
+Diagnostics and BPF `print` records must use bounded memory; explicitly enabled
+file output must have a hard total disk size cap. File I/O stays outside
+injected hot paths. Sink failures, including `ENOSPC` and open/write errors,
+must fail open silently, never fall back to host stdio or abort. These redlines
+hold regardless of the sink design; use the compiler-native safety boundaries
+above rather than additional scanners.
 
-An explicitly selected file sink must have a fixed rotating size/count cap,
-rate-limit repeated errors, and fail open silently on `ENOSPC`, open/write or
-rotation errors. Sink failure must never fall back to host stdio or abort.
+**Recommended design options, pending explicit maintainer selection:** a
+fixed-size, lock-free SHM ring shared across forked processes is one candidate;
+overwrite-oldest with an atomic `dropped_count` is a proposed overflow policy.
+If selected, the ring would occupy preallocated space in the existing runtime
+SHM segment, within the existing two-shared-object limit, without a third SHM
+object. Its logging policy would not change BPF ringbuf/perf map semantics.
+Rotating files with a fixed size/count cap and repeated-error rate limiting
+are candidate ways to bound explicitly enabled output. These mechanisms are
+options, not mandated requirements; merging one requires maintainer agreement.
 
 **Current migration gap:** `runtime/include/bpftime_logger.hpp` still uses
 spdlog, defaults to a silent sink, and offers explicit console/file output.
 Its file sink rotates at 5 MiB with three backups and disables itself on
-open/write failure. Rust trace-print helpers still call libc printing. The
-SHM logging ring, error rate limiting and removal of those printing paths are
-design requirements, not completed guarantees on master.
+open/write failure. Rust trace-print helpers still call libc printing, so
+removal of those paths remains required migration work. The proposed SHM ring,
+overflow policy and rate limiting are not completed guarantees on master and
+are not selected requirements.
 
 ## `LD_PRELOAD` host-process redlines
 
