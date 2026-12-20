@@ -2,25 +2,35 @@
 # SPDX-License-Identifier: MIT
 """Verify the executable's lifecycle and concurrent process isolation."""
 import os
-from pathlib import Path
+from multiprocessing.shared_memory import SharedMemory
 import re
 import subprocess
 import sys
-import uuid
 
 exe, mode = sys.argv[1:]
 env = os.environ.copy()
 env.update(BPFTIME_SHM_MEMORY_MB="8", BPFTIME_MAX_FD_COUNT="128")
-# Boost.Interprocess uses POSIX shm under /dev/shm on Linux and falls back
-# to files under /tmp/boost_interprocess on Darwin.
-shm_dir = Path("/tmp/boost_interprocess") if sys.platform == "darwin" else Path("/dev/shm")
-shm_dir.mkdir(parents=True, exist_ok=True)
-# Prove an inherited SHM name is untouched; never use the user's default.
-sentinel = shm_dir / ("runtime-library-sentinel-" + uuid.uuid4().hex)
-sentinel.write_bytes(b"owned by test, must survive")
+# Prove an inherited SHM name is untouched.
+sentinel = SharedMemory(create=True, size=1)
+sentinel.buf[0] = 42
 env["BPFTIME_GLOBAL_SHM_NAME"] = sentinel.name
 names = set()
 children = []
+
+
+def check_cleanup(name):
+    try:
+        leaked = SharedMemory(name.lstrip("/"))
+    except FileNotFoundError:
+        pass
+    else:
+        leaked.close()
+        raise AssertionError(name)
+    existing = SharedMemory(sentinel.name)
+    try:
+        assert existing.buf[0] == 42
+    finally:
+        existing.close()
 
 
 def start(events, cycles):
@@ -35,7 +45,7 @@ def check(process, events, cycles):
     out, err = process.communicate(timeout=45)
     assert process.returncode == 0, (process.returncode, out, err)
     name = re.search(r"^shm=(.+)$", out, re.M).group(1)
-    assert name.startswith("bpftime-runtime-library-") and name not in names
+    assert name.startswith("/bpt-") and name not in names
     names.add(name)
     rows = re.findall(
         r"^cycle=(\d+) events=(\d+) count=(\d+) detached_count=(\d+)$",
@@ -45,8 +55,7 @@ def check(process, events, cycles):
         for i in range(1, cycles + 1)
     ], out
     assert out.endswith("cleanup=ok\n"), out
-    assert not (shm_dir / name).exists(), name
-    assert sentinel.read_bytes() == b"owned by test, must survive"
+    check_cleanup(name)
 
 
 try:
@@ -67,8 +76,7 @@ try:
                             text=True, timeout=10)
     assert failed.returncode != 0 and "bad_alloc" in failed.stderr, failed
     failed_name = re.search(r"^shm=(.+)$", failed.stdout, re.M).group(1)
-    assert not (shm_dir / failed_name).exists(), failed_name
-    assert sentinel.read_bytes() == b"owned by test, must survive"
+    check_cleanup(failed_name)
     print(f"{mode}: zero events, repeated lifecycles, concurrent isolation, "
           "detach, fd/SHM cleanup, failed initialization and inherited SHM "
           "preservation passed")
@@ -77,4 +85,5 @@ finally:
         if process.poll() is None:
             process.kill()
             process.communicate()
+    sentinel.close()
     sentinel.unlink()
