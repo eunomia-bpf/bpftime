@@ -48,8 +48,8 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal
       - run: cargo install --locked kani-verifier --version 0.68.0
       - run: cargo kani setup
-      - name: Verify the core sequentially to limit peak memory
-        run: cargo kani -p inline-hook-core --output-format terse -Z unstable-options --cbmc-args --unwindset memcmp.0:17
+      - name: Verify independent harnesses in parallel
+        run: cargo kani -p inline-hook-core --output-format terse -j 4 -Z unstable-options --cbmc-args --unwindset memcmp.0:17
 
   lean:
     runs-on: ubuntu-24.04

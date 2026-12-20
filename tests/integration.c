@@ -67,7 +67,11 @@ static void live_test(void){
     pthread_t t[16];ih_site*s=0;ih_options o={live_entry,0,0,0,IH_LIVE};
     for(uintptr_t i=0;i<16;i++)assert(pthread_create(t+i,0,live_worker,(void*)i)==0);
     while(atomic_load(&live_calls)<10000)sched_yield();
-    uint64_t start=ns();assert(ih_attach((void*)live_fixture,&o,&s)==0);uint64_t attach=ns()-start;
+    uint64_t start=ns();
+    int rc=ih_attach((void*)live_fixture,&o,&s);
+    uint64_t attach=ns()-start;
+    if(rc)fprintf(stderr,"live attach %p returned %d (%s)\n",(void*)live_fixture,rc,strerror(-rc));
+    assert(rc==0);
     while(atomic_load(&live_hits)<10000)sched_yield();
     for(unsigned i=0;i<20000;i++){assert(ih_detach(s)==0);assert(ih_enable(s)==0);}
     assert(ih_detach(s)==0);atomic_store(&live_stop,1);

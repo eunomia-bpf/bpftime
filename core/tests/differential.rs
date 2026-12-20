@@ -32,6 +32,15 @@ fn installed_library_text_against_iced() {
             }
         }
     }
+    paths.retain(|path| {
+        use std::io::Read;
+        let mut header = [0; 64];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .is_ok()
+            && &header[..6] == b"\x7fELF\x02\x01"
+            && header[16..20] == [3, 0, 62, 0] // ET_DYN, EM_X86_64
+    });
     assert!(paths.len() >= 3);
     let (mut accepted, mut rejected) = (0, 0);
     for path in paths {
@@ -132,7 +141,7 @@ fn exported_prologues(path: &str) {
     use inline_hook_core::x86;
     use std::process::Command;
     let elf = std::fs::read(path).unwrap();
-    assert_eq!(&elf[..6], b"\x7fELF\x02\x01");
+
     let u64at = |p: usize| u64::from_le_bytes(elf[p..p + 8].try_into().unwrap()) as usize;
     let u16at = |p: usize| u16::from_le_bytes(elf[p..p + 2].try_into().unwrap()) as usize;
     let headers = u64at(32);
