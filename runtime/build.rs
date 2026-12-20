@@ -29,8 +29,9 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
+        "MapPlan" => t,
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
-        | "ProgState" | "ProbeWindow" | "MapPlan" => t,
+        | "ProgState" | "ProbeWindow" => t,
         "c_void" => "void",
         "c_char" => "char",
         "Ufunc" => "struct ebpf_ufunc_func_info",
