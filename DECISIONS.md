@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: delete obsolete unreferenced hotpatch examples and one-off paper benchmarks that no continuous-integration job builds or runs**
+
+  > 不要为了减少无意义的refactor。啥玩意你能大刀括弧砍掉
+  >
+  > 你直接迅速做
+  >
+  > 每一个 PR 都是必须净减少
+
+  - **Verified unreferenced before removal**: none of the five removed directories is referenced by a workflow, a `.github/script` runner, or any `CMakeLists.txt`. `example/hotpatch` (including the vendored `redis-server.h`) is absent from `run_examples.py` and is reached only by the best-effort `example/*/` Makefile glob, which warns and continues on failure; the four paper benchmarks are never invoked by `benchmarks.yml`, which runs only the `uprobe`, `syscall`, and `bpf_performance` suites.
+  - **Strict net-negative, no replacement**: the change removes 61 files and adds no production code, test, workflow, CMake option, environment variable, or flag. The root `Makefile` drops the two deleted nginx benchmark invocations, and `benchmarks.yml` drops the `libfuse` install step that only the removed FUSE benchmark needed.
+  - **Every continuous-integration example and benchmark stays untouched**: the GPU `sample_headers` remain because `benchmark/gpu/workload` compiles `simpleCUBLAS.cpp` against `helper_cuda.h`; `rocm-ebpf` and `rocm-luthier` remain because the GPU examples and `attach/rocm_attach_impl` build against them; `benchmark/uprobe`, `benchmark/syscall`, `benchmark/bpf_performance`, `ci_summary.py`, and `requirements.txt` are unchanged.
+
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
   > rust 重写也不应该膨胀吧
@@ -107,7 +119,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 实验性质的 XDP 扩展放进 example.
 
   - **Directory removal, no new flags**: `runtime/extension/userspace_xdp.h` moves to `example/xdp-counter/userspace_xdp.h` with `git mv` rename history, and `runtime/extension/extension_helper.cpp` is deleted; `runtime/CMakeLists.txt` no longer compiles the extension translation unit, and no CMake option, environment variable, or configuration flag is added.
-  - **Behavior preserved, XDP helpers stay in the runtime**: the two generic userspace function (ufunc) helpers (IDs 1000 and 1001, used by `example/hotpatch/redis`) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The XDP helpers `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` stay in `runtime/src/bpf_helper.cpp`, and the userspace `xdp_md` layout becomes a file-local struct next to them, byte-identical to `example/xdp-counter/userspace_xdp.h`.
+  - **Behavior preserved, XDP helpers stay in the runtime**: the two generic userspace function (ufunc) helpers (IDs 1000 and 1001) keep the same indices, names, and function pointers; their static helper group is now defined directly in `bpftime_helper_group::get_ufunc_helper_group()` in `runtime/src/bpf_helper.cpp` instead of a separate extension translation unit. The XDP helpers `bpf_xdp_adjust_head` / `bpf_xdp_adjust_tail` / `bpf_xdp_load_bytes` stay in `runtime/src/bpf_helper.cpp`, and the userspace `xdp_md` layout becomes a file-local struct next to them, byte-identical to `example/xdp-counter/userspace_xdp.h`.
   - **Example ownership**: only the context header sits next to the userspace XDP example that documents the layout. No unbuilt copy of the ufunc helper group is kept, because the runtime still registers it (unlike the io_uring helpers moved in #1209, which the runtime no longer registers). After the change `runtime/` contains no `extension/` directory.
 
 - **2026-12-19: move the `runtime/object/` ELF loader out of `runtime/`, not into a new top-level directory** (#1405).

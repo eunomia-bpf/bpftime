@@ -148,14 +148,12 @@ The measurement tool is located in [../tools/cli/main.cpp](https://github.com/eu
 
 This experiment demonstrates bpftime's capability to intercept and inspect SSL/TLS traffic in real-time by hooking into OpenSSL functions within nginx, measuring both performance impact and functionality.
 
-- Environment and results: See [./ssl-nginx/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/ssl-nginx/)
 - Example code: See [../example/tracing/sslsniff](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/sslsniff)
 
 ### Experiment 3: System Call Counting (syscount)
 
 This experiment evaluates bpftime's ability to trace and count system calls made by applications like nginx, comparing the overhead and accuracy with kernel-based tracing.
 
-- Environment and results: See [./syscount-nginx/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/syscount-nginx/)
 - Example code: See [../example/tracing/syscount](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/syscount)
 
 ### Experiment 4: Nginx Plugin/Module
@@ -171,19 +169,7 @@ This experiment measures the performance impact of integrating bpftime with Deep
 
 Performance evaluation for DeepFlow integration - see [./deepflow/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/deepflow/) directory.
 
-### Experiment 6: FUSE (Filesystem in Userspace)
-
-This experiment evaluates bpftime's performance when instrumenting FUSE-based filesystems to cache syscall results.
-
-FUSE-related benchmarks - see [./fuse/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/fuse/) directory.
-
-### Experiment 7: Redis Durability Tuning
-
-This experiment demonstrates how bpftime can be used to dynamically tune Redis durability settings at runtime, measuring the performance benefits of userspace extensions for database optimization.
-
-Redis durability tuning benchmarks - see [./redis-durability-tuning/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/redis-durability-tuning/) directory.
-
-### Experiment 8: Compatibility
+### Experiment 6: Compatibility
 
 This experiment validates that existing eBPF programs can run seamlessly on both kernel eBPF and bpftime without modification, demonstrating the compatibility and portability of the userspace eBPF runtime.
 

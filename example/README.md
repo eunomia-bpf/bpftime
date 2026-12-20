@@ -12,7 +12,6 @@
     - [Use bpftime to trace SPDK](#use-bpftime-to-trace-spdk)
   - [BPF Features Demos](#bpf-features-demos)
   - [GPU/CUDA/ROCm Tracing](#gpucudarocm-tracing)
-  - [Hotpatching Applications](#hotpatching-applications)
   - [Error injections](#error-injections)
   - [XDP in Userspace](#xdp-in-userspace)
   - [Advanced Examples](#advanced-examples)
@@ -114,13 +113,6 @@ The [example/gpu](https://github.com/eunomia-bpf/bpftime/tree/master/example/gpu
 - [`mem_trace`](https://github.com/eunomia-bpf/bpftime/tree/master/example/gpu/mem_trace): Memory access pattern tracing
 - [`directly_run_on_gpu`](https://github.com/eunomia-bpf/bpftime/tree/master/example/gpu/directly_run_on_gpu): Run eBPF programs directly on GPU
 - [`rocm-counter`](https://github.com/eunomia-bpf/bpftime/tree/master/example/gpu/rocm-counter): AMD ROCm GPU kernel tracing
-
-## Hotpatching Applications
-
-The [example/hotpatch](https://github.com/eunomia-bpf/bpftime/tree/master/example/hotpatch) directory shows how to dynamically modify application behavior:
-
-- [`redis`](https://github.com/eunomia-bpf/bpftime/tree/master/example/hotpatch/redis): Hotpatch Redis server behavior without modifying source code
-- [`vim`](https://github.com/eunomia-bpf/bpftime/tree/master/example/hotpatch/vim): Example of hotpatching Vim editor
 
 ## Error injections
 

@@ -93,12 +93,6 @@ run-all-benchmark: ## run all benchmarks
 	python3 benchmark/syscall/benchmark.py
 	sudo build/tools/bpftimetool/bpftimetool remove
 
-	# run system-benchmarks
-	sudo build/tools/bpftimetool/bpftimetool remove
-	python3 benchmark/syscount-nginx/benchmark.py
-	sudo build/tools/bpftimetool/bpftimetool remove
-	python3 benchmark/ssl-nginx/draw_figture.py
-
 build-vm: ## build only the core library
 	make -C vm build
 
