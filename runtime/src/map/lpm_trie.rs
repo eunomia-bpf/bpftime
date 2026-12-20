@@ -183,9 +183,9 @@ impl Header {
     unsafe fn new_node(&self, key: *const u8, prefixlen: u32, value: *const u8) -> u32 {
         let idx = self.alloc();
         if idx == NIL { return NIL; }
-        self.child_at(idx, 0).store(NIL, Ordering::Relaxed);
-        self.child_at(idx, 1).store(NIL, Ordering::Relaxed);
         let n = self.hdr(idx);
+        n.child.get_unchecked(0).store(NIL, Ordering::Relaxed);
+        n.child.get_unchecked(1).store(NIL, Ordering::Relaxed);
         n.prefixlen.store(prefixlen, Ordering::Relaxed);
         n.flags.store(if value.is_null() { FLAG_IM } else { 0 }, Ordering::Relaxed);
         atomic_store_bytes(self.data(idx), key.add(4), self.data_size as usize);
@@ -194,7 +194,6 @@ impl Header {
         }
         idx
     }
-
     /// A walk is stale when allocation advanced past its FIFO ring snapshot.
     unsafe fn recycled(&self, tail: u64) -> bool {
         fence(Ordering::Acquire);
@@ -252,7 +251,6 @@ impl Header {
         }
         -(EBUSY as i32)
     }
-
     /// Insert or update one key; the C++ writer lock serializes callers.
     unsafe fn update(&self, key: *const u8, key_prefix: u32, value: *const u8, flags: u64) -> i64 {
         // `slot` addresses either root or a child field in the flat buffer.
@@ -291,7 +289,7 @@ impl Header {
         if idx != NIL && matchlen == key_prefix as usize {
             // The new prefix covers idx: insert the leaf above it.
             let bit = self.bit(self.data(idx), matchlen);
-            self.child_at(leaf, bit).store(idx, Ordering::Relaxed);
+            self.hdr(leaf).child.get_unchecked(bit).store(idx, Ordering::Relaxed);
         } else if idx != NIL {
             // Split at matchlen with a FLAG_IM node over leaf and idx.
             top = self.new_node(key, matchlen as u32, core::ptr::null());
@@ -300,8 +298,9 @@ impl Header {
                 return -ENOMEM;
             }
             let bit = self.bit(key.add(4), matchlen);
-            self.child_at(top, bit).store(leaf, Ordering::Relaxed);
-            self.child_at(top, bit ^ 1).store(idx, Ordering::Relaxed);
+            let top_n = self.hdr(top);
+            top_n.child.get_unchecked(bit).store(leaf, Ordering::Relaxed);
+            top_n.child.get_unchecked(bit ^ 1).store(idx, Ordering::Relaxed);
         }
         self.n_entries.fetch_add(1, Ordering::Relaxed);
         slot.store(top, Ordering::Release); // One release publishes the subtree.
@@ -334,20 +333,21 @@ impl Header {
         {
             return -ENOENT;
         }
-        let child0 = self.child_at(idx, 0).load(Ordering::Relaxed);
-        let child1 = self.child_at(idx, 1).load(Ordering::Relaxed);
+        let child0 = n.child.get_unchecked(0).load(Ordering::Relaxed);
+        let child1 = n.child.get_unchecked(1).load(Ordering::Relaxed);
         if child0 != NIL && child1 != NIL {
             // Two children: keep the node intermediate and remove its value.
             n.flags.store(FLAG_IM, Ordering::Release);
             self.n_entries.fetch_sub(1, Ordering::Relaxed);
             return 0;
         }
-        if parent != NIL && self.hdr(parent).flags.load(Ordering::Relaxed) & FLAG_IM != 0
+        let p = if parent != NIL { self.hdr(parent) } else { n };
+        if parent != NIL && p.flags.load(Ordering::Relaxed) & FLAG_IM != 0
             && child0 == NIL && child1 == NIL
         {
             // Leaf under an intermediate parent: promote its sibling.
-            let sibling_bit = if self.child_at(parent, 0).load(Ordering::Relaxed) == idx { 1 } else { 0 };
-            trim2.store(self.child_at(parent, sibling_bit).load(Ordering::Relaxed), Ordering::Release);
+            let sibling_bit = if p.child.get_unchecked(0).load(Ordering::Relaxed) == idx { 1 } else { 0 };
+            trim2.store(p.child.get_unchecked(sibling_bit).load(Ordering::Relaxed), Ordering::Release);
             self.n_entries.fetch_sub(1, Ordering::Relaxed);
             self.free(parent);
             self.free(idx);
