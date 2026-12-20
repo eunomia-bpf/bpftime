@@ -5,7 +5,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#ifdef __APPLE__
+#ifdef __linux__
+#include <dlfcn.h>
+#elif __APPLE__
 #include <libproc.h>
 #include <unistd.h>
 #endif
