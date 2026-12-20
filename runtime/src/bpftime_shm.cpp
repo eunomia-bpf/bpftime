@@ -131,12 +131,36 @@ long bpftime_map_update_elem(int fd, const void *key, const void *value,
 long bpftime_map_delete_elem_with_origin(int fd, const void *key,
 					 bool from_syscall)
 {
-	return global_shm().bpf_delete_elem(fd, key, from_syscall);
+	auto *map = global_shm().try_get_map_handler(fd);
+	return map ? map->map_delete_elem(key, from_syscall) : -1;
 }
 
 long bpftime_map_delete_elem(int fd, const void *key)
 {
 	return bpftime_map_delete_elem_with_origin(fd, key, true);
+}
+
+extern "C" const void *bpftime_host_map_lookup_percpu(int fd, const void *key,
+						      uint32_t cpu) noexcept
+{
+	auto *map = global_shm().try_get_map_handler(fd);
+	return map ? map->map_lookup_percpu_elem(key, cpu) : nullptr;
+}
+
+extern "C" long bpftime_host_map_op(int fd, int op, void *a, const void *b,
+				    uint64_t flags) noexcept
+{
+	auto *map = global_shm().try_get_map_handler(fd);
+	if (!map)
+		return -1;
+	if (op == 0)
+		return map->map_update_elem(a, b, flags, false);
+	if (op == 1)
+		return map->map_delete_elem(a, false);
+	if (op == 2)
+		return map->map_push_elem(a, flags, false);
+	return op == 3 ? map->map_pop_elem(a, false) :
+			 map->map_peek_elem(a, false);
 }
 
 long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value)

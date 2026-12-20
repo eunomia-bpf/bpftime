@@ -579,7 +579,7 @@ pub(crate) mod procfs {
     use helpers::identity;
     extern "C" {
         fn syscall(n: isize, ...) -> isize;
-        fn __errno_location() -> *const i32;
+        pub(super) fn __errno_location() -> *const i32;
         pub(super) fn bpftime_host_local_identity() -> u64;
         fn bpftime_host_inode(path: *const c_char, dev: *mut u64) -> u64;
         static bpftime_identity_atfork_status: i32;
@@ -1163,10 +1163,94 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
 extern "C" {
     fn bpftime_is_prog_fd(fd: i32) -> i32;
     fn bpftime_is_perf_event_fd(fd: i32) -> i32;
+    fn bpftime_map_lookup_elem_with_origin(fd: i32, key: *const u8, syscall: bool) -> *const u8;
+    fn bpftime_host_map_lookup_percpu(fd: i32, key: *const u8, cpu: u32) -> *const u8;
+    fn bpftime_host_map_op(fd: i32, op: i32, a: *mut u8, b: *const u8, flags: u64) -> isize;
+    fn bpftime_map_get_info(fd: i32, a: *mut c_void, n: *mut *const c_char, ty: *mut i32) -> i32;
+    fn bpftime_perf_event_output(fd: i32, buf: *const u8, size: usize) -> i32;
+    #[cfg(target_os = "linux")]
+    fn bpftime_shared_perf_event_output(fd: i32, buf: *const u8, size: usize) -> i32;
+    #[cfg(target_os = "macos")]
+    fn __error() -> *const i32;
     fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8;
     fn bpftime_host_ring_header(addr: u64) -> bool;
     fn bpftime_ringbuf_submit(fd: i32, data: *mut u8, discard: i32);
     fn bpftime_ringbuf_query(fd: i32, flags: u64) -> u64;
+}
+
+#[cold]
+unsafe fn host_errno() -> i32 {
+    #[cfg(target_os = "linux")]
+    return *procfs::__errno_location();
+    #[cfg(target_os = "macos")]
+    return *__error();
+}
+
+#[inline]
+fn map_op(op: i32, map: u64, a: u64, b: u64, flags: u64) -> u64 {
+    let fd = algorithms::map_fd(map);
+    let rc = unsafe { bpftime_host_map_op(fd, op, a as *mut u8, b as *const u8, flags) };
+    algorithms::map_result(rc as i64, || unsafe { host_errno() })
+}
+
+#[no_mangle]
+extern "C" fn bpftime_map_lookup_elem_helper(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 {
+    unsafe {
+        bpftime_map_lookup_elem_with_origin(algorithms::map_fd(m), k as *const u8, false) as u64
+    }
+}
+#[no_mangle]
+extern "C" fn bpftime_map_lookup_percpu_elem_helper(m: u64, k: u64, c: u64, _: u64, _: u64) -> u64 {
+    let cpu = u32::try_from(c).unwrap_or(u32::MAX);
+    unsafe { bpftime_host_map_lookup_percpu(algorithms::map_fd(m), k as *const u8, cpu) as u64 }
+}
+#[no_mangle]
+extern "C" fn bpftime_map_update_elem_helper(m: u64, k: u64, v: u64, f: u64, _: u64) -> u64 {
+    map_op(0, m, k, v, f)
+}
+#[no_mangle]
+extern "C" fn bpftime_map_delete_elem_helper(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(1, m, k, 0, 0)
+}
+#[no_mangle]
+extern "C" fn bpftime_map_push_elem_helper(m: u64, v: u64, f: u64, _: u64, _: u64) -> u64 {
+    map_op(2, m, v, 0, f)
+}
+#[no_mangle]
+extern "C" fn bpftime_map_pop_elem_helper(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(3, m, v, 0, 0)
+}
+#[no_mangle]
+extern "C" fn bpftime_map_peek_elem_helper(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(4, m, v, 0, 0)
+}
+
+// Consumers poll every slot, so migration after the CPU lookup is harmless.
+// Never pin the caller or change its affinity to emulate per-CPU delivery.
+#[no_mangle]
+unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, sz: u64) -> u64 {
+    let fd = algorithms::map_fd(m);
+    let mut ty = 0i32;
+    if !valid_buffer(d, sz)
+        || bpftime_map_get_info(fd, core::ptr::null_mut(), core::ptr::null_mut(), &mut ty) < 0
+    {
+        return u64::MAX;
+    }
+    #[cfg(target_os = "linux")]
+    if ty == 1004 {
+        return bpftime_shared_perf_event_output(fd, d as *const u8, sz as usize) as u64;
+    }
+    if ty != 4 {
+        return u64::MAX;
+    }
+    let cpu = platform::bpftime_get_perf_output_cpu();
+    let slot = bpftime_map_lookup_elem_with_origin(fd, (&cpu as *const i32).cast(), false)
+        .cast::<core::sync::atomic::AtomicI32>();
+    if slot.is_null() || !slot.is_aligned() {
+        return u64::MAX;
+    }
+    let event = (*slot).load(core::sync::atomic::Ordering::Acquire);
+    bpftime_perf_event_output(event, d as *const u8, sz as usize) as u64
 }
 
 #[no_mangle]
@@ -1180,7 +1264,7 @@ pub unsafe extern "C" fn bpf_ringbuf_output(
     if flags & !3 != 0 || !valid_buffer(data, size) {
         return -sys::EINVAL as u64;
     }
-    let buf = bpftime_ringbuf_reserve(i32::try_from(rb).unwrap_or(-1), size);
+    let buf = bpftime_ringbuf_reserve(algorithms::map_fd(rb), size);
     if buf.is_null() {
         return u64::MAX;
     }
@@ -1192,7 +1276,7 @@ pub unsafe extern "C" fn bpf_ringbuf_output(
 }
 #[no_mangle]
 pub extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64) -> u64 {
-    unsafe { bpftime_ringbuf_reserve(i32::try_from(rb).unwrap_or(-1), size) as u64 }
+    unsafe { bpftime_ringbuf_reserve(algorithms::map_fd(rb), size) as u64 }
 }
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
@@ -1213,7 +1297,7 @@ pub unsafe extern "C" fn bpf_ringbuf_discard(data: u64, _: u64, _: u64, _: u64, 
 }
 #[no_mangle]
 pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64) -> u64 {
-    unsafe { bpftime_ringbuf_query(i32::try_from(rb).unwrap_or(-1), flags) }
+    unsafe { bpftime_ringbuf_query(algorithms::map_fd(rb), flags) }
 }
 
 // The caller supplies count readable ebpf_inst words. Copy each word by

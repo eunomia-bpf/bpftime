@@ -179,50 +179,6 @@ shm_lifecycle_lock::~shm_lifecycle_lock()
 #endif
 }
 
-const void *bpftime_shm::bpf_map_lookup_percpu_elem(int fd, const void *key,
-						    uint32_t cpu) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_lookup_percpu_elem(key, cpu) : nullptr;
-}
-
-long bpftime_shm::bpf_map_update_elem(int fd, const void *key,
-				      const void *value, uint64_t flags,
-				      bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_update_elem(key, value, flags,
-						  from_syscall) :
-			 -1;
-}
-
-long bpftime_shm::bpf_delete_elem(int fd, const void *key,
-				  bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_delete_elem(key, from_syscall) : -1;
-}
-
-long bpftime_shm::bpf_map_push_elem(int fd, const void *value, uint64_t flags,
-				    bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_push_elem(value, flags, from_syscall) : -1;
-}
-
-long bpftime_shm::bpf_map_pop_elem(int fd, void *value, bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_pop_elem(value, from_syscall) : -1;
-}
-
-long bpftime_shm::bpf_map_peek_elem(int fd, void *value,
-				    bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_peek_elem(value, from_syscall) : -1;
-}
-
 template <typename T> const T *bpftime_shm::live_handler(int fd) const
 {
 	return is_exist_fake_fd(fd) ? find_handler<T>(fd) : nullptr;
