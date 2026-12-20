@@ -1,0 +1,71 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.98.1
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Production line count
+        run: |
+          files=$(git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' 'include/*')
+          wc -l $files
+          test "$(cat $files | wc -l)" -le 3000
+      - run: cargo test -p inline-hook-core -- --nocapture
+      - run: ./tests/run.sh
+      - run: ./tests/artifacts.sh
+      - name: Embed the shared library
+        run: |
+          cmake -S . -B target/cmake -DINLINE_HOOK_EXAMPLE=ON
+          cmake --build target/cmake
+          target/cmake/inline_demo
+          PKG_CONFIG_PATH=target/cmake pkg-config --validate inline_hook
+
+  aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - run: cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+      - run: ./tests/run.sh aarch64
+      - run: ./tests/artifacts.sh aarch64
+
+  kani:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: cargo install --locked kani-verifier --version 0.68.0
+      - run: cargo kani setup
+      - name: Verify the core sequentially to limit peak memory
+        run: cargo kani -p inline-hook-core --output-format terse -Z unstable-options --cbmc-args --unwindset memcmp.0:17
+
+  lean:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean
+        working-directory: verification
+        run: |
+          version=$(sed "s/.*:v//" lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          cd "$RUNNER_TEMP"
+          echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $archive" | sha256sum -c -
+          tar -xf "$archive"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Check all proofs
+        run: |
+          if grep -wE 'sorry|admit|axiom' verification/*.lean; then exit 1; fi
+          for file in verification/*.lean; do lean -DwarningAsError=true "$file"; done
