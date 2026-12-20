@@ -221,6 +221,10 @@ TEST_CASE("Test bpftime_probe_write_user") // test for bpftime_probe_write_user
 	}
 
 #ifdef ENABLE_PROBE_WRITE_CHECK
+	errno = ENOENT;
+	ret = bpftime_probe_write_user(1, (uint64_t)src, size, 0, 0);
+	REQUIRE(errno == ENOENT);
+	REQUIRE(ret == -EFAULT);
 
 	ret = bpftime_probe_write_user((uint64_t)(nullptr), (uint64_t)(src),
 				       size, 0, 0);

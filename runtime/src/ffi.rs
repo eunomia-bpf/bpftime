@@ -578,7 +578,6 @@ pub(crate) mod procfs {
     use super::*;
     use helpers::identity;
     extern "C" {
-        fn syscall(n: isize, ...) -> isize;
         pub(super) fn __errno_location() -> *const i32;
         pub(super) fn bpftime_host_local_identity() -> u64;
         fn bpftime_host_inode(path: *const c_char, dev: *mut u64) -> u64;
@@ -602,15 +601,27 @@ pub(crate) mod procfs {
     pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
         // Avoid libc cancellation points while holding an async slot.
         const X86: bool = cfg!(target_arch = "x86_64");
-        const CLOSE: isize = if X86 { 3 } else { 57 };
+        const CLOSE: usize = if X86 { 3 } else { 57 };
         let (openat, read) = if X86 { (257, 0) } else { (56, 63) };
         struct File(isize);
         impl Drop for File {
             fn drop(&mut self) {
-                unsafe { syscall(CLOSE, self.0) };
+                unsafe { sys::raw(CLOSE, [self.0 as usize, 0, 0, 0, 0, 0]) };
             }
         }
-        let fd = unsafe { syscall(openat, -100isize, path.as_ptr(), 0o2004000, 0) }; // O_CLOEXEC | O_NONBLOCK
+        let fd = unsafe {
+            sys::raw(
+                openat,
+                [
+                    (-100isize) as usize,
+                    path.as_ptr() as usize,
+                    0o2004000,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        }; // O_CLOEXEC | O_NONBLOCK
         if fd < 0 {
             return None;
         }
@@ -620,9 +631,11 @@ pub(crate) mod procfs {
         Some(core::iter::from_fn(move || {
             let File(fd) = &file; // Capture the owner, not just its descriptor.
             while pos == end {
-                end = match unsafe { syscall(read, *fd, buf.as_mut_ptr(), N) } {
+                end = match unsafe {
+                    sys::raw(read, [*fd as usize, buf.as_mut_ptr() as usize, N, 0, 0, 0])
+                } {
                     n if n > 0 => n as usize,
-                    -1 if unsafe { *__errno_location() } == 4 => continue, // EINTR
+                    -4 => continue, // EINTR
                     _ => return None,
                 };
                 pos = 0;
@@ -630,6 +643,15 @@ pub(crate) mod procfs {
             pos += 1;
             buf.get(pos - 1).copied()
         }))
+    }
+
+    #[test]
+    fn failed_proc_open_preserves_errno() {
+        let before = unsafe { *__errno_location() };
+        let missing = proc_bytes::<16>(c"/proc/self/status/missing");
+        let after = unsafe { *__errno_location() };
+        assert!(missing.is_none());
+        assert_eq!(before, after);
     }
 
     #[no_mangle]
@@ -684,6 +706,7 @@ pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
 
 extern "C" {
     fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
+    #[cfg(not(target_os = "linux"))]
     fn readlink(name: *const c_char, dst: *mut c_char, size: usize) -> isize;
     fn getuid() -> u32;
     fn getgid() -> u32;
@@ -781,17 +804,22 @@ pub struct ProbeWindow {
 #[cfg(target_os = "linux")]
 unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
     // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
-    let rc: isize;
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("syscall", inlateout("rax") 310usize + write as usize => rc,
-        in("rdi") pid, in("rsi") local.as_ptr(), in("rdx") local.len(),
-        in("r10") &remote, in("r8") 1usize, in("r9") 0usize, lateout("rcx") _, lateout("r11") _);
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("svc #0", in("x8") 270usize + write as usize, inlateout("x0") pid as isize => rc,
-        in("x1") local.as_ptr(), in("x2") local.len(), in("x3") &remote, in("x4") 1usize, in("x5") 0usize);
-    #[cfg(target_arch = "riscv64")]
-    core::arch::asm!("ecall", in("a7") 270usize + write as usize, inlateout("a0") pid as isize => rc,
-        in("a1") local.as_ptr(), in("a2") local.len(), in("a3") &remote, in("a4") 1usize, in("a5") 0usize);
+    let readv = if cfg!(target_arch = "x86_64") {
+        310
+    } else {
+        270
+    };
+    let rc = sys::raw(
+        readv + write as usize,
+        [
+            pid as usize,
+            local.as_ptr() as usize,
+            local.len(),
+            remote.as_ptr() as usize,
+            1,
+            0,
+        ],
+    );
     rc.max(0) as usize
 }
 
@@ -922,6 +950,23 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_read_comm(path: *mut c_char, size: usize) -> *const c_char {
     if size > 1 && valid_buffer(path as u64, size as u64) {
+        #[cfg(target_os = "linux")]
+        let n = sys::raw(
+            if cfg!(target_arch = "x86_64") {
+                267
+            } else {
+                78
+            }, // readlinkat
+            [
+                (-100isize) as usize,
+                c"/proc/self/exe".as_ptr() as usize,
+                path as usize,
+                size - 1,
+                0,
+                0,
+            ],
+        ) as usize;
+        #[cfg(not(target_os = "linux"))]
         let n = readlink(c"/proc/self/exe".as_ptr(), path, size - 1) as usize;
         if n < size - 1 {
             *path.add(n) = 0;

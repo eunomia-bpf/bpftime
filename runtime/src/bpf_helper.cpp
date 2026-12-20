@@ -245,7 +245,10 @@ extern const int bpftime_identity_atfork_status = pthread_atfork(
 uint64_t bpftime_host_inode(const char *path, uint64_t *dev) noexcept
 {
 	struct stat st {};
-	if (stat(path, &st) || (!dev && !S_ISDIR(st.st_mode)))
+	const int host_error = errno;
+	const int rc = stat(path, &st);
+	errno = host_error;
+	if (rc || (!dev && !S_ISDIR(st.st_mode)))
 		return 0;
 	if (dev)
 		*dev = st.st_dev;
