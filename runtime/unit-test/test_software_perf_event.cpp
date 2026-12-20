@@ -1410,7 +1410,7 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	shm_remove remover{ std::string(name) };
 	managed_shared_memory memory(create_only, name.c_str(), 256 * 1024);
 	const size_t page = getpagesize();
-	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
+	bpftime::software_perf_event_data buffer(0, 0, 0, memory);
 	REQUIRE(buffer.mmap_size() == 0);
 	auto *data = static_cast<uint8_t *>(buffer.ensure_mmap_buffer(3 * page));
 	REQUIRE(data != nullptr);
@@ -1456,6 +1456,12 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	// 1. Contended write_lock must return -1/EBUSY, count skip + lost_records.
 	REQUIRE(perf->write_lock.lock("test-hold"));
 	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
+	// Payload errors take precedence over contention without counting a loss.
+	errno = 0;
+	REQUIRE(perf->output_data(nullptr, UINT16_MAX) == -1);
+	REQUIRE(errno == E2BIG);
+	REQUIRE(perf->pending_lost_records() == 0);
+	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before);
 	event_payload skipped{ 0, 0 };
 	errno = 0;
 	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -1);

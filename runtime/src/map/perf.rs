@@ -7,6 +7,7 @@
 //! Software perf ring over caller-owned preallocated shared memory.
 use crate::shm::atomic::{load64, store64};
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 const E2BIG: i32 = 7;
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
@@ -15,6 +16,7 @@ const PERF_RECORD_SAMPLE: u32 = 9;
 const ALIGN: usize = 8;
 const SAMPLE_RAW_SZ: usize = 12;
 const SAMPLE_LOST_SZ: usize = 32;
+// perf_sample_raw is the 8-byte perf_event_header plus its 4-byte payload size.
 const MAX_PAYLOAD: usize = u16::MAX as usize - SAMPLE_RAW_SZ - (ALIGN - 1);
 
 #[repr(C)] struct PerfHeader { typ: u32, misc: u16, size: u16 }
@@ -108,4 +110,30 @@ pub(crate) unsafe fn bpftime_rs_perf_ring_append_lost(
     };
     append_parts(head, tail, base, ring_size, &record as *const PerfSampleLost as *const u8,
                  SAMPLE_LOST_SZ, ptr::null(), 0, 0)
+}
+
+/// Validate a mapping containing one metadata page and a power-of-two data area.
+pub(crate) fn bpftime_rs_perf_buf_validate(buffer_size: usize, page_size: usize) -> i32 {
+    if buffer_size <= page_size || !(buffer_size - page_size).is_power_of_two() { return -EINVAL; }
+    0
+}
+
+/// Flush pending loss records, append one sample, and account for a full ring.
+/// A null `head` represents an unmapped ring; only payload validation is then
+/// observable. Non-null arguments describe an initialized ring and loss counter.
+pub(crate) unsafe fn bpftime_rs_perf_buf_output(
+    head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize,
+    lost_records: *mut u64, buf: *const u8, size: usize) -> i32 {
+    if size > MAX_PAYLOAD { return -E2BIG; }
+    if head.is_null() { return 0; }
+    let lost = &*lost_records.cast::<AtomicU64>();
+    let pending = lost.load(Ordering::Acquire);
+    if pending > 0 && bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size, pending) == 0 {
+        lost.fetch_sub(pending, Ordering::AcqRel);
+    }
+    let rc = bpftime_rs_perf_ring_append(head, tail, base, ring_size, buf, size);
+    if rc == -E2BIG { return -E2BIG; }
+    // Other append failures mean a full ring and become one dropped sample.
+    if rc != 0 { lost.fetch_add(1, Ordering::Relaxed); }
+    0
 }

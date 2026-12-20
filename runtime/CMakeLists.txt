@@ -55,7 +55,6 @@ set(sources
   src/attach/bpf_attach_ctx.cpp
 
   src/handler/map_handler.cpp
-  src/handler/perf_event_handler.cpp
   src/handler/prog_handler.cpp
 
   src/bpftime_shm.cpp

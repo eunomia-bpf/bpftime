@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: remove the C++ perf-event shell and keep runtime exposure at C or Rust interfaces**.
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+
+  - The perf-event ring payload limit, lost-record flush and full-ring accounting live in `runtime/src/map/perf.rs`; shared-memory allocation, mapping publication and bounded lock recovery stay in the existing handler storage. The redundant buffer wrapper and its forwarding methods are removed while all six handler constructors and the existing consumer accessors stay source-compatible.
+
 - **2026-12-20: safe Rust boundaries, bounded logging and compiler-native preload safety**.
 
   > ci 要确保通过并且修复

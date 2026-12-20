@@ -162,6 +162,10 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(data_head: *const u64, da
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, buf: *const u8, size: usize) -> i32 { perf::bpftime_rs_perf_ring_append(head, tail, base, ring_size, buf, size) }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, lost: u64) -> i32 { perf::bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size, lost) }
+#[no_mangle]
+pub extern "C" fn bpftime_rs_perf_buf_validate(buffer_size: usize, page_size: usize) -> i32 { perf::bpftime_rs_perf_buf_validate(buffer_size, page_size) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_perf_buf_output(head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, lost_records: *mut u64, buf: *const u8, size: usize) -> i32 { perf::bpftime_rs_perf_buf_output(head, tail, base, ring_size, lost_records, buf, size) }
 
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) { crate::shm::handler_manager::bpftime_rs_handler_table_init(table, capacity) }
