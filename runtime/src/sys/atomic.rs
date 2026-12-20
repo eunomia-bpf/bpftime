@@ -1,20 +1,59 @@
 //! Atomic SHM copies preserve word-sized updates without forming byte slices.
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+/// The owner supplies capacity initialized occupancy bytes, accessed only
+/// atomically after setup. A missing table behaves like an empty one.
+#[inline(always)]
+pub unsafe fn slots<'a>(table: *const u8, capacity: u32) -> &'a [AtomicU8] {
+    if table.is_null() {
+        &[]
+    } else {
+        core::slice::from_raw_parts(table.cast(), capacity as usize)
+    }
+}
+
+#[forbid(unsafe_code)]
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     n.checked_add(align.checked_sub(1)?)
         .map(|v| v & !(align - 1))
 }
-#[inline]
+#[inline(always)]
+pub unsafe fn atom8<'a>(p: *const u8) -> &'a AtomicU8 {
+    &*p.cast()
+}
+
+#[inline(always)]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
     &*p.cast()
 }
 
+#[inline(always)]
 pub(crate) unsafe fn load64(p: *const u64) -> u64 {
-    (*p.cast::<AtomicU64>()).load(Ordering::Acquire)
+    atom64(p).load(Ordering::Acquire)
 }
+#[inline(always)]
 pub(crate) unsafe fn store64(p: *mut u64, v: u64) {
-    (*p.cast::<AtomicU64>()).store(v, Ordering::Release)
+    atom64(p).store(v, Ordering::Release)
+}
+
+#[inline(always)]
+pub unsafe fn load32(p: *const u32) -> u32 {
+    (*p.cast::<AtomicU32>()).load(Ordering::Acquire)
+}
+#[inline(always)]
+pub unsafe fn store32(p: *mut u32, v: u32) {
+    (*p.cast::<AtomicU32>()).store(v, Ordering::Release)
+}
+#[inline(always)]
+pub unsafe fn xchg32(p: *mut u32, v: u32) -> u32 {
+    (*p.cast::<AtomicU32>()).swap(v, Ordering::AcqRel)
+}
+
+#[inline(always)]
+pub unsafe fn store_i32(slot: *mut i32, value: i32) {
+    if !slot.is_null() {
+        store32(slot.cast(), value as u32);
+    }
 }
 
 // Match load/store widths and alignment. Local endpoints may be unaligned;
@@ -45,12 +84,12 @@ macro_rules! store {
         }
     };
 }
-#[inline]
+#[inline(always)]
 pub unsafe fn atomic_load_bytes(src: *const u8, dst: *mut u8, len: usize) {
     let mut i = 0;
     chunks!(load, src, dst, len, i);
 }
-#[inline]
+#[inline(always)]
 pub unsafe fn atomic_store_bytes(dst: *mut u8, src: *const u8, len: usize) {
     let mut i = 0;
     chunks!(store, dst, src, len, i);
@@ -71,10 +110,32 @@ macro_rules! compare {
         }
     };
 }
+#[inline(always)]
 pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     let mut i = 0;
     chunks!(compare, a, b, len, i);
     true
+}
+
+// Compare big-endian prefix bits with the same 8/4/2/1-byte widths as
+// stores. The layout guarantees 8-byte alignment of the shared node.
+#[inline(always)]
+pub unsafe fn atomic_prefix(node: *const u8, key: *const u8, len: usize, limit: usize) -> usize {
+    let mut off = 0;
+    macro_rules! prefix {
+        ($src:ident, $other:ident, $len:ident, $i:ident, $t:ty, $a:ty, $n:expr, $loop:tt) => {
+            $loop $i * 8 < limit && $i + $n <= $len {
+                let word = (*$src.add($i).cast::<$a>()).load(Ordering::Relaxed);
+                let diff = (word ^ $other.add($i).cast::<$t>().read_unaligned()).to_be();
+                if diff != 0 {
+                    return limit.min($i * 8 + diff.leading_zeros() as usize);
+                }
+                $i += $n;
+            }
+        };
+    }
+    chunks!(prefix, node, key, len, off);
+    limit
 }
 
 #[cfg(test)]

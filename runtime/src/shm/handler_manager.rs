@@ -10,76 +10,41 @@
 //! only observe `2` as allocated; writers atomically reserve `0 -> 1` before
 //! touching payload and publish `2` only after initialization succeeds.
 
-use core::sync::atomic::{AtomicU8, Ordering};
-const EEXIST: i32 = 17; // Linux UAPI errno values returned through the C ABI.
-const ENOSPC: i32 = 28;
+#![forbid(unsafe_code)]
+use crate::sys::{EEXIST, ENOSPC};
+use core::sync::atomic::{AtomicU8, Ordering::*};
 const SLOT_FREE: u8 = 0;
 const SLOT_RESERVED: u8 = 1;
 const SLOT_LIVE: u8 = 2;
 
-/// Zero the freshly allocated region; the owner sized it to `capacity`.
-pub(crate) fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) {
-    unsafe { core::ptr::write_bytes(table, SLOT_FREE, capacity as usize) };
-}
-
-/// Occupancy byte of `fd`, or `None` outside `[0, capacity)`.
-fn slot_byte(table: *mut u8, capacity: u32, fd: i32) -> Option<*mut AtomicU8> {
-    (fd >= 0 && (fd as u32) < capacity)
-        .then(|| unsafe { table.add(fd as usize).cast::<AtomicU8>() })
-}
-
 /// Out-of-range or reserved-but-uninitialized fds read as not allocated.
-pub(crate) fn bpftime_rs_handler_table_is_allocated(
-    table: *const u8,
-    capacity: u32,
-    fd: i32,
-) -> i32 {
-    match slot_byte(table as *mut u8, capacity, fd) {
-        Some(p) => (unsafe { (*p).load(Ordering::Acquire) } == SLOT_LIVE) as i32,
-        None => 0,
-    }
+pub fn is_allocated(table: &[AtomicU8], fd: i32) -> i32 {
+    table
+        .get(fd as usize)
+        .is_some_and(|slot| slot.load(Acquire) == SLOT_LIVE) as i32
 }
 
 /// Lowest free (`0`) slot, or `-1` when no free slot remains.
-pub(crate) fn bpftime_rs_handler_table_find_free(table: *const u8, capacity: u32) -> i32 {
-    for fd in 0..capacity as usize {
-        if unsafe { (*table.add(fd).cast::<AtomicU8>()).load(Ordering::Acquire) } == SLOT_FREE {
-            return fd as i32;
-        }
-    }
-    -1
+pub fn find_free(table: &[AtomicU8]) -> i32 {
+    table
+        .iter()
+        .position(|slot| slot.load(Acquire) == SLOT_FREE)
+        .map_or(-1, |fd| fd as i32)
 }
 
 /// Atomically reserve `fd` (`0 -> 1`) before writing payload: `-ENOSPC` or `-EEXIST`.
-pub(crate) fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32, fd: i32) -> i32 {
-    let Some(p) = slot_byte(table, capacity, fd) else {
-        return -ENOSPC;
+pub fn reserve(table: &[AtomicU8], fd: i32) -> i32 {
+    let Some(slot) = table.get(fd as usize) else {
+        return -ENOSPC as i32;
     };
-    if unsafe {
-        (*p).compare_exchange(
-            SLOT_FREE,
-            SLOT_RESERVED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-    }
-    .is_err()
-    {
-        return -EEXIST;
-    }
-    fd
+    slot.compare_exchange(SLOT_FREE, SLOT_RESERVED, AcqRel, Acquire)
+        .map_or(-EEXIST as i32, |_| fd)
 }
 
-/// Publish a previously reserved slot as live (`2`) after initialization succeeds.
-pub(crate) fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) {
-    if let Some(p) = slot_byte(table, capacity, fd) {
-        unsafe { (*p).store(SLOT_LIVE, Ordering::Release) };
-    }
-}
-
-/// Out-of-range clears are no-ops; releases both live and rolled-back reserved slots.
-pub(crate) fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) {
-    if let Some(p) = slot_byte(table, capacity, fd) {
-        unsafe { (*p).store(SLOT_FREE, Ordering::Release) };
+/// Publish a reserved slot after initialization, or clear a live or rolled-back
+/// slot. Out-of-range updates are no-ops.
+pub fn publish(table: &[AtomicU8], fd: i32, live: bool) {
+    if let Some(slot) = table.get(fd as usize) {
+        slot.store(if live { SLOT_LIVE } else { SLOT_FREE }, Release);
     }
 }

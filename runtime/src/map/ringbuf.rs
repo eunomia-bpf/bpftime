@@ -5,15 +5,11 @@
  */
 
 //! BPF ring protocol over caller-owned preallocated shared memory.
-use crate::shm::{
-    atomic::{load64, store64},
-    ring::{Ring, Wrap, E2BIG, EINVAL, ENOSPC},
+use crate::{
+    shm::ring::{Ring, Wrap},
+    sys::{fail, load32, load64, store32, store64, xchg32, E2BIG, EINVAL, ENOSPC},
 };
-use core::{
-    ffi::c_void,
-    ptr,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::{ffi::c_void, ptr};
 const BUSY_BIT: u32 = 1 << 31; // BPF ringbuf header bits (linux/bpf.h)
 const DISCARD_BIT: u32 = 1 << 30;
 const HEADER_BITS: u32 = BUSY_BIT | DISCARD_BIT;
@@ -28,16 +24,6 @@ struct RingHeader {
 /// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; negative stops draining.
 pub(crate) type RingbufFetchCb =
     extern "C" fn(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32;
-
-unsafe fn load32(p: *const u32) -> u32 {
-    (*p.cast::<AtomicU32>()).load(Ordering::Acquire)
-}
-unsafe fn store32(p: *mut u32, v: u32) {
-    (*p.cast::<AtomicU32>()).store(v, Ordering::Release)
-}
-unsafe fn xchg32(p: *mut u32, v: u32) -> u32 {
-    (*p.cast::<AtomicU32>()).swap(v, Ordering::AcqRel)
-}
 
 /// `bpf_ringbuf_query()` lock-free reads; flags: 0 avail, 1 size, 2 consumer,
 /// 3 producer, unknown -> 0.
@@ -91,31 +77,25 @@ pub(crate) unsafe fn bpftime_rs_ringbuf_reserve(
     fd: i32,
     err_out: *mut i32,
 ) -> *mut u8 {
-    let fail = |code: i32| -> *mut u8 {
-        if !err_out.is_null() {
-            err_out.write(code);
-        }
-        ptr::null_mut()
-    };
     let cap = max_ent as usize;
     let Some(ring) = Ring::new(data, consumer_pos, producer_pos, cap) else {
-        return fail(-EINVAL);
+        return fail(err_out, -EINVAL);
     };
     let Some(total) = Ring::record_size(HDR_SZ, size) else {
-        return fail(-E2BIG);
+        return fail(err_out, -E2BIG);
     };
     if size & HEADER_BITS as usize != 0 {
-        return fail(-E2BIG);
+        return fail(err_out, -E2BIG);
     }
     let cons = load64(consumer_pos);
     let slot = match ring.reserve(load64(producer_pos), cons, total, Wrap::Pad) {
         Ok(slot) => slot,
-        Err(e) => return fail(e),
+        Err(e) => return fail(err_out, e),
     };
     let mut header = data.add(slot.offset).cast::<RingHeader>();
     if slot.padding != 0 {
         let Some(len) = slot.padding.checked_sub(HDR_SZ) else {
-            return fail(-ENOSPC);
+            return fail(err_out, -ENOSPC);
         };
         ptr::addr_of_mut!((*header).fd).write(fd);
         store32(ptr::addr_of_mut!((*header).len), len as u32 | DISCARD_BIT);
@@ -139,11 +119,11 @@ pub(crate) unsafe fn bpftime_rs_ringbuf_submit(
 ) -> i32 {
     let cap = max_ent as usize;
     if data.is_null() || sample.is_null() || !cap.is_power_of_two() {
-        return -EINVAL;
+        return -EINVAL as i32;
     }
     let diff = match (sample as usize).checked_sub(data as usize) {
         Some(d) if (HDR_SZ..=cap).contains(&d) => d,
-        _ => return -EINVAL,
+        _ => return -EINVAL as i32,
     };
     let len_ptr = data.add(diff - HDR_SZ).cast::<u32>();
     let mut new_len = load32(len_ptr) & !BUSY_BIT;
@@ -166,10 +146,10 @@ pub(crate) unsafe fn bpftime_rs_ringbuf_fetch(
 ) -> i32 {
     let cap = max_ent as usize;
     let Some(ring) = Ring::new(data, consumer_pos, producer_pos, cap) else {
-        return -EINVAL;
+        return -EINVAL as i32;
     };
     let Some(callback) = cb else {
-        return -EINVAL;
+        return -EINVAL as i32;
     };
     let (mut cons, mut cnt) = (load64(consumer_pos), 0i64);
     loop {

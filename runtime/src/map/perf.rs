@@ -6,7 +6,7 @@
 
 //! Software perf ring over caller-owned preallocated shared memory.
 #![forbid(unsafe_code)]
-use crate::shm::ring::E2BIG;
+use crate::sys::E2BIG;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)
@@ -76,7 +76,7 @@ pub(crate) fn flush_lost(lost: &AtomicU64, report: impl FnOnce(u64) -> i32) {
 
 /// Oversize is a caller error. Other failures count as dropped samples.
 pub(crate) fn sample_result(lost: &AtomicU64, rc: i32) -> i32 {
-    if rc == -E2BIG {
+    if rc == -E2BIG as i32 {
         return rc;
     }
     if rc != 0 {

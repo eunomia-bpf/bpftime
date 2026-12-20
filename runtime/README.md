@@ -26,9 +26,10 @@ Paths below are relative to the repository root.
 
 | Path | Responsibility |
 | --- | --- |
-| `runtime/src/shm/` | SHM atomics and handler-manager slot bookkeeping; home for shared ring/config primitives as they migrate |
+| `runtime/src/sys/` | Atomic SHM views, ABI errors, raw BPF calls, CPU/TLS and POSIX mapping setup |
+| `runtime/src/shm/` | Handler slot bookkeeping and ring reservations |
 | `runtime/src/map/` | One implementation per data-structure family: `array.rs`, `hash.rs`, `lpm_trie.rs`, `ringbuf.rs`, `perf.rs`, `queue.rs`, `bloom_filter.rs`, `stack_trace.rs` |
-| `runtime/src/prog/` | BPF helpers and program execution primitives; currently `helpers.rs` |
+| `runtime/src/prog/` | BPF helpers and program admission audits |
 | `runtime/src/ffi.rs` | Sole Rust C ABI export surface and C descriptor layouts |
 | `runtime/build.rs` | Scans only `src/ffi.rs` to generate `bpftime_runtime_rs.h` in the build directory via `BPFTIME_RS_HEADER_OUT` |
 
@@ -54,8 +55,8 @@ scanners:
   `no_std` alone does not prohibit foreign allocator calls.
 - **Safe algorithms:** the target is `#[forbid(unsafe_code)]` on algorithm
   and business modules, with unavoidable FFI/raw SHM views isolated in minimal
-  audited boundaries. Current map/helper modules still contain `unsafe` and
-  do not yet carry this attribute.
+  audited boundaries. Handler slots, ring geometry, program audits and map
+  layout calculations enforce it. Map operations still access raw storage.
 - **No reachable panic:** both Cargo profiles use `panic = "abort"`; the
   non-test `#[panic_handler]` calls the deliberately undefined
   `__bpftime_nostd_panic_forbidden`. A reachable Rust panic fails the final
