@@ -1,0 +1,9 @@
+[package]
+name = "inline-hook-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[dev-dependencies]
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

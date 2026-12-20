@@ -1,0 +1,11 @@
+[package]
+name = "inline-hook"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+[lib]
+crate-type = ["staticlib", "cdylib"]
+test = false
+bench = false
+[dependencies]
+inline-hook-core = { path = "../core" }

@@ -1,0 +1,187 @@
+.section .tbss,"awT",@nobits
+.p2align 3
+.hidden ih_tls
+.type ih_tls,@tls_object
+ih_tls: .zero 1552
+.size ih_tls,1552
+.text
+.hidden ih_dispatch
+.hidden ih_tls_address
+.global ih_tls_address
+.type ih_tls_address,@function
+ih_tls_address:
+  .cfi_startproc
+  mov rax, qword ptr fs:0
+  add rax, qword ptr [rip+ih_tls@gottpoff]
+  ret
+  .cfi_endproc
+.hidden ih_return
+.global ih_return
+.type ih_return,@function
+ih_return:
+  .cfi_startproc
+  .cfi_undefined rip
+  endbr64
+  lea rsp,[rsp-128]
+  .cfi_adjust_cfa_offset 128
+  push r11
+  .cfi_adjust_cfa_offset 8
+  mov r11,0
+  jmp ih_entry
+  .cfi_endproc
+.hidden ih_override
+.global ih_override
+.type ih_override,@function
+ih_override:
+  .cfi_startproc
+  endbr64
+  ret
+  .cfi_endproc
+.hidden IH_XSAVE_MASK
+.hidden ih_entry
+.global ih_entry
+.type ih_entry,@function
+ih_entry:
+  endbr64
+  .cfi_startproc
+  .cfi_def_cfa rsp,144
+  .cfi_offset r11,-144
+  pushfq
+  .cfi_adjust_cfa_offset 8
+  push rax
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rax,-160
+  push rcx
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rcx,-168
+  push rdx
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rdx,-176
+  push rbx
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rbx,-184
+  push rbp
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rbp,-192
+  push rsi
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rsi,-200
+  push rdi
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset rdi,-208
+  push r8
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r8,-216
+  push r9
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r9,-224
+  push r10
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r10,-232
+  push r12
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r12,-240
+  push r13
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r13,-248
+  push r14
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r14,-256
+  push r15
+  .cfi_adjust_cfa_offset 8
+  .cfi_offset r15,-264
+  .cfi_def_cfa rsp,264
+  // Both entry (rsp%16=8) and return (rsp%16=0) share a dynamic alignment.
+  mov rdx,rsp
+  mov rbp,rdx
+  .cfi_def_cfa rbp,264
+  sub rsp,2816
+  and rsp,-64
+  mov [rsp+2688],rdx
+  mov eax,[rip+IH_XSAVE_MASK]
+  test eax,eax
+  jz 1f
+  xor edx,edx
+  mov [rsp+512],rdx
+  mov [rsp+520],rdx
+  mov [rsp+528],rdx
+  mov [rsp+536],rdx
+  mov [rsp+544],rdx
+  mov [rsp+552],rdx
+  mov [rsp+560],rdx
+  mov [rsp+568],rdx
+  xsave64 [rsp]
+  jmp 2f
+1:
+  fxsave64 [rsp]
+2:
+  mov rdi,r11
+  mov rsi,rbp
+  cld
+  call ih_dispatch
+  mov rdx,[rsp+2688]
+  // Destination lives below the saved register frame, outside the red zone.
+  mov [rdx-8],rax
+  mov eax,[rip+IH_XSAVE_MASK]
+  test eax,eax
+  jz 3f
+  xor edx,edx
+  xrstor64 [rsp]
+  jmp 4f
+3:
+  fxrstor64 [rsp]
+4:
+  mov rsp,[rsp+2688]
+  .cfi_def_cfa rsp,264
+  pop r15
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r15
+  pop r14
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r14
+  pop r13
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r13
+  pop r12
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r12
+  pop r10
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r10
+  pop r9
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r9
+  pop r8
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r8
+  pop rdi
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rdi
+  pop rsi
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rsi
+  pop rbp
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rbp
+  pop rbx
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rbx
+  pop rdx
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rdx
+  pop rcx
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rcx
+  pop rax
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore rax
+  popfq
+  .cfi_adjust_cfa_offset -8
+  pop r11
+  .cfi_adjust_cfa_offset -8
+  .cfi_restore r11
+  lea rsp,[rsp+128]
+  .cfi_adjust_cfa_offset -128
+  notrack jmp qword ptr [rsp-264]
+  .cfi_endproc
+.section .note.GNU-stack,"",@progbits

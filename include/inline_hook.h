@@ -1,0 +1,62 @@
+#ifndef INLINE_HOOK_H
+#define INLINE_HOOK_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct ih_site;
+typedef struct ih_site ih_site;
+typedef struct ih_context {
+    uint64_t args[8], retval, sp, ip, flags, override_value, overridden;
+    /* x86: ax,bx,cx,dx,si,di,bp,sp,r8..r15; remaining slots zero.
+     * arm64: x0..x30,sp. Observational; changes are ignored. */
+    uint64_t gpr[32];
+} ih_context;
+typedef void (*ih_callback)(ih_context *, void *);
+typedef struct ih_options {
+    ih_callback entry, leave, replace;
+    void *user;
+    uint64_t flags;
+} ih_options;
+/* Initial patch: caller guarantees no execution of the entire target page(s).
+ * Cold control-plane operations must be serialized. Callback configuration is immutable.
+ * IH_LIVE accepts only architecture-supported atomic replacement windows.
+ * IH_LIVE keeps the target executable during a temporary RX -> RWX -> RX
+ * transition; generated trampolines remain W^X. Permission denial fails closed. */
+#define IH_QUIESCENT UINT64_C(1)
+#define IH_LIVE UINT64_C(2)
+/* x86 only, combine with IH_LIVE: caller owns unreachable five-byte NOP/INT3
+ * padding before an aligned 66 90 entry. No incoming branches into padding. */
+#define IH_HOTPATCH UINT64_C(4)
+int ih_attach(void *target, const ih_options *, ih_site **out);
+/* Nonblocking logical detach; callbacks already selected may finish afterwards.
+ * Keep callback/user/module lifetime until quiescent reclamation. */
+int ih_detach(ih_site *);
+int ih_enable(ih_site *);
+/* Restore original bytes and unmap. Caller excludes all executions, including
+ * pending return stubs and threads between a branch and the active increment. */
+int ih_reclaim_quiescent(ih_site *);
+/* Optional GOT/data-slot substitution; caller resolves the slot and supplies an
+ * ABI-compatible replacement. No dispatch or generated code on this path.
+ * Aligned readable non-executable slots only; RELRO pages are temporarily RW.
+ * Compare/exchange mismatch returns -17. Serialize cold operations and keep both
+ * function modules alive while any caller may use them. Restore using the same
+ * operation with expected/replacement reversed. If permission restoration fails,
+ * the swap may have succeeded: inspect the slot and repair permissions. */
+/* Exact loaded-module name, empty string for the main PIE/executable.
+ * Bind eagerly (-z now / LD_BIND_NOW); keep the loader and modules stable during
+ * control operations. No loader calls occur on the hook path. */
+int ih_got_find(const char *module, const char *symbol, void ***slot);
+/* IH_LIVE only. Wrap an eagerly bound slot with entry/leave/replace callbacks.
+ * No target code writes. Same detach/enable/quiescent reclaim contract as inline.
+ * Entry and override support CET shadow stacks; leave rejects active SHSTK. */
+int ih_got_attach(void **slot, const ih_options *, ih_site **out);
+int ih_pointer_replace(void **slot, void *expected, void *replacement);
+/* Errors: -22 invalid, -95 unsupported/unsafe, -34 displacement range,
+ * -28 capacity, -74 validation, -17 duplicate, -16 busy; raw Linux errors otherwise.
+ * On RX restoration failure, attach returns a negative code AND a nonnull handle
+ * to retain recovery state. The caller must repair page permissions before execution. */
+#ifdef __cplusplus
+}
+#endif
+#endif
