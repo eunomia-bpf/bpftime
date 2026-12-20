@@ -488,6 +488,15 @@ class bpftime_shm {
 		return map ? map->map_lookup_elem(key, from_syscall) : nullptr;
 	}
 
+	long bpf_map_update_elem(int fd, const void *key, const void *value,
+				 uint64_t flags, bool from_syscall) const
+	{
+		auto *map = try_get_map_handler(fd);
+		return map ? map->map_update_elem(key, value, flags,
+						  from_syscall) :
+			     -1;
+	}
+
 	const bpf_map_handler *find_map_handler(int fd,
 						bpf_map_type type) const;
 	const bpf_perf_event_handler *software_event(int fd) const;
@@ -530,22 +539,6 @@ class bpftime_shm {
 
 	// create a bpf map fd
 	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
-
-	const void *bpf_map_lookup_percpu_elem(int fd, const void *key,
-					       uint32_t cpu) const;
-
-	long bpf_map_update_elem(int fd, const void *key, const void *value,
-				 uint64_t flags, bool from_syscall) const;
-
-	long bpf_delete_elem(int fd, const void *key, bool from_syscall) const;
-
-	// Queue/stack map operations for push/pop/peek helper functions
-	long bpf_map_push_elem(int fd, const void *value, uint64_t flags,
-			       bool from_syscall) const;
-
-	long bpf_map_pop_elem(int fd, void *value, bool from_syscall) const;
-
-	long bpf_map_peek_elem(int fd, void *value, bool from_syscall) const;
 
 	// create an uprobe fd
 	int add_uprobe(int fd, int pid, const char *name, uint64_t offset,
