@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <system_error>
 #if __linux__
 #include <fcntl.h>
 #include <sys/file.h>
@@ -101,6 +102,13 @@ namespace bpftime
 {
 
 bpftime_shm_holder shm_holder;
+
+// Nested map and array constructors rely on unwinding to release partial
+// allocations. Keep this legacy failure path out of the public header.
+void segment_header::allocation_failed()
+{
+	throw std::bad_alloc();
+}
 
 static handle_fd_reserve_hook handle_fd_reserve = nullptr;
 static handle_fd_release_hook handle_fd_release = nullptr;
@@ -724,6 +732,14 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		type == shm_open_type::SHM_CREATE_OR_OPEN ? open_or_create :
 							    create_only,
 		shm_name, memory_size << 20);
+	// Existing startup callers catch open failures before using the holder.
+	if (int rc = segment.error()) {
+		if (rc > 0)
+			throw std::system_error(rc, std::generic_category(),
+						"shm_open");
+		throw std::runtime_error(rc == -1 ? "unavailable shared memory" :
+						    "incompatible shared memory");
+	}
 
 	std::unique_ptr<const char, decltype(&managed_shared_memory::remove)>
 		rollback(segment.created() ? shm_name : nullptr,

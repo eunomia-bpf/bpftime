@@ -371,19 +371,38 @@ TEST_CASE("Syscall server removes owned shared memory on normal exit",
 	REQUIRE_FALSE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
 }
 
-TEST_CASE("A segment opener rejects an unsized object without resizing it",
-	  "[allocation][shm]")
+TEST_CASE("Openers preserve unpublished or incompatible shared memory", "[allocation][shm]")
 {
 	using namespace bpftime;
 	test_shm_name name("bpftime-unsized");
 	shm_remove cleanup(name);
 	int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
 	REQUIRE(fd >= 0);
+	SECTION("zero length")
+	{
+	}
+	SECTION("creator died before publishing magic")
+	{
+		REQUIRE(ftruncate(fd, 4096) == 0);
+	}
+	SECTION("incompatible header")
+	{
+		REQUIRE(ftruncate(fd, 4096) == 0);
+		REQUIRE(pwrite(fd, "legacy", 6, 0) == 6);
+	}
+	for (auto mode : { open_only, open_read_only, open_or_create }) {
+		managed_shared_memory peer(mode, name, 4096);
+		REQUIRE(peer.error() != 0);
+		REQUIRE_FALSE(peer.get_address());
+		REQUIRE(managed_shared_memory::exists(name));
+	}
 	close(fd);
-	REQUIRE_THROWS_AS(managed_shared_memory(open_or_create, name, 4096),
-			  std::runtime_error);
-	REQUIRE_THROWS_AS(managed_shared_memory(open_only, name),
-			  std::runtime_error);
+	REQUIRE(managed_shared_memory::remove(name));
+	managed_shared_memory fresh(create_only, name, 4096);
+	REQUIRE(fresh.created());
+	REQUIRE_FALSE(
+		managed_shared_memory(open_or_create, name, 4096).created());
+	REQUIRE(managed_shared_memory(open_read_only, name).get_size() == 4096);
 }
 
 TEST_CASE("Syscall server preserves shared memory it only opened",

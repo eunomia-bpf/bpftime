@@ -199,7 +199,8 @@ TEST_CASE("Read-only peers see published arrays and released spans coalesce",
 	REQUIRE(count == 256);
 	REQUIRE(p != a);
 	REQUIRE(p[255] == 42);
-	REQUIRE_THROWS_AS(peer.allocate(1), std::runtime_error);
+	REQUIRE(peer.allocate(1) == nullptr);
+	REQUIRE_FALSE(peer.destroy<uint64_t>("values"));
 	REQUIRE(seg.destroy<uint64_t>("values"));
 	seg.destroy_ptr(b);
 	seg.deallocate(b); // A repeat release must not credit the span twice.
