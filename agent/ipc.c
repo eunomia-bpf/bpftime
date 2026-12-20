@@ -32,8 +32,14 @@ atomic_bool ipc_pending;
 
 static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 {
-	if (token_is(req, len, "status"))
-		return agent_status(buf);
+	if (token_is(req, len, "status")) {
+		uint64_t epoch;
+		if (!read_agent_epoch(&epoch))
+			return "epoch_seq=missing\n";
+		snprintf(buf, AGENT_IPC_REPLY_SIZE, "epoch_seq=%llu\n",
+			 (unsigned long long)epoch);
+		return buf;
+	}
 	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
 	if (!refresh && !token_is(req, len, "detach"))
 		return "unknown\n";
@@ -111,7 +117,8 @@ static void stop_ipc(void)
 void start_agent_ipc(void)
 {
 	static atomic_bool started;
-	if (atomic_exchange(&started, true))
+	if ((!injected_with_frida && !agent_config()->enable_agent_ipc) ||
+	    atomic_exchange(&started, true))
 		return;
 	listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (listener < 0)

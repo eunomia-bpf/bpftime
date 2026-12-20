@@ -8,15 +8,12 @@
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #endif
-#include "process_filter.h"
 #include "session.h"
 
-#include "bpftime_agent_ipc.h"
 #include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -44,14 +41,14 @@
 using namespace bpftime;
 using namespace bpftime::attach;
 
-extern "C" bool injected_with_frida;
-
-// Read the startup snapshot without changing the environment for children.
-bool should_skip_agent_process(const char *argv0)
+const BootstrapConfig *agent_config()
 {
-	const auto &cfg = get_agent_bootstrap_config();
-	return cfg.invalid_process_filter ||
-	       skip_current_process(cfg.deny_process, cfg.allow_process, argv0);
+	return &get_agent_bootstrap_config();
+}
+
+void set_agent_logger(const char *sink)
+{
+	bpftime_set_logger(sink ? sink : DEFAULT_LOGGER_OUTPUT_PATH);
 }
 
 // A ready context lives until process exit. Only failed startup destroys it.
@@ -61,18 +58,6 @@ static std::atomic<bpf_attach_ctx *> global_ctx{ nullptr };
 bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 {
 	return global_ctx.load(std::memory_order_acquire);
-}
-
-void configure_agent_logger(const char *sink)
-{
-	const auto &cfg = get_agent_bootstrap_config();
-	if (!sink)
-		sink = cfg.has_log_output ? cfg.log_output :
-					    DEFAULT_LOGGER_OUTPUT_PATH;
-	else if (!strcmp(sink, "console") && !injected_with_frida &&
-		 (!cfg.has_log_output || strcmp(cfg.log_output, "console")))
-		return;
-	bpftime_set_logger(sink);
 }
 
 static void reset_syscall_trace_global() noexcept
@@ -87,24 +72,11 @@ static void reset_syscall_trace_global() noexcept
 #endif
 }
 
-void start_agent_ipc_server_once()
-{
 #ifdef __linux__
-	if (injected_with_frida ||
-	    get_agent_bootstrap_config().enable_agent_ipc)
-		start_agent_ipc();
-#endif
-}
-
-#ifdef __linux__
-const char *agent_status(char *buf)
+bool read_agent_epoch(uint64_t *epoch)
 {
-	auto epoch = shm_holder.global_shared_memory.read_epoch_seq();
-	if (epoch == BPFTIME_EPOCH_SEQ_MISSING)
-		return "epoch_seq=missing\n";
-	snprintf(buf, AGENT_IPC_REPLY_SIZE, "epoch_seq=%llu\n",
-		 (unsigned long long)epoch);
-	return buf;
+	*epoch = shm_holder.global_shared_memory.read_epoch_seq();
+	return *epoch != BPFTIME_EPOCH_SEQ_MISSING;
 }
 #endif
 
@@ -202,7 +174,7 @@ try {
 
 	set_agent_pid(getpid());
 	report_attach(failed_handlers);
-	start_agent_ipc_server_once();
+	start_agent_ipc();
 	return 0;
 } catch (...) {
 	return SESSION_EXCEPTION;
@@ -271,7 +243,7 @@ bool init_attach_session(const char *data)
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
-		configure_agent_logger(runtime_config.get_logger_output_path());
+		configure_logger(runtime_config.get_logger_output_path());
 		parse_injected_args(data, true);
 		auto &ctx = *new (ctx_storage) bpf_attach_ctx;
 		global_ctx.store(&ctx, std::memory_order_release);
@@ -361,7 +333,7 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 	const char *enabled = getenv("BPFTIME_ROCM_ATTACH");
 	if (!enabled || strcmp(enabled, "1") != 0)
 		return nullptr;
-	install_agent_bootstrap_logger();
+	configure_logger(nullptr);
 	return configure_rocm_profiler(
 		version, client, initialize_rocm_agent, []() noexcept {
 			(void)update_session(SESSION_DETACH, nullptr);
@@ -376,7 +348,7 @@ __attribute__((constructor))
 void start_preload()
 {
 #ifdef __APPLE__
-	if (should_skip_agent_process(nullptr) ||
+	if (skip_agent(nullptr) ||
 	    !managed_shared_memory::exists(get_global_shm_name()))
 		return;
 #endif
@@ -415,7 +387,7 @@ _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *hooker)
 {
 	// Text-transformer entrypoint: a rejected process keeps its original
 	// hook and must not log either, since the bootstrap logger never ran.
-	if (!hooker || should_skip_agent_process(nullptr))
+	if (!hooker || skip_agent(nullptr))
 		return;
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;

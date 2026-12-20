@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "session.h"
+#include "process_filter.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -23,10 +24,25 @@ void set_agent_pid(pid_t pid)
 	atomic_store_explicit(&agent_pid, pid, memory_order_release);
 }
 
-void install_agent_bootstrap_logger(void)
+// Read the startup snapshot without changing the environment for children.
+bool skip_agent(const char *argv0)
 {
-	if (state == UNINITIALIZED)
-		configure_agent_logger(NULL);
+	const BootstrapConfig *cfg = agent_config();
+	return cfg->invalid_process_filter ||
+	       skip_current_process(cfg->deny_process, cfg->allow_process,
+				    argv0);
+}
+
+void configure_logger(const char *sink)
+{
+	if (!sink && state != UNINITIALIZED)
+		return;
+	const BootstrapConfig *cfg = agent_config();
+	const char *output = cfg->has_log_output ? cfg->log_output : NULL;
+	if (sink && !injected_with_frida && !strcmp(sink, "console") &&
+	    (!output || strcmp(output, "console")))
+		return;
+	set_agent_logger(sink ? sink : output);
 }
 
 void quiesce_agent_for_process_exit(void)
@@ -61,7 +77,7 @@ static void request_refresh(const char *data)
 		return;
 #ifdef __linux__
 	// Injection can race a host load before the IPC worker has started.
-	start_agent_ipc_server_once();
+	start_agent_ipc();
 	forward_refresh(data);
 #endif
 }
@@ -70,7 +86,7 @@ __attribute__((visibility("default"))) void
 bpftime_agent_control(const char *data)
 {
 	injected_with_frida = true;
-	install_agent_bootstrap_logger();
+	configure_logger(NULL);
 	request_refresh(data);
 }
 
@@ -102,7 +118,7 @@ int __libc_start_main(main_fn main, int argc, char **argv, main_fn init,
 	original_main = main;
 	__typeof__(&__libc_start_main) orig =
 		dlsym(RTLD_NEXT, "__libc_start_main");
-	if (!should_skip_agent_process(argc > 0 && argv ? argv[0] : NULL))
+	if (!skip_agent(argc > 0 && argv ? argv[0] : NULL))
 		main = bpftime_hooked_main;
 	return orig(main, argc, argv, init, fini, rtld_fini, stack_end);
 }
@@ -209,7 +225,7 @@ static bool delegate_to_resident(const char *data)
 	if (forward_refresh(data))
 		return true;
 #endif
-	install_agent_bootstrap_logger();
+	configure_logger(NULL);
 	control_fn control = dlsym(RTLD_NEXT, "bpftime_agent_control");
 #ifdef __linux__
 	if (!control || control == bpftime_agent_control) {
@@ -270,7 +286,7 @@ bool parse_injected_args(const char *data, bool apply_overrides)
 void start_agent(const char *data, int *stay_resident)
 {
 	pid_t pid = atomic_load_explicit(&agent_pid, memory_order_acquire);
-	if ((pid && pid != getpid()) || should_skip_agent_process(NULL)) {
+	if ((pid && pid != getpid()) || skip_agent(NULL)) {
 		*stay_resident = 0;
 		return;
 	}
@@ -283,7 +299,7 @@ void start_agent(const char *data, int *stay_resident)
 		set_agent_pid(getpid());
 		if (init_attach_session(data)) {
 			// Published callbacks require a resident library.
-			start_agent_ipc_server_once();
+			start_agent_ipc();
 			atexit(quiesce_agent_for_process_exit);
 			*stay_resident = 1;
 			setenv("BPFTIME_USED", "1", 0);
@@ -297,7 +313,7 @@ void start_agent(const char *data, int *stay_resident)
 		request_refresh(data);
 		*stay_resident = 1;
 	} else
-		start_agent_ipc_server_once();
+		start_agent_ipc();
 	--loader_depth;
 }
 
