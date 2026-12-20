@@ -56,15 +56,9 @@ fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
+#[inline(always)]
 unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
-    // The common integer keys fit in a single mix. Avoid a variable-size copy.
-    if !ATOMIC && cfg!(target_endian = "little") && len == 4 {
-        return mix64(h ^ src.cast::<u32>().read_unaligned() as u64);
-    }
-    if !ATOMIC && len == 8 {
-        return mix64(h ^ src.cast::<u64>().read_unaligned());
-    }
     let mut off = 0;
     while off < len {
         let count = (len - off).min(8);
@@ -78,6 +72,16 @@ unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
         off += count;
     }
     h
+}
+
+// Constant widths let the compiler fold common integer keys into a single load.
+#[inline]
+unsafe fn hash_key(key: *const u8, size: usize) -> u64 {
+    match size {
+        4 => hash_bytes::<false>(key, 4),
+        8 => hash_bytes::<false>(key, 8),
+        _ => hash_bytes::<false>(key, size),
+    }
 }
 
 #[forbid(unsafe_code)]
@@ -131,7 +135,7 @@ impl Map {
     unsafe fn bucket_index(&self, key: *const u8) -> usize {
         let key_size = self.key_size as usize;
         let nb = self.num_buckets as usize;
-        hash_bytes::<false>(key, key_size) as usize & (nb - 1)
+        hash_key(key, key_size) as usize & (nb - 1)
     }
     unsafe fn alloc_slot(&self) -> Option<(u32, u32)> {
         let max = self.max_elements as usize;
@@ -348,7 +352,7 @@ pub(crate) unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u6
     if key.is_null() {
         return 0;
     }
-    hash_bytes::<false>(key, key_size)
+    hash_key(key, key_size)
 }
 
 pub(crate) unsafe fn bpftime_rs_hash_upsert(
