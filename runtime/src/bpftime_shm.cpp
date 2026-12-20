@@ -156,24 +156,6 @@ long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value)
 			 -1;
 }
 
-long bpftime_map_push_elem(int fd, const void *value, uint64_t flags)
-{
-	return shm_holder.global_shared_memory.bpf_map_push_elem(fd, value,
-								 flags, true);
-}
-
-long bpftime_map_pop_elem(int fd, void *value)
-{
-	return shm_holder.global_shared_memory.bpf_map_pop_elem(fd, value,
-								true);
-}
-
-long bpftime_map_peek_elem(int fd, void *value)
-{
-	return shm_holder.global_shared_memory.bpf_map_peek_elem(fd, value,
-								true);
-}
-
 int bpftime_map_get_next_key(int fd, const void *key, void *next_key)
 {
 	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
@@ -217,15 +199,8 @@ int bpftime_perf_event_disable(int fd)
 
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd)
 {
-	return shm_holder.global_shared_memory.attach_perf_to_bpf(
-		-1, perf_fd, bpf_fd, {});
-}
-
-int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
-					   uint64_t cookie)
-{
-	return shm_holder.global_shared_memory.attach_perf_to_bpf(
-		-1, perf_fd, bpf_fd, cookie);
+	return shm_holder.global_shared_memory.attach_perf_to_bpf(-1, perf_fd,
+								  bpf_fd, {});
 }
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
@@ -307,8 +282,8 @@ void *bpftime_get_array_map_raw_data(int fd)
 
 static ringbuf_map_impl *get_ringbuf_impl_or_einval(int fd)
 {
-	if (auto ret =
-		    shm_holder.global_shared_memory.try_get_ringbuf_map_impl(fd);
+	if (auto ret = shm_holder.global_shared_memory.try_get_ringbuf_map_impl(
+		    fd);
 	    ret.has_value()) {
 		return *ret;
 	}
@@ -334,8 +309,8 @@ void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 	auto *impl = get_ringbuf_impl_or_einval(fd);
 	if (impl == nullptr)
 		return nullptr;
-	// Same self-healing reserve lock as before, taken at the call site; only
-	// the header/position protocol moved into the no_std Rust core.
+	// Same self-healing reserve lock as before, taken at the call site;
+	// only the header/position protocol moved into the no_std Rust core.
 	robust_shm_lock_guard guard(impl->reserve_lock, "ringbuf reserve");
 	if (!guard.owns_lock()) {
 		errno = EBUSY;
@@ -362,16 +337,15 @@ uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
 		return 0;
 	auto *r = *impl;
 	return bpftime_rs_ringbuf_query(r->consumer_pos.get(),
-				       r->producer_pos.get(), r->max_ent,
-				       flags);
+					r->producer_pos.get(), r->max_ent,
+					flags);
 }
 
 void bpftime_ringbuf_submit(int fd, void *data, int discard)
 {
 	if (auto *impl = get_ringbuf_impl_or_einval(fd))
-		(void)bpftime_rs_ringbuf_submit(impl->data.get(),
-						impl->max_ent, data,
-						discard ? 1 : 0);
+		(void)bpftime_rs_ringbuf_submit(impl->data.get(), impl->max_ent,
+						data, discard ? 1 : 0);
 }
 
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
@@ -523,9 +497,9 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 	if (impl == nullptr)
 		return -EINVAL;
 	return bpftime_rs_ringbuf_fetch(impl->data.get(),
-				       impl->producer_pos.get(),
-				       impl->consumer_pos.get(),
-				       impl->max_ent, cb, ctx);
+					impl->producer_pos.get(),
+					impl->consumer_pos.get(), impl->max_ent,
+					cb, ctx);
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH

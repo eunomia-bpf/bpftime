@@ -1,7 +1,6 @@
 #ifndef BPFTIME_SHM_CPP_H
 #define BPFTIME_SHM_CPP_H
 
-#include "bpftime_config.hpp"
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
 #include <cerrno>
@@ -13,9 +12,7 @@
 #include "bpftime_epoll.h"
 #endif
 
-extern "C" {
 struct ebpf_inst;
-}
 
 namespace bpftime
 {
@@ -42,12 +39,8 @@ struct bpf_map_attr {
 };
 
 enum class bpf_event_type {
-	PERF_TYPE_HARDWARE = 0,
 	PERF_TYPE_SOFTWARE = 1,
 	PERF_TYPE_TRACEPOINT = 2,
-	PERF_TYPE_HW_CACHE = 3,
-	PERF_TYPE_RAW = 4,
-	PERF_TYPE_BREAKPOINT = 5,
 
 	// custom types
 	BPF_TYPE_UPROBE = 6,
@@ -63,48 +56,25 @@ enum class bpf_event_type {
 
 const int GPU_MAP_OFFSET = 1500;
 
+// Keep the kernel IDs explicit so gaps in the supported types stay reserved.
 enum class bpf_map_type {
-	BPF_MAP_TYPE_UNSPEC,
-	BPF_MAP_TYPE_HASH,
-	BPF_MAP_TYPE_ARRAY,
-	BPF_MAP_TYPE_PROG_ARRAY,
-	BPF_MAP_TYPE_PERF_EVENT_ARRAY,
-	BPF_MAP_TYPE_PERCPU_HASH,
-	BPF_MAP_TYPE_PERCPU_ARRAY,
-	BPF_MAP_TYPE_STACK_TRACE,
-	BPF_MAP_TYPE_CGROUP_ARRAY,
-	BPF_MAP_TYPE_LRU_HASH,
-	BPF_MAP_TYPE_LRU_PERCPU_HASH,
-	BPF_MAP_TYPE_LPM_TRIE,
-	BPF_MAP_TYPE_ARRAY_OF_MAPS,
-	BPF_MAP_TYPE_HASH_OF_MAPS,
-	BPF_MAP_TYPE_DEVMAP,
-	BPF_MAP_TYPE_SOCKMAP,
-	BPF_MAP_TYPE_CPUMAP,
-	BPF_MAP_TYPE_XSKMAP,
-	BPF_MAP_TYPE_SOCKHASH,
-	BPF_MAP_TYPE_CGROUP_STORAGE_DEPRECATED,
-	/* BPF_MAP_TYPE_CGROUP_STORAGE is available to bpf programs
-	 * attaching to a cgroup. The newer BPF_MAP_TYPE_CGRP_STORAGE is
-	 * available to both cgroup-attached and other progs and
-	 * supports all functionality provided by
-	 * BPF_MAP_TYPE_CGROUP_STORAGE. So mark
-	 * BPF_MAP_TYPE_CGROUP_STORAGE deprecated.
-	 */
-	BPF_MAP_TYPE_CGROUP_STORAGE = BPF_MAP_TYPE_CGROUP_STORAGE_DEPRECATED,
-	BPF_MAP_TYPE_REUSEPORT_SOCKARRAY,
-	BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE,
-	BPF_MAP_TYPE_QUEUE,
-	BPF_MAP_TYPE_STACK,
-	BPF_MAP_TYPE_SK_STORAGE,
-	BPF_MAP_TYPE_DEVMAP_HASH,
-	BPF_MAP_TYPE_STRUCT_OPS,
-	BPF_MAP_TYPE_RINGBUF,
-	BPF_MAP_TYPE_INODE_STORAGE,
-	BPF_MAP_TYPE_TASK_STORAGE,
-	BPF_MAP_TYPE_BLOOM_FILTER,
-	BPF_MAP_TYPE_USER_RINGBUF,
-	BPF_MAP_TYPE_CGRP_STORAGE,
+	BPF_MAP_TYPE_UNSPEC = 0,
+	BPF_MAP_TYPE_HASH = 1,
+	BPF_MAP_TYPE_ARRAY = 2,
+	BPF_MAP_TYPE_PROG_ARRAY = 3,
+	BPF_MAP_TYPE_PERF_EVENT_ARRAY = 4,
+	BPF_MAP_TYPE_PERCPU_HASH = 5,
+	BPF_MAP_TYPE_PERCPU_ARRAY = 6,
+	BPF_MAP_TYPE_STACK_TRACE = 7,
+	BPF_MAP_TYPE_LRU_HASH = 9,
+	BPF_MAP_TYPE_LRU_PERCPU_HASH = 10,
+	BPF_MAP_TYPE_LPM_TRIE = 11,
+	BPF_MAP_TYPE_ARRAY_OF_MAPS = 12,
+	BPF_MAP_TYPE_HASH_OF_MAPS = 13,
+	BPF_MAP_TYPE_QUEUE = 22,
+	BPF_MAP_TYPE_STACK = 23,
+	BPF_MAP_TYPE_RINGBUF = 27,
+	BPF_MAP_TYPE_BLOOM_FILTER = 30,
 
 	BPF_MAP_TYPE_KERNEL_USER_HASH =
 		KERNEL_USER_MAP_OFFSET + BPF_MAP_TYPE_HASH,
@@ -123,9 +93,12 @@ enum class bpf_map_type {
 		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 2,
 	BPF_MAP_TYPE_GPU_RINGBUF_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_RINGBUF,
 
-	// GPU maps using boost::interprocess + cudaHostRegister (for Tegra/platforms without IPC)
-	BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 10,
-	BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 11,
+	// GPU maps using boost::interprocess + cudaHostRegister (for
+	// Tegra/platforms without IPC)
+	BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP =
+		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 10,
+	BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP =
+		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 11,
 
 	BPF_MAP_TYPE_MAX = 2048,
 };
@@ -138,49 +111,19 @@ enum class shm_open_type {
 	SHM_CREATE_ONLY,
 };
 
+// Only program types named by the runtime and its callers. Program creation
+// accepts the full kernel type ID as an int.
 enum class bpf_prog_type {
-	BPF_PROG_TYPE_UNSPEC,
-	BPF_PROG_TYPE_SOCKET_FILTER,
-	BPF_PROG_TYPE_KPROBE,
-	BPF_PROG_TYPE_SCHED_CLS,
-	BPF_PROG_TYPE_SCHED_ACT,
-	BPF_PROG_TYPE_TRACEPOINT,
-	BPF_PROG_TYPE_XDP,
-	BPF_PROG_TYPE_PERF_EVENT,
-	BPF_PROG_TYPE_CGROUP_SKB,
-	BPF_PROG_TYPE_CGROUP_SOCK,
-	BPF_PROG_TYPE_LWT_IN,
-	BPF_PROG_TYPE_LWT_OUT,
-	BPF_PROG_TYPE_LWT_XMIT,
-	BPF_PROG_TYPE_SOCK_OPS,
-	BPF_PROG_TYPE_SK_SKB,
-	BPF_PROG_TYPE_CGROUP_DEVICE,
-	BPF_PROG_TYPE_SK_MSG,
-	BPF_PROG_TYPE_RAW_TRACEPOINT,
-	BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
-	BPF_PROG_TYPE_LWT_SEG6LOCAL,
-	BPF_PROG_TYPE_LIRC_MODE2,
-	BPF_PROG_TYPE_SK_REUSEPORT,
-	BPF_PROG_TYPE_FLOW_DISSECTOR,
-	BPF_PROG_TYPE_CGROUP_SYSCTL,
-	BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE,
-	BPF_PROG_TYPE_CGROUP_SOCKOPT,
-	BPF_PROG_TYPE_TRACING,
-	BPF_PROG_TYPE_STRUCT_OPS,
-	BPF_PROG_TYPE_EXT,
-	BPF_PROG_TYPE_LSM,
-	BPF_PROG_TYPE_SK_LOOKUP,
-	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
-	BPF_PROG_TYPE_NETFILTER,
+	BPF_PROG_TYPE_UNSPEC = 0,
+	BPF_PROG_TYPE_SOCKET_FILTER = 1,
+	BPF_PROG_TYPE_KPROBE = 2,
+	BPF_PROG_TYPE_PERF_EVENT = 7,
 };
 
-// Get the runtime config in the shared memory.
-// The shared memory should be initialized before calling this function.
-// This should be called by the agent side instead of the server side.
-const bpftime::runtime_config &bpftime_get_runtime_config();
-
-// Set the runtime config in the shared memory.
-void bpftime_set_runtime_config(struct bpftime::runtime_config &&cfg);
+struct runtime_config;
+// Read the server's configuration after shared memory initialization.
+const runtime_config &bpftime_get_runtime_config();
+void bpftime_set_runtime_config(runtime_config &&cfg);
 
 // Map ops for register external map types and operations
 //
@@ -264,13 +207,12 @@ void bpftime_kernel_user_map_free(
 	boost::interprocess::managed_shared_memory &memory) noexcept;
 void *bpftime_kernel_user_map_lookup(int map_type, void *impl,
 				     const void *key) noexcept;
-long bpftime_kernel_user_map_update(int map_type, void *impl,
-				    const void *key, const void *value,
-				    uint64_t flags) noexcept;
+long bpftime_kernel_user_map_update(int map_type, void *impl, const void *key,
+				    const void *value, uint64_t flags) noexcept;
 long bpftime_kernel_user_map_delete(int map_type, void *impl,
 				    const void *key) noexcept;
-int bpftime_kernel_user_map_next_key(int map_type, void *impl,
-				     const void *key, void *next_key) noexcept;
+int bpftime_kernel_user_map_next_key(int map_type, void *impl, const void *key,
+				     void *next_key) noexcept;
 // Push into a kernel-shared perf event array; 0 or a negative errno.
 long bpftime_kernel_user_perf_output(void *impl, const void *buf,
 				     unsigned long size) noexcept;
@@ -371,32 +313,13 @@ struct bpf_link_create_args {
 	};
 };
 
-// create a bpf link in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
+// Creation calls accept a caller-supplied fd or -1 to allocate a new slot.
 int bpftime_link_create(int fd, struct bpf_link_create_args *args);
-
-// create a bpf prog in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
 int bpftime_progs_create(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			 const char *prog_name, int prog_type);
-
-// create a bpf map in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
 int bpftime_maps_create(int fd, const char *name, bpftime::bpf_map_attr attr);
-// duplicate a bpf map in the global shared memory
-//
-// @param[oldfd]: the fd of the map to be duplicated
-// @param[newfd]: the fd of the new map
-//
-// @return: the fd of the new map
+// Duplicate oldfd and return the new map fd.
 int bpftime_maps_dup(int oldfd, int newfd);
-// get the bpf map info from the global shared memory
 int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 			 const char **out_name, bpftime::bpf_map_type *type);
 
@@ -432,33 +355,15 @@ long bpftime_map_delete_elem_with_origin(int fd, const void *key,
 // map types, keyless (a pop) for queue/stack maps
 long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value);
 
-// Queue/stack map helper functions for push/pop/peek operations
-long bpftime_map_push_elem(int fd, const void *value, uint64_t flags);
-
-long bpftime_map_pop_elem(int fd, void *value);
-
-long bpftime_map_peek_elem(int fd, void *value);
-
-// create uprobe in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
+// Probe and tracepoint creation also accept -1 to allocate a new fd.
 int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
 			  bool retprobe, size_t ref_ctr_off);
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 // Create a rocm attach probe entry
 int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe);
 #endif
-// create kprobe in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
 int bpftime_kprobe_create(int fd, const char *func_name, uint64_t addr,
 			  bool retprobe, size_t ref_ctr_off);
-// create tracepoint in the global shared memory
-//
-// @param[fd]: fd is the fd allocated by the kernel. if fd is -1, then the
-// function will allocate a new perf event fd.
 int bpftime_tracepoint_create(int fd, int pid, int32_t tp_id);
 
 // enable the perf event
@@ -468,8 +373,6 @@ int bpftime_perf_event_enable(int fd);
 int bpftime_perf_event_disable(int fd);
 
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
-int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
-					   uint64_t cookie);
 
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd);
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd);
@@ -520,7 +423,6 @@ int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*)(const void *, uint64_t, void *));
 #endif
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty);
-
 }
 
 #endif // BPFTIME_SHM_CPP_H

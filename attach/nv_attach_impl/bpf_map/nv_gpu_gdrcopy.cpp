@@ -2,6 +2,7 @@
 
 #include "nv_gpu_gdrcopy_abi.hpp"
 
+#include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include "spdlog/spdlog.h"
 

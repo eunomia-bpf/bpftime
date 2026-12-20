@@ -2,6 +2,7 @@
 // macOS DYLD_INSERT_LIBRARIES preload test: spawn the victim suspended, attach
 // an array-map uprobe in shared memory, resume it and verify the 100 hits.
 #include "ebpf_inst.h"
+#include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include <crt_externs.h>
 #include <cstdint>
