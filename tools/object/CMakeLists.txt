@@ -55,7 +55,9 @@ else()
     INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}
   )
 endif()
-# Darwin builds resolve the epoll/perf compat types from syscall-server/.
-target_include_directories(bpftime-object PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server>)
+# Darwin builds resolve the epoll/perf compat types from the runtime shim.
+if(APPLE)
+  target_include_directories(bpftime-object PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/compat/darwin/include>)
+endif()
 set(BPFTIME_OBJECT_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} PARENT_SCOPE)
