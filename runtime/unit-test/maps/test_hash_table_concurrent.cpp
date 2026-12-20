@@ -1,12 +1,12 @@
 // Concurrent invariant regression for the striped hash_table.
 //
 // The map pairs 64-way striped robust-mutex writes with lock-free readers
-// (see hash_table.hpp). Single-threaded CRUD is delegated to the upstream
+// (see map_handler.cpp). Single-threaded CRUD is delegated to the upstream
 // kernel test_maps test_hashmap; the SIGKILL/dead-owner stripe recovery case
 // lives at the bottom of this file. This case pins the steady-state
 // concurrency contract:
 //   - no lost inserts: after all writers finish, every owned key is present
-//     and get_elem_count() equals the number of distinct keys;
+//     and the count equals the number of distinct keys;
 //   - no torn/garbled values: a value observed concurrently must match one
 //     of the two full 64-bit phase encodings for its owning key, including
 //     the high word (see encode());
@@ -22,9 +22,9 @@
 // Pure SHM-backed, no privileged BPF or kernel map required.
 
 #include "../common_def.hpp"
-#include <bpf_map/userspace/hash_table.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
+#include <linux/bpf.h>
 #include <cstdint>
 #include <random>
 #include <thread>
@@ -67,7 +67,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	constexpr uint32_t num_buckets = 64;
 	constexpr uint32_t key_size = sizeof(uint32_t);
 	constexpr uint32_t value_size = sizeof(uint64_t);
-	auto *map = segment.construct<hash_table>(
+	auto *map = segment.construct<hash_map_impl>(
 		"hmap")(segment, num_buckets, key_size, value_size);
 
 	constexpr int nr_writers = 4;
@@ -133,10 +133,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 					uint64_t value = encode_value(key, phase);
 					// blocking=true so trylock skips
 					// cannot mask a dropped write.
-					if (map->upsert(&key, &value,
-							0 /* BPF_ANY */,
-							true, 0,
-							value_size) != 0)
+					if (map->elem_update(&key, &value, 0, true) != 0)
 						writer_upsert_failures.fetch_add(
 							1,
 							std::memory_order_relaxed);
@@ -165,7 +162,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 
 	// Every writer owned a disjoint range, so exactly total_keys distinct
 	// elements must exist with no lost inserts and an exact count.
-	REQUIRE(map->get_elem_count() == total_keys);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == total_keys);
 	for (uint32_t key = 0; key < total_keys; ++key) {
 		const void *p = map->elem_lookup(&key);
 		REQUIRE(p != nullptr);
@@ -181,23 +178,23 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	for (int w = 0; w < nr_writers; ++w)
 		writers.emplace_back([&, w] {
 			for (uint32_t key = w; key < total_keys; key += nr_writers)
-				if (map->erase(&key, nullptr, true) != 0)
+				if (map->elem_delete(&key) != 0)
 					erase_failures.fetch_add(1, std::memory_order_relaxed);
 		});
 	for (auto &t : writers)
 		t.join();
 	REQUIRE(erase_failures.load(std::memory_order_relaxed) == 0);
-	REQUIRE(map->get_elem_count() == 0);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 0);
 	for (uint32_t key = 0; key < total_keys; ++key)
 		REQUIRE(map->elem_lookup(&key) == nullptr);
 
 	// Recycled slots must be reusable: refill to the same capacity.
 	for (uint32_t key = 0; key < total_keys; ++key) {
 		uint64_t value = encode_value(key, 1);
-		REQUIRE(map->upsert(&key, &value, 0, true, 0, value_size) ==
+		REQUIRE(map->elem_update(&key, &value, 0, true) ==
 			0);
 	}
-	REQUIRE(map->get_elem_count() == total_keys);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == total_keys);
 }
 
 TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
@@ -205,7 +202,7 @@ TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 {
 	test_managed_shm holder("bpftime_hmap_nonblock_", 1 << 20);
 	auto &segment = holder.shm;
-	auto *map = segment.construct<hash_table>(
+	auto *map = segment.construct<hash_map_impl>(
 		"hmap")(segment, 4, sizeof(uint64_t), sizeof(uint64_t));
 
 	// Two threads avoid oversubscribing 2-vCPU CI runners while contending
@@ -225,7 +222,7 @@ TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 			const uint64_t key = 1;
 			for (int i = 0; i < ops_per_thread; ++i) {
 				uint64_t val = (uint64_t)t * ops_per_thread + i;
-				if (map->upsert(&key, &val, 0, false, 0, sizeof(val)) != 0)
+				if (map->elem_update(&key, &val, 0, false) != 0)
 					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
 			}
 		});
@@ -258,7 +255,7 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
-	auto *map = segment.shm.construct<hash_table>("hmap")(
+	auto *map = segment.shm.construct<hash_map_impl>("hmap")(
 		segment.shm, 4, sizeof(uint32_t), val_sz);
 	REQUIRE(map != nullptr);
 
@@ -271,7 +268,7 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 		return static_cast<uint8_t *>(p);
 	};
 
-	// 1. Child dies with SIGSEGV inside upsert() while holding the stripe lock,
+	// 1. Child dies with SIGSEGV inside elem_update() while holding the stripe lock,
 	//    after counting and claiming a slot but before publishing it. The
 	//    non-blocking path recovers the stripe; the claimed slot stays leaked.
 	pid_t c1 = fork();
@@ -280,7 +277,7 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 		std::signal(SIGSEGV, SIG_DFL);
 		uint8_t *bad_in = make_half_guarded_buf();
 		uint32_t k = 7;
-		(void)map->upsert(&k, bad_in, 0, true, 0, val_sz);
+		(void)map->elem_update(&k, bad_in, 0, true);
 		_exit(0);
 	}
 	int st1 = 0;
@@ -290,10 +287,10 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 	std::vector<uint8_t> good_val(val_sz, 0x5a);
 	uint32_t k7 = 7;
 	REQUIRE(map->elem_lookup(&k7) == nullptr);
-	REQUIRE(map->upsert(&k7, good_val.data(), 0, false, 0, val_sz) == 0);
-	REQUIRE(map->get_elem_count() == 2);
+	REQUIRE(map->elem_update(&k7, good_val.data(), 0, false) == 0);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 2);
 
-	// 2. Child dies with SIGSEGV inside erase() while holding the stripe lock,
+	// 2. Child dies with SIGSEGV inside elem_delete() while holding the stripe lock,
 	//    while copying the value out, before unlinking. The element is intact;
 	//    the blocking syscall path recovers the stripe and deletes it.
 	pid_t c2 = fork();
@@ -302,7 +299,7 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 		std::signal(SIGSEGV, SIG_DFL);
 		uint8_t *bad_out = make_half_guarded_buf();
 		uint32_t k = 7;
-		(void)map->erase(&k, bad_out, true);
+		(void)map->elem_delete(&k, true, bad_out);
 		_exit(0);
 	}
 	int st2 = 0;
@@ -310,19 +307,19 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 	REQUIRE(WIFSIGNALED(st2));
 
 	REQUIRE(map->elem_lookup(&k7) != nullptr);
-	REQUIRE(map->erase(&k7, nullptr, true) == 0);
+	REQUIRE(map->elem_delete(&k7) == 0);
 	REQUIRE(map->elem_lookup(&k7) == nullptr);
-	REQUIRE(map->get_elem_count() == 1);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 1);
 
 	// Both stripes keep working. The one slot leaked by the dead inserter
 	// leaves this 4-slot map room for 3 elements.
 	for (uint32_t k = 0; k < 3; ++k)
-		REQUIRE(map->upsert(&k, good_val.data(), 0, false, 0, val_sz) ==
+		REQUIRE(map->elem_update(&k, good_val.data(), 0, false) ==
 			0);
 	uint32_t k3 = 3;
-	REQUIRE(map->upsert(&k3, good_val.data(), 0, false, 0, val_sz) ==
+	REQUIRE(map->elem_update(&k3, good_val.data(), 0, false) ==
 		-E2BIG);
-	REQUIRE(map->get_elem_count() == 4);
+	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 4);
 }
 #endif
 
@@ -331,24 +328,24 @@ TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
 {
     test_managed_shm segment("LRUVictimContention", 8 << 20);
     constexpr size_t size = 64 << 10;
-    basic_hash_table<true> map(segment.shm, 64, sizeof(uint32_t), size);
+    hash_map_impl map(segment.shm, 64, sizeof(uint32_t), size, true);
     std::vector<uint8_t> value(size, 0x5a);
     uint32_t writer_key = 0, candidate = 0;
     // Put all initial victims on one stripe; insertions use another stripe.
     for (unsigned i = 0; i < 63; ++i) {
-        while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 0)
+        while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 0)
             ++candidate;
         if (i == 0) writer_key = candidate;
-        REQUIRE(map.upsert(&candidate, value.data(), BPF_ANY, true, 0, size) == 0);
+        REQUIRE(map.elem_update(&candidate, value.data(), BPF_ANY, true) == 0);
         ++candidate;
     }
-    while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 1)
+    while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 1)
         ++candidate;
-    REQUIRE(map.upsert(&candidate, value.data(), BPF_ANY, true, 0, size) == 0);
+    REQUIRE(map.elem_update(&candidate, value.data(), BPF_ANY, true) == 0);
     std::atomic<bool> stop{false}, started{false};
     std::thread writer([&] {
         while (!stop.load()) {
-            (void)map.upsert(&writer_key, value.data(), BPF_EXIST, true, 0, size);
+            (void)map.elem_update(&writer_key, value.data(), BPF_EXIST, true);
             started.store(true);
         }
     });
@@ -356,8 +353,8 @@ TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
     bool valid = true;
     for (unsigned i = 0; i < 1000; ++i) {
         do { ++candidate; }
-        while ((bpftime_hasher::hash_func(&candidate, sizeof(candidate)) & 63) != 1);
-        const long rc = map.upsert(&candidate, value.data(), BPF_ANY, false, 0, size);
+        while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 1);
+        const long rc = map.elem_update(&candidate, value.data(), BPF_ANY, false);
         valid &= rc == 0 || rc == -EBUSY;
     }
     stop.store(true);

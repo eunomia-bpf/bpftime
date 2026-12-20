@@ -9,7 +9,6 @@
 #include <linux/filter.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
-#include <bpf_map/userspace/array_map.hpp>
 #include <unit-test/common_def.hpp>
 #include <cerrno>
 #include <unistd.h>

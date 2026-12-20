@@ -1,11 +1,10 @@
 #include "unit-test/common_def.hpp"
-#include <bpf_map/userspace/array_map.hpp>
-#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <thread>
+#include <linux/bpf.h>
 #include <unistd.h>
 
 using namespace bpftime;
@@ -15,56 +14,65 @@ TEST_CASE("Map-in-map syscall lookup rejects empty slots and zero inner fd",
 {
 	test_managed_shm segment("bpftime_map_in_map_empty_", 128 * 1024);
 
-	array_map_impl arr(array_map_kind::MAP_OF_MAPS, segment.shm, 2);
+	bpf_map_handler arr(0, BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, 0, "arr", segment.shm);
+	REQUIRE(arr.map_init(segment.shm) == 0);
 	uint32_t key = 0, invalid_key = 2;
 	int inner_fd = 17, replacement = 23;
-	REQUIRE(arr.elem_lookup_userspace(&key) == nullptr);
-	REQUIRE(arr.elem_lookup_userspace(&invalid_key) == nullptr);
-	REQUIRE(arr.elem_update(&key, &inner_fd, 0) == 0);
-	auto *stored = static_cast<int *>(arr.elem_lookup_userspace(&key));
+	REQUIRE(arr.map_lookup_elem(&key, true) == nullptr);
+	REQUIRE(arr.map_lookup_elem(&invalid_key, true) == nullptr);
+	REQUIRE(arr.map_update_elem(&key, &inner_fd, 0, true) == 0);
+	auto *stored = static_cast<const int *>(arr.map_lookup_elem(&key, true));
 	REQUIRE((stored != nullptr && *stored == 17));
 	// Array-of-maps updates accept only BPF_ANY.
 	for (uint64_t flags : { 1ULL, 2ULL, 4ULL, 1ULL << 32 }) {
 		errno = EDOM;
-		CHECK(arr.elem_update(&key, &replacement, flags) == -EINVAL);
+		CHECK(arr.map_update_elem(&key, &replacement, flags, true) ==
+		      -EINVAL);
 		CHECK(errno == EDOM);
 	}
 
-	hash_map_of_maps_impl hmap(segment.shm, sizeof(uint32_t), 4, 0);
+	bpf_map_handler hmap(1, BPF_MAP_TYPE_HASH_OF_MAPS, 4, 4, 4, 0, "hash",
+			     segment.shm);
+	REQUIRE(hmap.map_init(segment.shm) == 0);
 	uint32_t hkey = 7;
 	errno = EDOM;
-	REQUIRE(hmap.elem_lookup_userspace(&hkey) == nullptr);
+	REQUIRE(hmap.map_lookup_elem(&hkey, true) == nullptr);
 	REQUIRE(errno == EDOM);
 	int zero_fd = 0;
-	REQUIRE(hmap.elem_update(&hkey, &zero_fd, 0) == 0);
-	REQUIRE(hmap.elem_lookup_userspace(&hkey) == nullptr);
+	REQUIRE(hmap.map_update_elem(&hkey, &zero_fd, 0, true) == 0);
+	REQUIRE(hmap.map_lookup_elem(&hkey, true) == nullptr);
 	REQUIRE(errno == EDOM);
-	REQUIRE(hmap.elem_update(&hkey, &inner_fd, 0) == 0);
-	stored = static_cast<int *>(hmap.elem_lookup_userspace(&hkey));
+	REQUIRE(hmap.map_update_elem(&hkey, &inner_fd, 0, true) == 0);
+	stored = static_cast<const int *>(hmap.map_lookup_elem(&hkey, true));
 	REQUIRE((stored != nullptr && *stored == 17));
+	arr.map_free(segment.shm);
+	hmap.map_free(segment.shm);
 }
 
 TEST_CASE("Hash-of-maps lookups stay atomic and immune to slot reuse",
 	  "[maps][map_in_map]")
 {
 	test_managed_shm segment("bpftime_hash_of_maps_conc_", 128 * 1024);
-	hash_map_of_maps_impl map(segment.shm, sizeof(uint32_t), 4, 0);
+	bpf_map_handler map(1, BPF_MAP_TYPE_HASH_OF_MAPS, 4, 4, 4, 0, "hash",
+			    segment.shm);
+	REQUIRE(map.map_init(segment.shm) == 0);
 
 	// 1. Concurrent updates never produce a torn inner id.
 	const int ids[2] = { 0x01020304, 0x7f6e5d4c };
 	uint32_t key = 1;
-	REQUIRE(map.elem_update(&key, &ids[0], 0) == 0);
+	REQUIRE(map.map_update_elem(&key, &ids[0], 0, true) == 0);
 	std::atomic<bool> stop{ false };
 	std::atomic<uint64_t> torn{ 0 }, failed{ 0 };
 	std::thread torn_reader([&] {
 		while (!stop.load(std::memory_order_relaxed)) {
-			const int id = (int)(uintptr_t)map.elem_lookup(&key);
+			const int id =
+				(int)(uintptr_t)map.map_lookup_elem(&key);
 			if (id != ids[0] && id != ids[1])
 				torn.fetch_add(1);
 		}
 	});
 	for (int i = 0; i < 200000; ++i)
-		if (map.elem_update(&key, &ids[i & 1], 0) != 0)
+		if (map.map_update_elem(&key, &ids[i & 1], 0, true) != 0)
 			failed.fetch_add(1);
 	stop.store(true);
 	torn_reader.join();
@@ -75,20 +83,21 @@ TEST_CASE("Hash-of-maps lookups stay atomic and immune to slot reuse",
 	const uint32_t a = 1, b = 2;
 	const int id_a = 0x0a0a0a0a, id_b = 0x0b0b0b0b;
 	for (bool userspace : { false, true }) {
-		REQUIRE(map.elem_update(&a, &id_a, 0) == 0);
+		REQUIRE(map.map_update_elem(&a, &id_a, 0, true) == 0);
 		stop.store(false);
 		std::atomic<uint64_t> hits{ 0 }, wrong{ 0 };
 		std::thread reader([&] {
 			while (!stop.load(std::memory_order_relaxed)) {
 				int id = 0;
 				if (userspace) {
-					auto *p = static_cast<int *>(
-						map.elem_lookup_userspace(&a));
+					auto *p = static_cast<const int *>(
+						map.map_lookup_elem(&a, true));
 					if (!p)
 						continue;
 					id = *p;
 				} else {
-					id = (int)(uintptr_t)map.elem_lookup(&a);
+					id = (int)(uintptr_t)
+						     map.map_lookup_elem(&a);
 					if (id == 0)
 						continue;
 				}
@@ -99,14 +108,15 @@ TEST_CASE("Hash-of-maps lookups stay atomic and immune to slot reuse",
 			}
 		});
 		for (int i = 0; i < 200000; ++i) {
-			(void)map.elem_delete(&a);
-			(void)map.elem_update(&b, &id_b, 0);
-			(void)map.elem_delete(&b);
-			(void)map.elem_update(&a, &id_a, 0);
+			(void)map.map_delete_elem(&a, true);
+			(void)map.map_update_elem(&b, &id_b, 0, true);
+			(void)map.map_delete_elem(&b, true);
+			(void)map.map_update_elem(&a, &id_a, 0, true);
 		}
 		stop.store(true);
 		reader.join();
 		REQUIRE(hits.load() > 0);
 		REQUIRE(wrong.load() == 0);
 	}
+	map.map_free(segment.shm);
 }

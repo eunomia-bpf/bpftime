@@ -1,12 +1,10 @@
 #include "../common_def.hpp"
-#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <handler/map_handler.hpp>
 #include "linux/bpf.h"
-#include <sched.h>
+#include <platform_utils.hpp>
 #include <unistd.h>
 #include <vector>
 
@@ -26,7 +24,8 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices and avoid SHM leaks under evicti
 	REQUIRE(map.map_update_elem(&hot, values.data(), BPF_NOEXIST, true) == 0);
 	REQUIRE(map.map_update_elem(&cold, values.data(), BPF_ANY, true) == 0);
 	const uint8_t replacement[3] = { 4, 5, 6 }, zero[3] = {};
-	ensure_on_certain_cpu<void>(sched_getcpu(), [&] {
+	{
+		scoped_async_vcpu_override lease(int(ncpu - 1));
 		int cpu = my_sched_getcpu();
 		REQUIRE(cpu >= 0);
 		REQUIRE(size_t(cpu) < ncpu);
@@ -42,7 +41,7 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices and avoid SHM leaks under evicti
 			REQUIRE(std::memcmp(slots + i * 8,
 					    i == size_t(cpu) ? replacement : zero,
 					    3) == 0);
-	});
+	}
 	REQUIRE(map.map_lookup_and_delete_elem(&hot, out.data(), true) == 0);
 	const size_t free_memory = mem.shm.get_free_memory();
 	for (uint32_t key = 4; key < 2000; ++key)
@@ -55,13 +54,14 @@ TEST_CASE("per-CPU hash lookup_and_delete clamps copy to ncpu when slots > ncpu"
 	  "[maps][per_cpu_hash]")
 {
 	test_managed_shm mem("BPFTIME_PERCPU_SLOTS_", 1 << 20);
-	hash_map_impl map(mem.shm, per_cpu_hash_tag{}, sizeof(uint32_t),
-			  sizeof(uint64_t), 16, 4, 8);
+	hash_map_impl map(mem.shm, 16, sizeof(uint32_t), sizeof(uint64_t),
+			  false, 4, 8);
 	uint32_t key = 7;
 	uint64_t in[4] = { 11, 22, 33, 44 }, out[5] = { 0, 0, 0, 0, 0xdeadbeefcafeULL };
-	REQUIRE(map.elem_update_userspace(&key, in, BPF_ANY) == 0);
-	REQUIRE(map.lookup_and_delete_userspace(&key, out) == 0);
+	REQUIRE(map.elem_update(&key, in, BPF_ANY, true) == 0);
+	REQUIRE(map.elem_delete(&key, true, out) == 0);
 	REQUIRE(std::memcmp(out, in, sizeof(in)) == 0);
 	REQUIRE(out[4] == 0xdeadbeefcafeULL);
-	REQUIRE(map.elem_lookup_userspace(&key) == nullptr);
+	REQUIRE(bpftime_rs_hash_lookup_ptr(map.data.get(), &key, nullptr, 0) ==
+		nullptr);
 }

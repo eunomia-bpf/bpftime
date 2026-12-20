@@ -5,8 +5,6 @@
  */
 #include "catch2/catch_test_macros.hpp"
 #include "catch2/catch_message.hpp"
-#include <bpf_map/userspace/hash_table.hpp>
-#include <bpf_map/userspace/fix_hash_map.hpp>
 #include "../common_def.hpp"
 #include <array>
 #include <atomic>
@@ -25,7 +23,7 @@ using namespace bpftime;
 
 namespace
 {
-size_t lru_count(lru_hash_map_impl &m)
+size_t lru_count(hash_map_impl &m)
 {
 	uint32_t cur = 0;
 	if (m.map_get_next_key(nullptr, &cur) != 0)
@@ -42,7 +40,7 @@ TEST_CASE("LRU CLOCK steady-state eviction and large inline keys",
 {
 	test_managed_shm shm("LRUClockLargeShm", 8 << 20);
 	constexpr size_t cap = 8192, extra = 2048;
-	lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t), sizeof(uint64_t));
+	hash_map_impl m(shm.shm, cap, sizeof(uint32_t), sizeof(uint64_t), true);
 	uint64_t v = 1;
 	for (uint32_t k = 0; k < cap; ++k)
 		REQUIRE(m.elem_update(&k, &v, BPF_NOEXIST) == 0);
@@ -54,7 +52,8 @@ TEST_CASE("LRU CLOCK steady-state eviction and large inline keys",
 
 	// Keys > 64 bytes evict cleanly without heap allocation.
 	constexpr size_t large_key_size = 96;
-	lru_hash_map_impl big_map(shm.shm, 4, large_key_size, sizeof(uint64_t));
+	hash_map_impl big_map(shm.shm, 4, large_key_size, sizeof(uint64_t),
+			      true);
 	auto make_key = [](uint64_t id) {
 		std::array<uint8_t, large_key_size> k{};
 		std::memcpy(k.data(), &id, sizeof(id));
@@ -82,8 +81,8 @@ TEST_CASE("LRU CLOCK hot-key survival under cold streaming",
 			retouch ? "LRUClockHotRetouchShm" :
 				  "LRUClockHotControlShm",
 			4 << 20);
-		lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t),
-				    sizeof(uint64_t));
+		hash_map_impl m(shm.shm, cap, sizeof(uint32_t),
+				sizeof(uint64_t), true);
 		uint64_t v = 1;
 		for (uint32_t k = 0; k < cap; ++k)
 			REQUIRE(m.elem_update(&k, &v, BPF_NOEXIST) == 0);
@@ -114,8 +113,8 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 		test_managed_shm shm("LRUClockLeakShm", 2 << 20);
 		const long page = sysconf(_SC_PAGESIZE);
 		const size_t val_sz = (size_t)page * 2;
-		auto *m = shm.shm.construct<basic_hash_table<true>>(
-			"lru")(shm.shm, cap, sizeof(uint32_t), val_sz);
+		auto *m = shm.shm.construct<hash_map_impl>(
+			"lru")(shm.shm, cap, sizeof(uint32_t), val_sz, true);
 		void *buf = mmap(nullptr, val_sz, PROT_READ | PROT_WRITE,
 				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		REQUIRE(buf != MAP_FAILED);
@@ -126,19 +125,18 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 			REQUIRE(c >= 0);
 			if (c == 0) {
 				std::signal(SIGSEGV, SIG_DFL);
-				(void)m->upsert(&k, buf, 0, true, 0, val_sz);
+				(void)m->elem_update(&k, buf, 0, true);
 				_exit(0);
 			}
 			int st = 0;
 			REQUIRE(waitpid(c, &st, 0) == c);
 			REQUIRE(WIFSIGNALED(st));
 		}
-		REQUIRE(m->get_elem_count() == cap);
+		REQUIRE(bpftime_rs_hash_count(m->data.get()) == cap);
 		uint32_t extra = (uint32_t)cap;
 		uint64_t good = 42;
 		errno = EDOM;
-		REQUIRE(m->upsert(&extra, &good, 0, true, 0, val_sz) ==
-			-ENOMEM);
+		REQUIRE(m->elem_update(&extra, &good, 0, true) == -ENOMEM);
 		REQUIRE(errno == EDOM);
 		REQUIRE(munmap(buf, val_sz) == 0);
 	}
@@ -150,7 +148,8 @@ TEST_CASE("LRU CLOCK eviction succeeds while lookups re-set reference flags",
 {
 	test_managed_shm shm("LRUClockConcurrentTouchShm", 1024 * 1024);
 	for (uint32_t cap : { 1U, 2U }) {
-		lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t), sizeof(uint64_t));
+		hash_map_impl m(shm.shm, cap, sizeof(uint32_t),
+				sizeof(uint64_t), true);
 		uint64_t v = 1;
 		for (uint32_t k = 0; k < cap; ++k)
 			REQUIRE(m.elem_update(&k, &v, BPF_ANY) == 0);

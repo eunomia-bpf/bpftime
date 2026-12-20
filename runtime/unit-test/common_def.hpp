@@ -11,8 +11,7 @@
 #endif
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
-#include <bpf_map/userspace/ringbuf_map.hpp>
-#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
 #include <unistd.h>
 
 // Shared-memory name for a test segment: the base name plus this process's
@@ -169,8 +168,6 @@ static inline bool has_data(bpftime::ringbuf_map_impl &m)
 // LPM trie tests exercise the no_std Rust C ABI directly. Writers take the
 // storage's recovering robust lock so a dead writer never poisons later
 // operations; lookups stay lock-free, exactly as production does.
-#include <handler/map_handler.hpp>
-#include <robust_shm_mutex.hpp>
 
 static inline long lpm_update(bpftime::lpm_trie_storage *trie, const void *key,
 			      const void *value, uint64_t flags,

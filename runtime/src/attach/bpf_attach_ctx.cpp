@@ -28,7 +28,6 @@
 #include <vector>
 #include <variant>
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
-#include "bpf_map/userspace/fix_hash_map.hpp"
 #include "rocm_attach_private_data.hpp"
 #include <linux/bpf.h>
 #endif

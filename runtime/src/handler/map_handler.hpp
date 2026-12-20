@@ -13,15 +13,115 @@
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
-#include <boost/interprocess/managed_shared_memory.hpp>
+#include <boost/interprocess/offset_ptr.hpp>
 #include <memory>
 #include <optional>
 
 namespace bpftime
 {
-class array_map_impl;
-class ringbuf_map_impl;
-template <bool Lru> class basic_hash_map_impl;
+using boost::interprocess::managed_shared_memory;
+using boost::interprocess::offset_ptr;
+
+// Fixed SHM allocations. Only relative pointers survive across mappings.
+enum class array_map_kind : uint8_t {
+	PLAIN,
+	PER_CPU,
+	PERF_EVENT,
+	PROG_ARRAY,
+	MAP_OF_MAPS,
+};
+
+struct array_map_impl {
+	offset_ptr<shm_init_ctx::segment_manager_t> owner;
+	offset_ptr<uint8_t> data;
+	array_map_kind kind;
+	uint32_t value_size, max_entries, ncpu, slots;
+
+	array_map_impl(managed_shared_memory &, array_map_kind, uint32_t size,
+		       uint32_t entries, uint32_t cpus = 0, uint32_t slots = 0);
+	array_map_impl(const array_map_impl &) = delete;
+	array_map_impl &operator=(const array_map_impl &) = delete;
+	~array_map_impl()
+	{
+		if (data)
+			owner->deallocate(data.get());
+	}
+
+	void *elem_lookup(const void *key, int *err = nullptr,
+			  bool from_syscall = false);
+	long elem_update(const void *key, const void *value, uint64_t flags,
+			 bool from_syscall = false);
+	long elem_delete(const void *key);
+	void *get_raw_data() const
+	{
+		return data.get();
+	}
+
+	// Prog-array inspection by the tail-call chain validator.
+	static constexpr int32_t INVALID_ENTRY = -1;
+	static bool is_userspace_prog_fd_entry(int32_t v)
+	{
+		return v < INVALID_ENTRY;
+	}
+	static int decode_userspace_prog_fd(int32_t v)
+	{
+		return -v - 2;
+	}
+	size_t prog_entry_count() const
+	{
+		return max_entries;
+	}
+	int32_t prog_entry_at(size_t i) const
+	{
+		return reinterpret_cast<const int32_t *>(data.get())[i];
+	}
+};
+
+struct ringbuf_map_impl {
+	uint32_t max_ent;
+	offset_ptr<shm_init_ctx::segment_manager_t> owner;
+	offset_ptr<uint64_t> consumer_pos, producer_pos;
+	offset_ptr<uint8_t> data;
+	mutable robust_shm_recovering_mutex reserve_lock;
+
+	ringbuf_map_impl(uint32_t entries, managed_shared_memory &memory);
+	~ringbuf_map_impl()
+	{
+		owner->deallocate(consumer_pos.get());
+	}
+};
+
+// HASH, LRU, per-CPU and HASH_OF_MAPS share one Rust table. Only writers
+// take a stripe. A killed writer leaves the chain recoverable.
+struct hash_map_impl {
+	static constexpr size_t stripes = 64;
+	offset_ptr<shm_init_ctx::segment_manager_t> owner;
+	offset_ptr<uint8_t> data;
+	uint32_t key_size, value_size, ncpu, slots;
+	size_t stripe_mask;
+	bool lru;
+	robust_shm_recovering_mutex locks[stripes];
+
+	hash_map_impl(managed_shared_memory &, uint32_t entries,
+		      uint32_t key_size, uint32_t value_size, bool lru = false,
+		      uint32_t cpus = 0, uint32_t slots = 0);
+	~hash_map_impl()
+	{
+		if (data)
+			owner->deallocate(data.get());
+	}
+	size_t stride() const
+	{
+		return (size_t(value_size) + 7) & ~size_t(7);
+	}
+	void *elem_lookup(const void *key, int *err = nullptr,
+			  bool from_syscall = false);
+	long elem_update(const void *key, const void *value, uint64_t flags,
+			 bool from_syscall = true);
+	long elem_delete(const void *key, bool from_syscall = true,
+			 void *out = nullptr);
+	int map_get_next_key(const void *key, void *next_key);
+};
 
 // Flat shared-memory state of an LPM trie. It holds only the preallocated
 // byte buffer owned by the panic-free no_std Rust core and the recovering
@@ -171,7 +271,7 @@ class bpf_map_handler {
 	uint32_t get_userspace_value_size() const;
 	std::optional<ringbuf_map_impl *> try_get_ringbuf_map_impl() const;
 	std::optional<array_map_impl *> try_get_array_map_impl() const;
-	std::shared_ptr<basic_hash_map_impl<false>> retain_hash_map(
+	std::shared_ptr<hash_map_impl> retain_hash_map(
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
