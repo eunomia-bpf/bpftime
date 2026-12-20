@@ -196,8 +196,8 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 		if (name == nullptr || strcmp(name, "task_struct") != 0)
 			continue;
 		found = true;
-		int64_t size = btf__resolve_size(btf, (int)id);
-		if (size >= (int64_t)sizeof(void *))
+		if (auto size = btf__resolve_size(btf, (int)id);
+		    size >= (int64_t)sizeof(void *))
 			*task_size = (unsigned long)size;
 		*pid_offset = *tgid_offset = -1;
 		for (auto field : { std::pair{ "pid", pid_offset },
@@ -207,7 +207,7 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 							&member_type);
 			if (offset >= 0 &&
 			    (size_t)offset <=
-				    (size_t)size - sizeof(uint32_t) &&
+				    *task_size - sizeof(uint32_t) &&
 			    btf__resolve_size(btf, member_type) ==
 				    sizeof(uint32_t))
 				*field.second = offset;
@@ -223,8 +223,8 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 			}
 			offset += m;
 		}
-		*tpbase_offset = offset;
-		break;
+		if ((*tpbase_offset = offset) >= 0)
+			break;
 	}
 	btf__free(btf);
 	return found;

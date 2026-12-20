@@ -840,12 +840,10 @@ static const task_struct_layout &resolve_task_layout()
 {
 	static const task_struct_layout layout = []() {
 		task_struct_layout result;
-		unsigned long task_size = 0;
-		if (bpftime::bpftime_resolve_kernel_task_layout(
-			    &task_size, &result.tpbase, &result.pid,
-			    &result.tgid) &&
-		    task_size >= sizeof(void *))
-			result.size = static_cast<size_t>(task_size);
+		unsigned long task_size = result.size;
+		bpftime::bpftime_resolve_kernel_task_layout(
+			&task_size, &result.tpbase, &result.pid, &result.tgid);
+		result.size = task_size;
 		return result;
 	}();
 	return layout;
