@@ -36,6 +36,7 @@ fn ctype(t: &str) -> String {
         "Option<RingbufFetchCb>" => {
             "int32_t (*)(void *, void *, size_t)"
         }
+        "bool" => "bool",
         other => panic!("unsupported FFI type: {other}"),
     }.into()
 }

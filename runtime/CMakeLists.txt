@@ -66,7 +66,6 @@ set(sources
   src/ufunc.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
-  src/platform_utils.cpp
 
   src/bpf_map/userspace/array_map.cpp
 )
@@ -131,6 +130,7 @@ add_custom_command(
           ${RUST_RS_DIR}/src/lpm_trie.rs ${RUST_RS_DIR}/src/helpers.rs
           ${RUST_RS_DIR}/src/misc_maps.rs
           ${RUST_RS_DIR}/src/hash_map.rs ${RUST_RS_DIR}/src/shm_atomic.rs
+          ${RUST_RS_DIR}/src/platform.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
