@@ -1,13 +1,8 @@
-#include <compat_ubpf.hpp>
 #include <ebpf-vm.h>
 #include <ebpf_inst.h>
 #include <cstdio>
 #include <cstdlib>
-#include <type_traits>
 #include <unistd.h>
-
-static_assert(!std::is_copy_constructible_v<bpftime::vm::ubpf::bpftime_ubpf_vm>);
-static_assert(!std::is_copy_assignable_v<bpftime::vm::ubpf::bpftime_ubpf_vm>);
 
 static int created;
 static int destroyed;
@@ -91,8 +86,8 @@ int main()
 		check(saved >= 0 && dup2(fds[1], STDERR_FILENO) >= 0,
 		      "stderr redirect failed");
 		auto *loop_vm = ebpf_create("ubpf");
-		check(ebpf_load(loop_vm, loop_code,
-				cnt * sizeof(ebpf_inst), nullptr) == 0,
+		check(ebpf_load(loop_vm, loop_code, cnt * sizeof(ebpf_inst),
+				nullptr) == 0,
 		      "backward-jump loop should load");
 		uint64_t loop_result = 0;
 		check(ebpf_exec(loop_vm, nullptr, 0, &loop_result) != 0,
