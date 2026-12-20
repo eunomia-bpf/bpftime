@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef void (*control_fn)(const char *);
@@ -51,7 +52,12 @@ void configure_logger(const char *sink)
 
 void quiesce_agent_for_process_exit(void)
 {
-	// Cold teardown must not race an update owned by another thread.
+	// A host lock held by this thread (e.g. stderr) can block detach.
+	// Give an in-flight update at most one second to finish.
+	struct timespec deadline, now;
+	bool timed = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+	if (timed)
+		++deadline.tv_sec;
 	enum agent_state current = state;
 	for (;;) {
 		if (current == EXITING)
@@ -59,6 +65,12 @@ void quiesce_agent_for_process_exit(void)
 		// Only the updater itself or a fork child can skip the wait.
 		if (current == UPDATING && session_pid == getpid() &&
 		    updating_tid != pthread_self()) {
+			// Leave teardown to the OS if the updater still owns the session.
+			if (!timed || clock_gettime(CLOCK_MONOTONIC, &now) ||
+			    now.tv_sec > deadline.tv_sec ||
+			    (now.tv_sec == deadline.tv_sec &&
+			     now.tv_nsec >= deadline.tv_nsec))
+				return;
 			sched_yield();
 			current = state;
 			continue;
@@ -187,19 +199,32 @@ static const char *expand_origin(struct link_map *map, const char *name,
 	return path;
 }
 
-// Skip only a confirmed class mismatch before loading. After a failure
+// Skip only confirmed ELF mismatches before loading. After a failure
 // the pathname may already refer to a different file. Preserve dlerror().
-static bool wrong_class(const char *path)
+static bool wrong_arch(const char *path)
 {
-	unsigned char ident[EI_NIDENT];
+	ElfW(Ehdr) hdr;
 	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0)
 		return false;
-	ssize_t n = read(fd, ident, sizeof(ident));
+	ssize_t n = read(fd, &hdr, sizeof(hdr));
 	close(fd);
-	return n == sizeof(ident) && !memcmp(ident, ELFMAG, SELFMAG) &&
-	       ident[EI_CLASS] ==
-		       (sizeof(void *) == 8 ? ELFCLASS32 : ELFCLASS64);
+	if (n < EI_NIDENT || memcmp(hdr.e_ident, ELFMAG, SELFMAG))
+		return false;
+	if (hdr.e_ident[EI_CLASS] ==
+	    (sizeof(void *) == 8 ? ELFCLASS32 : ELFCLASS64))
+		return true;
+	if (n != sizeof(hdr))
+		return false;
+#if defined(__x86_64__)
+	return hdr.e_machine != EM_X86_64;
+#elif defined(__aarch64__)
+	return hdr.e_machine != EM_AARCH64;
+#elif defined(__riscv)
+	return hdr.e_machine != EM_RISCV;
+#else
+	return false;
+#endif
 }
 
 static void *search_dirs(dlopen_fn open_dso, const char *name, int flags,
@@ -217,7 +242,7 @@ static void *search_dirs(dlopen_fn open_dso, const char *name, int flags,
 		memcpy(path, entry->dls_name, n);
 		path[n] = '/';
 		memcpy(path + n + 1, name, len + 1);
-		if (access(path, F_OK) || wrong_class(path))
+		if (access(path, F_OK) || wrong_arch(path))
 			continue;
 		return open_dso(path, flags);
 	}
