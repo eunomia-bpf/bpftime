@@ -46,6 +46,11 @@ set(TEST_SOURCES
     test/test_register_conversion.cpp
     test/test_short_uprobe_reclaim.cpp
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Moved from runtime/unit-test, where the whole target was Linux-only via
+    # BPFTIME_BUILD_WITH_LIBBPF; preserve that platform coverage.
+    list(APPEND TEST_SOURCES test/test_attach_failures.cpp)
+endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_library(bpftime_frida_stripped_backtrace_fixture SHARED
     test/stripped_back_trace_fixture.cpp)
@@ -94,7 +99,24 @@ if (${TEST_LCOV})
 else ()
     target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_frida_uprobe_attach_impl bpftime_frida_stripped_backtrace_fixture spdlog::spdlog)
 endif()
-target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
+target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_SOURCE_DIR}/runtime/unit-test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # The relocated attach-failure suite drives attach-context internals.
+  target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE runtime)
+  # Keep constructor-based VM registration: plain static linking discards the
+  # unreferenced registration TUs needed by the BPF programs in this suite.
+  foreach(_vm IN ITEMS llvm ubpf)
+    if(TARGET bpftime_${_vm}_vm_obj)
+      target_sources(bpftime_frida_uprobe_attach_tests PRIVATE
+          $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
+      target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE bpftime_${_vm}_vm)
+    endif()
+  endforeach()
+  if(BPFTIME_LLVM_JIT)
+    target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -Wl,--export-dynamic)
+  endif()
+endif()
 
 add_test(NAME bpftime_frida_uprobe_attach_tests COMMAND bpftime_frida_uprobe_attach_tests)
 
