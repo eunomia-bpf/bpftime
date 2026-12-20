@@ -265,13 +265,14 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 	auto arg4 = gum_invocation_context_get_nth_argument(ctx, 4);
 	using original_fn = void *(*)(void *, void *, void *, void *, void *);
 	auto original = reinterpret_cast<original_fn>(ctx->function);
-	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
-		return original(arg0, arg1, arg2, arg3, arg4);
-
-	override_scope frame;
-	frida_internal_attach_entry::on_probe<ATTACH_UPROBE_OVERRIDE_INDEX>(
-		ctx, gum_invocation_context_get_replacement_data(ctx));
-	if (frame.result)
-		return (void *)(uintptr_t)*frame.result;
+	if (!process_attach_callbacks_suppressed.load(
+		    std::memory_order_acquire)) {
+		override_scope frame;
+		frida_internal_attach_entry::on_probe<
+			ATTACH_UPROBE_OVERRIDE_INDEX>(
+			ctx, gum_invocation_context_get_replacement_data(ctx));
+		if (frame.result)
+			return (void *)(uintptr_t)*frame.result;
+	}
 	return original(arg0, arg1, arg2, arg3, arg4);
 }
