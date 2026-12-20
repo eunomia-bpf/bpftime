@@ -96,7 +96,7 @@ if(NOT MSVC)
 endif()
 
 # --- Panic-free no_std Rust runtime core: zero external crates, offline ---
-# runtime/ is itself the Rust crate (Cargo.toml + src/*.rs); cargo emits the
+# runtime/ is itself the Rust crate (Cargo.toml + src/); cargo emits the
 # static archive into the build dir and build.rs generates the C ABI header
 # next to it, so the source tree carries no hand-written header or symbol
 # script. no_std, no alloc and panic = "abort" in Cargo.toml plus the crate
@@ -125,13 +125,13 @@ add_custom_command(
           ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
-          ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/array_map.rs
-          ${RUST_RS_DIR}/src/ringbuf_perf.rs
-          ${RUST_RS_DIR}/src/lpm_trie.rs ${RUST_RS_DIR}/src/helpers.rs
-          ${RUST_RS_DIR}/src/misc_maps.rs
-          ${RUST_RS_DIR}/src/hash_map.rs ${RUST_RS_DIR}/src/shm_atomic.rs
-          ${RUST_RS_DIR}/src/handler_manager.rs
-          ${RUST_RS_DIR}/src/lpm_trie.rs
+          ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/ffi.rs
+          ${RUST_RS_DIR}/src/shm/mod.rs ${RUST_RS_DIR}/src/shm/atomic.rs
+          ${RUST_RS_DIR}/src/shm/handler_manager.rs
+          ${RUST_RS_DIR}/src/map/mod.rs ${RUST_RS_DIR}/src/map/array.rs
+          ${RUST_RS_DIR}/src/map/hash.rs ${RUST_RS_DIR}/src/map/lpm_trie.rs
+          ${RUST_RS_DIR}/src/map/misc.rs ${RUST_RS_DIR}/src/map/ringbuf_perf.rs
+          ${RUST_RS_DIR}/src/prog/mod.rs ${RUST_RS_DIR}/src/prog/helpers.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})

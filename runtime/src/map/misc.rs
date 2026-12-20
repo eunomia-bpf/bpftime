@@ -20,8 +20,7 @@ impl QueueStackMap {
         self.data.add(index as usize * self.value_size as usize)
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
+pub(crate) unsafe fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
     let m = &*h;
     if value.is_null() || m.value_size == 0 || m.max_entries == 0 || (flags != 0 && flags != 2) { return -22; }
     let s = m.state().load(Acquire);
@@ -34,8 +33,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, valu
     m.state().store((size as u64) << 32 | next as u64, Release);
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 {
+pub(crate) unsafe fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 {
     let m = &*h;
     if m.value_size == 0 || m.max_entries == 0 { return -2; }
     let s = m.state().load(Acquire);
@@ -49,8 +47,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, valu
     }
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
+pub(crate) unsafe fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
     let m = &*h;
     let s = m.state().load(Acquire);
     let count = (s >> 32) as u32;
@@ -58,8 +55,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) ->
     let slot = if m.is_stack == 0 { s as u32 } else { m.index(s as u32, count - 1) };
     m.slot(slot)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 {
+pub(crate) unsafe fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 {
     (*h).state().load(Acquire) >> 32
 }
 #[repr(C)]
@@ -105,8 +101,7 @@ unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
     b = (b ^ a).wrapping_sub(a.rotate_left(14));
     (c ^ b).wrapping_sub(b.rotate_left(24))
 }
-#[no_mangle]
-pub extern "C" fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 {
+pub(crate) fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 {
     ((entries as u64 * hashes as u64).saturating_mul(7) / 5).clamp(64, 1 << 31).next_power_of_two()
 }
 impl BloomFilter {
@@ -127,13 +122,11 @@ impl BloomFilter {
         0
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 {
+pub(crate) unsafe fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 {
     if flags != 0 { return -22; }
     (*h).apply(value, true)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
+pub(crate) unsafe fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
     (*h).apply(value, false)
 }
 #[repr(C)]
@@ -177,16 +170,14 @@ impl StackTraceMap {
         })
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(entries: u32, depth: u32, pool: *mut u32, stride: *mut u32, bytes: *mut u64) -> u8 {
+pub(crate) unsafe fn bpftime_rs_stacktrace_layout(entries: u32, depth: u32, pool: *mut u32, stride: *mut u32, bytes: *mut u64) -> u8 {
     let Some(p) = entries.checked_add(64).filter(|p| entries != 0 && *p < EMPTY) else { return 0; };
     let Some(s) = depth.checked_add(1) else { return 0; };
     let Some(b) = (p as usize).checked_mul(s as usize).and_then(|w| w.checked_mul(8)) else { return 0; };
     ptr::write(pool, p); ptr::write(stride, s); ptr::write(bytes, b as u64);
     1
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
+pub(crate) unsafe fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
     let m = &*h;
     for i in 0..m.max_entries { m.bucket(i).store(EMPTY as u64, Relaxed); }
     for i in 0..m.pool_size {
@@ -198,12 +189,10 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
 fn combine(seed: u64, value: u64) -> u64 {
     seed ^ value.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(seed << 6).wrapping_add(seed >> 2)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
+pub(crate) unsafe fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
     (0..count).fold(combine(0, count as u64), |seed, i| combine(seed, ptr::read_unaligned(frames.add(i))))
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64, count: usize, reuse: u8, fast: u8) -> i64 {
+pub(crate) unsafe fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64, count: usize, reuse: u8, fast: u8) -> i64 {
     let m = &*h;
     if m.max_entries == 0 { return -22; }
     let n = count.min(m.max_stack_entries as usize) as u32;
@@ -233,15 +222,13 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frame
     }
     id as i64
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
+pub(crate) unsafe fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
     let m = &*h;
     if key >= m.max_entries { return ptr::null_mut(); }
     let index = m.bucket(key).load(Acquire) as u32;
     if index == EMPTY { ptr::null_mut() } else { m.slot(index).add(1) }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 {
+pub(crate) unsafe fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 {
     let m = &*h;
     if key >= m.max_entries { return -2; }
     let index = m.bucket(key).swap(EMPTY as u64, AcqRel) as u32;
@@ -254,8 +241,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key
     m.transfer(Some(index));
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
+pub(crate) unsafe fn bpftime_rs_stacktrace_next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     let m = &*h;
     if next.is_null() { return -22; }
     let start = if key.is_null() { 0 } else {

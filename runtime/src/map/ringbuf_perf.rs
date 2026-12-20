@@ -36,7 +36,7 @@ const MAX_PAYLOAD: usize = u16::MAX as usize - SAMPLE_RAW_SZ - (ALIGN - 1);
 #[repr(C)] struct PerfSampleLost { header: PerfHeader, id: u64, lost: u64, sample_id: u64 }
 
 /// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; negative stops draining.
-pub type RingbufFetchCb =
+pub(crate) type RingbufFetchCb =
     extern "C" fn(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32;
 
 // Cross-process atomic accessors over raw position/header words.
@@ -90,8 +90,7 @@ unsafe fn append_parts(head: *mut u64, tail: *const u64, base: *mut u8, ring_siz
 
 /// `bpf_ringbuf_query()` lock-free reads; flags: 0 avail, 1 size, 2 consumer,
 /// 3 producer, unknown -> 0.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
+pub(crate) unsafe fn bpftime_rs_ringbuf_query(
     consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32, flags: u64) -> u64 {
     if consumer_pos.is_null() || producer_pos.is_null() || max_ent == 0 { return 0; }
     match flags {
@@ -107,8 +106,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
 }
 
 /// Whether the oldest published record is ready for a consumer.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
+pub(crate) unsafe fn bpftime_rs_ringbuf_has_data(
     data: *const u8, consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32) -> u8 {
     let cap = max_ent as usize;
     if data.is_null() || consumer_pos.is_null() || producer_pos.is_null()
@@ -121,8 +119,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
 
 /// Reserve `size` payload bytes; the caller holds the cross-process reserve
 /// lock. Null on failure with a negative errno in `err_out` when non-null.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
+pub(crate) unsafe fn bpftime_rs_ringbuf_reserve(
     data: *mut u8, consumer_pos: *const u64, producer_pos: *mut u64, max_ent: u32,
     size: usize, fd: i32, err_out: *mut i32) -> *mut u8 {
     let fail = |code: i32| -> *mut u8 {
@@ -167,8 +164,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
 
 /// Commit or discard a reserved record by clearing its BUSY header bit.
 /// # Safety: `sample` came from [`bpftime_rs_ringbuf_reserve`] of this ring.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
+pub(crate) unsafe fn bpftime_rs_ringbuf_submit(
     data: *mut u8, max_ent: u32, sample: *const u8, discard: u8) -> i32 {
     let cap = max_ent as usize;
     if data.is_null() || sample.is_null() || cap == 0 || !cap.is_power_of_two() { return -EINVAL; }
@@ -185,8 +181,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
 
 /// Drain committed records, invoking `cb` per payload; stops at a BUSY header
 /// or negative callback. Returns the count or that negative error.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
+pub(crate) unsafe fn bpftime_rs_ringbuf_fetch(
     data: *const u8, producer_pos: *const u64, consumer_pos: *mut u64, max_ent: u32,
     cb: Option<RingbufFetchCb>, ctx: *mut c_void) -> i32 {
     let cap = max_ent as usize;
@@ -223,8 +218,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
 // --- software perf event ring ---------------------------------------------
 
 /// Publish geometry into the `perf_event_mmap_page` header.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
+pub(crate) unsafe fn bpftime_rs_perf_ring_init(
     data_offset: *mut u64, data_size: *mut u64, page_size: u64, ring_size: u64) -> i32 {
     if data_offset.is_null() || data_size.is_null() || ring_size == 0
         || !ring_size.is_power_of_two() { return -EINVAL; }
@@ -234,8 +228,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
 }
 
 /// Whether the consumer has an unread record.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
+pub(crate) unsafe fn bpftime_rs_perf_ring_has_data(
     data_head: *const u64, data_tail: *const u64) -> u8 {
     if data_head.is_null() || data_tail.is_null() { return 0; }
     u8::from(load64(data_head) != load64(data_tail))
@@ -243,8 +236,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
 
 /// Append a `PERF_RECORD_SAMPLE` of `size` payload bytes. 0, or -E2BIG/-ENOSPC
 /// /-EINVAL.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
+pub(crate) unsafe fn bpftime_rs_perf_ring_append(
     head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize,
     buf: *const u8, size: usize) -> i32 {
     if head.is_null() || tail.is_null() || base.is_null() || ring_size == 0
@@ -266,8 +258,7 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
 }
 
 /// Append a `PERF_RECORD_LOST` frame for `lost` dropped samples.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
+pub(crate) unsafe fn bpftime_rs_perf_ring_append_lost(
     head: *mut u64, tail: *const u64, base: *mut u8, ring_size: usize, lost: u64) -> i32 {
     if head.is_null() || tail.is_null() || base.is_null() || ring_size == 0
         || !ring_size.is_power_of_two() { return -EINVAL; }
