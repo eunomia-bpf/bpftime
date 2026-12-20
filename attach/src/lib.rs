@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT
+#![no_std]
+mod elf;
+mod maps;
+use core::ffi::{c_char, c_void, CStr};
+type Addr = *mut c_void;
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { __bpftime_nostd_panic_forbidden() }
+}
+
+type Path = [u8; 4096];
+type Id = [u64; 3];
+type Str = *const c_char;
+extern "C" {
+    fn __bpftime_nostd_panic_forbidden() -> !;
+    fn bpftime_file_id(path: Str, id: &mut Id) -> bool;
+    fn bpftime_module(i: usize, p: &mut Path, base: &mut usize, bias: &mut usize) -> i32;
+    fn bpftime_map_elf(path: Str, size: &mut usize) -> *mut u8;
+    fn munmap(p: *mut u8, size: usize) -> i32;
+    fn readlink(path: Str, buf: &mut Path, len: usize) -> isize;
+    fn open(path: Str, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+fn id(path: &CStr) -> Option<Id> {
+    let mut id = [0; 3];
+    unsafe { bpftime_file_id(path.as_ptr(), &mut id) }.then_some(id)
+}
+
+fn exe(buf: &mut Path) -> &CStr {
+    unsafe { readlink(c"/proc/self/exe".as_ptr(), buf, 4095) };
+    CStr::from_bytes_until_nul(buf).unwrap_or(c"")
+}
+
+fn lines(mut visit: impl FnMut(&mut [u8]) -> bool) {
+    let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0; 8192];
+    let mut used = 0;
+    'scan: while let Some(rest) = buf.get_mut(used..) {
+        let n = unsafe { read(fd, rest.as_mut_ptr(), rest.len()) };
+        if n <= 0 {
+            break;
+        }
+        let end = used + n as usize;
+        let mut start = 0;
+        for i in used..end {
+            if buf.get(i) == Some(&b'\n') {
+                if buf.get_mut(start..=i).is_some_and(&mut visit) {
+                    break 'scan;
+                }
+                start = i + 1;
+            }
+        }
+        used = end - start;
+        // The unread suffix may overlap its destination.
+        unsafe { core::ptr::copy(buf.as_ptr().add(start), buf.as_mut_ptr(), used) };
+    }
+    unsafe { close(fd) };
+}
+
+fn lookup(module: &CStr, symbol: Option<&CStr>) -> usize {
+    let mut path = [0; 4096];
+    let (mut base, mut bias) = (0, 0);
+    for i in 0..usize::MAX {
+        match unsafe { bpftime_module(i, &mut path, &mut base, &mut bias) } {
+            0 => break,
+            1 => (),
+            _ => continue,
+        }
+        if i == 0 && path.first() == Some(&0) {
+            exe(&mut path);
+        }
+        let p = CStr::from_bytes_until_nul(&path).unwrap_or(c"");
+        if let Some(name) = symbol {
+            let mut size = 0;
+            let ptr = unsafe { bpftime_map_elf(p.as_ptr(), &mut size) };
+            if !ptr.is_null() {
+                let data = unsafe { core::slice::from_raw_parts(ptr, size) };
+                let value = elf::symbol(data, name.to_bytes_with_nul());
+                unsafe { munmap(ptr, size) };
+                if let Some(addr) = value.and_then(|v| bias.checked_add(v)) {
+                    return addr;
+                }
+            }
+        } else if module.is_empty() || maps::matches(p, module) {
+            return base;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
+    lookup(c"", Some(CStr::from_ptr(name))) as Addr
+}
+
+#[no_mangle]
+unsafe extern "C" fn get_module_base_addr(name: Str) -> Addr {
+    let name = if name.is_null() { c"".as_ptr() } else { name };
+    lookup(CStr::from_ptr(name), None) as Addr
+}
+
+#[no_mangle]
+extern "C" fn bpftime_mapped_path(lo: u64, hi: u64, buf: &mut Path) -> bool {
+    lo < hi && maps::resolve(lo, hi, buf)
+}
+
+#[no_mangle]
+unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Addr {
+    maps::offset(CStr::from_ptr(name), offset).unwrap_or(0) as Addr
+}
+
+#[no_mangle]
+unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
+    maps::ranges(CStr::from_ptr(name), None)
+}
+
+#[no_mangle]
+unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
+    maps::ranges(CStr::from_ptr(name), Some(addr)) != 0
+}
