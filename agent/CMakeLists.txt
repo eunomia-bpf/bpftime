@@ -8,9 +8,6 @@ set(AGENT_DEPS spdlog::spdlog)
 if(BPFTIME_ENABLE_FRIDA)
   list(APPEND AGENT_DEPS FridaGum bpftime_frida_uprobe_attach_impl)
 endif()
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  list(APPEND AGENT_DEPS bpftime_syscall_trace_attach_impl)
-endif()
 add_dependencies(bpftime-agent ${AGENT_DEPS})
 
 set_target_properties(bpftime-agent PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
@@ -77,12 +74,6 @@ if(BPFTIME_ENABLE_FRIDA)
     ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE}
   )
 endif()
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  target_include_directories(bpftime-agent PRIVATE
-    ${SYSCALL_TRACE_ATTACH_IMPL_INCLUDE}
-    ${NV_ATTACH_IMPL_INCLUDE}
-  )
-endif()
 
 # GNU defaults; Darwin folds pthread/dl into libSystem and uses -export_dynamic.
 set(AGENT_PLATFORM_LIBS -lpthread -lm -ldl)
@@ -105,9 +96,14 @@ if(BPFTIME_ENABLE_FRIDA)
   )
   target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
 endif()
-if(${BPFTIME_BUILD_WITH_LIBBPF})
-  target_link_libraries(bpftime-agent PUBLIC bpftime_syscall_trace_attach_impl
-    bpftime_kernel_user_map_impl)
+if(TARGET bpftime_syscall_trace_attach_impl)
+  target_link_libraries(bpftime-agent PRIVATE bpftime_syscall_trace_attach_impl)
+endif()
+
+option(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP
+  "Enable kernel-user shared maps in the preload library (requires libbpf)" OFF)
+if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND TARGET bpftime_kernel_user_map_impl)
+  target_link_libraries(bpftime-agent PRIVATE bpftime_kernel_user_map_impl)
 endif()
 
 if(TARGET bpftime_trap_uprobe_attach_impl)
