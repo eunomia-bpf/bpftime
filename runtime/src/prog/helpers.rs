@@ -339,6 +339,9 @@ pub fn prepare(
         let flag = |v: &u8| matches!(v, b'0' | b'+' | b'-' | b' ');
         while fmt.next_if(flag).is_some() {}
         while fmt.next_if(u8::is_ascii_digit).is_some() {}
+        if trace && fmt.next_if_eq(&b'.').is_some() {
+            while fmt.next_if(u8::is_ascii_digit).is_some() {}
+        }
         let long = fmt.next_if_eq(&b'l').is_some();
         if long {
             fmt.next_if_eq(&b'l');
@@ -346,7 +349,7 @@ pub fn prepare(
         match fmt.next() {
             Some(b'i' | b'd' | b'u' | b'x' | b'X') => (),
             _ if long => return Err(-EINVAL),
-            Some(b's') if !trace && !string(arg) => return Err(-ENOSPC),
+            Some(b's') if !string(arg) => return Err(-ENOSPC),
             Some(b's' | b'c') => (),
             Some(b'p') if trace || !fmt.peek().is_some_and(u8::is_ascii_alphanumeric) => (),
             _ => return Err(-EINVAL),

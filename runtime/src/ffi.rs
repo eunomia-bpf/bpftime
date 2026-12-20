@@ -900,20 +900,25 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         return -sys::EINVAL;
     }
     let mut args = [0u64; 12];
-    for (i, arg) in args.iter_mut().take(len as usize / 8).enumerate() {
+    let values = args.get_mut(..len as usize / 8).unwrap_or_default();
+    for (i, arg) in values.iter_mut().enumerate() {
         *arg = (data as *const u64).add(i).read_unaligned();
     }
     let bytes = (0..limit).map(|i| *((fmt + i) as *const u8));
     // Only %s uses scratch. A successful probe includes the NUL.
     let mut free = &mut [core::mem::MaybeUninit::<u8>::uninit(); 512][..];
-    let values = args.get_mut(..len as usize / 8).unwrap_or_default();
     if let Err(e) = helpers::prepare(bytes, values, trace, |arg| {
         let buf = core::mem::take(&mut free);
         if buf.is_empty() {
             return false;
         }
         let p = buf.as_mut_ptr() as usize;
-        let n = bpf_probe_read_str(p, buf.len(), *arg, 0, 0);
+        // Trace arguments are local even during remote sample replay.
+        let n = if trace {
+            bpftime_rs_probe_string(p, buf.len(), *arg as usize, 4096, true, false)
+        } else {
+            bpf_probe_read_str(p, buf.len(), *arg, 0, 0)
+        };
         if n <= 0 {
             buf[0].write(0);
         }
@@ -989,11 +994,8 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
         return 0;
     };
     let cons = load64(tail);
-    if cons % 8 != 0 || cons >= load64(head) {
-        return 0;
-    }
     let off = ring.offset(cons);
-    u8::from(load32(data.add(off) as *const u32) & BUSY == 0)
+    u8::from(cons % 8 == 0 && cons < load64(head) && load32(data.add(off).cast()) & BUSY == 0)
 }
 
 /// Reserve `size` payload bytes; the caller holds the cross-process reserve
@@ -1087,15 +1089,12 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
             break;
         }
         let size = (len & !DISCARD) as usize;
-        let Ok(n) = ringbuf::record_size(size) else {
+        let n = ringbuf::record_size(size)
+            .ok()
+            .filter(|&n| n <= max_ent as usize - off);
+        let Some(next) = n.and_then(|n| cons.checked_add(n as u64)) else {
             break;
         };
-        let Some(next) = cons.checked_add(n as u64) else {
-            break;
-        };
-        if n > max_ent as usize - off {
-            break;
-        }
         cons = next;
         let rc = if len & DISCARD == 0 {
             count = count.saturating_add(1);
