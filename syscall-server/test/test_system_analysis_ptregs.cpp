@@ -15,6 +15,7 @@
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
 #include "syscall_context.hpp"
+#include "test_fixtures.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,33 +35,6 @@ struct system_analysis_compat_value {
 
 constexpr unsigned long DEFAULT_PTREGS_OFFSET = 4096;
 constexpr uint64_t STACK_BASE = 1ULL << 20;
-
-struct shm_test_fixture {
-	std::string shm_name;
-	bool initialized = false;
-
-	shm_test_fixture()
-	{
-		shm_name = "bpftime-ptregs-test-" + std::to_string(getpid());
-		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
-				1) == 0);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		initialized = true;
-	}
-
-	~shm_test_fixture()
-	{
-		if (initialized) {
-			bpftime_destroy_global_shm();
-			bpftime_remove_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-		}
-		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-	}
-};
 
 void
 clear_analysis_env()
@@ -141,7 +115,7 @@ lookup_analysis(syscall_context &ctx, int map_fd)
 TEST_CASE("sys_enter raw tracepoint is emulated by default in userspace mode",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	syscall_context ctx;
 
@@ -156,7 +130,7 @@ TEST_CASE("sys_enter raw tracepoint is emulated by default in userspace mode",
 TEST_CASE("explicit positive pt_regs offset stays honored",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "8192", 1) ==
 		0);
@@ -173,7 +147,7 @@ TEST_CASE("explicit positive pt_regs offset stays honored",
 TEST_CASE("pt_regs offset zero disables the raw tracepoint emulation",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "0", 1) == 0);
 	syscall_context ctx;
@@ -185,7 +159,7 @@ TEST_CASE("pt_regs offset zero disables the raw tracepoint emulation",
 TEST_CASE("non-sys_enter raw tracepoints always pass through",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	syscall_context ctx;
 
@@ -196,7 +170,7 @@ TEST_CASE("non-sys_enter raw tracepoints always pass through",
 TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	syscall_context ctx;
 	prime_syscall_startup(ctx);
@@ -220,7 +194,7 @@ TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
 TEST_CASE("system_analysis lookup honors an explicit pt_regs offset",
 	  "[syscall-server][system-analysis]")
 {
-	shm_test_fixture fixture;
+	scoped_test_shm fixture("bpftime-ptregs-test");
 	clear_analysis_env();
 	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "8192", 1) ==
 		0);
