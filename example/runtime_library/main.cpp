@@ -2,12 +2,11 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
 #include "simple_attach_impl.hpp"
+#include "shm_segment.hpp"
 #include <cstdlib>
 #include <charconv>
 #include <cerrno>
 #include <chrono>
-#include <fcntl.h>
-#include <sys/mman.h>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -207,11 +206,8 @@ int main(int argc, char **argv)
 		for (uint32_t i = 0; i < cycles; ++i) {
 			uint64_t count = run_lifecycle(events, mode == "jit");
 			require(open_fd_count() == fds, "file descriptors leaked");
-			int fd =
-				shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0);
-			if (fd >= 0)
-				close(fd);
-			require(fd < 0 && errno == ENOENT,
+			require(!managed_shared_memory::exists(name.c_str()) &&
+					errno == ENOENT,
 				"shared memory leaked");
 			std::cout << "cycle=" << i + 1 << " events=" << events
 				  << " count=" << count << " detached_count="

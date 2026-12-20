@@ -96,10 +96,11 @@ bool managed_shared_memory::exists(const char *name) noexcept
 	close(fd);
 	return true;
 }
-void managed_shared_memory::writable() const
+segment_header *managed_shared_memory::get_segment_manager() const
 {
 	if (!header || readonly)
 		throw std::runtime_error("no writable segment");
+	return header;
 }
 void segment_header::exhausted()
 {
@@ -144,6 +145,8 @@ void *segment_header::allocate_aligned(size_t bytes, size_t alignment,
 			start + ((-uintptr_t(this) - start) & (alignment - 1));
 		if (offset <= i + span && bytes <= i + span - offset) {
 			size_t used = (offset + bytes + 7 - i) & ~size_t(7);
+			if (used > available.load())
+				return nullptr;
 			if (used < span)
 				new (reinterpret_cast<void *>(uintptr_t(this) +
 							      i + used))
