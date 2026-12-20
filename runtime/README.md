@@ -162,8 +162,9 @@ legacy path already satisfies them.
 
 ## Host memory access safety
 
-Host-pointer helpers converge on `bpftime_probe_read` / `bpftime_probe_write`
-in `runtime/src/bpf_helper.cpp`. The default checked backend uses
+Probe helpers select the event and sample context in `src/bpf_helper.cpp`.
+`src/prog/helpers.rs` handles read-ahead and page-bounded strings. The
+default Linux backend in `src/ffi.rs` uses raw
 `process_vm_readv` / `process_vm_writev` and returns `-EFAULT` for bad addresses;
 unchecked `memcpy` is an explicit benchmark-only build choice. A replacement
 backend must preserve host signal handling and fault isolation, including
@@ -173,9 +174,9 @@ the verifier remains opt-in (`ENABLE_EBPF_VERIFIER`).
 The event-scoped read-ahead window uses at most 512 bytes of static TLS
 (`BPFTIME_PROBE_READ_WINDOW_BYTES`, default 512; lookbehind defaults to 64).
 It serves one event's coherent source snapshot. Cache-hit destinations are
-trusted BPF buffers copied with `memcpy`; with verification disabled, invalid
-destinations can still fault the host (tracked in #838). It never serves a
-previous event, and disabling it retains exact syscall reads.
+checked for null and otherwise trusted as writable BPF buffers. With
+verification disabled, invalid non-null destinations can still fault the host
+(#838). Disabling the window retains exact reads for every event.
 
 ## Build and validation
 

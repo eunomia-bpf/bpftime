@@ -79,8 +79,6 @@ static int64_t successful_syscall(int64_t, int64_t, int64_t, int64_t, int64_t,
 	return 0; // the host syscall succeeds, so libc never rewrites errno
 }
 
-// A faulting probe read inside a syscall-trace callback goes through libc's
-// syscall(SYS_process_vm_readv) wrapper, which sets errno (#1407).
 TEST_CASE("Faulting probe read in a syscall trace callback keeps host errno")
 {
 	bpftime::attach::syscall_trace_attach_impl attacher;
@@ -807,41 +805,24 @@ TEST_CASE("Test probe read-ahead fill returns EFAULT for a bad destination")
 	uint64_t dst[2] = {};
 	bpftime::attach::attach_callback_scope scope;
 	REQUIRE(scope.entered());
-	REQUIRE(bpftime_probe_read((uint64_t) nullptr, sizeof(src),
-				   (uint64_t)src, 0, 0) == -EFAULT);
+	errno = 12345;
+	auto rc = bpftime_probe_read(1, sizeof(src), (uint64_t)src, 0, 0);
+	REQUIRE(errno == 12345);
+	REQUIRE(rc == -EFAULT);
 	REQUIRE(bpftime_probe_read((uint64_t)dst, sizeof(src), (uint64_t)src,
 				   0, 0) == 0);
 	REQUIRE(dst[0] == 1);
 	REQUIRE(dst[1] == 2);
 }
 
-TEST_CASE("Test probe read-ahead pins the in-event destination trust contract")
+TEST_CASE("Probe read rejects a null destination on a window hit")
 {
-	// A read served from the window (a hit) is landed by memcpy. The
-	// destination is the BPF program's own trusted buffer; an intentionally
-	// invalid destination on a hit is a contract violation that raises
-	// SIGSEGV in the child, pinned here via fork so the test host lives.
-	alignas(16) uint64_t src[2] = { 1, 2 };
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		signal(SIGSEGV, SIG_DFL);
-		bpftime::attach::attach_callback_scope scope;
-		if (!scope.entered())
-			_exit(20);
-		uint64_t dst[2] = {};
-		if (bpftime_probe_read((uint64_t)dst, sizeof(src),
-				       (uint64_t)src, 0, 0) != 0)
-			_exit(22);
-		// Never returns: window hit, invalid destination through memcpy.
-		(void)bpftime_probe_read((uint64_t) nullptr, sizeof(src),
-					 (uint64_t)src, 0, 0);
-		_exit(21);
-	}
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFSIGNALED(status));
-	REQUIRE(WTERMSIG(status) == SIGSEGV);
+	alignas(16) uint64_t src[2] = { 1, 2 }, dst[2] = {};
+	bpftime::attach::attach_callback_scope scope;
+	REQUIRE(scope.entered());
+	REQUIRE(bpftime_probe_read((uint64_t)dst, sizeof(src), (uint64_t)src,
+				   0, 0) == 0);
+	REQUIRE(bpftime_probe_read(0, sizeof(src), (uint64_t)src, 0, 0) == -EFAULT);
 }
 
 TEST_CASE("Test probe read-ahead returns EFAULT for a cross-page straddle")

@@ -535,6 +535,16 @@ pub(crate) mod procfs {
         pub(super) fn bpftime_host_local_identity() -> u64;
         fn bpftime_host_inode(path: *const c_char, dev: *mut u64) -> u64;
         static bpftime_identity_atfork_status: i32;
+        static mut bpftime_cached_tgid: i32;
+        fn getpid() -> i32;
+    }
+
+    pub(super) unsafe fn probe_pid() -> i32 {
+        if bpftime_identity_atfork_status == 0 {
+            bpftime_cached_tgid
+        } else {
+            getpid()
+        }
     }
 
     pub(crate) fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
@@ -656,6 +666,139 @@ pub unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) 
     }
     algorithms::strncmp(size as usize, |i| (*a.add(i), *b.add(i)))
 }
+#[repr(C)]
+pub struct ProbeWindow {
+    pub(crate) base: usize,
+    pub(crate) len: usize,
+    pub(crate) generation: u64,
+    pub(crate) prev: usize,
+    pub(crate) storage: [u8; 512],
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
+    // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
+    let rc: isize;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("syscall", inlateout("rax") 310usize + write as usize => rc,
+        in("rdi") pid, in("rsi") local.as_ptr(), in("rdx") local.len(),
+        in("r10") &remote, in("r8") 1usize, in("r9") 0usize, lateout("rcx") _, lateout("r11") _);
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("svc #0", in("x8") 270usize + write as usize, inlateout("x0") pid as isize => rc,
+        in("x1") local.as_ptr(), in("x2") local.len(), in("x3") &remote, in("x4") 1usize, in("x5") 0usize);
+    #[cfg(target_arch = "riscv64")]
+    core::arch::asm!("ecall", in("a7") 270usize + write as usize, inlateout("a0") pid as isize => rc,
+        in("a1") local.as_ptr(), in("a2") local.len(), in("a3") &remote, in("a4") 1usize, in("a5") 0usize);
+    rc.max(0) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_probe_copy(
+    pid: i32,
+    dst: usize,
+    src: usize,
+    size: usize,
+    write: bool,
+) -> i64 {
+    if dst == 0 || src == 0 || (write && pid != 0) {
+        return -algorithms::EFAULT;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn bpftime_host_mach_copy(dst: usize, src: usize, size: usize) -> i64;
+        }
+        bpftime_host_mach_copy(dst, src, size)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pid = if pid == 0 { procfs::probe_pid() } else { pid };
+        let (local, remote) = if write { (src, dst) } else { (dst, src) };
+        if transfer(pid, &[[local, size]], [remote, size], write) == size {
+            0
+        } else {
+            -algorithms::EFAULT
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_probe_window(
+    window: *mut ProbeWindow,
+    generation: u64,
+    config: u32,
+    dst: usize,
+    src: usize,
+    size: usize,
+) -> i64 {
+    if !window.is_aligned() || dst == 0 || src == 0 || size == 0 || dst.checked_add(size).is_none()
+    {
+        return -algorithms::EFAULT;
+    }
+    let Some(w) = window.as_mut() else {
+        return -algorithms::EFAULT;
+    };
+    // The low bits encode window size plus one. Zero selects the defaults.
+    if config == 1 {
+        return bpftime_rs_probe_copy(0, dst, src, size, false);
+    }
+    if let Some(bytes) = w.hit(generation, src, size) {
+        // Hits target verifier-approved BPF stack/map buffers.
+        let copy = |n| core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, n);
+        match size {
+            8 => copy(8),
+            16 => copy(16),
+            _ => copy(size),
+        }
+        return 0;
+    }
+    w.refill(generation, config, src, size, |buf, behind| {
+        // Land the requested bytes through the kernel so a bad destination
+        // fails the fill. Complete the snapshot only after that succeeded.
+        let base = buf.as_mut_ptr() as usize;
+        let end = behind + size;
+        let local = [[base, behind], [dst, size], [base + end, buf.len() - end]];
+        let remote = [src - behind, buf.len()];
+        let got = transfer(procfs::probe_pid(), &local, remote, false);
+        if got >= end {
+            core::ptr::copy_nonoverlapping(dst as *const u8, (base + behind) as *mut u8, size);
+        }
+        got
+    })
+    .unwrap_or_else(|| bpftime_rs_probe_copy(0, dst, src, size, false))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_probe_string(
+    dst: usize,
+    size: usize,
+    src: usize,
+    page: usize,
+    exact: bool,
+) -> i64 {
+    extern "C" {
+        fn bpftime_host_probe_read(dst: usize, size: isize, src: usize, task: bool) -> i64;
+    }
+    if dst == 0 || dst.checked_add(size).is_none() || !page.is_power_of_two() {
+        return -algorithms::EFAULT;
+    }
+    algorithms::probe_string(
+        size,
+        src,
+        page,
+        |addr, buf| {
+            let to = buf.as_mut_ptr() as usize;
+            if exact {
+                bpftime_rs_probe_copy(0, to, addr, buf.len(), false) == 0
+            } else {
+                bpftime_host_probe_read(to, buf.len() as isize, addr, false) == 0
+            }
+        },
+        |i, buf| bpftime_rs_probe_copy(0, dst + i, buf.as_ptr() as usize, buf.len(), true) == 0,
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
     if dst.is_null() || src.is_null() {
