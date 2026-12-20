@@ -133,7 +133,7 @@ jobs:
           export PKG_CONFIG_SYSROOT_DIR="$RUNNER_TEMP/riscv64-sysroot"
           export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/riscv64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
+          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
 
       - name: Run trap backend tests under qemu-user
         run: |
@@ -149,5 +149,5 @@ jobs:
           # qemu-user returns ENOSYS for set_robust_list; run that test in
           # the native runtime suite, without weakening Boost's mutexes.
           qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
-            build/runtime/unit-test/bpftime_runtime_tests \
+            build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests \
             'Test probing internal functions with the trap backend,Trap BPF*'

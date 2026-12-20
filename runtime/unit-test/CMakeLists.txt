@@ -35,6 +35,7 @@ set(TEST_SOURCES
     maps/test_map_flags_enforcement.cpp
     maps/test_map_helper_errno.cpp
     maps/test_map_syscall_semantics.cpp
+    maps/test_array_get_next_key.cpp
     maps/test_array_map_lifetime.cpp
     maps/test_map_ops_fuzzer_replay.cpp
     # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
@@ -45,6 +46,8 @@ set(TEST_SOURCES
     test_process_filter.cpp
     test_cpu_execution.cpp
     test_get_current_pid_tgid.cpp
+    test_get_current_cgroup_id.cpp
+    test_prandom_u32.cpp
     test_trace_printk.cpp
     test_get_stack.cpp
     test_shm_allocation_failure.cpp
@@ -53,6 +56,7 @@ set(TEST_SOURCES
     test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_unregistered_helper.cpp
+    test_xdp_adjust_head.cpp
     test_synthetic_kallsyms.cpp
     test_system_analysis_ptregs.cpp
     test_attach_failures.cpp

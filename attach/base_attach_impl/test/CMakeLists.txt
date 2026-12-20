@@ -4,18 +4,8 @@ set(TAILCALL_TEST_SOURCES
     test_async_tailcall.cpp
     test_prog_array_thread_local.cpp
     test_user_to_user_tailcall.cpp
+    test_user_to_kernel_tailcall.cpp
 )
-
-if(${ENABLE_EBPF_VERIFIER} AND NOT TARGET Catch2)
-    message(STATUS "Adding Catch2 by FetchContent for base_attach_impl tail-call tests")
-    Include(FetchContent)
-    FetchContent_Declare(
-        Catch2
-        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-        GIT_TAG v3.4.0
-    )
-    FetchContent_MakeAvailable(Catch2)
-endif()
 
 add_executable(bpftime_tailcall_tests ${TAILCALL_TEST_SOURCES})
 add_dependencies(bpftime_tailcall_tests Catch2 runtime bpftime-object
@@ -31,7 +21,7 @@ foreach(_vm IN ITEMS llvm ubpf)
 endforeach()
 target_link_libraries(bpftime_tailcall_tests PRIVATE
     Catch2::Catch2WithMain runtime bpftime-object
-    bpftime_perf_event_attach_impl spdlog::spdlog pthread)
+    bpftime_perf_event_attach_impl bpftime_kernel_user_map_impl spdlog::spdlog pthread)
 target_include_directories(bpftime_tailcall_tests PRIVATE
     ${BPFTIME_RUNTIME_INCLUDE} ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
     ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
