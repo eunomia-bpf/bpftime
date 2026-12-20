@@ -61,7 +61,6 @@ set(sources
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
   src/bpftime_prog.cpp
-  src/bpftime_config.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
 
@@ -81,16 +80,6 @@ add_library(
   ${sources}
 )
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
-
-# Per-TU compiler gates (#1315): boost exception headers block a target-wide flag.
-if(NOT MSVC)
-  set(_noexcept_sources src/bpftime_config.cpp)
-  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
-      COMPILE_OPTIONS -Werror=exit-time-destructors)
-  endif()
-endif()
 
 # --- Panic-free no_std Rust runtime core: zero external crates, offline ---
 # runtime/ is itself the Rust crate (Cargo.toml + src/); cargo emits the
