@@ -11,11 +11,11 @@ bpf_prog_handler::bpf_prog_handler(managed_shared_memory &mem,
 				   size_t insn_cnt, const char *prog_name,
 				   int prog_type)
 	: type(static_cast<bpf_prog_type>(prog_type)),
-	  insns(shm_ebpf_inst_vector_allocator(mem.get_segment_manager())),
-	aot_insns(shm_aot_inst_vector_allocator(mem.get_segment_manager()))
+	  insns(insn_cnt, mem.get_segment_manager()),
+	  aot_insns(mem.get_segment_manager())
 {
 	if (insn_cnt != 0)
-		insns.assign(insn, insn + insn_cnt);
+		std::memcpy(insns.data(), insn, insn_cnt * sizeof(*insn));
 	shm_copy_name(this->name, prog_name);
 }
 } // namespace bpftime

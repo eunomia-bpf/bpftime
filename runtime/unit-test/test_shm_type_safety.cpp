@@ -130,6 +130,7 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 		uint8_t ip[4];
 	};
 
+	managed_shared_memory peer;
 	{
 		managed_shared_memory creator(create_only, shm_name.c_str(),
 					      1 << 20);
@@ -147,9 +148,10 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 						trie->pool.data(), &k, &v, 0);
 				},
 				"lpm_trie") == 0);
+		peer = managed_shared_memory(open_only, shm_name.c_str());
+		REQUIRE(peer.get_address() != creator.get_address());
 	}
 
-	managed_shared_memory peer(open_only, shm_name.c_str());
 	auto found = peer.find<lpm_trie_storage>("test_lpm");
 	REQUIRE(found.first != nullptr);
 

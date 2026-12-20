@@ -772,10 +772,11 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 		});
 }
 
-queue_stack_map_data::queue_stack_map_data(
-	managed_shared_memory &memory, uint32_t value_size, uint32_t max_entries)
+queue_stack_map_data::queue_stack_map_data(managed_shared_memory &memory,
+					   uint32_t value_size,
+					   uint32_t max_entries)
 	: _value_size(value_size), _max_entries(max_entries),
-	  data(size_t(value_size) * max_entries, 0, memory.get_segment_manager())
+	  data(size_t(value_size) * max_entries, memory.get_segment_manager())
 {
 }
 
@@ -789,7 +790,7 @@ bloom_filter_map_data::bloom_filter_map_data(
 {
 	uint64_t bits = bpftime_rs_bloom_bits_needed(max_entries, nr_hashes);
 	_bit_array_mask = static_cast<uint32_t>(bits - 1);
-	bit_array.resize(static_cast<size_t>((bits + 7) / 8), 0);
+	bit_array.resize(static_cast<size_t>((bits + 7) / 8));
 }
 
 stack_trace_map_data::stack_trace_map_data(managed_shared_memory &memory,
@@ -806,8 +807,8 @@ stack_trace_map_data::stack_trace_map_data(managed_shared_memory &memory,
 	if (bpftime_rs_stacktrace_layout(max_entries_, max_stack_entries, &pool_size, &stride, &slots_bytes) != 1)
 		return;
 	max_entries = max_entries_;
-	buckets.resize(max_entries, UINT32_MAX);
-	slots.resize(size_t(pool_size) * stride, 0);
+	buckets.resize(max_entries);
+	slots.resize(size_t(pool_size) * stride);
 	auto h = stack_trace_abi(this);
 	bpftime_rs_stacktrace_init(&h);
 }

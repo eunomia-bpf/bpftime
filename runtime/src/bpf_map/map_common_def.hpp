@@ -5,8 +5,7 @@
  */
 #ifndef _MAP_COMMON_DEF_HPP
 #define _MAP_COMMON_DEF_HPP
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/vector.hpp>
+#include "bpftime_shm_safe.hpp"
 #include <cstdint>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <atomic>
@@ -17,12 +16,7 @@
 namespace bpftime
 {
 
-using bytes_vec_allocator = boost::interprocess::allocator<
-	uint8_t, boost::interprocess::managed_shared_memory::segment_manager>;
-using bytes_vec = boost::interprocess::vector<uint8_t, bytes_vec_allocator>;
-using uint64_vec_allocator = boost::interprocess::allocator<
-	uint64_t, boost::interprocess::managed_shared_memory::segment_manager>;
-using uint64_vec = boost::interprocess::vector<uint64_t, uint64_vec_allocator>;
+using bytes_vec = shm_array<uint8_t>;
 
 static inline bool check_update_flags(uint64_t flags)
 {
