@@ -8,6 +8,7 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
 #include <cerrno>
 #include <ctime>
@@ -103,31 +104,41 @@ SECTION("bpf_probe_read_kernel_str (115) loads and copies a string")
 	REQUIRE(ret == sizeof(src));
 	REQUIRE(std::string(dst) == src);
 }
-#ifdef CLOCK_TAI
-SECTION("bpf_ktime_get_tai_ns (208) loads and reads CLOCK_TAI")
+SECTION("Clock helpers load and read the corresponding host clock")
 {
-	const ebpf_inst insns[] = { { .code = 0x85, .imm = 208 }, exit_insn };
+	auto [helper, clock] = GENERATE(Catch::Generators::table<int, clockid_t>({
+#ifdef CLOCK_BOOTTIME
+		{ 125, CLOCK_BOOTTIME },
+#else
+		{ 125, CLOCK_MONOTONIC },
+#endif
+#ifdef CLOCK_TAI
+		{ 208, CLOCK_TAI },
+#endif
+	}));
+	INFO("helper " << helper);
+	const ebpf_inst insns[] = { { .code = 0x85, .imm = helper }, exit_insn };
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime_prog prog(insns, 2, "t_ktime_tai", std::move(config));
+	bpftime_prog prog(insns, 2, "t_ktime", std::move(config));
 	REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
 			.add_helper_group_to_prog(&prog) == 0);
 	REQUIRE(prog.bpftime_prog_load(false) == 0);
-	auto tai_ns = [] {
+	auto now_ns = [clock] {
 		timespec ts{};
-		REQUIRE(clock_gettime(CLOCK_TAI, &ts) == 0);
+		REQUIRE(clock_gettime(clock, &ts) == 0);
 		return (uint64_t)ts.tv_sec * 1000000000ULL +
 		       (uint64_t)ts.tv_nsec;
 	};
 	uint64_t ret = 0;
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
-	const uint64_t before = tai_ns();
+	const uint64_t before = now_ns();
 	REQUIRE(prog.bpftime_prog_exec(nullptr, 0, &ret) == 0);
-	const uint64_t after = tai_ns();
+	const uint64_t after = now_ns();
+	REQUIRE(ret != 0);
 	REQUIRE(before <= ret);
 	REQUIRE(ret <= after);
 }
-#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 SECTION("CUDA program calling device-side helper must still load")
 {

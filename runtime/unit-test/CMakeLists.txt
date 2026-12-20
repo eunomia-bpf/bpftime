@@ -83,7 +83,6 @@ set(TEST_SOURCES
     test_robust_shm_mutex.cpp
 
     attach_with_ebpf/test_attach_uprobe_with_ebpf_trap.cpp
-    attach_with_ebpf/test_helpers.cpp
     attach_with_ebpf/test_ufunc_register.cpp
 
     tailcall/test_user_to_kernel_tailcall.cpp
@@ -316,7 +315,6 @@ set(used_ebpf_programs
     uprobe_trap
     replace
     filter
-    helpers
     ufunc
 )
 

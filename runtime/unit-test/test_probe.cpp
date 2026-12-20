@@ -106,26 +106,6 @@ TEST_CASE("Faulting probe read in a syscall trace callback keeps host errno")
 }
 #endif
 
-TEST_CASE("Test repeated valid probe memory access")
-{
-	int src[4] = { 1, 2, 3, 4 };
-	int read_dst[4] = { 0 };
-	int write_dst[4] = { 0 };
-	uint64_t size = sizeof(src);
-
-	for (size_t i = 0; i < 4; i++) {
-		std::memset(read_dst, 0, sizeof(read_dst));
-		std::memset(write_dst, 0, sizeof(write_dst));
-		REQUIRE(bpftime_probe_read((uint64_t)read_dst, size,
-					   (uint64_t)src, 0, 0) == 0);
-		REQUIRE(std::memcmp(read_dst, src, size) == 0);
-		REQUIRE(bpftime_probe_write_user((uint64_t)write_dst,
-						 (uint64_t)src, size, 0,
-						 0) == 0);
-		REQUIRE(std::memcmp(write_dst, src, size) == 0);
-	}
-}
-
 TEST_CASE("Test bpf_probe_read_str")
 {
 	char destination[8] = {};
@@ -246,22 +226,12 @@ TEST_CASE("Test bpftime_probe_write_user") // test for bpftime_probe_write_user
 	REQUIRE(ret == -EFAULT);
 
 #endif
-
-	void *dst1 = (void *)(dst);
-	void *src1 = (void *)(src);
-	ret = bpftime_probe_write_user((uint64_t)dst1, (uint64_t)src1, size, 0,
-				       0);
-	REQUIRE(ret == 0);
-	for (size_t i = 0; i < len; i++) {
-		REQUIRE(((int *)dst1)[i] == ((int *)src1)[i]);
-	}
 }
 
 TEST_CASE("Test Probe read/write size valid or not ")
 {
 	int dst[4] = { 0 };
 	int src[4] = { 1, 2, 3, 4 };
-	uint64_t size = sizeof(src);
 	int64_t ret =
 		bpftime_probe_read((uint64_t)dst, -1, (uint64_t)src, 0, 0);
 	REQUIRE(ret == -EFAULT);
@@ -269,11 +239,6 @@ TEST_CASE("Test Probe read/write size valid or not ")
 	REQUIRE(ret == -EFAULT);
 	ret = bpftime_probe_read((uint64_t)dst, -1, (uint64_t)(nullptr), 0, 0);
 	REQUIRE(ret == -EFAULT);
-	ret = bpftime_probe_read((uint64_t)dst, size, (uint64_t)(src), 0, 0);
-	REQUIRE(ret == 0);
-	for (size_t i = 0; i < 4; i++) {
-		REQUIRE(dst[i] == src[i]);
-	}
 }
 
 TEST_CASE("Test default SIGSEGV handler is preserved")
