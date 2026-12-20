@@ -4,7 +4,10 @@
 #include "simple_attach_impl.hpp"
 #include <cstdlib>
 #include <charconv>
+#include <cerrno>
 #include <chrono>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -191,10 +194,12 @@ int main(int argc, char **argv)
 		require(cycles > 0 && (mode == "interpreter" || mode == "jit"),
 			"cycles must be positive; mode must be interpreter or jit");
 		spdlog::set_level(spdlog::level::err);
-		const std::string name = "bpftime-runtime-library-" +
-			std::to_string(getpid()) + "-" +
-			std::to_string(std::chrono::steady_clock::now()
-					       .time_since_epoch().count());
+		const std::string name =
+			"/bpt-" + std::to_string(getpid()) + "-" +
+			std::to_string(static_cast<uint32_t>(
+				std::chrono::steady_clock::now()
+					.time_since_epoch()
+					.count()));
 		require(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0,
 			"setting private SHM name failed");
 		std::cout << "shm=" << name << '\n';
@@ -202,16 +207,12 @@ int main(int argc, char **argv)
 		for (uint32_t i = 0; i < cycles; ++i) {
 			uint64_t count = run_lifecycle(events, mode == "jit");
 			require(open_fd_count() == fds, "file descriptors leaked");
-#ifdef __APPLE__
-			// Boost.Interprocess falls back to files under
-			// /tmp/boost_interprocess on Darwin.
-			require(!std::filesystem::exists(
-					"/tmp/boost_interprocess/" + name),
+			int fd =
+				shm_open(name.c_str(), O_RDONLY | O_CLOEXEC, 0);
+			if (fd >= 0)
+				close(fd);
+			require(fd < 0 && errno == ENOENT,
 				"shared memory leaked");
-#else
-			require(!std::filesystem::exists("/dev/shm/" + name),
-				"shared memory leaked");
-#endif
 			std::cout << "cycle=" << i + 1 << " events=" << events
 				  << " count=" << count << " detached_count="
 				  << count << '\n';
