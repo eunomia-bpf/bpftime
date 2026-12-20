@@ -1,14 +1,12 @@
 #ifndef _BPF_ATTACH_CTX
 #define _BPF_ATTACH_CTX
 
-#include "attach_private_data.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -21,7 +19,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
 
 namespace bpftime
 {
@@ -51,7 +48,11 @@ using syscall_hooker_func_t = int64_t (*)(int64_t sys_nr, int64_t arg1,
 					  int64_t user_sp, int64_t user_bp);
 
 class bpf_attach_ctx {
-public:
+	using private_data_factory =
+		std::function<std::unique_ptr<attach::attach_private_data>(
+			const std::string_view &, int &)>;
+
+    public:
 	bpf_attach_ctx();
 	~bpf_attach_ctx();
 
@@ -74,7 +75,8 @@ public:
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
 	// Attach link handlers that are not yet instantiated without resetting
-	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
+	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is
+	// busy.
 	int attach_uninstantiated_handlers(const runtime_config &config);
 	// Instantiate only bpf_prog_handler entries from global SHM without
 	// attaching any uprobes or tracepoints (used by out-of-process perf
@@ -83,12 +85,10 @@ public:
 	// Register an attach implementation. Attach manager will take its
 	// ownership. The third argument is a function that initializes a
 	// corresponding attach private data with the given string.
-	void register_attach_impl(
-		std::initializer_list<int> &&attach_types,
-		std::unique_ptr<attach::base_attach_impl> &&impl,
-		std::function<std::unique_ptr<attach::attach_private_data>(
-			const std::string_view &, int &)>
-			private_data_creator);
+	void
+	register_attach_impl(std::initializer_list<int> &&attach_types,
+			     std::unique_ptr<attach::base_attach_impl> &&impl,
+			     private_data_factory private_data_creator);
 	// Destroy a specific attach link
 	int destroy_instantiated_attach_link(int link_id);
 	// Destroy all instantiated attach links
@@ -100,24 +100,21 @@ public:
 	std::optional<attach::base_attach_impl *>
 	get_attach_impl_by_attach_type(int attach_type)
 	{
-		if (auto itr = attach_impls.find(attach_type);
-		    itr != attach_impls.end()) {
-			return itr->second.first;
-		} else {
+		auto it = attach_impls.find(attach_type);
+		if (it == attach_impls.end())
 			return {};
-		}
+		return it->second.first;
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
 	// The GPU helper mailbox of this context (used by tests), or null.
 	void *get_gpu_comm_shared_mem_ptr() const;
 
-private:
+    private:
 	mutable std::mutex ctx_mutex;
 	// Monotonic shm epoch_seq last seen. Used to detect session switch and
 	// rebind GPU resources/maps accordingly.
 	std::uint64_t last_epoch_seq_seen = 0;
-	int destroy_instantiated_attach_link_unlocked(int link_id);
 	int destroy_all_attach_links_unlocked();
 	void reset_instantiated_state_unlocked();
 
@@ -138,10 +135,8 @@ private:
 		 std::pair<std::unique_ptr<attach::attach_private_data>, int>>
 		instantiated_perf_events;
 	// attach_type -> attach impl
-	std::map<int, std::pair<attach::base_attach_impl *,
-				std::function<std::unique_ptr<
-					attach::attach_private_data>(
-					const std::string_view &, int &)>>>
+	std::map<int,
+		 std::pair<attach::base_attach_impl *, private_data_factory>>
 		attach_impls;
 	// Holds the ownership of all attach impls
 	std::vector<std::unique_ptr<attach::base_attach_impl>>
@@ -164,7 +159,6 @@ private:
 	int instantiate_perf_event_handler_at(
 		int id, const bpf_perf_event_handler &perf_handler,
 		const handler_manager *manager);
-
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
