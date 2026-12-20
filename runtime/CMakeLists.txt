@@ -115,14 +115,6 @@ add_custom_command(
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
-# The standalone transformer needs the sink without the runtime host callbacks.
-if(TARGET bpftime_text_segment_transformer)
-  add_dependencies(bpftime_text_segment_transformer bpftime_runtime_rs)
-  target_include_directories(bpftime_text_segment_transformer PRIVATE ${RUST_RS_GENERATED_DIR})
-  target_link_libraries(bpftime_text_segment_transformer ${RUST_RS_ARCHIVE})
-  target_link_options(bpftime_text_segment_transformer PRIVATE
-    "LINKER:--gc-sections,--exclude-libs,libbpftime_runtime_rs.a")
-endif()
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()
@@ -154,9 +146,11 @@ target_link_libraries(${PROJECT_NAME}
 # The C++ map facades call the Rust runtime through its generated extern "C"
 # ABI header, so the build-dir include path and static archive travel on the
 # runtime target's public link line.
-add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
-target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
-target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
+add_library(bpftime_rust_core INTERFACE)
+add_dependencies(bpftime_rust_core bpftime_runtime_rs)
+target_include_directories(bpftime_rust_core INTERFACE ${RUST_RS_GENERATED_DIR})
+target_link_libraries(bpftime_rust_core INTERFACE ${RUST_RS_ARCHIVE})
+target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_rust_core)
 # The Rust archive can introduce host-adapter references after the static
 # runtime archive was scanned. Pull their translation unit in on the first
 # scan, including for consumers that only call Rust map functions.

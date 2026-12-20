@@ -8,7 +8,10 @@ set_target_properties(bpftime_text_segment_transformer PROPERTIES CXX_STANDARD 2
 # This library is the frida/capstone text-segment backend for the in-process
 # uprobe path only. Rootless seccomp capture moved to syscall-server,
 # so it must not link any seccomp/attach capture component anymore.
+target_link_options(bpftime_text_segment_transformer PRIVATE
+    "LINKER:--gc-sections,--exclude-libs,libbpftime_runtime_rs.a")
 target_link_libraries(bpftime_text_segment_transformer
+    bpftime_rust_core
     spdlog::spdlog
     ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
 )
@@ -17,7 +20,7 @@ target_include_directories(bpftime_text_segment_transformer
     PRIVATE
     ${FRIDA_GUM_INSTALL_DIR}
     ${SPDLOG_INCLUDE}
-    # Header-only bpftime_logger.hpp, so the transformer honors the same
+    # bpftime_logger.hpp, so the transformer honors the same
     # BPFTIME_LOG_OUTPUT sink as the agent and the syscall-server.
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include
 )

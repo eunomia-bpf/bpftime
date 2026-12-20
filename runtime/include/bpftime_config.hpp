@@ -10,7 +10,7 @@
 #include <type_traits>
 
 #ifndef DEFAULT_LOGGER_OUTPUT_PATH
-#define DEFAULT_LOGGER_OUTPUT_PATH "~/.bpftime/runtime.log"
+#define DEFAULT_LOGGER_OUTPUT_PATH ""
 #endif
 
 #ifndef DEFAULT_VM_NAME
