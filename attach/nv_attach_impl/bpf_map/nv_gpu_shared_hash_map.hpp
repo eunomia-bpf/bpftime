@@ -3,7 +3,7 @@
 
 #include "bpf_map/map_common_def.hpp"
 #include "bpf_map/userspace/hash_table.hpp"
-#include "bpf_map/gpu/nv_gpu_array_map.hpp"
+#include "bpf_map/nv_gpu_array_map.hpp"
 #include "cuda.h"
 #include "handler/handler_manager.hpp"
 #include <cstdint>

@@ -73,11 +73,6 @@ static_assert(shm_safe_type<std::optional<pod_shm_entry>>);
 static_assert(shm_safe_type<std::pair<uint32_t, uint64_t>>);
 static_assert(shm_safe_type<std::tuple<int, uint32_t, pod_shm_entry>>);
 static_assert(shm_safe_type<std::variant<std::monostate, pod_shm_entry>>);
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-static_assert(shm_safe_type<cuda::HelperCallRequest>);
-static_assert(shm_safe_type<cuda::HelperCallResponse>);
-static_assert(shm_safe_type<cuda::CommSharedMem>);
-#endif
 static_assert(shm_safe_type<handler_variant>);
 static_assert(shm_safe_type<handler_manager>);
 

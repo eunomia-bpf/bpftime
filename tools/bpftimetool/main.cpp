@@ -294,8 +294,12 @@ int main(int argc, char *argv[])
 				return priv_data;
 			});
 		ctx.init_attach_ctx_from_handlers(runtime_config);
-		if (auto impl = ctx.find_nv_attach_impl(); impl) {
-			const int id = (*impl)->find_attach_entry_by_program_name(
+		if (auto found = ctx.get_attach_impl_by_attach_type(
+			    bpftime::attach::ATTACH_CUDA_PROBE);
+		    found) {
+			auto *impl = static_cast<
+				bpftime::attach::nv_attach_impl *>(*found);
+			const int id = impl->find_attach_entry_by_program_name(
 				program_name.c_str());
 			if (id == -1) {
 				SPDLOG_ERROR("Unable to find program: {}",
@@ -304,11 +308,11 @@ int main(int argc, char *argv[])
 			}
 			int err = 0;
 			if (!dims.empty()) {
-				err = (*impl)->run_attach_entry_on_gpu(
+				err = impl->run_attach_entry_on_gpu(
 					id, run_count, dims[0], dims[1], dims[2],
 					dims[3], dims[4], dims[5]);
 			} else {
-				err = (*impl)->run_attach_entry_on_gpu(
+				err = impl->run_attach_entry_on_gpu(
 					id, run_count);
 			}
 			if (err) {
