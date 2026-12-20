@@ -49,6 +49,7 @@ ExternalProject_Add(
     BINARY_DIR ${UBPF_BUILD_DIR}
     BUILD_BYPRODUCTS ${UBPF_BUILD_DIR}/lib/libubpf.a ${UBPF_BUILD_DIR}/vm/ubpf_config.h
     CMAKE_ARGS ${UBPF_CMAKE_ARGS}
+    BUILD_ALWAYS TRUE
     INSTALL_COMMAND ""
 )
 add_dependencies(bpftime_ubpf_vm_obj ubpf spdlog::spdlog bpftime_vm_compat)

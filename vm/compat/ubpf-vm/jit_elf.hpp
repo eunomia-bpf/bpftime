@@ -12,9 +12,9 @@ struct jit_cfi_row {
  uint8_t reg;
  uint16_t value;
 };
-// Replace the existing page-aligned JIT mapping at the same address. uBPF
-// retains its ordinary mapping ownership and helper-table update semantics.
+// Publish a new RX image. The caller transfers mapping ownership to uBPF
+// only after publication succeeds, preserving the previous executable on error.
 // The backing artifact remains readable after VM teardown for trace drain.
-int publish_jit_elf(void *code, size_t size, const jit_cfi_row *rows,
-                    size_t row_count) noexcept;
+int publish_jit_elf(const void *code, size_t size, const jit_cfi_row *rows,
+                    size_t row_count, void **published) noexcept;
 }

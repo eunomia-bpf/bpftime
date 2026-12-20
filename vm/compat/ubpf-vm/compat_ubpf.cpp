@@ -5,12 +5,6 @@
 #include <memory>
 #include <string>
 #include <ubpf.h>
-#include "jit_elf.hpp"
-#include <array>
-#include <cstring>
-#if defined(__linux__) && defined(__x86_64__)
-extern "C" size_t ubpf_get_jit_size(const struct ubpf_vm *vm);
-#endif
 #include <bpftime_vm_compat.hpp>
 #include <compat_ubpf.hpp>
 #include <vector>
@@ -286,24 +280,6 @@ bpftime_ubpf_vm::compile()
 		char *errmsg = nullptr;
 		auto result = ubpf_compile(ubpf_vm, &errmsg);
 		if (result) {
-#if defined(__linux__) && defined(__x86_64__)
-            const size_t size = ubpf_get_jit_size(ubpf_vm);
-            uint32_t count = 0, magic = 0;
-            const auto *bytes = reinterpret_cast<const unsigned char *>(result);
-            if (size < 8) return {};
-            std::memcpy(&count, bytes + size - 8, 4);
-            std::memcpy(&magic, bytes + size - 4, 4);
-            std::array<jit_cfi_row, 64> rows{};
-            if (magic != 0x43464942 || !count || count > rows.size() ||
-                count * sizeof(jit_cfi_row) > size - 8) return {};
-            std::memcpy(rows.data(), bytes + size - 8 - count * sizeof(jit_cfi_row),
-                        count * sizeof(jit_cfi_row));
-            if (publish_jit_elf(reinterpret_cast<void *>(result), size,
-                                rows.data(), count) < 0) {
-                error_string = "Unable to publish uBPF ELF unwind image";
-                return {};
-            }
-#endif
 			return result;
 		}
 		std::string reason(errmsg);

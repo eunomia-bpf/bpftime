@@ -1,6 +1,36 @@
+diff --git a/vm/ubpf_jit.c b/vm/ubpf_jit.c
+index ea0ed82f..ab09dbed 100644
+--- a/vm/ubpf_jit.c
++++ b/vm/ubpf_jit.c
+@@ -152,6 +152,14 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
+         goto out;
+     }
+
++#if defined(__linux__) && defined(__x86_64__)
++    extern void* bpftime_publish_jit_elf(const void*, size_t);
++    jitted = bpftime_publish_jit_elf(buffer, jitted_size);
++    if (jitted == NULL) {
++        *errmsg = ubpf_error("Unable to publish uBPF ELF unwind image");
++        goto out;
++    }
++#else
+     jitted = mmap(0, jitted_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if (jitted == MAP_FAILED) {
+         *errmsg = ubpf_error("internal uBPF error: mmap failed: %s\n", strerror(errno));
+@@ -165,6 +173,8 @@ ubpf_compile_ex(struct ubpf_vm* vm, char** errmsg, enum JitMode mode)
+         goto out;
+     }
+
++#endif
++
+     vm->jitted = jitted;
+     vm->jitted_size = jitted_size;
+
+diff --git a/vm/ubpf_jit_x86_64.c b/vm/ubpf_jit_x86_64.c
+index ad40c74c..bc0379a0 100644
 --- a/vm/ubpf_jit_x86_64.c
 +++ b/vm/ubpf_jit_x86_64.c
-@@ -1699,11 +1699,20 @@
+@@ -1699,11 +1699,20 @@ static int
  translate(struct ubpf_vm* vm, struct jit_state* state, char** errmsg)
  {
      int i;
@@ -11,7 +41,7 @@
 +    frame_rows[frame_count++] = (uint64_t)state->offset | \
 +        ((uint64_t)(op) << 32) | ((uint64_t)(reg) << 40) | ((uint64_t)(val) << 48); \
 +} while (0)
- 
+
      (void)platform_volatile_registers;
      /* Save platform non-volatile registers */
      for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
@@ -19,28 +49,28 @@
 +        BPFTIME_CFI(0x0c, 7, 8 * (i + 2));
 +        BPFTIME_CFI(0x80, platform_nonvolatile_registers[i] == RBP ? 6 : platform_nonvolatile_registers[i], i + 2);
      }
- 
+
      /* Move first platform parameter register into register 1 */
-@@ -1733,7 +1742,9 @@
+@@ -1733,7 +1742,9 @@ translate(struct ubpf_vm* vm, struct jit_state* state, char** errmsg)
      /*
       * Let's set RBP to RSP so that we can restore RSP later!
       */
 +    BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) + 2));
      emit_mov(state, RSP, RBP);
 +    BPFTIME_CFI(0x0c, 6, 8 * (_countof(platform_nonvolatile_registers) + 2));
- 
+
      /* Configure eBPF program stack space */
      if (state->jit_mode == BasicJitMode) {
-@@ -2493,6 +2504,7 @@
- 
+@@ -2493,6 +2504,7 @@ translate(struct ubpf_vm* vm, struct jit_state* state, char** errmsg)
+
      /* Deallocate stack space by restoring RSP from RBP. */
      emit_mov(state, RBP, RSP);
 +    BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) + 2));
- 
+
      if (!(_countof(platform_nonvolatile_registers) % 2)) {
          emit_alu64_imm32(state, 0x81, 0, RSP, 0x8);
-@@ -2500,14 +2512,27 @@
- 
+@@ -2500,14 +2512,27 @@ translate(struct ubpf_vm* vm, struct jit_state* state, char** errmsg)
+
      /* Restore platform non-volatile registers */
      for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
 +        unsigned reg = platform_nonvolatile_registers[_countof(platform_nonvolatile_registers) - i - 1];
@@ -49,9 +79,9 @@
 +        BPFTIME_CFI(0xc0, reg == RBP ? 6 : reg, 0);
 +        BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) - i));
      }
- 
+
      emit1(state, 0xc3); /* ret */
- 
+
 +    BPFTIME_CFI(0x0c, 6, 8 * (_countof(platform_nonvolatile_registers) + 2));
 +    for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
 +        unsigned reg = platform_nonvolatile_registers[i];
@@ -64,18 +94,6 @@
 +    emit4(state, frame_count);
 +    emit4(state, 0x43464942); /* BIFC producer footer */
 +#undef BPFTIME_CFI
- 
+
      return 0;
  }
---- a/vm/ubpf_jit.c
-+++ b/vm/ubpf_jit.c
-@@ -198,3 +198,9 @@
-     *errmsg = NULL;
-     return (ubpf_jit_fn)buffer;
- }
-+
-+size_t
-+ubpf_get_jit_size(const struct ubpf_vm* vm)
-+{
-+    return vm->jitted_size;
-+}

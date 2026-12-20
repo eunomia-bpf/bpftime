@@ -39,11 +39,11 @@ int put(int fd, const void *buffer, size_t size, off_t offset) {
  return 0;
 }
 }
-int publish_jit_elf(void *code, size_t size, const jit_cfi_row *rows,
-                    size_t count) noexcept {
+int publish_jit_elf(const void *code, size_t size, const jit_cfi_row *rows,
+                    size_t count, void **published) noexcept {
  constexpr size_t page=4096;
- if(!code || !size || !rows || !count || count>64 ||
-    reinterpret_cast<uintptr_t>(code)%page || sysconf(_SC_PAGESIZE)!=page ||
+ if(!published || !code || !size || !rows || !count || count>64 ||
+    sysconf(_SC_PAGESIZE)!=page ||
     size>4*1024*1024) return -EINVAL;
  const size_t frame_offset=(page+size+7)&~size_t(7);
  frame_writer f;
@@ -58,7 +58,7 @@ int publish_jit_elf(void *code, size_t size, const jit_cfi_row *rows,
  for(size_t i=0;i<count;i++) {
   const auto &row=rows[i];
   if(row.pc<pc || row.pc>=size || row.reg>16) return -EINVAL;
-  f.byte(0x04);f.word(row.pc-pc);pc=row.pc;
+  if(row.pc!=pc) { f.byte(0x04);f.word(row.pc-pc);pc=row.pc; }
   if(row.operation==0x0c) { f.byte(0x0c);f.uleb(row.reg);f.uleb(row.value); }
   else if(row.operation==0x80) { f.byte(0x80|row.reg);f.uleb(row.value); }
   else if(row.operation==0xc0) f.byte(0xc0|row.reg);
@@ -90,10 +90,13 @@ int publish_jit_elf(void *code, size_t size, const jit_cfi_row *rows,
  if(!rc) rc=put(fd,f.bytes.data(),f.used,frame_offset);
  if(!rc) rc=put(fd,names,sizeof(names),names_offset);
  if(!rc) rc=put(fd,sections.data(),sizeof(sections),sections_offset);
- // All validation and file writes precede replacement. MAP_FIXED keeps the
- // exact function pointer and ordinary uBPF munmap/update ownership intact.
- if(!rc && mmap(code,size,PROT_READ|PROT_EXEC,MAP_PRIVATE|MAP_FIXED,fd,page)==MAP_FAILED)
-  rc=-errno;
+ // Publication leaves the existing executable intact on every failure.
+ void *image = MAP_FAILED;
+ if(!rc) {
+  image=mmap(nullptr,size,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,page);
+  if(image==MAP_FAILED) rc=-errno;
+ }
+ if(!rc) *published=image;
  close(fd);
  if(rc) unlink(path);
  return rc;
@@ -101,6 +104,23 @@ int publish_jit_elf(void *code, size_t size, const jit_cfi_row *rows,
 }
 #else
 namespace bpftime::vm::ubpf {
-int publish_jit_elf(void *, size_t, const jit_cfi_row *, size_t) noexcept { return -ENOTSUP; }
+int publish_jit_elf(const void *, size_t, const jit_cfi_row *, size_t, void **) noexcept { return -ENOTSUP; }
+}
+#endif
+
+#if defined(__linux__) && defined(__x86_64__)
+extern "C" __attribute__((visibility("hidden"))) void *bpftime_publish_jit_elf(const void *code, size_t size)
+{
+ using namespace bpftime::vm::ubpf;
+ if(size<8) return nullptr;
+ const auto *bytes=static_cast<const uint8_t *>(code);
+ uint32_t count=0,magic=0;
+ std::memcpy(&count,bytes+size-8,4);std::memcpy(&magic,bytes+size-4,4);
+ std::array<jit_cfi_row,64> rows{};
+ if(magic!=0x43464942 || !count || count>rows.size() ||
+    count*sizeof(jit_cfi_row)>size-8) return nullptr;
+ std::memcpy(rows.data(),bytes+size-8-count*sizeof(jit_cfi_row),count*sizeof(jit_cfi_row));
+ void *published=nullptr;
+ return publish_jit_elf(code,size,rows.data(),count,&published)==0 ? published : nullptr;
 }
 #endif

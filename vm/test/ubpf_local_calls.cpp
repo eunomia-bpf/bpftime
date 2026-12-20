@@ -6,6 +6,9 @@
 #include <sstream>
 #include <cstring>
 #include <elf.h>
+#include <chrono>
+#include <thread>
+#include <vector>
 
 static void check(bool condition, const char *message)
 {
@@ -60,8 +63,31 @@ static void check_elf_backing(uintptr_t pc)
     image.read(reinterpret_cast<char *>(&range),4);
     check(int64_t(frame.sh_addr+cie_size+12)+relative==int64_t(load.p_vaddr) &&
           range==load.p_filesz,"FDE must cover the actual executed image");
+    std::printf("image path=%s pc=%zx bytes=%zu\n",path.c_str(),pc-first+offset,static_cast<size_t>(load.p_filesz));
 }
 
+#endif
+
+#if defined(__linux__) && defined(__x86_64__)
+struct caller_snapshot { uintptr_t fp, pc, jit_fp, jit_pc, saved_fp, saved_pc; };
+__attribute__((noinline)) static uint64_t capture(uint64_t context, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+    auto &s = *reinterpret_cast<caller_snapshot *>(context);
+    s.jit_fp = *reinterpret_cast<uintptr_t *>(__builtin_frame_address(0));
+    s.jit_pc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    // The producer's root CFA is rbp+64 throughout nested BPF/helper calls.
+    s.saved_pc = *reinterpret_cast<uintptr_t *>(s.jit_fp+56);
+    s.saved_fp = *reinterpret_cast<uintptr_t *>(s.jit_fp+48);
+    return 99;
+}
+__attribute__((noinline)) static uint64_t native_caller(
+    bpftime::vm::compat::precompiled_ebpf_function fn, caller_snapshot &s)
+{
+    s.fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    auto result = fn(&s, sizeof(s));
+    asm volatile("" : "+r"(result) :: "memory");
+    return result;
+}
 #endif
 
 static uint64_t helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
@@ -69,7 +95,7 @@ static uint64_t helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 	return 99;
 }
 
-int main()
+int main(int argc, char **argv)
 {
 	using bpftime::vm::ubpf::bpftime_ubpf_vm;
 	// Call forward to PC 4, then backward to PC 2. The forward offset
@@ -83,6 +109,33 @@ int main()
 		{ EBPF_OP_ADD64_IMM, 0, 0, 0, 2 },
 		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
 	};
+    if(argc==3 && std::strcmp(argv[1],"--benchmark")==0) {
+        unsigned threads=std::strtoul(argv[2],nullptr,10);
+        check(threads==1 || threads==4,"benchmark uses one or four threads");
+        using clock=std::chrono::steady_clock;
+        auto start=clock::now();
+        std::vector<std::thread> workers;
+        for(unsigned t=0;t<threads;t++) workers.emplace_back([&] {
+            for(unsigned i=0;i<100;i++) {
+                bpftime_ubpf_vm vm;
+                check(vm.load_code(local,sizeof(local))==0,"benchmark load failed");
+                auto fn=vm.compile();check(fn && (*fn)(nullptr,0)==42,"benchmark compile failed");
+            }
+        });
+        for(auto &worker:workers) worker.join();
+        auto cold=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-start).count();
+        workers.clear();start=clock::now();
+        for(unsigned t=0;t<threads;t++) workers.emplace_back([&] {
+            bpftime_ubpf_vm vm;check(vm.load_code(local,sizeof(local))==0,"warm load failed");
+            auto fn=vm.compile();check(fn.has_value(),"warm compile failed");
+            for(unsigned i=0;i<1000000;i++) check((*fn)(nullptr,0)==42,"warm result failed");
+        });
+        for(auto &worker:workers) worker.join();
+        auto warm=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-start).count();
+        std::printf("threads=%u cold_ns=%lld cold_ops=%u warm_ns=%lld warm_ops=%u\n",
+                    threads,(long long)cold,100*threads,(long long)warm,1000000*threads);
+        return 0;
+    }
 	for (bool register_helper : { false, true }) {
 		bpftime_ubpf_vm vm;
 		if (register_helper)
@@ -99,9 +152,33 @@ int main()
 		      "local calls returned an unexpected JIT result");
 #if defined(__linux__) && defined(__x86_64__)
         check_elf_backing(reinterpret_cast<uintptr_t>(*jit));
+        check(vm.compile()==jit && (*jit)(nullptr,0)==42,"cached compilation must preserve the executable pointer");
 #endif
 #endif
 	}
+#if defined(__linux__) && defined(__x86_64__)
+    {
+        bpftime_ubpf_vm vm;
+        const ebpf_inst nested[] = {
+            { EBPF_OP_CALL, 0, 1, 0, 1 },
+            { EBPF_OP_EXIT, 0, 0, 0, 0 },
+            { EBPF_OP_CALL, 0, 0, 0, 3 },
+            { EBPF_OP_EXIT, 0, 0, 0, 0 },
+        };
+        check(vm.register_external_function(3, "capture", (void *)capture)==0,
+              "capture helper registration failed");
+        check(vm.load_code(nested,sizeof(nested))==0,"nested helper load failed");
+        auto jit=vm.compile(); check(jit.has_value(),"nested helper compilation failed");
+        caller_snapshot s{};
+        check(native_caller(*jit,s)==99,"nested helper returned an unexpected value");
+        check_elf_backing(s.jit_pc);
+        auto caller=reinterpret_cast<uintptr_t>(native_caller);
+        check(s.saved_fp==s.fp && s.saved_pc>=caller && s.saved_pc<caller+256,
+              "producer CFA must recover the real native caller across local/helper calls");
+        std::printf("caller-chain jit_pc=%zx jit_fp=%zx caller_pc=%zx caller_fp=%zx\n",
+                    s.jit_pc,s.jit_fp,s.saved_pc,s.saved_fp);
+    }
+#endif
 	for (int src : { 0, 1, 2 }) {
 		bpftime_ubpf_vm vm;
 		const ebpf_inst invalid[] = {
