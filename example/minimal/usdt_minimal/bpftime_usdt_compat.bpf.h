@@ -27,7 +27,7 @@
  *     #define BPF_NO_GLOBAL_DATA
  *     #include <vmlinux.h>
  *     #include <bpf/bpf_helpers.h>
- *     #include <bpf/bpftime_usdt_compat.bpf.h>
+ *     #include "bpftime_usdt_compat.bpf.h"
  *
  * See https://github.com/eunomia-bpf/bpftime/issues/710
  */
