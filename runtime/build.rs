@@ -42,9 +42,12 @@ fn ctype(t: &str) -> String {
         "GoSeccomp" => "bool (*)(void)",
         "ProgArrayNotify" => "void (*)(void)",
         "Option<BpfSyscall>" => "long (*)(long, void *, size_t)",
-        "PoisonNotify" => "void (*)(size_t, const void *)",
+        "Program" => "ProgState *",
+        "Name" => "const char *",
+        "Ptr" => "void *",
+        "Native" => "bpftime_native_fn",
         "u32" => "uint32_t",
-        "u64" => "uint64_t",
+        "u64" | "AtomicU64" => "uint64_t",
         "i32" => "int32_t",
         "i64" => "int64_t",
         "usize" => "size_t",
@@ -101,7 +104,7 @@ fn main() {
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
         return;
     };
-    let mut structs = String::new();
+    let mut structs = String::from("typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n");
     let src = fs::read_to_string("src/ffi.rs").unwrap();
     for block in src.split("#[repr(C)]").skip(1) {
         let Some((_, definition)) = block.split_once("pub struct ") else {

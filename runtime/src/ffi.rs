@@ -6,7 +6,8 @@ use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
 use crate::shm::ring::{Ring, Wrap};
 use crate::shm::{self, handler_manager, pid_set, segment};
-use crate::sys::{self, platform, BpfSyscall};
+use crate::sys::platform::{self, tls};
+use crate::sys::{self, BpfSyscall};
 use crate::sys::{fail, load32, load64, store32, store64, xchg32, EINVAL};
 use crate::{
     map::{
@@ -18,6 +19,7 @@ use crate::{
 };
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
+use core::sync::atomic::AtomicU64;
 
 #[repr(C)]
 pub struct BootstrapConfig {
@@ -568,8 +570,13 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> 
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_tail_context(ctx: u64, base: u64, len: usize, user: bool) -> usize {
+pub extern "C" fn bpftime_rs_tail_context(ctx: u64, user: bool) -> usize {
+    let (base, len) = tls().entry.get();
     algorithms::tail_context(ctx, base, len, user)
+}
+#[no_mangle]
+pub extern "C" fn bpftime_rs_tail_return(ret: u64) {
+    tls().tail.set((true, ret));
 }
 
 #[repr(C)]
@@ -1226,7 +1233,7 @@ extern "C" {
     #[cfg(target_os = "macos")]
     fn __error() -> *const i32;
     fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8;
-    fn bpftime_host_ring_header(addr: u64) -> bool;
+    fn bpftime_host_bounds(ctx: Ptr, addr: u64, size: u64) -> bool;
     fn bpftime_ringbuf_submit(fd: i32, data: *mut u8, discard: i32);
     fn bpftime_ringbuf_query(fd: i32, flags: u64) -> u64;
 }
@@ -1306,7 +1313,7 @@ unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, sz: u
     if ty != 4 {
         return u64::MAX;
     }
-    let cpu = platform::bpftime_get_perf_output_cpu();
+    let cpu = bpftime_get_perf_output_cpu();
     let slot = bpftime_map_lookup_elem_with_origin(fd, (&cpu as *const i32).cast(), false)
         .cast::<core::sync::atomic::AtomicI32>();
     if slot.is_null() || !slot.is_aligned() {
@@ -1340,6 +1347,9 @@ pub unsafe extern "C" fn bpf_ringbuf_output(
 #[no_mangle]
 pub extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64) -> u64 {
     unsafe { bpftime_ringbuf_reserve(algorithms::map_fd(rb), size) as u64 }
+}
+unsafe fn bpftime_host_ring_header(addr: u64) -> bool {
+    bpftime_host_bounds(null_mut(), addr, 8)
 }
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
@@ -1389,6 +1399,12 @@ pub unsafe extern "C" fn bpftime_audit_async_insns(data: *const u8, count: usize
 
 #[repr(C)]
 pub struct ProgState {
+    owner: *const u8,
+    name: *const c_char,
+    data: *mut u8,
+    count: usize,
+    vm: *mut c_void,
+    native: Native,
     pub(crate) loaded: bool,
     pub(crate) signal_ready: bool,
     pub(crate) aot: bool,
@@ -1396,60 +1412,175 @@ pub struct ProgState {
     pub(crate) async_bits: u8,
     pub(crate) cuda: bool,
     pub(crate) rocm: bool,
-    pub(crate) async_cache: u64,
+    pub(crate) async_cache: AtomicU64,
     pub(crate) helpers: [u8; 1024],
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_register_helper(p: *mut ProgState, id: u32, safe: bool) {
-    if !p.is_null() && p.is_aligned() {
-        (*p).register(id, safe);
-    }
+type Program = *mut ProgState;
+type Name = *const c_char;
+type Bounds = unsafe extern "C" fn(Ptr, u64, u64) -> bool;
+type Value = unsafe extern "C" fn(u64) -> u64;
+type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+type ById = Option<unsafe extern "C" fn(u32) -> u64>;
+extern "C" {
+    fn ebpf_create(name: Name) -> Ptr;
+    fn ebpf_get_vm_name(vm: Ptr) -> Name;
+    fn ebpf_destroy(vm: Ptr);
+    fn ebpf_register_data_bounds_check(vm: Ptr, check: Bounds, ctx: Ptr) -> i32;
+    fn ebpf_set_lddw_helpers(vm: Ptr, fd: ById, idx: ById, val: Value, var: ById, code: ById);
+    fn map_ptr_by_fd(fd: u32) -> u64;
+    fn map_val(map: u64) -> u64;
+    fn ebpf_register(vm: Ptr, id: u32, name: Name, func: Ptr) -> i32;
+    fn helper_is_async_signal_safe(id: u32, func: Ptr) -> bool;
+    fn ebpf_load(vm: Ptr, data: *const u8, len: u32, err: *mut *mut c_char) -> i32;
+    fn ebpf_compile(vm: Ptr, err: *mut *mut c_char) -> Native;
+    fn ebpf_load_aot_object(vm: Ptr, data: *const u8, len: usize) -> Native;
+    fn ebpf_unload_code(vm: Ptr);
+    fn ebpf_exec(vm: Ptr, ctx: Ptr, len: usize, out: *mut u64) -> i32;
+    fn bpftime_host_log(name: Name, pc: i64, imm: i32, rejected: bool);
+    fn bpftime_host_generation() -> u64;
+    fn bpftime_host_flags(prog: *const u8) -> u8;
+    fn bpftime_host_offload(prog: *const u8, ctx: Ptr, len: usize, depth: u8, af: u8) -> bool;
 }
 
+// The nonmoving owner retains the name and private instruction copy until destruction.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_audit_program(
-    state: *mut ProgState,
-    data: *const u8,
-    count: usize,
-    signal: bool,
-    backend: *const c_char,
-) -> i64 {
-    let words = instructions(data, count);
-    if state.is_null() || !state.is_aligned() || words.len() != count {
-        return 0;
+pub unsafe extern "C" fn bpftime_rs_prog_init(p: Program, backend: Name) {
+    let p = &mut *p;
+    let name = CStr::from_ptr(p.name).to_bytes();
+    p.cuda &= name.starts_with(b"cuda__");
+    p.rocm &= name.ends_with(b"__rocm");
+    p.fd = -1;
+    if p.count != 0 {
+        let code = core::slice::from_raw_parts_mut(p.data.cast(), p.count);
+        audit::neutralize(code, |pc| bpftime_host_log(p.name, pc as i64, 0, false));
     }
-    let vm = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
-    // Borrow only the stable helper table. Live executions can update the cache.
-    let external = (*state).cuda || (*state).rocm || (*state).aot;
-    let (pc, bits) = audit::validate(words, &(*state).helpers, signal, vm, external);
+    p.vm = ebpf_create(backend);
+    ebpf_register_data_bounds_check(p.vm, bpftime_host_bounds, null_mut());
+    ebpf_set_lddw_helpers(p.vm, Some(map_ptr_by_fd), None, map_val, None, None);
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_register(p: Program, id: u32, name: Name, func: Ptr) -> i32 {
+    let p = &mut *p;
+    let Some(slot) = p.helpers.get_mut(id as usize) else {
+        return -EINVAL as i32;
+    };
+    let label = if name.is_null() { c"".as_ptr() } else { name };
+    let rc = ebpf_register(p.vm, id, label, func);
+    if rc == 0 {
+        p.signal_ready = false;
+        *slot = audit::registered(helper_is_async_signal_safe(id, func));
+    }
+    rc
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_prog_aot(p: Program, data: *const u8, len: usize) -> i32 {
+    (*p).reset(true);
+    let Some(f) = ebpf_load_aot_object((*p).vm, data, len) else {
+        return -1;
+    };
+    (*p).native = Some(f);
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i32 {
+    (*p).signal_ready = false;
+    (*p).loaded = false;
+    if destroy || (*p).native.is_none() {
+        ebpf_unload_code((*p).vm);
+    }
+    if destroy {
+        ebpf_destroy((*p).vm);
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: Name) -> i32 {
+    let vm = (*p).vm;
+    // Additional links must not write state visible to armed traps.
+    match signal {
+        true if (*p).signal_ready => return 0,
+        true if !(*p).loaded => return -EINVAL as i32,
+        true => backend = ebpf_get_vm_name(vm),
+        false => {
+            (*p).reset(false);
+            (*p).loaded = false;
+            let len = ((*p).count * size_of::<Insn>()) as u32;
+            let rc = ebpf_load(vm, (*p).data, len, null_mut());
+            if rc < 0 {
+                return rc;
+            }
+        }
+    }
+    let mut words = instructions((*p).data, (*p).count);
+    let jit = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
+    let device = (*p).cuda || (*p).rocm;
+    let external = device || (*p).aot;
+    let (pc, bits) = audit::validate(words.clone(), &(*p).helpers, signal, jit, external);
+    let rejected = words.nth(pc as usize);
     if !signal {
-        (*state).async_bits = bits;
-        (*state).loaded = pc < 0 || pc == count as i64;
+        (*p).async_bits = bits;
+        (*p).loaded = rejected.is_none();
     }
-    pc
+    if let Some(i) = rejected {
+        bpftime_host_log((*p).name, pc, i.imm, true);
+        return -(if signal { sys::ENOTSUP } else { EINVAL }) as i32;
+    }
+    if !signal || (*p).native.is_none() {
+        (*p).native = match jit {
+            Some(_) if pc >= 0 => ebpf_compile(vm, null_mut()),
+            _ => None,
+        };
+    }
+    if signal {
+        (*p).signal_ready = pc >= 0 && (*p).native.is_some();
+        if !(*p).signal_ready {
+            return -sys::ENOTSUP as i32;
+        }
+    } else if jit.is_some() && (*p).native.is_none() && !device {
+        bpftime_host_log((*p).name, -1, 0, false);
+    }
+    0
 }
-
-type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
-
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
-    insns: *mut u8,
-    count: usize,
-    context: *const u8,
-    notify: PoisonNotify,
-) {
-    let Some(notify) = notify else { return };
-    let p = insns.cast::<Insn>();
-    if context.is_null()
-        || p.is_null()
-        || !p.is_aligned()
-        || count > isize::MAX as usize / size_of::<Insn>()
-    {
-        return;
+pub unsafe extern "C" fn bpftime_rs_async_flags(p: *const ProgState, gen: u64) -> u8 {
+    (*p).flags(gen, || bpftime_host_flags((*p).owner))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_exec(
+    p: *const ProgState,
+    ctx: Ptr,
+    len: usize,
+    out: *mut u64,
+    signal: bool,
+) -> i32 {
+    if signal {
+        if let (true, Some(f)) = ((*p).signal_ready && !out.is_null(), (*p).native) {
+            *out = f(ctx, len);
+            return 0;
+        }
+        return -sys::ENOTSUP as i32;
     }
-    let code = core::slice::from_raw_parts_mut(p, count);
-    audit::neutralize(code, |pc| notify(pc, context));
+    if out.is_null() || (*p).cuda || (*p).rocm {
+        return -EINVAL as i32;
+    }
+    let flags = match bpftime_host_generation() {
+        0 => 0,
+        g => bpftime_rs_async_flags(p, g),
+    };
+    crate::prog::execute(
+        (ctx as u64, len),
+        flags,
+        || bpftime_host_offload((*p).owner, ctx, len, 0, flags),
+        |val| match (*p).native {
+            Some(f) => {
+                *val = f(ctx, len);
+                0
+            }
+            None => ebpf_exec((*p).vm, ctx, len, val),
+        },
+        |val| *out = val,
+    )
 }
 
 #[no_mangle]
@@ -1781,7 +1912,7 @@ pub extern "C" fn bpftime_possible_cpus() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn bpftime_get_current_cpu() -> i32 {
-    platform::bpftime_get_current_cpu()
+    platform::current_cpu(tls())
 }
 #[no_mangle]
 pub extern "C" fn my_sched_getcpu() -> i32 {
@@ -1789,7 +1920,16 @@ pub extern "C" fn my_sched_getcpu() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 {
-    platform::bpftime_get_perf_output_cpu()
+    let n = bpftime_possible_cpus();
+    let t = tls();
+    let b = t.cpu.get();
+    if (0..n).contains(&b) {
+        return b;
+    }
+    match platform::current_cpu(t) {
+        c if (0..n).contains(&c) => c,
+        _ => b.max(0) % n,
+    }
 }
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_slot_count() -> i32 {
@@ -1797,31 +1937,46 @@ pub extern "C" fn bpftime_vcpu_slot_count() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn bpftime_claim_or_get_async_slot() -> i32 {
-    platform::bpftime_claim_or_get_async_slot()
+    let t = tls();
+    if t.slot.get() >= 0 || t.cpu.get() != platform::LAZY_UNSET {
+        return t.slot.get();
+    }
+    t.claim(platform::LAZY_UNSET)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 {
-    platform::bpftime_rs_async_tail_call_hit_slot(rule_idx)
+pub extern "C" fn bpftime_rs_async_tail_call_hit_slot(rule: u32) -> *mut u8 {
+    let t = tls();
+    t.dirty.set(true);
+    let idx = rule as usize & (platform::TC_HITS - 1);
+    t.hits.as_ptr().cast::<u8>().wrapping_add(idx)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
-    platform::bpftime_enter_bpf_exec(prefer_async_slot)
+    tls().enter(prefer_async_slot)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_leave_bpf_exec() {
-    platform::bpftime_leave_bpf_exec()
+    tls().leave()
 }
 #[no_mangle]
-pub extern "C" fn bpftime_vcpu_override_enter(
-    vcpu: i32,
-    prev_cpu: *mut i32,
-    prev_leased: *mut bool,
-) {
-    platform::bpftime_vcpu_override_enter(vcpu, prev_cpu, prev_leased)
+pub unsafe extern "C" fn bpftime_vcpu_override_enter(vcpu: i32, cpu: *mut i32, leased: *mut bool) {
+    let t = tls();
+    if !cpu.is_null() {
+        *cpu = t.cpu.get();
+    }
+    if !leased.is_null() {
+        *leased = t.leased.get();
+    }
+    if vcpu >= 0 {
+        t.cpu.set(vcpu);
+        t.leased.set(false);
+    }
 }
 #[no_mangle]
-pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
-    platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased)
+pub extern "C" fn bpftime_vcpu_override_leave(cpu: i32, leased: bool) {
+    let t = tls();
+    t.cpu.set(cpu);
+    t.leased.set(leased);
 }
 
 #[test]

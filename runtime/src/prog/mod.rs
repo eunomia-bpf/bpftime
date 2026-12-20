@@ -1,3 +1,56 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+use crate::sys::platform::tls;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+impl crate::ffi::ProgState {
+    pub fn reset(&mut self, aot: bool) {
+        self.signal_ready = false;
+        self.aot = aot;
+        self.async_bits = 0;
+        self.async_cache.store(0, Relaxed);
+    }
+
+    pub fn flags(&self, gen: u64, compute: impl FnOnce() -> u8) -> u8 {
+        let old = self.async_cache.load(Acquire);
+        if old >> 4 == gen {
+            return old as u8 & 15;
+        }
+        let flags = compute() & 15;
+        self.async_cache.store(gen << 4 | flags as u64, Release);
+        flags
+    }
+}
+
+// Only the outermost invocation may offload or release the shared vCPU.
+pub fn execute(
+    context: (u64, usize),
+    flags: u8,
+    offload: impl FnOnce() -> bool,
+    run: impl FnOnce(&mut u64) -> i32,
+    write: impl FnOnce(u64),
+) -> i32 {
+    let t = tls();
+    const TAIL_CALL: u8 = 1;
+    const ENTRY: u8 = 2;
+    let entry = flags & ENTRY != 0;
+    let outer = t.enter(!entry && flags & TAIL_CALL != 0);
+    let saved = t.entry.replace(context);
+    let mut val = 0;
+    let mut rc = 0;
+    if !(outer && entry && offload()) {
+        rc = run(&mut val);
+        if let (true, ret) = t.tail.take() {
+            val = ret;
+        }
+    }
+    write(val);
+    if outer {
+        t.leave();
+    }
+    t.entry.set(saved);
+    rc
+}
+
 pub(crate) mod audit;
 pub(crate) mod helpers;
 pub(crate) mod ufunc;

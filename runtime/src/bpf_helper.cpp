@@ -52,6 +52,72 @@ void bpftime_set_probe_read_window_config(const runtime_config &config) noexcept
 }
 
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
+
+// Native TLS storage and access to C++ SHM objects.
+static auto *async_ring() noexcept
+{
+	return shm_holder.global_shared_memory.get_async_tail_call_ring();
+}
+extern "C" {
+void *bpftime_host_tls() noexcept
+{
+	alignas(16) static thread_local unsigned char storage[80];
+	return storage;
+}
+int bpftime_host_vcpu_slot_count() noexcept
+{
+	return bpftime_global_shm_is_initialized() ?
+		       shm_holder.global_shared_memory.vcpu_slot_count() :
+		       0;
+}
+int bpftime_host_try_lease_vcpu(int cpu) noexcept
+{
+	return shm_holder.global_shared_memory.try_lease_vcpu(cpu);
+}
+void bpftime_host_release_vcpu(int cpu) noexcept
+{
+	shm_holder.global_shared_memory.release_vcpu(cpu);
+}
+int bpftime_host_ring_try_claim(uint32_t *hint, int *base) noexcept
+{
+	auto *r = async_ring();
+	if (!r)
+		return -1;
+	*base = r->real_ncpu;
+	return r->try_claim_slot(*hint);
+}
+void bpftime_host_ring_unlock(int slot) noexcept
+{
+	if (auto *r = async_ring())
+		r->unlock_slot(slot);
+}
+uint64_t bpftime_host_generation() noexcept
+{
+	if (current_perf_sample_override ||
+	    !bpftime_global_shm_is_initialized())
+		return 0;
+	auto *r = async_ring();
+	return r ? r->prog_array_gen.load(std::memory_order_acquire) : 0;
+}
+uint8_t bpftime_host_flags(const bpftime_prog *p) noexcept
+{
+	return shm_holder.global_shared_memory.compute_prog_async_flags(*p);
+}
+void bpftime_host_log(const char *name, int64_t pc, int imm,
+		      bool rejected) noexcept
+{
+	if (rejected)
+		SPDLOG_ERROR("Program {} rejected at PC {} (imm {})", name, pc,
+			     imm);
+	else if (pc < 0)
+		SPDLOG_WARN("JIT failed or unsafe, using interpreter");
+	else
+		SPDLOG_WARN(
+			"Program {} rewrites a CO-RE poison call to exit at PC {}. r0 may be unspecified",
+			name, pc);
+}
+}
+
 static thread_local std::unordered_map<int, std::unique_ptr<bpftime_prog>>
 	*test_run_cache;
 
@@ -461,10 +527,10 @@ bpf_helper5_fn bpftime_map_lookup_elem_helper, bpftime_map_update_elem_helper,
 	bpftime_map_pop_elem_helper, bpftime_map_peek_elem_helper,
 	bpftime_map_lookup_percpu_elem_helper, bpf_perf_event_output;
 
-bool bpftime_host_ring_header(uint64_t addr) noexcept
+bool bpftime_host_bounds(void *, uint64_t addr, uint64_t size) noexcept
 {
 	return bpftime::shm_holder.global_shared_memory.is_within_shm_segment(
-		addr, 8);
+		addr, size);
 }
 
 static thread_local uint32_t current_tail_call_depth;
@@ -488,7 +554,7 @@ static bool offload_tail(bpftime_prog *prog, int idx, void *ctx,
 			 size_t size) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	auto *ring = async_ring();
 	if (!ring || current_perf_sample_override)
 		return false;
 	auto af = prog->get_async_flags(
@@ -504,19 +570,18 @@ static bool offload_tail(bpftime_prog *prog, int idx, void *ctx,
 			++hits;
 		trigger |= hits >= ring->rules[r].nth;
 	}
-	return trigger && bpftime_try_offload_async_exec(
-				  prog, ctx, size, current_tail_call_depth, af);
+	return trigger && bpftime_host_offload(prog, ctx, size,
+					       current_tail_call_depth, af);
 #else
 	return false;
 #endif
 }
 
-bool bpftime_try_offload_async_exec(const bpftime_prog *prog, const void *ctx,
-				    size_t size, uint8_t depth,
-				    uint8_t af) noexcept
+bool bpftime_host_offload(const bpftime_prog *prog, const void *ctx,
+			  size_t size, uint8_t depth, uint8_t af) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	auto *ring = async_ring();
 	static __thread bool in_push __attribute__((tls_model("initial-exec")));
 	if (!ring || in_push || current_perf_sample_override || !prog ||
 	    !(af & ASYNC_FLAG_CHAIN_OK) || prog->get_prog_fd() < 0 ||
@@ -610,10 +675,8 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 		SPDLOG_ERROR("tail call depth limit exceeded");
 		return -1;
 	}
-	auto entry = current_thread_exec_ctx.value_or(exec_context_info{});
 	char scratch[64];
-	auto size = bpftime_rs_tail_context(ctx, uintptr_t(entry.ptr),
-					    entry.size, handler != nullptr);
+	auto size = bpftime_rs_tail_context(ctx, handler != nullptr);
 	void *next = reinterpret_cast<void *>(ctx);
 	if (size <= sizeof(scratch)) {
 		if (size)
@@ -666,7 +729,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 		    prog->bpftime_prog_exec(next, size, &ret) < 0)
 			return -1;
 	}
-	current_thread_tail_call_ret = ret;
+	bpftime_rs_tail_return(ret);
 	return 0;
 }
 
@@ -820,7 +883,18 @@ int64_t bpftime_get_stack(uint64_t, uint64_t buf, uint64_t size,
 namespace bpftime
 {
 
-bool helper_is_async_signal_safe(unsigned index, void *fn)
+int bpftime_prog::bpftime_prog_exec(void *ctx, size_t len, uint64_t *out) const
+{
+	return bpftime_rs_exec(&state, ctx, len, out,
+			       attach::current_signal_callback);
+}
+
+int bpftime_prog::bpftime_prog_register_raw_helper(bpftime_helper_info h)
+{
+	return bpftime_rs_register(&state, h.index, h.name, h.fn);
+}
+
+extern "C" bool helper_is_async_signal_safe(unsigned index, void *fn)
 {
 	if ((index == 173 && fn == (void *)bpftime_get_func_ip) ||
 	    (index == 174 && fn == (void *)bpftime_get_attach_cookie) ||

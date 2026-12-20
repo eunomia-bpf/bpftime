@@ -57,7 +57,6 @@ set(sources
 
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
-  src/bpftime_prog.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
 
@@ -134,20 +133,12 @@ target_include_directories(${PROJECT_NAME}
   ${SPDLOG_INCLUDE}
 )
 
-target_link_libraries(${PROJECT_NAME}
-  PUBLIC
-  bpftime_vm
-  spdlog::spdlog
-)
-
-# The C++ map facades call the Rust runtime through its generated extern "C"
-# ABI header, so the build-dir include path and static archive travel on the
-# runtime target's public link line.
+# The runtime's Rust archive now calls the VM, so link it first.
 add_library(bpftime_rust_core INTERFACE)
 add_dependencies(bpftime_rust_core bpftime_runtime_rs)
 target_include_directories(bpftime_rust_core INTERFACE ${RUST_RS_GENERATED_DIR})
 target_link_libraries(bpftime_rust_core INTERFACE ${RUST_RS_ARCHIVE})
-target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_rust_core)
+target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_rust_core bpftime_vm spdlog::spdlog)
 # The Rust archive can introduce host-adapter references after the static
 # runtime archive was scanned. Pull their translation unit in on the first
 # scan, including for consumers that only call Rust map functions.

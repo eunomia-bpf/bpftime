@@ -7,7 +7,7 @@ pub(crate) struct Insn {
     code: u8,
     regs: u8,
     off: i16,
-    imm: i32,
+    pub(crate) imm: i32,
 }
 
 impl Insn {
@@ -50,13 +50,8 @@ pub fn neutralize(code: &mut [Insn], notify: impl Fn(usize)) {
 const REGISTERED: u8 = 1;
 const SIGNAL_SAFE: u8 = 2;
 
-impl crate::ffi::ProgState {
-    pub(crate) fn register(&mut self, id: u32, safe: bool) {
-        if let Some(slot) = self.helpers.get_mut(id as usize) {
-            self.signal_ready = false;
-            *slot = REGISTERED | (u8::from(safe) * SIGNAL_SAFE);
-        }
-    }
+pub fn registered(safe: bool) -> u8 {
+    REGISTERED | (u8::from(safe) * SIGNAL_SAFE)
 }
 
 // Return the first rejected PC (or the instruction count) and async eligibility.
