@@ -2,6 +2,7 @@
 #include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 static void check(bool condition, const char *message)
 {
@@ -48,7 +49,25 @@ int main()
 #endif
 		ebpf_destroy(vm);
 	}
-	for (int src : { 0, 1, 2 }) {
+	auto *vm = ebpf_create("ubpf");
+	check(vm, "VM creation failed");
+	ebpf_inst call[] = {
+		{ EBPF_OP_CALL, 0, 0, 0, 64 },
+		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
+	};
+	char *error = nullptr;
+	check(ebpf_load(vm, call, sizeof(call), &error) < 0 && error &&
+		      std::strcmp(error,
+				  "call to nonexistent function 64 at PC 0") ==
+			      0,
+	      "missing helper diagnostic must include ID and PC");
+	std::free(error);
+	check(ebpf_register(vm, 64, "helper", (void *)helper) == 0 &&
+		      ebpf_load(vm, call, sizeof(call), nullptr) == 0 &&
+		      call[0].imm == 64,
+	      "retry must patch only the private copy");
+	ebpf_destroy(vm);
+	for (int src : { 1, 2 }) {
 		auto *vm = ebpf_create("ubpf");
 		check(vm, "VM creation failed");
 		const ebpf_inst invalid[] = {
@@ -56,7 +75,7 @@ int main()
 			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
 		};
 		check(ebpf_load(vm, invalid, sizeof(invalid), nullptr) < 0,
-		      "unregistered helpers, invalid local targets and BTF calls must fail");
+		      "invalid local targets and BTF calls must fail");
 		ebpf_destroy(vm);
 	}
 }

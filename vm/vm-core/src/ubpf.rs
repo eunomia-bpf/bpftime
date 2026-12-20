@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-use super::{free, malloc, message, patch::*, Error, Jit, Ptr};
+use super::{free, malloc, message, patch::*, with_error, Error, Jit, Ptr};
 use core::ffi::{c_char, CStr};
-use core::ptr::{self, null_mut};
+use core::mem::MaybeUninit;
+use core::ptr::{self, null_mut, NonNull};
 
 extern "C" {
     fn ubpf_create() -> Ptr;
@@ -20,27 +21,36 @@ extern "C" {
     fn ubpf_compile(vm: Ptr, error: Error) -> Jit;
 }
 
-// Leave a trailing NUL for the caller's strdup.
-fn diagnostic(reason: &CStr, mut pc: usize) -> [u8; 96] {
-    #![forbid(unsafe_code)]
-    let mut msg = [0; 96];
+fn decimal(mut value: usize) -> impl Iterator<Item = u8> {
     let mut digits = [0; 20];
     let mut len = 0;
     for digit in &mut digits {
-        *digit = b'0' + (pc % 10) as u8;
+        *digit = b'0' + (value % 10) as u8;
         len += 1;
-        pc /= 10;
-        if pc == 0 {
+        value /= 10;
+        if value == 0 {
             break;
         }
     }
+    digits.into_iter().take(len).rev()
+}
+
+fn diagnostic(error: PatchError) -> [u8; 96] {
+    #![forbid(unsafe_code)]
+    let (pc, reason, id) = match error {
+        PatchError::Invalid(pc, reason) => (pc, reason, None),
+        PatchError::MissingHelper(pc, id) => {
+            (pc, "call to nonexistent function ", Some(id as usize))
+        }
+    };
     let text = reason
-        .to_bytes()
-        .iter()
-        .chain(b" at PC ")
-        .chain(digits.iter().take(len).rev());
-    for (dst, src) in msg.iter_mut().take(95).zip(text) {
-        *dst = *src;
+        .bytes()
+        .chain(id.into_iter().flat_map(decimal))
+        .chain(" at PC ".bytes())
+        .chain(decimal(pc));
+    let mut msg = [0; 96];
+    for (dst, byte) in msg.iter_mut().take(95).zip(text) {
+        *dst = byte;
     }
     msg
 }
@@ -89,39 +99,51 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
     }
     // uBPF copies the patched program. Never mutate the caller's bytecode.
     let bytes = len as usize;
-    let buf = malloc(bytes);
-    if buf.is_null() {
-        message(error, c"Unable to allocate bytecode");
-        return -1;
-    }
+    let mut scratch = MaybeUninit::<[Insn; 4096]>::uninit();
+    let large = bytes > size_of_val(&scratch);
+    let buf = if large {
+        let buf = malloc(bytes);
+        if buf.is_null() {
+            message(error, c"Unable to allocate bytecode");
+            return -1;
+        }
+        buf
+    } else {
+        scratch.as_mut_ptr().cast()
+    };
+    // The copy initializes every field of the aligned instruction prefix.
     ptr::copy_nonoverlapping(code, buf.cast(), bytes);
     let words = core::slice::from_raw_parts_mut(buf.cast::<Insn>(), bytes / 8);
     let rc = match helpers.patch(words) {
-        Ok(()) => ubpf_load(vm, buf, len, error),
-        Err((pc, reason)) => {
-            let msg = diagnostic(reason, pc);
-            *error = super::strdup(msg.as_ptr().cast());
+        Ok(()) => with_error(error, |e| ubpf_load(vm, buf, len, e)),
+        Err(reason) => {
+            if !error.is_null() {
+                let msg = diagnostic(reason);
+                message(error, CStr::from_ptr(msg.as_ptr().cast()));
+            }
             -22 // EINVAL
         }
     };
-    free(buf);
+    if large {
+        free(buf);
+    }
     rc
 }
 
-pub unsafe fn compile(vm: Ptr, error: Error) -> Jit {
+pub unsafe fn compile(vm: Ptr, error: &mut *mut c_char) -> Jit {
     let mut size = 64 * 1024;
     loop {
         ubpf_set_jit_code_size(vm, size);
         let jit = ubpf_compile(vm, error);
-        if jit.is_some()
-            || size >= 4 * 1024 * 1024
-            || (*error).is_null()
-            || CStr::from_ptr(*error) != c"Target buffer too small"
-        {
+        if jit.is_some() || size >= 4 * 1024 * 1024 {
             return jit;
         }
-        free((*error).cast());
+        let reason = NonNull::new(*error)?;
+        if CStr::from_ptr(reason.as_ptr()) != c"Target buffer too small" {
+            return None;
+        }
         *error = null_mut();
+        free(reason.as_ptr().cast());
         size *= 2;
     }
 }

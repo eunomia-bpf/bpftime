@@ -26,6 +26,8 @@ use ubpf::*;
 type Ptr = *mut c_void;
 type Error = *mut *mut c_char;
 type Jit = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+#[cfg(feature = "llvm")]
+type Exec = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 type Resolve = Option<extern "C" fn(u32) -> u64>;
 
 #[repr(C)]
@@ -46,7 +48,7 @@ struct Llvm {
     register: unsafe extern "C" fn(Ptr, u32, *const c_char, Ptr) -> i32,
     load: unsafe extern "C" fn(Ptr, *const u8, u32, Error) -> i32,
     unload: unsafe extern "C" fn(Ptr),
-    exec: unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32,
+    exec: Exec,
     compile: unsafe extern "C" fn(Ptr, Error) -> Jit,
     set_lddw: unsafe extern "C" fn(Ptr, Lddw),
     load_aot: unsafe extern "C" fn(Ptr, *const u8, usize) -> Jit,
@@ -99,11 +101,16 @@ mod registry {
 }
 use registry::Backend;
 
+// Keep dispatch data together ahead of the cold helper table.
+#[repr(C)]
 struct Vm {
     raw: Ptr,
+    #[cfg(feature = "llvm")]
+    exec: Exec,
     backend: Backend,
 }
 
+// Only an explicit char ** request requires a caller-owned, freeable copy.
 unsafe fn message(out: Error, reason: &CStr) {
     if !out.is_null() {
         *out = strdup(reason.as_ptr());
@@ -111,7 +118,7 @@ unsafe fn message(out: Error, reason: &CStr) {
 }
 
 // Both backends return malloc-owned diagnostics. Transfer only on failure.
-unsafe fn with_error<T>(out: Error, call: impl FnOnce(Error) -> T) -> T {
+unsafe fn with_error<T>(out: Error, call: impl FnOnce(&mut *mut c_char) -> T) -> T {
     let mut err = null_mut::<c_char>();
     let result = call(&mut err);
     if !err.is_null() {
@@ -150,7 +157,16 @@ unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
         free(vm.cast());
         return null_mut();
     }
-    vm.write(Vm { raw, backend });
+    vm.write(Vm {
+        raw,
+        #[cfg(feature = "llvm")]
+        exec: match &backend {
+            #[cfg(feature = "ubpf")]
+            Backend::Ubpf(_) => ubpf_exec,
+            Backend::Llvm(ops) => ops.exec,
+        },
+        backend,
+    });
     vm
 }
 
@@ -195,12 +211,12 @@ unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Er
         message(error, c"Null bytecode");
         return -1;
     }
-    with_error(error, |e| match &v.backend {
+    match &v.backend {
         #[cfg(feature = "ubpf")]
-        Backend::Ubpf(h) => load(v.raw, h, code, len, e),
+        Backend::Ubpf(h) => load(v.raw, h, code, len, error),
         #[cfg(feature = "llvm")]
-        Backend::Llvm(ops) => (ops.load)(v.raw, code, len, e),
-    })
+        Backend::Llvm(ops) => with_error(error, |e| (ops.load)(v.raw, code, len, e)),
+    }
 }
 
 #[no_mangle]
@@ -220,12 +236,11 @@ unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u6
     if out.is_null() {
         return -1;
     }
-    match &v.backend {
-        #[cfg(feature = "ubpf")]
-        Backend::Ubpf(_) => ubpf_exec(v.raw, mem, len, out),
-        #[cfg(feature = "llvm")]
-        Backend::Llvm(ops) => (ops.exec)(v.raw, mem, len, out),
-    }
+    #[cfg(feature = "llvm")]
+    let exec = v.exec;
+    #[cfg(not(feature = "llvm"))]
+    let exec = ubpf_exec;
+    exec(v.raw, mem, len, out)
 }
 
 #[no_mangle]
@@ -274,6 +289,7 @@ unsafe extern "C" fn bpftime_llvm_instance(vm: *const Vm) -> Ptr {
         Some(Vm {
             raw,
             backend: Backend::Llvm(_),
+            ..
         }) => *raw,
         _ => null_mut(),
     }
@@ -287,6 +303,7 @@ unsafe extern "C" fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usiz
     if let Some(Vm {
         raw,
         backend: Backend::Llvm(ops),
+        ..
     }) = vm.as_ref()
     {
         if !buf.is_null() {
@@ -305,7 +322,7 @@ macro_rules! ubpf_only {
         #[no_mangle]
         unsafe extern "C" fn $name(vm: *mut Vm, $($arg: $ty),*) -> $ret {
             #[cfg(feature = "ubpf")]
-            if let Some(Vm { raw, backend: Backend::Ubpf(_) }) = vm.as_ref() {
+            if let Some(Vm { raw, backend: Backend::Ubpf(_), .. }) = vm.as_ref() {
                 return $call(*raw, $($pass),*);
             }
             #[cfg(not(feature = "ubpf"))]

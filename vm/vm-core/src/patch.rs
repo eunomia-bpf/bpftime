@@ -2,7 +2,13 @@
 #![forbid(unsafe_code)]
 
 use super::Lddw;
-use core::ffi::CStr;
+use PatchError::*;
+
+#[derive(Debug, PartialEq)]
+pub enum PatchError {
+    Invalid(usize, &'static str),
+    MissingHelper(usize, u32),
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -41,7 +47,7 @@ impl Helpers {
         Some(self.count as u32)
     }
 
-    pub fn patch(&self, code: &mut [Insn]) -> Result<(), (usize, &'static CStr)> {
+    pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
             let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
@@ -50,38 +56,35 @@ impl Helpers {
                 // Local calls contain signed relative offsets, not helper IDs.
                 (0x85, 0) => {
                     if insn.imm < 0 {
-                        return Err((pc, c"invalid call immediate"));
+                        return Err(Invalid(pc, "invalid call immediate"));
                     }
                     let id = insn.imm as u32;
-                    let slot = self.ids.iter().position(|&item| item == Some(id)).ok_or((
-                        pc,
-                        if insn.imm >= 64 {
-                            c"invalid call immediate"
-                        } else {
-                            c"call to nonexistent function"
-                        },
-                    ))?;
+                    let slot = self
+                        .ids
+                        .iter()
+                        .position(|&item| item == Some(id))
+                        .ok_or(MissingHelper(pc, id))?;
                     insn.imm = slot as i32 + 1;
                 }
                 (0x18, _) => {
-                    let (_, hi) = words.next().ok_or((pc, c"truncated lddw"))?;
+                    let (_, hi) = words.next().ok_or(Invalid(pc, "truncated lddw"))?;
                     let id = insn.imm as u32;
                     let h = &self.lddw;
                     let value = match src {
                         0 => continue, // Both immediate halves are already in place.
                         1 | 2 | 5 | 6 => {
                             let map = if src <= 2 { h.fd } else { h.idx };
-                            let resolve = map.ok_or((pc, c"missing lddw map resolver"))?;
+                            let resolve = map.ok_or(Invalid(pc, "missing lddw map resolver"))?;
                             if src == 1 || src == 5 {
                                 resolve(id)
                             } else {
-                                let val = h.val.ok_or((pc, c"missing lddw map_val"))?;
+                                let val = h.val.ok_or(Invalid(pc, "missing lddw map_val"))?;
                                 val(resolve(id)).wrapping_add_signed(hi.imm as i64)
                             }
                         }
-                        3 => h.var.ok_or((pc, c"missing lddw var_addr"))?(id),
-                        4 => h.code.ok_or((pc, c"missing lddw code_addr"))?(id),
-                        _ => return Err((pc, c"unsupported lddw src_reg")),
+                        3 => h.var.ok_or(Invalid(pc, "missing lddw var_addr"))?(id),
+                        4 => h.code.ok_or(Invalid(pc, "missing lddw code_addr"))?(id),
+                        _ => return Err(Invalid(pc, "unsupported lddw src_reg")),
                     };
                     insn.regs &= !(15 << shift);
                     insn.imm = value as i32;
@@ -117,7 +120,10 @@ mod tests {
             imm: -1,
             ..Insn::default()
         }];
-        assert_eq!(h.patch(&mut call), Err((0, c"invalid call immediate")));
+        assert_eq!(
+            h.patch(&mut call),
+            Err(Invalid(0, "invalid call immediate"))
+        );
     }
 
     #[test]
