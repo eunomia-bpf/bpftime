@@ -93,8 +93,3 @@ pub(crate) unsafe fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mu
     };
     m.slot(slot)
 }
-pub(crate) unsafe fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 {
-    h.as_ref()
-        .filter(|m| !m.state.is_null())
-        .map_or(0, |m| load64(m.state) >> 32)
-}

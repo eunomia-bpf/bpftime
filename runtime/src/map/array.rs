@@ -217,13 +217,23 @@ pub(crate) unsafe fn fd_lookup(
 ) -> *mut u8 {
     // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
     if kind == 4 {
-        let index = read_key(key);
-        let slot = i32_slot(data, max_entries, index as i64);
-        return if slot.is_null() {
-            null_mut()
+        let slot = i32_slot(data, max_entries, read_key(key) as i64);
+        if slot.is_null() {
+            return null_mut();
+        }
+        let v = if (slot as usize) % 4 == 0 {
+            crate::sys::load32(slot.cast()) as i32
         } else {
-            (slot.read_unaligned() as isize as usize) as *mut u8
+            slot.read_unaligned()
         };
+        if !fd_scratch.is_null() {
+            if v == 0 {
+                return null_mut();
+            }
+            fd_scratch.write_unaligned(v);
+            return fd_scratch.cast();
+        }
+        return (v as isize as usize) as *mut u8;
     }
     // Four-byte fd/id slots: PERF_EVENT (2), PROG_ARRAY (3), MAP_OF_MAPS (4).
     let slot = i32_slot(data, max_entries, read_key(key) as i32 as i64);
