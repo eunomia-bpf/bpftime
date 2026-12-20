@@ -399,8 +399,9 @@ static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 static __attribute__((noinline)) uint64_t comm_fallback(uint64_t buf,
 							size_t size)
 {
-	char path[sizeof(comm_path)];
-	return copy_comm(buf, size, bpftime_rs_read_comm(path, sizeof(path)));
+	char comm[32]{};
+	return copy_comm(buf, size,
+			 bpftime_rs_read_task_comm(comm, sizeof(comm)));
 }
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
