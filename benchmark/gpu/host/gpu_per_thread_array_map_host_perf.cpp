@@ -1,3 +1,4 @@
+#include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include <cuda.h>
 #include <chrono>
