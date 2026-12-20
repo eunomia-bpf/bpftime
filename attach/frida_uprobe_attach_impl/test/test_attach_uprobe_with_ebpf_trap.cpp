@@ -220,14 +220,13 @@ TEST_CASE("uBPF x86 non-r0 fetch atomic remains eligible for trap JIT")
 
 TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 {
-	using namespace boost::interprocess;
 	for (int helper : { 6, 67, 173 }) {
 		CAPTURE(helper);
-		const std::string name = "bpftime_trap_admission_" + std::to_string(getpid());
-		::shm_remove remover{ std::string(name) };
-		managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+		test_managed_shm fixture("bpftime_trap_admission", 1 << 20);
+		auto &segment = fixture.shm;
 		REQUIRE(segment.get_segment_manager() != nullptr);
-		auto *manager = segment.construct<handler_manager>("manager")(segment, 8);
+		auto *manager = shm_construct<handler_manager>(
+			segment, "manager", segment, 8);
 		REQUIRE(manager != nullptr);
 		ebpf_inst code[] = {
 			{ .code = 0x85, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = helper },
