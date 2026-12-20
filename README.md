@@ -187,8 +187,8 @@ Thanks for sponsors and discussions help building this project: [PLCT Lab](https
 <p align="center">
   <a href="https://www.vultr.com/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="images/vultr-white.png">
-      <img src="images/vultr-black.svg" alt="Vultr" width="200">
+      <source media="(prefers-color-scheme: dark)" srcset=".github/images/vultr-white.png">
+      <img src=".github/images/vultr-black.svg" alt="Vultr" width="200">
     </picture>
   </a>
   <br>
