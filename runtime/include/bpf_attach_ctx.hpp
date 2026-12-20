@@ -9,7 +9,6 @@
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -74,9 +73,8 @@ class bpf_attach_ctx {
 		Backend *backend = nullptr;
 		bpftime_prog *prog = nullptr;
 		std::optional<uint64_t> cookie;
-		static constexpr unsigned closing = 1U << 31;
-		std::atomic<unsigned> active{ 0 };
-		static int run(void *, void *, size_t, uint64_t *);
+		static int run(void *, void *, size_t, uint64_t *) noexcept;
+		static int run_signal(void *, void *, size_t, uint64_t *) noexcept;
 	};
 	using Links = std::map<int, Link>;
 
@@ -117,6 +115,11 @@ class bpf_attach_ctx {
 	std::optional<Impl *> get_attach_impl_by_attach_type(int type);
 	int register_ops(std::span<const int> types,
 			 const bpftime_attach_ops &ops, void *self) noexcept;
+	static std::optional<uint64_t> current_cookie() noexcept
+	{
+		auto *link = current_link();
+		return link ? link->cookie : std::nullopt;
+	}
 	static int generate_stack(attach::stack_walk_data &walk) noexcept;
 	int destroy_all();
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
@@ -137,16 +140,17 @@ class bpf_attach_ctx {
 	// owned by the GPU attach backend under attach/nv_attach_impl.
 	void *gpu_attach_state = nullptr;
 
+	// Backend owners must outlive links, events and programs.
 	AttachRegistry registry{};
 	std::array<Backend, std::extent_v<decltype(AttachRegistry::types)>>
 		backends;
 	size_t backend_count = 0;
 	int add_backend(std::span<const int> types, Backend backend) noexcept;
 	Backend *backend_for(int type);
-#if defined(__linux__) && !defined(__CUDACC__)
-	__attribute__((tls_model("initial-exec")))
-#endif
-	inline static thread_local Backend *current_backend = nullptr;
+	static const Link *current_link() noexcept
+	{
+		return static_cast<const Link *>(bpftime_rs_current_link());
+	}
 
 	// Link addresses remain stable until the source revokes callback entry.
 	std::map<int, std::unique_ptr<bpftime_prog>> programs;

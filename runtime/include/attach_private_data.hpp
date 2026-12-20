@@ -10,7 +10,7 @@ namespace attach
 {
 // A base class for all attach-independent private data
 struct attach_private_data {
-	virtual ~attach_private_data(){};
+	virtual ~attach_private_data() {};
 	// Initialize this private data structure from a string.
 	// This function should be implemented by things like
 	// `uprobe_attach_private_data` or `syscall_attach_private_data` or

@@ -169,20 +169,15 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 
 bpf_attach_ctx::~bpf_attach_ctx()
 {
-	// Unlike the retryable C API, a destructor cannot return -EBUSY.
-	// Close entry before draining. Keep the nodes alive through backend
-	// destruction even if the source cannot detach an individual hook.
-	for (auto &[id, link] : links)
-		link.active.fetch_or(Link::closing, std::memory_order_acq_rel);
-	for (auto &[id, link] : links) {
-		auto &active = link.active;
-		for (auto n = active.load(std::memory_order_acquire);
-		     n != Link::closing;
-		     n = active.load(std::memory_order_acquire))
-			active.wait(n, std::memory_order_relaxed);
-		auto &backend = *link.backend;
-		backend.ops.detach_by_id(backend.self, link.id);
+	// Direct C++ destruction cannot return a detach error. Keep failed
+	// links and their programs alive until backend cleanup quiesces them.
+	{
+		std::lock_guard lock(ctx_mutex);
+		for (auto it = links.begin(); it != links.end();)
+			(void)detach(it++);
 	}
+	for (auto &[id, link] : links)
+		link.backend->impl.reset();
 	if (gpu_attach_state) {
 		// Stop the watcher before destroying its mailbox.
 		bpftime_gpu_stop_watcher(gpu_attach_state);
@@ -193,7 +188,6 @@ bpf_attach_ctx::~bpf_attach_ctx()
 		auto &backend = backends[i];
 		if (backend.ops.destroy)
 			backend.ops.destroy(backend.self);
-		backend.impl.reset();
 	}
 }
 
@@ -267,7 +261,7 @@ int bpf_attach_ctx::load_program(int id, const bpf_prog_handler &handler,
 				});
 		} else if (auto add = backend.ops.register_custom_helpers) {
 			auto reg = [](void *ctx, unsigned id, const char *name,
-				      bpftime_attach_helper_fn fn) {
+				      bpftime_attach_helper_fn fn) noexcept {
 				if (!fn || !name)
 					return -EINVAL;
 				return static_cast<bpftime_prog *>(ctx)
@@ -390,7 +384,7 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 		}
 		return record_gpu_link(ops.create_attach_with_ebpf_callback(
 			backend->self,
-			[](void *, void *, size_t, uint64_t *) { return 0; },
+			[](void *, void *, size_t, uint64_t *) noexcept { return 0; },
 			nullptr, legacy, attach_type));
 	}
 #elif defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -411,9 +405,11 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 	if (legacy && bpftime_gpu_is_nv_attach_private_data(legacy))
 		return -1;
 #endif
+	auto run = Link::run;
 	if (ops.runs_in_signal_context) {
 		if (int err = prog->prepare_for_signal_execution(); err < 0)
 			return err;
+		run = Link::run_signal;
 	}
 	// A map node stays at a stable address until successful detach.
 	auto &link = links[id];
@@ -421,7 +417,7 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 	link.prog = prog;
 	link.cookie = handler.attach_cookie;
 	int attach_id = ops.create_attach_with_ebpf_callback(
-		backend->self, Link::run, &link, priv_data.get(), attach_type);
+		backend->self, run, &link, priv_data.get(), attach_type);
 	if (attach_id < 0) {
 		links.erase(id);
 		return attach_id;
@@ -508,18 +504,13 @@ int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 int bpf_attach_ctx::detach(Links::iterator link)
 {
 	auto &entry = link->second;
-	// Only an idle link can be closed. After this CAS, racing callbacks
-	// fail admission until the source revokes entry or detach rolls back.
-	unsigned idle = 0;
-	if (!entry.active.compare_exchange_strong(idle, Link::closing,
-						  std::memory_order_acq_rel))
-		return -EBUSY;
 	auto *backend = entry.backend;
+	// Legacy sources may allow self-detach from inside their callback.
+	if (backend->impl && current_link() == &entry)
+		return -EBUSY;
 	if (int err = backend->ops.detach_by_id(backend->self, entry.id);
-	    err < 0) {
-		entry.active.store(0, std::memory_order_release);
+	    err < 0)
 		return err;
-	}
 	links.erase(link);
 	return 0;
 }
