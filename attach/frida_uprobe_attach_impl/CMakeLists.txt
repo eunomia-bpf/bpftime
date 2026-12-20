@@ -4,6 +4,7 @@ add_library(
     ${uprobe_sources}
     src/frida_uprobe_attach_impl.cpp
     src/frida_internal_attach_entry.cpp
+    src/frida_entry.c
     src/frida_attach_utils.c
     src/frida_register_conversion.c
 )
