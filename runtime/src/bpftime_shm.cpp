@@ -372,8 +372,7 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 {
 	if (auto *sw = global_shm().try_get_software_perf_data(fd))
 		return sw->output_data(buf, sz);
-	errno = bpftime_is_perf_event_fd(fd) ? ENOTSUP : EINVAL;
-	return -1;
+	return bpftime_is_perf_event_fd(fd) ? -ENOTSUP : -EINVAL;
 }
 
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)

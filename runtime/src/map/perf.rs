@@ -55,16 +55,6 @@ pub(crate) fn lost(size: u16, lost: u64) -> PerfSampleLost {
     }
 }
 
-/// A live mapping cannot grow or relocate under its consumers. Smaller
-/// requests reuse the full ring, even if the requested length is not aligned.
-pub(crate) fn valid_mapping(page: usize, requested: usize, mapped: usize) -> bool {
-    if mapped > page {
-        requested <= mapped
-    } else {
-        requested.saturating_sub(page).is_power_of_two()
-    }
-}
-
 /// The producer holds the write lock, but competing producers can still
 /// report contention. Subtract only the losses we successfully published.
 pub(crate) fn flush_lost(lost: &AtomicU64, report: impl FnOnce(u64) -> i32) {

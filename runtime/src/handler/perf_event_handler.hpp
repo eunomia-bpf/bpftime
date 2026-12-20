@@ -16,6 +16,7 @@
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include <variant>
+#include <unistd.h>
 
 namespace bpftime
 {
@@ -40,13 +41,19 @@ struct software_perf_event_buffer {
 	shm_offset_ptr<uint8_t> buf_ptr;
 	size_t buf_size = 0;
 
-	software_perf_event_buffer(int pagesize, segment_manager *manager);
-	~software_perf_event_buffer();
+	software_perf_event_buffer(int page, segment_manager *manager)
+		: pagesize(page), seg_mgr(manager)
+	{
+	}
+	~software_perf_event_buffer()
+	{
+		if (buf_ptr)
+			seg_mgr->deallocate(buf_ptr.get());
+	}
 	software_perf_event_buffer(const software_perf_event_buffer &) = delete;
 	software_perf_event_buffer &
 	operator=(const software_perf_event_buffer &) = delete;
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
-	// Rust owns the ring protocol. Only mapping and geometry live here.
 	perf_event_mmap_page &get_header_ref() const
 	{
 		return *reinterpret_cast<perf_event_mmap_page *>(buf_ptr.get());
@@ -59,28 +66,26 @@ struct software_perf_event_buffer {
 
 struct software_perf_event_data {
 	int cpu;
-	// Field `config` of perf_event_attr
 	int64_t config;
-	// Field `sample_type` of perf_event_attr
 	int32_t sample_type;
-	// Sampling configuration from perf_event_attr (period in ns or
-	// frequency in Hz)
+	// Period in ns or frequency in Hz.
 	uint64_t sample_period_or_freq = 0;
 	bool is_freq = false;
 	int target_pid = -1;
-	int pagesize;
+	int pagesize = getpagesize();
 	software_perf_event_buffer consumer_buffer;
-	// Published once with release semantics after buf_ptr is allocated;
-	// once true, the ring never relocates, so has_data()/mmap_size() and
-	// post-init ensure_mmap_buffer() are completely lock-free.
+	// Once published, the mapping never moves.
 	std::atomic<bool> buffer_ready{ false };
 	// Contending producers increment this shared AtomicU64 lock-free.
 	alignas(std::atomic<uint64_t>) mutable uint64_t lost_records = 0;
-	// Self-healing lock serializing first-time ring allocation and
-	// concurrent producer appends.
+	// Serializes first allocation and producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
 	software_perf_event_data(int cpu, int64_t config, int32_t sample_type,
-				 managed_shared_memory &memory);
+				 managed_shared_memory &memory)
+		: cpu(cpu), config(config), sample_type(sample_type),
+		  consumer_buffer(pagesize, memory.get_segment_manager())
+	{
+	}
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const
@@ -113,8 +118,6 @@ struct kprobe_perf_event_data {
 };
 struct tracepoint_perf_event_data {
 	int pid;
-	// Tracepoint id at /sys/kernel/tracing/events/syscalls/*/id, used to
-	// indicate which syscall to trace
 	int32_t tracepoint_id = -1;
 };
 
@@ -124,14 +127,13 @@ struct custom_perf_event_data {
 	int32_t long_name_idx = -1;
 };
 
+using software_events = shm_array<software_perf_event_data>;
 using perf_event_data_variant =
 	std::variant<uprobe_perf_event_data, tracepoint_perf_event_data,
-		     shm_array<software_perf_event_data>,
-		     custom_perf_event_data, kprobe_perf_event_data>;
+		     software_events, custom_perf_event_data,
+		     kprobe_perf_event_data>;
 
-// perf event handler
 struct bpf_perf_event_handler {
-	// It's an integer, since we can have custom perf event types
 	int type;
 	mutable bool enabled = false;
 	bool is_enabled() const noexcept
@@ -144,33 +146,23 @@ struct bpf_perf_event_handler {
 	}
 
 	perf_event_data_variant data;
-	software_perf_event_data *try_get_software_perf_data() const;
+	software_perf_event_data *try_get_software_perf_data() const
+	{
+		auto *events = std::get_if<software_events>(&data);
+		return events ? events->get() : nullptr;
+	}
 
-	// attach to replace or filter self define types
-	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,
-			       const char *module_name,
-			       managed_shared_memory &mem,
-			       bool default_enabled = false,
-			       size_t ref_ctr_off = 0);
-
-	// create uprobe/uretprobe  with new perf event attr
-	bpf_perf_event_handler(bool is_retprobe, uint64_t offset, int pid,
-			       const char *module_name, size_t ref_ctr_off,
-			       managed_shared_memory &mem);
-
-	// create kprobe/kretprobe
-	bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
-			       const char *func_name, size_t ref_ctr_off,
-			       int long_name_idx = -1);
-	// create tracepoint
-	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
-			       managed_shared_memory &);
-	// create software perf event
+	bpf_perf_event_handler(bpf_event_type, uint64_t offset, int pid,
+			       const char *, managed_shared_memory &,
+			       bool active = false, size_t ref_ctr_off = 0);
+	bpf_perf_event_handler(bool ret, uint64_t offset, int pid, const char *,
+			       size_t ref_ctr_off, managed_shared_memory &);
+	bpf_perf_event_handler(bool ret, uint64_t addr, const char *,
+			       size_t ref_ctr_off, int slot = -1);
+	bpf_perf_event_handler(int pid, int32_t id, managed_shared_memory &);
 	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
-			       managed_shared_memory &mem);
-	// Create custom type perf event
-	bpf_perf_event_handler(int type, const char *attach_arg,
-			       int long_name_idx = -1);
+			       managed_shared_memory &);
+	bpf_perf_event_handler(int type, const char *arg, int slot = -1);
 };
 
 } // namespace bpftime
