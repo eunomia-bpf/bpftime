@@ -4,39 +4,36 @@ use core::ffi::{c_char, CStr};
 fn bytes(s: *const c_char) -> &'static [u8] {
     if s.is_null() { &[] } else { unsafe { CStr::from_ptr(s) }.to_bytes() }
 }
-fn match_token(name: &[u8], token: &[u8]) -> bool {
-    let mut start = 0;
-    let mut end = token.len();
-    while matches!(token.get(start), Some(b' ' | b'\t')) { start += 1; }
-    while end > start && matches!(token.get(end - 1), Some(b' ' | b'\t')) { end -= 1; }
-    name.iter().eq(token.iter().skip(start).take(end - start))
-}
-
-#[no_mangle] pub extern "C" fn bpftime_agent_process_name_in_list(name: *const c_char, list: *const c_char) -> bool {
-    let name = bytes(name);
-    if name.is_empty() || list.is_null() { return false; }
-    bytes(list).split(|c| *c == b',').any(|token| match_token(name, token))
-}
-
-#[no_mangle] pub extern "C" fn bpftime_agent_strip_deleted_marker(buf: *mut c_char) {
-    const MARK: &[u8] = b" (deleted)";
-    if buf.is_null() { return; }
-    let len = bytes(buf).len();
-    if len >= MARK.len() {
-        let prefix = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
-        if prefix.get(len - MARK.len()..).is_some_and(|tail| tail == MARK) {
-            unsafe { *buf.add(len - MARK.len()) = 0; }
-        }
+mod admission {
+    #![forbid(unsafe_code)]
+    pub fn name_in_list(name: &[u8], list: &[u8]) -> bool {
+        !name.is_empty() && list.split(|c| *c == b',').any(|token| {
+            let mut start = 0;
+            let mut end = token.len();
+            while matches!(token.get(start), Some(b' ' | b'\t')) { start += 1; }
+            while end > start && matches!(token.get(end - 1), Some(b' ' | b'\t')) { end -= 1; }
+            name.iter().eq(token.iter().skip(start).take(end - start))
+        })
+    }
+    pub fn skips(deny: &[u8], allow: &[u8], argv0: &[u8], exe: &[u8]) -> bool {
+        name_in_list(argv0, deny) || name_in_list(exe, deny) ||
+            (!allow.is_empty() && !name_in_list(argv0, allow) && !name_in_list(exe, allow))
+    }
+    pub fn deleted_marker_start(path: &[u8]) -> Option<usize> {
+        path.strip_suffix(b" (deleted)").map(|prefix| prefix.len())
     }
 }
 
+#[no_mangle] pub extern "C" fn bpftime_agent_process_name_in_list(name: *const c_char, list: *const c_char) -> bool {
+    admission::name_in_list(bytes(name), bytes(list))
+}
+#[no_mangle] pub extern "C" fn bpftime_agent_strip_deleted_marker(buf: *mut c_char) {
+    if let Some(at) = admission::deleted_marker_start(bytes(buf)) { unsafe { *buf.add(at) = 0; } }
+}
 #[no_mangle] pub extern "C" fn bpftime_agent_process_filter_skips(
     deny: *const c_char, allow: *const c_char, argv0: *const c_char, exe: *const c_char,
 ) -> bool {
-    let denied = bpftime_agent_process_name_in_list(argv0, deny) || bpftime_agent_process_name_in_list(exe, deny);
-    if !deny.is_null() && !bytes(deny).is_empty() && denied { return true; }
-    !allow.is_null() && !bytes(allow).is_empty() &&
-        !bpftime_agent_process_name_in_list(argv0, allow) && !bpftime_agent_process_name_in_list(exe, allow)
+    admission::skips(bytes(deny), bytes(allow), bytes(argv0), bytes(exe))
 }
 
 #[cfg(target_os = "linux")]
