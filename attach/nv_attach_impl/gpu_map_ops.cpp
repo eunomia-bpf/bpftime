@@ -40,7 +40,7 @@ const bpf_map_handler &handler_of(int id)
 			id));
 }
 
-boost::interprocess::managed_shared_memory &segment_of()
+bpftime::managed_shared_memory &segment_of()
 {
 	return shm_holder.global_shared_memory.get_managed_segment();
 }
@@ -138,8 +138,7 @@ template <typename T, typename... Args>
 int make_gpu_impl(const bpf_map_handler &handler, Args &&...args)
 {
 	auto &memory = segment_of();
-	auto *impl = shm_construct<T>(memory,
-				      boost::interprocess::anonymous_instance,
+	auto *impl = shm_construct<T>(memory, bpftime::anonymous_instance,
 				      std::forward<Args>(args)...);
 	if constexpr (requires(T *p) { p->get_gpu_mem_buffer(); }) {
 		if (impl->get_gpu_mem_buffer() == 0) {
@@ -172,12 +171,11 @@ int alloc_gpu_ringbuf(int id, const char *, bpf_map_attr attr)
 	for (;;) {
 		try {
 			auto *impl = shm_construct<nv_gpu_ringbuf_map_impl>(
-				memory, boost::interprocess::anonymous_instance,
-				memory, attr.value_size, attr.max_ents,
-				thread_count);
+				memory, bpftime::anonymous_instance, memory,
+				attr.value_size, attr.max_ents, thread_count);
 			handler.install_external_map_impl(impl, memory);
 			break;
-		} catch (const boost::interprocess::bad_alloc &) {
+		} catch (const std::bad_alloc &) {
 			if (thread_count <= 1) {
 				shm_holder.global_shared_memory.set_enable_mock(
 					true);

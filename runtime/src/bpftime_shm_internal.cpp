@@ -79,8 +79,7 @@ extern "C" bool bpftime_global_shm_is_initialized()
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
-	if (boost::interprocess::shared_memory_object::remove(
-		    get_global_shm_name()) != false) {
+	if (managed_shared_memory::remove(get_global_shm_name()) != false) {
 		SPDLOG_INFO("Global shm removed");
 	}
 }
@@ -694,7 +693,7 @@ bool bpftime_shm::is_exist_fake_fd(int fd) const
 	return manager && manager->is_allocated(fd);
 }
 
-void bpftime_shm::init_async_tail_call(bool find_or_create)
+void bpftime_shm::init_async_tail_call()
 {
 	const auto &cfg = get_runtime_config();
 	if (!vcpu_locks || cfg.async_tail_call_rules[0] == '\0')
@@ -709,17 +708,10 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 				      bpftime_async_tail_call_ring::MAX_CAPACITY))
 		cap <<= 1;
 	async_tail_call_ring =
-		find_or_create ?
-			shm_find_or_construct<bpftime_async_tail_call_ring>(
-				segment, "bpftime_async_tail_call_ring_v2",
-				segment, vcpu_locks->ncpu, cap,
-				cfg.async_tail_call_stack_size,
-				cfg.async_tail_call_rules) :
-			shm_construct<bpftime_async_tail_call_ring>(
-				segment, "bpftime_async_tail_call_ring_v2",
-				segment, vcpu_locks->ncpu, cap,
-				cfg.async_tail_call_stack_size,
-				cfg.async_tail_call_rules);
+		shm_find_or_construct<bpftime_async_tail_call_ring>(
+			segment, "bpftime_async_tail_call_ring_v2", segment,
+			vcpu_locks->ncpu, cap, cfg.async_tail_call_stack_size,
+			cfg.async_tail_call_rules);
 	SPDLOG_INFO("Async exec enabled: rules='{}' ({}), queue={}, stack={}B, real_ncpu={}",
 		    cfg.async_tail_call_rules, async_tail_call_ring->rule_count,
 		    async_tail_call_ring->capacity,
@@ -840,139 +832,46 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
 	bpftime_set_probe_read_window_config(config);
-	if (type == shm_open_type::SHM_OPEN_ONLY) {
-		SPDLOG_DEBUG("start: bpftime_shm for client setup");
-		// open the shm
-		segment = boost::interprocess::managed_shared_memory(
-			boost::interprocess::open_only, shm_name);
-		// The syscall server constructs these named objects once under
-		// exclusive shm_lifecycle_lock, and the agent opens the segment
-		// only under LOCK_SH | LOCK_NB, so for the agent the named index
-		// is static. find_no_lock reads it without Boost's non-robust
-		// segment_manager mutex.
-		auto *seg_mgr = segment.get_segment_manager();
-		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
-					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
-				  .first;
-		if (!manager || !manager->abi_valid()) {
-			SPDLOG_ERROR("incompatible shm layout, failing open");
-			manager = nullptr;
-			return;
-		}
-		runtime_config =
-			seg_mgr->find_no_lock<struct runtime_config>(
-				       bpftime::DEFAULT_AGENT_CONFIG_NAME)
-				.first;
-		injected_pids =
-			seg_mgr->find_no_lock<alive_agent_pids>(
-				       bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME)
-				.first;
-		alive_syscall_server_pids =
-			seg_mgr->find_no_lock<alive_syscall_server_pid_set>(
-				       bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME)
-				.first;
-		if (injected_pids == nullptr ||
-		    alive_syscall_server_pids == nullptr) {
-			SPDLOG_WARN(
-				"PID bookkeeping objects missing from shared memory; "
-				"the segment likely uses an incompatible older layout, "
-				"so alive-PID tracking is disabled for this process");
-		}
-		epoch_state = seg_mgr->find_no_lock<bpftime_global_epoch_state>(
-					     "bpftime_global_epoch_state")
-				      .first;
-		vcpu_locks = seg_mgr->find_no_lock<bpftime_vcpu_locks>(
-					    "bpftime_vcpu_locks")
-				     .first;
-		if (vcpu_locks == nullptr) {
-			SPDLOG_WARN(
-				"vCPU slots missing from shared memory; the segment "
-				"likely uses an older layout, so BPF programs see "
-				"the real CPU");
-		}
-		async_tail_call_ring =
-			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
-				       "bpftime_async_tail_call_ring_v2")
-				.first;
-		SPDLOG_DEBUG("done: bpftime_shm for client setup");
-	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
-		   type == shm_open_type::SHM_CREATE_ONLY) {
-		SPDLOG_DEBUG(
-			"start: bpftime_shm for create or open setup for memory size {}",
-			memory_size);
-		if (type == shm_open_type::SHM_CREATE_ONLY) {
-			segment = boost::interprocess::managed_shared_memory(
-				boost::interprocess::create_only, shm_name,
-				memory_size << 20);
-		} else {
-			segment = boost::interprocess::managed_shared_memory(
-				boost::interprocess::open_or_create, shm_name,
-				memory_size << 20);
-		}
+	if (type == shm_open_type::SHM_NO_CREATE)
+		return;
+	if (type == shm_open_type::SHM_REMOVE_AND_CREATE)
+		managed_shared_memory::remove(shm_name);
+	const bool client = type == shm_open_type::SHM_OPEN_ONLY;
+	segment = managed_shared_memory(
+		client					  ? open_only :
+		type == shm_open_type::SHM_CREATE_OR_OPEN ? open_or_create :
+							    create_only,
+		shm_name, memory_size << 20);
 
-		manager = shm_find_or_construct<bpftime::handler_manager>(
-			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
-			max_fd_count);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
-
-		runtime_config = shm_find_or_construct<struct runtime_config>(
-			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
-
-		injected_pids = shm_find_or_construct<alive_agent_pids>(
-			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
-		alive_syscall_server_pids =
-			shm_find_or_construct<alive_syscall_server_pid_set>(
-				segment,
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
-		epoch_state =
-			shm_find_or_construct<bpftime_global_epoch_state>(
-				segment, "bpftime_global_epoch_state");
-		vcpu_locks = shm_find_or_construct<bpftime_vcpu_locks>(
-			segment, "bpftime_vcpu_locks");
-		init_async_tail_call(true);
-		SPDLOG_DEBUG("done: bpftime_shm for open_or_create setup");
-	} else if (type == shm_open_type::SHM_REMOVE_AND_CREATE) {
-		SPDLOG_DEBUG(
-			"start: bpftime_shm for server setup for memory size {}",
-			memory_size);
-		boost::interprocess::shared_memory_object::remove(shm_name);
-		// create the shm
-		SPDLOG_DEBUG(
-			"done: bpftime_shm for server setup: remove installed segment");
-		segment = boost::interprocess::managed_shared_memory(
-			boost::interprocess::create_only,
-			// Allocate 20M bytes of memory by default
-			shm_name, memory_size << 20);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: segment");
-
-		manager = shm_construct<bpftime::handler_manager>(
-			segment, bpftime::DEFAULT_GLOBAL_HANDLER_NAME, segment,
-			max_fd_count);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup: manager");
-
-		runtime_config = shm_construct<struct runtime_config>(
-			segment, bpftime::DEFAULT_AGENT_CONFIG_NAME, config);
-		SPDLOG_DEBUG(
-			"done: bpftime_shm for server setup: runtime_config");
-
-		injected_pids = shm_construct<alive_agent_pids>(
-			segment, bpftime::DEFAULT_ALIVE_AGENT_PIDS_NAME);
-		alive_syscall_server_pids =
-			shm_construct<alive_syscall_server_pid_set>(
-				segment,
-				bpftime::DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
-		epoch_state = shm_construct<bpftime_global_epoch_state>(
-			segment, "bpftime_global_epoch_state");
-		vcpu_locks = shm_construct<bpftime_vcpu_locks>(
-			segment, "bpftime_vcpu_locks");
-		init_async_tail_call(false);
-		SPDLOG_DEBUG("done: bpftime_shm for server setup.");
-	} else if (type == shm_open_type::SHM_NO_CREATE) {
-		// not create any shm
-		SPDLOG_WARN(
-			"NOT creating global shm. This is only for testing purpose.");
+	std::unique_ptr<const char, decltype(&managed_shared_memory::remove)>
+		rollback(segment.created() ? shm_name : nullptr,
+			 managed_shared_memory::remove);
+	// Clients only read published roots, even if the allocator owner died.
+	auto root = [&]<shm_safe_type T>(T *&p, const char *name,
+					 auto &&...args) {
+		p = client ? segment.find<T>(name).first :
+			     shm_find_or_construct<T>(segment, name, args...);
+	};
+	root(manager, DEFAULT_GLOBAL_HANDLER_NAME, segment, max_fd_count);
+	if (!manager || !manager->abi_valid()) {
+		SPDLOG_ERROR("incompatible shm layout, failing open");
+		manager = nullptr;
 		return;
 	}
+	root(runtime_config, DEFAULT_AGENT_CONFIG_NAME, config);
+	root(injected_pids, DEFAULT_ALIVE_AGENT_PIDS_NAME);
+	root(alive_syscall_server_pids, DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
+	root(epoch_state, "bpftime_global_epoch_state");
+	root(vcpu_locks, "bpftime_vcpu_locks");
+	if (client) {
+		async_tail_call_ring =
+			segment.find<bpftime_async_tail_call_ring>(
+				       "bpftime_async_tail_call_ring_v2")
+				.first;
+	} else {
+		init_async_tail_call();
+	}
+	rollback.release();
 	shm_generation =
 		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	bpftime_set_probe_read_window_config(get_runtime_config());

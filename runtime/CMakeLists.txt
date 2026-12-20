@@ -42,7 +42,6 @@ endif()
 #
 # Create library, setup header and source files
 #
-find_package(Boost REQUIRED)
 
 # Find all headers and implementation files
 if(NOT DEFINED ARCH)
@@ -60,6 +59,7 @@ set(sources
 
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
+  src/shm_segment.cpp
   src/bpftime_prog.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
@@ -123,7 +123,6 @@ endif()
 if(${BPFTIME_UBPF_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UBPF_JIT=1)
 endif()
-message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
 
 
 target_include_directories(${PROJECT_NAME}
@@ -133,7 +132,6 @@ target_include_directories(${PROJECT_NAME}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${SPDLOG_INCLUDE}
-  ${Boost_INCLUDE_DIRS}
 )
 
 target_link_libraries(${PROJECT_NAME}

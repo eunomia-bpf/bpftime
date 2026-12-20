@@ -11,7 +11,6 @@
 #include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -179,9 +178,9 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 	{
 		// Construct inside a short-lived handle so any stored reference
 		// to the creator's stack managed_shared_memory becomes dangling.
-		boost::interprocess::managed_shared_memory creator(
-			boost::interprocess::create_only, shm_name.c_str(),
-			4 * 1024 * 1024);
+		bpftime::managed_shared_memory creator(bpftime::create_only,
+						       shm_name.c_str(),
+						       4 * 1024 * 1024);
 		auto *trie = creator.construct<bpftime::lpm_trie_storage>(
 			"LPMCrossHandleInstance")(
 			bpftime::shm_init_ctx(creator),
@@ -196,8 +195,8 @@ TEST_CASE("LPM trie updates succeed after creator managed_shared_memory handle i
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		alarm(2);
-		boost::interprocess::managed_shared_memory attached(
-			boost::interprocess::open_only, shm_name.c_str());
+		bpftime::managed_shared_memory attached(bpftime::open_only,
+							shm_name.c_str());
 		auto [trie, count] =
 			attached.find<bpftime::lpm_trie_storage>(
 				"LPMCrossHandleInstance");

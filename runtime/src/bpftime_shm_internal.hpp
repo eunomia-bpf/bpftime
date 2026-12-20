@@ -5,7 +5,6 @@
  */
 #ifndef _BPFTIME_SHM_INTERNAL
 #define _BPFTIME_SHM_INTERNAL
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
@@ -170,10 +169,9 @@ struct bpftime_async_tail_call_ring {
 		return count;
 	}
 
-	bpftime_async_tail_call_ring(
-		boost::interprocess::managed_shared_memory &mem,
-		uint32_t rncpu, uint32_t cap, uint32_t stack_bytes,
-		const char *spec)
+	bpftime_async_tail_call_ring(managed_shared_memory &mem, uint32_t rncpu,
+				     uint32_t cap, uint32_t stack_bytes,
+				     const char *spec)
 		: real_ncpu(rncpu), capacity(cap), mask(cap - 1),
 		  max_stack_bytes(stack_bytes),
 		  stack_storage(mem.get_segment_manager())
@@ -383,7 +381,7 @@ class bpftime_shm {
 
 	bpftime::shm_open_type open_type;
 	// shared memory segment
-	boost::interprocess::managed_shared_memory segment;
+	managed_shared_memory segment;
 
 	// manage the bpf fds in the shared memory
 	bpftime::handler_manager *manager = nullptr;
@@ -531,9 +529,9 @@ class bpftime_shm {
 	// nullptr. Backs the typed is_*_map_fd and try_get_*_impl accessors.
 	const bpf_map_handler *find_map_handler(int fd,
 						 bpf_map_type type) const;
-	void init_async_tail_call(bool find_or_create);
+	void init_async_tail_call();
 
-	// Roll back a partially installed handler slot after a Boost
+	// Roll back a partially installed handler slot after a segment
 	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
 	// The segment is never grown while mapped: other processes keep the
 	// old mapping, so growing it here would strand them on a smaller
@@ -543,14 +541,14 @@ class bpftime_shm {
 
 	// Calls f() to set a handler. Handler construction and map_init()
 	// allocate in the segment, so exhaustion surfaces here as
-	// boost::interprocess::bad_alloc; translate it to -ENOMEM instead
+	// std::bad_alloc; translate it to -ENOMEM instead
 	// of letting it escape to callers,
 	// including across the syscall-server / agent boundary.
 	template <typename F> int set_handler_or_enomem(int fd, F &&f)
 	{
 		try {
 			return f();
-		} catch (const boost::interprocess::bad_alloc &) {
+		} catch (const std::bad_alloc &) {
 			return report_shm_exhaustion(fd);
 		}
 	}
@@ -694,7 +692,7 @@ public:
 	}
 	// Segment used by attach-side map backends (e.g. the GPU maps under
 	// attach/nv_attach_impl) to construct their shared-memory objects.
-	boost::interprocess::managed_shared_memory &get_managed_segment()
+	managed_shared_memory &get_managed_segment()
 	{
 		return segment;
 	}

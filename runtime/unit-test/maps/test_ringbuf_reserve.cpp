@@ -96,8 +96,8 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 #if defined(__linux__)
 	auto child_run = +[](uint64_t producer, const char *segment,
 			     const char *map_name) -> int {
-		boost::interprocess::managed_shared_memory child_shm(
-			boost::interprocess::open_only, segment);
+		bpftime::managed_shared_memory child_shm(bpftime::open_only,
+							 segment);
 		auto found =
 			child_shm.find<bpftime::ringbuf_map_impl>(map_name);
 		if (found.first == nullptr || found.second != 1)

@@ -40,8 +40,6 @@ uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
 					       uint64_t cpu, uint64_t,
 					       uint64_t);
 }
-
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace
