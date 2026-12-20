@@ -20,8 +20,7 @@ unsafe fn insn_at(p: *const u8, i: usize) -> Insn {
 }
 
 #[rustfmt::skip]
-#[no_mangle]
-pub extern "C" fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 {
+pub fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 {
     if insns.is_null() || n == 0 { return 0; }
     let mut bits = 1;
     let mut i = 0;
@@ -43,8 +42,7 @@ pub extern "C" fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8
 }
 
 #[rustfmt::skip]
-#[no_mangle]
-pub extern "C" fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 {
+pub fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 {
     let signal = mode & 1 != 0;
     let allow_local = mode & 2 != 0;
     let mut i = 0;
@@ -73,8 +71,7 @@ pub extern "C" fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flag
 }
 
 #[rustfmt::skip]
-#[no_mangle]
-pub extern "C" fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 {
+pub fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 {
     let mut unsafe_fetch = false;
     for i in 0..n {
         let inb = unsafe { insn_at(insns, i) };

@@ -31,7 +31,15 @@ class bpf_prog_handler {
 
 	bpf_prog_handler(managed_shared_memory &mem,
 			 const struct ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
+			 const char *prog_name, int prog_type)
+		: type(static_cast<bpf_prog_type>(prog_type)),
+		  insns(shm_ebpf_inst_vector_allocator(mem.get_segment_manager())),
+		  aot_insns(shm_aot_inst_vector_allocator(mem.get_segment_manager()))
+	{
+		if (insn_cnt != 0)
+			insns.assign(insn, insn + insn_cnt);
+		shm_copy_name(this->name, prog_name);
+	}
 	bpf_prog_handler(const bpf_prog_handler &) = delete;
 	bpf_prog_handler(bpf_prog_handler &&) noexcept = default;
 	bpf_prog_handler &operator=(const bpf_prog_handler &) = delete;

@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: move program bytecode audit and JIT/signal admission into the `no_std` Rust crate and delete the program-handler C++ shell**
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
 - **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
 
   > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小

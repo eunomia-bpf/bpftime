@@ -175,3 +175,10 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
+
+#[no_mangle]
+pub extern "C" fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 { prog::audit::bpftime_rs_audit_async_insns(insns, n) }
+#[no_mangle]
+pub extern "C" fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 { prog::audit::bpftime_rs_audit_prog_helpers(insns, n, flags, flags_len, mode, bad_out) }
+#[no_mangle]
+pub extern "C" fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 { prog::audit::bpftime_rs_ubpf_jit_reject_reason(insns, n, check_x86_r0_fetch) }
