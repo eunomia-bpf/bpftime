@@ -31,7 +31,7 @@ fn ctype(t: &str) -> String {
     match t {
         "MapPlan" => t,
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
-        | "ProgState" | "ProbeWindow" => t,
+        | "ProgState" | "ProbeWindow" | "StackBounds" => t,
         "c_void" => "void",
         "c_char" => "char",
         "Ufunc" => "struct ebpf_ufunc_func_info",
