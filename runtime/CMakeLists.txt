@@ -62,7 +62,6 @@ set(sources
   src/bpftime_shm_internal.cpp
   src/bpftime_prog.cpp
   src/bpftime_config.cpp
-  src/ufunc.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
 
