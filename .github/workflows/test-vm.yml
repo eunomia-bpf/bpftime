@@ -91,6 +91,15 @@ jobs:
           echo "bpf_conformance uBPF ${mode#--} passed: ${passed:-0} (floor 308)"
           test "${passed:-0}" -ge 308
         done
+    - name: Ensure curl is available for rustup
+      run: |
+        if ! command -v curl >/dev/null 2>&1; then
+          if command -v apt-get >/dev/null 2>&1; then
+            apt-get update -y && apt-get install -y curl
+          else
+            dnf install -y curl
+          fi
+        fi
     - uses: dtolnay/rust-toolchain@stable
     - name: build
       run: make build-vm
