@@ -2,6 +2,8 @@
 #![no_std]
 #[cfg(feature = "uprobe")]
 mod elf;
+#[cfg(any(feature = "frida", test))]
+mod frida_uprobe;
 #[cfg(feature = "uprobe")]
 mod maps;
 #[cfg(feature = "syscall-trace")]
@@ -12,7 +14,9 @@ mod syscall_table;
 mod syscall_trace;
 #[cfg(feature = "uprobe")]
 use core::ffi::CStr;
+#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
 use core::ffi::{c_char, c_void};
+#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
 type Addr = *mut c_void;
 
 #[cfg(not(test))]
@@ -25,9 +29,14 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 type Path = [u8; 4096];
 #[cfg(feature = "uprobe")]
 type Id = [u64; 3];
+#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
 type Str = *const c_char;
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
+}
+
+#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
+extern "C" {
     fn open(path: Str, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: Addr, len: usize) -> isize;
     fn close(fd: i32) -> i32;

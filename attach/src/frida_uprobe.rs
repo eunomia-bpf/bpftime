@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![no_std]
 use core::ffi::{c_char, c_void};
 use core::ptr::{addr_of_mut, null_mut};
 use core::sync::atomic::AtomicPtr;
@@ -15,7 +14,7 @@ const OVERRIDE: u32 = 2;
 
 mod probe {
     #![forbid(unsafe_code)]
-    use super::{Acquire, Entry, Node, OVERRIDE};
+    use super::{Acquire, AtomicPtr, Entry, Link, Node, OVERRIDE};
 
     // uprobe_attach_types.hpp: only the unified interface wraps UREPLACE.
     pub fn kind(ty: i32, unified: bool) -> Option<u32> {
@@ -28,10 +27,17 @@ mod probe {
         }
     }
 
+    pub fn head(e: &Entry, k: u32) -> Option<&AtomicPtr<Link>> {
+        e.heads.get(k.min(OVERRIDE) as usize)
+    }
+
     pub fn route(e: &Entry, k: u32) -> (Node, usize) {
         let addr = e.function as usize;
         let ip = if k == OVERRIDE { 0 } else { addr };
-        (e.heads[k.min(OVERRIDE) as usize].load(Acquire), ip)
+        (
+            head(e, k).map_or(core::ptr::null_mut(), |h| h.load(Acquire)),
+            ip,
+        )
     }
 }
 
@@ -72,20 +78,24 @@ extern "C" {
     fn gum_invocation_context_get_return_value(ctx: Ptr) -> Ptr;
 }
 
-unsafe fn target(m: State, addr: Ptr) -> *mut Target {
-    let mut p = addr_of_mut!((*m).targets[addr as usize % 127]);
+unsafe fn target(m: State, addr: Ptr) -> Option<*mut Target> {
+    let buckets = &mut (*m).targets;
+    let index = addr as usize % buckets.len();
+    let mut p: *mut Target = buckets.get_mut(index)?;
     while !(*p).is_null() && (**p).function != addr {
         p = addr_of_mut!((**p).next);
     }
-    p
+    Some(p)
 }
 
-unsafe fn by_id(m: State, id: i32) -> *mut Node {
-    let mut p = addr_of_mut!((*m).links[id as usize % 127]);
+unsafe fn by_id(m: State, id: i32) -> Option<*mut Node> {
+    let buckets = &mut (*m).links;
+    let index = id as usize % buckets.len();
+    let mut p: *mut Node = buckets.get_mut(index)?;
     while !(*p).is_null() && (**p).id != id {
         p = addr_of_mut!((**p).by_id);
     }
-    p
+    Some(p)
 }
 
 #[no_mangle]
@@ -98,10 +108,12 @@ unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, 
     };
     (*cb).kind = kind;
     let k = kind.min(OVERRIDE);
-    let slot = target(m, addr);
+    let Some(slot) = target(m, addr) else {
+        return -22;
+    };
     let err = match (*slot).as_ref() {
         Some(e) if k == OVERRIDE || e.replaced => -17,
-        Some(e) if !e.listeners[k as usize].is_null() => 0,
+        Some(e) if e.listeners.get(k as usize).is_some_and(|l| !l.is_null()) => 0,
         _ => frida_arm(m, slot, addr, k),
     };
     if err != 0 {
@@ -116,10 +128,12 @@ unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, 
 
 #[no_mangle]
 unsafe extern "C" fn frida_bind(m: State, cb: Node, id: i32) -> i32 {
+    let Some(mut p) = probe::head(&*(*cb).owner, (*cb).kind) else {
+        return -22;
+    };
+    let Some(slot) = by_id(m, id) else { return -22 };
     (*cb).id = id;
-    *by_id(m, id) = cb;
-    let kind = (*cb).kind.min(OVERRIDE);
-    let mut p = &(*(*cb).owner).heads[kind as usize];
+    *slot = cb;
     while let Some(link) = p.load(Acquire).as_ref() {
         p = &link.next;
     }
@@ -143,14 +157,15 @@ unsafe extern "C" fn frida_dispatch(e: Target, k: u32, regs: Ptr, next: *mut Nod
 
 #[no_mangle]
 unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
-    let slot = by_id(m, id);
+    let Some(slot) = by_id(m, id) else { return -22 };
     let Some(link) = (*slot).as_ref() else {
         return -2;
     };
-    let cb = slot.replace(link.by_id);
     let e = link.owner;
-    let heads = &(*e).heads;
-    let mut p = &heads[link.kind.min(OVERRIDE) as usize];
+    let Some(mut p) = probe::head(&*e, link.kind) else {
+        return -22;
+    };
+    let cb = slot.replace(link.by_id);
     loop {
         let cur = p.load(Acquire);
         if cur == cb {
@@ -159,8 +174,10 @@ unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
         p = &(*cur).next;
     }
     p.store(link.next.load(Acquire), Release);
-    if heads.iter().all(|h| h.load(Acquire).is_null()) {
-        let slot = target(m, (*e).function);
+    if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
+        let Some(slot) = target(m, (*e).function) else {
+            return -22;
+        };
         *slot = (*e).next;
         frida_disarm(m, e);
     }
@@ -170,13 +187,18 @@ unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
 
 #[no_mangle]
 unsafe extern "C" fn frida_detach_address(m: State, addr: Ptr) -> i32 {
-    let slot = target(m, addr);
+    let Some(slot) = target(m, addr) else {
+        return -22;
+    };
     let Some(e) = (*slot).as_ref() else { return -2 };
     let heads = e.heads.each_ref().map(|h| h.load(Acquire));
     frida_disarm(m, slot.replace(e.next));
     for mut cb in heads {
         while !cb.is_null() {
-            *by_id(m, (*cb).id) = (*cb).by_id;
+            let Some(link) = by_id(m, (*cb).id) else {
+                return -22;
+            };
+            *link = (*cb).by_id;
             let next = (*cb).next.load(Acquire);
             frida_release(cb);
             cb = next;

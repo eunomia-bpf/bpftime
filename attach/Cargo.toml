@@ -8,6 +8,7 @@ publish = false
 default = ["uprobe", "syscall-trace"]
 uprobe = []
 syscall-trace = []
+frida = []
 
 [lib]
 crate-type = ["staticlib"]
@@ -19,7 +20,3 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
-
-[[test]]
-name = "frida_uprobe"
-path = "src/frida_uprobe.rs"

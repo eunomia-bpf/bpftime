@@ -1,14 +1,10 @@
+set(entry frida_prepare)
+set(sources ../src/frida_uprobe.rs)
+set(features frida)
 include(../uprobe.cmake)
-# Keep Gum references out of the resolver shared with the trap backend.
-find_program(RUSTC rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-add_custom_command(OUTPUT frida_uprobe.o
-    COMMAND ${RUSTC} --edition=2021 --crate-type=lib --emit=obj -O -Cpanic=abort
-            ${arch} ${CMAKE_CURRENT_SOURCE_DIR}/../src/frida_uprobe.rs -o frida_uprobe.o
-    DEPENDS ../src/frida_uprobe.rs)
 add_library(
     bpftime_frida_uprobe_attach_impl STATIC
     ${uprobe_sources}
-    ${CMAKE_CURRENT_BINARY_DIR}/frida_uprobe.o
     src/frida_entry.c
     $<$<PLATFORM_ID:Darwin>:src/frida_attach_utils.c>
 )
