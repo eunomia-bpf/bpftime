@@ -1,15 +1,17 @@
 #ifndef _BPFTIME_UFUNC_HPP
 #define _BPFTIME_UFUNC_HPP
 
-#include <cinttypes>
-#include <cstddef>
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_runtime_rs.h"
 
+#ifdef __cplusplus
 namespace bpftime
 {
 constexpr const size_t MAX_FUNC_NAME_LEN = 64;
 constexpr const size_t MAX_ARGS_COUNT = 6;
 constexpr const size_t MAX_UFUNC_FUNCS = 8192 * 4;
+#else
+enum { MAX_FUNC_NAME_LEN = 64, MAX_ARGS_COUNT = 6, MAX_UFUNC_FUNCS = 32768 };
+#endif
 enum ufunc_types {
 	UFUNC_TYPE_UNKNOWN,
 	UFUNC_TYPE_VOID,
@@ -53,17 +55,17 @@ union arg_val {
 	void *ptr;
 };
 
-union arg_val to_arg_val(enum ufunc_types type, uint64_t val);
+static inline union arg_val to_arg_val(enum ufunc_types type, uint64_t val)
+{
+	union arg_val arg = { bpftime_ufunc_value(type, val) };
+	return arg;
+}
 
-uint64_t from_arg_val(enum ufunc_types type, union arg_val val);
-
-// register a ufunc for a program
-void bpftime_ufunc_register_ufunc(uint64_t id, ebpf_ufunc_func_info func_info);
-
-// register a ufunc for a program base on info.
-// probe ctx will find the function address and fill in the func_info
-int bpftime_ufunc_resolve_from_info(ebpf_ufunc_func_info func_info,
-				    void *(*function_resolver)(const char *));
-
+static inline uint64_t from_arg_val(enum ufunc_types type, union arg_val val)
+{
+	return bpftime_ufunc_value(type, val.uint64);
+}
+#ifdef __cplusplus
 } // namespace bpftime
+#endif
 #endif
