@@ -2,15 +2,20 @@
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
-    n.checked_add(align.checked_sub(1)?).map(|v| v & !(align - 1))
+    n.checked_add(align.checked_sub(1)?)
+        .map(|v| v & !(align - 1))
 }
 #[inline]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
     &*p.cast()
 }
 
-pub(crate) unsafe fn load64(p: *const u64) -> u64 { (*p.cast::<AtomicU64>()).load(Ordering::Acquire) }
-pub(crate) unsafe fn store64(p: *mut u64, v: u64) { (*p.cast::<AtomicU64>()).store(v, Ordering::Release) }
+pub(crate) unsafe fn load64(p: *const u64) -> u64 {
+    (*p.cast::<AtomicU64>()).load(Ordering::Acquire)
+}
+pub(crate) unsafe fn store64(p: *mut u64, v: u64) {
+    (*p.cast::<AtomicU64>()).store(v, Ordering::Release)
+}
 
 // Match load/store widths and alignment. Local endpoints may be unaligned;
 // a null store source means zero fill. All shared endpoints use atomics.

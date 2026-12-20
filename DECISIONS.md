@@ -1254,3 +1254,20 @@ the maintainer verbatim; changing a decision means adding a new entry.
 - **2026-11-25: every pull request carries a benchmark and a performance impact analysis** (#934).
 
   > 以后要求规定一下 bpftime 所有都要带 benchmark 和性能影响分析? 是不是在 PR template 里面说?
+
+- **2026-12-20: hard redlines for formatting, host safety and decision preservation**.
+
+  > 禁止skip fmt
+  >
+  > 还有一条红线，禁止阻塞任何宿主操作
+  >
+  > 每一个 pr 只做一个事情
+  >
+  > 头文件应该尽可能不要 cpp 的。其他部分能删掉也应该删掉，而不是只是移除去
+  >
+  > 另外，审核有没有我的 decisiton 被改掉了？
+
+  - Never skip formatting; never block any host operation; each PR does one thing.
+  - Avoid C++ headers wherever possible; delete removable code rather than merely relocating it.
+  - Measure code-size reduction on standard formatted code, using both byte size and line count; never use `#[rustfmt::skip]`, ultra-long minified lines, or deletion of real documentation/comments to claim reductions.
+  - No PR or automated edit may delete, weaken, or rewrite an existing maintainer decision or verbatim quote in `DECISIONS.md`; record new decisions by appending entries and review for preservation of the existing record.
