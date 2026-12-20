@@ -7,6 +7,7 @@
 // segment device registration and the glue filling nv_attach_private_data.
 // It supplies the strong definitions of the weak hooks declared in
 // bpftime_gpu_hooks.hpp, so runtime/ stays free of CUDA source.
+#include "bpftime_runtime_rs.h"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "cuda_helper_abi.hpp"
@@ -24,11 +25,6 @@
 #include <thread>
 #include <unistd.h>
 #include "cuda.h"
-
-extern "C" {
-extern uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size,
-				     uint64_t p1, uint64_t p2, uint64_t p3);
-}
 
 namespace bpftime
 {
