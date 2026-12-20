@@ -209,16 +209,12 @@ jobs:
             bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
           ctest --test-dir build --output-on-failure \
             -R '^(bpftime_syscall_server_tests|bpftime_agent_tests)$'
-      - name: Test relocated attach eBPF tests
+      - name: Run relocated attach eBPF and tail-call tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
           export BPFTIME_VM_NAME=llvm
-          sh .github/script/run_with_backtrace.sh ./build/attach/frida_uprobe_attach_impl/bpftime_attach_ebpf_tests
-      - name: Test relocated tail-call tests
-        if: matrix.container != 'openeuler-2403sp2'
-        run: |
-          export BPFTIME_VM_NAME=llvm
-          sh .github/script/run_with_backtrace.sh ./build/attach/base_attach_impl/bpftime_tailcall_tests
+          ctest --test-dir build --output-on-failure \
+            -R '^(bpftime_attach_ebpf_tests|bpftime_tailcall_tests)$'
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |

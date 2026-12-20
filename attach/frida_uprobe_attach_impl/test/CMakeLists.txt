@@ -14,17 +14,6 @@ if(TARGET bpftime_frida_uprobe_attach_impl)
     )
 endif()
 
-if(${ENABLE_EBPF_VERIFIER} AND NOT TARGET Catch2)
-    message(STATUS "Adding Catch2 by FetchContent for attach eBPF tests")
-    Include(FetchContent)
-    FetchContent_Declare(
-        Catch2
-        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-        GIT_TAG v3.4.0
-    )
-    FetchContent_MakeAvailable(Catch2)
-endif()
-
 add_executable(bpftime_attach_ebpf_tests ${ATTACH_EBPF_TEST_SOURCES})
 add_dependencies(bpftime_attach_ebpf_tests Catch2 runtime bpftime-object
     spdlog::spdlog)
