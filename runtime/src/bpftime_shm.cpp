@@ -6,6 +6,8 @@
 #include "bpftime_prog.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
+#include <memory>
+#include <new>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_runtime_rs.h>
@@ -410,15 +412,18 @@ extern "C" uint64_t map_val(uint64_t map_ptr)
 		global_shm().try_get_map_handler(static_cast<int>(map_ptr));
 	if (!handler)
 		return 0;
-	// Fixed stack buffer: map_val runs during LDDW relocation at load time,
-	// so avoid allocating on the host heap.
-	alignas(8) char key[512] = {};
-	if (handler->attr.key_size > sizeof(key))
-		return 0;
-	if (handler->bpf_map_get_next_key(nullptr, key) < 0) {
-		errno = ENOENT;
-		return 0;
+	// Only oversized keys need temporary storage during LDDW relocation.
+	alignas(8) char local[512] = {};
+	std::unique_ptr<char[]> large;
+	char *key = local;
+	if (handler->attr.key_size > sizeof(local)) {
+		large.reset(new (std::nothrow) char[handler->attr.key_size]());
+		if (!large)
+			return 0;
+		key = large.get();
 	}
+	if (handler->bpf_map_get_next_key(nullptr, key) < 0)
+		return 0;
 	return (uint64_t)handler->map_lookup_elem(key);
 }
 

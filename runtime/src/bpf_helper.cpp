@@ -22,6 +22,7 @@ constexpr auto steady_id = CLOCK_MONOTONIC, coarse_id = CLOCK_MONOTONIC_COARSE;
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 
@@ -441,12 +442,6 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 }
 
-// Keep the executable name in BSS even on the first allocator callback.
-// No heap, TLS buffer or atexit destructor. The winner publishes the name
-// once per image. comm_path itself marks publication in progress. Concurrent
-// callers resolve privately without waiting. This is not a SIGTRAP helper.
-static char comm_path[4097];
-
 static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 {
 	if (!name || (size && !buf))
@@ -456,6 +451,8 @@ static uint64_t copy_comm(uint64_t buf, size_t size, const char *name)
 	return 0;
 }
 
+// A concurrent or reentrant first caller must not wait for publication
+// or inspect the publisher's partially written path.
 static __attribute__((noinline)) uint64_t comm_fallback(uint64_t buf,
 							size_t size)
 {
@@ -469,12 +466,14 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 	auto *ov = bpftime::current_perf_sample_override;
 	if (ov && ov->comm)
 		return copy_comm(buf, size, ov->comm);
+	static char comm_path[PATH_MAX + 1];
+	static constexpr char pending = 0;
 	const char *name = comm_name.load(std::memory_order_acquire);
-	if (!name && comm_name.compare_exchange_strong(name, comm_path)) {
+	if (!name && comm_name.compare_exchange_strong(name, &pending)) {
 		name = bpftime_rs_read_comm(comm_path, sizeof(comm_path));
 		comm_name.store(name, std::memory_order_release);
 	}
-	if (!name || name == comm_path)
+	if (name == &pending)
 		return comm_fallback(buf, size);
 	return copy_comm(buf, size, name);
 }
@@ -504,20 +503,9 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 	return bpftime_rs_probe_string(buf, bufsz, ptr, page, exact, checked);
 }
 
-// Keep the platform variadic ABI on the host side of the validated arguments.
-int bpftime_host_render(uint64_t dst, uint64_t size, uint64_t fmt,
-			const uint64_t *args, bool trace) noexcept
+bool bpftime_host_print(const uint8_t *bytes, size_t n) noexcept
 {
-	return [&]<size_t... I>(std::index_sequence<I...>)
-	{
-		auto format = reinterpret_cast<const char *>(fmt);
-		auto print = std::printf;
-		auto render = std::snprintf;
-		return trace ? print(format, args[I]...) :
-			       render(reinterpret_cast<char *>(dst), size,
-				      format, args[I]...);
-	}
-	(std::make_index_sequence<12>{});
+	return std::fwrite(bytes, 1, n, stdout) == n;
 }
 
 using bpf_helper5_fn = uint64_t(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -696,7 +684,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 		close(fd);
 		if (err < 0) {
 			SPDLOG_ERROR("Failed to run kernel program: {}", err);
-			return -1;
+			return err;
 		}
 		ret = result;
 #else

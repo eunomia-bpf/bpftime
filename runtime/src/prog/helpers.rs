@@ -344,42 +344,225 @@ pub(crate) mod identity {
     }
 }
 
-// Parse only kernel bprintf conversions. Consume bytes lazily through the
-// first NUL, including when the bound extends past the readable mapping.
-pub fn prepare(
-    bytes: impl Iterator<Item = u8>,
-    args: &mut [u64],
-    trace: bool,
-    mut string: impl FnMut(&mut u64) -> bool,
-) -> Result<(), i64> {
-    let mut fmt = bytes.peekable();
-    let mut values = args.iter_mut();
-    while let Some(c) = fmt.next() {
-        match c {
-            0 => return Ok(()),
-            1..=8 | 14..=31 | 127 => return Err(-EINVAL),
-            b'%' if fmt.next_if_eq(&b'%').is_none() => (),
-            _ => continue,
+// Keep the unread format at the right of a single buffer. Each conversion
+// releases its input bytes before writing on the left, so neither a second
+// format read nor a second record-sized allocation is needed.
+pub const FORMAT_LIMIT: usize = 1024;
+
+fn number(input: &mut &[u8]) -> Result<usize, i64> {
+    let mut n = 0;
+    while let [d @ b'0'..=b'9', rest @ ..] = *input {
+        n = n * 10 + usize::from(d - b'0');
+        if n > FORMAT_LIMIT {
+            return Err(-EINVAL);
         }
-        let arg = values.next().ok_or(-EINVAL)?;
-        let flag = |v: &u8| matches!(v, b'0' | b'+' | b'-' | b' ');
-        while fmt.next_if(flag).is_some() {}
-        while fmt.next_if(u8::is_ascii_digit).is_some() {}
-        if trace && fmt.next_if_eq(&b'.').is_some() {
-            while fmt.next_if(u8::is_ascii_digit).is_some() {}
+        *input = rest;
+    }
+    Ok(n)
+}
+
+#[derive(Default)]
+struct Field {
+    left: bool,
+    zero: bool,
+    alt: bool,
+    sign: Option<u8>,
+    width: usize,
+    precision: Option<usize>,
+    wide: bool,
+}
+
+impl Field {
+    fn parse(input: &mut &[u8], trace: bool) -> Result<(Self, u8), i64> {
+        let mut f = Self::default();
+        while let Some((&c, rest)) = input.split_first() {
+            match c {
+                b'-' => f.left = true,
+                b'0' => f.zero = true,
+                b'+' => f.sign = Some(b'+'),
+                b' ' => {
+                    f.sign.get_or_insert(b' ');
+                }
+                b'#' if trace => f.alt = true,
+                _ => break,
+            }
+            *input = rest;
         }
-        let long = fmt.next_if_eq(&b'l').is_some();
-        if long {
-            fmt.next_if_eq(&b'l');
+        f.width = number(input)?;
+        if let Some(rest) = input.strip_prefix(b".").filter(|_| trace) {
+            *input = rest;
+            f.precision = Some(number(input)?);
         }
-        match fmt.next() {
-            Some(b'i' | b'd' | b'u' | b'x' | b'X') => (),
-            _ if long => return Err(-EINVAL),
-            Some(b's') if !string(arg) => return Err(-ENOSPC),
-            Some(b's' | b'c') => (),
-            Some(b'p') if trace || !fmt.peek().is_some_and(u8::is_ascii_alphanumeric) => (),
+        if let Some(rest) = input.strip_prefix(b"l") {
+            f.wide = true;
+            *input = rest.strip_prefix(b"l").unwrap_or(rest);
+        } else if let Some(rest) = input.strip_prefix(b"z").filter(|_| trace) {
+            f.wide = true;
+            *input = rest;
+        }
+        let (&kind, rest) = input.split_first().ok_or(-EINVAL)?;
+        *input = rest;
+        match kind {
+            b'x' | b'X' => (),
+            b'o' if trace => (),
+            _ if f.alt => return Err(-EINVAL),
+            b'i' | b'd' | b'u' => (),
+            _ if f.wide => return Err(-EINVAL),
+            b'c' | b's' => (),
+            b'p' if trace || !rest.first().is_some_and(u8::is_ascii_alphanumeric) => (),
             _ => return Err(-EINVAL),
         }
+        Ok((f, kind))
     }
-    Err(-EINVAL)
+
+    fn integer(&self, out: &mut [u8], kind: u8, arg: u64) -> Result<usize, i64> {
+        let mut prefix: &[u8] = b"";
+        let mut value = if self.wide || kind == b'p' {
+            arg
+        } else {
+            arg as u32 as u64
+        };
+        if matches!(kind, b'i' | b'd') {
+            let signed = if self.wide {
+                value as i64
+            } else {
+                value as i32 as i64
+            };
+            value = signed.unsigned_abs();
+            if signed < 0 {
+                prefix = b"-";
+            } else if let Some(sign) = &self.sign {
+                prefix = core::slice::from_ref(sign);
+            }
+        } else if kind == b'p' || (self.alt && value != 0 && kind != b'o') {
+            prefix = if kind == b'X' { b"0X" } else { b"0x" };
+        }
+        let nonzero = value != 0;
+        let radix = match kind {
+            b'o' => 8,
+            b'x' | b'X' | b'p' => 16,
+            _ => 10,
+        };
+        // Write least significant digits first, then reverse with zero padding.
+        let mut digits = 0;
+        if value != 0 || self.precision != Some(0) || kind == b'p' {
+            loop {
+                let d = (value % radix) as u8;
+                *out.get_mut(digits).ok_or(-ENOSPC)? = match d {
+                    0..=9 => b'0' + d,
+                    _ if kind == b'X' => b'A' + (d - 10),
+                    _ => b'a' + (d - 10),
+                };
+                digits += 1;
+                value /= radix;
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        let mut padded = self.precision.unwrap_or(0).max(digits);
+        if self.alt && kind == b'o' {
+            padded = padded.max(if nonzero { digits + 1 } else { 1 });
+        }
+        if self.zero && !self.left && self.precision.is_none() {
+            padded = padded.max(self.width.saturating_sub(prefix.len()));
+        }
+        let n = prefix.len() + padded;
+        let field = out.get_mut(..n).ok_or(-ENOSPC)?;
+        field.get_mut(digits..).ok_or(-ENOSPC)?.fill(b'0');
+        field.reverse();
+        field
+            .get_mut(..prefix.len())
+            .ok_or(-ENOSPC)?
+            .copy_from_slice(prefix);
+        Ok(n)
+    }
+}
+
+pub fn format(
+    buf: &mut [u8; FORMAT_LIMIT],
+    fmt_len: usize,
+    mut args: impl Iterator<Item = u64>,
+    trace: bool,
+    mut string: impl FnMut(u64, &mut [u8]) -> usize,
+) -> Result<usize, i64> {
+    let mut pos = buf.len().checked_sub(fmt_len).ok_or(-EINVAL)?;
+    buf.copy_within(..fmt_len, pos);
+    let mut used = 0;
+    while let Some(&byte) = buf.get(pos) {
+        pos += 1;
+        if matches!(byte, 1..=8 | 14..=31 | 127) {
+            return Err(-EINVAL);
+        }
+        if byte != b'%' || buf.get(pos) == Some(&b'%') {
+            pos += usize::from(byte == b'%');
+            *buf.get_mut(used).ok_or(-ENOSPC)? = byte;
+            used += 1;
+            continue;
+        }
+        let mut input = buf.get(pos..).ok_or(-EINVAL)?;
+        let (field, kind) = Field::parse(&mut input, trace)?;
+        pos = buf.len() - input.len();
+        let arg = args.next().ok_or(-EINVAL)?;
+        let out = buf.get_mut(used..pos).ok_or(-ENOSPC)?;
+        let n = match kind {
+            b'c' => {
+                *out.first_mut().ok_or(-ENOSPC)? = arg as u8;
+                1
+            }
+            b's' => {
+                let limit = field.precision.unwrap_or(FORMAT_LIMIT).min(out.len());
+                string(arg, out.get_mut(..limit).ok_or(-ENOSPC)?)
+            }
+            _ => field.integer(out, kind, arg)?,
+        };
+        let width = n.max(field.width);
+        let written = out.get_mut(..width).ok_or(-ENOSPC)?;
+        if field.left {
+            written.get_mut(n..).ok_or(-ENOSPC)?.fill(b' ');
+        } else if width > n {
+            let pad = width - n;
+            written.copy_within(..n, pad);
+            written.get_mut(..pad).ok_or(-ENOSPC)?.fill(b' ');
+        }
+        used += width;
+    }
+    Ok(used)
+}
+
+#[test]
+fn printk_integer_formats() {
+    for (fmt, args, expected) in [
+        ("%#x %#X %o", [42, 42, 9], "0x2a 0X2A 11"),
+        ("%zu %zd %zx", [1 << 32, u64::MAX, 255], "4294967296 -1 ff"),
+        ("%#08zx%#o", [42, 8, 0], "0x00002a010"),
+        (
+            "%d %u %lld",
+            [u32::MAX as u64, 1 << 32, 1 << 63],
+            "-1 0 -9223372036854775808",
+        ),
+        ("%+.3d:%-4c:%%", [7, 65, 0], "+007:A   :%"),
+        ("%#.0o %.0u %#.4o", [0, 0, 8], "0  0010"),
+    ] {
+        let mut buf = [0; FORMAT_LIMIT];
+        buf[..fmt.len()].copy_from_slice(fmt.as_bytes());
+        let n = format(&mut buf, fmt.len(), args.into_iter(), true, |_, _| 0);
+        assert_eq!(n, Ok(expected.len()));
+        assert_eq!(&buf[..expected.len()], expected.as_bytes());
+    }
+}
+
+#[test]
+fn printk_rejects_unsafe_conversions() {
+    for fmt in [
+        "%n", "%#zn", "%lln", "%*d", "%.*s", "%1$x", "%2$s", "%zs", "%", "%#s", "%#c", "%#p",
+        "%#d", "%#i", "%#u", "%1025u", "%.1025s",
+    ] {
+        let mut buf = [0; FORMAT_LIMIT];
+        buf[..fmt.len()].copy_from_slice(fmt.as_bytes());
+        assert_eq!(
+            format(&mut buf, fmt.len(), [0; 3].into_iter(), true, |_, _| 0),
+            Err(-EINVAL)
+        );
+    }
 }
