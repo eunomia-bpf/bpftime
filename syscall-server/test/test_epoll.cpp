@@ -7,7 +7,6 @@
 #include "local_epoll.hpp"
 #include "test_fixtures.hpp"
 #include "syscall_context.hpp"
-#include <boost/scope_exit.hpp>
 #include <array>
 #include <csignal>
 #include <cerrno>
@@ -20,6 +19,15 @@
 #include <vector>
 #include <thread>
 #include <chrono>
+
+static void close_epoll_fds(const std::vector<int> &fds)
+{
+	for (int fd : fds)
+		if (fd >= 0) {
+			bpftime_close(fd);
+			close(fd);
+		}
+}
 
 TEST_CASE("Epoll returns each ready registration once and restores signals",
 	  "[epoll]")
@@ -58,16 +66,10 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 	}
 	scoped_test_shm shm("EpollTestShm");
 	std::vector<int> fds;
-	BOOST_SCOPE_EXIT_ALL(&)
-	{
+	scope_exit cleanup([&] {
 		pthread_sigmask(SIG_SETMASK, &original, nullptr);
-		for (int fd : fds) {
-			if (fd >= 0) {
-				bpftime_close(fd);
-				close(fd);
-			}
-		}
-	};
+		close_epoll_fds(fds);
+	});
 	const int epoll_fd = bpftime_epoll_create();
 	fds.push_back(epoll_fd);
 	REQUIRE(epoll_fd >= 0);
@@ -156,23 +158,22 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 		fds[fd_count++] = fd;
 		return fd;
 	};
-	auto close_tracked = [&](int fd) {
+	auto close_fd = [](int fd) {
 		bpftime_local_epoll_on_fd_close(fd);
 		bpftime_close(fd);
 		close(fd);
+	};
+	auto close_tracked = [&](int fd) {
+		close_fd(fd);
 		for (size_t i = 0; i < fd_count; ++i)
 			if (fds[i] == fd)
 				fds[i] = -1;
 	};
-	BOOST_SCOPE_EXIT_ALL(&)
-	{
+	scope_exit cleanup([&] {
 		for (size_t i = 0; i < fd_count; ++i)
-			if (fds[i] >= 0) {
-				bpftime_local_epoll_on_fd_close(fds[i]);
-				bpftime_close(fds[i]);
-				close(fds[i]);
-			}
-	};
+			if (fds[i] >= 0)
+				close_fd(fds[i]);
+	});
 
 	auto make_rb = [&]() {
 		return track(bpftime_maps_create(
@@ -195,9 +196,7 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 		REQUIRE(bpftime_add_ringbuf_fd_to_epoll(ring, epfd, { .u64 = 7 }) == 0);
 		const int plain = dup(STDERR_FILENO);
 		REQUIRE(plain >= 0);
-		bpftime_local_epoll_on_fd_close(plain);
-		bpftime_close(plain);
-		close(plain);
+		close_fd(plain);
 		const int copy = track(bpftime_maps_dup(ring, -1));
 		close_tracked(ring);
 		CHECK(bpftime_is_epoll_handler(epfd) == 1);
@@ -295,8 +294,7 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
 	scoped_test_shm shm("EpollSignalShm");
 	std::vector<int> fds;
-	BOOST_SCOPE_EXIT_ALL(&)
-	{
+	scope_exit cleanup([&] {
 		epoll_signal_after_probe = false;
 		if (sender.joinable())
 			sender.join();
@@ -304,13 +302,8 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 		// SIGINT (e.g. from the pre-fix implementation) cannot fire and
 		// terminate the test process on the next unblock.
 		drain_sigint_and_restore(original);
-		for (int fd : fds) {
-			if (fd >= 0) {
-				bpftime_close(fd);
-				close(fd);
-			}
-		}
-	};
+		close_epoll_fds(fds);
+	});
 
 	const int epoll_fd = bpftime_epoll_create();
 	fds.push_back(epoll_fd);
@@ -397,8 +390,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
 	scoped_test_shm shm("EpollStopSignalShm");
 	int epfd = -1;
-	BOOST_SCOPE_EXIT_ALL(&)
-	{
+	scope_exit cleanup([&] {
 		epoll_signal_before_kernel_poll = false;
 		sigset_t drain;
 		sigemptyset(&drain);
@@ -409,7 +401,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 			// The release hook closes the real kernel epoll fd.
 			bpftime_close(epfd);
 		}
-	};
+	});
 
 	syscall_context ctx;
 	epfd = ctx.handle_epoll_create1(EPOLL_CLOEXEC);

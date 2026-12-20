@@ -17,7 +17,6 @@
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
 #include "local_epoll.hpp"
-#include <boost/scope_exit.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -193,10 +192,8 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		// runs with both hooks null.
 		bpftime::set_handle_fd_reserve_hook(nullptr);
 		bpftime::set_handle_fd_release_hook(nullptr);
-		BOOST_SCOPE_EXIT_ALL(&)
-		{
-			ctx.install_handle_fd_hooks();
-		};
+		scope_exit restore_hooks(
+			[&] { ctx.install_handle_fd_hooks(); });
 		const auto shm_attr = make_test_array_map_attr(1);
 		const std::size_t fds_before = count_open_fds();
 		int map_fd = bpftime_maps_create(-1, "slot_map", shm_attr);
