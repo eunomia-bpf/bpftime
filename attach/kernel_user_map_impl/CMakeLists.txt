@@ -34,8 +34,7 @@ target_include_directories(bpftime_kernel_user_map_impl
 target_link_libraries(bpftime_kernel_user_map_impl
   PUBLIC bpftime_vm ${LIBBPF_LIBRARIES} -lelf -lz)
 target_link_options(bpftime_kernel_user_map_impl INTERFACE
-  "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_kernel_user_map_impl>"
-  "-Wl,--no-whole-archive")
+  "-Wl,--whole-archive,$<TARGET_FILE:bpftime_kernel_user_map_impl>,--no-whole-archive")
 
 set_property(TARGET bpftime_kernel_user_map_impl PROPERTY CXX_STANDARD 20)
 # Match the runtime hot-path TLS model: these objects run in the LD_PRELOAD
