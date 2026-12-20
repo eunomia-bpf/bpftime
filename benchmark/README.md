@@ -169,7 +169,7 @@ This experiment showcases how bpftime can be integrated as a plugin or module wi
 
 This experiment measures the performance impact of integrating bpftime with DeepFlow, an observability platform, to evaluate how userspace eBPF affects network monitoring and tracing workloads.
 
-Performance evaluation for DeepFlow integration - see [./deepflow/](https://github.com/eunomia-bpf/bpftime/tree/master/benchmark/deepflow/) directory.
+Historical paper DeepFlow evaluation is archived in Git history at commit `f6b464f` (see `DECISIONS.md`).
 
 ### Experiment 6: FUSE (Filesystem in Userspace)
 

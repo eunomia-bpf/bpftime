@@ -62,7 +62,6 @@ Attach uprobe, uretprobe or all syscall tracepoints(currently x86 only) eBPF pro
 - [`bcc-libbpf-tools`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/bcc-libbpf-tools): Fetch and run unmodified upstream BCC `libbpf-tools` (`bashreadline`, `gethostlatency`, `memleak`, `opensnoop`, `sigsnoop`) directly from the pinned `v0.33.0` release tarball.
 - [`sslsniff`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/sslsniff): Trace and print all SSL/TLS connections and raw traffic data.
 - [`funclatency`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/funclatency): Measure function latency distribution.
-- [`goroutine`](https://github.com/eunomia-bpf/bpftime/tree/master/example/tracing/goroutine): Trace Go runtime goroutine operations.
 - [`otel-ebpf-profiler`](https://github.com/eunomia-bpf/bpftime/tree/master/example/otel-ebpf-profiler): Run the unmodified OpenTelemetry eBPF profiler rootless in userspace (seccomp mode, no daemon or kernel eBPF).
 
 ### tracing all syscalls with tracepoints
