@@ -1167,6 +1167,7 @@ extern "C" {
     fn bpftime_host_map_lookup_percpu(fd: i32, key: *const u8, cpu: u32) -> *const u8;
     fn bpftime_host_map_op(fd: i32, op: i32, a: *mut u8, b: *const u8, flags: u64) -> isize;
     fn bpftime_map_get_info(fd: i32, a: *mut c_void, n: *mut *const c_char, ty: *mut i32) -> i32;
+    fn bpftime_host_perf_alloc(buffer: *mut u8, capacity: usize) -> *mut u8;
     fn bpftime_perf_event_output(fd: i32, buf: *const u8, size: usize) -> i32;
     #[cfg(target_os = "linux")]
     fn bpftime_shared_perf_event_output(fd: i32, buf: *const u8, size: usize) -> i32;
@@ -1300,12 +1301,18 @@ pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64)
     unsafe { bpftime_ringbuf_query(algorithms::map_fd(rb), flags) }
 }
 
+// The newly allocated, unpublished destination holds count ebpf_inst words.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_prog_copy(dst: *mut u8, src: *const u8, count: usize) {
+    if let Some(bytes) = crate::prog::instruction_bytes(src, count).filter(|_| !dst.is_null()) {
+        core::ptr::copy_nonoverlapping(src, dst, bytes);
+    }
+}
+
 // The caller supplies count readable ebpf_inst words. Copy each word by
 // value: the async audit can also read shared memory, never a Rust slice.
 unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = Insn> + Clone {
-    let valid = !p.is_null()
-        && n <= isize::MAX as usize / size_of::<Insn>()
-        && (p as usize).checked_add(n * size_of::<Insn>()).is_some();
+    let valid = crate::prog::instruction_bytes(p, n).is_some();
     let len = if valid { n } else { 0 };
     (0..len).map(move |i| p.cast::<Insn>().add(i).read_unaligned())
 }
@@ -1479,11 +1486,6 @@ pub unsafe extern "C" fn bpftime_rs_perf_set_enabled(enabled: *mut bool, value: 
     0
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_rs_perf_sample_valid(size: usize) -> bool {
-    shm::perf::record_size::<perf::PerfSampleRaw>(size).is_some()
-}
-
 // The caller owns the producer lock and provides disjoint storage for
 // the payload and ring. Ring::new checks all three ring pointers.
 #[inline(always)]
@@ -1521,77 +1523,62 @@ unsafe fn perf_append<T>(
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_perf_ring_valid(page: usize, requested: usize, mapped: usize) -> bool {
-    perf::valid_mapping(page, requested, mapped)
+pub extern "C" fn bpftime_rs_uprobe_offset_valid(offset: u64) -> bool {
+    shm::perf::uprobe_offset_valid(offset)
 }
+
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
-    data_offset: *mut u64,
-    data_size: *mut u64,
-    page_size: u64,
-    ring_size: u64,
-) -> i32 {
-    if data_offset.is_null() || data_size.is_null() || !ring_size.is_power_of_two() {
-        return -sys::EINVAL as i32;
-    }
-    sys::store64(data_offset, page_size);
-    sys::store64(data_size, ring_size);
-    0
+pub unsafe extern "C" fn bpftime_rs_perf_mapping(
+    buffer: *mut u8,
+    page: usize,
+    requested: usize,
+    current: *mut u8,
+    mapped: usize,
+    err: *mut i32,
+) -> *mut u8 {
+    shm::perf::mapping(page, requested, current, mapped, |capacity| {
+        bpftime_host_perf_alloc(buffer, capacity)
+    })
+    .unwrap_or_else(|e| fail(err, e))
 }
+
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
-    data_head: *const u64,
-    data_tail: *const u64,
-) -> u8 {
-    u8::from(
-        !data_head.is_null()
-            && !data_tail.is_null()
-            && sys::load64(data_head) != sys::load64(data_tail),
-    )
+pub extern "C" fn bpftime_rs_perf_admit(size: usize, capacity: usize) -> i32 {
+    shm::perf::admit(size, capacity)
 }
+
+// The platform header uses __u64, which need not be the C++ uint64_t typedef.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
-    head: *mut u64,
-    tail: *const u64,
-    base: *mut u8,
-    ring_size: usize,
-    buf: *const u8,
-    size: usize,
-) -> i32 {
-    perf_append(head, tail, base, ring_size, perf::sample, buf, size)
-}
-#[cold]
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_perf_ring_append_lost(
-    head: *mut u64,
-    tail: *const u64,
-    base: *mut u8,
-    ring_size: usize,
-    lost: u64,
-) -> i32 {
-    let header = |len| perf::lost(len, lost);
-    perf_append(head, tail, base, ring_size, header, core::ptr::null(), 0)
+pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(head: *const u8, tail: *const u8) -> bool {
+    !head.is_null()
+        && !tail.is_null()
+        && shm::perf::has_data(sys::atom64(head.cast()), sys::atom64(tail.cast()))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_output(
-    head: *mut u64,
-    tail: *const u64,
+    head: *mut u8,
+    tail: *const u8,
     base: *mut u8,
     capacity: usize,
     lost: *mut u64,
+    locked: bool,
     buf: *const u8,
     size: usize,
 ) -> i32 {
     if lost.is_null() {
         return -sys::EINVAL as i32;
     }
-    let lost = sys::atom64(lost);
-    perf::flush_lost(lost, |n| {
-        bpftime_rs_perf_ring_append_lost(head, tail, base, capacity, n)
-    });
-    let rc = perf_append(head, tail, base, capacity, perf::sample, buf, size);
-    perf::sample_result(lost, rc)
+    let (head, tail) = (head.cast(), tail.cast());
+    shm::perf::output(
+        sys::atom64(lost),
+        locked,
+        |n| {
+            let header = |len| perf::lost(len, n);
+            perf_append(head, tail, base, capacity, header, core::ptr::null(), 0)
+        },
+        || perf_append(head, tail, base, capacity, perf::sample, buf, size),
+    )
 }
 
 #[test]
@@ -1605,7 +1592,7 @@ fn perf_event_admission() {
             assert_eq!(enabled, value);
         }
     }
-    assert!(!bpftime_rs_perf_sample_valid(usize::MAX));
+    assert_eq!(shm::perf::admit(usize::MAX, 0), -sys::E2BIG as i32);
 }
 
 #[test]
@@ -1615,7 +1602,7 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     let buf = [1, 2, 3, 4];
     let base = data.as_mut_ptr();
     let mut append =
-        || unsafe { bpftime_rs_perf_ring_append(&mut head, &tail, base, 32, buf.as_ptr(), 4) };
+        || unsafe { perf_append(&mut head, &tail, base, 32, perf::sample, buf.as_ptr(), 4) };
     assert_eq!(append(), 0);
     assert_eq!(append(), -sys::ENOSPC as i32);
     assert_eq!(head, 40);
@@ -1626,7 +1613,16 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     // A full ring keeps both the pending loss and the new drop.
     let mut lost = 1;
     let rc = unsafe {
-        bpftime_rs_perf_ring_output(&mut head, &tail, base, 32, &mut lost, buf.as_ptr(), 4)
+        bpftime_rs_perf_ring_output(
+            (&raw mut head).cast(),
+            (&raw const tail).cast(),
+            base,
+            32,
+            &mut lost,
+            true,
+            buf.as_ptr(),
+            4,
+        )
     };
     assert_eq!((rc, lost, head), (0, 2, 40));
 }

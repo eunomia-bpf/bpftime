@@ -225,6 +225,138 @@ template <typename T> int bpftime_shm::install(int fd, auto &&...args)
 	});
 }
 
+using enum bpf_event_type;
+
+bpf_perf_event_handler::bpf_perf_event_handler(int type, const char *arg,
+					       int slot)
+	: type(type), data(custom_perf_event_data{ .long_name_idx = slot })
+{
+	if (slot < 0)
+		shm_copy_name(std::get_if<custom_perf_event_data>(&data)
+				      ->attach_argument,
+			      arg);
+}
+
+bpf_perf_event_handler::bpf_perf_event_handler(bpf_event_type type,
+					       uint64_t offset, int pid,
+					       const char *module,
+					       managed_shared_memory &,
+					       bool active, size_t ref_ctr_off)
+	: type(int(type)), enabled(active),
+	  data(uprobe_perf_event_data{ offset, pid, ref_ctr_off })
+{
+	shm_copy_name(std::get_if<uprobe_perf_event_data>(&data)->_module_name,
+		      module);
+}
+
+bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t offset,
+					       int pid, const char *module,
+					       size_t ref_ctr_off,
+					       managed_shared_memory &mem)
+	: bpf_perf_event_handler(retprobe ? BPF_TYPE_URETPROBE :
+					    BPF_TYPE_UPROBE,
+				 offset, pid, module, mem, false, ref_ctr_off)
+{
+	SPDLOG_INFO(
+		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
+		module, offset);
+}
+
+bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t addr,
+					       const char *name,
+					       size_t ref_ctr_off, int slot)
+	: type(int(retprobe ? BPF_TYPE_KRETPROBE : BPF_TYPE_KPROBE)),
+	  data(kprobe_perf_event_data{ {}, addr, ref_ctr_off, slot })
+{
+	if (slot < 0)
+		shm_copy_name(
+			std::get_if<kprobe_perf_event_data>(&data)->func_name,
+			name);
+}
+
+bpf_perf_event_handler::bpf_perf_event_handler(int pid, int32_t id,
+					       managed_shared_memory &)
+	: type(int(PERF_TYPE_TRACEPOINT)),
+	  data(tracepoint_perf_event_data{ pid, id })
+{
+}
+
+bpf_perf_event_handler::bpf_perf_event_handler(int cpu, int32_t sample_type,
+					       int64_t config,
+					       managed_shared_memory &mem)
+	: type(int(PERF_TYPE_SOFTWARE)),
+	  data(std::in_place_type<software_events>, 1,
+	       mem.get_segment_manager(), cpu, config, sample_type, mem)
+{
+}
+
+// Only the segment owner and the native perf header need C++ types.
+// Publish the relative pointer last so owner death never exposes a partial
+// ring.
+extern "C" void *bpftime_host_perf_alloc(void *buffer, size_t capacity) noexcept
+{
+	auto &b = *static_cast<software_perf_event_buffer *>(buffer);
+	const size_t size = b.pagesize + capacity;
+	auto *raw = b.seg_mgr ? b.seg_mgr->allocate_aligned(size, b.pagesize,
+							    std::nothrow) :
+				nullptr;
+	if (!raw)
+		return nullptr;
+	std::memset(raw, 0, size);
+	auto *header = static_cast<perf_event_mmap_page *>(raw);
+	header->data_offset = b.pagesize;
+	header->data_size = capacity;
+	b.buf_size = size;
+	b.buf_ptr = static_cast<uint8_t *>(raw);
+	return raw;
+}
+
+void *software_perf_event_buffer::ensure_mmap_buffer(size_t size, int *err)
+{
+	return bpftime_rs_perf_mapping(this, pagesize, size, buf_ptr.get(),
+				       buf_size, err);
+}
+
+void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
+						   int *err_out)
+{
+	if (buffer_ready.load(std::memory_order_acquire))
+		return consumer_buffer.ensure_mmap_buffer(buffer_size, err_out);
+	robust_shm_lock_guard guard(write_lock, "perf-event buffer init");
+	if (!guard.owns_lock()) {
+		if (err_out)
+			*err_out = -EBUSY;
+		return nullptr;
+	}
+	void *raw = consumer_buffer.ensure_mmap_buffer(buffer_size, err_out);
+	if (raw)
+		buffer_ready.store(true, std::memory_order_release);
+	return raw;
+}
+
+bool software_perf_event_data::has_data() const
+{
+	if (!buffer_ready.load(std::memory_order_acquire))
+		return false;
+	const auto &h = consumer_buffer.get_header_ref();
+	return bpftime_rs_perf_ring_has_data(&h.data_head, &h.data_tail);
+}
+
+int software_perf_event_data::output_data(const void *buf, size_t size)
+{
+	auto capacity = mmap_size();
+	int rc = bpftime_rs_perf_admit(size, capacity);
+	if (rc <= 0)
+		return rc;
+	auto &h = consumer_buffer.get_header_ref();
+	// Absorb brief appends without waiting on a stopped owner.
+	robust_shm_trylock_guard guard(write_lock, 128);
+	return bpftime_rs_perf_ring_output(
+		&h.data_head, &h.data_tail,
+		consumer_buffer.buf_ptr.get() + pagesize, capacity,
+		&lost_records, guard.owns_lock(), buf, size);
+}
+
 int bpftime_shm::install_named_event(int fd, const char *name, size_t inline_cap,
 				     auto... args)
 {
@@ -276,6 +408,8 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 {
 	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
 		return -ENAMETOOLONG;
+	if (!bpftime_rs_uprobe_offset_valid(offset))
+		return -EINVAL;
 	return install<bpf_perf_event_handler>(fd, retprobe, offset, pid, name,
 					       ref_ctr_off, segment);
 }
@@ -285,6 +419,8 @@ int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 {
 	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
 		return -ENAMETOOLONG;
+	if (!bpftime_rs_uprobe_offset_valid(offset))
+		return -EINVAL;
 	auto type = is_replace ? bpf_event_type::BPF_TYPE_UREPLACE :
 				 bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
 	auto &shm = shm_holder.global_shared_memory;
@@ -335,8 +471,7 @@ int bpftime_shm::set_perf_event_enabled(int fd, bool enabled) const
 {
 	if (auto *event = find_handler<bpf_perf_event_handler>(fd))
 		return event->enable(enabled);
-	errno = ENOENT;
-	return -1;
+	return -ENOENT;
 }
 
 software_perf_event_data *
@@ -423,6 +558,8 @@ void bpftime_shm::release_unused_slot(int fd)
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
+	if (insn_cnt && !insn)
+		return -EINVAL;
 	if (shm_name_length(prog_name) >= BPFTIME_HANDLER_NAME_LEN)
 		return -ENAMETOOLONG;
 	return install_new_handler(fd, [&](int slot) {
