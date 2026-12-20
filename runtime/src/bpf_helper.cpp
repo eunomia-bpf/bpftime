@@ -1025,8 +1025,8 @@ uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 			   uint64_t) noexcept
 {
-	if (!bufsz || !buf)
-		return bufsz ? -EFAULT : 0;
+	if (!bufsz)
+		return 0;
 	auto *dst = reinterpret_cast<char *>(buf);
 #ifdef ENABLE_PROBE_READ_CHECK
 	static const size_t page = [] {
@@ -1042,6 +1042,8 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 		return bpftime_rs_probe_read_str(dst, bufsz, (const void *)ptr);
 	constexpr size_t page = 4096;
 #endif
+	if (!dst)
+		return -EFAULT;
 	// Never read across a page before checking this one for NUL.
 	size_t copied = 0;
 	while (copied < bufsz) {

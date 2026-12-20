@@ -156,6 +156,8 @@ TEST_CASE("Test bpf_probe_read_str")
 	for (char value : destination)
 		REQUIRE(value == '\0');
 	REQUIRE(munmap(pages, (size_t)page_size * 2) == 0);
+#else
+	REQUIRE(bpf_probe_read_str(0, 1, (uint64_t)source, 0, 0) == -EINVAL);
 #endif
 }
 
