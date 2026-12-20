@@ -61,8 +61,6 @@ set(sources
   src/bpftime_shm.cpp
   src/bpftime_shm_internal.cpp
   src/bpftime_prog.cpp
-  src/bpftime_config.cpp
-  src/ufunc.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
   src/platform_utils.cpp
@@ -85,15 +83,6 @@ add_library(
 )
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
 
-# Per-TU compiler gates (#1315): boost exception headers block a target-wide flag.
-if(NOT MSVC)
-  set(_noexcept_sources src/bpftime_config.cpp)
-  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
-      COMPILE_OPTIONS -Werror=exit-time-destructors)
-  endif()
-endif()
 
 # --- Panic-free no_std Rust runtime core: zero external crates, offline ---
 # runtime/ is itself the Rust crate (Cargo.toml + src/*.rs); cargo emits the
@@ -118,10 +107,20 @@ else()
   set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
 endif()
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
+# Forward the JIT backend so the Rust default vm_name matches DEFAULT_VM_NAME.
+if(BPFTIME_LLVM_JIT)
+  set(RUST_RS_DEFAULT_VM "llvm")
+elseif(BPFTIME_UBPF_JIT)
+  set(RUST_RS_DEFAULT_VM "ubpf")
+else()
+  set(RUST_RS_DEFAULT_VM "")
+endif()
 add_custom_command(
   OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
-  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+  COMMAND ${CMAKE_COMMAND} -E env
+          BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+          BPFTIME_RS_DEFAULT_VM=${RUST_RS_DEFAULT_VM}
           ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
@@ -130,6 +129,7 @@ add_custom_command(
           ${RUST_RS_DIR}/src/lpm_trie.rs ${RUST_RS_DIR}/src/helpers.rs
           ${RUST_RS_DIR}/src/misc_maps.rs
           ${RUST_RS_DIR}/src/hash_map.rs ${RUST_RS_DIR}/src/shm_atomic.rs
+          ${RUST_RS_DIR}/src/config.rs ${RUST_RS_DIR}/src/ufunc.rs
           ${RUST_RS_DIR}/src/handler_manager.rs
           ${RUST_RS_DIR}/src/lpm_trie.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"

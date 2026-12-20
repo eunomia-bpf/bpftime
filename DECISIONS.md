@@ -15,6 +15,17 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: config and ufunc move into the no_std Rust core with thin C-ABI header bridges** (#1489).
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+  >
+  > 另外 conflit 的要修，现在所有 mr 都必须保证净减少
+
+  - `bpftime_config.cpp` and `ufunc.cpp` are deleted; environment parsing, bootstrap state, the probe-window snapshot and the fixed-capacity ufunc table live in `runtime/src/config.rs` and `runtime/src/ufunc.rs`. The C++ headers keep the POD layouts that direct field access requires and expose only thin inline bridges plus the build-generated function prototype header; no wrapper class or out-of-line C++ implementation remains.
+  - The Rust crates stay `#![no_std]`, allocation free and panic free (raw pointers and `get_unchecked` after explicit bounds checks), with zero external crates and no `errno` writes on either `x86_64` or `aarch64`.
+
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
   > 立刻马上删掉 cpp runtime里面的东西

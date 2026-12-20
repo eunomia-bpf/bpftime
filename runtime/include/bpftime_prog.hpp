@@ -121,9 +121,6 @@ class bpftime_prog {
 	std::vector<struct ebpf_inst> insns;
 
 	char *errmsg = nullptr;
-
-	// ufunc ctx
-	struct bpftime_ufunc_ctx *ufunc_ctx;
 };
 
 constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1u;

@@ -5,6 +5,12 @@
 #include <cstddef>
 #include "bpf_attach_ctx.hpp"
 
+extern "C" {
+void bpftime_runtime_rs_ufunc_register(uint64_t id, const void *info) noexcept;
+int32_t bpftime_runtime_rs_ufunc_resolve(const void *info,
+					 const void *resolver) noexcept;
+}
+
 namespace bpftime
 {
 constexpr const size_t MAX_FUNC_NAME_LEN = 64;
@@ -53,17 +59,24 @@ union arg_val {
 	void *ptr;
 };
 
-union arg_val to_arg_val(enum ufunc_types type, uint64_t val);
+// Inline bridges preserving the original by-value C++ ABI. The fixed-capacity
+// table, argument marshalling and dispatch live in the no_std Rust runtime.
+inline void bpftime_ufunc_register_ufunc(uint64_t id,
+					 ebpf_ufunc_func_info func_info)
+{
+	bpftime_runtime_rs_ufunc_register(id, &func_info);
+}
 
-uint64_t from_arg_val(enum ufunc_types type, union arg_val val);
-
-// register a ufunc for a program
-void bpftime_ufunc_register_ufunc(uint64_t id, ebpf_ufunc_func_info func_info);
-
-// register a ufunc for a program base on info.
-// probe ctx will find the function address and fill in the func_info
-int bpftime_ufunc_resolve_from_info(ebpf_ufunc_func_info func_info,
-				    void *(*function_resolver)(const char *));
+// register a ufunc for base on info.
+// probe ctx will find the function address and fill in func_info
+inline int bpftime_ufunc_resolve_from_info(
+	ebpf_ufunc_func_info func_info,
+	void *(*function_resolver)(const char *))
+{
+	return bpftime_runtime_rs_ufunc_resolve(
+		&func_info,
+		reinterpret_cast<const void *>(function_resolver));
+}
 
 } // namespace bpftime
 #endif
