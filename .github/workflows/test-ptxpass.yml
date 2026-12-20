@@ -59,6 +59,7 @@ jobs:
         run: |
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -79,7 +80,6 @@ jobs:
           # Check CUDA
           nvcc --version || echo "nvcc not found (CUDA compiler)"
           echo $(which nvcc)
-      - uses: dtolnay/rust-toolchain@stable
       - name: Detect LLVM and configure CMake
         shell: bash
         run: |
