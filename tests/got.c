@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
@@ -28,6 +29,7 @@ int main(void) {
  ih_options o={entry,leave,0,0,IH_LIVE};ih_site *s=0;
  pthread_t t[8];for(unsigned i=0;i<8;i++)assert(pthread_create(t+i,0,worker,0)==0);
  assert(ih_got_attach(slot,&o,&s)==0);
+ while(!atomic_load(&hits))sched_yield();
  for(unsigned i=0;i<20000;i++){assert(ih_detach(s)==0);assert(ih_enable(s)==0);}
  atomic_store(&stop,1);for(unsigned i=0;i<8;i++)assert(pthread_join(t[i],0)==0);
  unsigned h=atomic_load(&hits),r=atomic_load(&returns);assert(h&&h==r);
