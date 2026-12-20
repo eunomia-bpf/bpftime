@@ -87,16 +87,20 @@ class handler_manager {
 		if (std::holds_alternative<unused_handler>(handler)) { SPDLOG_ERROR("Unable to set a handler to unused_handler with set_handler, please use clear_id_at"); return -ENOTSUP; }
 		SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 		handlers[fd] = std::move(handler);
-		bpftime_rs_handler_table_mark_allocated(table.get(), capacity(), fd);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
 			int rc;
 			try { rc = m->map_init(memory); }
-			catch (const boost::interprocess::bad_alloc &) { clear_id_at(fd, memory); throw; }
+			catch (const boost::interprocess::bad_alloc &) { handlers[fd] = unused_handler(); throw; }
 			if (rc != 0) {
-				// Roll the failed slot back so later lookups never dereference
-				// the empty handler left by a rejected map configuration.
-				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc); clear_id_at(fd, memory); return rc;
+				// Roll the failed slot back before publishing occupancy so later
+				// lookups never see an uninitialized handler and the slot stays reusable.
+				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc); handlers[fd] = unused_handler(); return rc;
 			}
+		}
+		if (int rc = bpftime_rs_handler_table_mark_allocated(table.get(), capacity(), fd); rc < 0) {
+			if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd])) m->map_free(memory);
+			handlers[fd] = unused_handler();
+			return rc;
 		}
 		return fd;
 	}
@@ -172,8 +176,8 @@ class handler_manager {
 	friend class shm_json_import;
 	uint32_t capacity() const { return static_cast<uint32_t>(handlers.size()); }
 	void release_slot(int fd) noexcept {
-		handlers[fd] = unused_handler();
 		bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
+		handlers[fd] = unused_handler();
 	}
 	// JSON import rollback: staged maps already ran map_init, so free and clear.
 	void import_rollback(int fd, managed_shared_memory &memory) {
