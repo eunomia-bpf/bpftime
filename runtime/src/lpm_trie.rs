@@ -184,7 +184,7 @@ unsafe fn atomic_copy(dst: *mut u8, src: *const u8, len: usize, store: bool) {
         if store {
             (*p).store(src.add(off).cast::<u64>().read_unaligned(), Ordering::Relaxed);
         } else {
-            dst.add(off).cast::<u64>().write_unaligned((*p).load(Ordering::Relaxed));
+            dst.add(off).cast::<u64>().write_unaligned((*src.add(off).cast::<AtomicU64>()).load(Ordering::Relaxed));
         }
         off += 8;
     }
@@ -193,7 +193,7 @@ unsafe fn atomic_copy(dst: *mut u8, src: *const u8, len: usize, store: bool) {
         if store {
             (*p).store(src.add(off).cast::<u32>().read_unaligned(), Ordering::Relaxed);
         } else {
-            dst.add(off).cast::<u32>().write_unaligned((*p).load(Ordering::Relaxed));
+            dst.add(off).cast::<u32>().write_unaligned((*src.add(off).cast::<AtomicU32>()).load(Ordering::Relaxed));
         }
         off += 4;
     }

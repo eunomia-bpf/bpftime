@@ -360,9 +360,7 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 		REQUIRE(bpftime_runtime_rs_lpm_next_key(
 				trie->pool.data(), nullptr,
 				first_key.data()) == 0);
-		uint32_t first_plen = 0;
-		std::memcpy(&first_plen, first_key.data(), sizeof(first_plen));
-		REQUIRE(first_plen <= max_bits);
+		REQUIRE(std::memcmp(first_key.data(), k0.data(), key_size) == 0);
 
 		shm.destroy_ptr(trie);
 	}
