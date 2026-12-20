@@ -63,12 +63,15 @@ fn lines(mut visit: impl FnMut(&mut [u8]) -> bool) {
 
 fn lookup(name: &CStr, symbol: bool) -> usize {
     let mut path = [0; 4096];
-    if !symbol && !name.is_empty() {
+    if symbol || !name.is_empty() {
         unsafe { readlink(c"/proc/self/exe".as_ptr(), &mut path, 4095) };
     }
     let mut addrs = [0; 128];
     let mut skip = 0;
     loop {
+        if skip > 0 {
+            path[0] = 0;
+        }
         let n = unsafe { bpftime_modules(skip, &mut path, &mut addrs, symbol) };
         if n == 0 {
             return 0;
@@ -96,33 +99,44 @@ fn lookup(name: &CStr, symbol: bool) -> usize {
     }
 }
 
+unsafe fn cstr<'a>(name: Str) -> &'a CStr {
+    if name.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(name)
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    lookup(CStr::from_ptr(name), true) as Addr
+    if name.is_null() {
+        core::ptr::null_mut()
+    } else {
+        lookup(CStr::from_ptr(name), true) as Addr
+    }
 }
 
 #[no_mangle]
 unsafe extern "C" fn get_module_base_addr(name: Str) -> Addr {
-    let name = if name.is_null() { c"".as_ptr() } else { name };
-    lookup(CStr::from_ptr(name), false) as Addr
+    lookup(cstr(name), false) as Addr
 }
 
 #[no_mangle]
-extern "C" fn bpftime_mapped_path(lo: u64, hi: u64, buf: &mut Path) -> bool {
-    lo < hi && maps::resolve(lo, hi, buf)
+unsafe extern "C" fn bpftime_mapped_path(lo: u64, hi: u64, buf: *mut Path) -> bool {
+    lo < hi && buf.as_mut().is_some_and(|out| maps::resolve(lo, hi, out))
 }
 
 #[no_mangle]
 unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Addr {
-    maps::offset(CStr::from_ptr(name), offset).unwrap_or(0) as Addr
+    maps::offset(cstr(name), offset).unwrap_or(0) as Addr
 }
 
 #[no_mangle]
 unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
-    maps::ranges(CStr::from_ptr(name), None)
+    maps::ranges(cstr(name), None)
 }
 
 #[no_mangle]
 unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
-    maps::ranges(CStr::from_ptr(name), Some(addr)) != 0
+    maps::ranges(cstr(name), Some(addr)) != 0
 }
