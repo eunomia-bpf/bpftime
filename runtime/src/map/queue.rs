@@ -18,11 +18,7 @@ impl QueueStackMap {
             .wrapping_add(index as usize * self.value_size as usize)
     }
 }
-pub(crate) unsafe fn bpftime_rs_queue_stack_push(
-    h: *mut QueueStackMap,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
+pub(crate) unsafe fn push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
     let Some(m) = h.as_ref().filter(|m| m.valid()) else {
         return -EINVAL;
     };
@@ -43,11 +39,7 @@ pub(crate) unsafe fn bpftime_rs_queue_stack_push(
     store64(m.state, (size as u64) << 32 | next as u64);
     0
 }
-pub(crate) unsafe fn bpftime_rs_queue_stack_read(
-    h: *mut QueueStackMap,
-    value: *mut u8,
-    pop: u8,
-) -> i64 {
+pub(crate) unsafe fn read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 {
     let Some(m) = h.as_ref().filter(|m| m.valid()) else {
         return -EINVAL;
     };
@@ -77,7 +69,7 @@ pub(crate) unsafe fn bpftime_rs_queue_stack_read(
     }
     0
 }
-pub(crate) unsafe fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
+pub(crate) unsafe fn lookup(h: *mut QueueStackMap) -> *mut u8 {
     let Some(m) = h.as_ref().filter(|m| m.valid()) else {
         return ptr::null_mut();
     };

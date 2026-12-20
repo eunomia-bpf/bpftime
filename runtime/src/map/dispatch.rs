@@ -5,26 +5,28 @@ use super::{array::stride, hash, lpm_trie};
 use crate::ffi::MapPlan;
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 
-const HASH: i32 = 1;
-const ARRAY: i32 = 2;
-const PROG_ARRAY: i32 = 3;
+pub(crate) const HASH: i32 = 1;
+pub(crate) const ARRAY: i32 = 2;
+pub(crate) const PROG_ARRAY: i32 = 3;
 const PERF_EVENT_ARRAY: i32 = 4;
-const PERCPU_HASH: i32 = 5;
+pub(crate) const PERCPU_HASH: i32 = 5;
 const PERCPU_ARRAY: i32 = 6;
-const STACK_TRACE: i32 = 7;
+pub(crate) const STACK_TRACE: i32 = 7;
 const LRU_HASH: i32 = 9;
 const LRU_PERCPU_HASH: i32 = 10;
-const LPM_TRIE: i32 = 11;
+pub(crate) const LPM_TRIE: i32 = 11;
 const ARRAY_OF_MAPS: i32 = 12;
-const HASH_OF_MAPS: i32 = 13;
-const QUEUE: i32 = 22;
-const STACK: i32 = 23;
-const RINGBUF: i32 = 27;
-const BLOOM_FILTER: i32 = 30;
+pub(crate) const HASH_OF_MAPS: i32 = 13;
+pub(crate) const QUEUE: i32 = 22;
+pub(crate) const STACK: i32 = 23;
+pub(crate) const RINGBUF: i32 = 27;
+pub(crate) const BLOOM_FILTER: i32 = 30;
 // bpftime extension map-type offsets (bpftime_shm.hpp).
-const KERNEL_USER_ARRAY: i32 = 1002;
-const GPU_HASH: i32 = 1501;
-const MAP_TYPE_MAX: i32 = 2048;
+pub(crate) const KERNEL_USER_ARRAY: i32 = 1002;
+pub(crate) const GPU_HASH: i32 = 1501;
+pub(crate) const MAP_TYPE_MAX: i32 = 2048;
+// Extension callbacks own their state by id, without an SHM implementation pointer.
+pub(crate) const EXTENSION: i32 = MAP_TYPE_MAX;
 
 const NO_PREALLOC: u64 = 1;
 const NO_COMMON_LRU: u64 = 2;
@@ -53,11 +55,15 @@ pub(crate) fn plan(
     };
     let mut plan = MapPlan {
         backend: t,
+        ty: t,
+        key,
+        size,
+        entries: n,
+        flags,
         ncpu,
-        slots,
+        slots: slots.max(ncpu),
         lru: matches!(t, LRU_HASH | LRU_PERCPU_HASH),
-        array_kind: 0,
-        hashes: 0,
+        ..MapPlan::default()
     };
     let invalid = -EINVAL as i32;
     let bad_access = |allowed: u64| {
@@ -91,7 +97,7 @@ pub(crate) fn plan(
             let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
             if width > limit
                 || width.checked_mul(ncpu as usize).map_or(0, |total| {
-                    hash::bpftime_rs_hash_required_size(n as usize, key as usize, total, 1)
+                    hash::required_size(n as usize, key as usize, total, 1)
                 }) == 0
             {
                 -E2BIG as i32
@@ -109,13 +115,39 @@ pub(crate) fn plan(
             BLOOM_FILTER
         }
         RINGBUF if !n.is_power_of_two() => invalid,
-        STACK_TRACE if key != 4 || !size.is_multiple_of(8) || n == 0 => invalid,
-        LPM_TRIE if lpm_trie::bpftime_runtime_rs_lpm_required_bytes(key, size, n) == 0 => invalid,
+        STACK_TRACE if super::stack_trace::trace_plan(key, size, n).pool_size == 0 => invalid,
+        LPM_TRIE if lpm_trie::required_bytes(key, size, n) == 0 => invalid,
         1001 | 1002 | 1004 | 1006 => KERNEL_USER_ARRAY,
         1501..=1504 | 1512 | 1513 | 1527 => GPU_HASH,
-        _ => t,
+        STACK_TRACE | RINGBUF | LPM_TRIE => t,
+        _ => EXTENSION,
     };
+    let mut plan = plan.layout();
+    if plan.bytes == 0 && (plan.backend == HASH || (plan.backend == ARRAY && !empty)) {
+        plan.backend = -E2BIG as i32;
+    }
     plan
+}
+
+impl MapPlan {
+    pub(crate) fn width(&self) -> usize {
+        if self.slots != 0 || self.array_kind == 1 {
+            stride(self.size)
+                .checked_mul(self.slots as usize)
+                .unwrap_or(0)
+        } else {
+            self.size as usize
+        }
+    }
+    pub(crate) fn layout(mut self) -> Self {
+        let n = self.entries as usize;
+        self.bytes = match self.backend {
+            HASH => hash::required_size(n, self.key as usize, self.width(), self.lru.into()),
+            ARRAY | QUEUE => n.checked_mul(self.width()).unwrap_or(0),
+            _ => return self,
+        };
+        self
+    }
 }
 
 /// Validate fd access flags and map-family compatibility for a map operation.

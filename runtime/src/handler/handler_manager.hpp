@@ -84,19 +84,8 @@ class handler_manager {
 		SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 		handlers[fd] = std::move(handler);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
-			int rc;
-			try {
-				rc = m->map_init(memory);
-			} catch (const std::bad_alloc &) {
-				// The payload may have succeeded before its
-				// refcount failed.
+			if (int rc = m->map_init(memory); rc != 0) {
 				m->map_free(memory);
-				handlers[fd] = unused_handler();
-				bpftime_rs_handler_table_clear(table.get(),
-							       capacity(), fd);
-				throw;
-			}
-			if (rc != 0) {
 				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc);
 				handlers[fd] = unused_handler();
 				bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
@@ -192,11 +181,11 @@ class handler_manager {
 		return u.long_name_idx < 0 ? u._module_name :
 					     get_long_name(u.long_name_idx);
 	}
-	// Reject vector layouts even when the variant size is unchanged.
+	// Reject older map and uprobe layouts even when the variant size is unchanged.
 	static constexpr uint64_t shm_abi_version =
 		0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
 		sizeof(long_name_slot) ^ sizeof(shm_array<handler_variant>) ^
-		0x52535433ULL; // RST3: uprobe spill index in former padding
+		0x52535434ULL; // RST4: cached map plan and shared references
 	bool abi_valid() const noexcept { return abi_version == shm_abi_version; }
     private:
 	friend class shm_json_import;

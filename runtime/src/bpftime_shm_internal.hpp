@@ -21,6 +21,57 @@
 
 namespace bpftime
 {
+// A process-local reference for asynchronous consumers. Copies retain the
+// existing SHM count directly, without allocating a separate control block.
+template <class T> class retained_map {
+	T *ptr;
+	map_refs *refs;
+	managed_shared_memory *mem;
+
+    public:
+	retained_map(const bpf_map_handler *map, managed_shared_memory &m)
+		: ptr(nullptr), refs(nullptr), mem(&m)
+	{
+		if (map && map->can_share_map_impl()) {
+			ptr = static_cast<T *>(map->get_map_impl_raw());
+			refs = map->map_refcnt_ptr.get();
+			map->inc_map_refcount();
+		}
+	}
+	retained_map(const retained_map &o)
+		: ptr(o.ptr), refs(o.refs), mem(o.mem)
+	{
+		if (ptr)
+			bpftime_rs_map_refs(refs, true);
+	}
+	retained_map &operator=(const retained_map &) = delete;
+	~retained_map()
+	{
+		reset();
+	}
+	void reset()
+	{
+		if (ptr && bpftime_global_shm_is_initialized() &&
+		    bpftime_rs_map_release(refs)) {
+			mem->destroy_ptr(ptr);
+			mem->destroy_ptr(refs);
+		}
+		ptr = nullptr;
+	}
+	explicit operator bool() const
+	{
+		return ptr;
+	}
+	T *get() const
+	{
+		return ptr;
+	}
+	T *operator->() const
+	{
+		return ptr;
+	}
+};
+
 class shm_lifecycle_lock {
     public:
 	explicit shm_lifecycle_lock(const char *shm_name,
@@ -369,15 +420,15 @@ class bpftime_shm {
 	{
 		return { segment.get_address(), segment.get_size() };
 	}
-	std::shared_ptr<array_map_impl> retain_array_map(int fd)
+	retained_map<array_map_impl> retain_array_map(int fd)
 	{
-		auto *map = try_get_map_handler(fd);
-		return map ? map->retain_array_map(segment) : nullptr;
+		return { find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_ARRAY),
+			 segment };
 	}
-	std::shared_ptr<hash_map_impl> retain_hash_map(int fd)
+	retained_map<hash_map_impl> retain_hash_map(int fd)
 	{
-		auto *map = try_get_map_handler(fd);
-		return map ? map->retain_hash_map(segment) : nullptr;
+		return { find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_HASH),
+			 segment };
 	}
 	// True when the fully-contained [addr, addr+size) range lies inside the
 	// mapped SHM segment. Backends with runtime memory safety checks

@@ -2,6 +2,7 @@
 //! C ABI boundary, including compatibility shims for existing map callers.
 use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
+use crate::map::lpm_trie::Header as Trie;
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
 use crate::shm::lock::{self, ShmLock, ShmLockGuard};
@@ -158,6 +159,7 @@ pub struct BloomFilter {
     pub(crate) bits: *mut u8,
 }
 #[repr(C)]
+#[derive(Default)]
 pub struct StackTraceMap {
     pub(crate) max_entries: u32,
     pub(crate) max_stack_entries: u32,
@@ -177,17 +179,30 @@ pub struct StackTraceMap {
 extern "C" fn rust_eh_personality() {}
 
 #[repr(C)]
+#[derive(Default)]
 pub struct MapPlan {
+    pub(crate) ty: i32,
+    pub(crate) id: i32,
+    pub(crate) key: u32,
+    pub(crate) size: u32,
+    pub(crate) entries: u32,
+    pub(crate) flags: u64,
+    pub(crate) bytes: usize,
     pub(crate) backend: i32,
     pub(crate) ncpu: u32,
     pub(crate) slots: u32,
     pub(crate) lru: bool,
     pub(crate) array_kind: u8,
     pub(crate) hashes: u8,
+    pub(crate) non_linux_libbpf: bool,
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_map_plan(
+pub unsafe extern "C" fn bpftime_rs_map_init(
+    ctx: *mut u8,
+    plan: *mut MapPlan,
+    raw: *mut u8,
+    id: i32,
     t: i32,
     key: u32,
     size: u32,
@@ -195,45 +210,224 @@ pub extern "C" fn bpftime_rs_map_plan(
     flags: u64,
     extra: u64,
     page: usize,
-) -> MapPlan {
-    dispatch::plan(t, key, size, n, flags, extra, page)
-}
-#[no_mangle]
-pub extern "C" fn bpftime_rs_map_check_op(
-    op: u32,
-    t: i32,
-    backend: i32,
-    flags: u64,
-    sys: bool,
-    out: bool,
+    libbpf: bool,
 ) -> i32 {
-    dispatch::check_op(op, t, backend, flags, sys, out)
+    if !raw.is_null() || (*plan).backend == dispatch::EXTENSION {
+        return 0;
+    }
+    let mut p = dispatch::plan(t, key, size, n, flags, extra, page);
+    p.id = id;
+    p.non_linux_libbpf = libbpf && !cfg!(target_os = "linux");
+    plan.write(p);
+    let rc = storage::bind(ctx, &*plan, false);
+    if rc != 0 && (*plan).backend == dispatch::EXTENSION {
+        (*plan).backend = -EINVAL as i32
+    }
+    rc
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_map_value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 {
-    dispatch::value_size(t, size, ncpu, gpu_threads)
+pub unsafe extern "C" fn bpftime_rs_map_free(
+    ctx: *mut u8,
+    plan: *mut MapPlan,
+    raw: *mut u8,
+    refs: *mut u8,
+) {
+    let ext = (*plan).backend == dispatch::EXTENSION;
+    let last = (ext || !raw.is_null()) && bpftime_rs_map_release(refs);
+    if last {
+        storage::bind(ctx, &*plan, true);
+    }
+    if ext {
+        (*plan).backend = -EINVAL as i32;
+    }
+    storage::bpftime_host_detach(ctx, if last { refs } else { null_mut() });
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_register_map_ops(ty: i32, ops: *const u8) -> i32 {
+    storage::register(ty, ops)
+}
+#[no_mangle]
+pub extern "C" fn bpftime_rs_fixed_plan(
+    key: u32,
+    size: u32,
+    entries: u32,
+    kind: i32,
+    lru: bool,
+    ncpu: u32,
+    slots: u32,
+) -> MapPlan {
+    let backend = if kind < 0 {
+        dispatch::HASH
+    } else {
+        dispatch::ARRAY
+    };
+    MapPlan {
+        backend,
+        ty: backend,
+        key,
+        size,
+        entries,
+        array_kind: kind.max(0) as u8,
+        lru,
+        ncpu,
+        slots: slots.max(ncpu),
+        ..MapPlan::default()
+    }
+    .layout()
 }
 
-// Transitional array ABI kept for existing C consumers.
+#[no_mangle]
+pub extern "C" fn bpftime_rs_ring_words(n: u32, page: usize) -> usize {
+    (2 * (page + n as usize)).div_ceil(8)
+}
+#[no_mangle]
+pub extern "C" fn bpftime_rs_trace_plan(key: u32, size: u32, n: u32) -> StackTraceMap {
+    stack_trace::trace_plan(key, size, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_bloom_init(
+    n: u32,
+    hashes: u32,
+    seed: *mut u32,
+    mask: *mut u32,
+) -> usize {
+    let bits = bloom_filter::bits_needed(n, hashes);
+    seed.write(bpftime_rs_prandom_u32(&mut 0) as u32);
+    mask.write((bits - 1) as u32);
+    (bits / 8) as usize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_init_data(plan: *const MapPlan, data: *mut u8) {
+    let p = &*plan;
+    if p.backend == dispatch::HASH {
+        hash::init(data, p);
+    } else {
+        let fd = matches!(p.array_kind, 2 | 3);
+        data.write_bytes(if fd { 255 } else { 0 }, p.bytes);
+    }
+}
+#[path = "handler/storage.rs"]
+mod storage;
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_refs(refs: *mut u8, retain: bool) -> u32 {
+    use core::sync::atomic::{AtomicU32, Ordering::*};
+    let Some(count) = refs.cast::<AtomicU32>().as_ref() else {
+        return 1;
+    };
+    if retain {
+        count.fetch_add(1, Relaxed)
+    } else {
+        count.load(Acquire)
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_release(refs: *mut u8) -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering::AcqRel};
+    refs.is_null() || AtomicU32::from_ptr(refs.cast()).fetch_sub(1, AcqRel) == 1
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_value_size(plan: *const MapPlan, threads: u64) -> u32 {
+    let p = &*plan;
+    let actual = if p.backend == dispatch::GPU_HASH {
+        storage::bpftime_gpu_map_thread_count(p.id)
+    } else {
+        0
+    };
+    let count = if actual == 0 { threads } else { actual };
+    dispatch::value_size(p.ty, p.size, p.ncpu, count)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_lookup(
+    plan: *const MapPlan,
+    data: *mut u8,
+    raw: *mut u8,
+    key: *const u8,
+    sys: bool,
+    err: *mut i32,
+) -> *mut u8 {
+    (*plan).lookup(data, raw, key, sys, err)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_cpu(
+    plan: *const MapPlan,
+    data: *mut u8,
+    key: *const u8,
+    cpu: u32,
+) -> *mut u8 {
+    let p = &*plan;
+    if cpu >= p.ncpu {
+        return null_mut();
+    }
+    match p.backend {
+        dispatch::ARRAY => {
+            let shape = (array::stride(p.size), p.entries, p.slots);
+            array::lookup(data, shape, index(key), cpu as i32).unwrap_or(null_mut())
+        }
+        dispatch::HASH => p.cpu_lookup(data, key, cpu, p.ncpu, null_mut()),
+        _ => null_mut(),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_update(
+    plan: *const MapPlan,
+    data: *mut u8,
+    raw: *mut u8,
+    key: *const u8,
+    value: *const u8,
+    flags: u64,
+    sys: bool,
+) -> i64 {
+    (*plan).apply((data, raw), 1, key, value.cast_mut(), flags, sys)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_map_op(
+    plan: *const MapPlan,
+    data: *mut u8,
+    raw: *mut u8,
+    op: u32,
+    key: *const u8,
+    out: *mut u8,
+    flags: u64,
+    sys: bool,
+) -> i64 {
+    (*plan).apply((data, raw), op, key, out, flags, sys)
+}
+
+// Key and value memory is valid for this call only. Keys may be unaligned.
+unsafe fn index(key: *const u8) -> Option<u32> {
+    (!key.is_null()).then(|| sys::read_key(key))
+}
+#[inline]
+unsafe fn copy_value(src: *const u8, n: usize) -> impl FnOnce(*mut u8) {
+    move |dst| match n {
+        8 => src.copy_to_nonoverlapping(dst, 8),
+        4 => src.copy_to_nonoverlapping(dst, 4),
+        _ => src.copy_to_nonoverlapping(dst, n),
+    }
+}
+// Compatibility entry points for existing map consumers.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_array_lookup(
     data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
+    size: usize,
+    n: u32,
     key: *const u8,
 ) -> *mut u8 {
-    array::lookup(data, value_size, max_entries, key)
+    array::lookup(data, (size, n, 1), index(key), 0).unwrap_or(null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_array_update(
     data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
+    size: usize,
+    n: u32,
     key: *const u8,
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    array::update(data, value_size, max_entries, key, value, flags)
+    let dst = if value.is_null() { null_mut() } else { data };
+    let copy = copy_value(value, size);
+    array::update(dst, (size, n, 1), index(key), None, flags, copy)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup(
@@ -245,7 +439,157 @@ pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup(
     cpu: i32,
     err: *mut i32,
 ) -> *mut u8 {
-    array::percpu_lookup(data, stride, entries, slots, key, cpu, err)
+    array::lookup(data, (stride, entries, slots), index(key), cpu)
+        .unwrap_or_else(|rc| fail(err, rc))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update(
+    data: *mut u8,
+    step: usize,
+    n: u32,
+    cpus: u32,
+    key: *const u8,
+    value: *const u8,
+    size: usize,
+    f: u64,
+    cpu: i32,
+) -> i64 {
+    let dst = if value.is_null() { null_mut() } else { data };
+    let copy = copy_value(value, size);
+    array::update(dst, (step, n, cpus), index(key), Some(cpu), f, copy)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_bloom_push(
+    h: *mut BloomFilter,
+    value: *const u8,
+    flags: u64,
+) -> i64 {
+    bloom_filter::access(h.as_ref(), flags, |m| m.apply(value, true))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
+    bloom_filter::access(h.as_ref(), 0, |m| m.apply(value, false))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(
+    entries: u32,
+    depth: u32,
+    pool: *mut u32,
+    stride: *mut u32,
+    bytes: *mut u64,
+) -> u8 {
+    let out = (pool.as_mut(), stride.as_mut(), bytes.as_mut());
+    stack_trace::write_layout(entries, depth, out)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
+    if let Some(m) = stack_trace::valid(h.as_ref()) {
+        stack_trace::init(m)
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
+    stack_trace::hash_frames(count, frames.is_null(), |i| frames.add(i).read_unaligned())
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(
+    h: *mut StackTraceMap,
+    frames: *const u64,
+    count: usize,
+    reuse: u8,
+    fast: u8,
+) -> i64 {
+    let map = stack_trace::valid(h.as_ref());
+    let flags = (reuse, fast);
+    map.map_or(-EINVAL, |m| stack_trace::fill(m, frames, count, flags))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
+    stack_trace::valid(h.as_ref()).map_or(null_mut(), |m| stack_trace::lookup(m, key))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(
+    h: *mut StackTraceMap,
+    key: u32,
+    out: *mut u64,
+) -> i64 {
+    stack_trace::valid(h.as_ref()).map_or(-EINVAL, |m| stack_trace::remove(m, key, out))
+}
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> usize {
+    lpm_trie::required_bytes(key_size, value_size, max_entries)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_init(
+    base: *mut u8,
+    buffer_len: usize,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+) -> i64 {
+    let len = if base.is_null() { 0 } else { buffer_len };
+    let shape = (key_size, value_size, max_entries);
+    lpm_trie::init(shape, len, |h| base.cast::<Trie>().write(h))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_lookup(
+    base: *mut u8,
+    key: *const u8,
+    err_out: *mut i32,
+) -> *mut u8 {
+    let entry = lpm_trie::checked_key(Trie::at(base), sys::read_key(key));
+    let miss = || fail(err_out, -EINVAL);
+    entry.map_or_else(miss, |(h, p)| h.lookup(key, p, err_out))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_update(
+    base: *mut u8,
+    key: *const u8,
+    value: *const u8,
+    flags: u64,
+) -> i64 {
+    let entry = lpm_trie::checked_key(Trie::at(base), sys::read_key(key));
+    entry.map_or(-EINVAL, |(h, p)| h.update(key, p, value, flags))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *const u8) -> i64 {
+    let entry = lpm_trie::checked_key(Trie::at(base), sys::read_key(key));
+    entry.map_or(-EINVAL, |(h, p)| h.delete(key, p))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
+    base: *mut u8,
+    key: *const u8,
+    out_key: *mut u8,
+) -> i32 {
+    let trie = Trie::at(base).filter(|_| !out_key.is_null());
+    lpm_trie::first(trie, key.is_null(), |h| h.first_key(out_key))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
+    lpm_trie::entry_count(Trie::at(base.cast_mut()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
+    hash::count(base.cast::<hash::Map>().as_ref())
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
+    base: *mut u8,
+    key: *const u8,
+    value_out: *mut u8,
+    mark_used: u32,
+) -> *mut u8 {
+    let map = base.cast::<hash::Map>().as_ref();
+    hash::lookup(map, |m| m.find(key, value_out, mark_used))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
+    hash::hash(key_size, |n| hash::read(key, n))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
@@ -260,21 +604,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
     if cpu >= cpu_limit {
         return null_mut();
     }
-    array::percpu_lookup(data, stride, entries, slots, key, cpu as i32, null_mut())
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update(
-    data: *mut u8,
-    stride: usize,
-    entries: u32,
-    slots: u32,
-    key: *const u8,
-    value: *const u8,
-    size: usize,
-    flags: u64,
-    cpu: i32,
-) -> i64 {
-    array::percpu_update(data, (stride, entries, slots), key, value, size, flags, cpu)
+    bpftime_runtime_rs_percpu_lookup(data, stride, entries, slots, key, cpu as i32, null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
@@ -294,7 +624,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
     let Some(bytes) = stride.checked_mul(ncpu as usize) else {
         return -sys::E2BIG;
     };
-    array::percpu_update(data, (stride, entries, slots), key, value, bytes, flags, 0)
+    bpftime_runtime_rs_percpu_update(data, stride, entries, slots, key, value, bytes, flags, 0)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_i32_slot(data: *mut u8, entries: u32, index: i64) -> *mut i32 {
@@ -313,14 +643,6 @@ fn resolve_cpu(cpu: i32) -> i32 {
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_array_next_key(
-    max_entries: u32,
-    key: *const u8,
-    next_key: *mut u8,
-) -> i64 {
-    array::next_key(max_entries, key, next_key)
-}
-#[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup(
     data: *mut u8,
     kind: u32,
@@ -335,60 +657,62 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup(
     is_prog_fd: ProgFdValidate,
     syscall: Option<BpfSyscall>,
 ) -> *mut u8 {
+    let shape = (kind, size, entries, slots);
+    let host = (is_prog_fd, syscall);
+    array_lookup(data, shape, key, cpu, || fd_scratch, err, host)
+}
+#[inline(always)]
+unsafe fn array_lookup(
+    data: *mut u8,
+    (kind, size, entries, slots): (u32, u32, u32, u32),
+    key: *const u8,
+    cpu: i32,
+    scratch: impl FnOnce() -> *mut i32,
+    err: *mut i32,
+    host: (ProgFdValidate, Option<BpfSyscall>),
+) -> *mut u8 {
     match kind {
-        0 => array::lookup(data, size as usize, entries, key),
+        0 => bpftime_runtime_rs_array_lookup(data, size as usize, entries, key),
         1 => {
             let (c, e) = if cpu == -1 {
                 (0, null_mut())
             } else {
                 (resolve_cpu(cpu), err)
             };
-            array::percpu_lookup(data, array::stride(size), entries, slots, key, c, e)
+            bpftime_runtime_rs_percpu_lookup(data, array::stride(size), entries, slots, key, c, e)
         }
         _ => {
             let s = if kind == 4 && cpu != -1 {
                 null_mut()
             } else {
-                fd_scratch
+                scratch()
             };
-            array::fd_lookup(data, kind, entries, key, s, err, (is_prog_fd, syscall))
+            array::fd_lookup(data, kind, entries, key, s, err, host)
         }
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_percpu_hash_lookup(
-    data: *mut u8,
-    size: u32,
-    key: *const u8,
-    cpu: i64,
-    limit: u32,
-    err: *mut i32,
-) -> *mut u8 {
-    if key.is_null() || data.is_null() {
-        return sys::fail(err, -sys::ENOENT);
+impl MapPlan {
+    unsafe fn cpu_lookup(
+        &self,
+        d: *mut u8,
+        k: *const u8,
+        cpu: u32,
+        limit: u32,
+        err: *mut i32,
+    ) -> *mut u8 {
+        if d.is_null() || k.is_null() {
+            return fail(err, -sys::ENOENT);
+        }
+        if cpu >= limit {
+            return fail(err, -EINVAL);
+        }
+        let base = bpftime_rs_hash_lookup_ptr(d, k, null_mut(), 1);
+        if base.is_null() {
+            return fail(err, -sys::ENOENT);
+        }
+        // Map creation checked the full slot count and stride product.
+        base.wrapping_add(cpu as usize * array::stride(self.size))
     }
-    let raw = if cpu < 0 {
-        platform::my_sched_getcpu() as i64
-    } else {
-        cpu
-    };
-    let s = array::stride(size);
-    let Some(off) = usize::try_from(raw)
-        .ok()
-        .filter(|&c| c < limit as usize)
-        .and_then(|c| c.checked_mul(s))
-        .filter(|&o| {
-            o.checked_add(s)
-                .is_some_and(|e| e <= hash::bpftime_rs_hash_value_size(data))
-        })
-    else {
-        return sys::fail(err, -sys::EINVAL);
-    };
-    let base = hash::bpftime_rs_hash_lookup_ptr(data, key, null_mut(), 1);
-    if base.is_null() {
-        return sys::fail(err, -sys::ENOENT);
-    }
-    base.wrapping_add(off)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
@@ -402,7 +726,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
 ) -> *mut u8 {
     let s = array::stride(size);
     match kind {
-        1 => array::percpu_lookup(data, s, entries, slots, key, 0, null_mut()),
+        1 => bpftime_runtime_rs_percpu_lookup(data, s, entries, slots, key, 0, null_mut()),
         4 => {
             let p = array::i32_slot(data, entries, sys::read_key(key) as i64);
             if p.is_null() || p.read_unaligned() == 0 {
@@ -411,7 +735,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
                 p.cast()
             }
         }
-        _ => array::lookup(data, size as usize, entries, key),
+        _ => bpftime_runtime_rs_array_lookup(data, size as usize, entries, key),
     }
 }
 #[no_mangle]
@@ -430,167 +754,53 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_update(
     notify: ProgArrayNotify,
     syscall: Option<BpfSyscall>,
 ) -> i64 {
+    let shape = (kind, size, entries, ncpu, slots);
+    array_update(
+        data,
+        shape,
+        key,
+        value,
+        flags,
+        cpu,
+        (is_prog_fd, notify, syscall),
+    )
+}
+#[inline(always)]
+unsafe fn array_update(
+    d: *mut u8,
+    (kind, size, n, cpus, slots): (u32, u32, u32, u32, u32),
+    k: *const u8,
+    v: *const u8,
+    f: u64,
+    cpu: i32,
+    host: (ProgFdValidate, ProgArrayNotify, Option<BpfSyscall>),
+) -> i64 {
     let s = array::stride(size);
     match kind {
-        1 if cpu == -1 => bpftime_runtime_rs_percpu_update_userspace(
-            data, s, entries, slots, ncpu, key, value, flags,
-        ),
-        1 => array::percpu_update(
-            data,
-            (s, entries, slots),
-            key,
-            value,
+        1 if cpu == -1 => bpftime_runtime_rs_percpu_update_userspace(d, s, n, slots, cpus, k, v, f),
+        1 => bpftime_runtime_rs_percpu_update(
+            d,
+            s,
+            n,
+            slots,
+            k,
+            v,
             size as usize,
-            flags,
+            f,
             resolve_cpu(cpu),
         ),
-        2 | 3 => array::fd_update(
-            data,
-            kind,
-            entries,
-            key,
-            value,
-            (is_prog_fd, notify, syscall),
-        ),
-        4 if cpu == i32::MIN || flags != 0 => -sys::EINVAL,
-        _ => array::update(data, size as usize, entries, key, value, flags),
+        2 | 3 => array::fd_update(d, kind, n, k, v, host),
+        4 if cpu == i32::MIN || f != 0 => -EINVAL,
+        _ => bpftime_runtime_rs_array_update(d, size as usize, n, k, v, f),
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_delete(
-    data: *mut u8,
-    kind: u32,
-    max_entries: u32,
-    key: *const u8,
-    notify: ProgArrayNotify,
-) -> i64 {
-    array::delete(data, kind, max_entries, key, notify)
-}
-
-#[no_mangle]
-pub extern "C" fn bpftime_rs_hash_required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
-    hash::bpftime_rs_hash_required_size(n, k, v, lru)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_init(
-    base: *mut u8,
-    size: usize,
-    n: usize,
-    k: usize,
-    v: usize,
-    lru: u32,
-) -> i32 {
-    hash::bpftime_rs_hash_init(base, size, n, k, v, lru)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
-    hash::bpftime_rs_hash_count(base)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
-    base: *mut u8,
-    key: *const u8,
-    value_out: *mut u8,
-    mark_used: u32,
-) -> *mut u8 {
-    hash::bpftime_rs_hash_lookup_ptr(base, key, value_out, mark_used)
+pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize {
+    hash::next_prime(n)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_hash_next_pow2(n: usize) -> usize {
     hash::next_pow2(n)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
-    hash::bpftime_rs_hash_hash(key, key_size)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_upsert(
-    base: *mut u8,
-    stripes: *const ShmLock,
-    blocking: bool,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-    offset: usize,
-    size: usize,
-) -> i64 {
-    let locks = &*stripes.cast();
-    hash::update(base, locks, blocking, key, value, flags, (offset, size))
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_erase(
-    base: *mut u8,
-    stripes: *const ShmLock,
-    blocking: bool,
-    key: *const u8,
-    out: *mut u8,
-    bytes: usize,
-) -> i64 {
-    hash::erase(base, &*stripes.cast(), blocking, key, out, bytes)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
-    base: *mut u8,
-    key: *const u8,
-    next_key: *mut u8,
-) -> i32 {
-    hash::bpftime_rs_hash_get_next_key(base, key, next_key)
-}
-#[no_mangle]
-pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize {
-    hash::bpftime_rs_hash_next_prime(n)
-}
-
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-) -> usize {
-    lpm_trie::bpftime_runtime_rs_lpm_required_bytes(key_size, value_size, max_entries)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_init(
-    base: *mut u8,
-    buffer_len: usize,
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-) -> i64 {
-    lpm_trie::bpftime_runtime_rs_lpm_init(base, buffer_len, key_size, value_size, max_entries)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_lookup(
-    base: *mut u8,
-    key: *const u8,
-    err_out: *mut i32,
-) -> *mut u8 {
-    lpm_trie::bpftime_runtime_rs_lpm_lookup(base, key, err_out)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_update(
-    base: *mut u8,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
-    lpm_trie::bpftime_runtime_rs_lpm_update(base, key, value, flags)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *const u8) -> i64 {
-    lpm_trie::bpftime_runtime_rs_lpm_delete(base, key)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
-    base: *mut u8,
-    key: *const u8,
-    out_key: *mut u8,
-) -> i32 {
-    lpm_trie::bpftime_runtime_rs_lpm_next_key(base, key, out_key)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
-    lpm_trie::bpftime_runtime_rs_lpm_entry_count(base)
 }
 
 #[no_mangle]
@@ -1653,91 +1863,6 @@ pub unsafe extern "C" fn bpftime_rs_exec(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_push(
-    h: *mut QueueStackMap,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
-    queue::bpftime_rs_queue_stack_push(h, value, flags)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_read(
-    h: *mut QueueStackMap,
-    value: *mut u8,
-    pop: u8,
-) -> i64 {
-    queue::bpftime_rs_queue_stack_read(h, value, pop)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
-    queue::bpftime_rs_queue_stack_lookup(h)
-}
-#[no_mangle]
-pub extern "C" fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 {
-    bloom_filter::bpftime_rs_bloom_bits_needed(entries, hashes)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_push(
-    h: *mut BloomFilter,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
-    bloom_filter::bpftime_rs_bloom_push(h, value, flags)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
-    bloom_filter::bpftime_rs_bloom_peek(h, value)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(
-    entries: u32,
-    depth: u32,
-    pool: *mut u32,
-    stride: *mut u32,
-    bytes: *mut u64,
-) -> u8 {
-    stack_trace::bpftime_rs_stacktrace_layout(entries, depth, pool, stride, bytes)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
-    stack_trace::bpftime_rs_stacktrace_init(h)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
-    stack_trace::bpftime_rs_hash_stack_frames(frames, count)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(
-    h: *mut StackTraceMap,
-    frames: *const u64,
-    count: usize,
-    reuse: u8,
-    fast: u8,
-) -> i64 {
-    stack_trace::bpftime_rs_stacktrace_fill(h, frames, count, reuse, fast)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
-    stack_trace::bpftime_rs_stacktrace_lookup(h, key)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(
-    h: *mut StackTraceMap,
-    key: u32,
-    out: *mut u64,
-) -> i64 {
-    stack_trace::bpftime_rs_stacktrace_remove(h, key, out)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(
-    h: *mut StackTraceMap,
-    key: *const u32,
-    next: *mut u32,
-) -> i64 {
-    stack_trace::bpftime_rs_stacktrace_next_key(h, key, next)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_set_enabled(enabled: *mut bool, value: bool) -> i32 {
     let Some(flag) = enabled.cast::<core::sync::atomic::AtomicBool>().as_ref() else {
         return -sys::EINVAL as i32;
@@ -2071,7 +2196,7 @@ fn missing_storage_fails_before_access() {
         assert!(!bpftime_rs_pid_update(null(), 1, 1, true));
         assert_eq!(bpftime_rs_handler_table_find_free(null(), 1), -1);
         assert!(bpftime_rs_hash_lookup_ptr(null_mut(), &1, null_mut(), 0).is_null());
-        assert_eq!(bpftime_rs_queue_stack_push(null_mut(), &1, 0), -sys::EINVAL);
+        assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
         assert_eq!(
             bpftime_rs_stacktrace_layout(1, 1, null_mut(), &mut 0, &mut 0),
             0

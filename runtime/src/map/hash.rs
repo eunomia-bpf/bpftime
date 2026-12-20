@@ -74,16 +74,24 @@ unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
     h
 }
 
-// Constant widths let the compiler fold common integer keys into a single load.
+// Constant widths fold integer keys into a single load.
 #[inline]
-unsafe fn hash_key(key: *const u8, size: usize) -> u64 {
+#[forbid(unsafe_code)]
+pub(crate) fn hash(size: usize, read: impl FnOnce(usize) -> u64) -> u64 {
     match size {
-        4 => hash_bytes::<false>(key, 4),
-        8 => hash_bytes::<false>(key, 8),
-        _ => hash_bytes::<false>(key, size),
+        4 => read(4),
+        8 => read(8),
+        _ => read(size),
     }
 }
-
+#[inline(always)]
+pub(crate) unsafe fn read(key: *const u8, n: usize) -> u64 {
+    if key.is_null() {
+        0
+    } else {
+        hash_bytes::<false>(key, n)
+    }
+}
 #[forbid(unsafe_code)]
 impl Map {
     fn slot_raw(&self, i: u32) -> *mut u8 {
@@ -135,7 +143,7 @@ impl Map {
     unsafe fn bucket_index(&self, key: *const u8) -> usize {
         let key_size = self.key_size as usize;
         let nb = self.num_buckets as usize;
-        hash_key(key, key_size) as usize & (nb - 1)
+        hash(key_size, |n| read(key, n)) as usize & (nb - 1)
     }
     unsafe fn alloc_slot(&self) -> Option<(u32, u32)> {
         let max = self.max_elements as usize;
@@ -177,11 +185,21 @@ impl Map {
             }
         }
     }
+    // Aligned integer keys use the same atomic widths as the shared byte copy.
+    #[inline]
+    unsafe fn matches(&self, idx: u32, key: *const u8) -> bool {
+        let p = self.key_of(idx);
+        match self.key_size {
+            4 => atomic_cmp_bytes(p, key, 4),
+            8 => atomic_cmp_bytes(p, key, 8),
+            n => atomic_cmp_bytes(p, key, n as usize),
+        }
+    }
     unsafe fn find_locked(&self, b: usize, key: *const u8) -> (u32, u32) {
         let mut prev = END_IDX;
         let mut idx = self.bucket(b).head_idx.load(Relaxed);
         while idx < self.max_elements {
-            if atomic_cmp_bytes(self.key_of(idx), key, self.key_size as usize) {
+            if self.matches(idx, key) {
                 break;
             }
             prev = idx;
@@ -220,12 +238,12 @@ impl Map {
         self.count.fetch_sub(1, AcqRel);
         0
     }
+    #[inline(always)]
     unsafe fn find_slot(&self, key: *const u8, value_out: *mut u8) -> u32 {
         let max = self.max_elements;
         if max == 0 {
             return END_IDX;
         }
-        let key_size = self.key_size as usize;
         let value_size = self.value_size as usize;
         let bh = self.bucket(self.bucket_index(key));
         loop {
@@ -240,7 +258,7 @@ impl Map {
                     restart = true;
                     break;
                 }
-                let eq = atomic_cmp_bytes(self.key_of(idx), key, key_size);
+                let eq = self.matches(idx, key);
                 if eq && !value_out.is_null() {
                     atomic_load_bytes(self.value_of(idx), value_out, value_size);
                 }
@@ -296,71 +314,50 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
         total,
     ))
 }
-pub(crate) fn bpftime_rs_hash_required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
+pub(crate) fn required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
     layout(n, k, v, lru).map_or(0, |(_, size)| size)
 }
-pub(crate) unsafe fn bpftime_rs_hash_init(
-    base: *mut u8,
-    size: usize,
-    n: usize,
-    k: usize,
-    v: usize,
-    lru: u32,
-) -> i32 {
-    let Some((map, total)) = layout(n, k, v, lru) else {
-        return -EINVAL as i32;
+pub(crate) unsafe fn init(base: *mut u8, p: &crate::ffi::MapPlan) {
+    let Some((map, total)) = layout(p.entries as usize, p.key as usize, p.width(), p.lru.into())
+    else {
+        return;
     };
-    if base.is_null() || size < total {
-        return -EINVAL as i32;
-    }
     atomic_zero_bytes(base, total);
     base.cast::<Map>().write(map);
     let map = &*base.cast::<Map>();
     for b in 0..map.num_buckets {
         map.bucket(b as usize).head_idx.store(END_IDX, Relaxed);
     }
-    0
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
-    base.cast::<Map>()
-        .as_ref()
-        .map_or(0, |map| map.count.load(Acquire) as u64)
+#[forbid(unsafe_code)]
+pub(crate) fn count(map: Option<&Map>) -> u64 {
+    map.map_or(0, |m| m.count.load(Acquire) as u64)
 }
-
-pub(crate) unsafe fn bpftime_rs_hash_value_size(base: *const u8) -> usize {
-    base.cast::<Map>()
-        .as_ref()
-        .map_or(0, |map| map.value_size as usize)
-}
-
-pub(crate) unsafe fn bpftime_rs_hash_lookup_ptr(
-    base: *mut u8,
-    key: *const u8,
-    value_out: *mut u8,
-    mark_used: u32,
-) -> *mut u8 {
-    if base.is_null() || key.is_null() {
+#[forbid(unsafe_code)]
+pub(crate) fn lookup(map: Option<&Map>, find: impl FnOnce(&Map) -> u32) -> *mut u8 {
+    let Some(m) = map else {
         return core::ptr::null_mut();
+    };
+    let i = find(m);
+    if i < m.max_elements {
+        m.value_of(i)
+    } else {
+        core::ptr::null_mut()
     }
-    let map = &*(base as *const Map);
-    let idx = map.find_slot(key, value_out);
-    if idx >= map.max_elements {
-        return core::ptr::null_mut();
-    }
-    if mark_used != 0 {
-        map.touch(idx);
-    }
-    map.value_of(idx)
 }
-
-pub(crate) unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
-    if key.is_null() {
-        return 0;
+impl Map {
+    pub(crate) unsafe fn find(&self, key: *const u8, out: *mut u8, mark: u32) -> u32 {
+        if key.is_null() {
+            return END_IDX;
+        }
+        let idx = self.find_slot(key, out);
+        if mark != 0 && idx < self.max_elements {
+            self.touch(idx)
+        }
+        idx
     }
-    hash_key(key, key_size)
 }
-
 pub(crate) unsafe fn update(
     base: *mut u8,
     locks: &Stripes,
@@ -424,7 +421,12 @@ unsafe fn upsert(
         if flags == 1 {
             return -EEXIST;
         }
-        atomic_store_bytes(this.value_of(idx).wrapping_add(offset), value, size);
+        let dst = this.value_of(idx).wrapping_add(offset);
+        match size {
+            8 => atomic_store_bytes(dst, value, 8),
+            4 => atomic_store_bytes(dst, value, 4),
+            _ => atomic_store_bytes(dst, value, size),
+        }
         this.touch(idx);
         return 0;
     }
@@ -511,11 +513,7 @@ unsafe fn evict(this: &Map, locks: &Stripes, blocking: bool) -> i64 {
     }
     -ENOMEM
 }
-pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
-    base: *mut u8,
-    key: *const u8,
-    next_key: *mut u8,
-) -> i32 {
+pub(crate) unsafe fn next_key(base: *mut u8, key: *const u8, next_key: *mut u8) -> i32 {
     let Some(this) = base.cast::<Map>().as_ref() else {
         return -EINVAL as i32;
     };
@@ -564,7 +562,7 @@ pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
 }
 
 #[forbid(unsafe_code)]
-pub(crate) fn bpftime_rs_hash_next_prime(mut n: usize) -> usize {
+pub(crate) fn next_prime(mut n: usize) -> usize {
     n = n.max(2);
     loop {
         let mut d = 2;

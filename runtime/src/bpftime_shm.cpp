@@ -29,6 +29,39 @@ extern "C" long bpftime_raw_bpf_syscall(long cmd, void *attr,
 
 // Weak fallbacks for a CPU-only build without the NVIDIA GPU attach backend;
 // the backend's strong definitions override these when it is linked.
+extern "C" __attribute__((weak)) int
+bpftime_gpu_map_alloc(int, const char *, const bpftime::bpf_map_attr *)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_map_free(int)
+{
+}
+extern "C" __attribute__((weak)) void *bpftime_gpu_map_lookup(int, const void *,
+							      bool)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) long
+bpftime_gpu_map_update(int, const void *, const void *, uint64_t, bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) long bpftime_gpu_map_delete(int, const void *,
+							     bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) int bpftime_gpu_map_next_key(int, const void *,
+							      void *, bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) uint64_t bpftime_gpu_map_thread_count(int)
+{
+	return 0;
+}
+
 extern "C" __attribute__((weak)) void *bpftime_gpu_create_attach_state(void)
 {
 	return nullptr;

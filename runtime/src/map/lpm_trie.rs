@@ -21,8 +21,8 @@
 //! and indices keep every path panic-free.
 
 use crate::sys::{
-    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, read_key,
-    EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
+    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, EBUSY,
+    EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
 };
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 const NIL: u32 = u32::MAX;
@@ -43,7 +43,7 @@ struct NodeHdr {
 /// Control block at offset 0. Geometry is immutable after initialization;
 /// the counters are atomic for lock-free readers.
 #[repr(C)]
-struct Header {
+pub(crate) struct Header {
     magic: AtomicU32,
     root: AtomicU32,
     fresh: AtomicU32, // Fresh nodes first, then freed nodes via the ring.
@@ -115,7 +115,7 @@ impl Header {
 
 impl Header {
     /// # Safety: `base` is null or a mapped `Header` region.
-    unsafe fn at<'a>(base: *mut u8) -> Option<&'a Self> {
+    pub(crate) unsafe fn at<'a>(base: *mut u8) -> Option<&'a Self> {
         base.cast::<Self>()
             .as_ref()
             .filter(|h| h.magic.load(Ordering::Relaxed) == MAGIC)
@@ -208,7 +208,12 @@ impl Header {
     }
 
     /// Lock-free longest-prefix lookup with bounded depth and 8 retries.
-    unsafe fn lookup(&self, key: *const u8, key_prefix: u32, err_out: *mut i32) -> *mut u8 {
+    pub(crate) unsafe fn lookup(
+        &self,
+        key: *const u8,
+        key_prefix: u32,
+        err_out: *mut i32,
+    ) -> *mut u8 {
         for _ in 0..LOOKUP_ATTEMPTS {
             let tail = self.ring_tail.load(Ordering::Acquire);
             let (mut found, mut idx) = (NIL, self.root.load(Ordering::Acquire));
@@ -243,7 +248,7 @@ impl Header {
     }
 
     /// First-key iteration follows the leftmost child to the first real node.
-    unsafe fn first_key(&self, out: *mut u8) -> i32 {
+    pub(crate) unsafe fn first_key(&self, out: *mut u8) -> i32 {
         for _ in 0..LOOKUP_ATTEMPTS {
             let tail = self.ring_tail.load(Ordering::Acquire);
             let (mut found, mut idx) = (NIL, self.root.load(Ordering::Acquire));
@@ -276,7 +281,16 @@ impl Header {
         -(EBUSY as i32)
     }
     /// Insert or update one key; the C++ writer lock serializes callers.
-    unsafe fn update(&self, key: *const u8, key_prefix: u32, value: *const u8, flags: u64) -> i64 {
+    pub(crate) unsafe fn update(
+        &self,
+        key: *const u8,
+        key_prefix: u32,
+        value: *const u8,
+        flags: u64,
+    ) -> i64 {
+        if value.is_null() || flags > BPF_EXIST {
+            return -EINVAL;
+        }
         // `slot` addresses either root or a child field in the flat buffer.
         let mut slot = &self.root;
         let mut idx;
@@ -355,7 +369,7 @@ impl Header {
     }
 
     /// Remove one key; the C++ writer lock serializes callers.
-    unsafe fn delete(&self, key: *const u8, key_prefix: u32) -> i64 {
+    pub(crate) unsafe fn delete(&self, key: *const u8, key_prefix: u32) -> i64 {
         let mut trim = &self.root;
         let mut trim2 = trim;
         let mut parent = NIL;
@@ -425,98 +439,31 @@ impl Header {
     }
 }
 
-/// Validate an initialized buffer and its map-sized LPM key.
-unsafe fn checked_key<'a>(base: *mut u8, key: *const u8) -> Option<(&'a Header, u32)> {
-    let h = Header::at(base)?;
-    if key.is_null() {
-        return None;
-    }
-    let prefix = read_key(key);
-    (prefix <= h.max_prefixlen).then_some((h, prefix))
+#[forbid(unsafe_code)]
+pub(crate) fn checked_key(h: Option<&Header>, prefix: u32) -> Option<(&Header, u32)> {
+    h.filter(|h| prefix <= h.max_prefixlen).map(|h| (h, prefix))
 }
-
-/// Buffer size required for the parameters, or 0 if invalid.
-pub(crate) fn bpftime_runtime_rs_lpm_required_bytes(
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-) -> usize {
-    Header::layout(key_size, value_size, max_entries).map_or(0, |(_, total)| total)
+#[forbid(unsafe_code)]
+pub(crate) fn required_bytes(k: u32, v: u32, n: u32) -> usize {
+    Header::layout(k, v, n).map_or(0, |(_, len)| len)
 }
-
-/// Initialize an empty trie; 0 on success and `-EINVAL` for invalid geometry,
-/// a null base or an undersized buffer. The caller maps the requested region.
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_init(
-    base: *mut u8,
-    buffer_len: usize,
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-) -> i64 {
-    let Some((h, total)) = Header::layout(key_size, value_size, max_entries) else {
+#[forbid(unsafe_code)]
+pub(crate) fn init((k, v, n): (u32, u32, u32), len: usize, install: impl FnOnce(Header)) -> i64 {
+    let Some((h, _)) = Header::layout(k, v, n).filter(|(_, size)| *size <= len) else {
         return -EINVAL;
     };
-    if base.is_null() || buffer_len < total {
-        return -EINVAL;
-    }
-    base.cast::<Header>().write(h);
+    install(h);
     0
 }
-/// Value pointer for `key`, or NULL with `-ENOENT`, `-EINVAL` or `-EBUSY`.
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_lookup(
-    base: *mut u8,
-    key: *const u8,
-    err_out: *mut i32,
-) -> *mut u8 {
-    let Some((h, prefix)) = checked_key(base, key) else {
-        return fail(err_out, -EINVAL);
-    };
-    h.lookup(key, prefix, err_out)
-}
-
-/// Insert or update `key` with `value`; writes are serialized by the caller.
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_update(
-    base: *mut u8,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
-    if value.is_null() || flags > BPF_EXIST {
-        return -EINVAL;
+#[forbid(unsafe_code)]
+pub(crate) fn first(h: Option<&Header>, start: bool, write: impl FnOnce(&Header) -> i32) -> i32 {
+    match h {
+        None => -EINVAL as i32,
+        Some(h) if start && h.root.load(Ordering::Acquire) != NIL => write(h),
+        _ => -ENOENT as i32,
     }
-    let Some((h, prefix)) = checked_key(base, key) else {
-        return -EINVAL;
-    };
-    h.update(key, prefix, value, flags)
 }
-
-/// Delete `key`; 0 on success or a negative errno.
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *const u8) -> i64 {
-    let Some((h, prefix)) = checked_key(base, key) else {
-        return -EINVAL;
-    };
-    h.delete(key, prefix)
-}
-
-/// First leftmost real key into `out_key`; a non-null `key` yields `-ENOENT`.
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_next_key(
-    base: *mut u8,
-    key: *const u8,
-    out_key: *mut u8,
-) -> i32 {
-    let Some(h) = Header::at(base) else {
-        return -(EINVAL as i32);
-    };
-    if out_key.is_null() {
-        return -(EINVAL as i32);
-    }
-    if !key.is_null() || h.root.load(Ordering::Acquire) == NIL {
-        return -(ENOENT as i32);
-    }
-    h.first_key(out_key)
-}
-
-/// Values currently stored (0 for a null or uninitialized buffer).
-pub(crate) unsafe fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
-    Header::at(base.cast_mut()).map_or(0, |h| h.n_entries.load(Ordering::Relaxed))
+#[forbid(unsafe_code)]
+pub(crate) fn entry_count(h: Option<&Header>) -> u64 {
+    h.map_or(0, |h| h.n_entries.load(Ordering::Relaxed))
 }
