@@ -3,6 +3,10 @@ name = "inline-hook-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/eunomia-bpf/bpftime-inline-hook"
+description = "Safe instruction relocation and ELF parsing for Linux callbacks"
+keywords = ["instrumentation", "tracing", "linux", "no-std"]
+categories = ["no-std", "os::linux-apis"]
 [dev-dependencies]
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
 [lints.rust]

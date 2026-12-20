@@ -3,9 +3,13 @@ name = "inline-hook"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/eunomia-bpf/bpftime-inline-hook"
+description = "Linux inline and GOT callbacks with a C ABI"
+keywords = ["instrumentation", "tracing", "linux", "no-std"]
+categories = ["no-std", "os::linux-apis"]
 [lib]
 crate-type = ["staticlib", "cdylib"]
 test = false
 bench = false
 [dependencies]
-inline-hook-core = { path = "../core" }
+inline-hook-core = { version = "0.1.0", path = "../core" }
