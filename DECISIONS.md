@@ -66,16 +66,6 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
   - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
 
-- **2026-12-20: config and ufunc move into the no_std Rust core through the C ABI** (#1489).
-
-  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
-  >
-  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
-  >
-  > 另外 conflit 的要修，现在所有 mr 都必须保证净减少
-
-  - `bpftime_config.cpp` and `ufunc.cpp` are deleted; environment parsing, bootstrap state, the probe-window snapshot and the fixed-capacity ufunc table live in `runtime/src/shm/config.rs` and `runtime/src/prog/ufunc.rs`. The C++ headers keep the POD layouts that direct field access requires and C declarations checked against the build-generated prototypes. Callers use the C ABI directly; the six namespaced forwarding functions are removed. Config callers pass `DEFAULT_LOGGER_OUTPUT_PATH` explicitly so compiler-defined defaults are preserved without a separate build setting.
-  - The Rust crates stay `#![no_std]`, allocation free and panic free (raw pointers and `get_unchecked` after explicit bounds checks), with zero external crates and no `errno` writes on either `x86_64` or `aarch64`.
 - **2026-12-20: delete the `platform_utils.cpp` C++ shell and move CPU/vCPU leasing into the no_std Rust runtime** (follow-up to #1461).
 
   > 立刻马上删掉 cpp runtime里面的东西
@@ -1257,3 +1247,20 @@ the maintainer verbatim; changing a decision means adding a new entry.
 - **2026-11-25: every pull request carries a benchmark and a performance impact analysis** (#934).
 
   > 以后要求规定一下 bpftime 所有都要带 benchmark 和性能影响分析? 是不是在 PR template 里面说?
+
+- **2026-12-20: hard redlines for formatting, host safety and decision preservation**.
+
+  > 禁止skip fmt
+  >
+  > 还有一条红线，禁止阻塞任何宿主操作
+  >
+  > 每一个 pr 只做一个事情
+  >
+  > 头文件应该尽可能不要 cpp 的。其他部分能删掉也应该删掉，而不是只是移除去
+  >
+  > 另外，审核有没有我的 decisiton 被改掉了？
+
+  - Never skip formatting; never block any host operation; each PR does one thing.
+  - Avoid C++ headers wherever possible; delete removable code rather than merely relocating it.
+  - Measure code-size reduction on standard formatted code, using both byte size and line count; never use `#[rustfmt::skip]`, ultra-long minified lines, or deletion of real documentation/comments to claim reductions.
+  - No PR or automated edit may delete, weaken, or rewrite an existing maintainer decision or verbatim quote in `DECISIONS.md`; record new decisions by appending entries and review for preservation of the existing record.

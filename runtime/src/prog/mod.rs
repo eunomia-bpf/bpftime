@@ -1,3 +1,3 @@
-#[rustfmt::skip] pub(crate) mod helpers;
-#[rustfmt::skip] pub(crate) mod ufunc;
-#[rustfmt::skip] pub(crate) mod platform;
+pub(crate) mod helpers;
+pub(crate) mod platform;
+pub(crate) mod ufunc;
