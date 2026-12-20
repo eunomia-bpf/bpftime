@@ -8,7 +8,7 @@
 // Same default as runtime/include/bpftime_config.hpp, which this target does
 // not include because it pulls in Boost.Interprocess.
 #ifndef DEFAULT_LOGGER_OUTPUT_PATH
-#define DEFAULT_LOGGER_OUTPUT_PATH "~/.bpftime/runtime.log"
+#define DEFAULT_LOGGER_OUTPUT_PATH ""
 #endif
 
 using main_func_t = int (*)(int, char **, char **);
