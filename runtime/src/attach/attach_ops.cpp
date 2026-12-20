@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bpf_attach_ctx.hpp"
+#include "bpftime_logger.hpp"
 #include <bpftime_gpu_hooks.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <handler/handler_manager.hpp>
@@ -286,7 +287,8 @@ struct bpf_attach_ctx::Pass {
 	std::unique_lock<std::mutex> &lock;
 	std::optional<shm_lifecycle_lock> guard{};
 	std::optional<std::string_view> missed{};
-	spdlog::memory_buf_t errors{};
+	char errors[sizeof(LogRecord::data)];
+	size_t used{};
 
 	static int load(void *p, int id, AttachSlot *out)
 	{
@@ -475,7 +477,7 @@ int bpf_attach_ctx::run(K action, const runtime_config *cfg,
 	AttachOps ops{ &pass, action, fd, seq,
 		       seq == BPFTIME_EPOCH_SEQ_MISSING };
 	if (action == K::Init && ops.missing)
-		SPDLOG_WARN(
+		BPFTIME_LOG_WARN(
 			"bpftime: shm epoch state missing; session tracking is disabled");
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 	ops.gpu = true;
@@ -512,7 +514,11 @@ int bpf_attach_ctx::run(K action, const runtime_config *cfg,
 		auto *b = static_cast<Backend *>(s.backend);
 		if (b->impl && s.object && current_link() == s.object)
 			return -EBUSY;
-		return b->ops.detach_by_id(b->self, s.value);
+		int rc = b->ops.detach_by_id(b->self, s.value);
+		if (rc < 0)
+			BPFTIME_LOG_ERROR("Unable to destroy attach link {}: {}",
+					  s.value, rc);
+		return rc;
 	};
 	ops.release = [](AttachSlot s) {
 		if (s.kind == K::Link)
@@ -540,16 +546,18 @@ int bpf_attach_ctx::run(K action, const runtime_config *cfg,
 			bpftime_gpu_destroy_attach_state(ctx.gpu_attach_state);
 	};
 	ops.warn = [](void *p, int id, int rc) {
-		auto &buf = static_cast<Pass *>(p)->errors;
-		spdlog::fmt_lib::format_to(std::back_inserter(buf), "{}{} ({})",
-					   buf.size() ? ", " : "", id, rc);
+		auto &s = *static_cast<Pass *>(p);
+		if (s.used < sizeof(s.errors))
+			s.used = spdlog::fmt_lib::format_to_n(
+					 s.errors + s.used, sizeof(s.errors) - s.used,
+					 "{}{} ({})", s.used ? ", " : "", id, rc)
+					 .out - s.errors;
 	};
 	int rc = bpftime_rs_attach(&ops, slots.get(), capacity, &epoch);
-	auto &buf = pass.errors;
 	if (rc > 0)
-		SPDLOG_WARN(
+		BPFTIME_LOG_WARN(
 			"bpftime: {} handler(s) could not be instantiated: {}",
-			rc, std::string_view(buf.data(), buf.size()));
+			rc, std::string_view(pass.errors, pass.used));
 	return rc;
 }
 } // namespace bpftime

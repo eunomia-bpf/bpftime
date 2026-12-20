@@ -1,70 +1,28 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 #include "bpftime_runtime_rs.h"
-#include "spdlog/spdlog.h"
-#include "spdlog/cfg/env.h"
-#include "spdlog/sinks/base_sink.h"
-#include "spdlog/sinks/stdout_color_sinks.h"
-#include <atomic>
-#include <string_view>
-#include <unistd.h>
+#include <spdlog/common.h>
+#include <utility>
 
 namespace bpftime
 {
-struct log_sink final : spdlog::sinks::base_sink<spdlog::details::null_mutex> {
-	char paths[3][4096]{};
-	std::atomic<int> fd;
-	explicit log_sink(std::string_view target) noexcept
-		: fd(bpftime_log_open(target.data(), target.size(), paths,
-				      sizeof(paths))) {}
-	~log_sink() override
-	{
-		if (fd >= 0)
-			close(fd);
-	}
-	void sink_it_(const spdlog::details::log_msg &msg) noexcept override
-	{
-		int out = fd.exchange(-1); // Drop concurrent or reentrant writes.
-		if (out < 0)
-			return;
-		spdlog::memory_buf_t buf;
-		auto header = msg;
-		header.payload = {};
-		formatter_->format(header, buf);
-		fd = bpftime_log_write(out, paths, buf.data(),
-				       buf.size() ? buf.size() - 1 : 0,
-				       msg.payload.data(), msg.payload.size());
-	}
-	void flush_() override {}
-};
-
-inline void bpftime_set_logger(std::string_view target) noexcept
+// Format directly into a single record. No process logger or output device
+// participates in runtime diagnostics, including before SHM is available.
+template <spdlog::level::level_enum Level, typename... Args>
+inline void log_record(spdlog::format_string_t<Args...> format,
+		       Args &&...args) noexcept
 {
-	const bool console = target == "console";
-	auto logger = std::make_shared<spdlog::logger>(
-		console ? "stderr" : "bpftime_logger");
-	if (console)
-		logger->sinks().push_back(
-			std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
-	else if (!target.empty()) {
-		auto file = std::make_shared<log_sink>(target);
-		if (file->fd >= 0)
-			logger->sinks().push_back(file);
+	if constexpr (Level >= SPDLOG_ACTIVE_LEVEL) {
+		char data[sizeof(LogRecord::data)];
+		auto result = spdlog::fmt_lib::format_to_n(
+			data, sizeof(data), format, std::forward<Args>(args)...);
+		bpftime_log_emit(Level, data, result.out - data);
 	}
-	logger->set_error_handler([](const auto &) {});
-	if (logger->sinks().empty())
-		logger->set_level(spdlog::level::off);
-	else {
-		logger->set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t] %v");
-		logger->flush_on(spdlog::level::info);
-	}
-	spdlog::set_default_logger(logger);
-	if (!logger->sinks().empty())
-		spdlog::cfg::load_env_levels();
-}
-
-inline void bpftime_logger_flush() noexcept
-{
-	if (auto logger = spdlog::default_logger())
-		logger->flush();
 }
 } // namespace bpftime
+
+#define BPFTIME_LOG_DEBUG ::bpftime::log_record<spdlog::level::debug>
+#define BPFTIME_LOG_INFO ::bpftime::log_record<spdlog::level::info>
+#define BPFTIME_LOG_WARN ::bpftime::log_record<spdlog::level::warn>
+#define BPFTIME_LOG_ERROR ::bpftime::log_record<spdlog::level::err>
+#define BPFTIME_LOG_CRITICAL ::bpftime::log_record<spdlog::level::critical>

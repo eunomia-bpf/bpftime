@@ -2,13 +2,11 @@
 #include "bpftime_shm_internal.hpp"
 #include "linux/bpf.h"
 #include <catch2/catch_test_macros.hpp>
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
+#include "unit-test/common_def.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -143,23 +141,18 @@ TEST_CASE("get_stack outside a hook reports an empty stack without logging")
 	// invocation: the helper reports an empty stack, not an error, and
 	// never logs at error level for a probe that runs outside a hook by
 	// design.
-	std::ostringstream output;
-	auto previous = spdlog::default_logger();
-	auto logger = std::make_shared<spdlog::logger>(
-		"get_stack_outside_hook",
-		std::make_shared<spdlog::sinks::ostream_sink_mt>(output));
-	logger->set_level(spdlog::level::err);
-	spdlog::set_default_logger(logger);
+	test_global_shm session("bpftime-stack-log");
+	LogRecord records[64];
+	bpftime_shm_log_ring_drain(records, std::size(records));
 	mock_outside_hook = true;
 	std::array<uint64_t, 2> buffer;
 	buffer.fill(UINT64_MAX);
 	auto copied = capture_stack(buffer, sizeof(buffer), BPF_F_USER_STACK);
 	mock_outside_hook = false;
-	spdlog::set_default_logger(previous);
 	REQUIRE(copied == 0);
 	REQUIRE(buffer[0] == 0);
 	REQUIRE(buffer[1] == 0);
-	REQUIRE(output.str().empty());
+	REQUIRE(bpftime_shm_log_ring_drain(records, std::size(records)) == 0);
 }
 TEST_CASE("get_stack and get_stackid populate caller stack_walk_data in place")
 {

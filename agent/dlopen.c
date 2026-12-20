@@ -44,10 +44,9 @@ void configure_logger(const char *sink)
 		return;
 	const BootstrapConfig *cfg = agent_config();
 	const char *output = cfg->has_log_output ? cfg->log_output : NULL;
-	if (sink && !injected_with_frida && !strcmp(sink, "console") &&
-	    (!output || strcmp(output, "console")))
-		return;
-	set_agent_logger(sink ? sink : output);
+	// The session selects output. No local descriptor is opened, even
+	// when the collector requests console diagnostics.
+	set_agent_logger(sink && *sink ? sink : output);
 }
 
 void quiesce_agent_for_process_exit(void)

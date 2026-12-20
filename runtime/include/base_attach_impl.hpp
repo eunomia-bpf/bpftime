@@ -139,8 +139,7 @@ class base_attach_impl {
 	virtual void *call_attach_specific_function(const std::string &name,
 						    void *data)
 	{
-		SPDLOG_WARN(
-			"Not implemented yet: call_attach_specific_function");
+		// Runtime stack helpers also reach this fallback outside a hook.
 		return nullptr;
 	}
 
@@ -171,13 +170,9 @@ inline uint64_t bpftime_set_retval(uint64_t value) noexcept
 		ctx->override_return(0, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback) {
-		curr_thread_override_return_callback(0, value);
-	} else {
-		spdlog::error(
-			"Called bpftime_set_retval, but no retval callback was set");
+	if (!curr_thread_override_return_callback)
 		return (uint64_t)-EINVAL;
-	}
+	curr_thread_override_return_callback(0, value);
 	return 0;
 }
 
@@ -191,15 +186,9 @@ inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept
 		signal_ctx->override_return(ctx, value);
 		return 0;
 	}
-	if (curr_thread_override_return_callback) {
-		spdlog::debug("Overriding return value for ctx {:x} with {}",
-			      ctx, value);
-		curr_thread_override_return_callback(ctx, value);
-	} else {
-		spdlog::error(
-			"Called bpftime_override_return, but no retval callback was set");
+	if (!curr_thread_override_return_callback)
 		return (uint64_t)-EINVAL;
-	}
+	curr_thread_override_return_callback(ctx, value);
 	return 0;
 }
 

@@ -5,7 +5,6 @@
  */
 #include "unit-test/common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
-#include "spdlog/spdlog.h"
 #include "bpftime_handler.hpp"
 #include <array>
 #include <cstdint>
@@ -35,7 +34,6 @@ static void test_lookup_map(int fd, bpftime::handler_manager &manager_ref)
 		uint32_t key = i;
 		auto val = *(uint64_t *)(map_handler.map_lookup_elem(&key));
 		REQUIRE(val == ((((uint64_t)key) << 32) | 0xffffffff));
-		spdlog::debug("val for {} = {:x}", i, val);
 	}
 }
 
@@ -54,15 +52,12 @@ static void test_get_next_element(int fd, bpftime::handler_manager &manager_ref)
 	uint32_t key = 0;
 	uint32_t next_key = 0;
 	while (map_handler.bpf_map_get_next_key(&key, &next_key) == 0) {
-		spdlog::debug("key = {}, next_key = {}", key, next_key);
 		key = next_key;
 	}
-	spdlog::debug("key = {}, next_key = {}", key, next_key);
 }
 
 static void handle_sub_process()
 {
-	spdlog::info("Subprocess entered");
 	managed_shared_memory segment(open_only, SHM_NAME);
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
 	auto &manager_ref = *manager;
@@ -74,9 +69,7 @@ static void handle_sub_process()
 	test_delete_map(1, manager_ref);
 	test_delete_map(3, manager_ref);
 	manager->clear_all(segment);
-	spdlog::info("Print maps value finished");
 	segment.destroy_ptr(manager);
-	spdlog::info("Subprocess exited");
 	_exit(0);
 }
 
@@ -115,7 +108,6 @@ TEST_CASE("Test shm hash maps with sub process")
 	// test lookup
 	test_lookup_map(1, manager_ref);
 	test_lookup_map(3, manager_ref);
-	spdlog::info("Starting subprocess");
 	int pid = fork();
 	if (pid == 0) {
 		handle_sub_process();

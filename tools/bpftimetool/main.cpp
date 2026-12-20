@@ -13,7 +13,7 @@
 #include <vector>
 #include <spdlog/spdlog.h>
 #include <spdlog/cfg/env.h>
-#include <bpftime_logger.hpp>
+#include "../../syscall-server/log_output.hpp"
 #include <bpftime_shm.hpp>
 #include <bpftime_shm_internal.hpp>
 #include "bpftime_helper_group.hpp"
@@ -182,11 +182,7 @@ int main(int argc, char *argv[])
 	// Resolve the log destination before anything else logs: until this
 	// runs, SPDLOG_* goes to spdlog's default logger, which writes to
 	// stdout regardless of BPFTIME_LOG_OUTPUT.
-	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
-	bpftime::bpftime_set_logger(logger_target == nullptr ?
-					    DEFAULT_LOGGER_OUTPUT_PATH :
-					    logger_target);
-	spdlog::cfg::load_env_levels();
+	bpftime::log_output::setup_cli();
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	tool_arguments args(argv[0], true);
 #else
@@ -253,8 +249,6 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 		auto &runtime_config = bpftime_get_runtime_config();
-		bpftime_set_logger(
-			std::string(runtime_config.get_logger_output_path()));
 		bpf_attach_ctx ctx;
 		ctx.register_attach_impl(
 			{ bpftime::attach::ATTACH_CUDA_PROBE,
