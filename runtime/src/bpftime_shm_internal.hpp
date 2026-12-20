@@ -9,11 +9,11 @@
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
+#include "bpftime_runtime_rs.h"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
 #include <cerrno>
-#include <cstddef>
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
@@ -43,12 +43,8 @@ class shm_lifecycle_lock {
 
 static constexpr std::uint64_t BPFTIME_EPOCH_SEQ_MISSING = UINT64_MAX - 1;
 
-// Shared-memory global tracing session counter.
-// Monotonically incremented by begin_new_session() under shm_lifecycle_lock.
-struct bpftime_global_epoch_state {
-	std::uint64_t epoch_seq = 0;
-};
-
+// The session epoch is an atomic counter in <prefix>_state; this sentinel
+// preserves the agent's missing-epoch behavior.
 static constexpr int BPFTIME_MAX_CPU_COUNT = 1024;
 
 struct bpftime_vcpu_locks {
@@ -261,108 +257,8 @@ struct bpftime_async_tail_call_ring {
 	}
 };
 
-// Fixed-capacity, lock-free PID table stored directly in shared memory.
-// Slot value 0 means empty. Every operation is atomic: no heap/SHM
-// allocation and no interprocess lock, so a process killed mid-operation
-// can never block the other processes attached to the same segment.
-template <std::size_t Capacity> struct atomic_pid_set {
-	static_assert(std::atomic<std::int32_t>::is_always_lock_free,
-		      "PID slots need lock-free atomics in shared memory");
-	std::atomic<std::int32_t> slots[Capacity]{};
-
-	// Idempotent: returns true when pid is present after the call.
-	// A concurrent insert racing a remove of the same pid can occupy two
-	// slots transiently; remove() reclaims all matching slots, and the
-	// bookkeeping callers treat repeated iteration of one pid as harmless.
-	bool insert(int pid) noexcept
-	{
-		if (pid <= 0)
-			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		for (;;) {
-			std::size_t empty = Capacity;
-			for (std::size_t i = 0; i < Capacity; ++i) {
-				auto current = slots[i].load(
-					std::memory_order_acquire);
-				if (current == value)
-					return true;
-				if (empty == Capacity && current == 0)
-					empty = i;
-			}
-			if (empty == Capacity && !reclaim_dead_slots())
-				return false;
-			if (empty == Capacity)
-				continue; // rescan for a reclaimed slot
-			auto expected = std::int32_t(0);
-			if (slots[empty].compare_exchange_strong(
-				    expected, value, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				return true;
-			// Lost the race for this slot; rescan for the
-			// duplicate and another empty slot.
-		}
-	}
-
-	// Runs only when no empty slot remains. Clears slots whose processes
-	// have exited, so admission cannot fail on stale entries left by
-	// processes that never ran their deregistration (e.g. SIGKILL).
-	// Mirrors the runtime pid_is_alive() convention: kill(pid, 0)
-	// succeeds or fails EPERM for live processes, ESRCH means gone.
-	// Zombies stay visible until reaped, as their parent can still
-	// observe them.
-	bool reclaim_dead_slots() noexcept
-	{
-		bool reclaimed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			if (current == 0)
-				continue;
-#if defined(__unix__) || defined(__APPLE__)
-			if (::kill(current, 0) == 0 || errno == EPERM)
-				continue;
-			if (slot.compare_exchange_strong(
-				    current, 0, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				reclaimed = true;
-#endif
-		}
-		return reclaimed;
-	}
-
-	// Clears every slot holding pid; returns true if one was cleared.
-	bool remove(int pid) noexcept
-	{
-		if (pid <= 0)
-			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		bool removed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			while (current == value) {
-				if (slot.compare_exchange_weak(
-					    current, 0,
-					    std::memory_order_acq_rel,
-					    std::memory_order_acquire)) {
-					removed = true;
-					break;
-				}
-			}
-		}
-		return removed;
-	}
-
-	template <typename Callback> void iterate(Callback &&callback) const
-	{
-		for (auto &slot : slots) {
-			auto pid = slot.load(std::memory_order_acquire);
-			if (pid != 0)
-				callback(static_cast<int>(pid));
-		}
-	}
-};
-
-using alive_agent_pids = atomic_pid_set<4096>;
-using alive_syscall_server_pid_set = atomic_pid_set<64>;
+// Lock-free alive-PID tables in <prefix>_state: zero is empty, and a killed
+// owner cannot leave a held cross-process lock.
 
 // Syscall-server handle descriptor hooks. When a syscall server is active it
 // installs both hooks: every handle slot is then backed by a real kernel
@@ -380,7 +276,7 @@ using handle_fd_reserve_hook = int (*)(int min_fd);
 void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook);
 using handle_fd_release_hook = void (*)(int fd);
 void set_handle_fd_release_hook(handle_fd_release_hook hook);
-
+extern "C" void bpftime_pid_iter_trampoline(int pid, void *ctx);
 // global bpftime share memory
 class bpftime_shm {
 	friend class shm_json_import;
@@ -395,14 +291,9 @@ class bpftime_shm {
 
 	// Configuration for the agent. e.g, which helpers are enabled
 	struct bpftime::runtime_config *runtime_config = nullptr;
+	uint8_t *flat_ctrl = nullptr;
+	uint8_t *flat_state = nullptr;
 
-	// Record which pids are injected by agent
-	alive_agent_pids *injected_pids = nullptr;
-
-	// Record which pids own or use the syscall-server side of this shm.
-	alive_syscall_server_pid_set *alive_syscall_server_pids = nullptr;
-
-	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
 	bpftime_async_tail_call_ring *async_tail_call_ring = nullptr;
 
@@ -458,22 +349,18 @@ class bpftime_shm {
 	// Set the configuration object
 	void set_runtime_config(struct runtime_config &&config);
 
-		// Add a pid into alive agent set
-		bool add_pid_into_alive_agent_set(int pid);
-		// Remove a pid from alive agent set
-		bool remove_pid_from_alive_agent_set(int pid);
-		// Iterate over all pids from the alive agent set. Returns false when
-		// the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_agent_set(
-			std::function<void(int)> &&cb);
-		// Add a pid into alive syscall-server set
-		bool add_pid_into_alive_syscall_server_set(int pid);
-		// Remove a pid from alive syscall-server set
-		bool remove_pid_from_alive_syscall_server_set(int pid);
-		// Iterate over all pids from the alive syscall-server set. Returns
-		// false when the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_syscall_server_set(
-			std::function<void(int)> &&cb);
+	bool add_pid_into_alive_agent_set(int pid)
+	{ return bpftime_rs_pid_add(flat_state, 0, pid) != 0; }
+	bool remove_pid_from_alive_agent_set(int pid)
+	{ return bpftime_rs_pid_remove(flat_state, 0, pid) != 0; }
+	bool iterate_all_pids_in_alive_agent_set(std::function<void(int)> &&cb)
+	{ return bpftime_rs_pid_iterate(flat_state, 0, &bpftime_pid_iter_trampoline, &cb) != 0; }
+	bool add_pid_into_alive_syscall_server_set(int pid)
+	{ return bpftime_rs_pid_add(flat_state, 1, pid) != 0; }
+	bool remove_pid_from_alive_syscall_server_set(int pid)
+	{ return bpftime_rs_pid_remove(flat_state, 1, pid) != 0; }
+	bool iterate_all_pids_in_alive_syscall_server_set(std::function<void(int)> &&cb)
+	{ return bpftime_rs_pid_iterate(flat_state, 1, &bpftime_pid_iter_trampoline, &cb) != 0; }
 
 	// Server-side: clear all existing handlers (maps/progs/links/events) and
 	// reset per-session bookkeeping stored in shm. This is used to allow
@@ -538,13 +425,8 @@ private:
 						 bpf_map_type type) const;
 	void init_async_tail_call(bool find_or_create);
 
-	// Roll back a partially installed handler slot after a Boost
-	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
-	// The segment is never grown while mapped: other processes keep the
-	// old mapping, so growing it here would strand them on a smaller
-	// mapping (and a remap would orphan their raw pointers into it).
-	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
-	int report_shm_exhaustion(int fd);
+	// Placement-construct robust vCPU mutexes in the flat state once.
+	void init_flat_vcpu_locks();
 
 	// Calls f() to set a handler. Handler construction and map_init()
 	// allocate in the segment, so exhaustion surfaces here as
@@ -556,7 +438,8 @@ private:
 		try {
 			return f();
 		} catch (const boost::interprocess::bad_alloc &) {
-			return report_shm_exhaustion(fd);
+			SPDLOG_ERROR("SHM exhausted at handler fd {}; increase BPFTIME_SHM_MEMORY_MB", fd);
+			return -ENOMEM;
 		}
 	}
 

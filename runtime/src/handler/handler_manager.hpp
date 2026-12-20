@@ -15,7 +15,7 @@ int32_t bpftime_rs_handler_table_is_allocated(const void *table, uint32_t capaci
 int32_t bpftime_rs_handler_table_find_free(const void *table, uint32_t capacity) noexcept;
 int32_t bpftime_rs_handler_table_reserve(void *table, uint32_t capacity, int32_t fd) noexcept;
 void bpftime_rs_handler_table_publish(void *table, uint32_t capacity, int32_t fd) noexcept;
-void bpftime_rs_handler_table_clear(void *table, uint32_t capacity, int32_t fd) noexcept;
+void bpftime_rs_handler_table_clear(void *table, uint32_t capacity, int32_t fd) noexcept; void bpftime_rs_flat_unlink(const void *prefix) noexcept;
 }
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
@@ -32,17 +32,11 @@ using boost::interprocess::vector;
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
 constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
-// The "_v2" suffix marks the lock-free atomic slot layout. A segment left
-// behind by the previous boost::interprocess::set build stores different
-// objects under the old names, so the v2 names resolve to null and PID
-// bookkeeping fails open instead of interpreting foreign memory as slots.
-constexpr const char *DEFAULT_ALIVE_AGENT_PIDS_NAME = "bpftime_alive_agent_pids_v2";
-constexpr const char *DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME = "bpftime_alive_syscall_server_pids_v2";
 inline const char *get_global_shm_name() { return get_agent_bootstrap_config().global_shm_name; }
 struct shm_remove {
 	shm_remove() : shm_remove(get_global_shm_name()) {}
-	explicit shm_remove(const char *name) { boost::interprocess::shared_memory_object::remove(name); }
-	~shm_remove() { SPDLOG_INFO("Destroy shm {}", get_global_shm_name()); boost::interprocess::shared_memory_object::remove(get_global_shm_name()); }
+	explicit shm_remove(const char *name) { boost::interprocess::shared_memory_object::remove(name); bpftime_rs_flat_unlink(name); }
+	~shm_remove() { SPDLOG_INFO("Destroy shm {}", get_global_shm_name()); boost::interprocess::shared_memory_object::remove(get_global_shm_name()); bpftime_rs_flat_unlink(get_global_shm_name()); }
 };
 using handler_variant = std::variant<unused_handler, bpf_map_handler, bpf_link_handler,
 				     bpf_prog_handler, bpf_perf_event_handler>;

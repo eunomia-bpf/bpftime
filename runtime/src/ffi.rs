@@ -175,3 +175,16 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_flat_attach(prefix: *const u8, mode: i32, ctrl_out: *mut *mut u8, state_out: *mut *mut u8) -> i32 { crate::shm::ctrl_state::bpftime_rs_flat_attach(prefix, mode, ctrl_out, state_out) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_flat_detach(ctrl: *mut u8, state: *mut u8) { crate::shm::ctrl_state::bpftime_rs_flat_detach(ctrl, state) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_flat_unlink(prefix: *const u8) { crate::shm::ctrl_state::bpftime_rs_flat_unlink(prefix) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_vcpu_ptr(s: *mut u8) -> *mut u8 { crate::shm::ctrl_state::bpftime_rs_vcpu_ptr(s) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_vcpu_mark_ready(s: *mut u8) { crate::shm::ctrl_state::bpftime_rs_vcpu_mark_ready(s) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_vcpu_ready(s: *const u8) -> i32 { crate::shm::ctrl_state::bpftime_rs_vcpu_ready(s) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_epoch_bump(s: *mut u8) -> u64 { crate::shm::ctrl_state::bpftime_rs_epoch_bump(s) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_epoch_read(s: *const u8) -> u64 { crate::shm::ctrl_state::bpftime_rs_epoch_read(s) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_ctrl_slot_set(base: *mut u8, i: u32, kind: u32, name: *const u8) -> i32 { crate::shm::ctrl_state::bpftime_rs_ctrl_slot_set(base, i, kind, name) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_ctrl_read(base: *const u8, i: u32, out: *mut u8) -> u32 { crate::shm::ctrl_state::bpftime_rs_ctrl_read(base, i, out) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_pid_add(s: *mut u8, server: i32, value: i32) -> i32 { crate::shm::ctrl_state::bpftime_rs_pid_add(s, server, value) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_pid_remove(s: *mut u8, server: i32, value: i32) -> i32 { crate::shm::ctrl_state::bpftime_rs_pid_remove(s, server, value) }
+#[no_mangle] pub unsafe extern "C" fn bpftime_rs_pid_iterate(s: *const u8, server: i32, cb: crate::shm::ctrl_state::PidCallback, ctx: *mut u8) -> i32 { crate::shm::ctrl_state::bpftime_rs_pid_iterate(s, server, cb, ctx) }

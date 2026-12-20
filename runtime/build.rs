@@ -34,6 +34,7 @@ fn ctype(t: &str) -> String {
         "usize" => "size_t",
         // The alias hides the inner commas from proto()'s naive argument split.
         "Option<RingbufFetchCb>" => "int32_t (*)(void *, void *, size_t)",
+        "PidCallback" | "crate::shm::ctrl_state::PidCallback" => "void (*)(int32_t, void *)",
         other => panic!("unsupported FFI type: {other}"),
     }.into()
 }

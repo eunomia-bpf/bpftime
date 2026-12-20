@@ -111,14 +111,12 @@ struct shm_remove {
 	std::string filename;
 	shm_remove(const std::string &filename) : filename(filename)
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		boost::interprocess::shared_memory_object::remove(filename.c_str()); bpftime_rs_flat_unlink(filename.c_str());
 	}
 
 	~shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		boost::interprocess::shared_memory_object::remove(filename.c_str()); bpftime_rs_flat_unlink(filename.c_str());
 	}
 };
 
