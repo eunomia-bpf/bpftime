@@ -427,7 +427,7 @@ int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 	// The concrete perf-event array lives in attach/kernel_user_map_impl;
 	// reach it only through the weak hook, never by naming its type.
 	long err = bpftime_kernel_user_perf_output(
-		const_cast<void *>(map_handler->get_map_impl_raw()), buf, sz);
+		map_handler->get_map_impl_raw(), buf, sz);
 	if (err < 0) {
 		errno = -err;
 		return -1;

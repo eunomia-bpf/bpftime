@@ -190,13 +190,6 @@ class bpf_map_handler {
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
-	// Raw SHM-resident implementation for the weak kernel-user perf-event
-	// output path; the concrete libbpf-backed type stays private to the
-	// attach library and is never named by the core runtime.
-	const void *get_map_impl_raw() const noexcept
-	{
-		return map_impl_ptr.get();
-	}
 	std::optional<stack_trace_map_impl *>
 	try_get_stack_trace_map_impl() const;
 	robust_shm_mutex &get_map_lock() const
@@ -268,8 +261,7 @@ class bpf_map_handler {
 		return max_entries;
 	}
 
-	// Raw SHM-allocated implementation; the GPU attach backend downcasts
-	// it to the concrete map type across the weak-hook boundary.
+	// Raw SHM implementation for the GPU and kernel-user attach backends.
 	void *get_map_impl_raw() const noexcept
 	{
 		return map_impl_ptr.get();
