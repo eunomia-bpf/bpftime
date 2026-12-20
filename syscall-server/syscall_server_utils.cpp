@@ -534,7 +534,7 @@ static void remove_syscall_server_global_shm() noexcept
 	}
 	shm_lifecycle_lock lifecycle_lock(state.shm_name);
 	shm.remove_pid_from_alive_syscall_server_set(pid);
-	if (!lifecycle_lock.owns_lock() || has_other_alive_syscall_server(-1))
+	if (has_other_alive_syscall_server(-1))
 		return;
 
 	bool alive = false;
@@ -571,10 +571,6 @@ int start_up(syscall_context &ctx)
 		memcpy(state.shm_name, name, sizeof(name));
 		state.owner_pid = getpid();
 		shm_lifecycle_lock lifecycle_lock(state.shm_name);
-		if (!lifecycle_lock.owns_lock()) {
-			state.startup_result = -EAGAIN;
-			return;
-		}
 		const int shm_ownership =
 			initialize_global_shm_with_ownership();
 		if (shm_ownership < 0) {

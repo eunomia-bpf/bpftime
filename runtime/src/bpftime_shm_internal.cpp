@@ -159,10 +159,16 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 	if (lock_fd < 0)
 		return;
 	(void)fchmod(lock_fd, 0666);
-	const int op = shared_non_blocking ? LOCK_SH : LOCK_EX;
-	if (flock(lock_fd, op | LOCK_NB) != 0) {
-		close(lock_fd);
-		lock_fd = -1;
+	// Preload readers use LOCK_SH|LOCK_NB so concurrent agents do
+	// not contend while failing open if a server holds LOCK_EX.
+	const int op =
+		shared_non_blocking ? (LOCK_SH | LOCK_NB) : LOCK_EX;
+	while (flock(lock_fd, op) != 0) {
+		if (errno != EINTR) {
+			close(lock_fd);
+			lock_fd = -1;
+			return;
+		}
 	}
 #else
 	(void)shm_name;
