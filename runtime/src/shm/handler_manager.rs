@@ -24,6 +24,16 @@ pub fn is_allocated(table: &[AtomicU8], fd: i32) -> i32 {
         .is_some_and(|slot| slot.load(Acquire) == SLOT_LIVE) as i32
 }
 
+/// Scan in fd order, skipping free slots and writers still initializing payloads.
+pub fn next_live(table: &[AtomicU8], start: usize) -> i32 {
+    table
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, slot)| slot.load(Acquire) == SLOT_LIVE)
+        .map_or(-1, |(fd, _)| fd as i32)
+}
+
 /// Lowest free (`0`) slot, or `-1` when no free slot remains.
 pub fn find_free(table: &[AtomicU8]) -> i32 {
     table
