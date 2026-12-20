@@ -69,7 +69,9 @@ pub(crate) fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_bootstrap_config(config: *mut BootstrapConfig) {
-    crate::config::bootstrap(&mut *config)
+    if let Some(config) = config.as_mut() {
+        crate::config::bootstrap(config)
+    }
 }
 
 #[no_mangle]
@@ -77,20 +79,29 @@ pub unsafe extern "C" fn bpftime_rs_config_defaults(
     vm: *const c_char,
     log: *const c_char,
 ) -> RuntimeConfig {
-    crate::config::defaults(
-        CStr::from_ptr(vm).to_bytes(),
-        CStr::from_ptr(log).to_bytes(),
-    )
+    let vm = if vm.is_null() {
+        &[][..]
+    } else {
+        CStr::from_ptr(vm).to_bytes()
+    };
+    let log = if log.is_null() {
+        &[][..]
+    } else {
+        CStr::from_ptr(log).to_bytes()
+    };
+    crate::config::defaults(vm, log)
 }
 
-type GoSeccomp = extern "C" fn() -> bool;
+type GoSeccomp = Option<extern "C" fn() -> bool>;
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_config_from_env(
     config: *mut RuntimeConfig,
     go_seccomp: GoSeccomp,
 ) {
-    crate::config::apply(&mut *config, || go_seccomp())
+    if let Some(config) = config.as_mut() {
+        crate::config::apply(config, || go_seccomp.is_some_and(|f| f()))
+    }
 }
 
 #[repr(C)]
