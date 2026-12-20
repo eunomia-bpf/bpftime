@@ -5,19 +5,14 @@
  */
 #ifndef _MAP_COMMON_DEF_HPP
 #define _MAP_COMMON_DEF_HPP
-#include "spdlog/spdlog.h"
-#include <cinttypes>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/containers/vector.hpp>
 #include <cstdint>
-#include <functional>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <atomic>
 #include <chrono>
-#include <sched.h>
 #include <type_traits>
 #endif
-#include "platform_utils.hpp"
 
 namespace bpftime
 {
@@ -28,37 +23,6 @@ using bytes_vec = boost::interprocess::vector<uint8_t, bytes_vec_allocator>;
 using uint64_vec_allocator = boost::interprocess::allocator<
 	uint64_t, boost::interprocess::managed_shared_memory::segment_manager>;
 using uint64_vec = boost::interprocess::vector<uint64_t, uint64_vec_allocator>;
-
-template <class T>
-static inline T ensure_on_certain_cpu(int cpu, std::function<T()> func)
-{
-	static thread_local int currcpu = -1;
-	if (currcpu == my_sched_getcpu()) {
-		return func(currcpu);
-	}
-	cpu_set_t orig, set;
-	CPU_ZERO(&orig);
-	CPU_ZERO(&set);
-	sched_getaffinity(0, sizeof(orig), &orig);
-	CPU_SET(cpu, &set);
-	sched_setaffinity(0, sizeof(set), &set);
-	T ret = func();
-	sched_setaffinity(0, sizeof(orig), &orig);
-	return ret;
-}
-
-template <>
-inline void ensure_on_certain_cpu(int cpu, std::function<void()> func)
-{
-	cpu_set_t orig, set;
-	CPU_ZERO(&orig);
-	CPU_ZERO(&set);
-	sched_getaffinity(0, sizeof(orig), &orig);
-	CPU_SET(cpu, &set);
-	sched_setaffinity(0, sizeof(set), &set);
-	func();
-	sched_setaffinity(0, sizeof(orig), &orig);
-}
 
 static inline bool check_update_flags(uint64_t flags)
 {

@@ -1,7 +1,7 @@
 #include "nv_gpu_shared_hash_map.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
-#include "handler/map_handler.hpp"
+#include <bpftime_runtime_rs.h>
 #include "cuda.h"
 #include "linux/bpf.h"
 #include "spdlog/spdlog.h"
@@ -17,7 +17,7 @@ nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
 	: array_map(memory, value_size, max_entries,
 		    nv_gpu_array_mode::shared),
 	  _key_size(key_size),
-	  _num_buckets(bpftime_hasher::next_prime(max_entries)), _count(0),
+	  _num_buckets(bpftime_rs_hash_next_prime(max_entries)), _count(0),
 	  key_buffer(memory.get_segment_manager())
 {
 	key_buffer.resize((key_size + 4) * _num_buckets);
@@ -28,7 +28,7 @@ nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
 
 void *nv_gpu_shared_hash_map_impl::key_lookup(const void *key)
 {
-	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
 	size_t start_index = index;
 
 	do {
@@ -46,7 +46,7 @@ void *nv_gpu_shared_hash_map_impl::key_lookup(const void *key)
 
 void *nv_gpu_shared_hash_map_impl::elem_lookup(const void *key)
 {
-	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
 	size_t start_index = index;
 
 	do {
@@ -66,7 +66,7 @@ long nv_gpu_shared_hash_map_impl::elem_update(const void *key,
 {
 	if (!bpftime::check_update_flags(flags))
 		return -EINVAL;
-	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
 	size_t start_index = index;
 
 	// Iterate over the hash map using linear probing
@@ -104,7 +104,7 @@ long nv_gpu_shared_hash_map_impl::elem_update(const void *key,
 
 long nv_gpu_shared_hash_map_impl::elem_delete(const void *key)
 {
-	size_t index = bpftime_hasher::hash_func(key, _key_size) % _num_buckets;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
 	size_t start_index = index;
 
 	do {

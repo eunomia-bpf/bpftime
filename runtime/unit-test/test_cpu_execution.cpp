@@ -1,4 +1,3 @@
-#include "bpf_map/userspace/array_map.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
@@ -261,7 +260,8 @@ TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
 	} cleanup_shm{ shm_name };
 	boost::interprocess::managed_shared_memory mem(
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	array_map_impl map(mem, sizeof(uint64_t), 4, 0);
+	array_map_impl map(mem, array_map_kind::PER_CPU, sizeof(uint64_t), 4,
+			   0);
 	uint32_t key = 0;
 	uint64_t val = 99;
 	int err = 0;
@@ -332,8 +332,8 @@ TEST_CASE("Preempted threads on one physical CPU get distinct slots without scra
 	boost::interprocess::managed_shared_memory map_mem(
 		boost::interprocess::create_only, map_shm_name.c_str(),
 		2 << 20);
-	array_map_impl map(map_mem, 64 * sizeof(uint64_t), 1,
-			  bpftime_possible_cpus());
+	array_map_impl map(map_mem, array_map_kind::PER_CPU,
+			   64 * sizeof(uint64_t), 1, bpftime_possible_cpus());
 	g_scratch_map = &map;
 	g_scratch_corruptions = 0;
 	g_scratch_completed = 0;

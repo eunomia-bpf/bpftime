@@ -1,6 +1,4 @@
 #include "unit-test/common_def.hpp"
-#include <bpf_map/userspace/hash_table.hpp>
-#include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <cerrno>
@@ -15,7 +13,7 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 
 	constexpr size_t requested_buckets = 10;
 	const size_t actual_buckets =
-		bpftime_hasher::next_pow2(requested_buckets);
+		bpftime_rs_hash_next_pow2(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
 	hash_map_impl map(segment.shm, requested_buckets, sizeof(uint32_t),
@@ -23,7 +21,7 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 
 	uint32_t key = 0;
 	for (;; ++key) {
-		if (bpftime_hasher::hash_func(&key, sizeof(key)) % actual_buckets ==
+		if (bpftime_rs_hash_hash(&key, sizeof(key)) % actual_buckets ==
 		    actual_buckets - 1)
 			break;
 	}

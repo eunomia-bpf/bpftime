@@ -5,8 +5,6 @@
  */
 #ifndef _BPFTIME_SHM_INTERNAL
 #define _BPFTIME_SHM_INTERNAL
-#include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/ringbuf_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
@@ -24,8 +22,6 @@
 
 namespace bpftime
 {
-template <bool Lru> class basic_hash_map_impl;
-using hash_map_impl = basic_hash_map_impl<false>;
 class shm_lifecycle_lock {
     public:
 	explicit shm_lifecycle_lock(const char *shm_name,
