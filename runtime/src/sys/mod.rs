@@ -67,15 +67,4 @@ impl crate::shm::ring::Ring {
     }
 }
 
-// Cold setup for flat SHM, pending replacement of the Boost opener.
-#[cfg(all(
-    target_pointer_width = "64",
-    any(target_os = "linux", target_os = "macos"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )
-))]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod shm;

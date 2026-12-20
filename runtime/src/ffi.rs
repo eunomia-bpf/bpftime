@@ -1235,3 +1235,14 @@ pub unsafe extern "C" fn bpftime_log_write(
     let body = core::slice::from_raw_parts(msg, n);
     logger::write(fd, &mut *paths.cast(), head, body)
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_map(
+    fd: i32,
+    create: usize,
+    min: usize,
+    prot: i32,
+    len: *mut usize,
+) -> *mut u8 {
+    sys::shm::map(fd, create, min, prot, len)
+}
