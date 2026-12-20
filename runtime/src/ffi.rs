@@ -240,7 +240,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update(
     flags: u64,
     cpu: i32,
 ) -> i64 {
-    array::percpu_update(data, stride, entries, slots, key, value, size, flags, cpu)
+    array::percpu_update(data, (stride, entries, slots), key, value, size, flags, cpu)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
@@ -260,7 +260,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
     let Some(bytes) = stride.checked_mul(ncpu as usize) else {
         return -sys::E2BIG;
     };
-    array::percpu_update(data, stride, entries, slots, key, value, bytes, flags, 0)
+    array::percpu_update(data, (stride, entries, slots), key, value, bytes, flags, 0)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_i32_slot(data: *mut u8, entries: u32, index: i64) -> *mut i32 {
@@ -317,7 +317,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup(
             } else {
                 fd_scratch
             };
-            array::fd_lookup(data, kind, entries, key, s, err, is_prog_fd, syscall)
+            array::fd_lookup(data, kind, entries, key, s, err, (is_prog_fd, syscall))
         }
     }
 }
@@ -403,16 +403,21 @@ pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_update(
         ),
         1 => array::percpu_update(
             data,
-            s,
-            entries,
-            slots,
+            (s, entries, slots),
             key,
             value,
             size as usize,
             flags,
             resolve_cpu(cpu),
         ),
-        2 | 3 => array::fd_update(data, kind, entries, key, value, is_prog_fd, notify, syscall),
+        2 | 3 => array::fd_update(
+            data,
+            kind,
+            entries,
+            key,
+            value,
+            (is_prog_fd, notify, syscall),
+        ),
         4 if cpu == i32::MIN || flags != 0 => -sys::EINVAL,
         _ => array::update(data, size as usize, entries, key, value, flags),
     }
@@ -991,7 +996,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
     if !valid_buffer(fmt, limit) || (!trace && !valid_buffer(dst, size)) {
         return -EINVAL;
     }
-    if len > 96 || len % 8 != 0 || !valid_buffer(data, len) {
+    if len > 96 || !len.is_multiple_of(8) || !valid_buffer(data, len) {
         return -sys::EINVAL;
     }
     let mut args = [0u64; 12];
@@ -1090,7 +1095,9 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
     };
     let cons = load64(tail);
     let off = ring.offset(cons);
-    u8::from(cons % 8 == 0 && cons < load64(head) && load32(data.add(off).cast()) & BUSY == 0)
+    u8::from(
+        cons.is_multiple_of(8) && cons < load64(head) && load32(data.add(off).cast()) & BUSY == 0,
+    )
 }
 
 /// Reserve `size` payload bytes; the caller holds the cross-process reserve
@@ -1113,7 +1120,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
     };
     let tail = load64(tail);
     let pos = load64(head);
-    if pos % 8 != 0 {
+    if !pos.is_multiple_of(8) {
         return fail(err_out, -EINVAL);
     }
     let slot = ringbuf::record_size(size).and_then(|n| ring.reserve(pos, tail, n, Wrap::Pad));
@@ -1177,7 +1184,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
     };
     let mut cons = load64(tail);
     let mut count = 0i32;
-    while cons % 8 == 0 && cons < load64(head) {
+    while cons.is_multiple_of(8) && cons < load64(head) {
         let off = ring.offset(cons);
         let len = load32(data.add(off).cast());
         if len & BUSY != 0 {
@@ -1326,7 +1333,7 @@ pub extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
 unsafe fn commit(data: u64, discard: i32) -> u64 {
-    if data < 8 || data % 8 != 0 || !bpftime_host_ring_header(data - 8) {
+    if data < 8 || !data.is_multiple_of(8) || !bpftime_host_ring_header(data - 8) {
         return -sys::EINVAL as u64;
     }
     bpftime_ringbuf_submit(*((data - 4) as *const i32), data as *mut u8, discard);
