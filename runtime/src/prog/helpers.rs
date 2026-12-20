@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Foreign buffers must be valid for their supplied lengths.
+#![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
-use core::ffi::{c_char, c_int};
-extern "C" {
-    fn printf(fmt: *const c_char, ...) -> c_int;
-    fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
-}
 
-// Keep the pure helper algorithms separate from the legacy formatting ABI.
-#[forbid(unsafe_code)]
 pub(crate) mod algorithms {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -183,7 +176,6 @@ pub(crate) mod algorithms {
 }
 
 #[cfg(target_os = "linux")]
-#[forbid(unsafe_code)]
 pub(crate) mod identity {
     use crate::ffi::procfs::{inode, proc_bytes};
     use core::ffi::CStr;
@@ -325,172 +317,40 @@ pub(crate) mod identity {
         (u64::from(pid) << 32) | u64::from(tid)
     }
 }
-// Copy possibly unaligned arguments into local storage, validate the kernel
-// bprintf grammar and fetch snprintf strings through the fault-safe backend.
-// libc retains exact width, pointer and truncation behavior without a second
-// hand-written renderer. No conversion can consume more than the 12 values.
-unsafe fn prepare(
-    fmt: *const u8,
-    limit: usize,
-    data: u64,
-    len: u64,
-    args: *mut u64,
-    scratch: *mut u8,
-    read: ProbeRead,
-) -> i64 {
-    if fmt.is_null() || len % 8 != 0 || len > 96 || (len != 0 && data == 0) {
-        return -EINVAL;
+
+// Parse only kernel bprintf conversions. Consume bytes lazily through the
+// first NUL, including when the bound extends past the readable mapping.
+pub fn prepare(
+    bytes: impl Iterator<Item = u8>,
+    args: &mut [u64],
+    trace: bool,
+    mut string: impl FnMut(&mut u64) -> bool,
+) -> Result<(), i64> {
+    let mut fmt = bytes.peekable();
+    let mut values = args.iter_mut();
+    while let Some(c) = fmt.next() {
+        match c {
+            0 => return Ok(()),
+            1..=8 | 14..=31 | 127 => return Err(-EINVAL),
+            b'%' if fmt.next_if_eq(&b'%').is_none() => (),
+            _ => continue,
+        }
+        let arg = values.next().ok_or(-EINVAL)?;
+        let flag = |v: &u8| matches!(v, b'0' | b'+' | b'-' | b' ');
+        while fmt.next_if(flag).is_some() {}
+        while fmt.next_if(u8::is_ascii_digit).is_some() {}
+        let long = fmt.next_if_eq(&b'l').is_some();
+        if long {
+            fmt.next_if_eq(&b'l');
+        }
+        match fmt.next() {
+            Some(b'i' | b'd' | b'u' | b'x' | b'X') => (),
+            _ if long => return Err(-EINVAL),
+            Some(b's') if !trace && !string(arg) => return Err(-ENOSPC),
+            Some(b's' | b'c') => (),
+            Some(b'p') if trace || !fmt.peek().is_some_and(u8::is_ascii_alphanumeric) => (),
+            _ => return Err(-EINVAL),
+        }
     }
-    let mut end = 0;
-    while end < limit && fmt.add(end).read() != 0 {
-        end += 1;
-    }
-    if end == limit {
-        return -EINVAL;
-    }
-    if len != 0 {
-        core::ptr::copy_nonoverlapping(data as *const u8, args as *mut u8, len as usize);
-    }
-    let (mut i, mut n, mut used) = (0usize, 0usize, 0usize);
-    while i < end {
-        let c = fmt.add(i).read();
-        i += 1;
-        if (c < 0x20 && !(9..=13).contains(&c)) || c == 0x7f {
-            return -EINVAL;
-        }
-        if c != b'%' {
-            continue;
-        }
-        if i < end && fmt.add(i).read() == b'%' {
-            i += 1;
-            continue;
-        }
-        if n >= len as usize / 8 {
-            return -EINVAL;
-        }
-        while i < end && matches!(fmt.add(i).read(), b'0' | b'+' | b'-' | b' ') {
-            i += 1;
-        }
-        while i < end && fmt.add(i).read().is_ascii_digit() {
-            i += 1;
-        }
-        if i == end {
-            return -EINVAL;
-        }
-        let c = fmt.add(i).read();
-        if c == b's' && !scratch.is_null() {
-            if used == 512 {
-                return -ENOSPC;
-            }
-            let Some(read) = read else {
-                return -EINVAL;
-            };
-            let got = read(
-                scratch.add(used) as u64,
-                (512 - used) as u64,
-                args.add(n).read(),
-                0,
-                0,
-            );
-            args.add(n).write(scratch.add(used) as u64);
-            if got <= 0 {
-                scratch.add(used).write(0);
-                used += 1;
-            } else {
-                used += got as usize;
-            }
-        } else if c != b's'
-            && c != b'c'
-            && !(c == b'p' && (scratch.is_null() || !fmt.add(i + 1).read().is_ascii_alphanumeric()))
-        {
-            if c == b'l' {
-                i += 1;
-                if i < end && fmt.add(i).read() == b'l' {
-                    i += 1;
-                }
-            }
-            if i == end || !matches!(fmt.add(i).read(), b'd' | b'i' | b'u' | b'x' | b'X') {
-                return -EINVAL;
-            }
-        }
-        n += 1;
-        i += 1;
-    }
-    0
+    Err(-EINVAL)
 }
-// Fixed local argument array; macro expansion avoids any panicking indexing.
-macro_rules! render {
-    ($f:ident, $a:expr, $($prefix:expr),+) => {{
-        let p = $a.as_ptr();
-        $f($($prefix),+, p.read(), p.add(1).read(), p.add(2).read(), p.add(3).read(),
-           p.add(4).read(), p.add(5).read(), p.add(6).read(), p.add(7).read(),
-           p.add(8).read(), p.add(9).read(), p.add(10).read(), p.add(11).read())
-    }};
-}
-pub(crate) unsafe fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
-    if fmt == 0 {
-        return -EINVAL as u64;
-    }
-    printf(fmt as *const c_char, a, b, c);
-    0
-}
-pub(crate) unsafe fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    let mut a = [0u64; 12];
-    let rc = prepare(
-        fmt as *const u8,
-        size as usize,
-        data,
-        len,
-        a.as_mut_ptr(),
-        core::ptr::null_mut(),
-        None,
-    );
-    if rc < 0 {
-        return rc as u64;
-    }
-    let ret = render!(printf, a, fmt as *const c_char);
-    if ret < 0 {
-        (-5i64) as u64
-    } else {
-        ret as u64
-    }
-}
-pub(crate) unsafe fn bpftime_rs_snprintf(
-    dst: u64,
-    size: u64,
-    fmt: u64,
-    data: u64,
-    len: u64,
-    read: ProbeRead,
-) -> u64 {
-    if size != 0 && dst == 0 {
-        return (-EINVAL) as u64;
-    }
-    let mut a = [0u64; 12];
-    let mut scratch = [0u8; 512];
-    let rc = prepare(
-        fmt as *const u8,
-        isize::MAX as usize,
-        data,
-        len,
-        a.as_mut_ptr(),
-        scratch.as_mut_ptr(),
-        read,
-    );
-    if rc < 0 {
-        return rc as u64;
-    }
-    let ret = render!(
-        snprintf,
-        a,
-        dst as *mut c_char,
-        size as usize,
-        fmt as *const c_char
-    );
-    if ret < 0 {
-        (-EINVAL) as u64
-    } else {
-        ret as u64 + 1
-    }
-}
-pub(crate) type ProbeRead = Option<unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64>;

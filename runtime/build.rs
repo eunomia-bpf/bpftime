@@ -41,7 +41,6 @@ fn ctype(t: &str) -> String {
         "GoSeccomp" => "bool (*)(void)",
         "ProgArrayNotify" => "void (*)(void)",
         "Option<BpfSyscall>" => "long (*)(long, void *, size_t)",
-        "ProbeRead" => "int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)",
         "PoisonNotify" => "void (*)(size_t, const void *)",
         "u32" => "uint32_t",
         "u64" => "uint64_t",

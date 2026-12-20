@@ -14,9 +14,6 @@
 #include <unistd.h>
 #include <vector>
 
-extern "C" uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t,
-				      uint64_t, uint64_t);
-
 // Ringbuf records are 8-byte headers followed by the payload, both kept
 // adjacent in a power-of-two data area. When a header lands in the very
 // last 8 bytes of the ring, the payload no longer fits behind it inside
@@ -55,13 +52,18 @@ TEST_CASE("ringbuf keeps tail-straddling records contiguous and consumable",
 	// record is written exactly at the current producer offset and the
 	// wrap position is exercised deterministically.
 	for (uint64_t seq = 0; seq < 200; ++seq) {
-		auto *payload = bpftime_ringbuf_reserve(rb_fd, sizeof(rec));
-		REQUIRE(payload != nullptr);
-		auto *r = static_cast<rec *>(payload);
-		r->seq = seq;
-		for (auto &b : r->pad)
-			b = 0;
-		bpftime_ringbuf_submit(rb_fd, payload, 0);
+		rec sample{ seq, {} };
+		if (seq % 2) {
+			REQUIRE(bpf_ringbuf_output(rb_fd, uintptr_t(&sample),
+						   sizeof(sample),
+						   BPF_RB_NO_WAKEUP, 0) == 0);
+		} else {
+			auto payload = bpf_ringbuf_reserve(rb_fd, sizeof(rec),
+							   0, 0, 0);
+			REQUIRE(payload != 0);
+			*reinterpret_cast<rec *>(payload) = sample;
+			REQUIRE(bpf_ringbuf_submit(payload, 0, 0, 0, 0) == 0);
+		}
 
 		// bpf_ringbuf_query (134) sees the submitted record until it
 		// is drained, including across the wrap.
@@ -82,6 +84,12 @@ TEST_CASE("ringbuf keeps tail-straddling records contiguous and consumable",
 		REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_AVAIL_DATA, 0, 0, 0) ==
 			0);
 	}
+	auto discarded = bpf_ringbuf_reserve(rb_fd, sizeof(rec), 0, 0, 0);
+	REQUIRE(discarded != 0);
+	REQUIRE(bpf_ringbuf_discard(discarded, 0, 0, 0, 0) == 0);
+	REQUIRE(bpftime_poll_from_ringbuf(rb_fd, &received, drain) == 0);
+	REQUIRE(bpf_ringbuf_query(rb_fd, BPF_RB_AVAIL_DATA, 0, 0, 0) == 0);
+	REQUIRE(int64_t(bpf_ringbuf_submit(8, 0, 0, 0, 0)) == -EINVAL);
 	auto ids = bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
 			   .get_helper_ids();
 	REQUIRE(std::count(ids.begin(), ids.end(), 134) == 1);
