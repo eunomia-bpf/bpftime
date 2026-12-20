@@ -560,6 +560,17 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> 
     lpm_trie::bpftime_runtime_rs_lpm_entry_count(base)
 }
 
+#[no_mangle]
+pub extern "C" fn bpftime_rs_tail_context(ctx: u64, base: u64, len: usize, user: bool) -> usize {
+    algorithms::tail_context(ctx, base, len, user)
+}
+
+#[repr(C)]
+pub struct StackBounds {
+    lo: usize,
+    hi: usize,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod procfs {
     use super::*;
@@ -588,7 +599,7 @@ pub(crate) mod procfs {
         unsafe { bpftime_host_inode(path.as_ptr(), dev.map_or(core::ptr::null_mut(), |d| d)) }
     }
 
-    pub(crate) fn proc_bytes(path: &CStr) -> Option<impl Iterator<Item = u8>> {
+    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
         struct File(i32);
         impl Drop for File {
             fn drop(&mut self) {
@@ -600,7 +611,7 @@ pub(crate) mod procfs {
             return None;
         }
         let file = File(fd);
-        let mut buf = [0; 512];
+        let mut buf = [0; N];
         let (mut pos, mut end) = (0, 0);
         Some(core::iter::from_fn(move || {
             let File(fd) = &file; // Capture the owner, not just its descriptor.
@@ -615,6 +626,12 @@ pub(crate) mod procfs {
             pos += 1;
             buf.get(pos - 1).copied()
         }))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn bpftime_rs_stack_bounds(sp: usize, tp: usize) -> StackBounds {
+        let (lo, hi) = identity::stack_range(sp, tp).unwrap_or_default();
+        StackBounds { lo, hi }
     }
 
     #[no_mangle]

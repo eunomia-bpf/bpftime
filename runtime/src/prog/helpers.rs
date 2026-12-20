@@ -55,6 +55,19 @@ pub(crate) mod algorithms {
             .unwrap_or(0)
     }
 
+    // A userspace target shares large register contexts (including writes).
+    // Kernel targets and short aliases use a zero-padded 64-byte copy. Outside
+    // the entry region, the verifier must ensure a replacement BPF stack
+    // context has 64 readable bytes: r1 carries no size (#699).
+    pub fn tail_context(ctx: u64, base: u64, len: usize, user: bool) -> usize {
+        match (ctx, len.saturating_sub(ctx.wrapping_sub(base) as usize)) {
+            (0, _) => 0,
+            (_, 0) => 64,
+            (_, n) if user => n,
+            (_, n) => n.min(64),
+        }
+    }
+
     pub const EFAULT: i64 = 14;
 
     // Stack walks repeatedly read adjacent words. Only the current outer
@@ -176,6 +189,37 @@ pub(crate) mod identity {
     use core::ffi::CStr;
     use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 
+    // A worker stack ends at its thread pointer. Only the main stack
+    // may extend to the end of the readable mapping without a nearby TP.
+    #[cold]
+    #[inline(never)]
+    pub fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
+        let mut buf = [0; 159];
+        let mut n = 0;
+        for b in proc_bytes::<4096>(c"/proc/self/maps")? {
+            if b != b'\n' {
+                if let Some(dst) = buf.get_mut(n) {
+                    *dst = b;
+                    n += 1;
+                }
+                continue;
+            }
+            let line = buf.get(..n)?;
+            n = 0;
+            let mut fields = line.split(|&b| b == b'-' || b == b' ');
+            let hex = |s| usize::from_str_radix(core::str::from_utf8(s).ok()?, 16).ok();
+            let lo = hex(fields.next()?)?;
+            let hi = hex(fields.next()?)?;
+            if (lo..hi).contains(&sp) && fields.next()?.starts_with(b"r") {
+                if tp > sp && tp <= hi && tp - sp <= 64 << 20 {
+                    return Some((lo, tp));
+                }
+                return line.ends_with(b"[stack]").then_some((lo, hi));
+            }
+        }
+        None
+    }
+
     static DEV: AtomicU64 = AtomicU64::new(0);
     static INO: AtomicU64 = AtomicU64::new(0);
     static CGROUP: AtomicU64 = AtomicU64::new(0);
@@ -240,7 +284,7 @@ pub(crate) mod identity {
         // Only the unified hierarchy has a v2 ID. Reject truncated files.
         let mut path = [0; 4100];
         let mut left = path.len() - 1;
-        let file = proc_bytes(c"/proc/self/cgroup")?;
+        let file = proc_bytes::<512>(c"/proc/self/cgroup")?;
         let mut bytes = file.take(left).inspect(|_| left -= 1);
         field(&mut bytes, b"0::/")?;
         let suffix = bytes.by_ref().take_while(|&b| b != b'\n');
@@ -258,7 +302,7 @@ pub(crate) mod identity {
         for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
             *dst = b;
         }
-        let mut bytes = proc_bytes(CStr::from_bytes_until_nul(&path).ok()?)?;
+        let mut bytes = proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
         let mut pid = 0i32;
         let mut start = true;
