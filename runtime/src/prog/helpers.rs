@@ -94,10 +94,11 @@ pub(crate) mod identity {
         if cached == 0 {
             let mut device = 0;
             cached = inode(c"/proc/self/ns/pid", Some(&mut device));
-            if cached == 0 {
-                cached = u64::MAX; // Cache unavailable procfs too.
+            if cached == 0 || cached == u64::MAX {
+                cached = u64::MAX; // A failed lookup must not overwrite a concurrent success's device.
+            } else {
+                DEV.store(device, Relaxed);
             }
-            DEV.store(device, Relaxed);
             INO.store(cached, Release);
         }
         cached != u64::MAX && ino == cached && dev == DEV.load(Relaxed)
