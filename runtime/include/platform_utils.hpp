@@ -13,8 +13,8 @@ int32_t bpftime_claim_or_get_async_slot() noexcept;
 void *bpftime_rs_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
 bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
 void bpftime_leave_bpf_exec() noexcept;
-void bpftime_vcpu_override_enter(int32_t vcpu) noexcept;
-void bpftime_vcpu_override_leave() noexcept;
+void bpftime_vcpu_override_enter(int32_t vcpu, int32_t *prev_cpu, bool *prev_leased) noexcept;
+void bpftime_vcpu_override_leave(int32_t prev_cpu, bool prev_leased) noexcept;
 }
 #if __linux__
 #include <sched.h>
@@ -40,8 +40,10 @@ inline int sched_setaffinity(pid_t, size_t, const cpu_set_t *) { return 0; }
 inline uint8_t &bpftime_async_tail_call_hit_slot(uint32_t r) noexcept { return *static_cast<uint8_t *>(bpftime_rs_async_tail_call_hit_slot(r)); }
 // Save/restore the leased BPF CPU around an async tail-call continuation.
 struct scoped_async_vcpu_override {
-	explicit scoped_async_vcpu_override(int v) noexcept { bpftime_vcpu_override_enter(v); }
-	~scoped_async_vcpu_override() noexcept { bpftime_vcpu_override_leave(); }
+	int32_t prev_cpu = 0;
+	bool prev_leased = false;
+	explicit scoped_async_vcpu_override(int v) noexcept { bpftime_vcpu_override_enter(v, &prev_cpu, &prev_leased); }
+	~scoped_async_vcpu_override() noexcept { bpftime_vcpu_override_leave(prev_cpu, prev_leased); }
 	scoped_async_vcpu_override(const scoped_async_vcpu_override &) = delete; scoped_async_vcpu_override &operator=(const scoped_async_vcpu_override &) = delete;
 };
 struct scoped_async_tail_call_depth { // ctor/dtor in bpf_helper.cpp

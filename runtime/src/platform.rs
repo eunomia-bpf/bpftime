@@ -30,11 +30,11 @@ static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
 /// Per-thread state in the host's zeroed buffer; raw-pointer access only, so a signal re-entering on this thread never aliases a reference.
 #[repr(C)]
 struct Tls {
-    bpf_cpu: i32, real_cpu: i32, leased: bool, prefer_async: bool, async_slot: i32, async_hint: u32, tc_hits: [u8; TC_HITS], tc_dirty: bool, override_prev_cpu: i32, override_prev_leased: bool, init: u32,
+    bpf_cpu: i32, real_cpu: i32, leased: bool, prefer_async: bool, async_slot: i32, async_hint: u32, tc_hits: [u8; TC_HITS], tc_dirty: bool, init: u32,
 }
 const TLS_DEFAULT: Tls = Tls {
     bpf_cpu: OUTSIDE_EXEC, real_cpu: LAZY_UNSET, leased: false, prefer_async: false, async_slot: -1,
-    async_hint: 0, tc_hits: [0; TC_HITS], tc_dirty: false, override_prev_cpu: 0, override_prev_leased: false, init: TLS_MAGIC,
+    async_hint: 0, tc_hits: [0; TC_HITS], tc_dirty: false, init: TLS_MAGIC,
 };
 const _: () = assert!(core::mem::size_of::<Tls>() <= 64);
 #[inline] fn tls() -> *mut Tls {
@@ -125,10 +125,14 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
         (*t).prefer_async = false; (*t).real_cpu = LAZY_UNSET; (*t).bpf_cpu = OUTSIDE_EXEC;
     }
 }
-#[no_mangle] pub extern "C" fn bpftime_vcpu_override_enter(vcpu: i32) {
+#[no_mangle] pub extern "C" fn bpftime_vcpu_override_enter(vcpu: i32, prev_cpu: *mut i32, prev_leased: *mut bool) {
     let t = tls();
-    unsafe { (*t).override_prev_cpu = (*t).bpf_cpu; (*t).override_prev_leased = (*t).leased; if vcpu >= 0 { (*t).bpf_cpu = vcpu; (*t).leased = false; } }
+    unsafe {
+        if !prev_cpu.is_null() { *prev_cpu = (*t).bpf_cpu; }
+        if !prev_leased.is_null() { *prev_leased = (*t).leased; }
+        if vcpu >= 0 { (*t).bpf_cpu = vcpu; (*t).leased = false; }
+    }
 }
-#[no_mangle] pub extern "C" fn bpftime_vcpu_override_leave() {
-    unsafe { let t = tls(); (*t).bpf_cpu = (*t).override_prev_cpu; (*t).leased = (*t).override_prev_leased; }
+#[no_mangle] pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
+    unsafe { let t = tls(); (*t).bpf_cpu = prev_cpu; (*t).leased = prev_leased; }
 }
