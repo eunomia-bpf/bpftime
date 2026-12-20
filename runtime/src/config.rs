@@ -112,21 +112,23 @@ pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {
     c
 }
 
-// Longest decimal prefix, as with from_chars. Reject overflow before clamping.
+// Parse the signed decimal prefix before clamping. Reject overflow.
+fn decimal<T: core::str::FromStr>(value: &[u8]) -> Option<T> {
+    let s = trim(value);
+    let sign = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let digits = s
+        .get(sign..)?
+        .iter()
+        .take_while(|d| d.is_ascii_digit())
+        .count();
+    core::str::from_utf8(s.get(..sign + digits)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
 fn number<T: core::str::FromStr>(key: &CStr) -> Option<T> {
-    env(key, |v| {
-        let s = trim(v?);
-        let sign = usize::from(s.starts_with(b"-"));
-        let digits = s
-            .get(sign..)?
-            .iter()
-            .take_while(|d| d.is_ascii_digit())
-            .count();
-        core::str::from_utf8(s.get(..sign + digits)?)
-            .ok()?
-            .parse()
-            .ok()
-    })
+    env(key, |v| decimal(v?))
 }
 
 pub(crate) fn apply(c: &mut RuntimeConfig, go_seccomp: impl FnOnce() -> bool) {
