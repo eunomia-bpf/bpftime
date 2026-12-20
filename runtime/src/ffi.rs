@@ -5,8 +5,8 @@ use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
-use crate::shm::handler_manager;
-use crate::sys::{self, platform, BpfSyscall};
+use crate::shm::{handler_manager, segment};
+use crate::sys::{self, platform, shm::view, BpfSyscall};
 use crate::{
     map::{
         array, bloom_filter, hash, lpm_trie, perf, queue,
@@ -1245,4 +1245,47 @@ pub unsafe extern "C" fn bpftime_rs_shm_map(
     len: *mut usize,
 ) -> *mut u8 {
     sys::shm::map(fd, create, min, prot, len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_file(name: *const c_char, flags: i32) -> i32 {
+    if name.is_null() {
+        return -sys::EINVAL as i32;
+    }
+    sys::shm::file(CStr::from_ptr(name), flags)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_alloc(
+    b: *mut u8,
+    len: usize,
+    start: usize,
+    n: usize,
+    a: usize,
+) -> *mut u8 {
+    view(b, len, start)
+        .and_then(|s| segment::allocate(&s, n, a))
+        .map_or(core::ptr::null_mut(), |i| b.add(i))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_free(b: *mut u8, len: usize, start: usize, p: usize) {
+    view(b, len, start).and_then(|s| segment::release(&s, p));
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_root(
+    b: *mut u8,
+    len: usize,
+    start: usize,
+    name: *const c_char,
+    p: usize,
+) -> usize {
+    if name.is_null() {
+        return 0;
+    }
+    view(b, len, start)
+        .and_then(|s| segment::root(&s, CStr::from_ptr(name).to_bytes_with_nul(), p))
+        .unwrap_or(0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_named(b: *mut u8, len: usize, start: usize) -> usize {
+    view(b, len, start).map_or(0, |s| segment::count(&s))
 }

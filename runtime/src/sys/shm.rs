@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
-use core::ptr;
+use crate::shm::segment::Root;
+use core::{ffi::CStr, ptr, sync::atomic::AtomicUsize};
 
 extern "C" {
+    #[cfg(target_os = "macos")]
+    fn shm_open(name: *const u8, flags: i32, ...) -> i32;
+    #[cfg(target_os = "linux")]
+    fn shm_open(name: *const u8, flags: i32, mode: u32) -> i32;
+    fn shm_unlink(name: *const u8) -> i32;
     fn ftruncate(fd: i32, len: i64) -> i32;
     #[cfg_attr(
         all(target_os = "macos", target_arch = "x86_64"),
@@ -41,13 +47,34 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32, len: *mut usize
     addr
 }
 
+// A leading slash plus a full NAME_MAX component and NUL.
+// flags == -1 requests unlink. Opens use the native O_CLOEXEC flags.
+pub fn file(name: &CStr, flags: i32) -> i32 {
+    let name = name.to_bytes_with_nul();
+    let mut buf = [0; 257];
+    let p = match name {
+        [b'/', ..] => name.as_ptr(),
+        _ if (2..=256).contains(&name.len()) => {
+            buf[0] = b'/';
+            buf[1..=name.len()].copy_from_slice(name);
+            buf.as_ptr()
+        }
+        _ => return -super::EINVAL as i32,
+    };
+    unsafe {
+        if flags == -1 {
+            shm_unlink(p)
+        } else {
+            shm_open(p, flags, 0o600u32)
+        }
+    }
+}
+
 #[test]
 fn reject_unsized_shm_before_mapping() {
     extern "C" {
         fn dup(fd: i32) -> i32;
         fn getpid() -> i32;
-        fn shm_open(name: *const u8, flags: i32, ...) -> i32;
-        fn shm_unlink(name: *const u8) -> i32;
         fn munmap(addr: *mut u8, len: usize) -> i32;
     }
     let mut buf = *b"/bpftime-00000000\0";
@@ -62,7 +89,7 @@ fn reject_unsized_shm_before_mapping() {
     };
     let mut len = 0;
     unsafe {
-        let fd = shm_open(buf.as_ptr(), flags, 0o600u32);
+        let fd = file(CStr::from_ptr(buf.as_ptr().add(1).cast()), flags);
         assert!(fd >= 0);
         assert_eq!(shm_unlink(buf.as_ptr()), 0);
         assert!(map(dup(fd), 0, 1, 3, &mut len).is_null());
@@ -74,5 +101,37 @@ fn reject_unsized_shm_before_mapping() {
         p.add(4095).write_volatile(1);
         assert_eq!(p.add(4095).read_volatile(), 1);
         munmap(p, len);
+    }
+}
+
+// Layout 1 ends with 16 roots following the platform mutex.
+pub struct Segment {
+    base: *mut u8,
+    len: usize,
+    first: usize,
+}
+pub unsafe fn view(base: *mut u8, len: usize, first: usize) -> Option<Segment> {
+    let addr = base as usize;
+    (addr != 0
+        && (addr | first) % 8 == 0
+        && (24 + size_of::<[Root; 16]>()..=len).contains(&first)
+        && len <= isize::MAX as usize)
+        .then_some(Segment { base, len, first })
+}
+impl Segment {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn first(&self) -> usize {
+        self.first
+    }
+    pub fn addr(&self) -> usize {
+        self.base as usize
+    }
+    pub fn word(&self, i: usize) -> Option<&AtomicUsize> {
+        (i % 8 == 0 && i < (self.len & !7)).then(|| unsafe { &*self.base.add(i).cast() })
+    }
+    pub fn roots(&self) -> &[Root; 16] {
+        unsafe { &*self.base.add(self.first).cast::<[Root; 16]>().sub(1) }
     }
 }

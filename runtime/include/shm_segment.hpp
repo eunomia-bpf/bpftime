@@ -1,68 +1,87 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "robust_shm_mutex.hpp"
-#include <bit>
-#include <cstring>
+#include <bpftime_runtime_rs.h>
 #include <memory>
-#include <utility>
 
 namespace bpftime
 {
 enum segment_mode { create_only, open_or_create, open_only, open_read_only };
 inline constexpr const char *anonymous_instance = nullptr;
 
-// Only this header and relative offsets live in the mapping. Named roots
-// are published once at setup. Their lifetime is protected by the session.
 struct segment_header {
 	std::atomic<uint64_t> magic;
 	size_t size;
 	std::atomic<size_t> available;
 	robust_shm_recovering_mutex lock;
-	struct root {
-		std::atomic<size_t> offset;
-		char name[64];
-	} roots[16];
-	struct allocation {
-		size_t start, count, slot;
-	};
-	static allocation &prefix(void *p)
+	alignas(size_t) unsigned char roots[16][72];
+
+	[[noreturn]] static void fail(const char *msg = nullptr);
+	void *allocate_aligned(size_t n, size_t a, const std::nothrow_t &) noexcept
 	{
-		return static_cast<allocation *>(p)[-1];
+		robust_shm_lock_guard g(lock);
+		return g.owns_lock() ?
+			bpftime_rs_alloc(this, size, sizeof(*this), n, a) :
+			nullptr;
 	}
-	void *allocate_aligned(size_t bytes, size_t alignment,
-			       const std::nothrow_t &) noexcept;
-	void *allocate(size_t bytes, size_t alignment = alignof(max_align_t));
-	void deallocate(void *p) noexcept;
-	bool publish(const char *name, void *p);
-	[[noreturn]] static void exhausted();
-	[[noreturn]] static void duplicate();
+	void *allocate(size_t n, size_t a = alignof(max_align_t))
+	{
+		if (auto p = allocate_aligned(n, a, std::nothrow))
+			return p;
+		fail();
+	}
+	void deallocate(void *p) noexcept
+	{
+		robust_shm_lock_guard g(lock);
+		if (g.owns_lock())
+			bpftime_rs_free(this, size, sizeof(*this),
+					uintptr_t(p) - uintptr_t(this));
+	}
+	static size_t &count(void *p)
+	{
+		return *reinterpret_cast<size_t *>(uintptr_t(p) - 16);
+	}
 	template <class T> void destroy_ptr(T *p)
 	{
 		if (p) {
-			std::destroy_n(p, prefix(p).count);
+			std::destroy_n(p, count(p));
 			deallocate(p);
 		}
 	}
-	template <class T, class... Args>
-	T *make(size_t n, const char *name, Args &&...args)
+	template <class T, class... A>
+	T *make(size_t n, const char *name, A &&...args)
 	{
-		if (!n || n > SIZE_MAX / sizeof(T))
-			exhausted();
-		auto *p = static_cast<T *>(allocate(n * sizeof(T), alignof(T)));
-		auto cleanup = [this](T *ptr) { destroy_ptr(ptr); };
-		std::unique_ptr<T, decltype(cleanup)> rollback(p, cleanup);
-		auto &count = prefix(p).count;
-		for (; count < n; ++count)
-			std::construct_at(p + count,
-					  std::forward<Args>(args)...);
-		return !name || publish(name, p) ? rollback.release() : nullptr;
+		if (n > SIZE_MAX / sizeof(T))
+			fail();
+		auto p = static_cast<T *>(allocate(n * sizeof(T), alignof(T)));
+		auto drop = [this](T *q) { destroy_ptr(q); };
+		std::unique_ptr<T, decltype(drop)> guard(p, drop);
+		auto &i = count(p);
+		for (i = 0; i < n; ++i)
+			std::construct_at(p + i, std::forward<A>(args)...);
+		if (name) {
+			robust_shm_lock_guard g(lock);
+			auto off = uintptr_t(p) - uintptr_t(this);
+			if (!g.owns_lock())
+				fail();
+			auto root = bpftime_rs_root(this, size, sizeof(*this),
+						    name, off);
+			if (!root)
+				fail();
+			if (root != off)
+				return nullptr;
+		}
+		return guard.release();
 	}
 };
 
 class managed_shared_memory {
-	segment_header *header = nullptr;
-	size_t length = 0;
-	bool readonly = false, owner = false;
+	using H = segment_header;
+	struct {
+		H *ptr;
+		size_t len;
+		bool ro, owner;
+	} m{};
 	template <class T> struct builder {
 		managed_shared_memory &mem;
 		const char *name;
@@ -73,105 +92,79 @@ class managed_shared_memory {
 			n = count;
 			return *this;
 		}
-		template <class... Args> T *operator()(Args &&...args)
+		template <class... A> T *operator()(A &&...args)
 		{
-			if (reuse && name) {
-				if (auto p = mem.find<T>(name).first)
-					return p;
-			}
-			auto *p = mem.get_segment_manager()->template make<T>(
-				n, name, std::forward<Args>(args)...);
+			auto p = reuse ? mem.find<T>(name).first : nullptr;
+			if (!p)
+				p = mem.get_segment_manager()->template make<T>(
+					n, name, std::forward<A>(args)...);
 			if (!p && reuse)
 				p = mem.find<T>(name).first;
 			if (!p)
-				segment_header::duplicate();
+				H::fail("duplicate segment object");
 			return p;
 		}
 	};
 
     public:
-	using segment_manager = segment_header;
+	using segment_manager = H;
 	managed_shared_memory() = default;
-	managed_shared_memory(segment_mode mode, const char *name,
-			      size_t bytes = 0);
-	managed_shared_memory(const managed_shared_memory &) = delete;
+	managed_shared_memory(segment_mode, const char *, size_t = 0);
 	managed_shared_memory &operator=(managed_shared_memory &&other) noexcept
 	{
-		std::swap(header, other.header);
-		std::swap(length, other.length);
-		std::swap(readonly, other.readonly);
-		std::swap(owner, other.owner);
+		std::swap(m, other.m);
 		return *this;
 	}
 	~managed_shared_memory();
-	static bool remove(const char *name);
-	static bool exists(const char *name) noexcept;
-	segment_header *get_segment_manager() const;
-	void *get_address() const
+	static bool remove(const char *);
+	static bool exists(const char *) noexcept;
+	H *get_segment_manager() const
 	{
-		return header;
+		if (!m.ptr || m.ro)
+			H::fail("no writable segment");
+		return m.ptr;
 	}
-	bool created() const
+	void *get_address() const { return m.ptr; }
+	bool created() const { return m.owner; }
+	size_t get_size() const { return m.len; }
+	size_t get_free_memory() const { return m.ptr ? m.ptr->available.load() : 0; }
+	size_t get_num_named_objects() const
 	{
-		return owner;
+		return bpftime_rs_named(m.ptr, m.len, sizeof(H));
 	}
-	size_t get_size() const
+	void *allocate(size_t n) { return get_segment_manager()->allocate(n); }
+	void *allocate_aligned(size_t n, size_t a)
 	{
-		return length;
+		return get_segment_manager()->allocate(n, a);
 	}
-	size_t get_free_memory() const
+	void deallocate(void *p) { get_segment_manager()->deallocate(p); }
+	template <class T> builder<T> construct(const char *s)
 	{
-		return header ? header->available.load() : 0;
+		return { *this, s, false };
 	}
-	size_t get_num_named_objects() const;
-	void *allocate(size_t bytes)
+	template <class T> builder<T> find_or_construct(const char *s)
 	{
-		return allocate_aligned(bytes, alignof(max_align_t));
+		return { *this, s, true };
 	}
-	void *allocate_aligned(size_t bytes, size_t alignment)
+	template <class T> std::pair<T *, size_t> find(const char *s) const
 	{
-		return get_segment_manager()->allocate(bytes, alignment);
-	}
-	void deallocate(void *p)
-	{
-		get_segment_manager()->deallocate(p);
-	}
-	template <class T> builder<T> construct(const char *name)
-	{
-		return { *this, name, false };
-	}
-	template <class T> builder<T> find_or_construct(const char *name)
-	{
-		return { *this, name, true };
-	}
-	template <class T> std::pair<T *, size_t> find(const char *name) const
-	{
-		if (!header || !name)
+		auto off = bpftime_rs_root(m.ptr, m.len, sizeof(H), s, 0);
+		if (off < sizeof(H) + 32 || off >= m.len || off % 8 ||
+		    off % alignof(T))
 			return {};
-		for (auto &r : header->roots) {
-			size_t off = r.offset.load(std::memory_order_acquire);
-			if (off >= sizeof(segment_header) +
-					    sizeof(segment_header::allocation) &&
-			    off <= length && !(off % alignof(size_t)) &&
-			    !(off % alignof(T)) && sizeof(T) <= length - off &&
-			    !strncmp(name, r.name, sizeof(r.name))) {
-				auto *p = reinterpret_cast<T *>(
-					uintptr_t(header) + off);
-				auto count = header->prefix(p).count;
-				if (count &&
-				    count <= (length - off) / sizeof(T))
-					return { p, count };
-			}
-		}
-		return {};
+		auto p = reinterpret_cast<T *>(uintptr_t(m.ptr) + off);
+		auto n = H::count(p);
+		if (!n || n > (m.len - off) / sizeof(T))
+			return {};
+		return { p, n };
 	}
 	template <class T> void destroy_ptr(T *p)
 	{
 		get_segment_manager()->destroy_ptr(p);
 	}
-	template <class T> bool destroy(const char *name)
+	template <class T> bool destroy(const char *s)
 	{
-		auto p = find<T>(name).first;
+		auto p = find<T>(s).first;
 		destroy_ptr(p);
 		return p != nullptr;
 	}

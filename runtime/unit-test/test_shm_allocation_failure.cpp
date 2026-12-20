@@ -29,6 +29,8 @@
 #include <unistd.h>
 #include <utility>
 
+using bpftime::managed_shared_memory;
+
 namespace
 {
 struct helper_result {
@@ -40,6 +42,13 @@ struct parent_shm_guard {
 	bool initialized = false;
 	bool pid_added = false;
 	bool added_as_syscall_server = false;
+
+	void open(bpftime::shm_open_type mode = bpftime::shm_open_type::SHM_OPEN_ONLY)
+	{
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(mode);
+		initialized = true;
+	}
 
 	void cleanup()
 	{
@@ -130,20 +139,10 @@ helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 				    const char *max_fd_count,
 				    const char *log_output,
 				    const char *log_level = nullptr,
-				    bool cleanup_shm = true,
-				    std::string *shm_name_out = nullptr,
-				    bool remove_before_start = true)
+				    const shm_remove &segment = shm_remove(
+					    test_shm_name("bpftime-allocation")))
 {
-	const std::string shm_name = "bpftime-shm-allocation-test-" +
-				     std::string(mode) + "-" +
-				     std::to_string(getpid());
-	if (shm_name_out != nullptr) {
-		*shm_name_out = shm_name;
-	}
-	if (remove_before_start) {
-		bpftime::managed_shared_memory::remove(shm_name.c_str());
-	}
-	capture child(shm_name, BPFTIME_SYSCALL_SERVER_LIBRARY);
+	capture child(segment.filename, BPFTIME_SYSCALL_SERVER_LIBRARY);
 	if (!child.pid) {
 		child_env("BPFTIME_SHM_MEMORY_MB", memory_mb);
 		child_env("BPFTIME_MAX_FD_COUNT", max_fd_count);
@@ -154,11 +153,7 @@ helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 		_exit(127);
 	}
 
-	auto result = child.finish();
-	if (cleanup_shm) {
-		bpftime::managed_shared_memory::remove(shm_name.c_str());
-	}
-	return result;
+	return child.finish();
 }
 
 bool wait_for_file(const std::string &path)
@@ -172,9 +167,10 @@ bool wait_for_file(const std::string &path)
 	return false;
 }
 
-helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
-					       live_pid_set set_name)
+void check_live_peer(live_pid_set set_name)
 {
+	test_shm_name shm_name("bpftime-live-peer");
+	shm_remove cleanup(shm_name);
 	const std::string ready_file =
 		"/tmp/bpftime-shm-allocation-ready-" + std::to_string(getpid());
 	const std::string release_file =
@@ -182,7 +178,6 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 		std::to_string(getpid());
 	unlink(ready_file.c_str());
 	unlink(release_file.c_str());
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
 
 	capture child(shm_name, BPFTIME_SYSCALL_SERVER_LIBRARY);
 	if (!child.pid) {
@@ -201,9 +196,7 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
 	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
 	parent_shm_guard parent_shm;
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_OPEN_ONLY);
-	parent_shm.initialized = true;
+	parent_shm.open();
 	if (set_name == live_pid_set::syscall_server) {
 		bpftime::shm_holder.global_shared_memory
 			.add_pid_into_alive_syscall_server_set(getpid());
@@ -223,14 +216,17 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 	parent_shm.cleanup();
 	unlink(ready_file.c_str());
 	unlink(release_file.c_str());
-	return result;
+	INFO(result.output);
+	REQUIRE(WIFEXITED(result.status));
+	REQUIRE(WEXITSTATUS(result.status) == 0);
+	REQUIRE(result.output.empty());
+	REQUIRE(managed_shared_memory::remove(shm_name));
 }
 
 helper_result run_agent_without_shm(bool load_with_dlopen = false)
 {
-	const std::string shm_name = "bpftime-agent-missing-shm-test-" +
-				     std::to_string(getpid());
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
+	test_shm_name shm_name("bpftime-agent-missing-shm-test");
+	shm_remove cleanup(shm_name);
 	capture child(shm_name, load_with_dlopen ? nullptr : BPFTIME_AGENT_LIBRARY);
 	if (!child.pid) {
 		child_env("BPFTIME_TEST_AGENT_LIBRARY", BPFTIME_AGENT_LIBRARY);
@@ -241,9 +237,7 @@ helper_result run_agent_without_shm(bool load_with_dlopen = false)
 		_exit(127);
 	}
 
-	auto result = child.finish();
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
-	return result;
+	return child.finish();
 }
 
 size_t count_occurrences(const std::string &text, const std::string &needle)
@@ -316,14 +310,14 @@ TEST_CASE("File logger rotates before syscall startup and exits safely",
 	REQUIRE(mkdtemp(dir));
 	const auto path = std::string(dir) + "/runtime.log";
 	constexpr auto cap = 5 << 20;
-	std::string shm;
+	test_shm_name shm("bpftime-log");
+	shm_remove cleanup(shm);
 	for (auto mode : { "perf-mmap", "startup-ok", "startup-ok" }) {
 		std::ofstream(path).close();
 		fs::resize_file(path, cap);
 		auto result = run_allocation_helper(mode, "4", "128", path.c_str(),
-						    "debug", false, &shm);
-		auto leaked =
-			bpftime::managed_shared_memory::remove(shm.c_str());
+						    "debug", cleanup);
+		auto leaked = managed_shared_memory::remove(shm);
 		std::ifstream log(path);
 		std::string text{ std::istreambuf_iterator<char>(log), {} };
 		REQUIRE(WIFEXITED(result.status));
@@ -362,13 +356,14 @@ TEST_CASE("Agent resolves dependencies with dlopen without host side effects",
 TEST_CASE("Syscall server removes owned shared memory on normal exit",
 	  "[allocation][syscall_server][cleanup]")
 {
-	std::string shm_name;
+	test_shm_name shm_name("bpftime-owned");
+	shm_remove cleanup(shm_name);
 	auto result = run_allocation_helper("startup-ok", "4", "128", nullptr,
-					    nullptr, false, &shm_name);
+					    nullptr, cleanup);
 
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE_FALSE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
+	REQUIRE_FALSE(managed_shared_memory::remove(shm_name.c_str()));
 }
 
 TEST_CASE("A segment opener rejects an unsized object without resizing it",
@@ -389,55 +384,25 @@ TEST_CASE("A segment opener rejects an unsized object without resizing it",
 TEST_CASE("Syscall server preserves shared memory it only opened",
 	  "[allocation][syscall_server][cleanup]")
 {
-	const std::string shm_name = "bpftime-shm-allocation-test-startup-ok-" +
-				     std::to_string(getpid());
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
-	bpftime::managed_shared_memory existing_segment(
-		bpftime::create_only, shm_name.c_str(), 4 << 20);
-
-	std::string helper_shm_name;
+	test_managed_shm existing("bpftime-existing", 4 << 20);
 	auto result = run_allocation_helper("startup-ok", "4", "128", nullptr,
-					    nullptr, false, &helper_shm_name,
-					    false);
-
-	REQUIRE(helper_shm_name == shm_name);
+					    nullptr, existing.remover);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
+	REQUIRE(existing.shm.get_num_named_objects() > 0);
+	REQUIRE(managed_shared_memory::remove(existing.name));
 }
 
 TEST_CASE("Syscall server keeps shared memory while an agent pid is alive",
 	  "[allocation][syscall_server][cleanup]")
 {
-	const std::string shm_name =
-		"bpftime-shm-allocation-test-live-agent-" +
-		std::to_string(getpid());
-	auto result =
-		run_waiting_helper_with_live_pid(shm_name,
-						 live_pid_set::alive_agent);
-
-	INFO(result.output);
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
-	REQUIRE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
+	check_live_peer(live_pid_set::alive_agent);
 }
 
 TEST_CASE("Syscall server keeps shared memory while a peer server pid is alive",
 	  "[allocation][syscall_server][cleanup]")
 {
-	const std::string shm_name =
-		"bpftime-shm-allocation-test-live-server-" +
-		std::to_string(getpid());
-	auto result =
-		run_waiting_helper_with_live_pid(shm_name,
-						 live_pid_set::syscall_server);
-
-	INFO(result.output);
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
-	REQUIRE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
+	check_live_peer(live_pid_set::syscall_server);
 }
 
 TEST_CASE("Syscall server synthetic files use a cached private temp "
@@ -615,9 +580,8 @@ TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
 	  "keep working",
 	  "[allocation][shm]")
 {
-	const std::string shm_name =
-		"bpftime-shm-exhaustion-test-" + std::to_string(getpid());
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
+	test_shm_name shm_name("bpftime-shm-exhaustion-test");
+	shm_remove cleanup(shm_name);
 	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
 	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
 	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
@@ -686,8 +650,6 @@ TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
-
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
 }
 
 TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-stale shm",
@@ -698,15 +660,11 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 
 	SECTION("Live session: exec'd preloaded child preserves ringbuf and cursor")
 	{
-		const std::string shm =
-			"bpftime-shm-allocation-test-startup-ok-" + tag;
-		bpftime::managed_shared_memory::remove(shm.c_str());
+		test_shm_name shm("bpftime-live-ring");
+		shm_remove cleanup(shm);
 		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) == 0);
 		parent_shm_guard guard;
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		guard.initialized = true;
+		guard.open(bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 		REQUIRE(bpftime::shm_holder.global_shared_memory
 				.add_pid_into_alive_syscall_server_set(
 					getpid()));
@@ -746,8 +704,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		REQUIRE(st.bad == 0);
 
 		const auto child = run_allocation_helper(
-			"startup-ok", "4", "128", nullptr, nullptr, false,
-			nullptr, false);
+			"startup-ok", "4", "128", nullptr, nullptr, cleanup);
 		REQUIRE(WIFEXITED(child.status));
 		REQUIRE(WEXITSTATUS(child.status) == 0);
 
@@ -759,12 +716,12 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		REQUIRE(st.bad == 0);
 
 		guard.cleanup();
-		bpftime::managed_shared_memory::remove(shm.c_str());
 	}
 
 	SECTION("Crashed server: SIGKILL-stale shm is reclaimed and reset")
 	{
-		const std::string shm = "bpftime_ringbuf_stale_" + tag;
+		test_shm_name shm("bpftime-stale-ring");
+		shm_remove cleanup(shm);
 		auto spawn = [&](const std::string &rdy,
 				 const std::string &rel) -> pid_t {
 			unlink(rdy.c_str());
@@ -789,16 +746,12 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		const std::string xa = "/tmp/bpftime-sa-x-" + tag;
 		const std::string rb = "/tmp/bpftime-sb-r-" + tag;
 		const std::string xb = "/tmp/bpftime-sb-x-" + tag;
-		bpftime::managed_shared_memory::remove(shm.c_str());
 
 		pid_t srv_a = spawn(ra, xa);
 		REQUIRE(wait_for_file(ra));
 		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) == 0);
 		parent_shm_guard guard;
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_OPEN_ONLY);
-		guard.initialized = true;
+		guard.open();
 		const int stale_rb = bpftime_maps_create(
 			100, "stale_ring",
 			{ .type = BPF_MAP_TYPE_RINGBUF, .max_ents = 4096 });
@@ -812,10 +765,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 
 		pid_t srv_b = spawn(rb, xb);
 		REQUIRE(wait_for_file(rb));
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_OPEN_ONLY);
-		guard.initialized = true;
+		guard.open();
 		REQUIRE_FALSE(bpftime_is_ringbuf_map(stale_rb));
 		guard.cleanup();
 
@@ -826,7 +776,6 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		REQUIRE(WEXITSTATUS(st) == 0);
 		for (const auto *p : { ra.c_str(), xa.c_str(), rb.c_str(), xb.c_str() })
 			unlink(p);
-		bpftime::managed_shared_memory::remove(shm.c_str());
 	}
 }
 #endif
