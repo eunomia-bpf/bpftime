@@ -3,7 +3,6 @@
 #include "frida_attach_entry.hpp"
 #include <frida-gum.h>
 #include <vector>
-#include "frida_uprobe_attach_impl.hpp"
 namespace bpftime
 {
 namespace attach
@@ -29,9 +28,8 @@ class frida_internal_attach_entry {
 	int ensure_listener(int attach_type);
 	// Runs the failable Frida listener/replace setup after construction.
 	int init(int basic_attach_type);
-	void run_filter_callback(const pt_regs &regs) const;
-	void iterate_uprobe_callbacks(const pt_regs &regs) const;
-	void iterate_uretprobe_callbacks(const pt_regs &regs) const;
+	template <int index>
+	static void on_probe(GumInvocationContext *ctx, gpointer data);
 	frida_internal_attach_entry(const frida_internal_attach_entry &) =
 		delete;
 	frida_internal_attach_entry &

@@ -1,12 +1,9 @@
-# include(../../cmake/frida.cmake)
-include(../uprobe.cmake)
 add_library(
     bpftime_frida_uprobe_attach_impl STATIC
     ${uprobe_sources}
     src/frida_uprobe_attach_impl.cpp
     src/frida_internal_attach_entry.cpp
-    src/frida_attach_entry.cpp
-    src/frida_attach_utils.cpp
+    src/frida_attach_utils.c
     src/frida_register_conversion.c
 )
 add_dependencies(bpftime_frida_uprobe_attach_impl bpftime_base_attach_impl FridaGum spdlog::spdlog)
@@ -18,6 +15,7 @@ target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${SPDLOG_INC
 target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_base_attach_impl spdlog::spdlog dl)
 
 if(APPLE)
+  target_sources(bpftime_frida_uprobe_attach_impl PRIVATE src/frida_attach_utils.cpp)
   # Frida's documented Darwin link set for the static gum library:
   # Foundation/CoreFoundation frameworks plus libbsm and libresolv; propagate
   # publicly so every consumer links standalone across gum versions.
