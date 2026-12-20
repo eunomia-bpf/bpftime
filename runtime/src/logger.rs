@@ -23,21 +23,22 @@ pub fn setup(target: &[u8], home: Option<&[u8]>, paths: &mut Paths) -> i32 {
 }
 
 pub const CAP: usize = 5 << 20;
-pub fn write(fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
-    let end = log::end(fd);
-    if !(0..=CAP as i64).contains(&end) {
-        return log::disable(fd);
+pub fn write(mut fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
+    for rotated in [false, true] {
+        let Some(end) = log::try_end(fd) else {
+            return fd;
+        };
+        if end < 0 || end > CAP as i64 {
+            return log::disable(fd);
+        }
+        if end as usize + header.len() + msg.len() < CAP {
+            return log::put(fd, header, msg, end);
+        }
+        if rotated || !log::rotate(paths) {
+            return log::disable(fd);
+        }
+        log::disable(fd);
+        fd = log::create(&mut paths[0]);
     }
-    if end as usize + header.len() + msg.len() < CAP {
-        return log::put(fd, header, msg);
-    }
-    log::disable(fd);
-    if !log::rotate(paths) {
-        return -1;
-    }
-    let next = log::create(&mut paths[0]);
-    if next < 0 {
-        return -1;
-    }
-    log::put(next, header, msg)
+    fd
 }
