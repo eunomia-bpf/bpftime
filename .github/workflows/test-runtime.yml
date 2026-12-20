@@ -215,6 +215,13 @@ jobs:
           export BPFTIME_VM_NAME=llvm
           ctest --test-dir build --output-on-failure \
             -R '^(bpftime_attach_ebpf_tests|bpftime_tailcall_tests)$'
+      - name: Verify kernel-backed PROG_ARRAY target (Ubuntu)
+        if: matrix.container == 'ubuntu-2204'
+        env:
+          BPFTIME_CI_REQUIRE_KERNEL_TAILCALL: "1"
+        run: |
+          ./build/attach/base_attach_impl/test/bpftime_tailcall_tests \
+            "Test tail calling from userspace to kernel"
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
