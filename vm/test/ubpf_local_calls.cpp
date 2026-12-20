@@ -1,7 +1,7 @@
 #include <ebpf-vm.h>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
-#include <initializer_list>
 
 static void check(bool condition, const char *message)
 {
@@ -31,6 +31,7 @@ int main()
 	};
 	for (bool register_helper : { false, true }) {
 		auto *vm = ebpf_create("ubpf");
+		check(vm, "VM creation failed");
 		if (register_helper)
 			check(ebpf_register(vm, 3, "helper", (void *)helper) ==
 				      0,
@@ -42,13 +43,14 @@ int main()
 		      "local calls returned an unexpected interpreter result");
 #if defined(__x86_64__) || defined(__aarch64__)
 		auto jit = ebpf_compile(vm, nullptr);
-		check(jit != nullptr && jit(nullptr, 0) == 42,
+		check(jit && jit(nullptr, 0) == 42,
 		      "local calls returned an unexpected JIT result");
 #endif
 		ebpf_destroy(vm);
 	}
 	for (int src : { 0, 1, 2 }) {
 		auto *vm = ebpf_create("ubpf");
+		check(vm, "VM creation failed");
 		const ebpf_inst invalid[] = {
 			{ EBPF_OP_CALL, 0, static_cast<uint8_t>(src), 0, 99 },
 			{ EBPF_OP_EXIT, 0, 0, 0, 0 },

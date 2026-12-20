@@ -21,24 +21,6 @@ if(${TEST_LCOV})
   target_link_options(bpftime-agent PRIVATE -fprofile-arcs)
 endif()
 
-# Force link VM compat libraries so constructor-based factory registration is retained
-if(${BPFTIME_UBPF_JIT})
-  add_dependencies(bpftime-agent bpftime_ubpf_vm)
-  if(APPLE)
-    target_link_options(bpftime-agent PUBLIC "-Wl,-force_load,$<TARGET_FILE:bpftime_ubpf_vm>")
-  else()
-    target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
-  endif()
-  target_link_libraries(bpftime-agent PUBLIC bpftime_ubpf_vm)
-endif()
-
-if(${BPFTIME_LLVM_JIT})
-  add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm)
-  target_link_libraries(bpftime-agent PUBLIC bpftime_llvm_vm)
-  # Statically embed the compat_llvm constructor TU to guarantee VM factory registration in LD_PRELOAD context
-  target_sources(bpftime-agent PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
-endif()
-
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
   add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm bpftime_vm)
   target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_nv_attach_impl>" "$<TARGET_FILE:bpftime_llvm_vm>" "$<TARGET_FILE:bpftime_vm>" "$<TARGET_FILE:llvmbpf_vm>" "-Wl,--no-whole-archive")
@@ -50,8 +32,6 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
 endif()
 
 if(${BPFTIME_ENABLE_ROCM_ATTACH})
-  # The LLVM compat object is already embedded above. Whole-archiving it
-  # again duplicates its definitions; ordinary dependencies retain the VM.
   target_link_libraries(bpftime-agent PUBLIC bpftime_rocm_attach_impl)
   target_include_directories(bpftime-agent PUBLIC ${ROCM_ATTACH_IMPL_INCLUDE})
   # Diagnose missing static Luthier/LLVM dependencies during the link, rather
@@ -141,13 +121,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/test_agent_dlopen_uprobe.cpp test/test_process_filter.cpp)
   # Keep the in-process probe function large enough for Frida in Release.
   target_compile_options(bpftime_agent_tests PRIVATE -O0)
-  foreach(_vm IN ITEMS llvm ubpf)
-    if(TARGET bpftime_${_vm}_vm_obj)
-      target_sources(bpftime_agent_tests PRIVATE
-        $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
-      target_link_libraries(bpftime_agent_tests PRIVATE bpftime_${_vm}_vm)
-    endif()
-  endforeach()
   if(BPFTIME_LLVM_JIT)
     target_link_options(bpftime_agent_tests PRIVATE -Wl,--export-dynamic)
   endif()

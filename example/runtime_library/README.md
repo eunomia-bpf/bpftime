@@ -46,16 +46,12 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 ## Libraries and dependencies
 
-The CMake target links `runtime` and `bpftime_simple_attach_impl`. Transitive
-dependencies are `bpftime_vm`, `bpftime_ubpf_vm`, `libubpf.a`, `spdlog`, zlib,
-and the platform thread/math/dynamic-loader libraries.
+The example links `runtime` and `bpftime_simple_attach_impl`. The runtime
+brings in `bpftime_vm`, which references the uBPF library directly. A manual
+link still needs the separate simple attach implementation and the platform
+libraries.
 
-The target also includes `bpftime_ubpf_vm_obj` directly: this retains the VM's
-constructor-based factory registration, which an ordinary static-library link
-can strip. A manual archive link needs equivalent registration retention.
-The aggregate `libbpftime.a` alone is insufficient for this example: the simple
-attach implementation is a separate component, registration must be retained,
-and system link dependencies remain. Neither `bpftime-agent.so` nor
+Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.
 
 Catch2, argparse and uBPF's nested bpf_conformance sources are currently

@@ -86,8 +86,8 @@ int main()
 		check(saved >= 0 && dup2(fds[1], STDERR_FILENO) >= 0,
 		      "stderr redirect failed");
 		auto *loop_vm = ebpf_create("ubpf");
-		check(ebpf_load(loop_vm, loop_code, cnt * sizeof(ebpf_inst),
-				nullptr) == 0,
+		check(ebpf_load(loop_vm, loop_code,
+				cnt * sizeof(ebpf_inst), nullptr) == 0,
 		      "backward-jump loop should load");
 		uint64_t loop_result = 0;
 		check(ebpf_exec(loop_vm, nullptr, 0, &loop_result) != 0,

@@ -94,15 +94,6 @@ target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The relocated attach-failure suite drives attach-context internals.
   target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE runtime)
-  # Keep constructor-based VM registration: plain static linking discards the
-  # unreferenced registration TUs needed by the BPF programs in this suite.
-  foreach(_vm IN ITEMS llvm ubpf)
-    if(TARGET bpftime_${_vm}_vm_obj)
-      target_sources(bpftime_frida_uprobe_attach_tests PRIVATE
-          $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
-      target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE bpftime_${_vm}_vm)
-    endif()
-  endforeach()
   if(BPFTIME_LLVM_JIT)
     target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -Wl,--export-dynamic)
   endif()

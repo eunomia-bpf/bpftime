@@ -1,6 +1,3 @@
-add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.c)
-
-# add_subdirectory(ubpf)
 set(UBPF_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/ubpf)
 include(ExternalProject)
 # Always propagate the configured toolchain into the uBPF ExternalProject.
@@ -33,11 +30,6 @@ ExternalProject_Add(
     CMAKE_ARGS ${UBPF_CMAKE_ARGS}
     INSTALL_COMMAND ""
 )
-add_dependencies(bpftime_ubpf_vm_obj ubpf)
-set_target_properties(bpftime_ubpf_vm_obj PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_link_libraries(bpftime_ubpf_vm_obj PRIVATE bpftime_vm_compat)
-ExternalProject_Get_Property(ubpf SOURCE_DIR)
-target_include_directories(bpftime_ubpf_vm_obj PRIVATE ${SOURCE_DIR}/vm/inc ${UBPF_BUILD_DIR}/vm)
-
-add_library(bpftime_ubpf_vm STATIC $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-target_link_libraries(bpftime_ubpf_vm PUBLIC ${UBPF_BUILD_DIR}/lib/libubpf.a bpftime_vm)
+add_library(bpftime_ubpf_vm STATIC IMPORTED GLOBAL)
+set_target_properties(bpftime_ubpf_vm PROPERTIES IMPORTED_LOCATION ${UBPF_BUILD_DIR}/lib/libubpf.a)
+add_dependencies(bpftime_ubpf_vm ubpf)

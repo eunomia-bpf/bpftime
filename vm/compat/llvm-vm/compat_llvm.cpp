@@ -1,79 +1,62 @@
-#include "bpftime_vm_compat.h"
-#include "compat_llvm.hpp"
+// SPDX-License-Identifier: MIT
+#include "ebpf-vm.h"
 #include "llvmbpf.hpp"
 #include <cstring>
 #include <new>
 
-namespace
-{
-struct llvm_vm : ebpf_vm {
-	mutable bpftime::llvmbpf_vm impl;
+using VM = bpftime::llvmbpf_vm;
+using resolver = uint64_t (*)(uint32_t);
+
+// Mirrors the repr(C) tables in vm-core. The opaque handle owns the VM.
+struct lddw_helpers {
+	resolver fd, idx;
+	uint64_t (*val)(uint64_t);
+	resolver var, code;
 };
 
-bpftime::llvmbpf_vm &backend(const ebpf_vm *vm)
-{
-	return static_cast<const llvm_vm *>(vm)->impl;
-}
-
-int load(ebpf_vm *vm, const void *code, uint32_t len, char **error)
-{
-	int rc = backend(vm).load_code(code, len);
-	if (rc < 0)
-		*error = strdup(backend(vm).get_error_message().c_str());
-	return rc;
-}
-
-ebpf_jit_fn compile(ebpf_vm *vm, char **error)
-{
-	auto fn = backend(vm).compile();
-	if (!fn)
-		*error = strdup(backend(vm).get_error_message().c_str());
-	return fn.value_or(nullptr);
-}
-
-ebpf_jit_fn load_aot(ebpf_vm *vm, const void *buf, size_t len)
-{
-	auto data = static_cast<const uint8_t *>(buf);
-	return backend(vm)
-		.load_aot_object({ data, data + len })
-		.value_or(nullptr);
-}
-
-const bpftime_vm_ops ops = {
-	.name = "llvm",
-	.create = []() -> ebpf_vm * { return new (std::nothrow) llvm_vm; },
-	.destroy = [](ebpf_vm *vm) { delete static_cast<llvm_vm *>(vm); },
-	.register_helper =
-		[](ebpf_vm *vm, unsigned id, const char *name, void *fn) {
-			return backend(vm).register_external_function(id, name,
-								      fn);
-		},
-	.load = load,
-	.unload = [](ebpf_vm *vm) { backend(vm).unload_code(); },
-	.exec =
-		[](const ebpf_vm *vm, void *mem, size_t len, uint64_t *result) {
-			return backend(vm).exec(mem, len, *result);
-		},
-	.compile = compile,
-	.set_lddw =
-		[](ebpf_vm *vm, bpftime_lddw_helpers h) {
-			backend(vm).set_lddw_helpers(h.map_by_fd, h.map_by_idx,
-						     h.map_val, h.var_addr,
-						     h.code_addr);
-		},
-	.load_aot = load_aot,
+struct llvm_ops {
+	VM *(*create)();
+	void (*destroy)(VM *);
+	int (*register_helper)(VM *, unsigned, const char *, void *);
+	int (*load)(VM *, const uint8_t *, uint32_t, char **);
+	void (*unload)(VM *);
+	int (*exec)(VM *, void *, size_t, uint64_t *);
+	ebpf_jit_fn (*compile)(VM *, char **);
+	void (*set_lddw)(VM *, lddw_helpers);
+	ebpf_jit_fn (*load_aot)(VM *, const uint8_t *, size_t);
 };
 
-__attribute__((constructor)) void register_llvm_vm_factory()
+extern "C" const llvm_ops *register_llvm_vm_factory()
 {
-	bpftime_register_vm_factory(&ops);
-}
-} // namespace
-
-std::vector<uint8_t> bpftime::compile_llvm_aot(const ebpf_vm *vm, bool print_ir)
-{
-	if (!vm || vm->ops != &ops)
-		return {};
-	return backend(vm).do_aot_compile(print_ir).value_or(
-		std::vector<uint8_t>{});
+	static constexpr llvm_ops ops = {
+		[]() { return new (std::nothrow) VM; },
+		[](VM *vm) { delete vm; },
+		[](VM *vm, unsigned id, const char *name, void *fn) {
+			return vm->register_external_function(id, name, fn);
+		},
+		[](VM *vm, const uint8_t *code, uint32_t size, char **err) {
+			int rc = vm->load_code(code, size);
+			if (rc < 0)
+				*err = strdup(vm->get_error_message().c_str());
+			return rc;
+		},
+		[](VM *vm) { vm->unload_code(); },
+		[](VM *vm, void *mem, size_t len, uint64_t *out) {
+			return vm->exec(mem, len, *out);
+		},
+		[](VM *vm, char **err) {
+			auto jit = vm->compile();
+			if (!jit)
+				*err = strdup(vm->get_error_message().c_str());
+			return jit.value_or(nullptr);
+		},
+		[](VM *vm, lddw_helpers h) {
+			vm->set_lddw_helpers(h.fd, h.idx, h.val, h.var, h.code);
+		},
+		[](VM *vm, const uint8_t *buf, size_t size) {
+			return vm->load_aot_object({ buf, buf + size })
+				.value_or(nullptr);
+		},
+	};
+	return &ops;
 }
