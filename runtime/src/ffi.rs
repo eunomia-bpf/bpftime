@@ -776,6 +776,7 @@ pub unsafe extern "C" fn bpftime_rs_probe_string(
     src: usize,
     page: usize,
     exact: bool,
+    checked: bool,
 ) -> i64 {
     extern "C" {
         fn bpftime_host_probe_read(dst: usize, size: isize, src: usize, task: bool) -> i64;
@@ -795,7 +796,15 @@ pub unsafe extern "C" fn bpftime_rs_probe_string(
                 bpftime_host_probe_read(to, buf.len() as isize, addr, false) == 0
             }
         },
-        |i, buf| bpftime_rs_probe_copy(0, dst + i, buf.as_ptr() as usize, buf.len(), true) == 0,
+        |i, buf| {
+            if checked {
+                return bpftime_rs_probe_copy(0, dst + i, buf.as_ptr() as usize, buf.len(), true)
+                    == 0;
+            }
+            // Unchecked builds still read remote samples through the kernel.
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), (dst + i) as *mut u8, buf.len());
+            true
+        },
     )
 }
 
