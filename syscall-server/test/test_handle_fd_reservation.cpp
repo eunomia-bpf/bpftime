@@ -385,6 +385,53 @@ TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
 	ctx.handle_close(outer);
 	ctx.handle_close(inner);
 }
+
+TEST_CASE("Hash-of-maps releases owned fds for full-length keys",
+	  "[syscall-server][map_in_map_cleanup]")
+{
+	scoped_test_shm fixture("bpftime_test_r3");
+	syscall_context ctx;
+	union bpf_attr a{};
+	a.map_type = BPF_MAP_TYPE_ARRAY;
+	a.key_size = a.value_size = sizeof(uint32_t);
+	a.max_entries = 2;
+	int inner = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(inner >= 0);
+	const auto before = count_open_fds();
+	uint8_t key[512] = {};
+	a.map_type = BPF_MAP_TYPE_HASH_OF_MAPS;
+	a.key_size = sizeof(key);
+	a.inner_map_fd = inner;
+	a.map_flags = BPF_F_WRONLY;
+	int outer = ctx.handle_sysbpf(BPF_MAP_CREATE, &a, sizeof(a));
+	REQUIRE(outer >= 0);
+	a = {};
+	a.map_fd = outer;
+	a.key = reinterpret_cast<uintptr_t>(key);
+	a.value = reinterpret_cast<uintptr_t>(&inner);
+	auto call = [&](int cmd) {
+		return ctx.handle_sysbpf(cmd, &a, sizeof(a));
+	};
+	REQUIRE(call(BPF_MAP_UPDATE_ELEM) == 0);
+	CHECK(call(BPF_MAP_LOOKUP_ELEM) == -1);
+	CHECK(errno == EPERM);
+	a.next_key = a.key;
+	CHECK(call(BPF_MAP_GET_NEXT_KEY) == -1);
+	CHECK(errno == EPERM);
+	a.value = reinterpret_cast<uintptr_t>(&inner);
+	REQUIRE(call(BPF_MAP_UPDATE_ELEM) == 0);
+	CHECK(count_open_fds() == before + 2);
+	REQUIRE(call(BPF_MAP_DELETE_ELEM) == 0);
+	CHECK(count_open_fds() == before + 1);
+	for (int i = 0; i < 2; ++i) {
+		key[sizeof(key) - 1] = i;
+		REQUIRE(call(BPF_MAP_UPDATE_ELEM) == 0);
+	}
+	REQUIRE(ctx.handle_close(outer) == 0);
+	CHECK(count_open_fds() == before);
+	ctx.handle_close(inner);
+}
+
 // Run in a fresh process (startup runs once per process): a shm name longer
 // than NAME_MAX makes start_up() fail, and the handler call that ran it must
 // fall back to the original call instead of continuing on the mocked path.
