@@ -9,6 +9,7 @@
 #include "bpftime_shm_internal.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/handler_manager.hpp"
+#include <sys/wait.h>
 #include <variant>
 #include <string>
 #include <vector>
@@ -86,6 +87,128 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 	// An explicit out-of-range fd is still rejected by the manager.
 	REQUIRE(shm.add_bpf_map(static_cast<int>(TEST_FD_COUNT),
 				"bounds_explicit", attr) == -ENOSPC);
+}
+
+namespace bpftime
+{
+struct handler_manager_test {
+	static auto &payload(handler_manager &manager, int fd)
+	{
+		return manager.handlers[fd];
+	}
+	static uint32_t *slots(handler_manager &manager)
+	{
+		return manager.table.get();
+	}
+};
+} // namespace bpftime
+
+TEST_CASE("clear_all releases an installed but unpublished RESERVED slot")
+{
+	test_managed_shm fixture("bpftime_clear_reserved", 1 << 20);
+	auto &segment = fixture.shm;
+	handler_manager manager(segment, TEST_FD_COUNT);
+	auto *slots = handler_manager_test::slots(manager);
+	constexpr int fd = 3;
+	auto reserve = [&] {
+		auto ticket = bpftime_rs_handler_table_prepare(
+			slots, TEST_FD_COUNT, fd, false);
+		REQUIRE(ticket != 0);
+		REQUIRE(bpftime_rs_handler_table_finish(
+			slots, TEST_FD_COUNT, fd, ticket, true));
+		handler_manager_test::payload(manager, fd) = bpf_link_handler(0, 0);
+		REQUIRE(bpftime_rs_handler_table_installed(slots, TEST_FD_COUNT, fd));
+		return ticket;
+	};
+	const auto old = reserve();
+	REQUIRE_FALSE(manager.is_free(fd));
+	REQUIRE_FALSE(manager.is_allocated(fd));
+	manager.clear_all(segment);
+	REQUIRE(manager.is_free(fd));
+	CHECK(std::holds_alternative<unused_handler>(manager[fd]));
+
+	const auto next = reserve();
+	CHECK_FALSE(bpftime_rs_handler_table_publish(slots, TEST_FD_COUNT, fd, old));
+	REQUIRE(bpftime_rs_handler_table_publish(slots, TEST_FD_COUNT, fd, next));
+	manager.clear_all(segment);
+}
+
+TEST_CASE("allocation skips abandoned reservations until server reset")
+{
+	test_global_shm session("bpftime_reserved_slot");
+	auto &shm = shm_holder.global_shared_memory;
+	const int high = shm.allocate_unused_slot();
+	REQUIRE(high > 4);
+	runtime_config config;
+	config.allow_non_buildin_map_types = true;
+	bpftime_set_runtime_config(std::move(config));
+	const bpf_map_attr attr{ .type = int(bpf_map_type::BPF_MAP_TYPE_ARRAY),
+				 .key_size = 4,
+				 .value_size = 4,
+				 .max_ents = 1 };
+	REQUIRE(shm.add_bpf_map(5, "source", attr) == 5);
+	for (int fd : { 3, high }) {
+		const auto pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			// Exit inside map_init, after reservation but before
+			// publish.
+			bpftime_map_ops ops{};
+			ops.alloc_map = [](int, const char *,
+					   bpf_map_attr) -> int { _exit(0); };
+			bpftime_register_map_ops(2000, &ops);
+			shm.add_bpf_map(fd, "abandoned", { .type = 2000 });
+			_exit(1);
+		}
+		int status;
+		REQUIRE(waitpid(pid, &status, 0) == pid);
+		REQUIRE(WIFEXITED(status));
+		REQUIRE(WEXITSTATUS(status) == 0);
+		CHECK_FALSE(shm.get_manager()->is_allocated(fd));
+		CHECK(shm.add_bpf_map(fd, "collision", attr) == -EEXIST);
+		CHECK(bpftime_maps_dup(5, fd) == -EEXIST);
+		CHECK(shm.find_handler<bpf_map_handler>(5)
+			      ->shared_map_refcount() == 1);
+		shm.close_fd(fd);
+		CHECK_FALSE(shm.get_manager()->is_allocated(fd));
+		CHECK_FALSE(shm.get_manager()->is_free(fd));
+	}
+	CHECK(shm.allocate_unused_slot() == high - 1);
+	set_handle_fd_release_hook([](int) {});
+	set_handle_fd_reserve_hook([](int floor) { return floor; });
+	const int next = shm.allocate_unused_slot();
+	set_handle_fd_reserve_hook(nullptr);
+	set_handle_fd_release_hook(nullptr);
+	CHECK(next == 4);
+
+	REQUIRE(shm.add_kprobe(4, "live", 0, false, 0) == 4);
+	shm.reset_server_state();
+	CHECK(shm.allocate_unused_slot() == high);
+	for (int fd : { 3, 4, high })
+		CHECK(shm.add_kprobe(fd, "reused", 0, false, 0) == fd);
+}
+
+TEST_CASE("reset during map initialization preserves the replacement")
+{
+	test_global_shm session("bpftime_reset_during_init");
+	runtime_config config;
+	config.allow_non_buildin_map_types = true;
+	bpftime_set_runtime_config(std::move(config));
+	auto &shm = shm_holder.global_shared_memory;
+	bpftime_map_ops ops{};
+	ops.alloc_map = [](int fd, const char *, bpf_map_attr) {
+		auto &peer = shm_holder.global_shared_memory;
+		peer.reset_server_state();
+		return peer.add_kprobe(fd, "replacement", 0, false, 0) == fd ?
+			       0 : -EINVAL;
+	};
+	REQUIRE(bpftime_register_map_ops(2000, &ops) == 0);
+	const int rc = shm.add_bpf_map(3, "cancelled", { .type = 2000 });
+	ops = {};
+	bpftime_register_map_ops(2000, &ops);
+	CHECK(rc == -EBUSY);
+	REQUIRE(shm.get_manager()->is_allocated(3));
+	CHECK(shm.find_handler<bpf_perf_event_handler>(3) != nullptr);
 }
 
 TEST_CASE("handler name limits and long-name spill pool")

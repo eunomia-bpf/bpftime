@@ -1484,6 +1484,12 @@ static constexpr bool with_libbpf = true;
 #else
 static constexpr bool with_libbpf = false;
 #endif
+#define CHECK_MAP_TYPE(name, id)                                               \
+	static_assert(static_cast<int>(bpf_map_type::BPF_MAP_TYPE_##name) ==   \
+		      id);
+BPFTIME_RS_MAP_TYPES(CHECK_MAP_TYPE)
+#undef CHECK_MAP_TYPE
+
 int bpf_map_handler::map_init(managed_shared_memory &mem)
 {
 	map_binding b{ *this, mem, map_impl_ptr.get(), plan };
@@ -1728,7 +1734,8 @@ try {
 	using enum bpf_event_type;
 	switch (a.kind) {
 	case 1: {
-		auto *src = a.payload ? nullptr : shm.try_get_map_handler(a.id);
+		auto *src = !a.payload && mgr.is_allocated(a.id) ?
+				    shm.try_get_map_handler(a.id) : nullptr;
 		if (!a.payload && (!src || fd == a.id))
 			return -EBADF;
 		auto &attr =
@@ -1751,9 +1758,9 @@ try {
 			verifier::set_map_descriptors(descriptors);
 		}
 #endif
-		if (mgr.is_allocated(fd))
-			mgr.clear_id_at(fd, mem);
-		bpf_map_handler map(fd, src ? src->name : a.name, mem, attr);
+		handler_variant pending;
+		auto &map = pending.emplace<bpf_map_handler>(
+			fd, src ? src->name : a.name, mem, attr);
 		if (src && src->can_share_map_impl()) {
 			map.share_map_impl_from(*src);
 			src->inc_map_refcount();
@@ -1763,7 +1770,11 @@ try {
 			std::memcpy(map.name + 4, src->name,
 				    shm_name_length(src->name) + 1);
 		}
-		return put(std::move(map));
+		int rc = mgr.set_handler(fd, std::move(pending), mem, a.slot >= 0);
+		// A failed reservation can leave a shared reference in pending.
+		if (rc < 0 && map.can_share_map_impl())
+			map.map_free(mem);
+		return rc;
 	}
 	case 2:
 		if (a.payload && a.slot < 0)
