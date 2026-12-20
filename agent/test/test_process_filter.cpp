@@ -4,6 +4,7 @@
 #include <string>
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
+#include "unit-test/common_def.hpp"
 #include <cerrno>
 #include <dlfcn.h>
 #include <sys/wait.h>
@@ -89,8 +90,12 @@ TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	  "[agent][process_filter]")
 {
-	const std::string shm =
-		"bpftime-process-filter-test-" + std::to_string(getpid());
+	test_global_shm session("bpftime-process-filter-test");
+	auto drain = [] {
+		LogRecord records[64];
+		return bpftime_shm_log_ring_drain(records, std::size(records));
+	};
+	drain(); // Only count records from the child.
 	auto run_shell = [&](const char *var, const char *val,
 			     const std::string &log) {
 		int pipefd[2];
@@ -103,7 +108,6 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 			dup2(pipefd[1], STDERR_FILENO);
 			close(pipefd[1]);
 			setenv("HOME", "/proc/bpftime-unwritable-home", 1);
-			setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1);
 			setenv("BPFTIME_LOG_OUTPUT", log.c_str(), 1);
 			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
 			unsetenv("BPFTIME_AGENT_DENY_PROCESS");
@@ -131,17 +135,13 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 		waitpid(pid, &status, 0);
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
-		REQUIRE(output.find("process-filter-e2e-ok") !=
-			std::string::npos);
-		bool installed = access(log.c_str(), F_OK) == 0;
-		unlink(log.c_str());
-		return installed;
+		REQUIRE(output == "process-filter-e2e-ok\n");
+		REQUIRE(access(log.c_str(), F_OK) != 0);
+		return drain() > 0;
 	};
 	const std::string base =
 		"/tmp/bpftime-process-filter-" + std::to_string(getpid());
-	REQUIRE(run_shell(nullptr, nullptr,
-			  base + "-control.log")); // Negative control: logger
-						   // installs.
+	REQUIRE(run_shell(nullptr, nullptr, base + "-control.log"));
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_DENY_PROCESS", "sh",
 				base + "-deny.log"));
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_ALLOW_PROCESS",

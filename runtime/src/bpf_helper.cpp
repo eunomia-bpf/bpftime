@@ -30,7 +30,7 @@ constexpr auto steady_id = CLOCK_MONOTONIC, coarse_id = CLOCK_MONOTONIC_COARSE;
 #include <cstdio>
 
 #include "platform_utils.hpp"
-#include "spdlog/spdlog.h"
+#include "bpftime_logger.hpp"
 #include <cstring>
 #include <cstdlib>
 #include <unistd.h>
@@ -116,12 +116,12 @@ void bpftime_host_log(const char *name, int64_t pc, int imm,
 		      bool rejected) noexcept
 {
 	if (rejected)
-		SPDLOG_ERROR("Program {} rejected at PC {} (imm {})", name, pc,
+		BPFTIME_LOG_ERROR("Program {} rejected at PC {} (imm {})", name, pc,
 			     imm);
 	else if (pc < 0)
-		SPDLOG_WARN("JIT failed or unsafe, using interpreter");
+		BPFTIME_LOG_WARN("JIT failed or unsafe, using interpreter");
 	else
-		SPDLOG_WARN(
+		BPFTIME_LOG_WARN(
 			"Program {} rewrites a CO-RE poison call to exit at PC {}. r0 may be unspecified",
 			name, pc);
 }
@@ -519,22 +519,6 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 	return bpftime_rs_probe_string(buf, bufsz, ptr, page, exact, checked);
 }
 
-// Keep the platform variadic ABI on the host side of the validated arguments.
-int bpftime_host_render(uint64_t dst, uint64_t size, uint64_t fmt,
-			const uint64_t *args, bool trace) noexcept
-{
-	return [&]<size_t... I>(std::index_sequence<I...>)
-	{
-		auto format = reinterpret_cast<const char *>(fmt);
-		auto print = std::printf;
-		auto render = std::snprintf;
-		return trace ? print(format, args[I]...) :
-			       render(reinterpret_cast<char *>(dst), size,
-				      format, args[I]...);
-	}
-	(std::make_index_sequence<12>{});
-}
-
 using bpf_helper5_fn = uint64_t(uint64_t, uint64_t, uint64_t, uint64_t,
 				uint64_t) noexcept;
 bpf_helper5_fn bpftime_map_lookup_elem_helper, bpftime_map_update_elem_helper,
@@ -680,7 +664,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 	// Collector continuations allow 128 hops, foreground threads 32.
 	const auto depth = current_tail_call_depth;
 	if (handler && depth >= (current_perf_sample_override ? 128u : 32u)) {
-		SPDLOG_ERROR("tail call depth limit exceeded");
+		BPFTIME_LOG_ERROR("tail call depth limit exceeded");
 		return -1;
 	}
 	char scratch[64];
@@ -703,7 +687,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t array,
 			fd, scratch, sizeof(scratch), &result);
 		close(fd);
 		if (err < 0) {
-			SPDLOG_ERROR("Failed to run kernel program: {}", err);
+			BPFTIME_LOG_ERROR("Failed to run kernel program: {}", err);
 			return -1;
 		}
 		ret = result;
@@ -1345,7 +1329,25 @@ extern "C" bool bpftime_host_init(int mode) noexcept
 	reload_agent_bootstrap_config_from_env();
 	std::destroy_at(&session);
 	std::construct_at(&session, get_global_shm_name(), shm_open_type(mode));
-	return session.local_generation() != 0;
+	if (!session.local_generation())
+		return false;
+
+	// Clients only look up the optional ring, even if the allocator is busy.
+	LogRing *ring = nullptr;
+	if (session.get_manager()) {
+		auto &mem = session.get_managed_segment();
+		constexpr auto name = "bpftime_log_ring_v1";
+		try {
+			ring = session.get_open_type() == shm_open_type::SHM_OPEN_ONLY ?
+				       mem.find<LogRing>(name).first :
+				       shm_find_or_construct<LogRing>(mem, name);
+		} catch (const std::bad_alloc &) {
+			// A full segment still supports tracing without diagnostics.
+		}
+	}
+	bpftime_bind_log_ring(ring);
+	BPFTIME_LOG_INFO("Global shm initialized");
+	return true;
 }
 extern "C" void bpftime_host_destroy() noexcept
 {
@@ -1801,7 +1803,7 @@ try {
 			a.ty >= int(BPF_TYPE_UPROBE_OVERRIDE), a.aux, a.slot));
 		if (rc >= 0 && (a.ty == int(BPF_TYPE_UPROBE) ||
 				a.ty == int(BPF_TYPE_URETPROBE)))
-			SPDLOG_INFO(
+			BPFTIME_LOG_INFO(
 				"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
 				a.name, a.value);
 		return rc;

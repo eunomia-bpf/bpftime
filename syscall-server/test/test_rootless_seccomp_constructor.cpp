@@ -23,30 +23,26 @@ struct helper_run {
 	int term_signal = 0;
 	std::string output;
 };
-static int count_occurrences(const std::string &haystack,
-			     const std::string &needle)
+static int status_value(const std::string &output, const std::string &field)
 {
-	int count = 0;
-	for (size_t pos = 0;
-	     (pos = haystack.find(needle, pos)) != std::string::npos;
-	     pos += needle.size())
-		++count;
-	return count;
+	const auto pos = output.find(field);
+	return pos == std::string::npos ? -1 :
+		std::atoi(output.c_str() + pos + field.size());
 }
-// Returns the value of the Seccomp: field reported by the helper, or -1.
-static int parse_seccomp_mode(const std::string &output)
+
+// Both helpers exit without atexit. Check the kernel's filter count
+// directly, since asynchronous diagnostics may still be queued at exit.
+static void require_one_filter(const helper_run &baseline, const helper_run &armed)
 {
-	size_t pos = output.find("Seccomp:");
-	if (pos == std::string::npos)
-		return -1;
-	pos += 8;
-	while (pos < output.size() &&
-	       (output[pos] == ' ' || output[pos] == '\t'))
-		++pos;
-	if (pos >= output.size() || output[pos] < '0' || output[pos] > '9')
-		return -1;
-	return std::atoi(output.c_str() + pos);
+	REQUIRE(baseline.status == 0);
+	REQUIRE(status_value(armed.output, "Seccomp:") == 2);
+	const int before = status_value(baseline.output, "Seccomp_filters:");
+	if (before >= 0)
+		REQUIRE(status_value(armed.output, "Seccomp_filters:") == before + 1);
+	else
+		REQUIRE(status_value(baseline.output, "Seccomp:") == 0);
 }
+
 static helper_run run_start_helper(const char *helper_path, bool preload,
 				   bool enable_go_seccomp, bool inject = false)
 {
@@ -93,7 +89,7 @@ TEST_CASE("Custom _start helper runs without glibc __libc_start_main",
 				       false, false);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(parse_seccomp_mode(result.output) >= 0);
+	REQUIRE(status_value(result.output, "Seccomp:") >= 0);
 }
 TEST_CASE(
 	"Loader constructor arms seccomp in a process bypassing __libc_start_main",
@@ -101,22 +97,11 @@ TEST_CASE(
 {
 	auto baseline = run_start_helper(BPFTIME_ROOTLESS_CUSTOM_START_HELPER,
 					 false, false);
-	REQUIRE(WIFEXITED(baseline.status));
-	const int baseline_mode = parse_seccomp_mode(baseline.output);
-	REQUIRE(baseline_mode >= 0);
 	auto armed = run_start_helper(BPFTIME_ROOTLESS_CUSTOM_START_HELPER,
 				      true, true);
 	REQUIRE(WIFEXITED(armed.status));
 	REQUIRE(WEXITSTATUS(armed.status) == 0);
-	REQUIRE(parse_seccomp_mode(armed.output) == 2);
-	REQUIRE(armed.output.find("Using rootless seccomp notification") !=
-		std::string::npos);
-	// On an already-confined host the baseline mode may already be 2; CI
-	// runs unconfined.
-	if (baseline_mode == 2)
-		WARN("outer seccomp filter already present; baseline delta not asserted");
-	else
-		REQUIRE(baseline_mode != 2);
+	require_one_filter(baseline, armed);
 }
 TEST_CASE("Preload without BPFTIME_GO_SECCOMP stays side-effect free",
 	  "[rootless][seccomp][constructor]")
@@ -127,8 +112,8 @@ TEST_CASE("Preload without BPFTIME_GO_SECCOMP stays side-effect free",
 				      true, false);
 	REQUIRE(WIFEXITED(quiet.status));
 	REQUIRE(WEXITSTATUS(quiet.status) == 0);
-	REQUIRE(parse_seccomp_mode(quiet.output) ==
-		parse_seccomp_mode(baseline.output));
+	REQUIRE(status_value(quiet.output, "Seccomp:") ==
+		status_value(baseline.output, "Seccomp:"));
 	REQUIRE(quiet.output.find("bpftime") == std::string::npos);
 	REQUIRE(quiet.output.find("seccomp notification") == std::string::npos);
 }
@@ -141,9 +126,8 @@ TEST_CASE("Constructor and __libc_start_main arm the filter exactly once",
 					<< ", output: " << armed.output);
 	REQUIRE(WIFEXITED(armed.status));
 	REQUIRE(WEXITSTATUS(armed.status) == 0);
-	REQUIRE(parse_seccomp_mode(armed.output) == 2);
-	REQUIRE(count_occurrences(armed.output,
-				  "Using rootless seccomp notification") == 1);
+	require_one_filter(run_start_helper(BPFTIME_ROOTLESS_NORMAL_START_HELPER,
+					    false, false), armed);
 }
 TEST_CASE("Injector entry keeps the syscall server resident",
 	  "[rootless][seccomp][constructor]")
@@ -153,8 +137,7 @@ TEST_CASE("Injector entry keeps the syscall server resident",
 	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(parse_seccomp_mode(result.output) == 2);
-	REQUIRE(count_occurrences(result.output,
-				  "Using rootless seccomp notification") == 1);
+	require_one_filter(run_start_helper(BPFTIME_ROOTLESS_NORMAL_START_HELPER,
+					    false, false), result);
 }
 #endif

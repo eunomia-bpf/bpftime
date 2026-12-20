@@ -338,6 +338,15 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 	const fs::path log = fs::temp_directory_path() /
 			     (unique_name("bpftime-cli-attach") + ".log");
 	const std::string shm = unique_name("bpftime-cli-attach");
+	const auto collector = log.string() + ".collector";
+	auto env = base_env(shm, true);
+	env.push_back("LD_PRELOAD=" BPFTIME_SYSCALL_SERVER_LIBRARY);
+	auto server = spawn_captured(
+		{ "/bin/sh", "-c",
+		  "exec 3</dev/null; unset LD_PRELOAD; sleep 10" },
+		env, collector, false);
+	REQUIRE(wait_for_marker(collector, "bpftime-syscall-server started",
+				std::chrono::seconds(5)));
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {
@@ -357,10 +366,12 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 		      (char *)nullptr);
 		_exit(127);
 	}
-	// No syscall server created the session, so an agent whose entry ran
-	// in the target reports the missing shared memory.
-	const bool ran = wait_for_marker(log, "Unable to initialize shared memory",
-					 std::chrono::seconds(60));
+	// Only the collector can report the target's successful entry.
+	const bool ran = wait_for_marker(collector, "Attach successfully",
+					 std::chrono::seconds(5));
+	kill(-server, SIGKILL);
+	waitpid(server, nullptr, 0);
+	fs::remove(collector);
 	int status = -1;
 	pid_t done = 0;
 	for (int i = 0; done == 0 && i < kExitTimeoutSeconds * 50; i++) {

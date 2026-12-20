@@ -12,31 +12,11 @@
 #include "common_def.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
+#include "bpftime_logger.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include <memory>
-#include <sstream>
-#include <string>
+#include <string_view>
 
 using namespace bpftime;
-
-namespace {
-// Restores the process-wide default logger even when a REQUIRE aborts the
-// test with an exception, so later tests never log through a dead sink.
-struct logger_restore_guard {
-	std::shared_ptr<spdlog::logger> previous;
-	explicit logger_restore_guard(
-		std::shared_ptr<spdlog::logger> logger)
-		: previous(std::move(logger))
-	{
-	}
-	~logger_restore_guard()
-	{
-		spdlog::set_default_logger(previous);
-	}
-};
-} // namespace
 
 // A handler that cannot be instantiated (here: a uprobe whose attach type
 // has no registered implementation) used to be reported by one DEBUG line
@@ -46,6 +26,7 @@ struct logger_restore_guard {
 // argument and warns once, with the ids, only when the scan is stable.
 TEST_CASE("Failed handler instantiation is reported, not swallowed")
 {
+	test_global_shm session("bpftime-attach-logs");
 	test_managed_shm fixture("bpftime_attach_failures", 1 << 20);
 	auto &segment = fixture.shm;
 	REQUIRE(segment.get_segment_manager() != nullptr);
@@ -76,26 +57,19 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	bpftime::shm_holder.global_shared_memory.set_runtime_config(
 		std::move(global_config));
 
-	std::ostringstream logs;
-	auto previous_logger = spdlog::default_logger();
-	auto logger = std::make_shared<spdlog::logger>(
-		"attach_failures",
-		std::make_shared<spdlog::sinks::ostream_sink_mt>(logs));
-	logger->set_level(spdlog::level::warn);
-	logger->set_pattern("%v");
-	spdlog::set_default_logger(logger);
-	logger_restore_guard restore_logger(previous_logger);
-
-	const std::string aggregate_warning =
+	constexpr std::string_view aggregate_warning =
 		"bpftime: 2 handler(s) could not be instantiated: 1 (-2), 2 (-2)";
 	auto count_aggregate_warnings = [&]() {
-		const std::string text = logs.str();
+		LogRecord records[64];
+		auto n = bpftime_shm_log_ring_drain(records, std::size(records));
 		size_t count = 0;
-		size_t pos = 0;
-		while ((pos = text.find(aggregate_warning, pos)) !=
-		       std::string::npos) {
-			++count;
-			pos += aggregate_warning.size();
+		for (size_t i = 0; i < n; ++i) {
+			const auto &r = records[i];
+			std::string_view text(
+				reinterpret_cast<const char *>(r.data), r.len);
+			if (r.level == spdlog::level::warn &&
+			    text == aggregate_warning)
+				++count;
 		}
 		return count;
 	};
@@ -121,11 +95,11 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
 						  &failed) == 0);
 	REQUIRE(failed == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 0);
 
 	// 3) The default nullptr output argument keeps the call working.
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 0);
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();

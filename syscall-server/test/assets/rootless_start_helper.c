@@ -4,7 +4,7 @@
  * All rights reserved.
  *
  * Helper for the rootless seccomp constructor tests. It reports the
- * Seccomp: line of /proc/self/status so the parent test can observe whether
+ * Seccomp and Seccomp_filters fields of /proc/self/status so the parent test can observe whether
  * a seccomp filter is actually installed in the process.
  *
  * Two build modes:
@@ -78,7 +78,8 @@ _start(void)
 		raw_exit(4);
 	buf[n] = '\0';
 
-	static const char needle[] = "Seccomp:";
+	static const char needle[] = "Seccomp";
+	int found = 0;
 	for (int i = 0; i + (int)sizeof(needle) - 1 <= n; i++) {
 		if (i != 0 && buf[i - 1] != '\n')
 			continue;
@@ -92,9 +93,9 @@ _start(void)
 			end++;
 		raw_write(buf + i, end - i);
 		raw_write("\n", 1);
-		raw_exit(0);
+		found = 1;
 	}
-	raw_exit(5);
+	raw_exit(found ? 0 : 5);
 }
 
 #else
@@ -155,21 +156,25 @@ main(int argc, char **argv)
 	if (status == NULL)
 		_exit(3);
 	char line[256];
+	int found = 0;
 	while (fgets(line, sizeof(line), status) != NULL) {
-		if (strncmp(line, "Seccomp:", 8) == 0) {
+		if (strncmp(line, "Seccomp", 7) == 0) {
 			fputs(line, stdout);
-			/* Flush, then leave via _exit instead of returning from
-			 * main: the preload starts detached seccomp worker
-			 * threads that are never joined, and a normal glibc
-			 * exit runs global/atexit teardown while those workers
-			 * still touch the shared syscall context, a pre-existing
-			 * startup-independent shutdown race. The runtimes this
-			 * fix targets (e.g. Go) terminate with a raw exit_group
-			 * and never run that glibc teardown either. This test
-			 * covers constructor/interposer arming, not shutdown. */
-			fflush(stdout);
-			_exit(0);
+			found = 1;
 		}
+	}
+	if (found) {
+		/* Flush, then leave via _exit instead of returning from
+		 * main: the preload starts detached seccomp worker
+		 * threads that are never joined, and a normal glibc
+		 * exit runs global/atexit teardown while those workers
+		 * still touch the shared syscall context, a pre-existing
+		 * startup-independent shutdown race. The runtimes this
+		 * fix targets (e.g. Go) terminate with a raw exit_group
+		 * and never run that glibc teardown either. This test
+		 * covers constructor/interposer arming, not shutdown. */
+		fflush(stdout);
+		_exit(0);
 	}
 	_exit(5);
 }

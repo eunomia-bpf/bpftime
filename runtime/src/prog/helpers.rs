@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::sys::{EINVAL, ENOSPC};
+use crate::sys::EINVAL;
 
 pub(crate) mod algorithms {
     use crate::ffi::bpftime_rs_clock as clock;
@@ -344,41 +344,148 @@ pub(crate) mod identity {
     }
 }
 
-// Parse only kernel bprintf conversions. Consume bytes lazily through the
-// first NUL, including when the bound extends past the readable mapping.
-pub fn prepare(
+fn field(fmt: &mut core::iter::Peekable<impl Iterator<Item = u8>>) -> Result<usize, i64> {
+    let mut n = 0;
+    while let Some(d) = fmt.next_if(u8::is_ascii_digit) {
+        n = n * 10 + usize::from(d - b'0');
+        if n > 256 {
+            return Err(-EINVAL);
+        }
+    }
+    Ok(n)
+}
+
+// Read the format once. BPF passes registers, not C variadic arguments.
+// The caller limits the destination while counting the untruncated length.
+pub fn format_output(
     bytes: impl Iterator<Item = u8>,
-    args: &mut [u64],
+    args: &[u64],
     trace: bool,
-    mut string: impl FnMut(&mut u64) -> bool,
+    mut string: impl FnMut(u64, &mut [u8]) -> usize,
+    mut put: impl FnMut(u8),
 ) -> Result<(), i64> {
     let mut fmt = bytes.peekable();
-    let mut values = args.iter_mut();
+    let mut values = args.iter();
     while let Some(c) = fmt.next() {
         match c {
             0 => return Ok(()),
             1..=8 | 14..=31 | 127 => return Err(-EINVAL),
             b'%' if fmt.next_if_eq(&b'%').is_none() => (),
-            _ => continue,
+            _ => {
+                put(c);
+                continue;
+            }
         }
-        let arg = values.next().ok_or(-EINVAL)?;
-        let flag = |v: &u8| matches!(v, b'0' | b'+' | b'-' | b' ');
-        while fmt.next_if(flag).is_some() {}
-        while fmt.next_if(u8::is_ascii_digit).is_some() {}
-        if trace && fmt.next_if_eq(&b'.').is_some() {
-            while fmt.next_if(u8::is_ascii_digit).is_some() {}
+        let &arg = values.next().ok_or(-EINVAL)?;
+        let (mut left, mut zero, mut alt) = (false, false, false);
+        let mut sign = b"".as_slice();
+        loop {
+            match fmt.peek() {
+                Some(b'-') => left = true,
+                Some(b'0') => zero = true,
+                Some(b'+') => sign = b"+",
+                Some(b' ') => {
+                    if sign.is_empty() {
+                        sign = b" ";
+                    }
+                }
+                Some(b'#') => alt = true,
+                _ => break,
+            }
+            fmt.next();
         }
-        let long = fmt.next_if_eq(&b'l').is_some();
-        if long {
+        let width = field(&mut fmt)?;
+        let precision = if trace && fmt.next_if_eq(&b'.').is_some() {
+            Some(field(&mut fmt)?)
+        } else {
+            None
+        };
+        let wide = if fmt.next_if_eq(&b'l').is_some() {
             fmt.next_if_eq(&b'l');
+            true
+        } else {
+            fmt.next_if_eq(&b'z').is_some()
+        };
+        let kind = fmt.next().ok_or(-EINVAL)?;
+        if alt && !matches!(kind, b'x' | b'X' | b'o') {
+            return Err(-EINVAL);
         }
-        match fmt.next() {
-            Some(b'i' | b'd' | b'u' | b'x' | b'X') => (),
-            _ if long => return Err(-EINVAL),
-            Some(b's') if !string(arg) => return Err(-ENOSPC),
-            Some(b's' | b'c') => (),
-            Some(b'p') if trace || !fmt.peek().is_some_and(u8::is_ascii_alphanumeric) => (),
+        let mut buf = [0; 512];
+        let mut prefix = b"".as_slice();
+        let mut zeros = 0;
+        let ch = arg as u8;
+        let body: &[u8] = match kind {
+            b's' if !wide => {
+                let limit = precision.map_or(buf.len(), |p| p + 1);
+                let n = string(arg, buf.get_mut(..limit).ok_or(-EINVAL)?);
+                buf.get(..n).ok_or(-EINVAL)?
+            }
+            b'c' if !wide => core::slice::from_ref(&ch),
+            b'p' if wide || (!trace && fmt.peek().is_some_and(u8::is_ascii_alphanumeric)) => {
+                return Err(-EINVAL)
+            }
+            b'p' if arg == 0 => b"(nil)",
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'p' => {
+                let mut v = if wide || kind == b'p' {
+                    arg
+                } else {
+                    arg as u32 as u64
+                };
+                if matches!(kind, b'd' | b'i') {
+                    let signed = if wide { arg as i64 } else { arg as i32 as i64 };
+                    prefix = if signed < 0 { b"-" } else { sign };
+                    v = signed.unsigned_abs();
+                } else if kind == b'p' || (alt && v != 0 && kind != b'o') {
+                    prefix = if kind == b'X' { b"0X" } else { b"0x" };
+                }
+                let radix = match kind {
+                    b'o' => 8,
+                    b'x' | b'X' | b'p' => 16,
+                    _ => 10,
+                };
+                let octal_prefix = alt && kind == b'o' && (v != 0 || precision == Some(0));
+                let mut digits = 0;
+                if v != 0 || precision != Some(0) {
+                    for slot in buf.iter_mut().rev() {
+                        let d = (v % radix) as u8;
+                        *slot = match d {
+                            0..=9 => b'0' + d,
+                            _ if kind == b'X' => b'A' + d - 10,
+                            _ => b'a' + d - 10,
+                        };
+                        digits += 1;
+                        v /= radix;
+                        if v == 0 {
+                            break;
+                        }
+                    }
+                }
+                zeros = precision.unwrap_or(0).saturating_sub(digits);
+                if octal_prefix {
+                    zeros = zeros.max(1);
+                }
+                if zero && !left && precision.is_none() {
+                    zeros = zeros.max(width.saturating_sub(prefix.len() + digits));
+                }
+                buf.get(buf.len() - digits..).ok_or(-EINVAL)?
+            }
             _ => return Err(-EINVAL),
+        };
+        let pad = width.saturating_sub(prefix.len() + zeros + body.len());
+        if !left {
+            for _ in 0..pad {
+                put(b' ');
+            }
+        }
+        prefix.iter().copied().for_each(&mut put);
+        for _ in 0..zeros {
+            put(b'0');
+        }
+        body.iter().copied().for_each(&mut put);
+        if left {
+            for _ in 0..pad {
+                put(b' ');
+            }
         }
     }
     Err(-EINVAL)

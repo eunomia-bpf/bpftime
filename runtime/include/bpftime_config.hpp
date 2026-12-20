@@ -96,9 +96,7 @@ static_assert(sizeof(runtime_config) == sizeof(RuntimeConfig));
 inline runtime_config construct_runtime_config_from_env() noexcept
 {
 	runtime_config config;
-	bpftime_rs_config_from_env(&config, []() noexcept {
-		return get_agent_bootstrap_config().go_seccomp;
-	});
+	bpftime_rs_config_from_env(&config);
 	return config;
 }
 

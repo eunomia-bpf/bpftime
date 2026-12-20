@@ -11,7 +11,7 @@
 #endif
 #include <bpftime_runtime_rs.h>
 #include <handler/map_handler.hpp>
-#include "robust_shm_mutex.hpp"
+#include "shm_segment.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"

@@ -30,7 +30,7 @@ fn ctype(t: &str) -> String {
     }
     match t {
         "AttachRegistry" | "AttachSlot" | "AttachOps" | "AttachKind" | "AttachNode" | "MapPlan"
-        | "ShmMapping" => t,
+        | "ShmMapping" | "LogRing" | "LogRecord" => t,
         "SegmentInit" => "void (*)(void *)",
         "ShmLock" => "bpftime_shm_lock_t",
         "BindRoot" => "void *(*)(void *, uint32_t, bool, uint32_t)",
@@ -44,7 +44,6 @@ fn ctype(t: &str) -> String {
         "u8" => "uint8_t",
         "Option<Reserve>" => "int32_t (*)(int32_t)",
         "Option<ReleaseFd>" => "void (*)(int32_t)",
-        "GoSeccomp" => "bool (*)(void)",
         "Program" => "ProgState *",
         "Name" => "const char *",
         "Ptr" => "void *",

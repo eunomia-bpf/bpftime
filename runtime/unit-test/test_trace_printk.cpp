@@ -4,49 +4,79 @@
  * All rights reserved.
  */
 #include "bpftime_config.hpp"
+#include "bpftime_logger.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "catch2/catch_test_macros.hpp"
+#include "unit-test/common_def.hpp"
 #include <cerrno>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <ebpf_inst.h>
 #include <iterator>
 #include <string>
-#include <unistd.h>
 
-// Run fn with stdout redirected into a pipe and return what it printed.
-// Keep fn free of Catch2 assertions: success reporters (-s/--success) would
-// otherwise write into the captured pipe.
-template <typename F> static std::string capture_stdout(F &&fn)
+static std::string read_trace()
 {
-	int saved_stdout = dup(STDOUT_FILENO);
-	REQUIRE(saved_stdout >= 0);
-	// Flush buffered framework output so it cannot leak into the capture.
-	fflush(stdout);
-	int pipefd[2];
-	REQUIRE(pipe(pipefd) == 0);
-	int redirect_rc = dup2(pipefd[1], STDOUT_FILENO);
-	close(pipefd[1]);
-	if (redirect_rc >= 0) {
-		fn();
-		fflush(stdout);
+	LogRecord records[64];
+	auto n = bpftime_shm_log_ring_drain(records, std::size(records));
+	std::string output;
+	for (size_t i = 0; i < n; ++i) {
+		const auto &r = records[i];
+		if (r.level < 0)
+			output.append(reinterpret_cast<const char *>(r.data),
+				      r.len);
 	}
-	int restore_rc = dup2(saved_stdout, STDOUT_FILENO);
-	close(saved_stdout);
+	return output;
+}
 
-	char buf[256] = {};
-	size_t off = 0;
-	ssize_t n;
-	while (off < sizeof(buf) - 1 &&
-	       (n = read(pipefd[0], buf + off, sizeof(buf) - 1 - off)) > 0)
-		off += static_cast<size_t>(n);
-	close(pipefd[0]);
+template <typename F> static std::string capture_trace(F &&fn)
+{
+	test_global_shm session("bpftime-trace");
+	read_trace(); // Skip startup diagnostics.
+	fn();
+	return read_trace();
+}
 
-	REQUIRE(redirect_rc >= 0);
-	REQUIRE(restore_rc >= 0);
-	return std::string(buf, off);
+TEST_CASE("diagnostics drain as bounded caller-owned records",
+	  "[logging][trace_printk]")
+{
+	test_global_shm session("bpftime-diagnostic");
+	read_trace();
+	LogRecord record;
+	const std::string message(sizeof(record.data) + 1, 'x');
+	errno = EPERM;
+	BPFTIME_LOG_ERROR("{}", message);
+	const auto saved = errno;
+	REQUIRE(saved == EPERM);
+	REQUIRE(bpftime_shm_log_ring_drain(nullptr, 1) == 0);
+	REQUIRE(bpftime_shm_log_ring_drain(&record, 0) == 0);
+	errno = EPERM;
+	auto n = bpftime_shm_log_ring_drain(&record, 1);
+	CHECK(errno == EPERM);
+	REQUIRE(n == 1);
+	REQUIRE(record.level == spdlog::level::err);
+	REQUIRE(record.len == sizeof(record.data));
+	REQUIRE(memcmp(record.data, message.data(), record.len) == 0);
+	REQUIRE(bpftime_shm_log_ring_drain(&record, 1) == 0);
+}
+
+TEST_CASE("trace records survive overflow and ring reuse",
+	  "[helpers][trace_printk]")
+{
+	test_global_shm session("bpftime-log-ring");
+	read_trace(); // Skip startup diagnostics.
+	static constexpr char fmt[] = "record=%d\n";
+	for (int lap = 0; lap < 2; ++lap) {
+		for (int i = 0; i < 1024; ++i)
+			bpftime_trace_printk(uintptr_t(fmt), sizeof(fmt), i, 0,
+					     0);
+		std::string expected;
+		for (int i = 0; i < 64; ++i)
+			expected += "record=" + std::to_string(i) + "\n";
+		REQUIRE(read_trace() == expected);
+		REQUIRE(read_trace().empty());
+	}
 }
 
 // bpf_trace_printk is dispatched by the eBPF VMs as a fixed five-register
@@ -58,7 +88,7 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 {
 	static constexpr const char fmt[] = "p1=%llu p2=%llu p3=%llu\n";
 	uint64_t helper_rc = 0;
-	auto out = capture_stdout([&] {
+	auto out = capture_trace([&] {
 		helper_rc = bpftime_trace_printk(
 			reinterpret_cast<uint64_t>(fmt), sizeof(fmt),
 			1122334455, 2233445566, 3344556677);
@@ -66,10 +96,12 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 	REQUIRE(helper_rc == 0);
 	REQUIRE(out == "p1=1122334455 p2=2233445566 p3=3344556677\n");
 	static constexpr char strings[] = "%.3s:%s!";
-	out = capture_stdout([&] {
+	out = capture_trace([&] {
+		errno = EPERM;
 		helper_rc = bpftime_trace_printk(uintptr_t(strings),
 						 sizeof(strings),
 						 uintptr_t("comm"), 1, 0);
+		CHECK(errno == EPERM);
 	});
 	REQUIRE(helper_rc == 0);
 	REQUIRE(out == "com:!");
@@ -114,13 +146,26 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 		REQUIRE(prog.bpftime_prog_load(false) == 0);
 		uint64_t ret = 0, ctx = 0;
 		int exec_rc = -1;
-		auto out = capture_stdout([&] {
+		auto out = capture_trace([&] {
 			exec_rc = prog.bpftime_prog_exec(&ctx, sizeof(ctx),
 							 &ret);
 		});
 		REQUIRE(exec_rc == 0);
 		REQUIRE(out == expected);
 		REQUIRE(ret == sizeof(expected) - 1);
+	}
+
+	SECTION("typed registers, prefixes and bounded padding")
+	{
+		static const char f[] = "%+06i %#06x %#.4o %#zX %ld %p %-.3s!";
+		const uint64_t values[] = { 0xffffffff, 0xab, 9, UINT64_MAX,
+					    1ULL << 63, 0x42, uintptr_t(name) };
+		auto out = capture_trace([&] {
+			bpftime_trace_vprintk(uintptr_t(f), sizeof(f),
+					      uintptr_t(values), sizeof(values));
+		});
+		REQUIRE(out == "-00001 0x00ab 0011 0XFFFFFFFFFFFFFFFF "
+			       "-9223372036854775808 0x42 com!");
 	}
 
 	SECTION("arguments the kernel rejects return -EINVAL")
@@ -141,6 +186,9 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 		REQUIRE(call(fmt, sizeof(fmt), args, 32) == -EINVAL);
 		REQUIRE(call("%n\n", 4, args, 8) == -EINVAL);
 		REQUIRE(call("%*d\n", 5, args, 16) == -EINVAL);
+		for (auto f : { "%1$d", "%.*s", "%257d", "%.257s", "%#u",
+				"%ls", "%99999999999999999x" })
+			REQUIRE(call(f, strlen(f) + 1, args, 8) == -EINVAL);
 		REQUIRE(call(unterminated, sizeof(unterminated), args, 8) ==
 			-EINVAL);
 	}

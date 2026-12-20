@@ -3,7 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpftime_logger.hpp"
+#include "log_output.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "bpf_attach_ctx.hpp"
@@ -488,9 +488,8 @@ syscall_context::syscall_context()
 	if (!original_functions_resolved_)
 		return;
 	enable_mock.store(false, std::memory_order_relaxed);
-	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
-	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
-						     logger_target);
+	log_output::setup(getenv("BPFTIME_LOG_OUTPUT"), orig_open_fn,
+			  orig_close_fn);
 	SPDLOG_DEBUG("Resolved original libc function pointers");
 	// FIXME: merge this into the runtime config
 	load_config_from_env();
@@ -1037,6 +1036,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				SPDLOG_ERROR(
 					"Unable to create kernel eBPF map: {}",
 					errno);
+				return fd;
 			}
 			SPDLOG_INFO("Created kernel map finished, fd={}", fd);
 			uint32_t bpftime_map_type;

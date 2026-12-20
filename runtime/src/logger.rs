@@ -1,44 +1,140 @@
 // SPDX-License-Identifier: MIT
+//! Fixed-size log records on the shared byte ring. Producers never retry.
+//! The position tag distinguishes committed records from earlier laps.
 #![forbid(unsafe_code)]
-use crate::sys::log;
-pub type Paths = [[u8; 4096]; 3];
+use crate::ffi::{LogRecord, LogRing};
+use crate::shm::ring::{Ring, Wrap};
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
-pub fn setup(target: &[u8], home: Option<&[u8]>, paths: &mut Paths) -> i32 {
-    let (home, tail) = match (target, home) {
-        (b"", _) => return -1,
-        ([b'~', b'/', ..], Some(dir)) if !dir.is_empty() => (dir, &target[1..]),
-        ([b'~', ..], _) => return -1,
-        _ => (&[][..], target),
-    };
-    if home.len().saturating_add(tail.len()) > 4093 || tail.contains(&0) {
-        return -1;
+const STRIDE: usize = 1024;
+pub const MAX: usize = STRIDE - 16;
+const BUSY: u64 = u64::MAX;
+
+impl LogRing {
+    pub fn slots(&self) -> usize {
+        core::mem::size_of_val(&self.data) / STRIDE
     }
-    for (path, suffix) in paths.iter_mut().zip([*b"\0\0\0", *b".1\0", *b".2\0"]) {
-        for (out, b) in path.iter_mut().zip(home.iter().chain(tail).chain(&suffix)) {
-            *out = *b;
+
+    fn ring(&self) -> Option<Ring> {
+        Ring::new(
+            self.data.as_ptr().cast(),
+            self.tail.as_ptr(),
+            self.head.as_ptr(),
+            core::mem::size_of_val(&self.data),
+        )
+    }
+
+    fn slot(&self, offset: usize) -> Option<(&AtomicU64, &AtomicU64, &[AtomicU64])> {
+        match self.data.get(offset / 8..offset / 8 + STRIDE / 8)? {
+            [tag, level, words @ ..] => Some((tag, level, words)),
+            _ => None,
         }
     }
-    log::create(&mut paths[0])
+
+    pub fn push(&self, level: i32, bytes: &[u8]) -> Option<()> {
+        let ring = self.ring()?;
+        let pos = self.head.load(Acquire);
+        if !pos.is_multiple_of(STRIDE as u64) {
+            return None;
+        }
+        let slot = ring
+            .reserve(pos, self.tail.load(Acquire), STRIDE, Wrap::Pad)
+            .ok()?;
+        let (tag, kind, words) = self.slot(slot.offset)?;
+        self.head
+            .compare_exchange(pos, slot.end, AcqRel, Relaxed)
+            .ok()?;
+        // A producer that died here costs at most one slot. Never overwrite
+        // a suspended writer or let a late writer claim a newer generation.
+        let old = tag.load(Acquire);
+        if old > pos {
+            return None;
+        }
+        tag.compare_exchange(old, BUSY, Acquire, Relaxed).ok()?;
+        kind.store(level as u64, Relaxed);
+        let mut input = bytes.iter().copied();
+        for word in words.iter().take(bytes.len().div_ceil(8)) {
+            let buf = core::array::from_fn(|_| input.next().unwrap_or(0));
+            word.store(u64::from_ne_bytes(buf), Relaxed);
+        }
+        tag.store(pos + 1 + bytes.len().min(MAX) as u64, Release);
+        Some(())
+    }
+
+    pub fn drain(&self, records: &mut [MaybeUninit<LogRecord>]) -> usize {
+        let Some(ring) = self.ring() else { return 0 };
+        let mut count = 0;
+        let mut pos = self.tail.load(Acquire);
+        let end = self.head.load(Acquire);
+        // Snapshot a bounded batch. Competing readers copy atomic words
+        // before advancing the tail. Only the winner returns the copy.
+        for _ in 0..self.slots() {
+            let Some(record) = records.get_mut(count) else {
+                break;
+            };
+            if pos >= end {
+                break;
+            }
+            let Some((tag, kind, words)) = self.slot(ring.offset(pos)) else {
+                break;
+            };
+            let len = tag.load(Acquire).wrapping_sub(pos).wrapping_sub(1);
+            let level = kind.load(Relaxed) as i32;
+            let mut data = [0; MAX];
+            if let Some(out) = data.get_mut(..len as usize) {
+                let input = words.iter().flat_map(|w| w.load(Relaxed).to_ne_bytes());
+                out.iter_mut().zip(input).for_each(|(b, c)| *b = c);
+            } else if end - pos <= STRIDE as u64 {
+                break;
+            }
+            let next = pos.wrapping_add(STRIDE as u64);
+            if self
+                .tail
+                .compare_exchange(pos, next, AcqRel, Relaxed)
+                .is_err()
+            {
+                break;
+            }
+            if len <= MAX as u64 {
+                record.write(LogRecord {
+                    level,
+                    len: len as u32,
+                    data,
+                });
+                count += 1;
+            }
+            pos = next;
+        }
+        count
+    }
 }
 
-pub const CAP: usize = 5 << 20;
-pub fn write(mut fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
-    for rotated in [false, true] {
-        let end = log::end(fd);
-        if end < 0 {
-            return log::disable(fd);
-        }
-        if end < (CAP - header.len() - msg.len()) as i64 {
-            return log::put(fd, header, msg, end);
-        }
-        log::disable(fd);
-        if rotated || !log::rotate(paths) {
-            return -1;
-        }
-        fd = log::create(&mut paths[0]);
-        if fd < 0 {
-            return -1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_skips_a_dead_producer_without_reusing_its_slot() {
+        let ring = LogRing {
+            head: AtomicU64::new(STRIDE as u64),
+            tail: AtomicU64::new(0),
+            data: [const { AtomicU64::new(0) }; 8192],
+        };
+        ring.data[0].store(BUSY, Relaxed);
+        for _ in 0..2 {
+            for _ in 0..63 {
+                assert!(ring.push(-1, b"ok").is_some());
+            }
+            assert!(ring.push(-1, b"drop").is_none());
+            let mut batch = [const { MaybeUninit::uninit() }; 8];
+            for _ in 0..7 {
+                assert_eq!(ring.drain(&mut batch), 8);
+            }
+            assert_eq!(ring.drain(&mut batch), 7);
+            assert_eq!(ring.drain(&mut batch), 0);
+            assert_eq!(ring.data[0].load(Acquire), BUSY);
+            assert!(ring.push(-1, b"skip").is_none());
         }
     }
-    fd
 }

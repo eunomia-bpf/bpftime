@@ -9,6 +9,7 @@
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
 
+#include "bpftime_config.hpp"
 #include "bpftime_shm_internal.hpp"
 #include <chrono>
 #include <fcntl.h>
@@ -256,6 +257,14 @@ size_t count_occurrences(const std::string &text, const std::string &needle)
 	}
 	return count;
 }
+
+void check_default_output(const helper_result &result, const char *message)
+{
+	if (strcmp(DEFAULT_LOGGER_OUTPUT_PATH, "console") == 0)
+		REQUIRE(count_occurrences(result.output, message) == 1);
+	else
+		REQUIRE(result.output.empty());
+}
 } // namespace
 
 TEST_CASE("Syscall server falls back when startup shared memory is too small",
@@ -285,7 +294,7 @@ TEST_CASE("Syscall server passes unsupported software perf configs to kernel",
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 }
 
-TEST_CASE("Syscall server keeps silent and failed sinks off host stdio",
+TEST_CASE("Syscall server respects the default output and silences failed sinks",
 	  "[allocation][syscall_server][logging]")
 {
 	env_var_guard guard("HOME");
@@ -298,7 +307,10 @@ TEST_CASE("Syscall server keeps silent and failed sinks off host stdio",
 						    target, level);
 		REQUIRE(WIFEXITED(result.status));
 		REQUIRE(WEXITSTATUS(result.status) == 100);
-		REQUIRE(result.output.empty());
+		if (!target || !*target)
+			check_default_output(result, "Starting syscall server");
+		else
+			REQUIRE(result.output.empty());
 	};
 	check(nullptr);
 	check(nullptr, "info");
@@ -438,7 +450,7 @@ TEST_CASE("Syscall server keeps shared memory while an agent pid is alive",
 	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
+	check_default_output(result, "bpftime-syscall-server started");
 	REQUIRE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
 }
 
@@ -455,7 +467,7 @@ TEST_CASE("Syscall server keeps shared memory while a peer server pid is alive",
 	INFO(result.output);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
+	check_default_output(result, "bpftime-syscall-server started");
 	REQUIRE(bpftime::managed_shared_memory::remove(shm_name.c_str()));
 }
 
@@ -487,7 +499,7 @@ TEST_CASE("Syscall server synthetic files use a cached private temp "
 
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
+	check_default_output(result, "bpftime-syscall-server started");
 
 	const auto after = snapshot_synthetic_dirs();
 	for (const auto &name : after)
