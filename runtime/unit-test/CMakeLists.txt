@@ -58,17 +58,6 @@ set(TEST_SOURCES
 )
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
-# Keep constructor-based VM registration, as the injected agent does. Merely
-# linking the static archives lets the linker discard these unreferenced TUs.
-foreach(_vm IN ITEMS llvm ubpf)
-    if(TARGET bpftime_${_vm}_vm_obj)
-        target_sources(bpftime_runtime_tests PRIVATE
-            $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
-        # vm-core no longer links a concrete backend, so each embedded compat
-        # object pulls its own archive (libubpf.a / the LLVM libs).
-        target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_${_vm}_vm)
-    endif()
-endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})

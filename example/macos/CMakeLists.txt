@@ -9,17 +9,12 @@ add_library(bpftime_macos_demo_target SHARED target.cpp)
 # SHARED libraries are position-independent by default in CMake.
 set_target_properties(bpftime_macos_demo_target PROPERTIES CXX_STANDARD 20)
 
-add_executable(macos_uprobe_demo main.cpp
-  $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+add_executable(macos_uprobe_demo main.cpp)
 target_include_directories(macos_uprobe_demo PRIVATE
   ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE}
   ${BASE_ATTACH_IMPL_INCLUDE})
-# Retain constructor-based uBPF factory registration, mirroring
-# runtime_library. The Frida impl carries the Darwin framework/libraries;
-# librt (for shm_open on older glibc) arrives transitively from runtime.
 target_link_libraries(macos_uprobe_demo PRIVATE
   runtime
-  bpftime_ubpf_vm
   bpftime_frida_uprobe_attach_impl
   bpftime_macos_demo_target)
 set_target_properties(macos_uprobe_demo PROPERTIES

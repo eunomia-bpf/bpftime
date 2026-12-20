@@ -34,6 +34,7 @@ int main()
 	// Small programs keep using the default buffer: no behavior change.
 	{
 		auto *vm = ebpf_create("ubpf");
+		check(vm, "VM creation failed");
 		const ebpf_inst small[] = {
 			{ EBPF_OP_MOV64_IMM, 0, 0, 0, 7 },
 			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
@@ -41,7 +42,7 @@ int main()
 		check(ebpf_load(vm, small, sizeof(small), nullptr) == 0,
 		      "small program failed to load");
 		auto jit = ebpf_compile(vm, nullptr);
-		check(jit != nullptr, "small program failed to JIT compile");
+		check(jit, "small program failed to JIT compile");
 		check(jit(nullptr, 0) == 7,
 		      "small program returned an unexpected JIT result");
 		ebpf_destroy(vm);
@@ -51,15 +52,13 @@ int main()
 	// "Target buffer too small"; the compat layer must grow and succeed.
 	{
 		auto *vm = ebpf_create("ubpf");
+		check(vm, "VM creation failed");
 		auto insns = make_large_program(16000);
 		check(ebpf_load(vm, insns.data(),
 				insns.size() * sizeof(ebpf_inst), nullptr) == 0,
 		      "large program failed to load");
-		char *error = nullptr;
-		auto jit = ebpf_compile(vm, &error);
-		check(jit != nullptr,
-		      error ? error :
-			      "large program JIT should grow past 64 KiB");
+		auto jit = ebpf_compile(vm, nullptr);
+		check(jit, "large program JIT should grow past 64 KiB");
 		check(jit(nullptr, 0) == insns.size() - 2,
 		      "large program returned an unexpected JIT result");
 		ebpf_destroy(vm);

@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+
+use super::Lddw;
+use core::ffi::CStr;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Insn {
+    code: u8,
+    regs: u8,
+    off: i16,
+    imm: i32,
+}
+
+// uBPF has 64 slots. Slot zero is reserved by the bpftime adapter.
+// Registration order determines the slot, including repeated public IDs.
+pub struct Helpers {
+    ids: [Option<u32>; 63],
+    count: usize,
+    pub lddw: Lddw,
+}
+
+impl Helpers {
+    pub fn new() -> Self {
+        Self {
+            ids: [None; 63],
+            count: 0,
+            lddw: Lddw::default(),
+        }
+    }
+    pub fn register(&mut self, id: u32) -> Option<u32> {
+        // A failed re-registration at capacity must not reuse the old slot.
+        for old in &mut self.ids {
+            if *old == Some(id) {
+                *old = None;
+            }
+        }
+        *self.ids.get_mut(self.count)? = Some(id);
+        self.count += 1;
+        Some(self.count as u32)
+    }
+
+    pub fn patch(&self, code: &mut [Insn]) -> Result<(), (usize, &'static CStr)> {
+        let mut words = code.iter_mut().enumerate();
+        while let Some((pc, insn)) = words.next() {
+            let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
+            let src = (insn.regs >> shift) & 15;
+            let id = insn.imm as u32;
+            match (insn.code, src) {
+                // Local calls contain signed relative offsets, not helper IDs.
+                (0x85, 0) => {
+                    let slot = self.ids.iter().position(|&item| item == Some(id)).ok_or((
+                        pc,
+                        if insn.imm >= 64 {
+                            c"invalid call immediate"
+                        } else {
+                            c"call to nonexistent function"
+                        },
+                    ))?;
+                    insn.imm = slot as i32 + 1;
+                }
+                (0x18, _) => {
+                    let (_, hi) = words.next().ok_or((pc, c"truncated lddw"))?;
+                    let h = &self.lddw;
+                    let value = match src {
+                        0 => continue, // Both immediate halves are already in place.
+                        1 | 2 | 5 | 6 => {
+                            let map = if src <= 2 { h.fd } else { h.idx };
+                            let resolve = map.ok_or((pc, c"missing lddw map resolver"))?;
+                            if src == 1 || src == 5 {
+                                resolve(id)
+                            } else {
+                                let val = h.val.ok_or((pc, c"missing lddw map_val"))?;
+                                val(resolve(id)).wrapping_add_signed(hi.imm as i64)
+                            }
+                        }
+                        3 => h.var.ok_or((pc, c"missing lddw var_addr"))?(id),
+                        4 => h.code.ok_or((pc, c"missing lddw code_addr"))?(id),
+                        _ => return Err((pc, c"unsupported lddw src_reg")),
+                    };
+                    insn.regs &= !(15 << shift);
+                    insn.imm = value as i32;
+                    hi.imm = (value >> 32) as i32;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn addr(id: u32) -> u64 {
+        (1 << 32) + id as u64
+    }
+    extern "C" fn idx(id: u32) -> u64 {
+        2 * addr(id)
+    }
+    extern "C" fn value(map: u64) -> u64 {
+        map + 10
+    }
+
+    #[test]
+    fn lddw_forms() {
+        let mut h = Helpers::new();
+        h.lddw = Lddw {
+            fd: Some(addr),
+            idx: Some(idx),
+            val: Some(value),
+            var: Some(idx),
+            code: Some(addr),
+        };
+        let a = addr(7);
+        for (src, expected) in [0xffff_fffe_0000_0007, a, a + 8, 2 * a, a, 2 * a, 2 * a + 8]
+            .into_iter()
+            .enumerate()
+        {
+            let mut pair = [
+                Insn {
+                    code: 0x18,
+                    regs: (src as u8) << 4 | 3,
+                    imm: 7,
+                    off: 0,
+                },
+                Insn {
+                    imm: -2,
+                    ..Insn::default()
+                },
+            ];
+            assert_eq!(h.patch(&mut pair), Ok(()));
+            assert_eq!(pair[0].regs, 3);
+            assert_eq!(
+                (pair[1].imm as u64) << 32 | pair[0].imm as u32 as u64,
+                expected
+            );
+        }
+    }
+}

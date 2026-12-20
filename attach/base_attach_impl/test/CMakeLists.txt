@@ -10,15 +10,6 @@ set(TAILCALL_TEST_SOURCES
 add_executable(bpftime_tailcall_tests ${TAILCALL_TEST_SOURCES})
 add_dependencies(bpftime_tailcall_tests Catch2 runtime bpftime-object
     bpftime_perf_event_attach_impl spdlog::spdlog)
-# Keep constructor-based VM registration, as the injected agent does. Merely
-# linking the static archives lets the linker discard these unreferenced TUs.
-foreach(_vm IN ITEMS llvm ubpf)
-    if(TARGET bpftime_${_vm}_vm_obj)
-        target_sources(bpftime_tailcall_tests PRIVATE
-            $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
-        target_link_libraries(bpftime_tailcall_tests PRIVATE bpftime_${_vm}_vm)
-    endif()
-endforeach()
 target_link_libraries(bpftime_tailcall_tests PRIVATE
     Catch2::Catch2WithMain runtime bpftime-object
     bpftime_perf_event_attach_impl bpftime_kernel_user_map_impl spdlog::spdlog pthread)

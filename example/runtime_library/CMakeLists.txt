@@ -6,13 +6,10 @@ if(BPFTIME_ENABLE_CUDA_ATTACH)
   message(FATAL_ERROR "runtime_library is a CPU example; disable CUDA attach")
 endif()
 
-add_executable(runtime_library main.cpp
-  $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+add_executable(runtime_library main.cpp)
 target_link_libraries(runtime_library PRIVATE
-  runtime bpftime_ubpf_vm bpftime_simple_attach_impl)
+  runtime bpftime_simple_attach_impl)
 target_include_directories(runtime_library PRIVATE ${SIMPLE_ATTACH_IMPL_INCLUDE})
-# The object above retains constructor-based uBPF factory registration,
-# which an ordinary static archive link may discard.
 
 if(BPFTIME_ENABLE_UNIT_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)

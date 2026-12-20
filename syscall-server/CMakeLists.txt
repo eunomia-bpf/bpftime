@@ -29,20 +29,6 @@ if(NOT MSVC)
   endif()
 endif()
 
-# Force link VM compat libraries so constructor-based factory registration is retained
-# Ensure VM compat libraries are linked (once) via the runtime library instead of duplicating at server
-if(${BPFTIME_UBPF_JIT})
-  add_dependencies(bpftime-syscall-server bpftime_ubpf_vm)
-  target_link_options(bpftime-syscall-server PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_ubpf_vm)
-endif()
-
-if(${BPFTIME_LLVM_JIT})
-  add_dependencies(bpftime-syscall-server bpftime_llvm_vm llvmbpf_vm)
-  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_llvm_vm)
-  target_sources(bpftime-syscall-server PRIVATE $<TARGET_OBJECTS:bpftime_llvm_vm_obj>)
-endif()
-
 target_link_libraries(bpftime-syscall-server PUBLIC
     runtime
     bpftime_perf_event_attach_impl
@@ -261,14 +247,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/assets/runtime_options_test_helper.c)
   set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
   add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
-  # Keep constructor-based VM registration, as the injected agent does.
-  foreach(_vm IN ITEMS llvm ubpf)
-    if(TARGET bpftime_${_vm}_vm_obj)
-      target_sources(bpftime_syscall_server_tests PRIVATE
-        $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
-      target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_${_vm}_vm)
-    endif()
-  endforeach()
   if(BPFTIME_LLVM_JIT)
     target_link_options(bpftime_syscall_server_tests PRIVATE -Wl,--export-dynamic)
   endif()

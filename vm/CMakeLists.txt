@@ -41,10 +41,6 @@ endif()
 add_subdirectory(compat)
 add_subdirectory(vm-core)
 
-if(TARGET bpftime_llvm_vm_obj AND NOT MSVC)
-  target_compile_options(bpftime_llvm_vm_obj PRIVATE -fno-exceptions)
-endif()
-
 #
 # Unit testing setup
 #
@@ -52,28 +48,14 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
   enable_testing()
   message(STATUS "Build unit tests for the project. Tests should always be found in the test folder\n")
   if(BPFTIME_UBPF_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Retain the uBPF factory registration from the static library.
-    add_executable(bpftime_ubpf_lifetime_test
-      test/ubpf_lifetime.cpp
-      $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_lifetime_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_compile_features(bpftime_ubpf_lifetime_test PRIVATE cxx_std_17)
+    foreach(test IN ITEMS lifetime jit_buffer local_calls)
+      set(target bpftime_ubpf_${test}_test)
+      add_executable(${target} test/ubpf_${test}.cpp)
+      target_link_libraries(${target} PRIVATE bpftime_vm)
+      target_compile_features(${target} PRIVATE cxx_std_17)
+      add_test(NAME bpftime_ubpf_${test} COMMAND ${target})
+    endforeach()
     target_link_options(bpftime_ubpf_lifetime_test PRIVATE
       -Wl,--wrap=ubpf_create -Wl,--wrap=ubpf_destroy)
-    add_test(NAME bpftime_ubpf_lifetime COMMAND bpftime_ubpf_lifetime_test)
-
-    add_executable(bpftime_ubpf_jit_buffer_test
-      test/ubpf_jit_buffer.cpp
-      $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_jit_buffer_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_compile_features(bpftime_ubpf_jit_buffer_test PRIVATE cxx_std_17)
-    add_test(NAME bpftime_ubpf_jit_buffer COMMAND bpftime_ubpf_jit_buffer_test)
-
-    add_executable(bpftime_ubpf_local_calls_test
-      test/ubpf_local_calls.cpp
-      $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-    target_link_libraries(bpftime_ubpf_local_calls_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_compile_features(bpftime_ubpf_local_calls_test PRIVATE cxx_std_17)
-    add_test(NAME bpftime_ubpf_local_calls COMMAND bpftime_ubpf_local_calls_test)
   endif()
 endif()

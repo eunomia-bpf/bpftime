@@ -4,74 +4,35 @@ The bpftime VM subsystem provides a high-performance, modular framework for exec
 
 ## Architecture Overview
 
-The VM subsystem employs a layered architecture with clean abstractions:
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      External Consumers                     │
-├─────────────────────────────────────────────────────────────┤
-│                  VM Core API (C Interface)                  │
-│                 (vm-core/include/ebpf-vm.h)                 │
-├─────────────────────────────────────────────────────────────┤
-│              Compatibility Layer (C Interface)              │
-│             (compat/include/bpftime_vm_compat.h)            │
-├─────────────┬─────────────────┬─────────────────────────────┤
-│  LLVM JIT   │   uBPF Backend  │   Future Backends...        │
-│  Backend    │                 │                              │
-└─────────────┴─────────────────┴─────────────────────────────┘
-```
-See [example/main.cpp](example/main.cpp) for how to use it.
+Callers use the [C API](vm-core/include/ebpf-vm.h) to create an opaque VM
+and select a backend by name. The Rust core dispatches directly to uBPF or
+through the optional LLVM adapter. See [example/main.c](example/main.c).
 
 ## Build
 
-Build the vm only:
+The core requires a current stable Rust compiler and has no crate dependencies.
+From the repository root, build the standalone uBPF configuration with
 
 ```sh
-make build-llvm # build llvm backend
-make build-ubpf # build ubpf backend
+cmake -S vm -B build-vm -DCMAKE_BUILD_TYPE=Release \
+  -DBPFTIME_UBPF_JIT=ON -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_UNIT_TESTING=ON
+cmake --build build-vm
 ```
 
-see [llvm-jit/README.md](llvm-jit/README.md) for how to use the LLVM JIT backend.
-
-You can also build the llvm JIT/AOT for eBPF as a standalone library in it's own directory:
-
-```sh
-sudo apt install llvm-15-dev
-cd llvm-jit
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target all -j
-```
-
-You can see the cli for how to use [AOT compile](cli/README.md).
-
-see [ubpf-vm/README.md](ubpf-vm/README.md)
-
-## cli for VM only.
-
-A tool for loading and running eBPF programs in the VM only.
-
-```console
-$ bpftime-cli
-Usage: build/vm/cli/bpftime-cli <path to ebpf instructions> [path to memory for the ebpf program]
-```
-
-See [cli](cli/README.md) for more details. Since cli is dependent on libbpf for loading eBPF programs, you need to compile it from the project root:
-
-```sh
-make release-with-llvm-jit
-```
-
-See [.github/workflows/test-aot-cli.yml](../.github/workflows/test-aot-cli.yml) for more details.
+Enable `BPFTIME_LLVM_JIT` to include the [LLVM backend](llvm-jit/README.md).
 
 ## Components
 
 ### 1. VM Core (`vm-core/`)
 
-The VM core provides the primary C API interface for external consumers. It acts as a thin wrapper that delegates to the compatibility layer while maintaining a stable C ABI.
+The `#![no_std]` core preserves the C ABI. It uses the C allocator for opaque
+handles, load-time scratch space and errors. Callers destroy each handle once
+and free any returned error string.
 
-**Key Files:**
-- `include/ebpf-vm.h` - Main C API header
-- `src/ebpf-vm.c` - API implementation
+- `src/lib.rs` exposes the C entry points and selects the backend.
+- `src/ubpf.rs` binds the native uBPF API.
+- `src/patch.rs` remaps helper calls and resolves LDDW pairs on a private copy
+  of the program. Local calls keep their signed offsets.
 
 **Core Functions:**
 ```c
@@ -89,15 +50,9 @@ ebpf_jit_fn ebpf_compile(struct ebpf_vm *vm, char **errmsg);
 
 ### 2. Compatibility Layer (`compat/`)
 
-The core dispatches through the C operations table in
-[`bpftime_vm_compat.h`](compat/include/bpftime_vm_compat.h).
-The uBPF adapter is C11. The LLVM adapter keeps its C++ implementation private.
-
-**Key Features:**
-- Pluggable VM backends
-- Unified error handling
-- Helper function management
-- LDDW (Load Double Word) instruction support
+The uBPF target supplies the upstream library. The LLVM adapter returns a
+static table of C function pointers from `register_llvm_vm_factory`. Its layout
+matches the Rust `#[repr(C)]` table. C++ types stay behind this boundary.
 
 ### 3. LLVM JIT Backend (`llvm-jit/`)
 
@@ -122,7 +77,7 @@ eBPF Bytecode → LLVM IR → Optimization Passes → Native Code/PTX
 - Aggressive optimizations
 - Helper function inlining
 
-### 4. uBPF Backend (`compat/ubpf-vm/`)
+### 4. uBPF Backend (`vm-core/src/ubpf.rs`)
 
 Lightweight interpreter and basic JIT backend based on the uBPF project.
 
@@ -133,18 +88,15 @@ Lightweight interpreter and basic JIT backend based on the uBPF project.
 - Compatibility fallback
 
 **Limitations:**
-- Helper function ID remapping (uBPF supports only 64 helpers)
+- Helper IDs map to slots 1 through 63. Slot zero is reserved.
 - Less optimization compared to LLVM backend
 - No GPU support
 
-## Backend registration
-
-Each backend registers a static `bpftime_vm_ops` table from a constructor.
-The core holds up to eight tables. Registering the same name replaces its
-entry for future instances. Each VM keeps its original table until destruction.
-Use an explicit backend name. An unavailable name returns `NULL`.
-
 ## VM Backends
+
+The build selects the available backends. Each handle owns its backend state.
+An unknown or disabled backend name returns `NULL`. Direct references retain
+the enabled backends at link time without startup constructors.
 
 ### Backend Comparison
 
@@ -180,16 +132,8 @@ The LLVM backend supports generating PTX code for NVIDIA GPUs.
 
 ### Ahead-Of-Time (AOT) Compilation
 
-Pre-compile eBPF programs to ELF objects:
-
-```cpp
-// Generate AOT compiled bytecode
-auto aot_bytecode = bpftime::compile_llvm_aot(vm, false);
-
-// Save to file for deployment
-std::ofstream out("program.o", std::ios::binary);
-out.write((char*)aot_bytecode.data(), aot_bytecode.size());
-```
+The [AOT command](../tools/aot/main.cpp) compiles through the LLVM instance.
+Load an object with `ebpf_load_aot_object` on an LLVM handle.
 
 ### Inline Map Operations
 
@@ -267,27 +211,13 @@ int main() {
 
 ## Development Guide
 
-### Adding a New VM Backend
-
-1. Embed `struct ebpf_vm` as the first member of the backend state. The
-   factory allocates that state and the destroy callback frees it.
-2. Populate a static operations table and call `bpftime_register_vm_factory`
-   from a constructor. Leave unsupported optional callbacks null.
-3. Link the backend object directly or retain the archive with
-   `--whole-archive` or `-force_load` so its constructor runs.
-
 ### Testing
 
-Run VM tests:
-```bash
-# Run conformance tests
-./build/vm/test/test_conformance
+From the repository root, run the patching tests and the standalone VM suite.
 
-# Run specific backend tests
-./build/vm/llvm-jit/test/test_llvm_jit
-
-# Run benchmark tests
-./build/vm/benchmark/vm_benchmark
+```sh
+cargo test --manifest-path vm/vm-core/Cargo.toml
+ctest --test-dir build-vm --output-on-failure
 ```
 
 ### Debugging
