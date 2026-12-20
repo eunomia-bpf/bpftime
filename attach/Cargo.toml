@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+default = ["uprobe", "syscall-trace"]
+uprobe = []
+syscall-trace = []
+
 [lib]
 crate-type = ["staticlib"]
 

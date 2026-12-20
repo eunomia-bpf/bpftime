@@ -5,10 +5,13 @@
 # usage ./generate_syscall_id_table syscalls.txt
 
 generate_linux_table() {
-    printf '#include <sys/syscall.h>\n' | cpp -dM | \
+    # Split compiler launchers and arguments without expanding globs.
+    set -f
+    set -- ${CC:-cc}
+    printf '#include <sys/syscall.h>\n' | "$@" -E -dM - | \
     awk '$1 == "#define" && $2 ~ /^__NR_[A-Za-z0-9_]+$/ && $2 != "__NR_syscalls" && $2 != "__NR_arch_specific_syscall" {
         printf "\"%s\" %s\n", substr($2, 6), $2
-    }' | { printf '#include <sys/syscall.h>\n'; cat; } | cpp -P | \
+    }' | { printf '#include <sys/syscall.h>\n'; cat; } | "$@" -E -P - | \
     awk '
         /^"[^"]+"[ \t]+[0-9()+ \-]+$/ {
             name = $1
