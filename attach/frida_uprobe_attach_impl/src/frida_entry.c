@@ -31,6 +31,11 @@ size_t frida_backtrace(GumBacktracer *tracer, uint64_t *frames, size_t limit)
 	return count;
 }
 
+static inline frida_link *load_link(frida_link **p)
+{
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
 static inline void dispatch(GumInvocationContext *ctx, frida_entry *entry,
 			    unsigned kind)
 {
@@ -43,8 +48,9 @@ static inline void dispatch(GumInvocationContext *ctx, frida_entry *entry,
 	if (!leave)
 		cpu_context = ctx->cpu_context;
 	uintptr_t previous = current_thread_attach_func_ip;
-	for (frida_link *cb = entry->heads[kind]; cb; cb = next_callback) {
-		next_callback = cb->next;
+	for (frida_link *cb = load_link(&entry->heads[kind]); cb;
+	     cb = next_callback) {
+		next_callback = load_link(&cb->next);
 		current_thread_attach_func_ip = ip;
 		cb->invoke(cb, &regs);
 	}
@@ -79,6 +85,7 @@ static void set_result(void *data, uint64_t arg G_GNUC_UNUSED, uint64_t value)
 
 static void *override_handler(void)
 {
+	int host_error = errno;
 	GumInvocationContext *ctx = gum_interceptor_get_current_invocation();
 	if (bpftime_enter_callback()) {
 		frida_entry *entry =
@@ -92,16 +99,18 @@ static void *override_handler(void)
 		dispatch(ctx, entry, FRIDA_OVERRIDE);
 		curr_thread_override_return_callback = saved;
 		--current_thread_attach_callback_depth;
-		if (result.set)
+		if (result.set) {
+			errno = host_error;
 			return (void *)(uintptr_t)result.value;
+		}
 	}
 	void *(*original)(void *, void *, void *, void *, void *) =
 		ctx->function;
-	return original(gum_invocation_context_get_nth_argument(ctx, 0),
-			gum_invocation_context_get_nth_argument(ctx, 1),
-			gum_invocation_context_get_nth_argument(ctx, 2),
-			gum_invocation_context_get_nth_argument(ctx, 3),
-			gum_invocation_context_get_nth_argument(ctx, 4));
+	void *args[5];
+	for (unsigned i = 0; i < G_N_ELEMENTS(args); ++i)
+		args[i] = gum_invocation_context_get_nth_argument(ctx, i);
+	errno = host_error;
+	return original(args[0], args[1], args[2], args[3], args[4]);
 }
 
 const char *frida_error_name(int err)
@@ -151,10 +160,10 @@ int frida_prepare(frida_manager *m, void *addr, frida_link *cb)
 	frida_entry *e = *slot ? *slot : g_try_new0(frida_entry, 1);
 	if (!e)
 		return -ENOMEM;
-	if (e->heads[FRIDA_OVERRIDE])
+	if (*slot && (kind == FRIDA_OVERRIDE || e->replaced))
 		return -EEXIST;
 	cb->owner = e;
-	if (*slot && (kind == FRIDA_OVERRIDE || e->listeners[kind]))
+	if (*slot && e->listeners[kind])
 		return 0;
 	if (!*slot)
 		e->function = addr;
@@ -191,9 +200,10 @@ int frida_bind(frida_manager *m, frida_link *cb, int id)
 	*link_by_id(m, id) = cb;
 	// Keep dispatch ordered and free of type checks.
 	frida_link **p = &cb->owner->heads[cb->kind];
-	while (*p)
-		p = &(*p)->next;
-	*p = cb;
+	frida_link *link;
+	while ((link = load_link(p)))
+		p = &link->next;
+	__atomic_store_n(p, cb, __ATOMIC_RELEASE);
 	return id;
 }
 
@@ -203,7 +213,7 @@ static void release(frida_link **slot)
 	*slot = cb->by_id;
 	// A callback can detach itself or a later link during dispatch.
 	if (next_callback == cb)
-		next_callback = cb->next;
+		next_callback = load_link(&cb->next);
 	cb->destroy(cb);
 }
 
@@ -231,8 +241,9 @@ int frida_detach_address(frida_manager *m, const void *addr)
 	if (!e)
 		return -ENOENT;
 	for (unsigned i = 0; i < G_N_ELEMENTS(e->heads); ++i)
-		for (frida_link *cb = e->heads[i], *next; cb; cb = next) {
-			next = cb->next;
+		for (frida_link *cb = load_link(&e->heads[i]), *next; cb;
+		     cb = next) {
+			next = load_link(&cb->next);
 			release(link_by_id(m, cb->id));
 		}
 	g_free(e);
@@ -247,11 +258,13 @@ int frida_detach_id(frida_manager *m, int id)
 		return -ENOENT;
 	frida_entry *e = cb->owner;
 	frida_link **p = &e->heads[cb->kind];
-	while (*p != cb)
-		p = &(*p)->next;
-	*p = cb->next;
-	if (!e->heads[FRIDA_ENTER] && !e->heads[FRIDA_LEAVE] &&
-	    !e->heads[FRIDA_OVERRIDE])
+	frida_link *link;
+	while ((link = load_link(p)) != cb)
+		p = &link->next;
+	__atomic_store_n(p, load_link(&cb->next), __ATOMIC_RELEASE);
+	if (!load_link(&e->heads[FRIDA_ENTER]) &&
+	    !load_link(&e->heads[FRIDA_LEAVE]) &&
+	    !load_link(&e->heads[FRIDA_OVERRIDE]))
 		g_free(disarm(m, target(m, e->function)));
 	release(slot);
 	return 0;
