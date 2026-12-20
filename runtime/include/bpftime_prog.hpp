@@ -6,6 +6,7 @@
 #pragma once
 
 #include "bpftime_config.hpp"
+#include "bpftime_shm.hpp"
 #include <ebpf-vm.h>
 #include <optional>
 #include <vector>
@@ -14,14 +15,6 @@ namespace bpftime
 {
 
 inline thread_local std::optional<uint64_t> current_thread_bpf_cookie;
-inline thread_local std::optional<uint64_t> current_thread_tail_call_ret;
-// Innermost bpftime_prog_exec context, absent outside execution. Tail calls
-// distinguish host memory from BPF stack replacements and restore it on return.
-struct exec_context_info {
-	const void *ptr;
-	size_t size;
-};
-inline thread_local std::optional<exec_context_info> current_thread_exec_ctx;
 class bpftime_prog {
     public:
 	const char *prog_name() const
@@ -40,24 +33,57 @@ class bpftime_prog {
 	{
 		return state.async_bits;
 	}
-	// Low four ASYNC_FLAG bits keyed by prog_array_gen.
 	uint8_t get_async_flags(uint64_t gen) const noexcept
 	{
-		auto s = __atomic_load_n(&state.async_cache, __ATOMIC_ACQUIRE);
-		return (s >> 4) == gen ? s & 15 : compute_async_flags_slow(gen);
+		return bpftime_rs_async_flags(&state, gen);
 	}
-	bpftime_prog(const ebpf_inst *, size_t, const char *);
-	bpftime_prog(const ebpf_inst *, size_t, const char *, runtime_config);
+	bpftime_prog(const ebpf_inst *code, size_t n, const char *label)
+		: name(label), insns(code, code + n)
+	{
+		static_assert(sizeof(ebpf_inst) == 8 &&
+			      offsetof(ebpf_inst, code) == 0 &&
+			      offsetof(ebpf_inst, off) == 2 &&
+			      offsetof(ebpf_inst, imm) == 4);
+		state.owner = this;
+		state.name = name.c_str();
+		state.data = insns.data();
+		state.count = n;
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+		state.cuda = true;
+#elif defined(BPFTIME_ENABLE_ROCM_ATTACH)
+		state.rocm = true;
+#endif
+		bpftime_rs_prog_init(
+			&state, bpftime_get_runtime_config().get_vm_name());
+	}
+	bpftime_prog(const ebpf_inst *code, size_t n, const char *label,
+		     runtime_config config)
+		: bpftime_prog(code, n,
+			       (bpftime_set_runtime_config(std::move(config)),
+				label))
+	{
+	}
 	bpftime_prog(const bpftime_prog &) = delete;
 	bpftime_prog &operator=(const bpftime_prog &) = delete;
-	~bpftime_prog();
-
-	int bpftime_prog_load(bool jit);
-	int bpftime_prog_unload();
-	// Validate external calls and JIT before arming a signal probe.
-	// Return -ENOTSUP for unaudited helpers or unavailable native code.
-	int prepare_for_signal_execution();
-
+	~bpftime_prog()
+	{
+		bpftime_rs_prog_unload(&state, true);
+	}
+	int bpftime_prog_load(bool jit)
+	{
+		return bpftime_rs_load(
+			&state, false,
+			jit ? bpftime_get_runtime_config().get_vm_name() :
+			      nullptr);
+	}
+	int bpftime_prog_unload()
+	{
+		return bpftime_rs_prog_unload(&state, false);
+	}
+	int prepare_for_signal_execution()
+	{
+		return bpftime_rs_load(&state, true, nullptr);
+	}
 	int bpftime_prog_exec(void *ctx, size_t len, uint64_t *result) const;
 	int bpftime_prog_register_raw_helper(struct bpftime_helper_info info);
 	const std::vector<ebpf_inst> &get_insns() const
@@ -66,9 +92,12 @@ class bpftime_prog {
 	}
 	const ebpf_vm *get_vm() const
 	{
-		return vm;
+		return static_cast<const ebpf_vm *>(state.vm);
 	}
-	int load_aot_object(const std::vector<uint8_t> &buf);
+	int load_aot_object(const std::vector<uint8_t> &buf)
+	{
+		return bpftime_rs_prog_aot(&state, buf.data(), buf.size());
+	}
 	bool is_cuda() const
 	{
 		return state.cuda;
@@ -79,13 +108,9 @@ class bpftime_prog {
 	}
 
     private:
-	int prepare(bool signal, const char *backend);
 	std::string name;
-	ebpf_vm *vm;
-	mutable ProgState state{};
-	uint8_t compute_async_flags_slow(uint64_t gen) const noexcept;
-	ebpf_jit_fn fn = nullptr;
 	std::vector<ebpf_inst> insns;
+	mutable ProgState state{};
 };
 
 constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1u, ASYNC_AUDIT_TAIL_CALL = 2u,
@@ -95,7 +120,6 @@ constexpr uint8_t ASYNC_FLAG_TAIL_CALL = 1u, ASYNC_FLAG_ENTRY = 2u,
 		  ASYNC_FLAG_CHAIN_OK = 4u, ASYNC_FLAG_STACK_SNAP = 8u;
 
 using ::bpftime_audit_async_insns;
-bool bpftime_try_offload_async_exec(const bpftime_prog *, const void *, size_t,
-				    uint8_t depth, uint8_t flags) noexcept;
-
+extern "C" bool bpftime_host_offload(const bpftime_prog *, const void *, size_t,
+				     uint8_t depth, uint8_t flags) noexcept;
 } // namespace bpftime

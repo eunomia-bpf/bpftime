@@ -10,7 +10,6 @@
 #include "bpftime_prog.hpp"
 #include <spdlog/spdlog.h>
 using namespace std;
-using namespace bpftime;
 
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 extern "C" {

@@ -21,9 +21,6 @@ struct bpftime_helper_info {
 	bpftime_helper_fn fn{};
 };
 
-// Checks the concrete implementation as well as the BPF helper number.
-bool helper_is_async_signal_safe(unsigned index, void *fn);
-
 class bpftime_helper_group {
     public:
 	constexpr bpftime_helper_group(
