@@ -443,16 +443,15 @@ class bpftime_shm {
 	// next free slot after it, which belongs to another CPU.
 	int try_lease_vcpu(int cpu) noexcept
 	{
-		return vcpu_locks ? try_lease_shm_slot(vcpu_locks->locks,
-						      (int)vcpu_locks->ncpu, cpu) :
-				    -1;
+		auto *v = vcpu_locks;
+		return v ? bpftime_shm_lock_try_lease_slot(v->locks, v->ncpu,
+							   cpu) :
+			   -1;
 	}
 	void release_vcpu(int vcpu) noexcept
 	{
-		if (vcpu_locks)
-			release_shm_slot(vcpu_locks->locks,
-					 static_cast<int>(vcpu_locks->ncpu),
-					 vcpu);
+		if (auto *v = vcpu_locks)
+			bpftime_shm_lock_release_slot(v->locks, v->ncpu, vcpu);
 	}
 
 	const handler_variant &get_handler(int fd) const

@@ -95,9 +95,11 @@ virtual-CPU lease across a BPF execution and its nested tail calls.
 
 Multi-writer variable-payload operations (hash write stripes, LPM updates,
 ringbuf reservation, perf output and queue/stack operations) use
-`robust_shm_recovering_mutex` through
-`runtime/include/robust_shm_mutex.hpp`. Build unpublished state first, then
-publish its index/head/state with one atomic step. On `EOWNERDEAD`, mark the
+one self-healing policy in `src/shm/lock.rs`. The C++ facade calls the generated
+ABI. Only `src/sys/lock.rs` touches pthread storage. Use matching builds and a
+fresh segment for the new lock state. Darwin supports process sharing only.
+Build unpublished state first, then
+publish its index/head/state with one atomic step. On Linux `EOWNERDEAD`, mark the
 mutex consistent and continue: a `SIGKILL` must not poison the map or leave
 partially linked structures. Recovery preserves structural usability, not
 lossless delivery or reclamation of every interrupted reservation. Ringbuf

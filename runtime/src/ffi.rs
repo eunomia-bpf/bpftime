@@ -4,6 +4,7 @@ use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
+use crate::shm::lock::{self, ShmLock, ShmLockGuard};
 use crate::shm::ring::{Ring, Wrap};
 use crate::shm::{self, handler_manager, pid_set, segment};
 use crate::sys::platform::{self, tls};
@@ -474,35 +475,27 @@ pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_upsert(
     base: *mut u8,
+    stripes: *const ShmLock,
+    blocking: bool,
     key: *const u8,
     value: *const u8,
     flags: u64,
-    slice_offset: usize,
-    slice_size: usize,
+    offset: usize,
+    size: usize,
 ) -> i64 {
-    hash::bpftime_rs_hash_upsert(base, key, value, flags, slice_offset, slice_size)
+    let locks = &*stripes.cast();
+    hash::update(base, locks, blocking, key, value, flags, (offset, size))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_erase(
     base: *mut u8,
+    stripes: *const ShmLock,
+    blocking: bool,
     key: *const u8,
-    value_out: *mut u8,
-    copy_bytes: usize,
+    out: *mut u8,
+    bytes: usize,
 ) -> i64 {
-    hash::bpftime_rs_hash_erase(base, key, value_out, copy_bytes)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32) -> i64 {
-    hash::bpftime_rs_hash_evict_prepare(base, out)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_evict_commit(
-    base: *mut u8,
-    victim: u32,
-    generation: u32,
-    bucket: u32,
-) -> i64 {
-    hash::bpftime_rs_hash_evict_commit(base, victim, generation, bucket)
+    hash::erase(base, &*stripes.cast(), blocking, key, out, bytes)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
@@ -2211,4 +2204,64 @@ pub unsafe extern "C" fn bpftime_rs_shm_find(
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_shm_count(base: *mut u8, head: usize) -> usize {
     segment::count(base, head)
+}
+
+// The caller keeps each zero-initialized lock at a fixed address until all
+// users have left. Successful acquisitions transfer the guard to that thread.
+fn handoff(guard: Option<ShmLockGuard<'_>>) -> bool {
+    guard.map(core::mem::forget).is_some()
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_init(m: *const ShmLock) -> bool {
+    (*m).init()
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_destroy(m: *const ShmLock) {
+    (*m).destroy()
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_is_ready(m: *const ShmLock) -> bool {
+    (*m).ready()
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_acquire(m: *const ShmLock, blocking: bool) -> i32 {
+    (*m).acquire(blocking)
+        .map(core::mem::forget)
+        .err()
+        .unwrap_or(0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_try_acquire(m: *const ShmLock) -> bool {
+    handoff((*m).take(false))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_try_acquire_bounded(m: *const ShmLock, n: u32) -> bool {
+    handoff((*m).try_lock_bounded(n))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_release(m: *const ShmLock) {
+    (*m).release()
+}
+unsafe fn locks<'a>(p: *const ShmLock, n: i32) -> &'a [ShmLock] {
+    if p.is_null() || n <= 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(p, n as usize)
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_try_lease_slot(
+    p: *const ShmLock,
+    n: i32,
+    cpu: i32,
+) -> i32 {
+    lock::try_lease_slot(locks(p, n), cpu)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_lock_release_slot(p: *const ShmLock, n: i32, slot: i32) {
+    lock::release_slot(locks(p, n), slot, |m| m.release())
+}
+#[no_mangle]
+pub extern "C" fn bpftime_shm_lock_trylock_skips() -> u64 {
+    lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed)
 }

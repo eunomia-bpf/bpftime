@@ -1,4 +1,4 @@
-//! Fixed-slot chains: callers hold the bucket stripe for writes.
+//! Fixed-slot chains. Writers take only the affected bucket stripe.
 //! Geometry is immutable; mutable control uses atomics and shared bytes use raw pointers.
 #![allow(deprecated)]
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -14,7 +14,7 @@ const END_IDX: u32 = u32::MAX;
 
 const TAG_INC: u64 = 1u64 << 32;
 const TAG_MASK: u64 = !0xFFFF_FFFFu64;
-const NUM_LOCK_STRIPES: u32 = 64;
+type Stripes = [crate::shm::lock::ShmLock; 64]; // hash_map_impl::locks
 
 #[repr(C)]
 struct Bucket {
@@ -361,13 +361,14 @@ pub(crate) unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u6
     hash_key(key, key_size)
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_upsert(
+pub(crate) unsafe fn update(
     base: *mut u8,
+    locks: &Stripes,
+    blocking: bool,
     key: *const u8,
     value: *const u8,
     flags: u64,
-    slice_offset: usize,
-    slice_size: usize,
+    (offset, size): (usize, usize),
 ) -> i64 {
     let Some(this) = base.cast::<Map>().as_ref() else {
         return -EINVAL;
@@ -375,16 +376,47 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(
     if key.is_null() || value.is_null() {
         return -EINVAL;
     }
-    let key_size = this.key_size as usize;
-    let value_size = this.value_size as usize;
-    let Some(end) = slice_offset.checked_add(slice_size) else {
-        return -EINVAL;
-    };
-    if end > value_size {
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > this.value_size as usize)
+    {
         return -EINVAL;
     }
-    let max = this.max_elements;
     let b = this.bucket_index(key);
+    let stripe = &locks[b % locks.len()];
+    let mut retries = 3;
+    loop {
+        // Drop the insertion guard before selecting the LRU victim stripe.
+        let rc = stripe.with_lock(true, blocking, || {
+            upsert(this, b, key, value, flags, offset, size)
+        });
+        if rc != -E2BIG || this.lru == 0 {
+            return rc;
+        }
+        if !blocking {
+            if retries == 0 {
+                return -ENOMEM;
+            }
+            retries -= 1;
+        }
+        let rc = evict(this, locks, blocking);
+        if rc < 0 && rc != -EAGAIN {
+            return rc;
+        }
+    }
+}
+unsafe fn upsert(
+    this: &Map,
+    b: usize,
+    key: *const u8,
+    value: *const u8,
+    flags: u64,
+    offset: usize,
+    size: usize,
+) -> i64 {
+    let key_size = this.key_size as usize;
+    let value_size = this.value_size as usize;
+    let max = this.max_elements;
     let bh = this.bucket(b);
     let head = bh.head_idx.load(Relaxed);
     let (_, idx) = this.find_locked(b, key);
@@ -392,11 +424,7 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(
         if flags == 1 {
             return -EEXIST;
         }
-        atomic_store_bytes(
-            this.value_of(idx).wrapping_add(slice_offset),
-            value,
-            slice_size,
-        );
+        atomic_store_bytes(this.value_of(idx).wrapping_add(offset), value, size);
         this.touch(idx);
         return 0;
     }
@@ -408,11 +436,11 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(
     };
     this.count.fetch_add(1, AcqRel);
     let vp = this.value_of(claim);
-    if slice_size < value_size {
+    if size < value_size {
         atomic_zero_bytes(vp, value_size);
     }
     atomic_store_bytes(this.key_of(claim), key, key_size);
-    atomic_store_bytes(vp.wrapping_add(slice_offset), value, slice_size);
+    atomic_store_bytes(vp.wrapping_add(offset), value, size);
     this.slot(claim).next_idx.store(head, Relaxed);
     if this.lru != 0 {
         atom64(this.lru_meta().wrapping_add(1 + claim as usize)).store(0, Relaxed);
@@ -422,11 +450,13 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(
     0
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_erase(
+pub(crate) unsafe fn erase(
     base: *mut u8,
+    locks: &Stripes,
+    blocking: bool,
     key: *const u8,
-    value_out: *mut u8,
-    copy_bytes: usize,
+    out: *mut u8,
+    bytes: usize,
 ) -> i64 {
     let Some(this) = base.cast::<Map>().as_ref() else {
         return -EINVAL;
@@ -435,24 +465,16 @@ pub(crate) unsafe fn bpftime_rs_hash_erase(
         return -ENOENT;
     }
     let b = this.bucket_index(key);
-    let (prev, idx) = this.find_locked(b, key);
-    if idx >= this.max_elements {
-        return -ENOENT;
-    }
-    this.unlink_slot(b, prev, idx, value_out, copy_bytes)
+    locks[b % locks.len()].with_lock(true, blocking, || {
+        let (prev, idx) = this.find_locked(b, key);
+        if idx >= this.max_elements {
+            return -ENOENT;
+        }
+        this.unlink_slot(b, prev, idx, out, bytes)
+    })
 }
-
-pub(crate) unsafe fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32) -> i64 {
-    let Some(this) = base.cast::<Map>().as_ref() else {
-        return -EINVAL;
-    };
+unsafe fn evict(this: &Map, locks: &Stripes, blocking: bool) -> i64 {
     let n = this.max_elements as usize;
-    if out.is_null() || this.lru == 0 {
-        return -EINVAL;
-    }
-    if n == 0 {
-        return -ENOMEM;
-    }
     let meta = this.lru_meta();
     let start = atom64(meta).fetch_add(1, Relaxed);
     for scanned in 0..2 * n {
@@ -470,44 +492,25 @@ pub(crate) unsafe fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32)
         if scanned > 0 {
             atom64(meta).store(start.wrapping_add(scanned as u64 + 1), Relaxed);
         }
-        out.write(b % NUM_LOCK_STRIPES);
-        out.add(1).write(i as u32);
-        out.add(2).write(state);
-        out.add(3).write(b);
-        return 0;
+        let b = b as usize;
+        return locks[b % locks.len()].with_lock(true, blocking, || {
+            if this.load_state(i as u32) != state {
+                return -EAGAIN;
+            }
+            let mut prev = END_IDX;
+            let mut idx = this.bucket(b).head_idx.load(Relaxed);
+            while idx < this.max_elements {
+                if idx == i as u32 {
+                    return this.unlink_slot(b, prev, idx, core::ptr::null_mut(), 0);
+                }
+                prev = idx;
+                idx = this.slot(idx).next_idx.load(Relaxed);
+            }
+            -EAGAIN
+        });
     }
     -ENOMEM
 }
-
-pub(crate) unsafe fn bpftime_rs_hash_evict_commit(
-    base: *mut u8,
-    victim: u32,
-    generation: u32,
-    bucket: u32,
-) -> i64 {
-    let Some(this) = base.cast::<Map>().as_ref() else {
-        return -EINVAL;
-    };
-    if victim >= this.max_elements
-        || bucket >= this.num_buckets
-        || this.load_state(victim) != generation
-    {
-        return -EAGAIN;
-    }
-    let max = this.max_elements;
-    let bh = this.bucket(bucket as usize);
-    let mut prev = END_IDX;
-    let mut idx = bh.head_idx.load(Relaxed);
-    while idx != END_IDX && idx < max {
-        if idx == victim {
-            return Map::unlink_slot(this, bucket as usize, prev, idx, core::ptr::null_mut(), 0);
-        }
-        prev = idx;
-        idx = this.slot(idx).next_idx.load(Relaxed);
-    }
-    -EAGAIN
-}
-
 pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
     base: *mut u8,
     key: *const u8,

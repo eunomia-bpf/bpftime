@@ -238,7 +238,8 @@ impl Header {
             // The FIFO ring keeps the inline value readable after deletion.
             return self.value(found);
         }
-        fail(err_out, -EBUSY) // Contended trylock skip.
+        crate::shm::lock::skipped();
+        fail(err_out, -EBUSY)
     }
 
     /// First-key iteration follows the leftmost child to the first real node.

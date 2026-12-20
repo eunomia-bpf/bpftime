@@ -3,6 +3,7 @@
 use core::ptr;
 mod atomic;
 mod bpf;
+pub(crate) mod lock;
 pub(crate) mod log;
 pub(crate) mod platform;
 pub(crate) use atomic::*;

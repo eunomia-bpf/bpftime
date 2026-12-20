@@ -18,8 +18,7 @@
 namespace
 {
 struct shared_test_region {
-	bpftime::robust_shm_mutex lock_taint;
-	bpftime::robust_shm_mutex lock_recover;
+	bpftime::robust_shm_mutex lock;
 	std::atomic<int> child_inside{ 0 };
 	std::atomic<int> stolen_while_held{ 0 };
 };
@@ -75,17 +74,18 @@ pid_t fork_killed_holder(bpftime::robust_shm_mutex *m, bool reap_immediately)
 }
 } // namespace
 
-TEST_CASE("robust SHM mutex taints permanently after a SIGKILLed holder",
+TEST_CASE("robust SHM mutex recovers a SIGKILLed holder on try_lock",
 	  "[robust_shm_mutex]")
 {
 	auto *m = make_shared_mutex();
 	(void)fork_killed_holder(m, true);
 
-	REQUIRE_FALSE(m->lock("test"));
-	REQUIRE(errno == EBUSY);
-	REQUIRE_FALSE(m->lock("test"));
-	REQUIRE(errno == EBUSY);
-
+	errno = EDOM;
+	REQUIRE(m->try_lock());
+	REQUIRE(errno == EDOM);
+	m->unlock();
+	REQUIRE(m->lock());
+	m->unlock();
 	munmap(m, sizeof(*m));
 }
 
@@ -95,9 +95,9 @@ TEST_CASE("robust SHM mutex recovers an unreaped zombie SIGKILLed holder",
 	auto *m = make_shared_mutex();
 	pid_t pid = fork_killed_holder(m, false);
 
-	REQUIRE(m->lock_and_recover());
+	REQUIRE(m->lock());
 	m->unlock();
-	REQUIRE(m->lock_and_recover());
+	REQUIRE(m->lock());
 	m->unlock();
 
 	int status = 0;
@@ -132,8 +132,7 @@ TEST_CASE("robust SHM mutex waits on live holder in a child PID namespace",
 		if (inner < 0)
 			_exit(20);
 		if (inner == 0) {
-			if (!reg->lock_taint.lock("child-pidns") ||
-			    !reg->lock_recover.lock_and_recover())
+			if (!reg->lock.lock("child-pidns"))
 				_exit(21);
 			reg->child_inside.store(1, std::memory_order_release);
 			char ok = 'r';
@@ -142,8 +141,7 @@ TEST_CASE("robust SHM mutex waits on live holder in a child PID namespace",
 			// Hold across a child PID namespace so the parent blocks in futex wait
 			usleep(20000);
 			reg->child_inside.store(0, std::memory_order_release);
-			reg->lock_recover.unlock();
-			reg->lock_taint.unlock();
+			reg->lock.unlock();
 			_exit(0);
 		}
 		close(ready_pipe[1]);
@@ -164,17 +162,10 @@ TEST_CASE("robust SHM mutex waits on live holder in a child PID namespace",
 	}
 	REQUIRE(sig == 'r');
 
-	// Parent waits on both lock() and lock_and_recover():
-	// neither may taint or steal while the child PID-namespace holder is inside.
-	REQUIRE(reg->lock_taint.lock("parent-wait"));
+	REQUIRE(reg->lock.lock("parent-wait"));
 	if (reg->child_inside.load(std::memory_order_acquire) != 0)
 		reg->stolen_while_held.store(1, std::memory_order_relaxed);
-	reg->lock_taint.unlock();
-
-	REQUIRE(reg->lock_recover.lock_and_recover());
-	if (reg->child_inside.load(std::memory_order_acquire) != 0)
-		reg->stolen_while_held.store(1, std::memory_order_relaxed);
-	reg->lock_recover.unlock();
+	reg->lock.unlock();
 
 	int outer_status = 0;
 	REQUIRE(waitpid(outer, &outer_status, 0) == outer);

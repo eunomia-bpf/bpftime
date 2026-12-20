@@ -176,10 +176,8 @@ long array_map_impl::elem_delete(const void *key)
 hash_map_impl::hash_map_impl(managed_shared_memory &mem, uint32_t entries,
 			     uint32_t key, uint32_t size, bool use_lru,
 			     uint32_t cpus, uint32_t slot_count)
-	: owner(mem.get_segment_manager()), key_size(key), value_size(size),
-	  ncpu(cpus), slots(std::max(cpus, slot_count)),
-	  stripe_mask((bpftime_rs_hash_next_pow2(entries) - 1) & (stripes - 1)),
-	  lru(use_lru)
+	: owner(mem.get_segment_manager()), value_size(size),
+	  ncpu(cpus), slots(std::max(cpus, slot_count)), lru(use_lru)
 {
 	const size_t width = slots ? size_t(slots) * stride() : size;
 	const size_t bytes =
@@ -217,49 +215,15 @@ long hash_map_impl::elem_update(const void *key, const void *value,
 			offset = size_t(cpu) * stride();
 		}
 	}
-	auto &lock = locks[bpftime_rs_hash_hash(key, key_size) & stripe_mask];
-	for (unsigned attempt = 0;; ++attempt) {
-		long rc = with_robust_shm_lock(
-			true, from_syscall, lock,
-			[&]() -> long {
-				return bpftime_rs_hash_upsert(data.get(), key,
-							      value, flags,
-							      offset, bytes);
-			},
-			"bpftime_hash_map");
-		if (rc != -E2BIG || !lru) [[likely]]
-			return rc;
-		if (!from_syscall && attempt == 3)
-			return -ENOMEM;
-		// Release the insertion stripe before taking the victim stripe.
-		uint32_t victim[4]{};
-		rc = bpftime_rs_hash_evict_prepare(data.get(), victim);
-		if (!rc)
-			rc = with_robust_shm_lock(
-				true, from_syscall, locks[victim[0]],
-				[&]() -> long {
-					return bpftime_rs_hash_evict_commit(
-						data.get(), victim[1],
-						victim[2], victim[3]);
-				},
-				"bpftime_hash_map_lru");
-		if (rc < 0 && rc != -EAGAIN)
-			return rc;
-	}
+	return bpftime_rs_hash_upsert(data.get(), locks, from_syscall, key,
+				      value, flags, offset, bytes);
 }
 
 long hash_map_impl::elem_delete(const void *key, bool from_syscall, void *out)
 {
-	auto &lock = locks[bpftime_rs_hash_hash(key, key_size) & stripe_mask];
-	return with_robust_shm_lock(
-		true, from_syscall, lock,
-		[&]() -> long {
-			// Never copy private vCPU slots to userspace.
-			return bpftime_rs_hash_erase(
-				data.get(), key, out,
-				out ? size_t(ncpu) * stride() : 0);
-		},
-		"bpftime_hash_map");
+	// Never copy private vCPU slots to userspace.
+	return bpftime_rs_hash_erase(data.get(), locks, from_syscall, key, out,
+				     out ? size_t(ncpu) * stride() : 0);
 }
 
 int hash_map_impl::map_get_next_key(const void *key, void *next_key)
@@ -312,20 +276,12 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 		tl_fd_slot = inner;
 		return &tl_fd_slot;
 	}
-	// LPM lookups stay lock-free; account a Rust-side retry exhaustion as
-	// a trylock skip, exactly like the previous implementation.
-	case BPF_MAP_TYPE_LPM_TRIE: {
-		int err = 0;
-		void *value = bpftime_runtime_rs_lpm_lookup(
-			static_cast<lpm_trie_storage *>(ptr)->pool.data(), key,
-			&err);
-		if (value == nullptr && err == -EBUSY)
-			shm_trylock_skips.fetch_add(1,
-						    std::memory_order_relaxed);
+	case BPF_MAP_TYPE_LPM_TRIE:
 		if (err_out)
-			*err_out = err;
-		return value;
-	}
+			*err_out = 0;
+		return bpftime_runtime_rs_lpm_lookup(
+			static_cast<lpm_trie_storage *>(ptr)->pool.data(), key,
+			err_out);
 	case BPF_MAP_TYPE_QUEUE:
 		return with_queue(ptr, type, from_syscall,
 				  bpftime_rs_queue_stack_lookup);
