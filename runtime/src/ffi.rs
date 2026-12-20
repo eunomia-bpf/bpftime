@@ -718,8 +718,8 @@ pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
 
 extern "C" {
     fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
-    #[cfg(target_os = "macos")]
-    fn _NSGetExecutablePath(dst: *mut c_char, size: *mut u32) -> i32;
+    #[cfg(not(target_os = "linux"))]
+    fn readlink(name: *const c_char, dst: *mut c_char, size: usize) -> isize;
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
@@ -958,160 +958,97 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
     }
     algorithms::read_str(size as usize, |i| *src.add(i), |i, b| dst.add(i).write(b))
 }
-
-// SYS_readlinkat(AT_FDCWD, ...). Keep negative errors in the return register.
-#[cfg(target_os = "linux")]
-unsafe fn executable_path(path: *mut c_char, size: usize) -> usize {
-    let nr = if cfg!(target_arch = "x86_64") {
-        267
-    } else {
-        78
-    };
-    sys::raw(
-        nr,
-        [
-            (-100isize) as usize,
-            c"/proc/self/exe".as_ptr() as usize,
-            path as usize,
-            size,
-            0,
-            0,
-        ],
-    ) as usize
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn executable_path(path: *mut c_char, size: usize) -> usize {
-    let mut cap = size.min(u32::MAX as usize) as u32;
-    if _NSGetExecutablePath(path, &mut cap) != 0 {
-        return 0;
-    }
-    CStr::from_ptr(path).to_bytes().len()
-}
-
-// The caller owns the path buffer until the basename is published.
+// Only the caller initializing the BSS slot or a private buffer can write here.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_read_comm(path: *mut c_char, size: usize) -> *const c_char {
     if size > 1 && valid_buffer(path as u64, size as u64) {
-        let n = executable_path(path, size);
-        // A full buffer might end in the middle of a path component.
-        if n > 0 && n < size {
+        #[cfg(target_os = "linux")]
+        let n = sys::raw(
+            if cfg!(target_arch = "x86_64") {
+                267
+            } else {
+                78
+            }, // readlinkat
+            [
+                (-100isize) as usize,
+                c"/proc/self/exe".as_ptr() as usize,
+                path as usize,
+                size - 1,
+                0,
+                0,
+            ],
+        ) as usize;
+        #[cfg(not(target_os = "linux"))]
+        let n = readlink(c"/proc/self/exe".as_ptr(), path, size - 1) as usize;
+        if n < size - 1 {
             *path.add(n) = 0;
             return path.add(algorithms::basename((0..n).map(|i| *path.add(i) as u8)));
         }
     }
     core::ptr::null()
 }
-
 // BPF supplies readable format/argument storage and a writable destination.
 // Never borrow potentially shared, unaligned argument words as a Rust slice.
 fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
 
-// Probe into the output itself, stopping at page boundaries so a NUL at
-// the end of a mapping never requires the next page to be readable.
-unsafe fn format_string(src: u64, out: &mut [u8], trace: bool) -> usize {
+unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trace: bool) -> i64 {
     extern "C" {
-        fn bpftime_host_probe_read(dst: usize, size: isize, src: usize, task: bool) -> i64;
+        fn bpftime_host_render(dst: u64, size: u64, fmt: u64, args: *const u64, trace: bool)
+            -> i32;
+        fn bpf_probe_read_str(dst: usize, n: usize, src: u64, x: u64, y: u64) -> i64;
     }
-    if !valid_buffer(src, out.len() as u64) {
-        return 0;
+    let limit = if trace { size } else { isize::MAX as u64 };
+    if !valid_buffer(fmt, limit) || (!trace && !valid_buffer(dst, size)) {
+        return -EINVAL;
     }
-    let mut len = 0;
-    while let Some(rest) = out.get_mut(len..).filter(|s| !s.is_empty()) {
-        let addr = src as usize + len;
-        let n = rest.len().min(4096 - (addr & 4095));
-        let dst = rest.as_mut_ptr() as usize;
+    if len > 96 || !len.is_multiple_of(8) || !valid_buffer(data, len) {
+        return -sys::EINVAL;
+    }
+    let mut args = [0u64; 12];
+    let values = args.get_mut(..len as usize / 8).unwrap_or_default();
+    for (i, arg) in values.iter_mut().enumerate() {
+        *arg = (data as *const u64).add(i).read_unaligned();
+    }
+    let bytes = (0..limit).map(|i| *((fmt + i) as *const u8));
+    // Only %s uses scratch. A successful probe includes the NUL.
+    let mut free = &mut [core::mem::MaybeUninit::<u8>::uninit(); 512][..];
+    if let Err(e) = helpers::prepare(bytes, values, trace, |arg| {
+        let buf = core::mem::take(&mut free);
+        if buf.is_empty() {
+            return false;
+        }
+        let p = buf.as_mut_ptr() as usize;
         // Trace arguments are local even during remote sample replay.
-        let rc = if trace {
-            bpftime_rs_probe_copy(0, dst, addr, n, false)
+        let n = if trace {
+            bpftime_rs_probe_string(p, buf.len(), *arg as usize, 4096, true, false)
         } else {
-            bpftime_host_probe_read(dst, n as isize, addr, false)
+            bpf_probe_read_str(p, buf.len(), *arg, 0, 0)
         };
-        if rc != 0 {
-            return 0;
+        if n <= 0 {
+            buf[0].write(0);
         }
-        if let Some(i) = rest.iter().take(n).position(|&b| b == 0) {
-            return len + i;
-        }
-        len += n;
-    }
-    len
-}
-
-unsafe fn format_output(
-    dst: u64,
-    size: u64,
-    fmt: u64,
-    data: u64,
-    len: u64,
-    trace: bool,
-    fixed: bool,
-) -> i64 {
-    extern "C" {
-        fn bpftime_host_print(bytes: *const u8, n: usize) -> bool;
-    }
-    let limit = if trace {
-        size.min(helpers::FORMAT_LIMIT as u64)
-    } else {
-        helpers::FORMAT_LIMIT as u64
-    };
-    if limit == 0
-        || !valid_buffer(fmt, limit)
-        || (!trace && !valid_buffer(dst, size))
-        || len > 96
-        || !len.is_multiple_of(8)
-        || !valid_buffer(data, len)
-    {
-        return -EINVAL;
-    }
-    // Read each byte exactly once. Only the fixed-register helper accepts
-    // a length excluding NUL. Never probe the byte at fmt + size.
-    let mut buf = [0; helpers::FORMAT_LIMIT];
-    let mut count = 0;
-    for slot in buf.iter_mut().take(limit as usize) {
-        let b = (fmt as *const u8).add(count).read_volatile();
-        if b == 0 {
-            break;
-        }
-        *slot = b;
-        count += 1;
-    }
-    if count == limit as usize && !(fixed && size == limit) {
-        return -EINVAL;
-    }
-    let args = (0..len as usize / 8).map(|i| (data as *const u64).add(i).read_unaligned());
-    let n = match helpers::format(&mut buf, count, args, trace, |arg, out| {
-        format_string(arg, out, trace)
+        *arg = p as u64;
+        free = buf.get_mut(n.max(1) as usize..).unwrap_or_default();
+        true
     }) {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
-    if trace {
-        return if !bpftime_host_print(buf.as_ptr(), n) {
-            -5
-        } else if fixed {
-            0
-        } else {
-            n as i64
-        };
+        return e;
     }
-    if size != 0 {
-        let copied = n.min(size as usize - 1);
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), dst as *mut u8, copied);
-        (dst as *mut u8).add(copied).write(0);
+    match bpftime_host_render(dst, size, fmt, args.as_ptr(), trace) {
+        n @ 0.. => n as i64 + i64::from(!trace),
+        _ if trace => -5,
+        _ => -sys::EINVAL,
     }
-    n as i64 + 1
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, size: u64, a: u64, b: u64, c: u64) -> u64 {
-    format_output(0, size, fmt, [a, b, c].as_ptr() as u64, 24, true, true) as u64
+    format_output(0, size, fmt, [a, b, c].as_ptr() as u64, 24, true).min(0) as u64
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    format_output(0, size, fmt, data, len, true, false) as u64
+    format_output(0, size, fmt, data, len, true) as u64
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_snprintf(
@@ -1121,7 +1058,7 @@ pub unsafe extern "C" fn bpftime_snprintf(
     data: u64,
     len: u64,
 ) -> u64 {
-    format_output(dst, size, fmt, data, len, false, false) as u64
+    format_output(dst, size, fmt, data, len, false) as u64
 }
 
 /// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; negative stops draining.
