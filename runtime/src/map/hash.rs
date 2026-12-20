@@ -3,7 +3,9 @@
 #![allow(deprecated)]
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
-use crate::shm::atomic::{align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes};
+use crate::shm::atomic::{
+    align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes,
+};
 macro_rules! a64 {
     ($p:expr) => {
         crate::shm::atomic::atom64(($p) as *const u64)
@@ -52,7 +54,8 @@ pub(crate) struct Map {
 }
 
 pub(crate) fn next_pow2(n: usize) -> usize {
-    n.checked_next_power_of_two().unwrap_or(1usize << (usize::BITS - 1))
+    n.checked_next_power_of_two()
+        .unwrap_or(1usize << (usize::BITS - 1))
 }
 
 #[inline]
@@ -82,7 +85,10 @@ unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
 impl Map {
     unsafe fn bucket(&self, b: usize) -> &Bucket {
         let off = core::mem::size_of::<Map>();
-        &*((self as *const Self as *const u8).add(off).cast::<Bucket>().add(b))
+        &*((self as *const Self as *const u8)
+            .add(off)
+            .cast::<Bucket>()
+            .add(b))
     }
 
     unsafe fn slot_raw(&self, i: u32) -> *mut u8 {
@@ -187,7 +193,14 @@ impl Map {
         (prev, idx)
     }
 
-    unsafe fn unlink_slot(&self, b: usize, prev: u32, idx: u32, value_out: *mut u8, mut copy_bytes: usize) -> i64 {
+    unsafe fn unlink_slot(
+        &self,
+        b: usize,
+        prev: u32,
+        idx: u32,
+        value_out: *mut u8,
+        mut copy_bytes: usize,
+    ) -> i64 {
         let bh = self.bucket(b);
         let next = self.slot(idx).next_idx.load(Relaxed);
         if !value_out.is_null() {
@@ -263,7 +276,11 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
     let slots_offset = core::mem::size_of::<Map>().checked_add(buckets.checked_mul(8)?)?;
     let total = slots_offset
         .checked_add(n.checked_mul(elem_stride)?)?
-        .checked_add(if lru != 0 { n.checked_add(1)?.checked_mul(8)? } else { 0 })?;
+        .checked_add(if lru != 0 {
+            n.checked_add(1)?.checked_mul(8)?
+        } else {
+            0
+        })?;
     Some((
         Map {
             key_size: k as u32,
@@ -284,7 +301,14 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
 pub(crate) fn bpftime_rs_hash_required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
     layout(n, k, v, lru).map_or(0, |(_, size)| size)
 }
-pub(crate) unsafe fn bpftime_rs_hash_init(base: *mut u8, size: usize, n: usize, k: usize, v: usize, lru: u32) -> i32 {
+pub(crate) unsafe fn bpftime_rs_hash_init(
+    base: *mut u8,
+    size: usize,
+    n: usize,
+    k: usize,
+    v: usize,
+    lru: u32,
+) -> i32 {
     let Some((map, total)) = layout(n, k, v, lru) else {
         return -EINVAL as i32;
     };
@@ -305,7 +329,12 @@ pub(crate) unsafe fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
     map.count.load(Acquire) as u64
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_lookup_ptr(base: *mut u8, key: *const u8, value_out: *mut u8, mark_used: u32) -> *mut u8 {
+pub(crate) unsafe fn bpftime_rs_hash_lookup_ptr(
+    base: *mut u8,
+    key: *const u8,
+    value_out: *mut u8,
+    mark_used: u32,
+) -> *mut u8 {
     if key.is_null() {
         return core::ptr::null_mut();
     }
@@ -331,7 +360,14 @@ pub(crate) unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u6
     hash_bytes::<false>(key, key_size)
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_upsert(base: *mut u8, key: *const u8, value: *const u8, flags: u64, slice_offset: usize, slice_size: usize) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_upsert(
+    base: *mut u8,
+    key: *const u8,
+    value: *const u8,
+    flags: u64,
+    slice_offset: usize,
+    slice_size: usize,
+) -> i64 {
     let this = &*(base as *const Map);
     if key.is_null() || value.is_null() {
         return -EINVAL;
@@ -352,7 +388,11 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(base: *mut u8, key: *const u8, value
         if flags == 1 {
             return -EEXIST;
         }
-        atomic_store_bytes(this.value_of(idx).wrapping_add(slice_offset), value, slice_size);
+        atomic_store_bytes(
+            this.value_of(idx).wrapping_add(slice_offset),
+            value,
+            slice_size,
+        );
         this.touch(idx);
         return 0;
     }
@@ -378,7 +418,12 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(base: *mut u8, key: *const u8, value
     0
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_erase(base: *mut u8, key: *const u8, value_out: *mut u8, copy_bytes: usize) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_erase(
+    base: *mut u8,
+    key: *const u8,
+    value_out: *mut u8,
+    copy_bytes: usize,
+) -> i64 {
     let this = &*(base as *const Map);
     if key.is_null() {
         return -ENOENT;
@@ -409,7 +454,8 @@ pub(crate) unsafe fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32)
         if scanned < n && reference.swap(0, Relaxed) != 0 {
             continue;
         }
-        let b = hash_bytes::<true>(this.key_of(i as u32), this.key_size as usize) as u32 & (this.num_buckets - 1);
+        let b = hash_bytes::<true>(this.key_of(i as u32), this.key_size as usize) as u32
+            & (this.num_buckets - 1);
         if scanned > 0 {
             a64!(meta).store(start.wrapping_add(scanned as u64 + 1), Relaxed);
         }
@@ -422,7 +468,12 @@ pub(crate) unsafe fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32)
     -ENOMEM
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32, generation: u32, bucket: u32) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_evict_commit(
+    base: *mut u8,
+    victim: u32,
+    generation: u32,
+    bucket: u32,
+) -> i64 {
     let this = &*(base as *const Map);
     if this.load_state(victim) != generation {
         return -EAGAIN;
@@ -441,7 +492,13 @@ pub(crate) unsafe fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32, ge
     -EAGAIN
 }
 
-pub(crate) unsafe fn bpftime_rs_hash_get_next_key(base: *mut u8, key: *const u8, next_key: *mut u8, tmp: *mut u8, tmp_cap: usize) -> i32 {
+pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
+    base: *mut u8,
+    key: *const u8,
+    next_key: *mut u8,
+    tmp: *mut u8,
+    tmp_cap: usize,
+) -> i32 {
     let this = &*(base as *const Map);
     if next_key.is_null() {
         return -EINVAL as i32;
@@ -467,7 +524,8 @@ pub(crate) unsafe fn bpftime_rs_hash_get_next_key(base: *mut u8, key: *const u8,
                 s1 = s2;
                 continue;
             }
-            let same_as_input = !key.is_null() && !core::ptr::eq(out, key) && atomic_cmp_bytes(out, key, key_size);
+            let same_as_input =
+                !key.is_null() && !core::ptr::eq(out, key) && atomic_cmp_bytes(out, key, key_size);
             if same_as_input {
                 break;
             }

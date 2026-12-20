@@ -1,2 +1,2 @@
-#[rustfmt::skip] pub(crate) mod atomic;
-#[rustfmt::skip] pub(crate) mod handler_manager;
+pub(crate) mod atomic;
+pub(crate) mod handler_manager;
