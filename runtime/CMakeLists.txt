@@ -65,6 +65,7 @@ set(sources
   src/bpftime_config.cpp
   src/ufunc.cpp
   src/bpf_helper.cpp
+  src/kernel_user_map_fallbacks.cpp
   src/platform_utils.cpp
 
   src/bpf_map/userspace/array_map.cpp

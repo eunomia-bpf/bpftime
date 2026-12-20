@@ -83,26 +83,6 @@ try_get_global_attach_ctx() noexcept
 	return nullptr;
 }
 
-namespace bpftime
-{
-// Weak fallbacks for the libbpf-backed attach library. A process linking
-// attach/kernel_user_map_impl overrides both; a libbpf-free or macOS build
-// keeps these, so the helper reports "unavailable" without naming libbpf.
-__attribute__((weak)) bool
-bpftime_resolve_kernel_task_layout(unsigned long *, long *, long *,
-				   long *) noexcept
-{
-	return false;
-}
-
-__attribute__((weak)) long
-bpftime_kernel_prog_test_run(int, const void *, unsigned long,
-			     unsigned long *) noexcept
-{
-	return -ENOTSUP;
-}
-} // namespace bpftime
-
 #if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
 // Event-scoped read-ahead for fault-safe probe reads.
 //
