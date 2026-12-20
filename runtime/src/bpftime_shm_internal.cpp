@@ -311,20 +311,26 @@ int bpftime_shm::install_named_event(int fd, const char *name, size_t inline_cap
 	return rc;
 }
 
-int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
+} // namespace bpftime
+
+using namespace bpftime;
+
+int bpftime_add_custom_perf_event(int type, const char *attach_argument)
 {
-	return install_named_event(-1, attach_argument, BPFTIME_ATTACH_ARG_LEN,
-				   type, attach_argument);
+	return shm_holder.global_shared_memory.install_named_event(
+		-1, attach_argument, BPFTIME_ATTACH_ARG_LEN, type,
+		attach_argument);
 }
 
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
-int bpftime_shm::add_rocm_attach(int fd, const char *func_name, bool retprobe)
+int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe)
 {
 	std::string attach_string =
 		std::string("rocm:") + (retprobe ? "exit:" : "entry:") +
 		func_name;
 	const char *name = attach_string.c_str();
-	return install_named_event(fd, name, BPFTIME_ATTACH_ARG_LEN, 1018, name);
+	return shm_holder.global_shared_memory.install_named_event(
+		fd, name, BPFTIME_ATTACH_ARG_LEN, 1018, name);
 }
 #endif
 
@@ -344,35 +350,39 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 					       ref_ctr_off, segment);
 }
 
-int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
+int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
 	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
 		return -ENAMETOOLONG;
 	auto type = is_replace ? bpf_event_type::BPF_TYPE_UREPLACE :
 				 bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
-	return install<bpf_perf_event_handler>(fd, type, offset, pid, name,
-					       segment, true);
+	auto &shm = shm_holder.global_shared_memory;
+	return shm.install<bpf_perf_event_handler>(fd, type, offset, pid, name,
+						   shm.segment, true);
 }
 
-int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
+int bpftime_tracepoint_create(int fd, int pid, int32_t tracepoint_id)
 {
-	return install<bpf_perf_event_handler>(fd, pid, tracepoint_id, segment);
+	auto &shm = shm_holder.global_shared_memory;
+	return shm.install<bpf_perf_event_handler>(fd, pid, tracepoint_id,
+						   shm.segment);
 }
 
-int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
-					 int64_t config)
+int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
+				       int64_t config)
 {
-	return install<bpf_perf_event_handler>(fd, cpu, sample_type, config,
-					       segment);
+	auto &shm = shm_holder.global_shared_memory;
+	return shm.install<bpf_perf_event_handler>(fd, cpu, sample_type, config,
+						   shm.segment);
 }
 
-int bpftime_shm::configure_software_perf_event(int fd,
-					       uint64_t sample_period_or_freq,
-					       bool is_freq, int target_pid,
-					       bool initially_enabled)
+int bpftime_configure_software_perf_event(int fd,
+					  uint64_t sample_period_or_freq,
+					  bool is_freq, int target_pid,
+					  bool initially_enabled)
 {
-	auto *handler = software_event(fd);
+	auto *handler = shm_holder.global_shared_memory.software_event(fd);
 	auto *sw = handler ? handler->try_get_software_perf_data() : nullptr;
 	if (!sw)
 		return -EINVAL;
@@ -424,38 +434,14 @@ bool bpftime_shm::is_map_fd(int fd) const
 {
 	return find_handler<bpf_map_handler>(fd) != nullptr;
 }
-bool bpftime_shm::is_ringbuf_map_fd(int fd) const
+
+ringbuf_map_impl *bpftime_shm::try_get_ringbuf_map_impl(int fd) const
 {
-	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF) != nullptr;
+	auto *map = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF);
+	return map ? static_cast<ringbuf_map_impl *>(map->get_map_impl_raw()) :
+		     nullptr;
 }
-bool bpftime_shm::is_shared_perf_event_array_map_fd(int fd) const
-{
-	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY) != nullptr;
-}
-bool bpftime_shm::is_array_map_fd(int fd) const
-{
-	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_ARRAY) != nullptr;
-}
-bool bpftime_shm::is_prog_array_map_fd(int fd) const
-{
-	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) != nullptr;
-}
-std::optional<ringbuf_map_impl *>
-bpftime_shm::try_get_ringbuf_map_impl(int fd) const
-{
-	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF))
-		return h->try_get_ringbuf_map_impl();
-	SPDLOG_ERROR("Expected fd {} to be an ringbuf map fd", fd);
-	return {};
-}
-std::optional<array_map_impl *>
-bpftime_shm::try_get_array_map_impl(int fd) const
-{
-	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_ARRAY))
-		return h->try_get_array_map_impl();
-	SPDLOG_ERROR("Expected fd {} to be an array map fd", fd);
-	return {};
-}
+
 bool bpftime_shm::is_prog_fd(int fd) const
 {
 	return find_handler<bpf_prog_handler>(fd) != nullptr;
@@ -466,13 +452,15 @@ bool bpftime_shm::is_prog_fd(int fd) const
 // BPF_PSEUDO_MAP_VALUE=2, map fd in imm) already persisted in each loaded
 // program's shm instruction stream. Only called inside the syscall server
 // from syscall_context::handle_close().
-bool bpftime_shm::is_map_referenced_by_prog(int fd) const
+int bpftime_is_map_referenced_by_prog(int fd)
 {
-	if (!is_map_fd(fd))
+	auto &shm = shm_holder.global_shared_memory;
+	if (!shm.is_map_fd(fd))
 		return false;
 	constexpr std::uint8_t lddw_opcode = 0x18;
-	for (std::size_t i = 0, n = manager->size(); i < n; i++) {
-		auto *prog = live_handler<bpf_prog_handler>(static_cast<int>(i));
+	for (std::size_t i = 0, n = shm.manager->size(); i < n; i++) {
+		auto *prog =
+			shm.live_handler<bpf_prog_handler>(static_cast<int>(i));
 		if (prog == nullptr)
 			continue;
 		for (std::size_t j = 0; j < prog->insns.size();) {
@@ -561,16 +549,16 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 	});
 }
 
-// add a bpf link fd
-int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
+int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
+	auto &shm = shm_holder.global_shared_memory;
 	if (!args) {
 		errno = EINVAL;
 		return -1;
 	}
 	// Validate before allocating a slot so error paths never reserve a
 	// handler that the caller cannot use.
-	if (!is_prog_fd(args->prog_fd)) {
+	if (!shm.is_prog_fd(args->prog_fd)) {
 		errno = EBADF;
 		return -1;
 	}
@@ -579,7 +567,7 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 	// validation. Without this a stale/non-perf target_fd would be silently
 	// accepted.
 	if (args->attach_type == BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE &&
-	    !is_perf_event_handler_fd(args->target_fd)) {
+	    !shm.is_perf_event_handler_fd(args->target_fd)) {
 		// libbpf and cilium/ebpf probe perf-link support with
 		// target_fd=-1 and target_fd=0 respectively; both expect
 		// EBADF, so those expected probes stay at debug level.
@@ -596,7 +584,7 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		errno = EBADF;
 		return -1;
 	}
-	return install<bpf_link_handler>(fd, *args);
+	return shm.install<bpf_link_handler>(fd, *args);
 }
 
 void bpftime_shm::close_fd(int fd)
@@ -854,14 +842,15 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 	});
 }
 
-int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
+int bpftime_maps_dup(int oldfd, int newfd)
 {
+	auto &shm = shm_holder.global_shared_memory;
 	auto validate = [&](int target) -> const bpf_map_handler * {
 		if (target >= 0 && oldfd == target) {
 			errno = EINVAL;
 			return nullptr;
 		}
-		auto *source = find_handler<bpf_map_handler>(oldfd);
+		auto *source = shm.find_handler<bpf_map_handler>(oldfd);
 		if (!source) {
 			SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
 			errno = EBADF;
@@ -871,7 +860,7 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 	auto *source = validate(newfd);
 	if (!source)
 		return -1;
-	return install_new_handler(newfd, [&](int slot) {
+	return shm.install_new_handler(newfd, [&](int slot) {
 		// An automatic reservation can race a close or reuse of oldfd.
 		if (newfd < 0)
 			source = validate(slot);
@@ -889,8 +878,9 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 #endif
 		// Shared maps keep their name. Only independent legacy copies
 		// use a dup_ prefix, and only when it fits inline.
-		clear_map_slot(slot);
-		bpf_map_handler copy(slot, source->name, segment, source->attr);
+		shm.clear_map_slot(slot);
+		bpf_map_handler copy(slot, source->name, shm.segment,
+				     source->attr);
 		if (source->can_share_map_impl()) {
 			copy.share_map_impl_from(*source);
 			source->inc_map_refcount();
@@ -899,7 +889,8 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 			std::memmove(copy.name + 4, copy.name, len + 1);
 			std::memcpy(copy.name, "dup_", 4);
 		}
-		return manager->set_handler(slot, std::move(copy), segment);
+		return shm.manager->set_handler(slot, std::move(copy),
+						shm.segment);
 	});
 }
 
@@ -940,6 +931,9 @@ const struct runtime_config &bpftime_shm::get_runtime_config()
 	return *runtime_config;
 }
 
+namespace bpftime
+{
+
 const bpftime::runtime_config &bpftime_get_runtime_config()
 {
 	if (!global_shm_initialized.load(std::memory_order_acquire)) {
@@ -958,21 +952,6 @@ void bpftime_set_runtime_config(bpftime::runtime_config &&cfg)
 		return;
 	}
 	shm_holder.global_shared_memory.set_runtime_config(std::move(cfg));
-}
-
-std::optional<void *>
-bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
-						int *err_out) const
-{
-	if (auto *event = software_event(fd)) {
-		if (auto *sw = event->try_get_software_perf_data())
-			return sw->ensure_mmap_buffer(buffer_sz, err_out);
-		return {};
-	}
-	SPDLOG_ERROR("Expected {} to be a perf event fd", fd);
-	if (err_out)
-		*err_out = -EINVAL;
-	return nullptr;
 }
 
 bpftime::bpftime_shm::~bpftime_shm()
