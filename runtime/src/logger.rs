@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+use crate::sys::log;
+pub type Paths = [[u8; 4096]; 3];
+
+pub fn setup(target: &[u8], home: Option<&[u8]>, paths: &mut Paths) -> i32 {
+    let (home, tail) = match (target, home) {
+        (b"", _) => return -1,
+        (b"console", _) => return -2,
+        ([b'~', b'/', ..], Some(dir)) if !dir.is_empty() => (dir, &target[1..]),
+        ([b'~', ..], _) => return -1,
+        _ => (&[][..], target),
+    };
+    if home.len().saturating_add(tail.len()) > 4093 || tail.contains(&0) {
+        return -1;
+    }
+    for (path, suffix) in paths.iter_mut().zip([*b"\0\0\0", *b".1\0", *b".2\0"]) {
+        for (out, b) in path.iter_mut().zip(home.iter().chain(tail).chain(&suffix)) {
+            *out = *b;
+        }
+    }
+    log::create(&mut paths[0])
+}
+
+pub const CAP: usize = 5 << 20;
+pub fn write(fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
+    let end = log::end(fd);
+    if !(0..=CAP as i64).contains(&end) {
+        return log::disable(fd);
+    }
+    if end as usize + header.len() + msg.len() < CAP {
+        return log::put(fd, header, msg, end);
+    }
+    log::disable(fd);
+    if !log::rotate(paths) {
+        return -1;
+    }
+    log::put(log::create(&mut paths[0]), header, msg, 0)
+}

@@ -120,13 +120,11 @@ Rotating files with a fixed size/count cap and repeated-error rate limiting
 are candidate ways to bound explicitly enabled output. These mechanisms are
 options, not mandated requirements; merging one requires maintainer agreement.
 
-**Current migration gap:** `runtime/include/bpftime_logger.hpp` still uses
-spdlog, defaults to a silent sink, and offers explicit console/file output.
-Its file sink rotates at 5 MiB with three backups and disables itself on
-open/write failure. Rust trace-print helpers still call libc printing, so
-removal of those paths remains required migration work. The proposed SHM ring,
-overflow policy and rate limiting are not completed guarantees on master and
-are not selected requirements.
+The Rust logger defaults to silence. Explicit files rotate at 5 MiB with two
+backups. It drops busy writes and disables a failed sink. The C++ adapter
+still formats headers and handles console output. Trace-print helpers still
+use libc printing. The SHM ring, overflow policy and rate limiting remain
+proposals.
 
 ## `LD_PRELOAD` host-process redlines
 
