@@ -94,9 +94,10 @@ jobs:
             -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
-          cmake --build build --target bpftime_runtime_tests bpftime_tailcall_tests bpftime_attach_ebpf_tests -j2
+          cmake --build build --target bpftime_agent_tests bpftime_runtime_tests bpftime_tailcall_tests bpftime_attach_ebpf_tests -j2
       - name: Test runtime and tail calls
         run: |
+          ./build/agent/bpftime_agent_tests "[process_filter]"
           ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes
           ./build/attach/base_attach_impl/test/bpftime_tailcall_tests -# --durations yes \
             "~[#test_user_to_kernel_tailcall]"

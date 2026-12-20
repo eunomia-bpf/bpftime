@@ -21,13 +21,13 @@
  * and bpf_get_attach_cookie() may return 0 or fail. For kernel-portable
  * programs, use the original <bpf/usdt.bpf.h> instead.
  *
- * Usage: add bpftime's runtime/include directory to the include path of
- * the BPF compile and replace #include <bpf/usdt.bpf.h> with this header:
+ * Usage: add this example directory to the include path of the BPF
+ * compile and replace #include <bpf/usdt.bpf.h> with this header:
  *
  *     #define BPF_NO_GLOBAL_DATA
  *     #include <vmlinux.h>
  *     #include <bpf/bpf_helpers.h>
- *     #include <bpf/bpftime_usdt_compat.bpf.h>
+ *     #include "bpftime_usdt_compat.bpf.h"
  *
  * See https://github.com/eunomia-bpf/bpftime/issues/710
  */
