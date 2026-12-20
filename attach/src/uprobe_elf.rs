@@ -4,7 +4,7 @@ use crate::proc_maps::{path_matches, target_path};
 #[cfg(target_os = "linux")] #[repr(C)]
 struct Phdr { p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_paddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64 }
 #[cfg(target_os = "linux")] #[repr(C)]
-struct ModuleInfo { name: *const c_char, bias: usize, phdr: *const Phdr, phnum: u16 }
+struct ModuleInfo { bias: usize, name: *const c_char, phdr: *const Phdr, phnum: u16 }
 #[cfg(target_os = "linux")] extern "C" {
     fn dl_iterate_phdr(cb: unsafe extern "C" fn(*mut ModuleInfo, usize, *mut c_void) -> i32, data: *mut c_void) -> i32;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -122,4 +122,23 @@ pub fn offset_addr(name: &[u8], offset: u64) -> *mut c_void {
     if base == 0 || offset > u64::MAX - base { return std::ptr::null_mut(); }
     let address = base + offset;
     if crate::proc_maps::contains(resolved, address) { address as *mut c_void } else { std::ptr::null_mut() }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[no_mangle]
+    extern "C" fn bpftime_attach_module_lookup_fixture() {}
+
+    #[test]
+    fn resolves_loaded_module_base_and_internal_symbol() {
+        let executable = target_path(b"");
+        let mapping = crate::proc_maps::maps().into_iter().find(|m|
+            m.read && m.offset == 0 && path_matches(&m.path, &executable)).unwrap();
+        assert_eq!(base_addr(b"") as u64, mapping.lo);
+        assert_eq!(base_addr(&executable) as u64, mapping.lo);
+        assert_eq!(function_by_name(b"bpftime_attach_module_lookup_fixture"),
+            bpftime_attach_module_lookup_fixture as *mut c_void);
+    }
 }
