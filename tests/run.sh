@@ -1,22 +1,35 @@
 #!/bin/sh
 set -eu
+cd "$(dirname "$0")/.."
 arch=${1:-native}
-if [ "$arch" = aarch64 ]; then
-  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-  cargo build --release -p inline-hook --target aarch64-unknown-linux-gnu
-  dir=target/aarch64-unknown-linux-gnu/release
-  aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Iinclude tests/integration.c tests/fixture.S -L"$dir" -linline_hook -Wl,-rpath,"$PWD/$dir" -pthread -o target/integration
-  qemu-aarch64 -L /usr/aarch64-linux-gnu target/integration
-  aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Wl,-z,now,-z,relro -Iinclude tests/got.c tests/got_call.S -L"$dir" -linline_hook -Wl,-rpath,"$PWD/$dir" -pthread -o target/got
-  aarch64-linux-gnu-gcc -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/got_dso.c -o target/libgot_fixture.so
-  qemu-aarch64 -L /usr/aarch64-linux-gnu target/got
-else
-  cargo build --release -p inline-hook
-  cc -O2 -Wall -Wextra -Iinclude tests/integration.c tests/fixture.S -Ltarget/release -linline_hook -Wl,-rpath,"$PWD/target/release" -pthread -o target/integration
-  target/integration
-  cc -O2 -Wall -Wextra -Wl,-z,now,-z,relro -Iinclude tests/got.c tests/got_call.S -Ltarget/release -linline_hook -Wl,-rpath,"$PWD/target/release" -pthread -o target/got
-  cc -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/got_dso.c -o target/libgot_fixture.so
-  target/got
-  cc -O2 -Wall -Wextra -Iinclude tests/hotpatch.c tests/hotpatch.S -Ltarget/release -linline_hook -Wl,-rpath,"$PWD/target/release" -pthread -o target/hotpatch
-  target/hotpatch
-fi
+case "$arch" in
+  native) cc=cc; dir=target/release; cargo build --release -p inline-hook ;;
+  aarch64)
+    cc=aarch64-linux-gnu-gcc
+    dir=target/aarch64-unknown-linux-gnu/release
+    cargo build --release -p inline-hook --target aarch64-unknown-linux-gnu ;;
+  *) exit 2 ;;
+esac
+"$cc" -std=c11 -Wall -Wextra -Werror -pedantic -x c -fsyntax-only include/inline_hook.h
+c++ -std=c++17 -Wall -Wextra -Werror -x c++ -fsyntax-only include/inline_hook.h
+"$cc" -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/got_dso.c -o target/libgot_fixture.so
+
+run_case() {
+  name=$1
+  shift
+  "$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -Wl,-z,now,-z,relro "$@" \
+    "$dir/libinline_hook.$link" -Wl,-rpath,"$PWD/$dir" -pthread -ldl -o "target/$name"
+  if [ "$arch" = aarch64 ]; then
+    qemu-aarch64 -L /usr/aarch64-linux-gnu "target/$name"
+  else
+    "target/$name"
+  fi
+}
+for link in so a; do
+  echo "Testing $arch .$link"
+  run_case integration tests/integration.c tests/fixture.S
+  run_case got tests/got.c tests/got_call.S
+  if [ "$arch" = native ]; then
+    run_case hotpatch tests/hotpatch.c tests/hotpatch.S
+  fi
+done
