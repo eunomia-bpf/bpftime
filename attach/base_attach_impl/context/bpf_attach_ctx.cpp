@@ -3,28 +3,17 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "attach_private_data.hpp"
-#include "base_attach_impl.hpp"
 #include "bpftime_shm.hpp"
-#include "handler/link_handler.hpp"
 #include "handler/map_handler.hpp"
-#include "handler/prog_handler.hpp"
 #include <string>
 #include <cerrno>
 #include <cstdint>
-#include <map>
-#include <memory>
 #include <bpf_attach_ctx.hpp>
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_gpu_hooks.hpp>
 #include <bpftime_prog.hpp>
-#include "bpftime_config.hpp"
 #include <spdlog/spdlog.h>
-#include <handler/perf_event_handler.hpp>
-#include <bpftime_helper_group.hpp>
 #include <handler/handler_manager.hpp>
-#include <utility>
-#include <vector>
 #include <variant>
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 #include "bpf_map/userspace/fix_hash_map.hpp"
@@ -65,12 +54,6 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(const handler_manager *manager
 	}
 	// Detect shm session switch and rebind.
 	if (seq != last_epoch_seq_seen) {
-		if (last_epoch_seq_seen != 0)
-			SPDLOG_INFO("bpftime: shm session changed (epoch_seq {} -> {}), rebinding",
-				    (unsigned long long)last_epoch_seq_seen,
-				    (unsigned long long)seq);
-		else
-			SPDLOG_INFO("bpftime: shm epoch_seq = {}", (unsigned long long)seq);
 		destroy_all_attach_links_unlocked();
 		reset_instantiated_state_unlocked();
 		last_epoch_seq_seen = seq;
@@ -165,7 +148,6 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 }
 bpf_attach_ctx::~bpf_attach_ctx()
 {
-	SPDLOG_INFO("Destructor: bpf_attach_ctx");
 	if (gpu_attach_state) {
 		// Weak no-ops in a CPU-only build; the NVIDIA backend owns the
 		// watcher thread teardown and the mailbox destructor.
@@ -183,7 +165,6 @@ void *bpf_attach_ctx::get_gpu_comm_shared_mem_ptr() const
 }
 bpf_attach_ctx::bpf_attach_ctx()
 {
-	SPDLOG_INFO("bpf_attach_ctx constructed");
 	// The weak fallback returns null on CPU-only builds, leaving GPU attach
 	// disabled; the NVIDIA backend returns the per-process mailbox state.
 	gpu_attach_state = bpftime_gpu_create_attach_state();
@@ -207,40 +188,18 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager, int i
 		return -1;
 	}
 	auto &handler = manager->get_handler(id);
-	if (const auto *prog_handler = std::get_if<bpf_prog_handler>(&handler)) {
-		if (int err = instantiate_prog_handler_at(id, *prog_handler, config); err < 0) {
-			SPDLOG_ERROR("Unable to instantiate bpf prog handler {}: {}", id, err);
-			return err;
-		}
-	} else if (const auto *perf_ev_handler =
-			   std::get_if<bpf_perf_event_handler>(&handler)) {
-		if (int err = instantiate_perf_event_handler_at(id, *perf_ev_handler, manager);
-		    err < 0) {
-			if (err != -ENOENT)
-				SPDLOG_ERROR("Unable to instantiate bpf perf event handler {}: {}",
-					     id, err);
-			return err;
-		}
-	} else if (const auto *link_handler = std::get_if<bpf_link_handler>(&handler)) {
+	if (const auto *prog_handler = std::get_if<bpf_prog_handler>(&handler))
+		return instantiate_prog_handler_at(id, *prog_handler, config);
+	if (const auto *perf_ev_handler = std::get_if<bpf_perf_event_handler>(&handler))
+		return instantiate_perf_event_handler_at(id, *perf_ev_handler, manager);
+	if (const auto *link_handler = std::get_if<bpf_link_handler>(&handler)) {
 		if (int err = instantiate_handler_at(manager, link_handler->prog_id, depth + 1,
-						      config, handle_nv_attach_impl);
-		    err < 0) {
-			SPDLOG_ERROR("Unable to instantiate prog handler {} when instantiating link handler {}: {}",
-				     link_handler->prog_id, id, err);
+						      config, handle_nv_attach_impl); err < 0)
 			return err;
-		}
 		if (int err = instantiate_handler_at(manager, link_handler->attach_target_id,
-						      depth + 1, config, handle_nv_attach_impl);
-		    err < 0) {
-			if (err != -ENOENT)
-				SPDLOG_ERROR("Unable to instantiate perf event handler {} when instantiating link handler {}: {}",
-					     link_handler->attach_target_id, id, err);
+						      depth + 1, config, handle_nv_attach_impl); err < 0)
 			return err;
-		}
-		if (int err = instantiate_bpf_link_handler_at(id, *link_handler,
-							       handle_nv_attach_impl);
-		    err < 0)
-			return err;
+		return instantiate_bpf_link_handler_at(id, *link_handler, handle_nv_attach_impl);
 	}
 	return 0;
 }
@@ -373,21 +332,13 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(int id, const bpf_link_handl
 #endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	if (prog->is_cuda()) {
-		SPDLOG_INFO(
-			"Instantiating bpf link {} and the corresponding program {} is cuda program",
-			id, prog->prog_name());
 		if (!gpu_attach_state) {
 			SPDLOG_WARN(
 				"GPU attach state is not initialized; skipping CUDA attach for link {}",
 				id);
 			return -ENODEV;
 		}
-		if (!handle_nv_attach_impl) {
-			SPDLOG_INFO(
-				"Skipping nv attach handler {} since we are not handling nv handles",
-				id);
-			return 0;
-		}
+		if (!handle_nv_attach_impl) return 0;
 		const auto &insns = prog->get_insns();
 		int new_attach_id = 0;
 		int rc = bpftime_gpu_instantiate_link(

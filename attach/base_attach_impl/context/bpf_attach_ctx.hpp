@@ -8,7 +8,6 @@
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
 #include "handler/prog_handler.hpp"
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -103,9 +102,8 @@ public:
 		if (auto itr = attach_impls.find(attach_type);
 		    itr != attach_impls.end()) {
 			return itr->second.first;
-		} else {
-			return {};
 		}
+		return {};
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
