@@ -2,11 +2,13 @@
 #define _GNU_SOURCE
 #endif
 #include "bpftime_agent_ipc.h"
+#include "session.h"
+#include <stdio.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 
-enum { IPC_MAX_REQUEST = 16384 };
+static const char refresh_prefix[] = "refresh ";
+enum { IPC_MAX_REQUEST = 16384, REFRESH_LEN = sizeof(refresh_prefix) - 1 };
 static int listener;
 static atomic_bool stopped;
 
@@ -24,6 +26,36 @@ bool forward_refresh(const char *data)
 	shutdown(fd, SHUT_WR);
 	close(fd);
 	return ok;
+}
+
+atomic_bool ipc_pending;
+
+static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
+{
+	if (token_is(req, len, "status"))
+		return agent_status(buf);
+	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
+	if (!refresh && !token_is(req, len, "detach"))
+		return "unknown\n";
+	// Give the single IPC worker priority over repeated dlopen scans.
+	// Only this worker retries, within the existing socket timeout.
+	ipc_pending = true;
+	enum session_op op = refresh ? SESSION_REFRESH : SESSION_DETACH;
+	const char *args = refresh ? req + REFRESH_LEN : NULL;
+	int rc = update_session(op, args);
+	for (int ms = 0; rc == SESSION_BUSY && ms < IPC_TIMEOUT_MS; ms += 10) {
+		usleep(10000);
+		rc = update_session(op, args);
+	}
+	ipc_pending = false;
+	if (!rc)
+		return "ok\n";
+	if (rc == SESSION_EXCEPTION)
+		return "err exception\n";
+	snprintf(buf, AGENT_IPC_REPLY_SIZE, "err %s %d\n",
+		 refresh ? "refresh" : "detach",
+		 rc == SESSION_BUSY ? -EBUSY : rc);
+	return buf;
 }
 
 static void serve_request(int fd)

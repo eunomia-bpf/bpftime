@@ -1,19 +1,78 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "bpftime_agent_ipc.h"
+#include "session.h"
 #include <dlfcn.h>
-#include <stdbool.h>
-#include <string.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
 
-extern void install_agent_bootstrap_logger(void);
-extern void start_agent(const char *, int *);
-extern void apply_cuda_override(const char *, const char *, size_t);
 typedef void (*control_fn)(const char *);
-extern void bpftime_agent_control(const char *);
 
 // The text transformer also sets this flag when loading an injected copy.
 bool injected_with_frida = true;
+
+enum agent_state { UNINITIALIZED, INITIALIZING, READY, UPDATING, EXITING };
+static _Atomic enum agent_state state;
+static _Atomic pid_t agent_pid;
+static _Thread_local unsigned loader_depth
+	__attribute__((tls_model("initial-exec")));
+
+void set_agent_pid(pid_t pid)
+{
+	atomic_store_explicit(&agent_pid, pid, memory_order_release);
+}
+
+void install_agent_bootstrap_logger(void)
+{
+	if (state == UNINITIALIZED)
+		configure_agent_logger(NULL);
+}
+
+void quiesce_agent_for_process_exit(void)
+{
+	if (atomic_exchange(&state, EXITING) != EXITING)
+		quiesce_callbacks();
+}
+
+// Serialize control and late attachment without waiting on the host loader.
+// Only READY publishes a fully constructed context. Exit takes precedence.
+int update_session(enum session_op op, const char *data)
+{
+	enum agent_state expected = READY;
+	if (!atomic_compare_exchange_strong(&state, &expected, UPDATING))
+		return expected == UPDATING ? SESSION_BUSY : -EINVAL;
+
+	++loader_depth;
+	int rc = 0;
+	// Recheck after dlopen in case of detach or fork.
+	if (op != SESSION_LATE_ATTACH ||
+	    atomic_load_explicit(&agent_pid, memory_order_acquire) == getpid())
+		rc = apply_session_update(op, data);
+	--loader_depth;
+	expected = UPDATING;
+	atomic_compare_exchange_strong(&state, &expected, READY);
+	return rc;
+}
+
+static void request_refresh(const char *data)
+{
+	if (update_session(SESSION_REFRESH, data) != SESSION_BUSY)
+		return;
+#ifdef __linux__
+	// Injection can race a host load before the IPC worker has started.
+	start_agent_ipc_server_once();
+	forward_refresh(data);
+#endif
+}
+
+__attribute__((visibility("default"))) void
+bpftime_agent_control(const char *data)
+{
+	injected_with_frida = true;
+	install_agent_bootstrap_logger();
+	request_refresh(data);
+}
 
 void bpftime_agent_main(const char *data, int *stay_resident)
 {
@@ -24,11 +83,7 @@ void bpftime_agent_main(const char *data, int *stay_resident)
 #ifdef __linux__
 #include <limits.h>
 #include <link.h>
-#include <unistd.h>
 
-extern bool should_skip_agent_process(const char *argv0);
-extern void start_preload(void);
-extern void quiesce_agent_for_process_exit(void);
 typedef int (*main_fn)(int, char **, char **);
 static main_fn original_main;
 
@@ -95,7 +150,7 @@ static void *open_by_name(dlopen_fn open_dso, const char *name, int flags,
 	return open_dso(name, flags);
 }
 
-void *dlopen_as_caller(const char *name, int flags, const void *caller)
+static void *dlopen_as_caller(const char *name, int flags, const void *caller)
 {
 	static dlopen_fn cached;
 	dlopen_fn open_dso = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -108,6 +163,21 @@ void *dlopen_as_caller(const char *name, int flags, const void *caller)
 	if (!name || strchr(name, '/') || (flags & RTLD_NOLOAD))
 		return open_dso(name, flags);
 	return open_by_name(open_dso, name, flags, caller);
+}
+
+__attribute__((visibility("default"))) void *dlopen(const char *name, int flags)
+{
+	const void *caller = __builtin_return_address(0);
+	pid_t pid = atomic_load_explicit(&agent_pid, memory_order_acquire);
+	if (!pid || pid != getpid() || loader_depth)
+		return dlopen_as_caller(name, flags, caller);
+
+	++loader_depth;
+	void *handle = dlopen_as_caller(name, flags, caller);
+	if (handle && name && !(flags & RTLD_NOLOAD) && !ipc_pending)
+		update_session(SESSION_LATE_ATTACH, NULL);
+	--loader_depth;
+	return handle;
 }
 
 struct control_search {
@@ -132,8 +202,7 @@ static int visit_module(struct dl_phdr_info *info, size_t size, void *data)
 
 // Injection via anonymous fd paths may load more than one copy. Look for
 // the resident one in local modules too when RTLD_NEXT cannot see it.
-__attribute__((visibility("hidden"))) bool
-delegate_to_resident(const char *data)
+static bool delegate_to_resident(const char *data)
 {
 #ifdef __linux__
 	// Refresh a resident copy before setting up a logger or attach state.
@@ -158,15 +227,19 @@ delegate_to_resident(const char *data)
 	return true;
 }
 
-static bool token_is(const char *start, size_t len, const char *word)
+static void apply_cuda_override(const char *name, const char *value, size_t len)
 {
-	return len == strlen(word) && !memcmp(start, word, len);
+	char buf[4096];
+	if (len < sizeof(buf)) {
+		memcpy(buf, value, len);
+		buf[len] = '\0';
+		setenv(name, buf, 1);
+	}
 }
 
 // Scan without changing the injected string. The first force_reinit wins.
 // Only apply CUDA overrides after acquiring the session.
-__attribute__((visibility("hidden"))) bool
-parse_injected_args(const char *data, bool apply_overrides)
+bool parse_injected_args(const char *data, bool apply_overrides)
 {
 	const char *sep = "; \t";
 	while (data && *data) {
@@ -193,3 +266,52 @@ parse_injected_args(const char *data, bool apply_overrides)
 	}
 	return false;
 }
+
+void start_agent(const char *data, int *stay_resident)
+{
+	pid_t pid = atomic_load_explicit(&agent_pid, memory_order_acquire);
+	if ((pid && pid != getpid()) || should_skip_agent_process(NULL)) {
+		*stay_resident = 0;
+		return;
+	}
+	++loader_depth;
+	enum agent_state expected = UNINITIALIZED;
+	if (delegate_to_resident(data)) {
+		*stay_resident = 0;
+	} else if (atomic_compare_exchange_strong(&state, &expected,
+						  INITIALIZING)) {
+		set_agent_pid(getpid());
+		if (init_attach_session(data)) {
+			// Published callbacks require a resident library.
+			start_agent_ipc_server_once();
+			atexit(quiesce_agent_for_process_exit);
+			*stay_resident = 1;
+			setenv("BPFTIME_USED", "1", 0);
+			state = READY;
+		} else {
+			state = UNINITIALIZED;
+		}
+	} else if (expected != READY && expected != UPDATING) {
+		*stay_resident = 0;
+	} else if (parse_injected_args(data, false)) {
+		request_refresh(data);
+		*stay_resident = 1;
+	} else
+		start_agent_ipc_server_once();
+	--loader_depth;
+}
+
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+__attribute__((visibility("hidden"))) bool initialize_rocm_agent(void)
+{
+	injected_with_frida = false;
+	// No HIP/HSA initialization or host signal changes during SDK
+	// registration.
+	if (state == UNINITIALIZED) {
+		int resident = 0;
+		start_agent("", &resident);
+	}
+	enum agent_state current = state;
+	return current == READY || current == UPDATING;
+}
+#endif
