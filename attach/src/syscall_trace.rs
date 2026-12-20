@@ -160,7 +160,7 @@ impl Slots {
     }
 }
 
-impl Trace<'_> {
+impl Trace {
     fn process(&self, key: usize, child: i32) {
         let tid = ffi::tid();
         self.slots.visit(key, |i, _| {
@@ -173,14 +173,14 @@ impl Trace<'_> {
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if self.slots.count(key) != 0 && ffi::enter() {
+        if self.slots.count(key) != 0 && (self.enter)() {
             self.process(key, 0);
-            ffi::leave();
+            (self.leave)();
         }
     }
 
     fn phase(&self, key: usize, call: &[i64; 10], ret: Option<i64>) -> Option<i64> {
-        ffi::with_override(|| {
+        self.with_override(|| {
             for event in [key, GLOBAL + (key & 1)] {
                 self.slots.visit(event, |i, abi| {
                     if abi == TRACE {
@@ -260,7 +260,7 @@ impl Trace<'_> {
         let exit = active(key + 1) || active(GLOBAL + 1);
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
-        if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !ffi::enter() {
+        if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !(self.enter)() {
             return original();
         }
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
@@ -285,7 +285,7 @@ impl Trace<'_> {
             }
             ret
         });
-        ffi::leave();
+        (self.leave)();
         result
     }
 }
