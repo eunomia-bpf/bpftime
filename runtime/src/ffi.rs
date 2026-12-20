@@ -1325,6 +1325,17 @@ pub unsafe extern "C" fn bpftime_rs_handler_table_is_allocated(
     handler_manager::is_allocated(sys::slots(table, capacity), fd)
 }
 #[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_next_live(
+    table: *const u8,
+    capacity: u32,
+    start: i32,
+) -> i32 {
+    if table.is_null() || capacity > i32::MAX as u32 || start as u32 >= capacity {
+        return -1;
+    }
+    handler_manager::next_live(sys::slots(table, capacity), start as usize)
+}
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_find_free(
     table: *const u8,
     capacity: u32,
@@ -1395,6 +1406,22 @@ pub extern "C" fn bpftime_vcpu_override_enter(
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
     platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased)
+}
+
+#[test]
+fn attach_scan_skips_reserved_slots() {
+    let mut slots = [0, 1, 2, 2];
+    let next = bpftime_rs_handler_table_next_live;
+    unsafe {
+        let p = slots.as_mut_ptr();
+        assert_eq!(next(core::ptr::null(), 4, 0), -1);
+        assert_eq!(next(p, 4, -1), -1);
+        assert_eq!(next(p, 4, 0), 2);
+        assert_eq!(next(p, 4, 3), 3);
+        assert_eq!(next(p, 4, 4), -1);
+        bpftime_rs_handler_table_publish(p, 4, 1);
+        assert_eq!(next(p, 4, 0), 1);
+    }
 }
 
 #[test]
