@@ -6,7 +6,6 @@ pub type Paths = [[u8; 4096]; 3];
 pub fn setup(target: &[u8], home: Option<&[u8]>, paths: &mut Paths) -> i32 {
     let (home, tail) = match (target, home) {
         (b"", _) => return -1,
-        (b"console", _) => return -2,
         ([b'~', b'/', ..], Some(dir)) if !dir.is_empty() => (dir, &target[1..]),
         ([b'~', ..], _) => return -1,
         _ => (&[][..], target),
@@ -25,20 +24,21 @@ pub fn setup(target: &[u8], home: Option<&[u8]>, paths: &mut Paths) -> i32 {
 pub const CAP: usize = 5 << 20;
 pub fn write(mut fd: i32, paths: &mut Paths, header: &[u8], msg: &[u8]) -> i32 {
     for rotated in [false, true] {
-        let Some(end) = log::try_end(fd) else {
-            return fd;
-        };
-        if end < 0 || end > CAP as i64 {
+        let end = log::end(fd);
+        if end < 0 {
             return log::disable(fd);
         }
-        if end as usize + header.len() + msg.len() < CAP {
+        if end < (CAP - header.len() - msg.len()) as i64 {
             return log::put(fd, header, msg, end);
         }
-        if rotated || !log::rotate(paths) {
-            return log::disable(fd);
-        }
         log::disable(fd);
+        if rotated || !log::rotate(paths) {
+            return -1;
+        }
         fd = log::create(&mut paths[0]);
+        if fd < 0 {
+            return -1;
+        }
     }
     fd
 }

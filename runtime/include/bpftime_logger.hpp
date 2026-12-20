@@ -30,7 +30,8 @@ struct log_sink final : spdlog::sinks::base_sink<spdlog::details::null_mutex> {
 		auto header = msg;
 		header.payload = {};
 		formatter_->format(header, buf);
-		fd = bpftime_log_write(out, paths, buf.data(), buf.size() - 1,
+		fd = bpftime_log_write(out, paths, buf.data(),
+				       buf.size() ? buf.size() - 1 : 0,
 				       msg.payload.data(), msg.payload.size());
 	}
 	void flush_() override {}
@@ -38,19 +39,21 @@ struct log_sink final : spdlog::sinks::base_sink<spdlog::details::null_mutex> {
 
 inline void bpftime_set_logger(std::string_view target) noexcept
 {
-	auto file = std::make_shared<log_sink>(target);
-	bool console = file->fd == -2;
+	const bool console = target == "console";
 	auto logger = std::make_shared<spdlog::logger>(
 		console ? "stderr" : "bpftime_logger");
 	if (console)
 		logger->sinks().push_back(
 			std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
-	else if (file->fd >= 0)
-		logger->sinks().push_back(file);
-	else
-		logger->set_level(spdlog::level::off);
+	else if (!target.empty()) {
+		auto file = std::make_shared<log_sink>(target);
+		if (file->fd >= 0)
+			logger->sinks().push_back(file);
+	}
 	logger->set_error_handler([](const auto &) {});
-	if (!logger->sinks().empty()) {
+	if (logger->sinks().empty())
+		logger->set_level(spdlog::level::off);
+	else {
 		logger->set_pattern("[%Y-%m-%d %H:%M:%S][%^%l%$][%t] %v");
 		logger->flush_on(spdlog::level::info);
 	}
