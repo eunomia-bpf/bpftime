@@ -2,6 +2,7 @@
 #pragma once
 #include "robust_shm_mutex.hpp"
 #include <bpftime_runtime_rs.h>
+#include <atomic>
 #include <memory>
 #include <new>
 #include <utility>
@@ -11,7 +12,7 @@ namespace bpftime
 enum segment_mode { create_only, open_or_create, open_only, open_read_only };
 inline constexpr const char *anonymous_instance = nullptr;
 
-// Layout 1 starts with these three words and the native mutex. The root
+// Layout 2 starts with these three words and the native mutex. The root
 // table follows at sizeof(segment_header), independent of the mutex ABI.
 struct segment_header {
 	std::atomic<uint64_t> magic;

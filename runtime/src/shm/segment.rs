@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Layout 1. The caller supplies the size of the native header including its
+//! Layout 2. The caller supplies the size of the native header including its
 //! recovering mutex, and holds that mutex for allocation, free and publication.
 use crate::ffi::{
     bpftime_strncmp, host_errno, SegmentInit, ShmAllocation as Allocation, ShmMapping,
@@ -13,7 +13,7 @@ use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::*},
 };
 
-const MAGIC: u64 = 0x42504654494d4501;
+const MAGIC: u64 = 0x42504654494d4502;
 #[repr(C)]
 struct Header {
     magic: AtomicU64,

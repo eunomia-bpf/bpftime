@@ -94,8 +94,7 @@ struct hash_map_impl {
 	static constexpr size_t stripes = 64;
 	shm_offset_ptr<shm_init_ctx::segment_manager_t> owner;
 	shm_offset_ptr<uint8_t> data;
-	uint32_t key_size, value_size, ncpu, slots;
-	size_t stripe_mask;
+	uint32_t value_size, ncpu, slots;
 	bool lru;
 	robust_shm_recovering_mutex locks[stripes];
 
