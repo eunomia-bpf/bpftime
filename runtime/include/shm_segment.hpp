@@ -32,6 +32,8 @@ struct segment_header {
 	}
 	void deallocate(void *p) noexcept
 	{
+		if (!p)
+			return;
 		robust_shm_lock_guard g(lock);
 		if (g.owns_lock())
 			bpftime_rs_free(this, size, sizeof(*this),
