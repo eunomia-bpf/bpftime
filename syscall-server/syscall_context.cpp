@@ -529,6 +529,14 @@ static bool is_map_in_map_type(bpftime::bpf_map_type type)
 	       type == bpftime::bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS;
 }
 
+// Ownership bookkeeping is internal even for BPF_F_WRONLY. Both map-in-map
+// backends return the fd itself (zero on miss) for a non-syscall lookup.
+static int owned_inner_fd(int outer_fd, const void *key)
+{
+	return static_cast<int>(reinterpret_cast<uintptr_t>(
+		bpftime_map_lookup_elem_with_origin(outer_fd, key, false)));
+}
+
 // On the last outer fd close, walk the outer map's entries and release each
 // owned inner fd outside map_in_map_mutex so seccomp close cannot deadlock.
 void syscall_context::release_map_in_map_refs(int outer_fd)
@@ -539,25 +547,35 @@ void syscall_context::release_map_in_map_refs(int outer_fd)
 	const auto *h = std::get_if<bpftime::bpf_map_handler>(
 		&mgr->get_handler(outer_fd));
 	if (!h || !is_map_in_map_type(h->type) ||
-	    h->shared_map_refcount() != 1 || h->get_key_size() > 256)
+	    h->shared_map_refcount() != 1)
 		return;
-	uint8_t cur[256], next[256];
+
+	// Both backends consume the previous key before writing the next one.
+	// Keep the stack bounded and avoid the host allocator for large keys.
+	uint8_t local[512];
+	void *key = local;
+	const size_t size = h->get_key_size();
+	if (size > sizeof(local)) {
+		key = orig_mmap_fn(nullptr, size, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (key == MAP_FAILED)
+			return;
+	}
 	const void *prev = nullptr;
 	for (;;) {
-		int owned_fd = -1;
+		int owned_fd;
 		{
 			std::lock_guard lock(map_in_map_mutex);
-			if (bpftime_map_get_next_key(outer_fd, prev, next) != 0)
+			if (h->bpf_map_get_next_key(prev, key, false) != 0)
 				break;
-			if (const auto *slot = static_cast<const int *>(
-				    bpftime_map_lookup_elem(outer_fd, next)))
-				owned_fd = *slot;
-			std::memcpy(cur, next, h->get_key_size());
-			prev = cur;
+			owned_fd = owned_inner_fd(outer_fd, key);
+			prev = key;
 		}
 		if (owned_fd > 0)
 			release_owned_map_fd(owned_fd);
 	}
+	if (key != local)
+		orig_munmap_fn(key, size);
 }
 
 // Callers must zero errno beforehand so legacy -1 + errno backends remain
@@ -630,13 +648,11 @@ long syscall_context::handle_map_update(int fd, const void *key,
 		[&](int fd) { return bpftime_maps_dup(inner_fd, fd); });
 	if (owned_fd < 0)
 		return -1;
-	int replaced_fd = -1;
+	int replaced_fd;
 	long result;
 	{
 		std::lock_guard lock(map_in_map_mutex);
-		if (const auto *slot = static_cast<const int *>(
-			    bpftime_map_lookup_elem(fd, key)))
-			replaced_fd = *slot;
+		replaced_fd = owned_inner_fd(fd, key);
 		errno = 0;
 		result = bpftime_map_update_elem(fd, key, &owned_fd, flags);
 	}
@@ -659,13 +675,11 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 		return finish_syscall(bpftime_map_delete_elem(fd, key));
 	}
 
-	int removed_fd = -1;
+	int removed_fd;
 	long result;
 	{
 		std::lock_guard lock(map_in_map_mutex);
-		if (const auto *slot = static_cast<const int *>(
-			    bpftime_map_lookup_elem(fd, key)))
-			removed_fd = *slot;
+		removed_fd = owned_inner_fd(fd, key);
 		errno = 0;
 		result = bpftime_map_delete_elem(fd, key);
 	}
