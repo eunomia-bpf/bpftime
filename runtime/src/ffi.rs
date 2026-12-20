@@ -610,7 +610,7 @@ pub(crate) mod procfs {
         unsafe { bpftime_host_inode(path.as_ptr(), dev.map_or(core::ptr::null_mut(), |d| d)) }
     }
 
-    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
+    pub(super) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         const X86: bool = cfg!(target_arch = "x86_64");
         const CLOSE: usize = if X86 { 3 } else { 57 };
@@ -638,18 +638,31 @@ pub(crate) mod procfs {
             return None;
         }
         let file = File(fd);
+        Some(move |buf: &mut [u8]| loop {
+            let File(fd) = &file; // Capture the owner, not just its descriptor.
+            match unsafe {
+                sys::raw(
+                    read,
+                    [*fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+                )
+            } {
+                n if n > 0 => return n as usize,
+                -4 => continue, // EINTR
+                _ => return 0,
+            }
+        })
+    }
+
+    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
+        let mut read = proc_reader(path)?;
         let mut buf = [0; N];
         let (mut pos, mut end) = (0, 0);
         Some(core::iter::from_fn(move || {
-            let File(fd) = &file; // Capture the owner, not just its descriptor.
-            while pos == end {
-                end = match unsafe {
-                    sys::raw(read, [*fd as usize, buf.as_mut_ptr() as usize, N, 0, 0, 0])
-                } {
-                    n if n > 0 => n as usize,
-                    -4 => continue, // EINTR
-                    _ => return None,
-                };
+            if pos == end {
+                end = read(&mut buf);
+                if end == 0 {
+                    return None;
+                }
                 pos = 0;
             }
             pos += 1;
@@ -958,7 +971,28 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
     }
     algorithms::read_str(size as usize, |i| *src.add(i), |i, b| dst.add(i).write(b))
 }
-// Only the caller initializing the BSS slot or a private buffer can write here.
+// Concurrent first callers need only TASK_COMM_LEN plus the procfs newline.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_read_task_comm(
+    comm: *mut c_char,
+    size: usize,
+) -> *const c_char {
+    #[cfg(target_os = "linux")]
+    if size > 1 && valid_buffer(comm as u64, size as u64) {
+        if let Some(mut read) = procfs::proc_reader(c"/proc/self/comm") {
+            let buf = core::slice::from_raw_parts_mut(comm.cast::<u8>(), size - 1);
+            let n = read(buf);
+            if n > 0 {
+                let len = n - usize::from(*comm.add(n - 1) == b'\n' as c_char);
+                *comm.add(len) = 0;
+                return comm;
+            }
+        }
+    }
+    core::ptr::null()
+}
+
+// Only the caller initializing the BSS slot can write here.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_read_comm(path: *mut c_char, size: usize) -> *const c_char {
     if size > 1 && valid_buffer(path as u64, size as u64) {
