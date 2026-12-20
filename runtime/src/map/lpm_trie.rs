@@ -21,7 +21,7 @@
 //! and indices keep every path panic-free.
 
 use crate::shm::atomic::{align_up, atomic_load_bytes, atomic_store_bytes};
-use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 // Linux UAPI errno values returned through the C ABI.
 const EINVAL: i64 = 22;
@@ -45,7 +45,6 @@ struct NodeHdr {
     prefixlen: AtomicU32,
     flags: AtomicU32,
 }
-
 /// Control block at offset 0. Geometry is immutable after initialization;
 /// the counters are atomic for lock-free readers.
 #[repr(C)]
@@ -66,7 +65,6 @@ struct Header {
     stride: usize,
     ring_off: usize,
 }
-
 const _: () = assert!(core::mem::size_of::<NodeHdr>() == NODE_HDR_SIZE);
 const _: () = assert!(NODE_HDR_SIZE.is_multiple_of(8));
 
@@ -96,7 +94,6 @@ impl Header {
         };
         Some((h, total))
     }
-
     /// # Safety: `base` is null or a mapped `Header` region.
     unsafe fn at(base: *mut u8) -> Option<&'static Self> {
         if base.is_null() { return None; }
@@ -105,19 +102,17 @@ impl Header {
     }
     unsafe fn base(&self) -> *mut u8 { (self as *const Self).cast::<u8>().cast_mut() }
     unsafe fn node_base(&self, idx: u32) -> *mut u8 {
-        self.base().add(self.nodes_off + idx as usize * self.stride)
+        self.base().add(self.nodes_off).add(idx as usize * self.stride)
     }
     unsafe fn hdr(&self, idx: u32) -> &NodeHdr { &*self.node_base(idx).cast::<NodeHdr>() }
     unsafe fn data(&self, idx: u32) -> *mut u8 { self.node_base(idx).add(NODE_HDR_SIZE) }
     unsafe fn value(&self, idx: u32) -> *mut u8 { self.node_base(idx).add(self.val_off) }
-
     /// FIFO slot for a monotonic counter; zero pool size has a safe fallback.
     unsafe fn ring_slot(&self, position: u64) -> &AtomicU32 {
         let pool = self.pool_size as u64;
         let index = if pool == 0 { 0 } else { position % pool };
         &*self.base().add(self.ring_off).add(index as usize * 4).cast::<AtomicU32>()
     }
-
     /// Big-endian bit `index`; out-of-range reads report zero like C++.
     unsafe fn bit(&self, data: *const u8, index: usize) -> usize {
         if index >= self.max_prefixlen as usize { return 0; }
@@ -132,10 +127,9 @@ impl Header {
     unsafe fn child(&self, idx: u32, key: *const u8, plen: u32) -> &AtomicU32 {
         self.child_at(idx, self.bit(key.add(4), plen as usize))
     }
-
     /// Prefix bits shared by node and key, capped by all three prefix limits.
-    /// Word widths match the shared atomic copier; `to_be` mirrors the C++
-    /// byte-swap and leading-zero comparison at the first differing word.
+    /// Access widths, byte-swap and leading-zero behavior mirror the C++
+    /// comparison at the first differing word.
     unsafe fn prefix_match(&self, idx: u32, prefixlen: u32, key: *const u8, key_prefix: u32) -> usize {
         let limit = prefixlen.min(key_prefix).min(self.max_prefixlen) as usize;
         if limit == 0 { return 0; }
@@ -144,20 +138,22 @@ impl Header {
         let data_size = self.data_size as usize;
         let (mut off, mut matched) = (0usize, 0usize);
         macro_rules! words {
-            ($a:ty, $u:ty, $bits:expr, $bytes:expr) => {
-                while matched < limit && off + $bytes <= data_size {
-                    let diff = ((*node_bits.add(off).cast::<$a>()).load(Ordering::Relaxed)
-                        ^ key_bits.add(off).cast::<$u>().read_unaligned()).to_be();
-                    if diff != 0 { return limit.min(matched + diff.leading_zeros() as usize); }
+            ($a:ty, $u:ty, $w:ty, $bits:expr, $bytes:expr, $lz_sub:expr, $loop:tt) => {
+                $loop matched < limit && off + $bytes <= data_size {
+                    let diff = ((*node_bits.add(off).cast::<$a>()).load(Ordering::Relaxed) as $w
+                        ^ key_bits.add(off).cast::<$u>().read_unaligned() as $w).to_be();
+                    if diff != 0 {
+                        return limit.min(matched + diff.leading_zeros() as usize - $lz_sub);
+                    }
                     off += $bytes;
                     matched += $bits;
                 }
             };
         }
-        words!(AtomicU64, u64, 64, 8);
-        words!(AtomicU32, u32, 32, 4);
-        words!(AtomicU16, u16, 16, 2);
-        words!(AtomicU8, u8, 8, 1);
+        words!(AtomicU64, u64, u64, 64, 8, 0, while);
+        // The original 32-bit block widened to u64 before byte swapping.
+        words!(AtomicU32, u32, u64, 32, 4, 0, if);
+        words!(AtomicU8, u8, u8, 8, 1, 0, while);
         limit
     }
 
@@ -199,46 +195,62 @@ impl Header {
         idx
     }
 
-    /// Bounded lock-free walk. `LEFTMOST` serves post-order-first-key iteration;
-    /// normal lookup tracks the longest matching real node. The FIFO ring
-    /// generation check retries walks affected by node recycling.
-    unsafe fn find<const LEFTMOST: bool>(&self, key: *const u8, key_prefix: u32, out: *mut u8) -> Result<u32, i64> {
+    /// A walk is stale when allocation advanced past its FIFO ring snapshot.
+    unsafe fn recycled(&self, tail: u64) -> bool {
+        fence(Ordering::Acquire);
+        self.ring_head.load(Ordering::Relaxed) > tail
+    }
+
+    /// Lock-free longest-prefix lookup with bounded depth and 8 retries.
+    unsafe fn lookup(&self, key: *const u8, key_prefix: u32, err_out: *mut i32) -> *mut u8 {
         for _ in 0..LOOKUP_ATTEMPTS {
             let tail = self.ring_tail.load(Ordering::Acquire);
             let (mut found, mut idx) = (NIL, self.root.load(Ordering::Acquire));
             let mut depth = 0u32;
-            // Pool and depth bounds keep a walk through a recycled node finite.
             while idx < self.pool_size && depth <= self.max_prefixlen {
                 let n = self.hdr(idx);
-                if LEFTMOST {
-                    if n.flags.load(Ordering::Acquire) & FLAG_IM == 0 {
-                        found = idx;
-                        break;
-                    }
-                    let left = self.child_at(idx, 0).load(Ordering::Acquire);
-                    idx = if left != NIL { left } else { self.child_at(idx, 1).load(Ordering::Acquire) };
-                } else {
-                    let plen = n.prefixlen.load(Ordering::Acquire);
-                    let matchlen = self.prefix_match(idx, plen, key, key_prefix);
-                    if matchlen < plen as usize { break; }
-                    if n.flags.load(Ordering::Acquire) & FLAG_IM == 0 { found = idx; }
-                    if matchlen == self.max_prefixlen as usize || matchlen >= key_prefix as usize { break; }
-                    idx = self.child(idx, key, plen).load(Ordering::Acquire);
-                }
+                let plen = n.prefixlen.load(Ordering::Acquire);
+                let matchlen = self.prefix_match(idx, plen, key, key_prefix);
+                if matchlen < plen as usize { break; }
+                if n.flags.load(Ordering::Acquire) & FLAG_IM == 0 { found = idx; }
+                if matchlen == self.max_prefixlen as usize || matchlen >= key_prefix as usize { break; }
+                idx = self.child(idx, key, plen).load(Ordering::Acquire);
                 depth += 1;
             }
-            if LEFTMOST && found != NIL {
-                // Copy before the generation check; a failed check retries this output.
+            if self.recycled(tail) { continue; }
+            if found == NIL {
+                set_err(err_out, -ENOENT);
+                return core::ptr::null_mut();
+            }
+            // The FIFO ring keeps the inline value readable after deletion.
+            return self.value(found);
+        }
+        set_err(err_out, -EBUSY); // Contended trylock skip.
+        core::ptr::null_mut()
+    }
+
+    /// First-key iteration follows the leftmost child to the first real node.
+    unsafe fn first_key(&self, out: *mut u8) -> i32 {
+        for _ in 0..LOOKUP_ATTEMPTS {
+            let tail = self.ring_tail.load(Ordering::Acquire);
+            let (mut found, mut idx) = (NIL, self.root.load(Ordering::Acquire));
+            let mut depth = 0u32;
+            while idx < self.pool_size && depth <= self.max_prefixlen {
+                let n = self.hdr(idx);
+                if n.flags.load(Ordering::Acquire) & FLAG_IM == 0 { found = idx; break; }
+                let left = self.child_at(idx, 0).load(Ordering::Acquire);
+                idx = if left != NIL { left } else { self.child_at(idx, 1).load(Ordering::Acquire) };
+                depth += 1;
+            }
+            if found != NIL {
+                // Copy before the generation check; a stale walk retries it.
                 out.cast::<u32>().write_unaligned(self.hdr(found).prefixlen.load(Ordering::Acquire));
                 atomic_load_bytes(self.data(found), out.add(4), self.data_size as usize);
             }
-            // Freed nodes from this walk have positions >= tail; allocation
-            // rewrote one only if ring_head advanced past that snapshot.
-            fence(Ordering::Acquire);
-            if self.ring_head.load(Ordering::Relaxed) > tail { continue; }
-            return if found == NIL { Err(-ENOENT) } else { Ok(found) };
+            if self.recycled(tail) { continue; }
+            return if found == NIL { -(ENOENT as i32) } else { 0 };
         }
-        Err(-EBUSY) // Contended trylock skip.
+        -(EBUSY as i32)
     }
 
     /// Insert or update one key; the C++ writer lock serializes callers.
@@ -372,17 +384,13 @@ pub(crate) unsafe fn bpftime_runtime_rs_lpm_init(base: *mut u8, buffer_len: usiz
     base.cast::<Header>().write(h);
     0
 }
-
 /// Value pointer for `key`, or NULL with `-ENOENT`, `-EINVAL` or `-EBUSY`.
 pub(crate) unsafe fn bpftime_runtime_rs_lpm_lookup(base: *mut u8, key: *const u8, err_out: *mut i32) -> *mut u8 {
     let Some((h, prefix)) = checked_key(base, key) else {
         set_err(err_out, -EINVAL);
         return core::ptr::null_mut();
     };
-    match h.find::<false>(key, prefix, core::ptr::null_mut()) {
-        Ok(idx) => h.value(idx),
-        Err(err) => { set_err(err_out, err); core::ptr::null_mut() }
-    }
+    h.lookup(key, prefix, err_out)
 }
 
 /// Insert or update `key` with `value`; writes are serialized by the caller.
@@ -403,10 +411,7 @@ pub(crate) unsafe fn bpftime_runtime_rs_lpm_next_key(base: *mut u8, key: *const 
     let Some(h) = Header::at(base) else { return -(EINVAL as i32); };
     if out_key.is_null() { return -(EINVAL as i32); }
     if !key.is_null() || h.root.load(Ordering::Acquire) == NIL { return -(ENOENT as i32); }
-    match h.find::<true>(core::ptr::null(), 0, out_key) {
-        Err(err) => err as i32,
-        Ok(_) => 0,
-    }
+    h.first_key(out_key)
 }
 
 /// Values currently stored (0 for a null or uninitialized buffer).
