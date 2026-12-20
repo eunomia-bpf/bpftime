@@ -585,8 +585,11 @@ static void bpftime_agent_main_impl(const gchar *data,
 {
 	const pid_t current_init_pid =
 		agent_init_pid.load(std::memory_order_acquire);
-	if ((current_init_pid && getpid() != current_init_pid) ||
-	    should_skip_agent_process()) {
+	if (current_init_pid != 0 && getpid() != current_init_pid) {
+		*stay_resident = FALSE;
+		return;
+	}
+	if (should_skip_agent_process()) {
 		*stay_resident = FALSE;
 		return;
 	}
