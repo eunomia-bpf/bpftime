@@ -108,7 +108,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
-    Catch2::Catch2WithMain spdlog::spdlog)
+    bpftime_runtime_rs Catch2::Catch2WithMain spdlog::spdlog)
   target_link_options(bpftime_seccomp_failure_tests PRIVATE
     -Wl,--wrap=ioctl -Wl,--wrap=prctl -Wl,--wrap=syscall)
   add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
@@ -127,7 +127,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${SPDLOG_INCLUDE}
   )
   target_link_libraries(bpftime_rootless_map_files_tests PRIVATE
-      bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
+      bpftime_runtime_rs bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
   add_test(NAME bpftime_rootless_map_files_tests
            COMMAND bpftime_rootless_map_files_tests)
 endif()
