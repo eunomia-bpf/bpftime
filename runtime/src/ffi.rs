@@ -5,7 +5,7 @@ use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
 use crate::shm::ring::{Ring, Wrap};
-use crate::shm::{self, handler_manager, pid_set};
+use crate::shm::{self, handler_manager, pid_set, segment};
 use crate::sys::{self, platform, BpfSyscall};
 use crate::sys::{fail, load32, load64, store32, store64, xchg32, EINVAL};
 use crate::{
@@ -1232,7 +1232,7 @@ extern "C" {
 }
 
 #[cold]
-unsafe fn host_errno() -> i32 {
+pub(crate) unsafe fn host_errno() -> i32 {
     #[cfg(target_os = "linux")]
     return *procfs::__errno_location();
     #[cfg(target_os = "macos")]
@@ -1937,13 +1937,89 @@ pub unsafe extern "C" fn bpftime_log_write(
     logger::write(fd, &mut *paths.cast(), head, body)
 }
 
+#[repr(C)]
+pub struct ShmMapping {
+    pub(crate) base: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) readonly: bool,
+    pub(crate) owner: bool,
+}
+
+#[repr(C)]
+pub struct ShmAllocation {
+    pub(crate) start: usize,
+    pub(crate) count: usize,
+    pub(crate) slot: usize,
+}
+
+pub type SegmentInit = unsafe extern "C" fn(*mut u8);
+
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_shm_map(
-    fd: i32,
-    create: usize,
-    min: usize,
-    prot: i32,
-    len: *mut usize,
+pub unsafe extern "C" fn bpftime_rs_shm_open(
+    m: *mut ShmMapping,
+    mode: i32,
+    name: *const c_char,
+    bytes: usize,
+    head: usize,
+    init: SegmentInit,
+) -> i32 {
+    segment::open(&mut *m, mode, name, bytes, head, init)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_close(m: *const ShmMapping) {
+    if !(*m).base.is_null() {
+        sys::shm::munmap((*m).base, (*m).len);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_remove(name: *const c_char) -> bool {
+    segment::remove(name)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_exists(name: *const c_char) -> bool {
+    segment::exists(name)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_alloc(
+    base: *mut u8,
+    head: usize,
+    bytes: usize,
+    align: usize,
 ) -> *mut u8 {
-    sys::shm::map(fd, create, min, prot, len)
+    segment::allocate(base, head, bytes, align).unwrap_or(null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_free(base: *mut u8, head: usize, p: *mut u8) {
+    segment::deallocate(base, head, p)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_publish(
+    base: *mut u8,
+    head: usize,
+    name: *const c_char,
+    p: *mut u8,
+) -> i32 {
+    segment::publish(base, head, name, p)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_find(
+    m: *const ShmMapping,
+    head: usize,
+    name: *const c_char,
+    size: usize,
+    align: usize,
+) -> *mut u8 {
+    segment::find_root(&*m, head, name, size, align).unwrap_or(null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_shm_count(base: *mut u8, head: usize) -> usize {
+    segment::count(base, head)
 }
