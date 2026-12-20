@@ -330,6 +330,9 @@ jobs:
           BPFTIME_LOG_OUTPUT: console
         run: |
           set -eu
+          # This helper calls libc syscall(), which is already interposed.
+          # An inherited Go seccomp filter would emulate the forwarded load twice.
+          unset BPFTIME_GO_SECCOMP
           SERVER="$PWD/build/syscall-server/libbpftime-syscall-server.so"
           HELPER="$PWD/build/runtime/unit-test/bpftime-runtime-options-test-helper"
 
