@@ -601,36 +601,59 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
 // The caller supplies count readable ebpf_inst words. Copy each word by
 // value: the async audit can also read shared memory, never a Rust slice.
 unsafe fn instructions(data: *const u8, count: usize) -> impl ExactSizeIterator<Item = Insn> {
-    let len = if data.is_null() { 0 } else { count };
+    let valid = !data.is_null() && count <= isize::MAX as usize / size_of::<Insn>();
+    let len = if valid { count } else { 0 };
     (0..len).map(move |i| data.cast::<Insn>().add(i).read_unaligned())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_audit_async(data: *const u8, count: usize) -> u8 {
-    audit::async_bits(instructions(data, count))
+    audit::inspect(instructions(data, count), &[], false, false).1
+}
+
+#[repr(C)]
+pub struct ProgState {
+    pub(crate) loaded: bool,
+    pub(crate) signal_ready: bool,
+    pub(crate) aot: bool,
+    pub(crate) fd: i32,
+    pub(crate) async_bits: u8,
+    pub(crate) async_cache: u64,
+    pub(crate) helpers: [u8; 1024],
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_rejected_call(
+pub unsafe extern "C" fn bpftime_rs_register_helper(state: *mut ProgState, id: u32, safe: bool) {
+    if let Some(state) = state.as_mut() {
+        state.register(id, safe);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_audit_program(
+    state: *mut ProgState,
     data: *const u8,
     count: usize,
-    flags: *const u8,
-    len: usize,
     signal: bool,
-    allow_local: bool,
+    llvm: bool,
 ) -> usize {
-    // The helper table is private to the program and stable during admission.
-    let flags = if flags.is_null() {
-        &[]
-    } else {
-        core::slice::from_raw_parts(flags, len)
-    };
-    audit::rejected_call(instructions(data, count), flags, signal, allow_local).unwrap_or(count)
+    let words = instructions(data, count);
+    if state.is_null() || words.len() != count {
+        return 0;
+    }
+    // Borrow only the stable helper table. Live executions can update the cache.
+    let (pc, bits) = audit::inspect(words, &(*state).helpers, signal, llvm);
+    if !signal {
+        (*state).async_bits = bits;
+        (*state).loaded = pc == count;
+    }
+    pc
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ubpf_jit_safe(data: *const u8, count: usize) -> bool {
-    audit::ubpf_jit_safe(instructions(data, count))
+    let words = instructions(data, count);
+    words.len() == count && audit::ubpf_jit_safe(words)
 }
 
 #[no_mangle]
