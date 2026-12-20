@@ -17,7 +17,8 @@ struct bpf_prog_handler {
 		  insns(count, mem.get_segment_manager()),
 		  aot_insns(mem.get_segment_manager())
 	{
-		std::memcpy(insns.data(), src, count * sizeof(*src));
+		if (count > 0 && src)
+			std::memcpy(insns.data(), src, count * sizeof(*src));
 		shm_copy_name(name, prog_name);
 	}
 
