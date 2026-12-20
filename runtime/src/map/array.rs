@@ -88,6 +88,14 @@ pub(crate) unsafe fn lookup(
         .checked_mul(value_size)
         .map_or(null_mut(), |off| data.wrapping_add(off))
 }
+#[inline]
+unsafe fn copy_value(dst: *mut u8, src: *const u8, size: usize) {
+    match size {
+        8 => copy_nonoverlapping(src, dst, 8),
+        4 => copy_nonoverlapping(src, dst, 4),
+        _ => copy_nonoverlapping(src, dst, size),
+    }
+}
 pub(crate) unsafe fn update(
     data: *mut u8,
     value_size: usize,
@@ -107,7 +115,7 @@ pub(crate) unsafe fn update(
         Some(v) => v,
         None => return -E2BIG,
     };
-    copy_nonoverlapping(value, data.add(offset), value_size);
+    copy_value(data.add(offset), value, value_size);
     0
 }
 pub(crate) unsafe fn percpu_lookup(
@@ -131,24 +139,6 @@ pub(crate) unsafe fn percpu_lookup(
     }
     percpu_slot(data, stride, slot_count, index, cpu as u32)
         .unwrap_or_else(|| fail(err_out, -EINVAL))
-}
-pub(crate) unsafe fn percpu_lookup_bounded(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    cpu_limit: u32,
-    key: *const u8,
-    cpu: u32,
-) -> *mut u8 {
-    if data.is_null() || key.is_null() || cpu >= cpu_limit {
-        return null_mut();
-    }
-    let index = read_key(key);
-    if index >= max_entries {
-        return null_mut();
-    }
-    percpu_slot(data, stride, slot_count, index, cpu).unwrap_or(null_mut())
 }
 pub(crate) unsafe fn percpu_update(
     data: *mut u8,
@@ -183,36 +173,7 @@ pub(crate) unsafe fn percpu_update(
         Some(p) => p,
         None => return -E2BIG,
     };
-    copy_nonoverlapping(value, slot, value_size);
-    0
-}
-pub(crate) unsafe fn percpu_update_userspace(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    ncpu: u32,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
-    if value.is_null() {
-        return -EINVAL;
-    }
-    let index = match dense_index(data, key, max_entries, flags) {
-        Ok(i) => i,
-        Err(rc) => return rc,
-    };
-    let slot = match percpu_slot(data, stride, slot_count, index, 0) {
-        Some(p) => p,
-        None => return -E2BIG,
-    };
-    // A userspace write replaces every possible-CPU slice of the element.
-    let copy_len = match (ncpu as usize).checked_mul(stride) {
-        Some(v) => v,
-        None => return -E2BIG,
-    };
-    copy_nonoverlapping(value, slot, copy_len);
+    copy_value(slot, value, value_size);
     0
 }
 #[forbid(unsafe_code)]
@@ -244,33 +205,16 @@ pub(crate) unsafe fn next_key(max_entries: u32, key: *const u8, next_key: *mut u
     out.write_unaligned(index + 1);
     0
 }
-pub(crate) unsafe fn elem_lookup(
+pub(crate) unsafe fn fd_lookup(
     data: *mut u8,
     kind: u32,
-    value_size: u32,
     max_entries: u32,
-    slot_count: u32,
     key: *const u8,
-    cpu: i32,
     fd_scratch: *mut i32,
     err_out: *mut i32,
     is_prog_fd: ProgFdValidate,
     syscall: Option<BpfSyscall>,
 ) -> *mut u8 {
-    if kind == 0 {
-        return lookup(data, value_size as usize, max_entries, key);
-    } // PLAIN: common fast path
-    if kind == 1 {
-        return percpu_lookup(
-            data,
-            stride(value_size),
-            max_entries,
-            slot_count,
-            key,
-            cpu,
-            err_out,
-        );
-    }
     // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
     if kind == 4 {
         let index = read_key(key);
@@ -313,99 +257,40 @@ pub(crate) unsafe fn elem_lookup(
     fd_scratch.write_unaligned(fd);
     fd_scratch.cast()
 }
-pub(crate) unsafe fn elem_lookup_userspace(
+pub(crate) unsafe fn fd_update(
     data: *mut u8,
     kind: u32,
-    value_size: u32,
     max_entries: u32,
-    slot_count: u32,
-    key: *const u8,
-) -> *mut u8 {
-    let index = read_key(key);
-    if index >= max_entries {
-        return null_mut();
-    }
-    if kind == 4 {
-        // Inner map fds never resolve to 0/1/2, so 0 means empty.
-        let slot = i32_slot(data, max_entries, index as i64);
-        return if slot.is_null() || slot.read_unaligned() == 0 {
-            null_mut()
-        } else {
-            slot as *mut u8
-        };
-    }
-    if kind != 1 {
-        return lookup(data, value_size as usize, max_entries, key);
-    }
-    percpu_lookup_bounded(
-        data,
-        stride(value_size),
-        max_entries,
-        slot_count,
-        slot_count,
-        key,
-        0,
-    )
-}
-pub(crate) unsafe fn elem_update(
-    data: *mut u8,
-    kind: u32,
-    value_size: u32,
-    max_entries: u32,
-    slot_count: u32,
     key: *const u8,
     value: *const u8,
-    flags: u64,
-    cpu: i32,
     is_prog_fd: ProgFdValidate,
     notify: ProgArrayNotify,
     syscall: Option<BpfSyscall>,
 ) -> i64 {
-    if kind == 2 || kind == 3 {
-        let k = read_key(key) as i32;
-        let slot = i32_slot(data, max_entries, k as i64);
-        if slot.is_null() || value.is_null() {
-            return -EINVAL;
-        }
-        let v = value.cast::<i32>().read_unaligned();
-        if kind == 2 {
-            store_i32(slot, v);
-            return 0;
-        }
-        let (Some(check), Some(notify)) = (is_prog_fd, notify) else {
-            return -EINVAL;
-        };
-        let entry = if check(v) != 0 {
-            prog_entry(v)
-        } else {
-            match prog_id(v, syscall) {
-                Ok(id) => id,
-                Err(err) => return err,
-            }
-        };
-        store_i32(slot, entry);
-        notify();
-        return 0;
-    }
-    if kind == 1 {
-        return percpu_update(
-            data,
-            stride(value_size),
-            max_entries,
-            slot_count,
-            key,
-            value,
-            value_size as usize,
-            flags,
-            cpu,
-        );
-    }
-    // PLAIN / MAP_OF_MAPS dense byte array. Kernel map-in-map accepts BPF_ANY
-    // only, so a non-zero flag is rejected before the copy for kind 4.
-    if kind == 4 && flags != 0 {
+    let k = read_key(key) as i32;
+    let slot = i32_slot(data, max_entries, k as i64);
+    if slot.is_null() || value.is_null() {
         return -EINVAL;
     }
-    update(data, value_size as usize, max_entries, key, value, flags)
+    let v = value.cast::<i32>().read_unaligned();
+    if kind == 2 {
+        store_i32(slot, v);
+        return 0;
+    }
+    let (Some(check), Some(notify)) = (is_prog_fd, notify) else {
+        return -EINVAL;
+    };
+    let entry = if check(v) != 0 {
+        prog_entry(v)
+    } else {
+        match prog_id(v, syscall) {
+            Ok(id) => id,
+            Err(err) => return err,
+        }
+    };
+    store_i32(slot, entry);
+    notify();
+    0
 }
 pub(crate) unsafe fn delete(
     data: *mut u8,

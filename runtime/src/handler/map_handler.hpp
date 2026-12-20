@@ -131,12 +131,11 @@ struct lpm_trie_storage {
 	mutable robust_shm_recovering_mutex write_lock;
 	lpm_trie_storage(const shm_init_ctx &ctx, uint32_t key_size,
 			 uint32_t value_size, uint32_t max_entries)
-		: pool(ctx.segment_manager())
+		: pool(bpftime_runtime_rs_lpm_required_bytes(
+			       key_size, value_size, max_entries),
+		       ctx.segment_manager())
 	{
-		const size_t need = bpftime_runtime_rs_lpm_required_bytes(
-			key_size, value_size, max_entries);
-		pool.resize(need);
-		bpftime_runtime_rs_lpm_init(pool.data(), need, key_size,
+		bpftime_runtime_rs_lpm_init(pool.data(), pool.size(), key_size,
 					    value_size, max_entries);
 	}
 };
@@ -184,20 +183,16 @@ class bpf_map_handler {
 	char name[BPFTIME_HANDLER_NAME_LEN] = {};
 	bpf_map_handler(int id, const char *name, managed_shared_memory &mem,
 			bpf_map_attr attr)
-		: bpf_map_handler(id, attr.type, attr.key_size, attr.value_size,
-				  attr.max_ents, attr.flags, name, mem)
+		: attr(attr), type(bpf_map_type(attr.type)), id(id)
 	{
-		this->attr = attr;
+		shm_copy_name(this->name, name);
 	}
 	bpf_map_handler(int id, int type, uint32_t key_size,
 			uint32_t value_size, uint32_t max_ents, uint64_t flags,
 			const char *name, managed_shared_memory &mem)
-		: type((bpf_map_type)type), max_entries(max_ents), flags(flags),
-		  key_size(key_size), value_size(value_size)
+		: bpf_map_handler(id, name, mem,
+				  { type, key_size, value_size, max_ents, flags })
 	{
-		SPDLOG_DEBUG("Create map with type {}", type);
-		this->id = id;
-		shm_copy_name(this->name, name);
 	}
 	bpf_map_handler(bpf_map_handler &&other) noexcept
 	{
@@ -211,24 +206,16 @@ class bpf_map_handler {
 		type = other.type;
 		shm_copy_name(name, other.name);
 		id = other.id;
-		map_impl_ptr = std::exchange(other.map_impl_ptr, nullptr);
-		map_refcnt_ptr = std::exchange(other.map_refcnt_ptr, nullptr);
-		max_entries = other.max_entries;
-		flags = other.flags;
-		key_size = other.key_size;
-		value_size = other.value_size;
+		share_map_impl_from(other);
+		other.map_impl_ptr = nullptr;
+		other.map_refcnt_ptr = nullptr;
 		return *this;
 	}
 	~bpf_map_handler()
 	{
-		// since we cannot free here because memory allocator pointer
-		// cannot be held between process, we will free the internal map
-		// in the handler_manager.
-		if (map_impl_ptr) {
-			SPDLOG_CRITICAL(
-				"Map impl of id {} is not freed when the map was being destroyed. This should not happen",
-				id);
-		}
+		// Only handler_manager has the current mapping for teardown.
+		if (map_impl_ptr)
+			SPDLOG_CRITICAL("Map {} destroyed before map_free", id);
 	}
 	// Lookup returns nullptr on miss or error. Backends can report a
 	// negative error through err_out without changing host errno.
@@ -269,21 +256,19 @@ class bpf_map_handler {
 	}
 	void share_map_impl_from(const bpf_map_handler &other)
 	{
+		backend = other.backend;
 		map_impl_ptr = other.map_impl_ptr;
 		map_refcnt_ptr = other.map_refcnt_ptr;
 	}
 	uint32_t shared_map_refcount() const
 	{
-		return map_refcnt_ptr ?
-			       map_refcnt_ptr->load(std::memory_order_acquire) :
-			       1;
+		auto *refs = map_refcnt_ptr.get();
+		return refs ? refs->load(std::memory_order_acquire) : 1;
 	}
 	void inc_map_refcount() const
 	{
-		if (map_refcnt_ptr) {
-			map_refcnt_ptr->fetch_add(1,
-						  std::memory_order_relaxed);
-		}
+		if (map_refcnt_ptr)
+			map_refcnt_ptr->fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// Queue/stack map helper functions for push/pop/peek operations
@@ -308,21 +293,15 @@ class bpf_map_handler {
 	std::shared_ptr<T> retain_impl(managed_shared_memory &memory,
 				       T *ptr) const;
 	mutable shm_offset_ptr<map_refcount_t> map_refcnt_ptr;
-	uint32_t max_entries = 0;
-	uint64_t flags = 0;
-	uint32_t key_size = 0;
-	uint32_t value_size = 0;
+	// Rust selects storage. The public type keeps its kernel ID.
+	bpf_map_type backend = bpf_map_type::BPF_MAP_TYPE_UNSPEC;
+	long remove_elem(const void *key, void *out, bool take, bool syscall) const;
+	long read_elem(void *value, bool pop, bool syscall) const;
 
     public:
-	uint32_t get_key_size() const
-	{
-		return key_size;
-	}
-	uint32_t get_value_size() const;
-	uint32_t get_max_entries() const
-	{
-		return max_entries;
-	}
+	uint32_t get_key_size() const { return attr.key_size; }
+	uint32_t get_value_size() const { return attr.value_size; }
+	uint32_t get_max_entries() const { return attr.max_ents; }
 
 	// Raw SHM implementation for the GPU and kernel-user attach backends.
 	void *get_map_impl_raw() const noexcept

@@ -35,7 +35,7 @@ Paths below are relative to the repository root.
 | `runtime/src/shm/` | Handler slot bookkeeping and ring reservations |
 | `runtime/src/config.rs` | Bootstrap and runtime defaults, bounded environment parsing and validation |
 | `runtime/src/shm/` | SHM atomics and handler-manager slot bookkeeping; home for shared ring/config primitives as they migrate |
-| `runtime/src/map/` | One implementation per data-structure family: `array.rs`, `hash.rs`, `lpm_trie.rs`, `ringbuf.rs`, `perf.rs`, `queue.rs`, `bloom_filter.rs`, `stack_trace.rs` |
+| `runtime/src/map/` | `dispatch.rs` validates creation and selects backing storage. Each family has one implementation in `array.rs`, `hash.rs`, `lpm_trie.rs`, `ringbuf.rs`, `perf.rs`, `queue.rs`, `bloom_filter.rs`, `stack_trace.rs` |
 | `runtime/src/prog/` | BPF helpers and program admission audits |
 | `runtime/src/ffi.rs` | Sole Rust C ABI export surface and C descriptor layouts |
 | `runtime/build.rs` | Scans only `src/ffi.rs` to generate `bpftime_runtime_rs.h` in the build directory via `BPFTIME_RS_HEADER_OUT` |
