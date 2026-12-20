@@ -26,12 +26,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-pub mod array_map;
-pub mod ringbuf_perf;
-pub mod lpm_trie;
-pub mod helpers;
-
-pub mod misc_maps;
-pub mod hash_map;
-pub mod shm_atomic;
-pub mod handler_manager;
+#[rustfmt::skip] mod ffi;
+#[rustfmt::skip] pub(crate) mod map;
+#[rustfmt::skip] pub(crate) mod prog;
+#[rustfmt::skip] pub(crate) mod shm;

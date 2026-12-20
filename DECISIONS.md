@@ -21,6 +21,18 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
   > 每一个 PR 都是必须净减少
 
+- **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
+
+  > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小
+  >
+  > runtime/build.rs 目前只扫了一层 src/*.rs。对外暴露只能暴露高层次的 api，包括控制的 bpf call，以及允许动态注册 map / helper 的机制。map 细节没必要暴露，你觉得呢
+  >
+  > 对的。
+
+  - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `queue`, `bloom_filter`, `stack_trace`, `ringbuf`, `perf`), and `prog/`; new structures go in their family module.
+  - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
+  - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
+
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
   > 立刻马上删掉 cpp runtime里面的东西
