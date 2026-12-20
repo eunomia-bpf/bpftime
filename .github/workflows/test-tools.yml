@@ -10,6 +10,7 @@ on:
       - "attach/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -24,6 +25,7 @@ on:
       - "attach/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "tools/**"
       - "vm/**"
       - "cmake/**"
@@ -63,27 +65,17 @@ jobs:
       image: "manjusakalza/bpftime-base-image:${{matrix.container}}"
       options: --privileged
     steps:
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Ensure curl
+        run: if ! command -v curl >/dev/null; then if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates; else dnf install -y curl; fi; fi
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

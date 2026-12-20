@@ -17,6 +17,7 @@
 
 #include "base_attach_impl.hpp"
 #include "bpftime_pt_regs.hpp"
+#include "uprobe_attach_types.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,33 +33,11 @@ namespace attach
 {
 namespace trap
 {
-// Attach type ids. They are the same numbers the frida backend uses, so the
-// runtime can route a link to either backend transparently.
-constexpr int ATTACH_UPROBE = 6;
-constexpr int ATTACH_URETPROBE = 7;
-constexpr int ATTACH_UPROBE_OVERRIDE = 1008;
-constexpr int ATTACH_UREPLACE = 1009;
+// Attach type ids, callback signatures and variant tags are shared with the
+// other uprobe backends in uprobe_attach_types.hpp.
 
-constexpr int ATTACH_UPROBE_INDEX = 0;
-constexpr int ATTACH_URETPROBE_INDEX = 1;
-constexpr int ATTACH_UPROBE_OVERRIDE_INDEX = 2;
-
-using uprobe_callback = std::function<void(const pt_regs &regs)>;
-using uretprobe_callback = std::function<void(const pt_regs &regs)>;
-using uprobe_override_callback = std::function<void(const pt_regs &regs)>;
-using callback_variant = std::variant<uprobe_callback, uretprobe_callback,
-				      uprobe_override_callback>;
 using attach_iterate_callback =
 	std::function<void(int id, const void *addr, int ty)>;
-
-struct ebpf_callback_args {
-	ebpf_run_callback ebpf_cb;
-	int attach_type;
-};
-
-using attach_entry_callback = std::variant<callback_variant, ebpf_callback_args>;
-
-int from_cb_idx_to_attach_type(int idx);
 
 // Check whether a probe can be placed at `func_addr`. Returns a diagnostic
 // message when the first instruction cannot be relocated, std::nullopt when
@@ -112,7 +91,7 @@ class trap_attach_impl final : public base_attach_impl {
 	}
 
     private:
-	int attach_at(void *func_addr, attach_entry_callback &&cb);
+	int attach_at(void *func_addr, uprobe_attach_entry_callback &&cb);
 	// id -> function address / attach type of entries owned by this
 	// instance. The entries themselves live in the shared engine.
 	struct owned_entry {

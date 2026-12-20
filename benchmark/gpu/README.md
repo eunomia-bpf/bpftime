@@ -54,7 +54,7 @@ This will build:
 BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
   benchmark/gpu/micro/cuda_probe
 # in another terminal
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so \
   benchmark/gpu/workload/vec_add
 ```
 

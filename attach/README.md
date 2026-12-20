@@ -20,6 +20,7 @@ attach/
 ├── syscall_trace_attach_impl/  # System call tracing (Frida trampoline events)
 ├── trap_uprobe_attach_impl/    # Breakpoint + SIGTRAP based uprobe backend
 ├── nv_attach_impl/             # CUDA/GPU kernel instrumentation
+├── perf_event_attach_impl/     # Software perf_event sampling (Frida/Capstone-free), linked by syscall-server
 ├── simple_attach_impl/         # Simplified attach wrapper
 └── text_segment_transformer/   # Frida/libc binary rewriting only (no seccomp)
 ```
@@ -34,11 +35,15 @@ mutually exclusive (selected at runtime):
   `syscall-server/` (see `seccomp_notifier.cpp` and
   `seccomp_tracer.hpp`). Gated by `BPFTIME_GO_SECCOMP`, it installs a kernel
   seccomp user-notification filter that also catches runtimes (e.g. Go) which
-  issue raw syscall instructions and bypass libc, using its own
-  frida-independent raw syscall helper.
+  issue raw syscall instructions and bypass libc. Its raw syscall helper lives
+  in the Frida/Capstone-free `perf_event_attach_impl` backend
+  (`raw_syscall.hpp`), which `syscall-server/` links.
 
 The syscall server (`syscall-server/`) owns this seccomp hook and uses
-the same tracer for its no-agent rootless path.
+the same tracer for its no-agent rootless path. The software perf-event
+sampler draining PERF_TYPE_SOFTWARE rings from the server epoll loop also
+lives in `perf_event_attach_impl/`; it starts no thread and links neither
+Frida nor Capstone.
 
 ## Base Interface
 
@@ -159,7 +164,7 @@ struct attach_private_data {
 ```
 
 Examples:
-- `frida_attach_private_data`: Function address, offset, module info
+- `uprobe_attach_private_data`: Function address, offset, module info (shared by all uprobe backends)
 - `syscall_trace_private_data`: Syscall number, entry/exit flag
 - `nv_attach_private_data`: Kernel name, attach type
 

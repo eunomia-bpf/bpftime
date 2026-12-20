@@ -15,6 +15,49 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
+
+  > 把 cpp 都删掉
+  > 重写了也得删掉
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+- **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
+
+  > rust 重写也不应该膨胀吧
+  >
+  > runtime/check_symbols.py？？？？不应该用编译 flag？删掉类似的脚本。
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - **Strict net-negative slice**: the five fixed-slot userspace array maps (`ARRAY`, `PERCPU_ARRAY`, `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `ARRAY_OF_MAPS`) collapse onto one `#![no_std]`, no-`alloc` Rust module behind the existing unified `array_map_impl`; the standalone `flat_array_table.hpp` is deleted and the C++ facade only keeps kind dispatch, prog-fd encoding and the kernel syscall path, so total changed lines are strictly net-negative with every safety and UAPI-errno comment retained.
+  - **Header generated at build time, never checked in**: `runtime/build.rs` scans the `#[no_mangle] pub extern "C" fn` signatures with offline `std` only and writes `bpftime_runtime_rs.h` into the CMake build directory (`$BPFTIME_RS_HEADER_OUT`), so the ABI header is always in sync with the Rust signatures and adds zero hand-written header files to git.
+  - **Compiler flags replace symbol scripts**: `#![no_std]`, no `extern crate alloc`, `panic = "abort"` in both Cargo profiles and the crate `#[panic_handler]` natively forbid panics, unwinding and heap allocation; no Python symbol-checking script is added, and later Rust slices follow the same compiler-native gate.
+
+- **2026-12-19: delete the Python `nm` symbol-gate scanner and narrow mechanical build-time enforcement of the core-object redline to native compiler flags (an explicit, non-equivalent contract)**
+
+  > runtime/check_symbols.py？？？？不应该用编译 flag？删掉类似的脚本。
+
+  - **What is removed**: the only symbol scanner present in the tree, `cmake/check_symbol_gate.py` (an `nm -u` post-link scan over built ELF objects) and its root `bpftime_symbol_gate` CMake custom target, are deleted; no replacement symbol-scraping script is added. The gate was guarded by `CMAKE_SYSTEM_NAME STREQUAL "Linux"`, so it only ever ran on ELF and never covered macOS/Mach-O builds.
+  - **Narrowed mechanical contract, not coverage-equivalent**: native flags now enforce only the exception-syntax part of the redline. `-fno-exceptions` makes `throw`/`try`/`catch` a hard compile error on the five flagged core objects (so `__cxa_throw` cannot be emitted), extending the existing per-translation-unit property already used in `runtime/`, `syscall-server/`, and `perf_event_attach_impl/` (#1315) to the two frida objects `frida_attach_entry.cpp` and `frida_register_conversion.cpp`; spdlog already builds with `SPDLOG_NO_EXCEPTIONS`. Clang's `-Werror=exit-time-destructors` additionally rejects static destructors that emit `__cxa_atexit`, but that diagnostic is Clang-only and is not enforced when building with GCC.
+  - **Symbols no longer gated by any compiler flag**: `-fno-exceptions` does not reject direct `malloc`/`calloc`/`realloc`/`free`, allocation through `new` (`_Znwm`/`_Znam`), `abort`, or `__assert_fail`, all of which the deleted `nm` scanner did check. Per the maintainer's directive these stay enforced only as the documented code-review redlines (#1280, #1281, #1282 and `runtime/AGENTS.md`), not by a build-time mechanism; this is an explicit narrowing of the contract, not a like-for-like replacement.
+  - **`platform_utils.cpp` loses its scan and cannot take the flag yet**: it includes `bpftime_shm_internal.hpp`, whose Boost.Interprocess headers carry unconditional inline `try/catch` that GCC and Clang reject under `-fno-exceptions`, so it keeps default exception handling until the tracked Boost.Interprocess removal (#1280) breaks that include chain, after which adding it to the per-translation-unit source list is a one-line change. All its functions are already `noexcept`, so object behavior is unchanged, and the deferral is intentional rather than an oversight.
+  - **Native allocator enforcement and scope**: the pure-Rust `runtime/` crate introduced by #1461 is the first slice; as the rest of `runtime/` migrates into that crate, allocation and abort become compiler-unrepresentable through `#![no_std]` with no `extern crate alloc` plus `panic = "abort"` (already active in its Cargo profiles). Until the remaining C++ objects complete that migration, their allocator/abort discipline remains a review-only rule. This entry changes build flags and documentation only — no production source, CMake option, or CI workflow is added.
+
+- **2026-12-19: move `runtime/fuzz/` into the existing `tools/fuzz/` directory so `runtime/` stays a pure Rust crate** (reuses an existing top-level directory; no new top-level entry is introduced, per the 2026-12-15 directory-layout rule (#1233)).
+
+  > 合并去重为单个 runtime/core_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
+
+  - **Move, not rewrite**: `git mv runtime/fuzz tools/fuzz` relocates `CMakeLists.txt`, `README.md`, and `map_ops_fuzzer.cpp` with rename history; the harness source, sanitizer flags, and the `[fuzz]` replay test in `runtime/unit-test/` are unchanged. The unit-test source reference becomes `../../tools/fuzz/map_ops_fuzzer.cpp`.
+  - **CMake boundary**: `tools/CMakeLists.txt` descends into `tools/fuzz/` only under `BPFTIME_ENABLE_FUZZING`; the root and `runtime/CMakeLists.txt` no longer reference a fuzz subdirectory. Because `BPFTIME_RUNTIME_INCLUDE` is scoped to `runtime/CMakeLists.txt`, the moved target includes `${CMAKE_SOURCE_DIR}/runtime/include` and `${CMAKE_SOURCE_DIR}/runtime/src` directly.
+  - **Existing directory, no layout exception**: the harness moves into the existing `tools/` tree instead of creating a top-level `fuzz/` directory, staying within #1233; the top-level `README.md` is untouched. Builds without `BPFTIME_ENABLE_FUZZING` never configure the directory, so default build behavior is unchanged.
+
+- **2026-12-19: replace shared-memory Boost handler strings with fixed inline `char[N]` plus one bounded long-name spill pool** (#1403).
+
+  > 按这个看看要不要重做或者新的 PR? 总之替换掉 boost, 不要复杂的数据结构
+
+  - **Flat fixed layout, no custom container**: every handler name is an inline fixed `char[N]` in the existing shared-memory structs (map/program 40, uprobe module 160, kprobe function and attach argument 128 bytes). No `std::string`, Boost string, pointer, or allocator remains in a name field. The per-slot size follows target alignment (216 bytes on x86_64, 224 on arm64); an architecture-neutral `static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <= 2 MiB)` keeps the default 6144-slot table inside the smallest 2 MiB segment on every target.
+  - **Bounded spill pool and lock-free reuse contract**: names from 128 to 2047 bytes use one preallocated flat array of 32 cells of 2048 bytes in the handler manager, referenced only by an integer `long_name_idx`; no pointer, heap container, lock, or syscall. Each cell has one `uint32_t` state accessed only through the portable `__atomic` builtins, one identical contract for writers and readers (a compare-and-swap with acquire-release on winning the claim and relaxed order on contention, release stores, and an acquire load, so the same code builds with both GCC and libc++): `0` free, `1` claimed, `2` ready. A writer claims a free cell with that compare-and-swap, fills it, then publishes `2` with release; readers acquire-load and accept only `2`, so a partial write is never observed. A writer killed while filling leaves the cell at `1`, costing one cell rather than serving stale contents. The owning handler returns the cell to `0` on destruction and the cell is claimable again; each successful store pairs with exactly one release. A name past its inline capacity or the 2048-byte cell returns `-ENAMETOOLONG` at the handler creation path instead of being truncated, with no partial handler or claimed cell left behind.
+
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
   > 我就是maintainer，你可以直接让我决定
@@ -22,6 +65,27 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Maintainer's choice**: selected the option "Restore once at the edge (Recommended)" when asked how to fix syscall trace leaking `errno` from BPF helpers into the host after #1363.
   - **One exception, one place**: `syscall_trace_attach_impl::dispatch_syscall()` reads `errno` once, after deciding that callbacks will run, and writes it back on each return that follows the callbacks. The no-callback fast path is unchanged. Everything else in `runtime/` and `attach/` keeps the #1355 ban: no other save/restore guard, and helpers still return negative error codes without writing `errno` themselves.
   - **Why this edge needs it**: helpers reach libc wrappers that write the thread's `errno` (for example `syscall(SYS_process_vm_readv, ...)` in `bpf_probe_read*`, which sets `EFAULT` on a bad pointer), and a successful host syscall never rewrites `errno`, so the host would see the helper's value. Frida/Gum already preserves the system error around its listeners, and the trap backend admits no helper that touches `errno`, so neither needs a restore.
+
+- **2026-12-19: move the software perf-event sampler out of `syscall-server/` into the Frida/Capstone-free `attach/perf_event_attach_impl/` backend** (#1396).
+
+  > 1396 是不是放在 attach 里面，包括 perf event 是不是也要在 attch 你们单独一个文件夹但是链接到 syscall server
+  >
+  > 我们要是讨论过的架构你还没做的得做掉，不允许排队或者拖延，通知所有人，现在就来 pr
+  >
+  > 代码量也要继续压缩
+
+  - **Directory move, no new option or flag**: `syscall-server/perf_event_sampler.hpp` moves to `attach/perf_event_attach_impl/include/` as a header-only backend depending only on `runtime` / `base_attach_impl` plus POSIX/Linux headers, with no new CMake option and no Frida/Capstone link. `syscall-server` reaches it only through the `bpftime_perf_event_attach_impl` link target with bare-name includes, so the configure-time architecture guard stays green.
+  - **Raw syscall primitive moves with it**: `seccomp_raw_syscall.{hpp,cpp}` becomes `raw_syscall.{hpp,cpp}` in the same backend as `bpftime::raw_syscall` (the `seccomp` nesting is dropped); the notifier, map_files resolver and runtime tests share the single definition, and standalone test harnesses keep their local seam. All sampling bounds, checks and behavior are preserved while boilerplate and comments are trimmed.
+
+- **2026-12-19: unify the duplicated userspace array/hash map classes onto one generic implementation per family** (#1450).
+
+  > 是不是现在 runtime 里面一个数据结构好多套实现。
+  >
+  > 所有都必须大砍，核心保持一套通用的。
+
+  - **One generic implementation per userspace map family**: the nine per-variant files (`per_cpu_array_map`, `per_cpu_hash_map`, `perf_event_array_map`, `prog_array`, `map_in_maps`) fold into the existing `array_map_impl`, selected by an `array_map_kind` tag (plain / per-CPU / perf-event / prog-array / map-of-maps), and `basic_hash_map_impl<Lru>`, which gains a per-CPU constructor alongside its plain one. This continues the 2026-12-19 #1437 rule that every core data-structure family keeps one generic implementation and no parallel per-variant classes come back.
+  - **Shared-memory ABI contract — matching server/agent builds and a fresh segment**: the per-map data buffers keep their exact byte layout — the same preallocated `bytes_vec` sizing, the same 8-byte-rounded per-CPU stride and vCPU slot count, and the same preallocated `hash_table` slot pool — so map contents are interpreted identically. What changes is the C++ wrapper object the segment manager allocates around each buffer, because the unified classes carry the kind / ncpu / slot-count fields, so a segment must be created and opened by matching syscall-server and agent builds; a process never reinterprets a segment written by an older build. On startup the syscall server removes a stale segment that has no alive agent (`SHM_REMOVE_AND_CREATE` removes it unconditionally), so an upgraded pair starts from a fresh segment. This is the same matching-build / fresh-segment boundary accepted for the #1272 layout change; no cross-version open-old-segment behavior is promised or added, and no open-time compatibility guard is enforced for it. Rollout ordering relative to the handler-name fingerprint in #1382 stays independent: this change keeps the existing handler name and the fresh-segment boundary, while #1382 separately versions that name, so either may land first without a process ever opening an older build's segment. The no_std Rust userspace array rewrite in #1461 replaces this single generic C++ array family instead of running alongside a second per-variant C++ array implementation, so the two efforts do not keep overlapping C++ replacements.
+  - **No new mechanism**: no lock, lock callsite, heap container, SHM allocation class, CMake option, environment variable or syscall is added; `robust_shm_mutex.hpp` is untouched and every unified map keeps `should_lock = false` lock-free lookups. The plain `BPF_MAP_TYPE_ARRAY` lookup keeps its frame-free leaf fast path, and the rare fd-backed/per-CPU kinds move to a `noinline` slow path.
 
 - **2026-12-19: decouple frida and the concrete VM backends from the core `runtime` link line** (#1422).
 
@@ -73,6 +137,24 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Keep the complete 212-entry Linux UAPI `enum bpf_func_id` table in `runtime/src/bpf_helper.cpp` intact rather than pruning it down to currently referenced helper IDs (helper implementation tracking lives in #1244). Preserve the inline comment directly above `enum bpf_func_id` stating that entries must not be deleted so future cleanup passes do not trim it again.
 
+- **2026-12-18: move `/dev/null` handle fd reservation out of `runtime/` into `syscall-server/`** (#1391).
+
+  > 要不要合并并且移动到 syscall server
+  >
+  > 立刻做
+
+  - **Clean layer boundary and two handle fd hooks**: `runtime/` never opens an OS descriptor for BPF handles and keeps no per-slot registry. It exposes two plain function-pointer hooks, `set_handle_fd_reserve_hook()` and `set_handle_fd_release_hook()`, both null in standalone `libruntime` processes. Standalone calls with `fd == -1` reserve a pure shared-memory slot via `bpftime_shm::allocate_unused_slot()`, high end downward and never 0..2, without touching the OS descriptor table; standalone creation is single-threaded by contract.
+  - **The syscall server owns every real reservation**: when a `syscall_context` is alive it installs both hooks at construction and detaches them in its destructor. The reserve hook is `syscall_context::reserve_handle_fd(min_fd)`, which opens a cloexec `/dev/null` descriptor through raw un-interposed syscalls (`orig_openat_fn`, `orig_syscall_fn`, `orig_close_fn`) and raises it to the reservation floor with `F_DUPFD_CLOEXEC`; the release hook is `orig_close_fn()`. Every handle created in the process — maps, programs, links, perf events and standalone/local epolls — therefore keeps a real open kernel descriptor on its slot number from creation until `bpftime_close()`. Because the slot number is occupied in the kernel fd table for the handle's whole lifetime, automatic descriptor allocation (`open(2)`/`openat(2)`, `socket(2)`, `pipe(2)`, `dup(2)`, `fcntl(F_DUPFD)`/`F_DUPFD_CLOEXEC`) can never return that number, so neither the host-closes-first nor the bpftime-closes-first collision can occur through automatic allocation, matching normal Linux BPF fd behavior. An explicit `dup2(2)`/`dup3(2)` replacement onto an already-open number, or a raw syscall that bypasses the syscall server, follows normal OS fd replacement semantics rather than adding an fd-tracking state machine. A slot another process still occupies in the shared handler table is skipped by raising the reservation floor and retrying.
+  - **Single reservation entry point and simple close/dup paths**: all explicit syscall-server reservations go through `reserve_handle_fd()` and `with_reserved_fd()`, which closes the descriptor on any creation failure; a failed standalone allocation releases its slot through the same release hook. `handle_close()` calls `bpftime_close()` for owned slots (the release hook closes the backing descriptor) and only reaches `orig_close_fn()` for plain host descriptors. The fd-free bitset, its occupancy/claim/release hooks, the `dup3` `EBUSY` workaround and the `F_DUPFD` fd-free skip loop are all deleted; `handle_fcntl()` only emulates map dups and otherwise passes through, matching the pre-refactor reservation guarantee.
+- **2026-12-19: move GPU-only maps and the CUDA attach context out of the runtime into the NVIDIA attach backend** (follow-up to #1357).
+
+  > GPU 专属代码（最该拆，19 文件、约 3,000 行）... 立刻拆分, 之前不是说了怎么拆分吗? 放进 atatch 对应的
+
+  - **Single-repository directory move, no new option**: the GPU-only translation units move by full `git mv` from `runtime/src/attach`, `runtime/src/bpf_map/gpu`, `runtime/src/bpf_map/gpu_kernel_shared`, and `runtime/unit-test/cuda` into `attach/nv_attach_impl/` (plus its `bpf_map/`, `gpu_kernel_shared/`, and `test/` subdirectories). After #1432 the four legacy GPU array map pairs land as the unified `nv_gpu_array_map.{hpp,cpp}`. No CMake option, environment variable, or configuration flag is added; `runtime` links `bpftime_nv_attach_impl` only under the pre-existing `BPFTIME_ENABLE_CUDA_ATTACH` gate, and CPU-only builds compile zero CUDA or GPU-map source.
+  - **Direct weak linker hooks, no callback registry or wrapper layer**: the runtime no longer names any CUDA type and holds no GPU callback table, registry struct, or registration constructor. `runtime/include/bpftime_gpu_hooks.hpp` declares plain C-linkage hook functions (attach state, watcher, shared-memory device registration, ringbuf drain, and the seven GPU map lifecycle/elem operations over scalar and opaque-pointer arguments only). The runtime defines weak fallback symbols (null/no-op/`-EOPNOTSUPP`) so a CPU-only process links without the backend; `attach/nv_attach_impl` supplies the strong definitions, which the static linker selects because the backend is pulled in whole-archive under `BPFTIME_ENABLE_CUDA_ATTACH`. Weak definitions are honoured by both ELF and Mach-O. The seven GPU map types reach their implementation in `map_init()`/elem dispatch through a direct `is_gpu_map_type` switch to these hooks, independent of the third-party `BPFTIME_ALLOW_EXTERNAL_MAPS` opt-in, which still gates only `bpftime_register_map_ops` external extensions; per-thread value size reads the constructed count through `bpftime_gpu_map_thread_count`, falling back to the map attribute in CPU-only builds. The per-process mailbox, watcher thread, and device registration stay in the backend behind opaque `void *` state.
+  - **ROCm path unchanged**: the ROCm attach backend is self-contained and never called the moved CUDA-only `create_map_basic_info`; it keeps populating its own CPU ARRAY/HASH `rocm_map_binding`, so the ROCm build loses no symbol.
+  - **Behavior preserved, build wiring moved with the sources**: map implementations, shared-memory storage, the `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the GPU ringbuf thread-count clamp retry (still catching `boost::interprocess::bad_alloc`) are preserved. Under the #1303/#1315 `-fno-exceptions` rollout (tracked in #1315), exactly the seven Boost.Interprocess-dependent moved translation units listed in `NV_GPU_TUS` keep a per-source `-fexceptions` option because Boost 1.74 inline `interprocess_exception` constructors contain `try/catch` (eleven TUs carried the option before the #1432 array-map unification collapsed the four legacy array pairs into `nv_gpu_array_map.{hpp,cpp}`); the target-wide flag is unchanged and every other TU stays `-fno-exceptions`. The moved target keeps the same libbpf uapi include directories and `libbpf`/`elf`/`z` link libraries, and puts `vm/compat/include` first so its `ebpf_inst.h` shim (no `BPF_REG_*` enum) wins over `vm/llvm-jit/src/ebpf_inst.h`, matching the runtime include order.
+
 - **2026-12-18: remove the `BPFTIME_ENABLE_MPK` write-window guard** (#1370).
 
   > https://github.com/eunomia-bpf/bpftime/pull/1370 确认一处
@@ -96,6 +178,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Single-repository top-level move**: `runtime/syscall-server/` moves to top-level `syscall-server/` (full `git mv` rename history) inside the same repository; no separate repository is created. The build target name `bpftime-syscall-server`, the output `libbpftime-syscall-server.so`, and the install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/syscall-server/` to `build/syscall-server/`.
   - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(syscall-server)` under the existing unconditional build flow (the previous `runtime/CMakeLists.txt` inclusion had no platform/option gate), and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added, per "不需要新增 flag". Relative include paths and the existing architecture guard are adjusted for the new directory depth only.
   - **Boundary preserved, zero hot-path change**: the fake kernel still links the `runtime` target in one direction only; `runtime/src/`, `runtime/include/`, and `runtime/agent/` gain no back-references into `syscall-server/`, and no runtime/agent source or hot-path code changes — only build wiring, build-tree path strings (CLI, workflows, scripts, examples), and documentation paths.
+
+- **2026-12-18: move `agent/` out of `runtime/` to a top-level directory inside the same repository, symmetric with top-level `syscall-server/`, with no new flags** (#1409).
+
+  > runtime/agent/（1,253 行）：与顶层 syscall-server/ 对称升到顶层 agent/，这样 runtime/ 就只剩下两端共用的共享内存 + 纯用户态 map + helper + handler 极简底座。立刻做.
+
+  - **Exception to the 2026-12-15 no-new-top-level-directories decision** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)): this move creates the top-level `agent/` directory, which that entry otherwise forbids. The maintainer's verbatim instruction quoted above directs exactly this relocation ("…与顶层 syscall-server/ 对称升到顶层 agent/…立刻做."), so it is a specific, maintainer-directed exception to the 2026-12-15 rule, on the same basis as the earlier top-level `syscall-server/` move (#1357). The general prohibition still stands for every other new top-level file or directory; this entry does not reverse it.
+  - **Single-repository top-level move, exact `syscall-server/` convention**: `runtime/agent/` moves to top-level `agent/` via `git mv` (full rename history) inside the same repository, mirroring the earlier `runtime/syscall-server/` move. The build target name `bpftime-agent`, the output `libbpftime-agent.so`, the exported-symbol version script, and the `~/.bpftime` install destination stay byte-for-byte compatible — only the build-tree directory changes from `build/runtime/agent/` to `build/agent/`.
+  - **No new flags or knobs**: the root `CMakeLists.txt` includes `add_subdirectory(agent)` under the existing unconditional build flow, and `runtime/CMakeLists.txt` no longer includes it. No CMake option, environment variable, or configuration flag is added. Relative include directories are adjusted for the new depth only (`../runtime/include`, `../third_party/`).
+  - **Boundary preserved, zero hot-path change**: `agent/agent.cpp`, `process_filter.hpp`, and `agent.version` are byte-identical pure renames; the agent still links the `runtime` target in one direction and gains no new dependency. Only build wiring, build-tree path strings (CLI lookup, workflows, scripts, benchmark/example configs), workflow path filters (`agent/**` listed next to `syscall-server/**`), and documentation paths change; `runtime/` now holds only the shared-memory, userspace map, helper, and handler base used by both the agent and the syscall server.
 
 - **2026-12-18: no new CI workflow files without maintainer approval; example checks stay in `test-examples.yml` and kernel compatibility tests stay in one workflow** (#1334).
 
@@ -251,6 +342,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - General BPF ISA, verifier, map semantics, helper behavior, and baseline performance belong in upstream suites (`linux/tools/testing/selftests/bpf` — `verifier` and `test_maps`/`prog_tests`, `bpf_conformance`, unmodified `bcc/libbpf-tools`, and `microsoft/bpf_performance`) rather than duplicating them in `runtime/unit-test/`.
   - Self-written Catch2 unit tests in `runtime/unit-test/` are reserved strictly for `bpftime`-specific userspace behavior that upstream kernel tests cannot cover (shared-memory layout/recovery, `LD_PRELOAD` / zero-alloc hot-path redlines, dead-owner recovery, cross-process races, Frida/trap attach mechanics) and must stay short and lean.
+
+- **2026-12-19: remove generic userspace map Catch2 tests that duplicate upstream kernel selftests, keeping only bpftime-specific userspace boundaries** (executes the 2026-12-16 kernel-selftest delegation above).
+
+  > runtime 的 unit test 也必须整理, 要么是 rust 的必要测试, 要么尽可能用内核测试替代, 要么移动出去.
+  >
+  > 每一个 PR 都是必须净减少
+
+  - Generic queue, stack, and hash CRUD duplicates are deleted in favor of the gating Linux v6.6 `test_maps` checks. `bloom_filter_map` and the hash large/stress/parallel cases are currently xfail in the upstream manifest, so retain compact local Bloom contract/distribution checks, large-key hash capacity and churn, and concurrent insert/read/delete coverage until their upstream replacements are gating.
+  - Coverage that the kernel cannot reach is retained, not deleted: the hash-table dead-owner/SIGKILL stripe-recovery case moves verbatim into `test_hash_table_concurrent.cpp`, alongside the existing lock-free concurrency and all other bpftime-specific userspace tests (shared-memory layout and recovery, helper-vs-syscall origin, fork/cache reset, zero-allocation, errno preservation, ring buffer, and attach mechanics).
 
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**
 

@@ -12,6 +12,7 @@ on:
       - "example/tracing/bpftrace/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -27,6 +28,7 @@ on:
       - "example/tracing/bpftrace/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -86,28 +88,15 @@ jobs:
         with:
           variant: ubuntu-2204
 
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: dtolnay/rust-toolchain@stable
       - name: System setup for build
         shell: bash
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends libelf-dev libssl-dev
+          apt-get install -y --no-install-recommends libelf-dev libssl-dev curl ca-certificates
           mkdir -p logs build
-
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime (default, SPDLOG_LEVEL_INFO via RelWithDebInfo)
         shell: bash
         run: |
@@ -152,10 +141,10 @@ jobs:
           fi
           for d in $BUILD_DIRS; do
             echo "== $d =="
-            ls -la "$d"/runtime/agent/
+            ls -la "$d"/agent/
             ls -la "$d"/syscall-server/
             ls -la "$d"/attach/text_segment_transformer/ || echo "Text segment transformer directory not found"
-            test -f "$d/runtime/agent/libbpftime-agent.so"
+            test -f "$d/agent/libbpftime-agent.so"
             test -f "$d/syscall-server/libbpftime-syscall-server.so"
           done
 
@@ -225,7 +214,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="build/agent/libbpftime-agent.so"
           SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
@@ -493,7 +482,7 @@ jobs:
           set -euo pipefail
           test -f example/malloc/malloc && test -f example/malloc/victim
           chmod +x example/malloc/malloc example/malloc/victim
-          AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="build/agent/libbpftime-agent.so"
           SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
@@ -798,7 +787,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          AGENT_LIB="$BUILD_DIR/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="$BUILD_DIR/agent/libbpftime-agent.so"
           SERVER_LIB="$BUILD_DIR/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="$BUILD_DIR/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"

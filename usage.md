@@ -131,7 +131,7 @@ LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/mall
 Start the target program to trace:
 
 ```sh
-LD_PRELOAD=build/runtime/agent/libbpftime-agent.so example/malloc/victim
+LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
 ```
 
 ## Configurations for runtime
@@ -221,6 +221,14 @@ BPFTIME_SHM_MEMORY_MB=1024 LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so ex
 
 The shared memory also contains the handler table. Its capacity can be set with `BPFTIME_MAX_FD_COUNT` (the default is 6144), and larger values require more shared memory before any maps or perf buffers are allocated. If startup reports insufficient shared memory, increase `BPFTIME_SHM_MEMORY_MB` or reduce `BPFTIME_MAX_FD_COUNT`. Allocation failures while creating a perf buffer are reported to the caller as `ENOMEM`.
 
+Handler names use fixed inline shared-memory buffers instead of heap-backed
+strings: map and program names hold up to 39 bytes, uprobe module paths up to
+159 bytes, and kprobe function names and custom attach arguments up to 127
+bytes. A longer kprobe name or attach argument, such as a mangled C++ kernel
+symbol, spills into a preallocated shared pool of 32 slots of 2047 bytes each,
+so long symbols keep attaching across processes. Names past their hard limit
+return `ENAMETOOLONG` rather than being truncated.
+
 ### Use fuzzy stack unwinding
 
 User stack collection uses Frida's accurate backtracer by default. For stripped
@@ -280,8 +288,8 @@ Syscall server (loader):
 | `BPFTIME_NOT_LOAD_PATTERN` | `syscall_context.cpp` | With `BPFTIME_RUN_WITH_KERNEL`, programs whose name fully matches this regular expression are replaced by a trivial program in the kernel, so the kernel verifier does not reject them; they still run in userspace. |
 | `BPFTIME_KALLSYMS_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/proc/kallsyms`. |
 | `BPFTIME_BTF_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/sys/kernel/btf/vmlinux`. |
-| `BPFTIME_PERF_STACK_BYTES` | `perf_event_sampler.hpp` | User stack bytes per software perf-event sample, 1024–65528. Default 8192. |
-| `BPFTIME_PERF_RING_PAGES` | `perf_event_sampler.hpp` | Data pages per thread of the software perf-event ring, up to 1024. Default 16. |
+| `BPFTIME_PERF_STACK_BYTES` | `attach/perf_event_attach_impl/include/perf_event_sampler.hpp` | User stack bytes per software perf-event sample, 1024–65528. Default 8192. |
+| `BPFTIME_PERF_RING_PAGES` | `attach/perf_event_attach_impl/include/perf_event_sampler.hpp` | Data pages per thread of the software perf-event ring, up to 1024. Default 16. |
 | `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` | `syscall_context.cpp` | With `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET`, the address that system-analysis requests read as the thread base (x86_64). |
 | `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` | `syscall_context.cpp` | `pt_regs` offset for userspace `sys_enter` emulation; `0` disables the emulation. |
 

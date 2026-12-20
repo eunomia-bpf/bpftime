@@ -6,6 +6,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         binutils-dev libyaml-cpp-dev gcc g++ ca-certificates curl \
         clang-16 llvm-16 llvm-16-dev
 
+# Panic-free no_std Rust runtime core (zero external crates, offline build).
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+        sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH="/root/.cargo/bin:${PATH}"
+
 COPY . .
 
 RUN git submodule update --init --recursive

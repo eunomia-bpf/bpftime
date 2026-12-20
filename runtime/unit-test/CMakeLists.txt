@@ -33,15 +33,11 @@ set(TEST_SOURCES
     maps/test_per_cpu_hash.cpp
     maps/test_shm_hash_maps.cpp
     maps/test_external_map_ops.cpp
-    maps/test_bpftime_hash_map.cpp
     maps/test_fix_hash_map.cpp
-    maps/test_bpftime_hash_map_concurrent.cpp
-    maps/test_map_in_map_bounds.cpp
-    maps/kernel_unit_tests.cpp
-    maps/test_stack_trace_map.cpp
-    maps/test_queue_map.cpp
-    maps/test_stack_map.cpp
     maps/test_bloom_filter_map.cpp
+    maps/test_hash_table_concurrent.cpp
+    maps/test_map_in_map_bounds.cpp
+    maps/test_stack_trace_map.cpp
     maps/test_ringbuf_map.cpp
     maps/test_ringbuf_reserve.cpp
     maps/test_lpm_trie_inline_value.cpp
@@ -56,11 +52,10 @@ set(TEST_SOURCES
     maps/test_array_map_lifetime.cpp
     maps/test_map_ops_fuzzer_replay.cpp
     # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
-    ../fuzz/map_ops_fuzzer.cpp
+    ../../tools/fuzz/map_ops_fuzzer.cpp
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
-    test_rust_helpers.cpp
     test_process_filter.cpp
     test_agent_dlopen_uprobe.cpp
     test_cpu_execution.cpp
@@ -88,7 +83,6 @@ set(TEST_SOURCES
     test_robust_shm_mutex.cpp
 
     attach_with_ebpf/test_attach_uprobe_with_ebpf_trap.cpp
-    attach_with_ebpf/test_helpers.cpp
     attach_with_ebpf/test_ufunc_register.cpp
 
     tailcall/test_user_to_kernel_tailcall.cpp
@@ -108,9 +102,6 @@ if(BPFTIME_ENABLE_FRIDA)
     )
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    list(APPEND TEST_SOURCES cuda/test_cuda_compile.cpp)
-endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
 # Keep constructor-based VM registration, as the injected agent does. Merely
@@ -129,10 +120,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(bpftime_runtime_tests PRIVATE
         ../../syscall-server/syscall_server_utils.cpp
         ../../syscall-server/syscall_context.cpp
-        ../../syscall-server/rootless_map_files.cpp
-        ../../syscall-server/seccomp_raw_syscall.cpp)
+        ../../syscall-server/rootless_map_files.cpp)
     target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl ${CMAKE_DL_LIBS})
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         target_sources(bpftime_runtime_tests PRIVATE
@@ -271,19 +261,13 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
     target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-    include(../../cmake/cuda.cmake)
-    find_cuda()
-    target_include_directories(bpftime_runtime_tests PRIVATE ${CUDA_INCLUDE_PATH})
-    target_link_directories(bpftime_runtime_tests PRIVATE ${CUDA_LIBRARY_PATH})
-
-endif()
-
+# CUDA include paths and libraries arrive transitively through the runtime's
+# link to bpftime_nv_attach_impl.
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov)
 else()
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain ${CUDA_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
 endif()
 
 if(${ENABLE_EBPF_VERIFIER})
@@ -331,7 +315,6 @@ set(used_ebpf_programs
     uprobe_trap
     replace
     filter
-    helpers
     ufunc
 )
 

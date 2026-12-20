@@ -17,6 +17,7 @@
 #include <memory>
 #include <bpf_attach_ctx.hpp>
 #include <bpftime_shm_internal.hpp>
+#include <bpftime_gpu_hooks.hpp>
 #include <bpftime_prog.hpp>
 #include "bpftime_config.hpp"
 #include <spdlog/spdlog.h>
@@ -26,10 +27,6 @@
 #include <utility>
 #include <vector>
 #include <variant>
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include <cuda.h>
-#include "nv_attach_private_data.hpp"
-#endif
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 #include "bpf_map/userspace/fix_hash_map.hpp"
 #include "rocm_attach_private_data.hpp"
@@ -203,7 +200,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 			    impl_it->second.first != nullptr &&
 			    (last_missed == uprobe_data->_module_name ||
 			     !impl_it->second.first->is_module_mapped(
-				     uprobe_data->_module_name.c_str()))) {
+				     uprobe_data->_module_name))) {
 				last_missed = uprobe_data->_module_name;
 				continue;
 			}
@@ -221,26 +218,34 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 bpf_attach_ctx::~bpf_attach_ctx()
 {
 	SPDLOG_INFO("Destructor: bpf_attach_ctx");
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (cuda_ctx) {
-		stop_cuda_watcher_thread();
+	if (gpu_attach_state) {
+		// Weak no-ops in a CPU-only build; the NVIDIA backend owns the
+		// watcher thread teardown and the mailbox destructor.
+		bpftime_gpu_stop_watcher(gpu_attach_state);
+		bpftime_gpu_destroy_attach_state(gpu_attach_state);
+		gpu_attach_state = nullptr;
 	}
-#endif
+}
+
+void *bpf_attach_ctx::get_gpu_comm_shared_mem_ptr() const
+{
+	if (!gpu_attach_state)
+		return nullptr;
+	return bpftime_gpu_comm_shared_mem(gpu_attach_state);
 }
 
 // create a probe context
 bpf_attach_ctx::bpf_attach_ctx()
 {
 	SPDLOG_INFO("bpf_attach_ctx constructed");
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (auto ctx = cuda::create_cuda_context(); ctx) {
-		cuda_ctx = std::move(*ctx);
-		start_cuda_watcher_thread();
-	} else {
+	// The weak fallback returns null on CPU-only builds, leaving GPU attach
+	// disabled; the NVIDIA backend returns the per-process mailbox state.
+	gpu_attach_state = bpftime_gpu_create_attach_state();
+	if (gpu_attach_state)
+		bpftime_gpu_start_watcher(gpu_attach_state);
+	else
 		SPDLOG_WARN(
-			"CUDA shared communication memory not available; CUDA attach will be disabled for this process");
-	}
-#endif
+			"GPU shared communication memory not available; the GPU attach will be disabled for this process");
 }
 
 bpftime_prog *bpf_attach_ctx::find_instantiated_prog(int handler_id) const
@@ -279,7 +284,7 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 	} else if (const auto *perf_ev_handler =
 			   std::get_if<bpf_perf_event_handler>(&handler)) {
 		if (int err = instantiate_perf_event_handler_at(
-			    id, *perf_ev_handler);
+			    id, *perf_ev_handler, manager);
 		    err < 0) {
 			if (err != -ENOENT)
 				SPDLOG_ERROR(
@@ -356,7 +361,7 @@ int bpf_attach_ctx::instantiate_prog_handler_at(int id,
 {
 	const ebpf_inst *insns = handler.insns.data();
 	size_t cnt = handler.insns.size();
-	const char *name = handler.name.c_str();
+	const char *name = handler.name;
 	auto prog = std::make_unique<bpftime_prog>(insns, cnt, name);
 	prog->set_prog_fd(id);
 	// Attach-impl-defined helpers (e.g. the CUDA/GPU helper group) must be
@@ -501,48 +506,32 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		SPDLOG_INFO(
 			"Instantiating bpf link {} and the corresponding program {} is cuda program",
 			id, prog->prog_name());
-		if (!cuda_ctx) {
+		if (!gpu_attach_state) {
 			SPDLOG_WARN(
-				"CUDA context is not initialized; skipping CUDA attach for link {}",
+				"GPU attach state is not initialized; skipping CUDA attach for link {}",
 				id);
 			return -ENODEV;
 		}
-		if (handle_nv_attach_impl) {
-			SPDLOG_INFO(
-				"Handling link to CUDA program: {}, recording it..",
-				id);
-			auto *nv_attach_private_data =
-				dynamic_cast<attach::nv_attach_private_data *>(
-					priv_data.get());
-			if (!nv_attach_private_data)
-				return -EINVAL;
-			nv_attach_private_data->program_name = prog->prog_name();
-			nv_attach_private_data->comm_shared_mem =
-				this->cuda_ctx->cuda_shared_mem_device_pointer;
-			nv_attach_private_data->instructions = prog->get_insns();
-			SPDLOG_INFO(
-				"Loaded {} instructions (original) for cuda ebpf program",
-				prog->get_insns().size());
-			nv_attach_private_data->map_basic_info =
-				this->create_map_basic_info(1024);
-			attach_id =
-				attach_impl->create_attach_with_ebpf_callback(
-					[=](void *mem, size_t mem_size,
-					    uint64_t *ret) -> int { return 0; },
-					*priv_data, attach_type);
-		} else {
+		if (!handle_nv_attach_impl) {
 			SPDLOG_INFO(
 				"Skipping nv attach handler {} since we are not handling nv handles",
 				id);
 			return 0;
 		}
+		const auto &insns = prog->get_insns();
+		int new_attach_id = 0;
+		int rc = bpftime_gpu_instantiate_link(
+			gpu_attach_state, priv_data.get(), attach_impl,
+			insns.data(), insns.size(), prog->prog_name(),
+			attach_type, &new_attach_id);
+		if (rc < 0)
+			return rc;
+		attach_id = new_attach_id;
 	} else
 #endif
 	{
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		if (auto p = dynamic_cast<attach::nv_attach_private_data *>(
-			    priv_data.get());
-		    p) {
+		if (bpftime_gpu_is_nv_attach_private_data(priv_data.get())) {
 			SPDLOG_ERROR(
 				"A CUDA attach must be used with a CUDA program (program with name starts with `cuda__`), not {}",
 				prog->prog_name());
@@ -578,7 +567,8 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 	return 0;
 }
 int bpf_attach_ctx::instantiate_perf_event_handler_at(
-	int id, const bpf_perf_event_handler &perf_handler)
+	int id, const bpf_perf_event_handler &perf_handler,
+	const handler_manager *manager)
 {
 	SPDLOG_DEBUG("Instantiating perf event handler at {}, type {}", id,
 		     (int)perf_handler.type);
@@ -598,6 +588,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 		return -ENOENT;
 	}
 	auto &[attach_impl, private_data_gen] = itr->second;
+	// Inline names live in the handler; long names resolve via the pool.
 	int err = 0;
 	if (perf_handler.type ==
 		    (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
@@ -622,12 +613,22 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 		const auto *kp = std::get_if<kprobe_perf_event_data>(&perf_handler.data);
 		if (!kp)
 			return -EINVAL;
-		priv_data = private_data_gen(kp->func_name.c_str(), err);
+		const char *func_name = kp->long_name_idx >= 0 ?
+			manager->get_long_name(kp->long_name_idx) :
+			kp->func_name;
+		if (!func_name)
+			return -ENOENT;
+		priv_data = private_data_gen(func_name, err);
 	} else {
 		const auto *cd = std::get_if<custom_perf_event_data>(&perf_handler.data);
 		if (!cd)
 			return -EINVAL;
-		priv_data = private_data_gen(std::string(cd->attach_argument), err);
+		const char *attach_arg = cd->long_name_idx >= 0 ?
+			manager->get_long_name(cd->long_name_idx) :
+			cd->attach_argument;
+		if (!attach_arg)
+			return -ENOENT;
+		priv_data = private_data_gen(attach_arg, err);
 	}
 	if (err < 0) {
 		if (err != -ENOENT)

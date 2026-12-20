@@ -17,6 +17,7 @@
 #endif
 
 using namespace bpftime::attach::trap;
+using namespace bpftime::attach;
 
 static uprobe_callback make_noop()
 {

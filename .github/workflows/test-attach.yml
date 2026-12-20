@@ -10,6 +10,7 @@ on:
       - "attach/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -23,6 +24,7 @@ on:
       - "attach/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -62,21 +64,8 @@ jobs:
       image: "manjusakalza/bpftime-base-image:${{matrix.container}}"
       options: --privileged -v /sys/kernel/debug/:/sys/kernel/debug:rw -v /sys/kernel/tracing:/sys/kernel/tracing:rw
     steps:
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -98,12 +87,12 @@ jobs:
       - name: Install dependencies
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg
+          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg curl ca-certificates
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov
-
+          dnf install -y lcov curl
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build for frida uprobe attach tests
         run: |
           cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range

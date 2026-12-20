@@ -18,7 +18,7 @@ TIME     EVENT COMM             PID     PPID    FILENAME/EXIT CODE
 Run the go program:
 
 ```console
-example/goroutine# LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so go-server-http/main
+example/goroutine# LD_PRELOAD=../../build/agent/libbpftime-agent.so go-server-http/main
 Server started!
 ```
 

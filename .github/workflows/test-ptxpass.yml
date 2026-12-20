@@ -10,6 +10,7 @@ on:
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -23,6 +24,7 @@ on:
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -57,6 +59,7 @@ jobs:
         run: |
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -77,20 +80,7 @@ jobs:
           # Check CUDA
           nvcc --version || echo "nvcc not found (CUDA compiler)"
           echo $(which nvcc)
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - uses: dtolnay/rust-toolchain@stable
       - name: Detect LLVM and configure CMake
         shell: bash
         run: |
@@ -117,10 +107,3 @@ jobs:
         run: |
           cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
 
-      - name: Run CUDA watcher regression
-        shell: bash
-        run: |
-          # The binary also builds a CUDA context at static initialization
-          # (runtime/unit-test/test_get_stack.cpp), before any global shm.
-          ./build/runtime/unit-test/bpftime_runtime_tests \
-            "CUDA watcher stops before shared-memory teardown"

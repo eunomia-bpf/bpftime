@@ -9,6 +9,7 @@ on:
       - "bpftime-verifier/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -21,6 +22,7 @@ on:
       - "bpftime-verifier/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -38,27 +40,15 @@ jobs:
   build-and-run-verifier-test-target:
     runs-on: ubuntu-22.04
     steps:
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
           git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Setup conda

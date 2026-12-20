@@ -12,6 +12,7 @@ on:
       - "example/malloc/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -27,6 +28,7 @@ on:
       - "example/malloc/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -95,21 +97,8 @@ jobs:
             -e '/^metalink=/d' -e '/^mirrorlist=/d' /etc/yum.repos.d/*.repo
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-              if command -v apt-get >/dev/null 2>&1; then (sudo apt-get update || apt-get update) && (sudo apt-get install -y --no-install-recommends curl || apt-get install -y --no-install-recommends curl); fi
-              if command -v dnf >/dev/null 2>&1; then (sudo dnf install -y curl || dnf install -y curl); fi
-            fi
-            if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            else
-              wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-            fi
-          fi
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -141,7 +130,7 @@ jobs:
             cmake make gcc gcc-c++ \
             clang llvm llvm-devel \
             zlib-devel elfutils-libelf-devel pkgconf-pkg-config libasan \
-            boost-devel openssl-devel
+            boost-devel openssl-devel curl
       - name: Install Python3 (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
@@ -179,12 +168,12 @@ jobs:
       - name: Install lcov
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev
+          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev curl ca-certificates
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov openssl-devel
-
+          dnf install -y lcov openssl-devel curl
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
@@ -265,7 +254,7 @@ jobs:
           LLVM_LIBDIR=$(llvm-config --libdir 2>/dev/null || true)
           export LD_LIBRARY_PATH="${LLVM_LIBDIR:+$LLVM_LIBDIR:}${LD_LIBRARY_PATH:-}"
           SERVER_LIB="$ROOT/build/syscall-server/libbpftime-syscall-server.so"
-          AGENT_LIB="$ROOT/build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="$ROOT/build/agent/libbpftime-agent.so"
           test -f "$SERVER_LIB" && test -f "$AGENT_LIB"
           LOG="$ROOT/openeuler_runtime_malloc.log"
           :> "$LOG"

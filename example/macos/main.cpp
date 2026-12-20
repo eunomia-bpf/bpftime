@@ -5,7 +5,7 @@
 // separate shared library. Runs unprivileged on macOS (Apple Silicon) and Linux.
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "frida_register_def.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <chrono>
@@ -239,7 +239,7 @@ int main(int argc, char **argv)
 			[](const std::string_view &spec, int &err)
 				-> std::unique_ptr<attach_private_data> {
 				auto priv =
-					std::make_unique<frida_attach_private_data>();
+					std::make_unique<uprobe_attach_private_data>();
 				if (int e = priv->initialize_from_string(spec);
 				    e < 0) {
 					err = e;
