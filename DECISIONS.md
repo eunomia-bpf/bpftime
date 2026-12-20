@@ -15,6 +15,22 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: never ask or block on pre-implementation approval; start work directly, keep the Frida replacement outside `bpftime`, and delete replaced C++ in Rust runtime rewrites** (#1419, #1461).
+
+  > 不要放在 bpftime 里面
+  >
+  > 别问我
+  >
+  > 禁止问我，说了必须开工，改掉错误的decisition，这不是我的原话
+  >
+  > 把 cpp 都删掉
+  >
+  > 新机制合并还是要同意
+
+  - **Start work directly; merge-time agreement for new mechanisms**: corrects and supersedes the erroneous 2026-11-26 entry (whose numbered "new mechanisms are agreed on first / >100 lines" quote was not the maintainer's verbatim words) and the residual pre-implementation gate in 2026-11-28. Never ask or block before starting work — implement and open pull requests directly; merging a new mechanism still requires maintainer agreement.
+  - **Frida replacement lives outside `bpftime` (#1419)**: the minimal, zero-dependency inline binary instrumentation library replacing `frida-gum` is developed in a separate repository outside `bpftime`, not added inside `bpftime`.
+  - **Delete replaced C++ in Rust runtime rewrites**: every Rust rewrite slice under `runtime/` must delete the replaced C++ implementation instead of keeping parallel C++ and Rust implementations side-by-side, so every slice achieves net line reduction.
+
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
   > rust 重写也不应该膨胀吧
@@ -527,12 +543,9 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 1 小时上限截断? 以后不需要开 issue, 记住, bpftime 里面误导的规则要改改. 直接开 PR 就好,
 
-  This supersedes the issue-first channel in the 2026-11-26 agreement entry
-  below. Describe the problem, design, validation and any open design
-  questions in the pull request. Existing prior-agreement requirements for new
-  mechanisms and locks remain in force; record or link that agreement in the
-  pull request. Approvals already recorded in an issue or pull-request comment
-  remain valid.
+  Describe the problem, design, validation and any open design questions in
+  the pull request directly. (Corrected 2026-12-20: do not block implementation on pre-approval;
+  merging a new mechanism still requires maintainer agreement.)
 
 - **2026-11-28: forbid unnecessary mock tests; exercise real binaries, shared memory, and runtime paths directly.**
 
@@ -1094,22 +1107,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
     not count. Exception: the trap uprobe backend (`SIGTRAP`), used where
     Frida is unavailable.
 
-- **2026-11-26: decisions are recorded here; new mechanisms are agreed on first** (#948, #950).
+- **2026-11-26: decisions are recorded in a dedicated file with verbatim quotes** (#948, #950; prior-agreement gate removed 2026-12-20).
 
-  > 1. 在 CLAUDE.md 里记录维护者决定： 列一个带日期和 PR 链接的"Decisions"清单。推翻其中某条的 PR，在维护者重新决定之前一律算 design problem。
-  >
-  > 2. 新机制先开 issue 谈好再写： 新的锁、共享内存布局、线程、构造函数、环境变量或协议，或者生产代码超过约 100 行，都先在 issue 里讨论。review 里提的替代设计标成"供维护者选择"，而不是要求作者修。
-  >
-  > 新机制没有附上维护者同意过的 issue，给 discussion。我自己在 comment 里面评论也行, 不一定是 issue.
-  >
   > Maintainer decisions 单独一个文件是不是更好? 你看看? 要记录原话
 
-  A new lock, shared-memory layout or attach path, thread, constructor,
-  environment variable or protocol, or a change of more than ~100 production
-  lines, needs a maintainer's agreement before it is written, in an issue or
-  in a maintainer's comment on the pull request. Alternative designs
-  suggested in reviews are options for the maintainers, not fixes the author
-  must make.
+  Maintainer decisions live in `DECISIONS.md` with verbatim human quotes first. The earlier numbered "new mechanisms / >100 lines must be agreed on before writing code" text was removed on 2026-12-20 because it was not the maintainer's verbatim words; do not ask or block implementation on pre-approval; merging a new mechanism still requires maintainer agreement.
 
 - **2026-11-26: the `LD_PRELOAD` agent runs no background thread and never blocks or waits** (#927, #935).
 
