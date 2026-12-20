@@ -26,7 +26,10 @@ impl ShmLock {
     }
     pub fn acquire(&self, blocking: bool) -> Result<ShmLockGuard<'_>, i32> {
         if blocking {
-            self.take(true).ok_or(-1)
+            self.take(true).ok_or_else(|| {
+                skipped();
+                -1
+            })
         } else {
             self.try_lock_bounded(NONBLOCKING_TRYLOCK_ATTEMPTS)
                 .ok_or(-crate::sys::EBUSY as i32)
