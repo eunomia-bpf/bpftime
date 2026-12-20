@@ -54,8 +54,8 @@ template <class... T> constexpr bool shm_unsafe<std::function<T...>> = true;
 template <class... T> constexpr bool shm_unsafe<std::unique_ptr<T...>> = true;
 template <class... T> constexpr bool shm_unsafe<std::shared_ptr<T...>> = true;
 template <class... T> constexpr bool shm_unsafe<std::weak_ptr<T...>> = true;
-template <> constexpr bool shm_unsafe<std::mutex> = true;
-template <> constexpr bool shm_unsafe<std::recursive_mutex> = true;
+template <> inline constexpr bool shm_unsafe<std::mutex> = true;
+template <> inline constexpr bool shm_unsafe<std::recursive_mutex> = true;
 
 template <typename T> struct is_shm_safe_impl;
 
