@@ -30,41 +30,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#include "test_fixtures.hpp"
 
 namespace
 {
-struct reservation_shm_fixture {
-	std::string shm_name;
-	bool initialized = false;
-
-	reservation_shm_fixture()
-	{
-		// Honor an externally provided shm name (parallel test
-		// lanes isolate themselves this way); otherwise derive a
-		// process-unique one.
-		const char *existing = getenv("BPFTIME_GLOBAL_SHM_NAME");
-		shm_name = existing != nullptr ?
-			std::string(existing) :
-			("bpftime_test_r3_" + std::to_string(getpid()));
-		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
-				1) == 0);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		initialized = true;
-	}
-
-	~reservation_shm_fixture()
-	{
-		if (initialized) {
-			bpftime_destroy_global_shm();
-			bpftime_remove_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-		}
-	}
-};
-
 std::vector<std::string>
 snapshot_mock_tmp_entries()
 {
@@ -135,17 +104,6 @@ std::size_t count_open_fds()
 		std::filesystem::directory_iterator()));
 }
 
-// The single-entry ARRAY map attribute shared by the reservation tests.
-bpftime::bpf_map_attr make_test_array_map_attr()
-{
-	return bpftime::bpf_map_attr{
-		.type = BPF_MAP_TYPE_ARRAY,
-		.key_size = sizeof(uint32_t),
-		.value_size = sizeof(uint64_t),
-		.max_ents = 1
-	};
-}
-
 // Verify the automatic-allocation guarantee from both close orders for a
 // reserved handle slot: an unrelated host descriptor can never steal the
 // slot number while the handle is alive, and once the handle closes the
@@ -186,7 +144,7 @@ void require_slot_protected_from_host_fds(syscall_context &ctx, int slot,
 TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 	  "[syscall-server][handle-fd]")
 {
-	reservation_shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_test_r3");
 	syscall_context ctx;
 
 	const auto before = snapshot_mock_tmp_entries();
@@ -239,7 +197,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		{
 			ctx.install_handle_fd_hooks();
 		};
-		const auto shm_attr = make_test_array_map_attr();
+		const auto shm_attr = make_test_array_map_attr(1);
 		const std::size_t fds_before = count_open_fds();
 		int map_fd = bpftime_maps_create(-1, "slot_map", shm_attr);
 		REQUIRE(map_fd >= 3);
@@ -302,7 +260,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 TEST_CASE("handle reservation moves low fds above fd 2",
 	  "[syscall-server][handle-fd]")
 {
-	reservation_shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_test_r3");
 	// One child covers both contracts: with stdin/stdout closed, a
 	// reserved handle relocates above fd 2 and standalone slots stay
 	// >= 3 without touching the OS fd table. stderr stays for diagnostics.
@@ -323,7 +281,7 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 		if (btf_fd >= 0)
 			(void)ctx.handle_close(btf_fd);
 
-		const auto shm_attr = make_test_array_map_attr();
+		const auto shm_attr = make_test_array_map_attr(1);
 		int map_fd = bpftime_maps_create(-1, "r3_stdin_closed",
 						 shm_attr);
 		if (map_fd >= 0)
@@ -331,15 +289,12 @@ TEST_CASE("handle reservation moves low fds above fd 2",
 
 		_exit(btf_ok && map_fd >= 3 ? 0 : 1);
 	}
-	int status = 0;
-	REQUIRE(waitpid(pid, &status, 0) == pid);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
+	require_child_exits_ok(pid);
 }
 TEST_CASE("Array-of-maps rejects flags before resolving an inner descriptor",
 	  "[syscall-server][map_in_map_flags]")
 {
-	reservation_shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_test_r3");
 	syscall_context ctx;
 	union bpf_attr a{};
 	a.map_type = BPF_MAP_TYPE_ARRAY;
@@ -403,7 +358,7 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 		setenv("BPFTIME_TEST_STARTUP_FAILURE_CHILD", "1", 1);
 		setenv("BPFTIME_GLOBAL_SHM_NAME", std::string(300, 'x').c_str(),
 		       1);
-		execl("/proc/self/exe", "bpftime_runtime_tests",
+		execl("/proc/self/exe", "bpftime_syscall_server_tests",
 		      "[startup_failure_child]", (char *)nullptr);
 		_exit(127);
 	}
@@ -423,7 +378,7 @@ TEST_CASE("Handlers fall back to the original call when startup fails",
 TEST_CASE("reserved handle descriptors and host OS fds never collide",
 	  "[syscall-server][handle-fd][epoll]")
 {
-	reservation_shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_test_r3");
 	syscall_context ctx;
 	// Widen the fd limit so the kernel can place descriptors at the high
 	// numbers the handler table allocates from.
@@ -438,7 +393,7 @@ TEST_CASE("reserved handle descriptors and host OS fds never collide",
 	REQUIRE(ctx.try_startup());
 	ctx.install_handle_fd_hooks();
 
-	const auto shm_attr = make_test_array_map_attr();
+	const auto shm_attr = make_test_array_map_attr(1);
 
 	SECTION("F_DUPFD_CLOEXEC skips a reserved map slot in both orders")
 	{

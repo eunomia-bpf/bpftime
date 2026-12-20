@@ -94,21 +94,19 @@ jobs:
             -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES \
             -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
             -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
-          cmake --build build --target bpftime_runtime_tests -j2
-      - name: Test runtime
-        # Left out under the gVisor sandbox, and run on the x86-64 runners:
-        # the tests that patch code at run time (frida and trap attach, all of
-        # attach_with_ebpf/), which crashed with SIGSEGV at random under the
-        # sandbox and pass on the same aarch64 host outside it, and the
-        # user-to-kernel tail call, which needs the kernel's BPF.
+          cmake --build build --target bpftime_runtime_tests bpftime_tailcall_tests bpftime_attach_ebpf_tests -j2
+      - name: Test runtime and tail calls
         run: |
-          ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes \
-            "~[#test_attach_filter_with_ebpf]" \
-            "~[#test_attach_replace]" \
-            "~[#test_attach_uprobe_with_ebpf]" \
-            "~[#test_attach_uprobe_with_ebpf_trap]" \
-            "~[#test_shm_progs_attach]" \
+          ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes
+          ./build/attach/base_attach_impl/test/bpftime_tailcall_tests -# --durations yes \
             "~[#test_user_to_kernel_tailcall]"
+          ./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests -# --durations yes \
+            "Test ufunc register"
+      - name: Build and run syscall-server tests
+        run: |
+          cmake --build build --target bpftime_syscall_server_tests -j2
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R '^bpftime_syscall_server_tests$'
       - name: Test Frida uprobe attach
         # The Frida attach tests patch code at run time, so the step above
         # leaves them out for the gVisor sandbox. GitHub's hosted arm64
@@ -117,10 +115,12 @@ jobs:
         # tests stay x86-64 only.
         if: ${{ !vars.BPFTIME_ARM64_RUNNER }}
         run: |
-          cmake --build build --target bpftime_frida_uprobe_attach_tests -j2
+          cmake --build build --target bpftime_frida_uprobe_attach_tests bpftime_agent_tests -j2
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R '^bpftime_agent_tests$'
           ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests \
             --durations yes "~Test with backtrace"
-          ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes \
+          ./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests -# --durations yes \
             "[#test_attach_filter_with_ebpf],[#test_attach_replace],[#test_attach_uprobe_with_ebpf],[#test_shm_progs_attach]"
       - name: Build and run seccomp failure tests
         # The test links seccomp_notifier.cpp standalone with --wrap seams and

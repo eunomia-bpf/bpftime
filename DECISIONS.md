@@ -15,6 +15,21 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  >
+  > 不要在 cpp 上面来费时间
+  >
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - **C++ shell deleted, Rust owns the slot table**: `runtime/src/handler/handler_manager.cpp` (the standalone translation unit holding `find_minimal_unused_idx`, the occupancy branch of `set_handler`, `is_allocated`, `clear_id_at`'s bookkeeping and `clear_all`) is removed from `runtime/CMakeLists.txt` and the tree. Its slot find/is-allocated/claim/clear logic moves into a new `#![no_std]`, no-`alloc`, zero-dependency `runtime/src/handler_manager.rs` (66 lines) exposing five `extern "C"` functions over one preallocated flat byte region. The C++ header keeps the variant payload vector, the long-name spill pool (its `__atomic` 0/1/2 contract and comments are unchanged) and inline lifecycle methods that call the Rust ABI.
+  - **Build-generated C header, nothing checked in**: `runtime/build.rs` already scans `#[no_mangle] pub extern "C" fn` signatures; the five new prototypes are emitted into `${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_runtime_rs.h` automatically, so no hand-written ABI header is added to git and it cannot drift.
+  - **Native no_std/panic gates, no scanner**: the module uses only `core::sync::atomic`, rejects every out-of-range fd with a Linux `errno`, and never indexes or unwraps on the shared-memory region, so no path can panic; the existing `panic = "abort"` profile plus the crate `#[panic_handler]` keep the link-time zero-panic guard and no `std`/`alloc`/external crate enters the static archive (verified offline on `x86_64` and `aarch64-unknown-linux-gnu`).
+  - **Relocatable shared-memory layout and ABI guard**: the Rust region is referenced only through a boost `offset_ptr<uint8_t>` allocated from the segment manager (no raw pointer in shared memory); `shm_abi_version` gains one extra marker so a segment written by the previous layout fails `abi_valid()` and fails open instead of being reinterpreted. The architecture-neutral 6144-slot/2 MiB footprint `static_assert` and every existing invariant/ABI comment are retained.
+
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 
   > 把 cpp 都删掉
@@ -372,6 +387,20 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - General BPF ISA, verifier, map semantics, helper behavior, and baseline performance belong in upstream suites (`linux/tools/testing/selftests/bpf` — `verifier` and `test_maps`/`prog_tests`, `bpf_conformance`, unmodified `bcc/libbpf-tools`, and `microsoft/bpf_performance`) rather than duplicating them in `runtime/unit-test/`.
   - Self-written Catch2 unit tests in `runtime/unit-test/` are reserved strictly for `bpftime`-specific userspace behavior that upstream kernel tests cannot cover (shared-memory layout/recovery, `LD_PRELOAD` / zero-alloc hot-path redlines, dead-owner recovery, cross-process races, Frida/trap attach mechanics) and must stay short and lean.
+
+- **2026-12-19: move attach and tail-call component tests out of `runtime/unit-test/` and drop generic helper/map cases covered by kernel selftests and bpf_conformance** (continues the 2026-12-16 kernel-selftest delegation and tracking issue #1394 workstream 1).
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  >
+  > 不要在 cpp 上面来费时间
+  >
+  > 必须每一个都是净减少
+  >
+  > runtime 的 unit test 也必须整理, 要么是 rust 的必要测试, 要么尽可能用内核测试替代, 要么移动出去.
+
+  - The frida/trap eBPF attach suites (the former `attach_with_ebpf/` directory, including their eBPF objects) move to `attach/frida_uprobe_attach_impl/test/` as the `bpftime_attach_ebpf_tests` target, and the tail-call/PROG_ARRAY suites move to `attach/base_attach_impl/test/` as the `bpftime_tailcall_tests` target. Both stay registered with CTest and run in the existing runtime CI job; frida-independent cases still build where the frida backend is unavailable.
+  - Generic userspace helper and map contracts already covered by upstream gates are deleted rather than duplicated: the prog/perf-array `get_next_key` walk, the generic `bpf_get_current_comm`/copy truncation cases, and the per-CPU value alignment case are covered by kernel `test_progs`/`test_maps`. The bpftime-specific cgroup-id cache publication and syscall avoidance, PRNG host-state isolation and fork reseeding, XDP userspace-buffer relocation and bounds, kernel/userspace tail calls and mmap array stride, fork/cache reset, per-thread slot, shared-memory layout, dead-owner recovery, helper-vs-syscall access origin, concurrency, and ring-buffer boundary tests are all retained in place.
+  - The change is strictly net-negative, introduces no new test files beyond the relocated ones and no new CI workflow, and leaves `runtime/include/robust_shm_mutex.hpp` untouched.
 
 - **2026-12-19: remove generic userspace map Catch2 tests that duplicate upstream kernel selftests, keeping only bpftime-specific userspace boundaries** (executes the 2026-12-16 kernel-selftest delegation above).
 

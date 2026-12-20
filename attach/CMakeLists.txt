@@ -57,3 +57,11 @@ if(NOT MSVC)
     endif()
   endforeach()
 endif()
+
+# Configure after the attach backends so their available tests stay enabled.
+if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
+  if(UNIX AND NOT APPLE)
+    add_subdirectory(base_attach_impl/test)
+  endif()
+  add_subdirectory(frida_uprobe_attach_impl/test)
+endif()

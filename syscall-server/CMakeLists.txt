@@ -194,3 +194,87 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
   endforeach()
 endif()
+
+# ---------------------------------------------------------------------------
+# Component tests for the syscall polyfill, local epoll emulation and the
+# rootless seccomp entry. They lived in runtime/unit-test until the runtime
+# test tree was restricted to runtime-only behavior.
+# ---------------------------------------------------------------------------
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(_syscall_server_test_sources
+      test/test_epoll.cpp
+      test/test_mocked_file_fd.cpp
+      test/test_handle_fd_reservation.cpp
+      test/test_memfd_create.cpp
+      test/test_tracepoint_id.cpp
+      test/test_prog_test_run.cpp
+      local_epoll.cpp
+      syscall_server_utils.cpp
+      syscall_context.cpp
+      rootless_map_files.cpp)
+
+  # The rootless USER_NOTIF entry and its cBPF fast path are x86_64-only;
+  # unset helper-path variables expand to empty strings in file(GENERATE).
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    list(APPEND _syscall_server_test_sources
+      test/test_rootless_seccomp_constructor.cpp
+      test/test_seccomp_fastpath.cpp
+      test/test_dup3_equal_fd.cpp)
+    add_executable(bpftime-rootless-custom-start-helper
+      test/assets/rootless_start_helper.c)
+    target_compile_definitions(bpftime-rootless-custom-start-helper PRIVATE BPFTIME_CUSTOM_START=1)
+    target_link_options(bpftime-rootless-custom-start-helper PRIVATE -nostartfiles)
+    add_executable(bpftime-rootless-normal-start-helper
+      test/assets/rootless_start_helper.c)
+    target_link_libraries(bpftime-rootless-normal-start-helper PRIVATE ${CMAKE_DL_LIBS} pthread)
+    set_property(TARGET bpftime-rootless-custom-start-helper
+                             bpftime-rootless-normal-start-helper
+                 PROPERTY C_STANDARD 99)
+    add_executable(bpftime-seccomp-fastpath-test-helper
+      test/assets/seccomp_fastpath_helper.c)
+    set_property(TARGET bpftime-seccomp-fastpath-test-helper
+                 PROPERTY C_STANDARD 11)
+    set(_rootless_custom_helper_expr "$<TARGET_FILE:bpftime-rootless-custom-start-helper>")
+    set(_rootless_normal_helper_expr "$<TARGET_FILE:bpftime-rootless-normal-start-helper>")
+    set(_seccomp_fastpath_helper_expr "$<TARGET_FILE:bpftime-seccomp-fastpath-test-helper>")
+  endif()
+  add_executable(bpftime-runtime-options-test-helper
+    test/assets/runtime_options_test_helper.c)
+  set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
+  add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
+  # Keep constructor-based VM registration, as the injected agent does.
+  foreach(_vm IN ITEMS llvm ubpf)
+    if(TARGET bpftime_${_vm}_vm_obj)
+      target_sources(bpftime_syscall_server_tests PRIVATE
+        $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
+      target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_${_vm}_vm)
+    endif()
+  endforeach()
+  if(BPFTIME_LLVM_JIT)
+    target_link_options(bpftime_syscall_server_tests PRIVATE -Wl,--export-dynamic)
+  endif()
+  target_link_options(bpftime_syscall_server_tests PRIVATE
+    -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
+  target_link_libraries(bpftime_syscall_server_tests PRIVATE
+    runtime
+    bpftime_syscall_trace_attach_impl
+    bpftime_perf_event_attach_impl
+    Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+  if(BPFTIME_BUILD_WITH_LIBBPF)
+    target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
+  endif()
+  # runtime, Catch2 and the attach libraries carry their include trees as
+  # PUBLIC usage requirements; only local and generated headers are local.
+  target_include_directories(bpftime_syscall_server_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+  add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
+    bpftime-runtime-options-test-helper)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    add_dependencies(bpftime_syscall_server_tests bpftime-rootless-custom-start-helper bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)
+  endif()
+  file(GENERATE
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shm_allocation_test_paths.hpp"
+    CONTENT "#define BPFTIME_SYSCALL_SERVER_LIBRARY \"$<TARGET_FILE:bpftime-syscall-server>\"\n#define BPFTIME_ROOTLESS_CUSTOM_START_HELPER \"${_rootless_custom_helper_expr}\"\n#define BPFTIME_ROOTLESS_NORMAL_START_HELPER \"${_rootless_normal_helper_expr}\"\n#define BPFTIME_SECCOMP_FASTPATH_TEST_HELPER \"${_seccomp_fastpath_helper_expr}\"\n")
+  add_test(NAME bpftime_syscall_server_tests
+           COMMAND bpftime_syscall_server_tests)
+endif()

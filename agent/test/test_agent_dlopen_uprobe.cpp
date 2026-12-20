@@ -145,6 +145,15 @@ void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset)
 	REQUIRE(bpftime_link_create(-1, &args) >= 0);
 }
 
+// Creates the array map, hit program and uprobe link of one dlopen probe.
+void attach_dlopen_probe(int map_fd, int prog_fd, const char *map_name,
+			 const char *prog_name, const dso_symbol &sym)
+{
+	REQUIRE(create_array_map(map_fd, map_name) >= 0);
+	REQUIRE(create_hit_prog(prog_fd, map_fd, prog_name) >= 0);
+	create_uprobe_link(prog_fd, sym.path.c_str(), sym.offset);
+}
+
 uint64_t read_map_value(int fd)
 {
 	uint32_t key = 0;
@@ -334,15 +343,12 @@ TEST_CASE(
 	const auto initial_sym = dso_symbol_offset("libc.so.6", "getpgid");
 	const auto late_sym = dso_symbol_offset(
 		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
-	REQUIRE(create_array_map(MAP_A_FD, "dlopen_map_a") >= 0);
-	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_prog_a") >= 0);
-	create_uprobe_link(PROG_A_FD, initial_sym.path.c_str(),
-			   initial_sym.offset);
-	REQUIRE(create_array_map(MAP_B_FD, "dlopen_map_b") >= 0);
-	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_prog_b") >= 0);
+	attach_dlopen_probe(MAP_A_FD, PROG_A_FD, "dlopen_map_a",
+			   "dlopen_prog_a", initial_sym);
 	// Register the unmapped DSO uprobe BEFORE spawning the child so startup
 	// exercises skipping unmapped modules without force-loading them.
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	attach_dlopen_probe(MAP_B_FD, PROG_B_FD, "dlopen_map_b",
+			   "dlopen_prog_b", late_sym);
 
 	dlopen_child child(late_sym.path.c_str());
 	REQUIRE(read_line(child.output) == "ready");
@@ -368,10 +374,8 @@ TEST_CASE(
 	const auto initial_sym = dso_symbol_offset("libc.so.6", "getpgid");
 	const auto late_sym = dso_symbol_offset(
 		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
-	REQUIRE(create_array_map(MAP_A_FD, "dlopen_post_map_a") >= 0);
-	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_post_prog_a") >= 0);
-	create_uprobe_link(PROG_A_FD, initial_sym.path.c_str(),
-			   initial_sym.offset);
+	attach_dlopen_probe(MAP_A_FD, PROG_A_FD, "dlopen_post_map_a",
+			   "dlopen_post_prog_a", initial_sym);
 
 	dlopen_child child(late_sym.path.c_str());
 	REQUIRE(read_line(child.output) == "ready");
@@ -379,9 +383,8 @@ TEST_CASE(
 
 	// Register the second uprobe link AFTER the child has already finished
 	// startup with zero startup -ENOENT uprobes.
-	REQUIRE(create_array_map(MAP_B_FD, "dlopen_post_map_b") >= 0);
-	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_post_prog_b") >= 0);
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	attach_dlopen_probe(MAP_B_FD, PROG_B_FD, "dlopen_post_map_b",
+			   "dlopen_post_prog_b", late_sym);
 
 	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
@@ -406,11 +409,9 @@ TEST_CASE(
 		~symlink_cleanup() { unlink(path.c_str()); }
 	} guard{ symlink_path };
 
-	REQUIRE(create_array_map(MAP_A_FD, "dlopen_symlink_map_a") >= 0);
-	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_symlink_prog_a") >=
-		0);
 	// The link targets the canonical realpath; the child dlopens the alias.
-	create_uprobe_link(PROG_A_FD, late_sym.path.c_str(), late_sym.offset);
+	attach_dlopen_probe(MAP_A_FD, PROG_A_FD, "dlopen_symlink_map_a",
+			   "dlopen_symlink_prog_a", late_sym);
 
 	dlopen_child child(symlink_path.c_str());
 	REQUIRE(read_line(child.output) == "ready");
@@ -423,10 +424,8 @@ TEST_CASE(
 
 	// A second link on the same canonical path, registered after the
 	// symlink dlopen, attaches on the next dlopen and fires as well.
-	REQUIRE(create_array_map(MAP_B_FD, "dlopen_symlink_map_b") >= 0);
-	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_symlink_prog_b") >=
-		0);
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	attach_dlopen_probe(MAP_B_FD, PROG_B_FD, "dlopen_symlink_map_b",
+			   "dlopen_symlink_prog_b", late_sym);
 	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 3);
 	REQUIRE(read_map_value(MAP_B_FD) == 1);
@@ -481,9 +480,8 @@ TEST_CASE("Preloaded agent dlopen finds a bare name through the caller's RUNPATH
 	shm_fixture shm;
 	const auto late_sym = dso_symbol_offset(
 		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
-	REQUIRE(create_array_map(MAP_B_FD, "dlopen_map_b") >= 0);
-	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_prog_b") >= 0);
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	attach_dlopen_probe(MAP_B_FD, PROG_B_FD, "dlopen_map_b",
+			   "dlopen_prog_b", late_sym);
 
 	dlopen_child child(late_sym.path.c_str(), true);
 	REQUIRE(read_line(child.output) == "ready");
