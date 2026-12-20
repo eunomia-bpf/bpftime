@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "../seccomp_notifier.cpp"
-#include "bpftime_logger.hpp"
+#include "log_output.hpp"
 
 namespace {
 std::mutex response_mutex;
@@ -224,18 +224,27 @@ __wrap_syscall(long number, ...)
 	return -1;
 }
 
+static int open_read_only_log(const char *path, int, ...)
+{
+	return open(path, O_RDONLY | O_CLOEXEC);
+}
+
 TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 {
 	REQUIRE(setenv("BPFTIME_GO_SECCOMP", "1", 1) == 0);
 	auto previous_logger = spdlog::default_logger();
-	// Every write to /dev/full fails with ENOSPC. With SPDLOG_NO_EXCEPTIONS
-	// the file sink must drop the message instead of aborting the host, so
-	// the listener published by the install stays.
-	bpftime::bpftime_set_logger("/dev/full");
+	// A read-only regular file passes the inode checks but fails the write.
+	char path[] = "/tmp/bpftime-seccomp-log-XXXXXX";
+	int fd = mkstemp(path);
+	REQUIRE(fd >= 0);
+	close(fd);
+	bpftime::log_output::setup(path, open_read_only_log);
 	bpftime::seccomp::go_seccomp_listener.store(-1);
 	allow_install = true;
 	const bool installed = bpftime::seccomp::install_seccomp_tracer();
 	allow_install = false;
+	unlink(path);
+	CHECK_FALSE(bpftime::log_output::enabled.load());
 	spdlog::set_default_logger(previous_logger);
 	unsetenv("BPFTIME_GO_SECCOMP");
 	REQUIRE(installed);

@@ -7,6 +7,7 @@
 #define _HANDLER_MANAGER_HPP
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
+#include "bpftime_logger.hpp"
 #include <algorithm>
 #include <bpftime_runtime_rs.h>
 #include <bpftime_shm.hpp>
@@ -72,17 +73,24 @@ class handler_manager {
 	std::size_t size() const { return handlers.size(); }
 	int set_handler_at_empty_slot(handler_variant &&handler, managed_shared_memory &memory) {
 		int id = bpftime_rs_handler_table_find_free(table.get(), capacity());
-		if (id < 0)
+		if (id < 0) {
+			BPFTIME_LOG_ERROR("Unable to find empty slot");
 			return id;
+		}
 		return set_handler(id, std::move(handler), memory);
 	}
 	int set_handler(int fd, handler_variant &&handler, managed_shared_memory &memory) {
-		if (std::holds_alternative<unused_handler>(handler))
+		if (std::holds_alternative<unused_handler>(handler)) {
+			BPFTIME_LOG_ERROR("Cannot install an unused handler");
 			return -ENOTSUP;
+		}
 		if (int rc = bpftime_rs_handler_table_reserve(table.get(),
 							      capacity(), fd);
-		    rc < 0)
+		    rc < 0) {
+			BPFTIME_LOG_ERROR("Cannot reserve fd {}: {}", fd, rc);
 			return rc;
+		}
+		BPFTIME_LOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 		handlers[fd] = std::move(handler);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
 			int rc;
@@ -94,6 +102,7 @@ class handler_manager {
 				throw;
 			}
 			if (rc != 0) {
+				BPFTIME_LOG_ERROR("map_init failed for fd {}: {}", fd, rc);
 				m->map_free(memory);
 				release_slot(fd);
 				return rc;
@@ -120,14 +129,16 @@ class handler_manager {
 			m->map_free(memory);
 		} else if (auto *perf = std::get_if<bpf_perf_event_handler>(&handlers[fd])) {
 			release_event_name(*perf);
+			BPFTIME_LOG_DEBUG("Destroying perf event handler {}", fd);
 			cascade = by_target = true;
-		} else if (std::holds_alternative<bpf_prog_handler>(
-				   handlers[fd])) {
+		} else if (std::holds_alternative<bpf_prog_handler>(handlers[fd])) {
+			BPFTIME_LOG_DEBUG("Destroying prog handler {}", fd);
 			cascade = true;
 		} else if (auto *link = std::get_if<bpf_link_handler>(
 				   &handlers[fd])) {
 			int target = link->attach_target_id;
 			release_slot(fd);
+			BPFTIME_LOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target);
 			clear_id_at(target, memory, release_link);
 			return;
 		}

@@ -115,30 +115,38 @@ apply to attach contexts or lifecycle file locks. After a multithreaded
 
 ## Silent logging and `print` (`bpf_trace_printk`)
 
-**Required outcomes:** zero default stdout/stderr output, zero default disk
-files, and no `printf`/`snprintf`/`spdlog` in the completed runtime core.
-Diagnostics and BPF `print` records must use bounded memory; explicitly enabled
-file output must have a hard total disk size cap. File I/O stays outside
-injected hot paths. Sink failures, including `ENOSPC` and open/write errors,
-must fail open silently, never fall back to host stdio or abort. These redlines
-hold regardless of the sink design; use the compiler-native safety boundaries
-above rather than additional scanners.
+The runtime has no log sink. It only writes diagnostics and BPF trace
+records into the shared log ring and exposes `bpftime_shm_log_ring_drain`
+for syscall-server and CLI consumers. Producers never call output code,
+open files, write to host streams or modify host `errno`. Before the ring
+is bound, runtime messages are dropped. Output failures such as `ENOSPC`
+remain silent and never fall back to host stdio or abort the process.
 
-**Recommended design options, pending explicit maintainer selection:** a
-fixed-size, lock-free SHM ring shared across forked processes is one candidate;
-overwrite-oldest with an atomic `dropped_count` is a proposed overflow policy.
-If selected, the ring would occupy preallocated space in the existing runtime
-SHM segment, within the existing two-shared-object limit, without a third SHM
-object. Its logging policy would not change BPF ringbuf/perf map semantics.
-Rotating files with a fixed size/count cap and repeated-error rate limiting
-are candidate ways to bound explicitly enabled output. These mechanisms are
-options, not mandated requirements; merging one requires maintainer agreement.
+Set `BPFTIME_LOG_OUTPUT` in the syscall server to `console` or a file path.
+Unset or empty keeps output silent. Console sends diagnostics and trace
+text to stderr in the **server process**. Files support `~/` expansion
+and rotate at 5 MiB with two backups. The writer locks each file generation
+without waiting and retains the descriptor until rotation or failure.
 
-The Rust logger defaults to silence. Explicit files rotate at 5 MiB with two
-backups. It drops busy writes and disables a failed sink. The C++ adapter
-still formats headers and handles console output. Trace-print helpers still
-use libc printing. The SHM ring, overflow policy and rate limiting remain
-proposals.
+The global segment contains a 64 KiB log ring. A producer reserves one
+1 KiB record using the common ring layout and publishes up to 1008 payload
+bytes. It drops on contention, missing storage or overflow. Logging uses
+no file descriptors in the target. An enabled server drains every 10 ms
+and attempts one final batch on normal exit, with a 100 ms wait limit.
+The server defers startup console messages to the first drain batch.
+Server diagnostics then use the same ring as trace output. A full console pipe can stall the drain worker.
+Output does not change stream flags or signal masks.
+
+Trace formatting reads at most 4096 format bytes and limits field widths and
+precisions to 256. Integer arguments use 32 bits by default and 64 bits for
+`l`, `ll` or `z`. A failed string probe produces an empty string.
+
+`bpftime_shm_log_ring_drain(records, capacity)` copies up to `capacity`
+records into the caller's `LogRecord` array and returns the count. Each
+record has a signed `level` (negative for raw trace text) and `len` valid
+bytes in `data`, without an implied terminator. Consumers can finish I/O
+after the call returns. A null buffer, zero capacity or an unbound ring
+returns zero. Quiesce producers before unmapping the global segment.
 
 ## `LD_PRELOAD` host-process redlines
 

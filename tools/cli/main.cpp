@@ -1,6 +1,6 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_agent_ipc.h"
-#include <bpftime_logger.hpp>
+#include "../../syscall-server/log_output.hpp"
 #include <bpftime_shm_internal.hpp>
 #include <cerrno>
 #include <charconv>
@@ -810,11 +810,7 @@ int main(int argc, const char **argv)
 	// Resolve the log destination before anything else logs: until this
 	// runs, SPDLOG_* goes to spdlog's default logger, which writes to
 	// stdout regardless of BPFTIME_LOG_OUTPUT.
-	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
-	bpftime::bpftime_set_logger(logger_target == nullptr ?
-					    DEFAULT_LOGGER_OUTPUT_PATH :
-					    logger_target);
-	spdlog::cfg::load_env_levels();
+	bpftime::log_output::setup_cli();
 	signal(SIGINT, signal_handler);
 	signal(SIGTERM, signal_handler);
 	signal(SIGTSTP, signal_handler);

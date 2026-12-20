@@ -10,6 +10,8 @@
 #include "cuda.h"
 #endif
 #include "syscall_context.hpp"
+#include "log_output.hpp"
+#include <pthread.h>
 #include "synthetic_kallsyms.hpp"
 #if __linux__
 // Self-contained rootless tracepoint id synthesis. The syscall name->number
@@ -510,6 +512,60 @@ static bool has_other_alive_syscall_server(pid_t skip_pid) noexcept
 	return !snapshot_ok || has_alive;
 }
 
+static pthread_t log_thread;
+static std::atomic<bool> draining;
+
+static void *drain_logs(void *)
+{
+	while (draining.load()) {
+		usleep(10000);
+		if (draining.load())
+			log_output::drain();
+	}
+	// Only the worker flushes the final bounded batch.
+	log_output::drain();
+	return nullptr;
+}
+
+static void stop_log_drain()
+{
+	// A fork child inherits the exit hook but no worker.
+	if (getpid() != startup_state().owner_pid || !draining.exchange(false))
+		return;
+	// Slow output uses the worker's copy and cannot hold up host exit.
+	timespec until{};
+	if (clock_gettime(CLOCK_REALTIME, &until) == 0) {
+		until.tv_nsec += 100000000;
+		if (until.tv_nsec >= 1000000000) {
+			++until.tv_sec;
+			until.tv_nsec -= 1000000000;
+		}
+		if (pthread_timedjoin_np(log_thread, nullptr, &until) == 0)
+			return;
+	}
+	log_output::enabled.store(false);
+	pthread_detach(log_thread);
+}
+
+static void start_log_drain()
+{
+	if (log_output::enabled.load() &&
+	    std::atexit(stop_log_drain) == 0) {
+		// Block signals only on the worker, from its first instruction.
+		pthread_attr_t attr;
+		if (pthread_attr_init(&attr))
+			return;
+		sigset_t all;
+		sigfillset(&all);
+		if (pthread_attr_setsigmask_np(&attr, &all) == 0) {
+			draining.store(true);
+			if (pthread_create(&log_thread, &attr, drain_logs, nullptr))
+				draining.store(false);
+		}
+		pthread_attr_destroy(&attr);
+	}
+}
+
 static void remove_syscall_server_global_shm() noexcept
 {
 	const auto &state = startup_state();
@@ -569,6 +625,8 @@ int start_up(syscall_context &ctx)
 			initialize_global_shm_with_ownership();
 		if (shm_ownership < 0) {
 			state.startup_result = shm_ownership;
+			if (log_output::startup_count)
+				start_log_drain();
 			return;
 		}
 		// Only the segment creator — or a loader reclaiming a
@@ -629,6 +687,7 @@ int start_up(syscall_context &ctx)
 		verifier::set_non_kernel_helpers(non_kernel_helpers);
 #endif
 		bpftime_set_runtime_config(std::move(runtime_config));
+		start_log_drain();
 		// Set a variable to indicate the program that it's
 		// controlled by bpftime
 		setenv("BPFTIME_USED", "1", 0);

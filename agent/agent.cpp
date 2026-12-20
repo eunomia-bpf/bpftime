@@ -11,7 +11,8 @@
 #include "session.h"
 
 #include "bpftime_config.hpp"
-#include "bpftime_logger.hpp"
+#include "ring_logger.hpp"
+#include <spdlog/sinks/callback_sink.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -48,7 +49,10 @@ const BootstrapConfig *agent_config()
 
 void set_agent_logger(const char *sink)
 {
-	bpftime_set_logger(sink ? sink : DEFAULT_LOGGER_OUTPUT_PATH);
+	bpftime_set_logger(sink ? sink : DEFAULT_LOGGER_OUTPUT_PATH, [] {
+		return std::make_shared<spdlog::sinks::callback_sink_st>(
+			log_to_ring);
+	});
 }
 
 // A ready context lives until process exit. Only failed startup destroys it.
@@ -98,7 +102,6 @@ static int perform_detach(bpf_attach_ctx &ctx)
 		shm_holder.global_shared_memory.remove_pid_from_alive_agent_set(
 			getpid());
 	SPDLOG_DEBUG("Detaching done");
-	bpftime_logger_flush();
 	return detach_err < 0 ? detach_err : 0;
 }
 

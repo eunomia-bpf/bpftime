@@ -1,4 +1,5 @@
-#include "bpftime_logger.hpp"
+#include "../../runtime/include/ring_logger.hpp"
+#include <spdlog/sinks/callback_sink.h>
 #include "spdlog/spdlog.h"
 #include <cstdlib>
 #include <dlfcn.h>
@@ -54,9 +55,11 @@ extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 	// logger, so the transformer's startup logs follow BPFTIME_LOG_OUTPUT
 	// like the agent and syscall-server ones do.
 	const char *logger_target = getenv("BPFTIME_LOG_OUTPUT");
-	bpftime::bpftime_set_logger(logger_target == nullptr ?
-					    DEFAULT_LOGGER_OUTPUT_PATH :
-					    logger_target);
+	bpftime::bpftime_set_logger(
+		logger_target ? logger_target : DEFAULT_LOGGER_OUTPUT_PATH, [] {
+			return std::make_shared<spdlog::sinks::callback_sink_st>(
+				bpftime::log_to_ring);
+		});
 	/* We don't want to our library to be unloaded after we return. */
 	*stay_resident = TRUE;
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary, including compatibility shims for existing map callers.
-use crate::logger::{self, Paths};
+use crate::logger;
 use crate::map::lpm_trie::Header as Trie;
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
@@ -21,7 +21,7 @@ use crate::{
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 #[repr(C)]
 pub struct AttachRegistry {
@@ -203,15 +203,10 @@ pub unsafe extern "C" fn bpftime_rs_config_defaults(
     crate::config::defaults(vm, log)
 }
 
-type GoSeccomp = Option<extern "C" fn() -> bool>;
-
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_config_from_env(
-    config: *mut RuntimeConfig,
-    go_seccomp: GoSeccomp,
-) {
+pub unsafe extern "C" fn bpftime_rs_config_from_env(config: *mut RuntimeConfig) {
     if let Some(config) = config.as_mut() {
-        crate::config::apply(config, || go_seccomp.is_some_and(|f| f()))
+        crate::config::apply(config)
     }
 }
 
@@ -1308,11 +1303,9 @@ fn valid_buffer(addr: u64, len: u64) -> bool {
 
 unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trace: bool) -> i64 {
     extern "C" {
-        fn bpftime_host_render(dst: u64, size: u64, fmt: u64, args: *const u64, trace: bool)
-            -> i32;
         fn bpf_probe_read_str(dst: usize, n: usize, src: u64, x: u64, y: u64) -> i64;
     }
-    let limit = if trace { size } else { isize::MAX as u64 };
+    let limit = if trace { size.min(4096) } else { 4096 };
     if !valid_buffer(fmt, limit) || (!trace && !valid_buffer(dst, size)) {
         return -EINVAL;
     }
@@ -1325,34 +1318,43 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         *arg = (data as *const u64).add(i).read_unaligned();
     }
     let bytes = (0..limit).map(|i| *((fmt + i) as *const u8));
-    // Only %s uses scratch. A successful probe includes the NUL.
-    let mut free = &mut [core::mem::MaybeUninit::<u8>::uninit(); 512][..];
-    if let Err(e) = helpers::prepare(bytes, values, trace, |arg| {
-        let buf = core::mem::take(&mut free);
-        if buf.is_empty() {
-            return false;
-        }
-        let p = buf.as_mut_ptr() as usize;
-        // Trace arguments are local even during remote sample replay.
-        let n = if trace {
-            bpftime_rs_probe_string(p, buf.len(), *arg as usize, 4096, true, false)
-        } else {
-            bpf_probe_read_str(p, buf.len(), *arg, 0, 0)
-        };
-        if n <= 0 {
-            buf[0].write(0);
-        }
-        *arg = p as u64;
-        free = buf.get_mut(n.max(1) as usize..).unwrap_or_default();
-        true
-    }) {
+    let mut buf = [0; logger::MAX];
+    let mut n = 0;
+    let result = helpers::format_output(
+        bytes,
+        values,
+        trace,
+        |arg, scratch| {
+            let p = scratch.as_mut_ptr() as usize;
+            // Trace arguments are local even during remote sample replay.
+            let copied = if trace {
+                bpftime_rs_probe_string(p, scratch.len(), arg as usize, 4096, true, false)
+            } else {
+                bpf_probe_read_str(p, scratch.len(), arg, 0, 0)
+            };
+            // A successful probe includes the NUL. Faults produce an empty string.
+            (copied.max(1) - 1) as usize
+        },
+        |byte| {
+            if trace {
+                if let Some(slot) = buf.get_mut(n) {
+                    *slot = byte;
+                }
+            } else if n + 1 < size as usize {
+                (dst as *mut u8).add(n).write(byte);
+            }
+            n += 1;
+        },
+    );
+    if let Err(e) = result {
         return e;
     }
-    match bpftime_host_render(dst, size, fmt, args.as_ptr(), trace) {
-        n @ 0.. => n as i64 + i64::from(!trace),
-        _ if trace => -5,
-        _ => -sys::EINVAL,
+    if trace {
+        bpftime_log_emit(-1, buf.as_ptr(), n.min(buf.len()));
+    } else if size != 0 {
+        (dst as *mut u8).add(n.min(size as usize - 1)).write(0);
     }
+    n as i64 + i64::from(!trace)
 }
 
 #[no_mangle]
@@ -2290,39 +2292,55 @@ pub unsafe extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, args: u64) -> u64
     )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_log_open(
-    name: *const u8,
-    n: usize,
-    paths: *mut u8,
-    size: usize,
-) -> i32 {
-    if name.is_null() || paths.is_null() || size != size_of::<Paths>() || n > 4093 {
-        return -1;
-    }
-    let target = core::slice::from_raw_parts(name, n);
-    env(c"HOME", |home| {
-        logger::setup(target, home, &mut *paths.cast())
-    })
+#[repr(C)]
+pub struct LogRing {
+    pub(crate) head: AtomicU64,
+    pub(crate) tail: AtomicU64,
+    pub(crate) data: [AtomicU64; 8192],
 }
+
+// Caller-owned copy. Negative levels denote raw trace text.
+#[repr(C)]
+pub struct LogRecord {
+    pub(crate) level: i32,
+    pub(crate) len: u32,
+    pub(crate) data: [u8; 1008],
+}
+
+static LOG_RING: AtomicPtr<LogRing> = AtomicPtr::new(null_mut());
+// Pair unbind and the reader check with drain entry in a single total order.
+static DRAINS: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_log_write(
-    fd: i32,
-    paths: *mut u8,
-    header: *const u8,
-    len: usize,
-    msg: *const u8,
-    n: usize,
-) -> i32 {
-    if paths.is_null() || header.is_null() || msg.is_null() {
-        return fd;
+pub unsafe extern "C" fn bpftime_bind_log_ring(ring: *mut LogRing) -> bool {
+    LOG_RING.store(ring, Ordering::SeqCst);
+    DRAINS.load(Ordering::SeqCst) == 0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_log_emit(level: i32, data: *const u8, len: usize) {
+    if data.is_null() {
+        return;
     }
-    if fd < 0 || len.saturating_add(n) >= logger::CAP {
-        return fd;
+    if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
+        ring.push(
+            level,
+            core::slice::from_raw_parts(data, len.min(logger::MAX)),
+        );
     }
-    let head = core::slice::from_raw_parts(header, len);
-    let body = core::slice::from_raw_parts(msg, n);
-    logger::write(fd, &mut *paths.cast(), head, body)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_log_ring_drain(out: *mut LogRecord, capacity: usize) -> usize {
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    DRAINS.fetch_add(1, Ordering::SeqCst);
+    let n = LOG_RING.load(Ordering::SeqCst).as_ref().map_or(0, |ring| {
+        let records = core::slice::from_raw_parts_mut(out.cast(), capacity.min(ring.slots()));
+        ring.drain(records)
+    });
+    DRAINS.fetch_sub(1, Ordering::SeqCst);
+    n
 }
 
 #[repr(C)]
@@ -2391,7 +2409,9 @@ extern "C" fn bpftime_global_shm_is_initialized() -> bool {
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_initialize_global_shm(mode: i32) {
-    bpftime_destroy_global_shm();
+    if !detach_global_shm() {
+        return;
+    }
     if bpftime_host_init(mode) {
         session::INITIALIZED.store(true, Release);
     } else {
@@ -2400,9 +2420,18 @@ unsafe extern "C" fn bpftime_initialize_global_shm(mode: i32) {
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_destroy_global_shm() {
+    detach_global_shm();
+}
+
+unsafe fn detach_global_shm() -> bool {
+    // Keep the mapping alive until an in-flight drain has finished copying.
+    if !bpftime_bind_log_ring(null_mut()) {
+        return false;
+    }
     if session::INITIALIZED.swap(false, AcqRel) {
         bpftime_host_destroy();
     }
+    true
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_remove_global_shm() {

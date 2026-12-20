@@ -138,7 +138,7 @@ fn signed_decimal_prefix() {
     assert_eq!(decimal::<i64>(b"+-42"), None);
 }
 
-pub(crate) fn apply(c: &mut RuntimeConfig, go_seccomp: impl FnOnce() -> bool) {
+pub(crate) fn apply(c: &mut RuntimeConfig) {
     env(c"BPFTIME_HELPER_GROUPS", |v| {
         let enabled = |name: &[u8]| v.is_none_or(|s| s.split(|&b| b == b',').any(|t| t == name));
         c.enable_kernel_helper_group = enabled(b"kernel");
@@ -186,8 +186,9 @@ pub(crate) fn apply(c: &mut RuntimeConfig, go_seccomp: impl FnOnce() -> bool) {
     if let Some(n) = number::<u64>(c"BPFTIME_ASYNC_EXEC_STACK_SIZE") {
         c.async_tail_call_stack_size = n.min(65536) as u32;
     }
-    // Only consult the lazy bootstrap snapshot when no output was specified.
-    if !override_string(c"BPFTIME_LOG_OUTPUT", &mut c.logger_output_path) && go_seccomp() {
-        copy(&mut c.logger_output_path, b"console");
-    }
+    env(c"BPFTIME_LOG_OUTPUT", |v| {
+        if let Some(path) = v.filter(|s| !s.is_empty()) {
+            copy(&mut c.logger_output_path, path);
+        }
+    });
 }

@@ -3,7 +3,7 @@
 
 #include <cerrno>
 #include <string_view>
-#include "spdlog/spdlog.h"
+#include <string>
 namespace bpftime
 {
 namespace attach
@@ -18,13 +18,10 @@ struct attach_private_data {
 	// private data for different attaches.
 	virtual int initialize_from_string(const std::string_view &sv)
 	{
-		SPDLOG_ERROR(
-			"Not implemented: attach_private_data::initialize_from_string");
 		return -ENOTSUP;
 	}
 	virtual std::string to_string() const
 	{
-		SPDLOG_ERROR("Not implemented: attach_private_data::to_string");
 		return "";
 	};
 };
