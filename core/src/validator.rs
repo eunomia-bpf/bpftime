@@ -8,11 +8,17 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     if b.consumed == 0 || b.len == 0 || b.consumed > src.len() || b.len > b.bytes.len() {
         return Err(Error::Validation);
     }
+    if pc.checked_add(b.consumed as u64).is_none() || dst.checked_add(b.len as u64).is_none() {
+        return Err(Error::Range);
+    }
     let (mut s, mut d) = (0, 0);
     while s < b.consumed {
         let a = x86::decode(src.get(s..).ok_or(Error::Invalid)?)?;
         let z = x86::decode(b.bytes.get(d..b.len).ok_or(Error::Validation)?)?;
-        if a.relative != z.relative {
+        if a.relative != z.relative
+            || (a.terminal && s + a.len != b.consumed)
+            || (a.width == 1 && z.width != 4)
+        {
             return Err(Error::Validation);
         }
         if a.width == z.width && a.len == z.len {
@@ -57,7 +63,7 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
             } else {
                 old
             };
-            if new != expected {
+            if new != expected || crate::delta(expected, dst + (d + z.len) as u64, 32).is_err() {
                 return Err(Error::Validation);
             }
         } else if window(src, s, a.len)? != window(&b.bytes, d, z.len)? {

@@ -1,4 +1,17 @@
 use crate::{delta, Error, Result};
+/// Number of words skipped before patching and whether LR has been signed.
+pub fn landing(words: [u32; 3]) -> Result<(usize, bool)> {
+    let mut pac = false;
+    for (n, word) in words.into_iter().enumerate() {
+        match word {
+            0xd503241f | 0xd503245f | 0xd503249f | 0xd50324df => (),
+            0xd503233f if !pac => pac = true,
+            0xd503233f | 0xd503237f => return Err(Error::Unsupported),
+            _ => return Ok((n, pac)),
+        }
+    }
+    Err(Error::Unsupported)
+}
 fn signed(v: u32, bits: u32) -> i64 {
     ((v as i64) << (64 - bits)) >> (64 - bits)
 }
@@ -58,6 +71,9 @@ pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {
     }
 }
 pub fn validate(old: u32, new: u32, pc: u64, dst: u64) -> Result<()> {
+    if (pc | dst) & 3 != 0 || old & 0x3f000000 == 0x08000000 {
+        return Err(Error::Validation);
+    }
     let mask = if old & 0x1f000000 == 0x10000000 {
         0x60ffffe0
     } else {

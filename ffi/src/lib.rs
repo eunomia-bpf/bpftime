@@ -528,7 +528,8 @@ unsafe fn patch(s: &Site) {
         core::ptr::write(s.patch as *mut u8, 0xe9);
         core::ptr::write_unaligned((s.patch + 1) as *mut i32, d);
         core::sync::atomic::fence(Ordering::SeqCst);
-        (*(s.target as *const core::sync::atomic::AtomicU16)).store(0xf9eb, Ordering::SeqCst);
+        (*(s.target as *const core::sync::atomic::AtomicU16))
+            .store(engine::hotpatch::JUMP, Ordering::SeqCst);
         return;
     }
     if s.live {
@@ -663,19 +664,9 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
     if s.target & 3 != 0 {
         return Err(-22);
     }
-    let mut p = s.target;
-    // Keep a sequence of architectural landing pads at its original address.
-    for _ in 0..3 {
-        let i = *(p as *const u32);
-        if matches!(i, 0xd503245f | 0xd503249f | 0xd50324df) {
-            p += 4;
-        } else if i == 0xd503233f {
-            s.pac = true;
-            p += 4;
-        } else {
-            break;
-        }
-    }
+    let (skip, signed) = a::landing(*(s.target as *const [u32; 3])).map_err(|e| e as i32)?;
+    let p = s.target + 4 * skip;
+    s.pac = signed;
     // PACIASP is a hint on CPUs without PAC; authenticate/sign only when PACA is present.
     if s.pac {
         s.pac = aux_value(16)? & (1 << 30) != 0;
@@ -697,7 +688,7 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
             || old & 0x7e000000 == 0x36000000);
     if old & 0x3b000000 == 0x18000000 {
         let t = a::target(old, p as u64).ok_or(-95)?;
-        if t + 16 > p as u64 && t < (p + 4) as u64 {
+        if t.saturating_add(16) > p as u64 && t < (p + 4) as u64 {
             return Err(-95);
         }
     }
