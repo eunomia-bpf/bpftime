@@ -2,6 +2,10 @@
 #include <ebpf_inst.h>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <cstring>
+#include <elf.h>
 
 static void check(bool condition, const char *message)
 {
@@ -10,6 +14,55 @@ static void check(bool condition, const char *message)
 		std::exit(EXIT_FAILURE);
 	}
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+// The consumer opens the actual file backing the executing PC, then reads
+// its ELF sections; a symbol sidecar cannot satisfy this boundary.
+static void check_elf_backing(uintptr_t pc)
+{
+    std::ifstream maps("/proc/self/maps");
+    std::string line, path;
+    uint64_t first = 0, last = 0, offset = 0;
+    while (std::getline(maps, line)) {
+        unsigned long long a, b, off;
+        char permissions[5] = {};
+        int position = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx %4s %llx %*s %*s %n",
+                        &a, &b, permissions, &off, &position) == 4 &&
+            a <= pc && pc < b) {
+            first=a; last=b; offset=off;
+            path=line.substr(position);
+            check(std::strcmp(permissions,"r-xp")==0,"JIT mapping must be RX");
+            break;
+        }
+    }
+    check(first && last>first && !path.empty(),"JIT must have a file-backed image");
+    std::ifstream image(path, std::ios::binary);
+    Elf64_Ehdr header{};
+    image.read(reinterpret_cast<char *>(&header), sizeof(header));
+    check(image.good() && std::memcmp(header.e_ident,ELFMAG,SELFMAG)==0,
+          "mapped JIT file must be ELF");
+    Elf64_Phdr load{}; image.seekg(header.e_phoff);
+    image.read(reinterpret_cast<char *>(&load),sizeof(load));
+    check(load.p_type==PT_LOAD && load.p_offset==offset && load.p_flags==(PF_R|PF_X),
+          "executed mapping must match ELF load offsets");
+    Elf64_Shdr frame{};
+    image.seekg(header.e_shoff+2*sizeof(Elf64_Shdr));
+    image.read(reinterpret_cast<char *>(&frame),sizeof(frame));
+    check(image.good() && frame.sh_type==SHT_PROGBITS && frame.sh_size>=32,
+          "mapped ELF must carry unwind records");
+    uint32_t cie_size=0;image.seekg(frame.sh_offset);
+    image.read(reinterpret_cast<char *>(&cie_size),4);
+    check(cie_size+16<frame.sh_size,"unwind CIE must fit the section");
+    int32_t relative=0;uint32_t range=0;
+    image.seekg(frame.sh_offset+cie_size+12);
+    image.read(reinterpret_cast<char *>(&relative),4);
+    image.read(reinterpret_cast<char *>(&range),4);
+    check(int64_t(frame.sh_addr+cie_size+12)+relative==int64_t(load.p_vaddr) &&
+          range==load.p_filesz,"FDE must cover the actual executed image");
+}
+
+#endif
 
 static uint64_t helper(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
@@ -44,6 +97,9 @@ int main()
 		auto jit = vm.compile();
 		check(jit.has_value() && (*jit)(nullptr, 0) == 42,
 		      "local calls returned an unexpected JIT result");
+#if defined(__linux__) && defined(__x86_64__)
+        check_elf_backing(reinterpret_cast<uintptr_t>(*jit));
+#endif
 #endif
 	}
 	for (int src : { 0, 1, 2 }) {

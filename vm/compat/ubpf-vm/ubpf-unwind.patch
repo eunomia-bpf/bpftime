@@ -1,0 +1,81 @@
+--- a/vm/ubpf_jit_x86_64.c
++++ b/vm/ubpf_jit_x86_64.c
+@@ -1699,11 +1699,20 @@
+ translate(struct ubpf_vm* vm, struct jit_state* state, char** errmsg)
+ {
+     int i;
++    uint64_t frame_rows[64];
++    unsigned frame_count = 0;
++#define BPFTIME_CFI(op, reg, val) do { \
++    if (frame_count == 64) return -1; \
++    frame_rows[frame_count++] = (uint64_t)state->offset | \
++        ((uint64_t)(op) << 32) | ((uint64_t)(reg) << 40) | ((uint64_t)(val) << 48); \
++} while (0)
+ 
+     (void)platform_volatile_registers;
+     /* Save platform non-volatile registers */
+     for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
+         emit_push(state, platform_nonvolatile_registers[i]);
++        BPFTIME_CFI(0x0c, 7, 8 * (i + 2));
++        BPFTIME_CFI(0x80, platform_nonvolatile_registers[i] == RBP ? 6 : platform_nonvolatile_registers[i], i + 2);
+     }
+ 
+     /* Move first platform parameter register into register 1 */
+@@ -1733,7 +1742,9 @@
+     /*
+      * Let's set RBP to RSP so that we can restore RSP later!
+      */
++    BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) + 2));
+     emit_mov(state, RSP, RBP);
++    BPFTIME_CFI(0x0c, 6, 8 * (_countof(platform_nonvolatile_registers) + 2));
+ 
+     /* Configure eBPF program stack space */
+     if (state->jit_mode == BasicJitMode) {
+@@ -2493,6 +2504,7 @@
+ 
+     /* Deallocate stack space by restoring RSP from RBP. */
+     emit_mov(state, RBP, RSP);
++    BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) + 2));
+ 
+     if (!(_countof(platform_nonvolatile_registers) % 2)) {
+         emit_alu64_imm32(state, 0x81, 0, RSP, 0x8);
+@@ -2500,14 +2512,27 @@
+ 
+     /* Restore platform non-volatile registers */
+     for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
++        unsigned reg = platform_nonvolatile_registers[_countof(platform_nonvolatile_registers) - i - 1];
++        if (i == 0) BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) + 1));
+         emit_pop(state, platform_nonvolatile_registers[_countof(platform_nonvolatile_registers) - i - 1]);
++        BPFTIME_CFI(0xc0, reg == RBP ? 6 : reg, 0);
++        BPFTIME_CFI(0x0c, 7, 8 * (_countof(platform_nonvolatile_registers) - i));
+     }
+ 
+     emit1(state, 0xc3); /* ret */
+ 
++    BPFTIME_CFI(0x0c, 6, 8 * (_countof(platform_nonvolatile_registers) + 2));
++    for (i = 0; i < _countof(platform_nonvolatile_registers); i++) {
++        unsigned reg = platform_nonvolatile_registers[i];
++        BPFTIME_CFI(0x80, reg == RBP ? 6 : reg, i + 2);
++    }
+     state->retpoline_loc = emit_retpoline(state);
+     state->dispatcher_loc = emit_dispatched_external_helper_address(state, vm);
+     state->helper_table_loc = emit_helper_table(state, vm);
++    for (unsigned row = 0; row < frame_count; row++) emit8(state, frame_rows[row]);
++    emit4(state, frame_count);
++    emit4(state, 0x43464942); /* BIFC producer footer */
++#undef BPFTIME_CFI
+ 
+     return 0;
+ }
+--- a/vm/ubpf_jit.c
++++ b/vm/ubpf_jit.c
+@@ -198,3 +198,9 @@
+     *errmsg = NULL;
+     return (ubpf_jit_fn)buffer;
+ }
++
++size_t
++ubpf_get_jit_size(const struct ubpf_vm* vm)
++{
++    return vm->jitted_size;
++}

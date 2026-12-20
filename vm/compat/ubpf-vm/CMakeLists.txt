@@ -1,4 +1,22 @@
-add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.cpp)
+
+# The producer emits frame transitions together with the native instructions.
+# Apply the local integration patch in the existing submodule source tree.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    find_package(Git REQUIRED)
+    set(_ubpf_source "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/ubpf")
+    set(_unwind_patch "${CMAKE_CURRENT_SOURCE_DIR}/ubpf-unwind.patch")
+    execute_process(COMMAND ${GIT_EXECUTABLE} -C ${_ubpf_source}
+        apply --reverse --check ${_unwind_patch} RESULT_VARIABLE _already_applied
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _already_applied EQUAL 0)
+        execute_process(COMMAND ${GIT_EXECUTABLE} -C ${_ubpf_source}
+            apply ${_unwind_patch} RESULT_VARIABLE _patch_result)
+        if(NOT _patch_result EQUAL 0)
+            message(FATAL_ERROR "Unable to apply the uBPF unwind producer patch")
+        endif()
+    endif()
+endif()
+add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.cpp ./jit_elf.cpp)
 
 # add_subdirectory(ubpf)
 set(UBPF_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/ubpf)
