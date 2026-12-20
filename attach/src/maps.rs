@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{exe, id, lines, lookup, CStr, Id, Path};
+use super::{id, lines, lookup, CStr, Id, Path};
+
+const EXE: &CStr = c"/proc/self/exe";
 
 pub fn matches(path: &CStr, name: &CStr) -> bool {
     path == name
@@ -84,8 +86,7 @@ pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
 }
 
 pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
-    let mut buf = [0; 4096];
-    let target = if name.is_empty() { exe(&mut buf) } else { name };
+    let target = if name.is_empty() { EXE } else { name };
     let (mut start, mut end) = (u64::MAX, 0);
     scan(|v| {
         if !v.perms.starts_with(b"r")
@@ -109,13 +110,7 @@ pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
 }
 
 pub fn offset(name: &CStr, off: usize) -> Option<usize> {
-    let mut buf = [0; 4096];
-    let main = exe(&mut buf);
-    let target = if name.is_empty() || id(name).is_some_and(|i| Some(i) == id(main)) {
-        main
-    } else {
-        name
-    };
+    let target = if name.is_empty() { EXE } else { name };
     let wanted = id(target);
     let mut result = None;
     scan(|v| {
@@ -135,7 +130,7 @@ pub fn offset(name: &CStr, off: usize) -> Option<usize> {
     });
     // Base-relative fallback must reject overflow and holes between VMAs.
     result.or_else(|| {
-        let base = lookup(target, None);
+        let base = lookup(target, false);
         let addr = base.checked_add(off)?;
         (base != 0 && ranges(target, Some(addr)) != 0).then_some(addr)
     })
