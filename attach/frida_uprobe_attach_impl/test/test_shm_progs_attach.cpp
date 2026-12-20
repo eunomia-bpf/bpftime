@@ -5,7 +5,7 @@
  */
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_ufunc.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm_internal.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_attach_utils.hpp"
 #include "frida_uprobe_attach_impl.hpp"
@@ -15,7 +15,6 @@
 #include "spdlog/spdlog.h"
 #include <cstdlib>
 #include "bpftime_object.hpp"
-#include <boost/interprocess/creation_tags.hpp>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -26,11 +25,9 @@
 #include <bpftime_prog.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <unit-test/common_def.hpp>
-using namespace boost::interprocess;
 using namespace bpftime;
 using namespace bpftime::attach;
-static const char *HANDLER_NAME = "my_handler";
-static const test_shm_name SHM_NAME("my_shm_attach_test");
+static constexpr auto HANDLER_NAME = DEFAULT_GLOBAL_HANDLER_NAME;
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function
@@ -145,7 +142,7 @@ static int attach_replace(bpftime::handler_manager &manager_ref,
 						     segment);
 }
 
-static void handle_sub_process()
+static void handle_sub_process(const char *name)
 {
 	int res = 0;
 	SPDLOG_INFO("Subprocess started, pid = {}", getpid());
@@ -153,7 +150,8 @@ static void handle_sub_process()
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello aaa", 'c');
 	SPDLOG_INFO("origin func return: {}", res);
 	assert(res == 35);
-	managed_shared_memory segment(open_only, SHM_NAME);
+	bpftime_shm client(name, shm_open_type::SHM_OPEN_ONLY);
+	auto &segment = client.get_managed_segment();
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
 
 	// init the attach ctx
@@ -198,14 +196,11 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	config.set_vm_name("llvm");
 	spdlog::set_level(spdlog::level::debug);
 	SPDLOG_INFO("parent process start");
-	bpftime::shm_remove remover(SHM_NAME);
-
-	// The side that creates the mapping
-	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
-	// Use default max_fd_count for tests
-	const size_t test_max_fd_count = DEFAULT_MAX_FD_COUNT;
-	auto manager =
-		segment.construct<handler_manager>(HANDLER_NAME)(segment, test_max_fd_count);
+	test_shm_name name("my_shm_attach_test");
+	::shm_remove remover(name);
+	bpftime_shm server(name, shm_open_type::SHM_CREATE_ONLY);
+	auto &segment = server.get_managed_segment();
+	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
 	auto &manager_ref = *manager;
 
 	// open the object file
@@ -253,7 +248,7 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 
 	int pid = fork();
 	if (pid == 0) {
-		handle_sub_process();
+		handle_sub_process(name);
 	} else {
 		int status;
 		int ret = waitpid(pid, &status, 0);
