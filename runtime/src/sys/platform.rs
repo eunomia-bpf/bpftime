@@ -31,14 +31,11 @@ extern "C" {
 extern "C" {
     fn sysconf(name: i32) -> isize;
     fn bpftime_host_tls() -> *mut c_void;
-    fn bpftime_host_has_vcpu_locks() -> i32; // False until global SHM is ready.
     fn bpftime_host_vcpu_slot_count() -> i32;
     fn bpftime_host_try_lease_vcpu(cpu: i32) -> i32;
     fn bpftime_host_release_vcpu(vcpu: i32);
-    fn bpftime_host_async_ring() -> *mut c_void;
-    fn bpftime_host_ring_try_claim(ring: *mut c_void, hint: *mut u32) -> i32;
-    fn bpftime_host_ring_unlock(ring: *mut c_void, slot: i32);
-    fn bpftime_host_ring_real_ncpu(ring: *const c_void) -> u32;
+    fn bpftime_host_ring_try_claim(hint: *mut u32, cpu: *mut i32) -> i32;
+    fn bpftime_host_ring_unlock(slot: i32);
 }
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
 /// Per-thread state in the host's zeroed buffer; raw-pointer access only, so a signal re-entering on this thread never aliases a reference.
@@ -54,23 +51,18 @@ struct Tls {
     tc_dirty: bool,
     init: u32,
 }
-const TLS_DEFAULT: Tls = Tls {
-    bpf_cpu: OUTSIDE_EXEC,
-    real_cpu: LAZY_UNSET,
-    leased: false,
-    prefer_async: false,
-    async_slot: -1,
-    async_hint: 0,
-    tc_hits: [0; TC_HITS],
-    tc_dirty: false,
-    init: TLS_MAGIC,
-};
 const _: () = assert!(core::mem::size_of::<Tls>() <= 64);
 #[inline]
 fn tls() -> *mut Tls {
     let p = unsafe { bpftime_host_tls().cast::<Tls>() };
     if unsafe { (*p).init } != TLS_MAGIC {
-        unsafe { core::ptr::write(p, TLS_DEFAULT) }
+        // The host supplies zeroed TLS. Only these fields start nonzero.
+        unsafe {
+            (*p).bpf_cpu = OUTSIDE_EXEC;
+            (*p).real_cpu = LAZY_UNSET;
+            (*p).async_slot = -1;
+            (*p).init = TLS_MAGIC;
+        }
     }
     p
 }
@@ -108,18 +100,8 @@ pub(crate) fn bpftime_get_current_cpu() -> i32 {
 }
 // Claim an async ring slot and record it; returns the slot index or -1.
 unsafe fn claim_async(t: *mut Tls) -> i32 {
-    let ring = bpftime_host_async_ring();
-    if ring.is_null() {
-        return -1;
-    }
-    let mut hint = (*t).async_hint;
-    let slot = bpftime_host_ring_try_claim(ring, &mut hint);
-    (*t).async_hint = hint;
-    if slot < 0 {
-        return -1;
-    }
+    let slot = bpftime_host_ring_try_claim(&raw mut (*t).async_hint, &raw mut (*t).bpf_cpu);
     (*t).async_slot = slot;
-    (*t).bpf_cpu = bpftime_host_ring_real_ncpu(ring) as i32 + slot;
     slot
 }
 pub(crate) fn my_sched_getcpu() -> i32 {
@@ -136,7 +118,7 @@ pub(crate) fn my_sched_getcpu() -> i32 {
             return cpu;
         }
         // No vCPU slots (no shm or older segment): per-CPU maps use one column per real CPU.
-        if bpftime_host_has_vcpu_locks() == 0 {
+        if bpftime_host_vcpu_slot_count() == 0 {
             if cpu >= 0 {
                 (*t).bpf_cpu = cpu;
             }
@@ -176,9 +158,6 @@ pub(crate) fn bpftime_get_perf_output_cpu() -> i32 {
     }
 }
 pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
-    if unsafe { bpftime_host_has_vcpu_locks() } == 0 {
-        return bpftime_possible_cpus();
-    }
     match unsafe { bpftime_host_vcpu_slot_count() } {
         0 => bpftime_possible_cpus(),
         s => s,
@@ -223,11 +202,7 @@ pub(crate) fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
         (*t).prefer_async = prefer_async_slot;
         (*t).async_slot = -1;
         if (*t).tc_dirty {
-            core::ptr::write_bytes(
-                core::ptr::addr_of_mut!((*t).tc_hits).cast::<u8>(),
-                0,
-                TC_HITS,
-            );
+            (*t).tc_hits = [0; TC_HITS];
             (*t).tc_dirty = false;
         }
     }
@@ -237,10 +212,7 @@ pub(crate) fn bpftime_leave_bpf_exec() {
     let t = tls();
     unsafe {
         if (*t).async_slot >= 0 {
-            let ring = bpftime_host_async_ring();
-            if !ring.is_null() {
-                bpftime_host_ring_unlock(ring, (*t).async_slot);
-            }
+            bpftime_host_ring_unlock((*t).async_slot);
             (*t).async_slot = -1;
         }
         if (*t).leased {

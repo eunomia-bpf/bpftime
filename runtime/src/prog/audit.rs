@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 #[repr(C)]
+#[derive(Default)]
 pub(crate) struct Insn {
     code: u8,
     regs: u8,
@@ -11,10 +12,23 @@ pub(crate) struct Insn {
 
 impl Insn {
     fn src(&self) -> u8 {
-        if cfg!(target_endian = "little") {
-            self.regs >> 4
-        } else {
-            self.regs & 15
+        let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
+        (self.regs >> shift) & 15
+    }
+}
+
+// Only the program's private instruction copy is rewritten, before any audit.
+pub fn neutralize(code: &mut [Insn], notify: impl Fn(usize)) {
+    let mut words = code.iter_mut().enumerate();
+    while let Some((pc, i)) = words.next() {
+        if i.code == 0x18 {
+            words.next(); // LDDW payload
+        } else if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
+            *i = Insn {
+                code: 0x95,
+                ..Insn::default()
+            };
+            notify(pc);
         }
     }
 }
@@ -81,6 +95,27 @@ pub(crate) fn inspect(
         }
     }
     (rejected, bits)
+}
+
+// Return the rejected PC, count on success or -1 if host JIT is unavailable.
+pub fn validate(
+    words: impl ExactSizeIterator<Item = Insn> + Clone,
+    helpers: &[u8],
+    signal: bool,
+    vm: Option<&[u8]>,
+    external: bool,
+) -> (i64, u8) {
+    if external {
+        return (-1, 0); // AOT and device code cannot enter host JIT or traps.
+    }
+    // Only LLVM distinguishes local calls from helpers in signal programs.
+    let llvm = matches!(vm, Some(b"llvm"));
+    let (pc, bits) = inspect(words.clone(), helpers, signal, llvm);
+    let fallback = match vm {
+        Some(b"ubpf") => pc == words.len() && !ubpf_jit_safe(words),
+        _ => signal && !llvm,
+    };
+    (if fallback { -1 } else { pc as i64 }, bits)
 }
 
 // uBPF native code has no instruction budget. JA32 uses imm, other jumps use
