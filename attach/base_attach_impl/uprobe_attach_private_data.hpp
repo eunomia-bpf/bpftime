@@ -78,7 +78,7 @@ struct uprobe_attach_private_data final : public attach_private_data {
 		}
 		const uint64_t resolved =
 			(uintptr_t)resolve_function_addr_by_module_offset(
-				*resolved_module,
+				resolved_module->c_str(),
 				static_cast<uintptr_t>(offset));
 		if (resolved == 0) {
 			// Leave unmapped modules retryable instead of binding
