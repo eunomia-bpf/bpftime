@@ -1,7 +1,6 @@
 #include "../common_def.hpp"
 #include <boost/interprocess/creation_tags.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -16,25 +15,6 @@
 
 using namespace boost::interprocess;
 using namespace bpftime;
-
-TEST_CASE("Per-CPU maps keep each CPU's value 8-byte aligned, as the bpf syscall does",
-	  "[maps][per_cpu]")
-{
-	const test_shm_name shm_name("_PER_CPU_STRIDE_SHM");
-	shm_remove remover(shm_name);
-	managed_shared_memory mem(create_only, shm_name, 1 << 20);
-	// Three CPUs of a 4-byte value, each padded to 8 bytes.
-	const uint32_t in[6] = { 10, 0, 11, 0, 12, 0 };
-	uint32_t zero = 0;
-	array_map_impl array(mem, 4, 1, 3);
-	REQUIRE(array.elem_update_userspace(&zero, in, 0) == 0);
-	auto *a = static_cast<const uint32_t *>(array.elem_lookup_userspace(&zero));
-	REQUIRE((a != nullptr && a[0] == 10 && a[2] == 11 && a[4] == 12));
-	hash_map_impl hash(mem, per_cpu_hash_tag{}, 4, 4, 1, 3);
-	REQUIRE(hash.elem_update_userspace(&zero, in, 0) == 0);
-	auto *h = static_cast<const uint32_t *>(hash.elem_lookup_userspace(&zero));
-	REQUIRE((h != nullptr && h[0] == 10 && h[2] == 11 && h[4] == 12));
-}
 
 TEST_CASE("LRU per-CPU maps preserve CPU slices and avoid SHM leaks under eviction",
 	  "[maps][lru_percpu]")

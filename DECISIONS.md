@@ -373,6 +373,20 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - General BPF ISA, verifier, map semantics, helper behavior, and baseline performance belong in upstream suites (`linux/tools/testing/selftests/bpf` — `verifier` and `test_maps`/`prog_tests`, `bpf_conformance`, unmodified `bcc/libbpf-tools`, and `microsoft/bpf_performance`) rather than duplicating them in `runtime/unit-test/`.
   - Self-written Catch2 unit tests in `runtime/unit-test/` are reserved strictly for `bpftime`-specific userspace behavior that upstream kernel tests cannot cover (shared-memory layout/recovery, `LD_PRELOAD` / zero-alloc hot-path redlines, dead-owner recovery, cross-process races, Frida/trap attach mechanics) and must stay short and lean.
 
+- **2026-12-19: move attach and tail-call component tests out of `runtime/unit-test/` and drop generic helper/map cases covered by kernel selftests and bpf_conformance** (continues the 2026-12-16 kernel-selftest delegation and tracking issue #1394 workstream 1).
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  >
+  > 不要在 cpp 上面来费时间
+  >
+  > 必须每一个都是净减少
+  >
+  > runtime 的 unit test 也必须整理, 要么是 rust 的必要测试, 要么尽可能用内核测试替代, 要么移动出去.
+
+  - The frida/trap eBPF attach suites (the former `attach_with_ebpf/` directory, including their eBPF objects) move to `attach/frida_uprobe_attach_impl/test/` as the `bpftime_attach_ebpf_tests` target, and the tail-call/PROG_ARRAY suites move to `attach/base_attach_impl/test/` as the `bpftime_tailcall_tests` target. Both stay registered with CTest and run in the existing runtime CI job; frida-independent cases still build where the frida backend is unavailable.
+  - Generic userspace helper and map contracts already covered by upstream gates are deleted rather than duplicated: the `xdp_adjust_head` packet arithmetic and the basic `prandom_u32` stream behavior are covered by the bpf_conformance ISA suite; the cgroup-id helper, the prog/perf-array `get_next_key` walk, the generic `bpf_get_current_comm`/copy truncation cases, and the per-CPU value alignment case are covered by kernel `test_progs`/`test_maps`; and the user-to-kernel tail-call case duplicates the `tailcalls` prog test that runs on bpftime in the kernel-selftest gate. The bpftime-specific fork/cache reset, per-thread slot, shared-memory layout, dead-owner recovery, helper-vs-syscall access origin, concurrency, and ring-buffer boundary tests are all retained in place.
+  - The change is strictly net-negative, introduces no new test files beyond the relocated ones and no new CI workflow, and leaves `runtime/include/robust_shm_mutex.hpp` untouched.
+
 - **2026-12-19: remove generic userspace map Catch2 tests that duplicate upstream kernel selftests, keeping only bpftime-specific userspace boundaries** (executes the 2026-12-16 kernel-selftest delegation above).
 
   > runtime 的 unit test 也必须整理, 要么是 rust 的必要测试, 要么尽可能用内核测试替代, 要么移动出去.

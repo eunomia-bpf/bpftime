@@ -1,7 +1,15 @@
 add_subdirectory(base_attach_impl)
+if(UNIX AND NOT APPLE)
+  # Tail-call / PROG_ARRAY userspace tests relocated from runtime/unit-test.
+  add_subdirectory(base_attach_impl/test)
+endif()
 if(BPFTIME_ENABLE_FRIDA)
   add_subdirectory(frida_uprobe_attach_impl)
 endif()
+# Included unconditionally so the frida-independent attach tests still build
+# where the frida backend is unavailable (for example riscv64); frida-only
+# sources are guarded inside with if(TARGET bpftime_frida_uprobe_attach_impl).
+add_subdirectory(frida_uprobe_attach_impl/test)
 if(NOT DEFINED BPFTIME_TRAP_ATTACH_BUILD_TESTS)
   set(BPFTIME_TRAP_ATTACH_BUILD_TESTS ON)
 endif()

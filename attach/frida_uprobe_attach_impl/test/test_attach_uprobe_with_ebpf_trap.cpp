@@ -11,7 +11,7 @@
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include "helper.hpp"
+#include "attach_ebpf_helper.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "handler/handler_manager.hpp"

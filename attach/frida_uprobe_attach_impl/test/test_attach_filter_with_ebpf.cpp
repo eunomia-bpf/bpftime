@@ -1,7 +1,7 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm_internal.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include "helper.hpp"
+#include "attach_ebpf_helper.hpp"
 #include <spdlog/spdlog.h>
 #include <unit-test/common_def.hpp>
 #include <frida_uprobe_attach_impl.hpp>
