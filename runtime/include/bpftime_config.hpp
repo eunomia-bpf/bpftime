@@ -1,6 +1,7 @@
 #ifndef _CONFIG_MANAGER_HPP
 #define _CONFIG_MANAGER_HPP
 
+#include <bpftime_runtime_rs.h>
 #include <cstdlib>
 #include <atomic>
 #include <cstdint>
@@ -45,90 +46,31 @@ enum bpftime_verifier_mode {
 	BPFTIME_NO_VERIFY = 2,
 };
 
-// Packed process-local POD: low 13 bits hold window size + 1; zero means defaults.
-extern uint32_t probe_read_window_config_snapshot;
 // Process-local startup configuration captured once before SHM/logging.
-struct agent_bootstrap_config {
-	char global_shm_name[256];
-	char allow_process[1024];
-	char deny_process[1024];
-	char log_output[LOG_PATH_MAX_LEN];
-	char host_procfs[1024];
-	uint64_t system_analysis_tpbase_offset;
-	bool has_system_analysis_tpbase_offset;
-	bool has_log_output;
-	bool enable_agent_ipc;
-	bool go_seccomp;
-	bool invalid_process_filter;
-};
+using agent_bootstrap_config = BootstrapConfig;
 static_assert(std::is_trivially_copyable_v<agent_bootstrap_config>);
-const agent_bootstrap_config &get_agent_bootstrap_config() noexcept;
-void reload_agent_bootstrap_config_from_env() noexcept;
+inline agent_bootstrap_config bootstrap_config{};
+inline bool bootstrap_initialized = false;
 
-// Configuration for the bpftime runtime
-// Initialize the configuration from the environment variables
-struct runtime_config {
-	uint32_t probe_read_window_bytes = 512;
-	uint32_t probe_read_lookbehind_bytes = 64;
-	bool debug = false;
-	// Enable JIT?
-	bool jit_enabled = true;
+inline void reload_agent_bootstrap_config_from_env() noexcept
+{
+	bpftime_rs_bootstrap_config(&bootstrap_config);
+	bootstrap_initialized = true;
+}
 
-	// helper groups
-	bool enable_kernel_helper_group = true;
-	bool enable_ufunc_helper_group = false;
-	bool enable_shm_maps_helper_group = true;
+inline const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
+{
+	if (!bootstrap_initialized)
+		reload_agent_bootstrap_config_from_env();
+	return bootstrap_config;
+}
 
-	// Userspace verifier mode (see bpftime_verifier_mode enum)
-	// Default is BPFTIME_VERIFIER_WARNING: verification failure is a warning
-	bpftime_verifier_mode verifier_mode = BPFTIME_VERIFIER_WARNING;
-
-	// allow non builtin map types
-	// if enabled, when a eBPF application tries to create a map with a
-	// self-defined or non-buildin supported map type, if will not be
-	// rejected
-	bool allow_non_buildin_map_types = false;
-
-	// Use Frida's fuzzy backtracer for user stack collection. Accurate
-	// unwinding remains the default.
-	bool enable_frida_fuzzy_backtracer = false;
-
-	// memory size will determine the maximum size of the shared memory
-	// available for the eBPF programs and maps
-	// The value is in MB
-	int shm_memory_size = 50; // default to 50MB
-
-	// Maximum file descriptor count for handler manager
-	// This determines the size of the handler vector
-	// Default is DEFAULT_MAX_FD_COUNT (6144)
-	size_t max_fd_count = DEFAULT_MAX_FD_COUNT;
-
-	// specify the where the logger output should be written to
-	// It can be a file path or "console".
-	// If it is "console", the logger will output to stderr
-
-	// Here it is a variant, since this object (runtime_config) will be used
-	// for both local and shared memory
-	char logger_output_path[LOG_PATH_MAX_LEN] = DEFAULT_LOGGER_OUTPUT_PATH;
-	char vm_name[VM_NAME_MAX_LEN] = DEFAULT_VM_NAME;
-
-	// Optional: enable GDRCopy for host-side lookup of GPU maps.
-	bool enable_gpu_gdrcopy = false;
-	// If non-zero, GDRCopy is only attempted when per-key copy size <= this threshold.
-	// Set to 0 to disable the threshold (always attempt when enabled).
-	uint64_t gpu_gdrcopy_max_per_key_bytes =
-		DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES;
-
-	uint64_t map_gpu_thread_count = 0;
-	bool has_map_gpu_thread_count = false;
-
-	// Optional out-of-process async BPF execution offload (BPFTIME_ASYNC_EXEC):
-	// comma-separated "[!]<glob_or_#index>[:nth]" rules (empty = disabled;
-	// :0 / omitted on name = entry offload; :1..32 = N-th bpf_tail_call;
-	// leading '!' excludes matching programs from async offload).
-	char async_tail_call_rules[256] = "";
-	uint32_t async_tail_call_queue_size = 128;
-	uint32_t async_tail_call_stack_size = 16384;
+struct runtime_config : RuntimeConfig {
+	runtime_config() noexcept
+		: RuntimeConfig(bpftime_rs_config_defaults(
+			  DEFAULT_VM_NAME, DEFAULT_LOGGER_OUTPUT_PATH))
+	{
+	}
 
 	const char *get_logger_output_path() const
 	{
@@ -149,12 +91,20 @@ struct runtime_config {
 };
 
 static_assert(std::is_trivially_copyable_v<runtime_config>);
+static_assert(sizeof(runtime_config) == sizeof(RuntimeConfig));
+
+inline runtime_config construct_runtime_config_from_env() noexcept
+{
+	runtime_config config;
+	bpftime_rs_config_from_env(&config, []() noexcept {
+		return get_agent_bootstrap_config().go_seccomp;
+	});
+	return config;
+}
+
+// Packed process-local POD: low 13 bits hold window size + 1; zero means defaults.
+extern uint32_t probe_read_window_config_snapshot;
 void bpftime_set_probe_read_window_config(const runtime_config &config) noexcept;
-
-// Get the bpftime configuration from the environment variables
-// If the shared memory is not int, this should be called first
-runtime_config construct_runtime_config_from_env() noexcept;
-
 } // namespace bpftime
 
 #endif

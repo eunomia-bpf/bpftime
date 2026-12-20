@@ -3,6 +3,9 @@ add_library(bpftime-object OBJECT
     bpf_object.cpp
   )
 
+add_dependencies(bpftime-object bpftime_runtime_rs)
+target_include_directories(bpftime-object PUBLIC ${CMAKE_BINARY_DIR}/runtime/generated)
+
 # bpf_object.cpp uses no frida-gum; frida stays an assembly-layer dependency
 # and never enters this object library's link interface.
 if(${BPFTIME_BUILD_WITH_LIBBPF})

@@ -15,6 +15,83 @@ use crate::{
     prog::helpers::{self, PoisonNotify, ProbeRead},
 };
 use core::ffi::{c_char, c_void};
+use core::ffi::{c_char, c_void, CStr};
+
+#[repr(C)]
+pub struct BootstrapConfig {
+    pub(crate) global_shm_name: [c_char; 256],
+    pub(crate) allow_process: [c_char; 1024],
+    pub(crate) deny_process: [c_char; 1024],
+    pub(crate) log_output: [c_char; 1024],
+    pub(crate) host_procfs: [c_char; 1024],
+    pub(crate) system_analysis_tpbase_offset: u64,
+    pub(crate) has_system_analysis_tpbase_offset: bool,
+    pub(crate) has_log_output: bool,
+    pub(crate) enable_agent_ipc: bool,
+    pub(crate) go_seccomp: bool,
+    pub(crate) invalid_process_filter: bool,
+}
+
+#[repr(C)]
+pub struct RuntimeConfig {
+    pub(crate) probe_read_window_bytes: u32,
+    pub(crate) probe_read_lookbehind_bytes: u32,
+    pub(crate) debug: bool,
+    pub(crate) jit_enabled: bool,
+    pub(crate) enable_kernel_helper_group: bool,
+    pub(crate) enable_ufunc_helper_group: bool,
+    pub(crate) enable_shm_maps_helper_group: bool,
+    pub(crate) verifier_mode: u32,
+    pub(crate) allow_non_buildin_map_types: bool,
+    pub(crate) enable_frida_fuzzy_backtracer: bool,
+    pub(crate) shm_memory_size: i32,
+    pub(crate) max_fd_count: usize,
+    pub(crate) logger_output_path: [c_char; 1024],
+    pub(crate) vm_name: [c_char; 128],
+    pub(crate) enable_gpu_gdrcopy: bool,
+    pub(crate) gpu_gdrcopy_max_per_key_bytes: u64,
+    pub(crate) map_gpu_thread_count: u64,
+    pub(crate) has_map_gpu_thread_count: bool,
+    pub(crate) async_tail_call_rules: [c_char; 256],
+    pub(crate) async_tail_call_queue_size: u32,
+    pub(crate) async_tail_call_stack_size: u32,
+}
+
+// Consume each value before the next getenv. As in C, callers must keep
+// the environment stable during startup/reload.
+pub(crate) fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
+    extern "C" {
+        fn getenv(name: *const c_char) -> *const c_char;
+    }
+    let p = unsafe { getenv(key.as_ptr()) };
+    read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_bootstrap_config(config: *mut BootstrapConfig) {
+    crate::config::bootstrap(&mut *config)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_config_defaults(
+    vm: *const c_char,
+    log: *const c_char,
+) -> RuntimeConfig {
+    crate::config::defaults(
+        CStr::from_ptr(vm).to_bytes(),
+        CStr::from_ptr(log).to_bytes(),
+    )
+}
+
+type GoSeccomp = extern "C" fn() -> bool;
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_config_from_env(
+    config: *mut RuntimeConfig,
+    go_seccomp: GoSeccomp,
+) {
+    crate::config::apply(&mut *config, || go_seccomp())
+}
 
 #[repr(C)]
 pub struct QueueStackMap {

@@ -10,7 +10,7 @@ add_library(
 # copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS}
 # ("linux/perf_event.h"); depending only on the libbpf download step lets a
 # partially written header race the compile as "unterminated #ifndef".
-add_dependencies(bpftime_kernel_user_map_impl libbpf copy_headers)
+add_dependencies(bpftime_kernel_user_map_impl libbpf copy_headers bpftime_runtime_rs)
 
 target_include_directories(bpftime_kernel_user_map_impl
   PUBLIC
@@ -20,6 +20,7 @@ target_include_directories(bpftime_kernel_user_map_impl
   PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/runtime/src
+  ${CMAKE_BINARY_DIR}/runtime/generated
   ${CMAKE_SOURCE_DIR}/runtime/include
   ${CMAKE_SOURCE_DIR}/vm/vm-core/include
   ${CMAKE_SOURCE_DIR}/vm/compat/include

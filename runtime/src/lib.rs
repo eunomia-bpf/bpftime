@@ -26,6 +26,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
+mod config;
 mod ffi;
 pub(crate) mod map;
 pub(crate) mod prog;

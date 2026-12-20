@@ -28,7 +28,10 @@ fn ctype(t: &str) -> String {
     if let Some(inner) = t.strip_prefix("*const ") {
         return format!("const {} *", ctype(inner));
     }
-    if matches!(t, "QueueStackMap" | "BloomFilter" | "StackTraceMap") {
+    if matches!(
+        t,
+        "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
+    ) {
         return t.into();
     }
     match t {
@@ -38,6 +41,7 @@ fn ctype(t: &str) -> String {
         "Resolver" => "void *(*)(const char *)",
         "u8" => "uint8_t",
         "ProgFdValidate" => "int32_t (*)(int32_t)",
+        "GoSeccomp" => "bool (*)(void)",
         "ProgArrayNotify" => "void (*)(void)",
         "Option<BpfSyscall>" => "long (*)(long, void *, size_t)",
         "ProbeRead" => "int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)",
@@ -118,11 +122,16 @@ fn main() {
             .filter(|f| !f.is_empty())
         {
             let (key, ty) = field.split_once(':').unwrap();
-            structs.push_str(&format!(
-                "    {} {};\n",
-                ctype(ty),
-                key.trim().trim_start_matches("pub(crate) ")
-            ));
+            let key = key.trim().trim_start_matches("pub(crate) ");
+            if let Some(len) = ty
+                .trim()
+                .strip_prefix("[c_char; ")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                structs.push_str(&format!("    char {key}[{len}];\n"));
+            } else {
+                structs.push_str(&format!("    {} {key};\n", ctype(ty)));
+            }
         }
         structs.push_str(&format!("}} {name};\n"));
     }

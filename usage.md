@@ -136,7 +136,7 @@ LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
 
 ## Configurations for runtime
 
-Some configurations can be set in the environment variables to control the runtime behavior. For the full definition of the environment variables, see [https://github.com/eunomia-bpf/bpftime/blob/master/runtime/include/bpftime_config.hpp](https://github.com/eunomia-bpf/bpftime/blob/master/runtime/include/bpftime_config.hpp).
+Some configurations can be set in the environment variables to control the runtime behavior. See the [runtime configuration parser](runtime/src/config.rs) for defaults and validation.
 
 ### Run with JIT enabled or disabled
 
@@ -245,7 +245,7 @@ default accurate unwinding behavior.
 
 ### Environment variable reference
 
-Every `BPFTIME_*` variable that the runtime, the agent, the syscall server and the attach backends read on master, with the code that reads it. Variables in `runtime/src/bpftime_config.cpp` are read by the loader (syscall server) and stored in shared memory, so agents use the loader's values; the others are read directly by the process named in the "Read in" column.
+Every `BPFTIME_*` variable that the runtime, the agent, the syscall server and the attach backends read on master, with the code that reads it. Variables in `runtime/src/config.rs` are read by the loader (syscall server) and stored in shared memory, so agents use the loader's values; the others are read directly by the process named in the "Read in" column.
 
 A new environment variable needs a maintainer's agreement before it is added, in an issue or in a maintainer's comment on the pull request ([`DECISIONS.md`](DECISIONS.md), 2026-11-26 and 2026-12-14).
 
@@ -253,23 +253,23 @@ General runtime:
 
 | Variable | Read in | Effect |
 | --- | --- | --- |
-| `BPFTIME_GLOBAL_SHM_NAME` | `bpftime_config.cpp` | Name of the shared-memory segment. Default `bpftime_maps_shm`. |
-| `BPFTIME_SHM_MEMORY_MB` | `bpftime_config.cpp` | Size of the segment in MB, clamped to 1–10240. Default 50. |
-| `BPFTIME_MAX_FD_COUNT` | `bpftime_config.cpp` | Size of the handler (fd) table, clamped to 128–1048576. Default 6144. |
-| `BPFTIME_LOG_OUTPUT` | `bpftime_config.cpp`, `agent-transformer.cpp` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
-| `BPFTIME_DISABLE_JIT` | `bpftime_config.cpp` | Set (any value) to run programs in the interpreter. |
-| `BPFTIME_VM_NAME` | `bpftime_config.cpp` | VM backend, `llvm` or `ubpf`. Default `llvm` when built with the LLVM JIT, otherwise `ubpf`. |
-| `BPFTIME_VERIFIER_LEVEL` | `bpftime_config.cpp` | Userspace verifier mode: `STRICT`, `WARNING` (default) or `NO_VERIFY`. See [Verifier](#verifier). |
-| `BPFTIME_HELPER_GROUPS` | `bpftime_config.cpp` | Comma-separated helper groups to enable (`kernel`, `ufunc`, `shm_map`). Unset enables all three. |
-| `BPFTIME_ALLOW_EXTERNAL_MAPS` | `bpftime_config.cpp` | Set to accept map types bpftime does not implement. See [Allow external maps](#allow-external-maps). |
-| `BPFTIME_FRIDA_FUZZY_BACKTRACER` | `bpftime_config.cpp` | Set to use Frida's fuzzy stack unwinder. See [Use fuzzy stack unwinding](#use-fuzzy-stack-unwinding). |
-| `BPFTIME_PROBE_READ_WINDOW_BYTES` | `bpftime_config.cpp` | Read-ahead window of the probe-read cache, 0–512 bytes. Default 512. |
-| `BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` | `bpftime_config.cpp` | Bytes the window starts before the requested address, 0–512 and at most the window. Default 64. |
-| `BPFTIME_ASYNC_EXEC` | `bpftime_config.cpp` | Allowlist (`<glob_or_#index>[:nth]`) of programs to run out of process in the loader, at entry or at their N-th `bpf_tail_call` (`DECISIONS.md`, 2026-12-13). Unset: every program runs synchronously. |
-| `BPFTIME_ASYNC_EXEC_QUEUE_SIZE` | `bpftime_config.cpp` | Ring size for those runs, rounded up to a power of two in 16–512. Default 128. |
-| `BPFTIME_ASYNC_EXEC_STACK_SIZE` | `bpftime_config.cpp` | Stack snapshot bytes captured with each queued run, 0–65536. Default 16384. |
+| `BPFTIME_GLOBAL_SHM_NAME` | `config.rs` | Name of the shared-memory segment. Default `bpftime_maps_shm`. |
+| `BPFTIME_SHM_MEMORY_MB` | `config.rs` | Size of the segment in MB, clamped to 1–10240. Default 50. |
+| `BPFTIME_MAX_FD_COUNT` | `config.rs` | Size of the handler (fd) table, clamped to 128–1048576. Default 6144. |
+| `BPFTIME_LOG_OUTPUT` | `config.rs`, `agent-transformer.cpp` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
+| `BPFTIME_DISABLE_JIT` | `config.rs` | Set (any value) to run programs in the interpreter. |
+| `BPFTIME_VM_NAME` | `config.rs` | VM backend, `llvm` or `ubpf`. Default `llvm` when built with the LLVM JIT, otherwise `ubpf`. |
+| `BPFTIME_VERIFIER_LEVEL` | `config.rs` | Userspace verifier mode: `STRICT`, `WARNING` (default) or `NO_VERIFY`. See [Verifier](#verifier). |
+| `BPFTIME_HELPER_GROUPS` | `config.rs` | Comma-separated helper groups to enable (`kernel`, `ufunc`, `shm_map`). Unset enables all three. |
+| `BPFTIME_ALLOW_EXTERNAL_MAPS` | `config.rs` | Set to accept map types bpftime does not implement. See [Allow external maps](#allow-external-maps). |
+| `BPFTIME_FRIDA_FUZZY_BACKTRACER` | `config.rs` | Set to use Frida's fuzzy stack unwinder. See [Use fuzzy stack unwinding](#use-fuzzy-stack-unwinding). |
+| `BPFTIME_PROBE_READ_WINDOW_BYTES` | `config.rs` | Read-ahead window of the probe-read cache, 0–512 bytes. Default 512. |
+| `BPFTIME_PROBE_READ_LOOKBEHIND_BYTES` | `config.rs` | Bytes the window starts before the requested address, 0–512 and at most the window. Default 64. |
+| `BPFTIME_ASYNC_EXEC` | `config.rs` | Allowlist (`<glob_or_#index>[:nth]`) of programs to run out of process in the loader, at entry or at their N-th `bpf_tail_call` (`DECISIONS.md`, 2026-12-13). Unset: every program runs synchronously. |
+| `BPFTIME_ASYNC_EXEC_QUEUE_SIZE` | `config.rs` | Ring size for those runs, rounded up to a power of two in 16–512. Default 128. |
+| `BPFTIME_ASYNC_EXEC_STACK_SIZE` | `config.rs` | Stack snapshot bytes captured with each queued run, 0–65536. Default 16384. |
 
-Agent start-up (`runtime/src/bpftime_config.cpp`, read before the agent touches shared memory):
+Agent start-up (`runtime/src/config.rs`, read before the agent touches shared memory):
 
 | Variable | Effect |
 | --- | --- |
@@ -312,9 +312,9 @@ GPU:
 | `BPFTIME_PTXPASS_LIBRARIES` | `nv_attach_impl` | PTX pass libraries to load instead of the built-in default. |
 | `BPFTIME_PTX_COMPILER_LIB` | `nv_attach_impl` | Path of the PTX compiler library. |
 | `BPFTIME_SM_ARCH` | `nv_attach_utils.cpp` | GPU SM architecture (for example `sm_80`) instead of the detected one. |
-| `BPFTIME_GPU_ARRAY_GDRCOPY` | `bpftime_config.cpp` | `1`: use GDRCopy for host-side lookups in GPU array maps. |
-| `BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES` | `bpftime_config.cpp` | Largest per-key value the GDRCopy path handles, up to 1 GiB; `0` means no limit. |
-| `BPFTIME_MAP_GPU_THREAD_COUNT` | `bpftime_config.cpp` | Thread count GPU maps are sized for, instead of the count in the map attributes. |
+| `BPFTIME_GPU_ARRAY_GDRCOPY` | `config.rs` | `1`: use GDRCopy for host-side lookups in GPU array maps. |
+| `BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES` | `config.rs` | Largest per-key value the GDRCopy path handles, up to 1 GiB; `0` means no limit. |
+| `BPFTIME_MAP_GPU_THREAD_COUNT` | `config.rs` | Thread count GPU maps are sized for, instead of the count in the map attributes. |
 | `BPFTIME_ROCM_ATTACH` | `agent.cpp` | `1`: let the agent register as a ROCm profiler tool. `bpftime start --rocm` sets it. |
 
 `BPFTIME_USED` is set by the agent in the processes it runs in; `BPFTIME_LUTHIER_*` and `BPFTIME_TEST_AGENT_READY` are only read by the ROCm example tools.

@@ -16,13 +16,6 @@
 #include <string>
 #include <unistd.h>
 
-extern "C" {
-uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
-			      uint64_t p2, uint64_t p3);
-uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
-			       uint64_t data_len);
-}
-
 // Run fn with stdout redirected into a pipe and return what it printed.
 // Keep fn free of Catch2 assertions: success reporters (-s/--success) would
 // otherwise write into the captured pipe.

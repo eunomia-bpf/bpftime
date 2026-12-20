@@ -46,6 +46,17 @@
 
 namespace bpftime
 {
+alignas(std::atomic_ref<uint32_t>::required_alignment)
+uint32_t probe_read_window_config_snapshot;
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
+void bpftime_set_probe_read_window_config(const runtime_config &config) noexcept
+{
+	const auto bytes = std::min(config.probe_read_window_bytes, 512u);
+	const auto pre = std::min(config.probe_read_lookbehind_bytes, bytes);
+	std::atomic_ref(probe_read_window_config_snapshot)
+		.store((bytes + 1) | (pre << 13), std::memory_order_relaxed);
+}
+
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
 namespace
 {
