@@ -270,6 +270,13 @@ jobs:
           - false
 
     steps:
+      - name: Install example dependencies
+        run: |
+          if [ "${{matrix.container.name}}" = "ubuntu" ]; then
+            apt-get update -y && apt-get install -y curl libssl-dev
+          else
+            dnf install -y curl openssl openssl-devel which
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/checkout@v4
       - name: Initialize required submodules
@@ -305,13 +312,6 @@ jobs:
         run: |
           chmod +x ~/.bpftime/*
           ls ~/.bpftime
-      - name: Install OpenSSL development headers (and which, used by funclatency)
-        run: |
-          if [ "${{matrix.container.name}}" = "ubuntu" ]; then
-            apt-get update -y && apt-get install -y libssl-dev
-          else
-            dnf install -y openssl openssl-devel which
-          fi
       - name: Set BPFTIME_VM_NAME for ubpf # Set environment variable when llvm-jit is disabled
         if: "!matrix.enable_jit"
         run: |
