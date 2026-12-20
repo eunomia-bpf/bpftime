@@ -135,27 +135,16 @@ endif()
 if(${BPFTIME_UBPF_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UBPF_JIT=1)
 endif()
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-  COMMAND /bin/bash ${CMAKE_CURRENT_SOURCE_DIR}/generate_syscall_id_table.sh "${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h"
-  USES_TERMINAL
-)
-add_custom_target(
-  syscall_id_table
-  DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-)
-
 message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
 
 
 target_include_directories(${PROJECT_NAME}
   PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../vm/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../attach/nv_attach_impl/include
   ${SPDLOG_INCLUDE}
   ${Boost_INCLUDE_DIRS}
 )
@@ -261,7 +250,7 @@ if(APPLE)
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
   target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
-			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
+			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include ${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server)
 endif()
 
 set(RUNTIME_LINK_LIBS
