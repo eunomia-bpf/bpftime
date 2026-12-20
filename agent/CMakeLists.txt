@@ -142,6 +142,8 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   endif()
 
   add_executable(bpftime_agent_tests test/test_agent_dlopen_uprobe.cpp)
+  # Keep the in-process probe function large enough for Frida in Release.
+  target_compile_options(bpftime_agent_tests PRIVATE -O0)
   foreach(_vm IN ITEMS llvm ubpf)
     if(TARGET bpftime_${_vm}_vm_obj)
       target_sources(bpftime_agent_tests PRIVATE
@@ -171,7 +173,8 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   # includes frida headers directly names it; runtime and the trap target
   # propagate their include trees as PUBLIC usage requirements.
   target_include_directories(bpftime_agent_tests PRIVATE
-    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR})
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR}
+    "${CMAKE_SOURCE_DIR}/third_party/libbpf/include")
   add_dependencies(bpftime_agent_tests
     bpftime-agent bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
   if(TARGET bpftime_text_segment_transformer AND
