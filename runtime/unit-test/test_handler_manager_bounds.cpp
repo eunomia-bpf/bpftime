@@ -104,6 +104,12 @@ TEST_CASE("handler name limits and long-name spill pool")
 				bpf_map_attr{}) == -ENAMETOOLONG);
 	errno = EDOM;
 	REQUIRE(shm.add_bpf_prog(10, nullptr, 1, "invalid", 0) == -EINVAL);
+	ebpf_inst word{};
+	REQUIRE(shm.add_bpf_prog(10, &word, 0, "empty", 0) == -EINVAL);
+	REQUIRE(shm.add_bpf_prog(10, &word, SIZE_MAX, "overflow", 0) ==
+		-EINVAL);
+	auto *wrapped = reinterpret_cast<const ebpf_inst *>(UINTPTR_MAX - 7);
+	REQUIRE(shm.add_bpf_prog(10, wrapped, 1, "wrapped", 0) == -EINVAL);
 	REQUIRE(shm.add_uprobe(11, getpid(), "libc.so.6", UINT64_MAX, false,
 			       0) == -EINVAL);
 	REQUIRE(errno == EDOM);
