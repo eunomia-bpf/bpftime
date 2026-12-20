@@ -93,7 +93,10 @@ const _: () = assert!(
 );
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn shm_open(name: *const u8, oflag: i32, mode: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn shm_open(name: *const u8, oflag: i32, ...) -> i32;
     fn shm_unlink(name: *const u8) -> i32;
     fn ftruncate(fd: i32, length: isize) -> i32;
     fn mmap(
@@ -106,7 +109,7 @@ extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn close(fd: i32) -> i32;
-    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
 // The thread-local errno accessor is libc-specific: glibc exposes
