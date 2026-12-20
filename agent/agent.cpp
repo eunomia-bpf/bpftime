@@ -137,6 +137,8 @@ static void reset_syscall_trace_global() noexcept
 #endif
 }
 
+static void request_refresh(const char *data);
+
 extern "C" __attribute__((visibility("default"))) void
 bpftime_agent_control(const gchar *data)
 {
@@ -145,7 +147,7 @@ bpftime_agent_control(const gchar *data)
 	// copies into the same target process (Frida typically loads via
 	// /proc/self/fd/*).
 	install_agent_bootstrap_logger();
-	(void)update_session(session_op::refresh, data);
+	request_refresh(data);
 }
 
 static agent_control_fn_t find_other_loaded_agent_control()
@@ -207,6 +209,7 @@ static const char refresh_prefix[] = "refresh ";
 static const size_t refresh_prefix_len = sizeof(refresh_prefix) - 1;
 static int agent_ipc_fd;
 static bool agent_ipc_stop;
+static std::atomic<bool> ipc_pending{ false };
 
 static bool try_forward_to_existing_agent(const char *data)
 {
@@ -239,8 +242,9 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 	bool refresh = !strncmp(req, refresh_prefix, refresh_prefix_len);
 	if (!refresh && !token_is(req, len, "detach"))
 		return "unknown\n";
-	// Only the dedicated IPC worker can defer a request behind a late
-	// load. Bound retries by the existing one-second IPC timeout.
+	// Give the single IPC worker priority over repeated dlopen scans.
+	// Only this worker retries, within the existing socket timeout.
+	ipc_pending.store(true);
 	int rc;
 	for (int ms = 0;; ms += 10) {
 		rc = refresh ? update_session(session_op::refresh,
@@ -254,6 +258,7 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 		}
 		usleep(10 * 1000);
 	}
+	ipc_pending.store(false);
 	if (!rc)
 		return "ok\n";
 	if (rc == session_exception)
@@ -340,6 +345,17 @@ static void start_agent_ipc_server_once()
 	}
 	pthread_detach(tid);
 	atexit(stop_agent_ipc);
+#endif
+}
+
+static void request_refresh(const char *data)
+{
+	if (update_session(session_op::refresh, data) != session_busy)
+		return;
+#ifdef __linux__
+	// Injection can race a host load before the IPC worker has started.
+	start_agent_ipc_server_once();
+	(void)try_forward_to_existing_agent(data);
 #endif
 }
 
@@ -634,7 +650,7 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 			    expected != AGENT_UPDATING)
 				*stay_resident = FALSE;
 			else if (parse_injected_args(data, false)) {
-				(void)update_session(session_op::refresh, data);
+				request_refresh(data);
 				*stay_resident = TRUE;
 			} else
 				start_agent_ipc_server_once();
@@ -851,7 +867,7 @@ dlopen(const char *filename, int flags)
 
 	agent_loader_scope loader_scope;
 	void *handle = dlopen_as_caller(filename, flags, caller);
-	if (handle && filename && !(flags & RTLD_NOLOAD))
+	if (handle && filename && !(flags & RTLD_NOLOAD) && !ipc_pending.load())
 		(void)update_session(session_op::late_attach);
 	return handle;
 }
