@@ -89,6 +89,8 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Build-generated C header, nothing checked in**: `runtime/build.rs` already scans `#[no_mangle] pub extern "C" fn` signatures; the five new prototypes are emitted into `${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_runtime_rs.h` automatically, so no hand-written ABI header is added to git and it cannot drift.
   - **Native no_std/panic gates, no scanner**: the module uses only `core::sync::atomic`, rejects every out-of-range fd with a Linux `errno`, and never indexes or unwraps on the shared-memory region, so no path can panic; the existing `panic = "abort"` profile plus the crate `#[panic_handler]` keep the link-time zero-panic guard and no `std`/`alloc`/external crate enters the static archive (verified offline on `x86_64` and `aarch64-unknown-linux-gnu`).
   - **Relocatable shared-memory layout and ABI guard**: the Rust region is referenced only through a boost `offset_ptr<uint8_t>` allocated from the segment manager (no raw pointer in shared memory); `shm_abi_version` gains one extra marker so a segment written by the previous layout fails `abi_valid()` and fails open instead of being reinterpreted. The architecture-neutral 6144-slot/2 MiB footprint `static_assert` and every existing invariant/ABI comment are retained.
+- **2026-12-20: delete the remaining queue, stack, bloom-filter and stack-trace C++ map shells**.
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
 
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 

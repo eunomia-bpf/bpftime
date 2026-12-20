@@ -196,7 +196,7 @@ TEST_CASE("get_stack and get_stackid populate caller stack_walk_data in place")
 		bpftime::bpf_map_type::BPF_MAP_TYPE_STACK_TRACE);
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = 8 * sizeof(uint64_t);
-	attr.max_ents = 64;
+	attr.max_ents = 1; // Force distinct stacks to collide.
 	map_fd = bpftime_maps_create(-1, "stack_in_place", attr);
 	REQUIRE(map_fd >= 0);
 	mock_stack = { 0xaaaa0001ULL, 0xbbbb0002ULL, 0xcccc0003ULL };
@@ -209,6 +209,24 @@ TEST_CASE("get_stack and get_stackid populate caller stack_walk_data in place")
 	int64_t sid = bpftime_get_stackid(0, static_cast<uint64_t>(map_fd),
 					  BPF_F_USER_STACK | 1, 0, 0);
 	REQUIRE(sid >= 0);
+	uint32_t key = static_cast<uint32_t>(sid);
+	++mock_stack[1];
+	REQUIRE(bpftime_get_stackid(0, map_fd, BPF_F_USER_STACK | 1, 0, 0) ==
+		-EEXIST);
+	REQUIRE(bpftime_get_stackid(0, map_fd,
+				    BPF_F_USER_STACK | BPF_F_FAST_STACK_CMP | 1,
+				    0, 0) == sid);
+	auto *stored = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &key));
+	REQUIRE(stored != nullptr);
+	REQUIRE(stored[0] == buffer[0]);
+	REQUIRE(bpftime_get_stackid(0, map_fd,
+				    BPF_F_USER_STACK | BPF_F_REUSE_STACKID | 1,
+				    0, 0) == sid);
+	stored = static_cast<const uint64_t *>(
+		bpftime_map_lookup_elem(map_fd, &key));
+	REQUIRE(stored != nullptr);
+	REQUIRE(stored[0] == mock_stack[1]);
 	mock_outside_hook = true;
 	REQUIRE(bpftime_get_stackid(0, static_cast<uint64_t>(map_fd),
 				    BPF_F_USER_STACK | BPF_F_REUSE_STACKID, 0,
