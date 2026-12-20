@@ -21,19 +21,6 @@ set(TEST_SOURCES
     test/non_kernel_helper.cpp
 )
 
-if(NOT TARGET Catch2)
-    message(STATUS "Adding Catch2 by FetchContent at bpftime-verifier")
-    Include(FetchContent)
-
-    FetchContent_Declare(
-        Catch2
-        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-        GIT_TAG v3.0.1
-    )
-
-    FetchContent_MakeAvailable(Catch2)
-endif()
-
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_verifier_tests ${TEST_SOURCES})
 
@@ -51,3 +38,34 @@ else ()
 endif()
 target_include_directories(bpftime_verifier_tests PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
 add_test(NAME bpftime_verifier_tests COMMAND bpftime_verifier_tests)
+
+# Ordinary userspace-array JSON transactions. GNU ld wrapping delegates to
+# the real verifier registry; no descriptor stub or production fault-injection
+# hook is used. The Itanium/libstdc++ symbols require the supported toolchain.
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT BUILD_SHARED_LIBS AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("
+        #include <map>
+        #ifndef __GLIBCXX__
+        #error This test requires libstdc++
+        #endif
+        int main() { return 0; }
+    " BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
+    if(BPFTIME_JSON_VERIFIER_TEST_LIBSTDCXX)
+        add_executable(bpftime_json_verifier_tests
+            test/test_bpftime_json_verifier.cpp
+            ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp)
+        target_include_directories(bpftime_json_verifier_tests PRIVATE
+            "${CMAKE_SOURCE_DIR}/tools/bpftimetool")
+        target_compile_definitions(bpftime_json_verifier_tests PRIVATE
+            ENABLE_BPFTIME_VERIFIER)
+        target_link_libraries(bpftime_json_verifier_tests PRIVATE
+            runtime bpftime-verifier Catch2::Catch2WithMain)
+        target_link_options(bpftime_json_verifier_tests PRIVATE
+            "-Wl,--wrap=_ZN7bpftime8verifier19get_map_descriptorsEv"
+            "-Wl,--wrap=_ZN7bpftime8verifier19set_map_descriptorsERKSt3mapIiNS0_20BpftimeMapDescriptorESt4lessIiESaISt4pairIKiS2_EEE")
+        add_test(NAME bpftime_json_verifier_tests COMMAND bpftime_json_verifier_tests)
+        set_tests_properties(bpftime_json_verifier_tests PROPERTIES TIMEOUT 60)
+    endif()
+endif()

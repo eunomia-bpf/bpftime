@@ -15,46 +15,15 @@
 #include <cstdint>
 #include <cstring>
 #include <linux/bpf.h>
-#include <string>
 #include <unistd.h>
-
-namespace
-{
-struct shm_fixture {
-	bool initialized = false;
-	shm_fixture()
-	{
-		const std::string name =
-			"bpftime_dup3_equal_fd_" + std::to_string(getpid());
-		setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		initialized = true;
-	}
-	~shm_fixture()
-	{
-		if (initialized) {
-			bpftime_destroy_global_shm();
-			bpftime_remove_global_shm();
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-		}
-	}
-};
-} // namespace
+#include "test_fixtures.hpp"
 
 TEST_CASE("dup3 of a map fd onto itself returns EINVAL and keeps the map",
 	  "[syscall][fd-lifecycle]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_dup3_equal_fd");
 
-	bpftime::bpf_map_attr attr{};
-	attr.type = BPF_MAP_TYPE_ARRAY;
-	attr.key_size = sizeof(uint32_t);
-	attr.value_size = sizeof(uint64_t);
-	attr.max_ents = 4;
+	const auto attr = make_test_array_map_attr(4);
 	const int fd = bpftime_maps_create(-1, "dup3_self_map", attr);
 	REQUIRE(fd >= 0);
 
@@ -87,13 +56,9 @@ TEST_CASE("dup3 of a map fd onto itself returns EINVAL and keeps the map",
 TEST_CASE("dup3 onto a different fd still shares the map implementation",
 	  "[syscall][fd-lifecycle]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_dup3_equal_fd");
 
-	bpftime::bpf_map_attr attr{};
-	attr.type = BPF_MAP_TYPE_ARRAY;
-	attr.key_size = sizeof(uint32_t);
-	attr.value_size = sizeof(uint64_t);
-	attr.max_ents = 4;
+	const auto attr = make_test_array_map_attr(4);
 	const int fd = bpftime_maps_create(-1, "dup3_other_map", attr);
 	REQUIRE(fd >= 0);
 	// Slots come from the high end downward, so the next free slot is lower.

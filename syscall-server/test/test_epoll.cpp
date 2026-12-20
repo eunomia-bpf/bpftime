@@ -5,7 +5,7 @@
 #if __linux__
 #include "bpftime_shm.hpp"
 #include "local_epoll.hpp"
-#include "common_def.hpp"
+#include "test_fixtures.hpp"
 #include "syscall_context.hpp"
 #include <boost/scope_exit.hpp>
 #include <array>
@@ -16,7 +16,6 @@
 #include <linux/bpf.h>
 #include <pthread.h>
 #include <sys/epoll.h>
-#include <string>
 #include <unistd.h>
 #include <vector>
 #include <thread>
@@ -57,38 +56,18 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 		REQUIRE(sigaddset(&before, SIGTERM) == 0);
 		REQUIRE(sigaddset(&before, SIGUSR1) == 0);
 	}
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const bool had_name = old_name != nullptr;
-	const std::string previous_name = old_name ? old_name : "";
-	const std::string name = "EpollTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
+	scoped_test_shm shm("EpollTestShm");
 	std::vector<int> fds;
-	bool initialized = false;
 	BOOST_SCOPE_EXIT_ALL(&)
 	{
 		pthread_sigmask(SIG_SETMASK, &original, nullptr);
-		if (initialized) {
-			for (int fd : fds) {
-				if (fd >= 0) {
-					bpftime_close(fd);
-					close(fd);
-				}
+		for (int fd : fds) {
+			if (fd >= 0) {
+				bpftime_close(fd);
+				close(fd);
 			}
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
 		}
-		if (had_name)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
-			       1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	};
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	initialized = true;
 	const int epoll_fd = bpftime_epoll_create();
 	fds.push_back(epoll_fd);
 	REQUIRE(epoll_fd >= 0);
@@ -169,10 +148,7 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 	  "[epoll][ringbuf][dup]")
 {
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const std::string prev = old_name ? old_name : "";
-	const std::string name = "EpollDupShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
+	scoped_test_shm shm("EpollDupShm");
 	int fds[16];
 	size_t fd_count = 0;
 	auto track = [&](int fd) {
@@ -196,18 +172,7 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 				bpftime_close(fds[i]);
 				close(fds[i]);
 			}
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-		if (old_name)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(), 1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	};
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	auto make_rb = [&]() {
 		return track(bpftime_maps_create(
@@ -298,6 +263,25 @@ static void epoll_signal_test_handler(int)
 	epoll_signal_test_seen = 1;
 }
 
+// Drains leftover pending SIGINT while it stays blocked, restores the
+// original signal mask and resets the default SIGINT disposition, so a
+// signal raised by a previous case cannot fire on the next unblock.
+static void drain_sigint_and_restore(const sigset_t &original)
+{
+	sigset_t drain;
+	sigemptyset(&drain);
+	sigaddset(&drain, SIGINT);
+	const timespec zero{ .tv_sec = 0, .tv_nsec = 0 };
+	siginfo_t drained;
+	while (sigtimedwait(&drain, &drained, &zero) >= 0) {
+	}
+	pthread_sigmask(SIG_SETMASK, &original, nullptr);
+	struct sigaction reset;
+	std::memset(&reset, 0, sizeof(reset));
+	reset.sa_handler = SIG_DFL;
+	sigaction(SIGINT, &reset, nullptr);
+}
+
 TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	  "[epoll]")
 {
@@ -309,13 +293,8 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	int send_result = 0;
 	sigset_t original;
 	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const bool had_name = old_name != nullptr;
-	const std::string previous_name = old_name ? old_name : "";
-	const std::string name = "EpollSignalShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
+	scoped_test_shm shm("EpollSignalShm");
 	std::vector<int> fds;
-	bool initialized = false;
 	BOOST_SCOPE_EXIT_ALL(&)
 	{
 		epoll_signal_after_probe = false;
@@ -324,41 +303,14 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 		// Drain while the signal is still blocked so a leftover pending
 		// SIGINT (e.g. from the pre-fix implementation) cannot fire and
 		// terminate the test process on the next unblock.
-		sigset_t drain;
-		sigemptyset(&drain);
-		sigaddset(&drain, SIGINT);
-		const timespec zero{ .tv_sec = 0, .tv_nsec = 0 };
-		siginfo_t drained;
-		while (sigtimedwait(&drain, &drained, &zero) >= 0) {
-		}
-		pthread_sigmask(SIG_SETMASK, &original, nullptr);
-		struct sigaction reset;
-		std::memset(&reset, 0, sizeof(reset));
-		reset.sa_handler = SIG_DFL;
-		sigaction(SIGINT, &reset, nullptr);
-		if (initialized) {
-			for (int fd : fds) {
-				if (fd >= 0) {
-					bpftime_close(fd);
-					close(fd);
-				}
+		drain_sigint_and_restore(original);
+		for (int fd : fds) {
+			if (fd >= 0) {
+				bpftime_close(fd);
+				close(fd);
 			}
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
 		}
-		if (had_name)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
-			       1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	};
-
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	initialized = true;
 
 	const int epoll_fd = bpftime_epoll_create();
 	fds.push_back(epoll_fd);
@@ -443,12 +395,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 {
 	sigset_t original;
 	REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &original) == 0);
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const bool had_name = old_name != nullptr;
-	const std::string previous_name = old_name ? old_name : "";
-	const std::string name =
-		"EpollStopSignalShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
+	scoped_test_shm shm("EpollStopSignalShm");
 	int epfd = -1;
 	BOOST_SCOPE_EXIT_ALL(&)
 	{
@@ -457,32 +404,12 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 		sigemptyset(&drain);
 		sigaddset(&drain, SIGINT);
 		pthread_sigmask(SIG_BLOCK, &drain, nullptr);
-		const timespec zero{ .tv_sec = 0, .tv_nsec = 0 };
-		siginfo_t drained;
-		while (sigtimedwait(&drain, &drained, &zero) >= 0) {
-		}
-		pthread_sigmask(SIG_SETMASK, &original, nullptr);
-		struct sigaction reset;
-		std::memset(&reset, 0, sizeof(reset));
-		reset.sa_handler = SIG_DFL;
-		sigaction(SIGINT, &reset, nullptr);
+		drain_sigint_and_restore(original);
 		if (epfd >= 0) {
 			// The release hook closes the real kernel epoll fd.
 			bpftime_close(epfd);
 		}
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-		if (had_name)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
-			       1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	};
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	syscall_context ctx;
 	epfd = ctx.handle_epoll_create1(EPOLL_CLOEXEC);

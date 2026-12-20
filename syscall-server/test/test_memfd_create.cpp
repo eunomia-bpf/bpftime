@@ -15,28 +15,9 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include "test_fixtures.hpp"
 namespace
 {
-struct shm_fixture {
-	shm_fixture()
-	{
-		setenv("BPFTIME_GLOBAL_SHM_NAME",
-		       ("bpftime-memfd-test-" + std::to_string(getpid()))
-			       .c_str(),
-		       1);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	}
-	~shm_fixture()
-	{
-		bpftime_destroy_global_shm();
-		bpftime_remove_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-	}
-};
 // True when the descriptor's /proc/self/fd link names a kernel memfd, never
 // /dev/null.
 bool fd_is_memfd(int fd)
@@ -60,7 +41,7 @@ void verify_kernel_munmap(syscall_context &ctx, size_t page)
 TEST_CASE("mocked memfd_create is backed by a writable kernel memfd",
 	  "[syscall-server][memfd]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-memfd-test");
 	syscall_context ctx;
 	int fd = ctx.handle_memfd_create("bpftime-memfd-unit-test", 0);
 	REQUIRE(fd >= 0);
@@ -83,10 +64,7 @@ TEST_CASE("mocked memfd_create is backed by a writable kernel memfd",
 	REQUIRE(munmap(mapping, region_size) == 0);
 	// #445: dup3 of a BPF map fd onto the memfd slot replaces the handler
 	// while keeping the map usable.
-	bpftime::bpf_map_attr attr{ .type = BPF_MAP_TYPE_ARRAY,
-				    .key_size = sizeof(uint32_t),
-				    .value_size = sizeof(uint64_t),
-				    .max_ents = 1 };
+	const auto attr = make_test_array_map_attr(1);
 	int map_fd = bpftime_maps_create(-1, "memfd_dup_map", attr);
 	REQUIRE(map_fd >= 0);
 	REQUIRE_FALSE(bpftime_is_map_fd(fd));
@@ -105,7 +83,7 @@ TEST_CASE("mocked memfd_create is backed by a writable kernel memfd",
 TEST_CASE("mocked memfd_create relocates a standard descriptor above 2",
 	  "[syscall-server][memfd]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-memfd-test");
 	pid_t child = fork();
 	REQUIRE(child >= 0); // Child isolates closing descriptor 0 from the
 			     // runner.
@@ -120,15 +98,12 @@ TEST_CASE("mocked memfd_create relocates a standard descriptor above 2",
 		ctx.handle_close(fd);
 		_exit(0);
 	}
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
+	require_child_exits_ok(child);
 }
 TEST_CASE("mocked memfd_create passes sealing flags to the kernel",
 	  "[syscall-server][memfd]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-memfd-test");
 	syscall_context ctx;
 	int sealed = ctx.handle_memfd_create("bpftime-memfd-sealed",
 					     MFD_ALLOW_SEALING);
@@ -150,7 +125,7 @@ TEST_CASE("mocked memfd_create passes sealing flags to the kernel",
 TEST_CASE("mocked memfd_create preserves MFD_CLOEXEC",
 	  "[syscall-server][memfd]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-memfd-test");
 	syscall_context ctx;
 	int fd = ctx.handle_memfd_create("bpftime-memfd-cloexec", MFD_CLOEXEC);
 	REQUIRE(fd >= 0);
@@ -163,14 +138,11 @@ TEST_CASE(
 	"mocked munmap stays emulated across repeated, >256, and concurrent mappings",
 	"[syscall-server][mmap]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-memfd-test");
 	syscall_context ctx;
 	ctx.try_startup();
 	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-	const bpftime::bpf_map_attr array_attr{ .type = BPF_MAP_TYPE_ARRAY,
-						.key_size = sizeof(uint32_t),
-						.value_size = sizeof(uint64_t),
-						.max_ents = 4 };
+	const auto array_attr = make_test_array_map_attr(4);
 	auto map_rw = [&](int f, size_t sz) {
 		return ctx.handle_mmap64(nullptr, sz, PROT_READ | PROT_WRITE,
 					 MAP_SHARED, f, 0);
@@ -255,7 +227,7 @@ TEST_CASE("munmap passes through when the global shm has no segment",
 	  "[syscall-server][mmap]")
 {
 	{
-		shm_fixture fixture;
+		scoped_test_shm fixture("bpftime-memfd-test");
 	}
 	REQUIRE(bpftime_global_shm_is_initialized());
 	syscall_context ctx;

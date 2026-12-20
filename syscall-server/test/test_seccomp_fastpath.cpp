@@ -19,6 +19,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include "shm_allocation_test_paths.hpp"
+#include "test_fixtures.hpp"
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <sys/statvfs.h>
 #include <cstdio>
@@ -50,16 +51,9 @@ run_helper(const char *mode = nullptr)
 		"SeccompFastpathTestShm-" + std::to_string(getpid());
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
 
-	int output_pipe[2];
-	REQUIRE(pipe(output_pipe) == 0);
-	pid_t pid = fork();
-	REQUIRE(pid >= 0);
+	const captured_child child = fork_with_captured_output();
+	const pid_t pid = child.pid;
 	if (pid == 0) {
-		close(output_pipe[0]);
-		if (dup2(output_pipe[1], STDOUT_FILENO) == -1 ||
-		    dup2(output_pipe[1], STDERR_FILENO) == -1)
-			_exit(125);
-		close(output_pipe[1]);
 		if ((mode == nullptr ? setenv("BPFTIME_GO_SECCOMP", "1", 1) :
 		     unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
@@ -79,21 +73,8 @@ run_helper(const char *mode = nullptr)
 		_exit(127);
 	}
 
-	close(output_pipe[1]);
-	std::string output;
-	char buffer[4096];
-	for (;;) {
-		ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-		if (count > 0) {
-			output.append(buffer, static_cast<size_t>(count));
-			continue;
-		}
-		if (count == -1 && errno == EINTR)
-			continue;
-		REQUIRE(count == 0);
-		break;
-	}
-	close(output_pipe[0]);
+	const std::string output = read_pipe_until_eof(child.read_end);
+	close(child.read_end);
 
 	int status = 0;
 	while (waitpid(pid, &status, 0) == -1)

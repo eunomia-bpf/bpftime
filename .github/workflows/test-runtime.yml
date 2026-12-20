@@ -202,6 +202,13 @@ jobs:
         run: |
           export BPFTIME_VM_NAME=llvm
           sh .github/script/run_with_backtrace.sh ./build/runtime/unit-test/bpftime_runtime_tests
+      - name: Build and run moved component tests (Ubuntu/Fedora)
+        if: matrix.container != 'openeuler-2403sp2'
+        run: |
+          cmake --build build --config Debug --target \
+            bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
+          ctest --test-dir build --output-on-failure \
+            -R '^(bpftime_syscall_server_tests|bpftime_agent_tests)$'
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |

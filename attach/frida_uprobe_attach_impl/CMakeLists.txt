@@ -87,19 +87,6 @@ if (${TEST_LCOV})
     target_compile_options(bpftime_frida_uprobe_attach_tests PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
 endif()
 
-if(${ENABLE_EBPF_VERIFIER} AND NOT TARGET Catch2)
-    message(STATUS "Adding Catch2 by FetchContent for frida_uprobe_attach_impl")
-    Include(FetchContent)
-    FetchContent_Declare(
-        Catch2
-        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-        GIT_TAG v3.4.0
-    )
-    FetchContent_MakeAvailable(Catch2)
-
-    # if not enable verifier, we will use the catch2 from submodule
-endif()
-
 add_dependencies(bpftime_frida_uprobe_attach_tests Catch2 bpftime_frida_uprobe_attach_impl spdlog::spdlog)
 if (${TEST_LCOV}) 
     target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -lgcov)
