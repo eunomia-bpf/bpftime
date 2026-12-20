@@ -28,7 +28,6 @@
 
 #include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
-#include <stdio.h>
 #include <cstring>
 #include <cstdlib>
 #include <time.h>
@@ -456,272 +455,69 @@ uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 	return spec.tv_sec * (uint64_t)1000000000 + spec.tv_nsec;
 }
 
+// Cache the calling thread's local and procfs-translated identities. A child
+// must discard both, even if it was forked by a non-leader thread.
+static pid_t cached_tgid = getpid();
+static thread_local uint64_t local_identity, host_identity;
+extern const int bpftime_identity_atfork_status = pthread_atfork(
+	nullptr, nullptr, [] {
+		cached_tgid = getpid();
+		local_identity = host_identity = bpftime_prng_state = 0;
 #if __linux__
-// Keep the optional procfs pathname off the default identity path's stack.
-static __attribute__((noinline)) int
-read_host_nspid(const char *procfs, const char *entry, int fallback)
+		bpftime_rs_reset_identity();
+#endif
+	});
+
+#if __linux__
+// Keep platform stat layouts out of the generated ABI. Only the PID
+// namespace needs the device number, and cgroup paths must be directories.
+uint64_t bpftime_host_inode(const char *path, uint64_t *dev) noexcept
 {
-	char path[PATH_MAX];
-	int length = snprintf(path, sizeof(path), "%s/%s/status", procfs, entry);
-	if (length < 0 || static_cast<size_t>(length) >= sizeof(path))
-		return fallback;
-	FILE *file = fopen(path, "re");
-	if (file == nullptr)
-		return fallback;
-	char *line = nullptr;
-	size_t capacity = 0;
-	int result = fallback;
-	// The Groups line can be arbitrarily long and precedes NSpid in procfs.
-	// getline also avoids accepting a PID truncated at a read boundary.
-	while (getline(&line, &capacity, file) >= 0) {
-		if (strncmp(line, "NSpid:", 6) != 0)
-			continue;
-		char *end = nullptr;
-		errno = 0;
-		long value = strtol(line + 6, &end, 10);
-		if (errno == 0 && end != line + 6 && value > 0 &&
-		    value <= INT32_MAX && (*end == ' ' || *end == '\t' ||
-					  *end == '\n' || *end == '\0'))
-			result = static_cast<int>(value);
-		break;
-	}
-	free(line);
-	fclose(file);
-	return result;
-}
-static int get_host_nspid(const char *procfs, const char *entry, int fallback)
-{
-	if (procfs == nullptr || procfs[0] == '\0')
-		return fallback;
-	return read_host_nspid(procfs, entry, fallback);
-}
-static thread_local uint64_t bpftime_cached_host_identity = 0;
-#endif
-
-// bpf_get_current_pid_tgid caches the identity so it does not pay a syscall on
-// every call. The cache cannot be function-local: a forked child inherits the
-// parent's cached values, and would report the parent's pid and tid. These live
-// at file scope so the fork handler can refresh them in the child.
-static pid_t bpftime_cached_tgid = getpid();
-#if __linux__
-static thread_local int bpftime_cached_tid = -1;
-// State 0 = unresolved, 1 = publishing, 2 = ready. Keep state separate
-// so every uint64_t id, including a failed lookup's zero, can be cached.
-static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
-static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
-#elif __APPLE__
-static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
-#endif
-
-#if __linux__
-constexpr uint64_t BPFTIME_PIDNS_INO_UNAVAILABLE = UINT64_MAX;
-// This process's PID namespace as stat(2) reports /proc/self/ns/pid, filled by
-// the first bpf_get_ns_current_pid_tgid call (or BPFTIME_PIDNS_INO_UNAVAILABLE
-// if /proc/self/ns/pid is unavailable, so failed lookups are not retried).
-static std::atomic<uint64_t> bpftime_cached_pidns_dev{ 0 };
-static std::atomic<uint64_t> bpftime_cached_pidns_ino{ 0 };
-#endif
-
-static void bpftime_refresh_cached_identity_in_child()
-{
-	bpftime_cached_tgid = getpid();
-#if __linux__
-	// A child forked after unshare(CLONE_NEWPID) lives in the new namespace.
-	bpftime_cached_pidns_ino.store(0, std::memory_order_relaxed);
-#endif
-	bpftime_prng_state = 0;
-	// tid is meaningless in the child; the next helper call refills it.
-#if __linux__
-	bpftime_cached_tid = -1;
-	// A cgroup migration across fork must be observed, so the child
-	// re-reads instead of inheriting the parent's snapshot.
-	bpftime_cgroup_cache_state.store(0, std::memory_order_relaxed);
-#elif __APPLE__
-	bpftime_cached_tid = UINT64_MAX;
-#endif
-}
-
-static const int bpftime_identity_atfork_status = pthread_atfork(
-	nullptr, nullptr, bpftime_refresh_cached_identity_in_child);
-
-#if __linux__
-// cgroup v2 only: reads the unified-hierarchy `0::` line of
-// /proc/self/cgroup. A host whose first matching line is not `0::` (mixed
-// v1, or a container runtime remapping) has no v2 id to report and fails
-// open with 0.
-static __attribute__((noinline)) uint64_t read_current_cgroup_id()
-{
-	char groups[PATH_MAX + 4];
-	int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	struct stat st {};
+	if (stat(path, &st) || (!dev && !S_ISDIR(st.st_mode)))
 		return 0;
-	// Leave one byte for the terminator. A file that fills the rest is
-	// treated as truncated and fails open with 0.
-	size_t used = 0;
-	while (used < sizeof(groups) - 1) {
-		ssize_t count =
-			read(fd, groups + used, sizeof(groups) - 1 - used);
-		if (count < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		if (count == 0)
-			break;
-		used += count;
-	}
-	close(fd);
-	if (used == 0 || used == sizeof(groups) - 1)
-		return 0;
-	groups[used] = '\0';
-	for (char *line = groups, *next; line && *line; line = next) {
-		next = strchr(line, '\n');
-		if (next)
-			*next++ = '\0';
-		if (strncmp(line, "0::/", 4) != 0)
-			continue;
-		constexpr char root[] = "/sys/fs/cgroup";
-		const size_t length = strlen(line + 3);
-		if (sizeof(root) + length > sizeof(groups))
-			return 0;
-		memmove(groups + sizeof(root) - 1, line + 3, length + 1);
-		memcpy(groups, root, sizeof(root) - 1);
-		struct stat st {};
-		if (stat(groups, &st) == 0 && S_ISDIR(st.st_mode))
-			return st.st_ino;
-		break;
-	}
-	return 0;
-}
-
-static uint64_t bpftime_get_current_cgroup_id(uint64_t, uint64_t, uint64_t,
-					    uint64_t, uint64_t) noexcept
-{
-	if (bpftime_identity_atfork_status != 0)
-		return 0;
-	if (bpftime_cgroup_cache_state.load(std::memory_order_acquire) != 2) {
-		uint64_t id = read_current_cgroup_id();
-		uint8_t expected = 0;
-		if (bpftime_cgroup_cache_state.compare_exchange_strong(
-			    expected, 1, std::memory_order_acq_rel,
-			    std::memory_order_acquire)) {
-			bpftime_cached_cgroup_id.store(id, std::memory_order_relaxed);
-			bpftime_cgroup_cache_state.store(2, std::memory_order_release);
-		} else if (expected == 2) {
-			id = bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
-		}
-		// If another caller is still publishing, use our own cold lookup
-		// rather than wait or read an ID that has not been published yet.
-		return id;
-	}
-	return bpftime_cached_cgroup_id.load(std::memory_order_relaxed);
+	if (dev)
+		*dev = st.st_dev;
+	return st.st_ino;
 }
 #endif
+
+// Fill both views together. Never cache if the fork handler failed.
+static __attribute__((cold, noinline)) uint64_t read_identity(bool local) noexcept
+{
+#if __linux__
+	uint32_t tid = syscall(SYS_gettid);
+#else
+	uint64_t tid = 0;
+	pthread_threadid_np(nullptr, &tid);
+#endif
+	const bool cache = bpftime_identity_atfork_status == 0;
+	const uint64_t id = (uint64_t(cache ? cached_tgid : getpid()) << 32) | tid;
+	uint64_t host = id;
+#if __linux__
+	const auto &config = bpftime::get_agent_bootstrap_config();
+	if (config.host_procfs[0])
+		host = bpftime_rs_host_identity(&config, id);
+#endif
+	if (cache) {
+		local_identity = id;
+		host_identity = host;
+	}
+	return local ? id : host;
+}
+
+uint64_t bpftime_host_local_identity() noexcept
+{
+	return local_identity ? local_identity : read_identity(true);
+}
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 				      uint64_t) noexcept
 {
 	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->pid > 0) {
-		return (static_cast<uint64_t>(static_cast<uint32_t>(ov->pid))
-			<< 32) |
-		       static_cast<uint32_t>(ov->tid);
-	}
-	// If registering the fork handler failed, the cache is still the
-	// parent's after a fork, so read the identity directly. The probe
-	// access cache above falls back the same way. This exceptional path
-	// also recomputes procfs translation on each call.
-	if (bpftime_identity_atfork_status != 0) {
-#if __linux__
-		const char *procfs =
-			bpftime::get_agent_bootstrap_config().host_procfs;
-		return (uint64_t(get_host_nspid(procfs, "self", getpid())) << 32) |
-		       uint32_t(get_host_nspid(procfs, "thread-self",
-					      syscall(SYS_gettid)));
-#elif __APPLE__
-		uint64_t tid = 0;
-		pthread_threadid_np(NULL, &tid);
-		return ((uint64_t)getpid() << 32) | tid;
-#endif
-	}
-#if __linux__
-	if (bpftime_cached_tid == -1) {
-		bpftime_cached_tid = static_cast<int>(syscall(SYS_gettid));
-		const char *procfs =
-			bpftime::get_agent_bootstrap_config().host_procfs;
-		bpftime_cached_host_identity =
-			(uint64_t(get_host_nspid(procfs, "self", bpftime_cached_tgid)) << 32) |
-			uint32_t(get_host_nspid(procfs, "thread-self", bpftime_cached_tid));
-	}
-#elif __APPLE__
-	if (bpftime_cached_tid == UINT64_MAX) {
-		pthread_threadid_np(NULL, &bpftime_cached_tid);
-	}
-#endif
-#if __linux__
-	return bpftime_cached_host_identity;
-#else
-	return ((uint64_t)bpftime_cached_tgid << 32) | bpftime_cached_tid;
-#endif
-}
-
-// bpf_get_ns_current_pid_tgid(dev, ino, nsdata, size) reports the calling pid
-// and tgid as seen in the PID namespace identified by (dev, ino). bpftime runs
-// inside the traced process, so it answers for that process's own namespace;
-// any other (dev, ino) fails with -EINVAL and zeroes nsdata, as the kernel does
-// on a namespace mismatch. The namespace is read once per process.
-uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
-					 uint64_t nsdata, uint64_t size,
-					 uint64_t) noexcept
-{
-	struct pidns_info {
-		uint32_t pid;
-		uint32_t tgid;
-	};
-	auto *info = reinterpret_cast<pidns_info *>((uintptr_t)nsdata);
-	if (info == nullptr)
-		return (uint64_t)(int64_t)-EINVAL;
-	if (size != sizeof(pidns_info)) {
-		memset(info, 0, size);
-		return (uint64_t)(int64_t)-EINVAL;
-	}
-#if __linux__
-	uint64_t ns_ino =
-		bpftime_cached_pidns_ino.load(std::memory_order_acquire);
-	if (ns_ino == 0) {
-		struct stat st {};
-		if (stat("/proc/self/ns/pid", &st) == 0 && st.st_ino != 0 &&
-		    (uint64_t)st.st_ino != BPFTIME_PIDNS_INO_UNAVAILABLE) {
-			bpftime_cached_pidns_dev.store(
-				st.st_dev, std::memory_order_relaxed);
-			ns_ino = st.st_ino;
-		} else {
-			ns_ino = BPFTIME_PIDNS_INO_UNAVAILABLE;
-		}
-		bpftime_cached_pidns_ino.store(ns_ino,
-					       std::memory_order_release);
-	}
-	if (ns_ino == BPFTIME_PIDNS_INO_UNAVAILABLE || ino != ns_ino ||
-	    dev != bpftime_cached_pidns_dev.load(std::memory_order_relaxed)) {
-		memset(info, 0, sizeof(*info));
-		return (uint64_t)(int64_t)-EINVAL;
-	}
-	// The namespace-local ids are the cached getpid()/gettid() values (the
-	// BPFTIME_HOST_PROCFS translation belongs to bpf_get_current_pid_tgid);
-	// this call fills the thread's cache.
-	(void)bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-	if (bpftime_identity_atfork_status != 0) {
-		info->tgid = (uint32_t)getpid();
-		info->pid = (uint32_t)syscall(SYS_gettid);
-		return 0;
-	}
-	info->tgid = (uint32_t)bpftime_cached_tgid;
-	info->pid = (uint32_t)bpftime_cached_tid;
-	return 0;
-#else
-	memset(info, 0, sizeof(*info));
-	return (uint64_t)(int64_t)-EOPNOTSUPP;
-#endif
+	    ov && ov->pid > 0)
+		return (uint64_t(uint32_t(ov->pid)) << 32) | uint32_t(ov->tid);
+	return host_identity ? host_identity : read_identity(false);
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -2087,17 +1883,17 @@ enum bpf_func_id {
 
 int bpftime_helper_group::add_helper_group_to_prog(bpftime_prog *prog) const
 {
-	for (size_t i = 0; i < entry_count; ++i)
-		prog->bpftime_prog_register_raw_helper(static_entries[i]);
+	for (const auto &entry : static_entries)
+		prog->bpftime_prog_register_raw_helper(entry);
 	return 0;
 }
 
 std::vector<int32_t> bpftime_helper_group::get_helper_ids() const
 {
 	std::vector<int32_t> result;
-	result.reserve(entry_count);
-	for (size_t i = 0; i < entry_count; ++i)
-		result.push_back(static_cast<int32_t>(static_entries[i].index));
+	result.reserve(static_entries.size());
+	for (const auto &entry : static_entries)
+		result.push_back(static_cast<int32_t>(entry.index));
 	return result;
 }
 
