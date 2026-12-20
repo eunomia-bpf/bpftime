@@ -9,7 +9,19 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { AGENT_IPC_REPLY_SIZE = 64 };
+enum { AGENT_IPC_REPLY_SIZE = 64, IPC_TIMEOUT_MS = 1000 };
+static const char refresh_prefix[] = "refresh ";
+enum { REFRESH_LEN = sizeof(refresh_prefix) - 1 };
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool forward_refresh(const char *data);
+void start_agent_ipc(void);
+const char *agent_ipc_reply(const char *req, size_t len, char *buf);
+#ifdef __cplusplus
+}
+#endif
 
 static inline socklen_t agent_ipc_addr(pid_t pid, struct sockaddr_un *addr)
 {
