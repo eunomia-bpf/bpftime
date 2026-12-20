@@ -20,7 +20,6 @@ extern "C" {
     fn pthread_mutexattr_destroy(a: *mut u64) -> i32;
     fn pthread_mutex_init(m: *mut Mutex, a: *const u64) -> i32;
     fn pthread_mutex_destroy(m: *mut Mutex) -> i32;
-    fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
     #[cfg(target_os = "linux")]
     fn pthread_mutex_timedlock(m: *mut Mutex, deadline: *const [u64; 2]) -> i32;
     #[cfg(target_os = "macos")]
@@ -36,36 +35,26 @@ extern "C" {
 // LP64 timespec. pthread_mutex_timedlock takes an absolute CLOCK_REALTIME
 // deadline. Darwin has only trylock, so measure elapsed monotonic time.
 unsafe fn timed_lock(m: *mut Mutex) -> i32 {
+    use crate::ffi::bpftime_rs_clock as clock;
     const WAIT_NS: u64 = 100_000_000;
     #[cfg(target_os = "linux")]
     {
-        let mut ts = [0; 2];
-        if clock_gettime(0, &mut ts) != 0 {
-            return -1;
-        }
-        let ns = ts[1].wrapping_add(WAIT_NS);
-        ts[0] = ts[0].wrapping_add(ns / 1_000_000_000);
-        ts[1] = ns % 1_000_000_000;
-        pthread_mutex_timedlock(m, &ts)
+        const CLOCK_REALTIME: i32 = 0;
+        let end = clock(CLOCK_REALTIME).wrapping_add(WAIT_NS);
+        pthread_mutex_timedlock(m, &[end / 1_000_000_000, end % 1_000_000_000])
     }
     #[cfg(target_os = "macos")]
     {
-        use crate::prog::helpers::algorithms::{nanos, MONOTONIC};
-        let mut ts = [0; 2];
-        if clock_gettime(MONOTONIC, &mut ts) != 0 {
-            return -1;
-        }
-        let start = nanos(ts);
-        loop {
+        use crate::prog::helpers::algorithms::MONOTONIC;
+        let start = clock(MONOTONIC);
+        while start != 0 && clock(MONOTONIC).wrapping_sub(start) < WAIT_NS {
+            sched_yield();
             let rc = pthread_mutex_trylock(m);
             if rc != super::EBUSY as i32 {
                 return rc;
             }
-            sched_yield();
-            if clock_gettime(MONOTONIC, &mut ts) != 0 || nanos(ts).wrapping_sub(start) >= WAIT_NS {
-                return rc;
-            }
         }
+        super::EBUSY as i32
     }
 }
 
@@ -103,13 +92,11 @@ impl RawLock {
             return None;
         }
         let m = self.mutex.get();
-        let rc = unsafe {
-            if blocking {
-                timed_lock(m)
-            } else {
-                pthread_mutex_trylock(m)
-            }
-        };
+        // Only a contended control-plane call needs to read the clock.
+        let mut rc = unsafe { pthread_mutex_trylock(m) };
+        if blocking && rc == super::EBUSY as i32 {
+            rc = unsafe { timed_lock(m) };
+        }
         match rc {
             0 => {}
             #[cfg(target_os = "linux")]
