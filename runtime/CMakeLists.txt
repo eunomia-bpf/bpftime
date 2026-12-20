@@ -54,7 +54,6 @@ message(STATUS "Building for architecture: ${ARCH}")
 set(sources
   src/attach/bpf_attach_ctx.cpp
 
-  src/handler/handler_manager.cpp
   src/handler/map_handler.cpp
   src/handler/perf_event_handler.cpp
   src/handler/prog_handler.cpp
@@ -131,6 +130,7 @@ add_custom_command(
           ${RUST_RS_DIR}/src/misc_maps.rs
           ${RUST_RS_DIR}/src/hash_map.rs ${RUST_RS_DIR}/src/shm_atomic.rs
           ${RUST_RS_DIR}/src/platform.rs
+          ${RUST_RS_DIR}/src/handler_manager.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
@@ -180,6 +180,15 @@ target_link_libraries(${PROJECT_NAME}
 add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
+# The Rust archive can introduce host-adapter references after the static
+# runtime archive was scanned. Pull their translation unit in on the first
+# scan, including for consumers that only call Rust map functions.
+if(APPLE)
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,_bpftime_host_tls")
+else()
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,bpftime_host_tls")
+endif()
+
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
