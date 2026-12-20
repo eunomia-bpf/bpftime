@@ -11,6 +11,7 @@
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <bpftime_runtime_rs.h>
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_safe.hpp"
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
@@ -18,7 +19,6 @@
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
 
 namespace bpftime
 {
@@ -213,9 +213,6 @@ class bpf_map_handler {
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
-	std::optional<perf_event_array_kernel_user_impl *>
-	try_get_shared_perf_event_array_map_impl() const;
-
 	std::optional<stack_trace_map_impl *>
 	try_get_stack_trace_map_impl() const;
 	robust_shm_mutex &get_map_lock() const
@@ -287,8 +284,7 @@ class bpf_map_handler {
 		return max_entries;
 	}
 
-	// Raw SHM-allocated implementation; the GPU attach backend downcasts
-	// it to the concrete map type across the weak-hook boundary.
+	// Raw SHM implementation for the GPU and kernel-user attach backends.
 	void *get_map_impl_raw() const noexcept
 	{
 		return map_impl_ptr.get();

@@ -51,9 +51,15 @@ target_link_libraries(bpftime-syscall-server PUBLIC
     -ldl
     spdlog::spdlog)
 
+if(${BPFTIME_BUILD_WITH_LIBBPF})
+  # Strong kernel-user map definitions overriding the runtime weak fallbacks.
+  target_link_libraries(bpftime-syscall-server PUBLIC bpftime_kernel_user_map_impl)
+endif()
+
 # ARCHITECTURE INVARIANT (enforced below): never link/include a
-# Frida/Capstone-bearing attach/ library or reference frida/capstone. The one
-# allowed attach dependency is bpftime_perf_event_attach_impl (bare-name include).
+# Frida/Capstone-bearing attach/ library or reference frida/capstone. The only
+# allowed attach dependencies are bpftime_perf_event_attach_impl and, in
+# libbpf-enabled builds, bpftime_kernel_user_map_impl (both frida/capstone-free).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_dependencies(bpftime-syscall-server syscall_id_table)
     target_include_directories(bpftime-syscall-server PRIVATE
