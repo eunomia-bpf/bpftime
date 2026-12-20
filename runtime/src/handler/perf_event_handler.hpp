@@ -10,7 +10,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
@@ -49,12 +48,15 @@ struct software_perf_event_buffer {
 	software_perf_event_buffer &
 	operator=(const software_perf_event_buffer &) = delete;
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
-	perf_event_mmap_page &get_header_ref();
-	const perf_event_mmap_page &get_header_ref_const() const;
-	size_t mmap_size() const;
-	// Wrapped-write/append/output/lost/has_data protocol is in the no_std
-	// Rust core (bpftime_rs_perf_ring_*); this only holds mapping +
-	// geometry.
+	// Rust owns the ring protocol. Only mapping and geometry live here.
+	perf_event_mmap_page &get_header_ref() const
+	{
+		return *reinterpret_cast<perf_event_mmap_page *>(buf_ptr.get());
+	}
+	size_t mmap_size() const
+	{
+		return buf_size > size_t(pagesize) ? buf_size - pagesize : 0;
+	}
 };
 
 struct software_perf_event_data {
@@ -74,21 +76,22 @@ struct software_perf_event_data {
 	// once true, the ring never relocates, so has_data()/mmap_size() and
 	// post-init ensure_mmap_buffer() are completely lock-free.
 	std::atomic<bool> buffer_ready{ false };
-	std::atomic<uint64_t> lost_records{ 0 };
+	// Contending producers increment this shared AtomicU64 lock-free.
+	alignas(std::atomic<uint64_t>) uint64_t lost_records = 0;
 	// Self-healing lock serializing first-time ring allocation and
 	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
 	software_perf_event_data(
 		int cpu, int64_t config, int32_t sample_type,
 		boost::interprocess::managed_shared_memory &memory);
-	~software_perf_event_data();
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data() const;
 	uint64_t pending_lost_records() const noexcept
 	{
-		return lost_records.load(std::memory_order_relaxed);
+		return std::atomic_ref(lost_records)
+			.load(std::memory_order_relaxed);
 	}
 };
 
@@ -153,10 +156,6 @@ struct bpf_perf_event_handler {
 
 	perf_event_data_variant data;
 	software_perf_event_data *try_get_software_perf_data() const;
-
-	std::optional<void *>
-	try_get_software_perf_data_raw_buffer(size_t buffer_size,
-					      int *err_out = nullptr) const;
 
 	// attach to replace or filter self define types
 	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,

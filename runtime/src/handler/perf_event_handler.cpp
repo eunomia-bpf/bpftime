@@ -6,11 +6,9 @@
 #include <handler/perf_event_handler.hpp>
 #include "spdlog/spdlog.h"
 #include <bpftime_runtime_rs.h>
-#include <bit>
 #include <cstring>
 #include <unistd.h>
 #include <cerrno>
-#include <limits>
 #include <new>
 #include <variant>
 
@@ -110,42 +108,25 @@ software_perf_event_buffer::~software_perf_event_buffer()
 		seg_mgr->deallocate(buf_ptr.get());
 }
 
-const perf_event_mmap_page &
-software_perf_event_buffer::get_header_ref_const() const
-{
-	return *reinterpret_cast<const perf_event_mmap_page *>(buf_ptr.get());
-}
-
-perf_event_mmap_page &software_perf_event_buffer::get_header_ref()
-{
-	return *reinterpret_cast<perf_event_mmap_page *>(buf_ptr.get());
-}
-
 void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 						     int *err_out)
 {
-	const size_t page_size = static_cast<size_t>(pagesize);
-	if (buf_ptr != nullptr && buf_size > page_size) {
-		if (buffer_size <= buf_size)
-			return buf_ptr.get();
-		// Never relocate a live mapped ring; doing so would invalidate
-		// pointers already held by consumers.
+	const bool mapped = buf_ptr && mmap_size();
+	if (!bpftime_rs_perf_ring_valid(pagesize, buffer_size,
+					mapped ? buf_size : 0)) {
+		if (!mapped)
+			SPDLOG_ERROR(
+				"Data size of a perf event buffer must be power of 2");
 		if (err_out)
 			*err_out = -EINVAL;
 		return nullptr;
 	}
-	if (buffer_size <= page_size ||
-	    !std::has_single_bit(buffer_size - page_size)) {
-		SPDLOG_ERROR(
-			"Data size of a perf event buffer must be power of 2");
-		if (err_out)
-			*err_out = -EINVAL;
-		return nullptr;
-	}
+	if (mapped)
+		return buf_ptr.get();
 	// Crash-safe one-time allocation: never frees an existing buffer during
 	// init, so a SIGKILLed holder cannot leave a dangling pointer or cause
 	// a double-free after EOWNERDEAD recovery.
-	void *raw = seg_mgr ? seg_mgr->allocate_aligned(buffer_size, page_size,
+	void *raw = seg_mgr ? seg_mgr->allocate_aligned(buffer_size, pagesize,
 							std::nothrow) :
 			      nullptr;
 	if (raw == nullptr) {
@@ -161,23 +142,12 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 	// matches the protocol its append functions assume.
 	(void)bpftime_rs_perf_ring_init(
 		reinterpret_cast<uint64_t *>(&hdr->data_offset),
-		reinterpret_cast<uint64_t *>(&hdr->data_size), page_size,
-		buffer_size - page_size);
+		reinterpret_cast<uint64_t *>(&hdr->data_size), pagesize,
+		buffer_size - pagesize);
 	buf_size = buffer_size;
 	buf_ptr = static_cast<uint8_t *>(raw);
 	return raw;
 }
-
-size_t software_perf_event_buffer::mmap_size() const
-{
-	const size_t page_size = static_cast<size_t>(pagesize);
-	return buf_size > page_size ? buf_size - page_size : 0;
-}
-
-// Mirrors the Rust core's MAX_PAYLOAD: u16::MAX minus the 12-byte raw sample
-// prefix and the 8-byte record alignment slack.
-static constexpr size_t kMaxPerfSamplePayloadSize =
-	std::numeric_limits<uint16_t>::max() - sizeof(perf_sample_raw) - 7;
 
 software_perf_event_data::software_perf_event_data(
 	int cpu, int64_t config, int32_t sample_type,
@@ -188,13 +158,11 @@ software_perf_event_data::software_perf_event_data(
 {
 }
 
-software_perf_event_data::~software_perf_event_data() = default;
-
 bool software_perf_event_data::has_data() const
 {
 	if (!buffer_ready.load(std::memory_order_acquire))
 		return false;
-	const auto &ref = consumer_buffer.get_header_ref_const();
+	const auto &ref = consumer_buffer.get_header_ref();
 	return bpftime_rs_perf_ring_has_data(
 		       reinterpret_cast<const uint64_t *>(&ref.data_head),
 		       reinterpret_cast<const uint64_t *>(&ref.data_tail)) != 0;
@@ -202,7 +170,8 @@ bool software_perf_event_data::has_data() const
 
 int software_perf_event_data::output_data(const void *buf, size_t size)
 {
-	if (size > kMaxPerfSamplePayloadSize) {
+	// Reserve the raw prefix and alignment slack before testing readiness.
+	if (size > UINT16_MAX - sizeof(perf_sample_raw) - 7) {
 		errno = E2BIG;
 		return -1;
 	}
@@ -214,33 +183,17 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 	constexpr unsigned kProducerTryLockAttempts = 128;
 	robust_shm_trylock_guard guard(write_lock, kProducerTryLockAttempts);
 	if (!guard.owns_lock()) {
-		lost_records.fetch_add(1, std::memory_order_relaxed);
+		std::atomic_ref(lost_records)
+			.fetch_add(1, std::memory_order_relaxed);
 		errno = EBUSY;
 		return -1;
 	}
 	auto &header = consumer_buffer.get_header_ref();
-	auto *head = reinterpret_cast<uint64_t *>(&header.data_head);
-	auto *tail = reinterpret_cast<const uint64_t *>(&header.data_tail);
-	auto *base = consumer_buffer.buf_ptr.get() + consumer_buffer.pagesize;
-	const size_t ring_size = consumer_buffer.mmap_size();
-	const uint64_t pending_lost =
-		lost_records.load(std::memory_order_acquire);
-	if (pending_lost > 0 &&
-	    bpftime_rs_perf_ring_append_lost(head, tail, base, ring_size,
-					     pending_lost) == 0) {
-		lost_records.fetch_sub(pending_lost, std::memory_order_acq_rel);
-	}
-	// -E2BIG is a caller error; any other failure means the ring is full,
-	// which the producer accounts as a dropped sample instead of failing.
-	const int rc = bpftime_rs_perf_ring_append(head, tail, base, ring_size,
-						   buf, size);
-	if (rc == -E2BIG) {
-		errno = E2BIG;
-		return -1;
-	}
-	if (rc != 0)
-		lost_records.fetch_add(1, std::memory_order_relaxed);
-	return 0;
+	return bpftime_rs_perf_ring_output(
+		reinterpret_cast<uint64_t *>(&header.data_head),
+		reinterpret_cast<const uint64_t *>(&header.data_tail),
+		consumer_buffer.buf_ptr.get() + consumer_buffer.pagesize,
+		consumer_buffer.mmap_size(), &lost_records, buf, size);
 }
 
 void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
@@ -272,16 +225,6 @@ bpf_perf_event_handler::try_get_software_perf_data() const
 {
 	const auto *ptr = std::get_if<software_perf_event_unique_ptr>(&data);
 	return ptr ? ptr->get().get() : nullptr;
-}
-
-std::optional<void *>
-bpf_perf_event_handler::try_get_software_perf_data_raw_buffer(
-	size_t buffer_size, int *err_out) const
-{
-	if (auto *sw = try_get_software_perf_data()) {
-		return sw->ensure_mmap_buffer(buffer_size, err_out);
-	}
-	return {};
 }
 
 } // namespace bpftime

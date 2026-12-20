@@ -1213,18 +1213,15 @@ std::optional<void *>
 bpftime_shm::get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
 						int *err_out) const
 {
+	if (auto *sw = try_get_software_perf_data(fd))
+		return sw->ensure_mmap_buffer(buffer_sz, err_out);
 	if (!is_software_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected {} to be an perf event fd", fd);
 		if (err_out)
 			*err_out = -EINVAL;
 		return nullptr;
 	}
-	const auto *handler =
-		std::get_if<bpf_perf_event_handler>(&get_handler(fd));
-	return handler ?
-		       handler->try_get_software_perf_data_raw_buffer(buffer_sz,
-									err_out) :
-		       nullptr;
+	return {};
 }
 int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 {
