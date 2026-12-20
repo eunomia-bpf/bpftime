@@ -52,6 +52,7 @@ message(STATUS "Building for architecture: ${ARCH}")
 
 set(sources
   src/attach/bpf_attach_ctx.cpp
+  src/attach/attach_ops.cpp
 
   src/handler/map_handler.cpp
 
@@ -149,7 +150,7 @@ else()
 endif()
 
 
-# Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
+# Attach backends register through bpftime_attach_ops, so the
 # core links no concrete backend and sets no backend-availability macro.
 
 if(UNIX AND NOT APPLE)
