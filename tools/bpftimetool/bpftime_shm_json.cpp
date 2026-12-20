@@ -13,11 +13,11 @@
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif
-#include <boost/interprocess/exceptions.hpp>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -26,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
@@ -744,12 +745,12 @@ static int apply_json_import(bpftime_shm &shm, const char *operation,
 	try {
 		shm_json_import transaction(shm);
 		return transaction.apply(document, err) ? 0 : fail_import(operation, target, err);
-	} catch (const boost::interprocess::bad_alloc &) {
-		err.code = ENOMEM;
 	} catch (const std::bad_alloc &) {
 		err.code = ENOMEM;
-	} catch (const boost::interprocess::interprocess_exception &) {
-		err.code = EIO;
+	} catch (const std::exception &e) {
+		// The segment allocator's bad_alloc is not a std::bad_alloc.
+		const std::string_view what = e.what();
+		err.code = what.ends_with("::bad_alloc") ? ENOMEM : EIO;
 	}
 	return fail_import(operation, target, err);
 }

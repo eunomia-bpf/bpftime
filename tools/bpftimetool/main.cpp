@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,7 +16,6 @@
 #include <bpftime_logger.hpp>
 #include <bpftime_shm.hpp>
 #include <bpftime_shm_internal.hpp>
-#include <boost/interprocess/exceptions.hpp>
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "bpf_attach_ctx.hpp"
@@ -31,7 +31,7 @@ static bool open_existing_global_shm(const char *export_argv0 = nullptr)
 	try {
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		return true;
-	} catch (const boost::interprocess::interprocess_exception &e) {
+	} catch (const std::exception &e) {
 		const std::string shm_path =
 			std::string("/dev/shm/") + bpftime::get_global_shm_name();
 		cerr << "Error: Failed to access shared memory: " << e.what()
