@@ -54,7 +54,7 @@ struct NodeHdr {
 /// Control block at offset 0 of the flat buffer. Geometry is immutable after
 /// initialization; the counters use atomics for the lock-free readers.
 #[repr(C)]
-pub struct Header {
+pub(crate) struct Header {
     magic: AtomicU32,
     root: AtomicU32,
     fresh: AtomicU32, // Never-used nodes first, then freed ones via the ring.
@@ -538,19 +538,13 @@ unsafe fn checked_key(base: *mut u8, key: *const u8) -> Option<(&'static Header,
 }
 
 /// Buffer size required for the parameters, or 0 if invalid.
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
-    key_size: u32, value_size: u32, max_entries: u32,
-) -> usize {
+pub(crate) fn bpftime_runtime_rs_lpm_required_bytes(key_size: u32, value_size: u32, max_entries: u32) -> usize {
     geometry(key_size, value_size, max_entries).map_or(0, |g| g.total)
 }
 
 /// Initialize an empty trie; 0 on success, `-EINVAL` on invalid parameters or
 /// an undersized buffer. `base..base + buffer_len` must be writable memory.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_init(
-    base: *mut u8, buffer_len: usize, key_size: u32, value_size: u32, max_entries: u32,
-) -> i64 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_init(base: *mut u8, buffer_len: usize, key_size: u32, value_size: u32, max_entries: u32) -> i64 {
     let g = match geometry(key_size, value_size, max_entries) {
         Some(g) => g,
         None => return -EINVAL,
@@ -580,10 +574,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_init(
 
 /// Value pointer for `key`, or NULL with `*err_out` set to `-ENOENT`,
 /// `-EINVAL`, or `-EBUSY`. `base` is initialized and `key` a map-sized key.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_lookup(
-    base: *mut u8, key: *const u8, err_out: *mut i32,
-) -> *mut u8 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_lookup(base: *mut u8, key: *const u8, err_out: *mut i32) -> *mut u8 {
     match checked_key(base, key) {
         Some((h, prefix)) => lookup(h, key, prefix, err_out),
         None => {
@@ -594,10 +585,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_lookup(
 }
 
 /// Insert or update `key` with `value`; writes are serialized by the caller.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_update(
-    base: *mut u8, key: *const u8, value: *const u8, flags: u64,
-) -> i64 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_update(base: *mut u8, key: *const u8, value: *const u8, flags: u64) -> i64 {
     if value.is_null() || flags > BPF_EXIST {
         return -EINVAL;
     }
@@ -608,8 +596,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_update(
 }
 
 /// Delete `key`; 0 on success or a negative errno.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *const u8) -> i64 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *const u8) -> i64 {
     match checked_key(base, key) {
         Some((h, prefix)) => delete(h, key, prefix),
         None => -EINVAL,
@@ -618,10 +605,7 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_delete(base: *mut u8, key: *cons
 
 /// First (leftmost real) key into `out_key`; a non-null `key` yields
 /// `-ENOENT`, matching the previous behavior.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
-    base: *mut u8, key: *const u8, out_key: *mut u8,
-) -> i32 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_next_key(base: *mut u8, key: *const u8, out_key: *mut u8) -> i32 {
     // Iteration starts from a null key, so only the buffer and output
     // pointer are validated; the inner routine handles a null `key`.
     let Some(h) = header(base) else {
@@ -634,7 +618,6 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
 }
 
 /// Values currently stored (0 for a null or uninitialized buffer).
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
+pub(crate) unsafe fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
     header(base as *mut u8).map_or(0, |h| h.n_entries.load(Ordering::Relaxed))
 }

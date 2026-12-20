@@ -3,10 +3,10 @@
 #![allow(deprecated)]
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
-use crate::shm_atomic::{align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes};
+use crate::shm::atomic::{align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes};
 macro_rules! a64 {
     ($p:expr) => {
-        crate::shm_atomic::atom64(($p) as *const u64)
+        crate::shm::atomic::atom64(($p) as *const u64)
     };
 }
 const EINVAL: i64 = 22;
@@ -37,7 +37,7 @@ struct Slot {
     next_idx: AtomicU32,
 }
 #[repr(C)]
-pub struct Map {
+pub(crate) struct Map {
     key_size: u32,
     value_size: u32,
     num_buckets: u32,
@@ -51,7 +51,7 @@ pub struct Map {
     free_head: AtomicU64,
 }
 
-pub fn next_pow2(n: usize) -> usize {
+pub(crate) fn next_pow2(n: usize) -> usize {
     n.checked_next_power_of_two().unwrap_or(1usize << (usize::BITS - 1))
 }
 
@@ -281,19 +281,10 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
         total,
     ))
 }
-#[no_mangle]
-pub extern "C" fn bpftime_rs_hash_required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
+pub(crate) fn bpftime_rs_hash_required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
     layout(n, k, v, lru).map_or(0, |(_, size)| size)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_init(
-    base: *mut u8,
-    size: usize,
-    n: usize,
-    k: usize,
-    v: usize,
-    lru: u32,
-) -> i32 {
+pub(crate) unsafe fn bpftime_rs_hash_init(base: *mut u8, size: usize, n: usize, k: usize, v: usize, lru: u32) -> i32 {
     let Some((map, total)) = layout(n, k, v, lru) else {
         return -EINVAL as i32;
     };
@@ -309,19 +300,12 @@ pub unsafe extern "C" fn bpftime_rs_hash_init(
     0
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
+pub(crate) unsafe fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
     let map = &*(base as *const Map);
     map.count.load(Acquire) as u64
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
-    base: *mut u8,
-    key: *const u8,
-    value_out: *mut u8,
-    mark_used: u32,
-) -> *mut u8 {
+pub(crate) unsafe fn bpftime_rs_hash_lookup_ptr(base: *mut u8, key: *const u8, value_out: *mut u8, mark_used: u32) -> *mut u8 {
     if key.is_null() {
         return core::ptr::null_mut();
     }
@@ -336,28 +320,18 @@ pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
     map.value_of(idx)
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_rs_hash_next_pow2(n: usize) -> usize {
+pub(crate) fn bpftime_rs_hash_next_pow2(n: usize) -> usize {
     next_pow2(n)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
+pub(crate) unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
     if key.is_null() {
         return 0;
     }
     hash_bytes::<false>(key, key_size)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_upsert(
-    base: *mut u8,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-    slice_offset: usize,
-    slice_size: usize,
-) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_upsert(base: *mut u8, key: *const u8, value: *const u8, flags: u64, slice_offset: usize, slice_size: usize) -> i64 {
     let this = &*(base as *const Map);
     if key.is_null() || value.is_null() {
         return -EINVAL;
@@ -404,13 +378,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_upsert(
     0
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_erase(
-    base: *mut u8,
-    key: *const u8,
-    value_out: *mut u8,
-    copy_bytes: usize,
-) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_erase(base: *mut u8, key: *const u8, value_out: *mut u8, copy_bytes: usize) -> i64 {
     let this = &*(base as *const Map);
     if key.is_null() {
         return -ENOENT;
@@ -423,8 +391,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_erase(
     this.unlink_slot(b, prev, idx, value_out, copy_bytes)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32) -> i64 {
     let this = &*(base as *const Map);
     let n = this.max_elements as usize;
     if n == 0 {
@@ -455,8 +422,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut 
     -ENOMEM
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32, generation: u32, bucket: u32) -> i64 {
+pub(crate) unsafe fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32, generation: u32, bucket: u32) -> i64 {
     let this = &*(base as *const Map);
     if this.load_state(victim) != generation {
         return -EAGAIN;
@@ -475,14 +441,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32
     -EAGAIN
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
-    base: *mut u8,
-    key: *const u8,
-    next_key: *mut u8,
-    tmp: *mut u8,
-    tmp_cap: usize,
-) -> i32 {
+pub(crate) unsafe fn bpftime_rs_hash_get_next_key(base: *mut u8, key: *const u8, next_key: *mut u8, tmp: *mut u8, tmp_cap: usize) -> i32 {
     let this = &*(base as *const Map);
     if next_key.is_null() {
         return -EINVAL as i32;
@@ -522,8 +481,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
     -ENOENT as i32
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_rs_hash_next_prime(mut n: usize) -> usize {
+pub(crate) fn bpftime_rs_hash_next_prime(mut n: usize) -> usize {
     n = n.max(2);
     loop {
         let mut d = 2;

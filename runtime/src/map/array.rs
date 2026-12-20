@@ -80,13 +80,7 @@ unsafe fn element_offset(index: u32, value_size: usize) -> Option<usize> {
     checked_mul_add(index as usize, value_size, 0)
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_lookup(
-    data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
-    key: *const u8,
-) -> *mut u8 {
+pub(crate) fn bpftime_runtime_rs_array_lookup(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8) -> *mut u8 {
     if data.is_null() {
         return core::ptr::null_mut();
     }
@@ -101,15 +95,7 @@ pub extern "C" fn bpftime_runtime_rs_array_lookup(
     unsafe { data.add(offset) }
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_update(
-    data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
+pub(crate) fn bpftime_runtime_rs_array_update(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8, value: *const u8, flags: u64) -> i64 {
     let index = match unsafe { checked_array_index(data, value, key, max_entries, flags) } {
         Ok(i) => i,
         Err(rc) => return rc,
@@ -153,16 +139,7 @@ unsafe fn percpu_elem(
     percpu_slot(data, stride, slot_count, index, cpu)
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    key: *const u8,
-    cpu: i32,
-    err_out: *mut i32,
-) -> *mut u8 {
+pub(crate) fn bpftime_runtime_rs_percpu_lookup(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, cpu: i32, err_out: *mut i32) -> *mut u8 {
     // Record the negative code when the caller asked for one, then return a
     // null element.
     let fail = |code: i32| {
@@ -197,16 +174,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
 /// constructor provisions slot_count >= ncpu >= 1, so the explicit-CPU caller
 /// bounds by ncpu while the userspace caller passes cpu = 0 and the slot
 /// count; both reject a null data/key and return NULL past the CPU limit.
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    cpu_limit: u32,
-    key: *const u8,
-    cpu: u32,
-) -> *mut u8 {
+pub(crate) fn bpftime_runtime_rs_percpu_lookup_bounded(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, cpu_limit: u32, key: *const u8, cpu: u32) -> *mut u8 {
     if data.is_null() || key.is_null() || cpu >= cpu_limit {
         return core::ptr::null_mut();
     }
@@ -214,18 +182,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
         .unwrap_or(core::ptr::null_mut())
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_update(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    key: *const u8,
-    value: *const u8,
-    value_size: usize,
-    flags: u64,
-    cpu: i32,
-) -> i64 {
+pub(crate) fn bpftime_runtime_rs_percpu_update(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, value: *const u8, value_size: usize, flags: u64, cpu: i32) -> i64 {
     if !update_flags_valid(flags) {
         return -EINVAL;
     }
@@ -255,17 +212,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update(
     0
 }
 
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    ncpu: u32,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-) -> i64 {
+pub(crate) fn bpftime_runtime_rs_percpu_update_userspace(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, ncpu: u32, key: *const u8, value: *const u8, flags: u64) -> i64 {
     let index = match unsafe { checked_array_index(data, value, key, max_entries, flags) } {
         Ok(i) => i,
         Err(rc) => return rc,
@@ -286,12 +233,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
 /// Bounds-checked pointer to a dense four-byte signed slot, used by
 /// PROG_ARRAY (invalid = -1), PERF_EVENT_ARRAY (invalid = -1) and
 /// ARRAY_OF_MAPS (empty = 0).
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_i32_slot(
-    data: *mut u8,
-    max_entries: u32,
-    index: i64,
-) -> *mut i32 {
+pub(crate) fn bpftime_runtime_rs_i32_slot(data: *mut u8, max_entries: u32, index: i64) -> *mut i32 {
     if data.is_null() || index < 0 || (index as u32) >= max_entries {
         return core::ptr::null_mut();
     }
@@ -306,8 +248,7 @@ pub extern "C" fn bpftime_runtime_rs_i32_slot(
 /// shared-memory word is reached through `AtomicI32` on a raw pointer (never
 /// an `&[u8]` reference), so a process mapping the same segment at another
 /// address observes the complete value instead of a torn cross-process update.
-#[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) {
+pub(crate) fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) {
     if slot.is_null() {
         return;
     }
