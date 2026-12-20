@@ -18,7 +18,6 @@
 #include <sched.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #endif
 #include "bpftime_helper_group.hpp"
 #include <atomic>
@@ -86,94 +85,7 @@ try_get_global_attach_ctx() noexcept
 	return nullptr;
 }
 
-#if __linux__ && defined(ENABLE_PROBE_READ_CHECK)
-// Event-scoped read-ahead for fault-safe probe reads.
-//
-// A user-stack walk issues hundreds of small (8/16 byte) probe reads per
-// event; with ENABLE_PROBE_READ_CHECK each one costs a process_vm_readv
-// syscall. Frame-pointer chains and CFA slots land on nearby, frequently
-// overlapping addresses. This window keeps the bytes fetched by the most
-// recent widened read so overlapping and adjacent reads are served by memcpy
-// without another syscall.
-//
-// The window is consulted only while an attach callback runs
-// (current_thread_attach_callback_depth is raised by attach_callback_scope
-// around frida/syscall callbacks; nested tail-call executions stay inside the
-// same event). Outside an event every read keeps its original single-syscall
-// path and timing, so standalone helper calls are unchanged. The window holds
-// a snapshot of userspace bytes for the lifetime of one event; a same-thread
-// probe_write_user invalidates it, and fork resets it. No signal handler, BPF
-// instruction, caller-facing API or persistent state is introduced.
-//
-// Coherence contract (M3): reads inside one event observe a single coherent
-// snapshot instead of each read independently fetching current memory. A
-// store that does not go through bpf_probe_write_user (another thread, or a
-// direct BPF map-pointer write) is therefore only visible from the next event.
-// This matches the probe model where the callback runs synchronously on the
-// hooked thread and the profiled target code is not running concurrently.
-//
-// Destination contract (M2): source-address fault isolation is unchanged - a
-// bad source still returns -EFAULT via the kernel. A fill lands the requested
-// bytes in the destination through the same process_vm_readv, so a bad
-// destination returns -EFAULT there too. A window hit writes the destination
-// with memcpy: it relies on the BPF verifier's guarantee that the destination
-// is a valid, large-enough stack/map buffer. The out-of-event exact-read path
-// keeps a fully fault-safe destination. The trap/SIGTRAP
-// signal path never opens an attach scope, so this window never activates there
-// (bpf_probe_read is also not in the async-signal-safe helper set).
-namespace
-{
-constexpr size_t PROBE_READ_AHEAD_CAP = 512;
-
-struct probe_read_ahead_window {
-	const char *base = nullptr;
-	size_t len = 0;
-	unsigned long long generation = 0;
-	uintptr_t prev_addr = 0;
-	char storage[PROBE_READ_AHEAD_CAP];
-};
-
-// The window lives in static TLS (this runtime is built with
-// -ftls-model=initial-exec), so a probe read never allocates: a heap buffer
-// would be allocated inside a helper that can run while the host holds its
-// malloc lock. A late dlopen() of the agent must fit its TLS into glibc's
-// small static-TLS surplus, which is why the window is capped at 512 bytes
-// (maintainer decision, DECISIONS.md 2026-11-27).
-thread_local probe_read_ahead_window tls_probe_read_ahead;
-
-static inline probe_read_ahead_window *get_probe_read_ahead_window() noexcept
-{
-	return &tls_probe_read_ahead;
-}
-
-inline bool probe_read_ahead_active()
-{
-	return bpftime::attach::current_thread_attach_callback_depth > 0;
-}
-
-inline void probe_read_ahead_invalidate()
-{
-	if (auto *window = get_probe_read_ahead_window()) {
-		window->base = nullptr;
-		window->len = 0;
-		window->generation = 0;
-	}
-}
-} // namespace
-#endif
 extern "C" {
-
-#if __linux__ && \
-	(defined(ENABLE_PROBE_READ_CHECK) || defined(ENABLE_PROBE_WRITE_CHECK))
-static pid_t probe_access_pid = getpid();
-static const int probe_access_atfork_status = pthread_atfork(
-	nullptr, nullptr, [] {
-		probe_access_pid = getpid();
-#if defined(ENABLE_PROBE_READ_CHECK) && __linux__
-		probe_read_ahead_invalidate();
-#endif
-	});
-#endif
 
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 {
@@ -181,216 +93,97 @@ uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 }
 
 #if __linux__
-static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
-				     void *dst, const void *src,
-				     size_t size) noexcept
-{
-	const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-	if (ov->stack_data != nullptr && ov->stack_len > 0 &&
-	    addr >= ov->stack_rsp && size <= ov->stack_len &&
-	    (addr - ov->stack_rsp) <= (ov->stack_len - size)) {
-		memcpy(dst, ov->stack_data + (addr - ov->stack_rsp), size);
-		return true;
-	}
-	struct iovec local = { dst, size };
-	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, static_cast<long>(ov->pid), &local,
-		       1L, &remote, 1L, 0L) == static_cast<ssize_t>(size);
-}
-#endif
-
 #ifdef ENABLE_PROBE_READ_CHECK
-static bool probe_read_memory(void *dst, const void *src, size_t size)
-{
-	if (size == 0)
-		return true;
-#if __APPLE__
-	mach_vm_size_t copied = 0;
-	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
-				      (mach_vm_size_t)size,
-				      (mach_vm_address_t)dst,
-				      &copied) == KERN_SUCCESS &&
-	       copied == size;
-#elif __linux__
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->pid > 0) {
-		return probe_read_perf_override(ov, dst, src, size);
-	}
-	pid_t pid = probe_access_atfork_status == 0 ? probe_access_pid :
-							  getpid();
-	const auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot)
-				    .load(std::memory_order_relaxed);
-	const size_t bytes = std::min<size_t>(
-		config ? (config & 8191u) - 1 : 512, PROBE_READ_AHEAD_CAP);
-	const size_t pre = config ? config >> 13 : 64;
-	if (auto *window = get_probe_read_ahead_window();
-	    probe_read_ahead_active() && bytes > 0 && window != nullptr) {
-		uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-		uintptr_t base = reinterpret_cast<uintptr_t>(window->base);
-		const auto generation = bpftime::attach::current_thread_attach_event_generation;
-		const bool backward = pre && window->generation == generation &&
-				      addr < window->prev_addr;
-		if (window->generation != generation)
-			window->base = nullptr;
-		window->prev_addr = addr;
-		window->generation = generation;
-		if (window->base != nullptr &&
-		    addr >= base && addr - base <= window->len &&
-		    size <= window->len - (addr - base)) {
-			memcpy(dst, window->storage + (addr - base), size);
-			return true;
-		}
-		// Only reads no larger than the configured window (capped at
-		// PROBE_READ_AHEAD_CAP = 512 bytes) are widened, and the widened
-		// fetch is clamped to the current 4 KiB page; larger reads take the
-		// exact path below.
-		const size_t offset = addr & 4095u;
-		if (size <= bytes && size <= 4096 - offset) {
-			const size_t behind = std::min({ backward ? bytes - pre : pre,
-						       offset, bytes - size });
-			const uintptr_t start = addr - behind;
-			const size_t fetch = std::min(bytes, 4096 - (offset - behind));
-			// The kernel lands the requested bytes in dst itself, so
-			// an invalid dst makes the read short (-EFAULT) instead of
-			// faulting in a memcpy; they are then copied into the
-			// window so it stays complete.
-			struct iovec wide_local[3] = {
-				{ window->storage, behind },
-				{ dst, size },
-				{ window->storage + behind + size,
-				  fetch - behind - size },
-			};
-			struct iovec wide_remote = { reinterpret_cast<void *>(start),
-						    fetch };
-			ssize_t got = syscall(SYS_process_vm_readv,
-					      static_cast<long>(pid),
-					      wide_local, 3L, &wide_remote, 1L,
-					      0L);
-			if (got >= (ssize_t)(behind + size)) {
-				window->base = reinterpret_cast<const char *>(start);
-				window->len = (size_t)got;
-				memcpy(window->storage + behind, dst, size);
-				return true;
-			}
-			window->base = nullptr;
-			return false;
-		} else {
-			window->base = nullptr;
-		}
-	}
-	struct iovec local = { dst, size };
-	struct iovec remote = { const_cast<void *>(src), size };
-	return syscall(SYS_process_vm_readv, static_cast<long>(pid), &local, 1L,
-		       &remote, 1L, 0L) == (ssize_t)size;
-#else
-#error "Probe memory checks are unsupported on this platform"
+// Static initial-exec TLS must fit glibc's late-dlopen surplus. The
+// snapshot is capped at 512 bytes (DECISIONS.md 2026-11-27).
+static thread_local ProbeWindow probe_window{};
 #endif
-}
-#endif
-
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__x86_64__) || defined(__aarch64__)
 static __thread const void *bpftime_current_synthetic_task_base
 	__attribute__((tls_model("initial-exec"))) = nullptr;
 static __thread size_t bpftime_current_synthetic_task_size
 	__attribute__((tls_model("initial-exec"))) = 0;
-
-static inline bool is_current_synthetic_task_range(uintptr_t addr,
-						   size_t size) noexcept
+#endif
+#elif __APPLE__
+int64_t bpftime_host_mach_copy(uint64_t dst, uint64_t src, size_t size) noexcept
 {
-	const auto base = reinterpret_cast<uintptr_t>(
-		bpftime_current_synthetic_task_base);
-	const size_t len = bpftime_current_synthetic_task_size;
-	return base != 0 && addr >= base && size <= len &&
-	       (addr - base) <= (len - size);
+	mach_vm_size_t copied = 0;
+	auto rc = mach_vm_read_overwrite(mach_task_self(), src, size, dst, &copied);
+	return rc == KERN_SUCCESS && copied == size ? 0 : -EFAULT;
 }
 #endif
 
-int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
+int64_t bpftime_host_probe_read(uint64_t dst, int64_t size, uint64_t src,
+				[[maybe_unused]] bool task) noexcept
+{
+	if (!size)
+		return 0;
+	if (unlikely(size < 0 || !dst || !src))
+		return -EFAULT;
+#if __linux__
+	if (const auto *ov = bpftime::current_perf_sample_override; unlikely(ov)) {
+#if defined(__x86_64__) || defined(__aarch64__)
+		auto base = (uintptr_t)bpftime_current_synthetic_task_base;
+		auto len = bpftime_current_synthetic_task_size;
+		if (task && base && src >= base && (size_t)size <= len &&
+		    src - base <= len - size) {
+			memcpy((void *)dst, (const void *)src, size);
+			return 0;
+		}
+#endif
+		if (ov->pid > 0) {
+			if (ov->stack_data && src >= ov->stack_rsp &&
+			    (size_t)size <= ov->stack_len &&
+			    src - ov->stack_rsp <= ov->stack_len - size) {
+				auto offset = src - ov->stack_rsp;
+				memcpy((void *)dst, ov->stack_data + offset, size);
+				return 0;
+			}
+			return bpftime_rs_probe_copy(ov->pid, dst, src, size, false);
+		}
+	}
+#endif
+#ifndef ENABLE_PROBE_READ_CHECK
+	memcpy((void *)dst, (const void *)src, size);
+	return 0;
+#elif __linux__
+	using namespace bpftime::attach;
+	if (current_thread_attach_callback_depth) {
+		auto config = std::atomic_ref(bpftime::probe_read_window_config_snapshot);
+		return bpftime_rs_probe_window(
+			&probe_window, current_thread_attach_event_generation,
+			config.load(std::memory_order_relaxed), dst, src, size);
+	}
+#endif
+	return bpftime_rs_probe_copy(0, dst, src, size, false);
+}
+
+int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t src, uint64_t,
 			   uint64_t) noexcept
 {
-	if (unlikely(size < 0)) {
-		SPDLOG_ERROR("Invalid size: {}", size);
-		return -EFAULT;
-	}
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	if (unlikely(bpftime::current_perf_sample_override != nullptr) &&
-	    is_current_synthetic_task_range(static_cast<uintptr_t>(ptr),
-					    static_cast<size_t>(size))) {
-		memcpy((void *)dst, (const void *)(uintptr_t)ptr, (size_t)size);
-		return 0;
-	}
-#endif
-#ifdef ENABLE_PROBE_READ_CHECK
-	return probe_read_memory((void *)dst, (void *)ptr, (size_t)size) ?
-		       0 :
-		       -EFAULT;
-#else
-#if __linux__
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->pid > 0) {
-		return probe_read_perf_override(ov, (void *)dst,
-						(const void *)(uintptr_t)ptr,
-						static_cast<size_t>(size)) ?
-			       0 :
-			       -EFAULT;
-	}
-#endif
-	memcpy((void *)dst, (void *)ptr, (size_t)size);
-	return 0;
-#endif
+	return bpftime_host_probe_read(dst, size, src, true);
 }
-
-#if defined(ENABLE_PROBE_WRITE_CHECK) || defined(ENABLE_PROBE_READ_CHECK)
-static bool probe_write_memory(void *dst, const void *src, size_t size)
-{
-	if (size == 0)
-		return true;
-	// Read-window invalidation is owned by bpftime_probe_write_user() so it
-	// applies to both the fault-safe and raw-memcpy write branches.
-#if __APPLE__
-	mach_vm_size_t copied = 0;
-	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
-				      (mach_vm_size_t)size,
-				      (mach_vm_address_t)dst,
-				      &copied) == KERN_SUCCESS &&
-	       copied == size;
-#elif __linux__
-	struct iovec local = { const_cast<void *>(src), size };
-	struct iovec remote = { dst, size };
-	return syscall(SYS_process_vm_writev,
-		       static_cast<long>(probe_access_atfork_status == 0 ?
-						 probe_access_pid :
-						 getpid()),
-		       &local, 1L, &remote, 1L, 0L) == (ssize_t)size;
-#else
-#error "Probe memory checks are unsupported on this platform"
-#endif
-}
-#endif
 
 int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 				 uint64_t, uint64_t) noexcept
 {
-	if (unlikely(bpftime::current_perf_sample_override != nullptr)) {
+	if (unlikely(bpftime::current_perf_sample_override))
 		return -EPERM;
-	}
-	if (unlikely(len < 0)) {
-		SPDLOG_ERROR("Invalid len: {}", len);
+	if (unlikely(len < 0))
 		return -EFAULT;
-	}
 #if defined(ENABLE_PROBE_READ_CHECK) && __linux__
-	// A same-thread write can change bytes the read-ahead window holds.
-	// Do this before the write-check branch so a raw memcpy write (write
-	// checking disabled) still cannot make a later read return stale data.
-	probe_read_ahead_invalidate();
+	// Invalidate even when the write itself uses benchmark-only memcpy.
+	probe_window.generation = probe_window.len = 0;
 #endif
-#ifdef ENABLE_PROBE_WRITE_CHECK
-	return probe_write_memory((void *)dst, (void *)src, (size_t)len) ?
-		       0 :
-		       -EFAULT;
-#else
-	memcpy((void *)dst, (void *)src, (size_t)len);
+	if (!len)
+		return 0;
+	if (!dst || !src)
+		return -EFAULT;
+#ifndef ENABLE_PROBE_WRITE_CHECK
+	memcpy((void *)dst, (const void *)src, len);
 	return 0;
+#else
+	return bpftime_rs_probe_copy(0, dst, src, len, true);
 #endif
 }
 
@@ -457,14 +250,17 @@ uint64_t bpftime_ktime_get_tai_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 
 // Cache the calling thread's local and procfs-translated identities. A child
 // must discard both, even if it was forked by a non-leader thread.
-static pid_t cached_tgid = getpid();
 static thread_local uint64_t local_identity, host_identity;
+pid_t bpftime_cached_tgid = getpid();
 extern const int bpftime_identity_atfork_status = pthread_atfork(
 	nullptr, nullptr, [] {
-		cached_tgid = getpid();
+		bpftime_cached_tgid = getpid();
 		local_identity = host_identity = bpftime_prng_state = 0;
 #if __linux__
 		bpftime_rs_reset_identity();
+#ifdef ENABLE_PROBE_READ_CHECK
+		probe_window.generation = probe_window.len = 0;
+#endif
 #endif
 	});
 
@@ -492,7 +288,7 @@ static __attribute__((cold, noinline)) uint64_t read_identity(bool local) noexce
 	pthread_threadid_np(nullptr, &tid);
 #endif
 	const bool cache = bpftime_identity_atfork_status == 0;
-	const uint64_t id = (uint64_t(cache ? cached_tgid : getpid()) << 32) | tid;
+	const uint64_t id = (uint64_t(cache ? bpftime_cached_tgid : getpid()) << 32) | tid;
 	uint64_t host = id;
 #if __linux__
 	const auto &config = bpftime::get_agent_bootstrap_config();
@@ -823,60 +619,22 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 {
 	if (!bufsz)
 		return 0;
-	auto *dst = reinterpret_cast<char *>(buf);
 #ifdef ENABLE_PROBE_READ_CHECK
 	static const size_t page = [] {
 		long n = sysconf(_SC_PAGESIZE);
 		return n > 0 ? size_t(n) : 4096;
 	}();
-	char scratch[256];
 #else
 #if __linux__
 	auto *ov = bpftime::current_perf_sample_override;
 	if (!ov || ov->pid <= 0)
 #endif
-		return bpftime_rs_probe_read_str(dst, bufsz, (const void *)ptr);
+		return bpftime_rs_probe_read_str((void *)buf, bufsz, (const void *)ptr);
 	constexpr size_t page = 4096;
 #endif
-	if (!dst)
-		return -EFAULT;
-	// Never read across a page before checking this one for NUL.
-	size_t copied = 0;
-	while (copied < bufsz) {
-		// Linux and Darwin use power-of-two page sizes.
-		const size_t offset = (ptr + copied) & (page - 1);
-		size_t n = std::min<size_t>({ 256, bufsz - copied, page - offset });
-#ifdef ENABLE_PROBE_READ_CHECK
-		if (!probe_read_memory(scratch, (const void *)(ptr + copied), n)) {
-			static const char zeros[sizeof(scratch)] = {};
-			for (size_t i = 0; i < bufsz; i += n) {
-				n = std::min<size_t>(bufsz - i, sizeof(zeros));
-				if (!probe_write_memory(dst + i, zeros, n))
-					break;
-			}
-			return -EFAULT;
-		}
-#else
-		char *scratch = dst + copied;
-		if (bpftime_probe_read(buf + copied, n, ptr + copied, 0, 0)) {
-			memset(dst, 0, bufsz);
-			return -EFAULT;
-		}
-#endif
-		auto *nul = static_cast<char *>(memchr(scratch, 0, n));
-		if (nul)
-			n = nul - scratch + 1;
-		else if (copied + n == bufsz)
-			scratch[n - 1] = 0;
-#ifdef ENABLE_PROBE_READ_CHECK
-		if (!probe_write_memory(dst + copied, scratch, n))
-			return -EFAULT;
-#endif
-		copied += n;
-		if (nul)
-			break;
-	}
-	return copied;
+	bool exact = !bpftime::current_perf_sample_override &&
+		     !bpftime::attach::current_thread_attach_callback_depth;
+	return bpftime_rs_probe_string(buf, bufsz, ptr, page, exact);
 }
 
 uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,

@@ -55,6 +55,104 @@ pub(crate) mod algorithms {
             .unwrap_or(0)
     }
 
+    pub const EFAULT: i64 = 14;
+
+    // Stack walks repeatedly read adjacent words. Only the current outer
+    // callback (including nested tail calls) may reuse this snapshot. Stores
+    // outside probe_write_user need not be visible until the next event.
+    #[cfg(target_os = "linux")]
+    impl crate::ffi::ProbeWindow {
+        pub fn hit(&mut self, generation: u64, src: usize, size: usize) -> Option<&[u8]> {
+            let offset = src.checked_sub(self.base)?;
+            if self.generation != generation || size > self.len.checked_sub(offset)? {
+                return None;
+            }
+            self.prev = src;
+            self.storage.get(offset..offset + size)
+        }
+
+        // Keep the syscall and its iovecs off the stack on hits.
+        #[inline(never)]
+        pub fn refill(
+            &mut self,
+            generation: u64,
+            config: u32,
+            src: usize,
+            size: usize,
+            fill: impl FnOnce(&mut [u8], usize) -> usize,
+        ) -> Option<i64> {
+            let backward = generation == self.generation && src < self.prev;
+            self.prev = src;
+            self.generation = generation;
+            const DEFAULT: u32 = (512 + 1) | (64 << 13);
+            let config = if config == 0 { DEFAULT } else { config };
+            let bytes = (config as usize & 8191).saturating_sub(1);
+            let pre = (config >> 13) as usize;
+            self.len = 0;
+            // Widen only within this 4 KiB page. Oversized and straddling
+            // reads fall back to a single exact transfer.
+            let page = src & 4095;
+            let bytes = bytes.min(self.storage.len());
+            let reverse = bytes.saturating_sub(pre);
+            let bias = if backward && pre != 0 { reverse } else { pre };
+            let behind = bias.min(page).min(bytes.checked_sub(size)?);
+            let fetch = bytes.min(4096 - page + behind);
+            if behind + size > fetch {
+                return None;
+            }
+            let n = fill(self.storage.get_mut(..fetch)?, behind);
+            if n < behind + size || n > fetch {
+                return Some(-EFAULT);
+            }
+            self.base = src - behind;
+            self.len = n;
+            Some(0)
+        }
+    }
+
+    pub fn probe_string(
+        size: usize,
+        src: usize,
+        page: usize,
+        read: impl Fn(usize, &mut [u8]) -> bool,
+        write: impl Fn(usize, &[u8]) -> bool,
+    ) -> i64 {
+        let mut scratch = [0; 256];
+        let mut copied = 0;
+        while copied < size {
+            // Never touch the next page before checking this one for NUL.
+            let addr = src.wrapping_add(copied);
+            let n = (size - copied)
+                .min(page - (addr & (page - 1)))
+                .min(scratch.len());
+            let Some(chunk) = scratch.get_mut(..n) else {
+                return -EFAULT;
+            };
+            if addr < src || !read(addr, chunk) {
+                static ZEROS: [u8; 256] = [0; 256];
+                for i in (0..size).step_by(ZEROS.len()) {
+                    if !write(i, ZEROS.get(..size - i).unwrap_or(&ZEROS)) {
+                        break;
+                    }
+                }
+                return -EFAULT;
+            }
+            if let Some(last) = chunk.last_mut().filter(|_| copied + n == size) {
+                *last = 0;
+            }
+            let nul = core::ffi::CStr::from_bytes_until_nul(chunk);
+            let out = nul.map_or(&*chunk, |s| s.to_bytes_with_nul());
+            if !write(copied, out) {
+                return -EFAULT;
+            }
+            copied += out.len();
+            if nul.is_ok() {
+                break;
+            }
+        }
+        copied as i64
+    }
+
     pub fn read_str(size: usize, read: impl Fn(usize) -> u8, write: impl Fn(usize, u8)) -> i64 {
         for i in 0..size {
             let byte = if i + 1 == size { 0 } else { read(i) };
