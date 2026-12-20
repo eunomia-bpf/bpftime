@@ -6,8 +6,6 @@
 #ifndef _MAP_HANDLER
 #define _MAP_HANDLER
 
-#include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/map_common_def.hpp"
 #include <bpftime_runtime_rs.h>
 #include "bpftime_shm.hpp"
@@ -16,12 +14,13 @@
 #include "spdlog/spdlog.h"
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
+#include <memory>
 #include <optional>
-#include <unistd.h>
 
 namespace bpftime
 {
+class array_map_impl;
+class ringbuf_map_impl;
 template <bool Lru> class basic_hash_map_impl;
 
 // Flat shared-memory state of an LPM trie. It holds only the preallocated
@@ -52,7 +51,6 @@ struct queue_stack_map_data {
 	bytes_vec data;
 	uint64_t state = 0;
 	mutable robust_shm_recovering_mutex lock;
-	static constexpr bool should_lock = false;
 	queue_stack_map_data(boost::interprocess::managed_shared_memory &memory,
 			     uint32_t value_size, uint32_t max_entries);
 };
@@ -63,7 +61,6 @@ struct bloom_filter_map_data {
 	uint32_t _value_size, _max_entries, _nr_hashes;
 	uint32_t _hash_algorithm, _hash_seed, _bit_array_mask;
 	bytes_vec bit_array;
-	static constexpr bool should_lock = false;
 	bloom_filter_map_data(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t value_size, uint32_t max_entries,
 			      uint32_t nr_hashes,
@@ -75,7 +72,6 @@ struct stack_trace_map_data {
 	uint64_vec buckets;
 	uint64_vec slots;
 	uint64_t free_head = 0;
-	static constexpr bool should_lock = false;
 	stack_trace_map_data(boost::interprocess::managed_shared_memory &memory,
 			     uint32_t key_size, uint32_t value_size, uint32_t max_entries);
 };
@@ -98,7 +94,6 @@ class bpf_map_handler {
 		: bpf_map_handler(id, attr.type, attr.key_size, attr.value_size,
 				  attr.max_ents, attr.flags, name, mem)
 	{
-		this->id = id;
 		this->attr = attr;
 	}
 	bpf_map_handler(int id, int type, uint32_t key_size,
@@ -155,24 +150,8 @@ class bpf_map_handler {
 				id);
 		}
 	}
-	//  * BPF_MAP_LOOKUP_ELEM
-	// *	Description
-	// *		Look up an element with a given *key* in the map
-	// * 		referred to by the file descriptor *map_fd*.
-	// *
-	// *		The *flags* argument may be specified as one of the
-	// *		following:
-	// *
-	// *		**BPF_F_LOCK**
-	// *			Look up the value of a spin-locked map without
-	// *			returning the lock. This must be specified if
-	// * 			the elements contain a spinlock.
-	// *
-	// *	Return
-	// *		Returns pointer to value on success, or nullptr on
-	// *		miss/error (optionally writing a negative error code to
-	// *		*err_out without modifying errno).
-	// *
+	// Lookup returns nullptr on miss or error. Backends can report a
+	// negative error through err_out without changing host errno.
 	const void *map_lookup_elem(const void *key, bool from_syscall = false,
 				    int *err_out = nullptr) const;
 	// bpf_map_lookup_percpu_elem: the value of key on cpu in a
@@ -180,63 +159,11 @@ class bpf_map_handler {
 	// other map type, a missing key or cpu >= the number of CPUs.
 	const void *map_lookup_percpu_elem(const void *key,
 					   uint32_t cpu) const;
-	// * BPF_MAP_UPDATE_ELEM
-	// *	Description
-	// *		Create or update an element (key/value pair) in a
-	// specified map.
-	// *
-	// *		The *flags* argument should be specified as one of the
-	// *		following:
-	// *
-	// *		**BPF_ANY**
-	// *			Create a new element or update an existing
-	// element. *		**BPF_NOEXIST** *			Create a
-	// new element only if it did not exist. *		**BPF_EXIST** *
-	// Update an existing element. *		**BPF_F_LOCK** *
-	// Update a spin_lock-ed map element.
-	// *
-	// *	Return
-	// *		Returns zero on success, or a negative error code
-	// *		(-EINVAL, -EPERM, -ENOMEM, -E2BIG, -EEXIST, -ENOENT).
-	// *
-	// *		**E2BIG**
-	// *			The number of elements in the map reached the
-	// *			*max_entries* limit specified at map creation
-	// time. *		**EEXIST** *			If *flags*
-	// specifies **BPF_NOEXIST** and the element *			with
-	// *key* already exists in the map. *		**ENOENT** *
-	// If *flags* specifies **BPF_EXIST** and the element with *
-	// *key* does not exist in the map.
-	// *
+	// Mutations return zero on success or a negative error code.
 	long map_update_elem(const void *key, const void *value, uint64_t flags,
 			     bool from_syscall = false) const;
-	// * BPF_MAP_DELETE_ELEM
-	// *	Description
-	// *		Look up and delete an element by key in a specified map.
-	// *
-	// *	Return
-	// *		Returns zero on success, or a negative error code.
 	long map_delete_elem(const void *key, bool from_syscall = false) const;
-	// * BPF_MAP_GET_NEXT_KEY
-	// *	Description
-	// *		Look up an element by key in a specified map and return
-	// *		the key of the next element. Can be used to iterate over
-	// *		all elements in the map.
-	// *
-	// *	Return
-	// *		Returns zero on success, or a negative error code
-	// *		(-ENOENT after the last key, -EINVAL, -EPERM, -EBUSY).
-	// *
-	// *		The following cases can be used to iterate over all
-	// *		elements of the map:
-	// *
-	// *		* If *key* is not found, the operation returns zero and
-	// *		sets the *next_key* pointer to the key of the first
-	// *		element.  If *key* is found, the operation returns zero
-	// *		and sets the *next_key* pointer to the key of the
-	// *		next element. * If *key* is the last element, returns
-	// *		-ENOENT.
-	// *
+	// A missing key starts iteration. -ENOENT marks the end.
 	int bpf_map_get_next_key(const void *key, void *next_key,
 				 bool from_syscall = false) const;
 	void map_free(boost::interprocess::managed_shared_memory &memory) const;
