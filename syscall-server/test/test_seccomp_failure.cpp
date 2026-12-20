@@ -33,6 +33,14 @@ std::atomic<bool> allow_install{ false };
 // Armed on the worker thread inside its RECV wrapper.
 thread_local bool fail_worker_next_alloc = false;
 std::atomic<int> worker_allocations_before_failure{ -1 };
+std::atomic<bool> seam_reject_continue{ false };
+std::atomic<bool> seam_close_request{ false };
+// Arms a one-shot-per-send ENOENT fault on every FLAG_CONTINUE response.
+std::atomic<bool> seam_enoent_continue{ false };
+// ENOENT-faulted CONTINUE sends and emulated (flags == 0) responses,
+// recorded by the SEND seam.
+int enoent_responses = 0;
+int fallback_responses = 0;
 
 // Long enough to defeat std::string SSO, forcing a heap allocation in
 // rootless::resolve_map_files_path() when building the /proc/<pid>/maps path.
@@ -47,14 +55,15 @@ bool filter_captured = false;
 long
 dispatch_syscall(long, long, long, long, long, long, long) noexcept
 {
-	return -ENOSYS;
+	return 0;
 }
 
 namespace bpftime {
 int64_t
-raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) noexcept
+raw_syscall(int64_t nr, int64_t, int64_t, int64_t, int64_t, int64_t,
+	    int64_t) noexcept
 {
-	return -ENOSYS;
+	return (nr == SYS_tgkill && seam_close_request.load()) ? 0 : -ENOSYS;
 }
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
 // in this harness. Failure paths do not redirect; the dedicated tracefs
@@ -67,6 +76,13 @@ resolve_redirected_path(const std::filesystem::path &path, bool writable)
 	return std::nullopt;
 }
 } // namespace bpftime
+
+extern "C" bool bpftime_global_shm_is_initialized() { return true; }
+extern "C" int bpftime_is_ringbuf_map(int) { return 0; }
+extern "C" int bpftime_is_array_map(int) { return 0; }
+extern "C" int bpftime_is_software_perf_event(int) { return 0; }
+extern "C" int bpftime_is_exist_fake_fd(int) { return 0; }
+int bpftime_is_epoll_handler(int) { return 0; }
 
 static bool
 alloc_should_throw()
@@ -116,7 +132,7 @@ operator delete[](void *memory) noexcept
 }
 
 extern "C" int
-__wrap_ioctl(int, unsigned long operation, ...)
+__wrap_ioctl(int fd, unsigned long operation, ...)
 {
 	va_list args;
 	va_start(args, operation);
@@ -126,6 +142,16 @@ __wrap_ioctl(int, unsigned long operation, ...)
 		static thread_local int receives = 0;
 		if (receives++ == 0) {
 			auto *request = static_cast<seccomp_notif *>(data);
+			if (fd == 43 && seam_close_request.load()) {
+				request->id = 456;
+				request->data.nr = __NR_close;
+				request->data.args[0] = 3;
+				return 0;
+			}
+			if (fd != 42) {
+				errno = EBADF;
+				return -1;
+			}
 			request->id = 123;
 			request->data.nr = __NR_openat;
 			request->data.args[1] =
@@ -137,7 +163,20 @@ __wrap_ioctl(int, unsigned long operation, ...)
 		return -1;
 	}
 	auto *response = static_cast<seccomp_notif_resp *>(data);
+	if ((response->flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 &&
+	    (seam_reject_continue.load() || seam_enoent_continue.load())) {
+		bool enoent = !seam_reject_continue.load();
+		errno = enoent ? ENOENT : EINVAL;
+		if (enoent) {
+			std::lock_guard enoent_lock(response_mutex);
+			++enoent_responses;
+			response_ready.notify_all();
+		}
+		return -1;
+	}
 	std::lock_guard lock(response_mutex);
+	if (response->flags == 0)
+		++fallback_responses;
 	response_flags = response->flags;
 	response_id = response->id;
 	fail_worker_next_alloc = false;
@@ -166,6 +205,47 @@ TEST_CASE("Seccomp emulation failure resumes the intercepted host syscall")
 		return response_flags == SECCOMP_USER_NOTIF_FLAG_CONTINUE &&
 		       response_id == 123;
 	}));
+}
+
+TEST_CASE("Kernel < 5.5 EINVAL on FLAG_CONTINUE falls back to emulation")
+{
+	seam_reject_continue = seam_close_request = true;
+	bpftime::seccomp::flag_continue_supported.store(true);
+	bpftime::seccomp::go_seccomp_listener.store(43);
+	bpftime::seccomp::start_go_seccomp_workers();
+	std::unique_lock lock(response_mutex);
+	// The first rejected FLAG_CONTINUE latches the flag off; the next
+	// request is emulated and its response notifies this variable.
+	REQUIRE(response_ready.wait_for(lock, std::chrono::seconds(30), [] {
+		return !bpftime::seccomp::flag_continue_supported.load();
+	}));
+	seam_reject_continue = seam_close_request = false;
+	bpftime::seccomp::flag_continue_supported.store(true);
+}
+
+TEST_CASE("Dead ENOENT notification is not re-emulated by the worker")
+{
+	// ENOENT from NOTIF_SEND means the kernel dropped the notification
+	// (the target thread took a signal); it restarts the syscall and
+	// notifies again. The worker must move on instead of running it twice.
+	seam_enoent_continue = true;
+	bpftime::seccomp::flag_continue_supported.store(true);
+	{
+		std::lock_guard reset_lock(response_mutex);
+		enoent_responses = 0;
+		fallback_responses = 0;
+	}
+	bpftime::seccomp::go_seccomp_listener.store(42);
+	bpftime::seccomp::start_go_seccomp_workers();
+	std::unique_lock lock(response_mutex);
+	// Every fresh worker emits one ENOENT-faulted CONTINUE send; workers
+	// from earlier cases scheduled late take the same non-emulated path,
+	// so wait for at least the eight new ones rather than an exact total.
+	REQUIRE(response_ready.wait_for(lock, std::chrono::seconds(10), [] {
+		return enoent_responses >= 8;
+	}));
+	CHECK(fallback_responses == 0);
+	seam_enoent_continue = false;
 }
 
 extern "C" int

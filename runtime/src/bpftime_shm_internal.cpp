@@ -59,6 +59,12 @@ extern "C" bool bpftime_global_shm_is_initialized()
 	return global_shm_initialized.load(std::memory_order_acquire);
 }
 
+extern "C" int bpftime_is_exist_fake_fd(int fd)
+{
+	return bpftime_global_shm_is_initialized() &&
+	       bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd);
+}
+
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
