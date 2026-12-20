@@ -6,7 +6,6 @@
 #include "attach_ebpf_helper.hpp"
 #include <memory>
 #include <cstdlib>
-#include <frida_uprobe.hpp>
 #include <bpftime_shm_internal.hpp>
 using namespace bpftime;
 

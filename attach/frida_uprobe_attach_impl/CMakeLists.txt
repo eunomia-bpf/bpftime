@@ -1,19 +1,24 @@
 include(../uprobe.cmake)
+# Keep Gum references out of the resolver shared with the trap backend.
+find_program(RUSTC rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+add_custom_command(OUTPUT frida_uprobe.o
+    COMMAND ${RUSTC} --edition=2021 --crate-type=lib --emit=obj -O -Cpanic=abort
+            ${arch} ${CMAKE_CURRENT_SOURCE_DIR}/../src/frida_uprobe.rs -o frida_uprobe.o
+    DEPENDS ../src/frida_uprobe.rs)
 add_library(
     bpftime_frida_uprobe_attach_impl STATIC
     ${uprobe_sources}
-    src/frida_uprobe_attach_impl.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/frida_uprobe.o
     src/frida_entry.c
-    src/frida_attach_utils.c
-    src/frida_register_conversion.c
+    $<$<PLATFORM_ID:Darwin>:src/frida_attach_utils.c>
 )
-add_dependencies(bpftime_frida_uprobe_attach_impl bpftime_base_attach_impl FridaGum spdlog::spdlog)
+add_dependencies(bpftime_frida_uprobe_attach_impl FridaGum)
 
 set(FRIDA_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of frida uprobe impl")
 
-target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} PUBLIC ${FRIDA_GUM_INSTALL_DIR} ${BASE_ATTACH_IMPL_INCLUDE})
+target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} PUBLIC ${FRIDA_GUM_INSTALL_DIR} ${BASE_ATTACH_IMPL_INCLUDE})
 
-target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_base_attach_impl spdlog::spdlog dl)
+target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_base_attach_impl dl)
 
 if(APPLE)
   # Frida's documented Darwin link set for the static gum library:
@@ -78,17 +83,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_dependencies(bpftime_frida_uprobe_attach_tests bpftime_frida_unmapped_dummy)
 endif()
 
-if (${TEST_LCOV}) 
+if(TEST_LCOV)
     target_compile_options(bpftime_frida_uprobe_attach_tests PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
+    target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -lgcov)
+    target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE gcov)
 endif()
 
-add_dependencies(bpftime_frida_uprobe_attach_tests Catch2 bpftime_frida_uprobe_attach_impl spdlog::spdlog)
-if (${TEST_LCOV}) 
-    target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_frida_uprobe_attach_impl bpftime_frida_stripped_backtrace_fixture spdlog::spdlog gcov)
-else ()
-    target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_frida_uprobe_attach_impl bpftime_frida_stripped_backtrace_fixture spdlog::spdlog)
-endif()
+target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE
+    Catch2::Catch2WithMain bpftime_frida_uprobe_attach_impl bpftime_frida_stripped_backtrace_fixture)
 target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE
     ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_SOURCE_DIR}/runtime/unit-test)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -101,4 +103,4 @@ endif()
 
 add_test(NAME bpftime_frida_uprobe_attach_tests COMMAND bpftime_frida_uprobe_attach_tests)
 
-set_property(TARGET bpftime_frida_uprobe_attach_tests bpftime_frida_uprobe_attach_impl PROPERTY CXX_STANDARD 20)
+set_property(TARGET bpftime_frida_uprobe_attach_tests PROPERTY CXX_STANDARD 20)
