@@ -18,13 +18,23 @@ fn ctype(t: &str) -> &'static str {
     match t.trim() {
         "*mut u8" => "void *",
         "*const u8" => "const void *",
+        "*mut c_void" => "void *",
+        "*const c_void" => "const void *",
         "*mut i32" => "int32_t *",
         "*const i32" => "const int32_t *",
+        "*mut u64" => "uint64_t *",
+        "*const u64" => "const uint64_t *",
+        "u8" => "uint8_t",
         "u32" => "uint32_t",
         "u64" => "uint64_t",
         "i32" => "int32_t",
         "i64" => "int64_t",
         "usize" => "size_t",
+        // Unnamed function-pointer parameter; the alias hides the inner commas
+        // so the naive comma split in proto() stays valid.
+        "Option<RingbufFetchCb>" => {
+            "int32_t (*)(void *, void *, size_t)"
+        }
         other => panic!("unsupported FFI type: {other}"),
     }
 }

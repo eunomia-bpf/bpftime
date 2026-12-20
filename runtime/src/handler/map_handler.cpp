@@ -116,8 +116,6 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 		return fn(static_cast<hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY: [[likely]]
 		return fn(static_cast<array_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_RINGBUF:
-		return fn(static_cast<ringbuf_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
@@ -871,6 +869,15 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 		}
 		memory.destroy_ptr(map_refcnt_ptr.get());
 		map_refcnt_ptr = nullptr;
+	}
+
+	// Ringbuf has no generic op arm (its protocol lives in the Rust core), so
+	// destroy the plain data holder directly instead of the default table.
+	if (type == bpf_map_type::BPF_MAP_TYPE_RINGBUF) {
+		memory.destroy_ptr(static_cast<ringbuf_map_impl *>(impl));
+		map_impl_ptr = nullptr;
+		map_refcnt_ptr = nullptr;
+		return;
 	}
 
 	auto run_default_free = [&]() {

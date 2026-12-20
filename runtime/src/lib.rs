@@ -34,3 +34,4 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 pub mod array_map;
+pub mod ringbuf_perf;

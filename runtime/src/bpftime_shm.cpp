@@ -11,6 +11,7 @@
 #include <optional>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
+#include <bpftime_runtime_rs.h>
 #include <variant>
 
 using namespace bpftime;
@@ -267,19 +268,35 @@ static ringbuf_map_impl *get_ringbuf_impl_or_einval(int fd)
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd)
 {
 	auto *impl = get_ringbuf_impl_or_einval(ringbuf_fd);
-	return impl ? impl->get_consumer_page() : nullptr;
+	return impl ? static_cast<void *>(impl->consumer_pos.get()) : nullptr;
 }
 
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd)
 {
 	auto *impl = get_ringbuf_impl_or_einval(ringbuf_fd);
-	return impl ? impl->get_producer_page() : nullptr;
+	return impl ? static_cast<void *>(impl->producer_pos.get()) : nullptr;
 }
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 {
 	auto *impl = get_ringbuf_impl_or_einval(fd);
-	return impl ? impl->reserve(size, fd) : nullptr;
+	if (impl == nullptr)
+		return nullptr;
+	// Same self-healing reserve lock as before, taken at the call site; only
+	// the header/position protocol moved into the no_std Rust core.
+	robust_shm_lock_guard guard(impl->reserve_lock, "ringbuf reserve");
+	if (!guard.owns_lock()) {
+		errno = EBUSY;
+		return nullptr;
+	}
+	int rs_err = 0;
+	void *sample = bpftime_rs_ringbuf_reserve(
+		impl->data.get(), impl->consumer_pos.get(),
+		impl->producer_pos.get(), impl->max_ent,
+		static_cast<size_t>(size), fd, &rs_err);
+	if (sample == nullptr && rs_err != 0)
+		errno = -rs_err;
+	return sample;
 }
 
 uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
@@ -289,13 +306,20 @@ uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
 	if (!shm.is_ringbuf_map_fd(fd))
 		return 0;
 	auto impl = shm.try_get_ringbuf_map_impl(fd);
-	return impl.has_value() ? (*impl)->query(flags) : 0;
+	if (!impl.has_value())
+		return 0;
+	auto *r = *impl;
+	return bpftime_rs_ringbuf_query(r->consumer_pos.get(),
+				       r->producer_pos.get(), r->max_ent,
+				       flags);
 }
 
 void bpftime_ringbuf_submit(int fd, void *data, int discard)
 {
 	if (auto *impl = get_ringbuf_impl_or_einval(fd))
-		impl->submit(data, discard);
+		(void)bpftime_rs_ringbuf_submit(impl->data.get(),
+						impl->max_ent, data,
+						discard ? 1 : 0);
 }
 
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
@@ -454,7 +478,12 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 			      int (*cb)(void *, void *, size_t))
 {
 	auto *impl = get_ringbuf_impl_or_einval(rb_fd);
-	return impl ? impl->fetch_data(cb, ctx) : -EINVAL;
+	if (impl == nullptr)
+		return -EINVAL;
+	return bpftime_rs_ringbuf_fetch(impl->data.get(),
+				       impl->producer_pos.get(),
+				       impl->consumer_pos.get(),
+				       impl->max_ent, cb, ctx);
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH

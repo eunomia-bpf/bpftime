@@ -307,8 +307,14 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 			if (p.is_ringbuf) {
 				if (auto impl = shm.try_get_ringbuf_map_impl(
 					    p.fd);
-				    impl.value_or(nullptr) != nullptr)
-					ready = impl.value()->has_data();
+				    impl.value_or(nullptr) != nullptr) {
+					auto *r = impl.value();
+					ready = bpftime_rs_ringbuf_has_data(
+							r->data.get(),
+							r->consumer_pos.get(),
+							r->producer_pos.get(),
+							r->max_ent) != 0;
+				}
 			} else if (auto *sw =
 					   shm.try_get_software_perf_data(p.fd))
 				ready = sw->has_data();
