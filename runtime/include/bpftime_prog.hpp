@@ -10,27 +10,14 @@
 #include <ebpf-vm.h>
 #include <atomic>
 #include <cstddef>
-#include <optional>
 #include <vector>
 #include <string>
 #include <array>
 namespace bpftime
 {
 
-extern thread_local std::optional<uint64_t> current_thread_bpf_cookie;
-extern thread_local std::optional<uint64_t> current_thread_tail_call_ret;
-// Pointer and size of the context memory passed to the innermost
-// bpftime_prog::bpftime_prog_exec call running on this thread. Helpers
-// (e.g. tail calls) use it to distinguish the host-owned entry context from
-// a replacement context a program builds on its own BPF stack. Unset while
-// no program is executing; nested exec calls restore the outer value on
-// return.
-struct exec_context_info {
-	const void *ptr;
-	size_t size;
-};
-extern thread_local std::optional<exec_context_info>
-	current_thread_exec_ctx;
+// Per-thread cookie, tail-call result and execution bounds live in the Rust
+// thread-context pool declared in bpftime_runtime_rs.h.
 // executable program for bpf function
 class bpftime_prog {
     public:

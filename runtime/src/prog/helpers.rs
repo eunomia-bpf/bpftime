@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Foreign buffers must be valid for their supplied lengths. All arithmetic
-// and indexing below is bounded; OS access and PRNG seeding stay in C++.
+// and indexing below is bounded; OS access stays in the individual helpers.
 use core::ffi::{c_char, c_int};
 extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
-}
-pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
-}
-pub(crate) unsafe fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
-    let mut s = state.read();
-    s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
-    state.write(s);
-    s.wrapping_mul(0x2545F4914F6CDD1D) as u32
 }
 pub(crate) unsafe fn bpftime_csum_diff(from: *const u8, from_size: i32, to: *const u8, to_size: i32, seed: i32) -> i64 {
     if from_size % 4 != 0 || to_size % 4 != 0 { return -22; }

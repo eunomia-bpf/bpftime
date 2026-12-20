@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
-use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::helpers::{self, PoisonNotify, ProbeRead}};
+use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::{helpers::{self, PoisonNotify, ProbeRead}, thread_ctx::BpfThreadCtx}};
 use core::ffi::c_void;
 
 #[repr(C)]
@@ -98,10 +98,6 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(base: *mut u8, key: *co
 pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 { lpm_trie::bpftime_runtime_rs_lpm_entry_count(base) }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_splitmix64(z: u64) -> u64 { helpers::bpftime_rs_splitmix64(z) }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 { helpers::bpftime_rs_prandom_u32(state) }
-#[no_mangle]
 pub unsafe extern "C" fn bpftime_csum_diff(from: *const u8, from_size: i32, to: *const u8, to_size: i32, seed: i32) -> i64 { helpers::bpftime_csum_diff(from, from_size, to, to_size, seed) }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 { helpers::bpftime_strncmp(a, size, b) }
@@ -175,3 +171,12 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_prandom(ctx: *mut BpfThreadCtx) -> u32 { crate::prog::thread_ctx::prandom(ctx) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_thread_ctx_bind(tls: *mut *mut BpfThreadCtx) -> *mut BpfThreadCtx { crate::prog::thread_ctx::bind(tls) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_tail_context(ctx: u64, out: *mut u8) -> i32 { crate::prog::thread_ctx::tail_context(ctx, out) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_runtime_rs_tail_exec_remaining(addr: u64) -> usize { crate::prog::thread_ctx::tail_exec_remaining(addr) }

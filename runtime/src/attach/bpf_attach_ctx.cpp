@@ -19,6 +19,7 @@
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_gpu_hooks.hpp>
 #include <bpftime_prog.hpp>
+#include "bpftime_runtime_rs.h"
 #include "bpftime_config.hpp"
 #include <spdlog/spdlog.h>
 #include <handler/perf_event_handler.hpp>
@@ -548,8 +549,15 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
 				if (auto *ctx = attach::current_signal_callback)
 					ctx->cookie = cookie;
-				else
-					current_thread_bpf_cookie = cookie;
+				else if (auto *ctx = bpftime_thread_ctx_get()) {
+					ctx->bpf_cookie = cookie.value_or(0);
+					if (cookie.has_value())
+						ctx->flags |=
+							BPFTIME_THREAD_CTX_FLAG_COOKIE;
+					else
+						ctx->flags &=
+							~BPFTIME_THREAD_CTX_FLAG_COOKIE;
+				}
 				int err = prog->bpftime_prog_exec(
 					(void *)mem, mem_size, ret);
 				return err;

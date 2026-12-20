@@ -97,9 +97,6 @@ bpftime_ubpf_shm_bounds_check(void *context, uint64_t addr, uint64_t size)
 }
 } // namespace
 
-thread_local std::optional<uint64_t> current_thread_bpf_cookie;
-thread_local std::optional<uint64_t> current_thread_tail_call_ret;
-thread_local std::optional<exec_context_info> current_thread_exec_ctx;
 
 bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 			   const char *name)
@@ -332,17 +329,29 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 	// Tail calls run nested exec calls, so save and restore the outer
 	// value to keep the depth correct.
 	struct exec_ctx_guard {
-		std::optional<exec_context_info> saved_ctx;
+		ExecCtxSaved saved{};
 		explicit exec_ctx_guard(const void *ptr, size_t size)
-			: saved_ctx(current_thread_exec_ctx)
 		{
-			current_thread_exec_ctx = exec_context_info{
-				ptr, size
-			};
+			if (auto *ctx = bpftime_thread_ctx_get()) {
+				saved = { ctx->exec_ctx_ptr, ctx->exec_ctx_size,
+					  uint8_t(ctx->flags &
+						   BPFTIME_THREAD_CTX_FLAG_EXEC_CTX) };
+				ctx->exec_ctx_ptr =
+					static_cast<const uint8_t *>(ptr);
+				ctx->exec_ctx_size = size;
+				ctx->flags |= BPFTIME_THREAD_CTX_FLAG_EXEC_CTX;
+			}
 		}
 		~exec_ctx_guard()
 		{
-			current_thread_exec_ctx = saved_ctx;
+			if (auto *ctx = bpftime_thread_ctx_current()) {
+				ctx->exec_ctx_ptr = saved.ptr;
+				ctx->exec_ctx_size = saved.size;
+				ctx->flags =
+					(ctx->flags &
+					 ~BPFTIME_THREAD_CTX_FLAG_EXEC_CTX) |
+					saved.has;
+			}
 		}
 	} exec_ctx_guard(memory, memory_size);
 	if (is_cuda() || is_rocm()) {
@@ -393,8 +402,7 @@ int bpftime_prog::bpftime_prog_exec(void *memory, size_t memory_size,
 			SPDLOG_ERROR("ebpf_exec returned error: {}", res);
 		}
 	}
-	*return_val = current_thread_tail_call_ret.value_or(val);
-	current_thread_tail_call_ret.reset();
+	*return_val = bpftime_thread_tail_ret_take(val);
 	return res;
 }
 

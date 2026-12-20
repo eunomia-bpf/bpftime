@@ -220,8 +220,10 @@ int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
 {
-	if (current_thread_bpf_cookie.has_value()) {
-		*out = *current_thread_bpf_cookie;
+	const auto *ctx = bpftime_thread_ctx_current();
+	if (ctx != nullptr &&
+	    (ctx->flags & BPFTIME_THREAD_CTX_FLAG_COOKIE)) {
+		*out = ctx->bpf_cookie;
 		return 1;
 	}
 	return 0;

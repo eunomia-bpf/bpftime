@@ -73,6 +73,16 @@ scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
 }
 
 } // namespace bpftime
+extern "C" {
+#if defined(__linux__)
+#define BPFTIME_THREAD_TLS __attribute__((tls_model("initial-exec")))
+#else
+#define BPFTIME_THREAD_TLS
+#endif
+thread_local BpfThreadCtx *bpftime_thread_ctx_tls BPFTIME_THREAD_TLS = nullptr;
+#undef BPFTIME_THREAD_TLS
+
+}
 
 // Helpers are noexcept, so they reach the attach context through this weak
 // boundary: a process without an agent or syscall server links only this
@@ -288,19 +298,17 @@ static bool probe_read_memory(void *dst, const void *src, size_t size)
 #endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-static __thread const void *bpftime_current_synthetic_task_base
-	__attribute__((tls_model("initial-exec"))) = nullptr;
-static __thread size_t bpftime_current_synthetic_task_size
-	__attribute__((tls_model("initial-exec"))) = 0;
+// The task region begins after the 128-byte slot header.
 
 static inline bool is_current_synthetic_task_range(uintptr_t addr,
 						   size_t size) noexcept
 {
-	const auto base = reinterpret_cast<uintptr_t>(
-		bpftime_current_synthetic_task_base);
-	const size_t len = bpftime_current_synthetic_task_size;
-	return base != 0 && addr >= base && size <= len &&
-	       (addr - base) <= (len - size);
+	const auto *ctx = bpftime_thread_ctx_current();
+	if (ctx == nullptr)
+		return false;
+	const auto base = reinterpret_cast<uintptr_t>(ctx->task);
+	constexpr size_t len = 64 * 1024;
+	return addr >= base && size <= len && (addr - base) <= (len - size);
 }
 #endif
 
@@ -393,51 +401,10 @@ int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
 #endif
 }
 
-#if defined(__linux__)
-// Isolated per-thread PRNG state in initial-exec TLS: never touches __tls_get_addr,
-// takes no lock, allocates no heap memory, and leaves host rand() untouched.
-static __thread uint64_t bpftime_prng_state
-	__attribute__((tls_model("initial-exec"))) = 0;
-#else
-static thread_local uint64_t bpftime_prng_state = 0;
-#endif
-static std::atomic<uint64_t> bpftime_prng_seed_seq{ 1 };
-
-// Pure userspace seeding (zero active syscalls):
-// combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
-// addresses, and a monotonic per-seed sequence counter through SplitMix64.
-static uint64_t bpftime_prng_seed_userspace() noexcept
-{
-	struct timespec ts {};
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-
-	uint64_t hw = 0;
-#if defined(__x86_64__)
-	uint32_t lo = 0, hi = 0;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	hw = (static_cast<uint64_t>(hi) << 32) | lo;
-#elif defined(__aarch64__)
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(hw));
-#endif
-	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
-		     static_cast<uint64_t>(ts.tv_nsec);
-	z ^= bpftime_rs_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
-	z ^= bpftime_rs_splitmix64(
-		reinterpret_cast<uintptr_t>(&ts) ^
-		bpftime_prng_seed_seq.fetch_add(0x9E3779B97F4A7C15ULL,
-						std::memory_order_relaxed));
-	z = bpftime_rs_splitmix64(z);
-	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
-}
 
 uint64_t bpftime_get_prandom_u32() noexcept
 {
-	uint64_t s = bpftime_prng_state;
-	if (__builtin_expect(s == 0, 0))
-		s = bpftime_prng_seed_userspace();
-	uint32_t value = bpftime_rs_prandom_u32(&s);
-	bpftime_prng_state = s;
-	return value;
+	return bpftime_rs_prandom(bpftime_thread_ctx_get());
 }
 
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -479,24 +446,19 @@ read_host_nspid(const char *procfs, const char *entry, int fallback)
 	FILE *file = fopen(path, "re");
 	if (file == nullptr)
 		return fallback;
-	char *line = nullptr;
-	size_t capacity = 0;
 	int result = fallback;
-	// The Groups line can be arbitrarily long and precedes NSpid in procfs.
-	// getline also avoids accepting a PID truncated at a read boundary.
-	while (getline(&line, &capacity, file) >= 0) {
-		if (strncmp(line, "NSpid:", 6) != 0)
+	// Skip long Groups lines as bounded whitespace tokens, then parse the
+	// first pid in the NSpid list without allocating a line buffer.
+	char key[24];
+	while (fscanf(file, "%23s", key) == 1) {
+		if (strcmp(key, "NSpid:") != 0)
 			continue;
-		char *end = nullptr;
-		errno = 0;
-		long value = strtol(line + 6, &end, 10);
-		if (errno == 0 && end != line + 6 && value > 0 &&
-		    value <= INT32_MAX && (*end == ' ' || *end == '\t' ||
-					  *end == '\n' || *end == '\0'))
+		long value = 0;
+		if (fscanf(file, "%ld", &value) == 1 && value > 0 &&
+		    value <= INT32_MAX)
 			result = static_cast<int>(value);
 		break;
 	}
-	free(line);
 	fclose(file);
 	return result;
 }
@@ -506,22 +468,16 @@ static int get_host_nspid(const char *procfs, const char *entry, int fallback)
 		return fallback;
 	return read_host_nspid(procfs, entry, fallback);
 }
-static thread_local uint64_t bpftime_cached_host_identity = 0;
 #endif
 
-// bpf_get_current_pid_tgid caches the identity so it does not pay a syscall on
-// every call. The cache cannot be function-local: a forked child inherits the
-// parent's cached values, and would report the parent's pid and tid. These live
-// at file scope so the fork handler can refresh them in the child.
+// The process-wide tgid is refreshed after fork; per-thread ids and identity
+// live in the fixed slot and are also cleared by the child's atfork handler.
 static pid_t bpftime_cached_tgid = getpid();
 #if __linux__
-static thread_local int bpftime_cached_tid = -1;
 // State 0 = unresolved, 1 = publishing, 2 = ready. Keep state separate
 // so every uint64_t id, including a failed lookup's zero, can be cached.
 static std::atomic<uint64_t> bpftime_cached_cgroup_id{ 0 };
 static std::atomic<uint8_t> bpftime_cgroup_cache_state{ 0 };
-#elif __APPLE__
-static thread_local uint64_t bpftime_cached_tid = UINT64_MAX;
 #endif
 
 #if __linux__
@@ -540,15 +496,15 @@ static void bpftime_refresh_cached_identity_in_child()
 	// A child forked after unshare(CLONE_NEWPID) lives in the new namespace.
 	bpftime_cached_pidns_ino.store(0, std::memory_order_relaxed);
 #endif
-	bpftime_prng_state = 0;
-	// tid is meaningless in the child; the next helper call refills it.
+	if (auto *ctx = bpftime_thread_ctx_current()) {
+		ctx->prng_state = 0;
+		ctx->cached_tid = 0;
+		ctx->cached_host_identity = 0;
+	}
 #if __linux__
-	bpftime_cached_tid = -1;
 	// A cgroup migration across fork must be observed, so the child
 	// re-reads instead of inheriting the parent's snapshot.
 	bpftime_cgroup_cache_state.store(0, std::memory_order_relaxed);
-#elif __APPLE__
-	bpftime_cached_tid = UINT64_MAX;
 #endif
 }
 
@@ -638,11 +594,9 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 			<< 32) |
 		       static_cast<uint32_t>(ov->tid);
 	}
-	// If registering the fork handler failed, the cache is still the
-	// parent's after a fork, so read the identity directly. The probe
-	// access cache above falls back the same way. This exceptional path
-	// also recomputes procfs translation on each call.
-	if (bpftime_identity_atfork_status != 0) {
+	auto *ctx = bpftime_thread_ctx_get();
+	// A failed atfork registration or unavailable slot bypasses the cache.
+	if (bpftime_identity_atfork_status != 0 || ctx == nullptr) {
 #if __linux__
 		const char *procfs =
 			bpftime::get_agent_bootstrap_config().host_procfs;
@@ -656,23 +610,25 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 #endif
 	}
 #if __linux__
-	if (bpftime_cached_tid == -1) {
-		bpftime_cached_tid = static_cast<int>(syscall(SYS_gettid));
+	if (ctx->cached_tid == 0) {
+		const int tid = static_cast<int>(syscall(SYS_gettid));
 		const char *procfs =
 			bpftime::get_agent_bootstrap_config().host_procfs;
-		bpftime_cached_host_identity =
-			(uint64_t(get_host_nspid(procfs, "self", bpftime_cached_tgid)) << 32) |
-			uint32_t(get_host_nspid(procfs, "thread-self", bpftime_cached_tid));
+		ctx->cached_tid = tid;
+		ctx->cached_host_identity =
+			(uint64_t(get_host_nspid(procfs, "self",
+						 bpftime_cached_tgid)) << 32) |
+			uint32_t(get_host_nspid(procfs, "thread-self", tid));
 	}
+	return ctx->cached_host_identity;
 #elif __APPLE__
-	if (bpftime_cached_tid == UINT64_MAX) {
-		pthread_threadid_np(NULL, &bpftime_cached_tid);
+	uint64_t tid = 0;
+	if (ctx->cached_tid == 0) {
+		pthread_threadid_np(NULL, &tid);
+		ctx->cached_tid = tid;
 	}
-#endif
-#if __linux__
-	return bpftime_cached_host_identity;
-#else
-	return ((uint64_t)bpftime_cached_tgid << 32) | bpftime_cached_tid;
+	return ((uint64_t)bpftime_cached_tgid << 32) |
+	       static_cast<uint32_t>(ctx->cached_tid);
 #endif
 }
 
@@ -727,7 +683,11 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 		return 0;
 	}
 	info->tgid = (uint32_t)bpftime_cached_tgid;
-	info->pid = (uint32_t)bpftime_cached_tid;
+	if (const auto *ctx = bpftime_thread_ctx_current();
+	    ctx != nullptr && ctx->cached_tid != 0)
+		info->pid = static_cast<uint32_t>(ctx->cached_tid);
+	else
+		info->pid = static_cast<uint32_t>(syscall(SYS_gettid));
 	return 0;
 #else
 	memset(info, 0, sizeof(*info));
@@ -735,40 +695,75 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 #endif
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-struct task_struct_layout {
-	size_t size = 64 * 1024;
-	long tpbase = -1;
-	long pid = -1;
-	long tgid = -1;
-};
-// Layout comes from kernel BTF, parsed by the libbpf-backed attach library
-// through the weak resolver below. When the library is absent (a libbpf-free
-// or macOS build) the resolver returns false and the conservative defaults
-// stay in place, so the caller falls back to its architecture constants.
-static const task_struct_layout &resolve_task_layout()
+} // extern "C"
+namespace bpftime
 {
-	static const task_struct_layout layout = []() {
-		task_struct_layout result;
-		unsigned long task_size = result.size;
-		bpftime::bpftime_resolve_kernel_task_layout(
-			&task_size, &result.tpbase, &result.pid, &result.tgid);
-		result.size = task_size;
-		return result;
-	}();
-	return layout;
+static thread_local bool resolving_task_btf = false;
+
+bool bpftime_current_task_btf_resolving() noexcept
+{
+	return resolving_task_btf;
 }
 
+current_task_btf_layout bpftime_resolve_current_task_btf_layout() noexcept
+{
+	constexpr current_task_btf_layout synthetic{ false, 0, 4, 40 };
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	static std::atomic<uint64_t> published{ 0 };
+	uint64_t word = published.load(std::memory_order_relaxed);
+	if (word == 0 && !resolving_task_btf) {
+		resolving_task_btf = true;
+		auto candidate = synthetic;
+		unsigned long task_size = 64 * 1024;
+		long pid = -1, tgid = -1, tpbase = -1;
+		const bool parsed = bpftime_resolve_kernel_task_layout(
+			&task_size, &tpbase, &pid, &tgid);
+		const auto fits = [](long offset, size_t width) {
+			return offset >= 0 &&
+			       static_cast<size_t>(offset) <=
+				       64 * 1024 - width;
+		};
+		if (parsed && fits(pid, 4) && fits(tgid, 4) &&
+		    fits(tpbase, sizeof(void *)))
+			candidate = { true, static_cast<uint32_t>(pid),
+				      static_cast<uint32_t>(tgid),
+				      static_cast<uint32_t>(tpbase) };
+		resolving_task_btf = false;
+		const auto &config = get_agent_bootstrap_config();
+		if (config.has_system_analysis_tpbase_offset &&
+		    config.system_analysis_tpbase_offset <=
+			    64 * 1024 - sizeof(void *))
+			candidate.tpbase_off =
+				config.system_analysis_tpbase_offset;
+		const uint64_t value =
+			(1ull << 49) |
+			(uint64_t(candidate.use_host_btf) << 48) |
+			(uint64_t(candidate.tpbase_off) << 32) |
+			(uint64_t(candidate.tgid_off) << 16) |
+			candidate.pid_off;
+		uint64_t expected = 0;
+		published.compare_exchange_strong(expected, value,
+						  std::memory_order_release,
+						  std::memory_order_relaxed);
+		word = published.load(std::memory_order_relaxed);
+	} else if (word == 0) {
+		word = (uint64_t(synthetic.tpbase_off) << 32) |
+		       (uint64_t(synthetic.tgid_off) << 16);
+	}
+	return { bool((word >> 48) & 1), uint32_t(word & 0xffff),
+		 uint32_t((word >> 16) & 0xffff),
+		 uint32_t((word >> 32) & 0xffff) };
+#else
+	return synthetic;
+#endif
+}
+} // namespace bpftime
+extern "C" {
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 long bpftime_get_current_task_tpbase_offset() noexcept
 {
-	long offset = resolve_task_layout().tpbase;
-	if (offset >= 0)
-		return offset;
-#if defined(__x86_64__)
-	return 0x14d0;
-#else
-	return 0x8c0;
-#endif
+	return bpftime::bpftime_resolve_current_task_btf_layout().tpbase_off;
 }
 #endif
 
@@ -776,69 +771,27 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	// Keep the per-thread task storage on the heap through a pthread key
-	// instead of a thread_local buffer. This library can be linked into a
-	// dlopen'ed module that carries initial-exec TLS; a multi-KB thread_local
-	// would land in its static TLS block and exhaust the limited static TLS
-	// surplus ("cannot allocate memory in static TLS block").
-	// Size and thread-pointer slot of the synthetic task_struct, from kernel
-	// BTF when available so programs that read the TLS base through
-	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
-	static const auto &task_layout = resolve_task_layout();
-	static const size_t task_storage_size = task_layout.size;
-	static pthread_key_t task_key;
-	static const int task_key_status = pthread_key_create(&task_key, free);
-	if (task_key_status != 0)
+	// A 64 KiB task region covers every host offset accepted by the layout
+	// resolver. The pthread key releases and zeroes the slot at thread exit;
+	// initial-exec TLS holds only the pointer, never the large task buffer.
+	auto *ctx = bpftime_thread_ctx_get();
+	if (ctx == nullptr)
 		return 0;
-	uint8_t *task = static_cast<uint8_t *>(pthread_getspecific(task_key));
-	if (task == nullptr) {
-		void *raw = nullptr;
-		if (posix_memalign(&raw, 64, task_storage_size) != 0)
-			return 0;
-		task = static_cast<uint8_t *>(raw);
-		memset(task, 0, task_storage_size);
-		if (pthread_setspecific(task_key, task) != 0) {
-			free(task);
-			return 0;
-		}
-		bpftime_current_synthetic_task_base = task;
-		bpftime_current_synthetic_task_size = task_storage_size;
-	}
-	static const size_t tpbase_offset = [] {
-		const auto &config = bpftime::get_agent_bootstrap_config();
-		if (config.has_system_analysis_tpbase_offset &&
-		    config.system_analysis_tpbase_offset <=
-			    task_storage_size - sizeof(void *))
-			return (size_t)config.system_analysis_tpbase_offset;
-		long resolved = bpftime_get_current_task_tpbase_offset();
-		return (size_t)resolved <=
-				       task_storage_size - sizeof(void *) ?
-			       (size_t)resolved :
-			       SIZE_MAX;
-	}();
-	// Kernel task fields and helper 14 describe the same cached host
-	// identity. Refresh copied fields after fork as well as on ordinary
-	// helper calls.
-	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
-		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-		uint32_t pid = identity, tgid = identity >> 32;
-		if (task_layout.pid >= 0)
-			memcpy(task + task_layout.pid, &pid, sizeof(pid));
-		if (task_layout.tgid >= 0)
-			memcpy(task + task_layout.tgid, &tgid, sizeof(tgid));
-	}
-	if (tpbase_offset != SIZE_MAX) {
-		void *thread_pointer = __builtin_thread_pointer();
-		if (const auto *ov = bpftime::current_perf_sample_override;
-		    ov != nullptr) {
-			thread_pointer =
-				reinterpret_cast<void *>(static_cast<uintptr_t>(
-					ov->fsbase));
-		}
-		memcpy(task + tpbase_offset, &thread_pointer,
-		       sizeof(thread_pointer));
-	}
-	return (uint64_t)(uintptr_t)task;
+	const auto layout = bpftime::bpftime_resolve_current_task_btf_layout();
+	uint8_t *task = ctx->task;
+	const uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
+	const uint32_t pid = identity;
+	const uint32_t tgid = identity >> 32;
+	memcpy(task + layout.pid_off, &pid, sizeof(pid));
+	memcpy(task + layout.tgid_off, &tgid, sizeof(tgid));
+	void *thread_pointer = __builtin_thread_pointer();
+	if (const auto *ov = bpftime::current_perf_sample_override;
+	    ov != nullptr)
+		thread_pointer = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(ov->fsbase));
+	memcpy(task + layout.tpbase_off, &thread_pointer,
+	       sizeof(thread_pointer));
+	return reinterpret_cast<uint64_t>(task);
 #else
 	return 0;
 #endif
@@ -1332,58 +1285,28 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 static void bpftime_prepare_tail_call_context(char (&context)[64],
 					      uint64_t ctx)
 {
-	constexpr size_t tail_call_context_size = 64;
-	if (ctx == 0) {
-		memset(context, 0, tail_call_context_size);
-		return;
-	}
-	const uintptr_t ctx_addr = (uintptr_t)ctx;
-	size_t copy_size = tail_call_context_size;
-	if (bpftime::current_thread_exec_ctx.has_value()) {
-		const auto &entry = *bpftime::current_thread_exec_ctx;
-		const uintptr_t entry_begin =
-			reinterpret_cast<uintptr_t>(entry.ptr);
-		const uintptr_t entry_end = entry_begin + entry.size;
-		if (ctx_addr >= entry_begin && ctx_addr < entry_end) {
-			// Inside the host entry region (exact base or an
-			// interior alias such as entry + 4): only the bytes
-			// from the alias to the region end are known valid.
-			copy_size = std::min(
-				static_cast<size_t>(entry_end - ctx_addr),
-				tail_call_context_size);
-		}
-		// Fully outside the region: a program-owned replacement
-		// context; copy all 64 bytes as the ABI historically does.
-	} else {
-		// Helper reached without any published exec context: the
-		// real size is unknown, so keep the historical 64-byte copy
-		// (still capped to the destination buffer) and warn once.
-		static std::atomic<bool> tail_call_ctx_info_warned{ false };
-		if (!tail_call_ctx_info_warned.exchange(
-			    true, std::memory_order_relaxed))
+	const bool unknown_size = bpftime_runtime_rs_tail_context(ctx, context);
+	if (unknown_size) {
+		static std::atomic<bool> warned{ false };
+		if (!warned.exchange(true, std::memory_order_relaxed))
 			SPDLOG_WARN(
 				"tail_call: exec context info is unavailable; copying the full 64-byte tail-call context");
 	}
-	memcpy(context, reinterpret_cast<const void *>(ctx_addr),
-	       copy_size);
-	if (copy_size < tail_call_context_size) {
-		memset(context + copy_size, 0,
-		       tail_call_context_size - copy_size);
-	}
 }
-
-static thread_local uint32_t current_tail_call_depth = 0;
 
 scoped_async_tail_call_depth::scoped_async_tail_call_depth(
 	uint32_t depth) noexcept
-	: prev_depth(current_tail_call_depth)
 {
-	current_tail_call_depth = depth;
+	auto *ctx = bpftime_thread_ctx_get();
+	prev_depth = ctx ? ctx->tail_call_depth : 0;
+	if (ctx != nullptr)
+		ctx->tail_call_depth = depth;
 }
 
 scoped_async_tail_call_depth::~scoped_async_tail_call_depth() noexcept
 {
-	current_tail_call_depth = prev_depth;
+	if (auto *ctx = bpftime_thread_ctx_current())
+		ctx->tail_call_depth = prev_depth;
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -1467,10 +1390,14 @@ static bool try_offload_async_tail_call(const bpftime::bpftime_prog *prog,
 	}
 	if (!trigger || !bpftime::bpftime_try_offload_async_exec(
 				prog, next_ctx, next_size,
-				static_cast<uint8_t>(current_tail_call_depth),
+				static_cast<uint8_t>(
+					bpftime_thread_ctx_current() ?
+						bpftime_thread_ctx_current()
+							->tail_call_depth :
+						0),
 				af))
 		return false;
-	bpftime::current_thread_tail_call_ret = 0;
+	bpftime_thread_tail_ret_set(0);
 	return true;
 }
 } // namespace
@@ -1616,22 +1543,20 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		// threads (software perf sampling / async tail-call drain).
 		const uint32_t max_tail_call_cnt =
 			bpftime::current_perf_sample_override ? 128u : 32u;
-		if (current_tail_call_depth >= max_tail_call_cnt) {
-			SPDLOG_ERROR("tail call depth limit exceeded");
-			return -1;
+	auto *depth_ctx = bpftime_thread_ctx_get();
+	if (depth_ctx == nullptr ||
+	    depth_ctx->tail_call_depth >= max_tail_call_cnt) {
+		SPDLOG_ERROR("tail call depth limit exceeded");
+		return -1;
+	}
+	struct tail_call_depth_guard {
+		uint32_t &depth;
+		explicit tail_call_depth_guard(uint32_t &depth) : depth(depth)
+		{
+			depth++;
 		}
-		struct tail_call_depth_guard {
-			uint32_t &depth;
-			explicit tail_call_depth_guard(uint32_t &depth)
-				: depth(depth)
-			{
-				depth++;
-			}
-			~tail_call_depth_guard()
-			{
-				depth--;
-			}
-		} guard(current_tail_call_depth);
+		~tail_call_depth_guard() { depth--; }
+	} guard(depth_ctx->tail_call_depth);
 
 		auto compile_tail_call_target =
 			[&]() -> std::unique_ptr<bpftime::bpftime_prog> {
@@ -1685,15 +1610,11 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		// Preserve complete register contexts and their writes across
 		// userspace tail calls. The exec metadata bounds interior aliases;
 		// short and program-built contexts keep the existing padded copy.
-		if (const auto &entry = bpftime::current_thread_exec_ctx; entry) {
-			const auto begin = reinterpret_cast<uintptr_t>(entry->ptr);
-			if (ctx >= begin && ctx - begin < entry->size) {
-				const size_t remaining = entry->size - (ctx - begin);
-				if (remaining > sizeof(context)) {
-					next_context = reinterpret_cast<void *>(ctx);
-					next_size = remaining;
-				}
-			}
+		const size_t remaining =
+			bpftime_runtime_rs_tail_exec_remaining(ctx);
+		if (remaining > sizeof(context)) {
+			next_context = reinterpret_cast<void *>(ctx);
+			next_size = remaining;
 		}
 		if (next_context == context)
 			bpftime_prepare_tail_call_context(context, ctx);
@@ -1710,7 +1631,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 				to_call_fd);
 			return -1;
 		}
-		bpftime::current_thread_tail_call_ret = retval;
+		bpftime_thread_tail_ret_set(retval);
 		return 0;
 	}
 
@@ -1728,7 +1649,7 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		return -1;
 	}
 	close(to_call_fd);
-	bpftime::current_thread_tail_call_ret = retval;
+	bpftime_thread_tail_ret_set(retval);
 	return 0;
 #else
 	SPDLOG_ERROR(

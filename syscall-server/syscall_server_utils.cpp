@@ -6,6 +6,9 @@
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_internal.hpp"
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "bpftime_runtime_rs.h"
+#endif
 #include <boost/interprocess/exceptions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -732,6 +735,120 @@ int determine_kprobe_retprobe_bit()
 					 MOCKED_KRETPROBE_BIT,
 					 "config:%d\n");
 }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+namespace
+{
+// Minimal little-endian BTF writer. Offsets come from the same TaskStruct ABI
+// used by current-task writes, so the fallback and the populated bytes agree.
+struct btf_writer {
+	struct member {
+		const char *name;
+		uint32_t type;
+		uint32_t offset;
+	};
+	uint8_t types[1600]{};
+	char strings[512]{};
+	size_t tlen = 0, slen = 1;
+	uint32_t next_id = 0;
+	void u32(uint32_t value)
+	{
+		memcpy(types + tlen, &value, 4);
+		tlen += 4;
+	}
+	uint32_t name(const char *s)
+	{
+		const uint32_t offset = slen;
+		const size_t size = strlen(s) + 1;
+		memcpy(strings + slen, s, size);
+		slen += size;
+		return offset;
+	}
+	uint32_t type(const char *s, uint32_t kind, uint32_t count,
+		      uint32_t size)
+	{
+		u32(s[0] ? name(s) : 0);
+		u32((kind << 24) | count);
+		u32(size);
+		return ++next_id;
+	}
+	void members(std::initializer_list<member> list)
+	{
+		for (const auto &m : list) {
+			u32(name(m.name));
+			u32(m.type);
+			u32(m.offset * 8);
+		}
+	}
+	std::string finish()
+	{
+		std::string out(24 + tlen + slen, '\0');
+		auto *p = reinterpret_cast<uint8_t *>(out.data());
+		const uint8_t header[24] = { 0x9f, 0xeb, 1, 0, 24, 0, 0, 0 };
+		memcpy(p, header, sizeof(header));
+		memcpy(p + 12, &tlen, 4);
+		memcpy(p + 16, &tlen, 4);
+		const uint32_t strings_len = slen;
+		memcpy(p + 20, &strings_len, 4);
+		memcpy(p + 24, types, tlen);
+		memcpy(p + 24 + tlen, strings, slen);
+		return out;
+	}
+};
+
+std::string emit_synthetic_vmlinux_btf()
+{
+	constexpr uint32_t INT = 1, PTR = 2, ARRAY = 3, STRUCT = 4,
+			       FUNC = 12, FUNC_PROTO = 13;
+	using task = TaskStruct;
+	btf_writer w;
+	const uint32_t u64 = w.type("u64", INT, 0, 8);
+	w.u32(64);
+	const uint32_t u32 = w.type("u32", INT, 0, 4);
+	w.u32(32);
+	const uint32_t ch = w.type("char", INT, 0, 1);
+	w.u32(0x01000008);
+	const uint32_t comm = w.type("", ARRAY, 0, 0);
+	w.u32(ch); w.u32(u32); w.u32(sizeof(((task *)0)->comm));
+	const uint32_t sched = w.type("sched_entity", STRUCT, 1, 8);
+	w.members({ { "sum_exec_runtime", u64, 0 } });
+#if defined(__aarch64__)
+	const uint32_t uw = w.type("", STRUCT, 1, 8);
+	w.members({ { "tp_value", u64, 0 } });
+#endif
+	const uint32_t thread = w.type("thread_struct", STRUCT, 1, 8);
+#if defined(__x86_64__)
+	w.members({ { "fsbase", u64, 0 } });
+#else
+	w.members({ { "uw", uw, 0 } });
+#endif
+	const uint32_t task_id = w.type("task_struct", STRUCT, 9, sizeof(task));
+	w.members({
+		{ "pid", u32, offsetof(task, pid) },
+		{ "tgid", u32, offsetof(task, tgid) },
+		{ "__state", u32, offsetof(task, state) },
+		{ "flags", u32, offsetof(task, flags) },
+		{ "nvcsw", u64, offsetof(task, nvcsw) },
+		{ "nivcsw", u64, offsetof(task, nivcsw) },
+		{ "se", sched, offsetof(task, sum_exec_runtime) },
+		{ "thread", thread, offsetof(task, tpbase) },
+		{ "comm", comm, offsetof(task, comm) },
+	});
+	const uint32_t void_ptr = w.type("", PTR, 0, 0);
+	const uint32_t meta = w.type("bpf_iter_meta", STRUCT, 3, 24);
+	w.members({ { "seq", void_ptr, 0 }, { "session_id", u64, 8 },
+		    { "seq_num", u64, 16 } });
+	const uint32_t meta_ptr = w.type("", PTR, 0, meta);
+	const uint32_t task_ptr = w.type("", PTR, 0, task_id);
+	const uint32_t iter = w.type("bpf_iter__task", STRUCT, 2, 16);
+	w.members({ { "meta", meta_ptr, 0 }, { "task", task_ptr, 8 } });
+	const uint32_t iter_ptr = w.type("", PTR, 0, iter);
+	const uint32_t proto = w.type("", FUNC_PROTO, 1, 0);
+	w.u32(w.name("ctx")); w.u32(iter_ptr);
+	w.type("bpf_iter_task", FUNC, 1, proto);
+	return w.finish();
+}
+} // namespace
+#endif
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path)
 {
@@ -740,6 +857,17 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		"/sys/kernel/debug/tracing/events/";
 	constexpr std::string_view tracepoint_root =
 		"/sys/kernel/tracing/events/";
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	// Use the real host BTF whenever the shared layout accepts it. The
+	// explicit BTF-path override is resolved before synthetic content.
+	// The host parser opens this same path through libc interposition.
+	// Let that open reach the native file instead of recursively serving
+	// the limited fallback BTF (which lacks pt_regs and tracepoint types).
+	if (path_text == "/sys/kernel/btf/vmlinux" &&
+	    !bpftime::bpftime_current_task_btf_resolving() &&
+	    !bpftime::bpftime_resolve_current_task_btf_layout().use_host_btf)
+		return emit_synthetic_vmlinux_btf();
+#endif
 	if (is_tracefs_probe_event_list(path_text)) {
 		const auto &fs = real_libc_fs::instance();
 		if (fs.openat == nullptr || fs.close == nullptr)

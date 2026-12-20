@@ -2,9 +2,6 @@
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #endif
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#include <malloc.h>
-#endif
 #include "bpftime_helper_group.hpp"
 #include "bpftime_config.hpp"
 #include "base_attach_impl.hpp"
@@ -309,24 +306,15 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
-		size_t expected = 64 * 1024;
-		if (!no_btf) {
-			struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
-			if (btf != nullptr && libbpf_get_error(btf) == 0) {
-				int id = btf__find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
-				int64_t size = id > 0 ? btf__resolve_size(btf, id) : -1;
-				if (size > 0)
-					expected = size;
-				btf__free(btf);
-			}
-		}
+		constexpr size_t expected = 64 * 1024;
 		task_test_no_btf = no_btf;
 		const size_t offset = expected - sizeof(void *);
 		const std::string text = std::to_string(offset);
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
 		bpftime::reload_agent_bootstrap_config_from_env();
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr || malloc_usable_size(task) < expected ||
+		auto *task = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		if (task == nullptr ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
 			_exit(1);
 		void *observed = nullptr;
@@ -337,15 +325,18 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		// 4 KiB buffer, while earlier identity fields carry live values.
 		if (task[offset - 1] != 0)
 			_exit(3);
-		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
+		if (task != reinterpret_cast<uint8_t *>(
+				     bpftime_get_current_task(0, 0, 0, 0, 0)))
 			_exit(4);
 		bool separate = false;
 		std::thread worker([&] {
-			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
+			auto *other = reinterpret_cast<uint8_t *>(
+				bpftime_get_current_task(0, 0, 0, 0, 0));
 			void *tp = nullptr;
-			if (other && malloc_usable_size(other) >= expected)
+			if (other != nullptr)
 				memcpy(&tp, other + offset, sizeof(tp));
-			separate = other != task && tp == __builtin_thread_pointer();
+			separate = other != task &&
+				   tp == __builtin_thread_pointer();
 		});
 		worker.join();
 		_exit(separate ? 0 : 5);
@@ -366,10 +357,11 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	if (child == 0) {
 		task_test_no_btf = no_btf;
 		unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
+		auto *task = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
 		if (task == nullptr)
 			_exit(1);
-		const size_t size = malloc_usable_size(task);
+		constexpr size_t size = 64 * 1024;
 		void *const tp = __builtin_thread_pointer();
 		int slots = 0;
 		size_t slot_offset = SIZE_MAX;
@@ -386,10 +378,11 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 		// fixed fallback slot holds the thread pointer, always at the
 		// exported offset.
 		_exit(slots == 1 &&
-			      slot_offset == (size_t)
-					      bpftime_get_current_task_tpbase_offset()
-		      ? 0
-		      : 2);
+				      slot_offset ==
+					      static_cast<size_t>(
+						      bpftime_get_current_task_tpbase_offset()) ?
+			      0 :
+			      2);
 	}
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);

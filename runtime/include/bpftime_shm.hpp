@@ -290,6 +290,17 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 					long *tpbase_offset, long *pid_offset,
 					long *tgid_offset) noexcept;
 
+// One layout decision is shared by current-task writes and fallback BTF.
+struct current_task_btf_layout {
+	bool use_host_btf;
+	uint32_t pid_off;
+	uint32_t tgid_off;
+	uint32_t tpbase_off;
+};
+bool bpftime_current_task_btf_resolving() noexcept;
+current_task_btf_layout
+bpftime_resolve_current_task_btf_layout() noexcept;
+
 } // namespace bpftime
 
 extern "C" {
@@ -307,8 +318,7 @@ void bpftime_remove_global_shm();
 // segment itself has been unmapped. Used to make atexit cleanup teardown-safe.
 bool bpftime_global_shm_is_initialized();
 
-// Cached byte offset of the thread-pointer slot in the synthetic
-// task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
+// Byte offset of the thread pointer in the current task storage.
 long bpftime_get_current_task_tpbase_offset() noexcept;
 
 // JSON import/load restore definitions, not map values or live queue state.
