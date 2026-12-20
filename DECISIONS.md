@@ -55,6 +55,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
   - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
 
+- **2026-12-20: delete the `platform_utils.cpp` C++ shell and move CPU/vCPU leasing into the no_std Rust runtime** (follow-up to #1461).
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  > 不要在 cpp 上面来费时间
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - The per-thread CPU/vCPU lease state machine, perf-output CPU selection and async-slot accounting move into `runtime/src/prog/platform.rs`; C++ keeps only generated ABI declarations, the Darwin `cpu_set_t` shim, two RAII guards and the stateless tracepoint-id hash, plus small adapters to the existing shared-memory vCPU mutex and async ring. Deleting the `.cpp` and shrinking the header keeps the slice strictly net-negative.
+
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
   > 立刻马上删掉 cpp runtime里面的东西
