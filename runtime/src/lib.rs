@@ -17,14 +17,6 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
-// compiler_builtins in the staticlib keeps a weak DW.ref to the EH
-// personality routine. The crate is built with panic = "abort", so unwinding
-// never runs; define the symbol locally to keep the C++ link self-contained
-// (no libstd/libunwind dependency on the runtime link line).
-#[cfg(not(test))]
-#[no_mangle]
-extern "C" fn rust_eh_personality() {}
-
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -34,12 +26,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-pub mod array_map;
-pub mod ringbuf_perf;
-pub mod lpm_trie;
-pub mod helpers;
-
-pub mod misc_maps;
-pub mod hash_map;
-pub mod shm_atomic;
-pub mod handler_manager;
+#[rustfmt::skip] mod ffi;
+#[rustfmt::skip] pub(crate) mod map;
+#[rustfmt::skip] pub(crate) mod prog;
+#[rustfmt::skip] pub(crate) mod shm;
