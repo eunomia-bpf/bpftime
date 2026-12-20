@@ -8,6 +8,7 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "spdlog/spdlog.h"
+#include <algorithm>
 #include <bpftime_runtime_rs.h>
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
@@ -103,6 +104,11 @@ class handler_manager {
 		return fd;
 	}
 	bool is_allocated(int fd) const { return bpftime_rs_handler_table_is_allocated(table.get(), capacity(), fd) != 0; }
+	int standalone_slot(uint32_t limit) const noexcept
+	{
+		return bpftime_rs_standalone_slot(table.get(),
+						  std::min(capacity(), limit));
+	}
 	int next_live(int start = 0) const noexcept
 	{
 		return bpftime_rs_handler_table_next_live(table.get(),

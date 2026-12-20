@@ -4,13 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime_prog.hpp"
-#include "bpftime_shm.hpp"
 #include "base_attach_impl.hpp"
-#include "handler/map_handler.hpp"
-#include <ebpf-vm.h>
-#include "handler/handler_manager.hpp"
-#include "handler/link_handler.hpp"
-#include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_gpu_hooks.hpp>
@@ -22,7 +16,6 @@
 #include <cctype>
 #include <cstring>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <string>
 #if __linux__
@@ -32,7 +25,6 @@
 #endif
 #include <unistd.h>
 #include <variant>
-#include <sys/mman.h>
 
 static std::atomic<bool> global_shm_initialized{ false };
 static std::atomic<uint64_t> next_shm_generation{ 0 };
@@ -53,23 +45,13 @@ extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
-	if (global_shm_initialized.load(std::memory_order_acquire)) {
-		// Weak no-op in CPU-only builds; the NVIDIA backend stops its
-		// watcher thread before the shared-memory segment is torn down.
-		bpftime_gpu_before_shm_unmap();
-		// SPDLOG_INFO("Global shm destructed");
-		shm_holder.global_shared_memory.~bpftime_shm();
-		// Make this idempotent: clear the flag so a later explicit call
-		// or the __destruct_shm static destructor does not destroy the
-		// already-destroyed object a second time.
-		global_shm_initialized.store(false, std::memory_order_release);
-		// Why not spdlog? because global variables that spdlog used
-		// were already destroyed..
-#ifdef DEBUG
-		fprintf(stderr, "INFO [%d]: Global shm destructed\n",
-			(int)getpid());
-#endif
-	}
+	if (!bpftime_global_shm_is_initialized())
+		return;
+	// Stop the NVIDIA watcher before unmapping (no-op on CPU builds).
+	bpftime_gpu_before_shm_unmap();
+	shm_holder.global_shared_memory.~bpftime_shm();
+	// A later explicit call or __destruct_shm must skip destruction.
+	global_shm_initialized.store(false, std::memory_order_release);
 }
 
 extern "C" bool bpftime_global_shm_is_initialized()
@@ -89,50 +71,30 @@ extern "C" void bpftime_remove_global_shm()
 // still need the mapping to remove live syscall-server and agent records.
 static __attribute__((destructor(101))) void __destruct_shm()
 {
-	// If the global shm was never successfully initialized (e.g. a process
-	// that links the runtime but never created/opened shm, or whose
-	// bpftime_shm constructor threw on the expected "shm not ready yet"
-	// path), the object is uninitialized — touching it (get_open_type /
-	// remove_pid_from_alive_agent_set) would read garbage and can crash on
-	// exit. Bail out before any access.
-	if (!global_shm_initialized.load(std::memory_order_acquire))
+	using namespace bpftime;
+	// Never access the union member if initialization failed or the
+	// mapping was already destroyed.
+	if (!bpftime_global_shm_is_initialized())
 		return;
-	// This usually indicates that the living shared memory object is used
-	// by an agent instance
-	if (bpftime::shm_holder.global_shared_memory.get_open_type() ==
-	    bpftime::shm_open_type::SHM_OPEN_ONLY) {
-		bpftime::attach::process_attach_callbacks_suppressed.store(
+	auto &shm = shm_holder.global_shared_memory;
+	if (shm.get_open_type() == shm_open_type::SHM_OPEN_ONLY) {
+		attach::process_attach_callbacks_suppressed.store(
 			true, std::memory_order_seq_cst);
-		// Try our best to remove the current pid from alive agent's set
-		int self_pid = getpid();
-		// It doesn't matter if the current pid is not in the set
-		bpftime::shm_holder.global_shared_memory
-			.remove_pid_from_alive_agent_set(self_pid);
-		return;
+		shm.remove_pid_from_alive_agent_set(getpid());
+	} else {
+		bpftime_destroy_global_shm();
 	}
-
-	bpftime_destroy_global_shm();
 }
-// Optional companion predicate implemented by the local epoll code at global
-// scope. The weak reference keeps standalone libruntime free of any link
-// dependency on the syscall-server: the symbol is null when local_epoll is
-// not linked, and standalone slot allocation is then a plain handler-table
-// scan. When present, standalone allocation skips live epoll numbers so a
-// handler slot is never handed out on top of a local epoll.
+
+// Standalone builds have no local epoll companion. Mach-O needs a weak
+// definition for the strong companion to override, ELF allows a null symbol.
 #if defined(__APPLE__)
-// Mach-O has no weak undefined references: a plain weak declaration stays a
-// hard undefined symbol and the Darwin link fails when local_epoll is not
-// linked in. Ship a weak fallback definition instead; a strong definition
-// from a linked local epoll companion overrides it, keeping the same
-// semantics as the ELF weak reference below.
-__attribute__((weak)) int bpftime_is_epoll_handler(int fd)
+__attribute__((weak)) int bpftime_is_epoll_handler(int)
 {
 	return 0;
 }
-#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) int bpftime_is_epoll_handler(int fd);
-#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
+#else
+__attribute__((weak)) int bpftime_is_epoll_handler(int);
 #endif
 
 namespace bpftime
@@ -217,32 +179,6 @@ shm_lifecycle_lock::~shm_lifecycle_lock()
 #endif
 }
 
-template <typename T> const T *bpftime_shm::find_handler(int fd) const
-{
-	return manager ? std::get_if<T>(&manager->get_handler(fd)) : nullptr;
-}
-
-// Only scan published handlers. The occupancy table rejects out-of-range fds.
-template <typename T> const T *bpftime_shm::live_handler(int fd) const
-{
-	return is_exist_fake_fd(fd) ? find_handler<T>(fd) : nullptr;
-}
-
-const bpf_map_handler *bpftime_shm::try_get_map_handler(int fd) const
-{
-	auto *handler = find_handler<bpf_map_handler>(fd);
-	if (!handler)
-		errno = ENOENT;
-	return handler;
-}
-
-const void *bpftime_shm::bpf_map_lookup_elem(int fd, const void *key,
-					     bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->map_lookup_elem(key, from_syscall) : nullptr;
-}
-
 const void *bpftime_shm::bpf_map_lookup_percpu_elem(int fd, const void *key,
 						    uint32_t cpu) const
 {
@@ -285,6 +221,44 @@ long bpftime_shm::bpf_map_peek_elem(int fd, void *value,
 {
 	auto *handler = try_get_map_handler(fd);
 	return handler ? handler->map_peek_elem(value, from_syscall) : -1;
+}
+
+template <typename T> const T *bpftime_shm::live_handler(int fd) const
+{
+	return is_exist_fake_fd(fd) ? find_handler<T>(fd) : nullptr;
+}
+
+// fd >= 0 uses the reserved slot; fd < 0 allocates one. Standalone
+// creation is single-threaded, so -EEXIST is never retried.
+template <typename Make>
+int bpftime_shm::install_new_handler(int fd, Make &&make)
+{
+	if (!manager)
+		return -1;
+	const bool allocated = fd < 0;
+	if (allocated && (fd = allocate_unused_slot()) < 0)
+		return fd;
+	// Contain segment exhaustion during construction and map_init().
+	int rc;
+	bool exhausted = false;
+	try {
+		rc = make(fd);
+	} catch (const std::bad_alloc &) {
+		// set_handler owns map_init rollback. Construction never
+		// owns an existing slot. Never grow a mapped segment:
+		// other processes would retain smaller mappings.
+		rc = -ENOMEM;
+		exhausted = true;
+	}
+	if (exhausted)
+		SPDLOG_ERROR("bpftime shared memory exhausted while creating a "
+			     "handler at fd {}: increase "
+			     "BPFTIME_SHM_MEMORY_MB before starting the "
+			     "syscall server",
+			     fd);
+	if (rc < 0 && allocated)
+		release_unused_slot(fd);
+	return rc;
 }
 
 // Construct only after reserving a slot, inside the allocation failure guard.
@@ -395,16 +369,9 @@ int bpftime_configure_software_perf_event(int fd,
 int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
-	if (!is_perf_event_handler_fd(perf_fd)) {
-		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
+	if (!find_handler<bpf_perf_event_handler>(perf_fd) ||
+	    !find_handler<bpf_prog_handler>(bpf_fd))
 		return -ENOENT;
-	}
-	if (!is_prog_fd(bpf_fd)) {
-		SPDLOG_ERROR("Fd {} is not a prog fd", bpf_fd);
-		return -ENOENT;
-	}
-	SPDLOG_DEBUG("Attaching prog fd {} to perf fd {}, cookie={}",
-		     bpf_fd, perf_fd, cookie.has_value());
 	return install<bpf_link_handler>(fd, bpf_fd, perf_fd, cookie);
 }
 
@@ -442,36 +409,19 @@ ringbuf_map_impl *bpftime_shm::try_get_ringbuf_map_impl(int fd) const
 		     nullptr;
 }
 
-bool bpftime_shm::is_prog_fd(int fd) const
-{
-	return find_handler<bpf_prog_handler>(fd) != nullptr;
-}
-
-// Derive program-held map references from the LDDW pseudo map instructions
-// (BPF_LD|BPF_IMM|BPF_DW opcode 0x18, src BPF_PSEUDO_MAP_FD=1 or
-// BPF_PSEUDO_MAP_VALUE=2, map fd in imm) already persisted in each loaded
-// program's shm instruction stream. Only called inside the syscall server
-// from syscall_context::handle_close().
+// Called under the syscall server's deferred map close lock. Only inspect
+// programs published in the handler table.
 int bpftime_is_map_referenced_by_prog(int fd)
 {
 	auto &shm = shm_holder.global_shared_memory;
 	if (!shm.is_map_fd(fd))
 		return false;
-	constexpr std::uint8_t lddw_opcode = 0x18;
-	for (std::size_t i = 0, n = shm.manager->size(); i < n; i++) {
-		auto *prog =
-			shm.live_handler<bpf_prog_handler>(static_cast<int>(i));
-		if (prog == nullptr)
-			continue;
-		for (std::size_t j = 0; j < prog->insns.size();) {
-			auto insn = prog->insns[j++];
-			if (insn.code != lddw_opcode)
-				continue;
-			if ((insn.src_reg == 1 || insn.src_reg == 2) &&
-			    insn.imm == fd)
-				return true;
-			j++; // LDDW occupies a second slot
-		}
+	const auto *mgr = shm.get_manager();
+	for (int i = mgr->next_live(); i >= 0; i = mgr->next_live(i + 1)) {
+		auto *prog = shm.find_handler<bpf_prog_handler>(i);
+		if (prog && bpftime_rs_references_map(prog->insns.data(),
+						      prog->insns.size(), fd))
+			return true;
 	}
 	return false;
 }
@@ -480,44 +430,28 @@ int bpftime_shm::allocate_unused_slot()
 {
 	if (!manager)
 		return -1;
-	// Syscall-server mode: the kernel chooses the number while reserving
-	// a real descriptor, so automatic allocation can never hand it to
-	// another host fd. Explicit dup2/dup3 replacement and syscalls that
-	// bypass the server follow normal OS fd replacement semantics. A slot
-	// another process still occupies in the shared table is skipped by
-	// raising the reservation floor and trying again.
-	if (handle_fd_reserve != nullptr) {
-		int min_fd = 3;
-		for (;;) {
-			int fd = handle_fd_reserve(min_fd);
+	if (handle_fd_reserve) {
+		// Skip slots still occupied by another process.
+		for (int floor = 3;;) {
+			int fd = handle_fd_reserve(floor);
 			if (fd < 0)
 				return -1;
-			if (static_cast<std::size_t>(fd) >= manager->size()) {
+			if (size_t(fd) >= manager->size()) {
 				handle_fd_release(fd);
-				SPDLOG_ERROR(
-					"No free handler slot in shared memory");
-				return -ENOSPC;
+				break;
 			}
 			if (!manager->is_allocated(fd))
 				return fd;
 			handle_fd_release(fd);
-			min_fd = fd + 1;
+			floor = fd + 1;
 		}
-	}
-	// Standalone mode: a pure shared-memory index, high end downward and
-	// never 0..2, without touching the OS descriptor table. A local epoll
-	// occupies no handler-table slot, so skip its numbers through the
-	// optional weak predicate when the epoll companion is linked.
-	for (std::size_t i = manager->size(); i-- > 3;) {
-		int slot = static_cast<int>(i);
-		if (manager->is_allocated(slot))
-			continue;
-#ifdef BPFTIME_HAS_WEAK_EPOLL_PREDICATE
-		if (bpftime_is_epoll_handler != nullptr &&
-		    bpftime_is_epoll_handler(slot))
-			continue;
-#endif
-		return slot;
+	} else {
+		// Standalone epolls occupy no SHM slot.
+		int limit = manager->size();
+		while ((limit = manager->standalone_slot(limit)) >= 0)
+			if (!bpftime_is_epoll_handler ||
+			    !bpftime_is_epoll_handler(limit))
+				return limit;
 	}
 	SPDLOG_ERROR("No free handler slot in shared memory");
 	return -ENOSPC;
@@ -538,13 +472,10 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 	return install_new_handler(fd, [&](int slot) {
 		if (insn_cnt > segment.get_size() / sizeof(ebpf_inst))
 			return -ENOMEM;
-		SPDLOG_DEBUG(
-			"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
-			slot, prog_name, prog_type, insn_cnt);
 		return manager->set_handler(
 			slot,
-			bpftime::bpf_prog_handler(segment, insn, insn_cnt,
-						  prog_name, prog_type),
+			bpf_prog_handler(segment, insn, insn_cnt, prog_name,
+					 prog_type),
 			segment);
 	});
 }
@@ -552,36 +483,13 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
 	auto &shm = shm_holder.global_shared_memory;
-	if (!args) {
-		errno = EINVAL;
-		return -1;
-	}
-	// Validate before allocating a slot so error paths never reserve a
-	// handler that the caller cannot use.
-	if (!shm.is_prog_fd(args->prog_fd)) {
-		errno = EBADF;
-		return -1;
-	}
-	// For perf-event links (uprobe/kprobe/tracepoint) the target must be a
-	// valid perf-event handler fd, matching the kernel's BPF_LINK_CREATE
-	// validation. Without this a stale/non-perf target_fd would be silently
-	// accepted.
-	if (args->attach_type == BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE &&
-	    !shm.is_perf_event_handler_fd(args->target_fd)) {
-		// libbpf and cilium/ebpf probe perf-link support with
-		// target_fd=-1 and target_fd=0 respectively; both expect
-		// EBADF, so those expected probes stay at debug level.
-		if (args->target_fd == static_cast<uint32_t>(-1) ||
-		    args->target_fd == 0) {
-			SPDLOG_DEBUG(
-				"add_bpf_link: rejecting expected perf-link probe with target_fd {}",
-				static_cast<int>(args->target_fd));
-		} else {
-			SPDLOG_ERROR(
-				"add_bpf_link: target_fd {} is not a perf-event handler for BPF_PERF_EVENT link",
-				static_cast<int>(args->target_fd));
-		}
-		errno = EBADF;
+	// Validate before reserving a slot. Other attach types may carry an
+	// ifindex instead of a perf fd. libbpf and cilium probe with -1 and 0.
+	const bool perf =
+		args && args->attach_type == BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	if (!args || !bpftime_rs_link_valid(args->prog_fd,
+					    perf ? args->target_fd : 0, perf)) {
+		errno = args ? EBADF : EINVAL;
 		return -1;
 	}
 	return shm.install<bpf_link_handler>(fd, *args);
@@ -767,21 +675,6 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 
 }
 
-int bpftime_shm::report_shm_exhaustion(int fd)
-{
-	// Slot rollback for map_init() exhaustion happens inside
-	// handler_manager::set_handler() where slot ownership is known.
-	// Construction-time failures never touch the slot, so do not call
-	// clear_id_at() here (which could destroy an existing handler at fd).
-	SPDLOG_ERROR("bpftime shared memory exhausted while creating a "
-		     "handler at fd {}: increase BPFTIME_SHM_MEMORY_MB "
-		     "before starting the syscall server (the segment "
-		     "cannot grow while other processes have it mapped), "
-		     "then retry",
-		     fd);
-	return -ENOMEM;
-}
-
 std::uint64_t bpftime_shm::read_epoch_seq() const noexcept
 {
 	if (!epoch_state)
@@ -845,17 +738,13 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 int bpftime_maps_dup(int oldfd, int newfd)
 {
 	auto &shm = shm_holder.global_shared_memory;
-	auto validate = [&](int target) -> const bpf_map_handler * {
-		if (target >= 0 && oldfd == target) {
-			errno = EINVAL;
-			return nullptr;
-		}
-		auto *source = shm.find_handler<bpf_map_handler>(oldfd);
-		if (!source) {
-			SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
-			errno = EBADF;
-		}
-		return source;
+	auto validate = [&](int target) {
+		const bool same = target >= 0 && target == oldfd;
+		auto *map = same ? nullptr :
+				   shm.find_handler<bpf_map_handler>(oldfd);
+		if (!map)
+			errno = same ? EINVAL : EBADF;
+		return map;
 	};
 	auto *source = validate(newfd);
 	if (!source)
@@ -892,11 +781,6 @@ int bpftime_maps_dup(int oldfd, int newfd)
 		return shm.manager->set_handler(slot, std::move(copy),
 						shm.segment);
 	});
-}
-
-bool bpftime_shm::is_perf_event_handler_fd(int fd) const
-{
-	return find_handler<bpf_perf_event_handler>(fd) != nullptr;
 }
 
 const bpf_perf_event_handler *bpftime_shm::software_event(int fd) const
@@ -936,7 +820,7 @@ namespace bpftime
 
 const bpftime::runtime_config &bpftime_get_runtime_config()
 {
-	if (!global_shm_initialized.load(std::memory_order_acquire)) {
+	if (!bpftime_global_shm_is_initialized()) {
 		if (!uninitialized_shm_config.has_value())
 			uninitialized_shm_config.emplace(
 				bpftime::construct_runtime_config_from_env());
@@ -947,7 +831,7 @@ const bpftime::runtime_config &bpftime_get_runtime_config()
 
 void bpftime_set_runtime_config(bpftime::runtime_config &&cfg)
 {
-	if (!global_shm_initialized.load(std::memory_order_acquire)) {
+	if (!bpftime_global_shm_is_initialized()) {
 		uninitialized_shm_config.emplace(std::move(cfg));
 		return;
 	}
@@ -970,14 +854,9 @@ bpftime::bpftime_shm::~bpftime_shm()
 	epoch_state = nullptr;
 	vcpu_locks = nullptr;
 	async_tail_call_ring = nullptr;
-	if (open_type == shm_open_type::SHM_NO_CREATE) {
-		return; // Nothing to do
-	}
-
-	void *base_addr = segment.get_address();
-	// Weak no-op on CPU-only builds; the NVIDIA backend releases the device
-	// registration of this process's segment view.
-	bpftime_gpu_unregister_host_memory(base_addr);
+	// Only the GPU backend registers the segment for device access.
+	if (open_type != shm_open_type::SHM_NO_CREATE)
+		bpftime_gpu_unregister_host_memory(segment.get_address());
 }
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)

@@ -385,17 +385,10 @@ class bpftime_shm {
 	// verifier would normally allow. Includes an overflow guard.
 	bool is_within_shm_segment(uint64_t addr, uint64_t size) const
 	{
-		if (size == 0) {
-			return true;
-		}
-		const auto base = reinterpret_cast<uint64_t>(
-			segment.get_address());
-		const uint64_t seg_size = segment.get_size();
-		if (addr < base || size > seg_size) {
-			return false;
-		}
-		const uint64_t offset = addr - base;
-		return offset <= seg_size - size;
+		const auto base = get_segment_base();
+		const auto length = get_segment_size();
+		return size == 0 || (addr >= base && size <= length &&
+				     addr - base <= length - size);
 	}
 	void set_enable_mock(bool flag)
 	{
@@ -473,9 +466,27 @@ class bpftime_shm {
 
 	bool is_map_fd(int fd) const;
 
-	// Returns the map handler for `fd`, or nullptr (with errno=ENOENT) if
-	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
-	const bpf_map_handler *try_get_map_handler(int fd) const;
+	template <typename T> const T *find_handler(int fd) const
+	{
+		return manager ? std::get_if<T>(&manager->get_handler(fd)) :
+				 nullptr;
+	}
+
+	// Invalid map fds report ENOENT to legacy map callers.
+	const bpf_map_handler *try_get_map_handler(int fd) const
+	{
+		auto *handler = find_handler<bpf_map_handler>(fd);
+		if (!handler)
+			errno = ENOENT;
+		return handler;
+	}
+
+	const void *bpf_map_lookup_elem(int fd, const void *key,
+					bool from_syscall) const
+	{
+		auto *map = try_get_map_handler(fd);
+		return map ? map->map_lookup_elem(key, from_syscall) : nullptr;
+	}
 
 	const bpf_map_handler *find_map_handler(int fd,
 						bpf_map_type type) const;
@@ -483,7 +494,6 @@ class bpftime_shm {
 	int set_perf_event_enabled(int fd, bool enabled) const;
 
     private:
-	template <typename T> const T *find_handler(int fd) const;
 	template <typename T> const T *live_handler(int fd) const;
 	void clear_map_slot(int slot);
 	template <typename T> int install(int fd, auto &&...args);
@@ -491,7 +501,6 @@ class bpftime_shm {
 				auto... args);
 	friend int ::bpftime_link_create(int, bpf_link_create_args *);
 	friend int ::bpftime_maps_dup(int, int);
-	friend int ::bpftime_is_map_referenced_by_prog(int);
 	friend int ::bpftime_tracepoint_create(int, int, int32_t);
 	friend int ::bpftime_add_software_perf_event_at(int, int, int32_t,
 							int64_t);
@@ -503,36 +512,9 @@ class bpftime_shm {
 #endif
 	void init_async_tail_call();
 
-	// Roll back a partially installed handler slot after a segment
-	// bad_alloc, log that the segment is exhausted, and return -ENOMEM.
-	// The segment is never grown while mapped: other processes keep the
-	// old mapping, so growing it here would strand them on a smaller
-	// mapping (and a remap would orphan their raw pointers into it).
-	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
-	int report_shm_exhaustion(int fd);
+	template <typename Make> int install_new_handler(int fd, Make &&make);
 
-	// fd >= 0 uses the reserved slot; fd < 0 allocates one. Standalone
-	// creation is single-threaded, so -EEXIST is never retried.
-	template <typename Make> int install_new_handler(int fd, Make &&make)
-	{
-		if (!manager)
-			return -1;
-		const bool allocated = fd < 0;
-		if (allocated && (fd = allocate_unused_slot()) < 0)
-			return fd;
-		// Contain segment exhaustion during construction and map_init().
-		int rc;
-		try {
-			rc = make(fd);
-		} catch (const std::bad_alloc &) {
-			rc = report_shm_exhaustion(fd);
-		}
-		if (rc < 0 && allocated)
-			release_unused_slot(fd);
-		return rc;
-	}
-
-public:
+    public:
 	// Pick a free handler slot. With the syscall-server hooks installed
 	// the slot comes backed by a reserved kernel descriptor; standalone
 	// it is a pure shared-memory index, high end downward, never 0..2.
@@ -540,9 +522,7 @@ public:
 	// Release a slot that never received a handler: close its reserved
 	// descriptor in syscall-server mode, otherwise a no-op.
 	void release_unused_slot(int fd);
-	bool is_perf_event_handler_fd(int fd) const;
 	ringbuf_map_impl *try_get_ringbuf_map_impl(int fd) const;
-	bool is_prog_fd(int fd) const;
 
 	// handle bpf commands to load a bpf program
 	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
@@ -551,8 +531,6 @@ public:
 	// create a bpf map fd
 	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
 
-	const void *bpf_map_lookup_elem(int fd, const void *key,
-					bool from_syscall) const;
 	const void *bpf_map_lookup_percpu_elem(int fd, const void *key,
 					       uint32_t cpu) const;
 

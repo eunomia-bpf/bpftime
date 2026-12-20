@@ -30,12 +30,8 @@ struct bpf_link_handler {
 		if (args.attach_type == BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE)
 			attach_cookie = args.perf_event.bpf_cookie;
 	}
-	bpf_link_handler(int prog_id, int attach_target_id)
-		: prog_id(prog_id), attach_target_id(attach_target_id)
-	{
-	}
 	bpf_link_handler(int prog_id, int attach_target_id,
-			 std::optional<uint64_t> cookie)
+			 std::optional<uint64_t> cookie = {})
 		: prog_id(prog_id), attach_target_id(attach_target_id),
 		  attach_cookie(cookie)
 	{

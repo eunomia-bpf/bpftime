@@ -24,6 +24,17 @@ pub fn is_allocated(table: &[AtomicU8], fd: i32) -> i32 {
         .is_some_and(|slot| slot.load(Acquire) == SLOT_LIVE) as i32
 }
 
+/// Non-perf links may target an ifindex. Never interpret it as a descriptor.
+pub fn link_valid(
+    prog: u32,
+    perf: Option<u32>,
+    is_prog: impl Fn(i32) -> bool,
+    is_perf: impl Fn(i32) -> bool,
+) -> bool {
+    i32::try_from(prog).is_ok_and(is_prog)
+        && perf.is_none_or(|fd| i32::try_from(fd).is_ok_and(is_perf))
+}
+
 /// Scan in fd order, skipping free slots and writers still initializing payloads.
 pub fn next_live(table: &[AtomicU8], start: usize) -> i32 {
     table
@@ -39,6 +50,17 @@ pub fn find_free(table: &[AtomicU8]) -> i32 {
     table
         .iter()
         .position(|slot| slot.load(Acquire) == SLOT_FREE)
+        .map_or(-1, |fd| fd as i32)
+}
+
+/// Standalone descriptors count down from the end, excluding stdio.
+/// Match is_allocated: only published handlers count. A concurrent
+/// reservation still loses at the atomic claim, without overwriting it.
+pub fn standalone_slot(table: &[AtomicU8]) -> i32 {
+    table
+        .iter()
+        .rposition(|slot| slot.load(Acquire) != SLOT_LIVE)
+        .filter(|&fd| fd >= 3)
         .map_or(-1, |fd| fd as i32)
 }
 
