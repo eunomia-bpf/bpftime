@@ -6,6 +6,7 @@
 #include <malloc.h>
 #endif
 #include "bpftime_helper_group.hpp"
+#include "bpftime_runtime_rs.h"
 #include "bpftime_config.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
@@ -144,6 +145,8 @@ TEST_CASE("Test bpf_probe_read_str")
 				   (uint64_t)(pages + page_size - 2), 0,
 				   0) == 2);
 	REQUIRE(std::strcmp(destination, "a") == 0);
+	REQUIRE(bpftime_strncmp(pages + page_size - 2, 8, "a") == 0);
+	REQUIRE(bpftime_strncmp(nullptr, 1, "a") == -EINVAL);
 
 	pages[page_size - 1] = 'b';
 	std::memset(destination, 'x', sizeof(destination));
