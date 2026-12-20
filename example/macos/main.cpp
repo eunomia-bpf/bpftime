@@ -7,7 +7,8 @@
 #include "bpftime_shm.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include <chrono>
+#include "shm_segment.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -51,15 +52,6 @@ static size_t open_fd_count()
 	auto entries = std::filesystem::directory_iterator("/proc/self/fd");
 #endif
 	return std::distance(begin(entries), end(entries));
-}
-
-static bool shm_residue_exists(const std::string &name)
-{
-#ifdef __APPLE__
-	return std::filesystem::exists("/tmp/boost_interprocess/" + name);
-#else
-	return std::filesystem::exists("/dev/shm/" + name);
-#endif
 }
 
 // Owns the whole runtime session; close() is idempotent and also runs from the
@@ -110,10 +102,7 @@ int main(int argc, char **argv)
 		spdlog::set_level(spdlog::level::err);
 
 		const std::string name =
-			"bpftime-macos-demo-" + std::to_string(getpid()) + "-" +
-			std::to_string(std::chrono::steady_clock::now()
-					       .time_since_epoch()
-					       .count());
+			"/bpt-demo-" + std::to_string(getpid());
 		require(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0,
 			"setting private SHM name failed");
 		bpftime_remove_global_shm();
@@ -290,7 +279,9 @@ int main(int argc, char **argv)
 
 		s.close(); // deterministic cleanup before the leak checks
 		require(open_fd_count() == fds_before, "file descriptors leaked");
-		require(!shm_residue_exists(name), "shared memory leaked");
+		require(!managed_shared_memory::exists(name.c_str()) &&
+				errno == ENOENT,
+			"shared memory leaked");
 		std::cout << "macos_uprobe_demo " << mode
 			  << ": PASSED (attach, exact maps, detach, cleanup)\n";
 		return 0;
