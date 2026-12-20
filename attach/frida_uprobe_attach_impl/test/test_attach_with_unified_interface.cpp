@@ -3,7 +3,6 @@
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <cstdint>
-#include <frida_uprobe.hpp>
 #include <memory>
 #include <string>
 

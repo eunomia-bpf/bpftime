@@ -7,7 +7,6 @@
 #include "bpftime_ufunc.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "uprobe_attach_private_data.hpp"
-#include "frida_attach_utils.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "handler/handler_manager.hpp"
 #include "bpftime_config.hpp"
