@@ -9,6 +9,16 @@ add_library(
 )
 add_dependencies(bpftime_frida_uprobe_attach_impl bpftime_base_attach_impl FridaGum spdlog::spdlog)
 
+# Per-TU compiler gates (#1315): other frida sources still pull boost exception headers.
+if(NOT MSVC)
+  set(_noexcept_sources src/frida_attach_entry.cpp src/frida_register_conversion.cpp)
+  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
+      COMPILE_OPTIONS -Werror=exit-time-destructors)
+  endif()
+endif()
+
 set(FRIDA_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of frida uprobe impl")
 
 target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} PUBLIC ${FRIDA_GUM_INSTALL_DIR} ${BASE_ATTACH_IMPL_INCLUDE})
