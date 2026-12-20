@@ -58,6 +58,13 @@ fn mix64(mut x: u64) -> u64 {
 }
 unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
+    // The common integer keys fit in a single mix. Avoid a variable-size copy.
+    if !ATOMIC && cfg!(target_endian = "little") && len == 4 {
+        return mix64(h ^ src.cast::<u32>().read_unaligned() as u64);
+    }
+    if !ATOMIC && len == 8 {
+        return mix64(h ^ src.cast::<u64>().read_unaligned());
+    }
     let mut off = 0;
     while off < len {
         let count = (len - off).min(8);
@@ -166,9 +173,9 @@ impl Map {
             }
         }
     }
-    unsafe fn find_locked(&self, key: *const u8) -> (u32, u32) {
+    unsafe fn find_locked(&self, b: usize, key: *const u8) -> (u32, u32) {
         let mut prev = END_IDX;
-        let mut idx = self.bucket(self.bucket_index(key)).head_idx.load(Relaxed);
+        let mut idx = self.bucket(b).head_idx.load(Relaxed);
         while idx < self.max_elements {
             if atomic_cmp_bytes(self.key_of(idx), key, self.key_size as usize) {
                 break;
@@ -367,9 +374,10 @@ pub(crate) unsafe fn bpftime_rs_hash_upsert(
         return -EINVAL;
     }
     let max = this.max_elements;
-    let bh = this.bucket(this.bucket_index(key));
+    let b = this.bucket_index(key);
+    let bh = this.bucket(b);
     let head = bh.head_idx.load(Relaxed);
-    let (_, idx) = this.find_locked(key);
+    let (_, idx) = this.find_locked(b, key);
     if idx < max {
         if flags == 1 {
             return -EEXIST;
@@ -417,7 +425,7 @@ pub(crate) unsafe fn bpftime_rs_hash_erase(
         return -ENOENT;
     }
     let b = this.bucket_index(key);
-    let (prev, idx) = this.find_locked(key);
+    let (prev, idx) = this.find_locked(b, key);
     if idx >= this.max_elements {
         return -ENOENT;
     }
