@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 /// FFI-safe Rust type to C type. Byte slices are C `void *` (cbindgen c_void
 /// convention) so any element pointer converts implicitly.
-#[rustfmt::skip]
 fn ctype(t: &str) -> String {
     let t = t.trim();
     if t == "*mut u8" { return "void *".into(); }
@@ -99,7 +98,6 @@ struct bpftime_atomic_guard {\n\
 };\n\
 #endif\n#undef BPFTIME_RS_NOEXCEPT\n#endif\n";
 
-#[rustfmt::skip]
 fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");

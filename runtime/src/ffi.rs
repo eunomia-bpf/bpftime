@@ -4,12 +4,14 @@
 use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::helpers::{self, PoisonNotify, ProbeRead}};
 use core::ffi::c_void;
 
+// The caller supplies a live, initialized one-byte atomic flag for the
+// entire guard lifetime. Only the owner may unlock it.
 #[no_mangle]
-pub extern "C" fn bpftime_atomic_try_lock(flag: *mut u8) -> bool { crate::shm::atomic::try_lock(flag) }
+pub unsafe extern "C" fn bpftime_atomic_try_lock(flag: *mut u8) -> bool { crate::shm::atomic::try_lock(flag) }
 #[no_mangle]
-pub extern "C" fn bpftime_atomic_wait_lock(flag: *mut u8) { crate::shm::atomic::wait_lock(flag) }
+pub unsafe extern "C" fn bpftime_atomic_wait_lock(flag: *mut u8) { crate::shm::atomic::wait_lock(flag) }
 #[no_mangle]
-pub extern "C" fn bpftime_atomic_unlock(flag: *mut u8) { crate::shm::atomic::unlock(flag) }
+pub unsafe extern "C" fn bpftime_atomic_unlock(flag: *mut u8) { crate::shm::atomic::unlock(flag) }
 
 #[repr(C)]
 pub struct QueueStackMap {

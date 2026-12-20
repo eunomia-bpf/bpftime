@@ -37,6 +37,10 @@ is ON the agent uses the trap backend; otherwise it falls back to frida.
 
 ## Host process contract
 
+- Trap setup tries the engine guard once. A busy engine returns `-EAGAIN`
+  before changing any probe, so startup and `dlopen()` can skip the probe.
+  Detach and owner destruction wait for the guard and drain active callbacks
+  before releasing their state. The signal handler never takes this guard.
 - The `SIGTRAP` handler chains to whatever handler the host had installed.
   Signals that do not originate from one of our breakpoints are forwarded
   unchanged. If the host installs its own handler later, the next attach

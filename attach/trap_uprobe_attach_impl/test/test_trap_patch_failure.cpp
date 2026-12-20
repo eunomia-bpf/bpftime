@@ -14,6 +14,8 @@ uintptr_t watched_begin = 0, watched_end = 0;
 int deny_write = 0, deny_restore = 0;
 bool deny_rollback = false;
 bool deny_rwx = false;
+trap_attach_impl *nested_attach = nullptr;
+int nested_result = 0;
 
 bool consume_failure(int &remaining)
 {
@@ -93,6 +95,12 @@ extern "C" int __real_mprotect(void *, size_t, int);
 extern "C" int __wrap_mprotect(void *addr, size_t len, int prot)
 {
 	if ((uintptr_t)addr >= watched_begin && (uintptr_t)addr < watched_end) {
+		// Re-enter setup while the outer attach owns the engine guard.
+		if (nested_attach && (prot & PROT_WRITE)) {
+			auto *impl = nested_attach;
+			nested_attach = nullptr;
+			nested_result = impl->create_uprobe_at(addr, noop_cb);
+		}
 		bool fail = (prot & PROT_WRITE) ? consume_failure(deny_write) :
 			consume_failure(deny_restore);
 		fail |= deny_rwx && (prot & PROT_WRITE) && (prot & PROT_EXEC);
@@ -104,6 +112,19 @@ extern "C" int __wrap_mprotect(void *addr, size_t len, int prot)
 		}
 	}
 	return __real_mprotect(addr, len, prot);
+}
+
+TEST_CASE("Trap backend: busy setup fails open without waiting")
+{
+	fault_scope faults;
+	target_code code;
+	trap_attach_impl man;
+	nested_attach = &man;
+	int id = man.create_uprobe_at(code.entry, noop_cb);
+	nested_attach = nullptr;
+	REQUIRE(id >= 0);
+	REQUIRE(nested_result == -EAGAIN);
+	REQUIRE(code.call() == 42);
 }
 
 TEST_CASE("Trap backend: failed RX restoration rolls back without writing RX")

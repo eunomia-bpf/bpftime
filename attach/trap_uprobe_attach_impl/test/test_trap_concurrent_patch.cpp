@@ -2,6 +2,7 @@
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
+#include <cerrno>
 #include <functional>
 #include <sched.h>
 #include <thread>
@@ -92,31 +93,31 @@ extern "C" TRAP_TEST_TARGET uint64_t __trap_cp_busy_target(uint64_t a)
 // attach/detach must still disarm the impl's sites before it is freed.
 TEST_CASE("Trap backend: destroy disarms while the engine is busy")
 {
-	std::atomic<bool> stop{ false };
-	auto busy = trap_spawn_workers(1, [&](int) {
+	std::jthread busy([](std::stop_token stop) {
 		trap_hit_counter other;
-		while (!stop.load(std::memory_order_relaxed)) {
+		while (!stop.stop_requested()) {
 			trap_attach_impl man;
 			(void)man.create_uprobe_at(
 				(void *)&__trap_cp_busy_target, std::ref(other));
 		}
 	});
 	trap_hit_counter hits;
-	bool leaked = false;
-	for (int i = 0; i < 200 && !leaked; i++) {
+	int armed = 0;
+	for (int i = 0; i < 20000 && armed < 200; ++i) {
 		{
 			trap_attach_impl man;
-			REQUIRE(man.create_uprobe_at((void *)&__trap_cp_target,
-						     std::ref(hits)) >= 0);
+			int id = man.create_uprobe_at((void *)&__trap_cp_target,
+						      std::ref(hits));
+			if (id == -EAGAIN)
+				continue;
+			REQUIRE(id >= 0);
+			++armed;
 		}
 		const auto before = hits.n.load();
 		REQUIRE(__trap_cp_target(1) == 2);
-		leaked = hits.n.load() != before;
+		REQUIRE(hits.n.load() == before);
 	}
-	stop.store(true, std::memory_order_relaxed);
-	for (auto &t : busy)
-		t.join();
-	REQUIRE_FALSE(leaked);
+	REQUIRE(armed == 200);
 }
 
 #if defined(__riscv) && __riscv_xlen == 64

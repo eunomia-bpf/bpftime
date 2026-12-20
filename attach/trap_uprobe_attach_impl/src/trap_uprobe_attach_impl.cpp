@@ -665,7 +665,10 @@ void trap_engine::wait_for_quiescence(std::span<attach_entry *const> removed)
 int trap_engine::attach(trap_attach_impl *owner, int id, uintptr_t function,
 			uprobe_attach_entry_callback &&cb, int type)
 {
-	bpftime_atomic_guard guard(&mu, bpftime_atomic_guard::wait_t{});
+	// Preload init and dlopen can both reach this point on a host thread.
+	bpftime_atomic_guard guard(&mu);
+	if (!guard.owns_lock())
+		return -EAGAIN;
 	if (!ensure_installed()) {
 		SPDLOG_ERROR("Failed to install SIGTRAP handler");
 		return -EIO;

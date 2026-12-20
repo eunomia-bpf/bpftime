@@ -3,23 +3,22 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, 
 
 /// Process-local guard over a C++ `std::atomic<bool>` with the same one-byte
 /// representation. Callers keep the flag alive for the guard's whole scope.
-pub(crate) fn try_lock(flag: *mut u8) -> bool {
-    let flag = unsafe { &*flag.cast::<AtomicBool>() };
+pub(crate) unsafe fn try_lock(flag: *mut u8) -> bool {
+    let flag = &*flag.cast::<AtomicBool>();
     !flag.swap(true, Ordering::AcqRel)
 }
 
-pub(crate) fn wait_lock(flag: *mut u8) {
+pub(crate) unsafe fn wait_lock(flag: *mut u8) {
     extern "C" {
         fn sched_yield() -> i32;
     }
-    let flag = unsafe { &*flag.cast::<AtomicBool>() };
-    while flag.swap(true, Ordering::AcqRel) {
-        unsafe { sched_yield() };
+    while !try_lock(flag) {
+        sched_yield();
     }
 }
 
-pub(crate) fn unlock(flag: *mut u8) {
-    let flag = unsafe { &*flag.cast::<AtomicBool>() };
+pub(crate) unsafe fn unlock(flag: *mut u8) {
+    let flag = &*flag.cast::<AtomicBool>();
     flag.store(false, Ordering::Release);
 }
 
