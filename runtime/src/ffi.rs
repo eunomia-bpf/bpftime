@@ -176,9 +176,17 @@ pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
 
+// The caller supplies n readable 8-byte instructions (possibly unaligned).
+// Keep raw memory access here; admission logic receives only values.
+fn audit_insns(insns: *const u8, n: usize) -> impl ExactSizeIterator<Item = prog::audit::Insn> {
+    (0..n).map(move |i| unsafe { insns.add(i * 8).cast::<prog::audit::Insn>().read_unaligned() })
+}
 #[no_mangle]
-pub extern "C" fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 { prog::audit::bpftime_rs_audit_async_insns(insns, n) }
+pub extern "C" fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 { if insns.is_null() { 0 } else { prog::audit::bpftime_rs_audit_async_insns(audit_insns(insns, n)) } }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 { prog::audit::bpftime_rs_audit_prog_helpers(insns, n, flags, flags_len, mode, bad_out) }
+pub extern "C" fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 {
+    // flags covers flags_len readable bytes; bad_out is null or writable.
+    prog::audit::bpftime_rs_audit_prog_helpers(audit_insns(insns, n), |id| if flags.is_null() || id >= flags_len { 0 } else { unsafe { *flags.add(id) } }, mode, |id| if !bad_out.is_null() { unsafe { bad_out.write(id) }; })
+}
 #[no_mangle]
-pub extern "C" fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 { prog::audit::bpftime_rs_ubpf_jit_reject_reason(insns, n, check_x86_r0_fetch) }
+pub extern "C" fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 { prog::audit::bpftime_rs_ubpf_jit_reject_reason(audit_insns(insns, n), check_x86_r0_fetch) }

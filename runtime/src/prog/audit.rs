@@ -6,27 +6,22 @@
 
 //! Instruction-stream admission for loading and trap execution.
 
+#![forbid(unsafe_code)]
+
 const LDDW: u8 = 0x18;
 const CALL: u8 = 0x85;
 const CALLX: u8 = 0x8d;
 
 #[rustfmt::skip]
 #[repr(C)]
-struct Insn { code: u8, regs: u8, off: i16, imm: i32 }
-
-#[inline]
-unsafe fn insn_at(p: *const u8, i: usize) -> Insn {
-    p.add(i * 8).cast::<Insn>().read_unaligned()
-}
+pub(crate) struct Insn { pub code: u8, pub regs: u8, pub off: i16, pub imm: i32 }
 
 #[rustfmt::skip]
-pub fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 {
-    if insns.is_null() || n == 0 { return 0; }
+pub fn bpftime_rs_audit_async_insns(mut insns: impl ExactSizeIterator<Item = Insn>) -> u8 {
+    if insns.len() == 0 { return 0; }
     let mut bits = 1;
-    let mut i = 0;
-    while i < n {
-        let inb = unsafe { insn_at(insns, i) };
-        if inb.code == LDDW { i += 2; continue; } // Second word is data.
+    while let Some(inb) = insns.next() {
+        if inb.code == LDDW { insns.next(); continue; } // Second word is data.
         if inb.code == CALLX { return 0; }
         if inb.code == CALL && inb.regs >> 4 == 0 {
             match inb.imm {
@@ -36,45 +31,40 @@ pub fn bpftime_rs_audit_async_insns(insns: *const u8, n: usize) -> u8 {
                 _ => {}
             }
         }
-        i += 1;
     }
     bits
 }
 
 #[rustfmt::skip]
-pub fn bpftime_rs_audit_prog_helpers(insns: *const u8, n: usize, flags: *const u8, flags_len: usize, mode: u32, bad_out: *mut i32) -> i32 {
+pub fn bpftime_rs_audit_prog_helpers(mut insns: impl Iterator<Item = Insn>, flags: impl Fn(usize) -> u8, mode: u32, mut bad_out: impl FnMut(i32)) -> i32 {
     let signal = mode & 1 != 0;
     let allow_local = mode & 2 != 0;
-    let mut i = 0;
-    while i < n {
-        let inb = unsafe { insn_at(insns, i) };
-        if inb.code == LDDW { i += 2; continue; }
+    while let Some(inb) = insns.next() {
+        if inb.code == LDDW { insns.next(); continue; }
         if inb.code == CALLX { return if signal { -1 } else { 0 }; } // No static target.
         if inb.code == CALL {
             let src = inb.regs >> 4;
-            if !signal && src != 0 { i += 1; continue; }
+            if !signal && src != 0 { continue; }
             if signal && src == 1 {
                 // Only LLVM resolves local calls itself at load time.
                 if !allow_local { return -1; }
             } else {
                 let id = inb.imm as u32 as usize;
                 let required = if signal { 2 } else { 1 };
-                if src != 0 || flags.is_null() || id >= flags_len || (unsafe { *flags.add(id) } & required) == 0 {
-                    if !bad_out.is_null() { unsafe { bad_out.write(inb.imm) }; }
+                if src != 0 || (flags(id) & required) == 0 {
+                    bad_out(inb.imm);
                     return if signal { -3 } else { -2 };
                 }
             }
         }
-        i += 1;
     }
     0
 }
 
 #[rustfmt::skip]
-pub fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r0_fetch: u8) -> u32 {
+pub fn bpftime_rs_ubpf_jit_reject_reason(insns: impl Iterator<Item = Insn>, check_x86_r0_fetch: u8) -> u32 {
     let mut unsafe_fetch = false;
-    for i in 0..n {
-        let inb = unsafe { insn_at(insns, i) };
+    for inb in insns {
         let cls = inb.code & 7;
         if (cls == 5 || cls == 6) && inb.code & 0xf0 != 0x80 && inb.code & 0xf0 != 0x90 {
             let backward = if inb.code == 6 { inb.imm < 0 } else { inb.off < 0 };
@@ -95,6 +85,7 @@ pub fn bpftime_rs_ubpf_jit_reject_reason(insns: *const u8, n: usize, check_x86_r
 #[rustfmt::skip]
 mod tests {
     use super::*;
+    use crate::ffi::{bpftime_rs_audit_async_insns, bpftime_rs_audit_prog_helpers, bpftime_rs_ubpf_jit_reject_reason};
     macro_rules! i { ($c:expr, $r:expr, $o:expr, $m:expr) => { Insn { code: $c, regs: $r, off: $o, imm: $m } }; }
     macro_rules! c { ($id:expr) => { i!(CALL, 0, 0, $id) }; }
     fn p(w: &[Insn]) -> (*const u8, usize) { (w.as_ptr().cast(), w.len()) }
