@@ -6,8 +6,6 @@
 #include "bpftime_prog.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
-#include <memory>
-#include <new>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_runtime_rs.h>
@@ -406,25 +404,27 @@ extern "C" uint64_t map_ptr_by_fd(uint32_t fd)
 	return global_shm().try_get_map_handler(fd) ? fd : UINT64_MAX;
 }
 
+// Only large LDDW relocations need the larger stack frame at load time.
+template <size_t N>
+static __attribute__((noinline)) uint64_t
+first_map_value(const bpf_map_handler &handler)
+{
+	alignas(8) char key[N] = {};
+	if (handler.bpf_map_get_next_key(nullptr, key) < 0)
+		return 0;
+	return (uint64_t)handler.map_lookup_elem(key);
+}
+
 extern "C" uint64_t map_val(uint64_t map_ptr)
 {
+	constexpr size_t kMaxInlineKey = 4096;
 	auto *handler =
 		global_shm().try_get_map_handler(static_cast<int>(map_ptr));
-	if (!handler)
+	if (!handler || handler->attr.key_size > kMaxInlineKey)
 		return 0;
-	// Only oversized keys need temporary storage during LDDW relocation.
-	alignas(8) char local[512] = {};
-	std::unique_ptr<char[]> large;
-	char *key = local;
-	if (handler->attr.key_size > sizeof(local)) {
-		large.reset(new (std::nothrow) char[handler->attr.key_size]());
-		if (!large)
-			return 0;
-		key = large.get();
-	}
-	if (handler->bpf_map_get_next_key(nullptr, key) < 0)
-		return 0;
-	return (uint64_t)handler->map_lookup_elem(key);
+	if (handler->attr.key_size <= 512)
+		return first_map_value<512>(*handler);
+	return first_map_value<kMaxInlineKey>(*handler);
 }
 
 int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,

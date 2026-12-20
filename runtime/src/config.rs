@@ -131,6 +131,13 @@ fn number<T: core::str::FromStr>(key: &CStr) -> Option<T> {
     env(key, |v| decimal(v?))
 }
 
+#[test]
+fn signed_decimal_prefix() {
+    assert_eq!(decimal::<u64>(b"+42"), Some(42));
+    assert_eq!(decimal::<i64>(b" +42bytes"), Some(42));
+    assert_eq!(decimal::<i64>(b"+-42"), None);
+}
+
 pub(crate) fn apply(c: &mut RuntimeConfig, go_seccomp: impl FnOnce() -> bool) {
     env(c"BPFTIME_HELPER_GROUPS", |v| {
         let enabled = |name: &[u8]| v.is_none_or(|s| s.split(|&b| b == b',').any(|t| t == name));
