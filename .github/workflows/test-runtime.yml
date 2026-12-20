@@ -338,7 +338,7 @@ jobs:
         run: |
           set -eu
           SERVER="$PWD/build/syscall-server/libbpftime-syscall-server.so"
-          HELPER="$PWD/build/runtime/unit-test/bpftime-runtime-options-test-helper"
+          HELPER="$PWD/build/syscall-server/bpftime-runtime-options-test-helper"
 
           if BPFTIME_RUN_WITH_KERNEL=true \
              LD_PRELOAD="$SERVER" \

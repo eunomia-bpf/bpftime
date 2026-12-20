@@ -238,6 +238,9 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_rootless_normal_helper_expr "$<TARGET_FILE:bpftime-rootless-normal-start-helper>")
     set(_seccomp_fastpath_helper_expr "$<TARGET_FILE:bpftime-seccomp-fastpath-test-helper>")
   endif()
+  add_executable(bpftime-runtime-options-test-helper
+    test/assets/runtime_options_test_helper.c)
+  set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
   add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
   # Keep constructor-based VM registration, as the injected agent does.
   foreach(_vm IN ITEMS llvm ubpf)
@@ -257,11 +260,15 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     bpftime_syscall_trace_attach_impl
     bpftime_perf_event_attach_impl
     Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+  if(BPFTIME_BUILD_WITH_LIBBPF)
+    target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
+  endif()
   # runtime, Catch2 and the attach libraries carry their include trees as
   # PUBLIC usage requirements; only local and generated headers are local.
   target_include_directories(bpftime_syscall_server_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
-  add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server)
+  add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
+    bpftime-runtime-options-test-helper)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     add_dependencies(bpftime_syscall_server_tests bpftime-rootless-custom-start-helper bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)
   endif()
