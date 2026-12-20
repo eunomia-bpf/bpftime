@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: agent admission, IPC, and lifecycle core move to Rust; every pull request stays net-negative**.
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口. agent 这个文件夹也要纯粹改成纯 rust?
+  > attach 的一部分包装盒agent 也要rust
+  > 每一个 PR 都是必须净减少
+
+  - The remaining C++ in `agent/` is limited to existing attach-backend construction and interception glue. Replaced C++ logic is deleted in the same change; generated ABI headers are build artifacts.
+
 - **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
 
   > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小

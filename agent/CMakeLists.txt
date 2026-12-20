@@ -1,6 +1,53 @@
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(AGENT_RS_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(AGENT_RS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+set(AGENT_RS_HEADER ${AGENT_RS_GENERATED_DIR}/bpftime_agent_rs.h)
+set(AGENT_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+  set(AGENT_RS_TARGET_TRIPLE aarch64-unknown-linux-gnu)
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  set(AGENT_RS_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
+endif()
+if(AGENT_RS_TARGET_TRIPLE)
+  set(AGENT_RS_TARGET_FLAG --target ${AGENT_RS_TARGET_TRIPLE})
+  set(AGENT_RS_ARCHIVE ${AGENT_RS_TARGET_DIR}/${AGENT_RS_TARGET_TRIPLE}/release/libbpftime_agent_rs.a)
+else()
+  set(AGENT_RS_ARCHIVE ${AGENT_RS_TARGET_DIR}/release/libbpftime_agent_rs.a)
+endif()
+add_custom_command(
+  OUTPUT ${AGENT_RS_ARCHIVE} ${AGENT_RS_HEADER}
+  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${AGENT_RS_HEADER}
+          ${CARGO_EXECUTABLE} build --release --offline ${AGENT_RS_TARGET_FLAG}
+          --manifest-path ${AGENT_RS_DIR}/Cargo.toml --target-dir ${AGENT_RS_TARGET_DIR}
+  DEPENDS ${AGENT_RS_DIR}/Cargo.toml ${AGENT_RS_DIR}/build.rs
+          ${AGENT_RS_DIR}/src/lib.rs ${AGENT_RS_DIR}/src/filter.rs
+          ${AGENT_RS_DIR}/src/ipc.rs ${AGENT_RS_DIR}/src/ffi.rs
+  COMMENT "Building panic-free no_std Rust agent core (offline)"
+  VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_agent_rs DEPENDS ${AGENT_RS_ARCHIVE} ${AGENT_RS_HEADER})
+set(AGENT_FILTER_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/filter-rust-target)
+if(AGENT_RS_TARGET_TRIPLE)
+  set(AGENT_FILTER_RS_ARCHIVE ${AGENT_FILTER_RS_TARGET_DIR}/${AGENT_RS_TARGET_TRIPLE}/release/libbpftime_agent_rs.a)
+else()
+  set(AGENT_FILTER_RS_ARCHIVE ${AGENT_FILTER_RS_TARGET_DIR}/release/libbpftime_agent_rs.a)
+endif()
+add_custom_command(
+  OUTPUT ${AGENT_FILTER_RS_ARCHIVE}
+  COMMAND ${CARGO_EXECUTABLE} build --release --offline --features filter-only
+          ${AGENT_RS_TARGET_FLAG} --manifest-path ${AGENT_RS_DIR}/Cargo.toml
+          --target-dir ${AGENT_FILTER_RS_TARGET_DIR}
+  DEPENDS ${AGENT_RS_DIR}/Cargo.toml
+          ${AGENT_RS_DIR}/src/lib.rs ${AGENT_RS_DIR}/src/filter.rs
+          ${AGENT_RS_DIR}/src/ipc.rs ${AGENT_RS_DIR}/src/ffi.rs
+  COMMENT "Building Rust process-filter test core (offline)"
+  VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_agent_filter_rs DEPENDS ${AGENT_FILTER_RS_ARCHIVE})
+
 add_library(bpftime-agent SHARED
   agent.cpp
 )
+add_dependencies(bpftime-agent bpftime_agent_rs)
+target_include_directories(bpftime-agent PRIVATE ${AGENT_RS_GENERATED_DIR})
 
 set(AGENT_DEPS spdlog::spdlog)
 if(BPFTIME_ENABLE_FRIDA)
@@ -96,6 +143,7 @@ target_link_libraries(bpftime-agent
   spdlog::spdlog
   ${EXTRA_LINK_LIBS}
 )
+target_link_libraries(bpftime-agent PRIVATE ${AGENT_RS_ARCHIVE})
 if(BPFTIME_ENABLE_FRIDA)
   target_link_libraries(bpftime-agent PUBLIC
     ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
