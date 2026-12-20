@@ -5,8 +5,8 @@
 #include <frida-gum.h>
 #include "text_segment_transformer.hpp"
 
-// Same default as runtime/include/bpftime_config.hpp, which this target does
-// not include because it pulls in Boost.Interprocess.
+// Keep the standalone transformer's logging default in sync with
+// runtime/include/bpftime_config.hpp.
 #ifndef DEFAULT_LOGGER_OUTPUT_PATH
 #define DEFAULT_LOGGER_OUTPUT_PATH ""
 #endif

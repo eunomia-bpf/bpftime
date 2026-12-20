@@ -8,7 +8,7 @@ CXXFLAGS = -I../../runtime/include -I../../build/runtime/generated \
 .DEFAULT_GOAL := help
 
 LDFLAGS = -L$(HOME)/.bpftime
-LDLIBS = -lbpftime -lboost_system -lrt -lbpf
+LDLIBS = -lbpftime -lrt -lbpf
 
 SHM_SRC = main.cpp
 

@@ -34,7 +34,7 @@ command to execute the code:
 when not using llvm-jit
 
 ```shell
-g++ -o example main.cpp -I../../build/runtime/generated -I../../runtime/include -I../../vm/compat/include/ -I../../third_party/spdlog/include -I../../vm/vm-core/include -L~/.bpftime -lbpftime -lboost_system -lrt -lbpf
+g++ -o example main.cpp -I../../build/runtime/generated -I../../runtime/include -I../../vm/compat/include/ -I../../third_party/spdlog/include -I../../vm/vm-core/include -L~/.bpftime -lbpftime -lrt -lbpf
 ```
 
 For a complete direct map/program/load/attach/read/detach/release lifecycle,

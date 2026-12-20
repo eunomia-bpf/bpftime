@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Name-storage A/B plus long-name spill-pool stress. The ctor/dtor section
-// builds on master (boost SHM strings) and this branch (fixed inline char[N]);
-// the pool section is discarded where the spill pool does not exist.
+// Compare string and inline name storage. Skip the long-name stress test
+// on versions without a spill pool.
 #include "bpftime_shm_internal.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
