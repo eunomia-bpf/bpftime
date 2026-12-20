@@ -68,13 +68,12 @@ fn blocking_timeout_and_reacquire() {
 
     let lock = ShmLock::default();
     assert!(unsafe { lock.init() });
+    let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
         let before = bpftime_shm_lock_trylock_skips();
         let held = lock.acquire(true);
         assert!(held.is_ok());
-        let (tx, rx) = mpsc::channel();
-        let lock = &lock;
-        scope.spawn(move || {
+        scope.spawn(|| {
             let start = Instant::now();
             let missed = lock.acquire(true).is_err();
             let _ = tx.send((missed, start.elapsed()));
