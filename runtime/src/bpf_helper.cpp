@@ -280,9 +280,11 @@ uint64_t bpftime_host_inode(const char *path, uint64_t *dev) noexcept
 }
 #endif
 
-// Fill both views together. Never cache if the fork handler failed.
-static __attribute__((cold, noinline)) uint64_t read_identity(bool local) noexcept
+// Async slots need local IDs only. Never cache if the fork handler failed.
+uint64_t bpftime_host_local_identity() noexcept
 {
+	if (local_identity)
+		return local_identity;
 #if __linux__
 	uint32_t tid = syscall(SYS_gettid);
 #else
@@ -291,22 +293,9 @@ static __attribute__((cold, noinline)) uint64_t read_identity(bool local) noexce
 #endif
 	const bool cache = bpftime_identity_atfork_status == 0;
 	const uint64_t id = (uint64_t(cache ? bpftime_cached_tgid : getpid()) << 32) | tid;
-	uint64_t host = id;
-#if __linux__
-	const auto &config = bpftime::get_agent_bootstrap_config();
-	if (config.host_procfs[0])
-		host = bpftime_rs_host_identity(&config, id);
-#endif
-	if (cache) {
+	if (cache)
 		local_identity = id;
-		host_identity = host;
-	}
-	return local ? id : host;
-}
-
-uint64_t bpftime_host_local_identity() noexcept
-{
-	return local_identity ? local_identity : read_identity(true);
+	return id;
 }
 
 uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -315,7 +304,17 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 	if (const auto *ov = bpftime::current_perf_sample_override;
 	    ov && ov->pid > 0)
 		return (uint64_t(uint32_t(ov->pid)) << 32) | uint32_t(ov->tid);
-	return host_identity ? host_identity : read_identity(false);
+	if (host_identity)
+		return host_identity;
+	auto id = bpftime_host_local_identity();
+#if __linux__
+	const auto &config = bpftime::get_agent_bootstrap_config();
+	if (config.host_procfs[0])
+		id = bpftime_rs_host_identity(&config, id);
+#endif
+	if (!bpftime_identity_atfork_status)
+		host_identity = id;
+	return id;
 }
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
@@ -829,11 +828,10 @@ bool bpftime_try_offload_async_exec(const bpftime_prog *prog, const void *ctx,
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
-	if (!ring || current_perf_sample_override || !prog ||
-	    !(af & ASYNC_FLAG_CHAIN_OK))
-		return false;
 	static __thread bool in_push __attribute__((tls_model("initial-exec")));
-	if (in_push || prog->get_prog_fd() < 0 || size > ring->MAX_CTX_BYTES)
+	if (!ring || in_push || current_perf_sample_override || !prog ||
+	    !(af & ASYNC_FLAG_CHAIN_OK) || prog->get_prog_fd() < 0 ||
+	    size > ring->MAX_CTX_BYTES)
 		return false;
 	in_push = true;
 	const int i = bpftime_claim_or_get_async_slot();
