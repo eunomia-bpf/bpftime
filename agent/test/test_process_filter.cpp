@@ -7,6 +7,8 @@
 #include "shm_allocation_test_paths.hpp"
 #include <cerrno>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -153,6 +155,12 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	REQUIRE(run_shell(nullptr, nullptr,
 			  base + "-control.log")); // Negative control: logger
 						   // installs.
+	REQUIRE_FALSE(run_shell(nullptr, nullptr, ""));
+	int fd = shm_open(shm.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+	REQUIRE(fd >= 0);
+	close(fd);
+	REQUIRE_FALSE(run_shell(nullptr, nullptr, ""));
+	shm_unlink(shm.c_str());
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_DENY_PROCESS", "sh",
 				base + "-deny.log"));
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_ALLOW_PROCESS",

@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <link.h>
 #endif
@@ -100,7 +101,9 @@ extern "C" void bpftime_agent_backend_install_logger()
 {
 	if (bpftime_agent_state() != 0) return;
 	const auto &bootstrap = get_agent_bootstrap_config();
-	bpftime_set_logger(bootstrap.has_log_output ? bootstrap.log_output : DEFAULT_LOGGER_OUTPUT_PATH);
+	// No logger construction on the silent admission path.
+	if (bootstrap.has_log_output && bootstrap.log_output[0])
+		bpftime_set_logger(bootstrap.log_output);
 }
 extern "C" const char *bpftime_agent_backend_shm_name() { return get_global_shm_name(); }
 extern "C" void bpftime_agent_backend_log(int level, const void *message)
@@ -127,24 +130,32 @@ extern "C" int bpftime_agent_backend_shm_lock()
 }
 extern "C" void bpftime_agent_backend_shm_unlock() { agent_shm_lock.reset(); }
 
+// Check before loader discovery or Boost mapping, and again under the SHM lock.
+extern "C" int bpftime_agent_backend_shm_available()
+{
+#ifdef __APPLE__
+	return bpftime_agent_darwin_shm_ready() ? 0 : -ENOENT;
+#else
+	int fd = shm_open(get_global_shm_name(), O_RDONLY | O_CLOEXEC, 0);
+	if (fd < 0) return -errno;
+	struct stat st {};
+	int rc = fstat(fd, &st);
+	int error = rc < 0 ? errno : 0;
+	close(fd);
+	// Boost reads its segment header immediately when opening a mapping.
+	if (rc < 0) return -error;
+	if (st.st_size < static_cast<off_t>(
+		    boost::interprocess::managed_shared_memory::segment_manager::get_min_size()))
+		return -EINVAL;
+	return 0;
+#endif
+}
+
 extern "C" int bpftime_agent_backend_shm_open(bool frida_injected)
 {
 	try {
-#ifdef __APPLE__
-		// Boost.Interprocess keeps Darwin sessions under /tmp.
-		if (!bpftime_agent_darwin_shm_ready()) {
-			SPDLOG_ERROR("Unable to initialize shared memory {}", get_global_shm_name());
-			return -ENOENT;
-		}
-#else
-		if (int fd = shm_open(get_global_shm_name(), O_RDONLY, 0); fd >= 0) {
-			close(fd);
-		} else {
-			SPDLOG_ERROR("Unable to initialize shared memory {}: errno {}",
-				     get_global_shm_name(), errno);
-			return -errno;
-		}
-#endif
+		int rc = bpftime_agent_backend_shm_available();
+		if (rc != 0) return rc;
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(config);
