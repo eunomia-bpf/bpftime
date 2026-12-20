@@ -2,7 +2,7 @@
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
 use crate::{map::{array, hash, lpm_trie, queue, bloom_filter, stack_trace, ringbuf::{self, RingbufFetchCb}, perf}, prog::helpers::{self, PoisonNotify, ProbeRead}};
-use core::ffi::c_void;
+use core::ffi::{c_void, c_char, c_int};
 
 #[repr(C)]
 pub struct QueueStackMap {
@@ -175,3 +175,38 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
+
+/* Userspace XDP context; the canonical layout is in
+ * example/xdp-counter/userspace_xdp.h. */
+#[repr(C)]
+pub struct xdp_md_userspace {
+    pub(crate) data: u64, pub(crate) data_end: u64,
+    pub(crate) data_meta: u32, pub(crate) ingress_ifindex: u32, pub(crate) rx_queue_index: u32, pub(crate) egress_ifindex: u32,
+    pub(crate) buffer_start: u64, pub(crate) buffer_end: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpf_get_current_uid_gid(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 { helpers::bpf_get_current_uid_gid(a, b, c, d, e) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_copy_comm(buf: *mut c_char, size: usize, comm: *const c_char) { helpers::bpftime_copy_comm(buf, size, comm) }
+#[no_mangle]
+pub extern "C" fn bpftime_rs_reset_current_comm() { helpers::bpftime_rs_reset_current_comm() }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_get_current_comm(buf: u64, size: u64, use_cache: u8) -> u64 { helpers::bpftime_rs_get_current_comm(buf, size, use_cache) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_ktime_get_boot_ns(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 { helpers::bpftime_ktime_get_boot_ns(a, b, c, d, e) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_ktime_get_tai_ns(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 { helpers::bpftime_ktime_get_tai_ns(a, b, c, d, e) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_xdp_adjust_head(xdp: *mut xdp_md_userspace, offset: c_int) -> i64 { helpers::bpftime_xdp_adjust_head(xdp, offset) }
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_xdp_adjust_tail(xdp: *mut xdp_md_userspace, delta: c_int) -> i64 { helpers::bpftime_xdp_adjust_tail(xdp, delta) }
+
+// Explicit trace consumer API. No host stream/file I/O runs in producers.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_trace_read(slot: usize, dst: *mut u8, size: usize) -> usize {
+    if dst.is_null() || size == 0 || size > isize::MAX as usize { return 0; }
+    crate::prog::trace::read(slot, core::slice::from_raw_parts_mut(dst, size))
+}
+#[no_mangle]
+pub extern "C" fn bpftime_rs_trace_dropped() -> u32 { crate::prog::trace::dropped() }

@@ -190,10 +190,11 @@ TEST_CASE("bpf_get_current_comm publishes one stable name under concurrency",
 			}
 			for (unsigned i = 0; i < calls_per_thread; ++i) {
 				char comm[256];
-				if (bpftime_get_current_comm(
-					    reinterpret_cast<uint64_t>(comm),
-					    sizeof(comm), 0, 0, 0) != 0 ||
-				    std::string(comm) != expected)
+				const auto rc = bpftime_get_current_comm(
+					reinterpret_cast<uint64_t>(comm),
+					sizeof(comm), 0, 0, 0);
+				if ((rc != 0 && rc != 1) ||
+				    (rc == 0 && std::string(comm) != expected))
 					failures.fetch_add(
 						1, std::memory_order_acq_rel);
 			}

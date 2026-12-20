@@ -126,6 +126,7 @@ add_custom_command(
           ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
+          ${RUST_RS_DIR}/src/bpf_func_ids.txt
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})

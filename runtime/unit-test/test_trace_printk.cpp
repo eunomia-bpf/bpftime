@@ -23,6 +23,20 @@ uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
 			       uint64_t data_len);
 }
 
+extern "C" size_t bpftime_rs_trace_read(size_t, void *, size_t) noexcept;
+extern "C" uint32_t bpftime_rs_trace_dropped() noexcept;
+
+static std::string read_trace()
+{
+    std::string result;
+    for (size_t slot = 0; slot < 64; ++slot) {
+        char record[256];
+        auto length = bpftime_rs_trace_read(slot, record, sizeof(record));
+        result.append(record, length);
+    }
+    return result;
+}
+
 // Run fn with stdout redirected into a pipe and return what it printed.
 // Keep fn free of Catch2 assertions: success reporters (-s/--success) would
 // otherwise write into the captured pipe.
@@ -71,7 +85,22 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 			1122334455, 2233445566, 3344556677);
 	});
 	REQUIRE(helper_rc == 0);
-	REQUIRE(out == "p1=1122334455 p2=2233445566 p3=3344556677\n");
+	REQUIRE(out.empty());
+	REQUIRE(read_trace() == "p1=1122334455 p2=2233445566 p3=3344556677\n");
+}
+
+TEST_CASE("trace honors bounded string precision", "[helpers][trace_printk]")
+{
+	(void)read_trace();
+	static constexpr char fmt[] = "%.5s";
+	static constexpr char name[] = "abcdefgh";
+	REQUIRE(bpftime_trace_printk((uint64_t)fmt, sizeof(fmt),
+				     (uint64_t)name, 0, 0) == 0);
+	REQUIRE(read_trace() == "abcde");
+	static constexpr char dynamic[] = "%.*s";
+	REQUIRE((int64_t)bpftime_trace_printk((uint64_t)dynamic,
+					      sizeof(dynamic),
+					      (uint64_t)name, 0, 0) == -EINVAL);
 }
 
 // libbpf's bpf_printk() calls bpf_trace_vprintk (helper 177) when it is given
@@ -118,7 +147,8 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 							 &ret);
 		});
 		REQUIRE(exec_rc == 0);
-		REQUIRE(out == expected);
+		REQUIRE(out.empty());
+		REQUIRE(read_trace() == expected);
 		REQUIRE(ret == sizeof(expected) - 1);
 	}
 
@@ -145,12 +175,6 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 	}
 }
 
-#include "bpftime_config.hpp"
-#include "bpftime_helper_group.hpp"
-#include "bpftime_prog.hpp"
-#include <cerrno>
-#include <ebpf_inst.h>
-#include <iterator>
 
 extern "C" uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size,
 				     uint64_t fmt, uint64_t data,
@@ -224,5 +248,29 @@ TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
 		REQUIRE(call(small, 8, "%n", args, 8) == -EINVAL);
 		REQUIRE(call(small, 8, "%*d", args, 16) == -EINVAL);
 		REQUIRE(call(small, 8, "%pK", args, 8) == -EINVAL);
+		static const char precise_fmt[] = "%.5s";
+		static const char precise_name[] = "abcdefgh";
+		const uint64_t precise_arg = (uint64_t)precise_name;
+		char precise[16];
+		REQUIRE(call(precise, sizeof(precise), precise_fmt,
+			     &precise_arg, sizeof(precise_arg)) == 6);
+		REQUIRE(std::strcmp(precise, "abcde") == 0);
+		REQUIRE(call(small, 8, "%.*s", args, 8) == -EINVAL);
+		REQUIRE(call(small, 8, "%.5d", args, 8) == -EINVAL);
 	}
+}
+
+TEST_CASE("trace output stays bounded without touching host stdout", "[helpers][trace_printk]")
+{
+    (void)read_trace();
+    const auto dropped = bpftime_rs_trace_dropped();
+    static constexpr char fmt[] = "%llu";
+    auto out = capture_stdout([&] {
+        for (unsigned i = 0; i < 4096; ++i)
+            bpftime_trace_printk((uint64_t)fmt, sizeof(fmt), i, 0, 0);
+    });
+    REQUIRE(out.empty());
+    REQUIRE(bpftime_rs_trace_dropped() - dropped == 4096 - 64);
+    REQUIRE(read_trace().size() <= 64 * 255);
+    REQUIRE(read_trace().empty());
 }

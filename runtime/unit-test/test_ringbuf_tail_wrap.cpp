@@ -16,7 +16,7 @@
 #include <vector>
 
 extern "C" uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t,
-				      uint64_t, uint64_t);
+				      uint64_t, uint64_t) noexcept;
 
 // Ringbuf records are 8-byte headers followed by the payload, both kept
 // adjacent in a power-of-two data area. When a header lands in the very
