@@ -7,82 +7,81 @@
 
 #include "bpftime_config.hpp"
 #include <ebpf-vm.h>
-#include <cstddef>
 #include <optional>
 #include <vector>
 #include <string>
 namespace bpftime
 {
 
-extern thread_local std::optional<uint64_t> current_thread_bpf_cookie;
-extern thread_local std::optional<uint64_t> current_thread_tail_call_ret;
-// Pointer and size of the context memory passed to the innermost
-// bpftime_prog::bpftime_prog_exec call running on this thread. Helpers
-// (e.g. tail calls) use it to distinguish the host-owned entry context from
-// a replacement context a program builds on its own BPF stack. Unset while
-// no program is executing; nested exec calls restore the outer value on
-// return.
+inline thread_local std::optional<uint64_t> current_thread_bpf_cookie;
+inline thread_local std::optional<uint64_t> current_thread_tail_call_ret;
+// Innermost bpftime_prog_exec context, absent outside execution. Tail calls
+// distinguish host memory from BPF stack replacements and restore it on return.
 struct exec_context_info {
 	const void *ptr;
 	size_t size;
 };
-extern thread_local std::optional<exec_context_info> current_thread_exec_ctx;
-// executable program for bpf function
+inline thread_local std::optional<exec_context_info> current_thread_exec_ctx;
 class bpftime_prog {
     public:
-	const char *prog_name() const { return name.c_str(); }
-	void set_prog_fd(int fd) noexcept { state.fd = fd; }
-	int get_prog_fd() const noexcept { return state.fd; }
-	uint8_t get_async_audit_bits() const noexcept { return state.async_bits; }
-	// 4-bit async exec flags keyed on prog_array_gen (bit0=tail_call, bit1=entry,
-	// bit2=chain_ok, bit3=stack_snap).
+	const char *prog_name() const
+	{
+		return name.c_str();
+	}
+	void set_prog_fd(int fd) noexcept
+	{
+		state.fd = fd;
+	}
+	int get_prog_fd() const noexcept
+	{
+		return state.fd;
+	}
+	uint8_t get_async_audit_bits() const noexcept
+	{
+		return state.async_bits;
+	}
+	// Low four ASYNC_FLAG bits keyed by prog_array_gen.
 	uint8_t get_async_flags(uint64_t gen) const noexcept
 	{
-		const auto s = __atomic_load_n(&state.async_cache, __ATOMIC_ACQUIRE);
+		auto s = __atomic_load_n(&state.async_cache, __ATOMIC_ACQUIRE);
 		return (s >> 4) == gen ? s & 15 : compute_async_flags_slow(gen);
 	}
-	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name);
-	bpftime_prog(const ebpf_inst *insn, size_t insn_cnt, const char *name,
-		     runtime_config config);
+	bpftime_prog(const ebpf_inst *, size_t, const char *);
+	bpftime_prog(const ebpf_inst *, size_t, const char *, runtime_config);
 	bpftime_prog(const bpftime_prog &) = delete;
 	bpftime_prog &operator=(const bpftime_prog &) = delete;
 	~bpftime_prog();
 
 	int bpftime_prog_load(bool jit);
 	int bpftime_prog_unload();
-	// Validate all external calls and compile before installing a signal probe.
-	// Returns -ENOTSUP for unaudited helpers or an unavailable eager JIT.
+	// Validate external calls and JIT before arming a signal probe.
+	// Return -ENOTSUP for unaudited helpers or unavailable native code.
 	int prepare_for_signal_execution();
 
-	// exec in user space
-	int bpftime_prog_exec(void *memory, size_t memory_size,
-			      uint64_t *return_val) const;
-
+	int bpftime_prog_exec(void *ctx, size_t len, uint64_t *result) const;
 	int bpftime_prog_register_raw_helper(struct bpftime_helper_info info);
-	const std::vector<ebpf_inst> &get_insns() const { return insns; }
-	const ebpf_vm *get_vm() const { return vm; }
+	const std::vector<ebpf_inst> &get_insns() const
+	{
+		return insns;
+	}
+	const ebpf_vm *get_vm() const
+	{
+		return vm;
+	}
 	int load_aot_object(const std::vector<uint8_t> &buf);
 	bool is_cuda() const
 	{
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		return name.starts_with("cuda__");
-#else
-		return false;
-#endif
+		return state.cuda;
 	}
 	bool is_rocm() const
 	{
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-		return name.ends_with("__rocm");
-#else
-		return false;
-#endif
+		return state.rocm;
 	}
 
     private:
+	int prepare(bool signal, const char *backend);
 	std::string name;
-	struct ebpf_vm *vm;
-
+	ebpf_vm *vm;
 	mutable ProgState state{};
 	uint8_t compute_async_flags_slow(uint64_t gen) const noexcept;
 	ebpf_jit_fn fn = nullptr;
@@ -95,10 +94,8 @@ constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1u, ASYNC_AUDIT_TAIL_CALL = 2u,
 constexpr uint8_t ASYNC_FLAG_TAIL_CALL = 1u, ASYNC_FLAG_ENTRY = 2u,
 		  ASYNC_FLAG_CHAIN_OK = 4u, ASYNC_FLAG_STACK_SNAP = 8u;
 
-uint8_t bpftime_audit_async_insns(const struct ebpf_inst *insns,
-				  size_t insn_cnt) noexcept;
-bool bpftime_try_offload_async_exec(const bpftime_prog *prog, const void *ctx,
-				    size_t ctx_size, uint8_t tail_call_depth,
-				    uint8_t async_flags) noexcept;
+using ::bpftime_audit_async_insns;
+bool bpftime_try_offload_async_exec(const bpftime_prog *, const void *, size_t,
+				    uint8_t depth, uint8_t flags) noexcept;
 
 } // namespace bpftime

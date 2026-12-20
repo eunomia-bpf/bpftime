@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use crate::ffi::{Ptr, Ufunc};
+use core::ffi::{c_void, CStr};
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::*};
-use core::{ffi::c_void, ptr::null_mut};
 
 struct Slot {
     name: [AtomicU8; 64],
@@ -48,7 +49,11 @@ pub fn register(id: u64, f: Ufunc) {
 }
 
 // Writers must serialize setup. Only resolution extends name lookup.
-pub fn append(f: Ufunc) -> i32 {
+pub fn resolve(mut f: Ufunc, lookup: impl FnOnce(&CStr) -> Ptr) -> i32 {
+    let Ok(name) = CStr::from_bytes_until_nul(&f.name) else {
+        return -1;
+    };
+    f.func = lookup(name);
     let i = COUNT.load(Relaxed);
     if f.func.is_null() || i >= SLOTS.len() - 1 {
         return -1;

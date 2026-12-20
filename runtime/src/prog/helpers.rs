@@ -449,33 +449,4 @@ pub(crate) unsafe fn bpftime_rs_snprintf(
         ret as u64 + 1
     }
 }
-pub(crate) unsafe fn bpftime_rs_neutralize_core_poison(
-    insns: *mut u8,
-    count: usize,
-    context: *const u8,
-    notify: PoisonNotify,
-) {
-    let Some(notify) = notify else {
-        return;
-    };
-    if insns.is_null() {
-        return;
-    }
-    let mut i = 0;
-    while i < count {
-        let p = insns.add(i * 8);
-        if p.read() == 0x18 {
-            i += 1;
-        } else if p.read() == 0x85
-            && p.add(1).read() >> 4 == 0
-            && (p.add(4) as *const i32).read_unaligned() == 0xbad2310
-        {
-            core::ptr::write_bytes(p, 0, 8);
-            p.write(0x95);
-            notify(i, context);
-        }
-        i += 1;
-    }
-}
-pub(crate) type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
 pub(crate) type ProbeRead = Option<unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64>;
