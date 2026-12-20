@@ -2,6 +2,7 @@
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
 use crate::map::array::{BpfSyscall, ProgArrayNotify, ProgFdValidate};
+use crate::prog::audit::{self, Insn};
 use crate::{
     map::{
         array, bloom_filter, hash, lpm_trie, perf, queue,
@@ -522,6 +523,37 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
 ) -> u64 {
     helpers::bpftime_rs_snprintf(dst, size, fmt, data, len, read)
 }
+// The caller supplies count readable ebpf_inst words. Copy each word by
+// value: the async audit can also read shared memory, never a Rust slice.
+unsafe fn instructions(data: *const u8, count: usize) -> impl ExactSizeIterator<Item = Insn> {
+    let len = if data.is_null() { 0 } else { count };
+    (0..len).map(move |i| data.cast::<Insn>().add(i).read_unaligned())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_audit_async(data: *const u8, count: usize) -> u8 {
+    audit::async_bits(instructions(data, count))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_rejected_call(
+    data: *const u8,
+    count: usize,
+    flags: *const u8,
+    len: usize,
+    signal: bool,
+    allow_local: bool,
+) -> usize {
+    // The helper table is private to the program and stable during admission.
+    let flags = core::slice::from_raw_parts(flags, len);
+    audit::rejected_call(instructions(data, count), flags, signal, allow_local).unwrap_or(count)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ubpf_jit_safe(data: *const u8, count: usize) -> bool {
+    audit::ubpf_jit_safe(instructions(data, count))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
     insns: *mut u8,
