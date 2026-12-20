@@ -5,7 +5,10 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 /// atomically after setup. A missing table behaves like an empty one.
 #[inline(always)]
 pub unsafe fn slots<'a>(table: *const u8, capacity: u32) -> &'a [AtomicU8] {
-    if table.is_null() {
+    if table.is_null()
+        || capacity > i32::MAX as u32
+        || (table as usize).checked_add(capacity as usize).is_none()
+    {
         &[]
     } else {
         core::slice::from_raw_parts(table.cast(), capacity as usize)

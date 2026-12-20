@@ -129,3 +129,32 @@ TEST_CASE("handler name limits and long-name spill pool")
 	shm.close_fd(12);
 	REQUIRE(shm.add_kprobe(12, long_func.c_str(), 0, false, 0) == 12);
 }
+
+TEST_CASE("SHM links validate perf targets and retain only LDDW map references")
+{
+	test_global_shm session("bpftime_link_map_refs");
+	bpf_map_attr array{ .type = int(bpf_map_type::BPF_MAP_TYPE_ARRAY),
+			    .key_size = 4,
+			    .value_size = 4,
+			    .max_ents = 1 };
+	REQUIRE(bpftime_maps_create(3, "data", array) == 3);
+	REQUIRE(bpftime_maps_create(4, "payload", array) == 4);
+	// The second word of LDDW is never a separate map reference.
+	ebpf_inst words[] = { { 0x18, 0, 2, 0, 3 }, { 0x18, 0, 1, 0, 4 } };
+	REQUIRE(bpftime_progs_create(5, words, 2, "reader", 2) == 5);
+	CHECK(bpftime_is_map_referenced_by_prog(3));
+	CHECK_FALSE(bpftime_is_map_referenced_by_prog(4));
+
+	bpf_link_create_args link{};
+	link.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+	link.prog_fd = 5;
+	link.target_fd = 4;
+	REQUIRE(bpftime_link_create(6, &link) == -1);
+	CHECK(errno == EBADF);
+	REQUIRE(bpftime_tracepoint_create(7, 0, 1) == 7);
+	link.target_fd = 7;
+	REQUIRE(bpftime_link_create(6, &link) == 6);
+	bpftime_close(5);
+	CHECK_FALSE(bpftime_is_map_referenced_by_prog(3));
+	CHECK_FALSE(shm_holder.global_shared_memory.is_exist_fake_fd(6));
+}

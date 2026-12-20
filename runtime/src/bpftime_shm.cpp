@@ -224,12 +224,12 @@ int bpftime_is_map_fd(int fd)
 
 int bpftime_is_perf_event_fd(int fd)
 {
-	return global_shm().is_perf_event_handler_fd(fd);
+	return global_shm().find_handler<bpf_perf_event_handler>(fd) != nullptr;
 }
 
 int bpftime_is_prog_fd(int fd)
 {
-	return global_shm().is_prog_fd(fd);
+	return global_shm().find_handler<bpf_prog_handler>(fd) != nullptr;
 }
 
 void bpftime_bump_async_prog_array_gen(void)
@@ -346,19 +346,9 @@ void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 {
-	if (auto *sw = global_shm().try_get_software_perf_data(fd)) {
-		SPDLOG_DEBUG("Perf out value to fd {}, sz {}", fd, sz);
+	if (auto *sw = global_shm().try_get_software_perf_data(fd))
 		return sw->output_data(buf, sz);
-	}
-	if (!global_shm().is_perf_event_handler_fd(fd)) {
-		SPDLOG_ERROR("Expected fd {} to be a perf event handler", fd);
-		errno = EINVAL;
-		return -1;
-	}
-	SPDLOG_ERROR(
-		"Expected perf event handler {} to be a software perf event handler",
-		fd);
-	errno = ENOTSUP;
+	errno = bpftime_is_perf_event_fd(fd) ? ENOTSUP : EINVAL;
 	return -1;
 }
 
@@ -393,38 +383,22 @@ int bpftime_is_prog_array(int fd)
 
 extern "C" uint64_t map_ptr_by_fd(uint32_t fd)
 {
-	SPDLOG_DEBUG("Call map_ptr_by_fd with fd={}", fd);
-	if (!global_shm().is_map_fd(fd)) {
-		errno = ENOENT;
-		SPDLOG_ERROR("Expected fd {} to be a map fd (map_ptr_by_fd)",
-			     fd);
-		// Here we just ignore the wrong maps
-		return UINT64_MAX;
-	}
-	// Use a convenient way to represent a pointer
-	return fd;
+	// LDDW represents a map pointer by its validated fd.
+	return global_shm().try_get_map_handler(fd) ? fd : UINT64_MAX;
 }
 
 extern "C" uint64_t map_val(uint64_t map_ptr)
 {
-	SPDLOG_DEBUG("Call map_val with map_ptr={:x}", map_ptr);
-	int fd = (int)map_ptr;
-	auto *handler = global_shm().try_get_map_handler(fd);
-	if (handler == nullptr) {
-		SPDLOG_ERROR("Expected fd {} to be a map fd (map_val call)",
-			     fd);
-		// here we just ignore the wrong maps
-		errno = ENOENT;
+	auto *handler =
+		global_shm().try_get_map_handler(static_cast<int>(map_ptr));
+	if (!handler)
 		return 0;
-	}
-	auto size = handler->attr.key_size;
 	// Fixed stack buffer: map_val runs during LDDW relocation at load time,
 	// so avoid allocating on the host heap.
 	alignas(8) char key[512] = {};
-	if (size > sizeof(key))
+	if (handler->attr.key_size > sizeof(key))
 		return 0;
-	int res = handler->bpf_map_get_next_key(nullptr, key);
-	if (res < 0) {
+	if (handler->bpf_map_get_next_key(nullptr, key) < 0) {
 		errno = ENOENT;
 		return 0;
 	}
