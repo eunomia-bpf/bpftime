@@ -9,6 +9,7 @@ pub(crate) use atomic::*;
 pub(crate) use bpf::*;
 
 // Linux UAPI errno values returned through the C ABI, never host errno.
+pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const E2BIG: i64 = 7;
 pub const EAGAIN: i64 = 11;
@@ -17,6 +18,8 @@ pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
 pub const EINVAL: i64 = 22;
 pub const ENOSPC: i64 = 28;
+pub const ENOTSUP: i64 = if cfg!(target_os = "macos") { 45 } else { 95 };
+pub const EOPNOTSUPP: i64 = if cfg!(target_os = "macos") { 102 } else { 95 };
 
 /// Record the negative code when the caller requested one, then return null.
 #[inline(always)]
