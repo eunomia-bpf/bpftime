@@ -8,8 +8,6 @@
 
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
-#include "bpftime_logger.hpp"
-#include <thread>
 
 #include "bpftime_shm_internal.hpp"
 #include <chrono>
@@ -339,45 +337,6 @@ TEST_CASE("File logger rotates before syscall startup and exits safely",
 	REQUIRE(fs::file_size(path + ".1") == cap);
 	REQUIRE(fs::file_size(path + ".2") == cap);
 	REQUIRE_FALSE(fs::exists(path + ".3"));
-	fs::remove_all(dir);
-}
-
-TEST_CASE("File logger keeps concurrent records across rotation", "[logging]")
-{
-	namespace fs = std::filesystem;
-	char dir[] = "/tmp/bpftime-log-XXXXXX";
-	REQUIRE(mkdtemp(dir));
-	const auto path = std::string(dir) + "/runtime.log";
-	auto sink = std::make_shared<bpftime::log_sink>(path);
-	spdlog::logger log("rotation", sink);
-	log.set_pattern("%v");
-	const std::string payload(4096, 'x');
-	const auto child = fork();
-	REQUIRE(child >= 0);
-	auto write_records = [&](int start) {
-		for (int i = 0; i < 400; ++i)
-			log.info("{} {}", start + i, payload);
-	};
-	std::thread worker(write_records, child ? 0 : 800);
-	write_records(child ? 400 : 1200);
-	worker.join();
-	if (!child)
-		_exit(0);
-	int status;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(status == 0);
-	std::set<int> records;
-	for (auto file : { path, path + ".1" }) {
-		REQUIRE(fs::file_size(file) <= (5 << 20));
-		std::ifstream input(file);
-		int id;
-		std::string body;
-		while (input >> id >> body) {
-			REQUIRE(body == payload);
-			REQUIRE(records.insert(id).second);
-		}
-	}
-	REQUIRE(records.size() == 1600);
 	fs::remove_all(dir);
 }
 

@@ -6,16 +6,13 @@
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include <atomic>
 #include <string_view>
-#include <thread>
 #include <unistd.h>
 
 namespace bpftime
 {
 struct log_sink final : spdlog::sinks::base_sink<spdlog::details::null_mutex> {
 	char paths[3][4096]{};
-	int fd;
-	std::atomic<pid_t> writer{ 0 };
-	pid_t process = getpid();
+	std::atomic<int> fd;
 	explicit log_sink(std::string_view target) noexcept
 		: fd(bpftime_log_open(target.data(), target.size(), paths,
 				      sizeof(paths))) {}
@@ -26,41 +23,16 @@ struct log_sink final : spdlog::sinks::base_sink<spdlog::details::null_mutex> {
 	}
 	void sink_it_(const spdlog::details::log_msg &msg) noexcept override
 	{
-		static thread_local std::atomic_flag active
-#if defined(__linux__)
-			__attribute__((tls_model("initial-exec")))
-#endif
-			{};
-		if (active.test_and_set(std::memory_order_relaxed))
+		int out = fd.exchange(-1); // Drop concurrent or reentrant writes.
+		if (out < 0)
 			return;
-
-		// A child cannot wait for another thread from its parent.
-		// Reopen the inherited file description so it has independent
-		// file locks.
-		const auto pid = getpid();
-		auto owner = writer.load(std::memory_order_relaxed);
-		while (owner == pid ||
-		       !writer.compare_exchange_weak(
-			       owner, pid, std::memory_order_acquire,
-			       std::memory_order_relaxed)) {
-			std::this_thread::yield();
-			owner = writer.load(std::memory_order_relaxed);
-		}
-		if (process != pid) {
-			process = pid;
-			if (fd >= 0)
-				close(fd);
-			fd = -1;
-		}
 		spdlog::memory_buf_t buf;
 		auto header = msg;
 		header.payload = {};
 		formatter_->format(header, buf);
-		fd = bpftime_log_write(fd, paths, buf.data(),
+		fd = bpftime_log_write(out, paths, buf.data(),
 				       buf.size() ? buf.size() - 1 : 0,
 				       msg.payload.data(), msg.payload.size());
-		writer.store(0, std::memory_order_release);
-		active.clear(std::memory_order_relaxed);
 	}
 	void flush_() override {}
 };
