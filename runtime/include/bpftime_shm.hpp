@@ -4,10 +4,6 @@
 #include "bpftime_config.hpp"
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
-#include <boost/interprocess/containers/vector.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -177,8 +173,6 @@ enum class bpf_prog_type {
 	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
 	BPF_PROG_TYPE_NETFILTER,
 };
-
-extern const shm_open_type global_shm_open_type;
 
 // Get the runtime config in the shared memory.
 // The shared memory should be initialized before calling this function.
