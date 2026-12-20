@@ -8,11 +8,12 @@
 #include <vector>
 #if defined(__linux__)
 #include <sched.h>
-#include <unistd.h>
 #endif
+#include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #include <bpftime_runtime_rs.h>
+#include <unistd.h>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -32,7 +33,6 @@ struct test_shm_name : std::string {
 	}
 };
 
-#if defined(__linux__)
 // Number of online processors, with an explicit failure instead of a silent
 // -1 that would otherwise wrap into a huge uint32_t at the call sites.
 static inline uint32_t online_cpu_count()
@@ -45,6 +45,7 @@ static inline uint32_t online_cpu_count()
 	return static_cast<uint32_t>(n);
 }
 
+#if defined(__linux__)
 // CPUs this process is actually allowed to run on. Per-cpu map tests pin
 // themselves to specific CPUs, but a container/cgroup cpuset may expose a
 // host with sparse or reduced affinity while sysconf(_SC_NPROCESSORS_ONLN)
@@ -88,16 +89,6 @@ static inline std::vector<int> allowed_test_cpus()
 	return cpus;
 }
 #else
-static inline uint32_t online_cpu_count()
-{
-	long n = sysconf(_SC_NPROCESSORS_ONLN);
-	if (n < 0)
-		throw std::runtime_error(
-			std::string("sysconf(_SC_NPROCESSORS_ONLN) failed: ") +
-			std::strerror(errno));
-	return static_cast<uint32_t>(n);
-}
-
 static inline std::vector<int> allowed_test_cpus()
 {
 	std::vector<int> cpus;
@@ -119,6 +110,20 @@ struct shm_remove {
 	{
 		boost::interprocess::shared_memory_object::remove(
 			filename.c_str());
+	}
+};
+
+// A create-only managed segment with a unique pid-suffixed name, removed both
+// before construction and on teardown. Replaces per-test name+remover+segment
+// boilerplate; the segment is exposed through the `shm` member.
+struct test_managed_shm {
+	test_shm_name name;
+	shm_remove remover;
+	boost::interprocess::managed_shared_memory shm;
+	test_managed_shm(const char *base, size_t bytes)
+		: name(base), remover(name),
+		  shm(boost::interprocess::create_only, name.c_str(), bytes)
+	{
 	}
 };
 

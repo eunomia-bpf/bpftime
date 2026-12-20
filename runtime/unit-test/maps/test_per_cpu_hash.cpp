@@ -1,6 +1,4 @@
 #include "../common_def.hpp"
-#include <boost/interprocess/creation_tags.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -9,21 +7,18 @@
 #include <handler/map_handler.hpp>
 #include "linux/bpf.h"
 #include <sched.h>
-#include <string>
 #include <unistd.h>
 #include <vector>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 TEST_CASE("LRU per-CPU maps preserve CPU slices and avoid SHM leaks under eviction",
 	  "[maps][lru_percpu]")
 {
-	shm_remove remover("BPFTIME_LRU_PERCPU_TEST_" + std::to_string(getpid()));
-	managed_shared_memory mem(create_only, remover.filename.c_str(), 2 << 20);
+	test_managed_shm mem("BPFTIME_LRU_PERCPU_TEST_", 2 << 20);
 	bpf_map_handler map(0, BPF_MAP_TYPE_LRU_PERCPU_HASH, 4, 3, 2, 0,
-			    "sched_times", mem);
-	REQUIRE(map.map_init(mem) == 0);
+			    "sched_times", mem.shm);
+	REQUIRE(map.map_init(mem.shm) == 0);
 	const size_t ncpu = map.get_userspace_value_size() / 8;
 	REQUIRE(ncpu > 0);
 	std::vector<uint64_t> values(ncpu, 0x010203), out(ncpu);
@@ -49,19 +44,18 @@ TEST_CASE("LRU per-CPU maps preserve CPU slices and avoid SHM leaks under evicti
 					    3) == 0);
 	});
 	REQUIRE(map.map_lookup_and_delete_elem(&hot, out.data(), true) == 0);
-	const size_t free_memory = mem.get_free_memory();
+	const size_t free_memory = mem.shm.get_free_memory();
 	for (uint32_t key = 4; key < 2000; ++key)
 		REQUIRE(map.map_update_elem(&key, values.data(), BPF_ANY, true) == 0);
-	REQUIRE(mem.get_free_memory() == free_memory);
-	map.map_free(mem);
+	REQUIRE(mem.shm.get_free_memory() == free_memory);
+	map.map_free(mem.shm);
 }
 
 TEST_CASE("per-CPU hash lookup_and_delete clamps copy to ncpu when slots > ncpu",
 	  "[maps][per_cpu_hash]")
 {
-	shm_remove remover("BPFTIME_PERCPU_SLOTS_" + std::to_string(getpid()));
-	managed_shared_memory mem(create_only, remover.filename.c_str(), 1 << 20);
-	hash_map_impl map(mem, per_cpu_hash_tag{}, sizeof(uint32_t),
+	test_managed_shm mem("BPFTIME_PERCPU_SLOTS_", 1 << 20);
+	hash_map_impl map(mem.shm, per_cpu_hash_tag{}, sizeof(uint32_t),
 			  sizeof(uint64_t), 16, 4, 8);
 	uint32_t key = 7;
 	uint64_t in[4] = { 11, 22, 33, 44 }, out[5] = { 0, 0, 0, 0, 0xdeadbeefcafeULL };

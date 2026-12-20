@@ -30,21 +30,17 @@ struct bpf_lpm_trie_key {
 
 
 struct lpm_fixture {
-	const std::string shm_name;
-	shm_remove remover;
-	boost::interprocess::managed_shared_memory shm;
+	test_managed_shm seg;
 	bpftime::lpm_trie_storage *trie = nullptr;
 
 	lpm_fixture(size_t value_size)
-		: shm_name("LPMInlineValueTestShm-" + std::to_string(getpid()) +
-			   "-" + std::to_string(value_size)),
-		  remover(std::string(shm_name)),
-		  shm(boost::interprocess::create_only, shm_name.c_str(),
-		      4 * 1024 * 1024)
+		: seg(("LPMInlineValueTestShm-" + std::to_string(value_size))
+			       .c_str(),
+		       4 * 1024 * 1024)
 	{
-		trie = shm.construct<bpftime::lpm_trie_storage>(
+		trie = seg.shm.construct<bpftime::lpm_trie_storage>(
 			"LPMInlineValueInstance")(
-			bpftime::shm_init_ctx(shm), sizeof(bpf_lpm_trie_key) + 4,
+			bpftime::shm_init_ctx(seg.shm), sizeof(bpf_lpm_trie_key) + 4,
 			value_size, 64);
 		REQUIRE(trie != nullptr);
 	}
