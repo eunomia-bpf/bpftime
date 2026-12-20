@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: MIT
  *
- * Copyright (c) 2026, bpftime contributors
+ * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
 #include "catch2/catch_test_macros.hpp"
-#include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpftime_handler.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_safe.hpp"
 #include "robust_shm_mutex.hpp"
+#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
 #include "../common_def.hpp"
 #include "linux/bpf.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -23,8 +25,6 @@
 #include <unistd.h>
 #include <array>
 #include <vector>
-
-using bpftime::lpm_trie_map_impl;
 
 namespace
 {
@@ -45,10 +45,11 @@ bool one_of(const void *v, const std::vector<uint32_t> &allowed)
 	uint32_t got;
 	std::memcpy(&got, v, sizeof(got));
 	for (uint32_t a : allowed)
-		if (got == a)
+		if (a == got)
 			return true;
 	return false;
 }
+
 } // namespace
 
 TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
@@ -60,12 +61,13 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 		boost::interprocess::create_only, name.c_str(), 4 << 20);
 	// 1024 entries: the 2048-node pool keeps about 2000 freed nodes queued,
 	// so a node is recycled at least about 1000 writes after its free.
-	auto *trie = shm.construct<lpm_trie_map_impl>("lpm")(
-		shm, sizeof(ipv4_key), sizeof(uint32_t), 1024);
+	auto *trie = shm.construct<bpftime::lpm_trie_storage>("lpm")(
+		bpftime::shm_init_ctx(shm), sizeof(ipv4_key), sizeof(uint32_t),
+		1024);
 	REQUIRE(trie != nullptr);
 
 	auto put = [&](ipv4_key k, uint32_t v) {
-		return trie->elem_update(&k, &v, BPF_ANY);
+		return lpm_update(trie, &k, &v, BPF_ANY);
 	};
 	REQUIRE(put(k4(10, 0, 0, 0, 8), 8) == 0);
 	REQUIRE(put(k4(10, 1, 0, 0, 16), 16) == 0);
@@ -97,7 +99,7 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 			while (!stop.load(std::memory_order_relaxed)) {
 				for (const probe &p : probes) {
 					const auto t0 = std::chrono::steady_clock::now();
-					const void *v = trie->elem_lookup(&p.key);
+					const void *v = lpm_lookup(trie, &p.key);
 					if (v == nullptr) {
 						nulls.fetch_add(1);
 						continue;
@@ -125,7 +127,7 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 				write_errors.fetch_add(1);
 		for (size_t i = 0; i < churn.size(); ++i) {
 			auto k = churn[round % 2 ? i : churn.size() - 1 - i].first;
-			if (trie->elem_delete(&k) != 0)
+			if (lpm_delete(trie, &k) != 0)
 				write_errors.fetch_add(1);
 		}
 	}
@@ -141,8 +143,8 @@ TEST_CASE("LPM trie lookups never fail while a writer inserts and deletes",
 	REQUIRE(nulls.load() == 0);
 	REQUIRE(wrong.load() == 0);
 	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before);
-	REQUIRE(trie->get_current_entries() == 2);
-	REQUIRE(one_of(trie->elem_lookup(&probes[0].key), { 16 }));
+	REQUIRE(lpm_entries(trie) == 2);
+	REQUIRE(one_of(lpm_lookup(trie, &probes[0].key), { 16 }));
 	shm.destroy_ptr(trie);
 }
 
@@ -157,12 +159,12 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
 	constexpr unsigned MAX = 8;
-	auto *trie = shm.construct<lpm_trie_map_impl>("lpm")(
-		shm, sizeof(ipv4_key), val_sz, MAX);
+	auto *trie = shm.construct<bpftime::lpm_trie_storage>("lpm")(
+		bpftime::shm_init_ctx(shm), sizeof(ipv4_key), val_sz, MAX);
 	REQUIRE(trie != nullptr);
 	std::vector<uint8_t> good(val_sz, 0x5a);
 	auto base = k4(10, 0, 0, 0, 8);
-	REQUIRE(trie->elem_update(&base, good.data(), BPF_ANY) == 0);
+	REQUIRE(lpm_update(trie, &base, good.data(), BPF_ANY) == 0);
 
 	// The child dies with SIGSEGV while copying the value of a new key,
 	// holding the write lock, after taking a node but before linking it.
@@ -177,7 +179,7 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 			     PROT_NONE) != 0)
 			_exit(2);
 		auto k = k4(10, 1, 0, 0, 16);
-		(void)trie->elem_update(&k, p, BPF_ANY);
+		(void)lpm_update(trie, &k, p, BPF_ANY);
 		_exit(0);
 	}
 	int status = 0;
@@ -188,27 +190,27 @@ TEST_CASE("LPM trie stays usable after a writer dies mid-update",
 	// helper (try_lock) path writes at once.
 	auto k16 = k4(10, 1, 0, 0, 16);
 	auto probe = k4(10, 1, 2, 3, 32);
-	REQUIRE(trie->get_current_entries() == 1);
-	REQUIRE(trie->elem_lookup(&k16) != nullptr); // falls back to the /8
-	REQUIRE(trie->elem_update(&k16, good.data(), BPF_ANY, false) == 0);
-	REQUIRE(trie->elem_lookup(&probe) != nullptr);
-	REQUIRE(trie->elem_delete(&k16, false) == 0);
-	REQUIRE(trie->elem_delete(&base, true) == 0);
-	REQUIRE(trie->get_current_entries() == 0);
+	REQUIRE(lpm_entries(trie) == 1);
+	REQUIRE(lpm_lookup(trie, &k16) != nullptr); // falls back to the /8
+	REQUIRE(lpm_update(trie, &k16, good.data(), BPF_ANY, false) == 0);
+	REQUIRE(lpm_lookup(trie, &probe) != nullptr);
+	REQUIRE(lpm_delete(trie, &k16, false) == 0);
+	REQUIRE(lpm_delete(trie, &base, true) == 0);
+	REQUIRE(lpm_entries(trie) == 0);
 
 	// The one node the dead writer took is leaked. MAX host routes need
 	// 2 * MAX - 1 nodes, which the remaining pool still holds.
 	for (uint8_t i = 0; i < MAX; ++i) {
 		auto k = k4(10, 2, 0, i, 32);
-		REQUIRE(trie->elem_update(&k, good.data(), BPF_NOEXIST) == 0);
+		REQUIRE(lpm_update(trie, &k, good.data(), BPF_NOEXIST) == 0);
 	}
 	auto extra = k4(10, 3, 0, 0, 32);
 	errno = EDOM;
-	REQUIRE(trie->elem_update(&extra, good.data(), BPF_ANY) == -ENOSPC);
+	REQUIRE(lpm_update(trie, &extra, good.data(), BPF_ANY) == -ENOSPC);
 	REQUIRE(errno == EDOM);
 	for (uint8_t i = 0; i < MAX; ++i) {
 		auto k = k4(10, 2, 0, i, 32);
-		REQUIRE(trie->elem_lookup(&k) != nullptr);
+		REQUIRE(lpm_lookup(trie, &k) != nullptr);
 	}
 	shm.destroy_ptr(trie);
 }
@@ -286,7 +288,7 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 	for (uint32_t width : widths) {
 		const uint32_t key_size = sizeof(uint32_t) + width;
 		const uint32_t max_bits = width * 8;
-		auto *trie = shm.construct<lpm_trie_map_impl>(
+		auto *trie = shm.construct<bpftime::lpm_trie_storage>(
 			("trie_" + std::to_string(width)).c_str())(
 			bpftime::shm_init_ctx(shm), key_size, sizeof(uint32_t),
 			max_bits + 8);
@@ -306,8 +308,8 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 		// Insert /0 default route with non-zero trailing host bits.
 		uint32_t default_val = 100000 + width;
 		auto k0 = make_key(0, 0xaa);
-		REQUIRE(trie->elem_update(k0.data(), &default_val, BPF_NOEXIST,
-					  true) == 0);
+		REQUIRE(lpm_update(trie, k0.data(), &default_val, BPF_NOEXIST,
+				   true) == 0);
 
 		// Insert a chain of prefixes across every byte/word boundary
 		// with non-zero trailing host bits after each prefixlen.
@@ -325,8 +327,8 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 			for (uint32_t bit = plen; bit < max_bits; ++bit)
 				flip_bit(k, bit);
 			uint32_t val = plen;
-			REQUIRE(trie->elem_update(k.data(), &val, BPF_NOEXIST,
-						  true) == 0);
+			REQUIRE(lpm_update(trie, k.data(), &val, BPF_NOEXIST,
+					   true) == 0);
 		}
 
 		// Flip each bit position in a full-length probe and verify
@@ -338,7 +340,7 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 			for (uint32_t plen : plens)
 				if (plen <= flip)
 					expected = plen;
-			const void *res = trie->elem_lookup(probe.data());
+			const void *res = lpm_lookup(trie, probe.data());
 			REQUIRE(res != nullptr);
 			uint32_t got = 0;
 			std::memcpy(&got, res, sizeof(got));
@@ -347,7 +349,7 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 
 		// Exact full-length probe matches max_bits.
 		auto exact = make_key(max_bits, 0x55);
-		const void *res = trie->elem_lookup(exact.data());
+		const void *res = lpm_lookup(trie, exact.data());
 		REQUIRE(res != nullptr);
 		uint32_t got = 0;
 		std::memcpy(&got, res, sizeof(got));
@@ -355,10 +357,10 @@ TEST_CASE("LPM trie word-wise matching across key widths and bit boundaries",
 
 		// Verify map_get_next_key reads back stored prefix bytes cleanly.
 		std::vector<uint8_t> first_key(key_size, 0);
-		REQUIRE(trie->map_get_next_key(nullptr, first_key.data()) == 0);
-		uint32_t first_plen = 0;
-		std::memcpy(&first_plen, first_key.data(), sizeof(first_plen));
-		REQUIRE(first_plen <= max_bits);
+		REQUIRE(bpftime_runtime_rs_lpm_next_key(
+				trie->pool.data(), nullptr,
+				first_key.data()) == 0);
+		REQUIRE(std::memcmp(first_key.data(), k0.data(), key_size) == 0);
 
 		shm.destroy_ptr(trie);
 	}
@@ -389,15 +391,15 @@ TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 		return k;
 	};
 
-	auto *trie = shm.construct<lpm_trie_map_impl>("trie12")(
+	auto *trie = shm.construct<bpftime::lpm_trie_storage>("trie12")(
 		bpftime::shm_init_ctx(shm), sizeof(key12), sizeof(uint32_t),
 		512);
 	const auto base = make12(42, 0x00007f0000000000ULL, 48);
 	const auto sub = make12(42, 0x00007f0012340000ULL, 80);
 	const auto probe = make12(42, 0x00007f0012340567ULL, 96);
 	uint32_t v_base = 1, v_sub = 2;
-	REQUIRE(trie->elem_update(&base, &v_base, BPF_ANY, true) == 0);
-	REQUIRE(trie->elem_update(&sub, &v_sub, BPF_ANY, true) == 0);
+	REQUIRE(lpm_update(trie, &base, &v_base, BPF_ANY, true) == 0);
+	REQUIRE(lpm_update(trie, &sub, &v_sub, BPF_ANY, true) == 0);
 
 	std::atomic<bool> stop{ false };
 	std::atomic<uint64_t> bad{ 0 };
@@ -408,9 +410,9 @@ TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 				99, 0x00007e0000000000ULL + (uint64_t(seq % 64) << 16),
 				80);
 			uint32_t val = seq + 10;
-			trie->elem_update(&dyn, &val, BPF_ANY, true);
-			trie->elem_delete(&dyn, true);
-			trie->elem_update(&sub, &v_sub, BPF_EXIST, true);
+			lpm_update(trie, &dyn, &val, BPF_ANY, true);
+			lpm_delete(trie, &dyn, true);
+			lpm_update(trie, &sub, &v_sub, BPF_EXIST, true);
 			++seq;
 		}
 	});
@@ -419,11 +421,11 @@ TEST_CASE("LPM trie 12-byte keys stay race-free under concurrent churn",
 		readers.emplace_back([&]() {
 			key12 next{};
 			for (int i = 0; i < 40000; ++i) {
-				if (!one_of(trie->elem_lookup(&probe), { 1, 2 }))
+				if (!one_of(lpm_lookup(trie, &probe), { 1, 2 }))
 					bad.fetch_add(1);
 				if ((i & 255) == 0) {
-					int rc = trie->map_get_next_key(nullptr,
-									&next);
+					int rc = bpftime_runtime_rs_lpm_next_key(
+						trie->pool.data(), nullptr, &next);
 					if (rc == 0 && next.prefixlen > 96)
 						bad.fetch_add(1);
 				}
