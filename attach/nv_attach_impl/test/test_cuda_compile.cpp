@@ -78,7 +78,7 @@ TEST_CASE("Test cuda compile")
 		bpftime_helper_info{ .index = 1,
 				     .name = "bpf_map_lookup",
 				     .fn = &placeholder_helper });
-	prog.bpftime_prog_load(true);
+	REQUIRE(prog.bpftime_prog_load(true) == 0);
 }
 
 TEST_CASE("CUDA watcher stops before shared-memory teardown")

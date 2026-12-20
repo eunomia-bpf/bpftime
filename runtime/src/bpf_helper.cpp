@@ -31,6 +31,10 @@ constexpr auto steady_id = CLOCK_MONOTONIC, coarse_id = CLOCK_MONOTONIC_COARSE;
 #include <cstdlib>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <sched.h>
+#include <fcntl.h>
+#include <chrono>
 #include "bpftime_shm.hpp"
 #include "bpftime_internal.h"
 #include <vector>
@@ -238,6 +242,41 @@ extern const int bpftime_identity_atfork_status = pthread_atfork(
 #endif
 #endif
 	});
+
+// Use the target ABI's flags (notably O_NOFOLLOW on ARM) and stat layout.
+int bpftime_host_open_log(const char *path) noexcept
+{
+	return open(path,
+		    O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK |
+			    O_NOFOLLOW,
+		    0666);
+}
+
+void bpftime_host_unlock_log(int fd) noexcept
+{
+	flock(fd, LOCK_UN);
+}
+
+// A writer that waited across a rename must reopen the current segment.
+int64_t bpftime_host_lock_log(int fd, const char *path) noexcept
+{
+	using namespace std::chrono;
+	const auto deadline = steady_clock::now() + milliseconds(50);
+	while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		if ((errno != EWOULDBLOCK && errno != EINTR) ||
+		    steady_clock::now() >= deadline)
+			return -1;
+		sched_yield();
+	}
+	struct stat file {};
+	struct stat current {};
+	if (fstat(fd, &file) || stat(path, &current) ||
+	    file.st_dev != current.st_dev || file.st_ino != current.st_ino) {
+		bpftime_host_unlock_log(fd);
+		return -2;
+	}
+	return file.st_size;
+}
 
 #if __linux__
 // Keep platform stat layouts out of the generated ABI. Only the PID

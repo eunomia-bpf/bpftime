@@ -248,17 +248,13 @@ void nv_create_map_basic_info(int filled_size,
 	// disabled with null buffers.
 	std::vector<attach::MapBasicInfo> info(filled_size);
 	const auto &manager = *shm_holder.global_shared_memory.get_manager();
-	for (size_t i = 0; i < manager.size(); i++) {
+	// Standalone descriptors above the device table must not invalidate
+	// the maps that the trampoline can address.
+	for (size_t i = 0; i < manager.size() && i < info.size(); i++) {
 		const auto *map =
 			std::get_if<bpf_map_handler>(&manager.get_handler(i));
 		if (!map)
 			continue;
-		if (i >= info.size()) {
-			SPDLOG_ERROR("Too large map fd: {}, max to be {}", i,
-				     info.size());
-			out->clear();
-			return;
-		}
 		void *buffer = device_buffer_of(*map);
 		if (is_gpu_map_type(map->type) && !buffer) {
 			SPDLOG_ERROR(

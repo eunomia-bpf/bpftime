@@ -173,6 +173,10 @@ jobs:
         run: |
           dnf install -y lcov openssl-devel curl
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test runtime and attach crates
+        run: |
+          cargo test --manifest-path runtime/Cargo.toml --offline
+          cargo test --manifest-path attach/Cargo.toml --offline
 
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
