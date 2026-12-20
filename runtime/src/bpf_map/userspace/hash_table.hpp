@@ -7,6 +7,7 @@
 namespace bpftime {
 class bpftime_hasher {
     public:
+	static size_t next_prime(size_t n) { return bpftime_rs_hash_next_prime(n); }
 	static inline size_t next_pow2(size_t n) noexcept { return bpftime_rs_hash_next_pow2(n); }
 	static inline size_t hash_func(const void *key,
 				       size_t key_size) noexcept { return static_cast<size_t>(
@@ -75,16 +76,13 @@ template <bool Lru> class basic_hash_table {
 	long upsert(const void *key, const void *value, uint64_t flags,
 		    bool blocking, size_t slice_offset, size_t slice_size)
 	{
-		if constexpr (!Lru)
-			return locked_upsert(key, value, flags, blocking,
-					    slice_offset, slice_size);
 		// Release the inserter stripe before acquiring an eviction
 		// stripe; the Rust core picks the victim and its stripe.
 		for (unsigned attempt = 0;; ++attempt) {
 			long result = locked_upsert(key, value, flags,
 						    blocking, slice_offset,
 						    slice_size);
-			if (result != -E2BIG)
+			if (!Lru || result != -E2BIG)
 				return result;
 			if (!blocking && attempt == 3)
 				return -ENOMEM;

@@ -1,4 +1,5 @@
-// fetch_update supports the stable toolchains used by downstream builders.
+//! Fixed-slot chains: callers hold the bucket stripe for writes.
+//! Geometry is immutable; mutable control uses atomics and shared bytes use raw pointers.
 #![allow(deprecated)]
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -519,4 +520,22 @@ pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
         i += 1;
     }
     -ENOENT as i32
+}
+
+#[no_mangle]
+pub extern "C" fn bpftime_rs_hash_next_prime(mut n: usize) -> usize {
+    n = n.max(2);
+    loop {
+        let mut d = 2;
+        while d <= n / d && n % d != 0 {
+            d += 1;
+        }
+        if d > n / d {
+            return n;
+        }
+        let Some(next) = n.checked_add(1) else {
+            return n;
+        };
+        n = next;
+    }
 }

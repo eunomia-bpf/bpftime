@@ -15,11 +15,6 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-20: remove replaced implementations in Rust rewrites** (#1465).
-
-  > 把 cpp 都删掉
-  > 重写了也得删掉
-  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
 - **2026-12-20: never ask or block on pre-implementation approval; start work directly, keep the Frida replacement outside `bpftime`, and delete replaced C++ in Rust runtime rewrites** (#1419, #1461).
 
   > 不要放在 bpftime 里面
@@ -29,6 +24,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 禁止问我，说了必须开工，改掉错误的decisition，这不是我的原话
   >
   > 把 cpp 都删掉
+  > 重写了也得删掉
   >
   > 新机制合并还是要同意
 

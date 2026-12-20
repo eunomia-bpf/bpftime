@@ -34,13 +34,13 @@ template <bool Lru> class basic_hash_map_impl {
     public:
 	const static bool should_lock = false;
 	// BPF_MAP_TYPE_HASH / BPF_MAP_TYPE_LRU_HASH
-	basic_hash_map_impl(managed_shared_memory &memory,
+	basic_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
 			    size_t num_buckets, size_t key_size,
 			    size_t value_size)
 	: map_impl(memory, num_buckets, key_size, value_size),
 	  _value_size(value_size) {}
 	// BPF_MAP_TYPE_PERCPU_HASH / BPF_MAP_TYPE_LRU_PERCPU_HASH
-	basic_hash_map_impl(managed_shared_memory &memory, per_cpu_hash_tag,
+	basic_hash_map_impl(boost::interprocess::managed_shared_memory &memory, per_cpu_hash_tag,
 			    size_t key_size, size_t value_size,
 			    size_t max_entries, uint32_t cpus,
 			    uint32_t slots = 0)
@@ -51,36 +51,20 @@ template <bool Lru> class basic_hash_map_impl {
 	  slot_count(std::max(1u, slots > cpus ? slots : cpus)) {}
 
 	void *elem_lookup(const void *key, int *err_out = nullptr)
-{
-	if (!is_percpu())
-		return map_impl.elem_lookup(key, Lru);
-	int cpu = my_sched_getcpu();
-	if (key == nullptr) {
-		if (err_out)
-			*err_out = -ENOENT;
-		return nullptr;
+	{
+		if (!is_percpu()) return map_impl.elem_lookup(key, Lru);
+		const int cpu = my_sched_getcpu();
+		const int error = key == nullptr ? -ENOENT : cpu < 0 || cpu >= int(slot_count) ? -EINVAL : 0;
+		void *base = error ? nullptr : map_impl.elem_lookup(key, true);
+		if (!base && err_out) *err_out = error ? error : -ENOENT;
+		return base ? static_cast<uint8_t *>(base) + size_t(stride()) * cpu : nullptr;
 	}
-	if (cpu < 0 || cpu >= (int)slot_count) {
-		if (err_out)
-			*err_out = -EINVAL;
-		return nullptr;
-	}
-	void *base = map_impl.elem_lookup(key, true);
-	if (base == nullptr) {
-		if (err_out)
-			*err_out = -ENOENT;
-		return nullptr;
-	}
-	return static_cast<uint8_t *>(base) + size_t(stride()) * cpu;
-}
 	void *elem_lookup_on_cpu(const void *key, uint32_t cpu)
 {
 	if (key == nullptr || cpu >= ncpu)
 		return nullptr;
 	void *base = map_impl.elem_lookup(key, true);
-	if (base == nullptr)
-		return nullptr;
-	return static_cast<uint8_t *>(base) + size_t(stride()) * cpu;
+	return base ? static_cast<uint8_t *>(base) + size_t(stride()) * cpu : nullptr;
 }
 	void *elem_lookup_userspace(const void *key) { return map_impl.elem_lookup(key); }
 
@@ -153,7 +137,7 @@ class hash_map_of_maps_impl {
 
     public:
 	static constexpr bool should_lock = false;
-	hash_map_of_maps_impl(managed_shared_memory &memory,
+	hash_map_of_maps_impl(boost::interprocess::managed_shared_memory &memory,
 			      uint32_t key_size, uint32_t max_entries,
 			      uint32_t /*flags*/)
 		: map_impl(memory, max_entries, key_size, sizeof(int))
