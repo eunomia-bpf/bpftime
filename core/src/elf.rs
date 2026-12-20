@@ -47,7 +47,7 @@ impl Image<'_> {
         let (mut rela, mut relasz, mut jmp, mut jmpsz) = (0, 0usize, 0, 0usize);
         let (mut hash, mut gnu) = (0, 0);
         let (mut terminated, mut pltrel) = (false, 7);
-        for d in dynamic.chunks_exact(16).take(4096) {
+        for d in dynamic.as_chunks::<16>().0.iter().take(4096) {
             let v = u64at(d, 8)?;
             match u64at(d, 0)? {
                 0 => {
@@ -93,7 +93,7 @@ impl Image<'_> {
             if size % 24 != 0 || size > 24 * 1048576 {
                 return Err(Error::Capacity);
             }
-            for r in self.read(address, size)?.chunks_exact(24) {
+            for r in self.read(address, size)?.as_chunks::<24>().0 {
                 let info = u64at(r, 8)?;
                 let kind = info as u32;
                 if !matches!((self.machine, kind), (62, 6 | 7) | (183, 1025 | 1026)) {

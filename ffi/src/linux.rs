@@ -105,7 +105,9 @@ pub fn region(line: &[u8]) -> Option<(usize, usize, usize)> {
     Some((
         a,
         b,
-        usize::from(p[0] == b'r') | usize::from(p[1] == b'w') * 2 | usize::from(p[2] == b'x') * 4,
+        usize::from(p[0] == b'r')
+            | (usize::from(p[1] == b'w') * 2)
+            | (usize::from(p[2] == b'x') * 4),
     ))
 }
 pub unsafe fn near(lines: &[u8], target: usize, page: usize) -> Result<usize, i32> {

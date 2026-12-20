@@ -227,9 +227,7 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
         if mode == 2 {
             disp = 4;
         }
-        for _ in 0..disp {
-            byte(b, &mut p)?;
-        }
+        p += disp;
     }
     if matches!(
         i.relative,
@@ -242,8 +240,12 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
         i.displacement = p;
         i.width = imm;
     }
-    for _ in 0..imm {
-        byte(b, &mut p)?;
+    p += imm;
+    if p > 15 {
+        return Err(Error::Unsupported);
+    }
+    if p > b.len() {
+        return Err(Error::Invalid);
     }
     i.len = p;
     Ok(i)

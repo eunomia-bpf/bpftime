@@ -371,7 +371,7 @@ unsafe fn aux_value(key: usize) -> Result<usize, i32> {
     if r < 0 {
         return Err(r as i32);
     }
-    for pair in data.get(..r as usize / 8).ok_or(-28)?.chunks_exact(2) {
+    for pair in data.get(..r as usize / 8).ok_or(-28)?.as_chunks::<2>().0 {
         if pair[0] == key {
             return Ok(pair[1]);
         }
@@ -809,7 +809,8 @@ pub unsafe extern "C" fn ih_pointer_replace(
     expected: *mut c_void,
     replacement: *mut c_void,
 ) -> i32 {
-    if slot.is_null() || slot as usize % core::mem::align_of::<AtomicPtr<c_void>>() != 0 {
+    if slot.is_null() || !(slot as usize).is_multiple_of(core::mem::align_of::<AtomicPtr<c_void>>())
+    {
         return -22;
     }
     let mut maps = [0u8; 65536];
