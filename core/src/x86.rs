@@ -46,6 +46,7 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
     }
     let mut map = 0;
     let mut vector = false;
+    let mut broadcast = false;
     match op {
         0x0f => {
             map = 1;
@@ -77,6 +78,7 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
                 return Err(Error::Unsupported);
             }
             map = m & 7;
+            broadcast = w == 0x7d && v & 0x10 == 0;
             rexw = w & 128 != 0;
             vector = true;
             op = byte(b, &mut p)?;
@@ -178,7 +180,8 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
         } else {
             matches!(op,0x08..=0x0f | 0x14..=0x17 | 0x20..=0x22 | 0x40..=0x42 | 0x44 | 0x60..=0x63 | 0xcc | 0xdf)
         };
-        if !known {
+        // EVEX.66.0F38.W0 7A broadcasts a byte from a general register.
+        if !(known || (broadcast && map == 2 && op == 0x7a)) {
             return Err(Error::Unsupported);
         }
         modrm = true;
@@ -188,6 +191,9 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
     }
     if modrm {
         let m = byte(b, &mut p)?;
+        if map == 2 && op == 0x7a && m < 0xc0 {
+            return Err(Error::Unsupported);
+        }
         if map == 0 {
             if op == 0x8f && m & 0x38 != 0 {
                 return Err(Error::Unsupported);
