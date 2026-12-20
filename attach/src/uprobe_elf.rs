@@ -1,5 +1,5 @@
-use std::ffi::{c_char, c_void, CStr};
-use std::fs;
+use std::ffi::{c_char, c_void, CStr, CString, OsStr};
+use std::{fs, os::unix::ffi::OsStrExt, path::Path};
 use crate::proc_maps::{path_matches, target_path};
 #[cfg(target_os = "linux")] #[repr(C)]
 struct Phdr { p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_paddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64 }
@@ -11,12 +11,12 @@ struct ModuleInfo { name: *const c_char, bias: usize, phdr: *const Phdr, phnum: 
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
 }
-#[cfg(target_os = "linux")] fn cpath(p: *const c_char) -> String {
-    if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
+#[cfg(target_os = "linux")] fn cbytes(p: *const c_char) -> Vec<u8> {
+    if p.is_null() { Vec::new() } else { unsafe { CStr::from_ptr(p) }.to_bytes().to_vec() }
 }
-#[cfg(target_os = "linux")] fn module_path(info: &ModuleInfo) -> String {
-    let path = cpath(info.name);
-    if path.is_empty() { target_path("") } else { path }
+#[cfg(target_os = "linux")] fn module_path(info: &ModuleInfo) -> Vec<u8> {
+    let path = cbytes(info.name);
+    if path.is_empty() { target_path(b"") } else { path }
 }
 #[cfg(target_os = "linux")] fn module_base(info: &ModuleInfo) -> usize {
     let (mut base, mut found) = (info.bias, false);
@@ -30,19 +30,19 @@ struct ModuleInfo { name: *const c_char, bias: usize, phdr: *const Phdr, phnum: 
     }
     base
 }
-#[cfg(target_os = "linux")] struct BaseQuery { wanted: String, first: bool, base: *mut c_void }
+#[cfg(target_os = "linux")] struct BaseQuery<'a> { wanted: &'a [u8], first: bool, base: *mut c_void }
 #[cfg(target_os = "linux")] unsafe extern "C" fn base_cb(info: *mut ModuleInfo, _: usize, data: *mut c_void) -> i32 {
-    let q = &mut *(data as *mut BaseQuery);
+    let q = &mut *(data as *mut BaseQuery<'_>);
     let path = module_path(&*info);
-    if (q.first && q.wanted.is_empty()) || (!q.wanted.is_empty() && path_matches(&path, &q.wanted)) {
+    if (q.first && q.wanted.is_empty()) || (!q.wanted.is_empty() && path_matches(&path, q.wanted)) {
         q.base = module_base(&*info) as *mut c_void;
         return 1;
     }
     q.first = false;
     0
 }
-#[cfg(target_os = "linux")] pub fn base_addr(name: &str) -> *mut c_void {
-    let mut q = BaseQuery { wanted: name.to_owned(), first: true, base: std::ptr::null_mut() };
+#[cfg(target_os = "linux")] pub fn base_addr(name: &[u8]) -> *mut c_void {
+    let mut q = BaseQuery { wanted: name, first: true, base: std::ptr::null_mut() };
     unsafe { dl_iterate_phdr(base_cb, &mut q as *mut _ as *mut c_void); }
     q.base
 }
@@ -55,9 +55,9 @@ fn sym_name(strtab: &[u8], offset: u32) -> Option<&[u8]> {
     Some(&rest[..rest.iter().position(|b| *b == 0)?])
 }
 // Validate every section, string offset and symbol range before dereferencing.
-fn elf_symbol(path: &str, name: &[u8], bias: usize) -> Option<*mut c_void> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.get(..6)? != b"\x7fELF\x02\x01\x01" { return None; }
+fn elf_symbol(path: &[u8], name: &[u8], bias: usize) -> Option<*mut c_void> {
+    let bytes = fs::read(Path::new(OsStr::from_bytes(path))).ok()?;
+    if bytes.get(..7)? != b"\x7fELF\x02\x01\x01" { return None; }
     let u16at = |off| bytes.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u64at = |off| bytes.get(off..off + 8).and_then(|b| b.try_into().ok().map(u64::from_le_bytes));
     let shoff = u64at(0x28)?;
@@ -83,26 +83,26 @@ fn elf_symbol(path: &str, name: &[u8], bias: usize) -> Option<*mut c_void> {
     }
     None
 }
-#[cfg(target_os = "linux")] struct FindQuery { name: Vec<u8>, result: *mut c_void }
+#[cfg(target_os = "linux")] struct FindQuery<'a> { name: &'a [u8], result: *mut c_void }
 #[cfg(target_os = "linux")] unsafe extern "C" fn find_cb(info: *mut ModuleInfo, _: usize, data: *mut c_void) -> i32 {
-    let q = &mut *(data as *mut FindQuery);
+    let q = &mut *(data as *mut FindQuery<'_>);
     let path = module_path(&*info);
-    if !path.is_empty() { if let Some(p) = elf_symbol(&path, &q.name, (*info).bias) { q.result = p; return 1; } }
+    if !path.is_empty() { if let Some(p) = elf_symbol(&path, q.name, (*info).bias) { q.result = p; return 1; } }
     0
 }
-#[cfg(target_os = "linux")] pub fn function_by_name(name: &str) -> *mut c_void {
-    if let Ok(cname) = std::ffi::CString::new(name) {
+#[cfg(target_os = "linux")] pub fn function_by_name(name: &[u8]) -> *mut c_void {
+    if let Ok(cname) = CString::new(name) {
         let p = unsafe { dlsym(std::ptr::null_mut(), cname.as_ptr()) };
         if !p.is_null() { return p; }
     }
-    let mut q = FindQuery { name: name.as_bytes().to_vec(), result: std::ptr::null_mut() };
+    let mut q = FindQuery { name, result: std::ptr::null_mut() };
     unsafe { dl_iterate_phdr(find_cb, &mut q as *mut _ as *mut c_void); }
     q.result
 }
-#[cfg(target_os = "linux")] pub fn export(module: &str, symbol: &str) -> *mut c_void {
-    let Ok(symbol) = std::ffi::CString::new(symbol) else { return std::ptr::null_mut() };
+#[cfg(target_os = "linux")] pub fn export(module: &[u8], symbol: &[u8]) -> *mut c_void {
+    let Ok(symbol) = CString::new(symbol) else { return std::ptr::null_mut() };
     if module.is_empty() { return unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr()) }; }
-    let Ok(module) = std::ffi::CString::new(module) else { return std::ptr::null_mut() };
+    let Ok(module) = CString::new(module) else { return std::ptr::null_mut() };
     unsafe {
         let handle = dlopen(module.as_ptr(), 6); // RTLD_LAZY | RTLD_NOLOAD
         if handle.is_null() { return std::ptr::null_mut(); }
@@ -111,13 +111,13 @@ fn elf_symbol(path: &str, name: &[u8], bias: usize) -> Option<*mut c_void> {
         result
     }
 }
-#[cfg(not(target_os = "linux"))] pub fn base_addr(_: &str) -> *mut c_void { std::ptr::null_mut() }
-#[cfg(not(target_os = "linux"))] pub fn function_by_name(_: &str) -> *mut c_void { std::ptr::null_mut() }
-#[cfg(not(target_os = "linux"))] pub fn export(_: &str, _: &str) -> *mut c_void { std::ptr::null_mut() }
-pub fn offset_addr(name: &str, offset: u64) -> *mut c_void {
+#[cfg(not(target_os = "linux"))] pub fn base_addr(_: &[u8]) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(not(target_os = "linux"))] pub fn function_by_name(_: &[u8]) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(not(target_os = "linux"))] pub fn export(_: &[u8], _: &[u8]) -> *mut c_void { std::ptr::null_mut() }
+pub fn offset_addr(name: &[u8], offset: u64) -> *mut c_void {
     let target = target_path(name);
     if let Some(addr) = crate::proc_maps::exec_vma(&target, offset) { return addr as *mut c_void; }
-    let resolved = if name.is_empty() || path_matches(&target, &target_path("")) { "" } else { name };
+    let resolved = if name.is_empty() || path_matches(&target, &target_path(b"")) { b"".as_slice() } else { name };
     let base = base_addr(resolved) as u64;
     if base == 0 || offset > u64::MAX - base { return std::ptr::null_mut(); }
     let address = base + offset;
