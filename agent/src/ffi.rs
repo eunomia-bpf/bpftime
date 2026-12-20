@@ -30,4 +30,3 @@ extern "C" {
 pub const RTLD_NEXT: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 pub const RTLD_NOW: i32 = 2;
 pub const RTLD_NOLOAD: i32 = 4;
-
