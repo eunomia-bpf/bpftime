@@ -1142,6 +1142,12 @@ int trap_attach_impl::attach_at(void *func_addr, uprobe_attach_entry_callback &&
 		type = from_cb_idx_to_attach_type((int)variant->index());
 	else
 		type = args->attach_type;
+#if defined(__x86_64__)
+	// C3 runs natively from the slot, including the shadow-stack operation.
+	// Never hijack the return address or emulate a return on this backend.
+	if (type != ATTACH_UPROBE)
+		return -EOPNOTSUPP;
+#endif
 	int id = allocate_id();
 	int res = trap_engine::get().attach(this, id, (uintptr_t)func_addr,
 					    std::move(cb), type);

@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: implement native exact-C3 sites in the existing trap module** (#1083; successor to closed #1095).
+
+  > the native exact-C3 Ready PR and the direct consumer-ring Ready PR
+
+  Context: the operator requested concrete successors after closing the proposal drafts. The direct consumer-ring change already landed in #1272. The x86-64 module accepts ordinary uprobes only at a single-byte C3, executing RET natively from the existing out-of-line slot. Return-address hijacking and overrides stay rejected; automatic Frida fallback and expanded signal helper admission are separate changes. No lock, shared-memory layout or callback allocation is added.
+
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
   > rust 重写也不应该膨胀吧

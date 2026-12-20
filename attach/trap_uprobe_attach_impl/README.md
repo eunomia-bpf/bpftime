@@ -167,3 +167,23 @@ case, allocator/TLS safety cases, and late injection test. It rejects
 non-riscv64 and qemu-user execution. Because a full-system riscv64 virtual
 machine also reports `riscv64`, attach separate operator provenance when the
 result is intended to demonstrate physical-hardware execution.
+
+## x86-64 exact return sites
+
+On Linux x86-64, configure the existing `BPFTIME_ENABLE_TRAP_UPROBE=ON`
+option to build the native trap module alongside Frida. It accepts only a
+single-byte `C3` site as an ordinary uprobe. INT3 captures the interrupted
+registers; the original RET executes natively from the retained executable
+slot, including its hardware shadow-stack operation. Return probes and
+overrides are rejected before arming because they would require return-address
+rewriting. Other instructions remain unsupported.
+
+This adds native module support; it does not automatically route rejected
+Frida sites to the module or expand signal-context helper admission. The
+eCapture GoTLS response program still needs that separate integration and
+helper audit. Run `bpftime_trap_uprobe_attach_tests '[exact-ret]'` for the
+real concurrent return/detach/signal regression and `'[exact-ret-bench]'` for
+the paired native/attached cost fixture (one and four workers). Its wall time
+includes thread launch/join and callback counter contention. Master has no
+x86-64 trap backend, so native uninstrumented execution is the baseline, not
+a supported master C3 callback.
