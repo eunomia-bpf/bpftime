@@ -29,7 +29,7 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
-        "MapPlan" | "ShmMapping" => t,
+        "MapPlan" | "ShmMapping" | "AttachRegistry" => t,
         "SegmentInit" => "void (*)(void *)",
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
         | "ProgState" | "ProbeWindow" | "StackBounds" => t,
@@ -46,8 +46,8 @@ fn ctype(t: &str) -> String {
         "Name" => "const char *",
         "Ptr" => "void *",
         "Native" => "bpftime_native_fn",
-        "u32" => "uint32_t",
         "u64" | "AtomicU64" => "uint64_t",
+        "u32" | "AtomicU32" => "uint32_t",
         "i32" => "int32_t",
         "i64" => "int64_t",
         "usize" => "size_t",
