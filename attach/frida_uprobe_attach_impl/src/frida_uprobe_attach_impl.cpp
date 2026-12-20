@@ -5,218 +5,123 @@
  */
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida_attach_utils.hpp"
-#include <frida-gum.h>
 #include <dlfcn.h>
 #include <uprobe_attach_private_data.hpp>
 #include <cerrno>
-#include <utility>
+#include <new>
+#include <spdlog/fmt/ranges.h>
 
 using namespace bpftime::attach;
-
-namespace
-{
-
 namespace fmt_lib = spdlog::fmt_lib;
 
-const char *gum_attach_return_to_string(int err)
+static int report_failure(void *addr, unsigned kind, int err)
 {
-	switch ((GumAttachReturn)err) {
-	case GUM_ATTACH_WRONG_SIGNATURE:
-		return "GUM_ATTACH_WRONG_SIGNATURE";
-	case GUM_ATTACH_ALREADY_ATTACHED:
-		return "GUM_ATTACH_ALREADY_ATTACHED";
-	case GUM_ATTACH_POLICY_VIOLATION:
-		return "GUM_ATTACH_POLICY_VIOLATION";
-	case GUM_ATTACH_WRONG_TYPE:
-		return "GUM_ATTACH_WRONG_TYPE";
-	default:
-		return "GUM_ATTACH_UNKNOWN";
+	static constexpr const char *names[] = { "uprobe", "uretprobe",
+						 "uprobe_override" };
+	if (err == -EEXIST) {
+		SPDLOG_ERROR("Function {} already has a replacement", addr);
+		return err;
 	}
-}
-
-int report_failure(void *function, int type, int err)
-{
-	const char *name = type == ATTACH_UPROBE    ? "uprobe" :
-			   type == ATTACH_URETPROBE ? "uretprobe" :
-						      "uprobe_override";
 	if (err == -ENOMEM) {
 		SPDLOG_ERROR(
 			"Unable to create Frida listener for attach_type={} at function 0x{:x}",
-			name, (uintptr_t)function);
+			names[kind], (uintptr_t)addr);
 		return err;
 	}
 	Dl_info info{};
 	std::string target;
-	if (dladdr(function, &info)) {
+	if (dladdr(addr, &info)) {
 		if (info.dli_fname)
-			target = fmt_lib::format("module={}", info.dli_fname);
+			target = std::string("module=") + info.dli_fname;
 		if (info.dli_sname) {
-			if (!target.empty())
-				target += ", ";
-			target += fmt_lib::format("symbol={}", info.dli_sname);
-			if (info.dli_saddr)
+			target += target.empty() ? "symbol=" : ", symbol=";
+			target += info.dli_sname;
+			if (auto base = (uintptr_t)info.dli_saddr)
 				target += fmt_lib::format(
-					"+0x{:x}",
-					(uintptr_t)function -
-						(uintptr_t)info.dli_saddr);
+					"+0x{:x}", (uintptr_t)addr - base);
 		}
 	}
-	auto *bytes = static_cast<const uint8_t *>(function);
-	std::string rendered;
-	for (int i = 0; i < 8; ++i)
-		rendered += fmt_lib::format("{}{:02x}", i ? " " : "", bytes[i]);
+	auto *bytes = static_cast<const uint8_t *>(addr);
 	SPDLOG_ERROR(
-		"{} failed for attach_type={} at function 0x{:x} (err={}, {}, {}, first_bytes={}). "
+		"{} failed for attach_type={} at function 0x{:x} (err={}, {}, {}, first_bytes={:02x}). "
 		"Frida may reject very short functions or unsupported signatures; "
 		"try compiling the target with -O0, adding __attribute__((noinline)), "
 		"or attaching to a larger wrapper.",
-		type == ATTACH_UPROBE_OVERRIDE ? "gum_interceptor_replace" :
-						 "gum_interceptor_attach",
-		name, (uintptr_t)function, err,
-		gum_attach_return_to_string(err),
-		target.empty() ? "symbol=<unresolved>" : target, rendered);
+		kind == FRIDA_OVERRIDE ? "gum_interceptor_replace" :
+					 "gum_interceptor_attach",
+		names[kind], (uintptr_t)addr, err, frida_error_name(err),
+		target.empty() ? "symbol=<unresolved>" : target,
+		fmt_lib::join(bytes, bytes + 8, " "));
 	return -EINVAL;
 }
-} // namespace
 
-frida_attach_impl::~frida_attach_impl()
+template <class F>
+int frida_attach_impl::attach_at(void *addr, int type, F &&cb)
 {
-	targets.clear();
-	if (backtracer != nullptr)
-		g_object_unref(backtracer);
-	g_object_unref(interceptor);
-}
-
-frida_attach_impl::frida_attach_impl(bool use_fuzzy_backtracer)
-{
-	SPDLOG_DEBUG("Initializing frida attach manager");
-	gum_init_embedded();
-	interceptor = gum_interceptor_obtain();
-	backtracer = use_fuzzy_backtracer ? gum_backtracer_make_fuzzy() :
-					    gum_backtracer_make_accurate();
-}
-
-int frida_attach_impl::attach_at(void *func_addr, int type, callback &&cb)
-{
-	if (!func_addr) {
+	if (!addr) {
 		SPDLOG_ERROR("Unable to attach uprobes to address 0");
 		return -EINVAL;
 	}
-
 	if (type != ATTACH_UPROBE && type != ATTACH_URETPROBE &&
 	    type != ATTACH_UPROBE_OVERRIDE)
 		return -ENOTSUP;
-	auto [it, fresh] = targets.try_emplace(func_addr);
-	auto *entry = &it->second;
-	if (fresh) {
-		entry->interceptor = interceptor;
-		entry->function = func_addr;
-	}
-	if (entry->override_cb) {
-		SPDLOG_ERROR("Function {} already has a replacement",
-			     func_addr);
-		return -EEXIST;
-	}
-	bool leave = type == ATTACH_URETPROBE;
-	auto **head = leave ? &entry->leave : &entry->enter;
-	int err = 0;
-	if (type == ATTACH_UPROBE_OVERRIDE) {
-		head = &entry->override_cb;
-		if (fresh)
-			err = frida_replace(entry);
-	} else {
-		err = frida_listen(entry, leave);
-	}
-	if (err < 0) {
-		if (fresh)
-			targets.erase(func_addr);
-		return report_failure(func_addr, type, err);
-	}
-
-	int id = allocate_id();
-	// Map nodes stay put across rehashes. Bind each callable once, in
-	// registration order, so dispatch needs no type or variant checks.
-	auto &link = attaches[id];
-	link.id = id;
-	link.owner = entry;
-	link.head = head;
-	link.fn = std::move(cb);
-	if (auto *probe = std::get_if<uprobe_callback>(&link.fn)) {
-		link.data = probe;
-		link.invoke = [](void *fn, bpftime_pt_regs *regs) {
-			(*static_cast<uprobe_callback *>(fn))(*regs);
-		};
-	} else {
-		link.data = std::get_if<ebpf_run_callback>(&link.fn);
-		link.invoke = [](void *fn, bpftime_pt_regs *regs) {
+	unsigned kind = type == ATTACH_UPROBE	 ? FRIDA_ENTER :
+			type == ATTACH_URETPROBE ? FRIDA_LEAVE :
+						   FRIDA_OVERRIDE;
+	struct link : frida_callback {
+		F fn;
+	};
+	auto *node = new (std::nothrow) link{ {}, std::move(cb) };
+	if (!node)
+		return -ENOMEM;
+	node->kind = kind;
+	node->destroy = [](frida_callback *p) {
+		delete static_cast<link *>(p);
+	};
+	node->invoke = [](frida_callback *p, bpftime_pt_regs *regs) {
+		auto &fn = static_cast<link *>(p)->fn;
+		if constexpr (std::is_same_v<F, uprobe_callback>)
+			fn(*regs);
+		else {
 			uint64_t ret = 0;
-			(*static_cast<ebpf_run_callback *>(fn))(
-				regs, sizeof(*regs), &ret);
-		};
-	}
-	while (*head)
-		head = &(*head)->next;
-	*head = &link;
-	return id;
+			fn(regs, sizeof(*regs), &ret);
+		}
+	};
+	int err = frida_prepare(&manager, addr, node);
+	if (!err)
+		return frida_bind(&manager, node, allocate_id());
+	delete node;
+	return report_failure(addr, kind, err);
 }
 
-int frida_attach_impl::attach_at_with_ebpf_callback(void *func_addr,
+int frida_attach_impl::attach_at_with_ebpf_callback(void *addr,
 						    ebpf_callback_args &&cb)
 {
-	return attach_at(func_addr, cb.attach_type, std::move(cb.ebpf_cb));
+	return attach_at(addr, cb.attach_type, std::move(cb.ebpf_cb));
 }
 
-int frida_attach_impl::create_uprobe_at(void *func_addr, uprobe_callback &&cb)
+int frida_attach_impl::create_uprobe_at(void *addr, uprobe_callback &&cb)
 {
-	return attach_at(func_addr, ATTACH_UPROBE, std::move(cb));
+	return attach_at(addr, ATTACH_UPROBE, std::move(cb));
 }
 
-int frida_attach_impl::create_uretprobe_at(void *func_addr,
-					   uretprobe_callback &&cb)
+int frida_attach_impl::create_uretprobe_at(void *addr, uretprobe_callback &&cb)
 {
-	return attach_at(func_addr, ATTACH_URETPROBE, std::move(cb));
+	return attach_at(addr, ATTACH_URETPROBE, std::move(cb));
 }
 
-int frida_attach_impl::create_uprobe_override_at(void *func_addr,
+int frida_attach_impl::create_uprobe_override_at(void *addr,
 						 uprobe_override_callback &&cb)
 {
-	return attach_at(func_addr, ATTACH_UPROBE_OVERRIDE, std::move(cb));
+	return attach_at(addr, ATTACH_UPROBE_OVERRIDE, std::move(cb));
 }
 
 int frida_attach_impl::detach_by_id(int id)
 {
-	auto it = attaches.find(id);
-	if (it == attaches.end()) {
+	int err = frida_detach_id(&manager, id);
+	if (err)
 		SPDLOG_ERROR("Unable to find attach id {}", id);
-		return -ENOENT;
-	}
-	auto *entry = it->second.owner;
-	auto **pos = it->second.head;
-	while (*pos != &it->second)
-		pos = &(*pos)->next;
-	*pos = it->second.next;
-	if (!entry->enter && !entry->leave && !entry->override_cb)
-		targets.erase(entry->function);
-	attaches.erase(it);
-	return 0;
-}
-
-int frida_attach_impl::detach_by_func_addr(const void *func)
-{
-	auto it = targets.find(const_cast<void *>(func));
-	if (it == targets.end())
-		return -ENOENT;
-	auto &entry = it->second;
-	auto lists = { entry.enter, entry.leave, entry.override_cb };
-	targets.erase(it);
-	for (auto *node : lists) {
-		while (node) {
-			int id = node->id;
-			node = node->next;
-			attaches.erase(id);
-		}
-	}
-	return 0;
+	return err;
 }
 
 int frida_attach_impl::create_attach_with_ebpf_callback(
@@ -231,22 +136,17 @@ int frida_attach_impl::create_attach_with_ebpf_callback(
 		"Attaching with ebpf callback, private data offset={:x}, module name={}",
 		sub->addr, sub->module_name);
 	return dispatch_uprobe_attach(
-		[this](void *addr, ebpf_callback_args &&args) {
-			return attach_at_with_ebpf_callback(addr,
-							    std::move(args));
-		},
+		std::bind_front(
+			&frida_attach_impl::attach_at_with_ebpf_callback, this),
 		(void *)(uintptr_t)sub->addr, std::move(cb), attach_type);
 }
 // Helper ids are shared in uprobe_attach_types.hpp.
 void frida_attach_impl::register_custom_helpers(
-	ebpf_helper_register_callback register_callback)
+	ebpf_helper_register_callback reg)
 {
-	register_callback(BPF_FUNC_get_func_arg, "bpf_get_func_arg",
-			  bpftime_get_func_arg);
-	register_callback(BPF_FUNC_get_func_ret, "bpf_get_func_ret_id",
-			  bpftime_get_func_ret);
-	register_callback(BPF_FUNC_get_retval, "bpf_get_retval",
-			  bpftime_get_retval);
+	reg(BPF_FUNC_get_func_arg, "bpf_get_func_arg", bpftime_get_func_arg);
+	reg(BPF_FUNC_get_func_ret, "bpf_get_func_ret_id", bpftime_get_func_ret);
+	reg(BPF_FUNC_get_retval, "bpf_get_retval", bpftime_get_retval);
 }
 
 void *frida_attach_impl::call_attach_specific_function(const std::string &name,
@@ -255,8 +155,8 @@ void *frida_attach_impl::call_attach_specific_function(const std::string &name,
 	if (name != "generate_stack" || !data)
 		return nullptr;
 	auto *out = static_cast<stack_walk_data *>(data);
-	out->count = frida_backtrace(backtracer, out->frames,
-				     stack_walk_data::max_frames);
+	out->count =
+		frida_backtrace(manager.tracer, out->frames, out->max_frames);
 	return out->count ? out : nullptr;
 }
 
