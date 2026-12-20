@@ -29,10 +29,6 @@
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-#include <bpf_map/shared/kernel_user_map.hpp>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#endif
 #include <unistd.h>
 
 namespace bpftime
@@ -141,15 +137,6 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 		return fn(static_cast<lpm_trie_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
 		return fn(static_cast<hash_map_of_maps_impl *>(get_ptr()));
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return fn(static_cast<kernel_user_map_impl *>(get_ptr()));
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
-		return fn(static_cast<perf_event_array_kernel_user_impl *>(
-			get_ptr()));
-#endif
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
@@ -182,6 +169,61 @@ BPFTIME_ALWAYS_INLINE inline long unsupported_map_op(bpf_map_type type,
 bpftime_map_ops global_map_ops_table[(int)bpf_map_type::BPF_MAP_TYPE_MAX] = {
 	{ 0 }
 };
+
+namespace {
+// The four libbpf-backed kernel-user map families whose implementation moved
+// to attach/kernel_user_map_impl. The runtime reaches them only through the
+// weak entry points below, never by naming their concrete classes.
+bool is_kernel_user_map_type(bpf_map_type t) noexcept
+{
+	return t == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY ||
+	       t == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH ||
+	       t == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY ||
+	       t == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+}
+} // namespace
+
+// Weak fallbacks. A process linking the kernel-user map library overrides each
+// with a strong definition; a libbpf-free or macOS build keeps the fallback,
+// which rejects the family instead of naming a libbpf symbol.
+__attribute__((weak)) void *
+bpftime_kernel_user_map_alloc(int, const char *, bpf_map_attr,
+			      managed_shared_memory &, int *err_out) noexcept
+{
+	if (err_out)
+		*err_out = -EOPNOTSUPP;
+	return nullptr;
+}
+__attribute__((weak)) void
+bpftime_kernel_user_map_free(int, void *, managed_shared_memory &) noexcept
+{
+}
+__attribute__((weak)) void *
+bpftime_kernel_user_map_lookup(int, void *, const void *) noexcept
+{
+	return nullptr;
+}
+__attribute__((weak)) long
+bpftime_kernel_user_map_update(int, void *, const void *, const void *,
+			       uint64_t) noexcept
+{
+	return -EOPNOTSUPP;
+}
+__attribute__((weak)) long
+bpftime_kernel_user_map_delete(int, void *, const void *) noexcept
+{
+	return -EOPNOTSUPP;
+}
+__attribute__((weak)) int
+bpftime_kernel_user_map_next_key(int, void *, const void *, void *) noexcept
+{
+	return -EOPNOTSUPP;
+}
+__attribute__((weak)) long
+bpftime_kernel_user_perf_output(void *, const void *, unsigned long) noexcept
+{
+	return -EOPNOTSUPP;
+}
 
 uint32_t bpf_map_handler::get_value_size() const
 {
@@ -238,6 +280,9 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			*err_out = -EPERM;
 		return nullptr;
 	}
+	if (is_kernel_user_map_type(type))
+		return bpftime_kernel_user_map_lookup((int)type,
+						     map_impl_ptr.get(), key);
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> const void * {
@@ -332,6 +377,10 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_RDONLY))
 		return -EPERM;
+	if (is_kernel_user_map_type(type))
+		return bpftime_kernel_user_map_update((int)type,
+						     map_impl_ptr.get(), key,
+						     value, flags);
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -395,16 +444,16 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 {
 	if (syscall_denied_by_flags(this->flags, from_syscall, BPF_F_WRONLY))
 		return -EPERM;
+	if (is_kernel_user_map_type(type))
+		return bpftime_kernel_user_map_next_key((int)type,
+						       map_impl_ptr.get(), key,
+						       next_key);
 #if !__linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
-	// This operation historically guarded the kernel-user and prog-array
-	// cases with __linux__, unlike the other map operations. On non-Linux
-	// builds keep that eligibility: these types take the extension-table/
-	// default path instead of dispatching to their impl.
-	if (type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY ||
-	    type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) {
+	// On non-Linux builds the prog-array case historically took the
+	// extension-table/default path instead of dispatching to its impl.
+	// Kernel-user maps are a Linux-only attach library now, so they are
+	// never registered off Linux and reach the ordinary fallback below.
+	if (type == bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) {
 		auto func_ptr =
 			global_map_ops_table[(int)type].map_get_next_key;
 		if (func_ptr)
@@ -450,6 +499,9 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
 	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
 		return -EINVAL;
+	if (is_kernel_user_map_type(type))
+		return bpftime_kernel_user_map_delete((int)type,
+						     map_impl_ptr.get(), key);
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
@@ -675,20 +727,6 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			memory, value_size, max_entries, nr_hashes,
 			BloomHashAlgorithm::JHASH);
 	}
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
-		return make_impl.template operator()<kernel_user_map_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id),
-			type, attr.kernel_bpf_map_id, value_size,
-			max_entries);
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
-		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
-			shm_init_ctx(memory), static_cast<shm_map_slot>(id), 4, 4,
-			sysconf(_SC_NPROCESSORS_ONLN),
-			attr.kernel_bpf_map_id);
-#endif
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
 		if (key_size != sizeof(uint32_t) ||
 		    value_size % sizeof(uint64_t) != 0 || max_entries == 0)
@@ -802,15 +840,29 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			return -EINVAL;
 		return make_impl.template operator()<lpm_trie_map_impl>(
 			shm_init_ctx(memory), key_size, value_size, max_entries);
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERCPU_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
+		// Built in the Linux-only attach library through a weak entry
+		// point; the fallback rejects the type when it is not linked.
+		{
+			int rc = 0;
+			void *raw = bpftime_kernel_user_map_alloc(
+				id, name, attr, memory, &rc);
+			if (raw == nullptr)
+				return rc;
+			map_impl_ptr = raw;
+			init_refcnt();
+			return 0;
+		}
 	default:
 		if (bpftime_get_runtime_config().allow_non_buildin_map_types) {
 			SPDLOG_INFO("non-builtin map type: {}", (int)type);
 			map_impl_ptr = nullptr;
-			auto func_ptr =
-				global_map_ops_table[(int)type].alloc_map;
-			if (func_ptr) {
+			if (auto func_ptr =
+				    global_map_ops_table[(int)type].alloc_map)
 				return func_ptr(id, name, attr);
-			}
 			return 0;
 		}
 		SPDLOG_ERROR("[map_init] Unsupported map type: {}", (int)type);
@@ -874,6 +926,10 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 	}
 
 	auto run_default_free = [&]() {
+		if (is_kernel_user_map_type(type)) {
+			bpftime_kernel_user_map_free((int)type, impl, memory);
+			return;
+		}
 		auto func_ptr = global_map_ops_table[(int)type].map_free;
 		if (func_ptr)
 			func_ptr(id);
@@ -895,14 +951,6 @@ bpf_map_handler::try_get_stack_trace_map_impl() const
 		return {};
 	return static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
 }
-std::optional<perf_event_array_kernel_user_impl *>
-bpf_map_handler::try_get_shared_perf_event_array_map_impl() const
-{
-	if (type != bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY)
-		return {};
-	return static_cast<perf_event_array_kernel_user_impl *>(
-		map_impl_ptr.get());
-}
 uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
 {
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -914,9 +962,6 @@ uint64_t bpf_map_handler::get_gpu_map_max_thread_count() const
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP:
 	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 	case bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY:
-#endif
 		return 1;
 	case bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP:
 		return static_cast<nv_gpu_ringbuf_map_impl *>(

@@ -1,6 +1,8 @@
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <malloc.h>
 #endif
 #include "bpftime_helper_group.hpp"
@@ -320,14 +322,19 @@ TEST_CASE("Task and seq_write helpers are registered")
 	REQUIRE(static_cast<int64_t>(bpftime_seq_write(0, 0, 0)) == -EOPNOTSUPP);
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-
+// `-Wl,--wrap=btf__parse_raw` is linked into bpftime_runtime_tests on every
+// Linux architecture, so the wrapper must resolve on all of them, including
+// riscv64. The task-layout tests below stay x86_64/aarch64-only.
+#if defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF
 static bool task_test_no_btf = false;
 extern "C" struct btf *__real_btf__parse_raw(const char *);
 extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
 {
 	return task_test_no_btf ? nullptr : __real_btf__parse_raw(path);
 }
+#endif
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 
 TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 {
