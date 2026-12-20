@@ -67,9 +67,7 @@ size_t bpftime_modules(size_t skip, char *path, uintptr_t *addr, bool symbols)
 
 const void *bpftime_map_elf(const char *path, size_t *size)
 {
-	if (!path || !*path)
-		return NULL;
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = path && *path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
 	if (fd < 0)
 		return NULL;
 	struct stat st;

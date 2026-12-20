@@ -109,11 +109,9 @@ unsafe fn cstr<'a>(name: Str) -> &'a CStr {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    if name.is_null() {
-        core::ptr::null_mut()
-    } else {
-        lookup(CStr::from_ptr(name), true) as Addr
-    }
+    (!name.is_null())
+        .then(|| lookup(CStr::from_ptr(name), true))
+        .unwrap_or(0) as Addr
 }
 
 #[no_mangle]

@@ -5,9 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#ifdef __linux__
-#include <dlfcn.h>
-#elif __APPLE__
+#ifdef __APPLE__
 #include <libproc.h>
 #include <unistd.h>
 #endif
@@ -41,11 +39,9 @@ inline std::optional<std::string> resolve_mapped_module_path(std::string_view na
 #ifdef __linux__
 	char path[PATH_MAX] = {};
 	const char *p = bpftime_uprobe_path(input.c_str(), path);
-	if (!p)
-		return {};
-	if (p == path)
-		return path;
-#endif
+	return p ? std::optional<std::string>(p) : std::nullopt;
+#else
 	return input;
+#endif
 }
 } // namespace bpftime::attach
