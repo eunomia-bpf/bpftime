@@ -1156,3 +1156,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
 - **2026-11-25: every pull request carries a benchmark and a performance impact analysis** (#934).
 
   > 以后要求规定一下 bpftime 所有都要带 benchmark 和性能影响分析? 是不是在 PR template 里面说?
+
+- **2026-12-20: try a mostly safe runtime while preserving functionality**.
+
+  > runtime 是不是也要做到基本上没有 unsafe
+  >
+  > 对，继续做
+  >
+  > 你先试试
+  >
+  > 功能必须完全一致
+
+  The shared-memory view experiment isolates raw mapped-memory access from map algorithms. Existing C signatures, shared layouts, publication order and error results remain the compatibility contract; performance and line count must be measured before claiming the experiment meets its target.

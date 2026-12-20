@@ -1,5 +1,5 @@
 //! Atomic SHM copies preserve word-sized updates without forming byte slices.
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     n.checked_add(align.checked_sub(1)?).map(|v| v & !(align - 1))
@@ -67,6 +67,54 @@ pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     let mut i = 0;
     chunks!(compare, a, b, len, i);
     true
+}
+
+/// A mapped extent. Never borrows shared storage as a byte slice.
+pub(crate) struct ShmView { base: *mut u8, len: usize }
+macro_rules! atomic_view {
+    ($name:ident, $ty:ty) => {
+        #[inline(always)]
+        pub(crate) fn $name(&self, off: usize) -> Option<&$ty> {
+            let p = self.ptr(off, core::mem::size_of::<$ty>())?;
+            if (p as usize) % core::mem::align_of::<$ty>() != 0 { return None; }
+            // SAFETY: construction establishes the extent; ptr checked its bounds.
+            Some(unsafe { &*p.cast::<$ty>() })
+        }
+    };
+}
+impl ShmView {
+    /// # Safety
+    /// The extent must be valid for pointer arithmetic, mapped and initialized
+    /// for every use of this view.
+    /// Callers synchronize access and never concurrently mix atomic widths or
+    /// atomic and non-atomic access to overlapping storage.
+    #[inline(always)]
+    pub(crate) unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
+        if base.is_null() { return None; }
+        Some(Self { base, len })
+    }
+    #[inline(always)]
+    pub(crate) fn ptr(&self, off: usize, size: usize) -> Option<*mut u8> {
+        if off.checked_add(size)? > self.len { return None; }
+        Some(self.base.wrapping_add(off))
+    }
+    atomic_view!(atomic_u8, AtomicU8);
+    atomic_view!(atomic_u32, AtomicU32);
+    atomic_view!(atomic_i32, AtomicI32);
+    atomic_view!(atomic_u64, AtomicU64);
+    #[inline(always)]
+    pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+        let Some(p) = self.ptr(off, dst.len()) else { return false; };
+        unsafe { atomic_load_bytes(p, dst.as_mut_ptr(), dst.len()); }
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn write_bytes(&self, off: usize, src: &[u8]) -> bool {
+        let Some(p) = self.ptr(off, src.len()) else { return false; };
+        unsafe { atomic_store_bytes(p, src.as_ptr(), src.len()); }
+        true
+    }
+
 }
 
 #[cfg(test)]
