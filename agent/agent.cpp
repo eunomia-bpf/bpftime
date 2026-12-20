@@ -36,7 +36,9 @@ typedef int gboolean;
 #ifdef __linux__
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef __linux__
 #include "bpftime_agent_ipc.h"
+#endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
