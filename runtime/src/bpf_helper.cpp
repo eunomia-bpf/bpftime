@@ -201,7 +201,6 @@ static bool probe_read_perf_override(const bpftime::perf_sample_override *ov,
 #endif
 
 #ifdef ENABLE_PROBE_READ_CHECK
-static size_t probe_page_remaining(const void *address);
 static bool probe_read_memory(void *dst, const void *src, size_t size)
 {
 	if (size == 0)
@@ -404,43 +403,30 @@ static __thread uint64_t bpftime_prng_state
 #else
 static thread_local uint64_t bpftime_prng_state = 0;
 #endif
-static std::atomic<uint64_t> bpftime_prng_seed_seq{ 1 };
 
 // Pure userspace seeding (zero active syscalls):
 // combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
 // addresses, and a monotonic per-seed sequence counter through SplitMix64.
-static uint64_t bpftime_prng_seed_userspace() noexcept
+static __attribute__((cold, noinline)) uint64_t prng_seed() noexcept
 {
-	struct timespec ts {};
+	timespec ts{};
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-
 	uint64_t hw = 0;
 #if defined(__x86_64__)
-	uint32_t lo = 0, hi = 0;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	hw = (static_cast<uint64_t>(hi) << 32) | lo;
+	hw = __builtin_ia32_rdtsc();
 #elif defined(__aarch64__)
 	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(hw));
 #endif
-	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
-		     static_cast<uint64_t>(ts.tv_nsec);
-	z ^= bpftime_rs_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
-	z ^= bpftime_rs_splitmix64(
-		reinterpret_cast<uintptr_t>(&ts) ^
-		bpftime_prng_seed_seq.fetch_add(0x9E3779B97F4A7C15ULL,
-						std::memory_order_relaxed));
-	z = bpftime_rs_splitmix64(z);
-	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
+	return bpftime_rs_prng_seed(
+		ts.tv_sec * 1000000000ULL + ts.tv_nsec,
+		hw ^ uintptr_t(&bpftime_prng_state), uintptr_t(&ts));
 }
 
 uint64_t bpftime_get_prandom_u32() noexcept
 {
-	uint64_t s = bpftime_prng_state;
-	if (__builtin_expect(s == 0, 0))
-		s = bpftime_prng_seed_userspace();
-	uint32_t value = bpftime_rs_prandom_u32(&s);
-	bpftime_prng_state = s;
-	return value;
+	if (unlikely(!bpftime_prng_state))
+		bpftime_prng_state = prng_seed();
+	return bpftime_rs_prandom_u32(&bpftime_prng_state);
 }
 
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -870,12 +856,22 @@ uint64_t bpftime_ktime_get_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 // semantics. strncpy alone leaves the destination without a terminator
 // when the name fills the whole buffer, so the last byte is forced to
 // NUL. A zero-sized buffer must not be touched at all.
-void bpftime_copy_comm(char *buf, size_t size, const char *comm)
+static uint64_t copy_comm(uint64_t buf, size_t size, const char *comm)
 {
-	if (size == 0)
-		return;
-	strncpy(buf, comm, size);
-	buf[size - 1] = '\0';
+	if (!comm || (size && !buf))
+		return 1;
+	if (size)
+		strncpy(reinterpret_cast<char *>(buf), comm, size)[size - 1] = 0;
+	return 0;
+}
+
+static const char *read_comm(char (&path)[PATH_MAX])
+{
+	auto len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+	if (len < 0)
+		return nullptr;
+	path[len] = 0;
+	return bpftime_rs_basename(path, len);
 }
 
 #if __linux__
@@ -904,52 +900,15 @@ void bpftime_copy_comm(char *buf, size_t size, const char *comm)
 // the child inherit an in-progress control word with no thread to finish it.
 // The atfork child handler resets the cache, mirroring the pid/tgid cache
 // handling from #812.
-namespace
-{
-struct current_comm_cache {
-	pthread_once_t once = PTHREAD_ONCE_INIT;
-	char basename[PATH_MAX] = {};
-	bool valid = false;
-};
-
-current_comm_cache &get_current_comm_cache()
-{
-	// constinit turns the BSS/no-dynamic-init requirement above into a
-	// compile-time guarantee: no guard variable and no atexit registration.
-	constinit static current_comm_cache cache;
-	return cache;
-}
-
-void initialize_current_comm_cache()
-{
-	auto &cache = get_current_comm_cache();
-	// pthread_once owns this storage until the name is published.
-	char *path = cache.basename;
-	auto len = readlink("/proc/self/exe", path, sizeof(cache.basename) - 1);
-	if (len == -1)
-		return;
-	path[len] = '\0';
-	const char *filename = path;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (path[index] == '/')
-			filename = path + index + 1;
-	}
-	memmove(cache.basename, filename, len - (filename - path) + 1);
-	cache.valid = true;
-}
-
-void reset_current_comm_cache_in_child()
-{
-	// The child has a single thread, so re-arming the once control word
-	// cannot race with a waiter.
-	auto &cache = get_current_comm_cache();
-	cache.once = PTHREAD_ONCE_INIT;
-	cache.valid = false;
-}
-
-const int current_comm_atfork_status =
-	pthread_atfork(nullptr, nullptr, reset_current_comm_cache_in_child);
-} // namespace
+// No guard variable or atexit registration. pthread_once owns the buffer
+// until publication and only the single surviving thread resets it at fork.
+static constinit pthread_once_t comm_once = PTHREAD_ONCE_INIT;
+static char comm_path[PATH_MAX];
+static const char *comm_name;
+static const int current_comm_atfork_status = pthread_atfork(nullptr, nullptr, [] {
+	comm_once = PTHREAD_ONCE_INIT;
+	comm_name = nullptr;
+});
 #endif
 
 static __attribute__((noinline)) uint64_t
@@ -960,46 +919,24 @@ read_current_comm_fallback(uint64_t buf, uint64_t size)
 	// A lazily initialized std::string takes the heap on its first long
 	// value, which re-enters the allocator and can self-deadlock. The
 	// fallback path resolves the name into a stack buffer without heap.
-	char strbuf[PATH_MAX];
-	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
-	if (len == -1)
-		return 1;
-	strbuf[len] = 0;
-	const char *filename = strbuf;
-	for (decltype(len) index = 0; index < len; ++index) {
-		if (strbuf[index] == '/')
-			filename = strbuf + index + 1;
-	}
-	bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size, filename);
-	return 0;
+	char path[PATH_MAX];
+	return copy_comm(buf, size, read_comm(path));
 }
 
 uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 				  uint64_t, uint64_t) noexcept
 {
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->comm != nullptr) {
-		bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size,
-				  ov->comm);
-		return 0;
-	}
+	if (const auto *ov = bpftime::current_perf_sample_override; ov && ov->comm)
+		return copy_comm(buf, size, ov->comm);
 #if __linux__
-	// If the fork handler could not be registered, a forked child might keep
-	// an in-progress once word, so bypass the cache and resolve every call
-	// directly, exactly as #723 did.
+	// Bypass a possibly inherited in-progress once word if atfork failed.
 	if (current_comm_atfork_status == 0) {
-		auto &cache = get_current_comm_cache();
-		pthread_once(&cache.once, initialize_current_comm_cache);
-		if (cache.valid) {
-			bpftime_copy_comm((char *)(uintptr_t)buf, (size_t)size,
-					  cache.basename);
-			return 0;
-		}
+		pthread_once(&comm_once, [] { comm_name = read_comm(comm_path); });
+		if (comm_name)
+			return copy_comm(buf, size, comm_name);
 	}
-	// First resolution failed (for example /proc unavailable), or the atfork
-	// handler registration failed: keep the historical per-call retry and
-	// its return code.
 #endif
+	// Retry per call if the first resolution failed (e.g. /proc unavailable).
 	return read_current_comm_fallback(buf, size);
 }
 // Converted userspace map backends return negative kernel errno values
@@ -1085,99 +1022,63 @@ uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
 			map_helper_fd(map), (void *)value, false));
 }
 
-#ifdef ENABLE_PROBE_READ_CHECK
-static size_t probe_page_remaining(const void *address)
-{
-	static const size_t page_size = []() {
-		long result = sysconf(_SC_PAGESIZE);
-		return result > 0 ? (size_t)result : (size_t)4096;
-	}();
-	return page_size - ((uintptr_t)address % page_size);
-}
-
-static void clear_probe_memory(void *dst, size_t size)
-{
-	static const char zeros[256] = {};
-	auto output = (char *)dst;
-	while (size > 0) {
-		size_t chunk_size = std::min(size, sizeof(zeros));
-		if (!probe_write_memory(output, zeros, chunk_size))
-			return;
-		output += chunk_size;
-		size -= chunk_size;
-	}
-}
-#endif
-
 int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 			   uint64_t) noexcept
 {
-	if (bufsz == 0)
-		return 0;
-
-	auto dst = (char *)(uintptr_t)buf;
-	auto src = (const char *)(uintptr_t)ptr;
-#ifndef ENABLE_PROBE_READ_CHECK
-#if __linux__
-	if (const auto *ov = bpftime::current_perf_sample_override;
-	    ov != nullptr && ov->pid > 0) {
-		size_t copied = 0;
-		while (copied < (size_t)bufsz) {
-			size_t chunk = std::min<size_t>(
-				256, (size_t)bufsz - copied);
-			const uintptr_t addr =
-				static_cast<uintptr_t>(ptr) + copied;
-			const size_t page_rem = 4096 - (addr & 4095u);
-			chunk = std::min(chunk, page_rem);
-			if (bpftime_probe_read(
-				    reinterpret_cast<uint64_t>(dst + copied),
-				    static_cast<int64_t>(chunk),
-				    static_cast<uint64_t>(addr), 0, 0) != 0) {
-				memset(dst, 0, (size_t)bufsz);
-				return -EFAULT;
-			}
-			if (auto *nul = static_cast<char *>(
-				    memchr(dst + copied, '\0', chunk));
-			    nul != nullptr) {
-				return static_cast<int64_t>((nul - dst) + 1);
-			}
-			copied += chunk;
-		}
-		dst[(size_t)bufsz - 1] = '\0';
-		return static_cast<int64_t>(bufsz);
-	}
-#endif
-	return bpftime_rs_probe_read_str(dst, bufsz, src);
-#else
+	if (!bufsz || !buf)
+		return bufsz ? -EFAULT : 0;
+	auto *dst = reinterpret_cast<char *>(buf);
+#ifdef ENABLE_PROBE_READ_CHECK
+	static const size_t page = [] {
+		long n = sysconf(_SC_PAGESIZE);
+		return n > 0 ? size_t(n) : 4096;
+	}();
 	char scratch[256];
-	size_t copied = 0;
-	while (copied < (size_t)bufsz) {
-		size_t chunk_size =
-			std::min(sizeof(scratch), (size_t)bufsz - copied);
-		chunk_size = std::min(chunk_size,
-				      probe_page_remaining(src + copied));
-		if (!probe_read_memory(scratch, src + copied, chunk_size)) {
-			clear_probe_memory(dst, (size_t)bufsz);
-			return -EFAULT;
-		}
-
-		auto terminator = (char *)memchr(scratch, '\0', chunk_size);
-		bool complete = terminator != nullptr;
-		if (complete) {
-			chunk_size = (size_t)(terminator - scratch) + 1;
-		} else if (chunk_size == (size_t)bufsz - copied) {
-			scratch[chunk_size - 1] = '\0';
-			complete = true;
-		}
-
-		if (!probe_write_memory(dst + copied, scratch, chunk_size))
-			return -EFAULT;
-		copied += chunk_size;
-		if (complete)
-			return (int64_t)copied;
-	}
-	return (int64_t)copied;
+#else
+#if __linux__
+	auto *ov = bpftime::current_perf_sample_override;
+	if (!ov || ov->pid <= 0)
 #endif
+		return bpftime_rs_probe_read_str(dst, bufsz, (const void *)ptr);
+	constexpr size_t page = 4096;
+#endif
+	// Never read across a page before checking this one for NUL.
+	size_t copied = 0;
+	while (copied < bufsz) {
+		// Linux and Darwin use power-of-two page sizes.
+		const size_t offset = (ptr + copied) & (page - 1);
+		size_t n = std::min<size_t>({ 256, bufsz - copied, page - offset });
+#ifdef ENABLE_PROBE_READ_CHECK
+		if (!probe_read_memory(scratch, (const void *)(ptr + copied), n)) {
+			static const char zeros[sizeof(scratch)] = {};
+			for (size_t i = 0; i < bufsz; i += n) {
+				n = std::min<size_t>(bufsz - i, sizeof(zeros));
+				if (!probe_write_memory(dst + i, zeros, n))
+					break;
+			}
+			return -EFAULT;
+		}
+#else
+		char *scratch = dst + copied;
+		if (bpftime_probe_read(buf + copied, n, ptr + copied, 0, 0)) {
+			memset(dst, 0, bufsz);
+			return -EFAULT;
+		}
+#endif
+		auto *nul = static_cast<char *>(memchr(scratch, 0, n));
+		if (nul)
+			n = nul - scratch + 1;
+		else if (copied + n == bufsz)
+			scratch[n - 1] = 0;
+#ifdef ENABLE_PROBE_READ_CHECK
+		if (!probe_write_memory(dst + copied, scratch, n))
+			return -EFAULT;
+#endif
+		copied += n;
+		if (nul)
+			break;
+	}
+	return copied;
 }
 
 uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,
@@ -1872,47 +1773,26 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
 
 using namespace bpftime;
 
-int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
+static attach::base_attach_impl *stack_source()
+{
+	auto *ctx = ::try_get_global_attach_ctx();
+	return ctx ? ctx->get_attach_impl_by_attach_type(6 /* ATTACH_UPROBE */)
+			     .value_or(nullptr) : nullptr;
+}
+
+// A synthetic tracepoint or syscall context may have no frames. Both helpers
+// accept an empty walk without heap allocation inside the host callback.
+int64_t bpftime_get_stackid(uint64_t, uint64_t map_raw, uint64_t flags,
 			    uint64_t, uint64_t) noexcept
 {
-	(void)ctx_raw;
-	if (!(flags & BPF_F_USER_STACK)) {
-		SPDLOG_ERROR(
-			"bpftime_get_stackid only supports collect user stack!");
+	auto *source = (flags & BPF_F_USER_STACK) ? stack_source() : nullptr;
+	if (!source)
 		return -ENOTSUP;
-	}
-
-	const int ATTACH_UPROBE = 6;
-
-	auto *attach_ctx = ::try_get_global_attach_ctx();
-	if (attach_ctx == nullptr)
-		return -ENOTSUP;
-	auto attach_impl =
-		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
-	if (!attach_impl.has_value()) {
-		SPDLOG_ERROR(
-			"Unable to get stack id: frida_uprobe_attach_impl not registered");
-		return -ENOTSUP;
-	}
 	attach::stack_walk_data walk;
-	(void)(*attach_impl)
-		->call_attach_specific_function("generate_stack", &walk);
-	// No frames is normal when the probe has no unwinding context, such as a
-	// syscall-trace or tracepoint program whose pt_regs was synthesized:
-	// treat it as an empty stack without allocating on the host heap (which
-	// can deadlock if the syscall fired while libc malloc held its arena lock).
-	const uint64_t *frames = walk.frames;
-	size_t frame_count = walk.count;
-
-	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
-	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip >= frame_count) {
-		frame_count = 0;
-	} else {
-		frames += frames_to_skip;
-		frame_count -= frames_to_skip;
-	}
-	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
+	source->call_attach_specific_function("generate_stack", &walk);
+	if (walk.count > walk.max_frames)
+		return -EFAULT;
+	const size_t skip = std::min<size_t>(flags & BPF_F_SKIP_FIELD_MASK, walk.count);
 	int real_map_fd = (int)map_raw;
 	if (!shm_holder.global_shared_memory.is_map_fd(real_map_fd))
 		return -EINVAL;
@@ -1925,87 +1805,41 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	StackTraceMap h{ impl->max_entries, impl->max_stack_entries, impl->pool_size,
 			 impl->max_stack_entries + 1, impl->buckets.data(),
 			 impl->slots.data(), &impl->free_head };
-	int ret = bpftime_rs_stacktrace_fill(&h, frames, frame_count,
-		(flags & BPF_F_REUSE_STACKID) != 0, (flags & BPF_F_FAST_STACK_CMP) != 0);
-
-	SPDLOG_DEBUG("Got stackid {}", ret);
-	// Keep negative errno values (e.g. -EEXIST on a collision) intact;
-	// valid stack ids are non-negative and unchanged by the conversion.
-	return ret;
+	// Preserve negative errors such as -EEXIST on a collision.
+	return bpftime_rs_stacktrace_fill(&h, walk.frames + skip, walk.count - skip,
+					  (flags & BPF_F_REUSE_STACKID) != 0,
+					  (flags & BPF_F_FAST_STACK_CMP) != 0);
 }
 
-int64_t bpftime_get_stack(uint64_t ctx_raw, uint64_t buf, uint64_t size,
+int64_t bpftime_get_stack(uint64_t, uint64_t buf, uint64_t size,
 			  uint64_t flags, uint64_t) noexcept
 {
-	if (!(flags & BPF_F_USER_STACK)) {
-		SPDLOG_DEBUG(
-			"bpftime_get_stack only supports collect user stack!");
+	if (!(flags & BPF_F_USER_STACK) || (flags & BPF_F_USER_BUILD_ID))
 		return -ENOTSUP;
-	}
-	if (flags & BPF_F_USER_BUILD_ID) {
-		SPDLOG_ERROR("bpftime_get_stack doesn't support buildid!");
-		return -ENOTSUP;
-	}
-	auto *buffer = reinterpret_cast<void *>(static_cast<uintptr_t>(buf));
-	if (size % sizeof(uint64_t) != 0) {
-		SPDLOG_ERROR(
-			"bpftime_get_stack buffer size must be a multiple of {} bytes",
-			sizeof(uint64_t));
-		if (size > 0)
-			memset(buffer, 0, size);
+	auto *dst = reinterpret_cast<char *>(buf);
+	if (size && !dst)
+		return -EFAULT;
+	if (size % sizeof(uint64_t)) {
+		memset(dst, 0, size);
 		return -EINVAL;
 	}
-	const int ATTACH_UPROBE = 6;
-
-	auto *attach_ctx = ::try_get_global_attach_ctx();
-	if (attach_ctx == nullptr)
+	auto *source = stack_source();
+	if (!source)
 		return -ENOTSUP;
-	auto attach_impl =
-		attach_ctx->get_attach_impl_by_attach_type(ATTACH_UPROBE);
-	if (!attach_impl.has_value()) {
-		SPDLOG_ERROR(
-			"Unable to get stack id: frida_uprobe_attach_impl not registered");
-		return -ENOTSUP;
-	}
 	attach::stack_walk_data walk;
-	auto raw_ptr = (*attach_impl)
-			       ->call_attach_specific_function("generate_stack",
-							       &walk);
-	if (raw_ptr == nullptr || walk.count == 0) {
-		// No frames: the probe ran where no userspace stack can be
-		// unwound, such as a syscall-trace or tracepoint program
-		// whose pt_regs was synthesized. The kernel reports that as
-		// an empty stack, so copy nothing and report zero bytes
-		// instead of an error the program would have to special-case.
-		SPDLOG_DEBUG("No stack frames available");
-		if (size > 0)
-			memset(buffer, 0, size);
-		return 0;
-	}
-	const uint64_t *frames = walk.frames;
-	size_t frame_count = walk.count;
-
-	auto frames_to_skip = static_cast<size_t>(flags & BPF_F_SKIP_FIELD_MASK);
-	SPDLOG_DEBUG("Skipping {} frames", frames_to_skip);
-	if (frames_to_skip > frame_count) {
-		if (size > 0)
-			memset(buffer, 0, size);
+	if (!source->call_attach_specific_function("generate_stack", &walk))
+		walk.count = 0;
+	if (walk.count > walk.max_frames)
 		return -EFAULT;
-	}
-
-	// Both operands must be the same type: on arm64 Darwin uint64_t is
-	// unsigned long long while size_t is unsigned long, which libc++ rejects.
-	auto frames_to_copy =
-		std::min(static_cast<size_t>(frame_count - frames_to_skip),
-			 static_cast<size_t>(size / sizeof(uint64_t)));
-	auto size_to_copy = frames_to_copy * sizeof(uint64_t);
-	SPDLOG_DEBUG("Copied {} bytes of stack", size_to_copy);
-	if (size_to_copy > 0)
-		memcpy(buffer, frames + frames_to_skip, size_to_copy);
-	if (size > size_to_copy)
-		memset(static_cast<char *>(buffer) + size_to_copy, 0,
-		       size - size_to_copy);
-	return static_cast<int64_t>(size_to_copy);
+	const size_t skip = flags & BPF_F_SKIP_FIELD_MASK;
+	const bool invalid = walk.count && skip > walk.count;
+	const size_t copied = skip < walk.count ?
+		std::min<size_t>(size, (walk.count - skip) * sizeof(uint64_t)) : 0;
+	if (copied)
+		memcpy(dst, walk.frames + skip, copied);
+	if (size > copied)
+		memset(dst + copied, 0, size - copied);
+	return invalid ? -EFAULT : static_cast<int64_t>(copied);
 }
 
 } // extern "C"

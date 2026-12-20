@@ -57,8 +57,8 @@ scanners:
   `no_std` alone does not prohibit foreign allocator calls.
 - **Safe algorithms:** the target is `#[forbid(unsafe_code)]` on algorithm
   and business modules, with unavoidable FFI/raw SHM views isolated in minimal
-  audited boundaries. Handler slots, ring geometry, program audits and map
-  layout calculations enforce it. Map operations still access raw storage.
+  audited boundaries. Handler slots, ring geometry, program audits, map layouts
+  and `prog::helpers::algorithms` enforce it. Map operations still use raw storage.
 - **No reachable panic:** both Cargo profiles use `panic = "abort"`; the
   non-test `#[panic_handler]` calls the deliberately undefined
   `__bpftime_nostd_panic_forbidden`. A reachable Rust panic fails the final
