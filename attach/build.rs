@@ -1,4 +1,5 @@
 use std::{env, fs, path::PathBuf};
+#[rustfmt::skip]
 fn ctype(t: &str) -> String {
     if let Some(t) = t.strip_prefix("*const ") { return format!("const {} *", ctype(t)); }
     if let Some(t) = t.strip_prefix("*mut ") { return format!("{} *", ctype(t)); }
@@ -8,6 +9,7 @@ fn ctype(t: &str) -> String {
         "Lookup" | "Option<Lookup>" => "bpftime_attach_lookup_fn".into(), "SyscallSpec" => "bpftime_attach_syscall_spec".into(), _ => t.into(),
     }
 }
+#[rustfmt::skip]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/ffi.rs");
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else { return Ok(()); };
