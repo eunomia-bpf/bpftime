@@ -1,5 +1,6 @@
 add_library(bpftime-agent SHARED
   agent.cpp
+  $<$<PLATFORM_ID:Linux>:dlopen.c>
 )
 
 set(AGENT_DEPS spdlog::spdlog)
