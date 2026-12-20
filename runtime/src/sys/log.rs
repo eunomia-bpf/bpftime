@@ -6,18 +6,19 @@ extern "C" {
     fn mkdir(path: *const u8, mode: u32) -> i32;
     fn open(path: *const c_char, flags: i32, ...) -> i32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
-    fn pwritev(fd: i32, p: *const IoVec, n: i32, off: i64) -> isize;
+    fn writev(fd: i32, p: *const IoVec, n: i32) -> isize;
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn close(fd: i32) -> i32;
     fn rename(from: *const c_char, to: *const c_char) -> i32;
 }
 pub fn create(path: &mut [u8]) -> i32 {
-    // O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW
+    // O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW
     #[cfg(target_os = "macos")]
-    const FLAGS: i32 = 0x1000305;
+    const FLAGS: i32 = 0x100030d;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    const FLAGS: i32 = 0o2104101;
+    const FLAGS: i32 = 0o2106101;
     #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-    const FLAGS: i32 = 0o2404101;
+    const FLAGS: i32 = 0o2406101;
     for i in 1..path.len() {
         if path[i] == 0 {
             break;
@@ -46,12 +47,18 @@ pub fn disable(fd: i32) -> i32 {
     unsafe { close(fd) };
     -1
 }
-pub fn put(fd: i32, head: &[u8], msg: &[u8], off: i64) -> i32 {
+pub fn put(fd: i32, head: &[u8], msg: &[u8]) -> i32 {
+    use crate::logger::CAP;
     let iov = [head, msg, b"\n"].map(|s| IoVec(s.as_ptr(), s.len()));
-    let len = head.len() + msg.len() + 1;
-    if fd < 0 || unsafe { pwritev(fd, iov.as_ptr(), 3, off) } == len as isize {
-        fd
-    } else {
-        disable(fd)
+    let len = (head.len() + msg.len() + 1) as i64;
+    if unsafe { writev(fd, iov.as_ptr(), 3) } != len as isize {
+        return disable(fd);
     }
+    // Only the append straddling the cap can trim back to a complete record.
+    let pos = unsafe { lseek(fd, 0, 1) };
+    if pos > CAP as i64 && pos - len <= CAP as i64 {
+        unsafe { ftruncate(fd, pos - len) };
+        return disable(fd);
+    }
+    fd
 }
