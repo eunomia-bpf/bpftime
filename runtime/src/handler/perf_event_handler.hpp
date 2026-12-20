@@ -5,14 +5,12 @@
  */
 #ifndef _PERF_EVENT_HANDLER
 #define _PERF_EVENT_HANDLER
-#include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
@@ -23,7 +21,6 @@
 
 namespace bpftime
 {
-
 
 struct perf_sample_raw {
 	struct perf_event_header header;
@@ -37,29 +34,6 @@ struct perf_sample_lost {
 	uint64_t lost;
 	uint64_t sample_id;
 };
-
-/*
-Implementation on the perf event ring buffer
-
-There are two pointers, data_head and data_tail. Where data_head indicates the
-position the next output should be laid at, and data_tail points to the position
-the next input should read
-
-	    data_tail               data_head
-	    ^                       ^
-	    |                       |
-+-------+-------+-------+-------+--------+
-| empty | data1 | data2 | data3 | unused |
-+-------+-------+-------+-------+--------+
-0                                        buf_len
-When the emitter (the side that produce data) wants to output something:
-- check if data_head meets data_tail under the modular of buffer length
-- If not reached, put an instance of perf_sample_raw at data_head, fill it with
-corresponding data, then fill the data to output. Note that the data may be cut
-into two pieces, one of which will be laid at the tail, and another will be laid
-at the head, if the remaining buffer space at the tail is not enough
-- Add data_head with the corresponding size. modular with buf_len
-*/
 
 struct software_perf_event_buffer {
 	using segment_manager =
@@ -79,7 +53,8 @@ struct software_perf_event_buffer {
 	const perf_event_mmap_page &get_header_ref_const() const;
 	size_t mmap_size() const;
 	// Wrapped-write/append/output/lost/has_data protocol is in the no_std
-	// Rust core (bpftime_rs_perf_ring_*); this only holds mapping + geometry.
+	// Rust core (bpftime_rs_perf_ring_*); this only holds mapping +
+	// geometry.
 };
 
 struct software_perf_event_data {
@@ -88,7 +63,8 @@ struct software_perf_event_data {
 	int64_t config;
 	// Field `sample_type` of perf_event_attr
 	int32_t sample_type;
-	// Sampling configuration from perf_event_attr (period in ns or frequency in Hz)
+	// Sampling configuration from perf_event_attr (period in ns or
+	// frequency in Hz)
 	uint64_t sample_period_or_freq = 0;
 	bool is_freq = false;
 	int target_pid = -1;
@@ -107,8 +83,6 @@ struct software_perf_event_data {
 		boost::interprocess::managed_shared_memory &memory);
 	~software_perf_event_data();
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
-	perf_event_mmap_page &get_header_ref();
-	const perf_event_mmap_page &get_header_ref_const() const;
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
 	bool has_data() const;
