@@ -164,11 +164,9 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
 endif()
 target_link_options(bpftime-agent PUBLIC "${AGENT_EXPORT_DYNAMIC}")
 
-# Agent dlopen/uprobe tests. They instantiate the frida attach backend, so
-# they build only when frida is available (off on riscv64); the sources
-# themselves compile to nothing without BPFTIME_HAVE_FRIDA_ATTACH.
-if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND BPFTIME_ENABLE_FRIDA)
+# Agent integration tests. The dlopen/uprobe cases instantiate the frida
+# attach backend, whose compile definition and link dependency are guarded.
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(bpftime-agent-dlopen-helper
     test/assets/agent_dlopen_helper.c)
   target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
@@ -189,7 +187,8 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     set(_transformer_pthread_helper_expr "$<TARGET_FILE:bpftime-transformer-pthread-key-helper>")
   endif()
 
-  add_executable(bpftime_agent_tests test/test_agent_dlopen_uprobe.cpp)
+  add_executable(bpftime_agent_tests
+    test/test_agent_dlopen_uprobe.cpp test/test_process_filter.cpp)
   # Keep the in-process probe function large enough for Frida in Release.
   target_compile_options(bpftime_agent_tests PRIVATE -O0)
   foreach(_vm IN ITEMS llvm ubpf)
@@ -202,14 +201,18 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   if(BPFTIME_LLVM_JIT)
     target_link_options(bpftime_agent_tests PRIVATE -Wl,--export-dynamic)
   endif()
-  target_compile_definitions(bpftime_agent_tests PRIVATE
-    BPFTIME_HAVE_FRIDA_ATTACH=1)
+
   # Match the closure of the former combined runtime test binary: the
   # always-built Linux attach impls complete the static/LLVM link closure.
   target_link_libraries(bpftime_agent_tests PRIVATE
-    runtime bpftime_frida_uprobe_attach_impl
-    bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl
-    Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+    runtime bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl
+    ${AGENT_FILTER_RS_ARCHIVE} Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+  if(BPFTIME_ENABLE_FRIDA)
+    target_compile_definitions(bpftime_agent_tests PRIVATE
+      BPFTIME_HAVE_FRIDA_ATTACH=1)
+    target_link_libraries(bpftime_agent_tests PRIVATE
+      bpftime_frida_uprobe_attach_impl)
+  endif()
   if(TARGET bpftime-verifier)
     target_link_libraries(bpftime_agent_tests PRIVATE bpftime-verifier)
   endif()
@@ -221,10 +224,10 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   # includes frida headers directly names it; runtime and the trap target
   # propagate their include trees as PUBLIC usage requirements.
   target_include_directories(bpftime_agent_tests PRIVATE
-    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR}
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${AGENT_RS_GENERATED_DIR}
     "${CMAKE_SOURCE_DIR}/third_party/libbpf/include")
   add_dependencies(bpftime_agent_tests
-    bpftime-agent bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
+    bpftime-agent bpftime_agent_filter_rs bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
   if(TARGET bpftime_text_segment_transformer AND
      CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     add_dependencies(bpftime_agent_tests bpftime_text_segment_transformer

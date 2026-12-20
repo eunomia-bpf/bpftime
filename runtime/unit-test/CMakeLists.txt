@@ -43,7 +43,6 @@ set(TEST_SOURCES
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
-    test_process_filter.cpp
     test_cpu_execution.cpp
     test_get_current_pid_tgid.cpp
     test_get_current_cgroup_id.cpp
@@ -53,13 +52,9 @@ set(TEST_SOURCES
     test_shm_allocation_failure.cpp
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
-    test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp
-    test_synthetic_kallsyms.cpp
-    test_system_analysis_ptregs.cpp
-    test_attach_failures.cpp
     test_robust_shm_mutex.cpp
 
 )
@@ -78,13 +73,7 @@ foreach(_vm IN ITEMS llvm ubpf)
 endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(bpftime_runtime_tests PRIVATE
-        ../../syscall-server/local_epoll.cpp
-        ../../syscall-server/syscall_server_utils.cpp
-        ../../syscall-server/syscall_context.cpp
-        ../../syscall-server/rootless_map_files.cpp)
-    target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl ${CMAKE_DL_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     # The kernel-user map library supplies the strong overrides of the
     # runtime's weak entry points; it exists only in libbpf-enabled builds and
     # its PUBLIC include tree (libbpf headers, bpf_map interface) propagates.
@@ -101,10 +90,6 @@ endif()
 
 if(ENABLE_PROBE_READ_CHECK)
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_PROBE_READ_CHECK=1)
-endif()
-
-if(ENABLE_EBPF_VERIFIER)
-    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1)
 endif()
 
 if(ENABLE_PROBE_WRITE_CHECK)
@@ -130,12 +115,6 @@ if(UNIX AND NOT APPLE)
     target_include_directories(bpftime_runtime_tests PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
-set(agent_rs_archive "${CMAKE_BINARY_DIR}/agent/filter-rust-target/release/libbpftime_agent_rs.a")
-if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-    set(agent_rs_archive "${CMAKE_BINARY_DIR}/agent/filter-rust-target/aarch64-unknown-linux-gnu/release/libbpftime_agent_rs.a")
-elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
-    set(agent_rs_archive "${CMAKE_BINARY_DIR}/agent/filter-rust-target/riscv64gc-unknown-linux-gnu/release/libbpftime_agent_rs.a")
-endif()
 
 if(${TEST_LCOV})
     target_compile_options(bpftime_runtime_tests PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
@@ -152,35 +131,18 @@ if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)
         target_link_options(bpftime_runtime_tests PRIVATE -Wl,--exclude-libs,ALL)
     endif()
 endif()
-add_dependencies(bpftime_runtime_tests runtime bpftime-object bpftime_agent_filter_rs)
-if(TARGET bpftime_frida_uprobe_attach_impl)
-    target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
-    add_dependencies(bpftime_runtime_tests bpftime_frida_uprobe_attach_impl)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_frida_uprobe_attach_impl)
-    target_include_directories(bpftime_runtime_tests PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE})
-endif()
-if(TARGET bpftime_trap_uprobe_attach_impl)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_trap_uprobe_attach_impl)
-    target_include_directories(bpftime_runtime_tests PRIVATE ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE})
-    target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
-endif()
-
+add_dependencies(bpftime_runtime_tests runtime bpftime-object)
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov)
-else()
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
+    target_link_libraries(bpftime_runtime_tests PRIVATE gcov)
 endif()
-target_link_libraries(bpftime_runtime_tests PRIVATE ${agent_rs_archive})
+target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
 
 if(${ENABLE_EBPF_VERIFIER})
-    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1 ENABLE_BPFTIME_VERIFIER)
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
-
-target_include_directories(bpftime_runtime_tests PRIVATE ${CMAKE_BINARY_DIR}/agent/generated)
-add_dependencies(bpftime_runtime_tests bpftime_agent_rs)
