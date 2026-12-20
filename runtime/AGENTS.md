@@ -21,25 +21,20 @@ Safety Redlines and Host-process safety invariants are binding here.
   one recover-and-continue write lock. `HASH_OF_MAPS` stores its 4-byte inner
   map ids in `hash_table` and also keeps `should_lock = false`.
   `STACK_TRACE` is fully lock-free (L0): preallocated atomic buckets, a
-  fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes. All host
-  blocking-vs-`trylock` dispatch live
-  **exclusively** in `runtime/include/robust_shm_mutex.hpp`
-  (`bpftime::robust_shm_mutex`, `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST`;
-  GPU/PTX device-side spinlocks in `attach/nv_attach_impl/trampoline/` are out
-  of scope): forbid defining or calling raw host `pthread_mutex_*`,
-  `pthread_spinlock_t`, `boost::interprocess::interprocess_*mutex`, custom
-  spinlocks, or bespoke lock wrappers outside
-  `runtime/include/robust_shm_mutex.hpp`, and never nest
-  private inner locks inside legacy container maps (`QUEUE`, `STACK`, where
-  `should_lock = true` delegates locking solely to
-  `bpf_map_handler::map_lock` via `with_robust_shm_lock`). Adding any new
-  lock, new lock callsite, or lock
-  policy change outside the approved L0–L3 inventory in `DECISIONS.md` requires
-  an explicit recorded reason and prior maintainer approval. Lock poisoning
-  (taint / latch-on-death) is forbidden: new code must never introduce or move
-  structures onto a poison-on-death `robust_shm_mutex(false)` lock; design
-  shared-memory structures to be preallocated and crash-safe with lock-free
-  atomics or self-healing `robust_shm_recovering_mutex`.
+  fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes.
+  `QUEUE` and `STACK` use `queue_stack_map_data::lock` without nesting
+  `map_lock`.
+- Follow the host SHM lock boundary in `DECISIONS.md` (#1589). Only
+  `runtime/src/sys/lock.rs` calls pthread mutex functions and handles Linux
+  `EOWNERDEAD` recovery, including for `map_lock`. Never poison a lock.
+  `runtime/src/shm/lock.rs` forbids unsafe code and owns blocking dispatch,
+  bounded trylock (16 helper attempts, 128 for perf producers) and skip
+  accounting. Hash writers select a stripe in `runtime/src/map/hash.rs`.
+  Keep `runtime/include/robust_shm_mutex.hpp` a thin, nonthrowing RAII
+  facade over the generated C ABI. Do not add other host lock wrappers,
+  spinlocks or Boost interprocess mutexes. GPU/PTX device locks are separate.
+  New locks, callsites or policy changes require a recorded reason in
+  `DECISIONS.md` and prior maintainer approval.
 - Every internal fd (shared memory, eventfd, sockets) is `O_CLOEXEC`/
   `SOCK_CLOEXEC`, and process-local locks stay safe after a multi-threaded
   `fork()`.
