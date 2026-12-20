@@ -7,16 +7,16 @@
 #define _PERF_EVENT_HANDLER
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
 #endif
+#include "bpftime_flat_shm.hpp"
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include <variant>
@@ -62,31 +62,61 @@ at the head, if the remaining buffer space at the tail is not enough
 */
 
 struct software_perf_event_buffer {
-	using segment_manager =
-		boost::interprocess::managed_shared_memory::segment_manager;
 	int pagesize;
-	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
-	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
+	// Managed-segment name the single flat data segment is derived from,
+	// and that segment's creation size. Both are POD so the buffer object
+	// can itself live inside the managed segment without a host pointer.
+	char data_shm_name[BPFTIME_FLAT_SHM_NAME_CAP] = {};
+	size_t data_shm_size = 0;
+	// Page-aligned offset of [perf_event_mmap_page][power-of-two data ring]
+	// inside the flat data segment. Zero means no ring is allocated yet.
+	uint64_t buf_offset = 0;
 	size_t buf_size = 0;
 
-	software_perf_event_buffer(int pagesize, segment_manager *manager);
+	software_perf_event_buffer(int pagesize, const char *shm_name,
+				   size_t shm_size);
 	~software_perf_event_buffer();
 	software_perf_event_buffer(const software_perf_event_buffer &) = delete;
 	software_perf_event_buffer &
 	operator=(const software_perf_event_buffer &) = delete;
+	// Cold path: map the flat data segment in a process that only opened
+	// the managed segment. Missing segment is reported, not created.
+	int attach_flat() noexcept;
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
-	perf_event_mmap_page &get_header_ref();
-	const perf_event_mmap_page &get_header_ref_const() const;
+	perf_event_mmap_page &get_header_ref()
+	{
+		return *reinterpret_cast<perf_event_mmap_page *>(buf_ptr());
+	}
+	const perf_event_mmap_page &get_header_ref_const() const
+	{
+		return *reinterpret_cast<const perf_event_mmap_page *>(
+			buf_ptr());
+	}
 	int output_data(const void *buf, size_t size, bool *dropped = nullptr);
 	bool append_lost_record(uint64_t lost);
-	size_t mmap_size() const;
+	size_t mmap_size() const
+	{
+		const size_t page_size = static_cast<size_t>(pagesize);
+		return buf_size > page_size ? buf_size - page_size : 0;
+	}
 	bool has_data() const;
+
+	// Process-local address of the ring, or nullptr when this process has
+	// not attached the flat data segment yet. One base-plus-offset add.
+	uint8_t *buf_ptr() const noexcept
+	{
+		if (buf_offset == 0)
+			return nullptr;
+		auto *base = static_cast<uint8_t *>(flat_shm_base());
+		return base != nullptr ? base + buf_offset : nullptr;
+	}
 
     private:
 	bool append_record_parts(const void *first, size_t first_size,
 				 const void *second, size_t second_size,
 				 size_t padding_size = 0);
-	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	void write_wrapped(uint8_t *base, uint64_t offset, const void *src,
+			   size_t size);
 };
 
 struct software_perf_event_data {
@@ -101,9 +131,9 @@ struct software_perf_event_data {
 	int target_pid = -1;
 	int pagesize;
 	software_perf_event_buffer consumer_buffer;
-	// Published once with release semantics after buf_ptr is allocated;
-	// once true, the ring never relocates, so has_data()/mmap_size() and
-	// post-init ensure_mmap_buffer() are completely lock-free.
+	// Published once with release semantics after the flat segment ring is
+	// allocated; once true, the ring never relocates, so has_data()/
+	// mmap_size() and post-init ensure_mmap_buffer() stay lock-free.
 	std::atomic<bool> buffer_ready{ false };
 	std::atomic<uint64_t> lost_records{ 0 };
 	// Self-healing lock serializing first-time ring allocation and
@@ -111,8 +141,10 @@ struct software_perf_event_data {
 	mutable robust_shm_recovering_mutex write_lock;
 	software_perf_event_data(
 		int cpu, int64_t config, int32_t sample_type,
-		boost::interprocess::managed_shared_memory &memory);
+		boost::interprocess::managed_shared_memory &memory,
+		const char *shm_name);
 	~software_perf_event_data();
+	int attach_flat() noexcept { return consumer_buffer.attach_flat(); }
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;

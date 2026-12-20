@@ -50,7 +50,7 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 		boost::interprocess::create_only, SHM_NAME, 1 << 20);
 
 	const uint32_t max_ent = getpagesize();
-	bpftime::ringbuf_map_impl map(max_ent, shm);
+	bpftime::ringbuf_map_impl map(max_ent, shm, SHM_NAME);
 	auto *rb = map.get_ringbuf();
 
 	// 48 byte payloads take 56 bytes on the ring, and 56 divides

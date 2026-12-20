@@ -11,6 +11,7 @@
 #include "handler/handler_manager.hpp"
 #include "handler/link_handler.hpp"
 #include "handler/perf_event_handler.hpp"
+#include "bpftime_flat_shm.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -88,6 +89,9 @@ extern "C" bool bpftime_global_shm_is_initialized()
 extern "C" void bpftime_remove_global_shm()
 {
 	using namespace bpftime;
+	// Remove both segments of the session: the Boost managed segment and
+	// the single flat POSIX data segment holding ring/perf buffers.
+	flat_shm_unlink_base(get_global_shm_name());
 	if (boost::interprocess::shared_memory_object::remove(
 		    get_global_shm_name()) != false) {
 		SPDLOG_INFO("Global shm removed");
@@ -1046,6 +1050,11 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 			"NOT creating global shm. This is only for testing purpose.");
 		return;
 	}
+	// Best-effort map of the session's flat POSIX data segment. The segment
+	// is created lazily on the first ring/perf buffer allocation, so a
+	// session that never creates one leaves no extra /dev/shm file. A miss
+	// here is retried from the cold attach scan and from every allocator.
+	(void)flat_shm_attach(shm_name, 0, true, nullptr);
 	shm_generation =
 		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	bpftime_set_probe_read_window_config(get_runtime_config());

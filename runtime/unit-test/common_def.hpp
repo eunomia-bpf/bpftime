@@ -12,6 +12,7 @@
 #endif
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <unistd.h>
+#include <bpftime_flat_shm.hpp>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -108,16 +109,21 @@ static inline std::vector<int> allowed_test_cpus()
 #endif
 struct shm_remove {
 	std::string filename;
+	static void remove_named(const std::string &name)
+	{
+		// Remove both segments of a test session: the Boost managed
+		// segment and the single flat POSIX data segment.
+		bpftime::flat_shm_unlink_base(name.c_str());
+		boost::interprocess::shared_memory_object::remove(name.c_str());
+	}
 	shm_remove(const std::string &filename) : filename(filename)
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		remove_named(filename);
 	}
 
 	~shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		remove_named(filename);
 	}
 };
 

@@ -251,7 +251,7 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
-		"perf")(0, 0, 0, shm);
+		"perf")(0, 0, 0, shm, shared_memory_name.c_str());
 	REQUIRE(perf != nullptr);
 
 	const size_t ring_size = 1024 * 1024;
@@ -394,7 +394,7 @@ TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
-		"perf")(0, 0, 0, shm);
+		"perf")(0, 0, 0, shm, shared_memory_name.c_str());
 	REQUIRE(perf != nullptr);
 
 	event_payload dropped_before_mmap{ 0, 0 };
@@ -452,7 +452,7 @@ TEST_CASE("Software perf event mmap reports shared memory exhaustion",
 		shared_memory_size);
 
 	auto *perf = shm.construct<bpftime::software_perf_event_data>(
-		"perf")(0, 0, 0, shm);
+		"perf")(0, 0, 0, shm, shared_memory_name.c_str());
 	REQUIRE(perf != nullptr);
 
 	const size_t ring_size = 2 * 1024 * 1024;
@@ -1177,13 +1177,17 @@ TEST_CASE("Software perf buffers support native shared-memory mmap",
 	shm_remove remover{ std::string(name) };
 	managed_shared_memory memory(create_only, name.c_str(), 256 * 1024);
 	const size_t page = getpagesize();
-	bpftime::software_perf_event_buffer buffer(page, memory.get_segment_manager());
+	bpftime::software_perf_event_buffer buffer(
+		page, name.c_str(), memory.get_size());
 	REQUIRE(buffer.mmap_size() == 0);
 	auto *data = static_cast<uint8_t *>(buffer.ensure_mmap_buffer(3 * page));
 	REQUIRE(data != nullptr);
 	REQUIRE(reinterpret_cast<uintptr_t>(data) % page == 0);
-	const auto offset = data - static_cast<uint8_t *>(memory.get_address());
-	shared_memory_object object(open_only, name.c_str(), read_write);
+	// The ring lives in the flat "_data" POSIX segment, at a plain offset.
+	const auto offset = data -
+			   static_cast<uint8_t *>(bpftime::flat_shm_base());
+	shared_memory_object object(open_only, (name + "_data").c_str(),
+				     read_write);
 	mapped_region alias(object, read_write, offset, 3 * page);
 	auto &header = *static_cast<perf_event_mmap_page *>(alias.get_address());
 	buffer.get_header_ref().data_head = 99;
@@ -1214,7 +1218,7 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 		boost::interprocess::create_only, name.c_str(),
 		4 * 1024 * 1024);
 	auto *perf = shm.construct<bpftime::software_perf_event_data>("perf")(
-		0, 0, 0, shm);
+		0, 0, 0, shm, name.c_str());
 	REQUIRE(perf != nullptr);
 	const size_t ring_size = 64 * 1024;
 	void *raw = perf->ensure_mmap_buffer(getpagesize() + ring_size);

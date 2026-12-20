@@ -6,6 +6,7 @@
 #include "attach_private_data.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_shm.hpp"
+#include "bpftime_flat_shm.hpp"
 
 #include "handler/link_handler.hpp"
 #include "handler/map_handler.hpp"
@@ -266,6 +267,12 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 		return -1;
 	}
 	auto &handler = manager->get_handler(id);
+	// Cold setup: map the single flat session data segment once in this
+	// process, so every ringbuf and software perf buffer resolves by a
+	// base-plus-offset add without a per-object mapping. The call is
+	// idempotent and cached; a segment not created yet is retried on a
+	// later scan instead of failing the attach.
+	(void)flat_shm_attach(get_global_shm_name(), 0, true, nullptr);
 	if (const auto *prog_handler =
 		    std::get_if<bpf_prog_handler>(&handler)) {
 		if (int err = instantiate_prog_handler_at(

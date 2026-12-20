@@ -73,31 +73,52 @@ int ringbuf_map_impl::map_get_next_key(const void *key, void *next_key)
 }
 
 ringbuf::ringbuf(uint32_t max_ent,
-		 boost::interprocess::managed_shared_memory &memory)
-	: max_ent(max_ent),
-	  raw_buffer(static_cast<size_t>(getpagesize()) * 2 +
-			     static_cast<size_t>(max_ent) * 2,
-		     vec_allocator(memory.get_segment_manager()))
+		 boost::interprocess::managed_shared_memory &memory,
+		 const char *shm_name)
+	: max_ent(max_ent)
 {
-	const auto page_size = static_cast<size_t>(getpagesize());
-	consumer_pos = reinterpret_cast<unsigned long *>(&raw_buffer[0]);
-	producer_pos =
-		reinterpret_cast<unsigned long *>(&raw_buffer[page_size]);
-	data = reinterpret_cast<uint8_t *>(&raw_buffer[page_size * 2]);
+	page_size = static_cast<uint32_t>(getpagesize());
+	const size_t page_size_bytes = static_cast<size_t>(page_size);
+	const size_t total_size =
+		page_size_bytes * 2 + static_cast<size_t>(max_ent) * 2;
+	int err = 0;
+	void *raw = flat_shm_alloc(shm_name, memory.get_size(), total_size,
+				   &err);
+	if (raw == nullptr) {
+		SPDLOG_ERROR(
+			"ringbuf: failed to allocate {} bytes in the flat shm data segment: {}",
+			total_size, err);
+		return;
+	}
+	ring_offset = static_cast<uint8_t *>(raw) -
+		      static_cast<uint8_t *>(flat_shm_base());
+	ring_size = total_size;
+	// The flat segment is zero-filled on both bump allocation and recycle,
+	// so the consumer and producer positions already start at zero.
+}
+
+ringbuf::~ringbuf()
+{
+	flat_shm_free_attached(ring_offset, static_cast<size_t>(ring_size));
 }
 
 int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
 {
+	const ring_layout pointers = layout();
+	uint8_t *data_base = pointers.data;
+	unsigned long *consumer = pointers.consumer;
+	unsigned long *producer = pointers.producer;
+	if (data_base == nullptr)
+		return 0;
 	int64_t cnt = 0;
-	unsigned long cons_pos = smp_load_acquire(consumer_pos.get());
+	unsigned long cons_pos = smp_load_acquire(consumer);
 	bool got_new_data;
 	do {
 		got_new_data = false;
-		const unsigned long prod_pos =
-			smp_load_acquire(producer_pos.get());
+		const unsigned long prod_pos = smp_load_acquire(producer);
 		while (cons_pos < prod_pos) {
 			auto *len_ptr = reinterpret_cast<uint32_t *>(
-				data.get() + (cons_pos & mask()));
+				data_base + (cons_pos & mask()));
 			const uint32_t len = smp_load_acquire(len_ptr);
 			if (len & BPF_RINGBUF_BUSY_BIT)
 				return static_cast<int>(cnt);
@@ -109,13 +130,12 @@ int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
 					       BPF_RINGBUF_HDR_SZ;
 				int err = cb(ctx, sample, len);
 				if (err < 0) {
-					smp_store_release(consumer_pos.get(),
-							  cons_pos);
+					smp_store_release(consumer, cons_pos);
 					return err;
 				}
 				++cnt;
 			}
-			smp_store_release(consumer_pos.get(), cons_pos);
+			smp_store_release(consumer, cons_pos);
 		}
 	} while (got_new_data);
 	return static_cast<int>(cnt);
@@ -123,11 +143,17 @@ int ringbuf::fetch_data(int (*cb)(void *ctx, void *data, size_t len), void *ctx)
 
 bool ringbuf::has_data() const
 {
-	const auto cons_pos = smp_load_acquire(consumer_pos.get());
-	const auto prod_pos = smp_load_acquire(producer_pos.get());
+	const ring_layout pointers = layout();
+	uint8_t *data_base = pointers.data;
+	const unsigned long *consumer = pointers.consumer;
+	const unsigned long *producer = pointers.producer;
+	if (data_base == nullptr)
+		return false;
+	const auto cons_pos = smp_load_acquire(consumer);
+	const auto prod_pos = smp_load_acquire(producer);
 	if (cons_pos < prod_pos) {
 		auto *len_ptr = reinterpret_cast<const uint32_t *>(
-			data.get() + (cons_pos & mask()));
+			data_base + (cons_pos & mask()));
 		return (smp_load_acquire(len_ptr) & BPF_RINGBUF_BUSY_BIT) == 0;
 	}
 	return false;
@@ -153,6 +179,16 @@ void *ringbuf::reserve(size_t size, int self_fd)
 		errno = E2BIG;
 		return nullptr;
 	}
+	const ring_layout pointers = layout();
+	uint8_t *data_base = pointers.data;
+	unsigned long *consumer = pointers.consumer;
+	unsigned long *producer = pointers.producer;
+	if (data_base == nullptr) {
+		SPDLOG_ERROR(
+			"ringbuf map {} is not mapped in this process; cold attach has not run",
+			self_fd);
+		return nullptr;
+	}
 
 	// Publish BUSY_BIT headers before advancing producer_pos so a holder
 	// killed mid-reserve leaves a valid ring for the next recovered owner.
@@ -162,8 +198,8 @@ void *ringbuf::reserve(size_t size, int self_fd)
 		return nullptr;
 	}
 
-	const unsigned long cons_pos = smp_load_acquire(consumer_pos.get());
-	const unsigned long prod_pos = smp_load_acquire(producer_pos.get());
+	const unsigned long cons_pos = smp_load_acquire(consumer);
+	const unsigned long prod_pos = smp_load_acquire(producer);
 	const unsigned long off = prod_pos & mask();
 	const bool need_padding = off + total_size > max_ent;
 	const unsigned long record_pos =
@@ -175,7 +211,7 @@ void *ringbuf::reserve(size_t size, int self_fd)
 
 	uint32_t header_off = (uint32_t)off;
 	if (need_padding) {
-		auto pad = (ringbuf_hdr *)(uintptr_t)(data.get() + off);
+		auto pad = (ringbuf_hdr *)(uintptr_t)(data_base + off);
 		const uint32_t pad_len =
 			(uint32_t)(max_ent - off - BPF_RINGBUF_HDR_SZ);
 		pad->fd = self_fd;
@@ -185,13 +221,13 @@ void *ringbuf::reserve(size_t size, int self_fd)
 		header_off = 0;
 	}
 	auto header =
-		(ringbuf_hdr *)(uintptr_t)(data.get() + header_off);
+		(ringbuf_hdr *)(uintptr_t)(data_base + header_off);
 	header->fd = self_fd;
 	__atomic_store_n(&header->len, (uint32_t)size | BPF_RINGBUF_BUSY_BIT,
 			 __ATOMIC_RELEASE);
-	smp_store_release(producer_pos.get(), record_pos + total_size);
+	smp_store_release(producer, record_pos + total_size);
 
-	auto ptr = data.get() + header_off + BPF_RINGBUF_HDR_SZ;
+	auto ptr = data_base + header_off + BPF_RINGBUF_HDR_SZ;
 	SPDLOG_TRACE("ringbuf: reserved {} bytes at {}, fd {}", size,
 		     (void *)ptr, self_fd);
 	return ptr;
@@ -199,10 +235,14 @@ void *ringbuf::reserve(size_t size, int self_fd)
 
 void ringbuf::submit(const void *sample, bool discard)
 {
-	uintptr_t hdr_offset = mask() + 1 + ((uint8_t *)sample - data.get()) -
+	uint8_t *data_base = data();
+	if (data_base == nullptr)
+		return;
+	uintptr_t hdr_offset = mask() + 1 +
+			       ((uint8_t *)sample - data_base) -
 			       BPF_RINGBUF_HDR_SZ;
 	auto hdr =
-		(ringbuf_hdr *)((uintptr_t)data.get() + (hdr_offset & mask()));
+		(ringbuf_hdr *)((uintptr_t)data_base + (hdr_offset & mask()));
 
 	auto new_len = hdr->len & ~BPF_RINGBUF_BUSY_BIT;
 	if (discard)
@@ -216,18 +256,23 @@ void ringbuf::submit(const void *sample, bool discard)
 // BPF_RINGBUF_* header bits above.
 uint64_t ringbuf::query(uint64_t flags) const
 {
+	const ring_layout pointers = layout();
+	const unsigned long *consumer = pointers.consumer;
+	const unsigned long *producer = pointers.producer;
+	if (consumer == nullptr)
+		return 0;
 	switch (flags) {
 	case 0: /* BPF_RB_AVAIL_DATA */ {
-		unsigned long cons = smp_load_acquire(consumer_pos.get());
-		unsigned long prod = smp_load_acquire(producer_pos.get());
+		unsigned long cons = smp_load_acquire(consumer);
+		unsigned long prod = smp_load_acquire(producer);
 		return prod - cons;
 	}
 	case 1: /* BPF_RB_RING_SIZE */
 		return (uint64_t)mask() + 1;
 	case 2: /* BPF_RB_CONS_POS */
-		return smp_load_acquire(consumer_pos.get());
+		return smp_load_acquire(consumer);
 	case 3: /* BPF_RB_PROD_POS */
-		return smp_load_acquire(producer_pos.get());
+		return smp_load_acquire(producer);
 	default:
 		return 0;
 	}

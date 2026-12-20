@@ -13,12 +13,17 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
+#include "bpftime_flat_shm.hpp"
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include "bpf_attach_ctx.hpp"
 #endif
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -296,5 +301,112 @@ TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 	peer.destroy_ptr(bad_hash);
 	peer.destroy_ptr(bad_arr);
 	peer.destroy_ptr(arr);
+}
+#endif
+
+#if defined(__linux__)
+namespace
+{
+// Count /dev/shm entries whose name starts with the session prefix. The flat
+// design leaves exactly two: the managed segment and its "_data" segment.
+size_t count_session_shm_files(const std::string &prefix)
+{
+	size_t count = 0;
+	DIR *dir = opendir("/dev/shm");
+	if (dir == nullptr)
+		return 0;
+	while (dirent *entry = readdir(dir)) {
+		if (strncmp(entry->d_name, prefix.c_str(), prefix.size()) == 0)
+			++count;
+	}
+	closedir(dir);
+	return count;
+}
+
+int collect_sample(void *ctx, void *data, size_t len)
+{
+	auto *out = static_cast<std::vector<uint8_t> *>(ctx);
+	out->assign(static_cast<uint8_t *>(data),
+		    static_cast<uint8_t *>(data) + len);
+	return 0;
+}
+} // namespace
+
+TEST_CASE("ringbuf and software perf buffers share one flat shm segment",
+	  "[shm_safe][shm]")
+{
+	const std::string name =
+		"bpftime_flat_shm_test_" + std::to_string(getpid());
+	shm_segment_cleaner cleaner{ name };
+	flat_shm_unlink_base(name.c_str());
+
+	managed_shared_memory shm(create_only, name.c_str(), 4 * 1024 * 1024);
+
+	void *first_base = nullptr;
+	REQUIRE(flat_shm_attach(name.c_str(), shm.get_size(), false,
+				&first_base) == 0);
+	// A repeat attach is served from the process-local cached mapping: the
+	// segment is mapped exactly once per process.
+	void *second_base = nullptr;
+	REQUIRE(flat_shm_attach(name.c_str(), shm.get_size(), false,
+				&second_base) == 0);
+	REQUIRE(first_base == second_base);
+
+	constexpr uint32_t ring_capacity = 4096;
+	constexpr int ring_fd = 17;
+	uint64_t first_ring_offset = 0;
+	{
+		ringbuf_map_impl ring(ring_capacity, shm, name.c_str());
+		void *consumer_page = ring.get_consumer_page();
+		REQUIRE(consumer_page != nullptr);
+		REQUIRE(flat_shm_contains(consumer_page));
+		first_ring_offset =
+			reinterpret_cast<uint8_t *>(consumer_page) -
+			static_cast<uint8_t *>(flat_shm_base());
+
+		// Real reserve/submit/fetch round trip through the ring.
+		const std::string payload = "flat-shm-ring-payload";
+		void *sample = ring.reserve(payload.size(), ring_fd);
+		REQUIRE(sample != nullptr);
+		std::memcpy(sample, payload.data(), payload.size());
+		ring.submit(sample, false);
+		std::vector<uint8_t> received;
+		REQUIRE(ring.fetch_data(collect_sample, &received) == 1);
+		REQUIRE(std::string(received.begin(), received.end()) ==
+			payload);
+	}
+
+	// A second, equally sized ring created after the first was destroyed
+	// reuses the recycled range instead of extending the segment.
+	{
+		ringbuf_map_impl ring(ring_capacity, shm, name.c_str());
+		void *consumer_page = ring.get_consumer_page();
+		REQUIRE(consumer_page != nullptr);
+		const uint64_t reused_offset =
+			reinterpret_cast<uint8_t *>(consumer_page) -
+			static_cast<uint8_t *>(flat_shm_base());
+		REQUIRE(reused_offset == first_ring_offset);
+
+		auto *perf = shm.construct<software_perf_event_data>(
+			"flat_perf")(0, 0, 0, shm, name.c_str());
+		REQUIRE(perf != nullptr);
+		const size_t perf_ring = 1024 * 1024;
+		void *perf_buffer =
+			perf->ensure_mmap_buffer(getpagesize() + perf_ring);
+		REQUIRE(perf_buffer != nullptr);
+		REQUIRE(flat_shm_contains(perf_buffer));
+		REQUIRE(perf->get_header_ref().data_size == perf_ring);
+
+		const std::string event = "perf-event-payload";
+		REQUIRE(perf->output_data(event.data(), event.size()) == 0);
+		REQUIRE(perf->has_data());
+		shm.destroy_ptr(perf);
+	}
+
+	// No per-object shm files: only the managed and "_data" segments exist,
+	// both of which are removed at teardown with zero /dev/shm residue.
+	REQUIRE(count_session_shm_files(name) == 2);
+	flat_shm_unlink_base(name.c_str());
+	REQUIRE(count_session_shm_files(name) == 1);
 }
 #endif

@@ -83,7 +83,7 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
 	const char *MAP_NAME = "ringbuf_reserve_mp_map";
 	auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(MAP_NAME)(
-		RING_SIZE, shm);
+		RING_SIZE, shm, shm_name.c_str());
 	auto *rb = map_ptr->get_ringbuf();
 	constexpr size_t nr_threads = 4;
 	constexpr uint64_t per_thread = 1200;
@@ -167,7 +167,7 @@ TEST_CASE("Ringbuf reserve waits for a live lock holder",
 	shm_remove remover(shm_name.c_str());
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
+	bpftime::ringbuf_map_impl map(RING_SIZE, shm, shm_name.c_str());
 	auto *rb = map.get_ringbuf();
 	std::atomic<bool> holder_started{ false };
 	std::thread holder([&] {
@@ -200,7 +200,7 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	shm_remove remover(shm_name.c_str());
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
+	bpftime::ringbuf_map_impl map(RING_SIZE, shm, shm_name.c_str());
 	auto *rb = map.get_ringbuf();
 	int pipefd[2];
 	REQUIRE(pipe(pipefd) == 0);
@@ -248,7 +248,7 @@ TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
 	shm_remove remover(name.c_str());
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
+	bpftime::ringbuf_map_impl map(RING_SIZE, shm, name.c_str());
 	auto *rb = map.get_ringbuf();
 	struct item {
 		uint64_t tag;

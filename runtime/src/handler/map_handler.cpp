@@ -29,6 +29,7 @@
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
+#include <handler/handler_manager.hpp>
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include <bpf_map/shared/kernel_user_map.hpp>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
@@ -585,7 +586,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			return -EINVAL;
 		}
 		return make_impl.template operator()<ringbuf_map_impl>(
-			max_entries, memory);
+			max_entries, memory, get_global_shm_name());
 	}
 	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:

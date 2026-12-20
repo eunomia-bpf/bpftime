@@ -15,6 +15,17 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-19: back ringbuf and software perf buffers with one single big pre-mapped flat POSIX shared-memory segment, NCCL-style (#1436, supersedes the per-object segment design)**.
+
+  > 我们现在是不是要求只有一个或者两个大共享内存
+  > 你这样复杂度太搞了吧？不是说和 nccl一样，就一个大shm码
+  > 并行改
+
+  - **One segment per session, not one per buffer**: a session creates exactly one data segment (`<shm_name>_data`, `shm_open` + `ftruncate` + one `mmap`) that stays mapped for the whole session. Every ring buffer and software perf buffer occupies a page-aligned byte range inside it and stores only `(offset, size)`; each hot-path access is one base-plus-offset addition. There is no per-object `shm_open`/`mmap`/`munmap`, no segment hash table, no tombstone, no per-slot reader refcount or read lease, and no per-object `/dev/shm` file.
+  - **Bump allocation with a bounded fixed freelist**: the in-segment header (one page) holds `magic`, layout version, total size, a process-shared robust allocation mutex, an atomic bump offset and a fixed 64-slot free-block array. Destroyed buffers return their zeroed range to this freelist for same-session reuse; the allocation mutex is taken only on cold create/destroy paths and never on reserve/submit/output hot paths.
+  - **What is removed**: the per-object `bpftime_shm_region.hpp` layer (open-addressing mapping table, tombstones, `shm_region_lease`, active-reader drain and per-object unlink sweep) is deleted entirely. The five Boost `offset_ptr`/segment-manager allocation fields of the ring and perf buffers are replaced by plain integer offsets, eliminating the Boost allocation on these two hot-path buffers.
+  - **Crash and teardown semantics**: the segment is never unmapped per object, so use-after-`munmap` cannot occur; a holder killed mid-allocation is recovered through the existing self-healing robust mutex. Session teardown unlinks the single data segment alongside the managed segment, leaving no `/dev/shm` residue. `robust_shm_mutex.hpp` is untouched and no new lock primitive is introduced.
+
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
   > rust 重写也不应该膨胀吧

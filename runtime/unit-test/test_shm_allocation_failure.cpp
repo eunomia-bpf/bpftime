@@ -7,6 +7,7 @@
 
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
+#include "bpftime_flat_shm.hpp"
 
 #include "bpftime_shm_internal.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
@@ -31,6 +32,13 @@
 
 namespace
 {
+// Remove both segments of a test session: the Boost managed segment and the
+// flat POSIX data segment, so neither survives in /dev/shm.
+bool remove_test_session_shm(const std::string &name)
+{
+	bpftime::flat_shm_unlink_base(name.c_str());
+	return boost::interprocess::shared_memory_object::remove(name.c_str());
+}
 struct helper_result {
 	int status;
 	std::string output;
@@ -113,8 +121,7 @@ helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 		*shm_name_out = shm_name;
 	}
 	if (remove_before_start) {
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str());
+		remove_test_session_shm(shm_name);
 	}
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
@@ -177,8 +184,7 @@ helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 		REQUIRE(errno == EINTR);
 	}
 	if (cleanup_shm) {
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str());
+		remove_test_session_shm(shm_name);
 	}
 	return { status, std::move(output) };
 }
@@ -204,7 +210,7 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 		std::to_string(getpid());
 	unlink(ready_file.c_str());
 	unlink(release_file.c_str());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
@@ -291,7 +297,7 @@ helper_result run_agent_without_shm(bool load_with_dlopen = false)
 {
 	const std::string shm_name = "bpftime-agent-missing-shm-test-" +
 				     std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 	int output_pipe[2];
 	REQUIRE(pipe(output_pipe) == 0);
 
@@ -342,7 +348,7 @@ helper_result run_agent_without_shm(bool load_with_dlopen = false)
 	while (waitpid(pid, &status, 0) == -1) {
 		REQUIRE(errno == EINTR);
 	}
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 	return { status, std::move(output) };
 }
 
@@ -459,8 +465,7 @@ TEST_CASE("Syscall server exits safely with debug file logging",
 	std::string contents{ std::istreambuf_iterator<char>(log), {} };
 	unlink(log_path.c_str());
 	const bool shm_was_left =
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str());
+		remove_test_session_shm(shm_name);
 
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
@@ -499,9 +504,7 @@ TEST_CASE("Syscall server removes owned shared memory on normal exit",
 
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE_FALSE(
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str()));
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("Syscall server preserves shared memory it only opened",
@@ -509,7 +512,7 @@ TEST_CASE("Syscall server preserves shared memory it only opened",
 {
 	const std::string shm_name = "bpftime-shm-allocation-test-startup-ok-" +
 				     std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 	boost::interprocess::managed_shared_memory existing_segment(
 		boost::interprocess::create_only, shm_name.c_str(), 4 << 20);
 
@@ -521,9 +524,7 @@ TEST_CASE("Syscall server preserves shared memory it only opened",
 	REQUIRE(helper_shm_name == shm_name);
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str()));
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("Syscall server keeps shared memory while an agent pid is alive",
@@ -540,9 +541,7 @@ TEST_CASE("Syscall server keeps shared memory while an agent pid is alive",
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 	REQUIRE(result.output.empty());
-	REQUIRE(
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str()));
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("Syscall server keeps shared memory while a peer server pid is alive",
@@ -559,9 +558,7 @@ TEST_CASE("Syscall server keeps shared memory while a peer server pid is alive",
 	REQUIRE(WIFEXITED(result.status));
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 	REQUIRE(result.output.empty());
-	REQUIRE(
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str()));
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("Syscall server synthetic files use a cached private temp "
@@ -787,7 +784,7 @@ TEST_CASE("Client SHM_OPEN_ONLY and agent preload bypass wedged Boost segment_ma
 	REQUIRE(client_stdio.empty());
 
 	memory.cleanup();
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
@@ -796,7 +793,7 @@ TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
 {
 	const std::string shm_name =
 		"bpftime-shm-exhaustion-test-" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 	env_var_guard mb_guard("BPFTIME_SHM_MEMORY_MB");
 	env_var_guard fd_guard("BPFTIME_MAX_FD_COUNT");
 	REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
@@ -866,7 +863,7 @@ TEST_CASE("SHM exhaustion fails creation with ENOMEM and attached peers "
 	REQUIRE(WIFEXITED(status));
 	REQUIRE(WEXITSTATUS(status) == 0);
 
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	remove_test_session_shm(shm_name);
 }
 
 TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-stale shm",
@@ -879,7 +876,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 	{
 		const std::string shm =
 			"bpftime-shm-allocation-test-startup-ok-" + tag;
-		boost::interprocess::shared_memory_object::remove(shm.c_str());
+		remove_test_session_shm(shm);
 		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) == 0);
 		parent_shm_guard guard;
 		bpftime_destroy_global_shm();
@@ -939,8 +936,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 
 		guard.cleanup();
 		try {
-			boost::interprocess::shared_memory_object::remove(
-				shm.c_str());
+			remove_test_session_shm(shm);
 		} catch (...) {
 		}
 	}
@@ -972,7 +968,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		const std::string xa = "/tmp/bpftime-sa-x-" + tag;
 		const std::string rb = "/tmp/bpftime-sb-r-" + tag;
 		const std::string xb = "/tmp/bpftime-sb-x-" + tag;
-		boost::interprocess::shared_memory_object::remove(shm.c_str());
+		remove_test_session_shm(shm);
 
 		pid_t srv_a = spawn(ra, xa);
 		REQUIRE(wait_for_file(ra));
@@ -1010,8 +1006,7 @@ TEST_CASE("Preloaded syscall-server preserves live ringbuf and resets SIGKILL-st
 		for (const auto *p : { ra.c_str(), xa.c_str(), rb.c_str(), xb.c_str() })
 			unlink(p);
 		try {
-			boost::interprocess::shared_memory_object::remove(
-				shm.c_str());
+			remove_test_session_shm(shm);
 		} catch (...) {
 		}
 	}

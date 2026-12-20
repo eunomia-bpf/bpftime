@@ -10,11 +10,10 @@
 #endif
 #include "spdlog/spdlog.h"
 #include <bit>
-#include <boost/interprocess/detail/segment_manager_helper.hpp>
 #include <cstring>
 #include <handler/perf_event_handler.hpp>
+#include <handler/handler_manager.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <unistd.h>
 #include <cerrno>
 #include <limits>
@@ -117,38 +116,41 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	  data(boost::interprocess::make_managed_unique_ptr(
 		  mem.construct<software_perf_event_data>(
 			  boost::interprocess::anonymous_instance)(
-			  cpu, config, sample_type, mem),
+			  cpu, config, sample_type, mem,
+			  get_global_shm_name()),
 		  mem))
-
 {
 }
 
-software_perf_event_buffer::software_perf_event_buffer(int pagesize,
-						       segment_manager *manager)
-	: pagesize(pagesize), seg_mgr(manager), buf_ptr(nullptr), buf_size(0)
+software_perf_event_buffer::software_perf_event_buffer(
+	int pagesize, const char *shm_name, size_t shm_size)
+	: pagesize(pagesize), data_shm_size(shm_size)
 {
+	if (shm_name != nullptr) {
+		std::strncpy(data_shm_name, shm_name,
+			     BPFTIME_FLAT_SHM_NAME_CAP - 1);
+	}
 }
 
 software_perf_event_buffer::~software_perf_event_buffer()
 {
-	if (buf_ptr && seg_mgr)
-		seg_mgr->deallocate(buf_ptr.get());
+	// Recycle the range inside the session segment; the mapping itself
+	// stays alive for the whole session, so no munmap races a reader.
+	flat_shm_free_attached(buf_offset, buf_size);
 }
 
-const perf_event_mmap_page &
-software_perf_event_buffer::get_header_ref_const() const
+int software_perf_event_buffer::attach_flat() noexcept
 {
-	return *reinterpret_cast<const perf_event_mmap_page *>(buf_ptr.get());
-}
-
-perf_event_mmap_page &software_perf_event_buffer::get_header_ref()
-{
-	return *reinterpret_cast<perf_event_mmap_page *>(buf_ptr.get());
+	void *base = nullptr;
+	return flat_shm_attach(data_shm_name, data_shm_size, true, &base);
 }
 
 bool software_perf_event_buffer::has_data() const
 {
-	if (buf_ptr == nullptr || mmap_size() == 0)
+	if (buf_offset == 0 || mmap_size() == 0)
+		return false;
+	auto *base = static_cast<uint8_t *>(flat_shm_base());
+	if (base == nullptr)
 		return false;
 	auto &ref = get_header_ref_const();
 	return smp_load_acquire_u64(&ref.data_tail) !=
@@ -159,9 +161,10 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 						     int *err_out)
 {
 	const size_t page_size = static_cast<size_t>(pagesize);
-	if (buf_ptr != nullptr && buf_size > page_size) {
-		if (buffer_size <= buf_size)
-			return buf_ptr.get();
+	if (buf_offset != 0 && buf_size > page_size) {
+		uint8_t *existing = buf_ptr();
+		if (existing != nullptr && buffer_size <= buf_size)
+			return existing;
 		// Never relocate a live mapped ring; doing so would invalidate
 		// pointers already held by consumers.
 		if (err_out)
@@ -176,17 +179,17 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 			*err_out = -EINVAL;
 		return nullptr;
 	}
-	// Crash-safe one-time allocation: never frees an existing buffer during
-	// init, so a SIGKILLed holder cannot leave a dangling pointer or cause a
-	// double-free after EOWNERDEAD recovery.
-	void *raw = seg_mgr ? seg_mgr->allocate_aligned(
-				      buffer_size, page_size, std::nothrow) :
-			      nullptr;
+	// Crash-safe one-time allocation inside the session data segment:
+	// the range is never freed during init, so a SIGKILLed holder cannot
+	// leave a dangling offset or double-recycle after EOWNERDEAD recovery.
+	int err = 0;
+	void *raw = flat_shm_alloc(data_shm_name, data_shm_size, buffer_size,
+				   &err);
 	if (raw == nullptr) {
-		SPDLOG_ERROR("Unable to allocate {}-byte perf buffer",
-			     buffer_size);
+		SPDLOG_ERROR("Unable to allocate {}-byte perf buffer: {}",
+			     buffer_size, err);
 		if (err_out)
-			*err_out = -ENOMEM;
+			*err_out = err;
 		return nullptr;
 	}
 	std::memset(raw, 0, buffer_size);
@@ -194,14 +197,9 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 	hdr->data_offset = static_cast<uint64_t>(page_size);
 	hdr->data_size = buffer_size - page_size;
 	buf_size = buffer_size;
-	buf_ptr = static_cast<uint8_t *>(raw);
+	buf_offset = static_cast<uint8_t *>(raw) -
+		     static_cast<uint8_t *>(flat_shm_base());
 	return raw;
-}
-
-size_t software_perf_event_buffer::mmap_size() const
-{
-	const size_t page_size = static_cast<size_t>(pagesize);
-	return buf_size > page_size ? buf_size - page_size : 0;
 }
 
 bool software_perf_event_buffer::append_record_parts(const void *first,
@@ -219,7 +217,10 @@ bool software_perf_event_buffer::append_record_parts(const void *first,
 	if (mmap_size() == 0 || record_size > mmap_size()) {
 		return false;
 	}
-	auto &header = get_header_ref();
+	uint8_t *base = buf_ptr();
+	if (base == nullptr)
+		return false;
+	auto &header = *reinterpret_cast<perf_event_mmap_page *>(base);
 	uint64_t data_head = smp_load_acquire_u64(&header.data_head);
 	uint64_t data_tail = smp_load_acquire_u64(&header.data_tail);
 	const uint64_t used_size = data_head - data_tail;
@@ -238,16 +239,17 @@ bool software_perf_event_buffer::append_record_parts(const void *first,
 		return false;
 	}
 
-	write_wrapped(data_head, first, first_size);
+	write_wrapped(base, data_head, first, first_size);
 	if (second_size > 0) {
-		write_wrapped(data_head + first_size, second, second_size);
+		write_wrapped(base, data_head + first_size, second,
+			      second_size);
 	}
 	uint64_t new_head = data_head + record_size;
 	smp_store_release_u64(&header.data_head, new_head);
 	SPDLOG_DEBUG(
 		"Perf record of size {} outputed at head {}; new_head={} addr={:x}; available_size={}",
 		record_size, data_head, new_head,
-		(uintptr_t)(buf_ptr.get() + pagesize +
+		(uintptr_t)(base + pagesize +
 			    (data_head & (mmap_size() - 1))),
 		available_size);
 	return true;
@@ -297,10 +299,11 @@ int software_perf_event_buffer::output_data(const void *buf, size_t size,
 	return 0;
 }
 
-void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
-					       size_t size)
+void software_perf_event_buffer::write_wrapped(uint8_t *base,
+					       uint64_t offset,
+					       const void *src, size_t size)
 {
-	uint8_t *base_addr = buf_ptr.get() + pagesize;
+	uint8_t *base_addr = base + pagesize;
 	uint8_t *copy_start = base_addr + (offset & (mmap_size() - 1));
 	if (size + copy_start <= base_addr + mmap_size()) {
 		memcpy(copy_start, src, size);
@@ -314,10 +317,11 @@ void software_perf_event_buffer::write_wrapped(uint64_t offset, const void *src,
 
 software_perf_event_data::software_perf_event_data(
 	int cpu, int64_t config, int32_t sample_type,
-	boost::interprocess::managed_shared_memory &memory)
+	boost::interprocess::managed_shared_memory &memory,
+	const char *shm_name)
 	: cpu(cpu), config(config), sample_type(sample_type),
 	  pagesize(getpagesize()),
-	  consumer_buffer(pagesize, memory.get_segment_manager())
+	  consumer_buffer(pagesize, shm_name, memory.get_size())
 {
 }
 
@@ -379,7 +383,7 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
 {
 	if (buffer_ready.load(std::memory_order_acquire)) {
 		if (buffer_size <= consumer_buffer.buf_size)
-			return consumer_buffer.buf_ptr.get();
+			return consumer_buffer.buf_ptr();
 		if (err_out)
 			*err_out = -EINVAL;
 		return nullptr;
@@ -392,7 +396,7 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
 	}
 	if (buffer_ready.load(std::memory_order_acquire)) {
 		if (buffer_size <= consumer_buffer.buf_size)
-			return consumer_buffer.buf_ptr.get();
+			return consumer_buffer.buf_ptr();
 		if (err_out)
 			*err_out = -EINVAL;
 		return nullptr;

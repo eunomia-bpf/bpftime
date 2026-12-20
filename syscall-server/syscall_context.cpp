@@ -6,6 +6,7 @@
 #include "bpftime_logger.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
+#include "bpftime_flat_shm.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
@@ -2078,6 +2079,11 @@ static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
 	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
 		return false;
 	const auto &shm = bpftime::shm_holder.global_shared_memory;
+	// Ring and software perf buffers live in the flat POSIX data segment,
+	// which stays mapped for the whole session. Absorb consumer munmap
+	// calls on those ranges instead of tearing the shared mapping down.
+	if (bpftime::flat_shm_contains(addr))
+		return true;
 	// SHM_NO_CREATE leaves the segment default-constructed: it has no
 	// header, so mapped_region() would dereference a null pointer.
 	if (shm.get_open_type() == bpftime::shm_open_type::SHM_NO_CREATE)
