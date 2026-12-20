@@ -384,7 +384,7 @@ pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
+pub extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
     key_size: u32,
     value_size: u32,
     max_entries: u32,
