@@ -161,5 +161,45 @@ static inline bool has_data(bpftime::ringbuf_map_impl &m)
 					   m.producer_pos.get(), m.max_ent) != 0;
 }
 } // namespace ringbuf_test
+// LPM trie tests exercise the no_std Rust C ABI directly. Writers take the
+// storage's recovering robust lock so a dead writer never poisons later
+// operations; lookups stay lock-free, exactly as production does.
+#include <handler/map_handler.hpp>
+#include <robust_shm_mutex.hpp>
+
+static inline long lpm_update(bpftime::lpm_trie_storage *trie, const void *key,
+			      const void *value, uint64_t flags,
+			      bool blocking = true)
+{
+	return bpftime::with_robust_shm_lock(
+		true, blocking, trie->write_lock,
+		[&]() -> long {
+			return bpftime_runtime_rs_lpm_update(
+				trie->pool.data(), key, value, flags);
+		},
+		"lpm_trie");
+}
+
+static inline long lpm_delete(bpftime::lpm_trie_storage *trie, const void *key,
+			      bool blocking = true)
+{
+	return bpftime::with_robust_shm_lock(
+		true, blocking, trie->write_lock,
+		[&]() -> long {
+			return bpftime_runtime_rs_lpm_delete(trie->pool.data(),
+							     key);
+		},
+		"lpm_trie");
+}
+
+static inline void *lpm_lookup(bpftime::lpm_trie_storage *trie, const void *key)
+{
+	return bpftime_runtime_rs_lpm_lookup(trie->pool.data(), key, nullptr);
+}
+
+static inline uint64_t lpm_entries(bpftime::lpm_trie_storage *trie)
+{
+	return bpftime_runtime_rs_lpm_entry_count(trie->pool.data());
+}
 
 #endif

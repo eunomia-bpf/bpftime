@@ -70,23 +70,7 @@ set(sources
   src/bpf_map/userspace/array_map.cpp
   src/bpf_map/userspace/fix_hash_map.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
-
-  src/bpf_map/userspace/lpm_trie_map.cpp
 )
-
-if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
-  list(APPEND sources src/attach/bpf_attach_ctx_gpu.cpp)
-endif()
-
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  list(APPEND sources src/attach/bpf_attach_ctx_cuda.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_gdrcopy.cpp)
-  # Device (cuMemAlloc + CUDA IPC) and host (cudaHostRegister) GPU arrays
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_array_map.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_ringbuf_map.cpp)
-  list(APPEND sources src/bpf_map/gpu_kernel_shared/array_map_kernel_gpu.cpp)
-  list(APPEND sources src/bpf_map/gpu/nv_gpu_shared_hash_map.cpp)
-endif()
 
 if(UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF)
   list(APPEND sources
@@ -151,6 +135,7 @@ add_custom_command(
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
           ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/array_map.rs
           ${RUST_RS_DIR}/src/ringbuf_perf.rs
+          ${RUST_RS_DIR}/src/lpm_trie.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
@@ -212,16 +197,15 @@ if(UNIX AND NOT APPLE)
 endif()
 
 
+# The GPU map and CUDA attach sources live under attach/nv_attach_impl.
+# Linking that backend pulls in its CUDA includes/libraries transitively and,
+# via whole-archive, its strong GPU hook definitions override the runtime's
+# weak fallback symbols.
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  include(../cmake/cuda.cmake)
-  find_cuda()
-  message(STATUS "runtime CUDA libs= ${CUDA_LIBS}")
-  target_include_directories(${PROJECT_NAME} PUBLIC ${CUDA_INCLUDE_PATH} ${NV_ATTACH_IMPL_INCLUDE})
-  target_link_directories(${PROJECT_NAME} PUBLIC ${CUDA_LIBRARY_PATH})
-  target_link_libraries(${PROJECT_NAME} PUBLIC ${CUDA_LIBS} bpftime_nv_attach_impl cuda)
+  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_nv_attach_impl)
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_ENABLE_CUDA_ATTACH=1)
   add_dependencies(${PROJECT_NAME} bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
+  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm)
   target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
 endif()
 if(${BPFTIME_ENABLE_ROCM_ATTACH})

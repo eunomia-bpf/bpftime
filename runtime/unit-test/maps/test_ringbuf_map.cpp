@@ -49,6 +49,10 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 
 	const uint32_t max_ent = getpagesize();
 	bpftime::ringbuf_map_impl map(max_ent, shm);
+	REQUIRE(ringbuf_test::reserve(map, 1ULL << 30, MAP_FD) == nullptr);
+	REQUIRE(errno == E2BIG);
+	REQUIRE(ringbuf_test::reserve(map, 1ULL << 31, MAP_FD) == nullptr);
+	REQUIRE(errno == E2BIG);
 
 	// 48 byte payloads take 56 bytes on the ring, and 56 divides
 	// max_ent - 8 for 4 KiB pages: after filling the ring up to that point

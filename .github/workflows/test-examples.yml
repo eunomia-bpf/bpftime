@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-rust
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -108,7 +108,6 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - uses: ./.github/actions/setup-rust
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -124,11 +123,12 @@ jobs:
       - name: Install lcov (Ubuntu)
         if: ${{matrix.container.name=='ubuntu'}}
         run: |
-          apt-get update -y && apt-get install -y lcov tree libssl-dev
+          apt-get update -y && apt-get install -y lcov tree libssl-dev curl ca-certificates
       - name: Install lcov (Fedora)
         if: ${{matrix.container.name =='fedora'}}
         run: |
-          dnf install -y lcov tree openssl-devel
+          dnf install -y lcov tree openssl-devel curl
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build and install runtime (with llvm-jit)
         if: ${{matrix.enable_jit}}
         run: |
