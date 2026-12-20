@@ -487,6 +487,9 @@ int bpftime_is_ringbuf_map(int fd);
 int bpftime_is_array_map(int fd);
 int bpftime_is_perf_event_fd(int fd);
 int bpftime_is_prog_fd(int fd);
+// Bump the async tail-call prog-array generation; called by the no_std Rust
+// array map after a PROG_ARRAY update/delete so stale tail calls are detected.
+void bpftime_bump_async_prog_array_gen(void);
 int bpftime_is_map_fd(int fd);
 int bpftime_is_map_referenced_by_prog(int fd);
 int bpftime_is_prog_array(int fd);

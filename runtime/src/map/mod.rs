@@ -1,4 +1,4 @@
-pub(crate) mod array;
+#[rustfmt::skip] pub(crate) mod array;
 pub(crate) mod hash;
 pub(crate) mod lpm_trie;
 pub(crate) mod queue;
