@@ -6,7 +6,6 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_shm.hpp"
 #include "uprobe_attach_private_data.hpp"
-#include "frida_register_def.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <chrono>
 #include <cstddef>

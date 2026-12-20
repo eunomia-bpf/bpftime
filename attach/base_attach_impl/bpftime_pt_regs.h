@@ -9,17 +9,14 @@
 // The layouts and PT_REGS_* accessors mirror the kernel's
 // tools/lib/bpf/bpf_tracing.h so that an eBPF program compiled against
 // vmlinux.h reads the same offsets in userspace.
-//
-// NOTE: the include guard is deliberately shared with
-// attach/frida_uprobe_attach_impl/include/frida_register_def.hpp, which
-// defines identical x86_64 / aarch64 / arm layouts. Whichever header is
-// included first wins, so translation units that pull in both the frida and
-// the trap attach implementations do not see a duplicate definition.
-#ifndef _BPFTIME_FRIDA_PT_REGS
-#define _BPFTIME_FRIDA_PT_REGS
-#include <cstdint>
+#ifndef BPFTIME_PT_REGS_H
+#define BPFTIME_PT_REGS_H
+#include <stdint.h>
+
+#ifdef __cplusplus
 namespace bpftime
 {
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 
@@ -135,6 +132,11 @@ struct pt_regs {
 #error "Unsupported architecture"
 #endif
 
+#ifdef __cplusplus
 } // namespace bpftime
+typedef bpftime::pt_regs bpftime_pt_regs;
+#else
+typedef struct pt_regs bpftime_pt_regs;
+#endif
 
 #endif
