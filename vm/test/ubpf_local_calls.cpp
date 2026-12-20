@@ -6,6 +6,9 @@
 #include <sstream>
 #include <cstring>
 #include <elf.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -157,6 +160,17 @@ int main(int argc, char **argv)
 #endif
 	}
 #if defined(__linux__) && defined(__x86_64__)
+    {
+        std::fflush(stdout);
+        auto child=fork();check(child>=0,"failure-path fork failed");
+        if(child==0) {
+            rlimit limit{0,0};check(setrlimit(RLIMIT_FSIZE,&limit)==0,"file limit setup failed");
+            bpftime_ubpf_vm vm;check(vm.load_code(local,sizeof(local))==0,"failure-path load failed");
+            _exit(vm.compile().has_value()?1:0);
+        }
+        int status=0;check(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0,
+                            "ELF publication failure must return a compile error and preserve the host");
+    }
     {
         bpftime_ubpf_vm vm;
         const ebpf_inst nested[] = {

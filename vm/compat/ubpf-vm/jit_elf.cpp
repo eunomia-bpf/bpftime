@@ -8,9 +8,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <cstdlib>
-#include <cerrno>
-#include <limits>
 
 namespace bpftime::vm::ubpf {
 namespace {
@@ -79,6 +78,10 @@ int publish_jit_elf(const void *code, size_t size, const jit_cfi_row *rows,
  h.e_ehsize=sizeof(h);h.e_phoff=sizeof(h);h.e_phentsize=sizeof(Elf64_Phdr);h.e_phnum=1;
  h.e_shoff=sections_offset;h.e_shentsize=sizeof(Elf64_Shdr);h.e_shnum=4;h.e_shstrndx=3;
  Elf64_Phdr ph{PT_LOAD,PF_R|PF_X,page,page,0,size,size,page};
+ // Respect the host file-size limit before a write can raise SIGXFSZ.
+ struct rlimit limit{};
+ if(getrlimit(RLIMIT_FSIZE,&limit)) return -errno;
+ if(sections_offset+sizeof(sections)>limit.rlim_cur) return -EFBIG;
  char path[]="/tmp/bpftime-jit-XXXXXX";
  int fd=mkostemp(path,O_CLOEXEC);
  if(fd<0) return -errno;
