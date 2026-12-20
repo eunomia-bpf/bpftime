@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 use crate::ffi::{PathBuf, identity};
-pub struct Map {
+pub struct Map<'a> {
     pub lo: u64, pub hi: u64, pub offset: u64, pub inode: u64,
-    pub major: u32, pub minor: u32, pub read: bool, pub exec: bool, pub path: PathBuf,
+    pub major: u32, pub minor: u32, pub read: bool, pub exec: bool, pub path: &'a [u8],
 }
 /// Decode kernel octal escapes without allocating or changing Unix bytes.
 pub fn unescape(b: &[u8]) -> Option<PathBuf> {
-    let (mut out, mut i) = (PathBuf::new(), 0);
+    let (mut out, mut i) = (PathBuf::new()?, 0);
     while i < b.len() {
         let byte = if b.get(i) == Some(&b'\\') && b.get(i+1..i+4).is_some_and(|s| s.iter().all(|c| (b'0'..=b'7').contains(c))) {
             let v = ((b[i+1]-b'0') << 6) | ((b[i+2]-b'0') << 3) | (b[i+3]-b'0'); i += 4; v
@@ -15,12 +15,22 @@ pub fn unescape(b: &[u8]) -> Option<PathBuf> {
     }
     Some(out)
 }
+fn unescape_in_place(b: &mut [u8]) -> Option<&[u8]> {
+    let (mut i, mut n) = (0, 0);
+    while i < b.len() {
+        let byte = if b.get(i) == Some(&b'\\') && b.get(i+1..i+4).is_some_and(|s| s.iter().all(|c| (b'0'..=b'7').contains(c))) {
+            let v = ((b[i+1]-b'0') << 6) | ((b[i+2]-b'0') << 3) | (b[i+3]-b'0'); i += 4; v
+        } else { let v = b[i]; i += 1; v };
+        if byte == 0 || n >= 4095 { return None; } *b.get_mut(n)? = byte; n += 1;
+    }
+    b.get(..n)
+}
 fn parse_hex_u64(b: &[u8]) -> Option<u64> { u64::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok() }
 fn parse_hex_u32(b: &[u8]) -> Option<u32> { u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok() }
 pub fn maps(mut visit: impl FnMut(&Map) -> bool) {
     let Some(mut reader) = crate::ffi::Reader::open(b"/proc/self/maps") else { return };
-    let mut raw = [0; 8192];
-    while let Some(line) = reader.line(&mut raw) {
+    let Some(mut raw) = crate::ffi::Mapping::scratch(16640) else { return };
+    while let Some(line) = reader.line(raw.bytes_mut()) {
         let mut cols = line.split(|&c| c == b' ' || c == b'\t').filter(|s| !s.is_empty());
         let Some(range) = cols.next() else { continue };
         let Some(dash) = range.iter().position(|&c| c == b'-') else { continue };
@@ -36,9 +46,13 @@ pub fn maps(mut visit: impl FnMut(&Map) -> bool) {
         let after_inode = (inode_bytes.as_ptr() as usize - line.as_ptr() as usize) + inode_bytes.len();
         let Some(rest) = line.get(after_inode..) else { continue };
         let path_raw = rest.iter().position(|&c| c != b' ' && c != b'\t').map(|p| &rest[p..]).unwrap_or(b"");
-        let Some(path) = unescape(path_raw) else { continue };
+        // Decode in the shared line buffer, preserving byte paths without a second copy.
+        let start = path_raw.as_ptr() as usize - line.as_ptr() as usize;
+        let length = line.len();
+        let (read, exec) = (perms.first() == Some(&b'r'), perms.get(2) == Some(&b'x'));
+        let Some(path) = raw.bytes_mut().get_mut(start..length).and_then(unescape_in_place) else { continue };
         if visit(&Map { lo, hi, offset, inode, major, minor,
-            read: perms.first() == Some(&b'r'), exec: perms.get(2) == Some(&b'x'),
+            read, exec,
             path }) { break; }
     }
 }
@@ -67,7 +81,7 @@ pub fn resolve_map_file(name: &[u8]) -> Option<PathBuf> {
     let mut result = None;
     maps(|m| {
         if m.hi <= start || m.lo >= end { return false; }
-        if m.path.starts_with(b"/") && !m.path.ends_with(b" (deleted)") && file_matches(&m.path, m.inode, m.major, m.minor) { result = Some(m.path.clone()); }
+        if m.path.starts_with(b"/") && !m.path.ends_with(b" (deleted)") && file_matches(&m.path, m.inode, m.major, m.minor) { result = PathBuf::from(m.path); }
         true
     });
     result

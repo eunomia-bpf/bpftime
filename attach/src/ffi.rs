@@ -1,21 +1,26 @@
 //! OS and C ABI boundary. All storage is bounded and owned by the caller.
 use core::{ffi::{c_char, c_void, CStr}, ops::Deref};
-use crate::syscall_parse::Lookup;
-#[derive(Clone)]
-pub struct PathBuf { data: [u8; 4096], len: usize }
+pub type Lookup = Option<unsafe extern "C" fn(i32, i32, *const c_char, *mut c_char, usize) -> i32>;
+pub fn lookup(f: Lookup, op: i32, id: i32, text: &[u8], out: &mut [u8]) -> Option<i32> {
+    let f = f?; let path = if text.is_empty() { None } else { Some(PathBuf::from(text)?) };
+    Some(unsafe { f(op, id, path.as_ref().map_or(core::ptr::null(), |p| p.as_ptr()), out.as_mut_ptr().cast(), out.len()) })
+}
+// Cold, scoped scratch mapping keeps PATH_MAX storage off arbitrary host stacks.
+// Mapping failure follows the existing skipped-attachment path.
+pub struct PathBuf { data: Mapping, len: usize }
 impl PathBuf {
-    pub fn new() -> Self { Self { data: [0; 4096], len: 0 } }
+    pub fn new() -> Option<Self> { Some(Self { data: Mapping::scratch(4096)?, len: 0 }) }
     pub fn from(b: &[u8]) -> Option<Self> {
         if b.contains(&0) || b.len() >= 4096 { return None; }
-        let mut p = Self::new(); p.data.get_mut(..b.len())?.copy_from_slice(b); p.len = b.len(); Some(p)
+        let mut p = Self::new()?; p.data.bytes_mut().get_mut(..b.len())?.copy_from_slice(b); p.len = b.len(); Some(p)
     }
     pub fn push(&mut self, b: u8) -> Option<()> {
         if self.len >= 4095 || b == 0 { return None; }
-        *self.data.get_mut(self.len)? = b; self.len += 1; Some(())
+        *self.data.bytes_mut().get_mut(self.len)? = b; self.len += 1; Some(())
     }
-    pub fn as_ptr(&self) -> *const c_char { self.data.as_ptr().cast() }
+    pub fn as_ptr(&self) -> *const c_char { self.data.ptr.cast() }
 }
-impl Deref for PathBuf { type Target = [u8]; fn deref(&self) -> &[u8] { self.data.get(..self.len).unwrap_or(&[]) } }
+impl Deref for PathBuf { type Target = [u8]; fn deref(&self) -> &[u8] { self.data.bytes().get(..self.len).unwrap_or(&[]) } }
 extern "C" {
     fn open(path: *const c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
@@ -25,7 +30,7 @@ extern "C" {
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     fn mmap(addr: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, n: usize) -> i32;
-    #[cfg(target_os = "linux")] fn fstat(fd: i32, out: *mut u64) -> i32;
+    #[cfg(target_os = "linux")] fn stat(path: *const c_char, out: *mut u64) -> i32;
 }
 struct File(i32);
 impl File { fn open(path: &[u8]) -> Option<Self> {
@@ -37,30 +42,30 @@ impl File { fn open(path: &[u8]) -> Option<Self> {
 impl Drop for File { fn drop(&mut self) { unsafe { close(self.0); } } }
 pub fn pid() -> u32 { unsafe { getpid() as u32 } }
 pub fn executable() -> Option<PathBuf> {
-    let mut p = PathBuf::new();
+    let mut p = PathBuf::new()?;
     #[cfg(target_os = "linux")]
-    let n = unsafe { readlink(c"/proc/self/exe".as_ptr(), p.data.as_mut_ptr(), 4096) };
+    let n = unsafe { readlink(c"/proc/self/exe".as_ptr(), p.data.bytes_mut().as_mut_ptr(), 4096) };
     #[cfg(not(target_os = "linux"))]
     let n = { extern "C" { fn _NSGetExecutablePath(out: *mut c_char, size: *mut u32) -> i32; }
         let mut size = 4096;
-        if unsafe { _NSGetExecutablePath(p.data.as_mut_ptr().cast(), &mut size) } != 0 { return None; }
-        p.data.iter().position(|b| *b == 0)? as isize };
+        if unsafe { _NSGetExecutablePath(p.data.bytes_mut().as_mut_ptr().cast(), &mut size) } != 0 { return None; }
+        p.data.bytes().iter().position(|b| *b == 0)? as isize };
     if n <= 0 || n >= 4096 { return None; } p.len = n as usize; Some(p)
 }
 pub fn identity(path: &[u8]) -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")] {
-        let f = File::open(path)?;
+        let p = PathBuf::from(path)?;
         // Linux x86_64, aarch64 and riscv64 stat start with dev/ino; the
         // aligned buffer exceeds each platform's complete stat structure.
         let mut st = [0u64; 32];
-        if unsafe { fstat(f.0, st.as_mut_ptr()) } != 0 { return None; }
+        if unsafe { stat(p.as_ptr(), st.as_mut_ptr()) } != 0 { return None; }
         Some((st[0], st[1]))
     }
     #[cfg(not(target_os = "linux"))] { let _ = path; None }
 }
-pub struct Reader { file: File, buf: [u8; 4096], pos: usize, end: usize }
+pub struct Reader { file: File, buf: [u8; 512], pos: usize, end: usize }
 impl Reader {
-    pub fn open(path: &[u8]) -> Option<Self> { Some(Self { file: File::open(path)?, buf: [0;4096], pos: 0, end: 0 }) }
+    pub fn open(path: &[u8]) -> Option<Self> { Some(Self { file: File::open(path)?, buf: [0;512], pos: 0, end: 0 }) }
     pub fn line<'a>(&mut self, out: &'a mut [u8]) -> Option<&'a [u8]> {
         let (mut n, mut overflow) = (0, false);
         loop {
@@ -77,6 +82,14 @@ impl Reader {
 }
 pub struct Mapping { ptr: *mut c_void, len: usize }
 impl Mapping {
+    pub fn scratch(len: usize) -> Option<Self> {
+        #[cfg(target_os = "linux")] let flags = 0x22;
+        #[cfg(not(target_os = "linux"))] let flags = 0x1002;
+        let ptr = unsafe { mmap(core::ptr::null_mut(), len, 3, flags, -1, 0) };
+        if ptr as isize == -1 { None } else { Some(Self { ptr, len }) }
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), self.len) } }
+
     pub fn open(path: &[u8]) -> Option<Self> {
         let f = File::open(path)?;
         let len = unsafe { lseek(f.0, 0, 2) };

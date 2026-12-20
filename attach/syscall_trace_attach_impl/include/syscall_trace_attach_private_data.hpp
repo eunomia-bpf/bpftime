@@ -7,23 +7,29 @@ namespace bpftime
 {
 namespace attach
 {
-enum syscall_kprobe_abi : int32_t {
+namespace syscall_kprobe_abis { enum type : int32_t {
 	syscall_wrapper,
 	do_mmap,
 	do_munmap,
 	sys_connect,
 	sys_accept4,
-};
+}; }
+using syscall_kprobe_abi = syscall_kprobe_abis::type;
 
-enum syscall_trace_event : int32_t {
+namespace syscall_trace_events { enum type : int32_t {
 	syscall,
 	sched_process_fork,
 	sched_process_exec,
 	sched_process_exit,
-};
+}; }
+using syscall_trace_event = syscall_trace_events::type;
 
 // Parsed fields live in the generated C descriptor; callers invoke the C parser.
 struct syscall_trace_attach_private_data : public attach_private_data, public bpftime_attach_syscall_spec {
+private:
+    // The obsolete generic factory must fail at compile time after a merge.
+    using attach_private_data::initialize_from_string;
+public:
 	syscall_trace_attach_private_data() : bpftime_attach_syscall_spec{-1, 1, 0, 0} {}
 	// Kernel trace_entry IDs are 16-bit. Reserve a disjoint positive range
 	// for rootless IDs, decoded before consulting tracefs or callback arrays.

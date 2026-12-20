@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
-use core::ffi::c_char;
-pub type Lookup = Option<extern "C" fn(i32, i32, *const c_char, *mut c_char, usize) -> i32>;
+use crate::ffi::Lookup;
 const ENOENT: i32 = -2; const EINVAL: i32 = -22; const EEXIST: i32 = -17; const BASE: i32 = 0x40000000;
 fn nr(lookup: Lookup, name: &str) -> Option<i32> {
     if name.is_empty() { return None; }
-    let name = crate::ffi::PathBuf::from(name.as_bytes())?; let id = lookup?(0, 0, name.as_ptr(), core::ptr::null_mut(), 0);
+    let id = crate::ffi::lookup(lookup, 0, 0, name.as_bytes(), &mut [])?;
     (id >= 0).then_some(id)
 }
 fn decimal(s: &str) -> Option<i32> {
@@ -40,13 +39,12 @@ pub fn parse(input: &[u8], lookup: Lookup, out: &mut [i32; 4]) -> i32 {
     let Some(id) = decimal(s) else { return EINVAL; };
     if id >= BASE {
         let (offset, n) = (id - BASE, (id - BASE) / 2 - 1);
-        if n >= 0 && !lookup.is_some_and(|f| f(2, n, core::ptr::null(), core::ptr::null_mut(), 0) != 0) { return EINVAL; }
+        if n >= 0 && !crate::ffi::lookup(lookup, 2, n, &[], &mut []).is_some_and(|v| v != 0) { return EINVAL; }
         out[0] = n; out[1] = (offset % 2 == 0) as i32;
         return 0;
     }
     let mut buf = [0u8; 256];
-    let Some(f) = lookup else { return EEXIST };
-    if f(1, id, core::ptr::null(), buf.as_mut_ptr().cast(), buf.len()) <= 0 { return EEXIST; }
+    if crate::ffi::lookup(lookup, 1, id, &[], &mut buf).unwrap_or(0) <= 0 { return EEXIST; }
     let Some(end) = buf.iter().position(|b| *b == 0) else { return EEXIST };
     let Ok(tp) = core::str::from_utf8(&buf[..end]) else { return EEXIST };
     match tp {
