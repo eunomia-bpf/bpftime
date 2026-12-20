@@ -116,7 +116,8 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// construction, before any VM backend or audit sees the stream. A
 	// reachable poison then returns early with an unspecified r0, and
 	// the warning below keeps that failed relocation visible.
-	static_assert(sizeof(ebpf_inst) == 8);
+	static_assert(sizeof(ebpf_inst) == 8 && offsetof(ebpf_inst, code) == 0 &&
+		      offsetof(ebpf_inst, off) == 2 && offsetof(ebpf_inst, imm) == 4);
 	bpftime_rs_neutralize_core_poison(
 		insns.data(), insns.size(), name,
 		[](size_t pc, const void *context) noexcept {
