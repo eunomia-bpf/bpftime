@@ -9,14 +9,7 @@
 #include "bpftime_shm_safe.hpp"
 #include "spdlog/spdlog.h"
 #include <boost/interprocess/offset_ptr.hpp>
-extern "C" {
-void bpftime_rs_handler_table_init(void *table, uint32_t capacity) noexcept;
-int32_t bpftime_rs_handler_table_is_allocated(const void *table, uint32_t capacity, int32_t fd) noexcept;
-int32_t bpftime_rs_handler_table_find_free(const void *table, uint32_t capacity) noexcept;
-int32_t bpftime_rs_handler_table_reserve(void *table, uint32_t capacity, int32_t fd) noexcept;
-void bpftime_rs_handler_table_publish(void *table, uint32_t capacity, int32_t fd) noexcept;
-void bpftime_rs_handler_table_clear(void *table, uint32_t capacity, int32_t fd) noexcept;
-}
+#include <bpftime_runtime_rs.h>
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
 #include <handler/map_handler.hpp>
