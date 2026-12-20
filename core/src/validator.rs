@@ -22,16 +22,13 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
             return Err(Error::Validation);
         }
         if a.width == z.width && a.len == z.len {
-            for k in 0..a.len {
-                if a.relative != Relative::None
-                    && k >= a.displacement
-                    && k < a.displacement + a.width
-                {
-                    continue;
-                }
-                if src.get(s + k) != b.bytes.get(d + k) {
-                    return Err(Error::Validation);
-                }
+            let left = window(src, s, a.len)?;
+            let right = window(&b.bytes, d, z.len)?;
+            let end = a.displacement + a.width;
+            if left.get(..a.displacement) != right.get(..a.displacement)
+                || left.get(end..) != right.get(end..)
+            {
+                return Err(Error::Validation);
             }
         } else if !matches!(
             (a.relative, a.width, z.width),
@@ -66,8 +63,6 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
             if new != expected || crate::delta(expected, dst + (d + z.len) as u64, 32).is_err() {
                 return Err(Error::Validation);
             }
-        } else if window(src, s, a.len)? != window(&b.bytes, d, z.len)? {
-            return Err(Error::Validation);
         }
         s += a.len;
         d += z.len;

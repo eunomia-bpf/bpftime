@@ -37,9 +37,7 @@ pub fn window(b: &[u8], start: usize, len: usize) -> Result<&[u8]> {
 pub fn write(b: &mut [u8], start: usize, v: &[u8]) -> Result<()> {
     let end = start.checked_add(v.len()).ok_or(Error::Range)?;
     let dst = b.get_mut(start..end).ok_or(Error::Capacity)?;
-    for (d, s) in dst.iter_mut().zip(v) {
-        *d = *s;
-    }
+    dst.copy_from_slice(v);
     Ok(())
 }
 pub mod hotpatch;
