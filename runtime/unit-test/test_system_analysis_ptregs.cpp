@@ -347,19 +347,18 @@ TEST_CASE("raw tracepoint links execute programs with pt_regs contexts",
 	constexpr uint64_t raw_link_cookie = 0x5a17c0001ULL;
 	int maps[2], links[2], prog = -1;
 	union bpf_attr attr{};
-	attr.raw_tracepoint = {
-		.name = reinterpret_cast<uint64_t>("sys_enter"),
-		.prog_fd = UINT32_MAX,
-	};
-	REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
-				     sizeof(attr)) == -1);
-	REQUIRE(errno == EBADF);
 	auto require_open_error = [&](int expected) {
 		errno = 0;
 		REQUIRE(server.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr,
 					     sizeof(attr)) == -1);
 		REQUIRE(errno == expected);
 	};
+	// A non-existent program descriptor is rejected with EBADF.
+	attr.raw_tracepoint = {
+		.name = reinterpret_cast<uint64_t>("sys_enter"),
+		.prog_fd = UINT32_MAX,
+	};
+	require_open_error(EBADF);
 	for (int i = 0; i < 2; ++i) {
 		maps[i] = bpftime_maps_create(-1, "raw_observed", map_attr);
 		REQUIRE(maps[i] >= 0);
