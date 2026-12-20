@@ -1803,62 +1803,6 @@ uint64_t bpftime_get_smp_processor_id() noexcept
 	return (uint64_t)cpu;
 }
 
-#define ETH_HLEN 14 /* Total octets in header.	 */
-
-/* Userspace XDP context for the userspace XDP example. The canonical layout
- * lives in example/xdp-counter/userspace_xdp.h; keep these fields identical. */
-struct xdp_md_userspace {
-	uint64_t data;
-	uint64_t data_end;
-	uint32_t data_meta;
-	uint32_t ingress_ifindex;
-	uint32_t rx_queue_index;
-	uint32_t egress_ifindex;
-	// additional fields
-	uint64_t buffer_start; // record the start of the available buffer
-	uint64_t buffer_end; // record the end of the available buffer
-};
-
-long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset) noexcept
-{
-	// We don't use xdp meta data
-	uint64_t data = xdp->data + offset;
-	if (unlikely(data > xdp->data_end - ETH_HLEN) || data > xdp->buffer_end)
-		return -EINVAL;
-	if (data < xdp->buffer_start) {
-		// The requested head is before the buffer, so the head can only
-		// move as far as buffer_start. Move the packet there so that the
-		// bytes xdp->data is about to point at are the packet, and so the
-		// move stays inside [buffer_start, buffer_end): the old form
-		// computed the destination as
-		// buffer_start + (buffer_start - data), which both lands past the
-		// requested head and can run beyond buffer_end.
-		uint64_t len = xdp->data_end - xdp->data;
-		if (len > xdp->buffer_end - xdp->buffer_start)
-			return -EINVAL;
-		memmove(reinterpret_cast<void *>(xdp->buffer_start),
-			reinterpret_cast<void *>(xdp->data), len);
-		data = xdp->buffer_start;
-	}
-	xdp->data = data;
-	return 0;
-}
-
-long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
-			     int delta) noexcept
-{
-	// We don't use xdp meta data
-	uint64_t data = xdp_md->data_end + delta;
-	if (data < xdp_md->data || data < xdp_md->buffer_start ||
-	    data > xdp_md->buffer_end) {
-		return -EINVAL;
-	}
-	if (delta > 0)
-		memset(reinterpret_cast<void *>(xdp_md->data_end), 0, delta);
-	xdp_md->data_end = data;
-	return 0;
-}
-
 using namespace bpftime;
 
 int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,

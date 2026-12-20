@@ -6,6 +6,31 @@ extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
 }
+
+#[forbid(unsafe_code)]
+impl crate::ffi::XdpMd {
+    pub(crate) fn head(&self, delta: i32) -> Option<(u64, usize)> {
+        const ETH_HLEN: u64 = 14;
+        let head = self.data.checked_add_signed(delta.into())?;
+        if head > self.data_end.checked_sub(ETH_HLEN)? || self.data_end > self.buffer_end {
+            return None;
+        }
+        // Out of headroom: relocate the packet exactly to buffer_start.
+        // The source must fit too, and the two ranges may overlap.
+        if head < self.buffer_start {
+            let len = usize::try_from(self.data_end.checked_sub(self.data)?).ok()?;
+            return (self.data >= self.buffer_start).then_some((self.buffer_start, len));
+        }
+        Some((head, 0))
+    }
+
+    pub(crate) fn tail(&self, delta: i32) -> Option<u64> {
+        let end = self.data_end.checked_add_signed(delta.into())?;
+        let start = self.data.max(self.buffer_start);
+        (self.data_end >= start && (start..=self.buffer_end).contains(&end)).then_some(end)
+    }
+}
+
 pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);

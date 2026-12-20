@@ -28,10 +28,9 @@ fn ctype(t: &str) -> String {
     if let Some(inner) = t.strip_prefix("*const ") {
         return format!("const {} *", ctype(inner));
     }
-    if matches!(t, "QueueStackMap" | "BloomFilter" | "StackTraceMap") {
-        return t.into();
-    }
     match t {
+        "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "XdpMd" => t,
+        "c_long" => "long",
         "c_void" => "void",
         "u8" => "uint8_t",
         "ProgFdValidate" => "int32_t (*)(int32_t)",

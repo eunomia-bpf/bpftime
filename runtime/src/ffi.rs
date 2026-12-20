@@ -10,7 +10,20 @@ use crate::{
     },
     prog::helpers::{self, PoisonNotify, ProbeRead},
 };
-use core::ffi::c_void;
+use core::ffi::{c_long, c_void};
+
+// Match example/xdp-counter/userspace_xdp.h, including the unused metadata.
+#[repr(C)]
+pub struct XdpMd {
+    pub(crate) data: u64,
+    pub(crate) data_end: u64,
+    data_meta: u32,
+    ingress_ifindex: u32,
+    rx_queue_index: u32,
+    egress_ifindex: u32,
+    pub(crate) buffer_start: u64,
+    pub(crate) buffer_end: u64,
+}
 
 #[repr(C)]
 pub struct QueueStackMap {
@@ -475,6 +488,32 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 {
     lpm_trie::bpftime_runtime_rs_lpm_entry_count(base)
+}
+
+// The caller owns the context and its packet buffer for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_xdp_adjust_head(ctx: *mut XdpMd, delta: i32) -> c_long {
+    let x = &mut *ctx;
+    let Some((head, len)) = x.head(delta) else {
+        return -22;
+    };
+    if len != 0 {
+        core::ptr::copy(x.data as *const u8, head as *mut u8, len);
+    }
+    x.data = head;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_xdp_adjust_tail(ctx: *mut XdpMd, delta: i32) -> c_long {
+    let x = &mut *ctx;
+    let Some(end) = x.tail(delta) else {
+        return -22;
+    };
+    if delta > 0 {
+        core::ptr::write_bytes(x.data_end as *mut u8, 0, delta as usize);
+    }
+    x.data_end = end;
+    0
 }
 
 #[no_mangle]
