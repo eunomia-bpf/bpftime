@@ -119,7 +119,7 @@ TEST_CASE("PID namespace identity translates on cache fill and refreshes on fork
 	if (child == 0) {
 		if (setenv("BPFTIME_HOST_PROCFS", dir, 1) != 0)
 			_exit(1);
-		bpftime::reload_agent_bootstrap_config_from_env();
+		bpftime_runtime_rs_bootstrap_reload();
 		const uint64_t first = (uint64_t(40001) << 32) | 40002;
 		if (call_helper() != first)
 			_exit(2);
@@ -152,7 +152,7 @@ TEST_CASE("PID namespace identity falls back when procfs is unavailable")
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		setenv("BPFTIME_HOST_PROCFS", "/nonexistent/bpftime-procfs", 1);
-		bpftime::reload_agent_bootstrap_config_from_env();
+		bpftime_runtime_rs_bootstrap_reload();
 		_exit(helper_matches_this_process() ? 0 : 1);
 	}
 	int status = 0;
@@ -320,7 +320,7 @@ TEST_CASE("PID cold and cached default calls fit a guarded small stack",
 		rlimit cores{0, 0};
 		setrlimit(RLIMIT_CORE, &cores);
 		unsetenv("BPFTIME_HOST_PROCFS");
-		bpftime::reload_agent_bootstrap_config_from_env();
+		bpftime_runtime_rs_bootstrap_reload();
 		pid_small_stack_expected = (uint64_t(getpid()) << 32) | current_tid();
 		const size_t page = sysconf(_SC_PAGESIZE);
 		void *area = mmap(nullptr, 3 * page, PROT_NONE,

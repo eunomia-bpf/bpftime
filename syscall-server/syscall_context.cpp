@@ -495,7 +495,8 @@ syscall_context::syscall_context()
 	SPDLOG_DEBUG("Resolved original libc function pointers");
 	// FIXME: merge this into the runtime config
 	load_config_from_env();
-	auto runtime_config = bpftime::construct_runtime_config_from_env();
+	bpftime::runtime_config runtime_config;
+	bpftime_runtime_rs_config_from_env(&runtime_config, DEFAULT_LOGGER_OUTPUT_PATH);
 	SPDLOG_INFO("Init bpftime syscall mocking..");
 	SPDLOG_INFO("The log will be written to: {}",
 		    runtime_config.get_logger_output_path());

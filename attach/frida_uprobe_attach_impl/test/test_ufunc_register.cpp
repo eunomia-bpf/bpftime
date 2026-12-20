@@ -42,7 +42,7 @@ static int test_register_ufunc()
 		2,
 		false
 	};
-	bpftime_ufunc_register_ufunc(1, func2);
+	bpftime_runtime_rs_ufunc_register(1, &func2);
 
 	struct ebpf_ufunc_func_info func1 = {
 		"print_func",
@@ -53,7 +53,7 @@ static int test_register_ufunc()
 		2,
 		false
 	};
-	bpftime_ufunc_register_ufunc(2, func1);
+	bpftime_runtime_rs_ufunc_register(2, &func1);
 	return 0;
 }
 

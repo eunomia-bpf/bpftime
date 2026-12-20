@@ -33,7 +33,7 @@ constexpr uint64_t DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES = 4096;
 // entry points (checked against build-generated bpftime_runtime_rs.h in runtime).
 extern "C" {
 extern uint32_t probe_read_window_config_snapshot;
-void bpftime_runtime_rs_config_from_env(void *out) noexcept;
+void bpftime_runtime_rs_config_from_env(void *out, const void *default_log_output) noexcept;
 void bpftime_runtime_rs_bootstrap_reload() noexcept;
 const void *bpftime_runtime_rs_bootstrap_get() noexcept;
 void bpftime_runtime_rs_probe_window_set(const void *config) noexcept;
@@ -153,33 +153,6 @@ struct runtime_config {
 	}
 };
 static_assert(std::is_trivially_copyable_v<runtime_config>);
-
-// Thin inline bridges to the no_std Rust implementation; the Rust PODs use the
-// same field order, so passing their address across the ABI is byte identical.
-inline const agent_bootstrap_config &
-get_agent_bootstrap_config() noexcept
-{
-	return *static_cast<const agent_bootstrap_config *>(
-		bpftime_runtime_rs_bootstrap_get());
-}
-inline void reload_agent_bootstrap_config_from_env() noexcept
-{
-	bpftime_runtime_rs_bootstrap_reload();
-}
-inline void bpftime_set_probe_read_window_config(
-	const runtime_config &config) noexcept
-{
-	bpftime_runtime_rs_probe_window_set(&config);
-}
-
-// Get the bpftime configuration from the environment variables
-// If the shared memory is not int, this should be called first
-inline runtime_config construct_runtime_config_from_env() noexcept
-{
-	runtime_config config;
-	bpftime_runtime_rs_config_from_env(&config);
-	return config;
-}
 
 } // namespace bpftime
 

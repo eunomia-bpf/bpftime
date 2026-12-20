@@ -38,7 +38,8 @@ constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
 // bookkeeping fails open instead of interpreting foreign memory as slots.
 constexpr const char *DEFAULT_ALIVE_AGENT_PIDS_NAME = "bpftime_alive_agent_pids_v2";
 constexpr const char *DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME = "bpftime_alive_syscall_server_pids_v2";
-inline const char *get_global_shm_name() { return get_agent_bootstrap_config().global_shm_name; }
+inline const char *get_global_shm_name() { return static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->global_shm_name; }
 struct shm_remove {
 	shm_remove() : shm_remove(get_global_shm_name()) {}
 	explicit shm_remove(const char *name) { boost::interprocess::shared_memory_object::remove(name); }

@@ -203,9 +203,11 @@ TEST_CASE("Map-free local programs run without shared memory",
 {
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_NO_CREATE);
+	runtime_config expected_config;
+	bpftime_runtime_rs_config_from_env(&expected_config, DEFAULT_LOGGER_OUTPUT_PATH);
 	REQUIRE(std::string(shm_holder.global_shared_memory.get_runtime_config()
 				    .get_vm_name()) ==
-		construct_runtime_config_from_env().get_vm_name());
+		expected_config.get_vm_name());
 	const ebpf_inst insns[] = {
 		{ EBPF_OP_MOV64_IMM, 0, 0, 0, 42 },
 		{ EBPF_OP_EXIT, 0, 0, 0, 0 },

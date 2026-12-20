@@ -210,7 +210,9 @@ static int run_ebpf_program(const std::filesystem::path &elf,
 		SPDLOG_INFO("Memory size: {}", mem.size());
 
 	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_NO_CREATE);
-	bpftime_set_runtime_config(bpftime::construct_runtime_config_from_env());
+	bpftime::runtime_config config;
+	bpftime_runtime_rs_config_from_env(&config, DEFAULT_LOGGER_OUTPUT_PATH);
+	bpftime_set_runtime_config(std::move(config));
 	const ebpf_inst insn[1] = {};
 	bpftime::bpftime_prog bpftime_prog(insn, 0, "bpf_main");
 	bpftime::bpftime_helper_group::get_kernel_utils_helper_group()

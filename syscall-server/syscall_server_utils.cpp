@@ -583,7 +583,8 @@ int start_up(syscall_context &ctx)
 {
 	std::call_once(startup_state().once, [&ctx]() {
 		SPDLOG_INFO("Starting syscall server..");
-		auto runtime_config = construct_runtime_config_from_env();
+		bpftime::runtime_config runtime_config;
+		bpftime_runtime_rs_config_from_env(&runtime_config, DEFAULT_LOGGER_OUTPUT_PATH);
 		SPDLOG_INFO("Initialize syscall server");
 
 		startup_state().shm_name = get_global_shm_name();
