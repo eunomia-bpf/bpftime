@@ -19,7 +19,7 @@ From the repository root, on Linux:
 
 ```sh
 # Ubuntu build prerequisites (or equivalent packages on other distributions):
-sudo apt-get install build-essential cmake ninja-build git libboost-dev zlib1g-dev python3
+sudo apt-get install build-essential cmake ninja-build git zlib1g-dev python3
 git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog \
   third_party/argparse third_party/ubpf
 git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
@@ -34,11 +34,10 @@ ctest --test-dir build-library -R '^runtime_library_' --output-on-failure
 ```
 
 On macOS (Apple Silicon), install prerequisites with
-`brew install cmake ninja boost` and use the same CMake commands above. The
-test driver checks Boost.Interprocess's Darwin fallback directory
-`/tmp/boost_interprocess` instead of Linux-only `/dev/shm`, and counts open
-descriptors through `/dev/fd`. No root privileges or kernel eBPF support are
-required on either platform.
+`brew install cmake ninja` and use the same CMake commands above. The
+test driver checks POSIX shared memory by name with Python 3.8 or newer.
+The example counts open descriptors through `/dev/fd` on macOS. No root
+privileges or kernel eBPF support are required on either platform.
 
 Arguments are `[events [cycles [interpreter|jit]]]`; defaults are `5 1 interpreter`.
 For example, `runtime_library 37 32 jit` repeats the full lifecycle 32 times.
@@ -49,8 +48,7 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 The CMake target links `runtime` and `bpftime_simple_attach_impl`. Transitive
 dependencies are `bpftime_vm`, `bpftime_ubpf_vm`, `libubpf.a`, `spdlog`, zlib,
-and the platform thread/math/dynamic-loader libraries. Boost.Interprocess
-provides the shared-memory implementation through headers.
+and the platform thread/math/dynamic-loader libraries.
 
 The target also includes `bpftime_ubpf_vm_obj` directly: this retains the VM's
 constructor-based factory registration, which an ordinary static-library link
@@ -94,8 +92,8 @@ Other configurations may add their own link/build dependencies.
    cascade from a link to its event; it does not close the underlying OS fds.
 8. `bpftime_destroy_global_shm()` unmaps this process's runtime;
    `bpftime_remove_global_shm()` unlinks its uniquely named segment.
-   The session guard also cleans up after an exception, including registry
-   allocation failure after exclusive SHM creation. An existing-name error
+   The runtime unlinks the new segment if registry allocation fails
+   during exclusive creation. An existing-name error
    never grants ownership and never unlinks that segment.
 
 The runtime uses one global SHM session per process. Concurrent **process**
