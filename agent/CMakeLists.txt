@@ -105,7 +105,8 @@ if(BPFTIME_ENABLE_FRIDA)
   target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
 endif()
 if(${BPFTIME_BUILD_WITH_LIBBPF})
-  target_link_libraries(bpftime-agent PUBLIC bpftime_syscall_trace_attach_impl)
+  target_link_libraries(bpftime-agent PUBLIC bpftime_syscall_trace_attach_impl
+    bpftime_kernel_user_map_impl)
 endif()
 
 if(TARGET bpftime_trap_uprobe_attach_impl)

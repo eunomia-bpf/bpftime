@@ -438,15 +438,14 @@ may cross the syscall-server / attach boundary.
   shared-memory layout and crash recovery, `LD_PRELOAD` zero-allocation
   hot-path redlines, dead-owner recovery, cross-process races, and Frida/trap
   attach mechanics — and keep each one short and lean.
-- **New mechanisms need a maintainer's agreement first.** Before writing a
-  new lock or other synchronization primitive, a new shared-memory layout or
-  attach path, a new thread, constructor, environment variable or protocol, or
-  a change of more than about 100 production lines, describe the problem and
-  the approach and get a maintainer's agreement. Submit changes directly as
-  pull requests; an issue is not a prerequisite. Describe the design and any
-  open questions in the pull request, and link or record the agreement there.
-  A maintainer's pull-request comment is sufficient; approvals already
-  recorded in an issue or pull-request comment remain valid.
+- **Start implementing directly; merging a new mechanism requires maintainer agreement.**
+  Do not ask or block before writing code — once a direction is given, start
+  implementing and submit changes directly as pull requests (an issue is not a
+  prerequisite). For a new lock or synchronization primitive, a new
+  shared-memory layout or attach path, a new thread, constructor, environment
+  variable or protocol, describe the design and open questions in the pull
+  request; merging a new mechanism still requires maintainer agreement (a
+  maintainer's pull-request or issue comment is sufficient).
 - **Alternative designs in reviews are options.** A review that suggests a
   different design writes it as an option for the maintainers to choose, not
   as a fix the author must make. Until a maintainer chooses it, it does not
@@ -471,8 +470,8 @@ Before opening or updating a pull request, self-review against this checklist:
 3. Is there any over-testing or any unnecessary mock test (fake stubs, script slicing, source-regex checks, or mock scaffolding in place of real execution)?
 4. Can more than half of the diff be cut while still fixing the root cause?
 5. Are any new shared libraries or cross-process state strictly necessary?
-6. Does it reverse an entry in `DECISIONS.md`, or add a new
-   mechanism without recorded maintainer agreement?
+6. Does it reverse an entry in `DECISIONS.md`, or attempt to merge a new
+   mechanism without maintainer agreement?
 7. Does the PR open with `## Requirement Source (Verbatim Human Quote)`
    quoting the human author/maintainer verbatim (or concrete autonomous
    bug-fix evidence) and include `## Mechanisms & Simplicity`, with no

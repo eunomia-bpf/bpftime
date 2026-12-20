@@ -20,6 +20,21 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 把 cpp 都删掉
   > 重写了也得删掉
   > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+- **2026-12-20: never ask or block on pre-implementation approval; start work directly, keep the Frida replacement outside `bpftime`, and delete replaced C++ in Rust runtime rewrites** (#1419, #1461).
+
+  > 不要放在 bpftime 里面
+  >
+  > 别问我
+  >
+  > 禁止问我，说了必须开工，改掉错误的decisition，这不是我的原话
+  >
+  > 把 cpp 都删掉
+  >
+  > 新机制合并还是要同意
+
+  - **Start work directly; merge-time agreement for new mechanisms**: corrects and supersedes the erroneous 2026-11-26 entry (whose numbered "new mechanisms are agreed on first / >100 lines" quote was not the maintainer's verbatim words) and the residual pre-implementation gate in 2026-11-28. Never ask or block before starting work — implement and open pull requests directly; merging a new mechanism still requires maintainer agreement.
+  - **Frida replacement lives outside `bpftime` (#1419)**: the minimal, zero-dependency inline binary instrumentation library replacing `frida-gum` is developed in a separate repository outside `bpftime`, not added inside `bpftime`.
+  - **Delete replaced C++ in Rust runtime rewrites**: every Rust rewrite slice under `runtime/` must delete the replaced C++ implementation instead of keeping parallel C++ and Rust implementations side-by-side, so every slice achieves net line reduction.
 
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
@@ -57,6 +72,19 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - **Flat fixed layout, no custom container**: every handler name is an inline fixed `char[N]` in the existing shared-memory structs (map/program 40, uprobe module 160, kprobe function and attach argument 128 bytes). No `std::string`, Boost string, pointer, or allocator remains in a name field. The per-slot size follows target alignment (216 bytes on x86_64, 224 on arm64); an architecture-neutral `static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <= 2 MiB)` keeps the default 6144-slot table inside the smallest 2 MiB segment on every target.
   - **Bounded spill pool and lock-free reuse contract**: names from 128 to 2047 bytes use one preallocated flat array of 32 cells of 2048 bytes in the handler manager, referenced only by an integer `long_name_idx`; no pointer, heap container, lock, or syscall. Each cell has one `uint32_t` state accessed only through the portable `__atomic` builtins, one identical contract for writers and readers (a compare-and-swap with acquire-release on winning the claim and relaxed order on contention, release stores, and an acquire load, so the same code builds with both GCC and libc++): `0` free, `1` claimed, `2` ready. A writer claims a free cell with that compare-and-swap, fills it, then publishes `2` with release; readers acquire-load and accept only `2`, so a partial write is never observed. A writer killed while filling leaves the cell at `1`, costing one cell rather than serving stale contents. The owning handler returns the cell to `0` on destruction and the cell is claimable again; each successful store pairs with exactly one release. A name past its inline capacity or the 2048-byte cell returns `-ENAMETOOLONG` at the handler creation path instead of being truncated, with no partial handler or claimed cell left behind.
+
+- **2026-12-19: move the libbpf-calling kernel-user shared maps out of `runtime/` into a dedicated `attach/kernel_user_map_impl/` library** (#1459).
+
+  > 直接调用 libbpf 的内核-用户态共享映射 这个也可以移动出去到 attach 里面，专门一个 lib？这样可以确保 runtime 不需要链接链接libbpf
+
+  - **Link boundary, no new CMake option**: the generic kernel-user map and the shared perf event array (plus the local fd-table helper) and the `bpf_prog_test_run`/BTF libbpf calls leave `runtime/` for a standalone `attach/kernel_user_map_impl/` static library that has zero Frida/Capstone dependency and is the only component linking `libbpf`/`elf`/`z`. `runtime/CMakeLists.txt` no longer links `bpf`/`libbpf` or adds libbpf include directories, and no build option, flag or environment variable is introduced; the library is added only under the existing `UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF` gate. This builds on the #1437 unification rather than reversing it: the single generic `kernel_user_map_impl` moves as-is.
+  - **Direct weak linking, no registry or initializer call**: the runtime declares the `bpftime_kernel_user_*` and `bpftime_kernel_*` entry points in `bpftime_shm.hpp` and defines each as a one-line `__attribute__((weak))` fallback that returns `-EOPNOTSUPP`, `nullptr` or `false`, so `libruntime.a` resolves on its own with zero libbpf symbols. The attach library supplies the matching strong definitions and wraps its archive with `--whole-archive`, guaranteeing the strong objects are present and win the link over the weak fallbacks whenever a process (agent, syscall server, or a libbpf-enabled test) links the library. There is no registration table, no callback struct, no `initialize()` call and no constructor: linking the library is the whole wiring. A libbpf-free or macOS build keeps only the fallbacks and rejects the map family with the existing error behavior.
+  - **Behavior preserved, no handler internals cross the boundary**: the shared-memory storage, the process-local fd/ringbuf slot tables and the perf-event transporter program move unchanged as pure renames. `map_init()` constructs the concrete implementation through the weak allocator and publishes the raw pointer itself; element operations and teardown pass that pointer and the map type straight to the strong functions, which call the typed implementation directly. The runtime never names the concrete libbpf-backed type, and the pre-existing third-party `bpftime_register_map_ops` table stays solely for opted-in external maps exactly as on master.
+  - **RISC-V link context — define the `btf__parse_raw` test wrapper on every Linux architecture so the RISC-V link resolves** (technical context for this relocation, not a separate decision):
+    - **One linker option, one matching wrapper definition on every Linux arch**: `runtime/unit-test/CMakeLists.txt` passes `-Wl,--wrap=btf__parse_raw` to `bpftime_runtime_tests` on all Linux architectures because the moved `kernel_user_map_impl` object calls `btf__parse_raw` on every arch. The wrapper in `test_probe.cpp` was compiled only under `__x86_64__`/`__aarch64__`, so on riscv64 the wrap reference had no definition and the final link failed. The fix widens the wrapper guard from the x86/arm arch list to `defined(__linux__) && BPFTIME_BUILD_WITH_LIBBPF`, keeping the seam definition in the same binary the all-Linux seam option is applied to, with no CMake link-flag change and no new option.
+    - **Test-only seam, production untouched**: the wrapper still just delegates to `__real_btf__parse_raw` unless a test sets `task_test_no_btf`; that flag is set only by the x86_64/aarch64 task-layout tests, which stay under their original arch guard. On riscv64 the wrapper is a pure pass-through, so runtime behavior is unchanged while the symbol resolves. The libbpf headers move onto the same Linux+libbpf guard; `malloc.h` stays x86/arm-only because only those tests call `malloc_usable_size`.
+    - **Verified with the real cross toolchain, not inferred**: a riscv64 cross compile of the actual `test_probe.cpp` emits a RISC-V object with a defined `T __wrap_btf__parse_raw`, and a minimal `ld --wrap` link reproduces the exact `undefined reference to '__wrap_btf__parse_raw'` without the wrapper and links cleanly with it. The native libbpf-ON `bpftime_runtime_tests` and the libbpf-OFF `runtime` build both stay green.
+  - **Kernel-user dispatch is a direct built-in switch case, not the external-map table**: `map_init()` handles the four `BPF_MAP_TYPE_KERNEL_USER_*` types in explicit switch cases that call the weak allocator, restoring the master shape where they were built-ins rather than third-party external maps. The `BPFTIME_ALLOW_EXTERNAL_MAPS` opt-in and `global_map_ops_table` therefore keep their master semantics for genuine third-party maps only. No environment variable, build flag, persistent state or extra abstraction is introduced, and the change stays on the cold map-creation/teardown path plus direct element dispatch.
 
 - **2026-12-19: restore host `errno` once at the syscall-trace dispatch edge** (#1407; narrows the 2026-12-18 host-`errno` save/restore ban (#1355) below).
 
@@ -533,12 +561,9 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 1 小时上限截断? 以后不需要开 issue, 记住, bpftime 里面误导的规则要改改. 直接开 PR 就好,
 
-  This supersedes the issue-first channel in the 2026-11-26 agreement entry
-  below. Describe the problem, design, validation and any open design
-  questions in the pull request. Existing prior-agreement requirements for new
-  mechanisms and locks remain in force; record or link that agreement in the
-  pull request. Approvals already recorded in an issue or pull-request comment
-  remain valid.
+  Describe the problem, design, validation and any open design questions in
+  the pull request directly. (Corrected 2026-12-20: do not block implementation on pre-approval;
+  merging a new mechanism still requires maintainer agreement.)
 
 - **2026-11-28: forbid unnecessary mock tests; exercise real binaries, shared memory, and runtime paths directly.**
 
@@ -1100,22 +1125,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
     not count. Exception: the trap uprobe backend (`SIGTRAP`), used where
     Frida is unavailable.
 
-- **2026-11-26: decisions are recorded here; new mechanisms are agreed on first** (#948, #950).
+- **2026-11-26: decisions are recorded in a dedicated file with verbatim quotes** (#948, #950; prior-agreement gate removed 2026-12-20).
 
-  > 1. 在 CLAUDE.md 里记录维护者决定： 列一个带日期和 PR 链接的"Decisions"清单。推翻其中某条的 PR，在维护者重新决定之前一律算 design problem。
-  >
-  > 2. 新机制先开 issue 谈好再写： 新的锁、共享内存布局、线程、构造函数、环境变量或协议，或者生产代码超过约 100 行，都先在 issue 里讨论。review 里提的替代设计标成"供维护者选择"，而不是要求作者修。
-  >
-  > 新机制没有附上维护者同意过的 issue，给 discussion。我自己在 comment 里面评论也行, 不一定是 issue.
-  >
   > Maintainer decisions 单独一个文件是不是更好? 你看看? 要记录原话
 
-  A new lock, shared-memory layout or attach path, thread, constructor,
-  environment variable or protocol, or a change of more than ~100 production
-  lines, needs a maintainer's agreement before it is written, in an issue or
-  in a maintainer's comment on the pull request. Alternative designs
-  suggested in reviews are options for the maintainers, not fixes the author
-  must make.
+  Maintainer decisions live in `DECISIONS.md` with verbatim human quotes first. The earlier numbered "new mechanisms / >100 lines must be agreed on before writing code" text was removed on 2026-12-20 because it was not the maintainer's verbatim words; do not ask or block implementation on pre-approval; merging a new mechanism still requires maintainer agreement.
 
 - **2026-11-26: the `LD_PRELOAD` agent runs no background thread and never blocks or waits** (#927, #935).
 
