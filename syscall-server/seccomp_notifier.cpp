@@ -159,10 +159,6 @@ dispatch_redirected_path_syscall(const int64_t *args)
 static int64_t dispatch_seccomp_syscall(const int64_t *args, int listener,
 					uint64_t req_id)
 {
-	// BPF_TOKEN_CREATE is newer than bpftime's bundled UAPI. Reject it before
-	// syscall-server startup so userspace loaders fall back to ordinary FDs.
-	if (args[0] == __NR_bpf && args[1] == 36)
-		return -EINVAL;
 	// Transformer-only handling the syscall server has no knowledge of.
 	if (args[0] == __NR_statfs && args[1] != 0 && args[2] != 0 &&
 	    is_tracefs_mount_path(
@@ -385,10 +381,12 @@ static void *go_seccomp_worker(void *arg)
 			std::lock_guard lock(dispatch_mutex);
 			native = seccomp_syscall_runs_native(args);
 		}
-		if (native && try_send_continue(listener, request.id))
+		// Preserve the BPF_TOKEN_CREATE fallback even before SHM is ready.
+		const bool token_create = args[0] == __NR_bpf && args[1] == 36;
+		if (native && !token_create && try_send_continue(listener, request.id))
 			continue;
-		int64_t result = dispatch_seccomp_syscall(args, listener,
-							 request.id);
+		int64_t result = token_create ? -EINVAL :
+			dispatch_seccomp_syscall(args, listener, request.id);
 		if (result < 0 && result >= -4095)
 			response.error = (int32_t)result;
 		else
