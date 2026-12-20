@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Reservation lock semantics for the userspace ring buffer: multi-lap
-// wraparound under concurrent in-process and forked producers, waiting on a
+// wraparound under concurrent in-process and forked producers, skipping a
 // live holder, and SIGKILL holder recovery via the robust process-shared
 // mutex. Records drain through the no_std Rust fetch function, which follows
 // the same acquire-load / BUSY_BIT / roundup_len protocol as libbpf's
@@ -9,7 +9,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "../common_def.hpp"
 #include <algorithm>
-#include <atomic>
+#include <bpftime_shm_internal.hpp>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -39,8 +39,9 @@ void produce(bpftime::ringbuf_map_impl &m, uint64_t producer, uint64_t seq)
 	size_t size =
 		payload_sizes[(producer + seq) % std::size(payload_sizes)];
 	void *sample = nullptr;
-	while ((sample = ringbuf_test::reserve(m, size, MAP_FD)) == nullptr) {
-		REQUIRE(errno == ENOSPC);
+	int err = 0;
+	while (!(sample = ringbuf_test::reserve(m, size, MAP_FD, &err))) {
+		REQUIRE((err == 0 || err == -ENOSPC));
 		sched_yield();
 	}
 	record_header hdr{ producer, seq };
@@ -153,32 +154,29 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	}
 }
 
-// A descheduled live holder must not break other producers: reserve() blocks
-// until release and then succeeds.
-TEST_CASE("Ringbuf reserve waits for a live lock holder",
+TEST_CASE("Ringbuf reserve skips a live holder and preserves host errno",
 	  "[ringbuf_map][reserve]")
 {
-	test_managed_shm fixture("RingbufReserveLiveHolderShm", 1 << 20);
-	auto &shm = fixture.shm;
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = &map;
-	std::atomic<bool> holder_started{ false };
-	std::thread holder([&] {
-		rb->reserve_lock.lock("test-hold");
-		holder_started.store(true, std::memory_order_release);
-		std::this_thread::sleep_for(std::chrono::milliseconds(25));
-		rb->reserve_lock.unlock();
-	});
-	wait_until([&] { return holder_started.load(); });
-	void *sample = ringbuf_test::reserve(*rb, 32, MAP_FD); // blocks until release
-	holder.join();
-	REQUIRE(sample != nullptr);
-	record_header hdr{ 0, 1 };
-	std::memcpy(sample, &hdr, sizeof(hdr));
-	ringbuf_test::submit(*rb, sample, false);
-	std::vector<std::vector<uint64_t>> delivered(1);
-	REQUIRE(ringbuf_test::fetch(*rb, collect, &delivered) == 1);
-	REQUIRE(delivered[0] == std::vector<uint64_t>{ 1 });
+	test_global_shm session("RingbufReserveLiveHolderShm");
+	using enum bpftime::bpf_map_type;
+	int fd = bpftime_maps_create(-1, "ring",
+				     { .type = uint32_t(BPF_MAP_TYPE_RINGBUF),
+				       .max_ents = RING_SIZE });
+	REQUIRE(fd >= 0);
+	auto &shm = bpftime::shm_holder.global_shared_memory;
+	auto *rb = shm.try_get_ringbuf_map_impl(fd);
+	REQUIRE(rb);
+	{
+		bpftime::robust_shm_lock_guard held(rb->reserve_lock);
+		REQUIRE(held.owns_lock());
+		errno = EDOM;
+		void *miss = bpftime_ringbuf_reserve(fd, 32);
+		REQUIRE(errno == EDOM);
+		REQUIRE_FALSE(miss);
+	}
+	void *sample = bpftime_ringbuf_reserve(fd, 32);
+	REQUIRE(sample);
+	bpftime_ringbuf_submit(fd, sample, 1);
 }
 
 #if defined(__linux__)

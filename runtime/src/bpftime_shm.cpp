@@ -305,24 +305,16 @@ void *bpftime_get_ringbuf_producer_page(int ringbuf_fd)
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 {
-	auto *impl = get_ringbuf_impl_or_einval(fd);
-	if (impl == nullptr)
+	auto *impl = global_shm().try_get_ringbuf_map_impl(fd);
+	if (!impl)
 		return nullptr;
-	// Same self-healing reserve lock as before, taken at the call site;
-	// only the header/position protocol moved into the no_std Rust core.
-	robust_shm_lock_guard guard(impl->reserve_lock, "ringbuf reserve");
-	if (!guard.owns_lock()) {
-		errno = EBUSY;
+	robust_shm_trylock_guard guard(impl->reserve_lock, 16);
+	if (!guard.owns_lock())
 		return nullptr;
-	}
-	int rs_err = 0;
-	void *sample = bpftime_rs_ringbuf_reserve(
+	return bpftime_rs_ringbuf_reserve(
 		impl->data.get(), impl->consumer_pos.get(),
 		impl->producer_pos.get(), impl->max_ent,
-		static_cast<size_t>(size), fd, &rs_err);
-	if (sample == nullptr && rs_err != 0)
-		errno = -rs_err;
-	return sample;
+		static_cast<size_t>(size), fd, nullptr);
 }
 
 uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)

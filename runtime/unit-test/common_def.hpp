@@ -174,20 +174,15 @@ struct test_managed_shm {
 // taking the same self-healing reserve lock as the production C API.
 namespace ringbuf_test
 {
-static inline void *reserve(bpftime::ringbuf_map_impl &m, size_t size, int fd)
+static inline void *reserve(bpftime::ringbuf_map_impl &m, size_t size, int fd,
+			    int *err = nullptr)
 {
-	bpftime::robust_shm_lock_guard guard(m.reserve_lock, "test reserve");
-	if (!guard.owns_lock()) {
-		errno = EBUSY;
+	bpftime::robust_shm_trylock_guard guard(m.reserve_lock, 16);
+	if (!guard.owns_lock())
 		return nullptr;
-	}
-	int err = 0;
-	void *sample = bpftime_rs_ringbuf_reserve(m.data.get(), m.consumer_pos.get(),
-						 m.producer_pos.get(), m.max_ent,
-						 size, fd, &err);
-	if (sample == nullptr && err != 0)
-		errno = -err;
-	return sample;
+	return bpftime_rs_ringbuf_reserve(m.data.get(), m.consumer_pos.get(),
+					  m.producer_pos.get(), m.max_ent, size,
+					  fd, err);
 }
 static inline void submit(bpftime::ringbuf_map_impl &m, void *sample, bool discard)
 {
