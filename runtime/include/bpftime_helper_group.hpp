@@ -26,8 +26,6 @@ bool helper_is_async_signal_safe(unsigned index, void *fn);
 
 class bpftime_helper_group {
     public:
-	static constexpr size_t MAX_DYNAMIC_HELPERS = 64;
-
 	constexpr bpftime_helper_group() noexcept = default;
 	template <size_t N>
 	constexpr bpftime_helper_group(
@@ -35,18 +33,9 @@ class bpftime_helper_group {
 		: static_entries(entries), entry_count(N)
 	{
 	}
-	~bpftime_helper_group() = default;
 
-	// Register a helper
-	int register_helper(const bpftime_helper_info &info);
-
-	// Utility function to get the UFUNC helper group
 	static const bpftime_helper_group &get_ufunc_helper_group();
-
-	// Utility function to get the kernel utilities helper group
 	static const bpftime_helper_group &get_kernel_utils_helper_group();
-
-	// Function to register and create a local hash map helper group
 	static const bpftime_helper_group &get_shm_maps_helper_group();
 
 	// Add the helper group to the program
@@ -55,14 +44,8 @@ class bpftime_helper_group {
 	std::vector<int32_t> get_helper_ids() const;
 
     private:
-	const bpftime_helper_info *entries() const noexcept
-	{
-		return static_entries ? static_entries : inline_entries;
-	}
-
 	const bpftime_helper_info *static_entries = nullptr;
 	size_t entry_count = 0;
-	bpftime_helper_info inline_entries[MAX_DYNAMIC_HELPERS]{};
 };
 static_assert(std::is_trivially_destructible_v<bpftime_helper_group>);
 #ifdef ENABLE_BPFTIME_VERIFIER
