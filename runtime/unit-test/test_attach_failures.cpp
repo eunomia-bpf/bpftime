@@ -115,6 +115,14 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.find_instantiated_prog(0) != nullptr);
 	REQUIRE(count_aggregate_warnings() == 1);
 
+	// A stable re-scan preserves the good program and failure count.
+	auto *good = ctx.find_instantiated_prog(0);
+	failed = -1;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config, &failed) == 0);
+	REQUIRE(failed == 2);
+	REQUIRE(ctx.find_instantiated_prog(0) == good);
+	REQUIRE(count_aggregate_warnings() == 2);
+
 	// 2) After the failing handlers are removed and the context is
 	// reset, a fresh scan reports zero failures and emits no new
 	// aggregate warning.
@@ -125,11 +133,11 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
 						  &failed) == 0);
 	REQUIRE(failed == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 2);
 
 	// 3) The default nullptr output argument keeps the call working.
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
-	REQUIRE(count_aggregate_warnings() == 1);
+	REQUIRE(count_aggregate_warnings() == 2);
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();

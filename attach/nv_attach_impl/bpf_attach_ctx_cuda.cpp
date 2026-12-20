@@ -354,8 +354,8 @@ bool bpftime_gpu_is_nv_attach_private_data(void *data)
 }
 int bpftime_gpu_instantiate_link(void *state, void *data, void *impl,
 				 const void *insns, size_t insn_cnt,
-				 const char *prog_name, int attach_type,
-				 int *attach_id_out)
+				 const char *prog_name, int verifier_mode,
+				 int attach_type, int *attach_id_out)
 {
 	auto *ctx = static_cast<cuda::CUDAContext *>(state);
 	auto *nv_data = dynamic_cast<attach::nv_attach_private_data *>(
@@ -363,6 +363,8 @@ int bpftime_gpu_instantiate_link(void *state, void *data, void *impl,
 	if (!nv_data)
 		return -EINVAL;
 	nv_data->program_name = prog_name;
+	nv_data->verifier_mode =
+		static_cast<decltype(nv_data->verifier_mode)>(verifier_mode);
 	nv_data->comm_shared_mem = ctx->cuda_shared_mem_device_pointer;
 	nv_data->instructions.assign(
 		static_cast<const ebpf_inst *>(insns),

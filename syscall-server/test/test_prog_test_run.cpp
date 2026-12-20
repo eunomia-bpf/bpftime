@@ -8,6 +8,7 @@
 #include "syscall_context.hpp"
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <linux/bpf.h>
 #include <string>
 #include <unistd.h>
@@ -317,4 +318,46 @@ TEST_CASE("BPF_PROG_TEST_RUN caches tail-call targets per call and drops them on
 	REQUIRE(ctx.handle_close(entry_fd) == 0);
 	REQUIRE(ctx.handle_close(prog_array_fd) == 0);
 }
+
+#ifdef ENABLE_BPFTIME_VERIFIER
+TEST_CASE("STRICT load skips the CPU verifier for GPU kprobes",
+	  "[syscall-server][prog-load]")
+{
+	scoped_test_shm fixture("bpftime_gpu_verifier_load");
+	// start_up() rebuilds config from env on the first syscall.
+	setenv("BPFTIME_VERIFIER_LEVEL", "STRICT", 1);
+	syscall_context ctx;
+	bpftime::bpftime_set_runtime_config(
+		{ .verifier_mode = bpftime::BPFTIME_VERIFIER_STRICT });
+	char license[] = "GPL";
+	auto load = [&](const bpf_insn *i, uint32_t n) {
+		bpf_attr a{};
+		a.prog_type = BPF_PROG_TYPE_KPROBE;
+		a.insn_cnt = n;
+		a.insns = (uint64_t)(uintptr_t)i;
+		a.license = (uint64_t)(uintptr_t)license;
+		return (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &a, sizeof(a));
+	};
+	// The GPU helper skips the CPU verifier; an unknown CPU helper and a
+	// pseudo call still reach it and fail.
+	const bpf_insn gpu[2] = {
+		{ BPF_JMP | BPF_CALL, 0, 0, 0, 503 },
+		{ BPF_JMP | BPF_EXIT, 0, 0, 0, 0 }
+	};
+	const bpf_insn bad[2] = {
+		{ BPF_JMP | BPF_CALL, 0, 0, 0, 999 },
+		{ BPF_JMP | BPF_EXIT, 0, 0, 0, 0 }
+	};
+	const bpf_insn pseudo[2] = {
+		{ BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 503 },
+		{ BPF_JMP | BPF_EXIT, 0, 0, 0, 0 }
+	};
+	REQUIRE(load(gpu, 2) >= 0);
+	REQUIRE(load(bad, 2) == -1);
+	REQUIRE(errno == EINVAL);
+	REQUIRE(load(pseudo, 2) == -1);
+	REQUIRE(errno == EINVAL);
+	unsetenv("BPFTIME_VERIFIER_LEVEL");
+}
+#endif
 #endif

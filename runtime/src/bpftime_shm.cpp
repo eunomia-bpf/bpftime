@@ -43,7 +43,7 @@ bpftime_gpu_is_nv_attach_private_data(void *)
 }
 extern "C" __attribute__((weak)) int
 bpftime_gpu_instantiate_link(void *, void *, void *, const void *, size_t,
-			     const char *, int, int *)
+			     const char *, int, int, int *)
 {
 	return -ENOTSUP;
 }

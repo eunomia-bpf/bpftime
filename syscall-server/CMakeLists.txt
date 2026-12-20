@@ -263,6 +263,13 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(BPFTIME_BUILD_WITH_LIBBPF)
     target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
   endif()
+  if(ENABLE_EBPF_VERIFIER)
+    target_compile_definitions(bpftime_syscall_server_tests
+      PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime-verifier)
+    target_include_directories(bpftime_syscall_server_tests
+      PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
+  endif()
   # runtime, Catch2 and the attach libraries carry their include trees as
   # PUBLIC usage requirements; only local and generated headers are local.
   target_include_directories(bpftime_syscall_server_tests PRIVATE
