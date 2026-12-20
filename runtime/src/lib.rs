@@ -17,14 +17,6 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
-// compiler_builtins in the staticlib keeps a weak DW.ref to the EH
-// personality routine. The crate is built with panic = "abort", so unwinding
-// never runs; define the symbol locally to keep the C++ link self-contained
-// (no libstd/libunwind dependency on the runtime link line).
-#[cfg(not(test))]
-#[no_mangle]
-extern "C" fn rust_eh_personality() {}
-
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
