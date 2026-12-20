@@ -71,8 +71,6 @@ set(sources
   src/bpf_map/userspace/fix_hash_map.cpp
   src/bpf_map/userspace/ringbuf_map.cpp
   src/bpf_map/userspace/stack_trace_map.cpp
-
-  src/bpf_map/userspace/lpm_trie_map.cpp
 )
 
 if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
@@ -151,6 +149,7 @@ add_custom_command(
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
           ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/array_map.rs
+          ${RUST_RS_DIR}/src/lpm_trie.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})

@@ -34,3 +34,4 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 pub mod array_map;
+pub mod lpm_trie;
