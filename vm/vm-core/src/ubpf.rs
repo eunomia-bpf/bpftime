@@ -99,7 +99,7 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
     }
     // uBPF copies the patched program. Never mutate the caller's bytecode.
     let bytes = len as usize;
-    let mut scratch = MaybeUninit::<[Insn; 4096]>::uninit();
+    let mut scratch = MaybeUninit::<[Insn; 256]>::uninit();
     let large = bytes > size_of_val(&scratch);
     let buf = if large {
         let buf = malloc(bytes);
