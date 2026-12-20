@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
-#include "../process_filter.hpp"
-#include <cstring>
+#include "../process_filter.h"
+#include "bpftime_config.hpp"
 #include <string>
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
@@ -9,8 +9,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-using bpftime::agent::process_filter_skips;
-using bpftime::agent::process_name_in_list;
 TEST_CASE("process filter defaults to allowing every process",
 	  "[agent][process_filter]")
 {
@@ -57,13 +55,11 @@ TEST_CASE("invoked name or resolved exe name can match (symlinked exe)",
 TEST_CASE("deleted executable marker is stripped before basename matching",
 	  "[agent][process_filter]")
 {
-	using bpftime::agent::strip_deleted_marker;
 	for (const char *path :
 	     { "/usr/bin/python3.11 (deleted)", "/usr/bin/python3.11" }) {
 		char buf[64];
 		strcpy(buf, path);
-		strip_deleted_marker(buf);
-		REQUIRE(strcmp(strrchr(buf, '/') + 1, "python3.11") == 0);
+		REQUIRE(strcmp(process_exe_basename(buf), "python3.11") == 0);
 	}
 }
 #if defined(__linux__)
@@ -85,19 +81,10 @@ struct filter_env_guard {
 };
 TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 {
-	using bpftime::agent::should_skip_agent_process;
-	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS"),
-		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
-	setenv("BPFTIME_AGENT_DENY_PROCESS", "sh", 1);
-	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "", 1);
-	bpftime::reload_agent_bootstrap_config_from_env();
-	REQUIRE(should_skip_agent_process("sh"));
-	REQUIRE_FALSE(should_skip_agent_process("python3"));
-	setenv("BPFTIME_AGENT_DENY_PROCESS", "", 1);
-	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "python3", 1);
-	bpftime::reload_agent_bootstrap_config_from_env();
-	REQUIRE_FALSE(should_skip_agent_process("python3"));
-	REQUIRE(should_skip_agent_process("sed"));
+	REQUIRE(skip_current_process("sh", "", "/bin/sh"));
+	REQUIRE_FALSE(skip_current_process("sh", "", "python3"));
+	REQUIRE_FALSE(skip_current_process("", "python3", "/usr/bin/python3"));
+	REQUIRE(skip_current_process("", "python3", "sed"));
 }
 TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	  "[agent][process_filter]")
@@ -123,7 +110,7 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 			unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
 			if (var)
 				setenv(var, val, 1);
-			execl("/bin/sh", "sh", "-c",
+			execl("/bin/sh", "/bin/sh", "-c",
 			      "echo process-filter-e2e-ok", nullptr);
 			_exit(127);
 		}
@@ -173,9 +160,7 @@ TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
 	REQUIRE(n > 0);
 	exe_buf[n] = '\0';
-	const char *slash = strrchr(exe_buf, '/');
-	std::string self_name = slash ? slash + 1 : exe_buf;
-	setenv("BPFTIME_AGENT_DENY_PROCESS", self_name.c_str(), 1);
+	setenv("BPFTIME_AGENT_DENY_PROCESS", process_exe_basename(exe_buf), 1);
 	unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
 	bpftime::reload_agent_bootstrap_config_from_env();
 	void *handle = dlopen(BPFTIME_AGENT_LIBRARY, RTLD_NOW | RTLD_LOCAL);

@@ -9,7 +9,7 @@
 #include "uprobe_attach_private_data.hpp"
 #include "trap_uprobe_attach_impl.hpp"
 #endif
-#include "process_filter.hpp"
+#include "process_filter.h"
 
 #include "spdlog/common.h"
 #include "bpftime_config.hpp"
@@ -65,6 +65,14 @@ typedef int gboolean;
 using namespace bpftime;
 using namespace bpftime::attach;
 using main_func_t = int (*)(int, char **, char **);
+
+// Read the startup snapshot without changing the environment for children.
+static bool should_skip_agent_process(const char *argv0 = nullptr) noexcept
+{
+	const auto &cfg = get_agent_bootstrap_config();
+	return cfg.invalid_process_filter ||
+	       skip_current_process(cfg.deny_process, cfg.allow_process, argv0);
+}
 
 static main_func_t orig_main_func = nullptr;
 
@@ -500,13 +508,7 @@ extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
 	orig_main_func = main;
 	using this_func_t = decltype(&__libc_start_main);
 	this_func_t orig = (this_func_t)dlsym(RTLD_NEXT, "__libc_start_main");
-	// musl sets its program-name symbol only in the libc entry below; use argv[0].
-	const char *argv0 = (argc > 0 && argv != nullptr) ? argv[0] : nullptr;
-	if (argv0 != nullptr) {
-		const char *slash = strrchr(argv0, '/');
-		argv0 = slash != nullptr ? slash + 1 : argv0;
-	}
-	if (agent::should_skip_agent_process(argv0))
+	if (should_skip_agent_process(argc > 0 && argv ? argv[0] : nullptr))
 		return orig(main, argc, argv, init, fini, rtld_fini, stack_end);
 	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
 		    stack_end);
@@ -685,7 +687,7 @@ static void bpftime_agent_main_impl(const gchar *data,
 		*stay_resident = FALSE;
 		return;
 	}
-	if (agent::should_skip_agent_process()) {
+	if (should_skip_agent_process()) {
 		*stay_resident = FALSE;
 		return;
 	}
@@ -972,7 +974,7 @@ static bool darwin_shm_ready() noexcept
 __attribute__((constructor)) static void
 bpftime_darwin_agent_entry() noexcept
 {
-	if (agent::should_skip_agent_process() || !darwin_shm_ready())
+	if (should_skip_agent_process() || !darwin_shm_ready())
 		return;
 	int stay_resident = 0;
 	injected_with_frida = false;
@@ -1098,7 +1100,7 @@ _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *hooker)
 		return;
 	// Text-transformer entrypoint: a rejected process keeps its original
 	// hook and must not log either, since the bootstrap logger never ran.
-	if (agent::should_skip_agent_process())
+	if (should_skip_agent_process())
 		return;
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;
