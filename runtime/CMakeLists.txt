@@ -129,7 +129,13 @@ add_custom_command(
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
-add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
+add_custom_target(bpftime_runtime_rs_build DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
+add_library(bpftime_runtime_rs STATIC IMPORTED GLOBAL)
+set_target_properties(bpftime_runtime_rs PROPERTIES
+  IMPORTED_LOCATION ${RUST_RS_ARCHIVE}
+  INTERFACE_INCLUDE_DIRECTORIES ${RUST_RS_GENERATED_DIR})
+file(MAKE_DIRECTORY ${RUST_RS_GENERATED_DIR})
+add_dependencies(bpftime_runtime_rs bpftime_runtime_rs_build)
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()
@@ -173,9 +179,7 @@ target_link_libraries(${PROJECT_NAME}
 # The C++ map facades call the Rust runtime through its generated extern "C"
 # ABI header, so the build-dir include path and static archive travel on the
 # runtime target's public link line.
-add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
-target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
-target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
+target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_runtime_rs)
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.

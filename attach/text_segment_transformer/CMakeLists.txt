@@ -9,6 +9,7 @@ set_target_properties(bpftime_text_segment_transformer PROPERTIES CXX_STANDARD 2
 # uprobe path only. Rootless seccomp capture moved to syscall-server,
 # so it must not link any seccomp/attach capture component anymore.
 target_link_libraries(bpftime_text_segment_transformer
+    bpftime_runtime_rs
     spdlog::spdlog
     ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
 )
