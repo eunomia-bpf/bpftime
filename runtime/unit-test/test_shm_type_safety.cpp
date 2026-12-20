@@ -3,6 +3,7 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#include "unit-test/common_def.hpp"
 #include "bpftime_shm.hpp"
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
 #include "bpf_map/shared/kernel_user_map.hpp"
@@ -30,7 +31,6 @@
 #include <vector>
 
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace
 {
@@ -107,14 +107,6 @@ static_assert(std::is_nothrow_invocable_v<
 	      decltype(attach::signal_callback_context::override_return),
 	      uint64_t, uint64_t>);
 
-struct shm_segment_cleaner {
-	std::string name;
-	~shm_segment_cleaner()
-	{
-		shared_memory_object::remove(name.c_str());
-	}
-};
-
 } // namespace
 
 TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
@@ -122,8 +114,7 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 {
 	const std::string shm_name =
 		"bpftime_test_shm_safe_" + std::to_string(getpid());
-	shared_memory_object::remove(shm_name.c_str());
-	shm_segment_cleaner cleaner{ shm_name };
+	shm_remove cleaner{ shm_name };
 
 	struct lpm_key4 {
 		uint32_t prefixlen;
@@ -190,13 +181,32 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	peer.destroy_ptr(found.first);
 }
 
+TEST_CASE("Read-only peers see published arrays and released spans coalesce",
+	  "[shm_safe]")
+{
+	test_managed_shm fixture("bpftime-flat", 8192);
+	auto &seg = fixture.shm;
+	const auto free = seg.get_free_memory();
+	auto *a = seg.construct<uint64_t>("values")[256](42);
+	auto *b = seg.construct<uint64_t>(anonymous_instance)[256]();
+	managed_shared_memory peer(open_read_only, fixture.name);
+	auto [p, count] = peer.find<uint64_t>("values");
+	REQUIRE(count == 256);
+	REQUIRE(p != a);
+	REQUIRE(p[255] == 42);
+	REQUIRE_THROWS_AS(peer.allocate(1), std::runtime_error);
+	REQUIRE(seg.destroy<uint64_t>("values"));
+	seg.destroy_ptr(b);
+	REQUIRE(peer.get_free_memory() == free);
+	seg.deallocate(seg.allocate(free - 64));
+}
+
 TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace",
 	  "[shm_safe][helper][noexcept]")
 {
 	const std::string name =
 		"bpftime_noexcept_oom_" + std::to_string(getpid());
-	shm_segment_cleaner cleaner{ name };
-	shared_memory_object::remove(name.c_str());
+	shm_remove cleaner{ name };
 	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
 	auto *st = seg.construct<stack_trace_map_data>("st")(seg, sizeof(uint32_t), 64 * sizeof(uint64_t), 16);
 	StackTraceMap h{ st->max_entries, st->max_stack_entries, st->pool_size, st->max_stack_entries + 1,
@@ -282,8 +292,7 @@ TEST_CASE("process_local_slot_table rejects a recycled slot with a stale identit
 TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 {
 	const std::string name = "bpftime_test_ku_" + std::to_string(getpid());
-	shared_memory_object::remove(name.c_str());
-	shm_segment_cleaner cleaner{ name };
+	shm_remove cleaner{ name };
 	uint32_t k = 2;
 	uint64_t v = 0xdeadbeefcafebabeULL;
 	{

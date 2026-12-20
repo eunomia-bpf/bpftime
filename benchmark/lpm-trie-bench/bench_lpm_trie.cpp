@@ -6,7 +6,6 @@
 #include <bpftime_runtime_rs.h>
 #include <handler/map_handler.hpp>
 #include "robust_shm_mutex.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -27,7 +26,7 @@ struct shm_guard {
 	std::string name;
 	~shm_guard()
 	{
-		boost::interprocess::shared_memory_object::remove(name.c_str());
+		bpftime::managed_shared_memory::remove(name.c_str());
 	}
 };
 
@@ -109,14 +108,14 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	const std::string shm_name =
 		"bpftime_lpm_bench_" + std::string(label) + "_" +
 		std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime::managed_shared_memory::remove(shm_name.c_str());
 	shm_guard guard{ shm_name };
 
 	const uint32_t max_entries = num_prefixes + 512;
 	const size_t shm_bytes =
 		std::max<size_t>(16ULL << 20, size_t(max_entries) * 512);
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), shm_bytes);
+	bpftime::managed_shared_memory shm(bpftime::create_only,
+					   shm_name.c_str(), shm_bytes);
 
 	constexpr uint32_t VAL_SIZE = 16;
 	auto *trie = shm.construct<lpm_trie_storage>("trie")(

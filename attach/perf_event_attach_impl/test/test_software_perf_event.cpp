@@ -44,11 +44,9 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 	if (CPU_COUNT(&before) < 2)
 		SKIP("The out-of-range section requires at least two allowed CPUs");
 
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	test_global_shm session("PerfOutputAffinityTestShm");
 	struct cleanup {
 		cpu_set_t affinity;
-		bool had_name;
-		std::string old_name;
 		int map_fd = -1;
 		int perf_fd = -1;
 		~cleanup()
@@ -60,24 +58,8 @@ TEST_CASE("Perf output never changes the calling thread's CPU affinity",
 					close(fd);
 				}
 			}
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-			if (had_name)
-				setenv("BPFTIME_GLOBAL_SHM_NAME",
-				       old_name.c_str(), 1);
-			else
-				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 		}
-	} cleanup{ before, old_name != nullptr, old_name ? old_name : "" };
-	const std::string name =
-		"PerfOutputAffinityTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-
+	} cleanup{ before };
 	int &map_fd = cleanup.map_fd;
 	uint64_t expected_ret = static_cast<uint64_t>(-1);
 	SECTION("Unknown map")
@@ -149,10 +131,8 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 	if (kernel_fd >= 0)
 		REQUIRE(bpf_obj_get_info_by_fd(kernel_fd, &info, &info_len) ==
 			0);
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	test_global_shm session("SharedPerfErrnoTestShm");
 	struct cleanup {
-		bool had_name;
-		std::string old_name;
 		int kernel_fd;
 		int map_fd = -1;
 		~cleanup()
@@ -161,23 +141,8 @@ TEST_CASE("Shared perf output reports a failed output as -1 with its errno",
 				bpftime_close(map_fd);
 			if (kernel_fd >= 0)
 				close(kernel_fd);
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-			if (had_name)
-				setenv("BPFTIME_GLOBAL_SHM_NAME",
-				       old_name.c_str(), 1);
-			else
-				unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 		}
-	} cleanup{ old_name != nullptr, old_name ? old_name : "", kernel_fd };
-	const std::string name =
-		"SharedPerfErrnoTestShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+	} cleanup{ kernel_fd };
 	bpftime::bpf_map_attr attr;
 	attr.type = (int)bpftime::bpf_map_type::
 		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
@@ -477,25 +442,9 @@ int64_t probe_unprivileged_perf_open()
 	return fd;
 }
 
-struct scoped_perf_shm {
-	std::string shm_name;
-	shm_remove remover;
-	bool had_prev;
-	std::string prev;
+struct scoped_perf_shm : test_global_shm {
+	using test_global_shm::test_global_shm;
 	pid_t child = -1;
-
-	explicit scoped_perf_shm(const char *tag)
-		: shm_name(std::string(tag) + "-" + std::to_string(getpid())),
-		  remover{ std::string(shm_name) },
-		  had_prev(getenv("BPFTIME_GLOBAL_SHM_NAME") != nullptr),
-		  prev(had_prev ? getenv("BPFTIME_GLOBAL_SHM_NAME") : "")
-	{
-		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(),
-			       1) == 0);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	}
 	void kill_child()
 	{
 		if (child > 0) {
@@ -507,13 +456,6 @@ struct scoped_perf_shm {
 	~scoped_perf_shm()
 	{
 		kill_child();
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-		if (had_prev)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", prev.c_str(), 1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	}
 };
 

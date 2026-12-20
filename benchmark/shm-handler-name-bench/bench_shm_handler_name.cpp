@@ -5,8 +5,6 @@
 #include "bpftime_shm_internal.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/perf_event_handler.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -18,10 +16,9 @@
 #include <vector>
 using bpftime::bpf_map_handler;
 using bpftime::bpf_perf_event_handler;
+using bpftime::create_only;
 using bpftime::handler_manager;
-using boost::interprocess::create_only;
-using boost::interprocess::managed_shared_memory;
-using boost::interprocess::shared_memory_object;
+using bpftime::managed_shared_memory;
 
 namespace {
 // Mirrors BPFTIME_LONG_NAME_SLOTS (32); kept local so the harness also
@@ -128,7 +125,7 @@ int main()
 {
 	const char *name = "bpftime-shm-handler-name-bench";
 	(void)setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1);
-	shared_memory_object::remove(name);
+	managed_shared_memory::remove(name);
 	managed_shared_memory seg(create_only, name, 16u * 1024 * 1024);
 	bpftime::bpf_map_attr attr{};
 	const char *module = "/opt/training/site-packages/native/libtarget.so";
@@ -147,5 +144,5 @@ int main()
 		spill_stress("4thr", *mgr, 4, 4, kSpillSlots);
 		seg.destroy_ptr(mgr);
 	}
-	shared_memory_object::remove(name);
+	managed_shared_memory::remove(name);
 }

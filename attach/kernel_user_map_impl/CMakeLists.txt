@@ -26,7 +26,6 @@ target_include_directories(bpftime_kernel_user_map_impl
   ${CMAKE_SOURCE_DIR}/vm/compat/include
   ${CMAKE_SOURCE_DIR}/third_party
   ${SPDLOG_INCLUDE}
-  ${Boost_INCLUDE_DIRS}
 )
 
 # A static archive only resolves symbols it is asked for, but the runtime's weak

@@ -121,7 +121,7 @@ TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
 				attr) >= 0);
 	REQUIRE(cuMemGetInfo(&free_after, &total) == CUDA_SUCCESS);
 	bpftime_destroy_global_shm();
-	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
+	bpftime::managed_shared_memory::remove(shm_name.c_str());
 	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	// A CUDA context costs on the order of 100 MiB of device memory; four
 	// tiny maps allocate a few MiB at most.

@@ -8,7 +8,6 @@
 #include "spdlog/spdlog.h"
 #include "bpftime_handler.hpp"
 #include <array>
-#include <boost/interprocess/creation_tags.hpp>
 #include <cstdint>
 #include <linux/bpf.h>
 #include <string>
@@ -17,8 +16,6 @@
 
 static const test_shm_name SHM_NAME("my_shm_maps_test");
 static const char *HANDLER_NAME = "my_handler";
-
-using namespace boost::interprocess;
 using namespace bpftime;
 
 static void test_insert_map(int fd, bpftime::handler_manager &manager_ref)

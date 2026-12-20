@@ -3,6 +3,7 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#include "unit-test/common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "bpftime_shm_internal.hpp"
 #include <set>
@@ -10,8 +11,6 @@
 #include <thread>
 #include <vector>
 #if defined(__linux__)
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -93,13 +92,9 @@ TEST_CASE("atomic_pid_set reclaims dead slots before reporting exhaustion")
 TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 {
 	using table_t = bpftime::atomic_pid_set<64>;
-	const std::string name =
-		"bpftime-pid-set-kill-test-" + std::to_string(getpid());
-	boost::interprocess::shared_memory_object::remove(name.c_str());
+	test_managed_shm fixture("bpftime-pid-set-kill-test", 1 << 20);
 	{
-		boost::interprocess::managed_shared_memory segment(
-			boost::interprocess::create_only, name.c_str(),
-			1 << 20);
+		auto &segment = fixture.shm;
 		auto *pids = segment.find_or_construct<table_t>("pids")();
 		pid_t child = fork();
 		REQUIRE(child >= 0);
@@ -126,6 +121,5 @@ TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 		REQUIRE(seen);
 		REQUIRE(pids->remove(getpid()));
 	}
-	boost::interprocess::shared_memory_object::remove(name.c_str());
 }
 #endif

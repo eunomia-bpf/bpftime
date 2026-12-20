@@ -1,6 +1,7 @@
 #ifndef _COMMON_DEF_HPP
 #define _COMMON_DEF_HPP
 #include <cerrno>
+#include <optional>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -9,8 +10,6 @@
 #if defined(__linux__)
 #include <sched.h>
 #endif
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <handler/map_handler.hpp>
 #include <unistd.h>
 
@@ -97,18 +96,60 @@ static inline std::vector<int> allowed_test_cpus()
 	return cpus;
 }
 #endif
+namespace bpftime
+{
 struct shm_remove {
 	std::string filename;
-	shm_remove(const std::string &filename) : filename(filename)
+	explicit shm_remove(const std::string &name) : filename(name)
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		managed_shared_memory::remove(filename.c_str());
 	}
-
 	~shm_remove()
 	{
-		boost::interprocess::shared_memory_object::remove(
-			filename.c_str());
+		managed_shared_memory::remove(filename.c_str());
+	}
+};
+} // namespace bpftime
+using bpftime::shm_remove;
+
+struct env_var_guard {
+	const char *name;
+	std::optional<std::string> previous;
+	explicit env_var_guard(const char *key) : name(key)
+	{
+		if (auto *s = getenv(key))
+			previous = s;
+	}
+	void set(const std::string &value)
+	{
+		if (setenv(name, value.c_str(), 1))
+			throw std::runtime_error(name);
+	}
+	~env_var_guard()
+	{
+		if (previous)
+			setenv(name, previous->c_str(), 1);
+		else
+			unsetenv(name);
+	}
+};
+
+struct test_global_shm {
+	env_var_guard env{ "BPFTIME_GLOBAL_SHM_NAME" };
+	shm_remove remover;
+	explicit test_global_shm(const char *base)
+		: remover(test_shm_name(base))
+	{
+		env.set(remover.filename);
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_CREATE_ONLY);
+	}
+	~test_global_shm()
+	{
+		bpftime_destroy_global_shm();
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_NO_CREATE);
 	}
 };
 
@@ -118,10 +159,10 @@ struct shm_remove {
 struct test_managed_shm {
 	test_shm_name name;
 	shm_remove remover;
-	boost::interprocess::managed_shared_memory shm;
+	bpftime::managed_shared_memory shm;
 	test_managed_shm(const char *base, size_t bytes)
 		: name(base), remover(name),
-		  shm(boost::interprocess::create_only, name.c_str(), bytes)
+		  shm(bpftime::create_only, name.c_str(), bytes)
 	{
 	}
 };

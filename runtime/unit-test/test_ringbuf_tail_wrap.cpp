@@ -9,7 +9,6 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
-#include <boost/scope_exit.hpp>
 #include <linux/bpf.h>
 #include <string>
 #include <unistd.h>
@@ -26,30 +25,7 @@ extern "C" uint64_t bpf_ringbuf_query(uint64_t rb, uint64_t flags, uint64_t,
 TEST_CASE("ringbuf keeps tail-straddling records contiguous and consumable",
 	  "[ringbuf]")
 {
-	const char *old_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	const bool had_name = old_name != nullptr;
-	const std::string previous_name = old_name ? old_name : "";
-	const std::string name = "RingbufTailShm-" + std::to_string(getpid());
-	shm_remove remover{ std::string(name) };
-	bool initialized = false;
-	BOOST_SCOPE_EXIT_ALL(&)
-	{
-		if (initialized) {
-			bpftime_destroy_global_shm();
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_NO_CREATE);
-		}
-		if (had_name)
-			setenv("BPFTIME_GLOBAL_SHM_NAME", previous_name.c_str(),
-			       1);
-		else
-			unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-	};
-	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	initialized = true;
+	test_global_shm session("RingbufTailShm");
 
 	struct rec {
 		uint64_t seq;

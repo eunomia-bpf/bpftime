@@ -15,8 +15,13 @@ Data structures use preallocated, fixed-layout shared memory, mapped at setup
 or map creation. Cross-process references use offsets or indices; OS fds,
 mapping addresses and driver handles stay in process-local storage. Rust
 operates on these flat regions without `alloc` or external dependencies.
-Boost.Interprocess allocation, C++ handler payloads and C++ dispatch wrappers
-still exist during migration; they are retirement work, not the target design.
+The POSIX segment has a versioned header and 16 named roots with names up
+to 63 bytes. Map payloads and arrays are anonymous. Only the exclusive
+creator sizes the object. Every opener checks its size before mapping and
+rejects an incomplete or incompatible header. Allocation and root publication
+use bounded attempts on one recovering mutex. Clients read published offsets
+without taking that lock. Callers must quiesce readers before destroying a
+root and must never truncate a live mapping.
 Use matching builds and a fresh SHM segment when layouts change; never
 reinterpret an incompatible segment.
 
@@ -72,8 +77,8 @@ scanners:
   version scripts for injected libraries, static `initial-exec` TLS, and
   compiler stack-frame bounds. These complement the Rust boundary; remaining
   C++ allocation/abort discipline still requires review. Exception removal
-  uses `-fno-exceptions`, with residual Boost-dependent objects awaiting
-  migration.
+  uses `-fno-exceptions` where possible. The segment setup API still reports
+  allocation and open failures through standard C++ exceptions.
 
 ## Concurrency and crash recovery
 

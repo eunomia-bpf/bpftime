@@ -43,10 +43,10 @@ class nv_gpu_device_array_map_impl {
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_device_array_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
-		uint64_t value_size, uint64_t max_entries,
-		nv_gpu_array_mode mode, uint64_t thread_count = 1);
+	nv_gpu_device_array_map_impl(bpftime::managed_shared_memory &memory,
+				     uint64_t value_size, uint64_t max_entries,
+				     nv_gpu_array_mode mode,
+				     uint64_t thread_count = 1);
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);
 
@@ -69,7 +69,7 @@ class nv_gpu_device_array_map_impl {
 	CUdeviceptr try_initialize_for_agent_and_get_mapped_address();
 };
 
-// GPU array map backed by boost::interprocess shared memory and exposed to
+// GPU array map backed by POSIX shared memory and exposed to
 // the GPU through cuMemHostGetDevicePointer. Covers both the plain shared
 // layout (thread_count == 1) and the per-GPU-thread layout (thread_count >
 // 1), for platforms without CUDA IPC.
@@ -84,10 +84,9 @@ class nv_gpu_host_array_map_impl {
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_host_array_map_impl(
-		boost::interprocess::managed_shared_memory &memory,
-		uint64_t value_size, uint64_t max_entries,
-		uint64_t thread_count = 1);
+	nv_gpu_host_array_map_impl(bpftime::managed_shared_memory &memory,
+				   uint64_t value_size, uint64_t max_entries,
+				   uint64_t thread_count = 1);
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);
 

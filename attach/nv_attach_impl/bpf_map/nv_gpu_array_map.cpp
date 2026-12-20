@@ -48,16 +48,15 @@ const char *gpu_array_type_name(nv_gpu_array_mode mode)
 } // namespace
 
 nv_gpu_device_array_map_impl::nv_gpu_device_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
+	bpftime::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, nv_gpu_array_mode mode, uint64_t thread_count)
 	: gpu_mem_handle{}, server_gpu_shared_mem(0),
 	  owner_cuda_context(nullptr), agent_cuda_context(nullptr),
-	  agent_stream(nullptr),
-	  max_entries(max_entries),
+	  agent_stream(nullptr), max_entries(max_entries),
 	  thread_count(mode == nv_gpu_array_mode::per_thread &&
-				      thread_count > 0 ?
-			      thread_count :
-			      1),
+				       thread_count > 0 ?
+			       thread_count :
+			       1),
 	  entry_size(this->thread_count * value_size), mode(mode),
 	  value_buffer(memory.get_segment_manager())
 {
@@ -439,10 +438,9 @@ nv_gpu_device_array_map_impl::~nv_gpu_device_array_map_impl()
 }
 
 nv_gpu_host_array_map_impl::nv_gpu_host_array_map_impl(
-	boost::interprocess::managed_shared_memory &memory, uint64_t value_size,
+	bpftime::managed_shared_memory &memory, uint64_t value_size,
 	uint64_t max_entries, uint64_t thread_count)
-	: data_buffer(memory.get_segment_manager()),
-	  max_entries(max_entries),
+	: data_buffer(memory.get_segment_manager()), max_entries(max_entries),
 	  thread_count(thread_count > 0 ? thread_count : 1)
 {
 	entry_size = this->thread_count * value_size;
@@ -451,7 +449,7 @@ nv_gpu_host_array_map_impl::nv_gpu_host_array_map_impl(
 		"Initializing GPU host array map, total_buffer_size={}",
 		total_buffer_size);
 
-	// Allocate in boost::interprocess shared memory
+	// Allocate in POSIX shared memory
 	data_buffer.resize(total_buffer_size);
 	std::memset(data_buffer.data(), 0, total_buffer_size);
 }

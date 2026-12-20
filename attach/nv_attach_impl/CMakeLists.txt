@@ -20,9 +20,7 @@ list(APPEND PTX_COMPILER_SHARED_LIB $<TARGET_FILE:nv_attach_impl_ptx_compiler>)
 
 message("PTX_COMPILER_SHARED_LIB=${PTX_COMPILER_SHARED_LIB}")
 
-# Moved GPU translation units. Boost.Interprocess 1.74 inline
-# interprocess_exception constructors contain try/catch that cannot compile
-# under the target-wide -fno-exceptions, so these TUs keep -fexceptions.
+# GPU map allocation can throw during setup.
 set(NV_GPU_TUS
     bpf_attach_ctx_cuda.cpp
     gpu_map_ops.cpp

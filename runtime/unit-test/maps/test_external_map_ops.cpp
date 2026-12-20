@@ -1,7 +1,5 @@
 #include "catch2/catch_message.hpp"
 #include "../common_def.hpp"
-#include <boost/interprocess/creation_tags.hpp>
-#include <boost/interprocess/interprocess_fwd.hpp>
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_handler.hpp"
@@ -16,8 +14,6 @@
 #include <algorithm>
 #include <random>
 #include <map>
-
-using namespace boost::interprocess;
 using namespace bpftime;
 
 static const test_shm_name SHM_NAME("BPFTIME_TEST_ENTERNAL_MAP_SHM");

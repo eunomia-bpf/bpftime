@@ -823,17 +823,16 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	const auto init_refcnt = [&]() {
 		if (map_refcnt_ptr.get() == nullptr) {
 			map_refcnt_ptr = shm_construct<map_refcount_t>(
-				memory, boost::interprocess::anonymous_instance,
-				1);
+				memory, anonymous_instance, 1);
 		} else {
 			map_refcnt_ptr->store(1, std::memory_order_relaxed);
 		}
 	};
 
 	const auto make_impl = [&]<typename T>(auto &&...args) {
-		auto *impl = shm_construct<T>(
-			memory, boost::interprocess::anonymous_instance,
-			std::forward<decltype(args)>(args)...);
+		auto *impl =
+			shm_construct<T>(memory, anonymous_instance,
+					 std::forward<decltype(args)>(args)...);
 		if constexpr (std::is_same_v<T, hash_map_impl> ||
 			      std::is_same_v<T, array_map_impl>) {
 			// Empty arrays have always exposed a null backing pointer.
@@ -1122,12 +1121,12 @@ int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 }
 
 void bpf_map_handler::install_external_map_impl(
-	void *raw, boost::interprocess::managed_shared_memory &memory) const
+	void *raw, managed_shared_memory &memory) const
 {
 	map_impl_ptr = raw;
 	if (map_refcnt_ptr.get() == nullptr) {
 		map_refcnt_ptr = shm_construct<map_refcount_t>(
-			memory, boost::interprocess::anonymous_instance, 1);
+			memory, anonymous_instance, 1);
 	} else {
 		map_refcnt_ptr->store(1, std::memory_order_relaxed);
 	}

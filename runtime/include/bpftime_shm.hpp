@@ -1,7 +1,6 @@
 #ifndef BPFTIME_SHM_CPP_H
 #define BPFTIME_SHM_CPP_H
 
-#include <boost/interprocess/interprocess_fwd.hpp>
 #include <cstddef>
 #include <cerrno>
 #include <cstdint>
@@ -17,6 +16,7 @@ struct ebpf_inst;
 namespace bpftime
 {
 
+class managed_shared_memory;
 struct bpf_map_attr {
 	int type = 0;
 	uint32_t key_size = 0;
@@ -93,7 +93,7 @@ enum class bpf_map_type {
 		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 2,
 	BPF_MAP_TYPE_GPU_RINGBUF_MAP = GPU_MAP_OFFSET + BPF_MAP_TYPE_RINGBUF,
 
-	// GPU maps using boost::interprocess + cudaHostRegister (for
+	// GPU maps using POSIX SHM + cudaHostRegister (for
 	// Tegra/platforms without IPC)
 	BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP =
 		GPU_MAP_OFFSET + BPF_MAP_TYPE_ARRAY + 10,
@@ -197,14 +197,12 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 // segment for handler slot id. Returns the SHM-resident implementation, or
 // nullptr with a negative errno in *err_out. The runtime publishes the pointer
 // itself, so no handler internals cross this boundary.
-void *bpftime_kernel_user_map_alloc(
-	int id, const char *name, bpf_map_attr attr,
-	boost::interprocess::managed_shared_memory &memory,
-	int *err_out) noexcept;
+void *bpftime_kernel_user_map_alloc(int id, const char *name, bpf_map_attr attr,
+				    managed_shared_memory &memory,
+				    int *err_out) noexcept;
 // map_type is the bpf_map_type value selecting the concrete implementation.
-void bpftime_kernel_user_map_free(
-	int map_type, void *impl,
-	boost::interprocess::managed_shared_memory &memory) noexcept;
+void bpftime_kernel_user_map_free(int map_type, void *impl,
+				  managed_shared_memory &memory) noexcept;
 void *bpftime_kernel_user_map_lookup(int map_type, void *impl,
 				     const void *key) noexcept;
 long bpftime_kernel_user_map_update(int map_type, void *impl, const void *key,

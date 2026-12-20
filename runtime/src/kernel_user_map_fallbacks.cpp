@@ -4,7 +4,6 @@
 
 namespace bpftime
 {
-using boost::interprocess::managed_shared_memory;
 
 // Weak fallbacks. A process linking the kernel-user map library overrides each
 // with a strong definition; a libbpf-free or macOS build keeps the fallback,

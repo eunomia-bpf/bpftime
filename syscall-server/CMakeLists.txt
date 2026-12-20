@@ -18,7 +18,7 @@ add_library(bpftime-syscall-server SHARED
     rootless_agent_entry.cpp
 )
 
-# Per-TU compiler gates (#1315): other sources still pull boost exception headers.
+# Per-TU compiler gates (#1315): SHM startup still handles exceptions.
 if(NOT MSVC)
   set(_noexcept_sources rootless_agent_entry.cpp rootless_map_files.cpp
       seccomp_notifier.cpp)

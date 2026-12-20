@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <bpftime_handler.hpp>
 #include <bpftime_shm.hpp>
@@ -15,7 +16,6 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #endif
-using namespace boost::interprocess;
 using namespace bpftime;
 namespace
 {

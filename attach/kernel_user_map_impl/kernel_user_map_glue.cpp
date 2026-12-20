@@ -16,7 +16,6 @@
 #include <bpf/libbpf.h>
 #include <bpf_map/shared/kernel_user_map.hpp>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#include <boost/interprocess/creation_tags.hpp>
 #include <cerrno>
 #include <cstring>
 #include <unistd.h>
@@ -35,36 +34,32 @@ bool is_perf_event_array(int map_type) noexcept
 
 } // namespace
 
-void *bpftime_kernel_user_map_alloc(
-	int id, const char *, bpf_map_attr attr,
-	boost::interprocess::managed_shared_memory &memory, int *err_out) noexcept
+void *bpftime_kernel_user_map_alloc(int id, const char *, bpf_map_attr attr,
+				    managed_shared_memory &memory,
+				    int *err_out) noexcept
 {
 	const auto slot = static_cast<shm_map_slot>(id);
 	try {
 		if (is_perf_event_array(attr.type)) {
 			return shm_construct<perf_event_array_kernel_user_impl>(
-				memory,
-				boost::interprocess::anonymous_instance,
+				memory, anonymous_instance,
 				shm_init_ctx(memory), slot, 4, 4,
 				sysconf(_SC_NPROCESSORS_ONLN),
 				attr.kernel_bpf_map_id);
 		}
 		return shm_construct<kernel_user_map_impl>(
-			memory, boost::interprocess::anonymous_instance,
-			shm_init_ctx(memory), slot,
+			memory, anonymous_instance, shm_init_ctx(memory), slot,
 			static_cast<bpf_map_type>(attr.type),
-			attr.kernel_bpf_map_id, attr.value_size,
-			attr.max_ents);
-	} catch (const boost::interprocess::bad_alloc &) {
+			attr.kernel_bpf_map_id, attr.value_size, attr.max_ents);
+	} catch (const std::bad_alloc &) {
 		if (err_out)
 			*err_out = -ENOMEM;
 		return nullptr;
 	}
 }
 
-void bpftime_kernel_user_map_free(
-	int map_type, void *impl,
-	boost::interprocess::managed_shared_memory &memory) noexcept
+void bpftime_kernel_user_map_free(int map_type, void *impl,
+				  managed_shared_memory &memory) noexcept
 {
 	if (is_perf_event_array(map_type))
 		memory.destroy_ptr(
