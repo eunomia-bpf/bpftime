@@ -2,7 +2,7 @@
 #define _BPFTIME_BASE_ATTACH_IMPL_HPP
 
 #include "spdlog/spdlog.h"
-#include <atomic>
+#include "attach_callback.h"
 #include <cstdint>
 #include <cerrno>
 #include <functional>
@@ -40,83 +40,22 @@ struct MapBasicInfo {
 	void *extra_buffer;
 	uint64_t max_thread_count;
 };
-struct override_return_set_callback {
-	void (*fn)(void *, uint64_t, uint64_t) noexcept = nullptr;
-	void *ctx = nullptr;
-
-	constexpr bool has_value() const noexcept
-	{
-		return fn != nullptr;
-	}
-	constexpr explicit operator bool() const noexcept
-	{
-		return fn != nullptr;
-	}
-	constexpr void reset() noexcept
-	{
-		fn = nullptr;
-		ctx = nullptr;
-	}
-	void operator()(uint64_t ctx_val, uint64_t value) const noexcept
-	{
-		fn(ctx, ctx_val, value);
-	}
-};
 static_assert(std::is_trivially_destructible_v<override_return_set_callback>);
-
-// Per-variable initial-exec TLS on Linux (excluding nvcc device passes): keeps
-// hot callback counters off __tls_get_addr (which can re-enter libc malloc)
-// without propagating -ftls-model=initial-exec via INTERFACE to nvcc, tests,
-// or third-party dlopen plugins. Matches DECISIONS.md #984 static-TLS budget.
-#if defined(__linux__) && !defined(__CUDACC__)
-#define BPFTIME_ATTACH_TLS_IE __attribute__((tls_model("initial-exec")))
-#else
-#define BPFTIME_ATTACH_TLS_IE
-#endif
-
-// Used by filter to record the return value.
-// Kept trivially destructible and constinit so no TU emits __cxa_thread_atexit
-// (which allocates via libc calloc on first thread touch).
-BPFTIME_ATTACH_TLS_IE
-inline constinit thread_local override_return_set_callback
-	curr_thread_override_return_callback{};
-// Function address exposed while an attach callback is running.
-BPFTIME_ATTACH_TLS_IE
-inline thread_local uintptr_t current_thread_attach_func_ip = 0;
-
-BPFTIME_ATTACH_TLS_IE
-inline thread_local unsigned current_thread_attach_callback_depth = 0;
-// Bumped once per top-level attach callback (event). Lets event-scoped helper
-// caches distinguish one callback event from the next on the same thread.
-BPFTIME_ATTACH_TLS_IE
-inline thread_local unsigned long long
-	current_thread_attach_event_generation = 0;
-BPFTIME_ATTACH_TLS_IE
-inline thread_local bool current_thread_attach_callbacks_suppressed = false;
-inline std::atomic<bool> process_attach_callbacks_suppressed{ false };
 
 class attach_callback_scope {
     public:
-	attach_callback_scope()
-		: active(!process_attach_callbacks_suppressed.load(
-				 std::memory_order_acquire) &&
-			 !current_thread_attach_callbacks_suppressed &&
-			 current_thread_attach_callback_depth == 0)
-	{
-		if (active) {
-			current_thread_attach_callback_depth++;
-			++current_thread_attach_event_generation;
-		}
-	}
 	~attach_callback_scope()
 	{
 		if (active)
 			current_thread_attach_callback_depth--;
 	}
-	bool entered() const { return active; }
+	bool entered() const
+	{
+		return active;
+	}
 
     private:
-	bool active;
+	bool active = bpftime_enter_callback();
 };
 
 // A signal backend supplies already allocated callback state. Keep only a
