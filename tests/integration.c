@@ -26,6 +26,12 @@ static void *parker(void*u){(void)u;assert(park_fixture(41)==42);return 0;}
 static void signal_handler(int sig);
 static _Atomic int override_on,stop;
 static uint64_t call(unsigned x){return fixture(x,2,3,4,5,6,7);}
+static void reenter(ih_context *c,void *user){
+    (void)c;
+    unsigned *count=user;
+    assert(++*count==1);
+    assert(call(9)==36);
+}
 static void entry(ih_context *c,void *user){
     assert(user==(void*)123);assert(c->args[1]==2&&c->args[5]==6);
     assert(c->ip==(uintptr_t)fixture);
@@ -103,6 +109,21 @@ int main(void){
     for(unsigned round=0;round<8;round++){atomic_store(&live_stop,0);atomic_store(&live_calls,0);atomic_store(&live_hits,0);live_test();}
     unsigned char original[32];memcpy(original,(void*)fixture,32);
     assert(call(1)==28);ih_site *s=0;
+    unsigned count=0;
+    ih_options reentry={reenter,0,0,&count,IH_QUIESCENT};
+    pid_t child=fork();assert(child>=0);
+    if(child==0){
+        close(0);
+        errno=EAGAIN;
+        int rc=ih_attach((void*)fixture,&reentry,&s);
+        _exit(rc==-9 && !s && errno==EAGAIN ? 0 : 1);
+    }
+    int child_status;
+    assert(waitpid(child,&child_status,0)==child&&WIFEXITED(child_status)&&WEXITSTATUS(child_status)==0);
+    assert(ih_attach((void*)fixture,&reentry,&s)==0);
+    assert(call(2)==29 && count==1);
+    assert(ih_detach(s)==0 && ih_reclaim_quiescent(s)==0);
+    s=0;
     ih_options o={entry,leave,replace,(void*)123,0};
     assert(ih_attach((void*)fixture,&o,&s)==-95&&s==0);
     assert(memcmp(original,(void*)fixture,32)==0);

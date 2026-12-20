@@ -42,6 +42,16 @@ pub unsafe fn unmap(addr: usize, size: usize) {
 pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
     syscall(NR[1], [addr, size, flags, 0, 0, 0]) as i32
 }
+pub unsafe fn proc_fd(fd: isize) -> Result<isize, i32> {
+    if fd < 0 {
+        return Err(fd as i32);
+    }
+    if fd < 3 {
+        syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
+        return Err(-9);
+    }
+    Ok(fd)
+}
 pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
     let fd = syscall(
         NR[3],
@@ -54,9 +64,7 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
             0,
         ],
     );
-    if fd < 0 {
-        return Err(fd as i32);
-    }
+    let fd = proc_fd(fd)?;
     let mut n = 0;
     let result = loop {
         if n == buf.len() {

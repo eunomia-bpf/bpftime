@@ -37,7 +37,10 @@ ih_return:
 .type ih_override,@function
 ih_override:
   .cfi_startproc
+  .cfi_def_cfa rsp,144
   endbr64
+  lea rsp,[rsp+136]
+  .cfi_def_cfa_offset 8
   ret
   .cfi_endproc
 .hidden IH_XSAVE_MASK
@@ -95,6 +98,7 @@ ih_entry:
   .cfi_offset r15,-264
   .cfi_def_cfa rsp,264
   // Both entry (rsp%16=8) and return (rsp%16=0) share a dynamic alignment.
+  mov r13,r11
   mov rbp,rsp
   .cfi_def_cfa rbp,264
   mov r12,qword ptr fs:0
@@ -145,6 +149,7 @@ ih_entry:
   pop r14
   .cfi_adjust_cfa_offset -8
   .cfi_restore r14
+  test r13,r13 // zero only on the return path, pops preserve ZF
   pop r13
   .cfi_adjust_cfa_offset -8
   .cfi_restore r13
@@ -181,13 +186,24 @@ ih_entry:
   pop rax
   .cfi_adjust_cfa_offset -8
   .cfi_restore rax
+  jz .Lresume
+  .cfi_remember_state
   popfq
   .cfi_adjust_cfa_offset -8
-  pop r11
-  .cfi_adjust_cfa_offset -8
+  mov r11,[rsp]
   .cfi_restore r11
-  lea rsp,[rsp+128]
-  .cfi_adjust_cfa_offset -128
-  notrack jmp qword ptr [rsp-264]
+  // The destination stays inside the current red zone until the branch.
+  // Each entry continuation restores the remaining 136 bytes of stack.
+  notrack jmp qword ptr [rsp-128]
+.Lresume:
+  .cfi_restore_state
+  .cfi_undefined rip
+  popfq
+  .cfi_adjust_cfa_offset -8
+  mov r11,[rsp]
+  .cfi_restore r11
+  lea rsp,[rsp-128]
+  .cfi_adjust_cfa_offset 128
+  ret 256
   .cfi_endproc
 .section .note.GNU-stack,"",@progbits

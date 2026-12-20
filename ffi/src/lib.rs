@@ -336,6 +336,11 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Si
         release(s);
         return Err(e);
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Err(e) = continuation(&mut *s) {
+        release(s);
+        return Err(e as i32);
+    }
     if engine::lifecycle::transition(
         engine::lifecycle::State::Prepared,
         engine::lifecycle::Event::Publish,
@@ -366,9 +371,7 @@ unsafe fn aux_value(key: usize) -> Result<usize, i32> {
             0,
         ],
     );
-    if fd < 0 {
-        return Err(fd as i32);
-    }
+    let fd = linux::proc_fd(fd)?;
     let mut data = [0usize; 128];
     let r = linux::syscall(
         linux::NR[4],
@@ -402,6 +405,28 @@ unsafe fn sign(mut address: usize, sp: usize) -> usize {
 unsafe fn authenticate(mut address: usize, sp: usize) -> usize {
     core::arch::asm!(".arch_extension pauth","autia {address}, {sp}",address=inout(reg)address,sp=in(reg)sp,options(nostack,preserves_flags));
     address
+}
+// The dispatcher jumps here before deallocating its red zone. Inline sites
+// fall through to the relocated block. GOT sites resume the bound function.
+#[cfg(target_arch = "x86_64")]
+unsafe fn continuation(s: &mut Site) -> engine::Result<()> {
+    let code = core::slice::from_raw_parts_mut(s.code as *mut u8, s.page);
+    let prefix = [0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0xa4, 0x24, 136, 0, 0, 0];
+    engine::write(code, 116, &prefix)?;
+    if s.got_slot != 0 {
+        engine::write(code, 128, &[0xff, 0x25, 0, 0, 0, 0])?;
+        engine::write(code, 134, &s.target.to_le_bytes())?;
+        if engine::window(code, 128, 6)? != [0xff, 0x25, 0, 0, 0, 0]
+            || engine::window(code, 134, 8)? != s.target.to_le_bytes()
+        {
+            return Err(engine::Error::Validation);
+        }
+    }
+    if engine::window(code, 116, 12)? != prefix {
+        return Err(engine::Error::Validation);
+    }
+    s.original = s.code + 116;
+    Ok(())
 }
 #[cfg(target_arch = "x86_64")]
 unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
@@ -626,6 +651,7 @@ unsafe fn dispatch(site: *mut Site, c: &mut Context, ret: *mut usize) -> (usize,
     }
     s.active.fetch_add(1, Ordering::Relaxed);
     c.ip = s.target as u64;
+    let entry_sp = c.sp as usize;
     invoke(s, s.entry, c, tls);
     invoke(s, s.replace, c, tls);
     if c.overridden != 0 {
@@ -640,14 +666,14 @@ unsafe fn dispatch(site: *mut Site, c: &mut Context, ret: *mut usize) -> (usize,
                 Frame {
                     site,
                     ret: *ret,
-                    sp: c.sp as usize,
+                    sp: entry_sp,
                 },
             );
             #[allow(unused_mut)]
             let mut stub = ih_return as *const () as usize;
             #[cfg(target_arch = "aarch64")]
             if s.pac {
-                stub = sign(stub, c.sp as usize);
+                stub = sign(stub, entry_sp);
             }
             *ret = stub;
             return (s.original, None);
