@@ -5,7 +5,7 @@ use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
-use crate::shm::handler_manager;
+use crate::shm::{handler_manager, pid_set};
 use crate::sys::{self, platform, BpfSyscall};
 use crate::{
     map::{
@@ -1048,6 +1048,31 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     assert_eq!((rc, lost, head), (0, 2, 40));
 }
 
+// The caller supplies capacity initialized, lock-free atomic int32 slots.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_pid_update(
+    table: *const u8,
+    capacity: usize,
+    pid: i32,
+    insert: bool,
+) -> bool {
+    use core::sync::atomic::AtomicI32;
+    let slots = table.cast::<AtomicI32>();
+    if slots.is_null()
+        || !slots.is_aligned()
+        || capacity > isize::MAX as usize / size_of::<AtomicI32>()
+        || pid <= 0
+    {
+        return false;
+    }
+    let slots = core::slice::from_raw_parts(slots, capacity);
+    if insert {
+        pid_set::insert(slots, pid)
+    } else {
+        pid_set::remove(slots, pid)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) {
     // Zero the freshly allocated region before any concurrent access.
@@ -1140,6 +1165,7 @@ pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) 
 fn missing_storage_fails_before_access() {
     use core::ptr::{null, null_mut};
     unsafe {
+        assert!(!bpftime_rs_pid_update(null(), 1, 1, true));
         assert_eq!(bpftime_rs_handler_table_find_free(null(), 1), -1);
         assert!(bpftime_rs_hash_lookup_ptr(null_mut(), &1, null_mut(), 0).is_null());
         assert_eq!(bpftime_rs_queue_stack_push(null_mut(), &1, 0), -sys::EINVAL);
