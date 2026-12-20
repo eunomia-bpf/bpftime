@@ -1,6 +1,6 @@
 //! Preallocated queue, stack, bloom and stack trace maps.
 use core::ptr;
-use crate::shm_atomic::ShmView;
+use crate::shm_atomic::{ShmView, ShmWords};
 #[repr(C)]
 pub struct QueueStackMap {
     is_stack: u8,
@@ -34,17 +34,17 @@ mod core_safe {
 //! must point to valid geometry and aligned buffers; queue calls hold the
 //! existing robust mutex. Frame inputs may be unaligned. No pointers persist.
 use core::{ptr, sync::atomic::{AtomicU64, Ordering, Ordering::*}};
-use crate::shm_atomic::ShmView;
+use crate::shm_atomic::{ShmView, ShmWords};
 const EMPTY: u32 = u32::MAX;
-pub(super) struct QueueStackMap {
+pub(super) struct QueueStackMap<'a> {
     pub(super) is_stack: u8,
     pub(super) value_size: u32,
     pub(super) max_entries: u32,
     pub(super) data: ShmView,
-    pub(super) state: ShmView,
+    pub(super) state: ShmWords<'a, AtomicU64>,
 }
-impl QueueStackMap {
-    fn state(&self) -> Option<&AtomicU64> { self.state.atomic_u64(0) }
+impl QueueStackMap<'_> {
+    fn state(&self) -> Option<&AtomicU64> { self.state.get(0) }
     fn index(&self, head: u32, offset: u32) -> u32 {
         (head as u64 + offset as u64).checked_rem(self.max_entries as u64).unwrap_or(0) as u32
     }
@@ -158,30 +158,30 @@ pub(super) fn bpftime_rs_bloom_push(h: &BloomFilter, value: &[u8], flags: u64) -
 pub(super) fn bpftime_rs_bloom_peek(h: &BloomFilter, value: &[u8]) -> i64 {
     h.apply(value, false)
 }
-pub(super) struct StackTraceMap {
+pub(super) struct StackTraceMap<'a> {
     pub(super) max_entries: u32,
     pub(super) max_stack_entries: u32,
     pub(super) pool_size: u32,
     pub(super) stride: u32,
-    pub(super) buckets: ShmView,
-    pub(super) slots: ShmView,
-    pub(super) free_head: ShmView,
+    pub(super) buckets: ShmWords<'a, AtomicU64>,
+    pub(super) slots: ShmWords<'a, AtomicU64>,
+    pub(super) free_head: ShmWords<'a, AtomicU64>,
 }
-impl StackTraceMap {
-    fn slot(&self, i: u32) -> usize { (i as usize).checked_mul(self.stride as usize).and_then(|v| v.checked_mul(8)).unwrap_or(usize::MAX) }
-    fn bucket(&self, i: u32) -> Option<&AtomicU64> { (i as usize).checked_mul(8).and_then(|off| self.buckets.atomic_u64(off)) }
+impl StackTraceMap<'_> {
+    fn slot(&self, i: u32) -> usize { (i as usize).checked_mul(self.stride as usize).unwrap_or(usize::MAX) }
+    fn bucket(&self, i: u32) -> Option<&AtomicU64> { self.buckets.get(i as usize) }
     // An ABA tag protects free-list publication; slots are never unmapped.
     fn transfer(&self, returned: Option<u32>) -> u32 {
-        let Some(head) = self.free_head.atomic_u64(0) else { return EMPTY; };
+        let Some(head) = self.free_head.get(0) else { return EMPTY; };
         let mut old = head.load(Acquire);
         loop {
             let index = old as u32;
             let next = if let Some(i) = returned {
-                store(self.slots.atomic_u64(self.slot(i)), index as u64, Relaxed);
+                store(self.slots.get(self.slot(i)), index as u64, Relaxed);
                 i
             } else {
                 if index == EMPTY { return EMPTY; }
-                load(self.slots.atomic_u64(self.slot(index)), Relaxed) as u32
+                load(self.slots.get(self.slot(index)), Relaxed) as u32
             };
             let tagged = (old & 0xffffffff00000000).wrapping_add(1 << 32) | next as u64;
             match head.compare_exchange_weak(old, tagged, AcqRel, Acquire) {
@@ -193,8 +193,8 @@ impl StackTraceMap {
     fn equal(&self, i: u32, n: u32, frames: &[u8], by_hash: bool) -> bool {
         if by_hash { return true; }
         let slot = self.slot(i);
-        load(self.slots.atomic_u64(slot), Relaxed) as u32 == n && (0..n as usize).all(|j| {
-            load(self.slots.atomic_u64(slot.saturating_add((j + 1).saturating_mul(8))), Acquire) == frame(frames, j)
+        load(self.slots.get(slot), Relaxed) as u32 == n && (0..n as usize).all(|j| {
+            load(self.slots.get(slot.saturating_add(j + 1)), Acquire) == frame(frames, j)
         })
     }
 }
@@ -203,9 +203,9 @@ pub(super) fn bpftime_rs_stacktrace_init(h: &StackTraceMap) {
     for i in 0..m.max_entries { store(m.bucket(i), EMPTY as u64, Relaxed); }
     for i in 0..m.pool_size {
         let next = if i + 1 < m.pool_size { i + 1 } else { EMPTY };
-        store(m.slots.atomic_u64(m.slot(i)), next as u64, Relaxed);
+        store(m.slots.get(m.slot(i)), next as u64, Relaxed);
     }
-    store(m.free_head.atomic_u64(0), 0, Relaxed);
+    store(m.free_head.get(0), 0, Relaxed);
 }
 fn combine(seed: u64, value: u64) -> u64 {
     seed ^ value.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(seed << 6).wrapping_add(seed >> 2)
@@ -227,10 +227,10 @@ pub(super) fn bpftime_rs_stacktrace_fill(h: &StackTraceMap, frames: &[u8], count
     let index = m.transfer(None);
     if index == EMPTY { return -7; }
     let slot = m.slot(index);
-    store(m.slots.atomic_u64(slot), n as u64, Relaxed);
+    store(m.slots.get(slot), n as u64, Relaxed);
     for i in 0..m.max_stack_entries as usize {
         let value = if i < n as usize { frame(frames, i) } else { 0 };
-        store(m.slots.atomic_u64(slot.saturating_add((i + 1).saturating_mul(8))), value, Relaxed);
+        store(m.slots.get(slot.saturating_add(i + 1)), value, Relaxed);
     }
     if reuse == 0 {
         if let Err(old) = bucket.compare_exchange(EMPTY as u64, index as u64, AcqRel, Acquire) {
@@ -247,7 +247,7 @@ pub(super) fn bpftime_rs_stacktrace_lookup(h: &StackTraceMap, key: u32) -> *mut 
     let m = h;
     if key >= m.max_entries { return ptr::null_mut(); }
     let index = load(m.bucket(key), Acquire) as u32;
-    if index == EMPTY { ptr::null_mut() } else { m.slots.ptr(m.slot(index).saturating_add(8), 0).unwrap_or(ptr::null_mut()).cast() }
+    if index == EMPTY { ptr::null_mut() } else { m.slots.ptr(m.slot(index).saturating_add(1)).cast() }
 }
 pub(super) fn bpftime_rs_stacktrace_remove(h: &StackTraceMap, key: u32, out: Option<&mut [u8]>) -> i64 {
     let m = h;
@@ -256,7 +256,7 @@ pub(super) fn bpftime_rs_stacktrace_remove(h: &StackTraceMap, key: u32, out: Opt
     if index == EMPTY { return -2; }
     if let Some(out) = out {
         for (i, dst) in out.chunks_exact_mut(8).enumerate() {
-            let value = load(m.slots.atomic_u64(m.slot(index).saturating_add((i + 1).saturating_mul(8))), Acquire);
+            let value = load(m.slots.get(m.slot(index).saturating_add(i + 1)), Acquire);
             for (d, s) in dst.iter_mut().zip(value.to_ne_bytes()) { *d = s; }
         }
     }
@@ -303,9 +303,7 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_layout(entries: u32, depth: u32, 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
     let m = &*h;
-    let Some(data) = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n)) else { return -22; };
-    let Some(state) = (Some(8)).and_then(|n| ShmView::new(m.state.cast(), n)) else { return -22; };
-    let view = core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state };
+    let Some(view) = m.view() else { return -22; };
     if value.is_null() { return -22; }
     let value = core::slice::from_raw_parts(value, m.value_size as usize);
     core_safe::bpftime_rs_queue_stack_push(&view, value, flags)
@@ -316,7 +314,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, valu
     let m = &*h;
     if m.value_size == 0 || m.max_entries == 0 { return -2; }
     let Some(data) = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n)) else { return -22; };
-    let Some(state) = (Some(8)).and_then(|n| ShmView::new(m.state.cast(), n)) else { return -22; };
+    let Some(state) = ShmWords::new(m.state.cast(), 1) else { return -22; };
     let view = core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state };
     let value = if value.is_null() { None } else { Some(core::slice::from_raw_parts_mut(value.cast::<u8>(), m.value_size as usize)) };
     core_safe::bpftime_rs_queue_stack_read(&view, value, pop)
@@ -325,18 +323,14 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, valu
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_lookup(h: *mut QueueStackMap) -> *mut u8 {
     let m = &*h;
-    let Some(data) = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n)) else { return ptr::null_mut(); };
-    let Some(state) = (Some(8)).and_then(|n| ShmView::new(m.state.cast(), n)) else { return ptr::null_mut(); };
-    let view = core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state };
+    let Some(view) = m.view() else { return ptr::null_mut(); };
     core_safe::bpftime_rs_queue_stack_lookup(&view)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_current_size(h: *mut QueueStackMap) -> u64 {
     let m = &*h;
-    let Some(data) = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n)) else { return 0; };
-    let Some(state) = (Some(8)).and_then(|n| ShmView::new(m.state.cast(), n)) else { return 0; };
-    let view = core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state };
+    let Some(view) = m.view() else { return 0; };
     core_safe::bpftime_rs_queue_stack_current_size(&view)
 }
 
@@ -348,8 +342,7 @@ pub extern "C" fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 {
     let m = &*h;
-    let Some(bits) = (Some((m.bit_mask as usize / 8) + 1)).and_then(|n| ShmView::new(m.bits.cast(), n)) else { return -22; };
-    let view = core_safe::BloomFilter { value_size: m.value_size, nr_hashes: m.nr_hashes, seed: m.seed, bit_mask: m.bit_mask, algo: m.algo, bits };
+    let Some(view) = m.view() else { return -22; };
     if value.is_null() { return -22; }
     let value = core::slice::from_raw_parts(value, m.value_size as usize);
     core_safe::bpftime_rs_bloom_push(&view, value, flags)
@@ -358,8 +351,7 @@ pub unsafe extern "C" fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *cons
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
     let m = &*h;
-    let Some(bits) = (Some((m.bit_mask as usize / 8) + 1)).and_then(|n| ShmView::new(m.bits.cast(), n)) else { return -22; };
-    let view = core_safe::BloomFilter { value_size: m.value_size, nr_hashes: m.nr_hashes, seed: m.seed, bit_mask: m.bit_mask, algo: m.algo, bits };
+    let Some(view) = m.view() else { return -22; };
     if value.is_null() { return -22; }
     let value = core::slice::from_raw_parts(value, m.value_size as usize);
     core_safe::bpftime_rs_bloom_peek(&view, value)
@@ -368,10 +360,7 @@ pub unsafe extern "C" fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *cons
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
     let m = &*h;
-    let Some(buckets) = ((m.max_entries as usize).checked_mul(8)).and_then(|n| ShmView::new(m.buckets.cast(), n)) else { return (); };
-    let Some(slots) = ((m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| n.checked_mul(8))).and_then(|n| ShmView::new(m.slots.cast(), n)) else { return (); };
-    let Some(free_head) = (Some(8)).and_then(|n| ShmView::new(m.free_head.cast(), n)) else { return (); };
-    let view = core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head };
+    let Some(view) = m.view() else { return (); };
     core_safe::bpftime_rs_stacktrace_init(&view)
 }
 
@@ -385,10 +374,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_stack_frames(frames: *const u64, count:
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64, count: usize, reuse: u8, fast: u8) -> i64 {
     let m = &*h;
-    let Some(buckets) = ((m.max_entries as usize).checked_mul(8)).and_then(|n| ShmView::new(m.buckets.cast(), n)) else { return -22; };
-    let Some(slots) = ((m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| n.checked_mul(8))).and_then(|n| ShmView::new(m.slots.cast(), n)) else { return -22; };
-    let Some(free_head) = (Some(8)).and_then(|n| ShmView::new(m.free_head.cast(), n)) else { return -22; };
-    let view = core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head };
+    let Some(view) = m.view() else { return -22; };
     let Some(bytes) = count.checked_mul(8) else { return -22; };
     let frames = if bytes == 0 { &[] } else { core::slice::from_raw_parts(frames.cast::<u8>(), bytes) };
     core_safe::bpftime_rs_stacktrace_fill(&view, frames, count, reuse, fast)
@@ -397,20 +383,14 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frame
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
     let m = &*h;
-    let Some(buckets) = ((m.max_entries as usize).checked_mul(8)).and_then(|n| ShmView::new(m.buckets.cast(), n)) else { return ptr::null_mut(); };
-    let Some(slots) = ((m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| n.checked_mul(8))).and_then(|n| ShmView::new(m.slots.cast(), n)) else { return ptr::null_mut(); };
-    let Some(free_head) = (Some(8)).and_then(|n| ShmView::new(m.free_head.cast(), n)) else { return ptr::null_mut(); };
-    let view = core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head };
+    let Some(view) = m.view() else { return ptr::null_mut(); };
     core_safe::bpftime_rs_stacktrace_lookup(&view, key)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 {
     let m = &*h;
-    let Some(buckets) = ((m.max_entries as usize).checked_mul(8)).and_then(|n| ShmView::new(m.buckets.cast(), n)) else { return -22; };
-    let Some(slots) = ((m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| n.checked_mul(8))).and_then(|n| ShmView::new(m.slots.cast(), n)) else { return -22; };
-    let Some(free_head) = (Some(8)).and_then(|n| ShmView::new(m.free_head.cast(), n)) else { return -22; };
-    let view = core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head };
+    let Some(view) = m.view() else { return -22; };
     let out = if out.is_null() { None } else { Some(core::slice::from_raw_parts_mut(out.cast::<u8>(), (m.max_stack_entries as usize) * 8)) };
     core_safe::bpftime_rs_stacktrace_remove(&view, key, out)
 }
@@ -418,14 +398,38 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     let m = &*h;
-    let Some(buckets) = ((m.max_entries as usize).checked_mul(8)).and_then(|n| ShmView::new(m.buckets.cast(), n)) else { return -22; };
-    let Some(slots) = ((m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| n.checked_mul(8))).and_then(|n| ShmView::new(m.slots.cast(), n)) else { return -22; };
-    let Some(free_head) = (Some(8)).and_then(|n| ShmView::new(m.free_head.cast(), n)) else { return -22; };
-    let view = core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head };
+    let Some(view) = m.view() else { return -22; };
     let key = if key.is_null() { None } else { Some(ptr::read_unaligned(key)) };
     if next.is_null() { return -22; }
     let mut result = 0;
     let rc = core_safe::bpftime_rs_stacktrace_next_key(&view, key, &mut result);
     if rc == 0 { ptr::write_unaligned(next, result); }
     rc
+}
+
+impl QueueStackMap {
+    unsafe fn view(&self) -> Option<core_safe::QueueStackMap<'_>> {
+    let m = self;
+    let data = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n))?;
+    let state = ShmWords::new(m.state.cast(), 1)?;
+    Some(core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state })
+    }
+}
+
+impl BloomFilter {
+    unsafe fn view(&self) -> Option<core_safe::BloomFilter> {
+    let m = self;
+    let bits = (Some((m.bit_mask as usize / 8) + 1)).and_then(|n| ShmView::new(m.bits.cast(), n))?;
+    Some(core_safe::BloomFilter { value_size: m.value_size, nr_hashes: m.nr_hashes, seed: m.seed, bit_mask: m.bit_mask, algo: m.algo, bits })
+    }
+}
+
+impl StackTraceMap {
+    unsafe fn view(&self) -> Option<core_safe::StackTraceMap<'_>> {
+    let m = self;
+    let buckets = ShmWords::new(m.buckets.cast(), m.max_entries as usize)?;
+    let slots = (m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| ShmWords::new(m.slots.cast(), n))?;
+    let free_head = ShmWords::new(m.free_head.cast(), 1)?;
+    Some(core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head })
+    }
 }

@@ -69,6 +69,28 @@ pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     true
 }
 
+/// Fixed-width atomic storage; construction checks geometry once.
+/// The lifetime covers only this call's borrow of the mapped storage.
+pub(crate) struct ShmWords<'a, T> { words: &'a [T] }
+impl<'a, T> ShmWords<'a, T> {
+    /// # Safety
+    /// Every element must be initialized and valid for shared access for `'a`.
+    /// All concurrent accesses must use the same atomic width.
+    #[inline(always)]
+    pub(crate) unsafe fn new(base: *mut T, len: usize) -> Option<Self> {
+        if base.is_null() || (base as usize) % core::mem::align_of::<T>() != 0
+            || len > isize::MAX as usize / core::mem::size_of::<T>() { return None; }
+        Some(Self { words: core::slice::from_raw_parts(base, len) })
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> Option<&T> { self.words.get(index) }
+    #[inline(always)]
+    pub(crate) fn ptr(&self, index: usize) -> *mut T {
+        if index <= self.words.len() { self.words.as_ptr().wrapping_add(index) as *mut T }
+        else { core::ptr::null_mut() }
+    }
+}
+
 /// A mapped extent. Never borrows shared storage as a byte slice.
 pub(crate) struct ShmView { base: *mut u8, len: usize }
 macro_rules! atomic_view {
@@ -101,7 +123,6 @@ impl ShmView {
     atomic_view!(atomic_u8, AtomicU8);
     atomic_view!(atomic_u32, AtomicU32);
     atomic_view!(atomic_i32, AtomicI32);
-    atomic_view!(atomic_u64, AtomicU64);
     #[inline(always)]
     pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
         let Some(p) = self.ptr(off, dst.len()) else { return false; };
