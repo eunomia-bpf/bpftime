@@ -620,6 +620,7 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 	if (!bufsz)
 		return 0;
 #ifdef ENABLE_PROBE_READ_CHECK
+	constexpr bool checked = true;
 	static const size_t page = [] {
 		long n = sysconf(_SC_PAGESIZE);
 		return n > 0 ? size_t(n) : 4096;
@@ -631,10 +632,11 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 		return bpftime_rs_probe_read_str((void *)buf, bufsz, (const void *)ptr);
 	constexpr size_t page = 4096;
+	constexpr bool checked = false;
 #endif
 	bool exact = !bpftime::current_perf_sample_override &&
 		     !bpftime::attach::current_thread_attach_callback_depth;
-	return bpftime_rs_probe_string(buf, bufsz, ptr, page, exact);
+	return bpftime_rs_probe_string(buf, bufsz, ptr, page, exact, checked);
 }
 
 uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,
