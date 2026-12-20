@@ -37,7 +37,13 @@ class frida_attach_impl final : public base_attach_impl {
 	}
 
 	// Virtual functions
-	int detach_by_id(int id) override;
+	int detach_by_id(int id) override
+	{
+		int err = frida_detach_id(&manager, id);
+		if (err)
+			SPDLOG_ERROR("Unable to find attach id {}", id);
+		return err;
+	}
 	// Create an attach entry with ebpf callback. Frida runtime attach
 	// failures return a negative errno so other runtime links stay active.
 	int create_attach_with_ebpf_callback(
