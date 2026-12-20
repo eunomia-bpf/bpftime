@@ -109,8 +109,8 @@ initialization.
 
 Helper writes and ring reservations try at most 16 times, perf producers 128.
 A missed reservation returns null without changing host `errno`. Contended
-control-plane SHM locks have a 100 ms deadline. Attach contexts and lifecycle
-file locks use nonblocking acquisition. After a multithreaded
+control-plane SHM mutexes have a 100 ms deadline. This deadline does not
+apply to attach contexts or lifecycle file locks. After a multithreaded
 `fork()`, the child can inherit a lock whose owning thread no longer exists.
 
 ## Silent logging and `print` (`bpf_trace_printk`)
