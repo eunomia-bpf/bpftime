@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#[cfg(feature = "uprobe")]
 mod elf;
+#[cfg(feature = "uprobe")]
 mod maps;
-use core::ffi::{c_char, c_void, CStr};
+#[cfg(feature = "syscall-trace")]
+mod syscall_ffi;
+#[cfg(feature = "syscall-trace")]
+mod syscall_table;
+#[cfg(feature = "syscall-trace")]
+mod syscall_trace;
+#[cfg(feature = "uprobe")]
+use core::ffi::CStr;
+use core::ffi::{c_char, c_void};
 type Addr = *mut c_void;
 
 #[cfg(not(test))]
@@ -11,11 +21,20 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
+#[cfg(feature = "uprobe")]
 type Path = [u8; 4096];
+#[cfg(feature = "uprobe")]
 type Id = [u64; 3];
 type Str = *const c_char;
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
+    fn open(path: Str, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: Addr, len: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(feature = "uprobe")]
+extern "C" {
     fn bpftime_file_id(path: Str, id: &mut Id) -> bool;
     fn bpftime_modules(
         i: usize,
@@ -28,11 +47,8 @@ extern "C" {
     fn bpftime_map_elf(path: Str, size: &mut usize) -> *mut u8;
     fn munmap(p: *mut u8, size: usize) -> i32;
     fn mmap(p: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
-    fn open(path: Str, flags: i32, ...) -> i32;
-    fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
-    fn close(fd: i32) -> i32;
 }
-
+#[cfg(feature = "uprobe")]
 fn id(path: &CStr) -> Option<Id> {
     let mut id = [0; 3];
     unsafe { bpftime_file_id(path.as_ptr(), &mut id) }.then_some(id)
@@ -40,6 +56,7 @@ fn id(path: &CStr) -> Option<Id> {
 
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
+#[cfg(feature = "uprobe")]
 #[inline(never)]
 fn lines(mut fill: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&mut [u8]) -> bool) {
     let mut buf = [0; 512];
@@ -71,6 +88,7 @@ fn lines(mut fill: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&mut [u
     }
 }
 
+#[cfg(feature = "uprobe")]
 fn read_maps(visit: impl FnMut(&mut [u8]) -> bool) {
     let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
     if fd >= 0 {
@@ -84,7 +102,9 @@ fn read_maps(visit: impl FnMut(&mut [u8]) -> bool) {
 
 // Retry an unusually long module name outside the loader lock. Most
 // batches fit on the stack and need no mapping.
+#[cfg(feature = "uprobe")]
 struct LongPath(*mut u8);
+#[cfg(feature = "uprobe")]
 impl LongPath {
     fn get(&mut self) -> Option<&mut Path> {
         if self.0.is_null() {
@@ -98,6 +118,7 @@ impl LongPath {
         unsafe { self.0.cast::<Path>().as_mut() }
     }
 }
+#[cfg(feature = "uprobe")]
 impl Drop for LongPath {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -106,6 +127,7 @@ impl Drop for LongPath {
     }
 }
 
+#[cfg(feature = "uprobe")]
 fn lookup(name: &CStr, symbol: bool) -> usize {
     let mut small = [0; 512];
     let mut path = &mut small[..];
@@ -154,6 +176,7 @@ fn lookup(name: &CStr, symbol: bool) -> usize {
     }
 }
 
+#[cfg(feature = "uprobe")]
 unsafe fn cstr<'a>(name: Str) -> &'a CStr {
     if name.is_null() {
         c""
@@ -162,6 +185,7 @@ unsafe fn cstr<'a>(name: Str) -> &'a CStr {
     }
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
     if name.is_null() {
@@ -171,31 +195,37 @@ unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
     }
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn get_module_base_addr(name: Str) -> Addr {
     lookup(cstr(name), false) as Addr
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn bpftime_mapped_path(lo: u64, hi: u64, buf: *mut Path) -> bool {
     lo < hi && buf.as_mut().is_some_and(|out| maps::resolve(lo, hi, out))
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Addr {
     maps::offset(cstr(name), offset).unwrap_or(0) as Addr
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
     maps::ranges(cstr(name), None)
 }
 
+#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
     maps::ranges(cstr(name), Some(addr)) != 0
 }
 
+#[cfg(feature = "uprobe")]
 #[test]
 fn maps_window_handles_short_reads_and_long_paths() {
     let mut input = [b'x'; 1610];

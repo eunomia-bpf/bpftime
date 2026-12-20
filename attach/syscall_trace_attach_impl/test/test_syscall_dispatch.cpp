@@ -1,4 +1,5 @@
-#include "syscall_table.hpp"
+#include <sys/syscall.h>
+#include <thread>
 #include "bpftime_pt_regs.h"
 #include "syscall_trace_attach_private_data.hpp"
 #include <catch2/catch_test_macros.hpp>
@@ -41,8 +42,6 @@ struct test_pt_regs {
 
 TEST_CASE("do_mmap kprobe receives kernel function arguments")
 {
-	auto &syscalls = std::get<0>(get_global_syscall_id_table());
-	REQUIRE(syscalls.contains("mmap"));
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_dummy_syscall);
 	syscall_trace_attach_private_data data;
@@ -55,8 +54,8 @@ TEST_CASE("do_mmap kprobe receives kernel function arguments")
 				return 0;
 			},
 			data, ATTACH_SYSCALL_KPROBE) >= 0);
-	attacher.dispatch_syscall(syscalls.at("mmap"), 0x1000, 0x2000, 3,
-				  0x22, -1, 0, 0xabc, 0xdef, 0x123);
+	attacher.dispatch_syscall(SYS_mmap, 0x1000, 0x2000, 3, 0x22, -1, 0,
+				  0xabc, 0xdef, 0x123);
 	REQUIRE(observed.di == 0);
 	REQUIRE(observed.si == 0x1000);
 	REQUIRE(observed.dx == 0x2000);
@@ -72,10 +71,9 @@ TEST_CASE("do_mmap kprobe receives kernel function arguments")
 TEST_CASE("__sys_connect probes receive direct function arguments")
 {
 	using bpftime::pt_regs;
-	auto &syscalls = std::get<0>(get_global_syscall_id_table());
 	syscall_trace_attach_private_data data;
 	REQUIRE(data.initialize_from_string("__sys_connect") == 0);
-	REQUIRE(data.sys_nr == syscalls.at("connect"));
+	REQUIRE(data.sys_nr == SYS_connect);
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	syscall_call_count = 0;
@@ -92,8 +90,8 @@ TEST_CASE("__sys_connect probes receive direct function arguments")
 					return 0;
 				}, data, type) >= 0);
 	}
-	REQUIRE(attacher.dispatch_syscall(syscalls.at("connect"), 7,
-					  0x2000, 16, 0, 0, 0) == 1);
+	REQUIRE(attacher.dispatch_syscall(SYS_connect, 7, 0x2000, 16, 0, 0,
+					  0) == 1);
 	REQUIRE(invoked == 2);
 	REQUIRE(PT_REGS_PARM1(&entry) == 7);
 	REQUIRE(PT_REGS_PARM2(&entry) == 0x2000);
@@ -108,18 +106,8 @@ TEST_CASE("Test syscall dispatch - global")
 	attacher.set_original_syscall_function(_bpftime_dummy_syscall);
 
 	syscall_trace_attach_private_data data;
-	bool set = false;
-	auto &tp_table = get_global_syscall_tracepoint_name_table();
-
-	for (auto &[k, v] : tp_table) {
-		if (v == GLOBAL_SYS_ENTER_NAME) {
-			REQUIRE(data.initialize_from_string(
-					std::to_string(k)) == 0);
-			set = true;
-			break;
-		}
-	}
-	REQUIRE(set);
+	auto id = data.synthetic_id_for_event("raw_syscalls/sys_enter");
+	REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
 	REQUIRE(data.is_enter == true);
 	REQUIRE(data.sys_nr == -1);
 	bool invoked = false;
@@ -148,47 +136,17 @@ TEST_CASE("Test syscall dispatch - multiple")
 
 	syscall_trace_attach_private_data data_global_enter, data_read_enter,
 		data_write_enter, data_read_exit;
-	int set_cnt = 0;
-	auto &tp_table = get_global_syscall_tracepoint_name_table();
-
-	auto &sys_name_to_nr = std::get<0>(get_global_syscall_id_table());
-	REQUIRE(sys_name_to_nr.contains("read"));
-	REQUIRE(sys_name_to_nr.contains("write"));
-
-	for (auto &[k, v] : tp_table) {
-		if (v == GLOBAL_SYS_ENTER_NAME) {
-			REQUIRE(data_global_enter.initialize_from_string(
-					std::to_string(k)) == 0);
-			REQUIRE(data_global_enter.is_enter == true);
-			REQUIRE(data_global_enter.sys_nr == -1);
-			set_cnt++;
-		} else if (v == "sys_enter_read") {
-			REQUIRE(data_read_enter.initialize_from_string(
-					std::to_string(k)) == 0);
-			REQUIRE(data_read_enter.is_enter == true);
-			REQUIRE(data_read_enter.sys_nr ==
-				sys_name_to_nr.at("read"));
-			set_cnt++;
-
-		} else if (v == "sys_enter_write") {
-			REQUIRE(data_write_enter.initialize_from_string(
-					std::to_string(k)) == 0);
-
-			REQUIRE(data_write_enter.is_enter == true);
-			REQUIRE(data_write_enter.sys_nr ==
-				sys_name_to_nr.at("write"));
-			set_cnt++;
-		} else if (v == "sys_exit_read") {
-			REQUIRE(data_read_exit.initialize_from_string(
-					std::to_string(k)) == 0);
-
-			REQUIRE(data_read_exit.is_enter == false);
-			REQUIRE(data_read_exit.sys_nr ==
-				sys_name_to_nr.at("read"));
-			set_cnt++;
-		}
-	}
-	REQUIRE(set_cnt == 4);
+	auto init = [](auto &data, const char *event, int nr, bool enter) {
+		int id = data.synthetic_id_for_event(event);
+		REQUIRE(id > 0);
+		REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
+		REQUIRE(data.sys_nr == nr);
+		REQUIRE(data.is_enter == enter);
+	};
+	init(data_global_enter, "raw_syscalls/sys_enter", -1, true);
+	init(data_read_enter, "syscalls/sys_enter_read", SYS_read, true);
+	init(data_write_enter, "syscalls/sys_enter_write", SYS_write, true);
+	init(data_read_exit, "syscalls/sys_exit_read", SYS_read, false);
 	int invoke_cnt = 0;
 	int id_global_enter = attacher.create_attach_with_ebpf_callback(
 		[&](const void *p, size_t, uint64_t *) -> int {
@@ -222,46 +180,43 @@ TEST_CASE("Test syscall dispatch - multiple")
 		data_read_exit, ATTACH_SYSCALL_TRACE);
 	REQUIRE(id_read_exit >= 0);
 
-	SECTION("call ton read")
+	SECTION("call to read")
 	{
 		// Dispatch a call to read
-		attacher.dispatch_syscall(sys_name_to_nr.at("read"), 0, 0, 0, 0,
-					  0, 0);
+		attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
 		REQUIRE(invoke_cnt == 3);
 	}
 	SECTION("call to write")
 	{
 		// Dispatch a call to write
-		attacher.dispatch_syscall(sys_name_to_nr.at("write"), 0, 0, 0,
-					  0, 0, 0);
+		attacher.dispatch_syscall(SYS_write, 0, 0, 0, 0, 0, 0);
 		REQUIRE(invoke_cnt == 2);
 	}
-	SECTION("call to fork")
+	SECTION("call to clone")
 	{
-		// Dispatch a call to fork
-		attacher.dispatch_syscall(sys_name_to_nr.at("fork"), 0, 0, 0, 0,
-					  0, 0);
+		// Dispatch a call to clone
+		attacher.dispatch_syscall(SYS_clone, 0, 0, 0, 0, 0, 0);
 		REQUIRE(invoke_cnt == 1);
 	}
 
 	REQUIRE(attacher.detach_by_id(id_global_enter) == 0);
 	invoke_cnt = 0;
-	attacher.dispatch_syscall(sys_name_to_nr.at("read"), 0, 0, 0, 0, 0, 0);
+	attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
 	REQUIRE(invoke_cnt == 2);
 
 	REQUIRE(attacher.detach_by_id(id_read_enter) == 0);
 	REQUIRE(attacher.detach_by_id(id_read_exit) == 0);
 	invoke_cnt = 0;
-	attacher.dispatch_syscall(sys_name_to_nr.at("read"), 0, 0, 0, 0, 0, 0);
+	attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
 	REQUIRE(invoke_cnt == 0);
 
 	invoke_cnt = 0;
-	attacher.dispatch_syscall(sys_name_to_nr.at("write"), 0, 0, 0, 0, 0, 0);
+	attacher.dispatch_syscall(SYS_write, 0, 0, 0, 0, 0, 0);
 	REQUIRE(invoke_cnt == 1);
 
 	REQUIRE(attacher.detach_by_id(id_write_enter) == 0);
 	invoke_cnt = 0;
-	attacher.dispatch_syscall(sys_name_to_nr.at("write"), 0, 0, 0, 0, 0, 0);
+	attacher.dispatch_syscall(SYS_write, 0, 0, 0, 0, 0, 0);
 	REQUIRE(invoke_cnt == 0);
 }
 
@@ -274,6 +229,7 @@ TEST_CASE("A failing exit callback is contained")
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	REQUIRE(attacher.create_attach_with_ebpf_callback(
 			[&](const void *, size_t, uint64_t *) -> int {
+				errno = EIO;
 				return -EIO;
 			},
 			data, ATTACH_SYSCALL_TRACE) >= 0);
@@ -285,7 +241,10 @@ TEST_CASE("A failing exit callback is contained")
 			},
 			data, ATTACH_SYSCALL_TRACE) >= 0);
 	syscall_call_count = 0;
-	REQUIRE(attacher.dispatch_syscall(11, 0, 0, 0, 0, 0, 0) == 1);
+	errno = EBUSY;
+	auto result = attacher.dispatch_syscall(11, 0, 0, 0, 0, 0, 0);
+	REQUIRE(errno == EBUSY);
+	REQUIRE(result == 1);
 	REQUIRE(syscall_call_count == 1);
 	REQUIRE(later_callback_count == 1);
 	REQUIRE(!curr_thread_override_return_callback.has_value());
@@ -295,22 +254,6 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 {
 	REQUIRE(offsetof(trace_event_raw_sched_process_fork, parent_pid) == 24);
 	REQUIRE(offsetof(trace_event_raw_sched_process_fork, child_pid) == 44);
-	auto tracepoint_id = [](const char *name) {
-		for (const auto &[id, mapped_name] :
-		     get_global_syscall_tracepoint_name_table()) {
-			if (mapped_name == name)
-				return id;
-		}
-		return -1;
-	};
-	auto make_data = [&](const char *name) {
-		syscall_trace_attach_private_data data;
-		int id = tracepoint_id(name);
-		REQUIRE(id >= 0);
-		REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
-		return data;
-	};
-
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	bool fork_invoked = false;
@@ -321,7 +264,8 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 	size_t exit_ctx_size = 0;
 	int parent_pid = 0;
 	int child_pid = 0;
-	auto fork_data = make_data(SCHED_PROCESS_FORK_NAME);
+	syscall_trace_attach_private_data fork_data;
+	fork_data.event = syscall_trace_event::sched_process_fork;
 	int fork_id = attacher.create_attach_with_ebpf_callback(
 		[&](const void *p, size_t size, uint64_t *) -> int {
 			auto &ctx = *static_cast<
@@ -334,7 +278,8 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 		},
 		fork_data, ATTACH_SYSCALL_TRACE);
 	REQUIRE(fork_id >= 0);
-	auto exec_data = make_data(SCHED_PROCESS_EXEC_NAME);
+	syscall_trace_attach_private_data exec_data;
+	exec_data.event = syscall_trace_event::sched_process_exec;
 	int exec_id = attacher.create_attach_with_ebpf_callback(
 		[&](const void *, size_t size, uint64_t *) -> int {
 			exec_ctx_size = size;
@@ -343,21 +288,20 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 		},
 		exec_data, ATTACH_SYSCALL_TRACE);
 	REQUIRE(exec_id >= 0);
-	auto exit_data = make_data(SCHED_PROCESS_EXIT_NAME);
+	syscall_trace_attach_private_data exit_data;
+	exit_data.event = syscall_trace_event::sched_process_exit;
 	int exit_id = attacher.create_attach_with_ebpf_callback(
 		[&](const void *, size_t size, uint64_t *) -> int {
 			exit_ctx_size = size;
 			exit_invoked = true;
+			errno = EIO;
 			return 0;
 		},
 		exit_data, ATTACH_SYSCALL_TRACE);
 	REQUIRE(exit_id >= 0);
 
-	auto &syscalls = std::get<0>(get_global_syscall_id_table());
-	REQUIRE(syscalls.contains("clone"));
 	syscall_call_count = 0;
-	REQUIRE(attacher.dispatch_syscall(syscalls.at("clone"), 0, 0, 0, 0, 0,
-					  0) == 1);
+	REQUIRE(attacher.dispatch_syscall(SYS_clone, 0, 0, 0, 0, 0, 0) == 1);
 	attacher.dispatch_process_exec();
 	attacher.dispatch_process_exit();
 	REQUIRE(fork_invoked);
@@ -368,6 +312,14 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 	REQUIRE(exit_ctx_size == sizeof(trace_entry));
 	REQUIRE(parent_pid > 0);
 	REQUIRE(child_pid == 1);
+
+	for (int nr : { SYS_exit, SYS_exit_group }) {
+		exit_invoked = false;
+		errno = EBUSY;
+		attacher.dispatch_syscall(nr, 0, 0, 0, 0, 0, 0);
+		REQUIRE(errno == EBUSY);
+		REQUIRE(exit_invoked);
+	}
 
 	REQUIRE(attacher.detach_by_id(fork_id) == 0);
 	REQUIRE(attacher.detach_by_id(exec_id) == 0);
@@ -478,7 +430,6 @@ TEST_CASE("The trampoline survives a teardown that clears the global")
 #if defined(__x86_64__) || defined(__aarch64__)
 TEST_CASE("__sys_accept4 probes cover accept and accept4 with direct arguments")
 {
-	auto &syscalls = std::get<0>(get_global_syscall_id_table());
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	syscall_trace_attach_private_data data;
@@ -504,17 +455,21 @@ TEST_CASE("__sys_accept4 probes cover accept and accept4 with direct arguments")
 	REQUIRE(entry >= 0);
 	REQUIRE(exit >= 0);
 	syscall_call_count = 0;
-	for (const char *name : { "accept4", "accept" }) {
-		if (!syscalls.contains(name))
-			continue;
-		INFO(name);
-		int64_t ret = attacher.dispatch_syscall(syscalls.at(name), 7,
-				0x2000, 0x3000, 0x80000, 0, 0);
+	constexpr int numbers[] = {
+		SYS_accept4,
+#ifdef SYS_accept
+		SYS_accept,
+#endif
+	};
+	for (int nr : numbers) {
+		INFO(nr);
+		int64_t ret = attacher.dispatch_syscall(nr, 7, 0x2000, 0x3000,
+							0x80000, 0, 0);
 		REQUIRE(PT_REGS_PARM1(&observed) == 7);
 		REQUIRE(PT_REGS_PARM2(&observed) == 0x2000);
 		REQUIRE(PT_REGS_PARM3(&observed) == 0x3000);
 		REQUIRE(PT_REGS_PARM4(&observed) ==
-			(std::string_view(name) == "accept" ? 0 : 0x80000));
+			(nr != SYS_accept4 ? 0 : 0x80000));
 		REQUIRE(enters == syscall_call_count);
 		REQUIRE(exits == syscall_call_count);
 		REQUIRE(observed_ret == ret);
@@ -522,10 +477,55 @@ TEST_CASE("__sys_accept4 probes cover accept and accept4 with direct arguments")
 	REQUIRE(attacher.detach_by_id(entry) == 0);
 	REQUIRE(attacher.detach_by_id(exit) == 0);
 	const int before = syscall_call_count;
-	for (const char *name : { "accept4", "accept" })
-		if (syscalls.contains(name))
-			attacher.dispatch_syscall(syscalls.at(name), 7, 0, 0, 0, 0, 0);
+	for (int nr : numbers)
+		attacher.dispatch_syscall(nr, 7, 0, 0, 0, 0, 0);
 	REQUIRE(enters == before);
 	REQUIRE(exits == before);
 }
 #endif
+
+TEST_CASE("An in-flight callback survives concurrent detach")
+{
+	syscall_trace_attach_impl attacher;
+	attacher.set_original_syscall_function(_bpftime_dummy_syscall);
+	syscall_trace_attach_private_data data;
+	int detached = -1, calls = 0;
+	int id = attacher.create_attach_with_ebpf_callback(
+		[&](void *, size_t, uint64_t *) {
+			std::thread writer(
+				[&] { detached = attacher.detach_by_id(id); });
+			writer.join();
+			return ++calls;
+		},
+		data, ATTACH_SYSCALL_TRACE);
+	REQUIRE(id > 0);
+	attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
+	REQUIRE(detached == 0);
+	attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
+	REQUIRE(calls == 1);
+}
+
+TEST_CASE("Entry and exit overrides preserve host errno")
+{
+	for (bool enter : { true, false }) {
+		syscall_trace_attach_impl attacher;
+		attacher.set_original_syscall_function(
+			_bpftime_counting_syscall);
+		syscall_trace_attach_private_data data;
+		data.is_enter = enter;
+		REQUIRE(attacher.create_attach_with_ebpf_callback(
+				[](void *, size_t, uint64_t *) {
+					errno = EIO;
+					return int(bpftime_set_retval(42));
+				},
+				data, ATTACH_SYSCALL_TRACE) > 0);
+		syscall_call_count = 0;
+		errno = EBUSY;
+		auto ret =
+			attacher.dispatch_syscall(SYS_read, 0, 0, 0, 0, 0, 0);
+		REQUIRE(errno == EBUSY);
+		REQUIRE(ret == 42);
+		REQUIRE(syscall_call_count == (enter ? 0 : 1));
+		REQUIRE_FALSE(curr_thread_override_return_callback.has_value());
+	}
+}

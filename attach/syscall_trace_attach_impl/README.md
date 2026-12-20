@@ -12,9 +12,17 @@ The syscall trace attach implementation allows intercepting and monitoring syste
 
 ## Core Components
 
-- **Syscall Table**: Provides mappings between syscall IDs, names, and tracepoints
-- **Syscall Trace Attach Implementation**: Core implementation for attaching eBPF callbacks to syscalls
-- **Private Data**: Configuration structures for the attach operation
+The `#![no_std]` Rust code in `attach/src/syscall_table.rs` resolves probe
+names and tracepoint IDs using the generated syscall list, tracefs and the
+shared rootless ID convention. `syscall_trace.rs` owns callback selection,
+register contexts and return overrides. `syscall_ffi.rs` connects it to the
+existing C++ callbacks and thread-local state.
+
+Each instance has 1,024 preallocated callback slots covering 512 syscall
+numbers plus global and scheduler events. Attachment returns `-ENOSPC` if
+all slots are in use. Detach removes the ID immediately. A callback already
+running can finish, and its storage becomes reusable after the last reader
+leaves. Keep the instance alive until dispatchers have returned.
 
 ## How It Works
 

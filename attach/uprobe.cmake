@@ -10,11 +10,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(arch --target ${triple})
   endif()
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
-  add_custom_command(OUTPUT ${dir}/uprobe.o
-    COMMAND ${CARGO_EXECUTABLE} build --release --offline ${arch} --target-dir ${dir}
-    COMMAND ${CMAKE_LINKER} -r -u get_module_base_addr -o ${dir}/uprobe.o
+  if(NOT DEFINED attach_rust_backend)
+    set(attach_rust_backend uprobe)
+    set(uprobe_sources ../src/linux.c ${dir}/uprobe.o)
+    set(entry get_module_base_addr)
+    set(sources ../src/elf.rs ../src/maps.rs)
+  endif()
+  add_custom_command(OUTPUT ${dir}/${attach_rust_backend}.o
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CC=${CMAKE_C_COMPILER}
+            ${CARGO_EXECUTABLE} build --release --offline ${arch} --target-dir ${dir}
+            --no-default-features --features ${attach_rust_backend}
+    COMMAND ${CMAKE_LINKER} -r -u ${entry} -o ${dir}/${attach_rust_backend}.o
             ${dir}/${triple}/release/libbpftime_attach.a
     WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-    DEPENDS ../Cargo.toml ../src/lib.rs ../src/elf.rs ../src/maps.rs)
-  set(uprobe_sources ../src/linux.c ${dir}/uprobe.o)
+    DEPENDS ../Cargo.toml ../build.rs ../src/lib.rs ${sources})
 endif()
