@@ -264,6 +264,10 @@ void *array_map_impl::elem_lookup(const void *key, int *err, bool from_syscall)
 	if (kind == array_map_kind::PLAIN)
 		return bpftime_runtime_rs_array_lookup(data.get(), value_size,
 						       max_entries, key);
+	if (!from_syscall && kind == array_map_kind::PER_CPU)
+		return bpftime_runtime_rs_percpu_lookup(
+			data.get(), (size_t(value_size) + 7) & ~size_t(7),
+			max_entries, slots, key, my_sched_getcpu(), err);
 	if (from_syscall && (kind == array_map_kind::PER_CPU ||
 			     kind == array_map_kind::MAP_OF_MAPS)) {
 		void *p = bpftime_runtime_rs_array_elem_lookup_userspace(
@@ -278,8 +282,7 @@ void *array_map_impl::elem_lookup(const void *key, int *err, bool from_syscall)
 	thread_local int32_t fd;
 	return bpftime_runtime_rs_array_elem_lookup(
 		data.get(), uint32_t(kind), value_size, max_entries, ncpu,
-		slots, key,
-		kind == array_map_kind::PER_CPU ? my_sched_getcpu() : 0,
+		slots, key, 0,
 		kind == array_map_kind::PROG_ARRAY ? &fd : nullptr, err,
 		bpftime_is_prog_fd, native_bpf_syscall);
 }
@@ -476,19 +479,27 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			*err_out = -EPERM;
 		return nullptr;
 	}
-	if (type == bpf_map_type::BPF_MAP_TYPE_HASH ||
-	    type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH) {
-		auto *map = static_cast<hash_map_impl *>(map_impl_ptr.get());
+	auto *ptr = map_impl_ptr.get();
+	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
+	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
+		return static_cast<array_map_impl *>(ptr)->elem_lookup(
+			key, err_out, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
 		return bpftime_rs_hash_lookup_ptr(
-			map->data.get(), key, nullptr,
-			type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH);
-	}
-	if (is_kernel_user_map_type(type))
-		return bpftime_kernel_user_map_lookup((int)type,
-						     map_impl_ptr.get(), key);
-	if (type == bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS) {
+			static_cast<hash_map_impl *>(ptr)->data.get(), key,
+			nullptr, type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH);
+	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		return static_cast<hash_map_impl *>(ptr)->elem_lookup(
+			key, err_out, from_syscall);
+	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS: {
 		// Copy under the slot generation check. A zero id is empty.
-		auto *map = static_cast<hash_map_impl *>(map_impl_ptr.get());
+		auto *map = static_cast<hash_map_impl *>(ptr);
 		int inner;
 		if (!bpftime_rs_hash_lookup_ptr(map->data.get(), key, &inner,
 						0) ||
@@ -501,63 +512,53 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 	}
 	// LPM lookups stay lock-free; account a Rust-side retry exhaustion as
 	// a trylock skip, exactly like the previous implementation.
-	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
+	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE: {
 		int err = 0;
 		void *value = bpftime_runtime_rs_lpm_lookup(
-			static_cast<lpm_trie_storage *>(map_impl_ptr.get())
-				->pool.data(),
-			key, &err);
+			static_cast<lpm_trie_storage *>(ptr)->pool.data(), key,
+			&err);
 		if (value == nullptr && err == -EBUSY)
-			shm_trylock_skips.fetch_add(1, std::memory_order_relaxed);
+			shm_trylock_skips.fetch_add(1,
+						    std::memory_order_relaxed);
 		if (err_out)
 			*err_out = err;
 		return value;
 	}
-	return visit_map_impl(
-		type, map_impl_ptr.get(),
-		[&]<typename T>(T *impl) -> const void * {
-			if constexpr (std::is_same_v<T, queue_stack_map_data>) {
-				return with_robust_shm_lock(
-					true, from_syscall, impl->lock,
-					[&]() -> void * {
-						auto h = queue_stack_abi(impl,
-									 type);
-						return bpftime_rs_queue_stack_lookup(
-							&h);
-					},
-					"queue_stack_map");
-			} else if constexpr (std::is_same_v<
-						     T, bloom_filter_map_data>) {
-				if (err_out)
-					*err_out = -EOPNOTSUPP;
-				return nullptr;
-			} else if constexpr (std::is_same_v<
-						     T, stack_trace_map_data>) {
-				if (!key)
-					return nullptr;
-				auto h = stack_trace_abi(impl);
-				return bpftime_rs_stacktrace_lookup(
-					&h,
-					*static_cast<const uint32_t *>(key));
-			} else {
-				return impl->elem_lookup(key, err_out,
-							 from_syscall);
-			}
-		},
-		[&]() -> const void * {
-			if (is_gpu_map_type(type))
-				return bpftime_gpu_map_lookup(id, key,
-							      from_syscall);
-			auto func_ptr =
-				global_map_ops_table[(int)type].elem_lookup;
-			if (func_ptr)
-				return func_ptr(id, key, from_syscall);
-			SPDLOG_ERROR("[elem_lookup] Unsupported map type: {}",
-				     (int)type);
-			if (err_out)
-				*err_out = -EOPNOTSUPP;
+	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
+	case bpf_map_type::BPF_MAP_TYPE_STACK: {
+		auto *q = static_cast<queue_stack_map_data *>(ptr);
+		return with_robust_shm_lock(
+			true, from_syscall, q->lock,
+			[&]() -> void * {
+				auto h = queue_stack_abi(q, type);
+				return bpftime_rs_queue_stack_lookup(&h);
+			},
+			"queue_stack_map");
+	}
+	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE: {
+		if (!key)
 			return nullptr;
-		});
+		auto h = stack_trace_abi(
+			static_cast<stack_trace_map_data *>(ptr));
+		return bpftime_rs_stacktrace_lookup(
+			&h, *static_cast<const uint32_t *>(key));
+	}
+	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
+		break;
+	default:
+		if (is_kernel_user_map_type(type))
+			return bpftime_kernel_user_map_lookup((int)type, ptr,
+							      key);
+		if (is_gpu_map_type(type))
+			return bpftime_gpu_map_lookup(id, key, from_syscall);
+		if (auto lookup = global_map_ops_table[(int)type].elem_lookup)
+			return lookup(id, key, from_syscall);
+		SPDLOG_ERROR("[elem_lookup] Unsupported map type: {}",
+			     (int)type);
+	}
+	if (err_out)
+		*err_out = -EOPNOTSUPP;
+	return nullptr;
 }
 
 const void *bpf_map_handler::map_lookup_percpu_elem(const void *key,
