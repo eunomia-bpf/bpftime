@@ -67,4 +67,14 @@ impl crate::shm::ring::Ring {
     }
 }
 
+// Only these LP64 stat layouts are supported by the segment mapper.
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
 pub(crate) mod shm;
