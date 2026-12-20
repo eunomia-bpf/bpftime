@@ -26,7 +26,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-#[rustfmt::skip] mod ffi;
-#[rustfmt::skip] pub(crate) mod map;
-#[rustfmt::skip] pub(crate) mod prog;
-#[rustfmt::skip] pub(crate) mod shm;
+mod ffi;
+pub(crate) mod map;
+pub(crate) mod prog;
+pub(crate) mod shm;
