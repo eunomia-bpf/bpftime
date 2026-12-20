@@ -1,13 +1,16 @@
 //! Atomic SHM copies preserve word-sized updates without forming byte slices.
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-/// The owner supplies capacity initialized occupancy bytes, accessed only
+/// The owner supplies capacity initialized occupancy words, accessed only
 /// atomically after setup. A missing table behaves like an empty one.
 #[inline(always)]
-pub unsafe fn slots<'a>(table: *const u8, capacity: u32) -> &'a [AtomicU8] {
+pub unsafe fn slots<'a>(table: *const u32, capacity: u32) -> &'a [AtomicU32] {
     if table.is_null()
         || capacity > i32::MAX as u32
-        || (table as usize).checked_add(capacity as usize).is_none()
+        || capacity as usize > isize::MAX as usize / size_of::<u32>()
+        || (table as usize)
+            .checked_add(capacity as usize * size_of::<u32>())
+            .is_none()
     {
         &[]
     } else {

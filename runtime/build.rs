@@ -153,6 +153,26 @@ fn main() {
         }
         structs.push_str(&format!("}} {name};\n"));
     }
+    // Dispatch's i32 constants are map IDs. Check them against the native enum.
+    let dispatch = fs::read_to_string("src/map/dispatch.rs").unwrap();
+    structs.push_str("#define BPFTIME_RS_MAP_TYPES(X)");
+    for line in dispatch.lines().filter_map(|s| {
+        s.strip_prefix("pub(crate) ")
+            .unwrap_or(s)
+            .strip_prefix("const ")
+    }) {
+        if let Some((name, value)) = line.split_once(": i32 = ") {
+            let name = match name {
+                "EXTENSION" => continue,
+                "MAP_TYPE_MAX" => "MAX",
+                "GPU_HASH" => "GPU_HASH_MAP",
+                name => name,
+            };
+            let id: i32 = value.trim_end_matches(';').parse().unwrap();
+            structs.push_str(&format!(" \\\n    X({name}, {id})"));
+        }
+    }
+    structs.push('\n');
     let mut protos: Vec<_> = src
         .match_indices("#[no_mangle]")
         .filter_map(|(at, _)| proto(&src, at))

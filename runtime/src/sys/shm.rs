@@ -2,12 +2,40 @@
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
 #[cfg(target_os = "macos")]
 extern "C" {
+    #[cfg_attr(target_pointer_width = "32", link_name = "ftruncate64")]
     fn ftruncate(fd: i32, len: i64) -> i32;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     fn fstat(fd: i32, stat: *mut i64) -> i32;
     pub fn munmap(addr: *mut u8, len: usize) -> i32;
     pub fn close(fd: i32) -> i32;
+    #[cfg_attr(target_pointer_width = "32", link_name = "mmap64")]
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+}
+
+// Only the known LP64 ABIs can use these native stat offsets. Other
+// Linux targets use the end offset of this private, soon-to-close fd.
+unsafe fn mapping_size(fd: i32) -> Option<usize> {
+    if !cfg!(all(
+        target_pointer_width = "64",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )) {
+        extern "C" {
+            #[cfg_attr(target_pointer_width = "32", link_name = "lseek64")]
+            fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        }
+        return usize::try_from(lseek(fd, 0, 2)).ok();
+    }
+    let mut stat = [0i64; 18];
+    let size = if cfg!(target_os = "macos") { 12 } else { 6 };
+    if fstat(fd, stat.as_mut_ptr()) == 0 {
+        usize::try_from(stat[size]).ok()
+    } else {
+        None
+    }
 }
 
 /// Consume fd, including on failure. A name can become visible before
@@ -16,27 +44,23 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
     if fd < 0 {
         return Err(-1);
     }
-    // LP64 stat is at most 144 bytes on supported Linux and Darwin ABIs.
-    let mut stat = [0i64; 18];
-    let size = if cfg!(target_os = "macos") { 12 } else { 6 };
     let sized = create == 0 || (create >= min && ftruncate(fd, create as i64) == 0);
     // Only a confirmed bad size is stale. Never replace a live segment
     // because fstat or mmap failed (e.g. under memory pressure).
-    let result = if !sized || fstat(fd, stat.as_mut_ptr()) != 0 {
-        Err(-1)
-    } else if stat[size] <= 0 || (stat[size] as usize) < min.max(create) {
-        Err(-2)
-    } else {
-        // Darwin may round a newly truncated segment up to a full page.
-        let bytes = stat[size] as usize;
-        #[cfg(target_os = "macos")]
-        let p = mmap(core::ptr::null_mut(), bytes, prot, 1, fd, 0);
-        #[cfg(target_os = "linux")]
-        let p = shared(fd, bytes, prot);
-        if p.is_null() || p as usize >= (-4095isize) as usize {
-            Err(-1)
-        } else {
-            Ok((p, bytes))
+    let result = match sized.then(|| mapping_size(fd)).flatten() {
+        None => Err(-1),
+        Some(bytes) if bytes == 0 || bytes < min.max(create) => Err(-2),
+        Some(bytes) => {
+            // Darwin may round a newly truncated segment up to a full page.
+            #[cfg(target_os = "macos")]
+            let p = mmap(core::ptr::null_mut(), bytes, prot, 1, fd, 0);
+            #[cfg(target_os = "linux")]
+            let p = shared(fd, bytes, prot);
+            if p.is_null() || p as usize >= (-4095isize) as usize {
+                Err(-1)
+            } else {
+                Ok((p, bytes))
+            }
         }
     };
     close(fd);

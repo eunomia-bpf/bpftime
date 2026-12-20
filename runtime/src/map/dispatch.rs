@@ -22,9 +22,19 @@ pub(crate) const STACK: i32 = 23;
 pub(crate) const RINGBUF: i32 = 27;
 pub(crate) const BLOOM_FILTER: i32 = 30;
 // bpftime extension map-type offsets (bpftime_shm.hpp).
+const KERNEL_USER_HASH: i32 = 1001;
 pub(crate) const KERNEL_USER_ARRAY: i32 = 1002;
+const KERNEL_USER_PERF_EVENT_ARRAY: i32 = 1004;
+const KERNEL_USER_PERCPU_ARRAY: i32 = 1006;
 pub(crate) const GPU_HASH: i32 = 1501;
+const PERGPUTD_ARRAY_MAP: i32 = 1502;
+const GPU_ARRAY_MAP: i32 = 1503;
+const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
+const PERGPUTD_ARRAY_HOST_MAP: i32 = 1512;
+const GPU_ARRAY_HOST_MAP: i32 = 1513;
+const GPU_RINGBUF_MAP: i32 = 1527;
 pub(crate) const MAP_TYPE_MAX: i32 = 2048;
+
 // Extension callbacks own their state by id, without an SHM implementation pointer.
 pub(crate) const EXTENSION: i32 = MAP_TYPE_MAX;
 
@@ -36,6 +46,19 @@ const WRONLY: u64 = 16;
 const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
+
+pub(crate) fn is_gpu(t: i32) -> bool {
+    matches!(
+        t,
+        GPU_HASH
+            | PERGPUTD_ARRAY_MAP
+            | GPU_ARRAY_MAP
+            | GPU_KERNEL_SHARED_ARRAY_MAP
+            | PERGPUTD_ARRAY_HOST_MAP
+            | GPU_ARRAY_HOST_MAP
+            | GPU_RINGBUF_MAP
+    )
+}
 
 pub(crate) fn plan(
     t: i32,
@@ -117,8 +140,11 @@ pub(crate) fn plan(
         RINGBUF if !n.is_power_of_two() => invalid,
         STACK_TRACE if super::stack_trace::trace_plan(key, size, n).pool_size == 0 => invalid,
         LPM_TRIE if lpm_trie::required_bytes(key, size, n) == 0 => invalid,
-        1001 | 1002 | 1004 | 1006 => KERNEL_USER_ARRAY,
-        1501..=1504 | 1512 | 1513 | 1527 => GPU_HASH,
+        KERNEL_USER_HASH
+        | KERNEL_USER_ARRAY
+        | KERNEL_USER_PERF_EVENT_ARRAY
+        | KERNEL_USER_PERCPU_ARRAY => KERNEL_USER_ARRAY,
+        t if is_gpu(t) => GPU_HASH,
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
@@ -188,7 +214,7 @@ pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out
 pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 {
     match t {
         PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u32).wrapping_mul(ncpu),
-        1502 | 1512 => size.wrapping_mul(gpu_threads as u32),
+        PERGPUTD_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP => size.wrapping_mul(gpu_threads as u32),
         _ => size,
     }
 }

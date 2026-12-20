@@ -4,24 +4,31 @@
  * All rights reserved.
  */
 
-//! Flat handler slot occupancy table: the `no_std`, no-`alloc` port of the
-//! C++ handler-manager find / is-allocated / reserve / publish / clear logic.
-//! One byte per fd: `0` free, `1` reserved (initializing), `2` live. Readers
-//! only observe `2` as allocated; writers atomically reserve `0 -> 1` before
-//! touching payload and publish `2` only after initialization succeeds.
+//! Only LIVE slots are visible. PREPARING writers own a private payload;
+//! reset can revoke their ticket. BUSY protects in-place writes and teardown.
+//! RESERVED holds a complete payload that reset can reclaim before publish.
 
 #![forbid(unsafe_code)]
-use crate::sys::{EEXIST, ENOSPC};
-use core::sync::atomic::{AtomicU8, Ordering::*};
-const SLOT_FREE: u8 = 0;
-const SLOT_RESERVED: u8 = 1;
-const SLOT_LIVE: u8 = 2;
+use crate::sys::ENOSPC;
+use core::sync::atomic::{AtomicU32, Ordering::*};
+const SLOT_FREE: u32 = 0;
+const SLOT_RESERVED: u32 = 1;
+const SLOT_LIVE: u32 = 2;
+const SLOT_BUSY: u32 = 3;
+const SLOT_PREPARING: u32 = 7;
+const STATE: u32 = 7;
 
-/// Out-of-range or reserved-but-uninitialized fds read as not allocated.
-pub fn is_allocated(table: &[AtomicU8], fd: i32) -> i32 {
+pub fn is_free(table: &[AtomicU32], fd: i32) -> bool {
     table
         .get(fd as usize)
-        .is_some_and(|slot| slot.load(Acquire) == SLOT_LIVE) as i32
+        .is_some_and(|slot| slot.load(Acquire) & STATE == SLOT_FREE)
+}
+
+/// Out-of-range or reserved-but-uninitialized fds read as not allocated.
+pub fn is_allocated(table: &[AtomicU32], fd: i32) -> i32 {
+    table
+        .get(fd as usize)
+        .is_some_and(|slot| slot.load(Acquire) & STATE == SLOT_LIVE) as i32
 }
 
 /// Non-perf links may target an ifindex. Never interpret it as a descriptor.
@@ -36,27 +43,27 @@ pub fn link_valid(
 }
 
 /// Scan in fd order, skipping free slots and writers still initializing payloads.
-pub fn next_live(table: &[AtomicU8], start: usize) -> i32 {
+pub fn next_live(table: &[AtomicU32], start: usize) -> i32 {
     table
         .iter()
         .enumerate()
         .skip(start)
-        .find(|(_, slot)| slot.load(Acquire) == SLOT_LIVE)
+        .find(|(_, slot)| slot.load(Acquire) & STATE == SLOT_LIVE)
         .map_or(-1, |(fd, _)| fd as i32)
 }
 
 /// Lowest free (`0`) slot, or `-1` when no free slot remains.
-pub fn find_free(table: &[AtomicU8]) -> i32 {
+pub fn find_free(table: &[AtomicU32]) -> i32 {
     table
         .iter()
-        .position(|slot| slot.load(Acquire) == SLOT_FREE)
+        .position(|slot| slot.load(Acquire) & STATE == SLOT_FREE)
         .map_or(-1, |fd| fd as i32)
 }
 
 // Hook-backed handles must own a kernel descriptor. Standalone handles
 // count down from the high end, skipping process-local epoll slots.
 pub fn allocate(
-    table: &[AtomicU8],
+    table: &[AtomicU32],
     reserve: Option<impl Fn(i32) -> i32>,
     release: impl Fn(i32),
     epoll: impl Fn(i32) -> bool,
@@ -72,7 +79,7 @@ pub fn allocate(
                 release(fd);
                 break;
             }
-            if is_allocated(table, fd) == 0 {
+            if is_free(table, fd) {
                 return fd;
             }
             release(fd);
@@ -83,7 +90,7 @@ pub fn allocate(
         .enumerate()
         .skip(3)
         .rev()
-        .find(|(i, s)| s.load(Acquire) == SLOT_FREE && !epoll(*i as i32))
+        .find(|(i, s)| s.load(Acquire) & STATE == SLOT_FREE && !epoll(*i as i32))
     {
         return fd as i32;
     }
@@ -106,20 +113,64 @@ pub fn install(
     rc
 }
 
-/// Atomically reserve `fd` (`0 -> 1`) before writing payload: `-ENOSPC` or `-EEXIST`.
-pub fn reserve(table: &[AtomicU8], fd: i32) -> i32 {
-    let Some(slot) = table.get(fd as usize) else {
-        return -ENOSPC as i32;
-    };
-    slot.compare_exchange(SLOT_FREE, SLOT_RESERVED, AcqRel, Acquire)
-        .map_or(-EEXIST as i32, |_| fd)
+/// Keep the generation across teardown. A cancelled writer must never
+/// recognize a later reservation of the same fd as its own.
+fn transition(table: &[AtomicU32], fd: i32, from: u32, to: u32) -> Option<u32> {
+    let slot = table.get(fd as usize)?;
+    let old = slot.load(Acquire);
+    if old & STATE != from {
+        return None;
+    }
+    let next = (old & !STATE) | to;
+    slot.compare_exchange(old, next, AcqRel, Acquire)
+        .ok()
+        .map(|_| next)
 }
 
-/// Publish a reserved slot after initialization, or clear a live or rolled-back
-/// slot. Out-of-range updates are no-ops.
-pub fn publish(table: &[AtomicU8], fd: i32, live: bool) {
-    if let Some(slot) = table.get(fd as usize) {
-        slot.store(if live { SLOT_LIVE } else { SLOT_FREE }, Release);
+pub fn claim_live(table: &[AtomicU32], fd: i32) -> bool {
+    transition(table, fd, SLOT_LIVE, SLOT_BUSY).is_some()
+}
+
+pub fn prepare(table: &[AtomicU32], fd: i32, replacing: bool) -> u32 {
+    let from = if replacing { SLOT_BUSY } else { SLOT_FREE };
+    transition(table, fd, from, SLOT_PREPARING).unwrap_or(0)
+}
+
+/// Only a matching ticket can install the payload or abandon preparation.
+pub fn finish(table: &[AtomicU32], fd: i32, ticket: u32, install: bool) -> bool {
+    let Some(slot) = table.get(fd as usize) else {
+        return false;
+    };
+    let next = if install {
+        (ticket & !STATE) | SLOT_BUSY
+    } else {
+        ticket.wrapping_add(1) // advance generation and become FREE
+    };
+    ticket & STATE == SLOT_PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
+}
+
+pub fn installed(table: &[AtomicU32], fd: i32) -> bool {
+    transition(table, fd, SLOT_BUSY, SLOT_RESERVED).is_some()
+}
+
+/// Cancel private preparation or take exclusive ownership of a complete payload.
+/// Advance the generation so a delayed publisher cannot publish a reused fd.
+pub fn claim_reset(table: &[AtomicU32], fd: i32) -> bool {
+    let Some(slot) = table.get(fd as usize) else {
+        return false;
+    };
+    let mut word = slot.load(Acquire);
+    loop {
+        let next = (word | STATE).wrapping_add(1);
+        let target = match word & STATE {
+            SLOT_PREPARING => next,
+            SLOT_RESERVED | SLOT_LIVE => next | SLOT_BUSY,
+            _ => return false,
+        };
+        match slot.compare_exchange_weak(word, target, AcqRel, Acquire) {
+            Ok(_) => return target & STATE == SLOT_BUSY,
+            Err(current) => word = current,
+        }
     }
 }
 
@@ -197,4 +248,40 @@ pub fn async_flags<
         | (u8::from(ok && entry) << 1)
         | (u8::from(ok) << 2)
         | (u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3)
+}
+
+pub fn clear(table: &[AtomicU32], fd: i32) {
+    transition(table, fd, SLOT_BUSY, SLOT_FREE);
+}
+
+pub fn publish(table: &[AtomicU32], fd: i32, ticket: u32) -> bool {
+    let Some(slot) = table.get(fd as usize) else {
+        return false;
+    };
+    let generation = ticket & !STATE;
+    slot.compare_exchange(
+        generation | SLOT_RESERVED,
+        generation | SLOT_LIVE,
+        Release,
+        Acquire,
+    )
+    .is_ok()
+}
+
+#[test]
+fn cancelled_writer_cannot_install_over_a_new_reservation() {
+    let table = [AtomicU32::new(0)];
+    let old = prepare(&table, 0, false);
+    assert!(!claim_reset(&table, 0));
+    assert!(!publish(&table, 0, old));
+    let new = prepare(&table, 0, false);
+    assert_ne!(old, new);
+    assert!(!finish(&table, 0, old, true));
+    assert!(!finish(&table, 0, old, false));
+    assert!(finish(&table, 0, new, true));
+    assert!(!claim_reset(&table, 0));
+    assert!(!publish(&table, 0, old));
+    assert!(installed(&table, 0));
+    assert!(publish(&table, 0, new));
+    assert!(!publish(&table, 0, new));
 }

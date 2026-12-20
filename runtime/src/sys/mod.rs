@@ -13,6 +13,20 @@ pub(crate) use bpf::*;
 #[cfg(target_os = "linux")]
 #[inline(always)]
 pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )))]
+    let rc = {
+        let _ = (nr, a, b, c, d, e, f);
+        -38 // ENOSYS
+    };
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))]
     let rc: isize;
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
@@ -27,6 +41,40 @@ pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     rc
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bloom_seed() -> u32 {
+    extern "C" {
+        fn arc4random() -> u32;
+    }
+    unsafe { arc4random() }
+}
+
+// Keep raw syscall numbers and registers out of other Linux targets.
+#[cfg(target_os = "linux")]
+pub(crate) fn bloom_seed() -> u32 {
+    let mut seed = 0u32;
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))]
+    unsafe {
+        const GRND_NONBLOCK: usize = 1;
+        let nr = if cfg!(target_arch = "x86_64") {
+            318
+        } else {
+            278
+        };
+        let rc = raw(nr, [&raw mut seed as usize, 4, GRND_NONBLOCK, 0, 0, 0]);
+        if rc == 4 {
+            return seed;
+        }
+    }
+    // Reuse the monotonic clock, sequence and stack mix on other ABIs
+    // and when nonblocking entropy is unavailable.
+    crate::prog::helpers::algorithms::seed(seed.into(), &raw mut seed as usize as u64) as u32
+}
+
 // Linux UAPI errno values returned through the C ABI, never host errno.
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
@@ -35,6 +83,7 @@ pub const EBADF: i32 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EBUSY: i64 = 16;
+pub const ECANCELED: i32 = if cfg!(target_os = "macos") { 89 } else { 125 };
 pub const ENAMETOOLONG: i32 = if cfg!(target_os = "macos") { 63 } else { 36 };
 pub const EEXIST: i64 = 17;
 pub const EINVAL: i64 = 22;
@@ -91,14 +140,4 @@ impl crate::shm::ring::Ring {
     }
 }
 
-// Only these LP64 stat layouts are supported by the segment mapper.
-#[cfg(all(
-    target_pointer_width = "64",
-    any(target_os = "linux", target_os = "macos"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )
-))]
 pub(crate) mod shm;

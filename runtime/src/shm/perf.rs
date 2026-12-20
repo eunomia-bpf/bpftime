@@ -5,7 +5,7 @@
 use super::ring::Ring;
 use crate::{
     map::perf,
-    sys::{E2BIG, EBUSY, EINVAL, ENOMEM},
+    sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
@@ -83,16 +83,46 @@ pub fn create(
         return -EINVAL as i32;
     }
     let capacity = if module { 160 } else { 128 };
-    if len < capacity {
-        return install(-1);
-    }
-    let idx = spill();
-    if idx < 0 {
-        return idx;
-    }
+    let idx = if len < capacity {
+        -1
+    } else {
+        let idx = spill();
+        if idx < 0 {
+            return idx;
+        }
+        idx
+    };
     let rc = install(idx);
-    if rc < 0 {
+    // After installation, reset owns the spill cell and may already
+    // have handed it to another event. Only undo a private reservation.
+    if rc == -ECANCELED {
+        return -EBUSY as i32;
+    }
+    if rc < 0 && idx >= 0 {
         release(idx);
     }
     rc
+}
+
+#[test]
+fn spill_cleanup_depends_on_ownership_transfer() {
+    for (status, expected, cleanup) in [
+        (-ECANCELED, -EBUSY as i32, false),
+        (-EBUSY as i32, -EBUSY as i32, true),
+    ] {
+        let mut released = false;
+        let rc = create(
+            0,
+            true,
+            128,
+            0,
+            || 3,
+            |_| status,
+            |idx| {
+                assert_eq!(idx, 3);
+                released = true;
+            },
+        );
+        assert_eq!((rc, released), (expected, cleanup));
+    }
 }
