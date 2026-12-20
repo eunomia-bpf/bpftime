@@ -12,7 +12,7 @@ use crate::{
         ringbuf::{self, RingbufFetchCb},
         stack_trace,
     },
-    prog::helpers::{self, algorithms, PoisonNotify, ProbeRead},
+    prog::helpers::{self, algorithms, ProbeRead},
 };
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
@@ -899,14 +899,14 @@ pub unsafe extern "C" fn bpftime_rs_snprintf(
 }
 // The caller supplies count readable ebpf_inst words. Copy each word by
 // value: the async audit can also read shared memory, never a Rust slice.
-unsafe fn instructions(data: *const u8, count: usize) -> impl ExactSizeIterator<Item = Insn> {
-    let valid = !data.is_null() && count <= isize::MAX as usize / size_of::<Insn>();
-    let len = if valid { count } else { 0 };
-    (0..len).map(move |i| data.cast::<Insn>().add(i).read_unaligned())
+unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = Insn> + Clone {
+    let valid = !p.is_null() && n <= isize::MAX as usize / size_of::<Insn>();
+    let len = if valid { n } else { 0 };
+    (0..len).map(move |i| p.cast::<Insn>().add(i).read_unaligned())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_audit_async(data: *const u8, count: usize) -> u8 {
+pub unsafe extern "C" fn bpftime_audit_async_insns(data: *const u8, count: usize) -> u8 {
     audit::inspect(instructions(data, count), &[], false, false).1
 }
 
@@ -917,14 +917,16 @@ pub struct ProgState {
     pub(crate) aot: bool,
     pub(crate) fd: i32,
     pub(crate) async_bits: u8,
+    pub(crate) cuda: bool,
+    pub(crate) rocm: bool,
     pub(crate) async_cache: u64,
     pub(crate) helpers: [u8; 1024],
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_register_helper(state: *mut ProgState, id: u32, safe: bool) {
-    if let Some(state) = state.as_mut() {
-        state.register(id, safe);
+pub unsafe extern "C" fn bpftime_rs_register_helper(p: *mut ProgState, id: u32, safe: bool) {
+    if !p.is_null() && p.is_aligned() {
+        (*p).register(id, safe);
     }
 }
 
@@ -934,26 +936,24 @@ pub unsafe extern "C" fn bpftime_rs_audit_program(
     data: *const u8,
     count: usize,
     signal: bool,
-    llvm: bool,
-) -> usize {
+    backend: *const c_char,
+) -> i64 {
     let words = instructions(data, count);
-    if state.is_null() || words.len() != count {
+    if state.is_null() || !state.is_aligned() || words.len() != count {
         return 0;
     }
+    let vm = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
     // Borrow only the stable helper table. Live executions can update the cache.
-    let (pc, bits) = audit::inspect(words, &(*state).helpers, signal, llvm);
+    let external = (*state).cuda || (*state).rocm || (*state).aot;
+    let (pc, bits) = audit::validate(words, &(*state).helpers, signal, vm, external);
     if !signal {
         (*state).async_bits = bits;
-        (*state).loaded = pc == count;
+        (*state).loaded = pc < 0 || pc == count as i64;
     }
     pc
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ubpf_jit_safe(data: *const u8, count: usize) -> bool {
-    let words = instructions(data, count);
-    words.len() == count && audit::ubpf_jit_safe(words)
-}
+type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
@@ -962,7 +962,17 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
     context: *const u8,
     notify: PoisonNotify,
 ) {
-    helpers::bpftime_rs_neutralize_core_poison(insns, count, context, notify)
+    let Some(notify) = notify else { return };
+    let p = insns.cast::<Insn>();
+    if context.is_null()
+        || p.is_null()
+        || !p.is_aligned()
+        || count > isize::MAX as usize / size_of::<Insn>()
+    {
+        return;
+    }
+    let code = core::slice::from_raw_parts_mut(p, count);
+    audit::neutralize(code, |pc| notify(pc, context));
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_push(
@@ -1427,13 +1437,9 @@ pub extern "C" fn bpftime_ufunc_register_ufunc(id: u64, info: Ufunc) {
     ufunc::register(id, info)
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_ufunc_resolve_from_info(mut f: Ufunc, resolve: Resolver) -> i32 {
+pub unsafe extern "C" fn bpftime_ufunc_resolve_from_info(f: Ufunc, resolve: Resolver) -> i32 {
     let Some(resolve) = resolve else { return -1 };
-    if !f.name.contains(&0) {
-        return -1;
-    }
-    f.func = resolve(f.name.as_ptr().cast());
-    ufunc::append(f)
+    ufunc::resolve(f, |name| resolve(name.as_ptr()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn __ebpf_call_find_ufunc_id(name: *const c_char) -> i64 {
