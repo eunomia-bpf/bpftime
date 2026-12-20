@@ -35,7 +35,7 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 
 	constexpr size_t requested_buckets = 10;
 	const size_t actual_buckets =
-		bpftime_hasher::next_prime(requested_buckets);
+		bpftime_hasher::next_pow2(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
 	hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
