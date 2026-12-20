@@ -327,6 +327,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - General BPF ISA, verifier, map semantics, helper behavior, and baseline performance belong in upstream suites (`linux/tools/testing/selftests/bpf` — `verifier` and `test_maps`/`prog_tests`, `bpf_conformance`, unmodified `bcc/libbpf-tools`, and `microsoft/bpf_performance`) rather than duplicating them in `runtime/unit-test/`.
   - Self-written Catch2 unit tests in `runtime/unit-test/` are reserved strictly for `bpftime`-specific userspace behavior that upstream kernel tests cannot cover (shared-memory layout/recovery, `LD_PRELOAD` / zero-alloc hot-path redlines, dead-owner recovery, cross-process races, Frida/trap attach mechanics) and must stay short and lean.
 
+- **2026-12-19: remove generic userspace map Catch2 tests that duplicate upstream kernel selftests, keeping only bpftime-specific userspace boundaries** (executes the 2026-12-16 kernel-selftest delegation above).
+
+  > runtime 的 unit test 也必须整理, 要么是 rust 的必要测试, 要么尽可能用内核测试替代, 要么移动出去.
+  >
+  > 每一个 PR 都是必须净减少
+
+  - Generic queue, stack, and hash CRUD duplicates are deleted in favor of the gating Linux v6.6 `test_maps` checks. `bloom_filter_map` and the hash large/stress/parallel cases are currently xfail in the upstream manifest, so retain compact local Bloom contract/distribution checks, large-key hash capacity and churn, and concurrent insert/read/delete coverage until their upstream replacements are gating.
+  - Coverage that the kernel cannot reach is retained, not deleted: the hash-table dead-owner/SIGKILL stripe-recovery case moves verbatim into `test_hash_table_concurrent.cpp`, alongside the existing lock-free concurrency and all other bpftime-specific userspace tests (shared-memory layout and recovery, helper-vs-syscall origin, fork/cache reset, zero-allocation, errno preservation, ring buffer, and attach mechanics).
+
 - **2026-12-16: every pull request and every `DECISIONS.md` entry must place the human author/maintainer's verbatim words first**
 
   > bpftime 也要和我们这些模板看齐，每个 pr 要求带上作者原话，写在 agent.md 和template和check之类的，另外decisition要求也是作者原话，必须是人类原话，人类原话最前面
