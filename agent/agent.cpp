@@ -21,7 +21,6 @@
 #include <cstring>
 #include <memory>
 #include <new>
-#include <pthread.h>
 #include <string_view>
 #include <unistd.h>
 #if BPFTIME_HAVE_FRIDA_ATTACH
@@ -35,9 +34,9 @@ typedef int gboolean;
 #include <cstdint>
 #include <dlfcn.h>
 #ifdef __linux__
-#include <link.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include "bpftime_agent_ipc.h"
-#endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -90,8 +89,6 @@ struct agent_loader_scope {
 		--loader_depth;
 	}
 };
-
-using agent_control_fn_t = void (*)(const gchar *);
 
 // Whether this injected process was operated through frida?
 // Defaults to true. If __libc_start_main was called, it should be set to false;
@@ -148,113 +145,38 @@ bpftime_agent_control(const gchar *data)
 	request_refresh(data);
 }
 
-static agent_control_fn_t find_other_loaded_agent_control()
-{
-	if (auto sym = (agent_control_fn_t)dlsym(RTLD_NEXT,
-						 "bpftime_agent_control");
-	    sym && sym != &bpftime_agent_control) {
-		return sym;
-	}
-
-#ifdef __linux__
-	Dl_info self_info{};
-	const char *self_name = nullptr;
-	if (dladdr((void *)&bpftime_agent_control, &self_info) != 0)
-		self_name = self_info.dli_fname;
-	struct FindCtx {
-		const char *self_name;
-		agent_control_fn_t found;
-	} ctx{ self_name, nullptr };
-
-	dl_iterate_phdr(
-		[](struct dl_phdr_info *info, size_t, void *data) -> int {
-			auto *ctx = static_cast<FindCtx *>(data);
-			if (!info || !info->dlpi_name ||
-			    info->dlpi_name[0] == '\0')
-				return 0;
-			if (ctx->self_name &&
-			    strcmp(info->dlpi_name, ctx->self_name) == 0)
-				return 0;
-			void *h =
-				dlopen(info->dlpi_name, RTLD_NOLOAD | RTLD_NOW);
-			if (!h)
-				return 0;
-			auto sym = (agent_control_fn_t)dlsym(
-				h, "bpftime_agent_control");
-			dlclose(h);
-			if (sym && sym != &bpftime_agent_control)
-				ctx->found = sym;
-			return ctx->found != nullptr;
-		},
-		&ctx);
-
-	return ctx.found;
-#else
-	// Darwin has no dl_iterate_phdr; the RTLD_NEXT dlsym probe above
-	// suffices.
-	return nullptr;
-#endif
-}
-
 static bool token_is(const char *start, size_t len, const char *word)
 {
 	return len == strlen(word) && !memcmp(start, word, len);
 }
 
 #ifdef __linux__
-enum { IPC_MAX_REQUEST = 16384, IPC_TIMEOUT_MS = 1000 };
-static const char refresh_prefix[] = "refresh ";
-static const size_t refresh_prefix_len = sizeof(refresh_prefix) - 1;
-static int agent_ipc_fd;
-static bool agent_ipc_stop;
+extern "C" decltype(&bpftime_agent_control) find_local_control();
 static std::atomic<bool> ipc_pending{ false };
 
-static bool try_forward_to_existing_agent(const char *data)
-{
-	size_t len = data ? strnlen(data, IPC_MAX_REQUEST) : 0;
-	if (len > IPC_MAX_REQUEST - refresh_prefix_len)
-		return false;
-	int fd = agent_ipc_connect(getpid(), 0);
-	if (fd < 0)
-		return false;
-	// EOF frames the request, so no 16 KiB startup copy is needed.
-	bool ok = agent_ipc_send(fd, refresh_prefix, refresh_prefix_len) &&
-		  agent_ipc_send(fd, data, len);
-	shutdown(fd, SHUT_WR);
-	close(fd);
-	return ok;
-}
-
 // Parse: "refresh <k=v;...>" or "detach" or "status".
-static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
+extern "C" const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 {
 	if (token_is(req, len, "status")) {
-		uint64_t epoch =
-			shm_holder.global_shared_memory.read_epoch_seq();
+		auto epoch = shm_holder.global_shared_memory.read_epoch_seq();
 		if (epoch == BPFTIME_EPOCH_SEQ_MISSING)
 			return "epoch_seq=missing\n";
 		snprintf(buf, AGENT_IPC_REPLY_SIZE, "epoch_seq=%llu\n",
 			 (unsigned long long)epoch);
 		return buf;
 	}
-	bool refresh = !strncmp(req, refresh_prefix, refresh_prefix_len);
+	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
 	if (!refresh && !token_is(req, len, "detach"))
 		return "unknown\n";
 	// Give the single IPC worker priority over repeated dlopen scans.
 	// Only this worker retries, within the existing socket timeout.
 	ipc_pending.store(true);
-	int rc;
-	for (int ms = 0;; ms += 10) {
-		rc = refresh ? update_session(session_op::refresh,
-					      req + refresh_prefix_len) :
-			       update_session(session_op::detach);
-		if (rc != session_busy)
-			break;
-		if (ms >= IPC_TIMEOUT_MS) {
-			rc = -EBUSY;
-			break;
-		}
-		usleep(10 * 1000);
+	auto op = refresh ? session_op::refresh : session_op::detach;
+	const char *args = refresh ? req + REFRESH_LEN : nullptr;
+	int rc = update_session(op, args);
+	for (int ms = 0; rc == session_busy && ms < IPC_TIMEOUT_MS; ms += 10) {
+		usleep(10000);
+		rc = update_session(op, args);
 	}
 	ipc_pending.store(false);
 	if (!rc)
@@ -262,87 +184,18 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 	if (rc == session_exception)
 		return "err exception\n";
 	snprintf(buf, AGENT_IPC_REPLY_SIZE, "err %s %d\n",
-		 refresh ? "refresh" : "detach", rc);
+		 refresh ? "refresh" : "detach",
+		 rc == session_busy ? -EBUSY : rc);
 	return buf;
-}
-
-static void serve_agent_ipc(int fd)
-{
-	// Basic auth: allow same uid or root.
-	struct ucred cred;
-	socklen_t clen = sizeof(cred);
-	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) ||
-	    (cred.uid != 0 && cred.uid != geteuid()) ||
-	    !agent_ipc_timeout(fd, IPC_TIMEOUT_MS))
-		return;
-
-	char req[IPC_MAX_REQUEST + 1];
-	ssize_t n = agent_ipc_recv(fd, req, sizeof(req));
-	if (n < 0)
-		return;
-	if (n > IPC_MAX_REQUEST) {
-		send(fd, "err too_large\n", 14, MSG_NOSIGNAL);
-		shutdown(fd, SHUT_WR);
-		for (int i = 0;
-		     i < 16 && recv(fd, req, sizeof(req), MSG_DONTWAIT) > 0;
-		     ++i) {
-		}
-		return;
-	}
-	while (n && (req[n - 1] == '\n' || req[n - 1] == '\r' || !req[n - 1]))
-		--n;
-	req[n] = '\0';
-
-	char buf[AGENT_IPC_REPLY_SIZE] = {};
-	const char *reply = agent_ipc_reply(req, n, buf);
-	agent_ipc_send(fd, reply, strlen(reply));
-}
-
-static void *agent_ipc_worker(void *)
-{
-	while (!__atomic_load_n(&agent_ipc_stop, __ATOMIC_ACQUIRE)) {
-		int fd = accept4(agent_ipc_fd, nullptr, nullptr, SOCK_CLOEXEC);
-		if (fd >= 0) {
-			serve_agent_ipc(fd);
-			close(fd);
-		} else if (errno != EINTR &&
-			   !__atomic_load_n(&agent_ipc_stop,
-					    __ATOMIC_ACQUIRE)) {
-			usleep(10 * 1000);
-		}
-	}
-	return nullptr;
-}
-
-static void stop_agent_ipc()
-{
-	__atomic_store_n(&agent_ipc_stop, true, __ATOMIC_RELEASE);
-	close(agent_ipc_fd);
 }
 #endif
 
 static void start_agent_ipc_server_once()
 {
 #ifdef __linux__
-	static bool started;
-	if ((!injected_with_frida &&
-	     !get_agent_bootstrap_config().enable_agent_ipc) ||
-	    __atomic_exchange_n(&started, true, __ATOMIC_ACQ_REL))
-		return;
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return;
-	struct sockaddr_un addr;
-	socklen_t len = agent_ipc_addr(getpid(), &addr);
-	pthread_t tid;
-	agent_ipc_fd = fd;
-	if (bind(fd, (struct sockaddr *)&addr, len) || listen(fd, 8) ||
-	    pthread_create(&tid, nullptr, agent_ipc_worker, nullptr)) {
-		close(fd);
-		return;
-	}
-	pthread_detach(tid);
-	atexit(stop_agent_ipc);
+	if (injected_with_frida ||
+	    get_agent_bootstrap_config().enable_agent_ipc)
+		start_agent_ipc();
 #endif
 }
 
@@ -353,7 +206,7 @@ static void request_refresh(const char *data)
 #ifdef __linux__
 	// Injection can race a host load before the IPC worker has started.
 	start_agent_ipc_server_once();
-	(void)try_forward_to_existing_agent(data);
+	(void)forward_refresh(data);
 #endif
 }
 
@@ -604,7 +457,7 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 	agent_loader_scope loader_scope;
 #ifdef __linux__
 	// Refresh a resident copy before setting up a logger or attach state.
-	if (try_forward_to_existing_agent(data)) {
+	if (forward_refresh(data)) {
 		*stay_resident = FALSE;
 		return;
 	}
@@ -631,7 +484,13 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 		// If another copy of the agent is already present in this
 		// process (Frida commonly loads via anonymous fd paths),
 		// delegate to it instead of initializing a new copy.
-		if (auto existing = find_other_loaded_agent_control()) {
+		auto existing = (decltype(&bpftime_agent_control))dlsym(
+			RTLD_NEXT, "bpftime_agent_control");
+#ifdef __linux__
+		if (!existing || existing == bpftime_agent_control)
+			existing = find_local_control();
+#endif
+		if (existing && existing != bpftime_agent_control) {
 			existing(data);
 			*stay_resident = FALSE;
 			return;
