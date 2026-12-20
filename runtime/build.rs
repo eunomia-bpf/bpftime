@@ -18,6 +18,7 @@ fn ctype(t: &str) -> &'static str {
     match t.trim() {
         "*mut u8" => "void *",
         "*const u8" => "const void *",
+        "*mut u32" => "uint32_t *",
         "*mut i32" => "int32_t *",
         "*const i32" => "const int32_t *",
         "u32" => "uint32_t",
