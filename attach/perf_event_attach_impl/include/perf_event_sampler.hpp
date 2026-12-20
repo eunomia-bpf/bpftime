@@ -16,6 +16,7 @@
 #include "raw_syscall.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -133,7 +134,7 @@ class software_perf_event_sampler {
 			}
 		}
 		if (specs.empty()) {
-			if (!entries_.empty())
+			if (!entries_.empty() || wall_target_count_ != 0)
 				close_all();
 			return;
 		}
@@ -144,6 +145,7 @@ class software_perf_event_sampler {
 			reconcile_threads(specs);
 		}
 		drain_samples();
+		sample_wall_clock_threads();
 	}
 
 	size_t attached_count() const noexcept { return entries_.size(); }
@@ -229,6 +231,13 @@ class software_perf_event_sampler {
 
     private:
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
+	// Combined on-CPU + out-of-process blocked-thread wall-clock sampling
+	// uses a fixed, preallocated target table (zero runtime heap storage).
+	static constexpr size_t MAX_WALL_TARGETS = 2048;
+	static constexpr size_t MAX_WALL_SAMPLES_PER_TICK = 256;
+	static constexpr size_t MAX_WALL_BG_SAMPLES_PER_TICK = 16;
+	static constexpr uint64_t MAX_WALL_BG_SAMPLES_PER_SEC = 500;
+	static constexpr size_t WALL_STACK_BUF_BYTES = 8192;
 
 	struct busy_clear_guard {
 		std::atomic_flag &flag;
@@ -247,6 +256,62 @@ class software_perf_event_sampler {
 		uint64_t ticks = 0, delta = 0, gen = 0;
 		uint32_t idle = 0;
 	};
+
+	// One blocked-thread wall-clock target. next_due_ns carries the
+	// target's own schedule, so mixed-rate specs (e.g. 1 Hz and 20 Hz)
+	// each fire at their configured period instead of sharing one global
+	// tick. A zero next_due_ns means the target is due immediately.
+	struct wall_target {
+		int prog_id = -1;
+		int64_t config = 0;
+		uint64_t period_ns = 50000000ULL, sample_period = 0;
+		uint64_t next_due_ns = 0;
+		int pid = 0, tid = 0;
+	};
+
+	static uint64_t monotonic_now_ns() noexcept
+	{
+		struct timespec ts {};
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+			return 0;
+		return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+		       static_cast<uint64_t>(ts.tv_nsec);
+	}
+
+	template <typename Spec>
+	static uint64_t spec_period_ns(const Spec &spec) noexcept
+	{
+		uint64_t raw = 50000000ULL;
+		if (spec.rate > 0)
+			raw = spec.is_freq ?
+				1000000000ULL / spec.rate : spec.rate;
+		return std::max<uint64_t>(raw, 1000000ULL);
+	}
+
+	// /proc/<tid>/syscall is "<nr> <a0>..<a5> <sp> <pc>" with hex (0x)
+	// values; a "running", empty or unparseable line has no reliable regs.
+	static bool parse_proc_syscall_sp_pc(const char *buf, uint64_t &sp_out,
+					     uint64_t &pc_out) noexcept
+	{
+		if (!buf)
+			return false;
+		const char *p = buf;
+		while (*p == ' ' || *p == '\t')
+			++p;
+		if (*p == '\0' || *p == 'r') // "running"
+			return false;
+		long sp = 0, pc = 0; // %i/%li accept decimal and 0x hex.
+		// Skip the syscall number and six arguments, then read sp/pc.
+		// %*i suppresses without a length modifier to avoid -Wformat.
+		static const char syscall_fmt[] =
+			"%*i %*i %*i %*i %*i %*i %*i %li %li";
+		if (std::sscanf(buf, syscall_fmt, &sp, &pc) != 2 ||
+		    sp == 0 || pc == 0)
+			return false;
+		sp_out = static_cast<uint64_t>(sp);
+		pc_out = static_cast<uint64_t>(pc);
+		return true;
+	}
 
 	template <typename T> static T load_unaligned(const void *p) noexcept
 	{
@@ -503,6 +568,8 @@ class software_perf_event_sampler {
 		tls_cache_.clear();
 		next_tls_scan_.clear();
 		drain_cursor_ = 0;
+		wall_target_count_ = 0;
+		wall_cursor_ = 0;
 		has_reconciled_ = false;
 		perf_open_err_logged_ = false;
 		perf_mmap_err_logged_ = false;
@@ -518,6 +585,9 @@ class software_perf_event_sampler {
 			size_t spec_idx;
 			int pid, tid;
 			uint64_t delta_ticks;
+			// Carries the target's preserved wall-clock due time
+			// across a reconcile; unused by the on-CPU path.
+			uint64_t wall_due_ns = 0;
 		};
 		std::unordered_set<uint64_t> live_keys;
 		std::unordered_set<int> live_tids, live_pids;
@@ -683,6 +753,75 @@ class software_perf_event_sampler {
 			entries_.push_back(e);
 			live_keys.insert(key);
 		}
+		{
+			// Populate fixed preallocated wall-clock target table
+			// for blocked-thread sampling alongside kernel on-CPU
+			// perf_event_open; running threads are skipped during
+			// wall-clock ticks so active threads are never double-sampled.
+			std::array<int, MAX_WALL_TARGETS> agent_pids{};
+			size_t agent_pid_count = 0;
+			auto record_agent = [&](int pid) {
+				if (pid <= 0 || pid == self_pid ||
+				    agent_pid_count >= MAX_WALL_TARGETS)
+					return;
+				auto *end = agent_pids.begin() + agent_pid_count;
+				if (std::find(agent_pids.begin(), end, pid) ==
+				    end)
+					agent_pids[agent_pid_count++] = pid;
+			};
+			shm_holder.global_shared_memory
+				.iterate_all_pids_in_alive_agent_set(
+					record_agent);
+			// Preserve each surviving target's schedule from the
+			// previous table before it is overwritten, so
+			// mixed-rate due times survive a reconcile. The table
+			// is untouched in this pass, which avoids in-place
+			// aliasing.
+			for (auto &c : candidates) {
+				const auto &spec = specs[c.spec_idx];
+				for (size_t i = 0; i < wall_target_count_;
+				     ++i) {
+					const auto &old = wall_targets_[i];
+					if (old.prog_id == spec.prog_id &&
+					    old.config == spec.config &&
+					    old.tid == c.tid) {
+						c.wall_due_ns = old.next_due_ns;
+						break;
+					}
+				}
+			}
+			size_t next = 0;
+			auto *const agent_end =
+				agent_pids.begin() + agent_pid_count;
+			for (int pass = 0; pass < 2 && next < MAX_WALL_TARGETS;
+			     ++pass) {
+				for (const auto &c : candidates) {
+					if (next >= MAX_WALL_TARGETS)
+						break;
+					const bool is_main = (c.tid == c.pid);
+					if ((pass == 0) != is_main)
+						continue;
+					const auto &spec = specs[c.spec_idx];
+					// Without an explicit target PID, only
+					// sample agent processes; never walk
+					// every host thread when none exist.
+					const bool is_agent =
+						std::find(agent_pids.begin(),
+							  agent_end,
+							  c.pid) != agent_end;
+					if (spec.target_pid <= 0 &&
+					    (agent_pid_count == 0 || !is_agent))
+						continue;
+					wall_targets_[next++] = {
+						spec.prog_id, spec.config,
+						spec_period_ns(spec),
+						spec.is_freq ? 0 : spec.rate,
+						c.wall_due_ns, c.pid, c.tid
+					};
+				}
+			}
+			wall_target_count_ = next;
+		}
 	}
 
 	static void copy_from_ring(const uint8_t *ring, size_t ring_size, uint64_t offset,
@@ -778,6 +917,138 @@ class software_perf_event_sampler {
 		uint64_t ret = 0;
 		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
 		current_perf_sample_override = prev_ov;
+	}
+
+	// Emit one wall-clock sample. The caller guarantees the target is due;
+	// the next slot is scheduled first so every early return keeps the
+	// target's own rate instead of re-checking on every poll tick.
+	void sample_wall_target(wall_target &t, uint64_t now_ns,
+				uint64_t period_ns, uint8_t *stack_buf,
+				size_t max_snap) noexcept
+	{
+		t.next_due_ns = now_ns + period_ns;
+
+		char path[64], sbuf[256];
+		std::snprintf(path, sizeof(path), "/proc/%d/task/%d/syscall",
+			      t.pid, t.tid);
+		uint64_t user_sp = 0, user_pc = 0;
+		// A "running" or unreadable/unparseable syscall line has no
+		// reliable user context: skip instead of emitting a zero-PC,
+		// zero-register sample that profiles as an [unknown] stack.
+		if (read_proc_file(path, sbuf, sizeof(sbuf)) == 0 ||
+		    !parse_proc_syscall_sp_pc(sbuf, user_sp, user_pc))
+			return;
+
+		const uint8_t *stack_ptr = nullptr;
+		size_t stack_len = 0;
+		if (user_sp != 0 && max_snap > 0) {
+			const size_t to_page =
+				4096u - (static_cast<size_t>(user_sp) & 4095u);
+			const size_t fallback = std::min(max_snap, to_page);
+			if (raw_vm_read(t.pid, static_cast<uintptr_t>(user_sp),
+					stack_buf, max_snap)) {
+				stack_ptr = stack_buf;
+				stack_len = max_snap;
+			} else if (fallback >= 16 &&
+				   raw_vm_read(t.pid,
+					       static_cast<uintptr_t>(user_sp),
+					       stack_buf, fallback)) {
+				stack_ptr = stack_buf;
+				stack_len = fallback;
+			}
+		}
+
+		bpftime_prog *prog = ctx_.find_instantiated_prog(t.prog_id);
+		if (!prog) {
+			(void)ctx_.instantiate_progs_from_handlers(
+				bpftime_get_runtime_config());
+			if (!(prog = ctx_.find_instantiated_prog(t.prog_id)))
+				return;
+		}
+
+		struct bpf_perf_event_data ctx {};
+		ctx.sample_period = t.sample_period;
+#if defined(__x86_64__)
+		ctx.regs.rsp = user_sp;
+		ctx.regs.rip = user_pc;
+		ctx.regs.cs = 0x33;
+		ctx.regs.ss = 0x2b;
+#elif defined(__aarch64__)
+		ctx.regs.sp = user_sp;
+		ctx.regs.pc = user_pc;
+#endif
+		char comm_buf[16]{};
+		std::snprintf(path, sizeof(path), "/proc/%d/task/%d/comm",
+			      t.pid, t.tid);
+		const char *comm_ptr = nullptr;
+		if (size_t cn = read_proc_file(path, comm_buf,
+					       sizeof(comm_buf));
+		    cn > 0) {
+			if (comm_buf[cn - 1] == '\n')
+				comm_buf[cn - 1] = '\0';
+			comm_ptr = comm_buf[0] ? comm_buf : nullptr;
+		}
+		perf_sample_override ov{
+			t.pid, t.tid, resolve_thread_tls(t.pid, t.tid),
+			user_sp, stack_ptr, stack_len, comm_ptr, now_ns
+		};
+		const auto *prev_ov = current_perf_sample_override;
+		current_perf_sample_override = &ov;
+		uint64_t ret = 0;
+		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
+		current_perf_sample_override = prev_ov;
+	}
+
+	void sample_wall_clock_threads()
+	{
+		const uint64_t now_ns = monotonic_now_ns();
+		if (now_ns == 0 || wall_target_count_ == 0)
+			return;
+		const size_t max_snap = std::min<size_t>(
+			configured_stack_sample_bytes(), WALL_STACK_BUF_BYTES);
+		std::array<uint8_t, WALL_STACK_BUF_BYTES> stack_buf{};
+		size_t sampled = 0, main_targets = 0;
+		// Main threads (tid == pid) are the primary profiling targets:
+		// visit them first on every tick at their full configured rate
+		// so hundreds of background threads cannot starve them.
+		for (size_t i = 0; i < wall_target_count_; ++i) {
+			wall_target &t = wall_targets_[i];
+			if (t.tid != t.pid)
+				continue;
+			++main_targets;
+			if (sampled >= MAX_WALL_SAMPLES_PER_TICK ||
+			    (t.next_due_ns != 0 && now_ns < t.next_due_ns))
+				continue;
+			sample_wall_target(t, now_ns, t.period_ns,
+					   stack_buf.data(), max_snap);
+			++sampled;
+		}
+		// Bound total background wall-clock rate and per-tick work so
+		// thousands of sleeping worker threads stay within collector
+		// CPU and buffer budgets while active threads still get full
+		// kernel on-CPU perf sampling.
+		const size_t bg_targets = wall_target_count_ - main_targets;
+		const uint64_t bg_floor_ns =
+			bg_targets *
+			(1000000000ULL / MAX_WALL_BG_SAMPLES_PER_SEC);
+		size_t bg_sampled = 0;
+		for (size_t seen = 0;
+		     seen < wall_target_count_ &&
+		     sampled < MAX_WALL_SAMPLES_PER_TICK &&
+		     bg_sampled < MAX_WALL_BG_SAMPLES_PER_TICK;
+		     ++seen) {
+			const size_t idx = wall_cursor_ % wall_target_count_;
+			wall_cursor_ = (idx + 1) % wall_target_count_;
+			wall_target &t = wall_targets_[idx];
+			if (t.tid == t.pid ||
+			    (t.next_due_ns != 0 && now_ns < t.next_due_ns))
+				continue;
+			sample_wall_target(t, now_ns,
+					   std::max(t.period_ns, bg_floor_ns),
+					   stack_buf.data(), max_snap);
+			++sampled;
+			++bg_sampled;
+		}
 	}
 
 	size_t drain_async_tail_calls_locked() noexcept
@@ -898,6 +1169,11 @@ class software_perf_event_sampler {
 	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
 	uint32_t atc_cursor_ = 0;
 	std::chrono::steady_clock::time_point last_poll_{}, last_reconcile_{};
+	// Fixed, preallocated target table for blocked-thread wall-clock
+	// sampling paired with kernel on-CPU perf events (zero heap growth).
+	std::array<wall_target, MAX_WALL_TARGETS> wall_targets_{};
+	size_t wall_target_count_ = 0;
+	size_t wall_cursor_ = 0;
 #else
 	void poll() {}
 	size_t drain_async_tail_calls() { return 0; }
