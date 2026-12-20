@@ -63,8 +63,8 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(const handler_manager *manager
 	}
 	// Detect shm session switch and rebind.
 	if (seq != last_epoch_seq_seen) {
-		destroy_all_attach_links_unlocked();
-		reset_instantiated_state_unlocked();
+		if (int err = reset_instantiated_state_unlocked(); err < 0)
+			return err;
 		last_epoch_seq_seen = seq;
 	}
 	// Keep the first error per id, allocating only on failure.
@@ -145,13 +145,14 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 		if (!uprobe)
 			continue;
 		if (!instantiated(link->attach_target_id)) {
-			auto *impl = get_attach_impl_by_attach_type(event->type)
-					     .value_or(nullptr);
+			auto *backend = backend_for(event->type);
 			const char *module = manager->module_name(*uprobe);
 			if (!module)
 				continue;
-			if (impl && (last_missed == module ||
-				     !impl->is_module_mapped(module))) {
+			if (backend && backend->ops.is_module_mapped &&
+			    (last_missed == module ||
+			     !backend->ops.is_module_mapped(
+				     backend->self, module))) {
 				last_missed = module;
 				continue;
 			}
@@ -168,6 +169,7 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 
 bpf_attach_ctx::~bpf_attach_ctx()
 {
+	destroy_all_attach_links_unlocked();
 	if (gpu_attach_state) {
 		// Stop the watcher before destroying its mailbox.
 		bpftime_gpu_stop_watcher(gpu_attach_state);
@@ -226,21 +228,6 @@ int bpf_attach_ctx::instantiate(const handler_manager *manager, int id,
 	return attach_link(id, *link, gpu_pass);
 }
 
-void bpf_attach_ctx::register_attach_impl(
-	std::initializer_list<int> &&attach_types, std::unique_ptr<Impl> &&impl,
-	private_data_factory private_data_creator)
-{
-	impl->register_custom_helpers([&](unsigned int idx, const char *name,
-					  bpftime_helper_fn func) -> int {
-		helpers[idx] = { .index = idx, .name = name, .fn = func };
-		return 0;
-	});
-	auto *impl_ptr = impl.get();
-	attach_impl_holders.emplace_back(std::move(impl));
-	for (int type : attach_types)
-		attach_impls[type] = { impl_ptr, private_data_creator };
-}
-
 int bpf_attach_ctx::load_program(int id, const bpf_prog_handler &handler,
 				 const runtime_config &config)
 {
@@ -288,21 +275,29 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 	auto it = events.find(handler.attach_target_id);
 	if (it == events.end())
 		return -ENOENT;
-	auto &[priv_data, attach_type] = it->second;
-	auto *impl =
-		get_attach_impl_by_attach_type(attach_type).value_or(nullptr);
-	if (!impl)
-		return -ENOTSUP;
+	auto &[priv_data, backend, attach_type] = it->second;
+	auto &ops = backend->ops;
 	auto *prog = find_instantiated_prog(handler.prog_id);
 	if (!prog)
 		return -ENOENT;
-	int attach_id = 0;
+#if defined(BPFTIME_ENABLE_ROCM_ATTACH) || defined(BPFTIME_ENABLE_CUDA_ATTACH)
+	auto *impl = backend->impl.get();
+	auto *legacy = impl ? static_cast<attach::attach_private_data *>(
+				      priv_data.get()) :
+			      nullptr;
+	auto record_gpu_link = [&](int attach_id) {
+		if (attach_id < 0)
+			return attach_id;
+		links[id] = { attach_id, backend };
+		return 0;
+	};
+#endif
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 	if (prog->is_rocm()) {
 		if (!gpu_pass)
 			return 0;
 		auto *data = dynamic_cast<attach::rocm_attach_private_data *>(
-			priv_data.get());
+			legacy);
 		if (!data)
 			return -EINVAL;
 		using enum bpf_map_type;
@@ -349,51 +344,43 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 				return -ENOENT;
 			data->maps.push_back(std::move(binding));
 		}
-		attach_id = impl->create_attach_with_ebpf_callback(
-			[](void *, size_t, uint64_t *) -> int { return 0; },
-			*priv_data, attach_type);
-	} else
+		return record_gpu_link(ops.create_attach_with_ebpf_callback(
+			backend->self,
+			[](void *, void *, size_t, uint64_t *) { return 0; },
+			nullptr, legacy, attach_type));
+	}
 #elif defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	if (prog->is_cuda()) {
-		if (!gpu_attach_state)
+		if (!gpu_attach_state || !impl)
 			return -ENODEV;
 		if (!gpu_pass)
 			return 0;
 		const auto &insns = prog->get_insns();
-		int rc = bpftime_gpu_instantiate_link(
-			gpu_attach_state, priv_data.get(), impl, insns.data(),
-			insns.size(), prog->prog_name(), attach_type,
-			&attach_id);
-		if (rc < 0)
-			return rc;
-	} else
-#endif
-	{
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		if (bpftime_gpu_is_nv_attach_private_data(priv_data.get()))
-			return -1;
-#endif
-		auto cookie = handler.attach_cookie;
-		if (impl->runs_in_signal_context()) {
-			if (int err = prog->prepare_for_signal_execution();
-			    err < 0)
-				return err;
-		}
-		attach_id = impl->create_attach_with_ebpf_callback(
-			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
-				if (auto *ctx = attach::current_signal_callback)
-					ctx->cookie = cookie;
-				else
-					current_thread_bpf_cookie = cookie;
-				return prog->bpftime_prog_exec(mem, mem_size,
-							       ret);
-			},
-			*priv_data, attach_type);
+		int attach_id = 0;
+		int rc = bpftime_gpu_instantiate_link(gpu_attach_state, legacy,
+						      impl, insns.data(),
+						      insns.size(),
+						      prog->prog_name(),
+						      attach_type, &attach_id);
+		return rc < 0 ? rc : record_gpu_link(attach_id);
 	}
-	// An unrelated preloaded process may have no matching target.
-	if (attach_id < 0)
+	if (legacy && bpftime_gpu_is_nv_attach_private_data(legacy))
+		return -1;
+#endif
+	if (ops.runs_in_signal_context) {
+		if (int err = prog->prepare_for_signal_execution(); err < 0)
+			return err;
+	}
+	// A map node stays at a stable address until successful detach.
+	auto &link = links[id];
+	link = { 0, backend, prog, handler.attach_cookie };
+	int attach_id = ops.create_attach_with_ebpf_callback(
+		backend->self, Link::run, &link, priv_data.get(), attach_type);
+	if (attach_id < 0) {
+		links.erase(id);
 		return attach_id;
-	links[id] = { attach_id, impl };
+	}
+	link.id = attach_id;
 	return 0;
 }
 
@@ -404,8 +391,8 @@ int bpf_attach_ctx::prepare_event(int id, const bpf_perf_event_handler &event,
 	const auto type = static_cast<bpf_event_type>(event.type);
 	if (type == PERF_TYPE_SOFTWARE)
 		return 0;
-	auto it = attach_impls.find(event.type);
-	if (it == attach_impls.end())
+	auto *backend = backend_for(event.type);
+	if (!backend)
 		return -ENOENT;
 
 	// Space for the module name, ':', 20 decimal offset digits and NUL.
@@ -454,12 +441,14 @@ int bpf_attach_ctx::prepare_event(int id, const bpf_perf_event_handler &event,
 		arg = manager->get_long_name(slot);
 	if (!arg)
 		return -ENOENT;
-	int err = 0;
-	auto &[impl, create] = it->second;
-	auto priv_data = create(arg, err);
-	if (err < 0)
+	void *data_ptr = nullptr;
+	if (int err = backend->ops.parse_private_data(backend->self, arg,
+						      &data_ptr);
+	    err < 0)
 		return err;
-	events[id] = { std::move(priv_data), event.type };
+	events.emplace(id, Event{ { data_ptr, backend->ops.free_private_data },
+				  backend,
+				  event.type });
 	return 0;
 }
 
@@ -472,9 +461,10 @@ int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 
 int bpf_attach_ctx::detach(Links::iterator link)
 {
-	// Only a successful backend attach enters links.
-	auto [id, impl] = link->second;
-	if (int err = impl->detach_by_id(id); err < 0) {
+	auto &entry = link->second;
+	auto *backend = entry.backend;
+	if (int err = backend->ops.detach_by_id(backend->self, entry.id);
+	    err < 0) {
 		SPDLOG_ERROR("Unable to destroy attach link {}: {}",
 			     link->first, err);
 		return err;
@@ -498,17 +488,19 @@ int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 	return 0;
 }
 
-void bpf_attach_ctx::reset_instantiated_state()
+int bpf_attach_ctx::destroy_all()
 {
 	std::lock_guard lock(ctx_mutex);
-	reset_instantiated_state_unlocked();
+	return reset_instantiated_state_unlocked();
 }
 
-void bpf_attach_ctx::reset_instantiated_state_unlocked()
+int bpf_attach_ctx::reset_instantiated_state_unlocked()
 {
+	if (int err = destroy_all_attach_links_unlocked(); err < 0)
+		return err;
 	programs.clear();
-	links.clear();
 	events.clear();
+	return 0;
 }
 
 int bpf_attach_ctx::instantiate_progs_from_handlers(const runtime_config &config)

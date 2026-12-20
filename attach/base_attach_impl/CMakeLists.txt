@@ -5,7 +5,8 @@ set(BASE_ATTACH_IMPL_INCLUDE
     CACHE STRING "Include path of base_attach_impl")
 
 target_include_directories(bpftime_base_attach_impl
-                           INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+                           INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include)
 
 add_dependencies(bpftime_base_attach_impl spdlog::spdlog)
 

@@ -58,6 +58,9 @@ set(TEST_SOURCES
 )
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
+add_executable(bpftime_attach_ops_test test_attach_ops.c)
+target_link_libraries(bpftime_attach_ops_test PRIVATE runtime)
+add_test(NAME bpftime_attach_ops_test COMMAND bpftime_attach_ops_test)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
@@ -112,6 +115,7 @@ if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)
     # ORC resolves its statically linked EH-frame registration wrappers via
     # the process symbol table (also needed by existing x86 runtime tests).
     target_link_options(bpftime_runtime_tests PRIVATE -Wl,--export-dynamic)
+    target_link_options(bpftime_attach_ops_test PRIVATE -Wl,--export-dynamic)
     if(BPFTIME_ENABLE_ROCM_ATTACH)
         # HIP also loads a shared LLVM. Exported copies from our static LLVM
         # would interpose its globals and can double-free them during shutdown.
