@@ -20,12 +20,6 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-#include "bpf/bpf.h"
-#include "bpf/btf.h"
-#include "bpf/libbpf.h"
-#include "bpf/libbpf_common.h"
-#endif
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
@@ -53,6 +47,7 @@
 #include <utility>
 #include <bpftime_shm_internal.hpp>
 #include <chrono>
+#include "bpftime_runtime_rs.h"
 
 #define PATH_MAX 4096
 
@@ -178,71 +173,9 @@ static const int probe_access_atfork_status = pthread_atfork(
 	});
 #endif
 
-uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
-			      uint64_t p2, uint64_t p3) noexcept
-{
-	(void)fmt_size;
-	const char *fmt_str = (const char *)fmt;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	long ret = printf(fmt_str, p1, p2, p3);
-#pragma GCC diagnostic pop
-	(void)ret;
-	return 0;
-}
-
-// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
-// more than three arguments. As in the kernel, data holds data_len / 8 u64
-// arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
-// fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
-// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
-// never reads past the twelve values passed below. Returns the bytes printed.
-uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
-			       uint64_t data_len) noexcept
-{
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || !memchr(f, 0, fmt_size))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t num_spec = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (num_spec++ >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		if (*p >= '1' && *p <= '9')
-			p += strspn(p, "0123456789");
-		if (*p == 's' || *p == 'c' || *p == 'p')
-			continue;
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = printf(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-			 a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EIO : ret;
-}
-
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 {
 	return -EOPNOTSUPP;
-}
-
-long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2) noexcept
-{
-	return strncmp(s1, s2, s1_sz);
 }
 
 #if __linux__
@@ -470,13 +403,6 @@ static thread_local uint64_t bpftime_prng_state = 0;
 #endif
 static std::atomic<uint64_t> bpftime_prng_seed_seq{ 1 };
 
-static inline uint64_t bpftime_splitmix64(uint64_t z) noexcept
-{
-	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-	return z ^ (z >> 31);
-}
-
 // Pure userspace seeding (zero active syscalls):
 // combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
 // addresses, and a monotonic per-seed sequence counter through SplitMix64.
@@ -495,12 +421,12 @@ static uint64_t bpftime_prng_seed_userspace() noexcept
 #endif
 	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
 		     static_cast<uint64_t>(ts.tv_nsec);
-	z ^= bpftime_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
-	z ^= bpftime_splitmix64(
+	z ^= bpftime_rs_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
+	z ^= bpftime_rs_splitmix64(
 		reinterpret_cast<uintptr_t>(&ts) ^
 		bpftime_prng_seed_seq.fetch_add(0x9E3779B97F4A7C15ULL,
 						std::memory_order_relaxed));
-	z = bpftime_splitmix64(z);
+	z = bpftime_rs_splitmix64(z);
 	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
 }
 
@@ -509,11 +435,9 @@ uint64_t bpftime_get_prandom_u32() noexcept
 	uint64_t s = bpftime_prng_state;
 	if (__builtin_expect(s == 0, 0))
 		s = bpftime_prng_seed_userspace();
-	s ^= s >> 12;
-	s ^= s << 25;
-	s ^= s >> 27;
+	uint32_t value = bpftime_rs_prandom_u32(&s);
 	bpftime_prng_state = s;
-	return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL);
+	return value;
 }
 
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -811,50 +735,6 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 #endif
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
-	defined(BPFTIME_BUILD_WITH_LIBBPF)
-// Byte offset of member `name` in struct/union `type_id`, looking through
-// anonymous members. On success *member_type is the member's resolved type.
-// Read the BTF UAPI fields directly instead of libbpf's static inline
-// accessors in bpf/btf.h: those calls make GCC record the ExternalProject
-// build-tree header (build/libbpf/bpf/btf.h) in this TU's gcno, while the
-// integrated-test jobs only receive the gcno/gcda artifacts; lcov 2.x then
-// aborts coverage capture because the header is absent there.
-static long btf_member_offset(const struct btf *btf, int type_id,
-			      const char *name, int *member_type)
-{
-	const struct btf_type *type = btf__type_by_id(btf, type_id);
-	if (type == nullptr ||
-	    (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT &&
-	     BTF_INFO_KIND(type->info) != BTF_KIND_UNION))
-		return -1;
-	const struct btf_member *member =
-		(const struct btf_member *)(type + 1);
-	const uint32_t member_count = BTF_INFO_VLEN(type->info);
-	for (uint32_t i = 0; i < member_count; i++, member++) {
-		const uint32_t bit_offset =
-			BTF_INFO_KFLAG(type->info) ?
-				BTF_MEMBER_BIT_OFFSET(member->offset) :
-				member->offset;
-		const long offset = (long)(bit_offset / 8);
-		const int resolved = btf__resolve_type(btf, member->type);
-		const char *member_name =
-			btf__name_by_offset(btf, member->name_off);
-		if (member_name != nullptr && member_name[0] != '\0') {
-			if (strcmp(member_name, name) != 0)
-				continue;
-			*member_type = resolved;
-			return offset;
-		}
-		const long inner =
-			btf_member_offset(btf, resolved, name, member_type);
-		if (inner >= 0)
-			return offset + inner;
-	}
-	return -1;
-}
-#endif
-
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 struct task_struct_layout {
 	size_t size = 64 * 1024;
@@ -862,73 +742,18 @@ struct task_struct_layout {
 	long pid = -1;
 	long tgid = -1;
 };
-// Kernel BTF may hold several task_struct structs (empty forwards on 5.4
-// kernels), so scan every non-empty candidate instead of a name lookup.
+// Layout comes from kernel BTF, parsed by the libbpf-backed attach library
+// through the weak resolver below. When the library is absent (a libbpf-free
+// or macOS build) the resolver returns false and the conservative defaults
+// stay in place, so the caller falls back to its architecture constants.
 static const task_struct_layout &resolve_task_layout()
 {
 	static const task_struct_layout layout = []() {
 		task_struct_layout result;
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-		struct btf *btf = btf__parse_raw("/sys/kernel/btf/vmlinux");
-		if (btf != nullptr && libbpf_get_error(btf) == 0) {
-#if defined(__x86_64__)
-			const char *path[] = { "thread", "fsbase" };
-#else
-			const char *path[] = { "thread", "uw", "tp_value" };
-#endif
-			for (__u32 id = 1; id < btf__type_cnt(btf); id++) {
-				const struct btf_type *type =
-					btf__type_by_id(btf, id);
-				if (type == nullptr ||
-				    BTF_INFO_KIND(type->info) !=
-					    BTF_KIND_STRUCT ||
-				    BTF_INFO_VLEN(type->info) == 0)
-					continue;
-				const char *name =
-					btf__name_by_offset(btf, type->name_off);
-				if (name == nullptr ||
-				    strcmp(name, "task_struct") != 0)
-					continue;
-				int64_t size = btf__resolve_size(btf, (int)id);
-				if (size >= (int64_t)sizeof(void *))
-					result.size = (size_t)size;
-				result.pid = result.tgid = -1;
-				for (auto field :
-				     { std::pair{ "pid", &result.pid },
-				       std::pair{ "tgid", &result.tgid } }) {
-					int member_type = 0;
-					long offset =
-						btf_member_offset(btf, id,
-								  field.first,
-								  &member_type);
-					if (offset >= 0 &&
-					    size_t(offset) <=
-						    result.size -
-							    sizeof(uint32_t) &&
-					    btf__resolve_size(btf,
-							      member_type) ==
-						    sizeof(uint32_t))
-						*field.second = offset;
-				}
-				long offset = 0;
-				int type_id = (int)id;
-				for (const char *member : path) {
-					long m = btf_member_offset(
-						btf, type_id, member,
-						&type_id);
-					if (m < 0) {
-						offset = -1;
-						break;
-					}
-					offset += m;
-				}
-				result.tpbase = offset;
-				if (offset >= 0)
-					break;
-			}
-			btf__free(btf);
-		}
-#endif
+		unsigned long task_size = result.size;
+		bpftime::bpftime_resolve_kernel_task_layout(
+			&task_size, &result.tpbase, &result.pid, &result.tgid);
+		result.size = task_size;
 		return result;
 	}();
 	return layout;
@@ -1319,18 +1144,7 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 		return static_cast<int64_t>(bufsz);
 	}
 #endif
-	for (size_t i = 0; i < (size_t)bufsz; i++) {
-		if (src[i] == '\0') {
-			dst[i] = '\0';
-			return (int64_t)i + 1;
-		}
-		if (i == (size_t)bufsz - 1) {
-			dst[i] = '\0';
-			return (int64_t)bufsz;
-		}
-		dst[i] = src[i];
-	}
-	return (int64_t)bufsz;
+	return bpftime_rs_probe_read_str(dst, bufsz, src);
 #else
 	char scratch[256];
 	size_t copied = 0;
@@ -1363,68 +1177,10 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
-// bpf_snprintf (helper 165) formats into str as the kernel helper does. data
-// holds data_len / 8 u64 arguments, at most 12 (MAX_BPRINTF_VARARGS); each
-// conversion is %[0+- ][width] followed by s, c, p or [l[l]]d/i/u/x/X with
-// one argument, and anything else returns -EINVAL. A %s string is copied
-// with bpf_probe_read_str into a 512-byte scratch buffer shared by all %s
-// arguments (-ENOSPC once it is full); an unreadable one prints as an empty
-// string, as in the kernel. Returns the length of the whole formatted string
-// including its NUL, also when str_size truncated it.
-uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
-			  uint64_t data, uint64_t data_len) noexcept
+uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,
+			  uint64_t data, uint64_t len) noexcept
 {
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	char strings[512];
-	size_t used = 0;
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || (str_size && !str))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t n = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (n >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		p += strspn(p, "0123456789");
-		if (*p == 's') {
-			if (used == sizeof(strings))
-				return -ENOSPC;
-			int64_t got = bpf_probe_read_str(
-				(uint64_t)(strings + used),
-				sizeof(strings) - used, a[n], 0, 0);
-			if (got <= 0) {
-				strings[used] = '\0';
-				got = 1;
-			}
-			a[n++] = (uint64_t)(strings + used);
-			used += (size_t)got;
-			continue;
-		}
-		if (*p == 'c' || (*p == 'p' && !isalnum((unsigned char)p[1]))) {
-			n++;
-			continue;
-		}
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-		n++;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = snprintf((char *)str, str_size, f, a[0], a[1], a[2], a[3],
-			   a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EINVAL : (uint64_t)ret + 1;
+	return bpftime_rs_snprintf(str, size, fmt, data, len, bpf_probe_read_str);
 }
 
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -1545,7 +1301,7 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			perf_handler_fd, (const void *)(uintptr_t)data,
 			(size_t)size);
 	}
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#if __linux__
 	else if (map_ty == bpftime::bpf_map_type::
 				   BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY) {
 		return (uint64_t)bpftime_shared_perf_event_output(
@@ -1958,22 +1714,21 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		return 0;
 	}
 
-#if __linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
+#if __linux__
 	char context[64];
 	bpftime_prepare_tail_call_context(context, ctx);
-	LIBBPF_OPTS(bpf_test_run_opts, run_opts, .ctx_in = context,
-		    // .ctx_out = context_out,
-		    .ctx_size_in = sizeof(context),
-		    // .ctx_size_out = sizeof(context_out)
-	);
-	int err = bpf_prog_test_run_opts(to_call_fd, &run_opts);
+	// Weak entry: the attach library runs BPF_PROG_TEST_RUN against the
+	// kernel program fd; the fallback returns -ENOTSUP without libbpf.
+	unsigned long retval = 0;
+	int err = bpftime::bpftime_kernel_prog_test_run(
+		to_call_fd, context, sizeof(context), &retval);
 	if (err < 0) {
 		close(to_call_fd);
-		SPDLOG_ERROR("Failed to run kernel program: {}", errno);
+		SPDLOG_ERROR("Failed to run kernel program: {}", err);
 		return -1;
 	}
 	close(to_call_fd);
-	bpftime::current_thread_tail_call_ret = run_opts.retval;
+	bpftime::current_thread_tail_call_ret = retval;
 	return 0;
 #else
 	SPDLOG_ERROR(
@@ -2054,40 +1809,6 @@ uint64_t bpftime_get_smp_processor_id() noexcept
 		return 0; // unlikely
 	}
 	return (uint64_t)cpu;
-}
-
-// From https://github.com/microsoft/ebpf-for-windows
-int64_t bpftime_csum_diff(const void *from, int from_size, const void *to,
-			  int to_size, int seed) noexcept
-{
-	int csum_diff = -EINVAL;
-
-	if ((from_size % 4 != 0) || (to_size % 4 != 0)) {
-		// size of buffers should be a multiple of 4.
-		goto Exit;
-	}
-
-	csum_diff = seed;
-	if (to != NULL) {
-		for (int i = 0; i < to_size / 2; i++) {
-			csum_diff += (uint16_t)(*((uint16_t *)to + i));
-		}
-	}
-	if (from != NULL) {
-		for (int i = 0; i < from_size / 2; i++) {
-			csum_diff += (uint16_t)(~*((uint16_t *)from + i));
-		}
-	}
-
-	// Adding 16-bit unsigned integers or their one's complement will
-	// produce a positive 32-bit integer, unless the length of the buffers
-	// is so long, that the signed 32 bit output overflows and produces a
-	// negative result.
-	if (csum_diff < 0) {
-		csum_diff = -EINVAL;
-	}
-Exit:
-	return csum_diff;
 }
 
 #define ETH_HLEN 14 /* Total octets in header.	 */

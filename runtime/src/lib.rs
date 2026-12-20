@@ -21,6 +21,7 @@
 // personality routine. The crate is built with panic = "abort", so unwinding
 // never runs; define the symbol locally to keep the C++ link self-contained
 // (no libstd/libunwind dependency on the runtime link line).
+#[cfg(not(test))]
 #[no_mangle]
 extern "C" fn rust_eh_personality() {}
 
@@ -36,3 +37,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 pub mod array_map;
 pub mod ringbuf_perf;
 pub mod lpm_trie;
+pub mod helpers;
+
+pub mod misc_maps;
+pub mod hash_map;
+pub mod shm_atomic;

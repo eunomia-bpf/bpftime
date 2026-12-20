@@ -277,6 +277,13 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   endif()
 
   bpftime_add_static_lib_component_command(runtime)
+  if(TARGET bpftime_kernel_user_map_impl)
+    bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
+    # Keep only strong backend definitions in the aggregate; otherwise a
+    # runtime object can satisfy its own calls with weak fallbacks.
+    list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
+      COMMAND ${CMAKE_COMMAND} -E remove objs/runtime/kernel_user_map_fallbacks.cpp.o)
+  endif()
   bpftime_add_static_lib_component_command(spdlog)
   add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
   set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)
@@ -289,6 +296,7 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   add_custom_command(OUTPUT "libbpftime.a"
     ${BPFTIME_STATIC_LIB_AR_CMDS}
     ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS}
+    COMMAND ${CMAKE_COMMAND} -E remove libbpftime.a
     COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o $<TARGET_OBJECTS:bpftime_shm_json_obj>
     COMMAND ${CMAKE_COMMAND} -E remove_directory objs
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
