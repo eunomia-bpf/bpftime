@@ -4,15 +4,11 @@
  * All rights reserved.
  */
 #include "bpftime_prog.hpp"
-#include "handler/map_handler.hpp"
-#include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_runtime_rs.h>
-#include <variant>
-
 #if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
 #include <asm/unistd.h>
 #include <unistd.h>
@@ -76,21 +72,22 @@ bpftime_gpu_poll_ringbuf(int, void *, void (*)(const void *, uint64_t, void *))
 {
 	return -ENOTSUP;
 }
-int bpftime_link_create(int fd, struct bpf_link_create_args *args)
+
+static bpftime_shm &global_shm() noexcept
 {
-	return shm_holder.global_shared_memory.add_bpf_link(fd, args);
+	return shm_holder.global_shared_memory;
 }
 
 int bpftime_progs_create(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			 const char *prog_name, int prog_type)
 {
-	return shm_holder.global_shared_memory.add_bpf_prog(
-		fd, insn, insn_cnt, prog_name, prog_type);
+	return global_shm().add_bpf_prog(fd, insn, insn_cnt, prog_name,
+					 prog_type);
 }
 
 int bpftime_maps_create(int fd, const char *name, bpftime::bpf_map_attr attr)
 {
-	return shm_holder.global_shared_memory.add_bpf_map(fd, name, attr);
+	return global_shm().add_bpf_map(fd, name, attr);
 }
 
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty)
@@ -100,22 +97,16 @@ int bpftime_translate_shared_map_type_to_kernel_map_type(int ty)
 		       ty;
 }
 
-int bpftime_maps_dup(int oldfd, int newfd)
-{
-	return shm_holder.global_shared_memory.dup_bpf_map(oldfd, newfd);
-}
-
 uint32_t bpftime_map_value_size_from_syscall(int fd)
 {
-	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	auto *handler = global_shm().try_get_map_handler(fd);
 	return handler ? handler->get_userspace_value_size() : 0;
 }
 
 const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
 						bool from_syscall)
 {
-	return shm_holder.global_shared_memory.bpf_map_lookup_elem(
-		fd, key, from_syscall);
+	return global_shm().bpf_map_lookup_elem(fd, key, from_syscall);
 }
 
 const void *bpftime_map_lookup_elem(int fd, const void *key)
@@ -127,8 +118,8 @@ long bpftime_map_update_elem_with_origin(int fd, const void *key,
 					 const void *value, uint64_t flags,
 					 bool from_syscall)
 {
-	return shm_holder.global_shared_memory.bpf_map_update_elem(
-		fd, key, value, flags, from_syscall);
+	return global_shm().bpf_map_update_elem(fd, key, value, flags,
+						from_syscall);
 }
 
 long bpftime_map_update_elem(int fd, const void *key, const void *value,
@@ -140,8 +131,7 @@ long bpftime_map_update_elem(int fd, const void *key, const void *value,
 long bpftime_map_delete_elem_with_origin(int fd, const void *key,
 					 bool from_syscall)
 {
-	return shm_holder.global_shared_memory.bpf_delete_elem(fd, key,
-							       from_syscall);
+	return global_shm().bpf_delete_elem(fd, key, from_syscall);
 }
 
 long bpftime_map_delete_elem(int fd, const void *key)
@@ -151,14 +141,14 @@ long bpftime_map_delete_elem(int fd, const void *key)
 
 long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value)
 {
-	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	auto *handler = global_shm().try_get_map_handler(fd);
 	return handler ? handler->map_lookup_and_delete_elem(key, value, true) :
 			 -1;
 }
 
 int bpftime_map_get_next_key(int fd, const void *key, void *next_key)
 {
-	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	auto *handler = global_shm().try_get_map_handler(fd);
 	return handler ? handler->bpf_map_get_next_key(key, next_key, true) :
 			 -1;
 }
@@ -166,41 +156,30 @@ int bpftime_map_get_next_key(int fd, const void *key, void *next_key)
 int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
 			  bool retprobe, size_t ref_ctr_off)
 {
-	return shm_holder.global_shared_memory.add_uprobe(
-		fd, pid, name, offset, retprobe, ref_ctr_off);
+	return global_shm().add_uprobe(fd, pid, name, offset, retprobe,
+				       ref_ctr_off);
 }
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe)
-{
-	return shm_holder.global_shared_memory.add_rocm_attach(fd, func_name,
-							       retprobe);
-}
-#endif
+
 int bpftime_kprobe_create(int fd, const char *func_name, uint64_t addr,
 			  bool retprobe, size_t ref_ctr_off)
 {
-	return shm_holder.global_shared_memory.add_kprobe(
-		fd, func_name, addr, retprobe, ref_ctr_off);
-}
-int bpftime_tracepoint_create(int fd, int pid, int32_t tp_id)
-{
-	return shm_holder.global_shared_memory.add_tracepoint(fd, pid, tp_id);
+	return global_shm().add_kprobe(fd, func_name, addr, retprobe,
+				       ref_ctr_off);
 }
 
 int bpftime_perf_event_enable(int fd)
 {
-	return shm_holder.global_shared_memory.perf_event_enable(fd);
+	return global_shm().set_perf_event_enabled(fd, true);
 }
 
 int bpftime_perf_event_disable(int fd)
 {
-	return shm_holder.global_shared_memory.perf_event_disable(fd);
+	return global_shm().set_perf_event_enabled(fd, false);
 }
 
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd)
 {
-	return shm_holder.global_shared_memory.attach_perf_to_bpf(-1, perf_fd,
-								  bpf_fd, {});
+	return global_shm().attach_perf_to_bpf(-1, perf_fd, bpf_fd, {});
 }
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
@@ -214,13 +193,13 @@ int bpftime_get_current_thread_cookie(uint64_t *out)
 
 void bpftime_close(int fd)
 {
-	shm_holder.global_shared_memory.close_fd(fd);
+	global_shm().close_fd(fd);
 }
 
 int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 			 const char **out_name, bpftime::bpf_map_type *type)
 {
-	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	auto *handler = global_shm().try_get_map_handler(fd);
 	if (handler == nullptr)
 		return -1;
 	if (out_attr)
@@ -234,74 +213,70 @@ int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 
 int bpftime_is_ringbuf_map(int fd)
 {
-	return shm_holder.global_shared_memory.is_ringbuf_map_fd(fd);
+	return global_shm().find_map_handler(
+		       fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF) != nullptr;
 }
 
 int bpftime_is_map_fd(int fd)
 {
-	return shm_holder.global_shared_memory.is_map_fd(fd);
+	return global_shm().is_map_fd(fd);
 }
 
 int bpftime_is_perf_event_fd(int fd)
 {
-	return shm_holder.global_shared_memory.is_perf_event_handler_fd(fd);
-}
-
-int bpftime_is_map_referenced_by_prog(int fd)
-{
-	return shm_holder.global_shared_memory.is_map_referenced_by_prog(fd);
+	return global_shm().is_perf_event_handler_fd(fd);
 }
 
 int bpftime_is_prog_fd(int fd)
 {
-	return shm_holder.global_shared_memory.is_prog_fd(fd);
+	return global_shm().is_prog_fd(fd);
 }
 
 void bpftime_bump_async_prog_array_gen(void)
 {
-	shm_holder.global_shared_memory.bump_async_prog_array_gen();
+	if (auto *ring = global_shm().get_async_tail_call_ring())
+		ring->prog_array_gen.fetch_add(1, std::memory_order_release);
 }
 
 int bpftime_is_array_map(int fd)
 {
-	return shm_holder.global_shared_memory.is_array_map_fd(fd);
+	return global_shm().find_map_handler(
+		       fd, bpf_map_type::BPF_MAP_TYPE_ARRAY) != nullptr;
 }
 
 void *bpftime_get_array_map_raw_data(int fd)
 {
-	if (auto array_impl =
-		    shm_holder.global_shared_memory.try_get_array_map_impl(fd);
-	    array_impl.has_value()) {
-		return (*array_impl)->get_raw_data();
-	} else {
+	auto *map = global_shm().find_map_handler(
+		fd, bpf_map_type::BPF_MAP_TYPE_ARRAY);
+	if (!map) {
 		errno = EINVAL;
-
+		SPDLOG_ERROR("Expected fd {} to be an array map fd", fd);
 		return nullptr;
 	}
+	auto *array = static_cast<array_map_impl *>(map->get_map_impl_raw());
+	return array ? array->get_raw_data() : nullptr;
 }
 
 static ringbuf_map_impl *get_ringbuf_impl_or_einval(int fd)
 {
-	if (auto ret = shm_holder.global_shared_memory.try_get_ringbuf_map_impl(
-		    fd);
-	    ret.has_value()) {
-		return *ret;
+	auto *ring = global_shm().try_get_ringbuf_map_impl(fd);
+	if (!ring) {
+		errno = EINVAL;
+		SPDLOG_ERROR("Expected fd {} to be ringbuf map fd ", fd);
 	}
-	errno = EINVAL;
-	SPDLOG_ERROR("Expected fd {} to be ringbuf map fd ", fd);
-	return nullptr;
+	return ring;
 }
 
 void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd)
 {
 	auto *impl = get_ringbuf_impl_or_einval(ringbuf_fd);
-	return impl ? static_cast<void *>(impl->consumer_pos.get()) : nullptr;
+	return impl ? impl->consumer_pos.get() : nullptr;
 }
 
 void *bpftime_get_ringbuf_producer_page(int ringbuf_fd)
 {
 	auto *impl = get_ringbuf_impl_or_einval(ringbuf_fd);
-	return impl ? static_cast<void *>(impl->producer_pos.get()) : nullptr;
+	return impl ? impl->producer_pos.get() : nullptr;
 }
 
 void *bpftime_ringbuf_reserve(int fd, uint64_t size)
@@ -329,13 +304,9 @@ void *bpftime_ringbuf_reserve(int fd, uint64_t size)
 uint64_t bpftime_ringbuf_query(int fd, uint64_t flags)
 {
 	// Called from a helper: no log line for a non-ringbuf fd.
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.is_ringbuf_map_fd(fd))
+	auto *r = global_shm().try_get_ringbuf_map_impl(fd);
+	if (!r)
 		return 0;
-	auto impl = shm.try_get_ringbuf_map_impl(fd);
-	if (!impl.has_value())
-		return 0;
-	auto *r = *impl;
 	return bpftime_rs_ringbuf_query(r->consumer_pos.get(),
 					r->producer_pos.get(), r->max_ent,
 					flags);
@@ -354,56 +325,35 @@ int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
 	return bpftime_add_software_perf_event_at(-1, cpu, sample_type, config);
 }
 
-int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
-				       int64_t config)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_software_perf_event(fd, cpu, sample_type, config);
-}
-
-int bpftime_configure_software_perf_event(int fd,
-					  uint64_t sample_period_or_freq,
-					  bool is_freq, int target_pid,
-					  bool initially_enabled)
-{
-	return shm_holder.global_shared_memory.configure_software_perf_event(
-		fd, sample_period_or_freq, is_freq, target_pid,
-		initially_enabled);
-}
-
-int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
-				     uint64_t offset, bool is_replace)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_uprobe_override(fd, pid, name, offset, is_replace);
-}
-
 int bpftime_is_software_perf_event(int fd)
 {
-	return shm_holder.global_shared_memory.is_software_perf_event_handler_fd(
-		fd);
+	return global_shm().software_event(fd) != nullptr;
 }
 
 void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 						 int *err_out)
 {
-	return shm_holder.global_shared_memory
-		.get_software_perf_event_raw_buffer(fd, expected_size, err_out)
-		.value_or(nullptr);
+	if (auto *event = global_shm().software_event(fd)) {
+		auto *sw = event->try_get_software_perf_data();
+		return sw ? sw->ensure_mmap_buffer(expected_size, err_out) :
+			    nullptr;
+	}
+	SPDLOG_ERROR("Expected {} to be a perf event fd", fd);
+	if (err_out)
+		*err_out = -EINVAL;
+	return nullptr;
 }
 
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 {
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.is_perf_event_handler_fd(fd)) {
+	if (auto *sw = global_shm().try_get_software_perf_data(fd)) {
+		SPDLOG_DEBUG("Perf out value to fd {}, sz {}", fd, sz);
+		return sw->output_data(buf, sz);
+	}
+	if (!global_shm().is_perf_event_handler_fd(fd)) {
 		SPDLOG_ERROR("Expected fd {} to be a perf event handler", fd);
 		errno = EINVAL;
 		return -1;
-	}
-	auto *sw = shm.try_get_software_perf_data(fd);
-	if (sw != nullptr) {
-		SPDLOG_DEBUG("Perf out value to fd {}, sz {}", fd, sz);
-		return sw->output_data(buf, sz);
 	}
 	SPDLOG_ERROR(
 		"Expected perf event handler {} to be a software perf event handler",
@@ -415,17 +365,15 @@ int bpftime_perf_event_output(int fd, const void *buf, size_t sz)
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 {
 	SPDLOG_DEBUG("Output data into shared perf event array fd {}", map_fd);
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.is_shared_perf_event_array_map_fd(map_fd)) {
+	auto *map_handler = global_shm().find_map_handler(
+		map_fd,
+		bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY);
+	if (!map_handler) {
 		SPDLOG_ERROR("Expected fd {} to be a shared perf event array",
 			     map_fd);
 		errno = EINVAL;
 		return -1;
 	}
-	auto *map_handler =
-		std::get_if<bpf_map_handler>(&shm.get_handler(map_fd));
-	if (map_handler == nullptr)
-		return -1;
 	// The concrete perf-event array lives in attach/kernel_user_map_impl;
 	// reach it only through the weak hook, never by naming its type.
 	long err = bpftime_kernel_user_perf_output(
@@ -439,20 +387,19 @@ int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz)
 
 int bpftime_is_prog_array(int fd)
 {
-	return shm_holder.global_shared_memory.is_prog_array_map_fd(fd);
+	return global_shm().find_map_handler(
+		       fd, bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY) != nullptr;
 }
-
-const uint64_t INVALID_MAP_PTR = ((uint64_t)0 - 1);
 
 extern "C" uint64_t map_ptr_by_fd(uint32_t fd)
 {
 	SPDLOG_DEBUG("Call map_ptr_by_fd with fd={}", fd);
-	if (!shm_holder.global_shared_memory.is_map_fd(fd)) {
+	if (!global_shm().is_map_fd(fd)) {
 		errno = ENOENT;
 		SPDLOG_ERROR("Expected fd {} to be a map fd (map_ptr_by_fd)",
 			     fd);
 		// Here we just ignore the wrong maps
-		return INVALID_MAP_PTR;
+		return UINT64_MAX;
 	}
 	// Use a convenient way to represent a pointer
 	return fd;
@@ -462,7 +409,7 @@ extern "C" uint64_t map_val(uint64_t map_ptr)
 {
 	SPDLOG_DEBUG("Call map_val with map_ptr={:x}", map_ptr);
 	int fd = (int)map_ptr;
-	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	auto *handler = global_shm().try_get_map_handler(fd);
 	if (handler == nullptr) {
 		SPDLOG_ERROR("Expected fd {} to be a map fd (map_val call)",
 			     fd);
@@ -482,12 +429,6 @@ extern "C" uint64_t map_val(uint64_t map_ptr)
 		return 0;
 	}
 	return (uint64_t)handler->map_lookup_elem(key);
-}
-
-int bpftime_add_custom_perf_event(int type, const char *attach_argument)
-{
-	return shm_holder.global_shared_memory.add_custom_perf_event(
-		type, attach_argument);
 }
 
 int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
