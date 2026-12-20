@@ -225,19 +225,26 @@ class bpf_map_handler {
 	// bpf_map_lookup_percpu_elem: the value of key on cpu in a
 	// PERCPU_ARRAY, PERCPU_HASH or LRU_PERCPU_HASH map; nullptr for any
 	// other map type, a missing key or cpu >= the number of CPUs.
-	const void *map_lookup_percpu_elem(const void *key,
-					   uint32_t cpu) const;
+	const void *map_lookup_percpu_elem(const void *key, uint32_t cpu) const;
 	// Mutations return zero on success or a negative error code.
 	long map_update_elem(const void *key, const void *value, uint64_t flags,
 			     bool from_syscall = false) const;
-	long map_delete_elem(const void *key, bool from_syscall = false) const;
+	long map_delete_elem(const void *key, bool from_syscall = false) const
+	{
+		return remove_elem(key, nullptr, false, from_syscall);
+	}
 	// A missing key starts iteration. -ENOENT marks the end.
 	int bpf_map_get_next_key(const void *key, void *next_key,
 				 bool from_syscall = false) const;
 	void map_free(managed_shared_memory &memory) const;
 	int map_init(managed_shared_memory &memory);
 	uint32_t get_userspace_value_size() const;
-	std::optional<array_map_impl *> try_get_array_map_impl() const;
+	std::optional<array_map_impl *> try_get_array_map_impl() const
+	{
+		if (type != bpf_map_type::BPF_MAP_TYPE_ARRAY)
+			return {};
+		return static_cast<array_map_impl *>(map_impl_ptr.get());
+	}
 	std::shared_ptr<hash_map_impl>
 	retain_hash_map(managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl>
@@ -270,36 +277,21 @@ class bpf_map_handler {
 		if (map_refcnt_ptr)
 			map_refcnt_ptr->fetch_add(1, std::memory_order_relaxed);
 	}
-
-	// Queue/stack map helper functions for push/pop/peek operations
 	long map_push_elem(const void *value, uint64_t flags,
 			   bool from_syscall = false) const;
-
-	long map_pop_elem(void *value, bool from_syscall = false) const;
-	// BPF_MAP_LOOKUP_AND_DELETE_ELEM: keyed for the hash/LRU/stack-trace
-	// backends, keyless pop for queue/stack, matching the kernel's map-type
-	// dispatch in kernel/bpf/syscall.c:map_lookup_and_delete_elem.
+	long map_pop_elem(void *value, bool from_syscall = false) const
+	{
+		return read_elem(value, true, from_syscall);
+	}
 	long map_lookup_and_delete_elem(const void *key, void *value,
-					 bool from_syscall = false) const;
-
-	long map_peek_elem(void *value, bool from_syscall = false) const;
-
-    private:
-	int id = 0;
-	mutable robust_shm_mutex map_lock;
-	// The underlying data structure of the map
-	mutable shm_offset_ptr<void> map_impl_ptr;
-	template <typename T>
-	std::shared_ptr<T> retain_impl(managed_shared_memory &memory,
-				       T *ptr) const;
-	mutable shm_offset_ptr<map_refcount_t> map_refcnt_ptr;
-	// Rust selects storage. The public type keeps its kernel ID.
-	bpf_map_type backend = bpf_map_type::BPF_MAP_TYPE_UNSPEC;
-	long remove_elem(const void *key, void *out, bool take,
-			 bool syscall) const;
-	long read_elem(void *value, bool pop, bool syscall) const;
-
-    public:
+					bool from_syscall = false) const
+	{
+		return remove_elem(key, value, true, from_syscall);
+	}
+	long map_peek_elem(void *value, bool from_syscall = false) const
+	{
+		return read_elem(value, false, from_syscall);
+	}
 	uint32_t get_key_size() const
 	{
 		return attr.key_size;
@@ -312,23 +304,35 @@ class bpf_map_handler {
 	{
 		return attr.max_ents;
 	}
-
 	// Raw SHM implementation for the GPU and kernel-user attach backends.
 	void *get_map_impl_raw() const noexcept
 	{
 		return map_impl_ptr.get();
 	}
-	// Attach the SHM-allocated GPU implementation built by the attach
-	// backend, giving it the same refcount as a built-in map.
 	void install_external_map_impl(void *raw,
 				       managed_shared_memory &memory) const;
 	const array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)
 			return nullptr;
-		return static_cast<const array_map_impl *>(
-			map_impl_ptr.get());
+		return static_cast<const array_map_impl *>(map_impl_ptr.get());
 	}
+
+    private:
+	int id = 0;
+	mutable robust_shm_mutex map_lock;
+	mutable shm_offset_ptr<void> map_impl_ptr;
+	template <typename T>
+	std::shared_ptr<T> retain_impl(managed_shared_memory &memory,
+				       T *ptr) const;
+	template <typename T, typename... Args>
+	int init_impl(managed_shared_memory &memory, Args &&...args);
+	mutable shm_offset_ptr<map_refcount_t> map_refcnt_ptr;
+	// Rust selects storage. The public type keeps its kernel ID.
+	bpf_map_type backend = bpf_map_type::BPF_MAP_TYPE_UNSPEC;
+	long remove_elem(const void *key, void *out, bool take,
+			 bool syscall) const;
+	long read_elem(void *value, bool pop, bool syscall) const;
 };
 
 } // namespace bpftime

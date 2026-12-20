@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! Resolve Linux map types to their backing storage before touching SHM.
+//! Resolve map families, access policy, and userspace sizing before touching SHM.
 #![forbid(unsafe_code)]
 use super::{array::stride, hash, lpm_trie};
 use crate::ffi::MapPlan;
-use crate::sys::{platform, E2BIG, EINVAL};
+use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 
 const HASH: i32 = 1;
 const ARRAY: i32 = 2;
@@ -21,11 +21,17 @@ const QUEUE: i32 = 22;
 const STACK: i32 = 23;
 const RINGBUF: i32 = 27;
 const BLOOM_FILTER: i32 = 30;
+// bpftime extension map-type offsets (bpftime_shm.hpp).
+const KERNEL_USER_ARRAY: i32 = 1002;
+const GPU_HASH: i32 = 1501;
+const MAP_TYPE_MAX: i32 = 2048;
 
 const NO_PREALLOC: u64 = 1;
 const NO_COMMON_LRU: u64 = 2;
 const NUMA: u64 = 4;
-const FD_ACCESS: u64 = 8 | 16;
+const RDONLY: u64 = 8;
+const WRONLY: u64 = 16;
+const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 
@@ -61,6 +67,7 @@ pub(crate) fn plan(
     };
     let empty = size == 0 || n == 0;
     plan.backend = match t {
+        t if !(0..MAP_TYPE_MAX).contains(&t) => -EOPNOTSUPP as i32,
         // The syscall path copies exactly one 32-bit inner map id.
         HASH_OF_MAPS | ARRAY_OF_MAPS if size != 4 => invalid,
         PROG_ARRAY | PERF_EVENT_ARRAY if key != 4 || size != 4 => invalid,
@@ -77,9 +84,7 @@ pub(crate) fn plan(
         LRU_PERCPU_HASH if bad_access(NO_PREALLOC | NO_COMMON_LRU | ZERO_SEED) => invalid,
         // Preserve hashtab.c error precedence and the kernel's internal ENOTSUPP.
         LRU_PERCPU_HASH if flags & NO_PREALLOC != 0 => -524,
-        LRU_PERCPU_HASH if flags & NO_COMMON_LRU != 0 => {
-            -if cfg!(target_os = "macos") { 45 } else { 95 }
-        }
+        LRU_PERCPU_HASH if flags & NO_COMMON_LRU != 0 => -ENOTSUP as i32,
         LRU_PERCPU_HASH if empty || key == 0 || flags & NUMA != 0 => invalid,
         LRU_PERCPU_HASH => {
             let width = stride(size);
@@ -106,7 +111,72 @@ pub(crate) fn plan(
         RINGBUF if !n.is_power_of_two() => invalid,
         STACK_TRACE if key != 4 || size % 8 != 0 || n == 0 => invalid,
         LPM_TRIE if lpm_trie::bpftime_runtime_rs_lpm_required_bytes(key, size, n) == 0 => invalid,
+        1001 | 1002 | 1004 | 1006 => KERNEL_USER_ARRAY,
+        1501..=1504 | 1512 | 1513 | 1527 => GPU_HASH,
         _ => t,
     };
     plan
+}
+
+/// Validate fd access flags and map-family compatibility for a map operation.
+/// op: 0=lookup, 1=update, 2=delete, 3=lookup_and_delete, 4=next_key, 5=push, 6=peek, 7=pop.
+pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out: bool) -> i32 {
+    let deny = match op {
+        0 | 4 | 6 => WRONLY,
+        1 | 2 | 5 => RDONLY,
+        3 | 7 => FD_ACCESS,
+        _ => return -EINVAL as i32,
+    };
+    if sys && flags & deny != 0 {
+        return -EPERM as i32;
+    }
+    match op {
+        1 | 2 if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => -EINVAL as i32,
+        3 if (backend == HASH && t != HASH_OF_MAPS) || backend == QUEUE => {
+            if out {
+                0
+            } else {
+                -EINVAL as i32
+            }
+        }
+        3 if backend != STACK_TRACE => -ENOTSUP as i32,
+        5 | 6 if backend == BLOOM_FILTER => 0,
+        5 | 6 | 7 if backend == QUEUE => {
+            if op == 5 || out {
+                0
+            } else {
+                -EINVAL as i32
+            }
+        }
+        5 | 6 | 7 => -ENOTSUP as i32,
+        _ => 0,
+    }
+}
+
+pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 {
+    match t {
+        PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u32).wrapping_mul(ncpu),
+        1502 | 1512 => size.wrapping_mul(gpu_threads as u32),
+        _ => size,
+    }
+}
+
+#[test]
+fn op_policy_and_value_sizing() {
+    assert_eq!(check_op(0, HASH, HASH, WRONLY, true, false), -EPERM as i32);
+    assert_eq!(
+        check_op(1, ARRAY_OF_MAPS, ARRAY, 0, false, true),
+        -EINVAL as i32
+    );
+    assert_eq!(
+        check_op(3, HASH_OF_MAPS, HASH, 0, true, true),
+        -ENOTSUP as i32
+    );
+    assert_eq!(check_op(3, HASH, HASH, 0, true, false), -EINVAL as i32);
+    assert_eq!(
+        check_op(7, BLOOM_FILTER, BLOOM_FILTER, 0, false, true),
+        -ENOTSUP as i32
+    );
+    assert_eq!(value_size(PERCPU_ARRAY, 5, 4, 0), 32);
+    assert_eq!(value_size(1502, 8, 0, 16), 128);
 }

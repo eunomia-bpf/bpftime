@@ -512,8 +512,6 @@ pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
     base: *mut u8,
     key: *const u8,
     next_key: *mut u8,
-    tmp: *mut u8,
-    tmp_cap: usize,
 ) -> i32 {
     let Some(this) = base.cast::<Map>().as_ref() else {
         return -EINVAL as i32;
@@ -521,10 +519,11 @@ pub(crate) unsafe fn bpftime_rs_hash_get_next_key(
     if next_key.is_null() {
         return -EINVAL as i32;
     }
+    let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
     let max = this.max_elements;
-    let out = if !tmp.is_null() && key_size <= tmp_cap {
-        tmp
+    let out = if key_size <= tmp.len() {
+        tmp.as_mut_ptr()
     } else {
         next_key
     };
