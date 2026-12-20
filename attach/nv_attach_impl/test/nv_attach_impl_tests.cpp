@@ -113,7 +113,7 @@ TEST_CASE("Probe kernels that no PTX pass modified are reported")
 	REQUIRE(find_unpatched_probe_kernels(entries, {}).size() == 3);
 }
 
-#ifdef ENABLE_BPFTIME_VERIFIER
+#ifdef ENABLE_EBPF_VERIFIER
 TEST_CASE("GPU verifier mode controls attach rejection",
 	  "[gpu][verifier]")
 {
