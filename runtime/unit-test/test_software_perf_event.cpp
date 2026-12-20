@@ -610,6 +610,20 @@ void run_sampler_ticks(bpftime::software_perf_event_sampler &sampler,
 		std::this_thread::sleep_for(cadence);
 	}
 }
+
+// Forks a child that blocks in pause(); the caller owns reaping it through
+// the shm guard's child hook or a local guard.
+pid_t fork_paused_child()
+{
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	return child;
+}
 } // namespace
 
 TEST_CASE("Collector resolves target thread TLS fsbase without LD_PRELOAD via tcbhead_t scan",
@@ -1204,13 +1218,7 @@ TEST_CASE("Default software perf sampler combines wall-clock sampling for blocke
 	  "[perf_event][software_perf_event]")
 {
 	scoped_perf_shm env("SoftwarePerfWallClockShm");
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		for (;;)
-			pause();
-		_exit(0);
-	}
+	pid_t child = fork_paused_child();
 	env.child = child;
 	std::this_thread::sleep_for(std::chrono::milliseconds(80));
 
@@ -1329,20 +1337,8 @@ TEST_CASE("Wall-clock per-target rates avoid oversampling the slow target",
 	// and a 20 Hz spec. The slow target must keep its own 1 s cadence
 	// instead of being sampled at the fast target's 20 Hz rate.
 	scoped_perf_shm env("SoftwarePerfWallMixedRateShm");
-	pid_t slow_pid = fork();
-	REQUIRE(slow_pid >= 0);
-	if (slow_pid == 0) {
-		for (;;)
-			pause();
-		_exit(0);
-	}
-	pid_t fast_pid = fork();
-	REQUIRE(fast_pid >= 0);
-	if (fast_pid == 0) {
-		for (;;)
-			pause();
-		_exit(0);
-	}
+	pid_t slow_pid = fork_paused_child();
+	pid_t fast_pid = fork_paused_child();
 	struct child_guard {
 		pid_t a, b;
 		~child_guard()

@@ -764,11 +764,10 @@ class software_perf_event_sampler {
 				if (pid <= 0 || pid == self_pid ||
 				    agent_pid_count >= MAX_WALL_TARGETS)
 					return;
-				for (size_t k = 0; k < agent_pid_count;
-				     ++k)
-					if (agent_pids[k] == pid)
-						return;
-				agent_pids[agent_pid_count++] = pid;
+				auto *end = agent_pids.begin() + agent_pid_count;
+				if (std::find(agent_pids.begin(), end, pid) ==
+				    end)
+					agent_pids[agent_pid_count++] = pid;
 			};
 			shm_holder.global_shared_memory
 				.iterate_all_pids_in_alive_agent_set(
@@ -792,6 +791,8 @@ class software_perf_event_sampler {
 				}
 			}
 			size_t next = 0;
+			auto *const agent_end =
+				agent_pids.begin() + agent_pid_count;
 			for (int pass = 0; pass < 2 && next < MAX_WALL_TARGETS;
 			     ++pass) {
 				for (const auto &c : candidates) {
@@ -804,14 +805,10 @@ class software_perf_event_sampler {
 					// Without an explicit target PID, only
 					// sample agent processes; never walk
 					// every host thread when none exist.
-					bool is_agent = false;
-					for (size_t k = 0; k < agent_pid_count;
-					     ++k) {
-						if (agent_pids[k] == c.pid) {
-							is_agent = true;
-							break;
-						}
-					}
+					const bool is_agent =
+						std::find(agent_pids.begin(),
+							  agent_end,
+							  c.pid) != agent_end;
 					if (spec.target_pid <= 0 &&
 					    (agent_pid_count == 0 || !is_agent))
 						continue;
