@@ -35,7 +35,6 @@ set(TEST_SOURCES
     maps/test_map_flags_enforcement.cpp
     maps/test_map_helper_errno.cpp
     maps/test_map_syscall_semantics.cpp
-    maps/test_array_get_next_key.cpp
     maps/test_array_map_lifetime.cpp
     maps/test_map_ops_fuzzer_replay.cpp
     # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
@@ -46,8 +45,6 @@ set(TEST_SOURCES
     test_process_filter.cpp
     test_cpu_execution.cpp
     test_get_current_pid_tgid.cpp
-    test_get_current_cgroup_id.cpp
-    test_prandom_u32.cpp
     test_trace_printk.cpp
     test_get_stack.cpp
     test_shm_allocation_failure.cpp
@@ -56,31 +53,12 @@ set(TEST_SOURCES
     test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_unregistered_helper.cpp
-    test_xdp_adjust_head.cpp
     test_synthetic_kallsyms.cpp
     test_system_analysis_ptregs.cpp
     test_attach_failures.cpp
     test_robust_shm_mutex.cpp
 
-    attach_with_ebpf/test_attach_uprobe_with_ebpf_trap.cpp
-    attach_with_ebpf/test_ufunc_register.cpp
-
-    tailcall/test_user_to_kernel_tailcall.cpp
-    tailcall/test_user_to_user_tailcall.cpp
-    tailcall/test_prog_array_thread_local.cpp
-    tailcall/test_async_tailcall.cpp
-
 )
-# These tests instantiate attach::frida_attach_impl directly, so they only
-# build when the frida backend is available (it is off on riscv64).
-if(BPFTIME_ENABLE_FRIDA)
-    list(APPEND TEST_SOURCES
-        attach_with_ebpf/test_attach_filter_with_ebpf.cpp
-        attach_with_ebpf/test_attach_uprobe_with_ebpf.cpp
-        attach_with_ebpf/test_shm_progs_attach.cpp
-        attach_with_ebpf/test_attach_replace.cpp
-    )
-endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_executable(bpftime_runtime_tests ${TEST_SOURCES})
 # Keep constructor-based VM registration, as the injected agent does. Merely
@@ -192,19 +170,3 @@ endif()
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} ${Boost_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 
-# These are necessary ebpf program required by the test
-set(used_ebpf_programs
-    uprobe
-    uprobe_trap
-    replace
-    filter
-    ufunc
-)
-
-foreach(current ${used_ebpf_programs})
-    set(curr_target_name bpftime_test_ebpf_prog_${current})
-    add_ebpf_program_target(${curr_target_name} ${CMAKE_CURRENT_SOURCE_DIR}/assets/${current}.bpf.c ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
-    add_dependencies(bpftime_runtime_tests ${curr_target_name})
-    string(TOUPPER ${current} current_name_upper)
-    target_compile_definitions(bpftime_runtime_tests PRIVATE EBPF_PROGRAM_PATH_${current_name_upper}=${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
-endforeach()

@@ -3,7 +3,7 @@
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include "helper.hpp"
+#include "attach_ebpf_helper.hpp"
 #include <memory>
 #include <cstdlib>
 #include <frida_uprobe.hpp>
