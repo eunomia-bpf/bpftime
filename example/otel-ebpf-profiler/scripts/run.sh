@@ -116,7 +116,7 @@ start_collector() {
 	local mode="$1" config="$2" log_dir="$3" pid i
 	BPFTIME_GO_SECCOMP=1 BPFTIME_GLOBAL_SHM_NAME="${SHM_NAME}" \
 	BPFTIME_SHM_MEMORY_MB="${BPFTIME_SHM_MEMORY_MB:-512}" BPFTIME_MAX_FD_COUNT=65536 \
-	BPFTIME_LOG_OUTPUT="${log_dir}/bpftime-collector.log" SPDLOG_LEVEL=info \
+	BPFTIME_LOG_OUTPUT="${log_dir}/bpftime-collector.log" SPDLOG_LEVEL=debug \
 	LD_LIBRARY_PATH="${LD_PATH}" LD_PRELOAD="${SERVER_SO}" \
 		"${COLLECTOR}" --feature-gates=+service.profilesSupport \
 			--set=receivers.profiling.no_kernel_version_check=true \
