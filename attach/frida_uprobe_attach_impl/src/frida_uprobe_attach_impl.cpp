@@ -153,6 +153,6 @@ void *frida_attach_impl::call_attach_specific_function(const std::string &name,
 bool frida_attach_impl::is_module_mapped(const char *module_name) const
 {
 	// Linux uses the Frida-free dl_iterate_phdr()/maps lookup, Darwin the
-	// gum/dyld definition from frida_attach_utils.cpp.
+	// gum/dyld definition from frida_attach_utils.c.
 	return bpftime::attach::is_module_mapped(module_name);
 }
