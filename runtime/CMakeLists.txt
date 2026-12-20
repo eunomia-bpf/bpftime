@@ -118,22 +118,14 @@ else()
   set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
 endif()
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
+file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
 add_custom_command(
   OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
   COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
           ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
-  DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
-          ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/ffi.rs
-          ${RUST_RS_DIR}/src/shm/mod.rs ${RUST_RS_DIR}/src/shm/atomic.rs
-          ${RUST_RS_DIR}/src/shm/handler_manager.rs
-          ${RUST_RS_DIR}/src/map/mod.rs ${RUST_RS_DIR}/src/map/array.rs
-          ${RUST_RS_DIR}/src/map/hash.rs ${RUST_RS_DIR}/src/map/lpm_trie.rs
-          ${RUST_RS_DIR}/src/map/queue.rs ${RUST_RS_DIR}/src/map/bloom_filter.rs
-          ${RUST_RS_DIR}/src/map/stack_trace.rs ${RUST_RS_DIR}/src/map/ringbuf.rs
-          ${RUST_RS_DIR}/src/map/perf.rs
-          ${RUST_RS_DIR}/src/prog/mod.rs ${RUST_RS_DIR}/src/prog/helpers.rs
+  DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})

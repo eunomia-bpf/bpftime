@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
+
+  > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小
+  >
+  > runtime/build.rs 目前只扫了一层 src/*.rs。对外暴露只能暴露高层次的 api，包括控制的 bpf call，以及允许动态注册 map / helper 的机制。map 细节没必要暴露，你觉得呢
+  >
+  > 对的。
+
+  - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `queue`, `bloom_filter`, `stack_trace`, `ringbuf`, `perf`), and `prog/`; new structures go in their family module.
+  - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
+  - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
+
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
   > 立刻马上删掉 cpp runtime里面的东西
@@ -29,17 +41,6 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Build-generated C header, nothing checked in**: `runtime/build.rs` already scans `#[no_mangle] pub extern "C" fn` signatures; the five new prototypes are emitted into `${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_runtime_rs.h` automatically, so no hand-written ABI header is added to git and it cannot drift.
   - **Native no_std/panic gates, no scanner**: the module uses only `core::sync::atomic`, rejects every out-of-range fd with a Linux `errno`, and never indexes or unwraps on the shared-memory region, so no path can panic; the existing `panic = "abort"` profile plus the crate `#[panic_handler]` keep the link-time zero-panic guard and no `std`/`alloc`/external crate enters the static archive (verified offline on `x86_64` and `aarch64-unknown-linux-gnu`).
   - **Relocatable shared-memory layout and ABI guard**: the Rust region is referenced only through a boost `offset_ptr<uint8_t>` allocated from the segment manager (no raw pointer in shared memory); `shm_abi_version` gains one extra marker so a segment written by the previous layout fails `abi_valid()` and fails open instead of being reinterpreted. The architecture-neutral 6144-slot/2 MiB footprint `static_assert` and every existing invariant/ABI comment are retained.
-- **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
-
-  > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小
-  >
-  > runtime/build.rs 目前只扫了一层 src/*.rs。对外暴露只能暴露高层次的 api，包括控制的 bpf call，以及允许动态注册 map / helper 的机制。map 细节没必要暴露，你觉得呢
-  >
-  > 对的。
-
-  - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `queue`, `bloom_filter`, `stack_trace`, `ringbuf`, `perf`), and `prog/`; new structures go in their family module.
-  - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
-  - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
 
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 
