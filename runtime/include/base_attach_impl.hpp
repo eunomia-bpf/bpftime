@@ -20,18 +20,11 @@ class bpftime_helper_fn {
 	constexpr bpftime_helper_fn() noexcept = default;
 	template <typename R, typename... Args>
 	constexpr bpftime_helper_fn(R (*f)(Args...) noexcept) noexcept
-		: raw(reinterpret_cast<void *>(f))
-	{
-	}
+		: raw(reinterpret_cast<void *>(f)) {}
 	template <typename R, typename... Args>
 	constexpr bpftime_helper_fn(R (*f)(Args..., ...) noexcept) noexcept
-		: raw(reinterpret_cast<void *>(f))
-	{
-	}
-	constexpr operator void *() const noexcept
-	{
-		return raw;
-	}
+		: raw(reinterpret_cast<void *>(f)) {}
+	constexpr operator void *() const noexcept { return raw; }
 	constexpr bool
 	operator==(const bpftime_helper_fn &) const noexcept = default;
 };

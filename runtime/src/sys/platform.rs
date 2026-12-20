@@ -42,7 +42,7 @@ pub(crate) struct Tls {
     pub hits: Cell<[u8; TC_HITS]>,
     pub dirty: Cell<bool>,
     init: Cell<bool>,
-    pub entry: Cell<(u64, usize)>,
+    pub entry: Cell<(u64, usize, *const c_void)>,
     pub tail: Cell<(bool, u64)>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);

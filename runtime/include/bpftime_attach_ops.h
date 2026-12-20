@@ -18,15 +18,15 @@ typedef struct bpftime_attach_ctx bpftime_attach_ctx;
 #endif
 
 typedef int (*bpftime_attach_run_fn)(void *ctx, void *memory, size_t size,
-				     uint64_t *result);
+				     uint64_t *result) BPFTIME_ATTACH_NOEXCEPT;
 
 // Helpers use the five-register BPF calling convention and must not unwind.
 typedef uint64_t (*bpftime_attach_helper_fn)(uint64_t, uint64_t, uint64_t,
 					     uint64_t,
 					     uint64_t) BPFTIME_ATTACH_NOEXCEPT;
-typedef int (*bpftime_helper_register_fn)(void *reg_ctx, unsigned index,
-					  const char *name,
-					  bpftime_attach_helper_fn fn);
+typedef int (*bpftime_helper_register_fn)(
+	void *reg_ctx, unsigned index, const char *name,
+	bpftime_attach_helper_fn fn) BPFTIME_ATTACH_NOEXCEPT;
 
 // The backend borrows the callback context and event data until successful
 // detach. Return a nonnegative local id on attach. A failed attach must
@@ -36,8 +36,9 @@ struct bpftime_attach_ops {
 						bpftime_attach_run_fn run,
 						void *ctx, const void *data,
 						int type);
-	// Success revokes callback entry, including callers racing to enter
-	// run. Return a negative error if the source cannot quiesce yet.
+	// The backend owns callback quiescence. Success means no callback
+	// is running or can enter, including racing callers. Return -EBUSY
+	// while active. On any error the runtime retains the link for retry.
 	int (*detach_by_id)(void *self, int id);
 	// Parse once per event. On success the runtime owns data until reset.
 	int (*parse_private_data)(void *self, const char *arg, void **data);
@@ -59,9 +60,9 @@ struct bpftime_attach_ops {
 	int (*generate_stack)(void *self, uint64_t *frames, size_t max_frames);
 };
 
-bpftime_attach_ctx *bpftime_attach_ctx_create(void);
+bpftime_attach_ctx *bpftime_attach_ctx_create(void) BPFTIME_ATTACH_NOEXCEPT;
 // If detaching fails, return the error and leave the context live for retry.
-int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx);
+int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx) BPFTIME_ATTACH_NOEXCEPT;
 // Register before initialization. The context copies ops and types and
 // owns self on success. Multiple types share one destroy call. Registration
 // is atomic across all types. Duplicate types or owners return -EEXIST,
@@ -72,14 +73,17 @@ int bpftime_attach_ctx_register_ops(bpftime_attach_ctx *ctx, const int *types,
 				    const struct bpftime_attach_ops *ops,
 				    void *self) BPFTIME_ATTACH_NOEXCEPT;
 // Use the global shared-memory handlers and runtime configuration.
-int bpftime_attach_ctx_init_from_handlers(bpftime_attach_ctx *ctx,
-					  int *failed_count);
-int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx);
+int bpftime_attach_ctx_init_from_handlers(
+	bpftime_attach_ctx *ctx, int *failed_count) BPFTIME_ATTACH_NOEXCEPT;
+int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx)
+	BPFTIME_ATTACH_NOEXCEPT;
 // Detach keeps programs and event data. Destroy-all also releases them,
 // retaining registered backends for the next session. An active callback
 // returns -EBUSY from detach/reset/destroy. Retry after the callback exits.
-int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx);
-int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx);
+int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx)
+	BPFTIME_ATTACH_NOEXCEPT;
+int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx)
+	BPFTIME_ATTACH_NOEXCEPT;
 
 #ifdef __cplusplus
 }

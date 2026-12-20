@@ -23,7 +23,7 @@ impl crate::ffi::ProgState {
 
 // Only the outermost invocation may offload or release the shared vCPU.
 pub fn execute(
-    context: (u64, usize),
+    context: (u64, usize, *const core::ffi::c_void),
     flags: u8,
     offload: impl FnOnce() -> bool,
     run: impl FnOnce(&mut u64) -> i32,

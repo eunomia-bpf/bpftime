@@ -102,37 +102,33 @@ int bpf_attach_ctx::register_attach_impl(std::initializer_list<int> &&types,
 	return add_backend(types, std::move(backend));
 }
 
-int bpf_attach_ctx::Link::run(void *ctx, void *mem, size_t size, uint64_t *ret)
+int bpf_attach_ctx::Link::run(void *ctx, void *mem, size_t size,
+			      uint64_t *ret) noexcept
 {
-	auto &link = *static_cast<Link *>(ctx);
-	auto count = link.active.load(std::memory_order_relaxed);
-	do {
-		if (count & closing)
-			return -EBUSY;
-	} while (!link.active.compare_exchange_weak(count, count + 1,
-						    std::memory_order_acquire,
-						    std::memory_order_relaxed));
+	auto *link = static_cast<const Link *>(ctx);
+	return link->prog->exec_with_link(mem, size, ret, link);
+}
 
+int bpf_attach_ctx::Link::run_signal(void *ctx, void *mem, size_t size,
+				     uint64_t *ret) noexcept
+{
 	auto *signal = attach::current_signal_callback;
-	auto &cookie = signal ? signal->cookie : current_thread_bpf_cookie;
-	auto saved = std::exchange(cookie, link.cookie);
-	auto *previous = std::exchange(current_backend, link.backend);
-	int rc = link.prog->bpftime_prog_exec(mem, size, ret);
-	current_backend = previous;
-	cookie = saved;
-	if (link.active.fetch_sub(1, std::memory_order_release) ==
-	    (closing | 1))
-		link.active.notify_all();
+	if (!signal)
+		return -EINVAL;
+	auto *link = static_cast<const Link *>(ctx);
+	auto saved = std::exchange(signal->cookie, link->cookie);
+	int rc = run(ctx, mem, size, ret);
+	signal->cookie = saved;
 	return rc;
 }
 } // namespace bpftime
 
-bpftime_attach_ctx *bpftime_attach_ctx_create(void)
+bpftime_attach_ctx *bpftime_attach_ctx_create(void) noexcept
 {
 	return new (std::nothrow) bpftime_attach_ctx;
 }
 
-int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx)
+int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx) noexcept
 {
 	if (!ctx)
 		return 0;
@@ -154,7 +150,7 @@ int bpftime_attach_ctx_register_ops(bpftime_attach_ctx *ctx, const int *types,
 }
 
 int bpftime_attach_ctx_init_from_handlers(bpftime_attach_ctx *ctx,
-					  int *failed_count)
+					  int *failed_count) noexcept
 {
 	if (!ctx || !bpftime_global_shm_is_initialized()) {
 		if (failed_count)
@@ -165,7 +161,7 @@ int bpftime_attach_ctx_init_from_handlers(bpftime_attach_ctx *ctx,
 		bpftime::bpftime_get_runtime_config(), failed_count);
 }
 
-int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx)
+int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx) noexcept
 {
 	if (!ctx || !bpftime_global_shm_is_initialized())
 		return ctx ? -ENOENT : -EINVAL;
@@ -173,12 +169,12 @@ int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx)
 		bpftime::bpftime_get_runtime_config());
 }
 
-int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx)
+int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx) noexcept
 {
 	return ctx ? ctx->destroy_all_attach_links() : -EINVAL;
 }
 
-int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx)
+int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx) noexcept
 {
 	return ctx ? ctx->destroy_all() : -EINVAL;
 }

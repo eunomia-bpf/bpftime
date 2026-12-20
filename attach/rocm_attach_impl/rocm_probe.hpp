@@ -6,11 +6,21 @@
 #include <string>
 #include <vector>
 #include <functional>
-#include "rocm_attach_private_data.hpp"
+#include "base_attach_impl.hpp"
 #include <ebpf_inst.h>
 namespace bpftime::attach
 {
 inline constexpr unsigned rocm_test_println_id = 506;
+struct rocm_map_binding {
+	int fd;
+	MapBasicInfo info{};
+	void *segment_base;
+	size_t segment_size;
+	// Captures a retained map implementation, not a reusable fd. Lookup
+	// returns its host address; the channel translates it for the GPU.
+	std::function<uint64_t(unsigned, uint32_t, const void *, uint64_t)>
+		invoke;
+};
 struct rocm_probe {
 	int id;
 	std::string kernel;
@@ -25,7 +35,7 @@ struct rocm_probe_snapshot {
 };
 rocm_probe_snapshot snapshot_rocm_probes();
 bool has_rocm_probes() noexcept;
-std::optional<std::string>
-compile_rocm_ebpf(const std::vector<ebpf_inst> &, const std::string &entry,
-		  const std::vector<rocm_map_binding> &maps = {});
+std::optional<std::string> compile_rocm_ebpf(
+	const std::vector<ebpf_inst> &, const std::string &entry,
+	const std::vector<rocm_map_binding> &maps = {});
 } // namespace bpftime::attach
