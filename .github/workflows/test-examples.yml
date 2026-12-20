@@ -101,7 +101,6 @@ jobs:
       image: "manjusakalza/bpftime-base-image:${{matrix.container.image}}"
       options: --privileged
     steps:
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |

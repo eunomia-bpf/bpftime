@@ -65,7 +65,6 @@ jobs:
       options: --privileged -v /sys/kernel/debug/:/sys/kernel/debug:rw -v /sys/kernel/tracing:/sys/kernel/tracing:rw
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -93,6 +92,7 @@ jobs:
         run: |
           dnf install -y lcov curl
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Build for frida uprobe attach tests
         run: |
           cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range

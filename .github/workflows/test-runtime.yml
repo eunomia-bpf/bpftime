@@ -98,7 +98,6 @@ jobs:
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -174,6 +173,7 @@ jobs:
         run: |
           dnf install -y lcov openssl-devel curl
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |

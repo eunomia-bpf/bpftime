@@ -88,7 +88,6 @@ jobs:
         with:
           variant: ubuntu-2204
 
-      - uses: dtolnay/rust-toolchain@stable
       - name: System setup for build
         shell: bash
         run: |
@@ -97,6 +96,7 @@ jobs:
           apt-get install -y --no-install-recommends libelf-dev libssl-dev curl ca-certificates
           mkdir -p logs build
       - uses: dtolnay/rust-toolchain@stable
+
       - name: Build bpftime (default, SPDLOG_LEVEL_INFO via RelWithDebInfo)
         shell: bash
         run: |

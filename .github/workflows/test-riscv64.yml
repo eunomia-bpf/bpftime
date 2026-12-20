@@ -89,10 +89,6 @@ jobs:
         with:
           variant: riscv64
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: riscv64gc-unknown-linux-gnu
-
       - name: Install cross toolchain and qemu-user
         run: |
           sudo apt-get update
