@@ -18,10 +18,10 @@ operates on these flat regions without `alloc` or external dependencies.
 The POSIX segment has a versioned header and 16 named roots with names up
 to 63 bytes. Map payloads and arrays are anonymous. Only the exclusive
 creator sizes the object. Every opener checks its size before mapping and
-rejects an incomplete or incompatible header. Allocation and root publication
-use bounded attempts on one recovering mutex. Clients read published offsets
-without taking that lock. Callers must quiesce readers before destroying a
-root and must never truncate a live mapping.
+rejects an incomplete or incompatible header. During setup, allocation, release
+and root publication wait on one mutex with dead-owner recovery on Linux.
+Clients read published offsets without taking that lock. Callers must quiesce
+readers before destroying a root and must never truncate a live mapping.
 Use matching builds and a fresh SHM segment when layouts change; never
 reinterpret an incompatible segment.
 
