@@ -9,7 +9,8 @@ endif()
 # of the Rust panic handler or compiler builtins.
 set(vm_object ${CMAKE_CURRENT_BINARY_DIR}/vm.o)
 add_library(bpftime_vm STATIC ${vm_object})
-set_target_properties(bpftime_vm PROPERTIES LINKER_LANGUAGE C)
+set_target_properties(bpftime_vm PROPERTIES LINKER_LANGUAGE C
+  ADDITIONAL_CLEAN_FILES "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
 target_include_directories(bpftime_vm PUBLIC include)
 target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat)
 foreach(backend IN ITEMS ubpf llvm)
