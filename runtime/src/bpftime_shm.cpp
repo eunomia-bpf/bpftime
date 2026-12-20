@@ -73,6 +73,23 @@ bpftime_gpu_poll_ringbuf(int, void *, void (*)(const void *, uint64_t, void *))
 	return -ENOTSUP;
 }
 
+extern "C" void *bpftime_kernel_user_alloc_bytes(managed_shared_memory &mem,
+						 size_t size) noexcept
+{
+	try {
+		return mem.get_segment_manager()->allocate_aligned(
+			size, alignof(max_align_t), std::nothrow);
+	} catch (...) {
+		return nullptr;
+	}
+}
+
+extern "C" void bpftime_kernel_user_free_bytes(managed_shared_memory &mem,
+					       void *ptr) noexcept
+{
+	mem.deallocate(ptr);
+}
+
 static bpftime_shm &global_shm() noexcept
 {
 	return shm_holder.global_shared_memory;

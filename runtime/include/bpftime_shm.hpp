@@ -31,8 +31,6 @@ enum class bpf_event_type {
 	BPF_TYPE_UREPLACE = 1009,
 };
 
-#define KERNEL_USER_MAP_OFFSET 1000
-
 const int GPU_MAP_OFFSET = 1500;
 
 // Keep the kernel IDs explicit so gaps in the supported types stay reserved.
@@ -132,6 +130,7 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 // win, and a libbpf-free or macOS build keeps the fallbacks with no extra
 // dependency, so libruntime.a never names a libbpf symbol.
 
+extern "C" {
 // Construct a kernel-user map of attr.type in the caller-provided shared
 // segment for handler slot id. Returns the SHM-resident implementation, or
 // nullptr with a negative errno in *err_out. The runtime publishes the pointer
@@ -162,6 +161,7 @@ long bpftime_kernel_prog_test_run(int prog_fd, const void *ctx_in,
 bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 					long *tpbase_offset, long *pid_offset,
 					long *tgid_offset) noexcept;
+}
 
 } // namespace bpftime
 

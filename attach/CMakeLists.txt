@@ -43,7 +43,6 @@ if(NOT MSVC)
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
       bpftime_perf_event_attach_impl
-      # Kernel-user map construction catches allocation failures.
       bpftime_syscall_trace_attach_impl
       bpftime_text_segment_transformer
       bpftime_nv_attach_impl

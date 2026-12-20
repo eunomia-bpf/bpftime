@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 struct ebpf_inst;
+enum { DEFAULT_MAX_FD_COUNT = 1024 * 6 };
 
 #ifdef __cplusplus
 #define BPFTIME_SHM_INIT(v) = v
@@ -25,6 +26,8 @@ enum shm_open_type {
 	SHM_CREATE_OR_OPEN,
 	SHM_CREATE_ONLY,
 };
+
+#define KERNEL_USER_MAP_OFFSET 1000
 
 struct bpf_map_attr {
 	int type BPFTIME_SHM_INIT(0);

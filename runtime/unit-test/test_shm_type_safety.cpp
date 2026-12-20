@@ -6,8 +6,7 @@
 #include "unit-test/common_def.hpp"
 #include "bpftime_shm.hpp"
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-#include "bpf_map/shared/kernel_user_map.hpp"
-#include "bpf_map/shared/perf_event_array_kernel_user.hpp"
+#include "kernel_user_map.h"
 #endif
 #include <bpftime_runtime_rs.h>
 #include <handler/map_handler.hpp>
@@ -65,10 +64,8 @@ struct nested_stl_bad {
 };
 
 static_assert(shm_safe_type<int>);
-static_assert(shm_safe_type<shm_map_slot>);
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-static_assert(shm_safe_type<kernel_user_map_impl>);
-static_assert(shm_safe_type<perf_event_array_kernel_user_impl>);
+static_assert(shm_safe_type<kernel_user_map>);
 #endif
 static_assert(shm_safe_type<pod_shm_entry>);
 static_assert(shm_safe_type<uint64_t[8]>);
@@ -252,107 +249,98 @@ TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace
 	seg.destroy_ptr(st);
 }
 
-TEST_CASE("process_local_slot_table direct-indexes slots with rollback and eviction",
-	  "[shm_safe]")
-{
-	static process_local_slot_table<int, 16> tbl{};
-	int pfd[2] = { -1, -1 };
-	REQUIRE(pipe(pfd) == 0);
-	constexpr shm_map_slot s1 = 3;
-	constexpr shm_map_slot s2 = 7;
-	constexpr uint32_t id1 = 1001, id2 = 1002, id3 = 1003;
-	int calls = 0, err = 0;
-	int *e1 = tbl.get_or_init(s1, id1, [&](int &o) noexcept {
-		++calls;
-		o = pfd[0];
-		return 0;
-	});
-	REQUIRE((e1 && *e1 == pfd[0]));
-	REQUIRE(tbl.get_or_init(s1, id1, [&](int &) noexcept {
-		++calls;
-		return 0;
-	}) == e1);
-	REQUIRE(calls == 1);
-	int *e2 = tbl.get_or_init(s2, id2, [](int &o) noexcept { o = 77; return 0; });
-	REQUIRE((e2 && *e2 == 77 && tbl.find(s1, id1) == e1));
-
-	// A failed initializer rolls the slot back to empty, and the same
-	// slot can be initialized again afterwards.
-	constexpr shm_map_slot s3 = 11;
-	REQUIRE(tbl.get_or_init(s3, id3, [](int &) noexcept { return -ENOENT; },
-				&err) == nullptr);
-	REQUIRE(err == -ENOENT);
-	REQUIRE(tbl.get_or_init(s3, id3, [](int &o) noexcept { o = 88; return 0; }) != nullptr);
-
-	// Slots outside the fixed capacity fail without touching the table.
-	REQUIRE(tbl.get_or_init(16, id1, [](int &) noexcept { return 0; },
-				&err) == nullptr);
-	REQUIRE(tbl.find(16, id1) == nullptr);
-
-	tbl.evict(s1, [](int &fd) noexcept { close(fd); fd = -1; });
-	errno = 0;
-	REQUIRE((fcntl(pfd[0], F_GETFD) == -1 && errno == EBADF));
-	REQUIRE((tbl.find(s1, id1) == nullptr && tbl.find(s2, id2) == e2));
-	tbl.evict(s2, [](int &) noexcept {});
-	tbl.evict(s3, [](int &) noexcept {});
-	close(pfd[1]);
-}
-
-TEST_CASE("process_local_slot_table rejects a recycled slot with a stale identity",
-	  "[shm_safe]")
-{
-	static process_local_slot_table<int, 8> tbl{};
-	constexpr shm_map_slot slot = 4;
-	constexpr uint32_t map_a = 11, map_b = 22;
-	// Slot N was populated for map A and never evicted in this process,
-	// then the handler slot was recycled for a different map B.
-	int *a = tbl.get_or_init(slot, map_a,
-				 [](int &o) noexcept { o = 5; return 0; });
-	int err = 0;
-	REQUIRE(a != nullptr);
-	REQUIRE(tbl.find(slot, map_b) == nullptr);
-	REQUIRE(tbl.get_or_init(slot, map_b,
-				[](int &o) noexcept { o = 6; return 0; },
-				&err) == nullptr);
-	REQUIRE(err == -ESTALE);
-	REQUIRE(tbl.find(slot, map_a) == a);
-}
-
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
+TEST_CASE(
+	"kernel map slots roll back failed initialization and close on eviction",
+	"[shm_safe]")
+{
+	kernel_map_slot slots[2]{};
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	REQUIRE(claim_slot(&slots[0], 1) == 1);
+	REQUIRE(claim_slot(&slots[0], 1) == -EBUSY);
+	REQUIRE(publish_slot(&slots[0], pfd[0]) == pfd[0]);
+	REQUIRE(claim_slot(&slots[0], 1) == 0);
+	REQUIRE(slots[0].fd == pfd[0]);
+	REQUIRE(claim_slot(&slots[1], 2) == 1);
+	REQUIRE(publish_slot(&slots[1], -ENOENT) == -ENOENT);
+	REQUIRE(claim_slot(&slots[1], 2) == 1);
+	publish_slot(&slots[1], pfd[1]);
+	REQUIRE(take_slot(&slots[0]));
+	close_slot(&slots[0]);
+	REQUIRE((fcntl(pfd[0], F_GETFD) == -1 && errno == EBADF));
+	REQUIRE_FALSE(take_slot(&slots[0]));
+	REQUIRE(claim_slot(&slots[1], 2) == 0);
+	REQUIRE(take_slot(&slots[1]));
+	close_slot(&slots[1]);
+}
+
+TEST_CASE("kernel map slot rejects a recycled slot with a stale identity",
+	  "[shm_safe]")
+{
+	kernel_map_slot slot{};
+	REQUIRE(claim_slot(&slot, 11) == 1);
+	publish_slot(&slot, 5);
+	REQUIRE(claim_slot(&slot, 22) == -ESTALE);
+	REQUIRE(claim_slot(&slot, 11) == 0);
+	REQUIRE(slot.fd == 5);
+}
+
 TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 {
 	const std::string name = "bpftime_test_ku_" + std::to_string(getpid());
 	shm_remove cleaner{ name };
+	constexpr int array =
+		(int)bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY;
+	constexpr int hash =
+		(int)bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH;
 	uint32_t k = 2;
 	uint64_t v = 0xdeadbeefcafebabeULL;
+	using ref = shm_offset_ptr<void>;
 	{
-		managed_shared_memory creator(create_only, name.c_str(), 1 << 20);
-		auto *arr = shm_construct<kernel_user_map_impl>(
-			creator, "arr", shm_init_ctx(creator), shm_map_slot{ 1 },
-			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY, -1, 8u,
-			4u);
-		REQUIRE(arr->elem_update(&k, &v, 0) == 0);
-		shm_construct<kernel_user_map_impl>(
-			creator, "arr_bad", shm_init_ctx(creator),
-			shm_map_slot{ 2 },
-			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY,
-			0x7fffffff, 8u, 4u);
-		shm_construct<kernel_user_map_impl>(
-			creator, "hash_bad", shm_init_ctx(creator),
-			shm_map_slot{ 3 },
-			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH,
-			0x7fffffff, 0u, 0u);
+		managed_shared_memory creator(create_only, name.c_str(),
+					      1 << 20);
+		auto make = [&](const char *label, int id, int type,
+				uint32_t kernel_id) {
+			bpf_map_attr attr{ .type = type,
+					   .value_size = 8,
+					   .max_ents = 4,
+					   .kernel_bpf_map_id = kernel_id };
+			void *map = bpftime_kernel_user_map_alloc(
+				id, label, attr, creator, nullptr);
+			REQUIRE(map);
+			if (label)
+				shm_construct<ref>(creator, label, map);
+			return map;
+		};
+		auto *arr = make("arr", 1, array, 0);
+		REQUIRE(bpftime_kernel_user_map_update(array, arr, &k, &v, 0) ==
+			0);
+		make("arr_bad", 2, array, INT32_MAX);
+		make("hash_bad", 3, hash, INT32_MAX);
+		auto *invalid =
+			make(nullptr, DEFAULT_MAX_FD_COUNT, hash, INT32_MAX);
+		REQUIRE(bpftime_kernel_user_map_delete(hash, invalid, &k) ==
+			-ENOSPC);
+		bpftime_kernel_user_map_free(hash, invalid, creator);
 	}
 	managed_shared_memory peer(open_only, name.c_str());
-	auto *arr = peer.find<kernel_user_map_impl>("arr").first;
-	auto *bad_arr = peer.find<kernel_user_map_impl>("arr_bad").first;
-	auto *bad_hash = peer.find<kernel_user_map_impl>("hash_bad").first;
-	REQUIRE((arr && *static_cast<uint64_t *>(arr->elem_lookup(&k)) == v));
-	REQUIRE(bad_arr->elem_lookup(&k) == nullptr);
-	const long rc = bad_hash->elem_delete(&k);
-	REQUIRE((rc < 0 && bad_hash->map_get_next_key(nullptr, &k) == rc));
-	peer.destroy_ptr(bad_hash);
-	peer.destroy_ptr(bad_arr);
-	peer.destroy_ptr(arr);
+	auto find = [&](const char *label) {
+		auto *ptr = peer.find<ref>(label).first;
+		REQUIRE(ptr);
+		return ptr->get();
+	};
+	auto *arr = find("arr"), *bad_arr = find("arr_bad"),
+	     *bad_hash = find("hash_bad");
+	auto *value = static_cast<uint64_t *>(
+		bpftime_kernel_user_map_lookup(array, arr, &k));
+	REQUIRE((value && *value == v));
+	REQUIRE(bpftime_kernel_user_map_lookup(array, bad_arr, &k) == nullptr);
+	const long rc = bpftime_kernel_user_map_delete(hash, bad_hash, &k);
+	REQUIRE((rc < 0 && bpftime_kernel_user_map_next_key(
+				   hash, bad_hash, nullptr, &k) == rc));
+	bpftime_kernel_user_map_free(hash, bad_hash, peer);
+	bpftime_kernel_user_map_free(array, bad_arr, peer);
+	bpftime_kernel_user_map_free(array, arr, peer);
 }
 #endif

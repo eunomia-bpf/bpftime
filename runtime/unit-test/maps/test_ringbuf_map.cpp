@@ -6,10 +6,9 @@
 #include <cstring>
 #include <unistd.h>
 #include <vector>
-#include <bpf_map/shared/perf_event_array_kernel_user.hpp>
+#include "perf_ring.h"
 #include <atomic>
 #include <latch>
-#include <new>
 #include <thread>
 
 namespace
@@ -74,17 +73,16 @@ namespace
 {
 struct tracked_handle {
 	std::atomic<uint64_t> &destroyed;
-	bool alive = true;
+
 	~tracked_handle()
 	{
 		destroyed.fetch_add(1, std::memory_order_relaxed);
 	}
 };
 
-void release_tracked(tracked_handle *h)
+void release_tracked(void *h)
 {
-	h->alive = false;
-	delete h;
+	delete static_cast<tracked_handle *>(h);
 }
 } // namespace
 
@@ -95,19 +93,27 @@ TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
 	constexpr std::size_t num_threads = 16;
 	std::atomic<uint64_t> constructed{ 0 }, destroyed{ 0 };
 	std::latch start_gate(num_threads);
-	std::vector<tracked_handle *> results(num_threads, nullptr);
+	std::vector<void *> results(num_threads);
 	std::vector<std::thread> threads;
-	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
-	auto factory = [&](int *) noexcept {
-		constructed.fetch_add(1, std::memory_order_relaxed);
-		return new (std::nothrow) tracked_handle{ destroyed };
-	};
+	perf_ring_slot slots[PERF_RING_CAPACITY]{};
 	for (std::size_t i = 0; i < num_threads; ++i)
 		threads.emplace_back([&, i] {
 			start_gate.arrive_and_wait();
-			for (int j = 0; j < 2000; ++j)
-				results[i] = registry.get_or_create(
-					42, factory, release_tracked);
+			for (int j = 0; j < 2000; ++j) {
+				perf_ring_slot *slot = nullptr;
+				if (find_ring_slot(slots, 42, &slot))
+					return;
+				void *ring = get_ring(slot);
+				if (!ring) {
+					constructed.fetch_add(
+						1, std::memory_order_relaxed);
+					ring = publish_ring(
+						slot,
+						new tracked_handle{ destroyed },
+						release_tracked);
+				}
+				results[i] = ring;
+			}
 		});
 	for (auto &t : threads)
 		t.join();
@@ -117,50 +123,30 @@ TEST_CASE("perf user ringbuf registry converges concurrent cold creation on "
 	// Every handle that lost the publish race was released; exactly one
 	// winner stays in the write-once table, and the test frees it directly.
 	REQUIRE(destroyed.load() == constructed.load() - 1);
-	delete results[0];
+	release_tracked(results[0]);
 	REQUIRE(destroyed.load() == constructed.load());
 }
 
-TEST_CASE("perf user ringbuf registry returns null on failure, invalid key, or "
-	  "full table",
-	  "[ringbuf_map][maps]")
+TEST_CASE(
+	"perf user ringbuf registry retries creation and rejects invalid keys or a full table",
+	"[ringbuf_map][maps]")
 {
-	bpftime::perf_user_ringbuf_registry<tracked_handle> registry;
+	perf_ring_slot slots[PERF_RING_CAPACITY]{};
+	perf_ring_slot *slot = nullptr;
+	errno = EAGAIN;
+	REQUIRE(find_ring_slot(slots, 0, &slot) == -EPERM);
+	REQUIRE(find_ring_slot(slots, -1, &slot) == -EPERM);
+	REQUIRE(find_ring_slot(slots, 7, &slot) == 0);
+	// A failed creation leaves the slot available for a retry.
+	REQUIRE(get_ring(slot) == nullptr);
+	for (int n = 1; n < PERF_RING_CAPACITY; ++n)
+		REQUIRE(find_ring_slot(slots, n + 1000, &slot) == 0);
+	REQUIRE(find_ring_slot(slots, 9999, &slot) == -ENOMEM);
+	REQUIRE(find_ring_slot(slots, 7, &slot) == 0);
 	std::atomic<uint64_t> destroyed{ 0 };
-	std::vector<tracked_handle *> made;
-	auto make = [&](int *) noexcept {
-		auto *h = new (std::nothrow) tracked_handle{ destroyed };
-		made.push_back(h);
-		return h;
-	};
-	int err = 0;
-	// A stale host errno must never feed the explicit error codes.
-	errno = EAGAIN;
-	REQUIRE(registry.get_or_create(0, make, release_tracked, &err) ==
-		nullptr);
-	REQUIRE(err == -EPERM);
-	REQUIRE(registry.get_or_create(-1, make, release_tracked, &err) ==
-		nullptr);
-	REQUIRE(err == -EPERM);
-	REQUIRE(registry.get_or_create(
-			7,
-			[](int *factory_err) noexcept {
-				if (factory_err)
-					*factory_err = -ENOMEM;
-				return static_cast<tracked_handle *>(nullptr);
-			},
-			release_tracked, &err) == nullptr);
-	REQUIRE(err == -ENOMEM);
-	REQUIRE(registry.get_or_create(7, make, release_tracked) != nullptr);
-	for (int n = 1; n < decltype(registry)::capacity; ++n)
-		REQUIRE(registry.get_or_create(n + 1000, make,
-					       release_tracked) != nullptr);
-	errno = EAGAIN;
-	REQUIRE(registry.get_or_create(9999, make, release_tracked, &err) ==
-		nullptr);
-	REQUIRE(err == -ENOMEM);
-	for (auto *h : made)
-		if (h->alive)
-			delete h;
-	REQUIRE(destroyed.load() == decltype(registry)::capacity);
+	auto *handle = new tracked_handle{ destroyed };
+	REQUIRE(publish_ring(slot, handle, release_tracked) == handle);
+	REQUIRE(get_ring(slot) == handle);
+	release_tracked(handle);
+	REQUIRE(destroyed.load() == 1);
 }

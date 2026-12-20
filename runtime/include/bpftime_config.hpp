@@ -26,7 +26,6 @@
 #define VM_NAME_MAX_LEN 128
 
 // Default and limits for file descriptor count
-constexpr size_t DEFAULT_MAX_FD_COUNT = 1024 * 6;
 constexpr size_t MIN_MAX_FD_COUNT = 128;
 constexpr size_t MAX_MAX_FD_COUNT = 1024 * 1024; // 1M max
 constexpr uint64_t DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES = 4096;
