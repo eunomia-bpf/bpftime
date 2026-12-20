@@ -26,34 +26,31 @@ impl LoaderScope {
     fn new() -> Self { unsafe { bpftime_agent_backend_loader_enter(); } Self }
 }
 impl Drop for LoaderScope { fn drop(&mut self) { unsafe { bpftime_agent_backend_loader_exit(); } } }
-fn control_lock(try_only: bool) -> bool {
-    loop {
-        match CONTROL.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return true, Err(_) if try_only => return false, Err(_) => core::hint::spin_loop(),
-        }
-    }
+// One attempt: a stopped owner or an inherited held byte must fail open.
+fn control_lock() -> bool {
+    let pid = INIT_PID.load(Ordering::Acquire);
+    !EXIT_QUIESCED.load(Ordering::Acquire) && (pid == 0 || pid == unsafe { getpid() }) &&
+        CONTROL.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
 }
 fn control_unlock() { CONTROL.store(0, Ordering::Release); }
 #[no_mangle] pub extern "C" fn bpftime_agent_dlopen_attach() {
-    if !control_lock(true) { return; }
+    if !control_lock() { return; }
     if SESSION_ATTACHED.load(Ordering::Acquire) {
         // The backend catches its legacy exception boundary and never
         // propagates an allocation failure through dlopen.
-        unsafe { bpftime_agent_backend_set_suppressed(true); let _ = bpftime_agent_backend_attach_new(); bpftime_agent_backend_set_suppressed(false); }
+        unsafe { let _ = bpftime_agent_backend_attach_new(); }
     }
     control_unlock();
 }
 #[no_mangle] pub extern "C" fn bpftime_agent_perform_detach() -> i32 {
-    control_lock(false);
+    if !control_lock() { return -11; }
     SESSION_ATTACHED.store(false, Ordering::Release); INIT_PID.store(0, Ordering::Release);
-    unsafe { bpftime_agent_backend_set_suppressed(true); }
     let mut rc = 0;
     if !CTX_CONSTRUCTED.load(Ordering::Acquire) { STATE.store(UNINITIALIZED, Ordering::SeqCst); }
     else {
         rc = unsafe { bpftime_agent_backend_detach() };
         if rc >= 0 { unsafe { bpftime_agent_backend_alive_remove(); } }
     }
-    unsafe { bpftime_agent_backend_set_suppressed(false); }
     control_unlock(); rc
 }
 pub(crate) fn refresh_session(data: *const c_char) -> i32 {
@@ -61,12 +58,11 @@ pub(crate) fn refresh_session(data: *const c_char) -> i32 {
         unsafe { bpftime_agent_backend_log(0, b"agent_control: agent not ready\0".as_ptr()); }
         return -22;
     }
-    control_lock(false);
+    if !control_lock() { return -11; }
     let _loader = LoaderScope::new();
     let mut rc = unsafe { bpftime_agent_backend_shm_lock() };
     if rc != 0 { control_unlock(); return rc; }
     SESSION_ATTACHED.store(false, Ordering::Release); INIT_PID.store(0, Ordering::Release);
-    unsafe { bpftime_agent_backend_set_suppressed(true); }
     ipc::bpftime_agent_apply_kv_overrides(data);
     let mut failed = 0;
     rc = unsafe { bpftime_agent_backend_refresh_handlers(&mut failed) };
@@ -76,7 +72,7 @@ pub(crate) fn refresh_session(data: *const c_char) -> i32 {
         unsafe { bpftime_agent_backend_attach_result(failed); }
         ipc::bpftime_agent_start_ipc(unsafe { injected_with_frida }, unsafe { bpftime_agent_backend_ipc_enabled() });
     }
-    unsafe { bpftime_agent_backend_set_suppressed(false); bpftime_agent_backend_shm_unlock(); }
+    unsafe { bpftime_agent_backend_shm_unlock(); }
     control_unlock(); rc
 }
 extern "C" fn quiesce() {
@@ -107,6 +103,10 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
         if !force { ipc::bpftime_agent_start_ipc(unsafe { injected_with_frida }, unsafe { bpftime_agent_backend_ipc_enabled() }); return; }
         let _ = refresh_session(data); unsafe { *stay = 1; } return;
     }
+    if !control_lock() {
+        STATE.store(UNINITIALIZED, Ordering::SeqCst);
+        unsafe { *stay = 0; } return;
+    }
     let fail = |recorded: bool| {
         unsafe {
             bpftime_agent_backend_reset_syscall();
@@ -116,6 +116,7 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
             bpftime_agent_backend_shm_unlock();
         }
         STATE.store(UNINITIALIZED, Ordering::SeqCst);
+        control_unlock();
     };
     let mut rc = unsafe { bpftime_agent_backend_shm_lock() };
     if rc == 0 { rc = unsafe { bpftime_agent_backend_shm_open(injected_with_frida) }; }
@@ -125,16 +126,13 @@ fn main_impl(data: *const c_char, stay: *mut i32) {
     if rc != 0 { fail(false); return; }
     CTX_CONSTRUCTED.store(true, Ordering::Release);
     let mut failed = 0;
-    unsafe { bpftime_agent_backend_set_suppressed(true); }
     rc = unsafe { bpftime_agent_backend_init_handlers(&mut failed) };
-    unsafe { bpftime_agent_backend_set_suppressed(false); }
     if rc != 0 { fail(false); return; }
     unsafe { bpftime_agent_backend_syscall_exec(); }
     if !unsafe { bpftime_agent_backend_alive_add() } { fail(false); return; }
     unsafe { bpftime_agent_backend_shm_unlock(); }
     ipc::bpftime_agent_start_ipc(unsafe { injected_with_frida }, unsafe { bpftime_agent_backend_ipc_enabled() });
     unsafe { atexit(quiesce); *stay = 1; setenv(b"BPFTIME_USED\0".as_ptr().cast(), b"1\0".as_ptr().cast(), 0); }
-    control_lock(false);
     SESSION_ATTACHED.store(true, Ordering::Release); INIT_PID.store(pid, Ordering::Release);
     control_unlock(); STATE.store(READY, Ordering::SeqCst);
     unsafe { bpftime_agent_backend_attach_result(failed); }

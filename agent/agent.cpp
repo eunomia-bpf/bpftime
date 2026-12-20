@@ -19,6 +19,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <link.h>
+#endif
 #if BPFTIME_HAVE_FRIDA_ATTACH
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
@@ -41,7 +44,6 @@
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
-#include <link.h>
 #endif
 #include <spdlog/spdlog.h>
 
@@ -201,11 +203,13 @@ extern "C" int bpftime_agent_backend_construct()
 extern "C" void bpftime_agent_backend_destroy() { reset_syscall_global(); ctx_holder.destroy(); }
 extern "C" int bpftime_agent_backend_init_handlers(int *failed)
 {
+	attach_callback_suppression_scope suppression;
 	try { return ctx_holder.ctx.init_attach_ctx_from_handlers(bpftime_get_runtime_config(), failed); }
 	catch (...) { return -EIO; }
 }
 extern "C" int bpftime_agent_backend_refresh_handlers(int *failed)
 {
+	attach_callback_suppression_scope suppression;
 	try {
 		(void)ctx_holder.ctx.destroy_all_attach_links();
 		ctx_holder.ctx.reset_instantiated_state();
@@ -217,11 +221,13 @@ extern "C" int bpftime_agent_backend_refresh_handlers(int *failed)
 }
 extern "C" int bpftime_agent_backend_attach_new()
 {
+	attach_callback_suppression_scope suppression;
 	try { return ctx_holder.ctx.attach_uninstantiated_handlers(bpftime_get_runtime_config()); }
 	catch (...) { return -EIO; }
 }
 extern "C" int bpftime_agent_backend_detach()
 {
+	attach_callback_suppression_scope suppression;
 	try {
 		SPDLOG_INFO("Detaching..");
 		int err = ctx_holder.ctx.destroy_all_attach_links();
