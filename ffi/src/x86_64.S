@@ -1,9 +1,12 @@
 .section .tbss,"awT",@nobits
-.p2align 3
+.p2align 6
 .hidden ih_tls
 .type ih_tls,@tls_object
 ih_tls: .zero 1552
-.size ih_tls,1552
+// Per-thread dispatch guard and 64-byte-aligned extended state (through ZMM31).
+.zero 48
+.zero 2688
+.size ih_tls,4288
 .text
 .hidden ih_dispatch
 .hidden ih_tls_address
@@ -42,9 +45,9 @@ ih_override:
 .global ih_entry
 .type ih_entry,@function
 ih_entry:
-  endbr64
   .cfi_startproc
   .cfi_def_cfa rsp,144
+  endbr64
   .cfi_offset r11,-144
   pushfq
   .cfi_adjust_cfa_offset 8
@@ -92,46 +95,49 @@ ih_entry:
   .cfi_offset r15,-264
   .cfi_def_cfa rsp,264
   // Both entry (rsp%16=8) and return (rsp%16=0) share a dynamic alignment.
-  mov rdx,rsp
-  mov rbp,rdx
+  mov rbp,rsp
   .cfi_def_cfa rbp,264
-  sub rsp,2816
-  and rsp,-64
-  mov [rsp+2688],rdx
+  mov r12,qword ptr fs:0
+  add r12,qword ptr [rip+ih_tls@gottpoff]
+  // A nested entry cannot reserve a return while the outer save is live.
+  cmp byte ptr [r12+1552],0
+  jne .Lnested
+  mov byte ptr [r12+1552],1
+  add r12,1600
+  and rsp,-16
   mov eax,[rip+IH_XSAVE_MASK]
   test eax,eax
   jz 1f
   xor edx,edx
-  mov [rsp+512],rdx
-  mov [rsp+520],rdx
-  mov [rsp+528],rdx
-  mov [rsp+536],rdx
-  mov [rsp+544],rdx
-  mov [rsp+552],rdx
-  mov [rsp+560],rdx
-  mov [rsp+568],rdx
-  xsave64 [rsp]
+  // The standard-format header starts zeroed in .tbss. XSAVE maintains
+  // XSTATE_BV and no other format or component mask shares this area.
+  xsave64 [r12]
   jmp 2f
 1:
-  fxsave64 [rsp]
+  fxsave64 [r12]
 2:
   mov rdi,r11
   mov rsi,rbp
   cld
   call ih_dispatch
-  mov rdx,[rsp+2688]
   // Destination lives below the saved register frame, outside the red zone.
-  mov [rdx-8],rax
+  mov [rbp-8],rax
   mov eax,[rip+IH_XSAVE_MASK]
   test eax,eax
   jz 3f
   xor edx,edx
-  xrstor64 [rsp]
+  xrstor64 [r12]
   jmp 4f
 3:
-  fxrstor64 [rsp]
+  fxrstor64 [r12]
 4:
-  mov rsp,[rsp+2688]
+  mov byte ptr [r12-48],0
+  jmp .Lrestore
+.Lnested:
+  mov rax,[r11+40] // Site.original
+  mov [rbp-8],rax
+.Lrestore:
+  mov rsp,rbp
   .cfi_def_cfa rsp,264
   pop r15
   .cfi_adjust_cfa_offset -8

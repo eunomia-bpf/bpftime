@@ -47,9 +47,9 @@ ih_override:
 .global ih_entry
 .type ih_entry,%function
 ih_entry:
-  hint #38
   .cfi_startproc
   .cfi_def_cfa sp,32
+  hint #38
   sub sp,sp,#768
   .cfi_def_cfa_offset 800
   stp x0,x1,[sp,#0]

@@ -61,6 +61,9 @@ pub struct Site {
     got_slot: usize,
     hotpatch: bool,
 }
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(core::mem::offset_of!(Site, original) == 40);
+const _: () = assert!(core::mem::size_of::<Tls>() == 1552);
 #[repr(C)]
 struct Frame {
     site: *mut Site,
@@ -149,6 +152,10 @@ pub unsafe extern "C" fn ih_attach(
             // If RX restoration fails the handle is retained for caller recovery; no abort.
             *out = site;
             if rc < 0 {
+                s.enabled.store(
+                    engine::lifecycle::State::Disabled as usize,
+                    Ordering::Release,
+                );
                 return rc;
             }
             s.enabled.store(1, Ordering::Release);
