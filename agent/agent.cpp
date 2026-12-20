@@ -135,8 +135,10 @@ static void install_agent_bootstrap_logger() noexcept
 	    AGENT_UNINITIALIZED)
 		return;
 	const char *logger_target =
-		get_agent_bootstrap_config().has_log_output ?
-			get_agent_bootstrap_config().log_output :
+		static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->has_log_output ?
+			static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->log_output :
 			nullptr;
 	bpftime_set_logger(logger_target == nullptr ? DEFAULT_LOGGER_OUTPUT_PATH :
 						     logger_target);
@@ -353,7 +355,8 @@ static void start_agent_ipc_server_once()
 {
 #ifdef __linux__
 	if (!injected_with_frida &&
-	    !get_agent_bootstrap_config().enable_agent_ipc)
+	    !static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->enable_agent_ipc)
 		return;
 	if (agent_ipc_started.exchange(true, std::memory_order_acq_rel))
 		return;
@@ -579,7 +582,7 @@ static int refresh_attach_session(const gchar *data)
 	(void)ctx_holder.ctx.destroy_all_attach_links();
 	ctx_holder.ctx.reset_instantiated_state();
 
-	bpftime_set_probe_read_window_config(bpftime_get_runtime_config());
+	bpftime_runtime_rs_probe_window_set(&bpftime_get_runtime_config());
 	int failed_handlers = 0;
 	int res = ctx_holder.ctx.init_attach_ctx_from_handlers(
 		bpftime_get_runtime_config(), &failed_handlers);
@@ -790,12 +793,14 @@ static void bpftime_agent_main_impl(const gchar *data,
 #endif
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
-		bpftime_set_probe_read_window_config(runtime_config);
+		bpftime_runtime_rs_probe_window_set(&runtime_config);
 		const char *shm_logger =
 			runtime_config.get_logger_output_path();
 		const char *env_logger =
-			get_agent_bootstrap_config().has_log_output ?
-				get_agent_bootstrap_config().log_output :
+			static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->has_log_output ?
+				static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->log_output :
 				nullptr;
 		if (strcmp(shm_logger, "console") != 0 || injected_with_frida ||
 		    (env_logger != nullptr &&

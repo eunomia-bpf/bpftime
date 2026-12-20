@@ -59,24 +59,5 @@ union arg_val {
 	void *ptr;
 };
 
-// Inline bridges preserving the original by-value C++ ABI. The fixed-capacity
-// table, argument marshalling and dispatch live in the no_std Rust runtime.
-inline void bpftime_ufunc_register_ufunc(uint64_t id,
-					 ebpf_ufunc_func_info func_info)
-{
-	bpftime_runtime_rs_ufunc_register(id, &func_info);
-}
-
-// register a ufunc for base on info.
-// probe ctx will find the function address and fill in func_info
-inline int bpftime_ufunc_resolve_from_info(
-	ebpf_ufunc_func_info func_info,
-	void *(*function_resolver)(const char *))
-{
-	return bpftime_runtime_rs_ufunc_resolve(
-		&func_info,
-		reinterpret_cast<const void *>(function_resolver));
-}
-
 } // namespace bpftime
 #endif

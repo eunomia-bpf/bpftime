@@ -324,7 +324,7 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		const size_t offset = expected - sizeof(void *);
 		const std::string text = std::to_string(offset);
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
-		bpftime::reload_agent_bootstrap_config_from_env();
+		bpftime_runtime_rs_bootstrap_reload();
 		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
 		if (task == nullptr || malloc_usable_size(task) < expected ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
@@ -480,7 +480,7 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 		~restore_config() { std::atomic_ref(bpftime::probe_read_window_config_snapshot).store(saved); }
 	} restore;
 	bpftime::runtime_config cfg;
-	bpftime::bpftime_set_probe_read_window_config(cfg);
+	bpftime_runtime_rs_probe_window_set(&cfg);
 	alignas(4096) uint64_t page[512] = {};
 	auto read = [&](int slot) {
 		uint64_t dst = 0;
@@ -505,13 +505,13 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 		bpftime::attach::attach_callback_scope scope;
 		REQUIRE(read(207) == 2); // next event fetches fresh bytes
 		cfg.probe_read_window_bytes = 0;
-		bpftime::bpftime_set_probe_read_window_config(cfg);
+		bpftime_runtime_rs_probe_window_set(&cfg);
 		page[207] = 3;
 		REQUIRE(read(207) == 3); // disabling also bypasses a populated cache
 	}
 	cfg.probe_read_window_bytes = 512;
 	cfg.probe_read_lookbehind_bytes = 0;
-	bpftime::bpftime_set_probe_read_window_config(cfg);
+	bpftime_runtime_rs_probe_window_set(&cfg);
 	{
 		bpftime::attach::attach_callback_scope scope;
 		REQUIRE(read(255) == 0);
@@ -523,7 +523,8 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
 	REQUIRE(pages != MAP_FAILED);
 	REQUIRE(mprotect(pages + page_size / 8, page_size, PROT_READ | PROT_WRITE) == 0);
-	bpftime::bpftime_set_probe_read_window_config(bpftime::runtime_config{});
+	cfg = bpftime::runtime_config{};
+	bpftime_runtime_rs_probe_window_set(&cfg);
 	{
 		bpftime::attach::attach_callback_scope scope;
 		uint64_t dst[2];

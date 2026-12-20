@@ -54,8 +54,8 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 		0,
 		false
 	};
-	bpftime_ufunc_resolve_from_info(func2,
-					&attach::find_function_addr_by_name);
+	bpftime_runtime_rs_ufunc_resolve(&func2,
+		reinterpret_cast<const void *>(&attach::find_function_addr_by_name));
 
 	ebpf_ufunc_func_info func1 = {
 		"print_func",
@@ -66,8 +66,8 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 		0,
 		false
 	};
-	bpftime_ufunc_resolve_from_info(func1,
-					&attach::find_function_addr_by_name);
+	bpftime_runtime_rs_ufunc_resolve(&func1,
+		reinterpret_cast<const void *>(&attach::find_function_addr_by_name));
 }
 __attribute__((optnone)) TEST_CASE("Test attach replace with ebpf")
 {

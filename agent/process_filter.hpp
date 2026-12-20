@@ -53,7 +53,7 @@ inline bool process_filter_skips(const char *deny, const char *allow,
 // only inside that entry, so the interposer must supply argv[0] itself.
 inline bool should_skip_agent_process(const char *argv0_override = nullptr) noexcept
 {
-	const auto &bootstrap = get_agent_bootstrap_config();
+	const auto &bootstrap = (*static_cast<const bpftime::agent_bootstrap_config *>(bpftime_runtime_rs_bootstrap_get()));
 	if (bootstrap.invalid_process_filter)
 		return true;
 	const char *deny = bootstrap.deny_process;

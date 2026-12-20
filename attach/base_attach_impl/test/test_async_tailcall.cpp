@@ -83,7 +83,8 @@ struct shm_fixture {
 		bpftime_destroy_global_shm();
 		boost::interprocess::shared_memory_object::remove(name.c_str());
 		bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
-		runtime_config cfg = construct_runtime_config_from_env();
+		runtime_config cfg;
+		bpftime_runtime_rs_config_from_env(&cfg, DEFAULT_LOGGER_OUTPUT_PATH);
 		cfg.set_vm_name(DEFAULT_VM_NAME);
 		shm_holder.global_shared_memory.set_runtime_config(std::move(cfg));
 	}

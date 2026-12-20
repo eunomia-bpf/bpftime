@@ -177,7 +177,7 @@ pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
 
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_config_from_env(out: *mut u8) { crate::shm::config::bpftime_runtime_rs_config_from_env(out) }
+pub extern "C" fn bpftime_runtime_rs_config_from_env(out: *mut u8, default_log_output: *const u8) { crate::shm::config::bpftime_runtime_rs_config_from_env(out, default_log_output) }
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_bootstrap_reload() { crate::shm::config::bpftime_runtime_rs_bootstrap_reload() }
 #[no_mangle]

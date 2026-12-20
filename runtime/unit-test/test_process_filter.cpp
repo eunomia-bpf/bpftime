@@ -80,7 +80,7 @@ struct filter_env_guard {
 	~filter_env_guard()
 	{
 		had ? setenv(name, old.c_str(), 1) : unsetenv(name);
-		bpftime::reload_agent_bootstrap_config_from_env();
+		bpftime_runtime_rs_bootstrap_reload();
 	}
 };
 TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
@@ -90,12 +90,12 @@ TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
 		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
 	setenv("BPFTIME_AGENT_DENY_PROCESS", "sh", 1);
 	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "", 1);
-	bpftime::reload_agent_bootstrap_config_from_env();
+	bpftime_runtime_rs_bootstrap_reload();
 	REQUIRE(should_skip_agent_process("sh"));
 	REQUIRE_FALSE(should_skip_agent_process("python3"));
 	setenv("BPFTIME_AGENT_DENY_PROCESS", "", 1);
 	setenv("BPFTIME_AGENT_ALLOW_PROCESS", "python3", 1);
-	bpftime::reload_agent_bootstrap_config_from_env();
+	bpftime_runtime_rs_bootstrap_reload();
 	REQUIRE_FALSE(should_skip_agent_process("python3"));
 	REQUIRE(should_skip_agent_process("sed"));
 }
@@ -176,7 +176,7 @@ TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	std::string self_name = slash ? slash + 1 : exe_buf;
 	setenv("BPFTIME_AGENT_DENY_PROCESS", self_name.c_str(), 1);
 	unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
-	bpftime::reload_agent_bootstrap_config_from_env();
+	bpftime_runtime_rs_bootstrap_reload();
 	void *handle = dlopen(BPFTIME_AGENT_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	REQUIRE(handle != nullptr);
 	auto setup = reinterpret_cast<void (*)(hooker_fn *)>(

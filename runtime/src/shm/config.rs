@@ -12,7 +12,6 @@ const DEFAULT_MAX_FD_COUNT: usize = 1024 * 6;
 const MIN_MAX_FD_COUNT: u64 = 128;
 const MAX_MAX_FD_COUNT: u64 = 1024 * 1024;
 const DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES: u64 = 4096;
-const DEFAULT_LOGGER_OUTPUT_PATH: &[u8] = b"~/.bpftime/runtime.log";
 // CMake forwards the JIT backend so the Rust default vm_name matches DEFAULT_VM_NAME.
 const DEFAULT_VM_NAME: Option<&str> = option_env!("BPFTIME_RS_DEFAULT_VM");
 
@@ -59,7 +58,7 @@ unsafe fn copy_env<const N: usize>(out: *mut [u8; N], name: &[u8], fb: &[u8]) ->
 unsafe fn present(name: &[u8]) -> bool { env(name).is_some() }
 impl RuntimeConfig {
     const ZERO: Self = unsafe { core::mem::zeroed() };
-    fn new() -> Self {
+    fn new(default_log_output: &[u8]) -> Self {
         let mut c = Self::ZERO;
         c.probe_read_window_bytes = 512; c.probe_read_lookbehind_bytes = 64;
         c.jit_enabled = true;
@@ -68,7 +67,7 @@ impl RuntimeConfig {
         c.gpu_gdrcopy_max_per_key_bytes = DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES;
         c.async_tail_call_queue_size = 128; c.async_tail_call_stack_size = 16384;
         unsafe {
-            copy_str(core::ptr::addr_of_mut!(c.logger_output_path), DEFAULT_LOGGER_OUTPUT_PATH);
+            copy_str(core::ptr::addr_of_mut!(c.logger_output_path), default_log_output);
             copy_str(core::ptr::addr_of_mut!(c.vm_name), DEFAULT_VM_NAME.unwrap_or("").as_bytes());
         }
         c
@@ -144,8 +143,8 @@ unsafe fn reload_bootstrap() {
     BOOTSTRAP.go_seccomp = present(b"BPFTIME_GO_SECCOMP\0");
     BOOTSTRAP_READY = true;
 }
-unsafe fn config_from_env() -> RuntimeConfig {
-    let mut c = RuntimeConfig::new();
+unsafe fn config_from_env(default_log_output: &[u8]) -> RuntimeConfig {
+    let mut c = RuntimeConfig::new(default_log_output);
     // Present HELPER_GROUPS lists the enabled groups; absent enables all built-ins.
     if let Some(groups) = env(b"BPFTIME_HELPER_GROUPS\0") {
         c.enable_kernel_helper_group = false; c.enable_ufunc_helper_group = false;
@@ -198,10 +197,12 @@ unsafe fn config_from_env() -> RuntimeConfig {
     num_field!(c.async_tail_call_stack_size, b"BPFTIME_ASYNC_EXEC_STACK_SIZE\0", 0, 65536);
     c
 }
-pub(crate) fn bpftime_runtime_rs_config_from_env(out: *mut u8) {
+pub(crate) fn bpftime_runtime_rs_config_from_env(out: *mut u8, default_log_output: *const u8) {
     unsafe {
         if !BOOTSTRAP_READY { reload_bootstrap(); }
-        out.cast::<RuntimeConfig>().write(config_from_env());
+        let default_log_output = if default_log_output.is_null() { &[] }
+            else { CStr::from_ptr(default_log_output.cast()).to_bytes() };
+        out.cast::<RuntimeConfig>().write(config_from_env(default_log_output));
     }
 }
 pub(crate) fn bpftime_runtime_rs_bootstrap_reload() { unsafe { reload_bootstrap() } }

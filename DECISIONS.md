@@ -55,7 +55,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
   - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
 
-- **2026-12-20: config and ufunc move into the no_std Rust core with thin C-ABI header bridges** (#1489).
+- **2026-12-20: config and ufunc move into the no_std Rust core through the C ABI** (#1489).
 
   > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
   >
@@ -63,7 +63,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   >
   > 另外 conflit 的要修，现在所有 mr 都必须保证净减少
 
-  - `bpftime_config.cpp` and `ufunc.cpp` are deleted; environment parsing, bootstrap state, the probe-window snapshot and the fixed-capacity ufunc table live in `runtime/src/shm/config.rs` and `runtime/src/prog/ufunc.rs`. The C++ headers keep the POD layouts that direct field access requires and expose only thin inline bridges plus the build-generated function prototype header; no wrapper class or out-of-line C++ implementation remains.
+  - `bpftime_config.cpp` and `ufunc.cpp` are deleted; environment parsing, bootstrap state, the probe-window snapshot and the fixed-capacity ufunc table live in `runtime/src/shm/config.rs` and `runtime/src/prog/ufunc.rs`. The C++ headers keep the POD layouts that direct field access requires and C declarations checked against the build-generated prototypes. Callers use the C ABI directly; the six namespaced forwarding functions are removed. Config callers pass `DEFAULT_LOGGER_OUTPUT_PATH` explicitly so compiler-defined defaults are preserved without a separate build setting.
   - The Rust crates stay `#![no_std]`, allocation free and panic free (raw pointers and `get_unchecked` after explicit bounds checks), with zero external crates and no `errno` writes on either `x86_64` or `aarch64`.
 
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**

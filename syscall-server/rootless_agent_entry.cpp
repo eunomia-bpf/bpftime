@@ -40,14 +40,16 @@ void rootless_arm_seccomp(bool refresh_config = false)
 	// Keep the env gate ahead of every side effect: a preload without
 	// BPFTIME_GO_SECCOMP must behave exactly as if this library were absent.
 	if (!refresh_config &&
-	    !bpftime::get_agent_bootstrap_config().go_seccomp)
+	    !static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->go_seccomp)
 		return;
 	bool expected = false;
 	if (!g_rootless_seccomp_armed.compare_exchange_strong(expected, true))
 		return;
 	if (refresh_config) {
-		bpftime::reload_agent_bootstrap_config_from_env();
-		if (!bpftime::get_agent_bootstrap_config().go_seccomp) {
+		bpftime_runtime_rs_bootstrap_reload();
+		if (!static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->go_seccomp) {
 			g_rootless_seccomp_armed.store(false);
 			return;
 		}
@@ -60,7 +62,8 @@ void rootless_arm_seccomp(bool refresh_config = false)
 	// console on the rootless path only: an ordinary
 	// BPFTIME_LOG_OUTPUT-less preload must keep writing its log
 	// file, as the startup tests assert no host stdio.
-	if (!bpftime::get_agent_bootstrap_config().has_log_output)
+	if (!static_cast<const bpftime::agent_bootstrap_config *>(
+			bpftime_runtime_rs_bootstrap_get())->has_log_output)
 		setenv("BPFTIME_LOG_OUTPUT", "console", 1);
 
 	// Finish the one-time fake-kernel/SHM startup BEFORE installing

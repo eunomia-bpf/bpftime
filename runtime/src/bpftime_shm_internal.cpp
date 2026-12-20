@@ -40,7 +40,7 @@ static std::optional<bpftime::runtime_config> uninitialized_shm_config;
 extern "C" void bpftime_initialize_global_shm(bpftime::shm_open_type type)
 {
 	using namespace bpftime;
-	reload_agent_bootstrap_config_from_env();
+	bpftime_runtime_rs_bootstrap_reload();
 	uninitialized_shm_config.reset();
 	// Use placement new, which will not allocate memory, but just
 	// call the constructor
@@ -897,13 +897,14 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	// Warm the possible-CPU cache once outside BPF hot paths.
 	(void)bpftime_possible_cpus();
 	// Get the config from env because the shared memory is not initialized
-	auto config = construct_runtime_config_from_env();
+	bpftime::runtime_config config;
+	bpftime_runtime_rs_config_from_env(&config, DEFAULT_LOGGER_OUTPUT_PATH);
 	size_t memory_size = config.shm_memory_size;
 	size_t max_fd_count = config.max_fd_count;
 	// Seed the process-local fallback so get_runtime_config() never
 	// dereferences an empty optional when no shared config exists.
 	local_runtime_config.emplace(config);
-	bpftime_set_probe_read_window_config(config);
+	bpftime_runtime_rs_probe_window_set(&config);
 	if (type == shm_open_type::SHM_OPEN_ONLY) {
 		SPDLOG_DEBUG("start: bpftime_shm for client setup");
 		// open the shm
@@ -1039,7 +1040,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	}
 	shm_generation =
 		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-	bpftime_set_probe_read_window_config(get_runtime_config());
+	bpftime_runtime_rs_probe_window_set(&get_runtime_config());
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
 		// Register the whole shm segment for device mapping: map values
 		// returned by host-side lookups live in this segment and need a
@@ -1246,7 +1247,7 @@ bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 
 void bpftime_shm::set_runtime_config(struct runtime_config &&config)
 {
-	bpftime_set_probe_read_window_config(config);
+	bpftime_runtime_rs_probe_window_set(&config);
 	if (runtime_config == nullptr) {
 		SPDLOG_INFO(
 			"global runtime_config is nullptr, set current process config");
@@ -1270,9 +1271,11 @@ const struct runtime_config &bpftime_shm::get_runtime_config()
 const bpftime::runtime_config &bpftime_get_runtime_config()
 {
 	if (!global_shm_initialized.load(std::memory_order_acquire)) {
-		if (!uninitialized_shm_config.has_value())
-			uninitialized_shm_config.emplace(
-				bpftime::construct_runtime_config_from_env());
+		if (!uninitialized_shm_config.has_value()) {
+			uninitialized_shm_config.emplace();
+			bpftime_runtime_rs_config_from_env(
+				&*uninitialized_shm_config, DEFAULT_LOGGER_OUTPUT_PATH);
+		}
 		return *uninitialized_shm_config;
 	}
 	return shm_holder.global_shared_memory.get_runtime_config();
