@@ -25,22 +25,15 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
-#ifdef ENABLE_BPFTIME_VERIFIER
-#include "bpftime-verifier.hpp"
-#endif
 
 #include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
-#include <map>
 #include <stdio.h>
-#include <cctype>
 #include <cstring>
 #include <cstdlib>
 #include <time.h>
 #include <unistd.h>
-#include <ctime>
 #include <sys/stat.h>
-#include "bpftime.hpp"
 #include "bpftime_shm.hpp"
 #include "bpftime_internal.h"
 #include <vector>
@@ -51,7 +44,6 @@
 
 #define PATH_MAX 4096
 
-using namespace std;
 namespace bpftime
 {
 thread_local const perf_sample_override *current_perf_sample_override = nullptr;
@@ -2246,24 +2238,10 @@ enum bpf_func_id {
 	__BPF_FUNC_MAX_ID = 212,
 };
 
-int bpftime_helper_group::register_helper(const bpftime_helper_info &info)
-{
-	if (static_entries != nullptr)
-		return -EROFS;
-	for (size_t i = 0; i < entry_count; ++i)
-		if (inline_entries[i].index == info.index)
-			return -EEXIST;
-	if (entry_count >= MAX_DYNAMIC_HELPERS)
-		return -ENOSPC;
-	inline_entries[entry_count++] = info;
-	return 0;
-}
-
 int bpftime_helper_group::add_helper_group_to_prog(bpftime_prog *prog) const
 {
-	const bpftime_helper_info *items = entries();
 	for (size_t i = 0; i < entry_count; ++i)
-		prog->bpftime_prog_register_raw_helper(items[i]);
+		prog->bpftime_prog_register_raw_helper(static_entries[i]);
 	return 0;
 }
 
@@ -2271,9 +2249,8 @@ std::vector<int32_t> bpftime_helper_group::get_helper_ids() const
 {
 	std::vector<int32_t> result;
 	result.reserve(entry_count);
-	const bpftime_helper_info *items = entries();
 	for (size_t i = 0; i < entry_count; ++i)
-		result.push_back(static_cast<int32_t>(items[i].index));
+		result.push_back(static_cast<int32_t>(static_entries[i].index));
 	return result;
 }
 
