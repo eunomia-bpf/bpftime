@@ -16,74 +16,144 @@ nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
 	uint64_t key_size, uint64_t value_size)
 	: array_map(memory, value_size, max_entries, nv_gpu_array_mode::shared),
 	  _key_size(key_size),
-	  _num_buckets(bpftime_rs_hash_next_prime(max_entries)),
+	  _num_buckets(bpftime_rs_hash_next_prime(max_entries)), _count(0),
 	  key_buffer(memory.get_segment_manager())
 {
-	key_buffer.resize((key_size + 1) * _num_buckets);
+	key_buffer.resize((key_size + 4) * _num_buckets);
 	SPDLOG_INFO(
 		"Initializing map type of BPF_MAP_TYPE_GPU_HASH_MAP (device), key_size={}, value_size={}, max_entries={}, num_buckets={}",
 		key_size, value_size, max_entries, _num_buckets);
 }
 
-// The handler lock serializes probes. A dead owner cannot leave a
-// separate count out of sync with the published occupancy byte.
-size_t nv_gpu_shared_hash_map_impl::probe(const void *key)
+void *nv_gpu_shared_hash_map_impl::key_lookup(const void *key)
 {
-	const size_t start =
-		bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
-	size_t i = start;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
+	size_t start_index = index;
+
 	do {
-		if (!occupied(i) || !std::memcmp(bucket(i) + 1, key, _key_size))
-			return i;
-		i = (i + 1) % _num_buckets;
-	} while (i != start);
-	return _num_buckets;
+		if (is_empty(index)) {
+			return nullptr;
+		}
+		void *current_key = get_key(index);
+		if (std::memcmp(current_key, key, _key_size) == 0) {
+			return current_key;
+		}
+		index = (index + 1) % _num_buckets;
+	} while (index != start_index);
+	return nullptr;
 }
 
 void *nv_gpu_shared_hash_map_impl::elem_lookup(const void *key)
 {
-	auto i = probe(key);
-	return occupied(i) ? array_map.elem_lookup(&i) : nullptr;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
+	size_t start_index = index;
+
+	do {
+		if (is_empty(index)) {
+			return nullptr;
+		}
+		if (std::memcmp(get_key(index), key, _key_size) == 0) {
+			return array_map.elem_lookup((const void *)&index);
+		}
+		index = (index + 1) % _num_buckets;
+	} while (index != start_index);
+	return nullptr;
 }
 
 long nv_gpu_shared_hash_map_impl::elem_update(const void *key,
 					      const void *value, uint64_t flags)
 {
-	if (!check_update_flags(flags))
+	if (!bpftime::check_update_flags(flags))
 		return -EINVAL;
-	auto i = probe(key);
-	if (i == _num_buckets)
-		return -ENOSPC;
-	if (occupied(i))
-		return array_map.elem_update(&i, value, flags);
-	std::memcpy(bucket(i) + 1, key, _key_size);
-	long rc = array_map.elem_update(&i, value, flags);
-	if (!rc)
-		__atomic_store_n(bucket(i), 1, __ATOMIC_RELEASE);
-	return rc;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
+	size_t start_index = index;
+
+	// Iterate over the hash map using linear probing
+	do {
+		if (is_empty(index)) {
+			// If the current bucket is empty, insert the
+			// new element
+			if (_count >= _num_buckets)
+				return -ENOSPC;
+			// Insert the new element
+			std::memcpy(get_key(index), key, _key_size);
+			long ret = array_map.elem_update((const void *)&index,
+							 value, flags);
+			if (ret == 0) {
+				set_filled(index);
+				_count++; // Increase the count for the new
+					  // element
+				return 0;
+			} else {
+				return ret;
+			}
+		} else if (std::memcmp(get_key(index), key, _key_size) == 0) {
+			// If the current bucket has a matching key,
+			// update the value
+			return array_map.elem_update((const void *)&index,
+						     value, flags);
+		}
+
+		// Move to the next bucket
+		index = (index + 1) % _num_buckets;
+	} while (index != start_index);
+
+	return -ENOSPC;
 }
 
 long nv_gpu_shared_hash_map_impl::elem_delete(const void *key)
 {
-	auto i = probe(key);
-	if (!occupied(i))
-		return -ENOENT;
-	__atomic_store_n(bucket(i), 0, __ATOMIC_RELEASE);
-	return 0;
+	size_t index = bpftime_rs_hash_hash(key, _key_size) % _num_buckets;
+	size_t start_index = index;
+
+	do {
+		if (is_empty(index))
+			return -ENOENT; // Key not found
+		if (std::memcmp(get_key(index), key, _key_size) == 0) {
+			set_empty(index);
+			// Decrease count if deleting an element
+			_count--;
+			return 0;
+		}
+		index = (index + 1) % _num_buckets;
+	} while (index != start_index);
+	return -ENOENT; // Key not found
 }
 
 int nv_gpu_shared_hash_map_impl::map_get_next_key(const void *key,
 						  void *next_key)
 {
-	if (!next_key)
+	SPDLOG_TRACE("Perform map get next key of shared gpu hash map");
+	if (next_key == nullptr)
 		return -EINVAL;
-	size_t i = key ? probe(key) : _num_buckets;
-	for (i = occupied(i) ? i + 1 : 0; i < _num_buckets; ++i) {
-		if (occupied(i)) {
-			std::memcpy(next_key, bucket(i) + 1, _key_size);
+
+	if (key == nullptr) {
+		// get the first key
+		for (size_t i = 0; i < _num_buckets; i++) {
+			if (is_empty(i)) {
+				continue;
+			}
+			memcpy(next_key, get_key(i), _key_size);
 			return 0;
 		}
+		// no key found
+		return -ENOENT;
 	}
+	// get the next key
+	void *key_ptr = key_lookup(key);
+	if (key_ptr == nullptr) {
+		return map_get_next_key(nullptr, next_key);
+	}
+	// get_next_key
+	size_t index = get_index_of_key(key_ptr);
+	for (size_t i = index + 1; i < _num_buckets; i++) {
+		if (is_empty(i)) {
+			continue;
+		}
+		memcpy(next_key, get_key(i), _key_size);
+		return 0;
+	}
+	// if this is the last key
 	return -ENOENT;
 }
 

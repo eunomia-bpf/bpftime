@@ -335,7 +335,7 @@ static int check_agent_policy(void)
 			 getenv("BPFTIME_GLOBAL_SHM_NAME"));
 		int lock_fd =
 			open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-		if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
+		if (lock_fd < 0 || flock(lock_fd, LOCK_EX) != 0)
 			result = 9;
 		agent_ipc("refresh ", response, sizeof(response));
 		if (!result && strncmp(response, "err refresh", 11) != 0)

@@ -54,9 +54,7 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(const handler_manager *manager
 		*failed_count = 0;
 	if (!manager)
 		return -1;
-	std::unique_lock lock(ctx_mutex, std::try_to_lock);
-	if (!lock.owns_lock())
-		return -EBUSY;
+	std::lock_guard lock(ctx_mutex);
 	auto seq = shm_holder.global_shared_memory.read_epoch_seq();
 	if (seq == BPFTIME_EPOCH_SEQ_MISSING) {
 		SPDLOG_WARN(
@@ -467,9 +465,7 @@ int bpf_attach_ctx::prepare_event(int id, const bpf_perf_event_handler &event,
 
 int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 {
-	std::unique_lock lock(ctx_mutex, std::try_to_lock);
-	if (!lock.owns_lock())
-		return -EBUSY;
+	std::lock_guard lock(ctx_mutex);
 	auto it = links.find(link_id);
 	return it == links.end() ? -ENOENT : detach(it);
 }
@@ -489,9 +485,7 @@ int bpf_attach_ctx::detach(Links::iterator link)
 
 int bpf_attach_ctx::destroy_all_attach_links()
 {
-	std::unique_lock lock(ctx_mutex, std::try_to_lock);
-	if (!lock.owns_lock())
-		return -EBUSY;
+	std::lock_guard lock(ctx_mutex);
 	return destroy_all_attach_links_unlocked();
 }
 
@@ -506,9 +500,8 @@ int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 
 void bpf_attach_ctx::reset_instantiated_state()
 {
-	std::unique_lock lock(ctx_mutex, std::try_to_lock);
-	if (lock.owns_lock())
-		reset_instantiated_state_unlocked();
+	std::lock_guard lock(ctx_mutex);
+	reset_instantiated_state_unlocked();
 }
 
 void bpf_attach_ctx::reset_instantiated_state_unlocked()

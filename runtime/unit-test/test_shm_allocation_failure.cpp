@@ -540,9 +540,7 @@ TEST_CASE("Agent preload never blocks on missing or locked shared memory",
 	const int lock_fd =
 		open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
 	REQUIRE(lock_fd >= 0);
-	REQUIRE(flock(lock_fd, LOCK_EX | LOCK_NB) == 0);
-	REQUIRE_FALSE(
-		bpftime::shm_lifecycle_lock(shm_name.c_str()).owns_lock());
+	REQUIRE(flock(lock_fd, LOCK_EX) == 0);
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {

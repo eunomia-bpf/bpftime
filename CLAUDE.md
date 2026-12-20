@@ -250,9 +250,9 @@ same pull request.
    `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, and lock-free `HASH` / `PERCPU_HASH`
    lookups; per-CPU maps and primary hash/array/bloom maps must never use a
    global `map_lock`). Host cross-process SHM locks use the Rust boundary
-   approved in `DECISIONS.md` for #1589. Only `runtime/src/sys/lock.rs` calls
+   proposed in `DECISIONS.md` for #1589. Only `runtime/src/sys/lock.rs` calls
    `pthread_mutex_*` and handles robust owner recovery on Linux.
-   `runtime/src/shm/lock.rs` owns safe blocking and bounded trylock dispatch.
+   `runtime/src/shm/lock.rs` owns timed and bounded trylock dispatch.
    `runtime/include/robust_shm_mutex.hpp` provides C++ RAII over the generated
    ABI. Do not add parallel host lock wrappers, pthread or custom spinlocks,
    or Boost interprocess mutexes. GPU/PTX device spinlocks are out of scope.

@@ -27,7 +27,7 @@ Safety Redlines and Host-process safety invariants are binding here.
 - Follow the host SHM lock boundary in `DECISIONS.md` (#1589). Only
   `runtime/src/sys/lock.rs` calls pthread mutex functions and handles Linux
   `EOWNERDEAD` recovery, including for `map_lock`. Never poison a lock.
-  `runtime/src/shm/lock.rs` forbids unsafe code and owns blocking dispatch,
+  `runtime/src/shm/lock.rs` forbids unsafe code and owns timed acquisition,
   bounded trylock (16 helper attempts, 128 for perf producers) and skip
   accounting. Hash writers select a stripe in `runtime/src/map/hash.rs`.
   Keep `runtime/include/robust_shm_mutex.hpp` a thin, nonthrowing RAII
