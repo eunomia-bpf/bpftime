@@ -37,11 +37,7 @@ class frida_attach_impl final : public base_attach_impl {
 					bpftime_set_retval(ret);
 			}
 		};
-		int err = frida_prepare(
-			&manager, addr, type, unified, node,
-			[](const char *msg) {
-				spdlog::error(spdlog::string_view_t(msg));
-			});
+		int err = frida_prepare(&manager, addr, type, unified, node);
 		if (err) {
 			delete node;
 			return err;

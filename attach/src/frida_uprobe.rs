@@ -8,7 +8,6 @@ use core::sync::atomic::Ordering::{Acquire, Release};
 type Node = *mut Link;
 type Target = *mut Entry;
 type State = *mut Manager;
-type Log = extern "C" fn(Str);
 type Ptr = *mut c_void;
 type Str = *const c_char;
 type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
@@ -33,32 +32,6 @@ mod probe {
         let addr = e.function as usize;
         let ip = if k == OVERRIDE { 0 } else { addr };
         (e.heads[k.min(OVERRIDE) as usize].load(Acquire), ip)
-    }
-
-    pub fn failure(addr: usize, kind: u32, err: i32, log: super::Log) -> i32 {
-        let (code, reason) = match err {
-            -17 => (err, "conflicting probe or replacement"),
-            -12 => (err, "cannot allocate listener"),
-            -1 => (-22, "invalid instruction"),
-            -2 => (-22, "wrong signature (try a larger noinline wrapper)"),
-            -3 => (-22, "already attached"),
-            -4 => (-22, "policy violation"),
-            -5 => (-22, "wrong type"),
-            _ => (-22, "unknown error"),
-        };
-        let names = ["uprobe", "uretprobe", "uprobe_override"];
-        let name = names[kind.min(OVERRIDE) as usize];
-        let mut buf = [0u8; 128];
-        let hex = (0..usize::BITS / 4)
-            .rev()
-            .map(|i| b"0123456789abcdef"[(addr >> (4 * i)) & 15]);
-        let prefix = name.bytes().chain(" at 0x".bytes());
-        let suffix = ": ".bytes().chain(reason.bytes());
-        for (out, byte) in buf.iter_mut().zip(prefix.chain(hex).chain(suffix)) {
-            *out = byte;
-        }
-        log(buf.as_ptr().cast());
-        code
     }
 }
 
@@ -116,16 +89,8 @@ unsafe fn by_id(m: State, id: i32) -> *mut Node {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_prepare(
-    m: State,
-    addr: Ptr,
-    ty: i32,
-    unified: bool,
-    cb: Node,
-    log: Log,
-) -> i32 {
+unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, cb: Node) -> i32 {
     if addr.is_null() {
-        log(c"Unable to attach uprobes to address 0".as_ptr());
         return -22;
     }
     let Some(kind) = probe::kind(ty, unified) else {
@@ -140,7 +105,10 @@ unsafe extern "C" fn frida_prepare(
         _ => frida_arm(m, slot, addr, k),
     };
     if err != 0 {
-        return probe::failure(addr as usize, k, err, log);
+        return match err {
+            -17 | -12 => err,
+            _ => -22,
+        };
     }
     (*cb).owner = *slot;
     0
