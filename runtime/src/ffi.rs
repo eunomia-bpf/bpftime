@@ -1111,6 +1111,8 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
 }
 
 extern "C" {
+    fn bpftime_is_prog_fd(fd: i32) -> i32;
+    fn bpftime_is_perf_event_fd(fd: i32) -> i32;
     fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8;
     fn bpftime_host_ring_header(addr: u64) -> bool;
     fn bpftime_ringbuf_submit(fd: i32, data: *mut u8, discard: i32);
@@ -1167,9 +1169,16 @@ pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64)
 // The caller supplies count readable ebpf_inst words. Copy each word by
 // value: the async audit can also read shared memory, never a Rust slice.
 unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = Insn> + Clone {
-    let valid = !p.is_null() && n <= isize::MAX as usize / size_of::<Insn>();
+    let valid = !p.is_null()
+        && n <= isize::MAX as usize / size_of::<Insn>()
+        && (p as usize).checked_add(n * size_of::<Insn>()).is_some();
     let len = if valid { n } else { 0 };
     (0..len).map(move |i| p.cast::<Insn>().add(i).read_unaligned())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_references_map(data: *const u8, count: usize, fd: i32) -> bool {
+    fd >= 0 && audit::references_map(instructions(data, count), fd)
 }
 
 #[no_mangle]
@@ -1538,10 +1547,23 @@ pub unsafe extern "C" fn bpftime_rs_handler_table_next_live(
     capacity: u32,
     start: i32,
 ) -> i32 {
-    if table.is_null() || capacity > i32::MAX as u32 || start as u32 >= capacity {
+    if start as u32 >= capacity {
         return -1;
     }
     handler_manager::next_live(sys::slots(table, capacity), start as usize)
+}
+#[no_mangle]
+pub extern "C" fn bpftime_rs_link_valid(prog: u32, target: u32, perf: bool) -> bool {
+    handler_manager::link_valid(
+        prog,
+        perf.then_some(target),
+        |fd| unsafe { bpftime_is_prog_fd(fd) != 0 },
+        |fd| unsafe { bpftime_is_perf_event_fd(fd) != 0 },
+    )
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_standalone_slot(table: *const u8, capacity: u32) -> i32 {
+    handler_manager::standalone_slot(sys::slots(table, capacity))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_find_free(
