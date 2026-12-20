@@ -1,5 +1,6 @@
 receivers:
   profiling:
+    verbose_mode: true
     reporter_interval: 3s
     reporter_jitter: 0
 exporters:
