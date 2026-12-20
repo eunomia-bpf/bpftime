@@ -155,11 +155,11 @@ macro_rules! node {
 }
 #[inline(always)]
 fn node_data(h: &Trie, idx: u32) -> Option<ShmView> {
-    h.data.subview(h.nodes_off.wrapping_add((idx as usize).wrapping_mul(h.stride)).wrapping_add(NODE_HDR_SIZE), h.data_size as usize)
+    h.data.subview((idx as usize).wrapping_mul(h.stride).wrapping_add(NODE_HDR_SIZE), h.data_size as usize)
 }
 #[inline(always)]
 fn node_value(h: &Trie, idx: u32) -> Option<ShmView> {
-    h.data.subview(h.nodes_off.wrapping_add((idx as usize).wrapping_mul(h.stride)).wrapping_add(h.val_off), h.value_size as usize)
+    h.data.subview((idx as usize).wrapping_mul(h.stride).wrapping_add(h.val_off), h.value_size as usize)
 }
 fn ring_slot<'a>(h: &'a Trie, position: u64) -> Option<&'a AtomicU32> {
     h.ring.get(position.checked_rem(h.pool_size as u64)? as usize)
@@ -529,7 +529,7 @@ impl Header {
             h: self,
             nodes: ShmStrided::from_validated(base.add(self.nodes_off), self.pool_size as usize, self.stride),
             ring: core::slice::from_raw_parts(base.add(self.ring_off).cast(), self.pool_size as usize),
-            data: ShmView::from_validated(base, self.ring_off.wrapping_add(self.pool_size as usize * 4)),
+            data: ShmView::from_validated(base.add(self.nodes_off), self.ring_off.wrapping_sub(self.nodes_off).wrapping_add(self.pool_size as usize * 4)),
             words64: core::slice::from_raw_parts(base.add(self.nodes_off).cast(), (self.ring_off - self.nodes_off) / 8),
             words32: core::slice::from_raw_parts(base.add(self.nodes_off).cast(), (self.ring_off - self.nodes_off) / 4),
         })

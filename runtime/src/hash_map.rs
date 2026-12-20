@@ -90,7 +90,7 @@ impl Hash<'_> {
     #[inline(always)]
     fn part(&self, i: u32, off: usize, size: usize) -> Option<ShmView> {
         if i >= self.max_elements { return None; }
-        self.data.subview(self.slots_offset.wrapping_add((i as usize).wrapping_mul(self.elem_stride)).wrapping_add(off), size)
+        self.data.subview((i as usize).wrapping_mul(self.elem_stride).wrapping_add(off), size)
     }
     #[inline(always)]
     fn key_of(&self, i: u32) -> Option<ShmView> { self.part(i, core::mem::size_of::<Slot>(), self.key_size as usize) }
@@ -378,7 +378,7 @@ impl Map {
             buckets: core::slice::from_raw_parts(base.add(core::mem::size_of::<Map>()).cast(), self.num_buckets as usize),
             slots: ShmStrided::from_validated(base.add(self.slots_offset), self.max_elements as usize, self.elem_stride),
             meta: core::slice::from_raw_parts(base.add(meta_off).cast(), meta_len),
-            data: ShmView::from_validated(base, meta_off.wrapping_add(meta_len.wrapping_mul(8))),
+            data: ShmView::from_validated(base.add(self.slots_offset), meta_off.wrapping_sub(self.slots_offset).wrapping_add(meta_len.wrapping_mul(8))),
         })
     }
 }
