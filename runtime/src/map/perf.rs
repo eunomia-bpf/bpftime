@@ -5,17 +5,14 @@
  */
 
 //! Software perf ring over caller-owned preallocated shared memory.
-use crate::shm::atomic::{load64, store64};
-use core::ptr;
-const E2BIG: i32 = 7;
-const EINVAL: i32 = 22;
-const ENOSPC: i32 = 28;
+use crate::shm::{
+    atomic::{load64, store64},
+    ring::{Ring, Wrap, E2BIG, EINVAL},
+};
+use core::{mem::size_of, ptr};
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)
 const PERF_RECORD_SAMPLE: u32 = 9;
-const ALIGN: usize = 8;
-const SAMPLE_RAW_SZ: usize = 12;
-const SAMPLE_LOST_SZ: usize = 32;
-const MAX_PAYLOAD: usize = u16::MAX as usize - SAMPLE_RAW_SZ - (ALIGN - 1);
+const SAMPLE_RAW_SZ: usize = size_of::<PerfSampleRaw>();
 
 #[repr(C)]
 struct PerfHeader {
@@ -36,65 +33,38 @@ struct PerfSampleLost {
     sample_id: u64,
 }
 
-/// Copy `n` bytes at ring `offset`, splitting once on a power-of-two wrap.
-unsafe fn write_wrapped(base: *mut u8, ring_size: usize, offset: u64, src: *const u8, n: usize) {
-    if n == 0 {
-        return;
-    }
-    let start = (offset as usize) & (ring_size - 1);
-    let first = ring_size - start;
-    if n <= first {
-        ptr::copy_nonoverlapping(src, base.add(start), n);
-    } else {
-        ptr::copy_nonoverlapping(src, base.add(start), first);
-        ptr::copy_nonoverlapping(src.add(first), base, n - first);
-    }
-}
-
-/// Append a possibly two-part perf record; the one-byte slack keeps head==tail
-/// meaning "empty".
-unsafe fn append_parts(
+unsafe fn append<T>(
     head: *mut u64,
     tail: *const u64,
     base: *mut u8,
-    ring_size: usize,
-    first: *const u8,
-    first_size: usize,
-    second: *const u8,
-    second_size: usize,
-    padding: usize,
+    capacity: usize,
+    make_header: impl FnOnce(u16) -> T,
+    buf: *const u8,
+    size: usize,
 ) -> i32 {
-    let record_size = match first_size
-        .checked_add(second_size)
-        .and_then(|v| v.checked_add(padding))
-    {
-        Some(v) => v,
-        None => return -EINVAL,
+    let Some(ring) = Ring::new(base, tail, head, capacity) else {
+        return -EINVAL;
     };
-    if record_size > ring_size {
-        return -ENOSPC;
-    }
-    let (h, t) = (load64(head), load64(tail));
-    if h < t {
+    if size > 0 && buf.is_null() {
         return -EINVAL;
     }
-    let used = (h - t) as usize;
-    if used >= ring_size || ring_size - used <= record_size {
-        return -ENOSPC;
-    }
-    write_wrapped(base, ring_size, h, first, first_size);
-    if second_size > 0 && !second.is_null() {
-        let off = match h.checked_add(first_size as u64) {
-            Some(v) => v,
-            None => return -EINVAL,
-        };
-        write_wrapped(base, ring_size, off, second, second_size);
-    }
-    let new_head = match h.checked_add(record_size as u64) {
-        Some(v) => v,
-        None => return -EINVAL,
+    let Some(len) = Ring::record_size(size_of::<T>(), size) else {
+        return -E2BIG;
     };
-    store64(head, new_head);
+    let Ok(header_size) = u16::try_from(len) else {
+        return -E2BIG;
+    };
+    let pos = load64(head);
+    let slot = match ring.reserve(pos, load64(tail), len, Wrap::Split) {
+        Ok(slot) => slot,
+        Err(e) => return e,
+    };
+    let header = make_header(header_size);
+    ring.write(base, pos, ptr::from_ref(&header).cast(), size_of::<T>());
+    if size > 0 {
+        ring.write(base, pos + size_of::<T>() as u64, buf, size);
+    }
+    store64(head, slot.end);
     0
 }
 
@@ -105,11 +75,7 @@ pub(crate) unsafe fn bpftime_rs_perf_ring_init(
     page_size: u64,
     ring_size: u64,
 ) -> i32 {
-    if data_offset.is_null()
-        || data_size.is_null()
-        || ring_size == 0
-        || !ring_size.is_power_of_two()
-    {
+    if data_offset.is_null() || data_size.is_null() || !ring_size.is_power_of_two() {
         return -EINVAL;
     }
     store64(data_offset, page_size);
@@ -138,53 +104,21 @@ pub(crate) unsafe fn bpftime_rs_perf_ring_append(
     buf: *const u8,
     size: usize,
 ) -> i32 {
-    if head.is_null()
-        || tail.is_null()
-        || base.is_null()
-        || ring_size == 0
-        || !ring_size.is_power_of_two()
-        || (size > 0 && buf.is_null())
-    {
-        return -EINVAL;
-    }
-    if size > MAX_PAYLOAD {
-        return -E2BIG;
-    }
-    let record_size = match size
-        .checked_add(SAMPLE_RAW_SZ)
-        .and_then(|v| v.checked_add(ALIGN - 1))
-        .map(|v| v & !(ALIGN - 1))
-    {
-        Some(v) => v,
-        None => return -E2BIG,
-    };
-    let header_size = match u16::try_from(record_size) {
-        Ok(v) => v,
-        Err(_) => return -E2BIG,
-    };
-    // payload_size excludes the 12-byte raw sample prefix.
-    let payload_size = match u32::try_from(record_size - SAMPLE_RAW_SZ) {
-        Ok(v) => v,
-        Err(_) => return -E2BIG,
-    };
-    let raw = PerfSampleRaw {
-        header: PerfHeader {
-            typ: PERF_RECORD_SAMPLE,
-            misc: 0,
-            size: header_size,
-        },
-        payload_size,
-    };
-    append_parts(
+    append(
         head,
         tail,
         base,
         ring_size,
-        &raw as *const PerfSampleRaw as *const u8,
-        SAMPLE_RAW_SZ,
+        |len| PerfSampleRaw {
+            header: PerfHeader {
+                typ: PERF_RECORD_SAMPLE,
+                misc: 0,
+                size: len,
+            },
+            payload_size: (len as usize - SAMPLE_RAW_SZ) as u32,
+        },
         buf,
         size,
-        record_size - SAMPLE_RAW_SZ - size,
     )
 }
 
@@ -196,33 +130,38 @@ pub(crate) unsafe fn bpftime_rs_perf_ring_append_lost(
     ring_size: usize,
     lost: u64,
 ) -> i32 {
-    if head.is_null()
-        || tail.is_null()
-        || base.is_null()
-        || ring_size == 0
-        || !ring_size.is_power_of_two()
-    {
-        return -EINVAL;
-    }
-    let record = PerfSampleLost {
-        header: PerfHeader {
-            typ: PERF_RECORD_LOST,
-            misc: 0,
-            size: SAMPLE_LOST_SZ as u16,
-        },
-        id: 0,
-        lost,
-        sample_id: 0,
-    };
-    append_parts(
+    append(
         head,
         tail,
         base,
         ring_size,
-        &record as *const PerfSampleLost as *const u8,
-        SAMPLE_LOST_SZ,
+        |len| PerfSampleLost {
+            header: PerfHeader {
+                typ: PERF_RECORD_LOST,
+                misc: 0,
+                size: len,
+            },
+            id: 0,
+            lost,
+            sample_id: 0,
+        },
         ptr::null(),
         0,
-        0,
     )
+}
+
+#[test]
+fn split_sample_preserves_slack_and_wraps_the_raw_size() {
+    let mut data = [0u8; 32];
+    let (mut head, tail) = (24, 24);
+    let buf = [1, 2, 3, 4];
+    let mut append = || unsafe {
+        bpftime_rs_perf_ring_append(&mut head, &tail, data.as_mut_ptr(), 32, buf.as_ptr(), 4)
+    };
+    assert_eq!(append(), 0);
+    assert_eq!(append(), -crate::shm::ring::ENOSPC);
+    assert_eq!(head, 40);
+    assert_eq!(data[24..28], PERF_RECORD_SAMPLE.to_ne_bytes());
+    assert_eq!(data[..4], 4u32.to_ne_bytes());
+    assert_eq!(data[4..8], buf);
 }
