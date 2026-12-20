@@ -15,6 +15,45 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: safe Rust boundaries, bounded logging and compiler-native preload safety**.
+
+  > ci 要确保通过并且修复
+  >
+  > 要确保符合设计红线
+  >
+  > runtime 里面的 cpp 要清零，尽可能都是安全 rust加上最小的生成的 c api。attach 里面uprobe 的部分和 agent 也要考虑
+  >
+  > print 也是
+  >
+  > logger 也不允许随意输出导致污染宿主或者chenbao磁盘。你想想咋设计，以及想想还有啥坑
+  >
+  > 这些都要记录进，最好通过编译器原生机制解决，保证 safet rust，也不要额外用啥扫描。
+
+  - **Safe Rust boundary**: drive C++ in `runtime/` to zero; use safe `#![no_std]` Rust with a minimal generated C API owned by `runtime/src/ffi.rs`. Extend this direction to `agent/` and `attach/` uprobe components; the inline-hook replacement remains outside `bpftime`. Existing net-reduction and C ABI decisions still apply.
+  - **Bounded diagnostics (`logger`, `print` / `bpf_trace_printk`) — required outcomes**: preloaded hot paths must remain silent by default: zero `stdout`/`stderr` writes, zero `printf`/`snprintf`/`spdlog` calls and zero disk files. Resource use must be bounded; explicitly enabled output must have a hard total size cap and fail open silently on `ENOSPC` or other errors. File I/O must stay outside injected hot paths. These requirements hold regardless of the sink design.
+  - **Recommended logging design options, pending explicit maintainer selection**: a fixed-size lock-free SHM ring shared across forked processes is one option; overwriting oldest records with an atomic `dropped_count` is a proposed overflow policy. If selected, the ring would occupy preallocated space in the existing runtime SHM segment, within the existing two-shared-object limit, without creating a third SHM object. For explicitly enabled file output, rotating files (e.g. two files with a hard total cap) and repeated-error rate limiting/deduplication are recommended options. The quote requests a logger design; it does not select these mechanisms or make them mandatory. Implementation can proceed directly; merging a new mechanism still requires maintainer agreement.
+  - **`LD_PRELOAD` safety redlines (seven pitfalls)**:
+    1. **Fork safety**: no unbounded spinlocks or user-space mutexes on in-process hot paths; unavoidable cross-process locks use `EOWNERDEAD`-recovering robust mutexes with bounded non-blocking acquisition. Detect PID changes across `fork()`.
+    2. **Async-signal safety and TLS**: static `initial-exec` TLS nested reentrancy/suppression guards; never a process-wide temporary suppression flag, dynamic TLS or hot-path heap allocation.
+    3. **Host `errno`**: zero hot-path clobbering; any already-approved syscall uses a raw syscall rather than a libc wrapper mutating TLS `errno`. Existing syscall exemptions and the ban on host-`errno` save/restore wrappers remain unchanged.
+    4. **FD hygiene**: `O_CLOEXEC`, close the SHM fd immediately after `mmap`, avoid low FDs and fail open if the host closes descriptors.
+    5. **Exit safety**: atomic quiescing; no `atexit` heap teardown or unmapping active trampolines/SHM.
+    6. **SHM bounds**: bounded `/dev/shm` footprint with safe orphan cleanup; no dynamic SHM growth on hot paths.
+    7. **Stack, symbols and ABI**: small hot-path stack frames (below 1–2 KiB), hidden visibility plus a version script, `MSG_NOSIGNAL`, and red-zone/ABI register preservation.
+  - **Compiler-native enforcement, no extra custom scanners**: `#![no_std]` without `alloc` or allocator FFI keeps heap allocation unavailable; `#![forbid(unsafe_code)]` on algorithm/business modules enforces safe Rust, isolating unavoidable FFI/SHM view primitives in minimal modules. Retain the existing `#[panic_handler]` undefined link sentinel to reject reachable panic/abort paths. Omit `extern "C"` declarations for `printf`/`malloc`/`atexit` so accidental undeclared calls fail compilation. Use native `-fvisibility=hidden` / `--version-script`, static `initial-exec` TLS and compiler stack-frame warning flags where applicable.
+  - **Merge gate**: CI must genuinely pass; fix failures rather than bypassing them. Independent review / patrol must sign off on the exact HEAD with zero blockers, and every design redline must hold.
+
+- **2026-12-20: move the last stray component headers, syscall-id generator and five component tests out of `runtime/`**
+
+  > 该迁出去的还有剩下吗
+  > 立刻马上删掉 cpp runtime里面的东西
+  > 必须每一个都是净减少
+  > 不要新增任何抽象层和包装
+
+  - **Headers follow their consumers**: `bpftime_agent_ipc.hpp` moves to `agent/`, `bpftime_gpu_hooks.hpp` to `attach/nv_attach_impl/include/` (include path only, so the CPU-only runtime still resolves the weak GPU hook declarations without linking the CUDA backend), the Darwin-only `bpftime_epoll.h` to `syscall-server/`, and the BPF-side `bpftime_usdt_compat.bpf.h` to `example/minimal/usdt_minimal/`; bare-name includes and existing component include directories are unchanged.
+  - **One syscall-id generator instead of two**: the legacy five-line `runtime/generate_syscall_id_table.sh` is deleted along with the runtime-level `syscall_id_table` target. The robust attach-side script moves to `cmake/generate_syscall_id_table.sh` and now produces the same `name number` table for both `syscall-server/syscall_server_utils.cpp` and `attach/syscall_trace_attach_impl/src/syscall_table.cpp`; each component keeps its own generated header and target.
+  - **Moved tests join existing component executables**: process-filter cases join `bpftime_agent_tests`, attach-failure cases join `bpftime_frida_uprobe_attach_tests`, synthetic-kallsyms and system-analysis pt-regs cases join `bpftime_syscall_server_tests`, and software-perf-event cases are compiled into `bpftime_syscall_server_tests`, whose link closure already covers the perf backend and VM registration. The pthread-key helper stays at `agent/test/assets/` beside its consumer after #1479. The obsolete syscall-server translation units, frida/trap link blocks and perf-event link entry leave the runtime test target with its own closure. No CMake option, environment variable, wrapper or abstraction is added, and `robust_shm_mutex.hpp` is untouched.
+
 - **2026-12-20: separate Rust runtime structures and centralize the C ABI**.
 
   > rust 的数据结构不要混在一起，你看看 runtime 目录怎么设计符合良好的工程习惯，代码量最小
@@ -26,6 +65,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - `runtime/src/` uses `shm/`, `map/` (`array`, `hash`, `lpm_trie`, `queue`, `bloom_filter`, `stack_trace`, `ringbuf`, `perf`), and `prog/`; new structures go in their family module.
   - Those modules stay `pub(crate)` and contain no exported C functions. `ffi.rs` owns every C export; `ffi.rs` also owns the three C descriptor layouts; `build.rs` reads only that boundary.
   - Existing symbols remain through thin shims until high-level control/BPF-call APIs and dynamic map-ops/helper registration replace them.
+
+- **2026-12-20: delete the `platform_utils.cpp` C++ shell and move CPU/vCPU leasing into the no_std Rust runtime** (follow-up to #1461).
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  > 不要在 cpp 上面来费时间
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - The per-thread CPU/vCPU lease state machine, perf-output CPU selection and async-slot accounting move into `runtime/src/prog/platform.rs`; C++ keeps only generated ABI declarations, the Darwin `cpu_set_t` shim, two RAII guards and the stateless tracepoint-id hash, plus small adapters to the existing shared-memory vCPU mutex and async ring. Deleting the `.cpp` and shrinking the header keeps the slice strictly net-negative.
 
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
@@ -41,6 +89,8 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Build-generated C header, nothing checked in**: `runtime/build.rs` already scans `#[no_mangle] pub extern "C" fn` signatures; the five new prototypes are emitted into `${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_runtime_rs.h` automatically, so no hand-written ABI header is added to git and it cannot drift.
   - **Native no_std/panic gates, no scanner**: the module uses only `core::sync::atomic`, rejects every out-of-range fd with a Linux `errno`, and never indexes or unwraps on the shared-memory region, so no path can panic; the existing `panic = "abort"` profile plus the crate `#[panic_handler]` keep the link-time zero-panic guard and no `std`/`alloc`/external crate enters the static archive (verified offline on `x86_64` and `aarch64-unknown-linux-gnu`).
   - **Relocatable shared-memory layout and ABI guard**: the Rust region is referenced only through a boost `offset_ptr<uint8_t>` allocated from the segment manager (no raw pointer in shared memory); `shm_abi_version` gains one extra marker so a segment written by the previous layout fails `abi_valid()` and fails open instead of being reinterpreted. The architecture-neutral 6144-slot/2 MiB footprint `static_assert` and every existing invariant/ABI comment are retained.
+- **2026-12-20: delete the remaining queue, stack, bloom-filter and stack-trace C++ map shells**.
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
 
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 
@@ -216,7 +266,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > GPU 专属代码（最该拆，19 文件、约 3,000 行）... 立刻拆分, 之前不是说了怎么拆分吗? 放进 atatch 对应的
 
   - **Single-repository directory move, no new option**: the GPU-only translation units move by full `git mv` from `runtime/src/attach`, `runtime/src/bpf_map/gpu`, `runtime/src/bpf_map/gpu_kernel_shared`, and `runtime/unit-test/cuda` into `attach/nv_attach_impl/` (plus its `bpf_map/`, `gpu_kernel_shared/`, and `test/` subdirectories). After #1432 the four legacy GPU array map pairs land as the unified `nv_gpu_array_map.{hpp,cpp}`. No CMake option, environment variable, or configuration flag is added; `runtime` links `bpftime_nv_attach_impl` only under the pre-existing `BPFTIME_ENABLE_CUDA_ATTACH` gate, and CPU-only builds compile zero CUDA or GPU-map source.
-  - **Direct weak linker hooks, no callback registry or wrapper layer**: the runtime no longer names any CUDA type and holds no GPU callback table, registry struct, or registration constructor. `runtime/include/bpftime_gpu_hooks.hpp` declares plain C-linkage hook functions (attach state, watcher, shared-memory device registration, ringbuf drain, and the seven GPU map lifecycle/elem operations over scalar and opaque-pointer arguments only). The runtime defines weak fallback symbols (null/no-op/`-EOPNOTSUPP`) so a CPU-only process links without the backend; `attach/nv_attach_impl` supplies the strong definitions, which the static linker selects because the backend is pulled in whole-archive under `BPFTIME_ENABLE_CUDA_ATTACH`. Weak definitions are honoured by both ELF and Mach-O. The seven GPU map types reach their implementation in `map_init()`/elem dispatch through a direct `is_gpu_map_type` switch to these hooks, independent of the third-party `BPFTIME_ALLOW_EXTERNAL_MAPS` opt-in, which still gates only `bpftime_register_map_ops` external extensions; per-thread value size reads the constructed count through `bpftime_gpu_map_thread_count`, falling back to the map attribute in CPU-only builds. The per-process mailbox, watcher thread, and device registration stay in the backend behind opaque `void *` state.
+  - **Direct weak linker hooks, no callback registry or wrapper layer**: the runtime no longer names any CUDA type and holds no GPU callback table, registry struct, or registration constructor. `attach/nv_attach_impl/include/bpftime_gpu_hooks.hpp` declares plain C-linkage hook functions (attach state, watcher, shared-memory device registration, ringbuf drain, and the seven GPU map lifecycle/elem operations over scalar and opaque-pointer arguments only). The runtime defines weak fallback symbols (null/no-op/`-EOPNOTSUPP`) so a CPU-only process links without the backend; `attach/nv_attach_impl` supplies the strong definitions, which the static linker selects because the backend is pulled in whole-archive under `BPFTIME_ENABLE_CUDA_ATTACH`. Weak definitions are honoured by both ELF and Mach-O. The seven GPU map types reach their implementation in `map_init()`/elem dispatch through a direct `is_gpu_map_type` switch to these hooks, independent of the third-party `BPFTIME_ALLOW_EXTERNAL_MAPS` opt-in, which still gates only `bpftime_register_map_ops` external extensions; per-thread value size reads the constructed count through `bpftime_gpu_map_thread_count`, falling back to the map attribute in CPU-only builds. The per-process mailbox, watcher thread, and device registration stay in the backend behind opaque `void *` state.
   - **ROCm path unchanged**: the ROCm attach backend is self-contained and never called the moved CUDA-only `create_map_basic_info`; it keeps populating its own CPU ARRAY/HASH `rocm_map_binding`, so the ROCm build loses no symbol.
   - **Behavior preserved, build wiring moved with the sources**: map implementations, shared-memory storage, the `robust_shm_mutex` locking taken through `with_robust_shm_lock`, and the GPU ringbuf thread-count clamp retry (still catching `boost::interprocess::bad_alloc`) are preserved. Under the #1303/#1315 `-fno-exceptions` rollout (tracked in #1315), exactly the seven Boost.Interprocess-dependent moved translation units listed in `NV_GPU_TUS` keep a per-source `-fexceptions` option because Boost 1.74 inline `interprocess_exception` constructors contain `try/catch` (eleven TUs carried the option before the #1432 array-map unification collapsed the four legacy array pairs into `nv_gpu_array_map.{hpp,cpp}`); the target-wide flag is unchanged and every other TU stays `-fno-exceptions`. The moved target keeps the same libbpf uapi include directories and `libbpf`/`elf`/`z` link libraries, and puts `vm/compat/include` first so its `ebpf_inst.h` shim (no `BPF_REG_*` enum) wins over `vm/llvm-jit/src/ebpf_inst.h`, matching the runtime include order.
 

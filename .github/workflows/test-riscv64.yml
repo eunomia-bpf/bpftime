@@ -133,7 +133,7 @@ jobs:
           export PKG_CONFIG_SYSROOT_DIR="$RUNNER_TEMP/riscv64-sysroot"
           export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/riscv64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build --target bpftime-agent bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
+          cmake --build build --target bpftime_agent_tests bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_trap_uprobe_attach_tests -j"$JOBS"
 
       - name: Run trap backend tests under qemu-user
         run: |
@@ -151,3 +151,6 @@ jobs:
           qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
             build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests \
             'Test probing internal functions with the trap backend,Trap BPF*'
+          # qemu-user execve reaches the host shell; native arm64 covers LD_PRELOAD.
+          qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
+            build/agent/bpftime_agent_tests "[process_filter]~filtered process skips agent init under real LD_PRELOAD"

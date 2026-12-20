@@ -63,9 +63,7 @@ set(sources
   src/ufunc.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
-  src/platform_utils.cpp
 
-  src/bpf_map/userspace/array_map.cpp
 )
 
 
@@ -143,27 +141,16 @@ endif()
 if(${BPFTIME_UBPF_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UBPF_JIT=1)
 endif()
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-  COMMAND /bin/bash ${CMAKE_CURRENT_SOURCE_DIR}/generate_syscall_id_table.sh "${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h"
-  USES_TERMINAL
-)
-add_custom_target(
-  syscall_id_table
-  DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-)
-
 message(INFO " Found the following boost include dirs : ${Boost_INCLUDE_DIRS}")
 
 
 target_include_directories(${PROJECT_NAME}
   PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../vm/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../attach/nv_attach_impl/include
   ${SPDLOG_INCLUDE}
   ${Boost_INCLUDE_DIRS}
 )
@@ -183,6 +170,15 @@ target_link_libraries(${PROJECT_NAME} PRIVATE bpftime_attach_ctx)
 add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
+# The Rust archive can introduce host-adapter references after the static
+# runtime archive was scanned. Pull their translation unit in on the first
+# scan, including for consumers that only call Rust map functions.
+if(APPLE)
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,_bpftime_host_tls")
+else()
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,bpftime_host_tls")
+endif()
+
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.
@@ -262,7 +258,7 @@ if(APPLE)
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
   target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
-			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
+			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include ${CMAKE_CURRENT_SOURCE_DIR}/../syscall-server)
 endif()
 
 set(RUNTIME_LINK_LIBS

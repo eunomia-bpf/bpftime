@@ -62,16 +62,26 @@ endif()
 # allowed attach dependencies are bpftime_perf_event_attach_impl and, in
 # libbpf-enabled builds, bpftime_kernel_user_map_impl (both frida/capstone-free).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_dependencies(bpftime-syscall-server syscall_id_table)
+    # The id table is generated and consumed inside this component: the
+    # runtime no longer hosts the generator script or its CMake target.
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
+        COMMAND /bin/bash ${CMAKE_SOURCE_DIR}/cmake/generate_syscall_id_table.sh "${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h"
+        USES_TERMINAL
+    )
+    add_custom_target(
+        bpftime_syscall_server_syscall_id_table
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
+    )
+    add_dependencies(bpftime-syscall-server bpftime_syscall_server_syscall_id_table)
     target_include_directories(bpftime-syscall-server PRIVATE
-        ${CMAKE_BINARY_DIR}/runtime)
+        ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 add_dependencies(bpftime-syscall-server spdlog::spdlog)
 
 target_include_directories(bpftime-syscall-server
     PUBLIC
-    "../runtime/include"
     ${CMAKE_CURRENT_SOURCE_DIR}
     "../vm"
     "../third_party/libbpf/include/uapi"
@@ -214,6 +224,15 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       syscall_context.cpp
       rootless_map_files.cpp)
 
+  # These translation units moved from runtime/unit-test, which was configured
+  # only for BPFTIME_BUILD_WITH_LIBBPF builds; keep that original gate.
+  if(BPFTIME_BUILD_WITH_LIBBPF)
+    list(APPEND _syscall_server_test_sources
+      test/test_synthetic_kallsyms.cpp
+      test/test_system_analysis_ptregs.cpp
+      ../attach/perf_event_attach_impl/test/test_software_perf_event.cpp)
+  endif()
+
   # The rootless USER_NOTIF entry and its cBPF fast path are x86_64-only;
   # unset helper-path variables expand to empty strings in file(GENERATE).
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
@@ -267,8 +286,10 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # runtime, Catch2 and the attach libraries carry their include trees as
   # PUBLIC usage requirements; only local and generated headers are local.
   target_include_directories(bpftime_syscall_server_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_SOURCE_DIR}/runtime/unit-test)
   add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
+    bpftime_syscall_server_syscall_id_table
     bpftime-runtime-options-test-helper)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     add_dependencies(bpftime_syscall_server_tests bpftime-rootless-custom-start-helper bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)
