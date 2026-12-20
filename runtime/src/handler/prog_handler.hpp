@@ -2,7 +2,7 @@
 #define _PROG_HANDLER_HPP
 #include "bpftime_shm_safe.hpp"
 #include <ebpf-vm.h>
-#include <bpftime_runtime_rs.h>
+#include <cstring>
 #include "bpftime_shm.hpp"
 
 namespace bpftime
@@ -17,7 +17,7 @@ struct bpf_prog_handler {
 		  insns(count, mem.get_segment_manager()),
 		  aot_insns(mem.get_segment_manager())
 	{
-		bpftime_rs_prog_copy(insns.data(), src, count);
+		std::memcpy(insns.data(), src, count * sizeof(*src));
 		shm_copy_name(name, prog_name);
 	}
 

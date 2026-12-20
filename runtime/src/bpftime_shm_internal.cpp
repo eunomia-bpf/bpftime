@@ -558,7 +558,7 @@ void bpftime_shm::release_unused_slot(int fd)
 int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 			      const char *prog_name, int prog_type)
 {
-	if (insn_cnt && !insn)
+	if (!bpftime_rs_prog_span_valid(insn, insn_cnt))
 		return -EINVAL;
 	if (shm_name_length(prog_name) >= BPFTIME_HANDLER_NAME_LEN)
 		return -ENAMETOOLONG;

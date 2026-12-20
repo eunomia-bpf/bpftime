@@ -1226,6 +1226,15 @@ extern "C" fn bpftime_map_peek_elem_helper(m: u64, v: u64, _: u64, _: u64, _: u6
     map_op(4, m, v, 0, 0)
 }
 
+// The BPF helper exposes only success or -1, even for detailed runtime errors.
+fn perf_output_result(rc: i32) -> u64 {
+    if rc < 0 {
+        u64::MAX
+    } else {
+        0
+    }
+}
+
 // Consumers poll every slot, so migration after the CPU lookup is harmless.
 // Never pin the caller or change its affinity to emulate per-CPU delivery.
 #[no_mangle]
@@ -1237,9 +1246,10 @@ unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, sz: u
     {
         return u64::MAX;
     }
+    let (data, size) = (d as *const u8, sz as usize);
     #[cfg(target_os = "linux")]
     if ty == 1004 {
-        return bpftime_shared_perf_event_output(fd, d as *const u8, sz as usize) as u64;
+        return perf_output_result(bpftime_shared_perf_event_output(fd, data, size));
     }
     if ty != 4 {
         return u64::MAX;
@@ -1251,7 +1261,7 @@ unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, sz: u
         return u64::MAX;
     }
     let event = (*slot).load(core::sync::atomic::Ordering::Acquire);
-    bpftime_perf_event_output(event, d as *const u8, sz as usize) as u64
+    perf_output_result(bpftime_perf_event_output(event, data, size))
 }
 
 #[no_mangle]
@@ -1301,12 +1311,10 @@ pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64)
     unsafe { bpftime_ringbuf_query(algorithms::map_fd(rb), flags) }
 }
 
-// The newly allocated, unpublished destination holds count ebpf_inst words.
+// Validate before reserving a handler slot or allocating instruction storage.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_prog_copy(dst: *mut u8, src: *const u8, count: usize) {
-    if let Some(bytes) = crate::prog::instruction_bytes(src, count).filter(|_| !dst.is_null()) {
-        core::ptr::copy_nonoverlapping(src, dst, bytes);
-    }
+pub extern "C" fn bpftime_rs_prog_span_valid(src: *const u8, count: usize) -> bool {
+    count != 0 && crate::prog::instruction_bytes(src, count).is_some()
 }
 
 // The caller supplies count readable ebpf_inst words. Copy each word by
