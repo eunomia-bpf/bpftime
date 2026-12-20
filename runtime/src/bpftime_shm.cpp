@@ -96,12 +96,6 @@ uint32_t bpftime_map_value_size_from_syscall(int fd)
 	return shm_holder.global_shared_memory.bpf_map_value_size(fd);
 }
 
-int bpftime_helper_map_get_next_key(int fd, const void *key, void *next_key)
-{
-	return shm_holder.global_shared_memory.bpf_map_get_next_key(
-		fd, key, next_key, false);
-}
-
 const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
 						bool from_syscall)
 {

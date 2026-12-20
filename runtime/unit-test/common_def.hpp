@@ -10,9 +10,11 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
+#include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <bpf_map/userspace/ringbuf_map.hpp>
 #include <bpftime_runtime_rs.h>
+#include <unistd.h>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -119,6 +121,20 @@ struct shm_remove {
 	{
 		boost::interprocess::shared_memory_object::remove(
 			filename.c_str());
+	}
+};
+
+// A create-only managed segment with a unique pid-suffixed name, removed both
+// before construction and on teardown. Replaces per-test name+remover+segment
+// boilerplate; the segment is exposed through the `shm` member.
+struct test_managed_shm {
+	test_shm_name name;
+	shm_remove remover;
+	boost::interprocess::managed_shared_memory shm;
+	test_managed_shm(const char *base, size_t bytes)
+		: name(base), remover(name),
+		  shm(boost::interprocess::create_only, name.c_str(), bytes)
+	{
 	}
 };
 

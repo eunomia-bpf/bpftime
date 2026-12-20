@@ -65,6 +65,16 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Frida replacement lives outside `bpftime` (#1419)**: the minimal, zero-dependency inline binary instrumentation library replacing `frida-gum` is developed in a separate repository outside `bpftime`, not added inside `bpftime`.
   - **Delete replaced C++ in Rust runtime rewrites**: every Rust rewrite slice under `runtime/` must delete the replaced C++ implementation instead of keeping parallel C++ and Rust implementations side-by-side, so every slice achieves net line reduction.
 
+- **2026-12-19: delete the remaining upper-layer C++ wrapper shells in `runtime/` so only C/rust interfaces are exposed, and keep every such cleanup MR strictly net-negative with no new abstraction layer**.
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 要是能直接压缩已经 merge 得也可以开 MR 净减少, 一个 MR 至少要减少 200 行. 不要新增任何抽象层和包装
+
+  - **Only dead C++ shells are removed; the safety-critical SHM primitives stay**: `bpftime_shm_safe.hpp` is not deleted — its `shm_init_ctx`, `shm_construct`, `shm_safe_type` concept and the lock-free `process_local_slot_table` are live infra used by the kernel-user maps, the handler manager and their `[shm_safe]` tests, and removing them would break the "process-local handles never enter shared memory" invariant. The deletions are limited to wrapper code that a whole-repository grep proves has zero callers or only the BPF-helper path: the never-called `bpftime_helper_map_get_next_key`, the dead private `bpftime_prog_set_insn` declaration, and the unused `trace_entry`/Frida typedef block in `bpftime.hpp`.
+  - **The C ABI stays the single exposed surface; no new wrapper or abstraction is introduced in production code**: the public `bpftime_map_push_elem`/`pop`/`peek` and `bpftime_attach_perf_to_bpf_with_cookie` declarations and definitions are retained: absence of in-tree callers does not establish absence of external C ABI consumers. Only the unused internal helper forwarder and unreachable declarations are removed. No replacement header, class, option, flag, script or `.so` is added; `bpftime_shm.hpp` remains a pure `extern "C"` declaration surface and `runtime/` exposes no new C++ interface.
+  - **Test-only RAII consolidation**: repeated managed-segment setup and remove guards use `test_managed_shm` in the existing `runtime/unit-test/common_def.hpp`. Segment sizes, pid-suffixed names, assertions and segment-before-remover teardown ordering are preserved. Global fixtures relocated to other components are outside this cleanup.
+
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 
   > rust 重写也不应该膨胀吧

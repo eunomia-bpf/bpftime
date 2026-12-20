@@ -66,17 +66,6 @@ class safe_rotating_file_sink final
 };
 } // namespace detail
 
-inline std::string expand_user_path(const std::string &input_path)
-{
-	if (input_path.empty()) return {};
-	if (input_path[0] == '~') {
-		const char *homeDir = getenv("HOME");
-		if (!homeDir || (input_path.size() > 1 && input_path[1] != '/')) return {};
-		return homeDir + input_path.substr(1);
-	}
-	return input_path;
-}
-
 inline void bpftime_set_logger(const std::string &target) noexcept
 {
 	auto silence_logger = []() noexcept {
@@ -85,7 +74,16 @@ inline void bpftime_set_logger(const std::string &target) noexcept
 		logger->set_level(spdlog::level::off);
 		spdlog::set_default_logger(std::move(logger));
 	};
-	std::string logger_target = expand_user_path(target);
+	std::string logger_target;
+	if (!target.empty() && target[0] == '~') {
+		const char *home_dir = getenv("HOME");
+		if (!home_dir || (target.size() > 1 && target[1] != '/'))
+			logger_target.clear();
+		else
+			logger_target = home_dir + target.substr(1);
+	} else {
+		logger_target = target;
+	}
 	if (logger_target.empty()) return silence_logger();
 
 	std::shared_ptr<spdlog::sinks::sink> sink;

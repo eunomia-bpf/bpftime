@@ -11,9 +11,7 @@
 #include <thread>
 #include <vector>
 
-static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
-using namespace boost::interprocess;
 
 namespace
 {
@@ -56,9 +54,8 @@ bool find_colliding_stacks(uint32_t max_entries, size_t size_a, size_t size_b,
 TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 	  "[maps][stack_trace]")
 {
-	shm_remove remover(SHM_NAME);
-	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
-	stack_trace_map_impl impl(mem, 4, 255 * 8, 1000);
+	test_managed_shm mem("BPFTIME_TEST_STACK_TRACE_MAP", 20 << 20);
+	stack_trace_map_impl impl(mem.shm, 4, 255 * 8, 1000);
 
 	// Basic insert, lookup, delete.
 	std::vector<uint64_t> basic{ 1, 2, 3, 4, 5 };
@@ -103,9 +100,8 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 	  "[maps][stack_trace]")
 {
 	constexpr uint32_t N = 128, T = 8, ROUNDS = 64;
-	shm_remove remover(SHM_NAME);
-	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
-	stack_trace_map_impl impl(mem, 4, 64, N);
+	test_managed_shm mem("BPFTIME_TEST_STACK_TRACE_MAP", 20 << 20);
+	stack_trace_map_impl impl(mem.shm, 4, 64, N);
 	uint64_t stacks[T][3], seed = 1;
 	uint32_t ids[T]{};
 	for (uint32_t t = 0; t < T; ++t) {

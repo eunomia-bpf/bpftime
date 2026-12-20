@@ -29,9 +29,7 @@
 #include <random>
 #include <thread>
 #include <vector>
-#include <boost/interprocess/managed_shared_memory.hpp>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace
@@ -63,10 +61,8 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	  "concurrent writers and lock-free readers",
 	  "[hash_table][concurrent]")
 {
-	const std::string name =
-		"bpftime_hmap_concurrent_" + std::to_string(getpid());
-	shm_remove remover(name.c_str());
-	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+	test_managed_shm holder("bpftime_hmap_concurrent_", 1 << 20);
+	auto &segment = holder.shm;
 
 	constexpr uint32_t num_buckets = 64;
 	constexpr uint32_t key_size = sizeof(uint32_t);
@@ -207,10 +203,8 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 	  "[hash_table][concurrent]")
 {
-	const std::string name =
-		"bpftime_hmap_nonblock_" + std::to_string(getpid());
-	shm_remove remover(name.c_str());
-	managed_shared_memory segment(create_only, name.c_str(), 1 << 20);
+	test_managed_shm holder("bpftime_hmap_nonblock_", 1 << 20);
+	auto &segment = holder.shm;
 	auto *map = segment.construct<hash_table>(
 		"hmap")(segment, 4, sizeof(uint64_t), sizeof(uint64_t));
 
@@ -260,13 +254,12 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 {
 	const std::string shm_name =
 		"bpftime_hmap_recover_" + std::to_string(getpid());
-	::shm_remove remover(shm_name.c_str());
-	managed_shared_memory segment(create_only, shm_name.c_str(), 1 << 20);
+	test_managed_shm segment(shm_name.c_str(), 1 << 20);
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
-	auto *map = segment.construct<hash_table>("hmap")(
-		segment, 4, sizeof(uint32_t), val_sz);
+	auto *map = segment.shm.construct<hash_table>("hmap")(
+		segment.shm, 4, sizeof(uint32_t), val_sz);
 	REQUIRE(map != nullptr);
 
 	auto make_half_guarded_buf = [&]() -> uint8_t * {
@@ -336,11 +329,9 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
           "[hash_table][concurrent][lru_hash]")
 {
-    const test_shm_name name("LRUVictimContention");
-    ::shm_remove cleanup(name);
-    managed_shared_memory segment(create_only, name, 8 << 20);
+    test_managed_shm segment("LRUVictimContention", 8 << 20);
     constexpr size_t size = 64 << 10;
-    basic_hash_table<true> map(segment, 64, sizeof(uint32_t), size);
+    basic_hash_table<true> map(segment.shm, 64, sizeof(uint32_t), size);
     std::vector<uint8_t> value(size, 0x5a);
     uint32_t writer_key = 0, candidate = 0;
     // Put all initial victims on one stripe; insertions use another stripe.
