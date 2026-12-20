@@ -210,6 +210,31 @@ add_subdirectory(vm)
 add_subdirectory(attach)
 
 add_subdirectory(runtime)
+target_link_libraries(runtime PUBLIC bpftime_base_attach_impl)
+
+# The GPU map and CUDA attach sources live under attach/nv_attach_impl.
+# Linking that backend pulls in its CUDA includes/libraries transitively and,
+# via whole-archive, its strong GPU hook definitions override the runtime's
+# weak fallback symbols.
+if(${BPFTIME_ENABLE_CUDA_ATTACH})
+  target_link_libraries(runtime PUBLIC bpftime_nv_attach_impl)
+  target_compile_definitions(runtime PUBLIC BPFTIME_ENABLE_CUDA_ATTACH=1)
+  add_dependencies(runtime bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
+  target_link_libraries(runtime PUBLIC bpftime_vm_compat llvmbpf_vm)
+  target_include_directories(runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
+endif()
+if(${BPFTIME_ENABLE_ROCM_ATTACH})
+  include(cmake/rocm.cmake)
+  find_rocm()
+  message(STATUS "runtime rocm libs= ${ROCM_LIBS}")
+  target_include_directories(runtime PUBLIC ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
+  target_link_directories(runtime PUBLIC ${ROCM_LIBRARY_PATH})
+  target_link_libraries(runtime PUBLIC ${ROCM_LIBS} bpftime_rocm_attach_impl)
+  target_compile_definitions(runtime PUBLIC BPFTIME_ENABLE_ROCM_ATTACH=1)
+  add_dependencies(runtime bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
+  target_link_libraries(runtime PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
+  target_include_directories(runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
+endif()
 
 # The syscall server is a top-level component: it links the `runtime`
 # target but stays outside runtime/ so the injected agent core remains

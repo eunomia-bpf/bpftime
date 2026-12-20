@@ -140,7 +140,6 @@ target_link_libraries(${PROJECT_NAME}
   PUBLIC
   bpftime_vm
   spdlog::spdlog
-  bpftime_base_attach_impl
 )
 
 # The C++ map facades call the Rust runtime through its generated extern "C"
@@ -171,33 +170,6 @@ if(UNIX AND NOT APPLE)
   target_link_libraries(${PROJECT_NAME} PUBLIC rt)
 endif()
 
-
-# The GPU map and CUDA attach sources live under attach/nv_attach_impl.
-# Linking that backend pulls in its CUDA includes/libraries transitively and,
-# via whole-archive, its strong GPU hook definitions override the runtime's
-# weak fallback symbols.
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_nv_attach_impl)
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_ENABLE_CUDA_ATTACH=1)
-  add_dependencies(${PROJECT_NAME} bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm)
-  target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
-endif()
-if(${BPFTIME_ENABLE_ROCM_ATTACH})
-  include(../cmake/rocm.cmake)
-  find_rocm()
-  message(STATUS "runtime rocm libs= ${ROCM_LIBS}")
-  target_include_directories(${PROJECT_NAME} PUBLIC ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
-  target_link_directories(${PROJECT_NAME} PUBLIC ${ROCM_LIBRARY_PATH})
-  target_link_libraries(${PROJECT_NAME} PUBLIC ${ROCM_LIBS} bpftime_rocm_attach_impl)
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_ENABLE_ROCM_ATTACH=1)
-  add_dependencies(${PROJECT_NAME} bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vm/llvm-jit/include)
-endif()
-
-set(RUNTIME_DEPS bpftime_vm spdlog::spdlog bpftime_base_attach_impl)
-add_dependencies(${PROJECT_NAME} ${RUNTIME_DEPS})
 
 if(${ENABLE_EBPF_VERIFIER})
   target_include_directories(${PROJECT_NAME} PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
@@ -244,7 +216,6 @@ endif()
 
 set(RUNTIME_LINK_LIBS
   -lpthread -lm -ldl
-  bpftime_base_attach_impl
   ${EXTRA_LIBS}
 )
 set(RUNTIME_INCLUDE_DIRS
