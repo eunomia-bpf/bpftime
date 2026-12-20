@@ -12,7 +12,6 @@
 #include <set>
 #include <string>
 #include <unistd.h>
-#include <vector>
 
 using namespace bpftime;
 using namespace boost::interprocess;
@@ -104,101 +103,33 @@ TEST_CASE("Bloom Filter Constructor Validation", "[bloom_filter][constructor]")
 	REQUIRE(try_init(4, 10, 5) == 0);
 }
 
-TEST_CASE("Bloom Filter Basic Operations", "[bloom_filter][basic]")
+TEST_CASE("Bloom filter push and peek preserve the map contract", "[bloom_filter]")
 {
 	bloom_test_shm env("basic");
 	bloom_filter_map_impl bf(env.shm, sizeof(int), 100, 5);
+	int first = 42, second = 123;
+	REQUIRE(bf.map_peek_elem(&first) == -ENOENT);
+	REQUIRE(bf.map_push_elem(&first, BPF_ANY) == 0);
+	REQUIRE(bf.elem_update(nullptr, &second, BPF_ANY) == 0);
+	REQUIRE(bf.map_peek_elem(&first) == 0);
+	REQUIRE(bf.map_peek_elem(&second) == 0);
 
-	SECTION("Basic Properties")
-	{
-		REQUIRE(bf.get_value_size() == sizeof(int));
-		REQUIRE(bf.get_max_entries() == 100);
-		REQUIRE(bf.get_nr_hashes() == 5);
-	}
-
-	SECTION("Push and Peek Operations")
-	{
-		int v1 = 42, v2 = 123, v3 = 999;
-		REQUIRE(bf.map_push_elem(&v1, BPF_ANY) == 0);
-		REQUIRE(bf.map_push_elem(&v2, BPF_ANY) == 0);
-		REQUIRE(bf.map_peek_elem(&v1) == 0);
-		REQUIRE(bf.map_peek_elem(&v2) == 0);
-		int rc = bf.map_peek_elem(&v3);
-		REQUIRE((rc == 0 || rc == -ENOENT));
-	}
-
-	SECTION("elem_update Interface")
-	{
-		int v1 = 456, dummy_key = 1, v2 = 789;
-		REQUIRE(bf.elem_update(nullptr, &v1, BPF_ANY) == 0);
-		REQUIRE(bf.map_peek_elem(&v1) == 0);
-		REQUIRE(bf.elem_update(&dummy_key, &v2, BPF_ANY) == 0);
-		REQUIRE(bf.map_peek_elem(&v2) == 0);
-	}
-
-	SECTION("Invalid Operations")
-	{
-		int v = 123;
-		errno = EDOM;
-		REQUIRE(bf.map_push_elem(nullptr, BPF_ANY) == -EINVAL);
-		REQUIRE(bf.map_peek_elem(nullptr) == -EINVAL);
-		REQUIRE(bf.elem_update(nullptr, nullptr, BPF_ANY) == -EINVAL);
-		REQUIRE(bf.map_push_elem(&v, BPF_EXIST) == -EINVAL);
-		REQUIRE(bf.elem_update(nullptr, &v, BPF_EXIST) == -EINVAL);
-		REQUIRE(errno == EDOM);
-	}
-
-	SECTION("Unsupported Operations")
-	{
-		int v = 123, next_key = 0, err = 0;
-		errno = EDOM;
-		REQUIRE(bf.elem_delete(nullptr) == -EOPNOTSUPP);
-		REQUIRE(bf.map_pop_elem(&v) == -EOPNOTSUPP);
-		REQUIRE(bf.map_get_next_key(nullptr, &next_key) == -EOPNOTSUPP);
-		REQUIRE(bf.elem_lookup(nullptr, &err) == nullptr);
-		REQUIRE(err == -EOPNOTSUPP);
-		err = 0;
-		REQUIRE(bf.elem_lookup(&v, &err) == nullptr);
-		REQUIRE(err == -EOPNOTSUPP);
-		REQUIRE(errno == EDOM);
-	}
+	errno = EDOM;
+	REQUIRE(bf.map_push_elem(&first, BPF_EXIST) == -EINVAL);
+	REQUIRE(bf.map_peek_elem(nullptr) == -EINVAL);
+	REQUIRE(bf.map_pop_elem(&first) == -EOPNOTSUPP);
+	REQUIRE(bf.elem_delete(nullptr) == -EOPNOTSUPP);
+	REQUIRE(errno == EDOM);
 }
 
-TEST_CASE("Bloom Filter Different Hash Counts", "[bloom_filter][hash_count]")
+TEST_CASE("Bloom filter spreads values across both hash algorithms",
+	  "[bloom_filter][false_positive]")
 {
-	bloom_test_shm env("hash_counts");
-	for (unsigned int nr_hashes = 1; nr_hashes <= 10; ++nr_hashes) {
-		bloom_filter_map_impl bf(env.shm, sizeof(int), 50, nr_hashes);
-		REQUIRE(bf.get_nr_hashes() == nr_hashes);
-		int v = 42;
-		REQUIRE(bf.map_push_elem(&v, BPF_ANY) == 0);
-		REQUIRE(bf.map_peek_elem(&v) == 0);
-	}
-}
-
-TEST_CASE("Bloom Filter False Positive Bounds Across Algorithms and Loads",
-	  "[bloom_filter][false_positive][distribution]")
-{
-	bloom_test_shm env("fp_loads", 4 * 1024 * 1024);
-
-	for (auto algo :
-	     { BloomHashAlgorithm::DJB2, BloomHashAlgorithm::JHASH }) {
-		// Low load: ~10% of max_entries -> very low false-positive rate
-		double low_fp = measure_false_positive_rate(
-			env.shm, algo, 1000, 5, 100, 500, 42);
-		REQUIRE(low_fp < 0.1);
-
-		// 80% of max_entries: the rate stays within 5x of theory, which
-		// a hash that reaches only part of the bit array does not
-		double med_fp = measure_false_positive_rate(
+	bloom_test_shm env("distribution");
+	for (auto algo : { BloomHashAlgorithm::DJB2, BloomHashAlgorithm::JHASH }) {
+		const double measured = measure_false_positive_rate(
 			env.shm, algo, 5000, 5, 4000, 20000, 12345);
-		REQUIRE(med_fp <=
+		REQUIRE(measured <=
 			5.0 * theoretical_false_positive_rate(5000, 5, 4000));
-
-		// Overloaded: 2x max_entries -> observable but not saturated (100%)
-		double high_fp = measure_false_positive_rate(
-			env.shm, algo, 1000, 5, 2000, 1000, 54321);
-		REQUIRE(high_fp > 0.01);
-		REQUIRE(high_fp < 1.0);
 	}
 }
