@@ -15,6 +15,34 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: safe Rust boundaries, bounded logging and compiler-native preload safety**.
+
+  > ci 要确保通过并且修复
+  >
+  > 要确保符合设计红线
+  >
+  > runtime 里面的 cpp 要清零，尽可能都是安全 rust加上最小的生成的 c api。attach 里面uprobe 的部分和 agent 也要考虑
+  >
+  > print 也是
+  >
+  > logger 也不允许随意输出导致污染宿主或者chenbao磁盘。你想想咋设计，以及想想还有啥坑
+  >
+  > 这些都要记录进，最好通过编译器原生机制解决，保证 safet rust，也不要额外用啥扫描。
+
+  - **Safe Rust boundary**: drive C++ in `runtime/` to zero; use safe `#![no_std]` Rust with a minimal generated C API owned by `runtime/src/ffi.rs`. Extend this direction to `agent/` and `attach/` uprobe components; the inline-hook replacement remains outside `bpftime`. Existing net-reduction and C ABI decisions still apply.
+  - **Bounded diagnostics (`logger`, `print` / `bpf_trace_printk`) — required outcomes**: preloaded hot paths must remain silent by default: zero `stdout`/`stderr` writes, zero `printf`/`snprintf`/`spdlog` calls and zero disk files. Resource use must be bounded; explicitly enabled output must have a hard total size cap and fail open silently on `ENOSPC` or other errors. File I/O must stay outside injected hot paths. These requirements hold regardless of the sink design.
+  - **Recommended logging design options, pending explicit maintainer selection**: a fixed-size lock-free SHM ring shared across forked processes is one option; overwriting oldest records with an atomic `dropped_count` is a proposed overflow policy. If selected, the ring would occupy preallocated space in the existing runtime SHM segment, within the existing two-shared-object limit, without creating a third SHM object. For explicitly enabled file output, rotating files (e.g. two files with a hard total cap) and repeated-error rate limiting/deduplication are recommended options. The quote requests a logger design; it does not select these mechanisms or make them mandatory. Implementation can proceed directly; merging a new mechanism still requires maintainer agreement.
+  - **`LD_PRELOAD` safety redlines (seven pitfalls)**:
+    1. **Fork safety**: no unbounded spinlocks or user-space mutexes on in-process hot paths; unavoidable cross-process locks use `EOWNERDEAD`-recovering robust mutexes with bounded non-blocking acquisition. Detect PID changes across `fork()`.
+    2. **Async-signal safety and TLS**: static `initial-exec` TLS nested reentrancy/suppression guards; never a process-wide temporary suppression flag, dynamic TLS or hot-path heap allocation.
+    3. **Host `errno`**: zero hot-path clobbering; any already-approved syscall uses a raw syscall rather than a libc wrapper mutating TLS `errno`. Existing syscall exemptions and the ban on host-`errno` save/restore wrappers remain unchanged.
+    4. **FD hygiene**: `O_CLOEXEC`, close the SHM fd immediately after `mmap`, avoid low FDs and fail open if the host closes descriptors.
+    5. **Exit safety**: atomic quiescing; no `atexit` heap teardown or unmapping active trampolines/SHM.
+    6. **SHM bounds**: bounded `/dev/shm` footprint with safe orphan cleanup; no dynamic SHM growth on hot paths.
+    7. **Stack, symbols and ABI**: small hot-path stack frames (below 1–2 KiB), hidden visibility plus a version script, `MSG_NOSIGNAL`, and red-zone/ABI register preservation.
+  - **Compiler-native enforcement, no extra custom scanners**: `#![no_std]` without `alloc` or allocator FFI keeps heap allocation unavailable; `#![forbid(unsafe_code)]` on algorithm/business modules enforces safe Rust, isolating unavoidable FFI/SHM view primitives in minimal modules. Retain the existing `#[panic_handler]` undefined link sentinel to reject reachable panic/abort paths. Omit `extern "C"` declarations for `printf`/`malloc`/`atexit` so accidental undeclared calls fail compilation. Use native `-fvisibility=hidden` / `--version-script`, static `initial-exec` TLS and compiler stack-frame warning flags where applicable.
+  - **Merge gate**: CI must genuinely pass; fix failures rather than bypassing them. Independent review / patrol must sign off on the exact HEAD with zero blockers, and every design redline must hold.
+
 - **2026-12-20: agent admission, IPC, and lifecycle core move to Rust; every pull request stays net-negative**.
 
   > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口. agent 这个文件夹也要纯粹改成纯 rust?
