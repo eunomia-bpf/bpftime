@@ -4,15 +4,17 @@ use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
+use crate::shm::ring::{Ring, Wrap};
 use crate::shm::{self, handler_manager, pid_set};
 use crate::sys::{self, platform, BpfSyscall};
+use crate::sys::{fail, load32, load64, store32, store64, xchg32, EINVAL};
 use crate::{
     map::{
         array, bloom_filter, dispatch, hash, lpm_trie, perf, queue,
-        ringbuf::{self, RingbufFetchCb},
+        ringbuf::{self, BUSY, DISCARD, HEADER},
         stack_trace,
     },
-    prog::helpers::{self, algorithms, ProbeRead},
+    prog::helpers::{self, algorithms},
 };
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
@@ -878,25 +880,291 @@ pub unsafe extern "C" fn bpftime_rs_basename(path: *const c_char, len: usize) ->
     }
     path.add(algorithms::basename((0..len).map(|i| *path.add(i) as u8)))
 }
+// BPF supplies readable format/argument storage and a writable destination.
+// Never borrow potentially shared, unaligned argument words as a Rust slice.
+fn valid_buffer(addr: u64, len: u64) -> bool {
+    len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
+}
+
+unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trace: bool) -> i64 {
+    extern "C" {
+        fn bpftime_host_render(dst: u64, size: u64, fmt: u64, args: *const u64, trace: bool)
+            -> i32;
+        fn bpf_probe_read_str(dst: usize, n: usize, src: u64, x: u64, y: u64) -> i64;
+    }
+    let limit = if trace { size } else { isize::MAX as u64 };
+    if !valid_buffer(fmt, limit) || (!trace && !valid_buffer(dst, size)) {
+        return -EINVAL;
+    }
+    if len > 96 || len % 8 != 0 || !valid_buffer(data, len) {
+        return -sys::EINVAL;
+    }
+    let mut args = [0u64; 12];
+    for (i, arg) in args.iter_mut().take(len as usize / 8).enumerate() {
+        *arg = (data as *const u64).add(i).read_unaligned();
+    }
+    let bytes = (0..limit).map(|i| *((fmt + i) as *const u8));
+    // Only %s uses scratch. A successful probe includes the NUL.
+    let mut free = &mut [core::mem::MaybeUninit::<u8>::uninit(); 512][..];
+    let values = args.get_mut(..len as usize / 8).unwrap_or_default();
+    if let Err(e) = helpers::prepare(bytes, values, trace, |arg| {
+        let buf = core::mem::take(&mut free);
+        if buf.is_empty() {
+            return false;
+        }
+        let p = buf.as_mut_ptr() as usize;
+        let n = bpf_probe_read_str(p, buf.len(), *arg, 0, 0);
+        if n <= 0 {
+            buf[0].write(0);
+        }
+        *arg = p as u64;
+        free = buf.get_mut(n.max(1) as usize..).unwrap_or_default();
+        true
+    }) {
+        return e;
+    }
+    match bpftime_host_render(dst, size, fmt, args.as_ptr(), trace) {
+        n @ 0.. => n as i64 + i64::from(!trace),
+        _ if trace => -5,
+        _ => -sys::EINVAL,
+    }
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
-    helpers::bpftime_trace_printk(fmt, _size, a, b, c)
+pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, size: u64, a: u64, b: u64, c: u64) -> u64 {
+    format_output(0, size, fmt, [a, b, c].as_ptr() as u64, 24, true).min(0) as u64
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    helpers::bpftime_trace_vprintk(fmt, size, data, len)
+    format_output(0, size, fmt, data, len, true) as u64
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_snprintf(
+pub unsafe extern "C" fn bpftime_snprintf(
     dst: u64,
     size: u64,
     fmt: u64,
     data: u64,
     len: u64,
-    read: ProbeRead,
 ) -> u64 {
-    helpers::bpftime_rs_snprintf(dst, size, fmt, data, len, read)
+    format_output(dst, size, fmt, data, len, false) as u64
 }
+
+/// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; negative stops draining.
+type RingbufFetchCb = extern "C" fn(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32;
+
+/// `bpf_ringbuf_query()` lock-free reads; flags: 0 avail, 1 size, 2 consumer,
+/// 3 producer, unknown -> 0.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
+    tail: *const u64,
+    head: *const u64,
+    max_ent: u32,
+    flags: u64,
+) -> u64 {
+    if tail.is_null() || head.is_null() || !tail.is_aligned() || !head.is_aligned() || max_ent == 0
+    {
+        return 0;
+    }
+    match flags {
+        0 => {
+            let cons = load64(tail);
+            load64(head).wrapping_sub(cons)
+        }
+        1 => max_ent as u64,
+        2 => load64(tail),
+        3 => load64(head),
+        _ => 0,
+    }
+}
+
+/// Whether the oldest published record is ready for a consumer.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
+    data: *const u8,
+    tail: *const u64,
+    head: *const u64,
+    max_ent: u32,
+) -> u8 {
+    let Some(ring) = ringbuf::ring(data, tail, head, max_ent) else {
+        return 0;
+    };
+    let cons = load64(tail);
+    if cons % 8 != 0 || cons >= load64(head) {
+        return 0;
+    }
+    let off = ring.offset(cons);
+    u8::from(load32(data.add(off) as *const u32) & BUSY == 0)
+}
+
+/// Reserve `size` payload bytes; the caller holds the cross-process reserve
+/// lock. Null on failure with a negative errno in `err_out` when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
+    data: *mut u8,
+    tail: *const u64,
+    head: *mut u64,
+    max_ent: u32,
+    size: usize,
+    fd: i32,
+    err_out: *mut i32,
+) -> *mut u8 {
+    if !err_out.is_aligned() {
+        return null_mut();
+    }
+    let Some(ring) = ringbuf::ring(data, tail, head, max_ent) else {
+        return fail(err_out, -EINVAL);
+    };
+    let tail = load64(tail);
+    let pos = load64(head);
+    if pos % 8 != 0 {
+        return fail(err_out, -EINVAL);
+    }
+    let slot = ringbuf::record_size(size).and_then(|n| ring.reserve(pos, tail, n, Wrap::Pad));
+    let slot = match slot {
+        Ok(slot) => slot,
+        Err(e) => return fail(err_out, e),
+    };
+    // Publish the BUSY header before advancing the producer position so a
+    // producer killed mid-reserve leaves a recoverable ring.
+    let publish = |off: usize, len| {
+        let header = data.add(off).cast::<u32>();
+        header.add(1).write(fd as u32);
+        store32(header, len);
+    };
+    let mut offset = slot.offset;
+    if slot.padding != 0 {
+        publish(offset, (slot.padding - HEADER) as u32 | DISCARD);
+        offset = 0;
+    }
+    publish(offset, size as u32 | BUSY);
+    store64(head, slot.end);
+    data.add(offset + HEADER)
+}
+
+/// Commit or discard a reserved record by clearing its BUSY header bit.
+/// # Safety: `sample` came from [`bpftime_rs_ringbuf_reserve`] of this ring.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
+    data: *mut u8,
+    max_ent: u32,
+    sample: *const u8,
+    discard: u8,
+) -> i32 {
+    let offset = (sample as usize).saturating_sub(data as usize);
+    let valid = max_ent.is_power_of_two() && (HEADER..=max_ent as usize).contains(&offset);
+    if !valid || data.is_null() || !sample.cast::<u32>().is_aligned() {
+        return -EINVAL as i32;
+    }
+    publish_record(data.add(offset - HEADER).cast(), discard);
+    0
+}
+
+unsafe fn publish_record(header: *mut u32, discard: u8) {
+    let len = load32(header) & !BUSY;
+    xchg32(header, len | if discard != 0 { DISCARD } else { 0 });
+}
+
+/// Drain committed records, invoking `cb` per payload; stops at a BUSY header
+/// or negative callback. Returns the count or that negative error.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
+    data: *const u8,
+    head: *const u64,
+    tail: *mut u64,
+    max_ent: u32,
+    cb: Option<RingbufFetchCb>,
+    ctx: *mut c_void,
+) -> i32 {
+    let Some((ring, callback)) = ringbuf::ring(data, tail, head, max_ent).zip(cb) else {
+        return -EINVAL as i32;
+    };
+    let mut cons = load64(tail);
+    let mut count = 0i32;
+    while cons % 8 == 0 && cons < load64(head) {
+        let off = ring.offset(cons);
+        let len = load32(data.add(off).cast());
+        if len & BUSY != 0 {
+            break;
+        }
+        let size = (len & !DISCARD) as usize;
+        let Ok(n) = ringbuf::record_size(size) else {
+            break;
+        };
+        let Some(next) = cons.checked_add(n as u64) else {
+            break;
+        };
+        if n > max_ent as usize - off {
+            break;
+        }
+        cons = next;
+        let rc = if len & DISCARD == 0 {
+            count = count.saturating_add(1);
+            callback(ctx, data.add(off + HEADER) as *mut c_void, size)
+        } else {
+            0
+        };
+        store64(tail, cons);
+        if rc < 0 {
+            return rc;
+        }
+    }
+    count
+}
+
+extern "C" {
+    fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8;
+    fn bpftime_host_ring_header(addr: u64) -> bool;
+    fn bpftime_ringbuf_submit(fd: i32, data: *mut u8, discard: i32);
+    fn bpftime_ringbuf_query(fd: i32, flags: u64) -> u64;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpf_ringbuf_output(
+    rb: u64,
+    data: u64,
+    size: u64,
+    flags: u64,
+    _: u64,
+) -> u64 {
+    if flags & !3 != 0 || !valid_buffer(data, size) {
+        return -sys::EINVAL as u64;
+    }
+    let buf = bpftime_ringbuf_reserve(i32::try_from(rb).unwrap_or(-1), size);
+    if buf.is_null() {
+        return u64::MAX;
+    }
+    if size != 0 {
+        core::ptr::copy(data as *const u8, buf, size as usize);
+    }
+    publish_record(buf.sub(HEADER).cast(), 0);
+    0
+}
+#[no_mangle]
+pub extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64) -> u64 {
+    unsafe { bpftime_ringbuf_reserve(i32::try_from(rb).unwrap_or(-1), size) as u64 }
+}
+// The verifier supplies a live reservation. Its last header word is the fd.
+// Wakeup flags are advisory since the consumer polls both kinds of record.
+unsafe fn commit(data: u64, discard: i32) -> u64 {
+    if data < 8 || data % 8 != 0 || !bpftime_host_ring_header(data - 8) {
+        return -sys::EINVAL as u64;
+    }
+    bpftime_ringbuf_submit(*((data - 4) as *const i32), data as *mut u8, discard);
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpf_ringbuf_submit(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    commit(data, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpf_ringbuf_discard(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    commit(data, 1)
+}
+#[no_mangle]
+pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64) -> u64 {
+    unsafe { bpftime_ringbuf_query(i32::try_from(rb).unwrap_or(-1), flags) }
+}
+
 // The caller supplies count readable ebpf_inst words. Copy each word by
 // value: the async audit can also read shared memory, never a Rust slice.
 unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = Insn> + Clone {
@@ -974,6 +1242,8 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
     let code = core::slice::from_raw_parts_mut(p, count);
     audit::neutralize(code, |pc| notify(pc, context));
 }
+type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_push(
     h: *mut QueueStackMap,
@@ -1064,65 +1334,6 @@ pub unsafe extern "C" fn bpftime_rs_stacktrace_next_key(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
-    consumer_pos: *const u64,
-    producer_pos: *const u64,
-    max_ent: u32,
-    flags: u64,
-) -> u64 {
-    ringbuf::bpftime_rs_ringbuf_query(consumer_pos, producer_pos, max_ent, flags)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
-    data: *const u8,
-    consumer_pos: *const u64,
-    producer_pos: *const u64,
-    max_ent: u32,
-) -> u8 {
-    ringbuf::bpftime_rs_ringbuf_has_data(data, consumer_pos, producer_pos, max_ent)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
-    data: *mut u8,
-    consumer_pos: *const u64,
-    producer_pos: *mut u64,
-    max_ent: u32,
-    size: usize,
-    fd: i32,
-    err_out: *mut i32,
-) -> *mut u8 {
-    ringbuf::bpftime_rs_ringbuf_reserve(
-        data,
-        consumer_pos,
-        producer_pos,
-        max_ent,
-        size,
-        fd,
-        err_out,
-    )
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
-    data: *mut u8,
-    max_ent: u32,
-    sample: *const u8,
-    discard: u8,
-) -> i32 {
-    ringbuf::bpftime_rs_ringbuf_submit(data, max_ent, sample, discard)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
-    data: *const u8,
-    producer_pos: *const u64,
-    consumer_pos: *mut u64,
-    max_ent: u32,
-    cb: Option<RingbufFetchCb>,
-    ctx: *mut c_void,
-) -> i32 {
-    ringbuf::bpftime_rs_ringbuf_fetch(data, producer_pos, consumer_pos, max_ent, cb, ctx)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_set_enabled(enabled: *mut bool, value: bool) -> i32 {
     let Some(flag) = enabled.cast::<core::sync::atomic::AtomicBool>().as_ref() else {
         return -sys::EINVAL as i32;
@@ -1148,7 +1359,6 @@ unsafe fn perf_append<T>(
     buf: *const u8,
     size: usize,
 ) -> i32 {
-    use crate::shm::ring::{Ring, Wrap};
     use core::{mem::size_of, ptr};
     let Some(ring) = Ring::new(base, tail, head, capacity) else {
         return -sys::EINVAL as i32;

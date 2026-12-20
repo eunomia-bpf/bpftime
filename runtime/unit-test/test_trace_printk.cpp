@@ -145,10 +145,6 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 #include <ebpf_inst.h>
 #include <iterator>
 
-extern "C" uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size,
-				     uint64_t fmt, uint64_t data,
-				     uint64_t data_len);
-
 // bpf_snprintf (helper 165) formats into a caller buffer; programs calling it
 // used to be rejected at load time (#1244).
 TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
@@ -217,5 +213,10 @@ TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
 		REQUIRE(call(small, 8, "%n", args, 8) == -EINVAL);
 		REQUIRE(call(small, 8, "%*d", args, 16) == -EINVAL);
 		REQUIRE(call(small, 8, "%pK", args, 8) == -EINVAL);
+		REQUIRE(call(small, 8, "%ls", args, 8) == -EINVAL);
+		REQUIRE(call(small, 8, "%% %04llX", args + 2, 8) == 7);
+		REQUIRE(std::strcmp(small, "% 0ABC") == 0);
+		REQUIRE(call(small, 8, "%d", (void *)UINTPTR_MAX, 8) ==
+			-EINVAL);
 	}
 }
