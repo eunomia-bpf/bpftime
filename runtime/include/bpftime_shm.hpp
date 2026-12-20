@@ -250,6 +250,46 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 	return 0;
 }
 
+// Weak entry points to the Linux-only attach/kernel_user_map_impl library,
+// the only component that links libbpf. The runtime defines a one-line
+// fallback for each; when the attach library is linked its strong definitions
+// win, and a libbpf-free or macOS build keeps the fallbacks with no extra
+// dependency, so libruntime.a never names a libbpf symbol.
+
+// Construct a kernel-user map of attr.type in the caller-provided shared
+// segment for handler slot id. Returns the SHM-resident implementation, or
+// nullptr with a negative errno in *err_out. The runtime publishes the pointer
+// itself, so no handler internals cross this boundary.
+void *bpftime_kernel_user_map_alloc(
+	int id, const char *name, bpf_map_attr attr,
+	boost::interprocess::managed_shared_memory &memory,
+	int *err_out) noexcept;
+// map_type is the bpf_map_type value selecting the concrete implementation.
+void bpftime_kernel_user_map_free(
+	int map_type, void *impl,
+	boost::interprocess::managed_shared_memory &memory) noexcept;
+void *bpftime_kernel_user_map_lookup(int map_type, void *impl,
+				     const void *key) noexcept;
+long bpftime_kernel_user_map_update(int map_type, void *impl,
+				    const void *key, const void *value,
+				    uint64_t flags) noexcept;
+long bpftime_kernel_user_map_delete(int map_type, void *impl,
+				    const void *key) noexcept;
+int bpftime_kernel_user_map_next_key(int map_type, void *impl,
+				     const void *key, void *next_key) noexcept;
+// Push into a kernel-shared perf event array; 0 or a negative errno.
+long bpftime_kernel_user_perf_output(void *impl, const void *buf,
+				     unsigned long size) noexcept;
+// Run BPF_PROG_TEST_RUN against a kernel program fd for a tail call.
+long bpftime_kernel_prog_test_run(int prog_fd, const void *ctx_in,
+				  unsigned long ctx_size,
+				  unsigned long *retval) noexcept;
+// Resolve task_struct layout from kernel BTF. Returns false when BTF is
+// unavailable, leaving the caller on its conservative defaults.
+bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
+					long *tpbase_offset, long *pid_offset,
+					long *tgid_offset) noexcept;
+
 } // namespace bpftime
 
 extern "C" {
@@ -471,9 +511,7 @@ int bpftime_is_software_perf_event(int fd);
 void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
 						 int *err_out = nullptr);
 int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);
-#endif
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace);
 

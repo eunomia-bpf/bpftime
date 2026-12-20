@@ -6,7 +6,7 @@
 #include "spdlog/spdlog.h"
 #include "bpftime_shm.hpp"
 #include <bpf_map/shared/kernel_user_map.hpp>
-#include <bpf_map/shared/kernel_user_map_local.hpp>
+#include "kernel_user_map_local.hpp"
 #include "platform_utils.hpp"
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>

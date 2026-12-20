@@ -11,6 +11,11 @@ if(UNIX AND NOT APPLE AND BPFTIME_ENABLE_TRAP_UPROBE)
 endif()
 add_subdirectory(simple_attach_impl)
 add_subdirectory(perf_event_attach_impl)
+if(UNIX AND NOT APPLE AND BPFTIME_BUILD_WITH_LIBBPF)
+  # The libbpf-backed kernel-user shared maps live in their own library so
+  # the core runtime links no libbpf. It has no frida/capstone dependency.
+  add_subdirectory(kernel_user_map_impl)
+endif()
 if(UNIX AND NOT APPLE)
   add_subdirectory(syscall_trace_attach_impl)
   # seccomp USER_NOTIF capture moved into syscall-server; the rootless
@@ -38,6 +43,8 @@ if(NOT MSVC)
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
       bpftime_perf_event_attach_impl
+      # bpftime_kernel_user_map_impl keeps exceptions: its moved Boost
+      # interprocess map storage was built that way inside runtime/.
       bpftime_syscall_trace_attach_impl
       bpftime_text_segment_transformer
       bpftime_nv_attach_impl

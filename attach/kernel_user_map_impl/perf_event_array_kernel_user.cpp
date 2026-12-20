@@ -20,7 +20,7 @@
 #include <spdlog/spdlog.h>
 #include <string>
 #include "spdlog/fmt/bin_to_hex.h"
-#include <bpf_map/shared/kernel_user_map_local.hpp>
+#include "kernel_user_map_local.hpp"
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
 #include <cerrno>
 #include <cstring>
