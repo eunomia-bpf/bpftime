@@ -16,7 +16,6 @@ target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${SPDLOG_INC
 target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_base_attach_impl spdlog::spdlog dl)
 
 if(APPLE)
-  target_sources(bpftime_frida_uprobe_attach_impl PRIVATE src/frida_attach_utils.cpp)
   # Frida's documented Darwin link set for the static gum library:
   # Foundation/CoreFoundation frameworks plus libbsm and libresolv; propagate
   # publicly so every consumer links standalone across gum versions.
