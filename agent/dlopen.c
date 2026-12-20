@@ -64,3 +64,33 @@ void *dlopen_as_caller(const char *name, int flags, const void *caller)
 		return open_dso(name, flags);
 	return open_by_name(open_dso, name, flags, caller);
 }
+
+typedef void (*control_fn)(const char *);
+extern void bpftime_agent_control(const char *);
+struct control_search {
+	const char *self;
+	control_fn found;
+};
+
+static int visit_module(struct dl_phdr_info *info, size_t size, void *data)
+{
+	struct control_search *ctx = data;
+	const char *name = info->dlpi_name;
+	if (!name || !*name || (ctx->self && !strcmp(name, ctx->self)))
+		return 0;
+	void *h = dlopen(name, RTLD_NOLOAD | RTLD_NOW);
+	if (!h)
+		return 0;
+	ctx->found = (control_fn)dlsym(h, "bpftime_agent_control");
+	dlclose(h);
+	return ctx->found && ctx->found != bpftime_agent_control;
+}
+
+control_fn find_local_control(void)
+{
+	Dl_info self;
+	struct control_search ctx = { 0 };
+	if (dladdr((void *)bpftime_agent_control, &self))
+		ctx.self = self.dli_fname;
+	return dl_iterate_phdr(visit_module, &ctx) ? ctx.found : NULL;
+}
