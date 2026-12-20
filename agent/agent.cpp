@@ -34,8 +34,6 @@ typedef int gboolean;
 #endif
 #include <cstdint>
 #include <dlfcn.h>
-#include <fcntl.h>
-#include <sys/mman.h>
 #ifdef __linux__
 #include <link.h>
 #include "bpftime_agent_ipc.h"
@@ -594,10 +592,6 @@ make_attach_private_data(const std::string_view &sv, int &err)
 	return priv_data;
 }
 
-#ifdef __APPLE__
-static bool darwin_shm_ready() noexcept;
-#endif
-
 static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 {
 	const pid_t current_init_pid =
@@ -666,26 +660,12 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 		if (!shm_lock.owns_lock())
 			return init_fail();
 
-#ifdef __APPLE__
-		// Boost.Interprocess keeps the Darwin session under
-		// /tmp/boost_interprocess, not in POSIX shared memory.
-		if (!darwin_shm_ready()) {
-			SPDLOG_ERROR("Unable to initialize shared memory {}",
-				     get_global_shm_name());
-			return init_fail();
-		}
-#else
-		if (int probe_fd = shm_open(get_global_shm_name(),
-					    O_RDONLY | O_CLOEXEC, 0);
-		    probe_fd >= 0) {
-			close(probe_fd);
-		} else {
+		if (!managed_shared_memory::exists(get_global_shm_name())) {
 			SPDLOG_ERROR(
 				"Unable to initialize shared memory {}: errno {}",
 				get_global_shm_name(), errno);
 			return init_fail();
 		}
-#endif
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
@@ -825,26 +805,11 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 #endif
 
 #ifdef __APPLE__
-// Darwin has no __libc_start_main; dyld runs this constructor. It stays inert
-// without a SHM session: one stack-only, access() of the
-// Boost.Interprocess path, no heap, thread or lock.
-static bool darwin_shm_ready() noexcept
-{
-	char path[320];
-	const char *name = get_global_shm_name();
-	bool ready = false;
-	if (name != nullptr && name[0] != '\0') {
-		int n = snprintf(path, sizeof(path),
-				 "/tmp/boost_interprocess/%s", name);
-		ready = n > 0 && static_cast<size_t>(n) < sizeof(path) &&
-			access(path, F_OK) == 0;
-	}
-	return ready;
-}
-
+// Darwin has no __libc_start_main. Keep dyld startup inert without a session.
 __attribute__((constructor)) static void bpftime_darwin_agent_entry() noexcept
 {
-	if (should_skip_agent_process() || !darwin_shm_ready())
+	if (should_skip_agent_process() ||
+	    !managed_shared_memory::exists(get_global_shm_name()))
 		return;
 	int stay_resident = 0;
 	injected_with_frida = false;

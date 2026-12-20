@@ -39,7 +39,7 @@ bpftime moves the entire eBPF execution model into **user space**:
   [Frida-gum](https://frida.re/), which writes trampolines into writable
   memory pages of the calling process — an operation every process may perform
   on its own memory under the hardened runtime.
-- Maps and handler state live in **Boost.Interprocess shared memory**, mapped
+- Maps and handler state live in **POSIX shared memory**, mapped
   into the process address space, with no kernel dependency.
 
 Because everything happens inside your own process, the usual blockers
@@ -65,7 +65,7 @@ flowchart TD
     B["Frida-Gum inline trampoline<br/>(uprobe / uretprobe / override / ureplace)<br/>macos-arm64 devkit 17.27.6"] -->|captured CPU context<br/>as bpftime pt_regs| C
     C["bpftime attach manager<br/>frida_uprobe_attach_impl"] --> D
     D["eBPF VM: uBPF<br/>interpreter or ARM64 / x86-64 JIT<br/>(llvmbpf also available)"] -->|helper calls| E
-    E["Boost.Interprocess shared memory<br/>array / hash / ring maps, handlers"]
+    E["POSIX shared memory<br/>array / hash / ring maps, handlers"]
     E -->|map_lookup / map_update| D
     D -->|program return value| B
     B -->|original function resumes| A
@@ -168,19 +168,12 @@ The demo computes both offsets with `offsetof(pt_regs, ...)` and embeds them in
 the same eBPF bytecode, so one program source runs correctly on both
 architectures — the only per-arch difference is two compile-time constants.
 
-### 4. Shared memory without POSIX shm: Boost.Interprocess on Darwin
+### 4. POSIX shared memory on Darwin
 
-macOS does not implement POSIX shared memory objects (`_POSIX_SHARED_MEMORY_OBJECTS`
-is undefined), so there is no `/dev/shm`. Boost.Interprocess transparently
-falls back to **memory-mapped files under `/tmp/boost_interprocess/`**, named
-after the segment. The example and its test driver therefore:
-
-- count open file descriptors through `/dev/fd` instead of `/proc/self/fd`;
-- assert cleanup against `/tmp/boost_interprocess/<name>` instead of
-  `/dev/shm/<name>`;
-- give every run a unique segment name (`bpftime-macos-demo-<pid>-<clock>`)
-  and remove it in the RAII cleanup path, leaving the directory empty after a
-  successful run.
+The demo uses `/bpt-demo-<pid>` to keep the name within Darwin's 30-character
+limit. The runtime adds a leading slash for callers that omit it. After
+cleanup the demo verifies that `shm_open` fails with `ENOENT` and counts open
+descriptors through `/dev/fd` on macOS and `/proc/self/fd` on Linux.
 
 ## Quick start on macOS
 
@@ -188,7 +181,7 @@ Prerequisites (Apple Silicon, macOS 11 or newer — tested on macOS 26.x with
 SIP enabled):
 
 ```sh
-brew install cmake ninja boost
+brew install cmake ninja
 git submodule update --init --recursive
 ```
 

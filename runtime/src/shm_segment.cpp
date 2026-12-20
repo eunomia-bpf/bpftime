@@ -2,8 +2,10 @@
 #include "shm_segment.hpp"
 #include <bpftime_runtime_rs.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <system_error>
+#include <unistd.h>
 
 namespace bpftime
 {
@@ -13,10 +15,29 @@ static span_word &span_at(segment_header *h, size_t off)
 {
 	return *reinterpret_cast<span_word *>(uintptr_t(h) + off);
 }
+// POSIX names include the slash. Leave room for a full NAME_MAX component.
+using name_buffer = char[NAME_MAX + 2];
+static const char *posix_name(const char *name, name_buffer &buf)
+{
+	if (!name || !*name)
+		return nullptr;
+	if (*name == '/')
+		return name;
+	size_t n = strnlen(name, NAME_MAX + 1);
+	if (n > NAME_MAX)
+		return nullptr;
+	buf[0] = '/';
+	memcpy(buf + 1, name, n + 1);
+	return buf;
+}
 managed_shared_memory::managed_shared_memory(segment_mode mode,
 					     const char *name, size_t bytes)
 	: readonly(mode == open_read_only)
 {
+	name_buffer buf;
+	name = posix_name(name, buf);
+	if (!name)
+		throw std::invalid_argument("invalid shared memory name");
 	bool create = mode == create_only || mode == open_or_create;
 	int fd = -1;
 	if (create) {
@@ -61,7 +82,19 @@ managed_shared_memory::~managed_shared_memory()
 }
 bool managed_shared_memory::remove(const char *name)
 {
-	return shm_unlink(name) == 0;
+	name_buffer buf;
+	name = posix_name(name, buf);
+	return name && shm_unlink(name) == 0;
+}
+bool managed_shared_memory::exists(const char *name) noexcept
+{
+	name_buffer buf;
+	name = posix_name(name, buf);
+	int fd = name ? shm_open(name, O_RDONLY | O_CLOEXEC, 0) : -1;
+	if (fd < 0)
+		return false;
+	close(fd);
+	return true;
 }
 void managed_shared_memory::writable() const
 {
