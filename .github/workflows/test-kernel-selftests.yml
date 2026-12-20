@@ -60,6 +60,8 @@ jobs:
             libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
             clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
             bc bison flex dwarves
+          sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime syscall-server and agent
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO

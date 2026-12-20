@@ -86,11 +86,12 @@ jobs:
       - name: Install dependencies
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg
+          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg curl ca-certificates
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov
+          dnf install -y lcov curl
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build for frida uprobe attach tests
         run: |

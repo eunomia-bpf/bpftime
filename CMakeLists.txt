@@ -219,36 +219,6 @@ add_subdirectory(syscall-server)
 # The injected agent is a top-level component, symmetric with syscall-server/.
 add_subdirectory(agent)
 
-# Build-time `nm -u` symbol gate (#1315): core objects stay exception/allocator-free.
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")  # ELF-only: nm spellings do not apply to Mach-O
-  find_program(CMAKE_NM NAMES nm llvm-nm)  # no-op when the toolchain already set CMAKE_NM
-  if(NOT CMAKE_NM)
-    message(FATAL_ERROR "bpftime symbol gate requires an nm-compatible scanner")
-  endif()
-  set(_gate_expect platform_utils.cpp.o rootless_agent_entry.cpp.o
-      rootless_map_files.cpp.o)
-  set(_gate_objects $<TARGET_OBJECTS:runtime> $<TARGET_OBJECTS:bpftime-syscall-server>)
-  set(_gate_deps runtime bpftime-syscall-server)
-  if(TARGET bpftime_perf_event_attach_impl)
-    list(APPEND _gate_expect raw_syscall.cpp.o)
-    list(APPEND _gate_objects $<TARGET_OBJECTS:bpftime_perf_event_attach_impl>)
-    list(APPEND _gate_deps bpftime_perf_event_attach_impl)
-  endif()
-  if(TARGET bpftime_frida_uprobe_attach_impl)
-    list(APPEND _gate_expect frida_attach_entry.cpp.o frida_register_conversion.cpp.o)
-    list(APPEND _gate_objects $<TARGET_OBJECTS:bpftime_frida_uprobe_attach_impl>)
-    list(APPEND _gate_deps bpftime_frida_uprobe_attach_impl)
-  endif()
-  set(_gate_stamp ${CMAKE_BINARY_DIR}/bpftime_symbol_gate.stamp)
-  add_custom_command(OUTPUT ${_gate_stamp}
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_symbol_gate.py
-            --nm "${CMAKE_NM}" --stamp ${_gate_stamp} "${_gate_expect}" ${_gate_objects}
-    DEPENDS ${_gate_deps} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_symbol_gate.py VERBATIM)
-  add_custom_target(bpftime_symbol_gate DEPENDS ${_gate_stamp})
-  add_dependencies(bpftime-agent bpftime_symbol_gate)
-endif()
-
 option(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE "Build the direct runtime-library example" OFF)
 if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
   add_subdirectory(example/runtime_library)

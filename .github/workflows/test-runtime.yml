@@ -129,7 +129,7 @@ jobs:
             cmake make gcc gcc-c++ \
             clang llvm llvm-devel \
             zlib-devel elfutils-libelf-devel pkgconf-pkg-config libasan \
-            boost-devel openssl-devel
+            boost-devel openssl-devel curl
       - name: Install Python3 (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
@@ -167,11 +167,12 @@ jobs:
       - name: Install lcov
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev clang
+          apt-get update -y && apt-get install -y lcov libzstd-dev libboost-all-dev gpg libssl-dev curl ca-certificates clang
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov openssl-devel
+          dnf install -y lcov openssl-devel curl
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
@@ -225,10 +226,9 @@ jobs:
           echo "readelf -d NEEDED entries (no libstdc++.so):"
           readelf -d "$AGENT" | grep NEEDED
           echo "Remaining undefined C++ ABI symbols (informational; tracked by #1308/#1281/#1411):"
-          nm -u --demangle "$AGENT" | grep -E 'std::|__cxa|__gnu_cxx|typeinfo|vtable' | sort -u
-          # The count varies with distro/compiler, so only the NEEDED
-          # libstdc++.so check above is gated; print the count for tracking.
-          nm -u --demangle "$AGENT" | grep -cE 'std::|__cxa|__gnu_cxx|typeinfo|vtable' | sed 's/^/Undefined C++ ABI symbol count: /'
+          nm -u --demangle "$AGENT" | sort -u | awk '
+            /std::|__cxa|__gnu_cxx|typeinfo|vtable/ { print; ++count }
+            END { printf "Undefined C++ ABI symbol count: %d\n", count }'
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |

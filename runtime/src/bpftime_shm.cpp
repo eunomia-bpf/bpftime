@@ -13,8 +13,55 @@
 #include <bpftime_shm_internal.hpp>
 #include <variant>
 
+#include <bpftime_gpu_hooks.hpp>
 using namespace bpftime;
 
+// Weak fallbacks for a CPU-only build without the NVIDIA GPU attach backend;
+// the backend's strong definitions override these when it is linked.
+extern "C" __attribute__((weak)) void *bpftime_gpu_create_attach_state(void)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_destroy_attach_state(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_start_watcher(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_stop_watcher(void *)
+{
+}
+extern "C" __attribute__((weak)) void *bpftime_gpu_comm_shared_mem(void *)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) bool
+bpftime_gpu_is_nv_attach_private_data(void *)
+{
+	return false;
+}
+extern "C" __attribute__((weak)) int
+bpftime_gpu_instantiate_link(void *, void *, void *, const void *, size_t,
+			     const char *, int, int *)
+{
+	return -ENOTSUP;
+}
+extern "C" __attribute__((weak)) bool bpftime_gpu_register_host_memory(void *,
+								       size_t)
+{
+	return false;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_unregister_host_memory(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_before_shm_unmap(void)
+{
+}
+extern "C" __attribute__((weak)) int
+bpftime_gpu_poll_ringbuf(int, void *, void (*)(const void *, uint64_t, void *))
+{
+	return -ENOTSUP;
+}
 int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 {
 	return shm_holder.global_shared_memory.add_bpf_link(fd, args);
@@ -159,15 +206,15 @@ int bpftime_perf_event_disable(int fd)
 
 int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd)
 {
-	return shm_holder.global_shared_memory.attach_perf_to_bpf(perf_fd,
-								  bpf_fd, {});
+	return shm_holder.global_shared_memory.attach_perf_to_bpf(
+		-1, perf_fd, bpf_fd, {});
 }
 
 int bpftime_attach_perf_to_bpf_with_cookie(int perf_fd, int bpf_fd,
 					   uint64_t cookie)
 {
 	return shm_holder.global_shared_memory.attach_perf_to_bpf(
-		perf_fd, bpf_fd, cookie);
+		-1, perf_fd, bpf_fd, cookie);
 }
 
 int bpftime_get_current_thread_cookie(uint64_t *out)
@@ -461,8 +508,6 @@ int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
 int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
 				 void (*fn)(const void *, uint64_t, void *))
 {
-	auto &shm = shm_holder.global_shared_memory;
-	shm.poll_gpu_ringbuf_map(mapfd, fn, ctx);
-	return 0;
+	return bpftime_gpu_poll_ringbuf(mapfd, ctx, fn);
 }
 #endif

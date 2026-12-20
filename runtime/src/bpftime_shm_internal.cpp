@@ -13,6 +13,7 @@
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <bpftime_shm_internal.hpp>
+#include <bpftime_gpu_hooks.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
 #endif
@@ -28,16 +29,6 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-#include <cuda_runtime.h>
-#include <cuda_runtime_api.h>
-#include <cuda.h>
-#include <bpf_attach_ctx.hpp>
-namespace bpftime
-{
-void stop_cuda_watcher_before_shm_unmap();
-} // namespace bpftime
-#endif
 #endif
 #include <unistd.h>
 #include <variant>
@@ -63,9 +54,9 @@ extern "C" void bpftime_destroy_global_shm()
 {
 	using namespace bpftime;
 	if (global_shm_initialized.load(std::memory_order_acquire)) {
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-		stop_cuda_watcher_before_shm_unmap();
-#endif
+		// Weak no-op in CPU-only builds; the NVIDIA backend stops its
+		// watcher thread before the shared-memory segment is torn down.
+		bpftime_gpu_before_shm_unmap();
 		// SPDLOG_INFO("Global shm destructed");
 		shm_holder.global_shared_memory.~bpftime_shm();
 		// Make this idempotent: clear the flag so a later explicit call
@@ -123,11 +114,45 @@ static __attribute__((destructor(101))) void __destruct_shm()
 
 	bpftime_destroy_global_shm();
 }
+// Optional companion predicate implemented by the local epoll code at global
+// scope. The weak reference keeps standalone libruntime free of any link
+// dependency on the syscall-server: the symbol is null when local_epoll is
+// not linked, and standalone slot allocation is then a plain handler-table
+// scan. When present, standalone allocation skips live epoll numbers so a
+// handler slot is never handed out on top of a local epoll.
+#if defined(__APPLE__)
+// Mach-O has no weak undefined references: a plain weak declaration stays a
+// hard undefined symbol and the Darwin link fails when local_epoll is not
+// linked in. Ship a weak fallback definition instead; a strong definition
+// from a linked local epoll companion overrides it, keeping the same
+// semantics as the ELF weak reference below.
+__attribute__((weak)) int bpftime_is_epoll_handler(int fd)
+{
+	return 0;
+}
+#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) int bpftime_is_epoll_handler(int fd);
+#define BPFTIME_HAS_WEAK_EPOLL_PREDICATE 1
+#endif
 
 namespace bpftime
 {
 
 bpftime_shm_holder shm_holder;
+
+static handle_fd_reserve_hook handle_fd_reserve = nullptr;
+static handle_fd_release_hook handle_fd_release = nullptr;
+
+void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook)
+{
+	handle_fd_reserve = hook;
+}
+
+void set_handle_fd_release_hook(handle_fd_release_hook hook)
+{
+	handle_fd_release = hook;
+}
 
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
@@ -291,10 +316,6 @@ int bpftime_shm::reserve_long_name(const char *name, std::size_t inline_cap)
 int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 				 bool retprobe)
 {
-	int new_fd = fd.has_value() ? *fd : open_fake_fd();
-	SPDLOG_INFO(
-		"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
-		new_fd, func_name, retprobe);
 	char attach_string[BPFTIME_LONG_NAME_LEN + 16];
 	std::snprintf(attach_string, sizeof(attach_string), "rocm:%s%s",
 		      retprobe ? "exit:" : "entry:", func_name);
@@ -302,11 +323,17 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 		reserve_long_name(attach_string, BPFTIME_ATTACH_ARG_LEN);
 	if (long_name_idx < -1)
 		return long_name_idx;
-	int rc = manager->set_handler(
-		new_fd,
-		bpftime::bpf_perf_event_handler(1018, attach_string,
-						segment, long_name_idx),
-		segment);
+	int rc = install_new_handler(fd.value_or(-1), [&](int slot) {
+		SPDLOG_INFO(
+			"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
+			slot, func_name, retprobe);
+		return manager->set_handler(
+			slot,
+			bpftime::bpf_perf_event_handler(
+				1018, attach_string, segment,
+				long_name_idx),
+			segment);
+	});
 	if (rc < 0)
 		manager->release_long_name(long_name_idx);
 	return rc;
@@ -319,16 +346,15 @@ int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
 		reserve_long_name(func_name, BPFTIME_FUNC_NAME_LEN);
 	if (long_name_idx < -1)
 		return long_name_idx;
-	int new_fd = fd.has_value() ? *fd : open_fake_fd();
-	SPDLOG_DEBUG(
-		"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
-		new_fd, func_name, addr, retprobe, ref_ctr_off);
-
-	int rc = set_handler_or_enomem(new_fd, [&]() {
+	int rc = install_new_handler(fd.value_or(-1), [&](int slot) {
+		SPDLOG_DEBUG(
+			"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
+			slot, func_name, addr, retprobe, ref_ctr_off);
 		return manager->set_handler(
-			new_fd,
-			bpftime::bpf_perf_event_handler(retprobe, addr, func_name,
-							ref_ctr_off, segment,
+			slot,
+			bpftime::bpf_perf_event_handler(retprobe, addr,
+							func_name, ref_ctr_off,
+							segment,
 							long_name_idx),
 			segment);
 	});
@@ -341,17 +367,15 @@ int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 {
 	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
 		return -ENAMETOOLONG;
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-	}
-	SPDLOG_DEBUG("Set fd {} to uprobe, pid={}, name={}, offset={}", fd, pid,
-		     name, offset);
-	return set_handler_or_enomem(fd, [&]() {
+	// if fd is negative, we need to create a new fd for allocating
+	return install_new_handler(fd, [&](int slot) {
+		SPDLOG_DEBUG("Set fd {} to uprobe, pid={}, name={}, offset={}",
+			     slot, pid, name, offset);
 		return manager->set_handler(
-			fd,
-			bpftime::bpf_perf_event_handler{ retprobe, offset, pid, name,
-							 ref_ctr_off, segment },
+			slot,
+			bpftime::bpf_perf_event_handler{ retprobe, offset, pid,
+							 name, ref_ctr_off,
+							 segment },
 			segment);
 	});
 }
@@ -361,43 +385,34 @@ int bpftime_shm::add_uprobe_override(int fd, int pid, const char *name,
 {
 	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
 		return -ENAMETOOLONG;
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-	}
-	SPDLOG_DEBUG("Set fd {} to ureplace, pid={}, name={}, offset={}", fd,
-		     pid, name, offset);
-	if (is_replace) {
-		return set_handler_or_enomem(fd, [&]() {
+	// if fd is negative, we need to create a new fd for allocating
+	return install_new_handler(fd, [&](int slot) {
+		SPDLOG_DEBUG("Set fd {} to ureplace, pid={}, name={}, offset={}",
+			     slot, pid, name, offset);
+		if (is_replace) {
 			return manager->set_handler(
-				fd,
+				slot,
 				bpf_perf_event_handler(
-					bpf_event_type::BPF_TYPE_UREPLACE, offset,
-					pid, name, segment, true),
-				segment);
-		});
-	} else {
-		return set_handler_or_enomem(fd, [&]() {
-			return manager->set_handler(
-				fd,
-				bpf_perf_event_handler(
-					bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE,
+					bpf_event_type::BPF_TYPE_UREPLACE,
 					offset, pid, name, segment, true),
 				segment);
-		});
-	}
+		}
+		return manager->set_handler(
+			slot,
+			bpf_perf_event_handler(
+				bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE,
+				offset, pid, name, segment, true),
+			segment);
+	});
 }
 
 int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 {
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-	}
-	return set_handler_or_enomem(fd, [&]() {
+	return install_new_handler(fd, [&](int slot) {
 		return manager->set_handler(
-			fd,
-			bpftime::bpf_perf_event_handler(pid, tracepoint_id, segment),
+			slot,
+			bpftime::bpf_perf_event_handler(pid, tracepoint_id,
+							segment),
 			segment);
 	});
 }
@@ -405,18 +420,18 @@ int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 int bpftime_shm::add_software_perf_event(int cpu, int32_t sample_type,
 					 int64_t config)
 {
-	return add_software_perf_event(open_fake_fd(), cpu, sample_type,
-				       config);
+	return add_software_perf_event(-1, cpu, sample_type, config);
 }
 
 int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
-	return set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd,
-					    bpftime::bpf_perf_event_handler(
-						    cpu, sample_type, config, segment),
-					    segment);
+	return install_new_handler(fd, [&](int slot) {
+		return manager->set_handler(
+			slot,
+			bpftime::bpf_perf_event_handler(cpu, sample_type,
+							config, segment),
+			segment);
 	});
 }
 
@@ -442,39 +457,23 @@ int bpftime_shm::configure_software_perf_event(int fd,
 	return 0;
 }
 
-int bpftime_shm::attach_perf_to_bpf(int perf_fd, int bpf_fd,
+int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
 	if (!is_perf_fd(perf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
-	return add_bpf_prog_attach_target(perf_fd, bpf_fd, cookie);
-}
-
-int bpftime_shm::add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
-					    std::optional<uint64_t> cookie)
-{
-	SPDLOG_DEBUG("Try attaching prog fd {} to perf fd {}, with cookie = {}",
-		     bpf_fd, perf_fd, cookie.has_value());
-	if (cookie) {
-		SPDLOG_DEBUG("With cookie: {}", *cookie);
-	}
-
 	if (!is_prog_fd(bpf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a prog fd", bpf_fd);
-		errno = ENOENT;
-		return -1;
+		return -ENOENT;
 	}
-	int next_id = open_fake_fd();
-	if (next_id < 0) {
-		SPDLOG_ERROR("Unable to find an available id: {}", next_id);
-		return -ENOSPC;
-	}
-	return set_handler_or_enomem(next_id, [&]() {
-		return manager->set_handler(next_id, bpf_link_handler(bpf_fd, perf_fd,
-									cookie),
+	SPDLOG_DEBUG("Attaching prog fd {} to perf fd {}, cookie={}",
+		     bpf_fd, perf_fd, cookie.has_value());
+	return install_new_handler(fd, [&](int slot) {
+		return manager->set_handler(slot,
+					    bpf_link_handler(bpf_fd, perf_fd,
+							     cookie),
 					    segment);
 	});
 }
@@ -626,34 +625,57 @@ bool bpftime_shm::is_perf_fd(int fd) const
 	return std::holds_alternative<bpftime::bpf_perf_event_handler>(handler);
 }
 
-int bpftime_shm::open_fake_fd()
+int bpftime_shm::allocate_unused_slot()
 {
-	int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-	if (fd >= 0 && fd <= 2) {
-		// A handle must never occupy stdin/stdout/stderr, even if
-		// one of them was closed and open() reused the number. Move
-		// the descriptor above fd 2 atomically and release the low
-		// descriptor instead of leaking it like the old dup() loop.
-		int duped = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-		int err = errno;
-		// Slots below 3 are never allocated in the handler table, so
-		// the interposed close() on this low fd cannot disturb an
-		// existing mocked handler.
-		close(fd);
-		if (duped < 0)
-			return -err;
-		fd = duped;
+	if (!manager)
+		return -1;
+	// Syscall-server mode: the kernel chooses the number while reserving
+	// a real descriptor, so automatic allocation can never hand it to
+	// another host fd. Explicit dup2/dup3 replacement and syscalls that
+	// bypass the server follow normal OS fd replacement semantics. A slot
+	// another process still occupies in the shared table is skipped by
+	// raising the reservation floor and trying again.
+	if (handle_fd_reserve != nullptr) {
+		int min_fd = 3;
+		for (;;) {
+			int fd = handle_fd_reserve(min_fd);
+			if (fd < 0)
+				return -1;
+			if (static_cast<std::size_t>(fd) >= manager->size()) {
+				handle_fd_release(fd);
+				SPDLOG_ERROR(
+					"No free handler slot in shared memory");
+				return -ENOSPC;
+			}
+			if (!manager->is_allocated(fd))
+				return fd;
+			handle_fd_release(fd);
+			min_fd = fd + 1;
+		}
 	}
-	if (fd < 0) {
-		// open/fcntl failed; errno is already set by libc.
-		return -errno;
+	// Standalone mode: a pure shared-memory index, high end downward and
+	// never 0..2, without touching the OS descriptor table. A local epoll
+	// occupies no handler-table slot, so skip its numbers through the
+	// optional weak predicate when the epoll companion is linked.
+	for (std::size_t i = manager->size(); i-- > 3;) {
+		int slot = static_cast<int>(i);
+		if (manager->is_allocated(slot))
+			continue;
+#ifdef BPFTIME_HAS_WEAK_EPOLL_PREDICATE
+		if (bpftime_is_epoll_handler != nullptr &&
+		    bpftime_is_epoll_handler(slot))
+			continue;
+#endif
+		return slot;
 	}
-	if ((std::size_t)fd >= manager->size()) {
-		SPDLOG_ERROR("open_fake_fd: fd {} exceeds handler pool size {}", fd, manager->size());
-		close(fd);
-		return -ENOSPC;
-	}
-	return fd;
+	SPDLOG_ERROR("No free handler slot in shared memory");
+	return -ENOSPC;
+}
+
+void bpftime_shm::release_unused_slot(int fd)
+{
+	if (handle_fd_release != nullptr)
+		handle_fd_release(fd);
 }
 
 // handle bpf commands to load a bpf program
@@ -662,18 +684,15 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 {
 	if (shm_name_length(prog_name) >= BPFTIME_HANDLER_NAME_LEN)
 		return -ENAMETOOLONG;
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-	}
-	SPDLOG_DEBUG(
-		"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
-		fd, prog_name, prog_type, insn_cnt);
-	return set_handler_or_enomem(fd, [&]() {
+	// if fd is negative, we need to create a new fd for allocating
+	return install_new_handler(fd, [&](int slot) {
+		SPDLOG_DEBUG(
+			"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
+			slot, prog_name, prog_type, insn_cnt);
 		return manager->set_handler(
-			fd,
-			bpftime::bpf_prog_handler(segment, insn, insn_cnt, prog_name,
-						  prog_type),
+			slot,
+			bpftime::bpf_prog_handler(segment, insn, insn_cnt,
+						  prog_name, prog_type),
 			segment);
 	});
 }
@@ -685,8 +704,8 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		errno = EINVAL;
 		return -1;
 	}
-	// Validate before allocating an fd so error paths don't leak the fd that
-	// open_fake_fd() would otherwise create.
+	// Validate before allocating a slot so error paths never reserve a
+	// handler that the caller cannot use.
 	if (!is_prog_fd(args->prog_fd)) {
 		errno = EBADF;
 		return -1;
@@ -713,21 +732,21 @@ int bpftime_shm::add_bpf_link(int fd, struct bpf_link_create_args *args)
 		errno = EBADF;
 		return -1;
 	}
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-	}
-	return set_handler_or_enomem(fd, [&]() {
-		return manager->set_handler(fd, bpftime::bpf_link_handler(*args),
+	return install_new_handler(fd, [&](int slot) {
+		return manager->set_handler(slot,
+					    bpftime::bpf_link_handler(*args),
 					    segment);
 	});
 }
 
 void bpftime_shm::close_fd(int fd)
 {
-	if (manager) {
+	if (manager)
 		manager->clear_id_at(fd, segment);
-	}
+	// In syscall-server mode this closes the real descriptor backing
+	// the slot; standalone it is a no-op.
+	if (handle_fd_release != nullptr)
+		handle_fd_release(fd);
 }
 
 bool bpftime_shm::is_exist_fake_fd(int fd) const
@@ -1021,15 +1040,14 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 	shm_generation =
 		next_shm_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 	bpftime_set_probe_read_window_config(get_runtime_config());
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
 	if (open_type == shm_open_type::SHM_OPEN_ONLY) {
 		// Register the whole shm segment for device mapping: map values
 		// returned by host-side lookups live in this segment and need a
-		// device-visible alias. The helper mailbox is per-process pinned
-		// memory owned by CUDAContext, not part of the segment.
-		register_cuda_host_memory();
+		// device-visible alias. The GPU attach backend owns the actual
+		// CUDA registration; the weak fallback is a no-op on CPU builds.
+		bpftime_gpu_register_host_memory(segment.get_address(),
+						 segment.get_size());
 	}
-#endif
 
 }
 
@@ -1091,53 +1109,39 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 {
 	if (shm_name_length(name) >= BPFTIME_HANDLER_NAME_LEN)
 		return -ENAMETOOLONG;
-	bool fd_self_allocated = false;
-	if (fd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		fd = open_fake_fd();
-		fd_self_allocated = true;
-		if (fd < 0)
-			return fd;
-	}
-	if (!manager) {
+	// if fd is negative, we need to create a new fd for allocating
+	if (!manager)
 		return -1;
-	}
+	return install_new_handler(fd, [&](int slot) {
 #ifdef ENABLE_BPFTIME_VERIFIER
-	auto helpers = verifier::get_map_descriptors();
-	helpers[fd] = verifier::BpftimeMapDescriptor{
-		.original_fd = fd,
-		.type = static_cast<uint32_t>(attr.type),
-		.key_size = attr.key_size,
-		.value_size = attr.value_size,
-		.max_entries = attr.max_ents,
-		.inner_map_fd = static_cast<unsigned int>(-1)
-	};
-	verifier::set_map_descriptors(helpers);
+		auto helpers = verifier::get_map_descriptors();
+		helpers[slot] = verifier::BpftimeMapDescriptor{
+			.original_fd = slot,
+			.type = static_cast<uint32_t>(attr.type),
+			.key_size = attr.key_size,
+			.value_size = attr.value_size,
+			.max_entries = attr.max_ents,
+			.inner_map_fd = static_cast<unsigned int>(-1)
+		};
+		verifier::set_map_descriptors(helpers);
 #endif
-	int rc = set_handler_or_enomem(fd, [&]() {
-		if (!std::holds_alternative<unused_handler>(manager->get_handler(fd))) {
+		if (!std::holds_alternative<unused_handler>(
+			    manager->get_handler(slot))) {
 			SPDLOG_DEBUG(
 				"Creating map handler at {}, which must destroy the existing handler");
-			manager->clear_id_at(fd, segment);
+			manager->clear_id_at(slot, segment);
 		}
 		return manager->set_handler(
-			fd, bpftime::bpf_map_handler(fd, name, segment, attr), segment);
+			slot, bpftime::bpf_map_handler(slot, name, segment,
+						       attr),
+			segment);
 	});
-	if (rc < 0 && fd_self_allocated) {
-		// set_handler already rolled back the handler slot; close the OS
-		// fd allocated in this call so failed creates do not leak fds.
-		close(fd);
-	}
-	return rc;
 }
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
-	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)). Without this
-	// guard the source slot would be treated as the slot to replace,
-	// freeing the live map through map_free() and then rebuilding a
-	// handler from the just-cleared state. Negative newfd means "allocate
-	// a fresh slot" and never collides.
+	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)); a
+	// negative newfd allocates a fresh slot and never collides.
 	if (newfd >= 0 && oldfd == newfd) {
 		errno = EINVAL;
 		return -1;
@@ -1148,8 +1152,13 @@ int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 		return -1;
 	}
 	if (newfd < 0) {
-		// if fd is negative, we need to create a new fd for allocating
-		newfd = open_fake_fd();
+		// Release the fresh slot's claim if the dup fails below.
+		if ((newfd = allocate_unused_slot()) < 0)
+			return newfd;
+		const int rc = dup_bpf_map(oldfd, newfd);
+		if (rc < 0)
+			release_unused_slot(newfd);
+		return rc;
 	}
 	if (!manager) {
 		return -1;
@@ -1304,100 +1313,19 @@ int bpftime_shm::add_custom_perf_event(int type, const char *attach_argument)
 		reserve_long_name(attach_argument, BPFTIME_ATTACH_ARG_LEN);
 	if (long_name_idx < -1)
 		return long_name_idx;
-	int fd = open_fake_fd();
-	if (fd < 0) {
-		SPDLOG_ERROR("Unable to allocate id for custom perf event: {}",
-			     errno);
-		manager->release_long_name(long_name_idx);
-		return fd;
-	}
-	int rc = set_handler_or_enomem(fd, [&]() {
+	int rc = install_new_handler(-1, [&](int slot) {
 		return manager->set_handler(
-			fd,
+			slot,
 			bpf_perf_event_handler(type, attach_argument, segment,
 					       long_name_idx),
 			segment);
 	});
 	if (rc < 0) {
 		manager->release_long_name(long_name_idx);
-		close(fd);
 		return rc;
 	}
-	return fd;
+	return rc;
 }
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-bool bpftime_shm::register_cuda_host_memory()
-{
-	if (open_type != shm_open_type::SHM_OPEN_ONLY) {
-		SPDLOG_WARN("Only agent side can register cuda host memory");
-		return false;
-	}
-
-	const auto prefault_range = [](void *addr, std::size_t size) {
-		constexpr std::size_t kPageSize = 4096;
-		volatile unsigned char sink = 0;
-		auto *p = static_cast<volatile unsigned char *>(addr);
-		for (std::size_t i = 0; i < size; i += kPageSize) {
-			sink ^= p[i];
-		}
-	};
-
-	// Ensure we can map host memory into device address space
-	cudaError_t flag_err = cudaSetDeviceFlags(cudaDeviceMapHost);
-	if (flag_err != cudaSuccess &&
-	    flag_err != cudaErrorSetOnActiveProcess) {
-		SPDLOG_WARN("cudaSetDeviceFlags(cudaDeviceMapHost) failed: {}",
-			    cudaGetErrorString(flag_err));
-	}
-	if (flag_err == cudaErrorSetOnActiveProcess) {
-		// Clear the sticky error
-		cudaGetLastError();
-	}
-
-	// 1. Get the base address and size of the Boost.Interprocess segment
-	void *base_addr = segment.get_address(); // Starting address
-	std::size_t seg_size = segment.get_size(); // Total bytes in segment
-	prefault_range(base_addr, seg_size);
-
-	// 2. Register with CUDA
-	cudaError_t err = cudaHostRegister(
-		base_addr, seg_size,
-		cudaHostRegisterMapped | cudaHostRegisterPortable);
-	if (err != cudaSuccess) {
-		SPDLOG_ERROR("cudaHostRegister() failed: {}",
-			     cudaGetErrorString(err));
-		return false;
-	}
-
-	SPDLOG_INFO("Registered shared memory with CUDA: addr={} size={}",
-		    base_addr, seg_size);
-	cuda_host_memory_registered = true;
-	return true;
-}
-
-uintptr_t bpftime_shm::get_cuda_segment_device_base()
-{
-	if (cuda_segment_device_base.has_value())
-		return *cuda_segment_device_base;
-
-	uintptr_t result = 0;
-	if (cuda_host_memory_registered && segment.get_address() != nullptr) {
-		void *device_ptr = nullptr;
-		cudaError_t err = cudaHostGetDevicePointer(
-			&device_ptr, segment.get_address(), 0);
-		if (err == cudaSuccess) {
-			result = reinterpret_cast<uintptr_t>(device_ptr);
-		} else {
-			cudaGetLastError();
-			SPDLOG_WARN(
-				"cudaHostGetDevicePointer() for shm segment failed: {}",
-				cudaGetErrorString(err));
-		}
-	}
-	cuda_segment_device_base = result;
-	return result;
-}
-#endif
 bpftime::bpftime_shm::~bpftime_shm()
 {
 	// Late host closes (including logger files) use native syscalls after
@@ -1419,27 +1347,9 @@ bpftime::bpftime_shm::~bpftime_shm()
 	}
 
 	void *base_addr = segment.get_address();
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	if (!cuda_host_memory_registered) {
-		return;
-	}
-	cuda_host_memory_registered = false;
-	cudaError_t err = cudaHostUnregister(base_addr);
-	// Use fprintf here to avoid spdlog de-initialized issues
-	if (err != cudaSuccess) {
-		// Suppress noisy teardown errors which are benign during
-		// shutdown
-		if (err == cudaErrorCudartUnloading ||
-		    err == cudaErrorInvalidValue ||
-		    err == cudaErrorInsufficientDriver) {
-			return;
-		}
-		fprintf(stderr, "cudaHostUnregister() failed: %s\n",
-			cudaGetErrorString(err));
-		return;
-	}
-	fprintf(stderr, "bpftime_shm: Unregistered host memory from CUDA\n");
-#endif
+	// Weak no-op on CPU-only builds; the NVIDIA backend releases the device
+	// registration of this process's segment view.
+	bpftime_gpu_unregister_host_memory(base_addr);
 }
 
 bool bpftime_shm::add_pid_into_alive_agent_set(int pid)
@@ -1505,29 +1415,4 @@ void bpftime_shm::reset_server_state()
 	}
 	manager->clear_all(segment);
 }
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-int bpftime_shm::poll_gpu_ringbuf_map(int mapfd,
-					      gpu_ringbuf_drain_callback fn,
-					      void *fn_ctx)
-{
-	if (!is_map_fd(mapfd)) {
-		SPDLOG_ERROR("Expected {} to be a mapfd", mapfd);
-		return -1;
-	}
-	auto *map_handler =
-		std::get_if<bpf_map_handler>(&manager->get_handler(mapfd));
-	auto impl_opt = map_handler ?
-			       map_handler->try_get_nv_gpu_ringbuf_map_impl() :
-			       std::nullopt;
-	if (!impl_opt) {
-		SPDLOG_ERROR(
-			"Failed to get nv_gpu_ringbuf_map_impl for mapfd {}",
-			mapfd);
-		return -1;
-	}
-	auto &impl = *impl_opt;
-	return impl->drain_data(fn, fn_ctx);
-}
-
-#endif
 } // namespace bpftime

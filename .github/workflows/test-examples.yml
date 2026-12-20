@@ -62,6 +62,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Install library example build dependencies
@@ -122,11 +123,12 @@ jobs:
       - name: Install lcov (Ubuntu)
         if: ${{matrix.container.name=='ubuntu'}}
         run: |
-          apt-get update -y && apt-get install -y lcov tree libssl-dev
+          apt-get update -y && apt-get install -y lcov tree libssl-dev curl ca-certificates
       - name: Install lcov (Fedora)
         if: ${{matrix.container.name =='fedora'}}
         run: |
-          dnf install -y lcov tree openssl-devel
+          dnf install -y lcov tree openssl-devel curl
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build and install runtime (with llvm-jit)
         if: ${{matrix.enable_jit}}
         run: |

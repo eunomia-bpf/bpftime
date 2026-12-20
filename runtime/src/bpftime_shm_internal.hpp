@@ -363,11 +363,25 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
-// Allocation-free callbacks for pid-set iteration and GPU ringbuf draining:
-// a plain function pointer plus an opaque caller context.
+// Allocation-free callback for pid-set iteration.
 using pid_iterate_callback = void (*)(int pid, void *ctx);
-using gpu_ringbuf_drain_callback =
-	void (*)(const void *buf, uint64_t size, void *ctx);
+
+// Syscall-server handle descriptor hooks. When a syscall server is active it
+// installs both hooks: every handle slot is then backed by a real kernel
+// descriptor (a cloexec /dev/null fd) held for the slot's whole lifetime, so
+// the kernel cannot return that number from automatic descriptor allocation
+// (open(2)/openat(2), socket(2), pipe(2), dup(2), fcntl(F_DUPFD)/
+// F_DUPFD_CLOEXEC), matching normal Linux BPF fd behavior. An explicit
+// dup2(2)/dup3(2) replacement onto an already-open number, or a raw syscall
+// bypassing the syscall server, follows the OS's normal fd replacement
+// semantics rather than an extra fd-tracking state machine. The reserve hook
+// returns a descriptor at a number >= its argument, or -1; the release hook
+// closes one. Both stay null in standalone libruntime processes, where
+// handles occupy shared-memory slots without touching OS descriptors.
+using handle_fd_reserve_hook = int (*)(int min_fd);
+void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook);
+using handle_fd_release_hook = void (*)(int fd);
+void set_handle_fd_release_hook(handle_fd_release_hook hook);
 
 // global bpftime share memory
 class bpftime_shm {
@@ -397,11 +411,6 @@ class bpftime_shm {
 	// local agent config can be used for test or local process
 	std::optional<struct runtime_config> local_runtime_config;
 	uint64_t shm_generation = 0;
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool cuda_host_memory_registered = false;
-	// Cached device-visible base address of the shm segment in this process.
-	std::optional<uintptr_t> cuda_segment_device_base;
-#endif
 
     public:
 	std::pair<void *, size_t> mapped_region() const
@@ -553,7 +562,28 @@ private:
 		}
 	}
 
+	// fd >= 0 uses the reserved slot; fd < 0 allocates one. Standalone
+	// creation is single-threaded, so -EEXIST is never retried.
+	template <typename Make> int install_new_handler(int fd, Make &&make)
+	{
+		const bool allocated = fd < 0;
+		if (allocated && (fd = allocate_unused_slot()) < 0)
+			return fd;
+		const int rc =
+			set_handler_or_enomem(fd, [&] { return make(fd); });
+		if (rc < 0 && allocated)
+			release_unused_slot(fd);
+		return rc;
+	}
+
 public:
+	// Pick a free handler slot. With the syscall-server hooks installed
+	// the slot comes backed by a reserved kernel descriptor; standalone
+	// it is a pure shared-memory index, high end downward, never 0..2.
+	int allocate_unused_slot();
+	// Release a slot that never received a handler: close its reserved
+	// descriptor in syscall-server mode, otherwise a no-op.
+	void release_unused_slot(int fd);
 	bool is_ringbuf_map_fd(int fd) const;
 	bool is_array_map_fd(int fd) const;
 
@@ -576,8 +606,6 @@ public:
 	bool is_perf_fd(int fd) const;
 
 	bool is_prog_array_map_fd(int fd) const;
-
-	int open_fake_fd();
 
 	// handle bpf commands to load a bpf program
 	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
@@ -645,13 +673,10 @@ public:
 	int add_uprobe_override(int fd, int pid, const char *name,
 				uint64_t offset, bool is_replace);
 
-	// check and attach a perf event to a bpf program
-	int attach_perf_to_bpf(int perf_fd, int bpf_fd,
-			       std::optional<uint64_t> cookie);
-
-	// add a attach target to a bpf program without checking the perf event
-	int add_bpf_prog_attach_target(int perf_fd, int bpf_fd,
-				       std::optional<uint64_t> cookie);
+	// Attach a link to perf_fd. fd < 0 allocates a standalone slot;
+	// fd >= 0 installs at the caller-reserved slot (syscall server).
+	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
+			       std::optional<uint64_t> cookie = {});
 
 	// enable a perf event
 	int perf_event_enable(int fd) const;
@@ -682,8 +707,6 @@ public:
 	{
 		return open_type;
 	}
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool register_cuda_host_memory();
 	// Host base address and size of the shm segment. Map values returned by
 	// host-side lookups live inside this segment, so device-visible pointers
 	// must be derived from the segment base, not from a mailbox object.
@@ -695,13 +718,12 @@ public:
 	{
 		return segment.get_size();
 	}
-	// Device-visible base address of the registered shm segment in this
-	// process. Returns 0 when the segment was not registered for the device.
-	uintptr_t get_cuda_segment_device_base();
-	int poll_gpu_ringbuf_map(int mapfd,
-				 gpu_ringbuf_drain_callback fn,
-				 void *fn_ctx);
-#endif
+	// Segment used by attach-side map backends (e.g. the GPU maps under
+	// attach/nv_attach_impl) to construct their shared-memory objects.
+	boost::interprocess::managed_shared_memory &get_managed_segment()
+	{
+		return segment;
+	}
 	~bpftime_shm();
 };
 
