@@ -21,7 +21,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
-if(NOT DEFINED SPDLOG_INCLUDE)
+if(BPFTIME_LLVM_JIT AND NOT DEFINED SPDLOG_INCLUDE)
   message(STATUS "Adding spdlog seperately..")
   # spdlog: compile without C++ exceptions (exports SPDLOG_NO_EXCEPTIONS and FMT_EXCEPTIONS=0)
   set(SPDLOG_NO_EXCEPTIONS ON CACHE BOOL "Compile spdlog without C++ exceptions" FORCE)
@@ -41,12 +41,8 @@ endif()
 add_subdirectory(compat)
 add_subdirectory(vm-core)
 
-if(NOT MSVC)
-  foreach(_target IN ITEMS bpftime_vm bpftime_ubpf_vm_obj bpftime_llvm_vm_obj)
-    if(TARGET ${_target})
-      target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
-    endif()
-  endforeach()
+if(TARGET bpftime_llvm_vm_obj AND NOT MSVC)
+  target_compile_options(bpftime_llvm_vm_obj PRIVATE -fno-exceptions)
 endif()
 
 #
@@ -61,8 +57,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
       test/ubpf_lifetime.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
     target_link_libraries(bpftime_ubpf_lifetime_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_include_directories(bpftime_ubpf_lifetime_test PRIVATE
-      compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_lifetime_test PRIVATE cxx_std_17)
     target_link_options(bpftime_ubpf_lifetime_test PRIVATE
       -Wl,--wrap=ubpf_create -Wl,--wrap=ubpf_destroy)
@@ -72,8 +66,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
       test/ubpf_jit_buffer.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
     target_link_libraries(bpftime_ubpf_jit_buffer_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_include_directories(bpftime_ubpf_jit_buffer_test PRIVATE
-      compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_jit_buffer_test PRIVATE cxx_std_17)
     add_test(NAME bpftime_ubpf_jit_buffer COMMAND bpftime_ubpf_jit_buffer_test)
 
@@ -81,8 +73,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
       test/ubpf_local_calls.cpp
       $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
     target_link_libraries(bpftime_ubpf_local_calls_test PRIVATE bpftime_vm bpftime_ubpf_vm)
-    target_include_directories(bpftime_ubpf_local_calls_test PRIVATE
-      compat/ubpf-vm)
     target_compile_features(bpftime_ubpf_local_calls_test PRIVATE cxx_std_17)
     add_test(NAME bpftime_ubpf_local_calls COMMAND bpftime_ubpf_local_calls_test)
   endif()

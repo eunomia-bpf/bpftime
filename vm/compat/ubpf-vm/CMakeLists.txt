@@ -1,4 +1,4 @@
-add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.cpp)
+add_library(bpftime_ubpf_vm_obj OBJECT ./compat_ubpf.c)
 
 # add_subdirectory(ubpf)
 set(UBPF_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/ubpf)
@@ -33,10 +33,11 @@ ExternalProject_Add(
     CMAKE_ARGS ${UBPF_CMAKE_ARGS}
     INSTALL_COMMAND ""
 )
-add_dependencies(bpftime_ubpf_vm_obj ubpf spdlog::spdlog bpftime_vm_compat)
-target_link_libraries(bpftime_ubpf_vm_obj PRIVATE spdlog::spdlog)
+add_dependencies(bpftime_ubpf_vm_obj ubpf)
+set_target_properties(bpftime_ubpf_vm_obj PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(bpftime_ubpf_vm_obj PRIVATE bpftime_vm_compat)
+ExternalProject_Get_Property(ubpf SOURCE_DIR)
+target_include_directories(bpftime_ubpf_vm_obj PRIVATE ${SOURCE_DIR}/vm/inc ${UBPF_BUILD_DIR}/vm)
 
 add_library(bpftime_ubpf_vm STATIC $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
-target_link_libraries(bpftime_ubpf_vm PUBLIC ${UBPF_BUILD_DIR}/lib/libubpf.a bpftime_vm_compat spdlog::spdlog)
-ExternalProject_Get_Property(ubpf SOURCE_DIR)
-target_include_directories(bpftime_ubpf_vm_obj PRIVATE ${SOURCE_DIR}/vm/inc ${UBPF_BUILD_DIR}/vm/ ${CMAKE_CURRENT_SOURCE_DIR} ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../vm-core/include ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(bpftime_ubpf_vm PUBLIC ${UBPF_BUILD_DIR}/lib/libubpf.a bpftime_vm)

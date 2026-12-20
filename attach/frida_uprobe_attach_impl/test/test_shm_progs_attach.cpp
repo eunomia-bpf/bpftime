@@ -193,7 +193,6 @@ static void handle_sub_process(const char *name)
 __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 {
 	bpftime::runtime_config config;
-	config.set_vm_name("llvm");
 	spdlog::set_level(spdlog::level::debug);
 	SPDLOG_INFO("parent process start");
 	test_shm_name name("my_shm_attach_test");

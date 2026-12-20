@@ -1,8 +1,6 @@
-#include <compat_ubpf.hpp>
-#include <ebpf_inst.h>
+#include <ebpf-vm.h>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <vector>
 
 // Keep checks active in Release builds as well.
@@ -33,40 +31,38 @@ static std::vector<ebpf_inst> make_large_program(size_t mov_count)
 int main()
 {
 #if defined(__x86_64__) || defined(__aarch64__)
-	using bpftime::vm::ubpf::bpftime_ubpf_vm;
-
 	// Small programs keep using the default buffer: no behavior change.
 	{
-		bpftime_ubpf_vm vm;
+		auto *vm = ebpf_create("ubpf");
 		const ebpf_inst small[] = {
 			{ EBPF_OP_MOV64_IMM, 0, 0, 0, 7 },
 			{ EBPF_OP_EXIT, 0, 0, 0, 0 },
 		};
-		check(vm.load_code(small, sizeof(small)) == 0,
+		check(ebpf_load(vm, small, sizeof(small), nullptr) == 0,
 		      "small program failed to load");
-		auto jit = vm.compile();
-		check(jit.has_value(), "small program failed to JIT compile");
-		check((*jit)(nullptr, 0) == 7,
+		auto jit = ebpf_compile(vm, nullptr);
+		check(jit != nullptr, "small program failed to JIT compile");
+		check(jit(nullptr, 0) == 7,
 		      "small program returned an unexpected JIT result");
+		ebpf_destroy(vm);
 	}
 
 	// Large programs: without buffer growth uBPF reports
 	// "Target buffer too small"; the compat layer must grow and succeed.
 	{
-		bpftime_ubpf_vm vm;
+		auto *vm = ebpf_create("ubpf");
 		auto insns = make_large_program(16000);
-		check(vm.load_code(insns.data(),
-				   insns.size() * sizeof(ebpf_inst)) == 0,
+		check(ebpf_load(vm, insns.data(),
+				insns.size() * sizeof(ebpf_inst), nullptr) == 0,
 		      "large program failed to load");
-		auto jit = vm.compile();
-		if (!jit.has_value()) {
-			check(false,
-			      ("large program JIT should grow past 64 KiB: " +
-			       vm.get_error_message())
-				      .c_str());
-		}
-		check((*jit)(nullptr, 0) == insns.size() - 2,
+		char *error = nullptr;
+		auto jit = ebpf_compile(vm, &error);
+		check(jit != nullptr,
+		      error ? error :
+			      "large program JIT should grow past 64 KiB");
+		check(jit(nullptr, 0) == insns.size() - 2,
 		      "large program returned an unexpected JIT result");
+		ebpf_destroy(vm);
 	}
 #else
 	std::printf("uBPF JIT is only supported on x86_64/aarch64; skipped\n");

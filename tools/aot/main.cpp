@@ -20,7 +20,7 @@
 #include <cstddef>
 #include <variant>
 #include <vector>
-#include <bpftime_vm_compat.hpp>
+#include <compat_llvm.hpp>
 
 extern "C" int _libbpf_print(libbpf_print_level level, const char *fmt,
 			     va_list ap)
@@ -84,11 +84,11 @@ static std::vector<uint8_t> compile_aot(bpftime::bpftime_prog &prog,
 	register_all_empty_helpers(prog);
 	prog.bpftime_prog_load(true);
 	auto vm = prog.get_vm();
-	if (!vm || !vm->vm_instance) {
+	if (!vm) {
 		SPDLOG_ERROR("Failed to create VM instance for {}", name);
 		return {};
 	}
-	auto result = vm->vm_instance->do_aot_compile(emit_llvm_ir);
+	auto result = bpftime::compile_llvm_aot(vm, emit_llvm_ir);
 	if (result.empty())
 		SPDLOG_ERROR("Failed to AOT compile program {}", name);
 	return result;

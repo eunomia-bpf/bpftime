@@ -74,7 +74,6 @@ __attribute__((optnone)) TEST_CASE("Test attach replace with ebpf")
 {
 	int res = 1;
 	bpftime::runtime_config config;
-	config.set_vm_name("llvm");
 	// test for no attach
 	res = _bpftime_test_attach_replace__my_function(1, "hello aaa", 'c');
 	spdlog::info("origin func return: {}", res);
