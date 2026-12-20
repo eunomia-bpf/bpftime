@@ -129,7 +129,7 @@ add_custom_command(
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs
           ${RUST_RS_DIR}/src/lib.rs ${RUST_RS_DIR}/src/array_map.rs
-          ${RUST_RS_DIR}/src/lpm_trie.rs
+          ${RUST_RS_DIR}/src/lpm_trie.rs ${RUST_RS_DIR}/src/helpers.rs
           ${RUST_RS_DIR}/src/hash_map.rs ${RUST_RS_DIR}/src/shm_atomic.rs
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)

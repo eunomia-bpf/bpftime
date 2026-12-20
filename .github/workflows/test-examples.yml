@@ -270,6 +270,7 @@ jobs:
           - false
 
     steps:
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |

@@ -47,6 +47,7 @@
 #include <utility>
 #include <bpftime_shm_internal.hpp>
 #include <chrono>
+#include "bpftime_runtime_rs.h"
 
 #define PATH_MAX 4096
 
@@ -172,71 +173,9 @@ static const int probe_access_atfork_status = pthread_atfork(
 	});
 #endif
 
-uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
-			      uint64_t p2, uint64_t p3) noexcept
-{
-	(void)fmt_size;
-	const char *fmt_str = (const char *)fmt;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	long ret = printf(fmt_str, p1, p2, p3);
-#pragma GCC diagnostic pop
-	(void)ret;
-	return 0;
-}
-
-// bpf_trace_vprintk (helper 177): libbpf's bpf_printk() switches to it with
-// more than three arguments. As in the kernel, data holds data_len / 8 u64
-// arguments, at most 12 (MAX_BPRINTF_VARARGS), the format ends within
-// fmt_size, and each conversion is %[0+- ][width] followed by s, c, p or
-// [l[l]]d/i/u/x/X with one argument; anything else returns -EINVAL, so printf
-// never reads past the twelve values passed below. Returns the bytes printed.
-uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
-			       uint64_t data_len) noexcept
-{
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || !memchr(f, 0, fmt_size))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t num_spec = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (num_spec++ >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		if (*p >= '1' && *p <= '9')
-			p += strspn(p, "0123456789");
-		if (*p == 's' || *p == 'c' || *p == 'p')
-			continue;
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = printf(f, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-			 a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EIO : ret;
-}
-
 uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t) noexcept
 {
 	return -EOPNOTSUPP;
-}
-
-long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2) noexcept
-{
-	return strncmp(s1, s2, s1_sz);
 }
 
 #if __linux__
@@ -464,13 +403,6 @@ static thread_local uint64_t bpftime_prng_state = 0;
 #endif
 static std::atomic<uint64_t> bpftime_prng_seed_seq{ 1 };
 
-static inline uint64_t bpftime_splitmix64(uint64_t z) noexcept
-{
-	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-	return z ^ (z >> 31);
-}
-
 // Pure userspace seeding (zero active syscalls):
 // combines vDSO CLOCK_MONOTONIC, hardware cycle/virtual counter, TLS/stack ASLR
 // addresses, and a monotonic per-seed sequence counter through SplitMix64.
@@ -489,12 +421,12 @@ static uint64_t bpftime_prng_seed_userspace() noexcept
 #endif
 	uint64_t z = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
 		     static_cast<uint64_t>(ts.tv_nsec);
-	z ^= bpftime_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
-	z ^= bpftime_splitmix64(
+	z ^= bpftime_rs_splitmix64(hw ^ reinterpret_cast<uintptr_t>(&bpftime_prng_state));
+	z ^= bpftime_rs_splitmix64(
 		reinterpret_cast<uintptr_t>(&ts) ^
 		bpftime_prng_seed_seq.fetch_add(0x9E3779B97F4A7C15ULL,
 						std::memory_order_relaxed));
-	z = bpftime_splitmix64(z);
+	z = bpftime_rs_splitmix64(z);
 	return z != 0 ? z : 0x9E3779B97F4A7C15ULL;
 }
 
@@ -503,11 +435,9 @@ uint64_t bpftime_get_prandom_u32() noexcept
 	uint64_t s = bpftime_prng_state;
 	if (__builtin_expect(s == 0, 0))
 		s = bpftime_prng_seed_userspace();
-	s ^= s >> 12;
-	s ^= s << 25;
-	s ^= s >> 27;
+	uint32_t value = bpftime_rs_prandom_u32(&s);
 	bpftime_prng_state = s;
-	return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL);
+	return value;
 }
 
 uint64_t bpftime_ktime_get_boot_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -1214,18 +1144,7 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 		return static_cast<int64_t>(bufsz);
 	}
 #endif
-	for (size_t i = 0; i < (size_t)bufsz; i++) {
-		if (src[i] == '\0') {
-			dst[i] = '\0';
-			return (int64_t)i + 1;
-		}
-		if (i == (size_t)bufsz - 1) {
-			dst[i] = '\0';
-			return (int64_t)bufsz;
-		}
-		dst[i] = src[i];
-	}
-	return (int64_t)bufsz;
+	return bpftime_rs_probe_read_str(dst, bufsz, src);
 #else
 	char scratch[256];
 	size_t copied = 0;
@@ -1258,68 +1177,10 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
-// bpf_snprintf (helper 165) formats into str as the kernel helper does. data
-// holds data_len / 8 u64 arguments, at most 12 (MAX_BPRINTF_VARARGS); each
-// conversion is %[0+- ][width] followed by s, c, p or [l[l]]d/i/u/x/X with
-// one argument, and anything else returns -EINVAL. A %s string is copied
-// with bpf_probe_read_str into a 512-byte scratch buffer shared by all %s
-// arguments (-ENOSPC once it is full); an unreadable one prints as an empty
-// string, as in the kernel. Returns the length of the whole formatted string
-// including its NUL, also when str_size truncated it.
-uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size, uint64_t fmt,
-			  uint64_t data, uint64_t data_len) noexcept
+uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,
+			  uint64_t data, uint64_t len) noexcept
 {
-	const char *f = (const char *)fmt;
-	uint64_t a[12] = {};
-	char strings[512];
-	size_t used = 0;
-	if (data_len % 8 || data_len > sizeof(a) || (data_len && !data) ||
-	    !f || (str_size && !str))
-		return -EINVAL;
-	if (data_len)
-		memcpy(a, (const void *)data, data_len);
-	uint64_t n = 0;
-	for (const char *p = f; *p; p++) {
-		unsigned char c = *p;
-		if ((c < 0x20 && (c < '\t' || c > '\r')) || c == 0x7f)
-			return -EINVAL;
-		if (c != '%')
-			continue;
-		if (*++p == '%')
-			continue;
-		if (n >= data_len / 8)
-			return -EINVAL;
-		p += strspn(p, "0+- ");
-		p += strspn(p, "0123456789");
-		if (*p == 's') {
-			if (used == sizeof(strings))
-				return -ENOSPC;
-			int64_t got = bpf_probe_read_str(
-				(uint64_t)(strings + used),
-				sizeof(strings) - used, a[n], 0, 0);
-			if (got <= 0) {
-				strings[used] = '\0';
-				got = 1;
-			}
-			a[n++] = (uint64_t)(strings + used);
-			used += (size_t)got;
-			continue;
-		}
-		if (*p == 'c' || (*p == 'p' && !isalnum((unsigned char)p[1]))) {
-			n++;
-			continue;
-		}
-		p += (*p == 'l') + (*p == 'l' && p[1] == 'l');
-		if (!*p || !strchr("diuxX", *p))
-			return -EINVAL;
-		n++;
-	}
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	int ret = snprintf((char *)str, str_size, f, a[0], a[1], a[2], a[3],
-			   a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-#pragma GCC diagnostic pop
-	return ret < 0 ? -EINVAL : (uint64_t)ret + 1;
+	return bpftime_rs_snprintf(str, size, fmt, data, len, bpf_probe_read_str);
 }
 
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -1948,40 +1809,6 @@ uint64_t bpftime_get_smp_processor_id() noexcept
 		return 0; // unlikely
 	}
 	return (uint64_t)cpu;
-}
-
-// From https://github.com/microsoft/ebpf-for-windows
-int64_t bpftime_csum_diff(const void *from, int from_size, const void *to,
-			  int to_size, int seed) noexcept
-{
-	int csum_diff = -EINVAL;
-
-	if ((from_size % 4 != 0) || (to_size % 4 != 0)) {
-		// size of buffers should be a multiple of 4.
-		goto Exit;
-	}
-
-	csum_diff = seed;
-	if (to != NULL) {
-		for (int i = 0; i < to_size / 2; i++) {
-			csum_diff += (uint16_t)(*((uint16_t *)to + i));
-		}
-	}
-	if (from != NULL) {
-		for (int i = 0; i < from_size / 2; i++) {
-			csum_diff += (uint16_t)(~*((uint16_t *)from + i));
-		}
-	}
-
-	// Adding 16-bit unsigned integers or their one's complement will
-	// produce a positive 32-bit integer, unless the length of the buffers
-	// is so long, that the signed 32 bit output overflows and produces a
-	// negative result.
-	if (csum_diff < 0) {
-		csum_diff = -EINVAL;
-	}
-Exit:
-	return csum_diff;
 }
 
 #define ETH_HLEN 14 /* Total octets in header.	 */

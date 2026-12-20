@@ -13,6 +13,7 @@
 #include "platform_utils.hpp"
 #include "ebpf-vm.h"
 #include <cstring>
+#include "bpftime_runtime_rs.h"
 #include <cstdlib>
 #include <cstdint>
 #include <cstddef>
@@ -115,20 +116,15 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// construction, before any VM backend or audit sees the stream. A
 	// reachable poison then returns early with an unspecified r0, and
 	// the warning below keeps that failed relocation visible.
-	constexpr int32_t BPF_CORE_POISON_INSN_IMM = 0xbad2310;
-	for (size_t i = 0; i < insns.size(); ++i) {
-		if (insns[i].code == 0x18) { // LDDW: next slot is data, not code
-			++i;
-			continue;
-		}
-		if (insns[i].code == 0x85 && insns[i].src_reg == 0 &&
-		    insns[i].imm == BPF_CORE_POISON_INSN_IMM) {
+	static_assert(sizeof(ebpf_inst) == 8 && offsetof(ebpf_inst, code) == 0 &&
+		      offsetof(ebpf_inst, off) == 2 && offsetof(ebpf_inst, imm) == 4);
+	bpftime_rs_neutralize_core_poison(
+		insns.data(), insns.size(), name,
+		[](size_t pc, const void *context) noexcept {
 			SPDLOG_WARN(
 				"Program {} rewrites a CO-RE poison call to exit at PC {}; a reachable poison means a failed relocation and the program returns early with an unspecified r0",
-				name, i);
-			insns[i] = ebpf_inst{ 0x95, 0, 0, 0, 0 }; // EBPF_OP_EXIT
-		}
-	}
+				static_cast<const char *>(context), pc);
+		});
 	const char *vm_name = bpftime::bpftime_get_runtime_config().get_vm_name();
 	std::string vm_name_str = (std::string)vm_name;
 
