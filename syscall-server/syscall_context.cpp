@@ -1540,7 +1540,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 #if !defined(__x86_64__) && !defined(__aarch64__)
 		return errno = EOPNOTSUPP, -1;
 #endif
-		int fd = reserve_handle_fd(true);
+		int fd = reserve_handle_fd();
 		if (fd < 0)
 			return -1;
 		int target = bpftime_add_custom_perf_event(
