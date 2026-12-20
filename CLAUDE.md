@@ -249,20 +249,18 @@ same pull request.
    fixed atomic PID arrays, `epoch_state` atomic session counter, `ARRAY`, `PERCPU_ARRAY`,
    `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, and lock-free `HASH` / `PERCPU_HASH`
    lookups; per-CPU maps and primary hash/array/bloom maps must never use a
-   global `map_lock`). All host cross-process shared-memory lock primitives,
-   guards, and blocking-vs-`trylock` dispatch live exclusively in
-   `runtime/include/robust_shm_mutex.hpp` (`PTHREAD_PROCESS_SHARED |
-   PTHREAD_MUTEX_ROBUST`; GPU/PTX device-side spinlocks in `nv_attach_impl`
-   trampoline code are out of scope); defining or calling raw host
-   `pthread_mutex_*`, `pthread_spinlock_t`,
-   `boost::interprocess::interprocess_*mutex`, custom spinlocks, or bespoke
-   lock wrappers outside `runtime/include/robust_shm_mutex.hpp` is forbidden.
+   global `map_lock`). Host cross-process SHM locks use the Rust boundary
+   approved in `DECISIONS.md` for #1589. Only `runtime/src/sys/lock.rs` calls
+   `pthread_mutex_*` and handles robust owner recovery on Linux.
+   `runtime/src/shm/lock.rs` owns safe blocking and bounded trylock dispatch.
+   `runtime/include/robust_shm_mutex.hpp` provides C++ RAII over the generated
+   ABI. Do not add parallel host lock wrappers, pthread or custom spinlocks,
+   or Boost interprocess mutexes. GPU/PTX device spinlocks are out of scope.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
-   obtaining prior maintainer approval. Lock poisoning (taint / latch-on-death)
-   is forbidden: never introduce a new poison-on-death `robust_shm_mutex(false)`
-   lock; design shared-memory structures to be preallocated and crash-safe so
-   dead owners recover cleanly.
+   obtaining prior maintainer approval. On Linux, all SHM mutexes, including
+   `map_lock`, recover without poisoning. Preallocate shared structures and
+   keep updates crash-safe even when the writer dies mid-operation.
 3. **No hijacking host global resources in constructors.** Never clobber
    host signal handlers (e.g. `SIGUSR1`); do not spawn unsolicited background
    threads under `LD_PRELOAD`; avoid reentrant `malloc`.

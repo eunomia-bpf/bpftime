@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <bpftime_runtime_rs.h>
-#include <mutex>
 #include <pthread.h>
 #include <type_traits>
 
@@ -43,23 +42,38 @@ using robust_shm_recovering_mutex = robust_shm_mutex;
 inline constexpr auto get_shm_trylock_skip_count =
 	bpftime_shm_lock_trylock_skips;
 
-using shm_guard = std::unique_lock<robust_shm_mutex>;
-inline shm_guard adopt(robust_shm_mutex &m, bool held) noexcept
-{
-	return held ? shm_guard(m, std::adopt_lock) : shm_guard();
-}
+class shm_guard {
+	robust_shm_mutex *const held;
+
+    public:
+	shm_guard(robust_shm_mutex &m, bool acquired) noexcept
+		: held(acquired ? &m : nullptr)
+	{
+	}
+	shm_guard(const shm_guard &) = delete;
+	shm_guard &operator=(const shm_guard &) = delete;
+	~shm_guard() noexcept
+	{
+		if (held)
+			held->unlock();
+	}
+	bool owns_lock() const noexcept
+	{
+		return held != nullptr;
+	}
+};
+
 struct robust_shm_lock_guard : shm_guard {
 	explicit robust_shm_lock_guard(robust_shm_mutex &m,
 				       const char * = nullptr) noexcept
-		: shm_guard(adopt(m, m.lock()))
+		: shm_guard(m, m.lock())
 	{
 	}
 };
 struct robust_shm_trylock_guard : shm_guard {
 	explicit robust_shm_trylock_guard(robust_shm_mutex &m,
 					  unsigned n = 1) noexcept
-		: shm_guard(
-			  adopt(m, bpftime_shm_lock_try_acquire_bounded(&m, n)))
+		: shm_guard(m, bpftime_shm_lock_try_acquire_bounded(&m, n))
 	{
 	}
 };
@@ -72,7 +86,7 @@ inline decltype(auto) with_robust_shm_lock(bool should_lock, bool blocking,
 	if (!should_lock)
 		return fn();
 	int rc = bpftime_shm_lock_acquire(&m, blocking);
-	auto g = adopt(m, rc == 0);
+	shm_guard g(m, rc == 0);
 	if (g.owns_lock())
 		return fn();
 	using Ret = std::invoke_result_t<Fn>;

@@ -118,6 +118,7 @@ struct hash_map_impl {
 			 void *out = nullptr);
 	int map_get_next_key(const void *key, void *next_key);
 };
+static_assert(hash_map_impl::stripes == 64); // Rust expects [ShmLock; 64].
 
 // Flat shared-memory state of an LPM trie. It holds only the preallocated
 // byte buffer owned by the panic-free no_std Rust core and the recovering
