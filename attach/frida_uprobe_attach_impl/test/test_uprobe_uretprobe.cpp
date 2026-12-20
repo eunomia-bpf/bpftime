@@ -76,6 +76,17 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 	{
 		REQUIRE(man.detach_by_func_addr(func_addr) >= 0);
 	}
+	SECTION("Detach during dispatch")
+	{
+		auto detach = [&](const pt_regs &) {
+			man.detach_by_func_addr(func_addr);
+		};
+		REQUIRE(man.create_uprobe_at(func_addr, detach) >= 0);
+		REQUIRE(man.create_uprobe_at(func_addr, std::ref(cap2)) >= 0);
+		REQUIRE(__test_simple_add(1, 2) == 4);
+		REQUIRE(cap2.hits == 2);
+		return;
+	}
 	ret = __test_simple_add(2333, 6666);
 	REQUIRE(ret == 2333 * 2 + 6666);
 	REQUIRE(cap1.hits == 2);
