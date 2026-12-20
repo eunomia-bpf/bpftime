@@ -20,12 +20,6 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-#include "bpf/bpf.h"
-#include "bpf/btf.h"
-#include "bpf/libbpf.h"
-#include "bpf/libbpf_common.h"
-#endif
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
@@ -741,50 +735,6 @@ uint64_t bpftime_get_ns_current_pid_tgid(uint64_t dev, uint64_t ino,
 #endif
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
-	defined(BPFTIME_BUILD_WITH_LIBBPF)
-// Byte offset of member `name` in struct/union `type_id`, looking through
-// anonymous members. On success *member_type is the member's resolved type.
-// Read the BTF UAPI fields directly instead of libbpf's static inline
-// accessors in bpf/btf.h: those calls make GCC record the ExternalProject
-// build-tree header (build/libbpf/bpf/btf.h) in this TU's gcno, while the
-// integrated-test jobs only receive the gcno/gcda artifacts; lcov 2.x then
-// aborts coverage capture because the header is absent there.
-static long btf_member_offset(const struct btf *btf, int type_id,
-			      const char *name, int *member_type)
-{
-	const struct btf_type *type = btf__type_by_id(btf, type_id);
-	if (type == nullptr ||
-	    (BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT &&
-	     BTF_INFO_KIND(type->info) != BTF_KIND_UNION))
-		return -1;
-	const struct btf_member *member =
-		(const struct btf_member *)(type + 1);
-	const uint32_t member_count = BTF_INFO_VLEN(type->info);
-	for (uint32_t i = 0; i < member_count; i++, member++) {
-		const uint32_t bit_offset =
-			BTF_INFO_KFLAG(type->info) ?
-				BTF_MEMBER_BIT_OFFSET(member->offset) :
-				member->offset;
-		const long offset = (long)(bit_offset / 8);
-		const int resolved = btf__resolve_type(btf, member->type);
-		const char *member_name =
-			btf__name_by_offset(btf, member->name_off);
-		if (member_name != nullptr && member_name[0] != '\0') {
-			if (strcmp(member_name, name) != 0)
-				continue;
-			*member_type = resolved;
-			return offset;
-		}
-		const long inner =
-			btf_member_offset(btf, resolved, name, member_type);
-		if (inner >= 0)
-			return offset + inner;
-	}
-	return -1;
-}
-#endif
-
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 struct task_struct_layout {
 	size_t size = 64 * 1024;
@@ -792,73 +742,18 @@ struct task_struct_layout {
 	long pid = -1;
 	long tgid = -1;
 };
-// Kernel BTF may hold several task_struct structs (empty forwards on 5.4
-// kernels), so scan every non-empty candidate instead of a name lookup.
+// Layout comes from kernel BTF, parsed by the libbpf-backed attach library
+// through the weak resolver below. When the library is absent (a libbpf-free
+// or macOS build) the resolver returns false and the conservative defaults
+// stay in place, so the caller falls back to its architecture constants.
 static const task_struct_layout &resolve_task_layout()
 {
 	static const task_struct_layout layout = []() {
 		task_struct_layout result;
-#ifdef BPFTIME_BUILD_WITH_LIBBPF
-		struct btf *btf = btf__parse_raw("/sys/kernel/btf/vmlinux");
-		if (btf != nullptr && libbpf_get_error(btf) == 0) {
-#if defined(__x86_64__)
-			const char *path[] = { "thread", "fsbase" };
-#else
-			const char *path[] = { "thread", "uw", "tp_value" };
-#endif
-			for (__u32 id = 1; id < btf__type_cnt(btf); id++) {
-				const struct btf_type *type =
-					btf__type_by_id(btf, id);
-				if (type == nullptr ||
-				    BTF_INFO_KIND(type->info) !=
-					    BTF_KIND_STRUCT ||
-				    BTF_INFO_VLEN(type->info) == 0)
-					continue;
-				const char *name =
-					btf__name_by_offset(btf, type->name_off);
-				if (name == nullptr ||
-				    strcmp(name, "task_struct") != 0)
-					continue;
-				int64_t size = btf__resolve_size(btf, (int)id);
-				if (size >= (int64_t)sizeof(void *))
-					result.size = (size_t)size;
-				result.pid = result.tgid = -1;
-				for (auto field :
-				     { std::pair{ "pid", &result.pid },
-				       std::pair{ "tgid", &result.tgid } }) {
-					int member_type = 0;
-					long offset =
-						btf_member_offset(btf, id,
-								  field.first,
-								  &member_type);
-					if (offset >= 0 &&
-					    size_t(offset) <=
-						    result.size -
-							    sizeof(uint32_t) &&
-					    btf__resolve_size(btf,
-							      member_type) ==
-						    sizeof(uint32_t))
-						*field.second = offset;
-				}
-				long offset = 0;
-				int type_id = (int)id;
-				for (const char *member : path) {
-					long m = btf_member_offset(
-						btf, type_id, member,
-						&type_id);
-					if (m < 0) {
-						offset = -1;
-						break;
-					}
-					offset += m;
-				}
-				result.tpbase = offset;
-				if (offset >= 0)
-					break;
-			}
-			btf__free(btf);
-		}
-#endif
+		unsigned long task_size = result.size;
+		bpftime::bpftime_resolve_kernel_task_layout(
+			&task_size, &result.tpbase, &result.pid, &result.tgid);
+		result.size = task_size;
 		return result;
 	}();
 	return layout;
@@ -1400,7 +1295,7 @@ uint64_t bpf_perf_event_output(uint64_t ctx, uint64_t map, uint64_t flags,
 			perf_handler_fd, (const void *)(uintptr_t)data,
 			(size_t)size);
 	}
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#if __linux__
 	else if (map_ty == bpftime::bpf_map_type::
 				   BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY) {
 		return (uint64_t)bpftime_shared_perf_event_output(
@@ -1813,22 +1708,21 @@ uint64_t bpftime_tail_call(uint64_t ctx, uint64_t prog_array,
 		return 0;
 	}
 
-#if __linux__ && defined(BPFTIME_BUILD_WITH_LIBBPF)
+#if __linux__
 	char context[64];
 	bpftime_prepare_tail_call_context(context, ctx);
-	LIBBPF_OPTS(bpf_test_run_opts, run_opts, .ctx_in = context,
-		    // .ctx_out = context_out,
-		    .ctx_size_in = sizeof(context),
-		    // .ctx_size_out = sizeof(context_out)
-	);
-	int err = bpf_prog_test_run_opts(to_call_fd, &run_opts);
+	// Weak entry: the attach library runs BPF_PROG_TEST_RUN against the
+	// kernel program fd; the fallback returns -ENOTSUP without libbpf.
+	unsigned long retval = 0;
+	int err = bpftime::bpftime_kernel_prog_test_run(
+		to_call_fd, context, sizeof(context), &retval);
 	if (err < 0) {
 		close(to_call_fd);
-		SPDLOG_ERROR("Failed to run kernel program: {}", errno);
+		SPDLOG_ERROR("Failed to run kernel program: {}", err);
 		return -1;
 	}
 	close(to_call_fd);
-	bpftime::current_thread_tail_call_ret = run_opts.retval;
+	bpftime::current_thread_tail_call_ret = retval;
 	return 0;
 #else
 	SPDLOG_ERROR(
