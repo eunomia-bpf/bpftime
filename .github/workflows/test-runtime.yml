@@ -228,7 +228,7 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           archive=build/runtime/rust-target/release/libbpftime_runtime_rs.a
           test -s "$archive"
-          symbols="malloc calloc realloc reallocarray aligned_alloc posix_memalign memalign valloc pvalloc free __rust_alloc __rust_alloc_zeroed __rust_realloc __rust_dealloc"
+          symbols="malloc calloc realloc reallocarray aligned_alloc posix_memalign memalign valloc pvalloc free strdup strndup __rust_alloc __rust_alloc_zeroed __rust_realloc __rust_dealloc"
           wrap=()
           for symbol in $symbols; do
             wrap+=("--wrap=$symbol")
@@ -294,7 +294,9 @@ jobs:
               -C opt-level=3 -C lto=thin -C codegen-units=1 "$work/canary.rs" \
               -o "$work/canary.a" "$@"
           }
-          build_canary
+          alloc_sentinel="$PWD/build/runtime/libbpftime_alloc_forbidden.rlib"
+          test ! -e "$alloc_sentinel"
+          build_canary --extern "alloc=$alloc_sentinel"
           check "$work/canary.a"
           build_canary --cfg heap
           if check "$work/canary.a" > "$work/negative.log" 2>&1; then
@@ -303,13 +305,14 @@ jobs:
           fi
           cat "$work/negative.log"
           grep -F 'runtime heap symbol: malloc' "$work/negative.log"
-          build_canary --cfg rust_heap
-          if check "$work/canary.a" > "$work/negative.log" 2>&1; then
-            echo "Rust allocator canary unexpectedly linked" >&2
+          # ThinLTO can erase allocator symbols. Deny the alloc crate before codegen.
+          if build_canary --cfg rust_heap --extern "alloc=$alloc_sentinel" > "$work/negative.log" 2>&1; then
+            echo "Rust alloc crate canary unexpectedly compiled" >&2
             exit 1
           fi
           cat "$work/negative.log"
-          grep -E 'runtime (Rust allocator code|heap symbol: __rust_alloc)' "$work/negative.log"
+          grep -F 'extern location for alloc does not exist' "$work/negative.log"
+          grep -F "$alloc_sentinel" "$work/negative.log"
           check "$archive"
       - name: Test Runtime (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
