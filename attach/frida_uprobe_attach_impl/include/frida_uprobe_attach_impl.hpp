@@ -6,6 +6,7 @@
 #ifndef _BPFTIME_FRIDA_ATTACH_MANAGER_HPP
 #define _BPFTIME_FRIDA_ATTACH_MANAGER_HPP
 
+#include "frida_entry.h"
 #include <variant>
 #include <unordered_map>
 #include <uprobe_attach_types.hpp>
@@ -47,12 +48,26 @@ class frida_attach_impl final : public base_attach_impl {
 	bool is_module_mapped(const char *module_name) const override;
 
     private:
-	struct target;
 	using callback = std::variant<uprobe_callback, ebpf_run_callback>;
-	struct attachment;
+	struct target : frida_entry {
+		~target()
+		{
+			frida_detach(this);
+		}
+	};
 
-	void *interceptor;
-	void *backtracer;
+	struct attachment : frida_callback {
+		target *owner;
+		frida_callback **head;
+		callback fn;
+		~attachment()
+		{
+			frida_skip_callback(this);
+		}
+	};
+
+	GumInterceptor *interceptor;
+	GumBacktracer *backtracer;
 	std::unordered_map<int, attachment> attaches;
 	std::unordered_map<void *, target> targets;
 

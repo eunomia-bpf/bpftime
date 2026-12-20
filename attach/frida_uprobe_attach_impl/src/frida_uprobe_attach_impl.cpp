@@ -5,7 +5,7 @@
  */
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida_attach_utils.hpp"
-#include "frida_entry.h"
+#include <frida-gum.h>
 #include <dlfcn.h>
 #include <uprobe_attach_private_data.hpp>
 #include <cerrno>
@@ -18,25 +18,9 @@ namespace
 
 namespace fmt_lib = spdlog::fmt_lib;
 
-const char *attach_type_to_string(int attach_type)
-{
-	switch (attach_type) {
-	case ATTACH_UPROBE:
-		return "uprobe";
-	case ATTACH_URETPROBE:
-		return "uretprobe";
-	case ATTACH_UPROBE_OVERRIDE:
-		return "uprobe_override";
-	default:
-		return "unknown";
-	}
-}
-
 const char *gum_attach_return_to_string(int err)
 {
 	switch ((GumAttachReturn)err) {
-	case GUM_ATTACH_OK:
-		return "GUM_ATTACH_OK";
 	case GUM_ATTACH_WRONG_SIGNATURE:
 		return "GUM_ATTACH_WRONG_SIGNATURE";
 	case GUM_ATTACH_ALREADY_ATTACHED:
@@ -50,8 +34,17 @@ const char *gum_attach_return_to_string(int err)
 	}
 }
 
-void report_failure(void *function, int type, int err)
+int report_failure(void *function, int type, int err)
 {
+	const char *name = type == ATTACH_UPROBE    ? "uprobe" :
+			   type == ATTACH_URETPROBE ? "uretprobe" :
+						      "uprobe_override";
+	if (err == -ENOMEM) {
+		SPDLOG_ERROR(
+			"Unable to create Frida listener for attach_type={} at function 0x{:x}",
+			name, (uintptr_t)function);
+		return err;
+	}
 	Dl_info info{};
 	std::string target;
 	if (dladdr(function, &info)) {
@@ -79,31 +72,19 @@ void report_failure(void *function, int type, int err)
 		"or attaching to a larger wrapper.",
 		type == ATTACH_UPROBE_OVERRIDE ? "gum_interceptor_replace" :
 						 "gum_interceptor_attach",
-		attach_type_to_string(type), (uintptr_t)function, err,
+		name, (uintptr_t)function, err,
 		gum_attach_return_to_string(err),
 		target.empty() ? "symbol=<unresolved>" : target, rendered);
+	return -EINVAL;
 }
 } // namespace
-
-struct frida_attach_impl::target : frida_entry {
-	~target()
-	{
-		frida_detach(this);
-	}
-};
-
-struct frida_attach_impl::attachment : frida_callback {
-	target *owner;
-	frida_callback **head;
-	callback fn;
-};
 
 frida_attach_impl::~frida_attach_impl()
 {
 	targets.clear();
 	if (backtracer != nullptr)
 		g_object_unref(backtracer);
-	g_object_unref((GumInterceptor *)interceptor);
+	g_object_unref(interceptor);
 }
 
 frida_attach_impl::frida_attach_impl(bool use_fuzzy_backtracer)
@@ -128,7 +109,7 @@ int frida_attach_impl::attach_at(void *func_addr, int type, callback &&cb)
 	auto [it, fresh] = targets.try_emplace(func_addr);
 	auto *entry = &it->second;
 	if (fresh) {
-		entry->interceptor = static_cast<GumInterceptor *>(interceptor);
+		entry->interceptor = interceptor;
 		entry->function = func_addr;
 	}
 	if (entry->override_cb) {
@@ -149,15 +130,7 @@ int frida_attach_impl::attach_at(void *func_addr, int type, callback &&cb)
 	if (err < 0) {
 		if (fresh)
 			targets.erase(func_addr);
-		if (err == -ENOMEM) {
-			SPDLOG_ERROR(
-				"Unable to create Frida listener for attach_type={} at function 0x{:x}",
-				attach_type_to_string(type),
-				(uintptr_t)func_addr);
-			return err;
-		}
-		report_failure(func_addr, type, err);
-		return -EINVAL;
+		return report_failure(func_addr, type, err);
 	}
 
 	int id = allocate_id();
@@ -282,8 +255,8 @@ void *frida_attach_impl::call_attach_specific_function(const std::string &name,
 	if (name != "generate_stack" || !data)
 		return nullptr;
 	auto *out = static_cast<stack_walk_data *>(data);
-	out->count = frida_backtrace(static_cast<GumBacktracer *>(backtracer),
-				     out->frames, stack_walk_data::max_frames);
+	out->count = frida_backtrace(backtracer, out->frames,
+				     stack_walk_data::max_frames);
 	return out->count ? out : nullptr;
 }
 
