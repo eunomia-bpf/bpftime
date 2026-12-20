@@ -635,13 +635,11 @@ public:
 		// published_count is nonzero only after apply() found a manager.
 		if (!committed)
 			for (size_t i = 0; i < published_count; ++i) {
-				auto &handlers = shm.manager->handlers;
 				int fd = staged[i].first;
-				if (fd < 0 || static_cast<size_t>(fd) >= handlers.size())
+				if (fd < 0 ||
+				    static_cast<size_t>(fd) >= shm.manager->size())
 					continue;
-				if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]))
-					m->map_free(shm.segment);
-				handlers[fd] = unused_handler{};
+				shm.manager->import_rollback(fd, shm.segment);
 			}
 		for (auto &[fd, handler] : staged)
 			if (auto *m = std::get_if<bpf_map_handler>(&handler))
@@ -718,14 +716,17 @@ public:
 				staged.emplace_back(fd, bpf_link_handler(args));
 			}
 		}
-		auto &handlers = shm.manager->handlers;
 		for (const auto &[fd, handler] : staged)
-			if (fd < 0 || static_cast<size_t>(fd) >= handlers.size() ||
-			    shm.manager->is_allocated(fd) || std::holds_alternative<unused_handler>(handler))
+			if (fd < 0 ||
+			    static_cast<size_t>(fd) >= shm.manager->size() ||
+			    shm.manager->is_allocated(fd) ||
+			    std::holds_alternative<unused_handler>(handler))
 				return r.fail("handler slots changed before import commit");
 		for (auto &[fd, handler] : staged) {
 			++published_count;
-			handlers[fd] = std::move(handler);
+			if (shm.manager->set_handler(fd, std::move(handler),
+						     shm.segment) < 0)
+				return r.fail("handler slot publish changed before import commit");
 		}
 #ifdef ENABLE_BPFTIME_VERIFIER
 		if (descriptors)
