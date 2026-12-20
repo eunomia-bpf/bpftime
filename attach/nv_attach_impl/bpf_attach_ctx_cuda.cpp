@@ -40,6 +40,7 @@ namespace
 std::atomic<bool> g_cuda_watcher_atexit_registered{ false };
 std::atomic<bool> g_cuda_watcher_stop{ false };
 std::thread g_cuda_watcher_thread;
+std::atomic<bool> g_shm_host_registered{ false };
 std::atomic<uintptr_t> g_shm_device_base{ 0 };
 
 void stop_cuda_watcher_thread_at_exit()
@@ -305,6 +306,7 @@ bool bpftime_gpu_register_host_memory(void *base, size_t size)
 		return false;
 	}
 
+	g_shm_host_registered.store(true, std::memory_order_release);
 	void *device_ptr = nullptr;
 	err = cudaHostGetDevicePointer(&device_ptr, base, 0);
 	if (err != cudaSuccess) {
@@ -324,8 +326,9 @@ bool bpftime_gpu_register_host_memory(void *base, size_t size)
 
 void bpftime_gpu_unregister_host_memory(void *base)
 {
-	if (g_shm_device_base.exchange(0, std::memory_order_acq_rel) == 0)
+	if (!g_shm_host_registered.exchange(false, std::memory_order_acq_rel))
 		return;
+	g_shm_device_base.store(0, std::memory_order_release);
 	cudaError_t err = cudaHostUnregister(base);
 	if (err != cudaSuccess) {
 		// Suppress noisy teardown errors which are benign during
@@ -366,6 +369,7 @@ int bpftime_gpu_instantiate_link(void *state, void *data, void *impl,
 	SPDLOG_INFO(
 		"Loaded {} instructions (original) for cuda ebpf program",
 		insn_cnt);
+	// Match map_info[1024] in the device trampoline's constant memory.
 	nv_create_map_basic_info(1024, &nv_data->map_basic_info);
 	*attach_id_out =
 		static_cast<attach::base_attach_impl *>(impl)

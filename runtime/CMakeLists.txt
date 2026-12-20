@@ -115,6 +115,9 @@ add_custom_command(
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
+if(BPFTIME_BUILD_STATIC_LIB)
+  install(FILES ${RUST_RS_HEADER} DESTINATION ~/.bpftime/include)
+endif()
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()

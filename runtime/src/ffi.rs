@@ -1873,12 +1873,12 @@ pub unsafe extern "C" fn bpftime_log_write(
     if paths.is_null() || header.is_null() || msg.is_null() {
         return fd;
     }
-    if fd < 0 || len.saturating_add(n) >= logger::CAP {
+    if len.saturating_add(n) >= logger::CAP {
         return fd;
     }
     let head = core::slice::from_raw_parts(header, len);
     let body = core::slice::from_raw_parts(msg, n);
-    logger::write(fd, &mut *paths.cast(), head, body)
+    sys::log::write(fd, &mut *paths.cast(), head, body)
 }
 
 #[no_mangle]

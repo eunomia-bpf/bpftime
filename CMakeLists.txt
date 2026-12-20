@@ -290,6 +290,8 @@ if(${BPFTIME_BUILD_STATIC_LIB})
 
   if(BPFTIME_ENABLE_FRIDA)
     bpftime_add_libs_component_command(${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
+    # On Linux this target already contains libbpftime_attach.a's exports
+    # via uprobe.o (attach/uprobe.cmake). Don't add the definitions twice.
     bpftime_add_static_lib_component_command(bpftime_frida_uprobe_attach_impl)
   endif()
   if(TARGET bpftime_trap_uprobe_attach_impl)
@@ -302,6 +304,16 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   endif()
 
   bpftime_add_static_lib_component_command(runtime)
+  get_directory_property(runtime_archive DIRECTORY runtime DEFINITION RUST_RS_ARCHIVE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # As in attach/uprobe.cmake, pull the single release codegen unit and
+    # its dependencies without repacking unrelated compiler builtins.
+    list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
+      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive})
+  else()
+    bpftime_add_libs_component_command(${runtime_archive})
+  endif()
+  list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs ${runtime_archive})
   if(TARGET bpftime_kernel_user_map_impl)
     bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
     # Keep only strong backend definitions in the aggregate; otherwise a

@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"; EXAMPLE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="${BPFTIME_REPO_ROOT:-$(cd -- "${SCRIPT_DIR}/../../.." && pwd)}"; BUILD_DIR="${BPFTIME_BUILD_DIR:-${REPO_ROOT}/build}"
 REMOTE_HOST_BIN="${REMOTE_HOST_BIN:-${BUILD_DIR}/tools/bpftime_remote_host/bpftime-remote-host}"
-AGENT_DYLIB="${REMOTE_AGENT_DYLIB:-${BUILD_DIR}/runtime/agent/libbpftime-agent.dylib}"; VM_DIR="${BPFTIME_VM_DIR:-$HOME/.bpftime/macos-vm}"
+AGENT_DYLIB="${REMOTE_AGENT_DYLIB:-${BUILD_DIR}/agent/libbpftime-agent.dylib}"; VM_DIR="${BPFTIME_VM_DIR:-$HOME/.bpftime/macos-vm}"
 die() { local msg="$1"; shift; for f in "$@"; do tail -n 80 "$f" >&2 || true; done; echo "$msg" >&2; exit 1; }
 [[ -f "${VM_DIR}/vm-info.json" ]] || die "set BPFTIME_VM_DIR to a running bpftime-vz directory containing vm-info.json"
 { IFS= read -r VM_IP; IFS= read -r GW_IP; IFS= read -r SSH_KEY; IFS= read -r SSH_USER; } <<< "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d[k] for k in ("vm_ip","gateway_ip","ssh_key","ssh_user")))' "${VM_DIR}/vm-info.json")"
