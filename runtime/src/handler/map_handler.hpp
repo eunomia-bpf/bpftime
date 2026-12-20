@@ -11,6 +11,7 @@
 #include "bpf_map/userspace/stack_trace_map.hpp"
 #include <bpftime_runtime_rs.h>
 #include "bpftime_shm.hpp"
+#include "bpftime_shm_safe.hpp"
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
