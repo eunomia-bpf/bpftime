@@ -45,6 +45,7 @@ endif()
 
 target_link_libraries(bpftime-syscall-server PUBLIC
     runtime
+    bpftime_attach_ctx
     bpftime_perf_event_attach_impl
     -lpthread
     -lm

@@ -33,3 +33,5 @@ if(${ENABLE_EBPF_VERIFIER})
 endif()
 
 install(TARGETS bpftimetool CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)
+
+target_link_libraries(bpftimetool PRIVATE bpftime_attach_ctx)

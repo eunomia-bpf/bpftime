@@ -6,7 +6,6 @@
 #include "attach_private_data.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_shm.hpp"
-
 #include "handler/link_handler.hpp"
 #include "handler/map_handler.hpp"
 #include "handler/prog_handler.hpp"
@@ -32,189 +31,138 @@
 #include "rocm_attach_private_data.hpp"
 #include <linux/bpf.h>
 #endif
-
 namespace bpftime
 {
-
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config)
 {
-	if (config.enable_kernel_helper_group) {
-		bpftime_helper_group::get_kernel_utils_helper_group()
-			.add_helper_group_to_prog(prog);
-	}
-	if (config.enable_ufunc_helper_group) {
-		bpftime_helper_group::get_ufunc_helper_group()
-			.add_helper_group_to_prog(prog);
-	}
-	if (config.enable_shm_maps_helper_group) {
-		bpftime_helper_group::get_shm_maps_helper_group()
-			.add_helper_group_to_prog(prog);
-	}
+	if (config.enable_kernel_helper_group)
+		bpftime_helper_group::get_kernel_utils_helper_group().add_helper_group_to_prog(prog);
+	if (config.enable_ufunc_helper_group)
+		bpftime_helper_group::get_ufunc_helper_group().add_helper_group_to_prog(prog);
+	if (config.enable_shm_maps_helper_group)
+		bpftime_helper_group::get_shm_maps_helper_group().add_helper_group_to_prog(prog);
 	return prog->bpftime_prog_load(config.jit_enabled);
 }
-
-int bpf_attach_ctx::init_attach_ctx_from_handlers(const runtime_config &config,
-						  int *failed_count)
+int bpf_attach_ctx::init_attach_ctx_from_handlers(const runtime_config &config, int *failed_count)
 {
-	const handler_manager *manager =
-		shm_holder.global_shared_memory.get_manager();
+	const handler_manager *manager = shm_holder.global_shared_memory.get_manager();
 	if (!manager) {
-		if (failed_count)
-			*failed_count = 0;
+		if (failed_count) *failed_count = 0;
 		return -1;
 	}
 	return init_attach_ctx_from_handlers(manager, config, failed_count);
 }
-
 // create a attach context and progs from handlers
-int bpf_attach_ctx::init_attach_ctx_from_handlers(
-	const handler_manager *manager, const runtime_config &config,
-	int *failed_count)
+int bpf_attach_ctx::init_attach_ctx_from_handlers(const handler_manager *manager,
+						  const runtime_config &config, int *failed_count)
 {
-	if (failed_count)
-		*failed_count = 0;
+	if (failed_count) *failed_count = 0;
 	std::lock_guard<std::mutex> lock(ctx_mutex);
 	auto seq = shm_holder.global_shared_memory.read_epoch_seq();
 	if (seq == BPFTIME_EPOCH_SEQ_MISSING) {
-		SPDLOG_WARN(
-			"bpftime: shm epoch state missing; session tracking is disabled");
+		SPDLOG_WARN("bpftime: shm epoch state missing; session tracking is disabled");
 		seq = 0;
 	}
 	// Detect shm session switch and rebind.
 	if (seq != last_epoch_seq_seen) {
-		if (last_epoch_seq_seen != 0) {
-			SPDLOG_INFO(
-				"bpftime: shm session changed (epoch_seq {} -> {}), rebinding",
-				(unsigned long long)last_epoch_seq_seen,
-				(unsigned long long)seq);
-		} else {
-			SPDLOG_INFO("bpftime: shm epoch_seq = {}",
+		if (last_epoch_seq_seen != 0)
+			SPDLOG_INFO("bpftime: shm session changed (epoch_seq {} -> {}), rebinding",
+				    (unsigned long long)last_epoch_seq_seen,
 				    (unsigned long long)seq);
-		}
+		else
+			SPDLOG_INFO("bpftime: shm epoch_seq = {}", (unsigned long long)seq);
 		destroy_all_attach_links_unlocked();
 		reset_instantiated_state_unlocked();
 		last_epoch_seq_seen = seq;
 	}
-	// Failed (handler id, first error) pairs of this scan. The
-	// vector stays empty on the common success path, so a normal
-	// scan performs no heap allocation here.
+	// Failed (handler id, first error) pairs of this scan. The vector stays
+	// empty on the common success path, so a normal scan does no heap
+	// allocation here.
 	std::vector<std::pair<int, int>> failures;
 	auto record_failure = [&](int id, int err) {
-		for (const auto &[seen_id, _] : failures) {
-			if (seen_id == id)
-				return;
-		}
+		for (const auto &[seen_id, _] : failures)
+			if (seen_id == id) return;
 		failures.emplace_back(id, err);
 	};
 	auto run_pass = [&](bool handle_gpu_links) {
-		for (int i = 0; i < (int)manager->size(); i++) {
-			if (!manager->is_allocated(i))
-				continue;
-			if (int err = instantiate_handler_at(
-				    manager, i, 0, config, handle_gpu_links);
-			    err < 0) {
-				SPDLOG_DEBUG(
-					"Failed to instantiate handler {}: {}",
-					i, err);
-				record_failure(i, err);
-			}
-		}
+		for (int i = 0; i < (int)manager->size(); i++)
+			if (manager->is_allocated(i))
+				if (int err = instantiate_handler_at(manager, i, 0, config,
+								      handle_gpu_links);
+				    err < 0)
+					record_failure(i, err);
 	};
 	run_pass(false);
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH) || defined(BPFTIME_ENABLE_ROCM_ATTACH)
 	// Initialize GPU links last because they need map_basic_info from pass 1.
 	run_pass(true);
 #endif
-	// A handler that failed one pass but succeeded the other is
-	// instantiated by the end of the scan, so drop it from the final
-	// failure set.
+	// A handler that failed one pass but succeeded the other is instantiated
+	// by the end of the scan, so drop it from the final failure set.
 	if (!failures.empty()) {
 		std::string detail;
 		int failed_total = 0;
 		for (const auto &[id, err] : failures) {
-			if (is_handler_instantiated(id))
-				continue;
-			if (failed_total > 0)
-				detail += ", ";
-			detail += std::to_string(id) + " (" +
-				  std::to_string(err) + ")";
-			++failed_total;
+			if (is_handler_instantiated(id)) continue;
+			if (failed_total++) detail += ", ";
+			detail += std::to_string(id) + " (" + std::to_string(err) + ")";
 		}
 		if (failed_total > 0) {
-			SPDLOG_WARN(
-				"bpftime: {} handler(s) could not be instantiated: {}",
-				failed_total, detail);
-			if (failed_count)
-				*failed_count = failed_total;
+			SPDLOG_WARN("bpftime: {} handler(s) could not be instantiated: {}",
+				    failed_total, detail);
+			if (failed_count) *failed_count = failed_total;
 		}
 	}
 	return 0;
 }
-
 int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 {
 	std::unique_lock<std::mutex> lock(ctx_mutex, std::try_to_lock);
 	const handler_manager *manager =
-		lock.owns_lock() ?
-			shm_holder.global_shared_memory.get_manager() :
-			nullptr;
-	if (!manager)
-		return 0;
+		lock.owns_lock() ? shm_holder.global_shared_memory.get_manager() : nullptr;
+	if (!manager) return 0;
 	auto epoch_ok = [&]() noexcept {
-		const std::uint64_t s =
-			shm_holder.global_shared_memory.read_epoch_seq();
-		return s == BPFTIME_EPOCH_SEQ_MISSING ||
-		       s == last_epoch_seq_seen;
+		const std::uint64_t s = shm_holder.global_shared_memory.read_epoch_seq();
+		return s == BPFTIME_EPOCH_SEQ_MISSING || s == last_epoch_seq_seen;
 	};
-	if (!epoch_ok())
-		return 0;
+	if (!epoch_ok()) return 0;
 	std::optional<shm_lifecycle_lock> shm_lock;
-	// Avoid re-scanning the same still-unmapped module path for every
-	// pending uprobe link in this single pass (zero allocation, no state
-	// retained between passes). Unset until a miss: "" names the main
-	// program, which is always mapped.
+	// Avoid re-scanning the same still-unmapped module path for every pending
+	// uprobe link in this single pass (zero allocation, no state retained
+	// between passes). Unset until a miss: "" names the main program, which
+	// is always mapped.
 	std::optional<std::string_view> last_missed;
 	for (int i = 0; i < (int)manager->size(); i++) {
-		if (!manager->is_allocated(i) ||
-		    is_handler_instantiated(i))
-			continue;
+		if (!manager->is_allocated(i) || is_handler_instantiated(i)) continue;
 		const auto *link_handler =
 			std::get_if<bpf_link_handler>(&manager->get_handler(i));
 		if (!link_handler || link_handler->attach_target_id < 0 ||
-		    (std::size_t)link_handler->attach_target_id >=
-			    manager->size() ||
+		    (std::size_t)link_handler->attach_target_id >= manager->size() ||
 		    !manager->is_allocated(link_handler->attach_target_id))
 			continue;
 		const auto *perf_handler = std::get_if<bpf_perf_event_handler>(
 			&manager->get_handler(link_handler->attach_target_id));
-		const auto *uprobe_data = perf_handler ?
-			std::get_if<uprobe_perf_event_data>(&perf_handler->data) :
-			nullptr;
-		if (!uprobe_data)
-			continue;
-		if (!is_handler_instantiated(
-		    link_handler->attach_target_id)) {
-			auto impl_it = attach_impls.find(
-				(int)perf_handler->type);
-			if (impl_it != attach_impls.end() &&
-			    impl_it->second.first != nullptr &&
+		const auto *uprobe_data =
+			perf_handler ? std::get_if<uprobe_perf_event_data>(&perf_handler->data)
+				     : nullptr;
+		if (!uprobe_data) continue;
+		if (!is_handler_instantiated(link_handler->attach_target_id)) {
+			auto impl_it = attach_impls.find((int)perf_handler->type);
+			if (impl_it != attach_impls.end() && impl_it->second.first != nullptr &&
 			    (last_missed == uprobe_data->_module_name ||
-			     !impl_it->second.first->is_module_mapped(
-				     uprobe_data->_module_name))) {
+			     !impl_it->second.first->is_module_mapped(uprobe_data->_module_name))) {
 				last_missed = uprobe_data->_module_name;
 				continue;
 			}
 		}
 		if (!shm_lock) {
 			shm_lock.emplace(get_global_shm_name(), true);
-			if (!shm_lock->owns_lock() || !epoch_ok())
-				return 0;
+			if (!shm_lock->owns_lock() || !epoch_ok()) return 0;
 		}
 		(void)instantiate_handler_at(manager, i, 0, config, false);
 	}
 	return 0;
 }
-
 bpf_attach_ctx::~bpf_attach_ctx()
 {
 	SPDLOG_INFO("Destructor: bpf_attach_ctx");
@@ -233,8 +181,6 @@ void *bpf_attach_ctx::get_gpu_comm_shared_mem_ptr() const
 		return nullptr;
 	return bpftime_gpu_comm_shared_mem(gpu_attach_state);
 }
-
-// create a probe context
 bpf_attach_ctx::bpf_attach_ctx()
 {
 	SPDLOG_INFO("bpf_attach_ctx constructed");
@@ -247,146 +193,94 @@ bpf_attach_ctx::bpf_attach_ctx()
 		SPDLOG_WARN(
 			"GPU shared communication memory not available; the GPU attach will be disabled for this process");
 }
-
 bpftime_prog *bpf_attach_ctx::find_instantiated_prog(int handler_id) const
 {
-	auto program = instantiated_progs.find(handler_id);
-	return program == instantiated_progs.end() ? nullptr :
-						    program->second.get();
+	auto it = instantiated_progs.find(handler_id);
+	return it == instantiated_progs.end() ? nullptr : it->second.get();
 }
-
-int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
-					   int id, int depth,
-					   const runtime_config &config,
-					   bool handle_nv_attach_impl)
+int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager, int id, int depth,
+					   const runtime_config &config, bool handle_nv_attach_impl)
 {
-	SPDLOG_DEBUG("Instantiating handler at {}", id);
-	if (is_handler_instantiated(id)) {
-		SPDLOG_DEBUG("Handler {} already instantiated", id);
-		return 0;
-	}
+	if (is_handler_instantiated(id)) return 0;
 	if (depth >= 16) {
-		SPDLOG_CRITICAL("Loop detected when instantiating handler {}",
-				id);
+		SPDLOG_CRITICAL("Loop detected when instantiating handler {}", id);
 		return -1;
 	}
 	auto &handler = manager->get_handler(id);
-	if (const auto *prog_handler =
-		    std::get_if<bpf_prog_handler>(&handler)) {
-		if (int err = instantiate_prog_handler_at(
-			    id, *prog_handler, config);
-		    err < 0) {
-			SPDLOG_ERROR(
-				"Unable to instantiate bpf prog handler {}: {}",
-				id, err);
+	if (const auto *prog_handler = std::get_if<bpf_prog_handler>(&handler)) {
+		if (int err = instantiate_prog_handler_at(id, *prog_handler, config); err < 0) {
+			SPDLOG_ERROR("Unable to instantiate bpf prog handler {}: {}", id, err);
 			return err;
 		}
 	} else if (const auto *perf_ev_handler =
 			   std::get_if<bpf_perf_event_handler>(&handler)) {
-		if (int err = instantiate_perf_event_handler_at(
-			    id, *perf_ev_handler, manager);
+		if (int err = instantiate_perf_event_handler_at(id, *perf_ev_handler, manager);
 		    err < 0) {
 			if (err != -ENOENT)
-				SPDLOG_ERROR(
-					"Unable to instantiate bpf perf event handler {}: {}",
-					id, err);
+				SPDLOG_ERROR("Unable to instantiate bpf perf event handler {}: {}",
+					     id, err);
 			return err;
 		}
-	} else if (const auto *link_handler =
-			   std::get_if<bpf_link_handler>(&handler)) {
-		if (int err = instantiate_handler_at(
-			    manager, link_handler->prog_id, depth + 1, config,
-			    handle_nv_attach_impl);
+	} else if (const auto *link_handler = std::get_if<bpf_link_handler>(&handler)) {
+		if (int err = instantiate_handler_at(manager, link_handler->prog_id, depth + 1,
+						      config, handle_nv_attach_impl);
 		    err < 0) {
-			SPDLOG_ERROR(
-				"Unable to instantiate prog handler {} when instantiating link handler {}: {}",
-				link_handler->prog_id, id, err);
+			SPDLOG_ERROR("Unable to instantiate prog handler {} when instantiating link handler {}: {}",
+				     link_handler->prog_id, id, err);
 			return err;
 		}
-		if (int err = instantiate_handler_at(
-			    manager, link_handler->attach_target_id, depth + 1,
-			    config, handle_nv_attach_impl);
+		if (int err = instantiate_handler_at(manager, link_handler->attach_target_id,
+						      depth + 1, config, handle_nv_attach_impl);
 		    err < 0) {
 			if (err != -ENOENT)
-				SPDLOG_ERROR(
-					"Unable to instantiate perf event handler {} when instantiating link handler {}: {}",
-					link_handler->attach_target_id, id,
-					err);
+				SPDLOG_ERROR("Unable to instantiate perf event handler {} when instantiating link handler {}: {}",
+					     link_handler->attach_target_id, id, err);
 			return err;
 		}
-		if (int err = instantiate_bpf_link_handler_at(
-			    id, *link_handler, handle_nv_attach_impl);
-		    err < 0) {
-			SPDLOG_DEBUG(
-				"Unable to instantiate bpf link handler {}: {}",
-				id, err);
+		if (int err = instantiate_bpf_link_handler_at(id, *link_handler,
+							       handle_nv_attach_impl);
+		    err < 0)
 			return err;
-		}
-	} else {
-		SPDLOG_DEBUG("Instantiating type {}", handler.index());
 	}
-
-	SPDLOG_DEBUG("Instantiating done: {}", id);
 	return 0;
 }
-
 void bpf_attach_ctx::register_attach_impl(
 	std::initializer_list<int> &&attach_types,
 	std::unique_ptr<attach::base_attach_impl> &&impl,
-	std::function<std::unique_ptr<attach::attach_private_data>(
-		const std::string_view &, int &)>
+	std::function<std::unique_ptr<attach::attach_private_data>(const std::string_view &, int &)>
 		private_data_creator)
 {
 	impl->register_custom_helpers([&](unsigned int idx, const char *name,
 					  bpftime_helper_fn func) -> int {
-		SPDLOG_INFO("Register attach-impl defined helper {}, index {}",
-			    name, idx);
-		this->helpers[idx] = bpftime_helper_info{ .index = idx,
-							  .name = name,
-							  .fn = func };
+		this->helpers[idx] = { .index = idx, .name = name, .fn = func };
 		return 0;
 	});
 	auto *impl_ptr = impl.get();
 	attach_impl_holders.emplace_back(std::move(impl));
-	for (auto ty : attach_types) {
-		SPDLOG_DEBUG("Register attach type {} with attach impl {}", ty,
-			     typeid(impl_ptr).name());
-		attach_impls[ty] =
-			std::make_pair(impl_ptr, private_data_creator);
-	}
+	for (auto ty : attach_types)
+		attach_impls[ty] = { impl_ptr, private_data_creator };
 }
-int bpf_attach_ctx::instantiate_prog_handler_at(int id,
-						const bpf_prog_handler &handler,
+int bpf_attach_ctx::instantiate_prog_handler_at(int id, const bpf_prog_handler &handler,
 						const runtime_config &config)
 {
-	const ebpf_inst *insns = handler.insns.data();
-	size_t cnt = handler.insns.size();
-	const char *name = handler.name;
-	auto prog = std::make_unique<bpftime_prog>(insns, cnt, name);
+	auto prog = std::make_unique<bpftime_prog>(handler.insns.data(), handler.insns.size(),
+						   handler.name);
 	prog->set_prog_fd(id);
 	// Attach-impl-defined helpers (e.g. the CUDA/GPU helper group) must be
-	// registered into the prog before it is loaded:
-	// bpftime_prog_load now rejects programs calling helpers that the VM
-	// has not seen, so the load must see the full helper set.
-	for (const auto &item : helpers) {
+	// registered before load: bpftime_prog_load rejects programs calling
+	// helpers the VM has not seen, so the load must see the full helper set.
+	for (const auto &item : helpers)
 		prog->bpftime_prog_register_raw_helper(item.second);
-	}
 	if (int err = load_prog_and_helpers(prog.get(), config); err < 0) {
-		SPDLOG_ERROR(
-			"Failed to load program helpers for prog handler {}: {}",
-			id, err);
+		SPDLOG_ERROR("Failed to load program helpers for prog handler {}: {}", id, err);
 		return err;
 	}
 	instantiated_progs[id] = std::move(prog);
 	return 0;
 }
-int bpf_attach_ctx::instantiate_bpf_link_handler_at(
-	int id, const bpf_link_handler &handler, bool handle_nv_attach_impl)
+int bpf_attach_ctx::instantiate_bpf_link_handler_at(int id, const bpf_link_handler &handler,
+						    bool handle_nv_attach_impl)
 {
-	SPDLOG_DEBUG(
-		"Instantiating link handler: prog {} -> perf event {}, cookie {}",
-		handler.prog_id, handler.attach_target_id,
-		handler.attach_cookie.value_or(0));
 	auto perf_itr = instantiated_perf_events.find(handler.attach_target_id);
 	if (perf_itr == instantiated_perf_events.end()) {
 		SPDLOG_ERROR("Perf event handler {} is not instantiated",
@@ -394,52 +288,37 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		return -ENOENT;
 	}
 	auto &[priv_data, attach_type] = perf_itr->second;
-	attach::base_attach_impl *attach_impl;
-	// Find what kind of attach type it is
-	if (auto itr = attach_impls.find(attach_type);
-	    itr != attach_impls.end()) {
-		attach_impl = itr->second.first;
-	} else {
+	auto impl_itr = attach_impls.find(attach_type);
+	if (impl_itr == attach_impls.end()) {
 		SPDLOG_ERROR("Attach type {} is not registered", attach_type);
 		return -ENOTSUP;
 	}
+	auto *attach_impl = impl_itr->second.first;
 	auto prog_itr = instantiated_progs.find(handler.prog_id);
 	if (prog_itr == instantiated_progs.end()) {
-		SPDLOG_ERROR("Program handler {} is not instantiated",
-			     handler.prog_id);
+		SPDLOG_ERROR("Program handler {} is not instantiated", handler.prog_id);
 		return -ENOENT;
 	}
 	auto prog = prog_itr->second.get();
-	SPDLOG_DEBUG(
-		"Instantiating bpf link {}, bpftime_prog->prog_name() = {}", id,
-		prog->prog_name());
 	int attach_id;
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 	if (prog->is_rocm()) {
-		if (!handle_nv_attach_impl)
-			return 0;
-		auto *data = dynamic_cast<attach::rocm_attach_private_data *>(
-			priv_data.get());
-		if (!data)
-			return -EINVAL;
+		if (!handle_nv_attach_impl) return 0;
+		auto *data = dynamic_cast<attach::rocm_attach_private_data *>(priv_data.get());
+		if (!data) return -EINVAL;
 		data->instructions = prog->get_insns();
 		data->maps.clear();
 		for (size_t pc = 0; pc < data->instructions.size(); ++pc) {
 			const auto &insn = data->instructions[pc];
-			if (insn.code != EBPF_OP_LDDW)
-				continue;
+			if (insn.code != EBPF_OP_LDDW) continue;
 			++pc;
-			if (insn.src_reg != 1)
-				continue;
+			if (insn.src_reg != 1) continue;
 			if (std::any_of(data->maps.begin(), data->maps.end(),
-					[&](const auto &m) {
-						return m.fd == insn.imm;
-					}))
+					[&](const auto &m) { return m.fd == insn.imm; }))
 				continue;
 			auto &shm = shm_holder.global_shared_memory;
 			auto *map = shm.is_map_fd(insn.imm) ?
-					    std::get_if<bpf_map_handler>(
-						    &shm.get_handler(insn.imm)) :
+					    std::get_if<bpf_map_handler>(&shm.get_handler(insn.imm)) :
 					    nullptr;
 			if (!map ||
 			    (map->type != bpf_map_type::BPF_MAP_TYPE_ARRAY &&
@@ -447,8 +326,7 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 			    (map->type == bpf_map_type::BPF_MAP_TYPE_HASH &&
 			     (map->attr.flags & BPF_F_NO_PREALLOC)) ||
 			    map->get_key_size() != sizeof(uint32_t) ||
-			    (map->attr.flags &
-			     (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)))
+			    (map->attr.flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)))
 				return -ENOTSUP;
 			attach::rocm_map_binding binding{};
 			binding.fd = insn.imm;
@@ -457,18 +335,14 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 			binding.info.value_size = map->get_value_size();
 			binding.info.max_entries = map->get_max_entries();
 			binding.info.map_type = (int)map->type;
-			std::tie(binding.segment_base, binding.segment_size) =
-				shm.mapped_region();
+			std::tie(binding.segment_base, binding.segment_size) = shm.mapped_region();
 			auto bind = [&](auto impl) {
-				if (!impl)
-					return false;
+				if (!impl) return false;
 				binding.info.extra_buffer = impl.get();
 				binding.invoke = [impl](unsigned op, uint32_t key,
-							 const void *value,
-							 uint64_t flags) -> uint64_t {
+							const void *value, uint64_t flags) -> uint64_t {
 					if (op == 1)
-						return reinterpret_cast<uint64_t>(
-							impl->elem_lookup(&key));
+						return reinterpret_cast<uint64_t>(impl->elem_lookup(&key));
 					long result;
 					if constexpr (std::is_same_v<decltype(impl.get()),
 								     hash_map_impl *>) {
@@ -481,24 +355,20 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 							impl->elem_update(&key, value, flags) :
 							impl->elem_delete(&key);
 					}
-					if (result < -1)
-						return result;
-					return result < 0 ?
-						       -int64_t(errno ? errno : EIO) :
-						       result;
+					if (result < -1) return result;
+					return result < 0 ? -int64_t(errno ? errno : EIO) : result;
 				};
 				return true;
 			};
 			const bool retained = map->type == bpf_map_type::BPF_MAP_TYPE_HASH ?
 				bind(shm.retain_hash_map(insn.imm)) :
 				bind(shm.retain_array_map(insn.imm));
-			if (!retained)
-				return -ENOENT;
+			if (!retained) return -ENOENT;
 			data->maps.push_back(std::move(binding));
 		}
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
-			[](void *, size_t, uint64_t *) -> int { return 0; },
-			*priv_data, attach_type);
+			[](void *, size_t, uint64_t *) -> int { return 0; }, *priv_data,
+			attach_type);
 	} else
 #endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -539,95 +409,65 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 		}
 #endif
 		auto cookie = handler.attach_cookie;
-		if (attach_impl->runs_in_signal_context()) {
-			if (int err = prog->prepare_for_signal_execution();
-			    err < 0)
-				return err;
-		}
+		if (attach_impl->runs_in_signal_context())
+			if (int err = prog->prepare_for_signal_execution(); err < 0) return err;
 		attach_id = attach_impl->create_attach_with_ebpf_callback(
 			[=](void *mem, size_t mem_size, uint64_t *ret) -> int {
 				if (auto *ctx = attach::current_signal_callback)
 					ctx->cookie = cookie;
 				else
 					current_thread_bpf_cookie = cookie;
-				int err = prog->bpftime_prog_exec(
-					(void *)mem, mem_size, ret);
-				return err;
+				return prog->bpftime_prog_exec((void *)mem, mem_size, ret);
 			},
 			*priv_data, attach_type);
 	}
-	if (attach_id < 0) {
-		// Since the agent might be attach to a unrelated
-		// process Using LD_PRELOAD, it's not an error here.
-		SPDLOG_DEBUG("Unable to instantiate bpf link handler {}: {}",
-			     id, attach_id);
-		return attach_id;
-	}
+	// A negative attach id is expected when the agent is LD_PRELOADed into an
+	// unrelated process, so it is returned rather than raised.
+	if (attach_id < 0) return attach_id;
 	instantiated_attach_links[id] = std::make_pair(attach_id, attach_impl);
 	return 0;
 }
-int bpf_attach_ctx::instantiate_perf_event_handler_at(
-	int id, const bpf_perf_event_handler &perf_handler,
-	const handler_manager *manager)
+int bpf_attach_ctx::instantiate_perf_event_handler_at(int id,
+						      const bpf_perf_event_handler &perf_handler,
+						      const handler_manager *manager)
 {
-	SPDLOG_DEBUG("Instantiating perf event handler at {}, type {}", id,
-		     (int)perf_handler.type);
-	if (perf_handler.type == (int)bpf_event_type::PERF_TYPE_SOFTWARE) {
-		SPDLOG_DEBUG(
-			"Detected software perf event at {}, nothing need to do",
-			id);
-		return 0;
-	}
+	if (perf_handler.type == (int)bpf_event_type::PERF_TYPE_SOFTWARE) return 0;
 	std::unique_ptr<attach::attach_private_data> priv_data;
-
 	auto itr = attach_impls.find((int)perf_handler.type);
 	if (itr == attach_impls.end()) {
-		SPDLOG_ERROR(
-			"Unable to lookup attach implementation of attach type {}",
-			(int)perf_handler.type);
+		SPDLOG_ERROR("Unable to lookup attach implementation of attach type {}",
+			     (int)perf_handler.type);
 		return -ENOENT;
 	}
 	auto &[attach_impl, private_data_gen] = itr->second;
 	// Inline names live in the handler; long names resolve via the pool.
 	int err = 0;
-	if (perf_handler.type ==
-		    (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
+	if (perf_handler.type == (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
 	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UPROBE ||
 	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_URETPROBE ||
 	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {
 		const auto *u = std::get_if<uprobe_perf_event_data>(&perf_handler.data);
-		if (!u)
-			return -EINVAL;
-		std::string arg_str(u->_module_name);
-		arg_str += ':';
-		arg_str += std::to_string(u->offset);
+		if (!u) return -EINVAL;
+		std::string arg_str = std::string(u->_module_name) + ":" + std::to_string(u->offset);
 		priv_data = private_data_gen(arg_str, err);
-	} else if (perf_handler.type ==
-		   (int)bpf_event_type::PERF_TYPE_TRACEPOINT) {
+	} else if (perf_handler.type == (int)bpf_event_type::PERF_TYPE_TRACEPOINT) {
 		const auto *tp = std::get_if<tracepoint_perf_event_data>(&perf_handler.data);
-		if (!tp)
-			return -EINVAL;
+		if (!tp) return -EINVAL;
 		priv_data = private_data_gen(std::to_string(tp->tracepoint_id), err);
 	} else if (perf_handler.type == (int)bpf_event_type::BPF_TYPE_KPROBE ||
 		   perf_handler.type == (int)bpf_event_type::BPF_TYPE_KRETPROBE) {
 		const auto *kp = std::get_if<kprobe_perf_event_data>(&perf_handler.data);
-		if (!kp)
-			return -EINVAL;
+		if (!kp) return -EINVAL;
 		const char *func_name = kp->long_name_idx >= 0 ?
-			manager->get_long_name(kp->long_name_idx) :
-			kp->func_name;
-		if (!func_name)
-			return -ENOENT;
+			manager->get_long_name(kp->long_name_idx) : kp->func_name;
+		if (!func_name) return -ENOENT;
 		priv_data = private_data_gen(func_name, err);
 	} else {
 		const auto *cd = std::get_if<custom_perf_event_data>(&perf_handler.data);
-		if (!cd)
-			return -EINVAL;
+		if (!cd) return -EINVAL;
 		const char *attach_arg = cd->long_name_idx >= 0 ?
-			manager->get_long_name(cd->long_name_idx) :
-			cd->attach_argument;
-		if (!attach_arg)
-			return -ENOENT;
+			manager->get_long_name(cd->long_name_idx) : cd->attach_argument;
+		if (!attach_arg) return -ENOENT;
 		priv_data = private_data_gen(attach_arg, err);
 	}
 	if (err < 0) {
@@ -636,10 +476,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 				     id, perf_handler.type, err);
 		return err;
 	}
-	SPDLOG_DEBUG("Instantiated perf event handler {}", id);
-	instantiated_perf_events[id] =
-		std::make_pair(std::move(priv_data), (int)perf_handler.type);
-
+	instantiated_perf_events[id] = { std::move(priv_data), (int)perf_handler.type };
 	return 0;
 }
 int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
@@ -647,88 +484,66 @@ int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 	std::lock_guard<std::mutex> lock(ctx_mutex);
 	return destroy_instantiated_attach_link_unlocked(link_id);
 }
-
 int bpf_attach_ctx::destroy_instantiated_attach_link_unlocked(int link_id)
 {
-	SPDLOG_DEBUG("Destroy attach link {}", link_id);
-	if (auto itr = instantiated_attach_links.find(link_id);
-	    itr != instantiated_attach_links.end()) {
-		auto [attach_id, impl] = itr->second;
-		if (impl == nullptr) {
-			SPDLOG_INFO("Detach: Ignore attach with empty impl: {}",
-				    link_id);
-			return 0;
-		}
-		if (int err = impl->detach_by_id(attach_id); err < 0) {
-			SPDLOG_ERROR(
-				"Failed to detach attach link id {}, attach-specified id {}: {}",
-				link_id, attach_id, err);
-			return err;
-		}
-		instantiated_attach_links.erase(itr);
-		return 0;
-	} else {
-		SPDLOG_ERROR("Unable to find instantiated attach link id {}",
-			     link_id);
+	auto itr = instantiated_attach_links.find(link_id);
+	if (itr == instantiated_attach_links.end()) {
+		SPDLOG_ERROR("Unable to find instantiated attach link id {}", link_id);
 		return -ENOENT;
 	}
+	auto [attach_id, impl] = itr->second;
+	// An attach with an empty impl has nothing to detach.
+	if (!impl) return 0;
+	if (int err = impl->detach_by_id(attach_id); err < 0) {
+		SPDLOG_ERROR("Failed to detach attach link id {}, attach-specified id {}: {}",
+			     link_id, attach_id, err);
+		return err;
+	}
+	instantiated_attach_links.erase(itr);
+	return 0;
 }
 int bpf_attach_ctx::destroy_all_attach_links()
 {
 	std::lock_guard<std::mutex> lock(ctx_mutex);
 	return destroy_all_attach_links_unlocked();
 }
-
 int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 {
-	for (auto it = instantiated_attach_links.begin();
-	     it != instantiated_attach_links.end();) {
+	for (auto it = instantiated_attach_links.begin(); it != instantiated_attach_links.end();) {
 		auto [attach_id, impl] = it->second;
 		if (!impl) {
 			++it;
 			continue;
 		}
 		if (int err = impl->detach_by_id(attach_id); err < 0) {
-			SPDLOG_ERROR("Unable to destroy attach link {}: {}",
-				     it->first, err);
+			SPDLOG_ERROR("Unable to destroy attach link {}: {}", it->first, err);
 			return err;
 		}
 		it = instantiated_attach_links.erase(it);
 	}
 	return 0;
 }
-
 void bpf_attach_ctx::reset_instantiated_state()
 {
 	std::lock_guard<std::mutex> lock(ctx_mutex);
 	reset_instantiated_state_unlocked();
 }
-
 void bpf_attach_ctx::reset_instantiated_state_unlocked()
 {
 	instantiated_progs.clear();
 	instantiated_attach_links.clear();
 	instantiated_perf_events.clear();
 }
-
-int bpf_attach_ctx::instantiate_progs_from_handlers(
-	const runtime_config &config)
+int bpf_attach_ctx::instantiate_progs_from_handlers(const runtime_config &config)
 {
-	const handler_manager *manager =
-		shm_holder.global_shared_memory.get_manager();
-	if (!manager)
-		return -1;
+	const handler_manager *manager = shm_holder.global_shared_memory.get_manager();
+	if (!manager) return -1;
 	for (int i = 0; i < (int)manager->size(); i++) {
-		if (!manager->is_allocated(i) ||
-		    is_handler_instantiated(i))
-			continue;
-		const auto *prog_handler = std::get_if<bpf_prog_handler>(
-			&manager->get_handler(i));
-		if (!prog_handler)
-			continue;
-		(void)instantiate_prog_handler_at(i, *prog_handler, config);
+		if (!manager->is_allocated(i) || is_handler_instantiated(i)) continue;
+		const auto *prog_handler = std::get_if<bpf_prog_handler>(&manager->get_handler(i));
+		if (prog_handler)
+			(void)instantiate_prog_handler_at(i, *prog_handler, config);
 	}
 	return 0;
 }
-
 } // namespace bpftime

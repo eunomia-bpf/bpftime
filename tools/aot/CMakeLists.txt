@@ -41,3 +41,5 @@ target_compile_definitions(bpftime-aot-cli PRIVATE _GNU_SOURCE)
 add_dependencies(bpftime-aot-cli spdlog::spdlog argparse bpftime_vm_compat bpftime_llvm_vm libbpf)
 
 install(TARGETS bpftime-aot-cli CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)
+
+target_link_libraries(bpftime-aot-cli PRIVATE bpftime_attach_ctx)

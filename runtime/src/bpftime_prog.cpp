@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime.hpp"
+#include "bpf_attach_ctx.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"

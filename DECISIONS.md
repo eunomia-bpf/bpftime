@@ -64,6 +64,14 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - **Start work directly; merge-time agreement for new mechanisms**: corrects and supersedes the erroneous 2026-11-26 entry (whose numbered "new mechanisms are agreed on first / >100 lines" quote was not the maintainer's verbatim words) and the residual pre-implementation gate in 2026-11-28. Never ask or block before starting work — implement and open pull requests directly; merging a new mechanism still requires maintainer agreement.
   - **Frida replacement lives outside `bpftime` (#1419)**: the minimal, zero-dependency inline binary instrumentation library replacing `frida-gum` is developed in a separate repository outside `bpftime`, not added inside `bpftime`.
   - **Delete replaced C++ in Rust runtime rewrites**: every Rust rewrite slice under `runtime/` must delete the replaced C++ implementation instead of keeping parallel C++ and Rust implementations side-by-side, so every slice achieves net line reduction.
+- **2026-12-19: move the C++ `bpf_attach_ctx` shell out of `runtime/` into `attach/base_attach_impl/` and ship it as a strict net-negative slice** (no new abstraction layer or wrapper class; the same implementation moves next to the attach interface it drives).
+
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 要是能直接压缩已经 merge 得也可以开 MR 净减少, 一个 MR 至少要减少 200 行. 不要新增任何抽象层和包装
+
+  - The existing context moves beside its attach interface as a static archive. Runtime uses it privately; C++ consumers link it explicitly, so its headers do not propagate through runtime. The current opaque GPU hooks and backend-owned GPU types remain intact.
+  - Redundant progress/debug logs and branch boilerplate are trimmed while errors, warnings, invariants and functional behavior stay unchanged.
 
 - **2026-12-19: every Rust runtime rewrite is a strict net-negative slice, the C header is build-generated, and symbol scripts are replaced by native compiler flags** (#1461).
 

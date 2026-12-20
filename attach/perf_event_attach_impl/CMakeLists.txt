@@ -16,6 +16,7 @@ set(PERF_EVENT_ATTACH_IMPL_INCLUDE
 target_include_directories(bpftime_perf_event_attach_impl
     PUBLIC ${PERF_EVENT_ATTACH_IMPL_INCLUDE})
 
-# runtime and base_attach_impl propagate their include trees and spdlog.
+# runtime and base_attach_impl propagate their include trees and spdlog;
+# the sampler header drives bpf_attach_ctx, which now lives in base_attach_impl.
 target_link_libraries(bpftime_perf_event_attach_impl
-    PUBLIC runtime bpftime_base_attach_impl)
+    PUBLIC runtime bpftime_base_attach_impl bpftime_attach_ctx)

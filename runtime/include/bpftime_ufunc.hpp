@@ -3,7 +3,6 @@
 
 #include <cinttypes>
 #include <cstddef>
-#include "bpf_attach_ctx.hpp"
 
 namespace bpftime
 {

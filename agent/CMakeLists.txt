@@ -92,6 +92,7 @@ endif()
 target_link_libraries(bpftime-agent
   PUBLIC
   runtime
+  bpftime_attach_ctx
   ${AGENT_PLATFORM_LIBS}
   spdlog::spdlog
   ${EXTRA_LINK_LIBS}

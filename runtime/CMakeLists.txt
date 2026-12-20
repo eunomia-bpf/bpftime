@@ -52,8 +52,6 @@ endif()
 message(STATUS "Building for architecture: ${ARCH}")
 
 set(sources
-  src/attach/bpf_attach_ctx.cpp
-
   src/handler/map_handler.cpp
   src/handler/perf_event_handler.cpp
   src/handler/prog_handler.cpp
@@ -117,6 +115,7 @@ if(RUST_RS_TARGET_TRIPLE)
 else()
   set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
 endif()
+set(BPFTIME_RUNTIME_RS_ARCHIVE ${RUST_RS_ARCHIVE} PARENT_SCOPE)
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
 file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
 add_custom_command(
@@ -129,6 +128,13 @@ add_custom_command(
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
+# The moved attach context includes runtime headers that pull the generated
+# Rust ABI header, so it must wait for cargo to emit it.
+add_dependencies(bpftime_attach_ctx bpftime_runtime_rs)
+target_compile_definitions(bpftime_attach_ctx PRIVATE
+  $<TARGET_PROPERTY:runtime,INTERFACE_COMPILE_DEFINITIONS>)
+target_include_directories(bpftime_attach_ctx PRIVATE
+  $<TARGET_PROPERTY:runtime,INTERFACE_INCLUDE_DIRECTORIES>)
 if(${BPFTIME_LLVM_JIT})
   target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
 else()
@@ -168,6 +174,8 @@ target_link_libraries(${PROJECT_NAME}
   spdlog::spdlog
   bpftime_base_attach_impl
 )
+
+target_link_libraries(${PROJECT_NAME} PRIVATE bpftime_attach_ctx)
 
 # The C++ map facades call the Rust runtime through its generated extern "C"
 # ABI header, so the build-dir include path and static archive travel on the

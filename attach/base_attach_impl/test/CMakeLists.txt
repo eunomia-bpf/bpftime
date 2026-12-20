@@ -20,7 +20,7 @@ foreach(_vm IN ITEMS llvm ubpf)
     endif()
 endforeach()
 target_link_libraries(bpftime_tailcall_tests PRIVATE
-    Catch2::Catch2WithMain runtime bpftime-object
+    Catch2::Catch2WithMain runtime bpftime_attach_ctx bpftime-object
     bpftime_perf_event_attach_impl bpftime_kernel_user_map_impl spdlog::spdlog pthread)
 target_include_directories(bpftime_tailcall_tests PRIVATE
     ${BPFTIME_RUNTIME_INCLUDE} ${PERF_EVENT_ATTACH_IMPL_INCLUDE}

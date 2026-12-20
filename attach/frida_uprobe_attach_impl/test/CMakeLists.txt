@@ -41,7 +41,7 @@ foreach(current ${ATTACH_EBPF_PROGRAMS})
 endforeach()
 
 target_link_libraries(bpftime_attach_ebpf_tests PRIVATE
-    Catch2::Catch2WithMain runtime bpftime-object spdlog::spdlog)
+    Catch2::Catch2WithMain runtime bpftime_attach_ctx bpftime-object spdlog::spdlog)
 target_include_directories(bpftime_attach_ebpf_tests PRIVATE
     ${BPFTIME_RUNTIME_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE}
     ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})

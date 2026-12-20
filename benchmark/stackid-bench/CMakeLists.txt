@@ -5,7 +5,7 @@ if(BPFTIME_ENABLE_FRIDA)
   add_dependencies(stackid-bench runtime bpftime_frida_uprobe_attach_impl)
   target_link_libraries(stackid-bench PRIVATE
     bpftime_frida_uprobe_attach_impl
-    runtime
+    runtime bpftime_attach_ctx
     spdlog::spdlog
     pthread
     ${CMAKE_DL_LIBS})

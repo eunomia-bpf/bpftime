@@ -32,7 +32,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptxpass_test_paths.hpp"
     CONTENT "#define BPFTIME_KPROBE_ENTRY_PASS \"$<TARGET_FILE:ptxpass_kprobe_entry>\"\n#define BPFTIME_KRETPROBE_PASS \"$<TARGET_FILE:ptxpass_kretprobe>\"\n#define BPFTIME_KPROBE_MEMCAPTURE_PASS \"$<TARGET_FILE:ptxpass_kprobe_memcapture>\"\n")
 target_include_directories(bpftime_nv_attach_tests PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS} bpftime_attach_ctx)
 if(${TEST_LCOV})
     target_link_options(bpftime_nv_attach_tests PRIVATE -lgcov)
     target_link_libraries(bpftime_nv_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_nv_attach_impl ptxpass_core spdlog::spdlog gcov cuda runtime)
