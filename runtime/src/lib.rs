@@ -35,6 +35,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 pub mod array_map;
+pub mod ringbuf_perf;
 pub mod lpm_trie;
 pub mod helpers;
 

@@ -3,12 +3,11 @@
 // Reservation lock semantics for the userspace ring buffer: multi-lap
 // wraparound under concurrent in-process and forked producers, waiting on a
 // live holder, and SIGKILL holder recovery via the robust process-shared
-// mutex. Records drain through ringbuf::fetch_data(), which follows the
-// same acquire-load / BUSY_BIT / roundup_len protocol as libbpf's
+// mutex. Records drain through the no_std Rust fetch function, which follows
+// the same acquire-load / BUSY_BIT / roundup_len protocol as libbpf's
 // ringbuf_process_ring().
 #include "catch2/catch_test_macros.hpp"
 #include "../common_def.hpp"
-#include <bpf_map/userspace/ringbuf_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <algorithm>
 #include <atomic>
@@ -36,18 +35,18 @@ struct record_header {
 	uint64_t seq;
 };
 
-void produce(bpftime::ringbuf &rb, uint64_t producer, uint64_t seq)
+void produce(bpftime::ringbuf_map_impl &m, uint64_t producer, uint64_t seq)
 {
 	size_t size =
 		payload_sizes[(producer + seq) % std::size(payload_sizes)];
 	void *sample = nullptr;
-	while ((sample = rb.reserve(size, MAP_FD)) == nullptr) {
+	while ((sample = ringbuf_test::reserve(m, size, MAP_FD)) == nullptr) {
 		REQUIRE(errno == ENOSPC);
 		sched_yield();
 	}
 	record_header hdr{ producer, seq };
 	std::memcpy(sample, &hdr, sizeof(hdr));
-	rb.submit(sample, false);
+	ringbuf_test::submit(m, sample, false);
 }
 
 int collect(void *ctx, void *data, size_t)
@@ -84,7 +83,7 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	const char *MAP_NAME = "ringbuf_reserve_mp_map";
 	auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(MAP_NAME)(
 		RING_SIZE, shm);
-	auto *rb = map_ptr->get_ringbuf();
+	auto *rb = map_ptr;
 	constexpr size_t nr_threads = 4;
 	constexpr uint64_t per_thread = 1200;
 #if defined(__linux__)
@@ -106,7 +105,7 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 			child_shm.find<bpftime::ringbuf_map_impl>(map_name);
 		if (found.first == nullptr || found.second != 1)
 			return 10;
-		auto *child_rb = found.first->get_ringbuf();
+		auto *child_rb = found.first;
 		for (uint64_t i = 0; i < per_child; ++i)
 			produce(*child_rb, producer, i);
 		return 0;
@@ -132,7 +131,7 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	std::vector<std::vector<uint64_t>> delivered(nr_producers);
 	uint64_t total = 0;
 	wait_until([&] {
-		total += rb->fetch_data(collect, &delivered);
+		total += ringbuf_test::fetch(*rb, collect, &delivered);
 		return total >= expected;
 	});
 	for (auto &th : threads)
@@ -168,23 +167,23 @@ TEST_CASE("Ringbuf reserve waits for a live lock holder",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	auto *rb = &map;
 	std::atomic<bool> holder_started{ false };
 	std::thread holder([&] {
-		rb->lock_for_testing();
+		rb->reserve_lock.lock("test-hold");
 		holder_started.store(true, std::memory_order_release);
 		std::this_thread::sleep_for(std::chrono::milliseconds(25));
-		rb->unlock_for_testing();
+		rb->reserve_lock.unlock();
 	});
 	wait_until([&] { return holder_started.load(); });
-	void *sample = rb->reserve(32, MAP_FD); // blocks until release
+	void *sample = ringbuf_test::reserve(*rb, 32, MAP_FD); // blocks until release
 	holder.join();
 	REQUIRE(sample != nullptr);
 	record_header hdr{ 0, 1 };
 	std::memcpy(sample, &hdr, sizeof(hdr));
-	rb->submit(sample, false);
+	ringbuf_test::submit(*rb, sample, false);
 	std::vector<std::vector<uint64_t>> delivered(1);
-	REQUIRE(rb->fetch_data(collect, &delivered) == 1);
+	REQUIRE(ringbuf_test::fetch(*rb, collect, &delivered) == 1);
 	REQUIRE(delivered[0] == std::vector<uint64_t>{ 1 });
 }
 
@@ -201,14 +200,14 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	auto *rb = &map;
 	int pipefd[2];
 	REQUIRE(pipe(pipefd) == 0);
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
 		close(pipefd[0]);
-		rb->lock_for_testing();
+		rb->reserve_lock.lock("victim");
 		char ready = 'r';
 		ssize_t written = write(pipefd[1], &ready, 1);
 		(void)written;
@@ -229,7 +228,7 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	std::vector<std::vector<uint64_t>> delivered(1);
 	uint64_t total = 0;
 	wait_until([&] {
-		total += rb->fetch_data(collect, &delivered);
+		total += ringbuf_test::fetch(*rb, collect, &delivered);
 		return total == 19;
 	});
 	auto &seqs = delivered[0];
@@ -249,7 +248,7 @@ TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
 	boost::interprocess::managed_shared_memory shm(
 		boost::interprocess::create_only, name.c_str(), 1 << 20);
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = map.get_ringbuf();
+	auto *rb = &map;
 	struct item {
 		uint64_t tag;
 		size_t len;
@@ -262,27 +261,27 @@ TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
 		return 0;
 	};
 
-	void *a = rb->reserve(16, MAP_FD);
-	void *discarded = rb->reserve(24, MAP_FD);
-	void *pending = rb->reserve(16, MAP_FD);
-	void *behind = rb->reserve(12, MAP_FD);
+	void *a = ringbuf_test::reserve(*rb, 16, MAP_FD);
+	void *discarded = ringbuf_test::reserve(*rb, 24, MAP_FD);
+	void *pending = ringbuf_test::reserve(*rb, 16, MAP_FD);
+	void *behind = ringbuf_test::reserve(*rb, 12, MAP_FD);
 	REQUIRE((a && discarded && pending && behind));
 	uint64_t t1 = 0x11, t2 = 0x22, t3 = 0x33;
 	std::memcpy(a, &t1, sizeof(t1));
 	std::memcpy(behind, &t3, sizeof(t3));
-	rb->submit(a, false);
-	rb->submit(discarded, true); // discarded
-	rb->submit(behind, false);   // committed behind BUSY pending
+	ringbuf_test::submit(*rb, a, false);
+	ringbuf_test::submit(*rb, discarded, true); // discarded
+	ringbuf_test::submit(*rb, behind, false);   // committed behind BUSY pending
 
 	std::vector<item> got;
-	REQUIRE(rb->fetch_data(fetch_cb, &got) == 1);
+	REQUIRE(ringbuf_test::fetch(*rb, fetch_cb, &got) == 1);
 	REQUIRE((got.size() == 1 && got[0].tag == 0x11 && got[0].len == 16));
 	// Consumer must not cross BUSY pending to reach behind.
-	REQUIRE(rb->fetch_data(fetch_cb, &got) == 0);
+	REQUIRE(ringbuf_test::fetch(*rb, fetch_cb, &got) == 0);
 	std::memcpy(pending, &t2, sizeof(t2));
-	rb->submit(pending, false);
-	REQUIRE(rb->fetch_data(fetch_cb, &got) == 2);
+	ringbuf_test::submit(*rb, pending, false);
+	REQUIRE(ringbuf_test::fetch(*rb, fetch_cb, &got) == 2);
 	REQUIRE((got.size() == 3 && got[1].tag == 0x22 && got[2].tag == 0x33 &&
 		 got[2].len == 12));
-	REQUIRE_FALSE(rb->has_data());
+	REQUIRE_FALSE(ringbuf_test::has_data(*rb));
 }

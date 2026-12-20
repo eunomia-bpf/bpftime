@@ -22,6 +22,7 @@ fn ctype(t: &str) -> String {
     if let Some(inner) = t.strip_prefix("*const ") { return format!("const {} *", ctype(inner)); }
     if matches!(t, "QueueStackMap" | "BloomFilter" | "StackTraceMap") { return t.into(); }
     match t.trim() {
+        "c_void" => "void",
         "u8" => "uint8_t",
         "ProbeRead" => "int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)",
         "PoisonNotify" => "void (*)(size_t, const void *)",
@@ -30,6 +31,11 @@ fn ctype(t: &str) -> String {
         "i32" => "int32_t",
         "i64" => "int64_t",
         "usize" => "size_t",
+        // Unnamed function-pointer parameter; the alias hides the inner commas
+        // so the naive comma split in proto() stays valid.
+        "Option<RingbufFetchCb>" => {
+            "int32_t (*)(void *, void *, size_t)"
+        }
         other => panic!("unsupported FFI type: {other}"),
     }.into()
 }
