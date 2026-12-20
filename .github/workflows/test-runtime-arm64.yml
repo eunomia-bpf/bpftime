@@ -109,6 +109,11 @@ jobs:
             "~[#test_attach_uprobe_with_ebpf_trap]" \
             "~[#test_shm_progs_attach]" \
             "~[#test_user_to_kernel_tailcall]"
+      - name: Build and run syscall-server tests
+        run: |
+          cmake --build build --target bpftime_syscall_server_tests -j2
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R '^bpftime_syscall_server_tests$'
       - name: Test Frida uprobe attach
         # The Frida attach tests patch code at run time, so the step above
         # leaves them out for the gVisor sandbox. GitHub's hosted arm64
@@ -117,7 +122,9 @@ jobs:
         # tests stay x86-64 only.
         if: ${{ !vars.BPFTIME_ARM64_RUNNER }}
         run: |
-          cmake --build build --target bpftime_frida_uprobe_attach_tests -j2
+          cmake --build build --target bpftime_frida_uprobe_attach_tests bpftime_agent_tests -j2
+          ctest --test-dir build --no-tests=error --output-on-failure \
+            -R '^bpftime_agent_tests$'
           ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests \
             --durations yes "~Test with backtrace"
           ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes \
