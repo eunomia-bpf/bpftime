@@ -1,5 +1,6 @@
-# ubpf-vm
+# uBPF backend
 
-A wrapper around ubpf to provide unified interface that bpftime could use. There are also some adaptors so we can use some features missing from ubpf
-- Remap helper id to 0-63 since ubpf only support 64 helpers
-- Patch lddw instructions when loading code
+This target builds the upstream uBPF library. The [Rust adapter](../../vm-core/src/ubpf.rs)
+calls it through the C ABI. During loading, [the patcher](../../vm-core/src/patch.rs)
+maps public helper IDs to slots 1–63 and resolves LDDW instructions without
+modifying the caller's program.

@@ -181,10 +181,6 @@ try {
 }
 
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-namespace bpftime::vm::compat::llvm
-{
-void register_llvm_vm_factory();
-}
 void **(*original___cudaRegisterFatBinary)(void *) = nullptr;
 
 extern "C" void **__cudaRegisterFatBinary(void *fatbin)
@@ -193,9 +189,6 @@ extern "C" void **__cudaRegisterFatBinary(void *fatbin)
 					  original___cudaRegisterFatBinary);
 	if (orig == nullptr)
 		return nullptr;
-	// We have to register llvmbpf manually, since this function
-	// (__cudaRegisterFatBinary) might be called before llvm is registered
-	bpftime::vm::compat::llvm::register_llvm_vm_factory();
 	return orig(fatbin);
 }
 #endif
