@@ -4,7 +4,7 @@
 #include <iterator>
 #include <optional>
 #include <syscall_trace_attach_impl.hpp>
-#include "bpftime_pt_regs.hpp"
+#include "bpftime_pt_regs.h"
 
 #ifdef __linux__
 #include <asm/unistd.h>  // For architecture-specific syscall numbers
@@ -21,7 +21,7 @@ std::atomic<syscall_trace_attach_impl *> global_syscall_trace_attach_impl{
 };
 std::atomic<syscall_hooker_func_t> global_orig_syscall{ nullptr };
 
-// pt_regs is provided by the shared base_attach_impl/bpftime_pt_regs.hpp
+// pt_regs is provided by the shared base_attach_impl/bpftime_pt_regs.h
 // (x86_64/aarch64/riscv/arm), a single ABI layout source of truth.
 
 static bool is_process_creation_syscall(int64_t sys_nr)

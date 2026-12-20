@@ -9,7 +9,7 @@
 #ifndef _BPFTIME_TRAP_ARCH_HPP
 #define _BPFTIME_TRAP_ARCH_HPP
 
-#include "bpftime_pt_regs.hpp"
+#include "bpftime_pt_regs.h"
 #include <cstddef>
 #include <cstdint>
 #include <optional>

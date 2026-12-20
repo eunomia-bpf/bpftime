@@ -9,7 +9,6 @@
 #include <functional>
 #include <optional>
 #include <variant>
-#include <frida_register_def.hpp>
 #include <memory>
 #include <unordered_map>
 #include <base_attach_impl.hpp>
