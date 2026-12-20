@@ -1,79 +1,74 @@
 // SPDX-License-Identifier: MIT
-// Foreign buffers must be valid for their supplied lengths. All arithmetic
-// and indexing below is bounded; OS access and PRNG seeding stay in C++.
+// Foreign buffers must be valid for their supplied lengths. OS access stays in C++.
 use crate::sys::{EINVAL, ENOSPC};
 use core::ffi::{c_char, c_int};
 extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
 }
+
+// Keep the pure helper algorithms separate from the legacy formatting ABI.
 #[forbid(unsafe_code)]
-pub(crate) fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
-}
-pub(crate) unsafe fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
-    if state.is_null() {
-        return 0;
+pub(crate) mod algorithms {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
     }
-    let mut s = state.read();
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    state.write(s);
-    s.wrapping_mul(0x2545F4914F6CDD1D) as u32
-}
-pub(crate) unsafe fn bpftime_csum_diff(
-    from: *const u8,
-    from_size: i32,
-    to: *const u8,
-    to_size: i32,
-    seed: i32,
-) -> i64 {
-    if from_size % 4 != 0 || to_size % 4 != 0 {
-        return -EINVAL;
-    }
-    let mut sum = seed;
-    for (ptr, size, invert) in [(from, from_size, true), (to, to_size, false)] {
-        if ptr.is_null() {
-            continue;
-        }
-        for i in 0..(size.max(0) as usize / 2) {
-            let v = (ptr as *const u16).add(i).read_unaligned();
-            sum = sum.wrapping_add(if invert { !v } else { v } as i32);
+
+    pub fn seed(ns: u64, counter: u64, stack: u64) -> u64 {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        const STEP: u64 = 0x9E3779B97F4A7C15;
+        match mix(ns ^ mix(counter) ^ mix(stack ^ SEQ.fetch_add(STEP, Ordering::Relaxed))) {
+            0 => STEP,
+            s => s,
         }
     }
-    if sum < 0 {
-        -EINVAL
-    } else {
-        sum as i64
+
+    pub fn prandom(mut s: u64) -> (u64, u32) {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        (s, s.wrapping_mul(0x2545F4914F6CDD1D) as u32)
     }
-}
-pub(crate) unsafe fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
-    if a.is_null() || b.is_null() {
-        return -EINVAL;
-    }
-    for i in 0..size as usize {
-        let (x, y) = (a.add(i).read(), b.add(i).read());
-        if x != y || x == 0 {
-            return x as i64 - y as i64;
+
+    pub fn checksum(seed: i32, words: impl Iterator<Item = u16>) -> i64 {
+        match words.fold(seed, |sum, w| sum.wrapping_add(w as i32)) {
+            n @ 0.. => n as i64,
+            _ => -crate::sys::EINVAL,
         }
     }
-    0
-}
-pub(crate) unsafe fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
-    if dst.is_null() || src.is_null() {
-        return -EINVAL;
+
+    pub fn strncmp(size: usize, read: impl Fn(usize) -> (u8, u8)) -> i64 {
+        // Amortize the length check without loading past a NUL at a page boundary.
+        let compare = |i| {
+            let (x, y) = read(i);
+            (x == 0 || x != y).then_some(x as i64 - y as i64)
+        };
+        let end = size & !3;
+        (0..end)
+            .step_by(4)
+            .find_map(|i| (i..i + 4).find_map(compare))
+            .or_else(|| (end..size).find_map(compare))
+            .unwrap_or(0)
     }
-    for i in 0..size as usize {
-        let c = src.add(i).read();
-        dst.add(i).write(if i == size as usize - 1 { 0 } else { c });
-        if c == 0 {
-            return i as i64 + 1;
+
+    pub fn read_str(size: usize, read: impl Fn(usize) -> u8, write: impl Fn(usize, u8)) -> i64 {
+        for i in 0..size {
+            let byte = if i + 1 == size { 0 } else { read(i) };
+            write(i, byte);
+            if byte == 0 {
+                return i as i64 + 1;
+            }
         }
+        0
     }
-    size as i64
+
+    pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
+        path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
+    }
 }
 // Copy possibly unaligned arguments into local storage, validate the kernel
 // bprintf grammar and fetch snprintf strings through the fault-safe backend.

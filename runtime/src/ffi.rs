@@ -12,7 +12,7 @@ use crate::{
         ringbuf::{self, RingbufFetchCb},
         stack_trace,
     },
-    prog::helpers::{self, PoisonNotify, ProbeRead},
+    prog::helpers::{self, algorithms, PoisonNotify, ProbeRead},
 };
 use core::ffi::{c_char, c_void, CStr};
 
@@ -523,13 +523,20 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> 
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_splitmix64(z: u64) -> u64 {
-    helpers::bpftime_rs_splitmix64(z)
+pub extern "C" fn bpftime_rs_prng_seed(ns: u64, counter: u64, stack: u64) -> u64 {
+    algorithms::seed(ns, counter, stack)
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_prandom_u32(state: *mut u64) -> u32 {
-    helpers::bpftime_rs_prandom_u32(state)
+pub unsafe extern "C" fn bpftime_rs_prandom_u32(state: *mut u64) -> u64 {
+    if state.is_null() {
+        return 0;
+    }
+    let (next, value) = algorithms::prandom(state.read_unaligned());
+    state.write_unaligned(next);
+    value as u64
 }
+// BPF buffers may be shared or unaligned. Read words by value and strings
+// lazily, since the first NUL can precede the end of the supplied bound.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_csum_diff(
     from: *const u8,
@@ -538,15 +545,38 @@ pub unsafe extern "C" fn bpftime_csum_diff(
     to_size: i32,
     seed: i32,
 ) -> i64 {
-    helpers::bpftime_csum_diff(from, from_size, to, to_size, seed)
+    if (from_size | to_size) & 3 != 0 {
+        return -sys::EINVAL;
+    }
+    let words = |p: *const u8, size: i32| {
+        let n = if p.is_null() { 0 } else { size.max(0) / 2 } as usize;
+        (0..n).map(move |i| p.cast::<u16>().add(i).read_unaligned())
+    };
+    algorithms::checksum(
+        seed,
+        words(from, from_size).map(|v| !v).chain(words(to, to_size)),
+    )
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
-    helpers::bpftime_strncmp(a, size, b)
+    if a.is_null() || b.is_null() {
+        return -sys::EINVAL;
+    }
+    algorithms::strncmp(size as usize, |i| (*a.add(i), *b.add(i)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src: *const u8) -> i64 {
-    helpers::bpftime_rs_probe_read_str(dst, size, src)
+    if dst.is_null() || src.is_null() {
+        return -sys::EINVAL;
+    }
+    algorithms::read_str(size as usize, |i| *src.add(i), |i, b| dst.add(i).write(b))
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_basename(path: *const c_char, len: usize) -> *const c_char {
+    if path.is_null() {
+        return path;
+    }
+    path.add(algorithms::basename((0..len).map(|i| *path.add(i) as u8)))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u64, c: u64) -> u64 {
