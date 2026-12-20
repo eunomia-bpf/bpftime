@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
-use crate::map::array::{BpfSyscall, ProgArrayNotify, ProgFdValidate};
+use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
+use crate::shm::handler_manager;
+use crate::sys::{self, platform, BpfSyscall};
 use crate::{
     map::{
         array, bloom_filter, hash, lpm_trie, perf, queue,
@@ -52,16 +54,16 @@ extern "C" fn rust_eh_personality() {}
 
 // Transitional array ABI kept for existing C consumers.
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_lookup(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_lookup(
     data: *mut u8,
     value_size: usize,
     max_entries: u32,
     key: *const u8,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_array_lookup(data, value_size, max_entries, key)
+    array::lookup(data, value_size, max_entries, key)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_update(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_update(
     data: *mut u8,
     value_size: usize,
     max_entries: u32,
@@ -69,10 +71,10 @@ pub extern "C" fn bpftime_runtime_rs_array_update(
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    array::bpftime_runtime_rs_array_update(data, value_size, max_entries, key, value, flags)
+    array::update(data, value_size, max_entries, key, value, flags)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
+pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup(
     data: *mut u8,
     stride: usize,
     max_entries: u32,
@@ -81,18 +83,10 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup(
     cpu: i32,
     err_out: *mut i32,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_percpu_lookup(
-        data,
-        stride,
-        max_entries,
-        slot_count,
-        key,
-        cpu,
-        err_out,
-    )
+    array::percpu_lookup(data, stride, max_entries, slot_count, key, cpu, err_out)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
+pub unsafe extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
     data: *mut u8,
     stride: usize,
     max_entries: u32,
@@ -101,18 +95,10 @@ pub extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(
     key: *const u8,
     cpu: u32,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_percpu_lookup_bounded(
-        data,
-        stride,
-        max_entries,
-        slot_count,
-        cpu_limit,
-        key,
-        cpu,
-    )
+    array::percpu_lookup_bounded(data, stride, max_entries, slot_count, cpu_limit, key, cpu)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_update(
+pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update(
     data: *mut u8,
     stride: usize,
     max_entries: u32,
@@ -123,7 +109,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update(
     flags: u64,
     cpu: i32,
 ) -> i64 {
-    array::bpftime_runtime_rs_percpu_update(
+    array::percpu_update(
         data,
         stride,
         max_entries,
@@ -136,7 +122,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update(
     )
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
+pub unsafe extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
     data: *mut u8,
     stride: usize,
     max_entries: u32,
@@ -146,7 +132,7 @@ pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    array::bpftime_runtime_rs_percpu_update_userspace(
+    array::percpu_update_userspace(
         data,
         stride,
         max_entries,
@@ -163,42 +149,33 @@ pub extern "C" fn bpftime_runtime_rs_i32_slot(
     max_entries: u32,
     index: i64,
 ) -> *mut i32 {
-    array::bpftime_runtime_rs_i32_slot(data, max_entries, index)
+    array::i32_slot(data, max_entries, index)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) {
-    array::bpftime_runtime_rs_i32_store_release(slot, value)
+pub unsafe extern "C" fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) {
+    sys::store_i32(slot, value)
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_next_key(
-    data: *mut u8,
-    kind: u32,
-    value_size: u32,
+pub unsafe extern "C" fn bpftime_runtime_rs_array_next_key(
+    _data: *mut u8,
+    _kind: u32,
+    _value_size: u32,
     max_entries: u32,
-    ncpu: u32,
-    slot_count: u32,
+    _ncpu: u32,
+    _slot_count: u32,
     key: *const u8,
     next_key: *mut u8,
 ) -> i64 {
-    array::bpftime_runtime_rs_array_next_key(
-        data,
-        kind,
-        value_size,
-        max_entries,
-        ncpu,
-        slot_count,
-        key,
-        next_key,
-    )
+    array::next_key(max_entries, key, next_key)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_lookup(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup(
     data: *mut u8,
     kind: u32,
     value_size: u32,
     max_entries: u32,
-    ncpu: u32,
+    _ncpu: u32,
     slot_count: u32,
     key: *const u8,
     cpu: i32,
@@ -207,12 +184,11 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_lookup(
     is_prog_fd: ProgFdValidate,
     syscall: Option<BpfSyscall>,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_array_elem_lookup(
+    array::elem_lookup(
         data,
         kind,
         value_size,
         max_entries,
-        ncpu,
         slot_count,
         key,
         cpu,
@@ -223,9 +199,9 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_lookup(
     )
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_lookup_on_cpu(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_on_cpu(
     data: *mut u8,
-    kind: u32,
+    _kind: u32,
     value_size: u32,
     max_entries: u32,
     ncpu: u32,
@@ -233,44 +209,35 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_lookup_on_cpu(
     key: *const u8,
     cpu: u32,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_array_elem_lookup_on_cpu(
+    array::percpu_lookup_bounded(
         data,
-        kind,
-        value_size,
+        array::stride(value_size),
         max_entries,
-        ncpu,
         slot_count,
+        ncpu,
         key,
         cpu,
     )
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_lookup_userspace(
     data: *mut u8,
     kind: u32,
     value_size: u32,
     max_entries: u32,
-    ncpu: u32,
+    _ncpu: u32,
     slot_count: u32,
     key: *const u8,
 ) -> *mut u8 {
-    array::bpftime_runtime_rs_array_elem_lookup_userspace(
-        data,
-        kind,
-        value_size,
-        max_entries,
-        ncpu,
-        slot_count,
-        key,
-    )
+    array::elem_lookup_userspace(data, kind, value_size, max_entries, slot_count, key)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_update(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_update(
     data: *mut u8,
     kind: u32,
     value_size: u32,
     max_entries: u32,
-    ncpu: u32,
+    _ncpu: u32,
     slot_count: u32,
     key: *const u8,
     value: *const u8,
@@ -280,12 +247,11 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_update(
     notify: ProgArrayNotify,
     syscall: Option<BpfSyscall>,
 ) -> i64 {
-    array::bpftime_runtime_rs_array_elem_update(
+    array::elem_update(
         data,
         kind,
         value_size,
         max_entries,
-        ncpu,
         slot_count,
         key,
         value,
@@ -297,9 +263,9 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_update(
     )
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_update_userspace(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_update_userspace(
     data: *mut u8,
-    kind: u32,
+    _kind: u32,
     value_size: u32,
     max_entries: u32,
     ncpu: u32,
@@ -308,39 +274,29 @@ pub extern "C" fn bpftime_runtime_rs_array_elem_update_userspace(
     value: *const u8,
     flags: u64,
 ) -> i64 {
-    array::bpftime_runtime_rs_array_elem_update_userspace(
+    array::percpu_update_userspace(
         data,
-        kind,
-        value_size,
+        array::stride(value_size),
         max_entries,
-        ncpu,
         slot_count,
+        ncpu,
         key,
         value,
         flags,
     )
 }
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_array_elem_delete(
+pub unsafe extern "C" fn bpftime_runtime_rs_array_elem_delete(
     data: *mut u8,
     kind: u32,
-    value_size: u32,
+    _value_size: u32,
     max_entries: u32,
-    ncpu: u32,
-    slot_count: u32,
+    _ncpu: u32,
+    _slot_count: u32,
     key: *const u8,
     notify: ProgArrayNotify,
 ) -> i64 {
-    array::bpftime_runtime_rs_array_elem_delete(
-        data,
-        kind,
-        value_size,
-        max_entries,
-        ncpu,
-        slot_count,
-        key,
-        notify,
-    )
+    array::delete(data, kind, max_entries, key, notify)
 }
 
 #[no_mangle]
@@ -373,7 +329,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
 }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_hash_next_pow2(n: usize) -> usize {
-    hash::bpftime_rs_hash_next_pow2(n)
+    hash::next_pow2(n)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 {
@@ -428,7 +384,7 @@ pub extern "C" fn bpftime_rs_hash_next_prime(n: usize) -> usize {
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
+pub unsafe extern "C" fn bpftime_runtime_rs_lpm_required_bytes(
     key_size: u32,
     value_size: u32,
     max_entries: u32,
@@ -728,32 +684,31 @@ unsafe fn perf_append<T>(
     buf: *const u8,
     size: usize,
 ) -> i32 {
-    use crate::shm::atomic::{load64, store64};
-    use crate::shm::ring::{Ring, Wrap, E2BIG, EINVAL};
+    use crate::shm::ring::{Ring, Wrap};
     use core::{mem::size_of, ptr};
     let Some(ring) = Ring::new(base, tail, head, capacity) else {
-        return -EINVAL;
+        return -sys::EINVAL as i32;
     };
     if size > 0 && buf.is_null() {
-        return -EINVAL;
+        return -sys::EINVAL as i32;
     }
     let Some(len) = Ring::record_size(size_of::<T>(), size) else {
-        return -E2BIG;
+        return -sys::E2BIG as i32;
     };
     let Ok(header_size) = u16::try_from(len) else {
-        return -E2BIG;
+        return -sys::E2BIG as i32;
     };
-    let pos = load64(head);
-    let slot = match ring.reserve(pos, load64(tail), len, Wrap::Split) {
+    let pos = sys::load64(head);
+    let slot = match ring.reserve(pos, sys::load64(tail), len, Wrap::Split) {
         Ok(slot) => slot,
-        Err(e) => return e,
+        Err(e) => return e as i32,
     };
     let header = make_header(header_size);
     ring.write(base, pos, ptr::from_ref(&header).cast(), size_of::<T>());
     if size > 0 {
         ring.write(base, pos + size_of::<T>() as u64, buf, size);
     }
-    store64(head, slot.end);
+    sys::store64(head, slot.end);
     0
 }
 
@@ -768,12 +723,11 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_init(
     page_size: u64,
     ring_size: u64,
 ) -> i32 {
-    use crate::shm::atomic::store64;
     if data_offset.is_null() || data_size.is_null() || !ring_size.is_power_of_two() {
-        return -crate::shm::ring::EINVAL;
+        return -sys::EINVAL as i32;
     }
-    store64(data_offset, page_size);
-    store64(data_size, ring_size);
+    sys::store64(data_offset, page_size);
+    sys::store64(data_size, ring_size);
     0
 }
 #[no_mangle]
@@ -781,8 +735,11 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_has_data(
     data_head: *const u64,
     data_tail: *const u64,
 ) -> u8 {
-    use crate::shm::atomic::load64;
-    u8::from(!data_head.is_null() && !data_tail.is_null() && load64(data_head) != load64(data_tail))
+    u8::from(
+        !data_head.is_null()
+            && !data_tail.is_null()
+            && sys::load64(data_head) != sys::load64(data_tail),
+    )
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_perf_ring_append(
@@ -826,9 +783,9 @@ pub unsafe extern "C" fn bpftime_rs_perf_ring_output(
     size: usize,
 ) -> i32 {
     if lost.is_null() {
-        return -crate::shm::ring::EINVAL;
+        return -sys::EINVAL as i32;
     }
-    let lost = crate::shm::atomic::atom64(lost);
+    let lost = sys::atom64(lost);
     perf::flush_lost(lost, |n| {
         bpftime_rs_perf_ring_append_lost(head, tail, base, capacity, n)
     });
@@ -845,7 +802,7 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     let mut append =
         || unsafe { bpftime_rs_perf_ring_append(&mut head, &tail, base, 32, buf.as_ptr(), 4) };
     assert_eq!(append(), 0);
-    assert_eq!(append(), -crate::shm::ring::ENOSPC);
+    assert_eq!(append(), -sys::ENOSPC as i32);
     assert_eq!(head, 40);
     assert_eq!(data[24..28], perf::PERF_RECORD_SAMPLE.to_ne_bytes());
     assert_eq!(data[..4], 4u32.to_ne_bytes());
@@ -860,69 +817,79 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
 }
 
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) {
-    crate::shm::handler_manager::bpftime_rs_handler_table_init(table, capacity)
+pub unsafe extern "C" fn bpftime_rs_handler_table_init(table: *mut u8, capacity: u32) {
+    // Zero the freshly allocated region before any concurrent access.
+    if !table.is_null() {
+        table.write_bytes(0, capacity as usize)
+    }
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_is_allocated(
+pub unsafe extern "C" fn bpftime_rs_handler_table_is_allocated(
     table: *const u8,
     capacity: u32,
     fd: i32,
 ) -> i32 {
-    crate::shm::handler_manager::bpftime_rs_handler_table_is_allocated(table, capacity, fd)
+    handler_manager::is_allocated(sys::slots(table, capacity), fd)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_find_free(table: *const u8, capacity: u32) -> i32 {
-    crate::shm::handler_manager::bpftime_rs_handler_table_find_free(table, capacity)
+pub unsafe extern "C" fn bpftime_rs_handler_table_find_free(
+    table: *const u8,
+    capacity: u32,
+) -> i32 {
+    handler_manager::find_free(sys::slots(table, capacity))
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32, fd: i32) -> i32 {
-    crate::shm::handler_manager::bpftime_rs_handler_table_reserve(table, capacity, fd)
+pub unsafe extern "C" fn bpftime_rs_handler_table_reserve(
+    table: *mut u8,
+    capacity: u32,
+    fd: i32,
+) -> i32 {
+    handler_manager::reserve(sys::slots(table, capacity), fd)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) {
-    crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd)
+pub unsafe extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) {
+    handler_manager::publish(sys::slots(table, capacity), fd, true)
 }
 #[no_mangle]
-pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) {
-    crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd)
+pub unsafe extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) {
+    handler_manager::publish(sys::slots(table, capacity), fd, false)
 }
 
 #[no_mangle]
 pub extern "C" fn bpftime_possible_cpus() -> i32 {
-    crate::prog::platform::bpftime_possible_cpus()
+    platform::bpftime_possible_cpus()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_get_current_cpu() -> i32 {
-    crate::prog::platform::bpftime_get_current_cpu()
+    platform::bpftime_get_current_cpu()
 }
 #[no_mangle]
 pub extern "C" fn my_sched_getcpu() -> i32 {
-    crate::prog::platform::my_sched_getcpu()
+    platform::my_sched_getcpu()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 {
-    crate::prog::platform::bpftime_get_perf_output_cpu()
+    platform::bpftime_get_perf_output_cpu()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_slot_count() -> i32 {
-    crate::prog::platform::bpftime_vcpu_slot_count()
+    platform::bpftime_vcpu_slot_count()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_claim_or_get_async_slot() -> i32 {
-    crate::prog::platform::bpftime_claim_or_get_async_slot()
+    platform::bpftime_claim_or_get_async_slot()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 {
-    crate::prog::platform::bpftime_rs_async_tail_call_hit_slot(rule_idx)
+    platform::bpftime_rs_async_tail_call_hit_slot(rule_idx)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
-    crate::prog::platform::bpftime_enter_bpf_exec(prefer_async_slot)
+    platform::bpftime_enter_bpf_exec(prefer_async_slot)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_leave_bpf_exec() {
-    crate::prog::platform::bpftime_leave_bpf_exec()
+    platform::bpftime_leave_bpf_exec()
 }
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_override_enter(
@@ -930,11 +897,26 @@ pub extern "C" fn bpftime_vcpu_override_enter(
     prev_cpu: *mut i32,
     prev_leased: *mut bool,
 ) {
-    crate::prog::platform::bpftime_vcpu_override_enter(vcpu, prev_cpu, prev_leased)
+    platform::bpftime_vcpu_override_enter(vcpu, prev_cpu, prev_leased)
 }
 #[no_mangle]
 pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
-    crate::prog::platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased)
+    platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased)
+}
+
+#[test]
+fn missing_storage_fails_before_access() {
+    use core::ptr::{null, null_mut};
+    unsafe {
+        assert_eq!(bpftime_rs_handler_table_find_free(null(), 1), -1);
+        assert!(bpftime_rs_hash_lookup_ptr(null_mut(), &1, null_mut(), 0).is_null());
+        assert_eq!(bpftime_rs_queue_stack_push(null_mut(), &1, 0), -sys::EINVAL);
+        assert_eq!(
+            bpftime_rs_stacktrace_layout(1, 1, null_mut(), &mut 0, &mut 0),
+            0
+        );
+        assert_eq!(bpftime_rs_probe_read_str(null_mut(), 1, &0), -sys::EINVAL);
+    }
 }
 
 // By-value ebpf_ufunc_func_info with integer type tags.

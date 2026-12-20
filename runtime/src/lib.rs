@@ -30,3 +30,4 @@ mod ffi;
 pub(crate) mod map;
 pub(crate) mod prog;
 pub(crate) mod shm;
+mod sys;

@@ -1,31 +1,40 @@
 //! Lock-free stack traces over caller-owned storage; frame inputs may be unaligned.
-use crate::ffi::StackTraceMap;
+use crate::{
+    ffi::StackTraceMap,
+    sys::{atom64, E2BIG, EEXIST, EINVAL, ENOENT},
+};
 use core::{
     ptr,
     sync::atomic::{AtomicU64, Ordering::*},
 };
 const EMPTY: u32 = u32::MAX;
 impl StackTraceMap {
-    unsafe fn slot(&self, i: u32) -> *mut u64 {
-        self.slots.add(i as usize * self.stride as usize)
+    unsafe fn at<'a>(h: *mut Self) -> Option<&'a Self> {
+        h.as_ref()
+            .filter(|m| !m.buckets.is_null() && !m.slots.is_null() && !m.free_head.is_null())
+    }
+
+    #[forbid(unsafe_code)]
+    fn slot(&self, i: u32) -> *mut u64 {
+        self.slots.wrapping_add(i as usize * self.stride as usize)
     }
     unsafe fn bucket(&self, i: u32) -> &AtomicU64 {
-        AtomicU64::from_ptr(self.buckets.add(i as usize))
+        atom64(self.buckets.add(i as usize))
     }
     // An ABA tag protects free-list publication; slots are never unmapped.
     unsafe fn transfer(&self, returned: Option<u32>) -> u32 {
-        let head = AtomicU64::from_ptr(self.free_head);
+        let head = atom64(self.free_head);
         let mut old = head.load(Acquire);
         loop {
             let index = old as u32;
             let next = if let Some(i) = returned {
-                AtomicU64::from_ptr(self.slot(i)).store(index as u64, Relaxed);
+                atom64(self.slot(i)).store(index as u64, Relaxed);
                 i
             } else {
                 if index == EMPTY {
                     return EMPTY;
                 }
-                AtomicU64::from_ptr(self.slot(index)).load(Relaxed) as u32
+                atom64(self.slot(index)).load(Relaxed) as u32
             };
             let tagged = (old & 0xffffffff00000000).wrapping_add(1 << 32) | next as u64;
             match head.compare_exchange_weak(old, tagged, AcqRel, Acquire) {
@@ -39,10 +48,9 @@ impl StackTraceMap {
             return true;
         }
         let slot = self.slot(i);
-        AtomicU64::from_ptr(slot).load(Relaxed) as u32 == n
+        atom64(slot).load(Relaxed) as u32 == n
             && (0..n as usize).all(|j| {
-                AtomicU64::from_ptr(slot.add(j + 1)).load(Acquire)
-                    == ptr::read_unaligned(frames.add(j))
+                atom64(slot.add(j + 1)).load(Acquire) == ptr::read_unaligned(frames.add(j))
             })
     }
 }
@@ -53,6 +61,9 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_layout(
     stride: *mut u32,
     bytes: *mut u64,
 ) -> u8 {
+    if pool.is_null() || stride.is_null() || bytes.is_null() {
+        return 0;
+    }
     let Some(p) = entries
         .checked_add(64)
         .filter(|p| entries != 0 && *p < EMPTY)
@@ -74,16 +85,19 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_layout(
     1
 }
 pub(crate) unsafe fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
-    let m = &*h;
+    let Some(m) = StackTraceMap::at(h) else {
+        return;
+    };
     for i in 0..m.max_entries {
         m.bucket(i).store(EMPTY as u64, Relaxed);
     }
     for i in 0..m.pool_size {
         let next = if i + 1 < m.pool_size { i + 1 } else { EMPTY };
-        AtomicU64::from_ptr(m.slot(i)).store(next as u64, Relaxed);
+        atom64(m.slot(i)).store(next as u64, Relaxed);
     }
-    AtomicU64::from_ptr(m.free_head).store(0, Relaxed);
+    atom64(m.free_head).store(0, Relaxed);
 }
+#[forbid(unsafe_code)]
 fn combine(seed: u64, value: u64) -> u64 {
     seed ^ value
         .wrapping_add(0x9e3779b97f4a7c15)
@@ -91,6 +105,9 @@ fn combine(seed: u64, value: u64) -> u64 {
         .wrapping_add(seed >> 2)
 }
 pub(crate) unsafe fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
+    if frames.is_null() && count != 0 {
+        return 0;
+    }
     (0..count).fold(combine(0, count as u64), |seed, i| {
         combine(seed, ptr::read_unaligned(frames.add(i)))
     })
@@ -102,9 +119,11 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
     reuse: u8,
     fast: u8,
 ) -> i64 {
-    let m = &*h;
-    if m.max_entries == 0 {
-        return -22;
+    let Some(m) = StackTraceMap::at(h) else {
+        return -EINVAL;
+    };
+    if m.max_entries == 0 || (frames.is_null() && count != 0) {
+        return -EINVAL;
     }
     let n = count.min(m.max_stack_entries as usize) as u32;
     let id = bpftime_rs_hash_stack_frames(frames, count)
@@ -117,22 +136,22 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
             return id as i64;
         }
         if reuse == 0 {
-            return -17;
+            return -EEXIST;
         }
     }
     let index = m.transfer(None);
     if index == EMPTY {
-        return -7;
+        return -E2BIG;
     }
     let slot = m.slot(index);
-    AtomicU64::from_ptr(slot).store(n as u64, Relaxed);
+    atom64(slot).store(n as u64, Relaxed);
     for i in 0..m.max_stack_entries as usize {
         let value = if i < n as usize {
             ptr::read_unaligned(frames.add(i))
         } else {
             0
         };
-        AtomicU64::from_ptr(slot.add(i + 1)).store(value, Relaxed);
+        atom64(slot.add(i + 1)).store(value, Relaxed);
     }
     if reuse == 0 {
         if let Err(old) = bucket.compare_exchange(EMPTY as u64, index as u64, AcqRel, Acquire) {
@@ -140,7 +159,7 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
             return if m.equal(old as u32, n, frames, fast != 0) {
                 id as i64
             } else {
-                -17
+                -EEXIST
             };
         }
     } else {
@@ -152,7 +171,9 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
     id as i64
 }
 pub(crate) unsafe fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
-    let m = &*h;
+    let Some(m) = StackTraceMap::at(h) else {
+        return ptr::null_mut();
+    };
     if key >= m.max_entries {
         return ptr::null_mut();
     }
@@ -168,20 +189,19 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_remove(
     key: u32,
     out: *mut u64,
 ) -> i64 {
-    let m = &*h;
+    let Some(m) = StackTraceMap::at(h) else {
+        return -EINVAL;
+    };
     if key >= m.max_entries {
-        return -2;
+        return -ENOENT;
     }
     let index = m.bucket(key).swap(EMPTY as u64, AcqRel) as u32;
     if index == EMPTY {
-        return -2;
+        return -ENOENT;
     }
     if !out.is_null() {
         for i in 0..m.max_stack_entries as usize {
-            ptr::write_unaligned(
-                out.add(i),
-                AtomicU64::from_ptr(m.slot(index).add(i + 1)).load(Acquire),
-            );
+            ptr::write_unaligned(out.add(i), atom64(m.slot(index).add(i + 1)).load(Acquire));
         }
     }
     m.transfer(Some(index));
@@ -192,16 +212,18 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_next_key(
     key: *const u32,
     next: *mut u32,
 ) -> i64 {
-    let m = &*h;
+    let Some(m) = StackTraceMap::at(h) else {
+        return -EINVAL;
+    };
     if next.is_null() {
-        return -22;
+        return -EINVAL;
     }
     let start = if key.is_null() {
         0
     } else {
         let k = ptr::read_unaligned(key);
         if k >= m.max_entries {
-            return -2;
+            return -ENOENT;
         }
         k + 1
     };
@@ -211,5 +233,5 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_next_key(
             return 0;
         }
     }
-    -2
+    -ENOENT
 }
