@@ -507,7 +507,7 @@ class bpftime_shm {
 	void clear_map_slot(int slot);
 	template <typename T> int install(int fd, auto &&...args);
 	int install_named_event(int fd, const char *name, size_t inline_cap,
-				auto... args);
+				auto &&...args);
 	friend int ::bpftime_link_create(int, bpf_link_create_args *);
 	friend int ::bpftime_maps_dup(int, int);
 	friend int ::bpftime_tracepoint_create(int, int, int32_t);
@@ -549,7 +549,8 @@ class bpftime_shm {
 	// Attach a link to perf_fd. fd < 0 allocates a standalone slot;
 	// fd >= 0 installs at the caller-reserved slot (syscall server).
 	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
-			       std::optional<uint64_t> cookie = {});
+			       std::optional<uint64_t> cookie = {},
+			       int ioctl_owner_pid = 0);
 
 	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.

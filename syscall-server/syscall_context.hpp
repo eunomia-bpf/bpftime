@@ -124,19 +124,35 @@ public:
 	// this process reserves a real kernel descriptor for its lifetime.
 	void install_handle_fd_hooks();
 
-private:
-	// Reserve a handle fd, run create(fd), and close the reservation if
-	// creation fails so every error path releases the OS descriptor.
-	template <typename Fn> int with_reserved_fd(Fn &&create)
+    private:
+	// Own the reservation (or a newly opened kernel fd) until create
+	// succeeds, including when it unwinds through this frame.
+	template <typename Fn> int with_reserved_fd(Fn &&create, int fd = -1)
 	{
-		int fd = reserve_handle_fd();
+		if (fd < 0)
+			fd = reserve_handle_fd();
 		if (fd < 0)
 			return -1;
-		int id = create(fd);
-		if (id < 0)
-			orig_close_fn(fd);
-		return id;
+		struct fd_guard {
+			close_fn close;
+			int fd;
+			~fd_guard()
+			{
+				if (fd >= 0)
+					close(fd);
+			}
+		};
+		int id;
+		{
+			fd_guard guard{ orig_close_fn, fd };
+			errno = 0;
+			id = create(fd);
+			if (id >= 0)
+				guard.fd = -1;
+		}
+		return finish_syscall(id);
 	}
+	static long finish_syscall(long rc) noexcept;
 	// try loading the bpf syscall helpers.
 	// if the syscall original function is not prepared, it will cause a
 	// segfault.

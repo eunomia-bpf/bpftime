@@ -105,6 +105,7 @@ struct software_perf_event_data {
 struct uprobe_perf_event_data {
 	uint64_t offset;
 	int pid;
+	int32_t long_name_idx = -1;
 	size_t ref_ctr_off;
 	char _module_name[BPFTIME_MODULE_NAME_LEN];
 };
@@ -154,9 +155,11 @@ struct bpf_perf_event_handler {
 
 	bpf_perf_event_handler(bpf_event_type, uint64_t offset, int pid,
 			       const char *, managed_shared_memory &,
-			       bool active = false, size_t ref_ctr_off = 0);
+			       bool active = false, size_t ref_ctr_off = 0,
+			       int slot = -1);
 	bpf_perf_event_handler(bool ret, uint64_t offset, int pid, const char *,
-			       size_t ref_ctr_off, managed_shared_memory &);
+			       size_t ref_ctr_off, managed_shared_memory &,
+			       int slot = -1);
 	bpf_perf_event_handler(bool ret, uint64_t addr, const char *,
 			       size_t ref_ctr_off, int slot = -1);
 	bpf_perf_event_handler(int pid, int32_t id, managed_shared_memory &);

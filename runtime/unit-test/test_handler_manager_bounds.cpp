@@ -97,7 +97,7 @@ TEST_CASE("handler name limits and long-name spill pool")
 	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
 	auto *manager = shm.get_manager();
 
-	// Hard inline limits reject and leave no partial handler behind.
+	// Hard limits reject and leave no partial handler behind.
 	REQUIRE(shm.add_bpf_map(10,
 				std::string(BPFTIME_HANDLER_NAME_LEN, 'm')
 					.c_str(),
@@ -114,8 +114,7 @@ TEST_CASE("handler name limits and long-name spill pool")
 			       0) == -EINVAL);
 	REQUIRE(errno == EDOM);
 	REQUIRE(shm.add_uprobe(11, getpid(),
-			       std::string(BPFTIME_MODULE_NAME_LEN, 'x')
-				       .c_str(),
+			       std::string(BPFTIME_LONG_NAME_LEN, 'x').c_str(),
 			       0, false, 0) == -ENAMETOOLONG);
 	REQUIRE(std::holds_alternative<unused_handler>(
 		manager->get_handler(10)));

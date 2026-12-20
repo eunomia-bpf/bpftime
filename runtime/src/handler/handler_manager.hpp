@@ -16,6 +16,9 @@
 #include <handler/perf_event_handler.hpp>
 #include <handler/prog_handler.hpp>
 
+// Existing process identity refreshed by the runtime after fork.
+extern "C" pid_t bpftime_cached_tgid;
+
 namespace bpftime
 {
 struct unused_handler {};
@@ -114,16 +117,14 @@ class handler_manager {
 		return bpftime_rs_handler_table_next_live(table.get(),
 							  capacity(), start);
 	}
-	void clear_id_at(int fd, managed_shared_memory &memory) {
+	void clear_id_at(int fd, managed_shared_memory &memory,
+			 void (*release_link)(int) = nullptr) {
 		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) return;
 		bool cascade = false, by_target = false;
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd])) {
 			m->map_free(memory);
 		} else if (auto *perf = std::get_if<bpf_perf_event_handler>(&handlers[fd])) {
-			if (auto *kp = std::get_if<kprobe_perf_event_data>(&perf->data))
-				release_long_name(kp->long_name_idx);
-			else if (auto *cd = std::get_if<custom_perf_event_data>(&perf->data))
-				release_long_name(cd->long_name_idx);
+			release_event_name(*perf);
 			SPDLOG_DEBUG("Destroying perf event handler {}", fd);
 			cascade = by_target = true;
 		} else if (std::holds_alternative<bpf_prog_handler>(handlers[fd])) {
@@ -133,14 +134,28 @@ class handler_manager {
 			int target = link->attach_target_id;
 			release_slot(fd);
 			SPDLOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target);
-			clear_id_at(target, memory);
+			clear_id_at(target, memory, release_link);
 			return;
 		}
 		if (cascade) // Reap links by attach_target_id (perf) or prog_id (program).
 			for (size_t i = 0; i < handlers.size(); i++)
-				if (auto *l = std::get_if<bpf_link_handler>(&handlers[i]);
-				    l && (by_target ? l->attach_target_id == fd : l->prog_id == fd))
-					clear_id_at(static_cast<int>(i), memory);
+				if (auto *l = std::get_if<bpf_link_handler>(
+					    &handlers[i]);
+				    l &&
+				    (by_target ? l->attach_target_id == fd :
+						 l->prog_id == fd)) {
+					// Do not recurse back into a closing perf event.
+					const int id = static_cast<int>(i);
+					const bool owned = l->ioctl_owner_pid != 0 &&
+						l->ioctl_owner_pid == bpftime_cached_tgid;
+					if (by_target)
+						release_slot(id);
+					else
+						clear_id_at(id, memory, release_link);
+					// Explicit link fds still belong to their caller.
+					if (owned && release_link)
+						release_link(id);
+				}
 		release_slot(fd);
 	}
 	void clear_all(managed_shared_memory &memory) {
@@ -172,15 +187,30 @@ class handler_manager {
 		    __atomic_load_n(&long_name_slots[idx].state, __ATOMIC_ACQUIRE) != 2) return nullptr;
 		return long_name_slots[idx].data;
 	}
+	const char *module_name(const uprobe_perf_event_data &u) const noexcept
+	{
+		return u.long_name_idx < 0 ? u._module_name :
+					     get_long_name(u.long_name_idx);
+	}
 	// Reject vector layouts even when the variant size is unchanged.
 	static constexpr uint64_t shm_abi_version =
 		0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
 		sizeof(long_name_slot) ^ sizeof(shm_array<handler_variant>) ^
-		0x52535432ULL;
+		0x52535433ULL; // RST3: uprobe spill index in former padding
 	bool abi_valid() const noexcept { return abi_version == shm_abi_version; }
     private:
 	friend class shm_json_import;
 	uint32_t capacity() const { return static_cast<uint32_t>(handlers.size()); }
+	void release_event_name(const bpf_perf_event_handler &event) noexcept
+	{
+		const auto *data = &event.data;
+		if (auto *u = std::get_if<uprobe_perf_event_data>(data))
+			release_long_name(u->long_name_idx);
+		else if (auto *k = std::get_if<kprobe_perf_event_data>(data))
+			release_long_name(k->long_name_idx);
+		else if (auto *c = std::get_if<custom_perf_event_data>(data))
+			release_long_name(c->long_name_idx);
+	}
 	void release_slot(int fd) noexcept {
 		bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
 		handlers[fd] = unused_handler();
