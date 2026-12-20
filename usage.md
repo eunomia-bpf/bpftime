@@ -187,7 +187,7 @@ Log can also be controled at compile time by specifying `-DSPDLOG_ACTIVE_LEVEL=S
 
 ### Controlling the Log Path
 
-You can control the log output path by setting the `BPFTIME_LOG_OUTPUT` environment variable. By default, logs are sent to `~/.bpftime/runtime.log` to avoid polluting the target process. You can override this default behavior by specifying a different log output via the environment variable.
+Logging is silent by default. Set `BPFTIME_LOG_OUTPUT` to `console` or a file path. Files rotate at 5 MiB with two backups.
 
 To send logs to `stderr`:
 
