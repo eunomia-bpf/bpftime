@@ -1,5 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
-#include "../agent/process_filter.hpp"
+#include "../process_filter.hpp"
 #include <cstring>
 #include <string>
 #if defined(__linux__)
@@ -160,6 +160,7 @@ TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	REQUIRE_FALSE(run_shell("BPFTIME_AGENT_ALLOW_PROCESS",
 				"definitely-not-a-shell", base + "-allow.log"));
 }
+#if BPFTIME_BUILD_WITH_LIBBPF
 TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	  "[agent][process_filter]")
 {
@@ -188,4 +189,5 @@ TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	REQUIRE(hooker == original);
 	dlclose(handle);
 }
+#endif
 #endif

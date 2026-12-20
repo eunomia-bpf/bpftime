@@ -109,6 +109,13 @@ TEST_CASE("prog array lookup keeps a per-thread result slot",
 	REQUIRE(err == -ENOENT);
 	REQUIRE(errno == EDOM);
 
+	bpftime_close(target_fd_a);
+	REQUIRE(map_handler->map_lookup_elem(&key0, true, &err) == nullptr);
+	REQUIRE(err == -ENOENT);
+	REQUIRE(bpftime_map_delete_elem(prog_array_fd, &key1) == 0);
+	REQUIRE(map_handler->map_lookup_elem(&key1, true, &err) == nullptr);
+	REQUIRE(err == -ENOENT);
+
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_NO_CREATE);
 }

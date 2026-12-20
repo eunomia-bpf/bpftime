@@ -10,33 +10,35 @@
 #include <algorithm>
 #include <cstdint>
 
+extern "C" int bpftime_is_prog_fd(int fd);
+extern "C" void bpftime_bump_async_prog_array_gen(void);
+#if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
+extern "C" long bpftime_raw_bpf_syscall(long, void *, unsigned long);
+#endif
+
 namespace bpftime
 {
 
 // Dense preallocated shared-memory slots for every array-like map type. The
-// kind picks semantics; per-cpu kinds use 8-byte strides matching the bpf
-// syscall layout. All variants keep should_lock = false.
+// kind picks semantics; per-cpu kinds use 8-byte strides (bpf syscall layout).
+// All variants keep should_lock = false.
 enum class array_map_kind : uint8_t {
-	PLAIN,
-	PER_CPU,
-	PERF_EVENT,
-	PROG_ARRAY,
-	MAP_OF_MAPS,
+	PLAIN, PER_CPU, PERF_EVENT, PROG_ARRAY, MAP_OF_MAPS,
 };
 
-// Thin BPF-map adapter over the panic-free no_std Rust core. It owns the
-// preallocated bytes_vec plus kind dispatch, key bounds, prog-fd encoding and
-// update-flag semantics; the Rust functions own the slot math, bounds checks
-// and cross-process atomics over the contiguous storage.
+// Flat preallocated storage plus one-line scalar calls into the no_std Rust
+// core, which owns kind dispatch, key bounds, prog-fd encoding, flag checks,
+// slot math and the cross-process atomics; this class only owns the bytes.
 class array_map_impl {
 	bytes_vec data;
 	array_map_kind kind;
 	uint32_t _value_size = 0, _max_entries = 0, _ncpu = 0, _slot_count = 0;
 
-	// Rare fd-backed/per-cpu kinds; out of line so the PLAIN hot path
-	// stays a leaf-sized function.
-	void *elem_lookup_slow(const void *key, int *err_out);
-	// Per-CPU values are 8-byte aligned, the layout the bpf syscall uses.
+#if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
+	static constexpr auto native_bpf_syscall = bpftime_raw_bpf_syscall;
+#else
+	static constexpr auto native_bpf_syscall = nullptr;
+#endif
 	uint32_t stride() const { return (_value_size + 7U) & ~7U; }
 
     public:
@@ -61,8 +63,8 @@ class array_map_impl {
 	{
 		data.resize(size_t(_max_entries) * _slot_count * stride());
 	}
-	// 4-byte fd/id slots: PERF_EVENT_ARRAY, PROG_ARRAY, ARRAY_OF_MAPS.
-	// Every slot is prefilled (0 for empty map-of-maps, -1 otherwise).
+	// 4-byte fd/id slots (PERF_EVENT_ARRAY, PROG_ARRAY, ARRAY_OF_MAPS);
+	// prefilled with 0 for an empty map-of-maps, -1 otherwise.
 	array_map_impl(array_map_kind k,
 		       boost::interprocess::managed_shared_memory &memory,
 		       uint32_t max_entries)
@@ -76,56 +78,36 @@ class array_map_impl {
 			  k == array_map_kind::MAP_OF_MAPS ? 0 : INVALID_ENTRY);
 	}
 
-	void *elem_lookup(const void *key, int *err_out = nullptr);
-	void *elem_lookup_on_cpu(const void *key, uint32_t cpu);
-	void *elem_lookup_userspace(const void *key);
-	long elem_update(const void *key, const void *value, uint64_t flags);
-	long elem_update_userspace(const void *key, const void *value,
-				   uint64_t flags);
-	long elem_delete(const void *key);
-
-	// Dense array key iteration: an out-of-range key restarts at 0, only
-	// the last index reports -ENOENT, and empty slots are still visited.
-	int map_get_next_key(const void *key, void *next_key)
+	// Only PER_CPU needs the vCPU lease (a real getcpu outside BPF exec),
+	// and only PROG_ARRAY needs the per-thread fd result slot, so the hot
+	// PLAIN path pays neither cost.
+	void *elem_lookup(const void *key, int *err_out = nullptr)
 	{
-		uint32_t index = key ? *(const uint32_t *)key : UINT32_MAX;
-		auto *out = (uint32_t *)next_key;
-		if (index >= _max_entries) {
-			*out = 0;
-			return 0;
-		}
-		if (index == _max_entries - 1)
-			return -ENOENT;
-		*out = index + 1;
-		return 0;
+		thread_local int32_t fd_scratch = 0;
+		const int cpu = kind == array_map_kind::PER_CPU ? my_sched_getcpu() : 0;
+		int32_t *s = kind == array_map_kind::PROG_ARRAY ? &fd_scratch : nullptr;
+		return bpftime_runtime_rs_array_elem_lookup(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, cpu, s, err_out, bpftime_is_prog_fd, native_bpf_syscall);
 	}
-
-	void *get_raw_data() const
+	void *elem_lookup_on_cpu(const void *key, uint32_t cpu) { return bpftime_runtime_rs_array_elem_lookup_on_cpu(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, cpu); }
+	void *elem_lookup_userspace(const void *key) { return bpftime_runtime_rs_array_elem_lookup_userspace(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key); }
+	long elem_update(const void *key, const void *value, uint64_t flags)
 	{
-		return const_cast<void *>(static_cast<const void *>(data.data()));
+		const int cpu = kind == array_map_kind::PER_CPU ? my_sched_getcpu() : 0;
+		return bpftime_runtime_rs_array_elem_update(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, value, flags, cpu, bpftime_is_prog_fd, bpftime_bump_async_prog_array_gen, native_bpf_syscall);
 	}
+	long elem_update_userspace(const void *key, const void *value, uint64_t flags) { return bpftime_runtime_rs_array_elem_update_userspace(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, value, flags); }
+	long elem_delete(const void *key) { return bpftime_runtime_rs_array_elem_delete(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, bpftime_bump_async_prog_array_gen); }
+	int map_get_next_key(const void *key, void *next_key) { return (int)bpftime_runtime_rs_array_next_key(data.data(), static_cast<uint32_t>(kind), _value_size, _max_entries, _ncpu, _slot_count, key, next_key); }
+	void *get_raw_data() const { return const_cast<void *>(static_cast<const void *>(data.data())); }
 	int getncpu() const { return _ncpu; }
 
 	// Prog-array inspection used by the tailcall chain validator.
 	static constexpr int32_t INVALID_ENTRY = -1;
-	static constexpr bool is_userspace_prog_fd_entry(int32_t v) noexcept
-	{
-		return v < INVALID_ENTRY;
-	}
-	static constexpr int decode_userspace_prog_fd(int32_t v) noexcept
-	{
-		return -v - 2;
-	}
-	static constexpr int encode_userspace_prog_fd(int fd) noexcept
-	{
-		return -fd - 2;
-	}
+	static constexpr bool is_userspace_prog_fd_entry(int32_t v) noexcept { return v < INVALID_ENTRY; }
+	static constexpr int decode_userspace_prog_fd(int32_t v) noexcept { return -v - 2; }
+	static constexpr int encode_userspace_prog_fd(int fd) noexcept { return -fd - 2; }
 	size_t prog_entry_count() const { return _max_entries; }
-	int32_t prog_entry_at(size_t index) const
-	{
-		return *reinterpret_cast<const int32_t *>(
-			data.data() + index * sizeof(int32_t));
-	}
+	int32_t prog_entry_at(size_t i) const { return *reinterpret_cast<const int32_t *>(data.data() + i * 4); }
 };
 
 } // namespace bpftime

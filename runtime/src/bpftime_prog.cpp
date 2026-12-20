@@ -41,6 +41,18 @@ constexpr uint8_t UBPF_R0_FETCH_CHECK =
 #else
 	0;
 #endif
+alignas(16) static thread_local unsigned char bpftime_platform_tls[64];
+extern "C" {
+void *bpftime_host_tls() noexcept { return bpftime_platform_tls; }
+int bpftime_host_has_vcpu_locks() noexcept { return bpftime_global_shm_is_initialized() && bpftime::shm_holder.global_shared_memory.has_vcpu_locks(); }
+int bpftime_host_vcpu_slot_count() noexcept { return bpftime::shm_holder.global_shared_memory.vcpu_slot_count(); }
+int bpftime_host_try_lease_vcpu(int cpu) noexcept { return bpftime::shm_holder.global_shared_memory.try_lease_vcpu(cpu); }
+void bpftime_host_release_vcpu(int vcpu) noexcept { bpftime::shm_holder.global_shared_memory.release_vcpu(vcpu); }
+void *bpftime_host_async_ring() noexcept { return bpftime::shm_holder.global_shared_memory.get_async_tail_call_ring(); }
+int bpftime_host_ring_try_claim(void *r, uint32_t *h) noexcept { return reinterpret_cast<bpftime::bpftime_async_tail_call_ring *>(r)->try_claim_slot(*h); }
+void bpftime_host_ring_unlock(void *r, int s) noexcept { reinterpret_cast<bpftime::bpftime_async_tail_call_ring *>(r)->unlock_slot(s); }
+uint32_t bpftime_host_ring_real_ncpu(const void *r) noexcept { return static_cast<const bpftime::bpftime_async_tail_call_ring *>(r)->real_ncpu; }
+} // extern "C"
 
 thread_local std::optional<uint64_t> current_thread_bpf_cookie;
 thread_local std::optional<uint64_t> current_thread_tail_call_ret;
@@ -60,6 +72,8 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// The Rust audit decodes little-endian bytes; Clang cannot constexpr
 	// bit_cast ebpf_inst because it contains register bit-fields.
 	static_assert(std::endian::native == std::endian::little);
+	static_assert(HELPER_REGISTERED == 1 && HELPER_SIGNAL_SAFE == 2);
+	static_assert(ASYNC_AUDIT_ELIGIBLE == 1 && ASYNC_AUDIT_TAIL_CALL == 2 && ASYNC_AUDIT_NEEDS_STACK == 4);
 	static_assert(EBPF_OP_LDDW == 0x18 && EBPF_OP_CALL == 0x85 &&
 		      EBPF_OP_EXIT == 0x95 && EBPF_OP_JA32 == 0x06 &&
 		      EBPF_ATOMIC_OPCODE_32 == 0xc3 && EBPF_ATOMIC_OPCODE_64 == 0xdb &&
@@ -155,7 +169,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 				0;
 		if (reject_reason != 0) {
 			// The interpreter is bounded; native uBPF jumps and r0 fetch atomics are not safe here.
-			SPDLOG_WARN("uBPF JIT rejected program {} for reason {}; using the interpreter", name, reject_reason);
+			SPDLOG_WARN("uBPF JIT rejected program {} ({}); using the interpreter", name, reject_reason == 1 ? "backward jump has no JIT instruction limit (#704)" : "r0 fetch atomic reuses its address register");
 			jitted = false;
 		} else {
 			ebpf_jit_fn jit_fn = ebpf_compile(vm, &errmsg);
@@ -312,7 +326,7 @@ int bpftime_prog::prepare_for_signal_execution()
 		const uint32_t reason = bpftime_rs_ubpf_jit_reject_reason(
 			insns.data(), insns.size(), UBPF_R0_FETCH_CHECK);
 		if (reason != 0) {
-			SPDLOG_WARN("Rejecting trap attach for {}: uBPF JIT rejection reason {}", name, reason);
+			SPDLOG_WARN("Rejecting trap attach for {}: uBPF JIT rejects {}", name, reason == 1 ? "backward jump without an instruction limit" : "r0 fetch atomic address reuse");
 			return -ENOTSUP;
 		}
 	}

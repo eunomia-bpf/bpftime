@@ -1911,15 +1911,19 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	}
 	SPDLOG_DEBUG("After skipping, collected {} frames", frame_count);
 	int real_map_fd = (int)map_raw;
-	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
+	if (!shm_holder.global_shared_memory.is_map_fd(real_map_fd))
 		return -EINVAL;
-	auto impl = shm_holder.global_shared_memory.try_get_stack_trace_impl(
-		real_map_fd);
-	if (!impl.has_value() || *impl == nullptr)
+	auto *map = std::get_if<bpf_map_handler>(
+		&shm_holder.global_shared_memory.get_handler(real_map_fd));
+	if (!map || map->type != bpftime::bpf_map_type::BPF_MAP_TYPE_STACK_TRACE ||
+	    !map->has_map_impl())
 		return -EINVAL;
-	int ret = (*impl)->fill_stack_trace(frames, frame_count,
-					    flags & BPF_F_REUSE_STACKID,
-					    flags & BPF_F_FAST_STACK_CMP);
+	auto *impl = static_cast<stack_trace_map_data *>(map->get_map_impl_raw());
+	StackTraceMap h{ impl->max_entries, impl->max_stack_entries, impl->pool_size,
+			 impl->max_stack_entries + 1, impl->buckets.data(),
+			 impl->slots.data(), &impl->free_head };
+	int ret = bpftime_rs_stacktrace_fill(&h, frames, frame_count,
+		(flags & BPF_F_REUSE_STACKID) != 0, (flags & BPF_F_FAST_STACK_CMP) != 0);
 
 	SPDLOG_DEBUG("Got stackid {}", ret);
 	// Keep negative errno values (e.g. -EEXIST on a collision) intact;
