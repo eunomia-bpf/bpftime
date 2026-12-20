@@ -46,10 +46,13 @@ impl Helpers {
         while let Some((pc, insn)) = words.next() {
             let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
             let src = (insn.regs >> shift) & 15;
-            let id = insn.imm as u32;
             match (insn.code, src) {
                 // Local calls contain signed relative offsets, not helper IDs.
                 (0x85, 0) => {
+                    if insn.imm < 0 {
+                        return Err((pc, c"invalid call immediate"));
+                    }
+                    let id = insn.imm as u32;
                     let slot = self.ids.iter().position(|&item| item == Some(id)).ok_or((
                         pc,
                         if insn.imm >= 64 {
@@ -62,6 +65,7 @@ impl Helpers {
                 }
                 (0x18, _) => {
                     let (_, hi) = words.next().ok_or((pc, c"truncated lddw"))?;
+                    let id = insn.imm as u32;
                     let h = &self.lddw;
                     let value = match src {
                         0 => continue, // Both immediate halves are already in place.
@@ -102,6 +106,18 @@ mod tests {
     }
     extern "C" fn value(map: u64) -> u64 {
         map + 10
+    }
+
+    #[test]
+    fn negative_call_does_not_alias_max_id() {
+        let mut h = Helpers::new();
+        assert_eq!(h.register(u32::MAX), Some(1));
+        let mut call = [Insn {
+            code: 0x85,
+            imm: -1,
+            ..Insn::default()
+        }];
+        assert_eq!(h.patch(&mut call), Err((0, c"invalid call immediate")));
     }
 
     #[test]

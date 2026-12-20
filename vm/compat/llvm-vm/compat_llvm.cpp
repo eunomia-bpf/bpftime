@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "ebpf-vm.h"
 #include "llvmbpf.hpp"
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -25,6 +26,24 @@ struct llvm_ops {
 	void (*set_lddw)(VM *, lddw_helpers);
 	ebpf_jit_fn (*load_aot)(VM *, const uint8_t *, size_t);
 };
+
+static_assert(sizeof(lddw_helpers) == 5 * sizeof(resolver));
+static_assert(offsetof(lddw_helpers, fd) == 0);
+static_assert(offsetof(lddw_helpers, idx) == 1 * sizeof(resolver));
+static_assert(offsetof(lddw_helpers, val) == 2 * sizeof(resolver));
+static_assert(offsetof(lddw_helpers, var) == 3 * sizeof(resolver));
+static_assert(offsetof(lddw_helpers, code) == 4 * sizeof(resolver));
+
+static_assert(sizeof(llvm_ops) == 9 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, create) == 0);
+static_assert(offsetof(llvm_ops, destroy) == 1 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, register_helper) == 2 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, load) == 3 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, unload) == 4 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, exec) == 5 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, compile) == 6 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, set_lddw) == 7 * sizeof(resolver));
+static_assert(offsetof(llvm_ops, load_aot) == 8 * sizeof(resolver));
 
 extern "C" const llvm_ops *register_llvm_vm_factory()
 {

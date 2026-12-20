@@ -18,7 +18,31 @@ extern "C" {
     fn ubpf_set_instruction_limit(vm: Ptr, limit: u32, prev: *mut u32) -> i32;
     fn ubpf_set_jit_code_size(vm: Ptr, size: usize) -> i32;
     fn ubpf_compile(vm: Ptr, error: Error) -> Jit;
-    fn snprintf(buf: *mut c_char, len: usize, format: *const c_char, ...) -> i32;
+}
+
+// Leave a trailing NUL for the caller's strdup.
+fn diagnostic(reason: &CStr, mut pc: usize) -> [u8; 96] {
+    #![forbid(unsafe_code)]
+    let mut msg = [0; 96];
+    let mut digits = [0; 20];
+    let mut len = 0;
+    for digit in &mut digits {
+        *digit = b'0' + (pc % 10) as u8;
+        len += 1;
+        pc /= 10;
+        if pc == 0 {
+            break;
+        }
+    }
+    let text = reason
+        .to_bytes()
+        .iter()
+        .chain(b" at PC ")
+        .chain(digits.iter().take(len).rev());
+    for (dst, src) in msg.iter_mut().take(95).zip(text) {
+        *dst = *src;
+    }
+    msg
 }
 
 // Never send interpreter faults to the host process's stderr by default.
@@ -75,15 +99,8 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
     let rc = match helpers.patch(words) {
         Ok(()) => ubpf_load(vm, buf, len, error),
         Err((pc, reason)) => {
-            let mut msg = [0; 96];
-            snprintf(
-                msg.as_mut_ptr(),
-                msg.len(),
-                c"%s at PC %zu".as_ptr(),
-                reason.as_ptr(),
-                pc,
-            );
-            *error = super::strdup(msg.as_ptr());
+            let msg = diagnostic(reason, pc);
+            *error = super::strdup(msg.as_ptr().cast());
             -22 // EINVAL
         }
     };
