@@ -816,25 +816,47 @@ long bpftime_xdp_adjust_tail(struct xdp_md_userspace *xdp_md,
 	return 0;
 }
 
-static attach::base_attach_impl *stack_source()
+} // extern "C"
+
+int bpf_attach_ctx::generate_stack(attach::stack_walk_data &walk) noexcept
 {
-	auto *ctx = ::try_get_global_attach_ctx();
-	return ctx ? ctx->get_attach_impl_by_attach_type(6 /* ATTACH_UPROBE */)
-			     .value_or(nullptr) : nullptr;
+	auto *source = current_backend;
+	if (!source || !source->ops.generate_stack) {
+		auto *ctx = ::try_get_global_attach_ctx();
+		source = ctx ? ctx->backend_for(static_cast<int>(
+				       bpf_event_type::BPF_TYPE_UPROBE)) :
+			       nullptr;
+	}
+	if (!source)
+		return -ENOTSUP;
+	if (source->ops.generate_stack) {
+		int count = source->ops.generate_stack(
+			source->self, walk.frames, walk.max_frames);
+		if (count < 0)
+			return count;
+		walk.count = count;
+	} else if (source->impl) {
+		if (!source->impl->call_attach_specific_function(
+			    "generate_stack", &walk))
+			walk.count = 0;
+	} else {
+		return -ENOTSUP;
+	}
+	return walk.count > walk.max_frames ? -EFAULT : 0;
 }
+
+extern "C" {
 
 // A synthetic tracepoint or syscall context may have no frames. Both helpers
 // accept an empty walk without heap allocation inside the host callback.
 int64_t bpftime_get_stackid(uint64_t, uint64_t map_raw, uint64_t flags,
 			    uint64_t, uint64_t) noexcept
 {
-	auto *source = (flags & BPF_F_USER_STACK) ? stack_source() : nullptr;
-	if (!source)
+	if (!(flags & BPF_F_USER_STACK))
 		return -ENOTSUP;
 	attach::stack_walk_data walk;
-	source->call_attach_specific_function("generate_stack", &walk);
-	if (walk.count > walk.max_frames)
-		return -EFAULT;
+	if (int err = bpf_attach_ctx::generate_stack(walk); err < 0)
+		return err;
 	const size_t skip = std::min<size_t>(flags & BPF_F_SKIP_FIELD_MASK, walk.count);
 	int real_map_fd = (int)map_raw;
 	if (!shm_holder.global_shared_memory.is_map_fd(real_map_fd))
@@ -866,14 +888,9 @@ int64_t bpftime_get_stack(uint64_t, uint64_t buf, uint64_t size,
 		memset(dst, 0, size);
 		return -EINVAL;
 	}
-	auto *source = stack_source();
-	if (!source)
-		return -ENOTSUP;
 	attach::stack_walk_data walk;
-	if (!source->call_attach_specific_function("generate_stack", &walk))
-		walk.count = 0;
-	if (walk.count > walk.max_frames)
-		return -EFAULT;
+	if (int err = bpf_attach_ctx::generate_stack(walk); err < 0)
+		return err;
 	const size_t skip = flags & BPF_F_SKIP_FIELD_MASK;
 	const bool invalid = walk.count && skip > walk.count;
 	const size_t copied = skip < walk.count ?

@@ -20,7 +20,38 @@ use crate::{
 };
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, AtomicU64};
+
+#[repr(C)]
+pub struct AttachRegistry {
+    pub(crate) len: AtomicU32,
+    pub(crate) types: [AtomicU32; 64],
+    pub(crate) backends: [AtomicU32; 64],
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_attach_lookup(table: *const AttachRegistry, ty: i32) -> i32 {
+    table.as_ref().map_or(-1, |registry| registry.lookup(ty))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_attach_publish(
+    table: *const AttachRegistry,
+    types: *const i32,
+    count: usize,
+    backend: u32,
+) -> i32 {
+    let Some(registry) = table.as_ref() else {
+        return -EINVAL as i32;
+    };
+    if types.is_null() {
+        return -EINVAL as i32;
+    }
+    if count > registry.types.len() {
+        return -sys::ENOMEM as i32;
+    }
+    registry.publish(core::slice::from_raw_parts(types, count), backend)
+}
 
 #[repr(C)]
 pub struct BootstrapConfig {

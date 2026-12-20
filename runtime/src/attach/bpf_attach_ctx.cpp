@@ -169,11 +169,31 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 
 bpf_attach_ctx::~bpf_attach_ctx()
 {
-	destroy_all_attach_links_unlocked();
+	// Unlike the retryable C API, a destructor cannot return -EBUSY.
+	// Close entry before draining. Keep the nodes alive through backend
+	// destruction even if the source cannot detach an individual hook.
+	for (auto &[id, link] : links)
+		link.active.fetch_or(Link::closing, std::memory_order_acq_rel);
+	for (auto &[id, link] : links) {
+		auto &active = link.active;
+		for (auto n = active.load(std::memory_order_acquire);
+		     n != Link::closing;
+		     n = active.load(std::memory_order_acquire))
+			active.wait(n, std::memory_order_relaxed);
+		auto &backend = *link.backend;
+		backend.ops.detach_by_id(backend.self, link.id);
+	}
 	if (gpu_attach_state) {
 		// Stop the watcher before destroying its mailbox.
 		bpftime_gpu_stop_watcher(gpu_attach_state);
 		bpftime_gpu_destroy_attach_state(gpu_attach_state);
+	}
+	events.clear();
+	for (size_t i = 0; i < backend_count; ++i) {
+		auto &backend = backends[i];
+		if (backend.ops.destroy)
+			backend.ops.destroy(backend.self);
+		backend.impl.reset();
 	}
 }
 
@@ -235,8 +255,30 @@ int bpf_attach_ctx::load_program(int id, const bpf_prog_handler &handler,
 		handler.insns.data(), handler.insns.size(), handler.name);
 	prog->set_prog_fd(id);
 	// Load rejects unknown helpers, so register backend helpers first.
-	for (const auto &[idx, helper] : helpers)
-		prog->bpftime_prog_register_raw_helper(helper);
+	for (size_t i = 0; i < backend_count; ++i) {
+		auto &backend = backends[i];
+		if (backend.impl) {
+			backend.impl->register_custom_helpers(
+				[&](unsigned id, const char *name,
+				    bpftime_helper_fn fn) {
+					return prog
+						->bpftime_prog_register_raw_helper(
+							{ id, name, fn });
+				});
+		} else if (auto add = backend.ops.register_custom_helpers) {
+			auto reg = [](void *ctx, unsigned id, const char *name,
+				      bpftime_attach_helper_fn fn) {
+				if (!fn || !name)
+					return -EINVAL;
+				return static_cast<bpftime_prog *>(ctx)
+					->bpftime_prog_register_raw_helper(
+						{ id, name, fn });
+			};
+			if (int err = add(backend.self, reg, prog.get());
+			    err < 0)
+				return err;
+		}
+	}
 	if (int err = load_prog_and_helpers(prog.get(), config); err < 0)
 		return err;
 	programs[id] = std::move(prog);
@@ -288,7 +330,9 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 	auto record_gpu_link = [&](int attach_id) {
 		if (attach_id < 0)
 			return attach_id;
-		links[id] = { attach_id, backend };
+		auto &link = links[id];
+		link.id = attach_id;
+		link.backend = backend;
 		return 0;
 	};
 #endif
@@ -373,7 +417,9 @@ int bpf_attach_ctx::attach_link(int id, const bpf_link_handler &handler,
 	}
 	// A map node stays at a stable address until successful detach.
 	auto &link = links[id];
-	link = { 0, backend, prog, handler.attach_cookie };
+	link.backend = backend;
+	link.prog = prog;
+	link.cookie = handler.attach_cookie;
 	int attach_id = ops.create_attach_with_ebpf_callback(
 		backend->self, Link::run, &link, priv_data.get(), attach_type);
 	if (attach_id < 0) {
@@ -462,11 +508,16 @@ int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 int bpf_attach_ctx::detach(Links::iterator link)
 {
 	auto &entry = link->second;
+	// Only an idle link can be closed. After this CAS, racing callbacks
+	// fail admission until the source revokes entry or detach rolls back.
+	unsigned idle = 0;
+	if (!entry.active.compare_exchange_strong(idle, Link::closing,
+						  std::memory_order_acq_rel))
+		return -EBUSY;
 	auto *backend = entry.backend;
 	if (int err = backend->ops.detach_by_id(backend->self, entry.id);
 	    err < 0) {
-		SPDLOG_ERROR("Unable to destroy attach link {}: {}",
-			     link->first, err);
+		entry.active.store(0, std::memory_order_release);
 		return err;
 	}
 	links.erase(link);
@@ -505,6 +556,7 @@ int bpf_attach_ctx::reset_instantiated_state_unlocked()
 
 int bpf_attach_ctx::instantiate_progs_from_handlers(const runtime_config &config)
 {
+	std::lock_guard lock(ctx_mutex);
 	auto *manager = shm_holder.global_shared_memory.get_manager();
 	if (!manager)
 		return -1;
