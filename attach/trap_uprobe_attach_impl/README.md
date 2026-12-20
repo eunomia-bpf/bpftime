@@ -135,7 +135,7 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `include/trap_uprobe_attach_impl.hpp` | Public `trap_attach_impl` class |
 | `src/trap_uprobe_attach_impl.cpp` | Engine: probe table, SIGTRAP handler, shadow stack |
 | `../base_attach_impl/uprobe_attach_private_data.hpp` | Shared private data (`addr` or `module:offset`) |
-| `../base_attach_impl/uprobe_attach_utils.hpp` | Shared Frida-free symbol / module resolution |
+| build-generated `bpftime_attach_rs.h` | Direct C boundary for symbol / module resolution |
 | `../base_attach_impl/uprobe_attach_types.hpp` | Shared attach type ids and callback signatures |
 | `src/trap_arch.hpp` | Per-architecture interface |
 | `src/trap_arch_riscv64.cpp` | Decoding, emulation, ucontext access |

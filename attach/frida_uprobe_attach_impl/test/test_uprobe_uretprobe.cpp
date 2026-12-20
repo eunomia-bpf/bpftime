@@ -46,7 +46,7 @@ TEST_CASE("Test attaching uprobing programs and reverting")
 {
 	entry_capture cap1, cap2;
 	frida_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
 	int id1 = man.create_uprobe_at(func_addr,
 				       [&](const pt_regs &r) { cap1(r); });
@@ -86,7 +86,7 @@ TEST_CASE("Test uretprobe and reverting")
 {
 	return_capture cap1, cap2;
 	frida_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
 	int id1 = man.create_uretprobe_at(func_addr,
 					  [&](const pt_regs &r) { cap1(r); });
@@ -125,7 +125,7 @@ TEST_CASE("Test the mix usage of uprobe and uretprobe")
 	entry_capture entry;
 	return_capture exit_cb;
 	frida_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__test_simple_add");
 	REQUIRE(func_addr != 0);
 	int id1 = man.create_uprobe_at(func_addr,
 				       [&](const pt_regs &r) { entry(r); });

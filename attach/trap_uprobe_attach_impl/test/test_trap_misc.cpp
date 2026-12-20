@@ -1,7 +1,7 @@
 // Private data parsing, function address resolution, and SIGTRAP chaining.
 #include "trap_test_common.hpp"
 #include "uprobe_attach_private_data.hpp"
-#include "uprobe_attach_utils.hpp"
+#include <bpftime_attach_rs.h>
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <climits>
@@ -69,9 +69,9 @@ TEST_CASE("Trap backend: private data from a plain address")
 TEST_CASE("Trap backend: private data from module and offset")
 {
 	auto exe = self_exe();
-	void *base = get_module_base_addr("");
+	void *base = bpftime_attach_rs_get_module_base_addr("");
 	REQUIRE(base != nullptr);
-	REQUIRE(get_module_base_addr(exe.c_str()) == base);
+	REQUIRE(bpftime_attach_rs_get_module_base_addr(exe.c_str()) == base);
 	uintptr_t offset = (uintptr_t)&__trap_private_data_target -
 			   (uintptr_t)base;
 	uprobe_attach_private_data priv;
@@ -92,10 +92,12 @@ TEST_CASE("Trap backend: private data rejects malformed input")
 
 TEST_CASE("Trap backend: map_files module names resolve to the mapped path")
 {
-	REQUIRE(resolve_mapped_module_path("/usr/lib/libc.so.6") ==
-		std::string("/usr/lib/libc.so.6"));
-	// A range belonging to another process cannot be resolved.
-	REQUIRE(!resolve_mapped_module_path("/proc/1/map_files/1000-2000"));
+	char path[4096];
+	const char *name = "/usr/lib/libc.so.6";
+	REQUIRE(bpftime_attach_rs_resolve_mapped_module_path(reinterpret_cast<const uint8_t *>(name), strlen(name), path, sizeof(path)) >= 0);
+	REQUIRE(std::string(path) == name);
+	name = "/proc/1/map_files/1000-2000";
+	REQUIRE(bpftime_attach_rs_resolve_mapped_module_path(reinterpret_cast<const uint8_t *>(name), strlen(name), path, sizeof(path)) < 0);
 }
 
 // Not exported from the executable (no -rdynamic), so dlsym cannot find it
@@ -109,25 +111,25 @@ extern "C" TRAP_TEST_TARGET int __trap_resolve_me(int x)
 TEST_CASE("Trap backend: resolve functions of the executable by name")
 {
 	REQUIRE(dlsym(RTLD_DEFAULT, "__trap_resolve_me") == nullptr);
-	REQUIRE(find_function_addr_by_name("__trap_resolve_me") ==
+	REQUIRE(bpftime_attach_rs_find_function_addr_by_name("__trap_resolve_me") ==
 		(void *)&__trap_resolve_me);
-	REQUIRE(find_function_addr_by_name("__trap_does_not_exist") == nullptr);
-	REQUIRE(find_function_addr_by_name(nullptr) == nullptr);
+	REQUIRE(bpftime_attach_rs_find_function_addr_by_name("__trap_does_not_exist") == nullptr);
+	REQUIRE(bpftime_attach_rs_find_function_addr_by_name(nullptr) == nullptr);
 }
 
 TEST_CASE("Trap backend: resolve exported functions of shared libraries")
 {
-	void *m = find_function_addr_by_name("malloc");
+	void *m = bpftime_attach_rs_find_function_addr_by_name("malloc");
 	REQUIRE(m != nullptr);
 	REQUIRE(m == dlsym(RTLD_DEFAULT, "malloc"));
 	Dl_info info{};
 	REQUIRE(dladdr(m, &info) != 0);
-	REQUIRE(find_module_export_by_name(info.dli_fname, "malloc") == m);
-	REQUIRE(find_module_export_by_name(info.dli_fname, "__no_such__") ==
+	REQUIRE(bpftime_attach_rs_find_module_export_by_name(info.dli_fname, "malloc") == m);
+	REQUIRE(bpftime_attach_rs_find_module_export_by_name(info.dli_fname, "__no_such__") ==
 		nullptr);
-	REQUIRE(find_module_export_by_name("/no/such/lib.so", "malloc") ==
+	REQUIRE(bpftime_attach_rs_find_module_export_by_name("/no/such/lib.so", "malloc") ==
 		nullptr);
-	void *libc_base = get_module_base_addr(info.dli_fname);
+	void *libc_base = bpftime_attach_rs_get_module_base_addr(info.dli_fname);
 	REQUIRE(libc_base != nullptr);
 	REQUIRE(libc_base == info.dli_fbase);
 	// For libc, file offset 0 maps to the module base, so the exported

@@ -13,7 +13,7 @@ namespace bpftime
 namespace attach
 {
 #if __APPLE__
-void *find_function_addr_by_name(const char *name)
+extern "C" void *bpftime_attach_rs_find_function_addr_by_name(const char *name) noexcept
 {
 	if (auto ptr = gum_find_function(name); ptr)
 		return ptr;
@@ -24,14 +24,14 @@ void *find_function_addr_by_name(const char *name)
 	return nullptr;
 }
 
-void *get_module_base_addr(const char *module_name)
+extern "C" void *bpftime_attach_rs_get_module_base_addr(const char *module_name) noexcept
 {
 	// Frida 17's gum_process_find_module_by_name() has no empty-string
 	// alias for the main program, so resolve it explicitly.
-	std::string exec_storage;
+	char exec_storage[4096];
 	if (!module_name || module_name[0] == '\0') {
-		exec_storage = proc_maps::get_executable_path();
-		module_name = exec_storage.c_str();
+		if (bpftime_attach_rs_executable_path(exec_storage, sizeof(exec_storage)) < 0) return nullptr;
+		module_name = exec_storage;
 	}
 	GumModule *module = gum_module_load(module_name, nullptr);
 	if (!module)
@@ -86,9 +86,9 @@ gboolean find_mapped_address(const GumRangeDetails *details, gpointer user_data)
 // an attach spec still resolves.
 GumModule *find_module_for_range_enumuration(std::string_view module_name)
 {
-	const std::string name = module_name.empty() ?
-					 proc_maps::get_executable_path() :
-					 std::string(module_name);
+	char exe[4096];
+	if (module_name.empty() && bpftime_attach_rs_executable_path(exe, sizeof(exe)) < 0) return nullptr;
+	const std::string name = module_name.empty() ? exe : std::string(module_name);
 	GumModule *module = gum_process_find_module_by_name(name.c_str());
 	if (!module) {
 		const auto slash = name.find_last_of('/');
@@ -100,8 +100,9 @@ GumModule *find_module_for_range_enumuration(std::string_view module_name)
 }
 } // namespace
 
-bool module_contains_address(std::string_view module_name, uintptr_t address)
+extern "C" int32_t bpftime_attach_rs_module_contains_address(const uint8_t *p, size_t n, uint64_t address) noexcept
 {
+	std::string_view module_name(reinterpret_cast<const char *>(p), n);
 	AddressLookup lookup{ address };
 	GumModule *module = find_module_for_range_enumuration(module_name);
 	if (!module)
@@ -112,8 +113,9 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 	return lookup.found;
 }
 
-uintptr_t module_mapped_extent(std::string_view module_name)
+extern "C" uint64_t bpftime_attach_rs_module_mapped_extent(const uint8_t *p, size_t n) noexcept
 {
+	std::string_view module_name(reinterpret_cast<const char *>(p), n);
 	GumModule *module = find_module_for_range_enumuration(module_name);
 	if (!module)
 		return 0;
@@ -126,11 +128,11 @@ uintptr_t module_mapped_extent(std::string_view module_name)
 	return acc.end - acc.begin;
 }
 
-void *
-resolve_function_addr_by_module_offset(std::string_view module_name,
-				       uintptr_t func_offset)
+extern "C" void *bpftime_attach_rs_resolve_function_addr_by_module_offset(const uint8_t *p, size_t n, uint64_t func_offset) noexcept
 {
-	auto exec_path = proc_maps::get_executable_path();
+	std::string_view module_name(reinterpret_cast<const char *>(p), n);
+	char exec_path[4096];
+	if (bpftime_attach_rs_executable_path(exec_path, sizeof(exec_path)) < 0) return nullptr;
 	std::error_code ec;
 	const std::string resolved_name =
 		(module_name.empty() ||
@@ -138,7 +140,7 @@ resolve_function_addr_by_module_offset(std::string_view module_name,
 			"" :
 			std::string(module_name);
 	void *module_base_addr =
-		get_module_base_addr(resolved_name.c_str());
+		bpftime_attach_rs_get_module_base_addr(resolved_name.c_str());
 	if (!module_base_addr) {
 		SPDLOG_INFO("Failed to find module base address for {}",
 			    module_name);
@@ -146,7 +148,7 @@ resolve_function_addr_by_module_offset(std::string_view module_name,
 	}
 	const auto base = reinterpret_cast<uintptr_t>(module_base_addr);
 	if (func_offset > UINTPTR_MAX - base ||
-	    !module_contains_address(resolved_name, base + func_offset)) {
+	    !bpftime_attach_rs_module_contains_address(reinterpret_cast<const uint8_t *>(resolved_name.data()), resolved_name.size(), base + func_offset)) {
 		SPDLOG_ERROR("Module offset 0x{:x} is not mapped in {}",
 			     func_offset, module_name);
 		return nullptr;
@@ -154,7 +156,7 @@ resolve_function_addr_by_module_offset(std::string_view module_name,
 	return reinterpret_cast<void *>(base + func_offset);
 }
 
-bool is_module_mapped(const char *module_name)
+extern "C" int32_t bpftime_attach_rs_is_module_mapped(const char *module_name) noexcept
 {
 	if (!module_name || module_name[0] == '\0')
 		return true;

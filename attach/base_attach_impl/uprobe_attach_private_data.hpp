@@ -11,7 +11,7 @@
 #define _BPFTIME_UPROBE_ATTACH_PRIVATE_DATA_HPP
 
 #include "attach_private_data.hpp"
-#include "uprobe_attach_utils.hpp"
+#include <bpftime_attach_rs.h>
 #include <charconv>
 #include <cstdint>
 #include <spdlog/spdlog.h>
@@ -64,8 +64,8 @@ struct uprobe_attach_private_data final : public attach_private_data {
 		const auto offset_part = sv.substr(pos + 1);
 		SPDLOG_DEBUG("Module part is `{}`, offset part is `{}`",
 			     module_part, offset_part);
-		auto resolved_module = resolve_mapped_module_path(module_part);
-		if (!resolved_module) {
+		char resolved_module[4096];
+		if (bpftime_attach_rs_resolve_mapped_module_path(reinterpret_cast<const uint8_t *>(module_part.data()), module_part.size(), resolved_module, sizeof(resolved_module)) < 0) {
 			SPDLOG_ERROR(
 				"Unable to resolve mapped module path `{}`",
 				module_part);
@@ -77,9 +77,7 @@ struct uprobe_attach_private_data final : public attach_private_data {
 			return -EINVAL;
 		}
 		const uint64_t resolved =
-			(uintptr_t)resolve_function_addr_by_module_offset(
-				*resolved_module,
-				static_cast<uintptr_t>(offset));
+			(uintptr_t)bpftime_attach_rs_resolve_function_addr_by_module_offset(reinterpret_cast<const uint8_t *>(std::string_view(resolved_module).data()), std::string_view(resolved_module).size(), static_cast<uintptr_t>(offset));
 		if (resolved == 0) {
 			// Leave unmapped modules retryable instead of binding
 			// address 0.
@@ -87,7 +85,7 @@ struct uprobe_attach_private_data final : public attach_private_data {
 			return -ENOENT;
 		}
 		addr = resolved;
-		module_name = std::move(*resolved_module);
+		module_name = resolved_module;
 		return 0;
 	}
 
@@ -114,7 +112,7 @@ check_uprobe_private_data(const attach_private_data &private_data, int *err)
 		return nullptr;
 	}
 	if (!sub->module_name.empty() &&
-	    !is_module_mapped(sub->module_name.c_str())) {
+	    !bpftime_attach_rs_is_module_mapped(sub->module_name.c_str())) {
 		SPDLOG_INFO(
 			"Unable to attach: module name {} doesn't exist in current process's memory maps",
 			sub->module_name);

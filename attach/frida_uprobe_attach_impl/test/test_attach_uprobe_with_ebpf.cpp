@@ -84,7 +84,7 @@ TEST_CASE("Test probing internal functions")
 	SECTION("Test probing libc functions")
 	{
 		attach::frida_attach_impl man;
-		auto strdup_addr = attach::find_function_addr_by_name("strdup");
+		auto strdup_addr = bpftime_attach_rs_find_function_addr_by_name("strdup");
 		REQUIRE(strdup_addr != nullptr);
 		auto uprobe_prog =
 			create_bpftime_prog("strdup_uprobe", obj.get());

@@ -91,7 +91,7 @@ TEST_CASE("Rootless tracepoint IDs resolve before any callback table access")
 	for (bool enter : { true, false }) {
 		syscall_trace_attach_private_data data;
 		const int id = 0x40000000 + 2 * (SYS_read + 1) + (enter ? 0 : 1);
-		REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(std::to_string(id)).data()), std::string_view(std::to_string(id)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 		REQUIRE(data.sys_nr == SYS_read);
 		REQUIRE(data.is_enter == enter);
 		syscall_trace_attach_impl attacher;
@@ -108,15 +108,15 @@ TEST_CASE("Rootless tracepoint IDs resolve before any callback table access")
 	}
 	for (int id : { 0x40000000, 0x40000001 }) {
 		syscall_trace_attach_private_data data;
-		REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(std::to_string(id)).data()), std::string_view(std::to_string(id)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 		REQUIRE(data.sys_nr == -1);
 		REQUIRE(data.is_enter == (id == 0x40000000));
 	}
 	syscall_trace_attach_private_data invalid;
-	REQUIRE(invalid.initialize_from_string(std::to_string(INT_MAX)) == -EINVAL);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(std::to_string(INT_MAX)).data()), std::string_view(std::to_string(INT_MAX)).size(), bpftime_attach_lookup_syscall, &invalid) == -EINVAL);
 	for (const char *malformed : { "", "not-an-id", "2147483648",
 				      "999999999999999999999999999999" })
-		REQUIRE(invalid.initialize_from_string(malformed) == -EINVAL);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(malformed).data()), std::string_view(malformed).size(), bpftime_attach_lookup_syscall, &invalid) == -EINVAL);
 }
 TEST_CASE("Rootless tracepoint IDs initialize concurrently")
 {
@@ -127,8 +127,7 @@ TEST_CASE("Rootless tracepoint IDs initialize concurrently")
 	for (int i = 0; i < 16; ++i)
 		workers.emplace_back([&] {
 			start.arrive_and_wait();
-			if (syscall_trace_attach_private_data::synthetic_id_for_event(
-				    "syscalls/sys_enter_read") == 0x40000000 + 2 * (SYS_read + 1))
+			if (bpftime_attach_rs_synthetic_id_for_event(reinterpret_cast<const uint8_t *>("syscalls/sys_enter_read"), sizeof("syscalls/sys_enter_read") - 1, bpftime_attach_lookup_syscall) == 0x40000000 + 2 * (SYS_read + 1))
 				++matched;
 		});
 	for (auto &worker : workers)

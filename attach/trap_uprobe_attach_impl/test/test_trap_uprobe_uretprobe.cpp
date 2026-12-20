@@ -1,5 +1,5 @@
 #include "trap_test_common.hpp"
-#include "uprobe_attach_utils.hpp"
+#include <bpftime_attach_rs.h>
 #include <trap_uprobe_attach_impl.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -44,7 +44,7 @@ TEST_CASE("Trap backend: uprobe attach and revert")
 {
 	entry_capture cap1, cap2;
 	trap_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr == (void *)&__trap_test_simple_add);
 	int id1 = man.create_uprobe_at(func_addr, std::ref(cap1));
 	REQUIRE(id1 >= 0);
@@ -80,7 +80,7 @@ TEST_CASE("Trap backend: uretprobe attach and revert")
 {
 	return_capture cap1, cap2;
 	trap_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr != nullptr);
 	int id1 = man.create_uretprobe_at(func_addr, std::ref(cap1));
 	REQUIRE(id1 >= 0);
@@ -112,7 +112,7 @@ TEST_CASE("Trap backend: mixed uprobe and uretprobe")
 	entry_capture entry;
 	return_capture exit_cb;
 	trap_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__trap_test_simple_add");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__trap_test_simple_add");
 	REQUIRE(func_addr != nullptr);
 	int id1 = man.create_uprobe_at(func_addr, std::ref(entry));
 	int id2 = man.create_uretprobe_at(func_addr, std::ref(exit_cb));

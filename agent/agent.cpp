@@ -816,8 +816,12 @@ static void bpftime_agent_main_impl(const gchar *data,
 			{ ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
 			  ATTACH_SYSCALL_KRETPROBE },
 			std::move(syscall_trace_impl),
-			make_attach_private_data<
-				syscall_trace_attach_private_data>);
+			[](const std::string_view &sv, int &err) -> std::unique_ptr<attach_private_data> {
+				auto data = std::make_unique<syscall_trace_attach_private_data>();
+				err = bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(sv.data()), sv.size(), bpftime_attach_lookup_syscall, data.get());
+				if (err < 0) return nullptr;
+				return data;
+			});
 #endif
 		// Register uprobe attach impl
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH

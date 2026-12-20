@@ -80,7 +80,7 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 				       0,
 				       false };
 	bpftime_ufunc_resolve_from_info(func2,
-					&attach::find_function_addr_by_name);
+					&bpftime_attach_rs_find_function_addr_by_name);
 
 	ebpf_ufunc_func_info func1 = { "print_func",
 				       UFUNC_FN(print_func),
@@ -90,7 +90,7 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 				       0,
 				       false };
 	bpftime_ufunc_resolve_from_info(func1,
-					&attach::find_function_addr_by_name);
+					&bpftime_attach_rs_find_function_addr_by_name);
 }
 
 static int attach_uprobe(bpftime::handler_manager &manager_ref,
@@ -98,8 +98,8 @@ static int attach_uprobe(bpftime::handler_manager &manager_ref,
 			 bpf_attach_ctx &ctx)
 {
 	std::uint64_t offset = 0;
-	void *module_base_self = attach::get_module_base_addr("");
-	void *my_uprobe_function_addr = attach::find_function_addr_by_name(
+	void *module_base_self = bpftime_attach_rs_get_module_base_addr("");
+	void *my_uprobe_function_addr = bpftime_attach_rs_find_function_addr_by_name(
 		"_bpftime_test_shm_progs_attach_my_uprobe_function");
 	offset = (uintptr_t)my_uprobe_function_addr -
 		 (uintptr_t)module_base_self;
@@ -119,7 +119,7 @@ static int attach_replace(bpftime::handler_manager &manager_ref,
 			  managed_shared_memory &segment, bpftime_prog *prog,
 			  bpf_attach_ctx &ctx)
 {
-	void *module_base_self = attach::get_module_base_addr("");
+	void *module_base_self = bpftime_attach_rs_get_module_base_addr("");
 	void *my_function_addr =
 		(void *)_bpftime_test_shm_progs_attach_my_function;
 	std::uint64_t offset =

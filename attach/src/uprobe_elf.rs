@@ -1,51 +1,6 @@
-use std::ffi::{c_char, c_void, CStr, CString, OsStr};
-use std::{fs, os::unix::ffi::OsStrExt, path::Path};
+#![forbid(unsafe_code)]
+use core::ffi::c_void;
 use crate::proc_maps::{path_matches, target_path};
-#[cfg(target_os = "linux")] #[repr(C)]
-struct Phdr { p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_paddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64 }
-#[cfg(target_os = "linux")] #[repr(C)]
-struct ModuleInfo { bias: usize, name: *const c_char, phdr: *const Phdr, phnum: u16 }
-#[cfg(target_os = "linux")] extern "C" {
-    fn dl_iterate_phdr(cb: unsafe extern "C" fn(*mut ModuleInfo, usize, *mut c_void) -> i32, data: *mut c_void) -> i32;
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> i32;
-}
-#[cfg(target_os = "linux")] fn cbytes(p: *const c_char) -> Vec<u8> {
-    if p.is_null() { Vec::new() } else { unsafe { CStr::from_ptr(p) }.to_bytes().to_vec() }
-}
-#[cfg(target_os = "linux")] fn module_path(info: &ModuleInfo) -> Vec<u8> {
-    let path = cbytes(info.name);
-    if path.is_empty() { target_path(b"") } else { path }
-}
-#[cfg(target_os = "linux")] fn module_base(info: &ModuleInfo) -> usize {
-    let (mut base, mut found) = (info.bias, false);
-    if !info.phdr.is_null() {
-        for i in 0..info.phnum as usize {
-            let ph = unsafe { &*info.phdr.add(i) };
-            if ph.p_type != 1 { continue; }
-            let start = (info.bias as u64 + ph.p_vaddr - ph.p_offset) as usize;
-            if !found || start < base { base = start; found = true; }
-        }
-    }
-    base
-}
-#[cfg(target_os = "linux")] struct BaseQuery<'a> { wanted: &'a [u8], first: bool, base: *mut c_void }
-#[cfg(target_os = "linux")] unsafe extern "C" fn base_cb(info: *mut ModuleInfo, _: usize, data: *mut c_void) -> i32 {
-    let q = &mut *(data as *mut BaseQuery<'_>);
-    let path = module_path(&*info);
-    if (q.first && q.wanted.is_empty()) || (!q.wanted.is_empty() && path_matches(&path, q.wanted)) {
-        q.base = module_base(&*info) as *mut c_void;
-        return 1;
-    }
-    q.first = false;
-    0
-}
-#[cfg(target_os = "linux")] pub fn base_addr(name: &[u8]) -> *mut c_void {
-    let mut q = BaseQuery { wanted: name, first: true, base: std::ptr::null_mut() };
-    unsafe { dl_iterate_phdr(base_cb, &mut q as *mut _ as *mut c_void); }
-    q.base
-}
 fn range(bytes: &[u8], start: u64, size: u64) -> Option<&[u8]> {
     let start = usize::try_from(start).ok()?;
     bytes.get(start..start.checked_add(usize::try_from(size).ok()?)?)
@@ -56,7 +11,8 @@ fn sym_name(strtab: &[u8], offset: u32) -> Option<&[u8]> {
 }
 // Validate every section, string offset and symbol range before dereferencing.
 fn elf_symbol(path: &[u8], name: &[u8], bias: usize) -> Option<*mut c_void> {
-    let bytes = fs::read(Path::new(OsStr::from_bytes(path))).ok()?;
+    let file = crate::ffi::Mapping::open(path)?;
+    let bytes = file.bytes();
     if bytes.get(..7)? != b"\x7fELF\x02\x01\x01" { return None; }
     let u16at = |off| bytes.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u64at = |off| bytes.get(off..off + 8).and_then(|b| b.try_into().ok().map(u64::from_le_bytes));
@@ -78,67 +34,49 @@ fn elf_symbol(path: &[u8], name: &[u8], bias: usize) -> Option<*mut c_void> {
             if s[6..8] == [0, 0] || !matches!(s[4] & 15, 0 | 2) { continue; }
             let value = u64::from_le_bytes(s[8..16].try_into().ok()?);
             let nameoff = u32::from_le_bytes(s[0..4].try_into().ok()?);
-            if value != 0 && sym_name(strtab, nameoff) == Some(name) { return Some((bias as u64 + value) as *mut c_void); }
+            if value != 0 && sym_name(strtab, nameoff) == Some(name) { return Some(((bias as u64).checked_add(value)?) as *mut c_void); }
         }
     }
     None
 }
-#[cfg(target_os = "linux")] struct FindQuery<'a> { name: &'a [u8], result: *mut c_void }
-#[cfg(target_os = "linux")] unsafe extern "C" fn find_cb(info: *mut ModuleInfo, _: usize, data: *mut c_void) -> i32 {
-    let q = &mut *(data as *mut FindQuery<'_>);
-    let path = module_path(&*info);
-    if !path.is_empty() { if let Some(p) = elf_symbol(&path, q.name, (*info).bias) { q.result = p; return 1; } }
-    0
+pub fn base_addr(name: &[u8]) -> *mut c_void {
+    let mut result = core::ptr::null_mut();
+    crate::ffi::modules(|path, _, base, first| {
+        if (first && name.is_empty()) || (!name.is_empty() && path_matches(path, name)) { result = base as *mut c_void; true } else { false }
+    });
+    result
 }
-#[cfg(target_os = "linux")] pub fn function_by_name(name: &[u8]) -> *mut c_void {
-    if let Ok(cname) = CString::new(name) {
-        let p = unsafe { dlsym(std::ptr::null_mut(), cname.as_ptr()) };
-        if !p.is_null() { return p; }
-    }
-    let mut q = FindQuery { name, result: std::ptr::null_mut() };
-    unsafe { dl_iterate_phdr(find_cb, &mut q as *mut _ as *mut c_void); }
-    q.result
+pub fn function_by_name(name: &[u8]) -> *mut c_void {
+    let p = crate::ffi::export(b"", name);
+    if !p.is_null() { return p; }
+    let mut result = core::ptr::null_mut();
+    crate::ffi::modules(|path, bias, _, _| {
+        if let Some(p) = elf_symbol(path, name, bias) { result = p; true } else { false }
+    });
+    result
 }
-#[cfg(target_os = "linux")] pub fn export(module: &[u8], symbol: &[u8]) -> *mut c_void {
-    let Ok(symbol) = CString::new(symbol) else { return std::ptr::null_mut() };
-    if module.is_empty() { return unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr()) }; }
-    let Ok(module) = CString::new(module) else { return std::ptr::null_mut() };
-    unsafe {
-        let handle = dlopen(module.as_ptr(), 6); // RTLD_LAZY | RTLD_NOLOAD
-        if handle.is_null() { return std::ptr::null_mut(); }
-        let result = dlsym(handle, symbol.as_ptr());
-        dlclose(handle);
-        result
-    }
-}
-#[cfg(not(target_os = "linux"))] pub fn base_addr(_: &[u8]) -> *mut c_void { std::ptr::null_mut() }
-#[cfg(not(target_os = "linux"))] pub fn function_by_name(_: &[u8]) -> *mut c_void { std::ptr::null_mut() }
-#[cfg(not(target_os = "linux"))] pub fn export(_: &[u8], _: &[u8]) -> *mut c_void { std::ptr::null_mut() }
 pub fn offset_addr(name: &[u8], offset: u64) -> *mut c_void {
-    let target = target_path(name);
+    let Some(target) = target_path(name) else { return core::ptr::null_mut() };
     if let Some(addr) = crate::proc_maps::exec_vma(&target, offset) { return addr as *mut c_void; }
-    let resolved = if name.is_empty() || path_matches(&target, &target_path(b"")) { b"".as_slice() } else { name };
+    let Some(exe) = target_path(b"") else { return core::ptr::null_mut() };
+    let resolved = if name.is_empty() || path_matches(&target, &exe) { b"".as_slice() } else { name };
     let base = base_addr(resolved) as u64;
-    if base == 0 || offset > u64::MAX - base { return std::ptr::null_mut(); }
-    let address = base + offset;
-    if crate::proc_maps::contains(resolved, address) { address as *mut c_void } else { std::ptr::null_mut() }
+    let Some(address) = base.checked_add(offset).filter(|_| base != 0) else { return core::ptr::null_mut() };
+    if crate::proc_maps::contains(resolved, address) { address as *mut c_void } else { core::ptr::null_mut() }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-
-    #[no_mangle]
-    extern "C" fn bpftime_attach_module_lookup_fixture() {}
-
     #[test]
     fn resolves_loaded_module_base_and_internal_symbol() {
-        let executable = target_path(b"");
-        let mapping = crate::proc_maps::maps().into_iter().find(|m|
-            m.read && m.offset == 0 && path_matches(&m.path, &executable)).unwrap();
-        assert_eq!(base_addr(b"") as u64, mapping.lo);
-        assert_eq!(base_addr(&executable) as u64, mapping.lo);
-        assert_eq!(function_by_name(b"bpftime_attach_module_lookup_fixture"),
-            bpftime_attach_module_lookup_fixture as *mut c_void);
+        let executable = target_path(b"").unwrap();
+        let mut mapping = None;
+        crate::proc_maps::maps(|m| {
+            if m.read && m.offset == 0 && path_matches(&m.path, &executable) { mapping = Some(m.lo); true } else { false }
+        });
+        assert_eq!(Some(base_addr(b"") as u64), mapping);
+        assert_eq!(Some(base_addr(&executable) as u64), mapping);
+        assert_eq!(function_by_name(b"bpftime_attach_module_lookup_fixture"), crate::ffi::bpftime_attach_module_lookup_fixture as *mut c_void);
     }
 }

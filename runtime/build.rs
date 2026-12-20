@@ -26,6 +26,7 @@ fn ctype(t: &str) -> String {
         "c_void" => "void",
         "u8" => "uint8_t",
         "ProbeRead" => "int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)",
+        "Option<TraceOutput>" => "void (*)(const void *, size_t)",
         "PoisonNotify" => "void (*)(size_t, const void *)",
         "u32" => "uint32_t",
         "u64" => "uint64_t",

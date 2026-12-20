@@ -460,7 +460,7 @@ TEST_CASE(
 	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
 
 	// "" names the main program; the link is pending until the next pass.
-	void *base = get_module_base_addr("");
+	void *base = bpftime_attach_rs_get_module_base_addr("");
 	REQUIRE(base != nullptr);
 	create_uprobe_link(
 		PROG_A_FD, "",

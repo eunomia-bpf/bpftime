@@ -7,7 +7,7 @@
 #endif
 #if BPFTIME_HAVE_TRAP_UPROBE_ATTACH
 #include "trap_uprobe_attach_impl.hpp"
-#include "uprobe_attach_utils.hpp"
+#include <bpftime_attach_rs.h>
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
@@ -105,7 +105,7 @@ TEST_CASE("Test probing internal functions with the trap backend")
 	SECTION("Test probing libc functions")
 	{
 		attach::trap::trap_attach_impl man;
-		auto strdup_addr = attach::find_function_addr_by_name("strdup");
+		auto strdup_addr = bpftime_attach_rs_find_function_addr_by_name("strdup");
 		REQUIRE(strdup_addr != nullptr);
 		auto uprobe_prog =
 			create_bpftime_prog("strdup_uprobe", obj.get());

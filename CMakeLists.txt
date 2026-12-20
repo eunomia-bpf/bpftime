@@ -277,6 +277,9 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   endif()
 
   bpftime_add_static_lib_component_command(runtime)
+  bpftime_add_libs_component_command(${RUST_RS_ARCHIVE})
+  bpftime_add_libs_component_command(${ATTACH_RS_ARCHIVE})
+  list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs bpftime_attach_rs_build)
   if(TARGET bpftime_kernel_user_map_impl)
     bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
     # Keep only strong backend definitions in the aggregate; otherwise a

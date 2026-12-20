@@ -2,11 +2,12 @@
 #define _BPFTIME_SYSCALL_TRACE_ATTACH_PRIVATE_DATA_HPP
 #include <attach_private_data.hpp>
 #include <cstdint>
+#include <bpftime_attach_rs.h>
 namespace bpftime
 {
 namespace attach
 {
-enum class syscall_kprobe_abi : uint8_t {
+enum syscall_kprobe_abi : int32_t {
 	syscall_wrapper,
 	do_mmap,
 	do_munmap,
@@ -14,30 +15,23 @@ enum class syscall_kprobe_abi : uint8_t {
 	sys_accept4,
 };
 
-enum class syscall_trace_event : uint8_t {
+enum syscall_trace_event : int32_t {
 	syscall,
 	sched_process_fork,
 	sched_process_exec,
 	sched_process_exit,
 };
 
-// Private data of syscall trace attach
-struct syscall_trace_attach_private_data : public attach_private_data {
+// Parsed fields live in the generated C descriptor; callers invoke the C parser.
+struct syscall_trace_attach_private_data : public attach_private_data, public bpftime_attach_syscall_spec {
+	syscall_trace_attach_private_data() : bpftime_attach_syscall_spec{-1, 1, 0, 0} {}
 	// Kernel trace_entry IDs are 16-bit. Reserve a disjoint positive range
 	// for rootless IDs, decoded before consulting tracefs or callback arrays.
 	static constexpr int32_t synthetic_id_base = 0x40000000;
-	static int32_t synthetic_id_for_event(const std::string_view &event);
 	// Syscall id to be attached. -1 for all syscalls
-	int sys_nr = -1;
 	// True for syscall entry, false for syscall exit
-	bool is_enter = true;
-	syscall_trace_event event = syscall_trace_event::syscall;
 	// Kernel functions such as do_mmap use the normal function-call ABI,
 	// unlike __x64_sys_mmap which receives a nested pt_regs pointer.
-	syscall_kprobe_abi kprobe_abi = syscall_kprobe_abi::syscall_wrapper;
-	// Initializa this private data instance from the string format of
-	// tracepoint id
-	int initialize_from_string(const std::string_view &sv);
 	std::string to_string() const override
 	{
 		if (event == syscall_trace_event::sched_process_fork)

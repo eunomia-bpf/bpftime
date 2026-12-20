@@ -1,5 +1,5 @@
 #include "trap_test_common.hpp"
-#include "uprobe_attach_utils.hpp"
+#include <bpftime_attach_rs.h>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <trap_uprobe_attach_impl.hpp>
@@ -25,7 +25,7 @@ TRAP_TEST_TARGET static uint64_t call_filter_func(uint64_t a, uint64_t b)
 TEST_CASE("Trap backend: filter attach (override return) and revert")
 {
 	trap_attach_impl man;
-	auto func_addr = find_function_addr_by_name("__trap_func_to_filter");
+	auto func_addr = bpftime_attach_rs_find_function_addr_by_name("__trap_func_to_filter");
 	REQUIRE(func_addr != nullptr);
 	const uint64_t a = 0xabce;
 	const uint64_t b = 0x1234;

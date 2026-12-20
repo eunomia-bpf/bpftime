@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include "bpftime_config.hpp"
+#include <bpftime_runtime_rs.h>
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "catch2/catch_test_macros.hpp"
@@ -16,44 +17,18 @@
 #include <string>
 #include <unistd.h>
 
-extern "C" {
-uint64_t bpftime_trace_printk(uint64_t fmt, uint64_t fmt_size, uint64_t p1,
-			      uint64_t p2, uint64_t p3);
-uint64_t bpftime_trace_vprintk(uint64_t fmt, uint64_t fmt_size, uint64_t data,
-			       uint64_t data_len);
-}
+extern "C" uint64_t bpftime_snprintf(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) noexcept;
 
-// Run fn with stdout redirected into a pipe and return what it printed.
-// Keep fn free of Catch2 assertions: success reporters (-s/--success) would
-// otherwise write into the captured pipe.
-template <typename F> static std::string capture_stdout(F &&fn)
+static std::string trace_output;
+template <typename F> static std::string capture_trace(F &&fn)
 {
-	int saved_stdout = dup(STDOUT_FILENO);
-	REQUIRE(saved_stdout >= 0);
-	// Flush buffered framework output so it cannot leak into the capture.
-	fflush(stdout);
-	int pipefd[2];
-	REQUIRE(pipe(pipefd) == 0);
-	int redirect_rc = dup2(pipefd[1], STDOUT_FILENO);
-	close(pipefd[1]);
-	if (redirect_rc >= 0) {
-		fn();
-		fflush(stdout);
-	}
-	int restore_rc = dup2(saved_stdout, STDOUT_FILENO);
-	close(saved_stdout);
-
-	char buf[256] = {};
-	size_t off = 0;
-	ssize_t n;
-	while (off < sizeof(buf) - 1 &&
-	       (n = read(pipefd[0], buf + off, sizeof(buf) - 1 - off)) > 0)
-		off += static_cast<size_t>(n);
-	close(pipefd[0]);
-
-	REQUIRE(redirect_rc >= 0);
-	REQUIRE(restore_rc >= 0);
-	return std::string(buf, off);
+    trace_output.clear();
+    bpftime_rs_set_trace_output(+[](const void *text, size_t len) {
+        trace_output.append(static_cast<const char *>(text), len);
+    });
+    fn();
+    bpftime_rs_set_trace_output(nullptr);
+    return trace_output;
 }
 
 // bpf_trace_printk is dispatched by the eBPF VMs as a fixed five-register
@@ -65,7 +40,7 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 {
 	static constexpr const char fmt[] = "p1=%llu p2=%llu p3=%llu\n";
 	uint64_t helper_rc = 0;
-	auto out = capture_stdout([&] {
+	auto out = capture_trace([&] {
 		helper_rc = bpftime_trace_printk(
 			reinterpret_cast<uint64_t>(fmt), sizeof(fmt),
 			1122334455, 2233445566, 3344556677);
@@ -113,7 +88,7 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 		REQUIRE(prog.bpftime_prog_load(false) == 0);
 		uint64_t ret = 0, ctx = 0;
 		int exec_rc = -1;
-		auto out = capture_stdout([&] {
+		auto out = capture_trace([&] {
 			exec_rc = prog.bpftime_prog_exec(&ctx, sizeof(ctx),
 							 &ret);
 		});
@@ -152,9 +127,7 @@ TEST_CASE("bpf_trace_vprintk prints an argument array",
 #include <ebpf_inst.h>
 #include <iterator>
 
-extern "C" uint64_t bpftime_snprintf(uint64_t str, uint64_t str_size,
-				     uint64_t fmt, uint64_t data,
-				     uint64_t data_len);
+
 
 // bpf_snprintf (helper 165) formats into a caller buffer; programs calling it
 // used to be rejected at load time (#1244).
@@ -225,4 +198,15 @@ TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
 		REQUIRE(call(small, 8, "%*d", args, 16) == -EINVAL);
 		REQUIRE(call(small, 8, "%pK", args, 8) == -EINVAL);
 	}
+}
+
+TEST_CASE("Trace output defaults to silence and bounds each record", "[helpers][trace_printk]")
+{
+    const char fmt[] = "%1024d";
+    const uint64_t arg = 7;
+    const auto out = capture_trace([&] { bpftime_trace_vprintk((uint64_t)fmt, sizeof(fmt), (uint64_t)&arg, sizeof(arg)); });
+    REQUIRE(out.size() == 511);
+    trace_output.clear();
+    bpftime_trace_printk((uint64_t)"silent", 7, 0, 0, 0);
+    REQUIRE(trace_output.empty());
 }

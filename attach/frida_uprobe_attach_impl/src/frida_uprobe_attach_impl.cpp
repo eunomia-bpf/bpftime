@@ -251,5 +251,5 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 {
 	// Linux uses the Frida-free dl_iterate_phdr()/maps lookup, Darwin the
 	// gum/dyld definition from frida_attach_utils.cpp.
-	return bpftime::attach::is_module_mapped(module_name);
+	return bpftime_attach_rs_is_module_mapped(module_name);
 }

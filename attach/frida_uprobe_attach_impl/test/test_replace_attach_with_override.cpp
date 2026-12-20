@@ -25,7 +25,7 @@ TEST_CASE("Test attaching replace programs and revert")
 {
 	frida_attach_impl man;
 	auto func_addr =
-		find_function_addr_by_name("__bpftime_func_to_replace");
+		bpftime_attach_rs_find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
 	const uint64_t a = 0xabce;
 	const uint64_t b = 0x1234;
@@ -58,7 +58,7 @@ TEST_CASE("Override handler restores the thread return callback on exit")
 {
 	frida_attach_impl man;
 	auto func_addr =
-		find_function_addr_by_name("__bpftime_func_to_replace");
+		bpftime_attach_rs_find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
 	curr_thread_override_return_callback.reset();
 	int id = man.create_uprobe_override_at(
@@ -78,7 +78,7 @@ TEST_CASE("Override return stays per-thread under concurrent hooks")
 {
 	frida_attach_impl man;
 	auto func_addr =
-		find_function_addr_by_name("__bpftime_func_to_replace");
+		bpftime_attach_rs_find_function_addr_by_name("__bpftime_func_to_replace");
 	REQUIRE(func_addr != nullptr);
 	REQUIRE(man.create_uprobe_override_at(
 			func_addr, [](const bpftime::pt_regs &regs) {

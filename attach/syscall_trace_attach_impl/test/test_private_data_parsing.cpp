@@ -16,8 +16,9 @@ TEST_CASE("Test resolving private data")
 	{
 		for (auto &[k, v] : tp_table) {
 			if (v == GLOBAL_SYS_ENTER_NAME) {
-				REQUIRE(data.initialize_from_string(
-						std::to_string(k)) == 0);
+				REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+						std::to_string(k)).data()), std::string_view(
+						std::to_string(k)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 				set = true;
 				break;
 			}
@@ -30,8 +31,9 @@ TEST_CASE("Test resolving private data")
 	{
 		for (auto &[k, v] : tp_table) {
 			if (v == GLOBAL_SYS_EXIT_NAME) {
-				REQUIRE(data.initialize_from_string(
-						std::to_string(k)) == 0);
+				REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+						std::to_string(k)).data()), std::string_view(
+						std::to_string(k)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 				set = true;
 				break;
 			}
@@ -48,8 +50,9 @@ TEST_CASE("Test resolving private data")
 
 		for (auto &[k, v] : tp_table) {
 			if (v == "sys_enter_fork") {
-				REQUIRE(data.initialize_from_string(
-						std::to_string(k)) == 0);
+				REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+						std::to_string(k)).data()), std::string_view(
+						std::to_string(k)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 				set = true;
 				break;
 			}
@@ -73,8 +76,9 @@ TEST_CASE("Test resolving private data")
 			for (const auto &[id, mapped_name] : tp_table) {
 				if (mapped_name != name)
 					continue;
-				REQUIRE(data.initialize_from_string(
-						std::to_string(id)) == 0);
+				REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+						std::to_string(id)).data()), std::string_view(
+						std::to_string(id)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 				set = true;
 				break;
 			}
@@ -88,7 +92,7 @@ TEST_CASE("Test resolving private data")
 		auto &sys_name_to_nr =
 			std::get<0>(get_global_syscall_id_table());
 		REQUIRE(sys_name_to_nr.contains("mmap"));
-		REQUIRE(data.initialize_from_string("do_mmap") == 0);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("do_mmap").data()), std::string_view("do_mmap").size(), bpftime_attach_lookup_syscall, &data) == 0);
 		REQUIRE(data.sys_nr == sys_name_to_nr.at("mmap"));
 		REQUIRE(data.kprobe_abi == syscall_kprobe_abi::do_mmap);
 	}
@@ -97,7 +101,7 @@ TEST_CASE("Test resolving private data")
 		auto &sys_name_to_nr =
 			std::get<0>(get_global_syscall_id_table());
 		REQUIRE(sys_name_to_nr.contains("munmap"));
-		REQUIRE(data.initialize_from_string("do_munmap") == 0);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("do_munmap").data()), std::string_view("do_munmap").size(), bpftime_attach_lookup_syscall, &data) == 0);
 		REQUIRE(data.sys_nr == sys_name_to_nr.at("munmap"));
 		REQUIRE(data.kprobe_abi == syscall_kprobe_abi::do_munmap);
 	}
@@ -106,7 +110,7 @@ TEST_CASE("Test resolving private data")
 TEST_CASE("Invalid syscall trace private data returns an error")
 {
 	syscall_trace_attach_private_data data;
-	REQUIRE(data.initialize_from_string("") == -EINVAL);
-	REQUIRE(data.initialize_from_string("not-a-tracepoint") == -EINVAL);
-	REQUIRE(data.initialize_from_string("123suffix") == -EINVAL);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("").data()), std::string_view("").size(), bpftime_attach_lookup_syscall, &data) == -EINVAL);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("not-a-tracepoint").data()), std::string_view("not-a-tracepoint").size(), bpftime_attach_lookup_syscall, &data) == -EINVAL);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("123suffix").data()), std::string_view("123suffix").size(), bpftime_attach_lookup_syscall, &data) == -EINVAL);
 }

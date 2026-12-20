@@ -12,7 +12,6 @@ add_library(
     bpftime_syscall_trace_attach_impl STATIC
     src/syscall_trace_attach_impl.cpp
     src/syscall_table.cpp
-    src/syscall_trace_attach_private_data.cpp
 )
 
 add_dependencies(bpftime_syscall_trace_attach_impl bpftime_base_attach_impl spdlog::spdlog bpftime_syscall_trace_syscall_id_table)

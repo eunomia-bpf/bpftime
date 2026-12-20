@@ -6,7 +6,7 @@
 #include "trap_uprobe_attach_impl.hpp"
 #include "trap_arch.hpp"
 #include <uprobe_attach_private_data.hpp>
-#include <uprobe_attach_utils.hpp>
+#include <bpftime_attach_rs.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>

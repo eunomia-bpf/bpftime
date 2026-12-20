@@ -160,3 +160,23 @@ syscall_tracepoint_table create_syscall_tracepoint_id_table()
 }
 } // namespace attach
 } // namespace bpftime
+
+#include <bpftime_attach_rs.h>
+#include <cstring>
+extern "C" int32_t bpftime_attach_lookup_syscall(int32_t op, int32_t id, const uint8_t *text, char *out, size_t cap) noexcept
+{
+	using namespace bpftime::attach;
+	const auto &ids = get_global_syscall_id_table();
+	if (op == 0) {
+		for (const auto &[name, nr] : ids.first)
+			if (name == reinterpret_cast<const char *>(text)) return nr;
+		return -1;
+	}
+	if (op == 2) return ids.second.contains(id);
+	auto it = get_global_syscall_tracepoint_name_table().find(id);
+	if (it == get_global_syscall_tracepoint_name_table().end()) return 0;
+	if (!out) return static_cast<int32_t>(it->second.size() + 1);
+	if (it->second.size() + 1 > cap) return 0;
+	std::memcpy(out, it->second.c_str(), it->second.size() + 1);
+	return 1;
+}

@@ -402,8 +402,8 @@ int syscall_trace_attach_impl::create_attach_with_ebpf_callback(
 			.sys_nr = priv_data->sys_nr,
 			.is_enter = is_enter,
 			.attach_type = attach_type,
-			.kprobe_abi = priv_data->kprobe_abi,
-			.event = priv_data->event });
+			.kprobe_abi = static_cast<syscall_kprobe_abi>(priv_data->kprobe_abi),
+			.event = static_cast<syscall_trace_event>(priv_data->event) });
 	auto raw_ptr = ent_ptr.get();
 	int id = allocate_id();
 	attach_entries[id] = std::move(ent_ptr);

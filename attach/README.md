@@ -232,3 +232,28 @@ Do not add a new shared object under `attach/` without explicit user approval.
 
 See the rootless dependency boundary section of
 `syscall-server/README.md` for the full rule and gates.
+
+### Setup comparison for the Rust C boundary
+
+`benchmark/attach_setup.cpp` compares merge-base `68edd4e` headers with the
+current archive in one executable, checking that both resolve the same internal
+symbol. Intel Core Ultra 9 285K, 24 cores, Linux x86_64, release build, nine
+alternating pairs: 2,000 module-offset lookups and 200 internal-symbol lookups
+per sample. Median microseconds per lookup (min–max):
+
+| Setup operation | Base | Rust C boundary |
+| --- | --- | --- |
+| Module offset | 86.483 (86.249–90.992) | 34.899 (34.736–35.016) |
+| Internal ELF symbol | 11.133 (11.014–11.398) | 25.599 (25.370–25.863) |
+
+The symbol fallback regresses by 14.467 microseconds; no hot-path speedup is
+claimed. These measure warm setup lookups, not end-to-end attachment latency.
+Reproduce after a release build (system spdlog/fmt headers and library):
+
+```sh
+benchdir=$(mktemp -d)
+git show 68edd4e:attach/base_attach_impl/proc_maps_utils.hpp > "$benchdir/proc_maps_utils.hpp"
+git show 68edd4e:attach/base_attach_impl/uprobe_attach_utils.hpp > "$benchdir/uprobe_attach_utils.hpp"
+c++ -std=c++20 -O3 -DNDEBUG -DSPDLOG_NO_EXCEPTIONS -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_OFF -DSPDLOG_FMT_EXTERNAL -I"$benchdir" -Ibuild/attach/generated benchmark/attach_setup.cpp build/attach/rust-target/release/libbpftime_attach_rs.a -ldl -lfmt -o "$benchdir/bench"
+"$benchdir/bench" # CSV: repetition,current(0=base/1=current),operation(0=offset/1=symbol),ns
+```

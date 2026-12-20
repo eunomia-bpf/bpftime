@@ -26,7 +26,7 @@ TEST_CASE("Test attaching filter programs and revert")
 {
 	frida_attach_impl man;
 	auto func_addr =
-		find_function_addr_by_name("__bpftime_func_to_filter");
+		bpftime_attach_rs_find_function_addr_by_name("__bpftime_func_to_filter");
 	REQUIRE(func_addr != nullptr);
 	const uint64_t a = 0xabce;
 	const uint64_t b = 0x1234;

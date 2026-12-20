@@ -46,7 +46,7 @@ TEST_CASE("do_mmap kprobe receives kernel function arguments")
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_dummy_syscall);
 	syscall_trace_attach_private_data data;
-	REQUIRE(data.initialize_from_string("do_mmap") == 0);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("do_mmap").data()), std::string_view("do_mmap").size(), bpftime_attach_lookup_syscall, &data) == 0);
 	test_pt_regs observed = {};
 	REQUIRE(attacher.create_attach_with_ebpf_callback(
 			[&](const void *p, size_t size, uint64_t *) -> int {
@@ -74,7 +74,7 @@ TEST_CASE("__sys_connect probes receive direct function arguments")
 	using bpftime::pt_regs;
 	auto &syscalls = std::get<0>(get_global_syscall_id_table());
 	syscall_trace_attach_private_data data;
-	REQUIRE(data.initialize_from_string("__sys_connect") == 0);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("__sys_connect").data()), std::string_view("__sys_connect").size(), bpftime_attach_lookup_syscall, &data) == 0);
 	REQUIRE(data.sys_nr == syscalls.at("connect"));
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
@@ -113,8 +113,9 @@ TEST_CASE("Test syscall dispatch - global")
 
 	for (auto &[k, v] : tp_table) {
 		if (v == GLOBAL_SYS_ENTER_NAME) {
-			REQUIRE(data.initialize_from_string(
-					std::to_string(k)) == 0);
+			REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+					std::to_string(k)).data()), std::string_view(
+					std::to_string(k)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 			set = true;
 			break;
 		}
@@ -157,30 +158,28 @@ TEST_CASE("Test syscall dispatch - multiple")
 
 	for (auto &[k, v] : tp_table) {
 		if (v == GLOBAL_SYS_ENTER_NAME) {
-			REQUIRE(data_global_enter.initialize_from_string(
-					std::to_string(k)) == 0);
+			REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(
+					std::to_string(k)).data()), std::string_view(
+					std::to_string(k)).size(), bpftime_attach_lookup_syscall, &data_global_enter) == 0);
 			REQUIRE(data_global_enter.is_enter == true);
 			REQUIRE(data_global_enter.sys_nr == -1);
 			set_cnt++;
 		} else if (v == "sys_enter_read") {
-			REQUIRE(data_read_enter.initialize_from_string(
-					std::to_string(k)) == 0);
+			REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::to_string(k).data()), std::to_string(k).size(), bpftime_attach_lookup_syscall, &data_read_enter) == 0);
 			REQUIRE(data_read_enter.is_enter == true);
 			REQUIRE(data_read_enter.sys_nr ==
 				sys_name_to_nr.at("read"));
 			set_cnt++;
 
 		} else if (v == "sys_enter_write") {
-			REQUIRE(data_write_enter.initialize_from_string(
-					std::to_string(k)) == 0);
+			REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::to_string(k).data()), std::to_string(k).size(), bpftime_attach_lookup_syscall, &data_write_enter) == 0);
 
 			REQUIRE(data_write_enter.is_enter == true);
 			REQUIRE(data_write_enter.sys_nr ==
 				sys_name_to_nr.at("write"));
 			set_cnt++;
 		} else if (v == "sys_exit_read") {
-			REQUIRE(data_read_exit.initialize_from_string(
-					std::to_string(k)) == 0);
+			REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::to_string(k).data()), std::to_string(k).size(), bpftime_attach_lookup_syscall, &data_read_exit) == 0);
 
 			REQUIRE(data_read_exit.is_enter == false);
 			REQUIRE(data_read_exit.sys_nr ==
@@ -307,7 +306,7 @@ TEST_CASE("Scheduler lifecycle tracepoints are dispatched")
 		syscall_trace_attach_private_data data;
 		int id = tracepoint_id(name);
 		REQUIRE(id >= 0);
-		REQUIRE(data.initialize_from_string(std::to_string(id)) == 0);
+		REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view(std::to_string(id)).data()), std::string_view(std::to_string(id)).size(), bpftime_attach_lookup_syscall, &data) == 0);
 		return data;
 	};
 
@@ -482,7 +481,7 @@ TEST_CASE("__sys_accept4 probes cover accept and accept4 with direct arguments")
 	syscall_trace_attach_impl attacher;
 	attacher.set_original_syscall_function(_bpftime_counting_syscall);
 	syscall_trace_attach_private_data data;
-	REQUIRE(data.initialize_from_string("__sys_accept4") == 0);
+	REQUIRE(bpftime_attach_rs_parse_syscall(reinterpret_cast<const uint8_t *>(std::string_view("__sys_accept4").data()), std::string_view("__sys_accept4").size(), bpftime_attach_lookup_syscall, &data) == 0);
 	bpftime::pt_regs observed = {};
 	int enters = 0, exits = 0;
 	int64_t observed_ret = 0;

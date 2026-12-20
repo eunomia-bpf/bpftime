@@ -117,6 +117,7 @@ if(RUST_RS_TARGET_TRIPLE)
 else()
   set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
 endif()
+set(RUST_RS_ARCHIVE ${RUST_RS_ARCHIVE} PARENT_SCOPE)
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
 file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
 add_custom_command(

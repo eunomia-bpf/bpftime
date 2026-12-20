@@ -3,7 +3,7 @@
 // Module and symbol resolution lives in the Frida-free shared header. On
 // Darwin the frida backend supplies its own gum-based definitions of the same
 // functions from frida_attach_utils.cpp.
-#include <uprobe_attach_utils.hpp>
+#include <bpftime_attach_rs.h>
 namespace bpftime
 {
 namespace attach
