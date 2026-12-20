@@ -2,6 +2,7 @@
 #define _BPF_ATTACH_CTX
 
 #include "base_attach_impl.hpp"
+#include "bpftime_attach_ops.h"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
 #include "handler/link_handler.hpp"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <mutex>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -52,7 +54,31 @@ class bpf_attach_ctx {
 	using PrivateData = std::unique_ptr<attach::attach_private_data>;
 	using private_data_factory =
 		std::function<PrivateData(const std::string_view &, int &)>;
-	using Links = std::map<int, std::pair<int, Impl *>>;
+	struct Backend {
+		bpftime_attach_ops ops{};
+		void *self = nullptr;
+		// Present only for legacy C++ registrations.
+		std::unique_ptr<Impl> impl;
+		private_data_factory factory;
+		~Backend()
+		{
+			if (ops.destroy)
+				ops.destroy(self);
+		}
+	};
+	struct Event {
+		std::unique_ptr<void, void (*)(void *)> data;
+		Backend *backend;
+		int type;
+	};
+	struct Link {
+		int id;
+		Backend *backend;
+		bpftime_prog *prog;
+		std::optional<uint64_t> cookie;
+		static int run(void *, void *, size_t, uint64_t *);
+	};
+	using Links = std::map<int, Link>;
 
     public:
 	bpf_attach_ctx();
@@ -84,14 +110,14 @@ class bpf_attach_ctx {
 	// Clear all instantiated state (programs/perf events/link bookkeeping).
 	// Attach implementations stay registered, so the context can be reused
 	// for a new tracing session without destroying the whole object.
-	void reset_instantiated_state();
-	std::optional<Impl *> get_attach_impl_by_attach_type(int attach_type)
+	void reset_instantiated_state()
 	{
-		auto it = attach_impls.find(attach_type);
-		if (it == attach_impls.end())
-			return {};
-		return it->second.first;
+		(void)destroy_all();
 	}
+	std::optional<Impl *> get_attach_impl_by_attach_type(int type);
+	int register_ops(std::span<const int> types,
+			 const bpftime_attach_ops &ops, void *self);
+	int destroy_all();
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
 	// The GPU helper mailbox of this context (used by tests), or null.
@@ -104,7 +130,7 @@ class bpf_attach_ctx {
 	std::uint64_t last_epoch_seq_seen = 0;
 	int detach(Links::iterator link);
 	int destroy_all_attach_links_unlocked();
-	void reset_instantiated_state_unlocked();
+	int reset_instantiated_state_unlocked();
 
 	// Opaque per-process GPU attach state (mailbox and watcher thread)
 	// owned by the GPU attach backend under attach/nv_attach_impl.
@@ -113,11 +139,14 @@ class bpf_attach_ctx {
 	std::map<int, bpftime_helper_info> helpers;
 	// Indexed by handler id. Links retain the backend-specific attach id.
 	std::map<int, std::unique_ptr<bpftime_prog>> programs;
+	// Registrations outlive parsed events. Each event keeps its original
+	// backend even if a type is subsequently registered again.
+	std::vector<std::unique_ptr<Backend>> attach_impl_holders;
+	std::map<int, Backend *> attach_impls;
+	std::map<int, Event> events;
 	Links links;
-	std::map<int, std::pair<PrivateData, int>> events;
-	// Several attach types can share a backend.
-	std::map<int, std::pair<Impl *, private_data_factory>> attach_impls;
-	std::vector<std::unique_ptr<Impl>> attach_impl_holders;
+	Backend &add_backend(std::span<const int> types);
+	Backend *backend_for(int type) const;
 
 	bool instantiated(int id) const noexcept
 	{

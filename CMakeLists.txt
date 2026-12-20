@@ -210,7 +210,6 @@ add_subdirectory(vm)
 add_subdirectory(attach)
 
 add_subdirectory(runtime)
-target_link_libraries(runtime PUBLIC bpftime_base_attach_impl)
 
 # The GPU map and CUDA attach sources live under attach/nv_attach_impl.
 # Linking that backend pulls in its CUDA includes/libraries transitively and,
