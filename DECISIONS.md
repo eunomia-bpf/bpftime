@@ -15,6 +15,22 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: try a mostly safe runtime while preserving functionality**.
+
+  > runtime 是不是也要做到基本上没有 unsafe
+  >
+  > 对，继续做
+  >
+  > 你先试试
+  >
+  > 功能必须完全一致
+  >
+  > 减少 unsafe
+  >
+  > 重点是整体代码量减少
+
+  The shared-memory view experiment isolates raw mapped-memory access from map algorithms. Existing C signatures, shared layouts, publication order and error results remain the compatibility contract; performance and line count must be measured before claiming the experiment meets its target.
+
 - **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
 
   > 立刻马上删掉 cpp runtime里面的东西
@@ -1185,15 +1201,3 @@ the maintainer verbatim; changing a decision means adding a new entry.
 - **2026-11-25: every pull request carries a benchmark and a performance impact analysis** (#934).
 
   > 以后要求规定一下 bpftime 所有都要带 benchmark 和性能影响分析? 是不是在 PR template 里面说?
-
-- **2026-12-20: try a mostly safe runtime while preserving functionality**.
-
-  > runtime 是不是也要做到基本上没有 unsafe
-  >
-  > 对，继续做
-  >
-  > 你先试试
-  >
-  > 功能必须完全一致
-
-  The shared-memory view experiment isolates raw mapped-memory access from map algorithms. Existing C signatures, shared layouts, publication order and error results remain the compatibility contract; performance and line count must be measured before claiming the experiment meets its target.
