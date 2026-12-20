@@ -17,14 +17,19 @@
 #include <bpftime_runtime_rs.h>
 #include "spdlog/spdlog.h"
 #include <cerrno>
-#include <bpf_map/userspace/array_map.hpp>
-#include <bpf_map/userspace/fix_hash_map.hpp>
-#include <bpf_map/userspace/ringbuf_map.hpp>
+#include <platform_utils.hpp>
+#include <cstring>
 #include <unistd.h>
+
+#if defined(__linux__) && !defined(__x86_64__) && !defined(__aarch64__)
+extern "C" long bpftime_raw_bpf_syscall(long, void *, unsigned long);
+static constexpr auto native_bpf_syscall = bpftime_raw_bpf_syscall;
+#else
+static constexpr auto native_bpf_syscall = nullptr;
+#endif
 
 namespace bpftime
 {
-using boost::interprocess::managed_shared_memory;
 
 namespace {
 #if defined(__GNUC__) || defined(__clang__)
@@ -63,20 +68,6 @@ static inline bool is_map_in_map_type(bpf_map_type type) noexcept
 	       type == bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS;
 }
 
-static inline int percpu_ncpu(bpf_map_type type, void *ptr)
-{
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY)
-		return static_cast<array_map_impl *>(ptr)->getncpu();
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)
-		return static_cast<hash_map_impl *>(ptr)->getncpu();
-	return static_cast<lru_hash_map_impl *>(ptr)->getncpu();
-}
-
-template <typename T>
-constexpr bool is_hash_family_v =
-	std::is_same_v<T, hash_map_impl> ||
-	std::is_same_v<T, lru_hash_map_impl>;
-
 // Built-in map operations synchronize in the backend or on shared storage.
 // The handler lock is used by the GPU backend only.
 template <typename Fn, typename Fallback>
@@ -86,6 +77,9 @@ visit_map_impl(bpf_map_type type, void *ptr, Fn &&fn, Fallback &&on_default)
 	switch (type) {
 	case bpf_map_type::BPF_MAP_TYPE_HASH:
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
 		return fn(static_cast<hash_map_impl *>(ptr));
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
 		[[likely]] return fn(static_cast<array_map_impl *>(ptr));
@@ -101,11 +95,6 @@ visit_map_impl(bpf_map_type type, void *ptr, Fn &&fn, Fallback &&on_default)
 		return fn(static_cast<queue_stack_map_data *>(ptr));
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
 		return fn(static_cast<bloom_filter_map_data *>(ptr));
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
-	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
-		return fn(static_cast<lru_hash_map_impl *>(ptr));
-	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
-		return fn(static_cast<hash_map_of_maps_impl *>(ptr));
 	default:
 		return on_default();
 	}
@@ -238,6 +227,198 @@ bool is_kernel_user_map_type(bpf_map_type t) noexcept
 }
 } // namespace
 
+ringbuf_map_impl::ringbuf_map_impl(uint32_t entries, managed_shared_memory &mem)
+	: max_ent(entries), owner(mem.get_segment_manager())
+{
+	// Two position pages followed by the ring and its wrap area.
+	const size_t page = getpagesize();
+	const size_t bytes = 2 * (page + entries);
+	auto *base = static_cast<uint8_t *>(owner->allocate(bytes));
+	std::memset(base, 0, bytes);
+	consumer_pos = reinterpret_cast<uint64_t *>(base);
+	producer_pos = reinterpret_cast<uint64_t *>(base + page);
+	data = base + 2 * page;
+}
+
+array_map_impl::array_map_impl(managed_shared_memory &mem, array_map_kind k,
+			       uint32_t size, uint32_t entries, uint32_t cpus,
+			       uint32_t slot_count)
+	: owner(mem.get_segment_manager()), kind(k), value_size(size),
+	  max_entries(entries), ncpu(cpus), slots(std::max(cpus, slot_count))
+{
+	size_t bytes;
+	const size_t width =
+		k == array_map_kind::PER_CPU ?
+			size_t(slots) * ((size_t(size) + 7) & ~size_t(7)) :
+			size;
+	if (__builtin_mul_overflow(width, size_t(entries), &bytes))
+		return;
+	data = static_cast<uint8_t *>(owner->allocate(bytes));
+	const bool fd = k == array_map_kind::PERF_EVENT ||
+			k == array_map_kind::PROG_ARRAY;
+	std::memset(data.get(), fd ? -1 : 0, bytes);
+}
+
+void *array_map_impl::elem_lookup(const void *key, int *err, bool from_syscall)
+{
+	if (kind == array_map_kind::PLAIN)
+		return bpftime_runtime_rs_array_lookup(data.get(), value_size,
+						       max_entries, key);
+	if (from_syscall && (kind == array_map_kind::PER_CPU ||
+			     kind == array_map_kind::MAP_OF_MAPS)) {
+		void *p = bpftime_runtime_rs_array_elem_lookup_userspace(
+			data.get(), uint32_t(kind), value_size, max_entries,
+			ncpu, slots, key);
+		if (!p || kind == array_map_kind::PER_CPU)
+			return p;
+		tl_map_in_map_fd_snapshot = __atomic_load_n(
+			static_cast<int *>(p), __ATOMIC_RELAXED);
+		return &tl_map_in_map_fd_snapshot;
+	}
+	thread_local int32_t fd;
+	return bpftime_runtime_rs_array_elem_lookup(
+		data.get(), uint32_t(kind), value_size, max_entries, ncpu,
+		slots, key,
+		kind == array_map_kind::PER_CPU ? my_sched_getcpu() : 0,
+		kind == array_map_kind::PROG_ARRAY ? &fd : nullptr, err,
+		bpftime_is_prog_fd, native_bpf_syscall);
+}
+
+long array_map_impl::elem_update(const void *key, const void *value,
+				 uint64_t flags, bool from_syscall)
+{
+	if (kind == array_map_kind::PLAIN)
+		return bpftime_runtime_rs_array_update(
+			data.get(), value_size, max_entries, key, value, flags);
+	if (kind == array_map_kind::PER_CPU) {
+		const size_t stride = (size_t(value_size) + 7) & ~size_t(7);
+		if (from_syscall)
+			return bpftime_runtime_rs_percpu_update_userspace(
+				data.get(), stride, max_entries, slots, ncpu,
+				key, value, flags);
+		return bpftime_runtime_rs_percpu_update(
+			data.get(), stride, max_entries, slots, key, value,
+			value_size, flags, my_sched_getcpu());
+	}
+	return bpftime_runtime_rs_array_elem_update(
+		data.get(), uint32_t(kind), value_size, max_entries, ncpu,
+		slots, key, value, flags, 0, bpftime_is_prog_fd,
+		bpftime_bump_async_prog_array_gen, native_bpf_syscall);
+}
+
+long array_map_impl::elem_delete(const void *key)
+{
+	return bpftime_runtime_rs_array_elem_delete(
+		data.get(), uint32_t(kind), value_size, max_entries, ncpu,
+		slots, key, bpftime_bump_async_prog_array_gen);
+}
+
+hash_map_impl::hash_map_impl(managed_shared_memory &mem, uint32_t entries,
+			     uint32_t key, uint32_t size, bool use_lru,
+			     uint32_t cpus, uint32_t slot_count)
+	: owner(mem.get_segment_manager()), key_size(key), value_size(size),
+	  ncpu(cpus), slots(std::max(cpus, slot_count)),
+	  stripe_mask((bpftime_rs_hash_next_pow2(entries) - 1) & (stripes - 1)),
+	  lru(use_lru)
+{
+	const size_t width = slots ? size_t(slots) * stride() : size;
+	const size_t bytes =
+		bpftime_rs_hash_required_size(entries, key, width, lru);
+	if (!bytes)
+		return;
+	data = static_cast<uint8_t *>(owner->allocate(bytes));
+	bpftime_rs_hash_init(data.get(), bytes, entries, key, width, lru);
+}
+
+void *hash_map_impl::elem_lookup(const void *key, int *err, bool from_syscall)
+{
+	if (!slots || from_syscall)
+		return bpftime_rs_hash_lookup_ptr(data.get(), key, nullptr,
+						  !slots && lru);
+	const int cpu = my_sched_getcpu();
+	const bool invalid = cpu < 0 || uint32_t(cpu) >= slots;
+	if (key && !invalid) {
+		if (void *p = bpftime_rs_hash_lookup_ptr(data.get(), key,
+							 nullptr, 1))
+			return static_cast<uint8_t *>(p) +
+			       size_t(cpu) * stride();
+	}
+	if (err)
+		*err = key && invalid ? -EINVAL : -ENOENT;
+	return nullptr;
+}
+
+long hash_map_impl::elem_update(const void *key, const void *value,
+				uint64_t flags, bool from_syscall)
+{
+	size_t offset = 0, bytes = value_size;
+	if (slots)
+		flags = uint32_t(flags);
+	if (flags > BPF_EXIST)
+		return -EINVAL;
+	if (slots) {
+		if (from_syscall) {
+			bytes = size_t(ncpu) * stride();
+		} else {
+			const int cpu = my_sched_getcpu();
+			if (cpu < 0 || uint32_t(cpu) >= slots)
+				return -EINVAL;
+			offset = size_t(cpu) * stride();
+		}
+	}
+	auto *base = data.get();
+	auto &lock = locks[bpftime_rs_hash_hash(key, key_size) & stripe_mask];
+	for (unsigned attempt = 0;; ++attempt) {
+		long rc = with_robust_shm_lock(
+			true, from_syscall, lock,
+			[&]() -> long {
+				return bpftime_rs_hash_upsert(base, key,
+							      value, flags,
+							      offset, bytes);
+			},
+			"bpftime_hash_map");
+		if (!lru || rc != -E2BIG)
+			return rc;
+		if (!from_syscall && attempt == 3)
+			return -ENOMEM;
+		// Release the insertion stripe before taking the victim stripe.
+		uint32_t victim[4]{};
+		rc = bpftime_rs_hash_evict_prepare(base, victim);
+		if (!rc)
+			rc = with_robust_shm_lock(
+				true, from_syscall, locks[victim[0]],
+				[&]() -> long {
+					return bpftime_rs_hash_evict_commit(
+						base, victim[1],
+						victim[2], victim[3]);
+				},
+				"bpftime_hash_map_lru");
+		if (rc < 0 && rc != -EAGAIN)
+			return rc;
+	}
+}
+
+long hash_map_impl::elem_delete(const void *key, bool from_syscall, void *out)
+{
+	auto &lock = locks[bpftime_rs_hash_hash(key, key_size) & stripe_mask];
+	return with_robust_shm_lock(
+		true, from_syscall, lock,
+		[&]() -> long {
+			// Never copy private vCPU slots to userspace.
+			return bpftime_rs_hash_erase(
+				data.get(), key, out,
+				out ? size_t(ncpu) * stride() : 0);
+		},
+		"bpftime_hash_map");
+}
+
+int hash_map_impl::map_get_next_key(const void *key, void *next_key)
+{
+	uint8_t scratch[256];
+	return bpftime_rs_hash_get_next_key(data.get(), key, next_key, scratch,
+					    sizeof(scratch));
+}
+
 uint32_t bpf_map_handler::get_value_size() const
 {
 	return value_size;
@@ -248,8 +429,11 @@ uint32_t bpf_map_handler::get_userspace_value_size() const
 	auto result = value_size;
 	if (is_percpu_map_type(type)) {
 		// Syscall layout: per-CPU value rounded up to 8 bytes.
+		auto *ptr = map_impl_ptr.get();
 		result = ((value_size + 7U) & ~7U) *
-			 percpu_ncpu(type, map_impl_ptr.get());
+			 (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY ?
+				  static_cast<array_map_impl *>(ptr)->ncpu :
+				  static_cast<hash_map_impl *>(ptr)->ncpu);
 	}
 	if (type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
 	    type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
@@ -293,9 +477,29 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			*err_out = -EPERM;
 		return nullptr;
 	}
+	if (type == bpf_map_type::BPF_MAP_TYPE_HASH ||
+	    type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH) {
+		auto *map = static_cast<hash_map_impl *>(map_impl_ptr.get());
+		return bpftime_rs_hash_lookup_ptr(
+			map->data.get(), key, nullptr,
+			type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH);
+	}
 	if (is_kernel_user_map_type(type))
 		return bpftime_kernel_user_map_lookup((int)type,
 						     map_impl_ptr.get(), key);
+	if (type == bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS) {
+		// Copy under the slot generation check. A zero id is empty.
+		auto *map = static_cast<hash_map_impl *>(map_impl_ptr.get());
+		int inner;
+		if (!bpftime_rs_hash_lookup_ptr(map->data.get(), key, &inner,
+						0) ||
+		    !inner)
+			return nullptr;
+		if (!from_syscall)
+			return reinterpret_cast<void *>(uintptr_t(inner));
+		tl_map_in_map_fd_snapshot = inner;
+		return &tl_map_in_map_fd_snapshot;
+	}
 	// LPM lookups stay lock-free; account a Rust-side retry exhaustion as
 	// a trylock skip, exactly like the previous implementation.
 	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
@@ -337,28 +541,8 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 					&h,
 					*static_cast<const uint32_t *>(key));
 			} else {
-				if constexpr (!std::is_same_v<
-						      T, hash_map_of_maps_impl>) {
-					if (from_syscall &&
-					    is_percpu_map_type(type))
-						return impl
-							->elem_lookup_userspace(
-								key);
-					if (!is_map_in_map_type(type))
-						return impl->elem_lookup(
-							key, err_out);
-				}
-				if (!from_syscall)
-					return impl->elem_lookup(key);
-				// Snapshot stable array slots or
-				// generation-checked hash ids.
-				auto *stored = static_cast<const int *>(
-					impl->elem_lookup_userspace(key));
-				if (!stored)
-					return nullptr;
-				tl_map_in_map_fd_snapshot = __atomic_load_n(
-					stored, __ATOMIC_RELAXED);
-				return &tl_map_in_map_fd_snapshot;
+				return impl->elem_lookup(key, err_out,
+							 from_syscall);
 			}
 		},
 		[&]() -> const void * {
@@ -383,14 +567,18 @@ const void *bpf_map_handler::map_lookup_percpu_elem(const void *key,
 	if (!is_percpu_map_type(type))
 		return nullptr;
 	void *ptr = map_impl_ptr.get();
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY)
-		return static_cast<array_map_impl *>(ptr)
-			->elem_lookup_on_cpu(key, cpu);
-	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH)
-		return static_cast<hash_map_impl *>(ptr)
-			->elem_lookup_on_cpu(key, cpu);
-	return static_cast<lru_hash_map_impl *>(ptr)
-		->elem_lookup_on_cpu(key, cpu);
+	if (type == bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY) {
+		auto *a = static_cast<array_map_impl *>(ptr);
+		return bpftime_runtime_rs_array_elem_lookup_on_cpu(
+			a->data.get(), uint32_t(a->kind), a->value_size,
+			a->max_entries, a->ncpu, a->slots, key, cpu);
+	}
+	auto *h = static_cast<hash_map_impl *>(ptr);
+	if (!key || cpu >= h->ncpu)
+		return nullptr;
+	auto *p = bpftime_rs_hash_lookup_ptr(h->data.get(), key, nullptr, 1);
+	return p ? static_cast<uint8_t *>(p) + size_t(cpu) * h->stride() :
+		   nullptr;
 }
 
 long bpf_map_handler::map_update_elem(const void *key, const void *value,
@@ -430,22 +618,8 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 			} else {
 				if (is_map_in_map_type(type) && !from_syscall)
 					return -EINVAL;
-				if constexpr (!std::is_same_v<
-						      T, hash_map_of_maps_impl>) {
-					if (from_syscall &&
-					    is_percpu_map_type(type))
-						return impl
-							->elem_update_userspace(
-								key, value,
-								flags);
-				}
-				if constexpr (is_hash_family_v<T>)
-					return impl->elem_update(key, value,
-								 flags,
-								 from_syscall);
-				else
-					return impl->elem_update(key, value,
-								 flags);
+				return impl->elem_update(key, value, flags,
+							 from_syscall);
 			}
 		},
 		[&]() -> long {
@@ -512,6 +686,11 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 			} else if constexpr (std::is_same_v<
 						     T, bloom_filter_map_data>) {
 				return -EOPNOTSUPP;
+			} else if constexpr (std::is_same_v<T, array_map_impl>) {
+				return bpftime_runtime_rs_array_next_key(
+					impl->data.get(), uint32_t(impl->kind),
+					impl->value_size, impl->max_entries,
+					impl->ncpu, impl->slots, key, next_key);
 			} else {
 				return impl->map_get_next_key(key, next_key);
 			}
@@ -572,9 +751,7 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 			} else if constexpr (std::is_same_v<
 						     T, bloom_filter_map_data>) {
 				return -EOPNOTSUPP;
-			} else if constexpr (is_hash_family_v<T>) {
-				if (from_syscall && is_percpu_map_type(type))
-					return impl->elem_delete_userspace(key);
+			} else if constexpr (std::is_same_v<T, hash_map_impl>) {
 				return impl->elem_delete(key, from_syscall);
 			} else {
 				return impl->elem_delete(key);
@@ -653,9 +830,17 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	};
 
 	const auto make_impl = [&]<typename T>(auto &&...args) {
-		map_impl_ptr = shm_construct<T>(
+		auto *impl = shm_construct<T>(
 			memory, boost::interprocess::anonymous_instance,
 			std::forward<decltype(args)>(args)...);
+		if constexpr (std::is_same_v<T, hash_map_impl> ||
+			      std::is_same_v<T, array_map_impl>) {
+			if (!impl->data) {
+				memory.destroy_ptr(impl);
+				return -E2BIG;
+			}
+		}
+		map_impl_ptr = impl;
 		init_refcnt();
 		return 0;
 	};
@@ -664,12 +849,18 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	const uint32_t runtime_slots = bpftime_vcpu_slot_count();
 
 	switch (type) {
+	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
+		if (value_size != sizeof(uint32_t))
+			return -EINVAL;
+		[[fallthrough]];
 	case bpf_map_type::BPF_MAP_TYPE_HASH:
+	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
 		return make_impl.template operator()<hash_map_impl>(
-			memory, max_entries, key_size, value_size);
+			memory, max_entries, key_size, value_size,
+			type == bpf_map_type::BPF_MAP_TYPE_LRU_HASH);
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY:
 		return make_impl.template operator()<array_map_impl>(
-			memory, value_size, max_entries);
+			memory, array_map_kind::PLAIN, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_RINGBUF: {
 		if (max_entries == 0 || (max_entries & (max_entries - 1)) != 0) {
 			SPDLOG_ERROR(
@@ -685,18 +876,19 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		if (key_size != 4 || value_size != 4)
 			return -EINVAL;
 		return make_impl.template operator()<array_map_impl>(
+			memory,
 			type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY ?
 				array_map_kind::PERF_EVENT :
 				array_map_kind::PROG_ARRAY,
-			memory, max_entries);
+			value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY:
 		return make_impl.template operator()<array_map_impl>(
-			memory, value_size, max_entries, runtime_ncpu,
-			runtime_slots);
+			memory, array_map_kind::PER_CPU, value_size,
+			max_entries, runtime_ncpu, runtime_slots);
 	case bpf_map_type::BPF_MAP_TYPE_PERCPU_HASH:
 		return make_impl.template operator()<hash_map_impl>(
-			memory, per_cpu_hash_tag{}, key_size, value_size,
-			max_entries, runtime_ncpu, runtime_slots);
+			memory, max_entries, key_size, value_size, false,
+			runtime_ncpu, runtime_slots);
 	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH: {
 		const uint64_t allowed = BPF_F_NO_PREALLOC | BPF_F_NO_COMMON_LRU |
 			BPF_F_NUMA_NODE | BPF_F_ZERO_SEED | BPF_F_RDONLY | BPF_F_WRONLY |
@@ -723,13 +915,14 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		    max_entries > (1ULL << 31))
 			return -E2BIG;
 		const uint64_t entry = 8 + ((uint64_t(key_size) + 7) & ~7ULL) + all_cpus;
-		const uint64_t overhead = bpftime_hasher::next_pow2(max_entries) * 8ULL +
+		const uint64_t overhead =
+			bpftime_rs_hash_next_pow2(max_entries) * 8ULL +
 			(uint64_t(max_entries) + 1) * 8;
 		if (overhead > SIZE_MAX || entry > (SIZE_MAX - overhead) / max_entries)
 			return -E2BIG;
-		return make_impl.template operator()<lru_hash_map_impl>(
-			memory, per_cpu_hash_tag{}, key_size, value_size,
-			max_entries, runtime_ncpu, runtime_slots);
+		return make_impl.template operator()<hash_map_impl>(
+			memory, max_entries, key_size, value_size, true,
+			runtime_ncpu, runtime_slots);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
 	case bpf_map_type::BPF_MAP_TYPE_STACK: {
@@ -777,16 +970,8 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		if (value_size != sizeof(uint32_t))
 			return -EINVAL;
 		return make_impl.template operator()<array_map_impl>(
-			array_map_kind::MAP_OF_MAPS, memory, max_entries);
-	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
-		if (value_size != sizeof(uint32_t))
-			return -EINVAL;
-		return make_impl.template operator()<hash_map_of_maps_impl>(
-			memory, key_size, max_entries,
-			static_cast<uint32_t>(flags));
-	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
-		return make_impl.template operator()<lru_hash_map_impl>(
-			memory, max_entries, key_size, value_size);
+			memory, array_map_kind::MAP_OF_MAPS, value_size,
+			max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_LPM_TRIE:
 		// The Rust geometry routine is the single source of creation
 		// limits: a zero required size means invalid parameters.
@@ -844,7 +1029,7 @@ bpf_map_handler::retain_array_map(managed_shared_memory &memory) const
 	return retain_impl(memory, array.value_or(nullptr));
 }
 
-std::shared_ptr<basic_hash_map_impl<false>>
+std::shared_ptr<hash_map_impl>
 bpf_map_handler::retain_hash_map(managed_shared_memory &memory) const
 {
 	if (type != bpf_map_type::BPF_MAP_TYPE_HASH)
@@ -1000,12 +1185,14 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 	return visit_map_impl(
 		type, map_impl_ptr.get(),
 		[&]<typename T>(T *impl) -> long {
-			if constexpr (is_hash_family_v<T>) {
-				if (is_percpu_map_type(type))
-					return impl->lookup_and_delete_userspace(
-						key, value, from_syscall);
-				return impl->lookup_and_delete(key, value,
-							       from_syscall);
+			if constexpr (std::is_same_v<T, hash_map_impl>) {
+				if (type ==
+				    bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS)
+					return unsupported();
+				if (!value)
+					return -EINVAL;
+				return impl->elem_delete(key, from_syscall,
+							 value);
 			} else if constexpr (std::is_same_v<
 						     T, stack_trace_map_data>) {
 				if (!key)
