@@ -340,7 +340,6 @@ jobs:
       - name: Test runtime environment options (Ubuntu)
         if: matrix.container == 'ubuntu-2204'
         env:
-          BPFTIME_GO_SECCOMP: "1"
           BPFTIME_LOG_OUTPUT: console
         run: |
           set -eu
