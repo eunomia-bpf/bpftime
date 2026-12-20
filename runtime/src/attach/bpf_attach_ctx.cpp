@@ -73,7 +73,9 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 {
 	if (failed_count)
 		*failed_count = 0;
-	std::lock_guard<std::mutex> lock(ctx_mutex);
+	bpftime_atomic_guard lock(&ctx_busy);
+	if (!lock.owns_lock())
+		return -EAGAIN;
 	auto seq = shm_holder.global_shared_memory.read_epoch_seq();
 	if (seq == BPFTIME_EPOCH_SEQ_MISSING) {
 		SPDLOG_WARN(
@@ -153,7 +155,7 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 
 int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 {
-	std::unique_lock<std::mutex> lock(ctx_mutex, std::try_to_lock);
+	bpftime_atomic_guard lock(&ctx_busy);
 	const handler_manager *manager =
 		lock.owns_lock() ?
 			shm_holder.global_shared_memory.get_manager() :
@@ -644,12 +646,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 }
 int bpf_attach_ctx::destroy_instantiated_attach_link(int link_id)
 {
-	std::lock_guard<std::mutex> lock(ctx_mutex);
-	return destroy_instantiated_attach_link_unlocked(link_id);
-}
-
-int bpf_attach_ctx::destroy_instantiated_attach_link_unlocked(int link_id)
-{
+	bpftime_atomic_guard lock(&ctx_busy, bpftime_atomic_guard::wait_t{});
 	SPDLOG_DEBUG("Destroy attach link {}", link_id);
 	if (auto itr = instantiated_attach_links.find(link_id);
 	    itr != instantiated_attach_links.end()) {
@@ -675,7 +672,7 @@ int bpf_attach_ctx::destroy_instantiated_attach_link_unlocked(int link_id)
 }
 int bpf_attach_ctx::destroy_all_attach_links()
 {
-	std::lock_guard<std::mutex> lock(ctx_mutex);
+	bpftime_atomic_guard lock(&ctx_busy, bpftime_atomic_guard::wait_t{});
 	return destroy_all_attach_links_unlocked();
 }
 
@@ -700,7 +697,7 @@ int bpf_attach_ctx::destroy_all_attach_links_unlocked()
 
 void bpf_attach_ctx::reset_instantiated_state()
 {
-	std::lock_guard<std::mutex> lock(ctx_mutex);
+	bpftime_atomic_guard lock(&ctx_busy, bpftime_atomic_guard::wait_t{});
 	reset_instantiated_state_unlocked();
 }
 

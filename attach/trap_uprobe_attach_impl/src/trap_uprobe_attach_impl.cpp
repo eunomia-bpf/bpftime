@@ -7,6 +7,7 @@
 #include "trap_arch.hpp"
 #include <uprobe_attach_private_data.hpp>
 #include <uprobe_attach_utils.hpp>
+#include <bpftime_runtime_rs.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -15,8 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <mutex>
-#include <pthread.h>
 #include <sched.h>
 #include <span>
 #include <spdlog/spdlog.h>
@@ -324,7 +323,7 @@ class trap_engine {
 	void wait_for_quiescence(std::span<attach_entry *const> removed);
 	std::unique_ptr<site_table> copy_table_with(probe_site *replacement);
 
-	std::mutex mu;
+	std::atomic<bool> mu{ false };
 	std::atomic<site_table *> table{ nullptr };
 	std::vector<std::unique_ptr<site_table>> tables;
 	std::vector<std::unique_ptr<probe_site>> sites;
@@ -666,7 +665,7 @@ void trap_engine::wait_for_quiescence(std::span<attach_entry *const> removed)
 int trap_engine::attach(trap_attach_impl *owner, int id, uintptr_t function,
 			uprobe_attach_entry_callback &&cb, int type)
 {
-	std::lock_guard<std::mutex> guard(mu);
+	bpftime_atomic_guard guard(&mu, bpftime_atomic_guard::wait_t{});
 	if (!ensure_installed()) {
 		SPDLOG_ERROR("Failed to install SIGTRAP handler");
 		return -EIO;
@@ -795,7 +794,7 @@ static void remove_entries_from_site(probe_site &site,
 int trap_engine::detach(int id, trap_attach_impl *owner, bool &detached)
 {
 	detached = false;
-	std::lock_guard<std::mutex> guard(mu);
+	bpftime_atomic_guard guard(&mu, bpftime_atomic_guard::wait_t{});
 	site_table *cur = table.load(std::memory_order_acquire);
 	if (!cur) {
 		SPDLOG_WARN("detach id {}: no probe table", id);
@@ -848,7 +847,7 @@ int trap_engine::detach(int id, trap_attach_impl *owner, bool &detached)
 int trap_engine::detach_all_at(uintptr_t function, trap_attach_impl *owner,
 			       std::vector<int> &removed_ids)
 {
-	std::lock_guard<std::mutex> guard(mu);
+	bpftime_atomic_guard guard(&mu, bpftime_atomic_guard::wait_t{});
 	site_table *cur = table.load(std::memory_order_acquire);
 	probe_site *s = cur ? cur->find_by_addr(function) : nullptr;
 	if (!s || !s->armed) {
@@ -892,7 +891,8 @@ void trap_engine::detach_owner(trap_attach_impl *owner)
 {
 	std::vector<uintptr_t> functions;
 	{
-		std::lock_guard<std::mutex> guard(mu);
+		bpftime_atomic_guard guard(&mu,
+					bpftime_atomic_guard::wait_t{});
 		site_table *cur = table.load(std::memory_order_acquire);
 		if (!cur)
 			return;

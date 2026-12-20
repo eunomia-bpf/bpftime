@@ -1196,10 +1196,15 @@ int main(int argc, const char **argv)
 		bool failed = false;
 		for (int pid : pids) {
 			std::string response;
-			if (!bpftime::try_send_agent_ipc(
-				    pid, "detach", &response,
-				    agent_detach_timeout_ms) ||
-			    !ipc_response_is_ok(response)) {
+			bool sent = bpftime::try_send_agent_ipc(
+				pid, "try detach", &response,
+				agent_detach_timeout_ms);
+			// Only older agents need the synchronous protocol fallback.
+			if (sent && response == "unknown\n")
+				sent = bpftime::try_send_agent_ipc(
+					pid, "detach", &response,
+					agent_detach_timeout_ms);
+			if (!sent || !ipc_response_is_ok(response)) {
 				SPDLOG_WARN(
 					"Unable to detach process {} via IPC: {}",
 					pid, response);

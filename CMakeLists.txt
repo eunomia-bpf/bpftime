@@ -207,6 +207,44 @@ add_subdirectory(third_party/argparse)
 # main library
 add_subdirectory(vm)
 
+# --- Panic-free no_std Rust runtime core: resolve paths before attach/ ---
+# An attach backend includes the build-generated C ABI header and links the
+# static archive, so the toolchain and output paths are set in root scope.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(RUST_RS_DIR ${CMAKE_SOURCE_DIR}/runtime)
+set(RUST_RS_TARGET_DIR ${CMAKE_BINARY_DIR}/runtime/rust-target)
+set(RUST_RS_GENERATED_DIR ${CMAKE_BINARY_DIR}/runtime/generated)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+  set(RUST_RS_TARGET_TRIPLE aarch64-unknown-linux-gnu)
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  set(RUST_RS_TARGET_TRIPLE riscv64gc-unknown-linux-gnu)
+endif()
+if(RUST_RS_TARGET_TRIPLE)
+  set(RUST_RS_TARGET_FLAG --target ${RUST_RS_TARGET_TRIPLE})
+  set(RUST_RS_ARCHIVE
+    ${RUST_RS_TARGET_DIR}/${RUST_RS_TARGET_TRIPLE}/release/libbpftime_runtime_rs.a)
+else()
+  set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
+endif()
+set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
+file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
+# --- Panic-free no_std Rust runtime core: zero external crates, offline ---
+# runtime/ is the crate; cargo emits the static archive and build.rs generates
+# the C ABI header into the build directory. The rule lives here, before
+# attach/, so a backend consuming that header orders compilation after cargo.
+# no_std, no alloc and panic = "abort" plus the crate panic handler enforce the
+# panic/allocator restrictions natively.
+add_custom_command(
+  OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
+  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+          ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
+          --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
+  DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
+  COMMENT "Building panic-free no_std Rust runtime core (offline)"
+  VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
+
 add_subdirectory(attach)
 
 add_subdirectory(runtime)

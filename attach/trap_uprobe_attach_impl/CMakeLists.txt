@@ -8,10 +8,13 @@ add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_base_attach_impl spdlog
 set(TRAP_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of trap uprobe impl")
 
 target_include_directories(bpftime_trap_uprobe_attach_impl
-    PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src ${RUST_RS_GENERATED_DIR}
     PUBLIC ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE})
 
-target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog dl pthread)
+# The atomic guard lives in the no_std Rust crate: include its build-generated
+# C ABI header, wait for cargo before compiling, and link the static archive.
+add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_runtime_rs)
+target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC ${RUST_RS_ARCHIVE} bpftime_base_attach_impl spdlog::spdlog dl pthread)
 # Resolve PLT entries before the first signal, including in late-loaded DSOs.
 target_link_options(bpftime_trap_uprobe_attach_impl INTERFACE -Wl,-z,now)
 

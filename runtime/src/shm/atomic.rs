@@ -1,5 +1,27 @@
 //! Atomic SHM copies preserve word-sized updates without forming byte slices.
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+/// Process-local guard over a C++ `std::atomic<bool>` with the same one-byte
+/// representation. Callers keep the flag alive for the guard's whole scope.
+pub(crate) fn try_lock(flag: *mut u8) -> bool {
+    let flag = unsafe { &*flag.cast::<AtomicBool>() };
+    !flag.swap(true, Ordering::AcqRel)
+}
+
+pub(crate) fn wait_lock(flag: *mut u8) {
+    extern "C" {
+        fn sched_yield() -> i32;
+    }
+    let flag = unsafe { &*flag.cast::<AtomicBool>() };
+    while flag.swap(true, Ordering::AcqRel) {
+        unsafe { sched_yield() };
+    }
+}
+
+pub(crate) fn unlock(flag: *mut u8) {
+    let flag = unsafe { &*flag.cast::<AtomicBool>() };
+    flag.store(false, Ordering::Release);
+}
 
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     n.checked_add(align.checked_sub(1)?).map(|v| v & !(align - 1))
