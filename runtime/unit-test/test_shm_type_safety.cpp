@@ -8,8 +8,10 @@
 #include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
 #endif
-#include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
+#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
+#include "robust_shm_mutex.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
@@ -132,34 +134,55 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	{
 		managed_shared_memory creator(create_only, shm_name.c_str(),
 					      1 << 20);
-		auto *trie = shm_construct<lpm_trie_map_impl>(
+		auto *trie = shm_construct<lpm_trie_storage>(
 			creator, "test_lpm", shm_init_ctx(creator),
 			static_cast<unsigned int>(sizeof(lpm_key4)), 8u, 64u);
 		REQUIRE(trie != nullptr);
 
 		lpm_key4 k{ 24, { 10, 0, 1, 0 } };
 		uint64_t v = 0x123456789abcdef0ULL;
-		REQUIRE(trie->elem_update(&k, &v, 0) == 0);
+		REQUIRE(with_robust_shm_lock(
+				true, true, trie->write_lock,
+				[&]() -> long {
+					return bpftime_runtime_rs_lpm_update(
+						trie->pool.data(), &k, &v, 0);
+				},
+				"lpm_trie") == 0);
 	}
 
 	managed_shared_memory peer(open_only, shm_name.c_str());
-	auto found = peer.find<lpm_trie_map_impl>("test_lpm");
+	auto found = peer.find<lpm_trie_storage>("test_lpm");
 	REQUIRE(found.first != nullptr);
 
 	lpm_key4 probe{ 32, { 10, 0, 1, 42 } };
-	auto *val = static_cast<uint64_t *>(found.first->elem_lookup(&probe));
+	auto *val = static_cast<uint64_t *>(
+		bpftime_runtime_rs_lpm_lookup(found.first->pool.data(), &probe,
+					      nullptr));
 	REQUIRE(val != nullptr);
 	REQUIRE(*val == 0x123456789abcdef0ULL);
 
 	lpm_key4 k2{ 16, { 10, 0, 0, 0 } };
 	uint64_t v2 = 0xfeedfacecafebeefULL;
-	REQUIRE(found.first->elem_update(&k2, &v2, 0) == 0);
+	REQUIRE(with_robust_shm_lock(
+			true, true, found.first->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_update(
+					found.first->pool.data(), &k2, &v2, 0);
+			},
+			"lpm_trie") == 0);
 
 	lpm_key4 del_k{ 24, { 10, 0, 1, 0 } };
-	REQUIRE(found.first->elem_delete(&del_k) == 0);
+	REQUIRE(with_robust_shm_lock(
+			true, true, found.first->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_delete(
+					found.first->pool.data(), &del_k);
+			},
+			"lpm_trie") == 0);
 
-	auto *fallback =
-		static_cast<uint64_t *>(found.first->elem_lookup(&probe));
+	auto *fallback = static_cast<uint64_t *>(
+		bpftime_runtime_rs_lpm_lookup(found.first->pool.data(), &probe,
+					      nullptr));
 	REQUIRE(fallback != nullptr);
 	REQUIRE(*fallback == 0xfeedfacecafebeefULL);
 
