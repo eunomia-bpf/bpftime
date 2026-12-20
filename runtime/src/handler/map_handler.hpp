@@ -8,7 +8,7 @@
 
 #include "bpf_map/userspace/array_map.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
-#include "bpf_map/userspace/stack_trace_map.hpp"
+#include "bpf_map/map_common_def.hpp"
 #include <bpftime_runtime_rs.h>
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_safe.hpp"
@@ -43,6 +43,41 @@ struct lpm_trie_storage {
 		bpftime_runtime_rs_lpm_init(pool.data(), need, key_size,
 					    value_size, max_entries);
 	}
+};
+
+// Shared-memory layout of queue and stack maps. The Rust C ABI receives a
+// short-lived descriptor built from these fields for each operation.
+struct queue_stack_map_data {
+	uint32_t _value_size, _max_entries;
+	bytes_vec data;
+	uint64_t state = 0;
+	mutable robust_shm_recovering_mutex lock;
+	static constexpr bool should_lock = false;
+	queue_stack_map_data(boost::interprocess::managed_shared_memory &memory,
+			     uint32_t value_size, uint32_t max_entries);
+};
+
+enum class BloomHashAlgorithm { DJB2, JHASH };
+
+struct bloom_filter_map_data {
+	uint32_t _value_size, _max_entries, _nr_hashes;
+	uint32_t _hash_algorithm, _hash_seed, _bit_array_mask;
+	bytes_vec bit_array;
+	static constexpr bool should_lock = false;
+	bloom_filter_map_data(boost::interprocess::managed_shared_memory &memory,
+			      uint32_t value_size, uint32_t max_entries,
+			      uint32_t nr_hashes,
+			      BloomHashAlgorithm algorithm = BloomHashAlgorithm::DJB2);
+};
+
+struct stack_trace_map_data {
+	uint32_t max_entries = 0, max_stack_entries = 0, pool_size = 0;
+	uint64_vec buckets;
+	uint64_vec slots;
+	uint64_t free_head = 0;
+	static constexpr bool should_lock = false;
+	stack_trace_map_data(boost::interprocess::managed_shared_memory &memory,
+			     uint32_t key_size, uint32_t value_size, uint32_t max_entries);
 };
 
 // bpf map handler
@@ -213,8 +248,6 @@ class bpf_map_handler {
 		boost::interprocess::managed_shared_memory &memory) const;
 	std::shared_ptr<array_map_impl> retain_array_map(
 		boost::interprocess::managed_shared_memory &memory) const;
-	std::optional<stack_trace_map_impl *>
-	try_get_stack_trace_map_impl() const;
 	robust_shm_mutex &get_map_lock() const
 	{
 		return map_lock;

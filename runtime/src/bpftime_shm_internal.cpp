@@ -523,19 +523,6 @@ bpftime_shm::find_map_handler(int fd, bpf_map_type type) const
 	return (h && h->type == type) ? h : nullptr;
 }
 
-bool bpftime_shm::is_stack_trace_map_fd(int fd) const
-{
-	return find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_STACK_TRACE) != nullptr;
-}
-std::optional<stack_trace_map_impl *>
-bpftime_shm::try_get_stack_trace_impl(int fd) const
-{
-	if (auto *h = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_STACK_TRACE))
-		return h->try_get_stack_trace_map_impl();
-	SPDLOG_ERROR("Expected fd {} to be an stack trace map fd", fd);
-	return {};
-}
-
 bool bpftime_shm::is_map_fd(int fd) const
 {
 	return manager != nullptr && fd >= 0 &&

@@ -8,7 +8,6 @@
 #include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
 #endif
-#include "bpf_map/userspace/stack_trace_map.hpp"
 #include <bpftime_runtime_rs.h>
 #include <handler/map_handler.hpp>
 #include "robust_shm_mutex.hpp"
@@ -197,14 +196,14 @@ TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace
 	shm_segment_cleaner cleaner{ name };
 	shared_memory_object::remove(name.c_str());
 	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
-	auto *st = seg.construct<stack_trace_map_impl>("st")(
-		seg, sizeof(uint32_t), 64 * sizeof(uint64_t), 16);
+	auto *st = seg.construct<stack_trace_map_data>("st")(seg, sizeof(uint32_t), 64 * sizeof(uint64_t), 16);
+	StackTraceMap h{ st->max_entries, st->max_stack_entries, st->pool_size, st->max_stack_entries + 1,
+			 st->buckets.data(), st->slots.data(), &st->free_head };
 	const auto free_before = seg.get_free_memory();
 	std::vector<uint64_t> frames(64, 0x1000);
 	for (uint64_t i = 1; i <= 64; ++i) {
 		frames[0] = i;
-		int rc = st->fill_stack_trace(frames.data(), frames.size(),
-					      false, false);
+		int rc = bpftime_rs_stacktrace_fill(&h, frames.data(), frames.size(), false, false);
 		REQUIRE((rc >= 0 || rc == -EEXIST));
 	}
 	REQUIRE(seg.get_free_memory() == free_before);

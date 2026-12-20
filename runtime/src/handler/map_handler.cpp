@@ -4,7 +4,6 @@
  * All rights reserved.
  */
 
-#include "bpf_map/userspace/stack_trace_map.hpp"
 #include "bpftime_shm_internal.hpp"
 #include <bpftime_gpu_hooks.hpp>
 #include "linux/bpf.h"
@@ -12,10 +11,11 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <ctime>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <bpftime_runtime_rs.h>
-#include <bpf_map/userspace/queue.hpp>
-#include <bpf_map/userspace/stack.hpp>
-#include <bpf_map/userspace/bloom_filter.hpp>
 #include "spdlog/spdlog.h"
 #include <cassert>
 #include <cerrno>
@@ -76,10 +76,13 @@ static inline int percpu_ncpu(bpf_map_type type, void *ptr)
 
 template <typename T>
 constexpr bool is_queue_or_stack_v =
-	std::is_same_v<T, queue_map_impl> || std::is_same_v<T, stack_map_impl>;
+	std::is_same_v<T, queue_stack_map_data>;
 
 template <typename T>
-constexpr bool is_bloom_filter_v = std::is_same_v<T, bloom_filter_map_impl>;
+constexpr bool is_bloom_filter_v = std::is_same_v<T, bloom_filter_map_data>;
+
+template <typename T>
+constexpr bool is_stack_trace_v = std::is_same_v<T, stack_trace_map_data>;
 
 // Impls carrying per-cpu slices or map-in-map snapshot semantics.
 template <typename T>
@@ -116,13 +119,12 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH:
 		return fn(static_cast<lru_hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
-		return fn(static_cast<stack_trace_map_impl *>(get_ptr()));
+		return fn(static_cast<stack_trace_map_data *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_QUEUE:
-		return fn(static_cast<queue_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_STACK:
-		return fn(static_cast<stack_map_impl *>(get_ptr()));
+		return fn(static_cast<queue_stack_map_data *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER:
-		return fn(static_cast<bloom_filter_map_impl *>(get_ptr()));
+		return fn(static_cast<bloom_filter_map_data *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_LRU_HASH:
 		return fn(static_cast<lru_hash_map_impl *>(get_ptr()));
 	case bpf_map_type::BPF_MAP_TYPE_HASH_OF_MAPS:
@@ -145,6 +147,49 @@ BPFTIME_ALWAYS_INLINE inline long unsupported_map_op(bpf_map_type type,
 BPFTIME_ALWAYS_INLINE inline lpm_trie_storage *lpm_storage(void *impl)
 {
 	return static_cast<lpm_trie_storage *>(impl);
+}
+
+uint32_t generate_bloom_seed() noexcept
+{
+	uint32_t seed = 0;
+#if defined(__linux__)
+	if (getrandom(&seed, sizeof(seed), GRND_NONBLOCK) ==
+	    static_cast<ssize_t>(sizeof(seed)))
+		return seed;
+#elif defined(__APPLE__)
+	return arc4random();
+#endif
+	struct timespec ts {};
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		uint64_t ns = static_cast<uint64_t>(ts.tv_sec) *
+				      1000000000ULL +
+			      static_cast<uint64_t>(ts.tv_nsec);
+		return static_cast<uint32_t>(ns) ^
+		       static_cast<uint32_t>(ns >> 32) ^ 0x9e3779b9u;
+	}
+	return 0x9e3779b9u;
+}
+
+QueueStackMap queue_stack_abi(queue_stack_map_data *impl, bool is_stack)
+{
+	return { static_cast<uint8_t>(is_stack), impl->_value_size, impl->_max_entries, impl->data.data(), &impl->state };
+}
+
+BloomFilter bloom_abi(bloom_filter_map_data *impl)
+{
+	return { impl->_value_size, impl->_nr_hashes, impl->_hash_seed,
+		 impl->_bit_array_mask,
+		 static_cast<uint8_t>(impl->_hash_algorithm ==
+				      static_cast<uint32_t>(
+					      BloomHashAlgorithm::JHASH)),
+		 impl->bit_array.data() };
+}
+
+StackTraceMap stack_trace_abi(stack_trace_map_data *impl)
+{
+	return { impl->max_entries, impl->max_stack_entries, impl->pool_size,
+		 impl->max_stack_entries + 1, impl->buckets.data(),
+		 impl->slots.data(), &impl->free_head };
 }
 
 // The seven GPU map types whose implementation lives in the NVIDIA attach
@@ -338,17 +383,30 @@ const void *bpf_map_handler::map_lookup_elem(const void *key, bool from_syscall,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> const void * {
-					if constexpr (is_queue_or_stack_v<impl_t>)
-						return impl->elem_lookup(
-							key, from_syscall);
-					else if constexpr (requires {
-								   impl->elem_lookup(
-									   key,
-									   err_out);
-							   })
-						return impl->elem_lookup(
-							key, err_out);
-					return impl->elem_lookup(key);
+					if constexpr (is_queue_or_stack_v<impl_t>) {
+						return with_robust_shm_lock(
+							true, from_syscall, impl->lock,
+							[&]() -> void * {
+								auto h = queue_stack_abi(impl, type == bpf_map_type::BPF_MAP_TYPE_STACK);
+								return bpftime_rs_queue_stack_lookup(&h);
+							}, "queue_stack_map");
+					} else if constexpr (is_bloom_filter_v<impl_t>) {
+						if (err_out)
+							*err_out = -EOPNOTSUPP;
+						return nullptr;
+					} else if constexpr (is_stack_trace_v<impl_t>) {
+						if (!key)
+							return nullptr;
+						auto h = stack_trace_abi(impl);
+						return bpftime_rs_stacktrace_lookup(
+							&h, *static_cast<const uint32_t *>(key));
+					} else if constexpr (requires {
+								   impl->elem_lookup(key, err_out);
+							   }) {
+						return impl->elem_lookup(key, err_out);
+					} else {
+						return impl->elem_lookup(key);
+					}
 				});
 		},
 		[&]() -> const void * {
@@ -392,6 +450,10 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 		return bpftime_kernel_user_map_update((int)type,
 						     map_impl_ptr.get(), key,
 						     value, flags);
+	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK ||
+	    type == bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER)
+		return map_push_elem(value, flags, from_syscall);
 	// LPM writers serialize on the storage's recovering robust lock; a
 	// dead writer is recovered instead of poisoning future operations.
 	if (type == bpf_map_type::BPF_MAP_TYPE_LPM_TRIE) {
@@ -413,36 +475,26 @@ long bpf_map_handler::map_update_elem(const void *key, const void *value,
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> long {
-					if constexpr (is_hash_family_v<impl_t> ||
-						      std::is_same_v<
-							      impl_t,
-							      array_map_impl>) {
-						if (is_percpu_map_type(type)) {
-							if (from_syscall)
-								return impl->elem_update_userspace(
-									key, value,
-									flags);
-							if constexpr (is_hash_family_v<
-								      impl_t>)
-								return impl->elem_update(
-									key, value,
-									flags, false);
-							return impl->elem_update(
-								key, value,
-								flags);
+					if constexpr (is_stack_trace_v<impl_t>) {
+						SPDLOG_ERROR("You can't update a stack trace map");
+						return -ENOTSUP;
+					} else if constexpr (!is_queue_or_stack_v<impl_t> && !is_bloom_filter_v<impl_t>) {
+						if constexpr (is_hash_family_v<impl_t> ||
+							      std::is_same_v<impl_t, array_map_impl>) {
+							if (is_percpu_map_type(type)) {
+								if (from_syscall)
+									return impl->elem_update_userspace(key, value, flags);
+								if constexpr (is_hash_family_v<impl_t>)
+									return impl->elem_update(key, value, flags, false);
+								return impl->elem_update(key, value, flags);
+							}
+							if constexpr (is_hash_family_v<impl_t>)
+								return impl->elem_update(key, value, flags, from_syscall);
 						}
-						if constexpr (is_hash_family_v<
-							      impl_t>)
-							return impl->elem_update(
-								key, value, flags,
-								from_syscall);
+						return impl->elem_update(key, value, flags);
+					} else {
+						return -EOPNOTSUPP;
 					}
-					if constexpr (is_queue_or_stack_v<impl_t>)
-						return impl->elem_update(
-							key, value, flags,
-							from_syscall);
-					return impl->elem_update(
-						key, value, flags);
 				});
 		},
 		[&]() -> long {
@@ -492,14 +544,30 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 		return bpftime_runtime_rs_lpm_next_key(
 			lpm_storage(map_impl_ptr.get())->pool.data(), key,
 			next_key);
+	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
+		return -EINVAL;
+	if (type == bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER)
+		return -EOPNOTSUPP;
 	return visit_map_impl(
 		type, [&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> int {
+			using impl_t = std::remove_cvref_t<decltype(*impl)>;
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> int {
-					return impl->map_get_next_key(
-						key, next_key);
+					if constexpr (is_stack_trace_v<impl_t>) {
+						if (!next_key)
+							return -EINVAL;
+						auto h = stack_trace_abi(impl);
+						return bpftime_rs_stacktrace_next_key(
+							&h, static_cast<const uint32_t *>(key),
+							static_cast<uint32_t *>(next_key));
+					} else if constexpr (!is_queue_or_stack_v<impl_t> && !is_bloom_filter_v<impl_t>) {
+						return impl->map_get_next_key(key, next_key);
+					} else {
+						return -EOPNOTSUPP;
+					}
 				});
 		},
 		[&]() -> int {
@@ -530,6 +598,8 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
 	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
 		return -EINVAL;
+	if (type == bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER)
+		return -EOPNOTSUPP;
 	if (is_kernel_user_map_type(type))
 		return bpftime_kernel_user_map_delete((int)type,
 						     map_impl_ptr.get(), key);
@@ -553,18 +623,24 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 			return with_robust_shm_lock(
 				impl->should_lock, from_syscall, map_lock,
 				[&]() -> long {
-					if constexpr (is_hash_family_v<impl_t>) {
+					if constexpr (is_stack_trace_v<impl_t>) {
+						if (!key)
+							return -EINVAL;
+						auto h = stack_trace_abi(impl);
+						return bpftime_rs_stacktrace_remove(
+							&h, *static_cast<const uint32_t *>(key), nullptr);
+					} else if constexpr (is_hash_family_v<impl_t>) {
 						if (is_percpu_map_type(type)) {
 							if (from_syscall)
-								return impl->elem_delete_userspace(
-									key);
-							return impl->elem_delete(
-								key, false);
+								return impl->elem_delete_userspace(key);
+							return impl->elem_delete(key, false);
 						}
-						return impl->elem_delete(
-							key, from_syscall);
+						return impl->elem_delete(key, from_syscall);
+					} else if constexpr (!is_queue_or_stack_v<impl_t> && !is_bloom_filter_v<impl_t>) {
+						return impl->elem_delete(key);
+					} else {
+						return -EOPNOTSUPP;
 					}
-					return impl->elem_delete(key);
 				});
 		},
 		[&]() -> long {
@@ -580,6 +656,46 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 				(int)type);
 			return -EOPNOTSUPP;
 		});
+}
+
+queue_stack_map_data::queue_stack_map_data(
+	managed_shared_memory &memory, uint32_t value_size, uint32_t max_entries)
+	: _value_size(value_size), _max_entries(max_entries),
+	  data(size_t(value_size) * max_entries, 0, memory.get_segment_manager())
+{
+}
+
+bloom_filter_map_data::bloom_filter_map_data(
+	managed_shared_memory &memory, uint32_t value_size, uint32_t max_entries,
+	uint32_t nr_hashes, BloomHashAlgorithm algorithm)
+	: _value_size(value_size), _max_entries(max_entries),
+	  _nr_hashes(nr_hashes), _hash_algorithm(static_cast<uint32_t>(algorithm)),
+	  _hash_seed(generate_bloom_seed()),
+	  bit_array(memory.get_segment_manager())
+{
+	uint64_t bits = bpftime_rs_bloom_bits_needed(max_entries, nr_hashes);
+	_bit_array_mask = static_cast<uint32_t>(bits - 1);
+	bit_array.resize(static_cast<size_t>((bits + 7) / 8), 0);
+}
+
+stack_trace_map_data::stack_trace_map_data(managed_shared_memory &memory,
+					   uint32_t key_size, uint32_t value_size, uint32_t max_entries_)
+	: buckets(memory.get_segment_manager()),
+	  slots(memory.get_segment_manager())
+{
+	if (key_size != sizeof(uint32_t) || value_size % sizeof(uint64_t) != 0 ||
+	    max_entries_ == 0 || max_entries_ > UINT32_MAX - 64)
+		return;
+	max_stack_entries = value_size / sizeof(uint64_t);
+	uint32_t stride = 0;
+	uint64_t slots_bytes = 0;
+	if (bpftime_rs_stacktrace_layout(max_entries_, max_stack_entries, &pool_size, &stride, &slots_bytes) != 1)
+		return;
+	max_entries = max_entries_;
+	buckets.resize(max_entries, UINT32_MAX);
+	slots.resize(size_t(pool_size) * stride, 0);
+	auto h = stack_trace_abi(this);
+	bpftime_rs_stacktrace_init(&h);
 }
 
 int bpf_map_handler::map_init(managed_shared_memory &memory)
@@ -695,10 +811,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		    (flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) ==
 			(BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG))
 			return -EINVAL;
-		if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE)
-			return make_impl.template operator()<queue_map_impl>(
-				memory, value_size, max_entries);
-		return make_impl.template operator()<stack_map_impl>(
+		return make_impl.template operator()<queue_stack_map_data>(
 			memory, value_size, max_entries);
 	}
 	case bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER: {
@@ -711,7 +824,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 			static_cast<unsigned int>(attr.map_extra & 0xF);
 		if (nr_hashes == 0)
 			nr_hashes = 5;
-		return make_impl.template operator()<bloom_filter_map_impl>(
+		return make_impl.template operator()<bloom_filter_map_data>(
 			memory, value_size, max_entries, nr_hashes,
 			BloomHashAlgorithm::JHASH);
 	}
@@ -719,7 +832,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		if (key_size != sizeof(uint32_t) ||
 		    value_size % sizeof(uint64_t) != 0 || max_entries == 0)
 			return -EINVAL;
-		return make_impl.template operator()<stack_trace_map_impl>(
+		return make_impl.template operator()<stack_trace_map_data>(
 			memory, key_size, value_size, max_entries);
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
 		// inner fd is stored as a uint32; reject mismatched value_size so
@@ -881,13 +994,6 @@ void bpf_map_handler::map_free(managed_shared_memory &memory) const
 	map_impl_ptr = nullptr;
 	map_refcnt_ptr = nullptr;
 }
-std::optional<stack_trace_map_impl *>
-bpf_map_handler::try_get_stack_trace_map_impl() const
-{
-	if (type != bpf_map_type::BPF_MAP_TYPE_STACK_TRACE)
-		return {};
-	return static_cast<stack_trace_map_impl *>(map_impl_ptr.get());
-}
 
 int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops)
 {
@@ -921,12 +1027,21 @@ long bpf_map_handler::map_push_elem(const void *value, uint64_t flags,
 		[&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
-			if constexpr (is_queue_or_stack_v<impl_t>)
-				return impl->map_push_elem(value, flags,
-							   from_syscall);
-			else if constexpr (is_bloom_filter_v<impl_t>)
-				return impl->map_push_elem(value, flags);
-			return unsupported_map_op(type, "map_push_elem");
+			if constexpr (is_queue_or_stack_v<impl_t>) {
+				return with_robust_shm_lock(
+					true, from_syscall, impl->lock,
+					[&]() -> long {
+						auto h = queue_stack_abi(impl, type == bpf_map_type::BPF_MAP_TYPE_STACK);
+						return bpftime_rs_queue_stack_push(
+							&h, static_cast<const uint8_t *>(value), flags);
+					}, "queue_stack_map");
+			} else if constexpr (is_bloom_filter_v<impl_t>) {
+				auto h = bloom_abi(impl);
+				return bpftime_rs_bloom_push(
+					&h, static_cast<const uint8_t *>(value), flags);
+			} else {
+				return unsupported_map_op(type, "map_push_elem");
+			}
 		},
 		[&] { return unsupported_map_op(type, "map_push_elem"); });
 }
@@ -941,9 +1056,19 @@ long bpf_map_handler::map_pop_elem(void *value, bool from_syscall) const
 		[&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
-			if constexpr (is_queue_or_stack_v<impl_t>)
-				return impl->map_pop_elem(value, from_syscall);
-			return unsupported_map_op(type, "map_pop_elem");
+			if constexpr (is_queue_or_stack_v<impl_t>) {
+				if (!value)
+					return -EINVAL;
+				return with_robust_shm_lock(
+					true, from_syscall, impl->lock,
+					[&]() -> long {
+						auto h = queue_stack_abi(impl, type == bpf_map_type::BPF_MAP_TYPE_STACK);
+						return bpftime_rs_queue_stack_read(
+							&h, static_cast<uint8_t *>(value), 1);
+					}, "queue_stack_map");
+			} else {
+				return unsupported_map_op(type, "map_pop_elem");
+			}
 		},
 		[&] { return unsupported_map_op(type, "map_pop_elem"); });
 }
@@ -954,6 +1079,9 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 	if (syscall_denied_by_flags(this->flags, from_syscall,
 				    BPF_F_RDONLY | BPF_F_WRONLY))
 		return -EPERM;
+	if (type == bpf_map_type::BPF_MAP_TYPE_QUEUE ||
+	    type == bpf_map_type::BPF_MAP_TYPE_STACK)
+		return map_pop_elem(value, from_syscall);
 	// The kernel dispatches by map type: queue/stack take the keyless pop
 	// path, the hash variants (HASH, PERCPU_HASH, LRU_HASH,
 	// LRU_PERCPU_HASH, STACK_TRACE) take a keyed lookup-then-delete. See
@@ -963,37 +1091,28 @@ long bpf_map_handler::map_lookup_and_delete_elem(const void *key, void *value,
 		[&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
-			constexpr bool is_pop = is_queue_or_stack_v<impl_t>;
 			constexpr bool is_hash = is_hash_family_v<impl_t>;
-			constexpr bool is_keyed = requires {
-				impl->lookup_and_delete(key, value,
-							 from_syscall);
-			};
-			if constexpr (is_pop || is_hash || is_keyed) {
+			constexpr bool is_keyed = is_stack_trace_v<impl_t>;
+			if constexpr (is_hash || is_keyed) {
 				return with_robust_shm_lock(
 					impl->should_lock, from_syscall,
 					map_lock, [&]() -> long {
-						if constexpr (is_pop)
-							return impl->map_pop_elem(
-								value,
-								from_syscall);
-						else if constexpr (is_hash) {
+						if constexpr (is_hash) {
 							// Per-cpu hashes take
 							// the non-blocking
 							// userspace entry.
-							if (is_percpu_map_type(
-								    type))
+							if (is_percpu_map_type(type))
 								return impl->lookup_and_delete_userspace(
-									key,
-									value,
-									from_syscall);
-							return impl->lookup_and_delete(
-								key, value,
-								from_syscall);
-						} else
-							return impl->lookup_and_delete(
-								key, value,
-								from_syscall);
+									key, value, from_syscall);
+							return impl->lookup_and_delete(key, value, from_syscall);
+						} else {
+							if (!key)
+								return -EINVAL;
+							auto h = stack_trace_abi(impl);
+							return bpftime_rs_stacktrace_remove(
+								&h, *static_cast<const uint32_t *>(key),
+								static_cast<uint64_t *>(value));
+						}
 					});
 			}
 			return unsupported_map_op(type,
@@ -1014,11 +1133,23 @@ long bpf_map_handler::map_peek_elem(void *value, bool from_syscall) const
 		[&]() BPFTIME_ALWAYS_INLINE { return map_impl_ptr.get(); },
 		[&](auto *impl) -> long {
 			using impl_t = std::remove_cvref_t<decltype(*impl)>;
-			if constexpr (is_queue_or_stack_v<impl_t>)
-				return impl->map_peek_elem(value, from_syscall);
-			else if constexpr (is_bloom_filter_v<impl_t>)
-				return impl->map_peek_elem(value);
-			return unsupported_map_op(type, "map_peek_elem");
+			if constexpr (is_queue_or_stack_v<impl_t>) {
+				if (!value)
+					return -EINVAL;
+				return with_robust_shm_lock(
+					true, from_syscall, impl->lock,
+					[&]() -> long {
+						auto h = queue_stack_abi(impl, type == bpf_map_type::BPF_MAP_TYPE_STACK);
+						return bpftime_rs_queue_stack_read(
+							&h, static_cast<uint8_t *>(value), 0);
+					}, "queue_stack_map");
+			} else if constexpr (is_bloom_filter_v<impl_t>) {
+				auto h = bloom_abi(impl);
+				return bpftime_rs_bloom_peek(
+					&h, static_cast<const uint8_t *>(value));
+			} else {
+				return unsupported_map_op(type, "map_peek_elem");
+			}
 		},
 		[&] { return unsupported_map_op(type, "map_peek_elem"); });
 }

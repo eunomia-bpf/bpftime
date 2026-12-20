@@ -1,4 +1,3 @@
-#include "bpf_map/userspace/stack_trace_map.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "unit-test/common_def.hpp"
 #include <algorithm>
@@ -33,14 +32,14 @@ bool find_colliding_stacks(uint32_t max_entries, size_t size_a, size_t size_b,
 	for (int i = 0; i < 20000; i++) {
 		auto v = make_stack(size_a);
 		occupied.emplace(
-			stack_trace_map::hash_stack_frames(v.data(), v.size()) %
+			bpftime_rs_hash_stack_frames(v.data(), v.size()) %
 				max_entries,
 			v);
 	}
 	for (int i = 0; i < 20000; i++) {
 		auto v = make_stack(size_b);
 		uint32_t bucket =
-			stack_trace_map::hash_stack_frames(v.data(), v.size()) %
+			bpftime_rs_hash_stack_frames(v.data(), v.size()) %
 			max_entries;
 		auto it = occupied.find(bucket);
 		if (it != occupied.end() && it->second != v) {
@@ -58,18 +57,20 @@ TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 {
 	shm_remove remover(SHM_NAME);
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
-	stack_trace_map_impl impl(mem, 4, 255 * 8, 1000);
+	stack_trace_map_data impl(mem, 4, 255 * 8, 1000);
+	StackTraceMap h{ impl.max_entries, impl.max_stack_entries, impl.pool_size, impl.max_stack_entries + 1,
+			 impl.buckets.data(), impl.slots.data(), &impl.free_head };
 
 	// Basic insert, lookup, delete.
 	std::vector<uint64_t> basic{ 1, 2, 3, 4, 5 };
-	int id = impl.fill_stack_trace(basic.data(), basic.size(), false, false);
+	int id = bpftime_rs_stacktrace_fill(&h, basic.data(), basic.size(), false, false);
 	REQUIRE(id >= 0);
-	auto *got = static_cast<uint64_t *>(impl.elem_lookup(&id));
+	auto *got = static_cast<uint64_t *>(bpftime_rs_stacktrace_lookup(&h, id));
 	REQUIRE(got != nullptr);
 	REQUIRE(std::equal(basic.begin(), basic.end(), got));
-	REQUIRE(impl.elem_delete(&id) == 0);
-	REQUIRE(impl.elem_lookup(&id) == nullptr);
-	REQUIRE(impl.elem_delete(&id) == -ENOENT);
+	REQUIRE(bpftime_rs_stacktrace_remove(&h, id, nullptr) == 0);
+	REQUIRE(bpftime_rs_stacktrace_lookup(&h, id) == nullptr);
+	REQUIRE(bpftime_rs_stacktrace_remove(&h, id, nullptr) == -ENOENT);
 
 	// Equal-size and different-size hash collisions: -EEXIST without reuse,
 	// replacement with BPF_F_REUSE_STACKID, dedup on identical stack, and
@@ -78,24 +79,20 @@ TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 					 std::tuple{ 3UL, 5UL, 0x5678U } }) {
 		std::vector<uint64_t> stk1, stk2;
 		REQUIRE(find_colliding_stacks(1000, sz_a, sz_b, stk1, stk2, seed));
-		int id1 = impl.fill_stack_trace(stk1.data(), stk1.size(), false, false);
+		int id1 = bpftime_rs_stacktrace_fill(&h, stk1.data(), stk1.size(), false, false);
 		REQUIRE(id1 >= 0);
-		REQUIRE(impl.fill_stack_trace(stk2.data(), stk2.size(), false, false) ==
-			-EEXIST);
+		REQUIRE(bpftime_rs_stacktrace_fill(&h, stk2.data(), stk2.size(), false, false) == -EEXIST);
 		REQUIRE(std::equal(stk1.begin(), stk1.end(),
-				   static_cast<uint64_t *>(impl.elem_lookup(&id1))));
+				   static_cast<uint64_t *>(bpftime_rs_stacktrace_lookup(&h, id1))));
 		// BPF_F_FAST_STACK_CMP reuses id without overwriting.
-		REQUIRE(impl.fill_stack_trace(stk2.data(), stk2.size(), false, true) ==
-			id1);
+		REQUIRE(bpftime_rs_stacktrace_fill(&h, stk2.data(), stk2.size(), false, true) == id1);
 		// BPF_F_REUSE_STACKID replaces the slot with stk2.
-		REQUIRE(impl.fill_stack_trace(stk2.data(), stk2.size(), true, false) ==
-			id1);
+		REQUIRE(bpftime_rs_stacktrace_fill(&h, stk2.data(), stk2.size(), true, false) == id1);
 		REQUIRE(std::equal(stk2.begin(), stk2.end(),
-				   static_cast<uint64_t *>(impl.elem_lookup(&id1))));
+				   static_cast<uint64_t *>(bpftime_rs_stacktrace_lookup(&h, id1))));
 		// Identical stack deduplicates to the same id.
-		REQUIRE(impl.fill_stack_trace(stk2.data(), stk2.size(), false, false) ==
-			id1);
-		REQUIRE(impl.elem_delete(&id1) == 0);
+		REQUIRE(bpftime_rs_stacktrace_fill(&h, stk2.data(), stk2.size(), false, false) == id1);
+		REQUIRE(bpftime_rs_stacktrace_remove(&h, id1, nullptr) == 0);
 	}
 }
 
@@ -105,7 +102,9 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 	constexpr uint32_t N = 128, T = 8, ROUNDS = 64;
 	shm_remove remover(SHM_NAME);
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
-	stack_trace_map_impl impl(mem, 4, 64, N);
+	stack_trace_map_data impl(mem, 4, 64, N);
+	StackTraceMap h{ impl.max_entries, impl.max_stack_entries, impl.pool_size, impl.max_stack_entries + 1,
+			 impl.buckets.data(), impl.slots.data(), &impl.free_head };
 	uint64_t stacks[T][3], seed = 1;
 	uint32_t ids[T]{};
 	for (uint32_t t = 0; t < T; ++t) {
@@ -113,7 +112,7 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 			stacks[t][0] = seed++;
 			stacks[t][1] = 0x1000 + t;
 			stacks[t][2] = 0x2000 + t;
-			ids[t] = stack_trace_map::hash_stack_frames(stacks[t], 3) % N;
+			ids[t] = bpftime_rs_hash_stack_frames(stacks[t], 3) % N;
 		} while (std::find(ids, ids + t, ids[t]) != ids + t);
 	}
 	// 8 x 64 = 512 alloc/free cycles, more than twice the N + 64 slot
@@ -125,16 +124,14 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 		ths[t] = std::thread([&, t] {
 			uint64_t out[8];
 			for (uint32_t i = 0; i < ROUNDS; ++i) {
-				if (impl.fill_stack_trace(stacks[t], 3, true,
-							  false) != (int)ids[t])
+				if (bpftime_rs_stacktrace_fill(&h, stacks[t], 3, true, false) != (int)ids[t])
 					bad++;
-				auto *p = (uint64_t *)impl.elem_lookup(&ids[t]);
+				auto *p = (uint64_t *)bpftime_rs_stacktrace_lookup(&h, ids[t]);
 				if (!(p && std::equal(stacks[t], stacks[t] + 3, p)))
 					bad++;
-				if (impl.lookup_and_delete(&ids[t], out, false) != 0)
+				if (bpftime_rs_stacktrace_remove(&h, ids[t], out) != 0)
 					bad++;
-				if (!(std::equal(stacks[t], stacks[t] + 3, out) &&
-				      out[3] == 0))
+				if (!(std::equal(stacks[t], stacks[t] + 3, out) && out[3] == 0))
 					bad++;
 			}
 		});
@@ -143,5 +140,5 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 		th.join();
 	REQUIRE(bad.load() == 0);
 	for (uint32_t id = 0; id < N; ++id)
-		REQUIRE(impl.elem_lookup(&id) == nullptr);
+		REQUIRE(bpftime_rs_stacktrace_lookup(&h, id) == nullptr);
 }

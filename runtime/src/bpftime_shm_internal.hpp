@@ -7,7 +7,6 @@
 #define _BPFTIME_SHM_INTERNAL
 #include "bpf_map/userspace/array_map.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
-#include "bpf_map/userspace/stack_trace_map.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
@@ -589,9 +588,6 @@ public:
 	bool is_perf_event_handler_fd(int fd) const;
 	bool is_software_perf_event_handler_fd(int fd) const;
 
-	bool is_stack_trace_map_fd(int fd) const;
-	std::optional<stack_trace_map_impl *>
-	try_get_stack_trace_impl(int fd) const;
 
 	std::optional<ringbuf_map_impl *>
 	try_get_ringbuf_map_impl(int fd) const;
