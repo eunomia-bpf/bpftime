@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Foreign buffers must be valid for their supplied lengths. OS access stays in C++.
+// Foreign buffers must be valid for their supplied lengths.
 use crate::sys::{EINVAL, ENOSPC};
 use core::ffi::{c_char, c_int};
 extern "C" {
@@ -68,6 +68,118 @@ pub(crate) mod algorithms {
 
     pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
         path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[forbid(unsafe_code)]
+pub(crate) mod identity {
+    use crate::ffi::procfs::{inode, proc_bytes};
+    use core::ffi::CStr;
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
+
+    static DEV: AtomicU64 = AtomicU64::new(0);
+    static INO: AtomicU64 = AtomicU64::new(0);
+    static CGROUP: AtomicU64 = AtomicU64::new(0);
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    pub fn reset() {
+        // A child may change PID namespace or cgroup at fork.
+        INO.store(0, Relaxed);
+        STATE.store(0, Relaxed);
+    }
+
+    pub fn own_namespace(dev: u64, ino: u64) -> bool {
+        let mut cached = INO.load(Acquire);
+        if cached == 0 {
+            let mut device = 0;
+            cached = inode(c"/proc/self/ns/pid", Some(&mut device));
+            if cached == 0 {
+                cached = u64::MAX; // Cache unavailable procfs too.
+            }
+            DEV.store(device, Relaxed);
+            INO.store(cached, Release);
+        }
+        cached != u64::MAX && ino == cached && dev == DEV.load(Relaxed)
+    }
+
+    pub fn cgroup(cache: bool) -> u64 {
+        if !cache {
+            return 0;
+        }
+        if STATE.load(Acquire) != 2 {
+            let id = read_cgroup().unwrap_or(0);
+            match STATE.compare_exchange(0, 1, AcqRel, Acquire) {
+                Ok(_) => {
+                    CGROUP.store(id, Relaxed);
+                    STATE.store(2, Release);
+                }
+                Err(1) => return id, // Never wait on a publisher.
+                _ => {}
+            }
+        }
+        CGROUP.load(Relaxed)
+    }
+
+    // Groups may be arbitrarily long. Match only line starts and stream
+    // past other fields without allocating or truncating at read boundaries.
+    fn field(bytes: &mut impl Iterator<Item = u8>, prefix: &[u8]) -> Option<()> {
+        let mut input = bytes.peekable();
+        while input.peek().is_some() {
+            let mut line = input.by_ref().take_while(|&b| b != b'\n');
+            if prefix.iter().all(|&b| line.next() == Some(b)) {
+                return Some(());
+            }
+            line.for_each(drop);
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_cgroup() -> Option<u64> {
+        // Only the unified hierarchy has a v2 ID. Reject truncated files.
+        let mut path = [0; 4100];
+        let mut left = path.len() - 1;
+        let file = proc_bytes(c"/proc/self/cgroup")?;
+        let mut bytes = file.take(left).inspect(|_| left -= 1);
+        field(&mut bytes, b"0::/")?;
+        let suffix = bytes.by_ref().take_while(|&b| b != b'\n');
+        let mut dest = path.iter_mut();
+        for b in b"/sys/fs/cgroup/".iter().copied().chain(suffix) {
+            *dest.next()? = b;
+        }
+        bytes.for_each(drop);
+        let name = CStr::from_bytes_until_nul(&path).ok()?;
+        (left > 0).then(|| inode(name, None))
+    }
+
+    fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
+        let mut path = [0; 1024 + b"/thread-self/status".len()];
+        for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
+            *dst = b;
+        }
+        let mut bytes = proc_bytes(CStr::from_bytes_until_nul(&path).ok()?)?;
+        field(&mut bytes, b"NSpid:")?;
+        let mut pid = 0i32;
+        let mut start = true;
+        let line = bytes.take_while(|&b| b != b'\n');
+        for b in line.skip_while(u8::is_ascii_whitespace) {
+            match b {
+                b'+' if start => (),
+                b'0'..=b'9' => pid = pid.checked_mul(10)?.checked_add((b - b'0') as i32)?,
+                0 | b' ' | b'\t' => break,
+                _ => return None,
+            }
+            start = false;
+        }
+        (pid > 0).then_some(pid as u32)
+    }
+
+    pub fn translate(root: &[u8], local: u64) -> u64 {
+        let pid = nspid(root, b"/self/status").unwrap_or((local >> 32) as u32);
+        let tid = nspid(root, b"/thread-self/status").unwrap_or(local as u32);
+        (u64::from(pid) << 32) | u64::from(tid)
     }
 }
 // Copy possibly unaligned arguments into local storage, validate the kernel

@@ -111,7 +111,7 @@ TEST_CASE("PID namespace identity translates on cache fill and refreshes on fork
 		status << "Groups:";
 		for (int i = 0; i < 1024; ++i)
 			status << " 12345";
-		status << "\nNSpid:\t40001\t1\n";
+		status << "\n\nNSpid:\t40001\t1\n";
 	}
 	std::ofstream(root / "thread-self/status") << "NSpid:\t40002\t2\n";
 	pid_t child = fork();
@@ -196,10 +196,6 @@ TEST_CASE("PID namespace identity hot path makes no system calls")
 
 #include <cerrno>
 #include <sys/stat.h>
-
-extern "C" uint64_t bpftime_get_ns_current_pid_tgid(uint64_t, uint64_t,
-						    uint64_t, uint64_t,
-						    uint64_t);
 
 TEST_CASE("bpf_get_ns_current_pid_tgid answers for the own PID namespace")
 {

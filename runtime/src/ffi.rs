@@ -523,6 +523,97 @@ pub unsafe extern "C" fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> 
     lpm_trie::bpftime_runtime_rs_lpm_entry_count(base)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod procfs {
+    use super::*;
+    use helpers::identity;
+    extern "C" {
+        fn open(path: *const c_char, flags: i32, ...) -> i32;
+        fn read(fd: i32, data: *mut u8, size: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn __errno_location() -> *const i32;
+        pub(super) fn bpftime_host_local_identity() -> u64;
+        fn bpftime_host_inode(path: *const c_char, dev: *mut u64) -> u64;
+        static bpftime_identity_atfork_status: i32;
+    }
+
+    pub(crate) fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
+        unsafe { bpftime_host_inode(path.as_ptr(), dev.map_or(core::ptr::null_mut(), |d| d)) }
+    }
+
+    pub(crate) fn proc_bytes(path: &CStr) -> Option<impl Iterator<Item = u8>> {
+        struct File(i32);
+        impl Drop for File {
+            fn drop(&mut self) {
+                unsafe { close(self.0) };
+            }
+        }
+        let fd = unsafe { open(path.as_ptr(), 0o2004000) }; // O_CLOEXEC | O_NONBLOCK
+        if fd < 0 {
+            return None;
+        }
+        let file = File(fd);
+        let mut buf = [0; 512];
+        let (mut pos, mut end) = (0, 0);
+        Some(core::iter::from_fn(move || {
+            let File(fd) = &file; // Capture the owner, not just its descriptor.
+            while pos == end {
+                end = match unsafe { read(*fd, buf.as_mut_ptr(), buf.len()) } {
+                    n if n > 0 => n as usize,
+                    -1 if unsafe { *__errno_location() } == 4 => continue, // EINTR
+                    _ => return None,
+                };
+                pos = 0;
+            }
+            pos += 1;
+            buf.get(pos - 1).copied()
+        }))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn bpftime_rs_reset_identity() {
+        identity::reset()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn bpftime_rs_host_identity(cfg: *const BootstrapConfig, id: u64) -> u64 {
+        if cfg.is_null() {
+            return id;
+        }
+        let root = &*core::ptr::addr_of!((*cfg).host_procfs).cast::<[u8; 1024]>();
+        CStr::from_bytes_until_nul(root).map_or(id, |p| identity::translate(p.to_bytes(), id))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn bpftime_get_current_cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        identity::cgroup(unsafe { bpftime_identity_atfork_status } == 0)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
+    dev: u64,
+    ino: u64,
+    dst: u64,
+    size: u64,
+    _: u64,
+) -> u64 {
+    // The verifier supplies a writable output buffer. An invalid size or
+    // namespace clears it, including on platforms without PID namespaces.
+    if dst == 0 || size > isize::MAX as u64 || dst.checked_add(size).is_none() {
+        return (-sys::EINVAL) as u64;
+    }
+    #[cfg(target_os = "linux")]
+    if size == 8 && helpers::identity::own_namespace(dev, ino) {
+        let id = procfs::bpftime_host_local_identity();
+        (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]);
+        return 0;
+    }
+    core::ptr::write_bytes(dst as *mut u8, 0, size as usize);
+    let unsupported = cfg!(target_os = "macos") && size == 8; // Darwin EOPNOTSUPP
+    -(if unsupported { 102 } else { sys::EINVAL }) as u64
+}
+
 #[no_mangle]
 pub extern "C" fn bpftime_rs_prng_seed(ns: u64, counter: u64, stack: u64) -> u64 {
     algorithms::seed(ns, counter, stack)
