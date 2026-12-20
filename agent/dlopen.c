@@ -8,7 +8,6 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
-#include <time.h>
 #include <unistd.h>
 
 typedef void (*control_fn)(const char *);
@@ -52,23 +51,14 @@ void configure_logger(const char *sink)
 
 void quiesce_agent_for_process_exit(void)
 {
-	// A host lock held by this thread (e.g. stderr) can block detach.
-	// Give an in-flight update at most one second to finish.
-	struct timespec deadline, now;
-	bool timed = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
-	if (timed)
-		++deadline.tv_sec;
+	// Cold teardown must not race an update owned by another thread.
 	enum agent_state current = state;
 	for (;;) {
 		if (current == EXITING)
 			return;
 		// Only the updater itself or a fork child can skip the wait.
 		if (current == UPDATING && session_pid == getpid() &&
-		    updating_tid != pthread_self() && timed &&
-		    clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
-		    (now.tv_sec < deadline.tv_sec ||
-		     (now.tv_sec == deadline.tv_sec &&
-		      now.tv_nsec < deadline.tv_nsec))) {
+		    updating_tid != pthread_self()) {
 			sched_yield();
 			current = state;
 			continue;
