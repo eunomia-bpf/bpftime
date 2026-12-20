@@ -98,6 +98,57 @@ struct parent_shm_guard {
 
 enum class live_pid_set { alive_agent, syscall_server };
 
+void child_env(const char *key, const char *value)
+{
+	if (value ? setenv(key, value, 1) : unsetenv(key))
+		_exit(126);
+}
+
+// Capture both host streams for the preload logging checks.
+struct capture {
+	int pipefd[2];
+	pid_t pid;
+
+	capture(const std::string &shm, const char *library)
+	{
+		REQUIRE(pipe(pipefd) == 0);
+		pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid) {
+			close(pipefd[1]);
+			return;
+		}
+		close(pipefd[0]);
+		if (dup2(pipefd[1], STDOUT_FILENO) < 0 ||
+		    dup2(pipefd[1], STDERR_FILENO) < 0)
+			_exit(125);
+		close(pipefd[1]);
+		child_env("BPFTIME_LOG_OUTPUT", nullptr);
+		child_env("SPDLOG_LEVEL", nullptr);
+		child_env("BPFTIME_GLOBAL_SHM_NAME", shm.c_str());
+		child_env("LD_PRELOAD", library);
+	}
+
+	helper_result finish()
+	{
+		helper_result result{};
+		char buf[4096];
+		for (;;) {
+			auto n = read(pipefd[0], buf, sizeof(buf));
+			if (n > 0)
+				result.output.append(buf, n);
+			else if (!n)
+				break;
+			else
+				REQUIRE(errno == EINTR);
+		}
+		close(pipefd[0]);
+		while (waitpid(pid, &result.status, 0) < 0)
+			REQUIRE(errno == EINTR);
+		return result;
+	}
+};
+
 helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 				    const char *max_fd_count,
 				    const char *log_output,
@@ -116,71 +167,23 @@ helper_result run_allocation_helper(const char *mode, const char *memory_mb,
 		boost::interprocess::shared_memory_object::remove(
 			shm_name.c_str());
 	}
-	int output_pipe[2];
-	REQUIRE(pipe(output_pipe) == 0);
-
-	pid_t pid = fork();
-	REQUIRE(pid >= 0);
-	if (pid == 0) {
-		close(output_pipe[0]);
-		if (dup2(output_pipe[1], STDOUT_FILENO) == -1 ||
-		    dup2(output_pipe[1], STDERR_FILENO) == -1) {
-			_exit(125);
-		}
-		close(output_pipe[1]);
-		if (unsetenv("BPFTIME_LOG_OUTPUT") != 0 ||
-		    unsetenv("SPDLOG_LEVEL") != 0 ||
-		    unsetenv("BPFTIME_SHM_MEMORY_MB") != 0 ||
-		    unsetenv("BPFTIME_MAX_FD_COUNT") != 0 ||
-		    setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
-		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
-			    0 ||
-		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
-			    0) {
-			_exit(126);
-		}
-		if (memory_mb != nullptr &&
-		    setenv("BPFTIME_SHM_MEMORY_MB", memory_mb, 1) != 0)
-			_exit(126);
-		if (max_fd_count != nullptr &&
-		    setenv("BPFTIME_MAX_FD_COUNT", max_fd_count, 1) != 0)
-			_exit(126);
-		if (log_output != nullptr &&
-		    setenv("BPFTIME_LOG_OUTPUT", log_output, 1) != 0)
-			_exit(126);
-		if (log_level != nullptr &&
-		    setenv("SPDLOG_LEVEL", log_level, 1) != 0)
-			_exit(126);
+	capture child(shm_name, BPFTIME_SYSCALL_SERVER_LIBRARY);
+	if (!child.pid) {
+		child_env("BPFTIME_SHM_MEMORY_MB", memory_mb);
+		child_env("BPFTIME_MAX_FD_COUNT", max_fd_count);
+		child_env("BPFTIME_LOG_OUTPUT", log_output);
+		child_env("SPDLOG_LEVEL", log_level);
 		execl(BPFTIME_SHM_ALLOCATION_TEST_HELPER,
 		      BPFTIME_SHM_ALLOCATION_TEST_HELPER, mode, nullptr);
 		_exit(127);
 	}
 
-	close(output_pipe[1]);
-	std::string output;
-	char buffer[4096];
-	for (;;) {
-		ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-		if (count > 0) {
-			output.append(buffer, static_cast<size_t>(count));
-			continue;
-		}
-		if (count == -1 && errno == EINTR)
-			continue;
-		REQUIRE(count == 0);
-		break;
-	}
-	close(output_pipe[0]);
-
-	int status = 0;
-	while (waitpid(pid, &status, 0) == -1) {
-		REQUIRE(errno == EINTR);
-	}
+	auto result = child.finish();
 	if (cleanup_shm) {
 		boost::interprocess::shared_memory_object::remove(
 			shm_name.c_str());
 	}
-	return { status, std::move(output) };
+	return result;
 }
 
 bool wait_for_file(const std::string &path)
@@ -206,39 +209,18 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 	unlink(release_file.c_str());
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
 
-	int output_pipe[2];
-	REQUIRE(pipe(output_pipe) == 0);
-	pid_t pid = fork();
-	REQUIRE(pid >= 0);
-	if (pid == 0) {
-		close(output_pipe[0]);
-		if (dup2(output_pipe[1], STDOUT_FILENO) == -1 ||
-		    dup2(output_pipe[1], STDERR_FILENO) == -1) {
-			_exit(125);
-		}
-		close(output_pipe[1]);
-		if (unsetenv("BPFTIME_LOG_OUTPUT") != 0 ||
-		    unsetenv("SPDLOG_LEVEL") != 0 ||
-		    setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
-		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
-			    0 ||
-		    setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) != 0 ||
-		    setenv("BPFTIME_MAX_FD_COUNT", "128", 1) != 0 ||
-		    setenv("BPFTIME_HELPER_READY_FILE", ready_file.c_str(),
-			   1) != 0 ||
-		    setenv("BPFTIME_HELPER_RELEASE_FILE", release_file.c_str(),
-			   1) != 0 ||
-		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
-			    0) {
-			_exit(126);
-		}
+	capture child(shm_name, BPFTIME_SYSCALL_SERVER_LIBRARY);
+	if (!child.pid) {
+		child_env("BPFTIME_SHM_MEMORY_MB", "4");
+		child_env("BPFTIME_MAX_FD_COUNT", "128");
+		child_env("BPFTIME_HELPER_READY_FILE", ready_file.c_str());
+		child_env("BPFTIME_HELPER_RELEASE_FILE", release_file.c_str());
 		execl(BPFTIME_SHM_ALLOCATION_TEST_HELPER,
 		      BPFTIME_SHM_ALLOCATION_TEST_HELPER, "startup-wait",
 		      nullptr);
 		_exit(127);
 	}
 
-	close(output_pipe[1]);
 	REQUIRE(wait_for_file(ready_file));
 
 	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
@@ -262,29 +244,11 @@ helper_result run_waiting_helper_with_live_pid(const std::string &shm_name,
 		REQUIRE(release.good());
 	}
 
-	std::string output;
-	char buf[256];
-	for (;;) {
-		ssize_t bytes_read = read(output_pipe[0], buf, sizeof(buf));
-		if (bytes_read < 0) {
-			REQUIRE(errno == EINTR);
-			continue;
-		}
-		if (bytes_read == 0) {
-			break;
-		}
-		output.append(buf, buf + bytes_read);
-	}
-	close(output_pipe[0]);
-
-	int status = 0;
-	while (waitpid(pid, &status, 0) == -1) {
-		REQUIRE(errno == EINTR);
-	}
+	auto result = child.finish();
 	parent_shm.cleanup();
 	unlink(ready_file.c_str());
 	unlink(release_file.c_str());
-	return { status, std::move(output) };
+	return result;
 }
 
 helper_result run_agent_without_shm(bool load_with_dlopen = false)
@@ -292,29 +256,9 @@ helper_result run_agent_without_shm(bool load_with_dlopen = false)
 	const std::string shm_name = "bpftime-agent-missing-shm-test-" +
 				     std::to_string(getpid());
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	int output_pipe[2];
-	REQUIRE(pipe(output_pipe) == 0);
-
-	pid_t pid = fork();
-	REQUIRE(pid >= 0);
-	if (pid == 0) {
-		close(output_pipe[0]);
-		if (dup2(output_pipe[1], STDOUT_FILENO) == -1 ||
-		    dup2(output_pipe[1], STDERR_FILENO) == -1) {
-			_exit(125);
-		}
-		close(output_pipe[1]);
-		if (unsetenv("BPFTIME_LOG_OUTPUT") != 0 ||
-		    unsetenv("SPDLOG_LEVEL") != 0 ||
-		    setenv("HOME", "/proc/bpftime-unwritable-home", 1) != 0 ||
-		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) !=
-			    0 ||
-		    setenv("BPFTIME_TEST_AGENT_LIBRARY", BPFTIME_AGENT_LIBRARY,
-			   1) != 0 ||
-		    (load_with_dlopen ? unsetenv("LD_PRELOAD") :
-			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1)) != 0) {
-			_exit(126);
-		}
+	capture child(shm_name, load_with_dlopen ? nullptr : BPFTIME_AGENT_LIBRARY);
+	if (!child.pid) {
+		child_env("BPFTIME_TEST_AGENT_LIBRARY", BPFTIME_AGENT_LIBRARY);
 		execl(BPFTIME_SHM_ALLOCATION_TEST_HELPER,
 		      BPFTIME_SHM_ALLOCATION_TEST_HELPER,
 		      load_with_dlopen ? "agent-dlopen" : "check-sigusr1",
@@ -322,28 +266,9 @@ helper_result run_agent_without_shm(bool load_with_dlopen = false)
 		_exit(127);
 	}
 
-	close(output_pipe[1]);
-	std::string output;
-	char buffer[4096];
-	for (;;) {
-		ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-		if (count > 0) {
-			output.append(buffer, static_cast<size_t>(count));
-			continue;
-		}
-		if (count == -1 && errno == EINTR)
-			continue;
-		REQUIRE(count == 0);
-		break;
-	}
-	close(output_pipe[0]);
-
-	int status = 0;
-	while (waitpid(pid, &status, 0) == -1) {
-		REQUIRE(errno == EINTR);
-	}
+	auto result = child.finish();
 	boost::interprocess::shared_memory_object::remove(shm_name.c_str());
-	return { status, std::move(output) };
+	return result;
 }
 
 size_t count_occurrences(const std::string &text, const std::string &needle)
@@ -385,90 +310,58 @@ TEST_CASE("Syscall server passes unsupported software perf configs to kernel",
 	REQUIRE(WEXITSTATUS(result.status) == 0);
 }
 
-TEST_CASE("Syscall server keeps logger sink failures off host stdio",
+TEST_CASE("Syscall server keeps silent and failed sinks off host stdio",
 	  "[allocation][syscall_server][logging]")
 {
-	auto result =
-		run_allocation_helper("startup", "64", "1048576", "/dev/full");
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 100);
-	REQUIRE(result.output.empty());
+	env_var_guard guard("HOME");
+	char home[] = "/tmp/bpftime-home-XXXXXX";
+	REQUIRE(mkdtemp(home));
+	REQUIRE(setenv("HOME", home, 1) == 0);
+	auto check = [](const char *target, const char *level = nullptr) {
+		CAPTURE(target, level);
+		auto result = run_allocation_helper("startup", "64", "1048576",
+						    target, level);
+		REQUIRE(WIFEXITED(result.status));
+		REQUIRE(WEXITSTATUS(result.status) == 100);
+		REQUIRE(result.output.empty());
+	};
+	check(nullptr);
+	check(nullptr, "info");
+	check("", "info");
+	check("/dev/full");
+	check("console", "stderr=off");
+	REQUIRE(rmdir(home) == 0);
 }
 
-TEST_CASE("Syscall server keeps default logging off host stdio",
-	  "[allocation][syscall_server][logging]")
-{
-	auto result =
-		run_allocation_helper("startup", "64", "1048576", nullptr);
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 100);
-	REQUIRE(result.output.empty());
-}
-
-TEST_CASE("Global log level cannot enable default host stdio",
-	  "[allocation][syscall_server][logging]")
-{
-	auto result = run_allocation_helper("startup", "64", "1048576", nullptr,
-					    "info");
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 100);
-	REQUIRE(result.output.empty());
-}
-
-TEST_CASE("File logger is installed before syscall startup",
-	  "[allocation][syscall_server][logging]")
-{
-	const std::string log_path = "/tmp/bpftime-syscall-startup-" +
-				     std::to_string(getpid()) + ".log";
-	unlink(log_path.c_str());
-	auto result = run_allocation_helper("perf-mmap", "4", "128",
-					    log_path.c_str());
-	std::ifstream log(log_path);
-	std::string contents{ std::istreambuf_iterator<char>(log), {} };
-	unlink(log_path.c_str());
-
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
-	REQUIRE(contents.find("Starting syscall server") != std::string::npos);
-	REQUIRE(contents.find("bpftime-syscall-server started") !=
-		std::string::npos);
-}
-
-TEST_CASE("Syscall server preserves the console logger level name",
-	  "[allocation][syscall_server][logging]")
-{
-	auto result = run_allocation_helper("startup", "64", "1048576",
-					    "console", "stderr=off");
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 100);
-	REQUIRE(result.output.empty());
-}
-
-TEST_CASE("Syscall server exits safely with debug file logging",
+TEST_CASE("File logger rotates before syscall startup and exits safely",
 	  "[allocation][syscall_server][logging][cleanup]")
 {
-	const std::string log_path = "/tmp/bpftime-syscall-exit-" +
-				     std::to_string(getpid()) + ".log";
-	unlink(log_path.c_str());
-	std::string shm_name;
-	auto result = run_allocation_helper("startup-ok", "4", "128",
-					    log_path.c_str(), "debug", false,
-					    &shm_name);
-	std::ifstream log(log_path);
-	std::string contents{ std::istreambuf_iterator<char>(log), {} };
-	unlink(log_path.c_str());
-	const bool shm_was_left =
-		boost::interprocess::shared_memory_object::remove(
-			shm_name.c_str());
-
-	REQUIRE(WIFEXITED(result.status));
-	REQUIRE(WEXITSTATUS(result.status) == 0);
-	REQUIRE(result.output.empty());
-	REQUIRE(contents.find("[debug]") != std::string::npos);
-	REQUIRE(contents.find("bpftime-syscall-server started") !=
-		std::string::npos);
-	REQUIRE_FALSE(shm_was_left);
+	namespace fs = std::filesystem;
+	char dir[] = "/tmp/bpftime-log-XXXXXX";
+	REQUIRE(mkdtemp(dir));
+	const auto path = std::string(dir) + "/runtime.log";
+	constexpr auto cap = 5 << 20;
+	std::string shm;
+	for (auto mode : { "perf-mmap", "startup-ok", "startup-ok" }) {
+		std::ofstream(path).close();
+		fs::resize_file(path, cap);
+		auto result = run_allocation_helper(mode, "4", "128", path.c_str(),
+						    "debug", false, &shm);
+		auto leaked = boost::interprocess::shared_memory_object::remove(shm.c_str());
+		std::ifstream log(path);
+		std::string text{ std::istreambuf_iterator<char>(log), {} };
+		REQUIRE(WIFEXITED(result.status));
+		REQUIRE(WEXITSTATUS(result.status) == 0);
+		REQUIRE(result.output.empty());
+		REQUIRE(text.find("Starting syscall server") != std::string::npos);
+		REQUIRE(text.find("bpftime-syscall-server started") != std::string::npos);
+		REQUIRE(text.find("[debug]") != std::string::npos);
+		REQUIRE_FALSE(leaked);
+	}
+	REQUIRE(fs::file_size(path + ".1") == cap);
+	REQUIRE(fs::file_size(path + ".2") == cap);
+	REQUIRE_FALSE(fs::exists(path + ".3"));
+	fs::remove_all(dir);
 }
 
 TEST_CASE("Agent preload keeps missing shared memory off host stdio",

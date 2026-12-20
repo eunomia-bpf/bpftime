@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! C ABI boundary; map shims remain until Rust owns control state and dispatch.
 //! The one-line-per-symbol table keeps the complete ABI easy to compare.
+use crate::logger::{self, Paths};
 use crate::map::array::{ProgArrayNotify, ProgFdValidate};
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
@@ -1084,4 +1085,39 @@ pub unsafe extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, args: u64) -> u64
         |i| (args as *const u64).add(i).read_unaligned(),
         |p, [a, b, c, d, e]| core::mem::transmute::<Ptr, Callback>(p)(a, b, c, d, e) as u64,
     )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_log_open(
+    name: *const u8,
+    n: usize,
+    paths: *mut u8,
+    size: usize,
+) -> i32 {
+    if name.is_null() || paths.is_null() || size != size_of::<Paths>() || n > 4093 {
+        return -1;
+    }
+    let target = core::slice::from_raw_parts(name, n);
+    env(c"HOME", |home| {
+        logger::setup(target, home, &mut *paths.cast())
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_log_write(
+    fd: i32,
+    paths: *mut u8,
+    header: *const u8,
+    len: usize,
+    msg: *const u8,
+    n: usize,
+) -> i32 {
+    if paths.is_null() || header.is_null() || msg.is_null() {
+        return fd;
+    }
+    if fd < 0 || len.saturating_add(n) >= logger::CAP {
+        return fd;
+    }
+    let head = core::slice::from_raw_parts(header, len);
+    let body = core::slice::from_raw_parts(msg, n);
+    logger::write(fd, &mut *paths.cast(), head, body)
 }

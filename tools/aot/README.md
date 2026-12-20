@@ -228,7 +228,7 @@ Output: 0
 
 `run` prints the executed program's return value to stdout as `Output: <value>`,
 so the result can be consumed without parsing logs. Diagnostics go to the
-configured log sink (`BPFTIME_LOG_OUTPUT`, default `~/.bpftime/runtime.log`), or
+configured file (`BPFTIME_LOG_OUTPUT`, silent by default), or
 to stderr when that variable is set to `console`.
 
 ## Performance Benefits

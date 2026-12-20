@@ -204,6 +204,10 @@ endif()
 # argparse
 add_subdirectory(third_party/argparse)
 
+if(NOT CMAKE_CXX_FLAGS MATCHES "DEFAULT_LOGGER_OUTPUT_PATH")
+  add_compile_definitions(DEFAULT_LOGGER_OUTPUT_PATH="")
+endif()
+
 # main library
 add_subdirectory(vm)
 
