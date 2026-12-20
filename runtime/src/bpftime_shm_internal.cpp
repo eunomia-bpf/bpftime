@@ -856,25 +856,27 @@ int bpftime_shm::add_bpf_map(int fd, const char *name,
 
 int bpftime_shm::dup_bpf_map(int oldfd, int newfd)
 {
-	// dup3(oldfd, oldfd, ...) must fail with EINVAL (dup3(2)); a
-	// negative newfd allocates a fresh slot and never collides.
-	if (newfd >= 0 && oldfd == newfd) {
-		errno = EINVAL;
-		return -1;
-	}
-	auto *source = find_handler<bpf_map_handler>(oldfd);
-	if (!source) {
-		SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
-		errno = EBADF;
-		return -1;
-	}
-	return install_new_handler(newfd, [&](int slot) {
-		// Recheck after the reservation hook, before replacing anything.
-		if (newfd < 0) {
-			source = find_handler<bpf_map_handler>(oldfd);
-			if (!source)
-				return -1;
+	auto validate = [&](int target) -> const bpf_map_handler * {
+		if (target >= 0 && oldfd == target) {
+			errno = EINVAL;
+			return nullptr;
 		}
+		auto *source = find_handler<bpf_map_handler>(oldfd);
+		if (!source) {
+			SPDLOG_ERROR("Expected {} to be a map fd", oldfd);
+			errno = EBADF;
+		}
+		return source;
+	};
+	auto *source = validate(newfd);
+	if (!source)
+		return -1;
+	return install_new_handler(newfd, [&](int slot) {
+		// An automatic reservation can race a close or reuse of oldfd.
+		if (newfd < 0)
+			source = validate(slot);
+		if (!source)
+			return -1;
 #ifdef ENABLE_BPFTIME_VERIFIER
 		// libbpf uses dup3 to move maps onto fds known to the verifier.
 		auto descriptors = verifier::get_map_descriptors();
