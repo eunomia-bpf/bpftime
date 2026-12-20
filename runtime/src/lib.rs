@@ -34,3 +34,4 @@ pub mod helpers;
 pub mod misc_maps;
 pub mod hash_map;
 pub mod shm_atomic;
+pub mod handler_manager;

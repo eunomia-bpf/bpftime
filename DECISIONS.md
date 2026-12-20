@@ -21,6 +21,21 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
   > 每一个 PR 都是必须净减少
 
+- **2026-12-20: move the handler-manager slot table and lookup/alloc/free bookkeeping into the `no_std` Rust crate and delete the C++ `handler_manager.cpp` shell**
+
+  > 立刻马上删掉 cpp runtime里面的东西
+  >
+  > 不要在 cpp 上面来费时间
+  >
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  >
+  > 每一个 rust 重写都必须净减少。header 是不是可自动生成，不算进去。
+
+  - **C++ shell deleted, Rust owns the slot table**: `runtime/src/handler/handler_manager.cpp` (the standalone translation unit holding `find_minimal_unused_idx`, the occupancy branch of `set_handler`, `is_allocated`, `clear_id_at`'s bookkeeping and `clear_all`) is removed from `runtime/CMakeLists.txt` and the tree. Its slot find/is-allocated/claim/clear logic moves into a new `#![no_std]`, no-`alloc`, zero-dependency `runtime/src/handler_manager.rs` (66 lines) exposing five `extern "C"` functions over one preallocated flat byte region. The C++ header keeps the variant payload vector, the long-name spill pool (its `__atomic` 0/1/2 contract and comments are unchanged) and inline lifecycle methods that call the Rust ABI.
+  - **Build-generated C header, nothing checked in**: `runtime/build.rs` already scans `#[no_mangle] pub extern "C" fn` signatures; the five new prototypes are emitted into `${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_runtime_rs.h` automatically, so no hand-written ABI header is added to git and it cannot drift.
+  - **Native no_std/panic gates, no scanner**: the module uses only `core::sync::atomic`, rejects every out-of-range fd with a Linux `errno`, and never indexes or unwraps on the shared-memory region, so no path can panic; the existing `panic = "abort"` profile plus the crate `#[panic_handler]` keep the link-time zero-panic guard and no `std`/`alloc`/external crate enters the static archive (verified offline on `x86_64` and `aarch64-unknown-linux-gnu`).
+  - **Relocatable shared-memory layout and ABI guard**: the Rust region is referenced only through a boost `offset_ptr<uint8_t>` allocated from the segment manager (no raw pointer in shared memory); `shm_abi_version` gains one extra marker so a segment written by the previous layout fails `abi_valid()` and fails open instead of being reinterpreted. The architecture-neutral 6144-slot/2 MiB footprint `static_assert` and every existing invariant/ABI comment are retained.
+
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 
   > 把 cpp 都删掉
