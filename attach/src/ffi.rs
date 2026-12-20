@@ -1,6 +1,23 @@
 //! OS and C ABI boundary. All storage is bounded and owned by the caller.
 use core::{ffi::{c_char, c_void, CStr}, ops::Deref};
 use crate::syscall_parse::Lookup;
+// Standalone links lack runtime's strong personality definition. The weak
+// symbol lets that strong definition win in combined links.
+#[cfg(all(not(test), target_vendor = "apple"))]
+core::arch::global_asm!(
+    ".text",
+    ".globl _rust_eh_personality",
+    ".weak_definition _rust_eh_personality",
+    "_rust_eh_personality:",
+    "ret",
+);
+#[cfg(all(not(test), not(target_vendor = "apple")))]
+core::arch::global_asm!(
+    ".text",
+    ".weak rust_eh_personality",
+    "rust_eh_personality:",
+    "ret",
+);
 #[derive(Clone)]
 pub struct PathBuf { data: [u8; 4096], len: usize }
 impl PathBuf {
