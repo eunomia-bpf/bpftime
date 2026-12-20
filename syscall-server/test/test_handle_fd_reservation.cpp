@@ -16,6 +16,8 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_shm_internal.hpp"
 #include "syscall_context.hpp"
+#include "syscall_server_utils.hpp"
+#include <sys/ioctl.h>
 #include "local_epoll.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -229,6 +231,72 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 			REQUIRE(static_cast<uint32_t>(program.type) == attr.prog_type);
 			REQUIRE(ctx.handle_close(prog_fd) == 0);
 		}
+	}
+
+	SECTION("uprobe SET_BPF releases its reserved link on perf close")
+	{
+		union bpf_attr prog{};
+		prog.prog_type = BPF_PROG_TYPE_KPROBE;
+		prog.insn_cnt = 2;
+		prog.insns = reinterpret_cast<uintptr_t>(return_insns);
+		int bpf = ctx.handle_sysbpf(BPF_PROG_LOAD, &prog, sizeof(prog));
+		REQUIRE(bpf >= 0);
+		perf_event_attr attr{};
+		attr.type = bpftime::determine_uprobe_perf_type();
+		std::string path(bpftime::BPFTIME_LONG_NAME_LEN - 1, 'x');
+		path.front() = '/';
+		attr.config1 = reinterpret_cast<uintptr_t>(path.c_str());
+		int fd = ctx.handle_perfevent(&attr, getpid(), -1, -1, 0);
+		require_reserved_handle(fd);
+		auto &shm = bpftime::shm_holder.global_shared_memory;
+		auto *mgr = shm.get_manager();
+		const auto *perf =
+			shm.find_handler<bpftime::bpf_perf_event_handler>(fd);
+		REQUIRE(perf);
+		const auto &u =
+			std::get<bpftime::uprobe_perf_event_data>(perf->data);
+		const int slot = u.long_name_idx;
+		REQUIRE(mgr->module_name(u) == path);
+		const auto before_attach = count_open_fds();
+		errno = EBUSY;
+		REQUIRE(ctx.handle_ioctl(fd, PERF_EVENT_IOC_SET_BPF, -1) == -1);
+		CHECK(errno == ENOENT);
+		CHECK(count_open_fds() == before_attach);
+		REQUIRE(ctx.handle_ioctl(fd, PERF_EVENT_IOC_SET_BPF, bpf) == 0);
+		CHECK(count_open_fds() == before_attach + 1);
+		int link = mgr->next_live();
+		while (link >= 0 &&
+		       !shm.find_handler<bpftime::bpf_link_handler>(link))
+			link = mgr->next_live(link + 1);
+		REQUIRE(link >= 0);
+		require_reserved_handle(link);
+		CHECK(shm.is_exist_fake_fd(link));
+		// A caller-visible link on the same target still owns its fd.
+		union bpf_attr link_attr{};
+		link_attr.link_create.prog_fd = bpf;
+		link_attr.link_create.target_fd = fd;
+		link_attr.link_create.attach_type = BPF_PERF_EVENT;
+		int visible = ctx.handle_sysbpf(BPF_LINK_CREATE, &link_attr,
+						sizeof(link_attr));
+		require_reserved_handle(visible);
+		REQUIRE(ctx.handle_close(fd) == 0);
+		require_reserved_handle(visible);
+		REQUIRE(ctx.handle_close(visible) == 0);
+		CHECK(count_open_fds() == before_attach - 1);
+		CHECK(fcntl(link, F_GETFD) == -1);
+		CHECK_FALSE(mgr->is_allocated(link));
+		CHECK_FALSE(mgr->get_long_name(slot));
+		REQUIRE(ctx.handle_close(bpf) == 0);
+
+		path += 'x';
+		attr.config1 = reinterpret_cast<uintptr_t>(path.c_str());
+		const auto before_error = count_open_fds();
+		errno = EBUSY;
+		const int rc = ctx.handle_perfevent(&attr, getpid(), -1, -1, 0);
+		const int error = errno;
+		CHECK(rc == -1);
+		CHECK(error == ENAMETOOLONG);
+		CHECK(count_open_fds() == before_error);
 	}
 
 	SECTION("BPF_LINK_CREATE reservation happens before validation")

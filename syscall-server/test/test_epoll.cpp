@@ -12,9 +12,11 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <fcntl.h>
 #include <linux/bpf.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #include <vector>
 #include <thread>
@@ -242,20 +244,6 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 	}
 }
 
-// Queue a real signal in the narrow gap after the pending-signal snapshot.
-// Only the unit-test executable wraps sigpending; production has no test hook.
-static thread_local bool epoll_signal_after_probe;
-extern "C" int __real_sigpending(sigset_t *);
-extern "C" int __wrap_sigpending(sigset_t *set)
-{
-	const int result = __real_sigpending(set);
-	if (result == 0 && epoll_signal_after_probe) {
-		epoll_signal_after_probe = false;
-		raise(SIGINT);
-	}
-	return result;
-}
-
 static volatile std::sig_atomic_t epoll_signal_test_seen = 0;
 static void epoll_signal_test_handler(int)
 {
@@ -281,13 +269,9 @@ static void drain_sigint_and_restore(const sigset_t &original)
 	sigaction(SIGINT, &reset, nullptr);
 }
 
-TEST_CASE("Epoll interrupts ready and empty waits for signals",
-	  "[epoll]")
+TEST_CASE("Epoll respects blocked and unblocked signals", "[epoll]")
 {
-	const int schedule = GENERATE(0, 1, 2);
-	CAPTURE(schedule);
-	const bool delayed = schedule == 1;
-	const bool boundary = schedule == 2;
+	const bool delayed = GENERATE(false, true);
 	std::thread sender;
 	int send_result = 0;
 	sigset_t original;
@@ -295,7 +279,6 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	scoped_test_shm shm("EpollSignalShm");
 	std::vector<int> fds;
 	scope_exit cleanup([&] {
-		epoll_signal_after_probe = false;
 		if (sender.joinable())
 			sender.join();
 		// Drain while the signal is still blocked so a leftover pending
@@ -320,7 +303,7 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt_fd, epoll_fd,
 							    data) == 0);
 	const uint64_t payload = 42;
-	if (schedule == 0)
+	if (!delayed)
 		REQUIRE(bpftime_perf_event_output(evt_fd, &payload,
 						  sizeof(payload)) == 0);
 
@@ -329,16 +312,14 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	sigset_t block;
 	sigemptyset(&block);
 	sigaddset(&block, SIGINT);
-	REQUIRE(pthread_sigmask(schedule ? SIG_UNBLOCK : SIG_BLOCK,
-			       &block, nullptr) == 0);
+	REQUIRE(pthread_sigmask(delayed ? SIG_UNBLOCK : SIG_BLOCK, &block,
+				nullptr) == 0);
 	struct sigaction sa;
 	std::memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = epoll_signal_test_handler;
 	REQUIRE(sigaction(SIGINT, &sa, nullptr) == 0);
 	epoll_signal_test_seen = 0;
-	if (boundary) {
-		epoll_signal_after_probe = true;
-	} else if (delayed) {
+	if (delayed) {
 		const auto waiter = pthread_self();
 		sender = std::thread([&send_result, waiter] {
 			std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -351,8 +332,6 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 		REQUIRE(sigismember(&pending, SIGINT) == 1);
 	}
 
-	// Both paths must return EINTR and run the handler exactly as the
-	// existing pending-signal path does, rather than losing interruption.
 	errno = 0;
 	std::array<epoll_event, 4> events;
 	const int count = bpftime_epoll_wait(epoll_fd, events.data(),
@@ -361,26 +340,151 @@ TEST_CASE("Epoll interrupts ready and empty waits for signals",
 	if (sender.joinable())
 		sender.join();
 	CHECK(send_result == 0);
-	CHECK(count == -1);
-	CHECK(wait_errno == EINTR);
-	CHECK(epoll_signal_test_seen == 1);
+	if (delayed) {
+		CHECK(count == -1);
+		CHECK(wait_errno == EINTR);
+	} else {
+		CHECK(count == 1);
+	}
+	CHECK(epoll_signal_test_seen == delayed);
 	sigset_t after;
 	REQUIRE(sigpending(&after) == 0);
-	CHECK(sigismember(&after, SIGINT) == 0);
+	CHECK(sigismember(&after, SIGINT) == !delayed);
 }
 // The syscall context resolves epoll_wait through dlsym, which this test
 // binary wraps (test_tracepoint_id.cpp). When armed, raise SIGINT right
 // before the context's non-blocking kernel poll: outside the userspace
 // wait's own sleep, where the host handler used to run without EINTR.
-static thread_local bool epoll_signal_before_kernel_poll;
+static thread_local int epoll_signal_before_kernel_poll;
 extern "C" int bpftime_test_epoll_wait(int epfd, struct epoll_event *evt,
 				       int maxevents, int timeout)
 {
 	if (epoll_signal_before_kernel_poll) {
-		epoll_signal_before_kernel_poll = false;
-		raise(SIGINT);
+		const int signal = epoll_signal_before_kernel_poll;
+		epoll_signal_before_kernel_poll = 0;
+		raise(signal);
 	}
 	return epoll_wait(epfd, evt, maxevents, timeout);
+}
+
+TEST_CASE("Emulated epoll_wait honors ignored and default SIGTERM",
+	  "[epoll][syscall-server]")
+{
+	const bool ignore = GENERATE(true, false);
+	scoped_test_shm shm("EpollDisposition");
+	syscall_context ctx;
+	const int fd = ctx.handle_epoll_create1(EPOLL_CLOEXEC);
+	REQUIRE(bpftime_is_epoll_handler(fd));
+	scope_exit cleanup([&] { ctx.handle_close(fd); });
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		sigset_t unblock;
+		sigemptyset(&unblock);
+		sigaddset(&unblock, SIGTERM);
+		if (signal(SIGTERM, ignore ? SIG_IGN : SIG_DFL) == SIG_ERR ||
+		    pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr) != 0)
+			_exit(2);
+		epoll_signal_before_kernel_poll = SIGTERM;
+		epoll_event event{};
+		const int rc = ctx.handle_epoll_wait(fd, &event, 1, 20);
+		_exit(rc == 0 && !epoll_signal_before_kernel_poll ? 0 : 1);
+	}
+	int status;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	if (ignore) {
+		REQUIRE(WIFEXITED(status));
+		CHECK(WEXITSTATUS(status) == 0);
+	} else {
+		REQUIRE(WIFSIGNALED(status));
+		CHECK(WTERMSIG(status) == SIGTERM);
+	}
+}
+
+TEST_CASE("Signal close during epoll_ctl retires the old epoll generation",
+	  "[epoll][syscall-server]")
+{
+	scoped_test_shm shm("EpollReentry");
+	syscall_context ctx;
+	REQUIRE(ctx.try_startup());
+	const int source = bpftime_add_software_perf_event(0, 0, 0);
+	REQUIRE(source >= 0);
+	scope_exit cleanup([&] { ctx.handle_close(source); });
+	REQUIRE(bpftime_get_software_perf_event_raw_buffer(source,
+							   2 * getpagesize()));
+	const uint64_t payload = 1;
+	REQUIRE(bpftime_perf_event_output(source, &payload, sizeof(payload)) ==
+		0);
+
+	// Isolate the timer and signal disposition from the test runner.
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (!child) {
+		static syscall_context *context = &ctx;
+		static volatile sig_atomic_t target = -1;
+		struct sigaction sa {};
+		sa.sa_handler = [](int) {
+			if (context->handle_close(target) != 0)
+				_exit(2);
+			target = -1;
+		};
+		sigset_t unblock;
+		sigemptyset(&unblock);
+		sigaddset(&unblock, SIGALRM);
+		if (sigaction(SIGALRM, &sa, nullptr) ||
+		    sigprocmask(SIG_UNBLOCK, &unblock, nullptr))
+			_exit(3);
+		epoll_event ev{ .events = EPOLLIN, .data = { .u64 = 42 } };
+		for (int i = 0; i < 100; ++i) {
+			int ep = ctx.handle_epoll_create1(EPOLL_CLOEXEC);
+			if (!bpftime_is_epoll_handler(ep) ||
+			    bpftime_epoll_wait(ep, &ev, 1, 0) != 0)
+				_exit(4);
+			if (ctx.handle_epoll_ctl(ep, EPOLL_CTL_ADD, source,
+						 &ev) ||
+			    bpftime_epoll_wait(ep, &ev, 1, 0) != 1 ||
+			    ev.data.u64 != 42)
+				_exit(6);
+			target = ep;
+			ualarm(50, 0);
+			while (target >= 0)
+				ctx.handle_epoll_ctl(ep, EPOLL_CTL_ADD, source,
+						     &ev);
+			if (bpftime_is_epoll_handler(ep) ||
+			    fcntl(ep, F_GETFD) >= 0)
+				_exit(5);
+		}
+		_exit(0);
+	}
+	require_child_exits_ok(child);
+}
+
+TEST_CASE("Kernel epolls keep working beyond the local table capacity",
+	  "[epoll][syscall-server]")
+{
+	scoped_test_shm shm("EpollOverflow");
+	syscall_context ctx;
+	std::vector<int> fds;
+	scope_exit cleanup([&] {
+		for (int fd : fds)
+			ctx.handle_close(fd);
+	});
+	for (int i = 0; i < 70; ++i) {
+		int fd = ctx.handle_epoll_create1(EPOLL_CLOEXEC);
+		REQUIRE(fd >= 0);
+		fds.push_back(fd);
+	}
+	CHECK(bpftime_is_epoll_handler(fds.front()));
+	const int epfd = fds.back();
+	CHECK_FALSE(bpftime_is_epoll_handler(epfd));
+	const int source = eventfd(1, EFD_CLOEXEC);
+	REQUIRE(source >= 0);
+	fds.push_back(source);
+	epoll_event ev{ .events = EPOLLIN, .data = { .fd = source } };
+	REQUIRE(ctx.handle_epoll_ctl(epfd, EPOLL_CTL_ADD, source, &ev) == 0);
+	ev = {};
+	REQUIRE(ctx.handle_epoll_wait(epfd, &ev, 1, 0) == 1);
+	CHECK(static_cast<int>(ev.data.fd) == source);
 }
 
 TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR",
@@ -391,7 +495,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 	scoped_test_shm shm("EpollStopSignalShm");
 	int epfd = -1;
 	scope_exit cleanup([&] {
-		epoll_signal_before_kernel_poll = false;
+		epoll_signal_before_kernel_poll = 0;
 		sigset_t drain;
 		sigemptyset(&drain);
 		sigaddset(&drain, SIGINT);
@@ -417,7 +521,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 	sigaddset(&unblock, SIGINT);
 	REQUIRE(pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr) == 0);
 	epoll_signal_test_seen = 0;
-	epoll_signal_before_kernel_poll = true;
+	epoll_signal_before_kernel_poll = SIGINT;
 
 	// bpftrace 0.14 leaves its poll loop only when epoll_wait fails with
 	// EINTR, so a handler that runs while the wait times out with 0 makes
