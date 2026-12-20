@@ -1,5 +1,4 @@
 #include "catch2/catch_test_macros.hpp"
-#include "bpf_map/userspace/bloom_filter.hpp"
 #include "bpftime_shm.hpp"
 #include <handler/map_handler.hpp>
 #include "../common_def.hpp"
@@ -30,23 +29,23 @@ double theoretical_false_positive_rate(uint32_t max_entries,
 			k);
 }
 
-double measure_false_positive_rate(managed_shared_memory &shm,
-				   BloomHashAlgorithm algo, uint32_t max_entries,
-				   unsigned int nr_hashes, int n_add,
+double measure_false_positive_rate(managed_shared_memory &shm, BloomHashAlgorithm algo,
+				   uint32_t max_entries, unsigned int nr_hashes, int n_add,
 				   int n_probe, uint32_t seed)
 {
-	bloom_filter_map_impl bf(shm, sizeof(uint64_t), max_entries, nr_hashes,
-				 algo);
+	bloom_filter_map_data bf(shm, sizeof(uint64_t), max_entries, nr_hashes, algo);
+	BloomFilter h{ bf._value_size, bf._nr_hashes, bf._hash_seed, bf._bit_array_mask,
+		       static_cast<uint8_t>(algo == BloomHashAlgorithm::JHASH), bf.bit_array.data() };
 	std::mt19937_64 gen(seed);
 	std::uniform_int_distribution<uint64_t> dist(1, UINT64_MAX);
 	std::set<uint64_t> added;
 	while (static_cast<int>(added.size()) < n_add) {
 		uint64_t v = dist(gen);
 		if (added.insert(v).second)
-			REQUIRE(bf.map_push_elem(&v, BPF_ANY) == 0);
+		REQUIRE(bpftime_rs_bloom_push(&h, reinterpret_cast<const uint8_t *>(&v), BPF_ANY) == 0);
 	}
 	for (uint64_t v : added)
-		REQUIRE(bf.map_peek_elem(&v) == 0);
+		REQUIRE(bpftime_rs_bloom_peek(&h, reinterpret_cast<const uint8_t *>(&v)) == 0);
 
 	int false_positives = 0;
 	for (int i = 0; i < n_probe; ++i) {
@@ -54,7 +53,7 @@ double measure_false_positive_rate(managed_shared_memory &shm,
 		do {
 			v = dist(gen);
 		} while (added.count(v) > 0);
-		int rc = bf.map_peek_elem(&v);
+		int rc = bpftime_rs_bloom_peek(&h, reinterpret_cast<const uint8_t *>(&v));
 		if (rc == 0)
 			++false_positives;
 		else
@@ -92,19 +91,31 @@ TEST_CASE("Bloom Filter Constructor Validation", "[bloom_filter][constructor]")
 TEST_CASE("Bloom filter push and peek preserve the map contract", "[bloom_filter]")
 {
 	test_managed_shm env("BloomFilter_basic", 1024 * 1024);
-	bloom_filter_map_impl bf(env.shm, sizeof(int), 100, 5);
+	bloom_filter_map_data bf(env.shm, sizeof(int), 100, 5);
+	BloomFilter h{ bf._value_size, bf._nr_hashes, bf._hash_seed,
+		       bf._bit_array_mask, 0, bf.bit_array.data() };
 	int first = 42, second = 123;
-	REQUIRE(bf.map_peek_elem(&first) == -ENOENT);
-	REQUIRE(bf.map_push_elem(&first, BPF_ANY) == 0);
-	REQUIRE(bf.elem_update(nullptr, &second, BPF_ANY) == 0);
-	REQUIRE(bf.map_peek_elem(&first) == 0);
-	REQUIRE(bf.map_peek_elem(&second) == 0);
+	auto *first_bytes = reinterpret_cast<const uint8_t *>(&first);
+	auto *second_bytes = reinterpret_cast<const uint8_t *>(&second);
+	REQUIRE(bpftime_rs_bloom_peek(&h, first_bytes) == -ENOENT);
+	REQUIRE(bpftime_rs_bloom_push(&h, first_bytes, BPF_ANY) == 0);
+	REQUIRE(bpftime_rs_bloom_push(&h, second_bytes, BPF_ANY) == 0);
+	REQUIRE(bpftime_rs_bloom_peek(&h, first_bytes) == 0);
+	REQUIRE(bpftime_rs_bloom_peek(&h, second_bytes) == 0);
 
 	errno = EDOM;
-	REQUIRE(bf.map_push_elem(&first, BPF_EXIST) == -EINVAL);
-	REQUIRE(bf.map_peek_elem(nullptr) == -EINVAL);
-	REQUIRE(bf.map_pop_elem(&first) == -EOPNOTSUPP);
-	REQUIRE(bf.elem_delete(nullptr) == -EOPNOTSUPP);
+	REQUIRE(bpftime_rs_bloom_push(&h, first_bytes, BPF_EXIST) == -EINVAL);
+	REQUIRE(bpftime_rs_bloom_peek(&h, nullptr) == -EINVAL);
+	bpf_map_attr attr{};
+	attr.type = (int)bpftime::bpf_map_type::BPF_MAP_TYPE_BLOOM_FILTER;
+	attr.value_size = sizeof(int);
+	attr.max_ents = 100;
+	attr.map_extra = 5;
+	bpf_map_handler map(1, "bloom_ops", env.shm, attr);
+	REQUIRE(map.map_init(env.shm) == 0);
+	REQUIRE(map.map_pop_elem(&first) == -ENOTSUP);
+	REQUIRE(map.map_delete_elem(nullptr) == -EOPNOTSUPP);
+	map.map_free(env.shm);
 	REQUIRE(errno == EDOM);
 }
 
