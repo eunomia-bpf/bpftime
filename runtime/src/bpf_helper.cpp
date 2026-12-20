@@ -726,7 +726,7 @@ uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
 	return ctx->cached_host_identity;
 #elif __APPLE__
 	uint64_t tid = 0;
-	if (ctx == nullptr) {
+	if (bpftime_identity_atfork_status != 0 || ctx == nullptr) {
 		pthread_threadid_np(NULL, &tid);
 		return ((uint64_t)getpid() << 32) | tid;
 	}
