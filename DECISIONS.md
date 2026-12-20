@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: make kernel-user maps opt-in for the preload library (#1574)**.
+
+  > 正常来说我们的 agent so 只做 uprobe 也不需要链接 libbpf
+
+  - Uprobes and Linux syscall tracing do not require libbpf. The preload library links the kernel-user map implementation only with `BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP=ON` and libbpf enabled. The syscall server retains kernel-user map support when built with libbpf.
+
 - **2026-12-20: safe Rust boundaries, bounded logging and compiler-native preload safety**.
 
   > ci 要确保通过并且修复
