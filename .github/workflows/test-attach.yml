@@ -93,13 +93,14 @@ jobs:
         run: |
           dnf install -y lcov
 
-      - name: Build for frida uprobe attach tests
+      - name: Build Frida and x86 trap uprobe tests
         run: |
-          cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          cmake --build build --config Debug --target bpftime_frida_uprobe_attach_tests -j$(nproc)
-      - name: Run frida uprobe attach tests
+          cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -DBPFTIME_ENABLE_TRAP_UPROBE=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
+          cmake --build build --config Debug --target bpftime_frida_uprobe_attach_tests bpftime_trap_uprobe_attach_tests -j$(nproc)
+      - name: Run Frida and x86 trap uprobe tests
         run: |
           ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests  "~Test with backtrace"
+          ./build/attach/trap_uprobe_attach_impl/bpftime_trap_uprobe_attach_tests "[exact-ret]"
       - name: Generate frida uprobe attach test coverage (Fedora)
         if: "matrix.container == 'fedora-39'"
         run: |
