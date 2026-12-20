@@ -32,7 +32,7 @@ add_custom_command(OUTPUT ${dir}/${attach_rust_backend}.o
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CC=${CMAKE_C_COMPILER}
           ${CARGO_EXECUTABLE} build --release --offline ${arch} --target-dir ${dir}
           --no-default-features --features ${features}
-  COMMAND ${CMAKE_LINKER} -r -u ${entry} -o ${dir}/${attach_rust_backend}.o
+  COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,${entry} -o ${dir}/${attach_rust_backend}.o
           ${dir}/${triple}/release/libbpftime_attach.a
   WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
   DEPENDS ../Cargo.toml ../build.rs ../src/lib.rs ${sources})
