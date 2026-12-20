@@ -1,5 +1,22 @@
 //! OS and C ABI boundary. All storage is bounded and owned by the caller.
 use core::{ffi::{c_char, c_void, CStr}, ops::Deref};
+// Standalone links lack runtime's strong personality definition. The weak
+// symbol lets that strong definition win in combined links.
+#[cfg(all(not(test), target_vendor = "apple"))]
+core::arch::global_asm!(
+    ".text",
+    ".globl _rust_eh_personality",
+    ".weak_definition _rust_eh_personality",
+    "_rust_eh_personality:",
+    "ret",
+);
+#[cfg(all(not(test), not(target_vendor = "apple")))]
+core::arch::global_asm!(
+    ".text",
+    ".weak rust_eh_personality",
+    "rust_eh_personality:",
+    "ret",
+);
 pub type Lookup = Option<unsafe extern "C" fn(i32, i32, *const c_char, *mut c_char, usize) -> i32>;
 pub fn lookup(f: Lookup, op: i32, id: i32, text: &[u8], out: &mut [u8]) -> Option<i32> {
     let f = f?; let path = if text.is_empty() { None } else { Some(PathBuf::from(text)?) };
