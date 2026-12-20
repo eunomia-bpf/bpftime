@@ -107,9 +107,10 @@ submit/consume paths remain lock-free; queue/stack reads use their map mutex.
 Perf buffers publish their mapping once and do not relocate after
 initialization.
 
-Injected hot paths use bounded non-blocking acquisition: on contention, skip
-and count the event. Control-plane paths may block where their contract
-permits. Never use unbounded in-process spinlocks: after a multithreaded
+Helper writes and ring reservations try at most 16 times, perf producers 128.
+A missed reservation returns null without changing host `errno`. Contended
+control-plane SHM locks have a 100 ms deadline. Attach contexts and lifecycle
+file locks use nonblocking acquisition. After a multithreaded
 `fork()`, the child can inherit a lock whose owning thread no longer exists.
 
 ## Silent logging and `print` (`bpf_trace_printk`)
