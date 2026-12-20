@@ -108,7 +108,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 	int res = ebpf_load(vm, insns.data(), insns.size() * sizeof(ebpf_inst),
 			    &errmsg);
 	if (res < 0) {
-		SPDLOG_ERROR("Failed to load insn: {}", errmsg);
+		SPDLOG_ERROR("Failed to load insn: {}", errmsg ? errmsg : "");
 		std::free(errmsg);
 		return res;
 	}
@@ -136,7 +136,7 @@ int bpftime_prog::bpftime_prog_load(bool jit)
 		    !bpftime_rs_ubpf_jit_safe(insns.data(), insns.size())) {
 			SPDLOG_WARN("Unsafe uBPF JIT instruction, using the bounded interpreter");
 		} else if (!(fn = ebpf_compile(vm, &errmsg))) {
-			SPDLOG_WARN("JIT compilation failed ({}), falling back to interpreter", errmsg);
+			SPDLOG_WARN("JIT compilation failed ({}), falling back to interpreter", errmsg ? errmsg : "");
 			std::free(errmsg);
 		}
 	}

@@ -545,7 +545,11 @@ pub unsafe extern "C" fn bpftime_rs_rejected_call(
     allow_local: bool,
 ) -> usize {
     // The helper table is private to the program and stable during admission.
-    let flags = core::slice::from_raw_parts(flags, len);
+    let flags = if flags.is_null() {
+        &[]
+    } else {
+        core::slice::from_raw_parts(flags, len)
+    };
     audit::rejected_call(instructions(data, count), flags, signal, allow_local).unwrap_or(count)
 }
 
