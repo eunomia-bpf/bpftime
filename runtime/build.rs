@@ -29,7 +29,8 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
-        "MapPlan" => t,
+        "MapPlan" | "ShmMapping" => t,
+        "SegmentInit" => "void (*)(void *)",
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
         | "ProgState" | "ProbeWindow" | "StackBounds" => t,
         "c_void" => "void",
