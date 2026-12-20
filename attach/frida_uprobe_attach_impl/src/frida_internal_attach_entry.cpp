@@ -5,7 +5,7 @@
 #include <cerrno>
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
-#include <frida_register_conversion.hpp>
+#include <frida_register_conversion.h>
 using namespace bpftime::attach;
 
 extern "C" uint64_t __bpftime_frida_attach_manager__replace_handler();
@@ -334,7 +334,7 @@ extern "C" void *__bpftime_frida_attach_manager__override_handler()
 		return func((void *)arg0, (void *)arg1, (void *)arg2,
 			    (void *)arg3, (void *)arg4);
 
-	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+	convert_gum_cpu_context_to_pt_regs(ctx->cpu_context, &regs);
 	auto hook_entry = (frida_internal_attach_entry *)
 		gum_invocation_context_get_replacement_data(ctx);
 	override_invocation_guard invocation_guard;
@@ -365,7 +365,7 @@ static void uprobe_listener_on_enter(GumInvocationContext *ctx,
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uprobe at uprobe_listener_on_enter");
 	bpftime::pt_regs regs;
-	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+	convert_gum_cpu_context_to_pt_regs(ctx->cpu_context, &regs);
 
 	SPDLOG_DEBUG("Setting current thread gum cpu context");
 	current_thread_gum_cpu_context = ctx->cpu_context;
@@ -382,6 +382,6 @@ static void uprobe_listener_on_leave(GumInvocationContext *ctx,
 	auto *hook_entry = static_cast<frida_internal_attach_entry *>(user_data);
 	SPDLOG_TRACE("Handle uretprobe at uprobe_listener_on_leave");
 	bpftime::pt_regs regs;
-	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+	convert_gum_cpu_context_to_pt_regs(ctx->cpu_context, &regs);
 	hook_entry->iterate_uretprobe_callbacks(regs);
 }

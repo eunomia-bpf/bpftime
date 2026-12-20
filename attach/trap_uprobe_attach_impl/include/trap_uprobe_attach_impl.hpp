@@ -16,7 +16,7 @@
 #define _BPFTIME_TRAP_UPROBE_ATTACH_IMPL_HPP
 
 #include "base_attach_impl.hpp"
-#include "bpftime_pt_regs.hpp"
+#include "bpftime_pt_regs.h"
 #include "uprobe_attach_types.hpp"
 #include <cstdint>
 #include <functional>

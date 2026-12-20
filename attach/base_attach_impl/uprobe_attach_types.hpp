@@ -9,7 +9,7 @@
 #define _BPFTIME_UPROBE_ATTACH_TYPES_HPP
 
 #include "base_attach_impl.hpp"
-#include "bpftime_pt_regs.hpp"
+#include "bpftime_pt_regs.h"
 #include <functional>
 #include <variant>
 

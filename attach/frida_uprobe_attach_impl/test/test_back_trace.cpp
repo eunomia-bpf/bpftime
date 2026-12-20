@@ -1,6 +1,5 @@
 #include "catch2/catch_test_macros.hpp"
 #include "frida-gum.h"
-#include "frida_register_def.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "spdlog/spdlog.h"
 #include <array>
