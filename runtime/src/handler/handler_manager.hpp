@@ -8,7 +8,6 @@
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "spdlog/spdlog.h"
-#include <boost/interprocess/offset_ptr.hpp>
 #include <bpftime_runtime_rs.h>
 #include <bpftime_shm.hpp>
 #include <handler/link_handler.hpp>
@@ -18,12 +17,9 @@
 
 namespace bpftime
 {
-using managed_shared_memory = boost::interprocess::managed_shared_memory;
 struct unused_handler {};
-using boost::interprocess::allocator;
-using boost::interprocess::vector;
 constexpr const char *DEFAULT_GLOBAL_SHM_NAME = "bpftime_maps_shm";
-constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler";
+constexpr const char *DEFAULT_GLOBAL_HANDLER_NAME = "bpftime_handler_v2";
 constexpr const char *DEFAULT_AGENT_CONFIG_NAME = "bpftime_runtime_config_v2";
 // The "_v2" suffix marks the lock-free atomic slot layout. A segment left
 // behind by the previous boost::interprocess::set build stores different
@@ -44,26 +40,24 @@ static_assert(shm_safe_type<handler_variant>);
 // must fit the smallest 2 MiB test segment with headroom on every arch. The
 // exact per-slot size differs by target alignment (216 on x86_64), so the
 // budget, not a per-arch byte count, is pinned.
-static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <= 2u * 1024 * 1024);
-using handler_variant_vector = vector<handler_variant, allocator<handler_variant, managed_shared_memory::segment_manager>>;
+static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <=
+	      2u * 1024 * 1024);
 // One spill cell. State under atomic_ref: 0 free, 1 claimed (writer may have
 // died while filling), 2 ready to read. A killed writer leaks one cell, never
 // serves stale contents; no pointer or heap state enters shared memory.
 struct long_name_slot { uint32_t state = 0; char data[BPFTIME_LONG_NAME_LEN] = {}; };
 // bpf map/prog/link/perf-event fd registry in shared memory. Payloads and the
 // long-name pool stay inline; slot occupancy is a flat no_std Rust byte table
-// (bpftime_rs_handler_table_*) reached through an offset_ptr, so no raw
+// (bpftime_rs_handler_table_*) addressed by a relative offset, so no raw
 // pointer or heap state enters shared memory.
 class handler_manager {
     public:
 	handler_manager(managed_shared_memory &mem, size_t n)
-		: handlers(n, handler_variant_vector::allocator_type(mem.get_segment_manager())) {
-		table = static_cast<uint8_t *>(mem.get_segment_manager()->allocate(n));
-		bpftime_rs_handler_table_init(table.get(), static_cast<uint32_t>(n));
+		: handlers(n, mem.get_segment_manager()),
+		  table(n, mem.get_segment_manager())
+	{
+		bpftime_rs_handler_table_init(table.get(), capacity());
 	}
-	~handler_manager() { for (size_t i = 0; i < handlers.size(); i++)
-			SPDLOG_TRACE("Handler at {} is not destroyed, but handler_manager is being destroyed", i);
-		if (table) handlers.get_stored_allocator().get_segment_manager()->deallocate(table.get()); }
 	const handler_variant &get_handler(int fd) const {
 		static const handler_variant oob = unused_handler{};
 		return (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) ? oob : handlers[fd];
@@ -160,14 +154,11 @@ class handler_manager {
 		    __atomic_load_n(&long_name_slots[idx].state, __ATOMIC_ACQUIRE) != 2) return nullptr;
 		return long_name_slots[idx].data;
 	}
-	handler_manager(const handler_manager &) = delete;
-	handler_manager(handler_manager &&) noexcept = default;
-	handler_manager &operator=(const handler_manager &) = delete;
-	handler_manager &operator=(handler_manager &&) noexcept = default;
-	// Extra marker: the Rust occupancy table joined the layout, so a
-	// previous-build segment fails this check and fails open, not reinterprets.
-	static constexpr uint64_t shm_abi_version = 0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
-		sizeof(long_name_slot) ^ sizeof(handler_variant_vector) ^ 0x52535431ULL;
+	// Reject vector layouts even when the variant size is unchanged.
+	static constexpr uint64_t shm_abi_version =
+		0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
+		sizeof(long_name_slot) ^ sizeof(shm_array<handler_variant>) ^
+		0x52535432ULL;
 	bool abi_valid() const noexcept { return abi_version == shm_abi_version; }
     private:
 	friend class shm_json_import;
@@ -182,9 +173,9 @@ class handler_manager {
 		release_slot(fd);
 	}
 	uint64_t abi_version = shm_abi_version;
-	handler_variant_vector handlers;
+	shm_array<handler_variant> handlers;
 	long_name_slot long_name_slots[BPFTIME_LONG_NAME_SLOTS] = {};
-	boost::interprocess::offset_ptr<uint8_t> table;
+	shm_array<uint8_t> table;
 };
 static_assert(shm_safe_type<handler_manager>);
 } // namespace bpftime

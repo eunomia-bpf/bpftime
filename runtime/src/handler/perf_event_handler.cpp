@@ -88,11 +88,8 @@ bpf_perf_event_handler::bpf_perf_event_handler(
 	int cpu, int32_t sample_type, int64_t config,
 	boost::interprocess::managed_shared_memory &mem)
 	: type((int)bpf_event_type::PERF_TYPE_SOFTWARE),
-	  data(boost::interprocess::make_managed_unique_ptr(
-		  mem.construct<software_perf_event_data>(
-			  boost::interprocess::anonymous_instance)(
-			  cpu, config, sample_type, mem),
-		  mem))
+	  data(std::in_place_type<shm_array<software_perf_event_data>>, 1,
+	       mem.get_segment_manager(), cpu, config, sample_type, mem)
 {
 }
 
@@ -223,8 +220,9 @@ size_t software_perf_event_data::mmap_size() const
 software_perf_event_data *
 bpf_perf_event_handler::try_get_software_perf_data() const
 {
-	const auto *ptr = std::get_if<software_perf_event_unique_ptr>(&data);
-	return ptr ? ptr->get().get() : nullptr;
+	const auto *ptr =
+		std::get_if<shm_array<software_perf_event_data>>(&data);
+	return ptr ? ptr->get() : nullptr;
 }
 
 } // namespace bpftime

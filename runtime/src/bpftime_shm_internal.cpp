@@ -624,6 +624,8 @@ int bpftime_shm::add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
 		return -ENAMETOOLONG;
 	// if fd is negative, we need to create a new fd for allocating
 	return install_new_handler(fd, [&](int slot) {
+		if (insn_cnt > segment.get_size() / sizeof(ebpf_inst))
+			return -ENOMEM;
 		SPDLOG_DEBUG(
 			"Set handler fd {} to bpf_prog_handler, name {}, prog_type {}, insn_cnt {}",
 			slot, prog_name, prog_type, insn_cnt);
@@ -709,12 +711,12 @@ void bpftime_shm::init_async_tail_call(bool find_or_create)
 	async_tail_call_ring =
 		find_or_create ?
 			shm_find_or_construct<bpftime_async_tail_call_ring>(
-				segment, "bpftime_async_tail_call_ring",
+				segment, "bpftime_async_tail_call_ring_v2",
 				segment, vcpu_locks->ncpu, cap,
 				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules) :
 			shm_construct<bpftime_async_tail_call_ring>(
-				segment, "bpftime_async_tail_call_ring",
+				segment, "bpftime_async_tail_call_ring_v2",
 				segment, vcpu_locks->ncpu, cap,
 				cfg.async_tail_call_stack_size,
 				cfg.async_tail_call_rules);
@@ -852,7 +854,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		manager = seg_mgr->find_no_lock<bpftime::handler_manager>(
 					 bpftime::DEFAULT_GLOBAL_HANDLER_NAME)
 				  .first;
-		if (manager && !manager->abi_valid()) {
+		if (!manager || !manager->abi_valid()) {
 			SPDLOG_ERROR("incompatible shm layout, failing open");
 			manager = nullptr;
 			return;
@@ -890,7 +892,7 @@ bpftime_shm::bpftime_shm(const char *shm_name, shm_open_type type)
 		}
 		async_tail_call_ring =
 			seg_mgr->find_no_lock<bpftime_async_tail_call_ring>(
-				       "bpftime_async_tail_call_ring")
+				       "bpftime_async_tail_call_ring_v2")
 				.first;
 		SPDLOG_DEBUG("done: bpftime_shm for client setup");
 	} else if (type == shm_open_type::SHM_CREATE_OR_OPEN ||
