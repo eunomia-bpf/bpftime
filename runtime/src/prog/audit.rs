@@ -19,32 +19,55 @@ impl Insn {
     }
 }
 
-fn calls(insns: impl Iterator<Item = Insn>) -> impl Iterator<Item = (usize, Insn)> {
-    let mut words = insns.enumerate();
-    core::iter::from_fn(move || {
-        while let Some((pc, insn)) = words.next() {
-            match insn.code {
-                0x18 => {
-                    words.next(); // LDDW payload
-                }
-                0x85 | 0x8d => return Some((pc, insn)),
-                _ => {}
-            }
+const REGISTERED: u8 = 1;
+const SIGNAL_SAFE: u8 = 2;
+
+impl crate::ffi::ProgState {
+    pub(crate) fn register(&mut self, id: u32, safe: bool) {
+        if let Some(slot) = self.helpers.get_mut(id as usize) {
+            self.signal_ready = false;
+            *slot = REGISTERED | (u8::from(safe) * SIGNAL_SAFE);
         }
-        None
-    })
+    }
 }
 
-pub(crate) fn async_bits(insns: impl ExactSizeIterator<Item = Insn>) -> u8 {
+// Return the first rejected PC (or the instruction count) and async eligibility.
+pub(crate) fn inspect(
+    insns: impl ExactSizeIterator<Item = Insn>,
+    flags: &[u8],
+    signal: bool,
+    llvm: bool,
+) -> (usize, u8) {
     const ELIGIBLE: u8 = 1;
     const TAIL_CALL: u8 = 2;
     const NEEDS_STACK: u8 = 4;
+    let required = if signal { SIGNAL_SAFE } else { REGISTERED };
+    let mut rejected = insns.len();
     let mut bits = if insns.len() == 0 { 0 } else { ELIGIBLE };
-    for (_, call) in calls(insns) {
-        if call.code == 0x8d {
-            return 0;
+    let mut words = insns.enumerate();
+    while let Some((pc, call)) = words.next() {
+        match call.code {
+            0x18 => {
+                words.next(); // LDDW payload
+                continue;
+            }
+            // CALLX ends the ordinary audit but cannot enter a signal callback.
+            0x8d => return (if signal { rejected.min(pc) } else { rejected }, 0),
+            0x85 => (),
+            _ => continue,
         }
-        if call.src() != 0 {
+        let src = call.src();
+        let allowed = match src {
+            0 => flags
+                .get(call.imm as usize)
+                .is_some_and(|f| f & required != 0),
+            1 => !signal || llvm,
+            _ => !signal,
+        };
+        if !allowed {
+            rejected = rejected.min(pc);
+        }
+        if src != 0 {
             continue;
         }
         match call.imm {
@@ -57,33 +80,7 @@ pub(crate) fn async_bits(insns: impl ExactSizeIterator<Item = Insn>) -> u8 {
             _ => {}
         }
     }
-    bits
-}
-
-pub(crate) fn rejected_call(
-    insns: impl Iterator<Item = Insn>,
-    flags: &[u8],
-    signal: bool,
-    allow_local: bool,
-) -> Option<usize> {
-    let required = if signal { 2 } else { 1 }; // HELPER_SIGNAL_SAFE / HELPER_REGISTERED
-    for (pc, call) in calls(insns) {
-        if call.code == 0x8d {
-            // CALLX ends the ordinary audit but cannot enter a signal callback.
-            return signal.then_some(pc);
-        }
-        let allowed = match call.src() {
-            0 => flags
-                .get(call.imm as usize)
-                .is_some_and(|f| f & required != 0),
-            1 => !signal || allow_local,
-            _ => !signal,
-        };
-        if !allowed {
-            return Some(pc);
-        }
-    }
-    None
+    (rejected, bits)
 }
 
 // uBPF native code has no instruction budget. JA32 uses imm, other jumps use
@@ -112,13 +109,11 @@ fn call_admission() {
         imm,
     };
     let program = || [word(0x18, 0), word(0x8d, 0), word(0x85, 12)].into_iter();
-    assert_eq!(async_bits(program()), 7);
-    assert_eq!(rejected_call(program(), &[1; 13], false, false), None);
-    assert_eq!(rejected_call(program(), &[1; 13], true, false), Some(2));
+    assert_eq!(inspect(program(), &[1; 13], false, false), (3, 7));
+    assert_eq!(inspect(program(), &[1; 13], true, false), (2, 7));
     let indirect = || [word(0x8d, 0), word(0x85, -1)].into_iter();
-    assert_eq!(async_bits(indirect()), 0);
-    assert_eq!(rejected_call(indirect(), &[], false, false), None);
-    assert_eq!(rejected_call(indirect(), &[], true, true), Some(0));
+    assert_eq!(inspect(indirect(), &[], false, false), (2, 0));
+    assert_eq!(inspect(indirect(), &[], true, true), (0, 0));
 }
 
 #[test]
