@@ -1,7 +1,7 @@
 #ifndef _BPFTIME_HELPER_GROUP_HPP
 #define _BPFTIME_HELPER_GROUP_HPP
 #include <cinttypes>
-#include <cstddef>
+#include <span>
 #include <type_traits>
 #include <vector>
 #include "base_attach_impl.hpp"
@@ -26,11 +26,9 @@ bool helper_is_async_signal_safe(unsigned index, void *fn);
 
 class bpftime_helper_group {
     public:
-	constexpr bpftime_helper_group() noexcept = default;
-	template <size_t N>
 	constexpr bpftime_helper_group(
-		const bpftime_helper_info (&entries)[N]) noexcept
-		: static_entries(entries), entry_count(N)
+		std::span<const bpftime_helper_info> entries = {}) noexcept
+		: static_entries(entries)
 	{
 	}
 
@@ -44,8 +42,7 @@ class bpftime_helper_group {
 	std::vector<int32_t> get_helper_ids() const;
 
     private:
-	const bpftime_helper_info *static_entries = nullptr;
-	size_t entry_count = 0;
+	std::span<const bpftime_helper_info> static_entries;
 };
 static_assert(std::is_trivially_destructible_v<bpftime_helper_group>);
 #ifdef ENABLE_BPFTIME_VERIFIER
