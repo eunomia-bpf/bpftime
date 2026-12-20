@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include <handler/perf_event_handler.hpp>
+#include <spdlog/spdlog.h>
 #include <cstring>
 #include <unistd.h>
 #include <cerrno>
@@ -44,6 +45,9 @@ bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t offset,
 					    BPF_TYPE_UPROBE,
 				 offset, pid, module, mem, false, ref_ctr_off)
 {
+	SPDLOG_INFO(
+		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
+		module, offset);
 }
 
 bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t addr,
