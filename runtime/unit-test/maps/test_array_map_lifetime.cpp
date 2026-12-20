@@ -36,6 +36,18 @@ TEST_CASE("Array backing survives fd close and reuse", "[array_lifetime]")
 
 TEST_CASE("Array port preserves validation results", "[array_lifetime][percpu]")
 {
+	test_managed_shm segment("array_empty", 65536);
+	for (unsigned size : { 0u, 1u }) {
+		bpf_map_handler empty(0, int(bpf_map_type::BPF_MAP_TYPE_ARRAY),
+				      4, size, 1 - size, 0, "empty", segment.shm);
+		REQUIRE(empty.map_init(segment.shm) == 0);
+		uint32_t zero = 0;
+		REQUIRE((*empty.try_get_array_map_impl())->get_raw_data() == nullptr);
+		REQUIRE(empty.map_lookup_elem(&zero) == nullptr);
+		REQUIRE(empty.map_update_elem(&zero, &zero, 0) == -EINVAL);
+		empty.map_free(segment.shm);
+	}
+
 	alignas(8) uint8_t data[16] = {};
 	uint32_t key = 2, value = 1;
 	int err = 123;
