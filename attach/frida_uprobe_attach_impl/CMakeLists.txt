@@ -1,3 +1,4 @@
+include(../uprobe.cmake)
 add_library(
     bpftime_frida_uprobe_attach_impl STATIC
     ${uprobe_sources}
