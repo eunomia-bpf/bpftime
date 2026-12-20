@@ -15,6 +15,7 @@
 #include <cstring>
 #include "bpftime_runtime_rs.h"
 #include <cstdint>
+#include <bit>
 #include <cstddef>
 #include <optional>
 
@@ -56,9 +57,16 @@ bpftime_prog::bpftime_prog(const struct ebpf_inst *insn, size_t insn_cnt,
 	// Turn unreachable failed-CO-RE poison calls into exit before any audit.
 	static_assert(sizeof(ebpf_inst) == 8 && offsetof(ebpf_inst, code) == 0 &&
 		      offsetof(ebpf_inst, off) == 2 && offsetof(ebpf_inst, imm) == 4);
-	static_assert(EBPF_OP_JA32 == 0x06 && EBPF_ATOMIC_OPCODE_32 == 0xc3 &&
-		      EBPF_ATOMIC_OPCODE_64 == 0xdb && EBPF_FETCH == 0x01 &&
-		      EBPF_XCHG == 0xe1 && EBPF_CMPXCHG == 0xf1);
+	static_assert(std::bit_cast<uint64_t>(ebpf_inst{ .code = 0x85,
+						  .dst_reg = 3,
+						  .src_reg = 5,
+						  .off = -2,
+						  .imm = 0x01020304 }) ==
+		      UINT64_C(0x01020304fffe5385));
+	static_assert(EBPF_OP_LDDW == 0x18 && EBPF_OP_CALL == 0x85 &&
+		      EBPF_OP_EXIT == 0x95 && EBPF_OP_JA32 == 0x06 &&
+		      EBPF_ATOMIC_OPCODE_32 == 0xc3 && EBPF_ATOMIC_OPCODE_64 == 0xdb &&
+		      EBPF_FETCH == 0x01 && EBPF_XCHG == 0xe1 && EBPF_CMPXCHG == 0xf1);
 	bpftime_rs_neutralize_core_poison(
 		insns.data(), insns.size(), name,
 		[](size_t pc, const void *context) noexcept {
