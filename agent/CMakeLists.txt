@@ -50,7 +50,6 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
     llvmbpf_vm)
 endif()
 
-
 if(${BPFTIME_ENABLE_ROCM_ATTACH})
   # The LLVM compat object is already embedded above. Whole-archiving it
   # again duplicates its definitions; ordinary dependencies retain the VM.
@@ -116,3 +115,72 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
   target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
 endif()
 target_link_options(bpftime-agent PUBLIC "${AGENT_EXPORT_DYNAMIC}")
+
+# Agent dlopen/uprobe tests. They instantiate the frida attach backend, so
+# they build only when frida is available (off on riscv64); the sources
+# themselves compile to nothing without BPFTIME_HAVE_FRIDA_ATTACH.
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND BPFTIME_ENABLE_FRIDA)
+  add_executable(bpftime-agent-dlopen-helper
+    test/assets/agent_dlopen_helper.c)
+  target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
+  # Finds the target library next to it by bare name, as many plugins do.
+  set_target_properties(bpftime-agent-dlopen-helper PROPERTIES
+    BUILD_RPATH "$ORIGIN")
+  add_library(bpftime-agent-dlopen-target SHARED
+    test/assets/agent_dlopen_target.c)
+  set_property(TARGET bpftime-agent-dlopen-target PROPERTY
+    POSITION_INDEPENDENT_CODE ON)
+
+  if(TARGET bpftime_text_segment_transformer AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    add_executable(bpftime-transformer-pthread-key-helper
+      test/assets/transformer_pthread_key_helper.c)
+    target_link_libraries(bpftime-transformer-pthread-key-helper PRIVATE pthread)
+    set(_agent_transformer_expr "$<TARGET_FILE:bpftime_text_segment_transformer>")
+    set(_transformer_pthread_helper_expr "$<TARGET_FILE:bpftime-transformer-pthread-key-helper>")
+  endif()
+
+  add_executable(bpftime_agent_tests test/test_agent_dlopen_uprobe.cpp)
+  foreach(_vm IN ITEMS llvm ubpf)
+    if(TARGET bpftime_${_vm}_vm_obj)
+      target_sources(bpftime_agent_tests PRIVATE
+        $<TARGET_OBJECTS:bpftime_${_vm}_vm_obj>)
+      target_link_libraries(bpftime_agent_tests PRIVATE bpftime_${_vm}_vm)
+    endif()
+  endforeach()
+  if(BPFTIME_LLVM_JIT)
+    target_link_options(bpftime_agent_tests PRIVATE -Wl,--export-dynamic)
+  endif()
+  target_compile_definitions(bpftime_agent_tests PRIVATE
+    BPFTIME_HAVE_FRIDA_ATTACH=1)
+  # Match the closure of the former combined runtime test binary: the
+  # always-built Linux attach impls complete the static/LLVM link closure.
+  target_link_libraries(bpftime_agent_tests PRIVATE
+    runtime bpftime_frida_uprobe_attach_impl
+    bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl
+    Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+  if(TARGET bpftime-verifier)
+    target_link_libraries(bpftime_agent_tests PRIVATE bpftime-verifier)
+  endif()
+  if(TARGET bpftime_trap_uprobe_attach_impl)
+    target_link_libraries(bpftime_agent_tests PRIVATE
+      bpftime_trap_uprobe_attach_impl)
+  endif()
+  # The frida target keeps its own include tree PRIVATE, so the test that
+  # includes frida headers directly names it; runtime and the trap target
+  # propagate their include trees as PUBLIC usage requirements.
+  target_include_directories(bpftime_agent_tests PRIVATE
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR})
+  add_dependencies(bpftime_agent_tests
+    bpftime-agent bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
+  if(TARGET bpftime_text_segment_transformer AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    add_dependencies(bpftime_agent_tests bpftime_text_segment_transformer
+      bpftime-transformer-pthread-key-helper)
+  endif()
+  file(GENERATE
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shm_allocation_test_paths.hpp"
+    CONTENT "#define BPFTIME_AGENT_TRANSFORMER_LIBRARY \"${_agent_transformer_expr}\"\n#define BPFTIME_TRANSFORMER_PTHREAD_HELPER \"${_transformer_pthread_helper_expr}\"\n#define BPFTIME_AGENT_LIBRARY \"$<TARGET_FILE:bpftime-agent>\"\n#define BPFTIME_AGENT_DLOPEN_HELPER \"$<TARGET_FILE:bpftime-agent-dlopen-helper>\"\n#define BPFTIME_AGENT_DLOPEN_TARGET_LIB \"$<TARGET_FILE:bpftime-agent-dlopen-target>\"\n")
+  add_test(NAME bpftime_agent_tests COMMAND bpftime_agent_tests)
+endif()

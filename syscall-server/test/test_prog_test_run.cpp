@@ -12,34 +12,26 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include "test_fixtures.hpp"
 
-namespace
+// Loads a kprobe program through the emulated BPF_PROG_LOAD path.
+static int load_kprobe_prog(syscall_context &ctx,
+			    const struct bpf_insn *insns, size_t count)
 {
-struct shm_fixture {
-	shm_fixture()
-	{
-		const std::string name =
-			"bpftime_prog_test_run_" + std::to_string(getpid());
-		setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	}
-	~shm_fixture()
-	{
-		bpftime_destroy_global_shm();
-		bpftime_remove_global_shm();
-		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-	}
-};
-} // namespace
-
+	char license[] = "GPL";
+	union bpf_attr load {};
+	load.prog_type = BPF_PROG_TYPE_KPROBE;
+	load.insn_cnt = (uint32_t)count;
+	load.insns = (uint64_t)(uintptr_t)insns;
+	load.license = (uint64_t)(uintptr_t)license;
+	int fd = (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &load, sizeof(load));
+	REQUIRE(fd >= 0);
+	return fd;
+}
 TEST_CASE("BPF_PROG_TEST_RUN runs a bpftime program on ctx_in or data_in",
 	  "[syscall-server][prog-test-run]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_prog_test_run");
 	syscall_context ctx;
 
 	// r0 = *(u64 *)(r1 + 0); r0 += 1; exit
@@ -60,14 +52,7 @@ TEST_CASE("BPF_PROG_TEST_RUN runs a bpftime program on ctx_in or data_in",
 		  .off = 0,
 		  .imm = 0 },
 	};
-	char license[] = "GPL";
-	union bpf_attr load {};
-	load.prog_type = BPF_PROG_TYPE_KPROBE;
-	load.insn_cnt = 3;
-	load.insns = (uint64_t)(uintptr_t)insns;
-	load.license = (uint64_t)(uintptr_t)license;
-	int prog_fd = (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &load, sizeof(load));
-	REQUIRE(prog_fd >= 0);
+	const int prog_fd = load_kprobe_prog(ctx, insns, 3);
 
 	uint64_t in = 41;
 	union bpf_attr run {};
@@ -120,7 +105,7 @@ TEST_CASE("BPF_PROG_TEST_RUN runs a bpftime program on ctx_in or data_in",
 TEST_CASE("BPF_PROG_TEST_RUN copies the buffer back to data_out or ctx_out",
 	  "[syscall-server][prog-test-run]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_prog_test_run");
 	syscall_context ctx;
 
 	// *(u64 *)(r1 + 0) = 7; r0 = 0; exit
@@ -141,14 +126,7 @@ TEST_CASE("BPF_PROG_TEST_RUN copies the buffer back to data_out or ctx_out",
 		  .off = 0,
 		  .imm = 0 },
 	};
-	char license[] = "GPL";
-	union bpf_attr load {};
-	load.prog_type = BPF_PROG_TYPE_KPROBE;
-	load.insn_cnt = 3;
-	load.insns = (uint64_t)(uintptr_t)insns;
-	load.license = (uint64_t)(uintptr_t)license;
-	int prog_fd = (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &load, sizeof(load));
-	REQUIRE(prog_fd >= 0);
+	const int prog_fd = load_kprobe_prog(ctx, insns, 3);
 
 	uint64_t in[2] = { 1, 2 };
 	uint64_t out[2] = { 0, 0 };
@@ -229,7 +207,7 @@ TEST_CASE("BPF_PROG_TEST_RUN copies the buffer back to data_out or ctx_out",
 TEST_CASE("BPF_PROG_TEST_RUN caches tail-call targets per call and drops them on return",
 	  "[syscall-server][prog-test-run]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime_prog_test_run");
 	syscall_context ctx;
 
 	union bpf_attr map_attr {};
@@ -241,15 +219,8 @@ TEST_CASE("BPF_PROG_TEST_RUN caches tail-call targets per call and drops them on
 						   sizeof(map_attr));
 	REQUIRE(prog_array_fd >= 0);
 
-	char license[] = "GPL";
 	auto load_prog = [&](const std::vector<struct bpf_insn> &insns) {
-		union bpf_attr load {};
-		load.prog_type = BPF_PROG_TYPE_KPROBE;
-		load.insn_cnt = (uint32_t)insns.size();
-		load.insns = (uint64_t)(uintptr_t)insns.data();
-		load.license = (uint64_t)(uintptr_t)license;
-		return (int)ctx.handle_sysbpf(BPF_PROG_LOAD, &load,
-					      sizeof(load));
+		return load_kprobe_prog(ctx, insns.data(), insns.size());
 	};
 
 	auto make_hop = [&](int32_t next_idx) {

@@ -12,6 +12,7 @@
 #include "syscall_context.hpp"
 #include "syscall_server_utils.hpp"
 #include "seccomp_bpf_compat.hpp"
+#include "test_fixtures.hpp"
 #include <boost/scope_exit.hpp>
 #include <cstddef>
 #include <cstring>
@@ -33,27 +34,6 @@
 
 namespace
 {
-struct shm_fixture {
-	shm_fixture()
-	{
-		setenv("BPFTIME_GLOBAL_SHM_NAME",
-		       ("bpftime-mock-fd-test-" +
-			std::to_string(getpid()))
-			       .c_str(),
-		       1);
-		bpftime_destroy_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-	}
-	~shm_fixture()
-	{
-		bpftime_destroy_global_shm();
-		bpftime_remove_global_shm();
-		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
-		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
-	}
-};
 #if defined(__x86_64__) || defined(__aarch64__)
 struct analysis_value {
 	uint64_t address;
@@ -72,7 +52,7 @@ constexpr const char *KPROBE_TYPE_VIRTUAL_PATH =
 TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 	  "[syscall-server][mock-file][system-analysis]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	const std::string expected =
 		std::to_string(MOCKED_UPROBE_TYPE_VALUE);
@@ -142,7 +122,7 @@ TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 TEST_CASE("synthetic files resolve to cached read-only real files",
 	  "[syscall-server][mock-file][synthetic-fs]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	const std::string expected =
 		std::to_string(MOCKED_UPROBE_TYPE_VALUE);
@@ -301,20 +281,10 @@ TEST_CASE("synthetic fs private directory is removed at normal exit",
 		exit(0);
 	}
 	close(pipefd[1]);
-	char buffer[512] = {};
-	size_t total = 0;
-	for (;;) {
-		ssize_t n = read(pipefd[0], buffer + total,
-				 sizeof(buffer) - 1 - total);
-		if (n <= 0)
-			break;
-		total += static_cast<size_t>(n);
-	}
+	const std::string buffer = read_pipe_until_eof(pipefd[0]);
+	const size_t total = buffer.size();
 	close(pipefd[0]);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
+	require_child_exits_ok(child);
 	REQUIRE(total > 0);
 	std::error_code ec;
 	REQUIRE_FALSE(
@@ -325,7 +295,7 @@ TEST_CASE("synthetic fs private directory is removed at normal exit",
 TEST_CASE("uprobe proc fd paths retain their backing file after close",
           "[syscall-server][uprobe][proc-fd]")
 {
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	int source_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
 	REQUIRE(source_fd >= 0);
@@ -378,7 +348,7 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 	if (child == 0) {
 		close(pipefd[0]);
 		{
-			shm_fixture child_shm;
+			scoped_test_shm child_shm("bpftime-mock-fd-test");
 			syscall_context ctx;
 			const auto addr =
 				(unsigned long long)(uintptr_t)mapping;
@@ -430,21 +400,10 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 		_exit(0);
 	}
 	close(pipefd[1]);
-	char resolved[512] = {};
-	size_t total = 0;
-	for (;;) {
-		ssize_t n = read(pipefd[0], resolved + total,
-				 sizeof(resolved) - 1 - total);
-		if (n <= 0)
-			break;
-		total += (size_t)n;
-	}
+	const std::string resolved = read_pipe_until_eof(pipefd[0]);
 	close(pipefd[0]);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
-	REQUIRE(std::string(resolved, total) == tmp_path);
+	require_child_exits_ok(child);
+	REQUIRE(resolved == tmp_path);
 }
 
 TEST_CASE("unavailable tracefs probe event lists are readable empty snapshots",
@@ -455,7 +414,7 @@ TEST_CASE("unavailable tracefs probe event lists are readable empty snapshots",
 		"/sys/kernel/tracing/uprobe_events",
 		"/sys/kernel/debug/tracing/kprobe_events",
 		"/sys/kernel/debug/tracing/uprobe_events");
-	shm_fixture fixture;
+	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	int native = open(path, O_RDONLY | O_CLOEXEC);
 	if (native >= 0) {

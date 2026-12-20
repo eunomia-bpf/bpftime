@@ -67,7 +67,7 @@ back to the mocked event and aborts during startup.
 
 Any change to the id encoding MUST update both ends in the same change and
 cover a rootless end-to-end attach for a non-syscall tracepoint; the
-regression tests live in `runtime/unit-test/test_tracepoint_id.cpp` (#857).
+regression tests live in `syscall-server/test/test_tracepoint_id.cpp` (#857).
 Changing only one side silently turns the profiler startup into a fatal
 failure.
 
