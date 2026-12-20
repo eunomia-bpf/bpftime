@@ -134,7 +134,7 @@ class software_perf_event_sampler {
 			}
 		}
 		if (specs.empty()) {
-			if (!entries_.empty())
+			if (!entries_.empty() || wall_target_count_ != 0)
 				close_all();
 			return;
 		}

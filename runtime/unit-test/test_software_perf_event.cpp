@@ -579,7 +579,7 @@ std::pair<int, int> create_counting_perf_prog(const char *name)
 
 // Attaches a CPU_CLOCK software perf event at the given frequency to one
 // target process and binds it to an already-created counting BPF program.
-void attach_cpu_clock(int rate, pid_t target_pid, int prog_fd)
+int attach_cpu_clock(int rate, pid_t target_pid, int prog_fd)
 {
 	int pfd = bpftime_add_software_perf_event(0, 0,
 						  PERF_COUNT_SW_CPU_CLOCK);
@@ -587,6 +587,7 @@ void attach_cpu_clock(int rate, pid_t target_pid, int prog_fd)
 	REQUIRE(bpftime_configure_software_perf_event(pfd, rate, true,
 						      target_pid, true) == 0);
 	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+	return pfd;
 }
 
 uint64_t read_map_u64(int map_fd, uint32_t key)
@@ -1223,7 +1224,7 @@ TEST_CASE("Default software perf sampler combines wall-clock sampling for blocke
 	std::this_thread::sleep_for(std::chrono::milliseconds(80));
 
 	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_wall");
-	attach_cpu_clock(50, child, prog_fd);
+	const int pfd = attach_cpu_clock(50, child, prog_fd);
 
 	bpftime::software_perf_event_sampler sampler;
 	// Fixed ticks instead of a wall deadline: a blocked child is due
@@ -1231,6 +1232,18 @@ TEST_CASE("Default software perf sampler combines wall-clock sampling for blocke
 	// produce continuous samples regardless of scheduler contention.
 	run_sampler_ticks(sampler, 25, std::chrono::milliseconds(10));
 	REQUIRE(read_map_u64(map_fd, 0) >= 5);
+
+	// Replacing a subscription must clear wall-only targets too, even
+	// when kernel perf access is denied and no perf entries are open.
+	REQUIRE(bpftime_perf_event_disable(pfd) == 0);
+	run_sampler_ticks(sampler, 1, std::chrono::milliseconds(10));
+	const uint64_t previous_count = read_map_u64(map_fd, 0);
+	auto [replacement_map, replacement_prog] =
+		create_counting_perf_prog("test_sw_wall_replaced");
+	attach_cpu_clock(50, child, replacement_prog);
+	run_sampler_ticks(sampler, 10, std::chrono::milliseconds(10));
+	REQUIRE(read_map_u64(map_fd, 0) == previous_count);
+	REQUIRE(read_map_u64(replacement_map, 0) >= 1);
 }
 
 TEST_CASE("Wall-clock sampling prioritizes the main thread over workers",
