@@ -6,8 +6,7 @@
 
 //! BPF ring protocol over caller-owned preallocated shared memory.
 use crate::shm::atomic::{load64, store64};
-use core::ptr;
-use core::{ffi::c_void, sync::atomic::{AtomicU32, Ordering}};
+use core::{ptr, ffi::c_void, sync::atomic::{AtomicU32, Ordering}};
 const E2BIG: i32 = 7; // small errno subset, identical on Linux and Darwin
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
@@ -161,4 +160,3 @@ pub(crate) unsafe fn bpftime_rs_ringbuf_fetch(
     }
     cnt as i32
 }
-
