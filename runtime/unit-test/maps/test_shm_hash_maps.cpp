@@ -21,8 +21,7 @@ static const char *HANDLER_NAME = "my_handler";
 using namespace boost::interprocess;
 using namespace bpftime;
 
-static void test_insert_map(int fd, bpftime::handler_manager &manager_ref,
-			    managed_shared_memory &segment)
+static void test_insert_map(int fd, bpftime::handler_manager &manager_ref)
 {
 	auto &map_handler = std::get<bpf_map_handler>(manager_ref[fd]);
 	for (int i = 0; i < 100; i++) {
@@ -32,8 +31,7 @@ static void test_insert_map(int fd, bpftime::handler_manager &manager_ref,
 	}
 }
 
-static void test_lookup_map(int fd, bpftime::handler_manager &manager_ref,
-			    managed_shared_memory &segment)
+static void test_lookup_map(int fd, bpftime::handler_manager &manager_ref)
 {
 	auto &map_handler = std::get<bpf_map_handler>(manager_ref[fd]);
 	for (int i = 0; i < 100; i++) {
@@ -44,8 +42,7 @@ static void test_lookup_map(int fd, bpftime::handler_manager &manager_ref,
 	}
 }
 
-static void test_delete_map(int fd, bpftime::handler_manager &manager_ref,
-			    managed_shared_memory &segment)
+static void test_delete_map(int fd, bpftime::handler_manager &manager_ref)
 {
 	auto &map_handler = std::get<bpf_map_handler>(manager_ref[fd]);
 	for (int i = 0; i < 100; i++) {
@@ -54,8 +51,7 @@ static void test_delete_map(int fd, bpftime::handler_manager &manager_ref,
 	}
 }
 
-static void test_get_next_element(int fd, bpftime::handler_manager &manager_ref,
-				  managed_shared_memory &segment)
+static void test_get_next_element(int fd, bpftime::handler_manager &manager_ref)
 {
 	auto &map_handler = std::get<bpf_map_handler>(manager_ref[fd]);
 	uint32_t key = 0;
@@ -74,12 +70,12 @@ static void handle_sub_process()
 	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
 	auto &manager_ref = *manager;
 	manager_ref.clear_id_at(2, segment);
-	test_lookup_map(1, manager_ref, segment);
-	test_lookup_map(3, manager_ref, segment);
-	test_get_next_element(1, manager_ref, segment);
-	test_get_next_element(3, manager_ref, segment);
-	test_delete_map(1, manager_ref, segment);
-	test_delete_map(3, manager_ref, segment);
+	test_lookup_map(1, manager_ref);
+	test_lookup_map(3, manager_ref);
+	test_get_next_element(1, manager_ref);
+	test_get_next_element(3, manager_ref);
+	test_delete_map(1, manager_ref);
+	test_delete_map(3, manager_ref);
 	manager->clear_all(segment);
 	spdlog::info("Print maps value finished");
 	segment.destroy_ptr(manager);
@@ -115,13 +111,13 @@ TEST_CASE("Test shm hash maps with sub process")
 				segment);
 
 	// test insert
-	test_insert_map(1, manager_ref, segment);
-	test_insert_map(3, manager_ref, segment);
-	test_get_next_element(1, manager_ref, segment);
-	test_get_next_element(3, manager_ref, segment);
+	test_insert_map(1, manager_ref);
+	test_insert_map(3, manager_ref);
+	test_get_next_element(1, manager_ref);
+	test_get_next_element(3, manager_ref);
 	// test lookup
-	test_lookup_map(1, manager_ref, segment);
-	test_lookup_map(3, manager_ref, segment);
+	test_lookup_map(1, manager_ref);
+	test_lookup_map(3, manager_ref);
 	spdlog::info("Starting subprocess");
 	int pid = fork();
 	if (pid == 0) {

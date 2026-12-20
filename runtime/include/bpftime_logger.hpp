@@ -1,12 +1,9 @@
-#include <array>
-#include <cstring>
-#include <limits.h>
 #include <string>
-#include <string_view>
 #include "spdlog/spdlog.h"
 #include "spdlog/cfg/env.h"
 #include "spdlog/details/os.h"
 #include "spdlog/sinks/base_sink.h"
+#include "spdlog/sinks/null_sink.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include <cerrno>
 #include <cstdio>
@@ -69,39 +66,34 @@ class safe_rotating_file_sink final
 };
 } // namespace detail
 
+inline std::string expand_user_path(const std::string &input_path)
+{
+	if (input_path.empty()) return {};
+	if (input_path[0] == '~') {
+		const char *homeDir = getenv("HOME");
+		if (!homeDir || (input_path.size() > 1 && input_path[1] != '/')) return {};
+		return homeDir + input_path.substr(1);
+	}
+	return input_path;
+}
+
 inline void bpftime_set_logger(const std::string &target) noexcept
 {
 	auto silence_logger = []() noexcept {
-		if (auto *logger = spdlog::default_logger_raw()) {
-			logger->set_level(spdlog::level::off);
-			logger->sinks().clear();
-		}
+		auto logger = std::make_shared<spdlog::logger>(
+			"bpftime_quiet", std::make_shared<spdlog::sinks::null_sink_mt>());
+		logger->set_level(spdlog::level::off);
+		spdlog::set_default_logger(std::move(logger));
 	};
-	std::array<char, PATH_MAX> expanded;
-	std::string_view logger_target(target);
-	if (!target.empty() && target[0] == '~') {
-		const char *home_dir = getenv("HOME");
-		if (!home_dir || (target.size() > 1 && target[1] != '/'))
-			return silence_logger();
-		const size_t home_size = strnlen(home_dir, expanded.size());
-		const size_t suffix_size = target.size() - 1;
-		if (home_size >= expanded.size() ||
-		    suffix_size >= expanded.size() - home_size)
-			return silence_logger();
-		std::memcpy(expanded.data(), home_dir, home_size);
-		std::memcpy(expanded.data() + home_size, target.data() + 1,
-			    suffix_size);
-		expanded[home_size + suffix_size] = '\0';
-		logger_target = { expanded.data(), home_size + suffix_size };
-	}
+	std::string logger_target = expand_user_path(target);
 	if (logger_target.empty()) return silence_logger();
 
 	std::shared_ptr<spdlog::sinks::sink> sink;
 	if (logger_target == "console") {
 		sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
 	} else {
-		spdlog::details::os::create_dir(spdlog::details::os::dir_name(std::string(logger_target)));
-		auto file_sink = std::make_shared<detail::safe_rotating_file_sink>(std::string(logger_target), 1048576 * 5, 3);
+		spdlog::details::os::create_dir(spdlog::details::os::dir_name(logger_target));
+		auto file_sink = std::make_shared<detail::safe_rotating_file_sink>(logger_target, 1048576 * 5, 3);
 		if (!file_sink->is_open()) return silence_logger();
 		sink = std::move(file_sink);
 	}
