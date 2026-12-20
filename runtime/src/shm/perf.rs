@@ -3,7 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::ring::Ring;
-use core::sync::atomic::{AtomicBool, Ordering::Release};
+use crate::{
+    map::perf,
+    sys::{E2BIG, EBUSY, EINVAL, ENOMEM},
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 pub fn set_enabled(enabled: &AtomicBool, value: bool) {
     // Publish the sampling configuration to the sampler's acquire load.
@@ -13,4 +17,53 @@ pub fn set_enabled(enabled: &AtomicBool, value: bool) {
 /// Include the raw prefix and alignment slack in the 16-bit perf header size.
 pub fn record_size<T>(payload: usize) -> Option<u16> {
     u16::try_from(Ring::record_size(size_of::<T>(), payload)?).ok()
+}
+
+// File offsets are signed. Zero is valid, including for a module base.
+pub fn uprobe_offset_valid(offset: u64) -> bool {
+    i64::try_from(offset).is_ok()
+}
+
+/// A live ring never moves. Smaller requests reuse the entire mapping.
+pub fn mapping(
+    page: usize,
+    requested: usize,
+    current: *mut u8,
+    mapped: usize,
+    allocate: impl FnOnce(usize) -> *mut u8,
+) -> Result<*mut u8, i64> {
+    if !current.is_null() {
+        return (requested <= mapped).then_some(current).ok_or(-EINVAL);
+    }
+    let capacity = requested.saturating_sub(page);
+    if !capacity.is_power_of_two() || requested > isize::MAX as usize {
+        return Err(-EINVAL);
+    }
+    let base = allocate(capacity);
+    (!base.is_null()).then_some(base).ok_or(-ENOMEM)
+}
+
+pub fn admit(size: usize, capacity: usize) -> i32 {
+    if record_size::<perf::PerfSampleRaw>(size).is_none() {
+        return -E2BIG as i32;
+    }
+    i32::from(capacity != 0)
+}
+
+pub fn has_data(head: &AtomicU64, tail: &AtomicU64) -> bool {
+    head.load(Acquire) != tail.load(Acquire)
+}
+
+pub fn output(
+    lost: &AtomicU64,
+    locked: bool,
+    report: impl FnOnce(u64) -> i32,
+    append: impl FnOnce() -> i32,
+) -> i32 {
+    if !locked {
+        lost.fetch_add(1, Relaxed);
+        return -EBUSY as i32;
+    }
+    perf::flush_lost(lost, report);
+    perf::sample_result(lost, append())
 }

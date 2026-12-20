@@ -236,13 +236,12 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 			for (int sequence = 0; sequence < events_per_producer;
 			     sequence++) {
 				event_payload payload{ producer, sequence };
-				errno = 0;
 				const int ret = perf->output_data(
 					&payload, sizeof(payload));
 				if (ret == 0) {
 					accepted_count.fetch_add(
 						1, std::memory_order_relaxed);
-				} else if (ret == -1 && errno == EBUSY) {
+				} else if (ret == -EBUSY) {
 					busy_count.fetch_add(
 						1, std::memory_order_relaxed);
 				} else {
@@ -336,10 +335,10 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 					      0;
 	REQUIRE(header->data_head - head_before_boundary ==
 		lost_bytes + aligned_perf_record_size(max_payload_size));
-	errno = 0;
+	errno = EDOM;
 	REQUIRE(perf->output_data(boundary_payload.data(),
-				  boundary_payload.size()) == -1);
-	REQUIRE(errno == E2BIG);
+				  boundary_payload.size()) == -E2BIG);
+	REQUIRE(errno == EDOM);
 }
 
 TEST_CASE("Software perf event records wrap on aligned boundaries after resize",
@@ -1378,13 +1377,13 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	void *raw = perf->ensure_mmap_buffer(getpagesize() + ring_size);
 	REQUIRE(raw != nullptr);
 
-	// 1. Contended write_lock must return -1/EBUSY, count skip + lost_records.
+	// 1. Count a skipped write as lost and preserve the caller's errno.
 	REQUIRE(perf->write_lock.lock("test-hold"));
 	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
 	event_payload skipped{ 0, 0 };
-	errno = 0;
-	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -1);
-	REQUIRE(errno == EBUSY);
+	errno = EDOM;
+	REQUIRE(perf->output_data(&skipped, sizeof(skipped)) == -EBUSY);
+	REQUIRE(errno == EDOM);
 	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before + 1);
 	REQUIRE(perf->pending_lost_records() == 1);
 	perf->write_lock.unlock();

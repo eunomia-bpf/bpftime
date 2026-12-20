@@ -102,6 +102,11 @@ TEST_CASE("handler name limits and long-name spill pool")
 				std::string(BPFTIME_HANDLER_NAME_LEN, 'm')
 					.c_str(),
 				bpf_map_attr{}) == -ENAMETOOLONG);
+	errno = EDOM;
+	REQUIRE(shm.add_bpf_prog(10, nullptr, 1, "invalid", 0) == -EINVAL);
+	REQUIRE(shm.add_uprobe(11, getpid(), "libc.so.6", UINT64_MAX, false,
+			       0) == -EINVAL);
+	REQUIRE(errno == EDOM);
 	REQUIRE(shm.add_uprobe(11, getpid(),
 			       std::string(BPFTIME_MODULE_NAME_LEN, 'x')
 				       .c_str(),
