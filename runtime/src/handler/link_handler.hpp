@@ -14,10 +14,13 @@ namespace bpftime
 {
 // handle the bpf link fd
 struct bpf_link_handler {
-	struct bpf_link_create_args args;
+	struct bpf_link_create_args args{};
 	int prog_id;
 	int attach_target_id;
 	std::optional<uint64_t> attach_cookie;
+	// Only SET_BPF hides a kernel fd from its caller. This reservation
+	// belongs to the creating process, never to a JSON import.
+	int ioctl_owner_pid = 0;
 	bpf_link_handler(struct bpf_link_create_args args)
 		: args(args), prog_id(args.prog_fd),
 		  attach_target_id(args.target_fd)
@@ -31,9 +34,9 @@ struct bpf_link_handler {
 			attach_cookie = args.perf_event.bpf_cookie;
 	}
 	bpf_link_handler(int prog_id, int attach_target_id,
-			 std::optional<uint64_t> cookie = {})
+			 std::optional<uint64_t> cookie = {}, int owner_pid = 0)
 		: prog_id(prog_id), attach_target_id(attach_target_id),
-		  attach_cookie(cookie)
+		  attach_cookie(cookie), ioctl_owner_pid(owner_pid)
 	{
 	}
 };

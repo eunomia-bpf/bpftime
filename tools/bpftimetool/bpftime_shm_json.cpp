@@ -63,7 +63,14 @@ bool is_uprobe_type(bpf_event_type t)
 {
 	return t == bpf_event_type::BPF_TYPE_UPROBE ||
 	       t == bpf_event_type::BPF_TYPE_URETPROBE ||
-	       t == bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
+	       t == bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
+	       t == bpf_event_type::BPF_TYPE_UREPLACE;
+}
+
+bool is_kprobe_type(bpf_event_type t)
+{
+	return t == bpf_event_type::BPF_TYPE_KPROBE ||
+	       t == bpf_event_type::BPF_TYPE_KRETPROBE;
 }
 
 // The data_type an imported perf event of type t must carry.
@@ -71,6 +78,8 @@ const char *perf_data_type(bpf_event_type t)
 {
 	if (is_uprobe_type(t))
 		return "uprobe_perf_event_data";
+	if (is_kprobe_type(t))
+		return "kprobe_perf_event_data";
 	if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
 		return "tracepoint_perf_event_data";
 	if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
@@ -372,6 +381,13 @@ bool decode_perf(const json &value, const json &a, perf_definition &p,
 		    !r.num(a, "ref_ctr_off", p.ref_ctr_off, false) ||
 		    !r.str(a, "_module_name", p.name))
 			return false;
+		if (!bpftime_rs_uprobe_offset_valid(p.offset))
+			return r.fail("invalid uprobe offset");
+	} else if (is_kprobe_type(t)) {
+		if (!r.num(a, "addr", p.offset) ||
+		    !r.num(a, "ref_ctr_off", p.ref_ctr_off, false) ||
+		    !r.str(a, "func_name", p.name))
+			return false;
 	} else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT) {
 		if (!r.num(a, "pid", p.pid) || !r.num(a, "tracepoint_id", p.tracepoint_id))
 			return false;
@@ -551,8 +567,9 @@ int write_and_close(int fd, const std::string &payload)
 	return err;
 }
 
-bool export_handler(size_t i, const handler_variant &handler, json &out)
+bool export_handler(size_t i, const handler_manager &manager, json &out)
 {
+	const auto &handler = manager.get_handler(i);
 	if (const auto *p = std::get_if<bpf_prog_handler>(&handler)) {
 		out = { { "type", "bpf_prog_handler" },
 			{ "name", p->name },
@@ -580,10 +597,24 @@ bool export_handler(size_t i, const handler_variant &handler, json &out)
 		// handler (BPF_TYPE_UREPLACE) also holds uprobe_perf_event_data.
 		json attr{ { "type", pe->type } };
 		if (const auto *d = std::get_if<uprobe_perf_event_data>(&pe->data)) {
+			const char *module = manager.module_name(*d);
+			if (!module)
+				return false;
 			attr.update({ { "data_type", "uprobe_perf_event_data" },
-				      { "offset", d->offset }, { "pid", d->pid },
+				      { "offset", d->offset },
+				      { "pid", d->pid },
 				      { "ref_ctr_off", d->ref_ctr_off },
-				      { "_module_name", d->_module_name } });
+				      { "_module_name", module } });
+		} else if (const auto *d =
+				   std::get_if<kprobe_perf_event_data>(&pe->data)) {
+			const char *name = d->long_name_idx < 0 ? d->func_name :
+				manager.get_long_name(d->long_name_idx);
+			if (!name)
+				return false;
+			attr.update({ { "data_type", "kprobe_perf_event_data" },
+				      { "addr", d->addr },
+				      { "ref_ctr_off", d->ref_ctr_off },
+				      { "func_name", name } });
 		} else if (const auto *d =
 				   std::get_if<tracepoint_perf_event_data>(&pe->data)) {
 			attr.update({ { "data_type", "tracepoint_perf_event_data" },
@@ -601,7 +632,7 @@ bool export_handler(size_t i, const handler_variant &handler, json &out)
 	if (const auto *l = std::get_if<bpf_link_handler>(&handler)) {
 		out = { { "type", "bpf_link_handler" },
 			{ "attr", { { "prog_fd", l->prog_id }, { "target_fd", l->attach_target_id } } } };
-		SPDLOG_INFO("bpf_link_handler found at {}, link {} -> {}", i, l->args.prog_fd, l->args.target_fd);
+		SPDLOG_INFO("bpf_link_handler found at {}, link {} -> {}", i, l->prog_id, l->attach_target_id);
 		return true;
 	}
 	SPDLOG_ERROR("Unsupported handler type {}", handler.index());
@@ -642,9 +673,14 @@ public:
 					continue;
 				shm.manager->import_rollback(fd, shm.segment);
 			}
-		for (auto &[fd, handler] : staged)
+		for (auto &[fd, handler] : staged) {
 			if (auto *m = std::get_if<bpf_map_handler>(&handler))
 				m->map_free(shm.segment);
+			// A moved probe retains its integer spill index.
+			if (auto *pe = std::get_if<bpf_perf_event_handler>(&handler);
+			    pe && !committed)
+				shm.manager->release_event_name(*pe);
+		}
 	}
 
 	bool apply(const json &document, parse_error &err)
@@ -692,24 +728,30 @@ public:
 									 d->insns.size(), d->name.c_str(), d->type));
 			} else if (const auto *d = std::get_if<perf_definition>(&value)) {
 				const auto t = static_cast<bpf_event_type>(d->type);
-				if (is_uprobe_type(t)) {
-					if (name_too_long(d->name, BPFTIME_MODULE_NAME_LEN))
-						return r.fail("uprobe module name too long for inline buffer",
-							      ENAMETOOLONG);
-					staged.emplace_back(fd, bpf_perf_event_handler(t, d->offset, d->pid,
-								       d->name.c_str(), shm.segment, d->enabled));
+				if (is_uprobe_type(t) || is_kprobe_type(t)) {
+					const char *name = d->name.c_str();
+					const auto cap = is_uprobe_type(t) ?
+						BPFTIME_MODULE_NAME_LEN : BPFTIME_FUNC_NAME_LEN;
+					int slot = d->name.size() < cap ? -1 :
+						shm.manager->store_long_name(name);
+					if (slot < -1)
+						return r.fail("cannot store probe name", -slot);
+					if (is_uprobe_type(t))
+						staged.emplace_back(fd, bpf_perf_event_handler(
+							t, d->offset, d->pid, name, shm.segment,
+							d->enabled, d->ref_ctr_off, slot));
+					else
+						staged.emplace_back(fd, bpf_perf_event_handler(
+							t == bpf_event_type::BPF_TYPE_KRETPROBE,
+							d->offset, name, d->ref_ctr_off, slot));
 				} else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
 					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
 				else if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
 					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
 				else
 					return r.fail("unsupported perf event type");
-				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second)) {
-					if (is_uprobe_type(t))
-						if (auto *u = std::get_if<uprobe_perf_event_data>(&h->data))
-							u->ref_ctr_off = d->ref_ctr_off;
+				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second))
 					h->enabled = d->enabled;
-				}
 			} else if (const auto *d = std::get_if<link_definition>(&value)) {
 				bpf_link_create_args args{};
 				args.prog_fd = d->prog_fd;
@@ -724,10 +766,10 @@ public:
 			    std::holds_alternative<unused_handler>(handler))
 				return r.fail("handler slots changed before import commit");
 		for (auto &[fd, handler] : staged) {
-			++published_count;
 			if (shm.manager->set_handler(fd, std::move(handler),
 						     shm.segment) < 0)
 				return r.fail("handler slot publish changed before import commit");
+			++published_count;
 		}
 #ifdef ENABLE_BPFTIME_VERIFIER
 		if (descriptors)
@@ -801,7 +843,7 @@ int bpftime_export_shm_to_json(const bpftime_shm &shm, const char *filename)
 		if (!manager->is_allocated(i))
 			continue;
 		json entry;
-		if (!export_handler(i, manager->get_handler(i), entry))
+		if (!export_handler(i, *manager, entry))
 			return -1;
 		j[std::to_string(i)] = std::move(entry);
 	}

@@ -562,7 +562,7 @@ void syscall_context::release_map_in_map_refs(int outer_fd)
 
 // Callers must zero errno beforehand so legacy -1 + errno backends remain
 // distinguishable from converted backends returning -EPERM (-1).
-static inline long finish_map_syscall(long rc) noexcept
+long syscall_context::finish_syscall(long rc) noexcept
 {
 	if (rc >= 0)
 		return rc;
@@ -607,7 +607,7 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
 	    !is_map_in_map_type(type)) {
 		errno = 0;
-		return finish_map_syscall(
+		return finish_syscall(
 			bpftime_map_update_elem(fd, key, value, flags));
 	}
 	if (attr.flags & BPF_F_RDONLY) {
@@ -642,7 +642,7 @@ long syscall_context::handle_map_update(int fd, const void *key,
 	}
 	if (result < 0) {
 		release_owned_map_fd(owned_fd);
-		return finish_map_syscall(result);
+		return finish_syscall(result);
 	}
 	if (replaced_fd > 0)
 		release_owned_map_fd(replaced_fd);
@@ -656,7 +656,7 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 	if (bpftime_map_get_info(fd, &attr, nullptr, &type) < 0 ||
 	    !is_map_in_map_type(type)) {
 		errno = 0;
-		return finish_map_syscall(bpftime_map_delete_elem(fd, key));
+		return finish_syscall(bpftime_map_delete_elem(fd, key));
 	}
 
 	int removed_fd = -1;
@@ -670,7 +670,7 @@ long syscall_context::handle_map_delete(int fd, const void *key)
 		result = bpftime_map_delete_elem(fd, key);
 	}
 	if (result < 0)
-		return finish_map_syscall(result);
+		return finish_syscall(result);
 	if (removed_fd > 0)
 		release_owned_map_fd(removed_fd);
 	return 0;
@@ -718,6 +718,11 @@ bool syscall_context::try_startup()
 
 int syscall_context::handle_close(int fd)
 {
+	// A signal can interrupt try_startup() with mocking disabled. Retire
+	// the local epoll before forwarding close, even in that window. It
+	// owns no SHM handler.
+	if (bpftime_global_shm_is_initialized() && bpftime_local_epoll_close(fd))
+		return orig_close_fn(fd);
 	if (!mock_active_for_current_thread())
 		return orig_close_fn(fd);
 	SPDLOG_DEBUG("Calling mocked close");
@@ -739,16 +744,8 @@ int syscall_context::handle_close(int fd)
 		}
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
-	// Every bpftime handle keeps a real kernel descriptor on its slot
-	// number for its whole lifetime, so automatic host allocation can
-	// never occupy the same number while the handle is alive, in either
-	// close order. An explicit dup2/dup3 replacement, or a raw syscall
-	// bypassing the server, follows normal OS fd replacement semantics.
-	const bool bpftime_owned =
-		bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd) ||
-		bpftime_is_epoll_handler(fd);
 	int result = 0;
-	if (bpftime_owned) {
+	if (bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd)) {
 		release_map_in_map_refs(fd);
 		bpftime_local_epoll_on_fd_close(fd);
 		// Clears the handler slot and closes the backing kernel
@@ -1095,8 +1092,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			}
 			orig_close_fn(reserved_fd);
 			close_occupied_fds();
-			errno = -id;
-			return -1;
+			return finish_syscall(id);
 		}
 	}
 	case BPF_MAP_LOOKUP_ELEM: {
@@ -1155,7 +1151,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		// Keyed for the hash map types (the kernel reads attr->key for
 		// those), keyless for queue/stack where it is a pop.
 		errno = 0;
-		return finish_map_syscall(bpftime_map_lookup_and_delete_elem(
+		return finish_syscall(bpftime_map_lookup_and_delete_elem(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->value));
 	}
@@ -1221,7 +1217,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				int next_rc = bpftime_map_get_next_key(
 					batch.map_fd, prev, key);
 				if (next_rc != 0) {
-					(void)finish_map_syscall(next_rc);
+					(void)finish_syscall(next_rc);
 					end_errno = errno ? errno : ENOENT;
 					break;
 				}
@@ -1307,7 +1303,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			long lad_rc = bpftime_map_lookup_and_delete_elem(
 				batch.map_fd, key, values + done * value_size);
 			if (lad_rc != 0) {
-				(void)finish_map_syscall(lad_rc);
+				(void)finish_syscall(lad_rc);
 				// The kernel's syscall drain stops at the
 				// first element the map cannot serve (for
 				// example ENOTSUP on ARRAY) and reports it;
@@ -1337,7 +1333,7 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return forward_bpf_to_kernel(cmd, attr, size);
 		drain_async_tail_calls_if_present();
 		errno = 0;
-		return finish_map_syscall(bpftime_map_get_next_key(
+		return finish_syscall(bpftime_map_get_next_key(
 			attr->map_fd, (const void *)(uintptr_t)attr->key,
 			(void *)(uintptr_t)attr->next_key));
 	}
@@ -1435,16 +1431,15 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			     target_fd_for_log, attach_type);
 		if (run_with_kernel && !bpftime_is_perf_event_fd(target_fd))
 			return forward_bpf_to_kernel(cmd, attr, size);
-		bool perf_fallback = false;
-		int id = with_reserved_fd([&](int reserved_fd) {
+		return with_reserved_fd([&](int reserved_fd) {
 			int link_id = bpftime_link_create(
 				reserved_fd,
 				(bpf_link_create_args *)&attr->link_create);
 			SPDLOG_DEBUG("Created link {}", link_id);
-			perf_fallback = link_id < 0 &&
-					bpftime_is_prog_fd(prog_fd) &&
-					bpftime_is_perf_event_fd(target_fd) &&
-					attach_type == BPF_PERF_EVENT;
+			const bool perf_fallback =
+				link_id < 0 && bpftime_is_prog_fd(prog_fd) &&
+				bpftime_is_perf_event_fd(target_fd) &&
+				attach_type == BPF_PERF_EVENT;
 			if (!perf_fallback)
 				return link_id;
 			auto cookie =
@@ -1457,11 +1452,6 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				.attach_perf_to_bpf(reserved_fd, target_fd,
 						    prog_fd, cookie);
 		});
-		if (id < 0 && perf_fallback) {
-			errno = -id;
-			return -1;
-		}
-		return id;
 	}
 	case BPF_RAW_TRACEPOINT_OPEN: {
 		// Kernel mode keeps using the kernel's raw tracepoint
@@ -1652,10 +1642,6 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return bpftime::shm_holder.global_shared_memory
 				.attach_perf_to_bpf(fd, target_fd, prog_fd, {});
 		});
-		if (id < 0) {
-			errno = -id;
-			return -1;
-		}
 		SPDLOG_DEBUG("Created attach {}", id);
 		return id;
 	}
@@ -1714,41 +1700,30 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 		SPDLOG_DEBUG(
 			"Creating kprobe func_name={} addr={} retprobe={} ref_ctr_off={} attr->config={:x}",
 			name, addr, is_ret_probe, ref_ctr_off, attr->config);
+		const char *probe_name = name.c_str();
 		int new_fd = -1;
-		std::string new_probe_name = name;
-		// When running with kernel, probe names started with `cuda_` will be treated as cuda probe
-		if (name.starts_with("cuda_") && run_with_kernel) {
+		if (run_with_kernel) {
+			if (!name.starts_with("cuda_"))
+				return forward_perf_event_open(attr, pid, cpu,
+							       group_fd, flags);
+			// Back a GPU probe with a kernel event until the mock
+			// takes ownership of the descriptor.
+			probe_name += 5;
 			auto new_attr = *attr;
 			new_attr.config1 = (uintptr_t)"do_exit";
 			new_attr.config2 = 0;
 			new_fd = forward_perf_event_open(&new_attr, pid, cpu,
 							 group_fd, flags);
-			if (new_fd < 0) {
-				SPDLOG_ERROR(
-					"Unable to bypass kprobe as gpu probe: unable to call perf_event_open: {}",
-					errno);
+			if (new_fd < 0)
 				return -1;
-			} else {
-				SPDLOG_INFO(
-					"Bypass kprobe as gpu probe, got perf event fd {}",
-					new_fd);
-			}
-			// Strip the prefix `cuda_`
-			new_probe_name = name.substr(5);
-		} else if (run_with_kernel) {
-			SPDLOG_INFO(
-				"Calling original perf event open at kprobe creation");
-			return forward_perf_event_open(attr, pid, cpu,
-						       group_fd, flags);
 		}
-		auto create = [&](int fd) {
-			return bpftime_kprobe_create(fd,
-						      new_probe_name.c_str(),
-						      addr, is_ret_probe,
-						      ref_ctr_off);
-		};
-		// A kernel-supplied new_fd is caller-owned and never closed.
-		int id = new_fd < 0 ? with_reserved_fd(create) : create(new_fd);
+		int id = with_reserved_fd(
+			[&](int fd) {
+				return bpftime_kprobe_create(fd, probe_name,
+							     addr, is_ret_probe,
+							     ref_ctr_off);
+			},
+			new_fd);
 		SPDLOG_DEBUG("Created kprobe {}", id);
 		return id;
 	} else if ((int)attr->type ==
@@ -1772,21 +1747,23 @@ int syscall_context::handle_perfevent(perf_event_attr *attr, pid_t pid, int cpu,
 			__NR_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK);
 		if (reserved_fd < 0)
 			return reserved_fd;
-		int fd = bpftime_add_software_perf_event_at(
-			reserved_fd, cpu, attr->sample_type, attr->config);
-		if (fd < 0) {
-			orig_close_fn(reserved_fd);
-		} else {
-			const uint64_t rate = attr->freq ? attr->sample_freq :
-							   attr->sample_period;
-			(void)bpftime_configure_software_perf_event(
-				fd, rate, attr->freq != 0, pid,
-				attr->disabled == 0);
-			if (attr->config == PERF_COUNT_SW_CPU_CLOCK ||
-			    attr->config == PERF_COUNT_SW_TASK_CLOCK) {
-				has_software_perf_clock_events_.store(
-					true, std::memory_order_release);
-			}
+		int fd = with_reserved_fd(
+			[&](int slot) {
+				return bpftime_add_software_perf_event_at(
+					slot, cpu, attr->sample_type, attr->config);
+			},
+			reserved_fd);
+		if (fd < 0)
+			return -1;
+		const uint64_t rate = attr->freq ? attr->sample_freq :
+						   attr->sample_period;
+		(void)bpftime_configure_software_perf_event(
+			fd, rate, attr->freq != 0, pid,
+			attr->disabled == 0);
+		if (attr->config == PERF_COUNT_SW_CPU_CLOCK ||
+		    attr->config == PERF_COUNT_SW_TASK_CLOCK) {
+			has_software_perf_clock_events_.store(
+				true, std::memory_order_release);
 		}
 		SPDLOG_DEBUG("Created software perf event with fd {}", fd);
 		return fd;
@@ -1927,18 +1904,15 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 	} else if (req == PERF_EVENT_IOC_SET_BPF) {
 		SPDLOG_DEBUG("Setting bpf for perf event {} and bpf {}", fd,
 			     data);
-		if (run_with_kernel && !bpftime_is_perf_event_fd(fd))
+		if (!bpftime_is_perf_event_fd(fd))
 			return forward_ioctl("PERF_EVENT_IOC_SET_BPF");
-		// The link keeps a real descriptor for its whole lifetime.
+		// The link needs a real reservation, but ioctl returns only status.
 		res = with_reserved_fd([&](int link_fd) {
 			return bpftime::shm_holder.global_shared_memory
-				.attach_perf_to_bpf(link_fd, fd, data, {});
+				.attach_perf_to_bpf(link_fd, fd, data, {},
+						    bpftime_cached_tgid);
 		});
-		if (res >= 0)
-			return bpftime_is_software_perf_event(fd) ? 0 : res;
-		SPDLOG_WARN(
-			"Failed to call mocked ioctl PERF_EVENT_IOC_SET_BPF: {}",
-			res);
+		return res < 0 ? -1 : 0;
 	} else if (req == PERF_EVENT_IOC_ID &&
 		   bpftime_is_software_perf_event(fd)) {
 		if (data == 0) {
@@ -1959,10 +1933,8 @@ int syscall_context::handle_epoll_create1(int flags)
 	int fd = orig_epoll_create1_fn(flags);
 	if (fd < 0)
 		return fd;
-	if (bpftime_epoll_create_at(fd) < 0) {
-		orig_close_fn(fd);
-		return -1;
-	}
+	// A full local table still leaves a usable kernel epoll.
+	(void)bpftime_epoll_create_at(fd);
 	return fd;
 }
 
@@ -2003,13 +1975,9 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	if (mocking_gate_blocks() || !try_startup())
 		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 	if (bpftime_is_epoll_handler(epfd)) {
-		// Keep SIGINT/SIGTERM blocked for the whole emulated wait.
-		// bpftime_epoll_wait consumes a pending one and reports EINTR, but
-		// one delivered between its calls (or after its last sleep) would
-		// run the host handler while the caller still gets 0, and a host
-		// that leaves its poll loop only on EINTR (bpftrace 0.14) would
-		// then wait forever. A non-blocking poll never reports EINTR, as
-		// in the kernel, so it leaves the mask alone.
+		// Block between polls, then atomically restore the caller's
+		// mask during pselect so the kernel handles pending signals and
+		// EINTR.
 		struct stop_signal_block {
 			bool active;
 			sigset_t host_mask;
@@ -2021,7 +1989,8 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 				sigemptyset(&stop);
 				sigaddset(&stop, SIGINT);
 				sigaddset(&stop, SIGTERM);
-				pthread_sigmask(SIG_BLOCK, &stop, &host_mask);
+				active = pthread_sigmask(SIG_BLOCK, &stop,
+							 &host_mask) == 0;
 			}
 			~stop_signal_block()
 			{
@@ -2056,15 +2025,16 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 				auto elapsed = duration_cast<milliseconds>(
 					steady_clock::now() - start);
 				int remaining = timeout - (int)elapsed.count();
-				// A last non-blocking pass reports a stop signal
-				// that arrived after the final sleep as EINTR.
 				if (remaining <= 0)
 					return bpftime_epoll_wait(epfd, evt,
 								  maxevents, 0);
 				userspace_timeout = std::min(remaining, 1);
 			}
 			int userspace_result = bpftime_epoll_wait(
-				epfd, evt, maxevents, userspace_timeout);
+				epfd, evt, maxevents, userspace_timeout,
+				block_stop_signals.active ?
+					&block_stop_signals.host_mask :
+					nullptr);
 			if (userspace_result != 0)
 				return userspace_result;
 		}

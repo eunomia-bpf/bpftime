@@ -147,10 +147,12 @@ int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
 		if (!instantiated(link->attach_target_id)) {
 			auto *impl = get_attach_impl_by_attach_type(event->type)
 					     .value_or(nullptr);
-			if (impl &&
-			    (last_missed == uprobe->_module_name ||
-			     !impl->is_module_mapped(uprobe->_module_name))) {
-				last_missed = uprobe->_module_name;
+			const char *module = manager->module_name(*uprobe);
+			if (!module)
+				continue;
+			if (impl && (last_missed == module ||
+				     !impl->is_module_mapped(module))) {
+				last_missed = module;
 				continue;
 			}
 		}
@@ -407,7 +409,7 @@ int bpf_attach_ctx::prepare_event(int id, const bpf_perf_event_handler &event,
 		return -ENOENT;
 
 	// Space for the module name, ':', 20 decimal offset digits and NUL.
-	std::array<char, BPFTIME_MODULE_NAME_LEN + 21> buf{};
+	std::array<char, BPFTIME_LONG_NAME_LEN + 21> buf{};
 	const char *arg = buf.data();
 	int slot = -1;
 	const auto &data = event.data;
@@ -416,10 +418,15 @@ int bpf_attach_ctx::prepare_event(int id, const bpf_perf_event_handler &event,
 		auto *u = std::get_if<uprobe_perf_event_data>(&data);
 		if (!u)
 			return -EINVAL;
-		auto len = strnlen(u->_module_name, sizeof(u->_module_name));
-		if (len == sizeof(u->_module_name))
+		const char *module = manager->module_name(*u);
+		if (!module)
+			return -ENOENT;
+		const auto cap = u->long_name_idx < 0 ? sizeof(u->_module_name) :
+						       BPFTIME_LONG_NAME_LEN;
+		const auto len = strnlen(module, cap);
+		if (len == cap)
 			return -EINVAL;
-		std::memcpy(buf.data(), u->_module_name, len);
+		std::memcpy(buf.data(), module, len);
 		buf[len] = ':';
 		std::to_chars(buf.data() + len + 1, buf.data() + buf.size(),
 			      u->offset);

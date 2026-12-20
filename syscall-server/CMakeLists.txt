@@ -251,7 +251,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(bpftime_syscall_server_tests PRIVATE -Wl,--export-dynamic)
   endif()
   target_link_options(bpftime_syscall_server_tests PRIVATE
-    -Wl,--wrap=dlsym -Wl,--wrap=sigpending)
+    -Wl,--wrap=dlsym)
   target_link_libraries(bpftime_syscall_server_tests PRIVATE
     runtime
     bpftime_syscall_trace_attach_impl

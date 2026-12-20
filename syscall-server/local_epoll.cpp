@@ -5,42 +5,13 @@
  */
 #include "local_epoll.hpp"
 #include "bpftime_shm_internal.hpp"
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <fcntl.h>
-#include <signal.h>
 #include <sys/select.h>
-#include <type_traits>
 #include <unistd.h>
-
-#ifdef __APPLE__
-static int sigtimedwait(const sigset_t *set, siginfo_t *info,
-			const struct timespec *timeout)
-{
-	struct timespec start, now;
-	clock_gettime(CLOCK_REALTIME, &start);
-	int sig;
-	while (true) {
-		if (sigwait(set, &sig) == 0) {
-			if (info != nullptr) {
-				std::memset(info, 0, sizeof(*info));
-				info->si_signo = sig;
-			}
-			return sig;
-		}
-		clock_gettime(CLOCK_REALTIME, &now);
-		if ((now.tv_sec - start.tv_sec) > timeout->tv_sec ||
-		    ((now.tv_sec - start.tv_sec) == timeout->tv_sec &&
-		     (now.tv_nsec - start.tv_nsec) > timeout->tv_nsec)) {
-			errno = EAGAIN;
-			return -1;
-		}
-		usleep(1000);
-	}
-}
-#endif
 
 namespace
 {
@@ -49,57 +20,101 @@ using namespace bpftime;
 constexpr size_t MAX_LOCAL_EPOLL_INSTANCES = 64;
 constexpr size_t MAX_LOCAL_EPOLL_ENTRIES = 1024;
 
-struct local_epoll_entry {
-	int epfd;
+// Compare the descriptor and its incarnation in one operation. Closing an
+// instance invalidates all of its registrations, even an interrupted ADD.
+// No reader waits for a writer, including in a signal handler or fork child.
+struct descriptor {
 	int fd;
-	bool is_ringbuf;
-	epoll_data_t data;
+	uint32_t generation;
+	bool operator==(const descriptor &) const = default;
 };
-
-struct local_epoll_table {
-	uint64_t bound_gen;
-	int epfds[MAX_LOCAL_EPOLL_INSTANCES];
-	size_t epfd_count;
-	local_epoll_entry entries[MAX_LOCAL_EPOLL_ENTRIES];
-	size_t entry_count;
+struct epoll_id {
+	int index;
+	uint32_t generation;
+	bool operator==(const epoll_id &) const = default;
 };
-static_assert(std::is_trivially_destructible_v<local_epoll_table>);
-local_epoll_table g_local_epoll{};
+constexpr int vacant = -1;
+constexpr uint32_t publishing = 1u << 31;
+struct instance {
+	std::atomic<descriptor> id{ descriptor{ vacant, 0 } };
+	std::atomic<uint64_t> session{};
+};
+struct registration {
+	std::atomic<descriptor> source{ descriptor{ vacant, 0 } };
+	std::atomic<epoll_id> owner{};
+	std::atomic<epoll_data_t> data{};
+};
+static_assert(std::atomic<epoll_id>::is_always_lock_free);
+static_assert(std::atomic<descriptor>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<epoll_data_t>::is_always_lock_free);
+constinit instance instances[MAX_LOCAL_EPOLL_INSTANCES];
+constinit registration entries[MAX_LOCAL_EPOLL_ENTRIES];
 
-
-
-void sync_session(const bpftime_shm &shm) noexcept
+epoll_id find_epfd(int fd) noexcept
 {
-	const uint64_t gen = shm.local_generation();
-	if (gen == 0 || gen != g_local_epoll.bound_gen) {
-		g_local_epoll.epfd_count = 0;
-		g_local_epoll.entry_count = 0;
-		g_local_epoll.bound_gen = gen;
+	const auto &shm = shm_holder.global_shared_memory;
+	const auto session = shm.local_generation();
+	if (fd < 0 || session == 0)
+		return { vacant, 0 };
+	for (size_t i = 0; i < MAX_LOCAL_EPOLL_INSTANCES; ++i) {
+		const auto &slot = instances[i];
+		auto id = slot.id.load(std::memory_order_acquire);
+		if (id.fd == fd &&
+		    slot.session.load(std::memory_order_acquire) == session &&
+		    !shm.is_exist_fake_fd(fd))
+			return { static_cast<int>(i), id.generation };
 	}
+	return { vacant, 0 };
 }
 
-ssize_t find_epfd(int fd) noexcept
+bool live(epoll_id owner) noexcept
 {
-	for (size_t i = 0; i < g_local_epoll.epfd_count; ++i)
-		if (g_local_epoll.epfds[i] == fd)
-			return static_cast<ssize_t>(i);
-	return -1;
+	const auto &slot = instances[owner.index];
+	const auto id = slot.id.load(std::memory_order_acquire);
+	return id.fd != vacant && id.generation == owner.generation &&
+	       slot.session.load(std::memory_order_acquire) ==
+		       shm_holder.global_shared_memory.local_generation();
 }
 
 int add_entry(int epfd, int fd, bool is_ringbuf, epoll_data_t data) noexcept
 {
-	if (!bpftime_is_epoll_handler(epfd)) {
-		errno = EINVAL;
-		return -1;
+	const auto owner = find_epfd(epfd);
+	if (owner.index == vacant)
+		return errno = EINVAL, -1;
+	// Keep the source visible to close while publishing the payload.
+	// Skip an interrupted writer. After fork, only the parent's unfinished
+	// writes can be reclaimed, identified by their different pid.
+	const descriptor claim{ fd,
+				publishing | static_cast<uint32_t>(getpid()) };
+	for (auto &e : entries) {
+		auto old = e.source.load(std::memory_order_acquire);
+		if (old.generation & publishing) {
+			if (old.generation == claim.generation)
+				continue;
+		} else if (old.fd >= 0 &&
+			   live(e.owner.load(std::memory_order_acquire))) {
+			continue;
+		}
+		if (!e.source.compare_exchange_strong(old, claim))
+			continue;
+		const auto gen = (old.generation + 1) & ~publishing;
+		const auto &shm = shm_holder.global_shared_memory;
+		const bool valid =
+			is_ringbuf ?
+				shm.try_get_ringbuf_map_impl(fd) != nullptr :
+				shm.try_get_software_perf_data(fd) != nullptr;
+		e.owner.store(owner, std::memory_order_release);
+		e.data.store(data, std::memory_order_release);
+		auto expected = claim;
+		if (valid && live(owner) &&
+		    e.source.compare_exchange_strong(expected, { fd, gen }))
+			return 0;
+		// A cancelled claim stays private until this writer retires it.
+		e.source.store({ vacant, gen }, std::memory_order_release);
+		return errno = EBADF, -1;
 	}
-	if (g_local_epoll.entry_count >= MAX_LOCAL_EPOLL_ENTRIES) {
-		errno = ENOSPC;
-		return -1;
-	}
-	g_local_epoll.entries[g_local_epoll.entry_count++] = {
-		epfd, fd, is_ringbuf, data
-	};
-	return 0;
+	return errno = ENOSPC, -1;
 }
 
 int find_ringbuf_alias(const bpftime_shm &shm, int exclude_fd,
@@ -120,29 +135,33 @@ int find_ringbuf_alias(const bpftime_shm &shm, int exclude_fd,
 int bpftime_epoll_create_at(int fd)
 {
 	auto &shm = shm_holder.global_shared_memory;
-	sync_session(shm);
 	const auto *mgr = shm.get_manager();
-	if (fd < 0 || mgr == nullptr ||
-	    static_cast<size_t>(fd) >= mgr->size()) {
-		errno = EINVAL;
-		return -1;
+	const auto session = shm.local_generation();
+	if (fd < 0 || !mgr || static_cast<size_t>(fd) >= mgr->size() ||
+	    !session)
+		return errno = EINVAL, -1;
+	if (shm.is_exist_fake_fd(fd) || find_epfd(fd).index != vacant)
+		return errno = EEXIST, -1;
+	for (auto &slot : instances) {
+		auto old = slot.id.load(std::memory_order_acquire);
+		if (slot.session.load(std::memory_order_acquire) != session) {
+			if (!slot.id.compare_exchange_strong(
+				    old, { vacant, old.generation }))
+				continue;
+			slot.session.store(session, std::memory_order_release);
+			old.fd = vacant;
+		}
+		if (old.fd == vacant &&
+		    slot.id.compare_exchange_strong(old,
+						    { fd, old.generation + 1 }))
+			return fd;
 	}
-	if (mgr->is_allocated(fd) || find_epfd(fd) >= 0) {
-		errno = EEXIST;
-		return -1;
-	}
-	if (g_local_epoll.epfd_count >= MAX_LOCAL_EPOLL_INSTANCES) {
-		errno = ENOSPC;
-		return -1;
-	}
-	g_local_epoll.epfds[g_local_epoll.epfd_count++] = fd;
-	return fd;
+	return errno = ENOSPC, -1;
 }
 
 int bpftime_epoll_create()
 {
 	auto &shm = shm_holder.global_shared_memory;
-	sync_session(shm);
 	// Syscall-server mode: allocate_unused_slot() reserves a real
 	// /dev/null descriptor through the handle fd hooks. Standalone: a
 	// pure high-end shared-memory index; the allocator skips live epoll
@@ -162,16 +181,8 @@ int bpftime_epoll_create()
 
 int bpftime_is_epoll_handler(int fd)
 {
-	if (fd < 0)
-		return 0;
-	auto &shm = shm_holder.global_shared_memory;
-	sync_session(shm);
-	if (g_local_epoll.epfd_count == 0 || find_epfd(fd) < 0)
-		return 0;
-	const auto *mgr = shm.get_manager();
-	return (mgr != nullptr && mgr->is_allocated(fd)) ? 0 : 1;
+	return find_epfd(fd).index != vacant;
 }
-
 
 int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 				    epoll_data_t extra_data)
@@ -195,142 +206,95 @@ int bpftime_add_software_perf_event_fd_to_epoll(int swpe_fd, int epoll_fd,
 	return add_entry(epoll_fd, swpe_fd, false, extra_data);
 }
 
+bool bpftime_local_epoll_close(int fd) noexcept
+{
+	const auto owner = find_epfd(fd);
+	if (owner.index == vacant)
+		return false;
+	descriptor expected{ fd, owner.generation };
+	return instances[owner.index].id.compare_exchange_strong(
+		expected, { vacant, owner.generation });
+}
+
 void bpftime_local_epoll_on_fd_close(int fd)
 {
-	if (fd < 0)
+	if (fd < 0 || bpftime_local_epoll_close(fd))
 		return;
 	auto &shm = shm_holder.global_shared_memory;
-	sync_session(shm);
-	if (g_local_epoll.epfd_count == 0)
-		return;
-	if (ssize_t idx = find_epfd(fd); idx >= 0) {
-		g_local_epoll.epfds[idx] =
-			g_local_epoll.epfds[--g_local_epoll.epfd_count];
-		for (size_t i = 0; i < g_local_epoll.entry_count;) {
-			if (g_local_epoll.entries[i].epfd == fd)
-				g_local_epoll.entries[i] =
-					g_local_epoll.entries
-						[--g_local_epoll.entry_count];
-			else
-				++i;
-		}
-		if (g_local_epoll.epfd_count == 0)
-			return;
-	}
-	if (g_local_epoll.entry_count == 0)
-		return;
-	const bool is_rb = bpftime_is_ringbuf_map(fd);
-	if (!is_rb && !bpftime_is_software_perf_event(fd))
-		return;
-	int alias = -1;
+	int alias = vacant;
 	bool searched = false;
-	ringbuf_map_impl *impl =
-		is_rb ? shm.try_get_ringbuf_map_impl(fd) : nullptr;
-	for (size_t i = 0; i < g_local_epoll.entry_count;) {
-		auto &e = g_local_epoll.entries[i];
-		if (e.fd != fd) {
-			++i;
+	for (auto &e : entries) {
+		auto old = e.source.load(std::memory_order_acquire);
+		if (old.fd != fd)
 			continue;
-		}
-		if (e.is_ringbuf && impl != nullptr) {
-			if (!searched) {
-				searched = true;
-				alias = find_ringbuf_alias(shm, fd, impl);
-			}
-			if (alias >= 0) {
-				e.fd = alias;
-				++i;
+		if (old.generation & publishing) {
+			if (e.source.compare_exchange_strong(
+				    old, { vacant, old.generation }) ||
+			    old.fd != fd)
 				continue;
-			}
 		}
-		g_local_epoll.entries[i] =
-			g_local_epoll.entries[--g_local_epoll.entry_count];
+		if (!searched) {
+			if (auto *impl = shm.try_get_ringbuf_map_impl(fd))
+				alias = find_ringbuf_alias(shm, fd, impl);
+			searched = true;
+		}
+		e.source.compare_exchange_strong(
+			old, { alias, (old.generation + 1) & ~publishing });
 	}
 }
 
 int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
-		       int timeout)
+		       int timeout, const sigset_t *wait_mask)
 {
-	if (timeout < -1 || !bpftime_is_epoll_handler(fd)) {
+	if (timeout < -1 || max_evt <= 0) {
 		errno = EINVAL;
 		return -1;
 	}
 	auto &shm = shm_holder.global_shared_memory;
 	using namespace std::chrono;
-	auto start_time = high_resolution_clock::now();
+	auto start_time = steady_clock::now();
+	const auto owner = find_epfd(fd);
+	if (owner.index == vacant)
+		return errno = EBADF, -1;
 	int next_id = 0;
-	sigset_t orig_sigset, to_block;
-	sigemptyset(&to_block);
-	sigaddset(&to_block, SIGINT);
-	sigaddset(&to_block, SIGTERM);
-	if (sigprocmask(SIG_BLOCK, &to_block, &orig_sigset) == -1) {
-		errno = EINVAL;
-		return -1;
-	}
-	timespec ts{ .tv_sec = 0, .tv_nsec = 1000 * 1000 };
-	bool failed_with_intr = false;
+	const timespec ts{ .tv_sec = 0, .tv_nsec = 1000 * 1000 };
 	while (next_id < max_evt) {
-		auto elapsed = duration_cast<milliseconds>(
-			high_resolution_clock::now() - start_time);
-		if (timeout > 0 && elapsed.count() > timeout)
+		auto elapsed = duration_cast<milliseconds>(steady_clock::now() -
+							   start_time);
+		if (timeout > 0 && elapsed.count() >= timeout)
 			break;
-		// Poll pending blocked signals so ready sources cannot starve SIGINT/SIGTERM.
-		sigset_t pending_now;
-		if (sigpending(&pending_now) == 0 &&
-		    (sigismember(&pending_now, SIGINT) ||
-		     sigismember(&pending_now, SIGTERM))) {
-			siginfo_t sig_info;
-			const timespec nonblock{ .tv_sec = 0, .tv_nsec = 0 };
-			if (int sig = sigtimedwait(&to_block, &sig_info,
-						   &nonblock);
-			    sig > 0) {
-				struct sigaction act;
-				sigaction(sig, nullptr, &act);
-				if ((act.sa_flags & SA_SIGINFO) &&
-				    act.sa_sigaction)
-					act.sa_sigaction(sig, &sig_info,
-							 nullptr);
-				else if (auto f = act.sa_handler)
-					f(sig);
-				failed_with_intr = true;
-				break;
-			}
-		}
-		for (size_t i = 0;
-		     i < g_local_epoll.entry_count && next_id < max_evt; ++i) {
-			const auto &p = g_local_epoll.entries[i];
-			if (p.epfd != fd)
+		if (!live(owner))
+			return errno = EBADF, -1;
+		for (const auto &e : entries) {
+			auto source = e.source.load(std::memory_order_acquire);
+			if (source.fd < 0 || (source.generation & publishing) ||
+			    e.owner.load(std::memory_order_acquire) != owner)
 				continue;
+			auto data = e.data.load(std::memory_order_acquire);
 			bool ready = false;
-			if (p.is_ringbuf) {
-				if (auto *r = shm.try_get_ringbuf_map_impl(
-					    p.fd)) {
-					ready = bpftime_rs_ringbuf_has_data(
-							r->data.get(),
-							r->consumer_pos.get(),
-							r->producer_pos.get(),
-							r->max_ent) != 0;
-				}
-			} else if (auto *sw =
-					   shm.try_get_software_perf_data(p.fd))
+			if (auto *r = shm.try_get_ringbuf_map_impl(source.fd))
+				ready = bpftime_rs_ringbuf_has_data(
+						r->data.get(),
+						r->consumer_pos.get(),
+						r->producer_pos.get(),
+						r->max_ent) != 0;
+			else if (auto *sw = shm.try_get_software_perf_data(
+					 source.fd))
 				ready = sw->has_data();
-			if (ready)
+			if (ready &&
+			    e.source.load(std::memory_order_acquire) ==
+				    source &&
+			    live(owner)) {
 				out_evts[next_id++] = { .events = EPOLLIN,
-							.data = p.data };
+							.data = data };
+				if (next_id == max_evt)
+					break;
+			}
 		}
 		if (next_id > 0 || timeout == 0)
 			break;
-		if (pselect(0, nullptr, nullptr, nullptr, &ts, &orig_sigset) ==
-			    -1 &&
-		    errno == EINTR) {
-			failed_with_intr = true;
-			break;
-		}
-	}
-	sigprocmask(SIG_SETMASK, &orig_sigset, nullptr);
-	if (failed_with_intr) {
-		errno = EINTR;
-		return -1;
+		if (pselect(0, nullptr, nullptr, nullptr, &ts, wait_mask) < 0)
+			return -1;
 	}
 	return next_id;
 }

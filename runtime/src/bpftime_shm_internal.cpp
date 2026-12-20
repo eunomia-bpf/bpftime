@@ -249,21 +249,24 @@ bpf_perf_event_handler::bpf_perf_event_handler(bpf_event_type type,
 					       uint64_t offset, int pid,
 					       const char *module,
 					       managed_shared_memory &,
-					       bool active, size_t ref_ctr_off)
+					       bool active, size_t ref_ctr_off,
+					       int slot)
 	: type(int(type)), enabled(active),
-	  data(uprobe_perf_event_data{ offset, pid, ref_ctr_off })
+	  data(uprobe_perf_event_data{ offset, pid, slot, ref_ctr_off })
 {
-	shm_copy_name(std::get_if<uprobe_perf_event_data>(&data)->_module_name,
-		      module);
+	if (slot < 0)
+		shm_copy_name(
+			std::get_if<uprobe_perf_event_data>(&data)->_module_name,
+			module);
 }
 
 bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t offset,
 					       int pid, const char *module,
 					       size_t ref_ctr_off,
-					       managed_shared_memory &mem)
+					       managed_shared_memory &mem, int slot)
 	: bpf_perf_event_handler(retprobe ? BPF_TYPE_URETPROBE :
 					    BPF_TYPE_UPROBE,
-				 offset, pid, module, mem, false, ref_ctr_off)
+				 offset, pid, module, mem, false, ref_ctr_off, slot)
 {
 	SPDLOG_INFO(
 		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
@@ -366,7 +369,7 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 }
 
 int bpftime_shm::install_named_event(int fd, const char *name, size_t inline_cap,
-				     auto... args)
+				     auto &&...args)
 {
 	// -1 denotes an inline name. The handler owns the spill slot on success.
 	if (!manager)
@@ -414,26 +417,23 @@ int bpftime_shm::add_kprobe(int fd, const char *func_name, uint64_t addr,
 int bpftime_shm::add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 			    bool retprobe, size_t ref_ctr_off)
 {
-	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
-		return -ENAMETOOLONG;
 	if (!bpftime_rs_uprobe_offset_valid(offset))
 		return -EINVAL;
-	return install<bpf_perf_event_handler>(fd, retprobe, offset, pid, name,
-					       ref_ctr_off, segment);
+	return install_named_event(fd, name, BPFTIME_MODULE_NAME_LEN, retprobe,
+				   offset, pid, name, ref_ctr_off, segment);
 }
 
 int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
 				     uint64_t offset, bool is_replace)
 {
-	if (shm_name_length(name) >= BPFTIME_MODULE_NAME_LEN)
-		return -ENAMETOOLONG;
 	if (!bpftime_rs_uprobe_offset_valid(offset))
 		return -EINVAL;
 	auto type = is_replace ? bpf_event_type::BPF_TYPE_UREPLACE :
 				 bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE;
 	auto &shm = shm_holder.global_shared_memory;
-	return shm.install<bpf_perf_event_handler>(fd, type, offset, pid, name,
-						   shm.segment, true);
+	return shm.install_named_event(fd, name, BPFTIME_MODULE_NAME_LEN, type,
+				       offset, pid, name, shm.segment, true,
+				       size_t{ 0 });
 }
 
 int bpftime_tracepoint_create(int fd, int pid, int32_t tracepoint_id)
@@ -467,12 +467,14 @@ int bpftime_configure_software_perf_event(int fd,
 }
 
 int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
-				    std::optional<uint64_t> cookie)
+				    std::optional<uint64_t> cookie,
+				    int ioctl_owner_pid)
 {
 	if (!find_handler<bpf_perf_event_handler>(perf_fd) ||
 	    !find_handler<bpf_prog_handler>(bpf_fd))
 		return -ENOENT;
-	return install<bpf_link_handler>(fd, bpf_fd, perf_fd, cookie);
+	return install<bpf_link_handler>(fd, bpf_fd, perf_fd, cookie,
+				 ioctl_owner_pid);
 }
 
 int bpftime_shm::set_perf_event_enabled(int fd, bool enabled) const
@@ -599,7 +601,7 @@ int bpftime_link_create(int fd, struct bpf_link_create_args *args)
 void bpftime_shm::close_fd(int fd)
 {
 	if (manager)
-		manager->clear_id_at(fd, segment);
+		manager->clear_id_at(fd, segment, handle_fd_release);
 	// In syscall-server mode this closes the real descriptor backing
 	// the slot; standalone it is a no-op.
 	release_unused_slot(fd);
