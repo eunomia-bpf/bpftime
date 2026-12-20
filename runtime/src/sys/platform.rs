@@ -3,32 +3,26 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
-//! CPU/vCPU leasing from the deleted C++ platform_utils; identical ABI/invariants,
-//! host SHM shims only, no alloc/heap. OUTSIDE_EXEC survives async overrides; TLS is zeroed and lazily initialized here.
+//! Static host TLS. Cells allow nested execution without holding exclusive borrows.
 use core::{
+    cell::Cell,
     ffi::c_void,
     sync::atomic::{compiler_fence, AtomicI32, Ordering},
 };
 const LEASE_EXHAUSTED: i32 = -3; // Set while a lease is being taken.
 const OUTSIDE_EXEC: i32 = -2;
-const LAZY_UNSET: i32 = -1;
+pub(crate) const LAZY_UNSET: i32 = -1;
 const MAX_CPU_COUNT: i64 = 1024; // BPFTIME_MAX_CPU_COUNT, kept in lockstep.
-const TC_HITS: usize = 16; // async_tail_call_ring::MAX_RULES.
-const TLS_MAGIC: u32 = 0x5255_5354; // "RUST"; zero marks an uninitialized block.
+pub(crate) const TC_HITS: usize = 16; // async_tail_call_ring::MAX_RULES.
 #[cfg(target_os = "linux")]
 const SC_NPROCESSORS_CONF: i32 = 83; // glibc.
 #[cfg(target_os = "macos")]
 const SC_NPROCESSORS_CONF: i32 = 57; // Darwin.
-#[cfg(target_os = "linux")]
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn sched_getcpu() -> i32;
-}
-#[cfg(target_os = "macos")]
-extern "C" {
+    #[cfg(target_os = "macos")]
     fn pthread_cpu_number_np(cpu: *mut usize) -> i32;
-}
-// Host shims (bpftime_prog.cpp): per-thread storage and raw SHM actions.
-extern "C" {
     fn sysconf(name: i32) -> isize;
     fn bpftime_host_tls() -> *mut c_void;
     fn bpftime_host_vcpu_slot_count() -> i32;
@@ -38,33 +32,31 @@ extern "C" {
     fn bpftime_host_ring_unlock(slot: i32);
 }
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
-/// Per-thread state in the host's zeroed buffer; raw-pointer access only, so a signal re-entering on this thread never aliases a reference.
-#[repr(C)]
-struct Tls {
-    bpf_cpu: i32,
-    real_cpu: i32,
-    leased: bool,
-    prefer_async: bool,
-    async_slot: i32,
-    async_hint: u32,
-    tc_hits: [u8; TC_HITS],
-    tc_dirty: bool,
-    init: u32,
+pub(crate) struct Tls {
+    pub cpu: Cell<i32>,
+    real: Cell<i32>,
+    pub leased: Cell<bool>,
+    prefer_async: Cell<bool>,
+    pub slot: Cell<i32>,
+    hint: Cell<u32>,
+    pub hits: Cell<[u8; TC_HITS]>,
+    pub dirty: Cell<bool>,
+    init: Cell<bool>,
+    pub entry: Cell<(u64, usize)>,
+    pub tail: Cell<(bool, u64)>,
 }
-const _: () = assert!(core::mem::size_of::<Tls>() <= 64);
+const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 #[inline]
-fn tls() -> *mut Tls {
-    let p = unsafe { bpftime_host_tls().cast::<Tls>() };
-    if unsafe { (*p).init } != TLS_MAGIC {
-        // The host supplies zeroed TLS. Only these fields start nonzero.
-        unsafe {
-            (*p).bpf_cpu = OUTSIDE_EXEC;
-            (*p).real_cpu = LAZY_UNSET;
-            (*p).async_slot = -1;
-            (*p).init = TLS_MAGIC;
-        }
+pub(crate) fn tls() -> &'static Tls {
+    // The host supplies aligned zeroed storage valid for the current thread.
+    let t = unsafe { &*bpftime_host_tls().cast::<Tls>() };
+    if !t.init.get() {
+        t.cpu.set(OUTSIDE_EXEC);
+        t.real.set(LAZY_UNSET);
+        t.slot.set(-1);
+        t.init.set(true);
     }
-    p
+    t
 }
 pub(crate) fn bpftime_possible_cpus() -> i32 {
     if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) {
@@ -75,9 +67,9 @@ pub(crate) fn bpftime_possible_cpus() -> i32 {
     n
 }
 #[inline]
-fn current_cpu(t: *mut Tls) -> i32 {
-    if unsafe { (*t).real_cpu } >= 0 {
-        return unsafe { (*t).real_cpu };
+pub(crate) fn current_cpu(t: &Tls) -> i32 {
+    if let c @ 0.. = t.real.get() {
+        return c;
     }
     #[cfg(target_os = "linux")]
     let cpu = unsafe { sched_getcpu() };
@@ -90,72 +82,36 @@ fn current_cpu(t: *mut Tls) -> i32 {
             n as i32
         }
     };
-    if unsafe { (*t).bpf_cpu } != OUTSIDE_EXEC && cpu >= 0 {
-        unsafe { (*t).real_cpu = cpu }
+    if t.cpu.get() != OUTSIDE_EXEC && cpu >= 0 {
+        t.real.set(cpu);
     }
     cpu
 }
-pub(crate) fn bpftime_get_current_cpu() -> i32 {
-    current_cpu(tls())
-}
-// Claim an async ring slot and record it; returns the slot index or -1.
-unsafe fn claim_async(t: *mut Tls) -> i32 {
-    let slot = bpftime_host_ring_try_claim(&raw mut (*t).async_hint, &raw mut (*t).bpf_cpu);
-    (*t).async_slot = slot;
-    slot
-}
 pub(crate) fn my_sched_getcpu() -> i32 {
     let t = tls();
-    unsafe {
-        if (*t).bpf_cpu >= 0 {
-            return (*t).bpf_cpu;
-        }
-        if (*t).bpf_cpu == LEASE_EXHAUSTED {
-            return -1;
-        }
-        let cpu = current_cpu(t);
-        if (*t).bpf_cpu != LAZY_UNSET {
-            return cpu;
-        }
-        // No vCPU slots (no shm or older segment): per-CPU maps use one column per real CPU.
-        if bpftime_host_vcpu_slot_count() == 0 {
-            if cpu >= 0 {
-                (*t).bpf_cpu = cpu;
-            }
-            return cpu;
-        }
-        // Exhaustion is published before the lease attempt: a nested signal exec never takes a second slot.
-        (*t).bpf_cpu = LEASE_EXHAUSTED;
-        compiler_fence(Ordering::SeqCst);
-        if (*t).prefer_async && claim_async(t) >= 0 {
-            return (*t).bpf_cpu;
-        }
-        let vcpu = bpftime_host_try_lease_vcpu(cpu);
-        if vcpu < 0 {
-            return -1;
-        }
-        (*t).leased = true;
-        (*t).bpf_cpu = vcpu;
-        vcpu
+    match t.cpu.get() {
+        cpu @ 0.. => return cpu,
+        LEASE_EXHAUSTED => return -1,
+        LAZY_UNSET => (),
+        _ => return current_cpu(t),
     }
-}
-pub(crate) fn bpftime_get_perf_output_cpu() -> i32 {
-    let n = bpftime_possible_cpus();
-    let t = tls();
-    let b = unsafe { (*t).bpf_cpu };
-    if (0..n).contains(&b) {
-        return b;
-    }
-    match current_cpu(t) {
-        c if (0..n).contains(&c) => c,
-        _ => {
-            if b >= 0 {
-                b % n
-            } else {
-                0
-            }
+    let cpu = current_cpu(t);
+    if unsafe { bpftime_host_vcpu_slot_count() } == 0 {
+        if cpu >= 0 {
+            t.cpu.set(cpu);
         }
+        return cpu;
     }
+    if t.prefer_async.get() && t.claim(LEASE_EXHAUSTED) >= 0 {
+        return t.cpu.get();
+    }
+    t.reserve();
+    let v = unsafe { bpftime_host_try_lease_vcpu(cpu) };
+    if v >= 0 {
+        t.leased.set(true);
+        t.cpu.set(v);
+    }
+    v.max(-1)
 }
 pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
     match unsafe { bpftime_host_vcpu_slot_count() } {
@@ -163,86 +119,44 @@ pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
         s => s,
     }
 }
-pub(crate) fn bpftime_claim_or_get_async_slot() -> i32 {
-    let t = tls();
-    unsafe {
-        if (*t).async_slot >= 0 {
-            return (*t).async_slot;
-        }
-        // PERCPU_* state already lives on a real vCPU, never in the async scratchpad slot.
-        if (*t).bpf_cpu != LAZY_UNSET {
-            return -1;
-        }
-        (*t).bpf_cpu = LEASE_EXHAUSTED;
+impl Tls {
+    fn reserve(&self) {
+        // Publish exhaustion before a nested signal can try a second lease.
+        self.cpu.set(LEASE_EXHAUSTED);
         compiler_fence(Ordering::SeqCst);
-        let slot = claim_async(t);
-        if slot < 0 {
-            (*t).bpf_cpu = LAZY_UNSET;
-        }
-        slot
     }
-}
-pub(crate) fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 {
-    unsafe {
-        let t = tls();
-        (*t).tc_dirty = true;
-        core::ptr::addr_of_mut!((*t).tc_hits)
-            .cast::<u8>()
-            .add((rule_idx as usize) & (TC_HITS - 1))
+    pub fn claim(&self, fallback: i32) -> i32 {
+        self.reserve();
+        let mut base = 0;
+        let i = unsafe { bpftime_host_ring_try_claim(self.hint.as_ptr(), &mut base) };
+        self.slot.set(i);
+        let cpu = base.wrapping_add(i);
+        self.cpu.set(if i < 0 { fallback } else { cpu });
+        i
     }
-}
-pub(crate) fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
-    let t = tls();
-    unsafe {
-        // A non-outside bpf_cpu means a nested exec or an async continuation override; keep it.
-        if (*t).bpf_cpu != OUTSIDE_EXEC {
+    pub fn enter(&self, prefer: bool) -> bool {
+        if self.cpu.get() != OUTSIDE_EXEC {
             return false;
         }
-        (*t).bpf_cpu = LAZY_UNSET;
-        (*t).prefer_async = prefer_async_slot;
-        (*t).async_slot = -1;
-        if (*t).tc_dirty {
-            (*t).tc_hits = [0; TC_HITS];
-            (*t).tc_dirty = false;
+        self.cpu.set(LAZY_UNSET);
+        self.prefer_async.set(prefer);
+        self.slot.set(-1);
+        if self.dirty.replace(false) {
+            self.hits.set([0; TC_HITS]);
         }
+        true
     }
-    true
-}
-pub(crate) fn bpftime_leave_bpf_exec() {
-    let t = tls();
-    unsafe {
-        if (*t).async_slot >= 0 {
-            bpftime_host_ring_unlock((*t).async_slot);
-            (*t).async_slot = -1;
+    pub fn leave(&self) {
+        if let i @ 0.. = self.slot.get() {
+            unsafe { bpftime_host_ring_unlock(i) }
+            self.slot.set(-1);
         }
-        if (*t).leased {
-            bpftime_host_release_vcpu((*t).bpf_cpu);
-            (*t).leased = false;
+        if self.leased.get() {
+            unsafe { bpftime_host_release_vcpu(self.cpu.get()) }
+            self.leased.set(false);
         }
-        (*t).prefer_async = false;
-        (*t).real_cpu = LAZY_UNSET;
-        (*t).bpf_cpu = OUTSIDE_EXEC;
-    }
-}
-pub(crate) fn bpftime_vcpu_override_enter(vcpu: i32, prev_cpu: *mut i32, prev_leased: *mut bool) {
-    let t = tls();
-    unsafe {
-        if !prev_cpu.is_null() {
-            *prev_cpu = (*t).bpf_cpu;
-        }
-        if !prev_leased.is_null() {
-            *prev_leased = (*t).leased;
-        }
-        if vcpu >= 0 {
-            (*t).bpf_cpu = vcpu;
-            (*t).leased = false;
-        }
-    }
-}
-pub(crate) fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
-    unsafe {
-        let t = tls();
-        (*t).bpf_cpu = prev_cpu;
-        (*t).leased = prev_leased;
+        self.prefer_async.set(false);
+        self.real.set(LAZY_UNSET);
+        self.cpu.set(OUTSIDE_EXEC);
     }
 }
