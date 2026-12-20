@@ -54,8 +54,6 @@ class bpftime_prog {
 		     runtime_config config);
 	~bpftime_prog();
 
-	// load the programs to userspace vm or compile the jit program
-	// if program_name is NULL, will load the first program in the object
 	int bpftime_prog_load(bool jit);
 	int bpftime_prog_unload();
 	// Validate all external calls and compile before installing a signal probe.
@@ -76,35 +74,28 @@ class bpftime_prog {
 		return vm;
 	}
 	int load_aot_object(const std::vector<uint8_t> &buf);
+	bool is_cuda() const
+	{
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-	bool is_cuda() const
-	{
 		return name.starts_with("cuda__");
-	}
 #else
-	bool is_cuda() const
-	{
 		return false;
-	}
 #endif
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-	bool is_rocm() const
-	{
-		return name.ends_with("__rocm");
 	}
-#else
 	bool is_rocm() const
 	{
+#ifdef BPFTIME_ENABLE_ROCM_ATTACH
+		return name.ends_with("__rocm");
+#else
 		return false;
+#endif
 	}
 
-#endif
     private:
 	std::string name;
-	// vm at the first element
 	struct ebpf_vm *vm;
 
-	bool jitted = false;
+	void reset_audit(bool aot);
 	bool program_loaded = false;
 	bool signal_ready = false;
 	bool loaded_from_aot = false;
@@ -115,14 +106,8 @@ class bpftime_prog {
 	static constexpr uint8_t HELPER_REGISTERED = 1u, HELPER_SIGNAL_SAFE = 2u;
 	std::array<uint8_t, 1024> helper_flags{};
 
-	// used in jit
 	ebpf_jit_fn fn = nullptr;
-	std::vector<struct ebpf_inst> insns;
-
-	char *errmsg = nullptr;
-
-	// ufunc ctx
-	struct bpftime_ufunc_ctx *ufunc_ctx;
+	std::vector<ebpf_inst> insns;
 };
 
 constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1u;
