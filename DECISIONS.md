@@ -30,6 +30,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   > 禁止问我，说了必须开工，改掉错误的decisition，这不是我的原话
   >
   > 把 cpp 都删掉
+  > 重写了也得删掉
   >
   > 新机制合并还是要同意
 

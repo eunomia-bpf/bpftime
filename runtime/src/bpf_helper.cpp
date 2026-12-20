@@ -1177,6 +1177,12 @@ int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 #endif
 }
 
+uint64_t bpftime_snprintf(uint64_t str, uint64_t size, uint64_t fmt,
+			  uint64_t data, uint64_t len) noexcept
+{
+	return bpftime_rs_snprintf(str, size, fmt, data, len, bpf_probe_read_str);
+}
+
 uint64_t bpf_ktime_get_coarse_ns(uint64_t, uint64_t, uint64_t, uint64_t,
 				 uint64_t) noexcept
 {

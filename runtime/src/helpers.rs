@@ -5,7 +5,6 @@ use core::ffi::{c_char, c_int};
 extern "C" {
     fn printf(fmt: *const c_char, ...) -> c_int;
     fn snprintf(dst: *mut c_char, size: usize, fmt: *const c_char, ...) -> c_int;
-    fn bpf_probe_read_str(dst: u64, size: u64, src: u64, a: u64, b: u64) -> i64;
 }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_splitmix64(mut z: u64) -> u64 {
@@ -54,7 +53,7 @@ pub unsafe extern "C" fn bpftime_rs_probe_read_str(dst: *mut u8, size: u64, src:
 // bprintf grammar and fetch snprintf strings through the fault-safe backend.
 // libc retains exact width, pointer and truncation behavior without a second
 // hand-written renderer. No conversion can consume more than the 12 values.
-unsafe fn prepare(fmt: *const u8, limit: usize, data: u64, len: u64, args: *mut u64, scratch: *mut u8) -> i64 {
+unsafe fn prepare(fmt: *const u8, limit: usize, data: u64, len: u64, args: *mut u64, scratch: *mut u8, read: Option<ProbeRead>) -> i64 {
     if fmt.is_null() || len % 8 != 0 || len > 96 || (len != 0 && data == 0) { return -22; }
     let mut end = 0;
     while end < limit && fmt.add(end).read() != 0 { end += 1; }
@@ -73,7 +72,8 @@ unsafe fn prepare(fmt: *const u8, limit: usize, data: u64, len: u64, args: *mut 
         let c = fmt.add(i).read();
         if c == b's' && !scratch.is_null() {
             if used == 512 { return -28; }
-            let got = bpf_probe_read_str(scratch.add(used) as u64, (512 - used) as u64, args.add(n).read(), 0, 0);
+            let Some(read) = read else { return -22; };
+            let got = read(scratch.add(used) as u64, (512 - used) as u64, args.add(n).read(), 0, 0);
             args.add(n).write(scratch.add(used) as u64);
             if got <= 0 { scratch.add(used).write(0); used += 1; }
             else { used += got as usize; }
@@ -104,16 +104,16 @@ pub unsafe extern "C" fn bpftime_trace_printk(fmt: u64, _size: u64, a: u64, b: u
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
     let mut a = [0u64; 12];
-    let rc = prepare(fmt as *const u8, size as usize, data, len, a.as_mut_ptr(), core::ptr::null_mut());
+    let rc = prepare(fmt as *const u8, size as usize, data, len, a.as_mut_ptr(), core::ptr::null_mut(), None);
     if rc < 0 { return rc as u64; }
     let ret = render!(printf, a, fmt as *const c_char);
     if ret < 0 { (-5i64) as u64 } else { ret as u64 }
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64) -> u64 {
+pub unsafe extern "C" fn bpftime_rs_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64, read: ProbeRead) -> u64 {
     if size != 0 && dst == 0 { return (-22i64) as u64; }
     let mut a = [0u64; 12]; let mut scratch = [0u8; 512];
-    let rc = prepare(fmt as *const u8, isize::MAX as usize, data, len, a.as_mut_ptr(), scratch.as_mut_ptr());
+    let rc = prepare(fmt as *const u8, isize::MAX as usize, data, len, a.as_mut_ptr(), scratch.as_mut_ptr(), Some(read));
     if rc < 0 { return rc as u64; }
     let ret = render!(snprintf, a, dst as *mut c_char, size as usize, fmt as *const c_char);
     if ret < 0 { (-22i64) as u64 } else { ret as u64 + 1 }
@@ -131,3 +131,4 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(insns: *mut u8, count
     }
 }
 pub type PoisonNotify = extern "C" fn(usize, *const u8);
+pub type ProbeRead = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64;
