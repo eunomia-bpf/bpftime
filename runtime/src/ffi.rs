@@ -32,6 +32,14 @@ pub struct StackTraceMap {
     pub(crate) free_head: *mut u64,
 }
 
+// compiler_builtins in the staticlib keeps a weak DW.ref to the EH
+// personality routine. The crate is built with panic = "abort", so unwinding
+// never runs; define the symbol locally to keep the C++ link self-contained
+// (no libstd/libunwind dependency on the runtime link line).
+#[cfg(not(test))]
+#[no_mangle]
+extern "C" fn rust_eh_personality() {}
+
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_array_lookup(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8) -> *mut u8 { array::bpftime_runtime_rs_array_lookup(data, value_size, max_entries, key) }
 #[no_mangle]
