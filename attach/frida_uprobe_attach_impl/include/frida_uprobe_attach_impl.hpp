@@ -7,20 +7,12 @@
 #define _BPFTIME_FRIDA_ATTACH_MANAGER_HPP
 
 #include <variant>
-#include <optional>
-#include <memory>
 #include <unordered_map>
 #include <uprobe_attach_types.hpp>
 namespace bpftime
 {
 namespace attach
 {
-#if defined(__linux__) && !defined(__CUDACC__)
-__attribute__((tls_model("initial-exec")))
-#endif
-extern thread_local std::optional<void *>
-	current_thread_gum_cpu_context;
-
 // The frida uprobe attach implementation
 class frida_attach_impl final : public base_attach_impl {
     public:
@@ -57,16 +49,12 @@ class frida_attach_impl final : public base_attach_impl {
     private:
 	struct target;
 	using callback = std::variant<uprobe_callback, ebpf_run_callback>;
-	struct attachment {
-		int id, type;
-		target *owner;
-		callback fn;
-	};
+	struct attachment;
 
 	void *interceptor;
 	void *backtracer;
 	std::unordered_map<int, attachment> attaches;
-	std::unordered_map<void *, std::unique_ptr<target>> targets;
+	std::unordered_map<void *, target> targets;
 
 	int attach_at(void *func_addr, int type, callback &&cb);
 };
