@@ -22,7 +22,6 @@ constexpr auto steady_id = CLOCK_MONOTONIC, coarse_id = CLOCK_MONOTONIC_COARSE;
 #include "bpftime_helper_group.hpp"
 #include <atomic>
 #include <cerrno>
-#include <climits>
 #include <cstdint>
 #include <cstdio>
 
@@ -411,89 +410,6 @@ uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size, uint64_t,
 	return copy_comm(buf, size, name);
 }
 
-// Converted userspace map backends return negative kernel errno values
-// directly (-EEXIST/-ENOENT/-E2BIG/-ENOTSUP) without touching errno.
-// Pass those straight through to BPF programs; only legacy backends that still
-// return -1 with errno set (stack_trace_map, GPU maps, and blocking-lock
-// fallbacks) hit the errno fallback below, which disappears once they migrate.
-static uint64_t kernel_map_helper_result(long result)
-{
-	if (result >= 0)
-		return 0;
-	if (result != -1)
-		return (uint64_t)result;
-	return (uint64_t)-(errno != 0 ? errno : EINVAL);
-}
-
-// A map helper's first argument is a map fd. The kernel verifier rejects any
-// other scalar there; here a value above INT_MAX would be truncated by (int)
-// to some unrelated fd (0x100000005 -> 5), so map it to -1, which no map
-// handler has, and the helper fails like any other non-map fd.
-static inline int map_helper_fd(uint64_t map)
-{
-	return map > (uint64_t)INT_MAX ? -1 : (int)map;
-}
-
-uint64_t bpftime_map_lookup_elem_helper(uint64_t map, uint64_t key, uint64_t,
-					uint64_t, uint64_t) noexcept
-{
-	return (uint64_t)bpftime::shm_holder.global_shared_memory
-		.bpf_map_lookup_elem(map_helper_fd(map), (void *)key, false);
-}
-
-uint64_t bpftime_map_lookup_percpu_elem_helper(uint64_t map, uint64_t key,
-					       uint64_t cpu, uint64_t,
-					       uint64_t) noexcept
-{
-	return (uint64_t)bpftime::shm_holder.global_shared_memory
-		.bpf_map_lookup_percpu_elem(map_helper_fd(map), (void *)key,
-					    cpu > UINT32_MAX ? UINT32_MAX :
-							       (uint32_t)cpu);
-}
-
-uint64_t bpftime_map_update_elem_helper(uint64_t map, uint64_t key,
-					uint64_t value, uint64_t flags,
-					uint64_t) noexcept
-{
-	return kernel_map_helper_result(
-		bpftime::shm_holder.global_shared_memory.bpf_map_update_elem(
-			map_helper_fd(map), (void *)key, (void *)value, flags,
-			false));
-}
-
-uint64_t bpftime_map_delete_elem_helper(uint64_t map, uint64_t key, uint64_t,
-					uint64_t, uint64_t) noexcept
-{
-	return kernel_map_helper_result(
-		bpftime::shm_holder.global_shared_memory.bpf_delete_elem(
-			map_helper_fd(map), (void *)key, false));
-}
-
-uint64_t bpftime_map_push_elem_helper(uint64_t map, uint64_t value,
-				      uint64_t flags, uint64_t,
-				      uint64_t) noexcept
-{
-	return kernel_map_helper_result(
-		bpftime::shm_holder.global_shared_memory.bpf_map_push_elem(
-			map_helper_fd(map), (void *)value, flags, false));
-}
-
-uint64_t bpftime_map_pop_elem_helper(uint64_t map, uint64_t value, uint64_t,
-				     uint64_t, uint64_t) noexcept
-{
-	return kernel_map_helper_result(
-		bpftime::shm_holder.global_shared_memory.bpf_map_pop_elem(
-			map_helper_fd(map), (void *)value, false));
-}
-
-uint64_t bpftime_map_peek_elem_helper(uint64_t map, uint64_t value, uint64_t,
-				      uint64_t, uint64_t) noexcept
-{
-	return kernel_map_helper_result(
-		bpftime::shm_holder.global_shared_memory.bpf_map_peek_elem(
-			map_helper_fd(map), (void *)value, false));
-}
-
 int64_t bpf_probe_read_str(uint64_t buf, uint64_t bufsz, uint64_t ptr, uint64_t,
 			   uint64_t) noexcept
 {
@@ -535,32 +451,12 @@ int bpftime_host_render(uint64_t dst, uint64_t size, uint64_t fmt,
 	(std::make_index_sequence<12>{});
 }
 
-// Consumers poll every slot, so migration after the CPU lookup is harmless.
-// Never pin the caller or change its affinity to emulate per-CPU delivery.
-uint64_t bpf_perf_event_output(uint64_t, uint64_t map, uint64_t, uint64_t data,
-			       uint64_t size) noexcept
-{
-	using type_id = bpftime::bpf_map_type;
-	const int fd = map_helper_fd(map);
-	const auto *buf = reinterpret_cast<const void *>(data);
-	bpftime::bpf_map_type type;
-	if ((size && !buf) ||
-	    bpftime_map_get_info(fd, nullptr, nullptr, &type) < 0)
-		return -1;
-#if __linux__
-	if (type == type_id::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY)
-		return bpftime_shared_perf_event_output(fd, buf, size);
-#endif
-	if (type != type_id::BPF_MAP_TYPE_PERF_EVENT_ARRAY)
-		return -1;
-	const auto cpu = bpftime_get_perf_output_cpu();
-	auto *slot = static_cast<const int32_t *>(
-		bpftime_map_lookup_elem_with_origin(fd, &cpu, false));
-	if (!slot)
-		return -1;
-	return bpftime_perf_event_output(
-		__atomic_load_n(slot, __ATOMIC_ACQUIRE), buf, size);
-}
+using bpf_helper5_fn = uint64_t(uint64_t, uint64_t, uint64_t, uint64_t,
+				uint64_t) noexcept;
+bpf_helper5_fn bpftime_map_lookup_elem_helper, bpftime_map_update_elem_helper,
+	bpftime_map_delete_elem_helper, bpftime_map_push_elem_helper,
+	bpftime_map_pop_elem_helper, bpftime_map_peek_elem_helper,
+	bpftime_map_lookup_percpu_elem_helper, bpf_perf_event_output;
 
 bool bpftime_host_ring_header(uint64_t addr) noexcept
 {

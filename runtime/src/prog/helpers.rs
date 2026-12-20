@@ -181,6 +181,24 @@ pub(crate) mod algorithms {
     pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
         path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
     }
+
+    // Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
+    pub fn map_fd(raw: u64) -> i32 {
+        i32::try_from(raw).unwrap_or(-1)
+    }
+
+    // Converted backends return negative kernel errnos directly; legacy backends
+    // still return -1 with host errno set.
+    pub fn map_result(result: i64, last_errno: impl FnOnce() -> i32) -> u64 {
+        match result {
+            0.. => 0,
+            -1 => match last_errno() {
+                0 => -super::EINVAL as u64,
+                e => -(e as i64) as u64,
+            },
+            r => r as u64,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
