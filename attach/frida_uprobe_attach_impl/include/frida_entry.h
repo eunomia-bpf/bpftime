@@ -6,34 +6,36 @@
 
 #ifdef __cplusplus
 extern "C" {
-typedef struct _GumBacktracer GumBacktracer;
-typedef struct _GumInvocationListener GumInvocationListener;
-typedef struct _GumInterceptor GumInterceptor;
-#else
-#include <frida-gum.h>
 #endif
 
+enum { FRIDA_ENTER, FRIDA_LEAVE, FRIDA_OVERRIDE };
+typedef struct frida_entry frida_entry;
+typedef struct frida_callback frida_callback;
 struct frida_callback {
-	struct frida_callback *next;
+	frida_callback *next, *by_id;
+	frida_entry *owner;
 	int id;
-	void *data;
-	void (*invoke)(void *, bpftime_pt_regs *);
+	unsigned kind;
+	void (*invoke)(frida_callback *, bpftime_pt_regs *);
+	void (*destroy)(frida_callback *);
 };
 
-// One function shares its entry and return listeners, or has one replacement.
-struct frida_entry {
-	GumInterceptor *interceptor;
-	void *function;
-	GumInvocationListener *listeners[2];
-	struct frida_callback *enter, *leave, *override_cb;
-	bool replaced;
-};
+typedef struct frida_manager {
+	struct _GumInterceptor *gum;
+	struct _GumBacktracer *tracer;
+	// Collisions chain through nodes, so the bucket count never caps links.
+	frida_entry *targets[127];
+	frida_callback *links[127];
+} frida_manager;
 
-size_t frida_backtrace(GumBacktracer *tracer, uint64_t *frames, size_t limit);
-int frida_listen(struct frida_entry *entry, bool leave);
-int frida_replace(struct frida_entry *entry);
-void frida_skip_callback(struct frida_callback *cb);
-void frida_detach(struct frida_entry *entry);
+const char *frida_error_name(int err);
+void frida_init(frida_manager *, bool fuzzy);
+void frida_destroy(frida_manager *);
+size_t frida_backtrace(struct _GumBacktracer *, uint64_t *frames, size_t limit);
+int frida_prepare(frida_manager *, void *addr, frida_callback *);
+int frida_bind(frida_manager *, frida_callback *, int id);
+int frida_detach_id(frida_manager *, int id);
+int frida_detach_address(frida_manager *, const void *addr);
 
 #ifdef __cplusplus
 }
