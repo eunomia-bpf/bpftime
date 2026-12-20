@@ -183,12 +183,13 @@ bpf_attach_ctx::~bpf_attach_ctx()
 		bpftime_gpu_stop_watcher(gpu_attach_state);
 		bpftime_gpu_destroy_attach_state(gpu_attach_state);
 	}
-	events.clear();
+	// A failed detach may leave the backend using event private data.
 	for (size_t i = 0; i < backend_count; ++i) {
 		auto &backend = backends[i];
 		if (backend.ops.destroy)
 			backend.ops.destroy(backend.self);
 	}
+	events.clear();
 }
 
 void *bpf_attach_ctx::get_gpu_comm_shared_mem_ptr() const
