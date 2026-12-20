@@ -21,7 +21,7 @@
 //! and indices keep every path panic-free.
 
 use crate::shm::atomic::{align_up, atomic_load_bytes, atomic_store_bytes};
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 // Linux UAPI errno values returned through the C ABI.
 const EINVAL: i64 = 22;
@@ -128,8 +128,7 @@ impl Header {
         self.child_at(idx, self.bit(key.add(4), plen as usize))
     }
     /// Prefix bits shared by node and key, capped by all three prefix limits.
-    /// Access widths, byte-swap and leading-zero behavior mirror the C++
-    /// comparison at the first differing word.
+    /// Byte-swap and leading-zero behavior mirror the C++ first-difference comparison.
     unsafe fn prefix_match(&self, idx: u32, prefixlen: u32, key: *const u8, key_prefix: u32) -> usize {
         let limit = prefixlen.min(key_prefix).min(self.max_prefixlen) as usize;
         if limit == 0 { return 0; }
@@ -151,8 +150,9 @@ impl Header {
             };
         }
         words!(AtomicU64, u64, u64, 64, 8, 0, while);
-        // The original 32-bit block widened to u64 before byte swapping.
+        // Match the shared copier's 4/2-byte tail widths to avoid mixed-width atomics.
         words!(AtomicU32, u32, u64, 32, 4, 0, if);
+        words!(AtomicU16, u16, u16, 16, 2, 0, if);
         words!(AtomicU8, u8, u8, 8, 1, 0, while);
         limit
     }
