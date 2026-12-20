@@ -35,8 +35,7 @@ void frida_init(frida_manager *, bool fuzzy);
 void frida_destroy(frida_manager *);
 void *frida_stack(struct _GumBacktracer *, const char *, size_t, void *,
 		  size_t);
-int frida_prepare(frida_manager *, void *, int, bool, frida_link *,
-		  void (*)(const char *));
+int frida_prepare(frida_manager *, void *, int, bool, frida_link *);
 int frida_bind(frida_manager *, frida_link *, int id);
 int frida_detach_id(frida_manager *, int id);
 int frida_detach_address(frida_manager *, const void *addr);
