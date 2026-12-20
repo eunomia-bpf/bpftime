@@ -252,7 +252,8 @@ long array_map_impl::elem_update(const void *key, const void *value,
 	if (kind == array_map_kind::PER_CPU) {
 		if (from_syscall)
 			return bpftime_runtime_rs_array_elem_update_userspace(
-				data.get(), uint32_t(kind), value_size, max_entries,
+				data.get(), uint32_t(kind), value_size,
+				max_entries,
 				ncpu, slots, key, value, flags);
 		return bpftime_runtime_rs_percpu_update(
 			data.get(), (size_t(value_size) + 7) & ~size_t(7),
@@ -559,14 +560,17 @@ int bpf_map_handler::bpf_map_get_next_key(const void *key, void *next_key,
 		return bpftime_runtime_rs_array_next_key(
 			nullptr, 0, 0, attr.max_ents, 0, 0, key, next_key);
 	case BPF_MAP_TYPE_HASH:
-		return static_cast<hash_map_impl *>(ptr)->map_get_next_key(key, next_key);
+		return static_cast<hash_map_impl *>(ptr)->map_get_next_key(
+			key, next_key);
 	case BPF_MAP_TYPE_LPM_TRIE:
 		return bpftime_runtime_rs_lpm_next_key(
-			static_cast<lpm_trie_storage *>(ptr)->pool.data(), key, next_key);
+			static_cast<lpm_trie_storage *>(ptr)->pool.data(), key,
+			next_key);
 	case BPF_MAP_TYPE_STACK_TRACE: {
 		if (!next_key)
 			return -EINVAL;
-		auto h = stack_trace_abi(static_cast<stack_trace_map_data *>(ptr));
+		auto h = stack_trace_abi(
+			static_cast<stack_trace_map_data *>(ptr));
 		return bpftime_rs_stacktrace_next_key(
 			&h, static_cast<const uint32_t *>(key),
 			static_cast<uint32_t *>(next_key));
@@ -628,7 +632,8 @@ long bpf_map_handler::remove_elem(const void *key, void *out, bool take,
 	case BPF_MAP_TYPE_STACK_TRACE: {
 		if (!key)
 			return -EINVAL;
-		auto h = stack_trace_abi(static_cast<stack_trace_map_data *>(ptr));
+		auto h = stack_trace_abi(
+			static_cast<stack_trace_map_data *>(ptr));
 		return bpftime_rs_stacktrace_remove(
 			&h, *static_cast<const uint32_t *>(key),
 			static_cast<uint64_t *>(out));
@@ -642,13 +647,15 @@ long bpf_map_handler::remove_elem(const void *key, void *out, bool take,
 		return with_robust_shm_lock(
 			true, from_syscall, trie->write_lock,
 			[&]() -> long {
-				return bpftime_runtime_rs_lpm_delete(trie->pool.data(), key);
+				return bpftime_runtime_rs_lpm_delete(
+					trie->pool.data(), key);
 			},
 			"lpm_trie");
 	}
 	default:
 		if (is_kernel_user_map_type(type))
-			return bpftime_kernel_user_map_delete((int)type, ptr, key);
+			return bpftime_kernel_user_map_delete((int)type, ptr,
+							      key);
 		if (is_gpu_map_type(type))
 			return bpftime_gpu_map_delete(id, key, from_syscall);
 		if (auto fn = global_map_ops_table[(int)type].elem_delete)
@@ -703,11 +710,13 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 {
 	if (map_impl_ptr)
 		return 0;
-	if (static_cast<unsigned>(type) >= static_cast<unsigned>(BPF_MAP_TYPE_MAX))
+	if (static_cast<unsigned>(type) >=
+	    static_cast<unsigned>(BPF_MAP_TYPE_MAX))
 		return -EOPNOTSUPP;
 	const auto key_size = attr.key_size, value_size = attr.value_size;
 	const auto max_entries = attr.max_ents;
-	const auto page = type == BPF_MAP_TYPE_LRU_PERCPU_HASH ? getpagesize() : 0;
+	const auto page = type == BPF_MAP_TYPE_LRU_PERCPU_HASH ? getpagesize()
+							       : 0;
 	const auto plan = bpftime_rs_map_plan((int)type, key_size, value_size,
 					      max_entries, attr.flags,
 					      attr.map_extra, page);

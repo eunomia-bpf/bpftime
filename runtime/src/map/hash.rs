@@ -328,6 +328,12 @@ pub(crate) unsafe fn bpftime_rs_hash_count(base: *mut u8) -> u64 {
         .map_or(0, |map| map.count.load(Acquire) as u64)
 }
 
+pub(crate) unsafe fn bpftime_rs_hash_value_size(base: *const u8) -> usize {
+    base.cast::<Map>()
+        .as_ref()
+        .map_or(0, |map| map.value_size as usize)
+}
+
 pub(crate) unsafe fn bpftime_rs_hash_lookup_ptr(
     base: *mut u8,
     key: *const u8,

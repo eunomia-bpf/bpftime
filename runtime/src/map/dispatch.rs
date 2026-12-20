@@ -85,12 +85,9 @@ pub(crate) fn plan(
             let width = stride(size);
             let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
             if width > limit
-                || hash::bpftime_rs_hash_required_size(
-                    n as usize,
-                    key as usize,
-                    width * ncpu as usize,
-                    1,
-                ) == 0
+                || width.checked_mul(ncpu as usize).map_or(0, |total| {
+                    hash::bpftime_rs_hash_required_size(n as usize, key as usize, total, 1)
+                }) == 0
             {
                 -E2BIG as i32
             } else {
