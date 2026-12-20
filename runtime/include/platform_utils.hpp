@@ -3,17 +3,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
-extern "C" {
-int32_t bpftime_possible_cpus() noexcept;
-int32_t bpftime_get_current_cpu() noexcept;
-int32_t my_sched_getcpu() noexcept;
-int32_t bpftime_get_perf_output_cpu() noexcept;
-int32_t bpftime_vcpu_slot_count() noexcept;
-int32_t bpftime_claim_or_get_async_slot() noexcept;
-bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
-void bpftime_leave_bpf_exec() noexcept;
-void bpftime_vcpu_override_enter(int32_t vcpu, int32_t *prev_cpu, bool *prev_leased) noexcept;
-void bpftime_vcpu_override_leave(int32_t prev_cpu, bool prev_leased) noexcept;
+#include <bpftime_runtime_rs.h>
+
+inline bool bpftime_enter_bpf_exec() noexcept
+{
+	return bpftime_enter_bpf_exec(false);
 }
 #if __linux__
 #include <sched.h>

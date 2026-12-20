@@ -13,7 +13,9 @@ endif()
 
 add_library(bpftime_syscall_trace_attach_impl STATIC ${dir}/syscall-trace.o)
 set_property(TARGET bpftime_syscall_trace_attach_impl PROPERTY LINKER_LANGUAGE CXX)
-target_include_directories(bpftime_syscall_trace_attach_impl INTERFACE include ../../runtime/include)
+target_include_directories(bpftime_syscall_trace_attach_impl INTERFACE include ../../runtime/include
+    ${CMAKE_BINARY_DIR}/runtime/generated)
+add_dependencies(bpftime_syscall_trace_attach_impl bpftime_runtime_rs)
 target_link_libraries(bpftime_syscall_trace_attach_impl INTERFACE bpftime_base_attach_impl)
 
 option(TEST_LCOV "option for lcov" OFF)

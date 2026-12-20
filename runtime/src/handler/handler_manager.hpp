@@ -49,7 +49,7 @@ static_assert(sizeof(handler_variant) * DEFAULT_MAX_FD_COUNT <=
 // serves stale contents; no pointer or heap state enters shared memory.
 struct long_name_slot { uint32_t state = 0; char data[BPFTIME_LONG_NAME_LEN] = {}; };
 // bpf map/prog/link/perf-event fd registry in shared memory. Payloads and the
-// long-name pool stay inline; slot occupancy is a flat no_std Rust byte table
+// long-name pool stay inline; slot occupancy is a flat atomic word table
 // (bpftime_rs_handler_table_*) addressed by a relative offset, so no raw
 // pointer or heap state enters shared memory.
 class handler_manager {
@@ -79,40 +79,87 @@ class handler_manager {
 		}
 		return set_handler(id, std::move(handler), memory);
 	}
-	int set_handler(int fd, handler_variant &&handler, managed_shared_memory &memory) {
+	int set_handler(int fd, handler_variant &&handler, managed_shared_memory &memory,
+			bool replace_live = false) {
+		if (size_t(fd) >= size())
+			return -ENOSPC;
 		if (std::holds_alternative<unused_handler>(handler)) {
 			BPFTIME_LOG_ERROR("Cannot install an unused handler");
 			return -ENOTSUP;
 		}
-		if (int rc = bpftime_rs_handler_table_reserve(table.get(),
-							      capacity(), fd);
-		    rc < 0) {
-			BPFTIME_LOG_ERROR("Cannot reserve fd {}: {}", fd, rc);
-			return rc;
+		const bool replacing = replace_live && claim_live(fd);
+		if (replacing) {
+			clear_payload(fd, memory);
+			handlers[fd] = unused_handler();
+		}
+		auto *slots = table.get();
+		const auto ticket = bpftime_rs_handler_table_prepare(
+			slots, capacity(), fd, replacing);
+		if (!ticket) {
+			BPFTIME_LOG_ERROR("Cannot reserve fd {}: {}", fd, -EEXIST);
+			return -EEXIST;
 		}
 		BPFTIME_LOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
-		handlers[fd] = std::move(handler);
-		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
+		const bool event = std::holds_alternative<bpf_perf_event_handler>(handler);
+
+		// A reset may revoke preparation during map_init. Keep the
+		// payload private until we can prove this ticket still owns fd.
+		auto *map = std::get_if<bpf_map_handler>(&handler);
+		bool installed = false;
+		auto install = [&] {
+			if (!bpftime_rs_handler_table_finish(
+				    slots, capacity(), fd, ticket, true))
+				return false;
+			handlers[fd] = std::move(handler);
+			map = std::get_if<bpf_map_handler>(&handlers[fd]);
+			installed = true;
+			return true;
+		};
+		auto rollback = [&] {
+			if (map)
+				map->map_free(memory);
+			if (installed)
+				release_slot(fd);
+			else
+				bpftime_rs_handler_table_finish(
+					slots, capacity(), fd, ticket, false);
+		};
+		if (map && !map->has_map_impl()) {
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+			// Device allocation resolves its handler by fd.
+			if (bpftime_rs_map_is_gpu(int(map->type)) && !install())
+				return -EBUSY;
+#endif
 			int rc;
 			try {
-				rc = m->map_init(memory);
+				rc = map->map_init(memory);
 			} catch (...) {
-				m->map_free(memory);
-				release_slot(fd);
+				rollback();
 				throw;
 			}
 			if (rc != 0) {
 				BPFTIME_LOG_ERROR("map_init failed for fd {}: {}", fd, rc);
-				m->map_free(memory);
-				release_slot(fd);
+				rollback();
 				return rc;
 			}
 		}
-		bpftime_rs_handler_table_publish(table.get(), capacity(), fd);
+		if (!installed && !install()) {
+			rollback();
+			return -EBUSY;
+		}
+		// Once installed, reset owns cleanup if it wins against publish.
+		if (!bpftime_rs_handler_table_installed(slots, capacity(), fd) ||
+		    !bpftime_rs_handler_table_publish(slots, capacity(), fd, ticket))
+			return event ? -ECANCELED : -EBUSY;
 		return fd;
 	}
 	bool is_allocated(int fd) const { return bpftime_rs_handler_table_is_allocated(table.get(), capacity(), fd) != 0; }
-	const uint8_t *occupancy() const
+	bool is_free(int fd) const noexcept
+	{
+		return bpftime_rs_handler_table_is_free(table.get(), capacity(),
+							fd);
+	}
+	const uint32_t *occupancy() const noexcept
 	{
 		return table.get();
 	}
@@ -123,7 +170,20 @@ class handler_manager {
 	}
 	void clear_id_at(int fd, managed_shared_memory &memory,
 			 void (*release_link)(int) = nullptr) {
-		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) return;
+		if (!claim_live(fd))
+			return;
+		clear_payload(fd, memory, release_link);
+		release_slot(fd);
+	}
+
+    private:
+	bool claim_live(int fd) noexcept
+	{
+		return bpftime_rs_handler_table_claim_live(table.get(), capacity(), fd);
+	}
+	void clear_payload(int fd, managed_shared_memory &memory,
+			   void (*release_link)(int) = nullptr)
+	{
 		bool cascade = false, by_target = false;
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd])) {
 			m->map_free(memory);
@@ -137,35 +197,37 @@ class handler_manager {
 		} else if (auto *link = std::get_if<bpf_link_handler>(
 				   &handlers[fd])) {
 			int target = link->attach_target_id;
-			release_slot(fd);
 			BPFTIME_LOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target);
 			clear_id_at(target, memory, release_link);
 			return;
 		}
 		if (cascade) // Reap links by attach_target_id (perf) or prog_id (program).
-			for (size_t i = 0; i < handlers.size(); i++)
-				if (auto *l = std::get_if<bpf_link_handler>(
-					    &handlers[i]);
-				    l &&
-				    (by_target ? l->attach_target_id == fd :
-						 l->prog_id == fd)) {
-					// Do not recurse back into a closing perf event.
-					const int id = static_cast<int>(i);
-					const bool owned = l->ioctl_owner_pid != 0 &&
-						l->ioctl_owner_pid == bpftime_cached_tgid;
-					if (by_target)
-						release_slot(id);
-					else
-						clear_id_at(id, memory, release_link);
-					// Explicit link fds still belong to their caller.
-					if (owned && release_link)
-						release_link(id);
-				}
-		release_slot(fd);
+			for (int i = next_live(); i >= 0; i = next_live(i + 1)) {
+				auto *l = std::get_if<bpf_link_handler>(&handlers[i]);
+				if (!l || (by_target ? l->attach_target_id : l->prog_id) != fd ||
+				    !claim_live(i))
+					continue;
+				const bool owned = l->ioctl_owner_pid != 0 &&
+					l->ioctl_owner_pid == bpftime_cached_tgid;
+				// Do not recurse back into a closing perf event.
+				if (!by_target)
+					clear_payload(i, memory, release_link);
+				release_slot(i);
+				// Explicit link fds still belong to their caller.
+				if (owned && release_link)
+					release_link(i);
+			}
 	}
-	void clear_all(managed_shared_memory &memory) {
-		for (size_t i = 0; i < handlers.size(); i++)
-			if (is_allocated(static_cast<int>(i))) clear_id_at(static_cast<int>(i), memory);
+
+    public:
+	void clear_all(managed_shared_memory &memory)
+	{
+		for (int fd = 0; static_cast<size_t>(fd) < handlers.size(); ++fd) {
+			if (bpftime_rs_handler_table_claim_reset(table.get(), capacity(), fd)) {
+				clear_payload(fd, memory);
+				release_slot(fd);
+			}
+		}
 	}
 	// Long-name spill pool; release returns a cell when its handler dies.
 	int store_long_name(const char *src) noexcept {
@@ -201,10 +263,11 @@ class handler_manager {
 	static constexpr uint64_t shm_abi_version =
 		0x6270667400000000ULL ^ (sizeof(handler_variant) << 16) ^
 		sizeof(long_name_slot) ^ sizeof(shm_array<handler_variant>) ^
-		0x52535434ULL; // RST4: cached map plan and shared references
+		0x52535435ULL; // RST5: generation-tagged handler slots
 	bool abi_valid() const noexcept { return abi_version == shm_abi_version; }
     private:
 	friend class shm_json_import;
+	friend struct handler_manager_test;
 	uint32_t capacity() const { return static_cast<uint32_t>(handlers.size()); }
 	void release_event_name(const bpf_perf_event_handler &event) noexcept
 	{
@@ -223,13 +286,15 @@ class handler_manager {
 	}
 	// JSON import rollback: staged maps already ran map_init, so free and clear.
 	void import_rollback(int fd, managed_shared_memory &memory) {
+		if (!claim_live(fd))
+			return;
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd])) m->map_free(memory);
 		release_slot(fd);
 	}
 	uint64_t abi_version = shm_abi_version;
 	shm_array<handler_variant> handlers;
 	long_name_slot long_name_slots[BPFTIME_LONG_NAME_SLOTS] = {};
-	shm_array<uint8_t> table;
+	shm_array<uint32_t> table;
 };
 static_assert(shm_safe_type<handler_manager>);
 } // namespace bpftime

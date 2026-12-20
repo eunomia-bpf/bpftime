@@ -267,6 +267,10 @@ pub struct MapPlan {
 }
 
 #[no_mangle]
+pub extern "C" fn bpftime_rs_map_is_gpu(t: i32) -> bool {
+    dispatch::is_gpu(t)
+}
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_map_init(
     ctx: *mut u8,
     plan: *mut MapPlan,
@@ -361,7 +365,7 @@ pub unsafe extern "C" fn bpftime_rs_bloom_init(
     mask: *mut u32,
 ) -> usize {
     let bits = bloom_filter::bits_needed(n, hashes);
-    seed.write(bpftime_rs_prandom_u32(&mut 0) as u32);
+    seed.write(sys::bloom_seed());
     mask.write((bits - 1) as u32);
     (bits / 8) as usize
 }
@@ -1004,7 +1008,7 @@ pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
 }
 
 extern "C" {
-    fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
+    fn clock_gettime(id: i32, time: *mut [core::ffi::c_long; 2]) -> i32;
     #[cfg(not(target_os = "linux"))]
     fn readlink(name: *const c_char, dst: *mut c_char, size: usize) -> isize;
     fn getuid() -> u32;
@@ -1015,14 +1019,14 @@ extern "C" {
 pub extern "C" fn bpftime_rs_clock(id: i32) -> u64 {
     let mut ts = [0; 2];
     unsafe { clock_gettime(id, &mut ts) };
-    algorithms::nanos(ts)
+    algorithms::nanos(ts.map(|v| v as u64))
 }
 #[no_mangle]
 pub extern "C" fn bpftime_ktime_get_boot_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     // CLOCK_BOOTTIME can be unavailable even on Linux.
     let mut ts = core::mem::MaybeUninit::uninit();
     if cfg!(target_os = "linux") && unsafe { clock_gettime(7, ts.as_mut_ptr()) } == 0 {
-        return algorithms::nanos(unsafe { ts.assume_init() });
+        return algorithms::nanos(unsafe { ts.assume_init() }.map(|v| v as u64));
     }
     bpftime_rs_clock(algorithms::MONOTONIC)
 }
@@ -1045,7 +1049,7 @@ unsafe fn prng_seed(state: *mut u64) -> u64 {
     let hw: u64;
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!("mrs {}, cntvct_el0", out(reg) hw);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
     algorithms::seed(hw ^ state as u64, &hw as *const _ as u64)
 }
@@ -1725,6 +1729,7 @@ pub struct ProgState {
     pub(crate) async_bits: u8,
     pub(crate) cuda: bool,
     pub(crate) rocm: bool,
+    exec_error_logged: AtomicU32,
     pub(crate) async_cache: AtomicU64,
     pub(crate) helpers: [u8; 1024],
 }
@@ -1784,10 +1789,47 @@ pub unsafe extern "C" fn bpftime_rs_register(p: Program, id: u32, name: Name, fu
     }
     rc
 }
+
+#[cold]
+unsafe fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) {
+    let Some(ring) = LOG_RING.load(Acquire).as_ref() else {
+        return;
+    };
+    if once && p.exec_error_logged.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let name = name_bytes(p.name);
+    let mut buf = [0; logger::MAX];
+    let mut n = 0;
+    let result = helpers::format_output(
+        fmt.to_bytes_with_nul().iter().copied(),
+        &[0, rc as u64],
+        false,
+        |_, scratch| {
+            let len = name.len().min(scratch.len());
+            scratch
+                .iter_mut()
+                .zip(name)
+                .for_each(|(dst, src)| *dst = *src);
+            len
+        },
+        |byte| {
+            if let Some(dst) = buf.get_mut(n) {
+                *dst = byte;
+                n += 1;
+            }
+        },
+    );
+    if let (Ok(()), Some(msg)) = (result, buf.get(..n)) {
+        ring.push(4, msg); // Error level in the shared ring.
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_prog_aot(p: Program, data: *const u8, len: usize) -> i32 {
     (*p).reset(true);
     let Some(f) = ebpf_load_aot_object((*p).vm, data, len) else {
+        program_error(&*p, c"Program %s AOT load failed", -1, false);
         return -1;
     };
     (*p).native = Some(f);
@@ -1819,6 +1861,7 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
             let len = ((*p).count * size_of::<Insn>()) as u32;
             let rc = ebpf_load(vm, (*p).data, len, null_mut());
             if rc < 0 {
+                program_error(&*p, c"Program %s load failed (%d)", rc, false);
                 return rc;
             }
         }
@@ -1846,6 +1889,12 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     if signal {
         (*p).signal_ready = pc >= 0 && (*p).native.is_some();
         if !(*p).signal_ready {
+            program_error(
+                &*p,
+                c"Program %s JIT failed, trap rejected",
+                -sys::ENOTSUP as i32,
+                false,
+            );
             return -sys::ENOTSUP as i32;
         }
     } else if jit.is_some() && (*p).native.is_none() && !device {
@@ -1890,7 +1939,7 @@ pub unsafe extern "C" fn bpftime_rs_exec(
     } else {
         link
     };
-    crate::prog::execute(
+    let rc = crate::prog::execute(
         (ctx as u64, len, link),
         flags,
         || bpftime_host_offload((*p).owner, ctx, len, 0, flags),
@@ -1902,7 +1951,11 @@ pub unsafe extern "C" fn bpftime_rs_exec(
             None => ebpf_exec((*p).vm, ctx, len, val),
         },
         |val| *out = val,
-    )
+    );
+    if rc != 0 && (*p).exec_error_logged.load(Ordering::Relaxed) == 0 {
+        program_error(&*p, c"Program %s ebpf_exec failed (%d)", rc, true);
+    }
+    rc
 }
 
 #[no_mangle]
@@ -2085,8 +2138,16 @@ pub unsafe extern "C" fn bpftime_rs_pid_update(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_is_free(
+    table: *const u32,
+    capacity: u32,
+    fd: i32,
+) -> bool {
+    handler_manager::is_free(sys::slots(table, capacity), fd)
+}
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_is_allocated(
-    table: *const u8,
+    table: *const u32,
     capacity: u32,
     fd: i32,
 ) -> i32 {
@@ -2094,7 +2155,7 @@ pub unsafe extern "C" fn bpftime_rs_handler_table_is_allocated(
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_next_live(
-    table: *const u8,
+    table: *const u32,
     capacity: u32,
     start: i32,
 ) -> i32 {
@@ -2105,26 +2166,66 @@ pub unsafe extern "C" fn bpftime_rs_handler_table_next_live(
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_handler_table_find_free(
-    table: *const u8,
+    table: *const u32,
     capacity: u32,
 ) -> i32 {
     handler_manager::find_free(sys::slots(table, capacity))
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_handler_table_reserve(
-    table: *mut u8,
+pub unsafe extern "C" fn bpftime_rs_handler_table_prepare(
+    table: *mut u32,
     capacity: u32,
     fd: i32,
-) -> i32 {
-    handler_manager::reserve(sys::slots(table, capacity), fd)
+    replacing: bool,
+) -> u32 {
+    handler_manager::prepare(sys::slots(table, capacity), fd, replacing)
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) {
-    handler_manager::publish(sys::slots(table, capacity), fd, true)
+pub unsafe extern "C" fn bpftime_rs_handler_table_finish(
+    table: *mut u32,
+    capacity: u32,
+    fd: i32,
+    ticket: u32,
+    install: bool,
+) -> bool {
+    handler_manager::finish(sys::slots(table, capacity), fd, ticket, install)
 }
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) {
-    handler_manager::publish(sys::slots(table, capacity), fd, false)
+pub unsafe extern "C" fn bpftime_rs_handler_table_installed(
+    table: *mut u32,
+    capacity: u32,
+    fd: i32,
+) -> bool {
+    handler_manager::installed(sys::slots(table, capacity), fd)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_claim_reset(
+    table: *mut u32,
+    capacity: u32,
+    fd: i32,
+) -> bool {
+    handler_manager::claim_reset(sys::slots(table, capacity), fd)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_claim_live(
+    table: *mut u32,
+    capacity: u32,
+    fd: i32,
+) -> bool {
+    handler_manager::claim_live(sys::slots(table, capacity), fd)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_publish(
+    table: *mut u32,
+    capacity: u32,
+    fd: i32,
+    ticket: u32,
+) -> bool {
+    handler_manager::publish(sys::slots(table, capacity), fd, ticket)
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_handler_table_clear(table: *mut u32, capacity: u32, fd: i32) {
+    handler_manager::clear(sys::slots(table, capacity), fd);
 }
 
 #[no_mangle]
@@ -2216,16 +2317,19 @@ pub extern "C" fn bpftime_vcpu_override_leave(cpu: i32, leased: bool) {
 
 #[test]
 fn attach_scan_skips_reserved_slots() {
-    let mut slots = [0, 1, 2, 2];
+    let mut slots = [0, 0, 2, 2];
     let next = bpftime_rs_handler_table_next_live;
     unsafe {
         let p = slots.as_mut_ptr();
+        let ticket = bpftime_rs_handler_table_prepare(p, 4, 1, false);
+        assert!(bpftime_rs_handler_table_finish(p, 4, 1, ticket, true));
+        assert!(bpftime_rs_handler_table_installed(p, 4, 1));
         assert_eq!(next(core::ptr::null(), 4, 0), -1);
         assert_eq!(next(p, 4, -1), -1);
         assert_eq!(next(p, 4, 0), 2);
         assert_eq!(next(p, 4, 3), 3);
         assert_eq!(next(p, 4, 4), -1);
-        bpftime_rs_handler_table_publish(p, 4, 1);
+        assert!(bpftime_rs_handler_table_publish(p, 4, 1, ticket));
         assert_eq!(next(p, 4, 0), 1);
     }
 }
@@ -2476,7 +2580,7 @@ type Reserve = extern "C" fn(i32) -> i32;
 type ReleaseFd = extern "C" fn(i32);
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_allocate(
-    table: *const u8,
+    table: *const u32,
     n: u32,
     reserve: Option<Reserve>,
     release: Option<ReleaseFd>,
@@ -2581,6 +2685,7 @@ pub unsafe extern "C" fn bpftime_rs_add_map(
     HandlerInit {
         name,
         payload: attr,
+        slot: fd,
         ..HandlerInit::new(1)
     }
     .install(p.cast(), fd)
@@ -2595,6 +2700,7 @@ unsafe extern "C" fn bpftime_maps_dup(old: i32, new: i32) -> i32 {
     }
     HandlerInit {
         id: old,
+        slot: new,
         ..HandlerInit::new(1)
     }
     .install(null_mut(), new)
