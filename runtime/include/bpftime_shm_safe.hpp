@@ -9,7 +9,6 @@
 #include "bpftime_config.hpp"
 #include <array>
 #include <atomic>
-#include <boost/interprocess/allocators/allocator.hpp>
 #include <boost/interprocess/containers/vector.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
@@ -217,9 +216,6 @@ class shm_init_ctx {
 		: sm_(mem.get_segment_manager())
 	{
 	}
-	explicit shm_init_ctx(segment_manager_t *sm) noexcept : sm_(sm)
-	{
-	}
 
 	shm_init_ctx(const shm_init_ctx &) = delete;
 	shm_init_ctx &operator=(const shm_init_ctx &) = delete;
@@ -229,14 +225,6 @@ class shm_init_ctx {
 	segment_manager_t *segment_manager() const noexcept
 	{
 		return sm_;
-	}
-
-	template <typename T>
-	boost::interprocess::allocator<T, segment_manager_t>
-	allocator() const noexcept
-	{
-		return boost::interprocess::allocator<T, segment_manager_t>(
-			sm_);
 	}
 
     private:

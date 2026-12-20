@@ -219,17 +219,12 @@ shm_lifecycle_lock::~shm_lifecycle_lock()
 
 const bpf_map_handler *bpftime_shm::try_get_map_handler(int fd) const
 {
-	if (!is_map_fd(fd)) {
+	auto *handler = manager ?
+				std::get_if<bpf_map_handler>(&get_handler(fd)) :
+				nullptr;
+	if (!handler)
 		errno = ENOENT;
-		return nullptr;
-	}
-	return std::get_if<bpftime::bpf_map_handler>(&manager->get_handler(fd));
-}
-
-uint32_t bpftime_shm::bpf_map_value_size(int fd) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ? handler->get_userspace_value_size() : 0;
+	return handler;
 }
 
 const void *bpftime_shm::bpf_map_lookup_elem(int fd, const void *key,
@@ -276,32 +271,11 @@ long bpftime_shm::bpf_map_pop_elem(int fd, void *value, bool from_syscall) const
 	return handler ? handler->map_pop_elem(value, from_syscall) : -1;
 }
 
-long bpftime_shm::bpf_map_lookup_and_delete_elem(int fd, const void *key,
-						 void *value,
-						 bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ?
-		       handler->map_lookup_and_delete_elem(key, value,
-							   from_syscall) :
-		       -1;
-}
-
 long bpftime_shm::bpf_map_peek_elem(int fd, void *value,
 				    bool from_syscall) const
 {
 	auto *handler = try_get_map_handler(fd);
 	return handler ? handler->map_peek_elem(value, from_syscall) : -1;
-}
-
-int bpftime_shm::bpf_map_get_next_key(int fd, const void *key, void *next_key,
-				      bool from_syscall) const
-{
-	auto *handler = try_get_map_handler(fd);
-	return handler ?
-		       handler->bpf_map_get_next_key(key, next_key,
-						     from_syscall) :
-		       -1;
 }
 
 // -1 when the name fits inline; otherwise a pool slot or negative errno.
@@ -312,8 +286,7 @@ int bpftime_shm::reserve_long_name(const char *name, std::size_t inline_cap)
 }
 
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
-int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
-				 bool retprobe)
+int bpftime_shm::add_rocm_attach(int fd, const char *func_name, bool retprobe)
 {
 	std::string attach_string =
 		std::string("rocm:") + (retprobe ? "exit:" : "entry:") +
@@ -323,7 +296,7 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 				  BPFTIME_ATTACH_ARG_LEN);
 	if (long_name_idx < -1)
 		return long_name_idx;
-	int rc = install_new_handler(fd.value_or(-1), [&](int slot) {
+	int rc = install_new_handler(fd, [&](int slot) {
 		SPDLOG_INFO(
 			"Set fd {} to rocm attach (custom attach), func_name={}, ret_probe={}",
 			slot, func_name, retprobe);
@@ -339,14 +312,14 @@ int bpftime_shm::add_rocm_attach(std::optional<int> fd, const char *func_name,
 	return rc;
 }
 #endif
-int bpftime_shm::add_kprobe(std::optional<int> fd, const char *func_name,
-			    uint64_t addr, bool retprobe, size_t ref_ctr_off)
+int bpftime_shm::add_kprobe(int fd, const char *func_name, uint64_t addr,
+			    bool retprobe, size_t ref_ctr_off)
 {
 	int long_name_idx =
 		reserve_long_name(func_name, BPFTIME_FUNC_NAME_LEN);
 	if (long_name_idx < -1)
 		return long_name_idx;
-	int rc = install_new_handler(fd.value_or(-1), [&](int slot) {
+	int rc = install_new_handler(fd, [&](int slot) {
 		SPDLOG_DEBUG(
 			"Set fd {} to kprobe, func_name={},addr={:x},retprobe={},ref_ctr_off={}",
 			slot, func_name, addr, retprobe, ref_ctr_off);
@@ -417,12 +390,6 @@ int bpftime_shm::add_tracepoint(int fd, int pid, int32_t tracepoint_id)
 	});
 }
 
-int bpftime_shm::add_software_perf_event(int cpu, int32_t sample_type,
-					 int64_t config)
-{
-	return add_software_perf_event(-1, cpu, sample_type, config);
-}
-
 int bpftime_shm::add_software_perf_event(int fd, int cpu, int32_t sample_type,
 					 int64_t config)
 {
@@ -440,7 +407,7 @@ int bpftime_shm::configure_software_perf_event(int fd,
 					       bool is_freq, int target_pid,
 					       bool initially_enabled)
 {
-	if (!manager || !is_software_perf_event_handler_fd(fd))
+	if (!is_software_perf_event_handler_fd(fd))
 		return -EINVAL;
 	auto *handler =
 		std::get_if<bpf_perf_event_handler>(&manager->get_handler(fd));
@@ -460,7 +427,7 @@ int bpftime_shm::configure_software_perf_event(int fd,
 int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 				    std::optional<uint64_t> cookie)
 {
-	if (!is_perf_fd(perf_fd)) {
+	if (!is_perf_event_handler_fd(perf_fd)) {
 		SPDLOG_ERROR("Fd {} is not a perf fd", perf_fd);
 		return -ENOENT;
 	}
@@ -480,7 +447,7 @@ int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 
 int bpftime_shm::perf_event_enable(int fd) const
 {
-	if (!is_perf_fd(fd)) {
+	if (!is_perf_event_handler_fd(fd)) {
 		errno = ENOENT;
 		return -1;
 	}
@@ -491,7 +458,7 @@ int bpftime_shm::perf_event_enable(int fd) const
 
 int bpftime_shm::perf_event_disable(int fd) const
 {
-	if (!is_perf_fd(fd)) {
+	if (!is_perf_event_handler_fd(fd)) {
 		errno = ENOENT;
 		return -1;
 	}
@@ -517,18 +484,16 @@ bpftime_shm::try_get_software_perf_data(int fd) const
 const bpf_map_handler *
 bpftime_shm::find_map_handler(int fd, bpf_map_type type) const
 {
-	if (!is_map_fd(fd))
-		return nullptr;
-	const auto *h = std::get_if<bpf_map_handler>(&manager->get_handler(fd));
+	const auto *h = manager ?
+				std::get_if<bpf_map_handler>(&get_handler(fd)) :
+				nullptr;
 	return (h && h->type == type) ? h : nullptr;
 }
 
 bool bpftime_shm::is_map_fd(int fd) const
 {
-	return manager != nullptr && fd >= 0 &&
-	       (std::size_t)fd < manager->size() &&
-	       std::holds_alternative<bpftime::bpf_map_handler>(
-		       manager->get_handler(fd));
+	return manager &&
+	       std::holds_alternative<bpf_map_handler>(get_handler(fd));
 }
 bool bpftime_shm::is_ringbuf_map_fd(int fd) const
 {
@@ -564,12 +529,8 @@ bpftime_shm::try_get_array_map_impl(int fd) const
 }
 bool bpftime_shm::is_prog_fd(int fd) const
 {
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		return false;
-	}
-	const auto &handler = manager->get_handler(fd);
-	return std::holds_alternative<bpftime::bpf_prog_handler>(handler);
+	return manager &&
+	       std::holds_alternative<bpf_prog_handler>(get_handler(fd));
 }
 
 // Derive program-held map references from the LDDW pseudo map instructions
@@ -579,7 +540,7 @@ bool bpftime_shm::is_prog_fd(int fd) const
 // from syscall_context::handle_close().
 bool bpftime_shm::is_map_referenced_by_prog(int fd) const
 {
-	if (manager == nullptr || !is_map_fd(fd))
+	if (!is_map_fd(fd))
 		return false;
 	constexpr std::uint8_t lddw_opcode = 0x18;
 	for (std::size_t i = 0, n = manager->size(); i < n; i++) {
@@ -600,16 +561,6 @@ bool bpftime_shm::is_map_referenced_by_prog(int fd) const
 		}
 	}
 	return false;
-}
-
-bool bpftime_shm::is_perf_fd(int fd) const
-{
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		return false;
-	}
-	const auto &handler = manager->get_handler(fd);
-	return std::holds_alternative<bpftime::bpf_perf_event_handler>(handler);
 }
 
 int bpftime_shm::allocate_unused_slot()
@@ -738,11 +689,7 @@ void bpftime_shm::close_fd(int fd)
 
 bool bpftime_shm::is_exist_fake_fd(int fd) const
 {
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		return false;
-	}
-	return manager->is_allocated(fd);
+	return manager && manager->is_allocated(fd);
 }
 
 void bpftime_shm::init_async_tail_call(bool find_or_create)
@@ -1082,15 +1029,6 @@ bpftime_shm::bpftime_shm(bpftime::shm_open_type type)
 	SPDLOG_INFO("Global shm constructed. shm_open_type {} for {}",
 		    (int)type, bpftime::get_global_shm_name());
 }
-int bpftime_shm::translate_shared_map_type_to_kernel_map_type(int type)
-{
-	if (type ==
-	    (int)bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
-		return (int)bpf_map_type::BPF_MAP_TYPE_ARRAY;
-	} else {
-		return type;
-	}
-}
 int bpftime_shm::add_bpf_map(int fd, const char *name,
 			     bpftime::bpf_map_attr attr)
 {
@@ -1213,19 +1151,16 @@ const handler_manager *bpftime_shm::get_manager() const
 
 bool bpftime_shm::is_perf_event_handler_fd(int fd) const
 {
-	if (manager == nullptr || fd < 0 ||
-	    (std::size_t)fd >= manager->size()) {
-		return false;
-	}
-	auto &handler = get_handler(fd);
-	return std::holds_alternative<bpf_perf_event_handler>(handler);
+	return manager &&
+	       std::holds_alternative<bpf_perf_event_handler>(get_handler(fd));
 }
 
 bool bpftime_shm::is_software_perf_event_handler_fd(int fd) const
 {
-	if (!is_perf_event_handler_fd(fd))
-		return false;
-	const auto *hd = std::get_if<bpf_perf_event_handler>(&get_handler(fd));
+	const auto *hd =
+		manager ?
+			std::get_if<bpf_perf_event_handler>(&get_handler(fd)) :
+			nullptr;
 	return hd && hd->type == (int)bpf_event_type::PERF_TYPE_SOFTWARE;
 }
 

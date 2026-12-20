@@ -526,11 +526,11 @@ class bpftime_shm {
 
 	bool is_map_fd(int fd) const;
 
-private:
 	// Returns the map handler for `fd`, or nullptr (with errno=ENOENT) if
 	// `fd` is not a map fd. Shared by the bpf_map_* accessors below.
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 
+    private:
 	// Returns the map handler when `fd` holds a map of `type`, otherwise
 	// nullptr. Backs the typed is_*_map_fd and try_get_*_impl accessors.
 	const bpf_map_handler *find_map_handler(int fd,
@@ -597,8 +597,6 @@ public:
 	// Whether a loaded program references map `fd` through an LDDW map
 	// pseudo instruction (BPF_PSEUDO_MAP_FD or BPF_PSEUDO_MAP_VALUE).
 	bool is_map_referenced_by_prog(int fd) const;
-	bool is_perf_fd(int fd) const;
-
 	bool is_prog_array_map_fd(int fd) const;
 
 	// handle bpf commands to load a bpf program
@@ -611,7 +609,6 @@ public:
 	// create a bpf map fd
 	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
 	int dup_bpf_map(int oldfd, int newfd);
-	uint32_t bpf_map_value_size(int fd) const;
 
 	const void *bpf_map_lookup_elem(int fd, const void *key,
 					bool from_syscall) const;
@@ -629,13 +626,7 @@ public:
 
 	long bpf_map_pop_elem(int fd, void *value, bool from_syscall) const;
 
-	long bpf_map_lookup_and_delete_elem(int fd, const void *key, void *value,
-					    bool from_syscall) const;
-
 	long bpf_map_peek_elem(int fd, void *value, bool from_syscall) const;
-
-	int bpf_map_get_next_key(int fd, const void *key, void *next_key,
-				 bool from_syscall) const;
 
 	// -1 when the name fits inline; otherwise a pool slot or negative errno.
 	int reserve_long_name(const char *name, std::size_t inline_cap);
@@ -644,18 +635,13 @@ public:
 	int add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 		       bool retprobe, size_t ref_ctr_off);
 	// Create an kprobe
-	int add_kprobe(std::optional<int> fd, const char *func_name,
-		       uint64_t addr, bool retprobe, size_t ref_ctr_off);
+	int add_kprobe(int fd, const char *func_name, uint64_t addr,
+		       bool retprobe, size_t ref_ctr_off);
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
-	int add_rocm_attach(std::optional<int> fd, const char *func_name,
-			    bool retprobe);
+	int add_rocm_attach(int fd, const char *func_name, bool retprobe);
 #endif
 	// create a tracepoint fd
 	int add_tracepoint(int fd, int pid, int32_t tracepoint_id);
-	// create a software perf event fd, typically for a perf event
-	int add_software_perf_event(int cpu, int32_t sample_type,
-				    int64_t config);
-	// Create a software perf event instance, with the specified fd
 	int add_software_perf_event(int fd, int cpu, int32_t sample_type,
 				    int64_t config);
 	int configure_software_perf_event(int fd,
@@ -682,8 +668,6 @@ public:
 	// The fake fd should be closed by the caller.
 	void close_fd(int fd);
 	bool is_exist_fake_fd(int fd) const;
-
-	int translate_shared_map_type_to_kernel_map_type(int type);
 
 	// initialize the shared memory globally
 	bpftime_shm(bpftime::shm_open_type type);

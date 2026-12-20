@@ -8,7 +8,6 @@
 #include "handler/perf_event_handler.hpp"
 #include "spdlog/spdlog.h"
 #include <cstddef>
-#include <optional>
 #include <errno.h>
 #include <bpftime_shm_internal.hpp>
 #include <bpftime_runtime_rs.h>
@@ -96,8 +95,9 @@ int bpftime_maps_create(int fd, const char *name, bpftime::bpf_map_attr attr)
 
 int bpftime_translate_shared_map_type_to_kernel_map_type(int ty)
 {
-	return shm_holder.global_shared_memory
-		.translate_shared_map_type_to_kernel_map_type(ty);
+	return ty == (int)bpf_map_type::BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP ?
+		       (int)bpf_map_type::BPF_MAP_TYPE_ARRAY :
+		       ty;
 }
 
 int bpftime_maps_dup(int oldfd, int newfd)
@@ -107,7 +107,8 @@ int bpftime_maps_dup(int oldfd, int newfd)
 
 uint32_t bpftime_map_value_size_from_syscall(int fd)
 {
-	return shm_holder.global_shared_memory.bpf_map_value_size(fd);
+	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	return handler ? handler->get_userspace_value_size() : 0;
 }
 
 const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
@@ -150,8 +151,9 @@ long bpftime_map_delete_elem(int fd, const void *key)
 
 long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value)
 {
-	return shm_holder.global_shared_memory
-		.bpf_map_lookup_and_delete_elem(fd, key, value, true);
+	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	return handler ? handler->map_lookup_and_delete_elem(key, value, true) :
+			 -1;
 }
 
 long bpftime_map_push_elem(int fd, const void *value, uint64_t flags)
@@ -174,8 +176,9 @@ long bpftime_map_peek_elem(int fd, void *value)
 
 int bpftime_map_get_next_key(int fd, const void *key, void *next_key)
 {
-	return shm_holder.global_shared_memory.bpf_map_get_next_key(
-		fd, key, next_key, true);
+	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	return handler ? handler->bpf_map_get_next_key(key, next_key, true) :
+			 -1;
 }
 
 int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
@@ -187,16 +190,15 @@ int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
 int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe)
 {
-	return shm_holder.global_shared_memory.add_rocm_attach(
-		fd == -1 ? std::optional<int>() : fd, func_name, retprobe);
+	return shm_holder.global_shared_memory.add_rocm_attach(fd, func_name,
+							       retprobe);
 }
 #endif
 int bpftime_kprobe_create(int fd, const char *func_name, uint64_t addr,
 			  bool retprobe, size_t ref_ctr_off)
 {
 	return shm_holder.global_shared_memory.add_kprobe(
-		fd == -1 ? std::optional<int>() : fd, func_name, addr, retprobe,
-		ref_ctr_off);
+		fd, func_name, addr, retprobe, ref_ctr_off);
 }
 int bpftime_tracepoint_create(int fd, int pid, int32_t tp_id)
 {
@@ -240,22 +242,12 @@ void bpftime_close(int fd)
 	shm_holder.global_shared_memory.close_fd(fd);
 }
 
-static const bpftime::bpf_map_handler *get_map_handler_or_null(int fd)
-{
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.get_manager() || !shm.is_map_fd(fd))
-		return nullptr;
-	return std::get_if<bpftime::bpf_map_handler>(&shm.get_handler(fd));
-}
-
 int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
 			 const char **out_name, bpftime::bpf_map_type *type)
 {
-	auto *handler = get_map_handler_or_null(fd);
-	if (handler == nullptr) {
-		errno = ENOENT;
+	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
+	if (handler == nullptr)
 		return -1;
-	}
 	if (out_attr)
 		*out_attr = handler->attr;
 	if (out_name)
@@ -385,8 +377,7 @@ void bpftime_ringbuf_submit(int fd, void *data, int discard)
 int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
 				    int64_t config)
 {
-	auto &shm = shm_holder.global_shared_memory;
-	return shm.add_software_perf_event(cpu, sample_type, config);
+	return bpftime_add_software_perf_event_at(-1, cpu, sample_type, config);
 }
 
 int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
@@ -482,8 +473,7 @@ const uint64_t INVALID_MAP_PTR = ((uint64_t)0 - 1);
 extern "C" uint64_t map_ptr_by_fd(uint32_t fd)
 {
 	SPDLOG_DEBUG("Call map_ptr_by_fd with fd={}", fd);
-	if (!shm_holder.global_shared_memory.get_manager() ||
-	    !shm_holder.global_shared_memory.is_map_fd(fd)) {
+	if (!shm_holder.global_shared_memory.is_map_fd(fd)) {
 		errno = ENOENT;
 		SPDLOG_ERROR("Expected fd {} to be a map fd (map_ptr_by_fd)",
 			     fd);
@@ -498,7 +488,7 @@ extern "C" uint64_t map_val(uint64_t map_ptr)
 {
 	SPDLOG_DEBUG("Call map_val with map_ptr={:x}", map_ptr);
 	int fd = (int)map_ptr;
-	auto *handler = get_map_handler_or_null(fd);
+	auto *handler = shm_holder.global_shared_memory.try_get_map_handler(fd);
 	if (handler == nullptr) {
 		SPDLOG_ERROR("Expected fd {} to be a map fd (map_val call)",
 			     fd);
