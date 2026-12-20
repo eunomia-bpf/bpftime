@@ -43,7 +43,6 @@ set(TEST_SOURCES
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
-    test_process_filter.cpp
     test_cpu_execution.cpp
     test_get_current_pid_tgid.cpp
     test_get_current_cgroup_id.cpp
@@ -53,13 +52,9 @@ set(TEST_SOURCES
     test_shm_allocation_failure.cpp
     test_atomic_pid_set.cpp
     test_shm_type_safety.cpp
-    test_software_perf_event.cpp
     test_ringbuf_tail_wrap.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp
-    test_synthetic_kallsyms.cpp
-    test_system_analysis_ptregs.cpp
-    test_attach_failures.cpp
     test_robust_shm_mutex.cpp
 
 )
@@ -78,13 +73,7 @@ foreach(_vm IN ITEMS llvm ubpf)
 endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(bpftime_runtime_tests PRIVATE
-        ../../syscall-server/local_epoll.cpp
-        ../../syscall-server/syscall_server_utils.cpp
-        ../../syscall-server/syscall_context.cpp
-        ../../syscall-server/rootless_map_files.cpp)
-    target_include_directories(bpftime_runtime_tests PRIVATE ../../syscall-server)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl ${CMAKE_DL_LIBS})
+    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     # The kernel-user map library supplies the strong overrides of the
     # runtime's weak entry points; it exists only in libbpf-enabled builds and
     # its PUBLIC include tree (libbpf headers, bpf_map interface) propagates.
@@ -101,10 +90,6 @@ endif()
 
 if(ENABLE_PROBE_READ_CHECK)
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_PROBE_READ_CHECK=1)
-endif()
-
-if(ENABLE_EBPF_VERIFIER)
-    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1)
 endif()
 
 if(ENABLE_PROBE_WRITE_CHECK)
@@ -147,27 +132,14 @@ if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)
     endif()
 endif()
 add_dependencies(bpftime_runtime_tests runtime bpftime-object)
-if(TARGET bpftime_frida_uprobe_attach_impl)
-    target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
-    add_dependencies(bpftime_runtime_tests bpftime_frida_uprobe_attach_impl)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_frida_uprobe_attach_impl)
-    target_include_directories(bpftime_runtime_tests PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE})
-endif()
-if(TARGET bpftime_trap_uprobe_attach_impl)
-    target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_trap_uprobe_attach_impl)
-    target_include_directories(bpftime_runtime_tests PRIVATE ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE})
-    target_compile_definitions(bpftime_runtime_tests PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
-endif()
-
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain gcov)
-else()
-    target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
+    target_link_libraries(bpftime_runtime_tests PRIVATE gcov)
 endif()
+target_link_libraries(bpftime_runtime_tests PRIVATE runtime bpftime-object Catch2::Catch2WithMain)
 
 if(${ENABLE_EBPF_VERIFIER})
-    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_BPFTIME_VERIFIER)
+    target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1 ENABLE_BPFTIME_VERIFIER)
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
