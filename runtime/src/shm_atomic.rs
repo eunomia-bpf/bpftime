@@ -32,12 +32,12 @@ macro_rules! store {
         }
     };
 }
-#[inline]
+#[inline(always)]
 pub unsafe fn atomic_load_bytes(src: *const u8, dst: *mut u8, len: usize) {
     let mut i = 0;
     chunks!(load, src, dst, len, i);
 }
-#[inline]
+#[inline(always)]
 pub unsafe fn atomic_store_bytes(dst: *mut u8, src: *const u8, len: usize) {
     let mut i = 0;
     chunks!(store, dst, src, len, i);
@@ -58,6 +58,7 @@ macro_rules! compare {
         }
     };
 }
+#[inline(always)]
 pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     let mut i = 0;
     chunks!(compare, a, b, len, i);
@@ -85,33 +86,19 @@ impl<'a, T> ShmStrided<'a, T> {
     }
 }
 
-/// Fixed-width atomic storage; construction checks geometry once.
-/// The lifetime covers only this call's borrow of the mapped storage.
-pub(crate) struct ShmWords<'a, T> { words: &'a [T] }
-impl<'a, T> ShmWords<'a, T> {
-    /// # Safety
-    /// Same requirements as `new`; geometry was already validated at map initialization.
-    #[inline(always)]
-    pub(crate) unsafe fn from_validated(base: *mut T, len: usize) -> Self {
-        Self { words: core::slice::from_raw_parts(base, len) }
-    }
-
-    /// # Safety
-    /// Every element must be initialized and valid for shared access for `'a`.
-    /// All concurrent accesses must use the same atomic width.
-    #[inline(always)]
-    pub(crate) unsafe fn new(base: *mut T, len: usize) -> Option<Self> {
-        if base.is_null() || (base as usize) % core::mem::align_of::<T>() != 0
-            || len > isize::MAX as usize / core::mem::size_of::<T>() { return None; }
-        Some(Self { words: core::slice::from_raw_parts(base, len) })
-    }
-    #[inline(always)]
-    pub(crate) fn get(&self, index: usize) -> Option<&T> { self.words.get(index) }
-    #[inline(always)]
-    pub(crate) fn ptr(&self, index: usize) -> *mut T {
-        if index <= self.words.len() { self.words.as_ptr().wrapping_add(index) as *mut T }
-        else { core::ptr::null_mut() }
-    }
+/// # Safety
+/// Every element is initialized and valid for shared access for `'a`.
+/// Concurrent accesses use the same atomic width.
+#[inline(always)]
+pub(crate) unsafe fn atomic_slice<'a, T>(base: *mut T, len: usize) -> Option<&'a [T]> {
+    if base.is_null() || (base as usize) % core::mem::align_of::<T>() != 0
+        || len > isize::MAX as usize / core::mem::size_of::<T>() { return None; }
+    Some(core::slice::from_raw_parts(base, len))
+}
+#[inline(always)]
+pub(crate) fn slice_ptr<T>(words: &[T], index: usize) -> *mut T {
+    if index <= words.len() { words.as_ptr().wrapping_add(index) as *mut T }
+    else { core::ptr::null_mut() }
 }
 
 /// A mapped extent. Never borrows shared storage as a byte slice.
@@ -128,6 +115,11 @@ macro_rules! atomic_view {
     };
 }
 impl ShmView {
+    /// # Safety
+    /// The mapped extent and access widths were validated by its owner.
+    #[inline(always)]
+    pub(crate) unsafe fn from_validated(base: *mut u8, len: usize) -> Self { Self { base, len } }
+
     #[inline(always)]
     pub(crate) fn subview(&self, off: usize, len: usize) -> Option<Self> {
         Some(Self { base: self.ptr(off, len)?, len })

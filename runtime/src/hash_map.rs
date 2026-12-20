@@ -60,7 +60,8 @@ fn mix64(mut x: u64) -> u64 {
 #[forbid(unsafe_code)]
 mod core_safe {
 use super::*;
-use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+use crate::shm_atomic::{ShmView, ShmStrided};
+#[inline(always)]
 pub(super) fn hash_bytes(src: &[u8]) -> u64 {
     src.chunks(8).fold(0x9e37_79b9_7f4a_7c15u64 ^ src.len() as u64, |h, chunk| {
         let mut word = [0; 8];
@@ -70,9 +71,9 @@ pub(super) fn hash_bytes(src: &[u8]) -> u64 {
 }
 pub(super) struct Hash<'a> {
     pub(super) h: &'a Map,
-    pub(super) buckets: ShmWords<'a, Bucket>,
+    pub(super) buckets: &'a [Bucket],
     pub(super) slots: ShmStrided<'a, Slot>,
-    pub(super) meta: ShmWords<'a, AtomicU64>,
+    pub(super) meta: &'a [AtomicU64],
     pub(super) data: ShmView,
 }
 impl core::ops::Deref for Hash<'_> {
@@ -86,15 +87,21 @@ macro_rules! slot {
     ($h:expr, $i:expr, $error:expr) => { match $h.slots.get($i as usize) { Some(s) => s, None => return $error } };
 }
 impl Hash<'_> {
+    #[inline(always)]
     fn part(&self, i: u32, off: usize, size: usize) -> Option<ShmView> {
         if i >= self.max_elements { return None; }
         self.data.subview(self.slots_offset.wrapping_add((i as usize).wrapping_mul(self.elem_stride)).wrapping_add(off), size)
     }
+    #[inline(always)]
     fn key_of(&self, i: u32) -> Option<ShmView> { self.part(i, core::mem::size_of::<Slot>(), self.key_size as usize) }
+    #[inline(always)]
     fn value_of(&self, i: u32) -> Option<ShmView> { self.part(i, self.val_offset, self.value_size as usize) }
+    #[inline(always)]
     fn load_state(&self, i: u32) -> u32 {
         self.slots.get(i as usize).map_or(SLOT_FREE, |s| s.state.load(Acquire))
     }
+
+    #[inline(always)]
 
     fn store_state(&self, i: u32, s: u32) {
         if let Some(slot) = self.slots.get(i as usize) { slot.state.store(s, Release); }
@@ -108,6 +115,8 @@ impl Hash<'_> {
             if r.load(Relaxed) == 0 { r.store(1, Relaxed); }
         }
     }
+
+    #[inline(always)]
 
     fn bucket_index(&self, key: &[u8]) -> usize {
         let nb = self.num_buckets as usize;
@@ -360,17 +369,18 @@ pub(super) fn evict_commit(&self, victim: u32, generation: u32, bucket: u32) -> 
 }
 use core_safe::*;
 impl Map {
+    #[inline(always)]
     unsafe fn view(&self) -> Option<Hash<'_>> {
-        use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+        use crate::shm_atomic::{ShmView, ShmStrided};
         let base = self as *const Self as *mut u8;
-        let meta_off = self.slots_offset.checked_add((self.max_elements as usize).checked_mul(self.elem_stride)?)?;
+        let meta_off = self.slots_offset.wrapping_add((self.max_elements as usize).wrapping_mul(self.elem_stride));
         let meta_len = if self.lru == 0 { 0 } else { self.max_elements as usize + 1 };
         Some(Hash {
             h: self,
-            buckets: ShmWords::from_validated(base.add(core::mem::size_of::<Map>()).cast(), self.num_buckets as usize),
+            buckets: core::slice::from_raw_parts(base.add(core::mem::size_of::<Map>()).cast(), self.num_buckets as usize),
             slots: ShmStrided::from_validated(base.add(self.slots_offset), self.max_elements as usize, self.elem_stride),
-            meta: ShmWords::from_validated(base.add(meta_off).cast(), meta_len),
-            data: ShmView::new(base, meta_off.checked_add(meta_len.checked_mul(8)?)?)?,
+            meta: core::slice::from_raw_parts(base.add(meta_off).cast(), meta_len),
+            data: ShmView::from_validated(base, meta_off.wrapping_add(meta_len.wrapping_mul(8))),
         })
     }
 }

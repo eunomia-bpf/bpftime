@@ -135,12 +135,14 @@ unsafe fn set_err(err_out: *mut i32, value: i32) {
 #[forbid(unsafe_code)]
 mod core_safe {
 use super::*;
-use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+use crate::shm_atomic::{ShmView, ShmStrided};
 pub(super) struct Trie<'a> {
     pub(super) h: &'a Header,
     pub(super) nodes: ShmStrided<'a, NodeHdr>,
-    pub(super) ring: ShmWords<'a, AtomicU32>,
+    pub(super) ring: &'a [AtomicU32],
     pub(super) data: ShmView,
+    pub(super) words64: &'a [AtomicU64],
+    pub(super) words32: &'a [AtomicU32],
 }
 impl core::ops::Deref for Trie<'_> {
     type Target = Header;
@@ -151,9 +153,11 @@ macro_rules! node {
         match $h.nodes.get($i as usize) { Some(n) => n, None => return $error }
     };
 }
+#[inline(always)]
 fn node_data(h: &Trie, idx: u32) -> Option<ShmView> {
     h.data.subview(h.nodes_off.wrapping_add((idx as usize).wrapping_mul(h.stride)).wrapping_add(NODE_HDR_SIZE), h.data_size as usize)
 }
+#[inline(always)]
 fn node_value(h: &Trie, idx: u32) -> Option<ShmView> {
     h.data.subview(h.nodes_off.wrapping_add((idx as usize).wrapping_mul(h.stride)).wrapping_add(h.val_off), h.value_size as usize)
 }
@@ -167,14 +171,17 @@ fn extract_bit(data: &[u8], bit: usize, bits: usize) -> usize {
 fn child(n: &NodeHdr, bit: usize) -> &AtomicU32 {
     if bit & 1 == 0 { &n.child[0] } else { &n.child[1] }
 }
+#[inline(always)]
 fn child_at<'a>(h: &'a Trie, idx: u32, key: &[u8], plen: u32) -> Option<&'a AtomicU32> {
     Some(child(h.nodes.get(idx as usize)?, extract_bit(key.get(4..).unwrap_or(&[]), plen as usize, h.max_prefixlen as usize)))
 }
+#[inline(always)]
 fn local_word(bytes: &[u8], off: usize, size: usize) -> u64 {
     let mut word = [0; 8];
     for (d, s) in word.iter_mut().take(size).zip(bytes.get(off..).unwrap_or(&[])) { *d = *s; }
     u64::from_ne_bytes(word)
 }
+#[inline(always)]
 fn shared_word(data: &ShmView, off: usize, size: usize) -> u64 {
     let mut word = [0; 8];
     if let Some(dst) = word.get_mut(..size) { data.read_bytes(off, dst); }
@@ -196,21 +203,23 @@ fn node_bit(h: &Trie, idx: u32, bit: usize) -> usize {
 /// Bits shared between node `idx` and `key`, capped at
 /// `min(prefixlen, key.prefixlen, max_prefixlen)`; the 64/32/8-bit word walks
 /// with byte-swap and leading-zero counting mirror the C++ routine exactly.
+#[inline(always)]
 fn prefix_match(h: &Trie, idx: u32, prefixlen: u32, key: &[u8], key_prefix: u32) -> usize {
     let limit = prefixlen.min(key_prefix).min(h.max_prefixlen) as usize;
     if limit == 0 {
         return 0;
     }
-    let Some(node_bits) = node_data(h, idx) else { return 0; };
+    let node_off = (idx as usize).wrapping_mul(h.stride).wrapping_add(NODE_HDR_SIZE);
     let key_bits = key.get(4..).unwrap_or(&[]);
     let data_size = h.data_size as usize;
     let (mut off, mut matched) = (0usize, 0usize);
     // Compare one word and return the match length at the first differing
     // bit. `.to_be()` swaps on little-endian (no-op on big-endian), exactly
     // the __builtin_bswap conditional in the C++ code.
-    while matched < limit && off + 8 <= data_size {
-        let diff = (shared_word(&node_bits, off, 8)
-            ^ local_word(key_bits, off, 8))
+    for chunk in key_bits.chunks_exact(8) {
+        if matched >= limit { return limit; }
+        let diff = (h.words64.get((node_off + off) / 8).map_or(0, |w| w.load(Ordering::Relaxed))
+            ^ local_word(chunk, 0, 8))
         .to_be();
         if diff != 0 {
             return limit.min(matched + diff.leading_zeros() as usize);
@@ -219,7 +228,7 @@ fn prefix_match(h: &Trie, idx: u32, prefixlen: u32, key: &[u8], key_prefix: u32)
         matched += 64;
     }
     if matched < limit && off + 4 <= data_size {
-        let diff = (shared_word(&node_bits, off, 4)
+        let diff = (h.words32.get((node_off + off) / 4).map_or(0, |w| w.load(Ordering::Relaxed)) as u64
             ^ local_word(key_bits, off, 4))
         .to_be();
         if diff != 0 {
@@ -229,6 +238,7 @@ fn prefix_match(h: &Trie, idx: u32, prefixlen: u32, key: &[u8], key_prefix: u32)
         matched += 32;
     }
     while matched < limit && off < data_size {
+        let Some(node_bits) = node_data(h, idx) else { return 0; };
         let diff = shared_word(&node_bits, off, 1) as u8
             ^ local_word(key_bits, off, 1) as u8;
         if diff != 0 {
@@ -511,14 +521,17 @@ use core_safe::*;
 // --- C ABI: raw pointers into the caller-owned flat buffer only. -----------
 
 impl Header {
+    #[inline(always)]
     unsafe fn view(&self) -> Option<Trie<'_>> {
-        use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+        use crate::shm_atomic::{ShmView, ShmStrided};
         let base = self as *const Self as *mut u8;
         Some(Trie {
             h: self,
             nodes: ShmStrided::from_validated(base.add(self.nodes_off), self.pool_size as usize, self.stride),
-            ring: ShmWords::from_validated(base.add(self.ring_off).cast(), self.pool_size as usize),
-            data: ShmView::new(base, self.ring_off.checked_add(self.pool_size as usize * 4)?)?,
+            ring: core::slice::from_raw_parts(base.add(self.ring_off).cast(), self.pool_size as usize),
+            data: ShmView::from_validated(base, self.ring_off.wrapping_add(self.pool_size as usize * 4)),
+            words64: core::slice::from_raw_parts(base.add(self.nodes_off).cast(), (self.ring_off - self.nodes_off) / 8),
+            words32: core::slice::from_raw_parts(base.add(self.nodes_off).cast(), (self.ring_off - self.nodes_off) / 4),
         })
     }
 }

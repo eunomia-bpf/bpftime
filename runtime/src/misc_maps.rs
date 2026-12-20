@@ -1,6 +1,6 @@
 //! Preallocated queue, stack, bloom and stack trace maps.
 use core::ptr;
-use crate::shm_atomic::{ShmView, ShmWords};
+use crate::shm_atomic::{ShmView, atomic_slice};
 #[repr(C)]
 pub struct QueueStackMap {
     is_stack: u8,
@@ -34,14 +34,14 @@ mod core_safe {
 //! must point to valid geometry and aligned buffers; queue calls hold the
 //! existing robust mutex. Frame inputs may be unaligned. No pointers persist.
 use core::{ptr, sync::atomic::{AtomicU64, Ordering, Ordering::*}};
-use crate::shm_atomic::{ShmView, ShmWords};
+use crate::shm_atomic::{ShmView, slice_ptr};
 const EMPTY: u32 = u32::MAX;
 pub(super) struct QueueStackMap<'a> {
     pub(super) is_stack: u8,
     pub(super) value_size: u32,
     pub(super) max_entries: u32,
     pub(super) data: ShmView,
-    pub(super) state: ShmWords<'a, AtomicU64>,
+    pub(super) state: &'a [AtomicU64],
 }
 impl QueueStackMap<'_> {
     fn state(&self) -> Option<&AtomicU64> { self.state.get(0) }
@@ -163,9 +163,9 @@ pub(super) struct StackTraceMap<'a> {
     pub(super) max_stack_entries: u32,
     pub(super) pool_size: u32,
     pub(super) stride: u32,
-    pub(super) buckets: ShmWords<'a, AtomicU64>,
-    pub(super) slots: ShmWords<'a, AtomicU64>,
-    pub(super) free_head: ShmWords<'a, AtomicU64>,
+    pub(super) buckets: &'a [AtomicU64],
+    pub(super) slots: &'a [AtomicU64],
+    pub(super) free_head: &'a [AtomicU64],
 }
 impl StackTraceMap<'_> {
     fn slot(&self, i: u32) -> usize { (i as usize).checked_mul(self.stride as usize).unwrap_or(usize::MAX) }
@@ -247,7 +247,7 @@ pub(super) fn bpftime_rs_stacktrace_lookup(h: &StackTraceMap, key: u32) -> *mut 
     let m = h;
     if key >= m.max_entries { return ptr::null_mut(); }
     let index = load(m.bucket(key), Acquire) as u32;
-    if index == EMPTY { ptr::null_mut() } else { m.slots.ptr(m.slot(index).saturating_add(1)).cast() }
+    if index == EMPTY { ptr::null_mut() } else { slice_ptr(m.slots, m.slot(index).saturating_add(1)).cast() }
 }
 pub(super) fn bpftime_rs_stacktrace_remove(h: &StackTraceMap, key: u32, out: Option<&mut [u8]>) -> i64 {
     let m = h;
@@ -314,7 +314,7 @@ pub unsafe extern "C" fn bpftime_rs_queue_stack_read(h: *mut QueueStackMap, valu
     let m = &*h;
     if m.value_size == 0 || m.max_entries == 0 { return -2; }
     let Some(data) = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n)) else { return -22; };
-    let Some(state) = ShmWords::new(m.state.cast(), 1) else { return -22; };
+    let Some(state) = atomic_slice(m.state.cast(), 1) else { return -22; };
     let view = core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state };
     let value = if value.is_null() { None } else { Some(core::slice::from_raw_parts_mut(value.cast::<u8>(), m.value_size as usize)) };
     core_safe::bpftime_rs_queue_stack_read(&view, value, pop)
@@ -411,7 +411,7 @@ impl QueueStackMap {
     unsafe fn view(&self) -> Option<core_safe::QueueStackMap<'_>> {
     let m = self;
     let data = ((m.max_entries as usize).checked_mul(m.value_size as usize)).and_then(|n| ShmView::new(m.data.cast(), n))?;
-    let state = ShmWords::new(m.state.cast(), 1)?;
+    let state = atomic_slice(m.state.cast(), 1)?;
     Some(core_safe::QueueStackMap { is_stack: m.is_stack, value_size: m.value_size, max_entries: m.max_entries, data, state })
     }
 }
@@ -427,9 +427,9 @@ impl BloomFilter {
 impl StackTraceMap {
     unsafe fn view(&self) -> Option<core_safe::StackTraceMap<'_>> {
     let m = self;
-    let buckets = ShmWords::new(m.buckets.cast(), m.max_entries as usize)?;
-    let slots = (m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| ShmWords::new(m.slots.cast(), n))?;
-    let free_head = ShmWords::new(m.free_head.cast(), 1)?;
+    let buckets = atomic_slice(m.buckets.cast(), m.max_entries as usize)?;
+    let slots = (m.pool_size as usize).checked_mul(m.stride as usize).and_then(|n| atomic_slice(m.slots.cast(), n))?;
+    let free_head = atomic_slice(m.free_head.cast(), 1)?;
     Some(core_safe::StackTraceMap { max_entries: m.max_entries, max_stack_entries: m.max_stack_entries, pool_size: m.pool_size, stride: m.stride, buckets, slots, free_head })
     }
 }
