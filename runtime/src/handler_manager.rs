@@ -50,9 +50,8 @@ pub extern "C" fn bpftime_rs_handler_table_find_free(table: *const u8, capacity:
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_mark_allocated(table: *mut u8, capacity: u32, fd: i32) -> i32 {
 	let Some(p) = slot_byte(table, capacity, fd) else { return -ENOSPC; };
-	unsafe {
-		if (*p).load(Ordering::Acquire) != 0 { return -EEXIST; }
-		(*p).store(1, Ordering::Release);
+	if unsafe { (*p).compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) }.is_err() {
+		return -EEXIST;
 	}
 	fd
 }
