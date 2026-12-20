@@ -19,3 +19,7 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
+
+[[test]]
+name = "frida_uprobe"
+path = "src/frida_uprobe.rs"

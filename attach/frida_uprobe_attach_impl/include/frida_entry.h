@@ -4,11 +4,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-enum { FRIDA_ENTER, FRIDA_LEAVE, FRIDA_OVERRIDE };
+enum { FRIDA_ENTER, FRIDA_LEAVE, FRIDA_OVERRIDE, FRIDA_REPLACE };
 typedef struct frida_entry frida_entry;
 typedef struct frida_link frida_link;
 struct frida_link {
@@ -28,15 +24,26 @@ typedef struct frida_manager {
 	frida_link *links[127];
 } frida_manager;
 
-const char *frida_error_name(int err);
+#pragma GCC visibility push(hidden)
+#ifdef __cplusplus
+extern "C" {
+using frida_helper = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+				  uint64_t) noexcept;
+void frida_helpers(void *,
+		   void (*)(void *, unsigned, const char *, frida_helper));
 void frida_init(frida_manager *, bool fuzzy);
 void frida_destroy(frida_manager *);
-size_t frida_backtrace(struct _GumBacktracer *, uint64_t *frames, size_t limit);
-int frida_prepare(frida_manager *, void *addr, frida_link *);
+void *frida_stack(struct _GumBacktracer *, const char *, size_t, void *,
+		  size_t);
+int frida_prepare(frida_manager *, void *, int, bool, frida_link *,
+		  void (*)(const char *));
 int frida_bind(frida_manager *, frida_link *, int id);
 int frida_detach_id(frida_manager *, int id);
 int frida_detach_address(frida_manager *, const void *addr);
-
-#ifdef __cplusplus
 }
+#else
+void frida_clear(frida_manager *);
+void frida_dispatch(frida_entry *, unsigned, bpftime_pt_regs *, frida_link **,
+		    uintptr_t *);
 #endif
+#pragma GCC visibility pop
