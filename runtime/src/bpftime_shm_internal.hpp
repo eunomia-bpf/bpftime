@@ -261,39 +261,17 @@ struct bpftime_async_tail_call_ring {
 template <std::size_t Capacity> struct atomic_pid_set {
 	static_assert(std::atomic<std::int32_t>::is_always_lock_free,
 		      "PID slots need lock-free atomics in shared memory");
+	static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t));
 	std::atomic<std::int32_t> slots[Capacity]{};
 
-	// Idempotent: returns true when pid is present after the call.
-	// A concurrent insert racing a remove of the same pid can occupy two
-	// slots transiently; remove() reclaims all matching slots, and the
-	// bookkeeping callers treat repeated iteration of one pid as harmless.
 	bool insert(int pid) noexcept
 	{
 		if (pid <= 0)
 			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		for (;;) {
-			std::size_t empty = Capacity;
-			for (std::size_t i = 0; i < Capacity; ++i) {
-				auto current = slots[i].load(
-					std::memory_order_acquire);
-				if (current == value)
-					return true;
-				if (empty == Capacity && current == 0)
-					empty = i;
-			}
-			if (empty == Capacity && !reclaim_dead_slots())
+		while (!bpftime_rs_pid_update(slots, Capacity, pid, true))
+			if (!reclaim_dead_slots())
 				return false;
-			if (empty == Capacity)
-				continue; // rescan for a reclaimed slot
-			auto expected = std::int32_t(0);
-			if (slots[empty].compare_exchange_strong(
-				    expected, value, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				return true;
-			// Lost the race for this slot; rescan for the
-			// duplicate and another empty slot.
-		}
+		return true;
 	}
 
 	// Runs only when no empty slot remains. Clears slots whose processes
@@ -322,26 +300,9 @@ template <std::size_t Capacity> struct atomic_pid_set {
 		return reclaimed;
 	}
 
-	// Clears every slot holding pid; returns true if one was cleared.
 	bool remove(int pid) noexcept
 	{
-		if (pid <= 0)
-			return false;
-		const auto value = static_cast<std::int32_t>(pid);
-		bool removed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			while (current == value) {
-				if (slot.compare_exchange_weak(
-					    current, 0,
-					    std::memory_order_acq_rel,
-					    std::memory_order_acquire)) {
-					removed = true;
-					break;
-				}
-			}
-		}
-		return removed;
+		return bpftime_rs_pid_update(slots, Capacity, pid, false);
 	}
 
 	template <typename Callback> void iterate(Callback &&callback) const
@@ -451,22 +412,13 @@ class bpftime_shm {
 	// Set the configuration object
 	void set_runtime_config(struct runtime_config &&config);
 
-		// Add a pid into alive agent set
-		bool add_pid_into_alive_agent_set(int pid);
-		// Remove a pid from alive agent set
-		bool remove_pid_from_alive_agent_set(int pid);
-		// Iterate over all pids from the alive agent set. Returns false when
-		// the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_agent_set(
-			std::function<void(int)> &&cb);
-		// Add a pid into alive syscall-server set
-		bool add_pid_into_alive_syscall_server_set(int pid);
-		// Remove a pid from alive syscall-server set
-		bool remove_pid_from_alive_syscall_server_set(int pid);
-		// Iterate over all pids from the alive syscall-server set. Returns
-		// false when the snapshot could not be read safely.
-		bool iterate_all_pids_in_alive_syscall_server_set(
-			std::function<void(int)> &&cb);
+	bool add_pid_into_alive_agent_set(int pid);
+	bool remove_pid_from_alive_agent_set(int pid);
+	bool iterate_all_pids_in_alive_agent_set(std::function<void(int)> &&cb);
+	bool add_pid_into_alive_syscall_server_set(int pid);
+	bool remove_pid_from_alive_syscall_server_set(int pid);
+	bool iterate_all_pids_in_alive_syscall_server_set(
+		std::function<void(int)> &&cb);
 
 	// Server-side: clear all existing handlers (maps/progs/links/events) and
 	// reset per-session bookkeeping stored in shm. This is used to allow
@@ -512,7 +464,10 @@ class bpftime_shm {
 					 vcpu);
 	}
 
-	const handler_variant &get_handler(int fd) const;
+	const handler_variant &get_handler(int fd) const
+	{
+		return manager->get_handler(fd);
+	}
 	uint64_t local_generation() const noexcept
 	{
 		return shm_generation;
@@ -525,6 +480,15 @@ class bpftime_shm {
 	const bpf_map_handler *try_get_map_handler(int fd) const;
 
     private:
+	template <typename T> const T *find_handler(int fd) const;
+	template <typename T> const T *live_handler(int fd) const;
+	void clear_map_slot(int slot);
+	const bpf_perf_event_handler *software_event(int fd) const;
+	int set_perf_event_enabled(int fd, bool enabled) const;
+	template <typename T> int install(int fd, auto &&...args);
+	int install_named_event(int fd, const char *name, size_t inline_cap,
+				auto... args);
+
 	// Returns the map handler when `fd` holds a map of `type`, otherwise
 	// nullptr. Backs the typed is_*_map_fd and try_get_*_impl accessors.
 	const bpf_map_handler *find_map_handler(int fd,
@@ -539,29 +503,22 @@ class bpftime_shm {
 	// Size the segment up front with BPFTIME_SHM_MEMORY_MB instead.
 	int report_shm_exhaustion(int fd);
 
-	// Calls f() to set a handler. Handler construction and map_init()
-	// allocate in the segment, so exhaustion surfaces here as
-	// std::bad_alloc; translate it to -ENOMEM instead
-	// of letting it escape to callers,
-	// including across the syscall-server / agent boundary.
-	template <typename F> int set_handler_or_enomem(int fd, F &&f)
-	{
-		try {
-			return f();
-		} catch (const std::bad_alloc &) {
-			return report_shm_exhaustion(fd);
-		}
-	}
-
 	// fd >= 0 uses the reserved slot; fd < 0 allocates one. Standalone
 	// creation is single-threaded, so -EEXIST is never retried.
 	template <typename Make> int install_new_handler(int fd, Make &&make)
 	{
+		if (!manager)
+			return -1;
 		const bool allocated = fd < 0;
 		if (allocated && (fd = allocate_unused_slot()) < 0)
 			return fd;
-		const int rc =
-			set_handler_or_enomem(fd, [&] { return make(fd); });
+		// Contain segment exhaustion during construction and map_init().
+		int rc;
+		try {
+			rc = make(fd);
+		} catch (const std::bad_alloc &) {
+			rc = report_shm_exhaustion(fd);
+		}
 		if (rc < 0 && allocated)
 			release_unused_slot(fd);
 		return rc;
@@ -580,8 +537,10 @@ public:
 
 	bool is_shared_perf_event_array_map_fd(int fd) const;
 	bool is_perf_event_handler_fd(int fd) const;
-	bool is_software_perf_event_handler_fd(int fd) const;
-
+	bool is_software_perf_event_handler_fd(int fd) const
+	{
+		return software_event(fd) != nullptr;
+	}
 
 	std::optional<ringbuf_map_impl *>
 	try_get_ringbuf_map_impl(int fd) const;
@@ -622,9 +581,6 @@ public:
 
 	long bpf_map_peek_elem(int fd, void *value, bool from_syscall) const;
 
-	// -1 when the name fits inline; otherwise a pool slot or negative errno.
-	int reserve_long_name(const char *name, std::size_t inline_cap);
-
 	// create an uprobe fd
 	int add_uprobe(int fd, int pid, const char *name, uint64_t offset,
 		       bool retprobe, size_t ref_ctr_off);
@@ -652,11 +608,8 @@ public:
 	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 			       std::optional<uint64_t> cookie = {});
 
-	// enable a perf event
-	int perf_event_enable(int fd) const;
-
-	// disable a perf event
-	int perf_event_disable(int fd) const;
+	int perf_event_enable(int fd) const { return set_perf_event_enabled(fd, true); }
+	int perf_event_disable(int fd) const { return set_perf_event_enabled(fd, false); }
 	software_perf_event_data *try_get_software_perf_data(int fd) const;
 	// remove a fake fd from the manager.
 	// The fake fd should be closed by the caller.
@@ -668,7 +621,7 @@ public:
 	// initialize the shared memory with a given name
 	bpftime_shm(const char *shm_name, shm_open_type type);
 
-	const handler_manager *get_manager() const;
+	const handler_manager *get_manager() const { return manager; }
 
 	std::optional<void *>
 	get_software_perf_event_raw_buffer(int fd, size_t buffer_sz,
