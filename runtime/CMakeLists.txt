@@ -65,7 +65,6 @@ set(sources
   src/ufunc.cpp
   src/bpf_helper.cpp
   src/kernel_user_map_fallbacks.cpp
-  src/platform_utils.cpp
 
   src/bpf_map/userspace/array_map.cpp
 )
@@ -175,6 +174,15 @@ target_link_libraries(${PROJECT_NAME}
 add_dependencies(${PROJECT_NAME} bpftime_runtime_rs)
 target_include_directories(${PROJECT_NAME} PUBLIC ${RUST_RS_GENERATED_DIR})
 target_link_libraries(${PROJECT_NAME} PUBLIC ${RUST_RS_ARCHIVE})
+# The Rust archive can introduce host-adapter references after the static
+# runtime archive was scanned. Pull their translation unit in on the first
+# scan, including for consumers that only call Rust map functions.
+if(APPLE)
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,_bpftime_host_tls")
+else()
+  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,bpftime_host_tls")
+endif()
+
 
 # Attach backends (trap/frida) sit behind base_attach_impl virtuals, so the
 # core links no concrete backend and sets no backend-availability macro.

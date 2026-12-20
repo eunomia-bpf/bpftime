@@ -175,3 +175,26 @@ pub extern "C" fn bpftime_rs_handler_table_reserve(table: *mut u8, capacity: u32
 pub extern "C" fn bpftime_rs_handler_table_publish(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_publish(table, capacity, fd) }
 #[no_mangle]
 pub extern "C" fn bpftime_rs_handler_table_clear(table: *mut u8, capacity: u32, fd: i32) { crate::shm::handler_manager::bpftime_rs_handler_table_clear(table, capacity, fd) }
+
+#[no_mangle]
+pub extern "C" fn bpftime_possible_cpus() -> i32 { crate::prog::platform::bpftime_possible_cpus() }
+#[no_mangle]
+pub extern "C" fn bpftime_get_current_cpu() -> i32 { crate::prog::platform::bpftime_get_current_cpu() }
+#[no_mangle]
+pub extern "C" fn my_sched_getcpu() -> i32 { crate::prog::platform::my_sched_getcpu() }
+#[no_mangle]
+pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 { crate::prog::platform::bpftime_get_perf_output_cpu() }
+#[no_mangle]
+pub extern "C" fn bpftime_vcpu_slot_count() -> i32 { crate::prog::platform::bpftime_vcpu_slot_count() }
+#[no_mangle]
+pub extern "C" fn bpftime_claim_or_get_async_slot() -> i32 { crate::prog::platform::bpftime_claim_or_get_async_slot() }
+#[no_mangle]
+pub extern "C" fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 { crate::prog::platform::bpftime_rs_async_tail_call_hit_slot(rule_idx) }
+#[no_mangle]
+pub extern "C" fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool { crate::prog::platform::bpftime_enter_bpf_exec(prefer_async_slot) }
+#[no_mangle]
+pub extern "C" fn bpftime_leave_bpf_exec() { crate::prog::platform::bpftime_leave_bpf_exec() }
+#[no_mangle]
+pub extern "C" fn bpftime_vcpu_override_enter(vcpu: i32, prev_cpu: *mut i32, prev_leased: *mut bool) { crate::prog::platform::bpftime_vcpu_override_enter(vcpu, prev_cpu, prev_leased) }
+#[no_mangle]
+pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) { crate::prog::platform::bpftime_vcpu_override_leave(prev_cpu, prev_leased) }
