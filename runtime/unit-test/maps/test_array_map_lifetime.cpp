@@ -55,4 +55,22 @@ TEST_CASE("Array port preserves validation results", "[array_lifetime][percpu]")
 	}
 	REQUIRE(bpftime_runtime_rs_array_elem_lookup_userspace(data, 1, 4,
 		2, 0, 0, &key) == nullptr);
+
+	// Link the old ABI as well as exercising the unified entry points above.
+	uint32_t pair[] = { 7, 8 };
+	REQUIRE(bpftime_runtime_rs_array_update(data, 4, 1, &key, &value, 0) == 0);
+	REQUIRE(bpftime_runtime_rs_array_lookup(data, 4, 1, &key) == data);
+	REQUIRE(bpftime_runtime_rs_percpu_update_userspace(data, 4, 1, 2, 2,
+		&key, pair, 0) == 0);
+	REQUIRE(bpftime_runtime_rs_percpu_update(data, 4, 1, 2, &key,
+		&value, 4, 0, 1) == 0);
+	REQUIRE(bpftime_runtime_rs_percpu_lookup(data, 4, 1, 2, &key, 1,
+		&err) == data + 4);
+	REQUIRE(bpftime_runtime_rs_percpu_lookup_bounded(data, 4, 1, 2, 1,
+		&key, 1) == nullptr);
+	int32_t slot = -1;
+	auto *word = bpftime_runtime_rs_i32_slot(&slot, 1, 0);
+	REQUIRE(word == &slot);
+	bpftime_runtime_rs_i32_store_release(word, 42);
+	REQUIRE(slot == 42);
 }

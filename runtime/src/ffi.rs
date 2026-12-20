@@ -41,6 +41,24 @@ pub struct StackTraceMap {
 #[no_mangle]
 extern "C" fn rust_eh_personality() {}
 
+// Transitional array ABI kept for existing C consumers.
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_array_lookup(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8) -> *mut u8 { array::bpftime_runtime_rs_array_lookup(data, value_size, max_entries, key) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_array_update(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8, value: *const u8, flags: u64) -> i64 { array::bpftime_runtime_rs_array_update(data, value_size, max_entries, key, value, flags) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_percpu_lookup(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, cpu: i32, err_out: *mut i32) -> *mut u8 { array::bpftime_runtime_rs_percpu_lookup(data, stride, max_entries, slot_count, key, cpu, err_out) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_percpu_lookup_bounded(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, cpu_limit: u32, key: *const u8, cpu: u32) -> *mut u8 { array::bpftime_runtime_rs_percpu_lookup_bounded(data, stride, max_entries, slot_count, cpu_limit, key, cpu) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_percpu_update(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, value: *const u8, value_size: usize, flags: u64, cpu: i32) -> i64 { array::bpftime_runtime_rs_percpu_update(data, stride, max_entries, slot_count, key, value, value_size, flags, cpu) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_percpu_update_userspace(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, ncpu: u32, key: *const u8, value: *const u8, flags: u64) -> i64 { array::bpftime_runtime_rs_percpu_update_userspace(data, stride, max_entries, slot_count, ncpu, key, value, flags) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_i32_slot(data: *mut u8, max_entries: u32, index: i64) -> *mut i32 { array::bpftime_runtime_rs_i32_slot(data, max_entries, index) }
+#[no_mangle]
+pub extern "C" fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) { array::bpftime_runtime_rs_i32_store_release(slot, value) }
+
 #[no_mangle]
 pub extern "C" fn bpftime_runtime_rs_array_next_key(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, next_key: *mut u8) -> i64 { array::bpftime_runtime_rs_array_next_key(data, kind, value_size, max_entries, ncpu, slot_count, key, next_key) }
 #[no_mangle]

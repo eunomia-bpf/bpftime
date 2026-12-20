@@ -54,28 +54,114 @@ unsafe fn read_key(key: *const u8) -> u32 { if key.is_null() { u32::MAX } else {
 fn update_flags_valid(flags: u64) -> bool { matches!(flags & 0xFFFF_FFFF, BPF_ANY | BPF_NOEXIST | BPF_EXIST) }
 /// Record the negative code when the caller requested one, then return null.
 unsafe fn fail(err_out: *mut i32, code: i32) -> *mut u8 { if !err_out.is_null() { err_out.write(code); } core::ptr::null_mut() }
-/// Release atomic store through a raw pointer so another process mapping the
-/// same segment sees the full value, not a torn cross-process write.
-unsafe fn i32_store_release(slot: *mut i32, value: i32) { if !slot.is_null() { (*slot.cast::<AtomicI32>()).store(value, Ordering::Release); } }
 // Userspace prog fds are encoded as negative values below INVALID_ENTRY (-1).
 const fn is_userspace_prog_fd_entry(v: i32) -> bool { v < INVALID_ENTRY }
 const fn decode_userspace_prog_fd(v: i32) -> i32 { -v - 2 }
 const fn encode_userspace_prog_fd(fd: i32) -> i32 { -fd - 2 }
 /// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
 fn stride(m: &ArrayMap) -> usize { (m.value_size as usize + 7) & !7 }
-/// Bounds-checked dense four-byte slot (PROG_ARRAY/PERF_EVENT invalid `-1`,
-/// ARRAY_OF_MAPS empty `0`).
-unsafe fn i32_slot(m: &ArrayMap, index: i64) -> *mut i32 { if m.data.is_null() || index < 0 || (index as u32) >= m.max_entries { return core::ptr::null_mut(); } checked_mul_add(index as usize, 4, 0).map_or(core::ptr::null_mut(), |off| m.data.add(off).cast::<i32>()) }
-/// Per-CPU slot offset `(index * slot_count + cpu) * stride`, or `None`.
-unsafe fn percpu_slot(m: &ArrayMap, index: u32, cpu: u32) -> Option<*mut u8> { let linear = checked_mul_add(index as usize, m.slot_count as usize, cpu as usize)?; Some(m.data.add(checked_mul_add(linear, stride(m), 0)?)) }
-/// Dense byte-array element pointer, or null when null/out of range/overflow.
-unsafe fn array_ptr(m: &ArrayMap, key: *const u8) -> *mut u8 { if m.data.is_null() { return core::ptr::null_mut(); } let index = read_key(key); if index >= m.max_entries { return core::ptr::null_mut(); } checked_mul_add(index as usize, m.value_size as usize, 0).map_or(core::ptr::null_mut(), |off| m.data.add(off)) }
-/// Validate a dense-array update and return the in-range key, or a negative errno.
-unsafe fn dense_index(m: &ArrayMap, key: *const u8, flags: u64) -> Result<u32, i64> {
-    if m.data.is_null() || key.is_null() || !update_flags_valid(flags) { return Err(-EINVAL); }
+unsafe fn dense_index(data: *const u8, key: *const u8, max_entries: u32, flags: u64) -> Result<u32, i64> {
+    if data.is_null() || key.is_null() || !update_flags_valid(flags) { return Err(-EINVAL); }
     let index = read_key(key);
-    if index < m.max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return Err(-EEXIST); }
-    if index >= m.max_entries { Err(-E2BIG) } else { Ok(index) }
+    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return Err(-EEXIST); }
+    if index >= max_entries { Err(-E2BIG) } else { Ok(index) }
+}
+unsafe fn percpu_slot(data: *mut u8, stride: usize, slot_count: u32, index: u32, cpu: u32) -> Option<*mut u8> { let linear = checked_mul_add(index as usize, slot_count as usize, cpu as usize)?; Some(data.add(checked_mul_add(linear, stride, 0)?)) }
+
+pub(crate) fn bpftime_runtime_rs_array_lookup(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8) -> *mut u8 {
+    if data.is_null() { return core::ptr::null_mut(); }
+    let index = unsafe { read_key(key) };
+    if index >= max_entries { return core::ptr::null_mut(); }
+    checked_mul_add(index as usize, value_size, 0).map_or(core::ptr::null_mut(), |off| unsafe { data.add(off) })
+}
+pub(crate) fn bpftime_runtime_rs_array_update(data: *mut u8, value_size: usize, max_entries: u32, key: *const u8, value: *const u8, flags: u64) -> i64 {
+    if value.is_null() { return -EINVAL; }
+    let index = match unsafe { dense_index(data, key, max_entries, flags) } {
+        Ok(i) => i,
+        Err(rc) => return rc,
+    };
+    let offset = match checked_mul_add(index as usize, value_size, 0) {
+        Some(v) => v,
+        None => return -E2BIG,
+    };
+    unsafe { core::ptr::copy_nonoverlapping(value, data.add(offset), value_size) };
+    0
+}
+pub(crate) fn bpftime_runtime_rs_percpu_lookup(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, cpu: i32, err_out: *mut i32) -> *mut u8 {
+    if key.is_null() { return unsafe { fail(err_out, -ENOENT as i32) }; }
+    if cpu < 0 || cpu as u32 >= slot_count { return unsafe { fail(err_out, -EINVAL as i32) }; }
+    let index = unsafe { read_key(key) };
+    if data.is_null() || index >= max_entries { return unsafe { fail(err_out, -ENOENT as i32) }; }
+    unsafe { percpu_slot(data, stride, slot_count, index, cpu as u32).unwrap_or_else(|| fail(err_out, -EINVAL as i32)) }
+}
+pub(crate) fn bpftime_runtime_rs_percpu_lookup_bounded(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, cpu_limit: u32, key: *const u8, cpu: u32) -> *mut u8 {
+    if data.is_null() || key.is_null() || cpu >= cpu_limit { return core::ptr::null_mut(); }
+    let index = unsafe { read_key(key) };
+    if index >= max_entries { return core::ptr::null_mut(); }
+    unsafe { percpu_slot(data, stride, slot_count, index, cpu) }.unwrap_or(core::ptr::null_mut())
+}
+pub(crate) fn bpftime_runtime_rs_percpu_update(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, key: *const u8, value: *const u8, value_size: usize, flags: u64, cpu: i32) -> i64 {
+    if !update_flags_valid(flags) {
+        return -EINVAL;
+    }
+    if key.is_null() {
+        return -ENOENT;
+    }
+    // Reject an out-of-range CPU before computing any offset, so a zero-CPU
+    // map cannot be written out of bounds.
+    if cpu < 0 || (cpu as u32) >= slot_count {
+        return -EINVAL;
+    }
+    if data.is_null() || value.is_null() {
+        return -EINVAL;
+    }
+    let index = unsafe { read_key(key) };
+    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST {
+        return -EEXIST;
+    }
+    if index >= max_entries {
+        return -E2BIG;
+    }
+    let slot = match unsafe { percpu_slot(data, stride, slot_count, index, cpu as u32) } {
+        Some(p) => p,
+        None => return -E2BIG,
+    };
+    unsafe { core::ptr::copy_nonoverlapping(value, slot, value_size) };
+    0
+}
+pub(crate) fn bpftime_runtime_rs_percpu_update_userspace(data: *mut u8, stride: usize, max_entries: u32, slot_count: u32, ncpu: u32, key: *const u8, value: *const u8, flags: u64) -> i64 {
+    if value.is_null() { return -EINVAL; }
+    let index = match unsafe { dense_index(data, key, max_entries, flags) } {
+        Ok(i) => i,
+        Err(rc) => return rc,
+    };
+    let slot = match unsafe { percpu_slot(data, stride, slot_count, index, 0) } {
+        Some(p) => p,
+        None => return -E2BIG,
+    };
+    // A userspace write replaces every possible-CPU slice of the element.
+    let copy_len = match checked_mul_add(ncpu as usize, stride, 0) {
+        Some(v) => v,
+        None => return -E2BIG,
+    };
+    unsafe { core::ptr::copy_nonoverlapping(value, slot, copy_len) };
+    0
+}
+pub(crate) fn bpftime_runtime_rs_i32_slot(data: *mut u8, max_entries: u32, index: i64) -> *mut i32 {
+    if data.is_null() || index < 0 || (index as u32) >= max_entries {
+        return core::ptr::null_mut();
+    }
+    let offset = match checked_mul_add(index as usize, 4, 0) {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+    unsafe { data.add(offset).cast::<i32>() }
+}
+pub(crate) fn bpftime_runtime_rs_i32_store_release(slot: *mut i32, value: i32) {
+    if slot.is_null() {
+        return;
+    }
+    unsafe { (*slot.cast::<AtomicI32>()).store(value, Ordering::Release) };
 }
 pub(crate) fn bpftime_runtime_rs_array_next_key(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, next_key: *mut u8) -> i64 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
@@ -90,29 +176,19 @@ pub(crate) fn bpftime_runtime_rs_array_next_key(data: *mut u8, kind: u32, value_
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_lookup(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, cpu: i32, fd_scratch: *mut i32, err_out: *mut i32, is_prog_fd: ProgFdValidate, syscall: Option<BpfSyscall>) -> *mut u8 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
-    if m.kind == 0 { return unsafe { array_ptr(m, key) }; } // PLAIN: common fast path
-    if m.kind == 1 {
-        // A zero-CPU map has an empty allocation; an out-of-range CPU reports
-        // -EINVAL rather than -ENOENT.
-        if key.is_null() { return unsafe { fail(err_out, -ENOENT as i32) }; }
-        if cpu < 0 || (cpu as u32) >= m.slot_count { return unsafe { fail(err_out, -EINVAL as i32) }; }
-        if m.data.is_null() || unsafe { read_key(key) } >= m.max_entries { return unsafe { fail(err_out, -ENOENT as i32) }; }
-        return match unsafe { percpu_slot(m, read_key(key), cpu as u32) } {
-            Some(slot) => slot,
-            None => unsafe { fail(err_out, -EINVAL as i32) },
-        };
-    }
+    if m.kind == 0 { return unsafe { bpftime_runtime_rs_array_lookup(m.data, m.value_size as usize, m.max_entries, key) }; } // PLAIN: common fast path
+    if m.kind == 1 { return bpftime_runtime_rs_percpu_lookup(m.data, stride(m), m.max_entries, m.slot_count, key, cpu, err_out); }
     // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
     if m.kind == 4 {
         let index = unsafe { read_key(key) };
         if index >= m.max_entries { return core::ptr::null_mut(); }
-        let slot = unsafe { i32_slot(m, index as i64) };
+        let slot = unsafe { bpftime_runtime_rs_i32_slot(m.data, m.max_entries, index as i64) };
         return if slot.is_null() { core::ptr::null_mut() } else { unsafe { (slot.read_unaligned() as isize as usize) as *mut u8 } };
     }
     // Four-byte fd/id slots: PERF_EVENT (2), PROG_ARRAY (3), MAP_OF_MAPS (4).
     let k = unsafe { key.cast::<i32>().read_unaligned() };
     if k < 0 || (k as u32) >= m.max_entries { return unsafe { fail(err_out, -EINVAL as i32) }; }
-    let slot = unsafe { i32_slot(m, k as i64) };
+    let slot = unsafe { bpftime_runtime_rs_i32_slot(m.data, m.max_entries, k as i64) };
     if slot.is_null() { return unsafe { fail(err_out, -EINVAL as i32) }; }
     if m.kind == 2 { return slot as *mut u8; }
     if m.kind == 3 {
@@ -139,29 +215,18 @@ pub(crate) fn bpftime_runtime_rs_array_elem_lookup(data: *mut u8, kind: u32, val
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_lookup_on_cpu(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, cpu: u32) -> *mut u8 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
-    // The explicit-CPU path bounds by the online CPU count (ncpu).
-    if m.data.is_null() || key.is_null() || cpu >= m.ncpu || unsafe { read_key(key) } >= m.max_entries { return core::ptr::null_mut(); }
-    match unsafe { percpu_slot(m, read_key(key), cpu) } {
-        Some(slot) => slot,
-        None => core::ptr::null_mut(),
-    }
+    bpftime_runtime_rs_percpu_lookup_bounded(m.data, stride(m), m.max_entries, m.slot_count, m.ncpu, key, cpu)
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_lookup_userspace(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8) -> *mut u8 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
     if key.is_null() || unsafe { read_key(key) } >= m.max_entries { return core::ptr::null_mut(); }
     if m.kind == 4 {
         // Inner map fds never resolve to 0/1/2, so 0 means empty.
-        let slot = unsafe { i32_slot(m, read_key(key) as i64) };
+        let slot = unsafe { bpftime_runtime_rs_i32_slot(m.data, m.max_entries, read_key(key) as i64) };
         return if slot.is_null() || unsafe { slot.read_unaligned() } == 0 { core::ptr::null_mut() } else { slot as *mut u8 };
     }
-    if m.kind != 1 { return unsafe { array_ptr(m, key) }; }
-    // PER_CPU: userspace reads the first possible-CPU slice (cpu = 0), bounded
-    // by the full slot count.
-    if m.data.is_null() || m.slot_count == 0 { return core::ptr::null_mut(); }
-    match unsafe { percpu_slot(m, read_key(key), 0) } {
-        Some(slot) => slot,
-        None => core::ptr::null_mut(),
-    }
+    if m.kind != 1 { return unsafe { bpftime_runtime_rs_array_lookup(m.data, m.value_size as usize, m.max_entries, key) }; }
+    bpftime_runtime_rs_percpu_lookup_bounded(m.data, stride(m), m.max_entries, m.slot_count, m.slot_count, key, 0)
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_update(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, value: *const u8, flags: u64, cpu: i32, is_prog_fd: ProgFdValidate, notify: ProgArrayNotify, syscall: Option<BpfSyscall>) -> i64 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
@@ -171,14 +236,14 @@ pub(crate) fn bpftime_runtime_rs_array_elem_update(data: *mut u8, kind: u32, val
         if k < 0 || (k as u32) >= m.max_entries { return -EINVAL; }
     }
     if m.kind == 2 {
-        unsafe { i32_store_release(i32_slot(m, k as i64), value.cast::<i32>().read_unaligned()) };
+        unsafe { bpftime_runtime_rs_i32_store_release(bpftime_runtime_rs_i32_slot(m.data, m.max_entries, k as i64), value.cast::<i32>().read_unaligned()) };
         return 0;
     }
     if m.kind == 3 {
         let v = unsafe { value.cast::<i32>().read_unaligned() };
-        let slot = unsafe { i32_slot(m, k as i64) };
+        let slot = unsafe { bpftime_runtime_rs_i32_slot(m.data, m.max_entries, k as i64) };
         if unsafe { is_prog_fd(v) } != 0 {
-            unsafe { i32_store_release(slot, encode_userspace_prog_fd(v)) };
+            unsafe { bpftime_runtime_rs_i32_store_release(slot, encode_userspace_prog_fd(v)) };
             unsafe { notify() };
             return 0;
         }
@@ -188,70 +253,29 @@ pub(crate) fn bpftime_runtime_rs_array_elem_update(data: *mut u8, kind: u32, val
             let mut info = [0u8; 16];
             let err = unsafe { bpf_obj_get_info_by_fd(v, info.as_mut_ptr(), info.len() as u32, syscall) };
             if err < 0 { return err; }
-            unsafe { i32_store_release(slot, info.as_ptr().add(4).cast::<u32>().read_unaligned() as i32) };
+            unsafe { bpftime_runtime_rs_i32_store_release(slot, info.as_ptr().add(4).cast::<u32>().read_unaligned() as i32) };
             unsafe { notify() };
             return 0;
         }
         #[cfg(not(target_os = "linux"))]
         return -EBADF;
     }
-    if m.kind == 1 {
-        if !update_flags_valid(flags) { return -EINVAL; }
-        if key.is_null() { return -ENOENT; }
-        // Reject an out-of-range CPU before any offset math so a zero-CPU map
-        // never gets an out-of-bounds write.
-        if cpu < 0 || (cpu as u32) >= m.slot_count { return -EINVAL; }
-        if m.data.is_null() || value.is_null() { return -EINVAL; }
-        let index = unsafe { read_key(key) };
-        if index < m.max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST { return -EEXIST; }
-        if index >= m.max_entries { return -E2BIG; }
-        let slot = match unsafe { percpu_slot(m, index, cpu as u32) } {
-            Some(p) => p,
-            None => return -E2BIG,
-        };
-        unsafe { core::ptr::copy_nonoverlapping(value, slot, m.value_size as usize) };
-        return 0;
-    }
+    if m.kind == 1 { return bpftime_runtime_rs_percpu_update(m.data, stride(m), m.max_entries, m.slot_count, key, value, m.value_size as usize, flags, cpu); }
     // PLAIN / MAP_OF_MAPS dense byte array. Kernel map-in-map accepts BPF_ANY
     // only, so a non-zero flag is rejected before the copy for kind 4.
     if m.kind == 4 && flags != 0 { return -EINVAL; }
-    if value.is_null() { return -EINVAL; }
-    let index = match unsafe { dense_index(m, key, flags) } {
-        Ok(i) => i,
-        Err(rc) => return rc,
-    };
-    let off = match checked_mul_add(index as usize, m.value_size as usize, 0) {
-        Some(v) => v,
-        None => return -E2BIG,
-    };
-    unsafe { core::ptr::copy_nonoverlapping(value, m.data.add(off), m.value_size as usize) };
-    0
+    bpftime_runtime_rs_array_update(m.data, m.value_size as usize, m.max_entries, key, value, flags)
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_update_userspace(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, value: *const u8, flags: u64) -> i64 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
-    if value.is_null() { return -EINVAL; }
-    // A userspace write replaces every possible-CPU slice of the element.
-    let index = match unsafe { dense_index(m, key, flags) } {
-        Ok(i) => i,
-        Err(rc) => return rc,
-    };
-    let slot = match unsafe { percpu_slot(m, index, 0) } {
-        Some(p) => p,
-        None => return -E2BIG,
-    };
-    let len = match checked_mul_add(m.ncpu as usize, stride(m), 0) {
-        Some(v) => v,
-        None => return -E2BIG,
-    };
-    unsafe { core::ptr::copy_nonoverlapping(value, slot, len) };
-    0
+    bpftime_runtime_rs_percpu_update_userspace(m.data, stride(m), m.max_entries, m.slot_count, m.ncpu, key, value, flags)
 }
 pub(crate) fn bpftime_runtime_rs_array_elem_delete(data: *mut u8, kind: u32, value_size: u32, max_entries: u32, ncpu: u32, slot_count: u32, key: *const u8, notify: ProgArrayNotify) -> i64 {
     let m = &ArrayMap { data, kind, value_size, max_entries, ncpu, slot_count };
     let k = unsafe { key.cast::<i32>().read_unaligned() };
     if k < 0 || (k as u32) >= m.max_entries { return -EINVAL; }
     if m.kind == 2 || m.kind == 3 {
-        unsafe { i32_store_release(i32_slot(m, k as i64), INVALID_ENTRY) };
+        unsafe { bpftime_runtime_rs_i32_store_release(bpftime_runtime_rs_i32_slot(m.data, m.max_entries, k as i64), INVALID_ENTRY) };
         if m.kind == 3 { unsafe { notify() }; }
         return 0;
     }
