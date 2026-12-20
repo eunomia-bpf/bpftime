@@ -1,11 +1,56 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "bpftime_agent_ipc.h"
 #include <dlfcn.h>
+#include <stdbool.h>
+#include <string.h>
+
+extern void install_agent_bootstrap_logger(void);
+extern void start_agent(const char *, int *);
+extern void apply_cuda_override(const char *, const char *, size_t);
+typedef void (*control_fn)(const char *);
+extern void bpftime_agent_control(const char *);
+
+// The text transformer also sets this flag when loading an injected copy.
+bool injected_with_frida = true;
+
+void bpftime_agent_main(const char *data, int *stay_resident)
+{
+	injected_with_frida = true;
+	start_agent(data, stay_resident);
+}
+
+#ifdef __linux__
 #include <limits.h>
 #include <link.h>
-#include <string.h>
 #include <unistd.h>
+
+extern bool should_skip_agent_process(const char *argv0);
+extern void start_preload(void);
+extern void quiesce_agent_for_process_exit(void);
+typedef int (*main_fn)(int, char **, char **);
+static main_fn original_main;
+
+int bpftime_hooked_main(int argc, char **argv, char **envp)
+{
+	start_preload();
+	int rc = original_main(argc, argv, envp);
+	quiesce_agent_for_process_exit();
+	return rc;
+}
+
+int __libc_start_main(main_fn main, int argc, char **argv, main_fn init,
+		      void (*fini)(void), void (*rtld_fini)(void),
+		      void *stack_end)
+{
+	original_main = main;
+	__typeof__(&__libc_start_main) orig =
+		dlsym(RTLD_NEXT, "__libc_start_main");
+	if (!should_skip_agent_process(argc > 0 && argv ? argv[0] : NULL))
+		main = bpftime_hooked_main;
+	return orig(main, argc, argv, init, fini, rtld_fini, stack_end);
+}
 
 typedef void *(*dlopen_fn)(const char *, int);
 
@@ -65,8 +110,6 @@ void *dlopen_as_caller(const char *name, int flags, const void *caller)
 	return open_by_name(open_dso, name, flags, caller);
 }
 
-typedef void (*control_fn)(const char *);
-extern void bpftime_agent_control(const char *);
 struct control_search {
 	const char *self;
 	control_fn found;
@@ -85,12 +128,68 @@ static int visit_module(struct dl_phdr_info *info, size_t size, void *data)
 	dlclose(h);
 	return ctx->found && ctx->found != bpftime_agent_control;
 }
+#endif
 
-control_fn find_local_control(void)
+// Injection via anonymous fd paths may load more than one copy. Look for
+// the resident one in local modules too when RTLD_NEXT cannot see it.
+__attribute__((visibility("hidden"))) bool
+delegate_to_resident(const char *data)
 {
-	Dl_info self;
-	struct control_search ctx = { 0 };
-	if (dladdr((void *)bpftime_agent_control, &self))
-		ctx.self = self.dli_fname;
-	return dl_iterate_phdr(visit_module, &ctx) ? ctx.found : NULL;
+#ifdef __linux__
+	// Refresh a resident copy before setting up a logger or attach state.
+	if (forward_refresh(data))
+		return true;
+#endif
+	install_agent_bootstrap_logger();
+	control_fn control = dlsym(RTLD_NEXT, "bpftime_agent_control");
+#ifdef __linux__
+	if (!control || control == bpftime_agent_control) {
+		Dl_info self;
+		struct control_search ctx = { 0 };
+		if (dladdr((void *)bpftime_agent_control, &self))
+			ctx.self = self.dli_fname;
+		dl_iterate_phdr(visit_module, &ctx);
+		control = ctx.found;
+	}
+#endif
+	if (!control || control == bpftime_agent_control)
+		return false;
+	control(data);
+	return true;
+}
+
+static bool token_is(const char *start, size_t len, const char *word)
+{
+	return len == strlen(word) && !memcmp(start, word, len);
+}
+
+// Scan without changing the injected string. The first force_reinit wins.
+// Only apply CUDA overrides after acquiring the session.
+__attribute__((visibility("hidden"))) bool
+parse_injected_args(const char *data, bool apply_overrides)
+{
+	const char *sep = "; \t";
+	while (data && *data) {
+		const char *key = data + strspn(data, sep);
+		data = key + strcspn(key, sep);
+		const char *eq = memchr(key, '=', data - key);
+		if (!eq)
+			continue;
+		const char *value = eq + 1;
+		size_t n = eq - key, len = data - value;
+		if (apply_overrides) {
+			if (token_is(key, n, "cuda_late_ptx_dir"))
+				apply_cuda_override("BPFTIME_CUDA_LATE_PTX_DIR",
+						    value, len);
+			else if (token_is(key, n, "cuda_disable_cuobjdump"))
+				apply_cuda_override(
+					"BPFTIME_CUDA_DISABLE_CUOBJDUMP", value,
+					len);
+		} else if (token_is(key, n, "force_reinit")) {
+			return token_is(value, len, "1") ||
+			       token_is(value, len, "true") ||
+			       token_is(value, len, "yes");
+		}
+	}
+	return false;
 }

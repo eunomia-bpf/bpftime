@@ -11,7 +11,7 @@
 #endif
 #include "process_filter.h"
 
-#include "spdlog/common.h"
+#include "bpftime_agent_ipc.h"
 #include "bpftime_config.hpp"
 #include "bpftime_logger.hpp"
 #include <atomic>
@@ -23,21 +23,8 @@
 #include <new>
 #include <string_view>
 #include <unistd.h>
-#if BPFTIME_HAVE_FRIDA_ATTACH
-#include <frida-gum.h>
-#else
-typedef char gchar;
-typedef int gboolean;
-#define TRUE 1
-#define FALSE 0
-#endif
 #include <cstdint>
 #include <dlfcn.h>
-#ifdef __linux__
-#include <fcntl.h>
-#include <sys/mman.h>
-#include "bpftime_agent_ipc.h"
-#endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -57,17 +44,19 @@ typedef int gboolean;
 
 using namespace bpftime;
 using namespace bpftime::attach;
-using main_func_t = int (*)(int, char **, char **);
+
+#define AGENT_LOCAL extern "C" __attribute__((visibility("hidden")))
+extern "C" bool injected_with_frida;
+extern "C" bool parse_injected_args(const char *, bool);
+extern "C" bool delegate_to_resident(const char *);
 
 // Read the startup snapshot without changing the environment for children.
-static bool should_skip_agent_process(const char *argv0 = nullptr) noexcept
+AGENT_LOCAL bool should_skip_agent_process(const char *argv0 = nullptr) noexcept
 {
 	const auto &cfg = get_agent_bootstrap_config();
 	return cfg.invalid_process_filter ||
 	       skip_current_process(cfg.deny_process, cfg.allow_process, argv0);
 }
-
-static main_func_t orig_main_func = nullptr;
 
 enum agent_init_state {
 	AGENT_UNINITIALIZED,
@@ -91,12 +80,6 @@ struct agent_loader_scope {
 	}
 };
 
-// Whether this injected process was operated through frida?
-// Defaults to true. If __libc_start_main was called, it should be set to false;
-// Besides, if agent was loaded by text-transformer, this variable will be set
-// by text-transformer
-bool injected_with_frida = true;
-
 // A ready context lives until process exit. Only failed startup destroys it.
 alignas(bpf_attach_ctx) static unsigned char ctx_storage[sizeof(bpf_attach_ctx)];
 static std::atomic<bpf_attach_ctx *> global_ctx{ nullptr };
@@ -111,14 +94,13 @@ enum class session_op { refresh, detach, late_attach };
 enum { session_busy = 1, session_exception };
 static int update_session(session_op op, const char *data = nullptr) noexcept;
 
-static void install_agent_bootstrap_logger() noexcept
+AGENT_LOCAL void install_agent_bootstrap_logger() noexcept
 {
-	if (initialized.load() == AGENT_UNINITIALIZED) {
-		const auto &config = get_agent_bootstrap_config();
-		bpftime_set_logger(config.has_log_output ?
-					   config.log_output :
-					   DEFAULT_LOGGER_OUTPUT_PATH);
-	}
+	if (initialized.load() != AGENT_UNINITIALIZED)
+		return;
+	const auto &cfg = get_agent_bootstrap_config();
+	bpftime_set_logger(cfg.has_log_output ? cfg.log_output :
+						DEFAULT_LOGGER_OUTPUT_PATH);
 }
 
 static void reset_syscall_trace_global() noexcept
@@ -133,32 +115,14 @@ static void reset_syscall_trace_global() noexcept
 #endif
 }
 
-static void request_refresh(const char *data);
-
-extern "C" __attribute__((visibility("default"))) void
-bpftime_agent_control(const gchar *data)
-{
-	injected_with_frida = true;
-	// External control entrypoint used to avoid loading multiple agent
-	// copies into the same target process (Frida typically loads via
-	// /proc/self/fd/*).
-	install_agent_bootstrap_logger();
-	request_refresh(data);
-}
-
-static bool token_is(const char *start, size_t len, const char *word)
-{
-	return len == strlen(word) && !memcmp(start, word, len);
-}
-
 #ifdef __linux__
-extern "C" decltype(&bpftime_agent_control) find_local_control();
 static std::atomic<bool> ipc_pending{ false };
 
 // Parse: "refresh <k=v;...>" or "detach" or "status".
 extern "C" const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 {
-	if (token_is(req, len, "status")) {
+	std::string_view command(req, len);
+	if (command == "status") {
 		auto epoch = shm_holder.global_shared_memory.read_epoch_seq();
 		if (epoch == BPFTIME_EPOCH_SEQ_MISSING)
 			return "epoch_seq=missing\n";
@@ -166,8 +130,8 @@ extern "C" const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 			 (unsigned long long)epoch);
 		return buf;
 	}
-	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
-	if (!refresh && !token_is(req, len, "detach"))
+	bool refresh = command.starts_with(refresh_prefix);
+	if (!refresh && command != "detach")
 		return "unknown\n";
 	// Give the single IPC worker priority over repeated dlopen scans.
 	// Only this worker retries, within the existing socket timeout.
@@ -211,6 +175,14 @@ static void request_refresh(const char *data)
 #endif
 }
 
+extern "C" __attribute__((visibility("default"))) void
+bpftime_agent_control(const char *data)
+{
+	injected_with_frida = true;
+	install_agent_bootstrap_logger();
+	request_refresh(data);
+}
+
 static int perform_detach(bpf_attach_ctx &ctx)
 {
 	agent_init_pid.store(0, std::memory_order_release);
@@ -235,8 +207,12 @@ static int perform_detach(bpf_attach_ctx &ctx)
 	return detach_err < 0 ? detach_err : 0;
 }
 
-static void stop_syscall_dispatch_at_exit() noexcept
+AGENT_LOCAL void quiesce_agent_for_process_exit() noexcept
 {
+	if (initialized.exchange(AGENT_EXITING) == AGENT_EXITING)
+		return;
+	bpftime::attach::process_attach_callbacks_suppressed.store(
+		true, std::memory_order_release);
 #if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
 	// dispatch_process_exit() is noexcept (callbacks catch internally).
 	auto *impl = bpftime::attach::global_syscall_trace_attach_impl.load(
@@ -249,15 +225,6 @@ static void stop_syscall_dispatch_at_exit() noexcept
 	// destructors run so their map helpers cannot access an unmapped
 	// manager.
 	reset_syscall_trace_global();
-}
-
-static void quiesce_agent_for_process_exit() noexcept
-{
-	if (initialized.exchange(AGENT_EXITING) == AGENT_EXITING)
-		return;
-	bpftime::attach::process_attach_callbacks_suppressed.store(
-		true, std::memory_order_release);
-	stop_syscall_dispatch_at_exit();
 	if (try_get_global_attach_ctx() &&
 	    bpftime_global_shm_is_initialized()) {
 		shm_holder.global_shared_memory.remove_pid_from_alive_agent_set(
@@ -267,72 +234,15 @@ static void quiesce_agent_for_process_exit() noexcept
 
 syscall_hooker_func_t orig_hooker;
 
-static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident);
-
-#ifdef __linux__
-extern "C" int bpftime_hooked_main(int argc, char **argv, char **envp)
+AGENT_LOCAL void apply_cuda_override(const char *name, const char *value,
+				     size_t len)
 {
-	int stay_resident = 0;
-	injected_with_frida = false;
-	bpftime_agent_main_impl("", &stay_resident);
-	if (atexit(quiesce_agent_for_process_exit) != 0)
-		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
-	int rc = orig_main_func(argc, argv, envp);
-	quiesce_agent_for_process_exit();
-	return rc;
-}
-
-extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
-				 char **argv,
-				 int (*init)(int, char **, char **),
-				 void (*fini)(void), void (*rtld_fini)(void),
-				 void *stack_end)
-{
-	orig_main_func = main;
-	using this_func_t = decltype(&__libc_start_main);
-	this_func_t orig = (this_func_t)dlsym(RTLD_NEXT, "__libc_start_main");
-	if (should_skip_agent_process(argc > 0 && argv ? argv[0] : nullptr))
-		return orig(main, argc, argv, init, fini, rtld_fini, stack_end);
-	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
-		    stack_end);
-}
-#endif
-// Visit k=v pairs in order without modifying the injected string. The first
-// force_reinit wins. Only apply CUDA overrides after acquiring the session.
-static bool parse_injected_args(const char *data, bool apply_overrides)
-{
-	const char *separators = "; \t";
-	while (data && *data) {
-		const char *key = data + strspn(data, separators);
-		data = key + strcspn(key, separators);
-		const char *value = (const char *)memchr(key, '=', data - key);
-		if (!value)
-			continue;
-		size_t key_len = value - key;
-		++value;
-		size_t len = data - value;
-		if (!apply_overrides) {
-			if (token_is(key, key_len, "force_reinit"))
-				return token_is(value, len, "1") ||
-				       token_is(value, len, "true") ||
-				       token_is(value, len, "yes");
-			continue;
-		}
-		const char *env;
-		if (token_is(key, key_len, "cuda_late_ptx_dir"))
-			env = "BPFTIME_CUDA_LATE_PTX_DIR";
-		else if (token_is(key, key_len, "cuda_disable_cuobjdump"))
-			env = "BPFTIME_CUDA_DISABLE_CUOBJDUMP";
-		else
-			continue;
-		char buf[4096];
-		if (len < sizeof(buf)) {
-			memcpy(buf, value, len);
-			buf[len] = '\0';
-			setenv(env, buf, 1);
-		}
+	char buf[4096];
+	if (len < sizeof(buf)) {
+		memcpy(buf, value, len);
+		buf[len] = '\0';
+		setenv(name, buf, 1);
 	}
-	return false;
 }
 
 static void report_attach(int failed_handlers)
@@ -446,24 +356,14 @@ make_attach_private_data(const std::string_view &sv, int &err)
 	return priv_data;
 }
 
-static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
+AGENT_LOCAL void start_agent(const char *data, int *stay_resident)
 {
-	const pid_t current_init_pid =
-		agent_init_pid.load(std::memory_order_acquire);
-	if ((current_init_pid && getpid() != current_init_pid) ||
-	    should_skip_agent_process()) {
-		*stay_resident = FALSE;
+	const pid_t pid = agent_init_pid.load(std::memory_order_acquire);
+	if ((pid && getpid() != pid) || should_skip_agent_process()) {
+		*stay_resident = 0;
 		return;
 	}
 	agent_loader_scope loader_scope;
-#ifdef __linux__
-	// Refresh a resident copy before setting up a logger or attach state.
-	if (forward_refresh(data)) {
-		*stay_resident = FALSE;
-		return;
-	}
-#endif
-	install_agent_bootstrap_logger();
 	bool recorded_alive_pid = false;
 	bool claimed_initialization = false;
 	auto init_fail = [&]() noexcept {
@@ -482,18 +382,8 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 	// Temporary outer boundary until SHM open and attach backends stop
 	// throwing.
 	try {
-		// If another copy of the agent is already present in this
-		// process (Frida commonly loads via anonymous fd paths),
-		// delegate to it instead of initializing a new copy.
-		auto existing = (decltype(&bpftime_agent_control))dlsym(
-			RTLD_NEXT, "bpftime_agent_control");
-#ifdef __linux__
-		if (!existing || existing == bpftime_agent_control)
-			existing = find_local_control();
-#endif
-		if (existing && existing != bpftime_agent_control) {
-			existing(data);
-			*stay_resident = FALSE;
+		if (delegate_to_resident(data)) {
+			*stay_resident = 0;
 			return;
 		}
 
@@ -502,10 +392,10 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 							 AGENT_INITIALIZING)) {
 			if (expected != AGENT_READY &&
 			    expected != AGENT_UPDATING)
-				*stay_resident = FALSE;
+				*stay_resident = 0;
 			else if (parse_injected_args(data, false)) {
 				request_refresh(data);
-				*stay_resident = TRUE;
+				*stay_resident = 1;
 			} else
 				start_agent_ipc_server_once();
 			return;
@@ -529,13 +419,12 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
-		const char *shm_logger =
-			runtime_config.get_logger_output_path();
+		const char *sink = runtime_config.get_logger_output_path();
 		const auto &config = get_agent_bootstrap_config();
-		if (strcmp(shm_logger, "console") || injected_with_frida ||
+		if (strcmp(sink, "console") || injected_with_frida ||
 		    (config.has_log_output &&
 		     !strcmp(config.log_output, "console")))
-			bpftime_set_logger(shm_logger);
+			bpftime_set_logger(sink);
 		parse_injected_args(data, true);
 		auto &ctx = *new (ctx_storage) bpf_attach_ctx;
 		global_ctx.store(&ctx, std::memory_order_release);
@@ -618,15 +507,9 @@ static void bpftime_agent_main_impl(const gchar *data, gboolean *stay_resident)
 	// Keep the library resident once its callbacks are published.
 	start_agent_ipc_server_once();
 	atexit(quiesce_agent_for_process_exit);
-	*stay_resident = TRUE;
+	*stay_resident = 1;
 	setenv("BPFTIME_USED", "1", 0);
 	initialized.store(AGENT_READY);
-}
-
-extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
-{
-	injected_with_frida = true;
-	bpftime_agent_main_impl(data, stay_resident);
 }
 
 #ifdef BPFTIME_ENABLE_ROCM_ATTACH
@@ -636,8 +519,8 @@ static bool initialize_rocm_agent() noexcept
 	// This path shares normal agent initialization, but must not initialize
 	// HIP/HSA or replace host signal handlers during SDK registration.
 	if (initialized.load() == AGENT_UNINITIALIZED) {
-		gboolean resident = FALSE;
-		bpftime_agent_main_impl("", &resident);
+		int resident = 0;
+		start_agent("", &resident);
 	}
 	auto state = initialized.load();
 	return state == AGENT_READY || state == AGENT_UPDATING;
@@ -667,17 +550,23 @@ rocprofiler_configure(uint32_t version, const char *, uint32_t,
 #ifdef __APPLE__
 // Darwin has no __libc_start_main. Keep dyld startup inert without a session.
 __attribute__((constructor)) static void bpftime_darwin_agent_entry() noexcept
+#else
+AGENT_LOCAL void start_preload() noexcept
+#endif
 {
+#ifdef __APPLE__
 	if (should_skip_agent_process() ||
 	    !managed_shared_memory::exists(get_global_shm_name()))
 		return;
-	int stay_resident = 0;
-	injected_with_frida = false;
-	// On success bpftime_agent_main_impl() registers the single
-	// quiesce_agent_for_process_exit() atexit callback.
-	bpftime_agent_main_impl("", &stay_resident);
-}
 #endif
+	injected_with_frida = false;
+	int resident = 0;
+	start_agent("", &resident);
+#ifdef __linux__
+	if (atexit(quiesce_agent_for_process_exit) != 0)
+		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
+#endif
+}
 
 #ifdef __linux__
 extern "C" void *dlopen_as_caller(const char *, int, const void *);
@@ -724,17 +613,15 @@ extern "C" int64_t syscall_callback(int64_t sys_nr, int64_t arg1, int64_t arg2,
 extern "C" void
 _bpftime__setup_syscall_trace_callback(syscall_hooker_func_t *hooker)
 {
-	if (hooker == nullptr)
-		return;
 	// Text-transformer entrypoint: a rejected process keeps its original
 	// hook and must not log either, since the bootstrap logger never ran.
-	if (should_skip_agent_process())
+	if (!hooker || should_skip_agent_process())
 		return;
 	orig_hooker = *hooker;
 	*hooker = &syscall_callback;
-	gboolean val = FALSE;
-	// bpftime_agent_main_impl() fails open internally and never throws.
-	bpftime_agent_main_impl("", &val);
+	int val = 0;
+	// start_agent() fails open internally and never throws.
+	start_agent("", &val);
 	SPDLOG_INFO("Agent syscall trace setup exiting..");
 }
 #endif
