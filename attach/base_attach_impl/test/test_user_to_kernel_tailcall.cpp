@@ -12,6 +12,7 @@
 #include <bpf_map/userspace/array_map.hpp>
 #include <unit-test/common_def.hpp>
 #include <cerrno>
+#include <cstdlib>
 #include <unistd.h>
 #include "bpftime_shm_internal.hpp"
 using namespace bpftime;
@@ -21,7 +22,8 @@ static const test_shm_name SHM_NAME(
 static const int PROG_ARRAY_MAP_FD = 1001;
 TEST_CASE("Test tail calling from userspace to kernel")
 {
-	int err;
+	const bool require_kernel_bpf =
+		std::getenv("BPFTIME_CI_REQUIRE_KERNEL_TAILCALL") != nullptr;
 	// Create a kernel map
 	LIBBPF_OPTS(bpf_map_create_opts, map_create_opts);
 	int map_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "simple_map", 4, 4, 1024,
@@ -30,8 +32,8 @@ TEST_CASE("Test tail calling from userspace to kernel")
 	SPDLOG_INFO("Map create err = {}", map_errno);
 	// Without CAP_BPF (or with kernel BPF unavailable) this case cannot
 	// run; skip instead of failing so unprivileged runners stay green.
-	if (map_fd < 0 && (map_errno == EPERM || map_errno == EACCES ||
-			   map_errno == ENOSYS))
+	if (map_fd < 0 && !require_kernel_bpf &&
+	    (map_errno == EPERM || map_errno == EACCES || map_errno == ENOSYS))
 		SKIP("kernel BPF unavailable: bpf_map_create errno " << map_errno);
 	REQUIRE(map_fd >= 0);
 	SPDLOG_INFO("Created kernel map fd {}", map_fd);
@@ -72,7 +74,7 @@ TEST_CASE("Test tail calling from userspace to kernel")
 	if (prog_fd < 0) {
 		int load_errno = errno;
 		SPDLOG_ERROR("Unable to load: \n{}", log_buf);
-		if (load_errno == EPERM) {
+		if (load_errno == EPERM && !require_kernel_bpf) {
 			close(map_fd);
 			SKIP("kernel BPF program load not permitted: errno "
 			     << load_errno);
