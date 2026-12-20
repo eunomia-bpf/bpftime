@@ -12,6 +12,8 @@
 #include "handler/prog_handler.hpp"
 #include <string>
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -151,67 +153,101 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 	return 0;
 }
 
-int bpf_attach_ctx::attach_uninstantiated_handlers(const runtime_config &config)
+void bpf_attach_ctx::record_pending_uprobe(
+	int id, int target_id, const bpf_link_handler &link,
+	const handler_manager *manager)
 {
-	std::unique_lock<std::mutex> lock(ctx_mutex, std::try_to_lock);
-	const handler_manager *manager =
-		lock.owns_lock() ?
-			shm_holder.global_shared_memory.get_manager() :
-			nullptr;
-	if (!manager)
-		return 0;
-	auto epoch_ok = [&]() noexcept {
-		const std::uint64_t s =
-			shm_holder.global_shared_memory.read_epoch_seq();
-		return s == BPFTIME_EPOCH_SEQ_MISSING ||
-		       s == last_epoch_seq_seen;
+	const auto *ph = std::get_if<bpf_perf_event_handler>(
+		&manager->get_handler(target_id));
+	const auto *u = ph ?
+		std::get_if<uprobe_perf_event_data>(&ph->data) :
+		nullptr;
+	if (u == nullptr || !attach_impls.contains((int)ph->type))
+		return;
+	const std::size_t recorded =
+		pending_uprobe_count.load(std::memory_order_acquire);
+	// Append without interning; a full table/pool or overlong path fails open.
+	const char *src = u->_module_name;
+	const std::size_t len = std::strlen(src);
+	if (recorded >= max_pending_uprobes ||
+	    len >= pending_module_name_max ||
+	    len + 1 > pending_module_paths_capacity -
+			     pending_module_paths_len) {
+		SPDLOG_WARN(
+			"bpftime: pending uprobe link {} skipped (table/pool full or path too long)",
+			id);
+		return;
+	}
+	const uint32_t name_off =
+		static_cast<uint32_t>(pending_module_paths_len);
+	std::memcpy(pending_module_paths + pending_module_paths_len, src,
+		    len + 1);
+	pending_module_paths_len += len + 1;
+	pending_uprobes[recorded] = {
+		.link_id = id,
+		.target_id = target_id,
+		.prog_id = link.prog_id,
+		.attach_type = (int)ph->type,
+		.module_name_off = name_off,
+		.has_attach_cookie = link.attach_cookie.has_value(),
+		.attach_cookie = link.attach_cookie.value_or(0),
+		.offset = u->offset,
 	};
-	if (!epoch_ok())
+	pending_uprobe_count.store(recorded + 1, std::memory_order_release);
+}
+
+int bpf_attach_ctx::attach_pending_uprobes()
+{
+	if (!has_pending_uprobes())
 		return 0;
-	std::optional<shm_lifecycle_lock> shm_lock;
-	// Avoid re-scanning the same still-unmapped module path for every
-	// pending uprobe link in this single pass (zero allocation, no state
-	// retained between passes). Unset until a miss: "" names the main
-	// program, which is always mapped.
-	std::optional<std::string_view> last_missed;
-	for (int i = 0; i < (int)manager->size(); i++) {
-		if (!manager->is_allocated(i) ||
-		    is_handler_instantiated(i))
+	std::unique_lock<std::mutex> lock(ctx_mutex, std::try_to_lock);
+	if (!lock.owns_lock())
+		return 0;
+	const std::size_t recorded =
+		pending_uprobe_count.load(std::memory_order_acquire);
+	std::size_t kept = 0;
+	const char *last_missed = nullptr;
+	for (std::size_t idx = 0; idx < recorded; idx++) {
+		const auto &p = pending_uprobes[idx];
+		const char *module_name =
+			pending_module_paths + p.module_name_off;
+		auto impl_it = attach_impls.find(p.attach_type);
+		// Stale entries (link/prog/impl gone) are dropped.
+		if (is_handler_instantiated(p.link_id) ||
+		    !instantiated_progs.contains(p.prog_id) ||
+		    impl_it == attach_impls.end() ||
+		    impl_it->second.first == nullptr)
 			continue;
-		const auto *link_handler =
-			std::get_if<bpf_link_handler>(&manager->get_handler(i));
-		if (!link_handler || link_handler->attach_target_id < 0 ||
-		    (std::size_t)link_handler->attach_target_id >=
-			    manager->size() ||
-		    !manager->is_allocated(link_handler->attach_target_id))
-			continue;
-		const auto *perf_handler = std::get_if<bpf_perf_event_handler>(
-			&manager->get_handler(link_handler->attach_target_id));
-		const auto *uprobe_data = perf_handler ?
-			std::get_if<uprobe_perf_event_data>(&perf_handler->data) :
-			nullptr;
-		if (!uprobe_data)
-			continue;
-		if (!is_handler_instantiated(
-		    link_handler->attach_target_id)) {
-			auto impl_it = attach_impls.find(
-				(int)perf_handler->type);
-			if (impl_it != attach_impls.end() &&
-			    impl_it->second.first != nullptr &&
-			    (last_missed == uprobe_data->_module_name ||
-			     !impl_it->second.first->is_module_mapped(
-				     uprobe_data->_module_name))) {
-				last_missed = uprobe_data->_module_name;
-				continue;
+		bool retain = false;
+		if (!is_handler_instantiated(p.target_id)) {
+			// Probe each still-unmapped path once per pass.
+			const bool unmapped =
+				(last_missed &&
+				 std::strcmp(last_missed,
+					     module_name) == 0) ||
+				!impl_it->second.first->is_module_mapped(
+					module_name);
+			if (unmapped) {
+				last_missed = module_name;
+				retain = true;
+			} else if (instantiate_uprobe_perf_event(
+					   p.target_id, p.attach_type,
+					   module_name, p.offset) < 0) {
+				retain = true;
 			}
 		}
-		if (!shm_lock) {
-			shm_lock.emplace(get_global_shm_name(), true);
-			if (!shm_lock->owns_lock() || !epoch_ok())
-				return 0;
+		if (!retain) {
+			std::optional<uint64_t> cookie;
+			if (p.has_attach_cookie)
+				cookie = p.attach_cookie;
+			bpf_link_handler link(p.prog_id, p.target_id, cookie);
+			retain = instantiate_bpf_link_handler_at(
+					 p.link_id, link, false) != 0;
 		}
-		(void)instantiate_handler_at(manager, i, 0, config, false);
+		if (retain)
+			pending_uprobes[kept++] = p;
 	}
+	pending_uprobe_count.store(kept, std::memory_order_release);
 	return 0;
 }
 
@@ -307,11 +343,16 @@ int bpf_attach_ctx::instantiate_handler_at(const handler_manager *manager,
 			    manager, link_handler->attach_target_id, depth + 1,
 			    config, handle_nv_attach_impl);
 		    err < 0) {
+			const int tid = link_handler->attach_target_id;
+			if (err == -ENOENT && !handle_nv_attach_impl &&
+			    tid >= 0 && (std::size_t)tid < manager->size() &&
+			    manager->is_allocated(tid))
+				record_pending_uprobe(id, tid, *link_handler,
+						      manager);
 			if (err != -ENOENT)
 				SPDLOG_ERROR(
 					"Unable to instantiate perf event handler {} when instantiating link handler {}: {}",
-					link_handler->attach_target_id, id,
-					err);
+					tid, id, err);
 			return err;
 		}
 		if (int err = instantiate_bpf_link_handler_at(
@@ -566,6 +607,34 @@ int bpf_attach_ctx::instantiate_bpf_link_handler_at(
 	instantiated_attach_links[id] = std::make_pair(attach_id, attach_impl);
 	return 0;
 }
+int bpf_attach_ctx::instantiate_uprobe_perf_event(
+	int id, int attach_type, const char *module_name, uint64_t offset)
+{
+	auto itr = attach_impls.find(attach_type);
+	if (itr == attach_impls.end())
+		return -ENOENT;
+	// Stack-built "module:offset": no heap allocation on dlopen().
+	char arg_str[pending_module_name_max + 32];
+	const int arg_len = std::snprintf(arg_str, sizeof(arg_str), "%s:%llu",
+					  module_name,
+					  (unsigned long long)offset);
+	if (arg_len < 0 ||
+	    static_cast<std::size_t>(arg_len) >= sizeof(arg_str))
+		return arg_len < 0 ? -EINVAL : -ENAMETOOLONG;
+	int err = 0;
+	auto priv_data = itr->second.second(std::string_view(arg_str), err);
+	if (err < 0) {
+		if (err != -ENOENT)
+			SPDLOG_ERROR(
+				"Unable to parse uprobe private data `{}`: {}",
+				arg_str, err);
+		return err;
+	}
+	instantiated_perf_events[id] =
+		std::make_pair(std::move(priv_data), attach_type);
+	return 0;
+}
+
 int bpf_attach_ctx::instantiate_perf_event_handler_at(
 	int id, const bpf_perf_event_handler &perf_handler,
 	const handler_manager *manager)
@@ -577,6 +646,19 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 			"Detected software perf event at {}, nothing need to do",
 			id);
 		return 0;
+	}
+	if (perf_handler.type ==
+		    (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
+	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UPROBE ||
+	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_URETPROBE ||
+	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {
+		const auto *u = std::get_if<uprobe_perf_event_data>(
+			&perf_handler.data);
+		if (u == nullptr)
+			return -EINVAL;
+		return instantiate_uprobe_perf_event(
+			id, (int)perf_handler.type, u->_module_name,
+			u->offset);
 	}
 	std::unique_ptr<attach::attach_private_data> priv_data;
 
@@ -590,20 +672,7 @@ int bpf_attach_ctx::instantiate_perf_event_handler_at(
 	auto &[attach_impl, private_data_gen] = itr->second;
 	// Inline names live in the handler; long names resolve via the pool.
 	int err = 0;
-	if (perf_handler.type ==
-		    (int)bpf_event_type::BPF_TYPE_UPROBE_OVERRIDE ||
-	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UPROBE ||
-	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_URETPROBE ||
-	    perf_handler.type == (int)bpf_event_type::BPF_TYPE_UREPLACE) {
-		const auto *u = std::get_if<uprobe_perf_event_data>(&perf_handler.data);
-		if (!u)
-			return -EINVAL;
-		std::string arg_str(u->_module_name);
-		arg_str += ':';
-		arg_str += std::to_string(u->offset);
-		priv_data = private_data_gen(arg_str, err);
-	} else if (perf_handler.type ==
-		   (int)bpf_event_type::PERF_TYPE_TRACEPOINT) {
+	if (perf_handler.type == (int)bpf_event_type::PERF_TYPE_TRACEPOINT) {
 		const auto *tp = std::get_if<tracepoint_perf_event_data>(&perf_handler.data);
 		if (!tp)
 			return -EINVAL;
@@ -709,6 +778,8 @@ void bpf_attach_ctx::reset_instantiated_state_unlocked()
 	instantiated_progs.clear();
 	instantiated_attach_links.clear();
 	instantiated_perf_events.clear();
+	pending_uprobe_count.store(0, std::memory_order_release);
+	pending_module_paths_len = 0;
 }
 
 int bpf_attach_ctx::instantiate_progs_from_handlers(
