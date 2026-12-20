@@ -41,7 +41,7 @@ const _: () = assert!(core::mem::size_of::<Tls>() <= 64);
     let p = unsafe { bpftime_host_tls().cast::<Tls>() };
     if unsafe { (*p).init } != TLS_MAGIC { unsafe { core::ptr::write(p, TLS_DEFAULT) } } p
 }
-#[no_mangle] pub extern "C" fn bpftime_possible_cpus() -> i32 {
+pub(crate) fn bpftime_possible_cpus() -> i32 {
     if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) { return n; }
     let n = unsafe { sysconf(SC_NPROCESSORS_CONF) }.clamp(1, MAX_CPU_COUNT as isize) as i32;
     POSSIBLE_CPUS.store(n, Ordering::Relaxed); n
@@ -53,7 +53,7 @@ const _: () = assert!(core::mem::size_of::<Tls>() <= 64);
     let cpu = { let mut n = 0usize; if unsafe { pthread_cpu_number_np(&mut n) } != 0 { -1 } else { n as i32 } };
     if unsafe { (*t).bpf_cpu } != OUTSIDE_EXEC && cpu >= 0 { unsafe { (*t).real_cpu = cpu } } cpu
 }
-#[no_mangle] pub extern "C" fn bpftime_get_current_cpu() -> i32 { current_cpu(tls()) }
+pub(crate) fn bpftime_get_current_cpu() -> i32 { current_cpu(tls()) }
 // Claim an async ring slot and record it; returns the slot index or -1.
 unsafe fn claim_async(t: *mut Tls) -> i32 {
     let ring = bpftime_host_async_ring(); if ring.is_null() { return -1; }
@@ -62,7 +62,7 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
     if slot < 0 { return -1; }
     (*t).async_slot = slot; (*t).bpf_cpu = bpftime_host_ring_real_ncpu(ring) as i32 + slot; slot
 }
-#[no_mangle] pub extern "C" fn my_sched_getcpu() -> i32 {
+pub(crate) fn my_sched_getcpu() -> i32 {
     let t = tls();
     unsafe {
         if (*t).bpf_cpu >= 0 { return (*t).bpf_cpu; }
@@ -79,16 +79,16 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
         (*t).leased = true; (*t).bpf_cpu = vcpu; vcpu
     }
 }
-#[no_mangle] pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 {
+pub(crate) fn bpftime_get_perf_output_cpu() -> i32 {
     let n = bpftime_possible_cpus(); let t = tls(); let b = unsafe { (*t).bpf_cpu };
     if (0..n).contains(&b) { return b; }
     match current_cpu(t) { c if (0..n).contains(&c) => c, _ => if b >= 0 { b % n } else { 0 } }
 }
-#[no_mangle] pub extern "C" fn bpftime_vcpu_slot_count() -> i32 {
+pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
     if unsafe { bpftime_host_has_vcpu_locks() } == 0 { return bpftime_possible_cpus(); }
     match unsafe { bpftime_host_vcpu_slot_count() } { 0 => bpftime_possible_cpus(), s => s }
 }
-#[no_mangle] pub extern "C" fn bpftime_claim_or_get_async_slot() -> i32 {
+pub(crate) fn bpftime_claim_or_get_async_slot() -> i32 {
     let t = tls();
     unsafe {
         if (*t).async_slot >= 0 { return (*t).async_slot; }
@@ -99,10 +99,10 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
         if slot < 0 { (*t).bpf_cpu = LAZY_UNSET; } slot
     }
 }
-#[no_mangle] pub extern "C" fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 {
+pub(crate) fn bpftime_rs_async_tail_call_hit_slot(rule_idx: u32) -> *mut u8 {
     unsafe { let t = tls(); (*t).tc_dirty = true; core::ptr::addr_of_mut!((*t).tc_hits).cast::<u8>().add((rule_idx as usize) & (TC_HITS - 1)) }
 }
-#[no_mangle] pub extern "C" fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
+pub(crate) fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
     let t = tls();
     unsafe {
         // A non-outside bpf_cpu means a nested exec or an async continuation override; keep it.
@@ -114,7 +114,7 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
     }
     true
 }
-#[no_mangle] pub extern "C" fn bpftime_leave_bpf_exec() {
+pub(crate) fn bpftime_leave_bpf_exec() {
     let t = tls();
     unsafe {
         if (*t).async_slot >= 0 {
@@ -125,7 +125,7 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
         (*t).prefer_async = false; (*t).real_cpu = LAZY_UNSET; (*t).bpf_cpu = OUTSIDE_EXEC;
     }
 }
-#[no_mangle] pub extern "C" fn bpftime_vcpu_override_enter(vcpu: i32, prev_cpu: *mut i32, prev_leased: *mut bool) {
+pub(crate) fn bpftime_vcpu_override_enter(vcpu: i32, prev_cpu: *mut i32, prev_leased: *mut bool) {
     let t = tls();
     unsafe {
         if !prev_cpu.is_null() { *prev_cpu = (*t).bpf_cpu; }
@@ -133,6 +133,6 @@ unsafe fn claim_async(t: *mut Tls) -> i32 {
         if vcpu >= 0 { (*t).bpf_cpu = vcpu; (*t).leased = false; }
     }
 }
-#[no_mangle] pub extern "C" fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
+pub(crate) fn bpftime_vcpu_override_leave(prev_cpu: i32, prev_leased: bool) {
     unsafe { let t = tls(); (*t).bpf_cpu = prev_cpu; (*t).leased = prev_leased; }
 }

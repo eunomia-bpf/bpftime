@@ -196,17 +196,17 @@ jobs:
             cmake --build build --config Debug --target bpftime_static_target -j$(nproc)
             test -s build/libbpftime.a
           fi
-          cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests -j$(nproc)
+          cmake --build build --config Debug --target \
+            bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests \
+            bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
       - name: Test Runtime (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
           export BPFTIME_VM_NAME=llvm
           sh .github/script/run_with_backtrace.sh ./build/runtime/unit-test/bpftime_runtime_tests
-      - name: Build and run moved component tests (Ubuntu/Fedora)
+      - name: Run moved component tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
-          cmake --build build --config Debug --target \
-            bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
           ctest --test-dir build --output-on-failure \
             -R '^(bpftime_syscall_server_tests|bpftime_agent_tests)$'
       - name: Run relocated attach eBPF and tail-call tests (Ubuntu/Fedora)
