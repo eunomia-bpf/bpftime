@@ -72,7 +72,9 @@ pub(crate) struct ShmStrided<'a, T> {
 }
 impl<'a, T> ShmStrided<'a, T> {
     /// # Safety
-    /// Same requirements as `new`; geometry was already validated at map initialization.
+    /// Each strided object is aligned, initialized and valid for shared access
+    /// for `'a`. The complete extent is mapped, and `count * stride` fits in
+    /// `isize`; mutable fields use interior mutability.
     #[inline(always)]
     pub(crate) unsafe fn from_validated(base: *const u8, count: usize, stride: usize) -> Self {
         Self { base, count, stride, borrow: core::marker::PhantomData }

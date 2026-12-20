@@ -102,7 +102,6 @@ impl Hash<'_> {
     }
 
     #[inline(always)]
-
     fn store_state(&self, i: u32, s: u32) {
         if let Some(slot) = self.slots.get(i as usize) { slot.state.store(s, Release); }
     }
@@ -117,7 +116,6 @@ impl Hash<'_> {
     }
 
     #[inline(always)]
-
     fn bucket_index(&self, key: &[u8]) -> usize {
         let nb = self.num_buckets as usize;
         hash_bytes(key) as usize & (nb - 1)
