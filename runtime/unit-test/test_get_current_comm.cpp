@@ -172,10 +172,13 @@ TEST_CASE("bpf_get_current_comm makes no heap allocation on first call",
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
-TEST_CASE("bpf_get_current_comm publishes one stable name under concurrency",
+TEST_CASE("bpf_get_current_comm uses the task name until the basename is published",
 	  "[helpers][comm]")
 {
 	const auto expected = current_exe_basename();
+	std::ifstream proc("/proc/self/comm");
+	std::string task;
+	REQUIRE(std::getline(proc, task).good());
 	constexpr unsigned thread_count = 8, calls_per_thread = 200;
 	// Release every worker together so the once-only first publication is
 	// contended instead of serialized by thread creation.
@@ -188,14 +191,18 @@ TEST_CASE("bpf_get_current_comm publishes one stable name under concurrency",
 			ready.fetch_add(1, std::memory_order_acq_rel);
 			while (!start.load(std::memory_order_acquire)) {
 			}
+			bool published = false;
 			for (unsigned i = 0; i < calls_per_thread; ++i) {
 				char comm[256];
 				if (bpftime_get_current_comm(
 					    reinterpret_cast<uint64_t>(comm),
-					    sizeof(comm), 0, 0, 0) != 0 ||
-				    std::string(comm) != expected)
-					failures.fetch_add(
-						1, std::memory_order_acq_rel);
+					    sizeof(comm), 0, 0, 0) != 0) {
+					++failures;
+				} else if (comm == expected) {
+					published = true;
+				} else if (published || comm != task) {
+					++failures;
+				}
 			}
 			completed.fetch_add(1, std::memory_order_acq_rel);
 		});
@@ -209,6 +216,10 @@ TEST_CASE("bpf_get_current_comm publishes one stable name under concurrency",
 	// best-effort and would make the reported count nondeterministic.
 	REQUIRE(completed.load(std::memory_order_acquire) == thread_count);
 	REQUIRE(failures.load(std::memory_order_acquire) == 0);
+	char comm[256];
+	REQUIRE(bpftime_get_current_comm((uintptr_t)comm, sizeof(comm), 0, 0,
+					 0) == 0);
+	REQUIRE(comm == expected);
 }
 
 TEST_CASE("bpf_get_current_comm survives fork and refreshes after execve",
