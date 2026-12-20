@@ -4,11 +4,6 @@ use core::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, O
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     n.checked_add(align.checked_sub(1)?).map(|v| v & !(align - 1))
 }
-#[inline]
-pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
-    &*p.cast()
-}
-
 // Match load/store widths and alignment. Local endpoints may be unaligned;
 // a null store source means zero fill. All shared endpoints use atomics.
 macro_rules! chunks {
@@ -69,10 +64,38 @@ pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
     true
 }
 
+/// A fixed-stride sequence of initialized objects in a mapped extent.
+pub(crate) struct ShmStrided<'a, T> {
+    base: *const u8, count: usize, stride: usize,
+    borrow: core::marker::PhantomData<&'a T>,
+}
+impl<'a, T> ShmStrided<'a, T> {
+    /// # Safety
+    /// Same requirements as `new`; geometry was already validated at map initialization.
+    #[inline(always)]
+    pub(crate) unsafe fn from_validated(base: *const u8, count: usize, stride: usize) -> Self {
+        Self { base, count, stride, borrow: core::marker::PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.count { return None; }
+        // SAFETY: construction validated the stride and every object.
+        Some(unsafe { &*self.base.add(index * self.stride).cast::<T>() })
+    }
+}
+
 /// Fixed-width atomic storage; construction checks geometry once.
 /// The lifetime covers only this call's borrow of the mapped storage.
 pub(crate) struct ShmWords<'a, T> { words: &'a [T] }
 impl<'a, T> ShmWords<'a, T> {
+    /// # Safety
+    /// Same requirements as `new`; geometry was already validated at map initialization.
+    #[inline(always)]
+    pub(crate) unsafe fn from_validated(base: *mut T, len: usize) -> Self {
+        Self { words: core::slice::from_raw_parts(base, len) }
+    }
+
     /// # Safety
     /// Every element must be initialized and valid for shared access for `'a`.
     /// All concurrent accesses must use the same atomic width.
@@ -105,6 +128,11 @@ macro_rules! atomic_view {
     };
 }
 impl ShmView {
+    #[inline(always)]
+    pub(crate) fn subview(&self, off: usize, len: usize) -> Option<Self> {
+        Some(Self { base: self.ptr(off, len)?, len })
+    }
+
     /// # Safety
     /// The extent must be valid for pointer arithmetic, mapped and initialized
     /// for every use of this view.
@@ -121,12 +149,28 @@ impl ShmView {
         Some(self.base.wrapping_add(off))
     }
     atomic_view!(atomic_u8, AtomicU8);
-    atomic_view!(atomic_u32, AtomicU32);
     atomic_view!(atomic_i32, AtomicI32);
     #[inline(always)]
     pub(crate) fn read_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
         let Some(p) = self.ptr(off, dst.len()) else { return false; };
         unsafe { atomic_load_bytes(p, dst.as_mut_ptr(), dst.len()); }
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn eq_bytes(&self, other: &[u8]) -> bool {
+        self.ptr(0, other.len()).is_some_and(|p| unsafe { atomic_cmp_bytes(p, other.as_ptr(), other.len()) })
+    }
+    pub(crate) fn zero_bytes(&self) { unsafe { atomic_zero_bytes(self.base, self.len); } }
+    // LPM's published layout uses 64/32/8-bit chunks, including byte tails.
+    #[inline(always)]
+    pub(crate) fn write_stride_bytes(&self, off: usize, src: &[u8]) -> bool {
+        let Some(dst) = self.ptr(off, src.len()) else { return false; };
+        let (src, len, mut i) = (src.as_ptr(), src.len(), 0);
+        unsafe {
+            store!(dst, src, len, i, u64, AtomicU64, 8, while);
+            store!(dst, src, len, i, u32, AtomicU32, 4, if);
+            store!(dst, src, len, i, u8, AtomicU8, 1, while);
+        }
         true
     }
     #[inline(always)]

@@ -3,12 +3,7 @@
 #![allow(deprecated)]
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
-use crate::shm_atomic::{align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes};
-macro_rules! a64 {
-    ($p:expr) => {
-        crate::shm_atomic::atom64(($p) as *const u64)
-    };
-}
+use crate::shm_atomic::{align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_zero_bytes};
 const EINVAL: i64 = 22;
 const ENOENT: i64 = 2;
 const EEXIST: i64 = 17;
@@ -62,79 +57,63 @@ fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
-unsafe fn hash_bytes<const ATOMIC: bool>(src: *const u8, len: usize) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
-    let mut off = 0;
-    while off < len {
-        let count = (len - off).min(8);
-        let mut word = 0u64;
-        if ATOMIC {
-            atomic_load_bytes(src.add(off), &mut word as *mut u64 as *mut u8, count);
-        } else {
-            core::ptr::copy_nonoverlapping(src.add(off), &mut word as *mut u64 as *mut u8, count);
-        }
-        h = mix64(h ^ word);
-        off += count;
-    }
-    h
+#[forbid(unsafe_code)]
+mod core_safe {
+use super::*;
+use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+pub(super) fn hash_bytes(src: &[u8]) -> u64 {
+    src.chunks(8).fold(0x9e37_79b9_7f4a_7c15u64 ^ src.len() as u64, |h, chunk| {
+        let mut word = [0; 8];
+        for (d, s) in word.iter_mut().zip(chunk) { *d = *s; }
+        mix64(h ^ u64::from_ne_bytes(word))
+    })
 }
-
-impl Map {
-    unsafe fn bucket(&self, b: usize) -> &Bucket {
-        let off = core::mem::size_of::<Map>();
-        &*((self as *const Self as *const u8).add(off).cast::<Bucket>().add(b))
+pub(super) struct Hash<'a> {
+    pub(super) h: &'a Map,
+    pub(super) buckets: ShmWords<'a, Bucket>,
+    pub(super) slots: ShmStrided<'a, Slot>,
+    pub(super) meta: ShmWords<'a, AtomicU64>,
+    pub(super) data: ShmView,
+}
+impl core::ops::Deref for Hash<'_> {
+    type Target = Map;
+    fn deref(&self) -> &Map { self.h }
+}
+macro_rules! bucket {
+    ($h:expr, $b:expr, $error:expr) => { match $h.buckets.get($b) { Some(b) => b, None => return $error } };
+}
+macro_rules! slot {
+    ($h:expr, $i:expr, $error:expr) => { match $h.slots.get($i as usize) { Some(s) => s, None => return $error } };
+}
+impl Hash<'_> {
+    fn part(&self, i: u32, off: usize, size: usize) -> Option<ShmView> {
+        if i >= self.max_elements { return None; }
+        self.data.subview(self.slots_offset.wrapping_add((i as usize).wrapping_mul(self.elem_stride)).wrapping_add(off), size)
+    }
+    fn key_of(&self, i: u32) -> Option<ShmView> { self.part(i, core::mem::size_of::<Slot>(), self.key_size as usize) }
+    fn value_of(&self, i: u32) -> Option<ShmView> { self.part(i, self.val_offset, self.value_size as usize) }
+    fn load_state(&self, i: u32) -> u32 {
+        self.slots.get(i as usize).map_or(SLOT_FREE, |s| s.state.load(Acquire))
     }
 
-    unsafe fn slot_raw(&self, i: u32) -> *mut u8 {
-        let off = self.slots_offset;
-        let stride = self.elem_stride;
-        (self as *const Self as *mut u8).wrapping_add(off + (i as usize) * stride)
+    fn store_state(&self, i: u32, s: u32) {
+        if let Some(slot) = self.slots.get(i as usize) { slot.state.store(s, Release); }
     }
 
-    unsafe fn slot(&self, i: u32) -> &Slot {
-        &*self.slot_raw(i).cast::<Slot>()
-    }
-
-    unsafe fn key_of(&self, i: u32) -> *mut u8 {
-        self.slot_raw(i).wrapping_add(core::mem::size_of::<Slot>())
-    }
-
-    unsafe fn value_of(&self, i: u32) -> *mut u8 {
-        let val_off = self.val_offset;
-        self.slot_raw(i).wrapping_add(val_off)
-    }
-
-    unsafe fn lru_meta(&self) -> *mut u64 {
-        let off = self.slots_offset;
-        let stride = self.elem_stride;
-        let max = self.max_elements as usize;
-        (self as *const Self as *mut u8).wrapping_add(off + max * stride) as *mut u64
-    }
-
-    unsafe fn load_state(&self, i: u32) -> u32 {
-        self.slot(i).state.load(Acquire)
-    }
-
-    unsafe fn store_state(&self, i: u32, s: u32) {
-        self.slot(i).state.store(s, Release);
-    }
-
-    unsafe fn touch(&self, i: u32) {
+    fn touch(&self, i: u32) {
         if self.lru == 0 {
             return;
         }
-        let r = self.lru_meta().wrapping_add(1 + i as usize);
-        if a64!(r).load(Relaxed) == 0 {
-            a64!(r).store(1, Relaxed);
+        if let Some(r) = self.meta.get(1 + i as usize) {
+            if r.load(Relaxed) == 0 { r.store(1, Relaxed); }
         }
     }
 
-    unsafe fn bucket_index(&self, key: *const u8) -> usize {
-        let key_size = self.key_size as usize;
+    fn bucket_index(&self, key: &[u8]) -> usize {
         let nb = self.num_buckets as usize;
-        hash_bytes::<false>(key, key_size) as usize & (nb - 1)
+        hash_bytes(key) as usize & (nb - 1)
     }
-    unsafe fn alloc_slot(&self) -> Option<(u32, u32)> {
+    fn alloc_slot(&self) -> Option<(u32, u32)> {
         let max = self.max_elements as usize;
         if let Ok(idx) = self
             .alloc_cursor
@@ -147,7 +126,7 @@ impl Map {
         let mut head = free.load(Acquire);
         while (head as u32) != END_IDX {
             let idx = head as u32;
-            let nxt = self.slot(idx).next_idx.load(Relaxed);
+            let nxt = slot!(self, idx, None).next_idx.load(Relaxed);
             let next_head = (head & TAG_MASK).wrapping_add(TAG_INC) | nxt as u64;
             match free.compare_exchange_weak(head, next_head, AcqRel, Acquire) {
                 Ok(_) => {
@@ -161,9 +140,9 @@ impl Map {
         None
     }
 
-    unsafe fn free_slot(&self, idx: u32) {
+    fn free_slot(&self, idx: u32) {
         let free = &self.free_head;
-        let next_ptr = &self.slot(idx).next_idx;
+        let next_ptr = &slot!(self, idx, ()).next_idx;
         let mut head = free.load(Relaxed);
         loop {
             next_ptr.store(head as u32, Release);
@@ -174,33 +153,29 @@ impl Map {
             }
         }
     }
-    unsafe fn find_locked(&self, key: *const u8) -> (u32, u32) {
+    fn find_locked(&self, key: &[u8]) -> (u32, u32) {
         let mut prev = END_IDX;
-        let mut idx = self.bucket(self.bucket_index(key)).head_idx.load(Relaxed);
+        let mut idx = bucket!(self, self.bucket_index(key), (END_IDX, END_IDX)).head_idx.load(Relaxed);
         while idx < self.max_elements {
-            if atomic_cmp_bytes(self.key_of(idx), key, self.key_size as usize) {
+            if self.key_of(idx).is_some_and(|v| v.eq_bytes(key)) {
                 break;
             }
             prev = idx;
-            idx = self.slot(idx).next_idx.load(Relaxed);
+            idx = slot!(self, idx, (END_IDX, END_IDX)).next_idx.load(Relaxed);
         }
         (prev, idx)
     }
 
-    unsafe fn unlink_slot(&self, b: usize, prev: u32, idx: u32, value_out: *mut u8, mut copy_bytes: usize) -> i64 {
-        let bh = self.bucket(b);
-        let next = self.slot(idx).next_idx.load(Relaxed);
-        if !value_out.is_null() {
-            let value_size = self.value_size as usize;
-            if copy_bytes == 0 || copy_bytes > value_size {
-                copy_bytes = value_size;
-            }
-            atomic_load_bytes(self.value_of(idx), value_out, copy_bytes);
+    fn unlink_slot(&self, b: usize, prev: u32, idx: u32, value_out: Option<&mut [u8]>) -> i64 {
+        let bh = bucket!(self, b, -EINVAL);
+        let next = slot!(self, idx, -EINVAL).next_idx.load(Relaxed);
+        if let Some(dst) = value_out {
+            if let Some(src) = self.value_of(idx) { src.read_bytes(0, dst); }
         }
         let link = if prev == END_IDX {
             &bh.head_idx
         } else {
-            &self.slot(prev).next_idx
+            &slot!(self, prev, -EINVAL).next_idx
         };
         link.store(next, Release);
         bh.del_gen.fetch_add(1, Release);
@@ -210,14 +185,12 @@ impl Map {
         self.count.fetch_sub(1, AcqRel);
         0
     }
-    unsafe fn find_slot(&self, key: *const u8, value_out: *mut u8) -> u32 {
+    pub(super) fn find_slot(&self, key: &[u8], mut value_out: Option<&mut [u8]>) -> u32 {
         let max = self.max_elements;
         if max == 0 {
             return END_IDX;
         }
-        let key_size = self.key_size as usize;
-        let value_size = self.value_size as usize;
-        let bh = self.bucket(self.bucket_index(key));
+        let bh = bucket!(self, self.bucket_index(key), END_IDX);
         loop {
             let d1 = bh.del_gen.load(Acquire);
             let mut idx = bh.head_idx.load(Acquire);
@@ -230,11 +203,9 @@ impl Map {
                     restart = true;
                     break;
                 }
-                let eq = atomic_cmp_bytes(self.key_of(idx), key, key_size);
-                if eq && !value_out.is_null() {
-                    atomic_load_bytes(self.value_of(idx), value_out, value_size);
-                }
-                let nxt = self.slot(idx).next_idx.load(Acquire);
+                let eq = self.key_of(idx).is_some_and(|v| v.eq_bytes(key));
+                if eq { if let (Some(src), Some(dst)) = (self.value_of(idx), value_out.as_deref_mut()) { src.read_bytes(0, dst); } }
+                let nxt = slot!(self, idx, END_IDX).next_idx.load(Acquire);
                 fence(Acquire);
                 if s1 != self.load_state(idx) {
                     restart = true;
@@ -250,6 +221,157 @@ impl Map {
                 return END_IDX;
             }
         }
+    }
+}
+impl Hash<'_> {
+    fn hash_shared(&self, idx: u32) -> u64 {
+        let Some(src) = self.key_of(idx) else { return 0; };
+        let len = self.key_size as usize;
+        let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
+        for off in (0..len).step_by(8) {
+            let mut word = [0; 8];
+            if let Some(dst) = word.get_mut(..(len - off).min(8)) { src.read_bytes(off, dst); }
+            h = mix64(h ^ u64::from_ne_bytes(word));
+        }
+        h
+    }
+    pub(super) fn value_ptr(&self, idx: u32) -> *mut u8 {
+        self.value_of(idx).and_then(|v| v.ptr(0, 0)).unwrap_or(core::ptr::null_mut())
+    }
+    pub(super) fn touch_slot(&self, idx: u32) { self.touch(idx); }
+    pub(super) fn next_key(&self, found: u32, mut copy: impl FnMut(ShmView) -> bool) -> i32 {
+        let first = if found < self.max_elements { found as usize + 1 } else { 0 };
+        for i in first..self.max_elements as usize {
+            let idx = i as u32;
+            let mut s1 = self.load_state(idx);
+            while s1 & 3 == SLOT_FILLED {
+                let Some(key) = self.key_of(idx) else { return -EINVAL as i32; };
+                let same = copy(key);
+                fence(Acquire);
+                let s2 = self.load_state(idx);
+                if s1 != s2 { s1 = s2; continue; }
+                if same { break; }
+                return 0;
+            }
+        }
+        -ENOENT as i32
+    }
+pub(super) fn upsert(&self, key: &[u8], value: &[u8], flags: u64, slice_offset: usize) -> i64 {
+    let slice_size = value.len();
+    let this = self;
+        let value_size = this.value_size as usize;
+    let Some(end) = slice_offset.checked_add(slice_size) else {
+        return -EINVAL;
+    };
+    if end > value_size {
+        return -EINVAL;
+    }
+    let max = this.max_elements;
+    let bh = bucket!(this, this.bucket_index(key), -EINVAL);
+    let head = bh.head_idx.load(Relaxed);
+    let (_, idx) = this.find_locked(key);
+    if idx < max {
+        if flags == 1 {
+            return -EEXIST;
+        }
+        if let Some(dst) = this.value_of(idx) { dst.write_bytes(slice_offset, value); }
+        this.touch(idx);
+        return 0;
+    }
+    if flags == 2 {
+        return -ENOENT;
+    }
+    let Some((claim, gen)) = this.alloc_slot() else {
+        return -E2BIG;
+    };
+    this.count.fetch_add(1, AcqRel);
+    let vp = this.value_of(claim);
+    if slice_size < value_size {
+        if let Some(dst) = &vp { dst.zero_bytes(); }
+    }
+    if let Some(dst) = this.key_of(claim) { dst.write_bytes(0, key); }
+    if let Some(dst) = vp { dst.write_bytes(slice_offset, value); }
+    slot!(this, claim, -EINVAL).next_idx.store(head, Relaxed);
+    if this.lru != 0 {
+        if let Some(w) = this.meta.get(1 + claim as usize) { w.store(0, Relaxed); }
+    }
+    this.store_state(claim, (gen.wrapping_add(1) << 2) | SLOT_FILLED);
+    bh.head_idx.store(claim, Release);
+    0
+}
+pub(super) fn erase(&self, key: &[u8], value_out: Option<&mut [u8]>) -> i64 {
+    let this = self;
+    let b = this.bucket_index(key);
+    let (prev, idx) = this.find_locked(key);
+    if idx >= this.max_elements {
+        return -ENOENT;
+    }
+    this.unlink_slot(b, prev, idx, value_out)
+}
+pub(super) fn evict_prepare(&self, out: &mut [u32; 4]) -> i64 {
+    let this = self;
+    let n = this.max_elements as usize;
+    if n == 0 {
+        return -ENOMEM;
+    }
+    let Some(meta) = this.meta.get(0) else { return -ENOMEM; };
+    let start = meta.fetch_add(1, Relaxed);
+    for scanned in 0..2 * n {
+        let i = (start as usize).wrapping_add(scanned) % n;
+        let state = this.load_state(i as u32);
+        if state & 3 != SLOT_FILLED {
+            continue;
+        }
+        let Some(reference) = this.meta.get(1 + i) else { return -ENOMEM; };
+        if scanned < n && reference.swap(0, Relaxed) != 0 {
+            continue;
+        }
+        let b = this.hash_shared(i as u32) as u32 & (this.num_buckets - 1);
+        if scanned > 0 {
+            meta.store(start.wrapping_add(scanned as u64 + 1), Relaxed);
+        }
+        out[0] = b % NUM_LOCK_STRIPES;
+        out[1] = i as u32;
+        out[2] = state;
+        out[3] = b;
+        return 0;
+    }
+    -ENOMEM
+}
+pub(super) fn evict_commit(&self, victim: u32, generation: u32, bucket: u32) -> i64 {
+    let this = self;
+    if this.load_state(victim) != generation {
+        return -EAGAIN;
+    }
+    let max = this.max_elements;
+    let bh = bucket!(this, bucket as usize, -EINVAL);
+    let mut prev = END_IDX;
+    let mut idx = bh.head_idx.load(Relaxed);
+    while idx != END_IDX && idx < max {
+        if idx == victim {
+            return this.unlink_slot(bucket as usize, prev, idx, None);
+        }
+        prev = idx;
+        idx = slot!(this, idx, -EINVAL).next_idx.load(Relaxed);
+    }
+    -EAGAIN
+}
+ }
+}
+use core_safe::*;
+impl Map {
+    unsafe fn view(&self) -> Option<Hash<'_>> {
+        use crate::shm_atomic::{ShmView, ShmWords, ShmStrided};
+        let base = self as *const Self as *mut u8;
+        let meta_off = self.slots_offset.checked_add((self.max_elements as usize).checked_mul(self.elem_stride)?)?;
+        let meta_len = if self.lru == 0 { 0 } else { self.max_elements as usize + 1 };
+        Some(Hash {
+            h: self,
+            buckets: ShmWords::from_validated(base.add(core::mem::size_of::<Map>()).cast(), self.num_buckets as usize),
+            slots: ShmStrided::from_validated(base.add(self.slots_offset), self.max_elements as usize, self.elem_stride),
+            meta: ShmWords::from_validated(base.add(meta_off).cast(), meta_len),
+            data: ShmView::new(base, meta_off.checked_add(meta_len.checked_mul(8)?)?)?,
+        })
     }
 }
 // Geometry is validated once at creation, then immutable in shared memory.
@@ -303,8 +425,9 @@ pub unsafe extern "C" fn bpftime_rs_hash_init(
     atomic_zero_bytes(base, total);
     base.cast::<Map>().write(map);
     let map = &*base.cast::<Map>();
+    let Some(view) = map.view() else { return -EINVAL as i32; };
     for b in 0..map.num_buckets {
-        map.bucket(b as usize).head_idx.store(END_IDX, Relaxed);
+        if let Some(bucket) = view.buckets.get(b as usize) { bucket.head_idx.store(END_IDX, Relaxed); }
     }
     0
 }
@@ -326,14 +449,16 @@ pub unsafe extern "C" fn bpftime_rs_hash_lookup_ptr(
         return core::ptr::null_mut();
     }
     let map = &*(base as *const Map);
-    let idx = map.find_slot(key, value_out);
+    let Some(view) = map.view() else { return core::ptr::null_mut(); };
+    let out = if value_out.is_null() { None } else { Some(core::slice::from_raw_parts_mut(value_out, map.value_size as usize)) };
+    let idx = view.find_slot(core::slice::from_raw_parts(key, map.key_size as usize), out);
     if idx >= map.max_elements {
         return core::ptr::null_mut();
     }
     if mark_used != 0 {
-        map.touch(idx);
+        view.touch_slot(idx);
     }
-    map.value_of(idx)
+    view.value_ptr(idx)
 }
 
 #[no_mangle]
@@ -346,7 +471,7 @@ pub unsafe extern "C" fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -
     if key.is_null() {
         return 0;
     }
-    hash_bytes::<false>(key, key_size)
+    hash_bytes(core::slice::from_raw_parts(key, key_size))
 }
 
 #[no_mangle]
@@ -358,50 +483,10 @@ pub unsafe extern "C" fn bpftime_rs_hash_upsert(
     slice_offset: usize,
     slice_size: usize,
 ) -> i64 {
-    let this = &*(base as *const Map);
-    if key.is_null() || value.is_null() {
-        return -EINVAL;
-    }
-    let key_size = this.key_size as usize;
-    let value_size = this.value_size as usize;
-    let Some(end) = slice_offset.checked_add(slice_size) else {
-        return -EINVAL;
-    };
-    if end > value_size {
-        return -EINVAL;
-    }
-    let max = this.max_elements;
-    let bh = this.bucket(this.bucket_index(key));
-    let head = bh.head_idx.load(Relaxed);
-    let (_, idx) = this.find_locked(key);
-    if idx < max {
-        if flags == 1 {
-            return -EEXIST;
-        }
-        atomic_store_bytes(this.value_of(idx).wrapping_add(slice_offset), value, slice_size);
-        this.touch(idx);
-        return 0;
-    }
-    if flags == 2 {
-        return -ENOENT;
-    }
-    let Some((claim, gen)) = this.alloc_slot() else {
-        return -E2BIG;
-    };
-    this.count.fetch_add(1, AcqRel);
-    let vp = this.value_of(claim);
-    if slice_size < value_size {
-        atomic_zero_bytes(vp, value_size);
-    }
-    atomic_store_bytes(this.key_of(claim), key, key_size);
-    atomic_store_bytes(vp.wrapping_add(slice_offset), value, slice_size);
-    this.slot(claim).next_idx.store(head, Relaxed);
-    if this.lru != 0 {
-        a64!(this.lru_meta().wrapping_add(1 + claim as usize)).store(0, Relaxed);
-    }
-    this.store_state(claim, (gen.wrapping_add(1) << 2) | SLOT_FILLED);
-    bh.head_idx.store(claim, Release);
-    0
+    let h = &*base.cast::<Map>();
+    let Some(view) = h.view() else { return -EINVAL; };
+    if key.is_null() || value.is_null() { return -EINVAL; }
+    view.upsert(core::slice::from_raw_parts(key, h.key_size as usize), core::slice::from_raw_parts(value, slice_size), flags, slice_offset)
 }
 
 #[no_mangle]
@@ -411,68 +496,26 @@ pub unsafe extern "C" fn bpftime_rs_hash_erase(
     value_out: *mut u8,
     copy_bytes: usize,
 ) -> i64 {
-    let this = &*(base as *const Map);
-    if key.is_null() {
-        return -ENOENT;
-    }
-    let b = this.bucket_index(key);
-    let (prev, idx) = this.find_locked(key);
-    if idx >= this.max_elements {
-        return -ENOENT;
-    }
-    this.unlink_slot(b, prev, idx, value_out, copy_bytes)
+    let h = &*base.cast::<Map>();
+    let Some(view) = h.view() else { return -EINVAL; };
+    if key.is_null() { return -ENOENT; }
+    let size = if copy_bytes == 0 || copy_bytes > h.value_size as usize { h.value_size as usize } else { copy_bytes };
+    let out = if value_out.is_null() { None } else { Some(core::slice::from_raw_parts_mut(value_out, size)) };
+    view.erase(core::slice::from_raw_parts(key, h.key_size as usize), out)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_evict_prepare(base: *mut u8, out: *mut u32) -> i64 {
-    let this = &*(base as *const Map);
-    let n = this.max_elements as usize;
-    if n == 0 {
-        return -ENOMEM;
-    }
-    let meta = this.lru_meta();
-    let start = a64!(meta).fetch_add(1, Relaxed);
-    for scanned in 0..2 * n {
-        let i = (start as usize).wrapping_add(scanned) % n;
-        let state = this.load_state(i as u32);
-        if state & 3 != SLOT_FILLED {
-            continue;
-        }
-        let reference = a64!(meta.add(1 + i));
-        if scanned < n && reference.swap(0, Relaxed) != 0 {
-            continue;
-        }
-        let b = hash_bytes::<true>(this.key_of(i as u32), this.key_size as usize) as u32 & (this.num_buckets - 1);
-        if scanned > 0 {
-            a64!(meta).store(start.wrapping_add(scanned as u64 + 1), Relaxed);
-        }
-        out.write(b % NUM_LOCK_STRIPES);
-        out.add(1).write(i as u32);
-        out.add(2).write(state);
-        out.add(3).write(b);
-        return 0;
-    }
-    -ENOMEM
+    let h = &*base.cast::<Map>();
+    let Some(view) = h.view() else { return -EINVAL; };
+    view.evict_prepare(&mut *out.cast::<[u32; 4]>())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_hash_evict_commit(base: *mut u8, victim: u32, generation: u32, bucket: u32) -> i64 {
-    let this = &*(base as *const Map);
-    if this.load_state(victim) != generation {
-        return -EAGAIN;
-    }
-    let max = this.max_elements;
-    let bh = this.bucket(bucket as usize);
-    let mut prev = END_IDX;
-    let mut idx = bh.head_idx.load(Relaxed);
-    while idx != END_IDX && idx < max {
-        if idx == victim {
-            return Map::unlink_slot(this, bucket as usize, prev, idx, core::ptr::null_mut(), 0);
-        }
-        prev = idx;
-        idx = this.slot(idx).next_idx.load(Relaxed);
-    }
-    -EAGAIN
+    let h = &*base.cast::<Map>();
+    let Some(view) = h.view() else { return -EINVAL; };
+    view.evict_commit(victim, generation, bucket)
 }
 
 #[no_mangle]
@@ -483,43 +526,21 @@ pub unsafe extern "C" fn bpftime_rs_hash_get_next_key(
     tmp: *mut u8,
     tmp_cap: usize,
 ) -> i32 {
-    let this = &*(base as *const Map);
-    if next_key.is_null() {
-        return -EINVAL as i32;
-    }
-    let key_size = this.key_size as usize;
-    let max = this.max_elements;
-    let out = if key_size <= tmp_cap { tmp } else { next_key };
-    let found = if key.is_null() {
-        END_IDX
-    } else {
-        this.find_slot(key, core::ptr::null_mut())
+    let this = &*base.cast::<Map>();
+    if next_key.is_null() { return -EINVAL as i32; }
+    let Some(view) = this.view() else { return -EINVAL as i32; };
+    let size = this.key_size as usize;
+    let out = if size <= tmp_cap { tmp } else { next_key };
+    let found = if key.is_null() { END_IDX } else {
+        view.find_slot(core::slice::from_raw_parts(key, size), None)
     };
-    let first = if found < max { found as usize + 1 } else { 0 };
-    let mut i = first;
-    while i < max as usize {
-        let idx = i as u32;
-        let mut s1 = this.load_state(idx);
-        while s1 & 3 == SLOT_FILLED {
-            atomic_load_bytes(this.key_of(idx), out, key_size);
-            fence(Acquire);
-            let s2 = this.load_state(idx);
-            if s1 != s2 {
-                s1 = s2;
-                continue;
-            }
-            let same_as_input = !key.is_null() && !core::ptr::eq(out, key) && atomic_cmp_bytes(out, key, key_size);
-            if same_as_input {
-                break;
-            }
-            if out != next_key {
-                atomic_load_bytes(out, next_key, key_size);
-            }
-            return 0;
-        }
-        i += 1;
-    }
-    -ENOENT as i32
+    let rc = view.next_key(found, |src| {
+        // Keep local pointer aliasing at the ABI boundary, including in-place iteration.
+        atomic_load_bytes(src.ptr(0, size).unwrap_or(core::ptr::null_mut()), out, size);
+        !key.is_null() && !core::ptr::eq(out, key) && atomic_cmp_bytes(out, key, size)
+    });
+    if rc == 0 && out != next_key { atomic_load_bytes(out, next_key, size); }
+    rc
 }
 
 #[no_mangle]

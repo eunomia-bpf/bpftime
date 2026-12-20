@@ -1,6 +1,6 @@
 //! BPF and perf ring protocols over mapped atomic words.
-use core::{ffi::c_void, ptr, sync::atomic::AtomicU64};
-use crate::shm_atomic::ShmView;
+use core::{ffi::c_void, ptr, sync::atomic::{AtomicU32, AtomicU64}};
+use crate::shm_atomic::{ShmView, ShmWords};
 const EINVAL: i32 = 22;
 /// Consumer callback for [`bpftime_rs_ringbuf_fetch`]; negative stops draining.
 pub type RingbufFetchCb =
@@ -10,9 +10,8 @@ pub type RingbufFetchCb =
 #[forbid(unsafe_code)]
 mod core_safe {
 use core::ffi::c_void;
-use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::shm_atomic::ShmView;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::shm_atomic::{ShmView, ShmWords};
 
 const E2BIG: i32 = 7; // small errno subset, identical on Linux and Darwin
 const EINVAL: i32 = 22;
@@ -86,19 +85,19 @@ pub(super) fn bpftime_rs_ringbuf_query(
 
 /// Whether the oldest published record is ready for a consumer.
 pub(super) fn bpftime_rs_ringbuf_has_data(
-    data: &ShmView, consumer_pos: &AtomicU64, producer_pos: &AtomicU64, max_ent: u32) -> u8 {
+    data: &ShmWords<'_, AtomicU32>, consumer_pos: &AtomicU64, producer_pos: &AtomicU64, max_ent: u32) -> u8 {
     let cap = max_ent as usize;
     if cap == 0 || !cap.is_power_of_two() { return 0; }
     let cons = load64(consumer_pos);
-    if cons >= load64(producer_pos) { return 0; }
+    if cons % 4 != 0 || cons >= load64(producer_pos) { return 0; }
     let off = (cons as usize) & (cap - 1);
-    u8::from((match data.atomic_u32(off) { Some(w) => w.load(Ordering::Acquire), None => return 0 }) & BUSY_BIT == 0)
+    u8::from((match data.get(off / 4) { Some(w) => w.load(Ordering::Acquire), None => return 0 }) & BUSY_BIT == 0)
 }
 
 /// Reserve `size` payload bytes; the caller holds the cross-process reserve
 /// lock. Null on failure with a negative errno in `err_out` when non-null.
 pub(super) fn bpftime_rs_ringbuf_reserve(
-    data: &ShmView, consumer_pos: &AtomicU64, producer_pos: &AtomicU64, max_ent: u32,
+    data: &ShmWords<'_, AtomicU32>, consumer_pos: &AtomicU64, producer_pos: &AtomicU64, max_ent: u32,
     size: usize, fd: i32) -> Result<*mut u8, i32> {
     let cap = max_ent as usize;
     if cap == 0 || !cap.is_power_of_two() { return Err(-EINVAL); }
@@ -106,6 +105,7 @@ pub(super) fn bpftime_rs_ringbuf_reserve(
     let total = match size.checked_add(HDR_SZ).and_then(|v| v.checked_add(ALIGN - 1))
         .map(|v| v & !(ALIGN - 1)) { Some(v) if v <= cap => v, _ => return Err(-E2BIG) };
     let (cons, prod) = (load64(consumer_pos), load64(producer_pos));
+    if prod % 4 != 0 { return Err(-EINVAL); }
     let off = (prod as usize) & (cap - 1);
     // A record crossing the end stays contiguous: write a DISCARD padding
     // header for the tail and restart the real record on the next lap.
@@ -121,28 +121,28 @@ pub(super) fn bpftime_rs_ringbuf_reserve(
         let pad_len = match cap.checked_sub(off).and_then(|v| v.checked_sub(HDR_SZ)) {
             Some(v) => v as u32, None => return Err(-ENOSPC),
         };
-        data.atomic_i32(off + 4).ok_or(-EINVAL)?.store(fd, Ordering::Relaxed);
-        data.atomic_u32(off).ok_or(-EINVAL)?.store(pad_len | DISCARD_BIT, Ordering::Release);
+        data.get(off / 4 + 1).ok_or(-EINVAL)?.store(fd as u32, Ordering::Relaxed);
+        data.get(off / 4).ok_or(-EINVAL)?.store(pad_len | DISCARD_BIT, Ordering::Release);
         0
     } else { off };
-    data.atomic_i32(header_off + 4).ok_or(-EINVAL)?.store(fd, Ordering::Relaxed);
+    data.get(header_off / 4 + 1).ok_or(-EINVAL)?.store(fd as u32, Ordering::Relaxed);
     // Publish the BUSY header before advancing producer_pos, so a producer
     // killed mid-reserve leaves a recoverable ring for the next lock owner.
-    data.atomic_u32(header_off).ok_or(-EINVAL)?.store(size as u32 | BUSY_BIT, Ordering::Release);
+    data.get(header_off / 4).ok_or(-EINVAL)?.store(size as u32 | BUSY_BIT, Ordering::Release);
     store64(producer_pos, record_pos + total as u64);
-    data.ptr(header_off + HDR_SZ, 0).ok_or(-EINVAL)
+    Ok(data.ptr((header_off + HDR_SZ) / 4).cast())
 }
 
 /// Commit or discard a reserved record by clearing its BUSY header bit.
 /// # Safety: `sample` came from [`bpftime_rs_ringbuf_reserve`] of this ring.
 pub(super) fn bpftime_rs_ringbuf_submit(
-    data: &ShmView, max_ent: u32, sample: *const u8, discard: u8) -> i32 {
+    data: &ShmWords<'_, AtomicU32>, max_ent: u32, sample: *const u8, discard: u8) -> i32 {
     let cap = max_ent as usize;
     if cap == 0 || !cap.is_power_of_two() { return -EINVAL; }
-    let diff = match (sample as usize).checked_sub(data.ptr(0, 0).unwrap_or(ptr::null_mut()) as usize) {
-        Some(d) if (HDR_SZ..=cap).contains(&d) => d, _ => return -EINVAL,
+    let diff = match (sample as usize).checked_sub(data.ptr(0) as usize) {
+        Some(d) if d % 4 == 0 && (HDR_SZ..=cap).contains(&d) => d, _ => return -EINVAL,
     };
-    let Some(len_ptr) = data.atomic_u32((cap + diff - HDR_SZ) & (cap - 1)) else { return -EINVAL; };
+    let Some(len_ptr) = data.get(((cap + diff - HDR_SZ) & (cap - 1)) / 4) else { return -EINVAL; };
     let mut new_len = len_ptr.load(Ordering::Acquire) & !BUSY_BIT;
     if discard != 0 { new_len |= DISCARD_BIT; }
     len_ptr.swap(new_len, Ordering::AcqRel);
@@ -152,18 +152,19 @@ pub(super) fn bpftime_rs_ringbuf_submit(
 /// Drain committed records, invoking `cb` per payload; stops at a BUSY header
 /// or negative callback. Returns the count or that negative error.
 pub(super) fn bpftime_rs_ringbuf_fetch(
-    data: &ShmView, producer_pos: &AtomicU64, consumer_pos: &AtomicU64, max_ent: u32,
+    data: &ShmWords<'_, AtomicU32>, producer_pos: &AtomicU64, consumer_pos: &AtomicU64, max_ent: u32,
     cb: Option<RingbufFetchCb>, ctx: *mut c_void) -> i32 {
     let cap = max_ent as usize;
     if cap == 0 || !cap.is_power_of_two() { return -EINVAL; }
     let callback = match cb { Some(f) => f, None => return -EINVAL };
     let (mask, mut cons, mut cnt) = (cap - 1, load64(consumer_pos), 0i64);
+    if cons % 4 != 0 { return 0; }
     loop {
         let mut got_new_data = false;
         let prod = load64(producer_pos);
         while cons < prod {
             let off = (cons as usize) & mask;
-            let len = match data.atomic_u32(off) { Some(w) => w.load(Ordering::Acquire), None => return cnt as i32 };
+            let len = match data.get(off / 4) { Some(w) => w.load(Ordering::Acquire), None => return cnt as i32 };
             if len & BUSY_BIT != 0 { return cnt as i32; }
             got_new_data = true;
             let step = roundup_len(len);
@@ -172,7 +173,7 @@ pub(super) fn bpftime_rs_ringbuf_fetch(
                 let sample_off = match off.checked_add(HDR_SZ) {
                     Some(v) if v <= cap => v, _ => return cnt as i32,
                 };
-                let rc = callback(ctx, data.ptr(sample_off, 0).unwrap_or(ptr::null_mut()).cast::<c_void>(),
+                let rc = callback(ctx, data.ptr(sample_off / 4).cast::<c_void>(),
                                   (len & !HEADER_BITS) as usize);
                 if rc < 0 { store64(consumer_pos, cons); return rc; }
                 cnt = cnt.saturating_add(1);
@@ -247,7 +248,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_query(
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ringbuf_has_data(
     data: *const u8, consumer_pos: *const u64, producer_pos: *const u64, max_ent: u32) -> u8 {
-    let Some(data) = ShmView::new(data as *mut u8, max_ent as usize) else { return 0; };
+    let Some(data) = ShmWords::new(data as *mut AtomicU32, max_ent as usize / 4) else { return 0; };
     let consumer_pos = if consumer_pos.is_null() { return 0; } else { AtomicU64::from_ptr(consumer_pos as *mut u64) };
     let producer_pos = if producer_pos.is_null() { return 0; } else { AtomicU64::from_ptr(producer_pos as *mut u64) };
     core_safe::bpftime_rs_ringbuf_has_data(&data, consumer_pos, producer_pos, max_ent)
@@ -258,7 +259,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
     data: *mut u8, consumer_pos: *const u64, producer_pos: *mut u64, max_ent: u32,
     size: usize, fd: i32, err_out: *mut i32) -> *mut u8 {
     let fail = |rc| { if !err_out.is_null() { err_out.write(rc); } ptr::null_mut() };
-    let Some(data) = ShmView::new(data as *mut u8, max_ent as usize) else { return fail(-EINVAL); };
+    let Some(data) = ShmWords::new(data as *mut AtomicU32, max_ent as usize / 4) else { return fail(-EINVAL); };
     let consumer_pos = if consumer_pos.is_null() { return fail(-EINVAL); } else { AtomicU64::from_ptr(consumer_pos as *mut u64) };
     let producer_pos = if producer_pos.is_null() { return fail(-EINVAL); } else { AtomicU64::from_ptr(producer_pos as *mut u64) };
     match core_safe::bpftime_rs_ringbuf_reserve(&data, consumer_pos, producer_pos, max_ent, size, fd) { Ok(p) => p, Err(rc) => fail(rc) }
@@ -267,7 +268,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_reserve(
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
     data: *mut u8, max_ent: u32, sample: *const u8, discard: u8) -> i32 {
-    let Some(data) = ShmView::new(data as *mut u8, max_ent as usize) else { return -EINVAL; };
+    let Some(data) = ShmWords::new(data as *mut AtomicU32, max_ent as usize / 4) else { return -EINVAL; };
     core_safe::bpftime_rs_ringbuf_submit(&data, max_ent, sample, discard)
 }
 
@@ -275,7 +276,7 @@ pub unsafe extern "C" fn bpftime_rs_ringbuf_submit(
 pub unsafe extern "C" fn bpftime_rs_ringbuf_fetch(
     data: *const u8, producer_pos: *const u64, consumer_pos: *mut u64, max_ent: u32,
     cb: Option<RingbufFetchCb>, ctx: *mut c_void) -> i32 {
-    let Some(data) = ShmView::new(data as *mut u8, max_ent as usize) else { return -EINVAL; };
+    let Some(data) = ShmWords::new(data as *mut AtomicU32, max_ent as usize / 4) else { return -EINVAL; };
     let producer_pos = if producer_pos.is_null() { return -EINVAL; } else { AtomicU64::from_ptr(producer_pos as *mut u64) };
     let consumer_pos = if consumer_pos.is_null() { return -EINVAL; } else { AtomicU64::from_ptr(consumer_pos as *mut u64) };
     core_safe::bpftime_rs_ringbuf_fetch(&data, producer_pos, consumer_pos, max_ent, cb, ctx)
