@@ -1241,7 +1241,6 @@ pub unsafe extern "C" fn bpftime_rs_neutralize_core_poison(
     let code = core::slice::from_raw_parts_mut(p, count);
     audit::neutralize(code, |pc| notify(pc, context));
 }
-type PoisonNotify = Option<extern "C" fn(usize, *const u8)>;
 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_queue_stack_push(
