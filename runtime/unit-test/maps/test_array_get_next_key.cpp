@@ -18,7 +18,6 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <bpf_map/shared/kernel_user_map.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
 
 using namespace bpftime;
 
@@ -39,13 +38,10 @@ TEST_CASE("kernel mmapable array map indexes four-byte values by stride")
 	bpf_map_info info = {};
 	uint32_t info_len = sizeof(info);
 	REQUIRE(bpf_obj_get_info_by_fd(fd, &info, &info_len) == 0);
-	test_shm_name shm_name("KArrayStride");
-	shm_remove remover{ shm_name };
-	boost::interprocess::managed_shared_memory mem(
-		boost::interprocess::create_only, shm_name, 20 << 20);
+	test_managed_shm mem("KArrayStride", 20 << 20);
 	{
 		kernel_user_map_impl map(
-			shm_init_ctx(mem), shm_map_slot{ 7 },
+			shm_init_ctx(mem.shm), shm_map_slot{ 7 },
 			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY, info.id,
 			vs, n);
 		for (uint32_t k = 0; k < n; ++k) {

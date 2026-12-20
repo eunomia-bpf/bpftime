@@ -8,7 +8,6 @@
 // ringbuf_process_ring().
 #include "catch2/catch_test_macros.hpp"
 #include "../common_def.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -75,11 +74,9 @@ template <typename Pred> void wait_until(Pred pred)
 TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveWrapShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	test_managed_shm fixture("RingbufReserveWrapShm", 1 << 20);
+	auto &shm = fixture.shm;
+	const auto &shm_name = fixture.name;
 	const char *MAP_NAME = "ringbuf_reserve_mp_map";
 	auto *map_ptr = shm.construct<bpftime::ringbuf_map_impl>(MAP_NAME)(
 		RING_SIZE, shm);
@@ -161,11 +158,8 @@ TEST_CASE("Ringbuf reserve survives multi-lap wraparound under contention",
 TEST_CASE("Ringbuf reserve waits for a live lock holder",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveLiveHolderShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	test_managed_shm fixture("RingbufReserveLiveHolderShm", 1 << 20);
+	auto &shm = fixture.shm;
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = &map;
 	std::atomic<bool> holder_started{ false };
@@ -194,11 +188,8 @@ TEST_CASE("Ringbuf reserve waits for a live lock holder",
 TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	  "[ringbuf_map][reserve]")
 {
-	const std::string shm_name =
-		"RingbufReserveDeadHolderShm-" + std::to_string(getpid());
-	shm_remove remover(shm_name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, shm_name.c_str(), 1 << 20);
+	test_managed_shm fixture("RingbufReserveDeadHolderShm", 1 << 20);
+	auto &shm = fixture.shm;
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = &map;
 	int pipefd[2];
@@ -242,11 +233,8 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 TEST_CASE("Ringbuf skips discarded records and blocks consumption on BUSY",
 	  "[ringbuf_map][conformance]")
 {
-	const std::string name =
-		"RingbufDiscardBusy-" + std::to_string(getpid());
-	shm_remove remover(name.c_str());
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, name.c_str(), 1 << 20);
+	test_managed_shm fixture("RingbufDiscardBusy", 1 << 20);
+	auto &shm = fixture.shm;
 	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
 	auto *rb = &map;
 	struct item {

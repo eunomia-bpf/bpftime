@@ -9,26 +9,12 @@
 #include <cstdint>
 #include <random>
 #include <set>
-#include <string>
 #include <unistd.h>
 
 using namespace bpftime;
 using namespace boost::interprocess;
 
 namespace {
-struct bloom_test_shm {
-	std::string name;
-	shm_remove remover;
-	managed_shared_memory shm;
-
-	bloom_test_shm(const char *tag, size_t bytes = 1024 * 1024)
-		: name(std::string("BloomFilter_") + tag + "_" +
-		       std::to_string(getpid())),
-		  remover(std::string(name)),
-		  shm(create_only, name.c_str(), bytes)
-	{
-	}
-};
 
 // (1 - e^(-k*n/m))^k for the filter's power-of-two bit array of
 // max_entries * nr_hashes * 7 / 5 bits.
@@ -79,7 +65,7 @@ double measure_false_positive_rate(managed_shared_memory &shm, BloomHashAlgorith
 
 TEST_CASE("Bloom Filter Constructor Validation", "[bloom_filter][constructor]")
 {
-	bloom_test_shm env("ctor");
+	test_managed_shm env("BloomFilter_ctor", 1024 * 1024);
 	// map_init rejects invalid attributes with -EINVAL.
 	auto try_init = [&](uint32_t value_size, uint32_t max_entries,
 			    uint64_t map_extra) {
@@ -104,7 +90,7 @@ TEST_CASE("Bloom Filter Constructor Validation", "[bloom_filter][constructor]")
 
 TEST_CASE("Bloom filter push and peek preserve the map contract", "[bloom_filter]")
 {
-	bloom_test_shm env("basic");
+	test_managed_shm env("BloomFilter_basic", 1024 * 1024);
 	bloom_filter_map_data bf(env.shm, sizeof(int), 100, 5);
 	BloomFilter h{ bf._value_size, bf._nr_hashes, bf._hash_seed,
 		       bf._bit_array_mask, 0, bf.bit_array.data() };
@@ -136,7 +122,7 @@ TEST_CASE("Bloom filter push and peek preserve the map contract", "[bloom_filter
 TEST_CASE("Bloom filter spreads values across both hash algorithms",
 	  "[bloom_filter][false_positive]")
 {
-	bloom_test_shm env("distribution");
+	test_managed_shm env("BloomFilter_distribution", 1024 * 1024);
 	for (auto algo : { BloomHashAlgorithm::DJB2, BloomHashAlgorithm::JHASH }) {
 		const double measured = measure_false_positive_rate(
 			env.shm, algo, 5000, 5, 4000, 20000, 12345);

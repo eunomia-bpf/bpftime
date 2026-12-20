@@ -15,20 +15,16 @@
 #include "bpftime_shm.hpp"
 #include <cerrno>
 #include <cstdint>
-#include <string>
 #include <unistd.h>
 #include <variant>
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 TEST_CASE("bpf_map_handler separates helper and syscall origin for RDONLY/WRONLY",
 	  "[map_flags]")
 {
-	const std::string shm_name =
-		"_MAP_FLAGS_ORIGIN_TEST_" + std::to_string(getpid());
-	::shm_remove remover(shm_name.c_str());
-	managed_shared_memory segment(create_only, shm_name.c_str(), 4 << 20);
+	test_managed_shm holder("_MAP_FLAGS_ORIGIN_TEST_", 4 << 20);
+	auto &segment = holder.shm;
 	auto *manager = segment.construct<handler_manager>(
 		"_flags_origin_manager")(segment, MIN_MAX_FD_COUNT);
 

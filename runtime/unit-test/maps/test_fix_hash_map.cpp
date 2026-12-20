@@ -1,44 +1,24 @@
 #include "unit-test/common_def.hpp"
 #include <bpf_map/userspace/hash_table.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <cerrno>
 #include <linux/bpf.h>
 
-using namespace boost::interprocess;
 using namespace bpftime;
-
-namespace
-{
-struct shm_cleanup {
-	explicit shm_cleanup(const char *name) : name(name)
-	{
-		shared_memory_object::remove(name);
-	}
-	~shm_cleanup()
-	{
-		shared_memory_object::remove(name);
-	}
-	const char *name;
-};
-} // namespace
 
 TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 	  "[maps][hash][iteration]")
 {
-	static const test_shm_name shm_name("bpftime_fix_hash_iteration_test");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory segment(create_only, shm_name, 65536);
+	test_managed_shm segment("bpftime_fix_hash_iteration_test", 65536);
 
 	constexpr size_t requested_buckets = 10;
 	const size_t actual_buckets =
 		bpftime_hasher::next_pow2(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
-	hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
+	hash_map_impl map(segment.shm, requested_buckets, sizeof(uint32_t),
 			  sizeof(uint64_t));
 
 	uint32_t key = 0;
@@ -58,11 +38,9 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 TEST_CASE("Fixed hash map rejects invalid high-bit flags and full BPF_ANY inserts",
 	  "[maps][hash]")
 {
-	static const test_shm_name shm_name("bpftime_fix_hash_errors_test");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory segment(create_only, shm_name, 65536);
+	test_managed_shm segment("bpftime_fix_hash_errors_test", 65536);
 
-	hash_map_impl map(segment, 1, sizeof(uint32_t), sizeof(uint64_t));
+	hash_map_impl map(segment.shm, 1, sizeof(uint32_t), sizeof(uint64_t));
 	uint32_t key = 1, other_key = 2;
 	uint64_t v1 = 11, v2 = 22;
 
@@ -85,14 +63,12 @@ TEST_CASE("Fixed hash map rejects invalid high-bit flags and full BPF_ANY insert
 TEST_CASE("Fixed hash retains large keys through full capacity and churn",
 	  "[maps][hash]")
 {
-	static const test_shm_name shm_name("bpftime_fix_hash_large_keys");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory segment(create_only, shm_name, 1 << 20);
+	test_managed_shm segment("bpftime_fix_hash_large_keys", 1 << 20);
 	struct large_key {
 		uint64_t words[512]{};
 	};
 	constexpr int capacity = 16;
-	hash_map_impl map(segment, capacity, sizeof(large_key), sizeof(int));
+	hash_map_impl map(segment.shm, capacity, sizeof(large_key), sizeof(int));
 	large_key key;
 	for (int round = 0; round < 8; ++round) {
 		for (int i = 0; i < capacity; ++i) {

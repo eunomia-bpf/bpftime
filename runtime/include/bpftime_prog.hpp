@@ -100,7 +100,6 @@ class bpftime_prog {
 
 #endif
     private:
-	int bpftime_prog_set_insn(struct ebpf_inst *insn, size_t insn_cnt);
 	std::string name;
 	// vm at the first element
 	struct ebpf_vm *vm;

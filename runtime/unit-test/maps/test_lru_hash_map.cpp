@@ -8,8 +8,6 @@
 #include <bpf_map/userspace/hash_table.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include "../common_def.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -23,23 +21,10 @@
 #include <unistd.h>
 #endif
 
-using namespace boost::interprocess;
 using namespace bpftime;
 
 namespace
 {
-struct shm_cleanup {
-	explicit shm_cleanup(const char *name) : name(name)
-	{
-		shared_memory_object::remove(name);
-	}
-	~shm_cleanup()
-	{
-		shared_memory_object::remove(name);
-	}
-	const char *name;
-};
-
 size_t lru_count(lru_hash_map_impl &m)
 {
 	uint32_t cur = 0;
@@ -55,11 +40,9 @@ size_t lru_count(lru_hash_map_impl &m)
 TEST_CASE("LRU CLOCK steady-state eviction and large inline keys",
 	  "[lru_hash][evict]")
 {
-	const test_shm_name shm_name("LRUClockLargeShm");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory shm(create_only, shm_name, 8 << 20);
+	test_managed_shm shm("LRUClockLargeShm", 8 << 20);
 	constexpr size_t cap = 8192, extra = 2048;
-	lru_hash_map_impl m(shm, cap, sizeof(uint32_t), sizeof(uint64_t));
+	lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t), sizeof(uint64_t));
 	uint64_t v = 1;
 	for (uint32_t k = 0; k < cap; ++k)
 		REQUIRE(m.elem_update(&k, &v, BPF_NOEXIST) == 0);
@@ -71,7 +54,7 @@ TEST_CASE("LRU CLOCK steady-state eviction and large inline keys",
 
 	// Keys > 64 bytes evict cleanly without heap allocation.
 	constexpr size_t large_key_size = 96;
-	lru_hash_map_impl big_map(shm, 4, large_key_size, sizeof(uint64_t));
+	lru_hash_map_impl big_map(shm.shm, 4, large_key_size, sizeof(uint64_t));
 	auto make_key = [](uint64_t id) {
 		std::array<uint8_t, large_key_size> k{};
 		std::memcpy(k.data(), &id, sizeof(id));
@@ -95,12 +78,11 @@ TEST_CASE("LRU CLOCK hot-key survival under cold streaming",
 {
 	constexpr size_t cap = 4096, hot = 512, cold_inserts = 20000;
 	auto run = [](bool retouch) -> size_t {
-		const test_shm_name shm_name(
+		test_managed_shm shm(
 			retouch ? "LRUClockHotRetouchShm" :
-				  "LRUClockHotControlShm");
-		shm_cleanup cleanup(shm_name);
-		managed_shared_memory shm(create_only, shm_name, 4 << 20);
-		lru_hash_map_impl m(shm, cap, sizeof(uint32_t),
+				  "LRUClockHotControlShm",
+			4 << 20);
+		lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t),
 				    sizeof(uint64_t));
 		uint64_t v = 1;
 		for (uint32_t k = 0; k < cap; ++k)
@@ -129,13 +111,11 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 	  "[lru_hash][dead_owner]")
 {
 	for (size_t cap : { (size_t)1, (size_t)65 }) {
-		const test_shm_name shm_name("LRUClockLeakShm");
-		shm_cleanup cleanup(shm_name);
-		managed_shared_memory shm(create_only, shm_name, 2 << 20);
+		test_managed_shm shm("LRUClockLeakShm", 2 << 20);
 		const long page = sysconf(_SC_PAGESIZE);
 		const size_t val_sz = (size_t)page * 2;
-		auto *m = shm.construct<basic_hash_table<true>>(
-			"lru")(shm, cap, sizeof(uint32_t), val_sz);
+		auto *m = shm.shm.construct<basic_hash_table<true>>(
+			"lru")(shm.shm, cap, sizeof(uint32_t), val_sz);
 		void *buf = mmap(nullptr, val_sz, PROT_READ | PROT_WRITE,
 				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		REQUIRE(buf != MAP_FAILED);
@@ -168,11 +148,9 @@ TEST_CASE("LRU CLOCK eviction fails ENOMEM on a fully leaked slot pool",
 TEST_CASE("LRU CLOCK eviction succeeds while lookups re-set reference flags",
 	  "[lru_hash][capacity]")
 {
-	const test_shm_name shm_name("LRUClockConcurrentTouchShm");
-	shm_cleanup cleanup(shm_name);
-	managed_shared_memory shm(create_only, shm_name, 1024 * 1024);
+	test_managed_shm shm("LRUClockConcurrentTouchShm", 1024 * 1024);
 	for (uint32_t cap : { 1U, 2U }) {
-		lru_hash_map_impl m(shm, cap, sizeof(uint32_t), sizeof(uint64_t));
+		lru_hash_map_impl m(shm.shm, cap, sizeof(uint32_t), sizeof(uint64_t));
 		uint64_t v = 1;
 		for (uint32_t k = 0; k < cap; ++k)
 			REQUIRE(m.elem_update(&k, &v, BPF_ANY) == 0);

@@ -2,7 +2,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "../common_def.hpp"
-#include <boost/interprocess/managed_shared_memory.hpp>
 #include <cstdint>
 #include <cstring>
 #include <unistd.h>
@@ -42,10 +41,8 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 	  "delivered",
 	  "[ringbuf_map]")
 {
-	const test_shm_name SHM_NAME("RingbufMapWrapTestShmCatch2");
-	shm_remove remover((std::string(SHM_NAME)));
-	boost::interprocess::managed_shared_memory shm(
-		boost::interprocess::create_only, SHM_NAME, 1 << 20);
+	test_managed_shm fixture("RingbufMapWrapTestShmCatch2", 1 << 20);
+	auto &shm = fixture.shm;
 
 	const uint32_t max_ent = getpagesize();
 	bpftime::ringbuf_map_impl map(max_ent, shm);

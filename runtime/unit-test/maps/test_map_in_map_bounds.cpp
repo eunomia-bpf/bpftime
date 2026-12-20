@@ -1,43 +1,21 @@
 #include "unit-test/common_def.hpp"
 #include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <string>
 #include <thread>
 #include <unistd.h>
 
-using namespace boost::interprocess;
 using namespace bpftime;
-
-namespace
-{
-struct shm_cleanup {
-	explicit shm_cleanup(const char *name) : name(name)
-	{
-		shared_memory_object::remove(name);
-	}
-	~shm_cleanup()
-	{
-		shared_memory_object::remove(name);
-	}
-	const char *name;
-};
-} // namespace
 
 TEST_CASE("Map-in-map syscall lookup rejects empty slots and zero inner fd",
 	  "[maps][map_in_map]")
 {
-	const std::string shm_name =
-		"bpftime_map_in_map_empty_" + std::to_string(getpid());
-	shm_cleanup cleanup(shm_name.c_str());
-	managed_shared_memory segment(create_only, shm_name.c_str(), 128 * 1024);
+	test_managed_shm segment("bpftime_map_in_map_empty_", 128 * 1024);
 
-	array_map_impl arr(array_map_kind::MAP_OF_MAPS, segment, 2);
+	array_map_impl arr(array_map_kind::MAP_OF_MAPS, segment.shm, 2);
 	uint32_t key = 0, invalid_key = 2;
 	int inner_fd = 17, replacement = 23;
 	REQUIRE(arr.elem_lookup_userspace(&key) == nullptr);
@@ -52,7 +30,7 @@ TEST_CASE("Map-in-map syscall lookup rejects empty slots and zero inner fd",
 		CHECK(errno == EDOM);
 	}
 
-	hash_map_of_maps_impl hmap(segment, sizeof(uint32_t), 4, 0);
+	hash_map_of_maps_impl hmap(segment.shm, sizeof(uint32_t), 4, 0);
 	uint32_t hkey = 7;
 	errno = EDOM;
 	REQUIRE(hmap.elem_lookup_userspace(&hkey) == nullptr);
@@ -69,11 +47,8 @@ TEST_CASE("Map-in-map syscall lookup rejects empty slots and zero inner fd",
 TEST_CASE("Hash-of-maps lookups stay atomic and immune to slot reuse",
 	  "[maps][map_in_map]")
 {
-	const std::string shm_name =
-		"bpftime_hash_of_maps_conc_" + std::to_string(getpid());
-	shm_cleanup cleanup(shm_name.c_str());
-	managed_shared_memory segment(create_only, shm_name.c_str(), 128 * 1024);
-	hash_map_of_maps_impl map(segment, sizeof(uint32_t), 4, 0);
+	test_managed_shm segment("bpftime_hash_of_maps_conc_", 128 * 1024);
+	hash_map_of_maps_impl map(segment.shm, sizeof(uint32_t), 4, 0);
 
 	// 1. Concurrent updates never produce a torn inner id.
 	const int ids[2] = { 0x01020304, 0x7f6e5d4c };
