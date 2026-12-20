@@ -47,13 +47,13 @@ unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
     (c ^ b).wrapping_sub(b.rotate_left(24))
 }
 #[forbid(unsafe_code)]
-pub(crate) fn bpftime_rs_bloom_bits_needed(entries: u32, hashes: u32) -> u64 {
+pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
     ((entries as u64 * hashes as u64).saturating_mul(7) / 5)
         .clamp(64, 1 << 31)
         .next_power_of_two()
 }
 impl BloomFilter {
-    unsafe fn apply(&self, value: *const u8, push: bool) -> i64 {
+    pub(crate) unsafe fn apply(&self, value: *const u8, push: bool) -> i64 {
         if self.bits.is_null() || value.is_null() || self.value_size == 0 || self.nr_hashes == 0 {
             return -EINVAL;
         }
@@ -82,16 +82,11 @@ impl BloomFilter {
         0
     }
 }
-pub(crate) unsafe fn bpftime_rs_bloom_push(
-    h: *mut BloomFilter,
-    value: *const u8,
+#[forbid(unsafe_code)]
+pub(crate) fn access(
+    h: Option<&BloomFilter>,
     flags: u64,
+    run: impl FnOnce(&BloomFilter) -> i64,
 ) -> i64 {
-    if h.is_null() || flags != 0 {
-        return -EINVAL;
-    }
-    (*h).apply(value, true)
-}
-pub(crate) unsafe fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 {
-    h.as_ref().map_or(-EINVAL, |m| m.apply(value, false))
+    h.filter(|_| flags == 0).map_or(-EINVAL, run)
 }

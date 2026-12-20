@@ -13,7 +13,7 @@
 use crate::sys::{
     fail, prog_fd, prog_id, read_key, store_i32, BpfSyscall, E2BIG, EEXIST, EINVAL, ENOENT,
 };
-use core::ptr::{copy_nonoverlapping, null_mut};
+use core::ptr::null_mut;
 
 const BPF_ANY: u64 = 0; // kernel update flags; only the low 32 bits are valid
 const BPF_NOEXIST: u64 = 1;
@@ -38,140 +38,57 @@ const fn prog_entry(fd: i32) -> i32 {
 pub fn stride(value_size: u32) -> usize {
     (value_size as usize + 7) & !7
 }
-unsafe fn dense_index(
-    data: *const u8,
-    key: *const u8,
-    max_entries: u32,
-    flags: u64,
-) -> Result<u32, i64> {
-    if data.is_null() || key.is_null() || !update_flags_valid(flags) {
+// Ordinary arrays are the single-slot case of the same checked geometry.
+#[forbid(unsafe_code)]
+pub(crate) fn lookup(
+    data: *mut u8,
+    (stride, n, slots): (usize, u32, u32),
+    key: Option<u32>,
+    cpu: i32,
+) -> Result<*mut u8, i64> {
+    let index = key.ok_or(-ENOENT)?;
+    if cpu as u32 >= slots {
         return Err(-EINVAL);
     }
-    let index = read_key(key);
-    if index < max_entries && (flags & 0xFFFF_FFFF) == BPF_NOEXIST {
-        return Err(-EEXIST);
+    if data.is_null() || index >= n {
+        return Err(-ENOENT);
     }
-    if index >= max_entries {
-        Err(-E2BIG)
-    } else {
-        Ok(index)
-    }
+    let pos = (index as usize)
+        .checked_mul(slots as usize)
+        .and_then(|i| i.checked_add(cpu as usize))
+        .and_then(|i| i.checked_mul(stride))
+        .ok_or(-EINVAL)?;
+    Ok(data.wrapping_add(pos))
 }
 #[forbid(unsafe_code)]
-fn percpu_slot(
+pub(crate) fn update(
     data: *mut u8,
-    stride: usize,
-    slot_count: u32,
-    index: u32,
-    cpu: u32,
-) -> Option<*mut u8> {
-    let linear = (index as usize)
-        .checked_mul(slot_count as usize)?
-        .checked_add(cpu as usize)?;
-    Some(data.wrapping_add(linear.checked_mul(stride)?))
-}
-
-pub(crate) unsafe fn lookup(
-    data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
-    key: *const u8,
-) -> *mut u8 {
-    if data.is_null() {
-        return null_mut();
-    }
-    let index = read_key(key);
-    if index >= max_entries {
-        return null_mut();
-    }
-    (index as usize)
-        .checked_mul(value_size)
-        .map_or(null_mut(), |off| data.wrapping_add(off))
-}
-#[inline]
-unsafe fn copy_value(dst: *mut u8, src: *const u8, size: usize) {
-    match size {
-        8 => copy_nonoverlapping(src, dst, 8),
-        4 => copy_nonoverlapping(src, dst, 4),
-        _ => copy_nonoverlapping(src, dst, size),
-    }
-}
-pub(crate) unsafe fn update(
-    data: *mut u8,
-    value_size: usize,
-    max_entries: u32,
-    key: *const u8,
-    value: *const u8,
+    (stride, n, slots): (usize, u32, u32),
+    key: Option<u32>,
+    cpu: Option<i32>,
     flags: u64,
-) -> i64 {
-    if value.is_null() {
-        return -EINVAL;
-    }
-    let index = match dense_index(data, key, max_entries, flags) {
-        Ok(i) => i,
-        Err(rc) => return rc,
-    };
-    let offset = match (index as usize).checked_mul(value_size) {
-        Some(v) => v,
-        None => return -E2BIG,
-    };
-    copy_value(data.add(offset), value, value_size);
-    0
-}
-pub(crate) unsafe fn percpu_lookup(
-    data: *mut u8,
-    stride: usize,
-    max_entries: u32,
-    slot_count: u32,
-    key: *const u8,
-    cpu: i32,
-    err_out: *mut i32,
-) -> *mut u8 {
-    if key.is_null() {
-        return fail(err_out, -ENOENT);
-    }
-    if cpu < 0 || cpu as u32 >= slot_count {
-        return fail(err_out, -EINVAL);
-    }
-    let index = read_key(key);
-    if data.is_null() || index >= max_entries {
-        return fail(err_out, -ENOENT);
-    }
-    percpu_slot(data, stride, slot_count, index, cpu as u32)
-        .unwrap_or_else(|| fail(err_out, -EINVAL))
-}
-pub(crate) unsafe fn percpu_update(
-    data: *mut u8,
-    (stride, max_entries, slot_count): (usize, u32, u32),
-    key: *const u8,
-    value: *const u8,
-    value_size: usize,
-    flags: u64,
-    cpu: i32,
+    copy: impl FnOnce(*mut u8),
 ) -> i64 {
     if !update_flags_valid(flags) {
         return -EINVAL;
     }
-    if key.is_null() {
-        return -ENOENT;
-    }
-    // Reject an out-of-range CPU before computing any offset, so a zero-CPU
-    // map cannot be written out of bounds.
-    if cpu < 0 || (cpu as u32) >= slot_count {
+    let Some(i) = key else {
+        return if cpu.is_some() { -ENOENT } else { -EINVAL };
+    };
+    let c = cpu.unwrap_or(0) as u32;
+    if data.is_null() || c >= slots {
         return -EINVAL;
     }
-    if value.is_null() {
-        return -EINVAL;
+    if i >= n {
+        return -E2BIG;
     }
-    let index = match dense_index(data, key, max_entries, flags) {
-        Ok(i) => i,
-        Err(rc) => return rc,
+    if flags as u32 == BPF_NOEXIST as u32 {
+        return -EEXIST;
+    }
+    let Ok(dst) = lookup(data, (stride, n, slots), key, c as i32) else {
+        return -E2BIG;
     };
-    let slot = match percpu_slot(data, stride, slot_count, index, cpu as u32) {
-        Some(p) => p,
-        None => return -E2BIG,
-    };
-    copy_value(slot, value, value_size);
+    copy(dst);
     0
 }
 #[forbid(unsafe_code)]

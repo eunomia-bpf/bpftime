@@ -1019,4 +1019,179 @@ void bpftime_shm::reset_server_state()
 	}
 	manager->clear_all(segment);
 }
+
+// Typed segment operations contain allocation failures before returning to
+// Rust.
+struct map_binding {
+	const bpf_map_handler &map;
+	managed_shared_memory &mem;
+	void *raw;
+	const MapPlan &p;
+	template <class T, class... Args> int storage(Args &&...args)
+	{
+		if (raw)
+			mem.destroy_ptr(static_cast<T *>(raw));
+		else {
+			auto *ptr =
+				shm_construct<T>(mem, anonymous_instance,
+						 std::forward<Args>(args)...);
+			if constexpr (std::is_same_v<T, array_map_impl> ||
+				      std::is_same_v<T, hash_map_impl>)
+				map.data = ptr->data;
+			map.install_external_map_impl(ptr, mem);
+		}
+		return 0;
+	}
+};
+extern "C" {
+#define MAP_STORAGE(name, T, ...)                                              \
+	int bpftime_host_##name(map_binding &b)                                \
+	try {                                                                  \
+		return b.storage<T>(__VA_ARGS__);                              \
+	} catch (const std::bad_alloc &) {                                     \
+		return -ENOMEM;                                                \
+	}
+MAP_STORAGE(array, array_map_impl, b.mem, b.p)
+MAP_STORAGE(hash, hash_map_impl, b.mem, b.p)
+MAP_STORAGE(queue, queue_stack_map_data, b.mem, b.p)
+MAP_STORAGE(ring, ringbuf_map_impl, b.p.entries, b.mem)
+MAP_STORAGE(bloom, bloom_filter_map_data, b.mem, b.p.size, b.p.entries,
+	    b.p.hashes, BloomHashAlgorithm::JHASH)
+MAP_STORAGE(trace, stack_trace_map_data, b.mem, b.p.key, b.p.size, b.p.entries)
+MAP_STORAGE(trie, lpm_trie_storage, shm_init_ctx(b.mem), b.p.key, b.p.size,
+	    b.p.entries)
+#undef MAP_STORAGE
+int bpftime_host_kernel(map_binding &b)
+try {
+	if (b.raw) {
+		bpftime_kernel_user_map_free(b.p.ty, b.raw, b.mem);
+		return 0;
+	}
+	int rc = 0;
+	auto *ptr = bpftime_kernel_user_map_alloc(b.p.id, b.map.name,
+						  b.map.attr, b.mem, &rc);
+	if (ptr)
+		b.map.install_external_map_impl(ptr, b.mem);
+	return ptr ? 0 : rc;
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+int bpftime_host_gpu(map_binding &b)
+try {
+	return bpftime_gpu_map_alloc(b.p.id, b.map.name, &b.map.attr);
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+int bpftime_host_extension(map_binding &b, const bpftime_map_ops *ops)
+try {
+	return ops->alloc_map(b.p.id, b.map.name, b.map.attr);
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+bool bpftime_host_extensions_enabled()
+{
+	return bpftime_get_runtime_config().allow_non_buildin_map_types;
+}
+void bpftime_host_detach(map_binding &b, map_refs *last)
+{
+	b.mem.destroy_ptr(last);
+	b.map.map_impl_ptr = nullptr;
+	b.map.map_refcnt_ptr = nullptr;
+	b.map.data = nullptr;
+}
+}
+#ifdef BPFTIME_BUILD_WITH_LIBBPF
+static constexpr bool with_libbpf = true;
+#else
+static constexpr bool with_libbpf = false;
+#endif
+int bpf_map_handler::map_init(managed_shared_memory &mem)
+{
+	map_binding b{ *this, mem, map_impl_ptr.get(), plan };
+	return bpftime_rs_map_init(&b, &plan, b.raw, id, int(type),
+				   attr.key_size, attr.value_size,
+				   attr.max_ents, attr.flags, attr.map_extra,
+				   getpagesize(), with_libbpf);
+}
+void bpf_map_handler::map_free(managed_shared_memory &mem) const
+{
+	map_binding b{ *this, mem, map_impl_ptr.get(), plan };
+	bpftime_rs_map_free(&b, &plan, b.raw, map_refcnt_ptr.get());
+}
+int bpftime_register_map_ops(int type, bpftime_map_ops *ops)
+{
+	return bpftime_rs_register_map_ops(type, ops);
+}
+void bpf_map_handler::install_external_map_impl(
+	void *raw, managed_shared_memory &mem) const
+{
+	map_impl_ptr = raw;
+	if (!map_refcnt_ptr)
+		map_refcnt_ptr =
+			shm_construct<map_refs>(mem, anonymous_instance);
+}
+extern "C" {
+int32_t *bpftime_host_fd_slot()
+{
+	static thread_local int32_t slot;
+	return &slot;
+}
+void *bpftime_host_pool(lpm_trie_storage *s)
+{
+	return s->pool.data();
+}
+StackTraceMap bpftime_host_trace_view(stack_trace_map_data *s)
+{
+	return s->view();
+}
+BloomFilter bpftime_host_bloom_view(bloom_filter_map_data *b)
+{
+	return { b->_value_size,
+		 b->_nr_hashes,
+		 b->_hash_seed,
+		 b->_bit_array_mask,
+		 1,
+		 b->bit_array.data() };
+}
+QueueStackMap bpftime_host_queue_view(queue_stack_map_data *q, bool stack)
+{
+	return { uint8_t(stack), q->_value_size, q->_max_entries,
+		 q->data.data(), &q->state };
+}
+bpftime_shm_lock_t *bpftime_host_hash_locks(hash_map_impl *h)
+{
+	return h->locks;
+}
+bpftime_shm_lock_t *bpftime_host_queue_lock(queue_stack_map_data *q)
+{
+	return &q->lock;
+}
+bpftime_shm_lock_t *bpftime_host_trie_lock(lpm_trie_storage *s)
+{
+	return &s->write_lock;
+}
+
+void *bpftime_host_kernel_lookup(int type, void *raw, const void *key)
+{
+	return bpftime_kernel_user_map_lookup(type, raw, key);
+}
+long bpftime_host_kernel_update(int type, void *raw, const void *k,
+				const void *v, uint64_t f)
+{
+	return bpftime_kernel_user_map_update(type, raw, k, v, f);
+}
+long bpftime_host_kernel_delete(int type, void *raw, const void *k)
+{
+	return bpftime_kernel_user_map_delete(type, raw, k);
+}
+int bpftime_host_kernel_next(int type, void *raw, const void *k, void *v)
+{
+	return bpftime_kernel_user_map_next_key(type, raw, k, v);
+}
+}
 } // namespace bpftime
+// Keep the original C++ registration symbol for existing clients.
+extern "C" int bpftime_register_map_ops(int type, bpftime::bpftime_map_ops *ops)
+{
+	return bpftime::bpftime_register_map_ops(type, ops);
+}

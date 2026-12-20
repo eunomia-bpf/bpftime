@@ -8,12 +8,12 @@ use core::{
     sync::atomic::{AtomicU64, Ordering::*},
 };
 const EMPTY: u32 = u32::MAX;
-impl StackTraceMap {
-    unsafe fn at<'a>(h: *mut Self) -> Option<&'a Self> {
-        h.as_ref()
-            .filter(|m| !m.buckets.is_null() && !m.slots.is_null() && !m.free_head.is_null())
-    }
+#[forbid(unsafe_code)]
+pub(crate) fn valid(h: Option<&StackTraceMap>) -> Option<&StackTraceMap> {
+    h.filter(|m| !m.buckets.is_null() && !m.slots.is_null() && !m.free_head.is_null())
+}
 
+impl StackTraceMap {
     #[forbid(unsafe_code)]
     fn slot(&self, i: u32) -> *mut u64 {
         self.slots.wrapping_add(i as usize * self.stride as usize)
@@ -54,40 +54,44 @@ impl StackTraceMap {
             })
     }
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_layout(
-    entries: u32,
-    depth: u32,
-    pool: *mut u32,
-    stride: *mut u32,
-    bytes: *mut u64,
+#[forbid(unsafe_code)]
+pub(crate) fn layout(n: u32, depth: u32) -> Option<(u32, u32, usize)> {
+    let pool = n.checked_add(64).filter(|&p| n != 0 && p < EMPTY)?;
+    let stride = depth.checked_add(1)?;
+    Some((
+        pool,
+        stride,
+        (pool as usize)
+            .checked_mul(stride as usize)?
+            .checked_mul(8)?,
+    ))
+}
+#[forbid(unsafe_code)]
+pub(crate) fn write_layout(
+    n: u32,
+    d: u32,
+    out: (Option<&mut u32>, Option<&mut u32>, Option<&mut u64>),
 ) -> u8 {
-    if pool.is_null() || stride.is_null() || bytes.is_null() {
-        return 0;
-    }
-    let Some(p) = entries
-        .checked_add(64)
-        .filter(|p| entries != 0 && *p < EMPTY)
-    else {
+    let ((Some(p), Some(s), Some(b)), Some((pool, stride, len))) = (out, layout(n, d)) else {
         return 0;
     };
-    let Some(s) = depth.checked_add(1) else {
-        return 0;
-    };
-    let Some(b) = (p as usize)
-        .checked_mul(s as usize)
-        .and_then(|w| w.checked_mul(8))
-    else {
-        return 0;
-    };
-    ptr::write(pool, p);
-    ptr::write(stride, s);
-    ptr::write(bytes, b as u64);
+    (*p, *s, *b) = (pool, stride, len as u64);
     1
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_init(h: *mut StackTraceMap) {
-    let Some(m) = StackTraceMap::at(h) else {
-        return;
-    };
+#[forbid(unsafe_code)]
+pub(crate) fn trace_plan(key: u32, size: u32, n: u32) -> StackTraceMap {
+    match layout(n, size / 8) {
+        Some((pool_size, stride, _)) if key == 4 && size.is_multiple_of(8) => StackTraceMap {
+            max_entries: n,
+            max_stack_entries: size / 8,
+            pool_size,
+            stride,
+            ..Default::default()
+        },
+        _ => StackTraceMap::default(),
+    }
+}
+pub(crate) unsafe fn init(m: &StackTraceMap) {
     for i in 0..m.max_entries {
         m.bucket(i).store(EMPTY as u64, Relaxed);
     }
@@ -104,29 +108,24 @@ fn combine(seed: u64, value: u64) -> u64 {
         .wrapping_add(seed << 6)
         .wrapping_add(seed >> 2)
 }
-pub(crate) unsafe fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 {
-    if frames.is_null() && count != 0 {
+#[forbid(unsafe_code)]
+pub(crate) fn hash_frames(count: usize, missing: bool, read: impl Fn(usize) -> u64) -> u64 {
+    if missing && count != 0 {
         return 0;
     }
-    (0..count).fold(combine(0, count as u64), |seed, i| {
-        combine(seed, ptr::read_unaligned(frames.add(i)))
-    })
+    (0..count).fold(combine(0, count as u64), |seed, i| combine(seed, read(i)))
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
-    h: *mut StackTraceMap,
+pub(crate) unsafe fn fill(
+    m: &StackTraceMap,
     frames: *const u64,
     count: usize,
-    reuse: u8,
-    fast: u8,
+    (reuse, fast): (u8, u8),
 ) -> i64 {
-    let Some(m) = StackTraceMap::at(h) else {
-        return -EINVAL;
-    };
     if m.max_entries == 0 || (frames.is_null() && count != 0) {
         return -EINVAL;
     }
     let n = count.min(m.max_stack_entries as usize) as u32;
-    let id = bpftime_rs_hash_stack_frames(frames, count)
+    let id = hash_frames(count, false, |i| frames.add(i).read_unaligned())
         .checked_rem(m.max_entries as u64)
         .unwrap_or(0) as u32;
     let bucket = m.bucket(id);
@@ -170,10 +169,7 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_fill(
     }
     id as i64
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 {
-    let Some(m) = StackTraceMap::at(h) else {
-        return ptr::null_mut();
-    };
+pub(crate) unsafe fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
     if key >= m.max_entries {
         return ptr::null_mut();
     }
@@ -184,14 +180,7 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u3
         m.slot(index).add(1)
     }
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_remove(
-    h: *mut StackTraceMap,
-    key: u32,
-    out: *mut u64,
-) -> i64 {
-    let Some(m) = StackTraceMap::at(h) else {
-        return -EINVAL;
-    };
+pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     if key >= m.max_entries {
         return -ENOENT;
     }
@@ -207,12 +196,8 @@ pub(crate) unsafe fn bpftime_rs_stacktrace_remove(
     m.transfer(Some(index));
     0
 }
-pub(crate) unsafe fn bpftime_rs_stacktrace_next_key(
-    h: *mut StackTraceMap,
-    key: *const u32,
-    next: *mut u32,
-) -> i64 {
-    let Some(m) = StackTraceMap::at(h) else {
+pub(crate) unsafe fn next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
+    let Some(m) = valid(h.as_ref()) else {
         return -EINVAL;
     };
     if next.is_null() {
