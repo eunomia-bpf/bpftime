@@ -277,7 +277,6 @@ jobs:
           else
             dnf install -y curl openssl openssl-devel which
           fi
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
