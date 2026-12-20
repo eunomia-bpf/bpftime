@@ -4,8 +4,9 @@ use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, EXEC_EVENT, EXIT_EVENT};
 use super::{close, open, read, Addr, Str};
 use core::ffi::{c_char, CStr};
+use core::ptr::null_mut;
 
-type Original = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
+type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
 #[repr(C)]
 pub struct Trace<'a> {
     pub slots: &'a Slots,
@@ -13,6 +14,8 @@ pub struct Trace<'a> {
 }
 
 extern "C" {
+    fn bpftime_trace_current(cb: &mut Addr, orig: &mut Hook) -> *const Slots;
+    fn bpftime_trace_publish(orig: Hook) -> bool;
     fn bpftime_trace_store(callbacks: Addr, index: usize, src: Addr);
     fn bpftime_trace_run(callbacks: Addr, index: usize, data: Addr, len: usize);
     fn bpftime_trace_enter() -> bool;
@@ -31,12 +34,8 @@ const O_DIRECTORY: i32 = 0x4000;
 const O_DIRECTORY: i32 = 0x10000;
 
 pub fn tracefs_available() -> bool {
-    let fd = unsafe {
-        open(
-            c"/sys/kernel/tracing/events/syscalls".as_ptr(),
-            O_CLOEXEC | O_DIRECTORY,
-        )
-    };
+    let path = c"/sys/kernel/tracing/events/syscalls";
+    let fd = unsafe { open(path.as_ptr(), O_CLOEXEC | O_DIRECTORY) };
     if fd >= 0 {
         unsafe { close(fd) };
     }
@@ -112,7 +111,7 @@ pub fn with_override(run: impl FnOnce()) -> Option<i64> {
     let mut value = None;
     unsafe { bpftime_trace_override(Some(set), core::ptr::from_mut(&mut value).cast()) };
     run();
-    unsafe { bpftime_trace_override(None, core::ptr::null_mut()) };
+    unsafe { bpftime_trace_override(None, null_mut()) };
     value
 }
 
@@ -132,7 +131,7 @@ extern "C" fn bpftime_trace_attach(t: Trace, kind: i32, data: Option<&Probe>, cb
 #[no_mangle]
 extern "C" fn bpftime_trace_detach(t: Trace, id: i32) -> i32 {
     t.slots.detach(id, |i| unsafe {
-        bpftime_trace_store(t.callbacks, i, core::ptr::null_mut())
+        bpftime_trace_store(t.callbacks, i, null_mut())
     })
 }
 
@@ -142,11 +141,42 @@ extern "C" fn bpftime_trace_process(t: Trace, exec: bool) {
 }
 
 #[no_mangle]
-extern "C" fn bpftime_trace_dispatch(t: Trace, orig: Option<Original>, call: &[i64; 10]) -> i64 {
-    t.dispatch(call, || {
-        let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
-        orig.map_or(-38, |fptr| fptr(nr, a, b, c, d, e, f, ip, sp, bp))
-    })
+extern "C" fn bpftime_trace_dispatch(t: Trace, orig: Hook, call: &[i64; 10]) -> i64 {
+    t.dispatch(call, || invoke(orig, call))
+}
+
+fn invoke(orig: Hook, call: &[i64; 10]) -> i64 {
+    let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
+    orig.map_or(-38, |fptr| fptr(nr, a, b, c, d, e, f, ip, sp, bp))
+}
+
+#[no_mangle]
+extern "C" fn _bpftime__syscall_dispatcher(
+    nr: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    ip: i64,
+    sp: i64,
+    bp: i64,
+) -> i64 {
+    let call = [nr, a, b, c, d, e, f, ip, sp, bp];
+    let (mut callbacks, mut orig) = (null_mut(), None);
+    match unsafe { bpftime_trace_current(&mut callbacks, &mut orig).as_ref() } {
+        Some(slots) => bpftime_trace_dispatch(Trace { slots, callbacks }, orig, &call),
+        None => invoke(orig, &call),
+    }
+}
+
+#[no_mangle]
+extern "C" fn _bpftime__setup_syscall_hooker_callback(hook: Option<&mut Hook>) {
+    let Some(hook) = hook else { return };
+    if unsafe { bpftime_trace_publish(*hook) } {
+        *hook = Some(_bpftime__syscall_dispatcher);
+    }
 }
 
 #[test]
