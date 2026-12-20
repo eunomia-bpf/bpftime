@@ -5,6 +5,7 @@
 #include "process_filter.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@ bool injected_with_frida = true;
 enum agent_state { UNINITIALIZED, INITIALIZING, READY, UPDATING, EXITING };
 static _Atomic enum agent_state state;
 static _Atomic pid_t agent_pid;
+static pid_t session_pid;
 static _Thread_local unsigned loader_depth
 	__attribute__((tls_model("initial-exec")));
 
@@ -47,8 +49,21 @@ void configure_logger(const char *sink)
 
 void quiesce_agent_for_process_exit(void)
 {
-	if (atomic_exchange(&state, EXITING) != EXITING)
-		quiesce_callbacks();
+	enum agent_state current = state;
+	for (;;) {
+		if (current == EXITING)
+			return;
+		// Never wait on our own update or a thread lost across fork.
+		if (current == UPDATING && !loader_depth &&
+		    session_pid == getpid()) {
+			sched_yield();
+			current = state;
+			continue;
+		}
+		if (atomic_compare_exchange_strong(&state, &current, EXITING))
+			break;
+	}
+	quiesce_callbacks();
 }
 
 // Serialize control and late attachment without waiting on the host loader.
@@ -99,6 +114,8 @@ void bpftime_agent_main(const char *data, int *stay_resident)
 #ifdef __linux__
 #include <limits.h>
 #include <link.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 
 typedef int (*main_fn)(int, char **, char **);
 static main_fn original_main;
@@ -125,45 +142,128 @@ int __libc_start_main(main_fn main, int argc, char **argv, main_fn init,
 
 typedef void *(*dlopen_fn)(const char *, int);
 
-// glibc sees the interposer as the caller. Search the original caller's
-// expanded RUNPATH for bare names and leave system paths to the loader.
-static void *open_by_name(dlopen_fn open_dso, const char *name, int flags,
-			  const void *caller)
+// Only ORIGIN depends on the calling object. Keep LIB and PLATFORM for
+// ld.so's own token expansion (multiarch directory and CPU selection).
+static const char *expand_origin(struct link_map *map, const char *name,
+				 char *path)
 {
-	Dl_info info;
-	void *map = NULL;
-	union {
-		Dl_serinfo paths;
-		char storage[4096];
-	} dirs;
-	if (!dladdr1(caller, &info, &map, RTLD_DL_LINKMAP) || !map ||
-	    dlinfo(map, RTLD_DI_SERINFOSIZE, &dirs.paths) ||
-	    dirs.paths.dls_size < sizeof(Dl_serinfo) ||
-	    dirs.paths.dls_size > sizeof(dirs))
-		return open_dso(name, flags);
-	void *handle = open_dso(name, flags | RTLD_NOLOAD);
-	if (handle)
-		return handle;
-	(void)dlerror();
-	if (dlinfo(map, RTLD_DI_SERINFO, &dirs.paths))
-		return open_dso(name, flags);
+	char *origin = path + PATH_MAX;
+	// The main executable can have a lazy, still-null l_origin.
+	if (!map->l_name || !*map->l_name) {
+		ssize_t n = readlink("/proc/self/exe", origin, PATH_MAX);
+		if (n <= 0 || n == PATH_MAX)
+			return name;
+		origin[n] = 0;
+		char *slash = strrchr(origin, '/');
+		if (!slash)
+			return name;
+		*slash = 0;
+	} else if (dlinfo(map, RTLD_DI_ORIGIN, origin)) {
+		return name;
+	}
+	size_t len = strlen(origin), used = 0;
+	for (const char *p = name; *p;) {
+		size_t token = 0;
+		if (!strncmp(p, "${ORIGIN}", 9))
+			token = 9;
+		else if (!strncmp(p, "$ORIGIN", 7) &&
+			 !(p[7] == '_' || (p[7] >= '0' && p[7] <= '9') ||
+			   (p[7] >= 'A' && p[7] <= 'Z') ||
+			   (p[7] >= 'a' && p[7] <= 'z')))
+			token = 7;
+		size_t n = token ? len : 1;
+		if (n >= PATH_MAX - used)
+			return name;
+		memcpy(path + used, token ? origin : p, n);
+		used += n;
+		p += token ? token : 1;
+	}
+	path[used] = 0;
+	return path;
+}
 
-	char path[PATH_MAX];
+// Check the failed candidate without consuming an unrelated dlerror or
+// depending on its locale. Only an incompatible class permits a retry.
+static bool wrong_class(const char *path)
+{
+	unsigned char ident[EI_NIDENT];
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return false;
+	ssize_t n = read(fd, ident, sizeof(ident));
+	close(fd);
+	return n == sizeof(ident) && !memcmp(ident, ELFMAG, SELFMAG) &&
+	       ident[EI_CLASS] ==
+		       (sizeof(void *) == 8 ? ELFCLASS32 : ELFCLASS64);
+}
+
+static void *search_dirs(dlopen_fn open_dso, const char *name, int flags,
+			 Dl_serinfo *dirs)
+{
+	char *path = (char *)dirs + dirs->dls_size;
 	size_t len = strlen(name);
-	const Dl_serpath *entry = dirs.paths.dls_serpath;
-	for (unsigned i = 0; i < dirs.paths.dls_cnt; ++i, ++entry) {
+	for (unsigned i = 0; i < dirs->dls_cnt; ++i) {
+		const Dl_serpath *entry = &dirs->dls_serpath[i];
 		if (!entry->dls_name || (entry->dls_flags & LA_SER_DEFAULT))
 			continue;
 		size_t n = strlen(entry->dls_name);
-		if (n + len + 2 > sizeof(path))
+		if (n + len + 2 > PATH_MAX)
 			continue;
 		memcpy(path, entry->dls_name, n);
 		path[n] = '/';
 		memcpy(path + n + 1, name, len + 1);
-		if (!access(path, F_OK))
-			return open_dso(path, flags);
+		if (access(path, F_OK))
+			continue;
+		void *handle = open_dso(path, flags);
+		if (handle || !wrong_class(path))
+			return handle;
+		(void)dlerror();
 	}
 	return open_dso(name, flags);
+}
+
+// The caller may have a very small stack. Use private, reentrant scratch
+// only for token expansion and a cold search through the caller's RUNPATH.
+static void *open_by_name(dlopen_fn open_dso, const char *name, int flags,
+			  const void *caller)
+{
+	bool origin = strstr(name, "$ORIGIN") || strstr(name, "${ORIGIN}");
+	if (!origin) {
+		if (strchr(name, '/') || (flags & RTLD_NOLOAD))
+			return open_dso(name, flags);
+		void *handle = open_dso(name, flags | RTLD_NOLOAD);
+		if (handle)
+			return handle;
+		(void)dlerror();
+	}
+
+	Dl_info info;
+	void *map = NULL;
+	Dl_serinfo size;
+	if (!dladdr1(caller, &info, &map, RTLD_DL_LINKMAP) || !map)
+		return open_dso(name, flags);
+	if (!origin && (dlinfo(map, RTLD_DI_SERINFOSIZE, &size) ||
+			size.dls_size < sizeof(size) ||
+			size.dls_size > SIZE_MAX - PATH_MAX))
+		return open_dso(name, flags);
+	size_t bytes = PATH_MAX + (origin ? PATH_MAX : size.dls_size);
+	void *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (buf == MAP_FAILED)
+		return open_dso(name, flags);
+	void *handle;
+	if (origin) {
+		handle = open_dso(expand_origin(map, name, buf), flags);
+	} else {
+		Dl_serinfo *dirs = buf;
+		dirs->dls_size = size.dls_size;
+		dirs->dls_cnt = size.dls_cnt;
+		handle = dlinfo(map, RTLD_DI_SERINFO, dirs) ?
+				 open_dso(name, flags) :
+				 search_dirs(open_dso, name, flags, dirs);
+	}
+	munmap(buf, bytes);
+	return handle;
 }
 
 static void *dlopen_as_caller(const char *name, int flags, const void *caller)
@@ -176,7 +276,7 @@ static void *dlopen_as_caller(const char *name, int flags, const void *caller)
 			return NULL;
 		__atomic_store_n(&cached, open_dso, __ATOMIC_RELEASE);
 	}
-	if (!name || strchr(name, '/') || (flags & RTLD_NOLOAD))
+	if (!name)
 		return open_dso(name, flags);
 	return open_by_name(open_dso, name, flags, caller);
 }
@@ -245,11 +345,12 @@ static bool delegate_to_resident(const char *data)
 
 static void apply_cuda_override(const char *name, const char *value, size_t len)
 {
-	char buf[4096];
-	if (len < sizeof(buf)) {
-		memcpy(buf, value, len);
-		buf[len] = '\0';
+	if (len < 4096) {
+		char *buf = strndup(value, len);
+		if (!buf)
+			return;
 		setenv(name, buf, 1);
+		free(buf);
 	}
 }
 
@@ -296,7 +397,8 @@ void start_agent(const char *data, int *stay_resident)
 		*stay_resident = 0;
 	} else if (atomic_compare_exchange_strong(&state, &expected,
 						  INITIALIZING)) {
-		set_agent_pid(getpid());
+		session_pid = getpid();
+		set_agent_pid(session_pid);
 		if (init_attach_session(data)) {
 			// Published callbacks require a resident library.
 			start_agent_ipc();
