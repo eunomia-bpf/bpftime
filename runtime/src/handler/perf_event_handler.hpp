@@ -77,16 +77,9 @@ struct software_perf_event_buffer {
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	perf_event_mmap_page &get_header_ref();
 	const perf_event_mmap_page &get_header_ref_const() const;
-	int output_data(const void *buf, size_t size, bool *dropped = nullptr);
-	bool append_lost_record(uint64_t lost);
 	size_t mmap_size() const;
-	bool has_data() const;
-
-    private:
-	bool append_record_parts(const void *first, size_t first_size,
-				 const void *second, size_t second_size,
-				 size_t padding_size = 0);
-	void write_wrapped(uint64_t offset, const void *src, size_t size);
+	// Wrapped-write/append/output/lost/has_data protocol is in the no_std
+	// Rust core (bpftime_rs_perf_ring_*); this only holds mapping + geometry.
 };
 
 struct software_perf_event_data {

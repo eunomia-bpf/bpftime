@@ -11,7 +11,8 @@
 #include <unistd.h>
 #endif
 #include <boost/interprocess/shared_memory_object.hpp>
-#include <unistd.h>
+#include <bpf_map/userspace/ringbuf_map.hpp>
+#include <bpftime_runtime_rs.h>
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -124,10 +125,45 @@ struct shm_remove {
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
 
+// Thin drivers over the no_std Rust ringbuf C ABI for the ringbuf unit tests,
+// taking the same self-healing reserve lock as the production C API.
+namespace ringbuf_test
+{
+static inline void *reserve(bpftime::ringbuf_map_impl &m, size_t size, int fd)
+{
+	bpftime::robust_shm_lock_guard guard(m.reserve_lock, "test reserve");
+	if (!guard.owns_lock()) {
+		errno = EBUSY;
+		return nullptr;
+	}
+	int err = 0;
+	void *sample = bpftime_rs_ringbuf_reserve(m.data.get(), m.consumer_pos.get(),
+						 m.producer_pos.get(), m.max_ent,
+						 size, fd, &err);
+	if (sample == nullptr && err != 0)
+		errno = -err;
+	return sample;
+}
+static inline void submit(bpftime::ringbuf_map_impl &m, void *sample, bool discard)
+{
+	(void)bpftime_rs_ringbuf_submit(m.data.get(), m.max_ent, sample,
+					 discard ? 1 : 0);
+}
+static inline int fetch(bpftime::ringbuf_map_impl &m,
+			int (*cb)(void *, void *, size_t), void *ctx)
+{
+	return bpftime_rs_ringbuf_fetch(m.data.get(), m.producer_pos.get(),
+					m.consumer_pos.get(), m.max_ent, cb, ctx);
+}
+static inline bool has_data(bpftime::ringbuf_map_impl &m)
+{
+	return bpftime_rs_ringbuf_has_data(m.data.get(), m.consumer_pos.get(),
+					   m.producer_pos.get(), m.max_ent) != 0;
+}
+} // namespace ringbuf_test
 // LPM trie tests exercise the no_std Rust C ABI directly. Writers take the
 // storage's recovering robust lock so a dead writer never poisons later
 // operations; lookups stay lock-free, exactly as production does.
-#include <bpftime_runtime_rs.h>
 #include <handler/map_handler.hpp>
 #include <robust_shm_mutex.hpp>
 

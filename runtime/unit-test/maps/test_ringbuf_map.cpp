@@ -2,9 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "../common_def.hpp"
-#include <bpf_map/userspace/ringbuf_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <unistd.h>
@@ -28,15 +26,15 @@ int collect(void *ctx, void *data, size_t len)
 	return 0;
 }
 
-void produce(bpftime::ringbuf &rb, size_t size, uint8_t fill)
+void produce(bpftime::ringbuf_map_impl &m, size_t size, uint8_t fill)
 {
-	void *sample = rb.reserve(size, MAP_FD);
+	void *sample = ringbuf_test::reserve(m, size, MAP_FD);
 	REQUIRE(sample != nullptr);
 	// bpf_ringbuf_submit() recovers the map fd from the word right before
 	// the sample, so it must be the fd stored in the header
 	REQUIRE(static_cast<int32_t *>(sample)[-1] == MAP_FD);
 	std::memset(sample, fill, size);
-	rb.submit(sample, false);
+	ringbuf_test::submit(m, sample, false);
 }
 } // namespace
 
@@ -51,7 +49,10 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 
 	const uint32_t max_ent = getpagesize();
 	bpftime::ringbuf_map_impl map(max_ent, shm);
-	auto *rb = map.get_ringbuf();
+	REQUIRE(ringbuf_test::reserve(map, 1ULL << 30, MAP_FD) == nullptr);
+	REQUIRE(errno == E2BIG);
+	REQUIRE(ringbuf_test::reserve(map, 1ULL << 31, MAP_FD) == nullptr);
+	REQUIRE(errno == E2BIG);
 
 	// 48 byte payloads take 56 bytes on the ring, and 56 divides
 	// max_ent - 8 for 4 KiB pages: after filling the ring up to that point
@@ -60,15 +61,15 @@ TEST_CASE("Ringbuf record whose header is the last 8 bytes of the ring is "
 	REQUIRE((max_ent - HDR_SZ) % record == 0);
 	std::vector<std::vector<uint8_t>> got;
 	for (size_t off = 0; off < max_ent - HDR_SZ; off += record)
-		produce(*rb, 48, 0x11);
-	REQUIRE(rb->fetch_data(collect, &got) ==
+		produce(map, 48, 0x11);
+	REQUIRE(ringbuf_test::fetch(map, collect, &got) ==
 		(int)((max_ent - HDR_SZ) / record));
 
 	// This record straddles the end of the ring
 	got.clear();
-	produce(*rb, 16, 0xAB);
-	produce(*rb, 16, 0xCD);
-	REQUIRE(rb->fetch_data(collect, &got) == 2);
+	produce(map, 16, 0xAB);
+	produce(map, 16, 0xCD);
+	REQUIRE(ringbuf_test::fetch(map, collect, &got) == 2);
 	REQUIRE(got[0] == std::vector<uint8_t>(16, 0xAB));
 	REQUIRE(got[1] == std::vector<uint8_t>(16, 0xCD));
 }
