@@ -12,6 +12,7 @@ on:
       - "example/attach_implementation/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -27,6 +28,7 @@ on:
       - "example/attach_implementation/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -63,7 +65,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update -y
-          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git cmake gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests
+          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git cmake gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests curl ca-certificates
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
@@ -71,8 +73,7 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

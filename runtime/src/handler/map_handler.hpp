@@ -7,32 +7,43 @@
 #define _MAP_HANDLER
 
 #include "bpf_map/userspace/array_map.hpp"
-#include "bpf_map/userspace/prog_array.hpp"
 #include "bpf_map/userspace/ringbuf_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
+#include <bpftime_runtime_rs.h>
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "spdlog/spdlog.h"
 #include <atomic>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/containers/string.hpp>
 #include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #include <optional>
 #include <unistd.h>
 #include <bpf_map/shared/perf_event_array_kernel_user.hpp>
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-#include "bpf_map/gpu/nv_gpu_ringbuf_map.hpp"
-#endif
 
 namespace bpftime
 {
 template <bool Lru> class basic_hash_map_impl;
-using char_allocator = boost::interprocess::allocator<
-	char, boost::interprocess::managed_shared_memory::segment_manager>;
 
-using boost_shm_string =
-	boost::interprocess::basic_string<char, std::char_traits<char>,
-					  char_allocator>;
+// Flat shared-memory state of an LPM trie. It holds only the preallocated
+// byte buffer owned by the panic-free no_std Rust core and the recovering
+// robust lock that serializes writers; it carries no trie logic. Every
+// operation is a direct call to the generated Rust `extern "C"` ABI. A writer
+// killed mid-update is recovered by the lock, never poisoned, and leaks at
+// most the nodes it was linking.
+struct lpm_trie_storage {
+	bytes_vec pool;
+	mutable robust_shm_recovering_mutex write_lock;
+	lpm_trie_storage(const shm_init_ctx &ctx, uint32_t key_size,
+			 uint32_t value_size, uint32_t max_entries)
+		: pool(bytes_vec_allocator(ctx.segment_manager()))
+	{
+		const size_t need = bpftime_runtime_rs_lpm_required_bytes(
+			key_size, value_size, max_entries);
+		pool.resize(need);
+		bpftime_runtime_rs_lpm_init(pool.data(), need, key_size,
+					    value_size, max_entries);
+	}
+};
 
 // bpf map handler
 // all map data will be put on shared memory, so it can be accessed by
@@ -44,7 +55,8 @@ class bpf_map_handler {
 	using map_refcount_t = std::atomic_uint32_t;
 	using map_refcount_ptr = boost::interprocess::offset_ptr<map_refcount_t>;
 	bpf_map_type type;
-	boost_shm_string name;
+	// Default-zeroed so a rejected over-long copy never leaves garbage.
+	char name[BPFTIME_HANDLER_NAME_LEN] = {};
 	bpf_map_handler(int id, const char *name,
 			boost::interprocess::managed_shared_memory &mem,
 			bpf_map_attr attr)
@@ -58,25 +70,23 @@ class bpf_map_handler {
 			uint32_t value_size, uint32_t max_ents, uint64_t flags,
 			const char *name,
 			boost::interprocess::managed_shared_memory &mem)
-		: type((bpf_map_type)type),
-		  name(char_allocator(mem.get_segment_manager())),
-		  map_impl_ptr(nullptr), max_entries(max_ents), flags(flags),
-		  key_size(key_size), value_size(value_size)
-
+		: type((bpf_map_type)type), map_impl_ptr(nullptr),
+		  max_entries(max_ents), flags(flags), key_size(key_size),
+		  value_size(value_size)
 	{
 		SPDLOG_DEBUG("Create map with type {}", type);
 		this->id = id;
-		this->name = name;
+		shm_copy_name(this->name, name);
 	}
 	bpf_map_handler(const bpf_map_handler &) = delete;
 	bpf_map_handler(bpf_map_handler &&other) noexcept
-		: attr(other.attr), type(other.type),
-		  name(std::move(other.name)), id(other.id),
+		: attr(other.attr), type(other.type), name{}, id(other.id),
 		  map_impl_ptr(other.map_impl_ptr),
 		  map_refcnt_ptr(other.map_refcnt_ptr),
 		  max_entries(other.max_entries), flags(other.flags),
 		  key_size(other.key_size), value_size(other.value_size)
 	{
+		shm_copy_name(name, other.name);
 		other.map_impl_ptr = nullptr;
 		other.map_refcnt_ptr = nullptr;
 	}
@@ -87,7 +97,7 @@ class bpf_map_handler {
 			return *this;
 		attr = other.attr;
 		type = other.type;
-		name = std::move(other.name);
+		shm_copy_name(name, other.name);
 		id = other.id;
 		map_impl_ptr = other.map_impl_ptr;
 		map_refcnt_ptr = other.map_refcnt_ptr;
@@ -253,10 +263,6 @@ class bpf_map_handler {
 
 	long map_peek_elem(void *value, bool from_syscall = false) const;
 
-#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
-	std::optional<nv_gpu_ringbuf_map_impl *>
-	try_get_nv_gpu_ringbuf_map_impl() const;
-#endif
     private:
 	int id = 0;
 	mutable robust_shm_mutex map_lock;
@@ -281,13 +287,22 @@ class bpf_map_handler {
 		return max_entries;
 	}
 
-	void *get_gpu_map_extra_buffer() const;
-	uint64_t get_gpu_map_max_thread_count() const;
-	const prog_array_map_impl *try_get_prog_array_impl() const noexcept
+	// Raw SHM-allocated implementation; the GPU attach backend downcasts
+	// it to the concrete map type across the weak-hook boundary.
+	void *get_map_impl_raw() const noexcept
+	{
+		return map_impl_ptr.get();
+	}
+	// Attach the SHM-allocated GPU implementation built by the attach
+	// backend, giving it the same refcount as a built-in map.
+	void install_external_map_impl(
+		void *raw,
+		boost::interprocess::managed_shared_memory &memory) const;
+	const array_map_impl *try_get_prog_array_impl() const noexcept
 	{
 		if (type != bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY)
 			return nullptr;
-		return static_cast<const prog_array_map_impl *>(
+		return static_cast<const array_map_impl *>(
 			map_impl_ptr.get());
 	}
 };

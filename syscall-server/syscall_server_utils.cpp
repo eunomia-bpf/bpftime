@@ -30,6 +30,7 @@
 #include <mutex>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <spdlog/spdlog.h>
 #include <bpftime_shm.hpp>
 #include <string>
@@ -65,13 +66,13 @@ static syscall_server_startup_state &startup_state()
 }
 using namespace bpftime;
 namespace {
-// Probe a tracefs event id file through the next (non-interposed) libc
-// symbols. This translation unit belongs to the LD_PRELOADed syscall server,
-// whose open/openat/fopen handlers call resolve_redirected_path().
-// Opening the file with std::ifstream here re-enters those interposed handlers
-// and recurses until the stack is exhausted, so the real syscalls must be
-// resolved with RTLD_NEXT.
-bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
+// Probe a file through the next (non-interposed) libc symbols. This
+// translation unit belongs to the LD_PRELOADed syscall server, whose
+// open/openat/fopen handlers call resolve_redirected_path(). Opening a file
+// with std::ifstream here re-enters those interposed handlers and recurses
+// until the stack is exhausted, so the real syscalls must be resolved with
+// RTLD_NEXT. Returns the bytes read (never exceeding capacity), 0 on failure.
+size_t read_real_file_once(const char *path, char *buffer, size_t capacity)
 {
 	using openat_fn = int (*)(int, const char *, int, ...);
 	using read_fn = ssize_t (*)(int, void *, size_t);
@@ -82,16 +83,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	static close_fn next_close = (close_fn)dlsym(RTLD_NEXT, "close");
 	if (next_openat == nullptr || next_read == nullptr ||
 	    next_close == nullptr)
-		return false;
-	int fd = next_openat(AT_FDCWD, path_text.c_str(),
-			     O_RDONLY | O_CLOEXEC);
+		return 0;
+	int fd = next_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return false;
-	char buffer[32];
+		return 0;
 	size_t filled = 0;
-	while (filled < sizeof(buffer) - 1) {
+	while (filled < capacity) {
 		ssize_t n = next_read(fd, buffer + filled,
-				      sizeof(buffer) - 1 - filled);
+				      capacity - filled);
 		if (n > 0) {
 			filled += static_cast<size_t>(n);
 			continue;
@@ -102,6 +101,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 			break;
 	}
 	next_close(fd);
+	return filled;
+}
+
+bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
+{
+	char buffer[32];
+	size_t filled = read_real_file_once(path_text.c_str(), buffer,
+						 sizeof(buffer) - 1);
 	if (filled == 0)
 		return false;
 	buffer[filled] = '\0';
@@ -113,40 +120,14 @@ bool read_real_tracepoint_id(const std::string &path_text, uint32_t &out_id)
 	return true;
 }
 
-// Whether the real /proc/kallsyms hides its addresses, read through
-// RTLD_NEXT for the same reason as read_real_tracepoint_id above. Only a
-// small sample is needed: one nonzero address means kptr_restrict does not
-// apply here, and the real file must then be served unchanged.
+// Whether the real /proc/kallsyms hides its addresses. Only a small sample is
+// needed: one nonzero address means kptr_restrict does not apply here, and the
+// real file must then be served unchanged.
 bool real_kallsyms_hides_addresses()
 {
-	using openat_fn = int (*)(int, const char *, int, ...);
-	using read_fn = ssize_t (*)(int, void *, size_t);
-	using close_fn = int (*)(int);
-	static openat_fn next_openat =
-		(openat_fn)dlsym(RTLD_NEXT, "openat");
-	static read_fn next_read = (read_fn)dlsym(RTLD_NEXT, "read");
-	static close_fn next_close = (close_fn)dlsym(RTLD_NEXT, "close");
-	if (next_openat == nullptr || next_read == nullptr ||
-	    next_close == nullptr)
-		return false;
-	int fd = next_openat(AT_FDCWD, "/proc/kallsyms", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return false;
 	char buffer[1024];
-	size_t filled = 0;
-	while (filled < sizeof(buffer)) {
-		ssize_t n = next_read(fd, buffer + filled,
-				      sizeof(buffer) - filled);
-		if (n > 0) {
-			filled += static_cast<size_t>(n);
-			continue;
-		}
-		if (n == 0)
-			break;
-		if (errno != EINTR)
-			break;
-	}
-	next_close(fd);
+	size_t filled = read_real_file_once("/proc/kallsyms", buffer,
+						 sizeof(buffer));
 	if (filled == 0)
 		return false;
 	return kallsyms_addresses_hidden(std::string_view(buffer, filled));
@@ -213,10 +194,12 @@ int32_t rootless_synthetic_id_for_event(std::string_view event)
 // the interposed symbols would re-enter those handlers and recurse.
 struct real_libc_fs {
 	using openat_fn = int (*)(int, const char *, int, ...);
+	using read_fn = ssize_t (*)(int, void *, size_t);
 	using write_fn = ssize_t (*)(int, const void *, size_t);
 	using close_fn = int (*)(int);
 	using faccessat_fn = int (*)(int, const char *, int, int);
 	openat_fn openat = nullptr;
+	read_fn read = nullptr;
 	write_fn write = nullptr;
 	close_fn close = nullptr;
 	faccessat_fn faccessat = nullptr;
@@ -228,6 +211,7 @@ struct real_libc_fs {
 		static const real_libc_fs fs = [] {
 			real_libc_fs fs;
 			fs.openat = (openat_fn)dlsym(RTLD_NEXT, "openat");
+			fs.read = (read_fn)dlsym(RTLD_NEXT, "read");
 			fs.write = (write_fn)dlsym(RTLD_NEXT, "write");
 			fs.close = (close_fn)dlsym(RTLD_NEXT, "close");
 			fs.faccessat =
@@ -237,6 +221,108 @@ struct real_libc_fs {
 		}();
 		return fs;
 	}
+};
+
+// Lazily read and rewrite the real /proc/kallsyms on its first open, inside a
+// growable private anonymous mapping. Every filesystem call goes through the
+// RTLD_NEXT libc entries above so the interposed open/read path can never
+// recurse back into resolve_redirected_path(). The destructor unmaps the
+// buffer as soon as the rewritten body has been copied into the materialized
+// cache file, so this cold path keeps no resident mapping: a process that
+// never opens /proc/kallsyms pays nothing, and the cached copy afterwards
+// lives only on disk. When the real file cannot be read or turns out empty,
+// the curated fallback table is served instead.
+struct kallsyms_lazy_mapping {
+	char *map = nullptr;
+	size_t cap = 0;
+	std::string_view rewritten;
+	bool is_fallback = false;
+
+	explicit kallsyms_lazy_mapping(const real_libc_fs &fs) noexcept
+	{
+#if __linux__
+		if (fs.openat == nullptr || fs.read == nullptr ||
+		    fs.close == nullptr) {
+			is_fallback = true;
+			return;
+		}
+		int fd = fs.openat(AT_FDCWD, "/proc/kallsyms",
+				   O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			is_fallback = true;
+			return;
+		}
+		// Single cleanup path for every read/grow failure: release
+		// the fd and any partial mapping, then use the fallback table.
+		auto give_up = [&]() noexcept {
+			fs.close(fd);
+			if (map != nullptr) {
+				::munmap(map, cap);
+				map = nullptr;
+				cap = 0;
+			}
+			is_fallback = true;
+		};
+		size_t len = 0;
+		for (;;) {
+			if (len == cap) {
+				size_t grow = cap ? cap << 1 : (1u << 20);
+				void *p = map ? mremap(map, cap, grow,
+						       MREMAP_MAYMOVE) :
+						::mmap(nullptr, grow,
+						       PROT_READ | PROT_WRITE,
+						       MAP_PRIVATE |
+							       MAP_ANONYMOUS,
+						       -1, 0);
+				if (p == MAP_FAILED) {
+					give_up();
+					return;
+				}
+				map = static_cast<char *>(p);
+				cap = grow;
+			}
+			ssize_t n = fs.read(fd, map + len, cap - len);
+			if (n > 0) {
+				len += static_cast<size_t>(n);
+			} else if (n == 0) {
+				break;
+			} else if (errno != EINTR) {
+				give_up();
+				return;
+			}
+		}
+		if (len == 0) {
+			give_up();
+			return;
+		}
+		fs.close(fd);
+		uint64_t next = SYNTHETIC_KALLSYMS_FIRST_ADDR;
+		rewrite_hidden_kallsyms(map, len, next);
+		rewritten = std::string_view(map, len);
+#else
+		// /proc/kallsyms does not exist off Linux; the redirect is
+		// never selected because real_kallsyms_hides_addresses() cannot
+		// observe a hidden table there.
+		(void)fs;
+		is_fallback = true;
+#endif
+	}
+
+	std::string_view content() const noexcept
+	{
+		return is_fallback ? synthetic_kallsyms_fallback() : rewritten;
+	}
+
+	~kallsyms_lazy_mapping()
+	{
+		if (map != nullptr)
+			::munmap(map, cap);
+	}
+
+	// The holder owns the mapping for one materialization only.
+	kallsyms_lazy_mapping(const kallsyms_lazy_mapping &) = delete;
+	kallsyms_lazy_mapping &
+	operator=(const kallsyms_lazy_mapping &) = delete;
 };
 
 bool is_tracefs_probe_event_list(std::string_view path)
@@ -323,7 +409,7 @@ std::string flatten_virtual_path(const std::string &virtual_path)
 // the interposed open path. Caller holds synthetic_fs().lock.
 std::optional<std::string>
 materialize_synthetic_file_locked(const std::string &virtual_path,
-				  const std::string &content)
+				  std::string_view content)
 {
 	const auto &fs = real_libc_fs::instance();
 	if (fs.openat == nullptr || fs.write == nullptr ||
@@ -607,48 +693,44 @@ static int parse_uint_from_file(const char *file, const char *fmt)
 	return ret;
 }
 
-int determine_uprobe_perf_type()
+// Read a PMU type/format file when tracefs exposes it; rootless
+// environments without the file get the matching mocked fallback.
+static int determine_pmu_file_value(const std::string &file, int fallback,
+					    const char *scanf_fmt)
 {
 	std::error_code ec;
-	if (!std::filesystem::exists(UPROBE_TYPE_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uporbe type value {} for file {}",
-			     MOCKED_UPROBE_TYPE_VALUE, UPROBE_TYPE_FILE_NAME);
-		return MOCKED_UPROBE_TYPE_VALUE;
+	if (!std::filesystem::exists(file, ec) || ec) {
+		SPDLOG_DEBUG("Using mocked value {} for file {}", fallback,
+			     file);
+		return fallback;
 	}
-	return parse_uint_from_file(UPROBE_TYPE_FILE_NAME.c_str(), "%d\n");
+	return parse_uint_from_file(file.c_str(), scanf_fmt);
+}
+
+int determine_uprobe_perf_type()
+{
+	return determine_pmu_file_value(UPROBE_TYPE_FILE_NAME,
+					 MOCKED_UPROBE_TYPE_VALUE, "%d\n");
 }
 
 int determine_uprobe_retprobe_bit()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(URETPROBE_BIT_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
-			     MOCKED_URETPROBE_BIT, URETPROBE_BIT_FILE_NAME);
-		return MOCKED_URETPROBE_BIT;
-	}
-	return parse_uint_from_file(URETPROBE_BIT_FILE_NAME.c_str(),
-				    "config:%d\n");
+	return determine_pmu_file_value(URETPROBE_BIT_FILE_NAME,
+					 MOCKED_URETPROBE_BIT,
+					 "config:%d\n");
 }
+
 int determine_kprobe_perf_type()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(KPROBE_TYPE_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked kprobe type value {} for file {}",
-			     MOCKED_KPROBE_TYPE_VALUE, KPROBE_TYPE_FILE_NAME);
-		return MOCKED_KPROBE_TYPE_VALUE;
-	}
-	return parse_uint_from_file(KPROBE_TYPE_FILE_NAME.c_str(), "%d\n");
+	return determine_pmu_file_value(KPROBE_TYPE_FILE_NAME,
+					 MOCKED_KPROBE_TYPE_VALUE, "%d\n");
 }
+
 int determine_kprobe_retprobe_bit()
 {
-	std::error_code ec;
-	if (!std::filesystem::exists(KRETPROBE_BIT_FILE_NAME, ec) || ec) {
-		SPDLOG_DEBUG("Using mocked uretprobe bit value {} for file {}",
-			     MOCKED_KRETPROBE_BIT, KRETPROBE_BIT_FILE_NAME);
-		return MOCKED_KRETPROBE_BIT;
-	}
-	return parse_uint_from_file(KRETPROBE_BIT_FILE_NAME.c_str(),
-				    "config:%d\n");
+	return determine_pmu_file_value(KRETPROBE_BIT_FILE_NAME,
+					 MOCKED_KRETPROBE_BIT,
+					 "config:%d\n");
 }
 std::optional<std::string>
 get_synthetic_file_content(const std::filesystem::path &path)
@@ -675,17 +757,6 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		(path_text.starts_with(debug_tracepoint_root) ||
 		 path_text.starts_with(tracepoint_root)) &&
 		path_text.ends_with("/id");
-	// Rootless containers expose an all-zero /proc/kallsyms. Serve a
-	// built-in synthetic table so an unmodified profiler can initialize
-	// without an external System.map, but only while the real file hides
-	// its addresses: a privileged kernel reports real ones, and its
-	// addresses must survive. An explicit BPFTIME_KALLSYMS_PATH redirect
-	// takes precedence in resolve_redirected_path() and never reaches here.
-	if (is_synthetic_kallsyms_path(path_text) &&
-	    real_kallsyms_hides_addresses()) {
-		SPDLOG_DEBUG("serving built-in synthetic /proc/kallsyms");
-		return synthetic_kallsyms_content();
-	}
 	if (is_tracepoint_id) {
 		// When tracefs is accessible, the real id file carries a valid
 		// kernel tracepoint id. Returning no content lets the normal
@@ -730,6 +801,9 @@ get_synthetic_file_content(const std::filesystem::path &path)
 		SPDLOG_DEBUG("{} is kretprobe bit file", path.c_str());
 		return "config:" + std::to_string(MOCKED_KRETPROBE_BIT);
 	}
+	// /proc/kallsyms never reaches this fallback table: when its addresses
+	// are hidden, resolve_redirected_path() reads and rewrites the real
+	// file lazily on its first open instead of generating content here.
 	SPDLOG_DEBUG("Unmocked file path: {}", path.c_str());
 	return {};
 }
@@ -752,9 +826,21 @@ resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 	    btf_override[0] != '\0')
 		return std::string(btf_override);
 	// Everything else is only redirected when generated content exists.
-	auto content = get_synthetic_file_content(full_path);
-	if (!content)
+	const bool is_kallsyms = is_synthetic_kallsyms_path(virtual_path);
+	std::optional<std::string> owned;
+	std::string_view content;
+	if (is_kallsyms) {
+		// A privileged kernel reports real addresses, which must be
+		// served from the real file: fabricated offsets would make
+		// every address-to-symbol lookup in the traced process wrong.
+		// In an unprivileged container the hidden table is read and
+		// rewritten lazily below.
+		if (!real_kallsyms_hides_addresses())
+			return {};
+	} else if (!(owned = get_synthetic_file_content(full_path)))
 		return {};
+	else
+		content = *owned;
 	auto &state = synthetic_fs();
 	std::lock_guard guard(state.lock);
 	// Fork safety: a child inherits the parent's directory path but must not
@@ -775,8 +861,15 @@ resolve_redirected_path(const std::filesystem::path &full_path, bool writable)
 			return cached->second;
 		state.cached_files.erase(cached);
 	}
-	auto real_path =
-		materialize_synthetic_file_locked(virtual_path, *content);
+	// Build the rewritten table on the first uncached open only. The
+	// holder releases its temporary mapping at scope exit, so once the
+	// body is materialized the only surviving copy is the cache file on
+	// disk; a process that never opens /proc/kallsyms never maps it.
+	std::optional<kallsyms_lazy_mapping> kallsyms;
+	if (is_kallsyms)
+		kallsyms.emplace(real_libc_fs::instance());
+	auto real_path = materialize_synthetic_file_locked(
+		virtual_path, is_kallsyms ? kallsyms->content() : content);
 	if (!real_path)
 		return {};
 	state.cached_files.emplace(virtual_path, *real_path);

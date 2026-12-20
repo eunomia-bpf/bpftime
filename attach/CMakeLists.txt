@@ -10,6 +10,7 @@ if(UNIX AND NOT APPLE AND BPFTIME_ENABLE_TRAP_UPROBE)
   add_subdirectory(trap_uprobe_attach_impl)
 endif()
 add_subdirectory(simple_attach_impl)
+add_subdirectory(perf_event_attach_impl)
 if(UNIX AND NOT APPLE)
   add_subdirectory(syscall_trace_attach_impl)
   # seccomp USER_NOTIF capture moved into syscall-server; the rootless
@@ -29,17 +30,23 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(NOT MSVC)
-  # Enable -fno-exceptions target-wide across every attach production library.
+  # Target-wide -fno-exceptions; Clang also bans exit-time destructors on verified targets.
+  set(_exit_dtor_targets bpftime_frida_uprobe_attach_impl bpftime_simple_attach_impl
+      bpftime_syscall_trace_attach_impl bpftime_text_segment_transformer)
   foreach(_target IN ITEMS
       bpftime_frida_uprobe_attach_impl
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
+      bpftime_perf_event_attach_impl
       bpftime_syscall_trace_attach_impl
       bpftime_text_segment_transformer
       bpftime_nv_attach_impl
       bpftime_rocm_attach_impl)
     if(TARGET ${_target})
       target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND _target IN_LIST _exit_dtor_targets)
+        target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror=exit-time-destructors>)
+      endif()
     endif()
   endforeach()
 endif()

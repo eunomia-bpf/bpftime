@@ -45,7 +45,7 @@ check_dependencies() {
         exit 1
     fi
 
-    if [ ! -f "../../build/runtime/agent/libbpftime-agent.so" ]; then
+    if [ ! -f "../../build/agent/libbpftime-agent.so" ]; then
         print_error "bpftime agent not found, please build bpftime first"
         print_info "Run: cd ../../ && make build"
         exit 1
@@ -117,7 +117,7 @@ run_tests() {
     print_info "Using bpftime agent mode to run test program"
 
     # Run test program (as bpftime client)
-    LD_PRELOAD=../../build/runtime/agent/libbpftime-agent.so \
+    LD_PRELOAD=../../build/agent/libbpftime-agent.so \
         ./file_access_target
 
     print_success "Test program execution completed"

@@ -10,10 +10,8 @@
 #include "handler/handler_manager.hpp"
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
-#include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
 #include <variant>
+#include <string>
 #include <vector>
 
 using namespace boost::interprocess;
@@ -89,16 +87,14 @@ TEST_CASE("handler_manager rejects out-of-range fds without corrupting shm")
 	shared_memory_object::remove(seg_name);
 }
 
-TEST_CASE("open_fake_fd refuses and closes fds beyond the handler table")
+TEST_CASE("standalone handle allocation stops at the handler table bound")
 {
 	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
 	env_var_guard max_fd_guard("BPFTIME_MAX_FD_COUNT");
-	const char *seg_name = "bpftime_open_fake_fd_bounds_test_shm";
+	const char *seg_name = "bpftime_slot_allocation_bounds_test_shm";
 	shm_name_guard.set(seg_name);
 	max_fd_guard.set(std::to_string(TEST_FD_COUNT));
 
-	// Declared before shm so it removes the segment after shm is gone,
-	// also when a REQUIRE below fails.
 	struct shm_remove_guard {
 		const char *name;
 		~shm_remove_guard()
@@ -108,31 +104,68 @@ TEST_CASE("open_fake_fd refuses and closes fds beyond the handler table")
 	} remove_guard{ seg_name };
 	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
 
-	// Push the process fd number space past the handler pool so the next
-	// open() returns a value larger than manager->size()
-	std::vector<int> held_fds;
-	int last_fd = 0;
-	while (last_fd <= static_cast<int>(TEST_FD_COUNT)) {
-		int fd = open("/dev/null", O_RDONLY);
-		REQUIRE(fd >= 0);
-		held_fds.push_back(fd);
-		last_fd = fd;
+	// Filling the pool with slots must not open any OS descriptors.
+	bpf_map_attr attr {
+		.type = static_cast<int>(bpf_map_type::BPF_MAP_TYPE_ARRAY),
+		.key_size = sizeof(uint32_t),
+		.value_size = sizeof(uint32_t),
+		.max_ents = 1
+	};
+	int expected = static_cast<int>(TEST_FD_COUNT) - 1;
+	for (int allocated = 3; allocated < static_cast<int>(TEST_FD_COUNT);
+	     ++allocated) {
+		int fd = shm.add_bpf_map(-1, "bounds_map", attr);
+		REQUIRE(fd == expected--);
 	}
+	REQUIRE(expected == 2);
 
-	int fake_fd = shm.open_fake_fd();
-	REQUIRE(fake_fd == -ENOSPC);
+	// Full pool: -ENOSPC, never an index outside the table.
+	int overflow_fd = shm.add_bpf_map(-1, "bounds_overflow", attr);
+	REQUIRE(overflow_fd == -ENOSPC);
 
-	// The refused fd must have been closed rather than leaked: the next
-	// open must reuse exactly the number that was refused
-	int probe_fd = open("/dev/null", O_RDONLY);
-	REQUIRE(probe_fd == last_fd + 1);
-	close(probe_fd);
+	// An explicit out-of-range fd is still rejected by the manager.
+	REQUIRE(shm.add_bpf_map(static_cast<int>(TEST_FD_COUNT),
+				"bounds_explicit", attr) == -ENOSPC);
+}
 
-	// Fds still below the pool size must keep working
-	int low_fd = open("/dev/null", O_RDONLY);
-	REQUIRE(low_fd >= 0);
-	close(low_fd);
-	for (int fd : held_fds) {
-		close(fd);
-	}
+TEST_CASE("handler name limits and long-name spill pool")
+{
+	env_var_guard shm_name_guard("BPFTIME_GLOBAL_SHM_NAME");
+	const char *seg_name = "bpftime_name_length_test_shm";
+	shm_name_guard.set(seg_name);
+	shm_remove remove_guard{ seg_name };
+	bpftime_shm shm(seg_name, shm_open_type::SHM_REMOVE_AND_CREATE);
+	auto *manager = shm.get_manager();
+
+	// Hard inline limits reject and leave no partial handler behind.
+	REQUIRE(shm.add_bpf_map(10,
+				std::string(BPFTIME_HANDLER_NAME_LEN, 'm')
+					.c_str(),
+				bpf_map_attr{}) == -ENAMETOOLONG);
+	REQUIRE(shm.add_uprobe(11, getpid(),
+			       std::string(BPFTIME_MODULE_NAME_LEN, 'x')
+				       .c_str(),
+			       0, false, 0) == -ENAMETOOLONG);
+	REQUIRE(std::holds_alternative<unused_handler>(
+		manager->get_handler(10)));
+	REQUIRE(std::holds_alternative<unused_handler>(
+		manager->get_handler(11)));
+
+	// The 1456-byte mangled CUTLASS kernel symbol spills and reads back.
+	const std::string long_func(1456, 'k');
+	REQUIRE(shm.add_kprobe(12, long_func.c_str(), 0, false, 0) == 12);
+	const auto &kp = std::get<kprobe_perf_event_data>(
+		std::get<bpf_perf_event_handler>(manager->get_handler(12))
+			.data);
+	REQUIRE(kp.long_name_idx >= 0);
+	REQUIRE(std::string(manager->get_long_name(kp.long_name_idx)) ==
+		long_func);
+
+	// Beyond the pool cell is rejected; closing the handler reuses the slot.
+	REQUIRE(shm.add_kprobe(14,
+			       std::string(BPFTIME_LONG_NAME_LEN, 'h')
+				       .c_str(),
+			       0, false, 0) == -ENAMETOOLONG);
+	shm.close_fd(12);
+	REQUIRE(shm.add_kprobe(12, long_func.c_str(), 0, false, 0) == 12);
 }

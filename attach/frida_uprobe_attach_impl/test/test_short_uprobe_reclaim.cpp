@@ -1,6 +1,6 @@
 #include "catch2/catch_test_macros.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include <array>
 #include <cstring>
 
@@ -33,7 +33,7 @@ TEST_CASE("Runtime attach rejection preserves an independent probe",
 	  "[frida][attach-error]")
 {
 	frida_attach_impl impl;
-	frida_attach_private_data good;
+	uprobe_attach_private_data good;
 	good.addr =
 		(uintptr_t)__bpftime_test_attach_with_unified_interface_func;
 	int hits = 0;
@@ -44,7 +44,7 @@ TEST_CASE("Runtime attach rejection preserves an independent probe",
 		},
 		good, ATTACH_UPROBE);
 	REQUIRE(id >= 0);
-	frida_attach_private_data bad;
+	uprobe_attach_private_data bad;
 	bad.addr = (uintptr_t)__bpftime_test_empty_marker_target;
 	int failed = 0;
 	REQUIRE_NOTHROW(failed = impl.create_attach_with_ebpf_callback(

@@ -1,4 +1,5 @@
 #include "unit-test/common_def.hpp"
+#include <bpf_map/userspace/hash_table.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
@@ -34,7 +35,7 @@ TEST_CASE("Fixed hash iteration scans adjusted bucket count",
 
 	constexpr size_t requested_buckets = 10;
 	const size_t actual_buckets =
-		bpftime_hasher::next_prime(requested_buckets);
+		bpftime_hasher::next_pow2(requested_buckets);
 	REQUIRE(actual_buckets > requested_buckets);
 
 	hash_map_impl map(segment, requested_buckets, sizeof(uint32_t),
@@ -79,4 +80,34 @@ TEST_CASE("Fixed hash map rejects invalid high-bit flags and full BPF_ANY insert
 		REQUIRE(*static_cast<uint64_t *>(map.elem_lookup(&key)) == v1);
 	}
 	REQUIRE(errno == EDOM);
+}
+
+TEST_CASE("Fixed hash retains large keys through full capacity and churn",
+	  "[maps][hash]")
+{
+	static const test_shm_name shm_name("bpftime_fix_hash_large_keys");
+	shm_cleanup cleanup(shm_name);
+	managed_shared_memory segment(create_only, shm_name, 1 << 20);
+	struct large_key {
+		uint64_t words[512]{};
+	};
+	constexpr int capacity = 16;
+	hash_map_impl map(segment, capacity, sizeof(large_key), sizeof(int));
+	large_key key;
+	for (int round = 0; round < 8; ++round) {
+		for (int i = 0; i < capacity; ++i) {
+			key.words[511] = round * capacity + i;
+			REQUIRE(map.elem_update(&key, &i, BPF_NOEXIST) == 0);
+		}
+		++key.words[511];
+		REQUIRE(map.elem_update(&key, &round, BPF_NOEXIST) == -E2BIG);
+		for (int i = 0; i < capacity; ++i) {
+			key.words[511] = round * capacity + i;
+			const auto *value = static_cast<const int *>(map.elem_lookup(&key));
+			REQUIRE(value != nullptr);
+			REQUIRE(*value == i);
+			REQUIRE(map.elem_delete(&key) == 0);
+		}
+		REQUIRE(map.map_get_next_key(nullptr, &key) == -ENOENT);
+	}
 }

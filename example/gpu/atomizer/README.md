@@ -55,7 +55,7 @@ This process loads the eBPF program and waits for CUDA events.
 In another terminal:
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so \
   example/gpu/atomizer/vec_add
 ```
 

@@ -14,7 +14,7 @@ on:
     paths:
       - "runtime/src/**"
       - "syscall-server/**"
-      - "runtime/agent/**"
+      - "agent/**"
       - "vm/**"
       - ".github/workflows/test-kernel-selftests.yml"
       - ".github/script/run_kernel_selftests.py"
@@ -50,8 +50,6 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
       - uses: ./.github/actions/ccache
         with:
           variant: kernel-selftests
@@ -62,6 +60,8 @@ jobs:
             libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
             clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
             bc bison flex dwarves
+          sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime syscall-server and agent
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
@@ -136,7 +136,7 @@ jobs:
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
             --syscall-server build/syscall-server/libbpftime-syscall-server.so \
-            --agent build/runtime/agent/libbpftime-agent.so \
+            --agent build/agent/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()
         uses: actions/upload-artifact@v4

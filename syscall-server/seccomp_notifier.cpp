@@ -11,7 +11,7 @@
  * and attach/README.md. Linux x86_64 and aarch64 (seccomp user-notif gate).
  */
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#include "seccomp_raw_syscall.hpp"
+#include "raw_syscall.hpp"
 #include "seccomp_tracer.hpp"
 #include "seccomp_bpf_compat.hpp"
 #include "syscall_server_internal_dispatch.hpp"
@@ -96,9 +96,9 @@ static std::optional<int64_t> dispatch_mapped_file_syscall(const int64_t *args)
 	std::copy(args, args + 7, redirected);
 	redirected[2] =
 		(int64_t)(uintptr_t)resolution->accessible_path.c_str();
-	return seccomp::raw_syscall(redirected[0], redirected[1], redirected[2],
-				 redirected[3], redirected[4], redirected[5],
-				 redirected[6]);
+	return raw_syscall(redirected[0], redirected[1], redirected[2],
+			  redirected[3], redirected[4], redirected[5],
+			  redirected[6]);
 }
 
 static bool is_tracefs_mount_path(const char *path)
@@ -140,10 +140,9 @@ dispatch_redirected_path_syscall(const int64_t *args)
 	std::copy(args, args + 7, redirected);
 	redirected[1] = AT_FDCWD;
 	redirected[2] = reinterpret_cast<int64_t>(real_path->c_str());
-	return seccomp::raw_syscall(redirected[0], redirected[1],
-				    redirected[2], redirected[3],
-				    redirected[4], redirected[5],
-				    redirected[6]);
+	return raw_syscall(redirected[0], redirected[1], redirected[2],
+			   redirected[3], redirected[4], redirected[5],
+			   redirected[6]);
 }
 
 static int64_t dispatch_seccomp_syscall(const int64_t *args)

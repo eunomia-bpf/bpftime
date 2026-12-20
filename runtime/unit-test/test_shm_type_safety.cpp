@@ -3,18 +3,21 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.hpp"
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-#include "bpf_map/shared/array_map_kernel_user.hpp"
-#include "bpf_map/shared/hash_map_kernel_user.hpp"
-#include "bpf_map/shared/percpu_array_map_kernel_user.hpp"
+#include "bpf_map/shared/kernel_user_map.hpp"
 #include "bpf_map/shared/perf_event_array_kernel_user.hpp"
 #endif
-#include "bpf_map/userspace/lpm_trie_map.hpp"
 #include "bpf_map/userspace/stack_trace_map.hpp"
+#include <bpftime_runtime_rs.h>
+#include <handler/map_handler.hpp>
+#include "robust_shm_mutex.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_shm_safe.hpp"
 #include "handler/handler_manager.hpp"
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#include "bpf_attach_ctx.hpp"
+#endif
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
 #include <fcntl.h>
@@ -63,9 +66,7 @@ struct nested_stl_bad {
 static_assert(shm_safe_type<int>);
 static_assert(shm_safe_type<shm_map_slot>);
 #if defined(__linux__) && defined(BPFTIME_BUILD_WITH_LIBBPF)
-static_assert(shm_safe_type<array_map_kernel_user_impl>);
-static_assert(shm_safe_type<hash_map_kernel_user_impl>);
-static_assert(shm_safe_type<percpu_array_map_kernel_user_impl>);
+static_assert(shm_safe_type<kernel_user_map_impl>);
 static_assert(shm_safe_type<perf_event_array_kernel_user_impl>);
 #endif
 static_assert(shm_safe_type<pod_shm_entry>);
@@ -74,11 +75,6 @@ static_assert(shm_safe_type<std::optional<pod_shm_entry>>);
 static_assert(shm_safe_type<std::pair<uint32_t, uint64_t>>);
 static_assert(shm_safe_type<std::tuple<int, uint32_t, pod_shm_entry>>);
 static_assert(shm_safe_type<std::variant<std::monostate, pod_shm_entry>>);
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-static_assert(shm_safe_type<cuda::HelperCallRequest>);
-static_assert(shm_safe_type<cuda::HelperCallResponse>);
-static_assert(shm_safe_type<cuda::CommSharedMem>);
-#endif
 static_assert(shm_safe_type<handler_variant>);
 static_assert(shm_safe_type<handler_manager>);
 
@@ -138,34 +134,55 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	{
 		managed_shared_memory creator(create_only, shm_name.c_str(),
 					      1 << 20);
-		auto *trie = shm_construct<lpm_trie_map_impl>(
+		auto *trie = shm_construct<lpm_trie_storage>(
 			creator, "test_lpm", shm_init_ctx(creator),
 			static_cast<unsigned int>(sizeof(lpm_key4)), 8u, 64u);
 		REQUIRE(trie != nullptr);
 
 		lpm_key4 k{ 24, { 10, 0, 1, 0 } };
 		uint64_t v = 0x123456789abcdef0ULL;
-		REQUIRE(trie->elem_update(&k, &v, 0) == 0);
+		REQUIRE(with_robust_shm_lock(
+				true, true, trie->write_lock,
+				[&]() -> long {
+					return bpftime_runtime_rs_lpm_update(
+						trie->pool.data(), &k, &v, 0);
+				},
+				"lpm_trie") == 0);
 	}
 
 	managed_shared_memory peer(open_only, shm_name.c_str());
-	auto found = peer.find<lpm_trie_map_impl>("test_lpm");
+	auto found = peer.find<lpm_trie_storage>("test_lpm");
 	REQUIRE(found.first != nullptr);
 
 	lpm_key4 probe{ 32, { 10, 0, 1, 42 } };
-	auto *val = static_cast<uint64_t *>(found.first->elem_lookup(&probe));
+	auto *val = static_cast<uint64_t *>(
+		bpftime_runtime_rs_lpm_lookup(found.first->pool.data(), &probe,
+					      nullptr));
 	REQUIRE(val != nullptr);
 	REQUIRE(*val == 0x123456789abcdef0ULL);
 
 	lpm_key4 k2{ 16, { 10, 0, 0, 0 } };
 	uint64_t v2 = 0xfeedfacecafebeefULL;
-	REQUIRE(found.first->elem_update(&k2, &v2, 0) == 0);
+	REQUIRE(with_robust_shm_lock(
+			true, true, found.first->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_update(
+					found.first->pool.data(), &k2, &v2, 0);
+			},
+			"lpm_trie") == 0);
 
 	lpm_key4 del_k{ 24, { 10, 0, 1, 0 } };
-	REQUIRE(found.first->elem_delete(&del_k) == 0);
+	REQUIRE(with_robust_shm_lock(
+			true, true, found.first->write_lock,
+			[&]() -> long {
+				return bpftime_runtime_rs_lpm_delete(
+					found.first->pool.data(), &del_k);
+			},
+			"lpm_trie") == 0);
 
-	auto *fallback =
-		static_cast<uint64_t *>(found.first->elem_lookup(&probe));
+	auto *fallback = static_cast<uint64_t *>(
+		bpftime_runtime_rs_lpm_lookup(found.first->pool.data(), &probe,
+					      nullptr));
 	REQUIRE(fallback != nullptr);
 	REQUIRE(*fallback == 0xfeedfacecafebeefULL);
 
@@ -270,21 +287,26 @@ TEST_CASE("kernel-user maps isolate local handles outside SHM", "[shm_safe]")
 	uint64_t v = 0xdeadbeefcafebabeULL;
 	{
 		managed_shared_memory creator(create_only, name.c_str(), 1 << 20);
-		auto *arr = shm_construct<array_map_kernel_user_impl>(
+		auto *arr = shm_construct<kernel_user_map_impl>(
 			creator, "arr", shm_init_ctx(creator), shm_map_slot{ 1 },
-			-1, 8u, 4u);
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY, -1, 8u,
+			4u);
 		REQUIRE(arr->elem_update(&k, &v, 0) == 0);
-		shm_construct<array_map_kernel_user_impl>(
+		shm_construct<kernel_user_map_impl>(
 			creator, "arr_bad", shm_init_ctx(creator),
-			shm_map_slot{ 2 }, 0x7fffffff, 8u, 4u);
-		shm_construct<hash_map_kernel_user_impl>(
+			shm_map_slot{ 2 },
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY,
+			0x7fffffff, 8u, 4u);
+		shm_construct<kernel_user_map_impl>(
 			creator, "hash_bad", shm_init_ctx(creator),
-			shm_map_slot{ 3 }, 0x7fffffff);
+			shm_map_slot{ 3 },
+			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_HASH,
+			0x7fffffff, 0u, 0u);
 	}
 	managed_shared_memory peer(open_only, name.c_str());
-	auto *arr = peer.find<array_map_kernel_user_impl>("arr").first;
-	auto *bad_arr = peer.find<array_map_kernel_user_impl>("arr_bad").first;
-	auto *bad_hash = peer.find<hash_map_kernel_user_impl>("hash_bad").first;
+	auto *arr = peer.find<kernel_user_map_impl>("arr").first;
+	auto *bad_arr = peer.find<kernel_user_map_impl>("arr_bad").first;
+	auto *bad_hash = peer.find<kernel_user_map_impl>("hash_bad").first;
 	REQUIRE((arr && *static_cast<uint64_t *>(arr->elem_lookup(&k)) == v));
 	REQUIRE(bad_arr->elem_lookup(&k) == nullptr);
 	const long rc = bad_hash->elem_delete(&k);

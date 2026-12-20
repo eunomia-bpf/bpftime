@@ -18,7 +18,7 @@ echo "[step] Build CUDA example (vec_add + cuda_probe)"
 make -C "${PROJ_ROOT}/example/gpu/cuda-counter" >/dev/null
 
 SERVER_PRELOAD="${PROJ_ROOT}/build/syscall-server/libbpftime-syscall-server.so"
-CLIENT_PRELOAD="${PROJ_ROOT}/build/runtime/agent/libbpftime-agent.so"
+CLIENT_PRELOAD="${PROJ_ROOT}/build/agent/libbpftime-agent.so"
 
 echo "[step] Launch eBPF server (cuda_probe)"
 pushd "${PROJ_ROOT}" >/dev/null

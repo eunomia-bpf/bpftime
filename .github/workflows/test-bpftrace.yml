@@ -12,6 +12,7 @@ on:
       - "example/tracing/bpftrace/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -27,6 +28,7 @@ on:
       - "example/tracing/bpftrace/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -81,8 +83,6 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -93,8 +93,9 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends libelf-dev libssl-dev
+          apt-get install -y --no-install-recommends libelf-dev libssl-dev curl ca-certificates
           mkdir -p logs build
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build bpftime (default, SPDLOG_LEVEL_INFO via RelWithDebInfo)
         shell: bash
@@ -140,10 +141,10 @@ jobs:
           fi
           for d in $BUILD_DIRS; do
             echo "== $d =="
-            ls -la "$d"/runtime/agent/
+            ls -la "$d"/agent/
             ls -la "$d"/syscall-server/
             ls -la "$d"/attach/text_segment_transformer/ || echo "Text segment transformer directory not found"
-            test -f "$d/runtime/agent/libbpftime-agent.so"
+            test -f "$d/agent/libbpftime-agent.so"
             test -f "$d/syscall-server/libbpftime-syscall-server.so"
           done
 
@@ -213,7 +214,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="build/agent/libbpftime-agent.so"
           SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
@@ -481,7 +482,7 @@ jobs:
           set -euo pipefail
           test -f example/malloc/malloc && test -f example/malloc/victim
           chmod +x example/malloc/malloc example/malloc/victim
-          AGENT_LIB="build/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="build/agent/libbpftime-agent.so"
           SERVER_LIB="build/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"
@@ -786,7 +787,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          AGENT_LIB="$BUILD_DIR/runtime/agent/libbpftime-agent.so"
+          AGENT_LIB="$BUILD_DIR/agent/libbpftime-agent.so"
           SERVER_LIB="$BUILD_DIR/syscall-server/libbpftime-syscall-server.so"
           TRANSFORMER_LIB="$BUILD_DIR/attach/text_segment_transformer/libbpftime-agent-transformer.so"
           test -f "$AGENT_LIB" && test -f "$SERVER_LIB"

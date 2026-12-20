@@ -68,6 +68,6 @@ target
 # Runtime BPF build output
 /runtime/test/bpf/.output/
 
-# no_std runtime Rust crate: lockfile is regenerated per build; the cargo
-# target directory is redirected under the CMake build tree (rust-target/).
+# Rust crate: lockfile and local target stay out of the zero-dependency crate tree
 /runtime/Cargo.lock
+/runtime/target/

@@ -1,7 +1,7 @@
 #include "../common_def.hpp"
 #include <boost/interprocess/creation_tags.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
-#include <bpf_map/userspace/per_cpu_array_map.hpp>
+#include <bpf_map/userspace/array_map.hpp>
 #include <bpf_map/userspace/fix_hash_map.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -26,11 +26,11 @@ TEST_CASE("Per-CPU maps keep each CPU's value 8-byte aligned, as the bpf syscall
 	// Three CPUs of a 4-byte value, each padded to 8 bytes.
 	const uint32_t in[6] = { 10, 0, 11, 0, 12, 0 };
 	uint32_t zero = 0;
-	per_cpu_array_map_impl array(mem, 4, 1, 3);
+	array_map_impl array(mem, 4, 1, 3);
 	REQUIRE(array.elem_update_userspace(&zero, in, 0) == 0);
 	auto *a = static_cast<const uint32_t *>(array.elem_lookup_userspace(&zero));
 	REQUIRE((a != nullptr && a[0] == 10 && a[2] == 11 && a[4] == 12));
-	per_cpu_hash_map_impl hash(mem, 4, 4, 1, 3);
+	hash_map_impl hash(mem, per_cpu_hash_tag{}, 4, 4, 1, 3);
 	REQUIRE(hash.elem_update_userspace(&zero, in, 0) == 0);
 	auto *h = static_cast<const uint32_t *>(hash.elem_lookup_userspace(&zero));
 	REQUIRE((h != nullptr && h[0] == 10 && h[2] == 11 && h[4] == 12));
@@ -81,7 +81,8 @@ TEST_CASE("per-CPU hash lookup_and_delete clamps copy to ncpu when slots > ncpu"
 {
 	shm_remove remover("BPFTIME_PERCPU_SLOTS_" + std::to_string(getpid()));
 	managed_shared_memory mem(create_only, remover.filename.c_str(), 1 << 20);
-	per_cpu_hash_map_impl map(mem, sizeof(uint32_t), sizeof(uint64_t), 16, 4, 8);
+	hash_map_impl map(mem, per_cpu_hash_tag{}, sizeof(uint32_t),
+			  sizeof(uint64_t), 16, 4, 8);
 	uint32_t key = 7;
 	uint64_t in[4] = { 11, 22, 33, 44 }, out[5] = { 0, 0, 0, 0, 0xdeadbeefcafeULL };
 	REQUIRE(map.elem_update_userspace(&key, in, BPF_ANY) == 0);

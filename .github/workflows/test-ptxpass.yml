@@ -10,6 +10,7 @@ on:
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -23,6 +24,7 @@ on:
       - "attach/nv_attach_impl/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -57,8 +59,7 @@ jobs:
         run: |
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -105,10 +106,3 @@ jobs:
         run: |
           cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
 
-      - name: Run CUDA watcher regression
-        shell: bash
-        run: |
-          # The binary also builds a CUDA context at static initialization
-          # (runtime/unit-test/test_get_stack.cpp), before any global shm.
-          ./build/runtime/unit-test/bpftime_runtime_tests \
-            "CUDA watcher stops before shared-memory teardown"

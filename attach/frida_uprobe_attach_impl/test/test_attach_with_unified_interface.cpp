@@ -1,6 +1,6 @@
 #include "base_attach_impl.hpp"
 #include "catch2/catch_test_macros.hpp"
-#include "frida_attach_private_data.hpp"
+#include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include "frida_register_def.hpp"
 #include <cstdint>
@@ -20,7 +20,7 @@ TEST_CASE("Test with unified interface")
 {
 	std::unique_ptr<base_attach_impl> man =
 		std::make_unique<frida_attach_impl>();
-	frida_attach_private_data priv;
+	uprobe_attach_private_data priv;
 	REQUIRE(priv.initialize_from_string(std::to_string(
 			(uint64_t)(uintptr_t)&__bpftime_test_attach_with_unified_interface_func)) == 0);
 	REQUIRE(priv.addr ==

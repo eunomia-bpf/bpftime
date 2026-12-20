@@ -9,6 +9,7 @@ on:
       - "bpftime-verifier/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -21,6 +22,7 @@ on:
       - "bpftime-verifier/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -45,8 +47,7 @@ jobs:
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
           git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
       - name: Setup conda

@@ -11,6 +11,7 @@ on:
       - "cmake/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "tools/**"
       - "vm/**"
       - "third_party/**"
@@ -26,6 +27,7 @@ on:
       - "cmake/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "tools/**"
       - "vm/**"
       - "third_party/**"
@@ -62,8 +64,6 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
@@ -73,6 +73,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-13 g++-13 cmake make libboost-dev libncurses-dev pkg-config libelf-dev zlib1g-dev libssl-dev flex bison clang llvm
+          sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Configure (CMake with GCC 13)
         env:
@@ -104,8 +106,8 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
           cmake --build build-no-libbpf --target install -j"$JOBS"
-          readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep register_llvm_vm_factory
-          readelf -Ws build-no-libbpf/runtime/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
+          readelf -Ws build-no-libbpf/agent/libbpftime-agent.so | grep register_llvm_vm_factory
+          readelf -Ws build-no-libbpf/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
           readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
 

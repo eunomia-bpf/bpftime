@@ -54,7 +54,7 @@ def run_bpftime_test(test, data_dir):
     """Run a test with bpftime and measure the execution time."""
     cmd = test["command"].format(dir=data_dir)
     bpftime_cmd = (
-        f"AGENT_SO=/root/zys/bpftime/build/runtime/agent/libbpftime-agent.so "
+        f"AGENT_SO=/root/zys/bpftime/build/agent/libbpftime-agent.so "
         f"LD_PRELOAD=/root/zys/bpftime/build/runtime/agent-transformer/libbpftime-agent-transformer.so "
         f"{cmd}"
     )

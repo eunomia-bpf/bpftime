@@ -16,6 +16,7 @@ on:
       - "example/gpu/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -35,6 +36,7 @@ on:
       - "example/gpu/**"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "vm/**"
       - "cmake/**"
       - "third_party/**"
@@ -79,8 +81,7 @@ jobs:
           set -euo pipefail
           rm -rf third_party/ubpf/external/bpf_conformance
           git submodule update --init --recursive third_party/ubpf
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
+      - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:

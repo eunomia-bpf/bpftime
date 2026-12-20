@@ -9,8 +9,8 @@
  * and validates it against the mapping's st_dev/st_ino before returning a
  * path that can be opened without any extra capability.
  *
- * Every file operation below issues raw syscalls (see seccomp_raw_syscall.hpp)
- * so the resolver never re-enters the open/openat/fopen symbols this shared
+ * Every file operation below issues raw syscalls (see raw_syscall.hpp), so
+ * the resolver never re-enters the open/openat/fopen symbols this shared
  * object interposes.
  */
 #ifndef BPFTIME_ROOTLESS_MAP_FILES_HPP

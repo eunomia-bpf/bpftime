@@ -15,7 +15,7 @@
             "environment": [
                 {
                     "name": "LD_PRELOAD",
-                    "value": "${workspaceFolder}/build/runtime/agent/libbpftime-agent.so"
+                    "value": "${workspaceFolder}/build/agent/libbpftime-agent.so"
                 },
                 // {
                 //     "name": "LD_PRELOAD",

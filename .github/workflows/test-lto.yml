@@ -52,13 +52,13 @@ jobs:
           git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake make libboost-dev libncurses-dev pkg-config libelf-dev zlib1g-dev libssl-dev flex bison clang llvm
+          sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Configure with LTO
         run: |

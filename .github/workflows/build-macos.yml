@@ -16,6 +16,7 @@ on:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
@@ -29,6 +30,7 @@ on:
       - ".github/workflows/build-macos.yml"
       - "runtime/**"
       - "syscall-server/**"
+      - "agent/**"
       - "attach/**"
       - "vm/**"
       - "cmake/**"
@@ -60,10 +62,9 @@ jobs:
           git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
 
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: brew install cmake ninja boost
-      - name: Setup Rust toolchain
-        run: sh .github/script/setup-rust.sh
 
       - name: Configure (Darwin, uBPF JIT + Frida, no libbpf/LLVM/CUDA/verifier)
         run: |

@@ -12,11 +12,10 @@ bpf_prog_handler::bpf_prog_handler(managed_shared_memory &mem,
 				   int prog_type)
 	: type(static_cast<bpf_prog_type>(prog_type)),
 	  insns(shm_ebpf_inst_vector_allocator(mem.get_segment_manager())),
-	aot_insns(shm_aot_inst_vector_allocator(mem.get_segment_manager())),
-	  name(char_allocator(mem.get_segment_manager()))
+	aot_insns(shm_aot_inst_vector_allocator(mem.get_segment_manager()))
 {
 	if (insn_cnt != 0)
 		insns.assign(insn, insn + insn_cnt);
-	this->name = prog_name;
+	shm_copy_name(this->name, prog_name);
 }
 } // namespace bpftime

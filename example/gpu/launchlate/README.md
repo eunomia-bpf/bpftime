@@ -94,7 +94,7 @@ name. If no argument is provided, it defaults to `./vec_add`.
 In another terminal:
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/runtime/agent/libbpftime-agent.so  example/gpu/launchlate/vec_add
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so  example/gpu/launchlate/vec_add
 ```
 
 This runs the vector addition program with the bpftime agent, which connects to the first process for eBPF execution.
