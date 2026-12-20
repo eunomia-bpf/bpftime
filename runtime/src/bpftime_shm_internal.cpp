@@ -305,7 +305,7 @@ int bpftime_shm::install_named_event(int fd, const char *name, size_t inline_cap
 			  -1 : manager->store_long_name(name);
 	if (idx < -1)
 		return idx;
-	int rc = install<bpf_perf_event_handler>(fd, args..., segment, idx);
+	int rc = install<bpf_perf_event_handler>(fd, args..., idx);
 	if (rc < 0)
 		manager->release_long_name(idx);
 	return rc;
@@ -379,7 +379,7 @@ int bpftime_shm::configure_software_perf_event(int fd,
 	sw->sample_period_or_freq = sample_period_or_freq;
 	sw->is_freq = is_freq;
 	sw->target_pid = target_pid;
-	return initially_enabled ? handler->enable() : handler->disable();
+	return handler->enable(initially_enabled);
 }
 
 int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
@@ -401,7 +401,7 @@ int bpftime_shm::attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
 int bpftime_shm::set_perf_event_enabled(int fd, bool enabled) const
 {
 	if (auto *event = find_handler<bpf_perf_event_handler>(fd))
-		return enabled ? event->enable() : event->disable();
+		return event->enable(enabled);
 	errno = ENOENT;
 	return -1;
 }

@@ -4,94 +4,71 @@
  * All rights reserved.
  */
 #include <handler/perf_event_handler.hpp>
-#include "spdlog/spdlog.h"
-#include <bpftime_runtime_rs.h>
 #include <cstring>
 #include <unistd.h>
 #include <cerrno>
 #include <new>
-#include <variant>
 
 namespace bpftime
 {
 
-bpf_perf_event_handler::bpf_perf_event_handler(int type, const char *attach_arg,
-					       managed_shared_memory &mem,
-					       int long_name_idx)
-	: type(type),
-	  data(custom_perf_event_data{ .long_name_idx = long_name_idx })
+using enum bpf_event_type;
+
+bpf_perf_event_handler::bpf_perf_event_handler(int type, const char *arg,
+					       int slot)
+	: type(type), data(custom_perf_event_data{ .long_name_idx = slot })
 {
-	SPDLOG_DEBUG(
-		"Creating custom perf event handler: type={}, attach_arg={}",
-		type, attach_arg);
-	if (long_name_idx < 0)
+	if (slot < 0)
 		shm_copy_name(std::get_if<custom_perf_event_data>(&data)
 				      ->attach_argument,
-			      attach_arg);
+			      arg);
 }
 
-// attach to replace or filter self define types
 bpf_perf_event_handler::bpf_perf_event_handler(bpf_event_type type,
 					       uint64_t offset, int pid,
-					       const char *module_name,
-					       managed_shared_memory &mem,
-					       bool default_enabled)
-	: type((int)type), enabled(default_enabled),
-	  data(uprobe_perf_event_data{ .offset = offset, .pid = pid })
+					       const char *module,
+					       managed_shared_memory &,
+					       bool active, size_t ref_ctr_off)
+	: type(int(type)), enabled(active),
+	  data(uprobe_perf_event_data{ offset, pid, ref_ctr_off })
 {
 	shm_copy_name(std::get_if<uprobe_perf_event_data>(&data)->_module_name,
-		      module_name);
+		      module);
 }
 
-// create uprobe/uretprobe with new perf event attr
-bpf_perf_event_handler::bpf_perf_event_handler(bool is_retprobe,
-					       uint64_t offset, int pid,
-					       const char *module_name,
+bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t offset,
+					       int pid, const char *module,
 					       size_t ref_ctr_off,
 					       managed_shared_memory &mem)
-	: bpf_perf_event_handler(is_retprobe ?
-					 bpf_event_type::BPF_TYPE_URETPROBE :
-					 bpf_event_type::BPF_TYPE_UPROBE,
-				 offset, pid, module_name, mem)
+	: bpf_perf_event_handler(retprobe ? BPF_TYPE_URETPROBE :
+					    BPF_TYPE_UPROBE,
+				 offset, pid, module, mem, false, ref_ctr_off)
 {
-	std::get_if<uprobe_perf_event_data>(&data)->ref_ctr_off = ref_ctr_off;
-	SPDLOG_INFO(
-		"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
-		module_name, offset);
 }
 
-bpf_perf_event_handler::bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
-					       const char *func_name,
-					       size_t ref_ctr_off,
-					       managed_shared_memory &mem,
-					       int long_name_idx)
-	: type((int)(is_retprobe ? bpf_event_type::BPF_TYPE_KRETPROBE :
-				   bpf_event_type::BPF_TYPE_KPROBE)),
-	  data(kprobe_perf_event_data{ .addr = addr,
-				       .ref_ctr_off = ref_ctr_off,
-				       .long_name_idx = long_name_idx })
+bpf_perf_event_handler::bpf_perf_event_handler(bool retprobe, uint64_t addr,
+					       const char *name,
+					       size_t ref_ctr_off, int slot)
+	: type(int(retprobe ? BPF_TYPE_KRETPROBE : BPF_TYPE_KPROBE)),
+	  data(kprobe_perf_event_data{ {}, addr, ref_ctr_off, slot })
 {
-	if (long_name_idx < 0)
+	if (slot < 0)
 		shm_copy_name(
 			std::get_if<kprobe_perf_event_data>(&data)->func_name,
-			func_name);
-	SPDLOG_INFO(
-		"Created kprobe/kretprobe perf event handler, func_name {}, addr {:x}",
-		func_name, addr);
+			name);
 }
-// create tracepoint
-bpf_perf_event_handler::bpf_perf_event_handler(int pid, int32_t tracepoint_id,
-					       managed_shared_memory &mem)
-	: type((int)bpf_event_type::PERF_TYPE_TRACEPOINT),
-	  data(tracepoint_perf_event_data{ .pid = pid,
-					   .tracepoint_id = tracepoint_id })
+
+bpf_perf_event_handler::bpf_perf_event_handler(int pid, int32_t id,
+					       managed_shared_memory &)
+	: type(int(PERF_TYPE_TRACEPOINT)),
+	  data(tracepoint_perf_event_data{ pid, id })
 {
 }
 
 bpf_perf_event_handler::bpf_perf_event_handler(int cpu, int32_t sample_type,
 					       int64_t config,
 					       managed_shared_memory &mem)
-	: type((int)bpf_event_type::PERF_TYPE_SOFTWARE),
+	: type(int(PERF_TYPE_SOFTWARE)),
 	  data(std::in_place_type<shm_array<software_perf_event_data>>, 1,
 	       mem.get_segment_manager(), cpu, config, sample_type, mem)
 {
@@ -112,12 +89,8 @@ software_perf_event_buffer::~software_perf_event_buffer()
 void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 						     int *err_out)
 {
-	const bool mapped = buf_ptr && mmap_size();
-	if (!bpftime_rs_perf_ring_valid(pagesize, buffer_size,
-					mapped ? buf_size : 0)) {
-		if (!mapped)
-			SPDLOG_ERROR(
-				"Data size of a perf event buffer must be power of 2");
+	const size_t mapped = buf_ptr && mmap_size() ? buf_size : 0;
+	if (!bpftime_rs_perf_ring_valid(pagesize, buffer_size, mapped)) {
 		if (err_out)
 			*err_out = -EINVAL;
 		return nullptr;
@@ -131,8 +104,6 @@ void *software_perf_event_buffer::ensure_mmap_buffer(size_t buffer_size,
 							std::nothrow) :
 			      nullptr;
 	if (raw == nullptr) {
-		SPDLOG_ERROR("Unable to allocate {}-byte perf buffer",
-			     buffer_size);
 		if (err_out)
 			*err_out = -ENOMEM;
 		return nullptr;
@@ -165,19 +136,21 @@ bool software_perf_event_data::has_data() const
 		return false;
 	const auto &ref = consumer_buffer.get_header_ref();
 	return bpftime_rs_perf_ring_has_data(
-		       reinterpret_cast<const uint64_t *>(&ref.data_head),
-		       reinterpret_cast<const uint64_t *>(&ref.data_tail)) != 0;
+		reinterpret_cast<const uint64_t *>(&ref.data_head),
+		reinterpret_cast<const uint64_t *>(&ref.data_tail));
 }
 
 int software_perf_event_data::output_data(const void *buf, size_t size)
 {
 	// Reserve the raw prefix and alignment slack before testing readiness.
-	if (size > UINT16_MAX - sizeof(perf_sample_raw) - 7) {
+	if (!bpftime_rs_perf_sample_valid(size)) {
 		errno = E2BIG;
 		return -1;
 	}
-	if (!buffer_ready.load(std::memory_order_acquire))
+	const size_t capacity = mmap_size();
+	if (!capacity)
 		return 0;
+	auto *base = consumer_buffer.buf_ptr.get();
 	// Bounded non-blocking retry absorbs brief (~40 ns) peer appends when
 	// threads share a ring while still returning -EBUSY within microseconds
 	// if a peer is SIGSTOP'd.
@@ -189,12 +162,11 @@ int software_perf_event_data::output_data(const void *buf, size_t size)
 		errno = EBUSY;
 		return -1;
 	}
-	auto &header = consumer_buffer.get_header_ref();
+	auto *header = reinterpret_cast<perf_event_mmap_page *>(base);
 	return bpftime_rs_perf_ring_output(
-		reinterpret_cast<uint64_t *>(&header.data_head),
-		reinterpret_cast<const uint64_t *>(&header.data_tail),
-		consumer_buffer.buf_ptr.get() + consumer_buffer.pagesize,
-		consumer_buffer.mmap_size(), &lost_records, buf, size);
+		reinterpret_cast<uint64_t *>(&header->data_head),
+		reinterpret_cast<const uint64_t *>(&header->data_tail),
+		base + pagesize, capacity, &lost_records, buf, size);
 }
 
 void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
@@ -212,13 +184,6 @@ void *software_perf_event_data::ensure_mmap_buffer(size_t buffer_size,
 	if (raw)
 		buffer_ready.store(true, std::memory_order_release);
 	return raw;
-}
-
-size_t software_perf_event_data::mmap_size() const
-{
-	return buffer_ready.load(std::memory_order_acquire) ?
-		       consumer_buffer.mmap_size() :
-		       0;
 }
 
 software_perf_event_data *
