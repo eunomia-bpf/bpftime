@@ -103,6 +103,7 @@ class managed_shared_memory {
 	}
 	~managed_shared_memory();
 	static bool remove(const char *name);
+	static bool exists(const char *name) noexcept;
 	segment_header *get_segment_manager() const
 	{
 		writable();
