@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-20: rewrite attach setup helpers in Rust with a C boundary and strict net deletion**.
+
+  > attach 的一部分包装盒agent 也要rust
+  > 上层 C++ 壳子 必须删掉. runtime 对外暴露的只能有 C 或者 rust 接口.
+  > 每一个 PR 都是必须净减少
+
 - **2026-12-20: delete implementations replaced by Rust; each rewrite must reduce code** (#1462).
 
   > 把 cpp 都删掉

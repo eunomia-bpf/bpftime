@@ -1,4 +1,29 @@
 add_subdirectory(base_attach_impl)
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(ATTACH_RS_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+set(ATTACH_RS_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/bpftime_attach_rs.h)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+  set(ATTACH_RS_FLAGS --target aarch64-unknown-linux-gnu)
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+  set(ATTACH_RS_FLAGS --target riscv64gc-unknown-linux-gnu)
+endif()
+if(ATTACH_RS_FLAGS)
+  string(REGEX REPLACE "--target " "" ATTACH_RS_TRIPLE "${ATTACH_RS_FLAGS}")
+  set(ATTACH_RS_ARCHIVE ${ATTACH_RS_TARGET_DIR}/${ATTACH_RS_TRIPLE}/release/libbpftime_attach_rs.a)
+else()
+  set(ATTACH_RS_ARCHIVE ${ATTACH_RS_TARGET_DIR}/release/libbpftime_attach_rs.a)
+endif()
+file(GLOB ATTACH_RS_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.rs)
+add_custom_command(OUTPUT ${ATTACH_RS_ARCHIVE} ${ATTACH_RS_HEADER}
+  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${ATTACH_RS_HEADER}
+    ${CARGO_EXECUTABLE} build --release --offline ${ATTACH_RS_FLAGS}
+    --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml --target-dir ${ATTACH_RS_TARGET_DIR}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml ${CMAKE_CURRENT_SOURCE_DIR}/build.rs ${ATTACH_RS_SOURCES}
+  COMMENT "Building zero-dependency Rust attach helpers (offline)" VERBATIM USES_TERMINAL)
+add_custom_target(bpftime_attach_rs_build DEPENDS ${ATTACH_RS_ARCHIVE} ${ATTACH_RS_HEADER})
+add_dependencies(bpftime_base_attach_impl bpftime_attach_rs_build)
+target_include_directories(bpftime_base_attach_impl INTERFACE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(bpftime_base_attach_impl INTERFACE ${ATTACH_RS_ARCHIVE})
 if(BPFTIME_ENABLE_FRIDA)
   add_subdirectory(frida_uprobe_attach_impl)
 endif()
