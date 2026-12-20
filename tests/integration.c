@@ -209,7 +209,9 @@ int main(void){
     assert(libc_copy(copied,source,sizeof(source))==copied);assert(memcmp(copied,source,sizeof(source))==0);
     assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
     void *(*libc_set)(void*,int,size_t)=dlsym(RTLD_DEFAULT,"memset");assert(libc_set);
-    assert(ih_attach((void*)libc_set,&nested,&s)==0);
+    rc=ih_attach((void*)libc_set,&nested,&s);
+    if(rc){fprintf(stderr,"memset attach %d, bytes",rc);for(int i=0;i<16;i++)fprintf(stderr," %02x",((unsigned char*)libc_set)[i]);fputc(10,stderr);}
+    assert(rc==0);
     assert(libc_set(copied,42,sizeof(copied))==copied);for(unsigned i=0;i<sizeof(copied);i++)assert(copied[i]==42);
     assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
     // Compare fixed-count loops on the same target and compiler-generated call path.
