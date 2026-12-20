@@ -1,7 +1,7 @@
 # Verification scope
 
-On 2026-12-20 the core passed all **18 Kani harnesses** and all three Lean
-files. These checks cover different layers. A successful relocation proof
+On 2026-12-20 the core passed all **19 Kani harnesses**, the Lean build of
+the extracted core and three standalone Lean files. These checks cover different layers. A successful relocation proof
 does not establish the semantics of an arbitrary instruction stream or the
 safety of changing a running process.
 
@@ -14,41 +14,42 @@ verification.
 ```sh
 cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
-ulimit -v 12500000
-time cargo kani -p inline-hook-core --output-format terse -j 4 -Z unstable-options --cbmc-args --unwindset memcmp.0:17
+cargo kani -p inline-hook-core --output-format terse -j 2 -Z unstable-options --cbmc-args --unwindset memcmp.0:33
 ```
 
-The run took **318.892 s wall time**, 1013.976 s user and 47.450 s system.
-Jobs overlap. CI omits `-j 4` for lower peak memory. The command sets a
-separate bound for the byte comparison loop so it can compare a 16-byte
-prefix plus its exit test. The short instruction loops have smaller bounds.
-Unwinding assertions and default checks stay enabled. A smaller global
-comparison bound failed unwinding in the header and x86 thunk checks.
+The [CI workflow](../.github/workflows/ci.yml) enumerates the harnesses and
+runs the large ELF relocation fixture separately. The 18 other harnesses
+took 209.8 s locally with three workers. The ELF case took 305.7 s on its
+own. CI uses two workers for the core group. The comparison loop bound of
+33 covers the longest 32-byte thunk comparison and its exit test. The ELF
+fixture compares a one-byte symbol name and uses a bound of three.
+Single-instruction relocation fixtures exit on their first iteration.
+Unwinding assertions and default checks stay enabled in both groups.
 
 [Harnesses](../core/src/proofs.rs) call production core functions on Rust MIR
-under `cfg(kani)` without replacement implementations. Times below are seconds
-reported for the passing run.
+under `cfg(kani)` without replacement implementations.
 
-| Harness | Seconds | Inputs and checked property |
-| --- | ---: | --- |
-| decoder_bounds | 39.738 | All 16-byte buffers, no panic and accepted length 1–15 |
-| displacement_invariant | 0.1405359 | Any two u64 addresses, accepted signed 32-bit difference reconstructs target |
-| rip_load | 29.471281 | RIP-relative MOV load with arbitrary disp32 |
-| near_call | 40.335995 | E8 with arbitrary rel32 |
-| near_jump | 28.973564 | E9 with arbitrary rel32 |
-| near_condition | 70.822914 | 0F 80–8F with arbitrary rel32 |
-| short_expansion | 54.239445 | EB and 75 with external rel8, expanded to five and six bytes |
-| validator_call | 154.60756 | Fixed CALL, arbitrary destination and output displacement, lengths 0–5. Acceptance iff complete and mathematically on target |
-| validator_boundaries | 159.05286 | Short JNE to self or its interior, arbitrary expanded displacement and declared length. Only the complete six-byte jump to the first boundary passes |
-| arm_relocation | 11.129993 | All u32 words matching B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, literal loads, ADR or ADRP masks and arbitrary PCs. Exact fit and alignment, target equality, unchanged other bits, single-bit corruption rejection |
-| landing_pads | 0.77134025 | Arbitrary three-word prefix. Successful selection skips only BTI forms and at most one PACIASP, records signing and stops before patching a pad |
-| elf_bounds | 57.95547 | Arbitrary 64-byte header and segment, any read offset and size, arbitrary two-record dynamic input |
-| elf_relocations | 262.81876 | Six dynamic records selecting RELA or JMPREL, one symbol, two string bytes and one relocation. Both machines, arbitrary table size, symbol index, name offset and slot |
-| hotpatch_entry | 3.3735232 | All five-byte padding and two-byte entry values, alignment, short padding rejection and EB F9 destination |
-| x86_thunk | 104.187805 | 80-byte construction and validation, arbitrary addresses, site and dispatch literals, indirect RIP slot |
-| arm_thunk | 12.969726 | Arbitrary addresses, exact branch range and alignment, both literal addresses, tail destination, rejection at 79 bytes |
-| return_reservation | 0.17902973 | Every initial depth 0–64, index, increment, release and overflow rollback |
-| lifecycle_retention | 0.30546254 | Arbitrary encoded state, all events, all counts and both quiescence values. Only disabled, quiescent, zero-active reclamation succeeds |
+| Harness | Inputs and checked property |
+| --- | --- |
+| decoder_bounds | All 16-byte buffers, no panic and accepted length 1–15 |
+| displacement_invariant | Any two u64 addresses, accepted signed 32-bit difference reconstructs target |
+| rip_load | RIP-relative MOV load with arbitrary disp32 |
+| near_call | E8 with arbitrary rel32 |
+| near_jump | E9 with arbitrary rel32 |
+| near_condition | 0F 80–8F with arbitrary rel32 |
+| short_expansion | EB with external rel8 expands to five bytes |
+| short_condition | 75 with external rel8 expands to six bytes |
+| validator_call | Fixed CALL, arbitrary destination and output displacement, lengths 0–5. Acceptance iff complete and mathematically on target |
+| validator_boundaries | Short JNE to self or its interior, arbitrary expanded displacement and declared length. Only the complete six-byte jump to the first boundary passes |
+| arm_relocation | All u32 words matching B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, literal loads, ADR or ADRP masks and arbitrary PCs. Exact fit and alignment, target equality, unchanged other bits, single-bit corruption rejection |
+| landing_pads | Arbitrary three-word prefix. Successful selection skips only BTI forms and at most one PACIASP, records signing and stops before patching a pad |
+| elf_bounds | Arbitrary 64-byte header and segment, any read offset and size, arbitrary two-record dynamic input |
+| elf_relocations | Six dynamic records selecting RELA or JMPREL, one symbol, two string bytes and one relocation. Both machines, arbitrary table size, symbol index, name offset and slot |
+| hotpatch_entry | All five-byte padding and two-byte entry values, alignment, short padding rejection and EB F9 destination |
+| x86_thunk | 80-byte construction and validation, arbitrary addresses, site and dispatch literals, indirect RIP slot |
+| arm_thunk | Arbitrary addresses, exact branch range and alignment, both literal addresses, tail destination, rejection at 79 bytes |
+| return_reservation | Every initial depth 0–64, index, increment, release and overflow rollback |
+| lifecycle_retention | Arbitrary encoded state, all events, all counts and both quiescence values. Only disabled, quiescent, zero-active reclamation succeeds |
 
 The x86 relocation fixtures start at 4 GiB and vary the destination over all
 u64 values. They exclude internal targets and compare success to the signed
@@ -67,15 +68,52 @@ retention result checks the policy given the caller's quiescence assertion.
 
 ## Lean 4
 
-Use the version in [lean-toolchain](../verification/lean-toolchain), Lean 4.37.1.
-The checks ran in **0.910 s** with no warnings, placeholders or new axioms.
+[Proof obligations](../verification/InlineHookCore/Verification/ProofObligations.lean)
+import the [generated definitions](../verification/InlineHookCore/Extraction/Funs.lean).
+The theorems quantify over arbitrary inputs of the extracted types, with
+no test corpus or loop unwinding limit. Most are implications from success.
+They do not assert termination, acceptance of every valid encoding or
+equivalence to an ISA specification.
+
+- `delta_sound` proves signed fit and exact integer reconstruction for every
+  accepted width from 1 through 64.
+- Arm relocation requires aligned addresses and copies accepted
+  non-PC-relative words unchanged. For the scaled immediate classes it
+  preserves bits outside the mask and uses an in-range displacement to the
+  original target. Validation preserves the decoded target and all bits
+  outside the class mask, including the split ADR and ADRP immediate.
+- Every accepted x86 decode consumes 1–15 bytes within its slice. Short
+  jumps and conditions expand to five and six bytes. Successful nonempty
+  relocation planning reserves five bytes in the 256-byte buffer. Hotpatch
+  validation requires five padding bytes, an even PC and a two-byte decode.
+- The x86 validator requires positive in-bounds lengths. Its target check
+  requires equality to the expected address and exact rel32 reconstruction.
+  This does not prove every step of internal target remapping.
+- An accepted ELF segment read starts at the address minus the segment
+  base and returns exactly the requested length inside the slice. Accepted
+  thunk validation requires at least 38 bytes on x86 or 80 on Arm.
+- Every depth below 64 reserves the next depth and checked subtraction
+  recovers the original depth. All greater or equal depths are rejected.
+  Reclamation succeeds exactly for a disabled site, asserted quiescence
+  and zero active calls.
+
+### Reproduction
+
+Use cargo-hax 0.5.1, Charon nightly-2026.12.03, Aeneas build-cfd79c8 and
+[Lean 4.36.0](../verification/lean-toolchain). From the repository root run
 
 ```sh
-time (
-  if grep -wE 'sorry|admit|axiom' verification/*.lean; then exit 1; fi
-  for file in verification/*.lean; do lean -DwarningAsError=true "$file" || exit 1; done
-)
+./verification/extract.sh
+git diff --exit-code -- verification
+cd verification
+lake build
+for file in Bounds Relocation Retention; do lean -DwarningAsError=true "$file.lean"; done
 ```
+
+CI checks freshness before fetching compiled dependencies, then builds the
+proofs and checks for placeholders and new axioms. The theorem dependency
+audit reported only `propext`, `Classical.choice` and `Quot.sound`.
+The three standalone files below provide additional mathematical results.
 
 - [Relocation](../verification/Relocation.lean) proves field insertion,
   sign extension, unchanged non-immediate bits and reconstruction for
@@ -92,13 +130,20 @@ time (
   segment and record hypotheses, name termination bounds, and the layout and
   literal addresses of the two thunk formats.
 
-These are handwritten specifications. From the core directory,
-`cargo hax into -v --output-dir "$OUT" lean` with hax 0.5.1 selected Charon
-nightly-2026.12.03 and Aeneas build-cfd79c8. Translation exceeded 64 GiB
-resident memory before producing an intermediate file and was stopped.
-A retry with a 6,000,000 KiB virtual memory limit failed allocation and exited
-101. The standalone package lacked the legacy backend. No extracted-code
-equivalence is claimed.
+### Extraction boundary
+
+The initial translation exhausted 64 GiB while restructuring x86 decoder
+control flow. Omitting `x86::decode` isolated the expansion. Splitting the
+prefix, operand, addressing and length stages and evaluating opcode ranges
+independently avoids duplicating the remaining decode path at each branch.
+Regeneration took 58.9 s locally with peak child RSS of 1,986,052 KiB under
+a 3,900,000 KiB virtual memory limit.
+
+The [extraction script](../verification/extract.sh) excludes debug formatting,
+the atomic reservation and release wrappers, and the loaded-image adapter
+that traverses nested borrowed segment tables. The pure reservation policy
+and checked segment reader used by these wrappers are extracted. Kani and
+execution tests cover the wrappers within the limits described above.
 
 ## Release linkage and trusted boundary
 

@@ -96,15 +96,15 @@ for register mapping, recovery, fork and signal requirements.
 
 | Check | Result |
 | --- | --- |
-| Kani | 18/18 bounded core MIR harnesses passed |
-| Lean 4 | Three handwritten proof files passed without placeholders or added axioms |
+| Kani | 19/19 bounded core MIR harnesses passed |
+| Lean 4 | Regenerated Rust extraction and unbounded core invariants checked by `lake build` |
 | Release linkage | Panic sentinel absent, seven exports on each target |
-| Core tests | 12 native and 10 emulated tests passed, 3,606,104 installed instruction lengths matched |
+| Core tests | 12 native and 10 emulated tests passed, 3,606,121 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,646 lines including assembly and header |
+| Production size | 2,744 lines including assembly and header |
 
-[Verification scope](docs/verification.md) separates the Rust checks from
-the mathematical specifications. The assembly, unsafe ABI and full concurrent
+[Verification scope](docs/verification.md) lists the extracted functions, proved
+properties and separate mathematical specifications. The assembly, unsafe ABI and full concurrent
 execution remain outside the proofs. Upstream workload validation and native
 arm64 performance measurements remain open.
 

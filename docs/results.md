@@ -8,6 +8,9 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 
 ## Native x86_64 comparison
 
+The latency and RSS results below predate the decoder refactor. Only the
+functional tests, verification and library sizes were refreshed afterward.
+
 Run `taskset -c 0 ./benchmarks/run.sh`. The script checks the SHA256 of
 the Frida Gum 17.27.6 Linux x86_64 devkit. Each row is a fresh process
 with 64 generated functions. Latency measures one indirect call target
@@ -73,15 +76,15 @@ cargo test -p inline-hook-core -- --nocapture
 ./tests/artifacts.sh
 rustup target add aarch64-unknown-linux-gnu
 sudo apt-get install gcc-aarch64-linux-gnu qemu-user
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -L /usr/aarch64-linux-gnu' \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu' \
   cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu -- --nocapture
 ./tests/run.sh aarch64
 ./tests/artifacts.sh aarch64
 ```
 
 Formatting and Clippy passed. All 12 native and 10 cross-target core tests
-passed. The two extra native tests compared 3,606,104 instructions in ten
-installed libraries against iced-x86, with 42,665 explicit rejections,
+passed. The two extra native tests compared 3,606,121 instructions in ten
+installed x86_64 ELF64 shared objects against iced-x86, with 42,648 explicit rejections,
 and matched 168,263 supported encodings from 500,000 generated inputs.
 Of 18,528 exported FUNC/IFUNC symbols including aliases, 18,088 had
 supported prologues and 17,860 allowed a validated eight-byte relocation.
@@ -90,6 +93,12 @@ fixture did. The property tests rejected 97,536 corruptions or truncations,
 checked one million stack operations with 499,210 overflow rejections
 and visited 12,012 retention schedules.
 
+On Ubuntu 24.04 under QEMU 8.2.2, the first live attach returned `-12`
+(`ENOMEM`) while allocating nearby code. Reserving 8 GiB of guest virtual
+address space with `-R 8G` lets QEMU manage the guest layout separately
+from host mappings. The native libc test also exercises an ENDBR64 entry
+followed by an EVEX register broadcast on that runner.
+
 Both link modes passed live attachment, restoration, errno, signal reentry,
 callback recursion, fork, closed stdin, 64-frame overflow, parked returns,
 FP forwarding and PIE/DSO GOT checks. The live stress loop ran eight rounds
@@ -97,10 +106,10 @@ with 16 callers and 20,000 disable/enable cycles per round.
 
 | Target | Link | Calls during live test | Entry hits |
 | --- | --- | ---: | ---: |
-| x86_64 | Shared | 439842 | 182428 |
-| x86_64 | Static | 669039 | 296372 |
-| AArch64 QEMU | Shared | 2322450 | 420527 |
-| AArch64 QEMU | Static | 2226051 | 337025 |
+| x86_64 | Shared | 523744 | 190357 |
+| x86_64 | Static | 513558 | 208536 |
+| AArch64 QEMU | Shared | 4979341 | 851429 |
+| AArch64 QEMU | Static | 3166519 | 443845 |
 
 The counts depend on scheduling. Emulation demonstrates functional behavior
 without establishing native arm64 performance or hardware race freedom.
@@ -109,10 +118,10 @@ without establishing native arm64 performance or hardware race freedom.
 
 | Product | Bytes |
 | --- | ---: |
-| Stripped x86_64 shared library | 27840 |
-| Stripped AArch64 shared library | 18632 |
-| x86_64 static archive | 4486108 |
-| AArch64 static archive | 4700326 |
+| Stripped x86_64 shared library | 27696 |
+| Stripped AArch64 shared library | 18504 |
+| x86_64 static archive | 4486020 |
+| AArch64 static archive | 4700118 |
 | Stripped measurement DSO retaining Gum and benchmark code | 10570016 |
 | Gum devkit static archive | 87567514 |
 | Initial-exec TLS per thread, x86_64 / AArch64 | 4288 / 1552 |
@@ -127,18 +136,18 @@ git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' 'include/*' | xa
 | File | Lines |
 | --- | ---: |
 | core/src/aarch64.rs | 89 |
-| core/src/elf.rs | 137 |
+| core/src/elf.rs | 143 |
 | core/src/hotpatch.rs | 14 |
-| core/src/lib.rs | 46 |
+| core/src/lib.rs | 48 |
 | core/src/lifecycle.rs | 42 |
-| core/src/return_stack.rs | 17 |
-| core/src/thunk.rs | 86 |
-| core/src/validator.rs | 74 |
-| core/src/x86.rs | 354 |
+| core/src/return_stack.rs | 24 |
+| core/src/thunk.rs | 78 |
+| core/src/validator.rs | 95 |
+| core/src/x86.rs | 424 |
 | ffi/src/aarch64.S | 179 |
 | ffi/src/got.rs | 247 |
 | ffi/src/lib.rs | 896 |
 | ffi/src/linux.rs | 194 |
 | ffi/src/x86_64.S | 209 |
 | include/inline_hook.h | 62 |
-| total | 2646 |
+| total | 2744 |

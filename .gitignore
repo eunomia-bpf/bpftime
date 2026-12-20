@@ -1,3 +1,4 @@
 /target/
 /benchmarks/vendor/
 /benchmarks/out/
+/verification/lake-manifest.json
