@@ -154,6 +154,10 @@ The default behavior is using LLVM JIT, you can also use ubpf JIT by compile wit
 
 You can run eBPF programs in userspace together with the Linux kernel eBPF loader and kernel verifier via `libbpftime-syscall-server.so`. The kernel must have eBPF support enabled, and the kernel version must be new enough to support mmap eBPF maps.
 
+Kernel-user maps are **off by default** in the preload library. If probes in the target process need kernel maps, rebuild with `-DBPFTIME_AGENT_ENABLE_KERNEL_USER_MAP=ON` and `-DBPFTIME_BUILD_WITH_LIBBPF=ON`. Without this support, kernel-user map lookups silently return `NULL` even for existing keys, and updates, deletes and perf output return `-EOPNOTSUPP`.
+
+The syscall server includes kernel map support whenever libbpf is enabled. Linux syscall tracing works even without libbpf.
+
 - Use `BPFTIME_RUN_WITH_KERNEL` to load the eBPF application with the kernel eBPF loader and kernel verifier. The program is loaded into the kernel for verification and can still run in userspace with the bpftime agent.
 - Use `BPFTIME_NOT_LOAD_PATTERN` to skip loading matching eBPF programs into the kernel when `BPFTIME_RUN_WITH_KERNEL` is set (regular expression on program name), which skips userspace-only programs unsupported by the kernel verifier.
 

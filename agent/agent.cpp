@@ -33,7 +33,7 @@
 #include "rocm_profiler.hpp"
 #endif
 
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
 #endif
@@ -62,7 +62,7 @@ bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
 
 static void reset_syscall_trace_global() noexcept
 {
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 	// Clear the instance first and keep the original syscall entry
 	// published: the text-segment trampoline can still dispatch a
 	// syscall after this, and must run the original one then
@@ -106,7 +106,7 @@ void quiesce_callbacks()
 {
 	process_attach_callbacks_suppressed.store(true,
 						  std::memory_order_release);
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 	// dispatch_process_exit() is noexcept (callbacks catch internally).
 	if (auto *impl = global_syscall_trace_attach_impl.load(
 		    std::memory_order_acquire))
@@ -247,7 +247,7 @@ bool init_attach_session(const char *data)
 		parse_injected_args(data, true);
 		auto &ctx = *new (ctx_storage) bpf_attach_ctx;
 		global_ctx.store(&ctx, std::memory_order_release);
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 		// Register syscall trace impl
 		auto syscalls = std::make_unique<syscall_trace_attach_impl>();
 		syscalls->set_original_syscall_function(orig_hooker);
@@ -289,7 +289,7 @@ bool init_attach_session(const char *data)
 			std::make_unique<attach::rocm_attach_impl>(),
 			make_attach_private_data<rocm_attach_private_data>);
 #endif
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 		trace->set_to_global();
 #endif
 		SPDLOG_INFO("Initializing agent..");
@@ -304,7 +304,7 @@ bool init_attach_session(const char *data)
 				return init_fail();
 			}
 		}
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 		trace->dispatch_process_exec();
 #endif
 
@@ -361,9 +361,7 @@ void start_preload()
 #endif
 }
 
-// using definition for libbpf for syscall issues
-// maybe should separate libbpf and kernel features separately
-#if __linux__ && BPFTIME_BUILD_WITH_LIBBPF
+#ifdef __linux__
 extern "C" int64_t syscall_callback(int64_t sys_nr, int64_t arg1, int64_t arg2,
 				    int64_t arg3, int64_t arg4, int64_t arg5,
 				    int64_t arg6, int64_t user_ip,
