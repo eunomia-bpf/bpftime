@@ -23,10 +23,10 @@ struct reset_process_suppression_guard {
 	}
 };
 
-extern "C" __attribute__((noinline)) int
-bpftime_test_exit_quiesce_target(int x)
+extern "C" __attribute__((noinline)) int bpftime_test_exit_quiesce_target(int x)
 {
-	asm volatile("" : "+r"(x) : : "memory");
+	// Keep a patchable prologue even when x + 7 becomes a single lea.
+	asm volatile("nop\n\tnop\n\tnop\n\tnop" : "+r"(x) : : "memory");
 	return x + 7;
 }
 
@@ -64,11 +64,6 @@ TEST_CASE("Process-wide callback suppression quiesces active Frida hooks")
 	process_attach_callbacks_suppressed.store(false,
 						  std::memory_order_release);
 
-	{
-		attach_callback_scope scope;
-		REQUIRE(scope.entered());
-	}
-
 	frida_attach_impl impl;
 	std::atomic<uint64_t> uprobe_hits{ 0 };
 	std::atomic<uint64_t> uretprobe_hits{ 0 };
@@ -84,7 +79,14 @@ TEST_CASE("Process-wide callback suppression quiesces active Frida hooks")
 		});
 	REQUIRE(id_enter >= 0);
 	REQUIRE(id_leave >= 0);
+	{
+		attach_callback_scope scope;
+		REQUIRE(scope.entered());
+		REQUIRE(bpftime_test_exit_quiesce_target(3) == 10);
+	}
+	auto generation = current_thread_attach_event_generation;
 	REQUIRE(bpftime_test_exit_quiesce_target(5) == 12);
+	REQUIRE(current_thread_attach_event_generation == generation + 2);
 	REQUIRE(uprobe_hits.load(std::memory_order_relaxed) == 1);
 	REQUIRE(uretprobe_hits.load(std::memory_order_relaxed) == 1);
 
