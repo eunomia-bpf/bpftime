@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace bpftime
@@ -33,7 +34,7 @@ struct segment_header {
 			       const std::nothrow_t &) noexcept;
 	void *allocate(size_t bytes, size_t alignment = alignof(max_align_t));
 	void deallocate(void *p) noexcept;
-	void publish(const char *name, void *p);
+	bool publish(const char *name, void *p);
 	[[noreturn]] static void exhausted();
 	template <class T> void destroy_ptr(T *p)
 	{
@@ -54,9 +55,7 @@ struct segment_header {
 		for (; count < n; ++count)
 			std::construct_at(p + count,
 					  std::forward<Args>(args)...);
-		if (name)
-			publish(name, p);
-		return rollback.release();
+		return !name || publish(name, p) ? rollback.release() : nullptr;
 	}
 };
 
@@ -82,8 +81,14 @@ class managed_shared_memory {
 					return p;
 			}
 			mem.writable();
-			return mem.header->make<T>(n, name,
-						   std::forward<Args>(args)...);
+			auto *p = mem.header->make<T>(
+				n, name, std::forward<Args>(args)...);
+			if (!p && reuse)
+				p = mem.find<T>(name).first;
+			if (!p)
+				throw std::runtime_error(
+					"duplicate segment object");
+			return p;
 		}
 	};
 
@@ -123,7 +128,7 @@ class managed_shared_memory {
 	}
 	size_t get_free_memory() const
 	{
-		return header->available.load();
+		return header ? header->available.load() : 0;
 	}
 	size_t get_num_named_objects() const;
 	void *allocate(size_t bytes)

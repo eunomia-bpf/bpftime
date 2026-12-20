@@ -19,8 +19,10 @@
 #include "bpf_attach_ctx.hpp"
 #endif
 #include <catch2/catch_test_macros.hpp>
+#include <barrier>
 #include <cerrno>
 #include <fcntl.h>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -122,6 +124,8 @@ TEST_CASE("shm_construct and shm_init_ctx survive creator unmap on LPM trie",
 	};
 
 	managed_shared_memory peer;
+	REQUIRE(peer.get_free_memory() == 0);
+	REQUIRE(peer.get_num_named_objects() == 0);
 	{
 		managed_shared_memory creator(create_only, shm_name.c_str(),
 					      1 << 20);
@@ -189,7 +193,8 @@ TEST_CASE("Read-only peers see published arrays and released spans coalesce",
 	const auto free = seg.get_free_memory();
 	auto *a = seg.construct<uint64_t>("values")[256](42);
 	auto *b = seg.construct<uint64_t>(anonymous_instance)[256]();
-	managed_shared_memory peer(open_read_only, fixture.name);
+	managed_shared_memory peer(open_read_only,
+				   ("/" + fixture.name).c_str());
 	auto [p, count] = peer.find<uint64_t>("values");
 	REQUIRE(count == 256);
 	REQUIRE(p != a);
@@ -197,8 +202,33 @@ TEST_CASE("Read-only peers see published arrays and released spans coalesce",
 	REQUIRE_THROWS_AS(peer.allocate(1), std::runtime_error);
 	REQUIRE(seg.destroy<uint64_t>("values"));
 	seg.destroy_ptr(b);
+	seg.deallocate(b); // A repeat release must not credit the span twice.
 	REQUIRE(peer.get_free_memory() == free);
 	seg.deallocate(seg.allocate(free - 64));
+}
+
+TEST_CASE("Concurrent find_or_construct rolls back the losing allocation",
+	  "[shm_safe]")
+{
+	struct entry {
+		explicit entry(std::barrier<> &both)
+		{
+			both.arrive_and_wait();
+		}
+	};
+	test_managed_shm fixture("bpftime-race", 8192);
+	auto &seg = fixture.shm;
+	auto free = seg.get_free_memory();
+	std::barrier both(2);
+	auto create = [&] {
+		return seg.find_or_construct<entry>("root")(both);
+	};
+	auto other = std::async(std::launch::async, create);
+	auto *p = create();
+	REQUIRE(other.get() == p);
+	REQUIRE(seg.get_num_named_objects() == 1);
+	seg.destroy_ptr(p);
+	REQUIRE(seg.get_free_memory() == free);
 }
 
 TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace",

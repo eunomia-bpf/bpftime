@@ -119,7 +119,7 @@ void *segment_header::allocate(size_t bytes, size_t alignment)
 void *segment_header::allocate_aligned(size_t bytes, size_t alignment,
 				       const std::nothrow_t &) noexcept
 {
-	robust_shm_trylock_guard guard(lock, kNonBlockingTryLockAttempts);
+	robust_shm_lock_guard guard(lock);
 	if (!guard.owns_lock() || !bytes || bytes > size ||
 	    !std::has_single_bit(alignment) || alignment > size)
 		return nullptr;
@@ -164,15 +164,26 @@ void segment_header::deallocate(void *p) noexcept
 {
 	if (!p)
 		return;
+	robust_shm_lock_guard guard(lock);
+	if (!guard.owns_lock())
+		return;
 	auto [start, count, slot] = prefix(p);
+	if (slot > std::size(roots) || start < sizeof(*this) ||
+	    start > size - 8 || (start & 7))
+		return;
+	auto &word = span_at(this, start);
+	size_t span = word.load();
+	if (!(span & 1) || span < 9 || (span & 6) || span - 1 > size - start ||
+	    available.load() > size - (span - 1))
+		return;
 	if (slot)
 		roots[slot - 1].offset.store(0);
-	auto span = span_at(this, start).fetch_and(~size_t(1));
+	word.store(span - 1);
 	available.fetch_add(span - 1);
 }
-void segment_header::publish(const char *name, void *p)
+bool segment_header::publish(const char *name, void *p)
 {
-	robust_shm_trylock_guard guard(lock, kNonBlockingTryLockAttempts);
+	robust_shm_lock_guard guard(lock);
 	if (!guard.owns_lock() || strlen(name) >= sizeof(roots[0].name))
 		exhausted();
 	root *free = nullptr;
@@ -180,7 +191,7 @@ void segment_header::publish(const char *name, void *p)
 		if (!r.offset.load())
 			free = &r;
 		else if (!strncmp(r.name, name, sizeof(r.name)))
-			throw std::runtime_error("duplicate segment object");
+			return false;
 	}
 	if (!free)
 		exhausted();
@@ -188,9 +199,12 @@ void segment_header::publish(const char *name, void *p)
 	prefix(p).slot = free - roots + 1;
 	free->offset.store(uintptr_t(p) - uintptr_t(this),
 			   std::memory_order_release);
+	return true;
 }
 size_t managed_shared_memory::get_num_named_objects() const
 {
+	if (!header)
+		return 0;
 	size_t count = 0;
 	for (auto &r : header->roots)
 		count += r.offset.load() != 0;
