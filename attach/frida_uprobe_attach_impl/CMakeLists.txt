@@ -1,6 +1,8 @@
 # include(../../cmake/frida.cmake)
+include(../uprobe.cmake)
 add_library(
     bpftime_frida_uprobe_attach_impl STATIC
+    ${uprobe_sources}
     src/frida_uprobe_attach_impl.cpp
     src/frida_internal_attach_entry.cpp
     src/frida_attach_entry.cpp

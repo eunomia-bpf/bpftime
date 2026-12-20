@@ -1,5 +1,7 @@
+include(../uprobe.cmake)
 add_library(
     bpftime_trap_uprobe_attach_impl STATIC
+    ${uprobe_sources}
     src/trap_uprobe_attach_impl.cpp
     src/trap_arch_riscv64.cpp
 )
