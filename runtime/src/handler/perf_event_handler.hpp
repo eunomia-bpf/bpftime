@@ -5,12 +5,10 @@
  */
 #ifndef _PERF_EVENT_HANDLER
 #define _PERF_EVENT_HANDLER
-#include <boost/interprocess/managed_shared_memory.hpp>
-#include <boost/interprocess/offset_ptr.hpp>
+#include "bpftime_shm_safe.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <boost/interprocess/smart_ptr/unique_ptr.hpp>
 #if __linux__
 #include "linux/perf_event.h"
 #endif
@@ -35,11 +33,10 @@ struct perf_sample_lost {
 };
 
 struct software_perf_event_buffer {
-	using segment_manager =
-		boost::interprocess::managed_shared_memory::segment_manager;
+	using segment_manager = managed_shared_memory::segment_manager;
 	int pagesize;
-	boost::interprocess::offset_ptr<segment_manager> seg_mgr;
-	boost::interprocess::offset_ptr<uint8_t> buf_ptr;
+	shm_offset_ptr<segment_manager> seg_mgr;
+	shm_offset_ptr<uint8_t> buf_ptr;
 	size_t buf_size = 0;
 
 	software_perf_event_buffer(int pagesize, segment_manager *manager);
@@ -81,9 +78,8 @@ struct software_perf_event_data {
 	// Self-healing lock serializing first-time ring allocation and
 	// concurrent producer appends.
 	mutable robust_shm_recovering_mutex write_lock;
-	software_perf_event_data(
-		int cpu, int64_t config, int32_t sample_type,
-		boost::interprocess::managed_shared_memory &memory);
+	software_perf_event_data(int cpu, int64_t config, int32_t sample_type,
+				 managed_shared_memory &memory);
 	void *ensure_mmap_buffer(size_t buffer_size, int *err_out = nullptr);
 	int output_data(const void *buf, size_t size);
 	size_t mmap_size() const;
@@ -94,10 +90,6 @@ struct software_perf_event_data {
 			.load(std::memory_order_relaxed);
 	}
 };
-
-using software_perf_event_unique_ptr = boost::interprocess::managed_unique_ptr<
-	software_perf_event_data,
-	boost::interprocess::managed_shared_memory>::type;
 
 struct uprobe_perf_event_data {
 	uint64_t offset;
@@ -128,8 +120,8 @@ struct custom_perf_event_data {
 
 using perf_event_data_variant =
 	std::variant<uprobe_perf_event_data, tracepoint_perf_event_data,
-		     software_perf_event_unique_ptr, custom_perf_event_data,
-		     kprobe_perf_event_data>;
+		     shm_array<software_perf_event_data>,
+		     custom_perf_event_data, kprobe_perf_event_data>;
 
 // perf event handler
 struct bpf_perf_event_handler {
@@ -160,28 +152,28 @@ struct bpf_perf_event_handler {
 	// attach to replace or filter self define types
 	bpf_perf_event_handler(bpf_event_type type, uint64_t offset, int pid,
 			       const char *module_name,
-			       boost::interprocess::managed_shared_memory &mem,
+			       managed_shared_memory &mem,
 			       bool default_enabled = false);
 
 	// create uprobe/uretprobe  with new perf event attr
 	bpf_perf_event_handler(bool is_retprobe, uint64_t offset, int pid,
 			       const char *module_name, size_t ref_ctr_off,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 
 	// create kprobe/kretprobe
 	bpf_perf_event_handler(bool is_retprobe, uint64_t addr,
 			       const char *func_name, size_t ref_ctr_off,
-			       boost::interprocess::managed_shared_memory &mem,
+			       managed_shared_memory &mem,
 			       int long_name_idx = -1);
 	// create tracepoint
 	bpf_perf_event_handler(int pid, int32_t tracepoint_id,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 	// create software perf event
 	bpf_perf_event_handler(int cpu, int32_t sample_type, int64_t config,
-			       boost::interprocess::managed_shared_memory &mem);
+			       managed_shared_memory &mem);
 	// Create custom type perf event
 	bpf_perf_event_handler(int type, const char *attach_arg,
-			       boost::interprocess::managed_shared_memory &mem,
+			       managed_shared_memory &mem,
 			       int long_name_idx = -1);
 };
 

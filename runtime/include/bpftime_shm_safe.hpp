@@ -9,7 +9,6 @@
 #include "bpftime_config.hpp"
 #include <array>
 #include <atomic>
-#include <boost/interprocess/containers/vector.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <cerrno>
 #include <cstddef>
@@ -32,59 +31,31 @@
 namespace bpftime
 {
 
+using boost::interprocess::managed_shared_memory;
 class shm_init_ctx;
 
 namespace detail
 {
 
-template <typename T> struct is_forbidden_shm_std_type : std::false_type {};
-
-template <typename CharT, typename Traits, typename Alloc>
-struct is_forbidden_shm_std_type<std::basic_string<CharT, Traits, Alloc>>
-	: std::true_type {};
-
-template <typename T, typename Alloc>
-struct is_forbidden_shm_std_type<std::vector<T, Alloc>> : std::true_type {};
-
-template <typename K, typename V, typename Cmp, typename Alloc>
-struct is_forbidden_shm_std_type<std::map<K, V, Cmp, Alloc>>
-	: std::true_type {};
-
-template <typename K, typename V, typename Cmp, typename Alloc>
-struct is_forbidden_shm_std_type<std::multimap<K, V, Cmp, Alloc>>
-	: std::true_type {};
-
-template <typename K, typename V, typename Hash, typename Eq, typename Alloc>
-struct is_forbidden_shm_std_type<std::unordered_map<K, V, Hash, Eq, Alloc>>
-	: std::true_type {};
-
-template <typename K, typename V, typename Hash, typename Eq, typename Alloc>
-struct is_forbidden_shm_std_type<std::unordered_multimap<K, V, Hash, Eq, Alloc>>
-	: std::true_type {};
-
-template <typename K, typename Cmp, typename Alloc>
-struct is_forbidden_shm_std_type<std::set<K, Cmp, Alloc>> : std::true_type {};
-
-template <typename K, typename Hash, typename Eq, typename Alloc>
-struct is_forbidden_shm_std_type<std::unordered_set<K, Hash, Eq, Alloc>>
-	: std::true_type {};
-
-template <typename Sig>
-struct is_forbidden_shm_std_type<std::function<Sig>> : std::true_type {};
-
-template <typename T, typename Deleter>
-struct is_forbidden_shm_std_type<std::unique_ptr<T, Deleter>>
-	: std::true_type {};
-
-template <typename T>
-struct is_forbidden_shm_std_type<std::shared_ptr<T>> : std::true_type {};
-
-template <typename T>
-struct is_forbidden_shm_std_type<std::weak_ptr<T>> : std::true_type {};
-
-template <> struct is_forbidden_shm_std_type<std::mutex> : std::true_type {};
-template <>
-struct is_forbidden_shm_std_type<std::recursive_mutex> : std::true_type {};
+// Reject process-local owners regardless of their allocator or deleter.
+template <class T> constexpr bool shm_unsafe = false;
+template <class... T> constexpr bool shm_unsafe<std::basic_string<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::vector<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::map<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::multimap<T...>> = true;
+template <class... T>
+constexpr bool shm_unsafe<std::unordered_map<T...>> = true;
+template <class... T>
+constexpr bool shm_unsafe<std::unordered_multimap<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::set<T...>> = true;
+template <class... T>
+constexpr bool shm_unsafe<std::unordered_set<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::function<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::unique_ptr<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::shared_ptr<T...>> = true;
+template <class... T> constexpr bool shm_unsafe<std::weak_ptr<T...>> = true;
+template <> constexpr bool shm_unsafe<std::mutex> = true;
+template <> constexpr bool shm_unsafe<std::recursive_mutex> = true;
 
 template <typename T> struct is_shm_safe_impl;
 
@@ -159,16 +130,11 @@ template <typename... Es>
 struct is_shm_safe_compound<std::variant<Es...>>
 	: std::bool_constant<(is_shm_safe_impl<Es>::value && ...)> {};
 
-template <typename E, typename Alloc>
-struct is_shm_safe_compound<boost::interprocess::vector<E, Alloc>>
-	: is_shm_safe_impl<E> {};
-
 template <typename T> struct is_shm_safe_unqualified {
 	static constexpr bool value =
 		!std::is_pointer_v<T> && !std::is_member_pointer_v<T> &&
 		!std::is_reference_v<T> && !std::is_polymorphic_v<T> &&
-		!std::is_same_v<T, shm_init_ctx> &&
-		!is_forbidden_shm_std_type<T>::value &&
+		!std::is_same_v<T, shm_init_ctx> && !shm_unsafe<T> &&
 		is_shm_safe_compound<T>::value && aggregate_shm_safe<T>();
 };
 
@@ -209,18 +175,15 @@ T *shm_find_or_construct(Memory &memory, const char *name, Args &&...args)
 // constructors instead of a process-local managed_shared_memory& (#959).
 class shm_init_ctx {
     public:
-	using segment_manager_t =
-		boost::interprocess::managed_shared_memory::segment_manager;
+	using segment_manager_t = managed_shared_memory::segment_manager;
 
-	shm_init_ctx(boost::interprocess::managed_shared_memory &mem) noexcept
+	shm_init_ctx(managed_shared_memory &mem) noexcept
 		: sm_(mem.get_segment_manager())
 	{
 	}
 
 	shm_init_ctx(const shm_init_ctx &) = delete;
 	shm_init_ctx &operator=(const shm_init_ctx &) = delete;
-	shm_init_ctx(shm_init_ctx &&) = delete;
-	shm_init_ctx &operator=(shm_init_ctx &&) = delete;
 
 	segment_manager_t *segment_manager() const noexcept
 	{
@@ -229,6 +192,108 @@ class shm_init_ctx {
 
     private:
 	segment_manager_t *sm_;
+};
+
+// Both addresses slide together on remap. Copying to a different slot
+// rebases the displacement. One byte into the pointer itself denotes null.
+template <class T> class shm_offset_ptr {
+	intptr_t offset;
+
+    public:
+	shm_offset_ptr(T *p = nullptr) noexcept
+		: offset(p ? uintptr_t(p) - uintptr_t(this) : 1)
+	{
+	}
+	shm_offset_ptr(const shm_offset_ptr &p) noexcept
+		: shm_offset_ptr(p.get())
+	{
+	}
+	shm_offset_ptr &operator=(const shm_offset_ptr &p) noexcept
+	{
+		offset = p ? uintptr_t(p.get()) - uintptr_t(this) : 1;
+		return *this;
+	}
+	T *get() const noexcept
+	{
+		uintptr_t address = uintptr_t(this) + offset;
+		return reinterpret_cast<T *>(address & -uintptr_t(offset != 1));
+	}
+	T *operator->() const noexcept
+	{
+		return get();
+	}
+	explicit operator bool() const noexcept
+	{
+		return offset != 1;
+	}
+};
+
+// A single anonymous array, including its owner, relocates with the segment.
+// Setup and AOT loading replace whole buffers. No capacity or growth policy.
+template <shm_safe_type T> class shm_array {
+	using manager = managed_shared_memory::segment_manager;
+	shm_offset_ptr<manager> owner;
+	shm_offset_ptr<T> ptr;
+	size_t count = 0;
+
+    public:
+	explicit shm_array(manager *m) : owner(m)
+	{
+	}
+	template <class... Args>
+	shm_array(size_t n, manager *m, Args &&...args) : owner(m), count(n)
+	{
+		if (n)
+			ptr = m->construct<T>(
+				boost::interprocess::anonymous_instance)[n](
+				std::forward<Args>(args)...);
+	}
+	shm_array(shm_array &&a) noexcept
+		: owner(a.owner), ptr(std::exchange(a.ptr, nullptr)),
+		  count(std::exchange(a.count, 0))
+	{
+	}
+	shm_array &operator=(shm_array &&a) noexcept
+	{
+		std::swap(owner, a.owner);
+		std::swap(ptr, a.ptr);
+		std::swap(count, a.count);
+		return *this;
+	}
+	~shm_array()
+	{
+		if (ptr)
+			owner->destroy_ptr(ptr.get());
+	}
+	void resize(size_t n)
+	{
+		if (n != count)
+			*this = shm_array(n, owner.get());
+	}
+	T *get() const
+	{
+		return ptr.get();
+	}
+	T *data() const
+	{
+		return ptr.get();
+	}
+	size_t size() const
+	{
+		return count;
+	}
+	T &operator[](size_t i) const
+	{
+		return data()[i];
+	}
+	T *begin() const
+	{
+		return data();
+	}
+	T *end() const
+	{
+		return data() + count;
+	}
 };
 
 // Index of a shared-memory handler/map slot (bpf_map_handler::id). It is the
