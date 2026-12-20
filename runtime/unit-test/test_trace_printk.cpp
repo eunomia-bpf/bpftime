@@ -65,6 +65,14 @@ TEST_CASE("bpf_trace_printk forwards explicit register arguments",
 	});
 	REQUIRE(helper_rc == 0);
 	REQUIRE(out == "p1=1122334455 p2=2233445566 p3=3344556677\n");
+	static constexpr char strings[] = "%.3s:%s!";
+	out = capture_stdout([&] {
+		helper_rc = bpftime_trace_printk(uintptr_t(strings),
+						 sizeof(strings),
+						 uintptr_t("comm"), 1, 0);
+	});
+	REQUIRE(helper_rc == 0);
+	REQUIRE(out == "com:!");
 }
 
 // libbpf's bpf_printk() calls bpf_trace_vprintk (helper 177) when it is given
