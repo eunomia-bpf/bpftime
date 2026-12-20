@@ -182,7 +182,9 @@ struct dlopen_child {
 	int input = -1;
 	int output = -1;
 
-	dlopen_child(const char *lib_path, bool clear_ld_library_path = false)
+	dlopen_child(const char *lib_path, bool clear_ld_library_path = false,
+		     const char *preload = BPFTIME_AGENT_LIBRARY,
+		     bool skip = false)
 	{
 		int ctrl_pipe[2], out_pipe[2];
 		REQUIRE(pipe(ctrl_pipe) == 0);
@@ -194,11 +196,15 @@ struct dlopen_child {
 			close(out_pipe[0]);
 			dup2(out_pipe[1], STDOUT_FILENO);
 			close(out_pipe[1]);
-			setenv("LD_PRELOAD", BPFTIME_AGENT_LIBRARY, 1);
+			setenv("LD_PRELOAD", preload, 1);
 			if (clear_ld_library_path)
 				unsetenv("LD_LIBRARY_PATH");
 			unsetenv("BPFTIME_ENABLE_AGENT_IPC");
-			unsetenv("BPFTIME_AGENT_DENY_PROCESS");
+			if (skip)
+				setenv("BPFTIME_AGENT_DENY_PROCESS",
+				       "bpftime-agent-dlopen-helper", 1);
+			else
+				unsetenv("BPFTIME_AGENT_DENY_PROCESS");
 			unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
 			std::string fd_arg = std::to_string(ctrl_pipe[0]);
 			execl(BPFTIME_AGENT_DLOPEN_HELPER,
@@ -472,6 +478,39 @@ TEST_CASE(
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();
+}
+
+TEST_CASE("dlopen expands ORIGIN relative to the caller even when filtered",
+	  "[agent][dlopen]")
+{
+	shm_fixture shm;
+	// The build puts the interposer and the caller in the same directory.
+	// Load through a symlink elsewhere to give them distinct origins.
+	char dir[] = "/tmp/bpftime-origin-XXXXXX";
+	REQUIRE(mkdtemp(dir));
+	const std::string preload = std::string(dir) + "/preload.so";
+	REQUIRE(symlink(BPFTIME_AGENT_LIBRARY, preload.c_str()) == 0);
+	struct cleanup {
+		const char *dir, *link;
+		~cleanup()
+		{
+			unlink(link);
+			rmdir(dir);
+		}
+	} guard{ dir, preload.c_str() };
+	const auto sym = dso_symbol_offset(BPFTIME_AGENT_DLOPEN_TARGET_LIB,
+					   "bpftime_dlopen_target_func");
+	attach_dlopen_probe(MAP_A_FD, PROG_A_FD, "origin_map", "origin_prog",
+			    sym);
+	for (bool skip : { false, true }) {
+		std::string path = skip ? "${ORIGIN}" : "$ORIGIN";
+		path += strrchr(BPFTIME_AGENT_DLOPEN_TARGET_LIB, '/');
+		dlopen_child child(path.c_str(), true, preload.c_str(), skip);
+		REQUIRE(read_line(child.output) == "ready");
+		child.command('l');
+		REQUIRE(child.wait_exit() == 0);
+		REQUIRE(read_map_value(MAP_A_FD) == 1);
+	}
 }
 
 TEST_CASE("Preloaded agent dlopen finds a bare name through the caller's RUNPATH",

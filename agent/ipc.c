@@ -41,15 +41,21 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 		return buf;
 	}
 	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
-	if (!refresh && !token_is(req, len, "detach"))
+	bool try_detach = token_is(req, len, "try_detach") ||
+			  token_is(req, len, "try detach");
+	if (!refresh && !try_detach && !token_is(req, len, "detach"))
 		return "unknown\n";
 	// Give the single IPC worker priority over repeated dlopen scans.
-	// Only this worker retries, within the existing socket timeout.
+	// Detach waits for ownership. Only refresh has a retry deadline.
 	ipc_pending = true;
 	enum session_op op = refresh ? SESSION_REFRESH : SESSION_DETACH;
 	const char *args = refresh ? req + REFRESH_LEN : NULL;
 	int rc = update_session(op, args);
-	for (int ms = 0; rc == SESSION_BUSY && ms < IPC_TIMEOUT_MS; ms += 10) {
+	int remaining = IPC_TIMEOUT_MS;
+	while (rc == SESSION_BUSY && !try_detach &&
+	       (!refresh || remaining > 0)) {
+		if (refresh)
+			remaining -= 10;
 		usleep(10000);
 		rc = update_session(op, args);
 	}
