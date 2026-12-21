@@ -1,8 +1,8 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. The core has 1,572 of 2,995 production lines (52.49%). The remainder is
-964 ABI Rust lines, 376 assembly lines, 22 build script lines and 61 header
+core. The core has 1,572 of 2,998 production lines (52.43%). The remainder is
+967 ABI Rust lines, 376 assembly lines, 22 build script lines and 61 header
 lines. The line count includes comments and blank lines.
 
 ## Round 8 measurement
@@ -120,7 +120,7 @@ or LR. Exact preservation requires an unchanged frame and ABI-compliant
 callback behavior.
 
 Fast frame checks run over decoded instructions. They check the site or
-return sentinel, frame pointer, saved argument order, pending return slot,
+return sentinel, frame pointer, SP used for PAC, saved argument order, pending return slot,
 result replacement, callee-saved registers including the low halves of Arm
 V8–V15, and final indirect target. The alignment lemma applies to arbitrary
 64-bit incoming stack addresses with the ABI residue. The integer-state results quantify over any dispatcher that

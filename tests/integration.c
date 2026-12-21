@@ -194,11 +194,18 @@ int main(void){
     assert(ih_reclaim_quiescent(s)==0);
 #ifdef __aarch64__
     extern uint64_t pac_fixture(uint64_t);
-    assert(ih_attach((void*)pac_fixture,&nested,&s)==0);assert(pac_fixture(41)==42);
-    assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
-    ih_options pac_override={0,0,replace,0,IH_QUIESCENT};
-    assert(ih_attach((void*)pac_fixture,&pac_override,&s)==0);assert(pac_fixture(41)==141);
-    assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
+    for (unsigned mode=0;mode<=16;mode+=8) {
+        ih_options pac_leave=nested;
+        pac_leave.flags=IH_QUIESCENT|mode;
+        unsigned before=atomic_load(&nested_returns);
+        assert(ih_attach((void*)pac_fixture,&pac_leave,&s)==0);
+        assert(pac_fixture(41)==42 && atomic_load(&nested_returns)==before+1);
+        assert(ih_detach(s)==0 && ih_reclaim_quiescent(s)==0);
+        ih_options pac_override={0,0,replace,0,IH_QUIESCENT|mode};
+        assert(ih_attach((void*)pac_fixture,&pac_override,&s)==0);
+        assert(pac_fixture(41)==141);
+        assert(ih_detach(s)==0 && ih_reclaim_quiescent(s)==0);
+    }
 #endif
     int (*libc_abs)(int)=dlsym(RTLD_DEFAULT,"abs");assert(libc_abs);
     assert(ih_attach((void*)libc_abs,&nested,&s)==0);assert(libc_abs(-42)==42);

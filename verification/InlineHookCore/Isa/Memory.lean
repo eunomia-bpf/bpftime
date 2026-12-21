@@ -69,6 +69,9 @@ def dispatch (s : State) (arm leave intOnly replace pending : Bool) : State :=
   let saved := if arm then List.range' 19 11 else [3,5,12,13,14,15]
   let frame := if arm then s.sp else if leave then 240 else 192
   let resultSlot := if arm || leave then frame else frame+48
+  -- Saved link is the tenth word. On Arm the vector bank follows it.
+  let entrySP := frame + 72 + (if arm then 8 else 0) + (if arm && !intOnly then 128 else 0)
+  let spOk := leave || entrySP == (if arm then 256 else 264)
   let site := if leave then Source.zero else .g (if arm then 16 else 11)
   let passed := s.g (if arm then 0 else 7)
   let ptr := s.g (if arm then 1 else 6)
@@ -77,7 +80,7 @@ def dispatch (s : State) (arm leave intOnly replace pending : Bool) : State :=
     decide (read s.slots (frame+8*i) 8 = .g (args[i]?.getD 0))
   let linkOk := leave || decide (read s.slots (frame+72) 8 = (if arm then .g 30 else .caller))
   {s with
-    valid := s.valid && argsOk && linkOk && decide (passed = site) && decide (ptr = .frame frame)
+    valid := s.valid && spOk && argsOk && linkOk && decide (passed = site) && decide (ptr = .frame frame)
     g := fun i => if i = 0 then .destination else if saved.contains i then s.g i else .unknown
     v := fun i => if intOnly then s.v i else
       if arm && 8 ≤ i && i < 16 && decide (s.v i = .v i) then .low i else .unknown

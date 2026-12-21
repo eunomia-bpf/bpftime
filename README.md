@@ -123,10 +123,10 @@ caller requires a return instruction at that boundary.
 | Release linkage | Panic sentinel absent, seven exports on each target |
 | Core tests | 13 native and 11 emulated tests passed, 3,757,646 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,995 lines including assembly, build script and header |
+| Production size | 2,998 lines including assembly, build script and header |
 
-The safe Rust core contains 1,572 lines (52.49%). The other 1,423 lines
-include 964 lines of ABI Rust, 376 of assembly, 22 of build script and 61 of
+The safe Rust core contains 1,572 lines (52.43%). The other 1,426 lines
+include 967 lines of ABI Rust, 376 of assembly, 22 of build script and 61 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.

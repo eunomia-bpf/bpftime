@@ -23,9 +23,11 @@ static PROBE __int128 wide(uint64_t x) { return ((__int128)x<<64)|(x+1); }
 static PROBE uint64_t add(uint64_t x) { return x+5; }
 static volatile double noise=0.5;
 static unsigned hits;
+static uintptr_t expected_sp;
 static void integer(ih_context *c,void *u) {
     (void)u;
     assert(!c->flags && !c->gpr[0] && !c->gpr[31]);
+    if (expected_sp) assert(c->sp==expected_sp);
     hits++;
 }
 static void floating(ih_context *c,void *u) {
@@ -84,7 +86,16 @@ int main(void) {
         drop(s);
         o.replace=replace;
         assert(!ih_attach(add,&o,&s));
+        uintptr_t sp;
+#ifdef __x86_64__
+        __asm__ volatile("mov %%rsp,%0":"=r"(sp));
+        expected_sp=sp-8;
+#else
+        __asm__ volatile("mov %0,sp":"=r"(sp));
+        expected_sp=sp;
+#endif
         assert(add(5)==82 && hits==1);
+        expected_sp=0;
         assert(!ih_detach(s) && add(5)==10 && !ih_enable(s) && add(6)==83);
         drop(s);
     }

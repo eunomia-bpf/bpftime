@@ -13,7 +13,7 @@ benchmarks use 64 installed sites, 10,000 warmup calls and five samples of
 one million calls to a single target. Each cell reports median elapsed ns per
 call, including the call itself. Drop is the difference from the full path
 in ns. The GOT benchmark calls through a writable slot. The release shared
-object was 28,648 bytes on x86-64 and 20,144 bytes on AArch64.
+object was 28,648 bytes on x86-64 and 20,176 bytes on AArch64.
 
 | Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
 | --- | ---: | ---: | ---: | ---: | ---: |

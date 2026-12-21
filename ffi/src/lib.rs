@@ -523,11 +523,14 @@ unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
     let arm = cfg!(target_arch = "aarch64");
     let n = if arm { 8 } else { 6 };
     let ret = r.wrapping_add(9);
+    // Arm places Q0..7 above the saved LR. PAC uses the original entry SP.
+    let vectors = 16 * usize::from(arm && !site.is_null() && (*site).mode == 8);
+    let sp = ret.wrapping_add(usize::from(arm) + vectors) as usize;
     if !site.is_null() {
         for i in 0..n {
             c.args.as_mut_ptr().add(i).write_volatile(*r.add(i) as u64);
         }
-        c.sp = r.add(if arm { 10 } else { 9 }) as u64;
+        c.sp = sp as u64;
     }
     let result = r.add(if arm || site.is_null() { 0 } else { 6 });
     c.retval = *result as u64;
@@ -536,7 +539,7 @@ unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
         *result = v as usize;
         #[cfg(target_arch = "aarch64")]
         if (*site).pac {
-            *ret = authenticate(*ret, r.add(10) as usize);
+            *ret = authenticate(*ret, sp);
         }
         return ih_fast_override as *const () as usize;
     }
