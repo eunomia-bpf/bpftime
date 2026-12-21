@@ -53,7 +53,7 @@ PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" pkg-config --cflags --libs inline_h
 
 For an AArch64 cross build, set the CMake C compiler to
 `aarch64-linux-gnu-gcc` and `INLINE_HOOK_RUST_TARGET` to
-`aarch64-unknown-linux-gnu`. See [test prerequisites](docs/results.md#tests).
+`aarch64-unknown-linux-gnu`. AArch64 builds require FEAT_LSE (Armv8.1-A atomics). See [test prerequisites](docs/results.md#tests).
 
 ## Choosing a hook
 
@@ -127,19 +127,50 @@ caller requires a return instruction at that boundary.
 
 | Check | Result |
 | --- | --- |
-| Lean 4 | 85/85 extracted functions named directly in theorem statements, package-wide dependency audit |
+| Lean 4 | 92/92 extracted functions named directly in theorem statements, package-wide dependency audit |
 | Dispatch text | 588 x86-64 bytes and 180 AArch64 words checked against assembled objects |
-| Instruction tests | Native x86-64 and QEMU AArch64 compared with the Lean evaluators |
+| Instruction tests | 16,075 steps across native x86-64 and QEMU AArch64, plus 6,400 upstream branch vectors |
+| GenMC RC11 | 23,136 complete executions with no errors in the bounded C11 test |
 | Release linkage | Panic sentinel absent, eight exports on each target |
-| Core tests | 13 native and 11 emulated tests passed, 3,757,646 installed instruction lengths matched |
+| Core tests | 16 native and 14 emulated tests passed, 3,757,639 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,985 lines including assembly, build script and header |
+| Production size | 3,000 lines including assembly, build script and header |
 
-The safe Rust core contains 1,572 lines (52.66%). The other 1,413 lines
-include 950 lines of ABI Rust, 377 of assembly, 22 of build script and 64 of
+The safe Rust core contains 1,616 lines (53.87%). The other 1,384 lines
+include 921 lines of ABI Rust, 377 of assembly, 22 of build script and 64 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.
+
+## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
+
+Physical hardware at `d045c0a` reported `paca pacg bti`. All five native
+test suites passed.
+
+- `leave` covered inline and GOT live `ih_set_leave`, downgrade with a pending
+  return, SP and `longjmp`. The `fast` suite also passed.
+- `integration` ran 160,000 live detach/enable cycles across 16 physical
+  threads and eight rounds, plus eight-thread churn, fork, FP forwarding,
+  the 64-frame bound, signal reentry, a parked return, relocation and byte
+  restoration.
+- `got` exercised a full RELRO PIE, eight callers, 20,000 cycles and DSO
+  module filtering. Entry took 33.74 ns in that test.
+- `late` loaded the library with `dlopen` and `GLIBC_TUNABLES` unset.
+
+CPU 0 latency medians in ns per call used three runs of five samples of
+1,000,000 calls each, with 64 sites. The baseline was 2.15 ns.
+
+| Path | Full | IH_FAST_ABI | IH_INT_ONLY | RSS change |
+| --- | ---: | ---: | ---: | ---: |
+| Inline entry | 68.89 | 39.92 | 39.71 | +576 KiB |
+| Inline return | 147.04 | 84.54 | 83.44 | +576 KiB |
+| Inline override | 68.75 | 39.26 | 39.58 | — |
+| GOT entry | 68.18 | 39.14 | 38.84 | +640 KiB |
+| GOT return | 147.03 | 81.74 | 83.81 | — |
+| GOT override | 68.90 | 39.13 | 38.98 | — |
+
+Direct pointer replacement with `ih_pointer_replace` took 2.15 ns with
++60 KiB RSS. A dash means no separate RSS figure was recorded.
 
 ### Round 9 pinned x86_64 latency
 

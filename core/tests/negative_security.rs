@@ -89,7 +89,7 @@ fn invalid_loaded_tables() {
                 Image {
                     base: 0,
                     machine,
-                    segments: &[Segment {
+                    segments: [Segment {
                         address: 0,
                         bytes: b,
                     }],

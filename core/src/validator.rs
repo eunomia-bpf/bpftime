@@ -11,6 +11,17 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     if pc.checked_add(b.consumed as u64).is_none() || dst.checked_add(b.len as u64).is_none() {
         return Err(Error::Range);
     }
+    // Require the canonical expansion before independently checking its targets.
+    let expected = x86::relocate(src, pc, dst, b.consumed)?;
+    if expected.len != b.len || expected.consumed != b.consumed {
+        return Err(Error::Validation);
+    }
+    if window(&expected.bytes, 0, b.len)? != window(&b.bytes, 0, b.len)? {
+        return Err(Error::Validation);
+    }
+    stream(src, pc, dst, b)
+}
+fn stream(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     let (mut s, mut d) = (0, 0);
     loop {
         let a = x86::decode(src.get(s..).ok_or(Error::Invalid)?)?;

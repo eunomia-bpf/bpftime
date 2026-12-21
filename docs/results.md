@@ -1,10 +1,40 @@
-# Test and benchmark results, 2026-12-20
+# Test and benchmark results, 2026-12-21
 
 Linux 7.3.0-070300rc3-generic on an Intel Core Ultra 9 285K, Rust 1.98.1,
 GCC 14.2 and QEMU user mode 10.0.13. The release profile uses size
 optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
 [proof scope](verification.md).
+
+## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
+
+Physical hardware at `d045c0a` reported `paca pacg bti`. All five native
+test suites passed.
+
+- `leave` covered inline and GOT live `ih_set_leave`, downgrade with a pending
+  return, SP and `longjmp`. The `fast` suite also passed.
+- `integration` ran 160,000 live detach/enable cycles across 16 physical
+  threads and eight rounds, plus eight-thread churn, fork, FP forwarding,
+  the 64-frame bound, signal reentry, a parked return, relocation and byte
+  restoration.
+- `got` exercised a full RELRO PIE, eight callers, 20,000 cycles and DSO
+  module filtering. Entry took 33.74 ns in that test.
+- `late` loaded the library with `dlopen` and `GLIBC_TUNABLES` unset.
+
+CPU 0 latency medians in ns per call used three runs of five samples of
+1,000,000 calls each, with 64 sites. The baseline was 2.15 ns.
+
+| Path | Full | IH_FAST_ABI | IH_INT_ONLY | RSS change |
+| --- | ---: | ---: | ---: | ---: |
+| Inline entry | 68.89 | 39.92 | 39.71 | +576 KiB |
+| Inline return | 147.04 | 84.54 | 83.44 | +576 KiB |
+| Inline override | 68.75 | 39.26 | 39.58 | — |
+| GOT entry | 68.18 | 39.14 | 38.84 | +640 KiB |
+| GOT return | 147.03 | 81.74 | 83.81 | — |
+| GOT override | 68.90 | 39.13 | 38.98 | — |
+
+Direct pointer replacement with `ih_pointer_replace` took 2.15 ns with
++60 KiB RSS. A dash means no separate RSS figure was recorded.
 
 ## Round 9 late loading and live return probes
 
@@ -56,7 +86,7 @@ object was 28,648 bytes on x86-64 and 20,176 bytes on AArch64.
 The corresponding Gum medians were 108.85, 177.31 and 258.72 ns for entry,
 return and override. Direct pointer substitution took 2.09 ns. Unmodified
 calls ranged from 1.99 to 2.06 ns. Small differences between the fast paths
-can change direction on this shared CPU. No native Arm latency was measured.
+can change direction on this shared CPU. That earlier run used QEMU for Arm.
 
 Both library formats passed native and emulated tests for eight variadic
 doubles, 128-bit integers, two- and four-double structures, indirect results,

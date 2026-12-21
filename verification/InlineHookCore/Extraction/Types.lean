@@ -54,40 +54,40 @@ structure elf.Segment where
   bytes : Slice Std.U8
 
 /-- [inline_hook_core::elf::Image]
-    Source: 'core/src/elf.rs', lines 8:0-12:1
+    Source: 'core/src/elf.rs', lines 9:0-13:1
     Visibility: public -/
-structure elf.Image where
+structure elf.Image (N : Std.Usize) where
   base : Std.U64
   machine : Std.U16
-  segments : Slice elf.Segment
+  segments : Array elf.Segment N
 
 /-- [inline_hook_core::elf::u64at::{closure}]
-    Source: 'core/src/elf.rs', lines 15:44-15:62 -/
+    Source: 'core/src/elf.rs', lines 16:44-16:62 -/
 @[reducible]
 def elf.u64at.closure := Unit
 
 /-- [inline_hook_core::elf::u32at::{closure}]
-    Source: 'core/src/elf.rs', lines 20:44-20:62 -/
+    Source: 'core/src/elf.rs', lines 21:44-21:62 -/
 @[reducible]
 def elf.u32at.closure := Unit
 
 /-- [inline_hook_core::elf::segment::{closure}]
-    Source: 'core/src/elf.rs', lines 27:40-27:56 -/
+    Source: 'core/src/elf.rs', lines 28:40-28:56 -/
 @[reducible]
 def elf.segment.closure := Unit
 
 /-- [inline_hook_core::elf::headers::{closure#1}]
-    Source: 'core/src/elf.rs', lines 127:56-127:72 -/
+    Source: 'core/src/elf.rs', lines 160:56-160:72 -/
 @[reducible]
 def elf.headers.closure_1 := Unit
 
 /-- [inline_hook_core::elf::headers::{closure}]
-    Source: 'core/src/elf.rs', lines 126:72-126:90 -/
+    Source: 'core/src/elf.rs', lines 159:72-159:90 -/
 @[reducible]
 def elf.headers.closure := Unit
 
 /-- [inline_hook_core::elf::Phdr]
-    Source: 'core/src/elf.rs', lines 136:0-145:1
+    Source: 'core/src/elf.rs', lines 169:0-178:1
     Visibility: public -/
 structure elf.Phdr where
   kind : Std.U32

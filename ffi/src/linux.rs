@@ -16,17 +16,8 @@ pub const NR: [usize; 6] = [9, 10, 11, 257, 0, 3];
 #[cfg(target_arch = "aarch64")]
 pub const NR: [usize; 6] = [222, 226, 215, 56, 63, 57];
 pub unsafe fn map(addr: usize, size: usize, fixed: bool) -> Result<usize, i32> {
-    let r = syscall(
-        NR[0],
-        [
-            addr,
-            size,
-            3,
-            0x22 | if fixed { 0x100000 } else { 0 },
-            usize::MAX,
-            0,
-        ],
-    );
+    let flags = 0x22 | if fixed { 0x100000 } else { 0 };
+    let r = syscall(NR[0], [addr, size, 3, flags, usize::MAX, 0]);
     if r < 0 {
         Err(r as i32)
     } else if fixed && r as usize != addr {
@@ -61,17 +52,9 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
         if n == buf.len() {
             break Err(-28);
         }
-        let r = syscall(
-            NR[4],
-            [
-                fd,
-                buf.get_mut(n..).ok_or(-28)?.as_mut_ptr() as usize,
-                buf.len() - n,
-                0,
-                0,
-                0,
-            ],
-        );
+        let rest = buf.get_mut(n..).ok_or(-28)?;
+        let ptr = rest.as_mut_ptr() as usize;
+        let r = syscall(NR[4], [fd, ptr, rest.len(), 0, 0, 0]);
         if r < 0 {
             break Err(r as i32);
         }

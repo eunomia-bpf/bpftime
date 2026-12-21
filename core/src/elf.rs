@@ -5,10 +5,11 @@ pub struct Segment<'a> {
     pub address: u64,
     pub bytes: &'a [u8],
 }
-pub struct Image<'a> {
+#[derive(Clone, Copy)]
+pub struct Image<'a, const N: usize> {
     pub base: u64,
     pub machine: u16,
-    pub segments: &'a [Segment<'a>],
+    pub segments: [Segment<'a>; N],
 }
 fn u64at(b: &[u8], p: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(
@@ -30,56 +31,75 @@ fn segment(bytes: &[u8], base: u64, address: u64, len: usize) -> Result<&[u8]> {
 }
 mod loaded {
     use super::*;
-    impl Image<'_> {
-        pub fn read(&self, address: u64, len: usize) -> Result<&[u8]> {
-            for s in self.segments {
-                if let Ok(bytes) = segment(s.bytes, s.address, address, len) {
+    impl<'a, const N: usize> Image<'a, N> {
+        fn part(self, i: usize, address: u64, len: usize) -> Result<&'a [u8]> {
+            let s = self.segments[i];
+            segment(s.bytes, s.address, address, len)
+        }
+        pub fn read(self, address: u64, len: usize) -> Result<&'a [u8]> {
+            let mut i = 0;
+            loop {
+                if i >= N {
+                    return Err(Error::Invalid);
+                }
+                if let Ok(bytes) = self.part(i, address, len) {
                     return Ok(bytes);
                 }
+                i += 1;
             }
-            Err(Error::Invalid)
         }
-        fn pointer(&self, p: u64) -> Result<u64> {
+        fn pointer(self, p: u64) -> Result<u64> {
             if self.read(p, 1).is_ok() {
                 Ok(p)
             } else {
                 self.base.checked_add(p).ok_or(Error::Range)
             }
         }
-        /// Returns the first matching JUMP_SLOT/GLOB_DAT slot. Bind eagerly before use.
-        /// Dynamic entries come from a bounded PT_DYNAMIC segment, ending in DT_NULL.
-        pub fn find(&self, dynamic: &[u8], name: &[u8]) -> Result<u64> {
-            let (mut sym, mut strtab, mut strsz) = (0, 0, 0usize);
-            let (mut rela, mut relasz, mut jmp, mut jmpsz) = (0, 0usize, 0, 0usize);
-            let (mut hash, mut gnu) = (0, 0);
-            let (mut terminated, mut pltrel) = (false, 7);
-            for d in dynamic.as_chunks::<16>().0.iter().take(4096) {
+        /// Return the first matching JUMP_SLOT/GLOB_DAT slot after eager binding.
+        pub fn find(self, dynamic: &[u8], name: &[u8]) -> Result<u64> {
+            let (mut sym, mut strtab, mut strsz) = (0, 0, 0);
+            let (mut rela, mut relasz, mut jmp, mut jmpsz) = (0, 0, 0, 0);
+            let (mut hash, mut gnu, mut pltrel) = (0, 0, 7);
+            let mut pos = 0;
+            loop {
+                if pos >= 4096 * 16 {
+                    return Err(Error::Invalid);
+                }
+                let d = window(dynamic, pos, 16)?;
                 let v = u64at(d, 8)?;
                 match u64at(d, 0)? {
                     0 => {
-                        terminated = true;
-                        break;
+                        return self.lookup(
+                            (sym, strtab, strsz, hash, gnu, pltrel),
+                            (jmp, jmpsz, rela, relasz),
+                            name,
+                        )
                     }
-                    2 => jmpsz = usize::try_from(v).map_err(|_| Error::Range)?,
+                    2 => jmpsz = v as usize,
                     4 => hash = self.pointer(v)?,
                     5 => strtab = self.pointer(v)?,
                     6 => sym = self.pointer(v)?,
                     7 => rela = self.pointer(v)?,
-                    8 => relasz = usize::try_from(v).map_err(|_| Error::Range)?,
-                    9 if v != 24 => return Err(Error::Unsupported),
-                    10 => strsz = usize::try_from(v).map_err(|_| Error::Range)?,
-                    11 if v != 24 => return Err(Error::Unsupported),
+                    8 => relasz = v as usize,
+                    9 | 11 if v != 24 => return Err(Error::Unsupported),
+                    10 => strsz = v as usize,
                     20 => pltrel = v,
                     23 => jmp = self.pointer(v)?,
                     0x6ffffef5 => gnu = self.pointer(v)?,
                     _ => {}
                 }
+                pos += 16;
             }
-            if !terminated || sym == 0 || strtab == 0 || strsz == 0 || pltrel != 7 {
+        }
+        fn lookup(
+            self,
+            (sym, strtab, strsz, hash, gnu, pltrel): (u64, u64, usize, u64, u64, u64),
+            (jmp, jmpsz, rela, relasz): (u64, usize, u64, usize),
+            name: &[u8],
+        ) -> Result<u64> {
+            if sym == 0 || strtab == 0 || strsz == 0 || pltrel != 7 {
                 return Err(Error::Invalid);
             }
-            // SysV hash provides a precise symbol count. GNU hash gives a lower
-            // bound; referenced symbols are still checked against loaded segments.
             let limit = if hash != 0 {
                 u32at(self.read(hash, 8)?, 4)? as u64
             } else {
@@ -91,30 +111,43 @@ mod loaded {
                     return Err(Error::Invalid);
                 }
             }
-            let strings = self.read(strtab, strsz)?;
-            for (address, size) in [(jmp, jmpsz), (rela, relasz)] {
-                if size == 0 {
-                    continue;
+            let query = (sym, limit, self.read(strtab, strsz)?, name);
+            if let Some(slot) = self.search(jmp, jmpsz, query)? {
+                return Ok(slot);
+            }
+            self.search(rela, relasz, query)?.ok_or(Error::Unsupported)
+        }
+        fn search(
+            self,
+            address: u64,
+            size: usize,
+            query: (u64, u64, &[u8], &[u8]),
+        ) -> Result<Option<u64>> {
+            if size == 0 {
+                return Ok(None);
+            }
+            if !table_size(size) {
+                return Err(Error::Capacity);
+            }
+            let (sym, limit, strings, name) = query;
+            let table = self.read(address, size)?;
+            let mut i = 0;
+            loop {
+                if i >= size {
+                    return Ok(None);
                 }
-                if !table_size(size) {
-                    return Err(Error::Capacity);
-                }
-                for r in self.read(address, size)?.as_chunks::<24>().0 {
-                    let info = u64at(r, 8)?;
-                    let kind = info as u32;
-                    if !pointer_kind(self.machine, kind) {
-                        continue;
-                    }
-                    let index = info >> 32;
-                    let at = crate::got::symbol(sym, index, limit)?;
+                let r = window(table, i, 24)?;
+                let info = u64at(r, 8)?;
+                if pointer_kind(self.machine, info as u32) {
+                    let at = crate::got::symbol(sym, info >> 32, limit)?;
                     let s = self.read(at, 24)?;
                     let offset = u32at(s, 0)? as usize;
                     if crate::got::matches(strings, offset, name)? {
-                        return crate::got::slot(self.base, u64at(r, 0)?);
+                        return Ok(Some(crate::got::slot(self.base, u64at(r, 0)?)?));
                     }
                 }
+                i += 24;
             }
-            Err(Error::Unsupported)
         }
     }
 }

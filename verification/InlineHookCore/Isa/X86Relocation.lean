@@ -199,3 +199,208 @@ theorem remap_checked (src : Slice U8) (b : x86.Block) (pc dst old new : U64)
     (rip : Bool) (h : validator.remap src b pc dst old rip = ok (.Ok new)) :
     rip = false ∧ Remapped src b pc dst old new 0#usize 0#usize :=
   remap_boundaries _ _ _ _ _ _ _ _ _ h
+
+set_option maxHeartbeats 4000000
+open core.Slice.Insts.CoreCmpPartialEqSlice in
+theorem slice_compare (n : Usize) (s a : Slice U8)
+    (i : Usize) (v : Bool)
+    (h : eq_loop core.U8.Insts.CoreCmpPartialEqU8 ⟨i,n⟩ s a v = ok true) :
+    v = true ∧ ∀ j : Nat, i.val ≤ j → j < n.val → s.val[j]? = a.val[j]? := by
+  unfold eq_loop loop at h
+  obtain ⟨step,hs,h⟩ := unbind h
+  unfold eq_loop.body at hs
+  obtain ⟨⟨o,r⟩,hr,hs⟩ := unbind hs
+  simp [core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next,core.IteratorRange.next,
+    core.Usize.Insts.CoreCmpPartialOrdUsize,
+    core.Usize.Insts.CoreIterRangeStep.forward_checked,
+    core.mkUPartialOrd,core.Usize.Insts.CoreCloneClone.clone,core.convert.TryFromUTInfallible.Blanket.try_from,core.convert.From.Blanket.from,core.num.Usize.checked_add,core.num.Usize.overflowing_add,rust_primitives.arithmetic.overflowing_add_usize] at hr
+  by_cases il : i.val < n.val
+  · rw [Nat.compare_eq_lt.mpr il] at hr
+    have ha := UScalar.overflowing_add_eq i 1#usize
+    generalize UScalar.overflowing_add i 1#usize = pair at ha hr
+    obtain ⟨next,flag⟩ := pair
+    dsimp only at ha
+    split at ha <;> rw [ha.2] at hr <;> simp at hr
+    obtain ⟨rfl,rfl⟩ := hr
+    have hn : next.val = i.val + 1 := ha.1
+    cases v
+    · simp at hs
+      subst step
+      have := (slice_compare n s a next false h).1
+      contradiction
+    simp [core.U8.Insts.CoreCmpPartialEqU8,
+      Slice.index_usize] at hs
+    split at hs <;> simp at hs
+    split at hs <;> simp at hs
+    split at hs <;> simp at hs <;> subst step
+    · refine ⟨rfl,fun j lo hi => ?_⟩
+      by_cases e : i.val = j
+      · subst j
+        grind
+      · exact (slice_compare n s a next true h).2 j (by omega) hi
+    · have := (slice_compare n s a next false h).1
+      contradiction
+  · cases hc : compare i.val n.val <;> simp [hc] at hr
+    · exact False.elim (il (Nat.compare_eq_lt.mp hc))
+    all_goals
+      obtain ⟨rfl,rfl⟩ := hr
+      simp at hs
+      subst step
+      simp at h
+      exact ⟨h,fun _ _ _ => by omega⟩
+termination_by n.val - i.val
+decreasing_by all_goals omega
+
+theorem certified_stream (src : Slice U8) (pc dst : U64) (b : x86.Block)
+    (h : validator.x86 src pc dst b = ok (.Ok ())) :
+    validator.stream src pc dst b = ok (.Ok ()) ∧
+    ∃ expected, x86.relocate src pc dst b.consumed = ok (.Ok expected) ∧
+      expected.len = b.len ∧ expected.consumed = b.consumed ∧
+      ∀ j : Nat, j < b.len.val → expected.bytes.val[j]? = b.bytes.val[j]? := by
+  simp only [validator.x86,core.slice.Slice.len,rust_primitives.slice.slice_length,
+    core.array.Array.as_slice,rust_primitives.slice.array_as_slice,lift,bind_ok] at h
+  iterate 4
+    split at h
+    · simp at h
+  iterate 2
+    obtain ⟨_,_,h⟩ := unbind h
+    obtain ⟨_,_,h⟩ := unbind h
+    split at h
+    · simp at h
+  obtain ⟨r,he,h⟩ := unbind h
+  cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at h
+  rename_i e
+  iterate 2
+    split at h
+    case isFalse => simp at h
+  rename_i len consumed
+  obtain ⟨r,ha,h⟩ := unbind h
+  cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at h
+  rename_i a
+  obtain ⟨r,hb,h⟩ := unbind h
+  cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at h
+  rename_i z
+  obtain ⟨different,hd,h⟩ := unbind h
+  cases different
+  case true => simp at h
+  refine ⟨h,e,he,UScalar.eq_of_val_eq (by simpa using len),
+    UScalar.eq_of_val_eq (by simpa using consumed),?_⟩
+  simp [core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne,
+    core.Slice.Insts.CoreCmpPartialEqSlice.ne,
+    core.Slice.Insts.CoreCmpPartialEqSlice.eq,core.slice.Slice.len,rust_primitives.slice.slice_length] at hd
+  have hw := window_contents _ _ _ _ ha
+  have hz := window_contents _ _ _ _ hb
+  have la : a.val.length = b.len.val := hw.2.1
+  have lz : z.val.length = b.len.val := hz.2.1
+  simp [la,lz] at hd
+  obtain ⟨x,hx,hd⟩ := unbind hd
+  cases x <;> simp at hd
+  intro j hj
+  have eq := (slice_compare _ _ _ _ _ hx).2 j (Nat.zero_le _) (by simpa [la] using hj)
+  rw [hw.2.2,hz.2.2,List.getElem?_take_of_lt hj,List.getElem?_take_of_lt hj] at eq
+  simpa using eq
+
+theorem corruption_rejected (src : Slice U8) (pc dst : U64) (b expected : x86.Block)
+    (built : x86.relocate src pc dst b.consumed = ok (.Ok expected))
+    (bad : expected.len ≠ b.len ∨ expected.consumed ≠ b.consumed ∨
+      ∃ i : Nat, i < b.len.val ∧ expected.bytes.val[i]? ≠ b.bytes.val[i]?) :
+    validator.x86 src pc dst b ≠ ok (.Ok ()) := by
+  intro accepted
+  obtain ⟨_,e,h,hl,hc,bytes⟩ := certified_stream _ _ _ _ accepted
+  rw [built] at h
+  simp at h
+  subst e
+  rcases bad with l|c|⟨i,hi,diff⟩
+  · exact l hl
+  · exact c hc
+  · exact diff (bytes i hi)
+
+-- Fetch at any instruction boundary in the emitted block. Bytes beyond
+-- its logical length belong to the enclosing page (including the tail).
+def BlockLoaded (mem : Memory) (dst : Addr) (b : x86.Block) :=
+  ∀ i : Nat, i < b.len.val → mem (dst + BitVec.ofNat 64 i) = (b.bytes.val[i]?.getD 0#u8).bv
+
+def outputBytes (s : State) (b : x86.Block) (k : Nat) : Bytes :=
+  fun i => if k+i < b.len.val then (b.bytes.val[k+i]?.getD 0#u8).bv
+    else fetch s.mem s.rip i
+
+theorem loaded_output (s : State) (dst : Addr) (b : x86.Block) (k : Nat)
+    (base : s.rip = dst + BitVec.ofNat 64 k) (load : BlockLoaded s.mem dst b) :
+    fetch s.mem s.rip = outputBytes s b k := by
+  funext i
+  unfold outputBytes
+  split
+  · unfold fetch
+    rw [base,BitVec.add_assoc,← BitVec.ofNat_add,load _ ‹_›]
+  · rfl
+
+-- The installed copy is supplied to the validator. The decoder in the
+-- conclusion sees bytes from the canonical emission, even for a short
+-- branch whose encoding grew and moved all later instruction boundaries.
+theorem validated_execution (src : Slice U8) (pc dst : U64) (b expected : x86.Block)
+    (s : State) (k : Nat)
+    (built : x86.relocate src pc dst b.consumed = ok (.Ok expected))
+    (accepted : validator.x86 src pc dst b = ok (.Ok ()))
+    (base : s.rip = dst.bv + BitVec.ofNat 64 k) (load : BlockLoaded s.mem dst.bv b)
+    (ready : s.fault = false) (live : s.halted = false) :
+    let ins := decode (outputBytes s expected k)
+    steps s 1 = execute s ins.2 (s.rip + BitVec.ofNat 64 ins.1) := by
+  obtain ⟨_,e,h,len,_,bytes⟩ := certified_stream _ _ _ _ accepted
+  rw [built] at h
+  simp at h
+  subst e
+  have loaded : BlockLoaded s.mem dst.bv expected := by
+    intro i hi
+    rw [len] at hi
+    rw [load _ hi,bytes i hi]
+  change step s (fetch s.mem s.rip) = _
+  rw [loaded_output _ _ _ _ base loaded]
+  unfold step
+  simp only [ready,live,Bool.or_self,Bool.false_eq_true,ite_false]
+
+-- Compare with the original transfer at its own next PC. For internal
+-- branches the two destinations can differ by the relocation map.
+theorem emitted_control (src : Slice U8) (pc dst : U64) (b e : x86.Block)
+    (s : State) (k n : Nat) (op : Op)
+    (built : x86.relocate src pc dst b.consumed = ok (.Ok e))
+    (accepted : validator.x86 src pc dst b = ok (.Ok ()))
+    (base : s.rip = dst.bv + BitVec.ofNat 64 k) (load : BlockLoaded s.mem dst.bv b)
+    (ready : s.fault = false) (live : s.halted = false)
+    (inst : decode (outputBytes s e k) = (n,op)) :
+    let next := s.rip + BitVec.ofNat 64 n
+    let out := steps s 1
+    match op with
+    | .jump true false d =>
+      out.rip = next+d ∧ out.gpr 4 = s.gpr 4 - 8 ∧ read out.mem (out.gpr 4) 8 = next
+    | .jump false false d => out = {s with rip := next+d}
+    | .jcc c d => out = {s with rip := if condition s.rflags c then next+d else next}
+    | .rip opcode r d wide =>
+      ∀ oldNext oldDisp, oldNext + oldDisp = next + d →
+        out = {execute s (.rip opcode r oldDisp wide) oldNext with rip := next}
+    | .nop => out = {s with rip := next}
+    | _ => out = execute s op next := by
+  have eq := validated_execution _ _ _ _ _ _ _ built accepted base load ready live
+  rw [inst] at eq
+  dsimp only at eq ⊢
+  rw [eq]
+  cases op <;> try rfl
+  case jump call indirect d =>
+    cases call <;> cases indirect <;> try rfl
+    exact ⟨rfl,call_link _ _ _ _⟩
+  case jcc => simp only [execute]; split <;> rfl
+  case rip => exact fun _ _ h => rip_equivalence _ _ _ _ _ _ _ _ h
+
+theorem installed_hotpatch (s : State) (ready : !s.halted && !s.fault)
+    (op : s.mem s.rip = 0xeb) (d : s.mem (s.rip+1) = 0xf9) :
+    steps s 1 = {s with rip := s.rip - 5} := by
+  change step s (fetch s.mem s.rip) = _
+  rw [short_jump _ _ ready (by simp [decode,fetch,op])]
+  have rel : fetch s.mem s.rip 1 = 0xf9 := d
+  rw [rel]
+  exact congrArg (fun p => {s with rip := p}) (Relocation.hotpatch s.rip).2

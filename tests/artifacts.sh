@@ -31,7 +31,7 @@ tls=$(readelf -lW "$lib.so" | awk '$1=="TLS"{print $5,$6,$NF}')
 test "$tls" = "$(printf '0x000000 0x%06x 0x8' "$size")"
 memsz=$(printf '%s\n' "$tls" | awk '{print $2}')
 test "$((memsz))" -le 600
-if readelf -Ws "$lib.so" | grep -F __tls_get_addr; then exit 1; fi
+if readelf -Ws "$lib.so" | grep -E "__tls_get_addr|getauxval"; then exit 1; fi
 if readelf -V "$lib.so" | awk '/Name:/{print $3}' | grep -Ev "^($versions)$"; then exit 1; fi
 test "$(printf '%s\n' "$exports" | wc -l)" -eq 8
 # The stripped shared object has no local names. Inspect the release archive.

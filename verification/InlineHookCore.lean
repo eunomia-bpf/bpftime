@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.Loaded
 import InlineHookCore.Verification.Registry
 import InlineHookCore.Isa.EndToEnd
 import InlineHookCore.Verification.Landing

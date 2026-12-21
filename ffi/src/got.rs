@@ -42,12 +42,8 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     }
     let image = engine::elf::Image {
         base: base as u64,
-        machine: if cfg!(target_arch = "x86_64") {
-            62
-        } else {
-            183
-        },
-        segments: segments.get(..count)?,
+        machine: MACHINE,
+        segments,
     };
     let slot = image.find(dynamic, symbol).ok()?;
     for p in headers {

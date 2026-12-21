@@ -416,6 +416,31 @@ def elf.Segment.Insts.CoreMarkerCopy : core.marker.Copy elf.Segment := {
   cloneCloneInst := elf.Segment.Insts.CoreCloneClone
 }
 
+/-- [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Image<'a, N>}::clone]:
+    Source: 'core/src/elf.rs', lines 8:9-8:14
+    Visibility: public -/
+def elf.Image.Insts.CoreCloneClone.clone
+  {N : Std.Usize} (self : elf.Image N) : RustM (elf.Image N) := do
+  ok self
+
+/-- Trait implementation: [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Image<'a, N>}]
+    Source: 'core/src/elf.rs', lines 8:9-8:14 -/
+@[reducible]
+impl_def elf.Image.Insts.CoreCloneClone (N : Std.Usize) : core.clone.Clone
+  (elf.Image N) := {
+  clone := elf.Image.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    (elf.Image.Insts.CoreCloneClone N)
+}
+
+/-- Trait implementation: [inline_hook_core::elf::{impl core::marker::Copy for inline_hook_core::elf::Image<'a, N>}]
+    Source: 'core/src/elf.rs', lines 8:16-8:20 -/
+@[reducible]
+def elf.Image.Insts.CoreMarkerCopy (N : Std.Usize) : core.marker.Copy
+  (elf.Image N) := {
+  cloneCloneInst := elf.Image.Insts.CoreCloneClone N
+}
+
 /-- [inline_hook_core::window]:
     Source: 'core/src/lib.rs', lines 34:0-37:1
     Visibility: public -/
@@ -438,7 +463,7 @@ def window
       (Slice Std.U8) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::u64at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u64at::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 15:44-15:62 -/
+    Source: 'core/src/elf.rs', lines 16:44-16:62 -/
 def
   elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.u64at.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -447,7 +472,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::u64at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u64at::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 15:44-15:62 -/
+    Source: 'core/src/elf.rs', lines 16:44-16:62 -/
 @[reducible]
 def elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
   core.ops.function.FnOnce elf.u64at.closure core.array.TryFromSliceError Error
@@ -457,7 +482,7 @@ def elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
 }
 
 /-- [inline_hook_core::elf::u64at]:
-    Source: 'core/src/elf.rs', lines 13:0-17:1 -/
+    Source: 'core/src/elf.rs', lines 14:0-18:1 -/
 def elf.u64at
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM (core.result.Result Std.U64 Error)
@@ -486,7 +511,7 @@ def elf.u64at
       Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::u32at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u32at::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 20:44-20:62 -/
+    Source: 'core/src/elf.rs', lines 21:44-21:62 -/
 def
   elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.u32at.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -495,7 +520,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::u32at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u32at::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 20:44-20:62 -/
+    Source: 'core/src/elf.rs', lines 21:44-21:62 -/
 @[reducible]
 def elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
   core.ops.function.FnOnce elf.u32at.closure core.array.TryFromSliceError Error
@@ -505,7 +530,7 @@ def elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
 }
 
 /-- [inline_hook_core::elf::u32at]:
-    Source: 'core/src/elf.rs', lines 18:0-22:1 -/
+    Source: 'core/src/elf.rs', lines 19:0-23:1 -/
 def elf.u32at
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM (core.result.Result Std.U32 Error)
@@ -534,7 +559,7 @@ def elf.u32at
       Std.U32 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::segment::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::segment::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 27:40-27:56 -/
+    Source: 'core/src/elf.rs', lines 28:40-28:56 -/
 def
   elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
   (c : elf.segment.closure) (tupled_args : core.num.error.TryFromIntError) :
@@ -543,7 +568,7 @@ def
   ok Error.Range
 
 /-- Trait implementation: [inline_hook_core::elf::segment::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::segment::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 27:40-27:56 -/
+    Source: 'core/src/elf.rs', lines 28:40-28:56 -/
 @[reducible]
 def elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError :
   core.ops.function.FnOnce elf.segment.closure core.num.error.TryFromIntError
@@ -553,7 +578,7 @@ def elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError :
 }
 
 /-- [inline_hook_core::elf::segment]:
-    Source: 'core/src/elf.rs', lines 23:0-30:1 -/
+    Source: 'core/src/elf.rs', lines 24:0-31:1 -/
 def elf.segment
   (bytes : Slice Std.U8) (base : Std.U64) (address : Std.U64) (len : Std.Usize)
   :
@@ -580,8 +605,821 @@ def elf.segment
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       (Slice Std.U8) (core.convert.From.Blanket Error) residual
 
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::part]:
+    Source: 'core/src/elf.rs', lines 35:8-38:9 -/
+def elf.loaded.Image.part
+  {N : Std.Usize} (self : elf.Image N) (i : Std.Usize) (address : Std.U64)
+  (len : Std.Usize) :
+  RustM (core.result.Result (Slice Std.U8) Error)
+  := do
+  let s ← Array.index_usize self.segments i
+  elf.segment s.bytes s.address address len
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]: loop body 0:
+    Source: 'core/src/elf.rs', lines 41:12-50:9
+    Visibility: public -/
+@[rust_loop_body]
+def elf.loaded.Image.read_loop.body
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (address : Std.U64) (len : Std.Usize) (i2 : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result (Slice Std.U8) Error))
+  := do
+  if i2 >= N
+  then ok (done (core.result.Result.Err Error.Invalid))
+  else
+    let r ←
+      elf.loaded.Image.part { base := i, machine := i1, segments := a } i2
+        address len
+    match r with
+    | core.result.Result.Ok _ => ok (done r)
+    | core.result.Result.Err _ => let i3 ← i2 + 1#usize
+                                  ok (cont i3)
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]: loop 0:
+    Source: 'core/src/elf.rs', lines 41:12-50:9
+    Visibility: public -/
+@[rust_loop]
+def elf.loaded.Image.read_loop
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (address : Std.U64) (len : Std.Usize) (i2 : Std.Usize) :
+  RustM (core.result.Result (Slice Std.U8) Error)
+  := do
+  loop
+    (fun i3 => elf.loaded.Image.read_loop.body i i1 a address len i3)
+    i2
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]:
+    Source: 'core/src/elf.rs', lines 39:8-50:9
+    Visibility: public -/
+@[reducible]
+def elf.loaded.Image.read
+  {N : Std.Usize} (self : elf.Image N) (address : Std.U64) (len : Std.Usize) :
+  RustM (core.result.Result (Slice Std.U8) Error)
+  := do
+  elf.loaded.Image.read_loop self.base self.machine self.segments address len
+    0#usize
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::pointer]:
+    Source: 'core/src/elf.rs', lines 51:8-57:9 -/
+def elf.loaded.Image.pointer
+  {N : Std.Usize} (self : elf.Image N) (p : Std.U64) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  let r ← elf.loaded.Image.read self p 1#usize
+  let b ← core.result.Result.is_ok r
+  if b
+  then ok (core.result.Result.Ok p)
+  else
+    let o ← core.num.U64.checked_add self.base p
+    core.option.Option.ok_or o Error.Range
+
+/-- [inline_hook_core::got::matches]: loop body 0:
+    Source: 'core/src/got.rs', lines 36:4-41:5
+    Visibility: public -/
+@[rust_loop_body]
+def got.matches_loop.body
+  (strings : Slice Std.U8) («end» : Std.Usize) :
+  RustM (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i ← core.slice.Slice.len strings
+  if «end» < i
+  then
+    let i1 ← Slice.index_usize strings «end»
+    if i1 = 0#u8
+    then ok (done «end»)
+    else let end1 ← «end» + 1#usize
+         ok (cont end1)
+  else ok (done «end»)
+
+/-- [inline_hook_core::got::matches]: loop 0:
+    Source: 'core/src/got.rs', lines 36:4-41:5
+    Visibility: public -/
+@[rust_loop]
+def got.matches_loop
+  (strings : Slice Std.U8) («end» : Std.Usize) : RustM Std.Usize := do
+  loop
+    (fun end1 => got.matches_loop.body strings end1)
+    «end»
+
+/-- [inline_hook_core::got::matches]:
+    Source: 'core/src/got.rs', lines 34:0-47:1
+    Visibility: public -/
+def got.matches
+  (strings : Slice Std.U8) (offset : Std.Usize) («name» : Slice Std.U8) :
+  RustM (core.result.Result Bool Error)
+  := do
+  let «end» ← got.matches_loop strings offset
+  let i ← core.slice.Slice.len strings
+  if «end» >= i
+  then ok (core.result.Result.Err Error.Invalid)
+  else
+    let i1 ← «end» - offset
+    let r ← window strings offset i1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let b ←
+        core.Slice.Insts.CoreCmpPartialEqSlice.eq
+          core.U8.Insts.CoreCmpPartialEqU8 val «name»
+      ok (core.result.Result.Ok b)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        Bool (core.convert.From.Blanket Error) residual
+
+/-- [inline_hook_core::got::slot]:
+    Source: 'core/src/got.rs', lines 10:0-16:1
+    Visibility: public -/
+def got.slot
+  (base : Std.U64) (offset : Std.U64) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  let o ← core.num.U64.checked_add base offset
+  let r ← core.option.Option.ok_or o Error.Range
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i ← lift (val &&& 7#u64)
+    if i != 0#u64
+    then ok (core.result.Result.Err Error.Invalid)
+    else ok (core.result.Result.Ok val)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      Std.U64 (core.convert.From.Blanket Error) residual
+
+/-- [inline_hook_core::got::symbol]:
+    Source: 'core/src/got.rs', lines 3:0-9:1
+    Visibility: public -/
+def got.symbol
+  (base : Std.U64) (index : Std.U64) (limit : Std.U64) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  if index >= limit
+  then ok (core.result.Result.Err Error.Invalid)
+  else
+    let o ← core.num.U64.checked_mul index 24#u64
+    let r ← core.option.Option.ok_or o Error.Range
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let o1 ← core.num.U64.checked_add base val
+      core.option.Option.ok_or o1 Error.Range
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        Std.U64 (core.convert.From.Blanket Error) residual
+
+/-- [inline_hook_core::elf::pointer_kind]:
+    Source: 'core/src/elf.rs', lines 203:0-205:1 -/
+def elf.pointer_kind (machine : Std.U16) (kind : Std.U32) : RustM Bool := do
+  match machine with
+  | 62#uscalar =>
+    match kind with
+    | 6#uscalar => ok true
+    | 7#uscalar => ok true
+    | _ => ok false
+  | 183#uscalar =>
+    match kind with
+    | 1025#uscalar => ok true
+    | 1026#uscalar => ok true
+    | _ => ok false
+  | _ => ok false
+
+/-- [inline_hook_core::elf::table_size]:
+    Source: 'core/src/elf.rs', lines 200:0-202:1 -/
+def elf.table_size (size : Std.Usize) : RustM Bool := do
+  let i ← size % 24#usize
+  if i = 0#usize
+  then let i1 ← 24#usize * 1048576#usize
+       ok (size <= i1)
+  else ok false
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]: loop body 0:
+    Source: 'core/src/elf.rs', lines 135:12-150:13 -/
+@[rust_loop_body]
+def elf.loaded.Image.search_loop.body
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (size : Std.Usize) (strings : Slice Std.U8) («name» : Slice Std.U8)
+  (sym : Std.U64) (limit : Std.U64) (table : Slice Std.U8) (i2 : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result (core.option.Option Std.U64)
+    Error))
+  := do
+  if i2 >= size
+  then ok (done (core.result.Result.Ok core.option.Option.None))
+  else
+    let r ← window table i2 24#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← elf.u64at val 8#usize
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let i3 ← lift (UScalar.cast .U32 val1)
+        let b ← elf.pointer_kind i1 i3
+        if b
+        then
+          let i4 ← val1 >>> 32#i32
+          let r2 ← got.symbol sym i4 limit
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r3 ←
+              elf.loaded.Image.read { base := i, machine := i1, segments := a }
+                val2 24#usize
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r4 ← elf.u32at val3 0#usize
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let offset ← lift (UScalar.cast .Usize val4)
+                let r5 ← got.matches strings offset «name»
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val5 =>
+                  if val5
+                  then
+                    let r6 ← elf.u64at val 0#usize
+                    let cf6 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                    match cf6 with
+                    | core.ops.control_flow.ControlFlow.Continue val6 =>
+                      let r7 ← got.slot i val6
+                      let cf7 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
+                      match cf7 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        ok (done (core.result.Result.Ok
+                          (core.option.Option.Some val7)))
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r8 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            (core.option.Option Std.U64)
+                            (core.convert.From.Blanket Error) residual
+                        ok (done r8)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r7 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (core.option.Option Std.U64)
+                          (core.convert.From.Blanket Error) residual
+                      ok (done r7)
+                  else let i5 ← i2 + 24#usize
+                       ok (cont i5)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      (core.option.Option Std.U64) (core.convert.From.Blanket
+                      Error) residual
+                  ok (done r6)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option Std.U64) (core.convert.From.Blanket
+                    Error) residual
+                ok (done r5)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option Std.U64) (core.convert.From.Blanket
+                  Error) residual
+              ok (done r4)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option Std.U64) (core.convert.From.Blanket Error)
+                residual
+            ok (done r3)
+        else let i4 ← i2 + 24#usize
+             ok (cont i4)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option Std.U64) (core.convert.From.Blanket Error)
+            residual
+        ok (done r2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option Std.U64) (core.convert.From.Blanket Error)
+          residual
+      ok (done r1)
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]: loop 0:
+    Source: 'core/src/elf.rs', lines 135:12-150:13 -/
+@[rust_loop]
+def elf.loaded.Image.search_loop
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (size : Std.Usize) (strings : Slice Std.U8) («name» : Slice Std.U8)
+  (sym : Std.U64) (limit : Std.U64) (table : Slice Std.U8) (i2 : Std.Usize) :
+  RustM (core.result.Result (core.option.Option Std.U64) Error)
+  := do
+  loop
+    (fun i3 => elf.loaded.Image.search_loop.body i i1 a size strings «name»
+      sym limit table i3)
+    i2
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]:
+    Source: 'core/src/elf.rs', lines 120:8-151:9 -/
+def elf.loaded.Image.search
+  {N : Std.Usize} (self : elf.Image N) (address : Std.U64) (size : Std.Usize)
+  (query : (Std.U64 × Std.U64 × (Slice Std.U8) × (Slice Std.U8))) :
+  RustM (core.result.Result (core.option.Option Std.U64) Error)
+  := do
+  let (sym, limit, strings, «name») := query
+  if size = 0#usize
+  then ok (core.result.Result.Ok core.option.Option.None)
+  else
+    let b ← elf.table_size size
+    if b
+    then
+      let r ← elf.loaded.Image.read self address size
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        elf.loaded.Image.search_loop self.base self.machine self.segments size
+          strings «name» sym limit val 0#usize
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option Std.U64) (core.convert.From.Blanket Error)
+          residual
+    else ok (core.result.Result.Err Error.Capacity)
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::lookup]:
+    Source: 'core/src/elf.rs', lines 94:8-119:9 -/
+def elf.loaded.Image.lookup
+  {N : Std.Usize} (self : elf.Image N)
+  (t : (Std.U64 × Std.U64 × Std.Usize × Std.U64 × Std.U64 × Std.U64))
+  (t1 : (Std.U64 × Std.Usize × Std.U64 × Std.Usize))
+  («name» : Slice Std.U8) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  let (sym, strtab, strsz, hash, gnu, pltrel) := t
+  let (jmp, jmpsz, rela, relasz) := t1
+  if sym = 0#u64
+  then ok (core.result.Result.Err Error.Invalid)
+  else
+    if strtab = 0#u64
+    then ok (core.result.Result.Err Error.Invalid)
+    else
+      if strsz = 0#usize
+      then ok (core.result.Result.Err Error.Invalid)
+      else
+        if pltrel != 7#u64
+        then ok (core.result.Result.Err Error.Invalid)
+        else
+          if hash != 0#u64
+          then
+            let r ← elf.loaded.Image.read self hash 8#usize
+            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let r1 ← elf.u32at val 4#usize
+              let cf1 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let limit ← lift (UScalar.cast .U64 val1)
+                if gnu != 0#u64
+                then
+                  let r2 ← elf.loaded.Image.read self gnu 16#usize
+                  let cf2 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                  match cf2 with
+                  | core.ops.control_flow.ControlFlow.Continue val2 =>
+                    let r3 ← elf.u32at val2 0#usize
+                    let cf3 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      if val3 = 0#u32
+                      then ok (core.result.Result.Err Error.Invalid)
+                      else
+                        let r4 ← elf.u32at val2 8#usize
+                        let cf4 ←
+                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                            r4
+                        match cf4 with
+                        | core.ops.control_flow.ControlFlow.Continue val4 =>
+                          if val4 = 0#u32
+                          then ok (core.result.Result.Err Error.Invalid)
+                          else
+                            let r5 ← elf.loaded.Image.read self strtab strsz
+                            let cf5 ←
+                              core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                                r5
+                            match cf5 with
+                            | core.ops.control_flow.ControlFlow.Continue val5
+                              =>
+                              let r6 ←
+                                elf.loaded.Image.search self jmp jmpsz (sym,
+                                  limit, val5, «name»)
+                              let cf6 ←
+                                core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                                  r6
+                              match cf6 with
+                              | core.ops.control_flow.ControlFlow.Continue val6
+                                =>
+                                match val6 with
+                                | core.option.Option.None =>
+                                  let r7 ←
+                                    elf.loaded.Image.search self rela relasz
+                                      (sym, limit, val5, «name»)
+                                  let cf7 ←
+                                    core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                                      r7
+                                  match cf7 with
+                                  | core.ops.control_flow.ControlFlow.Continue
+                                    val7 =>
+                                    core.option.Option.ok_or val7
+                                      Error.Unsupported
+                                  | core.ops.control_flow.ControlFlow.Break
+                                    residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                      Std.U64 (core.convert.From.Blanket Error)
+                                      residual
+                                | core.option.Option.Some slot =>
+                                  ok (core.result.Result.Ok slot)
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                  Std.U64 (core.convert.From.Blanket Error)
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                Std.U64 (core.convert.From.Blanket Error)
+                                residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Std.U64 (core.convert.From.Blanket Error) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Std.U64 (core.convert.From.Blanket Error) residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      Std.U64 (core.convert.From.Blanket Error) residual
+                else
+                  let r2 ← elf.loaded.Image.read self strtab strsz
+                  let cf2 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                  match cf2 with
+                  | core.ops.control_flow.ControlFlow.Continue val2 =>
+                    let r3 ←
+                      elf.loaded.Image.search self jmp jmpsz (sym, limit, val2,
+                        «name»)
+                    let cf3 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      match val3 with
+                      | core.option.Option.None =>
+                        let r4 ←
+                          elf.loaded.Image.search self rela relasz (sym, limit,
+                            val2, «name»)
+                        let cf4 ←
+                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                            r4
+                        match cf4 with
+                        | core.ops.control_flow.ControlFlow.Continue val4 =>
+                          core.option.Option.ok_or val4 Error.Unsupported
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Std.U64 (core.convert.From.Blanket Error) residual
+                      | core.option.Option.Some slot =>
+                        ok (core.result.Result.Ok slot)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Std.U64 (core.convert.From.Blanket Error) residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      Std.U64 (core.convert.From.Blanket Error) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Std.U64 (core.convert.From.Blanket Error) residual
+          else
+            if gnu != 0#u64
+            then
+              let r ← elf.loaded.Image.read self gnu 16#usize
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let r1 ← elf.u32at val 0#usize
+                let cf1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                match cf1 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  if val1 = 0#u32
+                  then ok (core.result.Result.Err Error.Invalid)
+                  else
+                    let r2 ← elf.u32at val 8#usize
+                    let cf2 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                    match cf2 with
+                    | core.ops.control_flow.ControlFlow.Continue val2 =>
+                      if val2 = 0#u32
+                      then ok (core.result.Result.Err Error.Invalid)
+                      else
+                        let r3 ← elf.loaded.Image.read self strtab strsz
+                        let cf3 ←
+                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                            r3
+                        match cf3 with
+                        | core.ops.control_flow.ControlFlow.Continue val3 =>
+                          let r4 ←
+                            elf.loaded.Image.search self jmp jmpsz (sym,
+                              core.num.U64.MAX, val3, «name»)
+                          let cf4 ←
+                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                              r4
+                          match cf4 with
+                          | core.ops.control_flow.ControlFlow.Continue val4 =>
+                            match val4 with
+                            | core.option.Option.None =>
+                              let r5 ←
+                                elf.loaded.Image.search self rela relasz (sym,
+                                  core.num.U64.MAX, val3, «name»)
+                              let cf5 ←
+                                core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                                  r5
+                              match cf5 with
+                              | core.ops.control_flow.ControlFlow.Continue val5
+                                =>
+                                core.option.Option.ok_or val5 Error.Unsupported
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                  Std.U64 (core.convert.From.Blanket Error)
+                                  residual
+                            | core.option.Option.Some slot =>
+                              ok (core.result.Result.Ok slot)
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                              Std.U64 (core.convert.From.Blanket Error)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Std.U64 (core.convert.From.Blanket Error) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Std.U64 (core.convert.From.Blanket Error) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    Std.U64 (core.convert.From.Blanket Error) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+            else
+              let r ← elf.loaded.Image.read self strtab strsz
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let r1 ←
+                  elf.loaded.Image.search self jmp jmpsz (sym,
+                    core.num.U64.MAX, val, «name»)
+                let cf1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                match cf1 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  match val1 with
+                  | core.option.Option.None =>
+                    let r2 ←
+                      elf.loaded.Image.search self rela relasz (sym,
+                        core.num.U64.MAX, val, «name»)
+                    let cf2 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                    match cf2 with
+                    | core.ops.control_flow.ControlFlow.Continue val2 =>
+                      core.option.Option.ok_or val2 Error.Unsupported
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Std.U64 (core.convert.From.Blanket Error) residual
+                  | core.option.Option.Some slot =>
+                    ok (core.result.Result.Ok slot)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    Std.U64 (core.convert.From.Blanket Error) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]: loop body 0:
+    Source: 'core/src/elf.rs', lines 64:12-93:9
+    Visibility: public -/
+@[rust_loop_body]
+def elf.loaded.Image.find_loop.body
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (dynamic : Slice Std.U8) («name» : Slice Std.U8) (sym : Std.U64)
+  (strtab : Std.U64) (strsz : Std.Usize) (rela : Std.U64) (relasz : Std.Usize)
+  (jmp : Std.U64) (jmpsz : Std.Usize) (hash : Std.U64) (gnu : Std.U64)
+  (pltrel : Std.U64) (pos : Std.Usize) :
+  RustM (ControlFlow (Std.U64 × Std.U64 × Std.Usize × Std.U64 × Std.Usize
+    × Std.U64 × Std.Usize × Std.U64 × Std.U64 × Std.U64 × Std.Usize)
+    (core.result.Result Std.U64 Error))
+  := do
+  let i2 ← 4096#usize * 16#usize
+  if pos >= i2
+  then ok (done (core.result.Result.Err Error.Invalid))
+  else
+    let r ← window dynamic pos 16#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← elf.u64at val 8#usize
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ← elf.u64at val 0#usize
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          match val2 with
+          | 0#uscalar =>
+            let r3 ←
+              elf.loaded.Image.lookup
+                { base := i, machine := i1, segments := a } (sym, strtab,
+                strsz, hash, gnu, pltrel) (jmp, jmpsz, rela, relasz) «name»
+            ok (done r3)
+          | 2#uscalar =>
+            let jmpsz1 ← lift (UScalar.cast .Usize val1)
+            let pos1 ← pos + 16#usize
+            ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz1, hash, gnu,
+              pltrel, pos1))
+          | 4#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, val3,
+                gnu, pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | 5#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, val3, strsz, rela, relasz, jmp, jmpsz, hash, gnu,
+                pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | 6#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (val3, strtab, strsz, rela, relasz, jmp, jmpsz, hash,
+                gnu, pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | 7#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, val3, relasz, jmp, jmpsz, hash,
+                gnu, pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | 8#uscalar =>
+            let relasz1 ← lift (UScalar.cast .Usize val1)
+            let pos1 ← pos + 16#usize
+            ok (cont (sym, strtab, strsz, rela, relasz1, jmp, jmpsz, hash, gnu,
+              pltrel, pos1))
+          | 9#uscalar =>
+            if val1 != 24#u64
+            then ok (done (core.result.Result.Err Error.Unsupported))
+            else
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash,
+                gnu, pltrel, pos1))
+          | 11#uscalar =>
+            if val1 != 24#u64
+            then ok (done (core.result.Result.Err Error.Unsupported))
+            else
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash,
+                gnu, pltrel, pos1))
+          | 10#uscalar =>
+            let strsz1 ← lift (UScalar.cast .Usize val1)
+            let pos1 ← pos + 16#usize
+            ok (cont (sym, strtab, strsz1, rela, relasz, jmp, jmpsz, hash, gnu,
+              pltrel, pos1))
+          | 20#uscalar =>
+            let pos1 ← pos + 16#usize
+            ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash, gnu,
+              val1, pos1))
+          | 23#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, rela, relasz, val3, jmpsz, hash,
+                gnu, pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | 1879047925#uscalar =>
+            let r3 ←
+              elf.loaded.Image.pointer
+                { base := i, machine := i1, segments := a } val1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let pos1 ← pos + 16#usize
+              ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash,
+                val3, pltrel, pos1))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Std.U64 (core.convert.From.Blanket Error) residual
+              ok (done r4)
+          | _ =>
+            let pos1 ← pos + 16#usize
+            ok (cont (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash, gnu,
+              pltrel, pos1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              Std.U64 (core.convert.From.Blanket Error) residual
+          ok (done r3)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            Std.U64 (core.convert.From.Blanket Error) residual
+        ok (done r2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Std.U64 (core.convert.From.Blanket Error) residual
+      ok (done r1)
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]: loop 0:
+    Source: 'core/src/elf.rs', lines 64:12-93:9
+    Visibility: public -/
+@[rust_loop]
+def elf.loaded.Image.find_loop
+  {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
+  (dynamic : Slice Std.U8) («name» : Slice Std.U8) (sym : Std.U64)
+  (strtab : Std.U64) (strsz : Std.Usize) (rela : Std.U64) (relasz : Std.Usize)
+  (jmp : Std.U64) (jmpsz : Std.Usize) (hash : Std.U64) (gnu : Std.U64)
+  (pltrel : Std.U64) (pos : Std.Usize) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  loop
+    (fun (sym1, strtab1, strsz1, rela1, relasz1, jmp1, jmpsz1, hash1, gnu1,
+      pltrel1, pos1) => elf.loaded.Image.find_loop.body i i1 a dynamic «name»
+      sym1 strtab1 strsz1 rela1 relasz1 jmp1 jmpsz1 hash1 gnu1 pltrel1 pos1)
+    (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash, gnu, pltrel, pos)
+
+/-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]:
+    Source: 'core/src/elf.rs', lines 59:8-93:9
+    Visibility: public -/
+@[reducible]
+def elf.loaded.Image.find
+  {N : Std.Usize} (self : elf.Image N) (dynamic : Slice Std.U8)
+  («name» : Slice Std.U8) :
+  RustM (core.result.Result Std.U64 Error)
+  := do
+  elf.loaded.Image.find_loop self.base self.machine self.segments dynamic
+    «name» 0#u64 0#u64 0#usize 0#u64 0#usize 0#u64 0#usize 0#u64 0#u64 7#u64
+    0#usize
+
 /-- [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure#1}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 127:56-127:72 -/
+    Source: 'core/src/elf.rs', lines 160:56-160:72 -/
 def
   elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
   (c : elf.headers.closure_1) (tupled_args : core.num.error.TryFromIntError) :
@@ -590,7 +1428,7 @@ def
   ok Error.Range
 
 /-- Trait implementation: [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure#1}<'_0>}]
-    Source: 'core/src/elf.rs', lines 127:56-127:72 -/
+    Source: 'core/src/elf.rs', lines 160:56-160:72 -/
 @[reducible]
 def elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
   : core.ops.function.FnOnce elf.headers.closure_1
@@ -600,7 +1438,7 @@ def elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
 }
 
 /-- [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 126:72-126:90 -/
+    Source: 'core/src/elf.rs', lines 159:72-159:90 -/
 def
   elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.headers.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -609,7 +1447,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 126:72-126:90 -/
+    Source: 'core/src/elf.rs', lines 159:72-159:90 -/
 @[reducible]
 def elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
   : core.ops.function.FnOnce elf.headers.closure core.array.TryFromSliceError
@@ -619,7 +1457,7 @@ def elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
 }
 
 /-- [inline_hook_core::elf::headers]:
-    Source: 'core/src/elf.rs', lines 122:0-132:1
+    Source: 'core/src/elf.rs', lines 155:0-165:1
     Visibility: public -/
 def elf.headers
   (h : Slice Std.U8) :
@@ -707,7 +1545,7 @@ def elf.headers
         (Std.Usize × Std.U16) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::address]:
-    Source: 'core/src/elf.rs', lines 147:4-151:5
+    Source: 'core/src/elf.rs', lines 180:4-184:5
     Visibility: public -/
 def elf.Phdr.address
   (self : elf.Phdr) (base : Std.Usize) :
@@ -732,7 +1570,7 @@ def elf.Phdr.address
       Std.Usize residual
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::metadata]:
-    Source: 'core/src/elf.rs', lines 153:4-155:5
+    Source: 'core/src/elf.rs', lines 186:4-188:5
     Visibility: public -/
 def elf.Phdr.metadata (self : elf.Phdr) : RustM Bool := do
   if self.kind = 1#u32
@@ -761,7 +1599,7 @@ def got.contains
       else ok false
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::readable_slot]:
-    Source: 'core/src/elf.rs', lines 156:4-164:5
+    Source: 'core/src/elf.rs', lines 189:4-197:5
     Visibility: public -/
 def elf.Phdr.readable_slot
   (self : elf.Phdr) (base : Std.Usize) (slot : Std.U64) : RustM Bool := do
@@ -778,72 +1616,6 @@ def elf.Phdr.readable_slot
       | core.option.Option.None => ok false
       | core.option.Option.Some «at» => got.contains «at» self.memsz slot
 
-/-- [inline_hook_core::elf::table_size]:
-    Source: 'core/src/elf.rs', lines 167:0-169:1 -/
-def elf.table_size (size : Std.Usize) : RustM Bool := do
-  let i ← size % 24#usize
-  if i = 0#usize
-  then let i1 ← 24#usize * 1048576#usize
-       ok (size <= i1)
-  else ok false
-
-/-- [inline_hook_core::elf::pointer_kind]:
-    Source: 'core/src/elf.rs', lines 170:0-172:1 -/
-def elf.pointer_kind (machine : Std.U16) (kind : Std.U32) : RustM Bool := do
-  match machine with
-  | 62#uscalar =>
-    match kind with
-    | 6#uscalar => ok true
-    | 7#uscalar => ok true
-    | _ => ok false
-  | 183#uscalar =>
-    match kind with
-    | 1025#uscalar => ok true
-    | 1026#uscalar => ok true
-    | _ => ok false
-  | _ => ok false
-
-/-- [inline_hook_core::got::symbol]:
-    Source: 'core/src/got.rs', lines 3:0-9:1
-    Visibility: public -/
-def got.symbol
-  (base : Std.U64) (index : Std.U64) (limit : Std.U64) :
-  RustM (core.result.Result Std.U64 Error)
-  := do
-  if index >= limit
-  then ok (core.result.Result.Err Error.Invalid)
-  else
-    let o ← core.num.U64.checked_mul index 24#u64
-    let r ← core.option.Option.ok_or o Error.Range
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let o1 ← core.num.U64.checked_add base val
-      core.option.Option.ok_or o1 Error.Range
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        Std.U64 (core.convert.From.Blanket Error) residual
-
-/-- [inline_hook_core::got::slot]:
-    Source: 'core/src/got.rs', lines 10:0-16:1
-    Visibility: public -/
-def got.slot
-  (base : Std.U64) (offset : Std.U64) :
-  RustM (core.result.Result Std.U64 Error)
-  := do
-  let o ← core.num.U64.checked_add base offset
-  let r ← core.option.Option.ok_or o Error.Range
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let i ← lift (val &&& 7#u64)
-    if i != 0#u64
-    then ok (core.result.Result.Err Error.Invalid)
-    else ok (core.result.Result.Ok val)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-      Std.U64 (core.convert.From.Blanket Error) residual
-
 /-- [inline_hook_core::got::exchange]:
     Source: 'core/src/got.rs', lines 26:0-32:1
     Visibility: public -/
@@ -854,59 +1626,6 @@ def got.exchange
   if restore
   then ok (stub, original)
   else ok (original, stub)
-
-/-- [inline_hook_core::got::matches]: loop body 0:
-    Source: 'core/src/got.rs', lines 36:4-41:5
-    Visibility: public -/
-@[rust_loop_body]
-def got.matches_loop.body
-  (strings : Slice Std.U8) («end» : Std.Usize) :
-  RustM (ControlFlow Std.Usize Std.Usize)
-  := do
-  let i ← core.slice.Slice.len strings
-  if «end» < i
-  then
-    let i1 ← Slice.index_usize strings «end»
-    if i1 = 0#u8
-    then ok (done «end»)
-    else let end1 ← «end» + 1#usize
-         ok (cont end1)
-  else ok (done «end»)
-
-/-- [inline_hook_core::got::matches]: loop 0:
-    Source: 'core/src/got.rs', lines 36:4-41:5
-    Visibility: public -/
-@[rust_loop]
-def got.matches_loop
-  (strings : Slice Std.U8) («end» : Std.Usize) : RustM Std.Usize := do
-  loop
-    (fun end1 => got.matches_loop.body strings end1)
-    «end»
-
-/-- [inline_hook_core::got::matches]:
-    Source: 'core/src/got.rs', lines 34:0-47:1
-    Visibility: public -/
-def got.matches
-  (strings : Slice Std.U8) (offset : Std.Usize) («name» : Slice Std.U8) :
-  RustM (core.result.Result Bool Error)
-  := do
-  let «end» ← got.matches_loop strings offset
-  let i ← core.slice.Slice.len strings
-  if «end» >= i
-  then ok (core.result.Result.Err Error.Invalid)
-  else
-    let i1 ← «end» - offset
-    let r ← window strings offset i1
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let b ←
-        core.Slice.Insts.CoreCmpPartialEqSlice.eq
-          core.U8.Insts.CoreCmpPartialEqU8 val «name»
-      ok (core.result.Result.Ok b)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        Bool (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::hotpatch::JUMP]
     Source: 'core/src/hotpatch.rs', lines 3:0-3:55
@@ -10938,7 +11657,7 @@ def x86.relocate
         x86.Block (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::validator::compare]:
-    Source: 'core/src/validator.rs', lines 71:0-95:1 -/
+    Source: 'core/src/validator.rs', lines 82:0-106:1 -/
 def validator.compare
   (src : Slice Std.U8) (b : x86.Block) (s : Std.Usize) (d : Std.Usize)
   (a : x86.Instruction) (z : x86.Instruction) :
@@ -11034,7 +11753,7 @@ def validator.compare
         else ok (core.result.Result.Err Error.Validation)
 
 /-- [inline_hook_core::validator::check_target]:
-    Source: 'core/src/validator.rs', lines 65:0-70:1 -/
+    Source: 'core/src/validator.rs', lines 76:0-81:1 -/
 def validator.check_target
   (new : Std.U64) (expected : Std.U64) (next : Std.U64) :
   RustM (core.result.Result Unit Error)
@@ -11049,7 +11768,7 @@ def validator.check_target
     else ok (core.result.Result.Ok ())
 
 /-- [inline_hook_core::validator::remap]: loop body 0:
-    Source: 'core/src/validator.rs', lines 56:4-64:1 -/
+    Source: 'core/src/validator.rs', lines 67:4-75:1 -/
 @[rust_loop_body]
 def validator.remap_loop.body
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11123,7 +11842,7 @@ def validator.remap_loop.body
         ok (done (core.result.Result.Ok i5))
 
 /-- [inline_hook_core::validator::remap]: loop 0:
-    Source: 'core/src/validator.rs', lines 56:4-64:1 -/
+    Source: 'core/src/validator.rs', lines 67:4-75:1 -/
 @[rust_loop]
 def validator.remap_loop
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11135,7 +11854,7 @@ def validator.remap_loop
     (x, y)
 
 /-- [inline_hook_core::validator::remap]:
-    Source: 'core/src/validator.rs', lines 54:0-64:1 -/
+    Source: 'core/src/validator.rs', lines 65:0-75:1 -/
 @[reducible]
 def validator.remap
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11144,14 +11863,12 @@ def validator.remap
   := do
   validator.remap_loop src b pc dst old rip 0#usize 0#usize
 
-/-- [inline_hook_core::validator::x86]: loop body 0:
-    Source: 'core/src/validator.rs', lines 15:4-53:1
-    Visibility: public -/
+/-- [inline_hook_core::validator::stream]: loop body 0:
+    Source: 'core/src/validator.rs', lines 26:4-64:1 -/
 @[rust_loop_body]
-def validator.x86_loop.body
-  (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64)
-  (a : Array Std.U8 256#usize) (i : Std.Usize) (i1 : Std.Usize) (s : Std.Usize)
-  (d : Std.Usize) :
+def validator.stream_loop.body
+  (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block)
+  (s : Std.Usize) (d : Std.Usize) :
   RustM (ControlFlow (Std.Usize × Std.Usize) (core.result.Result Unit Error))
   := do
   let o ←
@@ -11166,11 +11883,11 @@ def validator.x86_loop.body
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let s1 ← core.array.Array.as_slice a
+      let s1 ← core.array.Array.as_slice b.bytes
       let o1 ←
         core.slice.Slice.get
           (core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexSliceSlice
-          Std.U8) s1 { start := d, «end» := i }
+          Std.U8) s1 { start := d, «end» := b.len }
       let r2 ← core.option.Option.ok_or o1 Error.Validation
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
@@ -11179,17 +11896,17 @@ def validator.x86_loop.body
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let b ←
+          let b1 ←
             core.cmp.PartialEq.ne.default
               x86.Relative.Insts.CoreCmpPartialEqRelative val1.relative
               val3.relative
-          if b
+          if b1
           then ok (done (core.result.Result.Err Error.Validation))
           else
             if val1.terminal
             then
-              let i2 ← s + val1.len
-              if i2 != i1
+              let i ← s + val1.len
+              if i != b.consumed
               then ok (done (core.result.Result.Err Error.Validation))
               else
                 if val1.width = 1#usize
@@ -11197,18 +11914,16 @@ def validator.x86_loop.body
                   if val3.width != 4#usize
                   then ok (done (core.result.Result.Err Error.Validation))
                   else
-                    let r4 ←
-                      validator.compare src
-                        { bytes := a, len := i, consumed := i1 } s d val1 val3
+                    let r4 ← validator.compare src b s d val1 val3
                     let cf4 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                     match cf4 with
                     | core.ops.control_flow.ControlFlow.Continue _ =>
-                      let b1 ←
+                      let b2 ←
                         core.cmp.PartialEq.ne.default
                           x86.Relative.Insts.CoreCmpPartialEqRelative
                           val1.relative x86.Relative.None
-                      if b1
+                      if b2
                       then
                         let r5 ← core.option.Option.ok_or o Error.Validation
                         let cf5 ←
@@ -11216,9 +11931,9 @@ def validator.x86_loop.body
                             r5
                         match cf5 with
                         | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let i3 ← lift (UScalar.cast .U64 s)
-                          let i4 ← core.num.U64.wrapping_add pc i3
-                          let r6 ← x86.target val4 i4 val1
+                          let i1 ← lift (UScalar.cast .U64 s)
+                          let i2 ← core.num.U64.wrapping_add pc i1
+                          let r6 ← x86.target val4 i2 val1
                           let cf6 ←
                             core.result.Result.Insts.CoreOpsTry_traitTry.branch
                               r6
@@ -11236,9 +11951,9 @@ def validator.x86_loop.body
                             match cf7 with
                             | core.ops.control_flow.ControlFlow.Continue val6
                               =>
-                              let i5 ← lift (UScalar.cast .U64 d)
-                              let i6 ← core.num.U64.wrapping_add dst i5
-                              let r8 ← x86.target val6 i6 val3
+                              let i3 ← lift (UScalar.cast .U64 d)
+                              let i4 ← core.num.U64.wrapping_add dst i3
+                              let r8 ← x86.target val6 i4 val3
                               let cf8 ←
                                 core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                   r8
@@ -11247,17 +11962,16 @@ def validator.x86_loop.body
                                 =>
                                 if val5 >= pc
                                 then
-                                  let i7 ← lift (UScalar.cast .U64 i1)
-                                  let i8 ← core.num.U64.wrapping_add pc i7
-                                  if val5 < i8
+                                  let i5 ←
+                                    lift (UScalar.cast .U64 b.consumed)
+                                  let i6 ← core.num.U64.wrapping_add pc i5
+                                  if val5 < i6
                                   then
-                                    let b2 ←
+                                    let b3 ←
                                       x86.Relative.Insts.CoreCmpPartialEqRelative.eq
                                         val1.relative x86.Relative.Rip
                                     let r9 ←
-                                      validator.remap src
-                                        { bytes := a, len := i, consumed := i1
-                                        } pc dst val5 b2
+                                      validator.remap src b pc dst val5 b3
                                     let cf9 ←
                                       core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                         r9
@@ -11265,11 +11979,11 @@ def validator.x86_loop.body
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val8 =>
-                                      let i9 ← d + val3.len
-                                      let i10 ← lift (UScalar.cast .U64 i9)
-                                      let i11 ← dst + i10
+                                      let i7 ← d + val3.len
+                                      let i8 ← lift (UScalar.cast .U64 i7)
+                                      let i9 ← dst + i8
                                       let r10 ←
-                                        validator.check_target val7 val8 i11
+                                        validator.check_target val7 val8 i9
                                       let cf10 ←
                                         core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                           r10
@@ -11277,21 +11991,21 @@ def validator.x86_loop.body
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         _ =>
-                                        if i2 >= i1
+                                        if i >= b.consumed
                                         then
-                                          if i2 != i1
+                                          if i != b.consumed
                                           then
                                             ok (done (core.result.Result.Err
                                               Error.Validation))
                                           else
-                                            if i9 != i
+                                            if i7 != b.len
                                             then
                                               ok (done (core.result.Result.Err
                                                 Error.Validation))
                                             else
                                               ok (done (core.result.Result.Ok
                                                 ()))
-                                        else ok (cont (i2, i9))
+                                        else ok (cont (i, i7))
                                       | core.ops.control_flow.ControlFlow.Break
                                         residual =>
                                         let r11 ←
@@ -11307,11 +12021,11 @@ def validator.x86_loop.body
                                           Error) residual
                                       ok (done r10)
                                   else
-                                    let i9 ← d + val3.len
-                                    let i10 ← lift (UScalar.cast .U64 i9)
-                                    let i11 ← dst + i10
+                                    let i7 ← d + val3.len
+                                    let i8 ← lift (UScalar.cast .U64 i7)
+                                    let i9 ← dst + i8
                                     let r9 ←
-                                      validator.check_target val7 val5 i11
+                                      validator.check_target val7 val5 i9
                                     let cf9 ←
                                       core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                         r9
@@ -11319,21 +12033,21 @@ def validator.x86_loop.body
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      if i2 >= i1
+                                      if i >= b.consumed
                                       then
-                                        if i2 != i1
+                                        if i != b.consumed
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
-                                          if i9 != i
+                                          if i7 != b.len
                                           then
                                             ok (done (core.result.Result.Err
                                               Error.Validation))
                                           else
                                             ok (done (core.result.Result.Ok
                                               ()))
-                                      else ok (cont (i2, i9))
+                                      else ok (cont (i, i7))
                                     | core.ops.control_flow.ControlFlow.Break
                                       residual =>
                                       let r10 ←
@@ -11342,31 +12056,31 @@ def validator.x86_loop.body
                                           Error) residual
                                       ok (done r10)
                                 else
-                                  let i7 ← d + val3.len
-                                  let i8 ← lift (UScalar.cast .U64 i7)
-                                  let i9 ← dst + i8
+                                  let i5 ← d + val3.len
+                                  let i6 ← lift (UScalar.cast .U64 i5)
+                                  let i7 ← dst + i6
                                   let r9 ←
-                                    validator.check_target val7 val5 i9
+                                    validator.check_target val7 val5 i7
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r9
                                   match cf9 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    if i2 >= i1
+                                    if i >= b.consumed
                                     then
-                                      if i2 != i1
+                                      if i != b.consumed
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else
-                                        if i7 != i
+                                        if i5 != b.len
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
                                           ok (done (core.result.Result.Ok ()))
-                                    else ok (cont (i2, i7))
+                                    else ok (cont (i, i5))
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     let r10 ←
@@ -11400,45 +12114,43 @@ def validator.x86_loop.body
                           ok (done r6)
                       else
                         let d1 ← d + val3.len
-                        if i2 >= i1
+                        if i >= b.consumed
                         then
-                          if i2 != i1
+                          if i != b.consumed
                           then
                             ok (done (core.result.Result.Err Error.Validation))
                           else
-                            if d1 != i
+                            if d1 != b.len
                             then
                               ok (done (core.result.Result.Err
                                 Error.Validation))
                             else ok (done (core.result.Result.Ok ()))
-                        else ok (cont (i2, d1))
+                        else ok (cont (i, d1))
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       let r5 ←
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                           Unit (core.convert.From.Blanket Error) residual
                       ok (done r5)
                 else
-                  let r4 ←
-                    validator.compare src
-                      { bytes := a, len := i, consumed := i1 } s d val1 val3
+                  let r4 ← validator.compare src b s d val1 val3
                   let cf4 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                   match cf4 with
                   | core.ops.control_flow.ControlFlow.Continue _ =>
-                    let b1 ←
+                    let b2 ←
                       core.cmp.PartialEq.ne.default
                         x86.Relative.Insts.CoreCmpPartialEqRelative
                         val1.relative x86.Relative.None
-                    if b1
+                    if b2
                     then
                       let r5 ← core.option.Option.ok_or o Error.Validation
                       let cf5 ←
                         core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                       match cf5 with
                       | core.ops.control_flow.ControlFlow.Continue val4 =>
-                        let i3 ← lift (UScalar.cast .U64 s)
-                        let i4 ← core.num.U64.wrapping_add pc i3
-                        let r6 ← x86.target val4 i4 val1
+                        let i1 ← lift (UScalar.cast .U64 s)
+                        let i2 ← core.num.U64.wrapping_add pc i1
+                        let r6 ← x86.target val4 i2 val1
                         let cf6 ←
                           core.result.Result.Insts.CoreOpsTry_traitTry.branch
                             r6
@@ -11455,9 +12167,9 @@ def validator.x86_loop.body
                               r7
                           match cf7 with
                           | core.ops.control_flow.ControlFlow.Continue val6 =>
-                            let i5 ← lift (UScalar.cast .U64 d)
-                            let i6 ← core.num.U64.wrapping_add dst i5
-                            let r8 ← x86.target val6 i6 val3
+                            let i3 ← lift (UScalar.cast .U64 d)
+                            let i4 ← core.num.U64.wrapping_add dst i3
+                            let r8 ← x86.target val6 i4 val3
                             let cf8 ←
                               core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                 r8
@@ -11466,28 +12178,26 @@ def validator.x86_loop.body
                               =>
                               if val5 >= pc
                               then
-                                let i7 ← lift (UScalar.cast .U64 i1)
-                                let i8 ← core.num.U64.wrapping_add pc i7
-                                if val5 < i8
+                                let i5 ← lift (UScalar.cast .U64 b.consumed)
+                                let i6 ← core.num.U64.wrapping_add pc i5
+                                if val5 < i6
                                 then
-                                  let b2 ←
+                                  let b3 ←
                                     x86.Relative.Insts.CoreCmpPartialEqRelative.eq
                                       val1.relative x86.Relative.Rip
                                   let r9 ←
-                                    validator.remap src
-                                      { bytes := a, len := i, consumed := i1 }
-                                      pc dst val5 b2
+                                    validator.remap src b pc dst val5 b3
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r9
                                   match cf9 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     val8 =>
-                                    let i9 ← d + val3.len
-                                    let i10 ← lift (UScalar.cast .U64 i9)
-                                    let i11 ← dst + i10
+                                    let i7 ← d + val3.len
+                                    let i8 ← lift (UScalar.cast .U64 i7)
+                                    let i9 ← dst + i8
                                     let r10 ←
-                                      validator.check_target val7 val8 i11
+                                      validator.check_target val7 val8 i9
                                     let cf10 ←
                                       core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                         r10
@@ -11495,21 +12205,21 @@ def validator.x86_loop.body
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      if i2 >= i1
+                                      if i >= b.consumed
                                       then
-                                        if i2 != i1
+                                        if i != b.consumed
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
-                                          if i9 != i
+                                          if i7 != b.len
                                           then
                                             ok (done (core.result.Result.Err
                                               Error.Validation))
                                           else
                                             ok (done (core.result.Result.Ok
                                               ()))
-                                      else ok (cont (i2, i9))
+                                      else ok (cont (i, i7))
                                     | core.ops.control_flow.ControlFlow.Break
                                       residual =>
                                       let r11 ←
@@ -11525,31 +12235,31 @@ def validator.x86_loop.body
                                         residual
                                     ok (done r10)
                                 else
-                                  let i9 ← d + val3.len
-                                  let i10 ← lift (UScalar.cast .U64 i9)
-                                  let i11 ← dst + i10
+                                  let i7 ← d + val3.len
+                                  let i8 ← lift (UScalar.cast .U64 i7)
+                                  let i9 ← dst + i8
                                   let r9 ←
-                                    validator.check_target val7 val5 i11
+                                    validator.check_target val7 val5 i9
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r9
                                   match cf9 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    if i2 >= i1
+                                    if i >= b.consumed
                                     then
-                                      if i2 != i1
+                                      if i != b.consumed
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else
-                                        if i9 != i
+                                        if i7 != b.len
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
                                           ok (done (core.result.Result.Ok ()))
-                                    else ok (cont (i2, i9))
+                                    else ok (cont (i, i7))
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     let r10 ←
@@ -11558,29 +12268,29 @@ def validator.x86_loop.body
                                         residual
                                     ok (done r10)
                               else
-                                let i7 ← d + val3.len
-                                let i8 ← lift (UScalar.cast .U64 i7)
-                                let i9 ← dst + i8
-                                let r9 ← validator.check_target val7 val5 i9
+                                let i5 ← d + val3.len
+                                let i6 ← lift (UScalar.cast .U64 i5)
+                                let i7 ← dst + i6
+                                let r9 ← validator.check_target val7 val5 i7
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r9
                                 match cf9 with
                                 | core.ops.control_flow.ControlFlow.Continue _
                                   =>
-                                  if i2 >= i1
+                                  if i >= b.consumed
                                   then
-                                    if i2 != i1
+                                    if i != b.consumed
                                     then
                                       ok (done (core.result.Result.Err
                                         Error.Validation))
                                     else
-                                      if i7 != i
+                                      if i5 != b.len
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else ok (done (core.result.Result.Ok ()))
-                                  else ok (cont (i2, i7))
+                                  else ok (cont (i, i5))
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   let r10 ←
@@ -11612,17 +12322,17 @@ def validator.x86_loop.body
                         ok (done r6)
                     else
                       let d1 ← d + val3.len
-                      if i2 >= i1
+                      if i >= b.consumed
                       then
-                        if i2 != i1
+                        if i != b.consumed
                         then
                           ok (done (core.result.Result.Err Error.Validation))
                         else
-                          if d1 != i
+                          if d1 != b.len
                           then
                             ok (done (core.result.Result.Err Error.Validation))
                           else ok (done (core.result.Result.Ok ()))
-                      else ok (cont (i2, d1))
+                      else ok (cont (i, d1))
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r5 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -11634,27 +12344,25 @@ def validator.x86_loop.body
                 if val3.width != 4#usize
                 then ok (done (core.result.Result.Err Error.Validation))
                 else
-                  let r4 ←
-                    validator.compare src
-                      { bytes := a, len := i, consumed := i1 } s d val1 val3
+                  let r4 ← validator.compare src b s d val1 val3
                   let cf4 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                   match cf4 with
                   | core.ops.control_flow.ControlFlow.Continue _ =>
-                    let b1 ←
+                    let b2 ←
                       core.cmp.PartialEq.ne.default
                         x86.Relative.Insts.CoreCmpPartialEqRelative
                         val1.relative x86.Relative.None
-                    if b1
+                    if b2
                     then
                       let r5 ← core.option.Option.ok_or o Error.Validation
                       let cf5 ←
                         core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                       match cf5 with
                       | core.ops.control_flow.ControlFlow.Continue val4 =>
-                        let i2 ← lift (UScalar.cast .U64 s)
-                        let i3 ← core.num.U64.wrapping_add pc i2
-                        let r6 ← x86.target val4 i3 val1
+                        let i ← lift (UScalar.cast .U64 s)
+                        let i1 ← core.num.U64.wrapping_add pc i
+                        let r6 ← x86.target val4 i1 val1
                         let cf6 ←
                           core.result.Result.Insts.CoreOpsTry_traitTry.branch
                             r6
@@ -11671,9 +12379,9 @@ def validator.x86_loop.body
                               r7
                           match cf7 with
                           | core.ops.control_flow.ControlFlow.Continue val6 =>
-                            let i4 ← lift (UScalar.cast .U64 d)
-                            let i5 ← core.num.U64.wrapping_add dst i4
-                            let r8 ← x86.target val6 i5 val3
+                            let i2 ← lift (UScalar.cast .U64 d)
+                            let i3 ← core.num.U64.wrapping_add dst i2
+                            let r8 ← x86.target val6 i3 val3
                             let cf8 ←
                               core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                 r8
@@ -11682,28 +12390,26 @@ def validator.x86_loop.body
                               =>
                               if val5 >= pc
                               then
-                                let i6 ← lift (UScalar.cast .U64 i1)
-                                let i7 ← core.num.U64.wrapping_add pc i6
-                                if val5 < i7
+                                let i4 ← lift (UScalar.cast .U64 b.consumed)
+                                let i5 ← core.num.U64.wrapping_add pc i4
+                                if val5 < i5
                                 then
-                                  let b2 ←
+                                  let b3 ←
                                     x86.Relative.Insts.CoreCmpPartialEqRelative.eq
                                       val1.relative x86.Relative.Rip
                                   let r9 ←
-                                    validator.remap src
-                                      { bytes := a, len := i, consumed := i1 }
-                                      pc dst val5 b2
+                                    validator.remap src b pc dst val5 b3
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r9
                                   match cf9 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     val8 =>
-                                    let i8 ← d + val3.len
-                                    let i9 ← lift (UScalar.cast .U64 i8)
-                                    let i10 ← dst + i9
+                                    let i6 ← d + val3.len
+                                    let i7 ← lift (UScalar.cast .U64 i6)
+                                    let i8 ← dst + i7
                                     let r10 ←
-                                      validator.check_target val7 val8 i10
+                                      validator.check_target val7 val8 i8
                                     let cf10 ←
                                       core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                         r10
@@ -11712,21 +12418,21 @@ def validator.x86_loop.body
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
                                       let s2 ← s + val1.len
-                                      if s2 >= i1
+                                      if s2 >= b.consumed
                                       then
-                                        if s2 != i1
+                                        if s2 != b.consumed
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
-                                          if i8 != i
+                                          if i6 != b.len
                                           then
                                             ok (done (core.result.Result.Err
                                               Error.Validation))
                                           else
                                             ok (done (core.result.Result.Ok
                                               ()))
-                                      else ok (cont (s2, i8))
+                                      else ok (cont (s2, i6))
                                     | core.ops.control_flow.ControlFlow.Break
                                       residual =>
                                       let r11 ←
@@ -11742,11 +12448,11 @@ def validator.x86_loop.body
                                         residual
                                     ok (done r10)
                                 else
-                                  let i8 ← d + val3.len
-                                  let i9 ← lift (UScalar.cast .U64 i8)
-                                  let i10 ← dst + i9
+                                  let i6 ← d + val3.len
+                                  let i7 ← lift (UScalar.cast .U64 i6)
+                                  let i8 ← dst + i7
                                   let r9 ←
-                                    validator.check_target val7 val5 i10
+                                    validator.check_target val7 val5 i8
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r9
@@ -11754,20 +12460,20 @@ def validator.x86_loop.body
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
                                     let s2 ← s + val1.len
-                                    if s2 >= i1
+                                    if s2 >= b.consumed
                                     then
-                                      if s2 != i1
+                                      if s2 != b.consumed
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else
-                                        if i8 != i
+                                        if i6 != b.len
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
                                           ok (done (core.result.Result.Ok ()))
-                                    else ok (cont (s2, i8))
+                                    else ok (cont (s2, i6))
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     let r10 ←
@@ -11776,10 +12482,10 @@ def validator.x86_loop.body
                                         residual
                                     ok (done r10)
                               else
-                                let i6 ← d + val3.len
-                                let i7 ← lift (UScalar.cast .U64 i6)
-                                let i8 ← dst + i7
-                                let r9 ← validator.check_target val7 val5 i8
+                                let i4 ← d + val3.len
+                                let i5 ← lift (UScalar.cast .U64 i4)
+                                let i6 ← dst + i5
+                                let r9 ← validator.check_target val7 val5 i6
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r9
@@ -11787,19 +12493,19 @@ def validator.x86_loop.body
                                 | core.ops.control_flow.ControlFlow.Continue _
                                   =>
                                   let s2 ← s + val1.len
-                                  if s2 >= i1
+                                  if s2 >= b.consumed
                                   then
-                                    if s2 != i1
+                                    if s2 != b.consumed
                                     then
                                       ok (done (core.result.Result.Err
                                         Error.Validation))
                                     else
-                                      if i6 != i
+                                      if i4 != b.len
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else ok (done (core.result.Result.Ok ()))
-                                  else ok (cont (s2, i6))
+                                  else ok (cont (s2, i4))
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   let r10 ←
@@ -11832,13 +12538,13 @@ def validator.x86_loop.body
                     else
                       let s2 ← s + val1.len
                       let d1 ← d + val3.len
-                      if s2 >= i1
+                      if s2 >= b.consumed
                       then
-                        if s2 != i1
+                        if s2 != b.consumed
                         then
                           ok (done (core.result.Result.Err Error.Validation))
                         else
-                          if d1 != i
+                          if d1 != b.len
                           then
                             ok (done (core.result.Result.Err Error.Validation))
                           else ok (done (core.result.Result.Ok ()))
@@ -11849,27 +12555,25 @@ def validator.x86_loop.body
                         Unit (core.convert.From.Blanket Error) residual
                     ok (done r5)
               else
-                let r4 ←
-                  validator.compare src
-                    { bytes := a, len := i, consumed := i1 } s d val1 val3
+                let r4 ← validator.compare src b s d val1 val3
                 let cf4 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
                 match cf4 with
                 | core.ops.control_flow.ControlFlow.Continue _ =>
-                  let b1 ←
+                  let b2 ←
                     core.cmp.PartialEq.ne.default
                       x86.Relative.Insts.CoreCmpPartialEqRelative val1.relative
                       x86.Relative.None
-                  if b1
+                  if b2
                   then
                     let r5 ← core.option.Option.ok_or o Error.Validation
                     let cf5 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                     match cf5 with
                     | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let i2 ← lift (UScalar.cast .U64 s)
-                      let i3 ← core.num.U64.wrapping_add pc i2
-                      let r6 ← x86.target val4 i3 val1
+                      let i ← lift (UScalar.cast .U64 s)
+                      let i1 ← core.num.U64.wrapping_add pc i
+                      let r6 ← x86.target val4 i1 val1
                       let cf6 ←
                         core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
                       match cf6 with
@@ -11884,9 +12588,9 @@ def validator.x86_loop.body
                             r7
                         match cf7 with
                         | core.ops.control_flow.ControlFlow.Continue val6 =>
-                          let i4 ← lift (UScalar.cast .U64 d)
-                          let i5 ← core.num.U64.wrapping_add dst i4
-                          let r8 ← x86.target val6 i5 val3
+                          let i2 ← lift (UScalar.cast .U64 d)
+                          let i3 ← core.num.U64.wrapping_add dst i2
+                          let r8 ← x86.target val6 i3 val3
                           let cf8 ←
                             core.result.Result.Insts.CoreOpsTry_traitTry.branch
                               r8
@@ -11894,28 +12598,25 @@ def validator.x86_loop.body
                           | core.ops.control_flow.ControlFlow.Continue val7 =>
                             if val5 >= pc
                             then
-                              let i6 ← lift (UScalar.cast .U64 i1)
-                              let i7 ← core.num.U64.wrapping_add pc i6
-                              if val5 < i7
+                              let i4 ← lift (UScalar.cast .U64 b.consumed)
+                              let i5 ← core.num.U64.wrapping_add pc i4
+                              if val5 < i5
                               then
-                                let b2 ←
+                                let b3 ←
                                   x86.Relative.Insts.CoreCmpPartialEqRelative.eq
                                     val1.relative x86.Relative.Rip
-                                let r9 ←
-                                  validator.remap src
-                                    { bytes := a, len := i, consumed := i1 } pc
-                                    dst val5 b2
+                                let r9 ← validator.remap src b pc dst val5 b3
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r9
                                 match cf9 with
                                 | core.ops.control_flow.ControlFlow.Continue
                                   val8 =>
-                                  let i8 ← d + val3.len
-                                  let i9 ← lift (UScalar.cast .U64 i8)
-                                  let i10 ← dst + i9
+                                  let i6 ← d + val3.len
+                                  let i7 ← lift (UScalar.cast .U64 i6)
+                                  let i8 ← dst + i7
                                   let r10 ←
-                                    validator.check_target val7 val8 i10
+                                    validator.check_target val7 val8 i8
                                   let cf10 ←
                                     core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                       r10
@@ -11923,20 +12624,20 @@ def validator.x86_loop.body
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
                                     let s2 ← s + val1.len
-                                    if s2 >= i1
+                                    if s2 >= b.consumed
                                     then
-                                      if s2 != i1
+                                      if s2 != b.consumed
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else
-                                        if i8 != i
+                                        if i6 != b.len
                                         then
                                           ok (done (core.result.Result.Err
                                             Error.Validation))
                                         else
                                           ok (done (core.result.Result.Ok ()))
-                                    else ok (cont (s2, i8))
+                                    else ok (cont (s2, i6))
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     let r11 ←
@@ -11952,10 +12653,10 @@ def validator.x86_loop.body
                                       residual
                                   ok (done r10)
                               else
-                                let i8 ← d + val3.len
-                                let i9 ← lift (UScalar.cast .U64 i8)
-                                let i10 ← dst + i9
-                                let r9 ← validator.check_target val7 val5 i10
+                                let i6 ← d + val3.len
+                                let i7 ← lift (UScalar.cast .U64 i6)
+                                let i8 ← dst + i7
+                                let r9 ← validator.check_target val7 val5 i8
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                     r9
@@ -11963,19 +12664,19 @@ def validator.x86_loop.body
                                 | core.ops.control_flow.ControlFlow.Continue _
                                   =>
                                   let s2 ← s + val1.len
-                                  if s2 >= i1
+                                  if s2 >= b.consumed
                                   then
-                                    if s2 != i1
+                                    if s2 != b.consumed
                                     then
                                       ok (done (core.result.Result.Err
                                         Error.Validation))
                                     else
-                                      if i8 != i
+                                      if i6 != b.len
                                       then
                                         ok (done (core.result.Result.Err
                                           Error.Validation))
                                       else ok (done (core.result.Result.Ok ()))
-                                  else ok (cont (s2, i8))
+                                  else ok (cont (s2, i6))
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   let r10 ←
@@ -11984,29 +12685,29 @@ def validator.x86_loop.body
                                       residual
                                   ok (done r10)
                             else
-                              let i6 ← d + val3.len
-                              let i7 ← lift (UScalar.cast .U64 i6)
-                              let i8 ← dst + i7
-                              let r9 ← validator.check_target val7 val5 i8
+                              let i4 ← d + val3.len
+                              let i5 ← lift (UScalar.cast .U64 i4)
+                              let i6 ← dst + i5
+                              let r9 ← validator.check_target val7 val5 i6
                               let cf9 ←
                                 core.result.Result.Insts.CoreOpsTry_traitTry.branch
                                   r9
                               match cf9 with
                               | core.ops.control_flow.ControlFlow.Continue _ =>
                                 let s2 ← s + val1.len
-                                if s2 >= i1
+                                if s2 >= b.consumed
                                 then
-                                  if s2 != i1
+                                  if s2 != b.consumed
                                   then
                                     ok (done (core.result.Result.Err
                                       Error.Validation))
                                   else
-                                    if i6 != i
+                                    if i4 != b.len
                                     then
                                       ok (done (core.result.Result.Err
                                         Error.Validation))
                                     else ok (done (core.result.Result.Ok ()))
-                                else ok (cont (s2, i6))
+                                else ok (cont (s2, i4))
                               | core.ops.control_flow.ControlFlow.Break
                                 residual =>
                                 let r10 ←
@@ -12037,12 +12738,12 @@ def validator.x86_loop.body
                   else
                     let s2 ← s + val1.len
                     let d1 ← d + val3.len
-                    if s2 >= i1
+                    if s2 >= b.consumed
                     then
-                      if s2 != i1
+                      if s2 != b.consumed
                       then ok (done (core.result.Result.Err Error.Validation))
                       else
-                        if d1 != i
+                        if d1 != b.len
                         then
                           ok (done (core.result.Result.Err Error.Validation))
                         else ok (done (core.result.Result.Ok ()))
@@ -12073,22 +12774,29 @@ def validator.x86_loop.body
         Unit (core.convert.From.Blanket Error) residual
     ok (done r1)
 
-/-- [inline_hook_core::validator::x86]: loop 0:
-    Source: 'core/src/validator.rs', lines 15:4-53:1
-    Visibility: public -/
+/-- [inline_hook_core::validator::stream]: loop 0:
+    Source: 'core/src/validator.rs', lines 26:4-64:1 -/
 @[rust_loop]
-def validator.x86_loop
-  (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64)
-  (a : Array Std.U8 256#usize) (i : Std.Usize) (i1 : Std.Usize) (s : Std.Usize)
-  (d : Std.Usize) :
+def validator.stream_loop
+  (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block)
+  (s : Std.Usize) (d : Std.Usize) :
   RustM (core.result.Result Unit Error)
   := do
   loop
-    (fun (s1, d1) => validator.x86_loop.body src pc dst a i i1 s1 d1)
+    (fun (s1, d1) => validator.stream_loop.body src pc dst b s1 d1)
     (s, d)
 
+/-- [inline_hook_core::validator::stream]:
+    Source: 'core/src/validator.rs', lines 24:0-64:1 -/
+@[reducible]
+def validator.stream
+  (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block) :
+  RustM (core.result.Result Unit Error)
+  := do
+  validator.stream_loop src pc dst b 0#usize 0#usize
+
 /-- [inline_hook_core::validator::x86]:
-    Source: 'core/src/validator.rs', lines 7:0-53:1
+    Source: 'core/src/validator.rs', lines 7:0-23:1
     Visibility: public -/
 def validator.x86
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block) :
@@ -12121,8 +12829,43 @@ def validator.x86
             if b2
             then ok (core.result.Result.Err Error.Range)
             else
-              validator.x86_loop src pc dst b.bytes b.len b.consumed 0#usize
-                0#usize
+              let r ← x86.relocate src pc dst b.consumed
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                if val.len != b.len
+                then ok (core.result.Result.Err Error.Validation)
+                else
+                  if val.consumed != b.consumed
+                  then ok (core.result.Result.Err Error.Validation)
+                  else
+                    let s1 ← core.array.Array.as_slice val.bytes
+                    let r1 ← window s1 0#usize b.len
+                    let cf1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                    match cf1 with
+                    | core.ops.control_flow.ControlFlow.Continue val1 =>
+                      let r2 ← window s 0#usize b.len
+                      let cf2 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+                      match cf2 with
+                      | core.ops.control_flow.ControlFlow.Continue val2 =>
+                        let b3 ←
+                          core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                            (core.Slice.Insts.CoreCmpPartialEqSlice
+                            core.U8.Insts.CoreCmpPartialEqU8) val1 val2
+                        if b3
+                        then ok (core.result.Result.Err Error.Validation)
+                        else validator.stream src pc dst b
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          Unit (core.convert.From.Blanket Error) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Unit (core.convert.From.Blanket Error) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  Unit (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::patch::finish]:
     Source: 'core/src/patch.rs', lines 154:0-172:1 -/

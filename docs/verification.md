@@ -1,21 +1,43 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. The core has 1,572 of 2,985 production lines (52.66%). The remainder is
-950 ABI Rust lines, 377 assembly lines, 22 build script lines and 64 header
+core. The core has 1,616 of 3,000 production lines (53.87%). The remainder is
+921 ABI Rust lines, 377 assembly lines, 22 build script lines and 64 header
 lines. The line count includes comments and blank lines.
 
-## Round 10 checks
+## Round 11 checks
 
-The differential suite runs 34 linked x86-64 programs (2,896 steps) and
-49 AArch64 programs (3,343 steps). It compares a final observation per
-program. It exercises both x86 condition widths, 32 flag combinations,
-all 16 Arm conditions for all 16 NZCV combinations, untaken displacement
-extremes, page-crossing references, spills, guard operations and an
-FXSAVE/FXRSTOR round trip. The x86 fixture initializes FS before the
-compared region. PAC authentication, XSAVE hardware variants and exhaustive
-opcode coverage remain outside this test. On Arm Linux, run
-`python3 tests/isa_diff.py aarch64` to use the native toolchain and CPU.
+The differential suite runs 119 linked x86-64 programs (5,962 steps)
+and 147 AArch64 programs (10,113 steps). Each comparison checks one
+final observation or a fault at the expected PC. The suite covers all
+64 combinations of CF/PF/AF/ZF/SF/OF, both x86 Jcc widths, arithmetic
+boundary cases, all 16 Arm conditions across all NZCV combinations,
+page crossings, displacement limits, RIP stores and loads, scalar and
+vector literals, guard operations and FXSAVE/FXRSTOR. Fault cases include
+UD2, misaligned MOVAPS, an unallocated Arm word and BRK. The x86 fixture
+initializes FS before the comparison. PAC authentication, XSAVE hardware
+variants and exhaustive opcode coverage remain outside this test.
+Run `python3 tests/isa_diff.py aarch64` on Arm Linux for native execution.
+
+### Independent branch vectors
+
+[The branch check](../tests/isa_spec.py) verifies SHA-256 digests before
+running selected upstream Lean definitions with a scalar state adapter.
+It checks the local decoder output and steps, including condition selection,
+destination, flags and fault status, at five signed displacements per width.
+
+- [x86lean condition codes](https://github.com/jyh/x86lean/blob/a27d5c2c185610c1b7aba965b9c9bb9c23b08512/X86/Syntax.lean#L1103-L1131)
+  and the [Jcc execution rule](https://github.com/jyh/x86lean/blob/a27d5c2c185610c1b7aba965b9c9bb9c23b08512/X86/Semantics.lean#L4831-L4832)
+  follow the Intel SDM. The adapter supplies canonical PCs and normalized
+  signed offsets. The 5,120 cases span 32 flag combinations, 16 conditions
+  and two widths. AF does not participate in Jcc.
+- [LNSym B.cond](https://github.com/leanprover/LNSym/blob/9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e/Arm/Insts/BR/Cond_branch_imm.lean)
+  computes the condition and the PC-relative offset from imm19. The 1,280
+  cases span 16 NZCV values and 16 conditions.
+
+The inputs pair known encodings with their instruction fields. Upstream
+decoders, exception systems and full packages are outside this comparison.
+These 6,400 vectors are separate from the Linux and QEMU counts.
 
 The negative tests count rejected inputs separately from recovery checks.
 They cover instruction windows, relocation ranges, bounded ELF metadata
@@ -60,6 +82,7 @@ git diff --exit-code -- verification
 python3 tests/check_asm_proof_sync.py x86_64
 python3 tests/check_asm_proof_sync.py aarch64
 python3 tests/isa_diff.py
+python3 tests/isa_spec.py
 ```
 
 The [package root](../verification/InlineHookCore.lean) imports the generated
@@ -68,7 +91,7 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 85 of 85 functions in theorem statements and reaches all 85
+The audit finds 92 of 92 functions in theorem statements and reaches all 92
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It
@@ -121,12 +144,37 @@ exceptions and the concurrency of code publication are outside this semantics.
   fast Arm tail uses BTI at 64 and a branch at 68.
   The inline body is separate from the 80-byte array. The full x86 continuation
   starts at byte 116 and the body at 128. On Arm the tail starts at byte
-  64. Composition through the dispatcher, relocated prologue and continuation
-  is still open. [Entry composition](../verification/InlineHookCore/Isa/EndToEnd.lean)
+  64. [Entry composition](../verification/InlineHookCore/Isa/EndToEnd.lean)
   joins the patched transfer and extracted thunk on both architectures.
   Arm uses the extracted branch encoder. Intel requires the loaded E9
-  opcode and the resolved rel32 destination. The final PC in these four
-  results is the dispatcher address.
+  opcode and the resolved rel32 destination.
+
+### Composition assumptions
+
+`IntelPath` and `ArmPath` relate the initial machine state to an abstract
+callback return state. Entry, spill and reload traces fetch from the
+current memory. The linked external CALL or BL has a supplied displacement.
+The proofs check its link, use the specified ABI return PC and frame
+relations, and show where each dispatcher branches. Intel requires the
+MOVAPS alignment conditions or the full frame location and a nonoverlapping
+guard byte. The full dispatch theorem covers the non-nested callback route.
+The return wrappers transfer separately to the shared dispatcher.
+
+The body paths restore SP and reach the inline prologue. Override paths
+reach the saved return address with the primary result present on arrival
+at the stub. The callback contract supplies the selected destination.
+The first relocated step is conditional on loading the relocated bytes.
+For x86 the theorem uses the decoded canonical output and reports the
+pushed link at the end of a relocated CALL. For Arm the extracted
+relocator preserves the BL destination with a relocated X30, uses the
+original conditional target or relocated fallthrough, and copies words
+without a relocation target. Fallthrough lemmas require reaching the
+tail jump. The NOP iteration results apply to the 16-byte probe traces.
+
+These are conditional results. They do not derive the per-step fetches
+from one initial disjoint layout, prove every x86 emission corresponds
+to the original stream, or establish complete ABI preservation across
+an arbitrary callback and arbitrary multi-instruction prologue.
 
 ## Dispatchers
 
@@ -292,9 +340,8 @@ equivalence to an ISA specification.
 
 [Parsing](../verification/InlineHookCore/Verification/Parsing.lean) adds
 ELF read widths, header extent, relocation record arithmetic, load bias
-and segment bounds, mapping spans and auxiliary vector pairs. The loaded
-image adapter, debug formatting and the atomic stack wrappers remain
-outside extraction. New results cover the following extracted paths.
+and segment bounds, mapping spans and auxiliary vector pairs. The raw loader adapter, debug formatting and atomic stack wrappers remain
+outside extraction. The safe loaded-image search is extracted. New results cover the following extracted paths.
 
 - [Pages](../verification/InlineHookCore/Verification/Pages.lean) proves
   that a successful `layout::pages` result covers the requested bytes and
@@ -313,8 +360,23 @@ outside extraction. New results cover the following extracted paths.
   from offset zero to the exact requested internal boundary. Internal
   RIP-relative data references cannot pass this remapping check.
 
-Full loaded-image search and general validator corruption and truncation
-rejection through the extracted validation loop remain open.
+[Loaded](../verification/InlineHookCore/Verification/Loaded.lean) follows
+successful `Image::find` calls to a DT_NULL entry in the first 4,096 records
+and a matching relocation. Reads fit a supplied segment. The symbol index
+is below the supplied limit, its full 24-byte record is readable, the
+name offset is in range and the slot is an aligned checked sum. Without
+a SysV hash the limit is UINT64_MAX. GNU hash alone does not establish
+a precise symbol count. The caller must provide truthful segment slices.
+
+The x86 validator repeats relocation for the claimed source span before
+independent decoding. `corruption_rejected` rules out acceptance of an
+incorrect length, truncation or any difference inside the emitted prefix
+for the same source, addresses and consumed length. It leaves unused array
+padding unconstrained. This adds work on installation. `validated_execution`
+connects the installed bytes to a step decoded from the canonical block.
+`emitted_control` gives branch, call, NOP and RIP-relative effects conditional
+on the decoded operation. A general proof that the emitter always chooses
+the intended operation and target remains open.
 
 ## Release linkage and trusted boundary
 
@@ -348,9 +410,19 @@ with `GLIBC_TUNABLES` unset and exercises all six mode and hook combinations.
 
 Trusted components include the compiler, linker, kernel, raw mappings,
 syscalls, callback ABI, TLS implementation and cache maintenance. The
-AArch64 build disables outlined atomics and Rust warns about that unstable
-feature. With that flag removed on Rust 1.98.1, the optimized
-`ih_dispatch_fast` archive member contains calls to `__aarch64_ldadd8_relax`,
-`__aarch64_ldadd8_rel` and `__aarch64_swp8_relax`. The release build retains
-the flag to keep these calls out of the dispatcher. There is no unwind bridge through generated code or pending returns.
+AArch64 release targets CPUs with FEAT_LSE (Armv8.1-A atomics).
+Stable Rust 1.98.1 emits inline LSE instructions with `+lse`. The release
+check rejects `getauxval` and out-of-line atomic calls in the integer path.
+There is no unwind bridge through generated code or pending returns.
 See the [caller contract](bpftime-integration.md).
+
+## Concurrent publication and drain
+
+The CI job builds GenMC 0.16.1 and runs `tests/genmc_hook.c` under RC11.
+One controller publishes a heap site through a release store and a GOT
+compare-exchange. Two callers can overlap upgrade, downgrade and toggles.
+The controller also parks a return at depth 63, checks overflow rollback
+and drains after downgrade. Threads must join before reclamation.
+The check covers the C11 translation, one slot and these finite histories.
+It assumes caller-provided quiescence. It does not check instruction patch
+visibility, asynchronous signals or arbitrary Rust executions.

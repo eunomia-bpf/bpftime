@@ -58,7 +58,7 @@ fn elf_generated_invalid() {
         let i = Image {
             base: 0,
             machine: 62,
-            segments: &segments,
+            segments,
         };
         assert!(i.find(&bytes, b"abs").is_err());
     }
@@ -93,7 +93,7 @@ fn elf_relocation_lookup() {
     let i = Image {
         base: 0,
         machine: 62,
-        segments: &segments,
+        segments,
     };
     assert_eq!(i.find(&b[..144], b"abs"), Ok(800));
     assert!(i.find(&b[..143], b"abs").is_err());

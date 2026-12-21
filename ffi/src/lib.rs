@@ -14,6 +14,8 @@ use engine::{
 use inline_hook_core as engine;
 mod got;
 mod linux;
+const ARM: bool = cfg!(target_arch = "aarch64");
+const MACHINE: u16 = if ARM { 183 } else { 62 };
 #[cfg(target_arch = "x86_64")]
 global_asm!(include_str!("x86_64.S"));
 #[cfg(target_arch = "aarch64")]
@@ -273,10 +275,8 @@ unsafe fn check_leave(_leave: Option<Callback>) -> Result<(), i32> {
     #[cfg(target_arch = "x86_64")]
     if _leave.is_some() {
         let mut status = 0usize;
-        let rc = linux::syscall(
-            158,
-            [0x5005, &mut status as *mut usize as usize, 0, 0, 0, 0],
-        );
+        let ptr = &raw mut status as usize;
+        let rc = linux::syscall(158, [0x5005, ptr, 0, 0, 0, 0]);
         if rc == 0 && status & 1 != 0 {
             return Err(-95);
         }
@@ -313,11 +313,7 @@ unsafe fn prepare(
         }
     };
     let s = data as *mut Site;
-    let offset = if cfg!(target_arch = "x86_64") {
-        116
-    } else {
-        64
-    };
+    let offset = if ARM { 64 } else { 116 };
     core::ptr::write(
         s,
         Site {
@@ -356,10 +352,8 @@ unsafe fn aux_value(key: usize) -> Result<usize, i32> {
     // A raw auxv read avoids libc's sysconf and its internal state.
     let fd = linux::open_proc(c"/proc/self/auxv")?;
     let mut data = [0usize; 128];
-    let r = linux::syscall(
-        linux::NR[4],
-        [fd, data.as_mut_ptr() as usize, 1024, 0, 0, 0],
-    );
+    let ptr = data.as_mut_ptr() as usize;
+    let r = linux::syscall(linux::NR[4], [fd, ptr, 1024, 0, 0, 0]);
     linux::syscall(linux::NR[5], [fd, 0, 0, 0, 0, 0]);
     if r < 0 {
         return Err(r as i32);
@@ -387,7 +381,6 @@ unsafe fn authenticate(mut address: usize, sp: usize) -> usize {
 unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
     let base = s.code;
     let site = s as *mut Site as u64;
-    let arm = cfg!(target_arch = "aarch64");
     let bytes = core::slice::from_raw_parts_mut(base as *mut u8, s.page);
     let slot = |n| layout::slot(s.page, n).map_err(|e| e as i32);
     let (a, b) = slot(0)?;
@@ -399,11 +392,11 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
         } else {
             ih_int_entry
         };
-        if !arm {
+        if !ARM {
             s.original = base + c;
         }
         let stub = engine::thunk::fast(
-            if arm { 183 } else { 62 },
+            MACHINE,
             base as u64,
             site,
             entry as *const () as u64,
@@ -417,14 +410,14 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
             base as u64,
             site,
             ih_entry as *const () as u64,
-            if arm { 183 } else { 62 },
+            MACHINE,
             dest as u64,
         )
         .map_err(|e| e as i32)?;
     }
     let body = bytes.get_mut(c..d).ok_or(-28)?;
     if s.got_slot != 0 {
-        if !arm {
+        if !ARM {
             patch::indirect(body, s.target as u64).map_err(|e| e as i32)?
         }
         return Ok(());
@@ -512,12 +505,11 @@ unsafe fn context(storage: &mut core::mem::MaybeUninit<Context>) -> &mut Context
 unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
     let mut storage = core::mem::MaybeUninit::uninit();
     let c = context(&mut storage);
-    let arm = cfg!(target_arch = "aarch64");
-    let n = if arm { 8 } else { 6 };
+    let n = if ARM { 8 } else { 6 };
     let ret = r.wrapping_add(9);
     // Arm places Q0..7 above the saved LR. PAC uses the original entry SP.
-    let vectors = 16 * usize::from(arm && !site.is_null() && (*site).mode == 8);
-    let sp = ret.wrapping_add(usize::from(arm) + vectors) as usize;
+    let vectors = 16 * usize::from(ARM && !site.is_null() && (*site).mode == 8);
+    let sp = ret.wrapping_add(usize::from(ARM) + vectors) as usize;
     if !site.is_null() {
         for i in 0..n {
             c.args.as_mut_ptr().add(i).write_volatile(*r.add(i) as u64);
@@ -525,9 +517,9 @@ unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
         c.sp = sp as u64;
     } else {
         // RET consumed one word on x86. Arm additionally spills Q0..3 in fast mode.
-        c.sp = r as u64 + if arm { 64 } else { 8 };
+        c.sp = r as u64 + if ARM { 64 } else { 8 };
     }
-    let result = r.add(if arm || site.is_null() { 0 } else { 6 });
+    let result = r.add(if ARM || site.is_null() { 0 } else { 6 });
     c.retval = *result as u64;
     let (dest, value) = dispatch(site, c, ret);
     if let Some(v) = value {

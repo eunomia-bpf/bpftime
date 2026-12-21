@@ -42,8 +42,18 @@ int main(int argc,char**argv){
 #endif
     int mode=atoi(argv[1]);assert(mode>=0&&mode<=2);
     size_t page=sysconf(_SC_PAGESIZE);unsigned char*code=mmap(0,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(code!=MAP_FAILED);
+#ifdef __aarch64__
+    // nop; add x0, x0, #1; ret
+    const uint32_t body[]={0xd503201f,0x91000400,0xd65f03c0};
+#elif defined(__x86_64__)
     const unsigned char body[]={0x0f,0x1f,0x84,0,0,0,0,0,0x48,0x8d,0x47,1,0xc3};
+#else
+#error Unsupported architecture
+#endif
     for(unsigned i=0;i<N;i++){memcpy(code+64*i,body,sizeof(body));}
+#ifdef __aarch64__
+    __builtin___clear_cache((char *)code,(char *)code+64*N);
+#endif
     assert(mprotect(code,page,PROT_READ|PROT_EXEC)==0);
     uint64_t(*f)(uint64_t)=(void*)code;
 #ifndef USE_GUM

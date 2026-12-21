@@ -2,6 +2,7 @@
 import argparse
 import json
 import platform
+import signal
 import struct
 import subprocess
 import tempfile
@@ -132,7 +133,7 @@ observe:
 """
 
 
-def run(arch, asm, steps):
+def run(arch, asm, steps, fault=None):
     arm = arch == "aarch64"
     native = platform.machine() == arch
     tool = "" if native else arch + "-linux-gnu-"
@@ -141,11 +142,19 @@ def run(arch, asm, steps):
         image = elf.with_suffix(".bin")
         subprocess.run([tool + "gcc", "-nostdlib", "-static", "-Wl,-Ttext=0x400000",
                         "-Wl,--build-id=none", "-x", "assembler", "-o", elf, "-"],
-                       input=asm, text=True, check=True)
+                       input=asm + "\n", text=True, check=True)
         subprocess.run([tool + "objcopy", "-O", "binary", "-j", ".text", elf, image], check=True)
         symbols = subprocess.check_output([tool + "nm", elf], text=True)
         pc, = [int(line.split()[0], 16) for line in symbols.splitlines() if line.endswith(" observe")]
-        data = subprocess.check_output(([] if native else ["qemu-" + arch]) + [elf], timeout=10)
+        cmd = ([] if native else ["qemu-" + arch]) + [elf]
+        if fault is not None:
+            proc = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=10)
+            actual = json.loads(subprocess.check_output(
+                [ROOT / "verification/.lake/build/bin/isa-check", arch, image, str(steps)]))
+            if proc.returncode != -fault or actual[-1] != 1 or actual[0] != pc:
+                raise SystemExit(f"{arch}: unexpected fault {proc.returncode}, {actual}")
+            return steps
+        data = subprocess.check_output(cmd, timeout=10)
         if arm:
             a, b, c, d, lr, nzcv, lo, hi = struct.unpack("<8Q", data)
             expected = [pc, a, b, c, d, lr, lo + (hi << 64), nzcv, 65536, 0]
@@ -212,7 +221,7 @@ def bounds(width):
 def intel_case(bits):
     # Force both Jcc widths. A wrong decision hits UD2 in one of the engines.
     cf, pf, zf, sf, of = [bool(bits & (1 << i)) for i in range(5)]
-    flags = 2 | cf | pf << 2 | zf << 6 | sf << 7 | of << 11
+    flags = 2 | ((bits >> 5) << 4) | cf | pf << 2 | zf << 6 | sf << 7 | of << 11
     even = (of, cf, zf, cf or zf, sf, pf, sf != of, zf or sf != of)
     code = [f"movabs rax,{flags}", "push rax", "popfq"]
     count = len(code)
@@ -258,9 +267,9 @@ def arm_case(bits, variant):
     # Across a page boundary, retain both forms of 21-bit address in x1/x2.
     imm = bounds(21)[(bits + variant) % 5] & 0x1fffff
     field = ((imm & 3) << 29) | ((imm >> 2) << 5)
-    load = ["ldr w0,val", "ldr x0,val", "ldrsw x0,val"][variant]
-    vec = ["ldr s0,val", "ldr d0,val", "ldr q0,val"][variant]
-    tail = ["hint #34", "hint #36", "hint #38", load, vec, "sub sp,sp,#64", "stp q0,q0,[sp,#16]", "stp x0,x0,[sp]",
+    load = ["ldr w0,val", "ldr x0,val", "ldrsw x0,val"][variant % 3]
+    vec = ["ldr s0,val", "ldr d0,val", "ldr q0,val"][variant // 3]
+    tail = ["hint #25", "hint #34", "hint #36", "hint #38", load, vec, "sub sp,sp,#64", "stp q0,q0,[sp,#16]", "stp x0,x0,[sp]",
             "ldp x3,x4,[sp]", "ldp q1,q0,[sp,#16]", "str w3,[sp]", "ldr w4,[sp]",
             "add sp,sp,#64", "prfm pldl1keep,val",
             f".inst {0x10000001 | field}",
@@ -277,17 +286,79 @@ cross:
     return asm + "\nobserve:" + ARM.split("observe:")[1], count + 1 + len(tail)
 
 
+def arithmetic(op, wide, a, b):
+    # Each observation follows the arithmetic instruction immediately.
+    reg = "rax" if wide else "eax"
+    operands = [reg, "[rip+val]"]
+    if op == "reverse":
+        operands.reverse()
+        op = "cmp"
+    body = [f"movabs rax,{a}", "movabs rcx,0", "movabs r11,0",
+            f"{op} {','.join(operands)}"]
+    return (X86.split(" endbr64")[0] + "\n".join(body) + "\nobserve:"
+            + X86.split("observe:")[1] + f"\nval: .quad {b}\n", len(body))
+
+
+def intel_memory(wide):
+    reg = "rax" if wide else "eax"
+    out = "ecx" if not wide else "rcx"
+    # EB F9 jumps back five bytes before the nominal patch site.
+    body = f"""
+ jmp hot
+pad:
+ .byte 0xe9
+ .long resume-.-4
+hot:
+ .byte 0xeb,0xf9
+resume:
+ .byte 0x66,0x90
+ .byte 0x0f,0x1f,0x44,0x24,0
+ movabs rax,0xf00d8000ffffffff
+ mov [rip+slot],{reg}
+ mov {out},[rip+slot]
+ movabs r11,0
+ lea rsp,[rsp-256]
+ call fn
+ jmp observe
+fn:
+ ret 256
+observe:"""
+    return (X86.split(" endbr64")[0] + body + X86.split("observe:")[1]
+            + ".data\nslot: .quad 0\n", 13)
+
+
+def faults(arch):
+    if arch == "x86_64":
+        return [(X86.split(" endbr64")[0] + "observe: ud2", 1, signal.SIGILL),
+                (X86.split(" endbr64")[0] + "push rax\nobserve: movaps xmm0,[rsp]",
+                 2, signal.SIGSEGV)]
+    return [(ARM.split(" hint")[0] + "observe: .inst 0", 1, signal.SIGILL),
+            (ARM.split(" hint")[0] + "observe: brk #0", 1, signal.SIGTRAP)]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("arch", nargs="*", help="defaults to both architectures")
     for arch in parser.parse_args().arch or ["x86_64", "aarch64"]:
         if arch == "x86_64":
-            cases = [(X86, 29), intel_frame()] + [intel_case(i) for i in range(32)]
+            cases = [(X86, 29), intel_frame()] + [intel_case(i) for i in range(64)]
+            for width in (32, 64):
+                sign = 1 << (width - 1)
+                for op in ("add", "cmp", "reverse"):
+                    cases += [arithmetic(op, width == 64, a, b) for a, b in (
+                        (0, 0), (0, 1), (15, 1), (16, 1), (sign - 1, 1),
+                        (sign, 1), (sign, sign), (sign * 2 - 1, 1))]
+            # Indirect CALL reads a linked absolute address from the text image.
+            asm = X86.replace("call subr", "call [rip+callee]").replace(
+                "ptr: .quad final", "callee: .quad subr\nptr: .quad final")
+            cases.append((asm, 29))
+            cases.extend(intel_memory(wide) for wide in (False, True))
         elif arch == "aarch64":
-            cases = [(ARM, 31)] + [arm_case(i, j) for i in range(16) for j in range(3)]
+            cases = [(ARM, 31)] + [arm_case(i, j) for i in range(16) for j in range(9)]
         else:
             parser.error(f"unsupported architecture {arch}")
+        cases.extend(faults(arch))
         steps = sum(run(arch, *case) for case in cases)
-        if steps < 2000:
+        if steps < 5000:
             raise SystemExit("insufficient execution coverage")
         print(arch, len(cases), "programs,", steps, "steps matched")

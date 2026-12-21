@@ -7,6 +7,26 @@ env:
   RUSTUP_TOOLCHAIN: 1.98.1
 
 jobs:
+  genmc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build GenMC 0.16.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14 clang-18 llvm-18-dev libffi-dev libedit-dev zlib1g-dev ninja-build
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch v0.16.1 https://github.com/MPI-SWS/genmc.git
+          test "$(git -C genmc rev-parse HEAD)" = 22d3d0b44dedb4e8e1aae3330e546465e4664529
+          CXX=g++-14 cmake -S genmc -B build -GNinja -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG"
+          cmake --build build -j2
+      - name: Check publication and return drain under RC11
+        run: |
+          "$RUNNER_TEMP/build/genmc" --rc11 --disable-estimation tests/genmc_hook.c | tee "$RUNNER_TEMP/check.log"
+          grep -F 'No errors were detected.' "$RUNNER_TEMP/check.log"
+          grep -E 'complete executions explored: [1-9]' "$RUNNER_TEMP/check.log"
+
   miri:
     runs-on: ubuntu-24.04
     steps:
@@ -101,3 +121,4 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
           python3 tests/isa_diff.py
+          python3 tests/isa_spec.py
