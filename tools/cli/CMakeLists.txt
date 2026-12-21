@@ -23,6 +23,10 @@ if(BPFTIME_ENABLE_FRIDA)
   endif()
 endif()
 
+# Reuse the server's resolution of the cache variable and legacy compiler flag.
+get_directory_property(default_log DIRECTORY ../../syscall-server DEFINITION default_log)
+string(REGEX REPLACE "^\"(.*)\"$" "\\1" default_log "${default_log}")
+list(APPEND env "DEFAULT_LOGGER_OUTPUT_PATH=${default_log}")
 set(archive "${release}/libbpftime.a")
 file(GLOB_RECURSE inputs CONFIGURE_DEPENDS src/*.rs)
 list(APPEND inputs ${bootstrap})

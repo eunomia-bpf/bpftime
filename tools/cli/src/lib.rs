@@ -30,6 +30,8 @@ fn entries(dir: impl AsRef<Path>) -> impl Iterator<Item = fs::DirEntry> {
 }
 
 const INT: i32 = 2;
+const PIPE: i32 = 13;
+const SIG_IGN: usize = 1;
 const TERM: i32 = 15;
 const TSTP: i32 = if cfg!(target_os = "macos") { 18 } else { 20 };
 
@@ -97,6 +99,90 @@ fn spawn_error(cmd: &Command, e: io::Error) -> i32 {
     } else {
         126
     }
+}
+
+unsafe fn environ() -> *mut *mut *mut c_char {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            static mut environ: *mut *mut c_char;
+        }
+        &raw mut environ
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn _NSGetEnviron() -> *mut *mut *mut c_char;
+        }
+        _NSGetEnviron()
+    }
+}
+
+fn inherited() -> Vec<CString> {
+    // Snapshot before starting any worker threads. Even entries without '=' survive.
+    let mut entries = Vec::new();
+    unsafe {
+        let mut p = *environ();
+        while !p.is_null() && !(*p).is_null() {
+            entries.push(CStr::from_ptr(*p).to_owned());
+            p = p.add(1);
+        }
+    }
+    entries
+}
+
+fn child_command(exe: &OsStr) -> io::Result<Command> {
+    let mut cmd = Command::new(exe);
+    // This library exports main directly, bypassing the usual SIGPIPE startup
+    // change. Only Command resets it, just before running pre_exec callbacks.
+    unsafe {
+        let saved = signal(PIPE, SIG_IGN);
+        if saved == usize::MAX || signal(PIPE, saved) == usize::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        if saved == SIG_IGN {
+            cmd.pre_exec(|| {
+                if signal(PIPE, SIG_IGN) == usize::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(cmd)
+}
+
+fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> usize {
+    for (key, value) in vars {
+        let prefix = format!("{key}=");
+        let mut pair = OsString::from(&prefix);
+        pair.push(value);
+        // Keys are constants and values come from argv or the environment.
+        let mut replacement = Some(CString::new(pair.into_vec()).unwrap());
+        entries.retain_mut(|entry| {
+            if !entry.as_bytes().starts_with(prefix.as_bytes()) {
+                return true;
+            }
+            let Some(value) = replacement.take() else {
+                return false;
+            };
+            *entry = value;
+            true
+        });
+        entries.extend(replacement);
+    }
+    let len = entries.len();
+    let mut envp: Vec<_> = entries.iter().map(|e| e.as_ptr() as usize).collect();
+    envp.push(0);
+    unsafe {
+        cmd.pre_exec(move || {
+            // Only the child changes environ. Keep both allocations live through execvp.
+            let _keep_alive = &entries;
+            *environ() = envp.as_mut_ptr().cast();
+            Ok(())
+        });
+    }
+    len
 }
 
 fn spawn(cmd: &mut Command) -> Result<Child, i32> {
@@ -380,7 +466,7 @@ fn launch(input: &[OsString]) -> Exit {
         syscall,
         rocm,
         mut args,
-        vars,
+        mut vars,
         output,
         pid,
         install,
@@ -429,12 +515,12 @@ fn launch(input: &[OsString]) -> Exit {
         let _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);
     };
-    let mut cmd = Command::new(exe);
+    let mut cmd = child_command(exe).map_err(|e| format!("SIGPIPE: {e}"))?;
     cmd.args(args);
     match sub {
         #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
         "load" => {
-            if let Some(code) = static_loader::run(&mut cmd, &path, &vars) {
+            if let Some(code) = static_loader::run(&mut cmd, &path, &mut vars) {
                 return Ok(code);
             }
         }
@@ -452,19 +538,20 @@ fn launch(input: &[OsString]) -> Exit {
                 list.push(path);
                 list.push(":")
             }
-            cmd.env("ROCP_TOOL_LIBRARIES", list)
-                .env("BPFTIME_ROCM_ATTACH", "1");
+            vars.push(("ROCP_TOOL_LIBRARIES", list));
+            vars.push(("BPFTIME_ROCM_ATTACH", "1".into()));
         }
         #[cfg(target_os = "linux")]
         "start" if var_os("BPFTIME_ENABLE_AGENT_IPC").is_none() => {
-            cmd.env("BPFTIME_ENABLE_AGENT_IPC", "1");
+            vars.push(("BPFTIME_ENABLE_AGENT_IPC", "1".into()));
         }
         _ => (),
     }
     if !rocm {
-        cmd.env("LD_PRELOAD", path).env("AGENT_SO", arg);
+        vars.push(("LD_PRELOAD", path.into_os_string()));
+        vars.push(("AGENT_SO", arg.into_os_string()));
     }
-    cmd.envs(vars);
+    child_env(&mut cmd, inherited(), &vars);
     run(cmd)
 }
 

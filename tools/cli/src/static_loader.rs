@@ -402,7 +402,7 @@ unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Res
     // Check argc, argv, envp and the scratch word below the red zone.
     let bad = "invalid initial stack or child state";
     let argc = launch.cmd.get_args().len() + 1;
-    let words = argc + launch.cmd.get_envs().count() + 3;
+    let words = argc + launch.envc + 3;
     let rsp = orig[RSP];
     let scratch = (rsp.checked_sub(144).ok_or(bad)? & !15) + 8;
     let valid = maps
@@ -456,6 +456,7 @@ unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Res
 
 struct Launch {
     cmd: Command,
+    envc: usize,
     program: Image,
     server: Image,
     path: CString,
@@ -509,7 +510,11 @@ fn executable(name: &OsStr) -> Option<PathBuf> {
     })
 }
 
-pub fn run(cmd: &mut Command, server_path: &Path, vars: &[(&str, OsString)]) -> Option<i32> {
+pub fn run(
+    cmd: &mut Command,
+    server_path: &Path,
+    vars: &mut Vec<(&'static str, OsString)>,
+) -> Option<i32> {
     let program = load(&executable(cmd.get_program())?, None)?;
     let libraries = || unsafe {
         let mut dl = [std::ptr::null(); 4];
@@ -526,13 +531,14 @@ pub fn run(cmd: &mut Command, server_path: &Path, vars: &[(&str, OsString)]) -> 
     })?;
     let path = CString::new(server_path.as_os_str().as_bytes()).ok()?;
     // Omit LD_PRELOAD so unsetenv cannot compact envp before auxv.
-    let inherited = env::vars_os().filter(|(k, _)| k != "LD_PRELOAD");
-    cmd.env_clear()
-        .env("BPFTIME_LOG_OUTPUT", "")
-        .envs(inherited);
-    cmd.env("BPFTIME_GO_SECCOMP", "1")
-        .envs(vars.iter().map(|(k, v)| (k, v)));
+    let mut entries = inherited();
+    entries.retain(|e| !e.as_bytes().starts_with(b"LD_PRELOAD="));
+    if var_os("BPFTIME_LOG_OUTPUT").is_none() {
+        entries.push(c"BPFTIME_LOG_OUTPUT=".to_owned());
+    }
+    vars.push(("BPFTIME_GO_SECCOMP", "1".into()));
     let launch = Launch {
+        envc: child_env(cmd, entries, vars),
         cmd: std::mem::replace(cmd, Command::new("")),
         program,
         server,

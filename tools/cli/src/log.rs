@@ -50,6 +50,18 @@ static FILE: Mutex<Option<Output>> = Mutex::new(None);
 
 static LEVEL: OnceLock<OsString> = OnceLock::new();
 
+fn destination(path: Option<OsString>, default: &str) -> OsString {
+    path.filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.into())
+}
+
+fn output() -> OsString {
+    destination(
+        var_os("BPFTIME_LOG_OUTPUT"),
+        option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default(),
+    )
+}
+
 pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
     // Use the same override as the child without changing the process environment.
     let spec = vars
@@ -61,7 +73,7 @@ pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
         .or_else(|| var_os("BPFTIME_LOG_LEVEL"))
         .unwrap_or_default();
     let _ = LEVEL.set(spec);
-    let path = var_os("BPFTIME_LOG_OUTPUT")?;
+    let path = output();
     let path = match path.as_bytes() {
         b"" | b"console" => return None,
         [b'~', b'/', ..] => {
@@ -107,7 +119,7 @@ macro_rules! log {
 }
 pub fn emit(level: &str, msg: impl std::fmt::Display) {
     let spec = LEVEL.get().map(OsString::as_os_str).unwrap_or_default();
-    if var_os("BPFTIME_LOG_OUTPUT").is_some_and(|d| d == "console") {
+    if output() == "console" {
         if enabled(spec, "stderr", level) {
             let _ = writeln!(io::stderr(), "[{level}] {msg}");
         }
