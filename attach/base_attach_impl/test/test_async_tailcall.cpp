@@ -4,15 +4,11 @@
  * All rights reserved.
  */
 #include <catch2/catch_test_macros.hpp>
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_config.hpp"
-#include "bpftime_prog.hpp"
-#include "bpftime_shm.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
+#include "program.hpp"
 #include "perf_event_sampler.hpp"
-#include "platform_utils.hpp"
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -84,9 +80,10 @@ struct shm_fixture {
 		set_env("BPFTIME_ASYNC_EXEC_STACK_SIZE", ssize);
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
-		runtime_config cfg = construct_runtime_config_from_env();
-		cfg.set_vm_name(DEFAULT_VM_NAME);
-		bpftime::bpftime_set_runtime_config(std::move(cfg));
+		auto cfg = test_config();
+		bpftime_rs_config_from_env(&cfg);
+		std::strcpy(cfg.vm_name, DEFAULT_VM_NAME);
+		*bpftime_config() = cfg;
 	}
 	~shm_fixture()
 	{
@@ -97,6 +94,9 @@ struct shm_fixture {
 					   ::unsetenv(it->first.c_str());
 	}
 };
+
+constexpr uint8_t ASYNC_AUDIT_ELIGIBLE = 1, ASYNC_AUDIT_TAIL_CALL = 2,
+		  ASYNC_AUDIT_NEEDS_STACK = 4;
 
 static int make_map(bpf_map_type t, uint32_t ks, uint32_t vs, uint32_t me, const char *nm)
 {

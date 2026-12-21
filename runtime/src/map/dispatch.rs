@@ -20,7 +20,7 @@ pub(crate) const QUEUE: i32 = 22;
 pub(crate) const STACK: i32 = 23;
 pub(crate) const RINGBUF: i32 = 27;
 pub(crate) const BLOOM_FILTER: i32 = 30;
-// bpftime extension map-type offsets (bpftime_shm.hpp).
+// Map type offsets for kernel-backed and GPU maps.
 const KERNEL_USER_HASH: i32 = 1001;
 pub(crate) const KERNEL_USER_ARRAY: i32 = 1002;
 const KERNEL_USER_PERF_EVENT_ARRAY: i32 = 1004;

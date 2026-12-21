@@ -22,7 +22,6 @@
 #define warn(...) fprintf(stderr, __VA_ARGS__)
 
 // Default GPU thread count for PERGPUTD_ARRAY_HOST_MAP.
-// Keep this consistent with bpftime's runtime default (bpftime_shm.hpp).
 #define GPU_THREAD_COUNT_DEFAULT 1024
 
 static uint64_t get_gpu_thread_count(void)

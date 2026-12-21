@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
 #include "simple_attach_impl.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include <cstdlib>
 #include <charconv>
 #include <cerrno>
@@ -67,17 +65,16 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	require(bpftime_global_shm_is_initialized(),
 		"SHM initialization failed");
 	s.owns_shm = true;
-	runtime_config config;
-	config.set_vm_name("ubpf");
+	auto config = bpftime_rs_config_defaults("ubpf", "");
 	config.jit_enabled = jit;
 	config.enable_kernel_helper_group = false;
 	config.enable_ufunc_helper_group = false;
 	config.enable_shm_maps_helper_group = true;
-	bpftime_set_runtime_config(runtime_config(config));
+	*bpftime_config() = config;
 
 	// 1. Create and initialize a one-entry userspace counter map.
 	bpf_map_attr attr {};
-	attr.type = static_cast<uint32_t>(bpf_map_type::BPF_MAP_TYPE_ARRAY);
+	attr.type = static_cast<uint32_t>(BPF_MAP_TYPE_ARRAY);
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = sizeof(uint64_t);
 	attr.max_ents = 1;

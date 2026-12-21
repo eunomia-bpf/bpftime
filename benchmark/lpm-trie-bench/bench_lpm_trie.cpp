@@ -4,10 +4,7 @@
  * All rights reserved.
  */
 #include <bpftime_runtime_rs.h>
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "robust_shm_mutex.hpp"
+#include "bpftime_shm.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -87,7 +84,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 
 	const uint32_t max_entries = num_prefixes + 512;
 	setenv("BPFTIME_GLOBAL_SHM_NAME",shm_name.c_str(),1);
-    bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+    bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
     constexpr uint32_t VAL_SIZE=16;
     int trie=bpftime_maps_create(7,"lpm",{.type=11,.key_size=sizeof(fixed_key<DataBytes>),.value_size=VAL_SIZE,.max_ents=max_entries,.flags=1});
     if(trie<0)std::abort();

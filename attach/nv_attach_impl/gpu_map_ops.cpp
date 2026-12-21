@@ -8,8 +8,6 @@
 #include "bpf_map/nv_gpu_ringbuf_map.hpp"
 #include "bpf_map/nv_gpu_shared_hash_map.hpp"
 #include "gpu_kernel_shared/array_map_kernel_gpu.hpp"
-#include <bpftime_shm.h>
-#include <bpftime_config.hpp>
 #include <bpftime_gpu_hooks.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -23,14 +21,14 @@ namespace
 {
 // The slab and its buffers move together when another process opens the state.
 struct gpu_map {
-	bpf_map_type type;
+	bpftime_map_type_id type;
 	pid_t creator;
 	alignas(uint64_t) unsigned char data[];
 };
 
 gpu_map *live_map(int id)
 {
-	bpf_map_type type;
+	bpftime_map_type_id type;
 	if (bpftime_map_get_info(id, nullptr, nullptr, &type) < 0 ||
 	    !bpftime_rs_map_is_gpu(int(type)))
 		return nullptr;
@@ -43,7 +41,6 @@ using reserve_fn = void *(*)(void *, size_t);
 template <typename Fn> decltype(auto) visit_gpu_impl(gpu_map &map, Fn &&fn)
 {
 	void *raw = map.data;
-	using enum bpf_map_type;
 	switch (map.type) {
 	case BPF_MAP_TYPE_GPU_HASH_MAP:
 		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(raw));
@@ -110,7 +107,7 @@ uint64_t resolve_thread_count(const bpf_map_attr &attr)
 }
 
 template <typename T, typename... Args>
-int make_gpu_impl(void *ctx, reserve_fn reserve, bpf_map_type type,
+int make_gpu_impl(void *ctx, reserve_fn reserve, bpftime_map_type_id type,
 		  size_t first, size_t second, Args... args)
 {
 	size_t bytes;
@@ -134,7 +131,7 @@ int make_gpu_impl(void *ctx, reserve_fn reserve, bpf_map_type type,
 	return 0;
 }
 
-void *device_buffer_of(int id, bpf_map_type type)
+void *device_buffer_of(int id, bpftime_map_type_id type)
 {
 	auto *map = live_map(id);
 	if (!map || map->type != type)
@@ -157,8 +154,8 @@ void nv_create_map_basic_info(int filled_size,
 	// disabled with null buffers.
 	std::vector<attach::MapBasicInfo> info(filled_size);
 	for (size_t i = 0; i < info.size(); ++i) {
-		bpf_map_attr attr;
-		bpf_map_type type;
+		bpf_map_attr attr{};
+		bpftime_map_type_id type;
 		if (bpftime_map_get_info(i, &attr, nullptr, &type) < 0)
 			continue;
 		bool gpu = bpftime_rs_map_is_gpu(attr.type);
@@ -187,8 +184,7 @@ extern "C" int bpftime_gpu_map_create(int id, const bpf_map_attr *attr,
 {
 	if (unsigned(id) >= MAX_MAX_FD_COUNT)
 		return -EBADF;
-	using enum bpf_map_type;
-	const auto type = static_cast<bpf_map_type>(attr->type);
+	const auto type = attr->type;
 	const size_t n = attr->max_ents, size = attr->value_size;
 	auto threads = std::max<uint64_t>(resolve_thread_count(*attr), 1);
 	if (type != BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP &&
@@ -258,8 +254,8 @@ extern "C" int bpftime_gpu_map_create(int id, const bpf_map_attr *attr,
 static bool destroy_here(const gpu_map &map)
 {
 	return map.creator == getpid() ||
-	       map.type == bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP ||
-	       map.type == bpf_map_type::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
+	       map.type == bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP ||
+	       map.type == bpftime::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
 }
 
 extern "C" void bpftime_gpu_map_close(void *data)
@@ -326,7 +322,7 @@ int bpftime_gpu_poll_ringbuf(int mapfd, void *cb_ctx,
 			     void (*fn)(const void *, uint64_t, void *))
 {
 	auto *map = live_map(mapfd);
-	if (!map || map->type != bpf_map_type::BPF_MAP_TYPE_GPU_RINGBUF_MAP)
+	if (!map || map->type != bpftime::BPF_MAP_TYPE_GPU_RINGBUF_MAP)
 		return -EBADF;
 	auto *impl = reinterpret_cast<nv_gpu_ringbuf_map_impl *>(map->data);
 	return impl->drain_data(

@@ -3,7 +3,7 @@
 // GNU ld wrapping delegates to the real verifier registry; no descriptor stub
 // or production fault-injection hook is used.
 #include <bpftime-verifier.hpp>
-#include <bpftime_shm.hpp>
+#include "bpftime_shm.h"
 #include <catch2/catch_test_macros.hpp>
 #include <json.hpp>
 #include <linux/bpf.h>
@@ -121,7 +121,7 @@ struct observation_scope {
 		const auto name = std::filesystem::path(directory).filename();
 		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
 		REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
-		bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
 		REQUIRE(bpftime_global_shm_is_initialized());
 	}
 	~observation_scope()

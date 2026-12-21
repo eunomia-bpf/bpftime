@@ -18,7 +18,7 @@
 /* clang++-17 -S ./default_trampoline.cu -Wall --cuda-gpu-arch=sm_60 -O2
  * -L/usr/local/cuda/lib64/ -lcudart*/
 // This layout-affecting constant must match BPFTIME_GPU_HELPER_MAX_BUF in
-// runtime/include/bpf_attach_ctx.hpp, and `trampoline_ptx.h` must be
+// cuda_helper_abi.hpp, and `trampoline_ptx.h` must be
 // regenerated whenever it changes: the host side allocates CommSharedMem from
 // the hpp and the device side writes into the same bytes using the offsets
 // compiled from this file.
@@ -88,7 +88,7 @@ struct CommSharedMem {
 };
 
 // The host side allocates and zeroes the same bytes from the struct declared in
-// runtime/include/bpf_attach_ctx.hpp. A difference here is silent: the device
+// cuda_helper_abi.hpp. A difference here is silent: the device
 // would read and write the wrong offsets in a buffer the host allocated one
 // size smaller or larger. Keep the two in step, and regenerate
 // `trampoline_ptx.h` (make -C attach/nv_attach_impl/trampoline) when either

@@ -3,9 +3,7 @@
 
 #include "bpf_map/map_common_def.hpp"
 #include "cuda.h"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
 #include <atomic>
 #include <cstdint>
 

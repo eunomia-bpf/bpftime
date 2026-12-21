@@ -4,9 +4,7 @@
 #include "bpf_map/map_common_def.hpp"
 #include "bpf_map/nv_gpu_array_map.hpp"
 #include "cuda.h"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
 #include <cstdint>
 
 namespace bpftime

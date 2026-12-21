@@ -7,7 +7,7 @@ add_library(
 add_dependencies(attach_impl_example_nginx_plugin_adaptor bpftime_simple_attach_impl runtime spdlog::spdlog bpftime_llvm_vm)
 
 target_link_libraries(attach_impl_example_nginx_plugin_adaptor PRIVATE bpftime_simple_attach_impl runtime spdlog::spdlog bpftime_llvm_vm)
-target_include_directories(attach_impl_example_nginx_plugin_adaptor PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${SPDLOG_INCLUDE} ${SIMPLE_ATTACH_IMPL_INCLUDE})
+target_include_directories(attach_impl_example_nginx_plugin_adaptor PRIVATE ${SPDLOG_INCLUDE} ${SIMPLE_ATTACH_IMPL_INCLUDE})
 
 # add controller target
 add_subdirectory(controller)

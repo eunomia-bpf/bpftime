@@ -1,5 +1,5 @@
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include "../../../attach/nv_attach_impl/include/bpftime_gpu_hooks.hpp"
 #include <cuda.h>
 #include <chrono>
 #include <cstdint>
@@ -17,7 +17,7 @@ struct bench_options {
 	uint64_t value_size = 8;
 	bool enable_gdrcopy = false;
 	uint64_t gdrcopy_max_per_key_bytes =
-		DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES;
+		bpftime::DEFAULT_GPU_GDRCOPY_MAX_PER_KEY_BYTES;
 };
 
 static bool parse_u64_arg(const char *arg, const char *name, uint64_t &out)
@@ -115,16 +115,16 @@ int main(int argc, char **argv)
 	}
 
 	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		shm_open_type::SHM_REMOVE_AND_CREATE);
 
-	auto config = bpftime::bpftime_get_runtime_config();
+	auto config = *bpftime_config();
 	config.enable_gpu_gdrcopy = opt.enable_gdrcopy;
 	config.gpu_gdrcopy_max_per_key_bytes = opt.gdrcopy_max_per_key_bytes;
-	bpftime::bpftime_set_runtime_config(std::move(config));
+	*bpftime_config() = config;
 
-	bpftime::bpf_map_attr attr{};
+	bpf_map_attr attr{ .gpu_thread_count = 1024 };
 	attr.type =
-		(int)bpftime::bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+		(int)bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP;
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = (uint32_t)opt.value_size;
 	attr.max_ents = (uint32_t)opt.max_entries;

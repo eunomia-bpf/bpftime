@@ -5,9 +5,7 @@
  */
 #ifndef _MAP_COMMON_DEF_HPP
 #define _MAP_COMMON_DEF_HPP
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
 #include <cstdint>
 #ifndef unlikely
 #define unlikely(x) __builtin_expect(!!(x), 0)

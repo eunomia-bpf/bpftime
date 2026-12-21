@@ -98,14 +98,16 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
     ${LIBBPF_LIBRARIES} elf z)
 endif()
 
-set(server_tests ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/integration/syscall-server)
+if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
+  add_subdirectory(test)
+endif()
 
 # Intercept raw kernel calls in the failure suite.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64)$")
   syscall_archive(syscall_notifier_rs --no-default-features --features notifier)
   add_executable(bpftime_seccomp_failure_tests
-      ${server_tests}/test_seccomp_failure.cc)
+      test/test_seccomp_failure.cc)
   target_include_directories(bpftime_seccomp_failure_tests PRIVATE
     "../runtime/include"
     ${SPDLOG_INCLUDE}
@@ -123,7 +125,7 @@ endif()
 # raw-syscall archive instead of the --wrap seams used above.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(bpftime_rootless_map_files_tests
-      ${server_tests}/test_rootless_map_files.cc)
+      test/test_rootless_map_files.cc)
   target_include_directories(bpftime_rootless_map_files_tests PRIVATE
     "../runtime/include"
     ${SPDLOG_INCLUDE}
@@ -183,10 +185,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # ---------------------------------------------------------------------------
-# Component tests for the syscall polyfill, local epoll emulation and the
-# rootless seccomp entry. They lived in runtime/unit-test until the runtime
-# test tree was restricted to runtime-only behavior.
-# ---------------------------------------------------------------------------
+# Test syscall emulation, local epoll and rootless seccomp.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(NOT CMAKE_CROSSCOMPILING)
     find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
@@ -202,19 +201,17 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endif()
   syscall_archive(syscall_context_rs --no-default-features --features context)
   set(_syscall_server_test_sources
-      ${server_tests}/test_epoll.cc
-      ${server_tests}/test_mocked_file_fd.cc
-      ${server_tests}/test_handle_fd_reservation.cc
-      ${server_tests}/test_memfd_create.cc
-      ${server_tests}/test_tracepoint_id.cc
-      ${server_tests}/test_prog_test_run.cc)
+      test/test_epoll.cc
+      test/test_mocked_file_fd.cc
+      test/test_handle_fd_reservation.cc
+      test/test_memfd_create.cc
+      test/test_tracepoint_id.cc
+      test/test_prog_test_run.cc)
 
-  # These translation units moved from runtime/unit-test, which was configured
-  # only for BPFTIME_BUILD_WITH_LIBBPF builds; keep that original gate.
   if(BPFTIME_BUILD_WITH_LIBBPF)
     list(APPEND _syscall_server_test_sources
-      ${server_tests}/test_synthetic_kallsyms.cc
-      ${server_tests}/test_system_analysis_ptregs.cc
+      test/test_synthetic_kallsyms.cc
+      test/test_system_analysis_ptregs.cc
       ../attach/perf_event_attach_impl/test/test_software_perf_event.cpp)
   endif()
 
@@ -222,21 +219,21 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # unset helper-path variables expand to empty strings in file(GENERATE).
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     list(APPEND _syscall_server_test_sources
-      ${server_tests}/test_rootless_seccomp_constructor.cc
-      ${server_tests}/test_seccomp_fastpath.cc
-      ${server_tests}/test_dup3_equal_fd.cc)
+      test/test_rootless_seccomp_constructor.cc
+      test/test_seccomp_fastpath.cc
+      test/test_dup3_equal_fd.cc)
     add_executable(bpftime-rootless-custom-start-helper
-      ${server_tests}/assets/rootless_start_helper.c)
+      test/assets/rootless_start_helper.c)
     target_compile_definitions(bpftime-rootless-custom-start-helper PRIVATE BPFTIME_CUSTOM_START=1)
     target_link_options(bpftime-rootless-custom-start-helper PRIVATE -nostartfiles)
     add_executable(bpftime-rootless-normal-start-helper
-      ${server_tests}/assets/rootless_start_helper.c)
+      test/assets/rootless_start_helper.c)
     target_link_libraries(bpftime-rootless-normal-start-helper PRIVATE ${CMAKE_DL_LIBS} pthread)
     set_property(TARGET bpftime-rootless-custom-start-helper
                              bpftime-rootless-normal-start-helper
                  PROPERTY C_STANDARD 99)
     add_executable(bpftime-seccomp-fastpath-test-helper
-      ${server_tests}/assets/seccomp_fastpath_helper.c)
+      test/assets/seccomp_fastpath_helper.c)
     set_property(TARGET bpftime-seccomp-fastpath-test-helper
                  PROPERTY C_STANDARD 11)
     set(_rootless_custom_helper_expr "$<TARGET_FILE:bpftime-rootless-custom-start-helper>")
@@ -244,7 +241,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_seccomp_fastpath_helper_expr "$<TARGET_FILE:bpftime-seccomp-fastpath-test-helper>")
   endif()
   add_executable(bpftime-runtime-options-test-helper
-    ${server_tests}/assets/runtime_options_test_helper.c)
+    test/assets/runtime_options_test_helper.c)
   set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
   add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
   if(BPFTIME_LLVM_JIT)
@@ -260,11 +257,10 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(BPFTIME_BUILD_WITH_LIBBPF)
     target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
   endif()
-  # runtime, Catch2 and the attach libraries carry their include trees as
-  # PUBLIC usage requirements; only local and generated headers are local.
   target_include_directories(bpftime_syscall_server_tests PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
-    ${CMAKE_SOURCE_DIR}/runtime/unit-test)
+    ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test
+    ${CMAKE_SOURCE_DIR}/attach/syscall_trace_attach_impl/test)
   add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
     bpftime-runtime-options-test-helper)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")

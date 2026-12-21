@@ -6,10 +6,10 @@
 // test register raw function and call it from ufunc
 #include "attach_ebpf_helper.hpp"
 #include "spdlog/spdlog.h"
-#include "unit-test/common_def.hpp"
+#include "program.hpp"
+#include "common_def.hpp"
 #include <cstdio>
-#include <bpftime_ufunc.hpp>
-#include <bpftime_helper_group.hpp>
+#include "bpftime_ufunc.hpp"
 #include <catch2/catch_test_macros.hpp>
 using namespace bpftime;
 
@@ -59,7 +59,7 @@ static int test_register_ufunc()
 
 TEST_CASE("Test ufunc register")
 {
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	const char *obj_path = NULL;
 	uint64_t return_val;
 

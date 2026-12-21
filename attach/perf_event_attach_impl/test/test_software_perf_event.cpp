@@ -1,13 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
 #include "common_def.hpp"
 #if defined(__linux__)
 #include <csignal>
@@ -160,9 +154,8 @@ TEST_CASE("Shared perf output returns errors without changing host errno",
 				close(kernel_fd);
 		}
 	} cleanup{ kernel_fd };
-	bpftime::bpf_map_attr attr;
-	attr.type = (int)bpftime::bpf_map_type::
-		BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY;
+	bpf_map_attr attr{};
+	attr.type = (int)(1000 + BPF_MAP_TYPE_PERF_EVENT_ARRAY);
 	attr.key_size = 4;
 	attr.value_size = 4;
 	attr.max_ents = 1;
@@ -242,7 +235,7 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 
 	constexpr int producer_count = 4;
 	constexpr int events_per_producer = 256;
-	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
+	const uint64_t skips_before = bpftime_shm_lock_trylock_skips();
 	std::atomic<bool> start{ false };
 	std::atomic<int> accepted_count{ 0 };
 	std::atomic<int> busy_count{ 0 };
@@ -283,7 +276,7 @@ TEST_CASE("Software perf event direct buffer serializes concurrent producers non
 	const int busy = busy_count.load(std::memory_order_acquire);
 	REQUIRE(accepted > 0);
 	REQUIRE(accepted + busy == producer_count * events_per_producer);
-	REQUIRE(bpftime::get_shm_trylock_skip_count() - skips_before ==
+	REQUIRE(bpftime_shm_lock_trylock_skips() - skips_before ==
 		static_cast<uint64_t>(busy));
 
 	REQUIRE(bpftime_ready(event_fd));
@@ -863,13 +856,13 @@ extern "C" {
 
 }
 
-TEST_CASE("perf_sample_override routes fsbase, synthetic task_struct, stack snapshot, and probe_read_str",
+TEST_CASE("PerfSample routes fsbase, synthetic task_struct, stack snapshot, and probe_read_str",
 	  "[perf_event][software_perf_event]")
 {
 	const uint8_t fake_stack[64] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
 					 0x77, 0x88 };
 	const char target_str[] = "hello_override_str";
-	bpftime::perf_sample_override ov{ getpid(),
+	PerfSample ov{ getpid(),
 					  static_cast<int>(syscall(SYS_gettid)),
 					  0x7f1234567800ULL,
 					  0x7fff00001000ULL,
@@ -877,7 +870,7 @@ TEST_CASE("perf_sample_override routes fsbase, synthetic task_struct, stack snap
 					  sizeof(fake_stack),
 					  nullptr };
 	struct ov_guard {
-		const bpftime::perf_sample_override *prev;
+		const PerfSample *prev;
 		~ov_guard() { bpftime_tls_state()->sample = prev; }
 	} guard{ bpftime_tls_state()->sample };
 	bpftime_tls_state()->sample = &ov;
@@ -963,7 +956,7 @@ TEST_CASE("Out-of-process sampler filters >64 threads by CPU activity and bounds
 	REQUIRE(sampler.idle_scans_size() == 0);
 }
 
-TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates probe_read_kernel",
+TEST_CASE("Collector PerfSample blocks probe_write_user and isolates probe_read_kernel",
 	  "[perf_event][software_perf_event]")
 {
 	scoped_perf_shm env("PerfOverrideSafetyShm");
@@ -1034,7 +1027,7 @@ TEST_CASE("Collector perf_sample_override blocks probe_write_user and isolates p
 
 	// Use a non-existent remote PID so any fallback process_vm_readv fails
 	// with ESRCH, proving probe_read_kernel never reads collector memory.
-	bpftime::perf_sample_override ov{
+	PerfSample ov{
 		std::numeric_limits<int>::max(), 1, 0, fake_sp,
 		reinterpret_cast<const uint8_t *>(&target_word),
 		sizeof(target_word), nullptr
@@ -1391,12 +1384,12 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 
 	// 1. Count a skipped write as lost and preserve the caller's errno.
 	REQUIRE(bpftime_shm_lock_acquire(&perf->write_lock,true)==0);
-	const uint64_t skips_before = bpftime::get_shm_trylock_skip_count();
+	const uint64_t skips_before = bpftime_shm_lock_trylock_skips();
 	event_payload skipped{ 0, 0 };
 	errno = EDOM;
 	REQUIRE(bpftime_perf_event_output(event_fd,&skipped, sizeof(skipped)) == -EBUSY);
 	REQUIRE(errno == EDOM);
-	REQUIRE(bpftime::get_shm_trylock_skip_count() == skips_before + 1);
+	REQUIRE(bpftime_shm_lock_trylock_skips() == skips_before + 1);
 	REQUIRE(std::atomic_ref(perf->lost_records).load() == 1);
 	bpftime_shm_lock_release(&perf->write_lock);
 

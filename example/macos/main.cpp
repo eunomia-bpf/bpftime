@@ -3,13 +3,11 @@
 // bpftime in-process API: a shared-memory array map, embedded eBPF bytecode on
 // the uBPF interpreter or JIT, and Frida-gum inline hooks on a function in a
 // separate shared library. Runs unprivileged on macOS (Apple Silicon) and Linux.
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -112,17 +110,16 @@ int main(int argc, char **argv)
 		s.owns_shm = true;
 		const size_t fds_before = open_fd_count();
 
-		runtime_config config{};
-		config.set_vm_name("ubpf");
+		auto config = bpftime_rs_config_defaults("ubpf", "");
 		config.jit_enabled = (mode == "jit");
 		config.enable_kernel_helper_group = false;
 		config.enable_ufunc_helper_group = false;
 		config.enable_shm_maps_helper_group = true;
-		bpftime_set_runtime_config(runtime_config(config));
+		*bpftime_config() = config;
 
 		// Slots: 0 = call count, 1 = first-argument sum, 2 = return sum.
 		bpf_map_attr attr{};
-		attr.type = static_cast<uint32_t>(bpf_map_type::BPF_MAP_TYPE_ARRAY);
+		attr.type = static_cast<uint32_t>(BPF_MAP_TYPE_ARRAY);
 		attr.key_size = sizeof(uint32_t);
 		attr.value_size = sizeof(uint64_t);
 		attr.max_ents = 3;
@@ -163,7 +160,7 @@ int main(int argc, char **argv)
 		};
 		s.uprobe_prog_fd = bpftime_progs_create(
 			-1, uprobe_insns, std::size(uprobe_insns), "on_entry",
-			static_cast<int>(bpf_prog_type::BPF_PROG_TYPE_KPROBE));
+			static_cast<int>(BPF_PROG_TYPE_KPROBE));
 		require(s.uprobe_prog_fd >= 0, "uprobe program creation failed");
 
 		// uretprobe: accumulate the return value (slot 2).
@@ -184,7 +181,7 @@ int main(int argc, char **argv)
 		s.uret_prog_fd = bpftime_progs_create(
 			-1, uretprobe_insns, std::size(uretprobe_insns),
 			"on_return",
-			static_cast<int>(bpf_prog_type::BPF_PROG_TYPE_KPROBE));
+			static_cast<int>(BPF_PROG_TYPE_KPROBE));
 		require(s.uret_prog_fd >= 0, "uretprobe program creation failed");
 
 		// Resolve the target module path and symbol offset portably.

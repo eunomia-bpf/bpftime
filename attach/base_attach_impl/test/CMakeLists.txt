@@ -1,5 +1,3 @@
-# Tail-call and PROG_ARRAY behavior moved out of runtime/unit-test: these are
-# userspace attach/execution mechanics rather than generic BPF ISA contracts.
 set(TAILCALL_TEST_SOURCES
     test_async_tailcall.cpp
     test_prog_array_thread_local.cpp
@@ -14,7 +12,7 @@ target_link_libraries(bpftime_tailcall_tests PRIVATE
     Catch2::Catch2WithMain runtime bpftime-object
     bpftime_perf_event_attach_impl bpftime_kernel_user_map_impl spdlog::spdlog pthread)
 target_include_directories(bpftime_tailcall_tests PRIVATE
-    ${BPFTIME_RUNTIME_INCLUDE} ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
+    ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
     ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
 set_property(TARGET bpftime_tailcall_tests PROPERTY CXX_STANDARD 20)
 if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)

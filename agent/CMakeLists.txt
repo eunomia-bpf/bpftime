@@ -160,7 +160,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The frida target keeps its own include tree PRIVATE, so the test that
   # includes frida headers directly names it; runtime and the trap target
   # propagate their include trees as PUBLIC usage requirements.
-  target_include_directories(bpftime_agent_tests PRIVATE
+  target_include_directories(bpftime_agent_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test
     ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR}
     "${CMAKE_SOURCE_DIR}/third_party/libbpf/include")
   add_dependencies(bpftime_agent_tests

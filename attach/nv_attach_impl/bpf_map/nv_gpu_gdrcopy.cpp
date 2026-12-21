@@ -2,8 +2,7 @@
 
 #include "nv_gpu_gdrcopy_abi.hpp"
 
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
 #include "spdlog/spdlog.h"
 
 #include <cstddef>
@@ -274,7 +273,7 @@ struct gdrcopy_slot_guard {
 
 bool gdrcopy_enabled_for_per_key_bytes(uint64_t per_key_bytes)
 {
-	const auto &config = bpftime::bpftime_get_runtime_config();
+	const auto &config = *bpftime_config();
 	if (!config.enable_gpu_gdrcopy) {
 		return false;
 	}

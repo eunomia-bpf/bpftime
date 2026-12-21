@@ -174,6 +174,6 @@ cmake --build build/rocm-agent --target \
   bpftime_rocm_profiler_tests -j8
 ctest --test-dir build/rocm-agent -R '^rocm_(profiler_lifecycle|cli_launch)$' --output-on-failure
 ctest --test-dir build/rocm-agent -R '^llvm_jit_(tests|dlopen_test)$' --output-on-failure
-./build/rocm-agent/runtime/unit-test/bpftime_runtime_tests '[agent]'
+./build/rocm-agent/syscall-server/test/bpftime_runtime_tests '[agent]'
 ./build/rocm-agent/attach/rocm_attach_impl/luthier-examples/bpftime_luthier_probe
 ```

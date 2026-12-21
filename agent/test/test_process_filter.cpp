@@ -2,7 +2,7 @@
 #include <string>
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
-#include "unit-test/common_def.hpp"
+#include "common_def.hpp"
 #include <cerrno>
 #include <dlfcn.h>
 #include <sys/wait.h>

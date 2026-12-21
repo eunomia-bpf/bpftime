@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_shm.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
+#include <memory>
 #include "raw_syscall.hpp"
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <asm/perf_regs.h>

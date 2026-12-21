@@ -40,7 +40,7 @@ make unit-test
 make unit-test-runtime
 
 # Run specific test binary
-./build/runtime/unit-test/bpftime_runtime_tests
+./build/syscall-server/test/bpftime_runtime_tests
 ```
 
 ### Running Examples
@@ -124,8 +124,8 @@ The codebase is organized into distinct components that interact through well-de
 
 ### Important Files and Interfaces
 
-- `runtime/include/bpftime.hpp`: Main runtime API
-- `runtime/include/bpftime_shm.hpp`: Shared memory management
+- `bpftime_runtime_rs.h (generated)`: Main runtime API
+- `runtime/include/bpftime_shm.h`: Shared memory management
 - `vm/vm-core/include/ebpf-vm.h`: VM interface
 - `attach/base_attach_impl/base_attach_impl.hpp`: Attach interface
 - `syscall-server/syscall_server_main.cpp`: Top-level syscall emulation entry
@@ -253,8 +253,8 @@ same pull request.
    proposed in `DECISIONS.md` for #1589. Only `runtime/src/sys/lock.rs` calls
    `pthread_mutex_*` and handles robust owner recovery on Linux.
    `runtime/src/shm/lock.rs` owns timed and bounded trylock dispatch.
-   `runtime/include/robust_shm_mutex.hpp` provides C++ RAII over the generated
-   ABI. Do not add parallel host lock wrappers, pthread or custom spinlocks,
+   Native callers use the generated C ABI. Do not add parallel host lock
+   wrappers, pthread or custom spinlocks,
    or Boost interprocess mutexes. GPU/PTX device spinlocks are out of scope.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
@@ -413,7 +413,7 @@ may cross the syscall-server / attach boundary.
   the module**, and **forbid unnecessary mock tests**. When modifying existing
   production code, fold new test cases into the existing test file covering
   that module (for example
-  `tools/cli/test_cli.cpp`, `runtime/unit-test/maps/test_*.cpp`, or
+  `tools/cli/test_cli.cpp`, `syscall-server/test/test_*.cpp`, or
   `bpftime-verifier/test/simple.cpp`) rather than creating new standalone
   Python scripts or single-case `.cpp` test files; only create a new test file
   when strictly required or when introducing a new production code file. Add
@@ -431,7 +431,7 @@ may cross the syscall-server / attach boundary.
   `tools/testing/selftests/bpf` suites, `bpf_conformance`, unmodified
   `bcc`/`libbpf-tools`, and `microsoft/bpf_performance` (tracking #1216),
   instead of re-encoding them in large self-written Catch2 suites. Keep
-  self-written Catch2 tests in `runtime/unit-test/` strictly to
+  self-written Catch2 tests in `syscall-server/test/` strictly to
   `bpftime`-specific userspace boundaries the kernel suites cannot cover —
   shared-memory layout and crash recovery, `LD_PRELOAD` zero-allocation
   hot-path redlines, dead-owner recovery, cross-process races, and Frida/trap

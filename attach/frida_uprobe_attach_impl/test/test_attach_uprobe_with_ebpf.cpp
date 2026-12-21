@@ -1,13 +1,12 @@
 #include "frida_uprobe_attach_impl.hpp"
 #include "spdlog/spdlog.h"
-#include "unit-test/common_def.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "attach_ebpf_helper.hpp"
 #include <memory>
 #include <cstdlib>
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 using namespace bpftime;
 
 extern "C" int
@@ -21,10 +20,10 @@ static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_UPROBE;
 
 TEST_CASE("Test probing internal functions")
 {
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	REQUIRE(__bpftime_test_uprobe_with_ebpf__my_function(1, "hello aaa",
 							     'c') == 35);
-	bpftime::bpftime_set_runtime_config(std::move(config));
+	*bpftime_config() = config;
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(ebpf_prog_path),
 		bpftime_object_close);

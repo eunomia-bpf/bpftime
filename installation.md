@@ -271,7 +271,7 @@ Build and run them to test, for example:
 ```sh
 cmake -DCMAKE_PREFIX_PATH=/usr/include/llvm -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DCMAKE_BUILD_TYPE=Release -B build
 cmake --build build --config RelWithDebInfo --target bpftime_runtime_tests
-sudo ./build/runtime/unit-test/bpftime_runtime_tests
+sudo ./build/syscall-server/test/bpftime_runtime_tests
 ```
 
 ## Compile only the vm (No runtime, No uprobe)

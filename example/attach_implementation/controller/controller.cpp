@@ -1,14 +1,16 @@
 
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
 #include "local_epoll.h"
 #include "request_filter.h"
 #include "spdlog/spdlog.h"
-#include <bpftime_prog.hpp>
 #include <bpftime_object.h>
 #include <cstddef>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <unistd.h>
+#include <memory>
 #include <vector>
 static const int NGINX_REQUEST_FILTER_ATTACH_TYPE = 2001;
 static const char *ebpf_prog_path = EBPF_PROGRAM_PATH;
@@ -56,7 +58,7 @@ int main(int argc, const char **argv)
 	}
 	int rb_map_fd = bpftime_maps_create(
 		-1, "nginx_ringbuf",
-		bpf_map_attr{ .type = (int)bpf_map_type::BPF_MAP_TYPE_RINGBUF,
+		bpf_map_attr{ .type = (int)BPF_MAP_TYPE_RINGBUF,
 			      .max_ents = 1024 * 256 });
 	SPDLOG_INFO("Ringbuf map fd is {}", rb_map_fd);
 	std::vector<ebpf_inst> insns(prog.insns, prog.insns + prog.count);
@@ -71,7 +73,7 @@ int main(int argc, const char **argv)
 	int pfd =
 		bpftime_progs_create(-1, insns.data(), insns.size(),
 				     "nginx_request_filter",
-				     (int)bpf_prog_type::BPF_PROG_TYPE_KPROBE);
+				     (int)BPF_PROG_TYPE_KPROBE);
 	SPDLOG_INFO("Program fd is {}", pfd);
 	int perf_event_fd = bpftime_add_custom_perf_event(
 		NGINX_REQUEST_FILTER_ATTACH_TYPE, argv[1]);

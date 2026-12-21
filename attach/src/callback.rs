@@ -31,7 +31,7 @@ struct Override {
     data: *mut core::ffi::c_void,
 }
 
-// Shared with runtime/include/attach_callback.h. The runtime owns the storage.
+// Shared with attach/base_attach_impl/attach_callback.h. The runtime owns the storage.
 #[repr(C)]
 struct Callbacks {
     override_cb: Override,

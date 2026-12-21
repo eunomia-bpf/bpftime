@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Compare string and inline name storage. Skip the long-name stress test
 // on versions without a spill pool.
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -108,7 +100,7 @@ int main()
 	const char *name = "bpftime-shm-handler-name-bench";
 	(void)setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1);
 	bpftime_rs_shm_remove(name);
-	bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
     ctor_dtor("map",[](int i){return bpftime_maps_create(i,"benchmark-map-handler-name",{.type=2,.key_size=4,.value_size=4,.max_ents=1});});
     ctor_dtor("uprobe",[](int i){return bpftime_uprobe_create(i,getpid(),"/opt/training/site-packages/native/libtarget.so",0,false,0);});
     spill_stress("1thr",1,1,kSpillSlots);

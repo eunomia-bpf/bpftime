@@ -1,12 +1,11 @@
 #include "nv_gpu_ringbuf_map.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
 #include "cuda.h"
 #include "spdlog/spdlog.h"
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <unistd.h>
 using namespace bpftime;
 
 nv_gpu_ringbuf_map_impl::nv_gpu_ringbuf_map_impl(uint8_t *buf,

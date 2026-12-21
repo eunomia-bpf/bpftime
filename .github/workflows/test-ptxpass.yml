@@ -24,8 +24,7 @@ on:
       - "attach/nv_attach_impl/**"
       - "attach/CMakeLists.txt"
       - "runtime/include/bpftime_shm.h"
-      - "runtime/include/bpftime_shm.hpp"
-      - "runtime/include/bpftime_gpu_hooks.hpp"
+      - "attach/base_attach_impl/**"
       - "runtime/src/shm/**"
       - "runtime/src/map/**"
       # Documentation-only changes do not start this workflow.
