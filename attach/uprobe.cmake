@@ -21,10 +21,11 @@ if(NOT DEFINED attach_rust_backend)
   list(APPEND sources ../src/elf.rs ../src/maps.rs)
 endif()
 add_custom_command(OUTPUT ${dir}/${attach_rust_backend}.o
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CC=${CMAKE_C_COMPILER}
           ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}
           --no-default-features --features ${attach_rust_backend}
   COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,${entry} -o ${dir}/${attach_rust_backend}.o
           ${dir}/${triple}/release/libbpftime_attach.a
   WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-  DEPENDS ../Cargo.toml ../Cargo.lock ../build.rs ../src/lib.rs ../src/linux.rs ${sources})
+  DEPENDS ../Cargo.toml ../Cargo.lock ../build.rs ../src/lib.rs ../src/linux.rs ../src/sys.rs ../src/ops.rs ../src/helpers.rs ../src/uprobe.rs ${sources})

@@ -6,8 +6,8 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
 
 #[cfg(target_os = "linux")]
-#[macro_use]
-mod linux;
+use bpftime_attach_base::linux;
+use bpftime_attach_base::{install_callbacks, process_attach_callbacks_suppressed, tls};
 #[cfg(target_os = "linux")]
 mod dlopen;
 mod loader;
@@ -32,7 +32,6 @@ extern "C" {
     fn getpid() -> i32;
     fn pthread_self() -> usize;
     fn sched_yield() -> i32;
-    static process_attach_callbacks_suppressed: AtomicBool;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     fn bpftime_rs_clock(id: i32) -> u64;
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
@@ -50,8 +49,8 @@ extern "C" {
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    static bpftime_trace_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-    fn bpftime_trace_publish(trace: Ptr);
+    fn bpftime_trace_register(ctx: Ptr) -> i32;
+    fn bpftime_trace_start();
     fn bpftime_trace_end();
     fn install_syscall_hook(hook: Ptr);
 }
@@ -135,8 +134,10 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     if rc != 0 {
         return rc;
     }
-    configure_logger(sink);
+    #[cfg(feature = "linked")]
+    configure_logger(log_target(sink));
     parse_injected_args(data, true);
+    install_callbacks();
     let ctx = bpftime_attach_ctx_create();
     if !ctx.is_null() {
         PRELOAD_CTX.store(ctx, Release);
@@ -154,7 +155,11 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
 // The link selects direct ops registrations and the existing factory adapters.
 #[cfg(feature = "linked")]
 macro_rules! backends {
-    ($($register:ident),* ; $($factory:ident),*) => {
+    ($($register:ident),* ; $($factory:ident),* ; $($logger:ident)?) => {
+        unsafe fn configure_logger(_target: Args) {
+            $(extern "C" { fn $logger(p: Args, emit: unsafe extern "C" fn(i32, *const u8, usize)); }
+            $logger(_target, bpftime_log_emit);)?
+        }
         unsafe fn register(_ctx: Ptr) -> bool {
             extern "C" {
                 $(fn $register(ctx: Ptr) -> i32;)*
@@ -170,33 +175,19 @@ macro_rules! backends {
 include!(env!("BPFTIME_LINKS"));
 
 unsafe fn initialize(ctx: Ptr) -> bool {
-    #[cfg(target_os = "linux")]
-    let trace = bpftime_trace_factory(ctx);
-    #[cfg(target_os = "linux")]
-    if trace.is_null() {
-        return false;
-    }
     #[cfg(feature = "linked")]
     if !register(ctx) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if bpftime_trace_register(ctx) < 0 {
         return false;
     }
     if arm(ctx) != 0 {
         return false;
     }
-    #[cfg(all(target_os = "linux", feature = "linked"))]
-    if PROBE_MEMORY {
-        // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
-        extern "C" {
-            fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
-            #[cfg(target_arch = "aarch64")]
-            fn gum_module_registry_obtain() -> Ptr;
-        }
-        gum_memory_query_protection(ctx, &mut 0);
-        #[cfg(target_arch = "aarch64")]
-        gum_module_registry_obtain();
-    }
     #[cfg(target_os = "linux")]
-    bpftime_trace_publish(trace);
+    bpftime_trace_start();
     true
 }
 
@@ -265,7 +256,6 @@ unsafe fn parse_injected_args(data: Args, apply: bool) -> bool {
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_control(data: Args) {
     injected_with_frida.store(true, Release);
-    configure_logger(null());
     if update_session(REFRESH, data) == BUSY {
         start_agent_ipc();
         #[cfg(target_os = "linux")]

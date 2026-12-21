@@ -50,8 +50,7 @@ int64_t bpftime_trace_dispatch(syscall_trace *, const int64_t *);
 }
 
 // The published view matches Rust Trace. Only the owner touches std::function
-// and the shared callback TLS. No knowledge of the polymorphic layout crosses
-// the boundary.
+// while both paths use the same callback TLS in the backend.
 struct syscall_trace {
 	ebpf_run_callback *callbacks;
 	std::atomic<syscall_hooker_func_t> orig{};
@@ -63,12 +62,6 @@ struct syscall_trace {
 		[](ebpf_run_callback *cb, size_t i, void *ctx, size_t len) {
 			uint64_t ret = 0;
 			cb[i](ctx, len, &ret);
-		};
-	bool (*enter)() = bpftime_enter_callback;
-	void (*leave)() = [] { --current_thread_attach_callback_depth; };
-	void (*set_override)(decltype(override_return_set_callback::fn), void *) =
-		[](decltype(override_return_set_callback::fn) fn, void *ctx) {
-			curr_thread_override_return_callback = { fn, ctx };
 		};
 	alignas(8) unsigned char slots[45088]{}; // Rust Slots
 
@@ -98,7 +91,7 @@ struct syscall_trace {
 };
 
 static_assert(std::is_standard_layout_v<syscall_trace>);
-static_assert(offsetof(syscall_trace, slots) == 7 * sizeof(void *));
+static_assert(offsetof(syscall_trace, slots) == 4 * sizeof(void *));
 
 class syscall_trace_attach_impl final : public base_attach_impl,
 				       public syscall_trace {

@@ -125,36 +125,33 @@ unsafe extern "C" fn replace(_: u64, value: u64) {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_trap_get_func_arg(
-    _: u64,
-    n: u32,
-    out: *mut u64,
-    _: u64,
-    _: u64,
-) -> u64 {
+pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
+    register_helpers(reg, state, [arg, ret, retval])
+}
+unsafe extern "C" fn arg(ctx: u64, n: u64, out: u64, a: u64, b: u64) -> u64 {
+    get_arg(ctx, n as u32, out as *mut u64, a, b)
+}
+unsafe extern "C" fn ret(ctx: u64, out: u64, a: u64, b: u64, c: u64) -> u64 {
+    get_ret(ctx, out as *mut u64, a, b, c)
+}
+#[export_name = "bpftime_trap_get_func_arg"]
+unsafe extern "C" fn get_arg(_: u64, n: u32, out: *mut u64, _: u64, _: u64) -> u64 {
     if let Some(value) = current().and_then(|s| arch::arg(&*(*s).regs, n as usize)) {
         out.write(value);
         return 0;
     }
     -os::EINVAL as u64
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_trap_get_func_ret(
-    _: u64,
-    out: *mut u64,
-    _: u64,
-    _: u64,
-    _: u64,
-) -> u64 {
+#[export_name = "bpftime_trap_get_func_ret"]
+unsafe extern "C" fn get_ret(_: u64, out: *mut u64, _: u64, _: u64, _: u64) -> u64 {
     if let Some(s) = current().filter(|&s| (*s).returning) {
         out.write(arch::retval(&*(*s).regs));
         return 0;
     }
     -os::EOPNOTSUPP as u64
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_trap_get_retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+#[export_name = "bpftime_trap_get_retval"]
+unsafe extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     current()
         .filter(|&s| (*s).returning)
         .map_or(-os::EOPNOTSUPP as u64, |s| arch::retval(&*(*s).regs))
@@ -182,10 +179,10 @@ unsafe fn run(site: &Site, uc: &mut UContext, s: *mut State, ip: usize, returnin
         }
         e.active.fetch_add(1, SeqCst);
         if e.enabled.load(SeqCst) {
-            let rc = if e.kind == OVERRIDE {
-                bpftime_trap_invoke(e.callback, &regs, 0, Some(replace))
+            let rc = if e.kind >= OVERRIDE {
+                bpftime_trap_invoke(e.callback, &regs, 0, Some(replace), e.kind == REPLACE)
             } else {
-                bpftime_trap_invoke(e.callback, &regs, site.code.addr, None)
+                bpftime_trap_invoke(e.callback, &regs, site.code.addr, None, false)
             };
             if rc < 0 {
                 FAILURES.fetch_add(1, Relaxed);

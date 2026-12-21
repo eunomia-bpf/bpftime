@@ -2,29 +2,22 @@ get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRI
 get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
 set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
 set(raw_archive ${dir}/${triple}/release/libbpftime_agent.a)
-set(archive ${dir}/libbpftime_agent.a)
 set(obj ${dir}/agent.o)
 
 # Resolve compiler builtins within this archive before linking other Rust
 # backends. Keep only entry points needed by the final link.
-set(exports bpftime_agent_main bpftime_agent_control injected_with_frida)
-if(TARGET bpftime_inline_hook_attach_impl)
-  set(register bpftime_inline_hook_register)
-elseif(TARGET bpftime_frida_uprobe_attach_impl OR TARGET bpftime_trap_uprobe_attach_impl)
-  list(APPEND factories bpftime_uprobe_factory)
-endif()
+set(exports bpftime_agent_main bpftime_agent_control injected_with_frida
+    process_attach_callbacks_suppressed current_thread_attach_callbacks_suppressed
+    current_thread_attach_callback_depth current_thread_attach_event_generation
+    current_thread_attach_func_ip curr_thread_override_return_callback)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback)
-  if(bpftime_uprobe_factory IN_LIST factories)
-    list(APPEND exports __wrap_bpftime_file_id)
-  endif()
+  list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback
+       ${attach_exports})
 endif()
 if(BPFTIME_ENABLE_CUDA_ATTACH)
-  list(APPEND factories bpftime_cuda_factory)
   set(callback fatbin)
   list(APPEND exports __cudaRegisterFatBinary)
 elseif(BPFTIME_ENABLE_ROCM_ATTACH)
-  list(APPEND factories bpftime_rocm_factory)
   set(callback profiler)
   list(APPEND exports rocprofiler_configure)
 endif()
@@ -33,12 +26,12 @@ if(callback)
   set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/${callback}.rs")
   set(module "#[path = \"${source}\"] mod ${callback};")
 endif()
-list(JOIN factories "," factories)
+if(BPFTIME_LLVM_JIT)
+  set(logger bpftime_llvm_set_logger)
+endif()
 set(links ${dir}/links.rs)
 file(GENERATE OUTPUT ${links} CONTENT
-  "backends!(${register};${factories});
-#[cfg(target_os = \"linux\")]
-const PROBE_MEMORY: bool = $<IF:$<TARGET_EXISTS:bpftime_frida_uprobe_attach_impl>,true,false>;
+  "backends!(${attach_register};${attach_factory};${logger});
 ${module}
 ")
 
@@ -67,31 +60,23 @@ if(APPLE)
                -platform_version macos ${min_version} ${sdk_version}
                ${keep} -o ${obj} ${raw_archive})
 else()
-  foreach(symbol IN LISTS exports)
-    list(APPEND keep --keep-global-symbol=${symbol})
-  endforeach()
+  list(TRANSFORM exports PREPEND "--keep-global-symbol=" OUTPUT_VARIABLE keep)
   set(localize COMMAND ${CMAKE_LINKER} -r -u bpftime_agent_main -o ${obj} ${raw_archive}
                COMMAND ${CMAKE_OBJCOPY} ${keep} ${obj})
 endif()
 
-add_custom_command(OUTPUT ${archive}
+add_custom_command(OUTPUT ${obj}
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-          BPFTIME_LINKS=${links} ${CARGO_EXECUTABLE} build --release --offline --features linked ${cargo_args} --target-dir ${dir}
+          BPFTIME_LINKS=${links} ${CARGO_EXECUTABLE} build --release --locked --offline --features linked ${cargo_args} --target-dir ${dir}
   ${localize}
-  COMMAND ${CMAKE_AR} rcs ${archive} ${obj}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS ${links} ${source} Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs src/linux.rs
+  DEPENDS ${links} ${source} Cargo.lock Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs
+          ${attach_base_sources}
   VERBATIM)
-add_library(bpftime-agent SHARED ${archive})
-target_link_options(bpftime-agent PRIVATE "LINKER:-u,$<$<PLATFORM_ID:Darwin>:_>bpftime_agent_main")
-target_link_libraries(bpftime-agent PRIVATE ${archive})
-
+add_library(bpftime-agent SHARED ${obj})
 set_target_properties(bpftime-agent PROPERTIES LINKER_LANGUAGE CXX LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 
 if(UNIX AND NOT APPLE)
-  if("__wrap_bpftime_file_id" IN_LIST exports)
-    target_link_options(bpftime-agent PRIVATE LINKER:--wrap=bpftime_file_id)
-  endif()
   if(NOT BPFTIME_ENABLE_CUDA_ATTACH AND NOT BPFTIME_ENABLE_ROCM_ATTACH)
     target_link_options(bpftime-agent PRIVATE LINKER:--gc-sections)
     # Keep the local factory even when its only call is inlined into ebpf_create.
@@ -100,11 +85,6 @@ if(UNIX AND NOT APPLE)
     endif()
   endif()
   target_link_options(bpftime-agent PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
-endif()
-
-if(${TEST_LCOV})
-  target_compile_options(bpftime-agent PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
-  target_link_options(bpftime-agent PRIVATE -fprofile-arcs)
 endif()
 
 if(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -116,10 +96,7 @@ elseif(BPFTIME_ENABLE_ROCM_ATTACH)
   target_link_options(bpftime-agent PRIVATE -Wl,-z,defs -Wl,-z,start-stop-visibility=hidden)
 endif()
 
-target_link_libraries(bpftime-agent PRIVATE runtime ${CMAKE_DL_LIBS} m
-  bpftime_attach_factories
-  $<TARGET_NAME_IF_EXISTS:bpftime_inline_hook_attach_impl>
-  $<TARGET_NAME_IF_EXISTS:bpftime_trap_uprobe_attach_impl>)
+target_link_libraries(bpftime-agent PRIVATE bpftime_base_attach_impl ${attach_backends} ${CMAKE_DL_LIBS} m)
 if(APPLE)
   target_link_options(bpftime-agent PRIVATE -Wl,-export_dynamic)
 else()

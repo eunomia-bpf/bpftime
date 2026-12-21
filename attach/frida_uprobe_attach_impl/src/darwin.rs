@@ -145,3 +145,12 @@ unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: u
 unsafe extern "C" fn is_module_mapped(name: Str) -> bool {
     empty_name(name) || (0.._dyld_image_count()).any(|i| same_file(name, _dyld_get_image_name(i)))
 }
+
+type Addr = Ptr;
+fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
+    None
+}
+fn bpftime_uprobe_path(p: Str, _: *mut [u8; 4096]) -> Str {
+    p
+}
+include!("../../src/uprobe.rs");

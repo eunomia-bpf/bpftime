@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
 // accesses so the first callback never needs a dynamic TLS allocation.
+#[macro_export]
 macro_rules! tls {
     ($name:literal, $ty:ty) => {{
         let ptr: *mut $ty;
@@ -11,6 +12,8 @@ macro_rules! tls {
         core::arch::asm!(concat!("adrp {p}, :gottprel:",$name),
             concat!("ldr {p}, [{p}, #:gottprel_lo12:",$name,"]"),
             "mrs {t}, tpidr_el0", "add {p}, {p}, {t}", p=out(reg) ptr, t=out(reg) _, options(nostack,readonly));
+        #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+        core::arch::asm!(concat!("la.tls.ie {0}, ", $name), "add {0}, {0}, tp",out(reg) ptr,options(nostack,readonly));
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         core::arch::asm!(concat!("mov rdi, [rip + _", $name, "@TLVP]"), "call [rdi]",
             lateout("rax") ptr, clobber_abi("C"));
@@ -26,4 +29,22 @@ macro_rules! tls {
 struct Override {
     set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
     data: *mut core::ffi::c_void,
+}
+
+unsafe fn suppressed() -> bool {
+    extern "C" { static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool; }
+    *tls!("current_thread_attach_callback_depth", u32) != 0
+        || process_attach_callbacks_suppressed.load(core::sync::atomic::Ordering::Acquire)
+        || *tls!("current_thread_attach_callbacks_suppressed", bool)
+}
+#[allow(dead_code)]
+unsafe extern "C" fn enter() -> bool {
+    if suppressed() {
+        return false;
+    }
+    let depth = tls!("current_thread_attach_callback_depth", u32);
+    *depth = 1;
+    let generation = tls!("current_thread_attach_event_generation", u64);
+    *generation = (*generation).wrapping_add(1);
+    true
 }
