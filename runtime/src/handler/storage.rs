@@ -536,6 +536,8 @@ pub(crate) unsafe fn ring_view(fd: i32) -> RingView {
         lock: m.locks().as_ptr(),
     }
 }
+/// # Safety
+/// Keep the segment live and pass a valid terminated name and map geometry.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 {
     return_if!(name_bytes(name).len() >= 40, -sys::ENAMETOOLONG);
@@ -560,6 +562,8 @@ pub unsafe extern "C" fn bpftime_map_get_info(
     write_out(ty, h.ty);
     0
 }
+/// # Safety
+/// Keep the map alive for the duration of the query.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 {
     map(fd).map_or(0, |m| {

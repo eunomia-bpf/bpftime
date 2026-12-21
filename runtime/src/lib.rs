@@ -16,7 +16,7 @@
 #![no_std]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
-#[cfg(not(test))]
+#[cfg(all(not(test), not(hosted)))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
@@ -75,3 +75,16 @@ pub(crate) mod map;
 pub(crate) mod prog;
 pub(crate) mod shm;
 mod sys;
+
+// A standalone consumer supplies its own panic and exception personality.
+#[cfg(hosted)]
+pub use ffi::{
+    bpftime_add_software_perf_event, bpftime_close, bpftime_destroy_global_shm,
+    bpftime_get_software_perf_event_raw_buffer, bpftime_global_shm_is_initialized,
+    bpftime_initialize_global_shm, bpftime_map_delete_elem, bpftime_map_get_next_key,
+    bpftime_map_lookup_elem, bpftime_map_update_elem, bpftime_map_value_size_from_syscall,
+    bpftime_maps_create, bpftime_next_live, bpftime_perf_event_disable, bpftime_perf_event_drain,
+    bpftime_perf_event_enable, bpftime_poll_from_ringbuf, bpftime_possible_cpus,
+    bpftime_progs_create, bpftime_remove_global_shm, bpftime_rs_attach_link,
+    bpftime_tracepoint_create, bpftime_uprobe_create, MapAttr,
+};

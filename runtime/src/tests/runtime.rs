@@ -137,6 +137,36 @@ fn blocking_timeout_and_reacquire() {
 }
 
 #[test]
+fn drain_wrapped_perf_record() {
+    let mut ring = [0u8; 64];
+    let mut out = [0u8; 64];
+    let (mut head, mut tail, mut len) = (61u64, 61u64, 0usize);
+    let data = [1, 2, 3];
+    unsafe {
+        let hp = &raw mut head;
+        let tp = &raw mut tail;
+        let base = ring.as_mut_ptr();
+        let dst = out.as_mut_ptr();
+        let drain = move |cap, n: &mut usize| drain_record(base, 64, hp, tp, dst, cap, n);
+        assert_eq!(drain(64, &mut len), 0);
+        assert_eq!(
+            perf_append(hp, tp, base, 64, perf::sample, data.as_ptr(), 3),
+            0
+        );
+        assert_eq!(drain(8, &mut len), -28);
+        assert_eq!((len, tail), (16, 61));
+        assert_eq!(drain(64, &mut len), 1);
+        assert_eq!(&out[8..12], &4u32.to_ne_bytes());
+        assert_eq!(&out[12..15], &data);
+        assert_eq!(drain(64, &mut len), 0);
+        *hp = tail + 65;
+        assert_eq!(drain(64, &mut len), -5);
+        assert_eq!(head, tail);
+        assert_eq!(bpftime_perf_event_drain(-1, null_mut(), 1, &mut len), -22);
+    }
+}
+
+#[test]
 fn perf_event_admission() {
     let mut enabled = false;
     let set = perf_set_enabled;

@@ -141,7 +141,29 @@ mod storage;
 mod table;
 pub(crate) use async_ring::*;
 pub(crate) use storage::*;
+#[cfg(hosted)]
+pub use storage::{
+    bpftime_map_get_next_key, bpftime_map_value_size_from_syscall, bpftime_maps_create,
+};
 pub(crate) use table::*;
+#[cfg(hosted)]
+pub use table::{
+    bpftime_close, bpftime_get_software_perf_event_raw_buffer, bpftime_next_live, MapAttr,
+};
+
+#[cfg(hosted)]
+impl MapAttr {
+    pub fn new(ty: i32, key_size: u32, value_size: u32, max_ents: u32, flags: u64) -> Self {
+        Self {
+            ty,
+            key_size,
+            value_size,
+            max_ents,
+            flags,
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+}
 unsafe fn map_cpu(p: &MapPlan, data: *mut u8, key: *const u8, cpu: u32) -> *mut u8 {
     return_if!(cpu >= p.ncpu, null_mut());
     match p.backend {
@@ -1717,6 +1739,103 @@ unsafe fn perf_ring_output(
         || perf_append(head, tail, base, capacity, perf::sample, buf, size),
     )
 }
+
+// The single consumer owns tail. Only copy records covered by a published head.
+unsafe fn drain_record(
+    base: *const u8,
+    capacity: usize,
+    head: *const u64,
+    tail: *mut u64,
+    dst: *mut u8,
+    cap: usize,
+    len: &mut usize,
+) -> i32 {
+    let Some(ring) = Ring::new(base, tail, head, capacity) else {
+        return -EINVAL as i32;
+    };
+    let t = load64(tail);
+    let h = load64(head);
+    let available = h.wrapping_sub(t);
+    let corrupt = || {
+        store64(tail, h);
+        -5 // EIO
+    };
+    if h < t || available > capacity as u64 {
+        return corrupt();
+    }
+    let header_size = core::mem::size_of::<perf::PerfHeader>();
+    if available < header_size as u64 {
+        return 0;
+    }
+    let (offset, remaining) = ring.span(t);
+    let read = |out: *mut u8, n: usize| {
+        let first = remaining.min(n);
+        copy_nonoverlapping(base.add(offset), out, first);
+        if first < n {
+            copy_nonoverlapping(base, out.add(first), n - first)
+        }
+    };
+    let mut header = core::mem::MaybeUninit::<perf::PerfHeader>::uninit();
+    read(header.as_mut_ptr().cast(), header_size);
+    let size = header.assume_init().size as usize;
+    if size < header_size || size > capacity {
+        return corrupt();
+    }
+    if size as u64 > available {
+        return 0;
+    }
+    *len = size;
+    if size > cap {
+        return -sys::ENOSPC as i32;
+    }
+    read(dst, size);
+    store64(tail, t + size as u64);
+    1
+}
+
+/// Drain one software event into disjoint caller storage. Serialize consumers
+/// with close. ENOSPC reports the required length without consuming the record.
+/// # Safety
+/// Keep the ring live and exclusively consumed. Supply a writable length and cap bytes of output.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_perf_event_drain(
+    fd: i32,
+    dst: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    let Some(len) = len.as_mut() else {
+        return -EINVAL as i32;
+    };
+    *len = 0;
+    let p = bpftime_perf_data(fd);
+    if p.is_null() || (dst.is_null() && cap != 0) {
+        return -EINVAL as i32;
+    }
+    if sys::atom8((&raw const (*p).ready).cast()).load(Acquire) == 0 {
+        return 0;
+    }
+    let page = (*p).pagesize;
+    let bytes = (*p).mapping.len;
+    let base = segment::base().wrapping_add((*p).mapping.offset);
+    if page < 1040
+        || bytes <= page
+        || !(base as usize).is_multiple_of(8)
+        || !segment::bounds(base as u64, bytes as u64)
+    {
+        return -EINVAL as i32;
+    }
+    drain_record(
+        base.add(page),
+        bytes - page,
+        base.add(1024).cast(),
+        base.add(1032).cast(),
+        dst,
+        cap,
+        len,
+    )
+}
+
 // The caller supplies capacity initialized, lock-free atomic int32 slots.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_pid_update(
@@ -1958,6 +2077,9 @@ pub unsafe extern "C" fn bpftime_rs_shm_status(name: Name) -> i32 {
 }
 export!(unsafe fn bpftime_rs_shm_exists(name: Name) -> bool => bpftime_rs_shm_status(name) == 0);
 export!(fn bpftime_global_shm_is_initialized() -> bool => session::INITIALIZED.load(Acquire));
+
+/// # Safety
+/// Serialize initialization with environment changes and all other segment access.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_initialize_global_shm(mode: i32) {
     let _ = initialize_global_shm(mode);
@@ -1975,6 +2097,8 @@ unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     }
     result
 }
+/// # Safety
+/// Finish all access to the segment before detaching it.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_destroy_global_shm() {
     detach_global_shm();
@@ -1988,6 +2112,8 @@ unsafe fn detach_global_shm() -> bool {
     }
     true
 }
+/// # Safety
+/// Own the named segment and serialize removal with initialization.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_remove_global_shm() {
     bpftime_rs_shm_remove(shm_name());
@@ -2109,6 +2235,8 @@ pub unsafe extern "C" fn bpftime_link_create(fd: i32, args: *mut c_void) -> i32 
     }
     .install(fd)
 }
+/// # Safety
+/// Keep both parents live and pass null or a readable cookie.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_attach_link(
     fd: i32,
@@ -2197,6 +2325,9 @@ export!(unsafe fn bpftime_add_ureplace_or_override(fd: i32, pid: i32, name: Name
     offset: u64, replace: bool) -> i32 =>
     bpftime_rs_probe(null_mut(), fd, pid, name, offset, 1008 + replace as i32, 0));
 export!(unsafe fn bpftime_add_custom_perf_event(ty: i32, name: Name) -> i32 => event(-1, (ty, 0), name, 0, 0, true));
+
+/// # Safety
+/// Keep the segment live and pass a terminated module name.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rocm_attach_create(fd: i32, name: Name, ret: bool) -> i32 {
     let mut buf = [0u8; 2048];

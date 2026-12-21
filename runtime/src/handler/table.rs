@@ -287,6 +287,8 @@ unsafe fn clear(fd: i32, cascade: bool) {
         }
     }
 }
+/// # Safety
+/// Own the live slot and exclude concurrent use of it and its dependent links.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_close(fd: i32) {
     if hm::claim_live(table(), fd) {
@@ -473,6 +475,8 @@ pub unsafe extern "C" fn bpftime_configure_software_perf_event(
     (*p).target_pid = pid;
     set_enabled(fd, on)
 }
+/// # Safety
+/// Keep the event live while using the mapping and supply a writable error slot or null.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_get_software_perf_event_raw_buffer(
     fd: i32,
