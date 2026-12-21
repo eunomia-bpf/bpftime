@@ -8,11 +8,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
-inline-hook = []
-uprobe = []
-gum = ["uprobe"]
-cuda = []
-rocm = []
+linked = []
 
 [profile.release]
 panic = "abort"
