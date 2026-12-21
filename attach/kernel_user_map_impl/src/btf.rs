@@ -89,7 +89,7 @@ impl Btf {
 }
 
 pub(super) unsafe extern "C" fn layout(
-    size: *mut usize,
+    stack: *mut i64,
     tp: *mut i64,
     pid: *mut i64,
     tgid: *mut i64,
@@ -114,14 +114,11 @@ pub(super) unsafe extern "C" fn layout(
         }
         found = true;
         let id = id as i32;
-        let n = btf__resolve_size(b.0, id);
-        if n >= size_of::<Ptr>() as i64 {
-            *size = n as usize;
-        }
-        for (name, out) in [(c"pid", pid), (c"tgid", tgid)] {
+        let size = btf__resolve_size(b.0, id);
+        for (name, out, width) in [(c"pid", pid, 4), (c"tgid", tgid, 4), (c"stack", stack, 8)] {
             *out = b
                 .member(id, name)
-                .filter(|&(off, ty)| off as usize + 4 <= *size && btf__resolve_size(b.0, ty) == 4)
+                .filter(|&(off, ty)| off + width <= size && btf__resolve_size(b.0, ty) == width)
                 .map_or(-1, |(off, _)| off);
         }
         *tp = path

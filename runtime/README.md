@@ -148,6 +148,21 @@ bytes in `data`, without an implied terminator. Consumers can finish I/O
 after the call returns. A null buffer, zero capacity or an unbound ring
 returns zero. Quiesce producers before unmapping the global segment.
 
+## Synthetic kernel reads
+
+On Linux x86-64 and AArch64, BPF helper 35 returns an opaque address for
+the current thread's 64 KiB task. Use probe reads for that address. Helper
+158 and the native `bpftime_get_current_task` entry return the same storage
+as a mapped pointer for direct loads. Both return zero on pool exhaustion.
+
+The task's stack field points at a separate zero-filled 64 KiB window.
+Registration resolves the field from kernel type information when available,
+with byte 4096 as the fallback. The synthetic `x86_fsbase_write_task` and
+`tls_set` symbols expose 128-byte instruction windows using the effective
+thread-pointer offset. Reads may start inside a window. A binary read that
+crosses its end returns `-EFAULT`. String reads stop at NUL or truncate to
+the buffer size and clear the output on a source fault.
+
 ## `LD_PRELOAD` host-process redlines
 
 - **Fork and reentrancy:** admit unrelated processes before initialization

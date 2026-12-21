@@ -25,6 +25,8 @@ pub unsafe fn tp() -> u64 {
 // Keep the 64 KiB task out of initial-exec TLS. The key only returns a
 // claimed slot on thread exit. Exhaustion is a helper miss, never a wait.
 pub const SIZE: usize = 65536;
+pub const TASK: usize = 0xffff_c0de_0000_0000;
+pub const STACK: usize = TASK + SIZE;
 const SLOTS: usize = 32;
 #[repr(align(64))]
 struct Pool([[u8; SIZE]; SLOTS]);
@@ -85,27 +87,48 @@ unsafe fn claim() -> *mut u8 {
 }
 // Resolve optional BTF at registration, never inside the task helper.
 // Unregistered and racing callers see the conservative layout.
+// Four 16-bit offsets. The stack field reserves 0 and 1 for cold/busy.
+const DEFAULT_STACK_OFFSET: usize = 4096;
 static LAYOUT: AtomicU64 = AtomicU64::new(0);
 pub fn prepare() {
     if SUPPORTED && LAYOUT.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
-        let (mut size, mut tp, mut pid, mut tgid) = (SIZE, -1, -1, -1);
+        let (mut stack, mut tp, mut pid, mut tgid) = (-1, -1, -1, -1);
         unsafe {
-            crate::ffi::kernel_layout(&mut size, &mut tp, &mut pid, &mut tgid);
+            crate::ffi::kernel_layout(&mut stack, &mut tp, &mut pid, &mut tgid);
         }
         let field = |v: i64| u16::try_from(v).map_or(0, |n| n.saturating_add(1) as u64);
+        let stack = if (0..=SIZE as i64 - 8).contains(&stack) {
+            stack as u64
+        } else {
+            DEFAULT_STACK_OFFSET as u64
+        };
         LAYOUT.store(
-            (field(tgid) << 48) | (field(pid) << 32) | (field(tp) << 16) | 2,
+            (field(tgid) << 48) | (field(pid) << 32) | (field(tp) << 16) | (stack + 2),
             Release,
         );
     }
 }
-pub fn offset() -> i64 {
-    match (LAYOUT.load(Acquire) >> 16) & 65535 {
+fn stack_offset(layout: u64) -> usize {
+    ((layout & 65535) as usize)
+        .checked_sub(2)
+        .unwrap_or(DEFAULT_STACK_OFFSET)
+}
+fn offset(layout: u64) -> i64 {
+    let cfg = unsafe { &*agent_config() };
+    match (layout >> 16) & 65535 {
         _ if !SUPPORTED => -1,
+        _ if cfg.has_system_analysis_tpbase_offset
+            && cfg.system_analysis_tpbase_offset <= SIZE as u64 - 8 =>
+        {
+            cfg.system_analysis_tpbase_offset as i64
+        }
         0 if cfg!(target_arch = "x86_64") => 0x14d0,
         0 => 0x8c0,
         n => n as i64 - 1,
     }
+}
+pub fn tp_offset() -> i64 {
+    offset(LAYOUT.load(Acquire))
 }
 pub unsafe fn current() -> u64 {
     if !SUPPORTED {
@@ -120,15 +143,13 @@ pub unsafe fn current() -> u64 {
         (*t).task = p;
     }
     let p = (*t).task;
-    let cfg = &*agent_config();
-    let off = if cfg.has_system_analysis_tpbase_offset
-        && cfg.system_analysis_tpbase_offset <= SIZE as u64 - 8
-    {
-        cfg.system_analysis_tpbase_offset as usize
-    } else {
-        offset() as usize
-    };
-    let fields = LAYOUT.load(Acquire) >> 32;
+    let layout = LAYOUT.load(Acquire);
+    let off = offset(layout) as usize;
+    let stack = stack_offset(layout);
+    if stack.abs_diff(off) >= 8 {
+        p.add(stack).cast::<usize>().write_unaligned(STACK);
+    }
+    let fields = layout >> 32;
     if fields != 0 {
         let id = identity();
         for (pos, v) in [(fields & 65535, id), (fields >> 16, id >> 32)] {
