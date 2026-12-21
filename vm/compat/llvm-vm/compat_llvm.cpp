@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <spdlog/spdlog.h>
 
 using VM = bpftime::llvmbpf_vm;
 using resolver = uint64_t (*)(uint32_t);
@@ -78,4 +79,23 @@ extern "C" const llvm_ops *register_llvm_vm_factory()
 		},
 	};
 	return &ops;
+}
+
+// Standalone clients can reserve stdout for results and emitted IR.
+extern "C" void bpftime_llvm_silence_logs() noexcept
+{
+	spdlog::set_level(spdlog::level::off);
+}
+
+// Keep the optional and its vector inside the C++ ABI. The byte span is
+// valid only for the duration of the synchronous callback.
+extern "C" void bpftime_llvm_compile_aot(
+	VM *vm, bool print_ir, void (*emit)(void *, const uint8_t *, size_t),
+	void *ctx) noexcept
+{
+	if (vm && emit) {
+		auto object = vm->do_aot_compile(print_ir);
+		if (object && !object->empty())
+			emit(ctx, object->data(), object->size());
+	}
 }

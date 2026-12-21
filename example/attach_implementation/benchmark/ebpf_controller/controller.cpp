@@ -2,7 +2,7 @@
 #include "request_filter.h"
 #include "spdlog/spdlog.h"
 #include <bpftime_prog.hpp>
-#include <bpftime_object.hpp>
+#include <bpftime_object.h>
 #include <cstddef>
 #include <signal.h>
 #include <unistd.h>
@@ -34,8 +34,8 @@ int main(int argc, const char **argv)
 	SPDLOG_INFO("eBPF program at {}", ebpf_prog_path);
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(ebpf_prog_path), &bpftime_object_close);
-	auto prog = bpftime_object__next_program(obj.get(), nullptr);
-	if (!prog) {
+	auto prog = bpftime_object_program(obj.get(), nullptr);
+	if (!prog.insns) {
 		SPDLOG_ERROR("Failed to get program at {}", ebpf_prog_path);
 		return 1;
 	}
@@ -58,7 +58,7 @@ int main(int argc, const char **argv)
 		return 1;
 	}
 
-	auto insns = prog->get_insns();
+	std::vector<ebpf_inst> insns(prog.insns, prog.insns + prog.count);
 	for (auto &insn : insns) {
 		if (insn.code == 0x18 && insn.src_reg == 0) {
 			insn.src_reg = 1;

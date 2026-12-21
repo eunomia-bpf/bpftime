@@ -46,7 +46,7 @@ bpftime-aot build <EBPF_ELF> [-o OUTPUT_DIR] [-e]
 
 Options:
   -o, --output DIR    Output directory (default: current directory)
-  -e, --emit_llvm     Emit LLVM IR instead of native object code
+  -e, --emit_llvm     Print LLVM IR while compiling native objects
 ```
 
 **Example:**
@@ -217,7 +217,7 @@ bpftime-aot build uprobe.bpf.o -e
 bpftime-aot compile -e
 ```
 
-Output files will have `.ll` extension containing human-readable LLVM IR.
+The command writes IR to standard output and still creates the native `.o` files.
 
 ### Example Output
 
