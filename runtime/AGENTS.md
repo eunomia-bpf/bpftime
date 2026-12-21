@@ -56,4 +56,4 @@ Safety Redlines and Host-process safety invariants are binding here.
   untimed socket waits (`SO_SNDTIMEO`/`SO_RCVTIMEO` + `MSG_NOSIGNAL` required):
   use non-blocking acquisition and leave startup ordering to the CLI.
 
-- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `syscall-server/test/` still compiles and replays the harness entry point (`tools/fuzz/map_ops_fuzzer.cpp`) with fixed inputs in every normal test run.
+- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `syscall-server/test/` still compiles and replays the harness entry point (`tools/fuzz/map_ops_fuzzer.c`) with fixed inputs in every normal test run.

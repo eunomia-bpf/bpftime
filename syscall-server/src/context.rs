@@ -134,16 +134,7 @@ unsafe fn setup() -> bool {
         !getenv(c"BPFTIME_RUN_WITH_KERNEL".as_ptr()).is_null(),
         Relaxed,
     );
-    let target = getenv(c"BPFTIME_LOG_OUTPUT".as_ptr());
-    let target = if target.is_null() || *target == 0 {
-        concat!(env!("DEFAULT_LOGGER_OUTPUT_PATH"), "\0")
-            .as_ptr()
-            .cast()
-    } else {
-        target
-    };
-    let level = bpftime_log_level(CStr::from_ptr(target).to_bytes() == b"console");
-    log_output::bpftime_log_setup(target, level, false);
+    log_output::setup_from_env(false);
     fd::install();
     true
 }

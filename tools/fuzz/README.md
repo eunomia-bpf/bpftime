@@ -4,7 +4,7 @@ libFuzzer targets for the bpftime runtime.
 
 ## `bpftime_map_ops_fuzzer`
 
-`map_ops_fuzzer.cpp` creates a userspace map in a private shared-memory
+`map_ops_fuzzer.c` creates a userspace map in a private shared-memory
 segment and runs a sequence of operations on it through `bpf_map_handler`.
 That is the dispatch used by the BPF helpers (`from_syscall=false`) and by the
 intercepted `bpf()` syscall (`from_syscall=true`).

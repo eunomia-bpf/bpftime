@@ -10,7 +10,7 @@
 #include "syscall_context.hh"
 #include "syscall_server_utils.hh"
 #include "test_fixtures.hh"
-#include "../../tools/bpftimetool/log_output.hpp"
+#include "log_output.hpp"
 #include <cstddef>
 #include <cstring>
 #include <cerrno>

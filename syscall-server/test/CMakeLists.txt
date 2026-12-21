@@ -30,9 +30,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)
     if(NOT CMAKE_CROSSCOMPILING)
-        add_library(bpftime_map_replay STATIC ../../tools/fuzz/map_ops_fuzzer.cpp)
+        add_library(bpftime_map_replay STATIC ../../tools/fuzz/map_ops_fuzzer.c)
         target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_kernel_user_map_impl)
-        target_compile_features(bpftime_map_replay PRIVATE cxx_std_20)
         list(PREPEND runtime_test_command
             ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
             BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR})

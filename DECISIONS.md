@@ -186,7 +186,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   > 合并去重为单个 runtime/core_rs/ 静态库 以后 runtime 应该是纯 rust 实现。fuzz 也移动出来。不需要 core rs，runtime 就是一个 rust crate
 
-  - **Move, not rewrite**: `git mv runtime/fuzz tools/fuzz` relocates `CMakeLists.txt`, `README.md`, and `map_ops_fuzzer.cpp` with rename history; the harness source, sanitizer flags, and the `[fuzz]` replay test in `runtime/unit-test/` are unchanged. The unit-test source reference becomes `../../tools/fuzz/map_ops_fuzzer.cpp`.
+  - **Move, not rewrite**: The original move from `runtime/fuzz` to `tools/fuzz` preserved the harness, sanitizer flags and fixed-input replay. The replay now builds `../../tools/fuzz/map_ops_fuzzer.c` from `syscall-server/test/`.
   - **CMake boundary**: `tools/CMakeLists.txt` descends into `tools/fuzz/` only under `BPFTIME_ENABLE_FUZZING`; the root and `runtime/CMakeLists.txt` no longer reference a fuzz subdirectory. Because `BPFTIME_RUNTIME_INCLUDE` is scoped to `runtime/CMakeLists.txt`, the moved target includes `${CMAKE_SOURCE_DIR}/runtime/include` and `${CMAKE_SOURCE_DIR}/runtime/src` directly.
   - **Existing directory, no layout exception**: the harness moves into the existing `tools/` tree instead of creating a top-level `fuzz/` directory, staying within #1233; the top-level `README.md` is untouched. Builds without `BPFTIME_ENABLE_FUZZING` never configure the directory, so default build behavior is unchanged.
 

@@ -16,7 +16,7 @@ void bpftime_log_drain(bool = false) noexcept;
 }
 
 // Adapt the existing C++ logger's borrowed payload at the ABI boundary.
-inline void setup(const char *target, bool standalone = false) noexcept
+inline void setup(const char *target) noexcept
 {
 	if (!target || !*target)
 		target = DEFAULT_LOGGER_OUTPUT_PATH;
@@ -25,10 +25,6 @@ inline void setup(const char *target, bool standalone = false) noexcept
 			bpftime_log_message(msg.level, msg.payload.data(),
 					    msg.payload.size());
 		});
-	bpftime_log_setup(target, spdlog::get_level(), standalone);
-}
-inline void setup_cli() noexcept
-{
-	setup(getenv("BPFTIME_LOG_OUTPUT"), true);
+	bpftime_log_setup(target, spdlog::get_level(), false);
 }
 } // namespace bpftime::log_output
