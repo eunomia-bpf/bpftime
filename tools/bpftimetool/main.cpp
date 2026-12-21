@@ -242,34 +242,19 @@ int main(int argc, char *argv[])
 		if (!open_existing_global_shm()) {
 			return 1;
 		}
-		auto &runtime_config = bpftime_get_runtime_config();
-		bpf_attach_ctx ctx;
-		ctx.register_attach_impl(
-			{ bpftime::attach::ATTACH_CUDA_PROBE,
-			  bpftime::attach::ATTACH_CUDA_RETPROBE },
-			std::make_unique<attach::nv_attach_impl>(),
-			[](const std::string_view &sv, int &err) {
-				std::unique_ptr<
-					bpftime::attach::attach_private_data>
-					priv_data = std::make_unique<
-						bpftime::attach::
-							nv_attach_private_data>();
-				if (int e = priv_data->initialize_from_string(
-					    sv);
-				    e < 0) {
-					err = e;
-					return std::unique_ptr<
-						bpftime::attach::
-							attach_private_data>();
-				}
-				return priv_data;
-			});
-		ctx.init_attach_ctx_from_handlers(runtime_config);
-		if (auto found = ctx.get_attach_impl_by_attach_type(
-			    bpftime::attach::ATTACH_CUDA_PROBE);
-		    found) {
-			auto *impl = static_cast<
-				bpftime::attach::nv_attach_impl *>(*found);
+		std::unique_ptr<bpftime_attach_ctx,
+				decltype(&bpftime_ctx_destroy)>
+			ctx(bpftime_attach_ctx_create(), bpftime_ctx_destroy);
+		if (!ctx)
+			return 1;
+		auto *impl = static_cast<attach::nv_attach_impl *>(
+			attach::backend<attach::nv_attach_impl,
+					attach::nv_attach_private_data,
+					attach::ATTACH_CUDA_PROBE,
+					attach::ATTACH_CUDA_RETPROBE>(
+				ctx.get()));
+		if (impl && bpftime_attach_ctx_init_from_handlers(
+				    ctx.get(), nullptr) == 0) {
 			const int id = impl->find_attach_entry_by_program_name(
 				program_name.c_str());
 			if (id == -1) {
@@ -292,7 +277,7 @@ int main(int argc, char *argv[])
 			}
 			return 0;
 		}
-		SPDLOG_ERROR("nv_attach_impl not found!");
+		SPDLOG_ERROR("CUDA attach initialization failed");
 		return 1;
 	}
 #endif

@@ -173,10 +173,19 @@ jobs:
         run: |
           dnf install -y lcov openssl-devel curl
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test runtime and attach crates
+        with:
+          components: clippy, rustfmt
+      - name: Test and lint no_std crates
         run: |
-          cargo test --manifest-path runtime/Cargo.toml --offline
-          cargo test --manifest-path attach/Cargo.toml --offline
+          set -e
+          cargo fetch --locked --manifest-path attach/trap_uprobe_attach_impl/Cargo.toml
+          for crate in runtime agent attach attach/kernel_user_map_impl \
+              attach/perf_event_attach_impl attach/simple_attach_impl \
+              attach/trap_uprobe_attach_impl vm/vm-core; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --check
+            cargo test --offline --manifest-path "$crate/Cargo.toml"
+            cargo clippy --offline --release --manifest-path "$crate/Cargo.toml" -- -D warnings
+          done
 
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'

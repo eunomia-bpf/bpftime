@@ -45,20 +45,13 @@ add_library(
 set_source_files_properties(${NV_GPU_TUS} PROPERTIES COMPILE_OPTIONS
 	$<$<COMPILE_LANGUAGE:CXX>:-fexceptions>)
 
-# The moved GPU TUs include runtime map headers that now include the
-# build-generated bpftime_runtime_rs.h. attach/ is configured before runtime/,
-# so the runtime target is not available to link: add the generated include
-# directory and an explicit file dependency Ninja resolves to the cargo step.
-set(BPFTIME_RUNTIME_RS_HEADER
-    ${CMAKE_BINARY_DIR}/runtime/generated/bpftime_runtime_rs.h)
-set_source_files_properties(${NV_GPU_TUS} PROPERTIES OBJECT_DEPENDS
-			    ${BPFTIME_RUNTIME_RS_HEADER})
+# The base attach interface links runtime, which already depends on this
+# backend. Only the generated C declarations are needed to compile it.
 target_include_directories(bpftime_nv_attach_impl PRIVATE
-	${CMAKE_BINARY_DIR}/runtime/generated)
-
+    ${CMAKE_BINARY_DIR}/runtime/generated)
 add_dependencies(
     bpftime_nv_attach_impl
-    bpftime_base_attach_impl
+    bpftime_runtime_rs
     spdlog::spdlog
     FridaGum
     llvmbpf_vm
@@ -76,7 +69,7 @@ target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CM
 
 target_link_directories(bpftime_nv_attach_impl PUBLIC ${CUDA_LIBRARY_PATH} )
 
-target_link_libraries(bpftime_nv_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC llvmbpf_vm bpftime_vm_compat ptxpass_core)
+target_link_libraries(bpftime_nv_attach_impl PUBLIC spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC llvmbpf_vm bpftime_vm_compat ptxpass_core)
 
 # GPU map TUs include "linux/bpf.h" and <bpf/libbpf.h>; inside the runtime
 # target those resolved through its public libbpf include dirs and library.
@@ -87,6 +80,7 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 
 set_property(TARGET bpftime_nv_attach_impl PROPERTY CXX_STANDARD 20)
+target_compile_definitions(bpftime_nv_attach_impl PRIVATE BPFTIME_ENABLE_CUDA_ATTACH=1)
 
 # nv_attach_impl includes internal llvmbpf headers that include LLVM headers
 # (e.g. vm/llvm-jit/src/llvm_jit_context.hpp). Make sure LLVM include dirs are
@@ -115,7 +109,9 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptx_pass_config.h"
 # archive lands outside the window, and the strong GPU hook definitions that
 # override the runtime's weak symbols (bpf_attach_ctx_cuda.cpp, gpu_map_ops.cpp)
 # are dropped.
-target_link_options(bpftime_nv_attach_impl PUBLIC "SHELL:-Wl,--whole-archive $<TARGET_FILE:bpftime_nv_attach_impl> -Wl,--no-whole-archive")
+# The preload target already links this archive whole.
+target_link_options(bpftime_nv_attach_impl INTERFACE
+  "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,bpftime-agent>>:SHELL:-Wl,--whole-archive $<TARGET_FILE:bpftime_nv_attach_impl> -Wl,--no-whole-archive>")
 
 add_subdirectory(test)
 

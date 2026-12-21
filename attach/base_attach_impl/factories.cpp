@@ -29,8 +29,14 @@ extern "C" const auto bpftime_uprobe_factory =
 #ifdef __linux__
 extern "C" const auto bpftime_trace_factory =
 	backend<syscall_trace_attach_impl, syscall_trace_attach_private_data,
+#ifdef BPFTIME_ENABLE_CUDA_ATTACH
+		// The device backend owns kprobe and kretprobe (8 and 9).
+		// Publishing either twice rejects the entire second factory.
+		ATTACH_SYSCALL_TRACE>;
+#else
 		ATTACH_SYSCALL_TRACE, ATTACH_SYSCALL_KPROBE,
 		ATTACH_SYSCALL_KRETPROBE>;
+#endif
 
 extern "C" void bpftime_trace_publish(base_attach_impl *impl)
 {
