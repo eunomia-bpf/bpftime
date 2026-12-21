@@ -28,7 +28,7 @@ foreach(current ${ATTACH_EBPF_PROGRAMS})
     add_dependencies(bpftime_attach_ebpf_tests ${curr_target_name})
     string(TOUPPER ${current} current_name_upper)
     target_compile_definitions(bpftime_attach_ebpf_tests PRIVATE
-        EBPF_PROGRAM_PATH_${current_name_upper}=${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
+        EBPF_PROGRAM_PATH_${current_name_upper}="${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o")
 endforeach()
 
 target_link_libraries(bpftime_attach_ebpf_tests PRIVATE

@@ -36,7 +36,7 @@ extern "C" uint64_t __bpftime_attach_filter_with_ebpf__test_pass_param(
 	return 0;
 }
 
-static const char *ebpf_prog_path = TOSTRING(EBPF_PROGRAM_PATH_FILTER);
+static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_FILTER;
 
 TEST_CASE("Test attaching filter program with ebpf, and reverting")
 {

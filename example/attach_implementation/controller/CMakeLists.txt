@@ -8,7 +8,7 @@ add_ebpf_program_target(
     ${CMAKE_CURRENT_SOURCE_DIR}/request_filter.bpf.c
     ${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o
 )
-target_compile_definitions(attach_impl_example_controller PRIVATE EBPF_PROGRAM_PATH=${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o)
+target_compile_definitions(attach_impl_example_controller PRIVATE EBPF_PROGRAM_PATH="${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o")
 
 add_dependencies(attach_impl_example_controller runtime spdlog::spdlog bpftime-object attach_impl_example_ebpf_program)
 
