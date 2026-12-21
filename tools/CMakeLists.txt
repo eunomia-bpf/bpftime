@@ -1,15 +1,9 @@
+get_directory_property(tools_triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
+get_directory_property(tools_target DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
+
 # Standalone ELF object loader: a userspace libelf/libbpf consumer grouped
 # with its tooling consumers and kept outside the injected runtime tree.
 if(BPFTIME_BUILD_WITH_LIBBPF)
-  find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-  if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
-    set(tools_triple aarch64-unknown-linux-gnu)
-  elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
-    set(tools_triple riscv64gc-unknown-linux-gnu)
-  endif()
-  if(tools_triple)
-    set(tools_target --target ${tools_triple})
-  endif()
   add_subdirectory(object)
 endif()
 

@@ -19,7 +19,7 @@ endfunction()
 
 set(features $<$<BOOL:${BPFTIME_BUILD_WITH_LIBBPF}>:libbpf> $<$<BOOL:${ENABLE_EBPF_VERIFIER}>:verifier>)
 build_archive(bpftime_tool_rs cli ${features} $<$<BOOL:${BPFTIME_ENABLE_CUDA_ATTACH}>:cuda> $<$<BOOL:${BPFTIME_ENABLE_ROCM_ATTACH}>:rocm>)
-add_executable(bpftimetool ../cli/log_output.cpp)
+add_executable(bpftimetool log_output.cpp)
 target_link_libraries(bpftimetool PRIVATE bpftime_tool_rs syscall_rs runtime spdlog::spdlog)
 if(BPFTIME_ENABLE_CUDA_ATTACH)
   target_link_libraries(bpftimetool PRIVATE bpftime_nv_attach_impl)
