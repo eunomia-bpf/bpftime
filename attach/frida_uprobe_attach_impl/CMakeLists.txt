@@ -1,13 +1,8 @@
-include(../uprobe.cmake)
-add_custom_command(OUTPUT ${dir}/frida.o
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-          ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}/frida
-  COMMAND ${CMAKE_C_COMPILER} -r -nostdlib $<$<PLATFORM_ID:Darwin>:-Wl,-keep_private_externs> -Wl,-u,$<$<PLATFORM_ID:Darwin>:_>frida_attach
-          -o ${dir}/frida.o ${dir}/frida/${triple}/release/libbpftime_frida.a
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS Cargo.toml Cargo.lock src/lib.rs src/entry.rs src/darwin.rs ../src/callback.rs ../src/uprobe.rs ../src/helpers.rs ../src/ops.rs)
-add_library(bpftime_frida_uprobe_attach_impl STATIC ${uprobe_sources} ${dir}/frida.o)
+if(NOT APPLE)
+  uprobe_resolver()
+endif()
+attach_object(frida frida_attach . ${ops_sources} ../common/callback.rs ../common/uprobe.rs)
+add_library(bpftime_frida_uprobe_attach_impl STATIC ${uprobe_sources} ${obj})
 set_property(TARGET bpftime_frida_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
 add_dependencies(bpftime_frida_uprobe_attach_impl FridaGum)
 

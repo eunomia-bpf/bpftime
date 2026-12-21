@@ -12,7 +12,7 @@ The syscall trace attach implementation allows intercepting and monitoring syste
 
 ## Core Components
 
-The `#![no_std]` Rust code in `attach/src/syscall_table.rs` resolves probe
+The `#![no_std]` Rust code in `src/syscall_table.rs` resolves probe
 names and tracepoint IDs using the generated syscall list, tracefs and the
 shared rootless ID convention. `syscall_trace.rs` owns callback selection,
 register contexts and return overrides. `syscall_ffi.rs` connects it to the

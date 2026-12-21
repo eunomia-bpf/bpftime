@@ -1,12 +1,12 @@
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
-set(release "${dir}/${tools_triple}/release")
+set(release "${dir}/${rust_triple}/release")
 function(cli_build output action)
   add_custom_command(OUTPUT "${output}"
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${env}
-      "${CARGO_EXECUTABLE}" ${action} --release --locked --offline
-      ${tools_target} --target-dir "${dir}" ${ARGN}
+      "${CARGO_EXECUTABLE}" ${action} ${cargo_options} --release
+      --target-dir "${dir}" ${ARGN}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS Cargo.toml Cargo.lock ${inputs} VERBATIM)
+    DEPENDS Cargo.toml ${rust_workspace} ${inputs} VERBATIM)
 endfunction()
 set(cli bpftime-cli-cpp)
 if(BPFTIME_ENABLE_ROCM_ATTACH)
@@ -26,7 +26,7 @@ endif()
 set(archive "${release}/libbpftime.a")
 file(GLOB_RECURSE inputs CONFIGURE_DEPENDS src/*.rs)
 list(APPEND inputs ${bootstrap})
-cli_build("${archive}" rustc -- ${cfg})
+cli_build("${archive}" rustc -p bpftime -- ${cfg})
 set_source_files_properties("${archive}" PROPERTIES EXTERNAL_OBJECT TRUE)
 add_executable(${cli} "${archive}")
 set_target_properties(${cli} PROPERTIES OUTPUT_NAME bpftime LINKER_LANGUAGE CXX)

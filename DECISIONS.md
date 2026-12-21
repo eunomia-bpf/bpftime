@@ -22,6 +22,12 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Remove `runtime/include/robust_shm_mutex.hpp`. Native callers use the generated `bpftime_shm_lock_*` C ABI directly. This supersedes the C++ header path in #1274 and the RAII facade in #1589.
   - The #1274 cross-process lock approval gate moves to `runtime/src/shm/lock.rs` (acquisition policy) and `runtime/src/sys/lock.rs` (primitives and owner recovery). Changes to either file require explicit maintainer approval before implementation or merge. Retry bounds, timeout and recovery behavior stay unchanged.
 
+- **2026-12-21: share one root workspace and lockfile** ([#1611](https://github.com/eunomia-bpf/bpftime/issues/1611)).
+
+  > Add a root `Cargo.toml` `[workspace]` listing all Rust crates in the repository, sharing **one** `Cargo.lock` and **one** unified `[profile.release]` / `[profile.dev]` (`panic = "abort"`, consistent LTO and codegen-units). Remove duplicate per-crate `Cargo.lock` files and profile blocks.
+
+  - **Exception to the 2026-12-15 top-level file rule** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)): the shared workspace requires `Cargo.toml` and `Cargo.lock` at the repository root. The exception covers only these two files. The rule still applies to every other top-level addition and to the root README.
+
 - **2026-12-21: serialize map-in-map descriptor ownership in #1639**
 
   > same statically initialized blocking Linux futex mutex (`AtomicU32::new(0)` + `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`, reusing the helper in `syscall-server/src/`!)

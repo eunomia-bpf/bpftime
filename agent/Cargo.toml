@@ -1,8 +1,8 @@
 [package]
 name = "bpftime_agent"
-version = "0.1.0"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [lib]
 crate-type = ["staticlib"]
@@ -12,11 +12,3 @@ bpftime_attach_base = { path = "../attach/base_attach_impl" }
 
 [features]
 linked = []
-
-[profile.release]
-panic = "abort"
-lto = true
-codegen-units = 1
-
-[profile.dev]
-panic = "abort"

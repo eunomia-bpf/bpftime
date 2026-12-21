@@ -68,7 +68,3 @@ target
 
 # Runtime BPF build output
 /runtime/test/bpf/.output/
-
-# Rust build artifacts
-/vm/vm-core/Cargo.lock
-/runtime/target/

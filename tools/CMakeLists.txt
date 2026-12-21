@@ -1,6 +1,3 @@
-get_directory_property(tools_triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
-get_directory_property(tools_target DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
-
 # Standalone ELF object loader: a userspace libelf/libbpf consumer grouped
 # with its tooling consumers and kept outside the injected runtime tree.
 if(BPFTIME_BUILD_WITH_LIBBPF)

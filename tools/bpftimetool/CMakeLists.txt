@@ -1,15 +1,12 @@
-get_directory_property(triple DIRECTORY ${PROJECT_SOURCE_DIR}/runtime DEFINITION RUST_RS_TARGET_TRIPLE)
-get_directory_property(target_flag DIRECTORY ${PROJECT_SOURCE_DIR}/runtime DEFINITION RUST_RS_TARGET_FLAG)
 file(GLOB sources CONFIGURE_DEPENDS src/*.rs)
 function(build_archive name)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/${name})
-  set(archive ${dir}/${triple}/release/libbpftimetool.a)
+  set(archive ${dir}/${rust_triple}/release/libbpftimetool.a)
   add_custom_command(OUTPUT ${archive}
-    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO_EXECUTABLE} build
-      --release --locked --offline --no-default-features ${target_flag}
-      --features "$<JOIN:${ARGN},,>" --target-dir ${dir}
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_build} bpftimetool
+      --no-default-features --features "$<JOIN:${ARGN},,>" --target-dir ${dir}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS Cargo.toml Cargo.lock ${sources} build.rs ../../runtime/src/ffi.rs ../../runtime/src/handler/table.rs
+    DEPENDS Cargo.toml ${rust_workspace} ${sources} build.rs ../../runtime/src/ffi.rs ../../runtime/src/handler/table.rs
     VERBATIM)
   add_custom_target(${name}_build DEPENDS ${archive})
   add_library(${name} STATIC IMPORTED GLOBAL)

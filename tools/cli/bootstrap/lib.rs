@@ -16,6 +16,7 @@ extern "C" {
     fn dprintf(fd: i32, format: Text, ...) -> i32;
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {

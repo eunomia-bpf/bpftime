@@ -1,18 +1,11 @@
 [package]
 name = "bpftime_syscall_server_rs"
 version = "0.2.0"
-edition = "2021"
-publish = false
+edition.workspace = true
+publish.workspace = true
 
 [lib]
 crate-type = ["staticlib"]
-
-[profile.release]
-panic = "abort"
-lto = true
-
-[profile.dev]
-panic = "abort"
 
 [features]
 default = ["preload"]

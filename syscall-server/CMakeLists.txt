@@ -5,8 +5,6 @@ project(
 )
 
 get_directory_property(runtime_archive DIRECTORY ../runtime DEFINITION RUST_RS_ARCHIVE)
-get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
-get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS src/*.rs)
 # Accept the cache variable and the quoted C++ definition used by existing builds.
 set(default_log "${DEFAULT_LOGGER_OUTPUT_PATH}")
@@ -23,24 +21,24 @@ endif()
 # libc startup. The failure suite links the notifier without the interposer.
 function(syscall_archive target)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/${target})
-  set(archive ${dir}/${triple}/release/libbpftime_syscall_server_rs.a)
+  set(archive ${dir}/${rust_triple}/release/libbpftime_syscall_server_rs.a)
   add_custom_command(OUTPUT ${archive}
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
             "DEFAULT_LOGGER_OUTPUT_PATH=${default_log}"
             CARGO_TARGET_DIR=${dir} CC=${CMAKE_C_COMPILER}
-            ${CARGO_EXECUTABLE} build --release --locked --offline ${cargo_args} ${ARGN}
+            ${cargo_build} bpftime_syscall_server_rs ${ARGN}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS ../runtime/src/ffi.rs ../runtime/src/handler/table.rs Cargo.toml Cargo.lock build.rs ${sources} ../cmake/generate_syscall_id_table.sh
+    DEPENDS ../runtime/src/ffi.rs ../runtime/src/handler/table.rs Cargo.toml ${rust_workspace} build.rs ${sources} ../cmake/generate_syscall_id_table.sh
     VERBATIM)
   add_custom_target(bpftime_${target} DEPENDS ${archive})
   add_library(${target} STATIC IMPORTED GLOBAL)
   set_property(TARGET ${target} PROPERTY IMPORTED_LOCATION ${archive})
   add_dependencies(${target} bpftime_${target})
 endfunction()
-syscall_archive(syscall_rs --no-default-features)
 if(BPFTIME_LLVM_JIT)
   list(APPEND features --features llvm)
 endif()
+syscall_archive(syscall_rs --no-default-features ${features})
 if(ENABLE_EBPF_VERIFIER)
   list(APPEND features --features verifier)
 endif()

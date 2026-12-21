@@ -25,8 +25,7 @@ add_executable(bpftime_attach_ops_test test_attach_ops.c)
 target_link_libraries(bpftime_attach_ops_test PRIVATE runtime)
 add_test(NAME bpftime_attach_ops_test COMMAND bpftime_attach_ops_test)
 
-set(runtime_test_command ${CARGO_EXECUTABLE} test --locked --offline
-    --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR})
+set(runtime_test_command ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_runtime --target-dir ${RUST_RS_TARGET_DIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)

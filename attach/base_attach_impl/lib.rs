@@ -2,9 +2,8 @@
 #![no_std]
 type Ptr = *mut core::ffi::c_void;
 #[cfg(target_os = "linux")]
-#[path = "../src/sys.rs"]
-pub mod linux;
-include!("../src/callback.rs");
+pub use bpftime_attach_common::linux;
+include!("../common/callback.rs");
 // Native clients can supply the inline storage from attach_callback.h.
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(

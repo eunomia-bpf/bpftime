@@ -15,6 +15,8 @@ The attach system in bpftime provides a modular framework for attaching eBPF pro
 
 ```
 attach/
+├── common/                    # Shared ABI, raw Linux calls, maps and ELF lookup
+├── uprobe/                    # Linux loader resolution for Frida and Trap
 ├── base_attach_impl/           # Base interface and common functionality
 ├── frida_uprobe_attach_impl/   # Function instrumentation using Frida
 ├── inline_hook_attach_impl/    # Linux inline probes using the native callback ABI
@@ -25,6 +27,11 @@ attach/
 ├── simple_attach_impl/         # Simplified attach wrapper
 └── text_segment_transformer/   # Frida/libc binary rewriting only (no seccomp)
 ```
+
+The root Rust workspace owns the release profile and lockfile. Each backend
+builds independently. The selected probe supplies the registration entry
+point at link time. Inline hooks use the maps scanner directly and do not
+link the loader resolver.
 
 The two syscall interception mechanisms are intentionally separate and
 mutually exclusive (selected at runtime):

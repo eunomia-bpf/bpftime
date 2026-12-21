@@ -1,7 +1,5 @@
-get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
-get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
 set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
-set(raw_archive ${dir}/${triple}/release/libbpftime_agent.a)
+set(raw_archive ${dir}/${rust_triple}/release/libbpftime_agent.a)
 set(obj ${dir}/agent.o)
 
 # Resolve compiler builtins within this archive before linking other Rust
@@ -65,10 +63,10 @@ endif()
 
 add_custom_command(OUTPUT ${obj}
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-          BPFTIME_LINKS=${links} ${CARGO_EXECUTABLE} build --release --locked --offline --features linked ${cargo_args} --target-dir ${dir}
+          BPFTIME_LINKS=${links} ${cargo_build} bpftime_agent --features linked --target-dir ${dir}
   ${localize}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS ${links} ${source} Cargo.lock Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs
+  DEPENDS ${links} ${source} ${rust_workspace} Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs
           ${attach_base_sources}
   VERBATIM)
 add_library(bpftime-agent SHARED ${obj})
