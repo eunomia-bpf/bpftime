@@ -6,7 +6,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
-// bpftime custom GPU map types (see runtime/include/bpftime_shm.hpp)
+// bpftime custom GPU map types (see bpftime_gpu_hooks.hpp)
 #define BPF_MAP_TYPE_GPU_HASH_MAP 1501
 
 // Thread-to-hardware mapping info

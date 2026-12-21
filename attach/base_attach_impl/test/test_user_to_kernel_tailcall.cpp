@@ -1,7 +1,8 @@
 #include "bpf/libbpf_common.h"
-#include "bpftime_helper_group.hpp"
-#include "bpftime_prog.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include "program.hpp"
+#include "common_def.hpp"
 #include "linux/bpf.h"
 #include "linux/bpf_common.h"
 #include <spdlog/spdlog.h>
@@ -9,13 +10,9 @@
 #include <linux/filter.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
-#include <unit-test/common_def.hpp>
 #include <cerrno>
 #include <cstdlib>
 #include <unistd.h>
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 using namespace bpftime;
 
 static const test_shm_name SHM_NAME(
@@ -86,11 +83,11 @@ TEST_CASE("Test tail calling from userspace to kernel")
 
 	bpftime::shm_remove remover(SHM_NAME);
 	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		shm_open_type::SHM_REMOVE_AND_CREATE);
 	
 	REQUIRE(bpftime_maps_create(PROG_ARRAY_MAP_FD, "prog_array",
-				    bpftime::bpf_map_attr{
-					    .type = (int)bpftime::bpf_map_type::
+				    bpf_map_attr{
+					    .type = (int)bpf_map_type::
 						    BPF_MAP_TYPE_PROG_ARRAY,
 					    .key_size = 4,
 					    .value_size = 4,

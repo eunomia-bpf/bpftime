@@ -9,12 +9,12 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
+#include "common_def.hpp"
 #include "bpftime_ufunc.hpp"
-#include <unit-test/common_def.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include "attach_ebpf_helper.hpp"
-#include <bpftime_helper_group.hpp>
 extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 
 using namespace bpftime;
@@ -72,7 +72,7 @@ static void register_ufunc_for_print_and_add()
 TEST_CASE("Test attach replace with ebpf")
 {
 	int res = 1;
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	// test for no attach
 	res = _bpftime_test_attach_replace__my_function(1, "hello aaa", 'c');
 	spdlog::info("origin func return: {}", res);

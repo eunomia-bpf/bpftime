@@ -12,4 +12,4 @@ target_compile_definitions(nginx_benchmark_ebpf_controller PRIVATE EBPF_PROGRAM_
 add_dependencies(nginx_benchmark_ebpf_controller runtime spdlog::spdlog bpftime-object nginx_benchmark_ebpf_program)
 
 target_link_libraries(nginx_benchmark_ebpf_controller PRIVATE runtime spdlog::spdlog bpftime-object)
-target_include_directories(nginx_benchmark_ebpf_controller PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})
+target_include_directories(nginx_benchmark_ebpf_controller PRIVATE ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})

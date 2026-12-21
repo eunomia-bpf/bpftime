@@ -21,8 +21,7 @@
 // Built by the `stackid-bench` CMake target (BPFTIME_ENABLE_FRIDA=ON, the
 // default). Run the resulting binary; it prints RESULT lines.
 
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
 #include "frida_uprobe_attach_impl.hpp"
 #include "base_attach_impl.hpp"
 
@@ -226,10 +225,10 @@ int main()
 	setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1);
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	bpf_map_attr attr{};
-	attr.type = static_cast<int>(bpftime::bpf_map_type::BPF_MAP_TYPE_STACK_TRACE);
+	attr.type = static_cast<int>(bpf_map_type::BPF_MAP_TYPE_STACK_TRACE);
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = 127 * sizeof(uint64_t);
 	attr.max_ents = 1024;

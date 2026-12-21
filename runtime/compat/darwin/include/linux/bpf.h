@@ -9,14 +9,6 @@
  * path for Apple builds (see runtime/CMakeLists.txt); Linux continues to
  * include the genuine kernel header and never sees this file.
  *
- * Map types are declared as an unscoped enum (not macros) so they do NOT
- * collide with bpftime's own `enum class bpf_map_type` members: an enum
- * constant named BPF_MAP_TYPE_HASH is a different entity from
- * bpftime::bpf_map_type::BPF_MAP_TYPE_HASH, whereas a macro would corrupt
- * the latter by preprocessor substitution. Numeric values track the kernel
- * uapi ABI (include/uapi/linux/bpf.h), which also matches the declaration
- * order of bpftime's enum class bpf_map_type.
- *
  * Only the constants referenced by the cross-platform core are defined.
  * Linux-only facilities (seccomp, syscall tracing, perf-event array, libbpf
  * interop) stay behind __linux__ guards and are not mirrored here.
@@ -24,7 +16,7 @@
 #ifndef BPFTIME_COMPAT_DARWIN_LINUX_BPF_H
 #define BPFTIME_COMPAT_DARWIN_LINUX_BPF_H
 
-#include <cstdint>
+#include <stdint.h>
 
 /* Map update operations (include/uapi/linux/bpf.h BPF_MAP_*). */
 #define BPF_ANY 0
@@ -53,15 +45,8 @@
 #define BPF_F_USER_BUILD_ID (1ULL << 11)
 #define BPF_F_SKIP_FIELD_MASK 0xffULL
 
-/*
- * enum bpf_map_type kernel uapi values. Unscoped enum constants coexist with
- * bpftime's enum class bpf_map_type without macro substitution. The legacy
- * BPF_MAP_TYPE_CGROUP_STORAGE alias shares value 19; no BPF_MAP_TYPE_MAX is
- * defined here because bpftime extends the type space well past the kernel
- * bound in its own enum class (see bpftime_shm.hpp), so a kernel-valued MAX
- * would be wrong for the cross-platform code.
- */
-enum bpf_map_type_compat {
+enum bpf_prog_type { BPF_PROG_TYPE_KPROBE = 2 };
+enum bpf_map_type {
 	BPF_MAP_TYPE_UNSPEC = 0,
 	BPF_MAP_TYPE_HASH = 1,
 	BPF_MAP_TYPE_ARRAY = 2,

@@ -39,8 +39,6 @@ set(TEST_SOURCES
     test/test_short_uprobe_reclaim.cpp
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Moved from runtime/unit-test, where the whole target was Linux-only via
-    # BPFTIME_BUILD_WITH_LIBBPF; preserve that platform coverage.
     list(APPEND TEST_SOURCES test/test_attach_failures.cpp)
 endif()
 option(TEST_LCOV "option for lcov" OFF)
@@ -90,7 +88,7 @@ endif()
 target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE
     Catch2::Catch2WithMain bpftime_frida_uprobe_attach_impl bpftime_frida_stripped_backtrace_fixture)
 target_include_directories(bpftime_frida_uprobe_attach_tests PRIVATE
-    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_SOURCE_DIR}/runtime/unit-test)
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The relocated attach-failure suite drives attach-context internals.
   target_link_libraries(bpftime_frida_uprobe_attach_tests PRIVATE runtime)

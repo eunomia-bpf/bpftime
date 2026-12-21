@@ -2448,5 +2448,5 @@ export!(unsafe fn bpftime_release_fd(fd: i32) => release(fd));
 export!(fn bpftime_created() -> bool => segment::created());
 
 #[cfg(test)]
-#[path = "../unit-test/runtime.rs"]
+#[path = "tests/runtime.rs"]
 mod tests;

@@ -1,11 +1,9 @@
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "attach_ebpf_helper.hpp"
 #include <spdlog/spdlog.h>
-#include <unit-test/common_def.hpp>
 #include <frida_uprobe_attach_impl.hpp>
 using namespace bpftime;
 
@@ -40,7 +38,7 @@ static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_FILTER;
 
 TEST_CASE("Test attaching filter program with ebpf, and reverting")
 {
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	REQUIRE(__bpftime_attach_filter_with_ebpf__my_function("hello aaa", 'c',
 							       182) == 182);
 	auto program = first_program(ebpf_prog_path, std::move(config));

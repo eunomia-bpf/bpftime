@@ -1,6 +1,3 @@
-# End-to-end attach tests that load real eBPF objects and drive the frida/trap
-# attach implementations. Moved out of runtime/unit-test so the runtime test
-# binary only keeps bpftime-internal shared-memory and helper boundaries.
 set(ATTACH_EBPF_TEST_SOURCES
     test_attach_uprobe_with_ebpf_trap.cpp
     test_ufunc_register.cpp
@@ -34,7 +31,7 @@ endforeach()
 target_link_libraries(bpftime_attach_ebpf_tests PRIVATE
     Catch2::Catch2WithMain runtime bpftime-object spdlog::spdlog)
 target_include_directories(bpftime_attach_ebpf_tests PRIVATE
-    ${BPFTIME_RUNTIME_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE}
+    ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test ${BASE_ATTACH_IMPL_INCLUDE}
     ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
 if(TARGET bpftime_frida_uprobe_attach_impl)
     target_link_libraries(bpftime_attach_ebpf_tests PRIVATE

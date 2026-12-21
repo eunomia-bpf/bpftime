@@ -30,7 +30,7 @@ add_dependencies(bpftime_nv_attach_tests Catch2 bpftime_nv_attach_impl
     ptxpass_core ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture spdlog::spdlog)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptxpass_test_paths.hpp"
     CONTENT "#define BPFTIME_KPROBE_ENTRY_PASS \"$<TARGET_FILE:ptxpass_kprobe_entry>\"\n#define BPFTIME_KRETPROBE_PASS \"$<TARGET_FILE:ptxpass_kretprobe>\"\n#define BPFTIME_KPROBE_MEMCAPTURE_PASS \"$<TARGET_FILE:ptxpass_kprobe_memcapture>\"\n")
-target_include_directories(bpftime_nv_attach_tests PRIVATE
+target_include_directories(bpftime_nv_attach_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test
     "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS} bpftime_llvm_vm)
 if(${TEST_LCOV})

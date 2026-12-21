@@ -6,11 +6,8 @@
 #include "cuda.h"
 #include "spdlog/spdlog.h"
 #include "array_map_kernel_gpu.hpp"
-#include "bpftime_shm.hpp"
-#include "bpftime_config.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include "bpftime_gpu_hooks.hpp"
 #include <cerrno>
 #include <cstdlib>
 #if __linux__

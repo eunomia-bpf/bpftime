@@ -1,10 +1,11 @@
-#include "bpftime_helper_group.hpp"
-#include "bpf_attach_ctx.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
+#include "program.hpp"
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linux/filter.h>
 #include <array>
-#include <unit-test/common_def.hpp>
 
 using namespace bpftime;
 
@@ -22,11 +23,11 @@ struct tailcall_fixture {
 		: shm_name(base), remover(shm_name), map_fd(map_fd)
 	{
 		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+			shm_open_type::SHM_REMOVE_AND_CREATE);
 		REQUIRE(bpftime_maps_create(
 				map_fd, "prog_array",
-				bpftime::bpf_map_attr{
-					.type = (int)bpftime::bpf_map_type::
+				bpf_map_attr{
+					.type = (int)bpf_map_type::
 						BPF_MAP_TYPE_PROG_ARRAY,
 					.key_size = 4,
 					.value_size = 4,
@@ -36,12 +37,12 @@ struct tailcall_fixture {
 	{
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
+			shm_open_type::SHM_NO_CREATE);
 	}
 };
 int make_target(int fd, const ebpf_inst *insns, size_t cnt, const char *name,
-		bpftime::bpf_prog_type type =
-			bpftime::bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER)
+		bpf_prog_type type =
+			bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER)
 {
 	return bpftime_progs_create(fd, insns, cnt, name, (int)type);
 }
@@ -196,15 +197,15 @@ TEST_CASE(
 					   BPF_EXIT_INSN() };
 	REQUIRE(make_target(1007, (const ebpf_inst *)large_target, 3,
 			    "tail_call_large_context",
-			    bpftime::bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
+			    bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
 		0);
 	value = 1007;
 	REQUIRE(bpftime_map_update_elem(PROG_ARRAY_MAP_FD, &key, &value, 0) >=
 		0);
 	for (bool jit : { false, true }) {
-		auto config = bpftime_get_runtime_config();
+		auto config = *bpftime_config();
 		config.jit_enabled = jit;
-		bpftime_set_runtime_config(std::move(config));
+		*bpftime_config() = config;
 		REQUIRE(prog.bpftime_prog_unload() == 0);
 		REQUIRE(prog.bpftime_prog_load(jit) == 0);
 		std::array<uint64_t, 32> large{};
@@ -235,14 +236,14 @@ TEST_CASE(
 	};
 	REQUIRE(make_target(DEPTH_HOP_FD, (const ebpf_inst *)hop,
 			    std::size(hop), "depth_cap_hop",
-			    bpftime::bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
+			    bpf_prog_type::BPF_PROG_TYPE_PERF_EVENT) >=
 		0);
 	int key = 0, val = DEPTH_HOP_FD;
 	REQUIRE(bpftime_map_update_elem(DEPTH_PA_FD, &key, &val, 0) >= 0);
 	auto run_chain = [&](bool jit, uint64_t hops, uint64_t &count) {
-		auto config = bpftime_get_runtime_config();
+		auto config = *bpftime_config();
 		config.jit_enabled = jit;
-		bpftime_set_runtime_config(std::move(config));
+		*bpftime_config() = config;
 		bpftime_prog chain_prog((const ebpf_inst *)hop, std::size(hop),
 					"depth_cap_entry");
 		load_prog(chain_prog, jit);
@@ -260,11 +261,11 @@ TEST_CASE(
 		REQUIRE(count == 32);
 		REQUIRE(static_cast<int64_t>(run_chain(jit, 33, count)) == -1);
 		REQUIRE(count == 33);
-		perf_sample_override ov{
+		PerfSample ov{
 			getpid(), 0, 0, 0, nullptr, 0, nullptr
 		};
 		struct ov_guard {
-			const perf_sample_override *prev;
+			const PerfSample *prev;
 			~ov_guard()
 			{
 				bpftime_tls_state()->sample = prev;

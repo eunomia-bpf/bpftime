@@ -1,4 +1,6 @@
-#include "bpftime.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
+#include "common_def.hpp"
 #include "ebpf_inst.h"
 #if defined(__linux__) && BPFTIME_UBPF_JIT
 #include <catch2/catch_test_macros.hpp>
@@ -9,14 +11,9 @@
 #include "trap_uprobe_attach_impl.hpp"
 #include "uprobe_attach_utils.hpp"
 #include "spdlog/spdlog.h"
-#include "unit-test/common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "attach_ebpf_helper.hpp"
-#include "bpf_attach_ctx.hpp"
 #include "uprobe_attach_private_data.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include <cstring>
 #include <cstdlib>
 #include <memory>
@@ -34,14 +31,13 @@ static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_UPROBE_TRAP;
 
 TEST_CASE("Test probing internal functions with the trap backend")
 {
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	// DEFAULT_VM_NAME is "llvm" for builds with the LLVM JIT and "ubpf"
 	// otherwise, so this keeps the previous behaviour where LLVM is present
 	// and still works on builds without it.
-	config.set_vm_name(DEFAULT_VM_NAME);
 	REQUIRE(__bpftime_test_uprobe_with_ebpf_trap__my_function(1, "hello aaa",
 							     'c') == 35);
-	bpftime::bpftime_set_runtime_config(std::move(config));
+	*bpftime_config() = config;
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(ebpf_prog_path),
 		bpftime_object_close);
@@ -154,8 +150,7 @@ static uint64_t unaudited_helper(uint64_t, uint64_t, uint64_t, uint64_t,
 
 TEST_CASE("Trap BPF admission rejects unaudited helper implementations")
 {
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
+	auto config = bpftime::test_config();
 	for (int helper : { 1, 2, 6, 12, 27, 67, 173, 174, 999 }) {
 		CAPTURE(helper);
 		ebpf_inst code[] = {
@@ -186,8 +181,7 @@ TEST_CASE("uBPF x86 r0 fetch atomic falls back and cannot enter a trap JIT")
 		{ .code = EBPF_OP_MOV64_REG, .dst_reg = 0, .src_reg = 2 },
 		{ .code = EBPF_OP_EXIT },
 	};
-	runtime_config config;
-	config.set_vm_name("ubpf");
+	auto config = bpftime::test_config("ubpf");
 	bpftime_prog prog(code, sizeof(code) / sizeof(code[0]), "unsafe_r0_fetch", config);
 	// A normal JIT request must fail over to the safe interpreter.
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
@@ -208,8 +202,7 @@ TEST_CASE("uBPF x86 non-r0 fetch atomic remains eligible for trap JIT")
 		{ .code = EBPF_OP_MOV64_REG, .dst_reg = 0, .src_reg = 2 },
 		{ .code = EBPF_OP_EXIT },
 	};
-	runtime_config config;
-	config.set_vm_name("ubpf");
+	auto config = bpftime::test_config("ubpf");
 	bpftime_prog prog(code, sizeof(code) / sizeof(code[0]), "safe_r1_fetch", config);
 	REQUIRE(prog.bpftime_prog_load(false) == 0);
 	REQUIRE(prog.prepare_for_signal_execution() == 0);
@@ -225,11 +218,10 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 	for (int helper : { 6, 67, 173 }) {
 		CAPTURE(helper);
 		test_global_shm fixture("bpftime_trap_admission");
-		runtime_config config;
-		config.set_vm_name(DEFAULT_VM_NAME);
+		auto config = bpftime::test_config();
 		config.jit_enabled = false;
 		config.enable_kernel_helper_group = true;
-		bpftime_set_runtime_config(std::move(config));
+		*bpftime_config() = config;
 		ebpf_inst code[] = {
 			{ .code = 0x85, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = helper },
 			{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
@@ -271,8 +263,7 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 
 TEST_CASE("Trap BPF execution cannot lazily compile an unprepared program")
 {
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
+	auto config = bpftime::test_config();
 	ebpf_inst code[] = {
 		{ .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 123 },
 		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
@@ -304,8 +295,7 @@ check_backward_jump_stays_bounded(const ebpf_inst *code, size_t cnt,
 	// ubpf_set_instruction_limit() has no effect on JIT'd programs, so
 	// the default load path must keep a backward-jump program on the
 	// bounded interpreter instead of emitting a native endless loop.
-	bpftime::runtime_config config;
-	config.set_vm_name("ubpf");
+	auto config = bpftime::test_config("ubpf");
 	bpftime::bpftime_prog prog(code, cnt, name, config);
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
 	// A trap callback must run as JIT-compiled native code; an unbounded

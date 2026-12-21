@@ -222,7 +222,7 @@ jobs:
         if: matrix.container != 'openeuler-2403sp2'
         run: |
           export BPFTIME_VM_NAME=llvm
-          sh .github/script/run_with_backtrace.sh ./build/runtime/unit-test/bpftime_runtime_tests
+          sh .github/script/run_with_backtrace.sh ./build/syscall-server/test/bpftime_runtime_tests
       - name: Run moved component tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |

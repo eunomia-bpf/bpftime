@@ -107,17 +107,6 @@ list(APPEND RUNTIME_LINK_LIBS -lz)
 target_link_libraries(${PROJECT_NAME} INTERFACE ${RUNTIME_LINK_LIBS})
 target_include_directories(${PROJECT_NAME} INTERFACE ${RUNTIME_INCLUDE_DIRS})
 
-set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-
-#
-# Unit testing setup
-#
-if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
-  enable_testing()
-  message(STATUS "Build unit tests for the runtime. Tests should always be found in the unit-test folder\n")
-  add_subdirectory(unit-test)
-endif()
-
 if(${TEST_LCOV})
   target_compile_options(${PROJECT_NAME} INTERFACE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
   target_link_options(${PROJECT_NAME} INTERFACE -fprofile-arcs)
