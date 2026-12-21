@@ -4,6 +4,18 @@
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
+
+#[cfg(target_os = "linux")]
+#[macro_use]
+mod linux;
+#[cfg(target_os = "linux")]
+mod dlopen;
+mod loader;
+use loader::*;
+#[cfg(target_os = "linux")]
+mod ipc;
+#[cfg(target_os = "linux")]
+use {dlopen::*, ipc::*};
 mod session;
 
 use session::*;
@@ -16,18 +28,14 @@ static injected_with_frida: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
+    fn snprintf(buf: *mut u8, size: usize, fmt: Args, ...) -> i32;
     fn getpid() -> i32;
     fn pthread_self() -> usize;
     fn sched_yield() -> i32;
     static process_attach_callbacks_suppressed: AtomicBool;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     fn bpftime_rs_clock(id: i32) -> u64;
-    fn skip_agent(argv: Args) -> bool;
-    fn configure_logger(sink: Args);
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
-    fn attach_handlers(ctx: Ptr) -> i32;
-    fn delegate_to_resident(data: Args) -> bool;
-    fn loader_depth(delta: i32);
 
     fn bpftime_with_shm_lock(apply: unsafe extern "C" fn(Args) -> i32, data: Args) -> i32;
     fn bpftime_shm_open() -> Args;
@@ -46,19 +54,18 @@ extern "C" {
     static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     #[cfg(feature = "rocm")]
     static bpftime_rocm_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-    #[cfg(target_os = "macos")]
-    fn preload_ready() -> bool;
 }
 
 #[cfg(target_os = "linux")]
 extern "C" {
     static bpftime_trace_factory: unsafe extern "C" fn(Ptr) -> Ptr;
+    #[cfg(feature = "gum")]
+    fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
+    #[cfg(all(target_arch = "aarch64", feature = "gum"))]
+    fn gum_module_registry_obtain() -> Ptr;
     fn bpftime_trace_publish(trace: Ptr);
     fn bpftime_trace_end();
     fn install_syscall_hook(hook: Ptr);
-    fn start_agent_ipc();
-    fn stop_agent_ipc();
-    fn forward_refresh(data: Args) -> bool;
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -70,13 +77,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-#[no_mangle]
-extern "C" fn session_idle() -> bool {
-    state() == IDLE
-}
-
-#[no_mangle]
-extern "C" fn active_here() -> bool {
+fn active_here() -> bool {
     let pid = ACTIVE.load(Acquire);
     pid != 0 && pid == unsafe { getpid() }
 }
@@ -92,7 +93,7 @@ extern "C" fn bpftime_agent_exit() {
     unsafe {
         #[cfg(target_os = "linux")]
         stop_agent_ipc();
-        if session_idle() || child(getpid()) {
+        if state() == IDLE || child(getpid()) {
             return;
         }
         let clock = || bpftime_rs_clock(if cfg!(target_os = "macos") { 6 } else { 1 });
@@ -114,7 +115,6 @@ extern "C" fn bpftime_agent_exit() {
     }
 }
 
-// session_op in session.h
 const REFRESH: i32 = 0;
 const DETACH: i32 = 1;
 const LATE: i32 = 2;
@@ -178,33 +178,28 @@ unsafe fn initialize(ctx: Ptr) -> bool {
     if !factories.iter().all(|f| !f(ctx).is_null()) || arm(ctx) != 0 {
         return false;
     }
+    // Probe PROCMAP_QUERY before late attachment can leak ENOTTY on older kernels.
+    #[cfg(all(target_os = "linux", feature = "gum"))]
+    {
+        gum_memory_query_protection(ctx, &mut 0);
+        #[cfg(target_arch = "aarch64")]
+        gum_module_registry_obtain();
+    }
     #[cfg(target_os = "linux")]
     bpftime_trace_publish(trace);
     true
 }
 
 unsafe fn report_attach(failed: i32) {
-    // Match the info and warning levels used by the shared log ring.
-    const INFO: i32 = 2;
-    const WARN: i32 = 3;
-    if failed == 0 {
-        let message = b"Attach successfully";
-        bpftime_log_emit(INFO, message.as_ptr(), message.len());
-        return;
-    }
-    let mut msg = [0u8; 80];
-    extern "C" {
-        fn snprintf(buf: *mut u8, size: usize, fmt: Args, ...) -> i32;
-    }
-    let n = snprintf(
-        msg.as_mut_ptr(),
-        msg.len(),
-        c"Attach finished with %d handler(s) not instantiated".as_ptr(),
-        failed,
-    );
-    if let Some(line) = msg.get(..n as usize) {
-        bpftime_log_emit(WARN, line.as_ptr(), line.len());
-    }
+    let mut buf = [0u8; 80];
+    let (level, line): (_, &[u8]) = if failed == 0 {
+        (2, b"Attach successfully")
+    } else {
+        let fmt = c"Attach finished with %d handler(s) not instantiated";
+        let n = snprintf(buf.as_mut_ptr(), buf.len(), fmt.as_ptr(), failed);
+        (3, buf.get(..n as usize).unwrap_or_default())
+    };
+    bpftime_log_emit(level, line.as_ptr(), line.len());
 }
 
 unsafe fn arm(ctx: Ptr) -> i32 {
@@ -219,8 +214,7 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     0
 }
 
-#[no_mangle]
-unsafe extern "C" fn update_session(op: i32, data: Args) -> i32 {
+unsafe fn update_session(op: i32, data: Args) -> i32 {
     if child(getpid()) {
         return INVALID;
     }
@@ -314,7 +308,7 @@ unsafe fn start_agent(data: Args, resident: *mut i32) {
 #[link_section = "__DATA,__mod_init_func"]
 static INIT: unsafe extern "C" fn() = start_preload;
 
-#[no_mangle]
+#[cfg(any(not(test), feature = "rocm"))]
 unsafe extern "C" fn start_preload() {
     #[cfg(target_os = "macos")]
     if !preload_ready() {
@@ -359,7 +353,7 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
         ) -> Ptr;
     }
     extern "C" fn init() -> bool {
-        if session_idle() {
+        if state() == IDLE {
             unsafe { start_preload() }
         }
         matches!(state(), READY | UPDATING)
