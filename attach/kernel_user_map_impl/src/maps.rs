@@ -86,6 +86,7 @@ pub(super) unsafe extern "C" fn init(slot: i32, a: Attr, p: Ptr) {
 const BUSY: u64 = u64::MAX;
 struct Local {
     handle: AtomicU64,
+    users: AtomicU32,
     base: AtomicPtr<u8>,
     len: AtomicUsize,
     readonly: AtomicBool,
@@ -95,6 +96,7 @@ struct Local {
 static LOCAL: [Local; SLOTS] = [const {
     Local {
         handle: AtomicU64::new(0),
+        users: AtomicU32::new(0),
         base: AtomicPtr::new(null_mut()),
         len: AtomicUsize::new(0),
         readonly: AtomicBool::new(false),
@@ -103,6 +105,32 @@ static LOCAL: [Local; SLOTS] = [const {
     }
 }; SLOTS];
 
+// Bound the child scan before a pin or retirement can become visible.
+static LOCAL_END: AtomicUsize = AtomicUsize::new(0);
+
+fn local_slot(slot: u32) -> Option<&'static Local> {
+    let i = slot as usize;
+    let slot = LOCAL.get(i)?;
+    if i >= LOCAL_END.load(Relaxed) {
+        LOCAL_END.fetch_max(i + 1, Relaxed);
+    }
+    Some(slot)
+}
+
+// Only the calling thread survives fork. Keep published descriptors and
+// mappings, but discard inherited pins, retirement and unfinished publication.
+pub(super) unsafe extern "C" fn after_fork() {
+    for slot in LOCAL.iter().take(LOCAL_END.load(Relaxed)) {
+        if slot.users.load(Relaxed) != 0 {
+            if matches!(slot.handle.load(Relaxed), 0 | BUSY) {
+                slot.base.store(null_mut(), Relaxed);
+                slot.handle.store(0, Relaxed);
+            }
+            slot.users.store(0, Relaxed);
+        }
+    }
+}
+
 // Inspect a borrowed descriptor. The host may already own this number.
 fn fd_matches_map_id(fd: i32, id: i32) -> bool {
     core::mem::ManuallyDrop::new(Fd(fd))
@@ -110,7 +138,34 @@ fn fd_matches_map_id(fd: i32, id: i32) -> bool {
         .is_some_and(|info| info.id == id)
 }
 
+// Pin from before reading the handle through the last use of the fd.
+// A destroy excludes new pins and leaves cleanup to the last caller.
+const RETIRED: u32 = 1 << 31;
+struct Pin(&'static Local);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if self.0.users.fetch_sub(1, AcqRel) == RETIRED + 1 {
+            self.0.reset();
+        }
+    }
+}
+
 impl Local {
+    fn reset(&self) {
+        let handle = self.handle.swap(0, Relaxed);
+        if handle != 0 {
+            self.clear(handle);
+        }
+        self.users.store(0, Release);
+    }
+
+    fn retire(&self) {
+        if self.users.fetch_or(RETIRED, AcqRel) == 0 {
+            self.reset();
+        }
+    }
+
     fn clear(&self, handle: u64) {
         let base = self.base.swap(null_mut(), Relaxed);
         if !base.is_null() {
@@ -150,7 +205,7 @@ impl Local {
     #[inline(always)]
     fn get_or_open(&self, id: i32, open: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let key = (id as u32 as u64) << 32;
-        let cached = self.handle.load(Acquire);
+        let cached = self.handle.load(SeqCst);
         if cached == BUSY {
             return Err(-EBUSY);
         }
@@ -160,12 +215,18 @@ impl Local {
         }
         if self
             .handle
-            .compare_exchange(cached, BUSY, AcqRel, Acquire)
+            .compare_exchange(cached, BUSY, SeqCst, Acquire)
             .is_err()
         {
             return Err(-EBUSY);
         }
         if cached != 0 {
+            // Either a reader sees BUSY or its pin is visible here. Even
+            // reuse of the same numeric fd cannot race a borrowed handle.
+            if self.users.load(SeqCst) > 1 {
+                self.handle.store(cached, Release);
+                return Err(-EBUSY);
+            }
             self.clear(cached);
         }
         let fd = open()
@@ -178,8 +239,12 @@ impl Local {
 
 impl Map {
     #[inline(always)]
-    fn local(&self) -> Result<(&'static Local, i32), i32> {
-        let l = LOCAL.get(self.slot as usize).ok_or(-ENOSPC)?;
+    fn local(&self) -> Result<(Pin, i32), i32> {
+        let l = local_slot(self.slot).ok_or(-ENOSPC)?;
+        l.users
+            .try_update(SeqCst, Acquire, |n| (n < RETIRED - 1).then_some(n + 1))
+            .map_err(|_| -EBUSY)?;
+        let pin = Pin(l);
         let fd = l.get_or_open(self.id, || {
             let fd = Fd::open(self.id)?;
             if self.ty == ARRAY {
@@ -187,7 +252,7 @@ impl Map {
             }
             Ok(fd)
         })?;
-        Ok((l, fd))
+        Ok((pin, fd))
     }
 }
 
@@ -195,18 +260,14 @@ pub(super) unsafe extern "C" fn destroy(ty: i32, p: Ptr) {
     if ty == PERF {
         return perf::destroy(&*p.cast());
     }
-    let slot = (*p.cast::<Map>()).slot as usize;
-    if let Some(l) = LOCAL.get(slot) {
-        let handle = l.handle.swap(0, AcqRel);
-        if handle != 0 && handle != BUSY {
-            l.clear(handle);
-        }
+    if let Some(l) = local_slot((*p.cast::<Map>()).slot) {
+        l.retire();
     }
 }
 
 enum Target {
-    Memory(*mut u8, usize),
-    Kernel(i32, usize),
+    Memory(*mut u8, usize, Option<Pin>),
+    Kernel(Pin, i32, usize),
 }
 #[inline(always)]
 unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> {
@@ -216,23 +277,25 @@ unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> 
         } else {
             m.size as usize
         };
-        return Ok(Target::Kernel(m.local()?.1, bytes));
+        let (pin, fd) = m.local()?;
+        return Ok(Target::Kernel(pin, fd, bytes));
     }
     if k.is_null() {
         return Err(-EINVAL);
     }
     let i = k.cast::<u32>().read_unaligned();
-    let (base, size, step) = if m.id <= 0 {
+    let (base, size, step, pin) = if m.id <= 0 {
         if i >= m.count {
             return Err(-ENOENT);
         }
-        (p.cast::<Map>().add(1).cast(), m.size, m.size as usize)
+        (p.cast::<Map>().add(1).cast(), m.size, m.size as usize, None)
     } else {
-        let (l, fd) = m.local()?;
+        let (pin, fd) = m.local()?;
+        let l = pin.0;
         let base = l.base.load(Relaxed);
         let size = l.size.load(Relaxed);
         if base.is_null() {
-            return Ok(Target::Kernel(fd, size as usize));
+            return Ok(Target::Kernel(pin, fd, size as usize));
         }
         if i >= l.count.load(Relaxed) {
             return Err(-ENOENT);
@@ -240,9 +303,13 @@ unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> 
         if writing && l.readonly.load(Relaxed) {
             return Err(-EPERM);
         }
-        (base, size, stride(size))
+        (base, size, stride(size), Some(pin))
     };
-    Ok(Target::Memory(base.add(i as usize * step), size as usize))
+    Ok(Target::Memory(
+        base.add(i as usize * step),
+        size as usize,
+        pin,
+    ))
 }
 
 pub(super) unsafe extern "C" fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
@@ -255,8 +322,8 @@ pub(super) unsafe extern "C" fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
     }
     let m = &*p.cast::<Map>();
     match target(m, p, k, false) {
-        Ok(Target::Memory(dst, _)) => dst,
-        Ok(Target::Kernel(fd, n)) if n != 0 && n <= m.bytes => {
+        Ok(Target::Memory(dst, _, _pin)) => dst,
+        Ok(Target::Kernel(_pin, fd, n)) if n != 0 && n <= m.bytes => {
             let dst = p.cast::<Map>().add(1).cast();
             if bpf_map_lookup_elem(fd, k, dst) == 0 {
                 return dst;
@@ -276,11 +343,11 @@ unsafe fn write(ty: i32, p: Ptr, k: Key, value: Option<Key>, flags: u64) -> i32 
     }
     match target(&*p.cast(), p, k, true) {
         Err(e) => e,
-        Ok(Target::Kernel(fd, _)) => match value {
+        Ok(Target::Kernel(_pin, fd, _)) => match value {
             Some(v) => bpf_map_update_elem(fd, k, v, flags),
             None => bpf_map_delete_elem(fd, k),
         },
-        Ok(Target::Memory(dst, n)) => {
+        Ok(Target::Memory(dst, n, _pin)) => {
             match value {
                 Some(v) => dst.copy_from(v, n),
                 None => dst.write_bytes(0, n),
@@ -304,7 +371,7 @@ pub(super) unsafe extern "C" fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i
         ARRAY => (*p.cast::<Map>()).count,
         _ => {
             return match (*p.cast::<Map>()).local() {
-                Ok((_, fd)) => bpf_map_get_next_key(fd, k, out),
+                Ok((_pin, fd)) => bpf_map_get_next_key(fd, k, out),
                 Err(e) => e,
             }
         }
@@ -402,6 +469,77 @@ mod tests {
 
     fn open(path: &str) -> Result<Fd, i32> {
         Ok(Fd(File::open(path).unwrap().into_raw_fd()))
+    }
+
+    // Exercise the hook without requiring permission to create kernel maps.
+    #[export_name = "bpf_map_get_fd_by_id"]
+    extern "C" fn open_by_id(id: i32) -> i32 {
+        match id {
+            41 => open("/dev/null").unwrap().take(),
+            42 => open("/dev/zero").unwrap().take(),
+            _ => -ENOENT,
+        }
+    }
+
+    fn test_map(slot: u32) -> Map {
+        Map {
+            ty: 1001,
+            bytes: 8,
+            size: 4,
+            count: 2,
+            id: 41,
+            cpus: 1,
+            slot,
+        }
+    }
+
+    #[test]
+    fn fork_does_not_inherit_pins_from_other_threads() {
+        extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+
+        let mut m = test_map(13);
+        let (pin, fd) = m.local().unwrap();
+        thread::spawn(move || unsafe {
+            let pid = fork();
+            if pid == 0 {
+                after_fork();
+                destroy(m.ty, (&raw mut m).cast());
+                _exit(i32::from(m.local().is_err()));
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        })
+        .join()
+        .unwrap();
+        assert!(fd_matches_map_id(fd, 41));
+        assert_eq!(pin.0.users.load(Acquire), 1);
+        pin.0.retire();
+        drop(pin);
+    }
+
+    #[test]
+    fn recycle_and_destroy_cannot_close_an_in_flight_fd() {
+        let m = test_map(12);
+        let (pin, fd) = m.local().unwrap();
+        thread::spawn(move || {
+            let mut next = Map { id: 42, ..m };
+            assert_eq!(next.local().err(), Some(-EBUSY));
+            unsafe { destroy(next.ty, (&raw mut next).cast()) };
+            assert_eq!(next.local().err(), Some(-EBUSY));
+        })
+        .join()
+        .unwrap();
+        assert!(fd_matches_map_id(fd, 41));
+        assert_eq!(INFO_FD.take(), Some(fd));
+        drop(pin);
+        assert_eq!(LOCAL[12].handle.load(Acquire), 0);
+        assert_eq!(INFO_FD.take(), Some(fd));
     }
 
     #[test]

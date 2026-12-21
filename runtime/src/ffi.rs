@@ -2347,6 +2347,9 @@ record!(AsyncFrame {
 unsafe extern "C" fn after_fork() {
     CACHED_PID = getpid();
     sys::task::after_fork();
+    if let Some(k) = kernel() {
+        (k.after_fork)();
+    }
     COMM.store(null_mut(), Release);
     #[cfg(target_os = "linux")]
     helpers::identity::reset()
@@ -2374,6 +2377,7 @@ struct KernelHooks {
     output: unsafe extern "C" fn(Ptr, *const u8, usize) -> i64,
     run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
     layout: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64, *mut i64) -> bool,
+    after_fork: unsafe extern "C" fn(),
 }
 unsafe fn kernel() -> Option<&'static KernelHooks> {
     KERNEL.load(Acquire).cast::<KernelHooks>().as_ref()
