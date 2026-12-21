@@ -2651,19 +2651,16 @@ mod synthetic_tests {
                 base
             };
             let base = check();
-            let other = std::thread::scope(|s| {
+            std::thread::scope(|s| {
                 s.spawn(|| {
                     let mut byte = 0u8;
                     assert_eq!(
                         bpftime_probe_read(&raw mut byte as usize, 1, TASK, 0, 0),
                         -EFAULT
                     );
-                    check()
-                })
-                .join()
-                .unwrap()
+                    assert_ne!(base, check());
+                });
             });
-            assert_ne!(base, other);
             assert_eq!(bpftime_get_current_task(0, 0, 0, 0, 0) as usize, base);
             let mut buf = [0xab_u8; 8];
             let dst = buf.as_mut_ptr() as usize;
@@ -3346,8 +3343,13 @@ pub unsafe extern "C" fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8 
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ring_reserve(fd: i32, size: u64, err: *mut i32) -> *mut u8 {
     let r = ring_view(fd);
-    let Some(_guard) = r.lock.as_ref().and_then(|m| m.try_lock_bounded(16)) else {
+    let Some(lock) = r.lock.as_ref() else {
         return null_mut();
+    };
+    let _guard = match lock.acquire(false) {
+        Ok(guard) => guard,
+        Err(rc) if err.is_aligned() => return fail(err, rc.into()),
+        Err(_) => return null_mut(),
     };
     bpftime_rs_ringbuf_reserve(r.data, r.tail, r.head, r.cap, size as usize, fd, err)
 }

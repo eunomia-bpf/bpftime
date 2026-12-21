@@ -25,11 +25,7 @@ impl Reservation {
         let producer = bpftime_get_ringbuf_producer_page(FD);
         assert!(!producer.is_null());
         let base = producer.add(page);
-        let offset = data
-            .addr()
-            .get()
-            .checked_sub(base.addr())
-            .unwrap_or_default();
+        let offset = data.addr().get().saturating_sub(base.addr());
         assert!(offset >= HEADER && offset.is_multiple_of(8));
         assert!(offset <= page && len <= page - offset);
         assert_eq!(read::<i32>(base.add(offset - size_of::<i32>())), FD);
@@ -114,7 +110,7 @@ fn produce(id: u64, seq: u64) {
             submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);
             break;
         }
-        assert!(err == 0 || err == -ENOSPC as i32);
+        assert!(err == -EBUSY as i32 || err == -ENOSPC as i32);
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
@@ -135,12 +131,49 @@ fn drain(n: usize) -> Vec<[u64; 2]> {
     got
 }
 #[test]
+fn concurrent_reserves_with_spare_capacity() {
+    in_shm(|| unsafe {
+        // All 80,000 records fit even without a consumer.
+        create(FD, attr(RINGBUF, 0, 0, 2 << 20));
+        let before = bpftime_shm_lock_trylock_skips();
+        parallel(8, |_| {
+            for _ in 0..10_000 {
+                let mut err = 0;
+                let p = bpftime_ring_reserve(FD, 8, &mut err);
+                if p.is_null() {
+                    assert_eq!(err, -EBUSY as i32);
+                } else {
+                    bpftime_ringbuf_submit(FD, p, 1);
+                }
+            }
+        });
+        let drops = bpftime_shm_lock_trylock_skips() - before;
+        assert!(drops < 800, "{drops} missed reservations");
+    });
+}
+
+#[test]
 fn live_holder_and_killed_holder() {
     in_shm(|| unsafe {
         let lock = ring();
         assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
         assert!(preserves_errno(|| bpftime_ringbuf_reserve(FD, 32)).is_null());
-        bpftime_shm_lock_release(lock);
+        thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let mut err = 0;
+                let start = Instant::now();
+                assert!(preserves_errno(|| bpftime_ring_reserve(FD, 32, &mut err)).is_null());
+                let elapsed = start.elapsed();
+                assert_eq!(err, -EBUSY as i32);
+                assert!(elapsed < Duration::from_millis(1), "{elapsed:?}");
+                let _ = tx.send(());
+            });
+            // Release even if a regression blocks the waiter.
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            bpftime_shm_lock_release(lock);
+            assert!(result.is_ok());
+        });
         reserve(32).discard();
         wait(
             child(|| {

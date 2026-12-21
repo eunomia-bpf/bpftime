@@ -12,7 +12,16 @@ impl ShmLock {
     pub fn try_lock_bounded(&self, attempts: u32) -> Option<ShmLockGuard<'_>> {
         for i in 0..attempts.max(1) {
             if i != 0 {
-                core::hint::spin_loop();
+                // Space out helper retries without stretching the 128-try perf path.
+                // 32 + 64 + 13 * 128 = 1760 pauses at most.
+                let spins = if attempts == NONBLOCKING_TRYLOCK_ATTEMPTS {
+                    32 << (i - 1).min(2)
+                } else {
+                    1
+                };
+                for _ in 0..spins {
+                    core::hint::spin_loop();
+                }
             }
             if let Some(g) = self.take(false) {
                 return Some(g);

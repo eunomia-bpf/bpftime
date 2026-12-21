@@ -121,6 +121,25 @@ fn striped_publication_erase_and_refill() {
 }
 
 #[test]
+fn concurrent_helper_writes_to_one_key() {
+    in_shm(|| unsafe {
+        create(FD, attr(HASH, 4, 8, 1024));
+        let before = bpftime_shm_lock_trylock_skips();
+        parallel(4, |_| {
+            for _ in 0..5000 {
+                let rc = put(FD, &7u32, &42u64, ANY, false);
+                assert!(rc == 0 || rc == -EBUSY);
+                // Another writer can delete the shared key first.
+                let rc = delete(FD, &7u32, false);
+                assert!(rc == 0 || rc == -ENOENT || rc == -EBUSY);
+            }
+        });
+        let drops = bpftime_shm_lock_trylock_skips() - before;
+        assert!(drops < 400, "{drops} missed writes");
+    });
+}
+
+#[test]
 fn nonblocking_stripe_keeps_a_successful_writers_last_value() {
     in_shm(|| unsafe {
         create(FD, attr(HASH, 8, 8, 1));

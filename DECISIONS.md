@@ -14,6 +14,12 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-21: space out bounded helper lock retries (#1653)**
+
+  > MUST STAY STRICTLY BOUNDED & FAIL-OPEN
+
+  - A single pause between attempts loses reservations on a nearly empty ring and skips same-key hash writes. Keep the 16 attempts from #1589 and back off by 32, 64, then at most 128 pauses per retry. The first attempt, perf retry policy and owner recovery stay unchanged.
+
 - **2026-12-21: serialize map-in-map descriptor ownership in #1639**
 
   > same statically initialized blocking Linux futex mutex (`AtomicU32::new(0)` + `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`, reusing the helper in `syscall-server/src/`!)
