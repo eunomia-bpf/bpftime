@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct Insn {
@@ -9,7 +8,6 @@ pub(crate) struct Insn {
     off: i16,
     pub(crate) imm: i32,
 }
-
 impl Insn {
     fn src(&self) -> u8 {
         let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
@@ -24,17 +22,15 @@ pub fn map_fds(mut words: impl Iterator<Item = Insn>, values: bool) -> impl Iter
         let i = words.next()?;
         if i.code == 0x18 {
             words.next();
-            if i.src() == 1 || (values && i.src() == 2) {
-                return Some(i.imm);
-            }
+            return_if!(i.src() == 1 || (values && i.src() == 2), Some(i.imm));
         }
     })
 }
 
 // Only the program's private instruction copy is rewritten, before any audit.
-pub fn neutralize(code: &mut [Insn], notify: impl Fn(usize)) {
-    let mut words = code.iter_mut().enumerate();
-    while let Some((pc, i)) = words.next() {
+pub fn neutralize(code: &mut [Insn]) {
+    let mut words = code.iter_mut();
+    while let Some(i) = words.next() {
         if i.code == 0x18 {
             words.next(); // LDDW payload
         } else if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
@@ -42,14 +38,11 @@ pub fn neutralize(code: &mut [Insn], notify: impl Fn(usize)) {
                 code: 0x95,
                 ..Insn::default()
             };
-            notify(pc);
         }
     }
 }
-
 const REGISTERED: u8 = 1;
 const SIGNAL_SAFE: u8 = 2;
-
 pub fn registered(safe: bool) -> u8 {
     REGISTERED | (u8::from(safe) * SIGNAL_SAFE)
 }
@@ -131,9 +124,10 @@ pub fn validate(
 // off. CALL, CALLX and EXIT do not branch by offset.
 pub(crate) fn ubpf_jit_safe(mut insns: impl Iterator<Item = Insn>) -> bool {
     insns.all(|i| {
-        if matches!(i.code & 7, 5 | 6) && !matches!(i.code & 0xf0, 0x80 | 0x90) {
-            return if i.code == 6 { i.imm >= 0 } else { i.off >= 0 };
-        }
+        return_if!(
+            matches!(i.code & 7, 5 | 6) && !matches!(i.code & 0xf0, 0x80 | 0x90),
+            if i.code == 6 { i.imm >= 0 } else { i.off >= 0 }
+        );
         // x86-64 fetch-ALU clobbers the r0 address in RAX during cmpxchg
         // retries. XCHG and CMPXCHG use single instructions.
         !(cfg!(target_arch = "x86_64")
@@ -168,7 +162,6 @@ fn call_admission() {
     assert_eq!(inspect(indirect(), &[], false, false), (2, 0));
     assert_eq!(inspect(indirect(), &[], true, true), (0, 0));
 }
-
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn fetch_atomic_base() {
@@ -195,7 +188,7 @@ fn poison_only_rewrites_helper_calls() {
         word(0x85, poison),
     ];
     code[2].regs = 2 << (4 * u8::from(cfg!(target_endian = "little")));
-    neutralize(&mut code, |pc| assert_eq!(pc, 3));
+    neutralize(&mut code);
     assert_eq!((code[0].code, code[1].imm), (0x18, payload));
     assert_eq!(
         (code[2].code, code[2].src(), code[2].imm),

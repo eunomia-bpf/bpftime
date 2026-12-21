@@ -4,7 +4,6 @@
 use super::{array::stride, hash, lpm_trie};
 use crate::ffi::MapPlan;
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
-
 pub(crate) const HASH: i32 = 1;
 pub(crate) const ARRAY: i32 = 2;
 pub(crate) const PROG_ARRAY: i32 = 3;
@@ -37,7 +36,6 @@ pub(crate) const MAP_TYPE_MAX: i32 = 2048;
 
 // Extension callbacks own their state by id, without an SHM implementation pointer.
 pub(crate) const EXTENSION: i32 = MAP_TYPE_MAX;
-
 const NO_PREALLOC: u64 = 1;
 const NO_COMMON_LRU: u64 = 2;
 const NUMA: u64 = 4;
@@ -46,7 +44,6 @@ const WRONLY: u64 = 16;
 const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
-
 pub(crate) fn is_gpu(t: i32) -> bool {
     matches!(
         t,
@@ -59,7 +56,6 @@ pub(crate) fn is_gpu(t: i32) -> bool {
             | GPU_RINGBUF_MAP
     )
 }
-
 pub(crate) fn plan(
     t: i32,
     key: u32,
@@ -154,7 +150,6 @@ pub(crate) fn plan(
     }
     plan
 }
-
 impl MapPlan {
     pub(crate) fn width(&self) -> usize {
         if self.slots != 0 || self.array_kind == 1 {
@@ -185,32 +180,23 @@ pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out
         3 | 7 => FD_ACCESS,
         _ => return -EINVAL as i32,
     };
-    if sys && flags & deny != 0 {
-        return -EPERM as i32;
-    }
+    return_if!(sys && flags & deny != 0, -EPERM as i32);
     match op {
         1 | 2 if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => -EINVAL as i32,
         3 if (backend == HASH && t != HASH_OF_MAPS) || backend == QUEUE => {
-            if out {
-                0
-            } else {
-                -EINVAL as i32
-            }
+            return_if!(out, 0);
+            -EINVAL as i32
         }
         3 if backend != STACK_TRACE => -ENOTSUP as i32,
         5 | 6 if backend == BLOOM_FILTER => 0,
         5..=7 if backend == QUEUE => {
-            if op == 5 || out {
-                0
-            } else {
-                -EINVAL as i32
-            }
+            return_if!(op == 5 || out, 0);
+            -EINVAL as i32
         }
         5..=7 => -ENOTSUP as i32,
         _ => 0,
     }
 }
-
 pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 {
     match t {
         PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u32).wrapping_mul(ncpu),
@@ -218,7 +204,6 @@ pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 
         _ => size,
     }
 }
-
 #[test]
 fn op_policy_and_value_sizing() {
     assert_eq!(check_op(0, HASH, HASH, WRONLY, true, false), -EPERM as i32);

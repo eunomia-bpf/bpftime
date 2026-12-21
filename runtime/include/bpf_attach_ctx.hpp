@@ -35,7 +35,8 @@ class scoped_test_run_prog_cache {
 	scoped_test_run_prog_cache() = default;
 	~scoped_test_run_prog_cache()
 	{
-		bpftime_tls_state()->cache = prev;
+		if (state)
+			state->cache = prev;
 		bpftime_rs_drop_targets(head);
 	}
 	scoped_test_run_prog_cache(const scoped_test_run_prog_cache &) = delete;
@@ -44,7 +45,8 @@ class scoped_test_run_prog_cache {
 
     private:
 	const void *head = nullptr;
-	const void **prev = std::exchange(bpftime_tls_state()->cache, &head);
+	HelperTls *state = bpftime_tls_state();
+	const void **prev = state ? std::exchange(state->cache, &head) : nullptr;
 };
 
 } // namespace bpftime

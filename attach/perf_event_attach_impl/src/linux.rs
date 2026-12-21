@@ -15,6 +15,7 @@ use tls::Tls;
 
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
+type Name = *const c_char;
 // LP64 mutex plus state word, as in the runtime's generated header.
 type ShmLock =
     UnsafeCell<[u64; 6 + cfg!(all(target_arch = "aarch64", target_env = "gnu")) as usize]>;
@@ -82,7 +83,11 @@ fn comm_ptr(name: &[c_char; 16]) -> *const c_char {
     }
 }
 unsafe fn exec(p: Ptr, sample: &PerfSample, data: Ptr, len: usize) {
-    let slot = &raw mut (*bpftime_tls_state()).sample;
+    let tls = bpftime_tls_state();
+    if tls.is_null() {
+        return;
+    }
+    let slot = &raw mut (*tls).sample;
     let old = slot.replace(sample);
     bpftime_rs_exec(p, data, len, &mut 0, false, null_mut());
     slot.write(old);
@@ -91,6 +96,10 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
     let Some(ring) = bpftime_async_ring().as_ref() else {
         return 0;
     };
+    let tls = bpftime_tls_state();
+    if tls.is_null() {
+        return 0;
+    }
     let mut drained = 0;
     for _ in 0..ring.capacity {
         let i = (*cursor & ring.mask) as i32;
@@ -111,7 +120,7 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
                 let n = s.ctx_len as usize;
                 if !p.is_null() && n > 0 && n <= s.ctx_buf.len() {
                     let mut data = s.ctx_buf;
-                    let depth = &raw mut (*bpftime_tls_state()).depth;
+                    let depth = &raw mut (*tls).depth;
                     let prev = depth.replace(s.tail_call_depth.into());
                     let vcpu = ring.real_ncpu as i32 + i;
                     let cpu = if s.tail_call_depth > 0 { vcpu } else { -1 };

@@ -2,11 +2,6 @@
 //! Runtime records have the same layout in both archives. Only opaque
 //! pointers cross the boundary for storage owned by other components.
 use super::*;
-use core::sync::atomic::{AtomicU32, AtomicU64};
-#[cfg(feature = "verifier")]
-type Address = unsafe extern "C" fn();
-type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 
 unsafe extern "C" {
     pub fn bpftime_fd_hooks(

@@ -57,49 +57,54 @@ struct Link {
     active: AtomicU32,
 }
 #[repr(C)]
-struct Callbacks {
-    active: extern "C" fn() -> bool,
-    generation: extern "C" fn() -> u64,
-    ip: extern "C" fn(*mut bool) -> u64,
-    set: extern "C" fn(u64, u64) -> u64,
+struct SignalHooks {
+    ip: unsafe extern "C" fn(*mut bool) -> u64,
+    set: unsafe extern "C" fn(u64, u64) -> u64,
 }
-unsafe fn callbacks() -> Option<&'static Callbacks> {
-    ATTACH.load(Acquire).cast::<Callbacks>().as_ref()
+unsafe fn signal_hooks() -> Option<&'static SignalHooks> {
+    ATTACH.load(Acquire).cast::<SignalHooks>().as_ref()
+}
+unsafe fn callbacks() -> &'static sys::task::Callbacks {
+    &*sys::task::bpftime_callback_state()
 }
 pub(crate) unsafe fn callback_active() -> bool {
-    callbacks().is_some_and(|c| (c.active)())
+    callbacks().depth != 0
 }
 #[cfg(target_os = "linux")]
 pub(super) unsafe fn event_generation(config: &mut u32) -> u64 {
     let c = &*bpftime_config();
     let bytes = c.probe_read_window_bytes.min(512);
     *config = (bytes + 1) | (c.probe_read_lookbehind_bytes.min(bytes) << 13);
-    callbacks().map_or(0, |c| (c.generation)())
+    callbacks().generation
 }
 pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
-    callbacks().map_or(-EINVAL as u64, |c| (c.set)(ctx, v))
+    let c = callbacks();
+    return_if!(
+        !c.signal.is_null(),
+        signal_hooks().map_or(-EINVAL as u64, |h| (h.set)(ctx, v))
+    );
+    let set = some_or_return!(c.function, -EINVAL as u64);
+    set(c.context, ctx, v);
+    0
 }
 unsafe fn link() -> Option<&'static Link> {
-    bpftime_rs_current_link().cast::<Link>().as_ref()
+    current_link().cast::<Link>().as_ref()
 }
 pub(crate) unsafe fn callback_value(ip: bool, signal: *mut bool) -> u64 {
-    let addr = callbacks().map_or(0, |c| (c.ip)(signal));
-    if ip {
-        addr
+    let c = callbacks();
+    *signal = !c.signal.is_null() || c.signal_depth != 0 && c.depth != 0;
+    return_if!(!ip, link().and_then(|l| l.cookie).unwrap_or(0));
+    if !c.signal.is_null() {
+        signal_hooks().map_or(0, |h| (h.ip)(signal))
     } else {
-        link().and_then(|l| l.cookie).unwrap_or(0)
+        c.ip as u64
     }
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_get_current_thread_cookie(out: *mut u64) -> i32 {
-    if let Some(v) = link().and_then(|l| l.cookie) {
-        if !out.is_null() {
-            *out = v
-        }
-        1
-    } else {
-        0
-    }
+    let v = some_or_return!(link().and_then(|l| l.cookie), 0);
+    write_out(out, v);
+    1
 }
 // Local objects are mapped at setup. They must never alias shared payloads.
 unsafe fn local<T>(n: usize) -> *mut T {
@@ -112,11 +117,8 @@ unsafe fn local<T>(n: usize) -> *mut T {
         0x1002
     };
     let p = mmap(null_mut(), n, 3, flags, -1, 0);
-    if p as isize == -1 {
-        null_mut()
-    } else {
-        p.cast()
-    }
+    return_if!(p as isize == -1, null_mut());
+    p.cast()
 }
 unsafe fn unmap<T>(p: *mut T, n: usize) {
     if !p.is_null() {
@@ -143,9 +145,7 @@ pub(super) unsafe fn walk_stack(out: *mut StackWalk) -> i32 {
     let n = b.ops.stack.map_or(-ENOTSUP as i32, |f| {
         f(b.object, (*out).frames.as_mut_ptr(), 127)
     });
-    if n > 127 {
-        return -EFAULT as i32;
-    }
+    return_if!(n > 127, -EFAULT as i32);
     (*out).count = n.max(0) as usize;
     n
 }
@@ -165,12 +165,8 @@ pub unsafe extern "C" fn bpftime_attach_ctx_register_ops(
     ops: Ptr,
     obj: Ptr,
 ) -> i32 {
-    let Some(o) = ops.cast::<Ops>().as_ref() else {
-        return -EINVAL as i32;
-    };
-    if o.signal {
-        return -ENOTSUP as i32;
-    }
+    let o = some_or_return!(ops.cast::<Ops>().as_ref(), -EINVAL as i32);
+    return_if!(o.signal, -ENOTSUP as i32);
     bpftime_register_backend(ctx, types, n, ops, obj)
 }
 #[no_mangle]
@@ -193,19 +189,19 @@ pub unsafe extern "C" fn bpftime_register_backend(
     {
         return -EINVAL as i32;
     }
-    if n > 64 {
-        return -ENOMEM as i32;
-    }
-    if !obj.is_null() && c.backends.iter().take(c.len).any(|b| b.object == obj) {
-        return -sys::EEXIST as i32;
-    }
-    let Some(b) = c.backends.get_mut(c.len) else {
-        return if c.registry.lookup(*types) >= 0 {
+    return_if!(n > 64, -ENOMEM as i32);
+    return_if!(
+        !obj.is_null() && c.backends.iter().take(c.len).any(|b| b.object == obj),
+        -sys::EEXIST as i32
+    );
+    let b = some_or_return!(
+        c.backends.get_mut(c.len),
+        if c.registry.lookup(*types) >= 0 {
             -sys::EEXIST as i32
         } else {
             -ENOMEM as i32
-        };
-    };
+        }
+    );
     *b = Backend {
         ops: *o,
         object: obj,
@@ -218,16 +214,12 @@ pub unsafe extern "C" fn bpftime_register_backend(
     }
     rc
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
-    backend(ctx.cast(), ty).map_or(null_mut(), |b| b.object)
-}
+export!(unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr =>
+    backend(ctx.cast(), ty).map_or(null_mut(), |b| b.object));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
     let c = ctx.cast::<Context>();
-    if c.is_null() || fd as usize >= (*c).n {
-        return null_mut();
-    }
+    return_if!(c.is_null() || fd as usize >= (*c).n, null_mut());
     (*(*c).slots.add(fd as usize)).program
 }
 pub(crate) unsafe fn attached_program(fd: i32) -> *const ProgState {
@@ -239,9 +231,7 @@ pub(crate) unsafe fn destroy_program(owner: *const u8) {
     unmap(p, size_of::<ProgState>() + 40 + (*p).count * 8)
 }
 unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
-    if name.is_null() || f.is_null() {
-        return -EINVAL as i32;
-    }
+    return_if!(name.is_null() || f.is_null(), -EINVAL as i32);
     bpftime_rs_register(p.cast(), id, name, f)
 }
 #[no_mangle]
@@ -263,13 +253,12 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
 }
 unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     let h = get(fd, 3).ok_or(-ENOENT as i32)?;
-    if h.aux == 0 || h.len / 8 != h.aux || h.data().is_null() {
-        return Err(-EINVAL as i32);
-    }
+    return_if!(
+        h.aux == 0 || h.len / 8 != h.aux || h.data().is_null(),
+        Err(-EINVAL as i32)
+    );
     let p = local::<ProgState>(size_of::<ProgState>() + 40 + h.len);
-    if p.is_null() {
-        return Err(-ENOMEM as i32);
-    }
+    return_if!(p.is_null(), Err(-ENOMEM as i32));
     let label = p.add(1).cast::<c_char>();
     copy_nonoverlapping(h.name.as_ptr(), label, 40);
     (*p).name = label;
@@ -308,8 +297,8 @@ pub(crate) unsafe fn create_program(fd: i32) -> Program {
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
-    l.active.fetch_add(1, AcqRel);
     let t = platform::tls();
+    l.active.fetch_add(1, AcqRel);
     let prev = t.entry.replace((mem as u64, n, data));
     let rc = bpftime_rs_exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
     t.entry.set(prev);
@@ -346,9 +335,7 @@ unsafe fn arm_cuda(c: *mut Context, b: &Backend, event: Ptr, p: &ProgState, ty: 
 unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     let err = -ENOENT as i32;
     let h = get(fd, 0).ok_or(err)?;
-    if fd as usize >= (*c).n {
-        return Err(err);
-    }
+    return_if!(fd as usize >= (*c).n, Err(err));
     let s = (*c).slots.add(fd as usize);
     match h.kind {
         3 if (*s).program.is_null() => {
@@ -361,13 +348,12 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             if !h.custom && !matches!(h.ty, 8 | 9) {
                 let mut pos = 0;
                 if h.ty != 2 {
-                    if late && b.ops.mapped.is_some_and(|f| !f(b.object, arg)) {
-                        return Err(err);
-                    }
+                    return_if!(
+                        late && b.ops.mapped.is_some_and(|f| !f(b.object, arg)),
+                        Err(err)
+                    );
                     let bytes = name_bytes(arg);
-                    if bytes.len() >= 2048 {
-                        return Err(err);
-                    }
+                    return_if!(bytes.len() >= 2048, Err(err));
                     pos = bytes.len();
                     copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), pos);
                     buf.as_mut_ptr().add(pos).write(b':');
@@ -388,9 +374,7 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
                 arg = buf.as_ptr().cast()
             }
             let rc = b.ops.parse.ok_or(err)?(b.object, arg, &raw mut (*s).event);
-            if rc < 0 {
-                return Err(rc);
-            }
+            return_if!(rc < 0, Err(rc));
             (*s).backend = b;
         }
         2 if (*s).link.is_null() => {
@@ -410,14 +394,10 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             }
             if b.ops.signal {
                 let rc = bpftime_rs_load(p, true, null_mut());
-                if rc < 0 {
-                    return Err(rc);
-                }
+                return_if!(rc < 0, Err(rc));
             }
             let l = local::<Link>(size_of::<Link>());
-            if l.is_null() {
-                return Err(-ENOMEM as i32);
-            }
+            return_if!(l.is_null(), Err(-ENOMEM as i32));
             l.write(Link {
                 ctx: c,
                 program: p,
@@ -442,12 +422,8 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     Ok(())
 }
 unsafe fn detach(s: &mut Slot) -> i32 {
-    let Some(l) = s.link.as_ref() else {
-        return -ENOENT as i32;
-    };
-    if l.active.load(Acquire) != 0 {
-        return -EBUSY as i32;
-    }
+    let l = some_or_return!(s.link.as_ref(), -ENOENT as i32);
+    return_if!(l.active.load(Acquire) != 0, -EBUSY as i32);
     let b = &*l.backend;
     let rc = b.ops.detach.map_or(-EINVAL as i32, |f| f(b.object, s.id));
     if rc >= 0 {
@@ -461,14 +437,10 @@ unsafe fn reset(c: *mut Context, close: bool, only_links: bool) -> i32 {
         let s = &mut *(*c).slots.add(i);
         if !s.link.is_null() {
             let rc = detach(s);
-            if rc < 0 && !close {
-                return rc;
-            }
+            return_if!(rc < 0 && !close, rc);
         }
     }
-    if only_links {
-        return 0;
-    }
+    return_if!(only_links, 0);
     if close {
         for b in (*c).backends.iter().take((*c).len) {
             if let Some(f) = b.ops.destroy {
@@ -503,36 +475,27 @@ unsafe fn reset(c: *mut Context, close: bool, only_links: bool) -> i32 {
     0
 }
 unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
-    if action == 3 {
-        return if (fd as usize) < (*c).n {
+    return_if!(
+        action == 3,
+        if (fd as usize) < (*c).n {
             detach(&mut *(*c).slots.add(fd as usize))
         } else {
             -ENOENT as i32
-        };
-    }
-    if action >= 4 {
-        return reset(c, action == 6, action == 4);
-    }
+        }
+    );
+    return_if!(action >= 4, reset(c, action == 6, action == 4));
     let n = segment::table().len();
-    if n == 0 {
-        return -ENOENT as i32;
-    }
+    return_if!(n == 0, -ENOENT as i32);
     let epoch = bpftime_epoch(false);
-    if action == 1 && epoch != (*c).epoch {
-        return 0;
-    }
+    return_if!(action == 1 && epoch != (*c).epoch, 0);
     if action == 0 && epoch != (*c).epoch {
         let rc = reset(c, false, false);
-        if rc < 0 {
-            return rc;
-        }
+        return_if!(rc < 0, rc);
         (*c).epoch = epoch
     }
     if n > (*c).n {
         let p = local::<Slot>(n * size_of::<Slot>());
-        if p.is_null() {
-            return -ENOMEM as i32;
-        }
+        return_if!(p.is_null(), -ENOMEM as i32);
         if (*c).n != 0 {
             copy_nonoverlapping((*c).slots, p, (*c).n);
             unmap((*c).slots, (*c).n * size_of::<Slot>())
@@ -542,9 +505,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     }
     let lock = if action == 1 {
         let f = bpftime_rs_lifecycle_lock(shm_name(), true);
-        if f < 0 {
-            return 0;
-        }
+        return_if!(f < 0, 0);
         if bpftime_epoch(false) != epoch {
             bpftime_rs_lifecycle_unlock(f);
             return 0;
@@ -563,9 +524,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     if let Some(f) = lock {
         bpftime_rs_lifecycle_unlock(f)
     }
-    if action != 0 {
-        return 0;
-    }
+    return_if!(action != 0, 0);
     let mut failures = 0;
     for i in 0..n {
         let s = &*(*c).slots.add(i);
@@ -608,12 +567,11 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
     let c = ctx.cast::<Context>();
-    if c.is_null() {
-        return -EINVAL as i32;
-    }
-    if (*c).busy.swap(true, AcqRel) {
-        return if action == 1 { 0 } else { -EBUSY as i32 };
-    }
+    return_if!(c.is_null(), -EINVAL as i32);
+    return_if!(
+        (*c).busy.swap(true, AcqRel),
+        if action == 1 { 0 } else { -EBUSY as i32 }
+    );
     let rc = pass(c, action, fd);
     (*c).busy.store(false, Release);
     rc
@@ -626,36 +584,21 @@ pub unsafe extern "C" fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed:
     }
     r.min(0)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 {
-    bpftime_ctx_run(ctx, 1, -1)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 {
-    bpftime_ctx_run(ctx, 4, -1)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 {
-    bpftime_ctx_run(ctx, 5, -1)
-}
+export!(unsafe fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 1, -1));
+export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 4, -1));
+export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 5, -1));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ctx_destroy(ctx: Ptr) {
     let c = ctx.cast::<Context>();
-    if c.is_null() {
-        return;
-    }
-    if bpftime_ctx_run(ctx, 6, -1) < 0 {
-        return;
-    }
+    return_if!(c.is_null());
+    return_if!(bpftime_ctx_run(ctx, 6, -1) < 0);
     let _ = GLOBAL.compare_exchange(c, null_mut(), AcqRel, Acquire);
     unmap((*c).slots, (*c).n * size_of::<Slot>());
     unmap(c, size_of::<Context>())
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 {
-    if ctx.is_null() {
-        return 0;
-    }
+    return_if!(ctx.is_null(), 0);
     let rc = bpftime_attach_ctx_destroy_all(ctx);
     if rc == 0 {
         bpftime_ctx_destroy(ctx)

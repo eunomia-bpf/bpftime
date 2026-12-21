@@ -34,12 +34,12 @@ fn main() {
             if name == "HelperEntry" && env::var_os("CARGO_FEATURE_VERIFIER").is_none() {
                 continue;
             }
-            let start = src.find(&format!("pub struct {name} {{")).unwrap();
-            let (record, _) = src[start..].split_once("\n}").unwrap();
+            let (_, fields) = src.split_once(&format!("{name} {{")).unwrap();
+            let (fields, _) = fields.split_once('}').unwrap();
             if name == "MapAttr" {
                 types.push_str("#[derive(Clone, Copy)]\n");
             }
-            types.push_str(&format!("#[repr(C)]\n{record}\n}}\n"));
+            types.push_str(&format!("#[repr(C)]\npub struct {name} {{{fields}}}\n"));
         }
     }
     std::fs::write(table.with_file_name("abi.rs"), types).unwrap();

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
-use super::helpers::tls;
+use super::helpers::local;
 use crate::ffi::{agent_config, identity};
 use core::ptr::null_mut;
 use core::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
+    AtomicBool, AtomicPtr, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-
 pub const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -22,68 +21,91 @@ pub unsafe fn tp() -> u64 {
     p
 }
 
-// Keep the 64 KiB task out of initial-exec TLS. The key only returns a
-// claimed slot on thread exit. Exhaustion is a helper miss, never a wait.
+// BTF offsets can reach the last word of the image. Exhaustion affects
+// only get_current_task, never callback admission or execution.
 pub const SIZE: usize = 65536;
 pub const TASK: usize = 0xffff_c0de_0000_0000;
 pub const STACK: usize = TASK + SIZE;
 const SLOTS: usize = 32;
 #[repr(align(64))]
-struct Pool([[u8; SIZE]; SLOTS]);
-static mut POOL: Pool = Pool([[0; SIZE]; SLOTS]);
-static USED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
-static KEY: AtomicU32 = AtomicU32::new(u32::MAX);
-extern "C" {
-    fn pthread_key_delete(key: u32) -> i32;
-    fn pthread_key_create(key: *mut u32, release: extern "C" fn(*mut u8)) -> i32;
-    fn pthread_setspecific(key: u32, p: *mut u8) -> i32;
+struct Images([[u8; SIZE]; SLOTS]);
+static mut POOL: Images = Images([[0; SIZE]; SLOTS]);
+// C layout in attach_callback.h. Pointers are owned by the active callback.
+#[repr(C)]
+pub struct Callbacks {
+    pub function: Option<unsafe extern "C" fn(*mut (), u64, u64)>,
+    pub context: *mut (),
+    pub ip: usize,
+    pub depth: u32,
+    pub suppressed: bool,
+    pub generation: u64,
+    pub signal: *mut (),
+    pub signal_depth: u32,
+    pub cpu_context: *mut (),
+    pub next_callback: *mut (),
 }
-extern "C" fn release(p: *mut u8) {
-    unsafe {
-        (*tls()).task = null_mut();
-    }
-    if let Some(used) = USED.get((p as usize).wrapping_sub(1)) {
-        used.store(false, Release)
-    }
+static USED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+#[cfg(target_os = "macos")]
+type Key = usize;
+#[cfg(target_os = "linux")]
+type Key = u32;
+static KEY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+extern "C" {
+    fn pthread_key_delete(key: Key) -> i32;
+    fn pthread_key_create(key: *mut Key, release: unsafe extern "C" fn(*mut u8)) -> i32;
+    fn pthread_setspecific(key: Key, p: *mut u8) -> i32;
+}
+unsafe extern "C" fn release(raw: *mut u8) {
+    (*local()).task.store(null_mut(), Release);
+    let i = raw.offset_from((&raw mut POOL.0).cast()) as usize / SIZE;
+    USED.get_unchecked(i).store(false, Release)
 }
 pub unsafe fn init() {
     let mut key = 0;
     if SUPPORTED && pthread_key_create(&mut key, release) == 0 {
-        // Higher glibc keys can allocate a second-level block on first use.
-        if !cfg!(target_env = "gnu") || key < 32 {
-            KEY.store(key, Release)
-        } else {
+        // Higher glibc keys may allocate a second-level block.
+        if cfg!(target_env = "gnu") && key >= 32 {
             pthread_key_delete(key);
+        } else {
+            #[cfg(target_os = "linux")]
+            let key = key as usize;
+            KEY.store(key, Release)
         }
     }
 }
 pub unsafe fn after_fork() {
     let key = KEY.load(Acquire);
-    if key != u32::MAX && !(*tls()).task.is_null() {
-        pthread_setspecific(key, null_mut());
+    let t = local();
+    if key != usize::MAX && !(*t).task.load(Acquire).is_null() {
+        pthread_setspecific(key as Key, null_mut());
     }
+    (&raw mut (*t).helper).write_bytes(0, 1);
+    (*t).task.store(null_mut(), Release);
     let _ = LAYOUT.compare_exchange(1, 0, Relaxed, Relaxed);
     for used in &USED {
         used.store(false, Relaxed)
     }
 }
-unsafe fn claim() -> *mut u8 {
+#[cold]
+unsafe fn claim(slot: &AtomicPtr<u8>) -> *mut u8 {
     let key = KEY.load(Acquire);
-    if key != u32::MAX {
-        for (i, used) in USED.iter().enumerate() {
-            if used.load(Relaxed) || used.swap(true, Acquire) {
-                continue;
-            }
-            if pthread_setspecific(key, (i + 1) as *mut u8) != 0 {
-                used.store(false, Release);
-                break;
-            }
-            let p = (&raw mut POOL.0).cast::<u8>().add(i * SIZE);
-            p.write_bytes(0, SIZE);
-            return p;
+    return_if!(key == usize::MAX, null_mut());
+    for (i, used) in USED.iter().enumerate() {
+        if used.load(Relaxed) || used.swap(true, Acquire) {
+            continue;
         }
+        let p = (&raw mut POOL.0).cast::<u8>().add(i * SIZE);
+        p.write_bytes(0, SIZE);
+        // A signal may already have installed a slot while we were claiming.
+        if let Err(old) = slot.compare_exchange(null_mut(), p, Release, Acquire) {
+            used.store(false, Release);
+            return old;
+        }
+        return_if!(pthread_setspecific(key as Key, p) == 0, p);
+        release(p);
+        break;
     }
-    null_mut()
+    slot.load(Acquire)
 }
 // Resolve optional BTF at registration, never inside the task helper.
 // Unregistered and racing callers see the conservative layout.
@@ -130,19 +152,20 @@ fn offset(layout: u64) -> i64 {
 pub fn tp_offset() -> i64 {
     offset(LAYOUT.load(Acquire))
 }
+#[cfg(target_os = "linux")]
+pub unsafe fn contains(src: usize, n: usize) -> bool {
+    let p = (*local()).task.load(Acquire);
+    !p.is_null() && crate::prog::helpers::contains(p as usize, SIZE, src, n)
+}
 pub unsafe fn current() -> u64 {
-    if !SUPPORTED {
-        return 0;
+    return_if!(!SUPPORTED, 0);
+    let t = local();
+    let slot = &(*t).task;
+    let mut p = slot.load(Acquire);
+    if p.is_null() {
+        p = claim(slot);
+        return_if!(p.is_null(), 0);
     }
-    let t = tls();
-    if (*t).task.is_null() {
-        let p = claim();
-        if p.is_null() {
-            return 0;
-        }
-        (*t).task = p;
-    }
-    let p = (*t).task;
     let layout = LAYOUT.load(Acquire);
     let off = offset(layout) as usize;
     let stack = stack_offset(layout);
@@ -161,9 +184,16 @@ pub unsafe fn current() -> u64 {
         }
     }
     if off <= SIZE - 8 {
-        p.add(off)
-            .cast::<u64>()
-            .write_unaligned((*t).sample.as_ref().map_or_else(|| tp(), |s| s.fsbase));
+        p.add(off).cast::<u64>().write_unaligned(
+            (*t).helper
+                .sample
+                .as_ref()
+                .map_or_else(|| tp(), |s| s.fsbase),
+        );
     }
     p as u64
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn bpftime_callback_state() -> *mut Callbacks {
+    &raw mut (*local()).callbacks
 }

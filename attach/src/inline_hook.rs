@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use super::{cstr, linux::symbol, maps, suppressed, Addr, Override, Str};
+use super::{
+    bpftime_callback_state, cstr, linux::symbol, maps, process_attach_callbacks_suppressed, Addr,
+    Override, Str,
+};
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use core::mem::size_of_val;
@@ -548,8 +551,13 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
 
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Site) {
     let site = &*site;
+    if process_attach_callbacks_suppressed.load(Acquire) {
+        return;
+    }
+    let state = bpftime_callback_state();
     let mut attempts = 0;
-    if suppressed()
+    if (*state).suppressed
+        || (*state).depth != 0
         || site
             .gate
             .try_update(Acquire, Relaxed, |n| {
@@ -571,26 +579,25 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Sit
         {
             continue;
         }
-        let depth = tls!("current_thread_attach_callback_depth", u32);
-        *depth = 1;
+        (*state).depth = 1;
         if first {
-            let generation = tls!("current_thread_attach_event_generation", u64);
-            *generation = (*generation).wrapping_add(1);
+            (*state).generation = (*state).generation.wrapping_add(1);
             first = false;
         }
-        let ip = tls!("current_thread_attach_func_ip", u64);
-        let old_ip = ip.replace((*c).ip);
+        let old_ip = core::mem::replace(&mut (*state).ip, (*c).ip as usize);
         let current = tls!("inline_current", *mut Context);
         *current = c;
-        let setter = tls!("curr_thread_override_return_callback", Override);
-        let old = setter.replace(Override {
-            set: if KIND == FILTER {
-                Some(set_result)
-            } else {
-                None
+        let old = core::mem::replace(
+            &mut (*state).override_cb,
+            Override {
+                set: if KIND == FILTER {
+                    Some(set_result)
+                } else {
+                    None
+                },
+                data: c.cast(),
             },
-            data: c.cast(),
-        });
+        );
         let mut regs = registers(&*c, KIND == LEAVE);
         let mut result = 0;
         let replace = link.kind == REPLACE;
@@ -603,10 +610,10 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Sit
         if replace && rc >= 0 {
             set_result(c.cast(), 0, result);
         }
-        *setter = old;
+        (*state).override_cb = old;
         *current = null_mut();
-        *ip = old_ip;
-        *depth = 0;
+        (*state).ip = old_ip;
+        (*state).depth = 0;
     }
     *reader = core::ptr::null();
     site.unpin();

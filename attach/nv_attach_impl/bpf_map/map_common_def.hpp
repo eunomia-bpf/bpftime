@@ -9,6 +9,9 @@
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #include <cstdint>
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <atomic>
 #include <chrono>
@@ -17,8 +20,6 @@
 
 namespace bpftime
 {
-
-using shm_map_slot=uint32_t;
 
 static inline bool check_update_flags(uint64_t flags)
 {

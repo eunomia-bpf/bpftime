@@ -5,8 +5,13 @@ use super::*;
 use core::{
     mem::{transmute, zeroed},
     ptr::{copy_nonoverlapping, null},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
+#[cfg(feature = "verifier")]
+type Address = unsafe extern "C" fn();
+type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+include!(concat!(env!("OUT_DIR"), "/abi.rs"));
+
 mod abi;
 use abi::*;
 mod analysis;

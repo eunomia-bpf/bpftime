@@ -62,19 +62,11 @@ class attach_callback_scope {
 	bool active = bpftime_enter_callback();
 };
 
-// A signal backend supplies already allocated callback state. Keep only a
-// trivially initialized pointer in static TLS: accessing this path must not
-// call __tls_get_addr or register a TLS destructor after late dlopen.
 struct signal_callback_context {
 	uintptr_t function_ip = 0;
 	std::optional<uint64_t> cookie;
 	void (*override_return)(uint64_t, uint64_t) noexcept = nullptr;
 };
-BPFTIME_ATTACH_TLS_IE
-inline thread_local signal_callback_context *current_signal_callback = nullptr;
-BPFTIME_ATTACH_TLS_IE
-inline thread_local unsigned signal_handler_depth = 0;
-#undef BPFTIME_ATTACH_TLS_IE
 
 class attach_callback_suppression_scope {
     public:
@@ -215,9 +207,7 @@ inline uint64_t bpftime_set_retval(uint64_t value) noexcept
 } // extern "C"
 namespace bpftime::attach {
 inline const bool published=[]{
- static struct {bool (*active)();uint64_t (*generation)();uint64_t (*ip)(bool*);uint64_t (*set)(uint64_t,uint64_t);} callbacks{
- []{return current_thread_attach_callback_depth!=0;},
- []{return uint64_t(current_thread_attach_event_generation);},
+ static struct {uint64_t (*ip)(bool*);uint64_t (*set)(uint64_t,uint64_t);} callbacks{
  [](bool *signal) -> uint64_t { *signal=current_signal_callback!=nullptr;return *signal?current_signal_callback->function_ip:current_thread_attach_func_ip;},
  bpftime_override_return};
  bpftime_set_hooks(3,&callbacks);return true;

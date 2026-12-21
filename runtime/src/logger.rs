@@ -6,16 +6,13 @@ use crate::ffi::{LogRecord, LogRing};
 use crate::shm::ring::{Ring, Wrap};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering::*};
-
 const STRIDE: usize = 1024;
 pub const MAX: usize = STRIDE - 16;
 const BUSY: u64 = u64::MAX;
-
 impl LogRing {
     pub fn slots(&self) -> usize {
         core::mem::size_of_val(&self.data) / STRIDE
     }
-
     fn ring(&self) -> Option<Ring> {
         Ring::new(
             self.data.as_ptr().cast(),
@@ -24,20 +21,16 @@ impl LogRing {
             core::mem::size_of_val(&self.data),
         )
     }
-
     fn slot(&self, offset: usize) -> Option<(&AtomicU64, &AtomicU64, &[AtomicU64])> {
         match self.data.get(offset / 8..offset / 8 + STRIDE / 8)? {
             [tag, level, words @ ..] => Some((tag, level, words)),
             _ => None,
         }
     }
-
     pub fn push(&self, level: i32, bytes: &[u8]) -> Option<()> {
         let ring = self.ring()?;
         let pos = self.head.load(Acquire);
-        if !pos.is_multiple_of(STRIDE as u64) {
-            return None;
-        }
+        return_if!(!pos.is_multiple_of(STRIDE as u64), None);
         let slot = ring
             .reserve(pos, self.tail.load(Acquire), STRIDE, Wrap::Pad)
             .ok()?;
@@ -48,9 +41,7 @@ impl LogRing {
         // A producer that died here costs at most one slot. Never overwrite
         // a suspended writer or let a late writer claim a newer generation.
         let old = tag.load(Acquire);
-        if old > pos {
-            return None;
-        }
+        return_if!(old > pos, None);
         tag.compare_exchange(old, BUSY, Acquire, Relaxed).ok()?;
         kind.store(level as u64, Relaxed);
         let mut input = bytes.iter().copied();
@@ -61,7 +52,6 @@ impl LogRing {
         tag.store(pos + 1 + bytes.len().min(MAX) as u64, Release);
         Some(())
     }
-
     pub fn drain(&self, records: &mut [MaybeUninit<LogRecord>]) -> usize {
         let Some(ring) = self.ring() else { return 0 };
         let mut count = 0;
@@ -109,11 +99,9 @@ impl LogRing {
         count
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn drain_skips_a_dead_producer_without_reusing_its_slot() {
         let ring = LogRing {

@@ -1,5 +1,4 @@
 #include "nv_gpu_array_map.hpp"
-#include "bpftime_internal.h"
 #include "bpftime_shm.hpp"
 #include "bpftime_config.hpp"
 #include "robust_shm_mutex.hpp"

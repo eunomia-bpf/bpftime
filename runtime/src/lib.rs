@@ -16,7 +16,6 @@
 #![no_std]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
-
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -26,6 +25,47 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
+// Short-circuit validation without evaluating the error path on success.
+macro_rules! return_if {
+    ($condition:expr) => {
+        return_if!($condition, ())
+    };
+    ($condition:expr, $value:expr $(,)?) => {
+        if $condition {
+            return $value;
+        }
+    };
+}
+
+// A failed lookup at the ABI edge must return the caller's sentinel.
+macro_rules! some_or_return {
+    ($value:expr, $miss:expr $(,)?) => {
+        match $value {
+            Some(v) => v,
+            None => return $miss,
+        }
+    };
+}
+
+// Single-expression C entry points share the same export attributes.
+// The header generator reads each signature directly from the invocation.
+macro_rules! export {
+    (unsafe fn $($rest:tt)*) => { export!(@emit [unsafe] $($rest)*); };
+    (fn $($rest:tt)*) => { export!(@emit [] $($rest)*); };
+    (@emit [$($s:tt)*] $name:ident($($arg:tt)*) $(-> $ret:ty)? => $body:expr) => {
+        #[no_mangle]
+        pub $($s)* extern "C" fn $name($($arg)*) $(-> $ret)? { $body }
+    };
+}
+
+// Only these records are shared with C. Keep private Rust layouts out of the header.
+macro_rules! record {
+    ($name:ident { $($field:ident: $ty:ty),* $(,)? } $(, $derive:ident)*) => {
+        #[repr(C)]
+        #[derive($($derive),*)]
+        pub struct $name { $(pub(crate) $field: $ty,)* }
+    };
+}
 mod attach;
 mod config;
 mod ffi;

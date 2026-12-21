@@ -9,12 +9,9 @@ impl crate::ffi::ProgState {
         self.async_bits = 0;
         self.async_cache.store(0, Relaxed);
     }
-
     pub fn flags(&self, gen: u64, compute: impl FnOnce() -> u8) -> u8 {
         let old = self.async_cache.load(Acquire);
-        if old >> 4 == gen {
-            return old as u8 & 15;
-        }
+        return_if!(old >> 4 == gen, old as u8 & 15);
         let flags = compute() & 15;
         self.async_cache.store(gen << 4 | flags as u64, Release);
         flags
@@ -50,7 +47,6 @@ pub fn execute(
     t.entry.set(saved);
     rc
 }
-
 pub(crate) mod audit;
 pub(crate) mod helpers;
 pub(crate) mod ufunc;

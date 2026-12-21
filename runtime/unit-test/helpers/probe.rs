@@ -22,6 +22,70 @@ unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
     assert_eq!(munmap(p, (count + 2) * n), 0);
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn task_helpers_share_only_the_calling_threads_storage() {
+    use sys::task::{SIZE, STACK, TASK};
+    isolated(|| unsafe {
+        // Native fixtures register the host BTF layout. Without them the
+        // synthetic stack field uses the fallback offset.
+        let (mut stack, mut tp, mut pid, mut tgid) = (-1, -1, -1, -1);
+        kernel_layout(&mut stack, &mut tp, &mut pid, &mut tgid);
+        let stack = usize::try_from(stack)
+            .ok()
+            .filter(|&n| n <= SIZE - 8)
+            .unwrap_or(4096);
+        sys::task::prepare();
+        let check = || {
+            assert_eq!(current_task_addr(0, 0, 0, 0, 0), TASK as u64);
+            let base = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
+            assert_ne!(base, 0);
+            assert!(sys::task::contains(base, SIZE));
+            for (pos, value) in [
+                (sys::task::tp_offset() as usize, sys::task::tp() as usize),
+                (stack, STACK),
+            ] {
+                assert!(pos <= SIZE - 8);
+                for src in [TASK + pos, base + pos] {
+                    let mut word = !value;
+                    assert_eq!(read(&raw mut word as usize, src, 8), 0);
+                    assert_eq!(word, value);
+                }
+            }
+            base
+        };
+        let base = check();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut byte = 0u8;
+                assert_eq!(
+                    bpftime_probe_read(&raw mut byte as usize, 1, TASK, 0, 0),
+                    -EFAULT
+                );
+                assert_ne!(base, check());
+            });
+        });
+        assert_eq!(bpftime_get_current_task(0, 0, 0, 0, 0) as usize, base);
+        let mut buf = [0xab_u8; 8];
+        let dst = buf.as_mut_ptr() as usize;
+        for end in [STACK, STACK + SIZE] {
+            assert_eq!(bpftime_probe_read(dst, 8, end - 7, 0, 0), -EFAULT);
+            assert_eq!(bpftime_probe_read(dst, 8, end - 8, 0, 0), 0);
+            assert_eq!(buf, [0; 8]);
+        }
+        assert_eq!(write(base + SIZE - 3, b"abc".as_ptr() as usize, 3), 0);
+        let read = |n| bpf_probe_read_str(dst, n, (STACK - 3) as u64, 0, 0);
+        assert_eq!(read(3), 3);
+        assert_eq!(&buf[..3], b"ab\0");
+        assert_eq!(read(8), -EFAULT);
+        assert_eq!(buf, [0; 8]);
+        assert_eq!(bpf_probe_read_str(dst, 8, STACK as u64, 0, 0), 1);
+    });
+}
+
 #[test]
 fn copy_and_faults() {
     unsafe {
@@ -123,41 +187,20 @@ fn preserves_sigsegv_handlers() {
 ))]
 mod window {
     use super::*;
-    use core::cell::Cell;
 
-    // Drive the same per-thread callback hooks as the native attach scope.
-    std::thread_local! { static EVENT: Cell<u64> = const { Cell::new(0) }; }
-    extern "C" fn active() -> bool {
-        generation() % 2 == 1
-    }
-    extern "C" fn generation() -> u64 {
-        EVENT.get()
-    }
-    extern "C" fn ip(_: *mut bool) -> u64 {
-        0
-    }
-    extern "C" fn set(_: u64, _: u64) -> u64 {
-        0
-    }
     fn event(body: impl FnOnce()) {
-        EVENT.set(generation() + 1);
-        assert!(unsafe { callback_active() });
-        body();
-        EVENT.set(generation() + 1);
+        unsafe {
+            let state = sys::task::bpftime_callback_state();
+            (*state).depth += 1;
+            (*state).generation += 1;
+            assert!(callback_active());
+            body();
+            (*state).depth -= 1;
+        }
     }
     fn checked(body: impl FnOnce()) {
         if option_env!("BPFTIME_CHECK_READ") != Some("0") {
-            isolated(|| {
-                let mut hooks = Callbacks {
-                    active,
-                    generation,
-                    ip,
-                    set,
-                };
-                bpftime_set_hooks(3, (&raw mut hooks).cast());
-                body();
-                bpftime_set_hooks(3, null_mut());
-            })
+            isolated(body)
         }
     }
 

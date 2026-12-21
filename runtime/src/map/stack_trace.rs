@@ -9,16 +9,13 @@ const WRITING: u64 = u64::MAX;
 pub(crate) fn valid(h: Option<&StackTraceMap>) -> Option<&StackTraceMap> {
     h.filter(|m| !m.slots.is_null())
 }
-
 impl StackTraceMap {
     #[forbid(unsafe_code)]
     fn slot(&self, i: u32) -> *mut u64 {
         self.slots.wrapping_add(i as usize * self.stride as usize)
     }
     unsafe fn equal(&self, i: u32, n: u32, frames: *const u64, by_hash: bool) -> bool {
-        if by_hash {
-            return true;
-        }
+        return_if!(by_hash, true);
         let slot = self.slot(i);
         atom64(slot).load(Acquire) == n as u64 + 1
             && (0..n as usize).all(|j| {
@@ -28,9 +25,7 @@ impl StackTraceMap {
 }
 #[forbid(unsafe_code)]
 pub(crate) fn layout(n: u32, depth: u32) -> Option<(u32, u32, usize)> {
-    if n == 0 {
-        return None;
-    }
+    return_if!(n == 0, None);
     let pool = n;
     let stride = depth.checked_add(1)?;
     Some((
@@ -63,9 +58,7 @@ fn combine(seed: u64, value: u64) -> u64 {
 }
 #[forbid(unsafe_code)]
 pub(crate) fn hash_frames(count: usize, missing: bool, read: impl Fn(usize) -> u64) -> u64 {
-    if missing && count != 0 {
-        return 0;
-    }
+    return_if!(missing && count != 0, 0);
     (0..count).fold(combine(0, count as u64), |seed, i| combine(seed, read(i)))
 }
 pub(crate) unsafe fn fill(
@@ -74,9 +67,10 @@ pub(crate) unsafe fn fill(
     count: usize,
     (reuse, fast): (u8, u8),
 ) -> i64 {
-    if m.max_entries == 0 || (frames.is_null() && count != 0) {
-        return -EINVAL;
-    }
+    return_if!(
+        m.max_entries == 0 || (frames.is_null() && count != 0),
+        -EINVAL
+    );
     let n = count.min(m.max_stack_entries as usize) as u32;
     let id = hash_frames(count, false, |i| frames.add(i).read_unaligned())
         .checked_rem(m.max_entries as u64)
@@ -84,23 +78,17 @@ pub(crate) unsafe fn fill(
     let slot = m.slot(id);
     let state = atom64(slot);
     let old = state.load(Acquire);
-    if old == WRITING {
-        return -EBUSY;
-    }
+    return_if!(old == WRITING, -EBUSY);
     if old != 0 {
-        if m.equal(id, n, frames, fast != 0) {
-            return id.into();
-        }
-        if reuse == 0 {
-            return -EEXIST;
-        }
+        return_if!(m.equal(id, n, frames, fast != 0), id.into());
+        return_if!(reuse == 0, -EEXIST);
     }
-    if state
-        .compare_exchange(old, WRITING, AcqRel, Acquire)
-        .is_err()
-    {
-        return -EBUSY;
-    }
+    return_if!(
+        state
+            .compare_exchange(old, WRITING, AcqRel, Acquire)
+            .is_err(),
+        -EBUSY
+    );
     for i in 0..m.max_stack_entries as usize {
         let value = if i < n as usize {
             ptr::read_unaligned(frames.add(i))
@@ -113,30 +101,24 @@ pub(crate) unsafe fn fill(
     id as i64
 }
 pub(crate) unsafe fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
-    if key >= m.max_entries {
-        return ptr::null_mut();
-    }
+    return_if!(key >= m.max_entries, ptr::null_mut());
     match atom64(m.slot(key)).load(Acquire) {
         0 | WRITING => ptr::null_mut(),
         _ => m.slot(key).add(1),
     }
 }
 pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
-    if key >= m.max_entries {
-        return -ENOENT;
-    }
+    return_if!(key >= m.max_entries, -ENOENT);
     let state = atom64(m.slot(key));
     let current = state.load(Acquire);
-    if current == 0 {
-        return -ENOENT;
-    }
-    if current == WRITING
-        || state
-            .compare_exchange(current, WRITING, AcqRel, Acquire)
-            .is_err()
-    {
-        return -EBUSY;
-    }
+    return_if!(current == 0, -ENOENT);
+    return_if!(
+        current == WRITING
+            || state
+                .compare_exchange(current, WRITING, AcqRel, Acquire)
+                .is_err(),
+        -EBUSY
+    );
     if !out.is_null() {
         for i in 0..m.max_stack_entries as usize {
             ptr::write_unaligned(out.add(i), atom64(m.slot(key).add(i + 1)).load(Acquire));
@@ -146,19 +128,13 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     0
 }
 pub(crate) unsafe fn next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
-    let Some(m) = valid(h.as_ref()) else {
-        return -EINVAL;
-    };
-    if next.is_null() {
-        return -EINVAL;
-    }
+    let m = some_or_return!(valid(h.as_ref()), -EINVAL);
+    return_if!(next.is_null(), -EINVAL);
     let start = if key.is_null() {
         0
     } else {
         let k = ptr::read_unaligned(key);
-        if k >= m.max_entries {
-            return -ENOENT;
-        }
+        return_if!(k >= m.max_entries, -ENOENT);
         k + 1
     };
     for i in start..m.max_entries {

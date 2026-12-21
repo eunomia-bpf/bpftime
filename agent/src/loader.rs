@@ -130,11 +130,10 @@ pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
     }
 }
 pub(super) unsafe fn attach_handlers(ctx: Ptr) -> i32 {
-    let flag = tls!("current_thread_attach_callbacks_suppressed", u8);
-    let old = flag.replace(1);
+    let old = suppress_callbacks(true);
     let mut failed = 0;
     let rc = bpftime_attach_ctx_init_from_handlers(ctx, &mut failed);
-    flag.write(old);
+    suppress_callbacks(old);
     match rc {
         ..0 => rc,
         _ => failed,

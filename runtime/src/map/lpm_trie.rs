@@ -19,7 +19,6 @@
 //!
 //! All state is caller-owned; no heap, globals or allocation. Checked offsets
 //! and indices keep every path panic-free.
-
 use crate::sys::{
     align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, EBUSY,
     EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
@@ -62,7 +61,6 @@ pub(crate) struct Header {
 }
 const _: () = assert!(core::mem::size_of::<NodeHdr>() == NODE_HDR_SIZE);
 const _: () = assert!(NODE_HDR_SIZE.is_multiple_of(8));
-
 #[forbid(unsafe_code)]
 impl Header {
     /// Checked geometry and total size; malformed parameters return `None`.
@@ -112,7 +110,6 @@ impl Header {
         self.node_base(idx).wrapping_add(self.val_off)
     }
 }
-
 impl Header {
     /// # Safety: `base` is null or a mapped `Header` region.
     pub(crate) unsafe fn at<'a>(base: *mut u8) -> Option<&'a Self> {
@@ -133,9 +130,7 @@ impl Header {
     }
     /// Big-endian bit `index`; out-of-range reads report zero like C++.
     unsafe fn bit(&self, data: *const u8, index: usize) -> usize {
-        if index >= self.max_prefixlen as usize {
-            return 0;
-        }
+        return_if!(index >= self.max_prefixlen as usize, 0);
         let byte = atom8(data.add(index / 8)).load(Ordering::Relaxed);
         ((byte >> (7 - index % 8)) & 1) as usize
     }
@@ -168,9 +163,7 @@ impl Header {
             return fresh;
         }
         let head = self.ring_head.load(Ordering::Relaxed);
-        if head == self.ring_tail.load(Ordering::Relaxed) {
-            return NIL;
-        }
+        return_if!(head == self.ring_tail.load(Ordering::Relaxed), NIL);
         let idx = self.ring_slot(head).load(Ordering::Relaxed);
         self.ring_head.store(head + 1, Ordering::Relaxed);
         // Move head before rewriting; readers checking it discard this walk.
@@ -186,9 +179,7 @@ impl Header {
     /// Build an unpublished node; null `value` creates a `FLAG_IM` node.
     unsafe fn new_node(&self, key: *const u8, prefixlen: u32, value: *const u8) -> u32 {
         let idx = self.alloc();
-        if idx == NIL {
-            return NIL;
-        }
+        return_if!(idx == NIL, NIL);
         let n = self.hdr(idx);
         n.child.get_unchecked(0).store(NIL, Ordering::Relaxed);
         n.child.get_unchecked(1).store(NIL, Ordering::Relaxed);
@@ -237,9 +228,7 @@ impl Header {
             if self.recycled(tail) {
                 continue;
             }
-            if found == NIL {
-                return fail(err_out, -ENOENT);
-            }
+            return_if!(found == NIL, fail(err_out, -ENOENT));
             // The FIFO ring keeps the inline value readable after deletion.
             return self.value(found);
         }
@@ -288,9 +277,7 @@ impl Header {
         value: *const u8,
         flags: u64,
     ) -> i64 {
-        if value.is_null() || flags > BPF_EXIST {
-            return -EINVAL;
-        }
+        return_if!(value.is_null() || flags > BPF_EXIST, -EINVAL);
         // `slot` addresses either root or a child field in the flat buffer.
         let mut slot = &self.root;
         let mut idx;
@@ -311,15 +298,12 @@ impl Header {
         if idx != NIL && self.hdr(idx).prefixlen.load(Ordering::Relaxed) as usize == matchlen {
             let n = self.hdr(idx);
             let is_im = n.flags.load(Ordering::Relaxed) & FLAG_IM != 0;
-            if flags == BPF_NOEXIST && !is_im {
-                return -EEXIST;
-            }
-            if flags == BPF_EXIST && is_im {
-                return -ENOENT;
-            }
-            if is_im && self.n_entries.load(Ordering::Relaxed) >= self.max_entries as u64 {
-                return -ENOSPC;
-            }
+            return_if!(flags == BPF_NOEXIST && !is_im, -EEXIST);
+            return_if!(flags == BPF_EXIST && is_im, -ENOENT);
+            return_if!(
+                is_im && self.n_entries.load(Ordering::Relaxed) >= self.max_entries as u64,
+                -ENOSPC
+            );
             atomic_store_bytes(self.value(idx), value, self.value_size as usize);
             if is_im {
                 self.n_entries.fetch_add(1, Ordering::Relaxed);
@@ -327,16 +311,13 @@ impl Header {
             }
             return 0;
         }
-        if flags == BPF_EXIST {
-            return -ENOENT;
-        }
-        if self.n_entries.load(Ordering::Relaxed) >= self.max_entries as u64 {
-            return -ENOSPC;
-        }
+        return_if!(flags == BPF_EXIST, -ENOENT);
+        return_if!(
+            self.n_entries.load(Ordering::Relaxed) >= self.max_entries as u64,
+            -ENOSPC
+        );
         let leaf = self.new_node(key, key_prefix, value);
-        if leaf == NIL {
-            return -ENOMEM;
-        }
+        return_if!(leaf == NIL, -ENOMEM);
         let mut top = leaf;
         if idx != NIL && matchlen == key_prefix as usize {
             // The new prefix covers idx: insert the leaf above it.
@@ -390,16 +371,14 @@ impl Header {
             trim2 = trim;
             trim = self.child(idx, key, plen);
         }
-        if idx == NIL {
-            return -ENOENT;
-        }
+        return_if!(idx == NIL, -ENOENT);
         let n = self.hdr(idx);
-        if n.prefixlen.load(Ordering::Relaxed) != key_prefix
-            || matchlen != key_prefix as usize
-            || n.flags.load(Ordering::Relaxed) & FLAG_IM != 0
-        {
-            return -ENOENT;
-        }
+        return_if!(
+            n.prefixlen.load(Ordering::Relaxed) != key_prefix
+                || matchlen != key_prefix as usize
+                || n.flags.load(Ordering::Relaxed) & FLAG_IM != 0,
+            -ENOENT
+        );
         let child0 = n.child.get_unchecked(0).load(Ordering::Relaxed);
         let child1 = n.child.get_unchecked(1).load(Ordering::Relaxed);
         if child0 != NIL && child1 != NIL {
@@ -438,7 +417,6 @@ impl Header {
         0
     }
 }
-
 #[forbid(unsafe_code)]
 pub(crate) fn checked_key(h: Option<&Header>, prefix: u32) -> Option<(&Header, u32)> {
     h.filter(|h| prefix <= h.max_prefixlen).map(|h| (h, prefix))
@@ -449,9 +427,10 @@ pub(crate) fn required_bytes(k: u32, v: u32, n: u32) -> usize {
 }
 #[forbid(unsafe_code)]
 pub(crate) fn init((k, v, n): (u32, u32, u32), len: usize, install: impl FnOnce(Header)) -> i64 {
-    let Some((h, _)) = Header::layout(k, v, n).filter(|(_, size)| *size <= len) else {
-        return -EINVAL;
-    };
+    let (h, _) = some_or_return!(
+        Header::layout(k, v, n).filter(|(_, size)| *size <= len),
+        -EINVAL
+    );
     install(h);
     0
 }

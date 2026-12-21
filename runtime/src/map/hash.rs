@@ -1,28 +1,24 @@
 //! Fixed-slot chains. Writers take only the affected bucket stripe.
 //! Geometry is immutable; mutable control uses atomics and shared bytes use raw pointers.
 #![allow(deprecated)]
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-
 use crate::sys::{
     align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes, offset,
     E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
 };
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 const SLOT_FREE: u32 = 0;
 const SLOT_FILLED: u32 = 1;
 const SLOT_WRITING: u32 = 2;
 const END_IDX: u32 = u32::MAX;
-
 const TAG_INC: u64 = 1u64 << 32;
 const TAG_MASK: u64 = !0xFFFF_FFFFu64;
 type Stripes = [crate::shm::lock::ShmLock];
 const TOUCHED: u32 = 1 << 31;
-
 #[repr(C)]
 struct Bucket {
     head_idx: AtomicU32,
     del_gen: AtomicU32,
 }
-
 #[repr(C)]
 struct Slot {
     state: AtomicU32,
@@ -43,13 +39,11 @@ pub(crate) struct Map {
     alloc_cursor: AtomicUsize,
     free_head: AtomicU64,
 }
-
 #[forbid(unsafe_code)]
 pub(crate) fn next_pow2(n: usize) -> usize {
     n.checked_next_power_of_two()
         .unwrap_or(1usize << (usize::BITS - 1))
 }
-
 #[forbid(unsafe_code)]
 #[inline]
 fn mix64(mut x: u64) -> u64 {
@@ -88,53 +82,40 @@ pub(crate) fn hash(size: usize, read: impl FnOnce(usize) -> u64) -> u64 {
 }
 #[inline(always)]
 pub(crate) unsafe fn read(key: *const u8, n: usize) -> u64 {
-    if key.is_null() {
-        0
-    } else {
-        hash_bytes::<false>(key, n)
-    }
+    return_if!(key.is_null(), 0);
+    hash_bytes::<false>(key, n)
 }
 #[forbid(unsafe_code)]
 impl Map {
     fn slot_raw(&self, i: u32) -> *mut u8 {
         offset(self, self.slots_offset + i as usize * self.elem_stride)
     }
-
     fn key_of(&self, i: u32) -> *mut u8 {
         self.slot_raw(i).wrapping_add(core::mem::size_of::<Slot>())
     }
-
     fn value_of(&self, i: u32) -> *mut u8 {
         self.slot_raw(i).wrapping_add(self.val_offset)
     }
 }
-
 impl Map {
     unsafe fn bucket(&self, b: usize) -> &Bucket {
         &*offset(self, core::mem::size_of::<Map>())
             .cast::<Bucket>()
             .add(b)
     }
-
     unsafe fn slot(&self, i: u32) -> &Slot {
         &*self.slot_raw(i).cast()
     }
-
     unsafe fn load_state(&self, i: u32) -> u32 {
         self.slot(i).state.load(Acquire) & !TOUCHED
     }
-
     unsafe fn store_state(&self, i: u32, s: u32) {
         self.slot(i).state.store(s & !TOUCHED, Release);
     }
-
     unsafe fn touch(&self, i: u32) {
-        if self.lru == 0 {
-            return;
-        }
+        return_if!(self.lru == 0);
         self.slot(i).state.fetch_or(TOUCHED, Relaxed);
     }
-
     unsafe fn bucket_index(&self, key: *const u8) -> usize {
         let key_size = self.key_size as usize;
         let nb = self.num_buckets as usize;
@@ -166,7 +147,6 @@ impl Map {
         }
         None
     }
-
     unsafe fn free_slot(&self, idx: u32) {
         let free = &self.free_head;
         let next_ptr = &self.slot(idx).next_idx;
@@ -202,7 +182,6 @@ impl Map {
         }
         (prev, idx)
     }
-
     unsafe fn unlink_slot(
         &self,
         b: usize,
@@ -236,9 +215,7 @@ impl Map {
     #[inline(always)]
     unsafe fn find_slot(&self, key: *const u8, value_out: *mut u8) -> u32 {
         let max = self.max_elements;
-        if max == 0 {
-            return END_IDX;
-        }
+        return_if!(max == 0, END_IDX);
         let value_size = self.value_size as usize;
         let bh = self.bucket(self.bucket_index(key));
         loop {
@@ -263,24 +240,21 @@ impl Map {
                     restart = true;
                     break;
                 }
-                if eq {
-                    return idx;
-                }
+                return_if!(eq, idx);
                 idx = nxt;
             }
             fence(Acquire);
-            if !restart && d1 == bh.del_gen.load(Relaxed) {
-                return END_IDX;
-            }
+            return_if!(!restart && d1 == bh.del_gen.load(Relaxed), END_IDX);
         }
     }
 }
 // Geometry is validated once at creation, then immutable in shared memory.
 #[forbid(unsafe_code)]
 fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
-    if n > u32::MAX as usize / 2 || k > u32::MAX as usize || v > u32::MAX as usize {
-        return None;
-    }
+    return_if!(
+        n > u32::MAX as usize / 2 || k > u32::MAX as usize || v > u32::MAX as usize,
+        None
+    );
     let buckets = next_pow2(n);
     let val_offset = 8usize.checked_add(align_up(k, 8)?)?;
     let elem_stride = val_offset.checked_add(align_up(v, 8)?)?;
@@ -319,16 +293,13 @@ pub(crate) unsafe fn init(base: *mut u8, p: &crate::ffi::MapPlan) {
         map.bucket(b as usize).head_idx.store(END_IDX, Relaxed);
     }
 }
-
 #[forbid(unsafe_code)]
 pub(crate) fn count(map: Option<&Map>) -> u64 {
     map.map_or(0, |m| m.count.load(Acquire) as u64)
 }
 #[forbid(unsafe_code)]
 pub(crate) fn lookup(map: Option<&Map>, find: impl FnOnce(&Map) -> u32) -> *mut u8 {
-    let Some(m) = map else {
-        return core::ptr::null_mut();
-    };
+    let m = some_or_return!(map, core::ptr::null_mut());
     let i = find(m);
     if i < m.max_elements {
         m.value_of(i)
@@ -338,9 +309,7 @@ pub(crate) fn lookup(map: Option<&Map>, find: impl FnOnce(&Map) -> u32) -> *mut 
 }
 impl Map {
     pub(crate) unsafe fn find(&self, key: *const u8, out: *mut u8, mark: u32) -> u32 {
-        if key.is_null() {
-            return END_IDX;
-        }
+        return_if!(key.is_null(), END_IDX);
         let idx = self.find_slot(key, out);
         if mark != 0 && idx < self.max_elements {
             self.touch(idx)
@@ -357,18 +326,14 @@ pub(crate) unsafe fn update(
     flags: u64,
     (offset, size): (usize, usize),
 ) -> i64 {
-    let Some(this) = base.cast::<Map>().as_ref() else {
-        return -EINVAL;
-    };
-    if key.is_null() || value.is_null() {
-        return -EINVAL;
-    }
-    if offset
-        .checked_add(size)
-        .is_none_or(|end| end > this.value_size as usize)
-    {
-        return -EINVAL;
-    }
+    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL);
+    return_if!(key.is_null() || value.is_null(), -EINVAL);
+    return_if!(
+        offset
+            .checked_add(size)
+            .is_none_or(|end| end > this.value_size as usize),
+        -EINVAL
+    );
     let b = this.bucket_index(key);
     let stripe = locks.get_unchecked(b & (locks.len() - 1));
     let mut retries = 3;
@@ -377,19 +342,13 @@ pub(crate) unsafe fn update(
         let rc = stripe.with_lock(true, blocking, || {
             upsert(this, b, key, value, flags, offset, size)
         });
-        if rc != -E2BIG || this.lru == 0 {
-            return rc;
-        }
+        return_if!(rc != -E2BIG || this.lru == 0, rc);
         if !blocking {
-            if retries == 0 {
-                return -ENOMEM;
-            }
+            return_if!(retries == 0, -ENOMEM);
             retries -= 1;
         }
         let rc = evict(this, locks, blocking);
-        if rc < 0 && rc != -EAGAIN {
-            return rc;
-        }
+        return_if!(rc < 0 && rc != -EAGAIN, rc);
     }
 }
 unsafe fn upsert(
@@ -408,9 +367,7 @@ unsafe fn upsert(
     let head = bh.head_idx.load(Relaxed);
     let (_, idx) = this.find_locked(b, key);
     if idx < max {
-        if flags == 1 {
-            return -EEXIST;
-        }
+        return_if!(flags == 1, -EEXIST);
         let dst = this.value_of(idx).wrapping_add(offset);
         match size {
             8 => atomic_store_bytes(dst, value, 8),
@@ -420,12 +377,8 @@ unsafe fn upsert(
         this.touch(idx);
         return 0;
     }
-    if flags == 2 {
-        return -ENOENT;
-    }
-    let Some((claim, gen)) = this.alloc_slot() else {
-        return -E2BIG;
-    };
+    return_if!(flags == 2, -ENOENT);
+    let (claim, gen) = some_or_return!(this.alloc_slot(), -E2BIG);
     this.count.fetch_add(1, AcqRel);
     let vp = this.value_of(claim);
     if size < value_size {
@@ -438,7 +391,6 @@ unsafe fn upsert(
     bh.head_idx.store(claim, Release);
     0
 }
-
 pub(crate) unsafe fn erase(
     base: *mut u8,
     locks: &Stripes,
@@ -447,20 +399,14 @@ pub(crate) unsafe fn erase(
     out: *mut u8,
     bytes: usize,
 ) -> i64 {
-    let Some(this) = base.cast::<Map>().as_ref() else {
-        return -EINVAL;
-    };
-    if key.is_null() {
-        return -ENOENT;
-    }
+    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL);
+    return_if!(key.is_null(), -ENOENT);
     let b = this.bucket_index(key);
     locks
         .get_unchecked(b & (locks.len() - 1))
         .with_lock(true, blocking, || {
             let (prev, idx) = this.find_locked(b, key);
-            if idx >= this.max_elements {
-                return -ENOENT;
-            }
+            return_if!(idx >= this.max_elements, -ENOENT);
             this.unlink_slot(b, prev, idx, out, bytes)
         })
 }
@@ -487,15 +433,14 @@ unsafe fn evict(this: &Map, locks: &Stripes, blocking: bool) -> i64 {
         return locks
             .get_unchecked(b & (locks.len() - 1))
             .with_lock(true, blocking, || {
-                if this.load_state(i as u32) != state {
-                    return -EAGAIN;
-                }
+                return_if!(this.load_state(i as u32) != state, -EAGAIN);
                 let mut prev = END_IDX;
                 let mut idx = this.bucket(b).head_idx.load(Relaxed);
                 while idx < this.max_elements {
-                    if idx == i as u32 {
-                        return this.unlink_slot(b, prev, idx, core::ptr::null_mut(), 0);
-                    }
+                    return_if!(
+                        idx == i as u32,
+                        this.unlink_slot(b, prev, idx, core::ptr::null_mut(), 0)
+                    );
                     prev = idx;
                     idx = this.slot(idx).next_idx.load(Relaxed);
                 }
@@ -505,12 +450,8 @@ unsafe fn evict(this: &Map, locks: &Stripes, blocking: bool) -> i64 {
     -ENOMEM
 }
 pub(crate) unsafe fn next_key(base: *mut u8, key: *const u8, next_key: *mut u8) -> i32 {
-    let Some(this) = base.cast::<Map>().as_ref() else {
-        return -EINVAL as i32;
-    };
-    if next_key.is_null() {
-        return -EINVAL as i32;
-    }
+    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL as i32);
+    return_if!(next_key.is_null(), -EINVAL as i32);
     let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
     let max = this.max_elements;
@@ -551,7 +492,6 @@ pub(crate) unsafe fn next_key(base: *mut u8, key: *const u8, next_key: *mut u8) 
     }
     -ENOENT as i32
 }
-
 #[forbid(unsafe_code)]
 pub(crate) fn next_prime(mut n: usize) -> usize {
     n = n.max(2);
@@ -560,12 +500,8 @@ pub(crate) fn next_prime(mut n: usize) -> usize {
         while d <= n / d && !n.is_multiple_of(d) {
             d += 1;
         }
-        if d > n / d {
-            return n;
-        }
-        let Some(next) = n.checked_add(1) else {
-            return n;
-        };
+        return_if!(d > n / d, n);
+        let next = some_or_return!(n.checked_add(1), n);
         n = next;
     }
 }

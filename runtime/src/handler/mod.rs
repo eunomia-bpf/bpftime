@@ -4,14 +4,11 @@
 use crate::ffi::MapPlan;
 use crate::map::{array::stride, dispatch::*};
 use crate::sys::{platform, EINVAL, ENOTSUP, EOPNOTSUPP};
-
 impl MapPlan {
     #[inline]
     pub(crate) fn route(&self, op: u32, sys: bool, out: bool) -> Result<i32, i64> {
         let rc = check_op(op, self.ty, self.backend, self.flags, sys, out);
-        if rc != 0 {
-            return Err(rc as i64);
-        }
+        return_if!(rc != 0, Err(rc as i64));
         Ok(match self.backend {
             // Preserve the concrete lookup path for hash variants. All
             // mutations use the same striped table.
@@ -32,28 +29,18 @@ impl MapPlan {
         sys: bool,
         flags: u64,
     ) -> Result<(u64, usize, usize), i64> {
-        if op != 1 {
-            return Ok((0, 0, self.ncpu as usize * stride(self.size)));
-        }
+        return_if!(op != 1, Ok((0, 0, self.ncpu as usize * stride(self.size))));
         let f = if self.slots == 0 {
             flags
         } else {
             flags as u32 as u64
         };
-        if f > 2 {
-            return Err(-EINVAL);
-        }
-        if self.slots == 0 {
-            return Ok((f, 0, self.size as usize));
-        }
+        return_if!(f > 2, Err(-EINVAL));
+        return_if!(self.slots == 0, Ok((f, 0, self.size as usize)));
         let width = stride(self.size);
-        if sys {
-            return Ok((f, 0, self.ncpu as usize * width));
-        }
+        return_if!(sys, Ok((f, 0, self.ncpu as usize * width)));
         let cpu = platform::my_sched_getcpu() as u32;
-        if cpu >= self.slots {
-            return Err(-EINVAL);
-        }
+        return_if!(cpu >= self.slots, Err(-EINVAL));
         Ok((f, cpu as usize * width, self.size as usize))
     }
 }

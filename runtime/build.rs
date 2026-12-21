@@ -4,10 +4,8 @@
  * All rights reserved.
  */
 
-//! Build-time C ABI header generator. Zero external dependencies: parses the
-//! `#[no_mangle] pub extern "C" fn` signatures in `src/ffi.rs` with plain `std`
-//! and writes the C prototypes into `$BPFTIME_RS_HEADER_OUT` (a build-dir path
-//! from CMake), so no ABI header is checked in and it can never drift.
+//! Generate the build-directory C header from public no_mangle signatures,
+//! export! forwarders and record! layouts. Only the ABI modules are scanned.
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -29,11 +27,8 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
-        "AttachRegistry" | "AttachSlot" | "AttachOps" | "AttachKind" | "AttachNode" | "MapPlan"
-        | "ShmMapping" | "LogRing" | "LogRecord" => t,
-        "SegmentInit" => "void (*)(void *)",
+        "LogRing" | "LogRecord" => t,
         "ShmLock" => "bpftime_shm_lock_t",
-        "BindRoot" => "void *(*)(void *, uint32_t, bool, uint32_t)",
         "AsyncRule" | "PerfMapping" => t,
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
         | "ProgState" | "ProbeWindow" | "StackBounds" => t,
@@ -54,7 +49,6 @@ fn ctype(t: &str) -> String {
         "Option<Reserve>" => "int32_t (*)(int32_t)",
         "Option<ReleaseFd>" => "void (*)(int32_t)",
         "core::sync::atomic::AtomicU8" => "bpftime_atomic_byte",
-        "GoSeccomp" => "bool (*)(void)",
         "Program" => "ProgState *",
         "Name" => "const char *",
         "Ptr" => "void *",
@@ -72,12 +66,11 @@ fn ctype(t: &str) -> String {
     .into()
 }
 
-/// Build one C prototype for the `#[no_mangle]` at byte offset `at`; private
-/// (non-`pub`) no_mangle symbols such as the EH personality are skipped.
+/// Private symbols such as the callback view have their own declarations.
 fn proto(src: &str, at: usize) -> Option<String> {
     let s = &src[at..];
     let f = s.find("fn ")? + 3;
-    if !s[..f].contains("pub ") {
+    if !s.starts_with("export!(") && !s[..f].contains("pub ") {
         return None;
     }
     let po = f + s[f..].find('(')?;
@@ -90,17 +83,20 @@ fn proto(src: &str, at: usize) -> Option<String> {
         .map(|p| ctype(p.split_once(':').unwrap().1))
         .collect::<Vec<_>>()
         .join(", ");
-    let args=match name{
- "bpftime_initialize_global_shm"=>"bpftime_shm_open_type".into(),
- "bpftime_map_get_info"=>"int32_t, bpftime_map_attr *, const char **, bpftime_map_type_id *".into(),
- "bpftime_link_create"=>"int32_t, struct bpf_link_create_args *".into(),
- "bpftime_progs_create"=>"int32_t, const struct ebpf_inst *, size_t, const char *, int32_t".into(),
- "bpftime_attach_ctx_register_ops"|"bpftime_register_backend"=>"bpftime_attach_ctx *, const int32_t *, size_t, const struct bpftime_attach_ops *, void *".into(),
- n if n.starts_with("bpftime_attach_ctx_")=>args.replacen("void *","bpftime_attach_ctx *",1),
- _=>args};
+    let args = match name {
+        "bpftime_initialize_global_shm" => "bpftime_shm_open_type".into(),
+        "bpftime_map_get_info" => "int32_t, bpftime_map_attr *, const char **, bpftime_map_type_id *".into(),
+        "bpftime_link_create" => "int32_t, struct bpf_link_create_args *".into(),
+        "bpftime_progs_create" => "int32_t, const struct ebpf_inst *, size_t, const char *, int32_t".into(),
+        "bpftime_attach_ctx_register_ops" | "bpftime_register_backend" => {
+            "bpftime_attach_ctx *, const int32_t *, size_t, const struct bpftime_attach_ops *, void *".into()
+        }
+        n if n.starts_with("bpftime_attach_ctx_") => args.replacen("void *", "bpftime_attach_ctx *", 1),
+        _ => args,
+    };
     let args = if args.is_empty() { "void".into() } else { args };
     let ret = s[pc + 1..]
-        .split('{')
+        .split(if s.starts_with("export!(") { "=>" } else { "{" })
         .next()?
         .trim()
         .strip_prefix("-> ")
@@ -205,33 +201,17 @@ fn main() {
     ]
     .map(|s| fs::read_to_string(format!("src/{s}.rs")).unwrap())
     .join("\n");
-    for block in src.split("#[repr(C)]").skip(1) {
-        let (decl, body) = block.split_once('{').unwrap();
-        let body = body.split_once('}').unwrap().0;
-        if let Some((_, name)) = decl.trim_end().split_once("pub enum ") {
-            structs.push_str(&format!("#ifdef __cplusplus\nenum class {name} {{{body}}};\n#else\ntypedef int32_t {name};\n#endif\n"));
-            continue;
-        }
-        let Some((_, name)) = decl.split_once("pub struct ") else {
-            continue;
-        };
+    for block in src.split("record!(").skip(1) {
+        let (name, body) = block.split_once('{').unwrap();
         let name = name.trim();
-        if name == "MapAttr" {
-            continue;
-        }
+        let body = body.split_once('}').unwrap().0;
         structs.push_str(&format!("typedef struct {name} {{\n"));
-        for field in body.trim().lines() {
-            let field = field.trim().trim_end_matches(',');
+        for field in body.split(',').map(str::trim).filter(|f| !f.is_empty()) {
             let (key, ty) = field.split_once(':').unwrap();
-            let key = key.trim().trim_start_matches("pub(crate) ");
+            let key = key.trim();
             if let Some(array) = ty.trim().strip_prefix('[') {
                 let (elem, len) = array.trim_end_matches(']').split_once(';').unwrap();
                 structs.push_str(&format!("    {} {key}[{}];\n", ctype(elem), len.trim()));
-            } else if let Some(tail) = ty.trim().strip_prefix("extern \"C\" fn(") {
-                let (args, ret) = tail.split_once(')').unwrap();
-                let args = args.split(',').map(ctype).collect::<Vec<_>>().join(", ");
-                let ret = ret.strip_prefix(" -> ").map(ctype).unwrap_or("void".into());
-                structs.push_str(&format!("    {ret} (*{key})({args});\n"));
             } else {
                 structs.push_str(&format!("    {} {key};\n", ctype(ty)));
             }
@@ -260,6 +240,7 @@ fn main() {
     structs.push('\n');
     let mut protos: Vec<_> = src
         .match_indices("#[no_mangle]")
+        .chain(src.match_indices("export!("))
         .filter_map(|(at, _)| proto(&src, at))
         .collect();
     protos.sort();

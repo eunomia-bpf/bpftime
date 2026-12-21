@@ -41,7 +41,6 @@ pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
         in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f);
     rc
 }
-
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn bloom_seed() -> u32 {
     extern "C" {
@@ -67,9 +66,7 @@ pub(crate) fn bloom_seed() -> u32 {
             278
         };
         let rc = raw(nr, [&raw mut seed as usize, 4, GRND_NONBLOCK, 0, 0, 0]);
-        if rc == 4 {
-            return seed;
-        }
+        return_if!(rc == 4, seed);
     }
     // Reuse the monotonic clock, sequence and stack mix on other ABIs
     // and when nonblocking entropy is unavailable.
@@ -104,11 +101,8 @@ pub unsafe fn fail(err_out: *mut i32, code: i64) -> *mut u8 {
 /// Read a four-byte key; a null key yields u32::MAX to restart iteration.
 #[inline(always)]
 pub unsafe fn read_key(key: *const u8) -> u32 {
-    if key.is_null() {
-        u32::MAX
-    } else {
-        key.cast::<u32>().read_unaligned()
-    }
+    return_if!(key.is_null(), u32::MAX);
+    key.cast::<u32>().read_unaligned()
 }
 
 /// Address relative to a flat SHM header. The caller validates the layout
@@ -120,7 +114,6 @@ pub fn offset<T>(header: &T, bytes: usize) -> *mut u8 {
         .cast::<u8>()
         .wrapping_add(bytes)
 }
-
 impl crate::shm::ring::Ring {
     /// Copy one part of a reserved split record from non-overlapping storage.
     #[inline]
@@ -132,7 +125,6 @@ impl crate::shm::ring::Ring {
             Self::write_split(base, off, src, len, first);
         }
     }
-
     #[cold]
     #[inline(never)]
     unsafe fn write_split(base: *mut u8, off: usize, src: *const u8, len: usize, first: usize) {
@@ -140,7 +132,6 @@ impl crate::shm::ring::Ring {
         ptr::copy_nonoverlapping(src.add(first), base, len - first);
     }
 }
-
 pub(crate) mod shm;
 pub(crate) mod tail;
 pub(crate) mod task;

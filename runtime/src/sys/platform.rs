@@ -3,7 +3,7 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
-//! Static host TLS. Cells allow nested execution without holding exclusive borrows.
+//! Per-thread execution state. Cells allow nested execution without holding exclusive borrows.
 use crate::ffi::*;
 use core::{
     cell::Cell,
@@ -36,20 +36,17 @@ pub(crate) struct Tls {
     hint: Cell<u32>,
     pub hits: Cell<[u8; TC_HITS]>,
     pub dirty: Cell<bool>,
-    init: Cell<bool>,
+    initialized: Cell<bool>,
     pub entry: Cell<(u64, usize, *const c_void)>,
     pub tail: Cell<(bool, u64)>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 #[inline]
 pub(crate) fn tls() -> &'static Tls {
-    // The host supplies aligned zeroed storage valid for the current thread.
     let t = unsafe { &(*super::helpers::local()).execution };
-    if !t.init.get() {
-        t.cpu.set(OUTSIDE_EXEC);
-        t.real.set(LAZY_UNSET);
-        t.slot.set(-1);
-        t.init.set(true);
+    if !t.initialized.get() {
+        t.init();
+        t.initialized.set(true);
     }
     t
 }
@@ -97,9 +94,10 @@ pub(crate) fn my_sched_getcpu() -> i32 {
         }
         return cpu;
     }
-    if t.prefer_async.get() && t.claim(LEASE_EXHAUSTED) >= 0 {
-        return t.cpu.get();
-    }
+    return_if!(
+        t.prefer_async.get() && t.claim(LEASE_EXHAUSTED) >= 0,
+        t.cpu.get()
+    );
     t.reserve();
     let v = unsafe { try_lease_vcpu(cpu) };
     if v >= 0 {
@@ -115,6 +113,11 @@ pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
     }
 }
 impl Tls {
+    fn init(&self) {
+        self.cpu.set(OUTSIDE_EXEC);
+        self.real.set(LAZY_UNSET);
+        self.slot.set(-1);
+    }
     fn reserve(&self) {
         // Publish exhaustion before a nested signal can try a second lease.
         self.cpu.set(LEASE_EXHAUSTED);
@@ -122,17 +125,21 @@ impl Tls {
     }
     pub fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
-        let slots = unsafe { slots() };
-        let i = unsafe { crate::shm::segment::claim(&slots, &self.hint) };
+        let r = unsafe { bpftime_async_ring() };
+        let (i, cpu) = unsafe {
+            if r.is_null() {
+                (-1, -1)
+            } else {
+                let i = crate::shm::segment::claim(r, &self.hint);
+                (i, ((*r).real_ncpu as i32).wrapping_add(i))
+            }
+        };
         self.slot.set(i);
-        let cpu = slots.base.wrapping_add(i);
         self.cpu.set(if i < 0 { fallback } else { cpu });
         i
     }
     pub fn enter(&self, prefer: bool) -> bool {
-        if self.cpu.get() != OUTSIDE_EXEC {
-            return false;
-        }
+        return_if!(self.cpu.get() != OUTSIDE_EXEC, false);
         self.cpu.set(LAZY_UNSET);
         self.prefer_async.set(prefer);
         self.slot.set(-1);
@@ -151,7 +158,6 @@ impl Tls {
             self.leased.set(false);
         }
         self.prefer_async.set(false);
-        self.real.set(LAZY_UNSET);
-        self.cpu.set(OUTSIDE_EXEC);
+        self.init();
     }
 }

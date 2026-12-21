@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Shared perf event state and sample admission.
 #![forbid(unsafe_code)]
-
 use super::ring::Ring;
 use crate::{
     map::perf,
     sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-
 pub fn set_enabled(enabled: &AtomicBool, value: bool) {
     // Publish the sampling configuration to the sampler's acquire load.
     enabled.store(value, Release);
@@ -32,28 +30,28 @@ pub fn mapping(
     mapped: usize,
     allocate: impl FnOnce(usize) -> *mut u8,
 ) -> Result<*mut u8, i64> {
-    if !current.is_null() {
-        return (requested <= mapped).then_some(current).ok_or(-EINVAL);
-    }
+    return_if!(
+        !current.is_null(),
+        (requested <= mapped).then_some(current).ok_or(-EINVAL)
+    );
     let capacity = requested.saturating_sub(page);
-    if !capacity.is_power_of_two() || requested > isize::MAX as usize {
-        return Err(-EINVAL);
-    }
+    return_if!(
+        !capacity.is_power_of_two() || requested > isize::MAX as usize,
+        Err(-EINVAL)
+    );
     let base = allocate(capacity);
     (!base.is_null()).then_some(base).ok_or(-ENOMEM)
 }
-
 pub fn admit(size: usize, capacity: usize) -> i32 {
-    if record_size::<perf::PerfSampleRaw>(size).is_none() {
-        return -E2BIG as i32;
-    }
+    return_if!(
+        record_size::<perf::PerfSampleRaw>(size).is_none(),
+        -E2BIG as i32
+    );
     i32::from(capacity != 0)
 }
-
 pub fn has_data(head: &AtomicU64, tail: &AtomicU64) -> bool {
     head.load(Acquire) != tail.load(Acquire)
 }
-
 pub fn output(
     lost: &AtomicU64,
     locked: bool,
@@ -79,31 +77,27 @@ pub fn create(
     release: impl FnOnce(i32),
 ) -> i32 {
     let module = !custom && !matches!(ty, 8 | 9);
-    if module && ty >= 6 && !uprobe_offset_valid(offset) {
-        return -EINVAL as i32;
-    }
+    return_if!(
+        module && ty >= 6 && !uprobe_offset_valid(offset),
+        -EINVAL as i32
+    );
     let capacity = 72;
     let idx = if len < capacity {
         -1
     } else {
         let idx = spill();
-        if idx < 0 {
-            return idx;
-        }
+        return_if!(idx < 0, idx);
         idx
     };
     let rc = install(idx);
     // After installation, reset owns the spill cell and may already
     // have handed it to another event. Only undo a private reservation.
-    if rc == -ECANCELED {
-        return -EBUSY as i32;
-    }
+    return_if!(rc == -ECANCELED, -EBUSY as i32);
     if rc < 0 && idx >= 0 {
         release(idx);
     }
     rc
 }
-
 #[test]
 fn spill_cleanup_depends_on_ownership_transfer() {
     for (status, expected, cleanup) in [
