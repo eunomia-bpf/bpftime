@@ -24,14 +24,21 @@ else()
   set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/release/libbpftime_runtime_rs.a)
 endif()
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
+# Restrict the no_std library itself (not build.rs or any host target): an
+# explicit extern location denies direct use of the sysroot alloc crate.
+set(RUST_RS_ALLOC_GUARD)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(RUST_RS_ALLOC_GUARD -- --extern "alloc=${CMAKE_CURRENT_BINARY_DIR}/libbpftime_alloc_forbidden.rlib")
+endif()
 file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
 add_custom_command(
   OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
   COMMAND ${CMAKE_COMMAND} -E env BPFTIME_LLVM_JIT=$<BOOL:${BPFTIME_LLVM_JIT}> BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
-          ${CARGO_EXECUTABLE} build -j16 --release --offline ${RUST_RS_TARGET_FLAG}
+          ${CARGO_EXECUTABLE} rustc -j16 --lib --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
-  DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
+          ${RUST_RS_ALLOC_GUARD}
+  DEPENDS ${CMAKE_CURRENT_LIST_FILE} ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)
 add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER})
