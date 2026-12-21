@@ -1,0 +1,21 @@
+[package]
+name = "bpftime"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frida)", "cfg(rocm)"] }
+
+[lib]
+crate-type = ["staticlib"]
+
+[workspace]
+members = ["bootstrap"]
+default-members = ["."]
+
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
