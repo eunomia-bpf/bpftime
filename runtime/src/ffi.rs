@@ -897,24 +897,27 @@ unsafe fn probe_window(window: *mut ProbeWindow, dst: usize, src: usize, size: u
     .unwrap_or_else(|| probe_copy(0, dst, src, size, false))
 }
 
-unsafe fn probe_string(
-    dst: usize,
-    size: usize,
-    src: usize,
-    page: usize,
-    exact: bool,
-    checked: bool,
-) -> i64 {
-    if dst == 0 || dst.checked_add(size).is_none() || !page.is_power_of_two() {
-        return -algorithms::EFAULT;
+unsafe fn probe_string(dst: usize, size: usize, src: usize, exact: bool, checked: bool) -> i64 {
+    if dst < 4096 || !valid_buffer(dst as u64, size as u64) || synthetic(dst) {
+        return -EFAULT;
     }
+    // Check for NUL before crossing even the shortest synthetic window.
+    let page = if synthetic(src) {
+        algorithms::STUB_SIZE
+    } else {
+        4096
+    };
     algorithms::probe_string(
         size,
         src,
         page,
         |addr, buf| {
             let to = buf.as_mut_ptr() as usize;
-            if exact {
+            if synthetic(src) {
+                // The adjacent task and stack are separate objects.
+                !(src < sys::task::STACK && addr >= sys::task::STACK)
+                    && synthetic_read(to, buf.len(), addr, false) == 0
+            } else if exact {
                 probe_copy(0, to, addr, buf.len(), false) == 0
             } else {
                 probe(to, buf.len(), addr, false) == 0
@@ -992,7 +995,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         // Trace arguments are local even during remote sample replay.
         let p = buf.as_mut_ptr() as usize;
         let n = if trace {
-            probe_string(p, buf.len(), arg as usize, 4096, true, false)
+            probe_string(p, buf.len(), arg as usize, true, false)
         } else {
             bpf_probe_read_str(p, buf.len(), arg, 0, 0)
         };
@@ -1155,11 +1158,21 @@ unsafe fn cold_identity(t: *mut HelperTls) -> u64 {
 #[no_mangle]
 pub extern "C" fn bpftime_get_current_task_tpbase_offset() -> i64 {
     sys::task::prepare();
-    sys::task::offset()
+    sys::task::tp_offset()
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_get_current_task(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     sys::task::current()
+}
+
+// Only helper 35 returns an opaque kernel address. Native callers and
+// helper 158 may load fields directly from the mapped task.
+unsafe extern "C" fn current_task_addr(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    if sys::task::current() == 0 {
+        0
+    } else {
+        sys::task::TASK as u64
+    }
 }
 
 // Publish a basename inside BSS once per image. The base itself means
@@ -1225,6 +1238,47 @@ pub unsafe extern "C" fn bpftime_get_current_comm(dst: u64, n: u64, _: u64, _: u
     comm(dst as *mut c_char, n as usize) as u64
 }
 
+// Outside a program or event, checked probes still have to validate an
+// arbitrary native destination. In a callback the destination is a BPF
+// stack/map buffer, as on a regular event-window hit.
+unsafe fn check_destination() -> bool {
+    checked_read() && platform::tls().entry.get().0 == 0 && !sys::helpers::active()
+}
+
+fn synthetic(src: usize) -> bool {
+    sys::task::SUPPORTED && src >= 0xffff_0000_0000_0000
+}
+
+#[inline(never)]
+unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64 {
+    use sys::task::{tp_offset, SIZE, STACK, TASK};
+    if dst < 4096 || synthetic(dst) {
+        return -EFAULT;
+    }
+    let mut stub;
+    let data = if helpers::contains(TASK, SIZE, src, n) && !(*tls()).task.is_null() {
+        (*tls()).task.add(src - TASK).cast_const()
+    } else if helpers::contains(STACK, SIZE, src, n) {
+        // Never written. Keep the zero source in BSS for checked native copies.
+        static mut ZERO: [u8; SIZE] = [0; SIZE];
+        (&raw const ZERO).cast()
+    } else if let Some((offset, bytes)) = algorithms::tp_stub(src, tp_offset() as u32) {
+        if n > algorithms::STUB_SIZE - offset {
+            return -EFAULT;
+        }
+        stub = [0u8; algorithms::STUB_SIZE];
+        stub[..8].copy_from_slice(&bytes);
+        stub.as_ptr().add(offset)
+    } else {
+        return -EFAULT;
+    };
+    if checked {
+        return probe_copy(0, dst, data as usize, n, false);
+    }
+    copy(data, dst as *mut u8, n);
+    0
+}
+
 fn checked_read() -> bool {
     !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
 }
@@ -1234,6 +1288,9 @@ unsafe fn probe(dst: usize, n: usize, src: usize, _task: bool) -> i64 {
     }
     if !valid_buffer(dst as u64, n as u64) || !valid_buffer(src as u64, n as u64) {
         return -EFAULT;
+    }
+    if synthetic(src) {
+        return synthetic_read(dst, n, src, check_destination());
     }
     #[cfg(target_os = "linux")]
     let (pid, src) = {
@@ -1294,7 +1351,7 @@ pub unsafe extern "C" fn bpftime_probe_write_user(
     if n == 0 {
         return 0;
     }
-    if n < 0 || dst == 0 || src == 0 {
+    if n < 0 || dst == 0 || src == 0 || synthetic(dst) || synthetic(src) {
         return -EFAULT;
     }
     if matches!(option_env!("BPFTIME_CHECK_WRITE"), Some("0")) {
@@ -1308,12 +1365,15 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
     if n == 0 {
         return 0;
     }
+    if synthetic(src as usize) {
+        return probe_string(dst, n, src as usize, false, check_destination());
+    }
     let sample = (*tls()).sample.as_ref();
     if !checked_read() && sample.is_none_or(|s| s.pid <= 0) {
         return probe_read_str(dst as *mut u8, n as u64, src as *const u8);
     }
     let exact = sample.is_none() && !sys::helpers::active();
-    probe_string(dst, n, src as usize, 4096, exact, checked_read())
+    probe_string(dst, n, src as usize, exact, checked_read())
 }
 
 #[no_mangle]
@@ -1493,7 +1553,7 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(get_current_cgroup_id, procfs::bpftime_get_current_cgroup_id),
         entry!(get_ns_current_pid_tgid, bpftime_get_ns_current_pid_tgid),
         entry!(get_current_uid_gid, bpf_get_current_uid_gid),
-        entry!(get_current_task, bpftime_get_current_task),
+        entry!(get_current_task, current_task_addr),
         entry!(get_current_task_btf, bpftime_get_current_task),
         entry!(get_current_comm, bpftime_get_current_comm),
         entry!(override_return, override_value),
@@ -2555,6 +2615,116 @@ fn attach_scan_skips_reserved_slots() {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod synthetic_tests {
+    use super::*;
+    use algorithms::{FSBASE, TLS_SET};
+    use sys::task::{SIZE, STACK, TASK};
+
+    #[test]
+    fn task_helpers_share_only_the_calling_threads_storage() {
+        extern crate std;
+        unsafe {
+            bpftime_rs_init_tasks();
+            sys::task::prepare();
+            let check = || {
+                assert_eq!(current_task_addr(0, 0, 0, 0, 0), TASK as u64);
+                let base = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
+                assert_ne!(base, 0);
+                let mut word = 0usize;
+                let dst = &raw mut word as usize;
+                for (pos, value) in [
+                    (sys::task::tp_offset() as usize, sys::task::tp() as usize),
+                    (4096, STACK),
+                ] {
+                    assert_eq!(bpftime_probe_read(dst, 8, TASK + pos, 0, 0), 0);
+                    assert_eq!(word, value);
+                    assert_eq!(((base + pos) as *const usize).read_unaligned(), value);
+                }
+                base
+            };
+            let base = check();
+            let other = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut byte = 0u8;
+                    assert_eq!(
+                        bpftime_probe_read(&raw mut byte as usize, 1, TASK, 0, 0),
+                        -EFAULT
+                    );
+                    check()
+                })
+                .join()
+                .unwrap()
+            });
+            assert_ne!(base, other);
+            assert_eq!(bpftime_get_current_task(0, 0, 0, 0, 0) as usize, base);
+            let mut buf = [0xab_u8; 8];
+            let dst = buf.as_mut_ptr() as usize;
+            for end in [STACK, STACK + SIZE] {
+                assert_eq!(bpftime_probe_read(dst, 8, end - 7, 0, 0), -EFAULT);
+                assert_eq!(bpftime_probe_read(dst, 8, end - 8, 0, 0), 0);
+                assert_eq!(buf, [0; 8]);
+            }
+            ((base + SIZE - 3) as *mut u8).copy_from_nonoverlapping(b"abc".as_ptr(), 3);
+            let read = |n| bpf_probe_read_str(dst, n, (STACK - 3) as u64, 0, 0);
+            assert_eq!(read(3), 3);
+            assert_eq!(&buf[..3], b"ab\0");
+            assert_eq!(read(8), -EFAULT);
+            assert_eq!(buf, [0; 8]);
+            assert_eq!(bpf_probe_read_str(dst, 8, STACK as u64, 0, 0), 1);
+        }
+    }
+
+    #[test]
+    fn stub_reads_are_bounded_and_leave_errno_unchanged() {
+        unsafe {
+            let off = sys::task::tp_offset() as u32;
+            let err = procfs::__errno_location();
+            let before = err.read();
+            let mut buf = [0xab_u8; 129];
+            let dst = buf.as_mut_ptr() as usize;
+            let read = |n, addr| bpftime_probe_read(dst, n, addr, 0, 0);
+            assert_eq!(read(0, FSBASE), 0);
+            assert_eq!(read(1, FSBASE), 0);
+            assert_eq!(&buf[..2], &[0x48, 0xab]);
+            assert_eq!(read(128, FSBASE), 0);
+            assert_eq!(&buf[..3], &[0x48, 0x89, 0xb7]);
+            assert_eq!(&buf[3..7], &off.to_le_bytes());
+            assert_eq!(&buf[7..128], &[0; 121]);
+            assert_eq!(buf[128], 0xab);
+            assert_eq!(read(4, FSBASE + 3), 0);
+            assert_eq!(&buf[..4], &off.to_le_bytes());
+            assert_eq!(read(4, TLS_SET), 0);
+            assert_eq!(
+                &buf[..4],
+                &(0xf9400000u32 | ((off / 8) << 10)).to_le_bytes()
+            );
+            for addr in [FSBASE, TLS_SET] {
+                assert_eq!(read(1, addr + 127), 0);
+                assert_eq!(buf[0], 0);
+                assert_eq!(read(2, addr + 127), -EFAULT);
+                assert_eq!(read(129, addr), -EFAULT);
+                assert_eq!(read(1, addr + 128), -EFAULT);
+            }
+            assert_eq!(bpf_probe_read_str(dst, 128, (FSBASE + 127) as u64, 0, 0), 1);
+            assert_eq!(bpftime_probe_write_user(FSBASE, dst, 1, 0, 0), -EFAULT);
+            assert_eq!(read(-1, FSBASE), -EFAULT);
+            assert_eq!(read(8, usize::MAX - 2), -EFAULT);
+            assert_eq!(bpftime_probe_read(0, 1, TASK, 0, 0), -EFAULT);
+            if checked_read() {
+                assert_eq!(bpftime_probe_read(0x10000, 1, FSBASE, 0, 0), -EFAULT);
+                assert_eq!(bpf_probe_read_str(0x10000, 1, STACK as u64, 0, 0), -EFAULT);
+                assert_eq!(read(1, 1), -EFAULT);
+            }
+            assert_eq!(err.read(), before);
+        }
+    }
+}
+
 #[test]
 fn missing_storage_fails_before_access() {
     use core::ptr::{null, null_mut};
@@ -3402,7 +3572,7 @@ struct KernelHooks {
     next: unsafe extern "C" fn(i32, Ptr, *const u8, *mut u8) -> i32,
     output: unsafe extern "C" fn(Ptr, *const u8, usize) -> i64,
     run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    layout: unsafe extern "C" fn(*mut usize, *mut i64, *mut i64, *mut i64) -> bool,
+    layout: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64, *mut i64) -> bool,
 }
 unsafe fn kernel() -> Option<&'static KernelHooks> {
     KERNEL.load(Acquire).cast::<KernelHooks>().as_ref()
@@ -3424,12 +3594,12 @@ pub(crate) unsafe fn kernel_run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) ->
     kernel().map_or(-sys::ENOTSUP, |k| (k.run)(fd, ctx, len, out))
 }
 pub(crate) unsafe fn kernel_layout(
-    size: *mut usize,
+    stack: *mut i64,
     tp: *mut i64,
     pid: *mut i64,
     tgid: *mut i64,
 ) -> bool {
-    kernel().is_some_and(|k| (k.layout)(size, tp, pid, tgid))
+    kernel().is_some_and(|k| (k.layout)(stack, tp, pid, tgid))
 }
 unsafe extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
     segment::bounds(addr, n)
