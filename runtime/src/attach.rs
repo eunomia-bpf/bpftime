@@ -2,6 +2,7 @@
 //! Writers hold the context mutex. A single release publishes every alias
 //! of a fully initialized backend. Published slots never change.
 #![forbid(unsafe_code)]
+mod context;
 use crate::ffi::AttachRegistry;
 use crate::sys::{EEXIST, EINVAL, ENOMEM};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};

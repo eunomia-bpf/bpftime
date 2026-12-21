@@ -29,7 +29,8 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
-        "MapPlan" | "ShmMapping" | "AttachRegistry" => t,
+        "AttachRegistry" | "AttachSlot" | "AttachOps" | "AttachKind" | "AttachNode" | "MapPlan"
+        | "ShmMapping" => t,
         "SegmentInit" => "void (*)(void *)",
         "ShmLock" => "bpftime_shm_lock_t",
         "QueueStackMap" | "BloomFilter" | "StackTraceMap" | "RuntimeConfig" | "BootstrapConfig"
@@ -123,25 +124,29 @@ fn main() {
     );
     let src = fs::read_to_string("src/ffi.rs").unwrap();
     for block in src.split("#[repr(C)]").skip(1) {
-        let Some((_, definition)) = block.split_once("pub struct ") else {
+        let (decl, body) = block.split_once('{').unwrap();
+        let body = body.split_once('}').unwrap().0;
+        if let Some((_, name)) = decl.trim_end().split_once("pub enum ") {
+            structs.push_str(&format!("#ifdef __cplusplus\nenum class {name} {{{body}}};\n#else\ntypedef int32_t {name};\n#endif\n"));
+            continue;
+        }
+        let Some((_, name)) = decl.split_once("pub struct ") else {
             continue;
         };
-        let (name, fields) = definition.split_once('{').unwrap();
         let name = name.trim();
         structs.push_str(&format!("typedef struct {name} {{\n"));
-        for field in fields
-            .split('}')
-            .next()
-            .unwrap()
-            .split(',')
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        {
+        for field in body.trim().lines() {
+            let field = field.trim().trim_end_matches(',');
             let (key, ty) = field.split_once(':').unwrap();
             let key = key.trim().trim_start_matches("pub(crate) ");
             if let Some(array) = ty.trim().strip_prefix('[') {
                 let (elem, len) = array.trim_end_matches(']').split_once(';').unwrap();
                 structs.push_str(&format!("    {} {key}[{}];\n", ctype(elem), len.trim()));
+            } else if let Some(tail) = ty.trim().strip_prefix("extern \"C\" fn(") {
+                let (args, ret) = tail.split_once(')').unwrap();
+                let args = args.split(',').map(ctype).collect::<Vec<_>>().join(", ");
+                let ret = ret.strip_prefix(" -> ").map(ctype).unwrap_or("void".into());
+                structs.push_str(&format!("    {ret} (*{key})({args});\n"));
             } else {
                 structs.push_str(&format!("    {} {key};\n", ctype(ty)));
             }
