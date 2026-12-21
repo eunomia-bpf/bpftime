@@ -1,21 +1,19 @@
 # Trap based uprobe attach backend
 
-A riscv64 implementation of `base_attach_impl` for uprobe, uretprobe,
-uprobe-override (filter) and ureplace attaches that does not depend on
-frida-gum. The CMake option `BPFTIME_ENABLE_TRAP_UPROBE` defaults to ON
-on riscv64 (the only supported architecture for this backend).
-The backend is selected at compile time: when `BPFTIME_ENABLE_TRAP_UPROBE`
-is ON the agent uses the trap backend; otherwise it falls back to frida.
+The `#![no_std]` Rust engine implements entry, return, override and replacement
+probes. The inline header adapts the existing callbacks to `base_attach_impl`.
+The build selects traps on riscv64. The x86_64 and aarch64 decoders support
+a subset of entry instructions and leave the platform defaults unchanged.
 
 ## How it works
 
 1. `attach` decodes the first instruction of the target function, saves it,
-   and overwrites it with `ebreak` / `c.ebreak`. When the instruction is
+   and installs a breakpoint. On RISC-V this uses `ebreak` or `c.ebreak`. When it is
    naturally aligned the write is a single atomic store. When a 4-byte
    instruction sits at a 2-byte boundary, a three-phase protocol via
    `c.ebreak` (0x9002) ensures every intermediate state is a valid trap.
 2. The breakpoint raises `SIGTRAP`. The handler looks the faulting pc up in
-   an immutable, lock-free probe table, builds a kernel style `pt_regs`
+   a lock-free list of retained probe sites, builds a kernel style `pt_regs`
    from the `ucontext_t`, and runs the attached callbacks or eBPF programs
    on the interrupted thread.
 3. The original instruction is then either
@@ -31,7 +29,7 @@ is ON the agent uses the trap backend; otherwise it falls back to frida.
    consists of a breakpoint. The original return address is kept on a
    per-thread shadow stack; when the trampoline traps, the return callbacks
    run and the pc is set to the real return address.
-5. Filter / replace attaches call `arch::do_return()` on the `ucontext_t`,
+5. Filter / replace attaches call `arch::finish()` on the saved registers,
    which writes the return value register and returns to the caller without
    executing the function body.
 
@@ -97,7 +95,7 @@ is ON the agent uses the trap backend; otherwise it falls back to frida.
   has no callbacks and still resumes the original instruction. Persistent OS
   refusal can leave permissions degraded and is never reported as success.
 
-## Performance comparison
+## Historical performance comparison before the Rust port
 
 Per-call latency (ns) across three uprobe backends.  Lower is better.
 
@@ -133,12 +131,12 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | File | Purpose |
 |---|---|
 | `include/trap_uprobe_attach_impl.hpp` | Public `trap_attach_impl` class |
-| `src/trap_uprobe_attach_impl.cpp` | Engine: probe table, SIGTRAP handler, shadow stack |
+| `src/lib.rs`, `src/patch.rs` | Probe registration, code patches and page permissions |
 | `../base_attach_impl/uprobe_attach_private_data.hpp` | Shared private data (`addr` or `module:offset`) |
 | `../base_attach_impl/uprobe_attach_utils.hpp` | Shared Frida-free symbol / module resolution |
 | `../base_attach_impl/uprobe_attach_types.hpp` | Shared attach type ids and callback signatures |
-| `src/trap_arch.hpp` | Per-architecture interface |
-| `src/trap_arch_riscv64.cpp` | Decoding, emulation, ucontext access |
+| `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
+| `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
 | `test/` | Catch2 tests; `bpftime_trap_uprobe_attach_tests` |
 
 The tests run natively and under `qemu-user` for riscv64; see

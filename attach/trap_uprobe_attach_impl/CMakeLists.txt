@@ -1,10 +1,23 @@
 include(../uprobe.cmake)
-add_library(
-    bpftime_trap_uprobe_attach_impl STATIC
-    ${uprobe_sources}
-    src/trap_uprobe_attach_impl.cpp
-    src/trap_arch_riscv64.cpp
-)
+if(TARGET bpftime_frida_uprobe_attach_impl)
+    # Both backends use the same resolver. Link it exactly once.
+    unset(uprobe_sources)
+    set(resolver bpftime_frida_uprobe_attach_impl)
+else()
+    target_compile_definitions(bpftime_base_attach_impl INTERFACE BPFTIME_HAVE_TRAP_ATTACH=1)
+endif()
+add_custom_command(OUTPUT ${dir}/trap.o
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+            ${CARGO_EXECUTABLE} build --release --locked ${arch} --target-dir ${dir}
+    COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,bpftime_trap_attach
+            -o ${dir}/trap.o ${dir}/${triple}/release/libbpftime_trap.a
+    COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trap_* ${dir}/trap.o
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    DEPENDS Cargo.toml Cargo.lock src/lib.rs src/patch.rs src/signal.rs
+            src/riscv64.rs src/aarch64.rs src/x86_64.rs)
+
+add_library(bpftime_trap_uprobe_attach_impl STATIC ${uprobe_sources} ${dir}/trap.o)
+set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
 add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_base_attach_impl spdlog::spdlog)
 
 set(TRAP_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of trap uprobe impl")
@@ -13,7 +26,7 @@ target_include_directories(bpftime_trap_uprobe_attach_impl
     PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src
     PUBLIC ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE})
 
-target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC bpftime_base_attach_impl spdlog::spdlog dl pthread)
+target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC ${resolver} bpftime_base_attach_impl spdlog::spdlog dl pthread)
 # Resolve PLT entries before the first signal, including in late-loaded DSOs.
 target_link_options(bpftime_trap_uprobe_attach_impl INTERFACE -Wl,-z,now)
 
@@ -29,7 +42,7 @@ if(BPFTIME_TRAP_ATTACH_BUILD_TESTS)
         test/test_trap_multithread.cpp
         test/test_trap_backtrace.cpp
         test/test_trap_recursion.cpp
-        test/test_trap_insn_decode.cpp
+        $<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},riscv64>:test/test_trap_insn_decode.cpp>
         test/test_trap_signal_safety.cpp
         test/test_trap_concurrent_patch.cpp
         test/test_trap_patch_failure.cpp

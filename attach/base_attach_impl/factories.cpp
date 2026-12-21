@@ -9,6 +9,8 @@
 #endif
 #ifdef BPFTIME_HAVE_FRIDA_ATTACH
 #include <frida_uprobe_attach_impl.hpp>
+#elif defined(BPFTIME_HAVE_TRAP_ATTACH)
+#include "../trap_uprobe_attach_impl/include/trap_uprobe_attach_impl.hpp"
 #endif
 
 using namespace bpftime;
@@ -17,6 +19,10 @@ using namespace bpftime::attach;
 #ifdef BPFTIME_HAVE_FRIDA_ATTACH
 extern "C" const auto bpftime_uprobe_factory =
 	backend<frida_attach_impl, uprobe_attach_private_data, ATTACH_UPROBE,
+		ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE>;
+#elif defined(BPFTIME_HAVE_TRAP_ATTACH)
+extern "C" const auto bpftime_uprobe_factory =
+	backend<trap::trap_attach_impl, uprobe_attach_private_data, ATTACH_UPROBE,
 		ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE>;
 #endif
 

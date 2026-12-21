@@ -60,7 +60,13 @@ struct target_code {
 	size_t page = (size_t)sysconf(_SC_PAGESIZE);
 	uint8_t *mapping;
 	uint8_t *entry;
+#if defined(__x86_64__)
+	uint8_t original[7] = { 0x48, 0x89, 0xf8, 0x48, 0xff, 0xc0, 0xc3 }; // mov rax,rdi; inc rax; ret
+#elif defined(__aarch64__)
+	uint32_t original[2] = { 0x91000400, 0xd65f03c0 }; // add x0,x0,1; ret
+#else
 	uint32_t original[2] = { 0x00150513, 0x00008067 }; // addi a0,a0,1; ret
+#endif
 
 	explicit target_code(bool cross_page = false)
 	{
@@ -194,6 +200,7 @@ TEST_CASE("Trap backend: failed disarm remains retryable")
 	REQUIRE(page_prot(code.entry) == (PROT_READ | PROT_EXEC));
 }
 
+#if !defined(__aarch64__) // Fixed-width instructions cannot straddle a page.
 TEST_CASE("Trap backend: cross-page patch preserves each page's permissions")
 {
 	fault_scope faults;
@@ -210,3 +217,4 @@ TEST_CASE("Trap backend: cross-page patch preserves each page's permissions")
 	REQUIRE(page_prot(code.entry + 2) ==
 		(PROT_READ | PROT_WRITE | PROT_EXEC));
 }
+#endif
