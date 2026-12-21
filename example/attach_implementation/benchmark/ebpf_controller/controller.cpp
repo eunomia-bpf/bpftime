@@ -8,9 +8,7 @@
 #include <unistd.h>
 #include <vector>
 static const int NGINX_REQUEST_FILTER_ATTACH_TYPE = 2001;
-#define STRINGIFY(x) #x
-#define TOSTRING(x) STRINGIFY(x)
-static const char *ebpf_prog_path = TOSTRING(EBPF_PROGRAM_PATH);
+static const char *ebpf_prog_path = EBPF_PROGRAM_PATH;
 
 using namespace bpftime;
 

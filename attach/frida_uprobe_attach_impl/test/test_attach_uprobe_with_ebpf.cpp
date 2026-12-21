@@ -18,7 +18,7 @@ __bpftime_test_uprobe_with_ebpf__my_function(int parm1, const char *str, char c)
 	return 35;
 }
 
-static const char *ebpf_prog_path = TOSTRING(EBPF_PROGRAM_PATH_UPROBE);
+static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_UPROBE;
 
 TEST_CASE("Test probing internal functions")
 {

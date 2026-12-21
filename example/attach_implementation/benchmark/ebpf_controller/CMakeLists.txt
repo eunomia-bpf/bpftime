@@ -7,7 +7,7 @@ add_ebpf_program_target(
     ${CMAKE_CURRENT_SOURCE_DIR}/request_filter.bpf.c
     ${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o
 )
-target_compile_definitions(nginx_benchmark_ebpf_controller PRIVATE EBPF_PROGRAM_PATH=${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o)
+target_compile_definitions(nginx_benchmark_ebpf_controller PRIVATE EBPF_PROGRAM_PATH="${CMAKE_CURRENT_BINARY_DIR}/request_filter.bpf.o")
 
 add_dependencies(nginx_benchmark_ebpf_controller runtime spdlog::spdlog bpftime-object nginx_benchmark_ebpf_program)
 

@@ -30,7 +30,7 @@ __bpftime_test_uprobe_with_ebpf_trap__my_function(int parm1, const char *str, ch
 	return 35;
 }
 
-static const char *ebpf_prog_path = TOSTRING(EBPF_PROGRAM_PATH_UPROBE_TRAP);
+static const char *ebpf_prog_path = EBPF_PROGRAM_PATH_UPROBE_TRAP;
 
 TEST_CASE("Test probing internal functions with the trap backend")
 {

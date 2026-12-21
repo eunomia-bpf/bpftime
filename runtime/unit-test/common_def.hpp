@@ -161,8 +161,4 @@ struct test_global_shm {
 			bpftime::shm_open_type::SHM_NO_CREATE);
 	}
 };
-
-
-#define STRINGIFY(x) #x
-#define TOSTRING(x) STRINGIFY(x)
 #endif

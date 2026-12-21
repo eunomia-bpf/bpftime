@@ -66,7 +66,7 @@ TEST_CASE("Test ufunc register")
 	// use a struct as memory
 	struct data memory = { 5, 2 };
 
-	obj_path = TOSTRING(EBPF_PROGRAM_PATH_UFUNC);
+	obj_path = EBPF_PROGRAM_PATH_UFUNC;
 
 	test_register_ufunc();
 

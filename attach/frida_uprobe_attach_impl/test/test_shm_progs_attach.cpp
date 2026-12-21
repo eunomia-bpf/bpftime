@@ -70,7 +70,7 @@ extern "C" uint64_t print_func(char *str)
 	return 0;
 }
 
-static const char *obj_path = TOSTRING(EBPF_PROGRAM_PATH_REPLACE);
+static const char *obj_path = EBPF_PROGRAM_PATH_REPLACE;
 
 static void register_ufunc_for_print_and_add()
 {
