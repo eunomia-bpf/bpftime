@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use super::{close, cstr, elf, maps, mmap, munmap, open, Addr, Id, Str};
+use super::{cstr, linux::symbol, maps, Addr, Str};
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use core::mem::size_of_val;
@@ -77,8 +77,6 @@ extern "C" {
         child: unsafe extern "C" fn(),
     ) -> i32;
     fn getpid() -> i32;
-    fn statx(fd: i32, path: Str, flags: i32, mask: u32, buf: *mut u64) -> i32;
-    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     static process_attach_callbacks_suppressed: AtomicBool;
 }
 
@@ -107,39 +105,6 @@ unsafe extern "C" fn bpftime_inline_hook_register(ctx: Addr) -> i32 {
         bpftime_inline_hook_ops(),
         ctx,
     )
-}
-
-// Linux statx has the same 256-byte layout on both supported architectures.
-pub(super) fn id(path: &CStr) -> Option<Id> {
-    let mut st = [0u64; 32];
-    if unsafe { statx(-100, path.as_ptr(), 0, 0x100, st.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    Some([st[4], st[17] as u32 as u64, st[17] >> 32])
-}
-
-fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
-    unsafe {
-        let fd = open(path.as_ptr(), 0x80000);
-        if fd < 0 {
-            return None;
-        }
-        let n = lseek(fd, 0, 2);
-        let p = if n < 64 {
-            null_mut()
-        } else {
-            mmap(null_mut(), n as usize, 1, 2, fd, 0)
-        };
-        close(fd);
-        if p.is_null() || p as isize == -1 {
-            return None;
-        }
-        let bytes = core::slice::from_raw_parts(p, n as usize);
-        let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
-        let pc = elf::symbol(bytes, name.to_bytes_with_nul()).and_then(|v| bias.checked_add(v));
-        munmap(p, n as usize);
-        pc
-    }
 }
 
 fn find(module: &CStr, sym: Option<&CStr>) -> usize {
@@ -593,21 +558,7 @@ unsafe extern "C" fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
     })
 }
 
-// Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
-// accesses so the first callback never needs a dynamic TLS allocation.
-macro_rules! tls {
-    ($name:literal, $ty:ty) => {{
-        let ptr: *mut $ty;
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov {p}, qword ptr fs:0", concat!("add {p}, qword ptr [rip + ", $name, "@gottpoff]"),
-            p=out(reg) ptr, options(nostack, readonly));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(concat!("adrp {p}, :gottprel:",$name),
-            concat!("ldr {p}, [{p}, #:gottprel_lo12:",$name,"]"),
-            "mrs {t}, tpidr_el0", "add {p}, {p}, {t}", p=out(reg) ptr, t=out(reg) _, options(nostack,readonly));
-        ptr
-    }}
-}
+include!("callback.rs");
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     ".balign 8",
@@ -649,11 +600,6 @@ unsafe extern "C" fn after_fork() {
     release_control();
 }
 
-#[repr(C)]
-struct Override {
-    set: Option<unsafe extern "C" fn(Addr, u64, u64)>,
-    data: Addr,
-}
 unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
     let c = data.cast::<Context>();
     (*c).override_value = value;

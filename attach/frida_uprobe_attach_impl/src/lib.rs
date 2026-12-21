@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: MIT
+#![no_std]
+#[cfg(target_os = "macos")]
+mod darwin;
+mod entry;
 use core::ffi::{c_char, c_void};
 use core::ptr::{addr_of_mut, null_mut};
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    extern "C" {
+        fn __bpftime_nostd_panic_forbidden() -> !;
+    }
+    unsafe { __bpftime_nostd_panic_forbidden() }
+}
 type Node = *mut Link;
 type Target = *mut Entry;
 type State = *mut Manager;
@@ -27,22 +39,18 @@ mod probe {
         }
     }
 
-    pub fn head(e: &Entry, k: u32) -> Option<&AtomicPtr<Link>> {
-        e.heads.get(k.min(OVERRIDE) as usize)
+    pub fn head(e: &Entry, k: u32) -> &AtomicPtr<Link> {
+        &e.heads[k.min(OVERRIDE) as usize]
     }
 
     pub fn route(e: &Entry, k: u32) -> (Node, usize) {
         let addr = e.function as usize;
         let ip = if k == OVERRIDE { 0 } else { addr };
-        (
-            head(e, k).map_or(core::ptr::null_mut(), |h| h.load(Acquire)),
-            ip,
-        )
+        (head(e, k).load(Acquire), ip)
     }
 }
 
-// C owns Gum objects and TLS. The adapter owns the callback after the Link
-// prefix. Only published links are reachable from the two intrusive lists.
+// The adapter owns the callback after the Link prefix. Only published links are reachable.
 #[repr(C)]
 struct Link {
     next: AtomicPtr<Link>,
@@ -69,18 +77,8 @@ struct Manager {
     links: [Node; 127],
 }
 
-// Keep these layout checks in sync with frida_entry.c.
+// Shared layouts must match frida_entry.h.
 const PTR_SIZE: usize = core::mem::size_of::<Ptr>();
-const FRAME_OFFSET: usize =
-    core::mem::size_of::<usize>().next_multiple_of(core::mem::align_of::<u64>());
-
-const _: () = assert!(core::mem::size_of::<Entry>() == 8 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Entry, next) == 0);
-const _: () = assert!(core::mem::offset_of!(Entry, function) == PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Entry, listeners) == 2 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Entry, heads) == 4 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Entry, replaced) == 7 * PTR_SIZE);
-
 const _: () = assert!(core::mem::size_of::<Link>() == 5 * PTR_SIZE + 8);
 const _: () = assert!(core::mem::offset_of!(Link, next) == 0);
 const _: () = assert!(core::mem::offset_of!(Link, by_id) == PTR_SIZE);
@@ -96,38 +94,32 @@ const _: () = assert!(core::mem::offset_of!(Manager, tracer) == PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, targets) == 2 * PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, links) == 129 * PTR_SIZE);
 
-const _: () = assert!(core::mem::size_of::<Walk>() == FRAME_OFFSET + 127 * 8);
+const _: () = assert!(core::mem::size_of::<Walk>() == PTR_SIZE + 127 * 8);
 const _: () = assert!(core::mem::offset_of!(Walk, count) == 0);
-const _: () = assert!(core::mem::offset_of!(Walk, frames) == FRAME_OFFSET);
+const _: () = assert!(core::mem::offset_of!(Walk, frames) == PTR_SIZE);
 
 extern "C" {
-    fn frida_arm(m: State, slot: *mut Target, addr: Ptr, kind: u32) -> i32;
-    fn frida_disarm(m: State, entry: Target);
-    fn frida_release(cb: Node);
-    fn frida_backtrace(tracer: Ptr, frames: *mut u64, limit: usize) -> usize;
     fn gum_interceptor_get_current_invocation() -> Ptr;
     fn gum_invocation_context_get_nth_argument(ctx: Ptr, n: u32) -> Ptr;
     fn gum_invocation_context_get_return_value(ctx: Ptr) -> Ptr;
 }
 
-unsafe fn target(m: State, addr: Ptr) -> Option<*mut Target> {
+unsafe fn target(m: State, addr: Ptr) -> *mut Target {
     let buckets = &mut (*m).targets;
-    let index = addr as usize % buckets.len();
-    let mut p: *mut Target = buckets.get_mut(index)?;
+    let mut p: *mut Target = &mut buckets[addr as usize % buckets.len()];
     while !(*p).is_null() && (**p).function != addr {
         p = addr_of_mut!((**p).next);
     }
-    Some(p)
+    p
 }
 
-unsafe fn by_id(m: State, id: i32) -> Option<*mut Node> {
+unsafe fn by_id(m: State, id: i32) -> *mut Node {
     let buckets = &mut (*m).links;
-    let index = id as usize % buckets.len();
-    let mut p: *mut Node = buckets.get_mut(index)?;
+    let mut p: *mut Node = &mut buckets[id as usize % buckets.len()];
     while !(*p).is_null() && (**p).id != id {
         p = addr_of_mut!((**p).by_id);
     }
-    Some(p)
+    p
 }
 
 #[no_mangle]
@@ -140,19 +132,15 @@ unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, 
     };
     (*cb).kind = kind;
     let k = kind.min(OVERRIDE);
-    let Some(slot) = target(m, addr) else {
-        return -22;
-    };
-    let err = match (*slot).as_ref() {
-        Some(e) if k == OVERRIDE || e.replaced => -17,
-        Some(e) if e.listeners.get(k as usize).is_some_and(|l| !l.is_null()) => 0,
-        _ => frida_arm(m, slot, addr, k),
-    };
-    if err != 0 {
-        return match err {
-            -17 | -12 => err,
-            _ => -22,
-        };
+    let slot = target(m, addr);
+    match (*slot).as_ref() {
+        Some(e) if k == OVERRIDE || e.replaced => return -17,
+        Some(e) if e.listeners.get(k as usize).is_some_and(|l| !l.is_null()) => (),
+        _ => match entry::arm(m, slot, addr, k) {
+            0 => (),
+            err @ (-12 | -17) => return err,
+            _ => return -22,
+        },
     }
     (*cb).owner = *slot;
     0
@@ -160,10 +148,8 @@ unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, 
 
 #[no_mangle]
 unsafe extern "C" fn frida_bind(m: State, cb: Node, id: i32) -> i32 {
-    let Some(mut p) = probe::head(&*(*cb).owner, (*cb).kind) else {
-        return -22;
-    };
-    let Some(slot) = by_id(m, id) else { return -22 };
+    let mut p = probe::head(&*(*cb).owner, (*cb).kind);
+    let slot = by_id(m, id);
     (*cb).id = id;
     *slot = cb;
     while let Some(link) = p.load(Acquire).as_ref() {
@@ -174,29 +160,13 @@ unsafe extern "C" fn frida_bind(m: State, cb: Node, id: i32) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_dispatch(e: Target, k: u32, regs: Ptr, next: *mut Node, ip: *mut usize) {
-    let saved = *ip;
-    let (mut cb, addr) = probe::route(&*e, k);
-    while !cb.is_null() {
-        // A callback can detach any link, including itself. Reload from TLS.
-        *next = (*cb).next.load(Acquire);
-        *ip = addr;
-        ((*cb).invoke)(cb, regs);
-        cb = *next;
-    }
-    *ip = saved;
-}
-
-#[no_mangle]
 unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
-    let Some(slot) = by_id(m, id) else { return -22 };
+    let slot = by_id(m, id);
     let Some(link) = (*slot).as_ref() else {
         return -2;
     };
     let e = link.owner;
-    let Some(mut p) = probe::head(&*e, link.kind) else {
-        return -22;
-    };
+    let mut p = probe::head(&*e, link.kind);
     let cb = slot.replace(link.by_id);
     loop {
         let cur = p.load(Acquire);
@@ -207,49 +177,42 @@ unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
     }
     p.store(link.next.load(Acquire), Release);
     if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
-        let Some(slot) = target(m, (*e).function) else {
-            return -22;
-        };
+        let slot = target(m, (*e).function);
         *slot = (*e).next;
-        frida_disarm(m, e);
+        entry::disarm(m, e);
     }
-    frida_release(cb);
+    entry::release(cb);
     0
 }
 
 #[no_mangle]
 unsafe extern "C" fn frida_detach_address(m: State, addr: Ptr) -> i32 {
-    let Some(slot) = target(m, addr) else {
-        return -22;
-    };
+    let slot = target(m, addr);
     let Some(e) = (*slot).as_ref() else { return -2 };
     let heads = e.heads.each_ref().map(|h| h.load(Acquire));
-    frida_disarm(m, slot.replace(e.next));
+    entry::disarm(m, slot.replace(e.next));
     for mut cb in heads {
         while !cb.is_null() {
-            let Some(link) = by_id(m, (*cb).id) else {
-                return -22;
-            };
+            let link = by_id(m, (*cb).id);
             *link = (*cb).by_id;
             let next = (*cb).next.load(Acquire);
-            frida_release(cb);
+            entry::release(cb);
             cb = next;
         }
     }
     0
 }
 
-#[no_mangle]
-unsafe extern "C" fn frida_clear(m: State) {
+unsafe fn clear(m: State) {
     // Disarm every hook before invoking any callback destructor.
     for slot in &mut (*m).targets {
         while let Some(e) = slot.as_ref() {
-            frida_disarm(m, core::mem::replace(slot, e.next));
+            entry::disarm(m, core::mem::replace(slot, e.next));
         }
     }
     for slot in &mut (*m).links {
         while let Some(cb) = slot.as_ref() {
-            frida_release(core::mem::replace(slot, cb.by_id));
+            entry::release(core::mem::replace(slot, cb.by_id));
         }
     }
 }
@@ -258,21 +221,6 @@ unsafe extern "C" fn frida_clear(m: State) {
 struct Walk {
     count: usize,
     frames: [u64; 127],
-}
-
-#[no_mangle]
-unsafe extern "C" fn frida_stack(bt: Ptr, name: Str, len: usize, data: Ptr, cap: usize) -> Ptr {
-    if data.is_null() || core::slice::from_raw_parts(name.cast::<u8>(), len) != b"generate_stack" {
-        return null_mut();
-    }
-    let walk = data.cast::<Walk>();
-    let n = frida_backtrace(bt, addr_of_mut!((*walk).frames).cast(), cap);
-    (*walk).count = n;
-    if n == 0 {
-        null_mut()
-    } else {
-        data
-    }
 }
 
 unsafe extern "C" fn arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
