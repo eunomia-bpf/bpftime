@@ -25,6 +25,6 @@ jobs:
         run: |
           cmake -S . -B build-inline -DCMAKE_BUILD_TYPE=Release \
             -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF \
-            -DBPFTIME_ENABLE_UNIT_TESTING=ON
+            -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_UNIT_TESTING=ON
           cmake --build build-inline --target bpftime_inline_hook_tests -j6
           ctest --test-dir build-inline --output-on-failure --no-tests=error -R '^bpftime_inline_hook_tests$'
