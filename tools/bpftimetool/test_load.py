@@ -47,7 +47,7 @@ def main():
     payload = json.dumps(MAP)
 
     with tempfile.TemporaryDirectory(prefix="bpftimetool-load-") as directory:
-        exported = Path(directory) / "state.json"
+        exported = Path(directory) / os.fsdecode(b"rt106-\xff.json")
         try:
             for args in (("load", "7"),
                          ("load", "7", payload, "extra")):
@@ -72,8 +72,24 @@ def main():
             result = run(cli, env, "load", "6144", payload)
             assert result.returncode > 0, (result.returncode, result.stdout)
 
-            result = run(cli, env, "export", str(exported))
-            assert result.returncode == 0, result.stdout
+            # Preserve the exact filename bytes across export, removal and import.
+            log = Path(directory) / "logs" / "export.log"
+            info = b"[info] bpf_map_handler name=load_test_map found at 7\n"
+            for output, level, expected in ((None, "info", b""),
+                                            ("console", "info", info),
+                                            ("console", "warn", b""),
+                                            (str(log), "info", b"")):
+                settings = dict(env, SPDLOG_LEVEL=level)
+                settings.pop("BPFTIME_LOG_OUTPUT", None)
+                if output is not None:
+                    settings["BPFTIME_LOG_OUTPUT"] = output
+                result = subprocess.run([cli, "export", os.fsencode(exported)],
+                                        env=settings, capture_output=True, timeout=30)
+                assert result.returncode == 0, result
+                assert result.stdout == b"" and result.stderr == expected, result
+            assert log.read_bytes() == info
+            result = run(cli, env, "export", "-01.5", cwd=directory)
+            assert result.returncode == 0 and (Path(directory) / "-01.5").read_bytes() == exported.read_bytes()
             state = json.loads(exported.read_text())
             assert sorted(state) == ["7"], sorted(state)
             handler = state["7"]
@@ -81,7 +97,7 @@ def main():
             assert handler["name"] == "load_test_map", handler
             result = run(cli, env, "remove")
             assert result.returncode == 0 and not shm_path.exists(), result.stdout
-            result = run(cli, env, "import", str(exported))
+            result = run(cli, env, "import", os.fsencode(exported))
             assert result.returncode == 0, result.stdout
             restored = Path(directory) / "restored.json"
             result = run(cli, env, "export", str(restored))

@@ -61,7 +61,10 @@ target_include_directories(${PROJECT_NAME}
 add_library(bpftime_rust_core INTERFACE)
 add_dependencies(bpftime_rust_core bpftime_runtime_rs)
 target_include_directories(bpftime_rust_core INTERFACE ${RUST_RS_GENERATED_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(bpftime_rust_core INTERFACE ${RUST_RS_ARCHIVE})
+# Only native links without std need the compiler builtins' panic fallback.
+# Keep it in a separate archive member, out of the runtime object on Mach-O.
+add_library(bpftime_abort_personality STATIC compat/abort_personality.c)
+target_link_libraries(bpftime_rust_core INTERFACE ${RUST_RS_ARCHIVE} bpftime_abort_personality)
 target_link_libraries(${PROJECT_NAME} INTERFACE bpftime_rust_core bpftime_vm)
 if(UNIX AND NOT APPLE)
   target_link_libraries(${PROJECT_NAME} INTERFACE ${CMAKE_DL_LIBS})

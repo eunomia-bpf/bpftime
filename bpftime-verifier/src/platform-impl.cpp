@@ -6,6 +6,7 @@
 #include <cassert>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <ostream>
 #include <platform-impl.hpp>
 #include <platform.hpp>
@@ -15,6 +16,33 @@
 #include <bpf/bpf.h>
 #include <platform-impl.hpp>
 using namespace bpftime;
+
+// Keep ownership of the C++ registry and allocation failures on this side
+// of the ABI. The caller publishes handlers between snapshot and commit.
+using DescriptorSet = std::map<int, bpftime::verifier::BpftimeMapDescriptor>;
+extern "C" DescriptorSet *bpftime_snapshot_maps(const uint32_t (*rows)[5],
+                                               size_t count) noexcept
+try {
+	auto maps = bpftime::verifier::get_map_descriptors();
+	for (size_t i = 0; i < count; ++i) {
+		const auto &[fd, type, key, value, entries] = rows[i];
+		maps[fd] = { int(fd), type, key, value, entries, unsigned(-1) };
+	}
+	return new DescriptorSet(std::move(maps));
+} catch (...) {
+	return nullptr;
+}
+
+extern "C" bool bpftime_finish_maps(DescriptorSet *maps, bool commit) noexcept
+try {
+	std::unique_ptr<DescriptorSet> snapshot(maps);
+	if (commit)
+		bpftime::verifier::set_map_descriptors(*snapshot);
+	return true;
+} catch (...) {
+	return false;
+}
+
 static EbpfProgramType bpftime_get_program_type(const std::string &section,
 						const std::string &path)
 {

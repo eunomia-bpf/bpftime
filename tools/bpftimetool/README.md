@@ -2,14 +2,6 @@
 
 Command-line tool for inspecting and managing bpftime shared memory state.
 
-## Overview
-
-`bpftimetool` provides utilities to:
-- **Export** shared memory state to JSON for inspection or backup
-- **Import** eBPF objects from JSON into shared memory
-- **Run** eBPF programs with performance benchmarking
-- **Remove** shared memory segments system-wide
-
 ## Installation
 
 After building bpftime, the tool is available at:
@@ -36,9 +28,8 @@ are rejected, including mixtures such as `repeat 2 --repeat 3`; repeated
 `type` no longer silently overwrites the earlier value. The default remains
 one JIT execution.
 
-As with other argparse-based commands, names starting with `-` are treated
-as options. Use a path such as `./-input.bin` or `./--help` for such files;
-do not rely on a bare `--` separator with the bundled argparse version.
+Use a relative path such as `./-input.bin` or `./--help` for filenames
+that start with a dash.
 
 ### load - Load One JSON Object
 
@@ -57,26 +48,11 @@ Export all eBPF objects (programs, maps, links) from shared memory to a JSON fil
 bpftimetool export <filename>
 ```
 
-**Example:**
-```console
-$ bpftimetool export state.json
-[info] Global shm constructed. shm_open_type 1 for bpftime_maps_shm
-[info] bpf_map_handler name=.rodata.str1.1 found at 3
-[info] find prog fd=4 name=do_uprobe_trace
-[info] bpf_perf_event_handler found at 5
-```
-
 The JSON file contains:
 - eBPF program bytecode and metadata
 - Map definitions and attributes
 - Perf event attachments
 - Handler file descriptors
-
-**Use cases:**
-- Debugging runtime state
-- Backup before modifications
-- Analysis and reverse engineering
-- Sharing test cases
 
 ### import - Load JSON into Shared Memory
 
@@ -86,20 +62,9 @@ Import eBPF objects from a JSON file into bpftime shared memory:
 bpftimetool import <filename>
 ```
 
-**Example:**
-```console
-$ SPDLOG_LEVEL=Debug bpftimetool import minimal.json
-[info] Global shm constructed. shm_open_type 3 for bpftime_maps_shm
-[info] import handler fd 3 {"attr":{...},"name":".rodata.str1.1","type":"bpf_map_handler"}
-[info] import handler type bpf_prog_handler fd 4
-[info] import handler type bpf_perf_event_handler fd 5
-```
-
-**Use cases:**
-- Restore previous state
-- Load pre-configured environments
-- Testing and CI/CD pipelines
-- Cross-system deployment
+Quiesce readers and writers before importing. Occupied descriptors fail the
+import. Definitions and links are restored, while map contents and live
+queues are omitted.
 
 ### run - Execute and Benchmark Programs
 
@@ -177,117 +142,33 @@ stay. Program ids are the loader's file descriptors, so it refuses while a
 bpftime loader is still running. Agents that already attached the program keep
 running it until they restart.
 
-**Use cases:**
-- Clean up after crashes
-- Reset test environment
-- Free system resources
+## Round-trip example
 
-## Common Workflows
-
-### Debugging Workflow
-
-1. **Capture current state:**
-```bash
-bpftimetool export debug_state.json
-```
-
-2. **Inspect JSON to find program IDs and understand state:**
-```bash
-cat debug_state.json | jq '.handlers[] | select(.type=="bpf_prog_handler")'
-```
-
-3. **Test specific program:**
-```bash
-bpftimetool run 4 test_input.bin
-```
-
-### Performance Analysis Workflow
-
-Compare execution modes for a program:
+Quiesce any other users of the segment first. Use a separate segment for
+the restored definitions to avoid overwriting live state.
 
 ```bash
-# Create test data
-echo -n "test data" > input.bin
-
-# Benchmark different modes
-echo "=== Interpreter ==="
-bpftimetool run 4 input.bin repeat 10000 type INTERPRET
-
-echo "=== JIT ==="
-bpftimetool run 4 input.bin repeat 10000 type JIT
-
-echo "=== AOT (after compilation) ==="
-bpftime-aot compile  # Compile first
-bpftimetool run 4 input.bin repeat 10000 type AOT
-```
-
-### Backup and Restore
-
-```bash
-# Backup before making changes
-bpftimetool export backup_$(date +%Y%m%d_%H%M%S).json
-
-# ... make changes ...
-
-# Restore if needed
-bpftimetool remove
-bpftimetool import backup_20250930_120000.json
-```
-
-### Cross-System Testing
-
-Export on development machine, import on test machine:
-
-```bash
-# On dev machine
-bpftimetool export production_config.json
-scp production_config.json test-server:~/
-
-# On test machine
-bpftimetool import production_config.json
+bpftimetool export snapshot.json
+export BPFTIME_GLOBAL_SHM_NAME=bpftime-restore-$$
+bpftimetool import snapshot.json
+jq 'to_entries[] | select(.value.type=="bpf_prog_handler")' snapshot.json
 ```
 
 ## JSON Format
 
-The exported JSON contains an array of handlers with this structure:
+The root object maps decimal file descriptors to handler definitions.
+An empty registry exports as `null`. Import also accepts `{}` and older
+programs with `attach_fds`, which become explicit links.
+
+A minimal import that returns 42 when run with program ID 4 is
 
 ```json
 {
-  "handlers": [
-    {
-      "fd": 3,
-      "type": "bpf_map_handler",
-      "name": ".rodata.str1.1",
-      "attr": {
-        "map_type": 2,
-        "key_size": 4,
-        "value_size": 21,
-        "max_entries": 1,
-        "flags": 128
-      }
-    },
-    {
-      "fd": 4,
-      "type": "bpf_prog_handler",
-      "name": "do_uprobe_trace",
-      "attr": {
-        "type": 0,
-        "cnt": 16,
-        "insns": "<hex-encoded-bytecode>",
-        "attach_fds": [5]
-      }
-    },
-    {
-      "fd": 5,
-      "type": "bpf_perf_event_handler",
-      "attr": {
-        "type": 6,
-        "pid": -1,
-        "_module_name": "example/minimal/victim",
-        "offset": 4457
-      }
-    }
-  ]
+  "4": {
+    "type": "bpf_prog_handler",
+    "name": "answer",
+    "attr": { "type": 1, "cnt": 2, "insns": "b70000002a0000009500000000000000" }
+  }
 }
 ```
 
@@ -300,10 +181,12 @@ The exported JSON contains an array of handlers with this structure:
 
 ## Environment Variables
 
-- `SPDLOG_LEVEL`: Set logging level (trace, debug, info, warn, error, critical)
-  ```bash
-  SPDLOG_LEVEL=debug bpftimetool import state.json
-  ```
+`BPFTIME_GLOBAL_SHM_NAME` selects the shared segment for all commands.
+Use the same name for the producer and the client.
+
+Logs are silent unless you set `BPFTIME_LOG_OUTPUT` to `console` (stderr)
+or a file path. Set `SPDLOG_LEVEL` to filter by minimum severity, for example
+`info` or `warn`.
 
 ## Troubleshooting
 
@@ -321,30 +204,6 @@ A: The program hasn't been AOT-compiled yet. Run `bpftime-aot compile` first.
 
 **Q: JSON import fails**
 A: Ensure the JSON format matches the expected schema. Use `export` to see correct format.
-
-## Performance Notes
-
-- **Export**: Fast, reads shared memory without copying large data
-- **Import**: Creates all objects in shared memory, may take time for large programs
-- **Run**: Performance depends on execution mode:
-  - INTERPRET: ~100-500ns per iteration overhead
-  - JIT: ~10-50ns per iteration overhead (first run includes compilation)
-  - AOT: ~5-20ns per iteration overhead (pre-compiled)
-
-## Integration with bpftime
-
-`bpftimetool` works with the bpftime runtime's shared memory:
-
-```bash
-# Terminal 1: Start target with bpftime
-LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so ./my_app
-
-# Terminal 2: Inspect state
-bpftimetool export current_state.json
-
-# Terminal 3: Run benchmarks
-bpftimetool run 4 test_data.bin repeat 100000 type JIT
-```
 
 ## See Also
 

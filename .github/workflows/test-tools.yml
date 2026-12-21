@@ -75,6 +75,14 @@ jobs:
       - name: Ensure curl
         run: if ! command -v curl >/dev/null; then if command -v apt-get >/dev/null; then apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates; else dnf install -y curl; fi; fi
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check bpftimetool
+        working-directory: tools/bpftimetool
+        run: |
+          cargo fmt --check
+          cargo test --locked --offline
+          cargo clippy --locked --offline --release -- -D warnings
       - name: Enable ccache
         uses: ./.github/actions/ccache
         with:
