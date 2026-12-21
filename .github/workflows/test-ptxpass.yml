@@ -8,6 +8,7 @@ on:
       - ".github/workflows/test-ptxpass.yml"
       - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
+      - "attach/CMakeLists.txt"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
@@ -20,16 +21,13 @@ on:
     branches: ["master"]
     paths:
       - ".github/workflows/test-ptxpass.yml"
-      - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
-      - "runtime/**"
-      - "syscall-server/**"
-      - "agent/**"
-      - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
-      - "CMakeLists.txt"
-      - ".gitmodules"
+      - "attach/CMakeLists.txt"
+      - "runtime/include/bpftime_shm.h"
+      - "runtime/include/bpftime_shm.hpp"
+      - "runtime/include/bpftime_gpu_hooks.hpp"
+      - "runtime/src/shm/**"
+      - "runtime/src/map/**"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
 
@@ -38,13 +36,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-ptxpass:
     # GPU runners in eunomia-bpf carry self-hosted, linux, x64, gpu, nvidia and
     # a label naming the card model (rtx5090 on the lab runners).
     runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
