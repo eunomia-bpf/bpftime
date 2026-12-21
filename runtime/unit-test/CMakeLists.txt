@@ -32,6 +32,8 @@ add_executable(bpftime_attach_ops_test test_attach_ops.c)
 target_link_libraries(bpftime_attach_ops_test PRIVATE runtime)
 add_test(NAME bpftime_attach_ops_test COMMAND bpftime_attach_ops_test)
 
+set(runtime_test_command ${CARGO_EXECUTABLE} test --locked --offline
+    --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_syscall_trace_attach_impl ${CMAKE_DL_LIBS})
     # The kernel-user map library supplies the strong overrides of the
@@ -43,12 +45,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_library(bpftime_map_replay STATIC ../../tools/fuzz/map_ops_fuzzer.cpp)
             target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_kernel_user_map_impl)
             target_compile_features(bpftime_map_replay PRIVATE cxx_std_20)
-            set(runtime_test_command
+            list(PREPEND runtime_test_command
                 ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-                BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR}
-                ${CARGO_EXECUTABLE} test --locked --offline --manifest-path ${RUST_RS_DIR}/Cargo.toml
-                --target-dir ${RUST_RS_TARGET_DIR})
-            add_test(NAME bpftime_runtime_rust_tests COMMAND ${runtime_test_command})
+                BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR})
             # Direct executable runs in CI also build this target.
             add_custom_target(bpftime_map_tests
                 COMMAND ${runtime_test_command}
@@ -122,9 +121,6 @@ endif()
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 if(NOT CMAKE_CROSSCOMPILING)
-    add_test(NAME bpftime_runtime_rust_tests
-        COMMAND ${CARGO_EXECUTABLE} test --offline
-            --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml
-            --target-dir ${RUST_RS_TARGET_DIR})
+    add_test(NAME bpftime_runtime_rust_tests COMMAND ${runtime_test_command})
 endif()
 
