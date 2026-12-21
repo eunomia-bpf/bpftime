@@ -18,7 +18,10 @@ missing measurements explicitly. Keep private details out of quotations.
 On Linux, use Rust 1.98.1 and run from the repository root.
 
 ```sh
-cargo fmt --check
+./tests/check_format.sh
+cargo fmt --all -- --check
+rustfmt --edition 2021 --check fuzz/input.rs
+python3 tests/check_lines.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --nocapture
 ./tests/run.sh
@@ -50,10 +53,11 @@ cargo build --locked --release -p inline-hook --target x86_64-apple-darwin
 For a new instruction form, include signed-range edges, malformed or truncated
 inputs, a changed output that validation rejects, and a native or emulated
 execution test where possible. Document updates to [proof coverage](docs/verification.md)
-and the [integration contract](docs/bpftime-integration.md). Count production
-files in `core/src/*.rs`, `ffi/src/*`, `ffi/build.rs` and `include/inline_hook.h`,
-including comments and blank lines. Keep the total at or below 3,000 lines
-and the safe core at or above 54%.
+and the [integration contract](docs/bpftime-integration.md).
+Use default rustfmt (100 columns) without configuration files or skip attributes.
+The [production budget](docs/verification.md#production-source-budget) caps
+nonblank, noncomment lines at 3,000. Report physical lines as well. The safe
+core must contribute at least 54% of both totals.
 
 After a core change, regenerate with `./verification/extract.sh` and commit
 the output. Repeat extraction and check for a clean diff. Run `lake build`

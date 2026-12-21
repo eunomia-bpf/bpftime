@@ -219,5 +219,9 @@ fn exported_prologues(path: &str) {
             relocated += 1;
         }
     }
-    eprintln!("EXPORTS {path}: {exported} symbols, {matched} supported prologues, {rejected} rejected, {relocated} relocatable 8-byte windows (aliases included); {hotpatch} hotpatch candidates (ownership still required)");
+    eprintln!(
+        "EXPORTS {path}: {exported} symbols, {matched} supported prologues, \
+         {rejected} rejected, {relocated} relocatable 8-byte windows (aliases included); \
+         {hotpatch} hotpatch candidates (ownership still required)"
+    );
 }

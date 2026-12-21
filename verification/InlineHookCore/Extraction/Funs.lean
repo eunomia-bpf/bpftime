@@ -30,7 +30,7 @@ noncomputable section
 namespace inline_hook_core
 
 /-- [inline_hook_core::aarch64::landing]: loop body 0:
-    Source: 'core/src/aarch64.rs', lines 5:4-14:1
+    Source: 'core/src/aarch64.rs', lines 6:4-15:1
     Visibility: public -/
 @[rust_loop_body]
 def aarch64.landing_loop.body
@@ -63,7 +63,7 @@ def aarch64.landing_loop.body
     | _ => ok (done (core.result.Result.Ok (n, pac)))
 
 /-- [inline_hook_core::aarch64::landing]: loop 0:
-    Source: 'core/src/aarch64.rs', lines 5:4-14:1
+    Source: 'core/src/aarch64.rs', lines 6:4-15:1
     Visibility: public -/
 @[rust_loop]
 def aarch64.landing_loop
@@ -76,7 +76,7 @@ def aarch64.landing_loop
     (iter, pac)
 
 /-- [inline_hook_core::aarch64::landing]:
-    Source: 'core/src/aarch64.rs', lines 3:0-14:1
+    Source: 'core/src/aarch64.rs', lines 4:0-15:1
     Visibility: public -/
 def aarch64.landing
   (words : Array Std.U32 3#usize) :
@@ -91,7 +91,7 @@ def aarch64.landing
   aarch64.landing_loop iter false
 
 /-- [inline_hook_core::aarch64::signed]:
-    Source: 'core/src/aarch64.rs', lines 15:0-17:1 -/
+    Source: 'core/src/aarch64.rs', lines 17:0-19:1 -/
 def aarch64.signed (v : Std.U32) (bits : Std.U32) : RustM Std.I64 := do
   let i ← lift (UScalar.hcast .I64 v)
   let i1 ← 64#u32 - bits
@@ -99,7 +99,7 @@ def aarch64.signed (v : Std.U32) (bits : Std.U32) : RustM Std.I64 := do
   i2 >>> i1
 
 /-- [inline_hook_core::aarch64::class]:
-    Source: 'core/src/aarch64.rs', lines 19:0-32:1 -/
+    Source: 'core/src/aarch64.rs', lines 22:0-35:1 -/
 def aarch64.class
   (i : Std.U32) :
   RustM (core.option.Option (Std.U32 × Std.U32 × Std.U32 × Std.U32))
@@ -126,7 +126,7 @@ def aarch64.class
           else ok core.option.Option.None
 
 /-- [inline_hook_core::aarch64::target::{impl core::ops::function::FnOnce<((u32, u32, u32, u32),), u64> for inline_hook_core::aarch64::target::{closure}<'_0, '_1>}::call_once]:
-    Source: 'core/src/aarch64.rs', lines 42:21-42:90 -/
+    Source: 'core/src/aarch64.rs', lines 46:21-46:90 -/
 def
   aarch64.target.closure.Insts.CoreOpsFunctionFnOnceTupleTupleU32U32U32U32U64.call_once
   (c : aarch64.target.closure)
@@ -143,7 +143,7 @@ def
   core.num.U64.wrapping_add i i6
 
 /-- Trait implementation: [inline_hook_core::aarch64::target::{impl core::ops::function::FnOnce<((u32, u32, u32, u32),), u64> for inline_hook_core::aarch64::target::{closure}<'_0, '_1>}]
-    Source: 'core/src/aarch64.rs', lines 42:21-42:90 -/
+    Source: 'core/src/aarch64.rs', lines 46:21-46:90 -/
 @[reducible]
 def aarch64.target.closure.Insts.CoreOpsFunctionFnOnceTupleTupleU32U32U32U32U64
   : core.ops.function.FnOnce aarch64.target.closure (Std.U32 × Std.U32 ×
@@ -153,7 +153,7 @@ def aarch64.target.closure.Insts.CoreOpsFunctionFnOnceTupleTupleU32U32U32U32U64
 }
 
 /-- [inline_hook_core::aarch64::target]:
-    Source: 'core/src/aarch64.rs', lines 33:0-44:1
+    Source: 'core/src/aarch64.rs', lines 37:0-48:1
     Visibility: public -/
 def aarch64.target
   (i : Std.U32) (pc : Std.U64) : RustM (core.option.Option Std.U64) := do
@@ -188,7 +188,7 @@ def aarch64.target
       o (pc, i)
 
 /-- [inline_hook_core::delta]:
-    Source: 'core/src/lib.rs', lines 18:0-28:1
+    Source: 'core/src/lib.rs', lines 24:0-34:1
     Visibility: public -/
 def delta
   (target : Std.U64) (next : Std.U64) (bits : Std.U32) :
@@ -217,7 +217,7 @@ def delta
           ok (core.result.Result.Ok i6)
 
 /-- [inline_hook_core::aarch64::relocate]:
-    Source: 'core/src/aarch64.rs', lines 45:0-72:1
+    Source: 'core/src/aarch64.rs', lines 50:0-77:1
     Visibility: public -/
 def aarch64.relocate
   (i : Std.U32) (pc : Std.U64) (dst : Std.U64) :
@@ -318,7 +318,7 @@ def aarch64.relocate
               Std.U32 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::aarch64::validate::{impl core::ops::function::FnOnce<((u32, u32, u32, u32),), u32> for inline_hook_core::aarch64::validate::{closure}}::call_once]:
-    Source: 'core/src/aarch64.rs', lines 80:23-80:30 -/
+    Source: 'core/src/aarch64.rs', lines 86:23-86:30 -/
 def
   aarch64.validate.closure.Insts.CoreOpsFunctionFnOnceTupleTupleU32U32U32U32U32.call_once
   (c : aarch64.validate.closure)
@@ -329,7 +329,7 @@ def
   ok i
 
 /-- Trait implementation: [inline_hook_core::aarch64::validate::{impl core::ops::function::FnOnce<((u32, u32, u32, u32),), u32> for inline_hook_core::aarch64::validate::{closure}}]
-    Source: 'core/src/aarch64.rs', lines 80:23-80:30 -/
+    Source: 'core/src/aarch64.rs', lines 86:23-86:30 -/
 @[reducible]
 def
   aarch64.validate.closure.Insts.CoreOpsFunctionFnOnceTupleTupleU32U32U32U32U32
@@ -340,7 +340,7 @@ def
 }
 
 /-- [inline_hook_core::aarch64::validate]:
-    Source: 'core/src/aarch64.rs', lines 73:0-86:1
+    Source: 'core/src/aarch64.rs', lines 79:0-92:1
     Visibility: public -/
 def aarch64.validate
   (old : Std.U32) (new : Std.U32) (pc : Std.U64) (dst : Std.U64) :
@@ -385,7 +385,7 @@ def aarch64.validate
         else ok (core.result.Result.Ok ())
 
 /-- [inline_hook_core::aarch64::branch]:
-    Source: 'core/src/aarch64.rs', lines 87:0-89:1
+    Source: 'core/src/aarch64.rs', lines 94:0-96:1
     Visibility: public -/
 def aarch64.branch
   (pc : Std.U64) (dst : Std.U64) :
@@ -394,14 +394,14 @@ def aarch64.branch
   aarch64.relocate 335544320#u32 dst pc
 
 /-- [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Segment<'a>}::clone]:
-    Source: 'core/src/elf.rs', lines 3:9-3:14
+    Source: 'core/src/elf.rs', lines 4:9-4:14
     Visibility: public -/
 def elf.Segment.Insts.CoreCloneClone.clone
   (self : elf.Segment) : RustM elf.Segment := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Segment<'a>}]
-    Source: 'core/src/elf.rs', lines 3:9-3:14 -/
+    Source: 'core/src/elf.rs', lines 4:9-4:14 -/
 @[reducible]
 impl_def elf.Segment.Insts.CoreCloneClone : core.clone.Clone elf.Segment := {
   clone := elf.Segment.Insts.CoreCloneClone.clone
@@ -410,21 +410,21 @@ impl_def elf.Segment.Insts.CoreCloneClone : core.clone.Clone elf.Segment := {
 }
 
 /-- Trait implementation: [inline_hook_core::elf::{impl core::marker::Copy for inline_hook_core::elf::Segment<'a>}]
-    Source: 'core/src/elf.rs', lines 3:16-3:20 -/
+    Source: 'core/src/elf.rs', lines 4:16-4:20 -/
 @[reducible]
 def elf.Segment.Insts.CoreMarkerCopy : core.marker.Copy elf.Segment := {
   cloneCloneInst := elf.Segment.Insts.CoreCloneClone
 }
 
 /-- [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Image<'a, N>}::clone]:
-    Source: 'core/src/elf.rs', lines 8:9-8:14
+    Source: 'core/src/elf.rs', lines 10:9-10:14
     Visibility: public -/
 def elf.Image.Insts.CoreCloneClone.clone
   {N : Std.Usize} (self : elf.Image N) : RustM (elf.Image N) := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Image<'a, N>}]
-    Source: 'core/src/elf.rs', lines 8:9-8:14 -/
+    Source: 'core/src/elf.rs', lines 10:9-10:14 -/
 @[reducible]
 impl_def elf.Image.Insts.CoreCloneClone (N : Std.Usize) : core.clone.Clone
   (elf.Image N) := {
@@ -434,7 +434,7 @@ impl_def elf.Image.Insts.CoreCloneClone (N : Std.Usize) : core.clone.Clone
 }
 
 /-- Trait implementation: [inline_hook_core::elf::{impl core::marker::Copy for inline_hook_core::elf::Image<'a, N>}]
-    Source: 'core/src/elf.rs', lines 8:16-8:20 -/
+    Source: 'core/src/elf.rs', lines 10:16-10:20 -/
 @[reducible]
 def elf.Image.Insts.CoreMarkerCopy (N : Std.Usize) : core.marker.Copy
   (elf.Image N) := {
@@ -442,7 +442,7 @@ def elf.Image.Insts.CoreMarkerCopy (N : Std.Usize) : core.marker.Copy
 }
 
 /-- [inline_hook_core::window]:
-    Source: 'core/src/lib.rs', lines 34:0-37:1
+    Source: 'core/src/lib.rs', lines 41:0-44:1
     Visibility: public -/
 def window
   (b : Slice Std.U8) (start : Std.Usize) (len : Std.Usize) :
@@ -463,7 +463,7 @@ def window
       (Slice Std.U8) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::u64at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u64at::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 16:44-16:62 -/
+    Source: 'core/src/elf.rs', lines 19:44-19:62 -/
 def
   elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.u64at.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -472,7 +472,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::u64at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u64at::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 16:44-16:62 -/
+    Source: 'core/src/elf.rs', lines 19:44-19:62 -/
 @[reducible]
 def elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
   core.ops.function.FnOnce elf.u64at.closure core.array.TryFromSliceError Error
@@ -482,7 +482,7 @@ def elf.u64at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
 }
 
 /-- [inline_hook_core::elf::u64at]:
-    Source: 'core/src/elf.rs', lines 14:0-18:1 -/
+    Source: 'core/src/elf.rs', lines 17:0-21:1 -/
 def elf.u64at
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM (core.result.Result Std.U64 Error)
@@ -511,7 +511,7 @@ def elf.u64at
       Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::u32at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u32at::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 21:44-21:62 -/
+    Source: 'core/src/elf.rs', lines 25:44-25:62 -/
 def
   elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.u32at.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -520,7 +520,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::u32at::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::u32at::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 21:44-21:62 -/
+    Source: 'core/src/elf.rs', lines 25:44-25:62 -/
 @[reducible]
 def elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
   core.ops.function.FnOnce elf.u32at.closure core.array.TryFromSliceError Error
@@ -530,7 +530,7 @@ def elf.u32at.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
 }
 
 /-- [inline_hook_core::elf::u32at]:
-    Source: 'core/src/elf.rs', lines 19:0-23:1 -/
+    Source: 'core/src/elf.rs', lines 23:0-27:1 -/
 def elf.u32at
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM (core.result.Result Std.U32 Error)
@@ -559,7 +559,7 @@ def elf.u32at
       Std.U32 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::segment::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::segment::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 28:40-28:56 -/
+    Source: 'core/src/elf.rs', lines 33:40-33:56 -/
 def
   elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
   (c : elf.segment.closure) (tupled_args : core.num.error.TryFromIntError) :
@@ -568,7 +568,7 @@ def
   ok Error.Range
 
 /-- Trait implementation: [inline_hook_core::elf::segment::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::segment::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 28:40-28:56 -/
+    Source: 'core/src/elf.rs', lines 33:40-33:56 -/
 @[reducible]
 def elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError :
   core.ops.function.FnOnce elf.segment.closure core.num.error.TryFromIntError
@@ -578,7 +578,7 @@ def elf.segment.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError :
 }
 
 /-- [inline_hook_core::elf::segment]:
-    Source: 'core/src/elf.rs', lines 24:0-31:1 -/
+    Source: 'core/src/elf.rs', lines 29:0-36:1 -/
 def elf.segment
   (bytes : Slice Std.U8) (base : Std.U64) (address : Std.U64) (len : Std.Usize)
   :
@@ -606,7 +606,7 @@ def elf.segment
       (Slice Std.U8) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::part]:
-    Source: 'core/src/elf.rs', lines 35:8-38:9 -/
+    Source: 'core/src/elf.rs', lines 41:8-44:9 -/
 def elf.loaded.Image.part
   {N : Std.Usize} (self : elf.Image N) (i : Std.Usize) (address : Std.U64)
   (len : Std.Usize) :
@@ -616,7 +616,7 @@ def elf.loaded.Image.part
   elf.segment s.bytes s.address address len
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]: loop body 0:
-    Source: 'core/src/elf.rs', lines 41:12-50:9
+    Source: 'core/src/elf.rs', lines 47:12-56:9
     Visibility: public -/
 @[rust_loop_body]
 def elf.loaded.Image.read_loop.body
@@ -636,7 +636,7 @@ def elf.loaded.Image.read_loop.body
                                   ok (cont i3)
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]: loop 0:
-    Source: 'core/src/elf.rs', lines 41:12-50:9
+    Source: 'core/src/elf.rs', lines 47:12-56:9
     Visibility: public -/
 @[rust_loop]
 def elf.loaded.Image.read_loop
@@ -649,7 +649,7 @@ def elf.loaded.Image.read_loop
     i2
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::read]:
-    Source: 'core/src/elf.rs', lines 39:8-50:9
+    Source: 'core/src/elf.rs', lines 45:8-56:9
     Visibility: public -/
 @[reducible]
 def elf.loaded.Image.read
@@ -660,7 +660,7 @@ def elf.loaded.Image.read
     0#usize
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::pointer]:
-    Source: 'core/src/elf.rs', lines 51:8-57:9 -/
+    Source: 'core/src/elf.rs', lines 57:8-63:9 -/
 def elf.loaded.Image.pointer
   {N : Std.Usize} (self : elf.Image N) (p : Std.U64) :
   RustM (core.result.Result Std.U64 Error)
@@ -674,7 +674,7 @@ def elf.loaded.Image.pointer
     core.option.Option.ok_or o Error.Range
 
 /-- [inline_hook_core::got::matches]: loop body 0:
-    Source: 'core/src/got.rs', lines 36:4-41:5
+    Source: 'core/src/got.rs', lines 41:4-46:5
     Visibility: public -/
 @[rust_loop_body]
 def got.matches_loop.body
@@ -692,7 +692,7 @@ def got.matches_loop.body
   else ok (done «end»)
 
 /-- [inline_hook_core::got::matches]: loop 0:
-    Source: 'core/src/got.rs', lines 36:4-41:5
+    Source: 'core/src/got.rs', lines 41:4-46:5
     Visibility: public -/
 @[rust_loop]
 def got.matches_loop
@@ -702,7 +702,7 @@ def got.matches_loop
     «end»
 
 /-- [inline_hook_core::got::matches]:
-    Source: 'core/src/got.rs', lines 34:0-47:1
+    Source: 'core/src/got.rs', lines 39:0-52:1
     Visibility: public -/
 def got.matches
   (strings : Slice Std.U8) (offset : Std.Usize) («name» : Slice Std.U8) :
@@ -727,7 +727,7 @@ def got.matches
         Bool (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::got::slot]:
-    Source: 'core/src/got.rs', lines 10:0-16:1
+    Source: 'core/src/got.rs', lines 12:0-18:1
     Visibility: public -/
 def got.slot
   (base : Std.U64) (offset : Std.U64) :
@@ -747,7 +747,7 @@ def got.slot
       Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::got::symbol]:
-    Source: 'core/src/got.rs', lines 3:0-9:1
+    Source: 'core/src/got.rs', lines 4:0-10:1
     Visibility: public -/
 def got.symbol
   (base : Std.U64) (index : Std.U64) (limit : Std.U64) :
@@ -768,7 +768,7 @@ def got.symbol
         Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::pointer_kind]:
-    Source: 'core/src/elf.rs', lines 203:0-205:1 -/
+    Source: 'core/src/elf.rs', lines 214:0-216:1 -/
 def elf.pointer_kind (machine : Std.U16) (kind : Std.U32) : RustM Bool := do
   match machine with
   | 62#uscalar =>
@@ -784,7 +784,7 @@ def elf.pointer_kind (machine : Std.U16) (kind : Std.U32) : RustM Bool := do
   | _ => ok false
 
 /-- [inline_hook_core::elf::table_size]:
-    Source: 'core/src/elf.rs', lines 200:0-202:1 -/
+    Source: 'core/src/elf.rs', lines 210:0-212:1 -/
 def elf.table_size (size : Std.Usize) : RustM Bool := do
   let i ← size % 24#usize
   if i = 0#usize
@@ -793,7 +793,7 @@ def elf.table_size (size : Std.Usize) : RustM Bool := do
   else ok false
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]: loop body 0:
-    Source: 'core/src/elf.rs', lines 135:12-150:13 -/
+    Source: 'core/src/elf.rs', lines 141:12-156:13 -/
 @[rust_loop_body]
 def elf.loaded.Image.search_loop.body
   {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
@@ -907,7 +907,7 @@ def elf.loaded.Image.search_loop.body
       ok (done r1)
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]: loop 0:
-    Source: 'core/src/elf.rs', lines 135:12-150:13 -/
+    Source: 'core/src/elf.rs', lines 141:12-156:13 -/
 @[rust_loop]
 def elf.loaded.Image.search_loop
   {N : Std.Usize} (i : Std.U64) (i1 : Std.U16) (a : Array elf.Segment N)
@@ -921,7 +921,7 @@ def elf.loaded.Image.search_loop
     i2
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::search]:
-    Source: 'core/src/elf.rs', lines 120:8-151:9 -/
+    Source: 'core/src/elf.rs', lines 126:8-157:9 -/
 def elf.loaded.Image.search
   {N : Std.Usize} (self : elf.Image N) (address : Std.U64) (size : Std.Usize)
   (query : (Std.U64 × Std.U64 × (Slice Std.U8) × (Slice Std.U8))) :
@@ -947,7 +947,7 @@ def elf.loaded.Image.search
     else ok (core.result.Result.Err Error.Capacity)
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::lookup]:
-    Source: 'core/src/elf.rs', lines 94:8-119:9 -/
+    Source: 'core/src/elf.rs', lines 100:8-125:9 -/
 def elf.loaded.Image.lookup
   {N : Std.Usize} (self : elf.Image N)
   (t : (Std.U64 × Std.U64 × Std.Usize × Std.U64 × Std.U64 × Std.U64))
@@ -1208,7 +1208,7 @@ def elf.loaded.Image.lookup
                   Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]: loop body 0:
-    Source: 'core/src/elf.rs', lines 64:12-93:9
+    Source: 'core/src/elf.rs', lines 70:12-99:9
     Visibility: public -/
 @[rust_loop_body]
 def elf.loaded.Image.find_loop.body
@@ -1388,7 +1388,7 @@ def elf.loaded.Image.find_loop.body
       ok (done r1)
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]: loop 0:
-    Source: 'core/src/elf.rs', lines 64:12-93:9
+    Source: 'core/src/elf.rs', lines 70:12-99:9
     Visibility: public -/
 @[rust_loop]
 def elf.loaded.Image.find_loop
@@ -1406,7 +1406,7 @@ def elf.loaded.Image.find_loop
     (sym, strtab, strsz, rela, relasz, jmp, jmpsz, hash, gnu, pltrel, pos)
 
 /-- [inline_hook_core::elf::loaded::{inline_hook_core::elf::Image<'a, N>}::find]:
-    Source: 'core/src/elf.rs', lines 59:8-93:9
+    Source: 'core/src/elf.rs', lines 65:8-99:9
     Visibility: public -/
 @[reducible]
 def elf.loaded.Image.find
@@ -1419,7 +1419,7 @@ def elf.loaded.Image.find
     0#usize
 
 /-- [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure#1}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 160:56-160:72 -/
+    Source: 'core/src/elf.rs', lines 167:56-167:72 -/
 def
   elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError.call_once
   (c : elf.headers.closure_1) (tupled_args : core.num.error.TryFromIntError) :
@@ -1428,7 +1428,7 @@ def
   ok Error.Range
 
 /-- Trait implementation: [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::num::error::TryFromIntError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure#1}<'_0>}]
-    Source: 'core/src/elf.rs', lines 160:56-160:72 -/
+    Source: 'core/src/elf.rs', lines 167:56-167:72 -/
 @[reducible]
 def elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
   : core.ops.function.FnOnce elf.headers.closure_1
@@ -1438,7 +1438,7 @@ def elf.headers.closure_1.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorError
 }
 
 /-- [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure}<'_0>}::call_once]:
-    Source: 'core/src/elf.rs', lines 159:72-159:90 -/
+    Source: 'core/src/elf.rs', lines 166:72-166:90 -/
 def
   elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : elf.headers.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -1447,7 +1447,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::elf::headers::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::elf::headers::{closure}<'_0>}]
-    Source: 'core/src/elf.rs', lines 159:72-159:90 -/
+    Source: 'core/src/elf.rs', lines 166:72-166:90 -/
 @[reducible]
 def elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
   : core.ops.function.FnOnce elf.headers.closure core.array.TryFromSliceError
@@ -1457,7 +1457,7 @@ def elf.headers.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
 }
 
 /-- [inline_hook_core::elf::headers]:
-    Source: 'core/src/elf.rs', lines 155:0-165:1
+    Source: 'core/src/elf.rs', lines 162:0-172:1
     Visibility: public -/
 def elf.headers
   (h : Slice Std.U8) :
@@ -1545,7 +1545,7 @@ def elf.headers
         (Std.Usize × Std.U16) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::address]:
-    Source: 'core/src/elf.rs', lines 180:4-184:5
+    Source: 'core/src/elf.rs', lines 188:4-192:5
     Visibility: public -/
 def elf.Phdr.address
   (self : elf.Phdr) (base : Std.Usize) :
@@ -1570,7 +1570,7 @@ def elf.Phdr.address
       Std.Usize residual
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::metadata]:
-    Source: 'core/src/elf.rs', lines 186:4-188:5
+    Source: 'core/src/elf.rs', lines 194:4-196:5
     Visibility: public -/
 def elf.Phdr.metadata (self : elf.Phdr) : RustM Bool := do
   if self.kind = 1#u32
@@ -1582,7 +1582,7 @@ def elf.Phdr.metadata (self : elf.Phdr) : RustM Bool := do
   else ok (self.kind = 1685382482#u32)
 
 /-- [inline_hook_core::got::contains]:
-    Source: 'core/src/got.rs', lines 17:0-25:1
+    Source: 'core/src/got.rs', lines 20:0-28:1
     Visibility: public -/
 def got.contains
   (start : Std.U64) (size : Std.U64) (ptr : Std.U64) : RustM Bool := do
@@ -1599,7 +1599,7 @@ def got.contains
       else ok false
 
 /-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::readable_slot]:
-    Source: 'core/src/elf.rs', lines 189:4-197:5
+    Source: 'core/src/elf.rs', lines 198:4-206:5
     Visibility: public -/
 def elf.Phdr.readable_slot
   (self : elf.Phdr) (base : Std.Usize) (slot : Std.U64) : RustM Bool := do
@@ -1617,7 +1617,7 @@ def elf.Phdr.readable_slot
       | core.option.Option.Some «at» => got.contains «at» self.memsz slot
 
 /-- [inline_hook_core::got::exchange]:
-    Source: 'core/src/got.rs', lines 26:0-32:1
+    Source: 'core/src/got.rs', lines 30:0-36:1
     Visibility: public -/
 def got.exchange
   (original : Std.Usize) (stub : Std.Usize) (restore : Bool) :
@@ -1635,7 +1635,7 @@ def hotpatch.JUMP : RustM Std.U16 :=
   core.num.U16.from_le_bytes (Array.make 2#usize [ 235#u8, 249#u8 ])
 
 /-- [inline_hook_core::x86::byte]:
-    Source: 'core/src/x86.rs', lines 21:0-28:1 -/
+    Source: 'core/src/x86.rs', lines 34:0-41:1 -/
 def x86.byte
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM ((core.result.Result Std.U8 Error) × Std.Usize)
@@ -1659,7 +1659,7 @@ def x86.byte
       ok (r1, p)
 
 /-- [inline_hook_core::x86::addressing]:
-    Source: 'core/src/x86.rs', lines 364:0-421:1 -/
+    Source: 'core/src/x86.rs', lines 416:0-474:1 -/
 def x86.addressing
   (b : Slice Std.U8) (p : Std.Usize) (p1 : (Std.U8 × Std.U8))
   (p2 : (Std.Usize × Bool)) (i : x86.Instruction) (imm : Std.Usize) :
@@ -2046,7 +2046,7 @@ def x86.addressing
     ok (r1, p3)
 
 /-- [inline_hook_core::x86::prefixes]: loop body 0:
-    Source: 'core/src/x86.rs', lines 346:4-363:1 -/
+    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
 @[rust_loop_body]
 def x86.prefixes_loop0.body
   (b : Slice Std.U8) (op : Std.U8) (p : Std.Usize) (op16 : Bool)
@@ -2208,7 +2208,7 @@ def x86.prefixes_loop0.body
     else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
 
 /-- [inline_hook_core::x86::prefixes]: loop 0:
-    Source: 'core/src/x86.rs', lines 346:4-363:1 -/
+    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
 @[rust_loop]
 def x86.prefixes_loop0
   (op : Std.U8) (b : Slice Std.U8) (p : Std.Usize) (op16 : Bool)
@@ -2222,7 +2222,7 @@ def x86.prefixes_loop0
     (op, p, op16, addr32, rexw)
 
 /-- [inline_hook_core::x86::prefixes]: loop body 1:
-    Source: 'core/src/x86.rs', lines 346:4-363:1 -/
+    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
 @[rust_loop_body]
 def x86.prefixes_loop1.body
   (b : Slice Std.U8) (op : Std.U8) (p : Std.Usize) (op16 : Bool)
@@ -2384,7 +2384,7 @@ def x86.prefixes_loop1.body
     else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
 
 /-- [inline_hook_core::x86::prefixes]: loop 1:
-    Source: 'core/src/x86.rs', lines 346:4-363:1 -/
+    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
 @[rust_loop]
 def x86.prefixes_loop1
   (op : Std.U8) (b : Slice Std.U8) (p : Std.Usize) (op16 : Bool)
@@ -2398,7 +2398,7 @@ def x86.prefixes_loop1
     (op, p, op16, addr32, rexw)
 
 /-- [inline_hook_core::x86::prefixes]:
-    Source: 'core/src/x86.rs', lines 339:0-363:1 -/
+    Source: 'core/src/x86.rs', lines 390:0-414:1 -/
 def x86.prefixes
   (b : Slice Std.U8) (p : Std.Usize) :
   RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
@@ -2436,7 +2436,7 @@ def x86.prefixes
     ok (r1, p1)
 
 /-- [inline_hook_core::x86::extended]:
-    Source: 'core/src/x86.rs', lines 426:0-428:1 -/
+    Source: 'core/src/x86.rs', lines 490:0-502:1 -/
 def x86.extended (op : Std.U8) : RustM Bool := do
   let b ←
     if 16#u8 <= op
@@ -2489,7 +2489,7 @@ def x86.extended (op : Std.U8) : RustM Bool := do
   ok (((((((b || b1) || b2) || b3) || b4) || b5) || b6) || b7)
 
 /-- [inline_hook_core::x86::plain]:
-    Source: 'core/src/x86.rs', lines 423:0-425:1 -/
+    Source: 'core/src/x86.rs', lines 476:0-488:1 -/
 def x86.plain (op : Std.U8) : RustM Bool := do
   let b ←
     if 80#u8 <= op
@@ -2536,7 +2536,7 @@ def x86.plain (op : Std.U8) : RustM Bool := do
   ok (((((((b || b1) || b2) || b3) || b4) || b5) || b6) || b7)
 
 /-- [inline_hook_core::x86::operands]:
-    Source: 'core/src/x86.rs', lines 111:0-210:1 -/
+    Source: 'core/src/x86.rs', lines 128:0-245:1 -/
 def x86.operands
   (op : Std.U8) (map : Std.U8) (os : Std.Usize) (addr32 : Bool) (rexw : Bool)
   (vector : Bool) (broadcast : Bool) :
@@ -2807,6 +2807,15 @@ def x86.operands
                    relative := x86.Relative.None,
                    terminal := false
                  }, true, os))
+            | 199#uscalar =>
+              ok (core.result.Result.Ok
+                ({
+                   len := 0#usize,
+                   displacement := 0#usize,
+                   width := 0#usize,
+                   relative := x86.Relative.None,
+                   terminal := false
+                 }, true, os))
             | 106#uscalar =>
               ok (core.result.Result.Ok
                 ({
@@ -2906,15 +2915,6 @@ def x86.operands
                    relative := x86.Relative.None,
                    terminal := true
                  }, false, 0#usize))
-            | 199#uscalar =>
-              ok (core.result.Result.Ok
-                ({
-                   len := 0#usize,
-                   displacement := 0#usize,
-                   width := 0#usize,
-                   relative := x86.Relative.None,
-                   terminal := false
-                 }, true, os))
             | 232#uscalar =>
               ok (core.result.Result.Ok
                 ({
@@ -4280,6 +4280,15 @@ def x86.operands
                  relative := x86.Relative.None,
                  terminal := false
                }, true, os))
+          | 199#uscalar =>
+            ok (core.result.Result.Ok
+              ({
+                 len := 0#usize,
+                 displacement := 0#usize,
+                 width := 0#usize,
+                 relative := x86.Relative.None,
+                 terminal := false
+               }, true, os))
           | 106#uscalar =>
             ok (core.result.Result.Ok
               ({
@@ -4379,15 +4388,6 @@ def x86.operands
                  relative := x86.Relative.None,
                  terminal := true
                }, false, 0#usize))
-          | 199#uscalar =>
-            ok (core.result.Result.Ok
-              ({
-                 len := 0#usize,
-                 displacement := 0#usize,
-                 width := 0#usize,
-                 relative := x86.Relative.None,
-                 terminal := false
-               }, true, os))
           | 232#uscalar =>
             ok (core.result.Result.Ok
               ({
@@ -8552,7 +8552,7 @@ def x86.operands
           else ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::x86::finish]:
-    Source: 'core/src/x86.rs', lines 83:0-110:1 -/
+    Source: 'core/src/x86.rs', lines 98:0-126:1 -/
 def x86.finish
   (i : x86.Instruction) (p : Std.Usize) (imm : Std.Usize) (map : Std.U8)
   (available : Std.Usize) :
@@ -8567,13 +8567,13 @@ def x86.finish
     | x86.Relative.Cond _ => ok (i.relative, true)
   if b
   then
-    let i1 ←
+    let opcode_len ←
       if imm = 1#usize
       then ok 1#usize
       else if map = 0#u8
            then ok 1#usize
            else ok 2#usize
-    if p != i1
+    if p != opcode_len
     then ok (core.result.Result.Err Error.Unsupported)
     else
       let p1 ← p + imm
@@ -8605,7 +8605,7 @@ def x86.finish
         else ok (core.result.Result.Ok { i with len := p1, relative := r })
 
 /-- [inline_hook_core::x86::decode]:
-    Source: 'core/src/x86.rs', lines 30:0-82:1
+    Source: 'core/src/x86.rs', lines 44:0-96:1
     Visibility: public -/
 def x86.decode
   (b : Slice Std.U8) : RustM (core.result.Result x86.Instruction Error) := do
@@ -8986,7 +8986,7 @@ def x86.decode
       x86.Instruction (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::hotpatch::validate::{impl core::ops::function::FnMut<(&'_2 u8,), bool> for inline_hook_core::hotpatch::validate::{closure}<'_0, '_1, '_2>}::call_mut]:
-    Source: 'core/src/hotpatch.rs', lines 6:30-6:58 -/
+    Source: 'core/src/hotpatch.rs', lines 7:30-7:58 -/
 def
   hotpatch.validate.closure.Insts.CoreOpsFunctionFnMutTupleShared2U8Bool.call_mut
   (c : hotpatch.validate.closure) (tupled_args : Std.U8) :
@@ -8998,7 +8998,7 @@ def
   | _ => ok (false, ())
 
 /-- [inline_hook_core::hotpatch::validate::{impl core::ops::function::FnOnce<(&'_2 u8,), bool> for inline_hook_core::hotpatch::validate::{closure}<'_0, '_1, '_2>}::call_once]:
-    Source: 'core/src/hotpatch.rs', lines 6:30-6:58 -/
+    Source: 'core/src/hotpatch.rs', lines 7:30-7:58 -/
 def
   hotpatch.validate.closure.Insts.CoreOpsFunctionFnOnceTupleShared2U8Bool.call_once
   (c : hotpatch.validate.closure) (i : Std.U8) : RustM Bool := do
@@ -9008,7 +9008,7 @@ def
   ok b
 
 /-- Trait implementation: [inline_hook_core::hotpatch::validate::{impl core::ops::function::FnOnce<(&'_2 u8,), bool> for inline_hook_core::hotpatch::validate::{closure}<'_0, '_1, '_2>}]
-    Source: 'core/src/hotpatch.rs', lines 6:30-6:58 -/
+    Source: 'core/src/hotpatch.rs', lines 7:30-7:58 -/
 @[reducible]
 def hotpatch.validate.closure.Insts.CoreOpsFunctionFnOnceTupleShared2U8Bool :
   core.ops.function.FnOnce hotpatch.validate.closure Std.U8 Bool := {
@@ -9017,7 +9017,7 @@ def hotpatch.validate.closure.Insts.CoreOpsFunctionFnOnceTupleShared2U8Bool :
 }
 
 /-- Trait implementation: [inline_hook_core::hotpatch::validate::{impl core::ops::function::FnMut<(&'_2 u8,), bool> for inline_hook_core::hotpatch::validate::{closure}<'_0, '_1, '_2>}]
-    Source: 'core/src/hotpatch.rs', lines 6:30-6:58 -/
+    Source: 'core/src/hotpatch.rs', lines 7:30-7:58 -/
 @[reducible]
 def hotpatch.validate.closure.Insts.CoreOpsFunctionFnMutTupleShared2U8Bool :
   core.ops.function.FnMut hotpatch.validate.closure Std.U8 Bool := {
@@ -9028,7 +9028,7 @@ def hotpatch.validate.closure.Insts.CoreOpsFunctionFnMutTupleShared2U8Bool :
 }
 
 /-- [inline_hook_core::hotpatch::validate]:
-    Source: 'core/src/hotpatch.rs', lines 4:0-14:1
+    Source: 'core/src/hotpatch.rs', lines 5:0-15:1
     Visibility: public -/
 def hotpatch.validate
   (before : Slice Std.U8) (entry : Slice Std.U8) (pc : Std.U64) :
@@ -9077,7 +9077,7 @@ def hotpatch.validate
     else ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::layout::slot]:
-    Source: 'core/src/layout.rs', lines 4:0-13:1
+    Source: 'core/src/layout.rs', lines 6:0-15:1
     Visibility: public -/
 def layout.slot
   (page : Std.Usize) (index : Std.Usize) :
@@ -9094,7 +9094,7 @@ def layout.slot
       else ok (core.result.Result.Ok (128#usize, 512#usize))
 
 /-- [inline_hook_core::layout::valid_page]:
-    Source: 'core/src/layout.rs', lines 65:0-67:1
+    Source: 'core/src/layout.rs', lines 75:0-77:1
     Visibility: public -/
 def layout.valid_page (page : Std.Usize) : RustM Bool := do
   if page >= 4096#usize
@@ -9104,7 +9104,7 @@ def layout.valid_page (page : Std.Usize) : RustM Bool := do
   else ok false
 
 /-- [inline_hook_core::layout::pages::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for inline_hook_core::layout::pages::{closure}<'_0>}::call_once]:
-    Source: 'core/src/layout.rs', lines 22:18-22:41 -/
+    Source: 'core/src/layout.rs', lines 27:18-27:41 -/
 def
   layout.pages.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
   (c : layout.pages.closure) (tupled_args : Std.Usize) :
@@ -9113,7 +9113,7 @@ def
   core.num.Usize.checked_add tupled_args c
 
 /-- Trait implementation: [inline_hook_core::layout::pages::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for inline_hook_core::layout::pages::{closure}<'_0>}]
-    Source: 'core/src/layout.rs', lines 22:18-22:41 -/
+    Source: 'core/src/layout.rs', lines 27:18-27:41 -/
 @[reducible]
 def layout.pages.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize :
   core.ops.function.FnOnce layout.pages.closure Std.Usize (core.option.Option
@@ -9123,7 +9123,7 @@ def layout.pages.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize :
 }
 
 /-- [inline_hook_core::layout::pages]:
-    Source: 'core/src/layout.rs', lines 14:0-26:1
+    Source: 'core/src/layout.rs', lines 19:0-31:1
     Visibility: public -/
 def layout.pages
   («at» : Std.Usize) (len : Std.Usize) (page : Std.Usize) :
@@ -9157,7 +9157,7 @@ def layout.pages
   else ok (core.result.Result.Err Error.Invalid)
 
 /-- [inline_hook_core::layout::reachable]:
-    Source: 'core/src/layout.rs', lines 28:0-35:1
+    Source: 'core/src/layout.rs', lines 34:0-41:1
     Visibility: public -/
 def layout.reachable
   (pc : Std.U64) («to» : Std.U64) (arm : Bool) : RustM Bool := do
@@ -9186,21 +9186,21 @@ def layout.reachable
     else ok false
 
 /-- [inline_hook_core::layout::smaller]:
-    Source: 'core/src/layout.rs', lines 76:0-82:1 -/
+    Source: 'core/src/layout.rs', lines 88:0-94:1 -/
 def layout.smaller (a : Std.Usize) (b : Std.Usize) : RustM Std.Usize := do
   if a < b
   then ok a
   else ok b
 
 /-- [inline_hook_core::layout::larger]:
-    Source: 'core/src/layout.rs', lines 69:0-75:1 -/
+    Source: 'core/src/layout.rs', lines 80:0-86:1 -/
 def layout.larger (a : Std.Usize) (b : Std.Usize) : RustM Std.Usize := do
   if a > b
   then ok a
   else ok b
 
 /-- [inline_hook_core::layout::hole]:
-    Source: 'core/src/layout.rs', lines 36:0-52:1
+    Source: 'core/src/layout.rs', lines 45:0-61:1
     Visibility: public -/
 def layout.hole
   (low : Std.Usize) (high : Std.Usize) (pc : Std.Usize) (page : Std.Usize)
@@ -9246,7 +9246,7 @@ def layout.hole
   else ok core.option.Option.None
 
 /-- [inline_hook_core::layout::aux]: loop body 0:
-    Source: 'core/src/layout.rs', lines 57:4-64:1
+    Source: 'core/src/layout.rs', lines 66:4-73:1
     Visibility: public -/
 @[rust_loop_body]
 def layout.aux_loop.body
@@ -9267,7 +9267,7 @@ def layout.aux_loop.body
   else ok (done (core.result.Result.Err Error.Unsupported))
 
 /-- [inline_hook_core::layout::aux]: loop 0:
-    Source: 'core/src/layout.rs', lines 57:4-64:1
+    Source: 'core/src/layout.rs', lines 66:4-73:1
     Visibility: public -/
 @[rust_loop]
 def layout.aux_loop
@@ -9279,7 +9279,7 @@ def layout.aux_loop
     i
 
 /-- [inline_hook_core::layout::aux]:
-    Source: 'core/src/layout.rs', lines 55:0-64:1
+    Source: 'core/src/layout.rs', lines 64:0-73:1
     Visibility: public -/
 @[reducible]
 def layout.aux
@@ -9289,13 +9289,13 @@ def layout.aux
   layout.aux_loop data key 0#usize
 
 /-- [inline_hook_core::{impl core::clone::Clone for inline_hook_core::Error}::clone]:
-    Source: 'core/src/lib.rs', lines 7:9-7:14
+    Source: 'core/src/lib.rs', lines 9:9-9:14
     Visibility: public -/
 def Error.Insts.CoreCloneClone.clone (self : Error) : RustM Error := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::{impl core::clone::Clone for inline_hook_core::Error}]
-    Source: 'core/src/lib.rs', lines 7:9-7:14 -/
+    Source: 'core/src/lib.rs', lines 9:9-9:14 -/
 @[reducible]
 impl_def Error.Insts.CoreCloneClone : core.clone.Clone Error := {
   clone := Error.Insts.CoreCloneClone.clone
@@ -9303,14 +9303,14 @@ impl_def Error.Insts.CoreCloneClone : core.clone.Clone Error := {
 }
 
 /-- Trait implementation: [inline_hook_core::{impl core::marker::Copy for inline_hook_core::Error}]
-    Source: 'core/src/lib.rs', lines 7:16-7:20 -/
+    Source: 'core/src/lib.rs', lines 9:16-9:20 -/
 @[reducible]
 def Error.Insts.CoreMarkerCopy : core.marker.Copy Error := {
   cloneCloneInst := Error.Insts.CoreCloneClone
 }
 
 /-- [inline_hook_core::{impl core::cmp::PartialEq<inline_hook_core::Error> for inline_hook_core::Error}::eq]:
-    Source: 'core/src/lib.rs', lines 7:29-7:38
+    Source: 'core/src/lib.rs', lines 9:29-9:38
     Visibility: public -/
 def Error.Insts.CoreCmpPartialEqError.eq
   (self : Error) (other : Error) : RustM Bool := do
@@ -9319,7 +9319,7 @@ def Error.Insts.CoreCmpPartialEqError.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [inline_hook_core::{impl core::cmp::PartialEq<inline_hook_core::Error> for inline_hook_core::Error}]
-    Source: 'core/src/lib.rs', lines 7:29-7:38 -/
+    Source: 'core/src/lib.rs', lines 9:29-9:38 -/
 @[reducible]
 impl_def Error.Insts.CoreCmpPartialEqError : core.cmp.PartialEq Error Error
   := {
@@ -9328,21 +9328,21 @@ impl_def Error.Insts.CoreCmpPartialEqError : core.cmp.PartialEq Error Error
 }
 
 /-- Trait implementation: [inline_hook_core::{impl core::marker::StructuralPartialEq for inline_hook_core::Error}]
-    Source: 'core/src/lib.rs', lines 7:29-7:38 -/
+    Source: 'core/src/lib.rs', lines 9:29-9:38 -/
 @[reducible]
 def Error.Insts.CoreMarkerStructuralPartialEq : core.marker.StructuralPartialEq
   Error := {
 }
 
 /-- Trait implementation: [inline_hook_core::{impl core::cmp::Eq for inline_hook_core::Error}]
-    Source: 'core/src/lib.rs', lines 7:40-7:42 -/
+    Source: 'core/src/lib.rs', lines 9:40-9:42 -/
 @[reducible]
 impl_def Error.Insts.CoreCmpEq : core.cmp.Eq Error := {
   PartialEqInst := Error.Insts.CoreCmpPartialEqError
 }
 
 /-- [inline_hook_core::write]:
-    Source: 'core/src/lib.rs', lines 38:0-45:1
+    Source: 'core/src/lib.rs', lines 46:0-53:1
     Visibility: public -/
 def write
   (b : Slice Std.U8) (start : Std.Usize) (v : Slice Std.U8) :
@@ -9374,14 +9374,14 @@ def write
     ok (r1, b)
 
 /-- [inline_hook_core::lifecycle::{impl core::clone::Clone for inline_hook_core::lifecycle::State}::clone]:
-    Source: 'core/src/lifecycle.rs', lines 3:9-3:14
+    Source: 'core/src/lifecycle.rs', lines 4:9-4:14
     Visibility: public -/
 def lifecycle.State.Insts.CoreCloneClone.clone
   (self : lifecycle.State) : RustM lifecycle.State := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::clone::Clone for inline_hook_core::lifecycle::State}]
-    Source: 'core/src/lifecycle.rs', lines 3:9-3:14 -/
+    Source: 'core/src/lifecycle.rs', lines 4:9-4:14 -/
 @[reducible]
 impl_def lifecycle.State.Insts.CoreCloneClone : core.clone.Clone
   lifecycle.State := {
@@ -9391,7 +9391,7 @@ impl_def lifecycle.State.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::marker::Copy for inline_hook_core::lifecycle::State}]
-    Source: 'core/src/lifecycle.rs', lines 3:16-3:20 -/
+    Source: 'core/src/lifecycle.rs', lines 4:16-4:20 -/
 @[reducible]
 def lifecycle.State.Insts.CoreMarkerCopy : core.marker.Copy lifecycle.State
   := {
@@ -9399,7 +9399,7 @@ def lifecycle.State.Insts.CoreMarkerCopy : core.marker.Copy lifecycle.State
 }
 
 /-- [inline_hook_core::lifecycle::{impl core::cmp::PartialEq<inline_hook_core::lifecycle::State> for inline_hook_core::lifecycle::State}::eq]:
-    Source: 'core/src/lifecycle.rs', lines 3:29-3:38
+    Source: 'core/src/lifecycle.rs', lines 4:29-4:38
     Visibility: public -/
 def lifecycle.State.Insts.CoreCmpPartialEqState.eq
   (self : lifecycle.State) (other : lifecycle.State) : RustM Bool := do
@@ -9408,7 +9408,7 @@ def lifecycle.State.Insts.CoreCmpPartialEqState.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::cmp::PartialEq<inline_hook_core::lifecycle::State> for inline_hook_core::lifecycle::State}]
-    Source: 'core/src/lifecycle.rs', lines 3:29-3:38 -/
+    Source: 'core/src/lifecycle.rs', lines 4:29-4:38 -/
 @[reducible]
 impl_def lifecycle.State.Insts.CoreCmpPartialEqState : core.cmp.PartialEq
   lifecycle.State lifecycle.State := {
@@ -9418,28 +9418,28 @@ impl_def lifecycle.State.Insts.CoreCmpPartialEqState : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::marker::StructuralPartialEq for inline_hook_core::lifecycle::State}]
-    Source: 'core/src/lifecycle.rs', lines 3:29-3:38 -/
+    Source: 'core/src/lifecycle.rs', lines 4:29-4:38 -/
 @[reducible]
 def lifecycle.State.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq lifecycle.State := {
 }
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::cmp::Eq for inline_hook_core::lifecycle::State}]
-    Source: 'core/src/lifecycle.rs', lines 3:40-3:42 -/
+    Source: 'core/src/lifecycle.rs', lines 4:40-4:42 -/
 @[reducible]
 impl_def lifecycle.State.Insts.CoreCmpEq : core.cmp.Eq lifecycle.State := {
   PartialEqInst := lifecycle.State.Insts.CoreCmpPartialEqState
 }
 
 /-- [inline_hook_core::lifecycle::{impl core::clone::Clone for inline_hook_core::lifecycle::Event}::clone]:
-    Source: 'core/src/lifecycle.rs', lines 11:9-11:14
+    Source: 'core/src/lifecycle.rs', lines 13:9-13:14
     Visibility: public -/
 def lifecycle.Event.Insts.CoreCloneClone.clone
   (self : lifecycle.Event) : RustM lifecycle.Event := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::clone::Clone for inline_hook_core::lifecycle::Event}]
-    Source: 'core/src/lifecycle.rs', lines 11:9-11:14 -/
+    Source: 'core/src/lifecycle.rs', lines 13:9-13:14 -/
 @[reducible]
 impl_def lifecycle.Event.Insts.CoreCloneClone : core.clone.Clone
   lifecycle.Event := {
@@ -9449,7 +9449,7 @@ impl_def lifecycle.Event.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [inline_hook_core::lifecycle::{impl core::marker::Copy for inline_hook_core::lifecycle::Event}]
-    Source: 'core/src/lifecycle.rs', lines 11:16-11:20 -/
+    Source: 'core/src/lifecycle.rs', lines 13:16-13:20 -/
 @[reducible]
 def lifecycle.Event.Insts.CoreMarkerCopy : core.marker.Copy lifecycle.Event
   := {
@@ -9457,7 +9457,7 @@ def lifecycle.Event.Insts.CoreMarkerCopy : core.marker.Copy lifecycle.Event
 }
 
 /-- [inline_hook_core::lifecycle::transition]:
-    Source: 'core/src/lifecycle.rs', lines 18:0-32:1
+    Source: 'core/src/lifecycle.rs', lines 21:0-35:1
     Visibility: public -/
 def lifecycle.transition
   (s : lifecycle.State) (e : lifecycle.Event) :
@@ -9501,7 +9501,7 @@ def lifecycle.transition
     | lifecycle.Event.Reclaim _ _ => ok (core.result.Result.Err Error.Invalid)
 
 /-- [inline_hook_core::lifecycle::decode]:
-    Source: 'core/src/lifecycle.rs', lines 34:0-42:1
+    Source: 'core/src/lifecycle.rs', lines 37:0-45:1
     Visibility: public -/
 def lifecycle.decode
   (value : Std.Usize) : RustM (core.result.Result lifecycle.State Error) := do
@@ -9513,7 +9513,7 @@ def lifecycle.decode
   | _ => ok (core.result.Result.Err Error.Invalid)
 
 /-- [inline_hook_core::maps::hex]: loop body 0:
-    Source: 'core/src/maps.rs', lines 6:4-20:1 -/
+    Source: 'core/src/maps.rs', lines 7:4-21:1 -/
 @[rust_loop_body]
 def maps.hex_loop.body
   (b : Slice Std.U8) (sep : Std.U8) (start : Std.Usize) (i : Std.Usize)
@@ -9708,7 +9708,7 @@ def maps.hex_loop.body
   else ok (done (core.option.Option.None, i))
 
 /-- [inline_hook_core::maps::hex]: loop 0:
-    Source: 'core/src/maps.rs', lines 6:4-20:1 -/
+    Source: 'core/src/maps.rs', lines 7:4-21:1 -/
 @[rust_loop]
 def maps.hex_loop
   (b : Slice Std.U8) (i : Std.Usize) (sep : Std.U8) (n : Std.Usize)
@@ -9720,7 +9720,7 @@ def maps.hex_loop
     (i, n)
 
 /-- [inline_hook_core::maps::hex]:
-    Source: 'core/src/maps.rs', lines 3:0-20:1 -/
+    Source: 'core/src/maps.rs', lines 4:0-21:1 -/
 @[reducible]
 def maps.hex
   (b : Slice Std.U8) (i : Std.Usize) (sep : Std.U8) :
@@ -9729,7 +9729,7 @@ def maps.hex
   maps.hex_loop b i sep 0#usize i
 
 /-- [inline_hook_core::maps::permissions]:
-    Source: 'core/src/maps.rs', lines 80:0-83:1 -/
+    Source: 'core/src/maps.rs', lines 87:0-90:1 -/
 def maps.permissions
   (b : Slice Std.U8) (pos : Std.Usize) :
   RustM (core.option.Option Std.Usize)
@@ -9765,7 +9765,7 @@ def maps.permissions
       Std.Usize residual
 
 /-- [inline_hook_core::maps::region]: loop body 0:
-    Source: 'core/src/maps.rs', lines 25:4-30:5 -/
+    Source: 'core/src/maps.rs', lines 27:4-32:5 -/
 @[rust_loop_body]
 def maps.region_loop.body
   (b : Slice Std.U8) (i : Std.Usize) :
@@ -9783,7 +9783,7 @@ def maps.region_loop.body
   else ok (done i)
 
 /-- [inline_hook_core::maps::region]: loop 0:
-    Source: 'core/src/maps.rs', lines 25:4-30:5 -/
+    Source: 'core/src/maps.rs', lines 27:4-32:5 -/
 @[rust_loop]
 def maps.region_loop (b : Slice Std.U8) (i : Std.Usize) : RustM Std.Usize := do
   loop
@@ -9791,7 +9791,7 @@ def maps.region_loop (b : Slice Std.U8) (i : Std.Usize) : RustM Std.Usize := do
     i
 
 /-- [inline_hook_core::maps::region]:
-    Source: 'core/src/maps.rs', lines 21:0-32:1 -/
+    Source: 'core/src/maps.rs', lines 23:0-34:1 -/
 def maps.region
   (b : Slice Std.U8) (i : Std.Usize) :
   RustM ((core.option.Option (Std.Usize × Std.Usize × Std.Usize)) ×
@@ -9828,7 +9828,7 @@ def maps.region
     ok (o1, i1)
 
 /-- [inline_hook_core::maps::lookup]: loop body 0:
-    Source: 'core/src/maps.rs', lines 36:4-42:1
+    Source: 'core/src/maps.rs', lines 39:4-45:1
     Visibility: public -/
 @[rust_loop_body]
 def maps.lookup_loop.body
@@ -9849,7 +9849,7 @@ def maps.lookup_loop.body
     else ok (cont i1)
 
 /-- [inline_hook_core::maps::lookup]: loop 0:
-    Source: 'core/src/maps.rs', lines 36:4-42:1
+    Source: 'core/src/maps.rs', lines 39:4-45:1
     Visibility: public -/
 @[rust_loop]
 def maps.lookup_loop
@@ -9861,7 +9861,7 @@ def maps.lookup_loop
     i
 
 /-- [inline_hook_core::maps::lookup]:
-    Source: 'core/src/maps.rs', lines 33:0-42:1
+    Source: 'core/src/maps.rs', lines 36:0-45:1
     Visibility: public -/
 def maps.lookup
   (b : Slice Std.U8) (addr : Std.Usize) (len : Std.Usize) :
@@ -9878,14 +9878,14 @@ def maps.lookup
       Std.Usize (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::maps::distance]:
-    Source: 'core/src/maps.rs', lines 73:0-79:1 -/
+    Source: 'core/src/maps.rs', lines 79:0-85:1 -/
 def maps.distance (a : Std.Usize) (b : Std.Usize) : RustM Std.Usize := do
   if a >= b
   then a - b
   else b - a
 
 /-- [inline_hook_core::maps::rank]: loop body 0:
-    Source: 'core/src/maps.rs', lines 57:4-62:5
+    Source: 'core/src/maps.rs', lines 62:4-67:5
     Visibility: public -/
 @[rust_loop_body]
 def maps.rank_loop.body
@@ -9915,7 +9915,7 @@ def maps.rank_loop.body
   else ok (done (out, j))
 
 /-- [inline_hook_core::maps::rank]: loop 0:
-    Source: 'core/src/maps.rs', lines 57:4-62:5
+    Source: 'core/src/maps.rs', lines 62:4-67:5
     Visibility: public -/
 @[rust_loop]
 def maps.rank_loop
@@ -9928,7 +9928,7 @@ def maps.rank_loop
     (out, j)
 
 /-- [inline_hook_core::maps::rank]:
-    Source: 'core/src/maps.rs', lines 55:0-68:1
+    Source: 'core/src/maps.rs', lines 60:0-73:1
     Visibility: public -/
 def maps.rank
   (out : Array Std.Usize 64#usize) (n : Std.Usize) (pc : Std.Usize)
@@ -9945,7 +9945,7 @@ def maps.rank
   else ok (n, out1)
 
 /-- [inline_hook_core::maps::candidates]: loop body 0:
-    Source: 'core/src/maps.rs', lines 46:4-51:5
+    Source: 'core/src/maps.rs', lines 50:4-55:5
     Visibility: public -/
 @[rust_loop_body]
 def maps.candidates_loop.body
@@ -9972,7 +9972,7 @@ def maps.candidates_loop.body
     ok (cont (i1, out1, n1, low1))
 
 /-- [inline_hook_core::maps::candidates]: loop 0:
-    Source: 'core/src/maps.rs', lines 46:4-51:5
+    Source: 'core/src/maps.rs', lines 50:4-55:5
     Visibility: public -/
 @[rust_loop]
 def maps.candidates_loop
@@ -9987,7 +9987,7 @@ def maps.candidates_loop
     (i, out, n, low)
 
 /-- [inline_hook_core::maps::candidates]:
-    Source: 'core/src/maps.rs', lines 43:0-53:1
+    Source: 'core/src/maps.rs', lines 47:0-57:1
     Visibility: public -/
 def maps.candidates
   (b : Slice Std.U8) (pc : Std.Usize) (page : Std.Usize) (arm : Bool) :
@@ -9998,7 +9998,7 @@ def maps.candidates
   maps.candidates_loop 0#usize b pc page arm out 0#usize 0#usize
 
 /-- [inline_hook_core::patch::length]:
-    Source: 'core/src/patch.rs', lines 11:0-19:1
+    Source: 'core/src/patch.rs', lines 17:0-25:1
     Visibility: public -/
 def patch.length
   (decoded : Std.Usize) (needed : Std.Usize) (padding : Std.Usize) :
@@ -10027,7 +10027,7 @@ def patch.length
                ok (core.result.Result.Ok i1)
 
 /-- [inline_hook_core::patch::continuation]:
-    Source: 'core/src/patch.rs', lines 20:0-27:1
+    Source: 'core/src/patch.rs', lines 29:0-36:1
     Visibility: public -/
 def patch.continuation
   (code : Slice Std.U8) :
@@ -10069,7 +10069,7 @@ def patch.continuation
     ok (r1, code1)
 
 /-- [inline_hook_core::thunk::instructions]: loop body 0:
-    Source: 'core/src/thunk.rs', lines 71:4-78:1 -/
+    Source: 'core/src/thunk.rs', lines 87:4-94:1 -/
 @[rust_loop_body]
 def thunk.instructions_loop.body
   (b : Slice Std.U8) (iter : core.array.iter.IntoIter Std.Usize 5#usize)
@@ -10110,7 +10110,7 @@ def thunk.instructions_loop.body
       ok (done r1)
 
 /-- [inline_hook_core::thunk::instructions]: loop 0:
-    Source: 'core/src/thunk.rs', lines 71:4-78:1 -/
+    Source: 'core/src/thunk.rs', lines 87:4-94:1 -/
 @[rust_loop]
 def thunk.instructions_loop
   (iter : core.array.iter.IntoIter Std.Usize 5#usize) (b : Slice Std.U8)
@@ -10122,7 +10122,7 @@ def thunk.instructions_loop
     (iter, offset)
 
 /-- [inline_hook_core::thunk::instructions]:
-    Source: 'core/src/thunk.rs', lines 69:0-78:1 -/
+    Source: 'core/src/thunk.rs', lines 85:0-94:1 -/
 def thunk.instructions
   (b : Slice Std.U8) : RustM (core.result.Result Unit Error) := do
   let iter ←
@@ -10131,7 +10131,7 @@ def thunk.instructions
   thunk.instructions_loop iter b 0#usize
 
 /-- [inline_hook_core::thunk::validate::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::thunk::validate::{closure}<'_0>}::call_once]:
-    Source: 'core/src/thunk.rs', lines 58:77-58:95 -/
+    Source: 'core/src/thunk.rs', lines 73:77-73:95 -/
 def
   thunk.validate.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : thunk.validate.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -10140,7 +10140,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::thunk::validate::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::thunk::validate::{closure}<'_0>}]
-    Source: 'core/src/thunk.rs', lines 58:77-58:95 -/
+    Source: 'core/src/thunk.rs', lines 73:77-73:95 -/
 @[reducible]
 def
   thunk.validate.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
@@ -10151,7 +10151,7 @@ def
 }
 
 /-- [inline_hook_core::thunk::TAIL]
-    Source: 'core/src/thunk.rs', lines 7:0-7:76 -/
+    Source: 'core/src/thunk.rs', lines 18:0-18:76 -/
 @[global_simps, irreducible]
 def thunk.TAIL : Array Std.U8 12#usize :=
   Array.make 12#usize [
@@ -10160,7 +10160,7 @@ def thunk.TAIL : Array Std.U8 12#usize :=
     ]
 
 /-- [inline_hook_core::thunk::ARM]
-    Source: 'core/src/thunk.rs', lines 6:0-6:154 -/
+    Source: 'core/src/thunk.rs', lines 9:0-17:22 -/
 @[global_simps, irreducible]
 def thunk.ARM : Array Std.U8 32#usize :=
   Array.make 32#usize [
@@ -10171,7 +10171,7 @@ def thunk.ARM : Array Std.U8 32#usize :=
     ]
 
 /-- [inline_hook_core::thunk::X86]
-    Source: 'core/src/thunk.rs', lines 3:0-5:2 -/
+    Source: 'core/src/thunk.rs', lines 4:0-6:2 -/
 @[global_simps, irreducible]
 def thunk.X86 : Array Std.U8 16#usize :=
   Array.make 16#usize [
@@ -10180,7 +10180,7 @@ def thunk.X86 : Array Std.U8 16#usize :=
     ]
 
 /-- [inline_hook_core::thunk::validate]:
-    Source: 'core/src/thunk.rs', lines 33:0-68:1
+    Source: 'core/src/thunk.rs', lines 48:0-83:1
     Visibility: public -/
 def thunk.validate
   (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
@@ -10356,7 +10356,7 @@ def thunk.validate
     else ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::thunk::build]:
-    Source: 'core/src/thunk.rs', lines 8:0-32:1
+    Source: 'core/src/thunk.rs', lines 22:0-46:1
     Visibility: public -/
 def thunk.build
   (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
@@ -10501,7 +10501,7 @@ def thunk.build
   | _ => ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::patch::entry]:
-    Source: 'core/src/patch.rs', lines 28:0-43:1
+    Source: 'core/src/patch.rs', lines 38:0-53:1
     Visibility: public -/
 def patch.entry
   (code : Slice Std.U8) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
@@ -10551,7 +10551,7 @@ def patch.entry
     ok (r1, code)
 
 /-- [inline_hook_core::patch::indirect]:
-    Source: 'core/src/patch.rs', lines 44:0-52:1
+    Source: 'core/src/patch.rs', lines 55:0-63:1
     Visibility: public -/
 def patch.indirect
   (code : Slice Std.U8) (target : Std.U64) :
@@ -10613,7 +10613,7 @@ def patch.indirect
     ok (r1, code1)
 
 /-- [inline_hook_core::patch::minimum]:
-    Source: 'core/src/patch.rs', lines 53:0-69:1 -/
+    Source: 'core/src/patch.rs', lines 65:0-81:1 -/
 def patch.minimum
   (input : Slice Std.U8) (before : Slice Std.U8) (pc : Std.Usize)
   (skip : Std.Usize) (live : Bool) :
@@ -10653,7 +10653,7 @@ def patch.minimum
     else ok (core.result.Result.Ok 5#usize)
 
 /-- [inline_hook_core::patch::landing]:
-    Source: 'core/src/patch.rs', lines 70:0-75:1 -/
+    Source: 'core/src/patch.rs', lines 83:0-88:1 -/
 def patch.landing
   (src : Slice Std.U8) : RustM (core.result.Result Std.Usize Error) := do
   let r ← window src 0#usize 4#usize
@@ -10672,7 +10672,7 @@ def patch.landing
       Std.Usize (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::x86::expanded]:
-    Source: 'core/src/x86.rs', lines 311:0-317:1 -/
+    Source: 'core/src/x86.rs', lines 359:0-365:1 -/
 def x86.expanded (i : x86.Instruction) : RustM Std.Usize := do
   match i.relative with
   | x86.Relative.None => ok i.len
@@ -10688,7 +10688,7 @@ def x86.expanded (i : x86.Instruction) : RustM Std.Usize := do
     | _ => ok i.len
 
 /-- [inline_hook_core::x86::layout]: loop body 0:
-    Source: 'core/src/x86.rs', lines 320:4-337:1 -/
+    Source: 'core/src/x86.rs', lines 369:4-386:1 -/
 @[rust_loop_body]
 def x86.layout_loop.body
   (src : Slice Std.U8) (minimum : Std.Usize) (plan : Array x86.Step 32#usize)
@@ -10742,7 +10742,7 @@ def x86.layout_loop.body
       ok (done (r1, plan))
 
 /-- [inline_hook_core::x86::layout]: loop 0:
-    Source: 'core/src/x86.rs', lines 320:4-337:1 -/
+    Source: 'core/src/x86.rs', lines 369:4-386:1 -/
 @[rust_loop]
 def x86.layout_loop
   (src : Slice Std.U8) (minimum : Std.Usize) (plan : Array x86.Step 32#usize)
@@ -10756,7 +10756,7 @@ def x86.layout_loop
     (plan, n, pos, out)
 
 /-- [inline_hook_core::x86::layout]:
-    Source: 'core/src/x86.rs', lines 318:0-337:1 -/
+    Source: 'core/src/x86.rs', lines 367:0-386:1 -/
 @[reducible]
 def x86.layout
   (src : Slice Std.U8) (minimum : Std.Usize) (plan : Array x86.Step 32#usize) :
@@ -10766,7 +10766,7 @@ def x86.layout
   x86.layout_loop src minimum plan 0#usize 0#usize 0#usize
 
 /-- [inline_hook_core::x86::boundary]: loop body 0:
-    Source: 'core/src/x86.rs', lines 261:4-267:1 -/
+    Source: 'core/src/x86.rs', lines 307:4-313:1 -/
 @[rust_loop_body]
 def x86.boundary_loop.body
   (offset : Std.U64) (iter : core.slice.iter.Iter x86.Step) :
@@ -10786,7 +10786,7 @@ def x86.boundary_loop.body
     else ok (cont iter1)
 
 /-- [inline_hook_core::x86::boundary]: loop 0:
-    Source: 'core/src/x86.rs', lines 261:4-267:1 -/
+    Source: 'core/src/x86.rs', lines 307:4-313:1 -/
 @[rust_loop]
 def x86.boundary_loop
   (iter : core.slice.iter.Iter x86.Step) (offset : Std.U64) :
@@ -10797,7 +10797,7 @@ def x86.boundary_loop
     iter
 
 /-- [inline_hook_core::x86::boundary]:
-    Source: 'core/src/x86.rs', lines 260:0-267:1 -/
+    Source: 'core/src/x86.rs', lines 306:0-313:1 -/
 def x86.boundary
   (steps : Slice x86.Step) (offset : Std.U64) :
   RustM (core.result.Result Std.Usize Error)
@@ -10808,7 +10808,7 @@ def x86.boundary
   x86.boundary_loop iter offset
 
 /-- [inline_hook_core::x86::target::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::x86::target::{closure}<'_0>}::call_once]:
-    Source: 'core/src/x86.rs', lines 217:53-217:71 -/
+    Source: 'core/src/x86.rs', lines 255:53-255:71 -/
 def
   x86.target.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : x86.target.closure) (tupled_args : core.array.TryFromSliceError) :
@@ -10817,7 +10817,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::x86::target::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::x86::target::{closure}<'_0>}]
-    Source: 'core/src/x86.rs', lines 217:53-217:71 -/
+    Source: 'core/src/x86.rs', lines 255:53-255:71 -/
 @[reducible]
 def x86.target.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
   core.ops.function.FnOnce x86.target.closure core.array.TryFromSliceError
@@ -10827,7 +10827,7 @@ def x86.target.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError :
 }
 
 /-- [inline_hook_core::x86::target]:
-    Source: 'core/src/x86.rs', lines 211:0-221:1
+    Source: 'core/src/x86.rs', lines 249:0-259:1
     Visibility: public -/
 def x86.target
   (bytes : Slice Std.U8) (pc : Std.U64) (i : x86.Instruction) :
@@ -10893,7 +10893,7 @@ def x86.target
       Std.U64 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::x86::{impl core::cmp::PartialEq<inline_hook_core::x86::Relative> for inline_hook_core::x86::Relative}::eq]:
-    Source: 'core/src/x86.rs', lines 5:29-5:38
+    Source: 'core/src/x86.rs', lines 13:29-13:38
     Visibility: public -/
 def x86.Relative.Insts.CoreCmpPartialEqRelative.eq
   (self : x86.Relative) (other : x86.Relative) : RustM Bool := do
@@ -10917,7 +10917,7 @@ def x86.Relative.Insts.CoreCmpPartialEqRelative.eq
   else ok false
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::cmp::PartialEq<inline_hook_core::x86::Relative> for inline_hook_core::x86::Relative}]
-    Source: 'core/src/x86.rs', lines 5:29-5:38 -/
+    Source: 'core/src/x86.rs', lines 13:29-13:38 -/
 @[reducible]
 impl_def x86.Relative.Insts.CoreCmpPartialEqRelative : core.cmp.PartialEq
   x86.Relative x86.Relative := {
@@ -10927,7 +10927,7 @@ impl_def x86.Relative.Insts.CoreCmpPartialEqRelative : core.cmp.PartialEq
 }
 
 /-- [inline_hook_core::x86::emit]:
-    Source: 'core/src/x86.rs', lines 268:0-310:1 -/
+    Source: 'core/src/x86.rs', lines 315:0-357:1 -/
 def x86.emit
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (block : x86.Block)
   (steps : Slice x86.Step) (s : x86.Step) :
@@ -11567,14 +11567,14 @@ def x86.emit
     ok (r1, block)
 
 /-- [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Step}::clone]:
-    Source: 'core/src/x86.rs', lines 228:9-228:14
+    Source: 'core/src/x86.rs', lines 271:9-271:14
     Visibility: public -/
 def x86.Step.Insts.CoreCloneClone.clone
   (self : x86.Step) : RustM x86.Step := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Step}]
-    Source: 'core/src/x86.rs', lines 228:9-228:14 -/
+    Source: 'core/src/x86.rs', lines 271:9-271:14 -/
 @[reducible]
 impl_def x86.Step.Insts.CoreCloneClone : core.clone.Clone x86.Step := {
   clone := x86.Step.Insts.CoreCloneClone.clone
@@ -11583,7 +11583,7 @@ impl_def x86.Step.Insts.CoreCloneClone : core.clone.Clone x86.Step := {
 }
 
 /-- [inline_hook_core::x86::relocate]: loop body 0:
-    Source: 'core/src/x86.rs', lines 251:4-258:5
+    Source: 'core/src/x86.rs', lines 296:4-303:5
     Visibility: public -/
 @[rust_loop_body]
 def x86.relocate_loop.body
@@ -11619,7 +11619,7 @@ def x86.relocate_loop.body
     ok (done r1)
 
 /-- [inline_hook_core::x86::relocate]: loop 0:
-    Source: 'core/src/x86.rs', lines 251:4-258:5
+    Source: 'core/src/x86.rs', lines 296:4-303:5
     Visibility: public -/
 @[rust_loop]
 def x86.relocate_loop
@@ -11632,7 +11632,7 @@ def x86.relocate_loop
     (block, k)
 
 /-- [inline_hook_core::x86::relocate]:
-    Source: 'core/src/x86.rs', lines 231:0-259:1
+    Source: 'core/src/x86.rs', lines 275:0-304:1
     Visibility: public -/
 def x86.relocate
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (minimum : Std.Usize) :
@@ -11675,7 +11675,7 @@ def x86.relocate
         x86.Block (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::validator::compare]:
-    Source: 'core/src/validator.rs', lines 82:0-106:1 -/
+    Source: 'core/src/validator.rs', lines 87:0-111:1 -/
 def validator.compare
   (src : Slice Std.U8) (b : x86.Block) (s : Std.Usize) (d : Std.Usize)
   (a : x86.Instruction) (z : x86.Instruction) :
@@ -11771,7 +11771,7 @@ def validator.compare
         else ok (core.result.Result.Err Error.Validation)
 
 /-- [inline_hook_core::validator::check_target]:
-    Source: 'core/src/validator.rs', lines 76:0-81:1 -/
+    Source: 'core/src/validator.rs', lines 80:0-85:1 -/
 def validator.check_target
   (new : Std.U64) (expected : Std.U64) (next : Std.U64) :
   RustM (core.result.Result Unit Error)
@@ -11786,7 +11786,7 @@ def validator.check_target
     else ok (core.result.Result.Ok ())
 
 /-- [inline_hook_core::validator::remap]: loop body 0:
-    Source: 'core/src/validator.rs', lines 67:4-75:1 -/
+    Source: 'core/src/validator.rs', lines 70:4-78:1 -/
 @[rust_loop_body]
 def validator.remap_loop.body
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11860,7 +11860,7 @@ def validator.remap_loop.body
         ok (done (core.result.Result.Ok i5))
 
 /-- [inline_hook_core::validator::remap]: loop 0:
-    Source: 'core/src/validator.rs', lines 67:4-75:1 -/
+    Source: 'core/src/validator.rs', lines 70:4-78:1 -/
 @[rust_loop]
 def validator.remap_loop
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11872,7 +11872,7 @@ def validator.remap_loop
     (x, y)
 
 /-- [inline_hook_core::validator::remap]:
-    Source: 'core/src/validator.rs', lines 65:0-75:1 -/
+    Source: 'core/src/validator.rs', lines 68:0-78:1 -/
 @[reducible]
 def validator.remap
   (src : Slice Std.U8) (b : x86.Block) (pc : Std.U64) (dst : Std.U64)
@@ -11882,7 +11882,7 @@ def validator.remap
   validator.remap_loop src b pc dst old rip 0#usize 0#usize
 
 /-- [inline_hook_core::validator::stream]: loop body 0:
-    Source: 'core/src/validator.rs', lines 26:4-64:1 -/
+    Source: 'core/src/validator.rs', lines 28:4-66:1 -/
 @[rust_loop_body]
 def validator.stream_loop.body
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block)
@@ -12793,7 +12793,7 @@ def validator.stream_loop.body
     ok (done r1)
 
 /-- [inline_hook_core::validator::stream]: loop 0:
-    Source: 'core/src/validator.rs', lines 26:4-64:1 -/
+    Source: 'core/src/validator.rs', lines 28:4-66:1 -/
 @[rust_loop]
 def validator.stream_loop
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block)
@@ -12805,7 +12805,7 @@ def validator.stream_loop
     (s, d)
 
 /-- [inline_hook_core::validator::stream]:
-    Source: 'core/src/validator.rs', lines 24:0-64:1 -/
+    Source: 'core/src/validator.rs', lines 26:0-66:1 -/
 @[reducible]
 def validator.stream
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block) :
@@ -12814,7 +12814,7 @@ def validator.stream
   validator.stream_loop src pc dst b 0#usize 0#usize
 
 /-- [inline_hook_core::validator::x86]:
-    Source: 'core/src/validator.rs', lines 7:0-23:1
+    Source: 'core/src/validator.rs', lines 8:0-24:1
     Visibility: public -/
 def validator.x86
   (src : Slice Std.U8) (pc : Std.U64) (dst : Std.U64) (b : x86.Block) :
@@ -12886,7 +12886,7 @@ def validator.x86
                   Unit (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::patch::finish]:
-    Source: 'core/src/patch.rs', lines 154:0-172:1 -/
+    Source: 'core/src/patch.rs', lines 176:0-194:1 -/
 def patch.finish
   (input : Slice Std.U8) (pc : Std.Usize) (dst : Std.U64) (b : x86.Block)
   (body : Slice Std.U8) (t : (Std.U64 × Std.U64 × Std.I32)) :
@@ -12991,7 +12991,7 @@ def patch.finish
     ok (r1, b, body1)
 
 /-- [inline_hook_core::patch::emit]:
-    Source: 'core/src/patch.rs', lines 144:0-153:1 -/
+    Source: 'core/src/patch.rs', lines 165:0-174:1 -/
 def patch.emit
   (input : Slice Std.U8) (pc : Std.Usize) (dst : Std.U64) (b : x86.Block)
   (body : Slice Std.U8) :
@@ -13074,7 +13074,7 @@ def patch.emit
     ok (r1, b, body)
 
 /-- [inline_hook_core::patch::intel]:
-    Source: 'core/src/patch.rs', lines 76:0-109:1
+    Source: 'core/src/patch.rs', lines 92:0-125:1
     Visibility: public -/
 def patch.intel
   (src : Slice Std.U8) (before : Slice Std.U8) (target : Std.Usize)
@@ -13262,7 +13262,7 @@ def patch.intel
     ok (r1, body)
 
 /-- [inline_hook_core::patch::emit_word::{closure}::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::patch::emit_word::{closure}::{closure}<'_0, '_1>}::call_once]:
-    Source: 'core/src/patch.rs', lines 201:25-201:43 -/
+    Source: 'core/src/patch.rs', lines 225:25-225:43 -/
 def
   patch.emit_word.closure.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError.call_once
   (c : patch.emit_word.closure.closure)
@@ -13272,7 +13272,7 @@ def
   ok Error.Invalid
 
 /-- Trait implementation: [inline_hook_core::patch::emit_word::{closure}::{impl core::ops::function::FnOnce<(core::array::TryFromSliceError,), inline_hook_core::Error> for inline_hook_core::patch::emit_word::{closure}::{closure}<'_0, '_1>}]
-    Source: 'core/src/patch.rs', lines 201:25-201:43 -/
+    Source: 'core/src/patch.rs', lines 225:25-225:43 -/
 @[reducible]
 def
   patch.emit_word.closure.closure.Insts.CoreOpsFunctionFnOnceTupleTryFromSliceErrorError
@@ -13283,7 +13283,7 @@ def
 }
 
 /-- [inline_hook_core::patch::emit_word::{impl core::ops::function::Fn<(usize,), core::result::Result<u32, inline_hook_core::Error>> for inline_hook_core::patch::emit_word::{closure}<'_0, '_1>}::call]:
-    Source: 'core/src/patch.rs', lines 197:15-203:5 -/
+    Source: 'core/src/patch.rs', lines 221:15-227:5 -/
 def
   patch.emit_word.closure.Insts.CoreOpsFunctionFnTupleUsizeResultU32Error.call
   (c : patch.emit_word.closure) (tupled_args : Std.Usize) :
@@ -13313,7 +13313,7 @@ def
       Std.U32 (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::patch::emit_word]:
-    Source: 'core/src/patch.rs', lines 193:0-208:1 -/
+    Source: 'core/src/patch.rs', lines 217:0-232:1 -/
 def patch.emit_word
   (new : Std.U32) (dst : Std.U64) (next : Std.U64) (body : Slice Std.U8) :
   RustM ((core.result.Result Unit Error) × (Slice Std.U8))
@@ -13396,7 +13396,7 @@ def patch.emit_word
     ok (r1, body)
 
 /-- [inline_hook_core::patch::branch_class]:
-    Source: 'core/src/patch.rs', lines 138:0-143:1 -/
+    Source: 'core/src/patch.rs', lines 158:0-163:1 -/
 def patch.branch_class (old : Std.U32) : RustM Bool := do
   let i ← lift (old &&& 2080374784#u32)
   if i = 335544320#u32
@@ -13413,7 +13413,7 @@ def patch.branch_class (old : Std.U32) : RustM Bool := do
            ok (i3 = 905969664#u32)
 
 /-- [inline_hook_core::patch::arm_body]:
-    Source: 'core/src/patch.rs', lines 173:0-192:1 -/
+    Source: 'core/src/patch.rs', lines 196:0-215:1 -/
 def patch.arm_body
   (old : Std.U32) (pc : Std.U64) (next : Std.U64) (dst : Std.U64)
   (body : Slice Std.U8) :
@@ -13619,7 +13619,7 @@ def patch.arm_body
         ok (r1, body)
 
 /-- [inline_hook_core::patch::arm64]:
-    Source: 'core/src/patch.rs', lines 110:0-137:1
+    Source: 'core/src/patch.rs', lines 129:0-156:1
     Visibility: public -/
 def patch.arm64
   (words : Array Std.U32 3#usize) (target : Std.Usize) (live : Bool)
@@ -13923,14 +13923,14 @@ def patch.arm64
 @[global_simps, irreducible] def registry.CAPACITY : Std.Usize := 64#usize
 
 /-- [inline_hook_core::registry::{impl core::clone::Clone for inline_hook_core::registry::Entry}::clone]:
-    Source: 'core/src/registry.rs', lines 4:9-4:14
+    Source: 'core/src/registry.rs', lines 5:9-5:14
     Visibility: public -/
 def registry.Entry.Insts.CoreCloneClone.clone
   (self : registry.Entry) : RustM registry.Entry := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::registry::{impl core::clone::Clone for inline_hook_core::registry::Entry}]
-    Source: 'core/src/registry.rs', lines 4:9-4:14 -/
+    Source: 'core/src/registry.rs', lines 5:9-5:14 -/
 @[reducible]
 impl_def registry.Entry.Insts.CoreCloneClone : core.clone.Clone registry.Entry
   := {
@@ -13940,20 +13940,20 @@ impl_def registry.Entry.Insts.CoreCloneClone : core.clone.Clone registry.Entry
 }
 
 /-- Trait implementation: [inline_hook_core::registry::{impl core::marker::Copy for inline_hook_core::registry::Entry}]
-    Source: 'core/src/registry.rs', lines 4:16-4:20 -/
+    Source: 'core/src/registry.rs', lines 5:16-5:20 -/
 @[reducible]
 def registry.Entry.Insts.CoreMarkerCopy : core.marker.Copy registry.Entry := {
   cloneCloneInst := registry.Entry.Insts.CoreCloneClone
 }
 
 /-- [inline_hook_core::registry::EMPTY]
-    Source: 'core/src/registry.rs', lines 11:0-16:2 -/
+    Source: 'core/src/registry.rs', lines 13:0-18:2 -/
 @[global_simps, irreducible]
 def registry.EMPTY : registry.Entry :=
   { site := 0#usize, target := 0#usize, got := 0#usize, generation := 0#usize }
 
 /-- [inline_hook_core::registry::INITIAL]
-    Source: 'core/src/registry.rs', lines 21:0-24:2
+    Source: 'core/src/registry.rs', lines 25:0-28:2
     Visibility: public -/
 @[global_simps, irreducible]
 def registry.INITIAL : RustM registry.Registry := do
@@ -13963,7 +13963,7 @@ def registry.INITIAL : RustM registry.Registry := do
   ok { slots := a, epoch := 0#usize }
 
 /-- [inline_hook_core::registry::conflicts]:
-    Source: 'core/src/registry.rs', lines 25:0-32:1
+    Source: 'core/src/registry.rs', lines 32:0-39:1
     Visibility: public -/
 def registry.conflicts
   (e : registry.Entry) (target : Std.Usize) (got1 : Std.Usize) :
@@ -13976,7 +13976,7 @@ def registry.conflicts
   else ok false
 
 /-- [inline_hook_core::registry::ticket]:
-    Source: 'core/src/registry.rs', lines 33:0-38:1
+    Source: 'core/src/registry.rs', lines 42:0-47:1
     Visibility: public -/
 def registry.ticket
   (index : Std.Usize) (epoch : Std.Usize) :
@@ -13991,7 +13991,7 @@ def registry.ticket
          ok (core.result.Result.Ok i)
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::plan]: loop body 0:
-    Source: 'core/src/registry.rs', lines 47:8-57:9
+    Source: 'core/src/registry.rs', lines 59:8-69:9
     Visibility: public -/
 @[rust_loop_body]
 def registry.Registry.plan_loop.body
@@ -14018,7 +14018,7 @@ def registry.Registry.plan_loop.body
   else ok (done (self, free, false))
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::plan]: loop 0:
-    Source: 'core/src/registry.rs', lines 47:8-57:9
+    Source: 'core/src/registry.rs', lines 59:8-69:9
     Visibility: public -/
 @[rust_loop]
 def registry.Registry.plan_loop
@@ -14032,7 +14032,7 @@ def registry.Registry.plan_loop
     (free, i)
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::plan]:
-    Source: 'core/src/registry.rs', lines 40:4-62:5
+    Source: 'core/src/registry.rs', lines 52:4-74:5
     Visibility: public -/
 def registry.Registry.plan
   (self : registry.Registry) (target : Std.Usize) (got1 : Std.Usize) :
@@ -14056,7 +14056,7 @@ def registry.Registry.plan
           (Std.Usize × Std.Usize) (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::reserve]:
-    Source: 'core/src/registry.rs', lines 63:4-79:5
+    Source: 'core/src/registry.rs', lines 77:4-93:5
     Visibility: public -/
 def registry.Registry.reserve
   (self : registry.Registry) (site : Std.Usize) (target : Std.Usize)
@@ -14095,7 +14095,7 @@ def registry.Registry.reserve
       ok (r1, self)
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::find]: loop body 0:
-    Source: 'core/src/registry.rs', lines 85:8-90:9
+    Source: 'core/src/registry.rs', lines 100:8-105:9
     Visibility: public -/
 @[rust_loop_body]
 def registry.Registry.find_loop.body
@@ -14112,7 +14112,7 @@ def registry.Registry.find_loop.body
   else ok (done (self, i))
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::find]: loop 0:
-    Source: 'core/src/registry.rs', lines 85:8-90:9
+    Source: 'core/src/registry.rs', lines 100:8-105:9
     Visibility: public -/
 @[rust_loop]
 def registry.Registry.find_loop
@@ -14124,7 +14124,7 @@ def registry.Registry.find_loop
     i
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::find]:
-    Source: 'core/src/registry.rs', lines 80:4-93:5
+    Source: 'core/src/registry.rs', lines 95:4-108:5
     Visibility: public -/
 def registry.Registry.find
   (self : registry.Registry) (id : Std.Usize) :
@@ -14149,7 +14149,7 @@ def registry.Registry.find
         residual
 
 /-- [inline_hook_core::registry::{inline_hook_core::registry::Registry}::take]:
-    Source: 'core/src/registry.rs', lines 95:4-102:5
+    Source: 'core/src/registry.rs', lines 110:4-117:5
     Visibility: public -/
 def registry.Registry.take
   (self : registry.Registry) (id : Std.Usize) :
@@ -14185,7 +14185,7 @@ def registry.Registry.take
 @[global_simps, irreducible] def return_stack.CAPACITY : Std.Usize := 64#usize
 
 /-- [inline_hook_core::return_stack::reserve_next]:
-    Source: 'core/src/return_stack.rs', lines 4:0-10:1
+    Source: 'core/src/return_stack.rs', lines 5:0-11:1
     Visibility: public -/
 def return_stack.reserve_next
   (index : Std.Usize) : RustM (core.option.Option Std.Usize) := do
@@ -14195,7 +14195,7 @@ def return_stack.reserve_next
   else ok core.option.Option.None
 
 /-- [inline_hook_core::thunk::mode]:
-    Source: 'core/src/thunk.rs', lines 81:0-86:1
+    Source: 'core/src/thunk.rs', lines 97:0-102:1
     Visibility: public -/
 def thunk.mode
   (flags : Std.U64) : RustM (core.result.Result Std.U64 Error) := do
@@ -14217,13 +14217,13 @@ def thunk.mode
              ok (core.result.Result.Ok i3)
 
 /-- [inline_hook_core::thunk::FAST_X]
-    Source: 'core/src/thunk.rs', lines 88:0-88:56 -/
+    Source: 'core/src/thunk.rs', lines 104:0-104:56 -/
 @[global_simps, irreducible]
 def thunk.FAST_X : Array Std.U8 6#usize :=
   Array.make 6#usize [ 243#u8, 15#u8, 30#u8, 250#u8, 73#u8, 187#u8 ]
 
 /-- [inline_hook_core::thunk::FAST_A]
-    Source: 'core/src/thunk.rs', lines 89:0-89:86 -/
+    Source: 'core/src/thunk.rs', lines 105:0-105:86 -/
 @[global_simps, irreducible]
 def thunk.FAST_A : Array Std.U8 16#usize :=
   Array.make 16#usize [
@@ -14232,7 +14232,7 @@ def thunk.FAST_A : Array Std.U8 16#usize :=
     ]
 
 /-- [inline_hook_core::thunk::check_fast]:
-    Source: 'core/src/thunk.rs', lines 117:0-142:1 -/
+    Source: 'core/src/thunk.rs', lines 135:0-160:1 -/
 def thunk.check_fast
   (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
   (target : Std.U64) (b : Slice Std.U8) :
@@ -14381,7 +14381,7 @@ def thunk.check_fast
         Unit (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::thunk::fast]:
-    Source: 'core/src/thunk.rs', lines 92:0-116:1
+    Source: 'core/src/thunk.rs', lines 109:0-133:1
     Visibility: public -/
 def thunk.fast
   (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
@@ -14528,14 +14528,14 @@ def thunk.fast
   | _ => ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Relative}::clone]:
-    Source: 'core/src/x86.rs', lines 5:9-5:14
+    Source: 'core/src/x86.rs', lines 13:9-13:14
     Visibility: public -/
 def x86.Relative.Insts.CoreCloneClone.clone
   (self : x86.Relative) : RustM x86.Relative := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Relative}]
-    Source: 'core/src/x86.rs', lines 5:9-5:14 -/
+    Source: 'core/src/x86.rs', lines 13:9-13:14 -/
 @[reducible]
 impl_def x86.Relative.Insts.CoreCloneClone : core.clone.Clone x86.Relative := {
   clone := x86.Relative.Insts.CoreCloneClone.clone
@@ -14544,35 +14544,35 @@ impl_def x86.Relative.Insts.CoreCloneClone : core.clone.Clone x86.Relative := {
 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::marker::Copy for inline_hook_core::x86::Relative}]
-    Source: 'core/src/x86.rs', lines 5:16-5:20 -/
+    Source: 'core/src/x86.rs', lines 13:16-13:20 -/
 @[reducible]
 def x86.Relative.Insts.CoreMarkerCopy : core.marker.Copy x86.Relative := {
   cloneCloneInst := x86.Relative.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::marker::StructuralPartialEq for inline_hook_core::x86::Relative}]
-    Source: 'core/src/x86.rs', lines 5:29-5:38 -/
+    Source: 'core/src/x86.rs', lines 13:29-13:38 -/
 @[reducible]
 def x86.Relative.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq x86.Relative := {
 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::cmp::Eq for inline_hook_core::x86::Relative}]
-    Source: 'core/src/x86.rs', lines 5:40-5:42 -/
+    Source: 'core/src/x86.rs', lines 13:40-13:42 -/
 @[reducible]
 def x86.Relative.Insts.CoreCmpEq : core.cmp.Eq x86.Relative := {
   PartialEqInst := x86.Relative.Insts.CoreCmpPartialEqRelative
 }
 
 /-- [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Instruction}::clone]:
-    Source: 'core/src/x86.rs', lines 13:9-13:14
+    Source: 'core/src/x86.rs', lines 22:9-22:14
     Visibility: public -/
 def x86.Instruction.Insts.CoreCloneClone.clone
   (self : x86.Instruction) : RustM x86.Instruction := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Instruction}]
-    Source: 'core/src/x86.rs', lines 13:9-13:14 -/
+    Source: 'core/src/x86.rs', lines 22:9-22:14 -/
 @[reducible]
 impl_def x86.Instruction.Insts.CoreCloneClone : core.clone.Clone
   x86.Instruction := {
@@ -14582,7 +14582,7 @@ impl_def x86.Instruction.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::marker::Copy for inline_hook_core::x86::Instruction}]
-    Source: 'core/src/x86.rs', lines 13:16-13:20 -/
+    Source: 'core/src/x86.rs', lines 22:16-22:20 -/
 @[reducible]
 def x86.Instruction.Insts.CoreMarkerCopy : core.marker.Copy x86.Instruction
   := {
@@ -14590,7 +14590,7 @@ def x86.Instruction.Insts.CoreMarkerCopy : core.marker.Copy x86.Instruction
 }
 
 /-- [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Block}::clone]:
-    Source: 'core/src/x86.rs', lines 222:9-222:14
+    Source: 'core/src/x86.rs', lines 263:9-263:14
     Visibility: public -/
 def x86.Block.Insts.CoreCloneClone.clone
   (self : x86.Block) : RustM x86.Block := do
@@ -14602,7 +14602,7 @@ def x86.Block.Insts.CoreCloneClone.clone
   ok { bytes := a, len := i, consumed := i1 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Block}]
-    Source: 'core/src/x86.rs', lines 222:9-222:14 -/
+    Source: 'core/src/x86.rs', lines 263:9-263:14 -/
 @[reducible]
 impl_def x86.Block.Insts.CoreCloneClone : core.clone.Clone x86.Block := {
   clone := x86.Block.Insts.CoreCloneClone.clone
@@ -14611,7 +14611,7 @@ impl_def x86.Block.Insts.CoreCloneClone : core.clone.Clone x86.Block := {
 }
 
 /-- Trait implementation: [inline_hook_core::x86::{impl core::marker::Copy for inline_hook_core::x86::Step}]
-    Source: 'core/src/x86.rs', lines 228:16-228:20 -/
+    Source: 'core/src/x86.rs', lines 271:16-271:20 -/
 @[reducible]
 def x86.Step.Insts.CoreMarkerCopy : core.marker.Copy x86.Step := {
   cloneCloneInst := x86.Step.Insts.CoreCloneClone

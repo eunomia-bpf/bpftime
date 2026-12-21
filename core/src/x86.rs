@@ -1,7 +1,15 @@
+//! Decode supported instruction lengths and relocate complete instruction windows.
+//! A successful decode describes the layout needed for relocation. It does not
+//! certify that every operand or prefix combination is legal on the host.
+
 macro_rules! any_opcode {
-    ($op:expr, $($pat:pat_param)|+) => { $(matches!($op,$pat))|+ };
+    ($op:expr, $($pat:pat_param)|+) => {
+        $(matches!($op, $pat))|+
+    };
 }
+
 use crate::{delta, window, write, Error, Result};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relative {
     None,
@@ -10,14 +18,19 @@ pub enum Relative {
     Jump,
     Cond(u8),
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Instruction {
     pub len: usize,
+    /// Byte offset of the relative operand from the start of the instruction.
     pub displacement: usize,
+    /// Relative operand size in bytes, zero when no displacement needs relocation.
     pub width: usize,
     pub relative: Relative,
+    /// Stop extending a patch window past an unconditional transfer.
     pub terminal: bool,
 }
+
 fn byte(b: &[u8], p: &mut usize) -> Result<u8> {
     if *p >= 15 {
         return Err(Error::Unsupported);
@@ -26,6 +39,7 @@ fn byte(b: &[u8], p: &mut usize) -> Result<u8> {
     *p += 1;
     Ok(v)
 }
+
 /// Length decoding uses an allowlist; unknown/reserved maps and XOP are rejected.
 pub fn decode(b: &[u8]) -> Result<Instruction> {
     let mut p = 0;
@@ -80,6 +94,7 @@ pub fn decode(b: &[u8]) -> Result<Instruction> {
     };
     finish(i, p, imm, map, b.len())
 }
+
 fn finish(
     mut i: Instruction,
     mut p: usize,
@@ -92,7 +107,8 @@ fn finish(
         Relative::Call | Relative::Jump | Relative::Cond(_)
     ) {
         // Operand-size-prefixed rel32 and branch-hint prefixes need separate rewrite rules.
-        if p != if imm == 1 || map == 0 { 1 } else { 2 } {
+        let opcode_len = if imm == 1 || map == 0 { 1 } else { 2 };
+        if p != opcode_len {
             return Err(Error::Unsupported);
         }
         i.displacement = p;
@@ -108,6 +124,7 @@ fn finish(
     i.len = p;
     Ok(i)
 }
+
 fn operands(
     op: u8,
     map: u8,
@@ -133,7 +150,7 @@ fn operands(
             _ if plain(op) => {}
             0x63 | 0x8d | 0x8f | 0xfe | 0xff | 0xf6 | 0xf7 => modrm = true,
             0x68 => imm = os,
-            0x69 | 0x81 => {
+            0x69 | 0x81 | 0xc7 => {
                 modrm = true;
                 imm = os;
             }
@@ -154,10 +171,6 @@ fn operands(
                 i.terminal = true;
             }
             0xc3 => i.terminal = true,
-            0xc7 => {
-                modrm = true;
-                imm = os;
-            }
             0xe8 => {
                 i.relative = Relative::Call;
                 imm = 4;
@@ -193,9 +206,31 @@ fn operands(
     } else if map == 2 || map == 3 {
         // Only well-understood SSE/AVX maps; newer/reserved opcode spaces fail closed.
         let known = if map == 2 {
-            any_opcode!(op,0x00..=0x0b | 0x17 | 0x1c..=0x1e | 0x20..=0x25 | 0x28..=0x2b | 0x30..=0x35 | 0x37..=0x41 | 0x58 | 0xdb..=0xdf | 0xf0..=0xf7)
+            any_opcode!(
+                op,
+                0x00..=0x0b
+                    | 0x17
+                    | 0x1c..=0x1e
+                    | 0x20..=0x25
+                    | 0x28..=0x2b
+                    | 0x30..=0x35
+                    | 0x37..=0x41
+                    | 0x58
+                    | 0xdb..=0xdf
+                    | 0xf0..=0xf7
+            )
         } else {
-            any_opcode!(op,0x08..=0x0f | 0x14..=0x17 | 0x20..=0x22 | 0x40..=0x42 | 0x44 | 0x60..=0x63 | 0xcc | 0xdf)
+            any_opcode!(
+                op,
+                0x08..=0x0f
+                    | 0x14..=0x17
+                    | 0x20..=0x22
+                    | 0x40..=0x42
+                    | 0x44
+                    | 0x60..=0x63
+                    | 0xcc
+                    | 0xdf
+            )
         };
         // EVEX.66.0F38.W0 7A broadcasts a byte from a general register.
         if !(known || (broadcast && map == 2 && op == 0x7a)) {
@@ -208,6 +243,9 @@ fn operands(
     }
     Ok((i, modrm, imm))
 }
+
+/// Resolve a signed displacement relative to the end of the instruction.
+/// Supply the same instruction bytes that produced the decoded layout.
 pub fn target(bytes: &[u8], pc: u64, i: Instruction) -> Result<u64> {
     let d = bytes
         .get(i.displacement..i.displacement.checked_add(i.width).ok_or(Error::Range)?)
@@ -219,14 +257,20 @@ pub fn target(bytes: &[u8], pc: u64, i: Instruction) -> Result<u64> {
     };
     Ok(pc.wrapping_add(i.len as u64).wrapping_add(value as u64))
 }
+
+/// The first `len` bytes replace `consumed` input bytes. Short branches
+/// can widen, so the two lengths need not agree.
 #[derive(Clone)]
 pub struct Block {
     pub bytes: [u8; 256],
     pub len: usize,
     pub consumed: usize,
 }
+
+// Corresponding instruction starts in the input and output byte streams.
 #[derive(Clone, Copy)]
 struct Step(usize, usize);
+
 /// Expand short branches and remap internal branches only to original boundaries.
 pub fn relocate(src: &[u8], pc: u64, dst: u64, minimum: usize) -> Result<Block> {
     if minimum == 0 {
@@ -243,6 +287,7 @@ pub fn relocate(src: &[u8], pc: u64, dst: u64, minimum: usize) -> Result<Block> 
         len: out,
         consumed: pos,
     };
+    // Reserve five bytes for the jump back to the unmodified code.
     if out > 251 {
         return Err(Error::Capacity);
     }
@@ -257,6 +302,7 @@ pub fn relocate(src: &[u8], pc: u64, dst: u64, minimum: usize) -> Result<Block> 
         }
     }
 }
+
 fn boundary(steps: &[Step], offset: u64) -> Result<usize> {
     for &Step(old, new) in steps {
         if old as u64 == offset {
@@ -265,6 +311,7 @@ fn boundary(steps: &[Step], offset: u64) -> Result<usize> {
     }
     Err(Error::Unsupported)
 }
+
 fn emit(
     src: &[u8],
     pc: u64,
@@ -308,6 +355,7 @@ fn emit(
     }
     Ok(())
 }
+
 fn expanded(i: Instruction) -> usize {
     match (i.relative, i.width) {
         (Relative::Jump, 1) => 5,
@@ -315,6 +363,7 @@ fn expanded(i: Instruction) -> usize {
         _ => i.len,
     }
 }
+
 fn layout(src: &[u8], minimum: usize, plan: &mut [Step; 32]) -> Result<(usize, usize, usize)> {
     let (mut n, mut pos, mut out) = (0, 0, 0);
     loop {
@@ -335,7 +384,9 @@ fn layout(src: &[u8], minimum: usize, plan: &mut [Step; 32]) -> Result<(usize, u
     }
     Ok((n, pos, out))
 }
+
 pub use crate::validator::x86 as validate;
+
 fn prefixes(b: &[u8], p: &mut usize) -> Result<(u8, bool, bool, bool)> {
     let (mut op16, mut addr32, mut rexw) = (false, false, false);
     let mut op = byte(b, p)?;
@@ -361,6 +412,7 @@ fn prefixes(b: &[u8], p: &mut usize) -> Result<(u8, bool, bool, bool)> {
     }
     Ok((op, op16, addr32, rexw))
 }
+
 fn addressing(
     b: &[u8],
     p: &mut usize,
@@ -377,9 +429,10 @@ fn addressing(
         if (op == 0x8f) & (m & 0x38 != 0) {
             return Err(Error::Unsupported);
         }
+        // XBEGIN has a relative abort target, unlike ordinary C7 immediates.
         if (op == 0xc7) & (m == 0xf8) {
             return Err(Error::Unsupported);
-        } // XBEGIN
+        }
         if (op == 0xf6 || op == 0xf7) && (m >> 3) & 7 <= 1 {
             imm = if op == 0xf6 { 1 } else { os };
         }
@@ -421,8 +474,29 @@ fn addressing(
 }
 
 fn plain(op: u8) -> bool {
-    any_opcode!(op, 0x50..=0x5f | 0x90..=0x99 | 0x9b..=0x9f | 0xa4..=0xa7 | 0xaa..=0xaf | 0xc9 | 0xf5 | 0xf8..=0xfd)
+    any_opcode!(
+        op,
+        0x50..=0x5f
+            | 0x90..=0x99
+            | 0x9b..=0x9f
+            | 0xa4..=0xa7
+            | 0xaa..=0xaf
+            | 0xc9
+            | 0xf5
+            | 0xf8..=0xfd
+    )
 }
+
 fn extended(op: u8) -> bool {
-    any_opcode!(op,0x10..=0x1f | 0x28..=0x2f | 0x40..=0x76 | 0x78..=0x7f | 0x90..=0x9f | 0xa3..=0xa7 | 0xab..=0xc7 | 0xd0..=0xff)
+    any_opcode!(
+        op,
+        0x10..=0x1f
+            | 0x28..=0x2f
+            | 0x40..=0x76
+            | 0x78..=0x7f
+            | 0x90..=0x9f
+            | 0xa3..=0xa7
+            | 0xab..=0xc7
+            | 0xd0..=0xff
+    )
 }

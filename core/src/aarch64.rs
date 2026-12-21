@@ -1,4 +1,5 @@
 use crate::{delta, Error, Result};
+
 /// Number of words skipped before patching and whether LR has been signed.
 pub fn landing(words: [u32; 3]) -> Result<(usize, bool)> {
     let mut pac = false;
@@ -12,9 +13,11 @@ pub fn landing(words: [u32; 3]) -> Result<(usize, bool)> {
     }
     Err(Error::Unsupported)
 }
+
 fn signed(v: u32, bits: u32) -> i64 {
     ((v as i64) << (64 - bits)) >> (64 - bits)
 }
+
 /// (immediate mask, immediate shift, signed width, address scale).
 fn class(i: u32) -> Option<(u32, u32, u32, u32)> {
     if i & 0x7c000000 == 0x14000000 {
@@ -30,6 +33,7 @@ fn class(i: u32) -> Option<(u32, u32, u32, u32)> {
         None
     }
 }
+
 pub fn target(i: u32, pc: u64) -> Option<u64> {
     if i & 0x1f000000 == 0x10000000 {
         let imm = ((i >> 5) & 0x7ffff) << 2 | ((i >> 29) & 3);
@@ -42,6 +46,7 @@ pub fn target(i: u32, pc: u64) -> Option<u64> {
         class(i).map(|(m, s, b, a)| pc.wrapping_add((signed((i & m) >> s, b) << a) as u64))
     }
 }
+
 pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {
     if pc & 3 != 0 || dst & 3 != 0 {
         return Err(Error::Invalid);
@@ -70,6 +75,7 @@ pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {
         Ok((i & !m) | (((d >> a) as u32) << s & m))
     }
 }
+
 pub fn validate(old: u32, new: u32, pc: u64, dst: u64) -> Result<()> {
     if (pc | dst) & 3 != 0 || old & 0x3f000000 == 0x08000000 {
         return Err(Error::Validation);
@@ -84,6 +90,7 @@ pub fn validate(old: u32, new: u32, pc: u64, dst: u64) -> Result<()> {
     }
     Ok(())
 }
+
 pub fn branch(pc: u64, dst: u64) -> Result<u32> {
     relocate(0x14000000, dst, pc)
 }

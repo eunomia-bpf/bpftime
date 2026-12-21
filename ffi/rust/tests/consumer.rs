@@ -14,7 +14,13 @@ fn update_return_probe() {
     let mut result = 0u64;
     let mut slot = target as *mut c_void;
     let mut site: *mut Site = null_mut();
-    let opts = Options { entry: None, leave: None, replace: None, user: (&raw mut result).cast(), flags: IH_LIVE };
+    let opts = Options {
+        entry: None,
+        leave: None,
+        replace: None,
+        user: (&raw mut result).cast(),
+        flags: IH_LIVE,
+    };
     // This thread owns the slot and keeps the callback data alive through reclaim.
     unsafe {
         assert_eq!(ih_attach(null_mut(), &opts, &raw mut site), -22);

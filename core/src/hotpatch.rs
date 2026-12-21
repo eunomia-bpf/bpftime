@@ -1,6 +1,7 @@
 //! Caller-owned, unreachable five-byte pre-entry padding, followed by one NOP.
 use crate::{x86, Error, Result};
 pub const JUMP: u16 = u16::from_le_bytes([0xeb, 0xf9]);
+
 pub fn validate(before: &[u8], entry: &[u8], pc: u64) -> Result<()> {
     if before.len() != 5
         || !before.iter().all(|v| matches!(v, 0x90 | 0xcc))

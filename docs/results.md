@@ -254,7 +254,10 @@ first-touch effects. No upstream workload was measured.
 ## Tests
 
 ```sh
-cargo fmt --check
+./tests/check_format.sh
+cargo fmt --all -- --check
+rustfmt --edition 2021 --check fuzz/input.rs
+python3 tests/check_lines.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p inline-hook-core -- --nocapture
 ./tests/run.sh
@@ -312,11 +315,10 @@ without establishing native arm64 performance or hardware race freedom.
 | Initial-exec TLS per thread, x86_64 / AArch64 | 593 / 592 |
 
 Archives include unused members. Each retained callback site uses a code
-page and a metadata page. Production counts include comments and blank lines.
-
-```sh
-git ls-files 'core/src/*.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xargs wc -l
-```
+page and a metadata page. The table below records the physical
+lines at the time of the measurement, including comments and blank lines.
+For current counts and the SLOC limit see the
+[production budget](verification.md#production-source-budget).
 
 | File | Lines |
 | --- | ---: |

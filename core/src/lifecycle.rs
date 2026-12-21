@@ -1,5 +1,6 @@
 //! Retention is deliberate: a callback count never authorizes unmapping.
 use crate::{Error, Result};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum State {
@@ -8,6 +9,7 @@ pub enum State {
     Disabled,
     Reclaimed,
 }
+
 #[derive(Clone, Copy)]
 pub enum Event {
     Publish,
@@ -15,6 +17,7 @@ pub enum Event {
     Enable,
     Reclaim { quiescent: bool, active: usize },
 }
+
 pub fn transition(s: State, e: Event) -> Result<State> {
     use {Event::*, State::*};
     match (s, e) {

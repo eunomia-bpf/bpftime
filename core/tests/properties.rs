@@ -76,7 +76,10 @@ fn return_stack_generated_sequences() {
         assert_eq!(depth.load(Ordering::Relaxed), reference.len());
     }
     assert!(dropped > operations / 10);
-    eprintln!("return stack: {operations} generated push/pop operations, {dropped} bounded overflow rejections");
+    eprintln!(
+        "return stack: {operations} generated push/pop operations, \
+         {dropped} bounded overflow rejections"
+    );
 }
 // Exhaust every interleaving of two callers' six execution stages and one
 // detach operation. Exercise retention without automatic

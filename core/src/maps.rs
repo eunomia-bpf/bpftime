@@ -1,5 +1,6 @@
 //! Linux mapping boundaries and shared near-page selection.
 use crate::{layout, Error, Result};
+
 fn hex(b: &[u8], i: &mut usize, sep: u8) -> Option<usize> {
     let mut n = 0usize;
     let start = *i;
@@ -18,6 +19,7 @@ fn hex(b: &[u8], i: &mut usize, sep: u8) -> Option<usize> {
     }
     None
 }
+
 fn region(b: &[u8], i: &mut usize) -> Option<(usize, usize, usize)> {
     let start = hex(b, i, b'-')?;
     let end = hex(b, i, b' ')?;
@@ -30,6 +32,7 @@ fn region(b: &[u8], i: &mut usize) -> Option<(usize, usize, usize)> {
     }
     Some((start, end, flags))
 }
+
 pub fn lookup(b: &[u8], addr: usize, len: usize) -> Result<usize> {
     let end = addr.checked_add(len).ok_or(Error::Range)?;
     let mut i = 0;
@@ -40,6 +43,7 @@ pub fn lookup(b: &[u8], addr: usize, len: usize) -> Result<usize> {
     }
     Err(Error::Unsupported)
 }
+
 pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], usize) {
     let mut out = [0usize; 64];
     let (mut i, mut n, mut low) = (0, 0, 0);
@@ -51,6 +55,7 @@ pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], 
     }
     (out, n)
 }
+
 /// Keep the nearest 64 candidate pages in ascending distance order.
 pub fn rank(out: &mut [usize; 64], mut n: usize, pc: usize, v: usize) -> usize {
     let mut j = n;
@@ -66,6 +71,7 @@ pub fn rank(out: &mut [usize; 64], mut n: usize, pc: usize, v: usize) -> usize {
     }
     n
 }
+
 #[allow(
     clippy::manual_abs_diff,
     reason = "abs_diff is missing from the Lean core library"
@@ -77,6 +83,7 @@ fn distance(a: usize, b: usize) -> usize {
         b - a
     }
 }
+
 fn permissions(b: &[u8], pos: usize) -> Option<usize> {
     let p: [u8; 3] = crate::window(b, pos, 3).ok()?.try_into().ok()?;
     Some((p[0] == b'r') as usize | ((p[1] == b'w') as usize * 2) | ((p[2] == b'x') as usize * 4))

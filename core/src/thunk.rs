@@ -1,10 +1,24 @@
 //! Fixed callback GOT stubs; no target instruction is copied or modified.
 use crate::{aarch64, window, write, x86, Error, Result};
+
 const X86: [u8; 16] = [
     0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0xff, 0xff, 0xff, 0x41, 0x53, 0x49, 0xbb,
 ];
-const ARM: [u8;32] = *b"\xdf\x24\x03\xd5\xff\x83\x00\xd1\xf0\x47\x00\xa9\xfe\x0b\x00\xf9\x90\x00\x00\x58\xb1\x00\x00\x58\x20\x02\x1f\xd6\x1f\x20\x03\xd5";
+// One little-endian instruction per line. The two literal loads read
+// the site and dispatch addresses appended at offsets 32 and 40.
+const ARM: [u8; 32] = *b"\
+    \xdf\x24\x03\xd5\
+    \xff\x83\x00\xd1\
+    \xf0\x47\x00\xa9\
+    \xfe\x0b\x00\xf9\
+    \x90\x00\x00\x58\
+    \xb1\x00\x00\x58\
+    \x20\x02\x1f\xd6\
+    \x1f\x20\x03\xd5";
 const TAIL: [u8; 12] = *b"\xdf\x24\x03\xd5\xf0\x47\x40\xa9\xff\x83\x00\x91";
+
+/// Build a full-register entry stub. Arm branches from the tail directly
+/// to `target`. Intel reaches its continuation through the dispatcher.
 pub fn build(machine: u16, pc: u64, site: u64, dispatch: u64, target: u64) -> Result<[u8; 80]> {
     let mut b = [0; 80];
     match machine {
@@ -30,6 +44,7 @@ pub fn build(machine: u16, pc: u64, site: u64, dispatch: u64, target: u64) -> Re
     validate(machine, pc, site, dispatch, target, &b)?;
     Ok(b)
 }
+
 pub fn validate(
     machine: u16,
     pc: u64,
@@ -66,6 +81,7 @@ pub fn validate(
     }
     Ok(())
 }
+
 fn instructions(b: &[u8]) -> Result<()> {
     let mut offset = 0;
     for len in [4, 8, 2, 10, 6] {
@@ -87,6 +103,7 @@ pub fn mode(flags: u64) -> Result<u64> {
 
 const FAST_X: [u8; 6] = [0xf3, 15, 30, 250, 0x49, 0xbb];
 const FAST_A: [u8; 16] = *b"\xdf\x24\x03\xd5\x70\0\0\x58\x91\0\0\x58\x20\x02\x1f\xd6";
+
 /// Fast entry never spills scratch registers. Intel resumes at the body;
 /// Arm uses a BTI landing followed by a direct branch to the body or GOT target.
 pub fn fast(machine: u16, pc: u64, site: u64, dispatch: u64, target: u64) -> Result<[u8; 80]> {
@@ -114,6 +131,7 @@ pub fn fast(machine: u16, pc: u64, site: u64, dispatch: u64, target: u64) -> Res
     check_fast(machine, pc, site, dispatch, target, &b)?;
     Ok(b)
 }
+
 fn check_fast(
     machine: u16,
     pc: u64,

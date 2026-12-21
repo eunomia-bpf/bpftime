@@ -1,6 +1,8 @@
 //! Each site owns a private W^X page. The front slot holds the entry and
 //! continuation, the back slot holds relocated code or a GOT tail.
 use crate::{Error, Result};
+
+/// Return the half-open byte range within the trampoline page.
 pub fn slot(page: usize, index: usize) -> Result<(usize, usize)> {
     if index >= 2 || page < 4096 {
         return Err(Error::Capacity);
@@ -11,6 +13,9 @@ pub fn slot(page: usize, index: usize) -> Result<(usize, usize)> {
         Ok((128, 512))
     }
 }
+
+/// Return the page-aligned start and byte length covering the write.
+/// Reject empty ranges and overflow when rounding up the exclusive end.
 pub fn pages(at: usize, len: usize, page: usize) -> Result<(usize, usize)> {
     if !valid_page(page) || len == 0 {
         return Err(Error::Invalid);
@@ -24,6 +29,7 @@ pub fn pages(at: usize, len: usize, page: usize) -> Result<(usize, usize)> {
         & !mask;
     Ok((start, end - start))
 }
+
 /// pc is the address of the branch instruction itself.
 pub fn reachable(pc: u64, to: u64, arm: bool) -> bool {
     let d = to as i128 - pc as i128;
@@ -33,6 +39,9 @@ pub fn reachable(pc: u64, to: u64, arm: bool) -> bool {
         pc <= u64::MAX - 5 && (-2147483643..2147483653).contains(&d)
     }
 }
+
+/// Check the page nearest the branch address in `[low, high)` for reachability.
+/// The OS adapter must still claim the address without replacing a mapping.
 pub fn hole(low: usize, high: usize, pc: usize, page: usize, arm: bool) -> Option<usize> {
     if !valid_page(page) {
         return None;
@@ -62,9 +71,11 @@ pub fn aux(data: &[usize], key: usize) -> Result<usize> {
     }
     Err(Error::Unsupported)
 }
+
 pub fn valid_page(page: usize) -> bool {
     page >= 4096 && page & (page - 1) == 0
 }
+
 // The extraction backend lacks Ord::max and Ord::min.
 pub(crate) fn larger(a: usize, b: usize) -> usize {
     if a > b {
@@ -73,6 +84,7 @@ pub(crate) fn larger(a: usize, b: usize) -> usize {
         b
     }
 }
+
 pub(crate) fn smaller(a: usize, b: usize) -> usize {
     if a < b {
         a

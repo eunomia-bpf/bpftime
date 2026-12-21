@@ -1,12 +1,18 @@
 //! Emission into bounded slots. Only the OS layer writes executable memory.
 use crate::{aarch64 as arm, delta, hotpatch, layout, thunk, window, write, x86, Error, Result};
+
+/// A validated write plan. The original bytes in `saved[..len]` start
+/// at `at`, which can precede the entry point for an Intel hotpatch.
 pub struct Patch {
     pub at: usize,
     pub len: usize,
     pub saved: [u8; 32],
+    /// An Intel rel32 displacement or a complete Arm branch instruction.
     pub word: u32,
+    /// The Arm landing sequence already signed the link register.
     pub pac: bool,
 }
+
 /// The decoder supplies a complete boundary. Atomic windows must match exactly.
 pub fn length(decoded: usize, needed: usize, padding: usize) -> Result<usize> {
     if decoded < needed || needed == 0 || decoded > 32 || padding > 32 - decoded {
@@ -17,6 +23,9 @@ pub fn length(decoded: usize, needed: usize, padding: usize) -> Result<usize> {
     }
     Ok(decoded + padding)
 }
+
+/// Emit ENDBR64 and undo the dispatcher spill before entering the body
+/// at offset 128. The LEA preserves the restored flags.
 pub fn continuation(code: &mut [u8]) -> Result<()> {
     let prefix = [0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0xa4, 0x24, 136, 0, 0, 0];
     write(code, 116, &prefix)?;
@@ -25,6 +34,7 @@ pub fn continuation(code: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
+
 pub fn entry(
     code: &mut [u8],
     pc: u64,
@@ -41,6 +51,7 @@ pub fn entry(
     }
     Ok(())
 }
+
 pub fn indirect(code: &mut [u8], target: u64) -> Result<()> {
     let jmp = [0xff, 0x25, 0, 0, 0, 0];
     write(code, 0, &jmp)?;
@@ -50,6 +61,7 @@ pub fn indirect(code: &mut [u8], target: u64) -> Result<()> {
     }
     Ok(())
 }
+
 fn minimum(input: &[u8], before: &[u8], pc: usize, skip: usize, live: bool) -> Result<usize> {
     let pad = before.len();
     Ok(if pad != 0 {
@@ -67,12 +79,16 @@ fn minimum(input: &[u8], before: &[u8], pc: usize, skip: usize, live: bool) -> R
         5
     })
 }
+
 fn landing(src: &[u8]) -> Result<usize> {
     if window(src, 0, 4)? == [0xf3, 0x0f, 0x1e, 0xfa] {
         return Ok(4);
     }
     Ok(0)
 }
+
+/// Plan an Intel patch from a 32-byte entry window. Pass an empty
+/// `before` slice unless the caller owns a five-byte hotpatch pad.
 pub fn intel(
     src: &[u8],
     before: &[u8],
@@ -107,6 +123,9 @@ pub fn intel(
         pac: false,
     })
 }
+
+/// Preserve the landing sequence and redirect the first patchable word.
+/// The live path accepts only a NOP or an unconditional direct branch.
 pub fn arm64(
     words: [u32; 3],
     target: usize,
@@ -135,12 +154,14 @@ pub fn arm64(
         pac,
     })
 }
+
 fn branch_class(old: u32) -> bool {
     old & 0x7c000000 == 0x14000000
         || old & 0xff000000 == 0x54000000
         || old & 0x7e000000 == 0x34000000
         || old & 0x7e000000 == 0x36000000
 }
+
 fn emit(input: &[u8], pc: usize, dst: u64, b: &mut x86::Block, body: &mut [u8]) -> Result<()> {
     let endbr = [0xf3, 0x0f, 0x1e, 0xfa];
     let resume = pc.checked_add(b.consumed).ok_or(Error::Range)? as u64;
@@ -151,6 +172,7 @@ fn emit(input: &[u8], pc: usize, dst: u64, b: &mut x86::Block, body: &mut [u8]) 
     let d = delta(resume, tail.checked_add(5).ok_or(Error::Range)?, 32)? as i32;
     finish(input, pc, dst, b, body, (tail, resume, d))
 }
+
 fn finish(
     input: &[u8],
     pc: usize,
@@ -170,6 +192,7 @@ fn finish(
     }
     Ok(())
 }
+
 fn arm_body(old: u32, pc: u64, next: u64, dst: u64, body: &mut [u8]) -> Result<()> {
     let t = arm::target(old, pc);
     let internal = (t == Some(pc)) & branch_class(old);
@@ -190,6 +213,7 @@ fn arm_body(old: u32, pc: u64, next: u64, dst: u64, body: &mut [u8]) -> Result<(
     }
     Ok(())
 }
+
 fn emit_word(new: u32, dst: u64, next: u64, body: &mut [u8]) -> Result<()> {
     let tail = dst.checked_add(4).ok_or(Error::Range)?;
     write(body, 0, &new.to_le_bytes())?;

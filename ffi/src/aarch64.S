@@ -1,29 +1,12 @@
-#ifdef __APPLE__
-#include "darwin.h"
+#define TLS_SIZE 592
+#include "dispatch.h"
 func ih_tls_address
+#ifdef __APPLE__
   adrp x0,_ih_tls@TLVPPAGE
   ldr x0,[x0,_ih_tls@TLVPPAGEOFF]
   ldr x8,[x0]
   br x8
 #else
-#define ENTRY ih_entry
-.section .tbss,"awT",%nobits
-.p2align 3
-.hidden ih_tls
-.type ih_tls,%tls_object
-ih_tls: .zero 592
-.size ih_tls,592
-.text
-.hidden ih_dispatch
-.hidden ih_dispatch_fast
-.macro func name
-  .hidden \name
-  .global \name
-  .type \name,%function
-\name:
-  .cfi_startproc
-.endm
-func ih_tls_address
   mrs x0,tpidr_el0
   adrp x1,:gottprel:ih_tls
   ldr x1,[x1,#:gottprel_lo12:ih_tls]

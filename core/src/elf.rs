@@ -1,26 +1,31 @@
 //! ELF64 little-endian loaded-image parsing; all reads stay in supplied segments.
 use crate::{window, Error, Result};
+
 #[derive(Clone, Copy)]
 pub struct Segment<'a> {
     pub address: u64,
     pub bytes: &'a [u8],
 }
+
 #[derive(Clone, Copy)]
 pub struct Image<'a, const N: usize> {
     pub base: u64,
     pub machine: u16,
     pub segments: [Segment<'a>; N],
 }
+
 fn u64at(b: &[u8], p: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(
         window(b, p, 8)?.try_into().map_err(|_| Error::Invalid)?,
     ))
 }
+
 fn u32at(b: &[u8], p: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
         window(b, p, 4)?.try_into().map_err(|_| Error::Invalid)?,
     ))
 }
+
 fn segment(bytes: &[u8], base: u64, address: u64, len: usize) -> Result<&[u8]> {
     let offset = address.checked_sub(base).ok_or(Error::Invalid)?;
     window(
@@ -29,6 +34,7 @@ fn segment(bytes: &[u8], base: u64, address: u64, len: usize) -> Result<&[u8]> {
         len,
     )
 }
+
 mod loaded {
     use super::*;
     impl<'a, const N: usize> Image<'a, N> {
@@ -151,6 +157,7 @@ mod loaded {
         }
     }
 }
+
 /// ELF64 program-header descriptor; the loader owns the referenced memory.
 pub fn headers(h: &[u8]) -> Result<(usize, u16)> {
     if h.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1]) || window(h, 54, 2)? != [56, 0] {
@@ -176,6 +183,7 @@ pub struct Phdr {
     pub memsz: u64,
     align: u64,
 }
+
 impl Phdr {
     pub fn address(&self, base: usize) -> Option<usize> {
         let at = base.checked_add(self.vaddr as usize)?;
@@ -186,6 +194,7 @@ impl Phdr {
     pub fn metadata(&self) -> bool {
         (self.kind == 1 && self.flags & 6 == 4) || self.kind == 0x6474e552
     }
+
     pub fn readable_slot(&self, base: usize, slot: u64) -> bool {
         if self.kind != 1 || self.flags & 4 == 0 {
             return false;
@@ -196,10 +205,12 @@ impl Phdr {
         }
     }
 }
+
 #[allow(clippy::manual_is_multiple_of)] // Keep the remainder operation visible during extraction.
 fn table_size(size: usize) -> bool {
     size % 24 == 0 && size <= 24 * 1048576
 }
+
 fn pointer_kind(machine: u16, kind: u32) -> bool {
     matches!((machine, kind), (62, 6 | 7) | (183, 1025 | 1026))
 }

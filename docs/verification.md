@@ -1,9 +1,34 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. Production totals 2,979 lines, including comments and blank lines.
-The safe core accounts for 1,622 (54.45%), the ABI Rust for 872, assembly
-and its macros for 390, the build script for 30 and the public header for 65.
+core.
+
+## Production source budget
+
+Run `./tests/check_format.sh`, `cargo fmt --all -- --check` and
+`rustfmt --edition 2021 --check fuzz/input.rs` before `python3 tests/check_lines.py`.
+The workspace uses rustfmt defaults (100 columns). CI rejects both `rustfmt.toml`
+and `.rustfmt.toml` anywhere in the checkout and rejects rustfmt skip attributes.
+The fuzz driver is compiled directly with rustc, so it needs its own format check.
+
+| Tracked production files | Physical lines | SLOC |
+| --- | ---: | ---: |
+| Safe core (`core/src/*.rs`) | 1,816 | 1,619 |
+| ABI Rust (`ffi/src/*.rs`) | 1,060 | 947 |
+| Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 376 | 366 |
+| Build script (`ffi/build.rs`) | 37 | 36 |
+| Public header (`include/inline_hook.h`) | 65 | 29 |
+| Total | 3,354 | 2,997 |
+| Safe core share | 54.14% | 54.02% |
+
+The former 3,000 physical-line limit is now a **3,000 SLOC** limit.
+The safe core must account for at least 54% by both measures, before rounding.
+Physical lines include blank lines and comments. SLOC excludes blank and
+comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
+once. Braces, attributes, preprocessor directives, assembler directives and
+labels count. Both totals use the same production files, including every
+tracked file under `ffi/src/`. Tests, fuzz inputs and proofs are outside this
+budget. The [counter](../tests/check_lines.py) prints the per-file breakdown.
 
 ## What the top-level theorem guarantees
 

@@ -3,6 +3,7 @@ use crate::{
     x86::{self, Block, Relative},
     Error, Result,
 };
+
 /// Re-decode both streams and independently resolve every PC-relative target.
 pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     if b.consumed == 0 || b.len == 0 || b.consumed > src.len() || b.len > b.bytes.len() {
@@ -21,6 +22,7 @@ pub fn x86(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     }
     stream(src, pc, dst, b)
 }
+
 fn stream(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     let (mut s, mut d) = (0, 0);
     loop {
@@ -62,6 +64,7 @@ fn stream(src: &[u8], pc: u64, dst: u64, b: &Block) -> Result<()> {
     }
     Ok(())
 }
+
 fn remap(src: &[u8], b: &Block, pc: u64, dst: u64, old: u64, rip: bool) -> Result<u64> {
     let (mut x, mut y) = (0, 0);
     while pc.wrapping_add(x as u64) < old {
@@ -73,12 +76,14 @@ fn remap(src: &[u8], b: &Block, pc: u64, dst: u64, old: u64, rip: bool) -> Resul
     }
     Ok(dst.wrapping_add(y as u64))
 }
+
 fn check_target(new: u64, expected: u64, next: u64) -> Result<()> {
     if new != expected || crate::delta(expected, next, 32).is_err() {
         return Err(Error::Validation);
     }
     Ok(())
 }
+
 fn compare(
     src: &[u8],
     b: &Block,

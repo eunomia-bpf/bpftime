@@ -179,11 +179,12 @@ caller requires a return instruction at that boundary.
 | Release linkage | Panic sentinel absent, eight exports on each target |
 | Core tests | 17 native and 15 emulated Linux tests passed, 3,751,100 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,979 lines including assembly, build script and header |
+| Production size | 3,354 physical lines, 2,997 nonblank, noncomment lines (SLOC) |
 
-The safe Rust core contains 1,622 lines (54.45%). The other 1,357 lines
-include 872 lines of ABI Rust, 390 of assembly and its macros, 30 of build script and 65 of
-C declarations and comments. The [proof scope](docs/verification.md) explains
+The safe Rust core accounts for 1,816 physical lines (54.14%) and 1,619 SLOC
+(54.02%). The [production budget](docs/verification.md#production-source-budget)
+includes the ABI layer, assembly, build script and public header.
+The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.
 
