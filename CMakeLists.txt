@@ -28,11 +28,6 @@ include(cmake/CompilerWarnings.cmake)
 include(cmake/StandardSettings.cmake)
 include(cmake/Rust.cmake)
 
-# ncurses is only needed when LLVM JIT is enabled (LLVM pulls it in)
-if(BPFTIME_LLVM_JIT)
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lncurses")
-endif()
-
 if(BPFTIME_ENABLE_ROCM_ATTACH AND BPFTIME_ENABLE_CUDA_ATTACH)
   message(FATAL_ERROR "BPFTIME_ENABLE_ROCM_ATTACH and BPFTIME_ENABLE_CUDA_ATTACH cannot both be enabled: ROCm attach requires Luthier's LLVM toolchain. Configure separate build directories for ROCm and CUDA")
 endif()
@@ -274,11 +269,6 @@ add_subdirectory(tools)
 if(${BPFTIME_BUILD_STATIC_LIB})
   message(STATUS " Adding libraries to single static archive file")
   bpftime_add_static_lib_component_command(bpftime_vm)
-
-  if(${BPFTIME_LLVM_JIT})
-    bpftime_add_static_lib_component_command(bpftime_llvm_vm)
-    message(STATUS " Adding LLVM JIT to static archive")
-  endif()
 
   if(${BPFTIME_UBPF_JIT})
     bpftime_add_static_lib_component_command(bpftime_ubpf_vm)

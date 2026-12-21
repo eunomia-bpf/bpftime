@@ -92,13 +92,16 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=ON
       - name: Build tool targets
         run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
+          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime_prog_load_test bpftimetool bpftime-agent -j$(nproc)
       - name: Test CLI
         run: |
           ctest --test-dir build --output-on-failure --no-tests=error -R '^bpftime_cli_tool_tests$'
-      - name: Test AOT runner
+      - name: Check server AOT and host linkage
         run: |
-          python3 tools/aot/test_run.py build/tools/aot/bpftime-aot cc
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_prog_load_errno$'
+          readelf -d build/agent/libbpftime-agent.so > build/host-symbols
+          readelf -Ws build/agent/libbpftime-agent.so build/runtime/rust-target/release/libbpftime_runtime_rs.a | c++filt >> build/host-symbols
+          if grep -E 'libLLVM|llvm::|llvmbpf|[[:space:]]LLVM[A-Z]|__bpftime_nostd_panic_forbidden|__rust_alloc' build/host-symbols; then exit 1; fi
       - name: Test bpftimetool load
         run: |
           python3 tools/bpftimetool/test_load.py build/tools/bpftimetool/bpftimetool

@@ -266,7 +266,7 @@ General runtime:
 | `BPFTIME_MAX_FD_COUNT` | `config.rs` | Size of the handler (fd) table, clamped to 128–1048576. Default 6144. |
 | `BPFTIME_LOG_OUTPUT` | `config.rs`, `attach/text_segment_transformer/src/lib.rs` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
 | `BPFTIME_DISABLE_JIT` | `config.rs` | Set (any value) to run programs in the interpreter. |
-| `BPFTIME_VM_NAME` | `config.rs` | VM backend, `llvm` or `ubpf`. Default `llvm` when built with the LLVM JIT, otherwise `ubpf`. |
+| `BPFTIME_VM_NAME` | `config.rs` | Host VM name. Use `ubpf` in both builds. |
 | `BPFTIME_VERIFIER_LEVEL` | `config.rs` | Userspace verifier mode: `STRICT`, `WARNING` (default) or `NO_VERIFY`. See [Verifier](#verifier). |
 | `BPFTIME_HELPER_GROUPS` | `config.rs` | Comma-separated helper groups to enable (`kernel`, `ufunc`, `shm_map`). Unset enables all three. |
 | `BPFTIME_ALLOW_EXTERNAL_MAPS` | `config.rs` | Set to accept map types bpftime does not implement. See [Allow external maps](#allow-external-maps). |

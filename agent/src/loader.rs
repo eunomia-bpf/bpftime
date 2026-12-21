@@ -31,16 +31,6 @@ pub(super) unsafe fn preload_ready() -> bool {
     !skip_agent(null()) && bpftime_rs_shm_exists((*cfg).global_shm_name.as_ptr())
 }
 
-#[cfg(feature = "linked")]
-pub(super) unsafe fn log_target(sink: Args) -> Args {
-    let c = &*agent_config();
-    match sink.as_ref() {
-        None | Some(0) if c.has_log_output => c.log_output.as_ptr(),
-        None | Some(0) => null(),
-        _ => sink,
-    }
-}
-
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
     p.as_ref().map_or(&[], |_| CStr::from_ptr(p).to_bytes())
 }

@@ -492,7 +492,14 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             out(32, b.count);
             rc
         }
-        LOAD => program::load(arg, p, n, size),
+        LOAD => {
+            let fd = program::load(arg, p, n, size);
+            if fd >= 0 {
+                // Loading the compiler can change errno on a successful request.
+                *__errno_location() = 0;
+            }
+            fd
+        }
         FREEZE => 0,
         INFO => info(&*arg.cast()),
         TEST_RUN => program::test(arg, out).unwrap_or_else(host),

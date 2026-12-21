@@ -106,7 +106,9 @@ jobs:
         fi
     - uses: dtolnay/rust-toolchain@stable
     - name: build
-      run: make build-vm
+      run: |
+        cmake -S vm -B vm/build -DBPFTIME_ENABLE_UNIT_TESTING=ON -DBPFTIME_LLVM_JIT=ON
+        cmake --build vm/build -j"$(nproc)"
     - name: test
       run: ctest --test-dir vm/build --output-on-failure
     - name: bpf_conformance (llvm-jit)
@@ -120,7 +122,7 @@ jobs:
         cmake --build bpf_conformance_build --target bpf_conformance_runner -j"$(nproc)"
         bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
           --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
-          --plugin_path vm/build/compat/llvm-vm/llvm-jit/test/bpf_conformance_runner/bpftime_vm_bpf_conformance_runner \
+          --plugin_path vm/build/llvm-jit/test/bpf_conformance_runner/bpftime_vm_bpf_conformance_runner \
           | tee bpf_conformance.log
         passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' bpf_conformance.log)
         echo "bpf_conformance passed: ${passed:-0} (floor 308)"

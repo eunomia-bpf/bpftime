@@ -15,7 +15,6 @@ COPY . .
 
 RUN git submodule update --init --recursive
 
-ENV BPFTIME_VM_NAME=llvm 
 ENV LLVM_DIR=/usr/lib/llvm-16/lib/cmake/llvm
 ENV PATH="${PATH}:/usr/lib/llvm-16/bin"
 

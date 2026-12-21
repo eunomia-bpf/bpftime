@@ -45,9 +45,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  BPFTIME_VM_NAME: llvm
-
 jobs:
   runtime-arm64:
     # GitHub's ubuntu-24.04-arm runner by default; the build and the runtime

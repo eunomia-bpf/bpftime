@@ -105,8 +105,8 @@ Return value: 0
 ```
 
 **Execution modes:**
-- `JIT`: LLVM JIT compilation (fast compilation, good performance)
-- `AOT`: Pre-compiled native code (best performance, requires prior compilation)
+- `JIT`: uBPF JIT compilation
+- `AOT`: Native object supplied by the syscall server
 - `INTERPRET`: Bytecode interpreter (slowest, no compilation overhead)
 
 ### run-on-cuda - Execute a CUDA Program
@@ -200,13 +200,12 @@ LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so your_program
 A: Use `export` to see available program IDs. The ID may have been destroyed or never created.
 
 **Q: "AOT instructions not found" error**
-A: The program hasn't been AOT-compiled yet. Run `bpftime-aot compile` first.
+A: Load a supported program through a syscall server built with `BPFTIME_LLVM_JIT=ON`.
 
 **Q: JSON import fails**
 A: Ensure the JSON format matches the expected schema. Use `export` to see correct format.
 
 ## See Also
 
-- [bpftime-aot](https://github.com/eunomia-bpf/bpftime/tree/master/tools/aot) - AOT compiler for eBPF programs
 - [bpftime documentation](https://github.com/eunomia-bpf/bpftime) - Main project documentation
 - [Shared memory architecture](https://github.com/eunomia-bpf/bpftime/blob/master/runtime/include/bpftime_shm.h) - Implementation details

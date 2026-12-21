@@ -51,8 +51,6 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-env:
-  BPFTIME_VM_NAME: llvm
 jobs:
   pick-runner:
     uses: ./.github/workflows/pick-runner.yml
@@ -74,7 +72,7 @@ jobs:
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf third_party/bpftime-inline-hook
+          git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog third_party/argparse third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Build direct runtime-library example
         run: |
@@ -326,10 +324,6 @@ jobs:
         run: |
           chmod +x ~/.bpftime/*
           ls ~/.bpftime
-      - name: Set BPFTIME_VM_NAME for ubpf # Set environment variable when llvm-jit is disabled
-        if: "!matrix.enable_jit"
-        run: |
-          echo "BPFTIME_VM_NAME=ubpf" >> $GITHUB_ENV
       - name: Test CLI - show help
         run: |
           export PATH=$PATH:~/.bpftime
@@ -367,9 +361,6 @@ jobs:
     # runner, so it does not consume a pick-runner self-hosted slot.
     needs: [pick-runner, build-runtime]
     env:
-      # The reused runtime is built without the LLVM JIT, so override the
-      # workflow-level BPFTIME_VM_NAME=llvm with the uBPF VM.
-      BPFTIME_VM_NAME: ubpf
       OTEL_PROFILER_TAG: v0.0.202632
     steps:
       - uses: actions/checkout@v4

@@ -25,15 +25,7 @@ add_custom_target(bpftime_runtime_rs DEPENDS ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER
 if(BPFTIME_BUILD_STATIC_LIB)
   install(FILES ${RUST_RS_HEADER} DESTINATION ~/.bpftime/include)
 endif()
-if(${BPFTIME_LLVM_JIT})
-  target_compile_definitions(${PROJECT_NAME} INTERFACE BPFTIME_LLVM_JIT=1)
-else()
-  target_compile_definitions(${PROJECT_NAME} INTERFACE DEFAULT_VM_NAME="ubpf")
-endif()
-if(${BPFTIME_UBPF_JIT})
-  target_compile_definitions(${PROJECT_NAME} INTERFACE BPFTIME_UBPF_JIT=1)
-endif()
-
+target_compile_definitions(${PROJECT_NAME} INTERFACE BPFTIME_UBPF_JIT=1)
 
 target_include_directories(${PROJECT_NAME}
   INTERFACE
