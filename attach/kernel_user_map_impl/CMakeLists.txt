@@ -1,44 +1,40 @@
-# Kernel-user shared maps: the only bpftime component that links libbpf. It
-# defines the strong entry points overriding the runtime's weak fallbacks, so
-# the core runtime stays free of any libbpf dependency. Linux libbpf builds only.
-add_library(
-  bpftime_kernel_user_map_impl STATIC
-  kernel_user_map_glue.cpp
-  kernel_user_map.cpp
-  perf_event_array_kernel_user.cpp
-)
-# copy_headers materialises the libbpf uapi headers into ${LIBBPF_INCLUDE_DIRS}
-# ("linux/perf_event.h"); depending only on the libbpf download step lets a
-# partially written header race the compile as "unterminated #ifndef".
+# Linux only. Keep the runtime independent of libbpf and register the hooks
+# from .init_array even when no consumer references a map symbol directly.
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(out ${CMAKE_CURRENT_BINARY_DIR})
+set(target_dir ${out}/rust-target)
+if(CMAKE_CROSSCOMPILING)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)" OR ARCH STREQUAL "aarch64")
+    set(triple aarch64-unknown-linux-gnu)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+    set(triple riscv64gc-unknown-linux-gnu)
+  endif()
+  if(triple)
+    set(target_flag --target ${triple})
+  endif()
+endif()
+
+# Pull in just the two entry points and their dependencies, then localize
+# compiler builtins before linking with the other Rust static libraries.
+set(register bpftime_register_kernel_user_map_hooks)
+set(registry bpftime_ringbuf_get)
+add_custom_command(
+  OUTPUT ${out}/kernel_user_map.o
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+          ${CARGO_EXECUTABLE} build --release --offline ${target_flag}
+          --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml --target-dir ${target_dir}
+  COMMAND ${CMAKE_LINKER} -r -u ${register} -u ${registry}
+          ${target_dir}/${triple}/release/libbpftime_kernel_user_map.a -o ${out}/combined.o
+  COMMAND ${CMAKE_OBJCOPY} --keep-global-symbol=${register} --keep-global-symbol=${registry}
+          ${out}/combined.o ${out}/kernel_user_map.o
+  DEPENDS Cargo.toml Cargo.lock src/lib.rs src/maps.rs src/perf.rs src/btf.rs
+  VERBATIM)
+
+add_library(bpftime_kernel_user_map_impl STATIC ${out}/kernel_user_map.o)
+set_target_properties(bpftime_kernel_user_map_impl PROPERTIES LINKER_LANGUAGE C)
 add_dependencies(bpftime_kernel_user_map_impl libbpf copy_headers bpftime_runtime_rs)
-
-target_include_directories(bpftime_kernel_user_map_impl
-  PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  ${LIBBPF_INCLUDE_DIRS}/uapi
-  ${LIBBPF_INCLUDE_DIRS}
-  PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/runtime/src
-  ${CMAKE_BINARY_DIR}/runtime/generated
-  ${CMAKE_SOURCE_DIR}/runtime/include
-  ${CMAKE_SOURCE_DIR}/vm/vm-core/include
-  ${CMAKE_SOURCE_DIR}/vm/compat/include
-  ${CMAKE_SOURCE_DIR}/third_party
-  ${SPDLOG_INCLUDE}
-)
-
-# A static archive only resolves symbols it is asked for, but the runtime's weak
-# fallbacks already satisfy every entry point. Whole-archive this library into
-# each consumer so its strong definitions are always present and win the link.
-target_link_libraries(bpftime_kernel_user_map_impl
-  PUBLIC bpftime_vm ${LIBBPF_LIBRARIES} -lelf -lz)
-# Keep the delimiters together: consumers also whole-archive the VM, and
-# CMake de-duplicates separate options, dropping this backend's delimiters.
+target_include_directories(bpftime_kernel_user_map_impl PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
+target_link_libraries(bpftime_kernel_user_map_impl PUBLIC bpftime_vm ${LIBBPF_LIBRARIES} -lelf -lz)
 target_link_options(bpftime_kernel_user_map_impl INTERFACE
   "SHELL:-Wl,--whole-archive $<TARGET_FILE:bpftime_kernel_user_map_impl> -Wl,--no-whole-archive")
-
-set_property(TARGET bpftime_kernel_user_map_impl PROPERTY CXX_STANDARD 20)
-# Match the runtime hot-path TLS model: these objects run in the LD_PRELOAD
-# agent where a general-dynamic TLS access can re-enter malloc.
-target_compile_options(bpftime_kernel_user_map_impl PRIVATE -ftls-model=initial-exec)
