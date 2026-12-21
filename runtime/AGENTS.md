@@ -9,7 +9,7 @@ Safety Redlines and Host-process safety invariants are binding here.
   - Zero C++ exceptions (`#1281`): `runtime/` and `attach/` must never use `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit negative `errno` / status values, replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` guards are allowed solely around legacy Boost allocation calls (zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
   - Zero heap `std::` containers & zero runtime alloc/free (`#1280`) with compiler-enforced `-fno-exceptions` rollout (`#1315`): preallocate flat fixed storage mapped once at setup/map creation; forbid `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, and `static` heap containers with `__cxa_atexit`) in `runtime/`; actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` ASAP. Non-allocating, trivially destructible `std::` value/view primitives (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial `std::optional`/`std::variant`, `<charconv>`) are allowed and preferred over raw C arrays and raw `(ptr, len)` pointer pairs; use explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if` rather than `.at()`, `.value()`, or throwing `std::get`, with `-fno-exceptions` to be enforced in CMake under #1315.
   - Minimal concurrency & zero lock poisoning (`#1282`, `#1289`): prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only minimal unavoidable cross-process writes may use short, bounded non-blocking self-healing `robust_shm_recovering_mutex`; keep `runtime/` code as small as possible.
-  - Zero internal `errno` mutation, zero host `errno` save/restore wrappers, & **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply): `runtime/` and `attach/` must not write `errno = ...` (return negative error codes or explicit out-parameters instead) and must not add or keep `saved_errno` / `errno_guard` / `host_errno_guard` save/restore wrappers; set `errno = -rc` solely at the outermost `syscall-server/` POSIX syscall emulation boundary. `runtime/include/robust_shm_mutex.hpp` stays under its explicit-approval gate unless separately approved.
+  - Zero internal `errno` mutation, zero host `errno` save/restore wrappers, & **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply): `runtime/` and `attach/` must not write `errno = ...` (return negative error codes or explicit out-parameters instead) and must not add or keep `saved_errno` / `errno_guard` / `host_errno_guard` save/restore wrappers; set `errno = -rc` solely at the outermost `syscall-server/` POSIX syscall emulation boundary.
 - Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
   (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
   `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and
@@ -30,8 +30,7 @@ Safety Redlines and Host-process safety invariants are binding here.
   `runtime/src/shm/lock.rs` forbids unsafe code and owns timed acquisition,
   bounded trylock (16 helper attempts, 128 for perf producers) and skip
   accounting. Hash writers select a stripe in `runtime/src/map/hash.rs`.
-  Keep `runtime/include/robust_shm_mutex.hpp` a thin, nonthrowing RAII
-  facade over the generated C ABI. Do not add other host lock wrappers,
+  Use the generated C ABI directly. Do not add host lock wrappers,
   spinlocks or Boost interprocess mutexes. GPU/PTX device locks are separate.
   New locks, callsites or policy changes require a recorded reason in
   `DECISIONS.md` and prior maintainer approval.
@@ -57,4 +56,4 @@ Safety Redlines and Host-process safety invariants are binding here.
   untimed socket waits (`SO_SNDTIMEO`/`SO_RCVTIMEO` + `MSG_NOSIGNAL` required):
   use non-blocking acquisition and leave startup ordering to the CLI.
 
-- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `runtime/unit-test/` still compiles and replays the harness entry point (`../../tools/fuzz/map_ops_fuzzer.cpp`) with fixed inputs in every normal test run.
+- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `syscall-server/test/` still compiles and replays the harness entry point (`tools/fuzz/map_ops_fuzzer.cpp`) with fixed inputs in every normal test run.

@@ -29,10 +29,9 @@ reinterpret an incompatible segment.
 
 Use `runtime/include/bpftime_shm.h` from C11 for SHM lifecycle, map, program,
 link and probe operations. Initialize `bpftime_map_attr` with designated
-fields and set `gpu_thread_count` to 1024 to match the C++ GPU default.
+fields and set `gpu_thread_count` to 1024 for the standard GPU configuration.
 Register external map callbacks in each process with `bpftime_register_map_ops`.
-The C++ compatibility header `bpftime_shm.hpp` also exposes backend hooks and
-raw buffer access for existing callers.
+The generated `bpftime_runtime_rs.h` declares backend hooks and raw buffer access.
 
 Paths below are relative to the repository root.
 
@@ -223,8 +222,8 @@ verification disabled, invalid non-null destinations can still fault the host
 
 CMake integrates the Rust static library and generated header. From the
 repository root, `make build` builds the project and `make unit-test-runtime`
-runs runtime tests in `runtime/unit-test/`. Attach and tail-call suites live
-with their components under `attach/`; fuzz harnesses live in `tools/fuzz/`.
+runs Rust tests in `runtime/src/tests/` and native integration tests in `syscall-server/test/`.
+Attach and tail-call suites live under `attach/`. Fuzz harnesses live in `tools/fuzz/`.
 Prefer upstream kernel BPF selftests for general BPF semantics, and focused
 local tests for SHM layout, dead-owner recovery, fork behavior and host safety.
 See [`usage.md`](../usage.md) for configuration and

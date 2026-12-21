@@ -1,11 +1,10 @@
 #include "bpftime_gpu_hooks.hpp"
 #include "bpf_map/nv_gpu_array_map.hpp"
 #include "base_attach_impl.hpp"
-#include "bpftime_helper_group.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
 #include "cuda_helper_abi.hpp"
 #include "catch2/catch_test_macros.hpp"
-#include <bpftime_prog.hpp>
-#include <bpftime_shm.hpp>
 #include <cuda.h>
 #include <chrono>
 #include <cstdlib>
@@ -115,8 +114,8 @@ TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
 	REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1) == 0);
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 	REQUIRE(cuInit(0) == CUDA_SUCCESS);
-	bpf_map_attr attr;
-	attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+	bpf_map_attr attr{ .gpu_thread_count = 1024 };
+	attr.type = (int)bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP;
 	attr.key_size = 4;
 	attr.value_size = 8;
 	attr.max_ents = 16;
@@ -161,8 +160,8 @@ TEST_CASE("Closing a GPU array map releases its device buffer")
 {
 	REQUIRE(cuInit(0) == CUDA_SUCCESS);
 	bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
-	bpf_map_attr attr;
-	attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+	bpf_map_attr attr{ .gpu_thread_count = 1024 };
+	attr.type = (int)bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP;
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = 1 << 20;
 	attr.max_ents = 256; // 256 MiB device buffer
@@ -197,8 +196,8 @@ TEST_CASE("GPU host arrays stay in shared state across reopen and slot reuse")
 	const auto baseline = objects();
 	REQUIRE(baseline > 0);
 	REQUIRE(baseline <= 2);
-	bpf_map_attr attr;
-	attr.type = int(bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP);
+	bpf_map_attr attr{ .gpu_thread_count = 1024 };
+	attr.type = int(bpftime::BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP);
 	attr.key_size = attr.value_size = sizeof(uint32_t);
 	attr.max_ents = UINT32_MAX;
 	REQUIRE(bpftime_maps_create(7, "too_large", attr) < 0);
@@ -211,8 +210,7 @@ TEST_CASE("GPU host arrays stay in shared state across reopen and slot reuse")
 		// threads becomes one in the constructed map.
 		if (i == 1) {
 			attr.type = int(
-				bpf_map_type::
-					BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP);
+				bpftime::BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP);
 			attr.gpu_thread_count = 0;
 		}
 		REQUIRE(bpftime_maps_create(7, "gpu_host", attr) == 7);
@@ -290,7 +288,7 @@ TEST_CASE("GPU duplicate keeps an imported view until final close")
 		REQUIRE(cuCtxSetCurrent(primary) == CUDA_SUCCESS);
 	} else {
 		bpf_map_attr attr{};
-		attr.type = (int)bpf_map_type::BPF_MAP_TYPE_GPU_ARRAY_MAP;
+		attr.type = (int)bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP;
 		attr.key_size = 4;
 		attr.value_size = 8;
 		attr.max_ents = 16;

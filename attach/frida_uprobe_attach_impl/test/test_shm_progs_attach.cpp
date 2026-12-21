@@ -3,20 +3,12 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
+#include "common_def.hpp"
 #include "bpftime_ufunc.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
 #include <cstdlib>
 #include "attach_ebpf_helper.hpp"
@@ -27,9 +19,7 @@
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <bpftime_prog.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <unit-test/common_def.hpp>
 using namespace bpftime;
 using namespace bpftime::attach;
 
@@ -137,7 +127,6 @@ static void handle_sub_process(const char *name)
 	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
 		  ATTACH_UREPLACE >(ctx.get())!=nullptr));
 	register_ufunc_for_print_and_add();
-	runtime_config config;
 	bpftime_config()->enable_ufunc_helper_group=true;
 	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr) == 0);
 
@@ -157,7 +146,7 @@ static void handle_sub_process(const char *name)
 
 __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 {
-	bpftime::runtime_config config;
+	auto config = bpftime::test_config();
 	spdlog::set_level(spdlog::level::debug);
 	SPDLOG_INFO("parent process start");
 	test_shm_name name("my_shm_attach_test");

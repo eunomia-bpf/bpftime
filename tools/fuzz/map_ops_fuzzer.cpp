@@ -15,11 +15,7 @@
  * tests, so the harness keeps building and running without a fuzzing
  * toolchain.
  */
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -68,9 +64,7 @@ class input_reader {
 	size_t pos = 0;
 };
 
-// linux/bpf.h declares a global enum bpf_map_type, so the bpftime one is
-// always qualified.
-using map_type = bpftime::bpf_map_type;
+using map_type = bpf_map_type;
 
 enum class key_kind { var_key, u32_key, no_key };
 
@@ -102,7 +96,7 @@ struct fuzz_env {
 	{
 		bpftime_rs_shm_remove(name.c_str());
 		setenv("BPFTIME_GLOBAL_SHM_NAME",name.c_str(),1);
-        bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+        bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
 	}
 	// Every input releases its map before returning, so only the segment
 	// itself is left. Nothing here logs: spdlog may already be torn down

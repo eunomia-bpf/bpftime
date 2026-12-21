@@ -1,8 +1,7 @@
-#include <bpftime_prog.hpp>
+#include "program.hpp"
 #include <bpftime_object.h>
 #include <memory>
 #include <catch2/catch_test_macros.hpp>
-#include <bpftime_helper_group.hpp>
 static inline std::shared_ptr<bpftime::bpftime_prog>
 object_program(bpftime::bpftime_object *obj, const char *name = nullptr)
 {
@@ -11,10 +10,10 @@ object_program(bpftime::bpftime_object *obj, const char *name = nullptr)
 	return std::make_shared<bpftime::bpftime_prog>(view.insns, view.count, view.name);
 }
 
-static inline auto first_program(const char *path, bpftime::runtime_config config)
+static inline auto first_program(const char *path, RuntimeConfig config)
 {
 	using namespace bpftime;
-	bpftime_set_runtime_config(std::move(config));
+	*bpftime_config() = config;
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(path), bpftime_object_close);
 	return object_program(obj.get());

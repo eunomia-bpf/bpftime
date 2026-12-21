@@ -15,4 +15,4 @@ add_dependencies(attach_impl_example_controller bpftime_llvm_vm)
 
 target_link_libraries(attach_impl_example_controller PRIVATE syscall_rs runtime bpftime_perf_event_attach_impl spdlog::spdlog bpftime-object bpftime_llvm_vm)
 
-target_include_directories(attach_impl_example_controller PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})
+target_include_directories(attach_impl_example_controller PRIVATE ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})

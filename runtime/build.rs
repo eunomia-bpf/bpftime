@@ -128,7 +128,7 @@ fn main() {
         let root = PathBuf::from(root);
         println!("cargo:rustc-cfg=map_fixtures");
         for (dir, archive) in [
-            ("runtime/unit-test", "libbpftime_map_replay.a"),
+            ("syscall-server/test", "libbpftime_map_replay.a"),
             (
                 "attach/kernel_user_map_impl",
                 "libbpftime_kernel_user_map_impl.a",

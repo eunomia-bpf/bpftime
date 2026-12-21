@@ -1,9 +1,9 @@
 #include <iostream>
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
 #include "spdlog/spdlog.h"
 
 int main() {
-    bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_OR_OPEN);
+    bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
     const char* jsonFileName = "example_shm.json";
     const char* importJsonName = "ebpf.json";
     SPDLOG_INFO("GLOBAL memory initialized ");

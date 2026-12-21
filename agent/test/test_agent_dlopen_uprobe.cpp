@@ -9,12 +9,9 @@
 	BPFTIME_HAVE_FRIDA_ATTACH
 #include "../bpftime_agent_ipc.h"
 #include "shm_allocation_test_paths.hpp"
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include "program.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
 #include <linux/bpf.h>
@@ -54,18 +51,15 @@ struct shm_fixture {
 	{
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
-		bpftime::runtime_config config;
-		config.set_vm_name(DEFAULT_VM_NAME);
-		bpftime::bpftime_set_runtime_config(
-			std::move(config));
+			shm_open_type::SHM_REMOVE_AND_CREATE);
+		*bpftime_config() = bpftime::test_config();
 	}
 	~shm_fixture()
 	{
 		bpftime_destroy_global_shm();
 		bpftime_remove_global_shm();
 		bpftime_initialize_global_shm(
-			bpftime::shm_open_type::SHM_NO_CREATE);
+			shm_open_type::SHM_NO_CREATE);
 		unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	}
 };
@@ -133,7 +127,7 @@ int create_array_map(int fd, const char *name)
 {
 	return bpftime_maps_create(
 		fd, name,
-		bpftime::bpf_map_attr{ .type = BPF_MAP_TYPE_ARRAY,
+		bpf_map_attr{ .type = BPF_MAP_TYPE_ARRAY,
 				       .key_size = sizeof(uint32_t),
 				       .value_size = sizeof(uint64_t),
 				       .max_ents = 1 });
@@ -512,8 +506,6 @@ TEST_CASE(
 
 	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
 	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE >(ctx.get())!=nullptr));
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
 	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr) == 0);
 
 	// "" names the main program; the link is pending until the next pass.

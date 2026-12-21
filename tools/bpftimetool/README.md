@@ -209,4 +209,4 @@ A: Ensure the JSON format matches the expected schema. Use `export` to see corre
 
 - [bpftime-aot](https://github.com/eunomia-bpf/bpftime/tree/master/tools/aot) - AOT compiler for eBPF programs
 - [bpftime documentation](https://github.com/eunomia-bpf/bpftime) - Main project documentation
-- [Shared memory architecture](https://github.com/eunomia-bpf/bpftime/blob/master/runtime/include/bpftime_shm.hpp) - Implementation details
+- [Shared memory architecture](https://github.com/eunomia-bpf/bpftime/blob/master/runtime/include/bpftime_shm.h) - Implementation details

@@ -14,6 +14,14 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-21: remove the C++ host lock facade under #1599**
+
+  > 禁止 cpp 存在，也禁止任何兼容
+  > 至少减少 10000 行
+
+  - Remove `runtime/include/robust_shm_mutex.hpp`. Native callers use the generated `bpftime_shm_lock_*` C ABI directly. This supersedes the C++ header path in #1274 and the RAII facade in #1589.
+  - The #1274 cross-process lock approval gate moves to `runtime/src/shm/lock.rs` (acquisition policy) and `runtime/src/sys/lock.rs` (primitives and owner recovery). Changes to either file require explicit maintainer approval before implementation or merge. Retry bounds, timeout and recovery behavior stay unchanged.
+
 - **2026-12-21: serialize map-in-map descriptor ownership in #1639**
 
   > same statically initialized blocking Linux futex mutex (`AtomicU32::new(0)` + `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`, reusing the helper in `syscall-server/src/`!)

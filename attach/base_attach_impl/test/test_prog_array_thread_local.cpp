@@ -3,20 +3,16 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpftime_shm.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
+#include "bpftime_shm.h"
+#include <ebpf-vm.h>
+#include <linux/bpf.h>
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linux/filter.h>
 
 #include <atomic>
 #include <cerrno>
 #include <thread>
-#include <unit-test/common_def.hpp>
 
 using namespace bpftime;
 
@@ -37,7 +33,7 @@ void create_target_prog(int fd)
 	REQUIRE(bpftime_progs_create(
 			fd, (const ebpf_inst *)insn,
 			sizeof(insn) / sizeof(insn[0]), "tls_target",
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER) >=
+			(int)bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER) >=
 		0);
 }
 } // namespace
@@ -48,11 +44,11 @@ TEST_CASE("prog array lookup keeps a per-thread result slot",
 	const test_shm_name shm_name("BPFTIME_PROG_ARRAY_TLS_TEST_SHM");
 	::shm_remove remover(shm_name);
 	bpftime_initialize_global_shm(
-		bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
+		shm_open_type::SHM_REMOVE_AND_CREATE);
 
 	REQUIRE(bpftime_maps_create(prog_array_fd, "prog_array_tls",
 				    bpf_map_attr{
-					    .type = (int)bpftime::bpf_map_type::
+					    .type = (int)bpf_map_type::
 						    BPF_MAP_TYPE_PROG_ARRAY,
 					    .key_size = 4,
 					    .value_size = 4,

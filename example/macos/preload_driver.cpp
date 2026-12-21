@@ -2,8 +2,8 @@
 // macOS DYLD_INSERT_LIBRARIES preload test: spawn the victim suspended, attach
 // an array-map uprobe in shared memory, resume it and verify the 100 hits.
 #include "ebpf_inst.h"
-#include "bpftime_config.hpp"
-#include "bpftime_shm.hpp"
+#include "bpftime_shm.h"
+#include <linux/bpf.h>
 #include <crt_externs.h>
 #include <cstdint>
 #include <dlfcn.h>
@@ -13,7 +13,6 @@
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
-using namespace bpftime;
 extern "C" uint64_t bpftime_macos_demo_compute(uint64_t, uint64_t);
 static constexpr uint32_t kCalls = 100;
 // Reaps a stranded child and removes the private segment; destroying the
@@ -44,12 +43,12 @@ int main(int argc, char **argv)
 		return fail("setenv failed");
 	bpftime_remove_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	runtime_config config{};
+	auto config = bpftime_rs_config_defaults("ubpf", "");
 	config.jit_enabled = false;
 	config.enable_kernel_helper_group = false;
-	bpftime_set_runtime_config(std::move(config));
+	*bpftime_config() = config;
 	bpf_map_attr attr{ .type = static_cast<uint32_t>(
-				  bpf_map_type::BPF_MAP_TYPE_ARRAY),
+				  BPF_MAP_TYPE_ARRAY),
 			   .key_size = sizeof(uint32_t),
 			   .value_size = sizeof(uint64_t), .max_ents = 1 };
 	const int map_fd = bpftime_maps_create(-1, "preload_counter", attr);
@@ -70,7 +69,7 @@ int main(int argc, char **argv)
 	};
 	const int prog_fd = bpftime_progs_create(
 		-1, insns, std::size(insns), "preload_on_entry",
-		static_cast<int>(bpf_prog_type::BPF_PROG_TYPE_KPROBE));
+		static_cast<int>(BPF_PROG_TYPE_KPROBE));
 	if (prog_fd < 0) return fail("prog creation failed");
 	// Resolve the linked target with dladdr, as example/macos/main.cpp does.
 	Dl_info info{};

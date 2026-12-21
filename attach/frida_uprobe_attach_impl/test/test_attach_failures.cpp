@@ -4,25 +4,10 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpf_attach_ctx.hpp"
+#include "bpftime_shm.h"
+#include "program.hpp"
 #include "ebpf_inst.h"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
 #include "common_def.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_shm.hpp"
-#include "robust_shm_mutex.hpp"
-#include "platform_utils.hpp"
-#include "bpftime_logger.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <string_view>
 
@@ -49,14 +34,7 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
     bpftime_perf_event_enable(1);
     bpf_link_create_args args{.prog_fd=0,.target_fd=1};
     REQUIRE(bpftime_link_create(2,&args)==2);
-    runtime_config config;
-	// bpftime_prog_load reads the VM name from the global runtime config,
-	// not from the config argument, so both have to name the VM.
-	config.set_vm_name(DEFAULT_VM_NAME);
-	runtime_config global_config;
-	global_config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::bpftime_set_runtime_config(
-		std::move(global_config));
+	*bpftime_config() = bpftime::test_config();
 
 	constexpr std::string_view aggregate_warning =
 		"bpftime: 2 handler(s) could not be instantiated: 1 (-2), 2 (-2)";
@@ -117,12 +95,7 @@ TEST_CASE("Failed program load leaves no instantiated program")
 	};
 	REQUIRE(bpftime_progs_create(0,code,2,"bad",0)==0);
 
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
-	runtime_config global_config;
-	global_config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::bpftime_set_runtime_config(
-		std::move(global_config));
+	*bpftime_config() = bpftime::test_config();
 
 	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
 	int failed = -1;

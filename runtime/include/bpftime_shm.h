@@ -9,16 +9,7 @@
 
 struct ebpf_inst;
 
-#ifdef __cplusplus
-#define BPFTIME_SHM_INIT(v) = v
-namespace bpftime
-{
-enum class bpf_map_type;
-enum class shm_open_type {
-#else
-#define BPFTIME_SHM_INIT(v)
 enum shm_open_type {
-#endif
 	SHM_REMOVE_AND_CREATE,
 	SHM_OPEN_ONLY,
 	SHM_NO_CREATE,
@@ -27,27 +18,23 @@ enum shm_open_type {
 };
 
 struct bpf_map_attr {
-	int type BPFTIME_SHM_INIT(0);
-	uint32_t key_size BPFTIME_SHM_INIT(0);
-	uint32_t value_size BPFTIME_SHM_INIT(0);
-	uint32_t max_ents BPFTIME_SHM_INIT(0);
-	uint64_t flags BPFTIME_SHM_INIT(0);
-	uint32_t ifindex BPFTIME_SHM_INIT(0);
-	uint32_t btf_vmlinux_value_type_id BPFTIME_SHM_INIT(0);
-	uint32_t btf_id BPFTIME_SHM_INIT(0);
-	uint32_t btf_key_type_id BPFTIME_SHM_INIT(0);
-	uint32_t btf_value_type_id BPFTIME_SHM_INIT(0);
-	uint64_t map_extra BPFTIME_SHM_INIT(0);
+	int type;
+	uint32_t key_size;
+	uint32_t value_size;
+	uint32_t max_ents;
+	uint64_t flags;
+	uint32_t ifindex;
+	uint32_t btf_vmlinux_value_type_id;
+	uint32_t btf_id;
+	uint32_t btf_key_type_id;
+	uint32_t btf_value_type_id;
+	uint64_t map_extra;
 
 	// additional fields for bpftime only
-	uint32_t kernel_bpf_map_id BPFTIME_SHM_INIT(0);
-	// Default maximum GPU "thread" count used when sizing GPU maps.
-	// A smaller default keeps shared memory usage reasonable; users can
-	// override via BPFTIME_MAP_GPU_THREAD_COUNT when needed.
-	uint64_t gpu_thread_count BPFTIME_SHM_INIT(1024);
+	uint32_t kernel_bpf_map_id;
+	// GPU callers supply 1024 threads unless overridden.
+	uint64_t gpu_thread_count;
 };
-
-#undef BPFTIME_SHM_INIT
 
 // Register process-local callbacks for external map types. The server
 // must enable external maps before dispatching operations to these callbacks.
@@ -62,24 +49,10 @@ struct bpftime_map_ops {
 				bool from_syscall);
 };
 
-#ifdef __cplusplus
-} // namespace bpftime
-using bpftime_map_attr = bpftime::bpf_map_attr;
-using bpftime_shm_open_type = bpftime::shm_open_type;
-using bpftime_map_type_id = bpftime::bpf_map_type;
-extern "C" {
-#else
 typedef struct bpf_map_attr bpftime_map_attr;
 typedef enum shm_open_type bpftime_shm_open_type;
 typedef int bpftime_map_type_id;
-#endif
-
-// On failure bpftime_global_shm_is_initialized() stays false.
-#ifdef __cplusplus
-constexpr uint32_t BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
-#else
 enum { BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41 };
-#endif
 
 /* struct used by BPF_LINK_CREATE command */
 struct bpf_link_create_args {
@@ -125,8 +98,18 @@ struct bpf_link_create_args {
 	};
 };
 
-// Creation calls accept a caller-supplied fd or -1 to allocate a new slot.
-// Link and duplication errors are negative codes, independent of host errno.
+#ifdef __cplusplus
+extern "C" {
+#endif
+// JSON import/load restore definitions, not map values or live queue state.
+// The caller must quiesce the registry (no concurrent readers or writers).
+// Occupied descriptors are rejected. On an operation error, the preexisting
+// registry is unchanged; this is not crash recovery. Returns 0 or -1 (errno).
+int bpftime_import_global_shm_from_json(const char *filename);
+// export the global shared memory to json file
+int bpftime_export_global_shm_to_json(const char *filename);
+// import a handler to global shared memory from json string
+int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 #ifdef __cplusplus
 }
 #endif

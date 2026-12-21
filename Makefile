@@ -43,7 +43,7 @@ build-unit-test-without-probe-check:
 unit-test-runtime:
 	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$$'
 	export BPFTIME_VM_NAME=llvm
-	./build/runtime/unit-test/bpftime_runtime_tests
+	./build/syscall-server/test/bpftime_runtime_tests
 	./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests
 	./build/attach/base_attach_impl/test/bpftime_tailcall_tests
 

@@ -9,5 +9,5 @@ pub(crate) mod ringbuf;
 pub(crate) mod stack_trace;
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "../../unit-test/maps.rs"]
+#[path = "../tests/maps.rs"]
 mod tests;

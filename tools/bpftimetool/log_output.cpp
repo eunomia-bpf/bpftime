@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "log_output.h"
+#include "log_output.hpp"
 
 extern "C" int bpftime_setup_cli_logging() noexcept
 {

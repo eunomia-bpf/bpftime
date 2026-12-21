@@ -18,6 +18,7 @@ test.gdb
 index.html*
 /dump*
 /test*
+!/runtime/src/tests/
 ### VisualStudioCode ###
 .vscode/settings.json
 .vscode/runtime.json
