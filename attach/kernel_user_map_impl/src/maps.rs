@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const EBUSY: i32 = 16;
 const ENOSPC: i32 = 28;
@@ -81,11 +81,11 @@ pub(super) unsafe extern "C" fn init(slot: i32, a: Attr, p: Ptr) {
     p.cast::<Map>().write(m);
 }
 
-// The runtime owns slot lifetimes. A negative id marks initialization;
-// contenders fail immediately. Zero encodes an empty descriptor slot.
+// The runtime owns slot lifetimes. Publish the kernel id and fd+1 together.
+// Zero means empty. BUSY guards mapping setup and retirement across map types.
+const BUSY: u64 = u64::MAX;
 struct Local {
-    id: AtomicI32,
-    fd: AtomicI32,
+    handle: AtomicU64,
     base: AtomicPtr<u8>,
     len: AtomicUsize,
     readonly: AtomicBool,
@@ -94,8 +94,7 @@ struct Local {
 }
 static LOCAL: [Local; SLOTS] = [const {
     Local {
-        id: AtomicI32::new(0),
-        fd: AtomicI32::new(0),
+        handle: AtomicU64::new(0),
         base: AtomicPtr::new(null_mut()),
         len: AtomicUsize::new(0),
         readonly: AtomicBool::new(false),
@@ -104,17 +103,25 @@ static LOCAL: [Local; SLOTS] = [const {
     }
 }; SLOTS];
 
+// Inspect a borrowed descriptor. The host may already own this number.
+fn fd_matches_map_id(fd: i32, id: i32) -> bool {
+    core::mem::ManuallyDrop::new(Fd(fd))
+        .info()
+        .is_some_and(|info| info.id == id)
+}
+
 impl Local {
-    fn clear(&self) {
+    fn clear(&self, handle: u64) {
         let base = self.base.swap(null_mut(), Relaxed);
         if !base.is_null() {
             unsafe {
                 munmap(base.cast(), self.len.load(Relaxed));
             }
         }
-        let fd = self.fd.swap(0, Relaxed);
-        if fd != 0 {
-            drop(Fd(fd - 1));
+
+        let fd = (handle as u32 - 1) as i32;
+        if fd_matches_map_id(fd, (handle >> 32) as i32) {
+            drop(Fd(fd));
         }
     }
     fn map_array(&self, m: &Map, fd: &Fd) {
@@ -138,41 +145,49 @@ impl Local {
             self.base.store(base.cast(), Relaxed);
         }
     }
-}
-
-// Hash and per-CPU accesses race to publish an fd, without waiting
-// for a mapping. Losing descriptors close on drop.
-static FDS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
-impl Map {
-    fn fd(&self) -> Result<i32, i32> {
-        let slot = FDS.get(self.slot as usize).ok_or(-ENOSPC)?;
-        let cached = slot.load(Acquire);
-        if cached != 0 {
-            return Ok(cached - 1);
-        }
-        let fd = Fd::open(self.id)?;
-        match slot.compare_exchange(0, fd.0 + 1, AcqRel, Acquire) {
-            Ok(_) => Ok(fd.take()),
-            Err(other) => Ok(other - 1),
-        }
-    }
-    fn local(&self) -> Result<&'static Local, i32> {
-        let l = LOCAL.get(self.slot as usize).ok_or(-ENOSPC)?;
-        let id = l.id.load(Acquire);
-        if id != 0 && id == self.id {
-            return Ok(l);
-        }
-        if id < 0 || l.id.compare_exchange(id, -1, AcqRel, Acquire).is_err() {
+    // A different process may have recycled the shared slot without
+    // running destroy here. Retire both the mapping and the descriptor.
+    #[inline(always)]
+    fn get_or_open(&self, id: i32, open: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
+        let key = (id as u32 as u64) << 32;
+        let cached = self.handle.load(Acquire);
+        if cached == BUSY {
             return Err(-EBUSY);
         }
-        if id != 0 {
-            l.clear();
+        // A warm hit needs only the published id and fd. Validate before close.
+        if cached != 0 && cached >> 32 == id as u32 as u64 {
+            return Ok((cached as u32 - 1) as i32);
         }
-        let fd = Fd::open(self.id).inspect_err(|_| l.id.store(0, Release))?;
-        l.map_array(self, &fd);
-        l.fd.store(fd.take() + 1, Relaxed);
-        l.id.store(self.id, Release);
-        Ok(l)
+        if self
+            .handle
+            .compare_exchange(cached, BUSY, AcqRel, Acquire)
+            .is_err()
+        {
+            return Err(-EBUSY);
+        }
+        if cached != 0 {
+            self.clear(cached);
+        }
+        let fd = open()
+            .inspect_err(|_| self.handle.store(0, Release))?
+            .take();
+        self.handle.store(key | (fd as u64 + 1), Release);
+        Ok(fd)
+    }
+}
+
+impl Map {
+    #[inline(always)]
+    fn local(&self) -> Result<(&'static Local, i32), i32> {
+        let l = LOCAL.get(self.slot as usize).ok_or(-ENOSPC)?;
+        let fd = l.get_or_open(self.id, || {
+            let fd = Fd::open(self.id)?;
+            if self.ty == ARRAY {
+                l.map_array(self, &fd);
+            }
+            Ok(fd)
+        })?;
+        Ok((l, fd))
     }
 }
 
@@ -181,15 +196,10 @@ pub(super) unsafe extern "C" fn destroy(ty: i32, p: Ptr) {
         return perf::destroy(&*p.cast());
     }
     let slot = (*p.cast::<Map>()).slot as usize;
-    if ty == ARRAY {
-        if let Some(l) = LOCAL.get(slot) {
-            l.clear();
-            l.id.store(0, Release);
-        }
-    } else if let Some(entry) = FDS.get(slot) {
-        let fd = entry.swap(0, AcqRel);
-        if fd != 0 {
-            drop(Fd(fd - 1));
+    if let Some(l) = LOCAL.get(slot) {
+        let handle = l.handle.swap(0, AcqRel);
+        if handle != 0 && handle != BUSY {
+            l.clear(handle);
         }
     }
 }
@@ -206,7 +216,7 @@ unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> 
         } else {
             m.size as usize
         };
-        return Ok(Target::Kernel(m.fd()?, bytes));
+        return Ok(Target::Kernel(m.local()?.1, bytes));
     }
     if k.is_null() {
         return Err(-EINVAL);
@@ -218,11 +228,11 @@ unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> 
         }
         (p.cast::<Map>().add(1).cast(), m.size, m.size as usize)
     } else {
-        let l = m.local()?;
+        let (l, fd) = m.local()?;
         let base = l.base.load(Relaxed);
         let size = l.size.load(Relaxed);
         if base.is_null() {
-            return Ok(Target::Kernel(l.fd.load(Relaxed) - 1, size as usize));
+            return Ok(Target::Kernel(fd, size as usize));
         }
         if i >= l.count.load(Relaxed) {
             return Err(-ENOENT);
@@ -293,8 +303,8 @@ pub(super) unsafe extern "C" fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i
         PERF => (*p.cast::<perf::Perf>()).count,
         ARRAY => (*p.cast::<Map>()).count,
         _ => {
-            return match (*p.cast::<Map>()).fd() {
-                Ok(fd) => bpf_map_get_next_key(fd, k, out),
+            return match (*p.cast::<Map>()).local() {
+                Ok((_, fd)) => bpf_map_get_next_key(fd, k, out),
                 Err(e) => e,
             }
         }
@@ -336,4 +346,121 @@ fn dense_walk_restarts_only_for_array_keys_out_of_range() {
     }
     assert_eq!(next_index(ARRAY, 3, Some(u32::MAX)), Ok(0));
     assert_eq!(next_index(PERF, 3, Some(u32::MAX)), Err(-EINVAL));
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd, IntoRawFd},
+        thread,
+    };
+
+    std::thread_local! {
+        static INFO_FD: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
+    }
+
+    // Keep tests independent of a system libbpf installation.
+    fn bpf(cmd: i32, attr: [u64; 2]) -> i32 {
+        extern "C" {
+            fn syscall(number: i64, ...) -> i64;
+        }
+        let nr = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => 321,
+            ("linux", "aarch64" | "riscv64") => 280,
+            _ => return -38, // ENOSYS
+        };
+        let rc = unsafe { syscall(nr, cmd, attr.as_ptr(), size_of::<[u64; 2]>()) };
+        if rc < 0 {
+            return -std::io::Error::last_os_error().raw_os_error().unwrap();
+        }
+        rc as i32
+    }
+
+    // Only the stand-in descriptors need synthetic metadata.
+    #[export_name = "bpf_obj_get_info_by_fd"]
+    unsafe extern "C" fn map_info(fd: i32, info: *mut Info, _: *mut u32) -> i32 {
+        INFO_FD.set(Some(fd));
+        let Ok(path) = std::fs::read_link(std::format!("/proc/self/fd/{fd}")) else {
+            return -1;
+        };
+        (*info).id = match path.to_str() {
+            Some("/dev/null") => 41,
+            Some("/dev/zero") => 42,
+            Some("/dev/full") => 43,
+            _ => {
+                // BPF_OBJ_GET_INFO_BY_FD
+                let len = size_of::<Info>() as u64;
+                return bpf(15, [fd as u64 | (len << 32), info as u64]);
+            }
+        };
+        0
+    }
+
+    fn open(path: &str) -> Result<Fd, i32> {
+        Ok(Fd(File::open(path).unwrap().into_raw_fd()))
+    }
+
+    #[test]
+    fn warm_hit_skips_info_and_recycling_closes_the_old_fd() {
+        // BPF_MAP_CREATE: one array element, four-byte key and eight-byte value.
+        let map = match Fd::new(bpf(0, [2 | (4 << 32), 8 | (1 << 32)])) {
+            Ok(fd) => fd,
+            Err(-1 | -13 | -38) => open("/dev/zero").unwrap(), // EPERM, EACCES, ENOSYS
+            Err(e) => panic!("map creation failed: {e}"),
+        };
+        let id = map.info().unwrap().id;
+        let slot = &LOCAL[7];
+        let old = slot.get_or_open(id, || Ok(map)).unwrap();
+        let path = std::format!("/proc/self/fd/{old}");
+        let before = std::fs::read_link(&path).unwrap();
+        assert_eq!(INFO_FD.take(), Some(old));
+        assert_eq!(slot.get_or_open(id, || Err(-EBUSY)), Ok(old));
+        assert_eq!(INFO_FD.take(), None);
+        let next = id.wrapping_add(1);
+        assert_eq!(slot.get_or_open(next, || Err(-ENOENT)), Err(-ENOENT));
+        assert_eq!(INFO_FD.take(), Some(old));
+        assert_ne!(std::fs::read_link(path).ok(), Some(before));
+        assert_eq!(slot.handle.load(Acquire), 0);
+    }
+
+    #[test]
+    fn recycled_slot_leaves_reused_host_pipe_open() {
+        extern "C" {
+            fn dup2(old: i32, new: i32) -> i32;
+        }
+        let slot = &LOCAL[8];
+        let fd = slot.get_or_open(41, || open("/dev/null")).unwrap();
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        // Atomically close the cached fd and reuse its exact number.
+        assert_eq!(unsafe { dup2(writer.as_raw_fd(), fd) }, fd);
+        drop(writer);
+        let mut host = unsafe { File::from_raw_fd(fd) };
+        let new = slot.get_or_open(43, || open("/dev/full")).unwrap();
+        assert_eq!(INFO_FD.take(), Some(fd));
+        assert_ne!(new, fd);
+        host.write_all(b"x").unwrap();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        slot.clear(slot.handle.swap(0, AcqRel));
+    }
+
+    #[test]
+    fn concurrent_first_use_fails_open_until_publication() {
+        let slot = &LOCAL[9];
+        let published = slot
+            .get_or_open(41, || {
+                assert_eq!(slot.handle.load(Acquire), BUSY);
+                let reader = thread::spawn(|| LOCAL[9].get_or_open(41, || Err(-ENOENT)));
+                assert_eq!(reader.join().unwrap(), Err(-EBUSY));
+                open("/dev/null")
+            })
+            .unwrap();
+        assert_eq!(slot.get_or_open(41, || Err(-ENOENT)), Ok(published));
+        slot.clear(slot.handle.swap(0, AcqRel));
+    }
 }

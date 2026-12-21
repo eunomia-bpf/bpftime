@@ -17,6 +17,7 @@
 #endif
 #include <cstdint>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
+#include "bpftime_gpu_hooks.hpp"
 #include "cuda.h"
 #endif
 #include "spdlog/fmt/fmt.h"

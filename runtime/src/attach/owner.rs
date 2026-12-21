@@ -3,6 +3,14 @@
 use super::*;
 use core::sync::atomic::AtomicBool;
 use sys::{EBUSY, ENOENT, ENOMEM, ENOTSUP};
+storage::weak_gpu! {
+    bpftime_gpu_is_nv_backend(Ptr) -> bool = false;
+    bpftime_gpu_create_attach_state() -> Ptr = null_mut();
+    bpftime_gpu_start_watcher(Ptr) -> () = ();
+    bpftime_gpu_stop_watcher(Ptr) -> () = ();
+    bpftime_gpu_destroy_attach_state(Ptr) -> () = ();
+    bpftime_gpu_instantiate_link(Ptr, Ptr, Ptr, *const u8, usize, Name, i32, *mut i32) -> i32 = -ENOTSUP as i32;
+}
 type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 type Register = unsafe extern "C" fn(Ptr, u32, Name, Ptr) -> i32;
 #[repr(C)]
@@ -28,6 +36,7 @@ struct Context {
     len: usize,
     busy: AtomicBool,
     epoch: u64,
+    gpu: Ptr,
     slots: *mut Slot,
     n: usize,
 }
@@ -270,6 +279,9 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     copy_nonoverlapping(h.data(), (*p).data, h.len);
     let cfg = &*bpftime_config();
     let vm = cfg.vm_name.as_ptr();
+    // The shared handler carries the program name, not the process-local
+    // backend. Set the capability before prog_init checks the cuda__ prefix.
+    (*p).cuda = backend(c, 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
     bpftime_rs_prog_init(p, vm);
     (*p).fd = fd;
     if let Some(c) = c.as_ref() {
@@ -304,6 +316,33 @@ unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     l.active.fetch_sub(1, AcqRel);
     rc
 }
+unsafe fn arm_cuda(c: *mut Context, b: &Backend, event: Ptr, p: &ProgState, ty: i32) -> i32 {
+    if (*c).gpu.is_null() {
+        let state = bpftime_gpu_create_attach_state();
+        if state.is_null() {
+            return -ENOMEM as i32;
+        }
+        (*c).gpu = state;
+        bpftime_gpu_start_watcher(state);
+    }
+    let mut id = -1;
+    let rc = bpftime_gpu_instantiate_link(
+        (*c).gpu,
+        event,
+        b.object,
+        p.data,
+        p.count,
+        p.name,
+        ty,
+        &mut id,
+    );
+    if rc < 0 {
+        rc
+    } else {
+        id
+    }
+}
+
 unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     let err = -ENOENT as i32;
     let h = get(fd, 0).ok_or(err)?;
@@ -360,8 +399,15 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             instantiate(c, h.ty, late)?;
             instantiate(c, h.id, late)?;
             let p = bpftime_program(c.cast(), h.ty);
+            if p.is_null() {
+                return Err(err);
+            }
             let event = &*(*c).slots.add(h.id as usize);
             let b = event.backend.as_ref().ok_or(err)?;
+            let cuda = matches!(e.ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
+            if cuda != (*p).cuda {
+                return Err(-EINVAL as i32);
+            }
             if b.ops.signal {
                 let rc = bpftime_rs_load(p, true, null_mut());
                 if rc < 0 {
@@ -379,7 +425,11 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
                 cookie: h.has_cookie.then_some(h.value),
                 active: AtomicU32::new(0),
             });
-            let rc = b.ops.arm.ok_or(err)?(b.object, run, l.cast(), event.event, e.ty);
+            let rc = if cuda {
+                arm_cuda(c, b, event.event, &*p, e.ty)
+            } else {
+                b.ops.arm.ok_or(err)?(b.object, run, l.cast(), event.event, e.ty)
+            };
             if rc < 0 {
                 unmap(l, size_of::<Link>());
                 return Err(rc);
@@ -425,6 +475,12 @@ unsafe fn reset(c: *mut Context, close: bool, only_links: bool) -> i32 {
                 f(b.object)
             }
         }
+    }
+    // Detach drains patched kernels before releasing their mailbox.
+    if !(*c).gpu.is_null() {
+        bpftime_gpu_stop_watcher((*c).gpu);
+        bpftime_gpu_destroy_attach_state((*c).gpu);
+        (*c).gpu = null_mut();
     }
     for i in 0..(*c).n {
         let s = &mut *(*c).slots.add(i);

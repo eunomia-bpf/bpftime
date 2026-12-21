@@ -2716,6 +2716,7 @@ unsafe fn detach_global_shm() -> bool {
         return false;
     }
     if session::INITIALIZED.swap(false, AcqRel) {
+        storage::gpu_before_unmap();
         segment::close_session();
     }
     true
@@ -3380,13 +3381,11 @@ pub unsafe extern "C" fn bpftime_rs_reset_identity() {
 }
 
 static KERNEL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static GPU: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ATTACH: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 #[no_mangle]
 pub extern "C" fn bpftime_set_hooks(kind: i32, hooks: Ptr) {
     match kind {
         1 => &KERNEL,
-        2 => &GPU,
         3 => &ATTACH,
         _ => return,
     }
@@ -3467,6 +3466,14 @@ pub unsafe extern "C" fn bpftime_tls_state() -> *mut HelperTls {
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_capacity() -> usize {
     segment::table().len()
+}
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_state_mapping(size: *mut usize) -> Ptr {
+    let (Some(h), Some(size)) = (segment::header(), size.as_mut()) else {
+        return null_mut();
+    };
+    *size = h.size;
+    segment::base().cast()
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_in_shm(p: Ptr) -> bool {

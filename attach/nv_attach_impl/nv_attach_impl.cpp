@@ -147,9 +147,10 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 	}
 	const auto *data =
 		dynamic_cast<const nv_attach_private_data *>(&private_data);
-	if (data == nullptr) {
+	if (data == nullptr || !data->comm_shared_mem ||
+	    data->instructions.empty()) {
 		SPDLOG_ERROR(
-			"nv_attach_impl expected nv_attach_private_data");
+			"Incomplete CUDA attach data");
 		return -EINVAL;
 	}
 
@@ -205,12 +206,6 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 			reset_late_bootstrap_state_for_next_attach();
 		}
 		this->map_basic_info = data->map_basic_info;
-		if (data->comm_shared_mem == 0) {
-			SPDLOG_ERROR(
-				"comm_shared_mem is null when creating CUDA attach for {}",
-				func_name);
-			return -EINVAL;
-		}
 		if (this->shared_mem_ptr != data->comm_shared_mem) {
 			this->shared_mem_ptr = data->comm_shared_mem;
 			SPDLOG_INFO("Cached shared_mem_ptr at {:x}",

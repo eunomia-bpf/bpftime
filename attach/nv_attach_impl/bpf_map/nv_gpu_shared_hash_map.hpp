@@ -22,41 +22,46 @@ class nv_gpu_shared_hash_map_impl {
 	size_t _count; // Current number of elements
 
 	// Host-side buffer for all of keys
-	bytes_vec key_buffer;
+	size_t key_buffer_offset;
+	uint8_t *key_buffer()
+	{
+		return reinterpret_cast<uint8_t *>(this) + key_buffer_offset;
+	}
 
 	inline size_t get_elem_offset(size_t index) const
 	{
 		return index * (4 + _key_size);
 	}
 
-	inline bool is_empty(size_t index) const
+	// The four-byte occupancy field can be unaligned for odd key sizes.
+	inline bool is_empty(size_t index)
 	{
-		return *(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(
-			       index)] == 0;
+		return key_buffer()[get_elem_offset(index)] == 0;
 	}
 
 	inline void set_empty(size_t index)
 	{
-		*(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(index)] = 0;
+		key_buffer()[get_elem_offset(index)] = 0;
 	}
 
 	inline void set_filled(size_t index)
 	{
-		*(uint32_t *)(uintptr_t)&key_buffer[get_elem_offset(index)] = 1;
+		key_buffer()[get_elem_offset(index)] = 1;
 	}
 
 	inline void *get_key(size_t index)
 	{
-		return &key_buffer[get_elem_offset(index) + 4];
+		return key_buffer() + get_elem_offset(index) + 4;
 	}
 
 	inline size_t get_index_of_key(const void *key)
 	{
-		if (key == nullptr || key < &key_buffer[0] ||
-		    key >= key_buffer.data() + key_buffer.size()) {
+		auto *keys = key_buffer();
+		if (key == nullptr || key < keys ||
+		    key >= keys + get_elem_offset(_num_buckets))
 			return -1;
-		}
-		return (((uint8_t *)key) - &key_buffer[0]) / (4 + _key_size);
+		return (static_cast<const uint8_t *>(key) - keys) /
+		       (4 + _key_size);
 	}
 
 	void *key_lookup(const void *key);
@@ -65,7 +70,7 @@ class nv_gpu_shared_hash_map_impl {
 	// Delegated to bpf_map_handler::map_lock like all container maps.
 	const static bool should_lock = true;
 
-	nv_gpu_shared_hash_map_impl(bpftime::managed_shared_memory &memory,
+	nv_gpu_shared_hash_map_impl(uint8_t *buf, uint32_t slot,
 				    uint64_t max_entries, uint64_t key_size,
 				    uint64_t value_size);
 
@@ -84,6 +89,10 @@ class nv_gpu_shared_hash_map_impl {
 	uint64_t get_max_thread_count() const
 	{
 		return 1;
+	}
+	void release_local_view() const
+	{
+		array_map.release_local_view();
 	}
 	~nv_gpu_shared_hash_map_impl();
 

@@ -6,6 +6,7 @@
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
+#include <atomic>
 #include <cstdint>
 
 namespace bpftime
@@ -28,12 +29,8 @@ enum class nv_gpu_array_mode {
 class nv_gpu_device_array_map_impl {
 	// char BUF[MAX_ENTRIES][THREAD_COUNT][VALUE_SIZE]
 	CUipcMemHandle gpu_mem_handle;
-	CUdeviceptr server_gpu_shared_mem;
-	// Shared mode only: the context owning the buffer on the server side
-	// and the context/private stream used by an agent.
-	CUcontext owner_cuda_context;
-	CUcontext agent_cuda_context;
-	CUstream agent_stream;
+	std::atomic<bool> retired{ false };
+	uint32_t slot;
 	uint64_t max_entries;
 	uint64_t thread_count;
 	uint64_t entry_size; // thread_count * value_size
@@ -41,11 +38,15 @@ class nv_gpu_device_array_map_impl {
 	uint64_t cache_token = local_gpu_devptr_cache::next_token();
 
 	// Host-side staging buffer for one entry
-	bytes_vec value_buffer;
+	size_t value_buffer_offset;
+	uint8_t *value_buffer()
+	{
+		return reinterpret_cast<uint8_t *>(this) + value_buffer_offset;
+	}
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_device_array_map_impl(bpftime::managed_shared_memory &memory,
+	nv_gpu_device_array_map_impl(uint8_t *buf, uint32_t slot,
 				     uint64_t value_size, uint64_t max_entries,
 				     nv_gpu_array_mode mode,
 				     uint64_t thread_count = 1);
@@ -66,6 +67,12 @@ class nv_gpu_device_array_map_impl {
 	{
 		return thread_count;
 	}
+	void retire()
+	{
+		retired.store(true, std::memory_order_release);
+	}
+	void release_local_view() const;
+	static void release_all_local_views();
 	~nv_gpu_device_array_map_impl();
 
 	CUdeviceptr try_initialize_for_agent_and_get_mapped_address();
@@ -77,7 +84,11 @@ class nv_gpu_device_array_map_impl {
 // 1), for platforms without CUDA IPC.
 class nv_gpu_host_array_map_impl {
 	// Layout: char BUF[MAX_ENTRIES][THREAD_COUNT][VALUE_SIZE]
-	bytes_vec data_buffer;
+	size_t data_buffer_offset;
+	uint8_t *data_buffer()
+	{
+		return reinterpret_cast<uint8_t *>(this) + data_buffer_offset;
+	}
 
 	uint64_t max_entries;
 	uint64_t thread_count;
@@ -86,8 +97,8 @@ class nv_gpu_host_array_map_impl {
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_host_array_map_impl(bpftime::managed_shared_memory &memory,
-				   uint64_t value_size, uint64_t max_entries,
+	nv_gpu_host_array_map_impl(uint8_t *buf, uint64_t value_size,
+				   uint64_t max_entries,
 				   uint64_t thread_count = 1);
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);

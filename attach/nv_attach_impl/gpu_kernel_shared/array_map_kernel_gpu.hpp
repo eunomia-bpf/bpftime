@@ -13,24 +13,26 @@ namespace bpftime
 
 // implementation of array map
 class array_map_kernel_gpu_impl {
-	bytes_vec value_data;
+	size_t value_data_offset;
+	uint8_t *value_data()
+	{
+		return reinterpret_cast<uint8_t *>(this) + value_data_offset;
+	}
 	uint32_t _value_size;
 	uint32_t _max_entries;
-	int map_fd = -1;
-	int kernel_map_id = -1;
+	uint32_t slot;
+	uint32_t kernel_map_id;
 	bool has_kernel_map = false;
 	uint64_t cache_token = local_gpu_devptr_cache::next_token();
-
-	void *mmap_ptr;
 
 	int init_map_fd();
 
     public:
 	const static bool should_lock = false;
-	array_map_kernel_gpu_impl(bpftime::managed_shared_memory &memory,
-				  int km_id, uint32_t value_size,
-				  uint32_t max_entries);
+	array_map_kernel_gpu_impl(uint8_t *buf, uint32_t slot, uint32_t km_id,
+				  uint32_t value_size, uint32_t max_entries);
 	~array_map_kernel_gpu_impl();
+	void release_local_view() const;
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);
 
