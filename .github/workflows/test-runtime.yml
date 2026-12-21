@@ -184,7 +184,17 @@ jobs:
       - name: Check Rust workspace
         run: |
           cargo fmt --all -- --check
+          if [ "${{ matrix.container }}" != openeuler-2403sp2 ]; then
+            rustup component add llvm-tools-preview
+            mkdir -p build/profraw
+            export LLVM_PROFILE_FILE="$PWD/build/profraw/%b-%p-%m.profraw"
+            echo "LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE" >> "$GITHUB_ENV"
+            export RUSTFLAGS="$RUSTFLAGS -C instrument-coverage"
+            export CARGO_PROFILE_TEST_CODEGEN_UNITS=1
+          fi
           cargo test --workspace --locked --offline
+      - name: Lint Rust workspace
+        run: |
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo clippy --workspace --release --locked --offline -- -D warnings
 
@@ -335,40 +345,6 @@ jobs:
           tail -n 200 "$LOG"
           grep -q "malloc calls: " "$LOG"
 
-
-
-      - name: Generate runtime coverage (Ubuntu)
-        if: "matrix.container == 'ubuntu-2204'"
-        run: |
-          GCOV_BIN=$(command -v gcov-12 || command -v gcov-11 || command -v gcov || echo gcov)
-          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
-            lcov --capture --directory . --output-file coverage-runtime.info --gcov-tool "$GCOV_BIN"
-            lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
-            lcov --list coverage-runtime.info
-          else
-            rm -f coverage-runtime.info
-            echo "No .gcda files found; skipping lcov"
-          fi
-      - name: Generate runtime coverage (Fedora)
-        if: "matrix.container == 'fedora-39'"
-        run: |
-          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
-            lcov --capture --directory . --output-file coverage-runtime.info
-            lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
-            lcov --list coverage-runtime.info
-          else
-            rm -f coverage-runtime.info
-            echo "No .gcda files found; skipping lcov"
-          fi
-      - name: Upload runtime coverage
-        uses: actions/upload-artifact@v4
-        with:
-          if-no-files-found: ignore
-          name: coverage-runtime-${{matrix.container}}
-          include-hidden-files: false
-          path: |
-            ./coverage-runtime.info
-
       - name: Test runtime environment options (Ubuntu)
         if: matrix.container == 'ubuntu-2204'
         env:
@@ -390,15 +366,20 @@ jobs:
           LD_PRELOAD="$SERVER" \
             "$HELPER"
 
-      - uses: codecov/codecov-action@v4
-        # Only the Ubuntu and Fedora legs generate coverage-runtime.info
-        # (TEST_LCOV=ON plus an lcov capture step); the openEuler leg builds
-        # with TEST_LCOV=OFF and produces no report, so skip the upload
-        # there instead of failing the push run with a missing-report error.
-        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master' && hashFiles('./coverage-runtime.info') != ''
+      - name: Generate coverage
+        if: matrix.container != 'openeuler-2403sp2'
+        run: bash cmake/coverage.sh build target/debug
+      - uses: actions/upload-artifact@v4
+        if: matrix.container != 'openeuler-2403sp2'
         with:
-          fail_ci_if_error: true # optional (default = false)
-          files: ./coverage-runtime.info
+          name: coverage-runtime-${{matrix.container}}
+          path: lcov.info
+      - uses: codecov/codecov-action@v4
+        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.container != 'openeuler-2403sp2'
+        with:
+          fail_ci_if_error: true
+          disable_search: true
+          files: ./lcov.info
           flags: runtime tests
           token: ${{ secrets.CODECOV_TOKEN }} # required
           verbose: true # optional (default = false)

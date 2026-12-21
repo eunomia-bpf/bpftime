@@ -217,9 +217,10 @@ jobs:
               fi
             fi
           done
-      - name: Package gcno files
+      - name: Package coverage inputs
         run: |
-          find . -type f -name "*.gcno" | tar --create --gzip --file=gcno_files.tar.gz --files-from=-
+          rustc --version | cut -d' ' -f2 > build/rust-version
+          find . -type f -name "*.gcno" | tar --create --gzip --file=gcno_files.tar.gz build/rust-version --files-from=-
           ls -la
           pwd
           tree .
@@ -277,9 +278,9 @@ jobs:
       - name: Install example dependencies
         run: |
           if [ "${{matrix.container.name}}" = "ubuntu" ]; then
-            apt-get update -y && apt-get install -y curl libssl-dev
+            apt-get update -y && apt-get install -y curl libssl-dev gpg lcov
           else
-            dnf install -y curl openssl openssl-devel which
+            dnf install -y curl openssl openssl-devel which lcov
           fi
       - uses: actions/checkout@v4
       - name: Initialize required submodules
@@ -308,9 +309,19 @@ jobs:
         with:
           name: gcno-files-${{matrix.enable_jit && 'jit' || 'no-jit'}}-${{matrix.container.name}}
           path: .
-      - name: Extract gcno files
+      - name: Extract coverage inputs
+        id: coverage
         run: |
           tar -zxf gcno_files.tar.gz
+          echo "version=$(cat build/rust-version)" >> "$GITHUB_OUTPUT"
+          mkdir -p build/profraw
+          echo "LLVM_PROFILE_FILE=$PWD/build/profraw/%b-%p-%m.profraw" >> "$GITHUB_ENV"
+          # Avoid changing the environment during preloaded shell startup.
+          echo "__LLVM_PROFILE_RT_INIT_ONCE=1" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.coverage.outputs.version }}
+          components: llvm-tools-preview
       - name: Set permissions
         run: |
           chmod +x ~/.bpftime/*
@@ -328,44 +339,18 @@ jobs:
         env:
           PRIVILEGED: ${{ matrix.privilege_options.enable }}
         run: python3 .github/script/run_examples.py
-      - name: Generate example coverage (Ubuntu)
-        if: "matrix.container.image == 'ubuntu-2204'"
-        run: |
-          apt-get update -y && apt-get install -y gpg lcov
-          if [ -n "$(find . .github /github/home/.bpftime -name '*.gcda' -print -quit 2>/dev/null)" ]; then
-            lcov --ignore-errors gcov,source --capture --directory . --directory .github --directory /github/home/.bpftime --output-file coverage-example.info --gcov-tool $(which gcov-12)
-            lcov --ignore-errors gcov --remove coverage-example.info '/usr/*' --output-file coverage-example.info
-            lcov --ignore-errors gcov --list coverage-example.info
-          else
-            rm -f coverage-example.info
-            echo "No .gcda files found; skipping lcov"
-          fi
-      - name: Generate example coverage (Fedora)
-        if: "matrix.container.image == 'fedora-39'"
-        run: |
-          dnf install -y lcov
-          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
-            lcov --ignore-errors gcov,source --capture --directory . --output-file coverage-example.info
-            lcov --ignore-errors gcov --remove coverage-example.info '/usr/*' --output-file coverage-example.info
-            lcov --ignore-errors gcov --list coverage-example.info
-          else
-            rm -f coverage-example.info
-            echo "No .gcda files found; skipping lcov"
-          fi
-      - name: Upload example coverage
-        uses: actions/upload-artifact@v4
+      - name: Generate coverage
+        run: bash cmake/coverage.sh build "$HOME/.bpftime"
+      - uses: actions/upload-artifact@v4
         with:
-          if-no-files-found: ignore
           name: coverage-example-${{matrix.container.name}}-${{matrix.enable_jit}}-all-${{matrix.privilege_options.enable}}
-          include-hidden-files: false
-          path: |
-            ./coverage-example.info
+          path: lcov.info
       - uses: codecov/codecov-action@v4
-        # Only upload when this workflow was run on the main repository
-        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master' && hashFiles('./coverage-example.info') != ''
+        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
-          fail_ci_if_error: true # optional (default = false)
-          files: ./coverage-example.info
+          fail_ci_if_error: true
+          disable_search: true
+          files: ./lcov.info
           flags: coverage-example-${{matrix.container.name}}-${{matrix.enable_jit}}-all-${{matrix.privilege_options.enable}}
           token: ${{ secrets.CODECOV_TOKEN }} # required
           verbose: true # optional (default = false)

@@ -12,6 +12,18 @@ if(CMAKE_CROSSCOMPILING)
   endif()
 endif()
 set(cargo_options --manifest-path ${rust_root}/Cargo.toml --locked --offline ${rust_target})
+if(TEST_LCOV)
+  # Keep unused VM entry points out of the standalone runtime test link.
+  list(PREPEND CARGO_EXECUTABLE ${CMAKE_COMMAND} -E env
+       "RUSTFLAGS=$ENV{RUSTFLAGS} -C instrument-coverage" CARGO_PROFILE_TEST_CODEGEN_UNITS=1)
+  # Native final links need the same profile runtime as the Rust test binaries.
+  execute_process(COMMAND rustc --print target-libdir ${rust_target}
+                  OUTPUT_VARIABLE rust_libdir OUTPUT_STRIP_TRAILING_WHITESPACE)
+  file(GLOB profiler "${rust_libdir}/libprofiler_builtins-*.rlib")
+  set(rust_profile -Wl,-u,__llvm_profile_runtime ${profiler})
+  # Preserve the profile filename when localizing Rust archive symbols.
+  list(APPEND CMAKE_OBJCOPY --keep-global-symbol=__llvm_profile_filename)
+endif()
 set(cargo_build ${CARGO_EXECUTABLE} build ${cargo_options} --release -p)
 
 # Pull only the backend entry point and its dependencies from the static archive.

@@ -80,7 +80,7 @@ target_link_options(bpftime-syscall-server PRIVATE
   -Wl,-u,bpftime_syscall_server__dispatch_raw_syscall -Wl,-z,defs
   -Wl,--wrap=isatty -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
 target_link_libraries(bpftime-syscall-server PRIVATE syscall_preload_rs
-  $<TARGET_FILE:bpftime_perf_event_attach_impl> ${runtime_archive}
+  $<TARGET_FILE:bpftime_perf_event_attach_impl> ${runtime_archive} ${rust_profile}
   $<TARGET_FILE:bpftime_vm> atomic pthread m dl rt)
 if(BPFTIME_ENABLE_CUDA_ATTACH OR BPFTIME_ENABLE_ROCM_ATTACH)
   target_link_libraries(bpftime-syscall-server PRIVATE runtime)
