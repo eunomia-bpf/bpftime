@@ -189,8 +189,7 @@ size_t last_value_buffer_size = 0;
 
 } // namespace
 
-size_t bpftime_map_ops_fuzzer_last_value_buffer_size();
-size_t bpftime_map_ops_fuzzer_last_value_buffer_size()
+extern "C" size_t bpftime_map_ops_fuzzer_last_value_buffer_size()
 {
 	return last_value_buffer_size;
 }
