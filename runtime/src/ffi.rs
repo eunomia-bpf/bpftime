@@ -2651,19 +2651,16 @@ mod synthetic_tests {
                 base
             };
             let base = check();
-            let other = std::thread::scope(|s| {
+            std::thread::scope(|s| {
                 s.spawn(|| {
                     let mut byte = 0u8;
                     assert_eq!(
                         bpftime_probe_read(&raw mut byte as usize, 1, TASK, 0, 0),
                         -EFAULT
                     );
-                    check()
-                })
-                .join()
-                .unwrap()
+                    assert_ne!(base, check());
+                });
             });
-            assert_ne!(base, other);
             assert_eq!(bpftime_get_current_task(0, 0, 0, 0, 0) as usize, base);
             let mut buf = [0xab_u8; 8];
             let dst = buf.as_mut_ptr() as usize;

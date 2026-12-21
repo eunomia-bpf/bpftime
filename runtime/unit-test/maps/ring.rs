@@ -25,11 +25,7 @@ impl Reservation {
         let producer = bpftime_get_ringbuf_producer_page(FD);
         assert!(!producer.is_null());
         let base = producer.add(page);
-        let offset = data
-            .addr()
-            .get()
-            .checked_sub(base.addr())
-            .unwrap_or_default();
+        let offset = data.addr().get().saturating_sub(base.addr());
         assert!(offset >= HEADER && offset.is_multiple_of(8));
         assert!(offset <= page && len <= page - offset);
         assert_eq!(read::<i32>(base.add(offset - size_of::<i32>())), FD);

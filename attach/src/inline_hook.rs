@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use super::{cstr, linux::symbol, maps, Addr, Str};
+use super::{cstr, linux::symbol, maps, suppressed, Addr, Override, Str};
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use core::mem::size_of_val;
@@ -38,32 +38,8 @@ struct Options {
     flags: u64,
 }
 
-type Run = unsafe extern "C" fn(Addr, Addr, usize, *mut u64) -> i32;
-type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-type Register = unsafe extern "C" fn(Addr, u32, Str, Helper) -> i32;
-
-// runtime/include/bpftime_attach_ops.h
-#[repr(C)]
-struct Ops {
-    attach: unsafe extern "C" fn(Addr, Run, Addr, Addr, i32) -> i32,
-    detach: unsafe extern "C" fn(Addr, i32) -> i32,
-    parse: unsafe extern "C" fn(Addr, Str, *mut Addr) -> i32,
-    free: extern "C" fn(Addr),
-    mapped: unsafe extern "C" fn(Addr, Str) -> bool,
-    destroy: unsafe extern "C" fn(Addr),
-    signal: bool,
-    helpers: unsafe extern "C" fn(Addr, Register, Addr) -> i32,
-    stack: Option<extern "C" fn(Addr, *mut u64, usize) -> i32>,
-}
-
+include!("ops.rs");
 extern "C" {
-    fn bpftime_attach_ctx_register_ops(
-        ctx: Addr,
-        types: *const i32,
-        n: usize,
-        ops: &Ops,
-        owner: Addr,
-    ) -> i32;
     fn ih_attach(target: Addr, options: &Options, handle: *mut Addr) -> i32;
     fn ih_detach(handle: Addr) -> i32;
     fn ih_enable(handle: Addr) -> i32;
@@ -76,38 +52,29 @@ extern "C" {
         parent: extern "C" fn(),
         child: unsafe extern "C" fn(),
     ) -> i32;
-    fn getpid() -> i32;
-    static process_attach_callbacks_suppressed: AtomicBool;
 }
 
 #[no_mangle]
 extern "C" fn bpftime_inline_hook_ops() -> &'static Ops {
-    extern "C" fn release(_: Addr) {} // The resolved PC itself is the event data.
     &Ops {
         attach,
         detach,
-        parse,
+        parse: super::bpftime_uprobe_parse,
         free: release,
-        mapped,
+        mapped: Some(super::bpftime_uprobe_mapped),
         destroy,
         signal: false,
-        helpers,
+        helpers: Some(helpers),
         stack: None,
     }
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_inline_hook_register(ctx: Addr) -> i32 {
-    bpftime_attach_ctx_register_ops(
-        ctx,
-        TYPES.as_ptr(),
-        TYPES.len(),
-        bpftime_inline_hook_ops(),
-        ctx,
-    )
+    bpftime_inline_hook_ops().register(ctx, &TYPES, ctx)
 }
 
-fn find(module: &CStr, sym: Option<&CStr>) -> usize {
+pub(super) fn find(module: &CStr, sym: Option<&CStr>) -> usize {
     let mut pc = 0;
     maps::image(module, |path, base| {
         pc = match sym {
@@ -127,90 +94,6 @@ pub(super) fn lookup(name: &CStr, sym: bool) -> usize {
     } else {
         find(name, None)
     }
-}
-
-fn module_path<'a>(name: &'a CStr, buf: &'a mut super::Path) -> Option<&'a CStr> {
-    let Some(rest) = name.to_bytes().strip_prefix(b"/proc/") else {
-        return Some(name);
-    };
-    let text = core::str::from_utf8(rest).ok()?;
-    let Some((pid, range)) = text
-        .split_once('/')
-        .and_then(|(pid, tail)| tail.strip_prefix("map_files/").map(|r| (pid, r)))
-    else {
-        return Some(name);
-    };
-    if pid != "self" && pid.parse::<i32>().ok()? != unsafe { getpid() } {
-        return None;
-    }
-    let (lo, hi) = range.split_once('-')?;
-    maps::resolve(
-        u64::from_str_radix(lo, 16).ok()?,
-        u64::from_str_radix(hi, 16).ok()?,
-        buf,
-    )
-    .then(|| CStr::from_bytes_until_nul(buf).ok())
-    .flatten()
-}
-
-unsafe extern "C" fn mapped(_: Addr, name: Str) -> bool {
-    module_path(cstr(name), &mut [0; 4096]).is_some_and(|m| m.is_empty() || find(m, None) != 0)
-}
-
-fn decimal(bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    core::str::from_utf8(bytes).ok()?.parse().ok()
-}
-
-unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-    let Some(out) = out.as_mut() else { return -22 };
-    *out = null_mut();
-    let bytes = cstr(arg).to_bytes();
-    let addr = if let Some(i) = bytes.iter().rposition(|&b| b == b':') {
-        let mut path = [0; 4096];
-        let Some(dst) = path.get_mut(..i) else {
-            return -22;
-        };
-        if i == 4096 {
-            return -22;
-        }
-        dst.copy_from_slice(bytes.get(..i).unwrap_or_default());
-        let mut resolved = [0; 4096];
-        let Some(module) = module_path(
-            CStr::from_bytes_until_nul(&path).unwrap_or(c""),
-            &mut resolved,
-        ) else {
-            return -2;
-        };
-        let key = CStr::from_ptr(arg.add(i + 1));
-        if key.is_empty() {
-            return -22;
-        }
-        if let Some(offset) = decimal(key.to_bytes()) {
-            maps::offset(module, offset).unwrap_or(0)
-        } else if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
-            return -22;
-        } else {
-            find(
-                if module.is_empty() {
-                    c"/proc/self/exe"
-                } else {
-                    module
-                },
-                Some(key),
-            )
-        }
-    } else {
-        let Some(pc) = decimal(bytes) else { return -22 };
-        pc
-    };
-    if addr == 0 {
-        return -2;
-    }
-    *out = addr as Addr;
-    0
 }
 
 // The engine owns 64 process-wide sites. Keep each user pointer stable even
@@ -590,7 +473,6 @@ unsafe extern "C" fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
     })
 }
 
-include!("callback.rs");
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     ".balign 8",
@@ -667,9 +549,7 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Site) {
     let site = &*site;
     let mut attempts = 0;
-    if process_attach_callbacks_suppressed.load(Acquire)
-        || *tls!("current_thread_attach_callbacks_suppressed", bool)
-        || *tls!("current_thread_attach_callback_depth", u32) != 0
+    if suppressed()
         || site
             .gate
             .try_update(Acquire, Relaxed, |n| {
@@ -778,17 +658,7 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u6
 }
 
 unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
-    for (id, name, f) in [
-        (183, c"bpf_get_func_arg", helper::<183> as Helper),
-        (184, c"bpf_get_func_ret_id", helper::<184> as Helper),
-        (186, c"bpf_get_retval", helper::<186> as Helper),
-    ] {
-        let rc = reg(ctx, id, name.as_ptr(), f);
-        if rc < 0 {
-            return rc;
-        }
-    }
-    0
+    register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
 #[cfg(test)]

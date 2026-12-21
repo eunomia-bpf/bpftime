@@ -173,9 +173,9 @@ impl Trace {
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if self.slots.count(key) != 0 && (self.enter)() {
+        if self.slots.count(key) != 0 && ffi::begin() {
             self.process(key, 0);
-            (self.leave)();
+            ffi::leave();
         }
     }
 
@@ -260,7 +260,7 @@ impl Trace {
         let exit = active(key + 1) || active(GLOBAL + 1);
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
-        if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !(self.enter)() {
+        if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !ffi::begin() {
             return original();
         }
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
@@ -285,7 +285,7 @@ impl Trace {
             }
             ret
         });
-        (self.leave)();
+        ffi::leave();
         result
     }
 }
