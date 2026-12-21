@@ -135,7 +135,7 @@ The LLVM backend supports generating PTX code for NVIDIA GPUs.
 
 ### Ahead-Of-Time (AOT) Compilation
 
-The [AOT command](../tools/aot/main.cpp) compiles through the LLVM instance.
+The [AOT command](../tools/aot/src/lib.rs) compiles through the LLVM instance.
 Load an object with `ebpf_load_aot_object` on an LLVM handle.
 
 ### Inline Map Operations

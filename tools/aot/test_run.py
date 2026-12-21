@@ -4,7 +4,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -106,8 +105,15 @@ def main():
         }))
         try:
             subprocess.run([tool, "import", state], env=isolated, check=True)
-            subprocess.run([cli, "compile", "-o", work], env=isolated,
+            subprocess.run([cli, "compile", f"--output={work}"], env=isolated,
                            check=True, timeout=30)
+            subprocess.run([cli, "load", work / "same-9.o", "7"], env=isolated,
+                           check=True, timeout=30)
+            loaded = subprocess.check_output(
+                [tool, "run", "7", work / "empty.bin", "--type", "AOT"],
+                env=isolated, text=True, timeout=30)
+            if "Return value: 9" not in loaded.splitlines():
+                raise RuntimeError(f"slot 7 did not execute the replacement: {loaded}")
         finally:
             subprocess.run([tool, "remove"], env=isolated, check=True)
         cases += (("first slot", "same.o", None, 0, 7),
@@ -120,16 +126,15 @@ def main():
                 args.append(str(work / memory))
             result = subprocess.run(
                 args, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, timeout=30,
+                stderr=subprocess.PIPE, text=True, timeout=30,
             )
-            outputs = re.findall(r"\bOutput: (\d+)\b", result.stdout)
-            expected = [] if value is None else [str(value)]
-            if result.returncode != status or outputs != expected:
+            expected = "" if value is None else f"Output: {value}\n"
+            if result.returncode != status or result.stdout != expected:
                 failures += 1
-                print(f"FAIL: {name}: expected exit={status}, output={expected}; "
-                      f"got exit={result.returncode}, output={outputs}",
+                print(f"FAIL: {name}: expected exit={status}, output={expected!r}, "
+                      f"got exit={result.returncode}, output={result.stdout!r}",
                       file=sys.stderr)
-                print(result.stdout, file=sys.stderr)
+                print(result.stdout, result.stderr, file=sys.stderr)
             else:
                 print(f"PASS: {name}")
     return int(failures != 0)

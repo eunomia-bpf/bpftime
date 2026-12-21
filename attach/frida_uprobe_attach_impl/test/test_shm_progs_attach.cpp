@@ -19,7 +19,7 @@
 #include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
 #include <cstdlib>
-#include "bpftime_object.hpp"
+#include "attach_ebpf_helper.hpp"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -162,11 +162,8 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	SPDLOG_INFO("parent process start");
 	test_shm_name name("my_shm_attach_test");
 	test_global_shm fixture(name);
-	// open the object file
-	bpftime_object *obj = bpftime_object_open(obj_path, std::move(config));
-	REQUIRE(obj != nullptr);
-	bpftime_prog *prog = bpftime_object__next_program(obj, NULL);
-	REQUIRE(prog != nullptr);
+	auto program = first_program(obj_path, std::move(config));
+	auto *prog = program.get();
 	// init the attach ctx
 	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
 	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
@@ -205,6 +202,5 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 		SPDLOG_INFO("Subprocess exited, from server");
 		REQUIRE(!bpftime_is_prog_fd(0));
 		SPDLOG_INFO("Server exiting..");
-		bpftime_object_close(obj);
 	}
 }

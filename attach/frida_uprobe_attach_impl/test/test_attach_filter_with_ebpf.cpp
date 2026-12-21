@@ -43,13 +43,9 @@ TEST_CASE("Test attaching filter program with ebpf, and reverting")
 	bpftime::runtime_config config;
 	REQUIRE(__bpftime_attach_filter_with_ebpf__my_function("hello aaa", 'c',
 							       182) == 182);
-	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
-		bpftime_object_open(ebpf_prog_path, std::move(config)),
-		bpftime_object_close);
-	REQUIRE(obj.get() != nullptr);
+	auto program = first_program(ebpf_prog_path, std::move(config));
+	auto *prog = program.get();
 	attach::frida_attach_impl man;
-	auto prog = bpftime_object__next_program(obj.get(), nullptr);
-	REQUIRE(prog != nullptr);
 	REQUIRE(bpftime_helper_group::get_ufunc_helper_group()
 			.add_helper_group_to_prog(prog) >= 0);
 	REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()

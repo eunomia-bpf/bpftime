@@ -4,7 +4,7 @@
  * All rights reserved.
  */
 // test register raw function and call it from ufunc
-#include "bpftime_object.hpp"
+#include "attach_ebpf_helper.hpp"
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <cstdio>
@@ -70,11 +70,8 @@ TEST_CASE("Test ufunc register")
 
 	test_register_ufunc();
 
-	// open the object file
-	bpftime_object *obj = bpftime_object_open(obj_path, std::move(config));
-	REQUIRE(obj != nullptr);
-	bpftime_prog *prog = bpftime_object__next_program(obj, NULL);
-	REQUIRE(prog != nullptr);
+	auto program = first_program(obj_path, std::move(config));
+	auto *prog = program.get();
 	// use the first program and relocate based on btf if btf has been
 	// loaded
 	int res = bpftime_helper_group::get_ufunc_helper_group()
@@ -96,6 +93,4 @@ TEST_CASE("Test ufunc register")
 	return_val = 0;
 	res = prog->bpftime_prog_exec(&memory, sizeof(memory), &return_val);
 	REQUIRE(return_val == 17);
-
-	bpftime_object_close(obj);
 }

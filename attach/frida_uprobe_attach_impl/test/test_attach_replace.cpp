@@ -13,7 +13,7 @@
 #include "bpftime_ufunc.hpp"
 #include <unit-test/common_def.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <bpftime_object.hpp>
+#include "attach_ebpf_helper.hpp"
 #include <bpftime_helper_group.hpp>
 extern "C" uint64_t bpftime_set_retval(uint64_t value) noexcept;
 
@@ -80,11 +80,8 @@ TEST_CASE("Test attach replace with ebpf")
 
 	
 	register_ufunc_for_print_and_add();
-	bpftime_object *obj = bpftime_object_open(obj_path, std::move(config));
-	REQUIRE(obj != nullptr);
-	// get the first program
-	bpftime_prog *prog = bpftime_object__next_program(obj, NULL);
-	REQUIRE(prog != nullptr);
+	auto program = first_program(obj_path, std::move(config));
+	auto *prog = program.get();
 	// add ufunc support
 	res = bpftime_helper_group::get_ufunc_helper_group()
 		      .add_helper_group_to_prog(prog);
@@ -116,6 +113,4 @@ TEST_CASE("Test attach replace with ebpf")
 	res = _bpftime_test_attach_replace__my_function(1, "hello aaa", 'c');
 	spdlog::info("origin func return: {}", res);
 	REQUIRE(res == 35);
-
-	bpftime_object_close(obj);
 }

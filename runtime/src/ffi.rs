@@ -146,9 +146,13 @@ pub struct StackTraceMap {
 // personality routine. The crate is built with panic = "abort", so unwinding
 // never runs; define the symbol locally to keep the C++ link self-contained
 // (no libstd/libunwind dependency on the runtime link line).
+// A standalone Rust executable supplies the real personality through std.
 #[cfg(not(test))]
-#[no_mangle]
-pub extern "C" fn rust_eh_personality() {}
+extern "C" fn abort_personality() {}
+#[cfg(all(not(test), not(target_vendor = "apple")))]
+core::arch::global_asm!(".weak rust_eh_personality", ".set rust_eh_personality, {}", sym abort_personality);
+#[cfg(all(not(test), target_vendor = "apple"))]
+core::arch::global_asm!(".globl _rust_eh_personality", ".weak_definition _rust_eh_personality", ".set _rust_eh_personality, {}", sym abort_personality);
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -1977,6 +1981,69 @@ unsafe fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: Name, value: u
     if let (Ok(()), Some(msg)) = (result, buf.get(..n)) {
         ring.push(level, msg);
     }
+}
+
+// Return the validated instruction extent without exposing the handler layout.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_prog_insns(fd: i32, count: *mut usize) -> *const u8 {
+    let Some(h) = get(fd, 3) else {
+        return null_mut();
+    };
+    if count.is_null() || h.aux == 0 || h.aux.checked_mul(8) != Some(h.len) {
+        return null_mut();
+    }
+    *count = h.aux;
+    h.data()
+}
+
+// Native callers retain the private, writable instruction copy until the
+// returned VM is destroyed. AOT only needs the audited bytecode, not a JIT.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_aot_vm(code: *mut u8, count: usize) -> Ptr {
+    extern "C" fn placeholder() -> u64 {
+        0
+    }
+    if code.is_null() || count == 0 || count > u32::MAX as usize / 8 {
+        return null_mut();
+    }
+    let mut p: ProgState = core::mem::zeroed();
+    p.name = c"bpf_main".as_ptr();
+    p.data = code;
+    p.count = count;
+    bpftime_rs_prog_init(&mut p, c"llvm".as_ptr());
+    if p.vm.is_null() {
+        return null_mut();
+    }
+    for id in 0..1000 {
+        bpftime_rs_register(&mut p, id, c"empty_helper".as_ptr(), placeholder as Ptr);
+    }
+    if bpftime_rs_load(&mut p, false, core::ptr::null()) < 0 {
+        bpftime_rs_prog_unload(&mut p, true);
+        return null_mut();
+    }
+    p.vm
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_run_aot(
+    data: *const u8,
+    size: usize,
+    ctx: Ptr,
+    len: usize,
+    out: *mut u64,
+) -> i32 {
+    let mut p: ProgState = core::mem::zeroed();
+    p.name = c"bpf_main".as_ptr();
+    bpftime_rs_prog_init(&mut p, (*bpftime_config()).vm_name.as_ptr());
+    for h in helper_entries(1).iter().chain(helper_entries(2)) {
+        bpftime_rs_register(&mut p, h.id, h.name, h.func as Ptr);
+    }
+    let mut rc = bpftime_rs_prog_aot(&mut p, data, size);
+    if rc == 0 {
+        rc = bpftime_rs_exec(&p, ctx, len, out, false, core::ptr::null());
+    }
+    bpftime_rs_prog_unload(&mut p, true);
+    rc
 }
 
 #[no_mangle]
