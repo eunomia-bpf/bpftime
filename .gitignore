@@ -68,7 +68,6 @@ target
 # Runtime BPF build output
 /runtime/test/bpf/.output/
 
-# Rust crate: lockfile and local target stay out of the zero-dependency crate tree
-/runtime/Cargo.lock
+# Rust build artifacts
 /vm/vm-core/Cargo.lock
 /runtime/target/

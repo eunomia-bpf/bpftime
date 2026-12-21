@@ -56,6 +56,6 @@ target in that tree (including `bpftime_runtime_tests`) is then
 instrumented.
 
 The unit-test target `bpftime_runtime_tests` compiles the same entry point
-and replays fixed inputs through it (`[fuzz]` tag in
-`runtime/unit-test/maps/test_map_ops_fuzzer_replay.cpp`). That keeps the
+and replays fixed inputs through it (`replay_map_operations` in
+`runtime/unit-test/maps/native.rs`). That keeps the
 harness building and running in the regular CI without clang.

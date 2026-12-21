@@ -125,6 +125,25 @@ struct ebpf_ufunc_func_info;\n@UFUNCS@\n\
 #ifdef __cplusplus\n}\n#endif\n#undef BPFTIME_RS_NOEXCEPT\n#endif\n";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(map_fixtures)");
+    println!("cargo:rerun-if-env-changed=BPFTIME_MAP_BUILD");
+    // Only the native test target supplies the fixture archives.
+    if let Some(root) = env::var_os("BPFTIME_MAP_BUILD") {
+        let root = PathBuf::from(root);
+        println!("cargo:rustc-cfg=map_fixtures");
+        for (dir, archive) in [
+            ("runtime/unit-test", "libbpftime_map_replay.a"),
+            (
+                "attach/kernel_user_map_impl",
+                "libbpftime_kernel_user_map_impl.a",
+            ),
+            ("libbpf", "libbpf.a"),
+        ] {
+            let path = root.join(dir);
+            println!("cargo:rustc-link-search=native={}", path.display());
+            println!("cargo:rerun-if-changed={}", path.join(archive).display());
+        }
+    }
     println!("cargo:rustc-check-cfg=cfg(llvm)");
     println!("cargo:rerun-if-env-changed=BPFTIME_LLVM_JIT");
     if env::var("BPFTIME_LLVM_JIT").as_deref() != Ok("0") {
