@@ -662,3 +662,7 @@ pub unsafe extern "C" fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 {
     }
     rc
 }
+
+#[cfg(test)]
+#[path = "../../unit-test/helpers/mod.rs"]
+mod tests;

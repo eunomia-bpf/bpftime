@@ -3446,7 +3446,6 @@ pub(crate) static mut FORK_STATUS: i32 = -1;
 #[cfg_attr(target_os = "linux", link_section = ".init_array.00101")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static START: unsafe extern "C" fn() = startup;
-#[cfg(not(test))]
 unsafe extern "C" fn startup() {
     extern "C" {
         fn pthread_atfork(a: usize, b: usize, c: unsafe extern "C" fn()) -> i32;

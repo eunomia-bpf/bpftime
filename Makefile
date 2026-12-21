@@ -41,12 +41,13 @@ build-unit-test-without-probe-check:
 	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests -j$(JOBS)
 
 unit-test-runtime:
+	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$$'
 	export BPFTIME_VM_NAME=llvm
 	./build/runtime/unit-test/bpftime_runtime_tests
 	./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests
 	./build/attach/base_attach_impl/test/bpftime_tailcall_tests
 
-unit-test: unit-test-runtime ## run catch2 unit tests
+unit-test: unit-test-runtime ## run unit tests
 
 build: ## build the package with test and all components
 	cmake -Bbuild -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug

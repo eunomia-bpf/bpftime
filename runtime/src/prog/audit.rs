@@ -144,14 +144,23 @@ pub(crate) fn ubpf_jit_safe(mut insns: impl Iterator<Item = Insn>) -> bool {
     })
 }
 
+#[cfg(test)]
+fn word(code: u8, imm: i32) -> Insn {
+    Insn {
+        code,
+        imm,
+        ..Insn::default()
+    }
+}
+
 #[test]
 fn call_admission() {
-    let word = |code, imm| Insn {
-        code,
-        regs: 0,
-        off: 0,
-        imm,
-    };
+    let mut flags = [0; 110];
+    flags[7] = registered(false);
+    for (id, pc) in [(109, 1), (7, 3)] {
+        let code = [word(0xb7, 0), word(0x85, id), word(0x95, 0)];
+        assert_eq!(inspect(code.into_iter(), &flags, false, false).0, pc);
+    }
     let program = || [word(0x18, 0), word(0x8d, 0), word(0x85, 12)].into_iter();
     assert_eq!(inspect(program(), &[1; 13], false, false), (3, 7));
     assert_eq!(inspect(program(), &[1; 13], true, false), (2, 7));
@@ -173,4 +182,24 @@ fn fetch_atomic_base() {
     };
     assert!(!safe(0x10, 1));
     assert!(safe(0x11, 1) && safe(0x10, 0xe1) && safe(0x10, 0xf1));
+}
+
+#[test]
+fn poison_only_rewrites_helper_calls() {
+    let poison = 0xbad2310;
+    let payload = 0xdeadbeefu32 as i32;
+    let mut code = [
+        word(0x18, 0xcafebabeu32 as i32),
+        word(0, payload),
+        word(0x85, poison),
+        word(0x85, poison),
+    ];
+    code[2].regs = 2 << (4 * u8::from(cfg!(target_endian = "little")));
+    neutralize(&mut code, |pc| assert_eq!(pc, 3));
+    assert_eq!((code[0].code, code[1].imm), (0x18, payload));
+    assert_eq!(
+        (code[2].code, code[2].src(), code[2].imm),
+        (0x85, 2, poison)
+    );
+    assert_eq!(code[3].code, 0x95);
 }
