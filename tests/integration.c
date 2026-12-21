@@ -63,8 +63,8 @@ static _Atomic unsigned long live_calls, live_hits;
 static _Atomic int live_stop;
 static void live_entry(ih_context*c,void*u){(void)c;(void)u;atomic_fetch_add(&live_hits,1);}
 static void *live_worker(void*u){uint64_t x=(uintptr_t)u;while(!atomic_load(&live_stop)){assert(live_fixture(x)==x+1);atomic_fetch_add(&live_calls,1);}return 0;}
-static void live_test(void){
-    pthread_t t[16];ih_site*s=0;ih_options o={live_entry,0,0,0,IH_LIVE};
+static void live_test(uint64_t mode){
+    pthread_t t[16];ih_site*s=0;ih_options o={live_entry,0,0,0,IH_LIVE|mode};
     for(uintptr_t i=0;i<16;i++)assert(pthread_create(t+i,0,live_worker,(void*)i)==0);
     while(atomic_load(&live_calls)<10000)sched_yield();
     uint64_t start=ns();
@@ -110,7 +110,7 @@ static void pointer_test(void){
 }
 int main(void){
     pointer_test();
-    for(unsigned round=0;round<8;round++){atomic_store(&live_stop,0);atomic_store(&live_calls,0);atomic_store(&live_hits,0);live_test();}
+    for(unsigned round=0;round<8;round++){atomic_store(&live_stop,0);atomic_store(&live_calls,0);atomic_store(&live_hits,0);live_test((round%3)*8);}
     unsigned char original[32];memcpy(original,(void*)fixture,32);
     assert(call(1)==28);ih_site *s=0;
     unsigned count=0;

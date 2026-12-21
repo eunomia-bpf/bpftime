@@ -6,6 +6,36 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
 [proof scope](verification.md).
 
+## Round 8 calling conventions
+
+`./benchmarks/run.sh` pins each measurement process to CPU 0. The callback
+benchmarks use 64 installed sites, 10,000 warmup calls and five samples of
+one million calls to a single target. Each cell reports median elapsed ns per
+call, including the call itself. Drop is the difference from the full path
+in ns. The GOT benchmark calls through a writable slot. The release shared
+object was 28,648 bytes on x86-64 and 20,144 bytes on AArch64.
+
+| Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline entry | 103.72 | 31.73 | 71.99 | 30.52 | 73.20 |
+| Inline return | 212.73 | 67.53 | 145.20 | 67.93 | 144.80 |
+| Inline override | 103.49 | 31.20 | 72.29 | 31.07 | 72.42 |
+| GOT entry | 103.20 | 30.40 | 72.80 | 31.85 | 71.35 |
+| GOT return | 212.35 | 68.62 | 143.73 | 67.37 | 144.98 |
+| GOT override | 102.90 | 31.38 | 71.52 | 31.30 | 71.60 |
+
+The corresponding Gum medians were 108.85, 177.31 and 258.72 ns for entry,
+return and override. Direct pointer substitution took 2.09 ns. Unmodified
+calls ranged from 1.99 to 2.06 ns. Small differences between the fast paths
+can change direction on this shared CPU. No native Arm latency was measured.
+
+Both library formats passed native and emulated tests for eight variadic
+doubles, 128-bit integers, two- and four-double structures, indirect results,
+nested override, live installation and GOT churn. Each architecture exercised
+20,000 disable/enable cycles per GOT mode and library format. Intel hotpatch
+also ran in all modes. The Rust planner tests cover four 16-byte probe shapes
+and forward and backward trampoline addresses.
+
 ## Round 7 verification
 
 Lean checked 186 explicit theorem declarations, including private helper

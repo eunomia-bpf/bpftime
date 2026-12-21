@@ -26,6 +26,7 @@ run_case() {
 }
 for link in so a; do
   echo "Testing $arch .$link"
+  run_case fast tests/fast.c
   run_case integration tests/integration.c tests/fixture.S
   run_case got tests/got.c tests/got_call.S
   if [ "$arch" = native ]; then

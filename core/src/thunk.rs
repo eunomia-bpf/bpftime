@@ -76,3 +76,67 @@ fn instructions(b: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Split installation policy from the mutually exclusive register contracts.
+pub fn mode(flags: u64) -> Result<u64> {
+    if flags > 31 || flags & 24 == 24 || flags & 3 == 3 || flags & 7 == 5 {
+        return Err(Error::Invalid);
+    }
+    Ok(flags & 24)
+}
+
+const FAST_X: [u8; 6] = [0xf3, 15, 30, 250, 0x49, 0xbb];
+const FAST_A: [u8; 16] = *b"\xdf\x24\x03\xd5\x70\0\0\x58\x91\0\0\x58\x20\x02\x1f\xd6";
+/// Fast entry never spills scratch registers. Intel resumes at the body;
+/// Arm uses a BTI landing followed by a direct branch to the body or GOT target.
+pub fn fast(machine: u16, pc: u64, site: u64, dispatch: u64, target: u64) -> Result<[u8; 80]> {
+    let mut b = [0; 80];
+    match machine {
+        62 => {
+            write(&mut b, 0, &FAST_X)?;
+            write(&mut b, 6, &site.to_le_bytes())?;
+            write(&mut b, 14, &[0xff, 0x25, 0, 0, 0, 0])?;
+            write(&mut b, 20, &dispatch.to_le_bytes())?;
+        }
+        183 => {
+            write(&mut b, 0, &FAST_A)?;
+            write(&mut b, 16, &site.to_le_bytes())?;
+            write(&mut b, 24, &dispatch.to_le_bytes())?;
+            write(&mut b, 64, b"\xdf\x24\x03\xd5")?;
+            write(
+                &mut b,
+                68,
+                &aarch64::branch(pc.wrapping_add(68), target)?.to_le_bytes(),
+            )?;
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    check_fast(machine, pc, site, dispatch, target, &b)?;
+    Ok(b)
+}
+fn check_fast(
+    machine: u16,
+    pc: u64,
+    site: u64,
+    dispatch: u64,
+    target: u64,
+    b: &[u8],
+) -> Result<()> {
+    if machine == 62 {
+        if window(b, 0, 6)? != FAST_X
+            || window(b, 6, 8)? != site.to_le_bytes()
+            || window(b, 14, 6)? != [255, 37, 0, 0, 0, 0]
+            || window(b, 20, 8)? != dispatch.to_le_bytes()
+        {
+            return Err(Error::Validation);
+        }
+    } else if window(b, 0, 16)? != FAST_A
+        || window(b, 16, 8)? != site.to_le_bytes()
+        || window(b, 24, 8)? != dispatch.to_le_bytes()
+        || window(b, 64, 4)? != [223, 36, 3, 213]
+        || window(b, 68, 4)? != aarch64::branch(pc.wrapping_add(68), target)?.to_le_bytes()
+    {
+        return Err(Error::Validation);
+    }
+    Ok(())
+}

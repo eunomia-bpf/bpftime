@@ -17,8 +17,10 @@ cc -O2 -Wall -Wextra -DUSE_GUM -Ibenchmarks/vendor benchmarks/compare.c -Lbenchm
 cc -shared -fPIC -O2 -s -DUSE_GUM -Ibenchmarks/vendor benchmarks/compare.c -Lbenchmarks/vendor -lfrida-gum -lm -lresolv -latomic -ldl -lrt -pthread -o benchmarks/out/libgum-measured.so
 stat -c '%n %s bytes' target/release/libinline_hook.so benchmarks/vendor/libfrida-gum.a benchmarks/out/libgum-measured.so
 for mode in 0 1 2; do
-  benchmarks/out/inline "$mode"
-  benchmarks/out/inline "$mode" got
-  benchmarks/out/gum "$mode"
+  for flags in 0 8 16; do
+    IH_MODE=$flags taskset -c 0 benchmarks/out/inline "$mode"
+    IH_MODE=$flags taskset -c 0 benchmarks/out/inline "$mode" got
+  done
+  taskset -c 0 benchmarks/out/gum "$mode"
 done
-benchmarks/out/inline 2 direct
+taskset -c 0 benchmarks/out/inline 2 direct

@@ -541,3 +541,284 @@ theorem arm_built_steps (s : AArch64.State) (pc site dispatch target : U64)
   simp [AArch64.execute,AArch64.reg]
   simp [AArch64.steps,siteRead,dest]
   simpa [savedLink,savedPair,BitVec.sub_eq_add_neg,BitVec.add_assoc,AArch64.put,f] using hp
+
+theorem fast_validated (machine : U16) (pc site dispatcher target : U64)
+    (bytes : Array U8 80#usize)
+    (h : thunk.fast machine pc site dispatcher target = ok (.Ok bytes)) :
+    ∃ s, core.array.Array.as_slice bytes = ok s ∧
+      thunk.check_fast machine pc site dispatcher target s = ok (.Ok ()) := by
+  unfold thunk.fast at h
+  obtain ⟨_,_,h⟩ := unbind h
+  split at h
+  · obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨r,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    subst bytes
+    exact ⟨x,hx,hr⟩
+  · obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨r,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨⟨r,y⟩,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    obtain ⟨x,hx,h⟩ := unbind h
+    obtain ⟨r,hr,h⟩ := unbind h
+    cases r <;> simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+    subst bytes
+    exact ⟨x,hx,hr⟩
+  · simp at h
+
+theorem fast_intel_layout (pc site dispatch target : U64) (b : Slice U8)
+    (h : thunk.check_fast 62#u16 pc site dispatch target b = ok (.Ok ())) :
+    ∃ x y, core.num.U64.to_le_bytes site = ok x ∧ core.num.U64.to_le_bytes dispatch = ok y ∧
+      Matches b 0#usize thunk.FAST_X ∧ Matches b 6#usize x ∧
+      Matches b 14#usize (Array.make 6#usize [255#u8,37#u8,0#u8,0#u8,0#u8,0#u8]) ∧
+      Matches b 20#usize y := by
+  unfold thunk.check_fast at h
+  rw [ite_eq_left rfl] at h
+  obtain ⟨_,_,w0,h⟩ := checked_window h
+  obtain ⟨_,e0,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m0 := built_matches w0 e0 (by assumption)
+  obtain ⟨_,_,w1,h⟩ := checked_window h
+  obtain ⟨x,hx,h⟩ := unbind h
+  obtain ⟨_,e1,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m1 := built_matches w1 e1 (by assumption)
+  obtain ⟨_,_,w2,h⟩ := checked_window h
+  obtain ⟨_,e2,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m2 := built_matches w2 e2 (by assumption)
+  obtain ⟨_,_,w3,h⟩ := checked_window h
+  obtain ⟨y,hy,h⟩ := unbind h
+  obtain ⟨_,e3,h⟩ := unbind h
+  split at h
+  · simp at h
+  exact ⟨x,y,hx,hy,m0,m1,m2,built_matches w3 e3 (by assumption)⟩
+
+theorem fast_arm_layout (pc site dispatch target : U64) (b : Slice U8)
+    (h : thunk.check_fast 183#u16 pc site dispatch target b = ok (.Ok ())) :
+    ∃ x y, core.num.U64.to_le_bytes site = ok x ∧ core.num.U64.to_le_bytes dispatch = ok y ∧
+      Matches b 0#usize thunk.FAST_A ∧ Matches b 16#usize x ∧
+      Matches b 24#usize y ∧ Matches b 64#usize (Array.make 4#usize [223#u8,36#u8,3#u8,213#u8]) := by
+  unfold thunk.check_fast at h
+  rw [ite_eq_right (by decide)] at h
+  obtain ⟨_,_,w0,h⟩ := checked_window h
+  obtain ⟨_,e0,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m0 := built_matches w0 e0 (by assumption)
+  obtain ⟨_,_,w1,h⟩ := checked_window h
+  obtain ⟨x,hx,h⟩ := unbind h
+  obtain ⟨_,e1,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m1 := built_matches w1 e1 (by assumption)
+  obtain ⟨_,_,w2,h⟩ := checked_window h
+  obtain ⟨y,hy,h⟩ := unbind h
+  obtain ⟨_,e2,h⟩ := unbind h
+  split at h
+  · simp at h
+  have m2 := built_matches w2 e2 (by assumption)
+  obtain ⟨_,_,w3,h⟩ := checked_window h
+  obtain ⟨_,e3,h⟩ := unbind h
+  split at h
+  · simp at h
+  exact ⟨x,y,hx,hy,m0,m1,m2,built_matches w3 e3 (by assumption)⟩
+
+theorem fast_transfer {p : Isa.Addr} {m : Isa.Memory} {b : Slice U8}
+    {x : Array U8 8#usize} {site : U64} (load : Loaded m p b) (hm : Matches b 0#usize thunk.FAST_X)
+    (sit : Matches b 6#usize x) (hx : core.num.U64.to_le_bytes site = ok x)
+    (jump : Matches b 14#usize (Array.make 6#usize [255#u8,37#u8,0#u8,0#u8,0#u8,0#u8])) :
+    X86_64.decode (fetch m (p+4)) = (10,.imm 11 site.bv) ∧
+    X86_64.decode (fetch m (p+14)) = (6,.jump false true 0) := by
+  have b0 : fetch m (p+4) 0 = 73 := (built_fetch load (by decide) hm 4 0 (by decide)).trans (by decide +kernel)
+  have b1 : fetch m (p+4) 1 = 187 := (built_fetch load (by decide) hm 4 1 (by decide)).trans (by decide +kernel)
+  have j : ∀ k : Nat, k < 6 → fetch m (p+14) k = bytesAt
+      (Array.make 6#usize [255#u8,37#u8,0#u8,0#u8,0#u8,0#u8]) 0 k :=
+    fun k hk => built_fetch load (by decide) jump 0 k (by simpa using hk)
+  constructor
+  · have w := built_literal load (by decide) sit hx
+    simp at b0 b1
+    simp [X86_64.decode,b0,b1]
+    change Isa.read m (p + 6) 8 = site.bv at w
+    rw [← w]
+    simp [X86_64.dword,fetch,Isa.read,BitVec.add_assoc]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    change i < 64 at hi
+    simp [BitVec.getLsbD_setWidth,BitVec.getLsbD_signExtend,BitVec.getLsbD_shiftLeft]
+    simp -index only [BitVec.getLsbD_append]
+    split_ifs <;> first | omega | simp (disch := omega) [*,Nat.sub_sub]
+    all_goals omega
+  · simp only [X86_64.decode,X86_64.dword,Nat.reduceAdd,j 0 (by decide),j 1 (by decide),
+      j 2 (by decide),j 3 (by decide),j 4 (by decide),j 5 (by decide)]
+    rfl
+
+theorem fast_intel_steps (s : X86_64.State) (pc site dispatch target : U64)
+    (a : Array U8 80#usize)
+    (h : thunk.fast 62#u16 pc site dispatch target = ok (.Ok a))
+    (f : s.fault = false) (r : s.halted = false) (atPC : s.rip = pc.bv)
+    (load : Loaded s.mem pc.bv a.to_slice)
+    :
+    let t := X86_64.steps s 3
+    t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 ∧
+      t.mem = s.mem ∧ t.rflags = s.rflags ∧ t.fault = false := by
+  rw [← atPC] at load
+  obtain ⟨b,hb,hv⟩ := fast_validated _ _ _ _ _ _ h
+  change ok a.to_slice = ok b at hb
+  simp at hb
+  subst b
+  obtain ⟨x,y,hx,hy,m0,m1,m2,m3⟩ := fast_intel_layout _ _ _ _ _ hv
+  have f0 := built_fetch load (by decide) m0 0
+  simp at f0
+  have d0 : X86_64.decode (fetch s.mem s.rip) = (4,.nop) := by
+    have b0 : fetch s.mem s.rip 0 = 243 := (f0 0 (by decide)).trans (by decide +kernel)
+    have b1 : fetch s.mem s.rip 1 = 15 := (f0 1 (by decide)).trans (by decide +kernel)
+    have b2 : fetch s.mem s.rip 2 = 30 := (f0 2 (by decide)).trans (by decide +kernel)
+    have b3 : fetch s.mem s.rip 3 = 250 := (f0 3 (by decide)).trans (by decide +kernel)
+    simp [X86_64.decode,b0,b1,b2,b3]
+  obtain ⟨d3,d4⟩ := fast_transfer load m0 m1 hx m2
+  have dest := built_literal load (by decide) m3 hy
+  unfold fetch at d0 d3 d4
+  erw [X86_64.steps,X86_64.step,d0]
+  simp only [r,f,Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute]
+  erw [X86_64.steps,X86_64.step,d3]
+  simp only [Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute,X86_64.put,BitVec.add_assoc]
+  erw [X86_64.steps,X86_64.step,d4]
+  simp only [Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute,BitVec.add_assoc]
+  rw [X86_64.steps]
+  exact ⟨dest,rfl,rfl,rfl,rfl,rfl⟩
+
+theorem fast_arm_fetch {p : Isa.Addr} {m : Isa.Memory} {b : Slice U8}
+    (load : Loaded m p b) (hm : Matches b 0#usize thunk.FAST_A)
+    (i : Nat) (hi : i + 4 ≤ 16) :
+    Isa.read m (p + BitVec.ofNat 64 i) 4 = wordsAt thunk.FAST_A i := by
+  have f (j : Nat) (hj : j < 4) :
+      m (p + BitVec.ofNat 64 i + BitVec.ofNat 64 j) = bytesAt thunk.FAST_A i j := by
+    rw [BitVec.add_assoc,← BitVec.ofNat_add,load _ (by omega)]
+    unfold bytesAt
+    have he : b.val[i+j]? = thunk.FAST_A.val[i+j]? := by
+      simpa using hm (i+j) (show i+j < 16 from by omega)
+    rw [he]
+  simp only [Isa.read,f 0 (by decide),f 1 (by decide),f 2 (by decide),f 3 (by decide)]
+  unfold wordsAt
+  simp
+  rw [BitVec.append_assoc,BitVec.append_assoc]
+  rfl
+
+
+theorem fast_arm_steps (s : AArch64.State) (pc site dispatch target : U64)
+    (a : Array U8 80#usize)
+    (h : thunk.fast 183#u16 pc site dispatch target = ok (.Ok a))
+    (f : s.fault = false) (atPC : s.pc = pc.bv)
+    (load : Loaded s.mem pc.bv a.to_slice) :
+    let t := AArch64.steps s 4
+    t.pc = dispatch.bv ∧ t.x 16 = site.bv ∧ t.x 17 = dispatch.bv ∧
+    t.sp = s.sp ∧ t.mem = s.mem ∧ t.fault = false := by
+  rw [← atPC] at load
+  obtain ⟨b,hb,hv⟩ := fast_validated _ _ _ _ _ _ h
+  change ok a.to_slice = ok b at hb
+  simp at hb
+  subst b
+  obtain ⟨x,y,hx,hy,m0,m1,m2,_⟩ := fast_arm_layout _ _ _ _ _ hv
+  have siteRead := built_literal load (by decide) m1 hx
+  have dest := built_literal load (by decide) m2 hy
+  have w0 := fast_arm_fetch load m0 0 (by decide)
+  rw [show wordsAt thunk.FAST_A 0 = 0xd50324df from by decide +kernel] at w0
+  have w1 := fast_arm_fetch load m0 4 (by decide)
+  rw [show wordsAt thunk.FAST_A 4 = 0x58000070 from by decide +kernel] at w1
+  have w2 := fast_arm_fetch load m0 8 (by decide)
+  rw [show wordsAt thunk.FAST_A 8 = 0x58000091 from by decide +kernel] at w2
+  have w3 := fast_arm_fetch load m0 12 (by decide)
+  rw [show wordsAt thunk.FAST_A 12 = 0xd61f0220 from by decide +kernel] at w3
+  simp at w0 w1 w2 w3 siteRead dest
+  have d0 : AArch64.decode 0xd50324df = .hint := by decide +kernel
+  have d1 : AArch64.decode 0x58000070 = .literal false 1 16 := by decide +kernel
+  have d2 : AArch64.decode 0x58000091 = .literal false 1 17 := by decide +kernel
+  have d3 : AArch64.decode 0xd61f0220 = .indirect 17 := by decide +kernel
+  have t1 (p : Isa.Addr) : AArch64.target 0x58000070 p = p+12 := by rfl
+  have t2 (p : Isa.Addr) : AArch64.target 0x58000091 p = p+16 := by rfl
+  simp at d0 d1 d2 d3 t1 t2
+  rewrite [AArch64.steps,AArch64.step]
+  simp
+  rewrite [w0,d0]
+  simp [f,AArch64.execute]
+  rewrite [AArch64.steps,AArch64.step]
+  simp [BitVec.add_assoc]
+  rewrite [w1,d1]
+  simp [t1,AArch64.execute,AArch64.put,BitVec.add_assoc]
+  rewrite [AArch64.steps,AArch64.step]
+  simp [BitVec.add_assoc]
+  rewrite [w2,d2]
+  simp [t2,AArch64.execute,AArch64.put,BitVec.add_assoc]
+  rewrite [AArch64.steps,AArch64.step]
+  simp [BitVec.add_assoc]
+  rewrite [w3,d3]
+  simp [AArch64.execute,AArch64.reg]
+  simp [AArch64.steps,siteRead,dest]

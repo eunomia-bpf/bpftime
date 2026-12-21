@@ -1,17 +1,23 @@
 # Verification scope
 
-The Lean 4.36 package contains 186 explicit theorems. This count includes
-private supporting lemmas and excludes generated equation theorems.
-The safe core has 1,508 of 2,872 production lines (52.51%). The balance is
-898 ABI Rust lines, 388 assembly lines, 22 build script lines and 56 header
-lines. The full [file counts and measurements](results.md) include comments
-and blank lines.
+The Lean 4.36 package checks both instruction sets and the extracted safe
+core. The core has 1,572 of 2,995 production lines (52.49%). The remainder is
+964 ABI Rust lines, 376 assembly lines, 22 build script lines and 61 header
+lines. The line count includes comments and blank lines.
 
-| Group | Count | Counting rule |
-| --- | ---: | --- |
-| Core and planning | 124 | Verification modules, shared memory and builder validation |
-| x86-64 | 21 | X86 modules and Intel thunk results |
-| AArch64 | 41 | AArch64 and Arm modules plus Arm thunk results |
+## Round 8 measurement
+
+Pinned x86-64 CPU 0 medians and differences from full mode, in ns per call.
+See [test conditions](results.md#round-8-calling-conventions).
+
+| Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline entry | 103.72 | 31.73 | 71.99 | 30.52 | 73.20 |
+| Inline return | 212.73 | 67.53 | 145.20 | 67.93 | 144.80 |
+| Inline override | 103.49 | 31.20 | 72.29 | 31.07 | 72.42 |
+| GOT entry | 103.20 | 30.40 | 72.80 | 31.85 | 71.35 |
+| GOT return | 212.35 | 68.62 | 143.73 | 67.37 | 144.98 |
+| GOT override | 102.90 | 31.38 | 71.52 | 31.30 | 71.60 |
 
 ## Reproduction
 
@@ -34,11 +40,11 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 70 of 82 functions in theorem statements and reaches all 82
+The audit finds 85 of 85 functions in theorem statements and reaches all 85
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It
-requires at least 80% direct references and complete transitive reach.
+requires 100% direct references and complete transitive reach.
 A name can occur only in a hypothesis. These counts measure dependencies,
 not total correctness, termination or coverage of individual branches.
 
@@ -80,7 +86,11 @@ exceptions and the concurrency of code publication are outside this semantics.
   and branches to the dispatcher. Both results include the new stack pointer.
   The Arm validator also checks the tail prefix. The decoder identifies
   its three restore instructions.
-  The inline body is separate from the 80-byte array. The x86 continuation
+  `fast_intel_steps` and `fast_arm_steps` start from a successful extracted
+  `thunk::fast`. They reach dispatch in three and four steps respectively
+  with the original SP and memory. The fast Intel body starts at 128. The
+  fast Arm tail uses BTI at 64 and a branch at 68.
+  The inline body is separate from the 80-byte array. The full x86 continuation
   starts at byte 116 and the body at 128. On Arm the tail starts at byte
   64. Composition through the dispatcher, relocated prologue and continuation
   is still open.
@@ -89,8 +99,9 @@ exceptions and the concurrency of code publication are outside this semantics.
 
 The synchronization test assembles the same source through Rust
 `global_asm!`, compares unresolved text byte for byte and checks RELA
-offsets, kinds, names and addends. It covers ih_return, ih_override and
-ih_entry, excluding the preceding TLS helper. The kernel checks the
+offsets, kinds, names and addends. It enumerates all nine functions on each
+architecture including the TLS helper, full and fast overrides and both
+dedicated return stubs. The tables cover 562 Intel bytes and 180 Arm words. The kernel checks the
 decoded schedules, including both x86 save paths. The linker and its
 choice of final addresses remain trusted.
 
@@ -106,12 +117,46 @@ override changes RAX or X0. Return probes can replace the return address
 or LR. Exact preservation requires an unchanged frame and ABI-compliant
 callback behavior.
 
+Fast frame checks run over the decoded instructions and track register
+sources, offsets, the aligned call, permitted result replacement and the final
+indirect target. The integer-state results quantify over any dispatcher that
+preserves the vector bank. Separate disassembly checks inspect the optimized
+archive for FP, SIMD and unexpected external calls. The shared objects have
+their local symbols stripped. Callbacks remain the caller's responsibility.
+
 The differential test links two small static programs at a known address
 and supplies their .text sections to the same Lean fetch loops. It compares
 selected registers, flags and the observation PC after native or emulated
 execution. SP is compared with its expected restored value in Lean.
 The tests sample instruction behavior and do not exercise every opcode,
 the extended save area or every dispatcher route.
+
+## Probe stubs, signals and publication
+
+[Probe results](../verification/InlineHookCore/Verification/Probes.lean)
+cover 16 bytes with or without ENDBR64 or BTI, no-op execution and the suffix
+after a five-byte Intel or four-byte Arm patch. The Intel planner result is
+conditional on the consumed length and landing offset. The Arm result assumes
+the landing offset. Rust tests check actual acceptance. A universal acceptance
+proof through both extracted decoding loops remains open. Single-byte Intel
+NOP sequences require quiescence. Live mode requires an aligned eight-byte
+instruction or the separate hotpatch contract.
+
+[Interleaving](../verification/InlineHookCore/Verification/Interleaving.lean)
+proves preservation of reserved outer slots under nested, normally returning
+interruptions at arbitrary action boundaries. A fork drops peers and commutes
+with finite hot-path action lists. This abstraction excludes nonlocal exits,
+unbounded interruption, stalled callbacks, cold operations and reclamation
+of counts inherited from vanished threads.
+
+[Arm ordering](../verification/InlineHookCore/Verification/ArmMemoryModel.lean)
+uses release, external reads-from, acquire and external from-read edges.
+A reader that observes the release cannot also read the pre-initialization
+field under the acyclicity condition. The cache proof assumes aligned atomic
+word stores and inner-shareable maintenance. It proves intact old or new
+fetches and a fresh fetch after reader synchronization. A writer-local ISB
+alone leaves a remote prefetched old instruction possible. These results do
+not establish hardware refinement or instantaneous global visibility.
 
 ## Extracted core
 
@@ -192,22 +237,16 @@ readelf --debug-dump=frames target/aarch64-unknown-linux-gnu/release/libinline_h
 ```
 
 Both shared objects export exactly the seven functions in
-[exports.map](../ffi/exports.map). The dispatcher calls only the static TLS
-accessor and callbacks. The assembly saves 256 bytes including red-zone
-clearance on x86 plus up to 15 bytes of alignment. The Rust frame adds 424
-bytes plus six pushes (472 bytes). Extended state lives in aligned initial-exec
-TLS. Arm64 reserves 32 + 768 bytes and the Rust frame adds 464 bytes.
-These figures exclude callback and kernel signal frames. Frame tables show
-the x86 CFA at RBP+264 and arm64 CFA at SP+800 with X30 at CFA−560.
-Return stubs mark the return address undefined. There is no unwind bridge
-through generated code or a pending return.
+[exports.map](../ffi/exports.map). The artifact checks require only libc
+and the platform loader, initial-exec TLS without `__tls_get_addr`, and
+GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains
+two words and 64 frames of 24 bytes. Arm uses 1,552 bytes aligned to 8.
+Intel uses 4,288 bytes aligned to 64, with a guard at 1,552 and extended
+state at 1,600. The layout arithmetic is checked in Lean and program headers
+are checked on the actual binaries.
 
-The trusted boundary includes the raw mappings, loader pointers, syscalls,
-cache maintenance, slot publication, TLS and recovery code in
-[ffi/src](../ffi/src), both assembly dispatchers, generated entry and
-continuation code, the compiler, linker, kernel and host ABI. Cold operations
-read procfs and can use multiple 64 KiB buffers. Disabling outlined atomics
-avoids an arm64 startup dependency on getauxval. Rust 1.98.1 warns that
-this target-feature switch is unstable. No static proof covers fork schedules,
-cross-core code visibility, async signal interleavings or external quiescence.
-See the [caller contract](bpftime-integration.md) before deployment.
+Trusted components include the compiler, linker, kernel, raw mappings,
+syscalls, callback ABI, TLS implementation and cache maintenance. The
+AArch64 build disables outlined atomics and Rust warns about that unstable
+feature. There is no unwind bridge through generated code or pending returns.
+See the [caller contract](bpftime-integration.md).

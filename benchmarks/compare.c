@@ -55,6 +55,8 @@ int main(int argc,char**argv){
     for(unsigned i=0;i<N&&mode!=2;i++)l[i]=mode==0?gum_make_probe_listener(enter,0,0):gum_make_call_listener(0,leave,0,0);
 #else
     ih_site*s[N]={0};ih_options o={mode==0?enter:0,mode==1?leave:0,mode==2?replacement:0,0,IH_LIVE};
+    if(getenv("IH_MODE"))o.flags |= strtoul(getenv("IH_MODE"),0,10);
+    printf("flags=%lu ",(unsigned long)o.flags);
 #endif
     long base=rss();uint64_t t=now();
     for(unsigned i=0;i<N;i++){

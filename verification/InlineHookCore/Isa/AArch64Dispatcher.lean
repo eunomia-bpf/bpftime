@@ -3,6 +3,10 @@ import InlineHookCore.Isa.AArch64
 namespace AArch64Dispatcher
 
 -- BEGIN TEXT
+def tls_addressCode : List (BitVec 32) := [
+  0xd53bd040, 0x90000001, 0xf9400021, 0x8b010000,
+  0xd65f03c0]
+
 def returnCode : List (BitVec 32) := [
   0xd50324df, 0xd10083ff, 0xa90047f0, 0xf9000bfe,
   0xaa1f03f0, 0x14000000]
@@ -32,6 +36,38 @@ def entryCode : List (BitVec 32) := [
   0xa94637ec, 0xa9473fee, 0xa9494ff2, 0xa94a57f4,
   0xa94b5ff6, 0xa94c67f8, 0xa94d6ffa, 0xa94e77fc,
   0xf9407bfe, 0x910c03ff, 0xd61f0200]
+
+def fast_overrideCode : List (BitVec 32) := [
+  0xd50324df, 0xd65f03c0]
+
+def fast_entryCode : List (BitVec 32) := [
+  0xd50324df, 0xd10343ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xa9047be8, 0xad0287e0,
+  0xad038fe2, 0xad0497e4, 0xad059fe6, 0xaa1003e0,
+  0x910003e1, 0x94000000, 0xaa0003f0, 0xa94007e0,
+  0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8,
+  0xad4287e0, 0xad438fe2, 0xad4497e4, 0xad459fe6,
+  0x910343ff, 0xd61f0200]
+
+def fast_returnCode : List (BitVec 32) := [
+  0xd50324df, 0xd10203ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xad0207e0, 0xad030fe2,
+  0xaa1f03e0, 0x910003e1, 0x94000000, 0xaa0003f0,
+  0xa94007e0, 0xa9410fe2, 0xa94217e4, 0xa9431fe6,
+  0xad4207e0, 0xad430fe2, 0x910203ff, 0xd61f0200]
+
+def int_entryCode : List (BitVec 32) := [
+  0xd50324df, 0xd10143ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xa9047be8, 0xaa1003e0,
+  0x910003e1, 0x94000000, 0xaa0003f0, 0xa94007e0,
+  0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8,
+  0x910143ff, 0xd61f0200]
+
+def int_returnCode : List (BitVec 32) := [
+  0xd50324df, 0xd10103ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xaa1f03e0, 0x910003e1,
+  0x94000000, 0xaa0003f0, 0xa94007e0, 0xa9410fe2,
+  0xa94217e4, 0xa9431fe6, 0x910103ff, 0xd61f0200]
 -- END TEXT
 
 open Isa AArch64
@@ -101,13 +137,14 @@ theorem call_alignment (sp : Addr) (aligned : sp &&& 15 = 0) :
 -- Symbolic register provenance. A call destroys every live register except SP.
 -- Frame contents may be edited at x0 and x30 by the callback boundary.
 inductive Cell where
-  | g (i : Nat) | v (i : Nat) | nzcv | fpcr | fpsr | other
+  | g (i : Nat) | v (i : Nat) | nzcv | fpcr | fpsr | other | destination | replacement | caller | pending
   deriving DecidableEq, Repr
 
 structure Frame where
   live : Cell → Cell := id
   slot : Nat → Cell := fun _ => .other
   sp : Nat := 800
+  pc : Cell := .other
 
 def move (f : Frame) (load : Bool) (r : Cell) (off : Nat) : Frame :=
   if load then {f with live := fun c => if c = r then f.slot off else f.live c}
@@ -140,4 +177,94 @@ theorem frame_round_trip :
   rw [assembled_return,assembled_frame,assembled_override]
   decide +kernel
 
+end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+theorem helpers :
+    tls_addressCode.map decode = [.sys true 0xd51bd040 0,.address 1,.tlsLoad 0,.tlsAdd,.indirect 30] ∧
+    fast_overrideCode.map decode = [.hint,.indirect 30] := by decide +kernel
+
+theorem tls_result (s : State) (page offset : Addr) :
+    let a := execute s (.sys true 0xd51bd040 0) 0 0
+    let b := execute a (.address 1) page 0
+    let c := execute b (.tlsLoad offset) 0 0
+    let r := execute (execute c .tlsAdd 0 0) (.indirect 30) 0 0
+    r.x 0 = s.tpidr_el0 + read s.mem (page + offset) 8 ∧ r.pc = s.x 30 ∧ r.sp = s.sp :=
+  ⟨rfl,rfl,rfl⟩
+
+theorem override_exit (s : State) (fast : Bool) :
+    let a := if fast then s else execute (execute s (.pair true false 16 17 0) 0 0) (.adjust 32) 0 0
+    let r := execute a (.indirect 30) 0 0
+    r.pc = s.x 30 ∧ r.x 0 = s.x 0 ∧ r.sp = s.sp + (if fast then 0 else 32) := by
+  cases fast <;> simp [execute,reg,put]
+  rfl
+
+def quick (leave intOnly : Bool) :=
+  if leave then (if intOnly then int_returnCode else fast_returnCode)
+  else (if intOnly then int_entryCode else fast_entryCode)
+
+def runOp (intOnly replace : Bool) (s : CallFrame.State) : Op → CallFrame.State
+  | .hint => s
+  | .adjust n => {s with sp := (s.sp + n.toInt).toNat}
+  | .pair load vec a b off =>
+    let p := s.sp + off.toNat
+    let t := {s with valid := s.valid && !(intOnly && vec)}
+    CallFrame.access (CallFrame.access t load vec a p) load vec b (p + if vec then 16 else 8)
+  | .mov d r => {s with g := CallFrame.set s.g d (s.g r)}
+  | .fromSP d => {s with g := CallFrame.set s.g d .unknown}
+  | .branch true => CallFrame.dispatch s true intOnly replace s.sp
+  | .indirect r => {s with pc := s.g r}
+  | _ => {s with valid := false}
+
+theorem quick_preservation (leave intOnly replace : Bool) (legal : (leave && replace) = false) :
+    CallFrame.preserved (((quick leave intOnly).map decode).foldl (runOp intOnly replace) {})
+      true leave intOnly replace = true := by
+  cases leave <;> cases intOnly <;> cases replace <;> first | contradiction | decide +kernel
+
+def intStep (call : State → State) (s : State) (op : Op) :=
+  match op with
+  | .branch true => call s
+  | _ => execute s op 0 0
+
+theorem int_vectors (call : State → State) (integer : ∀ s, (call s).q = s.q)
+    (s : State) (leave : Bool) :
+    (((quick leave true).map decode).foldl (intStep call) s).q = s.q := by
+  cases leave
+  · exact integer _
+  · exact integer _
+end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+def fullStep (resume replace pending : Bool) (f : Frame) : Op → Frame
+  | .branch true =>
+    {f with live := fun c => if c = .g 0 then .destination else .other
+            slot := fun i =>
+              if replace && i == 0 then .replacement
+              else if resume && i == 240 then .caller
+              else if pending && i == 240 then .pending
+              else f.slot i}
+  | .indirect r => {f with pc := f.live (.g r)}
+  | op => trace f op
+
+theorem full_transfer (resume replace pending : Bool)
+    (entryOnly : (resume && (replace || pending)) = false)
+    (exclusive : (replace && pending) = false) :
+    let step := fullStep resume replace pending
+    let atTail := ((returnCode.map decode).take 4 ++ entryCode.map decode).foldl step {}
+    let f := ((overrideCode.map decode).take (if resume || replace then 4 else 3)).foldl step atTail
+    atTail.pc = .destination ∧ atTail.sp = 768 ∧
+    f.pc = (if resume then .caller else if replace then .g 30 else .destination) ∧
+    f.live (.g 0) = (if replace then .replacement else .g 0) ∧
+    f.live (.g 30) = (if resume then .caller else if pending then .pending else .g 30) ∧
+    preserved {f with live := fun c => if (c = Cell.g 0 ∨ c = Cell.g 30) then c else f.live c} = true := by
+  rw [assembled_return,assembled_frame,assembled_override]
+  cases resume <;> cases replace <;> cases pending <;> first | contradiction | decide +kernel
 end AArch64Dispatcher

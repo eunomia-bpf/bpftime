@@ -81,3 +81,35 @@ fn arm_boundaries() {
         }
     }
 }
+
+#[test]
+fn sixteen_byte_probes() {
+    use inline_hook_core::patch;
+    for landing in [false, true] {
+        let off = if landing { 4 } else { 0 };
+        let mut code = [0xcc; 32];
+        code[..16].fill(0x90);
+        let mut words = [0xd503201f; 3];
+        if landing {
+            code[..4].copy_from_slice(&[0xf3, 15, 30, 250]);
+            words[0] = 0xd50324df;
+        }
+        for base in [0x10000, 0x30000] {
+            let mut body = [0; 384];
+            let p = patch::intel(&code, &[], 0x20000, false, base, &mut body).unwrap();
+            assert_eq!((p.at, p.len), (0x20000 + off, 5));
+            assert_eq!((p.at + 5).wrapping_add_signed(p.word as i32 as isize), base);
+            assert_eq!(&body[4..9], &[0x90; 5]);
+            let jump = x::decode(&body[9..]).unwrap();
+            assert_eq!(
+                x::target(&body[9..], base as u64 + 137, jump).unwrap(),
+                (p.at + 5) as u64
+            );
+            let p = patch::arm64(words, 0x20000, true, base, &mut body).unwrap();
+            assert_eq!((p.at, p.len), (0x20000 + off, 4));
+            assert_eq!(a::target(p.word, p.at as u64), Some(base as u64));
+            let back = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            assert_eq!(a::target(back, base as u64 + 132), Some((p.at + 4) as u64));
+        }
+    }
+}

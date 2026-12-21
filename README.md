@@ -78,6 +78,26 @@ Serialize cold operations and keep modules and callback data alive until
 release. See the [bpftime integration guide](docs/bpftime-integration.md)
 for register mapping, recovery, fork and signal requirements.
 
+## Calling conventions
+
+The default preserves the full register snapshot. For standard function entries,
+combine one of the following with the installation flags for inline or GOT hooks.
+
+* `IH_FAST_ABI` preserves the integer argument and result registers, XMM0–7
+  on entry and XMM0–1 on return on x86, or Q0–7 on entry and Q0–3 on return
+  on Arm. The callback may use SIMD. The stubs also forward AL, R10 and the
+  Arm indirect result pointer X8. Use full mode for x87 results, wide vector
+  arguments or results, nonstandard conventions and arbitrary instruction sites.
+* `IH_INT_ONLY` omits vector saves. Every callback and everything it calls must
+  leave FP and SIMD untouched. Inspect optimized code even for integer source.
+
+Both fast modes provide integer entry arguments, IP, entry SP and the primary
+result register. On leave, arguments are zero. The `flags` and `gpr` fields
+are zero throughout. Override supplies a single integer or pointer result and
+skips the original and leave. Combining both fast flags returns `-22`.
+On Arm, fast leave uses `br x16` to the caller. Use full mode when a guarded
+caller requires a return instruction at that boundary.
+
 ## Architecture and limits
 
 - [Core](core/src) forbids unsafe Rust. It decodes supported x86 forms,
@@ -97,38 +117,35 @@ for register mapping, recovery, fork and signal requirements.
 
 | Check | Result |
 | --- | --- |
-| Lean 4 | 186 theorem declarations and a package-wide dependency audit |
-| Dispatch text | 247 x86-64 bytes and 93 AArch64 words checked against assembled objects |
+| Lean 4 | 85/85 extracted functions named directly in theorem statements, package-wide dependency audit |
+| Dispatch text | 562 x86-64 bytes and 180 AArch64 words checked against assembled objects |
 | Instruction tests | Native x86-64 and QEMU AArch64 compared with the Lean evaluators |
 | Release linkage | Panic sentinel absent, seven exports on each target |
-| Core tests | 12 native and 10 emulated tests passed, 3,757,646 installed instruction lengths matched |
+| Core tests | 13 native and 11 emulated tests passed, 3,757,646 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,872 lines including assembly, build script and header |
+| Production size | 2,995 lines including assembly, build script and header |
 
-The safe Rust core accounts for 1,508 lines (52.51%). The remaining
-1,364 lines (47.49%) comprise 898 lines of ABI Rust, 388 of assembly, 22 of
-build script and 56 of C declarations and comments. This split measures the
-code boundary. Individual proofs establish specific properties within it.
-
-[Verification scope](docs/verification.md) describes the extracted functions,
-proved properties and dispatcher checks. Full instruction coverage, callback
-behavior, concurrent execution and native Arm latency remain open.
+The safe Rust core contains 1,572 lines (52.49%). The other 1,423 lines
+include 964 lines of ABI Rust, 376 of assembly, 22 of build script and 61 of
+C declarations and comments. The [proof scope](docs/verification.md) explains
+the distinction between function references, instruction semantics, register
+transfer checks and end-to-end guarantees.
 
 ### Pinned x86_64 latency
 
-Earlier comparison with Gum, in median ns/call over five million-call samples per mode on CPU 0.
-The [current paired measurements](docs/results.md#round-6-verification-and-performance) compare both revisions.
-The GOT column uses a writable slot fixture.
+Median ns per call on CPU 0. Each drop is the full median minus the fast
+median. Each process measured five samples of one million calls.
 
-| Mode | Inline | GOT callback | Frida Gum 17.27.6 |
-| --- | ---: | ---: | ---: |
-| Entry | 103.41 | 103.49 | 108.83 |
-| Return | 212.10 | 211.88 | 177.24 |
-| Integer override | 103.56 | 102.61 | 258.06 |
+| Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline entry | 103.72 | 31.73 | 71.99 | 30.52 | 73.20 |
+| Inline return | 212.73 | 67.53 | 145.20 | 67.93 | 144.80 |
+| Inline override | 103.49 | 31.20 | 72.29 | 31.07 | 72.42 |
+| GOT entry | 103.20 | 30.40 | 72.80 | 31.85 | 71.35 |
+| GOT return | 212.35 | 68.62 | 143.73 | 67.37 | 144.98 |
+| GOT override | 102.90 | 31.38 | 71.52 | 31.30 | 71.60 |
 
-Direct pointer override measured 2.08 ns without callback dispatch. Run
-`taskset -c 0 ./benchmarks/run.sh` on a host with CPU 0 available. See
-[measurements and commands](docs/results.md) for baselines, 64-site attach
-costs, RSS, stripped sizes and limitations.
+Run `./benchmarks/run.sh` on an x86-64 host with CPU 0 available. See the
+[results](docs/results.md) for setup, limitations and earlier comparisons.
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)

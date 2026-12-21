@@ -15,6 +15,15 @@ structure State where
   halted : Bool := false
   fault : Bool := false
 
+-- Legacy region of the extended state, byte offset 160.
+def State.xmm (s : State) (r : Reg) : BitVec 128 :=
+  s.xsave_state.extractLsb' (1280 + 128*r.val) 128
+
+def putXmm (s : State) (r : Reg) (v : BitVec 128) : State :=
+  let off := 1280 + 128*r.val
+  let mask := (~~~(0 : BitVec 128)).zeroExtend 21504 <<< off
+  {s with xsave_state := (s.xsave_state &&& ~~~mask) ||| (v.zeroExtend 21504 <<< off)}
+
 def put (s : State) (r : Reg) (v : Addr) : State :=
   {s with gpr := fun i => if i == r then v else s.gpr i}
 
@@ -60,6 +69,7 @@ inductive Op where
   | save (restore : Bool)
   | guardTest | guardSet (locked : Bool)
   | addTLS | alignSP | testMask | testSite | clearDX
+  | movaps (load : Bool) (r : Reg) (offset : Addr) | jump11
   | destination | original | reload | transfer
   deriving DecidableEq, Repr
 
@@ -119,6 +129,11 @@ def decode (b : Bytes) : Nat × Op :=
   else if a == 73 && c == 139 && d == 67 && b 3 == 40 then (4,.original)
   else if a == 76 && c == 139 && d == 28 && b 3 == 36 then (4,.reload)
   else if a == 62 && c == 255 && d == 100 && b 3 == 36 && b 4 == 128 then (5,.transfer)
+  else if a == 62 && c == 65 && d == 255 && b 3 == 227 then (4,.jump11)
+  else if a == 15 && (c == 40 || c == 41) && b 3 == 36 && (d &&& 199 == 4 || d &&& 199 == 68) then
+    let disp := d >= 64
+    (if disp then 5 else 4,.movaps (c == 40) (Fin.ofNat 16 (d / 8 % 8))
+      (if disp then (b 4).signExtend 64 else 0))
   else (0,.invalid)
 
 def execute (s : State) (op : Op) (next : Addr) : State :=
@@ -178,6 +193,12 @@ def execute (s : State) (op : Op) (next : Addr) : State :=
   | .destination => {t with mem := write s.mem (s.gpr 5-8) 8 (s.gpr 0)}
   | .original => put t 0 (data (s.gpr 11+40))
   | .reload => put t 11 (data sp)
+  | .jump11 => {t with rip := s.gpr 11}
+  | .movaps load r off =>
+    let p := sp + off
+    if p &&& 15 != 0 then {s with fault := true}
+    else if load then putXmm t r (read s.mem p 16)
+    else {t with mem := write s.mem p 16 (s.xmm r)}
   | .transfer => {t with rip := data (sp-128)}
   | .invalid => {s with fault := true}
 

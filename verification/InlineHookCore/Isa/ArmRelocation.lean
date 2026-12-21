@@ -591,3 +591,29 @@ theorem address_step (w z : U32) (pc dst : U64) (s : AArch64.State)
   have reg := submask _ _ _ 31 m (by decide)
   simp only [AArch64.step, ready,Bool.false_eq_true,ite_false,da,ta,db,tb,reg,t]
   rfl
+
+theorem landing_steps (s : AArch64.State) (ready : s.fault = false) :
+    let a := AArch64.step s 0xd50324df
+    a = {s with pc := s.pc+4} ∧
+    AArch64.step a 0xd503233f =
+      AArch64.put {s with pc := s.pc+8} 30 (s.signIA (s.x 30) s.sp) := by
+  have bti : AArch64.decode 0xd50324df = .hint := by decide +kernel
+  have pac : AArch64.decode 0xd503233f = .pac := by decide +kernel
+  simp only [AArch64.step,ready,Bool.false_eq_true,ite_false,bti,pac,AArch64.execute,
+    BitVec.add_assoc]
+  exact ⟨trivial,rfl⟩
+
+theorem extracted_continuation (s : AArch64.State) (pc dest : U64) (word : U32)
+    (ready : s.fault = false) (h : aarch64.branch pc dest = ok (.Ok word)) :
+    AArch64.step {s with pc := pc.bv} word.bv = {s with pc := dest.bv} := by
+  unfold aarch64.branch at h
+  have eq := (relocated_branch_step _ _ _ _ s ready (by rfl) h).2
+  have dec : AArch64.decode 0x14000000 = .branch false := by decide +kernel
+  have addr (p : Isa.Addr) : AArch64.target 0x14000000 p = p := by
+    change p + 0 = p
+    exact BitVec.add_zero p
+  change AArch64.step {s with pc := pc.bv} word.bv =
+    AArch64.step {s with pc := dest.bv} 0x14000000 at eq
+  rw [eq,AArch64.step,ready,dec]
+  simp [AArch64.execute,addr]
+  exact addr _

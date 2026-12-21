@@ -34,7 +34,12 @@ and a new attach. Serialize cold attach/reclaim operations in the manager and ex
 other uses of a handle during reclamation. A reclaimed handle is invalid.
 `ih_enable` and `ih_detach` can race with callers; they do not wait for callbacks.
 
-Convert the callback snapshot into bpftime's existing `pt_regs` rather than
+Use the default register contract for a complete snapshot. With either fast flag,
+only the entry argument registers, result, IP and SP have portable values. Return
+callbacks receive the result, IP and entry SP. The flags and GPR arrays are zero.
+See [calling conventions](../README.md#calling-conventions) for restrictions.
+
+Convert the full callback snapshot into bpftime's existing `pt_regs` rather than
 forwarding the original through a C function-pointer cast. On x86, `gpr[0..16]`
 is `ax,bx,cx,dx,si,di,bp,sp,r8,r9,r10,r11,r12,r13,r14,r15`; `flags` and `ip`
 are separate. Initialize `pt_regs` to zero and synthesize x86 user selectors
@@ -72,8 +77,8 @@ exclude execution of the entire target page(s) while permissions change
 RX -> RW -> RX. `IH_LIVE` requires no caller-established quiescence and keeps
 the target executable through RX -> RWX -> RX. Kernel denial returns an error;
 there is no fallback that removes execute permission from concurrent callers.
-Generated trampoline code remains W^X in both modes. Flags zero or unknown flags
-return `-95`.
+Generated trampoline code remains W^X in both modes. Zero flags return `-95`.
+Unknown bits and mutually exclusive combinations return `-22`.
 
 Live x86 patching preserves ENDBR, then requires an eight-byte-aligned patch
 address whose first instruction is exactly eight bytes. A single AtomicU64 store

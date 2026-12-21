@@ -19,14 +19,15 @@ static int replacement(int x) { (void)x; return 123; }
 extern int call(int);
 static void *worker(void *p) { (void)p;while(!atomic_load(&stop)) assert(call(-7)==7); return 0; }
 static unsigned long long now(void) {struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (unsigned long long)t.tv_sec*1000000000+t.tv_nsec;}
-int main(void) {
+static void exercise(uint64_t mode) {
+ atomic_store(&stop,0);atomic_store(&hits,0);atomic_store(&returns,0);
  void **slot=0;assert(ih_got_find("","abs",&slot)==0 && slot);
  void *original=atomic_load((_Atomic(void*)*)slot);
  assert(ih_pointer_replace(slot,original,(void*)replacement)==0);assert(call(-7)==123);
  assert(ih_pointer_replace(slot,(void*)replacement,original)==0);assert(call(-7)==7);
  assert(ih_got_find("","missing_symbol_ih",&slot)==-95);
  assert(ih_got_find("","abs",&slot)==0);
- ih_options o={entry,leave,0,0,IH_LIVE};ih_site *s=0;
+ ih_options o={entry,leave,0,0,IH_LIVE|mode};ih_site *s=0;
  pthread_t t[8];for(unsigned i=0;i<8;i++)assert(pthread_create(t+i,0,worker,0)==0);
  assert(ih_got_attach(slot,&o,&s)==0);
  ih_site *stale=s,*duplicate=0;
@@ -51,5 +52,10 @@ int main(void) {
  o.entry=entry;o.leave=leave;assert(ih_got_attach(slot,&o,&s)==0);assert(cross(-7)==7);
  assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);assert(dlclose(module)==0);
  puts("GOT shared-library module filter: PASS");
+}
+int main(void) {
+ exercise(0);
+ exercise(IH_FAST_ABI);
+ exercise(IH_INT_ONLY);
  return 0;
 }

@@ -49,6 +49,7 @@ inductive Op where
   | fromSP (dst : Nat)
   | indirect (src : Nat)
   | sys (load : Bool) (code : Word) (r : Nat)
+  | tlsLoad (offset : Addr) | tlsAdd
   | hint | pac | invalid
   deriving DecidableEq, Repr
 
@@ -91,6 +92,8 @@ def decode (w : Word) : Op :=
   else if w == 0xd503233f then .pac
   else if w &&& 0xffdfffe0 == 0xd51b4200 || w &&& 0xffdfffc0 == 0xd51b4400 ||
           w &&& 0xffffffe0 == 0xd53bd040 then .sys (w.getLsbD 21) (w &&& 0xffdfffe0) r
+  else if w &&& 0xffc003ff == 0xf9400021 then .tlsLoad (imm <<< 3)
+  else if w == 0x8b010000 then .tlsAdd
   else .invalid
 
 def target (w : Word) (pc : Addr) : Addr :=
@@ -145,6 +148,8 @@ def execute (s : State) (op : Op) (dest next : Addr) : State :=
       | 0xd51b4200 => {t with nzcv := reg s r &&& 0xf0000000}
       | 0xd51b4400 => {t with fpcr := (reg s r).setWidth 32}
       | _ => {t with fpsr := (reg s r).setWidth 32}
+  | .tlsLoad off => put t 1 (read s.mem (reg s 1 + off) 8)
+  | .tlsAdd => put t 0 (reg s 0 + reg s 1)
   | .hint => t
   | .pac => put t 30 (s.signIA (reg s 30) s.sp)
   | .invalid => {s with fault := true}

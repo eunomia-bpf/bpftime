@@ -13433,6 +13433,339 @@ def return_stack.reserve_next
        ok (core.option.Option.Some i)
   else ok core.option.Option.None
 
+/-- [inline_hook_core::thunk::mode]:
+    Source: 'core/src/thunk.rs', lines 81:0-86:1
+    Visibility: public -/
+def thunk.mode
+  (flags : Std.U64) : RustM (core.result.Result Std.U64 Error) := do
+  if flags > 31#u64
+  then ok (core.result.Result.Err Error.Invalid)
+  else
+    let i ← lift (flags &&& 24#u64)
+    if i = 24#u64
+    then ok (core.result.Result.Err Error.Invalid)
+    else
+      let i1 ← lift (flags &&& 3#u64)
+      if i1 = 3#u64
+      then ok (core.result.Result.Err Error.Invalid)
+      else
+        let i2 ← lift (flags &&& 7#u64)
+        if i2 = 5#u64
+        then ok (core.result.Result.Err Error.Invalid)
+        else let i3 ← lift (flags &&& 24#u64)
+             ok (core.result.Result.Ok i3)
+
+/-- [inline_hook_core::thunk::FAST_X]
+    Source: 'core/src/thunk.rs', lines 88:0-88:56 -/
+@[global_simps, irreducible]
+def thunk.FAST_X : Array Std.U8 6#usize :=
+  Array.make 6#usize [ 243#u8, 15#u8, 30#u8, 250#u8, 73#u8, 187#u8 ]
+
+/-- [inline_hook_core::thunk::FAST_A]
+    Source: 'core/src/thunk.rs', lines 89:0-89:86 -/
+@[global_simps, irreducible]
+def thunk.FAST_A : Array Std.U8 16#usize :=
+  Array.make 16#usize [
+    223#u8, 36#u8, 3#u8, 213#u8, 112#u8, 0#u8, 0#u8, 88#u8, 145#u8, 0#u8, 0#u8,
+    88#u8, 32#u8, 2#u8, 31#u8, 214#u8
+    ]
+
+/-- [inline_hook_core::thunk::check_fast]:
+    Source: 'core/src/thunk.rs', lines 117:0-142:1 -/
+def thunk.check_fast
+  (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
+  (target : Std.U64) (b : Slice Std.U8) :
+  RustM (core.result.Result Unit Error)
+  := do
+  if machine = 62#u16
+  then
+    let r ← window b 0#usize 6#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let b1 ←
+        core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+          core.U8.Insts.CoreCmpPartialEqU8 val thunk.FAST_X
+      if b1
+      then ok (core.result.Result.Err Error.Validation)
+      else
+        let r1 ← window b 6#usize 8#usize
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let a ← core.num.U64.to_le_bytes site
+          let b2 ←
+            core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+              core.U8.Insts.CoreCmpPartialEqU8 val1 a
+          if b2
+          then ok (core.result.Result.Err Error.Validation)
+          else
+            let r2 ← window b 14#usize 6#usize
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let b3 ←
+                core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+                  core.U8.Insts.CoreCmpPartialEqU8 val2
+                  (Array.make 6#usize [
+                    255#u8, 37#u8, 0#u8, 0#u8, 0#u8, 0#u8
+                    ])
+              if b3
+              then ok (core.result.Result.Err Error.Validation)
+              else
+                let r3 ← window b 20#usize 8#usize
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let a1 ← core.num.U64.to_le_bytes dispatch
+                  let b4 ←
+                    core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+                      core.U8.Insts.CoreCmpPartialEqU8 val3 a1
+                  if b4
+                  then ok (core.result.Result.Err Error.Validation)
+                  else ok (core.result.Result.Ok ())
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    Unit (core.convert.From.Blanket Error) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Unit (core.convert.From.Blanket Error) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            Unit (core.convert.From.Blanket Error) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        Unit (core.convert.From.Blanket Error) residual
+  else
+    let r ← window b 0#usize 16#usize
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let b1 ←
+        core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+          core.U8.Insts.CoreCmpPartialEqU8 val thunk.FAST_A
+      if b1
+      then ok (core.result.Result.Err Error.Validation)
+      else
+        let r1 ← window b 16#usize 8#usize
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let a ← core.num.U64.to_le_bytes site
+          let b2 ←
+            core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+              core.U8.Insts.CoreCmpPartialEqU8 val1 a
+          if b2
+          then ok (core.result.Result.Err Error.Validation)
+          else
+            let r2 ← window b 24#usize 8#usize
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let a1 ← core.num.U64.to_le_bytes dispatch
+              let b3 ←
+                core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+                  core.U8.Insts.CoreCmpPartialEqU8 val2 a1
+              if b3
+              then ok (core.result.Result.Err Error.Validation)
+              else
+                let r3 ← window b 64#usize 4#usize
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let b4 ←
+                    core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+                      core.U8.Insts.CoreCmpPartialEqU8 val3
+                      (Array.make 4#usize [ 223#u8, 36#u8, 3#u8, 213#u8 ])
+                  if b4
+                  then ok (core.result.Result.Err Error.Validation)
+                  else
+                    let r4 ← window b 68#usize 4#usize
+                    let cf4 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                    match cf4 with
+                    | core.ops.control_flow.ControlFlow.Continue val4 =>
+                      let i ← core.num.U64.wrapping_add pc 68#u64
+                      let r5 ← aarch64.branch i target
+                      let cf5 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val5 =>
+                        let a2 ← core.num.U32.to_le_bytes val5
+                        let b5 ←
+                          core.Shared0Slice.Insts.CoreCmpPartialEqArray.ne
+                            core.U8.Insts.CoreCmpPartialEqU8 val4 a2
+                        if b5
+                        then ok (core.result.Result.Err Error.Validation)
+                        else ok (core.result.Result.Ok ())
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          Unit (core.convert.From.Blanket Error) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Unit (core.convert.From.Blanket Error) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    Unit (core.convert.From.Blanket Error) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Unit (core.convert.From.Blanket Error) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            Unit (core.convert.From.Blanket Error) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        Unit (core.convert.From.Blanket Error) residual
+
+/-- [inline_hook_core::thunk::fast]:
+    Source: 'core/src/thunk.rs', lines 92:0-116:1
+    Visibility: public -/
+def thunk.fast
+  (machine : Std.U16) (pc : Std.U64) (site : Std.U64) (dispatch : Std.U64)
+  (target : Std.U64) :
+  RustM (core.result.Result (Array Std.U8 80#usize) Error)
+  := do
+  let b ← core.array.repeat 80#usize core.U8.Insts.CoreCloneClone 0#u8
+  match machine with
+  | 62#uscalar =>
+    let (s, as_mut_slice_back) ← core.array.Array.as_mut_slice b
+    let s1 ← core.array.Array.as_slice thunk.FAST_X
+    let (r, s2) ← write s 0#usize s1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let b1 := as_mut_slice_back s2
+      let (s3, as_mut_slice_back1) ← core.array.Array.as_mut_slice b1
+      let a ← core.num.U64.to_le_bytes site
+      let s4 ← core.array.Array.as_slice a
+      let (r1, s5) ← write s3 6#usize s4
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let b2 := as_mut_slice_back1 s5
+        let (s6, as_mut_slice_back2) ← core.array.Array.as_mut_slice b2
+        let s7 ←
+          core.array.Array.as_slice
+            (Array.make 6#usize [ 255#u8, 37#u8, 0#u8, 0#u8, 0#u8, 0#u8 ])
+        let (r2, s8) ← write s6 14#usize s7
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let b3 := as_mut_slice_back2 s8
+          let (s9, as_mut_slice_back3) ← core.array.Array.as_mut_slice b3
+          let a1 ← core.num.U64.to_le_bytes dispatch
+          let s10 ← core.array.Array.as_slice a1
+          let (r3, s11) ← write s9 20#usize s10
+          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let b4 := as_mut_slice_back3 s11
+            let s12 ← core.array.Array.as_slice b4
+            let r4 ← thunk.check_fast machine pc site dispatch target s12
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue _ =>
+              ok (core.result.Result.Ok b4)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+                residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+  | 183#uscalar =>
+    let (s, as_mut_slice_back) ← core.array.Array.as_mut_slice b
+    let s1 ← core.array.Array.as_slice thunk.FAST_A
+    let (r, s2) ← write s 0#usize s1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let b1 := as_mut_slice_back s2
+      let (s3, as_mut_slice_back1) ← core.array.Array.as_mut_slice b1
+      let a ← core.num.U64.to_le_bytes site
+      let s4 ← core.array.Array.as_slice a
+      let (r1, s5) ← write s3 16#usize s4
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let b2 := as_mut_slice_back1 s5
+        let (s6, as_mut_slice_back2) ← core.array.Array.as_mut_slice b2
+        let a1 ← core.num.U64.to_le_bytes dispatch
+        let s7 ← core.array.Array.as_slice a1
+        let (r2, s8) ← write s6 24#usize s7
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let b3 := as_mut_slice_back2 s8
+          let (s9, as_mut_slice_back3) ← core.array.Array.as_mut_slice b3
+          let s10 ←
+            core.array.Array.as_slice
+              (Array.make 4#usize [ 223#u8, 36#u8, 3#u8, 213#u8 ])
+          let (r3, s11) ← write s9 64#usize s10
+          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let b4 := as_mut_slice_back3 s11
+            let (s12, as_mut_slice_back4) ← core.array.Array.as_mut_slice b4
+            let i ← core.num.U64.wrapping_add pc 68#u64
+            let r4 ← aarch64.branch i target
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let a2 ← core.num.U32.to_le_bytes val
+              let s13 ← core.array.Array.as_slice a2
+              let (r5, s14) ← write s12 68#usize s13
+              let cf5 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                let b5 := as_mut_slice_back4 s14
+                let s15 ← core.array.Array.as_slice b5
+                let r6 ← thunk.check_fast machine pc site dispatch target s15
+                let cf6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                match cf6 with
+                | core.ops.control_flow.ControlFlow.Continue _ =>
+                  ok (core.result.Result.Ok b5)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+                residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (Array Std.U8 80#usize) (core.convert.From.Blanket Error)
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (Array Std.U8 80#usize) (core.convert.From.Blanket Error) residual
+  | _ => ok (core.result.Result.Err Error.Unsupported)
+
 /-- [inline_hook_core::x86::{impl core::clone::Clone for inline_hook_core::x86::Relative}::clone]:
     Source: 'core/src/x86.rs', lines 5:9-5:14
     Visibility: public -/

@@ -9,20 +9,20 @@ ih_tls: .zero 1552
 .size ih_tls,4288
 .text
 .hidden ih_dispatch
-.hidden ih_tls_address
-.global ih_tls_address
-.type ih_tls_address,@function
-ih_tls_address:
+.hidden ih_dispatch_fast
+.macro func name
+  .hidden \name
+  .global \name
+  .type \name,@function
+\name:
   .cfi_startproc
+.endm
+func ih_tls_address
   mov rax, qword ptr fs:0
   add rax, qword ptr [rip+ih_tls@gottpoff]
   ret
   .cfi_endproc
-.hidden ih_return
-.global ih_return
-.type ih_return,@function
-ih_return:
-  .cfi_startproc
+func ih_return
   .cfi_undefined rip
   endbr64
   lea rsp,[rsp-128]
@@ -32,11 +32,7 @@ ih_return:
   mov r11,0
   jmp ih_entry
   .cfi_endproc
-.hidden ih_override
-.global ih_override
-.type ih_override,@function
-ih_override:
-  .cfi_startproc
+func ih_override
   .cfi_def_cfa rsp,144
   endbr64
   lea rsp,[rsp+136]
@@ -44,58 +40,19 @@ ih_override:
   ret
   .cfi_endproc
 .hidden IH_XSAVE_MASK
-.hidden ih_entry
-.global ih_entry
-.type ih_entry,@function
-ih_entry:
-  .cfi_startproc
+func ih_entry
   .cfi_def_cfa rsp,144
   endbr64
   .cfi_offset r11,-144
   pushfq
   .cfi_adjust_cfa_offset 8
-  push rax
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rax,-160
-  push rcx
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rcx,-168
-  push rdx
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rdx,-176
-  push rbx
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rbx,-184
-  push rbp
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rbp,-192
-  push rsi
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rsi,-200
-  push rdi
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset rdi,-208
-  push r8
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r8,-216
-  push r9
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r9,-224
-  push r10
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r10,-232
-  push r12
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r12,-240
-  push r13
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r13,-248
-  push r14
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r14,-256
-  push r15
-  .cfi_adjust_cfa_offset 8
-  .cfi_offset r15,-264
+  .set depth,152
+  .irp r,rax,rcx,rdx,rbx,rbp,rsi,rdi,r8,r9,r10,r12,r13,r14,r15
+    push \r
+    .cfi_adjust_cfa_offset 8
+    .set depth,depth+8
+    .cfi_offset \r,-depth
+  .endr
   .cfi_def_cfa rsp,264
   // Both entry (rsp%16=8) and return (rsp%16=0) share a dynamic alignment.
   mov r13,r11
@@ -143,49 +100,14 @@ ih_entry:
 .Lrestore:
   mov rsp,rbp
   .cfi_def_cfa rsp,264
-  pop r15
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r15
-  pop r14
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r14
-  test r13,r13 // zero only on the return path, pops preserve ZF
-  pop r13
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r13
-  pop r12
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r12
-  pop r10
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r10
-  pop r9
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r9
-  pop r8
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore r8
-  pop rdi
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rdi
-  pop rsi
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rsi
-  pop rbp
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rbp
-  pop rbx
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rbx
-  pop rdx
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rdx
-  pop rcx
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rcx
-  pop rax
-  .cfi_adjust_cfa_offset -8
-  .cfi_restore rax
+  .irp r,r15,r14,r13,r12,r10,r9,r8,rdi,rsi,rbp,rbx,rdx,rcx,rax
+    .ifc \r,r13
+      test r13,r13
+    .endif
+    pop \r
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore \r
+  .endr
   jz .Lresume
   .cfi_remember_state
   popfq
@@ -206,4 +128,64 @@ ih_entry:
   .cfi_adjust_cfa_offset 128
   ret 256
   .cfi_endproc
+
+func ih_fast_override
+  endbr64
+  ret
+  .cfi_endproc
+
+.macro fast name,leave,bytes
+func \name
+  endbr64
+  .if \leave
+    .cfi_undefined rip
+    push rdx
+    push rax
+    mov r11,0
+  .else
+    lea rsp,[rsp-8]
+    .irp r,r10,rax,r9,r8,rcx,rdx,rsi,rdi
+      push \r
+    .endr
+  .endif
+  .cfi_adjust_cfa_offset 72-56*\leave
+  mov rdi,r11
+  mov rsi,rsp
+  .if \bytes
+    lea rsp,[rsp-\bytes]
+    .cfi_adjust_cfa_offset \bytes
+    .irp i,0,1,2,3,4,5,6,7
+      .if 16*\i < \bytes
+        movaps [rsp+16*\i],xmm\i
+      .endif
+    .endr
+  .endif
+  call ih_dispatch_fast
+  mov r11,rax
+  .if \bytes
+    .irp i,0,1,2,3,4,5,6,7
+      .if 16*\i < \bytes
+        movaps xmm\i,[rsp+16*\i]
+      .endif
+    .endr
+    lea rsp,[rsp+\bytes]
+    .cfi_adjust_cfa_offset -\bytes
+  .endif
+  .if \leave
+    pop rax
+    pop rdx
+  .else
+    .irp r,rdi,rsi,rdx,rcx,r8,r9,rax,r10
+      pop \r
+    .endr
+    lea rsp,[rsp+8]
+  .endif
+  .cfi_adjust_cfa_offset -72+56*\leave
+  notrack jmp r11
+  .cfi_endproc
+.endm
+fast ih_fast_entry,0,128
+fast ih_fast_return,1,32
+fast ih_int_entry,0,0
+fast ih_int_return,1,0
 .section .note.GNU-stack,"",@progbits

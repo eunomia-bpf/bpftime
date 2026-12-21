@@ -25,6 +25,11 @@ typedef struct ih_options {
 /* x86 only, combine with IH_LIVE: caller owns unreachable five-byte NOP/INT3
  * padding before an aligned 66 90 entry. No incoming branches into padding. */
 #define IH_HOTPATCH UINT64_C(4)
+/* Fast modes require standard function entry. flags and gpr are zero,
+ * leave exposes retval, ip and sp. No x87 or wide vector arguments/results.
+ * INT_ONLY requires the entire callback chain to leave FP/SIMD untouched. */
+#define IH_FAST_ABI UINT64_C(8)
+#define IH_INT_ONLY UINT64_C(16)
 int ih_attach(void *target, const ih_options *, ih_site **out);
 /* Nonblocking logical detach; callbacks already selected may finish afterwards.
  * Keep callback/user/module lifetime until quiescent reclamation. */

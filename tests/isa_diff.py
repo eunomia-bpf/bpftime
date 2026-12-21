@@ -36,6 +36,16 @@ val: .quad 0x7fffffffffffffff
 final:
  pop r11
  lea rsp,[rsp+128]
+ push rcx
+ push rax
+ movaps xmm7,[rsp]
+ lea rsp,[rsp-16]
+ movaps [rsp],xmm7
+ pop rax
+ pop rcx
+ lea rsp,[rsp+16]
+ lea r11,[rip+observe]
+ notrack jmp r11
 observe:
  pushfq
  push r11
@@ -98,6 +108,9 @@ ptr: .quad dest
 tail:
  ldp x16,x17,[sp]
  add sp,sp,#32
+ adrp x1,val
+ ldr x1,[x1,:lo12:val]
+ add x0,x0,x1
 observe:
  sub sp,sp,#64
  stp x0,x1,[sp]
@@ -143,5 +156,5 @@ def run(arch, asm, steps):
         print(arch, steps, "steps matched")
 
 
-run("x86_64", X86, 19)
-run("aarch64", ARM, 28)
+run("x86_64", X86, 29)
+run("aarch64", ARM, 31)

@@ -58,6 +58,7 @@ pub struct Site {
     pac: bool,
     live: bool,
     hotpatch: bool,
+    mode: u64,
     entry: Option<Callback>,
     leave: Option<Callback>,
     replace: Option<Callback>,
@@ -85,6 +86,11 @@ unsafe extern "C" {
     fn ih_entry();
     fn ih_return();
     fn ih_override();
+    fn ih_fast_entry();
+    fn ih_fast_return();
+    fn ih_int_entry();
+    fn ih_int_return();
+    fn ih_fast_override();
 }
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
@@ -128,13 +134,14 @@ unsafe fn attach(
     }
     *out = core::ptr::null_mut();
     let o = &*opts;
-    if o.flags != 2 && (got != 0 || !(o.flags == 1 || cfg!(target_arch = "x86_64") && o.flags == 6))
-    {
+    let mode = engine::thunk::mode(o.flags).map_err(|e| e as i32)?;
+    let policy = o.flags & 7;
+    if policy != 2 && (got != 0 || !(policy == 1 || cfg!(target_arch = "x86_64") && policy == 6)) {
         return Err(-95);
     }
     let slots = slots();
     slots.plan(target, got).map_err(|e| e as i32)?;
-    let site = prepare(target, o, got)?;
+    let site = prepare(target, o, got, mode)?;
     let id = match slots.reserve(site as usize, target, got) {
         Ok(id) => id,
         Err(e) => {
@@ -243,7 +250,12 @@ unsafe fn release(s: *mut Site) {
     linux::unmap(code, page);
     linux::unmap(s as usize, page);
 }
-unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Site, i32> {
+unsafe fn prepare(
+    target: usize,
+    o: &Options,
+    got_slot: usize,
+    mode: u64,
+) -> Result<*mut Site, i32> {
     #[cfg(target_arch = "x86_64")]
     initialize_vectors();
     #[cfg(target_arch = "x86_64")]
@@ -263,7 +275,7 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Si
     let mut maps = [0u8; 65536];
     let n = linux::maps(&mut maps)?;
     let lines = maps.get(..n).ok_or(-28)?;
-    let pad = if o.flags == 6 { 5 } else { 0 };
+    let pad = if o.flags & 7 == 6 { 5 } else { 0 };
     let start = target.checked_sub(pad).ok_or(-95)?;
     if maps::lookup(lines, start, if got_slot == 0 { 32 + pad } else { 1 }) != Ok(5) {
         return Err(-95);
@@ -299,8 +311,9 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Si
             user: o.user,
             pac: false,
             live: o.flags & 2 != 0,
-            hotpatch: o.flags == 6,
+            hotpatch: o.flags & 7 == 6,
             got_slot,
+            mode,
         },
     );
     if let Err(e) = synthesize(&mut *s) {
@@ -367,15 +380,35 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
     let (a, b) = slot(0)?;
     let (c, d) = slot(1)?;
     let dest = if s.got_slot == 0 { base + c } else { s.target };
-    patch::entry(
-        bytes.get_mut(a..b).ok_or(-28)?,
-        base as u64,
-        site,
-        ih_entry as *const () as u64,
-        if arm { 183 } else { 62 },
-        dest as u64,
-    )
-    .map_err(|e| e as i32)?;
+    if s.mode != 0 {
+        let entry = if s.mode == 8 {
+            ih_fast_entry
+        } else {
+            ih_int_entry
+        };
+        if !arm {
+            s.original = base + c;
+        }
+        let stub = engine::thunk::fast(
+            if arm { 183 } else { 62 },
+            base as u64,
+            site,
+            entry as *const () as u64,
+            dest as u64,
+        )
+        .map_err(|e| e as i32)?;
+        engine::write(bytes, a, &stub).map_err(|e| e as i32)?;
+    } else {
+        patch::entry(
+            bytes.get_mut(a..b).ok_or(-28)?,
+            base as u64,
+            site,
+            ih_entry as *const () as u64,
+            if arm { 183 } else { 62 },
+            dest as u64,
+        )
+        .map_err(|e| e as i32)?;
+    }
     let body = bytes.get_mut(c..d).ok_or(-28)?;
     if s.got_slot != 0 {
         if !arm {
@@ -478,6 +511,38 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut Registers) -> usize {
     }
     dest
 }
+// r is the first saved integer. Return stubs supply only the result registers.
+#[no_mangle]
+unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
+    let mut storage = core::mem::MaybeUninit::<Context>::uninit();
+    let words = storage.as_mut_ptr().cast::<u64>();
+    for i in 0..core::mem::size_of::<Context>() / 8 {
+        words.add(i).write_volatile(0);
+    }
+    let c = storage.assume_init_mut();
+    let arm = cfg!(target_arch = "aarch64");
+    let n = if arm { 8 } else { 6 };
+    let ret = r.wrapping_add(9);
+    if !site.is_null() {
+        for i in 0..n {
+            c.args.as_mut_ptr().add(i).write_volatile(*r.add(i) as u64);
+        }
+        c.sp = r.add(if arm { 10 } else { 9 }) as u64;
+    }
+    let result = r.add(if arm || site.is_null() { 0 } else { 6 });
+    c.retval = *result as u64;
+    let (dest, value) = dispatch(site, c, ret);
+    if let Some(v) = value {
+        *result = v as usize;
+        #[cfg(target_arch = "aarch64")]
+        if (*site).pac {
+            *ret = authenticate(*ret, r.add(10) as usize);
+        }
+        return ih_fast_override as *const () as usize;
+    }
+    dest
+}
+#[inline(always)]
 unsafe fn dispatch(site: *mut Site, c: &mut Context, ret: *mut usize) -> (usize, Option<u64>) {
     let tls = &*ih_tls_address().cast::<Tls>();
     if site.is_null() {
@@ -523,7 +588,11 @@ unsafe fn dispatch(site: *mut Site, c: &mut Context, ret: *mut usize) -> (usize,
                 },
             );
             #[allow(unused_mut)]
-            let mut stub = ih_return as *const () as usize;
+            let mut stub = match s.mode {
+                8 => ih_fast_return,
+                16 => ih_int_return,
+                _ => ih_return,
+            } as *const () as usize;
             #[cfg(target_arch = "aarch64")]
             if s.pac {
                 stub = sign(stub, entry_sp);

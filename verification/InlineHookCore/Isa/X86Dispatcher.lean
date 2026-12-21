@@ -3,6 +3,10 @@ import InlineHookCore.Isa.X86_64
 namespace X86Dispatcher
 
 -- BEGIN TEXT
+def tls_addressCode : List (BitVec 8) := [
+  0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x03, 0x05, 0x00, 0x00, 0x00, 0x00,
+  0xc3]
+
 def returnCode : List (BitVec 8) := [
   0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0x64, 0x24, 0x80, 0x41, 0x53, 0x49, 0xc7, 0xc3, 0x00, 0x00,
   0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00]
@@ -25,6 +29,38 @@ def entryCode : List (BitVec 8) := [
   0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58, 0x74, 0x0a, 0x9d, 0x4c, 0x8b, 0x1c,
   0x24, 0x3e, 0xff, 0x64, 0x24, 0x80, 0x9d, 0x4c, 0x8b, 0x1c, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x80,
   0xc2, 0x00, 0x01]
+
+def fast_overrideCode : List (BitVec 8) := [
+  0xf3, 0x0f, 0x1e, 0xfa, 0xc3]
+
+def fast_entryCode : List (BitVec 8) := [
+  0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0x64, 0x24, 0xf8, 0x41, 0x52, 0x50, 0x41, 0x51, 0x41, 0x50,
+  0x51, 0x52, 0x56, 0x57, 0x4c, 0x89, 0xdf, 0x48, 0x89, 0xe6, 0x48, 0x8d, 0x64, 0x24, 0x80, 0x0f,
+  0x29, 0x04, 0x24, 0x0f, 0x29, 0x4c, 0x24, 0x10, 0x0f, 0x29, 0x54, 0x24, 0x20, 0x0f, 0x29, 0x5c,
+  0x24, 0x30, 0x0f, 0x29, 0x64, 0x24, 0x40, 0x0f, 0x29, 0x6c, 0x24, 0x50, 0x0f, 0x29, 0x74, 0x24,
+  0x60, 0x0f, 0x29, 0x7c, 0x24, 0x70, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc3, 0x0f, 0x28,
+  0x04, 0x24, 0x0f, 0x28, 0x4c, 0x24, 0x10, 0x0f, 0x28, 0x54, 0x24, 0x20, 0x0f, 0x28, 0x5c, 0x24,
+  0x30, 0x0f, 0x28, 0x64, 0x24, 0x40, 0x0f, 0x28, 0x6c, 0x24, 0x50, 0x0f, 0x28, 0x74, 0x24, 0x60,
+  0x0f, 0x28, 0x7c, 0x24, 0x70, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x5f, 0x5e, 0x5a,
+  0x59, 0x41, 0x58, 0x41, 0x59, 0x58, 0x41, 0x5a, 0x48, 0x8d, 0x64, 0x24, 0x08, 0x3e, 0x41, 0xff,
+  0xe3]
+
+def fast_returnCode : List (BitVec 8) := [
+  0xf3, 0x0f, 0x1e, 0xfa, 0x52, 0x50, 0x49, 0xc7, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xdf,
+  0x48, 0x89, 0xe6, 0x48, 0x8d, 0x64, 0x24, 0xe0, 0x0f, 0x29, 0x04, 0x24, 0x0f, 0x29, 0x4c, 0x24,
+  0x10, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc3, 0x0f, 0x28, 0x04, 0x24, 0x0f, 0x28, 0x4c,
+  0x24, 0x10, 0x48, 0x8d, 0x64, 0x24, 0x20, 0x58, 0x5a, 0x3e, 0x41, 0xff, 0xe3]
+
+def int_entryCode : List (BitVec 8) := [
+  0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0x64, 0x24, 0xf8, 0x41, 0x52, 0x50, 0x41, 0x51, 0x41, 0x50,
+  0x51, 0x52, 0x56, 0x57, 0x4c, 0x89, 0xdf, 0x48, 0x89, 0xe6, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x89, 0xc3, 0x5f, 0x5e, 0x5a, 0x59, 0x41, 0x58, 0x41, 0x59, 0x58, 0x41, 0x5a, 0x48, 0x8d, 0x64,
+  0x24, 0x08, 0x3e, 0x41, 0xff, 0xe3]
+
+def int_returnCode : List (BitVec 8) := [
+  0xf3, 0x0f, 0x1e, 0xfa, 0x52, 0x50, 0x49, 0xc7, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xdf,
+  0x48, 0x89, 0xe6, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc3, 0x58, 0x5a, 0x3e, 0x41, 0xff,
+  0xe3]
 -- END TEXT
 
 open Isa X86_64
@@ -84,7 +120,7 @@ theorem call_alignment (p : Addr) :
 
 -- Frame slots contain register provenance, independent of the saved values.
 inductive Cell where
-  | g (r : Reg) | flags | extended | other
+  | g (r : Reg) | flags | extended | other | replacement | destination | fallback | caller
   deriving DecidableEq
 
 structure Frame where
@@ -93,6 +129,8 @@ structure Frame where
   tls : Cell := .other
   depth : Nat := 0
   writes : List Nat := []
+  target : Cell := .other
+  pc : Cell := .other
 
 def changeReg (f : Frame) (r v : Cell) : Frame :=
   {f with live := fun i => if i = r then v else f.live i}
@@ -145,4 +183,97 @@ theorem resume_sp (p : Addr) : p - 136 - 128 + 8 + 256 = p := by
   simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc]
   exact BitVec.add_zero p
 
+end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+set_option maxRecDepth 8192
+set_option maxHeartbeats 16000000
+
+theorem helpers :
+    scan tls_addressCode 4 = [(9,.tls 0),(7,.rip 3 0 0 true),(1,.ret 0)] ∧
+    scan fast_overrideCode 3 = [(4,.nop),(1,.ret 0)] := by decide +kernel
+
+theorem tls_result (s : State) (slot : Addr) :
+    let a := execute s (.tls 0) 0
+    let b := execute a (.rip 3 0 0 true) slot
+    let r := execute b (.ret 0) 0
+    r.gpr 0 = read s.mem s.fs_base 8 + read s.mem slot 8 ∧
+      r.rip = read s.mem (s.gpr 4) 8 ∧ r.gpr 4 = s.gpr 4 + 8 := by
+  simp [execute,put]
+  bv_decide
+
+theorem override_exit (s : State) (fast : Bool) :
+    let a := if fast then s else execute s (.adjust 136) 0
+    let r := execute a (.ret 0) 0
+    r.rip = read s.mem (s.gpr 4 + (if fast then 0 else 136)) 8 ∧
+    r.gpr 4 = s.gpr 4 + (if fast then 0 else 136) + 8 ∧ r.gpr 0 = s.gpr 0 := by
+  cases fast <;> simp [execute,put]
+
+def quick (leave intOnly : Bool) :=
+  if leave then (if intOnly then int_returnCode else fast_returnCode)
+  else (if intOnly then int_entryCode else fast_entryCode)
+
+def runOp (intOnly replace : Bool) (s : CallFrame.State) : Op → CallFrame.State
+  | .nop => s
+  | .imm d _ => {s with g := CallFrame.set s.g d.val .unknown}
+  | .adjust n => {s with sp := (s.sp + n.toInt).toNat}
+  | .push r => CallFrame.access {s with sp := s.sp-8} false false r.val (s.sp-8)
+  | .pop r => CallFrame.access {s with sp := s.sp+8} true false r.val s.sp
+  | .mov d r => {s with g := CallFrame.set s.g d.val (s.g r.val)}
+  | .movaps load r off =>
+    let p := s.sp + off.toNat
+    CallFrame.access {s with valid := s.valid && p%16 == 0 && !intOnly} load true r.val p
+  | .jump true false _ => CallFrame.dispatch s false intOnly replace 240
+  | .jump11 => {s with pc := s.g 11}
+  | _ => {s with valid := false}
+
+theorem quick_preservation (leave intOnly replace : Bool) (legal : (leave && replace) = false) :
+    let code := quick leave intOnly
+    let ops := scan code 64
+    (ops.map Prod.fst).sum = code.length ∧
+      CallFrame.preserved ((ops.map Prod.snd).foldl (runOp intOnly replace)
+        {sp := if leave then 256 else 264}) false leave intOnly replace = true := by
+  cases leave <;> cases intOnly <;> cases replace <;> first | contradiction | decide +kernel
+
+def intStep (call : State → State) (s : State) (op : Op) :=
+  match op with
+  | .jump true false _ => call s
+  | _ => execute s op 0
+
+theorem int_vectors (call : State → State) (integer : ∀ s, (call s).xmm = s.xmm)
+    (s : State) (leave : Bool) :
+    (((scan (quick leave true) 64).map Prod.snd).foldl (intStep call) s).xmm = s.xmm := by
+  cases leave
+  · exact integer _
+  · exact integer _
+end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+-- The destination at rbp-8 is loaded at [rsp-128] or by ret 256.
+-- Dispatch may replace only saved RAX (the fourteenth stacked GPR).
+def fullStep (replace resume : Bool) (f : Frame) : Op → Frame
+  | .jump true _ _ =>
+    {f with live := fun c => if c = .g 0 then (if resume then .caller else .destination) else .other
+            stack := if replace then f.stack.set 13 .replacement else f.stack}
+  | .original => changeReg f (.g 0) .fallback
+  | .destination => {f with target := f.live (.g 0)}
+  | .transfer => {f with pc := if f.depth + 128 = 264 then f.target else .other}
+  | .ret n => {f with pc := if f.depth = 264 then f.target else .other,
+                      depth := f.depth - (8+n.toNat)}
+  | op => trace f op
+
+theorem full_transfer (busy fx resume replace : Bool)
+    (valid : (busy && resume) = false) (entryOnly : (replace && (busy || resume)) = false) :
+    let f := (route busy fx resume).foldl (fullStep replace resume) {}
+    f.pc = (if busy then .fallback else if resume then .caller else .destination) ∧
+    f.depth = (if resume then 0 else 136) ∧
+    f.live (.g 0) = (if replace then .replacement else .g 0) ∧
+    restored (changeReg f (.g 0) (.g 0)) = true := by
+  cases busy <;> cases fx <;> cases resume <;> cases replace <;>
+    first | contradiction | decide +kernel
 end X86Dispatcher

@@ -107,9 +107,6 @@ pub unsafe extern "C" fn ih_got_attach(
         return -22;
     }
     *out = core::ptr::null_mut();
-    if (*opts).flags != 2 {
-        return -95;
-    }
     if let Err(e) = linux::pointer_perms(slot as usize) {
         return e;
     }

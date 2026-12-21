@@ -82,3 +82,32 @@ theorem hotpatch_step (s : X86_64.State) (ready : !s.halted && !s.fault) :
       {s with rip := s.rip - 5} := by
   rw [X86_64.short_jump s _ ready (by decide +kernel)]
   exact congrArg (fun p => {s with rip := p}) (Relocation.hotpatch s.rip).2
+
+-- Control transfers use the next address of each instruction, including
+-- expansions of short jumps. The stack carries that address on CALL.
+open Isa X86_64
+
+theorem jump_destination (s : State) (src dst d e : Addr) (indirect : Bool)
+    (eq : src + d = dst + e) :
+    execute s (.jump false indirect d) src = execute s (.jump false indirect e) dst := by
+  simp [execute,eq]
+
+theorem call_relocation (s : State) (src dst d e : Addr) (indirect : Bool)
+    (eq : src + d = dst + e) :
+    let before := execute s (.jump true indirect d) src
+    let after := execute s (.jump true indirect e) dst
+    after.rip = before.rip ∧ after.gpr = before.gpr ∧
+    Isa.read before.mem (before.gpr 4) 8 = src ∧ Isa.read after.mem (after.gpr 4) 8 = dst ∧
+    after.mem = Isa.write s.mem (s.gpr 4 - 8) 8 dst := by
+  simp only [execute,ite_true,push,put,BEq.rfl,Isa.roundtrip,eq,and_self]
+
+theorem internal_jump (s : State) (fromNext toNext oldTarget newTarget : Addr) (c : Nat) :
+    let src := execute s (.jcc c (oldTarget-fromNext)) fromNext
+    let dst := execute s (.jcc c (newTarget-toNext)) toNext
+    dst = {src with rip := if condition s.rflags c then newTarget else toNext} := by
+  simp only [execute]
+  split <;> simp
+
+theorem continuation (s : State) (endPC resume : Addr) :
+    execute s (.jump false false (resume-endPC)) endPC = {s with rip := resume} := by
+  simp [execute]
