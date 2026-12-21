@@ -71,7 +71,7 @@ jobs:
           sw_vers
           uname -m
           test "$(uname -m)" = arm64
-          rustup toolchain install 1.98.1 --profile minimal --target x86_64-apple-darwin
+          rustup toolchain install 1.98.1 --profile minimal --component llvm-tools-preview --target x86_64-apple-darwin
           rustc -Vv
       - run: cargo build --locked --release -p inline-hook
       - run: cargo test --locked -p inline-hook-core

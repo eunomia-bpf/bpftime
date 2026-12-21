@@ -34,6 +34,7 @@ with C11. The build and tests require no C++ compiler, headers or runtime.
 Use Rust 1.98.1 and the Xcode command line tools. On Apple Silicon run
 
 ~~~sh
+rustup component add llvm-tools-preview
 cargo build --locked --release -p inline-hook
 ./tests/macos.sh arm64 target/release
 ~~~

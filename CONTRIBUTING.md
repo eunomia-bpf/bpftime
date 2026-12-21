@@ -36,6 +36,7 @@ On Apple Silicon run the following commands with the Xcode command line tools.
 The Intel test binary runs under Rosetta on this host.
 
 ~~~sh
+rustup component add llvm-tools-preview
 cargo test --locked -p inline-hook-core
 cargo build --locked --release -p inline-hook
 ./tests/macos.sh arm64 target/release
