@@ -11,11 +11,30 @@ is changed by this repository.
 An implementation of `base_attach_impl` can keep one `ih_site*` and one
 callback bundle per resolved function address. Continue resolving ELF file offsets,
 symbols and modules in bpftime; this library accepts process virtual addresses.
-Link the Rust static archive into the attach target, or load the shared library
-with enough static TLS available. Include `include/inline_hook.h`. The only system ABI
+A Rust attach backend can depend directly on the same implementation as the
+C libraries. Update the submodule to a revision containing `ffi/rust`, then
+add this dependency to `attach/Cargo.toml`.
+
+```toml
+[dependencies]
+verihook = { path = "../third_party/bpftime-inline-hook/ffi/rust", optional = true }
+```
+
+Add `"dep:verihook"` to the existing `inline-hook` feature. Import
+`Context`, `Options`, `Callback`, the `IH_*` flags and the unsafe `ih_*` functions
+from `verihook`. Store the opaque handle as `*mut verihook::Site` separately
+from the listener bundle. Pass the bundle through `Options::user` and cast
+the callback's `*mut c_void` back to that type. Each callback field accepts
+`Some(callback)` or `None`. The final binary or library supplies the panic
+handler. Link the engine once. This replaces the duplicate declarations
+and patched archive build. The host's registration API remains separate.
+Keep test doubles local to the adapter to avoid duplicate `ih_*` symbols.
+
+C consumers can link the static archive or load the shared library with
+enough static TLS available. Include `include/inline_hook.h`. The only system ABI
 requirements are Linux with glibc-compatible initial-exec TLS, loader metadata and C memory
-routines. The backend does not call an errno accessor. There are no Cargo runtime
-package dependencies and neither shipped crate links Rust std.
+routines. The backend does not call an errno accessor. The library crates use `no_std`
+and have no external runtime dependencies.
 
 | bpftime operation | Backend operation |
 | --- | --- |

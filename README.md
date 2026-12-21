@@ -2,7 +2,7 @@
 
 *Formerly `bpftime-inline-hook`.*
 
-Observe Linux and macOS function calls from C with entry callbacks, return
+Observe Linux and macOS function calls from C or Rust with entry callbacks, return
 callbacks and integer or pointer overrides. Use an inline hook for a function
 entry, or wrap a single eagerly bound GOT slot to leave target code untouched.
 The library supports x86-64 and AArch64. It implements the
@@ -11,7 +11,9 @@ and builds as both a shared library and a static archive.
 
 The Linux hit path uses no heap allocation, locks, worker threads, syscalls or
 logging. Callbacks must follow the same contract and preserve host errno.
-Both Rust crates use `no_std` and have no external runtime Cargo dependencies.
+Rust callers can depend on [`verihook`](ffi/rust) directly and supply their
+own panic handler. See the [embedding example](docs/bpftime-integration.md).
+All crates use `no_std` and have no external runtime dependencies.
 
 ## Quickstart
 
@@ -177,10 +179,10 @@ caller requires a return instruction at that boundary.
 | Release linkage | Panic sentinel absent, eight exports on each target |
 | Core tests | 17 native and 15 emulated Linux tests passed, 3,751,100 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,958 lines including assembly, build script and header |
+| Production size | 2,979 lines including assembly, build script and header |
 
-The safe Rust core contains 1,622 lines (54.83%). The other 1,336 lines
-include 858 lines of ABI Rust, 390 of assembly and its macros, 23 of build script and 65 of
+The safe Rust core contains 1,622 lines (54.45%). The other 1,357 lines
+include 872 lines of ABI Rust, 390 of assembly and its macros, 30 of build script and 65 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.

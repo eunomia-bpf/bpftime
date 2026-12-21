@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "ffi"]
+members = ["core", "ffi", "ffi/rust"]
 resolver = "2"
 [profile.release]
 panic = "abort"

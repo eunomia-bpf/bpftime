@@ -1,9 +1,9 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. Production totals 2,958 lines, including comments and blank lines.
-The safe core accounts for 1,622 (54.83%), the ABI Rust for 858, assembly
-and its macros for 390, the build script for 23 and the public header for 65.
+core. Production totals 2,979 lines, including comments and blank lines.
+The safe core accounts for 1,622 (54.45%), the ABI Rust for 872, assembly
+and its macros for 390, the build script for 30 and the public header for 65.
 
 ## What the top-level theorem guarantees
 
@@ -524,8 +524,10 @@ the intended operation and target remains open.
 
 ## Release linkage and trusted boundary
 
-Both shipped crates use `no_std`. The core forbids unsafe code. The only
-normal Cargo edge is the local core. The ABI panic handler references the
+All crates use `no_std`. The core forbids unsafe code. Both ABI packages
+compile the same sources and depend only on the local core. Direct Rust
+consumers supply the panic handler and control final link settings. The
+following checks cover the standalone C libraries. Their panic handler references the
 deliberately undefined `ih_unreachable_panic`. Release LTO must eliminate
 every reachable path to it for the shared link with `--no-undefined` to
 succeed. An archive alone does not resolve references. The tests inspect

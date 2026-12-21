@@ -3,7 +3,7 @@
 Start with a small reproducer and state which architecture, ABI and attachment
 mode it exercises. Keep changes to relocation and validation in the safe core.
 Reserve raw pointers, mapped memory, syscalls and register handling for the ABI
-layer. Both crates ship without external runtime dependencies.
+layer. All crates ship without external runtime dependencies.
 
 ## Pull requests
 
@@ -20,7 +20,7 @@ On Linux, use Rust 1.98.1 and run from the repository root.
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p inline-hook-core -- --nocapture
+cargo test --workspace -- --nocapture
 ./tests/run.sh
 ./tests/artifacts.sh
 ./tests/check_abi.sh

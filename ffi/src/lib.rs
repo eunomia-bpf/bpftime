@@ -1,5 +1,9 @@
 #![no_std]
 #![allow(clippy::missing_safety_doc)]
+//! Raw in-process callbacks. Serialize control operations. Keep target mappings,
+//! callbacks and user data alive until quiescent reclamation. Never dereference
+//! a site handle. Retain a non-null handle even when attachment returns an error.
+//! See the [integration contract](https://github.com/eunomia-bpf/verihook/blob/main/docs/bpftime-integration.md).
 use core::{
     arch::global_asm,
     cell::UnsafeCell,
@@ -39,6 +43,7 @@ global_asm!(include_str!(concat!(env!("OUT_DIR"), "/dispatch.s")));
 global_asm!(include_str!(concat!(env!("OUT_DIR"), "/dispatch.s")),
     dispatch = sym ih_dispatch, fast_dispatch = sym ih_dispatch_fast,
     #[cfg(target_arch = "x86_64")] mask = sym IH_XSAVE_MASK);
+#[cfg(ih_standalone)]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe extern "C" {
@@ -46,6 +51,15 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
     unsafe { ih_unreachable_panic() }
 }
+#[cfg(target_os = "linux")]
+pub use got::ih_got_find;
+#[cfg(target_os = "macos")]
+pub use os::ih_got_find;
+pub const IH_QUIESCENT: u64 = 1;
+pub const IH_LIVE: u64 = 2;
+pub const IH_HOTPATCH: u64 = 4;
+pub const IH_FAST_ABI: u64 = 8;
+pub const IH_INT_ONLY: u64 = 16;
 /// Portable callback view. Registers are observational; only override_value is writable.
 #[repr(C)]
 pub struct Context {
